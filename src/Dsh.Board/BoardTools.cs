@@ -392,6 +392,7 @@ public static class BoardTools
     /** 通知搭便车：任一工具结果返回前比较该 agent 的看板水位，有新收件就在结果尾部追加提示。 */
     private sealed class BoardNotifier : IDisposable
     {
+        private readonly Lock _gate = new();
         private readonly Dictionary<(SessionId AgentId, string BoardKey), long> _cursors = [];
         private readonly Func<bool> _unsubscribe;
 
@@ -418,12 +419,20 @@ public static class BoardTools
         private bool CheckBoard(SwarmBoard board, IAgent agent, string? boardId)
         {
             var key = (agent.Id, boardId ?? "");
-            var seen = _cursors.GetValueOrDefault(key);
+            long seen;
+            lock (_gate)
+                seen = _cursors.GetValueOrDefault(key);
             var latest = board.Activity(agent, seen, boardId);
             if (latest <= seen)
                 return false;
-            _cursors[key] = latest;
-            return true;
+            lock (_gate)
+            {
+                var current = _cursors.GetValueOrDefault(key);
+                if (latest <= current)
+                    return false;
+                _cursors[key] = latest;
+                return true;
+            }
         }
 
         public static IDisposable Attach(Context ctx, SwarmBoard board) => new BoardNotifier(ctx, board);
