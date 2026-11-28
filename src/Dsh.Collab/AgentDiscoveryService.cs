@@ -20,10 +20,13 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
     private readonly TimeProvider _clock;
     private readonly string? _collabDirectory;
     private readonly Lock _gate = new();
+    private readonly SemaphoreSlim _persistLock = new(1, 1);
     private readonly List<IAgentDiscoveryProvider> _providers = [];
     private readonly Dictionary<string, DiscoveredAgentCard> _knownCards = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DiscoveredAgentCard> _importedCards = new(StringComparer.Ordinal);
     private readonly Dictionary<string, AgentTrustRecord> _trustRecords = new(StringComparer.Ordinal);
+    private long _trustRevision;
+    private long _persistedRevision;
 
     public AgentDiscoveryService(Context ctx, TimeProvider? clock = null, string? collabDirectory = null)
         : base(ctx, IAgentDiscoveryService.ServiceName)
@@ -71,7 +74,7 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
             discovered.TryAdd(card.CardId, card);
 
         var now = NowMs();
-        AgentTrustStoreDocument? updatedDoc = null;
+        long? targetRevision = null;
         lock (_gate)
         {
             var dirty = false;
@@ -93,10 +96,10 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
                 }
             }
             if (dirty)
-                updatedDoc = CaptureDocumentLocked();
+                targetRevision = ++_trustRevision;
         }
-        if (updatedDoc is not null)
-            await PersistTrustAsync(updatedDoc, cancellationToken).ConfigureAwait(false);
+        if (targetRevision is { } rev)
+            await PersistLatestTrustAsync(rev, cancellationToken).ConfigureAwait(false);
 
         return discovered.Values
             .Where(card => MatchesQuery(card, query))
@@ -120,7 +123,7 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
             DiscoveredAt = parsed.DiscoveredAt > 0 ? parsed.DiscoveredAt : now,
         };
 
-        AgentTrustStoreDocument snapshot;
+        long targetRevision;
         lock (_gate)
         {
             _importedCards[normalized.CardId] = normalized;
@@ -147,9 +150,9 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
                     Permissions = NoPermissions,
                 };
             }
-            snapshot = CaptureDocumentLocked();
+            targetRevision = ++_trustRevision;
         }
-        PersistTrustSync(snapshot);
+        PersistLatestTrustSync(targetRevision);
         return normalized;
     }
 
@@ -187,7 +190,7 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
         var now = NowMs();
 
         AgentTrustRecord updated;
-        AgentTrustStoreDocument snapshot;
+        long targetRevision;
         lock (_gate)
         {
             var (name, endpoint) = ResolveCardIdentityLocked(cardId);
@@ -201,9 +204,9 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
                 now,
                 note);
             _trustRecords[cardId] = updated;
-            snapshot = CaptureDocumentLocked();
+            targetRevision = ++_trustRevision;
         }
-        PersistTrustSync(snapshot);
+        PersistLatestTrustSync(targetRevision);
         return updated;
     }
 
@@ -214,7 +217,7 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
         var now = NowMs();
 
         AgentTrustRecord revoked;
-        AgentTrustStoreDocument snapshot;
+        long targetRevision;
         lock (_gate)
         {
             var (name, endpoint) = ResolveCardIdentityLocked(cardId);
@@ -228,9 +231,9 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
                 now,
                 reason ?? "Trust revoked");
             _trustRecords[cardId] = revoked;
-            snapshot = CaptureDocumentLocked();
+            targetRevision = ++_trustRevision;
         }
-        PersistTrustSync(snapshot);
+        PersistLatestTrustSync(targetRevision);
         return revoked;
     }
 
@@ -251,6 +254,7 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
     {
         lock (_gate)
             _providers.Clear();
+        _persistLock.Dispose();
     }
 
     private async Task<IReadOnlyList<DiscoveredAgentCard>> CollectBuiltInCardsAsync(CancellationToken cancellationToken)
@@ -383,16 +387,61 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
         }
     }
 
-    private void PersistTrustSync(AgentTrustStoreDocument document)
+    private void PersistLatestTrustSync(long targetRevision)
     {
-        if (TrustFilePath() is { } path)
+        if (TrustFilePath() is not { } path)
+            return;
+        _persistLock.Wait();
+        try
+        {
+            var (document, capturedRevision) = CaptureIfPending(targetRevision);
+            if (document is null)
+                return;
             CollabStorage.WriteJsonAtomic(path, document, DshCollabJsonContext.Default.AgentTrustStoreDocument);
+            MarkPersisted(capturedRevision);
+        }
+        finally
+        {
+            _persistLock.Release();
+        }
     }
 
-    private async Task PersistTrustAsync(AgentTrustStoreDocument document, CancellationToken cancellationToken)
+    private async Task PersistLatestTrustAsync(long targetRevision, CancellationToken cancellationToken)
     {
-        if (TrustFilePath() is { } path)
+        if (TrustFilePath() is not { } path)
+            return;
+        await _persistLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var (document, capturedRevision) = CaptureIfPending(targetRevision);
+            if (document is null)
+                return;
             await CollabStorage.WriteJsonAtomicAsync(path, document, DshCollabJsonContext.Default.AgentTrustStoreDocument, cancellationToken).ConfigureAwait(false);
+            MarkPersisted(capturedRevision);
+        }
+        finally
+        {
+            _persistLock.Release();
+        }
+    }
+
+    private (AgentTrustStoreDocument? Document, long Revision) CaptureIfPending(long targetRevision)
+    {
+        lock (_gate)
+        {
+            if (_persistedRevision >= targetRevision || _persistedRevision >= _trustRevision)
+                return (null, _persistedRevision);
+            return (CaptureDocumentLocked(), _trustRevision);
+        }
+    }
+
+    private void MarkPersisted(long revision)
+    {
+        lock (_gate)
+        {
+            if (revision > _persistedRevision)
+                _persistedRevision = revision;
+        }
     }
 
     private string? TrustFilePath()

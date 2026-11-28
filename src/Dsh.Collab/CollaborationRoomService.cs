@@ -10,9 +10,12 @@ namespace Dsh.Collab;
 public sealed class CollaborationRoomService : Service, ICollaborationRoomService, IDisposable
 {
     private const string RoomsFileName = "rooms.json";
+    private const string LockFileName = ".collab.lock";
     private const string MessagesDirectoryName = "messages";
     private const int InviteTokenByteCount = 24;
     private static readonly TimeSpan DefaultInviteTtl = TimeSpan.FromHours(24);
+
+    public event Action<RoomId>? RoomChanged;
 
     private sealed class RoomState(CollaborationRoom room, List<RoomInvite> invites, long nextSeq)
     {
@@ -74,17 +77,40 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
             [participant],
             now,
             now);
+        CollaborationRoom created;
         await _persistLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            using var fileLock = await CollabStorage.AcquireLockAsync(LockFilePath(), cancellationToken).ConfigureAwait(false);
             CollabRoomsDocument snapshot;
             lock (_stateLock)
             {
+                ReloadRoomsFromDiskLocked();
                 _rooms[roomId] = new RoomState(room, [], 1);
                 snapshot = CaptureRoomsDocumentLocked();
+                created = room;
             }
             await PersistRoomsAsync(snapshot, cancellationToken).ConfigureAwait(false);
-            return room;
+        }
+        finally
+        {
+            _persistLock.Release();
+        }
+        RoomChanged?.Invoke(roomId);
+        return created;
+    }
+
+    public CollaborationRoom? GetRoom(RoomId roomId)
+    {
+        _persistLock.Wait();
+        try
+        {
+            using var fileLock = CollabStorage.AcquireLock(LockFilePath());
+            lock (_stateLock)
+            {
+                ReloadRoomsFromDiskLocked();
+                return _rooms.TryGetValue(roomId, out var state) ? state.Room : null;
+            }
         }
         finally
         {
@@ -92,16 +118,22 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         }
     }
 
-    public CollaborationRoom? GetRoom(RoomId roomId)
-    {
-        lock (_stateLock)
-            return _rooms.TryGetValue(roomId, out var state) ? state.Room : null;
-    }
-
     public IReadOnlyList<CollaborationRoom> ListRooms()
     {
-        lock (_stateLock)
-            return _rooms.Values.Select(entry => entry.Room).OrderBy(room => room.CreatedAt).ToList();
+        _persistLock.Wait();
+        try
+        {
+            using var fileLock = CollabStorage.AcquireLock(LockFilePath());
+            lock (_stateLock)
+            {
+                ReloadRoomsFromDiskLocked();
+                return _rooms.Values.Select(entry => entry.Room).OrderBy(room => room.CreatedAt).ToList();
+            }
+        }
+        finally
+        {
+            _persistLock.Release();
+        }
     }
 
     public async Task<RoomInvite> CreateInviteAsync(
@@ -131,9 +163,11 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         await _persistLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            using var fileLock = await CollabStorage.AcquireLockAsync(LockFilePath(), cancellationToken).ConfigureAwait(false);
             CollabRoomsDocument snapshot;
             lock (_stateLock)
             {
+                ReloadRoomsFromDiskLocked();
                 var state = RequireRoomLocked(roomId);
                 AssertCanPerformLocked(state.Room, actor.Id, RoomActions.Invite);
                 state.Invites.Add(invite);
@@ -158,13 +192,15 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         ArgumentException.ThrowIfNullOrWhiteSpace(joiner.Id);
         var now = NowMs();
 
+        CollaborationRoom updatedRoom;
         await _persistLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            using var fileLock = await CollabStorage.AcquireLockAsync(LockFilePath(), cancellationToken).ConfigureAwait(false);
             CollabRoomsDocument snapshot;
-            CollaborationRoom updatedRoom;
             lock (_stateLock)
             {
+                ReloadRoomsFromDiskLocked();
                 var (state, inviteIndex) = FindInviteByTokenLocked(token);
                 var invite = state.Invites[inviteIndex];
                 if (invite.Revoked)
@@ -198,12 +234,13 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
                 snapshot = CaptureRoomsDocumentLocked();
             }
             await PersistRoomsAsync(snapshot, cancellationToken).ConfigureAwait(false);
-            return updatedRoom;
         }
         finally
         {
             _persistLock.Release();
         }
+        RoomChanged?.Invoke(updatedRoom.Id);
+        return updatedRoom;
     }
 
     public async Task<bool> RevokeInviteAsync(
@@ -218,10 +255,12 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         await _persistLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            using var fileLock = await CollabStorage.AcquireLockAsync(LockFilePath(), cancellationToken).ConfigureAwait(false);
             CollabRoomsDocument? snapshot = null;
             var revoked = false;
             lock (_stateLock)
             {
+                ReloadRoomsFromDiskLocked();
                 var state = RequireRoomLocked(roomId);
                 AssertCanPerformLocked(state.Room, actor.Id, RoomActions.Invite);
                 var index = state.Invites.FindIndex(item => string.Equals(item.InviteId, inviteId, StringComparison.Ordinal));
@@ -257,9 +296,11 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         await _persistLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            using var fileLock = await CollabStorage.AcquireLockAsync(LockFilePath(), cancellationToken).ConfigureAwait(false);
             CollabRoomsDocument snapshot;
             lock (_stateLock)
             {
+                ReloadRoomsFromDiskLocked();
                 var state = RequireRoomLocked(roomId);
                 AssertCanPerformLocked(state.Room, actor.Id, RoomActions.ManageMembers);
                 var participant = new RoomParticipant(
@@ -281,6 +322,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         }
 
         EnsureBusSubscription(agentId);
+        RoomChanged?.Invoke(roomId);
         return updatedRoom;
     }
 
@@ -304,10 +346,12 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         await _persistLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            using var fileLock = await CollabStorage.AcquireLockAsync(LockFilePath(), cancellationToken).ConfigureAwait(false);
             CollabRoomsDocument roomsSnapshot;
             CollabRoomMessagesDocument messagesSnapshot;
             lock (_stateLock)
             {
+                ReloadRoomsFromDiskLocked();
                 var state = RequireRoomLocked(roomId);
                 EnsureMessagesLoadedLocked(state);
                 AssertCanPerformLocked(state.Room, sender.Id, RoomActions.Post);
@@ -342,6 +386,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
             _persistLock.Release();
         }
 
+        RoomChanged?.Invoke(roomId);
         if (resolvedTargetAgent is { } agentTarget && sender.Kind != PrincipalKind.Agent)
             await DispatchAgentPromptAsync(roomSnapshot, message, senderRole, agentTarget, cancellationToken).ConfigureAwait(false);
 
@@ -352,16 +397,26 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
     {
         if (limit <= 0)
             return [];
-        lock (_stateLock)
+        _persistLock.Wait();
+        try
         {
-            if (!_rooms.TryGetValue(roomId, out var state))
-                return [];
-            EnsureMessagesLoadedLocked(state);
-            return state.Messages
-                .Where(msg => msg.Seq > afterSeq)
-                .OrderBy(msg => msg.Seq)
-                .Take(limit)
-                .ToList();
+            using var fileLock = CollabStorage.AcquireLock(LockFilePath());
+            lock (_stateLock)
+            {
+                ReloadRoomsFromDiskLocked();
+                if (!_rooms.TryGetValue(roomId, out var state))
+                    return [];
+                EnsureMessagesLoadedLocked(state);
+                return state.Messages
+                    .Where(msg => msg.Seq > afterSeq)
+                    .OrderBy(msg => msg.Seq)
+                    .Take(limit)
+                    .ToList();
+            }
+        }
+        finally
+        {
+            _persistLock.Release();
         }
     }
 
@@ -369,18 +424,40 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
     {
         if (string.IsNullOrWhiteSpace(principalId) || string.IsNullOrWhiteSpace(action))
             return false;
-        lock (_stateLock)
+        _persistLock.Wait();
+        try
         {
-            if (!_rooms.TryGetValue(roomId, out var state))
-                return false;
-            return CanPerformLocked(state.Room, principalId, action);
+            using var fileLock = CollabStorage.AcquireLock(LockFilePath());
+            lock (_stateLock)
+            {
+                ReloadRoomsFromDiskLocked();
+                if (!_rooms.TryGetValue(roomId, out var state))
+                    return false;
+                return CanPerformLocked(state.Room, principalId, action);
+            }
+        }
+        finally
+        {
+            _persistLock.Release();
         }
     }
 
     public IReadOnlyList<RoomInvite> ListInvites(RoomId roomId)
     {
-        lock (_stateLock)
-            return _rooms.TryGetValue(roomId, out var state) ? state.Invites.ToList() : [];
+        _persistLock.Wait();
+        try
+        {
+            using var fileLock = CollabStorage.AcquireLock(LockFilePath());
+            lock (_stateLock)
+            {
+                ReloadRoomsFromDiskLocked();
+                return _rooms.TryGetValue(roomId, out var state) ? state.Invites.ToList() : [];
+            }
+        }
+        finally
+        {
+            _persistLock.Release();
+        }
     }
 
     public void Dispose()
@@ -423,7 +500,9 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
 
         var trustLevel = roomMessage.SenderKind == PrincipalKind.ExternalChannel
             ? MessageTrustLevel.ExternalAgent
-            : senderRole == RoomRole.Owner
+            : roomMessage.SenderKind == PrincipalKind.Human
+                && senderRole == RoomRole.Owner
+                && string.Equals(roomMessage.SenderPrincipalId, room.OwnerPrincipalId, StringComparison.Ordinal)
                 ? MessageTrustLevel.OwnerHuman
                 : MessageTrustLevel.DelegatedHuman;
         var senderKind = roomMessage.SenderKind switch
@@ -720,25 +799,50 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
 
     private void LoadFromDisk()
     {
+        if (RoomsFilePath() is null)
+            return;
+        using var fileLock = CollabStorage.AcquireLock(LockFilePath());
+        lock (_stateLock)
+            ReloadRoomsFromDiskLocked();
+    }
+
+    private void ReloadRoomsFromDiskLocked()
+    {
         if (RoomsFilePath() is not { } roomsPath)
             return;
         var doc = CollabStorage.ReadJson(roomsPath, DshCollabJsonContext.Default.CollabRoomsDocument);
         if (doc is null)
             return;
-        lock (_stateLock)
+        HashSet<RoomId> present = [];
+        foreach (var entry in doc.Rooms)
         {
-            foreach (var entry in doc.Rooms)
+            present.Add(entry.Room.Id);
+            if (_rooms.TryGetValue(entry.Room.Id, out var existing))
+            {
+                existing.Room = entry.Room;
+                existing.Invites.Clear();
+                existing.Invites.AddRange(entry.Invites);
+                existing.NextSeq = Math.Max(1, entry.NextSeq);
+                existing.MessagesLoaded = false;
+                existing.Messages.Clear();
+            }
+            else
+            {
                 _rooms[entry.Room.Id] = new RoomState(entry.Room, [.. entry.Invites], Math.Max(1, entry.NextSeq));
+            }
         }
+        foreach (var staleId in _rooms.Keys.Where(id => !present.Contains(id)).ToList())
+            _rooms.Remove(staleId);
     }
 
     private void EnsureMessagesLoadedLocked(RoomState state)
     {
-        if (state.MessagesLoaded)
+        if (state.MessagesLoaded && _collabDirectory is null)
             return;
         state.MessagesLoaded = true;
         if (MessagesFilePath(state.Room.Id) is not { } path)
             return;
+        state.Messages.Clear();
         var doc = CollabStorage.ReadJson(path, DshCollabJsonContext.Default.CollabRoomMessagesDocument);
         if (doc is null)
             return;
@@ -758,6 +862,9 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         if (MessagesFilePath(document.RoomId) is { } path)
             await CollabStorage.WriteJsonAtomicAsync(path, document, DshCollabJsonContext.Default.CollabRoomMessagesDocument, cancellationToken).ConfigureAwait(false);
     }
+
+    private string? LockFilePath()
+        => _collabDirectory is null ? null : Path.Combine(_collabDirectory, LockFileName);
 
     private string? RoomsFilePath()
         => _collabDirectory is null ? null : Path.Combine(_collabDirectory, RoomsFileName);

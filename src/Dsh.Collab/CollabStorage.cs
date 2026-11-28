@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
@@ -7,6 +8,9 @@ namespace Dsh.Collab;
 
 internal static class CollabStorage
 {
+    private const int LockRetryDelayMs = 15;
+    private static readonly TimeSpan LockAcquireTimeout = TimeSpan.FromSeconds(15);
+
     public static string? ResolveCollabDirectory(Context ctx, string? overrideDirectory = null)
     {
         if (!string.IsNullOrWhiteSpace(overrideDirectory))
@@ -14,6 +18,59 @@ internal static class CollabStorage
         if (DshPaths.FromContext(ctx) is { } paths)
             return paths.Path("collab");
         return null;
+    }
+
+    public static IDisposable? AcquireLock(string? lockPath)
+    {
+        if (string.IsNullOrWhiteSpace(lockPath))
+            return null;
+        var started = Stopwatch.GetTimestamp();
+        while (true)
+        {
+            try
+            {
+                return OpenLockStream(lockPath);
+            }
+            catch (IOException) when (Stopwatch.GetElapsedTime(started) < LockAcquireTimeout)
+            {
+                Thread.Sleep(LockRetryDelayMs);
+            }
+        }
+    }
+
+    public static async ValueTask<IDisposable?> AcquireLockAsync(string? lockPath, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(lockPath))
+            return null;
+        var started = Stopwatch.GetTimestamp();
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                return OpenLockStream(lockPath);
+            }
+            catch (IOException) when (Stopwatch.GetElapsedTime(started) < LockAcquireTimeout)
+            {
+                await Task.Delay(LockRetryDelayMs, cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static FileStream OpenLockStream(string lockPath)
+    {
+        var directory = Path.GetDirectoryName(lockPath);
+        if (!string.IsNullOrEmpty(directory))
+            EnsureOwnerDirectory(directory);
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.OpenOrCreate,
+            Access = FileAccess.ReadWrite,
+            Share = FileShare.None,
+        };
+        if (!OperatingSystem.IsWindows())
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        return new FileStream(lockPath, options);
     }
 
     public static string SanitizeFileSegment(string value)
