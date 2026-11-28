@@ -35,6 +35,8 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
             public int Turn { get; set; }
             public int Step { get; set; }
             public bool WakeRequested { get; set; }
+            public HashSet<MessageId> ClaimedMessages { get; } = [];
+            public int ClaimingInFlight;
 
             /** 谁取消了这一回合; 结算时据此写 TurnEndPayload, 而不是一律当成用户按停。 */
             public AgentCancelCause? Cause { get; set; }
@@ -48,6 +50,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
     }
 
     private readonly Context _loopCtx;
+    private readonly Lock _phaseGate = new();
     private Phase _phase;
     private Task _activityDone = Task.CompletedTask;
     private bool _requestHeaderLogged;
@@ -112,14 +115,20 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
     public Inbox Inbox { get; }
     public AgentEventDispatch Dispatch { get; }
 
-    public AgentStatus Status => _phase is Phase.Running ? AgentStatus.Running : AgentStatus.Idle;
+    public AgentStatus Status => Volatile.Read(ref _phase) is Phase.Running ? AgentStatus.Running : AgentStatus.Idle;
 
-    private void SetPhase(Phase next)
+    private (bool Changed, AgentStatus Current) SetPhaseLocked(Phase next)
     {
-        var previousStatus = Status;
-        _phase = next;
-        if (Status != previousStatus)
-            Dispatch.Emit(new AgentStatusNotification(this, Status));
+        var previousStatus = _phase is Phase.Running ? AgentStatus.Running : AgentStatus.Idle;
+        Volatile.Write(ref _phase, next);
+        var currentStatus = next is Phase.Running ? AgentStatus.Running : AgentStatus.Idle;
+        return (currentStatus != previousStatus, currentStatus);
+    }
+
+    private void EmitStatusIfChanged((bool Changed, AgentStatus Current) transition)
+    {
+        if (transition.Changed)
+            Dispatch.Emit(new AgentStatusNotification(this, transition.Current));
     }
 
     private static CancellationTokenSource? PhaseAbort(Phase phase) => phase switch
@@ -201,9 +210,12 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
 
     public void Send(UserMessage message, string target, bool wakeup)
     {
-        var wakingAfterAbort = wakeup
-            && _phase is not Phase.Idle
-            && PhaseAbort(_phase)?.IsCancellationRequested == true;
+        var wakingAfterAbort = false;
+        if (wakeup)
+        {
+            lock (_phaseGate)
+                wakingAfterAbort = _phase is not Phase.Idle && PhaseAbort(_phase)?.IsCancellationRequested == true;
+        }
         var resolvedTarget = wakingAfterAbort ? InboxTargets.NextTurn : target;
         var bus = Ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false) as AgentMessageBus;
         var attribution = _attributions.TryGetValue(message.Id, out var local)
@@ -229,34 +241,86 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
      */
     public void Cancel(AgentCancelCause cause, bool keepInbox = false)
     {
-        var phase = _phase;
         if (!keepInbox)
         {
             // 照常清空待办提示词, 但保住"后台任务已完成"的通知: 它是按停之后用户最需要看到的结果。
             Inbox.Clear(BackgroundResultNotice.IsNotice);
+        }
+        Phase phase;
+        CancellationTokenSource? abort = null;
+        lock (_phaseGate)
+        {
+            phase = _phase;
+            if (!keepInbox)
+            {
+                switch (phase)
+                {
+                    case Phase.Maintenance maintenance:
+                        maintenance.WakeRequested = false;
+                        break;
+                    case Phase.Running running:
+                        running.WakeRequested = false;
+                        break;
+                }
+            }
+            // 首个取消者决定原因: 后续取消(例如父会话连带取消)不覆盖, 否则真正让人停手的那一方会被掩盖。
             switch (phase)
             {
                 case Phase.Maintenance maintenance:
-                    maintenance.WakeRequested = false;
+                    maintenance.Cause ??= cause;
+                    abort = maintenance.Abort;
                     break;
                 case Phase.Running running:
-                    running.WakeRequested = false;
+                    running.Cause ??= cause;
+                    abort = running.Abort;
                     break;
             }
         }
-        // 首个取消者决定原因: 后续取消(例如父会话连带取消)不覆盖, 否则真正让人停手的那一方会被掩盖。
-        switch (phase)
+        if (abort is not null)
         {
-            case Phase.Maintenance maintenance:
-                maintenance.Cause ??= cause;
-                maintenance.Abort.Cancel();
-                break;
-            case Phase.Running running:
-                running.Cause ??= cause;
-                running.Abort.Cancel();
-                break;
+            try { abort.Cancel(); }
+            catch (ObjectDisposedException) { }
         }
         Ctx.LoggerFor(LogName).Info($"cancel: agent={Id} phase={Describe(phase)} cause={cause.Kind}");
+    }
+
+    /** Removes a specific pending message from the inbox or aborts only the active turn that claimed it. */
+    public bool CancelMessage(MessageId messageId, AgentCancelCause cause, bool keepInbox = true)
+    {
+        _ = keepInbox;
+        while (true)
+        {
+            if (Inbox.Remove(messageId))
+                return true;
+            Phase.Running? toCancel = null;
+            CancellationTokenSource? abort = null;
+            var retryDuringClaim = false;
+            lock (_phaseGate)
+            {
+                if (_phase is not Phase.Running running)
+                    return false;
+                if (running.ClaimedMessages.Contains(messageId))
+                {
+                    running.Cause ??= cause;
+                    abort = running.Abort;
+                    toCancel = running;
+                }
+                else if (Volatile.Read(ref running.ClaimingInFlight) > 0)
+                {
+                    retryDuringClaim = true;
+                }
+            }
+            if (toCancel is not null)
+            {
+                try { abort?.Cancel(); }
+                catch (ObjectDisposedException) { }
+                Ctx.LoggerFor(LogName).Info($"cancel-message: agent={Id} message={messageId} phase={Describe(toCancel)} cause={cause.Kind}");
+                return true;
+            }
+            if (!retryDuringClaim)
+                return false;
+            Thread.SpinWait(1);
+        }
     }
 
     private static string Describe(Phase phase) => phase switch
@@ -283,20 +347,34 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
 
     public async Task<T> RunMaintenance<T>(Func<CancellationToken, Task<T>> job)
     {
-        if (_phase is not Phase.Idle idle)
-            throw new InvalidOperationException($"agent \"{Id}\" already has active work");
-        var maintenance = new Phase.Maintenance { LastTurn = idle.LastTurn };
-        SetPhase(maintenance);
-        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        _activityDone = done.Task;
+        Phase.Maintenance maintenance;
+        TaskCompletionSource done;
+        (bool Changed, AgentStatus Current) startTransition;
+        lock (_phaseGate)
+        {
+            if (_phase is not Phase.Idle idle)
+                throw new InvalidOperationException($"agent \"{Id}\" already has active work");
+            maintenance = new Phase.Maintenance { LastTurn = idle.LastTurn };
+            done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Volatile.Write(ref _activityDone, done.Task);
+            startTransition = SetPhaseLocked(maintenance);
+        }
+        EmitStatusIfChanged(startTransition);
         try
         {
             return await job(maintenance.Abort.Token);
         }
         finally
         {
-            SetPhase(new Phase.Idle { LastTurn = maintenance.LastTurn });
-            if (maintenance.WakeRequested && Inbox.HasPending)
+            bool wakeRequested;
+            (bool Changed, AgentStatus Current) endTransition;
+            lock (_phaseGate)
+            {
+                wakeRequested = maintenance.WakeRequested;
+                endTransition = SetPhaseLocked(new Phase.Idle { LastTurn = maintenance.LastTurn });
+            }
+            EmitStatusIfChanged(endTransition);
+            if (wakeRequested && Inbox.HasPending)
                 WakeDriver();
             done.SetResult();
         }
@@ -304,23 +382,30 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
 
     private void WakeDriver(bool wakeAfterAbort = false)
     {
-        if (_phase is not Phase.Idle idle)
+        Phase.Running running;
+        TaskCompletionSource done;
+        (bool Changed, AgentStatus Current) transition;
+        lock (_phaseGate)
         {
-            switch (_phase)
+            if (_phase is not Phase.Idle idle)
             {
-                case Phase.Maintenance maintenancePhase:
-                    maintenancePhase.WakeRequested = true;
-                    break;
-                case Phase.Running runningPhase when wakeAfterAbort && runningPhase.Abort.IsCancellationRequested:
-                    runningPhase.WakeRequested = true;
-                    break;
+                switch (_phase)
+                {
+                    case Phase.Maintenance maintenancePhase:
+                        maintenancePhase.WakeRequested = true;
+                        break;
+                    case Phase.Running runningPhase when wakeAfterAbort && runningPhase.Abort.IsCancellationRequested:
+                        runningPhase.WakeRequested = true;
+                        break;
+                }
+                return;
             }
-            return;
+            running = new Phase.Running { Turn = idle.LastTurn, Step = 0 };
+            done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Volatile.Write(ref _activityDone, done.Task);
+            transition = SetPhaseLocked(running);
         }
-        var running = new Phase.Running { Turn = idle.LastTurn, Step = 0 };
-        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        _activityDone = done.Task;
-        SetPhase(running);
+        EmitStatusIfChanged(transition);
         Kick(running).ContinueWith(_ => done.SetResult(), TaskContinuationOptions.ExecuteSynchronously);
     }
 
@@ -328,23 +413,24 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
     {
         while (true)
         {
-            var activity = _activityDone;
+            var activity = Volatile.Read(ref _activityDone);
             await activity;
-            if (ReferenceEquals(activity, _activityDone))
+            if (ReferenceEquals(activity, Volatile.Read(ref _activityDone)))
                 return;
         }
     }
 
     private Exception ReportError(Exception error)
     {
-        var turn = _phase switch
+        var phase = Volatile.Read(ref _phase);
+        var turn = phase switch
         {
             Phase.Running running => running.Turn,
             Phase.Idle idle => idle.LastTurn,
             Phase.Maintenance maintenance => maintenance.LastTurn,
             _ => 0,
         };
-        var step = _phase is Phase.Running runningStep ? runningStep.Step : 0;
+        var step = phase is Phase.Running runningStep ? runningStep.Step : 0;
         Dispatch.Emit(new AgentErrorNotification(this, turn, step, error));
         return error;
     }
@@ -369,10 +455,21 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
         }
         finally
         {
-            if (ReferenceEquals(_phase, running))
+            bool wakeRequested = false;
+            (bool Changed, AgentStatus Current) transition = default;
+            var exited = false;
+            lock (_phaseGate)
             {
-                var wakeRequested = running.WakeRequested;
-                SetPhase(new Phase.Idle { LastTurn = running.Turn });
+                if (ReferenceEquals(_phase, running))
+                {
+                    exited = true;
+                    wakeRequested = running.WakeRequested;
+                    transition = SetPhaseLocked(new Phase.Idle { LastTurn = running.Turn });
+                }
+            }
+            if (exited)
+            {
+                EmitStatusIfChanged(transition);
                 if (wakeRequested && Inbox.HasPending)
                     WakeDriver();
             }
@@ -382,7 +479,24 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
     private async Task<PreStepDecision> PreStep(Phase.Running phase, string target)
     {
         var signal = phase.Abort.Token;
-        var claimed = Inbox.Claim(target, phase.Turn);
+        Interlocked.Increment(ref phase.ClaimingInFlight);
+        List<UserMessage> claimed;
+        try
+        {
+            claimed = Inbox.Claim(target, phase.Turn);
+            if (claimed.Count > 0)
+            {
+                lock (_phaseGate)
+                {
+                    foreach (var message in claimed)
+                        phase.ClaimedMessages.Add(message.Id);
+                }
+            }
+        }
+        finally
+        {
+            Interlocked.Decrement(ref phase.ClaimingInFlight);
+        }
         var systemPrompt = _loopCtx.Get<SystemPrompt>(SystemPrompt.ServiceName)
             ?? throw new InvalidOperationException("agent loop requires the systemPrompt service");
         var assembly = await systemPrompt.Assemble(new AssembleContext(ScopeKey, signal, this));
@@ -523,10 +637,15 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
         }
         if (!Inbox.HasPending)
             return false;
-        phase.Abort.Dispose();
-        phase.Abort = new CancellationTokenSource();
-        phase.WakeRequested = false;
-        phase.Step = 0;
+        lock (_phaseGate)
+        {
+            phase.ClaimedMessages.Clear();
+            var previousAbort = phase.Abort;
+            phase.Abort = new CancellationTokenSource();
+            phase.WakeRequested = false;
+            phase.Step = 0;
+            previousAbort.Dispose();
+        }
         return true;
     }
 

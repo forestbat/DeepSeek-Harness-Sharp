@@ -13,7 +13,8 @@ public sealed record CreateAgentOptions(
     IReadOnlyList<SessionEvent>? Seed = null,
     long? InheritedEventCount = null,
     Action<Context>? Setup = null,
-    AgentId? AgentId = null)
+    AgentId? AgentId = null,
+    int? DelegationDepth = null)
 {
     public CreateAgentOptions(
         SessionId? SessionId,
@@ -23,7 +24,7 @@ public sealed record CreateAgentOptions(
         IReadOnlyList<SessionEvent>? Seed,
         long? InheritedEventCount,
         Action<Context>? Setup)
-        : this(SessionId, Cwd, AgentOptions, AgentPreset, Seed, InheritedEventCount, Setup, null) { }
+        : this(SessionId, Cwd, AgentOptions, AgentPreset, Seed, InheritedEventCount, Setup, null, null) { }
 }
 
 public sealed record ResumeAgentOptions(

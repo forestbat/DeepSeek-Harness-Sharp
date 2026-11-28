@@ -70,6 +70,7 @@ public sealed class AgentLoop : Service
                 AgentId = options.AgentId,
                 Cwd = options.Cwd,
                 IsSeeded = options.Seed is not null,
+                DelegationDepth = options.DelegationDepth,
                 AgentPreset = options.AgentPreset,
             },
             options.InheritedEventCount);
