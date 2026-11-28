@@ -86,12 +86,25 @@ public sealed class WebhookChannelAdapter(ExternalChannelRouter router, Func<Htt
             });
 
         var delivery = await router.DispatchInboundAsync(inbound, cancellationToken).ConfigureAwait(false);
-        var triggersFired = delivery.Status is AgentDeliveryStatus.Deduplicated or AgentDeliveryStatus.Rejected
-            ? 0
-            : await router.FireTriggerAsync(Kind, eventName, summary, effectiveDeliveryId, cancellationToken).ConfigureAwait(false);
+        if (delivery.Status == AgentDeliveryStatus.Rejected)
+        {
+            var rejectedAck = JsonSerializer.Serialize(
+                new WebhookAckResponse(false, delivery.Status.ToString(), delivery.EnvelopeId, 0, delivery.Reason ?? "Delivery rejected."),
+                DshChannelsJsonContext.Default.WebhookAckResponse);
+            return new WebhookHandleResult(503, rejectedAck);
+        }
+
+        var triggers = await router.FireTriggerWithStatusAsync(Kind, eventName, summary, effectiveDeliveryId, cancellationToken).ConfigureAwait(false);
+        if (triggers.RejectedCount > 0)
+        {
+            var partialAck = JsonSerializer.Serialize(
+                new WebhookAckResponse(false, delivery.Status.ToString(), delivery.EnvelopeId, triggers.FiredCount, "One or more automation triggers were rejected."),
+                DshChannelsJsonContext.Default.WebhookAckResponse);
+            return new WebhookHandleResult(503, partialAck);
+        }
 
         var ack = JsonSerializer.Serialize(
-            new WebhookAckResponse(true, delivery.Status.ToString(), delivery.EnvelopeId, triggersFired),
+            new WebhookAckResponse(true, delivery.Status.ToString(), delivery.EnvelopeId, triggers.FiredCount),
             DshChannelsJsonContext.Default.WebhookAckResponse);
         return new WebhookHandleResult(200, ack);
     }
@@ -176,10 +189,13 @@ public sealed class SlackChannelAdapter(ExternalChannelRouter router, Func<HttpC
     {
         if (string.IsNullOrWhiteSpace(binding.OutboundUrl))
             throw new InvalidOperationException($"Binding '{binding.BindingId}' does not have an OutboundUrl configured.");
+        var targetChannel = !string.IsNullOrWhiteSpace(message.ChannelKey) ? message.ChannelKey : binding.ChannelKey;
+        if (string.IsNullOrWhiteSpace(targetChannel) || string.Equals(targetChannel.Trim(), "*", StringComparison.Ordinal))
+            throw new InvalidOperationException($"Binding '{binding.BindingId}' requires a concrete target Slack channel.");
 
         using var client = httpFactory();
         var payload = JsonSerializer.SerializeToUtf8Bytes(
-            new SlackOutboundPayload(binding.ChannelKey, message.ThreadId, message.Body),
+            new SlackOutboundPayload(targetChannel, message.ThreadId, message.Body),
             DshChannelsJsonContext.Default.SlackOutboundPayload);
         using var request = new HttpRequestMessage(HttpMethod.Post, binding.OutboundUrl)
         {
@@ -277,6 +293,13 @@ public sealed class SlackChannelAdapter(ExternalChannelRouter router, Func<HttpC
                 });
 
             var result = await router.DispatchInboundAsync(inbound, cancellationToken).ConfigureAwait(false);
+            if (result.Status == AgentDeliveryStatus.Rejected)
+            {
+                var rejectedAck = JsonSerializer.Serialize(
+                    new WebhookAckResponse(false, result.Status.ToString(), result.EnvelopeId, Error: result.Reason ?? "Delivery rejected."),
+                    DshChannelsJsonContext.Default.WebhookAckResponse);
+                return new WebhookHandleResult(503, rejectedAck);
+            }
             var ack = JsonSerializer.Serialize(
                 new WebhookAckResponse(true, result.Status.ToString(), result.EnvelopeId),
                 DshChannelsJsonContext.Default.WebhookAckResponse);
@@ -445,6 +468,13 @@ public sealed class DiscordChannelAdapter(ExternalChannelRouter router, Func<Htt
                 inboundHeaders);
 
             var result = await router.DispatchInboundAsync(inbound, cancellationToken).ConfigureAwait(false);
+            if (result.Status == AgentDeliveryStatus.Rejected)
+            {
+                var rejectedAck = JsonSerializer.Serialize(
+                    new WebhookAckResponse(false, result.Status.ToString(), result.EnvelopeId, Error: result.Reason ?? "Delivery rejected."),
+                    DshChannelsJsonContext.Default.WebhookAckResponse);
+                return new WebhookHandleResult(503, rejectedAck);
+            }
             var ack = JsonSerializer.Serialize(
                 new WebhookAckResponse(true, result.Status.ToString(), result.EnvelopeId),
                 DshChannelsJsonContext.Default.WebhookAckResponse);

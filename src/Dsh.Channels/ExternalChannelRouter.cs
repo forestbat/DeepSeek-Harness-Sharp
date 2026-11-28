@@ -13,8 +13,18 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
     private const int MaxDedupEntries = 10_000;
     private const string InlineSecretPrefix = "inline:";
 
+    private enum InFlightDeliveryOutcome
+    {
+        Accepted,
+        Rejected,
+    }
+
+    internal readonly record struct TriggerFireResult(int FiredCount, int RejectedCount);
+
     internal sealed record PendingReplyRoute(
         string BindingId,
+        long BindingRevision,
+        string ChannelKey,
         string? ThreadId,
         string? ExternalMessageId);
 
@@ -24,13 +34,20 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
     private readonly SemaphoreSlim _persistLock = new(1, 1);
     private readonly Dictionary<string, IExternalChannelAdapter> _adapters = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, ChannelBinding> _bindings = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> _bindingRevisions = new(StringComparer.Ordinal);
     private readonly Dictionary<string, AutomationTriggerRule> _triggers = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _secrets = new(StringComparer.Ordinal);
     private readonly Queue<string> _dedupOrder = new();
     private readonly HashSet<string> _dedupSet = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _inFlightDedup = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, TaskCompletionSource<InFlightDeliveryOutcome>> _inFlightDedup = new(StringComparer.Ordinal);
     private readonly Dictionary<string, PendingReplyRoute> _pendingReplies = new(StringComparer.Ordinal);
     private readonly AutomationTriggerEngine _triggerEngine;
+    private long _bindingsRev;
+    private long _persistedBindingsRev;
+    private long _triggersRev;
+    private long _persistedTriggersRev;
+    private long _dedupRev;
+    private long _persistedDedupRev;
     private bool _disposed;
 
     public ExternalChannelRouter(Context ctx, TimeProvider? clock = null, string? channelsDirectory = null)
@@ -66,6 +83,34 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
         ArgumentNullException.ThrowIfNull(secretValue);
         lock (_stateLock)
             _secrets[secretRef] = secretValue;
+    }
+
+    public IReadOnlyList<string> ListSecretRefs()
+    {
+        lock (_stateLock)
+        {
+            return [.. _secrets.Keys
+                .Where(key => !key.EndsWith(":botToken", StringComparison.Ordinal))
+                .OrderBy(key => key, StringComparer.Ordinal)];
+        }
+    }
+
+    public bool HasSecret(ChannelBinding binding)
+    {
+        ArgumentNullException.ThrowIfNull(binding);
+        if (!string.IsNullOrWhiteSpace(binding.SecretRef))
+        {
+            lock (_stateLock)
+            {
+                if (_secrets.TryGetValue(binding.SecretRef, out var stored) && !string.IsNullOrEmpty(stored))
+                    return true;
+            }
+            return binding.SecretRef.StartsWith(InlineSecretPrefix, StringComparison.Ordinal)
+                && binding.SecretRef.Length > InlineSecretPrefix.Length;
+        }
+        return binding.Metadata is not null
+            && binding.Metadata.TryGetValue("secret", out var inline)
+            && !string.IsNullOrEmpty(inline);
     }
 
     public string? ResolveSecret(ChannelBinding binding)
@@ -117,13 +162,15 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
             ? binding
             : binding with { CreatedAt = _clock.GetUtcNow().ToUnixTimeMilliseconds() };
 
-        ChannelBindingsDocument snapshot;
+        long targetRevision;
         lock (_stateLock)
         {
             _bindings[normalized.BindingId] = normalized;
-            snapshot = new ChannelBindingsDocument([.. _bindings.Values]);
+            _bindingRevisions[normalized.BindingId] = _bindingRevisions.GetValueOrDefault(normalized.BindingId) + 1;
+            RemovePendingRepliesForBindingLocked(normalized.BindingId);
+            targetRevision = ++_bindingsRev;
         }
-        PersistBindingsSync(snapshot);
+        PersistLatestBindingsSync(targetRevision);
         _triggerEngine.EnsureSubscribed(normalized.TargetAgentId);
         return normalized;
     }
@@ -132,16 +179,20 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
     {
         if (string.IsNullOrWhiteSpace(bindingId))
             return false;
-        ChannelBindingsDocument? snapshot = null;
+        long? targetRevision = null;
         bool removed;
         lock (_stateLock)
         {
             removed = _bindings.Remove(bindingId);
             if (removed)
-                snapshot = new ChannelBindingsDocument([.. _bindings.Values]);
+            {
+                _bindingRevisions.Remove(bindingId);
+                RemovePendingRepliesForBindingLocked(bindingId);
+                targetRevision = ++_bindingsRev;
+            }
         }
-        if (snapshot is not null)
-            PersistBindingsSync(snapshot);
+        if (targetRevision is { } rev)
+            PersistLatestBindingsSync(rev);
         return removed;
     }
 
@@ -174,7 +225,7 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
     public async Task<AgentDeliveryResult> DispatchInboundAsync(ChannelInboundMessage message, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(message);
-        var binding = ResolveBindingForInbound(message);
+        var (binding, bindingRevision) = ResolveBindingForInboundWithRevision(message);
         var envelopeId = $"ch-{Guid.NewGuid():N}";
         if (binding is null || !binding.Enabled)
         {
@@ -198,12 +249,13 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
         var dedupKey = string.IsNullOrWhiteSpace(message.ExternalMessageId)
             ? null
             : $"{binding.BindingId}:{message.ExternalMessageId}";
-        var acquiredInFlight = false;
+        TaskCompletionSource<InFlightDeliveryOutcome>? inFlightTcs = null;
+        Task<InFlightDeliveryOutcome>? waitForInFlight = null;
         if (dedupKey is not null)
         {
             lock (_stateLock)
             {
-                if (_dedupSet.Contains(dedupKey) || !_inFlightDedup.Add(dedupKey))
+                if (_dedupSet.Contains(dedupKey))
                 {
                     return new AgentDeliveryResult(
                         envelopeId,
@@ -211,8 +263,32 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
                         binding.TargetAgentId,
                         Reason: "Duplicate external message ID.");
                 }
-                acquiredInFlight = true;
+                if (_inFlightDedup.TryGetValue(dedupKey, out var existing))
+                {
+                    waitForInFlight = existing.Task;
+                }
+                else
+                {
+                    inFlightTcs = new TaskCompletionSource<InFlightDeliveryOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _inFlightDedup[dedupKey] = inFlightTcs;
+                }
             }
+        }
+
+        if (waitForInFlight is not null)
+        {
+            var joinedOutcome = await waitForInFlight.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return joinedOutcome == InFlightDeliveryOutcome.Accepted
+                ? new AgentDeliveryResult(
+                    envelopeId,
+                    AgentDeliveryStatus.Deduplicated,
+                    binding.TargetAgentId,
+                    Reason: "Duplicate external message ID.")
+                : new AgentDeliveryResult(
+                    envelopeId,
+                    AgentDeliveryStatus.Rejected,
+                    binding.TargetAgentId,
+                    Reason: "Concurrent delivery failed or was rejected.");
         }
 
         string? registeredReplyCorrelation = null;
@@ -249,12 +325,27 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
             if (!string.IsNullOrWhiteSpace(message.EventType))
                 metadata["eventType"] = message.EventType;
 
+            var replyChannelKey = !string.IsNullOrWhiteSpace(message.ChannelKey)
+                && !string.Equals(message.ChannelKey.Trim(), "*", StringComparison.Ordinal)
+                ? message.ChannelKey
+                : binding.ChannelKey;
+
             if (!string.IsNullOrWhiteSpace(binding.OutboundUrl) && !IsAutoReplyDisabled(binding))
             {
                 lock (_stateLock)
                 {
-                    _pendingReplies[correlationId] = new PendingReplyRoute(binding.BindingId, message.ThreadId, message.ExternalMessageId);
-                    registeredReplyCorrelation = correlationId;
+                    if (_bindings.TryGetValue(binding.BindingId, out var current)
+                        && current.Enabled
+                        && _bindingRevisions.GetValueOrDefault(binding.BindingId) == bindingRevision)
+                    {
+                        _pendingReplies[correlationId] = new PendingReplyRoute(
+                            binding.BindingId,
+                            bindingRevision,
+                            replyChannelKey,
+                            message.ThreadId,
+                            message.ExternalMessageId);
+                        registeredReplyCorrelation = correlationId;
+                    }
                 }
             }
 
@@ -278,15 +369,13 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
                 delivered = true;
                 if (dedupKey is not null)
                 {
-                    ChannelDedupDocument dedupSnapshot;
+                    long dedupRevision;
                     lock (_stateLock)
                     {
-                        _inFlightDedup.Remove(dedupKey);
-                        acquiredInFlight = false;
                         RecordDedupLocked(dedupKey);
-                        dedupSnapshot = new ChannelDedupDocument([.. _dedupOrder]);
+                        dedupRevision = ++_dedupRev;
                     }
-                    await PersistDedupAsync(dedupSnapshot, cancellationToken).ConfigureAwait(false);
+                    await PersistLatestDedupAsync(dedupRevision, cancellationToken).ConfigureAwait(false);
                 }
             }
             return result;
@@ -295,11 +384,16 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
         {
             lock (_stateLock)
             {
-                if (acquiredInFlight && dedupKey is not null)
+                if (inFlightTcs is not null && dedupKey is not null
+                    && _inFlightDedup.TryGetValue(dedupKey, out var current)
+                    && ReferenceEquals(current, inFlightTcs))
+                {
                     _inFlightDedup.Remove(dedupKey);
+                }
                 if (!delivered && registeredReplyCorrelation is not null)
                     _pendingReplies.Remove(registeredReplyCorrelation);
             }
+            inFlightTcs?.TrySetResult(delivered ? InFlightDeliveryOutcome.Accepted : InFlightDeliveryOutcome.Rejected);
         }
     }
 
@@ -311,26 +405,12 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
         lock (_stateLock)
         {
             _bindings.TryGetValue(message.BindingId, out binding);
-            if (binding is not null)
-            {
-                if (!_adapters.TryGetValue(binding.AdapterKind, out adapter))
-                {
-                    var alias = string.Equals(binding.AdapterKind, "webhook", StringComparison.OrdinalIgnoreCase)
-                        ? "github"
-                        : string.Equals(binding.AdapterKind, "github", StringComparison.OrdinalIgnoreCase)
-                            ? "webhook"
-                            : null;
-                    if (alias is not null)
-                        _adapters.TryGetValue(alias, out adapter);
-                }
-            }
-            else
-            {
-                adapter = null;
-            }
+            adapter = binding is not null ? ResolveAdapterLocked(binding.AdapterKind) : null;
         }
         if (binding is null)
             throw new InvalidOperationException($"Channel binding '{message.BindingId}' not found.");
+        if (!binding.Enabled)
+            throw new InvalidOperationException($"Channel binding '{message.BindingId}' is disabled.");
         if (adapter is null)
             throw new InvalidOperationException($"No external channel adapter registered for '{binding.AdapterKind}'.");
 
@@ -349,13 +429,13 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
             ? rule
             : rule with { CreatedAt = _clock.GetUtcNow().ToUnixTimeMilliseconds() };
 
-        AutomationTriggersDocument snapshot;
+        long targetRevision;
         lock (_stateLock)
         {
             _triggers[normalized.RuleId] = normalized;
-            snapshot = new AutomationTriggersDocument([.. _triggers.Values]);
+            targetRevision = ++_triggersRev;
         }
-        PersistTriggersSync(snapshot);
+        PersistLatestTriggersSync(targetRevision);
         _triggerEngine.EnsureSubscribed(normalized.TargetAgentId);
         return normalized;
     }
@@ -364,16 +444,16 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
     {
         if (string.IsNullOrWhiteSpace(ruleId))
             return false;
-        AutomationTriggersDocument? snapshot = null;
+        long? targetRevision = null;
         bool removed;
         lock (_stateLock)
         {
             removed = _triggers.Remove(ruleId);
             if (removed)
-                snapshot = new AutomationTriggersDocument([.. _triggers.Values]);
+                targetRevision = ++_triggersRev;
         }
-        if (snapshot is not null)
-            PersistTriggersSync(snapshot);
+        if (targetRevision is { } rev)
+            PersistLatestTriggersSync(rev);
         return removed;
     }
 
@@ -383,10 +463,10 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
             return _triggers.Values.OrderBy(t => t.CreatedAt).ThenBy(t => t.RuleId, StringComparer.Ordinal).ToList();
     }
 
-    public Task<int> FireTriggerAsync(string sourceKind, string eventName, string payloadSummary, CancellationToken cancellationToken = default)
-        => FireTriggerAsync(sourceKind, eventName, payloadSummary, deliveryId: null, cancellationToken);
+    public async Task<int> FireTriggerAsync(string sourceKind, string eventName, string payloadSummary, CancellationToken cancellationToken = default)
+        => (await FireTriggerWithStatusAsync(sourceKind, eventName, payloadSummary, deliveryId: null, cancellationToken).ConfigureAwait(false)).FiredCount;
 
-    internal async Task<int> FireTriggerAsync(
+    internal async Task<TriggerFireResult> FireTriggerWithStatusAsync(
         string sourceKind,
         string eventName,
         string payloadSummary,
@@ -402,13 +482,14 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
                 && AutomationTriggerEngine.MatchesEventPattern(rule.EventPattern, eventName))
             .ToList();
         if (matching.Count == 0)
-            return 0;
+            return new TriggerFireResult(0, 0);
 
         var bus = Ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false);
         if (bus is null)
-            return 0;
+            return new TriggerFireResult(0, matching.Count);
 
         var fired = 0;
+        var rejected = 0;
         var now = _clock.GetUtcNow().ToUnixTimeMilliseconds();
         var trustLevel = IsExternalSource(sourceKind)
             ? MessageTrustLevel.ExternalAgent
@@ -416,34 +497,94 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
 
         foreach (var rule in matching)
         {
-            _triggerEngine.EnsureSubscribed(rule.TargetAgentId, bus);
-            var body = FormatTriggerPrompt(rule.PromptTemplate, sourceKind, eventName, payloadSummary);
-            var idempotencyKey = string.IsNullOrWhiteSpace(deliveryId) ? null : $"trigger:{rule.RuleId}:{deliveryId}";
-            var envelope = new AgentEnvelope(
-                $"trg-{Guid.NewGuid():N}",
-                rule.TargetAgentId,
-                null,
-                new MessagePrincipal(PrincipalKind.System, $"trigger:{rule.RuleId}", rule.Name),
-                trustLevel,
-                AgentMessageIntent.Task,
-                body,
-                $"trigger:{rule.RuleId}:{Guid.NewGuid():N}",
-                idempotencyKey,
-                now,
-                WakeIfSuspended: rule.WakeAgent,
-                new Dictionary<string, string>(StringComparer.Ordinal)
+            var dedupKey = string.IsNullOrWhiteSpace(deliveryId) ? null : $"trigger:{rule.RuleId}:{deliveryId}";
+            TaskCompletionSource<InFlightDeliveryOutcome>? inFlightTcs = null;
+            Task<InFlightDeliveryOutcome>? waitForInFlight = null;
+            if (dedupKey is not null)
+            {
+                lock (_stateLock)
                 {
-                    ["triggerRuleId"] = rule.RuleId,
-                    ["sourceKind"] = sourceKind,
-                    ["eventName"] = eventName,
-                });
+                    if (_dedupSet.Contains(dedupKey))
+                        continue;
+                    if (_inFlightDedup.TryGetValue(dedupKey, out var existing))
+                        waitForInFlight = existing.Task;
+                    else
+                    {
+                        inFlightTcs = new TaskCompletionSource<InFlightDeliveryOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        _inFlightDedup[dedupKey] = inFlightTcs;
+                    }
+                }
+            }
 
-            var result = await bus.SendAsync(envelope, cancellationToken).ConfigureAwait(false);
-            if (result.Status != AgentDeliveryStatus.Rejected)
-                fired++;
+            if (waitForInFlight is not null)
+            {
+                var joinedOutcome = await waitForInFlight.WaitAsync(cancellationToken).ConfigureAwait(false);
+                if (joinedOutcome == InFlightDeliveryOutcome.Rejected)
+                    rejected++;
+                continue;
+            }
+
+            var accepted = false;
+            try
+            {
+                _triggerEngine.EnsureSubscribed(rule.TargetAgentId, bus);
+                var body = FormatTriggerPrompt(rule.PromptTemplate, sourceKind, eventName, payloadSummary);
+                var envelope = new AgentEnvelope(
+                    $"trg-{Guid.NewGuid():N}",
+                    rule.TargetAgentId,
+                    null,
+                    new MessagePrincipal(PrincipalKind.System, $"trigger:{rule.RuleId}", rule.Name),
+                    trustLevel,
+                    AgentMessageIntent.Task,
+                    body,
+                    $"trigger:{rule.RuleId}:{Guid.NewGuid():N}",
+                    dedupKey,
+                    now,
+                    WakeIfSuspended: rule.WakeAgent,
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["triggerRuleId"] = rule.RuleId,
+                        ["sourceKind"] = sourceKind,
+                        ["eventName"] = eventName,
+                    });
+
+                var result = await bus.SendAsync(envelope, cancellationToken).ConfigureAwait(false);
+                if (result.Status == AgentDeliveryStatus.Rejected)
+                {
+                    rejected++;
+                }
+                else
+                {
+                    accepted = true;
+                    if (result.Status != AgentDeliveryStatus.Deduplicated)
+                        fired++;
+                    if (dedupKey is not null)
+                    {
+                        long dedupRevision;
+                        lock (_stateLock)
+                        {
+                            RecordDedupLocked(dedupKey);
+                            dedupRevision = ++_dedupRev;
+                        }
+                        await PersistLatestDedupAsync(dedupRevision, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+            }
+            finally
+            {
+                if (inFlightTcs is not null && dedupKey is not null)
+                {
+                    lock (_stateLock)
+                    {
+                        if (_inFlightDedup.TryGetValue(dedupKey, out var current) && ReferenceEquals(current, inFlightTcs))
+                            _inFlightDedup.Remove(dedupKey);
+                    }
+                    inFlightTcs.TrySetResult(accepted ? InFlightDeliveryOutcome.Accepted : InFlightDeliveryOutcome.Rejected);
+                }
+            }
         }
 
-        return fired;
+        return new TriggerFireResult(fired, rejected);
     }
 
     internal async Task TryForwardAgentReplyAsync(AgentRuntimeEvent runtimeEvent, CancellationToken cancellationToken)
@@ -452,9 +593,20 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
             return;
 
         PendingReplyRoute? route;
+        ChannelBinding? binding;
+        IExternalChannelAdapter? adapter;
         lock (_stateLock)
         {
             if (!_pendingReplies.Remove(runtimeEvent.CorrelationId, out route))
+                return;
+            if (!_bindings.TryGetValue(route.BindingId, out binding)
+                || !binding.Enabled
+                || _bindingRevisions.GetValueOrDefault(route.BindingId) != route.BindingRevision)
+            {
+                return;
+            }
+            adapter = ResolveAdapterLocked(binding.AdapterKind);
+            if (adapter is null)
                 return;
         }
 
@@ -462,9 +614,13 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
         if (string.IsNullOrWhiteSpace(replyText))
             return;
 
-        await SendOutboundAsync(
-            new ChannelOutboundMessage(route.BindingId, replyText, route.ThreadId, route.ExternalMessageId),
-            cancellationToken).ConfigureAwait(false);
+        var outbound = new ChannelOutboundMessage(
+            route.BindingId,
+            replyText,
+            route.ThreadId,
+            route.ExternalMessageId,
+            route.ChannelKey);
+        await adapter.SendAsync(binding, outbound, cancellationToken).ConfigureAwait(false);
     }
 
     public void Dispose()
@@ -505,19 +661,52 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
         return string.IsNullOrWhiteSpace(runtimeEvent.Summary) ? null : runtimeEvent.Summary;
     }
 
-    private ChannelBinding? ResolveBindingForInbound(ChannelInboundMessage message)
+    private (ChannelBinding? Binding, long Revision) ResolveBindingForInboundWithRevision(ChannelInboundMessage message)
     {
         lock (_stateLock)
         {
+            ChannelBinding? resolved;
             if (!string.IsNullOrWhiteSpace(message.BindingId))
             {
-                return _bindings.TryGetValue(message.BindingId, out var direct)
+                resolved = _bindings.TryGetValue(message.BindingId, out var direct)
                     && BindingMatches(direct, message.AdapterKind, message.ChannelKey)
                     ? direct
                     : null;
             }
-            return _bindings.Values.FirstOrDefault(b => BindingMatches(b, message.AdapterKind, message.ChannelKey));
+            else
+            {
+                resolved = _bindings.Values.FirstOrDefault(b => BindingMatches(b, message.AdapterKind, message.ChannelKey));
+            }
+            return resolved is null ? (null, 0) : (resolved, _bindingRevisions.GetValueOrDefault(resolved.BindingId));
         }
+    }
+
+    private IExternalChannelAdapter? ResolveAdapterLocked(string adapterKind)
+    {
+        if (_adapters.TryGetValue(adapterKind, out var adapter))
+            return adapter;
+        var alias = string.Equals(adapterKind, "webhook", StringComparison.OrdinalIgnoreCase)
+            ? "github"
+            : string.Equals(adapterKind, "github", StringComparison.OrdinalIgnoreCase)
+                ? "webhook"
+                : null;
+        return alias is not null && _adapters.TryGetValue(alias, out var aliased) ? aliased : null;
+    }
+
+    private void RemovePendingRepliesForBindingLocked(string bindingId)
+    {
+        if (_pendingReplies.Count == 0)
+            return;
+        List<string>? toRemove = null;
+        foreach (var (correlationId, route) in _pendingReplies)
+        {
+            if (string.Equals(route.BindingId, bindingId, StringComparison.Ordinal))
+                (toRemove ??= []).Add(correlationId);
+        }
+        if (toRemove is null)
+            return;
+        foreach (var correlationId in toRemove)
+            _pendingReplies.Remove(correlationId);
     }
 
     private static bool BindingMatches(ChannelBinding binding, string adapterKind, string? channelKey)
@@ -651,7 +840,10 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
             lock (_stateLock)
             {
                 foreach (var binding in bindingsDoc.Bindings)
+                {
                     _bindings[binding.BindingId] = binding;
+                    _bindingRevisions[binding.BindingId] = 1;
+                }
             }
         }
 
@@ -676,14 +868,29 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
         }
     }
 
-    private void PersistBindingsSync(ChannelBindingsDocument document)
+    private void PersistLatestBindingsSync(long targetRevision)
     {
         if (BindingsFilePath() is not { } path)
             return;
         _persistLock.Wait();
         try
         {
+            ChannelBindingsDocument? document = null;
+            long capturedRevision;
+            lock (_stateLock)
+            {
+                capturedRevision = _bindingsRev;
+                if (_persistedBindingsRev < targetRevision && _persistedBindingsRev < capturedRevision)
+                    document = new ChannelBindingsDocument([.. _bindings.Values]);
+            }
+            if (document is null)
+                return;
             ChannelStorage.WriteJsonAtomic(path, document, DshChannelsJsonContext.Default.ChannelBindingsDocument);
+            lock (_stateLock)
+            {
+                if (capturedRevision > _persistedBindingsRev)
+                    _persistedBindingsRev = capturedRevision;
+            }
         }
         finally
         {
@@ -691,14 +898,29 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
         }
     }
 
-    private void PersistTriggersSync(AutomationTriggersDocument document)
+    private void PersistLatestTriggersSync(long targetRevision)
     {
         if (TriggersFilePath() is not { } path)
             return;
         _persistLock.Wait();
         try
         {
+            AutomationTriggersDocument? document = null;
+            long capturedRevision;
+            lock (_stateLock)
+            {
+                capturedRevision = _triggersRev;
+                if (_persistedTriggersRev < targetRevision && _persistedTriggersRev < capturedRevision)
+                    document = new AutomationTriggersDocument([.. _triggers.Values]);
+            }
+            if (document is null)
+                return;
             ChannelStorage.WriteJsonAtomic(path, document, DshChannelsJsonContext.Default.AutomationTriggersDocument);
+            lock (_stateLock)
+            {
+                if (capturedRevision > _persistedTriggersRev)
+                    _persistedTriggersRev = capturedRevision;
+            }
         }
         finally
         {
@@ -706,14 +928,29 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
         }
     }
 
-    private async Task PersistDedupAsync(ChannelDedupDocument document, CancellationToken cancellationToken)
+    private async Task PersistLatestDedupAsync(long targetRevision, CancellationToken cancellationToken)
     {
         if (DedupFilePath() is not { } path)
             return;
         await _persistLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            ChannelDedupDocument? document = null;
+            long capturedRevision;
+            lock (_stateLock)
+            {
+                capturedRevision = _dedupRev;
+                if (_persistedDedupRev < targetRevision && _persistedDedupRev < capturedRevision)
+                    document = new ChannelDedupDocument([.. _dedupOrder]);
+            }
+            if (document is null)
+                return;
             await ChannelStorage.WriteJsonAtomicAsync(path, document, DshChannelsJsonContext.Default.ChannelDedupDocument, cancellationToken).ConfigureAwait(false);
+            lock (_stateLock)
+            {
+                if (capturedRevision > _persistedDedupRev)
+                    _persistedDedupRev = capturedRevision;
+            }
         }
         finally
         {
