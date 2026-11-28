@@ -573,6 +573,7 @@ plugins:
 #     <id>:
 #       远端 URL
 #       url:
+#       rpc_url:
 #       鉴权 token
 #       token:
 #       额外请求头
