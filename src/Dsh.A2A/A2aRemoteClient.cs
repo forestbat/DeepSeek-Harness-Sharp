@@ -53,7 +53,7 @@ public sealed class A2aRemoteClient(
 
     public async Task<A2aCardResult> CardAsync(string target, CancellationToken cancellationToken)
     {
-        var (baseUri, headers) = Resolve(target);
+        var (baseUri, headers, _) = Resolve(target);
         var card = await GetOrFetchCardAsync(baseUri, headers, cancellationToken).ConfigureAwait(false);
         return new A2aCardResult(
             true,
@@ -61,7 +61,7 @@ public sealed class A2aRemoteClient(
             card.Description,
             card.Version,
             card.Capabilities.Streaming ?? false,
-            [.. card.SupportedInterfaces.Select(entry => $"{entry.ProtocolBinding} {entry.Url}")],
+            [.. card.SupportedInterfaces.Select(entry => $"{entry.ProtocolBinding} {SanitizeEndpoint(entry.Url) ?? entry.Url}")],
             [.. card.Skills.Select(skill => $"{skill.Id}: {skill.Name}")],
             null);
     }
@@ -144,7 +144,7 @@ public sealed class A2aRemoteClient(
             _cardCache.Clear();
             return;
         }
-        var (baseUri, headers) = Resolve(target);
+        var (baseUri, headers, _) = Resolve(target);
         _cardCache.TryRemove(BuildCardCacheKey(baseUri, headers), out _);
     }
 
@@ -180,8 +180,9 @@ public sealed class A2aRemoteClient(
 
     private async Task<(AgentCard Card, A2AClient Client, HttpClient Http)> ConnectAsync(string target, CancellationToken cancellationToken)
     {
-        var (baseUri, headers) = Resolve(target);
+        var (baseUri, headers, configuredRpcUri) = Resolve(target);
         var card = await GetOrFetchCardAsync(baseUri, headers, cancellationToken).ConfigureAwait(false);
+        var rpcUri = ResolveRpcUri(baseUri, configuredRpcUri, card);
         // 协议版本从 card 自动取(如 qwen 强制要求 A2A-Version: 1.0), 用户不必手填; 显式配置则优先。
         var rpcHeaders = new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase);
         if (!rpcHeaders.ContainsKey(ProtocolVersionHeader)
@@ -189,10 +190,34 @@ public sealed class A2aRemoteClient(
             rpcHeaders[ProtocolVersionHeader] = version;
         var http = new HttpClient(_proxy.CreateHandler()) { Timeout = Timeout.InfiniteTimeSpan };
         Apply(http, rpcHeaders);
-        var rpc = card.SupportedInterfaces.FirstOrDefault()?.Url;
-        var rpcUri = string.IsNullOrWhiteSpace(rpc) ? baseUri : new Uri(rpc);
         return (card, new A2AClient(rpcUri, http), http);
     }
+
+    private static Uri ResolveRpcUri(Uri baseUri, Uri? configuredRpcUri, AgentCard card)
+    {
+        var rpc = card.SupportedInterfaces.FirstOrDefault()?.Url;
+        if (string.IsNullOrWhiteSpace(rpc))
+            return configuredRpcUri ?? baseUri;
+        if (!Uri.TryCreate(baseUri, rpc, out var resolved) || !IsHttpScheme(resolved))
+            throw new InvalidOperationException($"agent card RPC URL \"{SanitizeEndpoint(rpc) ?? rpc}\" must be a valid http(s) URL");
+        var allowed = IsSameOrigin(baseUri, resolved)
+            || (configuredRpcUri is not null && IsSameOrigin(configuredRpcUri, resolved));
+        if (!allowed)
+        {
+            throw new InvalidOperationException(
+                $"agent card RPC URL \"{SanitizeEndpoint(resolved.AbsoluteUri) ?? resolved.Authority}\" does not match allowed origin \"{SanitizeEndpoint(baseUri.AbsoluteUri)}\"");
+        }
+        return resolved;
+    }
+
+    private static bool IsSameOrigin(Uri left, Uri right)
+        => string.Equals(left.Scheme, right.Scheme, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(left.IdnHost, right.IdnHost, StringComparison.OrdinalIgnoreCase)
+            && left.Port == right.Port;
+
+    private static bool IsHttpScheme(Uri uri)
+        => string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
 
     private async Task<AgentCard> GetOrFetchCardAsync(
         Uri baseUri,
@@ -254,17 +279,18 @@ public sealed class A2aRemoteClient(
     private static async Task<AgentCard> FetchCardAsync(Uri baseUri, HttpClient http, CancellationToken cancellationToken)
     {
         var cardUri = new Uri($"{baseUri.ToString().TrimEnd('/')}/.well-known/agent-card.json");
+        var safeCardUri = SanitizeEndpoint(cardUri.AbsoluteUri) ?? cardUri.GetLeftPart(UriPartial.Path);
         var json = await http.GetStringAsync(cardUri, cancellationToken).ConfigureAwait(false);
         var node = JsonNode.Parse(json) as JsonObject
-            ?? throw new InvalidOperationException($"agent card at {cardUri} is not a JSON object");
+            ?? throw new InvalidOperationException($"agent card at {safeCardUri} is not a JSON object");
         foreach (var field in new[] { "supportedInterfaces", "skills", "defaultInputModes", "defaultOutputModes", "signatures" })
             node.TryAdd(field, new JsonArray());
         node.TryAdd("capabilities", new JsonObject());
         return JsonSerializer.Deserialize<AgentCard>(node.ToJsonString(), A2AJsonUtilities.DefaultOptions)
-            ?? throw new InvalidOperationException($"agent card at {cardUri} could not be parsed");
+            ?? throw new InvalidOperationException($"agent card at {safeCardUri} could not be parsed");
     }
 
-    private (Uri Base, Dictionary<string, string> Headers) Resolve(string target)
+    private (Uri Base, Dictionary<string, string> Headers, Uri? ConfiguredRpcUri) Resolve(string target)
     {
         if (_remotes.TryGetValue(target, out var remote) && remote.Url is { Length: > 0 } url)
         {
@@ -273,12 +299,26 @@ public sealed class A2aRemoteClient(
                 headers[name] = value;
             if (remote.Token is { Length: > 0 } token && !headers.ContainsKey("authorization"))
                 headers["authorization"] = $"Bearer {token}";
-            return (baseUri, headers);
+            Uri? configuredRpcUri = null;
+            if (!string.IsNullOrWhiteSpace(remote.RpcUrl))
+            {
+                if (!Uri.TryCreate(remote.RpcUrl, UriKind.Absolute, out var parsedRpc) || !IsHttpScheme(parsedRpc))
+                {
+                    throw new InvalidOperationException(
+                        $"a2a remote \"{target}\" rpc_url \"{SanitizeEndpoint(remote.RpcUrl) ?? remote.RpcUrl}\" is not an absolute http(s) URL");
+                }
+                configuredRpcUri = parsedRpc;
+            }
+            return (baseUri, headers, configuredRpcUri);
         }
-        if (Uri.TryCreate(target, UriKind.Absolute, out var uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
-            return Parse(target);
+        if (Uri.TryCreate(target, UriKind.Absolute, out var uri) && IsHttpScheme(uri))
+        {
+            var (baseUri, headers) = Parse(target);
+            return (baseUri, headers, null);
+        }
+        var safeTarget = SanitizeEndpoint(target) ?? target;
         throw new InvalidOperationException(
-            $"a2a target \"{target}\" is neither a configured remote nor an absolute http(s) URL"
+            $"a2a target \"{safeTarget}\" is neither a configured remote nor an absolute http(s) URL"
             + (_remotes.Count > 0 ? $" (configured: {string.Join(", ", _remotes.Keys)})" : ""));
     }
 
@@ -288,7 +328,8 @@ public sealed class A2aRemoteClient(
      */
     private static (Uri Base, Dictionary<string, string> Headers) Parse(string raw)
     {
-        var uri = new Uri(raw);
+        if (!Uri.TryCreate(raw, UriKind.Absolute, out var uri) || !IsHttpScheme(uri))
+            throw new InvalidOperationException($"invalid a2a URL \"{SanitizeEndpoint(raw) ?? raw}\"");
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var query = uri.Query.StartsWith('?') ? uri.Query[1..] : uri.Query;
         foreach (var pair in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
