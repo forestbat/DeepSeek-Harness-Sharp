@@ -31,6 +31,9 @@ public sealed record DiscoveredAgentRowViewModel(
 /** Workbench view model for 0.5.0 persistent agents, rooms, discovery/trust and external channels. */
 public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
 {
+    private const int RoomMessagePageSize = 100;
+    private const int MaxDisplayedRoomMessages = 200;
+
     private readonly IWorkspaceClient? _workspace;
     private readonly FleetWorkspace? _fleet;
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
@@ -39,9 +42,19 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
     private CancellationTokenSource? _lifetime = new();
     private int _activeOperations;
     private bool _resourcesDisposed;
+    private long _machineGeneration;
+    private IWorkspaceMesh? _activeMesh;
+    private CancellationTokenSource? _refreshCts;
+    private long _roomLoadGeneration;
+    private CancellationTokenSource? _roomLoadCts;
+    private bool _suppressRoomSelectionLoad;
+    private bool _suppressMachineSelectionRefresh;
+    private string? _loadedRoomId;
+    private long _roomLastSeq;
     private IWorkspaceMesh? _directMesh;
     private IWorkspaceHost? _directHost;
     private IWorkspaceMesh? _watchedMesh;
+    private long _watchedGeneration;
     private CancellationTokenSource? _watchCancellation;
     private volatile bool _disposed;
 
@@ -115,152 +128,191 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
     /** Binds directly to a connected mesh capability (useful for tests and standalone hosts). */
     public void AttachMesh(IWorkspaceMesh? mesh, string machineName = MachineSpec.LocalName, IWorkspaceHost? host = null)
     {
-        StopWatch();
+        ResetMachineScope();
         _directMesh = mesh;
         _directHost = host;
+        _activeMesh = mesh;
         if (!MachineNames.Contains(machineName))
             MachineNames.Add(machineName);
-        SelectedMachine = machineName;
+        _suppressMachineSelectionRefresh = true;
+        try
+        {
+            SelectedMachine = machineName;
+        }
+        finally
+        {
+            _suppressMachineSelectionRefresh = false;
+        }
         IsConnected = mesh is not null;
         if (mesh is not null)
-            StartWatch(mesh);
+            StartWatch(mesh, Volatile.Read(ref _machineGeneration));
     }
 
     partial void OnSelectedMachineChanged(string value)
     {
-        if (_disposed || _directMesh is not null)
+        if (_disposed || _directMesh is not null || _suppressMachineSelectionRefresh)
             return;
-        StopWatch();
+        ResetMachineScope();
         _ = RefreshAsync(CancellationToken.None);
     }
 
     partial void OnSelectedRoomChanged(CollaborationRoom? value)
     {
-        if (_disposed || value is null)
-        {
-            RoomMessages.Clear();
+        if (_disposed || _suppressRoomSelectionLoad)
             return;
-        }
+        CancelRoomLoad();
+        RoomMessages.Clear();
+        _loadedRoomId = null;
+        _roomLastSeq = 0;
+        if (value is null)
+            return;
         _ = LoadRoomMessagesAsync(value.Id.Value, CancellationToken.None);
     }
 
     [RelayCommand]
     private async Task RefreshAsync(CancellationToken cancellationToken)
     {
-        if (!TryBeginOperation(cancellationToken, out var linked))
+        CancellationTokenSource refreshLinked;
+        long generation;
+        string machineName;
+        lock (_lifecycleGate)
+        {
+            if (_disposed || _lifetime is null)
+                return;
+            _refreshCts ??= new CancellationTokenSource();
+            generation = _machineGeneration;
+            machineName = SelectedMachine;
+            refreshLinked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _refreshCts.Token);
+        }
+        if (!TryBeginOperation(refreshLinked.Token, out var linked))
+        {
+            refreshLinked.Dispose();
             return;
+        }
         var gateAcquired = false;
         var busySet = false;
         try
         {
             await _refreshGate.WaitAsync(linked.Token);
             gateAcquired = true;
-            if (_disposed)
+            if (!IsMachineCurrent(generation, machineName))
                 return;
             await InvokeOnUiAsync(() =>
             {
-                if (_disposed)
+                if (!IsMachineCurrent(generation, machineName))
                     return;
                 IsBusy = true;
                 busySet = true;
             });
-            if (!busySet || _disposed)
+            if (!busySet || !IsMachineCurrent(generation, machineName))
                 return;
 
-            var machineName = SelectedMachine;
-            var (mesh, host) = await ResolveMeshAsync(linked.Token);
-            if (_disposed)
+            var (mesh, host) = await ResolveMeshAsync(machineName, linked.Token);
+            if (!IsMachineCurrent(generation, machineName))
                 return;
             if (mesh is null)
             {
                 await InvokeOnUiAsync(() =>
                 {
-                    if (_disposed)
+                    if (!IsMachineCurrent(generation, machineName))
                         return;
-                    StopWatch();
+                    ResetMachineScope();
                     IsConnected = false;
                     Status = $"{machineName} 未连接或不支持 0.5.0 智能体网络能力。";
                 });
                 return;
             }
+
+            string? discoveryQuery = null;
+            string? selectedRoomId = null;
+            long afterSeq = 0;
+            var isSameLoadedRoom = false;
             await InvokeOnUiAsync(() =>
             {
-                if (_disposed)
+                if (!IsMachineCurrent(generation, machineName))
                     return;
+                _activeMesh = mesh;
                 IsConnected = true;
-                StartWatch(mesh);
+                StartWatch(mesh, generation);
+                discoveryQuery = string.IsNullOrWhiteSpace(DiscoveryQuery) ? null : DiscoveryQuery.Trim();
+                if (SelectedRoom is { } room)
+                {
+                    selectedRoomId = room.Id.Value;
+                    isSameLoadedRoom = string.Equals(_loadedRoomId, selectedRoomId, StringComparison.Ordinal);
+                    afterSeq = isSameLoadedRoom ? _roomLastSeq : 0;
+                }
             });
+            if (!IsMachineCurrent(generation, machineName))
+                return;
 
             var supportsMesh = host?.Supports(MeshProtocol.CapabilityMesh) ?? true;
             var supportsRooms = host?.Supports(MeshProtocol.CapabilityRooms) ?? true;
             var supportsDiscovery = host?.Supports(MeshProtocol.CapabilityDiscovery) ?? true;
             var supportsChannels = host?.Supports(MeshProtocol.CapabilityChannels) ?? true;
 
+            IReadOnlyList<AgentProfile>? agents = null;
+            IReadOnlyList<RemoteExecutionTarget>? targets = null;
             if (supportsMesh)
             {
-                var agents = await TryCallAsync(() => mesh.ListAgentsAsync(linked.Token), []);
-                var targets = await TryCallAsync(() => mesh.ListTargetsAsync(linked.Token), []);
-                await InvokeOnUiAsync(() =>
-                {
-                    if (_disposed)
-                        return;
-                    SyncAgents(agents);
-                    SyncCollection(Targets, targets);
-                });
+                agents = await TryCallAsync(() => mesh.ListAgentsAsync(linked.Token), []);
+                targets = await TryCallAsync(() => mesh.ListTargetsAsync(linked.Token), []);
             }
+
+            IReadOnlyList<CollaborationRoom>? rooms = null;
+            List<RoomMessage>? roomMessages = null;
             if (supportsRooms)
             {
-                var rooms = await TryCallAsync(() => mesh.ListRoomsAsync(linked.Token), []);
-                CollaborationRoom? selectedRoom = null;
-                await InvokeOnUiAsync(() =>
+                rooms = await TryCallAsync(() => mesh.ListRoomsAsync(linked.Token), []);
+                if (selectedRoomId is not null
+                    && rooms.Any(room => string.Equals(room.Id.Value, selectedRoomId, StringComparison.Ordinal)))
                 {
-                    if (_disposed)
-                        return;
-                    SyncRooms(rooms);
-                    selectedRoom = SelectedRoom;
-                });
-                if (selectedRoom is { } room && !_disposed)
-                {
-                    var messages = await TryCallAsync(() => mesh.ReadRoomMessagesAsync(room.Id.Value, cancellationToken: linked.Token), []);
-                    await InvokeOnUiAsync(() =>
-                    {
-                        if (_disposed)
-                            return;
-                        SyncCollection(RoomMessages, messages);
-                    });
+                    roomMessages = await TryCallAsync(
+                        () => FetchRoomMessagesSinceAsync(mesh, selectedRoomId, afterSeq, linked.Token),
+                        []);
                 }
             }
+
+            IReadOnlyList<DiscoveredAgentCard>? cards = null;
+            IReadOnlyList<AgentTrustRecord>? trust = null;
             if (supportsDiscovery)
             {
-                var rawQuery = "";
-                await InvokeOnUiAsync(() => rawQuery = DiscoveryQuery);
-                var query = string.IsNullOrWhiteSpace(rawQuery) ? null : rawQuery.Trim();
-                var cards = await TryCallAsync(() => mesh.DiscoverAgentsAsync(query, linked.Token), []);
-                var trust = await TryCallAsync(() => mesh.ListTrustAsync(linked.Token), []);
-                await InvokeOnUiAsync(() =>
-                {
-                    if (_disposed)
-                        return;
-                    SyncDiscovery(cards, trust);
-                });
+                cards = await TryCallAsync(() => mesh.DiscoverAgentsAsync(discoveryQuery, linked.Token), []);
+                trust = await TryCallAsync(() => mesh.ListTrustAsync(linked.Token), []);
             }
+
+            IReadOnlyList<ChannelBinding>? channels = null;
+            IReadOnlyList<AutomationTriggerRule>? triggers = null;
             if (supportsChannels)
             {
-                var channels = await TryCallAsync(() => mesh.ListChannelsAsync(linked.Token), []);
-                var triggers = await TryCallAsync(() => mesh.ListTriggersAsync(linked.Token), []);
-                await InvokeOnUiAsync(() =>
-                {
-                    if (_disposed)
-                        return;
-                    SyncCollection(Channels, channels);
-                    SyncCollection(Triggers, triggers);
-                });
+                channels = await TryCallAsync(() => mesh.ListChannelsAsync(linked.Token), []);
+                triggers = await TryCallAsync(() => mesh.ListTriggersAsync(linked.Token), []);
             }
+
             await InvokeOnUiAsync(() =>
             {
-                if (_disposed)
+                if (!IsMachineCurrent(generation, machineName))
                     return;
-                Status = $"已同步 {SelectedMachine}：Agents={Agents.Count}, Rooms={Rooms.Count}, Discovered={DiscoveredAgents.Count}, Channels={Channels.Count}";
+                if (agents is not null)
+                    SyncAgents(agents);
+                if (targets is not null)
+                    SyncCollection(Targets, targets);
+                if (rooms is not null)
+                {
+                    SyncRooms(rooms);
+                    if (selectedRoomId is not null
+                        && roomMessages is not null
+                        && string.Equals(SelectedRoom?.Id.Value, selectedRoomId, StringComparison.Ordinal))
+                    {
+                        ApplyRoomMessages(selectedRoomId, roomMessages, replace: !isSameLoadedRoom);
+                    }
+                }
+                if (cards is not null && trust is not null)
+                    SyncDiscovery(cards, trust);
+                if (channels is not null)
+                    SyncCollection(Channels, channels);
+                if (triggers is not null)
+                    SyncCollection(Triggers, triggers);
+                Status = $"已同步 {machineName}：Agents={Agents.Count}, Rooms={Rooms.Count}, Discovered={DiscoveredAgents.Count}, Channels={Channels.Count}";
             });
         }
         catch (OperationCanceledException) when (linked.IsCancellationRequested)
@@ -271,7 +323,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
             if (!_disposed && !linked.IsCancellationRequested)
                 await InvokeOnUiAsync(() =>
                 {
-                    if (!_disposed)
+                    if (IsMachineCurrent(generation, machineName))
                         Status = $"刷新失败：{error.Message}";
                 });
         }
@@ -290,6 +342,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
             {
                 if (gateAcquired)
                     _refreshGate.Release();
+                refreshLinked.Dispose();
                 EndOperation(linked);
             }
         }
@@ -306,13 +359,13 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
         var name = NewAgentName.Trim();
         var description = string.IsNullOrWhiteSpace(NewAgentDescription) ? null : NewAgentDescription.Trim();
         var backendKind = NewAgentBackendKind;
-        await ExecuteMeshMutationAsync(async (mesh, ct) =>
+        await ExecuteMeshMutationAsync(async (mesh, generation, ct) =>
         {
             var created = await mesh.CreateAgentAsync(new AgentProfileRegistration(name, description, backendKind), ct);
             var (agents, rooms) = await FetchAgentsAndRoomsAsync(mesh, ct);
             await InvokeOnUiAsync(() =>
             {
-                if (_disposed)
+                if (!IsMutationCurrent(generation, mesh))
                     return;
                 NewAgentName = "";
                 NewAgentDescription = "";
@@ -333,13 +386,18 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
             Status = "请先选择一个智能体。";
             return Task.CompletedTask;
         }
-        return ExecuteMeshMutationAsync(async (mesh, ct) =>
+        if (!Agents.Any(item => item.AgentId == agent.AgentId))
+        {
+            Status = "所选智能体已不在当前列表中。";
+            return Task.CompletedTask;
+        }
+        return ExecuteMeshMutationAsync(async (mesh, generation, ct) =>
         {
             var woken = await mesh.WakeAgentAsync(agent.AgentId.Value, ct);
             var (agents, rooms) = await FetchAgentsAndRoomsAsync(mesh, ct);
             await InvokeOnUiAsync(() =>
             {
-                if (_disposed)
+                if (!IsMutationCurrent(generation, mesh))
                     return;
                 SyncAgents(agents);
                 SyncRooms(rooms);
@@ -358,13 +416,18 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
             Status = "请先选择一个智能体。";
             return Task.CompletedTask;
         }
-        return ExecuteMeshMutationAsync(async (mesh, ct) =>
+        if (!Agents.Any(item => item.AgentId == agent.AgentId))
+        {
+            Status = "所选智能体已不在当前列表中。";
+            return Task.CompletedTask;
+        }
+        return ExecuteMeshMutationAsync(async (mesh, generation, ct) =>
         {
             await mesh.SuspendAgentAsync(agent.AgentId.Value, ct);
             var (agents, rooms) = await FetchAgentsAndRoomsAsync(mesh, ct);
             await InvokeOnUiAsync(() =>
             {
-                if (_disposed)
+                if (!IsMutationCurrent(generation, mesh))
                     return;
                 SyncAgents(agents);
                 SyncRooms(rooms);
@@ -389,7 +452,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
         }
         var text = AgentMessageText.Trim();
         var intent = AgentMessageIntent;
-        return ExecuteMeshMutationAsync(async (mesh, ct) =>
+        return ExecuteMeshMutationAsync(async (mesh, generation, ct) =>
         {
             var result = await mesh.SendToAgentAsync(new RemoteMeshSendRequest(
                 agent.AgentId.Value,
@@ -398,7 +461,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
                 agent.ActiveSessionId?.Value), ct);
             await InvokeOnUiAsync(() =>
             {
-                if (_disposed)
+                if (!IsMutationCurrent(generation, mesh))
                     return;
                 AgentMessageText = "";
                 LastDeliverySummary = $"{result.Status} ({result.EnvelopeId})";
@@ -416,13 +479,13 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
             return Task.CompletedTask;
         }
         var roomName = NewRoomName.Trim();
-        return ExecuteMeshMutationAsync(async (mesh, ct) =>
+        return ExecuteMeshMutationAsync(async (mesh, generation, ct) =>
         {
             var created = await mesh.CreateRoomAsync(roomName, new RoomPolicy(), ct);
             var (agents, rooms) = await FetchAgentsAndRoomsAsync(mesh, ct);
             await InvokeOnUiAsync(() =>
             {
-                if (_disposed)
+                if (!IsMutationCurrent(generation, mesh))
                     return;
                 NewRoomName = "";
                 SyncAgents(agents);
@@ -442,12 +505,12 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
             return Task.CompletedTask;
         }
         var role = InviteRole;
-        return ExecuteMeshMutationAsync(async (mesh, ct) =>
+        return ExecuteMeshMutationAsync(async (mesh, generation, ct) =>
         {
             var invite = await mesh.CreateInviteAsync(room.Id.Value, role, cancellationToken: ct);
             await InvokeOnUiAsync(() =>
             {
-                if (_disposed)
+                if (!IsMutationCurrent(generation, mesh))
                     return;
                 LatestInviteToken = invite.Token;
                 Status = $"已生成 {role} 邀请令牌。";
@@ -464,13 +527,13 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
             return Task.CompletedTask;
         }
         var token = JoinToken.Trim();
-        return ExecuteMeshMutationAsync(async (mesh, ct) =>
+        return ExecuteMeshMutationAsync(async (mesh, generation, ct) =>
         {
             var joined = await mesh.JoinRoomAsync(token, cancellationToken: ct);
             var (agents, rooms) = await FetchAgentsAndRoomsAsync(mesh, ct);
             await InvokeOnUiAsync(() =>
             {
-                if (_disposed)
+                if (!IsMutationCurrent(generation, mesh))
                     return;
                 JoinToken = "";
                 SyncAgents(agents);
@@ -496,16 +559,29 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
         }
         var body = RoomMessageText.Trim();
         var target = string.IsNullOrWhiteSpace(RoomTargetAgentId) ? null : RoomTargetAgentId.Trim();
-        return ExecuteMeshMutationAsync(async (mesh, ct) =>
+        return ExecuteMeshMutationAsync(async (mesh, generation, ct) =>
         {
             await mesh.PostRoomMessageAsync(room.Id.Value, body, target, cancellationToken: ct);
-            var messages = await mesh.ReadRoomMessagesAsync(room.Id.Value, cancellationToken: ct);
+            long afterSeq = 0;
             await InvokeOnUiAsync(() =>
             {
-                if (_disposed)
+                if (!IsMutationCurrent(generation, mesh))
                     return;
                 RoomMessageText = "";
-                SyncCollection(RoomMessages, messages);
+                if (string.Equals(_loadedRoomId, room.Id.Value, StringComparison.Ordinal))
+                    afterSeq = _roomLastSeq;
+            });
+            if (!IsMutationCurrent(generation, mesh) || !string.Equals(SelectedRoom?.Id.Value, room.Id.Value, StringComparison.Ordinal))
+                return;
+            var messages = await FetchRoomMessagesSinceAsync(mesh, room.Id.Value, afterSeq, ct);
+            await InvokeOnUiAsync(() =>
+            {
+                if (!IsMutationCurrent(generation, mesh))
+                    return;
+                if (!string.Equals(SelectedRoom?.Id.Value, room.Id.Value, StringComparison.Ordinal))
+                    return;
+                var replace = !string.Equals(_loadedRoomId, room.Id.Value, StringComparison.Ordinal);
+                ApplyRoomMessages(room.Id.Value, messages, replace);
                 Status = $"已在房间 {room.Name} 发送消息。";
             });
         }, cancellationToken);
@@ -515,13 +591,13 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
     private Task DiscoverAsync(CancellationToken cancellationToken)
     {
         var query = string.IsNullOrWhiteSpace(DiscoveryQuery) ? null : DiscoveryQuery.Trim();
-        return ExecuteMeshMutationAsync(async (mesh, ct) =>
+        return ExecuteMeshMutationAsync(async (mesh, generation, ct) =>
         {
             var cards = await mesh.DiscoverAgentsAsync(query, ct);
             var trust = await mesh.ListTrustAsync(ct);
             await InvokeOnUiAsync(() =>
             {
-                if (_disposed)
+                if (!IsMutationCurrent(generation, mesh))
                     return;
                 SyncDiscovery(cards, trust);
                 Status = $"已发现 {DiscoveredAgents.Count} 个智能体名片。";
@@ -538,6 +614,11 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
             Status = "请先选择一个已发现的智能体。";
             return Task.CompletedTask;
         }
+        if (!DiscoveredAgents.Any(item => string.Equals(item.CardId, row.CardId, StringComparison.Ordinal)))
+        {
+            Status = "所选已发现智能体已不在当前列表中。";
+            return Task.CompletedTask;
+        }
         var permissions = new AgentTrustPermissions(
             AllowMessaging,
             AllowTaskDelegation,
@@ -546,14 +627,14 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
             AllowFileAccess,
             AllowToolControl);
         var query = string.IsNullOrWhiteSpace(DiscoveryQuery) ? null : DiscoveryQuery.Trim();
-        return ExecuteMeshMutationAsync(async (mesh, ct) =>
+        return ExecuteMeshMutationAsync(async (mesh, generation, ct) =>
         {
             var record = await mesh.GrantTrustAsync(row.CardId, permissions, cancellationToken: ct);
             var cards = await mesh.DiscoverAgentsAsync(query, ct);
             var trust = await mesh.ListTrustAsync(ct);
             await InvokeOnUiAsync(() =>
             {
-                if (_disposed)
+                if (!IsMutationCurrent(generation, mesh))
                     return;
                 SyncDiscovery(cards, trust);
                 Status = $"已授予 {record.Name} 信任权限 ({record.Status})。";
@@ -570,15 +651,20 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
             Status = "请先选择一个已发现的智能体。";
             return Task.CompletedTask;
         }
+        if (!DiscoveredAgents.Any(item => string.Equals(item.CardId, row.CardId, StringComparison.Ordinal)))
+        {
+            Status = "所选已发现智能体已不在当前列表中。";
+            return Task.CompletedTask;
+        }
         var query = string.IsNullOrWhiteSpace(DiscoveryQuery) ? null : DiscoveryQuery.Trim();
-        return ExecuteMeshMutationAsync(async (mesh, ct) =>
+        return ExecuteMeshMutationAsync(async (mesh, generation, ct) =>
         {
             var record = await mesh.RevokeTrustAsync(row.CardId, cancellationToken: ct);
             var cards = await mesh.DiscoverAgentsAsync(query, ct);
             var trust = await mesh.ListTrustAsync(ct);
             await InvokeOnUiAsync(() =>
             {
-                if (_disposed)
+                if (!IsMutationCurrent(generation, mesh))
                     return;
                 SyncDiscovery(cards, trust);
                 Status = $"已撤销 {record.Name} 的信任 ({record.Status})。";
@@ -599,7 +685,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
         var targetAgentId = AgentId.Create(ChannelTargetAgentId.Trim());
         var targetRoomId = SelectedRoom?.Id;
         var outboundUrl = string.IsNullOrWhiteSpace(ChannelOutboundUrl) ? null : ChannelOutboundUrl.Trim();
-        return ExecuteMeshMutationAsync(async (mesh, ct) =>
+        return ExecuteMeshMutationAsync(async (mesh, generation, ct) =>
         {
             var binding = new ChannelBinding(
                 $"bind-{Guid.NewGuid():N}",
@@ -613,7 +699,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
             var channels = await mesh.ListChannelsAsync(ct);
             await InvokeOnUiAsync(() =>
             {
-                if (_disposed)
+                if (!IsMutationCurrent(generation, mesh))
                     return;
                 ChannelKey = "";
                 SyncCollection(Channels, channels);
@@ -624,18 +710,25 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
 
     private async Task LoadRoomMessagesAsync(string roomId, CancellationToken cancellationToken)
     {
-        if (!TryBeginOperation(cancellationToken, out var linked))
+        var (machineGen, roomGen, machineName, boundMesh, roomLoadLinked) = BeginRoomLoadScope(cancellationToken);
+        if (roomLoadLinked is null)
             return;
+        if (!TryBeginOperation(roomLoadLinked.Token, out var linked))
+        {
+            roomLoadLinked.Dispose();
+            return;
+        }
         try
         {
-            var (mesh, _) = await ResolveMeshAsync(linked.Token);
-            if (mesh is null || _disposed)
+            var mesh = boundMesh ?? (await ResolveMeshAsync(machineName, linked.Token)).Mesh;
+            if (mesh is null || !IsRoomLoadCurrent(machineGen, roomGen, roomId, mesh))
                 return;
-            var messages = await mesh.ReadRoomMessagesAsync(roomId, cancellationToken: linked.Token);
+            var messages = await FetchRoomMessagesSinceAsync(mesh, roomId, 0, linked.Token);
             await InvokeOnUiAsync(() =>
             {
-                if (!_disposed)
-                    SyncCollection(RoomMessages, messages);
+                if (!IsRoomLoadCurrent(machineGen, roomGen, roomId, mesh))
+                    return;
+                ApplyRoomMessages(roomId, messages, replace: true);
             });
         }
         catch (OperationCanceledException) when (linked.IsCancellationRequested)
@@ -646,45 +739,64 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
             if (!_disposed && !linked.IsCancellationRequested)
                 await InvokeOnUiAsync(() =>
                 {
-                    if (!_disposed)
+                    if (!_disposed && machineGen == Volatile.Read(ref _machineGeneration) && roomGen == Volatile.Read(ref _roomLoadGeneration))
                         Status = $"加载房间消息失败：{error.Message}";
                 });
         }
         finally
         {
+            roomLoadLinked.Dispose();
             EndOperation(linked);
         }
     }
 
-    private async Task ExecuteMeshMutationAsync(Func<IWorkspaceMesh, CancellationToken, Task> action, CancellationToken cancellationToken)
+    private async Task ExecuteMeshMutationAsync(Func<IWorkspaceMesh, long, CancellationToken, Task> action, CancellationToken cancellationToken)
     {
         if (!TryBeginOperation(cancellationToken, out var linked))
             return;
         var busySet = false;
+        long generation = 0;
+        var machineName = "";
         try
         {
+            IWorkspaceMesh? boundMesh = null;
             await InvokeOnUiAsync(() =>
             {
                 if (_disposed)
                     return;
+                generation = Volatile.Read(ref _machineGeneration);
+                machineName = SelectedMachine;
+                boundMesh = _activeMesh;
                 IsBusy = true;
                 busySet = true;
             });
-            if (!busySet || _disposed)
+            if (!busySet || !IsMachineCurrent(generation, machineName))
                 return;
-            var (mesh, _) = await ResolveMeshAsync(linked.Token);
-            if (_disposed)
-                return;
-            if (mesh is null)
+            if (boundMesh is null)
+            {
+                var (resolved, _) = await ResolveMeshAsync(machineName, linked.Token);
+                if (!IsMachineCurrent(generation, machineName))
+                    return;
+                boundMesh = resolved;
+                if (boundMesh is not null)
+                {
+                    await InvokeOnUiAsync(() =>
+                    {
+                        if (IsMachineCurrent(generation, machineName) && _activeMesh is null)
+                            _activeMesh = boundMesh;
+                    });
+                }
+            }
+            if (boundMesh is null)
             {
                 await InvokeOnUiAsync(() =>
                 {
-                    if (!_disposed)
-                        Status = $"{SelectedMachine} 未连接或不支持智能体网络。";
+                    if (IsMachineCurrent(generation, machineName))
+                        Status = $"{machineName} 未连接或不支持智能体网络。";
                 });
                 return;
             }
-            await action(mesh, linked.Token);
+            await action(boundMesh, generation, linked.Token);
         }
         catch (OperationCanceledException) when (linked.IsCancellationRequested)
         {
@@ -694,7 +806,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
             if (!_disposed && !linked.IsCancellationRequested)
                 await InvokeOnUiAsync(() =>
                 {
-                    if (!_disposed)
+                    if (IsMachineCurrent(generation, machineName))
                         Status = $"操作失败：{error.Message}";
                 });
         }
@@ -716,6 +828,34 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
         }
     }
 
+    private static async Task<List<RoomMessage>> FetchRoomMessagesSinceAsync(
+        IWorkspaceMesh mesh,
+        string roomId,
+        long afterSeq,
+        CancellationToken ct)
+    {
+        List<RoomMessage> window = [];
+        var cursor = afterSeq;
+        while (true)
+        {
+            var page = await mesh.ReadRoomMessagesAsync(roomId, cursor, RoomMessagePageSize, ct).ConfigureAwait(false);
+            if (page.Count == 0)
+                break;
+            foreach (var message in page)
+            {
+                if (message.Seq > cursor)
+                    window.Add(message);
+            }
+            if (window.Count > MaxDisplayedRoomMessages)
+                window.RemoveRange(0, window.Count - MaxDisplayedRoomMessages);
+            var lastSeq = page[^1].Seq;
+            if (page.Count != RoomMessagePageSize || lastSeq <= cursor)
+                break;
+            cursor = lastSeq;
+        }
+        return window;
+    }
+
     private static async Task<(IReadOnlyList<AgentProfile> Agents, IReadOnlyList<CollaborationRoom> Rooms)> FetchAgentsAndRoomsAsync(
         IWorkspaceMesh mesh,
         CancellationToken cancellationToken)
@@ -725,11 +865,11 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
         return (agents, rooms);
     }
 
-    private async Task<(IWorkspaceMesh? Mesh, IWorkspaceHost? Host)> ResolveMeshAsync(CancellationToken cancellationToken)
+    private async Task<(IWorkspaceMesh? Mesh, IWorkspaceHost? Host)> ResolveMeshAsync(string machineName, CancellationToken cancellationToken)
     {
         if (_directMesh is not null)
             return (_directMesh, _directHost);
-        var machine = CurrentWorkspace?.Find(SelectedMachine);
+        var machine = CurrentWorkspace?.Find(machineName);
         if (machine is null || machine.State != MachineConnectionState.Connected)
             return (null, null);
         var lease = await machine.WaitConnectedAsync(cancellationToken).ConfigureAwait(false);
@@ -748,21 +888,22 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
         }
     }
 
-    private void StartWatch(IWorkspaceMesh mesh)
+    private void StartWatch(IWorkspaceMesh mesh, long generation)
     {
         CancellationTokenSource signal;
         lock (_watchGate)
         {
-            if (_disposed)
+            if (_disposed || generation != Volatile.Read(ref _machineGeneration))
                 return;
-            if (ReferenceEquals(_watchedMesh, mesh) && _watchCancellation is not null)
+            if (ReferenceEquals(_watchedMesh, mesh) && _watchCancellation is not null && _watchedGeneration == generation)
                 return;
             StopWatchLocked();
             _watchedMesh = mesh;
+            _watchedGeneration = generation;
             signal = new CancellationTokenSource();
             _watchCancellation = signal;
         }
-        _ = WatchMeshChangesAsync(mesh, signal);
+        _ = WatchMeshChangesAsync(mesh, generation, signal);
     }
 
     private void StopWatch()
@@ -780,14 +921,51 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
         signal.Cancel();
     }
 
-    private async Task WatchMeshChangesAsync(IWorkspaceMesh mesh, CancellationTokenSource signal)
+    private async Task WatchMeshChangesAsync(IWorkspaceMesh mesh, long generation, CancellationTokenSource signal)
     {
         try
         {
             await foreach (var change in mesh.MeshChangesAsync(signal.Token).ConfigureAwait(false))
             {
-                if (change.Snapshot is { } snapshot)
-                    RunOnUi(() => ApplySnapshot(snapshot));
+                if (!IsWatchCurrent(mesh, generation, signal))
+                    break;
+                string? roomIdToTail = null;
+                long afterSeq = 0;
+                await InvokeOnUiAsync(() =>
+                {
+                    if (!IsWatchCurrent(mesh, generation, signal))
+                        return;
+                    if (change.Snapshot is { } snapshot)
+                        ApplySnapshot(snapshot);
+                    if (change.Area is "rooms" or "snapshot"
+                        && SelectedRoom is { } room
+                        && (change.Area == "snapshot"
+                            || string.IsNullOrEmpty(change.EntityId)
+                            || string.Equals(change.EntityId, room.Id.Value, StringComparison.Ordinal)))
+                    {
+                        roomIdToTail = room.Id.Value;
+                        afterSeq = string.Equals(_loadedRoomId, room.Id.Value, StringComparison.Ordinal) ? _roomLastSeq : 0;
+                    }
+                }).ConfigureAwait(false);
+
+                if (roomIdToTail is not null && IsWatchCurrent(mesh, generation, signal))
+                {
+                    var messages = await TryCallAsync(
+                        () => FetchRoomMessagesSinceAsync(mesh, roomIdToTail, afterSeq, signal.Token),
+                        []).ConfigureAwait(false);
+                    if (messages.Count > 0 && IsWatchCurrent(mesh, generation, signal))
+                    {
+                        await InvokeOnUiAsync(() =>
+                        {
+                            if (!IsWatchCurrent(mesh, generation, signal))
+                                return;
+                            if (!string.Equals(SelectedRoom?.Id.Value, roomIdToTail, StringComparison.Ordinal))
+                                return;
+                            var replace = !string.Equals(_loadedRoomId, roomIdToTail, StringComparison.Ordinal);
+                            ApplyRoomMessages(roomIdToTail, messages, replace);
+                        }).ConfigureAwait(false);
+                    }
+                }
             }
         }
         catch (Exception error) when (error is OperationCanceledException or IOException or ObjectDisposedException or JsonRpcException or RemoteInvocationException)
@@ -832,10 +1010,174 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
 
     private void SyncRooms(IReadOnlyList<CollaborationRoom> rooms)
     {
-        var selectedId = SelectedRoom?.Id;
-        SyncCollection(Rooms, rooms);
-        if (selectedId is { } id)
-            SelectedRoom = Rooms.FirstOrDefault(room => room.Id == id);
+        var previousId = SelectedRoom?.Id;
+        _suppressRoomSelectionLoad = true;
+        try
+        {
+            SyncCollection(Rooms, rooms);
+            if (previousId is { } id)
+                SelectedRoom = Rooms.FirstOrDefault(room => room.Id == id);
+            else
+                SelectedRoom = null;
+        }
+        finally
+        {
+            _suppressRoomSelectionLoad = false;
+        }
+        var currentId = SelectedRoom?.Id;
+        if (currentId != previousId)
+        {
+            CancelRoomLoad();
+            RoomMessages.Clear();
+            _loadedRoomId = null;
+            _roomLastSeq = 0;
+            if (currentId is { } nextId)
+                _ = LoadRoomMessagesAsync(nextId.Value, CancellationToken.None);
+        }
+    }
+
+    private void ApplyRoomMessages(string roomId, IReadOnlyList<RoomMessage> messages, bool replace)
+    {
+        if (replace)
+        {
+            RoomMessages.Clear();
+            _loadedRoomId = roomId;
+            _roomLastSeq = 0;
+        }
+        var seen = RoomMessages.Select(item => item.Seq).ToHashSet();
+        foreach (var message in messages)
+        {
+            if (seen.Add(message.Seq))
+                RoomMessages.Add(message);
+            if (message.Seq > _roomLastSeq)
+                _roomLastSeq = message.Seq;
+        }
+        while (RoomMessages.Count > MaxDisplayedRoomMessages)
+            RoomMessages.RemoveAt(0);
+        _loadedRoomId = roomId;
+    }
+
+    private void ResetMachineScope()
+    {
+        CancellationTokenSource? refreshCts;
+        CancellationTokenSource? roomLoadCts;
+        lock (_lifecycleGate)
+        {
+            _machineGeneration++;
+            _roomLoadGeneration++;
+            refreshCts = _refreshCts;
+            _refreshCts = null;
+            roomLoadCts = _roomLoadCts;
+            _roomLoadCts = null;
+        }
+        CancelAndDispose(refreshCts);
+        CancelAndDispose(roomLoadCts);
+        StopWatch();
+        _activeMesh = null;
+        _suppressRoomSelectionLoad = true;
+        try
+        {
+            Agents.Clear();
+            Targets.Clear();
+            Rooms.Clear();
+            RoomMessages.Clear();
+            DiscoveredAgents.Clear();
+            TrustRecords.Clear();
+            Channels.Clear();
+            Triggers.Clear();
+            SelectedAgent = null;
+            SelectedRoom = null;
+            SelectedDiscoveredAgent = null;
+            LatestInviteToken = "";
+            LastDeliverySummary = "";
+            _loadedRoomId = null;
+            _roomLastSeq = 0;
+        }
+        finally
+        {
+            _suppressRoomSelectionLoad = false;
+        }
+    }
+
+    private (long MachineGen, long RoomGen, string MachineName, IWorkspaceMesh? BoundMesh, CancellationTokenSource? RoomLoadLinked)
+        BeginRoomLoadScope(CancellationToken external)
+    {
+        CancellationTokenSource? previous = null;
+        CancellationTokenSource? linked = null;
+        long machineGen = 0;
+        long roomGen = 0;
+        var machineName = "";
+        IWorkspaceMesh? boundMesh = null;
+        lock (_lifecycleGate)
+        {
+            if (!_disposed && _lifetime is not null)
+            {
+                _roomLoadGeneration++;
+                machineGen = _machineGeneration;
+                roomGen = _roomLoadGeneration;
+                machineName = SelectedMachine;
+                boundMesh = _activeMesh;
+                previous = _roomLoadCts;
+                _roomLoadCts = new CancellationTokenSource();
+                linked = CancellationTokenSource.CreateLinkedTokenSource(external, _roomLoadCts.Token);
+            }
+        }
+        CancelAndDispose(previous);
+        return (machineGen, roomGen, machineName, boundMesh, linked);
+    }
+
+    private void CancelRoomLoad()
+    {
+        CancellationTokenSource? previous;
+        lock (_lifecycleGate)
+        {
+            _roomLoadGeneration++;
+            previous = _roomLoadCts;
+            _roomLoadCts = null;
+        }
+        CancelAndDispose(previous);
+    }
+
+    private bool IsMachineCurrent(long generation, string machineName)
+        => !_disposed
+            && generation == Volatile.Read(ref _machineGeneration)
+            && string.Equals(SelectedMachine, machineName, StringComparison.Ordinal);
+
+    private bool IsMutationCurrent(long generation, IWorkspaceMesh mesh)
+        => !_disposed
+            && generation == Volatile.Read(ref _machineGeneration)
+            && ReferenceEquals(mesh, _activeMesh);
+
+    private bool IsRoomLoadCurrent(long machineGen, long roomGen, string roomId, IWorkspaceMesh mesh)
+        => !_disposed
+            && machineGen == Volatile.Read(ref _machineGeneration)
+            && roomGen == Volatile.Read(ref _roomLoadGeneration)
+            && string.Equals(SelectedRoom?.Id.Value, roomId, StringComparison.Ordinal)
+            && ReferenceEquals(mesh, _activeMesh);
+
+    private bool IsWatchCurrent(IWorkspaceMesh mesh, long generation, CancellationTokenSource signal)
+    {
+        lock (_watchGate)
+        {
+            return !_disposed
+                && !signal.IsCancellationRequested
+                && generation == Volatile.Read(ref _machineGeneration)
+                && ReferenceEquals(_watchedMesh, mesh);
+        }
+    }
+
+    private static void CancelAndDispose(CancellationTokenSource? cts)
+    {
+        if (cts is null)
+            return;
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        cts.Dispose();
     }
 
     private void SyncDiscovery(IReadOnlyList<DiscoveredAgentCard> cards, IReadOnlyList<AgentTrustRecord> trustRecords)
@@ -876,7 +1218,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
             {
                 if (_disposed)
                     return;
-                StopWatch();
+                ResetMachineScope();
                 IsConnected = false;
             });
             return;
@@ -902,7 +1244,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
             {
                 if (_disposed)
                     return;
-                StopWatch();
+                ResetMachineScope();
                 IsConnected = false;
             });
             return;
@@ -994,6 +1336,8 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
     public void Dispose()
     {
         CancellationTokenSource? lifetimeToDispose = null;
+        CancellationTokenSource? refreshCts;
+        CancellationTokenSource? roomLoadCts;
         var disposeGate = false;
         lock (_lifecycleGate)
         {
@@ -1004,6 +1348,10 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
                 _fleet.Changed -= OnWorkspaceChanged;
             if (_workspace is not null)
                 _workspace.Changed -= OnWorkspaceChanged;
+            refreshCts = _refreshCts;
+            _refreshCts = null;
+            roomLoadCts = _roomLoadCts;
+            _roomLoadCts = null;
             StopWatch();
             _lifetime?.Cancel();
             if (_activeOperations == 0 && !_resourcesDisposed)
@@ -1014,6 +1362,8 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
                 disposeGate = true;
             }
         }
+        CancelAndDispose(refreshCts);
+        CancelAndDispose(roomLoadCts);
         lifetimeToDispose?.Dispose();
         if (disposeGate)
             _refreshGate.Dispose();
