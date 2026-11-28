@@ -18,17 +18,22 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         public Channel<HostNotification> Channel { get; } = channel;
     }
 
+    private const int SubscriberQueueCapacity = 16;
+
     private readonly Context _ctx;
     private readonly Lock _subscribersGate = new();
     private readonly List<MeshSubscriber> _subscribers = [];
     private readonly Lock _cacheGate = new();
     private readonly IDisposable? _busSubscription;
+    private ICollaborationRoomService? _subscribedRooms;
+    private bool _disposed;
     private IReadOnlyList<DiscoveredAgentCard> _cachedDiscovered = [];
     private IReadOnlyList<RemoteExecutionTarget> _cachedTargets = [];
 
     public HarnessRemoteMeshBackend(Context ctx)
     {
         _ctx = ctx;
+        EnsureRoomSubscription();
         if (Bus is { } bus)
         {
             _busSubscription = bus.Subscribe(
@@ -77,7 +82,6 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
             var room = await rooms.RedeemInviteAsync(inviteToken, joiner, cancellationToken: cancellationToken).ConfigureAwait(false);
             var participant = room.Participants.FirstOrDefault(item => string.Equals(item.PrincipalId, effectiveId, StringComparison.Ordinal));
             var role = participant?.Role ?? RoomRole.Observer;
-            await PublishChangeAsync("rooms", room.Id.Value, cancellationToken).ConfigureAwait(false);
             return new HostConnectionIdentity(effectiveId, role, room.Id, room.Policy.AllowCollaboratorApprovals);
         }
         catch (Exception error) when (error is InvalidOperationException or ArgumentException or KeyNotFoundException or UnauthorizedAccessException)
@@ -88,8 +92,13 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
 
     public async Task<HostSubscription> SubscribeAsync(HostMeshCaller caller, CancellationToken cancellationToken)
     {
+        EnsureRoomSubscription();
         var snapshot = await BuildSnapshotAsync(caller, cancellationToken).ConfigureAwait(false);
-        var channel = Channel.CreateUnbounded<HostNotification>(new UnboundedChannelOptions { SingleReader = true });
+        var channel = Channel.CreateBounded<HostNotification>(new BoundedChannelOptions(SubscriberQueueCapacity)
+        {
+            FullMode = BoundedChannelFullMode.DropOldest,
+            SingleReader = true,
+        });
         channel.Writer.TryWrite(HostNotification.Create(
             MeshProtocol.NotificationMeshChanged,
             new RemoteMeshChange("snapshot", snapshot),
@@ -202,12 +211,8 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         return Task.FromResult(VisibleRoomsFor(caller));
     }
 
-    public async Task<CollaborationRoom> CreateRoomAsync(RemoteRoomCreateRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
-    {
-        var room = await RequireRooms().CreateRoomAsync(request.Name, PrincipalOf(caller), request.Policy, cancellationToken).ConfigureAwait(false);
-        await PublishChangeAsync("rooms", room.Id.Value, cancellationToken).ConfigureAwait(false);
-        return room;
-    }
+    public Task<CollaborationRoom> CreateRoomAsync(RemoteRoomCreateRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
+        => RequireRooms().CreateRoomAsync(request.Name, PrincipalOf(caller), request.Policy, cancellationToken);
 
     public async Task<RoomInvite> CreateInviteAsync(RemoteRoomInviteRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
     {
@@ -215,31 +220,27 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         return await RequireRooms().CreateInviteAsync(RoomId.Create(request.RoomId), PrincipalOf(caller), request.Role, ttl, request.MaxUses, cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<CollaborationRoom> JoinRoomAsync(RemoteRoomJoinRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
+    public Task<CollaborationRoom> JoinRoomAsync(RemoteRoomJoinRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
     {
         if (caller.IsInviteScoped)
             throw new LocalRpcException("invite-scoped callers cannot join additional rooms") { ErrorCode = RemoteHostServer.Unauthorized };
         AgentId? agentId = string.IsNullOrWhiteSpace(request.AgentId) ? null : AgentId.Create(request.AgentId);
-        var room = await RequireRooms().RedeemInviteAsync(request.Token, PrincipalOf(caller), agentId, cancellationToken).ConfigureAwait(false);
-        await PublishChangeAsync("rooms", room.Id.Value, cancellationToken).ConfigureAwait(false);
-        return room;
+        return RequireRooms().RedeemInviteAsync(request.Token, PrincipalOf(caller), agentId, cancellationToken);
     }
 
-    public async Task<RoomMessage> PostRoomMessageAsync(RemoteRoomPostRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
+    public Task<RoomMessage> PostRoomMessageAsync(RemoteRoomPostRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
     {
         var roomId = RoomId.Create(request.RoomId);
         if (caller.IsInviteScoped && caller.ScopedRoomId != roomId)
             throw new LocalRpcException($"invite-scoped caller is not authorized to post to room '{request.RoomId}'") { ErrorCode = RemoteHostServer.Unauthorized };
         AgentId? targetAgentId = string.IsNullOrWhiteSpace(request.TargetAgentId) ? null : AgentId.Create(request.TargetAgentId);
-        var message = await RequireRooms().PostMessageAsync(
+        return RequireRooms().PostMessageAsync(
             roomId,
             PrincipalOf(caller),
             request.Body,
             targetAgentId,
             request.ReplyToMessageId,
-            cancellationToken).ConfigureAwait(false);
-        await PublishChangeAsync("rooms", request.RoomId, cancellationToken).ConfigureAwait(false);
-        return message;
+            cancellationToken);
     }
 
     public Task<IReadOnlyList<RoomMessage>> ReadRoomMessagesAsync(RemoteRoomMessagesRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
@@ -286,7 +287,10 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
 
     public async Task<ChannelBinding> BindChannelAsync(ChannelBinding request, HostMeshCaller caller, CancellationToken cancellationToken)
     {
-        var binding = RequireChannels().Bind(request);
+        var channels = RequireChannels();
+        if (!string.IsNullOrWhiteSpace(request.SecretRef) && !channels.HasSecret(request))
+            throw new LocalRpcException($"channel signing secret ref '{request.SecretRef}' is not configured") { ErrorCode = JsonRpcException.InvalidParams };
+        var binding = channels.Bind(request);
         await PublishChangeAsync("channels", binding.BindingId, cancellationToken).ConfigureAwait(false);
         return binding;
     }
@@ -362,7 +366,8 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
                 discovered,
                 Discovery?.ListTrust() ?? [],
                 Channels?.ListBindings() ?? [],
-                Channels?.ListTriggers() ?? []));
+                Channels?.ListTriggers() ?? [],
+                Channels?.ListSecretRefs() ?? []));
         }
 
         var visibleRooms = VisibleRoomsFor(caller);
@@ -377,7 +382,8 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
             [],
             [],
             [],
-            []));
+            [],
+            caller.IsInviteScoped ? [] : Channels?.ListSecretRefs() ?? []));
     }
 
     private IReadOnlyList<CollaborationRoom> VisibleRoomsFor(HostMeshCaller caller)
@@ -485,15 +491,39 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
     private IExternalChannelRouter RequireChannels()
         => Channels ?? throw new LocalRpcException("external channel router is unavailable") { ErrorCode = JsonRpcException.MethodNotFound };
 
+    private void EnsureRoomSubscription()
+    {
+        if (Rooms is not { } rooms)
+            return;
+        lock (_subscribersGate)
+        {
+            if (_disposed || ReferenceEquals(_subscribedRooms, rooms))
+                return;
+            if (_subscribedRooms is not null)
+                _subscribedRooms.RoomChanged -= OnRoomChanged;
+            _subscribedRooms = rooms;
+            rooms.RoomChanged += OnRoomChanged;
+        }
+    }
+
+    private void OnRoomChanged(RoomId roomId)
+        => _ = PublishChangeAsync("rooms", roomId.Value);
+
     public void Dispose()
     {
         _busSubscription?.Dispose();
+        ICollaborationRoomService? subscribedRooms;
         MeshSubscriber[] subscribers;
         lock (_subscribersGate)
         {
+            _disposed = true;
+            subscribedRooms = _subscribedRooms;
+            _subscribedRooms = null;
             subscribers = [.. _subscribers];
             _subscribers.Clear();
         }
+        if (subscribedRooms is not null)
+            subscribedRooms.RoomChanged -= OnRoomChanged;
         foreach (var subscriber in subscribers)
             subscriber.Channel.Writer.TryComplete();
     }
