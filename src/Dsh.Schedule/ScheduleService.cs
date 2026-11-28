@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Runtime;
@@ -22,12 +23,23 @@ public sealed class ScheduleService : Service, IDisposable
 
     /** Long waits are split so a far target never exceeds the platform timer range. */
     private static readonly TimeSpan MaxTimerDelay = TimeSpan.FromDays(1);
+    private static readonly TimeSpan InitialWakeBackoff = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan MaxWakeBackoff = TimeSpan.FromMinutes(15);
 
-    private sealed record Arming(IAgent Agent, ITimer Timer);
+    private sealed class Arming(IAgent agent, ITimer timer, Action<Session, long> onReverted, bool needsPrefixScan)
+    {
+        public IAgent Agent { get; } = agent;
+        public ITimer Timer { get; } = timer;
+        public Action<Session, long> OnReverted { get; } = onReverted;
+        public bool NeedsPrefixScan { get; set; } = needsPrefixScan;
+    }
+
+    private sealed record WakeBackoffState(TimeSpan Delay, DateTimeOffset NextAttemptAt);
 
     private readonly TimeProvider _time;
     private readonly Lock _gate = new();
     private readonly Dictionary<Session, Arming> _armed = [];
+    private readonly Dictionary<SessionId, WakeBackoffState> _wakeBackoffs = [];
     private readonly IReadOnlyList<Func<bool>> _subscriptions;
     private readonly ITimer _indexTimer;
     private readonly SemaphoreSlim _wakeGate = new(1, 1);
@@ -61,7 +73,7 @@ public sealed class ScheduleService : Service, IDisposable
     public IReadOnlyList<ScheduleRecord> List(IAgent agent)
     {
         lock (_gate)
-            return ScheduleLedger.Of(agent.Session).Active;
+            return LedgerForLocked(agent.Session, agent.AgentId, agent.Id).Active;
     }
 
     public ScheduleRecord Create(IAgent agent, string title, string prompt, ScheduleTiming timing)
@@ -80,7 +92,7 @@ public sealed class ScheduleService : Service, IDisposable
     {
         lock (_gate)
         {
-            var ledger = ScheduleLedger.Of(agent.Session);
+            var ledger = LedgerForLocked(agent.Session, agent.AgentId, agent.Id);
             if (ledger.Find(id) is not { } current)
                 return new ScheduleUpdateResult(null, ledger.HasEnded(id) ? ScheduleErrorCodes.Ended : ScheduleErrorCodes.NotFound);
             var updated = current with
@@ -99,7 +111,7 @@ public sealed class ScheduleService : Service, IDisposable
     {
         lock (_gate)
         {
-            var ledger = ScheduleLedger.Of(agent.Session);
+            var ledger = LedgerForLocked(agent.Session, agent.AgentId, agent.Id);
             if (ledger.Find(id) is null && !ledger.HasEnded(id))
                 return false;
             Commit(agent.Session, new ScheduleChange(ScheduleOperation.Delete, Id: id));
@@ -115,8 +127,11 @@ public sealed class ScheduleService : Service, IDisposable
         {
             _disposed = true;
             _indexTimer.Dispose();
-            foreach (var arming in _armed.Values)
+            foreach (var (session, arming) in _armed)
+            {
+                session.Reverted -= arming.OnReverted;
                 arming.Timer.Dispose();
+            }
             _armed.Clear();
         }
         _wakeGate.Dispose();
@@ -152,12 +167,20 @@ public sealed class ScheduleService : Service, IDisposable
     {
         lock (_gate)
         {
-            if (_armed.ContainsKey(agent.Session)
+            if (_disposed
+                || _armed.ContainsKey(agent.Session)
                 || !ReferenceEquals(Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false)?.Get(agent.Id), agent))
+            {
                 return;
+            }
             var session = agent.Session;
+            _wakeBackoffs.Remove(agent.Id);
             var timer = _time.CreateTimer(_ => Fire(session), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
-            _armed[session] = new Arming(agent, timer);
+            Action<Session, long> onReverted = (revertedSession, targetSeq) => OnSessionReverted(revertedSession, targetSeq);
+            var needsPrefixScan = session.ResidentFrom > session.InheritedEventCount
+                && (WakeIndex.Get(agent.AgentId, agent.Id) is not null || HasRevertBeforeResident(session));
+            _armed[session] = new Arming(agent, timer, onReverted, needsPrefixScan);
+            session.Reverted += onReverted;
             Rearm(session);
         }
     }
@@ -167,15 +190,53 @@ public sealed class ScheduleService : Service, IDisposable
         var keepWakeEntry = false;
         lock (_gate)
         {
+            var includePrefix = _armed.TryGetValue(agent.Session, out var existing) && existing.NeedsPrefixScan;
             if (_armed.Remove(agent.Session, out var arming))
+            {
+                agent.Session.Reverted -= arming.OnReverted;
                 arming.Timer.Dispose();
-            keepWakeEntry = ScheduleLedger.Of(agent.Session).Active.Count > 0
+            }
+            keepWakeEntry = ScheduleLedger.Of(agent.Session, includePrefix).Active.Count > 0
                 && CanWakeOffline(agent.AgentId, agent.Id);
             if (!keepWakeEntry)
+            {
                 WakeIndex.Remove(agent.AgentId, agent.Id);
+                _wakeBackoffs.Remove(agent.Id);
+            }
         }
         if (keepWakeEntry)
             RearmIndex();
+    }
+
+    private void OnSessionReverted(Session session, long targetSeq)
+    {
+        lock (_gate)
+        {
+            if (_disposed || !_armed.TryGetValue(session, out var arming))
+                return;
+            if (targetSeq < session.ResidentFrom)
+                arming.NeedsPrefixScan = true;
+            Rearm(session);
+        }
+    }
+
+    private ScheduleLedger LedgerForLocked(Session session, AgentId agentId, SessionId sessionId)
+    {
+        if (_armed.TryGetValue(session, out var arming))
+            return ScheduleLedger.Of(session, arming.NeedsPrefixScan);
+        var includePrefix = session.ResidentFrom > session.InheritedEventCount
+            && (WakeIndex.Get(agentId, sessionId) is not null || HasRevertBeforeResident(session));
+        return ScheduleLedger.Of(session, includePrefix);
+    }
+
+    private static bool HasRevertBeforeResident(Session session)
+    {
+        foreach (var (from, _) in session.RevertedRanges)
+        {
+            if (from < session.ResidentFrom)
+                return true;
+        }
+        return false;
     }
 
     private void Rearm(Session session)
@@ -184,10 +245,11 @@ public sealed class ScheduleService : Service, IDisposable
         {
             if (!_armed.TryGetValue(session, out var arming))
                 return;
-            var active = ScheduleLedger.Of(session).Active;
+            var active = ScheduleLedger.Of(session, arming.NeedsPrefixScan).Active;
             if (active.Count == 0)
             {
                 WakeIndex.Remove(arming.Agent.AgentId, arming.Agent.Id);
+                _wakeBackoffs.Remove(arming.Agent.Id);
                 arming.Timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
                 return;
             }
@@ -216,15 +278,23 @@ public sealed class ScheduleService : Service, IDisposable
             if (_disposed)
                 return;
             var agents = Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false);
-            var next = WakeIndex.List()
-                .FirstOrDefault(entry => agents?.Get(entry.SessionId) is null);
-            if (next is null)
+            DateTimeOffset? earliestAttempt = null;
+            foreach (var entry in WakeIndex.List())
+            {
+                if (agents?.Get(entry.SessionId) is not null)
+                    continue;
+                var dueAt = DateTimeOffset.FromUnixTimeMilliseconds(entry.DueAtMs);
+                if (_wakeBackoffs.TryGetValue(entry.SessionId, out var backoff) && backoff.NextAttemptAt > dueAt)
+                    dueAt = backoff.NextAttemptAt;
+                if (earliestAttempt is null || dueAt < earliestAttempt.Value)
+                    earliestAttempt = dueAt;
+            }
+            if (earliestAttempt is not { } nextAt)
             {
                 _indexTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
                 return;
             }
-            var dueAt = DateTimeOffset.FromUnixTimeMilliseconds(next.DueAtMs);
-            var delay = TimeSpan.FromTicks(Math.Clamp((dueAt - Now).Ticks, 0, MaxTimerDelay.Ticks));
+            var delay = TimeSpan.FromTicks(Math.Clamp((nextAt - Now).Ticks, 0, MaxTimerDelay.Ticks));
             _indexTimer.Change(delay, Timeout.InfiniteTimeSpan);
         }
     }
@@ -243,7 +313,8 @@ public sealed class ScheduleService : Service, IDisposable
         {
             if (_disposed)
                 return;
-            var dueEntries = WakeIndex.DueAt(Now.ToUnixTimeMilliseconds());
+            var now = Now;
+            var dueEntries = WakeIndex.DueAt(now.ToUnixTimeMilliseconds());
             foreach (var entry in dueEntries)
             {
                 if (_disposed)
@@ -251,6 +322,11 @@ public sealed class ScheduleService : Service, IDisposable
                 var agents = Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false);
                 if (agents?.Get(entry.SessionId) is not null)
                     continue;
+                lock (_gate)
+                {
+                    if (_wakeBackoffs.TryGetValue(entry.SessionId, out var backoff) && backoff.NextAttemptAt > now)
+                        continue;
+                }
 
                 IAgent? woken = null;
                 try
@@ -262,11 +338,11 @@ public sealed class ScheduleService : Service, IDisposable
                         if (persistence is null || persistence.Stat(entry.SessionId) is not null)
                             woken = await manager.WakeSessionAsync(entry.AgentId, entry.SessionId).ConfigureAwait(false);
                         else
-                            WakeIndex.Remove(entry.AgentId, entry.SessionId);
+                            RetireWakeEntry(entry);
                     }
                     else if (manager?.Get(entry.AgentId) is { State: AgentLifecycleState.Disposed })
                     {
-                        WakeIndex.Remove(entry.AgentId, entry.SessionId);
+                        RetireWakeEntry(entry);
                     }
                     else if (agents is not null && persistence?.Stat(entry.SessionId) is not null)
                     {
@@ -276,17 +352,35 @@ public sealed class ScheduleService : Service, IDisposable
                     }
                     else
                     {
-                        WakeIndex.Remove(entry.AgentId, entry.SessionId);
+                        RetireWakeEntry(entry);
                     }
                 }
                 catch (Exception error)
                 {
+                    if (IsPermanentWakeFailure(error))
+                    {
+                        RetireWakeEntry(entry);
+                    }
+                    else
+                    {
+                        lock (_gate)
+                        {
+                            var nextDelay = _wakeBackoffs.TryGetValue(entry.SessionId, out var current)
+                                ? TimeSpan.FromTicks(Math.Min(current.Delay.Ticks * 2, MaxWakeBackoff.Ticks))
+                                : InitialWakeBackoff;
+                            _wakeBackoffs[entry.SessionId] = new WakeBackoffState(nextDelay, Now + nextDelay);
+                        }
+                    }
                     Ctx.LoggerFor("schedules").Warn(
                         $"failed to wake agent \"{entry.AgentId}\" for scheduled reminder: {error.Message}");
                 }
 
                 if (woken is not null && woken.Id == entry.SessionId)
+                {
+                    lock (_gate)
+                        _wakeBackoffs.Remove(entry.SessionId);
                     Fire(woken.Session);
+                }
             }
         }
         finally
@@ -302,6 +396,20 @@ public sealed class ScheduleService : Service, IDisposable
         }
     }
 
+    private void RetireWakeEntry(ScheduleWakeEntry entry)
+    {
+        WakeIndex.Remove(entry.AgentId, entry.SessionId);
+        lock (_gate)
+            _wakeBackoffs.Remove(entry.SessionId);
+    }
+
+    private static bool IsPermanentWakeFailure(Exception error)
+        => error is InvalidOperationException or JsonException
+            || error.GetType().FullName is
+                "Dsh.Persistence.SessionPersistenceNotFoundException"
+                or "Dsh.Persistence.SessionPersistenceCorruptionException"
+                or "Dsh.Persistence.SessionReadOnlyException";
+
     private void Fire(Session session)
     {
         IAgent agent;
@@ -312,7 +420,10 @@ public sealed class ScheduleService : Service, IDisposable
                 return;
             agent = arming.Agent;
             var now = Now;
-            var due = ScheduleLedger.Of(session).Active.Where(record => record.Rule.ScheduledAt <= now).ToList();
+            var due = ScheduleLedger.Of(session, arming.NeedsPrefixScan)
+                .Active
+                .Where(record => record.Rule.ScheduledAt <= now)
+                .ToList();
             messages = Dispatch(session, due, now);
             Rearm(session);
         }
@@ -328,8 +439,15 @@ public sealed class ScheduleService : Service, IDisposable
         foreach (var record in due)
         {
             var occurrence = ScheduleRules.Occur(record.Rule, now);
+            var nextSnapshot = occurrence.NextAt is { } nextAt
+                ? record with { Rule = record.Rule with { ScheduledAt = nextAt } }
+                : null;
             session.Append(new ScheduleChangePayload(new ScheduleChange(
-                ScheduleOperation.Dispatch, Id: record.Id, OccurrenceAt: occurrence.OccurrenceAt, NextAt: occurrence.NextAt)));
+                ScheduleOperation.Dispatch,
+                Schedule: nextSnapshot,
+                Id: record.Id,
+                OccurrenceAt: occurrence.OccurrenceAt,
+                NextAt: occurrence.NextAt)));
             if (record.Rule.IsRecurring)
                 recurring.Add((record, occurrence.OccurrenceAt));
             else

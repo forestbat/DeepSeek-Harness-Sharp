@@ -15,13 +15,47 @@ public sealed class ScheduleLedger
      * 只看常驻段: 窗口化恢复的会话里往前扫到第一条事件等于把整份日志按页读回来(383MB 会话实测 24s);
      * 仍然有效的提醒每次派发都会再写一条 change, 所以尾部一段就足以还原"现在还有哪些"。
      */
-    public static ScheduleLedger Of(Session session)
+    public static ScheduleLedger Of(Session session, bool includePrefix = false)
     {
-        var ledger = new ScheduleLedger();
-        foreach (var sessionEvent in session.SnapshotEvents(Math.Max(session.InheritedEventCount, session.ResidentFrom)))
+        var residentFrom = Math.Max(session.InheritedEventCount, session.ResidentFrom);
+        var hasPrefix = session.ResidentFrom > session.InheritedEventCount;
+        if (!hasPrefix || !includePrefix)
         {
-            if (sessionEvent.Data is ScheduleChangePayload payload)
-                ledger.Apply(payload.Change);
+            var residentLedger = new ScheduleLedger();
+            var hasOrphan = false;
+            foreach (var sessionEvent in session.SnapshotEvents(residentFrom))
+            {
+                if (session.IsReverted(sessionEvent.Seq))
+                    continue;
+                if (sessionEvent.Data is not ScheduleChangePayload payload)
+                    continue;
+                if (hasPrefix && residentLedger.IsOrphanChange(payload.Change))
+                {
+                    hasOrphan = true;
+                    break;
+                }
+                residentLedger.Apply(payload.Change);
+            }
+            if (!hasPrefix || !hasOrphan)
+                return residentLedger;
+        }
+
+        var revertedRanges = new List<(long From, long To)>(session.RevertedRanges);
+        var changes = new List<(long Seq, ScheduleChange Change)>();
+        foreach (var sessionEvent in session.SnapshotEvents(session.InheritedEventCount))
+        {
+            if (sessionEvent.Data is SessionRevertPayload revert)
+                revertedRanges.Add((revert.TargetSeq, sessionEvent.Seq));
+            else if (sessionEvent.Data is ScheduleChangePayload payload)
+                changes.Add((sessionEvent.Seq, payload.Change));
+        }
+
+        var ledger = new ScheduleLedger();
+        foreach (var (seq, change) in changes)
+        {
+            if (IsRevertedInRanges(seq, revertedRanges))
+                continue;
+            ledger.Apply(change);
         }
         return ledger;
     }
@@ -30,34 +64,61 @@ public sealed class ScheduleLedger
 
     public bool HasEnded(string id) => _ended.Contains(id);
 
+    private bool IsOrphanChange(ScheduleChange change)
+        => change.Operation switch
+        {
+            ScheduleOperation.Update => change.Schedule is null && (change.Id is null || Find(change.Id) is null),
+            ScheduleOperation.Dispatch when change.NextAt is not null =>
+                change.Id is { } id && Find(id) is null && change.Schedule is null,
+            _ => false,
+        };
+
+    private static bool IsRevertedInRanges(long seq, List<(long From, long To)> ranges)
+    {
+        foreach (var (from, to) in ranges)
+        {
+            if (seq >= from && seq <= to)
+                return true;
+        }
+        return false;
+    }
+
     private void Apply(ScheduleChange change)
     {
         switch (change.Operation)
         {
             case ScheduleOperation.Create when change.Schedule is { } created:
+                _ended.Remove(created.Id);
                 _active.Add(created);
                 break;
             case ScheduleOperation.Update when change.Schedule is { } updated:
-                Replace(updated.Id, _ => updated);
+                if (!Replace(updated.Id, _ => updated))
+                    _active.Add(updated);
                 break;
             case ScheduleOperation.Delete when change.Id is { } deleted:
                 _active.RemoveAll(record => record.Id == deleted);
                 _ended.Remove(deleted);
                 break;
             case ScheduleOperation.Dispatch when change.Id is { } id && change.NextAt is { } next:
-                Replace(id, record => record with { Rule = record.Rule with { ScheduledAt = next } });
+                if (!Replace(id, record => record with { Rule = record.Rule with { ScheduledAt = next } })
+                    && change.Schedule is { } snapshot)
+                {
+                    _active.Add(snapshot);
+                }
                 break;
             case ScheduleOperation.Dispatch when change.Id is { } id:
-                if (_active.RemoveAll(record => record.Id == id) > 0)
-                    _ended.Add(id);
+                _active.RemoveAll(record => record.Id == id);
+                _ended.Add(id);
                 break;
         }
     }
 
-    private void Replace(string id, Func<ScheduleRecord, ScheduleRecord> change)
+    private bool Replace(string id, Func<ScheduleRecord, ScheduleRecord> change)
     {
         var index = _active.FindIndex(record => record.Id == id);
-        if (index >= 0)
-            _active[index] = change(_active[index]);
+        if (index < 0)
+            return false;
+        _active[index] = change(_active[index]);
+        return true;
     }
 }
