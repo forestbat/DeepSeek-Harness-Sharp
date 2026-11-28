@@ -298,9 +298,12 @@ public sealed class ReviewRound1HostCollabChannelsTests
         Assert.Empty(initial.Channels);
         Assert.Empty(initial.Triggers);
 
-        // Subsequent mutations in roomB / channels must not leak in live pushes to guestA.
+        // Subsequent out-of-scope mutations (channels / roomB) must NOT push to guestA, while in-room roomA changes DO push scoped updates.
         await ownerMesh.BindChannelAsync(new ChannelBinding("secret-hook-2", "slack", "C_SECRET", agentB.AgentId, roomB.Id), Ct);
+        await ownerMesh.PostRoomMessageAsync(roomA.Id.Value, "in-room update", cancellationToken: Ct);
         Assert.True(await guestUpdates.MoveNextAsync());
+        Assert.Equal("rooms", guestUpdates.Current.Area);
+        Assert.Equal(roomA.Id.Value, guestUpdates.Current.EntityId);
         var livePush = guestUpdates.Current.Snapshot;
         Assert.NotNull(livePush);
         Assert.Single(livePush.Rooms);
