@@ -36,6 +36,7 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
         public MessageId? QueuedMessageId { get; set; }
         public int? ClaimedTurn { get; set; }
         public bool OwnsActiveTurn { get; set; }
+        public bool CancelRequested { get; set; }
     }
 
     private readonly Context _ctx = ctx;
@@ -44,6 +45,7 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
     private readonly Dictionary<string, SessionRecord> _sessions = [];
     /** task id -> 任务执行隔离状态: 取消只停本任务, 等待与结果采集只认本任务认领的 turn。 */
     private readonly Dictionary<string, TaskExecution> _byTask = [];
+    private readonly HashSet<string> _preCanceledTasks = [];
     private readonly Lock _gate = new();
 
     public async Task ExecuteAsync(RequestContext context, AgentEventQueue eventQueue, CancellationToken cancellationToken)
@@ -55,14 +57,26 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
             if (string.IsNullOrEmpty(text))
                 throw new A2AException("message has no text parts", A2AErrorCode.ContentTypeNotSupported);
 
-            var record = await ResolveSessionAsync(context, cancellationToken).ConfigureAwait(false);
             var taskState = new TaskExecution();
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, taskState.Cts.Token);
             var linkedToken = linkedCts.Token;
+            bool preCanceled;
             lock (_gate)
+            {
+                preCanceled = _preCanceledTasks.Remove(context.TaskId);
+                if (preCanceled)
+                {
+                    taskState.CancelRequested = true;
+                    taskState.Cts.Cancel();
+                }
                 _byTask[context.TaskId] = taskState;
+            }
             try
             {
+                if (preCanceled || linkedToken.IsCancellationRequested)
+                    throw new OperationCanceledException(linkedToken);
+
+                var record = await ResolveSessionAsync(context, linkedToken).ConfigureAwait(false);
                 await updater.SubmitAsync(cancellationToken: linkedToken).ConfigureAwait(false);
                 await updater.StartWorkAsync(cancellationToken: linkedToken).ConfigureAwait(false);
                 await record.Gate.WaitAsync(linkedToken).ConfigureAwait(false);
@@ -82,15 +96,17 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
                         return;
                     }
 
+                    bool cancelRequested;
                     lock (_gate)
                     {
                         taskState.Agent = agent;
                         taskState.QueuedMessageId = queuedMessageId;
+                        cancelRequested = taskState.CancelRequested || linkedToken.IsCancellationRequested;
                     }
 
-                    if (linkedToken.IsCancellationRequested)
+                    if (cancelRequested)
                     {
-                        RemovePendingMessageIfUnclaimed(taskState);
+                        CancelTaskMessage(taskState);
                         throw new OperationCanceledException(linkedToken);
                     }
 
@@ -118,7 +134,7 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
             }
             catch (OperationCanceledException)
             {
-                RemovePendingMessageIfUnclaimed(taskState);
+                CancelTaskMessage(taskState);
                 throw;
             }
             finally
@@ -160,35 +176,24 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
         {
             if (!_byTask.TryGetValue(taskId, out taskState))
                 return false;
+            taskState.CancelRequested = true;
             taskState.Cts.Cancel();
             agent = taskState.Agent;
             queuedId = taskState.QueuedMessageId;
             ownsActiveTurn = taskState.OwnsActiveTurn;
         }
-        if (agent is null)
-            return true;
-        if (ownsActiveTurn)
-        {
-            agent.Cancel(new AgentCancelCause.User(), keepInbox: true);
-            return true;
-        }
-        if (queuedId is { } id && agent is AgentLoopAgent loop)
-        {
-            if (!loop.Inbox.Remove(id))
-            {
-                bool becameOwner;
-                lock (_gate)
-                    becameOwner = taskState.OwnsActiveTurn;
-                if (becameOwner)
-                    agent.Cancel(new AgentCancelCause.User(), keepInbox: true);
-            }
-        }
+        CancelResolvedMessage(agent, queuedId, ownsActiveTurn);
         return true;
     }
 
     public async Task CancelAsync(RequestContext context, AgentEventQueue eventQueue, CancellationToken cancellationToken)
     {
-        CancelAgentForTask(context.TaskId);
+        if (!CancelAgentForTask(context.TaskId)
+            && context.Task?.Status.State is not (TaskState.Completed or TaskState.Failed or TaskState.Canceled or TaskState.Rejected))
+        {
+            lock (_gate)
+                _preCanceledTasks.Add(context.TaskId);
+        }
         var updater = new TaskUpdater(eventQueue, context.TaskId, context.ContextId);
         await updater.CancelAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
     }
@@ -201,6 +206,7 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
             records = [.. _sessions.Values];
             _sessions.Clear();
             _byTask.Clear();
+            _preCanceledTasks.Clear();
         }
         foreach (var record in records)
         {
@@ -348,21 +354,24 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
             if (delivery.Status == AgentDeliveryStatus.Rejected)
                 return (null, 0, null, delivery.Reason ?? "inbound A2A message was rejected");
 
-            liveAgent ??= (delivery.DeliveredSessionId is { } deliveredId ? agents?.Get(deliveredId) : null)
+            var deliveredAgent = (delivery.DeliveredSessionId is { } deliveredId ? agents?.Get(deliveredId) : null)
                 ?? ResolveLiveAgent(record, agents);
-            if (liveAgent is null && persistent is not null)
+            if (deliveredAgent is null && persistent is not null)
             {
-                liveAgent = await persistent.WakeAsync(record.AgentId, cancellationToken).ConfigureAwait(false);
+                deliveredAgent = await persistent.WakeAsync(record.AgentId, cancellationToken).ConfigureAwait(false);
                 _ = await bus.FlushOfflineAsync(record.AgentId, cancellationToken).ConfigureAwait(false);
             }
-            if (liveAgent is null)
+            if (deliveredAgent is null)
                 return (null, 0, null, $"target agent \"{record.AgentId}\" could not be woken");
 
-            record.Agent = liveAgent;
-            record.TargetSessionId = liveAgent.Id;
-            var effectiveStartSeq = startSeq ?? ResolveInjectedStartSeq(liveAgent.Session, context.TaskId);
-            var queuedMessageId = ResolveQueuedMessageId(liveAgent.Session, effectiveStartSeq, context.TaskId);
-            return (liveAgent, effectiveStartSeq, queuedMessageId, null);
+            if (!ReferenceEquals(deliveredAgent, preLive))
+                startSeq = null;
+            record.Agent = deliveredAgent;
+            record.TargetSessionId = deliveredAgent.Id;
+            var effectiveStartSeq = startSeq ?? ResolveInjectedStartSeq(deliveredAgent.Session, context.TaskId);
+            var queuedMessageId = delivery.DeliveredMessageId
+                ?? ResolveQueuedMessageId(deliveredAgent.Session, effectiveStartSeq, context.TaskId);
+            return (deliveredAgent, effectiveStartSeq, queuedMessageId, null);
         }
 
         if (liveAgent is null && persistent is not null)
@@ -389,7 +398,7 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
         return (liveAgent, seqBeforeSend, userMessage.Id, null);
     }
 
-    private void RemovePendingMessageIfUnclaimed(TaskExecution taskState)
+    private void CancelTaskMessage(TaskExecution taskState)
     {
         IAgent? agent;
         MessageId? queuedId;
@@ -400,8 +409,20 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
             queuedId = taskState.QueuedMessageId;
             ownsActiveTurn = taskState.OwnsActiveTurn;
         }
-        if (!ownsActiveTurn && queuedId is { } id && agent is AgentLoopAgent loop)
-            loop.Inbox.Remove(id);
+        CancelResolvedMessage(agent, queuedId, ownsActiveTurn);
+    }
+
+    private static void CancelResolvedMessage(IAgent? agent, MessageId? queuedId, bool ownsActiveTurn)
+    {
+        if (agent is null)
+            return;
+        if (queuedId is { } id && agent is AgentLoopAgent loop)
+        {
+            loop.CancelMessage(id, new AgentCancelCause.User(), keepInbox: true);
+            return;
+        }
+        if (ownsActiveTurn)
+            agent.Cancel(new AgentCancelCause.User(), keepInbox: true);
     }
 
     private async Task<int> TrackAndWaitTurnAsync(
@@ -512,6 +533,20 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
     {
         var envelopeId = $"a2a-{taskId}";
         var events = session.SnapshotEvents(startSeq);
+        foreach (var sessionEvent in events)
+        {
+            if (sessionEvent.Data is InboxSplicePayload { Inserted.Count: > 0, Attributions: { Count: > 0 } attributions } splice)
+            {
+                foreach (var message in splice.Inserted)
+                {
+                    if (attributions.TryGetValue(message.Id.Value, out var attr)
+                        && string.Equals(attr.EnvelopeId, envelopeId, StringComparison.Ordinal))
+                    {
+                        return message.Id;
+                    }
+                }
+            }
+        }
         var seenEnvelope = false;
         foreach (var sessionEvent in events)
         {
@@ -533,10 +568,10 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
 
     private static IAgent? ResolveLiveAgent(SessionRecord record, AgentRegistry? agents)
     {
-        if (record.Agent is { } current && (agents is null || agents.Get(current.Id) is not null))
-            return current;
         if (agents is null)
             return record.Agent;
+        if (record.Agent is { } current && agents.Get(current.Id) is { } liveCurrent)
+            return liveCurrent;
         if (record.TargetSessionId is { } targetSession && agents.Get(targetSession) is { } bySession)
             return bySession;
         return agents.List().FirstOrDefault(agent =>
@@ -550,6 +585,12 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
         for (var i = events.Count - 1; i >= 0; i--)
         {
             if (events[i].Data is AgentEnvelopePayload payload && payload.Envelope.EnvelopeId == envelopeId)
+                return events[i].Seq;
+        }
+        for (var i = events.Count - 1; i >= 0; i--)
+        {
+            if (events[i].Data is InboxSplicePayload { Attributions: { Count: > 0 } attributions }
+                && attributions.Values.Any(attr => string.Equals(attr.EnvelopeId, envelopeId, StringComparison.Ordinal)))
                 return events[i].Seq;
         }
         for (var i = events.Count - 1; i >= 0; i--)
