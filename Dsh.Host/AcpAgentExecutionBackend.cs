@@ -64,6 +64,8 @@ internal sealed class AcpAgentExecutionBackend(ExternalAgentSessions agents, Hos
 
     public async Task<IAgentExecutionHandle> DispatchAsync(AgentDispatchRequest request, CancellationToken cancellationToken = default)
     {
+        ValidateDispatchConstraints(request);
+
         if (request.SessionId is { } existing && agents.IsAcp(existing.Value))
             return await DispatchExistingAsync(existing, request.AgentId, request.TargetId, request.Prompt, request.WaitForCompletion, cancellationToken).ConfigureAwait(false);
 
@@ -84,11 +86,26 @@ internal sealed class AcpAgentExecutionBackend(ExternalAgentSessions agents, Hos
             Command: command,
             Title: request.Name);
         var started = await agents.StartAsync(startRequest, cancellationToken).ConfigureAwait(false);
+        int? submittedTurn = !string.IsNullOrEmpty(request.Prompt) ? 1 : null;
         if (request.WaitForCompletion && !string.IsNullOrEmpty(request.Prompt))
             await WaitTurnWithCancelAsync(agents, started.SessionId, cancellationToken).ConfigureAwait(false);
         var sessionId = SessionId.Create(started.SessionId);
         var agentId = request.AgentId ?? AgentId.FromSession(sessionId);
-        return new AcpExecutionHandle(agents, sessions, agentId, sessionId, $"{TargetPrefix}{agentKind}");
+        return new AcpExecutionHandle(agents, sessions, agentId, sessionId, $"{TargetPrefix}{agentKind}", submittedTurn);
+    }
+
+    private static void ValidateDispatchConstraints(AgentDispatchRequest request)
+    {
+        if (request.EnforceDelegationDepth)
+            throw new NotSupportedException("ACP execution backend does not support enforcing delegation depth.");
+        if (request.AgentOptions is { } options && (
+            !string.IsNullOrWhiteSpace(options.Provider)
+            || !string.IsNullOrWhiteSpace(options.Model)
+            || options.ReasoningEffort is not null
+            || options.MaxTokens is not null))
+        {
+            throw new NotSupportedException("ACP execution backend does not support explicit AgentOptions overrides.");
+        }
     }
 
     public Task<IAgentExecutionHandle?> AttachAsync(AgentId agentId, string? targetId = null, CancellationToken cancellationToken = default)
@@ -120,9 +137,13 @@ internal sealed class AcpAgentExecutionBackend(ExternalAgentSessions agents, Hos
         var summary = sessions.Get(sessionId.Value) ?? throw new InvalidOperationException($"unknown ACP session: {sessionId.Value}");
         if (summary.Status == HostSessionStatuses.Exited)
             summary = await agents.ResumeAsync(sessionId.Value, cancellationToken).ConfigureAwait(false);
+        int? submittedTurn = null;
         if (!string.IsNullOrWhiteSpace(prompt))
         {
-            agents.Prompt(summary.SessionId, prompt);
+            if (agents.TryGetSession(summary.SessionId) is { } liveSession)
+                submittedTurn = liveSession.Prompt(prompt);
+            else
+                agents.Prompt(summary.SessionId, prompt);
             if (waitForCompletion)
                 await WaitTurnWithCancelAsync(agents, summary.SessionId, cancellationToken).ConfigureAwait(false);
         }
@@ -131,7 +152,8 @@ internal sealed class AcpAgentExecutionBackend(ExternalAgentSessions agents, Hos
             sessions,
             agentId ?? AgentId.FromSession(sessionId),
             sessionId,
-            targetId ?? $"{SessionTargetPrefix}{summary.SessionId}");
+            targetId ?? $"{SessionTargetPrefix}{summary.SessionId}",
+            submittedTurn);
     }
 
     private static async Task WaitTurnWithCancelAsync(
@@ -184,8 +206,11 @@ internal sealed class AcpAgentExecutionBackend(ExternalAgentSessions agents, Hos
         HostSessionRegistry sessions,
         AgentId agentId,
         SessionId sessionId,
-        string targetId) : IAgentExecutionHandle
+        string targetId,
+        int? submittedTurn = null) : IAgentExecutionHandle
     {
+        private int _submittedTurn = submittedTurn ?? 0;
+
         public AgentId AgentId { get; } = agentId;
         public SessionId? SessionId { get; } = sessionId;
         public AgentBackendKind BackendKind => AgentBackendKind.Acp;
@@ -200,7 +225,10 @@ internal sealed class AcpAgentExecutionBackend(ExternalAgentSessions agents, Hos
             var current = sessions.Get(sessionId.Value) ?? throw new InvalidOperationException($"unknown ACP session: {sessionId.Value}");
             if (current.Status == HostSessionStatuses.Exited)
                 await agents.ResumeAsync(sessionId.Value, cancellationToken).ConfigureAwait(false);
-            agents.Prompt(sessionId.Value, message);
+            if (agents.TryGetSession(sessionId.Value) is { } liveSession)
+                Volatile.Write(ref _submittedTurn, liveSession.Prompt(message));
+            else
+                agents.Prompt(sessionId.Value, message);
             await WaitTurnWithCancelAsync(agents, sessionId.Value, cancellationToken).ConfigureAwait(false);
             return await GetStatusAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -209,14 +237,20 @@ internal sealed class AcpAgentExecutionBackend(ExternalAgentSessions agents, Hos
         {
             cancellationToken.ThrowIfCancellationRequested();
             var summary = sessions.Get(sessionId.Value);
+            var isTurnRunning = agents.TryGetSession(sessionId.Value)?.IsTurnRunning ?? false;
             var state = summary?.Status switch
             {
-                HostSessionStatuses.Running => AgentLifecycleState.Active,
+                HostSessionStatuses.Running or HostSessionStatuses.WaitingForUser => AgentLifecycleState.Active,
                 HostSessionStatuses.Exited => AgentLifecycleState.Suspended,
+                _ when isTurnRunning => AgentLifecycleState.Active,
                 _ => AgentLifecycleState.Idle,
             };
-            var completed = state != AgentLifecycleState.Active;
-            var (output, error) = ReadLatestTurnOutcome(agents.TryReadTranscriptEvents(sessionId.Value), summary, completed);
+            var targetTurn = Volatile.Read(ref _submittedTurn);
+            var (completed, output, error, outcome) = ReadLatestTurnOutcome(
+                agents.TryReadTranscriptEvents(sessionId.Value),
+                summary,
+                isTurnRunning,
+                targetTurn);
             return Task.FromResult(new AgentExecutionSnapshot(
                 AgentId,
                 SessionId,
@@ -227,37 +261,45 @@ internal sealed class AcpAgentExecutionBackend(ExternalAgentSessions agents, Hos
                 Completed: completed,
                 Output: output,
                 Error: error,
-                UpdatedAt: summary?.LastActivityAt ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
+                UpdatedAt: summary?.LastActivityAt ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                Outcome: outcome));
         }
 
-        private static (string? Output, string? Error) ReadLatestTurnOutcome(
+        private static (bool Completed, string? Output, string? Error, AgentExecutionOutcome? Outcome) ReadLatestTurnOutcome(
             IReadOnlyList<SessionEvent>? events,
             RemoteSessionSummary? summary,
-            bool completed)
+            bool isTurnRunning,
+            int targetTurn)
         {
+            var exited = summary?.Status == HostSessionStatuses.Exited;
             if (events is null || events.Count == 0)
             {
-                return summary?.Status == HostSessionStatuses.Exited && summary.ExitCode is { } code && code != 0
-                    ? (null, $"ACP agent exited with code {code}")
-                    : (null, null);
+                if (!exited)
+                    return (false, null, null, null);
+                return summary?.ExitCode is { } code && code != 0
+                    ? (true, null, $"ACP agent exited with code {code}", AgentExecutionOutcome.Failed)
+                    : (true, null, null, AgentExecutionOutcome.Completed);
             }
 
             var turnStartIndex = -1;
-            var latestTurn = 0;
+            var resolvedTurn = 0;
             for (var i = events.Count - 1; i >= 0; i--)
             {
-                if (events[i].Data is TurnStartPayload turnStart)
+                if (events[i].Data is TurnStartPayload turnStart
+                    && (targetTurn <= 0 || turnStart.Turn == targetTurn))
                 {
                     turnStartIndex = i;
-                    latestTurn = turnStart.Turn;
+                    resolvedTurn = turnStart.Turn;
                     break;
                 }
             }
             if (turnStartIndex < 0)
             {
-                return summary?.Status == HostSessionStatuses.Exited && summary.ExitCode is { } code && code != 0
-                    ? (null, $"ACP agent exited with code {code}")
-                    : (null, null);
+                if (!exited)
+                    return (false, null, null, null);
+                return summary?.ExitCode is { } code && code != 0
+                    ? (true, null, $"ACP agent exited with code {code}", AgentExecutionOutcome.Failed)
+                    : (true, null, "ACP session ended before completing turn", AgentExecutionOutcome.Failed);
             }
 
             var text = new StringBuilder();
@@ -266,34 +308,42 @@ internal sealed class AcpAgentExecutionBackend(ExternalAgentSessions agents, Hos
             {
                 switch (events[i].Data)
                 {
-                    case AssistantMessagePayload assistant when assistant.Turn == latestTurn:
+                    case AssistantMessagePayload assistant when assistant.Turn == resolvedTurn:
                         foreach (var block in assistant.Message.Content.OfType<TextBlock>())
                             text.Append(block.Text);
                         break;
-                    case TurnEndPayload turnEnd when turnEnd.Turn == latestTurn:
+                    case TurnEndPayload turnEnd when turnEnd.Turn == resolvedTurn:
                         endReason = turnEnd.Reason;
                         break;
                 }
             }
 
-            string? error = endReason switch
+            if (endReason is null)
             {
-                null when completed && summary?.Status == HostSessionStatuses.Exited =>
-                    summary.ExitCode is { } exitCode && exitCode != 0
-                        ? $"ACP agent exited with code {exitCode}"
-                        : "ACP session ended before completing turn",
-                null => null,
-                TurnEndReason.Completed or TurnEndReason.MaxTokens => null,
-                TurnEndReason.Error failure => failure.Failure.Message,
-                TurnEndReason.Blocked => "turn was blocked",
-                TurnEndReason.Interrupted or TurnEndReason.Aborted => "turn was cancelled",
-                _ => $"turn ended abnormally ({endReason.Kind})",
+                if (!exited)
+                    return (false, null, null, null);
+                var exitError = summary?.ExitCode is { } exitCode && exitCode != 0
+                    ? $"ACP agent exited with code {exitCode}"
+                    : "ACP session ended before completing turn";
+                return (true, text.Length > 0 ? text.ToString() : null, exitError, AgentExecutionOutcome.Failed);
+            }
+
+            if (isTurnRunning && !exited)
+                return (false, null, null, null);
+
+            var (outcome, error) = endReason switch
+            {
+                TurnEndReason.Completed or TurnEndReason.MaxTokens => (AgentExecutionOutcome.Completed, (string?)null),
+                TurnEndReason.Interrupted or TurnEndReason.Aborted => (AgentExecutionOutcome.Cancelled, "turn was cancelled"),
+                TurnEndReason.Error failure => (AgentExecutionOutcome.Failed, failure.Failure.Message),
+                TurnEndReason.Blocked => (AgentExecutionOutcome.Failed, "turn was blocked"),
+                _ => (AgentExecutionOutcome.Failed, $"turn ended abnormally ({endReason.Kind})"),
             };
 
             var output = text.Length > 0
                 ? text.ToString()
                 : endReason is TurnEndReason.Completed or TurnEndReason.MaxTokens ? "" : null;
-            return (output, error);
+            return (true, output, error, outcome);
         }
 
         public Task CancelAsync(CancellationToken cancellationToken = default)

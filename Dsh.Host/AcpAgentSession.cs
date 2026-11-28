@@ -57,6 +57,15 @@ internal sealed class AcpAgentSession : IAsyncDisposable
 
     public Session TranscriptSession => _transcript.Session;
 
+    public bool IsTurnRunning
+    {
+        get
+        {
+            lock (_turnGate)
+                return !_turn.IsCompleted;
+        }
+    }
+
     public Task WaitTurnAsync(CancellationToken cancellationToken = default)
     {
         Task turn;
@@ -102,7 +111,7 @@ internal sealed class AcpAgentSession : IAsyncDisposable
     }
 
     /** Hands one user turn to the agent; throws when a turn is still running. */
-    public void Prompt(string text, string? messageId = null)
+    public int Prompt(string text, string? messageId = null)
     {
         lock (_turnGate)
         {
@@ -110,9 +119,22 @@ internal sealed class AcpAgentSession : IAsyncDisposable
             if (!_turn.IsCompleted)
                 throw new InvalidOperationException($"session {SessionId} is still running a turn; cancel it first");
             _transcript.BeginTurn(text, messageId);
+            var startedTurn = CurrentTurnNumber();
             _services.Registry.SetLiveStatus(SessionId, HostSessionStatuses.Running);
             _turn = RunTurnAsync(text);
+            return startedTurn;
         }
+    }
+
+    private int CurrentTurnNumber()
+    {
+        var session = _transcript.Session;
+        for (var seq = session.Seq - 1; seq >= session.ResidentFrom; seq--)
+        {
+            if (session.EventAt(seq)?.Data is TurnStartPayload start)
+                return start.Turn;
+        }
+        return 0;
     }
 
     /** session/cancel: the agent ends the turn with stopReason "cancelled"; its open permission requests are answered "cancelled". */
