@@ -48,7 +48,24 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
         {
             await handle.SendAsync(prompt, AgentMessageIntent.Task, request.Sender, cancellationToken).ConfigureAwait(false);
             if (request.WaitForCompletion)
-                await agent.WhenIdle().WaitAsync(cancellationToken).ConfigureAwait(false);
+            {
+                try
+                {
+                    await agent.WhenIdle().WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    try
+                    {
+                        await handle.CancelAsync(CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // Best-effort cancellation when the caller cancels waiting.
+                    }
+                    throw;
+                }
+            }
         }
 
         return handle;
@@ -89,6 +106,7 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
         var agents = ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false)
             ?? throw new InvalidOperationException("local execution backend requires the agents service");
         var manager = ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, false);
+        var persistence = ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false);
 
         if (request.AgentId is { } explicitId)
         {
@@ -98,6 +116,16 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
             {
                 if (manager.Get(explicitId) is null)
                 {
+                    if (ShouldPrecreateWithDepth(request, agents, persistence))
+                    {
+                        return await CreateManagedWithDepthAsync(
+                            agents,
+                            manager,
+                            explicitId,
+                            request.Name ?? explicitId.Value,
+                            request,
+                            cancellationToken).ConfigureAwait(false);
+                    }
                     await manager.CreateAsync(
                         new AgentProfileRegistration(
                             request.Name ?? explicitId.Value,
@@ -105,6 +133,7 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
                             AgentId: explicitId,
                             InitialSessionId: request.SessionId,
                             Cwd: request.Cwd,
+                            Options: request.AgentOptions,
                             AgentPreset: request.AgentPreset,
                             Metadata: request.Metadata),
                         cancellationToken).ConfigureAwait(false);
@@ -115,20 +144,34 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
                 new CreateAgentOptions(
                     SessionId: request.SessionId,
                     Cwd: request.Cwd,
+                    AgentOptions: request.AgentOptions,
                     AgentPreset: request.AgentPreset,
-                    AgentId: explicitId),
+                    AgentId: explicitId,
+                    DelegationDepth: request.DelegationDepth),
                 cancellationToken).ConfigureAwait(false);
             return createdWithId.Agent;
         }
 
         if (manager is not null)
         {
+            var generatedName = request.Name ?? $"agent-{Guid.NewGuid():N}"[..14];
+            if (ShouldPrecreateWithDepth(request, agents, persistence))
+            {
+                return await CreateManagedWithDepthAsync(
+                    agents,
+                    manager,
+                    AgentId.New(),
+                    generatedName,
+                    request,
+                    cancellationToken).ConfigureAwait(false);
+            }
             var profile = await manager.CreateAsync(
                 new AgentProfileRegistration(
-                    request.Name ?? $"agent-{Guid.NewGuid():N}"[..14],
+                    generatedName,
                     BackendKind: AgentBackendKind.Local,
                     InitialSessionId: request.SessionId,
                     Cwd: request.Cwd,
+                    Options: request.AgentOptions,
                     AgentPreset: request.AgentPreset,
                     Metadata: request.Metadata),
                 cancellationToken).ConfigureAwait(false);
@@ -139,13 +182,65 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
             new CreateAgentOptions(
                 SessionId: request.SessionId,
                 Cwd: request.Cwd,
-                AgentPreset: request.AgentPreset),
+                AgentOptions: request.AgentOptions,
+                AgentPreset: request.AgentPreset,
+                DelegationDepth: request.DelegationDepth),
             cancellationToken).ConfigureAwait(false);
         return created.Agent;
     }
 
+    private static bool ShouldPrecreateWithDepth(
+        AgentDispatchRequest request,
+        AgentRegistry agents,
+        ISessionPersistence? persistence)
+        => request.DelegationDepth is not null
+            && (request.SessionId is not { } sid || (agents.Get(sid) is null && persistence?.Stat(sid) is null));
+
+    private static async Task<IAgent> CreateManagedWithDepthAsync(
+        AgentRegistry agents,
+        IPersistentAgentManager manager,
+        AgentId agentId,
+        string name,
+        AgentDispatchRequest request,
+        CancellationToken cancellationToken)
+    {
+        var created = await agents.Create(
+            new CreateAgentOptions(
+                SessionId: request.SessionId,
+                Cwd: request.Cwd,
+                AgentOptions: request.AgentOptions,
+                AgentPreset: request.AgentPreset,
+                AgentId: agentId,
+                DelegationDepth: request.DelegationDepth),
+            cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await manager.CreateAsync(
+                new AgentProfileRegistration(
+                    name,
+                    BackendKind: AgentBackendKind.Local,
+                    AgentId: created.Agent.AgentId,
+                    InitialSessionId: created.Agent.Id,
+                    Cwd: request.Cwd,
+                    Options: request.AgentOptions,
+                    AgentPreset: request.AgentPreset,
+                    Metadata: request.Metadata),
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            created.Dispose.Dispose();
+            throw;
+        }
+        return await manager.WakeAsync(created.Agent.AgentId, cancellationToken).ConfigureAwait(false);
+    }
+
     private sealed class LocalAgentExecutionHandle(Context ctx, IAgent agent) : IAgentExecutionHandle
     {
+        private readonly Lock _turnGate = new();
+        private long? _submittedSinceSeq;
+        private bool _submittedSteer;
+
         public AgentId AgentId => agent.AgentId;
         public SessionId? SessionId => agent.Id;
         public AgentBackendKind BackendKind => AgentBackendKind.Local;
@@ -157,30 +252,67 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
             MessagePrincipal? sender = null,
             CancellationToken cancellationToken = default)
         {
-            var bus = ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false);
-            if (bus is not null)
+            long? priorSinceSeq;
+            bool priorSteer;
+            long capturedSinceSeq;
+            bool capturedSteer;
+            lock (_turnGate)
             {
-                var trust = AgentTurnAttribution.Current?.TrustLevel == MessageTrustLevel.ExternalAgent
-                    ? MessageTrustLevel.ExternalAgent
-                    : MessageTrustLevel.TrustedPeerAgent;
-                var envelope = new AgentEnvelope(
-                    $"env-{Guid.NewGuid():N}",
-                    agent.AgentId,
-                    agent.Id,
-                    sender ?? new MessagePrincipal(PrincipalKind.System, "execution-router", "LocalAgentExecutionBackend"),
-                    trust,
-                    intent,
-                    message,
-                    CreatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-                await bus.SendAsync(envelope, cancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                var userMessage = MessageFactory.CreateUserText(message);
-                if (intent == AgentMessageIntent.Steer)
-                    agent.Steer(userMessage);
+                priorSinceSeq = _submittedSinceSeq;
+                priorSteer = _submittedSteer;
+                if (intent == AgentMessageIntent.Steer && agent.Status == AgentStatus.Running)
+                {
+                    capturedSinceSeq = FindOpenTurnStartSeq(agent.Session) ?? agent.Session.Seq;
+                    capturedSteer = true;
+                }
                 else
-                    agent.Followup(userMessage);
+                {
+                    capturedSinceSeq = agent.Session.Seq;
+                    capturedSteer = false;
+                }
+                _submittedSinceSeq = capturedSinceSeq;
+                _submittedSteer = capturedSteer;
+            }
+
+            try
+            {
+                var bus = ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false);
+                if (bus is not null)
+                {
+                    var trust = AgentTurnAttribution.Current?.TrustLevel == MessageTrustLevel.ExternalAgent
+                        ? MessageTrustLevel.ExternalAgent
+                        : MessageTrustLevel.TrustedPeerAgent;
+                    var envelope = new AgentEnvelope(
+                        $"env-{Guid.NewGuid():N}",
+                        agent.AgentId,
+                        agent.Id,
+                        sender ?? new MessagePrincipal(PrincipalKind.System, "execution-router", "LocalAgentExecutionBackend"),
+                        trust,
+                        intent,
+                        message,
+                        CreatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                    await bus.SendAsync(envelope, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    var userMessage = MessageFactory.CreateUserText(message);
+                    if (intent == AgentMessageIntent.Steer)
+                        agent.Steer(userMessage);
+                    else
+                        agent.Followup(userMessage);
+                }
+            }
+            catch
+            {
+                lock (_turnGate)
+                {
+                    if (_submittedSinceSeq == capturedSinceSeq && _submittedSteer == capturedSteer)
+                    {
+                        _submittedSinceSeq = priorSinceSeq;
+                        _submittedSteer = priorSteer;
+                    }
+                }
+                throw;
             }
             return await GetStatusAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -188,19 +320,28 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
         public Task<AgentExecutionSnapshot> GetStatusAsync(CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            long? sinceSeq;
+            lock (_turnGate)
+                sinceSeq = _submittedSinceSeq;
             var state = agent.Status == AgentStatus.Running ? AgentLifecycleState.Active : AgentLifecycleState.Idle;
-            var output = LastAssistantText(agent.Session);
-            var error = LastErrorText(agent.Session);
+            var turn = ReadTurnOutcome(agent.Session, sinceSeq);
+            var completed = sinceSeq is not null
+                ? agent.Status == AgentStatus.Idle && turn.TurnEnded
+                : agent.Status == AgentStatus.Idle;
+            var outcome = completed && turn.TurnEnded
+                ? MapOutcome(turn.Reason)
+                : null;
             var snapshot = new AgentExecutionSnapshot(
                 agent.AgentId,
                 agent.Id,
                 AgentBackendKind.Local,
                 LocalTargetId,
                 state,
-                Completed: agent.Status == AgentStatus.Idle,
-                Output: output,
-                Error: error,
-                UpdatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                Completed: completed,
+                Output: turn.Output,
+                Error: turn.Error,
+                UpdatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                Outcome: outcome);
             return Task.FromResult(snapshot);
         }
 
@@ -212,26 +353,74 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 
-        private static string? LastAssistantText(Session session)
+        private readonly record struct TurnOutcomeInfo(
+            string? Output,
+            string? Error,
+            bool TurnEnded,
+            TurnEndReason? Reason);
+
+        private static long? FindOpenTurnStartSeq(Session session)
         {
             var events = session.ResidentEvents();
             for (var index = events.Count - 1; index >= 0; index--)
             {
-                if (events[index].Data is AssistantMessagePayload assistant)
-                    return string.Concat(assistant.Message.Content.OfType<TextBlock>().Select(block => block.Text));
+                var evt = events[index];
+                if (session.IsReverted(evt.Seq))
+                    continue;
+                if (evt.Data is TurnEndPayload)
+                    return null;
+                if (evt.Data is TurnStartPayload)
+                    return evt.Seq;
             }
             return null;
         }
 
-        private static string? LastErrorText(Session session)
+        private static TurnOutcomeInfo ReadTurnOutcome(Session session, long? sinceSeq)
         {
-            var events = session.ResidentEvents();
-            for (var index = events.Count - 1; index >= 0; index--)
+            var fromSeq = sinceSeq is { } minSeq ? Math.Max(session.ResidentFrom, minSeq) : session.ResidentFrom;
+            var events = session.SnapshotEvents(fromSeq);
+            var hasTurn = sinceSeq is null;
+            var seenTurnStart = false;
+            string? output = null;
+            bool turnEnded = false;
+            TurnEndReason? reason = null;
+
+            foreach (var evt in events)
             {
-                if (events[index].Data is TurnEndPayload { Reason: TurnEndReason.Error error })
-                    return error.Failure.Message;
+                if (session.IsReverted(evt.Seq))
+                    continue;
+                switch (evt.Data)
+                {
+                    case TurnStartPayload:
+                        hasTurn = true;
+                        seenTurnStart = true;
+                        output = null;
+                        turnEnded = false;
+                        reason = null;
+                        break;
+                    case AssistantMessagePayload assistant when hasTurn:
+                        output = string.Concat(assistant.Message.Content.OfType<TextBlock>().Select(block => block.Text));
+                        break;
+                    case TurnEndPayload end when hasTurn:
+                        turnEnded = true;
+                        reason = end.Reason;
+                        break;
+                }
             }
-            return null;
+
+            if (sinceSeq is not null && !seenTurnStart)
+                return new TurnOutcomeInfo(Output: null, Error: null, TurnEnded: false, Reason: null);
+
+            var error = reason is TurnEndReason.Error turnError ? turnError.Failure.Message : null;
+            return new TurnOutcomeInfo(output, error, turnEnded, reason);
         }
+
+        private static AgentExecutionOutcome? MapOutcome(TurnEndReason? reason) => reason switch
+        {
+            TurnEndReason.Completed or TurnEndReason.MaxTokens => AgentExecutionOutcome.Completed,
+            TurnEndReason.Aborted or TurnEndReason.Interrupted => AgentExecutionOutcome.Cancelled,
+            TurnEndReason.Error or TurnEndReason.Blocked => AgentExecutionOutcome.Failed,
+            _ => null,
+        };
     }
 }

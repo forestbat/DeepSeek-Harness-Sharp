@@ -94,6 +94,8 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
 
     public async Task<IAgent> WakeAsync(AgentId id, CancellationToken cancellationToken = default)
     {
+        IAgent result;
+        AgentProfile? wokenProfile = null;
         var gate = LockFor(id);
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -105,43 +107,49 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
 
             var agents = Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false)
                 ?? throw new InvalidOperationException("persistent agent manager requires the agents service");
-            var bus = Ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false);
 
             var live = (profile.ActiveSessionId is { } activeSid ? agents.Get(activeSid) : null)
                 ?? agents.GetByAgent(id);
             if (live is not null)
             {
                 UpdateProfileOnWake(profile, live);
-                if (bus is not null)
-                    await bus.FlushOfflineAsync(id, cancellationToken).ConfigureAwait(false);
-                return live;
+                result = live;
             }
-
-            var woken = await OpenSessionAgentAsync(agents, profile, cancellationToken).ConfigureAwait(false);
-            var updated = UpdateProfileOnWake(profile, woken);
-            if (bus is not null)
+            else
             {
-                await bus.FlushOfflineAsync(id, cancellationToken).ConfigureAwait(false);
-                await bus.PublishEventAsync(
-                    new AgentRuntimeEvent(
-                        $"evt-{Guid.NewGuid():N}",
-                        id,
-                        woken.Id,
-                        AgentRuntimeEventKind.AgentWoken,
-                        $"Agent '{updated.Name}' woken",
-                        DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
-                    cancellationToken).ConfigureAwait(false);
+                var woken = await OpenSessionAgentAsync(agents, profile, cancellationToken).ConfigureAwait(false);
+                wokenProfile = UpdateProfileOnWake(profile, woken);
+                result = woken;
             }
-            return woken;
         }
         finally
         {
             gate.Release();
         }
+
+        if (Ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false) is { } bus)
+        {
+            await bus.FlushOfflineAsync(id, cancellationToken).ConfigureAwait(false);
+            if (wokenProfile is not null)
+            {
+                await bus.PublishEventAsync(
+                    new AgentRuntimeEvent(
+                        $"evt-{Guid.NewGuid():N}",
+                        id,
+                        result.Id,
+                        AgentRuntimeEventKind.AgentWoken,
+                        $"Agent '{wokenProfile.Name}' woken",
+                        DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
+                    cancellationToken).ConfigureAwait(false);
+            }
+        }
+        return result;
     }
 
     public async Task<IAgent> WakeSessionAsync(AgentId id, SessionId sessionId, CancellationToken cancellationToken = default)
     {
+        IAgent result;
+        AgentProfile? wokenProfile = null;
         var gate = LockFor(id);
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -153,45 +161,56 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
 
             var agents = Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false)
                 ?? throw new InvalidOperationException("persistent agent manager requires the agents service");
-            var bus = Ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false);
 
             if (agents.Get(sessionId) is { } live)
             {
+                if (live.AgentId != id)
+                    throw new InvalidOperationException($"session \"{sessionId}\" belongs to agent \"{live.AgentId}\", not \"{id}\"");
                 UpdateProfileOnWake(profile, live, preserveExistingActive: true, agents);
-                if (bus is not null)
-                    await bus.FlushOfflineAsync(id, cancellationToken).ConfigureAwait(false);
-                return live;
+                result = live;
             }
-
-            var persistence = Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false);
-            if (persistence?.Stat(sessionId) is null)
-                throw new InvalidOperationException($"session \"{sessionId}\" for agent \"{id}\" is not persisted");
-
-            var resolvedOptions = ResolveAgentOptions(profile.Options);
-            var resumed = await agents.Resume(
-                new ResumeAgentOptions(sessionId, resolvedOptions, AgentId: profile.AgentId),
-                cancellationToken).ConfigureAwait(false);
-            var woken = resumed.Agent;
-            var updated = UpdateProfileOnWake(profile, woken, preserveExistingActive: true, agents);
-            if (bus is not null)
+            else
             {
-                await bus.FlushOfflineAsync(id, cancellationToken).ConfigureAwait(false);
-                await bus.PublishEventAsync(
-                    new AgentRuntimeEvent(
-                        $"evt-{Guid.NewGuid():N}",
-                        id,
-                        woken.Id,
-                        AgentRuntimeEventKind.AgentWoken,
-                        $"Agent '{updated.Name}' woken",
-                        DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
+                var persistence = Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false);
+                var stat = persistence?.Stat(sessionId)
+                    ?? throw new InvalidOperationException($"session \"{sessionId}\" for agent \"{id}\" is not persisted");
+                var ownsSession = stat.Header.AgentId is { } owner
+                    ? owner == id
+                    : (profile.SessionIds.Contains(sessionId) || profile.ActiveSessionId == sessionId);
+                if (!ownsSession)
+                    throw new InvalidOperationException($"session \"{sessionId}\" does not belong to agent \"{id}\"");
+
+                var resolvedOptions = ResolveAgentOptions(profile.Options);
+                var resumed = await agents.Resume(
+                    new ResumeAgentOptions(sessionId, resolvedOptions, AgentId: profile.AgentId),
                     cancellationToken).ConfigureAwait(false);
+                var woken = resumed.Agent;
+                wokenProfile = UpdateProfileOnWake(profile, woken, preserveExistingActive: true, agents);
+                result = woken;
             }
-            return woken;
         }
         finally
         {
             gate.Release();
         }
+
+        if (Ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false) is { } bus)
+        {
+            await bus.FlushOfflineAsync(id, cancellationToken).ConfigureAwait(false);
+            if (wokenProfile is not null)
+            {
+                await bus.PublishEventAsync(
+                    new AgentRuntimeEvent(
+                        $"evt-{Guid.NewGuid():N}",
+                        id,
+                        result.Id,
+                        AgentRuntimeEventKind.AgentWoken,
+                        $"Agent '{wokenProfile.Name}' woken",
+                        DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
+                    cancellationToken).ConfigureAwait(false);
+            }
+        }
+        return result;
     }
 
     public async Task SuspendAsync(AgentId id, CancellationToken cancellationToken = default)
@@ -200,6 +219,8 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
         if (currentAgents?.CurrentInitiator() is { } initiator && initiator.AgentId == id)
             throw new InvalidOperationException($"agent \"{id}\" cannot suspend itself from within its own running turn");
 
+        AgentProfile updated;
+        long now;
         var gate = LockFor(id);
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -217,7 +238,7 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
                         if (live.Status == AgentStatus.Running)
                         {
                             live.Cancel(new AgentCancelCause.Disposed(), keepInbox: true);
-                            await live.WhenIdle().ConfigureAwait(false);
+                            await live.WhenIdle().WaitAsync(cancellationToken).ConfigureAwait(false);
                         }
                         agents.Remove(live.Id);
                     }
@@ -228,30 +249,30 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
                 _suspending.TryRemove(id, out _);
             }
 
-            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            var updated = profile with
+            now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            updated = profile with
             {
                 State = AgentLifecycleState.Suspended,
                 UpdatedAt = now,
             };
             SaveProfile(updated);
-
-            if (Ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false) is { } bus)
-            {
-                await bus.PublishEventAsync(
-                    new AgentRuntimeEvent(
-                        $"evt-{Guid.NewGuid():N}",
-                        id,
-                        updated.ActiveSessionId,
-                        AgentRuntimeEventKind.AgentSuspended,
-                        $"Agent '{updated.Name}' suspended",
-                        now),
-                    cancellationToken).ConfigureAwait(false);
-            }
         }
         finally
         {
             gate.Release();
+        }
+
+        if (Ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false) is { } bus)
+        {
+            await bus.PublishEventAsync(
+                new AgentRuntimeEvent(
+                    $"evt-{Guid.NewGuid():N}",
+                    id,
+                    updated.ActiveSessionId,
+                    AgentRuntimeEventKind.AgentSuspended,
+                    $"Agent '{updated.Name}' suspended",
+                    now),
+                cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -312,7 +333,7 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
                         if (live.Status == AgentStatus.Running)
                         {
                             live.Cancel(new AgentCancelCause.Disposed(), keepInbox: false);
-                            await live.WhenIdle().ConfigureAwait(false);
+                            await live.WhenIdle().WaitAsync(cancellationToken).ConfigureAwait(false);
                         }
                         agents.Remove(live.Id);
                     }

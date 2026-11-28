@@ -103,7 +103,8 @@ public static class AgentCoordinationTools
                 "completed": { "type": "boolean" },
                 "output": { "type": "string" },
                 "error": { "type": "string" },
-                "updatedAt": { "type": "integer" }
+                "updatedAt": { "type": "integer" },
+                "outcome": { "type": "string" }
               }
             }
             """)),
@@ -236,7 +237,8 @@ public static class AgentCoordinationTools
                 "status": { "type": "string" },
                 "targetAgentId": { "type": "string" },
                 "deliveredSessionId": { "type": "string" },
-                "reason": { "type": "string" }
+                "reason": { "type": "string" },
+                "deliveredMessageId": { "type": "string" }
               }
             }
             """)),
