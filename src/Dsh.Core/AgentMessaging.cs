@@ -87,7 +87,8 @@ public sealed record AgentDeliveryResult(
     AgentDeliveryStatus Status,
     AgentId TargetAgentId,
     SessionId? DeliveredSessionId = null,
-    string? Reason = null);
+    string? Reason = null,
+    MessageId? DeliveredMessageId = null);
 
 public sealed record AgentRuntimeEvent(
     string EventId,

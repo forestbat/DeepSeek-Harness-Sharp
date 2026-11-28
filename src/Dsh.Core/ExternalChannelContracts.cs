@@ -29,7 +29,8 @@ public sealed record ChannelOutboundMessage(
     string BindingId,
     string Body,
     string? ThreadId = null,
-    string? ReplyToMessageId = null);
+    string? ReplyToMessageId = null,
+    string? ChannelKey = null);
 
 public sealed record AutomationTriggerRule(
     string RuleId,
@@ -63,4 +64,6 @@ public interface IExternalChannelRouter
     bool RemoveTrigger(string ruleId);
     IReadOnlyList<AutomationTriggerRule> ListTriggers();
     Task<int> FireTriggerAsync(string sourceKind, string eventName, string payloadSummary, CancellationToken cancellationToken = default);
+    IReadOnlyList<string> ListSecretRefs() => [];
+    bool HasSecret(ChannelBinding binding) => true;
 }

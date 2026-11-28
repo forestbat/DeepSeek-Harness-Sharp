@@ -85,6 +85,12 @@ public interface ICollaborationRoomService
 {
     const string ServiceName = "collabRooms";
 
+    event Action<RoomId>? RoomChanged
+    {
+        add { }
+        remove { }
+    }
+
     Task<CollaborationRoom> CreateRoomAsync(string name, MessagePrincipal owner, RoomPolicy? policy = null, CancellationToken cancellationToken = default);
     CollaborationRoom? GetRoom(RoomId roomId);
     IReadOnlyList<CollaborationRoom> ListRooms();

@@ -1,6 +1,15 @@
+using System.Text.Json.Serialization;
 using Dsh.Llm;
 
 namespace Dsh.Core;
+
+[JsonConverter(typeof(JsonStringEnumConverter<AgentExecutionOutcome>))]
+public enum AgentExecutionOutcome
+{
+    Completed,
+    Failed,
+    Cancelled,
+}
 
 public sealed record RemoteExecutionTarget(
     string TargetId,
@@ -23,7 +32,10 @@ public sealed record AgentDispatchRequest(
     bool WaitForCompletion = true,
     MessagePrincipal? Sender = null,
     string? AgentPreset = null,
-    IReadOnlyDictionary<string, string>? Metadata = null);
+    IReadOnlyDictionary<string, string>? Metadata = null,
+    int? DelegationDepth = null,
+    bool EnforceDelegationDepth = false,
+    AgentOptions? AgentOptions = null);
 
 public sealed record AgentExecutionSnapshot(
     AgentId AgentId,
@@ -35,7 +47,8 @@ public sealed record AgentExecutionSnapshot(
     bool Completed = false,
     string? Output = null,
     string? Error = null,
-    long UpdatedAt = 0);
+    long UpdatedAt = 0,
+    AgentExecutionOutcome? Outcome = null);
 
 public interface IAgentExecutionHandle : IAsyncDisposable
 {
