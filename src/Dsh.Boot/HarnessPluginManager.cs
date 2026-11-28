@@ -409,6 +409,7 @@ public sealed class HarnessPluginManager : IDisposable
             await PersistAsync(trimmed, existing => Toggled(existing, enabled: true), commit);
         var domain = CaptureDomain(trimmed);
         var previousDirectory = _installedDirectories.GetValueOrDefault(trimmed);
+        var wasActive = domain.Any(member => _composition.Find(member) is not null);
         var unloaded = await ReleaseDomainForMutationAsync(trimmed, domain, reclaimArtifact: true, signal);
         if (unloaded is not null)
             return unloaded;
@@ -417,13 +418,37 @@ public sealed class HarnessPluginManager : IDisposable
             ? await InstallReloadArtifactAsync(trimmed, sourcePath.Path, previousDirectory)
             : (Path: existingArtifact, Error: (string?)null);
         if (targetArtifact.Error is not null)
-            return targetArtifact.Error;
+        {
+            if (!wasActive)
+                return targetArtifact.Error;
+            var restored = await RestorePreviousActivationAsync(existingArtifact, domain, signal);
+            return $"{targetArtifact.Error}; {restored}";
+        }
         if (targetArtifact.Path is { } path)
             return $"plugin {trimmed} reloaded; {await LoadAndActivateArtifactAsync(path, signal)}";
         if (_sandbox is not null)
             Track(await _sandbox.ScanAsync(signal));
         var messages = await ActivatePackagesAsync(domain);
         return messages.Count == 0 ? $"plugin {trimmed} reloaded" : $"plugin {trimmed} reloaded; {string.Join("; ", messages)}";
+    }
+
+    private async Task<string> RestorePreviousActivationAsync(string? existingArtifact, IReadOnlyList<string> domain, CancellationToken signal)
+    {
+        try
+        {
+            if (existingArtifact is not null && File.Exists(existingArtifact))
+                return $"previous activation restore: {await LoadAndActivateArtifactAsync(existingArtifact, signal)}";
+            if (_sandbox is not null)
+                Track(await _sandbox.ScanAsync(signal));
+            var messages = await ActivatePackagesAsync(domain);
+            return messages.Count == 0
+                ? "previous activation restore skipped (no packages to activate)"
+                : $"previous activation restore: {string.Join("; ", messages)}";
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            return $"previous activation restore failed: {error.Message}";
+        }
     }
 
     private async Task<(string? Path, string? Error)> ValidateReloadSourceAsync(string package, string? artifactPath, CancellationToken signal)
@@ -582,7 +607,7 @@ public sealed class HarnessPluginManager : IDisposable
             OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         foreach (var subdirectory in Directory.EnumerateDirectories(_pluginsDirectory).OrderBy(path => path, StringComparer.Ordinal))
         {
-            if (Path.GetFileName(subdirectory) == PluginHost.SharedPoolDirectoryName)
+            if (Path.GetFileName(subdirectory) is PluginHost.SharedPoolDirectoryName or PluginHost.StagingDirectoryName)
                 continue;
             foreach (var file in Directory.EnumerateFiles(subdirectory).OrderBy(path => path, StringComparer.Ordinal))
             {

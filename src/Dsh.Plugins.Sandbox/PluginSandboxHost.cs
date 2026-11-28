@@ -134,7 +134,7 @@ internal sealed class PluginSandboxHost : PluginHost, IDisposable
             yield break;
         foreach (var child in Directory.EnumerateDirectories(_directory).OrderBy(path => path, StringComparer.Ordinal))
         {
-            if (Path.GetFileName(child) == SharedPoolDirectoryName)
+            if (Path.GetFileName(child) is SharedPoolDirectoryName or StagingDirectoryName)
                 continue;
             foreach (var file in Directory.EnumerateFiles(child).OrderBy(path => path, StringComparer.Ordinal))
                 if (IsArtifact(file))
