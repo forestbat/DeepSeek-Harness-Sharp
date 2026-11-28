@@ -17,8 +17,63 @@ public readonly record struct StoredAttachment(string AttachmentId, string Path)
 public static class ImageAttachments
 {
     public const int MaxBytes = 5 * 1024 * 1024;
+    private const int BoundedReadChunkBytes = 16 * 1024;
+
+    public readonly record struct BoundedImageRead(byte[]? Bytes, bool IsEmpty, bool ExceedsLimit);
 
     public static IReadOnlyList<string> SupportedExtensions { get; } = ["png", "jpg", "jpeg", "gif", "webp", "avif"];
+
+    public static BoundedImageRead ReadBounded(Stream stream, int maxBytes = MaxBytes)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        ArgumentOutOfRangeException.ThrowIfNegative(maxBytes);
+        if (stream.CanSeek && stream.Length > maxBytes)
+            return new BoundedImageRead(null, IsEmpty: false, ExceedsLimit: true);
+
+        var chunk = new byte[(int)Math.Min(BoundedReadChunkBytes, (long)maxBytes + 1)];
+        using var buffer = new MemoryStream();
+        while (true)
+        {
+            var toRead = (int)Math.Min(chunk.Length, (long)maxBytes - buffer.Length + 1);
+            var read = stream.Read(chunk, 0, toRead);
+            if (read <= 0)
+                break;
+            if (buffer.Length + read > maxBytes)
+                return new BoundedImageRead(null, IsEmpty: false, ExceedsLimit: true);
+            buffer.Write(chunk, 0, read);
+        }
+        return buffer.Length == 0
+            ? new BoundedImageRead(null, IsEmpty: true, ExceedsLimit: false)
+            : new BoundedImageRead(buffer.ToArray(), IsEmpty: false, ExceedsLimit: false);
+    }
+
+    public static async Task<BoundedImageRead> ReadBoundedAsync(
+        Stream stream,
+        int maxBytes = MaxBytes,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        ArgumentOutOfRangeException.ThrowIfNegative(maxBytes);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (stream.CanSeek && stream.Length > maxBytes)
+            return new BoundedImageRead(null, IsEmpty: false, ExceedsLimit: true);
+
+        var chunk = new byte[(int)Math.Min(BoundedReadChunkBytes, (long)maxBytes + 1)];
+        using var buffer = new MemoryStream();
+        while (true)
+        {
+            var toRead = (int)Math.Min(chunk.Length, (long)maxBytes - buffer.Length + 1);
+            var read = await stream.ReadAsync(chunk.AsMemory(0, toRead), cancellationToken).ConfigureAwait(false);
+            if (read <= 0)
+                break;
+            if (buffer.Length + read > maxBytes)
+                return new BoundedImageRead(null, IsEmpty: false, ExceedsLimit: true);
+            buffer.Write(chunk, 0, read);
+        }
+        return buffer.Length == 0
+            ? new BoundedImageRead(null, IsEmpty: true, ExceedsLimit: false)
+            : new BoundedImageRead(buffer.ToArray(), IsEmpty: false, ExceedsLimit: false);
+    }
 
     public static string? Sniff(ReadOnlySpan<byte> bytes)
     {

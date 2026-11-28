@@ -1293,6 +1293,7 @@ public sealed partial class MobileShellViewModel : ObservableObject, IAsyncDispo
 
     public void ClearAttachment()
     {
+        ShareInbox.BeginImageSelection();
         HasAttachment = false;
         AttachmentName = "";
         AttachmentMediaType = null;

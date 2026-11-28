@@ -566,6 +566,7 @@ public sealed partial class ShellView : UserControl
         var storage = TopLevel.GetTopLevel(this)?.StorageProvider;
         if (storage is null)
             return;
+        long generation = 0;
         try
         {
             var files = await storage.OpenFilePickerAsync(new FilePickerOpenOptions
@@ -577,15 +578,24 @@ public sealed partial class ShellView : UserControl
             if (files.Count == 0)
                 return;
             var file = files[0];
-            using var buffer = new MemoryStream();
-            await using (var stream = await file.OpenReadAsync())
-                await stream.CopyToAsync(buffer);
-            if (buffer.Length > ImageAttachments.MaxBytes)
+            generation = ShareInbox.BeginImageSelection();
+            var read = await Task.Run(async () =>
+            {
+                await using var stream = await file.OpenReadAsync().ConfigureAwait(false);
+                return await ImageAttachments.ReadBoundedAsync(stream).ConfigureAwait(false);
+            });
+            if (_viewModel is null || !ShareInbox.IsCurrentImageSelection(generation))
+                return;
+            if (read.ExceedsLimit)
             {
                 _viewModel.ReportError($"图片不能超过 {ImageAttachments.MaxBytes / (1024 * 1024)} MB");
                 return;
             }
-            var bytes = buffer.ToArray();
+            if (read.IsEmpty || read.Bytes is not { } bytes)
+            {
+                _viewModel.ReportError("图片内容为空");
+                return;
+            }
             var mediaType = ImageAttachments.Sniff(bytes)
                 ?? ImageAttachments.MediaTypeForExtension(Path.GetExtension(file.Name));
             if (mediaType is null)
@@ -597,7 +607,8 @@ public sealed partial class ShellView : UserControl
         }
         catch (Exception error)
         {
-            _viewModel.ReportError($"选择图片失败: {error.Message}");
+            if (_viewModel is not null && (generation == 0 || ShareInbox.IsCurrentImageSelection(generation)))
+                _viewModel.ReportError($"选择图片失败: {error.Message}");
         }
     }
 
