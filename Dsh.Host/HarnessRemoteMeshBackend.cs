@@ -307,11 +307,34 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         RemoteMeshSnapshot? fullSnapshot = null;
         foreach (var subscriber in subscribers)
         {
+            if (subscriber.Caller.IsInviteScoped)
+            {
+                if (!string.Equals(area, "rooms", StringComparison.Ordinal)
+                    && !string.Equals(area, "agents", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                if (string.Equals(area, "rooms", StringComparison.Ordinal)
+                    && entityId is not null
+                    && !string.Equals(entityId, subscriber.Caller.ScopedRoomId?.Value, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+            }
+
             RemoteMeshSnapshot snapshot;
             if (!subscriber.Caller.IsInviteScoped && subscriber.Caller.Role == RoomRole.Owner)
                 snapshot = fullSnapshot ??= await BuildSnapshotAsync(subscriber.Caller, cancellationToken).ConfigureAwait(false);
             else
                 snapshot = await BuildSnapshotAsync(subscriber.Caller, cancellationToken).ConfigureAwait(false);
+
+            if (subscriber.Caller.IsInviteScoped
+                && string.Equals(area, "agents", StringComparison.Ordinal)
+                && entityId is not null
+                && !snapshot.Agents.Any(a => string.Equals(a.AgentId.Value, entityId, StringComparison.Ordinal)))
+            {
+                continue;
+            }
 
             subscriber.Channel.Writer.TryWrite(HostNotification.Create(
                 MeshProtocol.NotificationMeshChanged,
@@ -398,8 +421,6 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         if (string.IsNullOrWhiteSpace(sessionId))
             return null;
         var sid = SessionId.Create(sessionId);
-        if (_ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, strict: false)?.Get(sid) is { } liveAgent)
-            return liveAgent.AgentId;
         if (Agents is { } agents)
         {
             foreach (var profile in agents.List())
@@ -408,6 +429,8 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
                     return profile.AgentId;
             }
         }
+        if (_ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, strict: false)?.Get(sid) is { } liveAgent)
+            return liveAgent.AgentId;
         return null;
     }
 
@@ -423,19 +446,29 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         subscriber.Channel.Writer.TryComplete();
     }
 
-    private static MessagePrincipal PrincipalOf(HostMeshCaller caller) => caller.Role switch
+    private static MessagePrincipal PrincipalOf(HostMeshCaller caller)
     {
-        RoomRole.Owner => new(PrincipalKind.Human, caller.PrincipalId, caller.ClientName ?? caller.PrincipalId),
-        RoomRole.AgentParticipant => new(PrincipalKind.Agent, caller.PrincipalId, caller.ClientName ?? caller.PrincipalId),
-        _ => new(PrincipalKind.RemoteUser, caller.PrincipalId, caller.ClientName ?? caller.PrincipalId),
-    };
+        if (caller.IsInviteScoped)
+            return new(PrincipalKind.RemoteUser, caller.PrincipalId, caller.ClientName ?? caller.PrincipalId, ChannelId: caller.ScopedRoomId?.Value);
+        return caller.Role switch
+        {
+            RoomRole.Owner => new(PrincipalKind.Human, caller.PrincipalId, caller.ClientName ?? caller.PrincipalId),
+            RoomRole.AgentParticipant => new(PrincipalKind.Agent, caller.PrincipalId, caller.ClientName ?? caller.PrincipalId),
+            _ => new(PrincipalKind.RemoteUser, caller.PrincipalId, caller.ClientName ?? caller.PrincipalId),
+        };
+    }
 
-    private static MessageTrustLevel TrustLevelOf(HostMeshCaller caller) => caller.Role switch
+    private static MessageTrustLevel TrustLevelOf(HostMeshCaller caller)
     {
-        RoomRole.Owner => MessageTrustLevel.OwnerHuman,
-        RoomRole.AgentParticipant => MessageTrustLevel.TrustedPeerAgent,
-        _ => MessageTrustLevel.DelegatedHuman,
-    };
+        if (caller.IsInviteScoped)
+            return MessageTrustLevel.DelegatedHuman;
+        return caller.Role switch
+        {
+            RoomRole.Owner => MessageTrustLevel.OwnerHuman,
+            RoomRole.AgentParticipant => MessageTrustLevel.TrustedPeerAgent,
+            _ => MessageTrustLevel.DelegatedHuman,
+        };
+    }
 
     private IPersistentAgentManager RequireAgents()
         => Agents ?? throw new LocalRpcException("persistent agent manager is unavailable") { ErrorCode = JsonRpcException.MethodNotFound };

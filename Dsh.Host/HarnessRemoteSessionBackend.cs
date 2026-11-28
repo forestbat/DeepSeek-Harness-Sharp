@@ -140,13 +140,30 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
     private const int SnapshotTailEvents = 20_000;
 
     public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken)
+        => SendMessageAsync(sessionId, text, images, attribution: null, messageId: null, cancellationToken);
+
+    public Task SendMessageAsync(
+        string sessionId,
+        string text,
+        IReadOnlyList<RemoteImageBlock> images,
+        MessageAttribution? attribution,
+        string? messageId,
+        CancellationToken cancellationToken)
     {
+        var senderLabel = attribution is null
+            ? null
+            : string.IsNullOrWhiteSpace(attribution.Sender.DisplayName)
+                ? attribution.Sender.Id
+                : attribution.Sender.DisplayName;
         if (agents.IsAcp(sessionId))
         {
-            agents.Prompt(sessionId, text);
+            var promptText = senderLabel is null ? text : $"[{senderLabel}]\n{text}";
+            agents.Prompt(sessionId, promptText);
             return Task.CompletedTask;
         }
         var content = new List<ContentBlock>();
+        if (senderLabel is not null)
+            content.Add(new TextBlock($"[{senderLabel}]"));
         if (text.Length > 0)
             content.Add(new TextBlock(text));
         if (images.Count > 0 && runtime.App.Ctx.Get<IAttachmentStore>(FileAttachmentStore.ServiceName, false) is { } store)
@@ -154,7 +171,16 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
             foreach (var image in images)
                 content.Add(new ImageBlock(store.Put(Convert.FromBase64String(image.Base64), image.MediaType, image.Width, image.Height, image.Name)));
         }
-        runtime.Require(sessionId).Followup(MessageFactory.CreateUserMessage(content));
+        var source = attribution is not null
+            ? new PluginMessageSource("remote-room", "prompt")
+            : null;
+        var userMessage = MessageFactory.CreateUserMessage(content, source);
+        if (!string.IsNullOrWhiteSpace(messageId))
+            userMessage = userMessage with { Id = MessageId.Create(messageId) };
+        var agent = runtime.Require(sessionId);
+        if (attribution is not null && agent is AgentLoopAgent loopAgent)
+            loopAgent.SetMessageAttribution(userMessage.Id, attribution);
+        agent.Followup(userMessage);
         return Task.CompletedTask;
     }
 

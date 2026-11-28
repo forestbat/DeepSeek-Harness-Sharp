@@ -150,11 +150,22 @@ public sealed class RemoteHostServer(
     private enum HostAction
     {
         Read,
+        HostRead,
         SendMessage,
         MutateSession,
         Approve,
         Admin,
     }
+
+    private static readonly HashSet<string> InviteVisibleCapabilities = new(StringComparer.Ordinal)
+    {
+        HostProtocol.PendingBroadcastCapability,
+        HostProtocol.SessionRegistryCapability,
+        DecisionProtocol.Capability,
+        HostProtocol.LogSliceCapability,
+        MeshProtocol.CapabilityMesh,
+        MeshProtocol.CapabilityRooms,
+    };
 
     /** 一条连接的处理与推送状态。 */
     private sealed class Connection(RemoteHostServer server, string id, CancellationToken lifetime) : IHostRpc
@@ -168,6 +179,9 @@ public sealed class RemoteHostServer(
         private RoomId? _scopedRoomId;
         private bool _inviteAuthenticated;
         private bool _allowCollaboratorApprovals;
+        private bool _hasPushedPendingState;
+        private HashSet<string> _lastPendingApprovalIds = new(StringComparer.Ordinal);
+        private HashSet<string> _lastPendingQuestionIds = new(StringComparer.Ordinal);
 
         /** With a host token every method but hello waits for a successful hello; without one the connection is trusted from the start. */
         private volatile bool _authenticated = !server.RequiresToken;
@@ -205,9 +219,9 @@ public sealed class RemoteHostServer(
                 return [];
             return
             [
-                (EditorProtocol.MethodList, (Func<RemoteEditorList?, CancellationToken, Task<EditorRemoteList>>)((request, ct) => { Authorize(HostAction.Read); return editor.ListAsync(request, ct); })),
-                (EditorProtocol.MethodStatus, (Func<RemoteEditorWorkspace, CancellationToken, Task<EditorRemoteStatus>>)((request, ct) => { Authorize(HostAction.Read); return editor.StatusAsync(request, ct); })),
-                (EditorProtocol.MethodDoctor, (Func<RemoteEditorWorkspace, CancellationToken, Task<IReadOnlyList<EditorDiagnostic>>>)((request, ct) => { Authorize(HostAction.Read); return editor.DoctorAsync(request, ct); })),
+                (EditorProtocol.MethodList, (Func<RemoteEditorList?, CancellationToken, Task<EditorRemoteList>>)((request, ct) => { Authorize(HostAction.HostRead); return editor.ListAsync(request, ct); })),
+                (EditorProtocol.MethodStatus, (Func<RemoteEditorWorkspace, CancellationToken, Task<EditorRemoteStatus>>)((request, ct) => { Authorize(HostAction.HostRead); return editor.StatusAsync(request, ct); })),
+                (EditorProtocol.MethodDoctor, (Func<RemoteEditorWorkspace, CancellationToken, Task<IReadOnlyList<EditorDiagnostic>>>)((request, ct) => { Authorize(HostAction.HostRead); return editor.DoctorAsync(request, ct); })),
                 (EditorProtocol.MethodOpen, (Func<RemoteEditorOpen, CancellationToken, Task<EditorResult>>)((request, ct) => { Authorize(HostAction.MutateSession); return editor.OpenAsync(request, ct); })),
                 (EditorProtocol.MethodCancel, (Func<RemoteEditorCancel, CancellationToken, Task<bool>>)((request, ct) => { Authorize(HostAction.MutateSession); return editor.CancelAsync(request, ct); })),
                 (EditorProtocol.MethodRegister, (Func<RemoteEditorClientRegistration, CancellationToken, Task<bool>>)((request, ct) => { Authorize(HostAction.MutateSession); return editor.RegisterAsync(request, ct); })),
@@ -288,7 +302,7 @@ public sealed class RemoteHostServer(
         private void Authorize(HostAction action)
         {
             EnsureAuthenticated();
-            if (_inviteAuthenticated && action is HostAction.Admin or HostAction.MutateSession)
+            if (_inviteAuthenticated && action is HostAction.Admin or HostAction.MutateSession or HostAction.HostRead)
                 throw new LocalRpcException($"invite-scoped role {_role} is not authorized to perform this operation") { ErrorCode = Unauthorized };
             var allowed = _role switch
             {
@@ -296,14 +310,72 @@ public sealed class RemoteHostServer(
                 RoomRole.Approver => action != HostAction.Admin,
                 RoomRole.Collaborator => action switch
                 {
-                    HostAction.Read or HostAction.SendMessage or HostAction.MutateSession => true,
+                    HostAction.Read or HostAction.HostRead or HostAction.SendMessage or HostAction.MutateSession => true,
                     HostAction.Approve => _allowCollaboratorApprovals,
                     _ => false,
                 },
-                _ => action == HostAction.Read,
+                _ => action is HostAction.Read or HostAction.HostRead,
             };
             if (!allowed)
                 throw new LocalRpcException($"role {_role} is not authorized to perform this operation") { ErrorCode = Unauthorized };
+        }
+
+        private IReadOnlyList<string> EffectiveCapabilities()
+            => _inviteAuthenticated
+                ? [.. server.Capabilities.Where(InviteVisibleCapabilities.Contains)]
+                : server.Capabilities;
+
+        private async Task<IReadOnlyList<RemoteSessionSummary>> FilterAccessibleSessionsAsync(
+            IReadOnlyList<RemoteSessionSummary> sessions,
+            CancellationToken cancellationToken)
+        {
+            if (!_inviteAuthenticated)
+                return sessions;
+            if (Backend.Mesh is not { } mesh)
+                return [];
+            List<RemoteSessionSummary> visible = [];
+            foreach (var session in sessions)
+            {
+                if (await mesh.CanAccessSessionAsync(MeshCaller, session.Id, RoomActions.Read, cancellationToken).ConfigureAwait(false))
+                    visible.Add(session);
+            }
+            return visible;
+        }
+
+        private async Task<bool> CanAccessSessionCachedAsync(
+            Dictionary<string, bool> cache,
+            string sessionId,
+            CancellationToken cancellationToken)
+        {
+            if (cache.TryGetValue(sessionId, out var allowed))
+                return allowed;
+            allowed = Backend.Mesh is { } mesh
+                && await mesh.CanAccessSessionAsync(MeshCaller, sessionId, RoomActions.Read, cancellationToken).ConfigureAwait(false);
+            cache[sessionId] = allowed;
+            return allowed;
+        }
+
+        private async Task<RemotePendingList> FilterPendingAsync(
+            RemotePendingList pending,
+            Dictionary<string, bool>? cache,
+            CancellationToken cancellationToken)
+        {
+            if (!_inviteAuthenticated)
+                return pending;
+            cache ??= new Dictionary<string, bool>(StringComparer.Ordinal);
+            List<RemoteApprovalRequest> approvals = [];
+            foreach (var approval in pending.Approvals)
+            {
+                if (await CanAccessSessionCachedAsync(cache, approval.SessionId, cancellationToken).ConfigureAwait(false))
+                    approvals.Add(approval);
+            }
+            List<RemoteQuestionRequest> questions = [];
+            foreach (var question in pending.Questions)
+            {
+                if (await CanAccessSessionCachedAsync(cache, question.SessionId, cancellationToken).ConfigureAwait(false))
+                    questions.Add(question);
+            }
+            return new RemotePendingList(approvals, questions);
         }
 
         private async Task AuthorizeSessionAccessAsync(string sessionId, string requiredRoomAction, CancellationToken cancellationToken)
@@ -357,7 +429,7 @@ public sealed class RemoteHostServer(
             if (mismatch is null)
             {
                 await AuthenticateAsync(request.ClientName, request.PrincipalId, invited).ConfigureAwait(false);
-                return new HostHelloResponse(true, HostProtocol.Version, HostProtocol.ReleaseVersion, null, server.Capabilities, id, _role.ToString());
+                return new HostHelloResponse(true, HostProtocol.Version, HostProtocol.ReleaseVersion, null, EffectiveCapabilities(), id, _role.ToString());
             }
             return new HostHelloResponse(false, HostProtocol.Version, HostProtocol.ReleaseVersion, mismatch, server.Capabilities, id);
         }
@@ -391,14 +463,18 @@ public sealed class RemoteHostServer(
             => Task.FromResult(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
 
         public async Task<HostInfo> InfoAsync(CancellationToken cancellationToken)
-            => server._backend is { } backend
-                ? (await backend.InfoAsync(cancellationToken).ConfigureAwait(false)) with { Capabilities = server.Capabilities }
-                : server.StaticInfo();
+        {
+            var info = server._backend is { } backend
+                ? (await backend.InfoAsync(cancellationToken).ConfigureAwait(false)) with { Capabilities = EffectiveCapabilities() }
+                : server.StaticInfo() with { Capabilities = EffectiveCapabilities() };
+            return _inviteAuthenticated ? info with { HomeRoot = "" } : info;
+        }
 
         public async Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken)
         {
             Authorize(HostAction.Read);
-            return await Backend.Session.ListSessionsAsync(cancellationToken).ConfigureAwait(false);
+            var sessions = await Backend.Session.ListSessionsAsync(cancellationToken).ConfigureAwait(false);
+            return await FilterAccessibleSessionsAsync(sessions, cancellationToken).ConfigureAwait(false);
         }
 
         public async Task<RemoteSessionSummary> CreateSessionAsync(RemoteSessionCreateRequest request, CancellationToken cancellationToken)
@@ -416,6 +492,7 @@ public sealed class RemoteHostServer(
         public async Task<RemoteSubscriptionRef> SubscribeAsync(RemoteSubscribeRequest request, CancellationToken cancellationToken)
         {
             Authorize(HostAction.Read);
+            await AuthorizeSessionAccessAsync(request.SessionId, RoomActions.Read, cancellationToken).ConfigureAwait(false);
             var backend = Backend;
             await _eventPumps.StartAsync(request.SubscriptionId,
                 token => backend.Session.SubscribeAsync(request.SessionId, request.FromSeq, token),
@@ -434,7 +511,23 @@ public sealed class RemoteHostServer(
         {
             Authorize(HostAction.SendMessage);
             await AuthorizeSessionAccessAsync(request.SessionId, RoomActions.PromptAgent, cancellationToken).ConfigureAwait(false);
-            await Backend.Session.SendMessageAsync(request.SessionId, request.Text, request.Images ?? [], cancellationToken).ConfigureAwait(false);
+            MessageAttribution? attribution = _inviteAuthenticated
+                ? new MessageAttribution(
+                    new MessagePrincipal(
+                        PrincipalKind.RemoteUser,
+                        _principalId ?? id,
+                        _clientName ?? _principalId ?? id,
+                        ChannelId: _scopedRoomId?.Value),
+                    MessageTrustLevel.DelegatedHuman,
+                    AgentMessageIntent.Task)
+                : null;
+            await Backend.Session.SendMessageAsync(
+                request.SessionId,
+                request.Text,
+                request.Images ?? [],
+                attribution,
+                request.MessageId,
+                cancellationToken).ConfigureAwait(false);
             return true;
         }
 
@@ -449,6 +542,7 @@ public sealed class RemoteHostServer(
         public async Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(RemoteSessionSnapshotRequest request, CancellationToken cancellationToken)
         {
             Authorize(HostAction.Read);
+            await AuthorizeSessionAccessAsync(request.SessionId, RoomActions.Read, cancellationToken).ConfigureAwait(false);
             var backend = Backend;
             var snapshot = await backend.Session
                 .GetSessionSnapshotAsync(request.SessionId, request.FromEvent, request.MaxEvents, cancellationToken)
@@ -461,30 +555,32 @@ public sealed class RemoteHostServer(
         }
 
         /** 日志字节切片: 只是把范围交给后端按帧切字节, 不做任何物化/序列化。 */
-        public Task<RemoteLogSlice> GetSessionLogSliceAsync(RemoteLogSliceRequest request, CancellationToken cancellationToken)
+        public async Task<RemoteLogSlice> GetSessionLogSliceAsync(RemoteLogSliceRequest request, CancellationToken cancellationToken)
         {
             Authorize(HostAction.Read);
+            await AuthorizeSessionAccessAsync(request.SessionId, RoomActions.Read, cancellationToken).ConfigureAwait(false);
             if (Backend.Session is not IRemoteLogSliceBackend slices)
                 throw new InvalidOperationException($"session history is not served as bytes: {request.SessionId}");
-            return slices.GetSessionLogSliceAsync(request.SessionId, request.FromEvent, request.MaxEvents, cancellationToken);
+            return await slices.GetSessionLogSliceAsync(request.SessionId, request.FromEvent, request.MaxEvents, cancellationToken).ConfigureAwait(false);
         }
 
         public async Task<IReadOnlyList<string>> ListToolsAsync(RemoteSessionRef request, CancellationToken cancellationToken)
         {
             Authorize(HostAction.Read);
+            await AuthorizeSessionAccessAsync(request.SessionId, RoomActions.Read, cancellationToken).ConfigureAwait(false);
             return await Backend.Session.ListToolsAsync(request.SessionId, cancellationToken).ConfigureAwait(false);
         }
 
-        public Task<IReadOnlyList<RemoteSessionSummary>> ListRegistryAsync(CancellationToken cancellationToken)
+        public async Task<IReadOnlyList<RemoteSessionSummary>> ListRegistryAsync(CancellationToken cancellationToken)
         {
             Authorize(HostAction.Read);
-            return Task.FromResult(Backend.Sessions.List());
+            return await FilterAccessibleSessionsAsync(Backend.Sessions.List(), cancellationToken).ConfigureAwait(false);
         }
 
-        public Task<RemotePendingList> ListPendingAsync(CancellationToken cancellationToken)
+        public async Task<RemotePendingList> ListPendingAsync(CancellationToken cancellationToken)
         {
             Authorize(HostAction.Read);
-            return Task.FromResult(Backend.Pending.List());
+            return await FilterPendingAsync(Backend.Pending.List(), cache: null, cancellationToken).ConfigureAwait(false);
         }
 
         public async Task<bool> RespondApprovalAsync(RemoteApprovalResponse request, CancellationToken cancellationToken)
@@ -526,7 +622,7 @@ public sealed class RemoteHostServer(
             {
                 subscriptions.Add(backend.Pending.Subscribe());
                 subscriptions.Add(backend.Sessions.Subscribe());
-                if (backend.Notifications is { } notifications)
+                if (!_inviteAuthenticated && backend.Notifications is { } notifications)
                     subscriptions.Add(await notifications.SubscribeAsync(lifetime).ConfigureAwait(false));
                 if (backend.Mesh is { } mesh)
                     subscriptions.Add(await mesh.SubscribeAsync(MeshCaller, lifetime).ConfigureAwait(false));
@@ -560,15 +656,83 @@ public sealed class RemoteHostServer(
         }
 
         /** 广播通知按方法名落到推送契约的对应方法上。 */
-        private Task PushAsync(HostNotification notification)
-            => (notification.Method, _push) switch
+        private async Task PushAsync(HostNotification notification)
+        {
+            if (_push is not { } push)
+                return;
+            switch (notification.Method)
             {
-                (HostProtocol.NotificationPendingChanged, { } push) => push.PendingChangedAsync(Deserialize(notification, HostProtocolJsonContext.Default.RemotePendingChange)),
-                (HostProtocol.NotificationSessionsChanged, { } push) => push.SessionsChangedAsync(Deserialize(notification, HostProtocolJsonContext.Default.RemoteSessionChange)),
-                (NotificationsProtocol.NotificationNotifyChanged, { } push) => push.NotifyChangedAsync(Deserialize(notification, NotificationsProtocolJsonContext.Default.RemoteNotificationChange)),
-                (MeshProtocol.NotificationMeshChanged, { } push) => PushMeshChangedSafelyAsync(push, Deserialize(notification, MeshProtocolJsonContext.Default.RemoteMeshChange)),
-                _ => Task.CompletedTask,
-            };
+                case HostProtocol.NotificationPendingChanged:
+                    await PushPendingChangedAsync(push, Deserialize(notification, HostProtocolJsonContext.Default.RemotePendingChange)).ConfigureAwait(false);
+                    break;
+                case HostProtocol.NotificationSessionsChanged:
+                    await PushSessionsChangedAsync(push, Deserialize(notification, HostProtocolJsonContext.Default.RemoteSessionChange)).ConfigureAwait(false);
+                    break;
+                case NotificationsProtocol.NotificationNotifyChanged:
+                    if (!_inviteAuthenticated)
+                        await push.NotifyChangedAsync(Deserialize(notification, NotificationsProtocolJsonContext.Default.RemoteNotificationChange)).ConfigureAwait(false);
+                    break;
+                case MeshProtocol.NotificationMeshChanged:
+                    await PushMeshChangedSafelyAsync(push, Deserialize(notification, MeshProtocolJsonContext.Default.RemoteMeshChange)).ConfigureAwait(false);
+                    break;
+            }
+        }
+
+        private async Task PushPendingChangedAsync(IHostPush push, RemotePendingChange change)
+        {
+            if (!_inviteAuthenticated)
+            {
+                await push.PendingChangedAsync(change).ConfigureAwait(false);
+                return;
+            }
+
+            var cache = new Dictionary<string, bool>(StringComparer.Ordinal);
+            var filteredPending = await FilterPendingAsync(change.Pending, cache, lifetime).ConfigureAwait(false);
+            RemotePendingResolved? filteredResolution = null;
+            if (change.Resolution is { } resolution
+                && await CanAccessSessionCachedAsync(cache, resolution.SessionId, lifetime).ConfigureAwait(false))
+            {
+                filteredResolution = resolution;
+            }
+
+            var approvalIds = new HashSet<string>(filteredPending.Approvals.Select(item => item.RequestId), StringComparer.Ordinal);
+            var questionIds = new HashSet<string>(filteredPending.Questions.Select(item => item.RequestId), StringComparer.Ordinal);
+            if (_hasPushedPendingState
+                && filteredResolution is null
+                && approvalIds.SetEquals(_lastPendingApprovalIds)
+                && questionIds.SetEquals(_lastPendingQuestionIds))
+            {
+                return;
+            }
+
+            _hasPushedPendingState = true;
+            _lastPendingApprovalIds = approvalIds;
+            _lastPendingQuestionIds = questionIds;
+            await push.PendingChangedAsync(new RemotePendingChange(filteredPending, filteredResolution)).ConfigureAwait(false);
+        }
+
+        private async Task PushSessionsChangedAsync(IHostPush push, RemoteSessionChange change)
+        {
+            if (!_inviteAuthenticated)
+            {
+                await push.SessionsChangedAsync(change).ConfigureAwait(false);
+                return;
+            }
+
+            if (change.Snapshot is { } snapshot)
+            {
+                var filtered = await FilterAccessibleSessionsAsync(snapshot, lifetime).ConfigureAwait(false);
+                await push.SessionsChangedAsync(new RemoteSessionChange(Snapshot: filtered)).ConfigureAwait(false);
+                return;
+            }
+
+            if (change.Session is { } session
+                && Backend.Mesh is { } mesh
+                && await mesh.CanAccessSessionAsync(MeshCaller, session.Id, RoomActions.Read, lifetime).ConfigureAwait(false))
+            {
+                await push.SessionsChangedAsync(change).ConfigureAwait(false);
+            }
+        }
 
         private static async Task PushMeshChangedSafelyAsync(IHostPush push, RemoteMeshChange change)
         {
@@ -840,7 +1004,7 @@ public sealed class RemoteHostServer(
     {
         public Task<IReadOnlyList<RemoteAgentCatalogEntry>> CatalogAsync(CancellationToken cancellationToken)
         {
-            authorize(HostAction.Read);
+            authorize(HostAction.HostRead);
             return inner.CatalogAsync(cancellationToken);
         }
 
@@ -918,7 +1082,7 @@ public sealed class RemoteHostServer(
     {
         public Task<RemoteFileContent> ReadFileAsync(RemoteFilePath request, CancellationToken cancellationToken)
         {
-            authorize(HostAction.Read);
+            authorize(HostAction.HostRead);
             return inner.ReadFileAsync(request, cancellationToken);
         }
 
@@ -930,13 +1094,13 @@ public sealed class RemoteHostServer(
 
         public Task<RemoteDirectoryListing> ListDirectoryAsync(RemoteFilePath request, CancellationToken cancellationToken)
         {
-            authorize(HostAction.Read);
+            authorize(HostAction.HostRead);
             return inner.ListDirectoryAsync(request, cancellationToken);
         }
 
         public Task<RemoteFileStat> StatAsync(RemoteFilePath request, CancellationToken cancellationToken)
         {
-            authorize(HostAction.Read);
+            authorize(HostAction.HostRead);
             return inner.StatAsync(request, cancellationToken);
         }
 
@@ -984,7 +1148,7 @@ public sealed class RemoteHostServer(
 
         public Task<RemoteFileChunk> DownloadAsync(RemoteDownloadRequest request, CancellationToken cancellationToken)
         {
-            authorize(HostAction.Read);
+            authorize(HostAction.HostRead);
             return inner.DownloadAsync(request, cancellationToken);
         }
     }
@@ -993,25 +1157,25 @@ public sealed class RemoteHostServer(
     {
         public Task<GitStatus> StatusAsync(RemoteGitRequest request, CancellationToken cancellationToken)
         {
-            authorize(HostAction.Read);
+            authorize(HostAction.HostRead);
             return inner.StatusAsync(request, cancellationToken);
         }
 
         public Task<GitDiff> DiffAsync(RemoteGitDiffRequest request, CancellationToken cancellationToken)
         {
-            authorize(HostAction.Read);
+            authorize(HostAction.HostRead);
             return inner.DiffAsync(request, cancellationToken);
         }
 
         public Task<IReadOnlyList<GitCommitSummary>> LogAsync(RemoteGitLogRequest request, CancellationToken cancellationToken)
         {
-            authorize(HostAction.Read);
+            authorize(HostAction.HostRead);
             return inner.LogAsync(request, cancellationToken);
         }
 
         public Task<IReadOnlyList<GitWorktree>> ListWorktreesAsync(RemoteGitRequest request, CancellationToken cancellationToken)
         {
-            authorize(HostAction.Read);
+            authorize(HostAction.HostRead);
             return inner.ListWorktreesAsync(request, cancellationToken);
         }
 
@@ -1032,13 +1196,13 @@ public sealed class RemoteHostServer(
     {
         public Task<RemoteNotifyPage> ListAsync(RemoteNotifyQuery? request, CancellationToken cancellationToken)
         {
-            authorize(HostAction.Read);
+            authorize(HostAction.HostRead);
             return inner.ListAsync(request, cancellationToken);
         }
 
         public Task<int> MarkReadAsync(RemoteNotifyMarkRead request, CancellationToken cancellationToken)
         {
-            authorize(HostAction.SendMessage);
+            authorize(HostAction.MutateSession);
             return inner.MarkReadAsync(request, cancellationToken);
         }
     }
@@ -1068,7 +1232,7 @@ public sealed class RemoteHostServer(
 
         public Task<IReadOnlyList<RemoteCommandDescriptor>> ListCommandsAsync(RemoteCommandRequest request, CancellationToken cancellationToken)
         {
-            authorize(HostAction.Read);
+            authorize(HostAction.HostRead);
             return inner.ListCommandsAsync(request, cancellationToken);
         }
 
@@ -1086,7 +1250,7 @@ public sealed class RemoteHostServer(
 
         public Task<IReadOnlyList<RemoteTimelineEntry>> SessionTimelineAsync(RemoteSessionRef request, CancellationToken cancellationToken)
         {
-            authorize(HostAction.Read);
+            authorize(HostAction.HostRead);
             return inner.SessionTimelineAsync(request, cancellationToken);
         }
 
@@ -1099,7 +1263,7 @@ public sealed class RemoteHostServer(
 
         public Task<IReadOnlyList<RemoteSubagentInfo>> ListSubagentsAsync(RemoteSessionRef request, CancellationToken cancellationToken)
         {
-            authorize(HostAction.Read);
+            authorize(HostAction.HostRead);
             return inner.ListSubagentsAsync(request, cancellationToken);
         }
     }
@@ -1108,7 +1272,7 @@ public sealed class RemoteHostServer(
     {
         public Task<IReadOnlyList<RemotePluginInfo>> ListAsync(CancellationToken cancellationToken)
         {
-            authorize(HostAction.Read);
+            authorize(HostAction.HostRead);
             return inner.ListAsync(cancellationToken);
         }
 
@@ -1123,7 +1287,7 @@ public sealed class RemoteHostServer(
     {
         public Task<RemoteOutboundProxyState> GetOutboundAsync(CancellationToken cancellationToken)
         {
-            authorize(HostAction.Read);
+            authorize(HostAction.HostRead);
             return inner.GetOutboundAsync(cancellationToken);
         }
 
@@ -1135,13 +1299,13 @@ public sealed class RemoteHostServer(
 
         public Task<RemoteOutboundProxyProbeResult> ProbeAsync(RemoteOutboundProxyProbeRequest request, CancellationToken cancellationToken)
         {
-            authorize(HostAction.Read);
+            authorize(HostAction.HostRead);
             return inner.ProbeAsync(request, cancellationToken);
         }
 
         public Task<bool> CancelProbeAsync(RemoteOutboundProxyProbeCancelRequest request, CancellationToken cancellationToken)
         {
-            authorize(HostAction.Read);
+            authorize(HostAction.HostRead);
             return inner.CancelProbeAsync(request, cancellationToken);
         }
 
