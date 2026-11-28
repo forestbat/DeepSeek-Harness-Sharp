@@ -67,6 +67,7 @@ public sealed class Ma2aAgentExecutionBackend : IAgentExecutionBackend
         AgentDispatchRequest request,
         CancellationToken cancellationToken = default)
     {
+        ValidateDispatchRequest(request);
         var (endpointId, agentName, targetId) = await ResolveTargetAsync(request, cancellationToken).ConfigureAwait(false);
         var client = _clientFactory(_stateDirectory);
         var localEndpointId = await TryReadLocalEndpointIdAsync(client, cancellationToken).ConfigureAwait(false);
@@ -147,6 +148,22 @@ public sealed class Ma2aAgentExecutionBackend : IAgentExecutionBackend
         if (endpoint.Length == 0 || agent.Length == 0)
             throw new ArgumentException($"Invalid MA2A target id \"{targetId}\".", nameof(targetId));
         return (endpoint, agent);
+    }
+
+    private static void ValidateDispatchRequest(AgentDispatchRequest request)
+    {
+        if (request.EnforceDelegationDepth)
+            throw new NotSupportedException("MA2A execution backend does not support enforcing delegation depth.");
+        if (request.AgentPreset is { Length: > 0 })
+            throw new NotSupportedException($"MA2A execution backend does not support agent preset \"{request.AgentPreset}\".");
+        if (request.AgentOptions is { } opt
+            && (opt.Provider is { Length: > 0 }
+                || opt.Model is { Length: > 0 }
+                || opt.ReasoningEffort is not null
+                || opt.MaxTokens is not null))
+        {
+            throw new NotSupportedException("MA2A execution backend does not support overriding model or provider options.");
+        }
     }
 
     private async Task<(string EndpointId, string AgentName, string TargetId)> ResolveTargetAsync(
@@ -544,12 +561,27 @@ public sealed class Ma2aAgentExecutionBackend : IAgentExecutionBackend
         internal async Task<AgentExecutionSnapshot> WaitForCompletionAsync(CancellationToken cancellationToken)
         {
             var deadline = DateTimeOffset.UtcNow.Add(DefaultTaskTimeout);
-            while (true)
+            try
             {
-                var snapshot = await GetStatusAsync(cancellationToken).ConfigureAwait(false);
-                if (snapshot.Completed || DateTimeOffset.UtcNow >= deadline)
-                    return snapshot;
-                await Task.Delay(PollIntervalMs, cancellationToken).ConfigureAwait(false);
+                while (true)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var snapshot = await GetStatusAsync(cancellationToken).ConfigureAwait(false);
+                    if (snapshot.Completed || DateTimeOffset.UtcNow >= deadline)
+                        return snapshot;
+                    await Task.Delay(PollIntervalMs, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                try
+                {
+                    await CancelAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                }
+                throw;
             }
         }
 
@@ -586,23 +618,73 @@ public sealed class Ma2aAgentExecutionBackend : IAgentExecutionBackend
         private AgentExecutionSnapshot BuildSnapshot(string rawState, string? output, string? error)
         {
             var normalized = rawState.ToLowerInvariant();
-            var terminal = normalized is "completed" or "failed" or "canceled" or "cancelled" or "rejected";
+            var cancelled = normalized is "canceled" or "cancelled";
             var failed = normalized is "failed" or "rejected";
+            var terminal = cancelled || failed || normalized == "completed";
             var state = terminal
-                ? normalized is "canceled" or "cancelled" ? AgentLifecycleState.Disposed : AgentLifecycleState.Idle
+                ? cancelled ? AgentLifecycleState.Disposed : AgentLifecycleState.Idle
                 : AgentLifecycleState.Active;
-            var finalError = error ?? (failed ? output ?? $"MA2A task ended with state {rawState}" : null);
+            if (cancelled)
+            {
+                var cancelError = string.IsNullOrWhiteSpace(error) ? "MA2A task was cancelled" : error;
+                return new AgentExecutionSnapshot(
+                    AgentId,
+                    SessionId,
+                    AgentBackendKind.Ma2a,
+                    TargetId,
+                    state,
+                    Summary: cancelError,
+                    Completed: true,
+                    Output: null,
+                    Error: cancelError,
+                    UpdatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    Outcome: AgentExecutionOutcome.Cancelled);
+            }
+            if (failed)
+            {
+                var failError = string.IsNullOrWhiteSpace(error)
+                    ? (string.IsNullOrWhiteSpace(output) ? $"MA2A task ended with state {rawState}" : output)
+                    : error;
+                return new AgentExecutionSnapshot(
+                    AgentId,
+                    SessionId,
+                    AgentBackendKind.Ma2a,
+                    TargetId,
+                    state,
+                    Summary: failError,
+                    Completed: true,
+                    Output: null,
+                    Error: failError,
+                    UpdatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    Outcome: AgentExecutionOutcome.Failed);
+            }
+            if (terminal)
+            {
+                return new AgentExecutionSnapshot(
+                    AgentId,
+                    SessionId,
+                    AgentBackendKind.Ma2a,
+                    TargetId,
+                    state,
+                    Summary: output,
+                    Completed: true,
+                    Output: output,
+                    Error: error,
+                    UpdatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    Outcome: AgentExecutionOutcome.Completed);
+            }
             return new AgentExecutionSnapshot(
                 AgentId,
                 SessionId,
                 AgentBackendKind.Ma2a,
                 TargetId,
                 state,
-                Summary: output ?? finalError,
-                Completed: terminal,
-                Output: failed ? null : output,
-                Error: finalError,
-                UpdatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                Summary: output ?? error,
+                Completed: false,
+                Output: output,
+                Error: error,
+                UpdatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                Outcome: null);
         }
 
         private static string? ExtractLocalText(JsonElement task)

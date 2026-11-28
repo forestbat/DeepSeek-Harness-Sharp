@@ -90,9 +90,8 @@ public sealed class A2aRemoteClient(
                     Role = A2ARole.User,
                     Parts = [A2APart.FromText(message)],
                 },
+                Configuration = new SendMessageConfiguration { ReturnImmediately = true },
             };
-            if (!wait)
-                request.Configuration = new SendMessageConfiguration { ReturnImmediately = true };
             var response = await client.SendMessageAsync(request, cancellationToken).ConfigureAwait(false);
             if (response.Task is not { } task)
                 return new A2aTaskResult(true, null, response.Message is { } direct ? Join(direct.Parts) : null, null);
@@ -351,12 +350,26 @@ public sealed class A2aRemoteClient(
     private static async Task<AgentTask> PollAsync(A2AClient client, AgentTask task, int timeoutSeconds, CancellationToken cancellationToken)
     {
         var deadline = DateTimeOffset.UtcNow.AddSeconds(timeoutSeconds);
-        while (!IsTerminal(task.Status.State) && DateTimeOffset.UtcNow < deadline)
+        try
         {
-            await Task.Delay(PollIntervalMs, cancellationToken).ConfigureAwait(false);
-            task = await client.GetTaskAsync(new GetTaskRequest { Id = task.Id }, cancellationToken).ConfigureAwait(false);
+            while (!IsTerminal(task.Status.State) && DateTimeOffset.UtcNow < deadline)
+            {
+                await Task.Delay(PollIntervalMs, cancellationToken).ConfigureAwait(false);
+                task = await client.GetTaskAsync(new GetTaskRequest { Id = task.Id }, cancellationToken).ConfigureAwait(false);
+            }
+            return task;
         }
-        return task;
+        catch (OperationCanceledException)
+        {
+            try
+            {
+                await client.CancelTaskAsync(new CancelTaskRequest { Id = task.Id }, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+            }
+            throw;
+        }
     }
 
     private static bool IsTerminal(TaskState state)

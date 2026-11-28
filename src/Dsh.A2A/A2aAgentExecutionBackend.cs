@@ -56,7 +56,8 @@ public sealed class A2aAgentExecutionBackend : IAgentExecutionBackend
         AgentDispatchRequest request,
         CancellationToken cancellationToken = default)
     {
-        var (remoteTarget, targetId) = ResolveRemoteTarget(request);
+        ValidateDispatchRequest(request);
+        var (remoteTarget, safeTargetId) = ResolveRemoteTarget(request);
         var contextId = request.SessionId?.Value ?? request.AgentId?.Value;
         var prompt = request.Prompt ?? "";
         var result = await _client.SendAsync(
@@ -70,7 +71,7 @@ public sealed class A2aAgentExecutionBackend : IAgentExecutionBackend
         var resolvedContextId = result.Task?.ContextId is { Length: > 0 } ctxId ? ctxId : contextId;
         var agentId = request.AgentId ?? AgentId.Create(resolvedContextId ?? result.Task?.Id ?? Guid.NewGuid().ToString("N"));
         var sessionId = resolvedContextId is { Length: > 0 } ? SessionId.Create(resolvedContextId) : (SessionId?)null;
-        var handle = new A2aExecutionHandle(_client, remoteTarget, targetId, agentId, sessionId, resolvedContextId, result);
+        var handle = new A2aExecutionHandle(_client, remoteTarget, safeTargetId, agentId, sessionId, resolvedContextId, result);
         _handles[agentId] = handle;
         return handle;
     }
@@ -88,6 +89,7 @@ public sealed class A2aAgentExecutionBackend : IAgentExecutionBackend
         var remoteTarget = targetId[TargetPrefix.Length..];
         if (remoteTarget.Length == 0)
             return null;
+        var safeTargetId = SanitizeTargetId(targetId);
         try
         {
             var tasks = await _client.ListAsync(remoteTarget, agentId.Value, 10, cancellationToken).ConfigureAwait(false);
@@ -96,7 +98,7 @@ public sealed class A2aAgentExecutionBackend : IAgentExecutionBackend
             var handle = new A2aExecutionHandle(
                 _client,
                 remoteTarget,
-                targetId,
+                safeTargetId,
                 agentId,
                 SessionId.Create(agentId.Value),
                 agentId.Value,
@@ -110,16 +112,41 @@ public sealed class A2aAgentExecutionBackend : IAgentExecutionBackend
         }
     }
 
+    internal static string SanitizeTargetId(string targetId)
+    {
+        if (!targetId.StartsWith(TargetPrefix, StringComparison.OrdinalIgnoreCase))
+            return A2aRemoteClient.SanitizeEndpoint(targetId) ?? targetId;
+        var remote = targetId[TargetPrefix.Length..];
+        var sanitized = A2aRemoteClient.SanitizeEndpoint(remote) ?? remote;
+        return $"{TargetPrefix}{sanitized}";
+    }
+
+    private static void ValidateDispatchRequest(AgentDispatchRequest request)
+    {
+        if (request.EnforceDelegationDepth)
+            throw new NotSupportedException("A2A execution backend does not support enforcing delegation depth.");
+        if (request.AgentPreset is { Length: > 0 })
+            throw new NotSupportedException($"A2A execution backend does not support agent preset \"{request.AgentPreset}\".");
+        if (request.AgentOptions is { } opt
+            && (opt.Provider is { Length: > 0 }
+                || opt.Model is { Length: > 0 }
+                || opt.ReasoningEffort is not null
+                || opt.MaxTokens is not null))
+        {
+            throw new NotSupportedException("A2A execution backend does not support overriding model or provider options.");
+        }
+    }
+
     private (string RemoteTarget, string TargetId) ResolveRemoteTarget(AgentDispatchRequest request)
     {
         if (request.TargetId is { Length: > 0 } targetId)
         {
             if (!targetId.StartsWith(TargetPrefix, StringComparison.OrdinalIgnoreCase))
-                throw new ArgumentException($"Invalid A2A target id \"{targetId}\".", nameof(request));
+                throw new ArgumentException($"Invalid A2A target id \"{SanitizeTargetId(targetId)}\".", nameof(request));
             var remote = targetId[TargetPrefix.Length..];
             if (remote.Length == 0)
                 throw new ArgumentException("A2A target id must specify a remote name or URL.", nameof(request));
-            return (remote, targetId);
+            return (remote, SanitizeTargetId(targetId));
         }
         var first = _remotes.Keys.FirstOrDefault()
             ?? throw new InvalidOperationException("No A2A remotes are configured.");
@@ -213,17 +240,20 @@ public sealed class A2aAgentExecutionBackend : IAgentExecutionBackend
 
             if (result.Task is not { } task)
             {
+                var directFailed = !result.Ok || result.Error is { Length: > 0 };
+                var directError = directFailed ? (result.Error ?? "A2A request failed") : null;
                 return new AgentExecutionSnapshot(
                     agentId,
                     sessionId,
                     AgentBackendKind.A2a,
                     targetId,
                     AgentLifecycleState.Idle,
-                    Summary: result.Answer ?? result.Error,
+                    Summary: directFailed ? directError : result.Answer,
                     Completed: true,
-                    Output: result.Answer,
-                    Error: result.Error,
-                    UpdatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                    Output: directFailed ? null : result.Answer,
+                    Error: directError,
+                    UpdatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    Outcome: directFailed ? AgentExecutionOutcome.Failed : AgentExecutionOutcome.Completed);
             }
 
             var terminal = task.State is "Completed" or "Failed" or "Canceled" or "Rejected";
@@ -233,19 +263,66 @@ public sealed class A2aAgentExecutionBackend : IAgentExecutionBackend
                 "Completed" or "Failed" or "Rejected" => AgentLifecycleState.Idle,
                 _ => AgentLifecycleState.Active,
             };
+            if (task.State == "Canceled")
+            {
+                var cancelError = task.Error ?? result.Error ?? "A2A task was cancelled";
+                return new AgentExecutionSnapshot(
+                    agentId,
+                    sessionId,
+                    AgentBackendKind.A2a,
+                    targetId,
+                    state,
+                    Summary: cancelError,
+                    Completed: true,
+                    Output: null,
+                    Error: cancelError,
+                    UpdatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    Outcome: AgentExecutionOutcome.Cancelled);
+            }
+            if (task.State is "Failed" or "Rejected" || !result.Ok)
+            {
+                var failError = task.Error ?? result.Error ?? $"A2A task ended with state {task.State}";
+                return new AgentExecutionSnapshot(
+                    agentId,
+                    sessionId,
+                    AgentBackendKind.A2a,
+                    targetId,
+                    state,
+                    Summary: failError,
+                    Completed: terminal || !result.Ok,
+                    Output: null,
+                    Error: failError,
+                    UpdatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    Outcome: AgentExecutionOutcome.Failed);
+            }
             var output = task.Answer ?? result.Answer;
-            var error = task.Error ?? result.Error;
+            if (task.State == "Completed")
+            {
+                return new AgentExecutionSnapshot(
+                    agentId,
+                    sessionId,
+                    AgentBackendKind.A2a,
+                    targetId,
+                    state,
+                    Summary: output,
+                    Completed: true,
+                    Output: output,
+                    Error: null,
+                    UpdatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    Outcome: AgentExecutionOutcome.Completed);
+            }
             return new AgentExecutionSnapshot(
                 agentId,
                 sessionId,
                 AgentBackendKind.A2a,
                 targetId,
                 state,
-                Summary: output ?? error,
-                Completed: terminal,
+                Summary: output,
+                Completed: false,
                 Output: output,
-                Error: error,
-                UpdatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                Error: null,
+                UpdatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                Outcome: null);
         }
     }
 }

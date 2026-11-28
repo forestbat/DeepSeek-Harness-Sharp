@@ -187,7 +187,7 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
             return StartAsync(name, request);
 
         DelegationDepth.AssertSubagentMaxDepth(request.MaxDepth);
-        _ = DelegationDepth.ResolveChildDepth(request.Parent, request.MaxDepth);
+        var childDepth = DelegationDepth.ResolveChildDepth(request.Parent, request.MaxDepth);
         if (request.ToolFilter is not null)
         {
             throw new SubagentException(
@@ -204,7 +204,7 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
             ?? throw new SubagentException(
                 "remote subagent execution requires the agentExecutionRouter service",
                 SubagentErrorCodes.NoProvider);
-        var remote = new RemoteSubagentRun(router, request, targetId, backend);
+        var remote = new RemoteSubagentRun(router, request, targetId, backend, childDepth);
         return Task.FromResult(ObserveRun(name, request.Parent, remote));
     }
 
@@ -468,6 +468,7 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         private readonly CancellationTokenSource _ownAbort;
         private readonly CancellationTokenRegistration _parentRegistration;
         private readonly TaskCompletionSource<IAgentExecutionHandle> _handleReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly int _childDepth;
         private IAgentExecutionHandle? _handle;
         private volatile bool _cancelled;
 
@@ -475,9 +476,11 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
             IAgentExecutionRouter router,
             SubagentStartRequest request,
             string? targetId,
-            AgentBackendKind? backend)
+            AgentBackendKind? backend,
+            int childDepth)
         {
             _router = router;
+            _childDepth = childDepth;
             ParentId = request.Parent.Id;
             Id = SessionId.Create($"remote-{Guid.NewGuid():N}");
             _ownAbort = new CancellationTokenSource();
@@ -537,7 +540,10 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
                         PrincipalKind.Agent,
                         request.Parent.AgentId.Value,
                         request.Parent.Id.Value),
-                    AgentPreset: request.Persona);
+                    AgentPreset: request.Persona,
+                    DelegationDepth: _childDepth,
+                    EnforceDelegationDepth: request.MaxDepth is not null,
+                    AgentOptions: request.AgentOptions);
                 var handle = await _router.DispatchAsync(dispatch, _ownAbort.Token).ConfigureAwait(false);
                 _handle = handle;
                 _handleReady.TrySetResult(handle);
@@ -571,13 +577,22 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
                         Diagnostic = "remote agent did not complete",
                     };
                 }
-                if (snapshot.Error is { Length: > 0 } error)
+                if (snapshot.Outcome == AgentExecutionOutcome.Cancelled)
+                {
+                    return new SubagentResult
+                    {
+                        Output = [],
+                        StopReason = SubagentStopReason.Aborted,
+                        Diagnostic = snapshot.Error,
+                    };
+                }
+                if (snapshot.Outcome == AgentExecutionOutcome.Failed || snapshot.Error is { Length: > 0 })
                 {
                     return new SubagentResult
                     {
                         Output = snapshot.Output is { Length: > 0 } partial ? [new TextBlock(partial)] : [],
                         StopReason = SubagentStopReason.Error,
-                        Diagnostic = error,
+                        Diagnostic = snapshot.Error ?? "remote agent failed",
                     };
                 }
                 var text = snapshot.Output ?? "";

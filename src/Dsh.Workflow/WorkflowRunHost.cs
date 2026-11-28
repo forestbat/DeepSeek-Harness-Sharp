@@ -221,46 +221,81 @@ public sealed class WorkflowRunHost : IWorkflowRun
                 PreferredBackend: backend,
                 Prompt: request.Prompt,
                 Cwd: cwd,
-                WaitForCompletion: true,
-                Sender: sender);
-            var handle = await router.DispatchAsync(dispatch, _cts.Token).ConfigureAwait(false);
-            _handle = handle;
-            AgentExecutionSnapshot snapshot;
-            while (true)
+                WaitForCompletion: false,
+                Sender: sender,
+                AgentOptions: request.Provider is not null || request.Model is not null
+                    ? new AgentOptions(request.Provider, request.Model)
+                    : null);
+            try
             {
-                _cts.Token.ThrowIfCancellationRequested();
-                snapshot = await handle.GetStatusAsync(_cts.Token).ConfigureAwait(false);
-                if (snapshot.Completed)
-                    break;
-                await Task.Delay(PollIntervalMs, _cts.Token).ConfigureAwait(false);
+                var handle = await router.DispatchAsync(dispatch, _cts.Token).ConfigureAwait(false);
+                _handle = handle;
+                if (_cts.IsCancellationRequested)
+                {
+                    await BestEffortCancelAsync(handle).ConfigureAwait(false);
+                    throw new OperationCanceledException(_cts.Token);
+                }
+                AgentExecutionSnapshot snapshot;
+                while (true)
+                {
+                    _cts.Token.ThrowIfCancellationRequested();
+                    snapshot = await handle.GetStatusAsync(_cts.Token).ConfigureAwait(false);
+                    if (snapshot.Completed)
+                        break;
+                    await Task.Delay(PollIntervalMs, _cts.Token).ConfigureAwait(false);
+                }
+                if (!snapshot.Completed)
+                    throw new WorkflowError("remote agent did not complete", WorkflowErrorCodes.AgentResult);
+                if (snapshot.Outcome == AgentExecutionOutcome.Cancelled)
+                {
+                    return new ChildResult(
+                        snapshot.Output is { Length: > 0 } partial ? [new TextBlock(partial)] : [],
+                        null,
+                        WorkflowAgentOutcome.Cancelled);
+                }
+                if (snapshot.Outcome == AgentExecutionOutcome.Failed || snapshot.Error is { Length: > 0 })
+                {
+                    return new ChildResult(
+                        snapshot.Output is { Length: > 0 } partial ? [new TextBlock(partial)] : [],
+                        null,
+                        WorkflowAgentOutcome.Failed);
+                }
+                var text = snapshot.Output ?? "";
+                IReadOnlyList<ContentBlock> blocks = text.Length > 0 ? [new TextBlock(text)] : [];
+                object? structured = null;
+                if (request.Schema is not null)
+                {
+                    if (string.IsNullOrWhiteSpace(text))
+                        throw new WorkflowError("remote agent returned empty JSON for schema", WorkflowErrorCodes.AgentResult);
+                    var node = JsonNode.Parse(text)
+                        ?? throw new WorkflowError("remote agent returned empty JSON for schema", WorkflowErrorCodes.AgentResult);
+                    var schemaObject = DshJson.ToNodeRuntime(request.Schema)?.AsObject()
+                        ?? throw new WorkflowError("workflow schema could not be serialized", WorkflowErrorCodes.UnsupportedSchema);
+                    using var doc = JsonDocument.Parse(node.ToJsonString());
+                    var violations = JsonSchemaValidator.Validate(schemaObject, doc.RootElement, "value");
+                    if (violations.Count > 0)
+                        throw new WorkflowError($"remote agent output failed schema validation: {string.Join("; ", violations)}", WorkflowErrorCodes.AgentResult);
+                    structured = WorkflowRealm.MaterializeFromRealm(node, "remote child result");
+                }
+                return new ChildResult(blocks, structured, SubagentStopReasonWire.Of(SubagentStopReason.Completed));
             }
-            if (!snapshot.Completed)
-                throw new WorkflowError("remote agent did not complete", WorkflowErrorCodes.AgentResult);
-            if (snapshot.Error is { Length: > 0 })
+            catch (OperationCanceledException)
             {
-                return new ChildResult(
-                    snapshot.Output is { Length: > 0 } partial ? [new TextBlock(partial)] : [],
-                    null,
-                    WorkflowAgentOutcome.Failed);
+                if (_handle is { } handle)
+                    await BestEffortCancelAsync(handle).ConfigureAwait(false);
+                throw;
             }
-            var text = snapshot.Output ?? "";
-            IReadOnlyList<ContentBlock> blocks = text.Length > 0 ? [new TextBlock(text)] : [];
-            object? structured = null;
-            if (request.Schema is not null)
+        }
+
+        private static async Task BestEffortCancelAsync(IAgentExecutionHandle handle)
+        {
+            try
             {
-                if (string.IsNullOrWhiteSpace(text))
-                    throw new WorkflowError("remote agent returned empty JSON for schema", WorkflowErrorCodes.AgentResult);
-                var node = JsonNode.Parse(text)
-                    ?? throw new WorkflowError("remote agent returned empty JSON for schema", WorkflowErrorCodes.AgentResult);
-                var schemaObject = DshJson.ToNodeRuntime(request.Schema)?.AsObject()
-                    ?? throw new WorkflowError("workflow schema could not be serialized", WorkflowErrorCodes.UnsupportedSchema);
-                using var doc = JsonDocument.Parse(node.ToJsonString());
-                var violations = JsonSchemaValidator.Validate(schemaObject, doc.RootElement, "value");
-                if (violations.Count > 0)
-                    throw new WorkflowError($"remote agent output failed schema validation: {string.Join("; ", violations)}", WorkflowErrorCodes.AgentResult);
-                structured = WorkflowRealm.MaterializeFromRealm(node, "remote child result");
+                await handle.CancelAsync(CancellationToken.None).ConfigureAwait(false);
             }
-            return new ChildResult(blocks, structured, SubagentStopReasonWire.Of(SubagentStopReason.Completed));
+            catch (Exception)
+            {
+            }
         }
 
         public async Task DisposeAsync()
