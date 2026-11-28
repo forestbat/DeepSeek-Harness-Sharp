@@ -95,11 +95,20 @@ public sealed record RemoteQuestionAnswerItem(string Id, IReadOnlyList<string> S
 
 public sealed record RemoteQuestionResponse(string RequestId, IReadOnlyList<RemoteQuestionAnswerItem> Answers, string Status = "answered", string? Reason = null);
 
-public sealed record RemoteSessionCreateRequest(string Cwd);
+public sealed record RemoteSessionCreateRequest(
+    string Cwd,
+    string? Provider = null,
+    string? Model = null,
+    string? ReasoningEffort = null,
+    int? DelegationDepth = null);
 
 public sealed record RemoteSessionRef(string SessionId);
 
-public sealed record RemoteMessageRequest(string SessionId, string Text, IReadOnlyList<RemoteImageBlock>? Images = null);
+public sealed record RemoteMessageRequest(
+    string SessionId,
+    string Text,
+    IReadOnlyList<RemoteImageBlock>? Images = null,
+    string? MessageId = null);
 
 /** 远端消息里的一张图片: 字节经 base64 传输, 由远端落进附件库后作为 ImageBlock 发给会话。 */
 public sealed record RemoteImageBlock(string MediaType, int Width, int Height, string? Name, string Base64);
@@ -217,10 +226,14 @@ public sealed record RemoteAgentStartRequest(
     string? Title = null,
     int? Columns = null,
     int? Rows = null,
-    IReadOnlyDictionary<string, string>? Environment = null);
+    IReadOnlyDictionary<string, string>? Environment = null,
+    string? Provider = null,
+    string? Model = null,
+    string? ReasoningEffort = null,
+    int? DelegationDepth = null);
 
 /** host.agent.prompt: one user turn for an ACP or harness session. */
-public sealed record RemoteAgentPrompt(string SessionId, string Text);
+public sealed record RemoteAgentPrompt(string SessionId, string Text, string? MessageId = null);
 
 
 /** host.fs.stat: Exists is false (and the rest empty) for a missing path; times are Unix milliseconds. */

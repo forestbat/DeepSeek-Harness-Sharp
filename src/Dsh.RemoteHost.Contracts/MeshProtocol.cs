@@ -94,12 +94,14 @@ public sealed record RemoteMeshSnapshot(
     IReadOnlyList<DiscoveredAgentCard> Discovered,
     IReadOnlyList<AgentTrustRecord> TrustRecords,
     IReadOnlyList<ChannelBinding> Channels,
-    IReadOnlyList<AutomationTriggerRule> Triggers);
+    IReadOnlyList<AutomationTriggerRule> Triggers,
+    IReadOnlyList<string>? ChannelSecretRefs = null);
 
 public sealed record RemoteMeshChange(string Area, RemoteMeshSnapshot? Snapshot = null, string? EntityId = null);
 
 [JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull, UseStringEnumConverter = true)]
 [JsonSerializable(typeof(AgentId))]
+[JsonSerializable(typeof(MessageId))]
 [JsonSerializable(typeof(RoomId))]
 [JsonSerializable(typeof(SessionId))]
 [JsonSerializable(typeof(AgentLifecycleState))]

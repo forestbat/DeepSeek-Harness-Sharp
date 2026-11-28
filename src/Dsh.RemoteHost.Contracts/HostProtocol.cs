@@ -26,6 +26,8 @@ public static class HostProtocol
 
     public const string PendingBroadcastCapability = "pending.broadcast";
     public const string SessionRegistryCapability = "sessions.registry";
+    public const string MessageCorrelationCapability = "sessions.messageId";
+    public const string SessionOptionsCapability = "sessions.createOptions";
 
     /**
      * 会话历史能否按**日志字节**取: 宿主只切压缩字节, 客户端自己解压解析。
@@ -399,6 +401,8 @@ public static class HostProtocolCatalog
             ["PendingBroadcast"] = HostProtocol.PendingBroadcastCapability,
             ["DecisionCancellation"] = DecisionProtocol.Capability,
             ["SessionRegistry"] = HostProtocol.SessionRegistryCapability,
+            ["SessionMessageCorrelation"] = HostProtocol.MessageCorrelationCapability,
+            ["SessionCreateOptions"] = HostProtocol.SessionOptionsCapability,
             ["PtyDaemon"] = PtyProtocol.Capability,
             ["PtyResize"] = PtyProtocol.ResizeCapability,
             ["AgentSessions"] = AgentProtocol.Capability,
