@@ -333,7 +333,7 @@ public sealed class PtyDaemon : IAsyncDisposable
                             DeleteSizeFile(id);
                         }
                         var session = await _host.StartAsync(startInfo, id, cancellationToken);
-                        PtyRecords.Save(record: new PtyRecord
+                        PtyRecords.Save(new PtyRecord
                         {
                             Id = id,
                             FileName = parameters.FileName,
@@ -345,7 +345,7 @@ public sealed class PtyDaemon : IAsyncDisposable
                             Columns = parameters.Columns,
                             WantsMouse = parameters.WantsMouse,
                             AgentSessionId = PtyRecords.TryLoad(id, _runRoot)?.AgentSessionId,
-                        });
+                        }, _runRoot);
                         WriteSessionSize(session);
                         await WriteResponseAsync(stream, new PtyDaemonResponse { Ok = true, Session = ToDto(session.ToInfo()) }, cancellationToken);
                     }
@@ -436,7 +436,7 @@ public sealed class PtyDaemon : IAsyncDisposable
                             return false;
                         }
 
-                        _host.StopAsync(id).GetAwaiter().GetResult();
+                        await _host.StopAsync(id).ConfigureAwait(false);
                         _remote.TryRemove(id, out _);
                         try
                         {

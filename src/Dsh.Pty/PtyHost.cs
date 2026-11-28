@@ -37,7 +37,10 @@ public sealed class PtyHost : IDisposable
         catch
         {
             lock (_gate)
-                _sessions.Remove(sessionId);
+            {
+                if (_sessions.TryGetValue(sessionId, out var current) && ReferenceEquals(current, session))
+                    _sessions.Remove(sessionId);
+            }
             session.Dispose();
             throw;
         }
@@ -64,16 +67,21 @@ public sealed class PtyHost : IDisposable
 
     public async Task<bool> StopAsync(string id)
     {
+        var sessionId = PtySessionId.Create(id);
         PtySession? session;
         lock (_gate)
         {
-            if (!_sessions.TryGetValue(PtySessionId.Create(id), out session))
+            if (!_sessions.TryGetValue(sessionId, out session))
                 return false;
         }
 
         await session.StopAsync();
         lock (_gate)
-            _sessions.Remove(PtySessionId.Create(id));
+        {
+            if (_sessions.TryGetValue(sessionId, out var current) && ReferenceEquals(current, session))
+                _sessions.Remove(sessionId);
+        }
+        session.Dispose();
         return true;
     }
 

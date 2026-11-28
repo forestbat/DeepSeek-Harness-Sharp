@@ -32,7 +32,7 @@ public sealed class PtySession : IDisposable, ITerminalConnection
     private Process? _process;
     private Task? _completion;
     private bool _attached;
-    private bool _disposed;
+    private int _disposed;
     private bool _subscriptionsClosed;
     private PtySessionStatus _status = PtySessionStatus.Running;
     private int? _exitCode;
@@ -430,9 +430,8 @@ public sealed class PtySession : IDisposable, ITerminalConnection
 
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
-        _disposed = true;
         // 只取消不 Dispose: PtyHost.Dispose 之后还会调 StopAsync, 释放过的 CTS 会让 CancelAsync 抛 ObjectDisposedException。
         _pumpCts.Cancel();
         _output.Writer.TryComplete();
