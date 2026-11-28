@@ -33,6 +33,14 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
 {
     private const int RoomMessagePageSize = 100;
     private const int MaxDisplayedRoomMessages = 200;
+    private const string InlineSecretPrefix = "inline:";
+    private static readonly HashSet<string> InboundSecretRequiredAdapters = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "github",
+        "webhook",
+        "slack",
+        "discord",
+    };
 
     private readonly IWorkspaceClient? _workspace;
     private readonly FleetWorkspace? _fleet;
@@ -84,10 +92,15 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
     public ObservableCollection<AgentTrustRecord> TrustRecords { get; } = [];
     public ObservableCollection<ChannelBinding> Channels { get; } = [];
     public ObservableCollection<AutomationTriggerRule> Triggers { get; } = [];
+    public ObservableCollection<string> ChannelSecretRefs { get; } = [];
 
     public IReadOnlyList<AgentBackendKind> BackendKinds { get; } = Enum.GetValues<AgentBackendKind>();
     public IReadOnlyList<AgentMessageIntent> MessageIntents { get; } = Enum.GetValues<AgentMessageIntent>();
     public IReadOnlyList<RoomRole> InviteRoles { get; } = [RoomRole.Observer, RoomRole.Collaborator, RoomRole.Approver, RoomRole.Owner];
+    public IReadOnlyList<string> ChannelAdapterKinds { get; } = ["github", "slack", "discord", "webhook"];
+
+    public bool HasConfiguredChannelSecrets => ChannelSecretRefs.Count > 0;
+    private bool _hasServerSecretRefs;
 
     [ObservableProperty] private string _selectedMachine = MachineSpec.LocalName;
     [ObservableProperty] private int _selectedTabIndex;
@@ -120,8 +133,9 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _allowFileAccess;
     [ObservableProperty] private bool _allowToolControl;
 
-    [ObservableProperty] private string _channelAdapterKind = "webhook";
+    [ObservableProperty] private string _channelAdapterKind = "github";
     [ObservableProperty] private string _channelKey = "";
+    [ObservableProperty] private string _channelSecretRef = "";
     [ObservableProperty] private string _channelTargetAgentId = "";
     [ObservableProperty] private string _channelOutboundUrl = "";
 
@@ -681,6 +695,26 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
             return Task.CompletedTask;
         }
         var adapterKind = ChannelAdapterKind.Trim();
+        var rawSecretRef = ChannelSecretRef?.Trim() ?? "";
+        if (rawSecretRef.StartsWith(InlineSecretPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            Status = "安全策略禁止在界面中使用 inline: 明文密钥，请填写服务端已配置的 SecretRef。";
+            return Task.CompletedTask;
+        }
+        string? secretRef = string.IsNullOrWhiteSpace(rawSecretRef) ? null : rawSecretRef;
+        if (InboundSecretRequiredAdapters.Contains(adapterKind))
+        {
+            if (secretRef is null)
+            {
+                Status = $"入站通道 {adapterKind} 必须填写已配置的签名密钥引用 (SecretRef)。";
+                return Task.CompletedTask;
+            }
+            if (_hasServerSecretRefs && !ChannelSecretRefs.Contains(secretRef, StringComparer.Ordinal))
+            {
+                Status = $"服务端未配置签名密钥引用 {secretRef}，请选择已配置的 SecretRef。";
+                return Task.CompletedTask;
+            }
+        }
         var channelKey = ChannelKey.Trim();
         var targetAgentId = AgentId.Create(ChannelTargetAgentId.Trim());
         var targetRoomId = SelectedRoom?.Id;
@@ -693,6 +727,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
                 channelKey,
                 targetAgentId,
                 targetRoomId,
+                SecretRef: secretRef,
                 OutboundUrl: outboundUrl,
                 CreatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             var saved = await mesh.BindChannelAsync(binding, ct);
@@ -998,6 +1033,27 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
             SyncCollection(TrustRecords, snapshot.TrustRecords);
         SyncCollection(Channels, snapshot.Channels);
         SyncCollection(Triggers, snapshot.Triggers);
+        SyncChannelSecretRefs(snapshot.ChannelSecretRefs);
+    }
+
+    private void SyncChannelSecretRefs(IReadOnlyList<string>? secretRefs)
+    {
+        if (secretRefs is null)
+        {
+            _hasServerSecretRefs = false;
+            if (ChannelSecretRefs.Count > 0)
+            {
+                ChannelSecretRefs.Clear();
+                OnPropertyChanged(nameof(HasConfiguredChannelSecrets));
+            }
+            return;
+        }
+        _hasServerSecretRefs = true;
+        var previous = ChannelSecretRef;
+        SyncCollection(ChannelSecretRefs, secretRefs);
+        OnPropertyChanged(nameof(HasConfiguredChannelSecrets));
+        if (!string.IsNullOrWhiteSpace(previous) && ChannelSecretRefs.Contains(previous, StringComparer.Ordinal))
+            ChannelSecretRef = previous;
     }
 
     private void SyncAgents(IReadOnlyList<AgentProfile> agents)
@@ -1085,11 +1141,18 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
             TrustRecords.Clear();
             Channels.Clear();
             Triggers.Clear();
+            _hasServerSecretRefs = false;
+            if (ChannelSecretRefs.Count > 0)
+            {
+                ChannelSecretRefs.Clear();
+                OnPropertyChanged(nameof(HasConfiguredChannelSecrets));
+            }
             SelectedAgent = null;
             SelectedRoom = null;
             SelectedDiscoveredAgent = null;
             LatestInviteToken = "";
             LastDeliverySummary = "";
+            ChannelSecretRef = "";
             _loadedRoomId = null;
             _roomLastSeq = 0;
         }

@@ -274,14 +274,22 @@
                       <TextBlock Classes="Tertiary" Text="{Binding TargetAgentId.Value, StringFormat='-> {0}'}" />
                     </StackPanel>
                     <TextBlock Classes="Tertiary Mono" Text="{Binding BindingId}" />
+                    <TextBlock Classes="Tertiary Mono" Text="{Binding SecretRef, StringFormat='SecretRef: {0}'}"
+                               IsVisible="{Binding SecretRef, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
                   </StackPanel>
                 </DataTemplate>
               </ListBox.ItemTemplate>
             </ListBox>
             <StackPanel Grid.Row="2" Spacing="6">
               <TextBlock Text="绑定新外部通道" Classes="Secondary" />
-              <TextBox Text="{Binding ChannelAdapterKind, Mode=TwoWay}" PlaceholderText="适配器类型 (webhook / slack / feishu)" />
+              <ComboBox ItemsSource="{Binding ChannelAdapterKinds}" SelectedItem="{Binding ChannelAdapterKind, Mode=TwoWay}"
+                        HorizontalAlignment="Stretch" AutomationProperties.Name="外部通道适配器" />
               <TextBox Text="{Binding ChannelKey, Mode=TwoWay}" PlaceholderText="通道标识 (channel key)" />
+              <ComboBox ItemsSource="{Binding ChannelSecretRefs}" SelectedItem="{Binding ChannelSecretRef, Mode=TwoWay}"
+                        IsVisible="{Binding HasConfiguredChannelSecrets}" HorizontalAlignment="Stretch"
+                        AutomationProperties.Name="已配置密钥引用" />
+              <TextBox Text="{Binding ChannelSecretRef, Mode=TwoWay}" PlaceholderText="签名密钥引用 (SecretRef，禁止 inline:)"
+                       AutomationProperties.Name="签名密钥引用" />
               <TextBox Text="{Binding ChannelTargetAgentId, Mode=TwoWay}" PlaceholderText="目标 AgentId" />
               <TextBox Text="{Binding ChannelOutboundUrl, Mode=TwoWay}" PlaceholderText="回传 Webhook URL (可选)" />
               <Button Classes="Primary" Content="绑定通道" Command="{Binding BindChannelCommand}" IsEnabled="{Binding !IsBusy}" />
