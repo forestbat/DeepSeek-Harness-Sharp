@@ -102,14 +102,14 @@ internal sealed class AcpAgentSession : IAsyncDisposable
     }
 
     /** Hands one user turn to the agent; throws when a turn is still running. */
-    public void Prompt(string text)
+    public void Prompt(string text, string? messageId = null)
     {
         lock (_turnGate)
         {
             _lifetime.Token.ThrowIfCancellationRequested();
             if (!_turn.IsCompleted)
                 throw new InvalidOperationException($"session {SessionId} is still running a turn; cancel it first");
-            _transcript.BeginTurn(text);
+            _transcript.BeginTurn(text, messageId);
             _services.Registry.SetLiveStatus(SessionId, HostSessionStatuses.Running);
             _turn = RunTurnAsync(text);
         }

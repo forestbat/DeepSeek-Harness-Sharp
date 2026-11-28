@@ -10,7 +10,8 @@ using Dsh.Agent;
 namespace Dsh.Host;
 
 /** Core harness sessions and their ordered history/live event stream. */
-internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, ExternalAgentSessions agents) : IRemoteSessionBackend, IRemoteLogSliceBackend
+internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, ExternalAgentSessions agents)
+    : IRemoteSessionBackend, IRemoteLogSliceBackend, IRemoteSessionOptionsBackend
 {
     public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken)
     {
@@ -33,10 +34,21 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
         return Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([.. byId.Values.OrderByDescending(info => info.UpdatedAt)]);
     }
 
-    public async Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken)
+    public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken)
+        => CreateSessionAsync(new RemoteSessionCreateRequest(cwd), cancellationToken);
+
+    public async Task<RemoteSessionSummary> CreateSessionAsync(RemoteSessionCreateRequest request, CancellationToken cancellationToken)
     {
-        var resolved = HostPathPolicy.Expand(cwd);
-        var handle = await runtime.Registry.Create(new CreateAgentOptions(Cwd: resolved, AgentOptions: runtime.DefaultAgentOptions), cancellationToken).ConfigureAwait(false);
+        var resolved = HostPathPolicy.Expand(request.Cwd);
+        var defaults = runtime.DefaultAgentOptions;
+        var options = new AgentOptions(
+            string.IsNullOrWhiteSpace(request.Provider) ? defaults.Provider : request.Provider,
+            string.IsNullOrWhiteSpace(request.Model) ? defaults.Model : request.Model,
+            string.IsNullOrWhiteSpace(request.ReasoningEffort) ? defaults.ReasoningEffort : ReasoningEffortId.Create(request.ReasoningEffort),
+            defaults.MaxTokens);
+        var handle = await runtime.Registry.Create(
+            new CreateAgentOptions(Cwd: resolved, AgentOptions: options, DelegationDepth: request.DelegationDepth),
+            cancellationToken).ConfigureAwait(false);
         runtime.Own(handle);
         runtime.Track(handle.Agent);
         return Describe(handle.Agent);
@@ -158,7 +170,10 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
         if (agents.IsAcp(sessionId))
         {
             var promptText = senderLabel is null ? text : $"[{senderLabel}]\n{text}";
-            agents.Prompt(sessionId, promptText);
+            if (agents.TryGetSession(sessionId) is { } acpSession)
+                acpSession.Prompt(promptText, messageId);
+            else
+                agents.Prompt(sessionId, promptText);
             return Task.CompletedTask;
         }
         var content = new List<ContentBlock>();

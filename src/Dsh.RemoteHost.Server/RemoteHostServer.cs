@@ -62,7 +62,14 @@ public sealed class RemoteHostServer(
     {
         if (backend is null)
             return [];
-        List<string> capabilities = [HostProtocol.PendingBroadcastCapability, HostProtocol.SessionRegistryCapability, DecisionProtocol.Capability];
+        List<string> capabilities =
+        [
+            HostProtocol.PendingBroadcastCapability,
+            HostProtocol.SessionRegistryCapability,
+            HostProtocol.MessageCorrelationCapability,
+            DecisionProtocol.Capability,
+        ];
+        if (backend.Session is IRemoteSessionOptionsBackend) capabilities.Add(HostProtocol.SessionOptionsCapability);
         if (backend.Agent is not null) capabilities.Add(AgentProtocol.Capability);
         if (backend.Pty is not null) capabilities.AddRange([PtyProtocol.Capability, PtyProtocol.ResizeCapability]);
         if (backend.Files is not null) capabilities.Add(FilesProtocol.Capability);
@@ -161,6 +168,7 @@ public sealed class RemoteHostServer(
     {
         HostProtocol.PendingBroadcastCapability,
         HostProtocol.SessionRegistryCapability,
+        HostProtocol.MessageCorrelationCapability,
         DecisionProtocol.Capability,
         HostProtocol.LogSliceCapability,
         MeshProtocol.CapabilityMesh,
@@ -237,7 +245,7 @@ public sealed class RemoteHostServer(
             List<JsonRpcTarget> targets = [];
             var uploads = Uploads;
             if (backend.Agent is { } agent)
-                targets.Add(new(RpcTargetMetadata.FromShape<IAgentRpc>(), new RoleGuardedAgentRpc(new HostAgentMethods(agent, EnsureAuthenticated), Authorize)));
+                targets.Add(new(RpcTargetMetadata.FromShape<IAgentRpc>(), new RoleGuardedAgentRpc(new HostAgentMethods(agent, EnsureAuthenticated), agent, Authorize)));
             if (backend.Pty is { } pty)
                 targets.Add(new(RpcTargetMetadata.FromShape<IPtyRpc>(), new RoleGuardedPtyRpc(new HostPtyMethods(pty, EnsureAuthenticated, (subscriptionId, ptyId) => StartPtyPumpAsync(pty, subscriptionId, ptyId), _ptyPumps.Stop), Authorize)));
             if (backend.Files is { } files)
@@ -480,6 +488,8 @@ public sealed class RemoteHostServer(
         public async Task<RemoteSessionSummary> CreateSessionAsync(RemoteSessionCreateRequest request, CancellationToken cancellationToken)
         {
             Authorize(HostAction.MutateSession);
+            if (Backend.Session is IRemoteSessionOptionsBackend optionsBackend)
+                return await optionsBackend.CreateSessionAsync(request, cancellationToken).ConfigureAwait(false);
             return await Backend.Session.CreateSessionAsync(request.Cwd, cancellationToken).ConfigureAwait(false);
         }
 
@@ -1000,7 +1010,7 @@ public sealed class RemoteHostServer(
         }
     }
 
-    private sealed class RoleGuardedAgentRpc(IAgentRpc inner, Action<HostAction> authorize) : IAgentRpc
+    private sealed class RoleGuardedAgentRpc(IAgentRpc inner, IRemoteAgentBackend agent, Action<HostAction> authorize) : IAgentRpc
     {
         public Task<IReadOnlyList<RemoteAgentCatalogEntry>> CatalogAsync(CancellationToken cancellationToken)
         {
@@ -1014,10 +1024,11 @@ public sealed class RemoteHostServer(
             return inner.StartAsync(request, cancellationToken);
         }
 
-        public Task<bool> PromptAsync(RemoteAgentPrompt request, CancellationToken cancellationToken)
+        public async Task<bool> PromptAsync(RemoteAgentPrompt request, CancellationToken cancellationToken)
         {
             authorize(HostAction.MutateSession);
-            return inner.PromptAsync(request, cancellationToken);
+            await agent.PromptAgentAsync(request.SessionId, request.Text, request.MessageId, cancellationToken).ConfigureAwait(false);
+            return true;
         }
 
         public Task<bool> CancelAsync(RemoteSessionRef request, CancellationToken cancellationToken)
