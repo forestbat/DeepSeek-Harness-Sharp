@@ -48,6 +48,29 @@ internal abstract class BufferedSessionHandle : ISessionHandle, ISessionSequence
     public Func<long, IReadOnlyList<SessionEvent>>? RebaseSource { get; set; }
     public ISessionSequencer? Sequencer => Access == SessionAccess.Write ? this : null;
     public long DurableCount => _durableCursor;
+    internal long ExpectedNextSeq
+    {
+        get
+        {
+            lock (_gate)
+                return _cursor;
+        }
+    }
+
+    internal bool HasAccepted(SessionEvent evt)
+    {
+        lock (_gate)
+        {
+            if (evt.Seq < _durableCursor)
+                return true;
+            foreach (var buffered in _buffered)
+            {
+                if (ReferenceEquals(buffered, evt))
+                    return true;
+            }
+            return false;
+        }
+    }
 
     /** 缓冲里攒到这么多条就先落盘(字节预算由各后端的帧切分自己管)。 */
     protected abstract int MaxBufferedEvents { get; }
