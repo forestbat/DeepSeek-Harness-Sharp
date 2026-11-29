@@ -1,4 +1,4 @@
-﻿using Dsh.Plugins;
+using Dsh.Plugins;
 using Dsh.Runtime;
 
 [assembly: DshPlugin("@deepseek-ai/dsh-lsp-csharp")]
@@ -13,14 +13,29 @@ public sealed class Plugin : IDshPlugin
     {
         var registry = ctx.Get<LspProviderRegistry>(LspProviderRegistry.ServiceName)
             ?? throw new InvalidOperationException("lspProviders is required for the C# LSP adapter");
-        return registry.Register(
-            "csharp-roslyn",
-            new CSharpSyntaxTreeProvider(),
-            new CSharpTypeProvider(),
-            new CSharpFlowProvider(),
-            new CSharpDeclarationProvider(),
-            new CSharpReferenceProvider(),
-            languageIds: ["csharp", "c#"],
-            priority: 100);
+        var types = new CSharpTypeProvider();
+        var flow = new CSharpFlowProvider();
+        return new Registration(
+        [
+            registry.Register(
+                "csharp-roslyn",
+                new CSharpSyntaxTreeProvider(),
+                types,
+                flow,
+                new CSharpDeclarationProvider(),
+                new CSharpReferenceProvider(),
+                languageIds: ["csharp", "c#"],
+                priority: 100),
+            registry.RegisterLanguage(new CSharpLanguageTools(types, flow)),
+        ]);
+    }
+
+    private sealed class Registration(IReadOnlyList<IDisposable> registrations) : IDisposable
+    {
+        public void Dispose()
+        {
+            foreach (var registration in registrations)
+                registration.Dispose();
+        }
     }
 }

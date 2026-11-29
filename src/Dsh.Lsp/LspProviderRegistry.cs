@@ -1,3 +1,4 @@
+using Dsh.Agent;
 using Dsh.Lsp.Analysis;
 using Dsh.Lsp.TreeSitter;
 using Dsh.Runtime;
@@ -28,6 +29,7 @@ public sealed class LspProviderRegistry(Context ctx) : Service(ctx, ServiceName)
         int Priority);
 
     private readonly List<Entry> _entries = [];
+    private readonly List<ILanguageToolProvider> _languages = [];
     private long _version;
 
     public event Action? Changed;
@@ -130,6 +132,29 @@ public sealed class LspProviderRegistry(Context ctx) : Service(ctx, ServiceName)
             .OrderByDescending(entry => entry.Priority)
             .Select(entry => entry.Source)
             .ToArray();
+
+    /** 语言专属工具族: 由 adapter 连同 provider 一起注册。 */
+    public IDisposable RegisterLanguage(ILanguageToolProvider provider)
+    {
+        _languages.Add(provider);
+        Interlocked.Increment(ref _version);
+        Changed?.Invoke();
+        return new Subscription(() =>
+        {
+            if (_languages.Remove(provider))
+            {
+                Interlocked.Increment(ref _version);
+                Changed?.Invoke();
+            }
+        });
+    }
+
+    public IReadOnlyList<LanguageInfoProfile> LanguageProfiles
+        => _languages.Select(provider => provider.Profile).ToArray();
+
+    /** 已注册语言专属工具族的工具定义; 每个 adapter 只按自己的 profile 出工具。 */
+    public IReadOnlyList<ToolDefinition> LanguageTools
+        => _languages.SelectMany(provider => provider.CreateTools()).ToArray();
 
     private sealed class Subscription(Action dispose) : IDisposable
     {

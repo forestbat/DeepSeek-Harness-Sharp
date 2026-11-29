@@ -62,9 +62,9 @@ internal static class LspTypesTool
                     ? "no type provider produced facts for this range"
                     : fromHoverOnly ? "types came from hover text, not a structured provider" : null),
             ["derived"] = fromHoverOnly ? LspToolSupport.Derived("evidence") : null,
-            ["facts"] = new JsonArray(facts.Select(fact => (JsonNode?)Fact(fact)).ToArray()),
+            ["facts"] = new JsonArray(facts.Select(fact => (JsonNode?)LspTypeRenderer.Fact(fact)).ToArray()),
             ["signatures"] = LspToolSupport.Bool(args, "include_signatures", true)
-                ? new JsonArray(types.Signatures.Select(signature => (JsonNode?)Signature(signature)).ToArray())
+                ? new JsonArray(types.Signatures.Select(signature => (JsonNode?)LspTypeRenderer.Signature(signature)).ToArray())
                 : null,
             ["hints"] = LspToolSupport.Bool(args, "include_inlay", true)
                 ? new JsonArray(types.Hints.Select(hint => (JsonNode?)new JsonObject
@@ -91,72 +91,4 @@ internal static class LspTypesTool
                 Math.Max(0, (LspJson.Int32(args, "end_character") ?? start.Character + 1) - 1)));
     }
 
-    internal static JsonObject Fact(TypeFact fact)
-        => new()
-        {
-            ["symbolId"] = fact.SymbolId,
-            ["display"] = fact.Display,
-            ["format"] = fact.Format,
-            ["language"] = fact.Language,
-            ["source"] = fact.SourceMethod,
-            ["range"] = fact.Range is { } range ? LspToolSupport.Range(range) : null,
-            ["version"] = fact.DocumentVersion,
-            ["expression"] = fact.Expression is { } expression ? Expression(expression) : null,
-        };
-
-    internal static JsonObject Signature(SignatureFact fact)
-        => new()
-        {
-            ["symbolId"] = fact.SymbolId,
-            ["label"] = fact.Label,
-            ["documentation"] = fact.Documentation,
-            ["activeParameter"] = fact.ActiveParameter,
-            ["range"] = LspToolSupport.Range(fact.Range),
-            ["version"] = fact.DocumentVersion,
-            ["parameters"] = fact.Parameters is { Count: > 0 } parameters
-                ? new JsonArray(parameters.Select(parameter => (JsonNode?)new JsonObject
-                {
-                    ["label"] = parameter.Label,
-                    ["documentation"] = parameter.Documentation,
-                    ["type"] = parameter.Type is { } type ? Expression(type) : null,
-                }).ToArray())
-                : null,
-            ["returnType"] = fact.ReturnType is { } returnType ? Expression(returnType) : null,
-        };
-
-    internal static JsonObject Expression(TypeExpression expression)
-        => new()
-        {
-            ["display"] = expression.Display,
-            ["kind"] = expression.Kind.ToString(),
-            ["name"] = expression.Name,
-            ["nullable"] = expression.IsNullable,
-            ["declared"] = expression.IsDeclared,
-            ["inferred"] = expression.IsInferred,
-            ["element"] = expression.Element is { } element ? Expression(element) : null,
-            ["arguments"] = Expressions(expression.Arguments),
-            ["elements"] = Expressions(expression.Elements),
-            ["parameters"] = Expressions(expression.Parameters),
-            ["returnType"] = expression.ReturnType is { } returnType ? Expression(returnType) : null,
-            ["overloadSignatures"] = Strings(expression.OverloadSignatures),
-            ["conversions"] = Strings(expression.Conversions),
-            ["members"] = expression.Members is { Count: > 0 } members
-                ? new JsonArray(members.Select(member => (JsonNode?)new JsonObject
-                {
-                    ["name"] = member.Name,
-                    ["kind"] = member.Kind,
-                    ["type"] = member.Type is { } type ? Expression(type) : null,
-                }).ToArray())
-                : null,
-        };
-
-    private static JsonArray? Expressions(IReadOnlyList<TypeExpression>? expressions)
-        => expressions is { Count: > 0 }
-            ? new JsonArray(expressions.Select(item => (JsonNode?)Expression(item)).ToArray())
-            : null;
-
-    private static JsonArray? Strings(IReadOnlyList<string>? values)
-        => values is { Count: > 0 }
-            ? new JsonArray(values.Select(value => (JsonNode?)value).ToArray())
-            : null;
 }

@@ -61,7 +61,7 @@ internal static class LspSymbolTool
             ["implementations"] = LspToolSupport.Locations(implementation),
             ["signature"] = Signature(types, resolved),
             ["overloads"] = Overloads(types, resolved),
-            ["type"] = TypeFacts(snapshot, types, resolved) is { Expression: { } typeExpression } ? LspTypesTool.Expression(typeExpression) : null,
+            ["type"] = TypeFacts(snapshot, types, resolved) is { Expression: { } typeExpression } ? LspTypeRenderer.Expression(typeExpression) : null,
             ["documentation"] = Documentation(hover),
         };
     }
@@ -103,7 +103,7 @@ internal static class LspSymbolTool
         var signature = types.Signatures
             .FirstOrDefault(candidate => candidate.SymbolId == node.Id)
             ?? types.Signatures.FirstOrDefault(candidate => candidate.Range.Overlaps(node.Range));
-        return signature is null ? null : LspTypesTool.Signature(signature);
+        return signature is null ? null : LspTypeRenderer.Signature(signature);
     }
 
     private static JsonArray? Overloads(TypeFactsSnapshot types, SymbolNode? node)
@@ -112,7 +112,7 @@ internal static class LspSymbolTool
             return null;
         var overloads = types.Signatures
             .Where(candidate => candidate.SymbolId == node.Id)
-            .Select(candidate => (JsonNode?)LspTypesTool.Signature(candidate))
+            .Select(candidate => (JsonNode?)LspTypeRenderer.Signature(candidate))
             .ToArray();
         return overloads.Length == 0 ? null : new JsonArray(overloads);
     }

@@ -33,6 +33,9 @@ public static class LspToolSet
             tools.Register(LspSearchTool.Definition(session)),
             tools.Register(LspRefactorTool.Definition(session)),
         };
+        // 语言专属工具族由 adapter 注册: 没装 adapter 就没有这些工具。
+        foreach (var definition in providers?.LanguageTools ?? [])
+            registrations.Add(tools.Register(definition));
         return new Registration(registrations, session);
     }
 

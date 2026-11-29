@@ -7,7 +7,7 @@ using Dsh.Lsp.Protocol;
 namespace Dsh.Lsp.Tools;
 
 /** 工具面共用的取值与输出骨架: 每个工具在自己的实现里只声明自己的参数与要点。 */
-internal static class LspToolSupport
+public static class LspToolSupport
 {
     public const string PathDescription = "Source file path, relative to root when not absolute.";
     public const string RootDescription = "Workspace root. Defaults to the session working directory.";
