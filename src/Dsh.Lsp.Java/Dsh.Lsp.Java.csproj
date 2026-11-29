@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <Import Project="..\Dsh.Plugins.Generator\DshPluginPackage.props" />
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Dsh.Lsp\Dsh.Lsp.csproj" />
+  </ItemGroup>
+
+  <!-- 分析器以单文件源码随包发布: java Analyzer.java 由 JDK 直接编译执行。 -->
+  <ItemGroup>
+    <EmbeddedResource Include="analyzer\Analyzer.java" />
+  </ItemGroup>
+
+</Project>
