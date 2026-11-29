@@ -420,8 +420,8 @@ public sealed class ReviewRound2ExecutionBackendsTests
         var completed = await WaitA2aTerminalAsync(client, resumedTask.Task!.Id, Ct);
         Assert.Equal(TaskState.Completed, completed.Status.State);
         Assert.Equal("turn-2", completed.Status.Message!.Parts[0].Text);
-        Assert.Empty(initialAgent.Session.SnapshotEvents().Where(e =>
-            e.Data is AssistantMessagePayload a && a.Message.Content.OfType<TextBlock>().Any(b => b.Text == "turn-2")));
+        Assert.DoesNotContain(initialAgent.Session.SnapshotEvents(), e =>
+            e.Data is AssistantMessagePayload a && a.Message.Content.OfType<TextBlock>().Any(b => b.Text == "turn-2"));
     }
 
     [Fact]
