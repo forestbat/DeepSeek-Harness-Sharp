@@ -40,13 +40,14 @@ internal sealed class LspToolSession : IDisposable
     public (LspWorkspace Workspace, string Root) Resolve(JsonElement args, ToolRunContext exec)
     {
         var root = RootFor(args, exec);
+        // 缓存键带 provider 版本, 但工作区根必须是纯目录: 把键当根会让服务器的工作目录带 "|0" 后缀。
         var workspace = _workspaces.GetOrAdd(
             $"{root}|{_providers?.Version ?? 0}",
-            location =>
+            _ =>
             {
                 var snapshot = _providers?.Snapshot();
                 return new LspWorkspace(
-                    location,
+                    root,
                     syntaxTreeProvider: snapshot?.SyntaxTree,
                     structuredTypeProvider: snapshot?.StructuredType,
                     flowProvider: snapshot?.Flow,

@@ -33,6 +33,13 @@ public static class LspToolSet
             tools.Register(LspSearchTool.Definition(session)),
             tools.Register(LspRefactorTool.Definition(session)),
         };
+        // Rust 的语义只存在于活动会话里 (rust-analyzer 的自定义请求), 所以这两件由会话自己注册。
+        if (RustToolchain.Available())
+        {
+            foreach (var definition in RustToolchain.Create(session))
+                registrations.Add(tools.Register(definition));
+        }
+
         // 语言专属工具族由 adapter 注册: 没装 adapter 就没有这些工具。
         foreach (var definition in providers?.LanguageTools ?? [])
             registrations.Add(tools.Register(definition));

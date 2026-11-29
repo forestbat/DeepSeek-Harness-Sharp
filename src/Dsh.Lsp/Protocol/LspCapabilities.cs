@@ -217,6 +217,15 @@ public static class LspClientCapabilities
                         ["parameterInformation"] = new JsonObject { ["labelOffsetSupport"] = true },
                     },
                 },
+                // 声明支持 inlayHint: Rust 的类型推断结果从这里取, 不声明服务器就不会算。
+                ["inlayHint"] = new JsonObject
+                {
+                    ["dynamicRegistration"] = false,
+                    ["resolveSupport"] = new JsonObject
+                    {
+                        ["properties"] = new JsonArray("tooltip", "textEdits", "label.location", "label.command"),
+                    },
+                },
                 ["inlayHint"] = new JsonObject { ["dynamicRegistration"] = false },
                 ["callHierarchy"] = new JsonObject { ["dynamicRegistration"] = false },
                 ["typeHierarchy"] = new JsonObject { ["dynamicRegistration"] = false },
