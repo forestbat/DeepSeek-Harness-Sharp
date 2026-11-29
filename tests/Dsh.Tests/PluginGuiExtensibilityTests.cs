@@ -712,6 +712,7 @@ public sealed class PluginGuiExtensibilityTests
         window.UpdateLayout();
         window.CaptureRenderedFrame()?.Dispose();
         Dispatcher.UIThread.RunJobs();
+        window.UpdateLayout();
     }
 
     private static string CompileGuiPlugin(string root, string folder, string assemblyName, string package, string tag)
