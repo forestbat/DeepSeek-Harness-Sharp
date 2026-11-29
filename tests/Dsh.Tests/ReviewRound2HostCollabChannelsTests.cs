@@ -252,7 +252,16 @@ public sealed class ReviewRound2HostCollabChannelsTests
             sentMessageId,
             Ct);
 
-        var queued = liveAgent.Inbox.NextTurn.Single(m => m.Id == MessageId.Create(sentMessageId));
+        var splice = liveAgent.Session.SnapshotEvents()
+            .Select(ev => ev.Data)
+            .OfType<InboxSplicePayload>()
+            .Single(payload => payload.Inserted.Any(m => m.Id == MessageId.Create(sentMessageId)));
+        var queued = splice.Inserted.Single(m => m.Id == MessageId.Create(sentMessageId));
+        Assert.NotNull(splice.Attributions);
+        Assert.True(splice.Attributions.TryGetValue(sentMessageId, out var imageAttribution));
+        Assert.Equal(PrincipalKind.RemoteUser, imageAttribution.Sender.Kind);
+        Assert.Equal(MessageTrustLevel.DelegatedHuman, imageAttribution.TrustLevel);
+        Assert.Equal(room.Id.Value, imageAttribution.Sender.ChannelId);
         var pluginSource = Assert.IsType<PluginMessageSource>(queued.Source);
         Assert.Equal("remote-room", pluginSource.Plugin);
         Assert.Equal("prompt", pluginSource.Form);
