@@ -1387,15 +1387,22 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
             return;
         try
         {
-            // 长度与条数一律以**日志**为准: 会话可能比落盘多几条待写事件, 拿会话的数字会让缓存永远对不上。
+            // 条数写**折叠进度**(旁车描述的是"折到哪儿"), 但只到"已落盘"为止:
+            // 恢复时补的收尾事件(`session/end-seed` 等)还在内存里, 声明比日志多会让读侧 `Fits` 判死;
+            // 反过来把日志总条数写进这一格, 就是让只折了一段的快照冒充"折完了", 下次窗口化打开少一截历史。
+            // 数据库后端同样记折叠进度(见 `DatabaseSessionPersistence.SaveSurfaceFold`)。
             var logLength = new FileInfo(path).Length;
-            var totalEvents = WindowReader(path)?.TotalEvents ?? fold.TotalEvents;
+            var durable = SessionLogIndex.TryLoad(path)?.EventCount ?? fold.TotalEvents;
+            var totalEvents = Math.Min(fold.TotalEvents, durable);
+            if (totalEvents <= 0)
+                return;
+            var nodes = fold.Nodes.Where(seq => seq < totalEvents).ToList();
             var header = string.Create(CultureInfo.InvariantCulture,
-                $"{SurfaceFoldMagic} {logLength} {totalEvents} {fold.ReplaceGeneration} {fold.Nodes.Count} {SurfaceFoldVersion}");
+                $"{SurfaceFoldMagic} {logLength} {totalEvents} {fold.ReplaceGeneration} {nodes.Count} {SurfaceFoldVersion}");
             var headerFrame = ZstdFrames.CompressFrame(Encoding.UTF8.GetBytes(header + "\n"));
-            var payloadFrame = ZstdFrames.CompressFrame(EncodeSurfaceNodes(fold.Nodes));
+            var payloadFrame = ZstdFrames.CompressFrame(EncodeSurfaceNodes(nodes));
             // 尾部那条尾部信息(request/header 与 request/context 的折叠值)自带一帧: 老版本没有这一帧, 读到就是没有。
-            var metaFrame = ZstdFrames.CompressFrame(EncodeSurfaceMeta(fold));
+            var metaFrame = ZstdFrames.CompressFrame(EncodeSurfaceMeta(fold with { Nodes = nodes, TotalEvents = totalEvents }));
             var sidecar = SurfaceFoldPath(path);
             var temp = $"{sidecar}.{Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant()}.tmp";
             using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))

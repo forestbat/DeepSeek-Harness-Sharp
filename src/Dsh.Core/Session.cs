@@ -238,6 +238,19 @@ public sealed class Session
     /** 收尾时补写一次: 把最后一个不满页也盖上。 */
     public SurfaceFoldSnapshot? FoldSnapshotOnClose() => FoldSnapshot();
 
+    /**
+     * 立刻把表面折到日志末尾, 折完返回 true。
+     *
+     * 加载路径本身**从不主动折**(打开会话不该付这一遍); 需要写检查点的人在这里显式付一次,
+     * 换来的是下一次冷启动只读尾窗。折不完(或日志为空)时返回 false, 调用方不要写检查点 ——
+     * 半截的检查点会让下次窗口化打开少一截历史。
+     */
+    public bool FoldToEnd()
+    {
+        _ = _surfaceManager.Nodes;
+        return TotalCount > 0 && _surfaceManager.FoldedThrough + 1 == TotalCount;
+    }
+
     /** 完整性不变量: 表面必须已折到日志末尾。测试与基准用它证明"没有少一截"。 */
     public void AssertFullyFolded()
     {
