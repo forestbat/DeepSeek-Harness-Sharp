@@ -151,7 +151,7 @@ public sealed class A2aRemoteClient(
     {
         if (string.IsNullOrWhiteSpace(raw))
             return null;
-        if (Uri.TryCreate(raw, UriKind.Absolute, out var uri))
+        if (Uri.TryCreate(raw, UriKind.Absolute, out var uri) && IsHttpScheme(uri))
         {
             var builder = new UriBuilder(uri)
             {
@@ -343,7 +343,7 @@ public sealed class A2aRemoteClient(
             else
                 headers[name] = value;
         }
-        var baseUri = new UriBuilder(uri) { Query = "" }.Uri;
+        var baseUri = new UriBuilder(uri) { Query = "", Fragment = "" }.Uri;
         return (baseUri, headers);
     }
 
