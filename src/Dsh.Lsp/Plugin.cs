@@ -12,6 +12,13 @@ namespace Dsh.Lsp;
 /** LSP 是能力, 不是入口: 提供 stdio 服务, 有工具运行时时再注册 lsp_* 工具。 */
 public sealed class Plugin : IDshPlugin
 {
+    /** C 档 adapter 按此顺序加载; 先注册的 B 档 profile 被同语言的 C 档替换。 */
+    private static readonly string[] CompilerAdapters =
+    [
+        "Dsh.Lsp.Python.dll",
+        "Dsh.Lsp.TypeScript.dll",
+    ];
+
     public string[] Inject => [];
 
     public IDisposable Apply(Context ctx, object? config)
@@ -25,20 +32,24 @@ public sealed class Plugin : IDshPlugin
             zone: new LanguageZoneProvider());
         var languageRegistrations = new List<IDisposable>
         {
-            // 这三门语言没有内置编译器: 工具只给服务器文本与树, 并标注 derived=evidence。
+            // B 档: 没有 C 档 adapter 时这些 profile 负责出该语言专属的工具。
             registry.RegisterLanguage(new LspLanguageTools(LspLanguageProfiles.Java, null, treeSitter)),
             registry.RegisterLanguage(new LspLanguageTools(LspLanguageProfiles.TypeScript, null, treeSitter)),
             registry.RegisterLanguage(new LspLanguageTools(LspLanguageProfiles.Rust, null, treeSitter)),
         };
         var roslynRegistration = RoslynProbe.TryLoad(ctx, out _);
-        var pythonRegistration = CompilerAdapterProbe.TryLoad(ctx, "Dsh.Lsp.Python.dll", out _);
+        var adapterRegistrations = CompilerAdapters
+            .Select(adapter => CompilerAdapterProbe.TryLoad(ctx, adapter, out _))
+            .Where(registration => registration is not null)
+            .Select(registration => registration!)
+            .ToArray();
         return new Registration(
             ctx.Provide(LspServer.ServiceName, new LspServer()),
             LspToolSet.Register(ctx, registry),
             providerRegistration,
             languageRegistrations,
             roslynRegistration,
-            pythonRegistration);
+            adapterRegistrations);
     }
 
     private sealed class Registration(
@@ -47,12 +58,13 @@ public sealed class Plugin : IDshPlugin
         IDisposable? providers,
         IReadOnlyList<IDisposable> languages,
         IDisposable? roslyn,
-        IDisposable? python) : IDisposable
+        IReadOnlyList<IDisposable> adapters) : IDisposable
     {
         public void Dispose()
         {
+            foreach (var adapter in adapters)
+                adapter.Dispose();
             roslyn?.Dispose();
-            python?.Dispose();
             foreach (var language in languages)
                 language.Dispose();
             providers?.Dispose();

@@ -133,9 +133,20 @@ public sealed class LspProviderRegistry(Context ctx) : Service(ctx, ServiceName)
             .Select(entry => entry.Source)
             .ToArray();
 
-    /** 语言专属工具族: 由 adapter 连同 provider 一起注册。 */
+    /**
+     * 语言专属工具族: 由 adapter 连同 provider 一起注册。
+     *
+     * 同一门语言后注册者胜出: C 档 adapter 在 Dsh.Lsp 之后加载, 于是天然盖住 B 档 profile;
+     * adapter 缺席时 B 档 profile 原地生效。
+     */
     public IDisposable RegisterLanguage(ILanguageToolProvider provider)
     {
+        var displaced = _languages
+            .Where(registered => registered.Profile.LanguageId.Equals(
+                provider.Profile.LanguageId, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        foreach (var registered in displaced)
+            _languages.Remove(registered);
         _languages.Add(provider);
         Interlocked.Increment(ref _version);
         Changed?.Invoke();
@@ -143,6 +154,7 @@ public sealed class LspProviderRegistry(Context ctx) : Service(ctx, ServiceName)
         {
             if (_languages.Remove(provider))
             {
+                _languages.AddRange(displaced);
                 Interlocked.Increment(ref _version);
                 Changed?.Invoke();
             }

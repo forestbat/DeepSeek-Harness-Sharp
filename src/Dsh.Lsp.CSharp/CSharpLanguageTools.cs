@@ -230,20 +230,6 @@ public sealed class CSharpLanguageTools(CSharpTypeProvider types, CSharpFlowProv
         };
     }
 
-    /** 行号列号是 1-based, 与其它工具一致。 */
-    private async Task<(LspDocument Document, LspRange Range)> LocateAsync(JsonElement args, ToolRunContext exec)
-    {
-        var path = LspJson.String(args, "path") ?? throw new ArgumentException("path is required");
-        var root = LspJson.String(args, "root")
-            ?? exec.Agent?.Session.WorkingDirectory
-            ?? Environment.CurrentDirectory;
-        var fullPath = Path.GetFullPath(Path.IsPathRooted(path) ? path : Path.Combine(root, path));
-        var text = await File.ReadAllTextAsync(fullPath, exec.Signal).ConfigureAwait(false);
-        var document = LspDocument.Create(LspDocumentUri.FromPath(fullPath), LanguageId, text);
-        var start = LspToolSupport.Position(args);
-        var end = new LspPosition(
-            Math.Max(0, (LspJson.Int32(args, "end_line") ?? start.Line + 1) - 1),
-            Math.Max(0, (LspJson.Int32(args, "end_character") ?? start.Character + 1) - 1));
-        return (document, new LspRange(start, end));
-    }
+    private static Task<(LspDocument Document, LspRange Range)> LocateAsync(JsonElement args, ToolRunContext exec)
+        => LspToolSupport.LocateAsync(args, exec, LanguageId);
 }

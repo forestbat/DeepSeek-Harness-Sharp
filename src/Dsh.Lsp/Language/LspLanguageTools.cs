@@ -79,7 +79,7 @@ public sealed class LspLanguageTools(
 
     private async Task<object?> TypeAsync(JsonElement args, ToolRunContext exec)
     {
-        var (document, range) = await LocateAsync(args, exec).ConfigureAwait(false);
+        var (document, range) = await LspToolSupport.LocateAsync(args, exec, profile.LanguageId).ConfigureAwait(false);
         var expression = types is null
             ? null
             : await types.ResolveAsync(document, range, exec.Signal).ConfigureAwait(false);
@@ -105,7 +105,7 @@ public sealed class LspLanguageTools(
 
     private async Task<object?> SyntaxAsync(JsonElement args, ToolRunContext exec)
     {
-        var (document, _) = await LocateAsync(args, exec).ConfigureAwait(false);
+        var (document, _) = await LspToolSupport.LocateAsync(args, exec, profile.LanguageId).ConfigureAwait(false);
         var cst = syntax is null
             ? null
             : await syntax.TryParseAsync(document, exec.Signal).ConfigureAwait(false);
@@ -134,23 +134,9 @@ public sealed class LspLanguageTools(
                 ? null
                 : new JsonArray(node.Children.Select(child => (JsonNode?)Cst(child)).ToArray()),
         };
-
-    private static async Task<(LspDocument Document, LspRange Range)> LocateAsync(JsonElement args, ToolRunContext exec)
-    {
-        var path = LspJson.String(args, "path") ?? throw new ArgumentException("path is required");
-        var root = LspJson.String(args, "root")
-            ?? exec.Agent?.Session.WorkingDirectory
-            ?? Environment.CurrentDirectory;
-        var fullPath = Path.GetFullPath(Path.IsPathRooted(path) ? path : Path.Combine(root, path));
-        var text = await File.ReadAllTextAsync(fullPath, exec.Signal).ConfigureAwait(false);
-        var languageId = LspToolSession.LanguageOf(fullPath);
-        var document = LspDocument.Create(LspDocumentUri.FromPath(fullPath), languageId, text);
-        var start = LspToolSupport.Position(args);
-        return (document, new LspRange(start, new LspPosition(start.Line, start.Character + 1)));
-    }
 }
 
-/** 三份 profile 的声明: 只写该语言确实成立的语义。 */
+/** 没有 C 档 adapter 时各语言的降级 profile: 只写该语言确实成立的语义。 */
 public static class LspLanguageProfiles
 {
     public static LanguageInfoProfile Java { get; } = new(

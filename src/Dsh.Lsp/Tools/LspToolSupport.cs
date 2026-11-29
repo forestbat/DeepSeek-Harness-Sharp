@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dsh.Agent;
 using Dsh.Llm;
+using Dsh.Lsp.Client;
 using Dsh.Lsp.Protocol;
 
 namespace Dsh.Lsp.Tools;
@@ -122,6 +123,26 @@ public static class LspToolSupport
         => new(
             Math.Max(0, Int(args, "line", 1) - 1),
             Math.Max(0, Int(args, "character", 1) - 1));
+
+    /** 语言专属工具的共同入口: 解析 path/root, 读盘, 建文档, 再算请求范围。 */
+    public static async Task<(LspDocument Document, LspRange Range)> LocateAsync(
+        JsonElement args,
+        ToolRunContext exec,
+        string languageId)
+    {
+        var path = LspJson.String(args, "path") ?? throw new ArgumentException("path is required");
+        var root = LspJson.String(args, "root")
+            ?? exec.Agent?.Session.WorkingDirectory
+            ?? Environment.CurrentDirectory;
+        var fullPath = Path.GetFullPath(Path.IsPathRooted(path) ? path : Path.Combine(root, path));
+        var text = await File.ReadAllTextAsync(fullPath, exec.Signal).ConfigureAwait(false);
+        var document = LspDocument.Create(LspDocumentUri.FromPath(fullPath), languageId, text);
+        var start = Position(args);
+        var end = new LspPosition(
+            Math.Max(0, (Int(args, "end_line", start.Line + 1)) - 1),
+            Math.Max(0, (Int(args, "end_character", start.Character + 1)) - 1));
+        return (document, new LspRange(start, end));
+    }
 
     public static JsonObject Range(LspRange range)
         => new()
