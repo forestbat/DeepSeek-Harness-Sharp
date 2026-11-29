@@ -156,12 +156,12 @@ public sealed class CSharpProjectContext
             return MSBuildLocator.IsRegistered;
         foreach (var sdk in SdkCandidates())
         {
+            var dotnetRoot = Directory.GetParent(sdk)?.Parent?.FullName;
+            if (dotnetRoot is null)
+                continue;
             try
             {
-                var dotnetRoot = Directory.GetParent(sdk)?.Parent?.FullName;
-                if (dotnetRoot is null)
-                    continue;
-                ConfigureDotnetRoot(dotnetRoot);
+                using var environment = DotnetRootScope.Apply(dotnetRoot);
                 MSBuildLocator.RegisterMSBuildPath(sdk);
                 break;
             }
@@ -185,20 +185,48 @@ public sealed class CSharpProjectContext
         return MSBuildLocator.IsRegistered;
     }
 
-    private static void ConfigureDotnetRoot(string dotnetRoot)
+    /**
+     * MSBuild 注册要用 SDK 所属的 dotnet 根, 但这个进程不是它启动的:
+     * 留下指向别的 dotnet 的 DOTNET_ROOT/PATH 会让后续启动的子进程找不到当前运行时。
+     */
+    private sealed class DotnetRootScope : IDisposable
     {
-        Environment.SetEnvironmentVariable("DOTNET_ROOT", dotnetRoot);
-        Environment.SetEnvironmentVariable("DOTNET_ROOT_X64", dotnetRoot);
-        Environment.SetEnvironmentVariable("DOTNET_HOST_PATH", Path.Combine(dotnetRoot, "dotnet.exe"));
-        var path = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
-        if (!path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
-            .Contains(dotnetRoot, StringComparer.OrdinalIgnoreCase))
+        private static readonly string[] Names = ["DOTNET_ROOT", "DOTNET_ROOT_X64", "DOTNET_HOST_PATH", "PATH"];
+
+        private readonly Dictionary<string, string?> _previous = [];
+
+        public static DotnetRootScope Apply(string dotnetRoot)
         {
-            Environment.SetEnvironmentVariable("PATH", $"{dotnetRoot}{Path.PathSeparator}{path}");
+            var scope = new DotnetRootScope();
+            foreach (var name in Names)
+                scope._previous[name] = Environment.GetEnvironmentVariable(name);
+            Environment.SetEnvironmentVariable("DOTNET_ROOT", dotnetRoot);
+            Environment.SetEnvironmentVariable("DOTNET_ROOT_X64", dotnetRoot);
+            Environment.SetEnvironmentVariable("DOTNET_HOST_PATH", Path.Combine(dotnetRoot, "dotnet.exe"));
+            var path = scope._previous["PATH"] ?? string.Empty;
+            if (!path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+                .Contains(dotnetRoot, StringComparer.OrdinalIgnoreCase))
+                Environment.SetEnvironmentVariable("PATH", $"{dotnetRoot}{Path.PathSeparator}{path}");
+            return scope;
+        }
+
+        public void Dispose()
+        {
+            foreach ((string name, string? value) in _previous)
+                Environment.SetEnvironmentVariable(name, value);
         }
     }
 
     private static IEnumerable<string> SdkCandidates()
+    {
+        foreach (var sdk in LocalSdkCandidates())
+            yield return sdk;
+        foreach (var sdk in RiderSdkCandidates())
+            yield return sdk;
+    }
+
+    /** 本机 dotnet 与用户目录的 SDK 优先: 它们的 dotnet 根带当前运行时, 注册后不会把子进程带到别的运行时上。 */
+    private static IEnumerable<string> LocalSdkCandidates()
     {
         var roots = new[]
         {
@@ -208,21 +236,23 @@ public sealed class CSharpProjectContext
         };
         foreach (var root in roots.Where(root => !string.IsNullOrWhiteSpace(root)))
         {
-            foreach (var sdk in EnumerateSdks(root!))
+            foreach (var sdk in EnumerateSdks(Path.Combine(root!, "sdk")))
                 yield return sdk;
         }
+    }
 
+    private static IEnumerable<string> RiderSdkCandidates()
+    {
         var jetBrains = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
             "JetBrains");
-        if (Directory.Exists(jetBrains))
+        if (!Directory.Exists(jetBrains))
+            yield break;
+        foreach (var installation in Directory.EnumerateDirectories(jetBrains, "JetBrains Rider*"))
         {
-            foreach (var installation in Directory.EnumerateDirectories(jetBrains, "JetBrains Rider*"))
-            {
-                var sdkRoot = Path.Combine(installation, "lib", "ReSharperHost", "windows-x64", "dotnet", "sdk");
-                foreach (var sdk in EnumerateSdks(sdkRoot))
-                    yield return sdk;
-            }
+            var sdkRoot = Path.Combine(installation, "lib", "ReSharperHost", "windows-x64", "dotnet", "sdk");
+            foreach (var sdk in EnumerateSdks(sdkRoot))
+                yield return sdk;
         }
     }
 

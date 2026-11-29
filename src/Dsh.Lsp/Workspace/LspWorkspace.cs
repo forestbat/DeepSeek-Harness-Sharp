@@ -1,4 +1,4 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dsh.Lsp.Analysis;
@@ -980,6 +980,14 @@ public sealed class LspWorkspace : IAsyncDisposable
     {
         var (session, _) = await EnsureFileAsync(path, null, cancellationToken).ConfigureAwait(false);
         return session.ServerCapabilities;
+    }
+
+    public async Task<LspCapabilityProfile> GetCapabilitiesAsync(
+        string path,
+        CancellationToken cancellationToken = default)
+    {
+        var (session, _) = await EnsureFileAsync(path, null, cancellationToken).ConfigureAwait(false);
+        return session.Capabilities;
     }
 
     public async Task OpenFileAsync(string path, CancellationToken cancellationToken = default)

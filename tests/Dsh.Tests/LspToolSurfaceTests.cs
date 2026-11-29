@@ -1,0 +1,117 @@
+using System.Text.Json.Nodes;
+using Dsh.Agent;
+using Dsh.Lsp.Tools;
+using Dsh.Runtime;
+
+namespace Dsh.Tests;
+
+/**
+ * 工具面契约: 十一个语言无关工具各自只答一类信息, 名字、参数与披露形状固定。
+ *
+ * 这里只验注册结果与 schema, 不跑真实语言服务器 —— 结构行为由 LspStructuredTests 覆盖。
+ */
+public sealed class LspToolSurfaceTests
+{
+    private static readonly string[] Expected =
+    [
+        "lsp_capabilities",
+        "lsp_outline",
+        "lsp_node",
+        "lsp_syntax",
+        "lsp_symbol",
+        "lsp_types",
+        "lsp_references",
+        "lsp_hierarchy",
+        "lsp_diagnostics",
+        "lsp_search",
+        "lsp_refactor",
+    ];
+
+    [Fact]
+    public void Register_ExposesOneToolPerInformationType()
+    {
+        var (ctx, tools, registration) = CreateRuntime();
+        using (registration)
+        {
+            var names = tools.All()
+                .Select(tool => tool.Name)
+                .Where(name => name.StartsWith("lsp_", StringComparison.Ordinal))
+                .Order(StringComparer.Ordinal)
+                .ToArray();
+            Assert.Equal(Expected.Order(StringComparer.Ordinal).ToArray(), names);
+        }
+
+        _ = ctx;
+    }
+
+    [Fact]
+    public void EveryTool_AsksForAPathAndDeclaresAnObjectOutput()
+    {
+        var (_, tools, registration) = CreateRuntime();
+        using (registration)
+        {
+            foreach (var tool in LspTools(tools))
+            {
+                var properties = tool.Parameters["properties"]!.AsObject();
+                Assert.True(properties.ContainsKey("path"), $"{tool.Name} must accept path");
+                Assert.Equal("object", tool.Output.Schema["type"]!.GetValue<string>());
+            }
+        }
+    }
+
+    [Fact]
+    public void OnlyRefactorTool_DeclaresWriteTargets()
+    {
+        var (_, tools, registration) = CreateRuntime();
+        using (registration)
+        {
+            var writers = LspTools(tools)
+                .Where(tool => tool.WriteTargets is not null)
+                .Select(tool => tool.Name)
+                .ToArray();
+            Assert.Equal(["lsp_refactor"], writers);
+        }
+    }
+
+    [Fact]
+    public void RefactorTool_PreviewsByDefault()
+    {
+        var (_, tools, registration) = CreateRuntime();
+        using (registration)
+        {
+            var refactor = tools.Get("lsp_refactor")!;
+            var properties = refactor.Parameters["properties"]!.AsObject();
+            Assert.Equal("boolean", properties["apply"]!["type"]!.GetValue<string>());
+
+            using var document = System.Text.Json.JsonDocument.Parse("""{"path":"a.cs"}""");
+            Assert.Empty(refactor.WriteTargets!(document.RootElement, default!));
+        }
+    }
+
+    [Fact]
+    public void Tools_DoNotShareOneCatchAllOperationParameter()
+    {
+        var (_, tools, registration) = CreateRuntime();
+        using (registration)
+        {
+            var withOperation = LspTools(tools)
+                .Where(tool => tool.Parameters["properties"]!.AsObject().ContainsKey("operation"))
+                .Select(tool => tool.Name)
+                .ToArray();
+            Assert.Empty(withOperation);
+        }
+    }
+
+    /** 运行时自己也会注册路由工具; 契约只覆盖本插件注册的 lsp_* 工具。 */
+    private static IEnumerable<ToolDefinition> LspTools(ToolRuntime tools)
+        => tools.All().Where(tool => tool.Name.StartsWith("lsp_", StringComparison.Ordinal));
+
+    private static (Context Ctx, ToolRuntime Tools, IDisposable Registration) CreateRuntime()
+    {
+        var ctx = new Context();
+        _ = new SystemPrompt(ctx, new SystemPromptConfig());
+        var tools = new ToolRuntime(ctx);
+        var registration = LspToolSet.Register(ctx);
+        return (ctx, tools, registration);
+    }
+}

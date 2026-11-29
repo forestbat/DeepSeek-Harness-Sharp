@@ -1,4 +1,4 @@
-﻿using Dsh.Lsp.Analysis;
+using Dsh.Lsp.Analysis;
 using Dsh.Lsp.TreeSitter;
 using Dsh.Runtime;
 
@@ -121,6 +121,15 @@ public sealed class LspProviderRegistry(Context ctx) : Service(ctx, ServiceName)
             references.Length == 0 ? null : new CompositeReferenceProvider(references),
             zones.Length == 0 ? null : new CompositeZoneProvider(zones));
     }
+
+    /** 覆盖该语言的 adapter 名; 空 list 表示这一层只有 server 数据。 */
+    public IReadOnlyList<string> AdaptersFor(string language)
+        => _entries
+            .Where(entry => entry.LanguageIds.Count == 0
+                || entry.LanguageIds.Contains(language, StringComparer.OrdinalIgnoreCase))
+            .OrderByDescending(entry => entry.Priority)
+            .Select(entry => entry.Source)
+            .ToArray();
 
     private sealed class Subscription(Action dispose) : IDisposable
     {
