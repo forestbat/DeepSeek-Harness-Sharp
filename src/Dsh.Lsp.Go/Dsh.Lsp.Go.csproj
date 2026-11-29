@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <Import Project="..\Dsh.Plugins.Generator\DshPluginPackage.props" />
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Dsh.Lsp\Dsh.Lsp.csproj" />
+  </ItemGroup>
+
+  <!-- 分析器以源码随包发布: go run 首次会编译并缓存, 之后走 Go 的构建缓存。 -->
+  <ItemGroup>
+    <EmbeddedResource Include="analyzer\main.go" />
+    <EmbeddedResource Include="analyzer\go.mod" />
+    <EmbeddedResource Include="analyzer\go.sum" />
+  </ItemGroup>
+
+</Project>

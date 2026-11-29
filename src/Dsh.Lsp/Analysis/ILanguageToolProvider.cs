@@ -11,14 +11,15 @@ public enum LanguageTypeSystem
     Dynamic,
 }
 
+[Flags]
 public enum LanguageGenerics
 {
-    None,
-    Invariant,
-    Covariant,
-    DeclarationSiteVariance,
-    Wildcards,
-    Erasure,
+    None = 0,
+    Invariant = 1,
+    Covariant = 2,
+    DeclarationSiteVariance = 4,
+    Wildcards = 8,
+    Erasure = 16,
 }
 
 public enum LanguageNullability
@@ -37,13 +38,20 @@ public enum LanguageOverloads
     CandidateList,
 }
 
+[Flags]
 public enum LanguageConversions
 {
-    None,
-    Implicit,
-    Coercion,
-    Boxing,
-    UserDefined,
+    None = 0,
+
+    /** 编译器自动插入的转换, 例如子类到父类、untyped 常量到目标类型。 */
+    Implicit = 1,
+
+    /** 需要写出转换语法才成立, 例如 Go 的 T(x) 与 C++ 的 static_cast。 */
+    Explicit = 2,
+
+    Coercion = 4,
+    Boxing = 8,
+    UserDefined = 16,
 }
 
 [Flags]

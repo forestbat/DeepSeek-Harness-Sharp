@@ -50,6 +50,7 @@
     <Project Path="src/Dsh.Lsp.CSharp/Dsh.Lsp.CSharp.csproj" />
     <Project Path="src/Dsh.Lsp.Python/Dsh.Lsp.Python.csproj" />
     <Project Path="src/Dsh.Lsp.TypeScript/Dsh.Lsp.TypeScript.csproj" />
+    <Project Path="src/Dsh.Lsp.Go/Dsh.Lsp.Go.csproj" />
     <Project Path="src/Dsh.Ma2a/Dsh.Ma2a.csproj" />
     <Project Path="src/Dsh.Ma2a.Tools/Dsh.Ma2a.Tools.csproj" />
     <Project Path="src/Dsh.Mcp/Dsh.Mcp.csproj" />
