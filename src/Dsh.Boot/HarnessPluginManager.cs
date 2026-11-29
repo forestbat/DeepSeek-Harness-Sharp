@@ -8,7 +8,7 @@ namespace Dsh.Boot;
 
 public sealed class HarnessPluginManager : IDisposable
 {
-    private const int CollectionGcRounds = 60;
+    private const int CollectionGcRounds = 15;
     private const int FileRetryAttempts = 15;
     private const int FileRetryDelayMs = 25;
 
