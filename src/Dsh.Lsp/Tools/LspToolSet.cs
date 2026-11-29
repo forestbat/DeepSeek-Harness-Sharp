@@ -1,6 +1,7 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Dsh.Agent;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Lsp.Analysis;

@@ -102,10 +102,22 @@ public sealed record LlmResolvedModelInfo(
 
 public static class SystemPromptUpdateModes
 {
+    /** 变化后的系统提示叠在历史尾部(供应商接受对话中途的 system 消息), 前缀逐字节不变, 缓存可延续; 未声明时为原地改写。 */
     public const string InHistory = "in-history";
 }
 
-public sealed record LlmModelReasoningInfo(IReadOnlyList<LlmReasoningEffortInfo> Efforts, ReasoningEffortId? DefaultEffort = null);
+public sealed record LlmModelReasoningInfo(IReadOnlyList<LlmReasoningEffortInfo> Efforts, ReasoningEffortId? DefaultEffort = null)
+{
+    /** 由档位 id 清单构造: 显示名取首字母大写, 默认档位按 medium → high → 第一个。 */
+    public static LlmModelReasoningInfo FromIds(IReadOnlyList<string> ids)
+    {
+        List<LlmReasoningEffortInfo> efforts = [.. ids.Select(id => new LlmReasoningEffortInfo(ReasoningEffortId.Create(id), $"{char.ToUpperInvariant(id[0])}{id[1..]}"))];
+        var defaultEffort = efforts.FirstOrDefault(effort => effort.Id == ReasoningEffortId.Create("medium"))?.Id
+            ?? efforts.FirstOrDefault(effort => effort.Id == ReasoningEffortId.Create("high"))?.Id
+            ?? efforts[0].Id;
+        return new LlmModelReasoningInfo(efforts, defaultEffort);
+    }
+}
 
 public sealed record LlmReasoningEffortInfo(ReasoningEffortId Id, string Name, string? Description = null);
 
@@ -120,6 +132,13 @@ public abstract class LlmAdapter
     public virtual IReadOnlyList<LlmModelInfo> ListModels() => [];
 
     public virtual LlmResolvedModelInfo? ResolveModel(string model) => null;
+
+    /**
+     * 端点自报的上下文窗口: 目录(models.dev)没有这个模型时的兜底(自建中转站的模型都没有目录条目)。
+     * 默认不支持; 实现方负责缓存与超时, 失败返回 null 即可。
+     */
+    public virtual Task<int?> ProbeContextWindowAsync(string model, CancellationToken cancellationToken)
+        => Task.FromResult<int?>(null);
 
     public virtual PreparedAdapterCall PrepareCall(string model, CancellationToken cancellationToken)
         => new(model, Stream);

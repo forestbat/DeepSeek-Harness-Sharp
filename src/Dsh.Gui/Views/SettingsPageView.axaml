@@ -1,5 +1,6 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:gui="using:Dsh.Gui"
              xmlns:vm="using:Dsh.Gui.ViewModels"
              xmlns:views="using:Dsh.Gui.Views"
              x:Class="Dsh.Gui.Views.SettingsPageView"
@@ -31,6 +32,9 @@
       <ScrollViewer Grid.Column="1" Classes="Slim" Padding="8,0,20,16">
         <StackPanel Spacing="14">
 
+          <StackPanel IsVisible="{Binding Preferences.IsIdeSection}">
+            <views:EditorSettingsView DataContext="{Binding Preferences.Ide}" />
+          </StackPanel>
           <StackPanel Spacing="12" IsVisible="{Binding Preferences.IsAppearanceSection}">
             <TextBlock Text="外观" Classes="Title" />
 
@@ -171,46 +175,74 @@
           <StackPanel Spacing="12" IsVisible="{Binding Preferences.IsAccountSection}">
             <TextBlock Text="账号" Classes="Title" />
 
+            <TextBlock Text="当前功能不可用（账号插件未加载）" Classes="Tertiary" TextWrapping="Wrap"
+                       IsVisible="{Binding !Preferences.Account.IsAvailable}" />
+
+            <Border Background="{DynamicResource Brush.Bg.Card}" CornerRadius="{DynamicResource CornerRadius.Card}" Padding="14"
+                    IsVisible="{Binding Preferences.Account.IsSignedIn}">
+              <Grid ColumnDefinitions="Auto,*,Auto">
+                <Border Width="44" Height="44" CornerRadius="22" Background="{DynamicResource Brush.Bg.Chat}">
+                  <TextBlock Text="{Binding Preferences.Account.Initial}" Classes="Secondary"
+                             HorizontalAlignment="Center" VerticalAlignment="Center" />
+                </Border>
+                <StackPanel Grid.Column="1" Spacing="2" Margin="12,0,0,0" VerticalAlignment="Center">
+                  <TextBlock Text="{Binding Preferences.Account.DisplayName}" Classes="Secondary" />
+                  <TextBlock Text="{Binding Preferences.Account.MaskedContact}" Classes="Tertiary" />
+                </StackPanel>
+                <Button Grid.Column="2" Name="AccountMore" Classes="Ghost" VerticalAlignment="Center"
+                        Content="更多账号信息 ↗" ToolTip.Tip="在浏览器打开 platform.deepseek.com/usage"
+                        Command="{Binding Preferences.Account.OpenUsageCommand}" />
+              </Grid>
+            </Border>
+
+            <Border Background="{DynamicResource Brush.Bg.Card}" CornerRadius="{DynamicResource CornerRadius.Card}" Padding="14"
+                    IsVisible="{Binding Preferences.Account.IsSignedIn}">
+              <StackPanel Spacing="10">
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Text="充值余额" Classes="Secondary" VerticalAlignment="Center" />
+                  <TextBlock Grid.Column="1" Name="AccountBalance" Text="{Binding Preferences.Account.BalanceText}"
+                             FontSize="{DynamicResource FontSize.Brand}" FontWeight="SemiBold" VerticalAlignment="Center"
+                             IsVisible="{Binding Preferences.Account.HasBalance}" />
+                </Grid>
+                <TextBlock Text="{Binding Preferences.Account.BonusText}" Classes="Tertiary" TextWrapping="Wrap"
+                           IsVisible="{Binding Preferences.Account.HasBonus}" />
+                <Border Height="1" Background="{DynamicResource Brush.Border.Subtle}" />
+                <Grid ColumnDefinitions="*,Auto">
+                  <Button Classes="Ghost" HorizontalAlignment="Left" Content="更多"
+                          Command="{Binding Preferences.Account.OpenUsageCommand}" />
+                  <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                    <Button Name="AccountUsage" Classes="Ghost" Content="查询用量"
+                            Command="{Binding Preferences.Account.OpenUsageCommand}" />
+                    <Button Name="AccountTopUp" Classes="Primary" Content="充值"
+                            Command="{Binding Preferences.Account.OpenTopUpCommand}" />
+                  </StackPanel>
+                </Grid>
+              </StackPanel>
+            </Border>
+
             <Border Background="{DynamicResource Brush.Bg.Card}" CornerRadius="{DynamicResource CornerRadius.Card}" Padding="14">
               <StackPanel Spacing="10">
-                <TextBlock Text="当前功能不可用（账号插件未加载）" Classes="Tertiary" TextWrapping="Wrap"
-                           IsVisible="{Binding !Preferences.Account.IsAvailable}" />
-                <CheckBox Content="启用 DeepSeek 账号登录（默认关闭）"
-                          IsChecked="{Binding Preferences.Account.IsEnabled, Mode=TwoWay}"
-                          IsEnabled="{Binding Preferences.Account.IsAvailable}" />
-                <TextBlock Text="{Binding Preferences.Account.Disclaimer}" Classes="Tertiary" TextWrapping="Wrap" />
-
                 <StackPanel Spacing="8" IsVisible="{Binding Preferences.Account.IsSignedOut}">
                   <TextBlock Text="未登录：点击登录后会在系统浏览器打开 DeepSeek 授权页。" Classes="Secondary" TextWrapping="Wrap" />
-                  <Button Classes="Primary" HorizontalAlignment="Left" Content="登录"
+                  <Button Name="AccountSignIn" Classes="Primary" HorizontalAlignment="Left" Content="登录到 DeepSeek"
                           IsEnabled="{Binding Preferences.Account.CanSignIn}"
                           Command="{Binding Preferences.Account.SignInCommand}" />
                 </StackPanel>
 
                 <StackPanel Spacing="8" IsVisible="{Binding Preferences.Account.IsWaiting}">
                   <TextBlock Text="等待浏览器完成…请在打开的页面完成登录。" Classes="Secondary" TextWrapping="Wrap" />
-                  <Button Classes="Ghost" HorizontalAlignment="Left" Content="取消登录"
+                  <Button Name="AccountCancel" Classes="Ghost" HorizontalAlignment="Left" Content="取消登录"
                           IsEnabled="{Binding Preferences.Account.CanCancel}"
                           Command="{Binding Preferences.Account.CancelCommand}" />
                 </StackPanel>
 
                 <StackPanel Spacing="8" IsVisible="{Binding Preferences.Account.IsSignedIn}">
-                  <StackPanel Orientation="Horizontal" Spacing="10">
-                    <Border Width="40" Height="40" CornerRadius="20" Background="{DynamicResource Brush.Bg.Chat}">
-                      <TextBlock Text="{Binding Preferences.Account.Initial}" Classes="Secondary"
-                                 HorizontalAlignment="Center" VerticalAlignment="Center" />
-                    </Border>
-                    <StackPanel Spacing="2" VerticalAlignment="Center">
-                      <TextBlock Text="{Binding Preferences.Account.DisplayName}" Classes="Secondary" />
-                      <TextBlock Text="{Binding Preferences.Account.MaskedContact}" Classes="Tertiary" />
-                    </StackPanel>
-                  </StackPanel>
-                  <TextBlock Text="{Binding Preferences.Account.BalanceText}" Classes="Mono" TextWrapping="Wrap" />
-                  <Button Classes="Ghost" HorizontalAlignment="Left" Content="退出登录"
+                  <Button Name="AccountSignOut" Classes="Ghost" HorizontalAlignment="Left" Content="退出登录"
                           IsEnabled="{Binding !Preferences.Account.IsBusy}"
                           Command="{Binding Preferences.Account.SignOutCommand}" />
                 </StackPanel>
 
+                <TextBlock Text="{Binding Preferences.Account.Disclaimer}" Classes="Tertiary" TextWrapping="Wrap" />
                 <TextBlock Text="{Binding Preferences.Account.Status}" Classes="Tertiary" TextWrapping="Wrap" />
               </StackPanel>
             </Border>
@@ -222,10 +254,15 @@
             <Border Background="{DynamicResource Brush.Bg.Card}" CornerRadius="{DynamicResource CornerRadius.Card}" Padding="14">
               <StackPanel Spacing="8">
                 <CheckBox Content="自动批准普通工具（autoApprove）" IsChecked="{Binding Preferences.AutoApprove, Mode=TwoWay}" />
-                <TextBlock Text="黑名单（每行一条）" Classes="Secondary" />
+                <TextBlock Text="黑名单：规则 ID 到匹配条件的 YAML 映射" Classes="Secondary" />
                 <TextBox AcceptsReturn="True" Height="160" TextWrapping="Wrap"
-                         PlaceholderText="每行一条，例如 bash: rm -rf /*"
+                         PlaceholderText="例如：deny-delete: { dialect: posix, args: { command: 'rm -rf /*' } }"
                          Text="{Binding Preferences.BlacklistText, Mode=TwoWay}" />
+                <TextBlock Text="白名单：YAML 映射；同一规则内条件同时满足，规则间任一命中，拒绝规则优先" Classes="Secondary" TextWrapping="Wrap" />
+                <TextBox AcceptsReturn="True" Height="120" TextWrapping="Wrap"
+                         PlaceholderText="例如：allow-read: { tool: [read, read_image] }"
+                         Text="{Binding Preferences.WhitelistText, Mode=TwoWay}" />
+                <TextBlock Text="修改活动 settings.yaml 时会显示真实脱敏 diff 并进入审批；白名单和 autoApprove 可自动批准，拒绝规则始终优先。" Classes="Tertiary" TextWrapping="Wrap" />
                 <Button Classes="Primary" HorizontalAlignment="Left" Content="保存"
                         Command="{Binding Preferences.SaveSafetyCommand}" />
               </StackPanel>
@@ -304,7 +341,7 @@
                 <ItemsControl ItemsSource="{Binding Preferences.Plugins}">
                   <ItemsControl.ItemTemplate>
                     <DataTemplate x:DataType="vm:PluginRowViewModel">
-                      <Grid ColumnDefinitions="*,Auto,Auto" Margin="0,4">
+                      <Grid ColumnDefinitions="*,Auto,Auto,Auto" Margin="0,4">
                         <StackPanel Spacing="2">
                           <TextBlock Text="{Binding Package}" Classes="Mono" />
                           <TextBlock Text="{Binding Description}" Classes="Tertiary" TextWrapping="Wrap" />
@@ -318,6 +355,9 @@
                                 Content="{Binding ActionLabel}"
                                 Command="{Binding $parent[UserControl].((vm:MainViewModel)DataContext).Preferences.PluginActionCommand}"
                                 CommandParameter="{Binding WireAction}" />
+                        <Button Grid.Column="3" Classes="Ghost" VerticalAlignment="Center" Content="重载"
+                                Command="{Binding $parent[UserControl].((vm:MainViewModel)DataContext).Preferences.PluginActionCommand}"
+                                CommandParameter="{Binding ReloadAction}" />
                       </Grid>
                     </DataTemplate>
                   </ItemsControl.ItemTemplate>
@@ -350,6 +390,25 @@
                 </ItemsControl>
               </StackPanel>
             </Border>
+
+            <ItemsControl Name="PluginSettingsPanelsHost" ItemsSource="{Binding Workbench.SettingsPanels}"
+                          IsVisible="{Binding Workbench.HasSettingsPanels}">
+              <ItemsControl.ItemsPanel>
+                <ItemsPanelTemplate>
+                  <StackPanel Spacing="12" />
+                </ItemsPanelTemplate>
+              </ItemsControl.ItemsPanel>
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="gui:GuiSlotItem">
+                  <Border Background="{DynamicResource Brush.Bg.Card}" CornerRadius="{DynamicResource CornerRadius.Card}" Padding="14">
+                    <StackPanel Spacing="8">
+                      <TextBlock Text="{Binding Title}" Classes="Secondary" IsVisible="{Binding HasTitle}" />
+                      <ContentControl Content="{Binding Content}" />
+                    </StackPanel>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
           </StackPanel>
 
           <StackPanel Spacing="12" IsVisible="{Binding Preferences.IsShortcutsSection}">

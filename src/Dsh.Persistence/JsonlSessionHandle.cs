@@ -11,206 +11,197 @@ internal sealed class StorageHandleState
     public List<SessionEvent>? RecoveredTail { get; set; }
     public required long InheritedEventCount { get; init; }
     public List<SessionEvent>? Primed { get; set; }
+
+    /** Bytes written by this handle; null until the log is materialized. */
+    public long? WrittenLength { get; set; }
 }
 
+/**
+ * JSONL 后端的句柄: 缓冲与发号由 `BufferedSessionHandle` 统一实现, 这里只有文件特有的部分 ——
+ * 修尾、与文件长度对账、丢半帧、窗口化开写时预先读进内存的那一段、以及写票的领/还。
+ */
 internal sealed class JsonlSessionHandle(
     JsonlSessionPersistence storage,
     SessionId id,
     SessionHeader header,
     SessionAccess access,
-    StorageHandleState state) : ISessionHandle
+    StorageHandleState state) : BufferedSessionHandle(id, header, access, state.Cursor, state.Materialized, state.InheritedEventCount)
 {
-    private readonly object _gate = new();
-    private readonly List<SessionEvent> _buffered = [];
-    private Timer? _drainTimer;
-    private bool _closed;
+    /** 上一次落盘之后观测到的日志长度: 与文件对账用。 */
     private long _observedLength;
-    private SessionHeader _header = header;
 
-    public SessionId Id { get; } = id;
-    public SessionHeader Header => _header;
-    public SessionAccess Access { get; } = access;
-    public long InheritedEventCount => state.InheritedEventCount;
+    protected override int MaxBufferedEvents => storage.WriteBatch.MaxEvents;
 
-    internal void UpdateHeader(SessionHeader header)
+    protected override TimeSpan DrainInterval => storage.WriteBatch.Interval;
+
+    protected override long? PrimedCount => state.Primed?.Count;
+
+    protected override long StoredCount() => storage.StoredEventCount(Id);
+
+    protected override void OnBufferedChanged()
     {
-        lock (_gate)
-        {
-            AssertOpen("rename");
-            _header = header;
-        }
+        state.Cursor = Cursor;
+        state.Primed = null;
+        _observedLength = Cursor;
     }
 
-    public IReadOnlyList<SessionEvent> Read(long offset = 0, long? length = null)
+    protected override bool TryReadPrimed(long offset, long? length, out IReadOnlyList<SessionEvent> events)
     {
-        lock (_gate)
+        if (state.Primed is { } primed)
         {
-            AssertOpen("read");
-            if (offset < 0) throw new ArgumentOutOfRangeException(nameof(offset), "read offset must be a non-negative integer");
-            var limit = length ?? long.MaxValue;
-            if (limit < 0) throw new ArgumentOutOfRangeException(nameof(length), "read length must be a non-negative integer");
-            if (state.Primed is { } primed)
+            _observedLength = Math.Max(_observedLength, primed.Count);
+            events = Slice(primed, offset, length ?? long.MaxValue);
+            return true;
+        }
+        events = [];
+        return false;
+    }
+
+    protected override IReadOnlyList<SessionEvent> ReadStored(long offset, long? length)
+    {
+        if (Access == SessionAccess.Write && !state.Materialized)
+            return [];
+        var path = storage.ResolveLog(Id);
+        if (path is null)
+        {
+            if (storage.HasPendingSession(Id)) return [];
+            throw new SessionPersistenceNotFoundException(Id);
+        }
+
+        // 要一个窗口就走缺页重读: 解压命中帧即可, 不必把整份日志展开成事件数组。
+        if (length is { } window && window < int.MaxValue && offset > 0
+            && storage.TryReadWindow(path, Id, offset, (int)window) is { } windowed)
+        {
+            // 窗口已按 [offset, offset + window) 过滤过, 这里不能再按绝对 offset 切一遍。
+            // 也不更新 _observedLength: 窗口不代表日志总量, 那会让后续全量读误判"日志缩水"。
+            return windowed.Events;
+        }
+
+        var events = storage.ReadStoredLog(path, Id).Events;
+        if (events.Count < _observedLength)
+            throw new SessionPersistenceCorruptionException(
+                $"session \"{Id}\": stored log shrank below a previously observed prefix ({events.Count} < {_observedLength})");
+        _observedLength = events.Count;
+        return Slice(events, offset, length ?? long.MaxValue);
+    }
+
+    protected override void PrepareCommit()
+    {
+        state.Cursor = Cursor;
+        state.Materialized = Materialized;
+        // 尾巴上有无法归属的字节: 现在就修掉。宿主可能连续开着几天, "等下次打开再修"等于这几天一条都不写。
+        if (state.Materialized && !storage.IsLogTailClean(Id))
+        {
+            long repaired;
+            try
             {
-                _observedLength = Math.Max(_observedLength, primed.Count);
-                return Slice(primed, offset, limit);
+                repaired = storage.RepairDamagedTail(Id);
             }
-            DrainLocked();
-            if (Access == SessionAccess.Write && !state.Materialized) return [];
-            var path = storage.ResolveLog(Id);
-            if (path is null)
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or FormatException)
             {
-                if (storage.HasPendingSession(Id)) return [];
-                throw new SessionPersistenceNotFoundException(Id);
+                // 修不动不代表事件可以丢: 按"这次先别写"处理, 缓冲留着, 下一次落盘再试。
+                throw new SessionWriteBusyException(Environment.ProcessId,
+                    $"the log tail could not be repaired right now ({error.GetType().Name}); retrying on the next write");
             }
-            var events = storage.ReadStoredLog(path, Id).Events;
-            if (events.Count < _observedLength)
-                throw new SessionPersistenceCorruptionException(
-                    $"session \"{Id}\": stored log shrank below a previously observed prefix ({events.Count} < {_observedLength})");
-            _observedLength = events.Count;
-            return Slice(events, offset, limit);
+            if (repaired != Cursor && !TryRebaseLocked(repaired))
+                TryAlignToDiskLocked();
+            state.WrittenLength = null;
         }
-    }
-
-    public void Append(IReadOnlyList<SessionEvent> events)
-    {
-        lock (_gate)
+        // 日志在上一批之后变过: 在拿尾锁**之前**先把内存对齐好 —— 持锁时读整份日志会撞上自己占住的那段字节。
+        if (state.Materialized && state.WrittenLength is { } knownLength
+            && storage.LogLength(Id) is { } currentLength && currentLength != knownLength)
         {
-            AssertOpen("append");
-            if (Access != SessionAccess.Write) throw new SessionReadOnlyException(Id, "append");
-            if (events.Count == 0) return;
-            for (var index = 0; index < events.Count; index += 1)
+            var stored = storage.StoredEventCount(Id);
+            // 盘上已经越过了"我上次落盘的位置": 说明有人占用了我们发出去的号, 只能重编号。
+            if (stored > DurableCount)
             {
-                if (events[index].Seq != state.Cursor + index)
-                    throw new SessionPersistenceCorruptionException(
-                        $"append seq mismatch for \"{Id}\": expected {state.Cursor + index} at index {index}, got {events[index].Seq}");
+                if (storage.IsLogTailClean(Id))
+                    TryRebaseLocked(stored);
             }
-            var wasEmpty = _buffered.Count == 0;
-            _buffered.AddRange(events);
-            state.Cursor += events.Count;
-            state.Primed = null;
-            _observedLength = state.Cursor;
-            if (_buffered.Count >= storage.WriteBatch.MaxEvents || events.Any(sessionEvent => sessionEvent.Data is not AssistantChunkPayload))
-                DrainLocked();
-            else if (wasEmpty)
-                ScheduleDrain();
+            else if (stored < Cursor)
+            {
+                // 我们自己的某一批没落成: 整段补写。尾巴脏时不动文件, 交给追加路径报损伤。
+                TryAlignToDiskLocked();
+            }
         }
-    }
-
-    /** 先把缓冲写盘再在句柄锁内执行 action, 供需要独占日志文件的操作(重写头部)使用。 */
-    internal void WhileDrained(Action action)
-    {
-        lock (_gate)
-        {
-            if (!_closed)
-                DrainLocked();
-            action();
-        }
-    }
-
-    /** 缓冲的事件写成一个批次; 写盘失败时保留缓冲, 下次落盘重试整批。 */
-    private void DrainLocked()
-    {
-        if (_buffered.Count == 0)
-            return;
         if (state.TornTruncateTo is { } truncateTo)
         {
             storage.TruncateTornTail(Header, truncateTo);
             state.TornTruncateTo = null;
+            state.WrittenLength = truncateTo;
+            _observedLength = Cursor;
         }
         if (state.RecoveredTail is { } recovered)
         {
             if (recovered.Count > 0)
-                storage.PersistBatch(Header, recovered, state.Materialized, state.InheritedEventCount);
-            state.Materialized = true;
+                storage.PersistBatch(Header, recovered, state);
             state.RecoveredTail = null;
+            state.Materialized = true;
         }
-        storage.PersistBatch(Header, _buffered, state.Materialized, state.InheritedEventCount);
+    }
+
+    protected override void CommitEvents(IReadOnlyList<SessionEvent> events)
+    {
+        storage.PersistBatch(Header, events, state);
         state.Materialized = true;
-        _buffered.Clear();
     }
 
-    private void ScheduleDrain()
+    protected override void CommitHeaderOnly()
     {
-        _drainTimer ??= new Timer(_ => DrainFromTimer());
-        _drainTimer.Change(storage.WriteBatch.Interval, Timeout.InfiniteTimeSpan);
+        storage.PersistHeader(Header, state);
+        state.Materialized = true;
     }
 
-    /** 最早一条缓冲的 chunk 等满 Interval 后落盘。 */
-    private void DrainFromTimer()
+    protected override void AfterCommit()
     {
-        lock (_gate)
+        state.Cursor = Cursor;
+        // 票随落盘前进: 没有未落盘事件时它会把自己删掉, 空闲进程不占发号权。
+        storage.MarkDurable(Header, DurableCount);
+    }
+
+    protected override long NextSeqLocked() => storage.NextSeq(Header, 1, Cursor);
+
+    protected override void SaveTail(IReadOnlyList<SessionEvent> events, Exception error)
+        => storage.SaveUnsavedTail(Header, events, error);
+
+    /** 重新对齐/重编号之后: 已知长度作废, 追加路径要重新量一次文件。 */
+    protected override void OnAlignedToStorage() => state.WrittenLength = null;
+
+    protected override void OnRebased() => state.WrittenLength = null;
+
+    /** 读回别的写者写进去的那一段: 不走"日志缩水"判定(那会让重编号在读到更短的区间时误报)。 */
+    public override IReadOnlyList<SessionEvent> ReadRange(long from, long to)
+        => storage.ReadStoredRange(Id, from, to);
+
+    protected override void ReleaseResources()
+    {
+        if (Access == SessionAccess.Write)
+            storage.ReleaseTicket(Header);
+        storage.ReleaseHandle(this, state.Materialized);
+    }
+
+    /** 名字/标题变化要重写头帧: 期间不能有正在缓冲的批次。 */
+    internal void WhileDrained(Func<long?, long> action)
+    {
+        DrainFromStorageChange();
+        var rewrittenLength = action(state.WrittenLength);
+        if (state.TornTruncateTo is { } truncateTo && state.WrittenLength is { } previousLength)
+            state.TornTruncateTo = truncateTo + rewrittenLength - previousLength;
+        state.WrittenLength = rewrittenLength;
+    }
+
+    /** 子系统(改名/重写头帧)要求先把缓冲落盘: 与 Flush 同一条路径。 */
+    private void DrainFromStorageChange()
+    {
+        try
         {
-            if (_closed)
-                return;
-            try
-            {
-                DrainLocked();
-            }
-            catch (Exception)
-            {
-                // 定时器线程上抛出会终止进程; 缓冲仍在, 下一次同步落盘会重试并抛给调用方。
-            }
+            Flush();
+        }
+        catch (SessionHandleClosedException)
+        {
         }
     }
 
-    public void Truncate(long eventCount)
-    {
-        lock (_gate)
-        {
-            AssertOpen("truncate");
-            if (Access != SessionAccess.Write) throw new SessionReadOnlyException(Id, "truncate");
-            if (eventCount < 0) throw new ArgumentOutOfRangeException(nameof(eventCount), "truncate target must be non-negative");
-            DrainLocked();
-            if (state.Materialized && eventCount >= state.Cursor)
-                return;
-            if (state.Materialized)
-                storage.TruncateLog(Header, eventCount);
-            state.Cursor = eventCount;
-            state.Materialized = state.Materialized || eventCount == 0;
-            state.Primed = null;
-            state.TornTruncateTo = null;
-            state.RecoveredTail = null;
-            _observedLength = eventCount;
-        }
-    }
-
-    public void Flush()
-    {
-        lock (_gate)
-        {
-            AssertOpen("flush");
-            if (Access != SessionAccess.Write) throw new SessionReadOnlyException(Id, "flush");
-            DrainLocked();
-            if (state.Materialized) return;
-            storage.PersistHeader(Header, state.InheritedEventCount);
-            state.Materialized = true;
-        }
-    }
-
-    public void Close()
-    {
-        lock (_gate)
-        {
-            if (_closed) return;
-            _closed = true;
-            _drainTimer?.Dispose();
-            try
-            {
-                DrainLocked();
-            }
-            finally
-            {
-                storage.ReleaseHandle(this, state.Materialized);
-            }
-        }
-    }
-
-    public void Dispose() => Close();
-
-    private void AssertOpen(string operation)
-    {
-        if (_closed) throw new SessionHandleClosedException(Id, operation);
-    }
 
     private static IReadOnlyList<SessionEvent> Slice(List<SessionEvent> events, long offset, long limit)
     {
@@ -219,3 +210,4 @@ internal sealed class JsonlSessionHandle(
         return events.GetRange((int)offset, count);
     }
 }
+

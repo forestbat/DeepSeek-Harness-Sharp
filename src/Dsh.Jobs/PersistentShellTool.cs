@@ -4,6 +4,8 @@ using System.Text.RegularExpressions;
 using Dsh.Runtime;
 using Dsh.Core;
 using Dsh.Llm;
+using Dsh.Subprocess;
+using Dsh.Agent;
 
 namespace Dsh.Jobs;
 
@@ -21,7 +23,14 @@ internal sealed record PersistentShellDialect(
     string CommandDescription,
     string SearchHint,
     Func<CancellationToken, IReadOnlyList<string>> StartArgv,
-    Func<string, PersistentShellMarkers, string> WrapCommand);
+    Func<string, PersistentShellMarkers, string> WrapCommand)
+{
+    /** The shell exists only on Windows; elsewhere the tool is not registered at all. */
+    public bool WindowsOnly { get; init; }
+
+    /** Extra platform capability check (e.g. an executable that may be missing); false hides it from the model's tool list. */
+    public Func<bool>? IsAvailable { get; init; }
+}
 
 internal readonly record struct PersistentShellSettings(long TimeoutMs, int MaxOutputChars, string Description);
 
@@ -102,7 +111,7 @@ internal static class PersistentShellTool
         PersistentShellDialect Dialect,
         PersistentShellSettings Settings,
         ShellRegistry Shells,
-        Func<IAgent, PersistentShell> GetShell)
+        Func<IAgent, Task<PersistentShell>> GetShell)
     {
         public string ResetMessage => $"The persistent {Dialect.ShellLabel} shell was reset; the next {Dialect.ShellLabel} call starts from the workspace with a fresh current directory and environment.";
 
@@ -111,6 +120,8 @@ internal static class PersistentShellTool
 
     public static IDisposable Register(Context ctx, PersistentShellDialect dialect, PersistentShellSettings settings)
     {
+        if (dialect.WindowsOnly && !OperatingSystem.IsWindows())
+            return new CompositeDisposable();
         if (settings.TimeoutMs <= 0)
             throw new ArgumentException($"{dialect.PackageLabel}: timeoutMs must be a positive safe integer");
         if (settings.MaxOutputChars <= 0)
@@ -123,7 +134,7 @@ internal static class PersistentShellTool
         var shells = new ShellRegistry();
         var effect = ctx.Effect(() => (Action)(() => shells.Dispose()), $"{dialect.PackageLabel} shell cleanup");
 
-        PersistentShell GetOrCreateShell(IAgent owner)
+        async Task<PersistentShell> GetOrCreateShell(IAgent owner)
         {
             var existing = shells.Get(owner);
             if (existing is not null && !existing.Handle.Done.IsCompleted)
@@ -132,7 +143,7 @@ internal static class PersistentShellTool
                 shells.Reset(owner);
             var argv = dialect.StartArgv(CancellationToken.None);
             var cwd = owner.Session.WorkingDirectory ?? Environment.CurrentDirectory;
-            var handle = subprocess.Spawn(new SubprocessSpawnSpec
+            var handle = await subprocess.SpawnAsync(new SubprocessSpawnSpec
             {
                 Argv = argv,
                 Cwd = cwd,
@@ -166,6 +177,7 @@ internal static class PersistentShellTool
                 new JsonObject { ["type"] = "string" },
                 (_, value) => [new TextBlock(value.GetString() ?? "")]),
             Execute = (args, exec) => Execute(context, args, exec),
+            IsAvailable = dialect.IsAvailable,
             // Existing shells retain their own cwd; only a newly started process has a session-derived write target.
             WriteTargets = (_, exec) => exec.Agent is { } owner && shells.Get(owner) is not { Handle.Done.IsCompleted: false }
                 ? [owner.Session.WorkingDirectory ?? Environment.CurrentDirectory]
@@ -198,7 +210,7 @@ internal static class PersistentShellTool
 
     private static async Task<string> ExecuteCommand(CommandContext context, IAgent owner, string command, CancellationToken upstream)
     {
-        var shell = context.GetShell(owner);
+        var shell = await context.GetShell(owner);
         var marker = MakeMarkers(context.Dialect.ShellLabel);
         var wrapped = context.Dialect.WrapCommand(command, marker);
         var budget = TimeSpan.FromMilliseconds(context.Settings.TimeoutMs);

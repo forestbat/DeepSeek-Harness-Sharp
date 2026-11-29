@@ -1,4 +1,4 @@
-﻿using System.Reflection;
+using System.Reflection;
 using System.Runtime.Loader;
 using System.Text;
 using Microsoft.CodeAnalysis;
@@ -16,8 +16,9 @@ public static class PtcProgramCompiler
     private static readonly Lazy<IReadOnlyList<MetadataReference>> References = new(() =>
     {
         var trusted = (AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") as string)?.Split(Path.PathSeparator) ?? [];
+        // TPA 只是 deps.json 声明的清单, 文件未必都在(裁剪/发布后某些依赖可能缺席); 缺文件不该让编译整体失败。
         return trusted
-            .Where(path => path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+            .Where(path => path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) && File.Exists(path))
             .Select(path => (MetadataReference)MetadataReference.CreateFromFile(path))
             .ToList();
     });
@@ -71,16 +72,15 @@ public static class PtcProgramCompiler
             builder.Append("        var envelope = JsonNode.Parse(await __PtcBridge.Call(name, args))!;\n");
             builder.Append("        if (!envelope[\"ok\"]!.GetValue<bool>())\n");
             builder.Append("            throw new ToolCallError(name, envelope[\"message\"]?.GetValue<string>() ?? \"tool call failed\");\n");
-            builder.Append("        return envelope[\"value\"];\n    }\n");
+            builder.Append("        var value = envelope[\"value\"];\n");
+            builder.Append("        envelope.AsObject().Remove(\"value\");\n");
+            builder.Append("        return value;\n    }\n");
         }
 
         private static void AppendBinding(StringBuilder builder, string name)
         {
-            builder.Append("    public static async Task<JsonNode?> ").Append(name).Append("(JsonObject args)\n    {\n");
-            builder.Append("        var envelope = JsonNode.Parse(await __PtcBridge.Call(\"").Append(name).Append("\", args))!;\n");
-            builder.Append("        if (!envelope[\"ok\"]!.GetValue<bool>())\n");
-            builder.Append("            throw new ToolCallError(\"").Append(name).Append("\", envelope[\"message\"]?.GetValue<string>() ?? \"tool call failed\");\n");
-            builder.Append("        return envelope[\"value\"];\n    }\n");
+            builder.Append("    public static Task<JsonNode?> ").Append(name).Append("(JsonObject args)\n");
+            builder.Append("        => call(\"").Append(name).Append("\", args);\n");
         }
 
         private const string Header = """

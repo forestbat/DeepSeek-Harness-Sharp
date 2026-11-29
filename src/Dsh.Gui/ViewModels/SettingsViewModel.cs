@@ -4,13 +4,14 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Dsh.Boot;
 using Dsh.Core;
-using Dsh.Fleet;
+using Dsh.Workspace;
 using Dsh.Gui.Services;
 using Dsh.Interaction;
 using Dsh.Llm;
 using Dsh.Plugins;
 using Dsh.Runtime;
 using Dsh.RemoteHost;
+using Dsh.Account;
 
 namespace Dsh.Gui.ViewModels;
 
@@ -26,6 +27,7 @@ public enum SettingsSection
     Plugins,
     Shortcuts,
     Network,
+    Ide,
     About,
 }
 
@@ -40,8 +42,8 @@ public sealed partial class SettingsViewModel : ObservableObject
     private readonly Func<string, Task<string>> _run;
     private readonly GuiSettings _gui;
     private readonly SettingsFacade _facade;
-    private readonly Func<Task<RemotePluginsClient>> _plugins;
-    private readonly FleetProxyProbe _proxyProbe;
+    private readonly Func<Task<IWorkspacePlugins>> _plugins;
+    private readonly IWorkspaceProxyProbe _proxyProbe;
     private string _draftProxyUrl = "";
     private string _draftProxyProbeUrl = "";
     private bool _loadingNetwork;
@@ -54,7 +56,7 @@ public sealed partial class SettingsViewModel : ObservableObject
         Func<string, Task<string>> run,
         GuiSettings gui,
         SettingsFacade facade,
-        Func<Task<RemotePluginsClient>> plugins)
+        Func<Task<IWorkspacePlugins>> plugins)
     {
         _ctx = ctx;
         _home = home;
@@ -66,6 +68,7 @@ public sealed partial class SettingsViewModel : ObservableObject
         LocalProxyProbe.PropertyChanged += OnLocalLayerProbeStateChanged;
         BorrowedOutboundProbe.PropertyChanged += OnLocalLayerProbeStateChanged;
         Account = new AccountPanelViewModel(_ctx.Get<IAccountService>(IAccountService.ServiceName, false));
+        Ide = new EditorSettingsViewModel(facade);
         foreach (var section in Sections)
             section.SelectCommand = new RelayCommand<SettingsNavItemViewModel>(SelectSection);
         Sections[0].IsSelected = true;
@@ -97,6 +100,7 @@ public sealed partial class SettingsViewModel : ObservableObject
         new(SettingsSection.Plugins, "插件与 MCP"),
         new(SettingsSection.Shortcuts, "快捷键"),
         new(SettingsSection.Network, "网络"),
+        new(SettingsSection.Ide, "IDE 与编辑器"),
         new(SettingsSection.About, "关于"),
     ];
 
@@ -144,6 +148,10 @@ public sealed partial class SettingsViewModel : ObservableObject
     public SettingsSection Section { get; private set; }
 
     public AccountPanelViewModel Account { get; }
+    public EditorSettingsViewModel Ide { get; }
+
+    [ObservableProperty]
+    private bool _isIdeSection;
 
     [ObservableProperty]
     private bool _isAppearanceSection = true;
@@ -225,6 +233,9 @@ public sealed partial class SettingsViewModel : ObservableObject
     private string _blacklistText = "";
 
     [ObservableProperty]
+    private string _whitelistText = "";
+
+    [ObservableProperty]
     private bool _gpuEnabled = true;
 
     [ObservableProperty]
@@ -296,8 +307,12 @@ public sealed partial class SettingsViewModel : ObservableObject
     [ObservableProperty]
     private bool _isWorking;
 
-    /** 模型切换后只需刷新推理强度候选; 完整 Reload 会读盘并重查 GPU/版本, 在点击链路里太重。 */
-    public void RefreshReasoningEfforts() => LoadReasoningEfforts();
+    /**
+     * 重算推理强度候选。provider/model 是当前会话用的模型: 传空才退回全局默认模型。
+     * 档位属于模型, 拿默认模型的档位去显示会在换模型后给出错的表, 选中就被 /reasoning 拒掉。
+     */
+    public void RefreshReasoningEfforts(string? provider = null, string? model = null)
+        => _ = LoadReasoningEffortsAsync(provider, model);
 
     public void Reload()
     {
@@ -576,8 +591,7 @@ public sealed partial class SettingsViewModel : ObservableObject
         IsWorking = true;
         try
         {
-            var runtime = _ctx.Get<LlmRuntime>(LlmRuntime.ServiceName, false);
-            var models = runtime?.ListModels(provider) ?? [];
+            var models = Runtime()?.ListModels(provider) ?? [];
             Status = models.Count > 0
                 ? $"Provider {provider} 可用: {models.Count} 个模型（{string.Join(", ", models.Take(3))}…）"
                 : $"Provider {provider} 未返回模型，检查 baseUrl/apiKey 与适配器是否加载";
@@ -595,11 +609,17 @@ public sealed partial class SettingsViewModel : ObservableObject
     [RelayCommand]
     private void SaveSafety()
     {
-        var rules = BlacklistText
-            .Replace("\r\n", "\n")
-            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        _facade.UpdateSafety(AutoApprove, rules);
-        Status = $"安全策略已保存（{rules.Length} 条黑名单）";
+        try
+        {
+            var rules = RuleMapYaml.Parse(BlacklistText);
+            var allowed = RuleMapYaml.Parse(WhitelistText);
+            _facade.UpdateSafety(AutoApprove, rules, allowed);
+            Status = $"安全策略已保存（{rules.Count} 条黑名单，{allowed.Count} 条白名单）";
+        }
+        catch (Exception error)
+        {
+            Status = $"安全策略未保存：{error.Message}";
+        }
     }
 
     [RelayCommand]
@@ -642,7 +662,7 @@ public sealed partial class SettingsViewModel : ObservableObject
     private async Task RefreshPluginsAsync()
     {
         LoadHarnessSettings(loadMetadata: false);
-        await LoadReasoningEffortsAsync();
+        await LoadReasoningEffortsAsync(null, null);
         await LoadPluginRowsAsync();
     }
 
@@ -678,7 +698,7 @@ public sealed partial class SettingsViewModel : ObservableObject
             PluginInput = path;
     }
 
-    /** Market permission toggles: the same settings mutation as /plugins ban_write|enable_write. */
+    /** Market permission toggles persist the same broker settings as the /plugins permission commands. */
     private void SetPluginPermission(string package, PluginPermission permission, bool allowed)
         => _ = SetPluginPermissionAsync(package, permission, allowed);
 
@@ -703,9 +723,7 @@ public sealed partial class SettingsViewModel : ObservableObject
         IsWorking = true;
         try
         {
-            Status = parts[0] is "enable" or "disable" or "remove"
-                ? await RunAsync($"/plugins {parts[0]} {parts[1]}")
-                : "未知操作";
+            Status = await ExecutePluginActionAsync(parts[0], parts[1]);
             await RefreshPluginsAsync();
         }
         catch (Exception error)
@@ -717,6 +735,26 @@ public sealed partial class SettingsViewModel : ObservableObject
             IsWorking = false;
         }
     }
+
+    private async Task<string> ExecutePluginActionAsync(string verb, string package)
+    {
+        if (verb is "enable" or "disable" or "remove")
+            return await RunAsync($"/plugins {verb} {package}");
+        if (verb != "reload")
+            return "未知操作";
+        var candidate = PluginInput.Trim();
+        var hasPath = candidate.Length > 0 && (IsPluginArtifactPath(candidate) || File.Exists(candidate));
+        var command = hasPath ? $"/plugins reload {package} {candidate}" : $"/plugins reload {package}";
+        var output = await RunAsync(command);
+        if (hasPath)
+            PluginInput = "";
+        return output;
+    }
+
+    private static bool IsPluginArtifactPath(string value)
+        => value.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
+            || value.EndsWith(".so", StringComparison.OrdinalIgnoreCase)
+            || value.EndsWith(".dylib", StringComparison.OrdinalIgnoreCase);
 
     [RelayCommand]
     private async Task OpenSessionsFolderAsync() => Status = await DesktopIntegration.OpenPathAsync(SessionsPath);
@@ -1004,6 +1042,7 @@ public sealed partial class SettingsViewModel : ObservableObject
         IsShortcutsSection = Section == SettingsSection.Shortcuts;
         IsNetworkSection = Section == SettingsSection.Network;
         IsAboutSection = Section == SettingsSection.About;
+        IsIdeSection = Section == SettingsSection.Ide;
         if (Section == SettingsSection.Model)
             LoadHarnessSettings();
         if (Section == SettingsSection.Editor)
@@ -1025,25 +1064,18 @@ public sealed partial class SettingsViewModel : ObservableObject
     private void LoadHarnessSettings(bool loadMetadata = true)
     {
         var settings = HarnessSettings.Load(_home);
-        Models.Clear();
-        foreach (var (providerName, providerEntry) in settings.Providers.OrderBy(entry => entry.Key, StringComparer.Ordinal))
-        {
-            foreach (var modelId in ProviderCatalog.EffectiveModels(providerName, providerEntry.Options?.BaseUrl, providerEntry.Models.Keys)
-                .OrderBy(id => id, StringComparer.Ordinal))
-            {
-                Models.Add($"{providerName}/{modelId}");
-            }
-        }
+        ReloadModels();
         Providers.Clear();
         foreach (var (providerName, providerEntry) in settings.Providers.OrderBy(entry => entry.Key, StringComparer.Ordinal))
         {
-            var effective = ProviderCatalog.EffectiveModels(providerName, providerEntry.Options?.BaseUrl, providerEntry.Models.Keys);
+            var effective = ProviderCatalog.EffectiveModels(Runtime(), providerName, providerEntry);
             Providers.Add(new ProviderRowViewModel(providerName, ProviderTypes.Canonical(providerEntry.Type), providerEntry.Options?.BaseUrl ?? "", effective.Count));
         }
         ProviderChoices = ProviderChoiceViewModel.Build(ProviderCatalog.LoadCached(_home));
         SelectedProvider = Providers.FirstOrDefault();
         AutoApprove = settings.Safety?.AutoApprove ?? false;
-        BlacklistText = string.Join(Environment.NewLine, settings.Safety?.Blacklist ?? []);
+        BlacklistText = RuleMapYaml.Format(settings.Safety?.Blacklist ?? []);
+        WhitelistText = RuleMapYaml.Format(settings.Safety?.Whitelist ?? []);
         CompactionAuto = settings.Compaction?.Auto ?? true;
         McpServers.Clear();
         foreach (var (name, server) in settings.McpServers.OrderBy(entry => entry.Key, StringComparer.Ordinal))
@@ -1056,21 +1088,42 @@ public sealed partial class SettingsViewModel : ObservableObject
             CompactionThreshold = ratio * 100;
         if (loadMetadata)
         {
-            LoadReasoningEfforts();
+            RefreshReasoningEfforts();
             LoadPluginRows();
         }
     }
 
-    private void LoadReasoningEfforts() => _ = LoadReasoningEffortsAsync();
+    private LlmRuntime? Runtime() => _ctx.Get<LlmRuntime>(LlmRuntime.ServiceName, false);
 
-    private Task LoadReasoningEffortsAsync()
+    /** 重算模型清单: 打开模型浮层时也要来一次, 端点 /models 自报的模型是注册适配器之后才有的。 */
+    public void ReloadModels()
     {
-        var route = HarnessSettings.Load(_home).ResolveDefaultModel();
+        var settings = HarnessSettings.Load(_home);
+        var runtime = Runtime();
+        List<string> models = [];
+        foreach (var (providerName, providerEntry) in settings.Providers.OrderBy(entry => entry.Key, StringComparer.Ordinal))
+        {
+            foreach (var modelId in ProviderCatalog.EffectiveModels(runtime, providerName, providerEntry).OrderBy(id => id, StringComparer.Ordinal))
+                models.Add($"{providerName}/{modelId}");
+        }
+        // 列表没变时不要 Clear/Add: ItemsControl 会重建全部按钮, 每次打开浮层都卡一下。
+        if (Models.SequenceEqual(models, StringComparer.Ordinal))
+            return;
+        Models.Clear();
+        foreach (var model in models)
+            Models.Add(model);
+    }
+
+    private Task LoadReasoningEffortsAsync(string? provider, string? model)
+    {
+        var route = provider is { Length: > 0 } currentProvider && model is { Length: > 0 } currentModel
+            ? (Provider: currentProvider, Model: currentModel)
+            : HarnessSettings.Load(_home).ResolveDefaultModel();
         if (route is null)
             return Task.CompletedTask;
         try
         {
-            var runtime = _ctx.Get<LlmRuntime>(LlmRuntime.ServiceName, false);
+            var runtime = Runtime();
             IReadOnlyList<string> efforts = runtime is null
                 ? []
                 : [.. runtime.ResolveModelInfo(route.Value.Provider, route.Value.Model).Reasoning?.Efforts.Select(effort => effort.Id.Value) ?? []];
@@ -1095,10 +1148,22 @@ public sealed partial class SettingsViewModel : ObservableObject
         try
         {
             var plugins = await (await _plugins()).ListPluginsAsync();
-            Plugins.Clear();
+            List<PluginRowViewModel> rows = [];
+            var index = 0;
+            // Both catalog snapshots are ordered by package, so unchanged rows retain their controls.
             foreach (var plugin in plugins.OrderBy(item => item.Package, StringComparer.Ordinal))
-                Plugins.Add(new PluginRowViewModel(plugin.Package, plugin.Description, plugin.Enabled,
-                    new PluginPermissions { Read = plugin.ReadAllowed, Write = plugin.WriteAllowed, Network = plugin.NetworkAllowed }, SetPluginPermission));
+            {
+                while (index < Plugins.Count && string.CompareOrdinal(Plugins[index].Package, plugin.Package) < 0)
+                    index++;
+                var row = index < Plugins.Count && Plugins[index].Package == plugin.Package ? Plugins[index] : null;
+                if (row is null || row.Description != plugin.Description || row.Enabled != plugin.Enabled
+                    || row.CanRead != plugin.ReadAllowed || row.CanWrite != plugin.WriteAllowed || row.CanNetwork != plugin.NetworkAllowed)
+                    row = new PluginRowViewModel(plugin.Package, plugin.Description, plugin.Enabled,
+                        new PluginPermissions { Read = plugin.ReadAllowed, Write = plugin.WriteAllowed, Network = plugin.NetworkAllowed },
+                        SetPluginPermission);
+                rows.Add(row);
+            }
+            CollectionSync.Sync(Plugins, rows);
         }
         catch (Exception error)
         {
@@ -1168,7 +1233,7 @@ public sealed record ShortcutRowViewModel(string Keys, string Description);
 /** 显卡下拉的一项: Value 写进 settings.yaml 的 gpu.adapter, Label 给人看。 */
 public sealed record GpuAdapterOption(string Value, string Label);
 
-/** One plugin row; permission toggles write back through setPermission as soon as they change. */
+/** Installed plugin settings initialize backing fields and persist user changes through the host boundary. */
 public sealed partial class PluginRowViewModel(
     string package,
     string description,
@@ -1185,6 +1250,8 @@ public sealed partial class PluginRowViewModel(
     public string ActionLabel => Enabled ? "禁用" : "启用";
 
     public string WireAction => $"{(Enabled ? "disable" : "enable")}:{Package}";
+
+    public string ReloadAction => $"reload:{Package}";
 
     public string RemoveAction => $"remove:{Package}";
 
@@ -1203,3 +1270,4 @@ public sealed partial class PluginRowViewModel(
 
     partial void OnCanNetworkChanged(bool value) => setPermission(Package, PluginPermission.Network, value);
 }
+

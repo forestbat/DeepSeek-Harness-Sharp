@@ -2,6 +2,7 @@ using Dsh.Boot;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Llm.DeepSeek;
+using Dsh.Agent;
 
 namespace Dsh.Tests;
 
@@ -19,20 +20,21 @@ public sealed class DeepSeekInHistorySmokeTests
         var apiKey = provider.Options?.ApiKey;
         if (string.IsNullOrEmpty(apiKey))
             return null;
-        var model = provider.Models.Keys.FirstOrDefault() ?? "deepseek-v4-flash";
+        var model = provider.Models.Keys.FirstOrDefault() ?? "deepseek-flash";
         var connection = new DeepSeekConnectionOptions(
             provider.Options?.BaseUrl ?? "https://api.deepseek.com",
             "DEEPSEEK_API_KEY",
             new RequestDefaults(),
             DeepSeekConnectionOptions.DefaultMaxTokens,
             DeepSeekConnectionOptions.DefaultContextWindowValue,
-            [new DeepSeekCatalogModel(model, SystemPromptUpdate: SystemPromptUpdateModes.InHistory)],
+            [new ProviderModelSpec(model, SystemPromptUpdate: SystemPromptUpdateModes.InHistory)],
+            new DeepSeekModelListing([new DeepSeekListedModel(model)]),
             DeepSeekConnectionOptions.DefaultStreamIdleTimeoutMs,
             ResolvedRetryPolicy.Resolve(null, "test"));
         return (new DeepSeekAdapter("deepseek-official", new DeepSeekAdapterOptions
         {
             Options = () => connection,
-            ResolveApiKey = (_, _) => Task.FromResult(apiKey),
+            ResolveCredential = (_, _) => Task.FromResult(new LlmCredential(apiKey, LlmCredentialScheme.Bearer)),
             ResolveUserId = () => "test-user",
         }), model);
     }
@@ -112,8 +114,10 @@ public sealed class DeepSeekInHistorySmokeTests
         ]);
 
         Assert.Contains("BRAVO", inHistory.Text);
-        Assert.NotNull(inHistory.Usage?.CacheReadTokens);
-        Assert.True(inHistory.Usage!.CacheReadTokens > 0);
+        Assert.NotNull(inHistory.Usage);
+        var rate = inHistory.Usage!.CacheReadTokens / inHistory.Usage.InputTokens;
+        Assert.True(rate >= 0.4,
+            $"in-history append kept only {rate:P1} of the prefix: {inHistory.Usage.InputTokens} in, {inHistory.Usage.CacheReadTokens} cached");
         Assert.True(inHistory.Usage.CacheReadTokens >= (rewritten.Usage?.CacheReadTokens ?? 0));
     }
 }

@@ -198,6 +198,47 @@ public sealed class AttachmentTests : IDisposable
         Assert.IsType<ImageBlock>(options.Messages[0].Content[1]);
     }
 
+    /**
+     * 模型目录(内置 Catalog)没写输入模态时, 以 models.dev 快照为准:
+     * deepseek-v4-flash 在快照里是多模态的, 漏查会把用户贴的图换成 "无法看图" 的说明文字。
+     */
+    [Fact]
+    public void ResolvedModalities_ComeFromTheCatalogSnapshot_WhenTheModelDoesNotDeclareThem()
+    {
+        var adapter = DeepSeekAdapterFor(new DeepSeekCapture());
+
+        Assert.Contains("image", adapter.ResolveModel("deepseek-v4-flash").InputModalities!);
+
+        // 快照里明确只有文本的模型必须保持纯文本。
+        Assert.DoesNotContain("image", adapter.ResolveModel("deepseek-v4-pro").InputModalities!);
+    }
+
+    /** 目录里声明为多模态的 DeepSeek 模型, 粘贴的图片必须真的发到线上, 而不是被替换成说明文字。 */
+    [Fact]
+    public async Task Runtime_SendsPastedImagesToAModelTheSnapshotDeclaresMultimodal()
+    {
+        var bytes = PngBytes();
+        var reference = _store.Put(bytes, "image/png", 1, 1, "shot.png");
+        var handler = new DeepSeekCapture();
+        var llm = new LlmRuntime(_ctx);
+        using var registration = llm.RegisterAdapter(["deepseek-official"], DeepSeekAdapterFor(handler));
+        var options = new GenerateOptions
+        {
+            Provider = "deepseek-official",
+            Model = "deepseek-v4-flash",
+            Messages = [MessageFactory.CreateUserMessage([new TextBlock("what is this"), new ImageBlock(reference)])],
+            Purpose = GeneratePurpose.Compaction,
+            Attachments = new Dictionary<string, byte[]> { [reference.AttachmentId] = bytes },
+        };
+
+        await foreach (var _ in llm.Stream(options))
+        {
+        }
+
+        Assert.Contains("image_url", handler.Body);
+        Assert.DoesNotContain(TextOnlyImages.OmittedText(reference), handler.Body);
+    }
+
     private static GenerateOptions ToolResultImageOptions(string model, ImageAttachmentRef reference, byte[] bytes)
     {
         var callId = ToolCallId.Create("call_1");
@@ -228,13 +269,18 @@ public sealed class AttachmentTests : IDisposable
             new RequestDefaults(),
             DeepSeekConnectionOptions.DefaultMaxTokens,
             DeepSeekConnectionOptions.DefaultContextWindowValue,
-            [new DeepSeekCatalogModel(VisionModel, InputModalities: ["text", "image"]), new DeepSeekCatalogModel(TextOnlyModel)],
+            [new ProviderModelSpec(VisionModel), new ProviderModelSpec(TextOnlyModel)],
+            new DeepSeekModelListing(
+            [
+                new DeepSeekListedModel(VisionModel, InputModalities: ["text", "image"]),
+                new DeepSeekListedModel(TextOnlyModel),
+            ]),
             DeepSeekConnectionOptions.DefaultStreamIdleTimeoutMs,
             ResolvedRetryPolicy.Resolve(null, "test"));
         return new DeepSeekAdapter("deepseek-official", new DeepSeekAdapterOptions
         {
             Options = () => connection,
-            ResolveApiKey = (_, _) => Task.FromResult("sk-test"),
+            ResolveCredential = (_, _) => Task.FromResult(new LlmCredential("sk-test", LlmCredentialScheme.Bearer)),
             ResolveUserId = () => "test-user",
             HttpClient = new HttpClient(handler),
         });
@@ -270,5 +316,64 @@ public sealed class AttachmentTests : IDisposable
         var options = new GenerateOptions { Provider = "p", Model = "m", Messages = [] };
 
         Assert.Throws<LlmException>(() => AttachmentResolution.DataUrl(options, reference));
+    }
+
+    /**
+     * 引用了、盘上却没有字节的图片: 请求期换成文本占位, 会话本身一个字都不改。
+     * 以前这里是整条请求失败(ATTACHMENT_MISSING), 结果是这些会话再也发不出消息。
+     */
+    [Fact]
+    public void MissingImagesAreReplacedWithTextInsteadOfFailingTheRequest()
+    {
+        var stored = new ImageAttachmentRef(new string('a', 64), "image/png", 10, 3, 2);
+        var gone = new ImageAttachmentRef(new string('b', 64), "image/png", 10, 4, 5);
+        var inToolResult = new ImageAttachmentRef(new string('c', 64), "image/jpeg", 12, 6, 7);
+        var options = new GenerateOptions
+        {
+            Provider = "p",
+            Model = "m",
+            Messages =
+            [
+                MessageFactory.CreateUserMessage([new TextBlock("看图"), new ImageBlock(gone), new ImageBlock(stored)]),
+                MessageFactory.CreateToolResultMessage(
+                    ToolCallId.Create("call-1"), [new ImageBlock(inToolResult)], false),
+            ],
+            Attachments = new Dictionary<string, byte[]> { [stored.AttachmentId] = [1, 2, 3] },
+        };
+        var warnings = new List<string>();
+
+        var projected = MissingImages.Project(options, warnings.Add);
+
+        var texts = projected.Messages[0].Content.OfType<TextBlock>().Select(block => block.Text).ToList();
+        Assert.Contains(texts, text => text.Contains("bytes are no longer stored", StringComparison.Ordinal)
+            && text.Contains(gone.AttachmentId[..8], StringComparison.Ordinal));
+        // 拿得到字节的那张仍然是图。
+        Assert.Single(projected.Messages[0].Content.OfType<ImageBlock>());
+        // 工具结果里的图同样处理。
+        Assert.Empty(projected.Messages[1].Content.OfType<ToolResultBlock>()
+            .SelectMany(result => result.Content).OfType<ImageBlock>());
+        // 只告警一次, 且两条缺失都点名。
+        var warning = Assert.Single(warnings);
+        Assert.Contains(gone.AttachmentId, warning, StringComparison.Ordinal);
+        Assert.Contains(inToolResult.AttachmentId, warning, StringComparison.Ordinal);
+        // 原请求不被改写。
+        Assert.Equal(3, options.Messages[0].Content.Count);
+    }
+
+    [Fact]
+    public void MissingImagesLeavesACompleteRequestUntouched()
+    {
+        var stored = new ImageAttachmentRef(new string('a', 64), "image/png", 10, 3, 2);
+        var options = new GenerateOptions
+        {
+            Provider = "p",
+            Model = "m",
+            Messages = [MessageFactory.CreateUserMessage([new ImageBlock(stored)])],
+            Attachments = new Dictionary<string, byte[]> { [stored.AttachmentId] = [1, 2, 3] },
+        };
+        var warnings = new List<string>();
+
+        Assert.Same(options, MissingImages.Project(options, warnings.Add));
+        Assert.Empty(warnings);
     }
 }

@@ -8,6 +8,8 @@ using Dsh.Core;
 using Dsh.Interaction;
 using Dsh.Llm;
 using Dsh.Subagent;
+using Dsh.Sdk;
+using Dsh.Agent;
 
 namespace Dsh.Tests;
 
@@ -160,6 +162,63 @@ public class SubagentTests
     }
 
     [Fact]
+    public void OutputContract_AcceptsEveryShapeTheToolProduces()
+    {
+        using var fixture = new SubagentFixture([_ => TextAnswer("unused")]);
+        var tool = fixture.Tools.Get(SubagentTool.DefaultToolName);
+        Assert.NotNull(tool);
+        foreach (var (label, json) in new (string, string)[]
+        {
+            ("background with job", """{"kind":"background","runId":"run-1","jobId":"job-1"}"""),
+            ("background without job", """{"kind":"background","runId":"run-1"}"""),
+            ("foreground", """{"kind":"foreground","runId":"run-1","output":[{"type":"text","text":"done"}]}"""),
+        })
+        {
+            var value = JsonDocument.Parse(json).RootElement;
+            var violations = JsonSchemaValidator.Validate(tool!.Output.Schema, value, "value");
+            Assert.True(violations.Count == 0, $"{label}: {string.Join("; ", violations)}");
+            var rendered = Assert.Single(tool.Output.Render(default, value));
+            Assert.False(string.IsNullOrWhiteSpace(Assert.IsType<TextBlock>(rendered).Text), label);
+        }
+    }
+
+    [Fact]
+    public void OutputContract_RejectsShapesTheToolNeverProduces()
+    {
+        using var fixture = new SubagentFixture([_ => TextAnswer("upgraded")]);
+        var tool = fixture.Tools.Get(SubagentTool.DefaultToolName)!;
+        foreach (var (label, json) in new (string, string)[]
+        {
+            ("background without run id", """{"kind":"background","jobId":"job-1"}"""),
+            ("background without kind", """{"runId":"run-1"}"""),
+            ("unknown kind", """{"kind":"continuable","subagentId":"abc"}"""),
+            ("foreground without output", """{"kind":"foreground","runId":"run-1"}"""),
+            ("background with stray field", """{"kind":"background","runId":"run-1","extra":true}"""),
+        })
+        {
+            var value = JsonDocument.Parse(json).RootElement;
+            Assert.NotEmpty(JsonSchemaValidator.Validate(tool.Output.Schema, value, "value"));
+            _ = label;
+        }
+    }
+
+    [Fact]
+    public void OutputContract_BackgroundRenderNamesTheJobOnlyWhenOneExists()
+    {
+        using var fixture = new SubagentFixture([_ => TextAnswer("unused")]);
+        var tool = fixture.Tools.Get(SubagentTool.DefaultToolName)!;
+        string Render(string json)
+            => Assert.IsType<TextBlock>(Assert.Single(tool.Output.Render(
+                default,
+                JsonDocument.Parse(json).RootElement))).Text;
+
+        Assert.Contains("job-1", Render("""{"kind":"background","runId":"run-1","jobId":"job-1"}"""));
+        var withoutJob = Render("""{"kind":"background","runId":"run-1"}""");
+        Assert.Contains("run-1", withoutJob);
+        Assert.DoesNotContain("job null", withoutJob);
+    }
+
+    [Fact]
     public async Task SpawnDelegation_RunsChildAndReturnsFinalText()
     {
         using var fixture = new SubagentFixture(
@@ -269,6 +328,71 @@ public class SubagentTests
         Assert.Equal(ApprovalPolicy.Never, pin.Policy);
         Assert.Equal("delegation", pin.Source);
         Assert.Equal(ApprovalPolicy.Never, fixture.Approval.EffectivePolicy(child));
+    }
+
+    [Fact]
+    public async Task SpawnDelegation_InheritsFullAccessApprovalPolicy()
+    {
+        using var fixture = new SubagentFixture(
+        [
+            _ => ToolCallAnswer("call-sub-1", "subagent", """{"description":"auto policy task","prompt":"check inherited policy"}"""),
+            _ => TextAnswer("done"),
+            _ => TextAnswer("ok"),
+        ]);
+        var parent = await fixture.CreateParent("session-parent-auto-policy");
+        fixture.Approval.SetPolicy(parent, ApprovalPolicy.Auto);
+
+        parent.Followup(MessageFactory.CreateUserText("start"));
+        await parent.WhenIdle();
+
+        var child = fixture.ChildOf(parent.Id);
+        Assert.NotNull(child);
+        var pin = child.SnapshotEvents()
+            .Select(sessionEvent => sessionEvent.Data)
+            .OfType<ApprovalPolicyPayload>()
+            .Single();
+        Assert.Equal(ApprovalPolicy.Auto, pin.Policy);
+        Assert.Equal(ApprovalPolicy.Auto, fixture.Approval.EffectivePolicy(child));
+    }
+
+    [Fact]
+    public async Task SpawnDelegation_ChildToolsWorkWhenSafetyAutoApproves()
+    {
+        var root = TempTree.CreateDirectory("subagent-auto");
+        var home = HarnessHome.Resolve(Path.Combine(root, "home"));
+        Directory.CreateDirectory(home.Root);
+        await File.WriteAllTextAsync(home.SettingsFile, "safety:\n  autoApprove: true\n",
+            TestContext.Current.CancellationToken);
+        try
+        {
+            using var fixture = new SubagentFixture(
+            [
+                _ => ToolCallAnswer("call-sub-1", "subagent", """{"description":"auto task","prompt":"use a tool"}"""),
+                _ => ToolCallAnswer("call-child-1", "list_agents", "{}"),
+                _ => TextAnswer("child done"),
+                _ => TextAnswer("parent ok"),
+            ], home: home);
+            _ = new SafetyPolicySource(fixture.Ctx, HarnessSettings.CreatePolicyReader(home, HarnessSettings.Load(home)));
+            var parent = await fixture.CreateParent("session-parent-child-tools");
+
+            parent.Followup(MessageFactory.CreateUserText("start"));
+            await parent.WhenIdle();
+
+            var child = fixture.ChildOf(parent.Id);
+            Assert.NotNull(child);
+            Assert.Equal(ApprovalPolicy.Never, fixture.Approval.EffectivePolicy(child));
+            var events = child.SnapshotEvents().Select(item => item.Data).ToList();
+            var result = Assert.Single(events.OfType<ToolResultPayload>(), payload =>
+                payload.Message.Content.Count > 0);
+            Assert.Null(result.Error);
+            Assert.DoesNotContain(events.OfType<SafetyDecisionAuditPayload>(), audit => audit.Outcome == "rejected");
+            // 默认放行的决策不再逐条落盘(见 SafetyPolicyBoundary.RecordDecision), 所以这里看的是"子代理真的跑成了",
+            // 而不是"有一条 allow 审计"。拒绝一类的决策仍然必须出现在审计里, 由上一条断言守着。
+        }
+        finally
+        {
+            TempTree.Delete(root);
+        }
     }
 
     [Fact]
@@ -754,6 +878,109 @@ public class SubagentTests
         Assert.Equal("keyed-model", row.GetProperty("model").GetString());
         Assert.Equal("Keyed Model", row.GetProperty("name").GetString());
         Assert.DoesNotContain("keyless", string.Concat(result.Content.OfType<TextBlock>().Select(block => block.Text)));
+    }
+
+    /**
+     * 后台子代理的第一条语义: 父回合的取消信号不再传导到子代理, 它会跑完并给出 Completed。
+     * 这正是"用户一按停, 跑到一半的子代理成果全丢"那个缺陷的反面。
+     */
+    [Fact]
+    public async Task BackgroundSubagent_IgnoresTheParentSignalAndFinishes()
+    {
+        using var fixture = new SubagentFixture(
+        [
+            _ => TextAnswer("background finished anyway"),
+        ]);
+        var parent = await fixture.CreateParent("session-parent-background");
+        using var parentSignal = new CancellationTokenSource();
+        var run = await fixture.Subagents.StartAsync("spawn", new SubagentStartRequest
+        {
+            Label = "long task",
+            Prompt = [new TextBlock("keep working")],
+            Parent = parent,
+            Signal = parentSignal.Token,
+            Background = true,
+        });
+        // 驱动器在构造时就已把 prompt 排进子代理; 这里只确认它确实是活的 agent。
+        Assert.IsType<AgentLoopAgent>(run.LocalAgent);
+
+        // 父回合按停: 前台子代理会被连带取消, 后台子代理不该受影响。
+        await parentSignal.CancelAsync();
+
+        var result = await run.Result.WaitAsync(RunCompletionTimeout, TestContext.Current.CancellationToken);
+        Assert.Equal(SubagentStopReason.Completed, result.StopReason);
+        Assert.Equal(
+            "background finished anyway",
+            string.Concat(result.Output.OfType<TextBlock>().Select(block => block.Text)));
+        await run.DisposeAsync();
+    }
+
+    /**
+     * 后台子代理的第二条语义: 跑完要把结果投回父会话并唤醒它。
+     * 没人叫醒父会话的话, 后台跑完等于白跑。
+     */
+    [Fact]
+    public async Task BackgroundSubagent_WakesTheParentWithItsResult()
+    {
+        using var fixture = new SubagentFixture(
+        [
+            _ => ToolCallAnswer("call-bg-2", "subagent", """{"description":"report task","prompt":"produce a report","run_in_background":true}"""),
+            _ => TextAnswer("the background report"),
+            _ => TextAnswer("parent done"),
+            _ => TextAnswer("parent continued after the notice"),
+        ]);
+        var parent = await fixture.CreateParent("session-parent-wake");
+
+        parent.Followup(MessageFactory.CreateUserText("start"));
+        await parent.WhenIdle();
+
+        var notice = await WaitForBackgroundNotice(parent);
+        var text = string.Concat(notice.Content.OfType<TextBlock>().Select(block => block.Text));
+        Assert.Contains("the background report", text, StringComparison.Ordinal);
+
+        // 通知会被当作下一回合的输入: 父会话因此从"已停"恢复成"继续干活"。
+        await parent.WhenIdle().WaitAsync(RunCompletionTimeout, TestContext.Current.CancellationToken);
+        var userTexts = parent.Session.SnapshotEvents()
+            .Select(sessionEvent => sessionEvent.Data)
+            .OfType<UserMessagePayload>()
+            .Select(payload => string.Concat(payload.Message.Content.OfType<TextBlock>().Select(block => block.Text)))
+            .ToList();
+        Assert.Contains(userTexts, text => text.Contains("the background report", StringComparison.Ordinal));
+    }
+
+
+    /** 清箱时后台结果通知必须留下: 它往往在按停之后才到, 或在按停之前刚排进队列。 */
+    [Fact]
+    public void Cancel_KeepsBackgroundResultNoticesButDropsPendingPrompts()
+    {
+        var ctx = new Context();
+        var session = Session.Create(SessionId.Create(Guid.NewGuid().ToString()));
+        var inbox = new Inbox(session, new InboxNotifications());
+        inbox.Append(InboxTargets.NextTurn, BackgroundResultNotice.Create("background done"));
+        inbox.Append(InboxTargets.NextTurn, MessageFactory.CreateUserText("a pending user prompt"));
+
+        inbox.Clear(BackgroundResultNotice.IsNotice);
+
+        var kept = Assert.Single(inbox.NextTurn);
+        Assert.True(BackgroundResultNotice.IsNotice(kept));
+    }
+
+    /** 等父会话收到后台结果通知; 通知可能还被唤醒路径领走, 所以也接受已经进入回合的形态。 */
+    private static async Task<UserMessage> WaitForBackgroundNotice(AgentLoopAgent agent)
+    {
+        var deadline = DateTimeOffset.UtcNow + RunCompletionTimeout;
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            if (agent.Inbox.NextTurn.Concat(agent.Inbox.NextStep).FirstOrDefault(BackgroundResultNotice.IsNotice) is { } queued)
+                return queued;
+            if (agent.Session.SnapshotEvents()
+                    .Select(sessionEvent => sessionEvent.Data)
+                    .OfType<UserMessagePayload>()
+                    .LastOrDefault(payload => BackgroundResultNotice.IsNotice(payload.Message)) is { } claimed)
+                return claimed.Message;
+            await Task.Delay(10, TestContext.Current.CancellationToken);
+        }
+        throw new TimeoutException("the background subagent never posted its result to the parent");
     }
 
     private sealed class WeakProvider : ISubagentProvider

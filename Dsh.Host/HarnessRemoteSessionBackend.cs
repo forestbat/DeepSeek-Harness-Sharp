@@ -4,26 +4,29 @@ using Dsh.Core;
 using Dsh.Interaction;
 using Dsh.Llm;
 using Dsh.RemoteHost;
-using Dsh.Runtime;
 using Dsh.Runtime.Events;
+using Dsh.Agent;
 
 namespace Dsh.Host;
 
 /** Core harness sessions and their ordered history/live event stream. */
-internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, ExternalAgentSessions agents) : IRemoteSessionBackend
+internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, ExternalAgentSessions agents) : IRemoteSessionBackend, IRemoteLogSliceBackend
 {
     public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken)
     {
         var byId = new Dictionary<string, RemoteSessionSummary>(StringComparer.Ordinal);
         foreach (var snapshot in runtime.Persistence?.List() ?? [])
         {
-            if (snapshot.Header.IsSubagent)
+            // 空会话(还没有事件)不落盘, 但内存里可能存在: 只有写过事件的会话才出现在列表里。
+            // EventCount 为 null 表示磁盘上的日志(实现不为此数事件), 不能当作空会话丢掉。
+            if (snapshot.Header.IsSubagent || snapshot.EventCount == 0)
                 continue;
             byId[snapshot.Header.Id.Value] = Describe(snapshot.Header);
         }
         foreach (var agent in runtime.Registry.List())
         {
-            if (agent.Session.Header.IsSubagent)
+            // 空会话判定只看序号: SnapshotEvents() 在窗口会话里会把整份日志按页读回来, 而这里只想知道有没有事件。
+            if (agent.Session.Header.IsSubagent || agent.Session.Seq == 0)
                 continue;
             byId[agent.Id.Value] = Describe(agent);
         }
@@ -33,7 +36,7 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
     public async Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken)
     {
         var resolved = HostPathPolicy.Expand(cwd);
-        var handle = await runtime.Registry.Create(new CreateAgentOptions(Cwd: resolved), cancellationToken).ConfigureAwait(false);
+        var handle = await runtime.Registry.Create(new CreateAgentOptions(Cwd: resolved, AgentOptions: runtime.DefaultAgentOptions), cancellationToken).ConfigureAwait(false);
         runtime.Own(handle);
         runtime.Track(handle.Agent);
         return Describe(handle.Agent);
@@ -47,25 +50,94 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
             runtime.Track(live);
             return Describe(live);
         }
-        var handle = await runtime.Registry.Resume(new ResumeAgentOptions(id), cancellationToken).ConfigureAwait(false);
+        var handle = await runtime.Registry.Resume(new ResumeAgentOptions(id, runtime.DefaultAgentOptions), cancellationToken).ConfigureAwait(false);
         runtime.Own(handle);
         runtime.Track(handle.Agent);
         return Describe(handle.Agent);
     }
 
-    public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, CancellationToken cancellationToken)
+    /**
+     * 返回历史的一段; 分页由 RemoteHostServer 按帧预算切, 所以这里的 TotalEventCount 是整段条数。
+     *
+     * fromEvent/maxEvents 是**范围**而不是"整段历史再切": 会话有一百多万条事件时, 每次翻页都整份物化一遍
+     * 等于把峰值内存与耗时都乘以页数(实测把宿主顶到 OOM)。窗口会话按页读前缀, 这里只取被请求的那一段。
+     */
+    public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(
+        string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken)
     {
         var id = SessionId.Create(sessionId);
         var approvals = runtime.App.Ctx.Get<ApprovalService>(ApprovalService.ServiceName, false);
+        var (logLength, revision) = LogStamp(id);
         if (runtime.Store.Get(id) is { } session)
-            return Task.FromResult(new RemoteSessionSnapshot(session.Header, session.SnapshotEvents(),
-                approvals?.EffectivePolicy(session).ToString()));
+        {
+            var total = session.Seq;
+            var (from, to) = SnapshotRange(total, fromEvent, maxEvents);
+            return Task.FromResult(new RemoteSessionSnapshot(
+                session.Header,
+                session.SnapshotEvents(from, to),
+                total,
+                approvals?.EffectivePolicy(session).ToString(),
+                logLength,
+                revision));
+        }
         using var handle = runtime.Persistence?.Open(id, SessionAccess.Read)
             ?? throw new InvalidOperationException($"unknown session: {sessionId}");
-        var events = handle.Read();
-        var restored = Session.FromRestore(id, events, handle.Header, handle.InheritedEventCount);
-        return Task.FromResult(new RemoteSessionSnapshot(handle.Header, events, approvals?.EffectivePolicy(restored).ToString()));
+        // 会话不在内存里时也要窗口化: 只为一个策略值和一页历史把 383MB 日志整段解析成事件不划算。
+        var window = runtime.Persistence?.TryOpenWindow(id, SnapshotTailEvents);
+        var known = window?.TotalEvents ?? handle.Count;
+        var (start, end) = SnapshotRange(known, fromEvent, maxEvents);
+        var events = handle.Read(start, end - start);
+        // 只为一个策略值重建整篇派生状态(surface 折叠等)不划算: 策略就藏在事件流里。
+        return Task.FromResult(new RemoteSessionSnapshot(
+            handle.Header, events, known, approvals?.EffectivePolicy(events).ToString(), logLength, revision));
     }
+
+    /**
+     * 日志的修订标识: 已落盘字节数 + 文件戳记(长度/修改时间/创建时间), 每次 stat 就够, 不解压日志。
+     * 客户端用它判断投影缓存是否还对得上: 追加只会让长度变大, 回退会让长度变小或戳记变化。
+     */
+    private (long Length, string Revision) LogStamp(SessionId id)
+    {
+        if (runtime.Persistence?.Stat(id) is not { } stat)
+            return (0, "");
+        return (stat.SizeBytes ?? 0, stat.Revision);
+    }
+
+    /**
+     * 这一段事件的绝对序号区间 [from, to): 起点夹在历史范围内, 长度受 maxEvents 约束。
+     * maxEvents 为 0(调用方只要"一页")时按 SnapshotTailEvents 取, 免得一次请求就把百万条事件拉进内存。
+     */
+    private static (long From, long To) SnapshotRange(long total, long fromEvent, int maxEvents)
+    {
+        var from = Math.Clamp(fromEvent, 0, total);
+        var length = maxEvents > 0 ? maxEvents : SnapshotTailEvents;
+        return (from, Math.Min(total, from + length));
+    }
+
+    /**
+     * 一段历史, 以日志字节交付: 只按帧索引切磁盘上的字节, 不解压、不物化、不序列化。
+     *
+     * 会话在内存里也只切磁盘: 内存里的尾巴可能在落盘批量里还没写出, 那几条由实时事件流补, 与切片按序号接上。
+     */
+    public Task<RemoteLogSlice> GetSessionLogSliceAsync(
+        string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken)
+    {
+        var id = SessionId.Create(sessionId);
+        var persistence = runtime.Persistence
+            ?? throw new InvalidOperationException($"session storage is unavailable: {sessionId}");
+        var slice = persistence.TryReadLogSlice(id, fromEvent, maxEvents)
+            ?? throw new InvalidOperationException($"session history is not readable as bytes: {sessionId}");
+        var approvals = runtime.App.Ctx.Get<ApprovalService>(ApprovalService.ServiceName, false);
+        var policy = runtime.Store.Get(id) is { } session
+            ? approvals?.EffectivePolicy(session).ToString()
+            : null;
+        return Task.FromResult(new RemoteLogSlice(
+            slice.Bytes, slice.Header, slice.FromSeq, slice.EventCount, slice.TotalEventCount, policy,
+            slice.ContentHash));
+    }
+
+    /** 窗口化打开的尾窗: 服务一页历史足够, 剩下的按页取。 */
+    private const int SnapshotTailEvents = 20_000;
 
     public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken)
     {
@@ -92,6 +164,7 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
         if (agents.IsAcp(sessionId))
             return agents.CancelAsync(sessionId, cancellationToken);
         runtime.Require(sessionId).Cancel(new AgentCancelCause.User());
+        runtime.App.Ctx.LoggerFor("host").Info($"session stop: session={sessionId} cause=user");
         runtime.Pending.CancelSession(sessionId);
         return Task.CompletedTask;
     }
@@ -121,24 +194,31 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
             if (notification.Session.Id == id)
                 buffer.Writer.TryWrite(new RemoteSessionEvent(sessionId, notification.Event));
         });
-        var unsubscribeTruncate = runtime.App.Ctx.On<SessionTruncateNotification>(notification =>
+        // 号被别的写者接管过: 已发出去的序号整体平移, 客户端按 Reset 信号从日志重放一遍即可。
+        var unsubscribeRenumber = runtime.App.Ctx.On<SessionRenumberNotification>(notification =>
         {
-            if (notification.Session.Id != id)
-                return;
-            buffer.Writer.TryWrite(new RemoteSessionEvent(sessionId, Reset: true));
-            foreach (var item in notification.Session.SnapshotEvents())
-                buffer.Writer.TryWrite(new RemoteSessionEvent(sessionId, item));
+            if (notification.Session.Id == id)
+                buffer.Writer.TryWrite(new RemoteSessionEvent(sessionId, Reset: true));
         });
+
         ValueTask Release()
         {
-            unsubscribeTruncate();
+            unsubscribeRenumber();
             unsubscribe();
             buffer.Writer.TryComplete();
             return ValueTask.CompletedTask;
         }
         try
         {
-            var history = session?.SnapshotEvents(reset ? 0 : fromSeq) ?? ReadPersisted(id, reset ? 0 : fromSeq);
+            var start = reset ? 0 : fromSeq;
+            var total = session?.Seq ?? stored?.EventCount;
+            // 客户端通常已经拿到整段快照再来订阅: 起点追平条数时没必要为一片空白解析整份日志。
+            // 起点落后时只读 [start, total) —— 带长度的读走命中帧, 不必展开整份日志。
+            var history = session is not null
+                ? session.SnapshotEvents(start)
+                : total is { } known && start >= known
+                    ? []
+                    : ReadPersisted(id, start, total);
             return Task.FromResult(new RemoteHostStream<RemoteSessionEvent>(
                 LiveEventsAsync(sessionId, history, buffer, fromSeq, reset, cancellationToken), Release));
         }
@@ -184,12 +264,12 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
     private static RemoteSessionSummary Describe(SessionHeader header)
         => new(header.Id.Value, header.Cwd ?? "", "Idle", header.CreatedAt, header.Title, null, header.CreatedAt);
 
+    /** 最近一条非空的用户消息; 只看常驻尾窗, 否则窗口化恢复的会话会为一句摘要把整份日志按页读回来。 */
     private static string? Summarize(Session session)
     {
-        var events = session.SnapshotEvents();
-        for (var index = events.Count - 1; index >= 0; index--)
+        for (var seq = session.Seq - 1; seq >= session.ResidentFrom; seq--)
         {
-            if (events[index].Data is not UserMessagePayload { Message.Source: UserMessageSource } user)
+            if (session.EventAt(seq)?.Data is not UserMessagePayload { Message.Source: UserMessageSource } user)
                 continue;
             var text = string.Concat(user.Message.Content.OfType<TextBlock>().Select(block => block.Text));
             if (text.Length > 0)
@@ -198,16 +278,23 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
         return null;
     }
 
+    /** 最后事件时间; 播种会话(fork)的最后一条事件带着父会话的旧时间, 所以以创建时间为下界。 */
     private static long LastEventTime(Session session)
     {
-        var events = session.SnapshotEvents();
-        return events.Count == 0 ? session.Header.CreatedAt : events[^1].Time;
+        // 只取最后一条: SnapshotEvents() 在窗口会话里等于把整份日志读回来。
+        var seq = session.Seq;
+        var last = seq > 0 ? session.EventAt(seq - 1) : null;
+        return last is null ? session.Header.CreatedAt : Math.Max(last.Time, session.Header.CreatedAt);
     }
 
 
-    private IReadOnlyList<SessionEvent> ReadPersisted(SessionId id, long fromSeq)
+    private IReadOnlyList<SessionEvent> ReadPersisted(SessionId id, long fromSeq, long? totalEvents)
     {
         using var handle = runtime.Persistence?.Open(id, SessionAccess.Read);
-        return handle is null ? [] : handle.Read(fromSeq);
+        if (handle is null)
+            return [];
+        // 带上长度: 句柄据此只解压在范围内命中帧(索引可信时是几十毫秒), 而不是把整份日志展开成事件数组。
+        // 总量未知(实现不数事件)时才退回无长度的整份读。
+        return totalEvents is { } total ? handle.Read(fromSeq, total - fromSeq) : handle.Read(fromSeq);
     }
 }

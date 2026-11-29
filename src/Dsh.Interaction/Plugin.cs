@@ -3,6 +3,7 @@ using Dsh.Boot;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Plugins;
+using Dsh.Agent;
 
 [assembly: DshPlugin(Dsh.Interaction.Plugin.Interaction)]
 [assembly: DshPlugin(Dsh.Interaction.Plugin.Persona)]
@@ -44,8 +45,8 @@ public sealed class Plugin(string packageName) : IDshPlugin
             ?? throw new InvalidOperationException("harnessOptions is required for the interaction plugin");
         var catalog = ctx.GetProp("pluginCatalog") as PluginCatalog
             ?? throw new InvalidOperationException("pluginCatalog is required for the interaction plugin");
-        var settings = HarnessSettings.Load(options.Home);
         return new DisposableBundle(
+            new SettingsMutationGate(ctx, options.Home),
             ProviderRegistrar.Register(ctx, options),
             ModelCommand.Register(ctx, options.Home),
             ReasoningCommand.Register(ctx),
@@ -53,10 +54,7 @@ public sealed class Plugin(string packageName) : IDshPlugin
             ProxyCommand.Register(ctx, options.Home),
             EditorCommand.Register(ctx, options.Home),
             MemoryCommand.Register(ctx),
-            PluginCommand.Register(ctx, catalog),
-            SafetyCommandGuard.Register(ctx, settings.Safety),
-            // safety.autoApprove=true 时全局自动放行需要审批的工具(黑名单仍在前置 Guard 拦截)。
-            settings.Safety?.AutoApprove == true ? ApprovalAnswerers.AutoApprove(ctx) : null);
+            PluginCommand.Register(ctx, catalog));
     }
 
     private static IReadOnlyDictionary<string, object?>? ConfigOf(object? config)

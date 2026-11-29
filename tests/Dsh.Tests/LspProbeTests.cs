@@ -92,7 +92,7 @@ public sealed class LspProbeTests
                 "Dsh.Lsp.CSharp",
                 "bin",
                 "Debug",
-                "net10.0",
+                BuildTargetFramework.Value,
                 "Dsh.Lsp.CSharp.dll");
             if (File.Exists(candidate))
                 return candidate;

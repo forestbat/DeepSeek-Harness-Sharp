@@ -1,8 +1,11 @@
 using Dsh.Boot;
 using Dsh.Core;
+using Dsh.Ide.Bridge;
 using Dsh.Plugins;
 using Dsh.RemoteHost;
 using Dsh.Runtime;
+using Dsh.Transport;
+using Dsh.Ide;
 
 namespace Dsh.Host;
 
@@ -20,6 +23,7 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
 
     private HarnessRemoteHostBackend(HarnessApp app, AcpSessionServices services, HostPtySessions ptys, ExternalAgentSessions agents)
     {
+        app.Ctx.SetOwn("hostBackendInProcess", true);
         Pending = services.Pending;
         Sessions = services.Registry;
         Notifications = services.Notifications;
@@ -35,11 +39,15 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
         Session = new HarnessRemoteSessionBackend(_runtime, agents);
         Agent = new HarnessRemoteAgentBackend(_runtime, Session, ptys, agents);
         Pty = new HarnessRemotePtyBackend(ptys);
-        SessionEditing = new HarnessRemoteSessionEditingBackend(_runtime, Agent);
-        if (app.Ctx.Get<IPluginManager>("pluginManager", false) is { } plugins)
+        SessionEditing = new HarnessRemoteSessionEditingBackend(_runtime, Agent, ptys);
+        if (app.Ctx.Get<HarnessPluginManager>("pluginManager", false) is { } plugins)
             Plugins = new HarnessRemotePluginsBackend(app, plugins);
         if (app.Ctx.GetProp(OutboundProxy.PropName) is OutboundProxy proxy)
             Network = new HarnessRemoteNetworkBackend(app.Home, proxy, app.Ctx.Get<IOutboundRouteController>(IOutboundRouteController.ServiceName, false));
+        if (app.Ctx.Get<EditorExecutionContext>(EditorExecutionContext.ServiceName, false) is { } editorContext)
+            editorContext.IsRemoteHost = true;
+        if (app.Ctx.Get<IEditorService>(IEditorService.ServiceName, false) is { } editor)
+            Editor = new HarnessRemoteEditorBackend(editor, app.Ctx.Get<EditorClientDispatcher>(EditorClientDispatcher.ServiceName, false), Files.Policy);
         var platform = OperatingSystem.IsWindows() ? "windows" : OperatingSystem.IsMacOS() ? "macos" : "linux";
         _info = new HostInfo(HostProtocol.Version, HostProtocol.ReleaseVersion, platform, app.Home.Root);
     }
@@ -68,6 +76,7 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
     public IRemoteSessionEditingBackend SessionEditing { get; }
     public IRemotePluginsBackend? Plugins { get; }
     public IRemoteNetworkBackend? Network { get; }
+    public IRemoteEditorBackend? Editor { get; }
 
     public Task<HostInfo> InfoAsync(CancellationToken cancellationToken) => Task.FromResult(_info);
 

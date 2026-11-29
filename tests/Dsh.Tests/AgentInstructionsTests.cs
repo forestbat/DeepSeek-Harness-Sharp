@@ -4,6 +4,7 @@ using Dsh.Boot;
 using Dsh.Core;
 using Dsh.Llm;
 using System.Runtime.CompilerServices;
+using Dsh.Agent;
 
 namespace Dsh.Tests;
 
@@ -116,6 +117,33 @@ public sealed class AgentInstructionsTests
 
             Assert.Contains("agent instructions marker", section.Text);
             Assert.DoesNotContain("compose instructions marker", section.Text);
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    [Fact]
+    public async Task DynamicRenderSkipsInstructionsAlreadyLoadedByStaticPrompt()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "dsh-agents-md", Guid.NewGuid().ToString("N"));
+        var sub = Path.Combine(root, "sub");
+        var home = new HarnessHome(Path.Combine(root, "home"));
+        Directory.CreateDirectory(sub);
+        Directory.CreateDirectory(home.Root);
+        try
+        {
+            File.WriteAllText(Path.Combine(root, "AGENTS.md"), "root instructions");
+            File.WriteAllText(Path.Combine(sub, "AGENTS.md"), "sub instructions");
+            var loaded = new HashSet<string>(
+                AgentInstructionsText.Discover(home, root),
+                StringComparer.Ordinal);
+
+            var rendered = await AgentInstructionsText.RenderNewAsync(home, sub, loaded, null, TestContext.Current.CancellationToken);
+
+            Assert.Contains("sub instructions", rendered);
+            Assert.DoesNotContain("root instructions", rendered);
         }
         finally
         {

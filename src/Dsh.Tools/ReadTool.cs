@@ -3,6 +3,8 @@ using System.Text.Json;
 using Dsh.Runtime;
 using Dsh.Core;
 using Dsh.Llm;
+using Dsh.Agent;
+using Dsh.Safety;
 
 namespace Dsh.Tools;
 
@@ -21,7 +23,7 @@ public static class ReadTool
 {
     public const string ToolName = "read";
 
-    private const string SectionText = "Use the read tool — not shell commands like cat — to inspect text files. Results include line numbers. Use offset and limit to continue reading large files. To look at an image file, use read_image instead.";
+    private const string SectionText = "Use the read tool — not shell commands like cat — to inspect text files. Use offset and limit to continue reading large files.";
 
     public static IDisposable Register(Context ctx, ReadToolCaps? caps = null)
     {
@@ -32,7 +34,8 @@ public static class ReadTool
         var registration = tools.Register(new ToolDefinition
         {
             Name = ToolName,
-            Description = "Read a UTF-8 text file and return line-numbered content.",
+            MediatesFileAccess = true,
+            Description = "Read a UTF-8 text file and return line-numbered content. To inspect an image file, use read_image instead.",
             Parameters = ToolSchemas.ObjectSchema(
                 new Dictionary<string, System.Text.Json.Nodes.JsonObject>
                 {
@@ -95,13 +98,13 @@ public static class ReadTool
         return (int)value;
     }
 
-    private static Task<object?> Execute(JsonElement args, ToolRunContext exec, ReadToolCaps caps)
+    private static async Task<object?> Execute(JsonElement args, ToolRunContext exec, ReadToolCaps caps)
     {
         var (filePath, offset, limit) = ParseArgs(args, caps.Limit);
         var target = WorkspacePath.ResolveExistingFile(exec, filePath);
-        var content = File.ReadAllText(target, new UTF8Encoding(false, false));
+        var content = await SafetyFileAccess.ReadTextAsync(target, exec).ConfigureAwait(false);
         var window = BuildWindow(content, offset, limit, caps, target);
-        return Task.FromResult<object?>(new ReadResultValue(target, offset, window.Lines, window.TotalLines));
+        return new ReadResultValue(target, offset, window.Lines, window.TotalLines);
     }
 
     private static IReadOnlyList<ContentBlock> Render(JsonElement args, JsonElement value, ReadToolCaps caps)

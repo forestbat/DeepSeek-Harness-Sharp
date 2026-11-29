@@ -9,6 +9,7 @@ using Dsh.Tui.Services;
 using System.Diagnostics;
 using System.Text;
 using System.Threading.Channels;
+using Dsh.Agent;
 
 namespace Dsh.Tests;
 
@@ -28,7 +29,7 @@ public sealed class ChatWindowPaneTests : IDisposable
     private static readonly TimeSpan PanePollInterval = TimeSpan.FromMilliseconds(10);
 
     private readonly string _homeDir = Path.Combine(
-        Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../artifacts020/test-homes")),
+        Path.Combine(TempTree.RepositoryRoot, "tests/.scratch/test-homes"),
         Guid.NewGuid().ToString("N"));
 
     [Fact]
@@ -564,7 +565,7 @@ public sealed class ChatWindowPaneTests : IDisposable
             var paneId = 2;
             chat.AddPane(new ShellPane(chat, paneId, new RemoteTerminalBacking(remote), 80, 24), SplitOrientation.Vertical);
             chat.DrainUi();
-            await WaitForPaneTextAsync(chat, paneId, HasPrompt);
+            Assert.True(HasPrompt(await WaitForPaneTextAsync(chat, paneId, HasPrompt)), "The shell did not render its prompt before input.");
 
             // 只在"进程真的执行"时才出现的输出(输入回显里不含最终值)。
             var (input, expected) = OperatingSystem.IsWindows()
@@ -622,11 +623,12 @@ public sealed class ChatWindowPaneTests : IDisposable
     [Fact]
     public async Task Overview_Enter_Host_Shell_Pty_Opens_Terminal_Pane()
     {
+        const string expected = "STAGE1-42";
         var (chat, _, _, _, _) = await CreateChatWithTwoAgents();
         chat.DaemonPtyAccess = FakeDaemonAccess.None;
         var shell = PtyShell.Resolve();
         if (!PtyShell.Exists(shell))
-            return;
+            Assert.Skip("The interactive shell executable is unavailable.");
         var session = await PtyHost.Default.StartAsync(new PtyStartInfo
         {
             FileName = shell,
@@ -652,10 +654,15 @@ public sealed class ChatWindowPaneTests : IDisposable
             var panes = await DispatchAsync(chat, chat.SnapshotPanesAsync());
             Assert.DoesNotContain(panes, entry => entry.PtyId == session.Id.Value);
 
-            // 键入直达这个真 shell: 输出里回显出命令即证明往返已通。
-            await WaitForPaneTextAsync(chat, paneId, HasPrompt);
-            chat.ApplyPaneInput("text", paneId, "echo STAGE1-MARK\r");
-            Assert.Contains("STAGE1-MARK", await WaitForPaneTextAsync(chat, paneId, text => text.Contains("STAGE1-MARK")));
+            // A computed marker confirms that the shell executed the submitted command.
+            var promptText = await WaitForPaneTextAsync(chat, paneId, HasPrompt);
+            if (!HasPrompt(promptText))
+                Assert.Fail(DescribeMissingPrompt(session, promptText));
+            var input = Path.GetFileNameWithoutExtension(shell).Equals("cmd", StringComparison.OrdinalIgnoreCase)
+                ? "cmd /v:on /c \"set /a m=6*7 & echo STAGE1-!m!\"\r"
+                : "echo STAGE1-$((6*7))\r";
+            chat.ApplyPaneInput("text", paneId, input);
+            Assert.Contains(expected, await WaitForPaneTextAsync(chat, paneId, text => text.Contains(expected)));
         }
         finally
         {
@@ -759,8 +766,19 @@ public sealed class ChatWindowPaneTests : IDisposable
         return text;
     }
 
-    /** A shell reads typed input only after it has drawn its prompt: pwsh dropped keys typed earlier (CI: STAGE1-MARK never echoed). */
-    private static bool HasPrompt(string paneText) => paneText.Trim().Length > 0;
+    private static bool HasPrompt(string paneText)
+    {
+        var text = paneText.AsSpan().TrimEnd();
+        return !text.IsEmpty && text[^1] is '>' or '$' or '#' or '%';
+    }
+
+    private static string DescribeMissingPrompt(PtySession session, string paneText)
+    {
+        var hostText = session.SnapshotText();
+        var conPtyField = typeof(PtySession).GetField("_conPty", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        bool? conPty = conPtyField is null ? null : conPtyField.GetValue(session) is not null;
+        return $"The shell did not render its prompt before input (conPty={conPty?.ToString() ?? "unknown"}, status={session.Status}, exit={session.ExitCode?.ToString() ?? "none"}, hostPrompt={HasPrompt(hostText)}, hostChars={hostText.Length}, paneChars={paneText.AsSpan().TrimEnd().Length}).";
+    }
 
     /**
      * Ctrl+X ,/. 是"在当前 pty 的会话列表里切换"(pty 是 session 的上一层容器, 一个 pty 可挂多个会话):
@@ -1077,25 +1095,36 @@ public sealed class ChatWindowPaneTests : IDisposable
         return string.Join('\n', lines);
     }
 
-    /** §6 D3: /timestamp revert 就地截断会话并把被选消息回填输入区。 */
+    /** 阶段 4a: /timestamp revert 只追加一条回退事件(日志不变短), 并把被选消息回填输入区。 */
     [Fact]
-    public async Task Timestamp_Revert_Truncates_Session_And_Refills_Input()
+    public async Task Timestamp_Revert_AppendsARevertEvent_And_RefillsInput()
     {
         var (chat, _, _, _, _) = await CreateChatWithTwoAgents();
         var agent = chat.InputPane.Agent;
+        // 生产的顺序: 每个回合先 TurnStart 再用户消息, 回合结束记 TurnEnd。
+        var firstTurn = agent.Session.Append(new TurnStartPayload(1)).Seq;
         agent.Session.Append(new UserMessagePayload(MessageFactory.CreateUserText("第一条")), new SurfaceOp.Append());
-        agent.Session.Append(new UserMessagePayload(MessageFactory.CreateUserText("第二条")), new SurfaceOp.Append());
-        var targetSeq = agent.Session.SnapshotEvents().Last(entry => entry.Data is UserMessagePayload).Seq;
+        agent.Session.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
+        var secondTurn = agent.Session.Append(new TurnStartPayload(2)).Seq;
+        var targetSeq = agent.Session.Append(new UserMessagePayload(MessageFactory.CreateUserText("第二条")), new SurfaceOp.Append()).Seq;
+        var before = agent.Session.Seq;
 
         chat.RunSlashCommand(chat.InputPane, $"/timestamp revert {targetSeq}");
-        for (var attempt = 0; attempt < 200 && agent.Session.Seq != targetSeq; attempt++)
+        for (var attempt = 0; attempt < 200 && agent.Session.Seq == before; attempt++)
         {
             chat.DrainUi();
             await Task.Delay(5, TestContext.Current.CancellationToken);
         }
 
         Assert.Equal("第二条", chat.InputPane.Input);
-        Assert.Equal(targetSeq, agent.Session.Seq);
+        // 只追加: 日志比回退前多一条, 被回退的事件仍在日志里, 但不再属于会话。
+        Assert.Equal(before + 1, agent.Session.Seq);
+        Assert.Contains(agent.Session.SnapshotEvents(), ev => ev.Data is SessionRevertPayload revert && revert.TargetSeq == secondTurn);
+        Assert.DoesNotContain(
+            SessionTimeline.UserMessages(agent.Session),
+            entry => entry.Text == "第二条");
+        Assert.Contains(SessionTimeline.UserMessages(agent.Session), entry => entry.Text == "第一条");
+        Assert.True(firstTurn < secondTurn);
         chat.Dispose();
     }
 

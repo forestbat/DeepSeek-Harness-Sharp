@@ -33,28 +33,33 @@
     <Setter Property="TextTrimming" Value="CharacterEllipsis" />
   </Style>
 
-  <Style Selector="TextBlock.Body">
+  <Style Selector=":is(TextBlock).Body">
     <Setter Property="FontSize" Value="{DynamicResource FontSize.Body}" />
     <Setter Property="Foreground" Value="{DynamicResource Brush.Text.Primary}" />
     <Setter Property="TextWrapping" Value="Wrap" />
   </Style>
 
-  <Style Selector="TextBlock.Secondary">
+  <Style Selector=":is(TextBlock).Secondary">
     <Setter Property="FontSize" Value="{DynamicResource FontSize.List}" />
     <Setter Property="Foreground" Value="{DynamicResource Brush.Text.Secondary}" />
     <Setter Property="TextTrimming" Value="CharacterEllipsis" />
   </Style>
 
-  <Style Selector="TextBlock.Tertiary">
+  <Style Selector=":is(TextBlock).Tertiary">
     <Setter Property="FontSize" Value="{DynamicResource FontSize.Status}" />
     <Setter Property="Foreground" Value="{DynamicResource Brush.Text.Tertiary}" />
   </Style>
 
-  <Style Selector="TextBlock.Mono">
+  <Style Selector=":is(TextBlock).Mono">
     <Setter Property="FontFamily" Value="{DynamicResource Font.Mono}" />
     <Setter Property="FontSize" Value="{DynamicResource FontSize.Body}" />
     <Setter Property="Foreground" Value="{DynamicResource Brush.Text.Primary}" />
     <Setter Property="TextWrapping" Value="Wrap" />
+  </Style>
+
+  <Style Selector="SelectableTextBlock">
+    <Setter Property="SelectionBrush" Value="{DynamicResource Brush.Accent}" />
+    <Setter Property="SelectionForegroundBrush" Value="{DynamicResource Brush.Text.OnAccent}" />
   </Style>
 
   <Style Selector="Button.Ghost">
@@ -293,6 +298,38 @@
 
   <Style Selector="Button.TitleButton.close:pointerover /template/ ContentPresenter#PART_ContentPresenter">
     <Setter Property="Background" Value="{DynamicResource Brush.Status.Error}" />
+  </Style>
+
+  <!-- 标题栏里带文字的按钮(如账号按钮): 与最小化/关闭同高, 宽度随内容, 文字垂直居中。 -->
+  <Style Selector="Button.TitleAction">
+    <Setter Property="Height" Value="24" />
+    <Setter Property="Margin" Value="0,0,6,0" />
+    <Setter Property="Padding" Value="10,0" />
+    <Setter Property="CornerRadius" Value="{DynamicResource CornerRadius.Control}" />
+    <Setter Property="Background" Value="{DynamicResource Brush.Accent}" />
+    <Setter Property="Foreground" Value="{DynamicResource Brush.Text.OnAccent}" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="FontSize" Value="{DynamicResource FontSize.List}" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+  </Style>
+
+  <Style Selector="Button.TitleAction:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="{DynamicResource Brush.Accent.Hover}" />
+    <Setter Property="TextBlock.Foreground" Value="{DynamicResource Brush.Text.OnAccent}" />
+  </Style>
+
+  <!-- 已登录时按钮退成次要样式: 它此时是"打开账号页", 不再是要人去点的登录入口。 -->
+  <Style Selector="Button.TitleAction.signedIn">
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Foreground" Value="{DynamicResource Brush.Text.Secondary}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="BorderBrush" Value="{DynamicResource Brush.Border.Subtle}" />
+  </Style>
+
+  <Style Selector="Button.TitleAction.signedIn:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="{DynamicResource Brush.Bg.Hover}" />
+    <Setter Property="TextBlock.Foreground" Value="{DynamicResource Brush.Text.Primary}" />
   </Style>
 
 </Styles>

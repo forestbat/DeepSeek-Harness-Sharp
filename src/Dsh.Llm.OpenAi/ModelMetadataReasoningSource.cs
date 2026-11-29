@@ -3,13 +3,26 @@ using System.Text.Json;
 
 namespace Dsh.Llm.OpenAi;
 
-/** 从 openai 兼容端点的 /models 响应读取每个模型支持的推理强度: 优先 opencode.variants, 其次 supported_parameters 的 reasoning_effort。 */
-public sealed class ModelMetadataReasoningSource : IModelReasoningSource
+/**
+ * 从 openai 兼容端点的 /models 响应读取每个模型支持的推理强度: 优先 opencode.variants, 其次 supported_parameters 的 reasoning_effort。
+ * 同一份响应里还带着该端点提供的全部模型 id, 一并留作模型清单(中转站的模型只能从这里知道)。
+ */
+public sealed partial class ModelMetadataReasoningSource : IModelReasoningSource
 {
+    private static readonly TimeSpan RefreshCooldown = TimeSpan.FromSeconds(10);
+
     private readonly string _baseUrl;
     private readonly string _apiKey;
     private readonly HttpClient _http;
+    private readonly BackgroundRefreshGate _gate = new(RefreshCooldown);
     private readonly ConcurrentDictionary<string, LlmModelReasoningInfo> _byModel = new(StringComparer.Ordinal);
+    /** 端点自报的上下文窗口: 中转站的模型不在 models.dev 目录里, 自动压缩只能问端点要。 */
+    private readonly ConcurrentDictionary<string, int> _contextWindows = new(StringComparer.Ordinal);
+    /** 端点自报的输出上限: 廉价探测在报错里顺带拿到的, 用于默认输出预算。 */
+    private readonly ConcurrentDictionary<string, int> _outputLimits = new(StringComparer.Ordinal);
+    /** 上一次探测失败/未声明的时刻(Environment.TickCount64), 0 表示没有记录。 */
+    private long _failedAt;
+    private volatile IReadOnlyList<string> _modelIds = [];
 
     public ModelMetadataReasoningSource(string baseUrl, string apiKey, HttpClient http)
     {
@@ -21,9 +34,143 @@ public sealed class ModelMetadataReasoningSource : IModelReasoningSource
     public LlmModelReasoningInfo? ReasoningFor(string model)
         => _byModel.TryGetValue(model, out var reasoning) ? reasoning : null;
 
-    /** 启动预热: 后台拉取, 失败静默(离线或端点不提供元数据时保持回退链)。 */
-    public void RefreshInBackground()
-        => _ = Task.Run(async () =>
+    /** 端点自报的模型清单: 拉取完成前与失败时为空。 */
+    public IReadOnlyList<string> ModelIds => _modelIds;
+
+    /**
+     * 某个模型的上下文窗口: 命中缓存直接返回; 没命中就补拉一次端点清单(受冷却窗口限制, 不会每轮都打网关)。
+     * 端点没声明就返回 null —— 调用方据此决定怎么降级, 而不是编一个数字。
+     */
+    public async Task<int?> EnsureContextWindowAsync(string model, CancellationToken cancellationToken)
+    {
+        if (_contextWindows.TryGetValue(model, out var known))
+            return known;
+        // 网关挂住/未声明时的静默期: 探测要等满超时, 不能让每一轮都白等一次。
+        if (_failedAt != 0 && Environment.TickCount64 - _failedAt < (long)FailedProbeCooldown.TotalMilliseconds)
+            return null;
+        if (!_gate.TryBegin())
+            return null;
+        try
+        {
+            await RefreshAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException)
+        {
+            _failedAt = Environment.TickCount64;
+            return null;
+        }
+        finally
+        {
+            _gate.End();
+        }
+        if (!_contextWindows.TryGetValue(model, out var probed) || probed <= 0)
+        {
+            // /models 没声明窗口(中转站很常见): 用一次最小请求问出服务端自己的上限。
+            // 服务端有时只报**输出**上限(现场: "maximum output length of 393216 tokens"), 那也算收获 ——
+            // 记下来给 ResolveModel 当默认输出, 但不能当成输入窗口: 两者不是一回事。
+            if (await ProbeDeclaredLimitAsync(model, cancellationToken).ConfigureAwait(false) is { } declared)
+            {
+                if (declared.IsContextWindow)
+                {
+                    _contextWindows[model] = declared.Value;
+                    return declared.Value;
+                }
+                _outputLimits[model] = declared.Value;
+            }
+            _failedAt = Environment.TickCount64;
+            return null;
+        }
+        return probed;
+    }
+
+    /** 端点自报的输出上限(廉价探测顺手拿到的); 没探测到返回 null。 */
+    public int? OutputLimitFor(string model) => _outputLimits.TryGetValue(model, out var limit) ? limit : null;
+
+    /**
+     * 廉价探测: 把 max_tokens 报成离谱的大值, 服务端在**生成之前**就会拒绝, 并在报错里写清自己的上限
+     * ("max_tokens must be <= N" / "maximum context length is N")。请求体只有一行 prompt, 基本不产生计费。
+     * 只在 /models 没给出窗口时跑一次, 结论进缓存; 任何失败都当作"问不出来", 不影响正常请求。
+     */
+    private async Task<DeclaredLimit?> ProbeDeclaredLimitAsync(string model, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var payload = JsonSerializer.Serialize(new
+            {
+                model,
+                messages = new[] { new { role = "user", content = "ping" } },
+                max_tokens = ProbeMaxTokens,
+                stream = false,
+            });
+            using var request = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/chat/completions")
+            {
+                Content = new StringContent(payload, System.Text.Encoding.UTF8, "application/json"),
+            };
+            request.Headers.TryAddWithoutValidation("Authorization", $"Bearer {_apiKey}");
+            using var response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            return response.IsSuccessStatusCode ? null : ParseDeclaredLimit(body);
+        }
+        catch (Exception error) when (error is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    /** 服务端在报错里自报的上限; IsContextWindow 区分它说的是输入窗口还是输出上限。 */
+    public readonly record struct DeclaredLimit(int Value, bool IsContextWindow);
+
+    /**
+     * 从报错文本里读出服务端自报的上限。
+     *
+     * 报错里通常有两个数(你请求的离谱值 + 服务端真实上限), 前后顺序不定, 所以取关键词之后那段里
+     * 最小的"像 token 上限"的值: "max_tokens must be <= 8192"、"maximum context length is 65536"、
+     * "Requested token count exceeds the configured maximum output length of 393216 tokens"。
+     */
+    public static DeclaredLimit? ParseDeclaredLimit(string body)
+    {
+        var keyword = DeclaredLimitKeyword().Match(body);
+        if (!keyword.Success)
+            return null;
+        var length = Math.Min(MessageScanLength, body.Length - keyword.Index);
+        var smallest = int.MaxValue;
+        foreach (System.Text.RegularExpressions.Match match in NumberInText().Matches(body.Substring(keyword.Index, length)))
+        {
+            if (!int.TryParse(match.Value, out var value) || value < MinPlausibleLimit || value > MaxPlausibleLimit)
+                continue;
+            smallest = Math.Min(smallest, value);
+        }
+        if (smallest == int.MaxValue)
+            return null;
+        // 关键词本身决定语义: 提到 context length/window 的才是输入窗口, 其余(max_tokens / output)都是输出上限。
+        return new DeclaredLimit(smallest, keyword.Value.StartsWith("context", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /** 关键词: max_tokens / max_completion_tokens / maximum output length / maximum context length / context window。 */
+    [System.Text.RegularExpressions.GeneratedRegex(
+        """(?:max(?:imum)?[_\s-]*(?:(?:output|completion)[_\s-]*)?(?:tokens?|length)|context[_\s-]*(?:length|window))""",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase)]
+    private static partial System.Text.RegularExpressions.Regex DeclaredLimitKeyword();
+
+    [System.Text.RegularExpressions.GeneratedRegex("""\d+""")]
+    private static partial System.Text.RegularExpressions.Regex NumberInText();
+
+    /** 只看关键词之后这么多个字符: 数字都在紧邻的句子里。 */
+    private const int MessageScanLength = 160;
+
+    /** 像 token 上限的数量级: 太小的多半是错误码, 太大的多半是"你请求的值"。 */
+    private const int MinPlausibleLimit = 1_000;
+    private const int MaxPlausibleLimit = 100_000_000;
+
+    /** 探测用的 max_tokens: 大到任何真实模型都会拒绝。 */
+    private const int ProbeMaxTokens = 1_000_000_000;
+
+    /** 清单还没拿到时补一次后台拉取(冷却窗口内合并): 端点抖动过之后不必重启进程就能恢复。 */
+    public void RequestRefresh()
+    {
+        if (_modelIds.Count > 0 || !_gate.TryBegin())
+            return;
+        _ = Task.Run(async () =>
         {
             try
             {
@@ -32,17 +179,73 @@ public sealed class ModelMetadataReasoningSource : IModelReasoningSource
             catch (Exception)
             {
             }
+            finally
+            {
+                _gate.End();
+            }
         });
+    }
 
     public async Task RefreshAsync(CancellationToken cancellationToken)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, $"{_baseUrl}/models");
         request.Headers.TryAddWithoutValidation("Authorization", $"Bearer {_apiKey}");
-        using var response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(ProbeTimeout);
+        using var response = await _http.SendAsync(request, timeout.Token).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
-        var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        var json = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
         foreach (var (model, reasoning) in Parse(json))
             _byModel[model] = reasoning;
+        foreach (var (model, window) in ParseContextWindows(json))
+            _contextWindows[model] = window;
+        _modelIds = EndpointModelList.ParseIds(json);
+    }
+
+    /** 端点请求是"有就用"的补充信息, 不能拖住回合: 超时按没声明处理。 */
+    private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(5);
+
+    /** 探测失败后的静默期。 */
+    private static readonly TimeSpan FailedProbeCooldown = TimeSpan.FromMinutes(5);
+
+    /**
+     * 从同一份 /models 响应里读上下文窗口, 容忍各网关的不同字段名:
+     * context_length / max_context_length / context_window / max_input_tokens, 以及 openrouter 风格的 top_provider.context_length。
+     * 输出上限(max_tokens / max_output_tokens)不是上下文窗口, 明确不取。
+     */
+    public static IReadOnlyDictionary<string, int> ParseContextWindows(string json)
+    {
+        var result = new Dictionary<string, int>(StringComparer.Ordinal);
+        using var document = JsonDocument.Parse(json);
+        if (!document.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
+            return result;
+        foreach (var entry in data.EnumerateArray())
+        {
+            if (entry.ValueKind != JsonValueKind.Object)
+                continue;
+            var id = entry.TryGetProperty("id", out var idElement) && idElement.ValueKind == JsonValueKind.String
+                ? idElement.GetString()
+                : null;
+            if (string.IsNullOrEmpty(id))
+                continue;
+            if (FirstPositive(entry, "context_length", "max_context_length", "context_window", "max_input_tokens") is { } window)
+                result[id] = window;
+            else if (entry.TryGetProperty("top_provider", out var provider) && provider.ValueKind == JsonValueKind.Object
+                && FirstPositive(provider, "context_length", "max_context_length") is { } nested)
+                result[id] = nested;
+        }
+        return result;
+    }
+
+    private static int? FirstPositive(JsonElement entry, params string[] names)
+    {
+        foreach (var name in names)
+        {
+            if (entry.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number
+                && value.TryGetInt32(out var number) && number > 0)
+                return number;
+        }
+        return null;
     }
 
     public static IReadOnlyDictionary<string, LlmModelReasoningInfo> Parse(string json)

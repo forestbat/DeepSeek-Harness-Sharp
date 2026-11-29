@@ -3,6 +3,8 @@ using Dsh.Gui.ViewModels;
 using Dsh.Llm;
 using Dsh.RemoteHost;
 using Dsh.Subagent;
+using Dsh.Sdk;
+using Dsh.Agent;
 
 namespace Dsh.Tests;
 
@@ -63,6 +65,39 @@ public sealed class SubagentViewModelTests
         Assert.Contains(published, item => item.Data is ToolCallPayload { Name: "bash" });
         Assert.Contains(published, item => item.Data is ToolResultPayload result &&
             MessageText.Flatten(result.Message.Content).Contains("child-out"));
+    });
+
+    /**
+     * 无头子代理在升档之前不进 SessionStore, 但它已经在跑: 列表与徽标必须以运行态为准把它算进来。
+     * 只按店里的列表算的话, 界面上要等到下一回合才看得到子代理, 用户这期间无从判断它起没起来。
+     */
+    [Fact]
+    public async Task RunningChildThatNeverEnteredTheStore_IsListedAndCounted() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateAsync();
+        using var panel = new SubagentPanelViewModel(await environment.OpenChatAsync());
+        panel.SetRoot(environment.Agent.Id);
+        await panel.RefreshAsync();
+        Assert.Empty(panel.Nodes);
+
+        var runtime = environment.App.Ctx.Get<SubagentRuntime>(SubagentRuntime.ServiceName)!;
+        var run = await runtime.StartAsync("spawn", new SubagentStartRequest
+        {
+            Parent = environment.Agent,
+            Label = "unflushed",
+            Prompt = [new TextBlock("running without a store flush")],
+            Signal = TestContext.Current.CancellationToken,
+        });
+        try
+        {
+            await panel.RefreshAsync();
+            var node = Assert.Single(panel.Nodes);
+            Assert.Equal(run.Id, node.Id);
+            Assert.Equal("unflushed", node.Label);
+            Assert.True(node.IsLive);
+            Assert.Equal("1", panel.Badge);
+        }
+        finally { await run.DisposeAsync(); }
     });
 
     [Fact]
@@ -207,10 +242,11 @@ public sealed class SubagentViewModelTests
 
         child.Append(new TurnStartPayload(1));
         child.Append(new ToolCallPayload(1, 1, ToolCallId.Create("call-live"), "bash", """{"command":"live"}"""));
+        // 工具卡片折叠态只显示工具名, 命令行在 ArgumentText 里。
         await GuiTestEnvironment.WaitForAsync(panel.Viewing!.Messages,
-            () => panel.Viewing.Messages.Any(message => message.Text.Contains("live")));
+            () => panel.Viewing.Messages.Any(message => message.ArgumentText.Contains("live")));
 
-        Assert.Contains(panel.Viewing!.Messages, message => message.Text.Contains("live"));
+        Assert.Contains(panel.Viewing!.Messages, message => message.ArgumentText.Contains("live"));
     });
 
     [Fact]
@@ -264,8 +300,13 @@ public sealed class SubagentViewModelTests
         await viewModel.Subagents.RefreshAsync();
 
         Assert.True(card.ShowSubagentStream);
-        Assert.Contains(card.SubagentStream, message => message.Kind == MessageKind.Tool && message.Text.Contains("inline-live"));
+        // 工具卡片折叠态只显示工具名, 命令参数在 ArgumentText 里。
+        Assert.Contains(card.SubagentStream, message => message.Kind == MessageKind.Tool && message.ArgumentText.Contains("inline-live"));
         Assert.Contains(card.SubagentStream, message => message.Kind == MessageKind.Result && message.Text.Contains("inline-live-out"));
         Assert.Contains(card.SubagentStream, message => message.Text.Contains("child-out"));
+
+        // Let any in-flight history read finish before closing the local transport and deleting the session.
+        viewModel.Subagents.Dispose();
+        await viewModel.Subagents.RefreshAsync();
     });
 }

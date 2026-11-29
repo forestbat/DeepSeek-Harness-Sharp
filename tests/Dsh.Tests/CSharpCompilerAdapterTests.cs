@@ -85,9 +85,9 @@ public sealed class CSharpCompilerAdapterTests
         Directory.CreateDirectory(app);
         await File.WriteAllTextAsync(
             Path.Combine(lib, "Lib.csproj"),
-            """
+            $"""
             <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <PropertyGroup><TargetFramework>{BuildTargetFramework.Value}</TargetFramework></PropertyGroup>
             </Project>
             """);
         await File.WriteAllTextAsync(
@@ -95,9 +95,9 @@ public sealed class CSharpCompilerAdapterTests
             "namespace Lib; public static class Values { public const int Answer = 42; }");
         await File.WriteAllTextAsync(
             Path.Combine(app, "App.csproj"),
-            """
+            $"""
             <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <PropertyGroup><TargetFramework>{BuildTargetFramework.Value}</TargetFramework></PropertyGroup>
               <ItemGroup><ProjectReference Include="..\Lib\Lib.csproj" /></ItemGroup>
             </Project>
             """);

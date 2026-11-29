@@ -4,6 +4,8 @@ using System.Text.Json.Nodes;
 using Dsh.Runtime;
 using Dsh.Core;
 using Dsh.Llm;
+using Dsh.Agent;
+using Dsh.Safety;
 
 namespace Dsh.Tools;
 
@@ -13,7 +15,7 @@ public static class WriteTool
 {
     public const string ToolName = "write";
 
-    private const string SectionText = "Use the write tool to create files or completely replace file contents. Existing files are overwritten, so read an existing file first (the default fs-observation-policy requires it) and prefer edit for targeted changes.";
+    private const string SectionText = "Read an existing file before overwriting it with write (the default fs-observation-policy requires it) and prefer edit for targeted changes.";
 
     public static IDisposable Register(Context ctx)
     {
@@ -23,6 +25,7 @@ public static class WriteTool
         var registration = tools.Register(new ToolDefinition
         {
             Name = ToolName,
+            MediatesFileAccess = true,
             Description = "Create or fully replace a UTF-8 text file.",
             Parameters = ToolSchemas.ObjectSchema(
                 new Dictionary<string, System.Text.Json.Nodes.JsonObject>
@@ -93,23 +96,10 @@ public static class WriteTool
         var operation = "create";
         if (File.Exists(target))
         {
-            before = await File.ReadAllTextAsync(target, new UTF8Encoding(false, false), exec.Signal);
+            before = await SafetyFileAccess.ReadTextAsync(target, exec, settings: new SettingsApproval()).ConfigureAwait(false);
             operation = "update";
         }
-        var directory = Path.GetDirectoryName(target);
-        if (directory is not null)
-            Directory.CreateDirectory(directory);
-        var tempPath = $"{target}.{Guid.NewGuid():N}.tmp";
-        try
-        {
-            await File.WriteAllTextAsync(tempPath, content, new UTF8Encoding(false, false), exec.Signal);
-            File.Move(tempPath, target, true);
-        }
-        finally
-        {
-            if (File.Exists(tempPath))
-                File.Delete(tempPath);
-        }
+        await SettingsMutation.WriteTextAsync(target, before ?? "", content, exec).ConfigureAwait(false);
         return new WriteResultValue(target, operation, before, content);
     }
 }

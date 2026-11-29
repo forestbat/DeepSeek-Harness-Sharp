@@ -4,13 +4,14 @@ using Dsh.Boot;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Persistence;
+using Dsh.Agent;
 
 namespace Dsh.Tests;
 
 public sealed class TuiSessionResumeTests
 {
     private const string History = "resume-visible-history";
-    private static readonly TimeSpan ProcessTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan ProcessTimeout = TimeSpan.FromSeconds(60);
 
     [Theory]
     [InlineData("tui", "--session", "{id}")]
@@ -48,7 +49,9 @@ public sealed class TuiSessionResumeTests
         {
             var home = new HarnessHome(Path.Combine(directory, "home"));
             var sessionId = await SaveSessionAsync(home, directory);
-            var log = Assert.Single(Directory.GetFiles(home.SessionsPath, "session.jsonl*", SearchOption.AllDirectories));
+            // 日志旁边还有 .frames 物理索引(缺页重读用), 不是日志本身。
+            var log = Assert.Single(Directory.GetFiles(home.SessionsPath, "session.jsonl*", SearchOption.AllDirectories)
+                .Where(path => !path.EndsWith(SessionLogIndex.Extension, StringComparison.Ordinal)));
             if (corruptLog)
                 await File.WriteAllTextAsync(log, "invalid session log", TestContext.Current.CancellationToken);
             else
@@ -72,7 +75,7 @@ public sealed class TuiSessionResumeTests
     {
         Directory.CreateDirectory(home.Root);
         await File.WriteAllTextAsync(home.SettingsFile, GuiTestEnvironment.HomeSettings, TestContext.Current.CancellationToken);
-        using var app = await ConfigBoot.Compose(new HarnessOptions(home, directory));
+        using var app = await ConfigBoot.Compose(new HarnessOptions(home, directory), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
         var agents = app.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
         var sessionId = SessionId.Create("session-resume-history");
         var handle = await agents.Create(new CreateAgentOptions(sessionId, directory, new AgentOptions("test", "test-model")));

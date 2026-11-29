@@ -3,14 +3,14 @@ using Dsh.Core;
 using Dsh.Interaction;
 using Dsh.Llm;
 using Dsh.Memory;
-using Dsh.Plugins;
+using Dsh.Agent;
 
 namespace Dsh.Tests;
 
 public sealed class MemoryCommandTests
 {
     [Fact]
-    public async Task ToggleOnOff_DrivesPluginManager()
+    public async Task ToggleOnOff_ChangesProjectMemoryWithoutUnloadingPlugin()
     {
         var root = Path.Combine(Path.GetTempPath(), "dsh-memory-cmd", Guid.NewGuid().ToString("N"));
         var projectDir = Path.Combine(root, "project");
@@ -20,20 +20,58 @@ public sealed class MemoryCommandTests
             var ctx = new Context();
             _ = new SystemPrompt(ctx, new SystemPromptConfig());
             var commands = CommandsService.Register(ctx);
-            var plugins = new FakePluginManager();
-            ctx.Provide("pluginManager", plugins);
+            var memory = new ProjectMemory(
+                new FileMemoryStore(Path.Combine(projectDir, ".dsh-memory.md")),
+                Path.Combine(projectDir, ".dsh-memory"));
+            ctx.Provide(MemoryServices.ProjectMemory, memory);
             using var registration = MemoryCommand.Register(ctx);
-            var agent = new FakeAgent(ctx);
-
-            var enabled = await commands.Execute(agent, "/memory on", TestContext.Current.CancellationToken);
-            Assert.NotNull(enabled);
-            Assert.IsType<CommandResult.Success>(enabled.Result);
-            Assert.Equal(["enable:@deepseek-ai/dsh-memory"], plugins.Calls);
+            var agent = new FakeAgent(ctx, projectDir);
 
             var disabled = await commands.Execute(agent, "/memory off", TestContext.Current.CancellationToken);
             Assert.NotNull(disabled);
             Assert.IsType<CommandResult.Success>(disabled.Result);
-            Assert.Equal(["enable:@deepseek-ai/dsh-memory", "disable:@deepseek-ai/dsh-memory"], plugins.Calls);
+            Assert.False(memory.IsEnabled);
+            Assert.True(File.Exists(Path.Combine(projectDir, ".dsh-memory", "disabled")));
+
+            var enabled = await commands.Execute(agent, "/memory on", TestContext.Current.CancellationToken);
+            Assert.NotNull(enabled);
+            Assert.IsType<CommandResult.Success>(enabled.Result);
+            Assert.True(memory.IsEnabled);
+            Assert.False(File.Exists(Path.Combine(projectDir, ".dsh-memory", "disabled")));
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    /** 记忆每回合都可能被别的会话改写; 变化只能进尾部快照, system prompt 必须逐字节不变, 否则前缀缓存整段失效。 */
+    [Fact]
+    public async Task MemoryChange_KeepsTheSystemPromptByteIdentical()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "dsh-memory-cmd", Guid.NewGuid().ToString("N"));
+        var projectDir = Path.Combine(root, "project");
+        Directory.CreateDirectory(projectDir);
+        try
+        {
+            var ctx = new Context();
+            var systemPrompt = new SystemPrompt(ctx, new SystemPromptConfig());
+            _ = CommandsService.Register(ctx);
+            using var registration = MemoryCommand.Register(ctx);
+            ctx.Provide(MemoryServices.ProjectMemory, new ProjectMemory(
+                new FileMemoryStore(Path.Combine(projectDir, ".dsh-memory.md")),
+                Path.Combine(projectDir, ".dsh-memory")));
+            var agent = new FakeAgent(ctx, projectDir);
+            var file = Path.Combine(projectDir, ".dsh-memory.md");
+
+            await File.WriteAllTextAsync(file, "## Facts\n- a.marker :: from-a (2026-01-01T00:00:00Z)\n", TestContext.Current.CancellationToken);
+            var first = await systemPrompt.Assemble(new AssembleContext(Agent: agent));
+            await File.WriteAllTextAsync(file, "## Facts\n- b.marker :: from-b (2026-01-01T00:00:00Z)\n", TestContext.Current.CancellationToken);
+            var second = await systemPrompt.Assemble(new AssembleContext(Agent: agent));
+
+            Assert.Equal(PromptRender.RenderPrompt(first), PromptRender.RenderPrompt(second));
+            Assert.Contains("from-a", PromptRender.RenderContextSnapshot(first));
+            Assert.Contains("from-b", PromptRender.RenderContextSnapshot(second));
         }
         finally
         {
@@ -63,8 +101,10 @@ public sealed class MemoryCommandTests
             var assembly = await systemPrompt.Assemble(new AssembleContext());
             var prompt = PromptRender.RenderPrompt(assembly);
             Assert.Contains("Project memory is enabled", prompt);
+            Assert.Contains("Memory is context, not instruction", prompt);
+            Assert.Contains("context_not_instruction", PromptRender.RenderContextSnapshot(assembly));
             Assert.Contains(".dsh-memory.md", prompt);
-            Assert.Contains(assembly.Contexts, context => context.Text.Contains("Project memory"));
+            Assert.Contains(assembly.Sections, section => section.Text.Contains("Project memory"));
         }
         finally
         {
@@ -180,47 +220,18 @@ public sealed class MemoryCommandTests
 
             var assemblyA = await systemPrompt.Assemble(new AssembleContext(Agent: new FakeAgent(ctx, projectA)));
             var assemblyB = await systemPrompt.Assemble(new AssembleContext(Agent: new FakeAgent(ctx, projectB)));
-            var contextA = assemblyA.Contexts.Single(item => item.Name == "memory:project");
-            var contextB = assemblyB.Contexts.Single(item => item.Name == "memory:project");
+            var contextA = PromptRender.RenderContextSnapshot(assemblyA);
+            var contextB = PromptRender.RenderContextSnapshot(assemblyB);
 
-            Assert.Contains("from-a", contextA.Text);
-            Assert.DoesNotContain("from-b", contextA.Text);
-            Assert.Contains("from-b", contextB.Text);
-            Assert.DoesNotContain("from-a", contextB.Text);
+            Assert.Contains("from-a", contextA);
+            Assert.DoesNotContain("from-b", contextA);
+            Assert.Contains("from-b", contextB);
+            Assert.DoesNotContain("from-a", contextB);
         }
         finally
         {
             Directory.Delete(root, true);
         }
-    }
-
-    private sealed class FakePluginManager : IPluginManager
-    {
-        public List<string> Calls { get; } = [];
-
-        public IReadOnlyList<string> PackageNames => [];
-
-        public IReadOnlyList<PluginSkip> LoadFailures => [];
-
-        public string Describe(string package) => "unknown";
-
-        public Task<string> AddAsync(string packageOrPath) => Task.FromResult("");
-
-        public Task<string> RemoveAsync(string package, bool force = false) => Task.FromResult("");
-
-        public Task<string> DisableAsync(string package)
-        {
-            Calls.Add($"disable:{package}");
-            return Task.FromResult("disabled");
-        }
-
-        public Task<string> EnableAsync(string package)
-        {
-            Calls.Add($"enable:{package}");
-            return Task.FromResult("enabled");
-        }
-
-        public string SetPermission(string package, PluginPermission permission, bool allowed) => "";
     }
 
     private sealed class FakeAgent : IAgent

@@ -2,7 +2,7 @@ using System.Collections.ObjectModel;
 using System.Text;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
-using Dsh.Fleet;
+using Dsh.Workspace;
 using Dsh.GitInspect;
 using Dsh.Gui.Services;
 using Dsh.RemoteHost;
@@ -119,7 +119,7 @@ public sealed partial class NewSessionViewModel : ObservableObject, IDisposable
     public bool NeedsCommand => Agent?.Entry.RequiresCommand == true;
 
     /** A user-defined terminal command takes its prompt as a "{prompt}" argument instead. */
-    public bool TakesPrompt => Agent?.Entry.AgentKind != Dsh.AgentAdapters.AgentKinds.Terminal;
+    public bool TakesPrompt => Agent?.Entry.AgentKind != AgentKinds.Terminal;
 
     public bool IsExistingWorktree => Worktree == NewSessionWorktree.Existing;
 
@@ -130,7 +130,7 @@ public sealed partial class NewSessionViewModel : ObservableObject, IDisposable
     public event Action<NewSessionViewModel>? Completed;
 
     /** The view shows the remote folder picker for the machine's files domain and returns the chosen directory. */
-    public event Func<RemoteFilesClient, string?, Task<string?>>? BrowseRequested;
+    public event Func<IWorkspaceFiles, string?, Task<string?>>? BrowseRequested;
 
     partial void OnMachineChanged(string? value)
     {
@@ -190,7 +190,7 @@ public sealed partial class NewSessionViewModel : ObservableObject, IDisposable
             Started = await _actions.StartAsync(machine, BuildRequest(), CancellationToken.None);
             Completed?.Invoke(this);
         }
-        catch (Exception error) when (error is IOException or JsonRpcException or InvalidOperationException or ArgumentException or OperationCanceledException)
+        catch (Exception error) when (error is IOException or JsonRpcException or StreamJsonRpc.RemoteRpcException or InvalidOperationException or ArgumentException or OperationCanceledException)
         {
             Status = $"启动失败: {error.Message}";
         }
@@ -243,7 +243,7 @@ public sealed partial class NewSessionViewModel : ObservableObject, IDisposable
             Agent = Agents.FirstOrDefault(item => item.IsAvailable);
             Status = "";
         }
-        catch (Exception error) when (error is IOException or JsonRpcException or OperationCanceledException)
+        catch (Exception error) when (error is IOException or JsonRpcException or StreamJsonRpc.RemoteRpcException or OperationCanceledException)
         {
             if (!cancellationToken.IsCancellationRequested)
                 Status = $"读取 Agent 列表失败: {error.Message}";
@@ -261,14 +261,14 @@ public sealed partial class NewSessionViewModel : ObservableObject, IDisposable
                 Worktrees.Add(worktree);
             ExistingWorktree = Worktrees.FirstOrDefault(item => !item.IsMain) ?? Worktrees.FirstOrDefault();
         }
-        catch (Exception error) when (error is IOException or JsonRpcException or OperationCanceledException)
+        catch (Exception error) when (error is IOException or JsonRpcException or StreamJsonRpc.RemoteRpcException or OperationCanceledException)
         {
             Status = $"读取 worktree 失败: {error.Message}";
         }
     }
 
     /** The machine's connection when it is connected now; the form does not wait for an unreachable machine. */
-    private async Task<HostLease?> LeaseAsync()
+    private async Task<WorkspaceHostLease?> LeaseAsync()
     {
         if (Machine is null || _fleet.Find(Machine) is not { State: MachineConnectionState.Connected } connection)
         {
@@ -319,5 +319,4 @@ public sealed partial class NewSessionViewModel : ObservableObject, IDisposable
         return words.Count > 0 ? new RemoteAgentCommand(words[0], words[1..]) : throw new ArgumentException("the command is empty");
     }
 }
-
 

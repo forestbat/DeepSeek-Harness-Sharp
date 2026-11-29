@@ -3,11 +3,12 @@ using Dsh.Interaction;
 using Dsh.Llm;
 using Dsh.RemoteHost;
 using Dsh.Runtime;
+using Dsh.Sdk;
 
 namespace Dsh.Host;
 
 /** Commands, persisted session mutations and subagent inspection. */
-internal sealed class HarnessRemoteSessionEditingBackend(HarnessRemoteRuntime runtime, IRemoteAgentBackend agents) : IRemoteSessionEditingBackend
+internal sealed class HarnessRemoteSessionEditingBackend(HarnessRemoteRuntime runtime, IRemoteAgentBackend agents, HostPtySessions ptys) : IRemoteSessionEditingBackend
 {
     public async Task<RemoteCommandResult> ExecuteSessionCommandAsync(string sessionId, string line, CancellationToken cancellationToken)
     {
@@ -31,17 +32,32 @@ internal sealed class HarnessRemoteSessionEditingBackend(HarnessRemoteRuntime ru
     {
         var id = SessionId.Create(sessionId);
         var persistence = runtime.Persistence ?? throw new InvalidOperationException("session persistence is unavailable");
+        // 空会话默认不落盘, 但改名是用户明确动作: 先把只含头的日志建出来, 标题才能持久化。
+        var header = runtime.Store.Get(id)?.Header ?? persistence.Stat(id)?.Header;
+        if (header is not null)
+            persistence.RenameSession(header with { Title = title }, title);
         if (runtime.Store.Get(id) is { } session)
             session.Rename(title);
-        persistence.Rename(id, title);
         runtime.Sessions.SetTitle(sessionId, title);
         return Task.CompletedTask;
     }
 
+    /**
+     * 会话整条消失: 先结束它的进程, 再删日志与登记。
+     * 终端类会话的 PTY 由 daemon 持有, 删除时要连启动记录一起丢掉 —— 只删登记的话, 它还能被重新列出来或按记录复活。
+     */
     public async Task DeleteSessionAsync(string sessionId, CancellationToken cancellationToken)
     {
-        if (runtime.Sessions.Get(sessionId) is not null)
-            await agents.StopAgentAsync(sessionId, cancellationToken).ConfigureAwait(false);
+        switch (runtime.Sessions.Get(sessionId)?.Kind)
+        {
+            case HostSessionKinds.Terminal:
+            case HostSessionKinds.External:
+                await ptys.DeleteAsync(sessionId, cancellationToken).ConfigureAwait(false);
+                break;
+            case not null:
+                await agents.StopAgentAsync(sessionId, cancellationToken).ConfigureAwait(false);
+                break;
+        }
         (runtime.Persistence ?? throw new InvalidOperationException("session persistence is unavailable")).Delete(SessionId.Create(sessionId));
         runtime.Sessions.Remove(sessionId);
     }
@@ -54,6 +70,30 @@ internal sealed class HarnessRemoteSessionEditingBackend(HarnessRemoteRuntime ru
             ?? throw new InvalidOperationException("approval service is unavailable");
         approvals.SetPolicy(runtime.Require(sessionId), parsed);
         return Task.CompletedTask;
+    }
+
+    /**
+     * 会话整段的用户消息时间线: 活会话扫内存, 非活会话读日志。
+     * 客户端要用它在"还没渲染多少历史"的时候就把时间轴画满, 因此这里不能依赖客户端已拿到多少事件。
+     */
+    public Task<IReadOnlyList<RemoteTimelineEntry>> ListSessionTimelineAsync(string sessionId, CancellationToken cancellationToken)
+    {
+        var id = SessionId.Create(sessionId);
+        IReadOnlyList<SessionTimeline.Entry> entries;
+        if (runtime.Store.Get(id) is { } live)
+        {
+            entries = SessionTimeline.UserMessages(live);
+        }
+        else
+        {
+            var persistence = runtime.Persistence
+                ?? throw new InvalidOperationException("session persistence is unavailable");
+            using var handle = persistence.Open(id, SessionAccess.Read);
+            entries = SessionTimeline.FromEvents(handle.Read());
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult<IReadOnlyList<RemoteTimelineEntry>>(
+            [.. entries.Select(entry => new RemoteTimelineEntry(entry.Seq, entry.Time, SessionTimeline.Preview(entry.Text)))]);
     }
 
     public async Task<IReadOnlyList<RemoteSubagentInfo>> ListSubagentsAsync(string rootSessionId, CancellationToken cancellationToken)

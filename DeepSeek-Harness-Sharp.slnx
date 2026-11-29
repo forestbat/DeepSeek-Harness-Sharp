@@ -8,16 +8,26 @@
     <File Path="compose.yaml" />
   </Folder>
   <Folder Name="/src/">
+    <!--
+      Dsh.Android 不在解决方案里: 它需要 android 工作负载与 JDK/Android SDK, 缺任何一个,
+      IDE 都会把该项目整体加载失败并把它下面的每个文件标成错误。
+      需要时单独构建: dotnet build src/Dsh.Android/Dsh.Android.csproj
+    -->
     <Project Path="src/Dsh.A2A/Dsh.A2A.csproj" />
     <Project Path="src/Dsh.Account/Dsh.Account.csproj" />
     <Project Path="src/Dsh.Acp/Dsh.Acp.csproj" />
     <Project Path="src/Dsh.AgentAdapters/Dsh.AgentAdapters.csproj" />
     <Project Path="src/Dsh.AgentInstructions/Dsh.AgentInstructions.csproj" />
+    
     <Project Path="src/Dsh.Board/Dsh.Board.csproj" />
-    <Project Path="src/Dsh.Boot/Dsh.Boot.csproj" />
+        <Project Path="src/Dsh.Agent/Dsh.Agent.csproj" />
+<Project Path="src/Dsh.Boot/Dsh.Boot.csproj" />
     <Project Path="src/Dsh.Checkpoints/Dsh.Checkpoints.csproj" />
+    <Project Path="src/Dsh.Checkpoints.Contracts/Dsh.Checkpoints.Contracts.csproj" />
     <Project Path="src/Dsh.Compaction/Dsh.Compaction.csproj" />
     <Project Path="src/Dsh.Core/Dsh.Core.csproj" />
+    <Project Path="src/Dsh.CSharpRepl/Dsh.CSharpRepl.csproj" />
+    <Project Path="src/Dsh.Csx/Dsh.Csx.csproj" />
     <Project Path="src/Dsh.Deliverables/Dsh.Deliverables.csproj" />
     <Project Path="src/Dsh.E2b/Dsh.E2b.csproj" />
     <Project Path="src/Dsh.Fleet.Iroh/Dsh.Fleet.Iroh.csproj" />
@@ -25,7 +35,9 @@
     <Project Path="src/Dsh.GitInspect/Dsh.GitInspect.csproj" />
     <Project Path="src/Dsh.Goal/Dsh.Goal.csproj" />
     <Project Path="src/Dsh.Gui/Dsh.Gui.csproj" />
-    <Project Path="src/Dsh.IdeHistory/Dsh.IdeHistory.csproj" />
+    <Project Path="src/Dsh.Gui.Shared/Dsh.Gui.Shared.csproj" />
+    <Project Path="src/Dsh.Workspace/Dsh.Workspace.csproj" />
+    <Project Path="src/Dsh.Ide/Dsh.Ide.csproj" />
     <Project Path="src/Dsh.Interaction.AskUser/Dsh.Interaction.AskUser.csproj" />
     <Project Path="src/Dsh.Interaction/Dsh.Interaction.csproj" />
     <Project Path="src/Dsh.Inspection/Dsh.Inspection.csproj" />
@@ -37,23 +49,27 @@
     <Project Path="src/Dsh.Lsp/Dsh.Lsp.csproj" />
     <Project Path="src/Dsh.Lsp.CSharp/Dsh.Lsp.CSharp.csproj" />
     <Project Path="src/Dsh.Lsp.Python/Dsh.Lsp.Python.csproj" />
+    <Project Path="src/Dsh.Ma2a/Dsh.Ma2a.csproj" />
+    <Project Path="src/Dsh.Ma2a.Tools/Dsh.Ma2a.Tools.csproj" />
     <Project Path="src/Dsh.Mcp/Dsh.Mcp.csproj" />
     <Project Path="src/Dsh.Memory/Dsh.Memory.csproj" />
     <Project Path="src/Dsh.Notifications/Dsh.Notifications.csproj" />
     <Project Path="src/Dsh.Persistence/Dsh.Persistence.csproj" />
-    <Project Path="src/Dsh.PlanMode/Dsh.PlanMode.csproj" />
-    <Project Path="src/Dsh.Presets/Dsh.Presets.csproj" />
     <Project Path="src/Dsh.Plugins.Abstractions/Dsh.Plugins.Abstractions.csproj" />
     <Project Path="src/Dsh.Plugins.Generator/Dsh.Plugins.Generator.csproj" />
     <Project Path="src/Dsh.Plugins.Host/Dsh.Plugins.Host.csproj" />
     <Project Path="src/Dsh.Plugins.Native.Host/Dsh.Plugins.Native.Host.csproj" />
     <Project Path="src/Dsh.Plugins.Native/Dsh.Plugins.Native.csproj" />
+    <Project Path="src/Dsh.Plugins.Sandbox/Dsh.Plugins.Sandbox.csproj" />
     <Project Path="src/Dsh.Pty/Dsh.Pty.csproj" />
     <Project Path="src/Dsh.PtyTerminal/Dsh.PtyTerminal.csproj" />
     <Project Path="src/Dsh.Ptc/Dsh.Ptc.csproj" />
     <Project Path="src/Dsh.RemoteHost.Client/Dsh.RemoteHost.Client.csproj" />
+    <Project Path="src/Dsh.RemoteHost.Contracts/Dsh.RemoteHost.Contracts.csproj" />
     <Project Path="src/Dsh.RemoteHost.Server/Dsh.RemoteHost.Server.csproj" />
-    <Project Path="src/Dsh.Runtime/Dsh.Runtime.csproj" />
+        <Project Path="src/Dsh.Subprocess/Dsh.Subprocess.csproj" />
+<Project Path="src/Dsh.Runtime/Dsh.Runtime.csproj" />
+<Project Path="src/Dsh.Sandbox/Dsh.Sandbox.csproj" />
     <Project Path="src/Dsh.Schedule/Dsh.Schedule.csproj" />
     <Project Path="src/Dsh.ScriptHost/Dsh.ScriptHost.csproj" />
     <Project Path="src/Dsh.Sdk/Dsh.Sdk.csproj" />
@@ -76,7 +92,11 @@
     <Project Path="tests/Dsh.GuiViewsHarness/Dsh.GuiViewsHarness.csproj" />
     <Project Path="tests/Dsh.IocAotSmoke/Dsh.IocAotSmoke.csproj" />
     <Project Path="tests/Dsh.ManagedPluginSample/Dsh.ManagedPluginSample.csproj" />
+    <Project Path="tests/Dsh.SandboxPluginSample/Dsh.SandboxPluginSample.csproj" />
     <Project Path="tests/Dsh.McpResourceServerSample/Dsh.McpResourceServerSample.csproj" />
+    <Project Path="tests/Dsh.Ma2a.Tests/Dsh.Ma2a.Tests.csproj" />
+    <Project Path="tests/Dsh.Ma2a.ToolTests/Dsh.Ma2a.ToolTests.csproj" />
+    <Project Path="tests/Dsh.Ma2a.Integration/Dsh.Ma2a.Integration.csproj" />
     <Project Path="tests/Dsh.Tests/Dsh.Tests.csproj" />
   </Folder>
   <Folder Name="/templates/">

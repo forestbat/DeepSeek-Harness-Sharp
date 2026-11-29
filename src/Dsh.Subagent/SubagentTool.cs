@@ -6,6 +6,8 @@ using Dsh.Runtime.Events;
 using Dsh.Boot;
 using Dsh.Core;
 using Dsh.Llm;
+using Dsh.Sdk;
+using Dsh.Agent;
 
 namespace Dsh.Subagent;
 
@@ -53,9 +55,6 @@ public static class SubagentTool
     private const string ProviderParameter = "provider";
     private const string ModelParameter = "model";
     private const string ReasoningEffortParameter = "reasoning_effort";
-
-    private const string BackgroundJobsUnavailable =
-        "background jobs unavailable: load @deepseek-ai/dsh-jobs and @deepseek-ai/dsh-tool-jobs";
 
     public static IDisposable Apply(Context ctx, SubagentToolConfig config)
     {
@@ -183,6 +182,12 @@ public static class SubagentTool
         };
     }
 
+    /**
+     * 工具输出契约: 后台分支的 runId 是必需的, jobId 只在有 job 控制器时才有
+     * (BackgroundRunDispatch.JobId 可为 null), 所以不能把 jobId 写成 required。
+     * 改动这里必须同步改 StartBackgroundRun / SettleForegroundRun 的返回值,
+     * 回归用例见 SubagentTests.OutputContract_*。
+     */
     private static readonly JsonObject OutputSchema = new()
     {
         ["oneOf"] = new JsonArray
@@ -191,22 +196,12 @@ public static class SubagentTool
             {
                 ["type"] = "object",
                 ["additionalProperties"] = false,
-                ["required"] = new JsonArray("kind", "jobId"),
+                ["required"] = new JsonArray("kind", "runId"),
                 ["properties"] = new JsonObject
                 {
                     ["kind"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("background") },
+                    ["runId"] = new JsonObject { ["type"] = "string" },
                     ["jobId"] = new JsonObject { ["type"] = "string" },
-                },
-            },
-            new JsonObject
-            {
-                ["type"] = "object",
-                ["additionalProperties"] = false,
-                ["required"] = new JsonArray("kind", "subagentId"),
-                ["properties"] = new JsonObject
-                {
-                    ["kind"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("continuable") },
-                    ["subagentId"] = new JsonObject { ["type"] = "string" },
                 },
             },
             new JsonObject
@@ -256,9 +251,9 @@ public static class SubagentTool
             ToolFilter = config.ToolFilter,
             MaxDepth = config.MaxDepth,
         };
-        if (ResolveRunInBackground(args, config))
-            throw new InvalidOperationException(BackgroundJobsUnavailable);
-        return await SettleForegroundRun(await subagents.StartAsync(config.Provider, request));
+        if (!ResolveRunInBackground(args, config))
+            return await SettleForegroundRun(await subagents.StartAsync(config.Provider, request));
+        return await StartBackgroundRun(ctx, parent, subagents, config.Provider, request with { Background = true });
     }
 
     private static bool ResolveRunInBackground(JsonElement args, SubagentToolConfig config)
@@ -337,6 +332,30 @@ public static class SubagentTool
                 + "— fix that setting, or pass a `provider` and `model` listed by `list_subagent_models`",
                 error);
         }
+    }
+
+    /**
+     * 后台运行: 立即返回, 由完成回调把结果投回父会话并唤醒它。
+     *
+     * 这样用户在主会话按停只结束父自己的回合, 子代理继续跑完; 跑完的通知会把已经停下的父会话叫醒接着走。
+     */
+    private static async Task<object?> StartBackgroundRun(
+        Context ctx,
+        IAgent parent,
+        SubagentRuntime subagents,
+        string provider,
+        SubagentStartRequest request)
+    {
+        var run = await subagents.StartAsync(provider, request);
+        var dispatch = BackgroundRunDispatch.Start(ctx, parent, subagents, run, request.Label ?? "subagent task");
+        var value = new JsonObject
+        {
+            ["kind"] = "background",
+            ["runId"] = run.Id.Value,
+        };
+        if (dispatch.JobId is { } jobId)
+            value["jobId"] = jobId;
+        return value;
     }
 
     private static async Task<object?> SettleForegroundRun(ISubagentRun run)
@@ -428,9 +447,12 @@ public static class SubagentTool
     {
         var kind = value.GetProperty("kind").GetString();
         if (kind == "background")
-            return $"Subagent queued as background job {value.GetProperty("jobId").GetString()}";
-        if (kind == "continuable")
-            return $"Subagent running in the background as continuable subagent {value.GetProperty("subagentId").GetString()}";
+        {
+            var runId = value.GetProperty("runId").GetString();
+            return value.TryGetProperty("jobId", out var jobId) && jobId.GetString() is { Length: > 0 } id
+                ? $"Subagent queued as background job {id} (run {runId}); its result will be posted back to this session when it finishes"
+                : $"Subagent queued in the background (run {runId}); its result will be posted back to this session when it finishes";
+        }
         return OutputValueText(value.GetProperty("output"));
     }
 

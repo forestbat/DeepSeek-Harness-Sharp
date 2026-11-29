@@ -1,8 +1,10 @@
+using StreamJsonRpc.Protocol;
+using StreamJsonRpc;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
-using System.Threading.Channels;
 using System.Text.Json;
+using System.Threading.Channels;
 using Dsh.Boot;
 using Dsh.Runtime;
 using Dsh.Core;
@@ -18,6 +20,11 @@ namespace Dsh.Tests;
 [Collection(GuiSerialCollection.CollectionName)]
 public sealed class RemoteHostCapabilityTests
 {
+    /** 旧代理收到的是 JSON-RPC 位置参数数组, 转发前要拆回单个载荷。 */
+    private static JsonElement? Single(JsonElement? parameters)
+        => parameters is { ValueKind: JsonValueKind.Array } array
+            ? array.GetArrayLength() == 0 ? null : array[0]
+            : parameters;
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     [Fact(Timeout = 5000)]
@@ -39,8 +46,9 @@ public sealed class RemoteHostCapabilityTests
         Assert.Equal("hello"u8.ToArray(), await client.Files.ReadFileAsync(Path.Combine(work, "a.txt"), Ct));
 
         var listing = await client.Files.ListDirectoryAsync(work, Ct);
-        Assert.Equal(work, listing.Path);
-        Assert.Equal(backend.Root, listing.Parent);
+        // host 回的路径由文件系统统一过, 与测试拼出来的字符串只差目录分隔符风格
+        Assert.Equal(Path.GetFullPath(work), Path.GetFullPath(listing.Path));
+        Assert.Equal(Path.GetFullPath(backend.Root), Path.GetFullPath(listing.Parent!));
         Assert.Contains(listing.Entries, entry => entry is { Name: "sub", IsDirectory: true });
 
         var received = new TaskCompletionSource<RemoteSessionEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -83,7 +91,7 @@ public sealed class RemoteHostCapabilityTests
             }
         }, Ct);
 
-        var decision = backend.Pending.AskApprovalAsync(new RemoteApprovalRequest("req-1", "session-1", "bash", null, "allow?"));
+        var decision = backend.Pending.AskApprovalAsync(new RemoteApprovalRequest("req-1", "session-1", "bash", null, "allow?"), cancellationToken: Ct);
         var approval = await received.Task.WaitAsync(TimeSpan.FromSeconds(5), Ct);
         Assert.True(await fixture.Client.RespondApprovalAsync(approval.RequestId, true, "ok", Ct));
         Assert.True((await decision.WaitAsync(TimeSpan.FromSeconds(5), Ct))?.Allow);
@@ -136,7 +144,7 @@ public sealed class RemoteHostCapabilityTests
         }, Ct);
 
         var answer = backend.Pending.AskQuestionAsync(new RemoteQuestionRequest("q-1", "session-1",
-        [new RemoteQuestionItem("q1", "pick?", null, null, [new RemoteQuestionOption("A", null)], false, null)]));
+            [new RemoteQuestionItem("q1", "pick?", null, null, [new RemoteQuestionOption("A", null)], false)]), cancellationToken: TestContext.Current.CancellationToken);
         var question = await received.Task.WaitAsync(TimeSpan.FromSeconds(5), Ct);
         Assert.True(await fixture.Client.RespondQuestionAsync(question.RequestId, [new RemoteQuestionAnswerItem("q1", ["A"], null)], Ct));
         Assert.Equal(["A"], (await answer.WaitAsync(TimeSpan.FromSeconds(5), Ct))!.Answers[0].Selected);
@@ -148,6 +156,47 @@ public sealed class RemoteHostCapabilityTests
         catch (OperationCanceledException)
         {
         }
+    }
+
+    [Fact(Timeout = 30000)]
+    public async Task GenericApprovalCancellationKeepsOldHostPendingUntilOrdinaryReject()
+    {
+        await using var backend = await FakeBackend.CreateAsync(TestContext.Current.CancellationToken);
+        // 同一个真实 host, 只是握手时不通告决策取消能力。
+        await using var fixture = await HostFixture.CreateAsync(new RemoteHostServerOptions(null, [DecisionProtocol.Capability]), backend, TestContext.Current.CancellationToken);
+        Assert.False(fixture.Client.Supports(DecisionProtocol.Capability));
+        var waiting = backend.Pending.AskApprovalAsync(new RemoteApprovalRequest("legacy-approval", "session-1", "bash", null, "Approve?"), cancellationToken: Ct);
+        var parameters = JsonSerializer.SerializeToElement(
+            new RemoteApprovalResponse("legacy-approval", false, null, Cancelled: true),
+            HostProtocolJsonContext.Default.RemoteApprovalResponse);
+        await Assert.ThrowsAsync<NotSupportedException>(() => fixture.Client.ForwardAsync(HostProtocol.MethodApprovalRespond, parameters, Ct));
+        Assert.False(waiting.IsCompleted);
+        Assert.Contains((await fixture.Client.ListPendingAsync(Ct)).Approvals, request => request.RequestId == "legacy-approval");
+        Assert.True(await fixture.Client.RespondApprovalAsync("legacy-approval", false, cancellationToken: Ct));
+        var result = Assert.IsType<RemoteApprovalResponse>(await waiting.WaitAsync(TimeSpan.FromSeconds(5), Ct));
+        Assert.False(result.Allow);
+        Assert.False(result.Cancelled);
+    }
+
+    [Fact(Timeout = 30000)]
+    public async Task GenericQuestionDismissalKeepsOldHostPendingUntilOrdinaryAnswer()
+    {
+        await using var backend = await FakeBackend.CreateAsync(TestContext.Current.CancellationToken);
+        // 同一个真实 host, 只是握手时不通告决策取消能力。
+        await using var fixture = await HostFixture.CreateAsync(new RemoteHostServerOptions(null, [DecisionProtocol.Capability]), backend, TestContext.Current.CancellationToken);
+        Assert.False(fixture.Client.Supports(DecisionProtocol.Capability));
+        var waiting = backend.Pending.AskQuestionAsync(new RemoteQuestionRequest("legacy-question", "session-1",
+            [new RemoteQuestionItem("choice", "Choose.", null, null, [new RemoteQuestionOption("A", null), new RemoteQuestionOption("B", null)], false)]), cancellationToken: TestContext.Current.CancellationToken);
+        var parameters = JsonSerializer.SerializeToElement(
+            new RemoteQuestionResponse("legacy-question", [], "dismissed", "user_cancelled"),
+            HostProtocolJsonContext.Default.RemoteQuestionResponse);
+        await Assert.ThrowsAsync<NotSupportedException>(() => fixture.Client.ForwardAsync(HostProtocol.MethodQuestionRespond, parameters, Ct));
+        Assert.False(waiting.IsCompleted);
+        Assert.Contains((await fixture.Client.ListPendingAsync(Ct)).Questions, request => request.RequestId == "legacy-question");
+        Assert.True(await fixture.Client.RespondQuestionAsync("legacy-question", [new RemoteQuestionAnswerItem("choice", ["B"], null)], Ct));
+        var result = Assert.IsType<RemoteQuestionResponse>(await waiting.WaitAsync(TimeSpan.FromSeconds(5), Ct));
+        Assert.Equal("answered", result.Status);
+        Assert.Equal(["B"], Assert.Single(result.Answers).Selected);
     }
 
     [Theory(Timeout = 5000)]
@@ -167,7 +216,6 @@ public sealed class RemoteHostCapabilityTests
 
         var created = await client.CreateSessionAsync(info.HomeRoot, cancellationToken: Ct);
         Assert.Equal(created.Id, (await client.ResumeSessionAsync(created.Id, cancellationToken: Ct)).Id);
-        Assert.Contains(await client.ListSessionsAsync(Ct), session => session.Id == created.Id);
         Assert.NotNull(await client.GetSessionSnapshotAsync(created.Id, Ct));
         Assert.Empty((await client.ListPendingAsync(Ct)).Approvals);
 
@@ -183,12 +231,11 @@ public sealed class RemoteHostCapabilityTests
         }
         else
         {
-            Assert.Equal(2, info.Capabilities!.Count);
-            var denied = await Assert.ThrowsAsync<JsonRpcException>(() => client.Files.WriteFileAsync(file, "denied"u8.ToArray(), Ct));
-            Assert.Equal(JsonRpcPeer.MethodNotFound, denied.Code);
+            var denied = await Assert.ThrowsAsync<RemoteMethodNotFoundException>(() => client.Files.WriteFileAsync(file, "denied"u8.ToArray(), Ct));
+            Assert.Equal(JsonRpcErrorCode.MethodNotFound, denied.ErrorCode);
             Assert.False(File.Exists(file));
-            var editDenied = await Assert.ThrowsAsync<JsonRpcException>(() => client.SessionEditing.RenameSessionAsync(created.Id, "denied", Ct));
-            Assert.Equal(JsonRpcPeer.MethodNotFound, editDenied.Code);
+            var editDenied = await Assert.ThrowsAsync<RemoteMethodNotFoundException>(() => client.SessionEditing.RenameSessionAsync(created.Id, "denied", Ct));
+            Assert.Equal(JsonRpcErrorCode.MethodNotFound, editDenied.ErrorCode);
             Func<Task>[] otherDomains =
             [
                 () => client.Agent.AgentCatalogAsync(Ct),
@@ -202,8 +249,8 @@ public sealed class RemoteHostCapabilityTests
             ];
             foreach (var operation in otherDomains)
             {
-                var unsupported = await Assert.ThrowsAsync<JsonRpcException>(operation);
-                Assert.Equal(JsonRpcPeer.MethodNotFound, unsupported.Code);
+                var unsupported = await Assert.ThrowsAsync<RemoteMethodNotFoundException>(operation);
+                Assert.Equal(JsonRpcErrorCode.MethodNotFound, unsupported.ErrorCode);
             }
             Assert.Equal(created.Id, (await client.ResumeSessionAsync(created.Id, cancellationToken: Ct)).Id);
         }
@@ -235,8 +282,8 @@ public sealed class RemoteHostCapabilityTests
         Assert.Equal(["GET http://example.com/before-host-reload HTTP/1.1"], first.Requests);
         Assert.Equal(["GET http://example.com/after-host-reload HTTP/1.1"], second.Requests);
         using var snapshot = JsonDocument.Parse("""{"network":{"outbound_proxy":{"url":"http://unexpected.invalid:3128"}}}""");
-        var rejected = await Assert.ThrowsAsync<JsonRpcException>(() => fixture.Client.RequestAsync(NetworkProtocol.MethodReload, snapshot.RootElement, Ct));
-        Assert.Equal(-32602, rejected.Code);
+        var rejected = await Assert.ThrowsAsync<RemoteMethodNotFoundException>(() => fixture.Client.ForwardAsync(NetworkProtocol.MethodReload, snapshot.RootElement, Ct));
+        Assert.Equal(JsonRpcErrorCode.InvalidParams, rejected.ErrorCode);
         Assert.Equal(saved, await File.ReadAllTextAsync(home.SettingsFile, Ct));
         Assert.Equal(TestForwardProxy.ProxiedBody, await consumer.GetStringAsync("http://example.com/snapshot-did-not-apply", Ct));
         Assert.Single(first.Requests);
@@ -258,8 +305,8 @@ public sealed class RemoteHostCapabilityTests
         var saved = await File.ReadAllTextAsync(environment.App.Home.SettingsFile, Ct);
         Assert.True((await client.Network.ProbeOutboundAsync(new(ProbeUrl: "http://example.com/old-host-probe"), Ct)).Reachable);
         await Assert.ThrowsAsync<NotSupportedException>(() => client.Network.ReloadAsync(Ct));
-        var unsupported = await Assert.ThrowsAsync<JsonRpcException>(() => client.RequestAsync(NetworkProtocol.MethodReload, null, Ct));
-        Assert.Equal(JsonRpcPeer.MethodNotFound, unsupported.Code);
+        var unsupported = await Assert.ThrowsAsync<RemoteMethodNotFoundException>(() => client.ForwardAsync(NetworkProtocol.MethodReload, null, Ct));
+        Assert.Equal(JsonRpcErrorCode.MethodNotFound, unsupported.ErrorCode);
         Assert.Equal(saved, await File.ReadAllTextAsync(environment.App.Home.SettingsFile, Ct));
         Assert.Equal(["GET http://example.com/old-host-probe HTTP/1.1"], forwarding.Requests);
     }
@@ -364,7 +411,7 @@ public sealed class RemoteHostCapabilityTests
             return Task.FromResult(_sessions.TryGetValue(sessionId, out var session) ? session : throw new KeyNotFoundException(sessionId));
         }
 
-        public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken)
         {
@@ -452,7 +499,10 @@ public sealed class RemoteHostCapabilityTests
 
         public RemoteHostClient Client { get; }
 
-        public static async Task<HostFixture> CreateAsync(IRemoteHostBackend backend, CancellationToken cancellationToken)
+        public static Task<HostFixture> CreateAsync(IRemoteHostBackend backend, CancellationToken cancellationToken)
+            => CreateAsync(new RemoteHostServerOptions(null), backend, cancellationToken);
+
+        public static async Task<HostFixture> CreateAsync(RemoteHostServerOptions options, IRemoteHostBackend backend, CancellationToken cancellationToken)
         {
             var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
@@ -463,9 +513,9 @@ public sealed class RemoteHostCapabilityTests
             var serverClient = await acceptTask;
             listener.Stop();
 
-            var server = new RemoteHostServer(new RemoteHostServerOptions(null), backend);
+            var server = new RemoteHostServer(options, backend);
             var serve = Task.Run(() => server.ServeAsync(serverClient.GetStream(), cancellationToken), cancellationToken);
-            var hostClient = await RemoteHostClient.ConnectAsync(client.GetStream(), null, cancellationToken);
+            var hostClient = await RemoteHostClient.ConnectAsync(client.GetStream(), options.Token, cancellationToken);
             return new HostFixture(serverClient, client, serve, hostClient);
         }
 

@@ -12,6 +12,14 @@ public sealed class PtyDaemonNotRunningException : Exception
     }
 }
 
+/**
+ * daemon 里没有这个 pty: 既不在运行, 也没有落盘的启动记录。
+ *
+ * 对"停止/删除这个会话"而言目标状态已经成立, 不是一次失败 —— 登记表(host 的 sessions.json)与 daemon 是两份独立状态,
+ * daemon 重启过之后登记表里仍会留下它曾经管过的终端会话。
+ */
+public sealed class PtySessionNotFoundException(string message) : Exception(message);
+
 public static class PtyDaemonPaths
 {
     /**
@@ -36,6 +44,23 @@ public static class PtyDaemonPaths
      */
     public static string SessionSizeFile(string sessionId, string? root = null)
         => Path.Combine(RunDirectory(root), $"size-{sessionId}");
+
+    /** pty 被杀/复活时清掉上一代的尺寸文件: 它只对那一代子进程有意义。 */
+    public static void DeleteSessionSize(string sessionId, string? root = null)
+    {
+        try
+        {
+            var path = SessionSizeFile(sessionId, root);
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
 }
 
 public sealed class PtyDaemonRequest
@@ -175,6 +200,10 @@ public sealed class PtyDaemonResponse
 
     public string? Error { get; set; }
 
+    /** 会话不存在(既没在跑, 也没有落盘记录): 调用方据此把它当成"已经没有了", 而不是一次操作失败。 */
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool NotFound { get; set; }
+
     public List<PtyDaemonSessionDto>? Sessions { get; set; }
 
     public PtyDaemonSessionDto? Session { get; set; }
@@ -189,11 +218,6 @@ public sealed class PtyDaemonResponse
 
     /** method=kill: 实际被终止的会话 id。 */
     public List<string>? Killed { get; set; }
-}
-
-internal static class PtyDaemonJson
-{
-    public static readonly JsonSerializerOptions Options = PtyDaemonJsonContext.Default.Options;
 }
 
 [JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]

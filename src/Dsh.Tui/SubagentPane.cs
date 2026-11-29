@@ -1,4 +1,5 @@
 using Dsh.Core;
+using Dsh.Sdk;
 
 namespace Dsh.Tui;
 
@@ -66,8 +67,17 @@ internal sealed class SubagentPane : ITuiPane
         Renderer.AppendSessionEvent(sessionEvent, replay);
     }
 
+    /** 按日志整段重画(与回退同一入口): 事件被收掉或整体换号之后, 界面必须与日志重新对齐。 */
+    public void RedrawFromLog()
+    {
+        RenderedSeq = 0;
+        ReplayEvents();
+    }
+
     public void ReplayEvents()
     {
+        // 子代理转录整段回放: 行缓冲有驻留上限(超了从头部裁), 所以这里不必自己限定窗口,
+        // 用户往上滚就能看到子代理最早的输出。
         foreach (var sessionEvent in _session.SnapshotEvents())
             ProcessSessionEvent(sessionEvent, replay: true);
     }
@@ -183,10 +193,11 @@ internal sealed class SubagentPane : ITuiPane
             return _wrapLines;
 
         var lines = new List<string>();
-        foreach (var line in Renderer.CompletedLines)
-            ChatPane.WrapSingleLine(line, width, lines);
-        if (Renderer.Tail.Length > 0)
-            ChatPane.WrapSingleLine(Renderer.Tail, width, lines);
+        for (var index = 0; index < Renderer.LineCount; index += 1)
+            ChatPane.WrapSingleLine(new string(Renderer.LineSpan(index)), width, lines);
+        var tail = Renderer.TailSpan;
+        if (tail.Length > 0)
+            ChatPane.WrapSingleLine(new string(tail), width, lines);
         if (lines.Count == 0)
             lines.Add("");
 
@@ -233,7 +244,7 @@ internal sealed class SubagentPane : ITuiPane
     private void NavigateTo(Session session)
     {
         _session = session;
-        Renderer = new TranscriptRenderer();
+        Renderer = new TranscriptRenderer(_window.MaintenancePresenter);
         RenderedSeq = 0;
         ScrollOffset = 0;
         StickToBottom = true;

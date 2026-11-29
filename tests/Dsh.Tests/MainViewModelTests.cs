@@ -1,11 +1,18 @@
+using System.Collections.Specialized;
+using System.ComponentModel;
 using Avalonia.Threading;
 using Dsh.Boot;
+using Dsh.Compaction;
 using Dsh.Core;
 using Dsh.Gui.Services;
 using Dsh.Gui.ViewModels;
 using Dsh.Interaction;
 using Dsh.Llm;
-using Dsh.Presets;
+using Dsh.Runtime;
+using Dsh.Runtime.Events;
+using Dsh.Agent;
+using Dsh.Sdk;
+using Dsh.Subagent;
 
 namespace Dsh.Tests;
 
@@ -84,32 +91,32 @@ public sealed class MainViewModelTests
     {
         await using var environment = await GuiTestEnvironment.CreateAsync();
         await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
+        environment.CancelBeforeModelRequest();
         var cwd = environment.Agent.Session.Header.Cwd;
         Assert.NotNull(cwd);
         var image = Path.Combine(cwd, "shot.png");
-        await File.WriteAllBytesAsync(image, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3], TestContext.Current.CancellationToken);
+        await File.WriteAllBytesAsync(image, OnePixelPng, TestContext.Current.CancellationToken);
         await File.WriteAllTextAsync(
             Path.Combine(cwd, "notes.md"),
             "见 shot.png 附图",
             TestContext.Current.CancellationToken);
 
-        viewModel.Composer.Input = "read @notes.md";
+        const string prompt = "read @notes.md";
+        viewModel.Composer.Input = prompt;
         await viewModel.SubmitCommand.ExecuteAsync(null);
-        static bool HasPrompt(UserMessagePayload payload)
-            => payload.Message.Content.Any(block => block is TextBlock text && text.Text.Contains("shot.png", StringComparison.Ordinal));
-        await GuiTestEnvironment.WaitForAsync(
-            viewModel.Messages,
-            () => environment.Agent.Session.SnapshotEvents()
-                .Select(sessionEvent => sessionEvent.Data)
-                .OfType<UserMessagePayload>()
-                .Any(HasPrompt),
+        await GuiTestEnvironment.WaitForAsync(viewModel.Messages,
+            () => viewModel.Messages.Any(message => message.Kind == MessageKind.User),
             () => GuiTestEnvironment.DescribeChatState(viewModel));
+        await GuiTestEnvironment.PumpAsync(environment.Agent.WhenIdle());
 
-        var message = environment.Agent.Session.SnapshotEvents()
-            .Select(sessionEvent => sessionEvent.Data)
-            .OfType<UserMessagePayload>()
-            .Last(HasPrompt).Message;
+        var events = environment.Agent.Session.SnapshotEvents();
+        var message = Assert.Single(events.Select(item => item.Data).OfType<UserMessagePayload>(),
+            payload => payload.Message.Source is UserMessageSource).Message;
+        Assert.Contains(message.Content, block => block is TextBlock text && text.Text == prompt);
+        Assert.DoesNotContain(message.Content, block => block is TextBlock text && text.Text.Contains("shot.png", StringComparison.Ordinal));
         Assert.DoesNotContain(message.Content, block => block is ImageBlock);
+        Assert.Contains(events,
+            item => item.Data is TurnEndPayload { Reason: TurnEndReason.Aborted { Reason: AgentCancelCause.User } });
     });
 
     [Fact]
@@ -147,6 +154,193 @@ public sealed class MainViewModelTests
         Assert.NotEqual(environment.Agent.Id, viewModel.SelectedSession!.SessionId);
     });
 
+    /** 时间线的 GUI 入口: 消息带序号, 跳转只在本地滚, 回退与分叉落到服务端命令。 */
+    [Fact]
+    public async Task TimelineActions_JumpRevertAndForkTakeTheMessageSeq() => await HeadlessGui.RunAsync(async () =>
+    {
+        // 回退会截断会话, 不能碰同类的共享组合: 用隔离环境, 否则会污染其它用例的事件流。
+        // 检查点在隔离环境里会去写 home 下的 git 仓库(被 ACL 拒), 会挡住回退; 这条用例只验证时间线语义, 关掉它。
+        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync($"""
+            {GuiTestEnvironment.HomeSettings}
+            plugins:
+              "@deepseek-ai/dsh-checkpoints":
+                enabled: false
+            """);
+        var session = environment.Agent.Session;
+        session.Append(new TurnStartPayload(1));
+        session.Append(new UserMessagePayload(MessageFactory.CreateUserText("keep me")), new SurfaceOp.Append());
+        session.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
+        session.Append(new TurnStartPayload(2));
+        var target = session.Append(new UserMessagePayload(MessageFactory.CreateUserText("drop me")), new SurfaceOp.Append());
+        session.Append(new TurnEndPayload(2, new TurnEndReason.Completed()));
+        session.Append(new TurnStartPayload(3));
+        session.Append(new UserMessagePayload(MessageFactory.CreateUserText("drop me too")), new SurfaceOp.Append());
+        session.Append(new TurnEndPayload(3, new TurnEndReason.Completed()));
+        await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
+        await GuiTestEnvironment.WaitForAsync(viewModel,
+            () => viewModel.Messages.Count(message => message.HasTimelineEntry) == 3);
+
+        var message = Assert.Single(viewModel.Messages, item => item.Seq == target.Seq);
+        MessageViewModel? scrolled = null;
+        viewModel.ScrollRequested += requested => scrolled = requested;
+
+        viewModel.JumpToMessageCommand.Execute(message);
+        Assert.Same(message, scrolled);
+
+        await viewModel.RevertToMessageCommand.ExecuteAsync(message);
+        await GuiTestEnvironment.WaitForAsync(
+            (INotifyCollectionChanged)viewModel.Messages,
+            () => viewModel.Messages.Count(item => item.HasTimelineEntry) == 1,
+            () => GuiTestEnvironment.DescribeChatState(viewModel));
+        Assert.Equal(["keep me"], viewModel.Messages.Where(item => item.IsUser).Select(item => item.Text));
+        // 被回退的那条原文回输入区: 用户接下来就是改它再发, 而不是留在转录里当一条"卡住"的消息。
+        Assert.Equal("drop me", viewModel.Composer.Input);
+        Assert.False(viewModel.IsBusy, "截断之后没有回合在跑, 停止按钮不该继续显示");
+    });
+    /** 分叉要经 host 的 /timestamp 命令真的落盘, 并且分叉出的会话能直接打开(不是让用户自己去翻列表)。 */
+    [Fact]
+    public async Task ForkAtMessage_CreatesASessionAndOpensIt() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateAsync();
+        var session = environment.Agent.Session;
+        session.Append(new TurnStartPayload(1));
+        session.Append(new UserMessagePayload(MessageFactory.CreateUserText("first")), new SurfaceOp.Append());
+        session.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
+        session.Append(new TurnStartPayload(2));
+        var target = session.Append(new UserMessagePayload(MessageFactory.CreateUserText("second")), new SurfaceOp.Append());
+        session.Append(new TurnEndPayload(2, new TurnEndReason.Completed()));
+        session.Append(new TurnStartPayload(3));
+        session.Append(new UserMessagePayload(MessageFactory.CreateUserText("third")), new SurfaceOp.Append());
+        session.Append(new TurnEndPayload(3, new TurnEndReason.Completed()));
+        await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
+        await GuiTestEnvironment.WaitForAsync(viewModel,
+            () => viewModel.Messages.Count(message => message.HasTimelineEntry) == 3);
+        var message = Assert.Single(viewModel.Messages, item => item.Seq == target.Seq);
+
+        await viewModel.ForkAtMessageCommand.ExecuteAsync(message);
+
+        await GuiTestEnvironment.WaitForAsync(viewModel,
+            () => viewModel.SelectedSession is { } node && node.SessionId.Value != session.Id.Value);
+        // 标题沿用父会话的标题(不是 uuid), 后面带被分叉的位置。
+        var parentTitle = session.Header.Title;
+        Assert.NotNull(parentTitle);
+        Assert.StartsWith($"fork of {parentTitle} @", viewModel.SelectedSession!.Title, StringComparison.Ordinal);
+        // 新会话里只有被选中那条之前的内容, 它自己的原文回到新会话的输入区。
+        Assert.Equal(["first"], viewModel.Messages.Where(item => item.IsUser).Select(item => item.Text));
+        Assert.Equal("second", viewModel.Composer.Input);
+    });
+
+    /**
+     * 一条会话里写到一半的内容不许跟着用户进下一条会话, 否则很容易把草稿发给错的会话。
+     * 草稿本身不能丢: 切回去还要在。
+     */
+    [Fact]
+    public async Task SwitchingSessions_KeepsDraftInItsOwnSession() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateAsync();
+        await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
+        var first = viewModel.SelectedSession!;
+        viewModel.Composer.Input = "只属于第一条会话的草稿";
+        viewModel.Composer.CaretIndex = 3;
+
+        viewModel.NewSessionCommand.Execute(null);
+        await GuiTestEnvironment.WaitForAsync(viewModel,
+            () => viewModel.SelectedSession is { } selected && selected.SessionId != first.SessionId);
+        Assert.Equal("", viewModel.Composer.Input);
+
+        var second = viewModel.SelectedSession!;
+        viewModel.Composer.Input = "第二条会话的草稿";
+        viewModel.SelectedSession = first;
+        await GuiTestEnvironment.WaitForAsync(viewModel,
+            () => viewModel.Composer.Input == "只属于第一条会话的草稿");
+        Assert.Equal(3, viewModel.Composer.CaretIndex);
+
+        viewModel.SelectedSession = second;
+        await GuiTestEnvironment.WaitForAsync(viewModel, () => viewModel.Composer.Input == "第二条会话的草稿");
+    });
+
+    /** 附件同样不许跟着切换会话跑: 图片是发给当前会话的, 换了会话就没了归属。 */
+    [Fact]
+    public async Task SwitchingSessions_KeepsAttachmentsInTheirOwnSession() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateAsync();
+        await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
+        var first = viewModel.SelectedSession!;
+        viewModel.AttachImage("draft.png", OnePixelPng, 1, 1);
+        Assert.Single(viewModel.Attachments);
+        Assert.True(viewModel.HasAttachments);
+
+        viewModel.NewSessionCommand.Execute(null);
+        await GuiTestEnvironment.WaitForAsync(viewModel,
+            () => viewModel.SelectedSession is { } selected && selected.SessionId != first.SessionId);
+        Assert.Empty(viewModel.Attachments);
+        Assert.False(viewModel.HasAttachments);
+
+        viewModel.SelectedSession = first;
+        await GuiTestEnvironment.WaitForAsync(viewModel,
+            () => viewModel.SelectedSession?.SessionId == first.SessionId && viewModel.Attachments.Count > 0);
+        Assert.Single(viewModel.Attachments);
+        Assert.True(viewModel.HasAttachments);
+    });
+
+    /**
+     * 徽标必须跟到"subagent 工具开跑"这一刻: 只看宿主会话列表的话, 无头子代理在升档前不进列表,
+     * 徽标就一直是 0, 要等到下一个回合某个把它写进店的时机才跳出来 —— 用户在这期间无从判断子代理起没起来。
+     */
+    [Fact]
+    public async Task SubagentBadge_RefreshesOnTheToolCall_WithoutWaitingForTheNextTurn() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateAsync();
+        await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
+        var runtime = environment.App.Ctx.Get<SubagentRuntime>(SubagentRuntime.ServiceName)!;
+        var run = await runtime.StartAsync("spawn", new SubagentStartRequest
+        {
+            Parent = environment.Agent,
+            Label = "badge-live",
+            Prompt = [new TextBlock("badge live")],
+            Signal = TestContext.Current.CancellationToken,
+        });
+        try
+        {
+            var session = environment.Agent.Session;
+            var callId = ToolCallId.Create($"call-badge-{run.Id.Value}");
+            session.Append(new TurnStartPayload(1));
+            var callSeq = session.Seq;
+            session.Append(new ToolCallPayload(1, 1, callId, ISubagentService.DefaultToolName, """{"description":"badge-live"}"""));
+            session.Append(
+                new ToolResultPayload(1, 1, MessageFactory.CreateToolResultMessage(callId, [new TextBlock("done")], false)),
+                new SurfaceOp.Append(),
+                [callSeq]);
+            session.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
+
+            await GuiTestEnvironment.WaitForAsync(viewModel.Subagents, () => viewModel.Subagents.Badge == "1");
+            Assert.Equal(run.Id, Assert.Single(viewModel.Subagents.Nodes).Id);
+            Assert.True(viewModel.Subagents.Nodes[0].IsLive);
+        }
+        finally { await run.DisposeAsync(); }
+    });
+
+    /** 时间轴的数据来自宿主(整段会话), 不是"已渲染多少"。 */
+    [Fact]
+    public async Task TimelineComesFromTheHostAndCoversEveryUserMessage() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateAsync();
+        var session = environment.Agent.Session;
+        session.Append(new TurnStartPayload(1));
+        session.Append(new UserMessagePayload(MessageFactory.CreateUserText("第一条给我的问题")), new SurfaceOp.Append());
+        session.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
+        await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
+
+        await GuiTestEnvironment.WaitForAsync(viewModel.TimelineEntries, () => viewModel.TimelineEntries.Count == 1);
+        var entry = Assert.Single(viewModel.TimelineEntries);
+        Assert.Contains("第一条给我的问题", entry.Preview, StringComparison.Ordinal);
+        Assert.True(viewModel.TimelineTotalEvents > entry.Seq);
+    });
+
+    /** 1x1 透明 PNG: 附件存储只认字节, 不需要真的图片解码。 */
+    private static readonly byte[] OnePixelPng = Convert.FromBase64String(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==");
+
     [Fact]
     public async Task Sessions_GroupedByWorkspace_AndMarkCurrentSessionSelected() => await HeadlessGui.RunAsync(async () =>
     {
@@ -173,18 +367,44 @@ public sealed class MainViewModelTests
         var node = viewModel.Workspaces.SelectMany(workspace => workspace.Sessions).First(item => item.SessionId == session.Id);
         Assert.False(node.IsRunning);
 
-        await Task.Run(() => session.Append(new TurnStartPayload(1)), TestContext.Current.CancellationToken);
-        await GuiTestEnvironment.WaitForAsync(viewModel, () => viewModel.IsBusy);
-        Assert.True(FindNode(viewModel, session.Id)!.IsRunning);
+        viewModel.NewSessionCommand.Execute(null);
+        await GuiTestEnvironment.WaitForAsync(viewModel,
+            () => viewModel.SelectedSession is { } selected && selected.SessionId != session.Id);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var remove = environment.Agent.Ctx.OnWaterfall<AgentPreStepNotification>((notification, _) =>
+        {
+            entered.TrySetResult();
+            return new ValueTask<object?>(release.Task.WaitAsync(notification.Payload.Signal));
+        });
+        try
+        {
+            environment.Agent.Followup(MessageFactory.CreateUserText("Verify the background session running indicator."));
+            await GuiTestEnvironment.PumpAsync(entered.Task);
+            await GuiTestEnvironment.WaitForAsync(viewModel.Workspaces,
+                () => FindNode(viewModel, session.Id) is { IsRunning: true });
+            Assert.Equal(AgentStatus.Running, environment.Agent.Status);
+            Assert.True(FindNode(viewModel, session.Id)!.IsRunning);
 
-        await Task.Run(() => session.Append(new TurnEndPayload(1, new TurnEndReason.Completed())), TestContext.Current.CancellationToken);
-        await GuiTestEnvironment.WaitForAsync(viewModel, () => !viewModel.IsBusy);
-        Assert.False(FindNode(viewModel, session.Id)!.IsRunning);
+            release.TrySetResult(new PreStepDecision.Reject());
+            await GuiTestEnvironment.PumpAsync(environment.Agent.WhenIdle());
+            await GuiTestEnvironment.WaitForAsync(viewModel.Workspaces,
+                () => FindNode(viewModel, session.Id) is { IsRunning: false });
+            Assert.Equal(AgentStatus.Idle, environment.Agent.Status);
+            Assert.False(FindNode(viewModel, session.Id)!.IsRunning);
+            Assert.DoesNotContain(session.SnapshotEvents(), item => item.Data is StepStartPayload);
+        }
+        finally
+        {
+            release.TrySetResult(new PreStepDecision.Reject());
+            remove();
+            await GuiTestEnvironment.PumpAsync(environment.Agent.WhenIdle());
+        }
     });
 
-    /** 交付物清单: 打开会话时从日志回放, 之后跟随新声明与会话截断。 */
+    /** 交付物清单: 打开会话时从日志回放, 之后跟随新声明与回退。 */
     [Fact]
-    public async Task Deliverables_ReplayFromLog_ThenFollowLiveEventsAndTruncation() => await HeadlessGui.RunAsync(async () =>
+    public async Task Deliverables_ReplayFromLog_ThenFollowLiveEventsAndRevert() => await HeadlessGui.RunAsync(async () =>
     {
         var environment = GuiTestEnvironment.CreateBlocking();
         await using var environmentScope = environment;
@@ -205,11 +425,40 @@ public sealed class MainViewModelTests
         await GuiTestEnvironment.WaitForAsync(viewModel.Deliverables.Items, () => viewModel.Deliverables.Items.Count == 2);
         Assert.False(viewModel.Deliverables.Items[1].Exists);
 
-        Assert.True(session.TryTruncateTo(cut));
+        Assert.NotNull(session.Revert(cut));
         await GuiTestEnvironment.WaitForAsync(viewModel.Deliverables.Items, () => viewModel.Deliverables.Items.Count == 1);
         Assert.Equal(report, Assert.Single(viewModel.Deliverables.Items).Path);
     });
 
+
+    /** 回退是只追加的事件(阶段 4a): 界面按它收掉那一段, 日志本身不变短。 */
+    [Fact]
+    public async Task RevertEvent_DropsTheTailButKeepsTheLog() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
+        var session = environment.Agent.Session;
+        session.Append(new TurnStartPayload(1));
+        session.Append(new StepStartPayload(1, 1));
+        session.Append(new UserMessagePayload(MessageFactory.CreateUserText("第一轮留下")), new SurfaceOp.Append());
+        var boundary = session.Seq;
+        session.Append(new TurnStartPayload(2));
+        session.Append(new UserMessagePayload(MessageFactory.CreateUserText("第二轮要被回退")), new SurfaceOp.Append());
+        await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
+        Assert.Contains(viewModel.Messages, message => message.Text.Contains("第二轮要被回退", StringComparison.Ordinal));
+        var before = session.Seq;
+
+        Assert.NotNull(session.Revert(boundary, "test"));
+
+        await GuiTestEnvironment.WaitForAsync(
+            viewModel.Messages,
+            () => viewModel.Messages.All(message => !message.Text.Contains("第二轮要被回退", StringComparison.Ordinal)));
+        Assert.Contains(viewModel.Messages, message => message.Text.Contains("第一轮留下", StringComparison.Ordinal));
+        Assert.Contains(viewModel.TraceItems, item => item.Title == $"回退到 #{boundary} 之前");
+        // 只追加: 日志比回退前更长, 被回退的事件仍在日志里。
+        Assert.Equal(before + 1, session.Seq);
+        Assert.Contains(session.SnapshotEvents(), ev => ev.Data is UserMessagePayload payload
+            && payload.Message.Content.OfType<TextBlock>().Any(block => block.Text == "第二轮要被回退"));
+    });
 
     [Fact]
     public async Task SnapshotReplay_MapsEventsToMessagesAndTrace() => await HeadlessGui.RunAsync(async () =>
@@ -290,6 +539,64 @@ public sealed class MainViewModelTests
     });
 
     [Fact]
+    public async Task CompactionFeed_ExposesBusyProgressThenSummaryAndCompletion() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
+        var chat = await environment.OpenChatAsync();
+        var session = environment.Agent.Session;
+        var compactionId = CompactionId.Create("cmp-gui");
+        session.Append(new CompactionStartPayload(compactionId, null, null));
+        await using var viewModel = new MainViewModel(environment.App, chat);
+        await GuiTestEnvironment.WaitForAsync(
+            (INotifyCollectionChanged)viewModel.Messages,
+            () => viewModel.IsBusy && viewModel.Messages.Any(message => message.Kind == MessageKind.Context),
+            () => GuiTestEnvironment.DescribeChatState(viewModel));
+
+        const string summaryText = "GUI 压缩摘要正文";
+        session.Append(new CompactionSummaryPayload(
+            compactionId,
+            null,
+            [new TextBlock(summaryText)],
+            new ShadowedRange(0, 10),
+            [0, 1, 2, 3],
+            4321,
+            "deepseek-official",
+            "deepseek-v4-flash"));
+        session.Append(new CompactionEndPayload(compactionId, null, null));
+        await GuiTestEnvironment.WaitForAsync((INotifyPropertyChanged)viewModel, () => !viewModel.IsBusy);
+        Assert.Single(viewModel.Messages, message =>
+            message.Kind == MessageKind.Context && message.Detail == summaryText);
+    });
+
+    /** 压缩检查点的正文已经由摘要行渲染过, 再当成上下文注入会让同一段摘要出现两次。 */
+    [Fact]
+    public async Task CompactionCheckpointMessage_IsNotRenderedTwiceAsContextInjection() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
+        var chat = await environment.OpenChatAsync();
+        var session = environment.Agent.Session;
+        var compactionId = CompactionId.Create("cmp-gui-dupe");
+        session.Append(new CompactionStartPayload(compactionId, null, null));
+        session.Append(new CompactionSummaryPayload(
+            compactionId, null, [new TextBlock("唯一摘要戊")], new ShadowedRange(0, 5), [0, 1], 100,
+            "deepseek-official", "deepseek-v4-flash"));
+        session.Append(
+            new UserMessagePayload(new UserMessage
+            {
+                Id = MessageFactory.NewId(),
+                Content = [new TextBlock("唯一摘要戊")],
+                Source = CompactionCheckpoint.Source(compactionId),
+            }),
+            new SurfaceOp.Append());
+        session.Append(new CompactionEndPayload(compactionId, null, null));
+        await GuiTestEnvironment.PumpAsync(chat.ReloadAsync());
+        await using var viewModel = new MainViewModel(environment.App, chat);
+
+        Assert.Single(viewModel.Messages, message =>
+            message.Text.Contains("唯一摘要戊", StringComparison.Ordinal)
+            || message.Detail.Contains("唯一摘要戊", StringComparison.Ordinal));
+    });
+    [Fact]
     public async Task Submit_TextMessage_IsRenderedOnceFromSessionEvent() => await HeadlessGui.RunAsync(async () =>
         {
             var environment = await GuiTestEnvironment.CreateIsolatedAsync();
@@ -303,8 +610,10 @@ public sealed class MainViewModelTests
             await GuiTestEnvironment.WaitForAsync(viewModel.Messages,
                 () => viewModel.Messages.Any(message => message.Kind == MessageKind.User),
                 () => GuiTestEnvironment.DescribeChatState(viewModel));
-            Assert.Single(viewModel.Messages, message => message.Kind == MessageKind.User);
-            Assert.Equal("你好", viewModel.Messages[0].Text);
+            var rendered = Assert.Single(viewModel.Messages, message => message.Kind == MessageKind.User);
+            Assert.Contains("你好", rendered.Text, StringComparison.Ordinal);
+            Assert.Single(environment.Agent.Session.SnapshotEvents().Select(item => item.Data).OfType<UserMessagePayload>(),
+                payload => payload.Message.Content.OfType<TextBlock>().Any(block => block.Text == "你好"));
         });
 
     [Fact]
@@ -326,12 +635,15 @@ public sealed class MainViewModelTests
         await using var environment = await GuiTestEnvironment.CreateAsync();
         await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
 
-        viewModel.Settings.UpdateSafety(autoApprove: true, ["bash: rm -rf /*"]);
+        viewModel.Settings.UpdateSafety(autoApprove: true,
+            new Dictionary<string, PermissionMatcher> { ["deny-delete"] = new() { Dialect = "posix", Args = new() { ["command"] = "rm -rf /*" } } },
+            new Dictionary<string, PermissionMatcher> { ["allow-write"] = new() { Tool = ["write"] } });
 
         var reloaded = viewModel.Settings.Load();
         var safety = Assert.IsType<SafetySettings>(reloaded.Safety);
         Assert.True(safety.AutoApprove);
-        Assert.Contains("bash: rm -rf /*", safety.Blacklist);
+        Assert.Equal("rm -rf /*", safety.Blacklist["deny-delete"].Args["command"]);
+        Assert.Equal(["write"], safety.Whitelist["allow-write"].Tool);
         Assert.True(File.Exists(viewModel.Settings.SettingsPath));
     });
 
@@ -353,21 +665,6 @@ public sealed class MainViewModelTests
         Assert.True(node.IsLive);
     });
 
-    [Fact]
-    public async Task PresetLabel_FollowsPresetModeEvent() => await HeadlessGui.RunAsync(async () =>
-    {
-        var environment = await GuiTestEnvironment.CreateAsync();
-        await using var environmentScope = environment;
-        await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
-        Assert.Equal("标准", viewModel.PresetLabel);
-        Assert.Single(viewModel.PresetItems, item => item.Id == "standard" && item.IsCurrent);
-
-        environment.Agent.Session.Append(new PresetModePayload("minimal"));
-        await GuiTestEnvironment.WaitForAsync(viewModel, () => viewModel.PresetLabel == "极简");
-
-        Assert.Equal("极简", viewModel.PresetLabel);
-        Assert.Single(viewModel.PresetItems, item => item.Id == "minimal" && item.IsCurrent);
-    });
 
     /** 内容命中: 标题/workspace 不匹配时靠 FTS 命中, 并带出摘要; 关闭搜索后复位。 */
     [Fact]
@@ -491,10 +788,120 @@ public sealed class MainViewModelTests
         Assert.Contains(viewModel.Suggestions, suggestion => suggestion.Label == "/model");
 
         viewModel.Composer.Input = $"@{environment.Agent.Id.Value[..6]}";
+        viewModel.Composer.CaretIndex = viewModel.Composer.Input.Length;
+        await GuiTestEnvironment.WaitForAsync(viewModel.Suggestions,
+            () => viewModel.Suggestions.Any(suggestion => suggestion.Label == $"@{environment.Agent.Id.Value}"));
 
         Assert.True(viewModel.IsSuggestionOpen);
-        Assert.Contains(viewModel.Suggestions, suggestion => suggestion.InsertText == $"@{environment.Agent.Id.Value}");
+        Assert.Contains(viewModel.Suggestions, suggestion => suggestion.Label == $"@{environment.Agent.Id.Value}");
     });
+
+    /**
+     * `/timestamp` 的补全: 先给动作, 再给本会话用户消息的 `#seq`。
+     * 序号必须来自真实时间线, 否则补全里会出现执行时被拒绝的目标。
+     */
+    [Fact]
+    public async Task TimestampSuggestions_OfferActionsThenRealSeqs() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
+        var session = environment.Agent.Session;
+        session.Append(new TurnStartPayload(1));
+        var first = session.Append(new UserMessagePayload(MessageFactory.CreateUserText("first prompt")), new SurfaceOp.Append());
+        session.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
+        await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
+        await GuiTestEnvironment.WaitForAsync(viewModel, () => viewModel.Messages.Any(item => item.Seq == first.Seq));
+
+        viewModel.Composer.Input = "/timestamp ";
+
+        Assert.Contains(viewModel.Suggestions, suggestion => suggestion.Label == "/timestamp jump");
+        Assert.Contains(viewModel.Suggestions, suggestion => suggestion.Label == "/timestamp revert");
+        Assert.Contains(viewModel.Suggestions, suggestion => suggestion.Label == "/timestamp fork");
+
+        // 补全器会裁掉参数末尾空格, 所以"刚选完动作"就直接给序号候选。
+        viewModel.Composer.Input = "/timestamp jump ";
+        await GuiTestEnvironment.WaitForAsync(viewModel.Suggestions,
+            () => viewModel.Suggestions.Any(suggestion => suggestion.Label.StartsWith("/timestamp jump #", StringComparison.Ordinal)));
+        Assert.Contains(viewModel.Suggestions, suggestion => suggestion.Label == $"/timestamp jump #{first.Seq}");
+        // 不是用户消息的序号不该出现在候选里。
+        Assert.All(viewModel.Suggestions, suggestion => Assert.StartsWith("/timestamp jump #", suggestion.Label, StringComparison.Ordinal));
+    });
+
+    /** 引用补全只看光标处的未完成 @token: 引用之后继续打提示词, 菜单必须收起。 */
+    [Fact]
+    public async Task MentionSuggestions_CloseOncePromptFollowsTheReference() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
+        await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
+        await WriteReferencedFileAsync(environment, "notes.md", "见附图说明");
+
+        viewModel.Composer.Input = "@notes";
+        viewModel.Composer.CaretIndex = viewModel.Composer.Input.Length;
+        await GuiTestEnvironment.WaitForAsync(viewModel.Suggestions,
+            () => viewModel.Suggestions.Any(suggestion => suggestion.Label == "@notes.md"));
+
+        Assert.True(viewModel.IsSuggestionOpen);
+        Assert.Contains(viewModel.Suggestions, suggestion => suggestion.Label == "@notes.md");
+
+        viewModel.Composer.Input = "@notes.md 请修改这个文件";
+        viewModel.Composer.CaretIndex = viewModel.Composer.Input.Length;
+
+        Assert.False(viewModel.IsSuggestionOpen);
+        Assert.Empty(viewModel.Suggestions);
+    });
+
+    /** 选中引用候选只替换光标处的 token, 用户已经打在 token 之后的提示词必须保留。 */
+    [Fact]
+    public async Task ConfirmMention_KeepsPromptTypedAfterToken() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
+        await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
+        await WriteReferencedFileAsync(environment, "notes.md", "见附图说明");
+
+        viewModel.Composer.Input = "@notes 请修改这个文件";
+        viewModel.Composer.CaretIndex = "@notes".Length;
+        await GuiTestEnvironment.WaitForAsync(viewModel.Suggestions,
+            () => viewModel.Suggestions.Any(suggestion => suggestion.Label == "@notes.md"));
+
+        var candidate = Assert.Single(viewModel.Suggestions, suggestion => suggestion.Label == "@notes.md");
+        viewModel.ConfirmSuggestionCommand.Execute(candidate);
+
+        Assert.Equal("@notes.md  请修改这个文件", viewModel.Composer.Input);
+        Assert.Equal("@notes.md ".Length, viewModel.Composer.CaretIndex);
+        Assert.False(viewModel.IsSuggestionOpen);
+    });
+
+    /** 引用之后接着打的提示词必须能整段发出, 不能被补全菜单吞掉。 */
+    [Fact]
+    public async Task Submit_KeepsPromptTypedAfterReference() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
+        await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
+        await WriteReferencedFileAsync(environment, "notes.md", "见附图说明");
+
+        viewModel.Composer.Input = "参考 @notes.md 请修改这个文件";
+        viewModel.Composer.CaretIndex = viewModel.Composer.Input.Length;
+        Assert.False(viewModel.IsSuggestionOpen);
+
+        await viewModel.SubmitCommand.ExecuteAsync(null);
+
+        static bool HasPrompt(UserMessagePayload payload)
+            => payload.Message.Content.Any(block =>
+                block is TextBlock text && text.Text.Contains("请修改这个文件", StringComparison.Ordinal));
+        await GuiTestEnvironment.WaitForAsync(
+            viewModel.Messages,
+            () => environment.Agent.Session.SnapshotEvents()
+                .Select(sessionEvent => sessionEvent.Data)
+                .OfType<UserMessagePayload>()
+                .Any(HasPrompt),
+            () => GuiTestEnvironment.DescribeChatState(viewModel));
+        Assert.Equal("", viewModel.Composer.Input);
+    });
+
+    private static Task WriteReferencedFileAsync(GuiTestEnvironment environment, string name, string content)
+    {
+        var cwd = environment.Agent.Session.Header.Cwd ?? throw new InvalidOperationException("session has no cwd");
+        return File.WriteAllTextAsync(Path.Combine(cwd, name), content, TestContext.Current.CancellationToken);
+    }
 
     [Fact]
     public async Task ConfirmSuggestion_PrefersClickedItem_OverKeyboardIndex() => await HeadlessGui.RunAsync(async () =>
@@ -578,6 +985,48 @@ public sealed class MainViewModelTests
 
         Assert.Equal("pa/aion-labs/aion-3.0-mini", viewModel.Composer.ModelLabel);
         Assert.Equal("pa/aion-labs/aion-3.0-mini", viewModel.SessionSubtitle);
+    });
+
+    /**
+     * 推理档位跟着当前会话的模型走, 不是全局默认模型: 否则换到另一个模型后浮层里还是旧模型的档位,
+     * 选中会被 /reasoning 拒掉(用户实测: 切到中转站模型后点 "max" 报 does not support reasoning effort)。
+     */
+    [Fact]
+    public async Task Reasoning_Efforts_Follow_The_Session_Model() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync("""
+            logging:
+              file: false
+            global_default_model: deepseek/deepseek-flash
+            providers:
+              deepseek:
+                type: openai-compatible
+                options:
+                  baseUrl: https://api.deepseek.com
+                  apiKey: sk-test
+                models:
+                  deepseek-flash: {}
+              relay:
+                type: openai-compatible
+                options:
+                  baseUrl: https://example.invalid/v1
+                  apiKey: sk-test
+                models:
+                  unknown-model: {}
+            """);
+        await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
+
+        viewModel.RefreshReasoningEfforts();
+        Assert.Contains("high", viewModel.Preferences.ReasoningEfforts);
+
+        environment.Agent.Session.Append(new RequestHeaderPayload(
+            new EpochHeader(new LlmCallConfig("relay", "unknown-model")),
+            RequestHeaderReasons.Change,
+            true));
+        await GuiTestEnvironment.WaitForAsync(viewModel.Composer, () => viewModel.Composer.ModelLabel == "relay/unknown-model");
+        viewModel.RefreshReasoningEfforts();
+
+        Assert.Empty(viewModel.Preferences.ReasoningEfforts);
     });
 
     [Fact]

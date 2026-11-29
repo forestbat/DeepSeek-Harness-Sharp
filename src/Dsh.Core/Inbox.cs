@@ -15,22 +15,81 @@ public sealed class InboxNotifications
     public Action<UserMessage, int>? Claimed { get; init; }
 }
 
-public sealed class Inbox
+public sealed class Inbox : IDisposable
 {
     private readonly Session _session;
     private readonly InboxNotifications _notifications;
     private readonly List<UserMessage> _nextTurn = [];
     private readonly List<UserMessage> _nextStep = [];
 
+    private readonly Action<Session, long> _onReverted;
+
     public Inbox(Session session, InboxNotifications notifications)
     {
         _session = session;
         _notifications = notifications;
-        foreach (var sessionEvent in session.OwnEvents())
+        Rebuild();
+        // 回退是只追加的: 日志没变短, 但"入队 → 取走"里被回退掉的是"取走", 按日志重放就会把已发的那条
+        // 又当成待发, 所以按日志整份重放一次(见 RebuildAfterTruncation)。
+
+        _onReverted = (_, _) => RebuildAfterTruncation();
+        session.Reverted += _onReverted;
+    }
+
+    public void Dispose()
+    {
+
+        _session.Reverted -= _onReverted;
+    }
+
+    private void Rebuild()
+    {
+        _nextTurn.Clear();
+        _nextStep.Clear();
+        // 收件箱只关心"现在还有什么没被取走"。窗口化恢复的会话里, 前缀要按页读回来(383MB 会话实测 24s),
+        // 所以只重放常驻段; 那时指向窗口之前的 splice 无从校验 —— 放不进当前列表就跳过, 那不是日志损坏。
+        var windowed = _session.ResidentFrom > 0;
+        var from = Math.Max(_session.InheritedEventCount, _session.ResidentFrom);
+        foreach (var sessionEvent in _session.SnapshotEvents(from))
         {
             if (sessionEvent.Data is not InboxSplicePayload splice)
                 continue;
+            // 回退只追加: 被回退区间里的 splice 已经不生效, 跳过后面的清理才不会把撤回的那条又摆回来。
+            if (_session.IsReverted(sessionEvent.Seq))
+                continue;
+            if (windowed && !Fits(splice))
+                continue;
             Apply(splice);
+        }
+    }
+
+    private bool Fits(InboxSplicePayload splice)
+    {
+        var inbox = ListFor(splice.Target);
+        return splice.Start >= 0 && splice.Start + (splice.RemovedCount ?? 0) <= inbox.Count;
+    }
+
+    /**
+     * 撤回把日志改短时要重放, 否则内存与日志分叉; 但**单靠重放不够**:
+     * 发一条消息的日志顺序是「入队 → TurnStart → 取走 → 用户消息」, 撤回截到 TurnStart 之前,
+     * 于是保住了「入队」却丢掉了「取走」—— 按日志重放会把已经发出去的那条重新当成待发。
+     * 判据是截断前的待发集合: 重建后才出现、截断前不在待发里的消息, 只可能来自被撤回的回合。
+     * 找到之后要把清理写回日志, 否则下次从磁盘恢复(新 Inbox 没有截断前快照)又会复活。
+     */
+    private void RebuildAfterTruncation()
+    {
+        var pendingBefore = _nextTurn.Concat(_nextStep).Select(message => message.Id).ToHashSet();
+        Rebuild();
+        PurgeStale(InboxTargets.NextTurn, _nextTurn, pendingBefore);
+        PurgeStale(InboxTargets.NextStep, _nextStep, pendingBefore);
+    }
+
+    private void PurgeStale(string target, List<UserMessage> inbox, HashSet<MessageId> pendingBefore)
+    {
+        for (var index = inbox.Count - 1; index >= 0; index--)
+        {
+            if (!pendingBefore.Contains(inbox[index].Id))
+                Splice(target, index, 1, []);
         }
     }
 
@@ -40,10 +99,14 @@ public sealed class Inbox
 
     public bool HasPending => _nextTurn.Count > 0 || _nextStep.Count > 0;
 
-    public void Clear()
+    /**
+     * 清空收件箱。keep 指定要留下的消息 —— 取消时会用它保住"后台任务已完成"这类通知:
+     * 那正是用户按停之后最需要看到的东西, 清掉等于把已经跑完的成果一起丢掉。
+     */
+    public void Clear(Func<UserMessage, bool>? keep = null)
     {
-        Splice(InboxTargets.NextStep, 0, _nextStep.Count, []);
-        Splice(InboxTargets.NextTurn, 0, _nextTurn.Count, []);
+        Splice(InboxTargets.NextStep, 0, _nextStep.Count, keep is null ? [] : [.. _nextStep.Where(keep)]);
+        Splice(InboxTargets.NextTurn, 0, _nextTurn.Count, keep is null ? [] : [.. _nextTurn.Where(keep)]);
     }
 
     internal List<UserMessage> Claim(string target, int turn)

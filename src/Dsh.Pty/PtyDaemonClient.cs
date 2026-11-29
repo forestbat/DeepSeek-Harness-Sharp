@@ -22,6 +22,19 @@ public static class PtyDaemonClient
     }
 
     /** 终止 daemon 里指定的 PTY 会话。 */
+    public static Task<bool> ProbeAsync(string id, CancellationToken cancellationToken = default)
+        => ProbeAsync(id, PtyDaemonPaths.SocketPath(), OperatingSystem.IsWindows() ? PtyDaemonPaths.PortFile() : null, cancellationToken);
+
+    /** 这个 id 是不是(或曾经是)daemon 的 pty: 已退出但有启动记录时也算, attach 会按记录复活它。 */
+    public static async Task<bool> ProbeAsync(string id, string socketPath, string? portFile, CancellationToken cancellationToken = default)
+    {
+        using var socket = await ConnectAsync(socketPath, portFile, cancellationToken);
+        using var stream = new NetworkStream(socket, ownsSocket: true);
+        await WriteRequestAsync(stream, new PtyDaemonRequest { Method = "probe", Id = id }, socketPath, portFile, cancellationToken);
+        // 探测的语义是"有没有": daemon 回答"没有"不是错误。
+        var response = await ReadResponseAsync(stream, cancellationToken, throwOnError: false);
+        return response.Ok;
+    }
     public static Task<IReadOnlyList<string>> KillAsync(string id, CancellationToken cancellationToken = default)
         => KillAsync(id, PtyDaemonPaths.SocketPath(), OperatingSystem.IsWindows() ? PtyDaemonPaths.PortFile() : null, cancellationToken);
 
@@ -200,12 +213,8 @@ public static class PtyDaemonClient
 
         using var raw = PtyRawMode.TryEnable();
 
-        // 只有吃鼠标的会话(常驻 TUI)才打开宿主终端上报: 会话启动时写的开启序列早于本次 attach, 已被
-        // daemon 排空(见 DrainPendingOutput), 终端不收到它就永远不会上报。
-        // 别的会话(如 shell pane)必须保持关闭 —— Unix 上代理是原样透传字节, 上报会直接敲进 shell 的命令行。
-        var wantsMouse = response.Session?.WantsMouse == true;
-        var initialMode = wantsMouse ? PtyConsoleBridge.MouseEnableSequence : PtyConsoleBridge.MouseDisableSequence;
-        await output.WriteAsync(Encoding.UTF8.GetBytes(initialMode), cancellationToken);
+        // Reset client-owned mouse state before the daemon restores the attachment's input modes.
+        await output.WriteAsync(Encoding.UTF8.GetBytes(PtyConsoleBridge.MouseDisableSequence), cancellationToken);
         await output.FlushAsync(cancellationToken);
 
         try
@@ -216,10 +225,53 @@ public static class PtyDaemonClient
         {
             // 服务端的状态重建进入的是备用屏: 离开 attach 时还原备用屏与光标, 免得终端留在会话画面里;
             // 同时关掉鼠标上报, 否则退出 TUI 后终端里的鼠标一动就被 shell 当输入回显。
-            await output.WriteAsync(
-                Encoding.UTF8.GetBytes($"\u001b[?1049l\u001b[?25h{PtyConsoleBridge.MouseDisableSequence}"),
-                cancellationToken);
-            await output.FlushAsync(cancellationToken);
+            // 终端本身已经不可写(窗口关了、管道断了)时这步失败是同一件事的另一半, 不该再抛一次。
+            try
+            {
+                await output.WriteAsync(
+                    Encoding.UTF8.GetBytes($"\u001b[?1049l\u001b[?25h{PtyConsoleBridge.MouseDisableSequence}"),
+                    cancellationToken);
+                await output.FlushAsync(cancellationToken);
+            }
+            catch (Exception error) when (IsTunnelEnded(error) || error is OperationCanceledException)
+            {
+            }
+        }
+    }
+
+    /**
+     * 打开会话的输入旁路(常驻 TUI 专用): 之后代理/窗口送进来的键盘、粘贴与鼠标字节都从这条流出来, 与 Unix 的
+     * 原始终端字节一致, 不再经 pty 的 ConPTY 输入翻译。老版本 daemon 不认识这个方法, 调用方据此退回控制台记录。
+     */
+    public static Task<Stream> OpenInputChannelAsync(string id, CancellationToken cancellationToken = default)
+        => OpenInputChannelAsync(
+            id,
+            PtyDaemonPaths.SocketPath(),
+            OperatingSystem.IsWindows() ? PtyDaemonPaths.PortFile() : null,
+            cancellationToken);
+
+    public static async Task<Stream> OpenInputChannelAsync(
+        string id,
+        string socketPath,
+        string? portFile,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        ConsoleCodePage.EnsureUtf8();
+        var socket = await ConnectAsync(socketPath, portFile, cancellationToken);
+        var stream = new NetworkStream(socket, ownsSocket: true);
+        try
+        {
+            await WriteRequestAsync(stream, new PtyDaemonRequest { Method = "input", Id = id }, socketPath, portFile, cancellationToken);
+            var response = await ReadResponseAsync(stream, cancellationToken);
+            if (!response.Ok)
+                throw new InvalidOperationException(response.Error ?? "daemon input channel was refused");
+            return stream;
+        }
+        catch
+        {
+            await stream.DisposeAsync();
+            throw;
         }
     }
 
@@ -454,7 +506,8 @@ public static class PtyDaemonClient
         string? portFile,
         CancellationToken cancellationToken)
     {
-        if (ConsoleTunnel.ReadSize() is not var (columns, rows))
+        var size = ConsoleTunnel.ReadSize();
+        if (size is not var (columns, rows))
             return;
         try
         {
@@ -482,21 +535,33 @@ public static class PtyDaemonClient
         request.Token = (endpoint is null ? null : LocalEndpointToken.Read(endpoint))
             ?? throw new InvalidOperationException(
                 $"the dsharp tui daemon at {endpoint} issued no access token ({LocalEndpointToken.PathFor(endpoint ?? socketPath)}); it was started by an older build, stop that daemon process and retry");
-        var json = JsonSerializer.Serialize(request, PtyDaemonJson.Options) + "\n";
+        var json = $"{JsonSerializer.Serialize(request, PtyDaemonJsonContext.Default.PtyDaemonRequest)}\n";
         await stream.WriteAsync(Encoding.UTF8.GetBytes(json), cancellationToken);
         await stream.FlushAsync(cancellationToken);
     }
 
-    private static async Task<PtyDaemonResponse> ReadResponseAsync(Stream stream, CancellationToken cancellationToken)
+    private static async Task<PtyDaemonResponse> ReadResponseAsync(Stream stream, CancellationToken cancellationToken, bool throwOnError = true)
     {
         var line = await ReadLineAsync(stream, cancellationToken)
             ?? throw new IOException("daemon closed the connection");
-        var response = JsonSerializer.Deserialize<PtyDaemonResponse>(line, PtyDaemonJson.Options)
+        var response = JsonSerializer.Deserialize(line, PtyDaemonJsonContext.Default.PtyDaemonResponse)
             ?? throw new InvalidOperationException("daemon returned an invalid response");
-        if (!response.Ok)
-            throw new InvalidOperationException(response.Error ?? "daemon request failed");
+        if (!response.Ok && throwOnError)
+            throw IsMissingSession(response)
+                ? new PtySessionNotFoundException(response.Error ?? "PTY session not found")
+                : new InvalidOperationException(response.Error ?? "daemon request failed");
         return response;
     }
+
+    /**
+     * daemon 明确说"没有这个 pty"。
+     *
+     * 新 daemon 另带 notFound 标志; 还在跑的老 daemon 只把它写在错误文本里(协议没变之前就是这个措辞), 两种都要认 ——
+     * 否则升级后第一次删除一个 daemon 早已不认识的终端会话仍旧会失败。
+     */
+    private static bool IsMissingSession(PtyDaemonResponse response)
+        => response.NotFound
+            || response.Error?.StartsWith("PTY session not found:", StringComparison.Ordinal) == true;
 
     private static async Task<string?> ReadLineAsync(Stream stream, CancellationToken cancellationToken)
     {
@@ -520,23 +585,32 @@ public static class PtyDaemonClient
         var pumpOutput = PumpOutputAsync(output, stream, linked.Token);
         await Task.WhenAny(pumpInput, pumpOutput);
         linked.Cancel();
+        await ObserveTunnelEndAsync(pumpInput);
+        await ObserveTunnelEndAsync(pumpOutput);
+    }
 
+    /**
+     * 隧道的收场只有两种: 本地取消, 或者对端把连接掐了(会话退出、daemon 退出、终端窗口被关)。
+     *
+     * 后者是**正常的结束**, 不是未处理异常: 让 IOException 从 attach 里逃出去, 用户看到的是进程崩溃栈,
+     * 终端还留在原始模式与备用屏里。调用方在 attach 返回后照旧去读会话的退出码与最后的画面。
+     */
+    private static async Task ObserveTunnelEndAsync(Task pump)
+    {
         try
         {
-            await pumpInput;
+            await pump;
         }
         catch (OperationCanceledException)
         {
         }
-
-        try
-        {
-            await pumpOutput;
-        }
-        catch (OperationCanceledException)
+        catch (Exception error) when (IsTunnelEnded(error))
         {
         }
     }
+
+    internal static bool IsTunnelEnded(Exception error)
+        => error is IOException or SocketException or ObjectDisposedException;
 
     private static async Task PumpInputAsync(Stream input, NetworkStream stream, CancellationToken cancellationToken)
     {

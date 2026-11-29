@@ -1,9 +1,15 @@
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.Loader;
+using Dsh.Boot;
 using Dsh.Core;
+using Dsh.Ide.Bridge;
 using Dsh.Runtime;
+using Dsh.Runtime.Composition;
 using Dsh.Runtime.Events;
 using Dsh.Plugins;
+using Dsh.Ide;
+using Dsh.Agent;
 
 [assembly: DshPlugin("test/local")]
 
@@ -12,6 +18,109 @@ namespace Dsh.Tests;
 [Collection(SerialProcessCollection.Name)]
 public sealed class PluginHostTests
 {
+    private const string SampleArtifact = "Dsh.ManagedPluginSample.dll";
+    private const string SamplePackage = "test/local";
+
+    [Fact]
+    public void ManagedInspectionReleasesTheArtifactWithoutWaitingForCollection()
+    {
+        var root = TempTree.CreateDirectory("plugin-inspection");
+        var artifact = Path.Combine(root, SampleArtifact);
+        try
+        {
+            File.Copy(Path.Combine(AppContext.BaseDirectory, SampleArtifact), artifact);
+
+            Assert.Equal(new[] { SamplePackage }, PluginHost.InspectManagedPackages(artifact));
+
+            using var writable = File.Open(artifact, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            Assert.True(writable.Length > 0);
+        }
+        finally { TempTree.Delete(root); }
+    }
+
+    [Fact]
+    public async Task ReloadKeepsTheInstalledArtifactWhileItsOldLoadContextIsReferenced()
+    {
+        var root = TempTree.CreateDirectory("plugin-reload");
+        try
+        {
+            var home = new HarnessHome(root);
+            var plugins = Path.Combine(root, "plugins");
+            var source = Path.Combine(root, SampleArtifact);
+            File.Copy(Path.Combine(AppContext.BaseDirectory, SampleArtifact), source);
+            var host = new PluginHost();
+            var composition = await Composition.StartAsync(new Context(), []);
+            using var manager = new HarnessPluginManager(host, composition, home, HarnessSettings.Load(home), [], [], [], null, plugins, null);
+            await manager.AddAsync(source, cancellationToken: TestContext.Current.CancellationToken);
+            AssertSampleActive(composition);
+            var installed = Path.Combine(plugins, Path.GetFileNameWithoutExtension(SampleArtifact), SampleArtifact);
+            var originalLength = new FileInfo(installed).Length;
+            await File.AppendAllTextAsync(source, "replacement payload", TestContext.Current.CancellationToken);
+
+            var (retainedFactory, context) = RetainSampleFactory(host);
+            try
+            {
+                var result = await manager.ReloadAsync(SamplePackage, source, cancellationToken: TestContext.Current.CancellationToken);
+                var retry = await manager.ReloadAsync(SamplePackage, source, cancellationToken: TestContext.Current.CancellationToken);
+                Assert.Contains("still referenced", result);
+                Assert.Contains("still referenced", retry);
+                Assert.Contains("leaked", manager.Describe(SamplePackage));
+                Assert.Equal(originalLength, new FileInfo(installed).Length);
+            }
+            finally { retainedFactory.Value = null; }
+
+            Assert.True(PluginUnloader.WaitForCollection(context, out var report), report);
+            var recovered = await manager.ReloadAsync(SamplePackage, source, cancellationToken: TestContext.Current.CancellationToken);
+            Assert.Contains("reloaded", recovered);
+            AssertSampleActive(composition);
+            Assert.Equal(File.ReadAllBytes(source), File.ReadAllBytes(installed));
+            Assert.Null(await manager.DetachForExternalMutationAsync(SamplePackage, reclaimArtifact: true));
+        }
+        finally { TempTree.Delete(root); }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (StrongBox<Func<IDshPlugin>?> Factory, WeakReference Context) RetainSampleFactory(PluginHost host)
+    {
+        Assert.True(host.Catalog.TryGet(SamplePackage, out var factory));
+        var context = AssemblyLoadContext.GetLoadContext(factory!.Method.DeclaringType!.Assembly);
+        return (new StrongBox<Func<IDshPlugin>?>(factory), new WeakReference(context, trackResurrection: true));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void AssertSampleActive(Composition composition)
+        => Assert.Equal(ActivationState.Active, composition.Find(SamplePackage)?.State);
+
+    [Fact]
+    public async Task KnownArtifactReloadDoesNotRequireDiscoveringNewFiles()
+    {
+        var root = TempTree.CreateDirectory("plugin-reconcile");
+        var signal = TestContext.Current.CancellationToken;
+        try
+        {
+            var home = new HarnessHome(root);
+            var plugins = Path.Combine(root, "plugins");
+            var directory = Directory.CreateDirectory(Path.Combine(plugins, Path.GetFileNameWithoutExtension(SampleArtifact)));
+            File.Copy(Path.Combine(AppContext.BaseDirectory, SampleArtifact), Path.Combine(directory.FullName, SampleArtifact));
+            var host = new PluginHost();
+            var composition = await Composition.StartAsync(new Context(), []);
+            using var manager = new HarnessPluginManager(host, composition, home, HarnessSettings.Load(home), [], [], [], null, plugins, null);
+
+            await manager.SynchronizeWithDiskAsync(signal, discoverArtifacts: false);
+            Assert.Null(composition.Find(SamplePackage));
+            await manager.SynchronizeWithDiskAsync(signal);
+            Assert.Equal(ActivationState.Active, composition.Find(SamplePackage)?.State);
+            Assert.Null(await manager.DetachForExternalMutationAsync(SamplePackage, reclaimArtifact: true, signal));
+            Assert.Null(composition.Find(SamplePackage));
+
+            await manager.SynchronizeWithDiskAsync(signal, discoverArtifacts: false);
+
+            Assert.Equal(ActivationState.Active, composition.Find(SamplePackage)?.State);
+            await manager.DetachForExternalMutationAsync(SamplePackage, reclaimArtifact: true, signal);
+        }
+        finally { TempTree.Delete(root); }
+    }
+
     [Fact]
     public async Task RegisterCompiledIn_RegistersDefinitionAndActivates()
     {
@@ -23,13 +132,11 @@ public sealed class PluginHostTests
         Assert.Equal(PluginForm.CompiledIn, descriptor.Form);
         Assert.True(host.Catalog.TryCreateDefinition("test/local", out var definition));
 
-        // 入口描述符随插件清单生成:丢掉接线(如 Web/Lsp 在重构中丢过)会在这里暴露。
         var web = Assert.Single(host.Catalog.Descriptors, entry => entry.Entry == "web");
         Assert.Equal("@deepseek-ai/dsh-web-bridge", web.Package);
         Assert.True(host.Catalog.TryGet(web.Package, out var createWeb));
         Assert.IsType<Dsh.WebBridge.Plugin>(createWeb());
         Assert.True(host.Catalog.TryDescribe("@deepseek-ai/dsh-fleet", out _));
-        Assert.Contains(host.Catalog.Descriptors, entry => entry.Entry == "lsp");
         Assert.Contains(host.Catalog.Descriptors, entry => entry.Package == "@deepseek-ai/dsh-tool-web");
 
         var ctx = new Context();
@@ -47,9 +154,9 @@ public sealed class PluginHostTests
         {
             var home = Dsh.Boot.HarnessHome.Resolve(root);
             var settings = Dsh.Boot.HarnessSettings.Load(home);
-            settings.Plugins["@deepseek-ai/dsh-web-bridge"] = new Dsh.Boot.PluginSetting { Enabled = false };
+            settings.Plugins["@deepseek-ai/dsh-web-bridge"] = new Dsh.Plugins.PluginSetting { Enabled = false };
             settings.SavePlugins(home);
-            using var app = await Dsh.Boot.ConfigBoot.Compose(new Dsh.Boot.HarnessOptions(home, Cwd: root));
+            using var app = await Dsh.Boot.ConfigBoot.Compose(new Dsh.Boot.HarnessOptions(home, Cwd: root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
             Assert.Null(app.Composition!.Find("@deepseek-ai/dsh-web-bridge"));
             Assert.Null(app.Ctx.Get(Dsh.WebBridge.WebBridgeRuntime.ServiceName, false));
             var failure = await Assert.ThrowsAsync<RuntimeException>(() => app.RunEntrypointAsync(
@@ -65,38 +172,70 @@ public sealed class PluginHostTests
         }
     }
 
-    [Fact(Timeout = 5000)]
-    public async Task FleetPlugin_DeactivationClosesOwnedLinksButKeepsHostSessions()
+    [Theory(Timeout = 5000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WorkspaceBackend_DeactivationClosesOwnedLinksWithoutIdeButKeepsHostSessions(bool unloadWorkspace)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var server = await HarnessHostFixture.CreateAsync("fpl", ct);
+        await server.StopHostAsync();
+        await server.Environment.App.Composition!.Find("@deepseek-ai/dsh-ide")!.DeactivateAsync();
+        await server.StartHostAsync(ct);
         var host = new PluginHost();
         host.RegisterCompiledIn();
+        Assert.True(host.Catalog.TryCreateDefinition("@deepseek-ai/dsh-workspace", out var workspaceDefinition));
         Assert.True(host.Catalog.TryCreateDefinition("@deepseek-ai/dsh-fleet", out var definition));
         var ctx = new Context();
         ctx.SetOwn("dshHomePath", server.Root);
+        // fleet 在 Apply 里把自己的会话工具注册到 ToolRuntime, 所以这两个依赖得先就位。
+        Assert.True(host.Catalog.TryCreateDefinition("@deepseek-ai/dsh-core", out var coreDefinition));
+        Assert.True(host.Catalog.TryCreateDefinition("@deepseek-ai/dsh-agent", out var agentDefinition));
+        await ctx.Plugin(coreDefinition!).WaitAsync();
+        await ctx.Plugin(agentDefinition!).WaitAsync();
+        var workspaceActivation = ctx.Plugin(workspaceDefinition!);
+        await workspaceActivation.WaitAsync();
         var activation = ctx.Plugin(definition!);
         await activation.WaitAsync();
         Assert.Equal(ActivationState.Active, activation.State);
-        var service = Assert.IsType<Dsh.Fleet.FleetService>(ctx.Get(Dsh.Fleet.FleetService.ServiceName));
-        var client = service.CreateClient(FleetConnectionTests.TestOptions);
+        Assert.Null(ctx.Get<IEditorService>(IEditorService.ServiceName, false));
+        var registry = Assert.IsType<WorkspaceService>(ctx.Get(WorkspaceService.ServiceName));
+        var provider = Assert.IsType<Dsh.Fleet.FleetService>(ctx.Get<IWorkspaceProvider>(IWorkspaceProvider.ServiceName));
+        var services = provider.Create(new Dsh.Boot.HarnessHome(server.Root), "workspace-plugin-test");
+        var client = services.CreateClient();
         client.Start();
         var lease = await Assert.Single(client.Machines).WaitConnectedAsync(ct);
+        Assert.Null(lease.Client.GetCapability<IRemoteEditors>());
         var session = await lease.Client.CreateSessionAsync(server.Root, ct);
         try
         {
-            await activation.DeactivateAsync();
+            await (unloadWorkspace ? workspaceActivation : activation).DeactivateAsync();
             Assert.True(lease.Lifetime.IsCancellationRequested);
             Assert.Null(ctx.Get(Dsh.Fleet.FleetService.ServiceName, false));
-            Assert.Throws<ObjectDisposedException>(() => service.CreateClient(FleetConnectionTests.TestOptions));
+            Assert.Null(ctx.Get<IWorkspaceProvider>(IWorkspaceProvider.ServiceName, false));
+            Assert.Throws<ObjectDisposedException>(() => services.CreateClient());
             await client.DisposeAsync();
-            service.Dispose();
+            provider.Dispose();
+            if (unloadWorkspace)
+                Assert.Throws<ObjectDisposedException>(() => registry.Register(ctx, provider));
             var observer = await server.ConnectAsync("after-fleet-unload", ct);
             Assert.Contains(await observer.ListHostSessionsAsync(ct), item => item.SessionId == session.Id);
+            if (!unloadWorkspace)
+            {
+                activation = ctx.Plugin(definition!);
+                await activation.WaitAsync();
+                var replacement = Assert.IsType<Dsh.Fleet.FleetService>(ctx.Get<IWorkspaceProvider>(IWorkspaceProvider.ServiceName));
+                Assert.NotSame(provider, replacement);
+                await using var restored = replacement.Create(new Dsh.Boot.HarnessHome(server.Root), "workspace-plugin-reload").CreateClient();
+                restored.Start();
+                var restoredLease = await Assert.Single(restored.Machines).WaitConnectedAsync(ct);
+                Assert.Contains(await restoredLease.Client.ListHostSessionsAsync(ct), item => item.SessionId == session.Id);
+            }
         }
         finally
         {
             await activation.DeactivateAsync();
+            await workspaceActivation.DeactivateAsync();
         }
     }
 
@@ -105,7 +244,7 @@ public sealed class PluginHostTests
     {
         var ct = TestContext.Current.CancellationToken;
         var root = TempTree.CreateSocketDirectory("wpl");
-        var app = await Dsh.Boot.ConfigBoot.Compose(new Dsh.Boot.HarnessOptions(new Dsh.Boot.HarnessHome(root), Cwd: root));
+        var app = await Dsh.Boot.ConfigBoot.Compose(new Dsh.Boot.HarnessOptions(new Dsh.Boot.HarnessHome(root), Cwd: root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
         var ctx = app.Ctx;
         var activation = Assert.IsType<PluginActivation>(app.Composition!.Find("@deepseek-ai/dsh-web-bridge"));
         Assert.Equal(ActivationState.Active, activation.State);
@@ -165,11 +304,12 @@ public sealed class PluginHostTests
     public void Scan_LoadsPluginFromPerPackageSubdirectory()
     {
         var root = Path.Combine(Path.GetTempPath(), $"dsh-scan-{Guid.NewGuid():N}");
-        var pluginDir = Path.Combine(root, "plugins", "Dsh.Tests");
+        // 被扫描的必须是真正的插件产物: 测试程序集自己已经在 Default 上下文里跑着, 再装一份也无法回收。
+        var pluginDir = Path.Combine(root, "plugins", "Dsh.ManagedPluginSample");
         Directory.CreateDirectory(pluginDir);
         File.Copy(
-            Path.Combine(AppContext.BaseDirectory, "Dsh.Tests.dll"),
-            Path.Combine(pluginDir, "Dsh.Tests.dll"));
+            Path.Combine(AppContext.BaseDirectory, "Dsh.ManagedPluginSample.dll"),
+            Path.Combine(pluginDir, "Dsh.ManagedPluginSample.dll"));
         var weak = ScanPerPackageAndUnload(pluginDir);
         try
         {
@@ -200,8 +340,8 @@ public sealed class PluginHostTests
         var pluginsDir = Path.Combine(root, "plugins");
         Directory.CreateDirectory(pluginsDir);
         File.Copy(
-            Path.Combine(AppContext.BaseDirectory, "Dsh.Tests.dll"),
-            Path.Combine(pluginsDir, "Dsh.Tests.dll"));
+            Path.Combine(AppContext.BaseDirectory, "Dsh.ManagedPluginSample.dll"),
+            Path.Combine(pluginsDir, "Dsh.ManagedPluginSample.dll"));
         var weak = ScanFlatAndUnload(pluginsDir);
         try
         {

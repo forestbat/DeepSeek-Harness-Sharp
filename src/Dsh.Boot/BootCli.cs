@@ -9,21 +9,34 @@ namespace Dsh.Boot;
 
 public static class BootCli
 {
-    public static async Task<int> RunHeadlessAsync(HarnessHome home, string task)
+    public static async Task<int> RunHeadlessAsync(HarnessHome home, string task, string? resumeSessionId = null,
+        PluginRuntimeFactory? runtimeFactory = null)
     {
         if (string.IsNullOrWhiteSpace(task))
         {
             await Console.Error.WriteLineAsync("error: a task is required, for example: dsharp headless \"run the tests\"");
             return 1;
         }
-        using var app = await HarnessComposer.Compose(new HarnessOptions(home, Directory.GetCurrentDirectory()));
+        using var app = await HarnessComposer.Compose(new HarnessOptions(home, Directory.GetCurrentDirectory()), runtimeFactory);
         using var autoApprove = InvokeStaticDisposable("Dsh.Interaction.ApprovalAnswerers", "Dsh.Interaction", "AutoApprove", app.Ctx);
         var agents = app.Ctx.Get("agents")!;
         var agentOptions = Activator.CreateInstance(RequireType("Dsh.Core.AgentOptions", "Dsh.Core"), app.Provider, app.Model, null, null)!;
-        var createOptions = Activator.CreateInstance(
-            RequireType("Dsh.Core.CreateAgentOptions", "Dsh.Core"),
-            [null, Directory.GetCurrentDirectory(), agentOptions, null, null, null, null])!;
-        var handle = await AwaitAsync(InvokeMethod(agents, "Create", createOptions));
+        object handle;
+        if (string.IsNullOrWhiteSpace(resumeSessionId))
+        {
+            var createOptions = Activator.CreateInstance(
+                RequireType("Dsh.Agent.CreateAgentOptions", "Dsh.Agent"),
+                [null, Directory.GetCurrentDirectory(), agentOptions, null, null, null, null])!;
+            handle = (await AwaitAsync(InvokeMethod(agents, "Create", createOptions)))!;
+        }
+        else
+        {
+            var sessionId = Activator.CreateInstance(RequireType("Dsh.Llm.SessionId", "Dsh.Llm"), resumeSessionId)!;
+            var resumeOptions = Activator.CreateInstance(
+                RequireType("Dsh.Agent.ResumeAgentOptions", "Dsh.Agent"),
+                [sessionId, agentOptions, null])!;
+            handle = (await AwaitAsync(InvokeMethod(agents, "Resume", resumeOptions)))!;
+        }
         var agent = RequireProp(handle, "Agent");
         await AwaitAsync(InvokeMethod(agent, "WhenIdle"));
         var session = RequireProp(agent, "Session");
@@ -115,7 +128,7 @@ public static class BootCli
         }
     }
 
-    /** 该 id 是否是 daemon 里活着的 PTY 会话; 只查不拉起 daemon(attach harness 会话时不该凭空起 daemon)。 */
+    /** 该 id 是否是 daemon 的 PTY 会话(含已退出但可复活的记录); 只查不拉起 daemon(attach harness 会话时不该凭空起 daemon)。 */
     public static async Task<bool> IsDaemonPtyAsync(string id, CancellationToken cancellationToken = default)
     {
         try
@@ -123,6 +136,18 @@ public static class BootCli
             var clientType = RequireType("Dsh.Pty.PtyDaemonClient", "Dsh.Pty");
             if (!await (Task<bool>)InvokeStatic(clientType, "IsRunningAsync", cancellationToken)!)
                 return false;
+            var probe = clientType.GetMethod("ProbeAsync", [typeof(string), typeof(CancellationToken)]);
+            if (probe is not null)
+            {
+                try
+                {
+                    return await (Task<bool>)probe.Invoke(null, [id, cancellationToken])!;
+                }
+                catch (Exception)
+                {
+                    // 更早版本起的 daemon 不认识 probe: 退回列表扫描(它也没有"可复活记录"的概念)。
+                }
+            }
             var task = (Task)InvokeStatic(clientType, "ListAsync", cancellationToken)!;
             await task;
             var sessions = task.GetType().GetProperty("Result")!.GetValue(task)!;

@@ -1,6 +1,7 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:chrome="using:Avalonia.Controls.Chrome"
+        xmlns:gui="using:Dsh.Gui"
         xmlns:vm="using:Dsh.Gui.ViewModels"
         xmlns:views="using:Dsh.Gui.Views"
         x:Class="Dsh.Gui.Views.MainWindow"
@@ -15,21 +16,32 @@
 
 
   <Grid RowDefinitions="Auto,*">
-    <Grid Name="TitleBar" Grid.Row="0" ColumnDefinitions="Auto,*,Auto,Auto,Auto"
+    <Grid Name="TitleBar" Grid.Row="0" ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto"
           Height="34" Background="{DynamicResource Brush.Bg.Sidebar}" IsVisible="False"
           chrome:WindowDecorationProperties.ElementRole="TitleBar">
       <Image Grid.Column="0" Source="avares://Dsh.Gui/Assets/icon.png" Width="18" Height="18"
              Margin="10,0,8,0" VerticalAlignment="Center" />
       <TextBlock Grid.Column="1" Text="DeepSeek Harness" Classes="Tertiary" VerticalAlignment="Center" />
-      <Button Grid.Column="2" Classes="TitleButton" Click="OnMinimizeClick" ToolTip.Tip="最小化"
+      <!--
+        标题栏按钮必须标 DecorationsElement: 扩展客户区下这一条整体是 HTCAPTION(窗口拖拽区),
+        普通按钮收不到点击; 标了这个角色 Win32 才把它当客户区输入转发给按钮。
+      -->
+      <Button Grid.Column="2" Name="TitleAccount" Classes="TitleAction"
+              Classes.signedIn="{Binding Preferences.Account.IsSignedIn}"
+              Content="{Binding Preferences.Account.TitleText}"
+              IsVisible="{Binding Preferences.Account.IsAvailable}"
+              Command="{Binding Preferences.Account.TitleCommand}"
+              ToolTip.Tip="{Binding Preferences.Account.TitleTip}"
+              chrome:WindowDecorationProperties.ElementRole="DecorationsElement" />
+      <Button Grid.Column="3" Name="TitleMinimize" Classes="TitleButton" Click="OnMinimizeClick" ToolTip.Tip="最小化"
               chrome:WindowDecorationProperties.ElementRole="MinimizeButton">
         <Path Classes="Icon" Width="14" Height="14" Data="{StaticResource Icon.Minimize}" />
       </Button>
-      <Button Grid.Column="3" Classes="TitleButton" Click="OnMaximizeClick" ToolTip.Tip="最大化/还原"
+      <Button Grid.Column="4" Classes="TitleButton" Click="OnMaximizeClick" ToolTip.Tip="最大化/还原"
               chrome:WindowDecorationProperties.ElementRole="MaximizeButton">
         <Path Classes="Icon" Width="12" Height="12" Data="{StaticResource Icon.Maximize}" />
       </Button>
-      <Button Grid.Column="4" Classes="TitleButton close" Click="OnCloseClick" ToolTip.Tip="关闭"
+      <Button Grid.Column="5" Classes="TitleButton close" Click="OnCloseClick" ToolTip.Tip="关闭"
               chrome:WindowDecorationProperties.ElementRole="CloseButton">
         <Path Classes="Icon" Width="12" Height="12" Data="{StaticResource Icon.Close}" />
       </Button>
@@ -42,22 +54,38 @@
               IsVisible="{Binding IsSidebarVisible}" />
 
       <Grid Grid.Column="2" RowDefinitions="Auto,*">
-        <Grid Grid.Row="0" Name="WorkspaceBar" ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="8" Margin="56,8,16,0">
+        <Grid Grid.Row="0" Name="WorkspaceBar" ColumnDefinitions="*,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="8" Margin="56,8,16,0">
           <TextBlock Text="工作台" Classes="Title" VerticalAlignment="Center" IsVisible="{Binding IsDashboardPage}" />
-          <Button Grid.Column="1" Classes="Chip" Command="{Binding OpenTerminalCommand}" ToolTip.Tip="打开当前机器的终端">
+          <ItemsControl Grid.Column="1" Name="PluginToolbarHost" ItemsSource="{Binding Workbench.ToolbarItems}"
+                        IsVisible="{Binding Workbench.HasToolbarItems}" VerticalAlignment="Center">
+            <ItemsControl.ItemsPanel>
+              <ItemsPanelTemplate>
+                <StackPanel Orientation="Horizontal" Spacing="6" />
+              </ItemsPanelTemplate>
+            </ItemsControl.ItemsPanel>
+            <ItemsControl.ItemTemplate>
+              <DataTemplate x:DataType="gui:GuiSlotItem">
+                <ContentControl Content="{Binding Content}" />
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+          <Button Grid.Column="2" Classes="Chip" Command="{Binding OpenTerminalCommand}" ToolTip.Tip="打开当前机器的终端">
             <StackPanel Orientation="Horizontal" Spacing="6">
               <Path Classes="Icon" Width="14" Height="14" Data="{StaticResource Icon.Terminal}" />
               <TextBlock Text="终端" />
             </StackPanel>
           </Button>
-          <Button Grid.Column="2" Classes="Chip" Command="{Binding Workspace.Palette.ToggleCommand}" ToolTip.Tip="快速切换会话">
+          <Button Grid.Column="3" Classes="Chip" Command="{Binding Workspace.Palette.ToggleCommand}" ToolTip.Tip="快速切换会话">
             <StackPanel Orientation="Horizontal" Spacing="8">
               <Path Classes="Icon" Width="14" Height="14" Data="{StaticResource Icon.Search}" />
               <TextBlock Text="跳转到会话…" />
               <TextBlock Text="Ctrl+K" Classes="Tertiary" VerticalAlignment="Center" />
             </StackPanel>
           </Button>
-          <Button Grid.Column="3" Name="BellButton" Classes="Icon" Width="34" Height="30" ToolTip.Tip="通知">
+          <Button Grid.Column="5" Classes="Chip" Content="IDE…" Command="{Binding PrepareEditorPickerCommand}" ToolTip.Tip="在本机或远端 Host 中打开当前工作区">
+            <Button.Flyout><Flyout><views:EditorOpenWithView DataContext="{Binding EditorPicker}" /></Flyout></Button.Flyout>
+          </Button>
+          <Button Grid.Column="4" Name="BellButton" Classes="Icon" Width="34" Height="30" ToolTip.Tip="通知">
             <Panel>
               <Path Classes="Icon" Width="18" Height="18" Data="{StaticResource Icon.Bell}" />
               <Border Classes="AttentionBadge" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-6,-10,0"
@@ -84,8 +112,15 @@
             <DataTemplate DataType="vm:HostPageViewModel">
               <views:HostPageView />
             </DataTemplate>
-            <DataTemplate DataType="vm:MachinesViewModel">
-              <views:MachinesView />
+            <DataTemplate DataType="vm:MachinesPageViewModel" x:DataType="vm:MachinesPageViewModel">
+              <TabControl SelectedIndex="{Binding SelectedTabIndex, Mode=TwoWay}">
+                <TabItem Header="机器管理">
+                  <views:MachinesView DataContext="{Binding Machines}" />
+                </TabItem>
+                <TabItem Header="跨机协作">
+                  <views:Ma2aView DataContext="{Binding NativeConsole}" />
+                </TabItem>
+              </TabControl>
             </DataTemplate>
           </ContentControl.DataTemplates>
         </ContentControl>

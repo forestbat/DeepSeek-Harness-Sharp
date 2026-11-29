@@ -1,12 +1,13 @@
 using Dsh.Boot;
+using Dsh.Compaction;
 using Dsh.Core;
 using Dsh.Interaction;
 using Dsh.Llm;
-using Dsh.Presets;
 using Dsh.Runtime;
 using Dsh.Tui;
 using Dsh.Tui.Services;
 using System.Text;
+using Dsh.Agent;
 
 namespace Dsh.Tests;
 
@@ -15,7 +16,7 @@ namespace Dsh.Tests;
 public sealed class ChatWindowTranscriptTests : IDisposable
 {
     private readonly string _homeDir = Path.Combine(
-        Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../artifacts020/test-homes")),
+        Path.Combine(TempTree.RepositoryRoot, "tests/.scratch/test-homes"),
         Guid.NewGuid().ToString("N"));
 
     [Fact]
@@ -26,6 +27,10 @@ public sealed class ChatWindowTranscriptTests : IDisposable
 
         using var chat = new ChatWindow(ctx, agent, home);
         chat.DrainUi();
+
+        // 工具调用/结果默认折叠成一个"⚙ bash"折叠头: 展开后再核对内容只出现一次。
+        Press(chat, ConsoleKey.Tab);
+        Press(chat, ConsoleKey.Enter);
 
         var frame = DrawFrame(chat);
         Assert.Equal(1, Count(frame, "你好世界"));
@@ -54,6 +59,10 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         Assert.Contains("resumed:", frame);
         Assert.Equal(1, Count(frame, "继续任务丙"));
         Assert.Equal(1, Count(frame, "回答丁"));
+        // 工具结果在折叠头里: 展开后确认回放没有重复。
+        Press(chat, ConsoleKey.Tab);
+        Press(chat, ConsoleKey.Enter);
+        frame = DrawFrame(chat);
         Assert.Equal(1, Count(frame, "工具输出乙"));
     }
 
@@ -71,6 +80,92 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         chat.DrainUi();
 
         Assert.Equal(1, Count(DrawFrame(chat), "非流式回答戊"));
+    }
+
+    /**
+     * 压缩期间必须看得见"正在压缩"。摘要要发若干次模型请求, 一次压缩可能持续数分钟;
+     * 界面完全没反应时用户只会再按一次 /compact, 而那次必然被"压缩已在进行"挡回来。
+     */
+    [Fact]
+    public async Task CompactionStart_ShowsProgressInTranscriptAndStatus()
+    {
+        var (ctx, agent, home) = await CreateAgent();
+        using var chat = new ChatWindow(ctx, agent, home);
+        agent.Session.Append(new TurnStartPayload(1));
+        agent.Session.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
+        // 实时事件(不是重放): 只有真实开始的整理才应显示进行中。
+        agent.Session.Append(new CompactionStartPayload(CompactionId.Create("cmp-1"), null, null));
+
+        chat.DrainUi();
+
+        var frame = DrawFrame(chat);
+        Assert.Contains("正在压缩上下文", frame, StringComparison.Ordinal);
+        Assert.Contains("compacting context", frame, StringComparison.Ordinal);
+    }
+
+    /** 压缩结果要渲染出摘要与统计, 且检查点消息不重复渲染一遍同样的正文。 */
+    [Fact]
+    public async Task CompactionSummary_RendersOnceAndHidesDuplicateCheckpointBody()
+    {
+        var (ctx, agent, home) = await CreateAgent();
+        using var chat = new ChatWindow(ctx, agent, home);
+        var compactionId = CompactionId.Create("cmp-2");
+        agent.Session.Append(new CompactionStartPayload(compactionId, null, null));
+        agent.Session.Append(new CompactionSummaryPayload(
+            compactionId,
+            null,
+            [new TextBlock("压缩摘要正文丁")],
+            new ShadowedRange(0, 10),
+            [0, 1, 2],
+            1234,
+            "deepseek-official",
+            "deepseek-v4-flash"));
+        agent.Session.Append(
+            new UserMessagePayload(new UserMessage
+            {
+                Id = MessageFactory.NewId(),
+                Content = [new TextBlock("压缩摘要正文丁")],
+                Source = CompactionCheckpoint.Source(compactionId),
+            }),
+            new SurfaceOp.Append());
+        agent.Session.Append(new CompactionEndPayload(compactionId, null, null));
+
+        chat.DrainUi();
+
+        var frame = DrawFrame(chat);
+        Assert.Equal(1, Count(frame, "压缩摘要正文丁"));
+        Assert.Contains("收起 3 条历史", frame, StringComparison.Ordinal);
+    }
+
+    /** 会话里残留未闭合的 compaction/start(上一个进程没结束)时, 重放不能把界面永久留在"压缩中"。 */
+    [Fact]
+    public async Task DanglingCompactionMarker_DoesNotLeaveThePaneStuckCompacting()
+    {
+        var (ctx, agent, home) = await CreateAgent();
+        agent.Session.Append(new CompactionStartPayload(CompactionId.Create("cmp-dangling"), null, null));
+
+        using var chat = new ChatWindow(ctx, agent, home);
+        chat.DrainUi();
+
+        Assert.DoesNotContain("compacting context", DrawFrame(chat), StringComparison.Ordinal);
+    }
+
+    /** 压缩失败要显示失败原因, 并把状态位交还给"就绪"。 */
+    [Fact]
+    public async Task CompactionFailure_ShowsTheErrorAndClearsBusy()
+    {
+        var (ctx, agent, home) = await CreateAgent();
+        using var chat = new ChatWindow(ctx, agent, home);
+        var compactionId = CompactionId.Create("cmp-3");
+        agent.Session.Append(new CompactionStartPayload(compactionId, null, null));
+        agent.Session.Append(new CompactionEndPayload(compactionId, null, null, "upstream exploded"));
+
+        chat.DrainUi();
+
+        var frame = DrawFrame(chat);
+        Assert.Contains("压缩失败", frame, StringComparison.Ordinal);
+        Assert.Contains("upstream exploded", frame, StringComparison.Ordinal);
+        Assert.DoesNotContain("compacting context", frame, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -141,7 +236,6 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         chat.DrainUi();
         var frame = DrawFrame(chat);
         Assert.Contains("选择策略", frame);
-        Assert.Contains("[2] 乙", frame);
 
         Type(chat, "2");
         Press(chat, ConsoleKey.Enter);
@@ -205,30 +299,7 @@ public sealed class ChatWindowTranscriptTests : IDisposable
     }
 
     [Fact]
-    public async Task AskUser_Enter_Without_Answer_Stays_Pending()
-    {
-        var (ctx, agent, home) = await CreateAgent();
-        var userQuestions = UserQuestionService.Register(ctx);
-        using var chat = new ChatWindow(ctx, agent, home);
-        var question = new AskUserQuestionItem(
-            "q1",
-            "选择策略",
-            Options: [new AskUserQuestionOption("甲"), new AskUserQuestionOption("乙")]);
-
-        var answerTask = userQuestions.Ask(new AskUserQuestionRequest([question], agent), TestContext.Current.CancellationToken);
-        chat.DrainUi();
-
-        Press(chat, ConsoleKey.Enter);
-        Assert.False(answerTask.IsCompleted);
-        Assert.Contains("请先选择", DrawFrame(chat));
-
-        Type(chat, "1");
-        Press(chat, ConsoleKey.Enter);
-        Assert.Equal("甲", Assert.Single(Assert.Single((await answerTask).Answers).Selected));
-    }
-
-    [Fact]
-    public async Task AskUser_Escape_Cancels_With_NoProvider()
+    public async Task AskUser_Escape_ReturnsDismissedWithoutSubmittingAnEmptyAnswer()
     {
         var (ctx, agent, home) = await CreateAgent();
         var userQuestions = UserQuestionService.Register(ctx);
@@ -239,25 +310,12 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         chat.DrainUi();
         Press(chat, ConsoleKey.Escape);
 
-        var error = await Assert.ThrowsAsync<UserQuestionException>(async () => await answerTask);
-        Assert.Equal(UserQuestionException.NoProvider, error.Code);
+        var answer = await answerTask;
+        Assert.Equal("dismissed", answer.Status);
+        Assert.Equal("user_cancelled", answer.Reason);
+        Assert.Empty(answer.Answers);
     }
 
-    [Fact]
-    public async Task Input_Info_Line_Shows_Current_Preset()
-    {
-        var (ctx, agent, home) = await CreateAgent();
-        PresetModePayload.RegisterCodec();
-        using var chat = new ChatWindow(ctx, agent, home);
-        chat.DrainUi();
-
-        Assert.Contains("standard - deepseek-official - deepseek-v4-flash", DrawFrame(chat));
-
-        agent.Session.Append(new PresetModePayload(InteractionPreset.Minimal));
-        chat.DrainUi();
-
-        Assert.Contains("minimal - deepseek-official - deepseek-v4-flash", DrawFrame(chat));
-    }
 
     /** present 成功后的交付物事件在会话流里渲染为卡片: 绝对路径可直接复制, 并提示 /deliverables 打开; 历史回放同样出现一次。 */
     [Fact]
@@ -278,10 +336,265 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         Assert.Contains(TranscriptRenderer.DeliverablesHint, frame);
     }
 
+    /** 工具卡片: 折叠只显示工具名, 展开后显示命令与结果; 长结果只占 20 行, 由滚轮在卡片内滚动。 */
+    [Fact]
+    public async Task ToolCard_FoldsToTheToolName_AndScrollsLongResults()
+    {
+        var (ctx, agent, home) = await CreateAgent();
+        using var chat = new ChatWindow(ctx, agent, home);
+        agent.Session.Append(new TurnStartPayload(1));
+        var callSeq = agent.Session.Seq;
+        var callId = ToolCallId.Create("call-long");
+        agent.Session.Append(new ToolCallPayload(1, 1, callId, "bash", """{"command":"seq 1 45"}"""));
+        agent.Session.Append(
+            new ToolResultPayload(1, 1, MessageFactory.CreateToolResultMessage(
+                callId,
+                [new TextBlock(string.Join('\n', Enumerable.Range(1, 45).Select(index => $"page-row-{index:D2}")))],
+                false)),
+            new SurfaceOp.Append(),
+            [callSeq]);
+        chat.DrainUi();
+
+        var collapsed = DrawFrame(chat);
+        Assert.Contains("▸ bash", collapsed);
+        Assert.DoesNotContain("seq 1 45", collapsed);
+        Assert.DoesNotContain("page-row-01", collapsed);
+
+        Press(chat, ConsoleKey.Tab);
+        Press(chat, ConsoleKey.Enter);
+
+        var expanded = DrawFrame(chat);
+        Assert.Contains("seq 1 45", expanded);
+        Assert.Contains("page-row-01", expanded);
+        Assert.Contains($"第 1-{DiffCardDisplay.PageLines} 行 / 共 ", expanded);
+        Assert.DoesNotContain($"page-row-{DiffCardDisplay.PageLines + 5:D2}", expanded);
+
+        // 指针停在卡片里滚轮下滚: 卡片内容滚动, 整篇记录的滚动位置不变。
+        var layout = LayoutEngine.Calculate(120, 40);
+        var headerRow = RowOf(expanded, "seq 1 45");
+        var offsetBefore = chat.InputPane.ScrollOffset;
+        chat.HandleMouseWheel(-3, 20, headerRow + 2, layout);
+        var scrolled = DrawFrame(chat);
+
+        Assert.Equal(offsetBefore, chat.InputPane.ScrollOffset);
+        Assert.DoesNotContain("page-row-01", scrolled);
+        Assert.DoesNotContain("第 1-", scrolled);
+
+        // 继续滚到末尾后, 再滚一格交给整篇记录(不会卡死在卡片上)。
+        for (var step = 0; step < 20; step++)
+            chat.HandleMouseWheel(-3, 20, headerRow + 2, layout);
+        var tail = DrawFrame(chat);
+        Assert.Contains("page-row-45", tail);
+        chat.HandleMouseWheel(-3, 20, headerRow + 2, layout);
+        Assert.NotEqual(offsetBefore, chat.InputPane.ScrollOffset);
+    }
+
+    /**
+     * 折叠头与正文分工: 点头部只切换折叠(一次点击就收起来), 点正文才翻下一页。
+     * 否则 423 行的工具结果必须翻完所有页才能折叠回去。
+     */
+    [Fact]
+    public async Task FoldHeaderClick_Collapses_WhileBodyClick_Pages()
+    {
+        var (ctx, agent, home) = await CreateAgent();
+        using var chat = new ChatWindow(ctx, agent, home);
+        agent.Session.Append(new TurnStartPayload(1));
+        var callSeq = agent.Session.Seq;
+        var callId = ToolCallId.Create("call-paged");
+        agent.Session.Append(new ToolCallPayload(1, 1, callId, "bash", """{"command":"seq 1 45"}"""));
+        agent.Session.Append(
+            new ToolResultPayload(1, 1, MessageFactory.CreateToolResultMessage(
+                callId,
+                [new TextBlock(string.Join('\n', Enumerable.Range(1, 45).Select(index => $"page-row-{index:D2}")))],
+                false)),
+            new SurfaceOp.Append(),
+            [callSeq]);
+        chat.DrainUi();
+
+        var layout = LayoutEngine.Calculate(120, 40);
+        Press(chat, ConsoleKey.Tab);
+        Press(chat, ConsoleKey.Enter);
+        var expanded = DrawRows(chat, layout);
+        Assert.Contains(expanded, row => row.Contains("page-row-01", StringComparison.Ordinal));
+        var headerRow = expanded.FindIndex(row => row.Contains("▾ bash", StringComparison.Ordinal));
+        Assert.True(headerRow >= 0, "展开态折叠头应带 ▾\n" + string.Join('\n', expanded));
+
+        // 点头部: 立刻收起, 不经过第二页。
+        chat.HandleMouseClick(2, headerRow, layout);
+        var collapsed = DrawRows(chat, layout);
+        Assert.Contains(collapsed, row => row.Contains("▸ bash", StringComparison.Ordinal));
+        Assert.DoesNotContain(collapsed, row => row.Contains("page-row-01", StringComparison.Ordinal));
+        Assert.DoesNotContain(collapsed, row => row.Contains("第 21-", StringComparison.Ordinal));
+
+        // 再展开, 点正文: 翻到下一页。
+        chat.HandleMouseClick(2, headerRow, layout);
+        chat.DrainUi();
+        var reopened = DrawRows(chat, layout);
+        var reopenedHeader = reopened.FindIndex(row => row.Contains("▾ bash", StringComparison.Ordinal));
+        Assert.True(reopenedHeader >= 0);
+        chat.HandleMouseClick(2, reopenedHeader + 3, layout);
+        var paged = DrawRows(chat, layout);
+        Assert.Contains(paged, row => row.Contains($"第 {DiffCardDisplay.PageLines + 1}-", StringComparison.Ordinal));
+        Assert.Contains(paged, row => row.Contains($"page-row-{DiffCardDisplay.PageLines + 1:D2}", StringComparison.Ordinal));
+        Assert.DoesNotContain(paged, row => row.Contains("page-row-01", StringComparison.Ordinal));
+    }
+
+    /** Shift+Enter 与 Ctrl+J 在草稿里换行: 换行不能被粘贴路径压成空格, 否则用户看到"按了没反应"。 */
+    [Fact]
+    public async Task ShiftEnter_And_CtrlJ_InsertLineBreaks_InTheDraft()
+    {
+        var (ctx, agent, home) = await CreateAgent();
+        using var chat = new ChatWindow(ctx, agent, home);
+        chat.DrainUi();
+
+        Type(chat, "第一行");
+        chat.HandleKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, true, false, false));
+        Type(chat, "第二行");
+        chat.HandleKey(new ConsoleKeyInfo('\n', ConsoleKey.J, false, false, true));
+        Type(chat, "第三行");
+
+        Assert.Equal("第一行\n第二行\n第三行", chat.InputPane.Input);
+        // 两次换行都没有把消息发出去(草稿还在输入区)。
+        Assert.False(chat.InputPane.Busy);
+        Assert.Equal(3, chat.InputPane.Input.Split('\n').Length);
+    }
+
+    /**
+     * 粘贴多行文本必须是**一条**草稿: 换行留在草稿里, 不能被当回车逐行发出去(用户报的可用性 bug),
+     * 也不能被压成空格(InsertText 的行为)。
+     */
+    [Fact]
+    public async Task PastingMultiLineText_StaysOneDraft_WithLineBreaks()
+    {
+        var (ctx, agent, home) = await CreateAgent();
+        using var chat = new ChatWindow(ctx, agent, home);
+        chat.DrainUi();
+
+        chat.HandlePaste("第一行\r\n第二行\n第三行");
+
+        Assert.Equal("第一行\n第二行\n第三行", chat.InputPane.Input);
+        Assert.False(chat.InputPane.Busy);
+    }
+
+    /**
+     * Shift+Enter 的真正形状: 终端按 kitty CSI-u / xterm modifyOtherKeys 送进来的编码, 解码后必须插换行而不是发送。
+     * 旧用例直接造 `Enter+Shift` 的 ConsoleKeyInfo, 跳过了"终端到底送什么"这一层。
+     */
+    [Theory]
+    [InlineData("\u001b[13;2u")]
+    [InlineData("\u001b[27;2;13~")]
+    public async Task ShiftEnterEncodedByTheTerminal_InsertsLineBreak(string sequence)
+    {
+        var (ctx, agent, home) = await CreateAgent();
+        using var chat = new ChatWindow(ctx, agent, home);
+        chat.DrainUi();
+        var parser = new TerminalInputParser();
+        parser.Append(Encoding.ASCII.GetBytes("A" + sequence + "B"));
+        Assert.True(parser.TryParse(out var first));
+        Assert.True(parser.TryParse(out var lineBreak));
+        Assert.True(parser.TryParse(out var last));
+
+        chat.HandleKey(first.Key);
+        chat.HandleKey(lineBreak.Key);
+        chat.HandleKey(last.Key);
+
+        Assert.Equal("A\nB", chat.InputPane.Input);
+        Assert.False(chat.InputPane.Busy);
+    }
+
+    /**
+     * ↑/↓ 只在草稿开头/末尾切历史:
+     * 光标停在首行中间时按 ↑ 只是想往上挪, 修改不能被历史整段替换(用户就是被这个清空过草稿)。
+     */
+    [Fact]
+    public async Task UpArrowMidDraft_MovesTheCaret_AndKeepsTheDraft()
+    {
+        var (ctx, agent, home) = await CreateAgent();
+        using var chat = new ChatWindow(ctx, agent, home);
+        chat.DrainUi();
+        // 先发一条, 让历史里有东西可切。
+        Type(chat, "上一条消息");
+        chat.HandleKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+        await PumpUntilAsync(chat, frame => frame.Contains("上一条消息", StringComparison.Ordinal));
+
+        Type(chat, "第一行");
+        chat.HandleKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, true, false, false));
+        Type(chat, "第二行");
+        var draft = chat.InputPane.Input;
+        Assert.Equal("第一行\n第二行", draft);
+        // 光标停在首行中间(不是开头):
+        chat.InputPane.Cursor = 2;
+
+        Press(chat, ConsoleKey.UpArrow);
+
+        // 首行之上没有视觉行: 这次按键什么都不做 —— 但绝不能把草稿换成历史。
+        Assert.Equal(draft, chat.InputPane.Input);
+        Assert.Equal(2, chat.InputPane.Cursor);
+    }
+
+    /** 光标在草稿开头时 ↑ 才切上一条; 再按 ↓ 回到**原来那份草稿**, 而不是空串。 */
+    [Fact]
+    public async Task HistoryRecallAtDraftStart_SwitchesAndRestoresTheDraft()
+    {
+        var (ctx, agent, home) = await CreateAgent();
+        using var chat = new ChatWindow(ctx, agent, home);
+        chat.DrainUi();
+        Type(chat, "历史里的消息");
+        chat.HandleKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+        await PumpUntilAsync(chat, frame => frame.Contains("历史里的消息", StringComparison.Ordinal));
+
+        Type(chat, "还没发出去的草稿");
+        chat.InputPane.Cursor = 0;
+        Press(chat, ConsoleKey.UpArrow);
+        Assert.Equal("历史里的消息", chat.InputPane.Input);
+
+        // ↓ 越过最新一条就回到草稿本身, 连光标位置一起还原(不是回到空串)。
+        Press(chat, ConsoleKey.DownArrow);
+        Assert.Equal("还没发出去的草稿", chat.InputPane.Input);
+        Assert.Equal(0, chat.InputPane.Cursor);
+    }
+
+    /** 软折行的单行长草稿: ↑/↓ 在视觉行之间移动, 不许顺手把草稿换成历史。 */
+    [Fact]
+    public async Task ArrowKeysOnASoftWrappedSingleLineDraft_MoveTheCaretOnly()
+    {
+        var (ctx, agent, home) = await CreateAgent();
+        using var chat = new ChatWindow(ctx, agent, home);
+        chat.DrainUi();
+        Type(chat, "历史消息");
+        chat.HandleKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+        await PumpUntilAsync(chat, frame => frame.Contains("历史消息", StringComparison.Ordinal));
+
+        var longLine = new string('长', 300);
+        Type(chat, longLine);
+        var draft = chat.InputPane.Input;
+        Assert.Equal(longLine, draft);
+        // 画一帧: 按行移动要用绘制时的输入区宽度。
+        DrawFrame(chat);
+
+        Press(chat, ConsoleKey.UpArrow);
+        Assert.Equal(draft, chat.InputPane.Input);
+        Assert.True(chat.InputPane.Cursor < draft.Length, "↑ 应当把光标挪到上一视觉行, 而不是切历史");
+        Press(chat, ConsoleKey.DownArrow);
+        Assert.Equal(draft, chat.InputPane.Input);
+        Assert.Equal(draft.Length, chat.InputPane.Cursor);
+    }
+
+    private static int RowOf(string frame, string needle)
+    {
+        var rows = frame.Split('\n');
+        for (var index = 0; index < rows.Length; index++)
+            if (rows[index].Contains(needle, StringComparison.Ordinal))
+                return index;
+        throw new InvalidOperationException($"row \"{needle}\" not found");
+    }
+
     private async Task<(Context Ctx, AgentLoopAgent Agent, HarnessHome Home)> CreateAgent()
     {
         var ctx = new Context();
         _ = new SessionStore(ctx);
+        // 上下文整理的进度行由插件提供的中立接缝驱动; 测试里显式装上它, 才能断言这些行。
+        _ = CompactionMaintenancePresenter.Register(ctx);
         var agents = new AgentRegistry(ctx);
         _ = new AgentLoop(ctx);
         CommandsService.Register(ctx);
@@ -312,10 +625,38 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         agent.Session.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
     }
 
+    /**
+     * 展开"整段内容只占一行"的折叠(行内代码围栏就是这个形状)必须照常出图。
+     * 这类折叠的 End 落在它起始的那一行里, 视口重排若拿 End 所在行当下一行就会原地打转:
+     * 表现为 TUI 单核 100% CPU、按键无响应, 而 agent 线程仍在跑(2026-11-18 实测卡死)。
+     */
+    [Fact]
+    [Trait("Category", "Regression")]
+    public async Task ExpandingSingleLineFold_RendersInsteadOfSpinning()
+    {
+        var (ctx, agent, home) = await CreateAgent();
+        using var chat = new ChatWindow(ctx, agent, home);
+        agent.Session.Append(new TurnStartPayload(1));
+        // 行内代码围栏: 开围栏与闭围栏落在同一行里, 折叠区间因此不跨行。
+        agent.Session.Append(new AssistantChunkPayload(1, 1, new StreamChunk.TextDelta(0, "前言\n```bash``` 行内代码")));
+        agent.Session.Append(new AssistantChunkPayload(1, 2, new StreamChunk.TextDelta(0, "```\n后续正文")));
+        agent.Session.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
+        chat.DrainUi();
+
+        var layout = LayoutEngine.Calculate(120, 40);
+        var collapsed = DrawRows(chat, layout);
+        var foldRow = collapsed.FindIndex(row => row.Contains("bash", StringComparison.Ordinal));
+        Assert.True(foldRow >= 0, "折叠态应有 ```bash 预览行");
+
+        chat.HandleMouseClick(2, foldRow, layout);
+        var expanded = DrawRows(chat, layout);
+        Assert.Contains(expanded, row => row.Contains("行内代码", StringComparison.Ordinal));
+        Assert.Contains(expanded, row => row.Contains("后续正文", StringComparison.Ordinal));
+    }
+
     /** 鼠标点击 fold 头行切换折叠, 与键盘 Tab/Enter 走同一入口(阶段 3.1)。 */
     [Fact]
-    public async Task MouseClick_On_CodeFence_FoldRow_Toggles_Expansion()
-    {
+    public async Task MouseClick_On_CodeFence_FoldRow_Toggles_Expansion()    {
         var (ctx, agent, home) = await CreateAgent();
         using var chat = new ChatWindow(ctx, agent, home);
         agent.Session.Append(new TurnStartPayload(1));
@@ -554,6 +895,87 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         Assert.Equal(40, rows.Count);
     }
 
+    [Theory]
+    [InlineData("input", false)]
+    [InlineData("input", true)]
+    [InlineData("sidebar", false)]
+    [InlineData("sidebar", true)]
+    [InlineData("pane", false)]
+    [InlineData("pane", true)]
+    public async Task ChoicePrompt_InterruptedLayoutDrag_DoesNotResumeAfterDismissal(string divider, bool approval)
+    {
+        var (ctx, agent, home) = await CreateAgent();
+        var settings = new TuiSettings(home) { InputHeight = 6, SidebarWidth = 30 };
+        using var chat = new ChatWindow(ctx, agent, home, null, settings);
+        chat.DrainUi();
+        var layout = LayoutEngine.Calculate(120, 40, 30, 6);
+        if (divider == "pane")
+        {
+            chat.HandleKey(new ConsoleKeyInfo('\0', ConsoleKey.X, false, false, true));
+            chat.HandleKey(new ConsoleKeyInfo('\0', ConsoleKey.OemPlus, false, false, false));
+            chat.DrainUi();
+        }
+        var x = divider switch
+        {
+            "input" => 10,
+            "sidebar" => layout.RightPanel.X - 1,
+            _ => FindPaneDividerColumn(chat, layout),
+        };
+        var y = divider == "input" ? layout.Input.Y - 1 : 1;
+        Assert.True(x > 0 && y > 0);
+        chat.HandleMouseClick(x, y, layout);
+        var dragX = divider == "input" ? x : x + 4;
+        var dragY = divider == "input" ? y - 2 : y;
+        chat.HandleMouseDrag(dragX, dragY, layout);
+        var pending = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pane = chat.InputPane;
+        if (approval)
+            pane.ShowApprovalPrompt(new(pane.Agent, "bash", ToolCallId.Create("interrupted-drag")), pending);
+        else
+            pane.ShowQuestionPrompt(new([new("q", "Choose", Options: [new("A")])]), pending);
+        chat.Draw(new CellGrid(120, 40), layout);
+        Assert.Null(chat.HandleMouseRelease(dragX, dragY, layout));
+        Assert.True(pane.HasChoicePrompt);
+        Assert.False(pending.Task.IsCompleted);
+        Press(chat, ConsoleKey.Escape);
+        Assert.False(pane.HasChoicePrompt);
+        Assert.True(pending.Task.IsCompleted);
+        var before = BorderRows();
+        var saved = new TuiSettings(home);
+        var savedSizes = (saved.InputHeight, saved.SidebarWidth);
+        chat.HandleMouseClick(5, 2, layout);
+        chat.HandleMouseDrag(18, 5, layout);
+        chat.HandleMouseRelease(18, 5, layout);
+        Assert.Equal(before, BorderRows());
+        saved = new TuiSettings(home);
+        Assert.Equal(savedSizes, (saved.InputHeight, saved.SidebarWidth));
+        Assert.False(chat.ExitRequested);
+
+        string[] BorderRows()
+        {
+            var grid = new CellGrid(120, 40);
+            chat.Draw(grid, layout);
+            // Find the visible sidebar boundary after any pre-prompt resize.
+            var sidebarDivider = grid.Width - 1;
+            while (sidebarDivider >= 0 && grid[sidebarDivider, 0].Character != '│')
+                sidebarDivider--;
+            Assert.InRange(sidebarDivider, 0, grid.Width - 1);
+            var rows = new string[grid.Height];
+            for (var row = 0; row < grid.Height; row++)
+            {
+                var characters = new char[grid.Width];
+                var sidebarBody = grid[sidebarDivider, row].Character == '│';
+                for (var column = 0; column < grid.Width; column++)
+                {
+                    var character = sidebarBody && column > sidebarDivider ? ' ' : grid[column, row].Character;
+                    characters[column] = character is '│' or '─' or '┼' ? character : ' ';
+                }
+                rows[row] = new string(characters);
+            }
+            return rows;
+        }
+    }
+
     /** 输入栏高度要跨进程沿用: 写进 settings.yaml 后, 新起的 ChatWindow 直接量出拖出来的高度。 */
     [Fact]
     public async Task InputHeight_Persists_Across_ChatWindows()
@@ -738,3 +1160,5 @@ public sealed class ChatWindowTranscriptTests : IDisposable
 
     public void Dispose() => TempTree.Delete(_homeDir);
 }
+
+

@@ -1,19 +1,23 @@
 using Dsh.Runtime;
 using Dsh.Boot;
 using Dsh.Core;
+using Dsh.Ide.History;
 using Dsh.Interaction;
 using Dsh.Llm;
 using Dsh.Persistence;
 using Dsh.Tui;
 using System.Globalization;
 using System.Text.RegularExpressions;
+using static Dsh.Tests.IdeHistoryTestContext;
+using Dsh.Ide;
+using Dsh.Agent;
 
 namespace Dsh.Tests;
 
 public class ChatWindowMenuTests : IDisposable
 {
     private readonly string _homeDir = Path.Combine(
-        Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../artifacts020/test-homes")),
+        Path.Combine(TempTree.RepositoryRoot, "tests/.scratch/test-homes"),
         Guid.NewGuid().ToString("N"));
 
     private AgentLoopAgent? _lastAgent;
@@ -192,7 +196,6 @@ public class ChatWindowMenuTests : IDisposable
         for (var y = layout.Main.Y; y < layout.Main.Bottom; y++)
         {
             var main = RowText(grid, y, layout.Main.X, layout.Main.Width);
-            Assert.DoesNotContain("使用 /plan 管理", main);
             Assert.DoesNotContain("Ctrl+X N 新会话", main);
             Assert.DoesNotContain("Git 变更", main);
             Assert.Equal('│', grid[divider, y].Character);
@@ -228,7 +231,6 @@ public class ChatWindowMenuTests : IDisposable
         for (var y = 0; y < effective.Main.Height; y++)
         {
             var main = RowText(grid, y, 0, effective.Main.Width);
-            Assert.DoesNotContain("使用 /plan 管理", main);
             Assert.DoesNotContain("Ctrl+X N 新会话", main);
         }
     }
@@ -257,7 +259,7 @@ public class ChatWindowMenuTests : IDisposable
             {
                 var main = RowText(grid, y, 0, layout.Main.Width);
                 Assert.True(
-                    !main.Contains("使用 /plan 管理") && !main.Contains("Ctrl+X N 新会话"),
+                    !main.Contains("Ctrl+X N 新会话"),
                     $"width={width} y={y} 正文区出现右栏内容: [{main}]");
             }
         }
@@ -520,17 +522,18 @@ public class ChatWindowMenuTests : IDisposable
 
         Type(chat, "/dump");
         Press(chat, ConsoleKey.Enter);
-        await SettleAsync(chat, () => DrawFrame(chat).Contains("row-1"));
+        await SettleAsync(chat, () => chat.InputPane.Result.IsActive);
 
+        // 命令结果进浮层(Info), 转录里不出现: 两者混在一起用户分不清哪句是自己说的。
         var frame = DrawFrame(chat);
         Assert.Contains("row-1", frame);
-        Assert.DoesNotContain("row-9", frame);
+        Assert.True(chat.InputPane.Result.IsActive);
 
-        Press(chat, ConsoleKey.Tab);
-        Press(chat, ConsoleKey.Enter);
+        Press(chat, ConsoleKey.Escape);
 
         frame = DrawFrame(chat);
-        Assert.Contains("row-9", frame);
+        Assert.DoesNotContain("row-1", frame);
+        Assert.False(chat.InputPane.Result.IsActive);
     }
 
 
@@ -876,12 +879,9 @@ public class ChatWindowMenuTests : IDisposable
             Handler = _ => Task.FromResult<CommandResult>(new CommandResult.Success(rows)),
         }));
 
-        Type(chat, "/dump");
-        Press(chat, ConsoleKey.Enter);
+        chat.InputPane.Renderer.AppendRaw(string.Join('\n', Enumerable.Range(1, 40).Select(index => $"row-{index:D2}")) + "\n");
+        chat.InputPane.Renderer.BumpVersion();
         await SettleAsync(chat, () => DrawFrame(chat).Contains("row-40"));
-
-        Press(chat, ConsoleKey.Tab);
-        Press(chat, ConsoleKey.Enter);
 
         var frame = DrawFrame(chat);
         Assert.Contains("row-40", frame);
@@ -909,11 +909,9 @@ public class ChatWindowMenuTests : IDisposable
             Handler = _ => Task.FromResult<CommandResult>(new CommandResult.Success(rows)),
         }));
 
-        Type(chat, "/dump");
-        Press(chat, ConsoleKey.Enter);
+        chat.InputPane.Renderer.AppendRaw(string.Join('\n', Enumerable.Range(1, RowCount).Select(index => $"row-{index:D2}")) + "\n");
+        chat.InputPane.Renderer.BumpVersion();
         await SettleAsync(chat, () => DrawFrame(chat).Contains("row-40"));
-        Press(chat, ConsoleKey.Tab);
-        Press(chat, ConsoleKey.Enter);
 
         var layout = LayoutEngine.Calculate(100, 30);
         var frame = DrawFrame(chat);
@@ -1076,6 +1074,66 @@ public class ChatWindowMenuTests : IDisposable
                 ]));
     }
 
+    /**
+     * 候选必须按时间倒序(最新在前): 浮层默认选中第 0 条, 顺序反了就是从最早一条开始列。
+     * IDE 历史默认关闭, 而"IDE 关闭"那条提前返回曾经漏掉排序 —— 这里就走没有 IDE 项的默认配置。
+     */
+    [Fact]
+    public async Task TimestampCandidates_AreNewestFirst_WithoutIdeHistory()
+    {
+        using var chat = await CreateChat();
+
+        Type(chat, "第一条");
+        Press(chat, ConsoleKey.Enter);
+        await SettleAsync(chat, () => chat.InputPane.TimelineEntries.Count >= 1);
+        Type(chat, "第二条");
+        Press(chat, ConsoleKey.Enter);
+        await SettleAsync(chat, () => chat.InputPane.TimelineEntries.Count >= 2);
+
+        var entries = chat.InputPane.TimelineEntries;
+        var candidates = chat.TimestampCandidates(chat.InputPane);
+        Assert.True(candidates.Count >= 2);
+
+        var times = new List<long>(candidates.Count);
+        foreach (var candidate in candidates)
+        {
+            var seq = long.Parse(candidate.Value.TrimStart('#'), CultureInfo.InvariantCulture);
+            var entry = Assert.Single(entries, item => item.Seq == seq);
+            times.Add(entry.Time);
+        }
+        for (var index = 1; index < times.Count; index += 1)
+            Assert.True(times[index - 1] >= times[index], $"候选第 {index} 条比前一条更新: {times[index - 1]} < {times[index]}");
+
+        // 浮层默认落在首项(= 最新一条)。
+        var overlay = new TimelineOverlay();
+        overlay.Open(candidates);
+        Assert.Equal(candidates[0].Value, overlay.Selected?.Value);
+    }
+
+    [Fact]
+    public async Task TimestampCandidates_PutHigherSequenceFirstWhenTimestampsTie()
+    {
+        using var chat = await CreateChat();
+        var pane = chat.InputPane;
+        var earlier = new SessionEvent
+        {
+            Type = SessionEventTypes.UserMessage,
+            Seq = pane.Agent.Session.Seq,
+            Time = pane.Agent.Session.Header.CreatedAt,
+            Data = new UserMessagePayload(MessageFactory.CreateUserText("earlier message")),
+        };
+        pane.ProcessSessionEvent(earlier, replay: true);
+        pane.ProcessSessionEvent(earlier with
+        {
+            Seq = earlier.Seq + 1,
+            Data = new UserMessagePayload(MessageFactory.CreateUserText("later message")),
+        }, replay: true);
+
+        Assert.Collection(chat.TimestampCandidates(pane),
+            candidate => Assert.EndsWith("later message", candidate.Label, StringComparison.Ordinal),
+            candidate => Assert.EndsWith("earlier message", candidate.Label, StringComparison.Ordinal));
+    }
+
     /** /timestamp 的 seq 候选显示可读预览(#seq + 消息文本), 而不是只有编号。 */
     [Fact]
     public async Task TimestampCandidates_Show_Readable_Preview()
@@ -1084,9 +1142,9 @@ public class ChatWindowMenuTests : IDisposable
 
         Type(chat, "hello jump target");
         Press(chat, ConsoleKey.Enter);
-        await SettleAsync(chat, () => chat.TimestampCandidates().Count > 0);
+        await SettleAsync(chat, () => chat.TimestampCandidates(chat.InputPane).Count > 0);
 
-        var entry = Assert.Single(chat.TimestampCandidates());
+        var entry = Assert.Single(chat.TimestampCandidates(chat.InputPane));
 
         Assert.StartsWith("#", entry.Value, StringComparison.Ordinal);
         Assert.Contains("hello jump target", entry.Label, StringComparison.Ordinal);
@@ -1122,19 +1180,26 @@ public class ChatWindowMenuTests : IDisposable
         Assert.Equal(["tui", "--session", "session-1"], handoff[^3..]);
     }
 
-    /** fork 出来的会话带上"[0, 被选中那条消息]": resume 后必须能看到 fork 点之前的内容(用户报的缺陷)。 */
+    /**
+     * fork 出来的会话只带"被选中那条之前"的内容, 并直接切过去: 被分叉那条的原文回到输入区,
+     * 用户改完再发 —— 这才是从某条消息分叉的用途。
+     */
     [Fact]
-    public async Task Forked_Session_Shows_Previous_Content_After_Resume()
+    public async Task Forked_Session_ShowsContentBeforeTheMessage_AndPrefillsTheInput()
     {
         var persistence = new JsonlSessionPersistence(Path.Combine(_homeDir, "fork-sessions"));
         using var chat = await CreateChat(
             configure: (ctx, _) => ctx.Provide(ISessionPersistence.ServiceName, persistence),
             persistenceFor: _ => persistence);
 
-        Type(chat, "source message before fork");
+        Type(chat, "kept message");
         Press(chat, ConsoleKey.Enter);
-        await SettleAsync(chat, () => chat.TimestampCandidates().Count > 0);
-        var sourceSeq = long.Parse(chat.TimestampCandidates()[0].Value.TrimStart('#'), CultureInfo.InvariantCulture);
+        await SettleAsync(chat, () => chat.TimestampCandidates(chat.InputPane).Count > 0);
+        Type(chat, "message to repost");
+        Press(chat, ConsoleKey.Enter);
+        await SettleAsync(chat, () => chat.TimestampCandidates(chat.InputPane).Count > 1);
+        // 候选按时间倒序(最新在前): 最后发的那条是首项, 不是末项。
+        var sourceSeq = long.Parse(chat.TimestampCandidates(chat.InputPane)[0].Value.TrimStart('#'), CultureInfo.InvariantCulture);
 
         // 直接走命令分发(菜单的多参数面板需要多次 Tab/Enter, 与本用例无关)。
         chat.RunSlashCommand(chat.InputPane, $"/timestamp fork {sourceSeq}");
@@ -1152,10 +1217,13 @@ public class ChatWindowMenuTests : IDisposable
         Assert.Equal(SessionEventTypes.SessionEndSeed, forkedEvents[^1].Type);
         forkReader.Close();
 
-        chat.RunSlashCommand(chat.InputPane, $"/resume {forkId}");
-        await SettleAsync(chat, () => WideFrame(chat).Contains("resumed:", StringComparison.Ordinal));
-
-        Assert.Contains("source message before fork", WideFrame(chat), StringComparison.Ordinal);
+        // 已经切到新会话: 转录里只有那条消息之前的内容, 被分叉那条回到了输入区。
+        Assert.Equal(SessionId.Create(forkId!), chat.InputPane.Agent.Id);
+        var frame = WideFrame(chat);
+        Assert.Contains("kept message", frame, StringComparison.Ordinal);
+        // 转录里没有它, 只有输入区那一行还带着: 出现两次就说明消息仍留在转录里。
+        Assert.True(frame.Split("message to repost").Length - 1 == 1, $"input=[{chat.InputPane.Input}]`n{frame}");
+        Assert.Equal("message to repost", chat.InputPane.Input);
 
         // 打开(resume)不许往 fork 里补合成事件: 种子的部分不参与中断收尾。
         var resumedReader = persistence.Open(SessionId.Create(forkId!), SessionAccess.Read);
@@ -1215,7 +1283,7 @@ public class ChatWindowMenuTests : IDisposable
         if (index < 0)
             return null;
         var rest = frame[(index + marker.Length)..];
-        var end = rest.IndexOfAny([' ', '\n', '\r', '|', '(', ')', '[']);
+        var end = rest.IndexOfAny([' ', ',', '\n', '\r', '|', '(', ')', '[']);
         return end < 0 ? rest : rest[..end];
     }
 
@@ -1223,48 +1291,40 @@ public class ChatWindowMenuTests : IDisposable
     [Fact]
     public async Task TimestampCandidates_IncludeIdeHistory_OnlyWhenTimelineEnabled()
     {
-        using (var chat = await CreateChat(configure: (ctx, _) =>
-            ctx.Provide(IIdeHistoryService.ServiceName, new StubIdeHistoryService(timelineEnabled: false))))
+        var workspace = Path.Combine(_homeDir, "ide-workspace");
+        Directory.CreateDirectory(Path.Combine(workspace, ".vscode"));
+        var target = Path.Combine(workspace, "app.cs");
+        var history = Path.Combine(_homeDir, ".config", "Code", "User", "History", "entry");
+        Directory.CreateDirectory(history);
+        File.WriteAllText(Path.Combine(history, "old.txt"), "same body");
+        File.WriteAllText(Path.Combine(history, "entries.json"), $$"""
+            { "version": 1, "resource": "{{new Uri(target).AbsoluteUri}}",
+              "entries": [{ "id": "old.txt", "timestamp": 1780000001000 }] }
+            """);
+
+        using (var chat = await CreateChat(cwd: workspace, configure: (ctx, _) => RegisterIdeHistory(ctx, timeline: false)))
         {
             Type(chat, "message for timeline");
             Press(chat, ConsoleKey.Enter);
-            await SettleAsync(chat, () => chat.TimestampCandidates().Count > 0);
-            Assert.DoesNotContain(chat.TimestampCandidates(), entry => entry.Value.StartsWith("ide|", StringComparison.Ordinal));
+            await SettleAsync(chat, () => chat.TimestampCandidates(chat.InputPane).Count > 0);
+            Assert.DoesNotContain(chat.TimestampCandidates(chat.InputPane), entry => entry.Value.StartsWith("ide-group|", StringComparison.Ordinal));
         }
 
-        using (var chat = await CreateChat(configure: (ctx, _) =>
-            ctx.Provide(IIdeHistoryService.ServiceName, new StubIdeHistoryService(timelineEnabled: true))))
+        using (var chat = await CreateChat(cwd: workspace, configure: (ctx, _) => RegisterIdeHistory(ctx, timeline: true)))
         {
             Type(chat, "message for timeline");
             Press(chat, ConsoleKey.Enter);
-            await SettleAsync(chat, () => chat.TimestampCandidates().Count > 0);
-            var ide = Assert.Single(chat.TimestampCandidates(), entry => entry.Value.StartsWith("ide|", StringComparison.Ordinal));
+            await SettleAsync(chat, () => chat.TimestampCandidates(chat.InputPane).Count > 0);
+            var ide = Assert.Single(chat.TimestampCandidates(chat.InputPane), entry => entry.Value.StartsWith("ide-group|", StringComparison.Ordinal));
             Assert.Contains("app.cs", ide.Label, StringComparison.Ordinal);
-            Assert.NotNull(ChatWindow.ParseIdeTarget(ide.Value));
         }
     }
 
-    private sealed class StubIdeHistoryService(bool timelineEnabled) : IIdeHistoryService
+    /** 真实 IDE 历史服务: VSCode 本地历史从本用例 home 下的合成 store 读出; 工作区门控需要编辑器目录服务。 */
+    private void RegisterIdeHistory(Context ctx, bool timeline)
     {
-        public bool TimelineEnabled { get; } = timelineEnabled;
-
-        public IdeWorkspaceKind WorkspaceKind(string? workspaceRoot) => IdeWorkspaceKind.VsCode;
-
-        public IReadOnlyList<IdeHistoryEntry> Query(string? workspaceRoot, long? from, long? to, string? path = null)
-            =>
-            [
-                new IdeHistoryEntry
-                {
-                    Provider = "vscode",
-                    Path = Path.Combine(workspaceRoot ?? Environment.CurrentDirectory, "app.cs"),
-                    Timestamp = 1780000001000,
-                    Kind = "User",
-                    EntryFile = "v1.txt",
-                },
-            ];
-
-        public IdeHistoryContent? Read(IdeHistoryEntry entry)
-            => new() { Bytes = "x"u8.ToArray(), Origin = "stub" };
+        _ = IdeHistoryTestContext.CreateHistoryContext(ctx);
+        _ = new IdeHistoryService(ctx, IdeHistoryRegistry.CreateDefault(_homeDir), IdeHistoryOptions.From(null) with { Timeline = timeline });
     }
 
     /** §20: 时间线里 IDE 项的值编码(`ide|<provider>|<epoch-ms>|<path>`)可无损解析回条目; 消息项(#seq)不受影响。 */
@@ -1284,6 +1344,47 @@ public class ChatWindowMenuTests : IDisposable
 
         Assert.Equal(("vscode", 1780000001000L, @"C:\proj dir\app.cs"), parsed);
         Assert.Null(ChatWindow.ParseIdeTarget("#12"));
+    }
+
+    [Fact]
+    public async Task TimestampHistoryWindow_RevertPreviewsBeforeWriting_ThenConfirmsAndBacksUp()
+    {
+        var workspace = Path.Combine(_homeDir, "history-workspace");
+        var history = Path.Combine(_homeDir, "editor-data", ".config", "Code", "User", "History", "entry");
+        Directory.CreateDirectory(Path.Combine(workspace, ".vscode"));
+        Directory.CreateDirectory(history);
+        var target = Path.Combine(workspace, "app.cs");
+        File.WriteAllText(target, "current file");
+        File.WriteAllText(Path.Combine(history, "old.txt"), "historical file");
+        var timestamp = DateTimeOffset.UtcNow.AddMinutes(1).ToUnixTimeMilliseconds();
+        File.WriteAllText(Path.Combine(history, "entries.json"), $$"""
+            { "version": 1, "resource": "{{new Uri(target).AbsoluteUri}}",
+              "entries": [{ "id": "old.txt", "timestamp": {{timestamp}} }] }
+            """);
+        using var chat = await CreateChat(cwd: workspace, configure: (ctx, _) =>
+        {
+            ctx.SetOwn("dshHomePath", _homeDir);
+            CreateHistoryContext(ctx);
+            new IdeHistoryService(ctx,
+                IdeHistoryRegistry.CreateDefault(Path.Combine(_homeDir, "editor-data"), Path.Combine(_homeDir, "no-jb")),
+                IdeHistoryOptions.From(null) with { Timeline = true });
+        });
+        Type(chat, "message before the history revision");
+        Press(chat, ConsoleKey.Enter);
+        await SettleAsync(chat, () => chat.TimestampCandidates(chat.InputPane).Any(candidate => candidate.Value.StartsWith("#", StringComparison.Ordinal)));
+        var token = Assert.Single(chat.TimestampCandidates(chat.InputPane), candidate => candidate.Value.StartsWith("ide-group|", StringComparison.Ordinal)).Value;
+
+        chat.RunSlashCommand(chat.InputPane, $"/timestamp revert {token}");
+        await SettleAsync(chat, () => WideFrame(chat).Contains("Preview only", StringComparison.Ordinal));
+        Assert.Equal("current file", File.ReadAllText(target));
+        Assert.Contains("Preview only", WideFrame(chat), StringComparison.Ordinal);
+
+        chat.RunSlashCommand(chat.InputPane, $"/timestamp revert --confirm {token}");
+        await SettleAsync(chat, () => File.ReadAllText(target) == "historical file");
+        Assert.Equal("historical file", File.ReadAllText(target));
+        var backup = Assert.Single(Directory.GetFiles(Path.Combine(_homeDir, "checkpoints", "ide-backups"), "*.original"));
+        Assert.Equal("current file", File.ReadAllText(backup));
+        Assert.Equal("message before the history revision", chat.InputPane.Input);
     }
 
     /** `/model` 候选与列表 = 声明 ∪ models.dev 目录: 目录已收录的模型没写进 settings 也要能列出/选中。 */
@@ -1324,7 +1425,8 @@ public class ChatWindowMenuTests : IDisposable
         Action<Context, CommandsService>? configure = null,
         string model = "deepseek-v4-flash",
         bool stubModelCommand = true,
-        Func<SessionId, ISessionPersistence>? persistenceFor = null)
+        Func<SessionId, ISessionPersistence>? persistenceFor = null,
+        string? cwd = null)
     {
         var ctx = new Context();
         _ = new SessionStore(ctx);
@@ -1341,7 +1443,7 @@ public class ChatWindowMenuTests : IDisposable
         configure?.Invoke(ctx, commands);
         var handle = await agents.Create(new CreateAgentOptions(
             SessionId.Create($"session-{Guid.NewGuid():N}"),
-            null,
+            cwd,
             new AgentOptions("deepseek-official", model)));
         var agent = (AgentLoopAgent)handle.Agent;
         await agent.WhenIdle();
@@ -1403,3 +1505,6 @@ public class ChatWindowMenuTests : IDisposable
 
     public void Dispose() => TempTree.Delete(_homeDir);
 }
+
+
+

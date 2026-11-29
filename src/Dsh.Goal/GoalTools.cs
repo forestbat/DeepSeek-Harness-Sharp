@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using Dsh.Runtime;
 using Dsh.Core;
 using Dsh.Llm;
+using Dsh.Agent;
 
 namespace Dsh.Goal;
 
@@ -98,7 +99,7 @@ public static class GoalTools
         var tools = ctx.Get<ToolRuntime>(ToolRuntime.ServiceName)
             ?? throw new InvalidOperationException("tool-goal requires the tools service");
         return new RegistrationBundle(
-            systemPrompt.Section(PromptSection.Literal("tool:goal", Guidance(blockedAfter))),
+            systemPrompt.Section(PromptSection.Literal("tool:goal", Guidance(blockedAfter), ToolNames: ["get_goal", "create_goal", "update_goal"])),
             tools.Register(GetGoalTool(ctx)),
             tools.Register(CreateGoalTool(ctx)),
             tools.Register(UpdateGoalTool(ctx, blockedAfter)));

@@ -5,6 +5,7 @@ using Dsh.Runtime.Events;
 using Dsh.Core;
 using Dsh.Interaction;
 using Dsh.Llm;
+using Dsh.Agent;
 
 namespace Dsh.Tests;
 
@@ -136,6 +137,32 @@ public class InteractionTests
             Assert.Equal("""{"cmd":"ls"}""", proposed.Arguments);
             Assert.True(ApprovalService.HasGrant(agent.Session, "bash"));
             Assert.False(ApprovalService.HasGrant(agent.Session, "write"));
+        }
+
+        [Fact]
+        public async Task AlwaysGrant_DoesNotCrossForkBoundary_ButSurvivesSameSessionResume()
+        {
+            using var harness = new Harness();
+            var approval = ApprovalService.Register(harness.Ctx);
+            harness.Ctx.OnWaterfall<ApprovalRequestNotification>(
+                (_, _) => ValueTask.FromResult<object?>(ApprovalOutcome.AllowedForSession),
+                new EventOptions { Global = true });
+            var agent = CreateAgent(harness);
+            Assert.Equal(ApprovalOutcome.AllowedForSession,
+                await approval.Request(new(agent, "bash", ToolCallId.Create("grant-original")), TestContext.Current.CancellationToken));
+            agent.Session.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
+            var seed = agent.Session.SnapshotEvents();
+            var forkId = SessionId.Create($"fork-{Guid.NewGuid():N}");
+            var fork = Session.Create(forkId, seed,
+                agent.Session.Header with { Id = forkId, ParentSession = agent.Id, IsSeeded = true }, seed.Count);
+            Assert.True(ApprovalService.HasGrant(agent.Session, "bash"));
+            Assert.False(ApprovalService.HasGrant(fork, "bash"));
+            var resumed = Session.FromRestore(agent.Id, seed, agent.Session.Header, agent.Session.InheritedEventCount);
+            Assert.True(ApprovalService.HasGrant(resumed, "bash"));
+            fork.Append(new TurnStartPayload(2));
+            fork.Append(new ApprovalGrantedPayload("bash"));
+            var resumedFork = Session.FromRestore(fork.Id, fork.SnapshotEvents(), fork.Header, fork.InheritedEventCount);
+            Assert.True(ApprovalService.HasGrant(resumedFork, "bash"));
         }
 
         [Fact]
@@ -338,39 +365,6 @@ public class InteractionTests
 
             Assert.Equal(["alpha"], answer.Answers[0].Selected);
             Assert.Equal([], answer.Answers[1].Selected);
-        }
-
-        [Fact]
-        public async Task BadIntent_Approve_Label_Not_An_Option_Throws()
-        {
-            using var harness = new Harness();
-            var service = UserQuestionService.Register(harness.Ctx);
-            var question = SampleQuestion with
-            {
-                Detail = "plan body",
-                Intent = new AskUserQuestionIntent(AskUserQuestionIntentKind.PlanReview, "gamma"),
-            };
-
-            var error = await Assert.ThrowsAsync<UserQuestionException>(
-                () => service.Ask(new AskUserQuestionRequest([question]), TestContext.Current.CancellationToken));
-
-            Assert.Equal(UserQuestionException.BadIntent, error.Code);
-        }
-
-        [Fact]
-        public async Task BadIntent_Without_Detail_Throws()
-        {
-            using var harness = new Harness();
-            var service = UserQuestionService.Register(harness.Ctx);
-            var question = SampleQuestion with
-            {
-                Intent = new AskUserQuestionIntent(AskUserQuestionIntentKind.PlanReview, "alpha"),
-            };
-
-            var error = await Assert.ThrowsAsync<UserQuestionException>(
-                () => service.Ask(new AskUserQuestionRequest([question]), TestContext.Current.CancellationToken));
-
-            Assert.Equal(UserQuestionException.BadIntent, error.Code);
         }
 
         [Fact]

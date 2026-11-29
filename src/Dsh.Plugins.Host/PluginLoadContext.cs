@@ -8,13 +8,26 @@ namespace Dsh.Plugins;
 public sealed class PluginLoadContext : AssemblyLoadContext
 {
     private readonly AssemblyDependencyResolver _resolver;
+    private readonly bool _mapManagedFiles;
     private SharedAssemblyPool? _pool;
     private HashSet<string> _sharedNames = new(StringComparer.OrdinalIgnoreCase);
 
     public PluginLoadContext(string pluginPath, string? name = null)
+        : this(pluginPath, name, mapManagedFiles: true) { }
+
+    internal PluginLoadContext(string pluginPath, string? name, bool mapManagedFiles)
         : base(name ?? $"dsh-plugin:{Path.GetFileNameWithoutExtension(pluginPath)}", isCollectible: true)
     {
         _resolver = new AssemblyDependencyResolver(pluginPath);
+        _mapManagedFiles = mapManagedFiles;
+    }
+
+    internal Assembly LoadManagedAssembly(string path)
+    {
+        if (_mapManagedFiles)
+            return LoadFromAssemblyPath(path);
+        using var source = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        return LoadFromStream(source);
     }
 
     /** 清单读出后调用:声明共享的依赖名进共享池解析,其余维持目录私有。 */
@@ -29,13 +42,13 @@ public sealed class PluginLoadContext : AssemblyLoadContext
         var name = assemblyName.Name;
         if (name is null)
             return null;
-        // 宿主镜像(框架与 compiled-in 模块)自带即绑定 Default:返回 null 交给默认回退。
-        if (TryHostResolve(assemblyName))
-            return null;
+        // Host contracts keep their Default identity.
+        if (ResolveHostAssembly(assemblyName) is { } host)
+            return host;
         if (_pool is not null && _sharedNames.Contains(name))
             return _pool.ResolveOrLoad(assemblyName, () => _resolver.ResolveAssemblyToPath(assemblyName));
         var path = _resolver.ResolveAssemblyToPath(assemblyName);
-        return path is null ? null : LoadFromAssemblyPath(path);
+        return path is null ? null : LoadManagedAssembly(path);
     }
 
     protected override IntPtr LoadUnmanagedDll(string unmanagedDllName)
@@ -44,15 +57,16 @@ public sealed class PluginLoadContext : AssemblyLoadContext
         return path is null ? IntPtr.Zero : LoadUnmanagedDllFromPath(path);
     }
 
-    private static bool TryHostResolve(AssemblyName assemblyName)
+    internal static Assembly? ResolveHostAssembly(AssemblyName assemblyName)
     {
         try
         {
-            return Default.LoadFromAssemblyName(assemblyName) is not null;
+            return Default.LoadFromAssemblyName(assemblyName);
         }
-        catch (Exception)
+        catch (FileNotFoundException)
         {
-            return false;
+            return null;
         }
     }
+
 }

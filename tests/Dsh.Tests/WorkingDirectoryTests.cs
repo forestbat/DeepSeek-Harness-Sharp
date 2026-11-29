@@ -6,6 +6,8 @@ using Dsh.Jobs;
 using Dsh.Llm;
 using Dsh.Runtime;
 using Dsh.Tools;
+using Dsh.Subprocess;
+using Dsh.Agent;
 
 namespace Dsh.Tests;
 
@@ -310,22 +312,10 @@ public sealed class WorkingDirectoryTests : IDisposable
         var sub = await Cd("sub");
         var after = await systemPrompt.Assemble(new AssembleContext(Agent: _agent));
 
-        Assert.Equal("", before.Contexts.Single(context => context.Name == "working-directory").Text);
-        var text = after.Contexts.Single(context => context.Name == "working-directory").Text;
+        Assert.Equal("", PromptRender.RenderContextSnapshot(before));
+        var text = PromptRender.RenderContextSnapshot(after);
         Assert.Contains(sub, text);
         Assert.Contains(_root, text);
-    }
-
-    [Fact]
-    public async Task Truncation_RestoresTheEarlierDirectory()
-    {
-        Directory.CreateDirectory(Path.Combine(_root, "sub"));
-        var before = _agent.Session.Seq;
-        await Cd("sub");
-
-        Assert.True(_agent.Session.TryTruncateTo(before));
-
-        Assert.Equal(_root, _agent.Session.WorkingDirectory);
     }
 
     [Fact]

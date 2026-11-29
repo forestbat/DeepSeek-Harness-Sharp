@@ -2,17 +2,11 @@ using Dsh.Runtime;
 using Dsh.Runtime.Events;
 using Dsh.Core;
 using Dsh.Llm;
+using Dsh.Agent;
 
 namespace Dsh.Interaction;
 
-public sealed record AskUserQuestionOption(string Label, string? Description = null);
-
-public enum AskUserQuestionIntentKind
-{
-    PlanReview
-}
-
-public sealed record AskUserQuestionIntent(AskUserQuestionIntentKind Kind, string Approve);
+public sealed record AskUserQuestionOption(string Label, string? Description = null, string? Value = null, bool Disabled = false, bool Default = false);
 
 public sealed record AskUserQuestionItem(
     string Id,
@@ -21,11 +15,15 @@ public sealed record AskUserQuestionItem(
     string? Header = null,
     IReadOnlyList<AskUserQuestionOption>? Options = null,
     bool MultiSelect = false,
-    AskUserQuestionIntent? Intent = null);
+    bool AllowCustom = true);
 
 public sealed record AskUserQuestionAnswerItem(string Id, IReadOnlyList<string> Selected, string? Custom = null);
 
-public sealed record AskUserQuestionAnswer(IReadOnlyList<AskUserQuestionAnswerItem> Answers);
+public sealed record AskUserQuestionAnswer(IReadOnlyList<AskUserQuestionAnswerItem> Answers, string Status = "answered", string? Reason = null)
+{
+    public static AskUserQuestionAnswer Dismissed => new([], "dismissed", "user_cancelled");
+    public bool IsDismissed => Status == "dismissed";
+}
 
 public sealed record AskUserQuestionRequest(IReadOnlyList<AskUserQuestionItem> Questions, IAgent? Agent = null);
 
@@ -34,7 +32,6 @@ public sealed class UserQuestionException(string message, string code, Exception
 {
     public const string AskAborted = "ASK_ABORTED";
     public const string EmptyQuestions = "EMPTY_QUESTIONS";
-    public const string BadIntent = "BAD_INTENT";
     public const string NoProvider = "NO_PROVIDER";
     public const string CallerNotLive = "CALLER_NOT_LIVE";
     public const string DelegatedCaller = "DELEGATED_CALLER";
@@ -53,17 +50,20 @@ public sealed class UserQuestionService(Context ctx) : Service(ctx, ServiceName)
         if (request.Questions.Count == 0)
             throw new UserQuestionException("ask_user_question requires at least one question", UserQuestionException.EmptyQuestions);
         ValidateAgent(request.Agent);
-        foreach (var question in request.Questions)
-            ValidateIntent(question);
         try
         {
             var carrier = request.Agent is { } agent ? DshScope.ScopeTarget(Ctx, agent.ScopeKey) : Ctx;
-            var result = await Ctx.Events.Waterfall(
-                carrier, new UserQuestionsRequestNotification(request),
+            var pending = Ctx.Events.Waterfall(
+                carrier, new UserQuestionsRequestNotification(request, signal),
                 static () => throw new UserQuestionException(
                     "no user-questions answerer accepted the request", UserQuestionException.NoProvider));
-            return result as AskUserQuestionAnswer
-                ?? throw new UserQuestionException(
+            var result = pending.IsCompletedSuccessfully || !signal.CanBeCanceled
+                ? await pending
+                : await pending.AsTask().WaitAsync(signal);
+            signal.ThrowIfCancellationRequested();
+            return result is AskUserQuestionAnswer answer
+                ? answer.IsDismissed ? AskUserQuestionAnswer.Dismissed : answer
+                : throw new UserQuestionException(
                     "no user-questions answerer accepted the request", UserQuestionException.NoProvider);
         }
         catch (Exception error) when (error is not UserQuestionException)
@@ -94,43 +94,26 @@ public sealed class UserQuestionService(Context ctx) : Service(ctx, ServiceName)
         }
     }
 
-    private static void ValidateIntent(AskUserQuestionItem question)
-    {
-        if (question.Intent is not { } intent)
-            return;
-        if (question.Options?.Any(option => option.Label == intent.Approve) != true)
-        {
-            throw new UserQuestionException(
-                $"question {question.Id} declares intent {intent.Kind} whose approve label "
-                + $"\"{intent.Approve}\" names none of its options",
-                UserQuestionException.BadIntent);
-        }
-        if (question.Detail is null)
-        {
-            throw new UserQuestionException(
-                $"question {question.Id} declares intent {intent.Kind} without the detail it reviews",
-                UserQuestionException.BadIntent);
-        }
-    }
-
     private static UserQuestionException Aborted(Exception? cause = null)
         => new("ask_user_question was aborted before the user answered", UserQuestionException.AskAborted, cause);
 }
 
 public static class UserQuestionAnswerers
 {
-    // Headless stance: each question resolves to its first option when it declares options, otherwise an empty selection.
+    // Headless answers honor enabled defaults, then choose the first enabled option when needed.
     public static IDisposable Headless(Context ctx)
     {
         var remove = ctx.OnWaterfall<UserQuestionsRequestNotification>(
             (notification, _) =>
             {
                 var request = notification.Request;
-                var answers = request.Questions
-                    .Select(question => new AskUserQuestionAnswerItem(
-                        question.Id,
-                        question.Options is { Count: > 0 } options ? [options[0].Label] : []))
-                    .ToList();
+                var answers = request.Questions.Select(question =>
+                {
+                    var state = new ChoicePromptState(ChoicePrompt.FromQuestion(question));
+                    if (!state.CanSubmit && state.FocusedIndex >= 0)
+                        state.Select(state.FocusedIndex);
+                    return state.BuildAnswer(question.Id);
+                }).ToList();
                 return ValueTask.FromResult<object?>(new AskUserQuestionAnswer(answers));
             },
             new EventOptions { Global = true });

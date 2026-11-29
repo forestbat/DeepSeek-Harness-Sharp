@@ -3,6 +3,7 @@ using Dsh.Runtime;
 using Dsh.Runtime.Events;
 using Dsh.Core;
 using Dsh.Llm;
+using Dsh.Agent;
 
 namespace Dsh.Interaction;
 
@@ -79,31 +80,47 @@ public sealed class ApprovalService : Service, IApprovalService
     public static void SetApprovalPolicy(Session session, ApprovalPolicy policy)
         => session.Append(new ApprovalPolicyPayload(policy));
 
+    /**
+     * 会话里最后一次显式设置过的策略; 只看常驻尾窗。
+     * 窗口化恢复的会话往前扫到 seq 0 等于把整份日志按页读回来(实测 26s), 而策略是会话级设置, 最近的就在尾巴上。
+     */
     public static ApprovalPolicy? OverrideOf(Session session)
+        => session.LastResidentEventWhere(sessionEvent => sessionEvent.Data is ApprovalPolicyPayload)?.Data
+            is ApprovalPolicyPayload payload
+            ? payload.Policy
+            : null;
+
+    /**
+     * 会话级授权: 只要该工具在本会话被「总是允许」过, 后续调用不再询问。
+     *
+     * 只认本会话自己的事件: fork 出来的会话带着父会话的历史, 但那是别的会话的授权, 不该跟着搬过来;
+     * 同一会话恢复时要认得自己此前的授权, 因此下界是继承条数而不是恢复点。
+     * 尾窗之外的授权查不到就再问一次, 方向是更保守而不是更松。
+     */
+    public static bool HasGrant(Session session, string toolName)
+        => session.LastOwnEventWhere(sessionEvent =>
+                sessionEvent.Data is ApprovalGrantedPayload payload
+                && string.Equals(payload.ToolName, toolName, StringComparison.Ordinal))
+            is not null;
+
+    public ApprovalPolicy EffectivePolicy(Session session) => OverrideOf(session) ?? _config.Policy;
+    public bool IsDenied(IAgent agent) => EffectivePolicy(agent.Session) == ApprovalPolicy.Never;
+
+    /**
+     * 只看事件流也能算出有效策略: 调用方(例如 host 给未加载会话出快照)手里只有事件,
+     * 为了一个策略值去 Session.FromRestore 重建整篇派生状态不值得。
+     */
+    public ApprovalPolicy EffectivePolicy(IReadOnlyList<SessionEvent> events) => OverrideOf(events) ?? _config.Policy;
+
+    public static ApprovalPolicy? OverrideOf(IReadOnlyList<SessionEvent> events)
     {
-        for (var seq = session.Seq - 1; seq >= 0; seq--)
+        for (var index = events.Count - 1; index >= 0; index--)
         {
-            if (session.EventAt(seq)?.Data is ApprovalPolicyPayload payload)
+            if (events[index].Data is ApprovalPolicyPayload payload)
                 return payload.Policy;
         }
         return null;
     }
-
-    /** 会话级授权: 只要该工具在本会话被「总是允许」过, 后续调用不再询问。 */
-    public static bool HasGrant(Session session, string toolName)
-    {
-        for (var seq = session.Seq - 1; seq >= 0; seq--)
-        {
-            if (session.EventAt(seq)?.Data is ApprovalGrantedPayload payload
-                && string.Equals(payload.ToolName, toolName, StringComparison.Ordinal))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    public ApprovalPolicy EffectivePolicy(Session session) => OverrideOf(session) ?? _config.Policy;
 
     public void SetPolicy(IAgent agent, ApprovalPolicy policy)
     {
@@ -143,7 +160,7 @@ public sealed class ApprovalService : Service, IApprovalService
             return ApprovalOutcome.Rejected;
         if (EffectivePolicy(session) == ApprovalPolicy.Auto || HasGrant(session, request.ToolName))
             return ApprovalOutcome.AllowedOnce;
-        var answer = DispatchAnswerers(request);
+        var answer = DispatchAnswerers(request, signal);
         if (!signal.CanBeCanceled)
             return await answer;
         var cancelled = new TaskCompletionSource<ApprovalOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -154,13 +171,13 @@ public sealed class ApprovalService : Service, IApprovalService
         return completed == answer ? await answer : ApprovalOutcome.Cancelled;
     }
 
-    private async Task<ApprovalOutcome> DispatchAnswerers(ApprovalRequest request)
+    private async Task<ApprovalOutcome> DispatchAnswerers(ApprovalRequest request, CancellationToken signal)
     {
         try
         {
             var carrier = DshScope.ScopeTarget(Ctx, request.Agent.ScopeKey);
             var result = await Ctx.Events.Waterfall(
-                carrier, new ApprovalRequestNotification(request),
+                carrier, new ApprovalRequestNotification(request, signal),
                 () => new ValueTask<object?>(ApprovalOutcome.Unavailable));
             return result is ApprovalOutcome outcome ? outcome : ApprovalOutcome.Unavailable;
         }

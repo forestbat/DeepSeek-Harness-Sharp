@@ -10,7 +10,7 @@
     <PropertyGroup>
         <OutputType>Exe</OutputType>
         <AssemblyName>dsharp</AssemblyName>
-        <TargetFramework>net10.0</TargetFramework>
+        <TargetFramework>net11.0</TargetFramework>
         <RootNamespace>DeepSeek_Harness_Sharp</RootNamespace>
         <ImplicitUsings>enable</ImplicitUsings>
         <Nullable>enable</Nullable>
@@ -37,23 +37,29 @@
     </ItemGroup>
 
     <!--
-      settings.yaml 模板同步钩子(与 Dsh.Plugins 生成器同源的编译期配置面):
-      - 默认 verify: 校验模板生成块与配置面一致, 不一致就失败并给出修复命令;
-      - -p:UpdateSettingsTemplate=true: 直接重写生成块(开发用, 会改工作区文件)。
-      跑的是 SDK 生成的 apphost/原生可执行文件(Windows 为 dsharp.exe, Unix 为 dsharp):
-      $(TargetPath) 是托管 dll, 直接执行会崩; 而 AOT 发布的原生可执行文件要到 Publish 阶段才产出,
-      所以 Build 与 Publish 各挂一次, 且都要求可执行文件确实存在才跑(否则该阶段本就没有可执行文件)。
+      settings.yaml 模板同步钩子:
+      - 默认 verify: 校验生成块的键/默认值是否与配置面一致（说明注释不参与比较）;
+      - -p:UpdateSettingsTemplate=true: 重写生成块（保留键上方的说明注释）。
+      跑的是 SDK 生成的 apphost（Windows 为 dsharp.exe, Unix 为 dsharp）:
+      $(TargetPath) 是托管 dll, 直接执行会崩; 所以 Build 与 Publish 各挂一次, 且要求可执行文件存在。
     -->
     <PropertyGroup>
       <SettingsTemplateFile>$(MSBuildThisFileDirectory)..\src\Dsh.Boot\Profiles\Templates\settings.yaml</SettingsTemplateFile>
       <SettingsTemplateMode Condition="'$(UpdateSettingsTemplate)' == 'true'">--write-template</SettingsTemplateMode>
       <SettingsTemplateMode Condition="'$(UpdateSettingsTemplate)' != 'true'">--verify</SettingsTemplateMode>
       <SettingsTemplateExe Condition="$([MSBuild]::IsOSPlatform('Windows'))">.exe</SettingsTemplateExe>
+      <!--
+        宿主 exe 是 apphost: 它按 DOTNET_ROOT(缺省为机器级安装)找运行时。构建用的 SDK 未必装在机器级位置,
+        直接调用会报"找不到 Microsoft.NETCore.App 11.0"(MSB3073)。把 DOTNET_ROOT 指到构建用 SDK 的目录即可。
+      -->
+      <SettingsTemplateDotnetRoot>$([System.IO.Path]::GetDirectoryName('$(DOTNET_HOST_PATH)'))</SettingsTemplateDotnetRoot>
+      <SettingsTemplateEnvironment Condition="'$(SettingsTemplateDotnetRoot)' != ''">DOTNET_ROOT=$(SettingsTemplateDotnetRoot)</SettingsTemplateEnvironment>
     </PropertyGroup>
 
     <Target Name="SettingsTemplateHookBuild" AfterTargets="Build"
             Condition="'$(DesignTimeBuild)' != 'true' and Exists('$(TargetDir)$(AssemblyName)$(SettingsTemplateExe)')">
       <Exec Command="&quot;$(TargetDir)$(AssemblyName)$(SettingsTemplateExe)&quot; config schema $(SettingsTemplateMode) --path &quot;$(SettingsTemplateFile)&quot;"
+            EnvironmentVariables="$(SettingsTemplateEnvironment)"
             WorkingDirectory="$(MSBuildThisFileDirectory).."
             ContinueOnError="false" />
     </Target>
@@ -61,11 +67,11 @@
     <Target Name="SettingsTemplateHookPublish" AfterTargets="Publish"
             Condition="'$(DesignTimeBuild)' != 'true' and '$(PublishDir)' != ''">
       <PropertyGroup>
-        <!-- $(PublishDir) 是相对路径, 且只有在目标执行时才确定: 这里归一化成绝对路径再执行。 -->
         <_SettingsTemplatePublishHost>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(PublishDir)', '$(AssemblyName)$(SettingsTemplateExe)'))</_SettingsTemplatePublishHost>
       </PropertyGroup>
       <Exec Condition="Exists('$(_SettingsTemplatePublishHost)')"
             Command="&quot;$(_SettingsTemplatePublishHost)&quot; config schema $(SettingsTemplateMode) --path &quot;$(SettingsTemplateFile)&quot;"
+            EnvironmentVariables="$(SettingsTemplateEnvironment)"
             WorkingDirectory="$(MSBuildThisFileDirectory).."
             ContinueOnError="false" />
     </Target>

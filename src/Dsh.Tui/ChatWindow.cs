@@ -3,10 +3,15 @@ using Dsh.Runtime.Events;
 using System.Globalization;
 using Dsh.Boot;
 using Dsh.Core;
+using Dsh.Ide.History;
 using Dsh.GitInspect;
 using Dsh.Interaction;
 using Dsh.Llm;
 using Dsh.Tui.Services;
+using Dsh.Checkpoints;
+using Dsh.Ide;
+using Dsh.Sdk;
+using Dsh.Agent;
 
 namespace Dsh.Tui;
 
@@ -15,7 +20,7 @@ namespace Dsh.Tui;
  * 单 pane 时绘制路径与历史行为一致 (Main + RightPanel + Input + Status)。
  * Ctrl+X 组合键走 TerminalRawMode 的进程级原始输入捕获, 不经过宿主编辑控件, 因此 Windows 上不会触发"剪切"。
  */
-public sealed class ChatWindow : IDisposable
+public sealed partial class ChatWindow : IDisposable
 {
     private const long ExitConfirmWindowMs = 2000;
 
@@ -32,6 +37,9 @@ public sealed class ChatWindow : IDisposable
     private readonly List<SubagentNode> _agentItems = [];
     private IReadOnlyList<MentionSessionInfo>? _sessionInfos;
     private IReadOnlyList<string> _skillCandidates = [];
+    private readonly Dictionary<string, IdeHistoryMoment> _ideTimelineMoments = new(StringComparer.Ordinal);
+    private (SessionId Session, string Target, IReadOnlyList<IdeRestorePreview> Previews)? _ideRestorePreview;
+    private SessionId? _ideTimelineSession;
     private IReadOnlyList<string> _providerCatalogCandidates = [];
     private ProviderCatalogSnapshot? _providerCatalog;
     /** Cancelled by Dispose: background work started by this window must not outlive it. */
@@ -63,6 +71,7 @@ public sealed class ChatWindow : IDisposable
     private readonly KeyBindingTable _keys;
     private readonly KeySequenceMatcher _keySequence;
     private readonly Func<bool> _unsubscribe;
+    private readonly Func<bool> _renumberSubscription;
     private readonly Func<bool> _approvalSubscription;
     private readonly Func<bool> _questionsSubscription;
     private readonly Func<bool> _skillChangeSubscription;
@@ -72,6 +81,7 @@ public sealed class ChatWindow : IDisposable
     public ChatWindow(Context ctx, AgentLoopAgent agent, HarnessHome home, ISessionPersistence? persistence = null, TuiSettings? settings = null)
     {
         _ctx = ctx;
+        MaintenancePresenter = ctx.Get<IContextMaintenancePresenter>(IContextMaintenancePresenter.ServiceName, false);
         _home = home;
         _persistence = persistence;
         _settings = settings;
@@ -93,36 +103,66 @@ public sealed class ChatWindow : IDisposable
         _inputPaneId = 0;
         _nextPaneId = 1;
         _paneLayout = LayoutEngine.EvaluatePanes(_paneTree, _paneArea);
+        StartActivityTicker();
 
-        _unsubscribe = ctx.On<SessionEventNotification>(notification =>
+        _unsubscribe = ctx.On<Dsh.Core.SessionEventNotification>(notification =>
         {
             var target = FindPaneBySession(notification.Session);
             if (target is null)
                 return;
             QueueSessionEvent(target, notification.Event);
         });
+        // 未落盘的事件被整体换了号(别的宿主接管了发号权): 按日志整段重画, 界面才不会拿着日志里不存在的号。
+        _renumberSubscription = ctx.On<Dsh.Core.SessionRenumberNotification>(notification =>
+        {
+            var target = FindPaneBySession(notification.Session);
+            if (target is not null)
+                QueueAction(target.RedrawFromLog);
+        });
 
-        _approvalSubscription = ctx.OnWaterfall<ApprovalRequestNotification>((notification, _) =>
+        _approvalSubscription = ctx.OnWaterfall<ApprovalRequestNotification>(async (notification, _) =>
         {
             var answer = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using var registration = notification.Signal.UnsafeRegister(
+                static state => ((TaskCompletionSource<object?>)state!).TrySetResult(ApprovalOutcome.Cancelled), answer);
             QueueAction(() =>
             {
+                if (answer.Task.IsCompleted)
+                    return;
                 var target = FindPaneByAgent(notification.Request.Agent) ?? InputPane;
                 target.ShowApprovalPrompt(notification.Request, answer);
             });
-            return new ValueTask<object?>(answer.Task);
+            try
+            {
+                return await answer.Task.ConfigureAwait(false);
+            }
+            finally
+            {
+                WakeHook?.Invoke();
+            }
         }, new EventOptions { Global = true });
 
-        _questionsSubscription = ctx.OnWaterfall<UserQuestionsRequestNotification>((notification, _) =>
+        _questionsSubscription = ctx.OnWaterfall<UserQuestionsRequestNotification>(async (notification, _) =>
         {
             var answer = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using var registration = notification.Signal.UnsafeRegister(
+                static state => ((TaskCompletionSource<object?>)state!).TrySetCanceled(), answer);
             QueueAction(() =>
             {
+                if (answer.Task.IsCompleted)
+                    return;
                 var requested = notification.Request.Agent;
                 var target = (requested is not null ? FindPaneByAgent(requested) : null) ?? InputPane;
                 target.ShowQuestionPrompt(notification.Request, answer);
             });
-            return new ValueTask<object?>(answer.Task);
+            try
+            {
+                return await answer.Task.ConfigureAwait(false);
+            }
+            finally
+            {
+                WakeHook?.Invoke();
+            }
         }, new EventOptions { Global = true });
 
         _skillChangeSubscription = ctx.On<SkillsChangedNotification>(_ =>
@@ -158,6 +198,9 @@ public sealed class ChatWindow : IDisposable
 
     internal Context Ctx => _ctx;
 
+    /** 上下文整理的中立呈现接缝; 未安装提供该能力的插件时为 null。 */
+    internal IContextMaintenancePresenter? MaintenancePresenter { get; }
+
     internal HarnessHome Home => _home;
 
     internal IReadOnlyList<string> SkillCandidates => _skillCandidates;
@@ -187,6 +230,7 @@ public sealed class ChatWindow : IDisposable
     internal ChatPane InputPane => (ChatPane)_panes[_inputPaneId];
 
     private ITuiPane FocusedPane => _panes[_focusedPaneId];
+    private ChatPane? ChoicePane => _panes.Values.OfType<ChatPane>().FirstOrDefault(pane => pane.HasChoicePrompt);
 
     public void DrainUi()
     {
@@ -199,6 +243,9 @@ public sealed class ChatWindow : IDisposable
 
         foreach (var action in actions)
             action();
+        foreach (var pane in _panes.Values.OfType<ChatPane>())
+            if (pane.SynchronizeChoicePrompt())
+                RenderVersion++;
 
         List<(ITuiPane Pane, SessionEvent Event)> sessionEvents = [];
         lock (_gate)
@@ -221,7 +268,7 @@ public sealed class ChatWindow : IDisposable
     public void HandlePaste(string text)
     {
         RenderVersion++;
-        InputPane.HandlePaste(text);
+        (ChoicePane ?? InputPane).HandlePaste(text);
     }
 
     /** 切窗格的一组动作: 提示里合写成 `方向键/O`。 */
@@ -269,6 +316,11 @@ public sealed class ChatWindow : IDisposable
         // 无键名也无字符的事件(纯修饰键按下等)不携带任何意图, 放行会误消费等待中的前缀与审批态。
         if (key.Key == ConsoleKey.NoName && key.KeyChar == '\0')
             return;
+        if (ChoicePane is { } choice)
+        {
+            choice.HandleKey(key);
+            return;
+        }
         if (_overviewActive)
         {
             HandleOverviewKey(key);
@@ -289,19 +341,12 @@ public sealed class ChatWindow : IDisposable
             return;
         }
 
-        var input = InputPane;
-        if (input.PendingApproval is not null || input.PendingQuestions is not null)
-        {
-            input.HandleKey(key);
-            return;
-        }
-
         if (TryDispatchKey(key, KeyContext.Chat))
             return;
         ClearExitConfirm();
         if (FocusedPane is SubagentPane subagent && subagent.HandleKey(key))
             return;
-        input.HandleKey(key);
+        InputPane.HandleKey(key);
     }
 
     /** 前缀等待超时则收起提示; 主循环空闲时调用(超时为 0 时什么也不做)。 */
@@ -421,6 +466,9 @@ public sealed class ChatWindow : IDisposable
             case TuiAction.PromptCommandMenu:
                 input.OpenPromptCommandMenu();
                 return;
+            case TuiAction.CopyOverlay:
+                input.CopyResultToClipboard();
+                return;
         }
     }
 
@@ -474,6 +522,11 @@ public sealed class ChatWindow : IDisposable
     public void InsertText(string text)
     {
         RenderVersion++;
+        if (ChoicePane is { } choice)
+        {
+            choice.InsertText(text);
+            return;
+        }
         // 焦点在 shell 窗格时粘贴内容直达 PTY(对齐终端行为), 不进 AI 输入行。
         if (FocusedPane is ShellPane shell)
         {
@@ -486,6 +539,11 @@ public sealed class ChatWindow : IDisposable
     public void HandleMouseWheel(float delta)
     {
         RenderVersion++;
+        if (ChoicePane is { } choice)
+        {
+            choice.HandleMouseWheel(delta);
+            return;
+        }
         FocusedPane.HandleMouseWheel(delta);
     }
 
@@ -493,6 +551,11 @@ public sealed class ChatWindow : IDisposable
     public void HandleMouseWheel(float delta, int cellX, int cellY, UiLayout layout)
     {
         RenderVersion++;
+        if (ChoicePane is { } choice)
+        {
+            choice.HandleMouseWheel(delta);
+            return;
+        }
         layout = Effective(layout);
         // pty 层视图: 整屏就是那一层, 滚轮只滚它(不命中窗格树, 也不滚侧栏/浮层)。
         if (_ptyLayer is { } layer)
@@ -506,6 +569,10 @@ public sealed class ChatWindow : IDisposable
         // 指针落在右栏上: 滚右栏内容(窄终端里才看得到下面的段落), 不再滚正文。分屏时右栏同样在正文区之外。
         if (layout.RightPanel.Contains(cellX, cellY) && InputPane.ScrollRightPanel(delta))
             return;
+        // 指针落在已展开的长折叠(工具结果/diff)上: 滚轮先滚折叠内容, 不带动整篇记录。
+        if (TryResolveTranscript(cellX, cellY, layout, out var transcriptPane, out var transcriptRect)
+            && transcriptPane.ScrollFoldAt(delta, cellY, transcriptRect))
+            return;
         var target = _panes.Count > 1 ? _paneLayout.HitTest(cellX, cellY) : null;
         if (target is { } id && _panes.TryGetValue(id, out var pane))
             pane.HandleMouseWheel(delta);
@@ -516,13 +583,16 @@ public sealed class ChatWindow : IDisposable
     public void HandleMouseClick(int cellX, int cellY, UiLayout layout)
     {
         RenderVersion++;
+        if (ChoicePane is { } choice)
+        {
+            choice.HandleChoicePointer(cellX, cellY, click: true);
+            return;
+        }
         layout = Effective(layout);
         // pty 层视图整屏就是那一层: 点击不碰窗格树/分隔线(拖拽也没有意义)。
         if (_ptyLayer is not null)
             return;
         var input = InputPane;
-        if (input.PendingApproval is not null)
-            return;
         if (input.TryBeginMentionScrollDrag(cellX, cellY))
             return;
         if (_panes.Count > 1 && FindDividerAt(cellX, cellY) is { } divider)
@@ -544,6 +614,18 @@ public sealed class ChatWindow : IDisposable
 
         if (cellY < layout.Input.Y && cellY >= layout.Input.Y - 2)
         {
+            // 双击输入区上分割线: 回到"按内容自动增高"(并清掉持久化的固定高度)。
+            var now = Environment.TickCount64;
+            if (now - _inputDividerClickAt <= DoubleClickWindowMs)
+            {
+                _inputDividerClickAt = 0;
+                _inputHeight = null;
+                _settings?.InputHeight = null;
+                _inputDrag = false;
+                RenderVersion++;
+                return;
+            }
+            _inputDividerClickAt = now;
             _inputDrag = true;
             return;
         }
@@ -584,10 +666,24 @@ public sealed class ChatWindow : IDisposable
         FocusedPane.StickToBottom = false;
     }
 
-    /** 指针拖动: 分隔线上按下则调整窗格比例, 否则扩展文本选择(阶段 3.2)。 */
+    /** Hover belongs only to the active prompt and never extends transcript selection. */
+    public void HandleMouseMove(int cellX, int cellY)
+    {
+        if (ChoicePane is not { } choice)
+            return;
+        if (choice.HandleChoicePointer(cellX, cellY, click: false))
+            RenderVersion++;
+    }
+
+    /** Drag a divider or extend transcript selection unless a prompt owns the pointer. */
     public void HandleMouseDrag(int cellX, int cellY, UiLayout layout)
     {
         RenderVersion++;
+        if (ChoicePane is { } choice)
+        {
+            choice.HandleChoicePointer(cellX, cellY, click: false);
+            return;
+        }
         layout = Effective(layout);
         if (InputPane.DragMentionScrollDrag(cellY))
             return;
@@ -614,6 +710,11 @@ public sealed class ChatWindow : IDisposable
     public string? HandleMouseRelease(int cellX, int cellY, UiLayout layout)
     {
         RenderVersion++;
+        if (ChoicePane is not null)
+        {
+            CancelPointerGestures();
+            return null;
+        }
         layout = Effective(layout);
         if (InputPane.EndMentionScrollDrag())
             return null;
@@ -642,6 +743,20 @@ public sealed class ChatWindow : IDisposable
         return text;
     }
 
+    internal void CancelPointerGestures()
+    {
+        _inputDrag = false;
+        _rightPanelDrag = false;
+        _dividerDrag = null;
+        foreach (var pane in _panes.Values)
+        {
+            if (pane is not ChatPane chat)
+                continue;
+            chat.EndMentionScrollDrag();
+            chat.ClearSelection();
+        }
+    }
+
     /** 控制台总列数: 正文宽 + 竖分割线 + 右栏宽(没有右栏就没有竖线)。 */
     private static int ConsoleWidthOf(UiLayout layout)
         => layout.Main.Width + layout.RightPanel.Width + (layout.RightPanel.Width > 0 ? 1 : 0);
@@ -652,13 +767,19 @@ public sealed class ChatWindow : IDisposable
      */
     private UiLayout Effective(UiLayout layout)
     {
-        // 没有用户覆盖值就不要重算: 直接用宿主给的布局, 免得与宿主计算出现任何偏差。
-        if (_rightPanelWidth is null && _inputHeight is null)
-            return layout;
         var width = Math.Max(layout.Main.Right, layout.RightPanel.Right);
         var height = Math.Max(layout.Status.Bottom, layout.Input.Bottom);
-        return LayoutEngine.Calculate(width, height, _rightPanelWidth, _inputHeight);
+        // 输入区按内容自动增高: 用户拖过的高度优先(固定), 没拖过就按软换行后的行数算。
+        var rows = _inputHeight ?? AutoInputRows(width) ?? LayoutEngine.InputHeight;
+        // 没有覆盖值且行数与默认一致: 直接用宿主给的布局, 免得与宿主计算出现任何偏差。
+        if (_rightPanelWidth is null && _inputHeight is null && rows == LayoutEngine.InputHeight)
+            return layout;
+        return LayoutEngine.Calculate(width, height, _rightPanelWidth, rows);
     }
+
+    /** 自动高度: 焦点窗格的输入内容按当前宽度软换行后需要多少行(含说明行)。 */
+    private int? AutoInputRows(int width)
+        => FocusedPane is ChatPane pane && width > 0 ? pane.RequiredInputRows(width) : null;
 
     /** 单窗格右栏竖分割线所在列; 没有右栏时返回 -1。 */
     private static int RightPanelDividerColumn(UiLayout layout)
@@ -669,6 +790,11 @@ public sealed class ChatWindow : IDisposable
         => _rightPanelWidth = LayoutEngine.ClampRightPanelWidth(ConsoleWidthOf(layout), ConsoleWidthOf(layout) - 1 - cellX);
 
     /** 拖动输入栏上沿: 指针行换算成输入栏高度(夹取由 LayoutEngine 统一负责)。 */
+    private const int DoubleClickWindowMs = 400;
+
+    /** 上次按下输入区上分割线的时刻: 双击回到自动高度。 */
+    private long _inputDividerClickAt;
+
     private void DragInputHeight(int cellY, UiLayout layout)
     {
         var height = Math.Max(layout.Status.Bottom, layout.Input.Bottom);
@@ -786,6 +912,7 @@ public sealed class ChatWindow : IDisposable
                 DrawOverview(grid);
             if (_agentsActive)
                 DrawAgentList(grid);
+            ChoicePane?.DrawChoicePrompt(grid, layout.Input);
             return;
         }
 
@@ -818,6 +945,25 @@ public sealed class ChatWindow : IDisposable
         if (_agentsActive)
             DrawAgentList(grid);
         DrawPaneOverlays(grid, layout);
+        ChoicePane?.DrawChoicePrompt(grid, layout.Input);
+        ReportOpenProbes();
+    }
+
+    /**
+     * 打开会话的打点: 每帧记一次节拍, 三个刻度都到齐后写一行 `tui open: …`(纯观测, 行为不变)。
+     * 只报一次, 且只在观测窗口内累计 stall —— 窗口之后用户不按键的空闲不是"卡顿"。
+     */
+    private void ReportOpenProbes()
+    {
+        foreach (var pane in _panes.Values)
+        {
+            if (pane is not ChatPane chat || chat.Probe is not { Reported: null } probe)
+                continue;
+            probe.OnFrame();
+            if (!probe.Ready)
+                continue;
+            _ctx.LoggerFor("tui").Info(probe.Describe(chat.Agent.Session));
+        }
     }
 
     /**
@@ -852,10 +998,13 @@ public sealed class ChatWindow : IDisposable
         // CI (Windows): a test deleted the home while the refresh still held models-dev.json.<guid>.tmp open.
         _lifetime.Cancel();
         _providerCatalogRefresh.GetAwaiter().GetResult();
+        _activityTicker?.Dispose();
         _paneTools?.Dispose();
+        _editorTerminalRegistration?.Dispose();
         foreach (var pane in _panes.Values)
             pane.Dispose();
         _unsubscribe.Invoke();
+        _renumberSubscription.Invoke();
         _approvalSubscription.Invoke();
         _questionsSubscription.Invoke();
         _skillChangeSubscription.Invoke();
@@ -873,6 +1022,26 @@ public sealed class ChatWindow : IDisposable
     /** 外部(如 shell 输出泵)请求重绘: 只推版本号, 真正的合并由主循环完成。 */
     internal void Invalidate()
         => RenderVersion++;
+
+    /**
+     * 有回合或上下文整理在跑时每秒重绘一次。
+     * 状态行的已用时长、忙动画都按时间变化, 没有这个节拍它们会停在第一帧上 ——
+     * 压缩跑了 12 分钟, 用户看到的却是一行不动的"正在压缩", 或者更糟: 以为早就结束了。
+     */
+    private void StartActivityTicker()
+    {
+        _activityTicker ??= new Timer(
+            _ =>
+            {
+                if (_panes.Values.Any(pane => pane is ChatPane { IsActive: true }))
+                    Invalidate();
+            },
+            null,
+            TimeSpan.FromSeconds(1),
+            TimeSpan.FromSeconds(1));
+    }
+
+    private Timer? _activityTicker;
 
     /** 窗格目录条目: pane_read/pane_list 工具的只读元数据。 */
     internal sealed record PaneCatalogEntry(
@@ -919,7 +1088,10 @@ public sealed class ChatWindow : IDisposable
 
     /** 读取工具挂载: 交互形态由 TuiRunner 调用一次, 随 ChatWindow.Dispose 一并注销。 */
     internal void RegisterPaneTools()
-        => _paneTools ??= PaneReadTools.Apply(_ctx, this);
+    {
+        _paneTools ??= PaneReadTools.Apply(_ctx, this);
+        _editorTerminalRegistration ??= _ctx.Provide("editorTerminalHost", new EditorTerminalHost(this));
+    }
 
     private IDisposable? _paneTools;
 
@@ -1001,7 +1173,7 @@ public sealed class ChatWindow : IDisposable
         var session = _subagents.FindSession(id);
         if (session is null)
             return null;
-        var renderer = new TranscriptRenderer();
+        var renderer = new TranscriptRenderer(MaintenancePresenter);
         foreach (var sessionEvent in session.SnapshotEvents())
             renderer.AppendSessionEvent(sessionEvent, replay: true);
         return renderer.SnapshotLines();
@@ -1020,8 +1192,8 @@ public sealed class ChatWindow : IDisposable
             {
                 foreach (var snapshot in _persistence.List())
                 {
-                    // 子代理会话不出现在会话选择浮层里(与 GUI 侧栏一致)。
-                    if (snapshot.Header.IsSubagent)
+                    // 子代理会话不出现在会话选择浮层里(与 GUI 侧栏一致); 没写过任何事件的空会话同样不算历史。
+                    if (snapshot.Header.IsSubagent || snapshot.EventCount == 0)
                         continue;
                     var info = MentionSessionInfo.FromSnapshot(snapshot);
                     if (seen.Add(info.Id))
@@ -1203,16 +1375,28 @@ public sealed class ChatWindow : IDisposable
                 return;
             }
 
-            string? resultText = execution.Result switch
+            // 命令结果按展示意图落地: Info 进结果浮层(单行进状态行), Silent 最多在状态行留一句。
+            // 绝不写转录 —— 命令输出与对话消息混在一起, 用户分不清哪句是自己说过的。
+            if (execution.Result is { } performed)
             {
-                CommandResult.Success { Text: { } successText } when successText.Length > 0 => $"  {successText}\n",
-                CommandResult.Error error => $"  {error.Text}\n",
-                _ => null,
-            };
-            if (resultText is not null)
-            {
-                var captured = resultText;
-                QueueAction(() => pane.AppendRaw(captured));
+                var resultBody = performed switch
+                {
+                    CommandResult.Success { Text: { Length: > 0 } success } => success,
+                    CommandResult.Error error => error.Text,
+                    _ => "",
+                };
+                if (resultBody.Length > 0)
+                {
+                    var silent = performed.Presentation == CommandPresentation.Silent;
+                    var commandName = text.Split(' ', 2)[0].TrimStart('/');
+                    QueueAction(() =>
+                    {
+                        if (silent)
+                            pane.StatusText = resultBody;
+                        else
+                            pane.ShowResult($"/{commandName} 结果", resultBody, performed is CommandResult.Error);
+                    });
+                }
             }
 
             // 命令 + 提示词: 提示词由命令决定(成功或失败都可能带), 作为下一步用户消息发出。
@@ -1238,7 +1422,7 @@ public sealed class ChatWindow : IDisposable
     private IReadOnlyList<LocalCommand> LocalCommands => _localCommands ??=
     [
         new("new", "开始新会话(可带目录)", NewSession),
-        new("resume", "恢复历史会话", ResumeSession),
+        new("resume", "恢复历史会话", (pane, text) => ResumeSession(pane, text)),
         new("session", "列出/恢复/删除会话", ListSessions),
         new("detach", "脱离会话交给 daemon", DetachSession),
         new("gpu", "选择 GPU / 渲染后端", (pane, text) => { SelectGpu(pane, text); return Task.CompletedTask; },
@@ -1288,31 +1472,40 @@ public sealed class ChatWindow : IDisposable
             : null;
 
     /**
-     * `/timestamp seq` 的候选: 本会话用户消息 + 工作区命中的 IDE 历史(§6 统一时间线)。
+     * `/timestamp seq` 的候选: 本会话用户消息(轻量索引) + 工作区命中的 IDE 历史(§6 统一时间线)。
      * 消息项写入 `#<seq>`; IDE 项写入 `ide|<provider>|<epoch-ms>|<path>`(路径放最后, 自身可含空格)。
      */
-    internal IReadOnlyList<CommandCandidate> TimestampCandidates()
+    internal IReadOnlyList<CommandCandidate> TimestampCandidates(ChatPane pane)
     {
-        var candidates = new List<CommandCandidate>();
-        foreach (var (seq, time, text) in UserMessages(InputPane.Agent.Session))
+        var candidates = new List<(long Timestamp, long? MessageSequence, CommandCandidate Candidate)>();
+        _ideTimelineMoments.Clear();
+        _ideTimelineSession = null;
+        foreach (var (seq, time, text) in pane.TimelineEntries)
         {
             var token = $"#{seq.ToString(CultureInfo.InvariantCulture)}";
-            candidates.Add(new CommandCandidate(token, $"{token} {Preview(text)}", SessionTimestamp(time)));
+            candidates.Add((time, seq, new CommandCandidate(token, $"{token} {Preview(text)}", SessionTimestamp(time))));
         }
 
-        var service = _ctx.Get<IIdeHistoryService>(IIdeHistoryService.ServiceName, false);
+        var service = _ctx.Get<IdeHistoryService>(IdeHistoryService.ServiceName, false);
         // 默认不并进时间线(插件参数 timeline=false): IDE 自动保存很密, 会淹掉用户消息。
-        if (service is null || !service.TimelineEnabled)
-            return candidates;
-        var workspace = InputPane.CurrentCwd();
-        foreach (var entry in service.Query(workspace, from: null, to: null))
+        if (service is not null && service.TimelineEnabled)
         {
-            candidates.Add(new CommandCandidate(
-                IdeTargetValue(entry),
-                IdeEntryLabel(workspace, entry),
-                entry.Kind));
+            var workspace = pane.CurrentCwd();
+            _ideTimelineSession = pane.Agent.Session.Id;
+            foreach (var moment in service.QueryTimeline(workspace))
+            {
+                var token = $"ide-group|{moment.Timestamp.ToString(CultureInfo.InvariantCulture)}";
+                _ideTimelineMoments[token] = moment;
+                var first = moment.Entries[0];
+                candidates.Add((moment.Timestamp, null, new CommandCandidate(token,
+                    $"{IdeEntryLabel(workspace, first)}{(moment.Entries.Count > 1 ? $" +{moment.Entries.Count - 1} revisions" : "")}",
+                    $"history window; {moment.Entries.Count(entry => entry.MatchesGitHead is true)} match git HEAD")));
+            }
         }
-        return candidates;
+
+        // Use the event sequence to show the latest message first when timestamps share a millisecond.
+        return [.. candidates.OrderByDescending(item => item.Timestamp)
+            .ThenByDescending(item => item.MessageSequence).Select(item => item.Candidate)];
     }
 
     /** IDE 历史项在选单里的值编码(可被 `/timestamp` 解析回条目)。 */
@@ -1338,37 +1531,107 @@ public sealed class ChatWindow : IDisposable
             if (!relative.StartsWith("..", StringComparison.Ordinal) && !Path.IsPathRooted(relative))
                 path = relative;
         }
-        return $"{path} @ {entry.Time.ToLocalTime():HH:mm:ss} ({entry.Provider})";
+        return $"{path} @ {entry.Time.ToLocalTime():HH:mm:ss} ({entry.Provider}){(entry.MatchesGitHead is true ? " [git HEAD]" : "")}";
     }
 
+    /** 时间线浮层选中的动作: 复用同一个命令入口; revert 带上 --confirm(浮层里已经确认过)。 */
+    private Task RunTimestampActionAsync(ChatPane pane, string action, string value)
+        => TimestampCommand(pane, action == "revert"
+            ? $"timestamp revert --confirm {value}"
+            : $"timestamp {action} {value}");
+
     /** `/timestamp [jump|revert|fork] <#seq|ide|...>`: 无参数列出时间线; revert 回退文件+会话, fork 派生新会话。 */
-    private async Task TimestampCommand(ChatPane pane, string text)
+    private Task TimestampCommand(ChatPane pane, string text)
     {
-        var messages = UserMessages(pane.Agent.Session);
+        // 先把已经到达的事件回放掉: 命令读的是"界面已经看见的历史", 索引才不会比日志慢半拍。
+        DrainUi();
         var space = text.IndexOf(' ');
         var arguments = space < 0 ? "" : text[(space + 1)..].Trim();
         var parts = arguments.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         if (parts.Length == 0)
         {
-            if (messages.Count == 0)
-                pane.AppendRaw("  (没有用户消息)\n");
-            else
-                foreach (var (messageSeq, _, messageText) in messages)
-                    pane.AppendRaw($"  #{messageSeq} {Preview(messageText)}\n");
-            return;
+            // 裸执行打开时间线浮层(先选消息, 再选动作), 不再把列表打印进转录。
+            WhenHistoryIndexed(pane, "正在读取时间线…",
+                () => pane.OpenTimeline(TimestampCandidates(pane), (action, value) => _ = RunTimestampActionAsync(pane, action, value)));
+            return Task.CompletedTask;
         }
 
-        var action = parts[0].ToLowerInvariant();
         if (parts.Length < 2)
         {
             pane.AppendRaw("  usage: /timestamp <jump|revert|fork> <#seq|ide 项>\n");
-            return;
+            return Task.CompletedTask;
         }
 
-        var target = parts[1];
+        // 显式目标也要同一份索引: 候选、回退边界与 jump 的定位都从它取, 两条路径才不会各算一套。
+        WhenHistoryIndexed(pane, "正在定位时间戳目标…", () => RunTimestampTarget(pane, parts[0].ToLowerInvariant(), parts[1]));
+        return Task.CompletedTask;
+    }
+
+    /**
+     * 索引还没铺满整段时先后台按页补齐(与滚轮补页同一个入口), 补完再执行 action ——
+     * 百万条会话不该在 UI 线程上把整份日志读一遍, 也不该让用户对着不动的界面猜。
+     */
+    private void WhenHistoryIndexed(ChatPane pane, string busyStatus, Action action)
+    {
+        if (pane.HistoryIndexComplete)
+        {
+            action();
+            return;
+        }
+        var session = pane.Agent.Session;
+        var covered = pane.HistoryCoveredFrom;
+        var known = pane.KnownRevertedRanges;
+        pane.StatusText = busyStatus;
+        _ = Task.Run(() => TranscriptHistoryIndex.Scan(session, 0, covered, known)).ContinueWith(task =>
+        {
+            if (task.IsFaulted)
+            {
+                var reason = task.Exception?.GetBaseException().Message ?? "unknown";
+                QueueAction(() =>
+                {
+                    pane.SetStatusReady();
+                    pane.AppendRaw($"  时间线读取失败: {reason}\n");
+                });
+                return;
+            }
+
+            var (messages, turnStarts, reverted, coveredFrom) = task.Result;
+            QueueAction(() =>
+            {
+                if (!IsPaneAlive(pane))
+                    return;
+                pane.MergeEarlierHistory(messages, turnStarts, reverted, coveredFrom);
+                pane.SetStatusReady();
+                action();
+            });
+        }, TaskScheduler.Default);
+    }
+
+    /** 执行 `/timestamp <action> <target>`; 目标解析失败时只打印用法, 不动会话。 */
+    private void RunTimestampTarget(ChatPane pane, string action, string rawTarget)
+    {
+        var messages = pane.TimelineEntries;
+        var target = rawTarget;
+        var confirm = target.StartsWith("--confirm ", StringComparison.Ordinal);
+        if (confirm)
+            target = target["--confirm ".Length..];
+        if (target.StartsWith("ide-group|", StringComparison.Ordinal))
+        {
+            if (_ideTimelineSession == pane.Agent.Session.Id && _ideTimelineMoments.TryGetValue(target, out var moment))
+                _ = IdeTimestampMomentActionAsync(pane, action, target, moment, messages, confirm);
+            else
+                pane.AppendRaw("  History window expired; open /timestamp again.\n");
+            return;
+        }
         if (ParseIdeTarget(target) is { } ide)
         {
-            await IdeTimestampActionAsync(pane, action, ide, messages);
+            var service = _ctx.Get<IdeHistoryService>(IdeHistoryService.ServiceName, false);
+            var entry = service?.Query(pane.CurrentCwd(), ide.Timestamp, ide.Timestamp, ide.Path)
+                .FirstOrDefault(candidate => candidate.Provider == ide.Provider && candidate.Timestamp == ide.Timestamp);
+            if (entry is null)
+                pane.AppendRaw("  History revision is unavailable.\n");
+            else
+                _ = IdeTimestampMomentActionAsync(pane, action, target, new IdeHistoryMoment(ide.Timestamp, [entry]), messages, confirm);
             return;
         }
 
@@ -1380,16 +1643,17 @@ public sealed class ChatWindow : IDisposable
         }
 
         var message = messages.FirstOrDefault(entry => entry.Seq == targetSeq);
+        var targetText = TargetTextOf(pane, targetSeq, message);
         switch (action)
         {
             case "jump":
-                await JumpToMessage(pane, message, targetSeq);
+                JumpToMessage(pane, targetSeq, messages);
                 return;
             case "revert":
-                await RevertToAsync(pane, targetSeq, message.Text);
+                _ = RevertToAsync(pane, targetSeq, targetText);
                 return;
             case "fork":
-                await ForkAtAsync(pane, targetSeq);
+                _ = ForkAtAsync(pane, targetSeq, targetText);
                 return;
             default:
                 pane.AppendRaw("  usage: /timestamp <jump|revert|fork> <#seq|ide 项>\n");
@@ -1397,62 +1661,101 @@ public sealed class ChatWindow : IDisposable
         }
     }
 
-    /** IDE 时间点的三种动作: jump 只报位置; revert 写回该版本再按时间截断会话; fork 映射到该时间之前的最近消息。 */
-    private async Task IdeTimestampActionAsync(
+    /**
+     * 目标消息的原文: 优先用时间线索引(与浮层同一口径), 索引还没收录时直接问会话日志 ——
+     * 回退/分叉要把这条消息回填输入区, 拿不到文本会把用户的草稿清成空。
+     */
+    private static string TargetTextOf(ChatPane pane, long seq, SessionTimeline.Entry message)
+    {
+        if (message.Text is { Length: > 0 } text)
+            return text;
+        return pane.Agent.Session.EventAt(seq) is { } sessionEvent ? SessionTimeline.UserText(sessionEvent) : "";
+    }
+
+    /** A grouped revision previews every affected file and keeps the selected IDE content authoritative over checkpoints. */
+    private async Task IdeTimestampMomentActionAsync(
         ChatPane pane,
         string action,
-        (string Provider, long Timestamp, string Path) ide,
-        IReadOnlyList<(long Seq, long Time, string Text)> messages)
+        string target,
+        IdeHistoryMoment moment,
+        IReadOnlyList<SessionTimeline.Entry> messages,
+        bool confirm)
     {
-        switch (action)
+        if (action == "jump")
         {
-            case "jump":
-                pane.AppendRaw($"  定位: {ide.Path} @ {TimeOf(ide.Timestamp)} ({ide.Provider})\n");
-                return;
-            case "revert":
-                var service = _ctx.Get<IIdeHistoryService>(IIdeHistoryService.ServiceName, false);
-                var entry = service?.Query(pane.CurrentCwd(), from: null, to: null, path: ide.Path)
-                    .FirstOrDefault(candidate => candidate.Timestamp == ide.Timestamp);
-                var content = entry is null ? null : service!.Read(entry);
-                if (content is null)
-                {
-                    pane.AppendRaw($"  revert 失败: 读不到 {ide.Path} @ {TimeOf(ide.Timestamp)} 的 IDE 历史内容\n");
-                    return;
-                }
-
-                if (WriteBackIdeRevision(ide.Path, content) is { } failure)
-                {
-                    pane.AppendRaw($"  文件写回被拒绝({failure}); 会话未截断\n");
-                    return;
-                }
-
-                pane.AppendRaw($"  文件已回退到 {ide.Path} @ {TimeOf(ide.Timestamp)} ({ide.Provider})\n");
-                var nearest = NearestMessageSeq(messages, ide.Timestamp);
-                if (nearest is not { } seq)
-                {
-                    pane.AppendRaw("  会话未截断: 该时间点之前没有用户消息\n");
-                    return;
-                }
-
-                await RevertToAsync(pane, seq, messages.First(entry => entry.Seq == seq).Text);
-                return;
-            case "fork":
-                if (NearestMessageSeq(messages, ide.Timestamp) is not { } forkFrom)
-                {
-                    pane.AppendRaw("  fork 失败: 该时间点之前没有用户消息(无从映射会话前缀)\n");
-                    return;
-                }
-
-                await ForkAtAsync(pane, forkFrom);
-                return;
-            default:
-                pane.AppendRaw("  usage: /timestamp <jump|revert|fork> <#seq|ide 项>\n");
-                return;
+            foreach (var entry in moment.Entries)
+                pane.AppendRaw($"  {IdeEntryLabel(pane.CurrentCwd(), entry)}\n");
+            return;
         }
+        var nearest = NearestMessageSeq(messages, moment.Timestamp);
+        if (action == "fork")
+        {
+            if (nearest is { } seq)
+                await ForkAtAsync(pane, seq, messages.First(entry => entry.Seq == seq).Text);
+            else
+                pane.AppendRaw("  No user message exists before this history window.\n");
+            return;
+        }
+        if (action != "revert")
+        {
+            pane.AppendRaw("  usage: /timestamp <jump|revert|fork> <#seq|ide revision>\n");
+            return;
+        }
+        if (_ctx.Get<IdeHistoryService>(IdeHistoryService.ServiceName, false) is not { } restore
+            || pane.CurrentCwd() is not { } workspace)
+        {
+            pane.AppendRaw("  Safe history restore is unavailable.\n");
+            return;
+        }
+        var session = pane.Agent.Session.Id;
+        if (!confirm)
+        {
+            try
+            {
+                var previews = moment.Entries
+                    .GroupBy(entry => entry.Path, OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
+                    .Select(group => restore.PreviewRestore(workspace, group.OrderByDescending(entry => entry.Timestamp).First()))
+                    .ToArray();
+                _ideRestorePreview = (session, target, previews);
+                foreach (var preview in previews)
+                {
+                    pane.AppendRaw($"  {IdeEntryLabel(workspace, preview.Entry)}\n{preview.Diff}\n");
+                    if (preview.ModifiedSinceEntry)
+                        pane.AppendRaw("  This file changed after the revision; confirmation will overwrite those changes.\n");
+                }
+                pane.AppendRaw($"  Preview only; no files changed. Confirm: /timestamp revert --confirm {target}\n");
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                _ideRestorePreview = null;
+                pane.AppendRaw("  History preview failed; no files changed.\n");
+            }
+            return;
+        }
+        if (_ideRestorePreview is not { } pending || pending.Session != session || pending.Target != target)
+        {
+            pane.AppendRaw("  Request a preview for this history revision before confirming.\n");
+            return;
+        }
+        _ideRestorePreview = null;
+        foreach (var preview in pending.Previews)
+        {
+            var result = restore.Restore(preview, confirmModified: true);
+            if (!result.Restored)
+            {
+                pane.AppendRaw($"  Restore stopped: {result.Failure}; session unchanged. Backups for completed files remain in DSH storage.\n");
+                return;
+            }
+            pane.AppendRaw($"  Restored {IdeEntryLabel(workspace, preview.Entry)}; backup: {result.BackupPath}\n");
+        }
+        if (nearest is { } messageSeq)
+            await RevertToAsync(pane, messageSeq, messages.First(entry => entry.Seq == messageSeq).Text, restoreFiles: false);
+        else
+            pane.AppendRaw("  Files restored; no earlier user message exists to truncate.\n");
     }
 
     /** 时间 ≤ 目标时刻的最近一条用户消息(消息按时间递增, 取最后一个满足的就是它)。 */
-    private static long? NearestMessageSeq(IReadOnlyList<(long Seq, long Time, string Text)> messages, long timestamp)
+    private static long? NearestMessageSeq(IReadOnlyList<SessionTimeline.Entry> messages, long timestamp)
     {
         long? nearest = null;
         foreach (var message in messages)
@@ -1463,71 +1766,46 @@ public sealed class ChatWindow : IDisposable
         return nearest;
     }
 
+
+
     /**
-     * §6.5: revert 的 IDE 分支 = 把该 revision 的整份内容写回工作区(复刻 IDE 还原语义, 不做 diff/文档级操作)。
-     * 写前用独占打开探一次: 编辑器正持有该文件时拒绝覆盖(IDE 的 restore 会丢未保存改动, 我们不擅自动手)。
+     * jump: 只滚到该消息(不改会话/文件); 目标消息必须落在视口最上方 —— 这是 jump 的全部意义。
+     *
+     * 目标比当前转录更早时先把更早的历史按页接上(用户当然会跳到很早以前的消息), 一页一页往前直到
+     * 它被渲染出来; 真的接不上时才明说为什么 —— "已不在会话日志里"与"那一页读不出来"是两种原因,
+     * 混成一句话会让人以为消息真的没了(见 ChatPane.OlderHistoryStatusText)。
      */
-    private static string? WriteBackIdeRevision(string path, IdeHistoryContent content)
+    private static void JumpToMessage(ChatPane pane, long seq, IReadOnlyList<SessionTimeline.Entry> messages)
     {
-        try
+        var index = -1;
+        for (var position = 0; position < messages.Count; position += 1)
         {
-            if (Path.GetDirectoryName(path) is { Length: > 0 } directory)
-                Directory.CreateDirectory(directory);
-            using (new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+            if (messages[position].Seq == seq)
             {
+                index = position;
+                break;
             }
-            File.WriteAllBytes(path, content.Bytes);
-            return null;
         }
-        catch (IOException error)
+        if (index < 0)
         {
-            return error.Message;
+            pane.AppendRaw($"  jump 失败: 消息 #{seq} 不在时间线里(可能已被回退)\n");
+            return;
         }
-        catch (UnauthorizedAccessException error)
-        {
-            return error.Message;
-        }
-    }
-
-    private static string TimeOf(long timestamp)
-        => DateTimeOffset.FromUnixTimeMilliseconds(timestamp).ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
-
-    /** 本会话里用户自己发的消息(seq / 事件时间 / 文本), 供时间线与"IDE 时间点 → 最近消息"映射。 */
-    private static List<(long Seq, long Time, string Text)> UserMessages(Session session)
-    {
-        var messages = new List<(long Seq, long Time, string Text)>();
-        foreach (var sessionEvent in session.SnapshotEvents())
-        {
-            if (sessionEvent.Data is not UserMessagePayload user || user.Message.Source is not UserMessageSource)
-                continue;
-            var text = string.Concat(user.Message.Content.OfType<TextBlock>().Select(block => block.Text)).Trim();
-            if (text.Length > 0)
-                messages.Add((sessionEvent.Seq, sessionEvent.Time, text));
-        }
-        return messages;
-    }
-
-    /** jump: 只滚到该消息(不改会话/文件); 用消息首行文本在视口缓存里定位。 */
-    private static Task JumpToMessage(ChatPane pane, (long Seq, long Time, string Text) target, long seq)
-    {
-        var firstLine = FirstLine(target.Text);
-        if (firstLine.Length == 0)
-        {
-            pane.AppendRaw($"  jump: 消息 #{seq} 无文本\n");
-            return Task.CompletedTask;
-        }
-
-        // 只定位: 目标消息滚到顶上; 不打印 "jumped to"(那会把视图重新贴回底部, 跳转看不到效果)。
-        if (!pane.TryScrollToMessage(firstLine))
-            pane.AppendRaw($"  jump: 未在视口缓存中找到 #{seq}(先让它渲染一次再试)\n");
-        return Task.CompletedTask;
+        // 目标比当前转录更早时先把更早的历史接上。一次补到目标所在页, 不逐页爬:
+        // 每次补页都要重放 [_replayFrom, ResidentFrom) 整段, 逐页补是 O(页数²)(百万条会话要几分钟),
+        // 一次到位只付一次整段重放; 起点取 min(下一页, 目标), 所以目标必定落在重放区间里。
+        if (pane.TryScrollToUserMessage(index, messages.Count)
+            || (pane.LoadOlderHistoryTo(seq) && pane.TryScrollToUserMessage(index, messages.Count)))
+            return;
+        var reason = pane.OlderHistoryStatusText ?? $"消息 #{seq} 已不在会话日志里";
+        pane.AppendRaw($"  jump 失败: #{seq} 跳不过去 · {reason}\n");
     }
 
     /** 会话截断到该消息之前并把消息回填输入区; 文件侧先按检查点恢复到 <= seq。 */
-    private async Task RevertToAsync(ChatPane pane, long seq, string targetText)
+    private async Task RevertToAsync(ChatPane pane, long seq, string targetText, bool restoreFiles = true)
     {
-        var restore = _ctx.Get<ICheckpointRestore>(ICheckpointRestore.ServiceName, false);
-        if (restore is not null && pane.CurrentCwd() is { Length: > 0 } cwd)
+        var restore = _ctx.Get<CheckpointService>(CheckpointService.ServiceName, false);
+        if (restoreFiles && restore is not null && pane.CurrentCwd() is { Length: > 0 } cwd)
         {
             try
             {
@@ -1541,63 +1819,56 @@ public sealed class ChatWindow : IDisposable
             }
         }
 
-        if (!pane.Agent.Session.TryTruncateTo(seq))
+        // 停在"这条消息所属回合之前": 消息前面紧挨着 TurnStart, 截在消息处会留下没有 TurnEnd 的回合。
+        var boundary = pane.TurnStartOf(seq);
+        // 回退是**只追加**的事件(阶段 4a): 日志不变短, 正在读旧区间的其他读者因此拿到一致的视图。
+        if (pane.Agent.Session.Revert(boundary, $"revert to #{seq}") is null)
         {
-            pane.AppendRaw($"  revert 失败: seq {seq} 超出可截断范围\n");
+            pane.AppendRaw($"  revert 失败: #{seq} 超出可回退范围\n");
             return;
         }
 
         pane.Input = targetText;
         pane.Cursor = pane.Input.Length;
         pane.StickToBottom = true;
-        pane.AppendRaw($"  reverted: 会话已截断到 #{seq} 之前, 消息已回填输入区\n");
-    }
-
-    private static string FirstLine(string text)
-    {
-        foreach (var line in text.Split('\n'))
-        {
-            var trimmed = line.Trim();
-            if (trimmed.Length > 0)
-                return trimmed.Length <= 16 ? trimmed : trimmed[..16];
-        }
-        return "";
+        pane.AppendRaw($"  reverted: 会话已回退到 #{boundary} 之前, 消息已回填输入区\n");
     }
 
     /**
      * 派生新会话(不动当前会话), 带上 [0, seq] —— **含被选中的那条消息**。
      * 不带它的话"从第一条用户消息 fork"会得到一个只有握手的空会话(用户看到的就是空转录)。
      */
-    private Task ForkAtAsync(ChatPane pane, long seq)
+    /**
+     * 派生新会话, 带上"这条消息所属回合之前"的前缀 —— 被选中那条**不进**新会话:
+     * 它的原文回填到新会话的输入区, 用户改完再发, 才是分叉这个动作的用途。
+     */
+    private async Task ForkAtAsync(ChatPane pane, long seq, string targetText)
     {
         var session = pane.Agent.Session;
         var persistence = _ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false);
         if (persistence is null)
         {
             pane.AppendRaw("  fork 不可用: 会话持久化未启用\n");
-            return Task.CompletedTask;
+            return;
         }
 
         SessionId forked;
         try
         {
-            forked = SessionFork.Fork(persistence, session, seq + 1, $"fork of {session.Id} @{seq}", pane.CurrentCwd());
+            var boundary = pane.TurnStartOf(seq);
+            forked = SessionFork.Fork(persistence, session, boundary, SessionFork.ForkTitle(session, seq), pane.CurrentCwd());
         }
         catch (InvalidOperationException error)
         {
             pane.AppendRaw($"  {error.Message}\n");
-            return Task.CompletedTask;
+            return;
         }
 
-        pane.AppendRaw($"  forked -> {forked} (用 /resume {forked} 打开)\n");
-        return Task.CompletedTask;
+        await ResumeSession(pane, $"/resume {forked}", targetText,
+            notice: $"  forked -> {forked}, 消息已回填输入区\n");
     }
 
-    private static string Preview(string text)
-    {
-        var single = text.Replace('\n', ' ');
-        return single.Length <= 60 ? single : $"{single[..60]}~";
-    }
+    private static string Preview(string text) => SessionTimeline.Preview(text);
 
     private async Task NewSession(ChatPane pane, string text)
     {
@@ -1621,7 +1892,11 @@ public sealed class ChatWindow : IDisposable
         });
     }
 
-    private async Task ResumeSession(ChatPane pane, string text)
+    /**
+     * prefill 是切过去之后要回填到输入区的文本(分叉时带回被选中那条消息);
+     * notice 是切换之后才打印的提示 —— 切换会清空旧转录, 提前打印就看不见了。
+     */
+    private async Task ResumeSession(ChatPane pane, string text, string? prefill = null, string? notice = null)
     {
         var agents = _ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
         var raw = text["/resume".Length..].Trim();
@@ -1668,7 +1943,12 @@ public sealed class ChatWindow : IDisposable
             if (!IsPaneAlive(pane))
                 return;
             pane.SwitchAgent(target);
-            pane.AppendRaw($"  resumed: {target.Id}\n");
+            pane.AppendRaw(notice ?? $"  resumed: {target.Id}\n");
+            if (prefill is { Length: > 0 })
+            {
+                pane.Input = prefill;
+                pane.Cursor = pane.Input.Length;
+            }
         });
     }
 
@@ -2904,4 +3184,6 @@ public sealed class ChatWindow : IDisposable
 
     private sealed record OverviewItem(string Line, OverviewTargetKind Kind, int? PaneId, string? SessionId, string? PtyId = null);
 }
+
+
 

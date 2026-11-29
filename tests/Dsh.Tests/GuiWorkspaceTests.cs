@@ -13,6 +13,7 @@ using Dsh.Llm;
 using Dsh.Notifications;
 using Dsh.Pty;
 using Dsh.RemoteHost;
+using Dsh.Agent;
 
 namespace Dsh.Tests;
 
@@ -21,7 +22,7 @@ namespace Dsh.Tests;
  * Sessions are real: terminal sessions run real shell commands, harness sessions are real agents whose events are appended without calling a model.
  */
 [Collection(GuiSerialCollection.CollectionName)]
-public sealed class GuiWorkspaceTests
+public sealed class GuiWorkspaceTests(ITestOutputHelper output)
 {
     [Fact]
     public async Task RecentCards_MixMachines_AndProjectFoldSurvivesRefresh()
@@ -57,14 +58,23 @@ public sealed class GuiWorkspaceTests
         });
     }
 
+    /** 只等界面自身反应: 一条已连上的连接上做一次往返, 5 秒足够。 */
     private static readonly TimeSpan Arrival = TimeSpan.FromSeconds(5);
+
+    /**
+     * 等一次**宿主重启后重建页面**: 停监听、释放后端、按同一个 home 重新组合、重连、再重建页面内容。
+     * 重新组合是真实宿主侧的工作(插件组合 + 首用 JIT), 与"界面多久响应"不是一回事。
+     * 取与 GuiTestEnvironment 的宿主往返同一个预算(30 秒), 并保持在 HeadlessGui 自己的 45 秒收尾预算之内 ——
+     * 内层等待不能比外层预算更长, 否则永远走不到。
+     */
+    private static readonly TimeSpan RestartArrival = TimeSpan.FromSeconds(30);
 
     /** Fast heartbeat and backoff, so a stopped host is noticed and the reconnect happens within the test. */
     private static readonly FleetOptions Options = FleetConnectionTests.TestOptions with { ClientName = "gui-workspace-test" };
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    [Fact(Timeout = 5000)]
+    [Fact(Timeout = HeadlessGui.FactTimeoutMilliseconds)]
     public async Task Dashboard_GroupsBothMachines_FiltersSearchesSorts_AndPaletteJumps()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -146,7 +156,7 @@ public sealed class GuiWorkspaceTests
         });
     }
 
-    [Fact(Timeout = 5000)]
+    [Fact(Timeout = HeadlessGui.FactTimeoutMilliseconds)]
     public async Task NotificationCenter_SyncsReadMarks_AnswersPendingOnce_AndNotifiesDesktop()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -161,10 +171,8 @@ public sealed class GuiWorkspaceTests
             var workspace = Open(alpha, beta);
             var notifications = workspace.Notifications;
             var desktop = new List<string>();
-            var toasts = new List<string>();
             notifications.IsForeground = () => false;
             notifications.DesktopNotify = (title, _) => desktop.Add(title);
-            notifications.Toast = (title, _, _) => toasts.Add(title);
             try
             {
                 await ConnectedAsync(workspace);
@@ -206,13 +214,15 @@ public sealed class GuiWorkspaceTests
                 Assert.True(await bob.RespondApprovalAsync(seen.RequestId, true, cancellationToken: ct));
                 Assert.Equal(ApprovalOutcome.AllowedOnce, await approval.WaitAsync(Arrival, ct));
                 await UntilAsync(() => notifications.Pending.Count == 1 && notifications.Pending.All(item => item.Machine == "beta"), "resolution removes the request");
+                Assert.False(pending.AllowCommand.CanExecute(null));
                 await pending.AllowCommand.ExecuteAsync(null);
-                Assert.Contains("请求已被处理", toasts);
 
-                // Opening a notification jumps to its session.
+                // Opening a harness notification routes to the main chat rather than a terminal session view.
+                (string Machine, string SessionId)? requested = null;
+                workspace.ChatRequested += (machine, id) => requested = (machine, id);
                 var waitingItem = notifications.Items.First(item => item.SessionId == waiting);
                 await notifications.OpenCommand.ExecuteAsync(waitingItem);
-                Assert.Equal(waiting, workspace.ActiveSession?.SessionId);
+                Assert.Equal(("beta", waiting), requested);
                 Assert.True(waitingItem.IsRead);
                 await Assert.Single(notifications.Pending).RejectCommand.ExecuteAsync(null);
                 Assert.Equal(ApprovalOutcome.Rejected, await betaApproval.WaitAsync(Arrival, ct));
@@ -225,8 +235,8 @@ public sealed class GuiWorkspaceTests
         });
     }
 
-    [Fact(Timeout = 5000)]
-    public async Task PendingApproval_AnsweredFromTheSessionHeader_ReachesTheHost()
+    [Fact(Timeout = HeadlessGui.FactTimeoutMilliseconds)]
+    public async Task PendingApproval_AnsweredFromNotifications_ReachesTheHost()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var alpha = await HarnessHostFixture.CreateAsync("gpa", ct);
@@ -242,14 +252,11 @@ public sealed class GuiWorkspaceTests
                 var agent = RemoteHostMultiClientTests.Agent(alpha, started.SessionId);
                 var approval = RemoteHostMultiClientTests.RaiseApprovalAsync(alpha, agent, "write");
                 await UntilAsync(() => Card(workspace, "alpha", started.SessionId) is { HasPending: true, NeedsAttention: true }, "pending count on the card");
-                workspace.OpenSession("alpha", started.SessionId);
-                var session = workspace.ActiveSession!;
-                await UntilAsync(() => session.HasPending, "pending request in the session header");
-
-                await Assert.Single(session.Pending).RejectCommand.ExecuteAsync(null);
+                await UntilAsync(() => workspace.Notifications.Pending.Any(item => item.SessionId == started.SessionId), "pending request in notifications");
+                await Assert.Single(workspace.Notifications.Pending, item => item.SessionId == started.SessionId).RejectCommand.ExecuteAsync(null);
 
                 Assert.Equal(ApprovalOutcome.Rejected, await approval.WaitAsync(Arrival, ct));
-                await UntilAsync(() => !session.HasPending && workspace.Notifications.Pending.Count == 0, "the answered request disappears");
+                await UntilAsync(() => workspace.Notifications.Pending.Count == 0, "the answered request disappears");
             }
             finally
             {
@@ -258,7 +265,151 @@ public sealed class GuiWorkspaceTests
         });
     }
 
-    [Fact(Timeout = 5000)]
+    [Theory(Timeout = 120000)]
+    [InlineData("once", ApprovalOutcome.AllowedOnce)]
+    [InlineData("session", ApprovalOutcome.AllowedForSession)]
+    [InlineData("reject", ApprovalOutcome.Rejected)]
+    [InlineData("cancel", ApprovalOutcome.Cancelled)]
+    public async Task PendingApproval_AllFourNotificationActions_ReachTheHost(string action, ApprovalOutcome expected)
+    {
+        await using var alpha = await HarnessHostFixture.CreateAsync("gca", TestContext.Current.CancellationToken);
+        await using var beta = await HarnessHostFixture.CreateAsync("gcb", Ct);
+        await HeadlessGui.RunAsync(async () =>
+        {
+            var workspace = Open(alpha, beta);
+            try
+            {
+                await ConnectedAsync(workspace);
+                var started = await workspace.Actions.StartAsync("alpha", Harness(Project(alpha, "choices"), "Approval choices"), Ct);
+                var waiting = RemoteHostMultiClientTests.RaiseApprovalAsync(alpha, RemoteHostMultiClientTests.Agent(alpha, started.SessionId), "bash");
+                await UntilAsync(() => Card(workspace, "alpha", started.SessionId) is { HasPending: true }, "pending approval card");
+                await UntilAsync(() => workspace.Notifications.Pending.Any(item => item.SessionId == started.SessionId), "approval actions in notifications");
+                var pending = Assert.Single(workspace.Notifications.Pending, item => item.SessionId == started.SessionId);
+                var command = action switch
+                {
+                    "once" => pending.AllowCommand,
+                    "session" => pending.AlwaysCommand,
+                    "reject" => pending.RejectCommand,
+                    _ => pending.CancelCommand,
+                };
+                await command.ExecuteAsync(null);
+                Assert.Equal(expected, await waiting.WaitAsync(Arrival, Ct));
+                await UntilAsync(() => workspace.Notifications.Pending.Count == 0, "authoritative approval resolution");
+                await pending.AllowCommand.ExecuteAsync(null);
+                Assert.True(pending.IsBusy);
+                Assert.Equal(expected, await waiting);
+            }
+            finally
+            {
+                await workspace.DisposeAsync();
+            }
+        });
+    }
+
+    [Theory(Timeout = 120000)]
+    [InlineData("answered")]
+    [InlineData("dismissed")]
+    [InlineData("remote")]
+    [InlineData("inline-dismissed")]
+    public async Task PendingQuestion_DialogUsesWireChoices_AndClosesOnAuthoritativeResolution(string resolution)
+    {
+        await using var alpha = await HarnessHostFixture.CreateAsync("gqa", TestContext.Current.CancellationToken);
+        await using var beta = await HarnessHostFixture.CreateAsync("gqb", Ct);
+        var observer = await alpha.ConnectAsync("question-other-client", Ct);
+        await HeadlessGui.RunAsync(async () =>
+        {
+            var workspace = Open(alpha, beta);
+            DecisionViewModel? shown = null;
+            DecisionDialog? dialog = null;
+            var closed = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            workspace.DecisionRequested += decision =>
+            {
+                shown = decision;
+                decision.Closed += value => closed.TrySetResult(value.Result);
+                dialog = new DecisionDialog(decision);
+                dialog.Show();
+                return closed.Task;
+            };
+            try
+            {
+                await ConnectedAsync(workspace);
+                var started = await workspace.Actions.StartAsync("alpha", Harness(Project(alpha, "questions"), "Question choices"), Ct);
+                var service = alpha.Environment.App.Ctx.Get<UserQuestionService>(UserQuestionService.ServiceName)!;
+                var waiting = service.Ask(new AskUserQuestionRequest(
+                [
+                    new("targets", "Select targets", Options:
+                    [
+                        new("Tests", Value: "tests", Default: true),
+                        new("Docs", Value: "docs"),
+                        new("Disabled", Value: "disabled", Disabled: true, Default: true),
+                    ], MultiSelect: true, AllowCustom: false),
+                    new("notes", "Add notes"),
+                ], RemoteHostMultiClientTests.Agent(alpha, started.SessionId)), Ct);
+                await UntilAsync(() => Card(workspace, "alpha", started.SessionId) is { HasPending: true }, "pending question card");
+                await UntilAsync(() => workspace.Notifications.Pending.Any(item => item.SessionId == started.SessionId), "question in notifications");
+                var pending = Assert.Single(workspace.Notifications.Pending, item => item.SessionId == started.SessionId);
+                if (resolution == "inline-dismissed")
+                {
+                    await pending.CancelCommand.ExecuteAsync(null);
+                    var dismissed = await waiting.WaitAsync(Arrival, Ct);
+                    Assert.True(dismissed.IsDismissed);
+                    Assert.Empty(dismissed.Answers);
+                    Assert.Equal("user_cancelled", dismissed.Reason);
+                    await UntilAsync(() => workspace.Notifications.Pending.Count == 0, "inline dismissal removes the question");
+                    Assert.Null(shown);
+                    return;
+                }
+                var answering = pending.AnswerCommand.ExecuteAsync(null);
+                await UntilAsync(() => shown is not null && dialog!.IsVisible, "actual question dialog");
+                Assert.Equal(pending.RequestId, shown!.RequestId);
+                Assert.Equal(pending.RequestId, shown.Questions[0].State.Prompt.RequestId);
+                Assert.False(shown.Questions[0].AllowCustom);
+                Assert.True(shown.Questions[0].Options[0].IsSelected);
+                Assert.False(shown.Questions[0].Options[2].IsEnabled);
+                shown.Questions[0].SelectCommand.Execute(shown.Questions[0].Options[1]);
+                shown.Questions[1].CustomText = "  Local notes  ";
+                if (resolution == "remote")
+                {
+                    Assert.True(await observer.RespondQuestionAsync(pending.RequestId,
+                        [new("targets", ["docs"], null), new("notes", [], "Remote notes")], Ct));
+                }
+                else if (resolution == "dismissed")
+                    shown.CancelCommand.Execute(null);
+                else
+                    shown.SubmitCommand.Execute(null);
+                await GuiTestEnvironment.PumpAsync(answering.WaitAsync(Arrival, Ct));
+                var result = await waiting.WaitAsync(Arrival, Ct);
+                await UntilAsync(() => !dialog!.IsVisible && workspace.Notifications.Pending.Count == 0, "closed dialog after Host resolution");
+                Assert.True(shown.IsClosed);
+                Assert.False(shown.SubmitCommand.CanExecute(null));
+                var original = shown.Result;
+                shown.SubmitCommand.Execute(null);
+                shown.Resolve(new AskUserQuestionAnswer([new("notes", [], "Late notes")]));
+                Assert.Same(original, shown.Result);
+                Assert.False(await observer.RespondQuestionAsync(pending.RequestId, [], Ct, "dismissed", "user_cancelled"));
+                if (resolution == "dismissed")
+                {
+                    Assert.True(result.IsDismissed);
+                    Assert.Empty(result.Answers);
+                    Assert.Equal("user_cancelled", result.Reason);
+                }
+                else
+                {
+                    Assert.False(result.IsDismissed);
+                    Assert.Equal(resolution == "remote" ? new[] { "docs" } : new[] { "tests", "docs" }, result.Answers[0].Selected);
+                    Assert.Equal(resolution == "remote" ? "Remote notes" : "Local notes", result.Answers[1].Custom);
+                }
+            }
+            finally
+            {
+                if (dialog?.IsVisible == true)
+                    dialog.Close();
+                await workspace.DisposeAsync();
+            }
+        });
+    }
+
+    [Fact(Timeout = HeadlessGui.FactTimeoutMilliseconds)]
     public async Task HarnessSession_OpensMainChatView_InsteadOfSessionTranscript()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -293,7 +444,7 @@ public sealed class GuiWorkspaceTests
         await using var gui = await GuiTestEnvironment.CreateAsync();
         await HeadlessGui.RunAsync(async () =>
         {
-            var fleet = new FleetWorkspace(new MachineStore(gui.App.Home), Options, () => new FleetClient([], Options));
+            var fleet = new FleetWorkspace(new FleetWorkspaceServices(new MachineStore(gui.App.Home), Options, () => new FleetClient([], Options)));
             var workspace = new WorkspaceViewModel(fleet,
         (_, _, _) => { });
             var destinations = new List<WorkspaceDestination>();
@@ -335,15 +486,14 @@ public sealed class GuiWorkspaceTests
         Assert.Throws<ArgumentException>(() => NewSessionViewModel.ParseCommand("   "));
     }
 
-    [Fact(Timeout = 5000)]
+    [Fact(Timeout = HeadlessGui.FactTimeoutMilliseconds)]
     public async Task NewSession_OpenedBeforeConnection_EnablesTheSelectedMachineWithoutReselection_AndCancelsClosedForms()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var host = await HarnessHostFixture.CreateAsync("gnc", ct);
         await HeadlessGui.RunAsync(async () =>
         {
-            var fleet = new FleetWorkspace(new MachineStore(new HarnessHome(host.Root)), Options,
-                () => new FleetClient([MachineSpec.Local(host.Root, "alpha"), MachineSpec.Local(host.Root, "beta")], Options));
+            var fleet = new FleetWorkspace(new FleetWorkspaceServices(new MachineStore(new HarnessHome(host.Root)), Options, () => new FleetClient([MachineSpec.Local(host.Root, "alpha"), MachineSpec.Local(host.Root, "beta")], Options)));
         var actions = new FleetSessionActions(fleet);
             var form = new NewSessionViewModel(fleet, actions, "alpha", host.Root);
             var window = new NewSessionWindow(form);
@@ -382,20 +532,22 @@ public sealed class GuiWorkspaceTests
      * Files, Git and machine management as workspace pages: files and Git open on the machine and project of the session in view and are rebuilt on the next link after the host restarts.
      * A Git worktree opens the new-session form there; saving a machine in machine management reconnects the workspace while the page stays in view.
      */
-    [Fact(Timeout = 5000)]
+    [Fact(Timeout = HeadlessGui.FactTimeoutMilliseconds)]
     public async Task ContributedPages_FollowTheSessionAndTheConnection()
     {
+        output.WriteLine("Contributed pages: preparing isolated hosts.");
         var ct = TestContext.Current.CancellationToken;
         SkipOnWindows();
         using var repo = new GitTestRepository();
         repo.Commit(("readme.md", "hello\n"));
         await using var alpha = await HarnessHostFixture.CreateAsync("gpa", ct);
+        output.WriteLine("Contributed pages: first host ready.");
         await using var beta = await HarnessHostFixture.CreateAsync("gpb", ct);
+        output.WriteLine("Contributed pages: second host ready; entering the GUI dispatcher.");
         await HeadlessGui.RunAsync(async () =>
         {
             var store = new MachineStore(new HarnessHome(alpha.Root));
-            var fleet = new FleetWorkspace(
-                store, Options, () => new FleetClient([MachineSpec.Local(alpha.Root, "alpha"), MachineSpec.Local(beta.Root, "beta"), .. store.Load().Machines], Options));
+            var fleet = new FleetWorkspace(new FleetWorkspaceServices(store, Options, () => new FleetClient([MachineSpec.Local(alpha.Root, "alpha"), MachineSpec.Local(beta.Root, "beta"), .. store.Load().Machines], Options)));
         var workspace = new WorkspaceViewModel(fleet, (_, _, _) => { });
             workspace.RegisterHostPages(Icon("Icon.Folder"), Icon("Icon.Git"), Icon("Icon.Machine"));
             NewSessionViewModel? form = null;
@@ -404,42 +556,56 @@ public sealed class GuiWorkspaceTests
             try
             {
                 await ConnectedAsync(workspace);
+                output.WriteLine("Contributed pages: workspace connected.");
                 Assert.Equal([WorkspacePages.Files, WorkspacePages.Git, WorkspacePages.Machines], workspace.Pages.Available.Select(page => page.Id));
                 var session = await StartTerminalAsync(workspace, "alpha", repo.Root, "repo shell", "sleep 30");
+                output.WriteLine("Contributed pages: terminal started.");
                 await UntilAsync(() => Card(workspace, "alpha", session) is not null, "the session card");
+                output.WriteLine("Contributed pages: terminal card received.");
                 workspace.OpenSession("alpha", session);
 
                 workspace.OpenPage(Page(workspace, WorkspacePages.Files));
                 var files = Assert.IsType<HostPageViewModel>(workspace.PageContent);
                 Assert.Equal(("alpha", repo.Root), (files.Machine, files.Path));
                 await UntilAsync(() => files.Content is FilesViewModel { Roots: [{ Path: var root }] } && root == repo.Root, "files on the session's project");
+                output.WriteLine("Contributed pages: files loaded; restarting the host.");
                 var firstLink = files.Content;
                 await alpha.RestartHostAsync(ct);
-                await UntilAsync(() => files.Content is FilesViewModel { Roots.Count: 1 } rebuilt && !ReferenceEquals(rebuilt, firstLink), "files rebuilt on the new link");
+                await UntilAsync(
+                    () => files.Content is FilesViewModel { Roots.Count: 1 } rebuilt && !ReferenceEquals(rebuilt, firstLink),
+                    () => "files rebuilt on the new link: " + DescribePage(files, firstLink),
+                    RestartArrival);
 
                 workspace.OpenPage(Page(workspace, WorkspacePages.Git));
                 Assert.Null(files.Content);
                 var git = Assert.IsType<HostPageViewModel>(workspace.PageContent);
                 await UntilAsync(() => git.Content is GitViewModel { Worktrees.Count: > 0 }, "the repository's worktrees");
+                output.WriteLine("Contributed pages: Git loaded.");
                 var repository = (GitViewModel)git.Content!;
                 await repository.RequestSessionCommand.ExecuteAsync(repository.Worktrees[0]);
+                output.WriteLine("Contributed pages: session form opened.");
                 Assert.Equal(("alpha", repository.Worktrees[0].Path), (form?.Machine, form?.ProjectPath));
 
                 workspace.OpenPage(Page(workspace, WorkspacePages.Machines));
                 var machines = workspace.Machines;
-                Assert.Same(machines, workspace.PageContent);
+                var machinesPage = Assert.IsType<MachinesPageViewModel>(workspace.PageContent);
+                Assert.Same(machines, machinesPage.Machines);
                 machines.NewLocalCommand.Execute(null);
                 (machines.Editor!.Name, machines.Editor.HarnessHome) = ("gamma", beta.Root);
                 await machines.SaveCommand.ExecuteAsync(null);
+                output.WriteLine("Contributed pages: machine saved; waiting for its connection.");
                 var connected = MachineRowViewModel.StateLabel(MachineConnectionState.Connected);
                 await UntilAsync(() => machines.Machines.FirstOrDefault(row => row.Name == "gamma")?.StateText == connected, "machine management shows the new client");
+                output.WriteLine("Contributed pages: saved machine connected.");
                 Assert.Equal(MachineConnectionState.Connected, workspace.Fleet.Find("gamma")!.State);
-                Assert.Same(machines, workspace.PageContent);
+                Assert.Same(machinesPage, workspace.PageContent);
             }
             finally
             {
+                output.WriteLine("Contributed pages: disposing the workspace.");
                 form?.Dispose();
                 await workspace.DisposeAsync();
+                output.WriteLine("Contributed pages: workspace disposed.");
             }
         });
     }
@@ -460,8 +626,7 @@ private static WorkspacePageEntry Page(WorkspaceViewModel workspace, string id) 
     {
         TempTree.AssertFitsMacOsSocketLimit(Path.Combine(alpha.Root, "host.sock"));
         TempTree.AssertFitsMacOsSocketLimit(Path.Combine(beta.Root, "host.sock"));
-        var fleet = new FleetWorkspace(
-            new MachineStore(new HarnessHome(alpha.Root)), Options, () => new FleetClient([MachineSpec.Local(alpha.Root, "alpha"), MachineSpec.Local(beta.Root, "beta")], Options));
+        var fleet = new FleetWorkspace(new FleetWorkspaceServices(new MachineStore(new HarnessHome(alpha.Root)), Options, () => new FleetClient([MachineSpec.Local(alpha.Root, "alpha"), MachineSpec.Local(beta.Root, "beta")], Options)));
         var workspace = new WorkspaceViewModel(fleet, (_, _, _) => { });
         workspace.Start();
         return workspace;
@@ -515,17 +680,33 @@ private static WorkspacePageEntry Page(WorkspaceViewModel workspace, string id) 
     }
 
     /** Polls on the UI thread, running the posted UI work between checks. */
-    internal static async Task UntilAsync(Func<bool> condition, string what)
+    internal static async Task UntilAsync(Func<bool> condition, string what, TimeSpan? budget = null)
+        => await UntilAsync(condition, () => what, budget);
+
+    /** Polls on the UI thread; the description is only evaluated when the wait times out. */
+    internal static async Task UntilAsync(Func<bool> condition, Func<string> describe, TimeSpan? budget = null)
     {
-        var deadline = DateTime.UtcNow + Arrival;
+        var deadline = DateTime.UtcNow + (budget ?? Arrival);
         while (true)
         {
             Dispatcher.UIThread.RunJobs();
             if (condition())
                 return;
             if (DateTime.UtcNow > deadline)
-                throw new TimeoutException($"timed out waiting for {what}");
+                throw new TimeoutException($"timed out waiting for {describe()}");
             await Task.Delay(50, Ct);
         }
+    }
+
+    /** The page state behind "files rebuilt on the new link", so a timeout says what actually happened. */
+    private static string DescribePage(HostPageViewModel page, OperationViewModel? previous)
+    {
+        var content = page.Content;
+        var roots = content is FilesViewModel files
+            ? $"{files.Roots.Count} roots ({string.Join(", ", files.Roots.Select(root => root.Path))})"
+            : "n/a";
+        var connection = page.Content is null ? "-" : content!.GetType().Name;
+        return $"content={connection} same={ReferenceEquals(content, previous)} roots={roots} "
+            + $"opening={page.IsOpening} status={page.Status ?? "-"} machine={page.Machine} path={page.Path}";
     }
 }

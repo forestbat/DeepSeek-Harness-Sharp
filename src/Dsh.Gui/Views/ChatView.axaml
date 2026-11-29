@@ -1,5 +1,6 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:gui="using:Dsh.Gui"
              xmlns:vm="using:Dsh.Gui.ViewModels"
              xmlns:views="using:Dsh.Gui.Views"
              xmlns:sys="using:System"
@@ -14,35 +15,26 @@
 
   <Grid RowDefinitions="Auto,Auto,*,Auto,Auto" Background="{DynamicResource Brush.Bg.Chat}">
 
-    <Grid x:Name="ChatHeader" Grid.Row="0" ColumnDefinitions="*,Auto,Auto,Auto,Auto,Auto"
+    <Grid x:Name="ChatHeader" Grid.Row="0" ColumnDefinitions="*,Auto,Auto,Auto,Auto"
           Classes="chatHeader" Classes.collapsed="{Binding !IsSidebarVisible}">
       <StackPanel Spacing="2">
         <TextBlock Text="{Binding SessionTitle}" Classes="Title" />
         <TextBlock Text="{Binding SessionSubtitle}" Classes="Tertiary" />
       </StackPanel>
 
-      <Button Grid.Column="1" Classes="Chip" VerticalAlignment="Center" ToolTip.Tip="交互 preset">
-        <StackPanel Orientation="Horizontal" Spacing="6">
-          <Path Classes="Icon" Width="14" Height="14" Data="{StaticResource Icon.Shield}" />
-          <TextBlock Text="{Binding PresetLabel}" />
-          <Path Classes="Icon" Width="12" Height="12" Data="{StaticResource Icon.ChevronDown}" />
-        </StackPanel>
-        <Button.Flyout>
-          <Flyout Placement="BottomEdgeAlignedRight" Opened="OnPresetFlyoutOpened">
-            <ItemsControl ItemsSource="{Binding PresetItems}">
-              <ItemsControl.ItemTemplate>
-                <DataTemplate x:DataType="vm:PresetListItem">
-                  <Button Classes="Ghost" Classes.selected="{Binding IsCurrent}"
-                          HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
-                          Click="OnPresetItemClick">
-                    <TextBlock Text="{Binding Label}" />
-                  </Button>
-                </DataTemplate>
-              </ItemsControl.ItemTemplate>
-            </ItemsControl>
-          </Flyout>
-        </Button.Flyout>
-      </Button>
+      <ItemsControl Grid.Column="1" Name="PluginChatHeaderHost" ItemsSource="{Binding Workbench.ChatHeaderItems}"
+                    IsVisible="{Binding Workbench.HasChatHeaderItems}" Margin="8,0,0,0" VerticalAlignment="Center">
+        <ItemsControl.ItemsPanel>
+          <ItemsPanelTemplate>
+            <StackPanel Orientation="Horizontal" Spacing="6" />
+          </ItemsPanelTemplate>
+        </ItemsControl.ItemsPanel>
+        <ItemsControl.ItemTemplate>
+          <DataTemplate x:DataType="gui:GuiSlotItem">
+            <ContentControl Content="{Binding Content}" />
+          </DataTemplate>
+        </ItemsControl.ItemTemplate>
+      </ItemsControl>
 
       <Button Grid.Column="2" Classes="Chip" Margin="8,0,0,0" VerticalAlignment="Center" ToolTip.Tip="子代理">
         <StackPanel Orientation="Horizontal" Spacing="6">
@@ -132,21 +124,7 @@
         </Button.Flyout>
       </Button>
 
-      <Button Grid.Column="4" Classes="Chip" Margin="8,0,0,0" VerticalAlignment="Center" ToolTip.Tip="会话模式">
-        <StackPanel Orientation="Horizontal" Spacing="6">
-          <Path Classes="Icon" Width="14" Height="14" Data="{StaticResource Icon.Shield}" />
-          <TextBlock Text="{Binding ModeLabel}" />
-          <Path Classes="Icon" Width="12" Height="12" Data="{StaticResource Icon.ChevronDown}" />
-        </StackPanel>
-        <Button.Flyout>
-          <MenuFlyout Placement="BottomEdgeAlignedRight">
-            <MenuItem Header="标准模式" Command="{Binding SetModeCommand}" CommandParameter="standard" />
-            <MenuItem Header="计划模式（/plan）" Command="{Binding SetModeCommand}" CommandParameter="plan" />
-          </MenuFlyout>
-        </Button.Flyout>
-      </Button>
-
-      <Button Grid.Column="5" Classes="Ghost" Margin="8,0,0,0" VerticalAlignment="Center" ToolTip.Tip="会话日志">
+      <Button Grid.Column="4" Classes="Ghost" Margin="8,0,0,0" VerticalAlignment="Center" ToolTip.Tip="会话日志">
         <StackPanel Orientation="Horizontal" Spacing="6">
           <Path Classes="Icon" Width="14" Height="14" Data="{StaticResource Icon.Download}" />
           <TextBlock Text="Session log" />
@@ -160,40 +138,57 @@
       </Button>
     </Grid>
 
-    <Grid Grid.Row="1" ColumnDefinitions="Auto,*,Auto" Margin="18,10,18,0">
-      <StackPanel Orientation="Horizontal" Spacing="16">
-        <Button Classes="Tab" Classes.selected="{Binding !IsTraceTab}" Command="{Binding ShowConversationCommand}">
-          <TextBlock Text="对话" />
-        </Button>
-        <Button Classes="Tab" Classes.selected="{Binding IsTraceTab}" Command="{Binding ShowTraceCommand}">
-          <TextBlock Text="轨迹" />
-        </Button>
-      </StackPanel>
-      <ItemsControl Grid.Column="2" ItemsSource="{Binding TraceFilters}" IsVisible="{Binding IsTraceTab}">
+    <StackPanel Grid.Row="1">
+      <Grid ColumnDefinitions="Auto,*,Auto" Margin="18,10,18,0">
+        <StackPanel Orientation="Horizontal" Spacing="16">
+          <Button Classes="Tab" Classes.selected="{Binding !IsTraceTab}" Command="{Binding ShowConversationCommand}">
+            <TextBlock Text="对话" />
+          </Button>
+          <Button Classes="Tab" Classes.selected="{Binding IsTraceTab}" Command="{Binding ShowTraceCommand}">
+            <TextBlock Text="轨迹" />
+          </Button>
+        </StackPanel>
+        <ItemsControl Grid.Column="2" ItemsSource="{Binding TraceFilters}" IsVisible="{Binding IsTraceTab}">
+          <ItemsControl.ItemsPanel>
+            <ItemsPanelTemplate>
+              <StackPanel Orientation="Horizontal" Spacing="4" />
+            </ItemsPanelTemplate>
+          </ItemsControl.ItemsPanel>
+          <ItemsControl.ItemTemplate>
+            <DataTemplate x:DataType="vm:TraceFilterViewModel">
+              <Button Classes="Chip" Classes.selected="{Binding IsSelected}"
+                      Command="{Binding $parent[UserControl].((vm:MainViewModel)DataContext).SelectTraceFilterCommand}"
+                      CommandParameter="{Binding}">
+                <TextBlock Text="{Binding Label}" />
+              </Button>
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+      </Grid>
+
+      <Border Height="1" Background="{DynamicResource Brush.Border.Subtle}" />
+
+      <ItemsControl Name="PluginChatBannerHost" ItemsSource="{Binding Workbench.ChatBanners}"
+                    IsVisible="{Binding Workbench.HasChatBanners}" Margin="18,8,18,0">
         <ItemsControl.ItemsPanel>
           <ItemsPanelTemplate>
-            <StackPanel Orientation="Horizontal" Spacing="4" />
+            <StackPanel Spacing="6" />
           </ItemsPanelTemplate>
         </ItemsControl.ItemsPanel>
         <ItemsControl.ItemTemplate>
-          <DataTemplate x:DataType="vm:TraceFilterViewModel">
-            <Button Classes="Chip" Classes.selected="{Binding IsSelected}"
-                    Command="{Binding $parent[UserControl].((vm:MainViewModel)DataContext).SelectTraceFilterCommand}"
-                    CommandParameter="{Binding}">
-              <TextBlock Text="{Binding Label}" />
-            </Button>
+          <DataTemplate x:DataType="gui:GuiSlotItem">
+            <ContentControl Content="{Binding Content}" />
           </DataTemplate>
         </ItemsControl.ItemTemplate>
       </ItemsControl>
-    </Grid>
+    </StackPanel>
 
-    <Border Grid.Row="1" Height="1" VerticalAlignment="Bottom" Background="{DynamicResource Brush.Border.Subtle}" />
-
-    <ListBox Grid.Row="2" Name="MessageList" Classes="MessageList" IsVisible="{Binding !IsTraceTab}"
-             ItemsSource="{Binding Messages}">
+    <Grid Grid.Row="2" ColumnDefinitions="*,Auto" IsVisible="{Binding !IsTraceTab}">
+    <ListBox Grid.Column="0" Name="MessageList" Classes="MessageList" AutoScrollToSelectedItem="False"
+             Focusable="True" ItemsSource="{Binding Messages}">
       <ListBox.ItemsPanel>
         <ItemsPanelTemplate>
-          <VirtualizingStackPanel />
+          <VirtualizingStackPanel CacheLength="2" />
         </ItemsPanelTemplate>
       </ListBox.ItemsPanel>
       <ListBox.ItemTemplate>
@@ -202,22 +197,28 @@
               <StackPanel Spacing="3">
                 <TextBlock Text="{Binding Role}" Classes="Tertiary" IsVisible="{Binding HasRole}" />
 
-                <TextBlock Text="{Binding Preview}" Classes="Secondary" IsVisible="{Binding ShowPreview}" />
+                <!--
+                  折叠按钮放在预览行**上面**: 展开时预览行会消失, 按钮若在它下面就会上移一行(实测 20px),
+                  用户点了按钮却发现它换了位置, 紧接着的第二次点击就会落到正文上(表现为"点了没反应")。
+                  放在上面后它上方的内容在展开/折叠前后完全一致, 按钮因此不动。
+                -->
                 <Button Classes="Ghost" Padding="2,0" HorizontalAlignment="Left"
                         IsVisible="{Binding IsFoldable}"
+                        Click="OnFoldClick"
                         Command="{Binding $parent[UserControl].((vm:MainViewModel)DataContext).ToggleMessageFoldCommand}"
                         CommandParameter="{Binding}">
                   <TextBlock Text="{Binding FoldLabel}" Classes="Tertiary" />
                 </Button>
 
+                <SelectableTextBlock Text="{Binding Preview}" Classes="Secondary" IsVisible="{Binding ShowPreview}" />
                 <StackPanel Spacing="2" Margin="2,2,0,2" IsVisible="{Binding ShowSubagentStream}">
                   <ItemsControl ItemsSource="{Binding SubagentStream}">
                     <ItemsControl.ItemTemplate>
                       <DataTemplate x:DataType="vm:MessageViewModel">
                         <Grid ColumnDefinitions="Auto,*" Margin="0,1">
                           <TextBlock Text="{Binding Role}" Classes="Tertiary" Margin="0,0,6,0" />
-                          <TextBlock Grid.Column="1" Text="{Binding Preview}" Classes="Secondary"
-                                     TextTrimming="CharacterEllipsis" />
+                          <SelectableTextBlock Grid.Column="1" Text="{Binding Preview}" Classes="Secondary"
+                                               TextTrimming="CharacterEllipsis" />
                         </Grid>
                       </DataTemplate>
                     </ItemsControl.ItemTemplate>
@@ -233,9 +234,19 @@
                 <views:MarkdownView Text="{Binding Text}" IsVisible="{Binding ShowMarkdown}" />
                 <views:DiffView Card="{Binding Diff}" IsVisible="{Binding ShowDiff}"
                                 IsCardExpanded="{Binding IsDiffExpanded, Mode=TwoWay}" />
-                <TextBlock Text="{Binding Text}" Classes="Body" IsVisible="{Binding ShowPlainBody}" />
-                <TextBlock Text="{Binding Detail}" Classes="Body" IsVisible="{Binding ShowDetail}"
-                           FontFamily="{DynamicResource Font.Mono}" />
+                <ScrollViewer Name="ToolArgumentScroll" IsVisible="{Binding ShowToolArguments}" MaxHeight="240"
+                              VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto">
+                  <SelectableTextBlock Text="{Binding ArgumentText}" Classes="Body"
+                                       FontFamily="{DynamicResource Font.Mono}" TextWrapping="NoWrap" />
+                </ScrollViewer>
+                <ScrollViewer Name="ToolResultScroll" IsVisible="{Binding ShowToolResult}" MaxHeight="380"
+                              VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto">
+                  <SelectableTextBlock Text="{Binding ResultText}" Classes="Body"
+                                       FontFamily="{DynamicResource Font.Mono}" TextWrapping="NoWrap" />
+                </ScrollViewer>
+                <SelectableTextBlock Text="{Binding Text}" Classes="Body" IsVisible="{Binding ShowPlainBody}" />
+                <SelectableTextBlock Text="{Binding Detail}" Classes="Body" IsVisible="{Binding ShowDetail}"
+                                     FontFamily="{DynamicResource Font.Mono}" />
 
                 <StackPanel Orientation="Horizontal" Spacing="4" IsVisible="{Binding ShowActions}">
                   <Button Classes="Icon" Width="26" Height="26" ToolTip.Tip="复制"
@@ -267,11 +278,49 @@
       </ListBox.ItemTemplate>
     </ListBox>
 
-    <ListBox Grid.Row="2" Name="TraceList" Classes="MessageList" IsVisible="{Binding IsTraceTab}"
+    <views:TimelineRail Grid.Column="1" Name="Rail" Width="18" Margin="0"
+                        LineBrush="{DynamicResource Brush.Text.Primary}"
+                        TickBrush="{DynamicResource Brush.Text.Secondary}" />
+
+    <!--
+      视口不在底部时(例如点开上面某条折叠、被特意留在原处之后)才出现: 它只在用户自己点的时候回到最新,
+      不做任何自动贴底 —— 自动贴底会把用户正在读的位置抢走。
+      尺寸取 64(原 32 的四倍面积): 32 太小, 深色主题下三级文字色又几乎看不见箭头。
+      箭头用主题主文字色, 按钮自带卡片底色和细边框, 深浅两套主题下都清晰。
+    -->
+    <Button Grid.Column="0" Name="JumpToLatest" Classes="Icon" Width="64" Height="64"
+            HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,14,14"
+            IsVisible="False" ZIndex="5" ToolTip.Tip="回到最新"
+            Background="{DynamicResource Brush.Bg.Card}"
+            BorderBrush="{DynamicResource Brush.Border.Subtle}" BorderThickness="1"
+            Click="OnJumpToLatestClick">
+      <TextBlock Text="↓" FontSize="26" Foreground="{DynamicResource Brush.Text.Primary}" />
+    </Button>
+    </Grid>
+
+    <!-- 轨道悬停预览: 只列用户消息(时间线候选), 自动停在指针所在那条, 面板自己可滚动。 -->
+    <Border Grid.Row="2" Name="TimelinePreview" IsVisible="False" Width="360" MaxHeight="380"
+            HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,0,18,0" Padding="6"
+            Background="{DynamicResource Brush.Bg.Card}" BorderBrush="{DynamicResource Brush.Border.Subtle}"
+            BorderThickness="1" CornerRadius="10">
+      <ListBox Name="TimelinePreviewList" Classes="MessageList" AutoScrollToSelectedItem="False"
+               Background="Transparent">
+        <ListBox.ItemTemplate>
+          <DataTemplate x:DataType="vm:MessageViewModel">
+            <StackPanel Spacing="2" Margin="2,3">
+              <TextBlock Text="{Binding Role}" Classes="Tertiary" IsVisible="{Binding HasRole}" />
+              <TextBlock Text="{Binding Preview}" Classes="Secondary" TextWrapping="Wrap" MaxLines="3" />
+            </StackPanel>
+          </DataTemplate>
+        </ListBox.ItemTemplate>
+      </ListBox>
+    </Border>
+
+    <ListBox Grid.Row="2" Name="TraceList" Classes="MessageList" AutoScrollToSelectedItem="False" IsVisible="{Binding IsTraceTab}"
              ItemsSource="{Binding TraceView}">
       <ListBox.ItemsPanel>
         <ItemsPanelTemplate>
-          <VirtualizingStackPanel />
+          <VirtualizingStackPanel CacheLength="2" />
         </ItemsPanelTemplate>
       </ListBox.ItemsPanel>
       <ListBox.ItemTemplate>
@@ -291,12 +340,13 @@
                     <TextBlock Text="{Binding Title}" Classes="Secondary" TextTrimming="CharacterEllipsis" />
                   </Button>
                   <Button Grid.Column="3" Classes="Icon" Width="22" Height="22" IsVisible="{Binding HasDetail}"
+                          Click="OnFoldClick"
                           Command="{Binding ToggleExpandCommand}">
                     <TextBlock Text="{Binding ExpandLabel}" Classes="Tertiary" />
                   </Button>
                 </Grid>
-                <TextBlock Text="{Binding Detail}" Classes="Tertiary" Margin="0,2,0,0" TextWrapping="Wrap"
-                           IsVisible="{Binding IsExpanded}" />
+                <SelectableTextBlock Text="{Binding Detail}" Classes="Tertiary" Margin="0,2,0,0" TextWrapping="Wrap"
+                                     IsVisible="{Binding IsExpanded}" />
               </StackPanel>
             </Border>
           </DataTemplate>
@@ -467,6 +517,22 @@
 
     <StackPanel Grid.Row="4" Orientation="Horizontal" Margin="22,0,22,10" Spacing="8">
       <TextBlock Text="{Binding StatusText}" Classes="Tertiary" VerticalAlignment="Center" />
+      <!-- 活性: 忙的时候显示"落后几条、多久没事件", 让"完成了/在跑/已死"分得开。 -->
+      <TextBlock Text="{Binding ActivityText}" Classes="Tertiary" VerticalAlignment="Center" />
+      <ItemsControl Name="PluginStatusHost" ItemsSource="{Binding Workbench.StatusItems}"
+                    IsVisible="{Binding Workbench.HasStatusItems}" VerticalAlignment="Center">
+        <ItemsControl.ItemsPanel>
+          <ItemsPanelTemplate>
+            <StackPanel Orientation="Horizontal" Spacing="8" />
+          </ItemsPanelTemplate>
+        </ItemsControl.ItemsPanel>
+        <ItemsControl.ItemTemplate>
+          <DataTemplate x:DataType="gui:GuiSlotItem">
+            <ContentControl Content="{Binding Content}" />
+          </DataTemplate>
+        </ItemsControl.ItemTemplate>
+      </ItemsControl>
+      <TextBlock Text="{Binding TokenStats.ContextText}" Classes="Tertiary" />
       <TextBlock Text="{Binding TokenStats.Rounds}" Classes="Tertiary" />
       <TextBlock Text="{Binding TokenStats.FirstToken}" Classes="Tertiary" />
       <TextBlock Text="{Binding TokenStats.TokensPerSecond}" Classes="Tertiary" />
@@ -507,7 +573,7 @@
                  ItemTemplate="{StaticResource Template.TranscriptMessage}">
           <ListBox.ItemsPanel>
             <ItemsPanelTemplate>
-              <VirtualizingStackPanel />
+              <VirtualizingStackPanel  />
             </ItemsPanelTemplate>
           </ListBox.ItemsPanel>
         </ListBox>

@@ -1,4 +1,5 @@
 using Dsh.Boot;
+using Dsh.Plugins;
 using Dsh.Core;
 using Dsh.Gui.Services;
 using Dsh.Interaction;
@@ -6,6 +7,7 @@ using Dsh.Runtime;
 using Dsh.Fleet;
 using System.Diagnostics;
 using System.IO.Pipes;
+using Dsh.Agent;
 
 namespace Dsh.Tests;
 
@@ -564,7 +566,7 @@ public sealed class NetworkSettingsPersistenceTests
             TempTree.AssertFitsMacOsSocketLimit(Path.Combine(directory, "run", "dsh-acp.sock"));
             var home = new HarnessHome(directory);
             await File.WriteAllTextAsync(home.SettingsFile, text, TestContext.Current.CancellationToken);
-            var app = await ConfigBoot.Compose(new HarnessOptions(home, Cwd: directory));
+            var app = await ConfigBoot.Compose(new HarnessOptions(home, Cwd: directory), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
             var handle = await app.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!.Create(new CreateAgentOptions(Cwd: directory));
             return new Fixture(app, directory, handle.Agent);
         }

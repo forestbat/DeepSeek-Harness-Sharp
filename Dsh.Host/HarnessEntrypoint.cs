@@ -8,10 +8,29 @@ namespace Dsh.Host;
 /** 入口组合根: 解析 CLI 参数并组合插件, 然后分发到 tui/gui/headless 分支。两个宿主 exe 的 Program 只做转发。 */
 public static class HarnessEntrypoint
 {
-    public static async Task<int> RunAsync(string[] args)
+    /** 配置坏了不是"未处理异常": 打一行能照着修的说明再退出, 而不是让用户读 YamlDotNet 的栈。 */
+    public static async Task<int> RunAsync(string[] args, string? defaultCommand = null)
+    {
+        try
+        {
+            global::Dsh.Plugins.Generated.DshPluginCatalog.RegisterAll();
+            if (global::Dsh.Plugins.Generated.DshPluginCatalog.TryRunWorkerAsync(args) is { } worker)
+                return await worker;
+            return await RunCoreAsync(args, defaultCommand);
+        }
+        catch (InvalidDataException error)
+        {
+            await Console.Error.WriteLineAsync($"dsharp: {error.Message}");
+            return 1;
+        }
+    }
+
+    private static async Task<int> RunCoreAsync(string[] args, string? defaultCommand)
     {
         if (args.Contains(PtcScriptHost.HostArgument))
             return await PtcScriptHost.RunAsync(args);
+        if (defaultCommand is not null && args is not ["host", ..] and not ["tui", ..])
+            args = [defaultCommand, .. args];
         // The web process alone owns ASP.NET. Forward before parsing so this assembly knows no web options or WebBridge types.
         if (args.FirstOrDefault() == "web")
             return await WebHostLauncher.RunAsync(args[1..]);
@@ -31,6 +50,7 @@ public static class HarnessEntrypoint
         var hostStdio = false;
         var hostServe = false;
         string? hostToken = null;
+        string? hostListen = null;
         var positional = new List<string>();
         for (var index = 0; index < args.Length; index++)
         {
@@ -56,6 +76,9 @@ public static class HarnessEntrypoint
                     break;
                 case "--token" when index + 1 < args.Length:
                     hostToken = args[++index];
+                    break;
+                case "--listen" when index + 1 < args.Length:
+                    hostListen = args[++index];
                     break;
                 case "--gpu-screenshot" when index + 1 < args.Length:
                     gpuScreenshot = args[++index];
@@ -97,16 +120,16 @@ public static class HarnessEntrypoint
         if (dumpConfig)
         {
             var settings = HarnessSettings.Load(harnessHome);
-            var host = new PluginHost();
-            host.RegisterCompiledIn();
-            var discovery = host.Scan(Path.Combine(AppContext.BaseDirectory, "plugins"), nativeBridge: null);
+            var discovery = await ConfigBoot.InspectPluginsAsync(
+                new HarnessOptions(harnessHome, Directory.GetCurrentDirectory(), IsTui: false),
+                global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
             var lines = new List<string>
             {
                 $"dsh-home: {harnessHome.Root}",
                 $"provider: {settings.ResolveDefaultModel()?.Provider ?? "(not configured)"}",
                 $"model: {settings.ResolveDefaultModel()?.Model ?? "(not configured)"}",
             };
-            lines.AddRange(host.Catalog.Descriptors
+            lines.AddRange(discovery.Descriptors
                 .OrderBy(descriptor => descriptor.Package, StringComparer.Ordinal)
                 .Select(descriptor => $"plugin: {descriptor.Package} ({descriptor.Form}, "
                     + $"enabled={(settings.Plugins.TryGetValue(descriptor.Package, out var setting) ? setting.Enabled : true)})"));
@@ -170,12 +193,13 @@ public static class HarnessEntrypoint
                 {
                     var subcommand = positional.Skip(1).FirstOrDefault();
                     if (subcommand is "serve" || hostServe)
-                        return await RunHostServeAsync(harnessHome, hostStdio, hostToken);
+                        return await RunHostServeAsync(harnessHome, hostStdio, hostToken, hostListen);
                     await Console.Error.WriteLineAsync("dsharp: host requires a subcommand (serve | web)");
                     return 1;
                 }
             case "headless":
-                return await BootCli.RunHeadlessAsync(harnessHome, string.Join(' ', positional.Skip(1)));
+                return await BootCli.RunHeadlessAsync(harnessHome, string.Join(' ', positional.Skip(1)), resumeSessionId,
+                    global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
             case "storage":
                 return await RunStorageCommandAsync(harnessHome, positional.Skip(1).ToList());
             case "config":
@@ -185,21 +209,17 @@ public static class HarnessEntrypoint
             case null:
                 return await RunEntrypointAsync(harnessHome, "tui", resumeSessionId, gpu, shell, gpuScreenshot, gpuCard, gpuCapturePlan);
             default:
-                return await BootCli.RunHeadlessAsync(harnessHome, string.Join(' ', positional));
+                return await BootCli.RunHeadlessAsync(harnessHome, string.Join(' ', positional), runtimeFactory:
+                    global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
         }
     }
 
-    private static async Task<int> RunHostServeAsync(HarnessHome home, bool useStdio, string? token)
+    private static async Task<int> RunHostServeAsync(HarnessHome home, bool useStdio, string? token, string? listen)
     {
+        if (useStdio) return await HostStdio.RunAsync(home, token).ConfigureAwait(false);
 
-        if (useStdio)
-        {
-            // stdio-over-SSH: 桥接到常驻 daemon; 没有就 detached 起一个。断开只断这条桥, 会话留在远端(脱钩/重连)。
-            await HostAutostart.EnsureRunningAsync(home, token);
-            using var duplex = Dsh.Transport.TransportConnection.FromStandardIo();
-            await HostBridge.RunAsync(duplex, home.Root, CancellationToken.None);
-            return 0;
-        }
+        if (listen is not null)
+            return await RunHostListenAsync(home, listen, token);
 
         using var instance = HostAutostart.TryAcquireInstance(home);
         if (instance is null)
@@ -208,7 +228,8 @@ public static class HarnessEntrypoint
             return 0;
         }
 
-        using var app = await ConfigBoot.Compose(new HarnessOptions(home, Directory.GetCurrentDirectory(), IsTui: false));
+        using var app = await ConfigBoot.Compose(new HarnessOptions(home, Directory.GetCurrentDirectory(), IsTui: false),
+            global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
         await using var backend = await HarnessRemoteHostBackend.CreateAsync(app);
         var factory = app.Ctx.Get<Dsh.RemoteHost.RemoteHostServerFactory>(Dsh.RemoteHost.RemoteHostServerFactory.ServiceName, false)
             ?? throw new InvalidOperationException("remote-host-server 插件未加载，无法启动 host");
@@ -230,6 +251,41 @@ public static class HarnessEntrypoint
         return 0;
     }
 
+    /**
+     * 局域网监听(手机客户端等): 直接服务 JSON-RPC, token 在握手里校验, 不写 run 目录的端口文件。
+     * 非回环地址必须带 token: 否则一条裸 TCP 端口就能拿到这个宿主的全部会话与工具能力。
+     */
+    private static async Task<int> RunHostListenAsync(HarnessHome home, string listen, string? token)
+    {
+        if (!System.Net.IPEndPoint.TryParse(listen, out var endpoint))
+        {
+            await Console.Error.WriteLineAsync($"dsharp: invalid --listen \"{listen}\" (expected address:port, e.g. 0.0.0.0:47321)");
+            return 2;
+        }
+        token = Dsh.RemoteHost.RemoteHostListener.ResolveExposedToken(endpoint, token);
+        using var app = await ConfigBoot.Compose(new HarnessOptions(home, Directory.GetCurrentDirectory(), IsTui: false));
+        await using var backend = await HarnessRemoteHostBackend.CreateAsync(app);
+        var server = new Dsh.RemoteHost.RemoteHostServer(new Dsh.RemoteHost.RemoteHostServerOptions(token), backend);
+        using var cancellation = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, eventArgs) =>
+        {
+            eventArgs.Cancel = true;
+            cancellation.Cancel();
+        };
+        using var termination = System.Runtime.InteropServices.PosixSignalRegistration.Create(System.Runtime.InteropServices.PosixSignal.SIGTERM, context =>
+        {
+            context.Cancel = true;
+            cancellation.Cancel();
+        });
+        await Dsh.RemoteHost.RemoteHostListener.ServeEndpointAsync(server, endpoint, async actual =>
+        {
+            await Console.Out.WriteLineAsync($"dsharp host listening on {actual}");
+            if (token is { Length: > 0 })
+                await Console.Out.WriteLineAsync($"token: {token}");
+        }, cancellation.Token);
+        return 0;
+    }
+
 
 
     /**
@@ -246,7 +302,9 @@ public static class HarnessEntrypoint
             if (arguments.Contains("--write-template"))
             {
                 var changed = SettingsTemplate.Write(path);
-                await Console.Out.WriteLineAsync(changed ? $"settings.yaml 模板已更新: {path}" : $"settings.yaml 模板已是最新: {path}");
+                await Console.Out.WriteLineAsync(changed
+                    ? $"settings.yaml 生成块已更新（说明注释已保留）: {path}"
+                    : $"settings.yaml 生成块已是最新: {path}");
                 return 0;
             }
             if (arguments.Contains("--verify"))
@@ -254,13 +312,13 @@ public static class HarnessEntrypoint
                 var problem = SettingsTemplate.Verify(path);
                 if (problem is null)
                 {
-                    await Console.Out.WriteLineAsync($"settings.yaml 模板与配置面一致: {path}");
+                    await Console.Out.WriteLineAsync($"settings.yaml 生成块与配置面一致（说明注释未参与比较）: {path}");
                     return 0;
                 }
                 await Console.Error.WriteLineAsync(problem);
                 return 1;
             }
-            var format = arguments.Contains("--json") ? "json" : arguments.Contains("--markdown") || arguments.Contains("--md") ? "markdown" : "yaml";
+            var format = arguments.Contains("--json") ? "json" : "markdown";
             await Console.Out.WriteAsync(SettingsSchemaCatalog.Render(format));
             return 0;
         }
@@ -340,14 +398,14 @@ public static class HarnessEntrypoint
                    dsharp gui [--session <id>]
                    dsharp web [--port N] [--print-token]   (启动独立安装的 dsharp-web，不在本进程加载 Web 框架)
                    dsharp headless "task"
-                   dsharp host serve [--stdio] [--token <t>]   (后台工作区宿主: --stdio 通过 ssh 桥接, 不安装系统服务)
+                   dsharp host serve [--stdio] [--token <t>] [--listen <addr:port>]   (后台工作区宿主: --stdio 通过 ssh 桥接并承载 Host 帧及已启用的 LSP 协议能力; --listen 供手机等外部客户端直连)
                    dsharp host web [--port N] [--print-token]   (同上；只监听 127.0.0.1，跨设备用 ssh -L 转发)
                    dsharp register-terminal    (Linux: 注册为桌面环境的默认终端)
                    dsharp storage paths        (打印 storage.root 与各分区解析结果)
                    dsharp storage migrate <old> <new>   (手动搬运旧根数据)
                    dsharp config schema [--json | --markdown]   (列出所有可配置项: 顶层 settings + 各插件参数)
-                   dsharp config schema --verify [--path <模板>]        (校验 settings.yaml 模板是否与配置面同步)
-                   dsharp config schema --write-template [--path <模板>] (用配置面重写模板生成块)
+                   dsharp config schema --verify [--path <模板>]        (校验 settings.yaml 模板存在)
+                   dsharp config schema --write-template [--path <模板>] (兼容旧命令;模板由人工维护,不再自动改写)
             """);
         Console.WriteLine(FleetCli.Usage);
         Console.WriteLine("""
@@ -382,7 +440,7 @@ public static class HarnessEntrypoint
         string? gpuCapturePlan = null)
     {
         var options = new HarnessOptions(home, Directory.GetCurrentDirectory(), IsTui: entrypoint == "tui");
-        using var app = await ConfigBoot.Compose(options);
+        using var app = await ConfigBoot.Compose(options, global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
         return await app.RunEntrypointAsync(entrypoint, new PluginEntrypointOptions(
             app.Home,
             Directory.GetCurrentDirectory(),
@@ -399,7 +457,8 @@ public static class HarnessEntrypoint
     private static int RunGuiOnMainThread(HarnessHome home, string? resumeSessionId)
     {
         var cwd = Directory.GetCurrentDirectory();
-        using var app = ConfigBoot.Compose(new HarnessOptions(home, cwd, IsTui: false)).GetAwaiter().GetResult();
+        using var app = ConfigBoot.Compose(new HarnessOptions(home, cwd, IsTui: false),
+            global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime).GetAwaiter().GetResult();
         return Dsh.Gui.GuiRunner.RunOnMainThread(app, cwd, resumeSessionId, StartLocalHostAsync);
     }
 

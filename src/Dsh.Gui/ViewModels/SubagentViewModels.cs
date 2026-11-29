@@ -4,13 +4,17 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Dsh.Core;
 using Dsh.Gui.Services;
-using Dsh.Fleet;
+using Dsh.Workspace;
 using Dsh.RemoteHost;
 using Dsh.Llm;
 using Dsh.Runtime;
 using Dsh.Runtime.Events;
+using Dsh.Sdk;
 
 namespace Dsh.Gui.ViewModels;
+
+/** 时间轴上的一条用户消息: 序号定位, 预览文字给人看; 它可能还没进转录。 */
+public sealed record TimelineEntryViewModel(long Seq, long Time, string Preview);
 
 /** 子代理树条目: descriptor 与 live 状态均来自拥有父会话的 Host。 */
 public sealed partial class SubagentNodeViewModel(
@@ -173,8 +177,9 @@ public sealed partial class SubagentPanelViewModel : ObservableObject, IDisposab
                 node.IsLive = entry.IsLive;
             }
             ordered.Add(node);
-            await _directory.LoadEventsAsync(id);
         }
+        // 历史是彼此独立的 RPC: 串行等 N 次往返纯属浪费, 并发取完再统一发布。
+        await Task.WhenAll(ordered.Select(node => _directory.LoadEventsAsync(node.Id)));
         if (_disposed || root != _root || generation != _refreshGeneration)
             return;
         foreach (var stale in _byId.Keys.Where(id => !seen.Contains(id)).ToList())

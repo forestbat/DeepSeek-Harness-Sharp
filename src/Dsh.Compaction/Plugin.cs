@@ -2,7 +2,9 @@ using Dsh.Runtime;
 using Dsh.Boot;
 using Dsh.Core;
 using Dsh.Interaction;
+using Dsh.Llm;
 using Dsh.Plugins;
+using Dsh.Agent;
 
 [assembly: DshPlugin(Dsh.Compaction.Plugin.TokenMeter)]
 [assembly: DshPlugin(Dsh.Compaction.Plugin.CompactionToolResultPruner)]
@@ -47,6 +49,9 @@ public sealed class Plugin(string packageName) : IDshPlugin
     private static IDisposable RegisterBasicCompaction(Context ctx, object? config)
     {
         var engine = BasicCompactionEngine.Register(ctx, WithHarnessSummarization(ctx, BasicCompactionConfigFrom(config)));
+        // 同时提供"压缩进度"的呈现接缝: 界面层据此显示进度, 而不需要引用本程序集。
+        // 注册本身没有需要释放的资源(服务随 Context 生命周期收掉), 因此不进 Bundle。
+        _ = CompactionMaintenancePresenter.Register(ctx);
         return ctx.GetProp("harnessOptions") is HarnessOptions options
             ? new Bundle(engine, new SessionAutoRename(ctx, options))
             : engine;
@@ -81,7 +86,6 @@ public sealed class Plugin(string packageName) : IDshPlugin
         return new BasicCompactionConfig
         {
             ThresholdRatio = DoubleOf(dict, "thresholdRatio"),
-            RetainRatio = DoubleOf(dict, "retainRatio"),
             RetainTokens = IntOf(dict, "retainTokens"),
             TailTurns = IntOf(dict, "tailTurns"),
             SummarizationProvider = dict?.GetValueOrDefault("summarizationProvider") as string,
@@ -89,6 +93,7 @@ public sealed class Plugin(string packageName) : IDshPlugin
             MaxTokens = IntOf(dict, "maxTokens"),
             CompactionRetries = IntOf(dict, "compactionRetries"),
             MaxOverflowRetries = IntOf(dict, "maxOverflowRetries"),
+            DegradedRetainTurns = IntOf(dict, "degradedRetainTurns"),
             ModelPolicies = ModelPoliciesFrom(dict?.GetValueOrDefault("modelPolicies")),
             Auto = dict?.GetValueOrDefault("auto") as bool?,
         };
@@ -108,7 +113,6 @@ public sealed class Plugin(string packageName) : IDshPlugin
                 Provider = dict.GetValueOrDefault("provider") as string ?? "",
                 Model = dict.GetValueOrDefault("model") as string ?? "",
                 ThresholdRatio = DoubleOf(dict, "thresholdRatio"),
-                RetainRatio = DoubleOf(dict, "retainRatio"),
                 RetainTokens = IntOf(dict, "retainTokens"),
                 TailTurns = IntOf(dict, "tailTurns"),
                 SummarizationProvider = dict.GetValueOrDefault("summarizationProvider") as string,
@@ -116,6 +120,7 @@ public sealed class Plugin(string packageName) : IDshPlugin
                 MaxTokens = IntOf(dict, "maxTokens"),
                 CompactionRetries = IntOf(dict, "compactionRetries"),
                 MaxOverflowRetries = IntOf(dict, "maxOverflowRetries"),
+                DegradedRetainTurns = IntOf(dict, "degradedRetainTurns"),
             });
         }
         return policies;

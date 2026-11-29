@@ -3,7 +3,7 @@ using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Dsh.Boot;
-using Dsh.Fleet;
+using Dsh.Workspace;
 using Dsh.Gui.Services;
 using Dsh.RemoteHost;
 using Dsh.Transport;
@@ -25,9 +25,13 @@ public enum WorkspaceDestination
  */
 public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposable
 {
+    /** 退出时等"重新加载机器列表"让出闸门的上限; 超过就放弃收尾, 不能把关窗口一起拖住。 */
+    private static readonly TimeSpan DisposeGateTimeout = TimeSpan.FromSeconds(3);
+
     private readonly Dictionary<(string Machine, string Session), FleetSessionViewModel> _windows = [];
     private readonly Dictionary<FleetSessionViewModel, Task> _retirements = [];
     private readonly SemaphoreSlim _connectionGate = new(1, 1);
+    private MachinesPageViewModel? _machinesPage;
     private Task? _disposal;
     private bool _closingSessions;
     private readonly Action<string, string, bool> _toast;
@@ -46,12 +50,12 @@ public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposa
         _toast = toast;
         _pageContext = pageContext;
         Actions = new FleetSessionActions(fleet);
-        SessionActions = new SessionActions(fleet, home ?? fleet.Options.LocalHome ?? new HarnessHome(Environment.CurrentDirectory), current);
+        SessionActions = new SessionActions(fleet, home ?? fleet.Services.LocalHome ?? new HarnessHome(Environment.CurrentDirectory), current);
         Dashboard = new DashboardViewModel(fleet, gui, SessionActions, current);
         Dashboard.ActionReported += toast;
         Notifications = new NotificationCenterViewModel(fleet, (machine, session) => Dashboard.Find(machine, session)?.Title) { Toast = toast };
         Palette = new CommandPaletteViewModel(() => Dashboard.AllCards);
-        Machines = new MachinesViewModel(fleet.Store, fleet.Options);
+        Machines = new MachinesViewModel(fleet.Services);
         Machines.Load();
         Machines.AttachFleet(fleet.Client);
         Machines.MachinesChanged += () => _ = ReloadMachinesAsync();
@@ -82,6 +86,7 @@ public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposa
 
     /** Opens the folder picker used by path-based host pages (Git). */
     public Func<Task<string?>>? FolderPicker { get; set; }
+    public Func<string, string, EditorOpenWithViewModel>? CreateEditorPicker { get; set; }
 
     private string? GitWorkspaceMachine { get; set; }
 
@@ -97,10 +102,22 @@ public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposa
     [ObservableProperty]
     private object? _pageContent;
 
+    private WorkspacePageEntry? _contentPage;
+
     partial void OnPageContentChanged(object? oldValue, object? newValue)
     {
-        if (oldValue is IDisposable disposable)
-            disposable.Dispose();
+        var previous = _contentPage;
+        _contentPage = newValue is null ? null : ActivePage;
+        if (oldValue is null)
+            return;
+        try
+        {
+            previous?.DetachContent?.Invoke(oldValue);
+        }
+        finally
+        {
+            (oldValue as IDisposable)?.Dispose();
+        }
     }
 
     [ObservableProperty]
@@ -207,9 +224,27 @@ public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposa
         var context = _pageContext?.Invoke() ?? new WorkspacePageContext(ActiveSession?.Machine, ActiveSession?.Card.ProjectPath);
         if (entry.Id == WorkspacePages.Git && GitWorkspacePath is { Length: > 0 } explicitGitPath)
             context = new(GitWorkspaceMachine ?? context.Machine, explicitGitPath);
-        PageContent = entry.Create(context);
+        if (entry.Create(context) is not { } content)
+            return;
         ActivePage = entry;
         NavigationRequested?.Invoke(WorkspaceDestination.Page);
+        PageContent = content;
+    }
+
+    /** Removes a contributed page, clears cached content, and returns to the dashboard when that page was in view. */
+    public void RemoveContributedPage(string id, bool returnToDashboard = true)
+    {
+        var active = ActivePage?.Id == id;
+        Pages.Remove(id);
+        if (!active)
+            return;
+        if (returnToDashboard)
+        {
+            ShowDashboard();
+            return;
+        }
+        PageContent = null;
+        ActivePage = null;
     }
 
     /**
@@ -218,15 +253,19 @@ public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposa
      */
     public void RegisterHostPages(Geometry filesIcon, Geometry gitIcon, Geometry machinesIcon)
     {
-        Pages.Register(new WorkspacePageEntry(WorkspacePages.Files, "文件", filesIcon, context => new HostPageViewModel(
+        Pages.RegisterDefault(0, new WorkspacePageEntry(WorkspacePages.Files, "文件", filesIcon, context => new HostPageViewModel(
             Fleet, "文件", FilesProtocol.Capability, context.Machine ?? MachineSpec.LocalName, context.ProjectPath ?? RemotePaths.Home,
-            async (host, _, path, style) =>
+            async (host, machine, path, style) =>
             {
                 var files = new FilesViewModel(host.Files, path, style);
-                await files.LoadAsync();
+                if (await files.LoadAsync())
+                {
+                    files.OpenWith = CreateEditorPicker?.Invoke(machine, files.Roots[0].Path);
+                    if (files.OpenWith is not null) await files.OpenWith.RefreshAsync();
+                }
                 return files;
             })));
-        Pages.Register(new WorkspacePageEntry(WorkspacePages.Git, "Git", gitIcon, context => new HostPageViewModel(
+        Pages.RegisterDefault(1, new WorkspacePageEntry(WorkspacePages.Git, "Git", gitIcon, context => new HostPageViewModel(
             Fleet, "Git", GitProtocol.Capability, context.Machine ?? MachineSpec.LocalName, context.ProjectPath ?? "",
             async (host, machine, path, style) =>
             {
@@ -237,7 +276,7 @@ public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposa
             },
             folderPicker: () => FolderPicker?.Invoke() ?? Task.FromResult<string?>(null),
             pathSelected: (machine, path) => (GitWorkspaceMachine, GitWorkspacePath) = (machine, path))));
-        Pages.Register(new WorkspacePageEntry(WorkspacePages.Machines, "机器", machinesIcon, _ => Machines));
+        Pages.RegisterDefault(2, new WorkspacePageEntry(WorkspacePages.Machines, "机器", machinesIcon, _ => _machinesPage ??= new(Machines)));
     }
 
     /** Opens the new-session form, preset to a machine and project when started from one. */
@@ -278,9 +317,12 @@ public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposa
 
     private async Task DisposeCoreAsync()
     {
+        _machinesPage?.NativeConsole.Dispose();
         Machines.BeginNetworkShutdown();
         await Machines.WaitForNetworkOperationsAsync();
-        await _connectionGate.WaitAsync();
+        // 退出时不能让"重新加载机器列表"占着闸门把我们卡死: 拿不到就放弃收尾, 由上层超时兜底。
+        if (!await _connectionGate.WaitAsync(DisposeGateTimeout))
+            return;
         try
         {
             _closingSessions = true;
@@ -365,7 +407,7 @@ public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposa
         {
             await Actions.StopAsync(card.Machine, card.SessionId, CancellationToken.None);
         }
-        catch (Exception error) when (error is IOException or JsonRpcException or InvalidOperationException or OperationCanceledException)
+        catch (Exception error) when (error is IOException or JsonRpcException or StreamJsonRpc.RemoteRpcException or InvalidOperationException or OperationCanceledException)
         {
             _toast($"停止失败 · {card.Title}", error.Message, true);
         }
@@ -380,7 +422,7 @@ public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposa
             if (resumed != card.SessionId && ActiveSession?.SessionId == card.SessionId)
                 await OpenWhenListedAsync(card.Machine, resumed);
         }
-        catch (Exception error) when (error is IOException or JsonRpcException or InvalidOperationException or OperationCanceledException)
+        catch (Exception error) when (error is IOException or JsonRpcException or StreamJsonRpc.RemoteRpcException or InvalidOperationException or OperationCanceledException)
         {
             _toast($"恢复失败 · {card.Title}", error.Message, true);
         }

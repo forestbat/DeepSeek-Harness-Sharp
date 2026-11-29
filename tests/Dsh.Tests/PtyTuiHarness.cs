@@ -15,13 +15,14 @@ internal sealed class PtyTuiHarness : IDisposable
     public const int Rows = 30;
 
     private static readonly string TranscriptPath = Path.GetFullPath(
-        Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "artifacts020", "debug-screenshots", "tui-pty-stream.txt"));
+        Path.Combine(TempTree.RepositoryRoot, "tests/.scratch", "debug-screenshots", "tui-pty-stream.txt"));
 
     private readonly PtyHost _host;
     private readonly StringBuilder _text = new();
     private readonly SemaphoreSlim _signal = new(0);
     private readonly CancellationTokenSource _cancellation = new();
     private readonly Task _pump;
+    private int _outputPumpStarted;
 
     private PtyTuiHarness(PtyHost host, PtySession session, string home)
     {
@@ -34,6 +35,10 @@ internal sealed class PtyTuiHarness : IDisposable
     public PtySession Session { get; }
 
     public string Home { get; }
+
+    public bool OutputPumpStarted => Volatile.Read(ref _outputPumpStarted) != 0;
+
+    public TaskStatus OutputPumpStatus => _pump.Status;
 
     /** 测试构建必须提供真实 TUI; 环境缺配置/不支持 AF_UNIX 时 Assert.Skip。 */
     public static async Task<PtyTuiHarness> StartAsync(params string[] extraArguments)
@@ -102,7 +107,7 @@ internal sealed class PtyTuiHarness : IDisposable
                 Rows = 40,
                 Columns = 140,
                 Home = home,
-                WorkingDirectory = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../")),
+                WorkingDirectory = Path.Combine(TempTree.RepositoryRoot, ""),
                 Environment = new Dictionary<string, string?>
                 {
                     [HarnessHome.HomeEnv] = home,
@@ -141,6 +146,19 @@ internal sealed class PtyTuiHarness : IDisposable
                 return text;
             var slice = remaining < TimeSpan.FromMilliseconds(200) ? remaining : TimeSpan.FromMilliseconds(200);
             await _signal.WaitAsync(slice, TestContext.Current.CancellationToken);
+        }
+    }
+
+    public async Task<char[,]> WaitForScreenAsync(Func<char[,], bool> isReady, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (true)
+        {
+            var screen = ReadScreen();
+            var remaining = deadline - DateTime.UtcNow;
+            if (isReady(screen) || remaining <= TimeSpan.Zero)
+                return screen;
+            await _signal.WaitAsync(remaining, TestContext.Current.CancellationToken);
         }
     }
 
@@ -245,6 +263,7 @@ internal sealed class PtyTuiHarness : IDisposable
 
     private async Task PumpAsync()
     {
+        Volatile.Write(ref _outputPumpStarted, 1);
         var buffer = new byte[4096];
         while (!_cancellation.IsCancellationRequested)
         {
@@ -294,13 +313,13 @@ internal sealed class PtyTuiHarness : IDisposable
     }
 
     /**
-     * 隔离 home(项目内 artifacts020 下, 不污染用户目录): 复制真实 home 的配置与凭据, 保证插件能解析。
-     * Linux 上域套接字路径上限 108 字符, home 必须短: 用 artifacts020 下的 8 位目录名而非 GUID 全称。
+     * 隔离 home(项目内 tests/.scratch 下, 不污染用户目录): 复制真实 home 的配置与凭据, 保证插件能解析。
+     * Linux 上域套接字路径上限 108 字符, home 必须短: 用 tests/.scratch 下的 8 位目录名而非 GUID 全称。
      */
     private static string PrepareIsolatedHome()
     {
         var home = Path.GetFullPath(Path.Combine(
-            AppContext.BaseDirectory, "..", "..", "..", "..", "..", "artifacts020", $"h{Guid.NewGuid():N}"[..9]));
+            TempTree.RepositoryRoot, "tests/.scratch", $"h{Guid.NewGuid():N}"[..9]));
         RealHostProcesses.CopyRealConfiguration(home);
 
         // 用例断言的是默认布局几何: 去掉上一层会话里拖出来的 TUI 布局参数(侧栏宽度/输入栏高度),

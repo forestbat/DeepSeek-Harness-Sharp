@@ -4,6 +4,7 @@ using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Runtime;
 using Dsh.Runtime.Events;
+using Dsh.Agent;
 
 namespace Dsh.Tests;
 
@@ -20,7 +21,7 @@ public sealed class ToonLlmExperimentTests
     [Fact]
     public async Task ToonExperiment_RealLlmCallsBash()
     {
-        var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../.."));
+        var root = TempTree.RepositoryRoot;
         var home = Path.Combine(root, HomePath);
         Assert.True(File.Exists(Path.Combine(home, "settings.yaml")), $"实验 home 不存在: {home}");
         _ = typeof(Dsh.Toon.Plugin).Assembly.FullName;
@@ -31,7 +32,7 @@ public sealed class ToonLlmExperimentTests
             Provider: "deepseek-official",
             Model: "deepseek-flash",
             ReasoningEffort: "high");
-        using var app = await HarnessComposer.Compose(options);
+        using var app = await HarnessComposer.Compose(options, global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
         await Console.Error.WriteLineAsync(
             $"activations: {string.Join(", ", app.Composition!.Activations.Select(a => a.Name))}");
         var failures = new List<string>();

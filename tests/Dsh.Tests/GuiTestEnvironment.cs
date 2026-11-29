@@ -11,17 +11,15 @@ using Dsh.Gui.ViewModels;
 using Dsh.Interaction;
 using Dsh.Host;
 using Dsh.RemoteHost;
+using Dsh.Persistence;
+using Dsh.Agent;
+using Dsh.Runtime.Events;
 
 namespace Dsh.Tests;
 
 /** GUI 组件测试的最小真实环境: 真实插件组合 + 真实持久化, 不启动 UI。 */
 public sealed class GuiTestEnvironment : IAsyncDisposable
 {
-    static GuiTestEnvironment()
-    {
-        var module = typeof(Dsh.Presets.PresetController).Module;
-        System.Runtime.CompilerServices.RuntimeHelpers.RunModuleConstructor(module.ModuleHandle);
-    }
 
     private sealed class SharedApp
     {
@@ -62,6 +60,7 @@ public sealed class GuiTestEnvironment : IAsyncDisposable
     private CancellationTokenSource? _listenerCancellation;
     private Task? _listener;
     private IDisposable? _testProvider;
+    private Func<bool>? _removeRequestCancellation;
 
     private GuiTestEnvironment(string directory, HarnessApp app, AgentLoopAgent agent, SharedApp? shared = null, IDisposable? agentHandle = null, bool sharedLease = false)
     {
@@ -76,6 +75,16 @@ public sealed class GuiTestEnvironment : IAsyncDisposable
     public HarnessApp App { get; }
 
     public AgentLoopAgent Agent { get; }
+
+    public void CancelBeforeModelRequest()
+    {
+        _removeRequestCancellation = Agent.Ctx.OnWaterfall<AgentRequestNotification>((notification, next) =>
+        {
+            if (ReferenceEquals(notification.Payload.Agent, Agent))
+                Agent.Cancel(new AgentCancelCause.User());
+            return next();
+        });
+    }
 
     /**
      * Compose plugins off the shared headless UI thread so their async setup cannot capture its dispatcher.
@@ -102,7 +111,7 @@ public sealed class GuiTestEnvironment : IAsyncDisposable
             {
                 var directory = TempTree.CreateSocketDirectory("g");
                 File.WriteAllText(Path.Combine(directory, "settings.yaml"), homeSettings);
-                shared.App = await ConfigBoot.Compose(new HarnessOptions(HarnessHome.Resolve(directory), directory));
+                shared.App = await ConfigBoot.Compose(new HarnessOptions(HarnessHome.Resolve(directory), directory), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
                 shared.Home = directory;
                 shared.Settings = homeSettings;
                 shared.Presets = Snapshot(Path.Combine(directory, ".agent-presets"));
@@ -126,7 +135,7 @@ public sealed class GuiTestEnvironment : IAsyncDisposable
     {
         var directory = TempTree.CreateSocketDirectory("g");
         File.WriteAllText(Path.Combine(directory, "settings.yaml"), homeSettings);
-        var app = await ConfigBoot.Compose(new HarnessOptions(HarnessHome.Resolve(directory), directory));
+        var app = await ConfigBoot.Compose(new HarnessOptions(HarnessHome.Resolve(directory), directory), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
         var (agent, handle) = await CreateAgentAsync(app, directory);
         return new GuiTestEnvironment(directory, app, agent, agentHandle: handle.Dispose);
     }
@@ -197,7 +206,7 @@ public sealed class GuiTestEnvironment : IAsyncDisposable
         App.Dispose();
         _ownsDirectory = false;
         var homePath = _directory;
-        var app = await ConfigBoot.Compose(new HarnessOptions(HarnessHome.Resolve(homePath), _directory));
+        var app = await ConfigBoot.Compose(new HarnessOptions(HarnessHome.Resolve(homePath), _directory), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
         var (agent, handle) = await CreateAgentAsync(app, _directory);
         return new GuiTestEnvironment(_directory, app, agent, agentHandle: handle.Dispose);
     });
@@ -220,7 +229,7 @@ public sealed class GuiTestEnvironment : IAsyncDisposable
         return (agent, handle);
     }
 
-    private static async Task ResetAsync(HarnessApp app, SharedApp shared)
+    private static Task ResetAsync(HarnessApp app, SharedApp shared)
     {
         var registry = app.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
         var store = app.Ctx.Get<SessionStore>(SessionStore.ServiceName)!;
@@ -241,11 +250,12 @@ public sealed class GuiTestEnvironment : IAsyncDisposable
                 persistence.Delete(snapshot.Header.Id);
         foreach (var path in new[] { app.Home.SessionsPath })
             if (Directory.Exists(path))
-                Directory.Delete(path, recursive: true);
-        File.WriteAllText(app.Home.SettingsFile, shared.Settings!);
+                TempTree.Delete(path);
+        HarnessSettings.MutateDocument(app.Home.SettingsFile, (_, _) => shared.Settings!);
         Restore(Path.Combine(app.Home.Root, ".agent-presets"), shared.Presets);
-        await Task.CompletedTask;
+        return Task.CompletedTask;
     }
+
 
     private static IReadOnlyList<(string Path, byte[] Content)> Snapshot(string directory)
         => Directory.Exists(directory)
@@ -269,7 +279,7 @@ public sealed class GuiTestEnvironment : IAsyncDisposable
     public async Task<HostChatSession> OpenChatAsync(AgentLoopAgent? selected = null)
         => await OpenChatAsync((selected ?? Agent).Id);
 
-    public async Task<HostChatSession> OpenChatAsync(SessionId sessionId)
+    public async Task<HostChatSession> OpenChatAsync(SessionId sessionId, ProjectionCache? projections = null)
     {
         var store = App.Ctx.Get<SessionStore>(SessionStore.ServiceName)!;
         foreach (var session in store.List())
@@ -298,11 +308,12 @@ public sealed class GuiTestEnvironment : IAsyncDisposable
         }
         if (_fleet is null)
             _fleet = FleetWorkspace.ForContext(App.Ctx, App.Home, startLocalHost: null);
-        var chat = await HostChatSession.OpenAsync(_fleet!, _directory, sessionId.Value, TestContext.Current.CancellationToken);
+        var chat = await HostChatSession.OpenAsync(
+            _fleet!, _directory, sessionId.Value, TestContext.Current.CancellationToken, projections);
         _chats.Add(chat);
         var machine = _fleet!.Find(MachineSpec.LocalName)!;
         var registered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        void SessionsChanged(MachineConnection connection)
+        void SessionsChanged(IWorkspaceMachine connection)
         {
             if (connection.Sessions.Any(session => session.SessionId == chat.Id.Value))
                 registered.TrySetResult();
@@ -406,6 +417,8 @@ public sealed class GuiTestEnvironment : IAsyncDisposable
             await _backend.DisposeAsync().ConfigureAwait(false);
         _testProvider?.Dispose();
         _testProvider = null;
+        _removeRequestCancellation?.Invoke();
+        _removeRequestCancellation = null;
         _fleet = null;
         _backend = null;
         _listenerCancellation = null;

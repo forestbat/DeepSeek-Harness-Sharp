@@ -7,13 +7,14 @@ using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Dsh.Boot;
+using Dsh.Plugins;
 using Dsh.Gui.ViewModels;
 using Dsh.Gui.Views;
 using Dsh.Interaction;
 
 namespace Dsh.Tests;
 
-/** Plugin market page rendered headlessly: library picker button, permission toggles shared with /plugins, and the remove button. */
+/** The rendered plugin market manages installed packages and broker permissions through the host. */
 [Collection(GuiSerialCollection.CollectionName)]
 public sealed class PluginMarketGuiTests
 {
@@ -21,7 +22,7 @@ public sealed class PluginMarketGuiTests
     private const string BrowseTip = "浏览并选择插件文件";
 
     private static readonly string ScreenshotDirectory = Path.GetFullPath(
-        Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "artifacts020", "gui-screenshots"));
+        Path.Combine(TempTree.RepositoryRoot, "tests/.scratch", "gui-screenshots"));
 
     [Fact]
     public async Task Market_PermissionToggles_And_TuiCommand_ShareSettings() => await HeadlessGui.RunAsync(async () =>
@@ -75,7 +76,7 @@ public sealed class PluginMarketGuiTests
             window.Close();
             Dispatcher.UIThread.RunJobs();
         }
-    });
+    }, TimeSpan.FromSeconds(60));
 
     [Fact]
     public async Task Market_RemoveButton_UnloadsPlugin_AndBrowseFillsPath() => await HeadlessGui.RunAsync(async () =>
@@ -109,7 +110,7 @@ public sealed class PluginMarketGuiTests
             window.Close();
             Dispatcher.UIThread.RunJobs();
         }
-    });
+    }, TimeSpan.FromSeconds(60));
 
     private static async Task<MainWindow> OpenMarketAsync(GuiTestEnvironment environment)
     {

@@ -8,7 +8,7 @@ using Dsh.Lsp.TreeSitter;
 
 namespace Dsh.Lsp;
 
-/** LSP 是能力, 不是入口; 有工具运行时时注册 lsp_* 工具。 */
+/** LSP 是能力, 不是入口: 提供 stdio 服务, 有工具运行时时再注册 lsp_* 工具。 */
 public sealed class Plugin : IDshPlugin
 {
     public string[] Inject => [];
@@ -25,6 +25,7 @@ public sealed class Plugin : IDshPlugin
         var roslynRegistration = RoslynProbe.TryLoad(ctx, out _);
         var pythonRegistration = CompilerAdapterProbe.TryLoad(ctx, "Dsh.Lsp.Python.dll", out _);
         return new Registration(
+            ctx.Provide(LspServer.ServiceName, new LspServer()),
             LspToolSet.Register(ctx, registry),
             providerRegistration,
             roslynRegistration,
@@ -32,6 +33,7 @@ public sealed class Plugin : IDshPlugin
     }
 
     private sealed class Registration(
+        EffectHandle server,
         IDisposable tools,
         IDisposable? providers,
         IDisposable? roslyn,
@@ -43,6 +45,7 @@ public sealed class Plugin : IDshPlugin
             python?.Dispose();
             providers?.Dispose();
             tools.Dispose();
+            server.Dispose();
         }
     }
 }

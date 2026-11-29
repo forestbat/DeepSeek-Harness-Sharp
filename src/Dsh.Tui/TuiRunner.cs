@@ -3,6 +3,7 @@ using Dsh.Boot;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Tui.Services;
+using Dsh.Agent;
 
 namespace Dsh.Tui;
 
@@ -95,7 +96,10 @@ public static class TuiRunner
 
     private static bool _crashLogHooked;
 
-    /** 未处理异常把栈落盘(开发期落 artifacts020/, 安装态回落 home/logs), 事后可定位。 */
+    /**
+     * 未处理异常记进会话日志(文件 provider 逐行 Flush, 进程随后就退出也留得下)。
+     * TUI 崩在原始模式里时终端上只剩恢复序列, 事后能查的只有这条记录。
+     */
     private static void HookCrashLog(HarnessApp app)
     {
         if (_crashLogHooked)
@@ -103,21 +107,11 @@ public static class TuiRunner
         _crashLogHooked = true;
         AppDomain.CurrentDomain.UnhandledException += (_, args) =>
         {
-            try
-            {
-                var directory = Path.Combine(Environment.CurrentDirectory, "artifacts020");
-                if (!Directory.Exists(directory))
-                    directory = app.Home.LogsPath;
-                Directory.CreateDirectory(directory);
-                var path = Path.Combine(directory, $"tui-crash-{DateTime.Now:yyyyMMdd-HHmmss}.log");
-                File.WriteAllText(path, Convert.ToString(args.ExceptionObject) ?? "unhandled exception (no detail)");
-            }
-            catch (IOException)
-            {
-            }
-            catch (UnauthorizedAccessException)
-            {
-            }
+            var logger = app.Ctx.LoggerFor("tui");
+            if (args.ExceptionObject is Exception error)
+                logger.Error(error);
+            else
+                logger.Error("未处理异常, 进程即将退出: %s", Convert.ToString(args.ExceptionObject));
         };
     }
 
@@ -172,7 +166,11 @@ public static class TuiRunner
     private static async Task<int> RunInteractiveAsync(HarnessApp app, AgentLoopAgent agent, bool startShell = false)
     {
         SetConsoleInteractive(true);
-        using var inputSource = CreateInputSource();
+        using var inputSource = CreateInputSource(app);
+        // 只有字节型输入源才让终端编码修饰键(Shift+Enter 才可能与 Enter 区分); 退出时必须复位。
+        var usesModifiedKeyModes = inputSource is { DecodesEscapeSequences: true };
+        if (usesModifiedKeyModes)
+            await WriteTerminalModesAsync(TerminalInputModes.Enable);
         var renderer = new AnsiRenderer();
         var grid = new CellGrid(DefaultColumns, DefaultRows);
         var forceFull = true;
@@ -275,12 +273,32 @@ public static class TuiRunner
         }
         finally
         {
+            if (usesModifiedKeyModes)
+                await WriteTerminalModesAsync(TerminalInputModes.Disable);
             SetConsoleInteractive(false);
         }
 
         var sessions = app.Ctx.Get<SessionStore>(SessionStore.ServiceName)!;
         await sessions.Flush(agent.Session);
         return 0;
+    }
+
+    /** 写终端输入模式序列: 输出被重定向时什么都没得写, 那不是错误。 */
+    private static async Task WriteTerminalModesAsync(string sequence)
+    {
+        try
+        {
+            if (Console.IsOutputRedirected)
+                return;
+            await Console.Out.WriteAsync(sequence);
+            await Console.Out.FlushAsync();
+        }
+        catch (IOException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     private static void DispatchInput(ChatWindow chat, TerminalInputEvent inputEvent, UiLayout layout)
@@ -295,8 +313,10 @@ public static class TuiRunner
             var mouse = inputEvent.Mouse!.Value;
             if (mouse.IsWheel)
                 chat.HandleMouseWheel(mouse.WheelDelta, mouse.X, mouse.Y, layout);
-            else if (mouse.IsMove)
+            else if (mouse.IsMove && mouse.Pressed)
                 chat.HandleMouseDrag(mouse.X, mouse.Y, layout);
+            else if (mouse.IsMove)
+                chat.HandleMouseMove(mouse.X, mouse.Y);
             else if (mouse.Pressed)
                 chat.HandleMouseClick(mouse.X, mouse.Y, layout);
             else
@@ -318,13 +338,29 @@ public static class TuiRunner
     }
 
     /**
-     * 输入源按平台选择: Unix 原始字节 + SGR 鼠标, Windows 控制台输入记录(ReadConsoleInputW)。
-     * 句柄不可用时返回 null, 调用方回退到 Console.ReadKey(无鼠标)。
+     * 输入源选择:
+     *   1) Windows 优先用 daemon 的输入旁路(原始终端字节) —— 控制台记录那条路拿不到修饰键编码与括号粘贴标记(见 DaemonInputReader);
+     *   2) 拿不到旁路(老 daemon、或不是 daemon 托管的会话)时 Windows 退回控制台记录, Unix 用 fd 0 原始读;
+     *   3) 都不行时返回 null, 调用方退回 Console.ReadKey(无鼠标)。
      */
-    private static ITerminalInputSource? CreateInputSource()
-        => OperatingSystem.IsWindows()
-            ? WindowsConsoleInputReader.TryCreate()
-            : new TerminalInputReader();
+    private static ITerminalInputSource? CreateInputSource(HarnessApp app)
+    {
+        var logger = app.Ctx.LoggerFor("tui");
+        if (OperatingSystem.IsWindows())
+        {
+            if (DaemonInputReader.TryOpen(out var daemon, out var reason))
+            {
+                logger.Info("terminal input: daemon byte channel");
+                return daemon;
+            }
+
+            // 退回记录路径意味着 Shift+Enter 与括号粘贴在这台机器上退化成旧行为(旧 daemon 不支持旁路), 值得留一条可查的日志。
+            logger.Warn($"terminal input: daemon byte channel unavailable ({reason}); falling back to console records");
+            return WindowsConsoleInputReader.TryCreate();
+        }
+
+        return new TerminalInputReader();
+    }
 
     private static int RunGpuSync(
         HarnessApp app,
@@ -489,3 +525,4 @@ public static class TuiRunner
         }
     }
 }
+

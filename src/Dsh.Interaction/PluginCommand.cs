@@ -1,3 +1,4 @@
+using Dsh.Boot;
 using Dsh.Runtime;
 using Dsh.Plugins;
 using System.Runtime.CompilerServices;
@@ -6,19 +7,44 @@ namespace Dsh.Interaction;
 
 public static class PluginCommand
 {
+    public readonly record struct Mutation(string Subcommand, string Target, string? ArtifactPath = null, bool Force = false);
+
+    public static Mutation? ParseMutationCommand(string input)
+    {
+        if (!input.StartsWith("/plugins", StringComparison.Ordinal)
+            || CommandsService.ParseCommand(input) is not { Name: "plugins" } command)
+            return null;
+        var arguments = command.Selector is { Length: > 0 } selector ? $"{selector}{command.RawInput}" : command.RawInput;
+        return ParseMutation(arguments.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries));
+    }
+
+    private static Mutation? ParseMutation(string[] tokens)
+    {
+        if (tokens.Length < 2) return null;
+        return tokens[0] switch
+        {
+            "add" => new("add", string.Join(' ', tokens.Skip(1)).Trim()),
+            "remove" when tokens.Skip(1).FirstOrDefault(token => token != "--force") is { } package
+                => new("remove", package, Force: tokens.Contains("--force", StringComparer.Ordinal)),
+            "enable" or "disable" => new(tokens[0], tokens[1]),
+            "reload" => new("reload", tokens[1], tokens.Length > 2 ? string.Join(' ', tokens.Skip(2)).Trim() : null),
+            _ => null,
+        };
+    }
+
     public static IDisposable Register(Context ctx, PluginCatalog catalog)
     {
         var commands = ctx.Get<CommandsService>(CommandsService.ServiceName, false)!;
         return commands.Register(new CommandDefinition
         {
             Name = "plugins",
-            Description = "List, add, remove, disable, or enable DSH plugin modules and set their write permission",
+            Description = "List, add, remove, disable, or enable DSH plugin modules and set their read, write, or network permissions",
             Input = new CommandInputDescriptor($"list | add <pkg|path> | {PackageOps}"),
             Subcommands = MenuSubcommands,
             Handler = invocation =>
             {
                 var tokens = invocation.RawInput.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                var manager = ctx.Get<IPluginManager>("pluginManager", false);
+                var manager = ctx.Get<HarnessPluginManager>("pluginManager", false);
                 if (tokens.Length == 0 || tokens[0] == "list")
                 {
                     var names = (manager?.PackageNames ?? catalog.PackageNames)
@@ -49,19 +75,16 @@ public static class PluginCommand
                     return Task.FromResult<CommandResult>(
                         new CommandResult.Error("plugin manager is not available"));
                 }
+                if (ParseMutation(tokens) is { } mutation)
+                    return ExecuteMutationAsync(manager, mutation);
                 switch (tokens[0])
                 {
-                    case "add" when tokens.Length > 1:
-                        return RunAsync(manager.AddAsync(string.Join(' ', tokens.Skip(1)).Trim()));
-                    case "remove" when tokens.Skip(1).FirstOrDefault(token => token != "--force") is { } package:
-                        return RunAsync(manager.RemoveAsync(package, tokens.Contains("--force", StringComparer.Ordinal)));
-                    case "disable" when tokens.Length > 1:
-                        return RunAsync(manager.DisableAsync(tokens[1]));
-                    case "enable" when tokens.Length > 1:
-                        return RunAsync(manager.EnableAsync(tokens[1]));
+                    case BanRead or EnableRead when tokens.Length > 1:
+                        return RunAsync(manager.SetPermissionAsync(tokens[1], PluginPermission.Read, allowed: tokens[0] == EnableRead));
                     case BanWrite or EnableWrite when tokens.Length > 1:
-                        return Task.FromResult<CommandResult>(new CommandResult.Success(
-                            manager.SetPermission(tokens[1], PluginPermission.Write, allowed: tokens[0] == EnableWrite)));
+                        return RunAsync(manager.SetPermissionAsync(tokens[1], PluginPermission.Write, allowed: tokens[0] == EnableWrite));
+                    case BanNetwork or EnableNetwork when tokens.Length > 1:
+                        return RunAsync(manager.SetPermissionAsync(tokens[1], PluginPermission.Network, allowed: tokens[0] == EnableNetwork));
                     default:
                         return Task.FromResult<CommandResult>(
                             new CommandResult.Error($"usage: /plugins list | doctor | add <pkg|path> | {PackageOps}"));
@@ -70,9 +93,24 @@ public static class PluginCommand
         });
     }
 
+    private static Task<CommandResult> ExecuteMutationAsync(HarnessPluginManager manager, Mutation mutation)
+        => RunAsync(mutation.Subcommand switch
+        {
+            "add" => manager.AddAsync(mutation.Target),
+            "remove" => manager.RemoveAsync(mutation.Target, mutation.Force),
+            "disable" => manager.DisableAsync(mutation.Target),
+            "enable" => manager.EnableAsync(mutation.Target),
+            "reload" => manager.ReloadAsync(mutation.Target, mutation.ArtifactPath),
+            _ => throw new ArgumentOutOfRangeException(nameof(mutation)),
+        });
+
+    private const string BanRead = "ban_read";
+    private const string EnableRead = "enable_read";
     private const string BanWrite = "ban_write";
     private const string EnableWrite = "enable_write";
-    private const string PackageOps = $"remove <pkg> [--force] | disable <pkg> | enable <pkg> | {BanWrite} <pkg> | {EnableWrite} <pkg>";
+    private const string BanNetwork = "ban_network";
+    private const string EnableNetwork = "enable_network";
+    private const string PackageOps = $"remove <pkg> [--force] | disable <pkg> | enable <pkg> | reload <pkg> [path] | {BanRead} <pkg> | {EnableRead} <pkg> | {BanWrite} <pkg> | {EnableWrite} <pkg> | {BanNetwork} <pkg> | {EnableNetwork} <pkg>";
 
     private static string Ops => RuntimeFeature.IsDynamicCodeSupported
         ? $"ops: list | doctor | add <pkg|path> | {PackageOps}"
@@ -93,8 +131,14 @@ public static class PluginCommand
                 new CommandDescriptor("remove", "Uninstall a plugin", ArgumentSchemas: [package]),
                 new CommandDescriptor("disable", "Disable a plugin", ArgumentSchemas: [package]),
                 new CommandDescriptor("enable", "Enable a plugin", ArgumentSchemas: [package]),
-                new CommandDescriptor(BanWrite, "Deny a plugin write access (permissions.write: false)", ArgumentSchemas: [package]),
-                new CommandDescriptor(EnableWrite, "Allow a plugin write access (permissions.write: true)", ArgumentSchemas: [package]),
+                new CommandDescriptor("reload", "Reload a plugin in place or from a new library path",
+                    ArgumentSchemas: [package, new CommandArgumentSchema("path", "text", "Optional updated plugin library path", Required: false)]),
+                new CommandDescriptor(BanRead, "Deny reads through the sandbox broker", ArgumentSchemas: [package]),
+                new CommandDescriptor(EnableRead, "Allow reads through the sandbox broker", ArgumentSchemas: [package]),
+                new CommandDescriptor(BanWrite, "Deny writes through the sandbox broker", ArgumentSchemas: [package]),
+                new CommandDescriptor(EnableWrite, "Allow writes through the sandbox broker", ArgumentSchemas: [package]),
+                new CommandDescriptor(BanNetwork, "Deny network access through the sandbox broker", ArgumentSchemas: [package]),
+                new CommandDescriptor(EnableNetwork, "Allow network access through the sandbox broker", ArgumentSchemas: [package]),
             ];
         }
     }

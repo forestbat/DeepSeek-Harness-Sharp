@@ -15,6 +15,11 @@ namespace Dsh.Tui;
  */
 internal sealed class ShellPane : ITuiPane
 {
+    /** 终端内容来自 PTY 字节流, 与事件序号无关: 重编号/回退都不需要重画。 */
+    public void RedrawFromLog()
+    {
+    }
+
     private readonly ChatWindow _window;
     private readonly ScrollWheel _wheel = new();
     private readonly ITerminalBacking? _backing;
@@ -40,6 +45,7 @@ internal sealed class ShellPane : ITuiPane
         _backing = backing;
         LayerPtyId = layerPtyId;
         _screen = new VtScreen(Math.Max(1, width), Math.Max(1, height));
+        _screen.Reply += reply => EnqueueWrite(System.Text.Encoding.UTF8.GetBytes(reply));
         Id = id;
         StatusText = layerPtyId is { Length: > 0 }
             ? $"[pty {layerPtyId}] 层 - {window.KeyBindings.Keys(TuiAction.Overview)} 总览 - {window.KeyBindings.Keys(TuiAction.PrevSession, TuiAction.NextSession)} 切该 pty 的会话 - {window.KeyBindings.Keys(TuiAction.Detach)} 离开 DSH"

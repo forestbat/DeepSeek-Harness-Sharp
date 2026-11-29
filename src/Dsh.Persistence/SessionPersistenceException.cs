@@ -13,6 +13,10 @@ public static class SessionErrorCodes
     public const string Corruption = "SessionCorruption";
     public const string NotFound = "SessionNotFound";
     public const string ReadOnly = "SessionReadOnly";
+    /** 发号票此刻在别人手里: 下一次写会重试, 不是终局。 */
+    public const string WriteBusy = "SessionWriteBusy";
+    /** 这一批的号被别人的写者接管过: 按日志重编号后照常写。 */
+    public const string NumberStale = "SessionNumberStale";
 }
 
 public abstract class SessionPersistenceException : Exception
@@ -64,6 +68,30 @@ public sealed class SessionPersistenceCorruptionException(string message, Except
     : SessionPersistenceException(message, innerException)
 {
     public override string Code => SessionErrorCodes.Corruption;
+}
+
+/**
+ * 这一批的号已经过期: 日志末尾比我们发号时更靠后(别的写者接管了号并写进日志)。
+ *
+ * 这不是"忙"也不是损坏: 正确反应是按 `StartSeq` 把这批事件重编号后照常写进去,
+ * 未落盘的那一段也只是换号, 一条都不丢。
+ */
+public sealed class SessionNumberStaleException(long startSeq, long got) : SessionPersistenceException(
+    $"this batch starts at {got} but the log already holds {startSeq} event(s); renumbering to the log")
+{
+    public long StartSeq { get; } = startSeq;
+    public override string Code => SessionErrorCodes.NumberStale;
+}
+
+/**
+ * 发号权此刻不在自己手里(别的写者正持着这张票): **不是**失权, 更不是报废。
+ *
+ * 正确反应是"这一次先别写, 下次再试": 票有明确的到期时刻, 到期它自己就失效, 不需要任何人判死。
+ */
+public sealed class SessionWriteBusyException(int pid, string message)
+    : SessionPersistenceException($"session write ticket is held by pid {pid}: {message}")
+{
+    public override string Code => SessionErrorCodes.WriteBusy;
 }
 
 public sealed record SessionLocation(string Kind, string Path);

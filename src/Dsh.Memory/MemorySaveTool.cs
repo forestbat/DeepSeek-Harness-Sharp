@@ -3,6 +3,8 @@ using System.Text.Json.Nodes;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Runtime;
+using Dsh.Agent;
+using Dsh.Safety;
 
 namespace Dsh.Memory;
 
@@ -27,14 +29,18 @@ public static class MemorySaveTool
         + "or skip (decline out-of-scope content). "
         + "Records are timestamped automatically; the injected index is capped at 8192 bytes, so read the memory file directly when you need full content.";
 
-    public static IDisposable Register(Context ctx, Func<ToolRunContext, ProjectMemory> resolve)
+    public static IDisposable Register(Context ctx, Func<string?, ProjectMemory> resolve)
     {
         var tools = ctx.Get<ToolRuntime>(ToolRuntime.ServiceName)!;
         var systemPrompt = ctx.Get<SystemPrompt>(SystemPrompt.ServiceName)!;
-        var section = systemPrompt.Section(PromptSection.Literal("tool:memory_save", SectionText));
+        var section = systemPrompt.Section(new PromptSection(
+            "tool:memory_save",
+            context => resolve(context.Agent?.Session.Header.Cwd).IsEnabled ? SectionText : "",
+            Dynamic: true));
         var registration = tools.Register(new ToolDefinition
         {
             Name = ToolName,
+            MediatesFileAccess = true,
             Description = "Record-level operations on the project memory: remember, correct, forget (by key(s) or text query), or skip.",
             Parameters = JsonNode.Parse("""
                 {
@@ -75,17 +81,24 @@ public static class MemorySaveTool
                     }
                     """)!.AsObject(),
                 (_, value) => RenderResult(value)),
-            Execute = (args, exec) => Execute(args, exec, resolve(exec)),
+            Execute = (args, exec) => Execute(ctx, args, exec, resolve(exec.Agent?.Session.Header.Cwd)),
         });
         return new Registration(registration, section);
     }
 
     private static async Task<object?> Execute(
+        Context ctx,
         JsonElement args,
         ToolRunContext exec,
         ProjectMemory memory)
     {
-        var action = args.TryGetProperty("action", out var actionElement) ? actionElement.GetString() : null;
+        var fileBacked = memory.Store is FileMemoryStore;
+        var fileEnabled = fileBacked && memory.IsEnabled;
+        var action = fileEnabled && args.TryGetProperty("action", out var fileAction) ? fileAction.GetString() : null;
+        await SafetyBoundary.AuthorizeInvocationAsync(ctx, exec, fileEnabled && action != "skip", exec.Signal).ConfigureAwait(false);
+        if (fileBacked ? !fileEnabled : !memory.IsEnabled)
+            return new MemorySaveResult("skip", [], [], 0, false, false, "project memory is off; run /memory on");
+        if (!fileBacked) action = args.TryGetProperty("action", out var actionElement) ? actionElement.GetString() : null;
         var key = GetString(args, "key");
         var text = GetString(args, "text");
         var section = GetString(args, "section");
@@ -97,15 +110,15 @@ public static class MemorySaveTool
             case "remember":
                 Require(key, "key", action);
                 Require(text, "text", action);
-                var remembered = await memory.RememberAsync(key!, text!, section, "tool", exec.Signal);
+                var remembered = await memory.RememberAsync(key!, text!, section, "tool", exec.Signal, exec);
                 return new MemorySaveResult("remember", [remembered.Key], [remembered.Section], 1, remembered.Replaced, false);
             case "correct":
                 Require(key, "key", action);
                 Require(text, "text", action);
-                var corrected = await memory.CorrectAsync(key!, text!, "tool", exec.Signal);
+                var corrected = await memory.CorrectAsync(key!, text!, "tool", exec.Signal, exec);
                 return new MemorySaveResult("correct", [corrected.Key], [corrected.Section], 1, corrected.Replaced, false);
             case "forget":
-                var forgotten = await memory.ForgetAsync(BuildForgetRequest(key, keys, query, section, dryRun), "tool", exec.Signal);
+                var forgotten = await memory.ForgetAsync(BuildForgetRequest(key, keys, query, section, dryRun), "tool", exec.Signal, exec);
                 return new MemorySaveResult("forget", forgotten.Keys, forgotten.Sections, forgotten.Count, false, forgotten.DryRun);
             case "skip":
                 var reason = GetString(args, "reason");

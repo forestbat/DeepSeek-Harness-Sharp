@@ -1,4 +1,5 @@
 using YamlDotNet.Serialization;
+using Dsh.Runtime;
 
 namespace Dsh.Boot;
 
@@ -17,6 +18,7 @@ namespace Dsh.Boot;
 [YamlSerializable(typeof(LoggingSettings))]
 [YamlSerializable(typeof(StorageSettings))]
 [YamlSerializable(typeof(ToolResultsSettings))]
+[YamlSerializable(typeof(SessionStoreSettings))]
 [YamlSerializable(typeof(FleetSettings))]
 [YamlSerializable(typeof(MachineSettings))]
 [YamlSerializable(typeof(OutboundTunnelSettings))]
@@ -24,6 +26,11 @@ namespace Dsh.Boot;
 [YamlSerializable(typeof(NetworkSettings))]
 [YamlSerializable(typeof(OutboundProxySettings))]
 [YamlSerializable(typeof(SandboxSettings))]
+[YamlSerializable(typeof(ScriptsSettings))]
+[YamlSerializable(typeof(ScriptPermissions))]
+[YamlSerializable(typeof(PermissionRules))]
+[YamlSerializable(typeof(PermissionMatcher))]
+[YamlSerializable(typeof(ToolsSettings))]
 [YamlSerializable(typeof(ExternalEditorDefinition))]
 public partial class DshYamlStaticContext : StaticContext
 {

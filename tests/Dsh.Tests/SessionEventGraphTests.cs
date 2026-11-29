@@ -11,12 +11,14 @@ using Dsh.Runtime.Events;
 using Dsh.SessionGraph;
 using Dsh.Subagent;
 using Dsh.Workflow;
+using Dsh.Subprocess;
+using Dsh.Agent;
 
 namespace Dsh.Tests;
 
 /**
  * 事件图组件测试: 会话日志一律由真实写入路径产生(agent 循环 + 工具/审批/命令/压缩/子代理/工作流/fork),
- * 再从 ISessionEventGraph 读出节点与边; LLM 由脚本化适配器按顺序应答。
+ * 再从 SessionEventGraphService 读出节点与边; LLM 由脚本化适配器按顺序应答。
  */
 public sealed class SessionEventGraphTests : IDisposable
 {
@@ -103,7 +105,6 @@ public sealed class SessionEventGraphTests : IDisposable
             Ctx.Provide(ISessionPersistence.ServiceName, PersistenceReads);
             var graph = new SessionEventGraphService(Ctx);
             Graph = graph;
-            _owned.Add(graph);
             RegisterProbeTool();
             llm.RegisterAdapter([Provider], new ScriptedAdapter(script));
         }
@@ -117,7 +118,7 @@ public sealed class SessionEventGraphTests : IDisposable
         public ToolResultPruner Pruner { get; }
         public JsonlSessionPersistence Persistence { get; }
         public CountingPersistence PersistenceReads { get; }
-        public ISessionEventGraph Graph { get; }
+        public SessionEventGraphService Graph { get; }
 
         /** probe 工具回显参数里的 text, 且每次执行前都要审批(自动批准), 让日志里出现审批配对。 */
         private void RegisterProbeTool()
@@ -173,6 +174,7 @@ public sealed class SessionEventGraphTests : IDisposable
         }
         public void Rename(SessionId id, string title) => inner.Rename(id, title);
         public void Delete(SessionId id) => inner.Delete(id);
+        public long StoredEventCount(SessionId id) => inner.StoredEventCount(id);
     }
 
     private static IReadOnlyList<StreamChunk> TextAnswer(string text) =>
@@ -210,11 +212,11 @@ public sealed class SessionEventGraphTests : IDisposable
     private static long ResultSeq(Session session, string callId)
         => session.SnapshotEvents().First(e => e.Data is ToolResultPayload payload && payload.Message.ToolSource.CallId.Value == callId).Seq;
 
-    private static IReadOnlyList<SessionEventEdge> Edges(ISessionEventGraph graph, SessionId session, long seq, SessionEventEdgeKind kind)
+    private static IReadOnlyList<SessionEventEdge> Edges(SessionEventGraphService graph, SessionId session, long seq, SessionEventEdgeKind kind)
         => [.. graph.EdgesFrom(session, seq).Where(edge => edge.Kind == kind)];
 
     /** 两张图在 [0, count) 上的节点(surface)与出边逐条一致。 */
-    private static void AssertSameGraph(ISessionEventGraph graph, SessionId expected, SessionId actual, long count)
+    private static void AssertSameGraph(SessionEventGraphService graph, SessionId expected, SessionId actual, long count)
     {
         for (var seq = 0L; seq < count; seq++)
         {
@@ -491,56 +493,6 @@ public sealed class SessionEventGraphTests : IDisposable
         var session = agent.Session;
         var secondResult = ResultSeq(session, "call-two");
         Assert.Contains(new SessionEventEdge(SessionEventEdgeKind.ResultOf, secondResult, CallSeq(session, "call-two")), graph.EdgesFrom(agent.Id, secondResult));
-        var rebuilt = fixture.ForkThrough(session, session.Seq - 1);
-        AssertSameGraph(graph, agent.Id, rebuilt, session.Seq);
-    }
-
-    /** 跑完四轮对话后执行 /compact, 返回压缩遮蔽的节点与 command/run 的 seq(截断到这里即撤销压缩)。 */
-    private static async Task<(AgentLoopAgent Agent, IReadOnlyList<long> Shadowed, long CommandRun)> CompactedAgent(Fixture fixture, string id)
-    {
-        var agent = await fixture.CreateAgent(id);
-        foreach (var turn in CompactableTurns)
-            await RunTurn(agent, turn);
-        await fixture.Commands.Execute(agent, "/compact", TestContext.Current.CancellationToken);
-        var session = agent.Session;
-        var shadowed = ((CompactionSummaryPayload)session.EventAt(SeqOf<CompactionSummaryPayload>(session))!.Data).ShadowedSeqs;
-        Assert.Equal(SessionEventSurface.Shadowed, fixture.Graph.Node(agent.Id, shadowed[0])?.Surface);
-        return (agent, shadowed, SeqOf<CommandRunPayload>(session));
-    }
-
-    [Fact]
-    public async Task Truncation_RestoresShadowedNodes_AndDropsRemovedEvents()
-    {
-        using var fixture = new Fixture(_directory, CompactableTurns.Select(_ => Reply(new string('x', 200))));
-        var (agent, shadowed, commandRun) = await CompactedAgent(fixture, "graph-truncate");
-
-        Assert.True(agent.Session.TryTruncateTo(commandRun));
-
-        var graph = fixture.Graph;
-        Assert.All(shadowed, seq => Assert.Equal(SessionEventSurface.Current, graph.Node(agent.Id, seq)?.Surface));
-        Assert.All(shadowed, seq => Assert.Empty(graph.EdgesTo(agent.Id, seq)));
-        Assert.Null(graph.Node(agent.Id, commandRun));
-    }
-
-    /** 截断后不经查询就长回超过原长度: 只能靠截断通知发现旧图已不是日志前缀。 */
-    [Fact]
-    public async Task Truncation_ThenRegrowth_ReusesSeqsWithoutStaleEdges()
-    {
-        var script = CompactableTurns.Select(_ => Reply(new string('x', 200))).ToList();
-        script.AddRange([Probe("call-after-revert", "after"), Reply("after done")]);
-        using var fixture = new Fixture(_directory, script);
-        var (agent, shadowed, commandRun) = await CompactedAgent(fixture, "graph-regrow");
-        var session = agent.Session;
-        var lengthBeforeRevert = session.Seq;
-
-        Assert.True(session.TryTruncateTo(commandRun));
-        await RunTurn(agent, "after revert");
-
-        Assert.True(session.Seq > lengthBeforeRevert);
-        var graph = fixture.Graph;
-        Assert.All(shadowed, seq => Assert.Equal(SessionEventSurface.Current, graph.Node(agent.Id, seq)?.Surface));
-        var result = ResultSeq(session, "call-after-revert");
-        Assert.Contains(new SessionEventEdge(SessionEventEdgeKind.ResultOf, result, CallSeq(session, "call-after-revert")), graph.EdgesFrom(agent.Id, result));
         var rebuilt = fixture.ForkThrough(session, session.Seq - 1);
         AssertSameGraph(graph, agent.Id, rebuilt, session.Seq);
     }

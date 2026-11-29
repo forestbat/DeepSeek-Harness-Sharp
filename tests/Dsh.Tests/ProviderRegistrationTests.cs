@@ -20,7 +20,7 @@ public sealed class ProviderRegistrationTests
                   baseUrl: https://example.invalid
                   apiKeyEnv: DSH_TEST_MISSING_KEY
             """);
-        using var app = await HarnessComposer.Compose(new HarnessOptions(home.Home, home.Root));
+        using var app = await HarnessComposer.Compose(new HarnessOptions(home.Home, home.Root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
 
         var llm = app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!;
         Assert.Empty(llm.ListProviders());
@@ -40,7 +40,7 @@ public sealed class ProviderRegistrationTests
                   baseUrl: https://example.invalid
                   apiKey: sk-test
             """);
-        using var app = await HarnessComposer.Compose(new HarnessOptions(home.Home, home.Root));
+        using var app = await HarnessComposer.Compose(new HarnessOptions(home.Home, home.Root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
 
         var llm = app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!;
         var provider = Assert.Single(llm.ListProviders());
@@ -59,7 +59,7 @@ public sealed class ProviderRegistrationTests
                   baseUrl: https://example.invalid
                   apiKey: sk-test
             """);
-        using var app = await HarnessComposer.Compose(new HarnessOptions(home.Home, home.Root));
+        using var app = await HarnessComposer.Compose(new HarnessOptions(home.Home, home.Root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
 
         var llm = app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!;
         Assert.Empty(llm.ListProviders());
@@ -77,15 +77,16 @@ public sealed class ProviderRegistrationTests
                   baseUrl: https://example.invalid
                   apiKey: sk-test
             """);
-        using var app = await HarnessComposer.Compose(new HarnessOptions(home.Home, home.Root));
+        using var app = await HarnessComposer.Compose(new HarnessOptions(home.Home, home.Root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
 
         var llm = app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!;
         Assert.Equal("no-type", Assert.Single(llm.ListProviders()).Id);
         Assert.DoesNotContain(app.Ctx.Root.Logger.Buffer, message => message.Text.Contains("no adapter plugin serves type"));
     }
 
+    /** deepseek 的模型清单只来自端点 /models: 静态目录已删除, 因此没网络时一个模型都不该冒出来。 */
     [Fact]
-    public async Task Compose_ExplicitDeepSeekTypeUsesDeepSeekCatalog()
+    public async Task Compose_DeepSeekTypeTakesModelsFromTheEndpointOnly()
     {
         using var home = new TestHome("""
             providers:
@@ -93,12 +94,13 @@ public sealed class ProviderRegistrationTests
                 type: deepseek
                 options:
                   apiKey: sk-test
+                  baseUrl: https://example.invalid
             """);
-        using var app = await HarnessComposer.Compose(new HarnessOptions(home.Home, home.Root));
+        using var app = await HarnessComposer.Compose(new HarnessOptions(home.Home, home.Root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
 
         var llm = app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!;
         Assert.Equal("ds", Assert.Single(llm.ListProviders()).Id);
-        Assert.Contains(llm.ListModels("ds"), model => model.Id == "deepseek-v4-flash");
+        Assert.Empty(llm.ListModels("ds"));
     }
 
     [Fact]
@@ -110,7 +112,7 @@ public sealed class ProviderRegistrationTests
             home.Root,
             Provider: "cli-provider",
             BaseUrl: "https://example.invalid",
-            ApiKey: "sk-test"));
+            ApiKey: "sk-test"), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
 
         var llm = app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!;
         var provider = Assert.Single(llm.ListProviders());
@@ -122,7 +124,7 @@ public sealed class ProviderRegistrationTests
     public async Task Compose_NoProvidersStartsAndFailsOnlyAtCallTime()
     {
         using var home = new TestHome("plugins: {}\n");
-        using var app = await HarnessComposer.Compose(new HarnessOptions(home.Home, home.Root));
+        using var app = await HarnessComposer.Compose(new HarnessOptions(home.Home, home.Root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
 
         var llm = app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!;
         Assert.Empty(llm.ListProviders());

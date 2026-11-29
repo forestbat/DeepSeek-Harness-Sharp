@@ -1,5 +1,6 @@
 using Dsh.Runtime;
 using Dsh.Core;
+using Dsh.Agent;
 
 namespace Dsh.PtyTerminal;
 
@@ -238,6 +239,7 @@ public sealed class TerminalSessionService : Service
         public TerminalError? AbortError => Pending.AbortError;
         public required Action<Exception?> Release { get; init; }
     }
+
 
     private void AssertActive()
     {

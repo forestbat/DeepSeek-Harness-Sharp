@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Dsh.Llm;
 
 namespace Dsh.Core;
 
@@ -19,6 +20,9 @@ namespace Dsh.Core;
 [JsonSerializable(typeof(AssistantMessagePayload))]
 [JsonSerializable(typeof(ToolCallPayload))]
 [JsonSerializable(typeof(ToolResultPayload))]
+[JsonSerializable(typeof(ToolDisclosedPayload))]
+[JsonSerializable(typeof(FileChangedPayload))]
+[JsonSerializable(typeof(SafetyDecisionAuditPayload))]
 [JsonSerializable(typeof(RequestHeaderPayload))]
 [JsonSerializable(typeof(RequestContextPayload))]
 [JsonSerializable(typeof(SessionEndSeedPayload))]
@@ -27,6 +31,7 @@ namespace Dsh.Core;
 [JsonSerializable(typeof(WorkingDirectoryChangedPayload))]
 [JsonSerializable(typeof(ToolResultErrorInfo))]
 [JsonSerializable(typeof(EpochHeader))]
+[JsonSerializable(typeof(SurfaceFoldMeta))]
 [JsonSerializable(typeof(LlmCallConfigAdapterDefaults))]
 [JsonSerializable(typeof(SurfaceOp))]
 [JsonSerializable(typeof(SurfaceOp.Append))]
@@ -46,10 +51,9 @@ namespace Dsh.Core;
 [JsonSerializable(typeof(AgentCancelCause.Disposed))]
 [JsonSerializable(typeof(AgentCancelCause.Legacy))]
 [JsonSerializable(typeof(SessionHeader))]
-[JsonSerializable(typeof(MemoryAuditEntry))]
 [JsonSerializable(typeof(IReadOnlyList<long>))]
 [JsonSerializable(typeof(JsonElement))]
-internal sealed partial class DshCoreJsonContext : JsonSerializerContext
+public sealed partial class DshCoreJsonContext : JsonSerializerContext
 {
 }
 

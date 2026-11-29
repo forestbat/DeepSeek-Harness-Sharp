@@ -4,6 +4,8 @@ using System.Text.Json.Nodes;
 using Dsh.Runtime;
 using Dsh.Core;
 using Dsh.Llm;
+using Dsh.Agent;
+using Dsh.Safety;
 
 namespace Dsh.Tools;
 
@@ -13,7 +15,7 @@ public static class EditTool
 {
     public const string ToolName = "edit";
 
-    private const string SectionText = "Use the edit tool for targeted changes to existing UTF-8 text files. It replaces literal old_string with new_string; by default old_string must appear exactly once. If old_string appears multiple times, provide a more specific old_string or set replace_all to true. Read the file first (the default fs-observation-policy requires it), unless you just created or edited it in this session.";
+    private const string SectionText = "Read a file before editing it (the default fs-observation-policy requires it), unless you just created or edited it in this session.";
 
     public static IDisposable Register(Context ctx)
     {
@@ -23,6 +25,7 @@ public static class EditTool
         var registration = tools.Register(new ToolDefinition
         {
             Name = ToolName,
+            MediatesFileAccess = true,
             Description = "Edit an existing UTF-8 text file by replacing literal text.",
             Parameters = ToolSchemas.ObjectSchema(
                 new Dictionary<string, System.Text.Json.Nodes.JsonObject>
@@ -98,22 +101,12 @@ public static class EditTool
         exec.Signal.ThrowIfCancellationRequested();
         if (!File.Exists(target))
             throw new HarnessException($"file not found: \"{target}\"", "FS_NOT_FOUND");
-        var raw = await File.ReadAllTextAsync(target, new UTF8Encoding(false, false), exec.Signal);
+        var raw = await SafetyFileAccess.ReadTextAsync(target, exec, settings: new SettingsApproval()).ConfigureAwait(false);
         var lineEndings = DetectLineEndings(raw);
         var content = NormalizeLineEndings(raw);
         var (edited, _) = ApplyLiteralEdit(content, oldString, newString, replaceAll, target);
         var written = RestoreLineEndings(edited, lineEndings);
-        var tempPath = $"{target}.{Guid.NewGuid():N}.tmp";
-        try
-        {
-            await File.WriteAllTextAsync(tempPath, written, new UTF8Encoding(false, false), exec.Signal);
-            File.Move(tempPath, target, true);
-        }
-        finally
-        {
-            if (File.Exists(tempPath))
-                File.Delete(tempPath);
-        }
+        await SettingsMutation.WriteTextAsync(target, raw, written, exec).ConfigureAwait(false);
         return new EditResultValue(target, content, edited);
     }
 

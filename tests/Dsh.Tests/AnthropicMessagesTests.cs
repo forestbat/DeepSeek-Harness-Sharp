@@ -133,6 +133,37 @@ public class AnthropicMessagesTests
         Assert.Null(adapter.ResolveModel("not-in-models-dev").InputModalities);
     }
 
+    /** 上下文窗口是自动压缩的阈值来源: 目录里有 limit.context 就报出来, 没有则留未知。 */
+    [Fact]
+    public void ResolveModel_Reports_ModelsDev_ContextWindow()
+    {
+        var adapter = Adapter(new ScriptedHandler(ToolTurnSse));
+
+        Assert.Equal(200_000, adapter.ResolveModel("claude-haiku-4-5").ContextWindow);
+        Assert.Null(adapter.ResolveModel("not-in-models-dev").ContextWindow);
+    }
+
+    /** Anthropic 只在显式 cache_control 断点处建立前缀缓存: 断点必须落在系统提示与最后一条消息的最后一个块上。 */
+    [Fact]
+    public async Task CacheBreakpoints_MarkSystemAndLastMessageBlock()
+    {
+        var handler = new ScriptedHandler(ToolTurnSse);
+        var options = Options(
+        [
+            MessageFactory.CreateSystemMessage([new TextBlock("persona")], new PluginMessageSource("test")),
+            MessageFactory.CreateUserText("hi"),
+        ]);
+
+        await Drain(Adapter(handler), options);
+
+        using var body = JsonDocument.Parse(handler.Bodies[0]);
+        Assert.Equal("ephemeral",
+            body.RootElement.GetProperty("system")[0].GetProperty("cache_control").GetProperty("type").GetString());
+        var messages = body.RootElement.GetProperty("messages");
+        var lastBlock = messages[messages.GetArrayLength() - 1].GetProperty("content")[0];
+        Assert.Equal("ephemeral", lastBlock.GetProperty("cache_control").GetProperty("type").GetString());
+    }
+
     private static AnthropicAdapter Adapter(HttpMessageHandler handler)
         => new("anthropic", "https://example.invalid", "sk-test", [Model], new HttpClient(handler));
 
