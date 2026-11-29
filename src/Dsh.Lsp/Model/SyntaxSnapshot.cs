@@ -1,4 +1,4 @@
-﻿using Dsh.Lsp.Protocol;
+using Dsh.Lsp.Protocol;
 
 namespace Dsh.Lsp.Model;
 
@@ -20,7 +20,8 @@ public sealed record SyntaxNode(
     int DocumentVersion = 0,
     string? Provenance = null,
     string? ParentId = null,
-    string? Id = null)
+    string? Id = null,
+    LspPosition? CallSiteStart = null)
 {
     public string Kind => LspSymbolKinds.Name(SymbolKind);
 

@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Model;
@@ -10,7 +10,8 @@ namespace Dsh.Lsp.Client;
 public sealed class LspOperations(
     ILspRequestChannel channel,
     LspCapabilityProfile capabilities,
-    Func<string, bool>? isSupported = null)
+    Func<string, bool>? isSupported = null,
+    Func<string, LspWirePositions?>? positionsFor = null)
 {
     private bool Supported(string method) => isSupported?.Invoke(method) ?? capabilities.Supports(method);
 
@@ -25,7 +26,7 @@ public sealed class LspOperations(
             .ConfigureAwait(false);
         return LspJson.Items(result)
             .Select(item => new DocumentHighlightFact(
-                LspJson.Range(LspJson.Property(item, "range")) ?? EmptyRange(),
+                ToInternal(uri, LspJson.Range(LspJson.Property(item, "range"))) ?? EmptyRange(),
                 HighlightKind(LspJson.Int32(item, "kind"))))
             .ToArray();
     }
@@ -43,7 +44,7 @@ public sealed class LspOperations(
             return null;
         if (value.ValueKind == JsonValueKind.Object)
         {
-            var range = LspJson.Range(LspJson.Property(value, "range"));
+            var range = ToInternal(uri, LspJson.Range(LspJson.Property(value, "range")));
             return range is null
                 ? null
                 : new RenameTarget(range.Value, LspJson.String(value, "placeholder") ?? string.Empty);
@@ -53,7 +54,7 @@ public sealed class LspOperations(
             return null;
         var positions = value.EnumerateArray().ToArray();
         return new RenameTarget(
-            new LspRange(LspJson.Position(positions[0]), LspJson.Position(positions[1])),
+            ToInternal(uri, new LspRange(LspJson.Position(positions[0]), LspJson.Position(positions[1]))),
             string.Empty);
     }
 
@@ -69,7 +70,7 @@ public sealed class LspOperations(
         parameters["newName"] = newName;
         var result = await channel.RequestAsync("textDocument/rename", parameters, cancellationToken)
             .ConfigureAwait(false);
-        return ParseWorkspaceEdit(result);
+        return ParseWorkspaceEdit(result, positionsFor);
     }
 
     public async Task<IReadOnlyList<CodeActionFact>> CodeActionsAsync(
@@ -87,10 +88,10 @@ public sealed class LspOperations(
         var result = await channel.RequestAsync("textDocument/codeAction", new JsonObject
         {
             ["textDocument"] = LspJson.TextDocumentNode(uri),
-            ["range"] = LspJson.RangeNode(range),
+            ["range"] = LspJson.RangeNode(positionsFor?.Invoke(uri)?.ToWire(range) ?? range),
             ["context"] = context,
         }, cancellationToken).ConfigureAwait(false);
-        return ParseCodeActions(result);
+        return ParseCodeActions(result, positionsFor);
     }
 
     public async Task<CodeActionFact?> ResolveCodeActionAsync(
@@ -122,7 +123,9 @@ public sealed class LspOperations(
         return WorkspaceSymbols(result);
     }
 
-    public static WorkspaceEditFact? ParseWorkspaceEdit(JsonElement? result)
+    public static WorkspaceEditFact? ParseWorkspaceEdit(
+        JsonElement? result,
+        Func<string, LspWirePositions?>? positionsFor = null)
     {
         if (result is not { } value || value.ValueKind != JsonValueKind.Object)
             return null;
@@ -130,7 +133,7 @@ public sealed class LspOperations(
         if (LspJson.Property(value, "changes") is { ValueKind: JsonValueKind.Object } changes)
         {
             foreach (var property in changes.EnumerateObject())
-                AddDocument(documents, property.Name, property.Value);
+                AddDocument(documents, property.Name, property.Value, positionsFor?.Invoke(property.Name));
         }
 
         var operations = new List<WorkspaceFileOperation>();
@@ -166,13 +169,20 @@ public sealed class LspOperations(
 
             var uri = LspJson.String(LspJson.Property(change, "textDocument"), "uri");
             if (uri is not null)
-                AddDocument(documents, uri, LspJson.Property(change, "edits"), LspJson.Int32(LspJson.Property(change, "textDocument"), "version"));
+                AddDocument(
+                    documents,
+                    uri,
+                    LspJson.Property(change, "edits"),
+                    positionsFor?.Invoke(uri),
+                    LspJson.Int32(LspJson.Property(change, "textDocument"), "version"));
         }
 
         return documents.Count == 0 && operations.Count == 0 ? null : new WorkspaceEditFact(documents, operations);
     }
 
-    public static IReadOnlyList<CodeActionFact> ParseCodeActions(JsonElement? result)
+    public static IReadOnlyList<CodeActionFact> ParseCodeActions(
+        JsonElement? result,
+        Func<string, LspWirePositions?>? positionsFor = null)
         => LspJson.Items(result)
             .Select(item => new CodeActionFact(
                 LspJson.String(item, "title") ?? string.Empty,
@@ -180,20 +190,24 @@ public sealed class LspOperations(
                 LspJson.Boolean(item, "isPreferred"),
                 LspJson.Boolean(item, "disabled"),
                 LspJson.String(LspJson.Property(item, "disabled"), "reason"),
-                ParseWorkspaceEdit(LspJson.Property(item, "edit")),
+                ParseWorkspaceEdit(LspJson.Property(item, "edit"), positionsFor),
                 LspJson.Property(item, "data"),
                 item.Clone(),
                 ParseCommand(LspJson.Property(item, "command"))))
             .Where(action => action.Title.Length > 0)
             .ToArray();
 
-    public static IReadOnlyList<WorkspaceSymbolFact> WorkspaceSymbols(JsonElement? result)
+    public static IReadOnlyList<WorkspaceSymbolFact> WorkspaceSymbols(
+        JsonElement? result,
+        Func<string, LspWirePositions?>? positionsFor = null)
         => LspJson.Items(result)
             .Select(item =>
             {
                 var location = LspJson.Property(item, "location");
                 var uri = LspJson.String(location, "uri");
-                var range = LspJson.Range(LspJson.Property(location, "range"));
+                var range = LspJson.Range(LspJson.Property(location, "range")) is { } reported
+                    ? positionsFor?.Invoke(uri ?? string.Empty)?.FromWire(reported) ?? reported
+                    : (LspRange?)null;
                 return uri is null || range is null
                     ? null
                     : new WorkspaceSymbolFact(
@@ -207,11 +221,18 @@ public sealed class LspOperations(
             .Select(symbol => symbol!)
             .ToArray();
 
-    private static void AddDocument(List<DocumentEdits> documents, string uri, JsonElement? edits, int? version = null)
+    private static void AddDocument(
+        List<DocumentEdits> documents,
+        string uri,
+        JsonElement? edits,
+        LspWirePositions? positions,
+        int? version = null)
     {
         var textEdits = LspJson.Items(edits)
             .Select(edit => new TextEditFact(
-                LspJson.Range(LspJson.Property(edit, "range")) ?? EmptyRange(),
+                LspJson.Range(LspJson.Property(edit, "range")) is { } reported
+                    ? positions?.FromWire(reported) ?? reported
+                    : EmptyRange(),
                 LspJson.String(edit, "newText") ?? string.Empty))
             .ToArray();
         if (textEdits.Length > 0)
@@ -250,12 +271,22 @@ public sealed class LspOperations(
         return node;
     }
 
-    private static JsonObject PositionParameters(string uri, LspPosition position)
+    /** 出站位置按服务器声明的编码换算; 没有换算器时按 utf-16 原样发。 */
+    private JsonObject PositionParameters(string uri, LspPosition position)
         => new()
         {
             ["textDocument"] = LspJson.TextDocumentNode(uri),
-            ["position"] = LspJson.PositionNode(position),
+            ["position"] = LspJson.PositionNode(ToWire(uri, position)),
         };
+
+    private LspPosition ToWire(string uri, LspPosition position)
+        => positionsFor?.Invoke(uri)?.ToWire(position) ?? position;
+
+    private LspRange ToInternal(string uri, LspRange range)
+        => positionsFor?.Invoke(uri)?.FromWire(range) ?? range;
+
+    private LspRange? ToInternal(string uri, LspRange? range)
+        => range is { } value ? ToInternal(uri, value) : null;
 
     private static string HighlightKind(int? kind) => kind switch
     {

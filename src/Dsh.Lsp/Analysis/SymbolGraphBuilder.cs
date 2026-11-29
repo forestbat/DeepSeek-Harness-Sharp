@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dsh.Lsp.Client;
 using Dsh.Lsp.Model;
@@ -29,9 +29,21 @@ public sealed class SymbolGraphBuilder(ILspRequestChannel channel, LspCapability
                 document.Version,
                 "textDocument/documentSymbol"))
             .ToArray();
+        return await BuildAsync(document, selected, options, cancellationToken).ConfigureAwait(false);
+    }
+
+    /** 只解析调用方点名的符号: 文件级请求不该顺手把整份符号表都打一遍服务器。 */
+    public async Task<SymbolGraph> BuildAsync(
+        LspDocument document,
+        IReadOnlyList<SymbolNode> symbols,
+        DocumentAnalysisOptions options,
+        CancellationToken cancellationToken = default)
+    {
+        var selected = symbols.Take(Math.Max(0, options.MaxSymbols)).ToArray();
         if (selected.Length == 0)
             return new SymbolGraph(document.Uri, document.Version, [], []);
 
+        var positions = new LspWirePositions(document, LspPositionEncodingParser.Parse(capabilities.PositionEncoding));
         var edges = new IReadOnlyList<SymbolEdge>[selected.Length];
         await Parallel.ForEachAsync(
             Enumerable.Range(0, selected.Length),
@@ -42,7 +54,7 @@ public sealed class SymbolGraphBuilder(ILspRequestChannel channel, LspCapability
             },
             async (index, token) =>
             {
-                edges[index] = await ResolveSymbolAsync(selected[index], options, token).ConfigureAwait(false);
+                edges[index] = await ResolveSymbolAsync(selected[index], options, positions, token).ConfigureAwait(false);
             }).ConfigureAwait(false);
         return new SymbolGraph(document.Uri, document.Version, selected, [.. edges.SelectMany(edge => edge)]);
     }
@@ -50,25 +62,26 @@ public sealed class SymbolGraphBuilder(ILspRequestChannel channel, LspCapability
     public async Task<IReadOnlyList<SymbolEdge>> ResolveSymbolAsync(
         SymbolNode node,
         DocumentAnalysisOptions options,
+        LspWirePositions positions,
         CancellationToken cancellationToken)
     {
         try
         {
             var edges = new List<SymbolEdge>();
             if (capabilities.Definition)
-                await AddLocationsAsync(edges, node, "textDocument/definition", SymbolEdgeKind.Definition, cancellationToken)
+                await AddLocationsAsync(edges, node, "textDocument/definition", SymbolEdgeKind.Definition, positions, cancellationToken)
                     .ConfigureAwait(false);
             if (capabilities.Declaration)
-                await AddLocationsAsync(edges, node, "textDocument/declaration", SymbolEdgeKind.Declaration, cancellationToken)
+                await AddLocationsAsync(edges, node, "textDocument/declaration", SymbolEdgeKind.Declaration, positions, cancellationToken)
                     .ConfigureAwait(false);
             if (capabilities.TypeDefinition)
-                await AddLocationsAsync(edges, node, "textDocument/typeDefinition", SymbolEdgeKind.TypeDefinition, cancellationToken)
+                await AddLocationsAsync(edges, node, "textDocument/typeDefinition", SymbolEdgeKind.TypeDefinition, positions, cancellationToken)
                     .ConfigureAwait(false);
             if (capabilities.Implementation)
-                await AddLocationsAsync(edges, node, "textDocument/implementation", SymbolEdgeKind.Implementation, cancellationToken)
+                await AddLocationsAsync(edges, node, "textDocument/implementation", SymbolEdgeKind.Implementation, positions, cancellationToken)
                     .ConfigureAwait(false);
             if (capabilities.References && options.IncludeReferences)
-                await AddReferencesAsync(edges, node, cancellationToken).ConfigureAwait(false);
+                await AddReferencesAsync(edges, node, options, positions, cancellationToken).ConfigureAwait(false);
             return edges;
         }
         catch (Exception error) when (error is LspResponseException or LspRequestTimeoutException)
@@ -82,51 +95,54 @@ public sealed class SymbolGraphBuilder(ILspRequestChannel channel, LspCapability
         SymbolNode node,
         string method,
         SymbolEdgeKind kind,
+        LspWirePositions positions,
         CancellationToken cancellationToken)
     {
-        var result = await channel.RequestAsync(method, PositionParameters(node), cancellationToken).ConfigureAwait(false);
-        foreach (var location in ParseLocations(result))
+        var result = await channel.RequestAsync(method, PositionParameters(node, positions), cancellationToken).ConfigureAwait(false);
+        foreach (var location in ParseLocations(result, positions))
             edges.Add(new SymbolEdge(node.Id, kind, location, method));
     }
 
     private async Task AddReferencesAsync(
         List<SymbolEdge> edges,
         SymbolNode node,
+        DocumentAnalysisOptions options,
+        LspWirePositions positions,
         CancellationToken cancellationToken)
     {
-        var parameters = PositionParameters(node);
-        parameters["context"] = new JsonObject { ["includeDeclaration"] = true };
+        var parameters = PositionParameters(node, positions);
+        parameters["context"] = new JsonObject { ["includeDeclaration"] = options.IncludeDeclaration };
         var result = await channel.RequestAsync("textDocument/references", parameters, cancellationToken).ConfigureAwait(false);
-        foreach (var location in ParseLocations(result))
+        foreach (var location in ParseLocations(result, positions))
             edges.Add(new SymbolEdge(node.Id, SymbolEdgeKind.Reference, location, "textDocument/references"));
     }
 
-    private static JsonObject PositionParameters(SymbolNode node)
+    private static JsonObject PositionParameters(SymbolNode node, LspWirePositions positions)
         => new()
         {
             ["textDocument"] = LspJson.TextDocumentNode(node.Uri),
-            ["position"] = LspJson.PositionNode(node.SelectionRange.Start),
+            ["position"] = LspJson.PositionNode(positions.ToWire(node.SelectionRange.Start)),
         };
 
-    public static IReadOnlyList<LspLocation> ParseLocations(JsonElement? result)
+    public static IReadOnlyList<LspLocation> ParseLocations(JsonElement? result, LspWirePositions? positions = null)
     {
         if (result is not { } value)
             return [];
         if (value.ValueKind == JsonValueKind.Object)
-            return ParseLocation(value) is { } single ? [single] : [];
+            return ParseLocation(value, positions) is { } single ? [single] : [];
         if (value.ValueKind != JsonValueKind.Array)
             return [];
         var locations = new List<LspLocation>();
         foreach (var item in value.EnumerateArray())
         {
-            if (ParseLocation(item) is { } location)
+            if (ParseLocation(item, positions) is { } location)
                 locations.Add(location);
         }
 
         return locations;
     }
 
-    private static LspLocation? ParseLocation(JsonElement item)
+    private static LspLocation? ParseLocation(JsonElement item, LspWirePositions? positions)
     {
         if (item.ValueKind != JsonValueKind.Object)
             return null;
@@ -134,7 +150,8 @@ public sealed class SymbolGraphBuilder(ILspRequestChannel channel, LspCapability
         var range = LspJson.Range(LspJson.Property(item, "targetSelectionRange"))
             ?? LspJson.Range(LspJson.Property(item, "targetRange"))
             ?? LspJson.Range(LspJson.Property(item, "range"));
-        return targetUri is null || range is null ? null : new LspLocation(targetUri, range.Value);
+        if (targetUri is null || range is null)
+            return null;
+        return new LspLocation(targetUri, positions?.FromWire(range.Value) ?? range.Value);
     }
-
 }

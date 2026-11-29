@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dsh.Lsp.Client;
 using Dsh.Lsp.Model;
@@ -37,7 +37,8 @@ public sealed class SyntaxSnapshotBuilder(ILspRequestChannel channel, LspCapabil
             }, cancellationToken)
             : Task.FromResult<JsonElement?>(null);
         await Task.WhenAll(symbolsTask, foldingTask).ConfigureAwait(false);
-        var symbols = ParseSymbols(await symbolsTask.ConfigureAwait(false), document.Version);
+        var wire = Positions(document);
+        var symbols = ParseSymbols(await symbolsTask.ConfigureAwait(false), document.Version, wire);
         var sourceKind = "lsp";
         var partial = !capabilities.DocumentSymbol;
         if (symbols.Count == 0 && !capabilities.DocumentSymbol)
@@ -56,7 +57,7 @@ public sealed class SyntaxSnapshotBuilder(ILspRequestChannel channel, LspCapabil
             document.LanguageId,
             symbols,
             [],
-            ParseFoldingRanges(await foldingTask.ConfigureAwait(false)),
+            ParseFoldingRanges(await foldingTask.ConfigureAwait(false), wire),
             diagnostics,
             SourceKind: sourceKind,
             IsPartial: partial);
@@ -67,6 +68,7 @@ public sealed class SyntaxSnapshotBuilder(ILspRequestChannel channel, LspCapabil
         IReadOnlyList<LspDiagnostic> diagnostics,
         CancellationToken cancellationToken)
     {
+        var wire = Positions(document);
         if (capabilities.WorkspaceSymbol)
         {
             foreach (var query in new[] { "", "*" })
@@ -75,7 +77,7 @@ public sealed class SyntaxSnapshotBuilder(ILspRequestChannel channel, LspCapabil
                     .ConfigureAwait(false);
                 var symbols = LspJson.Items(result)
                     .Where(item => LspJson.String(LspJson.Property(item, "location"), "uri") == document.Uri)
-                    .Select(item => ParseSymbolInformation(item, document.Version))
+                    .Select(item => ParseSymbolInformation(item, document.Version, wire))
                     .ToArray();
                 if (symbols.Length > 0)
                     return symbols;
@@ -88,25 +90,21 @@ public sealed class SyntaxSnapshotBuilder(ILspRequestChannel channel, LspCapabil
         var response = await channel.RequestAsync("textDocument/selectionRange", new JsonObject
         {
             ["textDocument"] = LspJson.TextDocumentNode(document.Uri),
-            ["positions"] = new JsonArray(new JsonObject
-            {
-                ["line"] = position.Line,
-                ["character"] = position.Character,
-            }),
+            ["positions"] = new JsonArray(LspJson.PositionNode(wire.ToWire(position))),
         }, cancellationToken).ConfigureAwait(false);
         var first = LspJson.Items(response).FirstOrDefault();
-        return first.ValueKind == JsonValueKind.Object && SelectionNode(first) is { } selection
+        return first.ValueKind == JsonValueKind.Object && SelectionNode(first, wire) is { } selection
             ? [selection]
             : [];
     }
 
-    private static SyntaxNode? SelectionNode(JsonElement item)
+    private static SyntaxNode? SelectionNode(JsonElement item, LspWirePositions wire)
     {
-        var range = LspJson.Range(LspJson.Property(item, "range"));
+        var range = ToInternal(LspJson.Range(LspJson.Property(item, "range")), wire);
         if (range is null)
             return null;
         var parent = LspJson.Property(item, "parent");
-        var children = parent is { ValueKind: JsonValueKind.Object } && SelectionNode(parent.Value) is { } child
+        var children = parent is { ValueKind: JsonValueKind.Object } && SelectionNode(parent.Value, wire) is { } child
             ? new[] { child }
             : Array.Empty<SyntaxNode>();
         return new SyntaxNode(
@@ -131,23 +129,30 @@ public sealed class SyntaxSnapshotBuilder(ILspRequestChannel channel, LspCapabil
         {
             ["textDocument"] = LspJson.TextDocumentNode(document.Uri),
         }, cancellationToken).ConfigureAwait(false);
-        return ParseSemanticTokens(result);
+        return ParseSemanticTokens(result, Positions(document));
     }
 
-    private static IReadOnlyList<SyntaxNode> ParseSymbols(JsonElement? result, int version)
+    /** 服务器声明的编码决定 character 的含义; 解析结果统一换成内部 UTF-16。 */
+    private LspWirePositions Positions(LspDocument document)
+        => new(document, LspPositionEncodingParser.Parse(capabilities.PositionEncoding));
+
+    private static IReadOnlyList<SyntaxNode> ParseSymbols(
+        JsonElement? result,
+        int version,
+        LspWirePositions wire)
     {
         var items = LspJson.Items(result);
         if (items.Count == 0)
             return [];
         return items[0].TryGetProperty("location", out _)
-            ? items.Select(item => ParseSymbolInformation(item, version)).ToArray()
-            : items.Select(item => ParseDocumentSymbol(item, version)).ToArray();
+            ? items.Select(item => ParseSymbolInformation(item, version, wire)).ToArray()
+            : items.Select(item => ParseDocumentSymbol(item, version, wire)).ToArray();
     }
 
-    private static SyntaxNode ParseDocumentSymbol(JsonElement item, int version)
+    private static SyntaxNode ParseDocumentSymbol(JsonElement item, int version, LspWirePositions wire)
     {
-        var range = LspJson.Range(LspJson.Property(item, "range")) ?? EmptyRange();
-        var selectionRange = LspJson.Range(LspJson.Property(item, "selectionRange")) ?? range;
+        var range = ToInternal(LspJson.Range(LspJson.Property(item, "range")), wire) ?? EmptyRange();
+        var selectionRange = ToInternal(LspJson.Range(LspJson.Property(item, "selectionRange")), wire) ?? range;
         var name = LspJson.String(item, "name") ?? string.Empty;
         return new SyntaxNode(
             name,
@@ -157,7 +162,7 @@ public sealed class SyntaxSnapshotBuilder(ILspRequestChannel channel, LspCapabil
             selectionRange,
             Tags(item),
             LspJson.Items(LspJson.Property(item, "children"))
-                .Select(child => ParseDocumentSymbol(child, version))
+                .Select(child => ParseDocumentSymbol(child, version, wire))
                 .ToArray(),
             Role: "documentSymbol",
             IsError: false,
@@ -166,10 +171,10 @@ public sealed class SyntaxSnapshotBuilder(ILspRequestChannel channel, LspCapabil
             Id: $"{selectionRange.Start.Line}:{selectionRange.Start.Character}|{name}");
     }
 
-    private static SyntaxNode ParseSymbolInformation(JsonElement item, int version)
+    private static SyntaxNode ParseSymbolInformation(JsonElement item, int version, LspWirePositions wire)
     {
         var location = LspJson.Property(item, "location");
-        var range = LspJson.Range(LspJson.Property(location, "range")) ?? EmptyRange();
+        var range = ToInternal(LspJson.Range(LspJson.Property(location, "range")), wire) ?? EmptyRange();
         var name = LspJson.String(item, "name") ?? string.Empty;
         return new SyntaxNode(
             name,
@@ -192,7 +197,7 @@ public sealed class SyntaxSnapshotBuilder(ILspRequestChannel channel, LspCapabil
             .Select(tag => tag.GetInt32().ToString())
             .ToArray();
 
-    private static IReadOnlyList<FoldingRange> ParseFoldingRanges(JsonElement? result)
+    private static IReadOnlyList<FoldingRange> ParseFoldingRanges(JsonElement? result, LspWirePositions wire)
     {
         var ranges = new List<FoldingRange>();
         foreach (var item in LspJson.Items(result))
@@ -203,16 +208,20 @@ public sealed class SyntaxSnapshotBuilder(ILspRequestChannel channel, LspCapabil
                 continue;
             ranges.Add(new FoldingRange(
                 startLine.Value,
-                LspJson.Int32(item, "startCharacter"),
+                LspJson.Int32(item, "startCharacter") is { } start
+                    ? wire.FromWire(new LspPosition(startLine.Value, start)).Character
+                    : null,
                 endLine.Value,
-                LspJson.Int32(item, "endCharacter"),
+                LspJson.Int32(item, "endCharacter") is { } end
+                    ? wire.FromWire(new LspPosition(endLine.Value, end)).Character
+                    : null,
                 LspJson.String(item, "kind")));
         }
 
         return ranges;
     }
 
-    private IReadOnlyList<SemanticToken> ParseSemanticTokens(JsonElement? result)
+    private IReadOnlyList<SemanticToken> ParseSemanticTokens(JsonElement? result, LspWirePositions wire)
     {
         var data = LspJson.Items(LspJson.Property(result, "data"))
             .Where(item => item.ValueKind == JsonValueKind.Number && item.TryGetInt32(out _))
@@ -249,9 +258,7 @@ public sealed class SyntaxSnapshotBuilder(ILspRequestChannel channel, LspCapabil
                 ? capabilities.SemanticTokenTypes[tokenType]
                 : "unknown";
             tokens.Add(new SemanticToken(
-                new LspRange(
-                    new LspPosition(line, character),
-                    new LspPosition(line, character + length)),
+                wire.FromWire(new LspPosition(line, character), length),
                 type,
                 Modifiers(tokenModifiers)));
         }
@@ -270,6 +277,9 @@ public sealed class SyntaxSnapshotBuilder(ILspRequestChannel channel, LspCapabil
 
         return modifiers;
     }
+
+    private static LspRange? ToInternal(LspRange? range, LspWirePositions wire)
+        => range is { } value ? wire.FromWire(value) : null;
 
     private static LspRange EmptyRange() => new(LspPosition.Zero, LspPosition.Zero);
 }

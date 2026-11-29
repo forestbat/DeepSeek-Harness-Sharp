@@ -169,11 +169,14 @@ public sealed class LspWorkspace : IAsyncDisposable
                 node.SelectionRange,
                 cancellationToken).ConfigureAwait(false);
         var key = $"{document.Uri}|{document.Version}|{node.SelectionRange.Start.Line}:{node.SelectionRange.Start.Character}|{symbol.Id}";
+        var positions = new LspWirePositions(
+            document,
+            LspPositionEncodingParser.Parse(snapshot.Capabilities.PositionEncoding));
         var lazy = _symbolReferences.GetOrAdd(
             key,
             _ => new Lazy<Task<IReadOnlyList<SymbolEdge>>>(() =>
                 new SymbolGraphBuilder(session, snapshot.Capabilities)
-                    .ResolveSymbolAsync(symbol, _analysisOptions, CancellationToken.None)));
+                    .ResolveSymbolAsync(symbol, _analysisOptions, positions, CancellationToken.None)));
         return await lazy.Value.ConfigureAwait(false);
     }
 
@@ -349,7 +352,7 @@ public sealed class LspWorkspace : IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         var (session, _) = await EnsureFileAsync(path, null, cancellationToken).ConfigureAwait(false);
-        return await new LspOperations(session, session.Capabilities, session.Supports)
+        return await Operations(session)
             .ResolveCodeActionAsync(action, cancellationToken)
             .ConfigureAwait(false);
     }
@@ -1105,8 +1108,12 @@ public sealed class LspWorkspace : IAsyncDisposable
         return await session.OpenAsync(uri, profile.LanguageIds[0], text, cancellationToken).ConfigureAwait(false);
     }
 
+    /** 换算器按 uri 取会话里已打开的文档: 同一会话的文档编码是同一个。 */
     private static LspOperations Operations(LspClientSession session)
-        => new(session, session.Capabilities, session.Supports);
+        => new(session, session.Capabilities, session.Supports, uri =>
+            session.Documents.TryGet(uri, out var document) && document is not null
+                ? new LspWirePositions(document, LspPositionEncodingParser.Parse(session.Capabilities.PositionEncoding))
+                : null);
 
     public async ValueTask DisposeAsync()
     {

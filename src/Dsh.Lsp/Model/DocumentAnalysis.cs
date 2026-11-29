@@ -1,4 +1,4 @@
-﻿using Dsh.Lsp.Client;
+using Dsh.Lsp.Client;
 using Dsh.Lsp.Protocol;
 
 namespace Dsh.Lsp.Model;
@@ -20,7 +20,8 @@ public sealed record DocumentAnalysisOptions(
     bool IncludeInlayHints = true,
     bool IncludeHierarchy = true,
     int MaxHierarchySymbols = 50,
-    bool IncludeSignatures = true)
+    bool IncludeSignatures = true,
+    bool IncludeDeclaration = true)
 {
     public static DocumentAnalysisOptions Default { get; } = new();
 }

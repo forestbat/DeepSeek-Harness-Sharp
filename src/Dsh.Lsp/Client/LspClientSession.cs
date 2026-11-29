@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Model;
@@ -526,11 +526,18 @@ public sealed class LspClientSession : ILspRequestChannel, IAsyncDisposable
             ? await _connection.RequestAsync(method, parameters, cancellationToken).ConfigureAwait(false)
             : null;
 
-    private static JsonObject PositionParameters(string uri, LspPosition position)
+    /** 会话内文档与服务器编码一致; 文档尚未打开时无法换算, 调用方按原样处理。 */
+    private LspWirePositions? PositionsFor(string uri)
+        => _documents.TryGet(uri, out var document) && document is not null
+            ? new LspWirePositions(document, LspPositionEncodingParser.Parse(Capabilities.PositionEncoding))
+            : null;
+
+    /** 出站位置按服务器声明的编码换算; 文档未打开时按 utf-16 原样发。 */
+    private JsonObject PositionParameters(string uri, LspPosition position)
         => new()
         {
             ["textDocument"] = LspJson.TextDocumentNode(uri),
-            ["position"] = LspJson.PositionNode(position),
+            ["position"] = LspJson.PositionNode(PositionsFor(uri)?.ToWire(position) ?? position),
         };
 
     private void OnNotification(string method, JsonElement? parameters)
@@ -547,7 +554,9 @@ public sealed class LspClientSession : ILspRequestChannel, IAsyncDisposable
         if (uri is null)
             return;
         var version = LspJson.Int32(value, "version");
-        var diagnostics = LspDiagnostics.ParseMany(LspJson.Property(value, "diagnostics"));
+        var diagnostics = LspDiagnostics.ParseMany(
+            LspJson.Property(value, "diagnostics"),
+            PositionsFor(uri) is { } positions ? positions.FromWire : null);
         var snapshot = new LspDiagnosticSnapshot(LspDocumentUri.Normalize(uri), version, diagnostics);
         lock (_stateGate)
         {

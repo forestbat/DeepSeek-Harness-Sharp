@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dsh.Lsp.Client;
 using Dsh.Lsp.Model;
@@ -25,9 +25,23 @@ public sealed class TypeFactExtractor(
             .Where(node => node.Name.Length > 0)
             .Take(Math.Max(0, options.MaxSymbols))
             .ToArray();
-        var facts = new IReadOnlyList<TypeFact>[selected.Length];
+        return await ExtractAsync(document, selected, options, cancellationToken).ConfigureAwait(false);
+    }
+
+    /** 只取调用方点名的节点; 每个节点要打 hover 与 signatureHelp 两次请求。 */
+    public async Task<TypeFactsSnapshot> ExtractAsync(
+        LspDocument document,
+        IReadOnlyList<SyntaxNode> selected,
+        DocumentAnalysisOptions options,
+        CancellationToken cancellationToken = default)
+    {
+        if (!options.IncludeTypes)
+            return TypeFactsSnapshot.Empty;
+
+        var positions = Positions(document);
+        var facts = new IReadOnlyList<TypeFact>[selected.Count];
         await Parallel.ForEachAsync(
-            Enumerable.Range(0, selected.Length),
+            Enumerable.Range(0, selected.Count),
             new ParallelOptions
             {
                 MaxDegreeOfParallelism = Math.Max(1, options.MaxConcurrency),
@@ -35,20 +49,24 @@ public sealed class TypeFactExtractor(
             },
             async (index, token) =>
             {
-                facts[index] = await HoverAsync(document, selected[index], token).ConfigureAwait(false);
+                facts[index] = await HoverAsync(document, selected[index], positions, token).ConfigureAwait(false);
             }).ConfigureAwait(false);
         var hints = options.IncludeInlayHints && capabilities.InlayHint
-            ? await InlayHintsAsync(document, cancellationToken).ConfigureAwait(false)
+            ? await InlayHintsAsync(document, positions, cancellationToken).ConfigureAwait(false)
             : [];
         var signatures = options.IncludeSignatures && capabilities.SignatureHelp
-            ? await SignaturesAsync(document, selected, options, cancellationToken).ConfigureAwait(false)
+            ? await SignaturesAsync(document, selected, options, positions, cancellationToken).ConfigureAwait(false)
             : [];
         return new TypeFactsSnapshot([.. facts.SelectMany(fact => fact)], hints, signatures);
     }
 
+    private LspWirePositions Positions(LspDocument document)
+        => new(document, LspPositionEncodingParser.Parse(capabilities.PositionEncoding));
+
     private async Task<IReadOnlyList<TypeFact>> HoverAsync(
         LspDocument document,
         SyntaxNode node,
+        LspWirePositions positions,
         CancellationToken cancellationToken)
     {
         if (!capabilities.Hover)
@@ -58,7 +76,7 @@ public sealed class TypeFactExtractor(
             var parameters = new JsonObject
             {
                 ["textDocument"] = LspJson.TextDocumentNode(document.Uri),
-                ["position"] = LspJson.PositionNode(node.SelectionRange.Start),
+                ["position"] = LspJson.PositionNode(positions.ToWire(node.SelectionRange.Start)),
             };
             var result = await channel.RequestAsync("textDocument/hover", parameters, cancellationToken)
                 .ConfigureAwait(false);
@@ -69,13 +87,16 @@ public sealed class TypeFactExtractor(
             var expression = structuredTypes is null
                 ? null
                 : await structuredTypes.ResolveAsync(document, node.SelectionRange, cancellationToken).ConfigureAwait(false);
+            var range = LspJson.Range(LspJson.Property(result, "range")) is { } reported
+                ? positions.FromWire(reported)
+                : node.SelectionRange;
             return
             [
                 new TypeFact(
                     SymbolIdentity.For(document.Uri, node),
                     display,
                     "textDocument/hover",
-                    LspJson.Range(LspJson.Property(result, "range")) ?? node.SelectionRange,
+                    range,
                     display,
                     LspJson.String(contents, "kind"),
                     LspJson.String(contents, "language"),
@@ -91,6 +112,7 @@ public sealed class TypeFactExtractor(
 
     private async Task<IReadOnlyList<InlayHintFact>> InlayHintsAsync(
         LspDocument document,
+        LspWirePositions positions,
         CancellationToken cancellationToken)
     {
         try
@@ -98,12 +120,13 @@ public sealed class TypeFactExtractor(
             var result = await channel.RequestAsync("textDocument/inlayHint", new JsonObject
             {
                 ["textDocument"] = LspJson.TextDocumentNode(document.Uri),
-                ["range"] = LspJson.RangeNode(new LspRange(LspPosition.Zero, document.PositionAt(document.Length))),
+                ["range"] = LspJson.RangeNode(positions.ToWire(
+                    new LspRange(LspPosition.Zero, document.PositionAt(document.Length)))),
             }, cancellationToken).ConfigureAwait(false);
             var hints = new List<InlayHintFact>();
             foreach (var item in LspJson.Items(result))
             {
-                var range = InlayRange(item);
+                LspRange? range = InlayRange(item) is { } reported ? positions.FromWire(reported) : null;
                 if (range is null)
                     continue;
                 hints.Add(new InlayHintFact(
@@ -126,6 +149,7 @@ public sealed class TypeFactExtractor(
         LspDocument document,
         IReadOnlyList<SyntaxNode> selected,
         DocumentAnalysisOptions options,
+        LspWirePositions positions,
         CancellationToken cancellationToken)
     {
         var signatures = new IReadOnlyList<SignatureFact>[selected.Count];
@@ -138,39 +162,57 @@ public sealed class TypeFactExtractor(
             },
             async (index, token) =>
             {
-                signatures[index] = await SignatureAsync(document, selected[index], token).ConfigureAwait(false);
+                signatures[index] = await SignatureAsync(document, selected[index], positions, token).ConfigureAwait(false);
             }).ConfigureAwait(false);
         return [.. signatures.SelectMany(signature => signature)];
     }
 
+    /**
+     * 声明位置只回答「这一处有哪些重载」; activeParameter 只有在调用点上才有意义,
+     * 所以两处各问一次: 声明处取 overloads, 调用点处取 activeParameter。
+     * 调用点由调用方显式给的 position 决定, 没给就不猜。
+     */
     private async Task<IReadOnlyList<SignatureFact>> SignatureAsync(
         LspDocument document,
         SyntaxNode node,
+        LspWirePositions positions,
+        CancellationToken cancellationToken)
+    {
+        var declaration = await RequestAsync(document, node.SelectionRange.Start, positions, cancellationToken).ConfigureAwait(false);
+        var callSite = node.CallSiteStart is { } start && start != node.SelectionRange.Start
+            ? await RequestAsync(document, start, positions, cancellationToken).ConfigureAwait(false)
+            : declaration;
+        var activeParameter = LspJson.Int32(callSite, "activeParameter");
+        return LspJson.Items(LspJson.Property(declaration, "signatures"))
+            .Select(signature => new SignatureFact(
+                SymbolIdentity.For(document.Uri, node),
+                LspJson.String(signature, "label") ?? string.Empty,
+                Documentation(LspJson.Property(signature, "documentation")),
+                activeParameter,
+                node.SelectionRange,
+                Parameters(LspJson.Property(signature, "parameters")),
+                DocumentVersion: document.Version))
+            .Where(signature => signature.Label.Length > 0)
+            .ToArray();
+    }
+
+    private async Task<JsonElement?> RequestAsync(
+        LspDocument document,
+        LspPosition position,
+        LspWirePositions positions,
         CancellationToken cancellationToken)
     {
         try
         {
-            var result = await channel.RequestAsync("textDocument/signatureHelp", new JsonObject
+            return await channel.RequestAsync("textDocument/signatureHelp", new JsonObject
             {
                 ["textDocument"] = LspJson.TextDocumentNode(document.Uri),
-                ["position"] = LspJson.PositionNode(node.SelectionRange.Start),
+                ["position"] = LspJson.PositionNode(positions.ToWire(position)),
             }, cancellationToken).ConfigureAwait(false);
-            var activeParameter = LspJson.Int32(result, "activeParameter");
-            return LspJson.Items(LspJson.Property(result, "signatures"))
-                .Select(signature => new SignatureFact(
-                    SymbolIdentity.For(document.Uri, node),
-                    LspJson.String(signature, "label") ?? string.Empty,
-                    Documentation(LspJson.Property(signature, "documentation")),
-                    activeParameter,
-                    node.SelectionRange,
-                    Parameters(LspJson.Property(signature, "parameters")),
-                    DocumentVersion: document.Version))
-                .Where(signature => signature.Label.Length > 0)
-                .ToArray();
         }
         catch (Exception error) when (error is LspResponseException or LspRequestTimeoutException)
         {
-            return [];
+            return null;
         }
     }
 
