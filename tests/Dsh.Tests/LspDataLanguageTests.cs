@@ -26,6 +26,8 @@ public sealed class LspDataLanguageTests
             .. new HtmlLanguageTools().CreateTools().Select(tool => tool.Name),
             .. new CssLanguageTools().CreateTools().Select(tool => tool.Name),
             .. new MarkdownLanguageTools().CreateTools().Select(tool => tool.Name),
+            .. new SqlLanguageTools().CreateTools().Select(tool => tool.Name),
+            .. new ShellLanguageTools().CreateTools().Select(tool => tool.Name),
         ];
 
         Assert.Equal(
@@ -37,6 +39,8 @@ public sealed class LspDataLanguageTests
                 "html_dom",
                 "css_rules",
                 "markdown_outline",
+                "sql_resolve",
+                "shell_scope",
             ],
             names);
         // 数据语言不该出现 type_system: 那会是一个永远回答空的工具。
@@ -256,6 +260,78 @@ public sealed class LspDataLanguageTests
                 .ToArray();
             Assert.Contains("<<", keys);
             Assert.Contains("name", keys);
+        }
+    }
+
+    [Fact]
+    public async Task SqlResolve_BindsColumnsThroughFromAliases()
+    {
+        var (path, cleanup) = Fixture(
+            "schema.sql",
+            """
+            CREATE TABLE users (id INT PRIMARY KEY, email TEXT, note TEXT);
+
+            SELECT u.email, missing_column
+            FROM users AS u
+            WHERE u.id = 1;
+            """);
+        using (cleanup)
+        {
+            var result = await RunAsync(
+                new SqlLanguageTools(),
+                "sql_resolve",
+                $$"""{"path":{{JsonSerializer.Serialize(path)}}}""");
+
+            var tables = result["tables"]!.AsObject();
+            Assert.Contains("users", tables.Select(pair => pair.Key));
+            var columns = tables["users"]!.AsArray().Select(node => node!.GetValue<string>()).ToArray();
+            Assert.Equal(["id", "email", "note"], columns);
+
+            var statement = result["statements"]!.AsArray()[1]!;
+            Assert.Equal("SELECT", statement["command"]!.GetValue<string>());
+            var references = statement["references"]!.AsArray();
+            // u.email 绑到 users.email: 这一条必须能绑上。
+            Assert.Contains(references, reference => reference!["name"]!.GetValue<string>() == "u"
+                && reference["table"]!.GetValue<string>() == "users");
+            // 目录里没有 missing_column, 如实报 unresolved。
+            Assert.Contains(result["unresolved"]!.AsArray(),
+                name => name!.GetValue<string>() == "missing_column");
+        }
+    }
+
+    [Fact]
+    public async Task ShellScope_SeparatesFunctionVariablesFromScriptOnes()
+    {
+        var (path, cleanup) = Fixture(
+            "probe.sh",
+            """
+            #!/bin/sh
+            prefix=/srv
+
+            greet() {
+              local name="$1"
+              echo "$prefix/$name"
+            }
+
+            greet world | tee out.log
+            """);
+        using (cleanup)
+        {
+            var result = await RunAsync(
+                new ShellLanguageTools(),
+                "shell_scope",
+                $$"""{"path":{{JsonSerializer.Serialize(path)}}}""");
+
+            var variables = result["variables"]!.AsObject();
+            Assert.Equal("script", variables["prefix"]!["scope"]!.GetValue<string>());
+            Assert.Equal("greet", variables["name"]!["scope"]!.GetValue<string>());
+            Assert.NotEmpty(variables["prefix"]!["definitions"]!.AsArray());
+            Assert.NotEmpty(variables["prefix"]!["uses"]!.AsArray());
+
+            var commands = result["commands"]!.AsArray();
+            Assert.Contains(commands, command => command!["name"]!.GetValue<string>() == "greet");
+            Assert.Contains(commands, command => command!["name"]!.GetValue<string>() == "tee");
+            Assert.Equal(2, result["pipelines"]!.GetValue<int>());
         }
     }
 

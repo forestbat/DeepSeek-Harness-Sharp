@@ -49,6 +49,8 @@ public sealed class Plugin : IDshPlugin
             registry.RegisterLanguage(new HtmlLanguageTools()),
             registry.RegisterLanguage(new CssLanguageTools()),
             registry.RegisterLanguage(new MarkdownLanguageTools()),
+            registry.RegisterLanguage(new SqlLanguageTools()),
+            registry.RegisterLanguage(new ShellLanguageTools()),
         };
         var roslynRegistration = RoslynProbe.TryLoad(ctx, out _);
         var adapterRegistrations = CompilerAdapters

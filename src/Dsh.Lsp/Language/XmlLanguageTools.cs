@@ -74,8 +74,8 @@ public sealed class XmlLanguageTools : ILanguageToolProvider
         return new JsonObject
         {
             ["languageId"] = LanguageId,
-            ["metadata"] = LspToolSupport.Metadata("xml", false),
-            ["root"] = Element(document.Root, limit, 0),
+            ["metadata"] = LspToolSupport.Metadata("xml", document.Root is null, document.Root is null ? "the document has no root element" : null),
+            ["root"] = document.Root is null ? null : Element(document.Root, limit, 0),
         };
     }
 
