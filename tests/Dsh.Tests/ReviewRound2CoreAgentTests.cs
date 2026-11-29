@@ -340,6 +340,7 @@ public sealed class ReviewRound2CoreAgentTests : IDisposable
         {
             var stat = reopened.Stat(sessionId);
             Assert.NotNull(stat);
+            Assert.Equal(agentId, stat.Header.AgentId);
             Assert.Equal(2, stat.Header.DelegationDepth);
 
             using var reader = reopened.Open(sessionId, SessionAccess.Read);
@@ -356,6 +357,21 @@ public sealed class ReviewRound2CoreAgentTests : IDisposable
             Assert.True(readSplice.Attributions.TryGetValue(userMsg.Id.Value, out var roundTrippedAttr));
             Assert.Equal(MessageTrustLevel.TrustedPeerAgent, roundTrippedAttr.TrustLevel);
             Assert.Equal("corr-turso-1", roundTrippedAttr.CorrelationId);
+        }
+
+        var jsonlRoot = Path.Combine(_root, "jsonl-v050");
+        using (var jsonl = new JsonlSessionPersistence(jsonlRoot))
+        {
+            using var handle = jsonl.Create(header);
+            handle.Flush();
+            handle.Close();
+        }
+        using (var jsonlReopened = new JsonlSessionPersistence(jsonlRoot))
+        {
+            var jsonlStat = jsonlReopened.Stat(sessionId);
+            Assert.NotNull(jsonlStat);
+            Assert.Equal(agentId, jsonlStat.Header.AgentId);
+            Assert.Equal(2, jsonlStat.Header.DelegationDepth);
         }
     }
 
