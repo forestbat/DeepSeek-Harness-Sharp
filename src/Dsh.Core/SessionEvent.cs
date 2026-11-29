@@ -167,6 +167,27 @@ public sealed record SessionEvent
     public bool IsSurfaceEligible => SessionEventTypes.SurfaceEligible.Contains(Type);
 
     /**
+     * 这条事件的负载是不是 `T`: **先比 `Type` 再取 `Data`**。
+     *
+     * 负载惰性回读时, `sessionEvent.Data is TPayload` 会为每条事件解一次压+解一次码;
+     * 真实语料里九成以上是 `safety/decision`, 沿百万条扫一遍就是几十秒(实测打开会话因此慢 20s+)。
+     * 用这个判据的调用方不必自己记住"先看类型"这件事。
+     */
+    public bool Is<T>(out T payload) where T : SessionEventPayload
+    {
+        payload = null!;
+        if (SessionEventCodec.TypeNameOf<T>() is { } name && Type != name)
+            return false;
+        if (Data is not T typed)
+            return false;
+        payload = typed;
+        return true;
+    }
+
+    /** `Is<T>` 的丢弃式写法: 只关心是不是。 */
+    public bool Is<T>() where T : SessionEventPayload => Is<T>(out _);
+
+    /**
      * 记录生成的相等性会比较所有字段, 包括惰性负载的缓存状态 —— 那样"同一条记录, 一条已物化一条没有"就不相等了。
      * 相等性只认信封与已解出的负载。
      */
@@ -191,6 +212,9 @@ public static class SessionEventCodec
         bool Ignorable);
 
     private static readonly ConcurrentDictionary<string, Registration> Registrations = new(StringComparer.Ordinal);
+
+    /** 负载类型 -> 事件类型名: 让"这条事件的负载是不是 T"能先比 Type 再取 Data(见 `SessionEvent.Is`)。 */
+    private static readonly ConcurrentDictionary<Type, string> _typeByPayload = new();
 
     /** ref struct 不能作为泛型实参, 所以这里用专门的委托类型而不是 Action<...>。 */
     private delegate SessionEventPayload PayloadReader(ref Utf8JsonReader reader, JsonSerializerOptions options);
@@ -269,6 +293,7 @@ public static class SessionEventCodec
             reader,
             (payload, w, options) => writer((T)payload, w, options),
             ignorable);
+        _typeByPayload[typeof(T)] = type;
         RefreshTags();
     }
 
@@ -300,6 +325,15 @@ public static class SessionEventCodec
     }
 
     public static bool IsIgnorable(string type) => Registrations.TryGetValue(type, out var registration) && registration.Ignorable;
+
+    /**
+     * 负载类型对应的规范事件类型名(注册表反查)。
+     *
+     * 用来把"这条事件的负载是不是 T"写成**先比 Type、再取 Data**: 负载是惰性回读的,
+     * 对一条 `safety/decision` 取 `Data` 就是解一次压+解一次码, 沿百万条事件扫一遍要几十秒。
+     */
+    public static string? TypeNameOf<T>() where T : SessionEventPayload
+        => _typeByPayload.GetValueOrDefault(typeof(T));
 
     /**
      * 直接从 reader 读 data。返回 false 表示这个类型没有直读分支(插件自定义类型等), 调用方需退回 JsonElement 路径。

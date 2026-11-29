@@ -25,7 +25,7 @@ public sealed class RuntimeContextProjection : IDisposable
             if (!ReferenceEquals(notification.Session, session))
                 return;
             var sessionEvent = notification.Event;
-            if (sessionEvent.Data is UserMessagePayload message && IsOwned(message.Message))
+            if (sessionEvent.Is<UserMessagePayload>(out var message) && IsOwned(message.Message))
             {
                 _neverExisted = false;
                 _retained = (sessionEvent.Seq, TextOf(message.Message));
@@ -53,13 +53,15 @@ public sealed class RuntimeContextProjection : IDisposable
         // 只看常驻尾窗: 窗口化恢复的会话往前扫到 seq 0 等于把整份日志按页读回来。尾窗里没有就等于"这次进程没有留过快照"。
         for (var index = session.Seq - 1; index >= session.ResidentFrom; index--)
         {
-            if (session.EventAt(index) is not { Data: UserMessagePayload userMessage } sessionEvent
-                || !IsOwned(userMessage.Message))
+            // 先按类型筛: 全驻留的百万条会话上"每条取一次 Data"就是把整份日志解压一遍(实测 36s)。
+            if (session.EventAt(index) is not { } candidate || !candidate.Is<UserMessagePayload>(out var userMessage))
+                continue;
+            if (!IsOwned(userMessage.Message))
                 continue;
             _neverExisted = false;
-            if (surface.Contains(sessionEvent.Seq))
+            if (surface.Contains(candidate.Seq))
             {
-                _retained = (sessionEvent.Seq, TextOf(userMessage.Message));
+                _retained = (candidate.Seq, TextOf(userMessage.Message));
                 break;
             }
         }

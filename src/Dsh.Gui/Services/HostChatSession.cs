@@ -133,10 +133,12 @@ public sealed class HostChatSession : IDisposable
         IReadOnlyList<RemoteCommandDescriptor> commands;
         if (sessionId is not null)
         {
+            // 接上会话与取历史互不依赖, 并行发出去; 打开是两者的较大者, 不是和。
+            // 列命令依赖"会话已经接上"(宿主按会话查命令), 所以排在 resume 之后 —— 它本身很便宜。
             var resumeTask = lease.Client.ResumeSessionAsync(sessionId, cancellationToken);
             var loadTask = LoadSnapshotAsync(lease.Client, MachineSpec.LocalName, sessionId, projections, cancellationToken);
-            var commandsTask = lease.Client.SessionEditing.ListSessionCommandsAsync(sessionId, cancellationToken);
             info = await resumeTask.ConfigureAwait(false);
+            var commandsTask = lease.Client.SessionEditing.ListSessionCommandsAsync(sessionId, cancellationToken);
             loaded = await loadTask.ConfigureAwait(false);
             commands = await commandsTask.ConfigureAwait(false);
         }

@@ -42,7 +42,17 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
         return Describe(handle.Agent);
     }
 
-    public async Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken)
+    /**
+     * 接上一个会话: 读整份日志并折叠(`AgentLoop.Resume` 是同步的, 见下)。
+     *
+     * 这段是同步的磁盘+CPU 活(百万条会话几秒)。留在 JSON-RPC 的读循环上做完, 客户端同时发出的
+     * "取表头 / 取切片"就全被排在它后面 —— 实测那一次打开里表头请求等了 17s 才开始。
+     * 交给线程池之后两者真正并行, 打开时间从"和"降到"较大者"。
+     */
+    public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken)
+        => Task.Run(() => ResumeBlocking(sessionId), cancellationToken);
+
+    private RemoteSessionSummary ResumeBlocking(string sessionId)
     {
         var id = SessionId.Create(sessionId);
         if (runtime.Registry.Get(id) is { } live)
@@ -50,7 +60,8 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
             runtime.Track(live);
             return Describe(live);
         }
-        var handle = await runtime.Registry.Resume(new ResumeAgentOptions(id, runtime.DefaultAgentOptions), cancellationToken).ConfigureAwait(false);
+        var handle = runtime.Registry.Resume(new ResumeAgentOptions(id, runtime.DefaultAgentOptions), CancellationToken.None)
+            .GetAwaiter().GetResult();
         runtime.Own(handle);
         runtime.Track(handle.Agent);
         return Describe(handle.Agent);
