@@ -63,10 +63,26 @@ internal static class LspCapabilitiesTool
                     ["renameSupported"] = supports,
                 },
             ["adapters"] = session.Adapters(language),
+            ["tier"] = Tier(language, session.HasAdapter(language)),
             ["layers"] = Layers(capabilities, session.HasAdapter(language)),
             ["raw"] = raw is { } value ? JsonNode.Parse(value.GetRawText()) : null,
         };
     }
+
+    /**
+     * 档位是「这门语言现在能拿到多少语义」: c 有编译器/分析器给的真实类型与绑定, b 只有服务器文本与自己的解析。
+     *
+     * adapter 加载成功才算 c; 语言在同一进程里后注册者胜出, 所以有 adapter 就意味着 C 档 tools 在位。
+     */
+    private static JsonObject Tier(string language, bool hasAdapter)
+        => new()
+        {
+            ["value"] = hasAdapter ? "c" : "b",
+            ["source"] = hasAdapter ? "compiler" : "lsp",
+            ["detail"] = hasAdapter
+                ? $"{language} has a compiler-backed adapter loaded"
+                : $"no compiler adapter for {language}; tools report server text and parser structure only",
+        };
 
     /** 每一层写清来源与缺失原因; 缺失原因只来自 server capability 或 adapter 缺席。 */
     private static JsonArray Layers(LspCapabilityProfile? capabilities, bool hasAdapter)

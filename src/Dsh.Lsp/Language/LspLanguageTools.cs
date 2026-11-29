@@ -168,4 +168,28 @@ public static class LspLanguageProfiles
         LanguageConversions.Implicit,
         LanguageMemberKinds.Field | LanguageMemberKinds.Method,
         LanguageFlowFeatures.None);
+
+    /** kotlin-compiler-embeddable 的 BindingContext 是内部 API, 每个 Kotlin 版本都会变, 所以停在 B 档。 */
+    public static LanguageInfoProfile Kotlin { get; } = new(
+        "kotlin",
+        LanguageTypeSystem.Nominal,
+        LanguageGenerics.DeclarationSiteVariance,
+        LanguageNullability.Annotation,
+        LanguageOverloads.FullResolution,
+        LanguageConversions.Boxing | LanguageConversions.UserDefined,
+        LanguageMemberKinds.Field | LanguageMemberKinds.Property | LanguageMemberKinds.Method
+            | LanguageMemberKinds.NestedType | LanguageMemberKinds.ExtensionMethod,
+        LanguageFlowFeatures.None);
+
+    /** 类型信息在 sourcekitd 的私有 JSON 协议里, 只能从 sourcekit-lsp 侧间接取, 所以停在 B 档。 */
+    public static LanguageInfoProfile Swift { get; } = new(
+        "swift",
+        LanguageTypeSystem.Nominal,
+        LanguageGenerics.Invariant,
+        LanguageNullability.OptionType,
+        LanguageOverloads.FullResolution,
+        LanguageConversions.Implicit | LanguageConversions.UserDefined,
+        LanguageMemberKinds.Field | LanguageMemberKinds.Property | LanguageMemberKinds.Method
+            | LanguageMemberKinds.NestedType | LanguageMemberKinds.ExtensionMethod,
+        LanguageFlowFeatures.None);
 }

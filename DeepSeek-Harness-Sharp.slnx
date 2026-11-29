@@ -53,6 +53,7 @@
     <Project Path="src/Dsh.Lsp.Go/Dsh.Lsp.Go.csproj" />
     <Project Path="src/Dsh.Lsp.Java/Dsh.Lsp.Java.csproj" />
     <Project Path="src/Dsh.Lsp.Clang/Dsh.Lsp.Clang.csproj" />
+    <Project Path="src/Dsh.Lsp.PowerShell/Dsh.Lsp.PowerShell.csproj" />
     <Project Path="src/Dsh.Ma2a/Dsh.Ma2a.csproj" />
     <Project Path="src/Dsh.Ma2a.Tools/Dsh.Ma2a.Tools.csproj" />
     <Project Path="src/Dsh.Mcp/Dsh.Mcp.csproj" />

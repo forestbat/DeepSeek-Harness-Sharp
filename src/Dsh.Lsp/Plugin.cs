@@ -20,6 +20,7 @@ public sealed class Plugin : IDshPlugin
         "Dsh.Lsp.Go.dll",
         "Dsh.Lsp.Java.dll",
         "Dsh.Lsp.Clang.dll",
+        "Dsh.Lsp.PowerShell.dll",
     ];
 
     public string[] Inject => [];
@@ -39,6 +40,15 @@ public sealed class Plugin : IDshPlugin
             registry.RegisterLanguage(new LspLanguageTools(LspLanguageProfiles.Java, null, treeSitter)),
             registry.RegisterLanguage(new LspLanguageTools(LspLanguageProfiles.TypeScript, null, treeSitter)),
             registry.RegisterLanguage(new LspLanguageTools(LspLanguageProfiles.Rust, null, treeSitter)),
+            registry.RegisterLanguage(new LspLanguageTools(LspLanguageProfiles.Kotlin, null, treeSitter)),
+            registry.RegisterLanguage(new LspLanguageTools(LspLanguageProfiles.Swift, null, treeSitter)),
+            // 数据语言没有类型系统: 它们要的是该语言真实成立的结构视图。
+            registry.RegisterLanguage(new JsonLanguageTools()),
+            registry.RegisterLanguage(new XmlLanguageTools()),
+            registry.RegisterLanguage(new YamlLanguageTools()),
+            registry.RegisterLanguage(new HtmlLanguageTools()),
+            registry.RegisterLanguage(new CssLanguageTools()),
+            registry.RegisterLanguage(new MarkdownLanguageTools()),
         };
         var roslynRegistration = RoslynProbe.TryLoad(ctx, out _);
         var adapterRegistrations = CompilerAdapters
