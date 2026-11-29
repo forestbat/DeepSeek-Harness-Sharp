@@ -161,7 +161,7 @@ public class MainActivity : AvaloniaMainActivity
                 ?? "image/png";
             ShareInbox.OfferImage(ShareItem.ForImage(name, mediaType, bytes, generation), generation);
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested || !ShareInbox.IsCurrentImageSelection(generation))
+        catch (System.OperationCanceledException) when (token.IsCancellationRequested || !ShareInbox.IsCurrentImageSelection(generation))
         {
         }
         catch (Exception error)
