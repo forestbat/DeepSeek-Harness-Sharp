@@ -24,7 +24,7 @@ public sealed class GoTypeProvider(GoAnalyzer analyzer) : IStructuredTypeProvide
             "type",
             path,
             range.Start.Line,
-            GoColumns.ToBytes(document, range.Start),
+            SourceColumns.ToBytes(document, range.Start),
             cancellationToken).ConfigureAwait(false);
         return result is null ? null : GoSemantics.Type(result.Value);
     }

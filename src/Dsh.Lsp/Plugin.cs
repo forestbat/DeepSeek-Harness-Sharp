@@ -19,6 +19,7 @@ public sealed class Plugin : IDshPlugin
         "Dsh.Lsp.TypeScript.dll",
         "Dsh.Lsp.Go.dll",
         "Dsh.Lsp.Java.dll",
+        "Dsh.Lsp.Clang.dll",
     ];
 
     public string[] Inject => [];

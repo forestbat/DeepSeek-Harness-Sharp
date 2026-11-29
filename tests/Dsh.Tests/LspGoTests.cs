@@ -1,3 +1,4 @@
+using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Client;
 using Dsh.Lsp.Go;
 using Dsh.Lsp.Model;
@@ -75,12 +76,12 @@ public sealed class LspGoTests
     {
         var document = LspDocument.Create("file:///a.go", "go", "ab界c\nx\n");
 
-        Assert.Equal(0, GoColumns.ToBytes(document, new LspPosition(0, 0)));
-        Assert.Equal(2, GoColumns.ToBytes(document, new LspPosition(0, 2)));
+        Assert.Equal(0, SourceColumns.ToBytes(document, new LspPosition(0, 0)));
+        Assert.Equal(2, SourceColumns.ToBytes(document, new LspPosition(0, 2)));
         // 「界」占 3 字节、1 个 UTF-16 单元。
-        Assert.Equal(5, GoColumns.ToBytes(document, new LspPosition(0, 3)));
-        Assert.Equal(6, GoColumns.ToBytes(document, new LspPosition(0, 4)));
-        Assert.Equal(0, GoColumns.ToBytes(document, new LspPosition(1, 0)));
+        Assert.Equal(5, SourceColumns.ToBytes(document, new LspPosition(0, 3)));
+        Assert.Equal(6, SourceColumns.ToBytes(document, new LspPosition(0, 4)));
+        Assert.Equal(0, SourceColumns.ToBytes(document, new LspPosition(1, 0)));
     }
 
     [Fact]
@@ -88,10 +89,10 @@ public sealed class LspGoTests
     {
         var document = LspDocument.Create("file:///a.go", "go", "ab界c\nx\n");
 
-        Assert.Equal(2, GoColumns.ToPosition(document, 0, 2).Character);
-        Assert.Equal(3, GoColumns.ToPosition(document, 0, 5).Character);
-        Assert.Equal(4, GoColumns.ToPosition(document, 0, 6).Character);
-        Assert.Equal(0, GoColumns.ToPosition(document, 1, 0).Character);
+        Assert.Equal(2, SourceColumns.ToPosition(document, 0, 2).Character);
+        Assert.Equal(3, SourceColumns.ToPosition(document, 0, 5).Character);
+        Assert.Equal(4, SourceColumns.ToPosition(document, 0, 6).Character);
+        Assert.Equal(0, SourceColumns.ToPosition(document, 1, 0).Character);
     }
 
     [Fact]

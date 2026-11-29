@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Client;
 using Dsh.Lsp.Model;
 using Dsh.Lsp.Protocol;
@@ -28,7 +29,7 @@ internal static class GoSemantics
 
     private static LspPosition Position(LspDocument document, JsonElement? element)
         => element is { } position
-            ? GoColumns.ToPosition(document, LspJson.Int32(position, "line") ?? 0, LspJson.Int32(position, "column") ?? 0)
+            ? SourceColumns.ToPosition(document, LspJson.Int32(position, "line") ?? 0, LspJson.Int32(position, "column") ?? 0)
             : new LspPosition(0, 0);
 
     public static TypeExpression? Type(JsonElement element)

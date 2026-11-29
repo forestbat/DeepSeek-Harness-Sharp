@@ -26,7 +26,7 @@ public sealed class GoReferenceProvider(GoAnalyzer analyzer) : IReferenceProvide
             "references",
             path,
             range.Start.Line,
-            GoColumns.ToBytes(document, range.Start),
+            SourceColumns.ToBytes(document, range.Start),
             cancellationToken).ConfigureAwait(false);
         if (result is null)
             return [];

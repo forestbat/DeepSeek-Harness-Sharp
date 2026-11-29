@@ -188,7 +188,7 @@ public sealed class GoLanguageTools(GoAnalyzer analyzer, GoFlowProvider flow) : 
             "type",
             path,
             range.Start.Line,
-            GoColumns.ToBytes(document, range.Start),
+            SourceColumns.ToBytes(document, range.Start),
             exec.Signal).ConfigureAwait(false);
         return result is null ? null : GoSemantics.Type(result.Value);
     }
