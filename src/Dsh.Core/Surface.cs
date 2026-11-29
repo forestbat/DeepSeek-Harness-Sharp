@@ -145,13 +145,19 @@ public static class Surface
         public int ReplaceGeneration;
     }
 
+    /**
+     * 这条事件要怎么改表面。
+     *
+     * **先按类型判, 只有真会改表面的才取负载**: 负载是惰性的(打开时只解信封), 在这里无条件取一次
+     * 等于把整份日志的负载全物化回来 —— 而绝大多数事件(chunk、审计、回合边界)对表面没有任何作用。
+     */
     private static Plan? PlanSurfaceEvent(
         FoldState state, SessionEvent sessionEvent, long expectedSeq, Func<long, SessionEvent?> eventAt, bool strict = true)
     {
         if (sessionEvent.Seq != expectedSeq)
             throw new InvalidOperationException($"session event seq {sessionEvent.Seq} is not contiguous; expected {expectedSeq}");
         var surfaceOp = sessionEvent.SurfaceOp;
-        if (sessionEvent.Data is SessionRevertPayload revert)
+        if (sessionEvent.Type == SessionEventTypes.SessionRevert && sessionEvent.Data is SessionRevertPayload revert)
             return PlanRevert(state, sessionEvent, revert, surfaceOp, strict);
         if (!IsSurfaceEligibleType(sessionEvent.Type))
         {

@@ -139,8 +139,10 @@ public static class SessionEventCodec
      */
     private static readonly ConcurrentDictionary<string, PayloadReader> Readers = new(StringComparer.Ordinal);
 
-    /** 注册表里每个类型标签的 UTF-8 字节: 逐行判断"是不是已知类型"时不必为每行分配一个 string。 */
-    private static volatile byte[][] _tags = [];
+    /** 注册表里每个类型标签的 UTF-8 字节与规范实例: 逐行判断类型、逐条取类型名都不必分配。 */
+    private readonly record struct TypeTag(byte[] Utf8, string Text);
+
+    private static volatile TypeTag[] _tags = [];
 
     static SessionEventCodec()
     {
@@ -207,7 +209,7 @@ public static class SessionEventCodec
     }
 
     private static void RefreshTags()
-        => _tags = [.. Registrations.Keys.Select(Encoding.UTF8.GetBytes)];
+        => _tags = [.. Registrations.Keys.Select(type => new TypeTag(Encoding.UTF8.GetBytes(type), type))];
 
     public static bool IsRegistered(string type) => Registrations.ContainsKey(type);
 
@@ -215,10 +217,22 @@ public static class SessionEventCodec
     public static bool IsRegisteredUtf8(ReadOnlySpan<byte> utf8Type)
     {
         foreach (var tag in _tags)
-            if (utf8Type.SequenceEqual(tag))
+            if (utf8Type.SequenceEqual(tag.Utf8))
                 return true;
         // 快照里没有: 可能是真的不认识的类型, 也可能只是刚注册还没进快照, 退回按 string 查。
         return Registrations.ContainsKey(Encoding.UTF8.GetString(utf8Type));
+    }
+
+    /**
+     * 已知类型的规范实例: 逐条记录都带着 type, 为它解出一个新 string 会让百万条日志多出百万份同样的字符串。
+     * 注册表之外的(插件自定义与未知类型)照旧为新类型解一个 string。
+     */
+    public static string TypeNameOf(ReadOnlySpan<byte> utf8Type)
+    {
+        foreach (var tag in _tags)
+            if (utf8Type.SequenceEqual(tag.Utf8))
+                return tag.Text;
+        return Encoding.UTF8.GetString(utf8Type);
     }
 
     public static bool IsIgnorable(string type) => Registrations.TryGetValue(type, out var registration) && registration.Ignorable;

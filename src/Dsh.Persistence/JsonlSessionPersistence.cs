@@ -999,6 +999,9 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         var dropped = 0;
         for (var index = events.Count - 1; index >= 0; index -= 1)
         {
+            // 先看类型: 负载是惰性的, 在别的类型上问一次就等于把整份日志的负载全物化回来。
+            if (events[index].Type != SessionEventTypes.RequestHeader)
+                continue;
             if (events[index].Data is not RequestHeaderPayload { Reason: "fallback" })
                 continue;
             events.RemoveAt(index);
@@ -1409,12 +1412,12 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     {
         if (!collect)
         {
-            scanner.Write(decoded);
+            scanner.WriteAll(decoded);
             return null;
         }
         if (!TilesFile(compressed.Length, ranges) || sizes is not { } plaintextSizes)
         {
-            scanner.Write(decoded);
+            scanner.WriteAll(decoded);
             return null;
         }
         long plaintext = 0;
@@ -1422,19 +1425,25 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
             plaintext += plaintextSizes[slot];
         if (plaintext != decoded.Length)
         {
-            scanner.Write(decoded);
+            scanner.WriteAll(decoded);
             return null;
         }
-        var entries = new List<FrameEntry>(ranges.Count) { new(0, ranges[0].End, 0, 0) };
+        // 每帧的明文按帧头给的长度切开: 帧边界只落在行边界上, 于是每帧都是一份自洽的明文。
+        var slices = new ReadOnlyMemory<byte>[ranges.Count - 1];
         var at = 0;
-        long seq = 0;
         for (var slot = 1; slot < ranges.Count; slot += 1)
         {
             var length = (int)plaintextSizes[slot];
-            scanner.Write(decoded.AsSpan(at, length));
-            var count = (int)(scanner.Checkpoint().EventCount - seq);
-            entries.Add(new FrameEntry(ranges[slot].Start, ranges[slot].End, seq, count));
+            slices[slot - 1] = decoded.AsMemory(at, length);
             at += length;
+        }
+        var counts = scanner.WriteFrames(slices);
+        var entries = new List<FrameEntry>(ranges.Count) { new(0, ranges[0].End, 0, 0) };
+        long seq = 0;
+        for (var slot = 1; slot < ranges.Count; slot += 1)
+        {
+            var count = counts[slot - 1];
+            entries.Add(new FrameEntry(ranges[slot].Start, ranges[slot].End, seq, count));
             seq += count;
         }
         // 打包记录跨帧时那一帧的差分计数是 0: 合并成整数条记录的帧, 否则索引校验不过、切字节会切出半条记录。
