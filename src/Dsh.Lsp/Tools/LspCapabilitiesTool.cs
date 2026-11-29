@@ -24,6 +24,10 @@ internal static class LspCapabilitiesTool
             Output = LspToolSupport.Output(),
             Execute = (args, exec) => ExecuteAsync(args, exec, session),
             IsConcurrencySafe = _ => true,
+            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
+            Disclosure = new ToolDisclosure(
+                LspToolSupport.StructureGroup,
+                "Report the analysis layers available for a file."),
         };
 
     private static async Task<object?> ExecuteAsync(JsonElement args, ToolRunContext exec, LspToolSession session)

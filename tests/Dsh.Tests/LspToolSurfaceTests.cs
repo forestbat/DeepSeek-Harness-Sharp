@@ -102,6 +102,42 @@ public sealed class LspToolSurfaceTests
         }
     }
 
+    [Fact]
+    public void EveryTool_DeclaresATimeoutAndAGroup()
+    {
+        var (_, tools, registration) = CreateRuntime();
+        using (registration)
+        {
+            foreach (var tool in LspTools(tools))
+            {
+                Assert.NotNull(tool.TimeoutMs);
+                Assert.NotNull(tool.Disclosure);
+                Assert.StartsWith("lsp:", tool.Disclosure!.Group, StringComparison.Ordinal);
+            }
+        }
+    }
+
+    [Fact]
+    public void Tools_AreGroupedByInformationType()
+    {
+        var (_, tools, registration) = CreateRuntime();
+        using (registration)
+        {
+            var groups = LspTools(tools)
+                .GroupBy(tool => tool.Disclosure!.Group, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.Select(tool => tool.Name).Order(StringComparer.Ordinal).ToArray());
+
+            Assert.Equal(
+                ["lsp_capabilities", "lsp_node", "lsp_outline", "lsp_syntax"],
+                groups["lsp:structure"]);
+            Assert.Equal(["lsp_symbol", "lsp_types"], groups["lsp:types"]);
+            Assert.Equal(
+                ["lsp_diagnostics", "lsp_hierarchy", "lsp_references", "lsp_search"],
+                groups["lsp:graph"]);
+            Assert.Equal(["lsp_refactor"], groups["lsp:edit"]);
+        }
+    }
+
     /** 运行时自己也会注册路由工具; 契约只覆盖本插件注册的 lsp_* 工具。 */
     private static IEnumerable<ToolDefinition> LspTools(ToolRuntime tools)
         => tools.All().Where(tool => tool.Name.StartsWith("lsp_", StringComparison.Ordinal));

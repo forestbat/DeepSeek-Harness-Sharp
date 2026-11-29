@@ -27,18 +27,9 @@ public sealed class DocumentAnalysisService(
         var syntax = await new SyntaxSnapshotBuilder(session, capabilities)
             .BuildShallowAsync(document, diagnostics, cancellationToken)
             .ConfigureAwait(false);
-        if (syntax.Roots.Count == 0
-            && syntaxTreeProvider is not null
-            && await syntaxTreeProvider.TryParseAsync(document, cancellationToken).ConfigureAwait(false) is { } parserTree)
-        {
-            syntax = syntax with
-            {
-                Cst = parserTree,
-                ParserRoots = [CstToSyntaxConverter.Convert(parserTree, document.Version)],
-                SourceKind = "lsp+parser",
-                IsPartial = false,
-            };
-        }
+        // 要点名 syntax 层时用 parser 建 CST; 没有 documentSymbol 时也靠它兜底结构。
+        if (syntaxTreeProvider is not null && (syntax.Roots.Count == 0 || _options.IncludeConcreteSyntax))
+            syntax = await WithCstAsync(document, syntax, cancellationToken).ConfigureAwait(false);
         return new DocumentSnapshot(
             document,
             capabilities,

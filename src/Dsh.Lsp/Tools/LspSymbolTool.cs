@@ -27,6 +27,10 @@ internal static class LspSymbolTool
             Output = LspToolSupport.Output(),
             Execute = (args, exec) => ExecuteAsync(args, exec, session),
             IsConcurrencySafe = _ => true,
+            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
+            Disclosure = new ToolDisclosure(
+                LspToolSupport.TypesGroup,
+                "Resolve one position into symbol facts, signature and documentation."),
         };
 
     private static async Task<object?> ExecuteAsync(JsonElement args, ToolRunContext exec, LspToolSession session)

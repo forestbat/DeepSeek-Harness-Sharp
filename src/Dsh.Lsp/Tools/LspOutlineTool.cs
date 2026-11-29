@@ -30,6 +30,10 @@ internal static class LspOutlineTool
             Output = LspToolSupport.Output(),
             Execute = (args, exec) => ExecuteAsync(args, exec, session),
             IsConcurrencySafe = _ => true,
+            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
+            Disclosure = new ToolDisclosure(
+                LspToolSupport.StructureGroup,
+                "Return the structure tree of one file."),
         };
 
     private static async Task<object?> ExecuteAsync(JsonElement args, ToolRunContext exec, LspToolSession session)

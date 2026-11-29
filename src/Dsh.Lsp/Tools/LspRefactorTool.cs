@@ -43,6 +43,10 @@ internal static class LspRefactorTool
             Output = LspToolSupport.Output(),
             Execute = (args, exec) => ExecuteAsync(args, exec, session),
             IsConcurrencySafe = _ => true,
+            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
+            Disclosure = new ToolDisclosure(
+                LspToolSupport.EditGroup,
+                "Preview or apply a rename or code action."),
             WriteTargets = Writes,
         };
 

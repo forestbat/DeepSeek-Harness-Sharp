@@ -32,6 +32,10 @@ internal static class LspTypesTool
             Output = LspToolSupport.Output(),
             Execute = (args, exec) => ExecuteAsync(args, exec, session),
             IsConcurrencySafe = _ => true,
+            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
+            Disclosure = new ToolDisclosure(
+                LspToolSupport.TypesGroup,
+                "Return the type table for a file or range."),
         };
 
     private static async Task<object?> ExecuteAsync(JsonElement args, ToolRunContext exec, LspToolSession session)
@@ -46,13 +50,18 @@ internal static class LspTypesTool
             .Where(fact => range is not { } window || fact.Range is { } factRange && window.Overlaps(factRange))
             .Where(fact => kinds.Count == 0 || fact.Expression is { } expression && kinds.Contains(expression.Kind.ToString()))
             .ToArray();
+        var fromHoverOnly = facts.Length > 0
+            && facts.All(fact => fact.Expression is null && fact.SourceMethod == "textDocument/hover");
         return new JsonObject
         {
             ["document"] = LspOutlineTool.Document(snapshot),
             ["metadata"] = LspToolSupport.Metadata(
                 facts.Length == 0 ? snapshot.Syntax.SourceKind : facts[0].SourceMethod,
-                facts.Length == 0,
-                facts.Length == 0 ? "no type provider produced facts for this range" : null),
+                facts.Length == 0 || fromHoverOnly,
+                facts.Length == 0
+                    ? "no type provider produced facts for this range"
+                    : fromHoverOnly ? "types came from hover text, not a structured provider" : null),
+            ["derived"] = fromHoverOnly ? LspToolSupport.Derived("evidence") : null,
             ["facts"] = new JsonArray(facts.Select(fact => (JsonNode?)Fact(fact)).ToArray()),
             ["signatures"] = LspToolSupport.Bool(args, "include_signatures", true)
                 ? new JsonArray(types.Signatures.Select(signature => (JsonNode?)Signature(signature)).ToArray())

@@ -45,6 +45,10 @@ internal static class LspHierarchyTool
             Output = LspToolSupport.Output(),
             Execute = (args, exec) => ExecuteAsync(args, exec, session),
             IsConcurrencySafe = _ => true,
+            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
+            Disclosure = new ToolDisclosure(
+                LspToolSupport.GraphGroup,
+                "Return the call or type hierarchy around one symbol."),
         };
 
     private static async Task<object?> ExecuteAsync(JsonElement args, ToolRunContext exec, LspToolSession session)

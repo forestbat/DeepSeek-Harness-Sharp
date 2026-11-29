@@ -71,6 +71,26 @@ internal static class LspToolSupport
             ["missing"] = missing,
         };
 
+    /** 工具分组: 同一类问题归一组, 组内工具在披露前对模型不可见。 */
+    public const string StructureGroup = "lsp:structure";
+    public const string TypesGroup = "lsp:types";
+    public const string GraphGroup = "lsp:graph";
+    public const string EditGroup = "lsp:edit";
+
+    /**
+     * 每个工具的超时。语言服务器冷启动差别很大(jdtls 约 11 s, gopls 2.8 s, roslyn 约 5 s),
+     * 所以统一给到能包住冷启动的值, 由服务器自己的初始化超时先失败。
+     */
+    public const int DefaultTimeoutMs = 30_000;
+
+    /**
+     * 走降级路径时标注证据强度:
+     * evidence = 原文照搬的服务器文本(例如把 hover 当类型);
+     * heuristic = 按名字或位置推断(例如把同名符号当引用)。
+     */
+    public static JsonObject Derived(string kind)
+        => new() { ["kind"] = kind };
+
     public static bool Bool(JsonElement args, string name, bool fallback = false)
         => args.TryGetProperty(name, out var value)
             && value.ValueKind is JsonValueKind.True or JsonValueKind.False

@@ -21,7 +21,8 @@ public sealed record DocumentAnalysisOptions(
     bool IncludeHierarchy = true,
     int MaxHierarchySymbols = 50,
     bool IncludeSignatures = true,
-    bool IncludeDeclaration = true)
+    bool IncludeDeclaration = true,
+    bool IncludeConcreteSyntax = false)
 {
     public static DocumentAnalysisOptions Default { get; } = new();
 }

@@ -34,6 +34,10 @@ internal static class LspReferencesTool
             Output = LspToolSupport.Output(),
             Execute = (args, exec) => ExecuteAsync(args, exec, session),
             IsConcurrencySafe = _ => true,
+            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
+            Disclosure = new ToolDisclosure(
+                LspToolSupport.GraphGroup,
+                "Return references to the symbol at one position."),
         };
 
     private static async Task<object?> ExecuteAsync(JsonElement args, ToolRunContext exec, LspToolSession session)
@@ -61,6 +65,7 @@ internal static class LspReferencesTool
                 more,
                 more ? "result paginated by limit" : null),
             ["scope"] = documentOnly ? "document" : "workspace",
+            ["derived"] = documentOnly ? LspToolSupport.Derived("evidence") : null,
             ["references"] = new JsonArray(page.Select((location, index) => (JsonNode?)new JsonObject
             {
                 ["uri"] = location.Uri,

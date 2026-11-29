@@ -34,6 +34,10 @@ internal static class LspSearchTool
             Output = LspToolSupport.Output(),
             Execute = (args, exec) => ExecuteAsync(args, exec, session),
             IsConcurrencySafe = _ => true,
+            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
+            Disclosure = new ToolDisclosure(
+                LspToolSupport.GraphGroup,
+                "Search symbols across the workspace."),
         };
 
     private static async Task<object?> ExecuteAsync(JsonElement args, ToolRunContext exec, LspToolSession session)
@@ -80,6 +84,7 @@ internal static class LspSearchTool
                 more,
                 more ? "result paginated by limit" : null),
             ["scope"] = stubsOnly ? "stubs" : "workspace",
+            ["derived"] = stubsOnly ? LspToolSupport.Derived("heuristic") : null,
             ["symbols"] = new JsonArray(page.Select((hit, index) => (JsonNode?)new JsonObject
             {
                 ["index"] = cursor + index,
