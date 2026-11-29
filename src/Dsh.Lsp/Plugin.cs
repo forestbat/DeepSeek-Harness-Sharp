@@ -1,6 +1,7 @@
 using Dsh.Plugins;
 using Dsh.Runtime;
 using Dsh.Lsp.Analysis;
+using Dsh.Lsp.Language;
 using Dsh.Lsp.Tools;
 using Dsh.Lsp.TreeSitter;
 
@@ -22,12 +23,20 @@ public sealed class Plugin : IDshPlugin
             "tree-sitter",
             syntaxTree: treeSitter,
             zone: new LanguageZoneProvider());
+        var languageRegistrations = new List<IDisposable>
+        {
+            // 这三门语言没有内置编译器: 工具只给服务器文本与树, 并标注 derived=evidence。
+            registry.RegisterLanguage(new LspLanguageTools(LspLanguageProfiles.Java, null, treeSitter)),
+            registry.RegisterLanguage(new LspLanguageTools(LspLanguageProfiles.TypeScript, null, treeSitter)),
+            registry.RegisterLanguage(new LspLanguageTools(LspLanguageProfiles.Rust, null, treeSitter)),
+        };
         var roslynRegistration = RoslynProbe.TryLoad(ctx, out _);
         var pythonRegistration = CompilerAdapterProbe.TryLoad(ctx, "Dsh.Lsp.Python.dll", out _);
         return new Registration(
             ctx.Provide(LspServer.ServiceName, new LspServer()),
             LspToolSet.Register(ctx, registry),
             providerRegistration,
+            languageRegistrations,
             roslynRegistration,
             pythonRegistration);
     }
@@ -36,6 +45,7 @@ public sealed class Plugin : IDshPlugin
         EffectHandle server,
         IDisposable tools,
         IDisposable? providers,
+        IReadOnlyList<IDisposable> languages,
         IDisposable? roslyn,
         IDisposable? python) : IDisposable
     {
@@ -43,6 +53,8 @@ public sealed class Plugin : IDshPlugin
         {
             roslyn?.Dispose();
             python?.Dispose();
+            foreach (var language in languages)
+                language.Dispose();
             providers?.Dispose();
             tools.Dispose();
             server.Dispose();
