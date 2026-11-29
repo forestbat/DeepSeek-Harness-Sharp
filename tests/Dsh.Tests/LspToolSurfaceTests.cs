@@ -1,6 +1,8 @@
 using System.Text.Json.Nodes;
 using Dsh.Agent;
 using Dsh.Lsp;
+using Dsh.Lsp.Analysis;
+using Dsh.Lsp.Language;
 using Dsh.Lsp.Tools;
 using Dsh.Runtime;
 
@@ -163,6 +165,33 @@ public sealed class LspToolSurfaceTests
             Assert.Contains("lsp_outline", names);
             Assert.Contains("fixture_members", names);
             Assert.Equal("lsp:fixture", tools.Get("fixture_members")!.Disclosure!.Group);
+        }
+    }
+
+    [Fact]
+    public void BuiltInLanguageFamilies_DeclareOnlyWhatEachLanguageHas()
+    {
+        var java = LspLanguageProfiles.Java;
+        var typeScript = LspLanguageProfiles.TypeScript;
+        var rust = LspLanguageProfiles.Rust;
+
+        // 擦除与通配符是 Java 泛型的真实形态; TS 是结构类型; Rust 泛型不型变。
+        Assert.True(java.Generics.HasFlag(LanguageGenerics.Erasure));
+        Assert.True(java.Generics.HasFlag(LanguageGenerics.Wildcards));
+        Assert.Equal(LanguageTypeSystem.Structural, typeScript.TypeSystem);
+        Assert.Equal(LanguageGenerics.Invariant, rust.Generics);
+        Assert.NotEqual(LanguageNullability.None, rust.Nullability);
+    }
+
+    [Fact]
+    public void LanguageTools_AreNamedPerLanguageAndGroupedTogether()
+    {
+        var providers = new LspProviderRegistry(new Context());
+        using (providers.RegisterLanguage(new LspLanguageTools(LspLanguageProfiles.Java, null, null)))
+        {
+            var names = providers.LanguageTools.Select(tool => tool.Name).ToArray();
+            Assert.Equal(["java_type_system"], names);
+            Assert.Equal("lsp:java", providers.LanguageTools[0].Disclosure!.Group);
         }
     }
 
