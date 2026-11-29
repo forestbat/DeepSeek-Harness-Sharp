@@ -35,8 +35,8 @@ internal static class LspSymbolTool
         var (workspace, _) = session.Resolve(args, exec);
         var position = LspToolSupport.Position(args);
         var snapshot = await workspace.GetSnapshotAsync(path, null, exec.Signal).ConfigureAwait(false);
-        var symbols = await workspace.GetSymbolsAsync(path, null, exec.Signal).ConfigureAwait(false);
-        var types = await workspace.GetTypesAsync(path, null, exec.Signal).ConfigureAwait(false);
+        var symbols = await workspace.GetSymbolsAtAsync(path, position, null, exec.Signal).ConfigureAwait(false);
+        var types = await workspace.GetTypesAtAsync(path, position, null, exec.Signal).ConfigureAwait(false);
         var declaration = await workspace.GetDeclarationAsync(path, position, exec.Signal).ConfigureAwait(false);
         var definition = await workspace.GetDefinitionAsync(path, position, exec.Signal).ConfigureAwait(false);
         var typeDefinition = await workspace.GetTypeDefinitionAsync(path, position, exec.Signal).ConfigureAwait(false);

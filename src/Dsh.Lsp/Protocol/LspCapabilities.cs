@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace Dsh.Lsp.Protocol;
@@ -18,7 +18,6 @@ public sealed record LspCapabilityProfile(
     bool SelectionRange,
     bool FoldingRange,
     bool SemanticTokens,
-    bool SemanticTokensDelta,
     bool Hover,
     bool Definition,
     bool Declaration,
@@ -38,12 +37,6 @@ public sealed record LspCapabilityProfile(
     string PositionEncoding,
     IReadOnlyList<string> SemanticTokenTypes,
     IReadOnlyList<string> SemanticTokenModifiers,
-    bool Completion = false,
-    bool Formatting = false,
-    bool RangeFormatting = false,
-    bool DocumentLink = false,
-    bool DocumentColor = false,
-    bool CodeLens = false,
     bool ExecuteCommand = false)
 {
     public bool Supports(string method) => method switch
@@ -52,7 +45,6 @@ public sealed record LspCapabilityProfile(
         "textDocument/selectionRange" => SelectionRange,
         "textDocument/foldingRange" => FoldingRange,
         "textDocument/semanticTokens/full" => SemanticTokens,
-        "textDocument/semanticTokens/full/delta" => SemanticTokensDelta,
         "textDocument/hover" => Hover,
         "textDocument/definition" => Definition,
         "textDocument/declaration" => Declaration,
@@ -70,12 +62,6 @@ public sealed record LspCapabilityProfile(
         "textDocument/implementation" => Implementation,
         "textDocument/diagnostic" => PullDiagnostics,
         "workspace/symbol" => WorkspaceSymbol,
-        "textDocument/completion" => Completion,
-        "textDocument/formatting" => Formatting,
-        "textDocument/rangeFormatting" => RangeFormatting,
-        "textDocument/documentLink" => DocumentLink,
-        "textDocument/documentColor" => DocumentColor,
-        "textDocument/codeLens" => CodeLens,
         "workspace/executeCommand" => ExecuteCommand,
         _ => false,
     };
@@ -97,7 +83,6 @@ public static class LspCapabilityParser
             Provider(capabilities, "selectionRangeProvider"),
             Provider(capabilities, "foldingRangeProvider"),
             Provider(capabilities, "semanticTokensProvider"),
-            SemanticTokensDelta(capabilities),
             Provider(capabilities, "hoverProvider"),
             Provider(capabilities, "definitionProvider"),
             Provider(capabilities, "declarationProvider"),
@@ -118,12 +103,6 @@ public static class LspCapabilityParser
             LspJson.String(capabilities, "positionEncoding") ?? "utf-16",
             Strings(legend, "tokenTypes"),
             Strings(legend, "tokenModifiers"),
-            Provider(capabilities, "completionProvider"),
-            Provider(capabilities, "documentFormattingProvider"),
-            Provider(capabilities, "documentRangeFormattingProvider"),
-            Provider(capabilities, "documentLinkProvider"),
-            Provider(capabilities, "documentColorProvider"),
-            Provider(capabilities, "codeLensProvider"),
             Provider(capabilities, "executeCommandProvider"));
     }
 
@@ -144,14 +123,6 @@ public static class LspCapabilityParser
         => LspJson.Property(capabilities, "renameProvider") is { } value
             && value.ValueKind == JsonValueKind.Object
             && LspJson.Boolean(value, "prepareProvider");
-
-    private static bool SemanticTokensDelta(JsonElement? capabilities)
-    {
-        var full = LspJson.Property(LspJson.Property(capabilities, "semanticTokensProvider"), "full");
-        return full is { } value
-            && value.ValueKind == JsonValueKind.Object
-            && LspJson.Boolean(value, "delta");
-    }
 
     private static IReadOnlyList<string> Strings(JsonElement? parent, string name)
         => LspJson.Items(LspJson.Property(parent, name))

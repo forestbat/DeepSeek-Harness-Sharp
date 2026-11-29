@@ -56,7 +56,7 @@ internal static class LspHierarchyTool
         var direction = LspJson.String(args, "direction") ?? "both";
         var maxNodes = Math.Max(1, LspToolSupport.Int(args, "max_nodes", DefaultMaxNodes));
         var cursor = Math.Max(0, LspToolSupport.Int(args, "cursor", 0));
-        var hierarchy = await workspace.GetHierarchyAsync(path, null, exec.Signal).ConfigureAwait(false);
+        var hierarchy = await workspace.GetHierarchyAtAsync(path, LspToolSupport.Position(args), null, exec.Signal).ConfigureAwait(false);
         var edges = Filter(hierarchy, kind, direction);
         var (page, more) = LspToolSupport.Page(edges, maxNodes, cursor);
         return new JsonObject

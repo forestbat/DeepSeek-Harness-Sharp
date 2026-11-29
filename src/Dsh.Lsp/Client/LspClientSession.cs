@@ -689,7 +689,6 @@ public sealed class LspClientSession : ILspRequestChannel, IAsyncDisposable
             false,
             false,
             false,
-            false,
             "utf-16",
             [],
             []);

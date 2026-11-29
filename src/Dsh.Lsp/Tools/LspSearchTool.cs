@@ -25,6 +25,8 @@ internal static class LspSearchTool
                     ["query"] = LspToolSupport.StringParameter("Name fragment to search for."),
                     ["kinds"] = LspToolSupport.StringArrayParameter("Only return these symbol kinds."),
                     ["scope"] = LspToolSupport.StringParameter("workspace or stubs; defaults to workspace."),
+                    ["expand"] = LspToolSupport.StringParameter("Stub name to expand into its symbol graph."),
+                    ["index_path"] = LspToolSupport.StringParameter("Write the workspace index to this path after searching."),
                     ["limit"] = LspToolSupport.NumberParameter($"Page size (default {DefaultLimit})."),
                     ["cursor"] = LspToolSupport.NumberParameter("Offset to continue from, as returned by next."),
                 },
@@ -68,6 +70,8 @@ internal static class LspSearchTool
             .Where(hit => kinds.Count == 0 || kinds.Contains(hit.Kind))
             .ToArray();
         var (page, more) = LspToolSupport.Page(filtered, limit, cursor);
+        if (LspJson.String(args, "index_path") is { Length: > 0 } indexPath)
+            await workspace.SaveIndexAsync(indexPath, exec.Signal).ConfigureAwait(false);
         return new JsonObject
         {
             ["document"] = LspOutlineTool.Document(snapshot),
@@ -89,6 +93,41 @@ internal static class LspSearchTool
             ["total"] = filtered.Length,
             ["more"] = more,
             ["next"] = more ? cursor + page.Count : null,
+            ["expanded"] = await ExpandAsync(workspace, args, exec).ConfigureAwait(false),
+        };
+    }
+
+    /** expand 给出 stub 名称时, 把那一条桩展开成完整的符号图。 */
+    private static async Task<JsonObject?> ExpandAsync(
+        LspWorkspace workspace,
+        JsonElement args,
+        ToolRunContext exec)
+    {
+        var name = LspJson.String(args, "expand");
+        if (string.IsNullOrWhiteSpace(name))
+            return null;
+        var stub = workspace.FindStubs(name)
+            .FirstOrDefault(candidate => candidate.Name.Equals(name, StringComparison.Ordinal));
+        if (stub is null)
+            return null;
+        var graph = await workspace.ExpandStubAsync(stub, exec.Signal).ConfigureAwait(false);
+        return new JsonObject
+        {
+            ["stub"] = stub.Id,
+            ["symbols"] = new JsonArray(graph.Nodes.Select(node => (JsonNode?)new JsonObject
+            {
+                ["id"] = node.Id,
+                ["name"] = node.Name,
+                ["kind"] = node.Kind,
+                ["range"] = LspToolSupport.Range(node.Range),
+            }).ToArray()),
+            ["edges"] = new JsonArray(graph.Edges.Select(edge => (JsonNode?)new JsonObject
+            {
+                ["from"] = edge.FromId,
+                ["kind"] = edge.Kind.ToString(),
+                ["uri"] = edge.Target.Uri,
+                ["range"] = LspToolSupport.Range(edge.Target.Range),
+            }).ToArray()),
         };
     }
 

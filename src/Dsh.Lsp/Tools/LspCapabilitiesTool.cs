@@ -38,6 +38,12 @@ internal static class LspCapabilitiesTool
         var capabilities = resolvedPath is null
             ? null
             : await workspace.GetCapabilitiesAsync(resolvedPath, exec.Signal).ConfigureAwait(false);
+        bool? supports = resolvedPath is null
+            ? null
+            : await workspace.SupportsAsync(resolvedPath, "textDocument/rename", exec.Signal).ConfigureAwait(false);
+        var raw = resolvedPath is null
+            ? null
+            : await workspace.GetServerCapabilitiesAsync(resolvedPath, exec.Signal).ConfigureAwait(false);
         return new JsonObject
         {
             ["languageId"] = language,
@@ -50,9 +56,11 @@ internal static class LspCapabilitiesTool
                     ["version"] = capabilities.ServerVersion,
                     ["syncKind"] = capabilities.SyncKind.ToString(),
                     ["positionEncoding"] = capabilities.PositionEncoding,
+                    ["renameSupported"] = supports,
                 },
             ["adapters"] = session.Adapters(language),
             ["layers"] = Layers(capabilities, session.HasAdapter(language)),
+            ["raw"] = raw is { } value ? JsonNode.Parse(value.GetRawText()) : null,
         };
     }
 

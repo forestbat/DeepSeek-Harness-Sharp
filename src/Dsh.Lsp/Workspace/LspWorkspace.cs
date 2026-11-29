@@ -206,6 +206,55 @@ public sealed class LspWorkspace : IAsyncDisposable
             static (cache, value) => cache.Hierarchy = value,
             cancellationToken);
 
+    /** 只解析点名节点: 点查询不该顺手把整份符号表都打一遍服务器。 */
+    public async Task<SymbolGraph> GetSymbolsAtAsync(
+        string path,
+        LspPosition position,
+        string? text = null,
+        CancellationToken cancellationToken = default)
+    {
+        var (session, document) = await EnsureFileAsync(path, text, cancellationToken).ConfigureAwait(false);
+        var snapshot = await GetSnapshotAsync(path, text, cancellationToken).ConfigureAwait(false);
+        var node = snapshot.Syntax.FindAt(position);
+        return node is null
+            ? new SymbolGraph(document.Uri, document.Version, [], [])
+            : await new DocumentAnalysisService(session, _analysisOptions, _syntaxTreeProvider, _structuredTypeProvider, _flowProvider)
+                .BuildSymbolsAsync(snapshot, [node], cancellationToken)
+                .ConfigureAwait(false);
+    }
+
+    public async Task<HierarchyGraph> GetHierarchyAtAsync(
+        string path,
+        LspPosition position,
+        string? text = null,
+        CancellationToken cancellationToken = default)
+    {
+        var (session, document) = await EnsureFileAsync(path, text, cancellationToken).ConfigureAwait(false);
+        var snapshot = await GetSnapshotAsync(path, text, cancellationToken).ConfigureAwait(false);
+        var node = snapshot.Syntax.FindAt(position);
+        return node is null
+            ? HierarchyGraph.Empty(document.Uri, document.Version)
+            : await new DocumentAnalysisService(session, _analysisOptions, _syntaxTreeProvider, _structuredTypeProvider, _flowProvider)
+                .BuildHierarchyAsync(snapshot, [node], cancellationToken)
+                .ConfigureAwait(false);
+    }
+
+    public async Task<TypeFactsSnapshot> GetTypesAtAsync(
+        string path,
+        LspPosition position,
+        string? text = null,
+        CancellationToken cancellationToken = default)
+    {
+        var (session, document) = await EnsureFileAsync(path, text, cancellationToken).ConfigureAwait(false);
+        var snapshot = await GetSnapshotAsync(path, text, cancellationToken).ConfigureAwait(false);
+        var node = snapshot.Syntax.FindAt(position);
+        return node is null
+            ? TypeFactsSnapshot.Empty
+            : await new DocumentAnalysisService(session, _analysisOptions, _syntaxTreeProvider, _structuredTypeProvider, _flowProvider)
+                .ExtractTypesAsync(snapshot, [node], cancellationToken)
+                .ConfigureAwait(false);
+    }
+
     public Task<TypeFactsSnapshot> GetTypesAsync(
         string path,
         string? text = null,

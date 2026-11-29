@@ -54,6 +54,26 @@ internal static class LspRefactorTool
         var action = LspJson.String(args, "action") ?? "prepare_rename";
         var position = LspToolSupport.Position(args);
         var apply = LspToolSupport.Bool(args, "apply");
+        var candidates = action is "code_actions" or "apply_code_action"
+            ? null
+            : Candidates(snapshot, position);
+        if (candidates is { Count: > 1 })
+        {
+            return new JsonObject
+            {
+                ["document"] = LspOutlineTool.Document(snapshot),
+                ["action"] = action,
+                ["applied"] = false,
+                ["result"] = new JsonObject
+                {
+                    ["metadata"] = LspToolSupport.Metadata("textDocument/documentSymbol", true, "several symbols cover this position"),
+                    ["candidates"] = candidates,
+                    ["selectedIndex"] = null,
+                    ["hint"] = "pass line and character that fall inside one candidate, or narrow the position",
+                },
+            };
+        }
+
         var body = action switch
         {
             "prepare_rename" => await PrepareAsync(workspace, path, position, exec).ConfigureAwait(false),
@@ -62,6 +82,12 @@ internal static class LspRefactorTool
             "apply_code_action" => await ApplyActionAsync(args, workspace, path, position, apply, exec).ConfigureAwait(false),
             _ => throw new ArgumentException($"unknown action '{action}'"),
         };
+        if (candidates is { Count: 1 })
+        {
+            body["candidates"] = candidates;
+            body["selectedIndex"] = 0;
+        }
+
         return new JsonObject
         {
             ["document"] = LspOutlineTool.Document(snapshot),
@@ -69,6 +95,29 @@ internal static class LspRefactorTool
             ["applied"] = apply && action is "rename" or "apply_code_action" && body["applied"]?.GetValue<bool>() == true,
             ["result"] = body,
         };
+    }
+
+    /**
+     * 一个位置上覆盖多个符号时, 服务器与用户看到的不是同一个目标。
+     * 这里列出候选并要求回传更精确的位置, 不替调用方猜。
+     */
+    private static JsonArray? Candidates(DocumentSnapshot snapshot, LspPosition position)
+    {
+        var matches = snapshot.Syntax.Nodes
+            .Where(node => node.Range.Contains(position))
+            .Select((node, index) => (node, index))
+            .ToArray();
+        return matches.Length <= 1
+            ? null
+            : new JsonArray(matches.Select(match => (JsonNode?)new JsonObject
+            {
+                ["index"] = match.index,
+                ["name"] = match.node.Name,
+                ["kind"] = match.node.Kind,
+                ["detail"] = match.node.Detail,
+                ["range"] = LspToolSupport.Range(match.node.Range),
+                ["selectionRange"] = LspToolSupport.Range(match.node.SelectionRange),
+            }).ToArray());
     }
 
     private static async Task<JsonObject> PrepareAsync(
@@ -100,7 +149,7 @@ internal static class LspRefactorTool
         var newName = LspJson.String(args, "new_name")
             ?? throw new ArgumentException("new_name is required for rename");
         var result = await workspace.ApplyRenameAsync(path, position, newName, apply, exec.Signal).ConfigureAwait(false);
-        return Applied(result, apply);
+        return await AppliedAsync(workspace, path, result, apply, exec).ConfigureAwait(false);
     }
 
     private static async Task<JsonObject> ActionsAsync(
@@ -142,7 +191,33 @@ internal static class LspRefactorTool
         var result = await workspace
             .ApplyCodeActionAsync(path, Window(args, position), title, apply, exec.Signal)
             .ConfigureAwait(false);
-        return Applied(result, apply);
+        return await AppliedAsync(workspace, path, result, apply, exec).ConfigureAwait(false);
+    }
+
+    /**
+     * 落盘成功后把这次改动通知给服务器并重建依赖方;
+     * 预览不碰磁盘, 也就没有失效可言。
+     */
+    private static async Task<JsonObject> AppliedAsync(
+        LspWorkspace workspace,
+        string path,
+        WorkspaceEditApplyResult result,
+        bool apply,
+        ToolRunContext exec)
+    {
+        var body = Applied(result, apply);
+        if (!apply || !result.IsValid)
+            return body;
+        await workspace.NotifyFileChangedAsync(path, LspFileEventType.Changed, exec.Signal).ConfigureAwait(false);
+        var invalidated = await workspace
+            .ReanalyzeDependentsAsync(LspDocumentUri.FromPath(path), exec.Signal)
+            .ConfigureAwait(false);
+        body["invalidated"] = new JsonArray(invalidated
+            .SelectMany(invalidation => invalidation.AffectedUris)
+            .Distinct(StringComparer.Ordinal)
+            .Select(uri => (JsonNode?)uri)
+            .ToArray());
+        return body;
     }
 
     /** 落盘前的诊断只作提示: 有问题的编辑照样如实报告, 由调用方决定下一步。 */

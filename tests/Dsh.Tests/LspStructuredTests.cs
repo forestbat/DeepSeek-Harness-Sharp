@@ -259,7 +259,7 @@ public sealed class LspStructuredTests
         Assert.Equal(LspTextDocumentSyncKind.Incremental, capabilities.SyncKind);
         Assert.True(capabilities.DocumentSymbol);
         Assert.True(capabilities.SelectionRange);
-        Assert.True(capabilities.SemanticTokensDelta);
+        Assert.True(capabilities.SemanticTokens);
         Assert.True(capabilities.PrepareRename);
         Assert.True(capabilities.CodeAction);
         Assert.True(capabilities.PullDiagnostics);

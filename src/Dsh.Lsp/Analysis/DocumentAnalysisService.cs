@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dsh.Lsp.Client;
 using Dsh.Lsp.Model;
@@ -84,6 +84,40 @@ public sealed class DocumentAnalysisService(
         CancellationToken cancellationToken = default)
         => new SymbolGraphBuilder(session, snapshot.Capabilities)
             .BuildAsync(snapshot.Document, snapshot.Syntax, _options, cancellationToken);
+
+    /** 只解析调用方点名的节点。 */
+    public Task<SymbolGraph> BuildSymbolsAsync(
+        DocumentSnapshot snapshot,
+        IReadOnlyList<SyntaxNode> nodes,
+        CancellationToken cancellationToken = default)
+        => new SymbolGraphBuilder(session, snapshot.Capabilities)
+            .BuildAsync(snapshot.Document, ToSymbols(snapshot.Document, nodes), _options, cancellationToken);
+
+    public Task<HierarchyGraph> BuildHierarchyAsync(
+        DocumentSnapshot snapshot,
+        IReadOnlyList<SyntaxNode> nodes,
+        CancellationToken cancellationToken = default)
+        => new HierarchyGraphBuilder(session, snapshot.Capabilities)
+            .BuildAsync(snapshot.Document, nodes, _options, cancellationToken);
+
+    public Task<TypeFactsSnapshot> ExtractTypesAsync(
+        DocumentSnapshot snapshot,
+        IReadOnlyList<SyntaxNode> nodes,
+        CancellationToken cancellationToken = default)
+        => new TypeFactExtractor(session, snapshot.Capabilities, structuredTypeProvider)
+            .ExtractAsync(snapshot.Document, nodes, _options, cancellationToken);
+
+    private static IReadOnlyList<SymbolNode> ToSymbols(LspDocument document, IReadOnlyList<SyntaxNode> nodes)
+        => nodes.Select(node => new SymbolNode(
+            SymbolIdentity.For(document.Uri, node),
+            node.Name,
+            node.Kind,
+            node.Detail,
+            document.Uri,
+            node.Range,
+            node.SelectionRange,
+            document.Version,
+            "textDocument/documentSymbol")).ToArray();
 
     public ScopeGraph BuildScopes(DocumentSnapshot snapshot)
         => ScopeGraphBuilder.Build(snapshot.Document, snapshot.Syntax);
