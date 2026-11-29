@@ -315,12 +315,16 @@ internal static class ChunkRows
      * 只解出信封(type/seq/time/ignorable/surfaceOp), `data` 留到访问时再解 —— 事件持有的是这块明文里的
      * 一个切片(同一段的所有记录共用一个数组), 所以每条事件不额外分配负载, 百万条日志也不必物化百万个 payload。
      * 追加而不是返回列表: 逐行解析一千万次, 每次多一个单元素数组就是白白的一批垃圾。
+     *
+     * `payloadSource` 非空时事件**不持有明文切片**, 负载按序号回读(见 `ISessionEventSource`):
+     * 全量打开那条路要用它, 否则整份解压后的明文会被一百万条事件一直吊着。
      */
-    public static int DecodeStorageRecord(ReadOnlyMemory<byte> record, List<SessionEvent> into)
+    public static int DecodeStorageRecord(ReadOnlyMemory<byte> record, List<SessionEvent> into,
+        ISessionEventSource? payloadSource = null)
     {
         // chunk 打包行要展开成多条, 没有"一段连续明文"可用, 只能当场物化。
         // 解信封时顺手把 type 拿到(它总是第一个属性), 于是这里不为"是不是打包行"多扫一遍记录。
-        if (ParseEnvelope(record, out var chunkTag) is { } envelope)
+        if (ParseEnvelope(record, payloadSource, out var chunkTag) is { } envelope)
         {
             into.Add(envelope);
             return 1;
@@ -343,7 +347,8 @@ internal static class ChunkRows
      *
      * 一次顺序扫完: type/seq/time/ignorable/surfaceOp/sourceEventSeqs/data, data 只 Skip 不建负载。
      */
-    private static SessionEvent? ParseEnvelope(ReadOnlyMemory<byte> record, out string? chunkTag)
+    private static SessionEvent? ParseEnvelope(ReadOnlyMemory<byte> record, ISessionEventSource? payloadSource,
+        out string? chunkTag)
     {
         var reader = new Utf8JsonReader(record.Span);
         string? type = null;
@@ -434,7 +439,62 @@ internal static class ChunkRows
         if (fallback && type == SessionEventTypes.RequestHeader)
             throw new SessionFormatUnsupportedException(
                 "session log contains a request/header event with the unsupported legacy reason \"fallback\"; refusing to interpret the log — it was written by a retired pre-release harness");
+        if (payloadSource is { } source)
+        {
+            // 打开期间**一定会被问负载**的那几种事件当场物化, 其余走回读。
+            // 依据是打开路径的固定访问模式: 折叠要 request/header、request/context、working-directory/change、
+            // session/revert, 派生消息要那五种 surface-eligible 类型。它们总共只有几百条, 留着不占什么;
+            // 而如果也让它们回读, 取 400 条散落的负载就等于把整份日志重解压一遍(粗帧日志上实测 3 倍慢)。
+            if (NeedsPayloadWhileOpening(type) && TryReadPayload(type, record, out var eager))
+                return new SessionEvent(type, seq, time, ignorable, surfaceOp, null, source)
+                    { SourceEventSeqs = sourceEventSeqs, Data = eager };
+            return new SessionEvent(type, seq, time, ignorable, surfaceOp, null, source) { SourceEventSeqs = sourceEventSeqs };
+        }
         return new SessionEvent(type, seq, time, ignorable, surfaceOp, null, record) { SourceEventSeqs = sourceEventSeqs };
+    }
+
+    /**
+     * 打开期间必然会被访问负载的类型。
+     *
+     * 依据是打开路径的固定访问模式, 不是猜:
+     * - 折叠: request/header、request/context、working-directory/change、session/revert;
+     * - 派生消息: 五种 surface-eligible 类型;
+     * - 中断收尾(`SessionRepair.Scan`)要读每条 turn/step/tool 事件的回合号与步号。
+     * 这些事件的负载都很小(几个整数到一段文本), 而如果让它们也走回读, 每一类都会把整份日志按页重解一遍。
+     */
+    private static bool NeedsPayloadWhileOpening(string type)
+        => type switch
+        {
+            SessionEventTypes.RequestHeader => true,
+            SessionEventTypes.RequestContext => true,
+            SessionEventTypes.WorkingDirectoryChange => true,
+            SessionEventTypes.SessionRevert => true,
+            SessionEventTypes.TurnStart => true,
+            SessionEventTypes.TurnEnd => true,
+            SessionEventTypes.StepStart => true,
+            SessionEventTypes.StepEnd => true,
+            SessionEventTypes.ToolCall => true,
+            SessionEventTypes.AssistantMessage => true,
+            SessionEventTypes.ToolResult => true,
+            SessionEventTypes.UserMessage => true,
+            SessionEventTypes.SystemMessage => true,
+            _ => false,
+        };
+
+    /** 解这一条记录的负载; 解不出来就返回 false(交给回读路径, 它有自己的容错)。 */
+    private static bool TryReadPayload(string type, ReadOnlyMemory<byte> record, out SessionEventPayload payload)
+    {
+        try
+        {
+            // 只解 data 那一段: 整条记录再走一遍完整反序列化(含信封与 surfaceOp)在这里是白付的。
+            payload = SessionEventCodec.DecodeDataOnly(record, type);
+            return payload.Type == type;
+        }
+        catch (Exception error) when (error is JsonException or FormatException)
+        {
+            payload = null!;
+            return false;
+        }
     }
 
     /**

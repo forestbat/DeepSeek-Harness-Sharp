@@ -34,14 +34,21 @@ internal sealed class SessionLogScanner
     private long _taken;
     /** 已经被取走的事件数(见 TakeEvents): 收尾重编号要按它给出绝对下标。 */
     private long _released;
+    /** 非空时事件不持有明文切片, 负载按这个来源回读(见 FramePayloadSource)。 */
+    private readonly ISessionEventSource? _payloadSource;
 
     /**
      * seqBase: 扫描起点对应的绝对 seq。缺页重读拿到的是一段中间帧, 它本来就从中途开始,
      * 不能按"seq 必须从 0 开始"判损伤, 也不能在损伤时重编号(窗口要按绝对 seq 过滤)。
+     *
+     * payloadSource: 给了就不让事件持有明文切片 —— 解压出来的这块明文用完即可被回收,
+     * 负载等真正访问时按序号回读。整份日志留在内存里的场景(全量打开)用它,
+     * 一次只读一小段、读完还要继续用的场景(窗口读/切片)不给, 让事件直接攥着切片。
      */
-    public SessionLogScanner(ReadOnlySpan<byte> headerRecord, long seqBase = 0)
+    public SessionLogScanner(ReadOnlySpan<byte> headerRecord, long seqBase = 0, ISessionEventSource? payloadSource = null)
     {
         _seqBase = seqBase;
+        _payloadSource = payloadSource;
         var parsed = SessionLogHeader.ParseHeaderRecord(headerRecord);
         Meta = parsed.Meta;
         InheritedEventCount = parsed.InheritedEventCount;
@@ -299,7 +306,7 @@ internal sealed class SessionLogScanner
      * **可并行**: 它不读"前面已经收下多少条"这类顺序状态, 也不改任何共享字段 ——
      * 上一块剩下的半行由调用方按块序拼进来, 本块末尾的半行由返回值交回。
      */
-    private static byte[] Decode(ReadOnlyMemory<byte> chunk, long chunkStart, byte[] carried,
+    private byte[] Decode(ReadOnlyMemory<byte> chunk, long chunkStart, byte[] carried,
         List<SessionEvent> decoded, List<Row> rows)
     {
         var span = chunk.Span;
@@ -331,12 +338,12 @@ internal sealed class SessionLogScanner
     }
 
     /** 解一条记录, 追加成一行(损伤位置记成这一行的起点)。 */
-    private static void DecodeRow(ReadOnlyMemory<byte> line, long startByte, List<SessionEvent> decoded, List<Row> rows)
+    private void DecodeRow(ReadOnlyMemory<byte> line, long startByte, List<SessionEvent> decoded, List<Row> rows)
     {
         var start = decoded.Count;
         try
         {
-            var count = ChunkRows.DecodeStorageRecord(line, decoded);
+            var count = ChunkRows.DecodeStorageRecord(line, decoded, _payloadSource);
             rows.Add(new Row(start, count, startByte, startByte + line.Length + 1, false));
         }
         catch (Exception)

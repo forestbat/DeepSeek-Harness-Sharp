@@ -118,9 +118,16 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
      * 一段历史, 以日志字节交付: 只按帧索引切磁盘上的字节, 不解压、不物化、不序列化。
      *
      * 会话在内存里也只切磁盘: 内存里的尾巴可能在落盘批量里还没写出, 那几条由实时事件流补, 与切片按序号接上。
+     *
+     * 切一片是同步的磁盘活(这份日志一条事件一帧, 2000 条就是 2000 次 seek+read, 30ms 量级)。
+     * 留在 JSON-RPC 的读循环上做完, 客户端并发的 4 片就被排成一串(实测每片从 66ms 涨到 280ms, 整份打开 60s);
+     * 交给线程池之后 4 片真正并行。
      */
     public Task<RemoteLogSlice> GetSessionLogSliceAsync(
         string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken)
+        => Task.Run(() => ReadLogSlice(sessionId, fromEvent, maxEvents), cancellationToken);
+
+    private RemoteLogSlice ReadLogSlice(string sessionId, long fromEvent, int maxEvents)
     {
         var id = SessionId.Create(sessionId);
         var persistence = runtime.Persistence
@@ -131,9 +138,9 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
         var policy = runtime.Store.Get(id) is { } session
             ? approvals?.EffectivePolicy(session).ToString()
             : null;
-        return Task.FromResult(new RemoteLogSlice(
+        return new RemoteLogSlice(
             slice.Bytes, slice.Header, slice.FromSeq, slice.EventCount, slice.TotalEventCount, policy,
-            slice.ContentHash));
+            slice.ContentHash);
     }
 
     /** 窗口化打开的尾窗: 服务一页历史足够, 剩下的按页取。 */
@@ -269,7 +276,10 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
     {
         for (var seq = session.Seq - 1; seq >= session.ResidentFrom; seq--)
         {
-            if (session.EventAt(seq)?.Data is not UserMessagePayload { Message.Source: UserMessageSource } user)
+            // 先看类型: 负载是惰性回读的, 对尾窗里每条事件取一次 `Data` 就是每条一次解压+解码。
+            if (session.EventAt(seq) is not { Type: SessionEventTypes.UserMessage } sessionEvent)
+                continue;
+            if (sessionEvent.Data is not UserMessagePayload { Message.Source: UserMessageSource } user)
                 continue;
             var text = string.Concat(user.Message.Content.OfType<TextBlock>().Select(block => block.Text));
             if (text.Length > 0)

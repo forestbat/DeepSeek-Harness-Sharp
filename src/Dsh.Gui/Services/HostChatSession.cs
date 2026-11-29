@@ -964,7 +964,8 @@ public sealed class HostChatSession : IDisposable
                 ObserveDeliverables(batch);
             for (var offset = 0; offset < batch.Count; offset += 1)
             {
-                if (batch[offset].Data is TurnStartPayload)
+                // 先看类型: 惰性历史里取一次 `Data` 就是解一次帧, 而这里每条事件都会走一遍。
+                if (batch[offset].Type == SessionEventTypes.TurnStart)
                     turnStart = next + offset;
             }
             next += count;
@@ -1014,6 +1015,9 @@ public sealed class HostChatSession : IDisposable
     {
         foreach (var sessionEvent in events)
         {
+            // 先看类型: 交付物在整段历史里只有几条, 为它们给每条事件解一次负载不值得。
+            if (sessionEvent.Type != DeliverablesPresentedPayload.EventType)
+                continue;
             if (sessionEvent.Data is DeliverablesPresentedPayload)
                 _deliverableEvents.Add(sessionEvent);
         }

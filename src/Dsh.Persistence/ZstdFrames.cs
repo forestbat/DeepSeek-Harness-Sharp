@@ -355,6 +355,49 @@ public static class ZstdFrames
             total += plaintextSizes[slot];
         return total;
     }
+
+    /**
+     * 把一组**连续的**帧逐帧并行解压, 每帧解出来的明文各自成块返回。
+     *
+     * 与 `DecompressFrames` 的区别是它不要求"拼成一整块": 调用方(按页读一窗)只要拿到每帧的明文,
+     * 按序拼不拼由它自己决定。逐帧并行是这里的关键 —— 一条事件一帧的日志上, 一次读窗就是几千帧。
+     */
+    public static byte[][] DecompressFramesParallel(IReadOnlyList<FrameRange> frames, byte[] buffer, long[] sizes)
+    {
+        var plains = new byte[frames.Count][];
+        var workers = Math.Min(Environment.ProcessorCount, frames.Count);
+        if (workers <= 1)
+        {
+            for (var slot = 0; slot < frames.Count; slot += 1)
+                plains[slot] = DecompressFrameIntoSlot(frames[slot], buffer, sizes[slot]);
+            return plains;
+        }
+        var blocks = new Task[workers];
+        for (var worker = 0; worker < workers; worker += 1)
+        {
+            var index = worker;
+            blocks[index] = Task.Run(() =>
+            {
+                for (var slot = index; slot < frames.Count; slot += workers)
+                    plains[slot] = DecompressFrameIntoSlot(frames[slot], buffer, sizes[slot]);
+            });
+        }
+        Task.WaitAll(blocks);
+        return plains;
+    }
+
+    private static byte[] DecompressFrameIntoSlot(FrameRange frame, byte[] buffer, long size)
+    {
+        var length = frame.End - frame.Start;
+        if (size is > 0 and <= int.MaxValue)
+        {
+            var plain = new byte[size];
+            if (ZstandardDecoder.TryDecompress(buffer.AsSpan(frame.Start, length), plain, out var written)
+                && written == plain.Length)
+                return plain;
+        }
+        return DecompressFrame(buffer, frame.Start, length, frame.Start);
+    }
             /**
      * 逐帧解压, 单帧解不出来就跳过并报告。
      * 拼接帧一次解整段最快, 但里面只要有一帧坏了, 整段就整体失败 —— 那会让"一条会话坏一帧就再也打不开"。
@@ -441,11 +484,13 @@ public static class ZstdFrames
         }
         else
         {
+            // **按明文字节数分组, 不按帧数**: 帧的大小差两个数量级(chunk 帧几百字节、工具输出帧上兆),
+            // 按帧数均分会让某个核分到几帧超大帧而其它核早早就空了(实测 13.9MB 的粗帧日志因此慢 3 倍)。
+            var bounds = SplitByPlaintext(frames, skip, plaintextSizes, workers);
             var blocks = new Task[workers];
             for (var worker = 0; worker < workers; worker += 1)
             {
-                var from = skip + (frames.Count - skip) * worker / workers;
-                var to = skip + (frames.Count - skip) * (worker + 1) / workers;
+                var (from, to) = bounds[worker];
                 blocks[worker] = Task.Run(() =>
                 {
                     if (!DecompressBlock(source, frames, offsets, from, to, plain))
@@ -457,6 +502,40 @@ public static class ZstdFrames
         return failed != 0
             ? DecompressBytes(source, frames[skip].Start, frames[^1].End - frames[skip].Start, Math.Max(16, source.Length))
             : plain;
+    }
+
+    /** 把 [skip, count) 切成 workers 段, 每段解压后的字节数大致相当。 */
+    private static (int From, int To)[] SplitByPlaintext(
+        IReadOnlyList<FrameRange> frames, int skip, long[] plaintextSizes, int workers)
+    {
+        var bounds = new (int From, int To)[workers];
+        long total = 0;
+        for (var slot = skip; slot < frames.Count; slot += 1)
+            total += plaintextSizes[slot];
+        var target = total / Math.Max(1, workers);
+        var from = skip;
+        var accumulated = 0L;
+        for (var worker = 0; worker < workers; worker += 1)
+        {
+            if (worker == workers - 1)
+            {
+                bounds[worker] = (from, frames.Count);
+                break;
+            }
+            var to = from;
+            while (to < frames.Count && accumulated < target)
+            {
+                accumulated += plaintextSizes[to];
+                to += 1;
+            }
+            // 至少前进一帧, 否则超大帧会让这一段永远空着、剩下的活全压到最后一个核。
+            if (to == from)
+                to = Math.Min(frames.Count, from + 1);
+            bounds[worker] = (from, to);
+            from = to;
+            accumulated = 0;
+        }
+        return bounds;
     }
 
     /** 解 [from, to) 这一段帧到它们在明文缓冲里的位置; 有一帧解出来的长度与帧头声明不符就返回 false。 */

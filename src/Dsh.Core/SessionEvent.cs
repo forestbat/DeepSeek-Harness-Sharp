@@ -7,6 +7,20 @@ using Dsh.Llm;
 
 namespace Dsh.Core;
 
+/**
+ * 一条事件的负载从哪里按需取回。
+ *
+ * 全量打开时事件只留信封, 负载留到真正访问 `Data` 时才解 —— 而"解出来的那一条"得有个来源:
+ * 最常见的是手里就攥着记录原文(`_rawRecord`), 但把整份明文的切片发给一百万条事件, 等于让 546MB
+ * 明文被它们一直吊着。于是默认来源改成"按序号去日志里取那一条": 内存里只剩事件对象本身,
+ * 取一条的代价是解压它所在的那一帧(几毫秒), 而真正会被访问的只有视口里那几十条。
+ */
+public interface ISessionEventSource
+{
+    /** 按序号取回一条事件的负载; 日志里取不到就抛(不伪造内容)。 */
+    SessionEventPayload ReadPayload(long seq);
+}
+
 [JsonConverter(typeof(SessionEventJsonConverter))]
 public sealed record SessionEvent
 {
@@ -14,8 +28,12 @@ public sealed record SessionEvent
     private ReadOnlyMemory<byte> _rawRecord;
     private string? _type;
     private long? _time;
-    /** 只读信封时的延迟来源: 真正要 Type/Time/Data 了才去解那一条记录。 */
-    private Func<SessionEvent>? _deferred;
+    /**
+     * 只读信封时"剩下的一切"从哪里来: 要么是一个按需解出整条事件的委托(窗口读/分页),
+     * 要么是一个按序号取回负载的来源(全量打开)。两者互斥, 所以共用一个字段 ——
+     * 事件对象有上百万个, 每个多一个空字段就是白占的几 MB。
+     */
+    private object? _lazy;
     private SessionEvent? _resolved;
 
     public SessionEvent()
@@ -42,26 +60,47 @@ public sealed record SessionEvent
     }
 
     /**
+     * **不持有明文**的信封: 序号/类型/时刻现成, 负载等真正访问时由 `source` 按序号取回。
+     *
+     * 全量打开走这条: 一百万条事件因此不把整份解压后的明文一起留在内存里(实测那占常驻的 75%),
+     * 代价是访问一条老事件的负载要解压它所在的那一帧 —— 而打开会话时会被访问的只有视口里几十条。
+     */
+    [SetsRequiredMembers]
+#pragma warning disable CS8618 // Data 由 getter 从 source 取回
+    internal SessionEvent(string type, long seq, long time, bool ignorable, SurfaceOp? surfaceOp,
+        IReadOnlyList<long>? sourceEventSeqs, ISessionEventSource source)
+#pragma warning restore CS8618
+    {
+        Type = type;
+        Seq = seq;
+        Time = time;
+        Ignorable = ignorable;
+        SurfaceOp = surfaceOp;
+        SourceEventSeqs = sourceEventSeqs;
+        _lazy = source;
+    }
+
+    /**
      * **只读信封**的构造入口: 序号立刻可用(索引里就有), 类型/时刻/负载留到第一次真正用到时才解。
      *
      * 用于"百万条事件从头扫到尾"这类动作: 扫的时候只取序号, 一条负载都不解, 于是耗时从"整段解码"
      * 降到"查表"; 只有视口里真正要渲染的那几条才会解出负载。解出来的负载由 `resolve` 自己缓存。
      */
 [SetsRequiredMembers]
-#pragma warning disable CS8618 // Type/Time/Data 由 _deferred 提供
+#pragma warning disable CS8618 // Type/Time/Data 由延迟来源提供
     internal SessionEvent(long seq, Func<SessionEvent> resolve)
 #pragma warning restore CS8618
     {
         Seq = seq;
-        _deferred = resolve;
+        _lazy = resolve;
     }
 
-    private SessionEvent Resolved => _resolved ??= _deferred!();
+    private SessionEvent Resolved => _resolved ??= ((Func<SessionEvent>)_lazy!)();
 
     /** 只读信封事件的构造入口: 序号立刻可用, 类型/时刻/负载第一次用到时才由 `resolve` 解出。 */
     public static SessionEvent Deferred(long seq, Func<SessionEvent> resolve) => new(seq, resolve);
 
-    /** 事件类型。只读信封时由 `_deferred` 解出(第一次访问才解)。 */
+    /** 事件类型。只读信封时由延迟来源解出(第一次访问才解)。 */
     public required string Type
     {
         get => _type ?? Resolved.Type;
@@ -71,7 +110,7 @@ public sealed record SessionEvent
     /** 序号: 索引里直接就有, 不触发任何解码。 */
     public required long Seq { get; init; }
 
-    /** 时刻(Unix 毫秒)。只读信封时由 `_deferred` 解出。 */
+    /** 时刻(Unix 毫秒)。只读信封时由延迟来源解出。 */
     public required long Time
     {
         get => _time ?? Resolved.Time;
@@ -79,8 +118,7 @@ public sealed record SessionEvent
     }
 
     /**
-     * 负载。窗口读取时它是惰性的: 切窗与折叠只用得到信封, 把 2 万条事件的 payload 全物化是白花的。
-     * 全量读取不走惰性 —— 那条路径要把整份日志留在内存里, 逐条留原始记录等于明文再存一份。
+     * 负载。打开会话时它是惰性的: 切窗与折叠只用得到信封, 把百万条事件的 payload 全物化是白花的。
      */
     public required SessionEventPayload Data
     {
@@ -88,17 +126,43 @@ public sealed record SessionEvent
         {
             if (_data is { } cached)
                 return cached;
-            var payload = _deferred is not null ? Resolved.Data : SessionEventCodec.DecodeRecordPayload(_rawRecord);
-            // 解出来就不再压着那一帧明文: 否则整帧数组会被单条消息一直吊着。
+            var payload = ResolvePayload();
+            // 解出来就不再压着原始记录: 否则整帧数组会被单条消息一直吊着。
             _rawRecord = default;
+            _lazy = null;
             return _data = payload;
         }
         init => _data = value;
     }
 
+    private SessionEventPayload ResolvePayload()
+    {
+        if (_lazy is Func<SessionEvent> resolve)
+            return resolve().Data;
+        if (_lazy is ISessionEventSource source)
+            return source.ReadPayload(Seq);
+        return SessionEventCodec.DecodeRecordPayload(_rawRecord);
+    }
+
     public bool Ignorable { get; init; }
     public SurfaceOp? SurfaceOp { get; init; }
     public IReadOnlyList<long>? SourceEventSeqs { get; init; }
+
+    /** 这条事件引用的原始记录字节数; 不持有明文时为 0。页缓存按它估占用。 */
+    internal int RecordLength => _rawRecord.Length;
+
+    /**
+     * 这条事件的负载从哪儿来(供测试与诊断): `materialized` = 已经解出来了,
+     * `readback` = 按序号回读(不占明文), `record` = 持有记录切片(占明文), `deferred` = 按需解整条事件。
+     */
+    internal string PayloadSourceKind => _data is not null
+        ? "materialized"
+        : _lazy switch
+        {
+            ISessionEventSource => "readback",
+            Func<SessionEvent> => "deferred",
+            _ => _rawRecord.IsEmpty ? "none" : "record",
+        };
 
     public bool IsSurfaceEligible => SessionEventTypes.SurfaceEligible.Contains(Type);
 
@@ -263,6 +327,34 @@ public static class SessionEventCodec
         var decoded = JsonSerializer.Deserialize(record.Span, DshJson.Info<SessionEvent>())
             ?? throw new JsonException("stored session record deserialized to null");
         return decoded.Data;
+    }
+
+    /**
+     * 只解一条记录里的 `data`, 信封字段一个都不碰(调用方刚解过、不需要再来一遍)。
+     *
+     * 注册表里的类型走直读分支; 未知类型退回"建 JsonElement 再按不透明记录收下"。
+     */
+    internal static SessionEventPayload DecodeDataOnly(ReadOnlyMemory<byte> record, string type)
+    {
+        if (record.IsEmpty)
+            throw new JsonException("session event has no payload source");
+        var reader = new Utf8JsonReader(record.Span);
+        if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+            throw new JsonException("session event must be an object");
+        while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+        {
+            if (!reader.ValueTextEquals("data"))
+            {
+                reader.Read();
+                reader.Skip();
+                continue;
+            }
+            reader.Read();
+            if (TryReadDirectly(type, ref reader, DshJson.Options, out var direct))
+                return direct;
+            return ReadPayload(type, JsonElement.ParseValue(ref reader), false, DshJson.Options);
+        }
+        throw new JsonException("session event has no data");
     }
 
     public static SessionEventPayload ReadPayload(string type, JsonElement data, bool ignorable, JsonSerializerOptions options)
