@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
+using Dsh.Agent;
 using Dsh.Core;
 using Dsh.Fleet;
 using Dsh.Gui.Services;
@@ -79,6 +80,126 @@ public sealed class RealSessionValidationTests
         }
         Assert.True(failures.Length == 0, $"截断降级未通过:\n{failures}");
     }
+
+    /**
+     * 窗口化恢复必须与整份恢复给出**同一份历史**: "打开只有半截"就是这条判据塌了。
+     *
+     * 第一次打开没有检查点, 走整份恢复并顺手写下检查点; 第二次打开就只剩尾窗 + 检查点。
+     * 两次的 `DeriveMessages()` 逐条比(角色/文本/工具调用的 id、名字、参数/工具结果), 再抽查首、中、尾三个序号
+     * 的事件取不取得到、类型是否相同。窗口化少折一段前缀、检查点停在一半、丢了尾窗, 都会在第一条不一致处暴露。
+     *
+     * 每份会话先复制到隔离宿主再跑: 源目录一个字节都不动(检查点也写在副本旁边)。
+     */
+    [Fact(Timeout = 3600000)]
+    public void WindowedRestore_GivesTheSameHistoryAsTheFullRestore()
+    {
+        if (!Directory.Exists(SessionsRoot()))
+            return;
+        var failures = new StringBuilder();
+        var compared = 0;
+        foreach (var (project, id, bytes) in PickSessions())
+        {
+            var home = new Dsh.Boot.HarnessHome(Path.Combine(Path.GetTempPath(), $"dsh-restore-diff-{Guid.NewGuid():N}"));
+            try
+            {
+                Seed(SessionDirectory(project, id), home);
+                // 源目录里可能已经带着检查点(上次打开留下的): 这里要的是"从没有检查点到有检查点"的完整过程。
+                DropCheckpoints(home, project, id);
+                if (CompareWindowedAndFull(home, project, id))
+                    compared += 1;
+            }
+            catch (Exception error)
+            {
+                failures.AppendLine($"{project}/{id} ({bytes / 1024 / 1024}MB): {error.Message}");
+            }
+            finally
+            {
+                try
+                {
+                    Directory.Delete(home.Root, recursive: true);
+                }
+                catch (IOException)
+                {
+                }
+            }
+        }
+        Assert.True(failures.Length == 0, $"以下会话的窗口化恢复与整份恢复不一致:\n{failures}");
+        Console.WriteLine($"# windowed-vs-full: 比较了 {compared} 份会话");
+    }
+
+    /** 副本里只留日志与索引: 检查点是"打开时派生"的东西, 删掉才能从头走一遍"整份恢复 → 写下检查点 → 窗口化"。 */
+    private static void DropCheckpoints(Dsh.Boot.HarnessHome home, string project, string id)
+    {
+        foreach (var file in Directory.GetFiles(Path.Combine(home.SessionsPath, project, id)))
+        {
+            if (Path.GetFileName(file).EndsWith(".surface", StringComparison.Ordinal))
+                File.Delete(file);
+        }
+    }
+
+    /** 返回 true 表示这条日志超过尾窗、真的走了窗口化; false 表示它还没超过尾窗(两次都是整份恢复, 无从比较)。 */    private static bool CompareWindowedAndFull(Dsh.Boot.HarnessHome home, string project, string sessionId)
+    {
+        var id = SessionId.Create(sessionId);
+        using var store = new JsonlSessionPersistence(home.SessionsPath);
+        if (store.TryOpenWindow(id, SessionRestore.ResumeTailEvents) is null)
+            return false;
+        using var firstHandle = store.Open(id, SessionAccess.Read);
+        var full = SessionRestore.Restore(id, store, firstHandle);
+        Assert.True(full.ResidentFrom == 0, $"{project}/{sessionId}: 没有检查点的时候居然没有整份恢复");
+        var fullMessages = full.DeriveMessages();
+        // 整份恢复顺手留下的检查点: 下一次打开因此只剩尾窗。没有它, 下面的 "windowed" 还是整份恢复。
+        Assert.NotNull(store.TryLoadSurfaceFold(id));
+        using var reopened = new JsonlSessionPersistence(home.SessionsPath);
+        using var windowHandle = reopened.Open(id, SessionAccess.Read);
+        var windowed = SessionRestore.Restore(id, reopened, windowHandle);
+        Assert.True(windowed.ResidentFrom > 0, $"{project}/{sessionId}: 有检查点却没有走窗口化");
+        var windowedMessages = windowed.DeriveMessages();
+        AssertSameMessages(project, sessionId, windowedMessages, fullMessages);
+        var last = full.FoldSnapshot()?.TotalEvents ?? 0;
+        foreach (var seq in new[] { full.InheritedEventCount, last / 2, last - 1 })
+        {
+            if (seq < 0)
+                continue;
+            var left = windowed.EventAt(seq);
+            var right = full.EventAt(seq);
+            Assert.True(left?.Type == right?.Type && left is not null,
+                $"{project}/{sessionId}: 序号 {seq} 窗口化取到 {left?.Type ?? "(取不到)"}, 整份恢复是 {right?.Type ?? "(取不到)"}");
+        }
+        Console.WriteLine($"#   {project}/{sessionId} messages={windowedMessages.Count} 逐条一致 "
+            + $"(常驻起点 {windowed.ResidentFrom}/{last}, 页读 {windowed.PageFaults} 次)");
+        return true;
+    }
+
+    /** 逐条比较两次恢复给出的消息; 只在真的不一致时才拼失败信息(上千条会话不能每条都格式化一遍)。 */
+    private static void AssertSameMessages(
+        string project, string sessionId, IReadOnlyList<Message> windowed, IReadOnlyList<Message> full)
+    {
+        Assert.True(windowed.Count == full.Count,
+            $"{project}/{sessionId}: 窗口化 {windowed.Count} 条消息, 整份恢复 {full.Count} 条");
+        for (var index = 0; index < windowed.Count; index++)
+        {
+            var left = CanonicalMessage(windowed[index]);
+            var right = CanonicalMessage(full[index]);
+            if (!string.Equals(left, right, StringComparison.Ordinal))
+                Assert.Fail($"{project}/{sessionId}: 第 {index} 条消息不一致\n  窗口化: {Shorten(left, 200)}\n  整份  : {Shorten(right, 200)}");
+        }
+    }
+
+    /** 一条消息的规范文本: 角色 + 每个内容块(文本 / 工具调用的 id、名字、参数 / 工具结果的 id 与内容)。 */
+    private static string CanonicalMessage(Message message)
+        => string.Join(" | ", new[] { message.Role.ToString() }.Concat(message.Content.Select(CanonicalBlock)))
+            .Replace('\r', ' ').Replace('\n', ' ');
+
+    private static string CanonicalBlock(ContentBlock block) => block switch
+    {
+        TextBlock text => $"text[{text.Text.Length}] {text.Text}",
+        ToolCallBlock call => $"call {call.Id} {call.Name} {call.Arguments}",
+        ToolResultBlock result => $"result {result.ToolCallId} error={result.IsError} {string.Join(" ", result.Content.Select(CanonicalBlock))}",
+        ImageBlock => "image",
+        _ => block.GetType().Name,
+    };
+
+    private static string Shorten(string text, int limit) => text.Length <= limit ? text : text[..limit] + "…";
 
     private static async Task ValidateAsync(string project, string id) => await HeadlessGui.RunAsync(async () =>
     {
