@@ -250,4 +250,34 @@ public sealed class SessionPayloadReadBackTests : IDisposable
         // 除了那条策略事件本身, 没有一条事件应当被读出来过: "readback" 表示负载仍可从日志回读、还没物化。
         Assert.All(events.Take(EventCount), sessionEvent => Assert.Equal("readback", sessionEvent.PayloadSourceKind));
     }
+
+    /**
+     * 先取负载、再取时刻/类型: 延迟信封(界面按页读历史时用的那种)不能因为负载解出来就把来源清掉。
+     *
+     * 时间线(`SessionTimeline.FromEvents`)正是这个顺序: 先读文本(要走负载), 再读 `Time`。
+     * 来源被清空之后读时刻就是空引用 —— 打开一份按页读取的长会话, 时间轴直接崩。
+     */
+    [Fact]
+    public void DeferredEnvelope_KeepsTimeAndTypeAfterItsPayloadWasRead()
+    {
+        var message = new UserMessagePayload(MessageFactory.CreateUserText("你好"));
+        SessionEvent source = new()
+        {
+            Type = message.Type,
+            Seq = 7,
+            Time = 1700000004242,
+            Data = message,
+            SurfaceOp = new SurfaceOp.Append(),
+        };
+        var deferred = SessionEvent.Deferred(7, () => source);
+        Assert.Equal("你好", Dsh.Llm.MessageText.Flatten(deferred.Data is UserMessagePayload payload
+            ? payload.Message.Content
+            : []));
+        Assert.Equal(1700000004242, deferred.Time);
+        Assert.Equal(message.Type, deferred.Type);
+        // 反过来也成立: 先读时刻, 再读负载。
+        var other = SessionEvent.Deferred(8, () => source with { Seq = 8 });
+        Assert.Equal(1700000004242, other.Time);
+        Assert.IsType<UserMessagePayload>(other.Data);
+    }
 }

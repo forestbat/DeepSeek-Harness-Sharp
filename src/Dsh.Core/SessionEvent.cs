@@ -126,6 +126,10 @@ public sealed record SessionEvent
         {
             if (_data is { } cached)
                 return cached;
+            // 延迟信封解出来的是**整条事件**: 留住它, 类型与时刻也在这里面。
+            // 只取走负载就把 `_lazy` 置空, 之后读 `Time`/`Type` 会拿到一个已经清空的来源(空引用)。
+            if (_lazy is Func<SessionEvent>)
+                return _data = Resolved.Data;
             var payload = ResolvePayload();
             // 解出来就不再压着原始记录: 否则整帧数组会被单条消息一直吊着。
             _rawRecord = default;

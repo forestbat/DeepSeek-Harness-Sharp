@@ -206,11 +206,13 @@ public sealed class Plugin(string packageName) : IDshPlugin
                 handles.Remove(notification.Session.Id, out handle);
             if (handle is null)
                 return;
+            // 先把尾部落盘再写检查点: 检查点只能描述已落盘的事件, 反过来顺序时库里那一条(恢复补的收尾事件)
+            // 还在缓冲里, 库后端会整份拒收 —— 于是每次关闭都白折一遍。
+            handle.Flush();
             // 收尾时补写一次检查点: 最后一个不满页也盖上, 下次打开直接从它的末尾接着折。
             if (notification.Session.FoldSnapshotOnClose() is { } fold)
                 persistence.SaveSurfaceFold(notification.Session.Id, fold);
             // 关闭放在锁外: Close 会回调本类释放句柄登记, 持锁关闭等于把锁交给被调方。
-            handle.Flush();
             handle.Close();
         });
         return new DisposableBundle(

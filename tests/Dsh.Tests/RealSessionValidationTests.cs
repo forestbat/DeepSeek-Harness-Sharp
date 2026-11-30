@@ -37,7 +37,7 @@ public sealed class RealSessionValidationTests
      */
     private const long MinLogBytes = 1024L * 1024L;
     private static readonly TimeSpan PerSessionBudget = TimeSpan.FromMinutes(5);
-    
+
     [Fact(Timeout = 3600000)]
     public async Task WorkingSessions_OpenAndStayUsable()
     {
@@ -137,7 +137,8 @@ public sealed class RealSessionValidationTests
         }
     }
 
-    /** 返回 true 表示这条日志超过尾窗、真的走了窗口化; false 表示它还没超过尾窗(两次都是整份恢复, 无从比较)。 */    private static bool CompareWindowedAndFull(Dsh.Boot.HarnessHome home, string project, string sessionId)
+    /** 返回 true 表示这次真的比了"窗口化 vs 整份"两组; false 表示这份日志没有可写的检查点(两次都是整份恢复)。 */
+    private static bool CompareWindowedAndFull(Dsh.Boot.HarnessHome home, string project, string sessionId)
     {
         var id = SessionId.Create(sessionId);
         using var store = new JsonlSessionPersistence(home.SessionsPath);
@@ -147,26 +148,32 @@ public sealed class RealSessionValidationTests
         var full = SessionRestore.Restore(id, store, firstHandle);
         Assert.True(full.ResidentFrom == 0, $"{project}/{sessionId}: 没有检查点的时候居然没有整份恢复");
         var fullMessages = full.DeriveMessages();
-        // 整份恢复顺手留下的检查点: 下一次打开因此只剩尾窗。没有它, 下面的 "windowed" 还是整份恢复。
-        Assert.NotNull(store.TryLoadSurfaceFold(id));
         using var reopened = new JsonlSessionPersistence(home.SessionsPath);
         using var windowHandle = reopened.Open(id, SessionAccess.Read);
-        var windowed = SessionRestore.Restore(id, reopened, windowHandle);
-        Assert.True(windowed.ResidentFrom > 0, $"{project}/{sessionId}: 有检查点却没有走窗口化");
-        var windowedMessages = windowed.DeriveMessages();
-        AssertSameMessages(project, sessionId, windowedMessages, fullMessages);
+        var second = SessionRestore.Restore(id, reopened, windowHandle);
+        var secondMessages = second.DeriveMessages();
+        AssertSameMessages(project, sessionId, secondMessages, fullMessages);
+        // 表面上一条节点都不剩的会话(整段被回退/压缩收掉)没有可存的检查点, 两次都是整份恢复:
+        // 那不是"半截", 只是没有可省的东西 —— 记录一句就够, 不在这里断言窗口化。
+        if (second.ResidentFrom == 0)
+        {
+            Assert.Null(store.TryLoadSurfaceFold(id));
+            Console.WriteLine($"#   {project}/{sessionId} messages={secondMessages.Count} 无表面节点, 两次都是整份恢复");
+            return false;
+        }
+        Assert.NotNull(store.TryLoadSurfaceFold(id));
         var last = full.FoldSnapshot()?.TotalEvents ?? 0;
         foreach (var seq in new[] { full.InheritedEventCount, last / 2, last - 1 })
         {
             if (seq < 0)
                 continue;
-            var left = windowed.EventAt(seq);
+            var left = second.EventAt(seq);
             var right = full.EventAt(seq);
             Assert.True(left?.Type == right?.Type && left is not null,
                 $"{project}/{sessionId}: 序号 {seq} 窗口化取到 {left?.Type ?? "(取不到)"}, 整份恢复是 {right?.Type ?? "(取不到)"}");
         }
-        Console.WriteLine($"#   {project}/{sessionId} messages={windowedMessages.Count} 逐条一致 "
-            + $"(常驻起点 {windowed.ResidentFrom}/{last}, 页读 {windowed.PageFaults} 次)");
+        Console.WriteLine($"#   {project}/{sessionId} messages={secondMessages.Count} 逐条一致 "
+            + $"(常驻起点 {second.ResidentFrom}/{last}, 页读 {second.PageFaults} 次)");
         return true;
     }
 
@@ -309,7 +316,7 @@ public sealed class RealSessionValidationTests
             // 期间执行过命令(/timestamp list/jump 自己也会落事件), 所以只要求"不少于第一次看到的条数"。
             Assert.True(again.TotalEventCount >= total, $"{id}: 重开之后条数反而变少 {total} -> {again.TotalEventCount}");
             AssertHistoryContinues(id, again);
-            
+
 
             // 分叉: 断点之前的副本必须能独立打开, 且前缀逐条一致。
             if (seqs.Count >= 3)
@@ -351,7 +358,7 @@ public sealed class RealSessionValidationTests
                     Assert.True(afterRevert.Events[^1].Seq == afterRevert.TotalEventCount - 1,
                         $"{id}: 回退后重开的末尾不在日志末尾 ({afterRevert.Events[^1].Seq} vs {afterRevert.TotalEventCount - 1})");
                 }
-}
+            }
         }
 
         Console.WriteLine($"# {project}/{id} events={total} openMs={openMs} sweepMs={sweep.ElapsedMilliseconds}");

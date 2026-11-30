@@ -1390,19 +1390,18 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
             // 条数写**折叠进度**(旁车描述的是"折到哪儿"), 但只到"已落盘"为止:
             // 恢复时补的收尾事件(`session/end-seed` 等)还在内存里, 声明比日志多会让读侧 `Fits` 判死;
             // 反过来把日志总条数写进这一格, 就是让只折了一段的快照冒充"折完了", 下次窗口化打开少一截历史。
-            // 数据库后端同样记折叠进度(见 `DatabaseSessionPersistence.SaveSurfaceFold`)。
+            // 数据库后端同样记折叠进度, 裁法也走同一个 `ClipTo`。
             var logLength = new FileInfo(path).Length;
-            var durable = SessionLogIndex.TryLoad(path)?.EventCount ?? fold.TotalEvents;
-            var totalEvents = Math.Min(fold.TotalEvents, durable);
-            if (totalEvents <= 0)
+            if (fold.ClipTo(SessionLogIndex.TryLoad(path)?.EventCount ?? fold.TotalEvents) is not { } durable)
                 return;
-            var nodes = fold.Nodes.Where(seq => seq < totalEvents).ToList();
+            var nodes = durable.Nodes;
+            var totalEvents = durable.TotalEvents;
             var header = string.Create(CultureInfo.InvariantCulture,
                 $"{SurfaceFoldMagic} {logLength} {totalEvents} {fold.ReplaceGeneration} {nodes.Count} {SurfaceFoldVersion}");
             var headerFrame = ZstdFrames.CompressFrame(Encoding.UTF8.GetBytes(header + "\n"));
             var payloadFrame = ZstdFrames.CompressFrame(EncodeSurfaceNodes(nodes));
             // 尾部那条尾部信息(request/header 与 request/context 的折叠值)自带一帧: 老版本没有这一帧, 读到就是没有。
-            var metaFrame = ZstdFrames.CompressFrame(EncodeSurfaceMeta(fold with { Nodes = nodes, TotalEvents = totalEvents }));
+            var metaFrame = ZstdFrames.CompressFrame(EncodeSurfaceMeta(durable));
             var sidecar = SurfaceFoldPath(path);
             var temp = $"{sidecar}.{Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant()}.tmp";
             using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))

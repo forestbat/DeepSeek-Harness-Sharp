@@ -124,8 +124,36 @@ public sealed class SessionFoldCheckpointTests : IDisposable
         Assert.Equal("deepseek-chat", windowed.RequestContext()?.Model);
     }
 
-    /** 检查点里的页号: 同一个页内不重复写, 跨页才写一次。 */
+    /**
+     * 越界的检查点按已落盘条数裁掉, 而不是整份不写。
+     *
+     * 恢复时补的收尾事件还在内存里: 照原样写下去, 节点指向日志之外、声明条数多于日志。
+     * 两个后端都按同一个 `ClipTo` 裁 —— 整份丢弃的后果是"每次恢复都白折一遍", 而库那边冷开就是整份重折。
+     */
     [Fact]
+    public void OvershootingCheckpoint_IsClippedToTheDurableTail()
+    {
+        var header = NewHeader();
+        var session = Session.Create(header.Id, header: header);
+        for (var turn = 1; turn <= 3; turn += 1)
+        {
+            session.Append(new TurnStartPayload(turn));
+            session.Append(new UserMessagePayload(MessageFactory.CreateUserText($"问题 {turn}")), new SurfaceOp.Append());
+        }
+        _ = session.DeriveMessages();
+        var fold = session.FoldSnapshot()!;
+        var stored = fold.TotalEvents - 2;
+        var clipped = fold.ClipTo(stored);
+        Assert.NotNull(clipped);
+        Assert.Equal(stored, clipped!.TotalEvents);
+        Assert.All(clipped.Nodes, seq => Assert.InRange(seq, 0, stored - 1));
+        Assert.Equal([.. fold.Nodes.Where(seq => seq < stored)], clipped.Nodes);
+        // 裁到第一个节点之前就是一个都留不下: 那种日志没有可省的折叠, 不写空检查点。
+        Assert.Null(fold.ClipTo(fold.Nodes[0]));
+        Assert.Null(fold.ClipTo(0));
+    }
+
+    /** 检查点里的页号: 同一个页内不重复写, 跨页才写一次。 */    [Fact]
     public void FoldSnapshotIfDue_WritesOncePerReadPage()
     {
         var header = NewHeader();
