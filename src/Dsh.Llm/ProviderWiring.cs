@@ -15,7 +15,9 @@ public sealed record LlmWireDefinition(
     string? DefaultBaseUrl = null,
     string? DefaultApiKeyEnv = null,
     /** 该 wire 的模型清单完全由端点 `GET /models` 决定: 不再拿 models.dev 目录往 settings 里补条目。 */
-    bool SelfDescribing = false);
+    bool SelfDescribing = false,
+    /** 该 wire 会用账号登录令牌补位: 没配 API key 时由账号令牌发请求, 因此不能因缺 key 而跳过注册。 */
+    bool AcceptsAccountCredential = false);
 
 /** settings.yaml 的模型条目在契约侧的表达。 */
 public sealed record ProviderModelSpec(
@@ -81,6 +83,9 @@ public sealed record LlmCredential(string Token, LlmCredentialScheme Scheme)
 public interface IInferenceCredentials
 {
     public const string ServiceName = "inferenceCredentials";
+
+    /** 登录态变化(登录成功、退出、令牌被拒): 订阅者据此重新决定要不要用账号路由。 */
+    event Action? Changed;
 
     /** 该来源会供令牌的推理 origin; 未启用账号功能时为 null。 */
     Uri? InferenceOrigin { get; }

@@ -144,6 +144,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         Composer.PropertyChanged += OnComposerPropertyChanged;
         _unsubscribers.Add(_ctx.On<SkillsChangedNotification>(notification => { _ = LoadSkillNamesAsync(); }));
         _ = LoadSkillNamesAsync();
+        // 标题栏的账号按钮读的是账号面板状态: 启动时先问一次, 上次登录的账号才会立刻显示名字而不是"登录到 DeepSeek".
+        _ = Preferences.Account.RefreshAsync();
         _settings.Changed += OnSettingsChanged;
         RefreshTraceFilters();
         RefreshSessions();
