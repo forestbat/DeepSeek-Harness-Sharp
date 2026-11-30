@@ -1,4 +1,5 @@
 using Dsh.Account;
+using Dsh.Core;
 using Dsh.Gui.ViewModels;
 
 namespace Dsh.Tests;

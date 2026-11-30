@@ -4,6 +4,7 @@ using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Dsh.Account;
+using Dsh.Core;
 using Dsh.Boot;
 using Dsh.Gui.ViewModels;
 using Dsh.Gui.Views;

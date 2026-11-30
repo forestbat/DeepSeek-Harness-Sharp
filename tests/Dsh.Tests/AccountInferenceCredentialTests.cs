@@ -100,6 +100,8 @@ public class AccountInferenceCredentialTests
 
     private sealed class FakeCredentials(string origin, string? token) : IInferenceCredentials
     {
+        public event Action? Changed;
+
         public string? Rejected { get; private set; }
 
         public Uri? InferenceOrigin => new(origin);
@@ -110,6 +112,8 @@ public class AccountInferenceCredentialTests
         public string? TryGetToken(Uri destination) => Covers(destination) ? token : null;
 
         public void RejectToken(string rejected) => Rejected = rejected;
+
+        public void RaiseChanged() => Changed?.Invoke();
 
         private static string Origin(Uri destination)
             => destination.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped);

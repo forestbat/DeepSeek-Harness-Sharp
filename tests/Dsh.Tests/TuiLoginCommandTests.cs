@@ -40,6 +40,15 @@ public sealed class TuiLoginCommandTests : IDisposable
         Assert.Contains("login", chat.LocalCommandDescriptors.Select(descriptor => descriptor.Name));
     }
 
+    /** 联动: 账号插件没组合出来时, /login 根本不出现在命令表里, 而不是敲进去再报"不可用"。 */
+    [Fact]
+    public async Task Login_IsNotListed_WhenTheAccountPluginIsAbsent()
+    {
+        using var chat = await CreateChat(account: null);
+
+        Assert.DoesNotContain("login", chat.LocalCommandDescriptors.Select(descriptor => descriptor.Name));
+    }
+
     /** 未登录: 打印服务给出的授权地址与回调地址, 成功后报告账号名。 */
     [Fact]
     public async Task Login_SignedOut_PrintsTheAuthorizeUrlAndReportsSuccess()
@@ -96,14 +105,14 @@ public sealed class TuiLoginCommandTests : IDisposable
         Assert.Contains("12.34", DrawFrame(chat));
     }
 
-    /** 账号插件没装: 说明原因, 不要静默失败。 */
+    /** 插件不在时命令表里没有 /login, 手动输入仍要给出原因, 不能静默当成普通消息。 */
     [Fact]
     public async Task Login_WithoutTheAccountPlugin_SaysWhy()
     {
         using var chat = await CreateChat(account: null);
 
         chat.RunSlashCommand(chat.InputPane, "/login");
-        await SettleAsync(chat, () => DrawFrame(chat).Contains("login unavailable"));
+        await SettleAsync(chat, () => DrawFrame(chat).Contains("plugin is not loaded"));
 
         Assert.Contains("dsh-account", DrawFrame(chat));
     }
