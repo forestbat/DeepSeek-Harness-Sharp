@@ -57,6 +57,13 @@ public static class AgentTargetResolver
         => request.TargetId is { Length: > 0 } targetId
             ? targetId.StartsWith(targetPrefix, StringComparison.OrdinalIgnoreCase)
             : request.PreferredBackend == kind;
+
+    public static bool HasExplicitModelOptions(AgentOptions? options)
+        => options is not null
+            && (options.Provider is { Length: > 0 }
+                || options.Model is { Length: > 0 }
+                || options.ReasoningEffort is not null
+                || options.MaxTokens is not null);
 }
 
 /** Shared summary of the latest or targeted turn extracted from session events. */

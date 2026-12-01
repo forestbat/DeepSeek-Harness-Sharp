@@ -19,15 +19,12 @@ public sealed class FleetSessionTools : IDisposable
 
     private const int MaxListedSessions = 40;
 
-    private readonly Func<IWorkspaceClient> _connect;
+    private readonly FleetClientLease _clientLease;
     private readonly IReadOnlyList<IDisposable> _registrations;
-    private readonly Lock _gate = new();
-    private IWorkspaceClient? _client;
-    private bool _disposed;
 
     public FleetSessionTools(Context ctx, Func<IWorkspaceClient> connect)
     {
-        _connect = connect;
+        _clientLease = new FleetClientLease(connect);
         var tools = ctx.Get<ToolRuntime>(ToolRuntime.ServiceName)
             ?? throw new InvalidOperationException("tool runtime is not available");
         // fleet 的 ssh 通道要外挂 ssh 程序; Android 上没有, 别把用不了的工具摆给模型看。
@@ -119,24 +116,8 @@ public sealed class FleetSessionTools : IDisposable
     private static IWorkspaceMachine Find(IWorkspaceClient client, string machine)
         => client.Find(machine) ?? throw new InvalidOperationException($"没有这台机器: {machine}; 先用 {SessionsTool} 看看有哪些机器");
 
-    private async Task<IWorkspaceClient> ClientAsync(CancellationToken cancellationToken)
-    {
-        IWorkspaceClient client;
-        lock (_gate)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            client = _client ??= Start();
-        }
-        await client.WaitSettledAsync(cancellationToken).ConfigureAwait(false);
-        return client;
-    }
-
-    private IWorkspaceClient Start()
-    {
-        var client = _connect();
-        client.Start();
-        return client;
-    }
+    private Task<IWorkspaceClient> ClientAsync(CancellationToken cancellationToken)
+        => _clientLease.GetOrStartAsync(cancellationToken);
 
     private static ToolDefinition Tool(string name, string description, JsonObject parameters, Func<JsonElement, CancellationToken, Task<ToolAnswer>> run)
         => new()
@@ -188,19 +169,9 @@ public sealed class FleetSessionTools : IDisposable
 
     public void Dispose()
     {
-        IWorkspaceClient? client;
-        lock (_gate)
-        {
-            if (_disposed)
-                return;
-            _disposed = true;
-            client = _client;
-            _client = null;
-        }
         foreach (var registration in _registrations)
             registration.Dispose();
-        if (client is not null)
-            client.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        _clientLease.Dispose();
     }
 
     private sealed record ToolAnswer(bool Succeeded, string Text)

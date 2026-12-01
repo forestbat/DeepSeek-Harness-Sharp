@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text;
+using Dsh.Agent;
 using Dsh.Boot;
 using Dsh.Core;
 using Dsh.Llm;
@@ -15,12 +16,9 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
     private const string TerminalPresetKind = "terminal";
 
     private readonly IMachineCatalog _catalog;
-    private readonly Func<IWorkspaceClient> _connect;
+    private readonly FleetClientLease _clientLease;
     private readonly string? _defaultCwd;
-    private readonly Lock _clientGate = new();
     private readonly ConcurrentDictionary<AgentId, FleetExecutionHandle> _handles = new();
-    private IWorkspaceClient? _client;
-    private bool _disposed;
 
     public FleetAgentExecutionBackend(FleetService fleet)
         : this(
@@ -33,7 +31,7 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
     public FleetAgentExecutionBackend(IMachineCatalog catalog, Func<IWorkspaceClient> connect, string? defaultCwd = null)
     {
         _catalog = catalog;
-        _connect = connect;
+        _clientLease = new FleetClientLease(connect);
         _defaultCwd = defaultCwd;
     }
 
@@ -43,9 +41,7 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
     {
         cancellationToken.ThrowIfCancellationRequested();
         var config = _catalog.Load();
-        IWorkspaceClient? activeClient;
-        lock (_clientGate)
-            activeClient = _client;
+        var activeClient = _clientLease.Current;
 
         var targets = new List<RemoteExecutionTarget>(config.Machines.Count);
         foreach (var machine in config.Machines)
@@ -70,20 +66,16 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
     }
 
     public bool CanHandle(AgentDispatchRequest request)
-    {
-        if (request.TargetId is { Length: > 0 } targetId)
-            return targetId.StartsWith(TargetPrefix, StringComparison.OrdinalIgnoreCase);
-        return request.PreferredBackend == AgentBackendKind.Fleet;
-    }
+        => AgentTargetResolver.MatchesBackend(request, AgentBackendKind.Fleet, TargetPrefix);
 
     public async Task<IAgentExecutionHandle> DispatchAsync(
         AgentDispatchRequest request,
         CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        _clientLease.ThrowIfDisposed(this);
         var machineName = ResolveMachineName(request);
         var targetId = $"{TargetPrefix}{machineName}";
-        var client = await GetOrStartClientAsync(cancellationToken).ConfigureAwait(false);
+        var client = await _clientLease.GetOrStartAsync(cancellationToken).ConfigureAwait(false);
         var machine = client.Find(machineName)
             ?? throw new InvalidOperationException($"Fleet machine \"{machineName}\" is not configured.");
         var lease = await machine.WaitConnectedAsync(cancellationToken).ConfigureAwait(false);
@@ -126,11 +118,11 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
         string? targetId = null,
         CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        _clientLease.ThrowIfDisposed(this);
         if (_handles.TryGetValue(agentId, out var existing))
             return existing;
 
-        var client = await GetOrStartClientAsync(cancellationToken).ConfigureAwait(false);
+        var client = await _clientLease.GetOrStartAsync(cancellationToken).ConfigureAwait(false);
         var candidates = SelectCandidateMachines(client, targetId);
         foreach (var machine in candidates)
         {
@@ -146,30 +138,16 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
 
     public void Dispose()
     {
-        IWorkspaceClient? client;
-        lock (_clientGate)
-        {
-            if (_disposed)
-                return;
-            _disposed = true;
-            client = _client;
-            _client = null;
-        }
         _handles.Clear();
-        if (client is not null)
-            client.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        _clientLease.Dispose();
     }
 
     private string ResolveMachineName(AgentDispatchRequest request)
     {
         if (request.TargetId is { Length: > 0 } targetId)
         {
-            if (!targetId.StartsWith(TargetPrefix, StringComparison.OrdinalIgnoreCase))
-                throw new ArgumentException($"Invalid Fleet target id \"{targetId}\".", nameof(request));
-            var name = targetId[TargetPrefix.Length..];
-            if (name.Length == 0)
-                throw new ArgumentException("Fleet target id must include a machine name.", nameof(request));
-            return name;
+            return AgentTargetResolver.ParsePrefixedTarget(targetId, TargetPrefix)
+                ?? throw new ArgumentException($"Invalid Fleet target id \"{targetId}\".", nameof(request));
         }
         var machines = _catalog.Load().Machines;
         return machines.FirstOrDefault()?.Name
@@ -283,22 +261,15 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
     }
 
     private static bool HasExplicitModelOptions(AgentOptions? options)
-        => options is not null
-            && (options.Provider is { Length: > 0 }
-                || options.Model is { Length: > 0 }
-                || options.ReasoningEffort is not null
-                || options.MaxTokens is not null);
+        => AgentTargetResolver.HasExplicitModelOptions(options);
 
     private static bool IsActiveStatus(string? status)
         => status is HostSessionStatuses.Running or HostSessionStatuses.WaitingForUser;
 
     private IReadOnlyList<IWorkspaceMachine> SelectCandidateMachines(IWorkspaceClient client, string? targetId)
     {
-        if (targetId is { Length: > 0 } && targetId.StartsWith(TargetPrefix, StringComparison.OrdinalIgnoreCase))
-        {
-            var name = targetId[TargetPrefix.Length..];
+        if (AgentTargetResolver.ParsePrefixedTarget(targetId, TargetPrefix) is { } name)
             return client.Find(name) is { } found ? [found] : [];
-        }
         return [.. client.Machines.Where(machine => !string.Equals(machine.Machine.Name, LocalMachineName, StringComparison.Ordinal))];
     }
 
@@ -337,27 +308,6 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
         {
             return null;
         }
-    }
-
-    private async Task<IWorkspaceClient> GetOrStartClientAsync(CancellationToken cancellationToken)
-    {
-        IWorkspaceClient client;
-        lock (_clientGate)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_client is null)
-            {
-                client = _connect();
-                client.Start();
-                _client = client;
-            }
-            else
-            {
-                client = _client;
-            }
-        }
-        await client.WaitSettledAsync(cancellationToken).ConfigureAwait(false);
-        return client;
     }
 
     private sealed class FleetExecutionHandle(
@@ -423,12 +373,7 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
             if (summary is null && !_turnSettled)
                 return _latest;
 
-            var state = summary?.Status switch
-            {
-                HostSessionStatuses.Running or HostSessionStatuses.WaitingForUser => AgentLifecycleState.Active,
-                HostSessionStatuses.Exited => AgentLifecycleState.Disposed,
-                _ => AgentLifecycleState.Idle,
-            };
+            var state = AgentExecutionSnapshotFactory.MapHostSessionStatus(summary?.Status);
 
             if (_awaitingTurn && !_turnSettled)
             {
@@ -437,18 +382,16 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
                     _awaitingTurn = false;
                     _turnSettled = true;
                     _turnError ??= "remote session exited before completing turn";
-                    _latest = new AgentExecutionSnapshot(
+                    _latest = AgentExecutionSnapshotFactory.Create(
                         AgentId,
                         SessionId,
                         AgentBackendKind.Fleet,
                         TargetId,
                         AgentLifecycleState.Disposed,
-                        Summary: _turnError,
-                        Completed: true,
-                        Output: null,
-                        Error: _turnError,
-                        UpdatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                        Outcome: AgentExecutionOutcome.Failed);
+                        summary: _turnError,
+                        completed: true,
+                        error: _turnError,
+                        outcome: AgentExecutionOutcome.Failed);
                     return _latest;
                 }
 
@@ -591,24 +534,23 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
                     if (!ShouldSettleTurn(turnEnd.Turn))
                         break;
                     var text = _turnOutput.ToString();
-                    var (outcome, error) = ClassifyTurnEnd(turnEnd.Reason);
+                    var (outcome, error) = AgentTurnOutcomeReader.ClassifyTurnEnd(turnEnd.Reason);
                     _turnError = error;
                     _awaitingTurn = false;
                     _turnSettled = true;
-                    _latest = new AgentExecutionSnapshot(
+                    _latest = AgentExecutionSnapshotFactory.Create(
                         AgentId,
                         SessionId,
                         AgentBackendKind.Fleet,
                         TargetId,
                         AgentLifecycleState.Idle,
-                        Summary: outcome == AgentExecutionOutcome.Completed
+                        summary: outcome == AgentExecutionOutcome.Completed
                             ? (text.Length > 0 ? text : null)
                             : (error ?? (text.Length > 0 ? text : null)),
-                        Completed: true,
-                        Output: outcome == AgentExecutionOutcome.Completed ? text : null,
-                        Error: error,
-                        UpdatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                        Outcome: outcome);
+                        completed: true,
+                        output: outcome == AgentExecutionOutcome.Completed ? text : null,
+                        error: error,
+                        outcome: outcome);
                     break;
             }
         }
@@ -655,14 +597,5 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
             }
             return (fromSeq, isRunning);
         }
-
-        private static (AgentExecutionOutcome Outcome, string? Error) ClassifyTurnEnd(TurnEndReason reason) => reason switch
-        {
-            TurnEndReason.Completed or TurnEndReason.MaxTokens => (AgentExecutionOutcome.Completed, null),
-            TurnEndReason.Interrupted or TurnEndReason.Aborted => (AgentExecutionOutcome.Cancelled, "turn was cancelled"),
-            TurnEndReason.Error failure => (AgentExecutionOutcome.Failed, failure.Failure.Message),
-            TurnEndReason.Blocked => (AgentExecutionOutcome.Failed, "turn was blocked"),
-            _ => (AgentExecutionOutcome.Failed, $"turn ended abnormally ({reason.Kind})"),
-        };
     }
 }

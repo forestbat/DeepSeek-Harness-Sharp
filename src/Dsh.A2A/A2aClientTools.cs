@@ -76,9 +76,10 @@ public sealed class A2aClientTools(IReadOnlyDictionary<string, A2aRemoteSettings
         Execute = async (args, exec) =>
         {
             var wait = !args.TryGetProperty("wait", out var waitElement) || waitElement.ValueKind != JsonValueKind.False;
-            var contextId = args.TryGetProperty("context_id", out var contextElement) && contextElement.ValueKind == JsonValueKind.String
-                ? contextElement.GetString()
-                : null;
+            var contextId = A2aContextMapping.NormalizeContextId(
+                args.TryGetProperty("context_id", out var contextElement) && contextElement.ValueKind == JsonValueKind.String
+                    ? contextElement.GetString()
+                    : null);
             var timeout = args.TryGetProperty("timeout_seconds", out var secondsElement) && secondsElement.TryGetInt32(out var seconds)
                 ? Math.Clamp(seconds, 1, MaxPollSeconds)
                 : DefaultPollSeconds;
@@ -108,9 +109,10 @@ public sealed class A2aClientTools(IReadOnlyDictionary<string, A2aRemoteSettings
         Output = new ToolOutputDefinition(ObjectSchema, (_, value) => Text(FormatTasks(value))),
         Execute = async (args, exec) =>
         {
-            var contextId = args.TryGetProperty("context_id", out var contextElement) && contextElement.ValueKind == JsonValueKind.String
-                ? contextElement.GetString()
-                : null;
+            var contextId = A2aContextMapping.NormalizeContextId(
+                args.TryGetProperty("context_id", out var contextElement) && contextElement.ValueKind == JsonValueKind.String
+                    ? contextElement.GetString()
+                    : null);
             var pageSize = args.TryGetProperty("page_size", out var sizeElement) && sizeElement.TryGetInt32(out var size)
                 ? Math.Clamp(size, 1, 100)
                 : 50;

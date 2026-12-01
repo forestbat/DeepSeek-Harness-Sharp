@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Dsh.Agent;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Ma2a.Services;
@@ -57,11 +58,7 @@ public sealed class Ma2aAgentExecutionBackend : IAgentExecutionBackend
     }
 
     public bool CanHandle(AgentDispatchRequest request)
-    {
-        if (request.TargetId is { Length: > 0 } targetId)
-            return targetId.StartsWith(TargetPrefix, StringComparison.OrdinalIgnoreCase);
-        return request.PreferredBackend == AgentBackendKind.Ma2a;
-    }
+        => AgentTargetResolver.MatchesBackend(request, AgentBackendKind.Ma2a, TargetPrefix);
 
     public async Task<IAgentExecutionHandle> DispatchAsync(
         AgentDispatchRequest request,
@@ -75,7 +72,7 @@ public sealed class Ma2aAgentExecutionBackend : IAgentExecutionBackend
         var prompt = request.Prompt ?? "";
         var fromAgent = request.Sender?.Id;
 
-        var taskId = request.SessionId?.Value;
+        var taskId = Ma2aTaskMapping.ResolveDispatchTaskId(request);
         if (string.IsNullOrEmpty(taskId))
         {
             taskId = await SubmitTaskAsync(client, endpointId, agentName, prompt, fromAgent, isLocal, cancellationToken)
@@ -156,14 +153,8 @@ public sealed class Ma2aAgentExecutionBackend : IAgentExecutionBackend
             throw new NotSupportedException("MA2A execution backend does not support enforcing delegation depth.");
         if (request.AgentPreset is { Length: > 0 })
             throw new NotSupportedException($"MA2A execution backend does not support agent preset \"{request.AgentPreset}\".");
-        if (request.AgentOptions is { } opt
-            && (opt.Provider is { Length: > 0 }
-                || opt.Model is { Length: > 0 }
-                || opt.ReasoningEffort is not null
-                || opt.MaxTokens is not null))
-        {
+        if (AgentTargetResolver.HasExplicitModelOptions(request.AgentOptions))
             throw new NotSupportedException("MA2A execution backend does not support overriding model or provider options.");
-        }
     }
 
     private async Task<(string EndpointId, string AgentName, string TargetId)> ResolveTargetAsync(
@@ -198,7 +189,7 @@ public sealed class Ma2aAgentExecutionBackend : IAgentExecutionBackend
             foreach (var entry in EnumerateAgentEntries(payload))
             {
                 targets.Add(new RemoteExecutionTarget(
-                    TargetId: $"{TargetPrefix}{endpointSegment}:{entry.Name}",
+                    TargetId: Ma2aTaskMapping.BuildTargetId(endpointSegment, entry.Name),
                     Kind: AgentBackendKind.Ma2a,
                     DisplayName: entry.Name,
                     Endpoint: endpointSegment,
@@ -616,76 +607,16 @@ public sealed class Ma2aAgentExecutionBackend : IAgentExecutionBackend
         }
 
         private AgentExecutionSnapshot BuildSnapshot(string rawState, string? output, string? error)
-        {
-            var normalized = rawState.ToLowerInvariant();
-            var cancelled = normalized is "canceled" or "cancelled";
-            var failed = normalized is "failed" or "rejected";
-            var terminal = cancelled || failed || normalized == "completed";
-            var state = terminal
-                ? cancelled ? AgentLifecycleState.Disposed : AgentLifecycleState.Idle
-                : AgentLifecycleState.Active;
-            if (cancelled)
-            {
-                var cancelError = string.IsNullOrWhiteSpace(error) ? "MA2A task was cancelled" : error;
-                return new AgentExecutionSnapshot(
-                    AgentId,
-                    SessionId,
-                    AgentBackendKind.Ma2a,
-                    TargetId,
-                    state,
-                    Summary: cancelError,
-                    Completed: true,
-                    Output: null,
-                    Error: cancelError,
-                    UpdatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                    Outcome: AgentExecutionOutcome.Cancelled);
-            }
-            if (failed)
-            {
-                var failError = string.IsNullOrWhiteSpace(error)
-                    ? (string.IsNullOrWhiteSpace(output) ? $"MA2A task ended with state {rawState}" : output)
-                    : error;
-                return new AgentExecutionSnapshot(
-                    AgentId,
-                    SessionId,
-                    AgentBackendKind.Ma2a,
-                    TargetId,
-                    state,
-                    Summary: failError,
-                    Completed: true,
-                    Output: null,
-                    Error: failError,
-                    UpdatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                    Outcome: AgentExecutionOutcome.Failed);
-            }
-            if (terminal)
-            {
-                return new AgentExecutionSnapshot(
-                    AgentId,
-                    SessionId,
-                    AgentBackendKind.Ma2a,
-                    TargetId,
-                    state,
-                    Summary: output,
-                    Completed: true,
-                    Output: output,
-                    Error: error,
-                    UpdatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                    Outcome: AgentExecutionOutcome.Completed);
-            }
-            return new AgentExecutionSnapshot(
+            => AgentExecutionSnapshotFactory.FromRemoteTaskState(
                 AgentId,
                 SessionId,
                 AgentBackendKind.Ma2a,
                 TargetId,
-                state,
-                Summary: output ?? error,
-                Completed: false,
-                Output: output,
-                Error: error,
-                UpdatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                Outcome: null);
-        }
+                rawState,
+                output,
+                error,
+                ok: true,
+                backendLabel: "MA2A");
 
         private static string? ExtractLocalText(JsonElement task)
         {

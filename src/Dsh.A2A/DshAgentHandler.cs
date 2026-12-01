@@ -266,46 +266,24 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
 
     private SessionRecord? TryResolveExistingTarget(string contextId)
     {
-        var agents = _ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false);
         var sessionId = SessionId.Create(contextId);
         var agentId = AgentId.Create(contextId);
 
-        if (agents?.Get(sessionId) is { } bySession)
+        if (AgentTargetResolver.ResolveLiveAgent(_ctx, agentId, sessionId) is { } liveTarget)
         {
             return new SessionRecord
             {
-                AgentId = bySession.AgentId,
-                TargetSessionId = bySession.Id,
-                Agent = bySession,
+                AgentId = liveTarget.AgentId,
+                TargetSessionId = liveTarget.Id,
+                Agent = liveTarget,
                 Owned = false,
             };
         }
 
-        var byAgent = agents?.List().FirstOrDefault(agent =>
-            agent.AgentId == agentId || agent.Session.Header.AgentId == agentId);
-        if (byAgent is not null)
-        {
-            return new SessionRecord
-            {
-                AgentId = byAgent.AgentId,
-                TargetSessionId = byAgent.Id,
-                Agent = byAgent,
-                Owned = false,
-            };
-        }
-
-        var persistent = _ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, false);
-        if (persistent is null)
+        if (AgentTargetResolver.ResolveProfile(_ctx, agentId, sessionId) is not { } profile)
             return null;
 
-        var profile = persistent.Get(agentId)
-            ?? persistent.List().FirstOrDefault(item =>
-                item.ActiveSessionId == sessionId || item.SessionIds.Contains(sessionId));
-        if (profile is null)
-            return null;
-
-        var live = (profile.ActiveSessionId is { } activeId ? agents?.Get(activeId) : null)
-            ?? agents?.List().FirstOrDefault(agent => agent.AgentId == profile.AgentId);
+        var live = AgentTargetResolver.ResolveLiveAgent(_ctx, profile.AgentId, profile.ActiveSessionId);
         return new SessionRecord
         {
             AgentId = profile.AgentId,
@@ -566,16 +544,13 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
         return null;
     }
 
-    private static IAgent? ResolveLiveAgent(SessionRecord record, AgentRegistry? agents)
+    private IAgent? ResolveLiveAgent(SessionRecord record, AgentRegistry? agents)
     {
         if (agents is null)
             return record.Agent;
         if (record.Agent is { } current && agents.Get(current.Id) is { } liveCurrent)
             return liveCurrent;
-        if (record.TargetSessionId is { } targetSession && agents.Get(targetSession) is { } bySession)
-            return bySession;
-        return agents.List().FirstOrDefault(agent =>
-            agent.AgentId == record.AgentId || agent.Session.Header.AgentId == record.AgentId);
+        return AgentTargetResolver.ResolveLiveAgent(_ctx, record.AgentId, record.TargetSessionId);
     }
 
     private static long ResolveInjectedStartSeq(Session session, string taskId)
@@ -622,9 +597,10 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
                     break;
             }
         }
-        if (reason is TurnEndReason.Interrupted or TurnEndReason.Aborted)
+        var (outcome, _) = AgentTurnOutcomeReader.ClassifyTurnEnd(reason, includeStatusErrorText: false);
+        if (outcome == AgentExecutionOutcome.Cancelled)
             return (null, null, true);
-        if (reason is not TurnEndReason.Completed and not TurnEndReason.MaxTokens)
+        if (outcome != AgentExecutionOutcome.Completed)
             return (null, $"turn ended without completion ({reason?.ToString() ?? "no turn end"})", false);
         return (text.ToString(), null, false);
     }
