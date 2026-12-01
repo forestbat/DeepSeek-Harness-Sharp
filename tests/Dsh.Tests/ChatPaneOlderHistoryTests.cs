@@ -87,6 +87,82 @@ public sealed class ChatPaneOlderHistoryTests : IDisposable
     }
 
     /**
+     * 前缀里被回退掉的用户消息不许在补页时重新出现。
+     *
+     * 回退是一条只追加的事件: 被收掉的那几句在日志里仍然存在, 索引靠回退区间把它们滤掉,
+     * 而补页原先只看"这一页有什么就画什么"。两边于是差出几条 —— 渲染器里比索引多出几条用户消息,
+     * 跳转按"第几条用户消息"定位, 整体错位后落到相邻消息上(表现是"跳过去了但跳不准",
+     * 甚至一路滚到底也跳不到), 而每一处单独看都是自洽的。
+     */
+    [Fact]
+    public async Task RevertedMessages_DoNotReappearWhenEarlierPagesAreLoaded()
+    {
+        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
+        var options = new AgentOptions("test", "test-model");
+        SeedEvents(environment.Agent.Session, EventCount);
+        var session = environment.Agent.Session;
+        // 找到前缀里的一条用户消息, 回退到它之前: 这份回退事件落在尾窗, 被收掉的消息落在前缀页。
+        var revertedTarget = 0L;
+        foreach (var sessionEvent in session.SnapshotEvents(0, EventCount / 4))
+        {
+            if (sessionEvent.Type != SessionEventTypes.UserMessage)
+                continue;
+            revertedTarget = sessionEvent.Seq;
+            break;
+        }
+        Assert.True(revertedTarget > 0, "precondition: 前缀里必须有一条用户消息可以被回退");
+        var revertedText = SessionTimeline.UserMessages(session)
+            .First(entry => entry.Seq == revertedTarget).Text;
+        session.Revert(revertedTarget);
+        // 回退之后用户还会继续说话: 会话得重新长出足够的后续回合, 才能窗口化恢复到"回退点之后"的尾窗上。
+        SeedEvents(session, (int)session.Seq + EventCount, prefix: "later");
+        // 末尾补一段助手输出: 最后一条用户消息后面必须还有内容, 否则它永远顶不到视口首行
+        // (贴底时会停在倒数第 30 行), 那不是跳转不准。
+        session.Append(new AssistantChunkPayload(0, 1, new StreamChunk.TextDelta(0, string.Concat(Enumerable.Repeat("尾行\n", 60)))));
+        session.AssertFullyFolded();
+        await environment.App.Ctx.Get<SessionStore>(SessionStore.ServiceName)!.Flush(session);
+
+        await using var restarted = await environment.RestartAsync();
+        var agents = restarted.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
+        var handle = await agents.Resume(new ResumeAgentOptions(session.Id, options), TestContext.Current.CancellationToken);
+        var agent = (AgentLoopAgent)handle.Agent;
+        Assert.True(agent.Session.ResidentFrom > 0,
+            $"precondition: the session must resume windowed, residentFrom={agent.Session.ResidentFrom}");
+
+        using var chat = new ChatWindow(restarted.App.Ctx, agent, restarted.App.Home);
+        var pane = chat.InputPane;
+        Draw(chat);
+        Assert.True(pane.HasOlderHistory, "precondition: 转录必须从常驻尾窗开始");
+        var scan = TranscriptHistoryIndex.Scan(agent.Session, 0, pane.HistoryCoveredFrom, pane.KnownRevertedRanges);
+        if (!pane.HistoryIndexComplete)
+            pane.MergeEarlierHistory(scan.Messages, scan.TurnStarts, scan.Reverted, scan.CoveredFrom);
+        var total = pane.TimelineEntries.Count;
+
+        while (pane.HasOlderHistory)
+            pane.LoadOlderHistoryTo(0);
+        Draw(chat);
+        // 补完全段之后, 渲染器里的用户消息必须与索引逐条对齐: 多一条就说明被回退的消息又画回来了。
+        Assert.Equal(total, pane.Renderer.UserMessageCount);
+        Assert.DoesNotContain(pane.SnapshotLines(), line => line.Contains(revertedText, StringComparison.Ordinal));
+        // 每一条用户消息都必须跳得到, 且落的正是它自己(错位时这里会跳到相邻的消息上)。
+        for (var index = 0; index < total; index += 1)
+        {
+            Assert.True(pane.TryScrollToUserMessage(index, total), $"第 {index} 条用户消息必须跳得到");
+            Draw(chat);
+            var expected = AnchorTextOf(pane.TimelineEntries[index]);
+            Assert.Contains(expected, pane.ViewportTopText(), StringComparison.Ordinal);
+        }
+    }
+
+    /** 跳转后应当出现在视口顶行的那段文字: 只取首行的前几个字(一行有列宽上限, 整段前缀必然不匹配)。 */
+    private static string AnchorTextOf(SessionTimeline.Entry entry)
+    {
+        var first = entry.Text.Split('\n')[0].Trim();
+        const int anchorCharacters = 12;
+        return first.Length <= anchorCharacters ? first : first[..anchorCharacters];
+    }
+
+    /**
      * 一页一页往前接, 画出来必须和"一次接完整段"逐字符相同。
      *
      * 补页只重折新接的那一页, 既有行整体后移(见 ChatPane.PrependWrapCache): 那份平移只要错一格,
@@ -138,8 +214,8 @@ public sealed class ChatPaneOlderHistoryTests : IDisposable
         }
     }
 
-    /** 会话里塞满"回合 + 助手输出 + 用户消息", 供窗口化恢复用。 */
-    private static void SeedEvents(Session session, int eventCount)
+    /** 会话里塞满"回合 + 助手输出 + 用户消息", 供窗口化恢复用; prefix 用来让两段种子的文本可区分。 */
+    private static void SeedEvents(Session session, int eventCount, string prefix = "q")
     {
         var turn = 1;
         while (session.Seq < eventCount)
@@ -149,7 +225,7 @@ public sealed class ChatPaneOlderHistoryTests : IDisposable
             // 每 10 个回合带一段代码围栏: 折叠会改变折行几何(折叠头 + 展开体), 平移折行缓存时最容易在这里错位。
             var fence = turn % 10 == 0 ? $"\n```\n代码 {turn}\n```" : "";
             session.Append(new AssistantChunkPayload(turn, 1, new StreamChunk.TextDelta(0, $"chunk {session.Seq} 行内容{fence}\n")));
-            session.Append(new UserMessagePayload(MessageFactory.CreateUserText($"q{turn}")), new SurfaceOp.Append());
+            session.Append(new UserMessagePayload(MessageFactory.CreateUserText($"{prefix}{turn}")), new SurfaceOp.Append());
             turn += 1;
         }
     }

@@ -936,9 +936,17 @@ public sealed class ChatPane : ITuiPane
     /** 把这一页渲染进一份独立转录, 再整块前置; 页尾未闭合的构造就地收口, 保证接缝干净。 */
     private void PrependOlderPage(List<SessionEvent> page, long from, int? anchor, long anchorSeq)
     {
+        // 这一页里可能带着回退事件: 被它收掉的那几句在日志里仍然存在, 但已经不属于会话。
+        // 先把本页的回退区间收进索引, 再按索引过滤渲染 —— 否则补页会把用户已经回退掉的话重新画出来,
+        // 渲染器里的用户消息于是比索引多出几条, 而跳转按"第几条用户消息"定位, 整体错位后落到相邻消息上。
+        var scanned = TranscriptHistoryIndex.OfEvents(page, from, KnownRevertedRanges);
+        foreach (var (rangeFrom, rangeTo) in scanned.Reverted)
+            _timeline.AddReverted(rangeFrom, rangeTo);
         var staged = new TranscriptRenderer(_maintenance);
         foreach (var sessionEvent in page)
         {
+            if (sessionEvent.Type == SessionEventTypes.SessionRevert || IsReverted(sessionEvent.Seq))
+                continue;
             // 只生成文本: 统计、忙碌状态、回合编号描述的是"会话现在在哪", 补进来的旧历史不该改它们。
             staged.AppendSessionEvent(sessionEvent, replay: true);
         }
@@ -948,7 +956,6 @@ public sealed class ChatPane : ITuiPane
         var delta = Renderer.PrependFrom(staged);
         ShiftHistoryOffsets(delta, staged);
         _replayFrom = from;
-        var scanned = TranscriptHistoryIndex.OfEvents(page, from, KnownRevertedRanges);
         _timeline.MergeEarlier(scanned.Messages, scanned.TurnStarts, scanned.Reverted, scanned.CoveredFrom);
         RestoreAnchor(anchor is { } offset ? offset + delta : null, anchorSeq);
     }
