@@ -376,10 +376,10 @@ public sealed class Plugin(string packageName) : IDshPlugin
         var handle = persistence.Create(session.Header, session.InheritedEventCount);
         handle.TailSource = from => [.. session.SnapshotEvents(from)];
         handle.RebaseSource = session.RebaseUnsaved;
-        session.AttachSequencer(handle.Sequencer);
         var seed = session.SnapshotEvents();
         if (seed.Count > 0)
             handle.Append(seed);
+        session.AttachSequencer(handle.Sequencer);
         return handle;
     }
 
@@ -393,9 +393,9 @@ public sealed class Plugin(string packageName) : IDshPlugin
         // 落盘一旦落后, 句柄靠这句话把缺的那一段整段补回来(见 TryAlignToDiskLocked)。
         handle.TailSource = from => [.. session.SnapshotEvents(from)];
         handle.RebaseSource = session.RebaseUnsaved;
-        session.AttachSequencer(handle.Sequencer);
         if (ownCount > storedCount)
             handle.Append([.. session.SnapshotEvents(session.InheritedEventCount + storedCount)]);
+        session.AttachSequencer(handle.Sequencer);
         return handle;
     }
 

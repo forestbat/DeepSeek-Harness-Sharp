@@ -296,6 +296,22 @@ internal abstract class BufferedSessionHandle : ISessionHandle, ISessionSequence
         }
     }
 
+    public void SyncMinNextSeq(long minNextSeq)
+    {
+        if (Access != SessionAccess.Write)
+            return;
+        lock (_gate)
+            _issued = Math.Max(_issued, minNextSeq);
+    }
+
+    protected long Issued => _issued;
+
+    protected long AdvanceIssued(long nextSeq)
+    {
+        _issued = Math.Max(_issued, nextSeq + 1);
+        return nextSeq;
+    }
+
     /** 发号实现: 默认按内存计数器; 需要写票的后端覆盖它。 */
     protected virtual long NextSeqLocked()
     {

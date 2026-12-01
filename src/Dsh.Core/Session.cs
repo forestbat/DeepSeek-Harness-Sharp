@@ -405,6 +405,7 @@ public sealed class Session
     {
         lock (_writeGate)
         {
+            sequencer?.SyncMinNextSeq(TotalCount);
             _sequencer = sequencer;
             _durableCount = TotalCount;
         }
@@ -470,8 +471,8 @@ public sealed class Session
                     Commit(sessionEvent);
                 }
             }
-            delta = newStart - fromSeq;
-            // 我们这一段整体平移到 newStart 之后, 一条都不丢。
+            delta = TotalCount - fromSeq;
+            // 我们这一段整体平移到 TotalCount 之后, 一条都不丢。
             foreach (var stale in unsaved)
             {
                 var shifted = ShiftEvent(stale, delta, fromSeq);
