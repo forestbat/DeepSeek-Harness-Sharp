@@ -39,14 +39,15 @@ public sealed class Plugin(string packageName) : IDshPlugin
         var slack = new SlackChannelAdapter(router, CreateHttpClient);
         var discord = new DiscordChannelAdapter(router, CreateHttpClient);
 
-        var registrations = new List<IDisposable>
+        var adapterRegistrations = new List<IDisposable>
         {
             router.RegisterAdapter(github),
             router.RegisterAdapter(slack),
             router.RegisterAdapter(discord),
         };
 
-        var listener = new ChannelWebhookListener(github, slack, discord);
+        var authToken = dict?.GetValueOrDefault("authToken") as string;
+        var listener = new ChannelWebhookListener(github, slack, discord, authToken);
         ctx.Provide("channelWebhookListener", listener);
 
         var endpoint = ResolveListenerEndpoint(dict);
@@ -56,12 +57,7 @@ public sealed class Plugin(string packageName) : IDshPlugin
         var tools = ChannelTools.Apply(ctx, router);
         var commands = ChannelCommands.Apply(ctx, router, listener);
 
-        registrations.Add(commands);
-        registrations.Add(tools);
-        registrations.Add(listener);
-        registrations.Add(router);
-        registrations.Reverse();
-        return new DisposeBag(registrations);
+        return new DisposeBag([listener, commands, tools, ..adapterRegistrations, router]);
     }
 
     private static void ApplyConfigSecrets(ExternalChannelRouter router, IReadOnlyDictionary<string, object?>? dict)

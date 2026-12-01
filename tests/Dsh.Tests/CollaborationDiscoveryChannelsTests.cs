@@ -999,6 +999,64 @@ public sealed class CollaborationDiscoveryChannelsTests
         Assert.False(downgradedAfterKeyChange.Permissions.AllowTaskDelegation);
     }
 
+    [Fact]
+    public async Task WebhookListener_RequiresAuthForNonLoopbackEnforcesTokenAndRejectsOversizedBody()
+    {
+        using var home = new TempHome();
+        var ctx = home.CreateContext();
+        var directory = new TestAgentDirectoryStore(ctx);
+        var persistent = new TestPersistentAgentManager(ctx, directory);
+        _ = new TestAgentMessageBus(ctx, persistent);
+        using var router = new ExternalChannelRouter(ctx);
+        var github = new WebhookChannelAdapter(router, () => new HttpClient());
+        var slack = new SlackChannelAdapter(router, () => new HttpClient());
+        var discord = new DiscordChannelAdapter(router, () => new HttpClient());
+
+        await using var unauthedListener = new ChannelWebhookListener(github, slack, discord);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            unauthedListener.StartListenerAsync(0, "0.0.0.0", TestContext.Current.CancellationToken));
+
+        await using var listener = new ChannelWebhookListener(github, slack, discord, authToken: "secret-webhook-token");
+        var port = await listener.StartListenerAsync(0, "127.0.0.1", TestContext.Current.CancellationToken);
+        Assert.True(port > 0);
+
+        using var http = new HttpClient { BaseAddress = listener.BaseUri };
+        var missingAuth = await http.GetAsync("/health", TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.Unauthorized, missingAuth.StatusCode);
+
+        using var wrongReq = new HttpRequestMessage(HttpMethod.Get, "/health");
+        wrongReq.Headers.TryAddWithoutValidation("Authorization", "Bearer wrong-token");
+        var wrongAuth = await http.SendAsync(wrongReq, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.Unauthorized, wrongAuth.StatusCode);
+
+        using var bearerReq = new HttpRequestMessage(HttpMethod.Get, "/health");
+        bearerReq.Headers.TryAddWithoutValidation("Authorization", "Bearer secret-webhook-token");
+        var bearerOk = await http.SendAsync(bearerReq, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.OK, bearerOk.StatusCode);
+
+        using var headerReq = new HttpRequestMessage(HttpMethod.Get, "/health");
+        headerReq.Headers.TryAddWithoutValidation("X-Webhook-Auth", "secret-webhook-token");
+        var headerOk = await http.SendAsync(headerReq, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.OK, headerOk.StatusCode);
+
+        using var tcp = new TcpClient();
+        await tcp.ConnectAsync(IPAddress.Loopback, port, TestContext.Current.CancellationToken);
+        await using (var tcpStream = tcp.GetStream())
+        {
+            var rawHead = Encoding.ASCII.GetBytes(
+                $"POST /webhooks/github HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer secret-webhook-token\r\nContent-Length: {(2 * 1024 * 1024) + 64}\r\n\r\n");
+            await tcpStream.WriteAsync(rawHead, TestContext.Current.CancellationToken);
+            await tcpStream.FlushAsync(TestContext.Current.CancellationToken);
+            using var responseReader = new StreamReader(tcpStream, Encoding.ASCII);
+            var statusLine = await responseReader.ReadLineAsync(TestContext.Current.CancellationToken);
+            Assert.NotNull(statusLine);
+            Assert.Contains("413", statusLine);
+        }
+
+        await listener.StopAsync();
+        Assert.False(listener.IsListening);
+    }
+
     private sealed class MutableDiscoveryProvider(IReadOnlyList<DiscoveredAgentCard> initialCards) : IAgentDiscoveryProvider
     {
         public string Name => "mutable-test";

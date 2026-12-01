@@ -1,19 +1,30 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Dsh.Transport;
 
 namespace Dsh.Channels;
 
 public sealed class ChannelWebhookListener(
     WebhookChannelAdapter github,
     SlackChannelAdapter slack,
-    DiscordChannelAdapter discord) : IAsyncDisposable, IDisposable
+    DiscordChannelAdapter discord,
+    string? authToken = null,
+    int maxConcurrentRequests = 32) : IAsyncDisposable, IDisposable
 {
-    private const int MaxHeaderBytes = 64 * 1024;
     private const int MaxBodyBytes = 2 * 1024 * 1024;
+    private static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan DispatchTimeout = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan ShutdownDrainTimeout = TimeSpan.FromSeconds(5);
 
     private readonly Lock _gate = new();
+    private readonly SemaphoreSlim _concurrencyGate = new(
+        maxConcurrentRequests >= 1 ? maxConcurrentRequests : throw new ArgumentOutOfRangeException(nameof(maxConcurrentRequests)),
+        maxConcurrentRequests);
+    private readonly ConcurrentDictionary<Task, byte> _inFlight = [];
     private TcpListener? _listener;
     private CancellationTokenSource? _lifetime;
     private Task? _acceptLoop;
@@ -40,6 +51,9 @@ public sealed class ChannelWebhookListener(
             var address = string.IsNullOrWhiteSpace(host) || string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase)
                 ? IPAddress.Loopback
                 : IPAddress.Parse(host);
+            if (!IPAddress.IsLoopback(address) && string.IsNullOrWhiteSpace(authToken))
+                throw new InvalidOperationException("Non-loopback webhook listener requires an authToken.");
+
             var listener = new TcpListener(address, port);
             CancellationTokenSource? cts = null;
             try
@@ -96,6 +110,18 @@ public sealed class ChannelWebhookListener(
                 // Expected on shutdown.
             }
         }
+        var pending = _inFlight.Keys.ToArray();
+        if (pending.Length > 0)
+        {
+            try
+            {
+                await Task.WhenAll(pending).WaitAsync(ShutdownDrainTimeout).ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is TimeoutException or OperationCanceledException)
+            {
+                // Best-effort bounded drain on shutdown.
+            }
+        }
         cts?.Dispose();
     }
 
@@ -105,18 +131,56 @@ public sealed class ChannelWebhookListener(
 
     private async Task AcceptLoopAsync(TcpListener listener, CancellationToken cancellationToken)
     {
-        while (!cancellationToken.IsCancellationRequested)
+        try
         {
-            TcpClient client;
-            try
+            while (!cancellationToken.IsCancellationRequested)
             {
-                client = await listener.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false);
+                TcpClient client;
+                try
+                {
+                    client = await listener.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (SocketException)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                        break;
+                    await Task.Delay(50, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                var task = HandleConnectionAsync(client, cancellationToken);
+                _inFlight[task] = 0;
+                _ = task.ContinueWith(
+                    static (completed, state) => ((ConcurrentDictionary<Task, byte>)state!).TryRemove(completed, out _),
+                    _inFlight,
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
             }
-            catch (Exception error) when (error is OperationCanceledException or SocketException or ObjectDisposedException)
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected on shutdown.
+        }
+        finally
+        {
+            lock (_gate)
             {
-                break;
+                if (ReferenceEquals(_listener, listener))
+                {
+                    _listener = null;
+                    Port = 0;
+                    BaseUri = null;
+                }
             }
-            _ = HandleConnectionAsync(client, cancellationToken);
         }
     }
 
@@ -125,42 +189,85 @@ public sealed class ChannelWebhookListener(
         using (client)
         await using (var stream = client.GetStream())
         {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(TimeSpan.FromSeconds(15));
             try
             {
-                var request = await ReadHttpRequestAsync(stream, timeout.Token).ConfigureAwait(false);
-                if (request is null)
+                await _concurrencyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            try
+            {
+                using var readCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                readCts.CancelAfter(ReadTimeout);
+
+                var head = await HttpRequestReader.ReadHeadAsync(stream, readCts.Token).ConfigureAwait(false);
+                if (head is null)
+                    return;
+
+                if (!string.IsNullOrWhiteSpace(authToken) && !IsAuthorized(head.Headers, authToken))
                 {
-                    await WriteResponseAsync(stream, 400, JsonError("Malformed HTTP request."), timeout.Token).ConfigureAwait(false);
+                    await WriteResponseAsync(stream, 401, JsonError("Unauthorized."), cancellationToken).ConfigureAwait(false);
                     return;
                 }
 
-                var result = await RouteRequestAsync(request.Method, request.Path, request.Headers, request.Body, timeout.Token)
+                byte[] body;
+                try
+                {
+                    body = await HttpRequestReader.ReadBodyAsync(
+                        stream,
+                        head,
+                        MaxBodyBytes,
+                        allowChunked: true,
+                        allowExpectContinue: false,
+                        readCts.Token).ConfigureAwait(false);
+                }
+                catch (HttpBodyTooLargeException)
+                {
+                    await WriteResponseAsync(stream, 413, JsonError("Payload too large."), cancellationToken).ConfigureAwait(false);
+                    return;
+                }
+                catch (InvalidDataException error)
+                {
+                    await WriteResponseAsync(stream, 400, JsonError(error.Message), cancellationToken).ConfigureAwait(false);
+                    return;
+                }
+
+                using var dispatchCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                dispatchCts.CancelAfter(DispatchTimeout);
+
+                var result = await RouteRequestAsync(head.Method, head.Path, head.Headers, body, dispatchCts.Token)
                     .ConfigureAwait(false);
-                await WriteResponseAsync(stream, result.StatusCode, result.JsonBody, timeout.Token).ConfigureAwait(false);
+                await WriteResponseAsync(stream, result.StatusCode, result.JsonBody, dispatchCts.Token).ConfigureAwait(false);
             }
             catch (Exception error) when (error is IOException or SocketException or OperationCanceledException)
             {
                 // Connection closed or cancelled during shutdown.
             }
+            catch (FormatException)
+            {
+                await WriteResponseAsync(stream, 400, JsonError("Malformed HTTP request."), CancellationToken.None).ConfigureAwait(false);
+            }
             catch (Exception error)
             {
                 await WriteResponseAsync(stream, 500, JsonError(error.Message), CancellationToken.None).ConfigureAwait(false);
+            }
+            finally
+            {
+                _concurrencyGate.Release();
             }
         }
     }
 
     private async Task<WebhookHandleResult> RouteRequestAsync(
         string method,
-        string rawPath,
+        string path,
         IReadOnlyDictionary<string, string> headers,
         byte[] body,
         CancellationToken cancellationToken)
     {
-        var queryIndex = rawPath.IndexOf('?');
-        var path = queryIndex >= 0 ? rawPath[..queryIndex] : rawPath;
-
         if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase)
             && string.Equals(path, "/health", StringComparison.OrdinalIgnoreCase))
         {
@@ -179,77 +286,25 @@ public sealed class ChannelWebhookListener(
         };
     }
 
-    private static async Task<ParsedHttpRequest?> ReadHttpRequestAsync(NetworkStream stream, CancellationToken cancellationToken)
+    private static bool IsAuthorized(IReadOnlyDictionary<string, string> headers, string expectedToken)
     {
-        var headerBuffer = new List<byte>(1024);
-        var chunk = new byte[1024];
-        var headerEnd = -1;
-
-        while (headerBuffer.Count < MaxHeaderBytes)
+        string? supplied = null;
+        if (headers.TryGetValue("Authorization", out var authHeader)
+            && authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
         {
-            var read = await stream.ReadAsync(chunk, cancellationToken).ConfigureAwait(false);
-            if (read == 0)
-                return null;
-            headerBuffer.AddRange(chunk.AsSpan(0, read));
-            headerEnd = FindHeaderTerminator(headerBuffer);
-            if (headerEnd >= 0)
-                break;
+            supplied = authHeader[7..].Trim();
+        }
+        else if (headers.TryGetValue("X-Webhook-Auth", out var customHeader))
+        {
+            supplied = customHeader.Trim();
         }
 
-        if (headerEnd < 0)
-            return null;
+        if (string.IsNullOrEmpty(supplied))
+            return false;
 
-        var headerBytes = headerBuffer.Take(headerEnd).ToArray();
-        var headerText = Encoding.ASCII.GetString(headerBytes);
-        var lines = headerText.Split("\r\n");
-        if (lines.Length == 0)
-            return null;
-
-        var requestParts = lines[0].Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
-        if (requestParts.Length < 2)
-            return null;
-
-        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        for (var i = 1; i < lines.Length; i++)
-        {
-            var colon = lines[i].IndexOf(':');
-            if (colon <= 0)
-                continue;
-            var key = lines[i][..colon].Trim();
-            var value = lines[i][(colon + 1)..].Trim();
-            headers[key] = value;
-        }
-
-        var contentLength = 0;
-        if (headers.TryGetValue("Content-Length", out var lengthHeader))
-        {
-            if (!int.TryParse(lengthHeader, out contentLength) || contentLength < 0 || contentLength > MaxBodyBytes)
-                return null;
-        }
-
-        var bodyStart = headerEnd + 4;
-        var leftoverCount = headerBuffer.Count - bodyStart;
-        var body = new byte[contentLength];
-        if (contentLength > 0)
-        {
-            var copyCount = Math.Min(leftoverCount, contentLength);
-            if (copyCount > 0)
-                headerBuffer.CopyTo(bodyStart, body, 0, copyCount);
-            if (copyCount < contentLength)
-                await stream.ReadExactlyAsync(body.AsMemory(copyCount, contentLength - copyCount), cancellationToken).ConfigureAwait(false);
-        }
-
-        return new ParsedHttpRequest(requestParts[0], requestParts[1], headers, body);
-    }
-
-    private static int FindHeaderTerminator(List<byte> buffer)
-    {
-        for (var i = 0; i <= buffer.Count - 4; i++)
-        {
-            if (buffer[i] == '\r' && buffer[i + 1] == '\n' && buffer[i + 2] == '\r' && buffer[i + 3] == '\n')
-                return i;
-        }
-        return -1;
+        var expectedBytes = Encoding.UTF8.GetBytes(expectedToken);
+        var suppliedBytes = Encoding.UTF8.GetBytes(supplied);
+        return CryptographicOperations.FixedTimeEquals(expectedBytes, suppliedBytes);
     }
 
     private static async Task WriteResponseAsync(NetworkStream stream, int statusCode, string jsonBody, CancellationToken cancellationToken)
@@ -262,6 +317,7 @@ public sealed class ChannelWebhookListener(
             401 => "Unauthorized",
             404 => "Not Found",
             405 => "Method Not Allowed",
+            413 => "Payload Too Large",
             _ => "Internal Server Error",
         };
         var headers = $"HTTP/1.1 {statusCode} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n";
@@ -273,10 +329,4 @@ public sealed class ChannelWebhookListener(
 
     private static string JsonError(string message)
         => JsonSerializer.Serialize(new WebhookAckResponse(false, Error: message), DshChannelsJsonContext.Default.WebhookAckResponse);
-
-    private sealed record ParsedHttpRequest(
-        string Method,
-        string Path,
-        IReadOnlyDictionary<string, string> Headers,
-        byte[] Body);
 }
