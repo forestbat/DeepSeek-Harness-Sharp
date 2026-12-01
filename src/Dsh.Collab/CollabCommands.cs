@@ -6,8 +6,6 @@ namespace Dsh.Collab;
 
 public static class CollabCommands
 {
-    private const string DefaultOperatorId = "owner";
-
     public static IDisposable Apply(Context ctx, ICollaborationRoomService rooms, IAgentDiscoveryService discovery)
     {
         var commands = ctx.Get<CommandsService>(CommandsService.ServiceName, false);
@@ -56,7 +54,7 @@ public static class CollabCommands
         var tokens = invocation.RawInput.Trim().Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
         var sub = tokens.Length > 0 ? tokens[0].ToLowerInvariant() : "list";
         var rest = tokens.Length > 1 ? tokens[1].Trim() : "";
-        var actor = new MessagePrincipal(PrincipalKind.Human, DefaultOperatorId, DefaultOperatorId);
+        var actor = ResolveCallerPrincipal(invocation);
 
         switch (sub)
         {
@@ -104,8 +102,11 @@ public static class CollabCommands
                 var parts = rest.Split(' ', StringSplitOptions.RemoveEmptyEntries);
                 if (parts.Length < 1)
                     return new CommandResult.Error("usage: /room read <roomId> [afterSeq]");
+                var roomId = RoomId.Create(parts[0]);
+                if (!rooms.CanPerform(roomId, actor.Id, RoomActions.Read))
+                    return new CommandResult.Error($"Principal '{actor.Id}' is not permitted to read room '{roomId.Value}'.");
                 var afterSeq = parts.Length >= 2 && long.TryParse(parts[1], out var seq) ? seq : 0;
-                var messages = rooms.ReadMessages(RoomId.Create(parts[0]), afterSeq);
+                var messages = rooms.ReadMessages(roomId, afterSeq);
                 if (messages.Count == 0)
                     return new CommandResult.Success("No room messages.");
                 return new CommandResult.Success(string.Join('\n', messages.Select(m => $"#{m.Seq} [{m.SenderDisplayName}] {m.Body}")));
@@ -160,22 +161,40 @@ public static class CollabCommands
             }
             case "trust":
             {
+                if (AgentTurnAttribution.Current?.TrustLevel == MessageTrustLevel.ExternalAgent)
+                    return new CommandResult.Error("External agents cannot grant discovery trust.");
                 if (string.IsNullOrWhiteSpace(rest))
                     return new CommandResult.Error("usage: /discover trust <cardId>");
-                var trusted = discovery.GrantTrust(rest, new AgentTrustPermissions(), DefaultOperatorId, "Granted via /discover trust");
+                var actor = ResolveCallerPrincipal(invocation);
+                var trusted = discovery.GrantTrust(rest, new AgentTrustPermissions(), actor.Id, "Granted via /discover trust");
                 return new CommandResult.Success($"Trusted {trusted.CardId} ({trusted.Status}).");
             }
             case "revoke":
             {
+                if (AgentTurnAttribution.Current?.TrustLevel == MessageTrustLevel.ExternalAgent)
+                    return new CommandResult.Error("External agents cannot revoke discovery trust.");
                 var parts = rest.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
                 if (parts.Length < 1)
                     return new CommandResult.Error("usage: /discover revoke <cardId> [reason]");
-                var revoked = discovery.RevokeTrust(parts[0], DefaultOperatorId, parts.Length > 1 ? parts[1] : null);
+                var actor = ResolveCallerPrincipal(invocation);
+                var revoked = discovery.RevokeTrust(parts[0], actor.Id, parts.Length > 1 ? parts[1] : null);
                 return new CommandResult.Success($"Revoked {revoked.CardId} ({revoked.Status}).");
             }
             default:
                 return new CommandResult.Error($"Unknown /discover subcommand '{sub}'.");
         }
+    }
+
+    private static MessagePrincipal ResolveCallerPrincipal(CommandInvocation invocation)
+    {
+        if (AgentTurnAttribution.Current?.Sender is { } sender)
+            return sender;
+        if (invocation.Agent.Ctx.GetProp("callerPrincipal") is MessagePrincipal propPrincipal)
+            return propPrincipal;
+        if (invocation.Agent.Ctx.GetProp("operatorPrincipalId") is string operatorId && !string.IsNullOrWhiteSpace(operatorId))
+            return new MessagePrincipal(PrincipalKind.Human, operatorId, operatorId);
+        var label = invocation.Agent.Session.Header.SubagentLabel ?? invocation.Agent.AgentId.Value;
+        return new MessagePrincipal(PrincipalKind.Human, invocation.Agent.AgentId.Value, label);
     }
 
 }

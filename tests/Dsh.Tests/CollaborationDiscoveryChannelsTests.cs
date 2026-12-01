@@ -845,6 +845,62 @@ public sealed class CollaborationDiscoveryChannelsTests
         Assert.NotNull(pluginCtx.Get<IExternalChannelRouter>(IExternalChannelRouter.ServiceName, false));
     }
 
+    [Fact]
+    public async Task CollabCommands_ResolveRealCallerPrincipalAcrossRoomAndDiscover()
+    {
+        using var home = new TempHome();
+        var ctx = home.CreateContext();
+        _ = new SessionStore(ctx);
+        _ = new SystemPrompt(ctx, new SystemPromptConfig());
+        _ = new ToolRuntime(ctx);
+        var commands = CommandsService.Register(ctx);
+        var agents = new AgentRegistry(ctx);
+        _ = new AgentLoop(ctx);
+        var directory = new TestAgentDirectoryStore(ctx);
+        var persistent = new TestPersistentAgentManager(ctx, directory);
+        _ = new TestAgentMessageBus(ctx, persistent);
+
+        var ownerHandle = await agents.Create(new CreateAgentOptions(SessionId.Create("owner-session")), TestContext.Current.CancellationToken);
+        using var ownerDisposal = ownerHandle.Dispose;
+        var guestHandle = await agents.Create(new CreateAgentOptions(SessionId.Create("guest-session")), TestContext.Current.CancellationToken);
+        using var guestDisposal = guestHandle.Dispose;
+
+        using var rooms = new CollaborationRoomService(ctx);
+        using var discovery = new AgentDiscoveryService(ctx);
+        using var collabCmdReg = CollabCommands.Apply(ctx, rooms, discovery);
+
+        var createExec = await commands.Execute(ownerHandle.Agent, "/room create Principal Room", TestContext.Current.CancellationToken);
+        var createSuccess = Assert.IsType<CommandResult.Success>(createExec?.Result);
+        var room = Assert.Single(rooms.ListRooms(), r => r.Name == "Principal Room");
+        Assert.Contains(room.Id.Value, createSuccess.Text);
+
+        var inviteExec = await commands.Execute(ownerHandle.Agent, $"/room invite {room.Id.Value} Collaborator", TestContext.Current.CancellationToken);
+        var inviteSuccess = Assert.IsType<CommandResult.Success>(inviteExec?.Result);
+        var token = inviteSuccess.Text.Split(": ", StringSplitOptions.TrimEntries)[^1];
+
+        var deniedRead = await commands.Execute(guestHandle.Agent, $"/room read {room.Id.Value}", TestContext.Current.CancellationToken);
+        Assert.IsType<CommandResult.Error>(deniedRead?.Result);
+
+        var joinExec = await commands.Execute(guestHandle.Agent, $"/room join {token}", TestContext.Current.CancellationToken);
+        Assert.IsType<CommandResult.Success>(joinExec?.Result);
+        var updatedRoom = rooms.GetRoom(room.Id);
+        Assert.NotNull(updatedRoom);
+        Assert.Contains(updatedRoom.Participants, p => p.PrincipalId == guestHandle.Agent.AgentId.Value);
+
+        var allowedRead = await commands.Execute(guestHandle.Agent, $"/room read {room.Id.Value}", TestContext.Current.CancellationToken);
+        Assert.IsType<CommandResult.Success>(allowedRead?.Result);
+
+        var imported = discovery.ImportCard(
+            """{"cardId":"imported-cmd-card","name":"Peer","description":"Peer agent","backendKind":"A2a","endpoint":"https://peer.example/a2a"}""",
+            "test");
+        Assert.NotNull(imported);
+        var trustExec = await commands.Execute(ownerHandle.Agent, $"/discover trust {imported.CardId}", TestContext.Current.CancellationToken);
+        Assert.IsType<CommandResult.Success>(trustExec?.Result);
+        var trust = discovery.GetTrust(imported.CardId);
+        Assert.NotNull(trust);
+        Assert.Equal(ownerHandle.Agent.AgentId.Value, trust.UpdatedByPrincipalId);
+    }
+
     private static string ComputeHmacHex(string secret, string payload)
     {
         var hash = HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), Encoding.UTF8.GetBytes(payload));
