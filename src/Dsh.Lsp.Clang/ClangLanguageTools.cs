@@ -57,7 +57,7 @@ public sealed class ClangLanguageTools(
         {
             Name = $"{languageId}_{name}",
             Description = description,
-            Parameters = LspToolSupport.Parameters(properties, "path"),
+            Parameters = LspToolSupport.Parameters(properties, [.. parameters]),
             Output = LspToolSupport.Output(),
             Execute = execute,
             IsConcurrencySafe = _ => true,

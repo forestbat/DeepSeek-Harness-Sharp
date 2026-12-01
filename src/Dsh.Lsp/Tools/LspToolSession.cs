@@ -113,8 +113,16 @@ internal sealed class LspToolSession : IDisposable
         });
     }
 
-    public bool HasAdapter(string language)
-        => _providers?.AdaptersFor(language).Count > 0;
+    /**
+     * 该语言有没有编译器级语义来源; tree-sitter 只给结构, 不算。
+     *
+     * Rust 的实现只注册工具而不注册 provider (它走 rust-analyzer 的私有请求),
+     * 所以 rust-analyzer 在场时由工具自己回答这个档位。
+     */
+    public bool HasCompilerSemantics(string language)
+        => string.Equals(language, "rust", StringComparison.OrdinalIgnoreCase)
+            ? RustToolchain.Available()
+            : _providers?.HasCompilerSemantics(language) == true;
 
     public JsonArray Adapters(string language)
     {

@@ -63,8 +63,8 @@ internal static class LspCapabilitiesTool
                     ["renameSupported"] = supports,
                 },
             ["adapters"] = session.Adapters(language),
-            ["tier"] = Tier(language, session.HasAdapter(language)),
-            ["layers"] = Layers(capabilities, session.HasAdapter(language)),
+            ["tier"] = Tier(language, session.HasCompilerSemantics(language)),
+            ["layers"] = Layers(capabilities, session.HasCompilerSemantics(language)),
             ["raw"] = raw is { } value ? JsonNode.Parse(value.GetRawText()) : null,
         };
     }
@@ -72,37 +72,37 @@ internal static class LspCapabilitiesTool
     /**
      * 档位是「这门语言现在能拿到多少语义」: c 有编译器/分析器给的真实类型与绑定, b 只有服务器文本与自己的解析。
      *
-     * adapter 加载成功才算 c; 语言在同一进程里后注册者胜出, 所以有 adapter 就意味着 C 档 tools 在位。
+     * 只给语法树的来源 (tree-sitter) 不算 c: 结构不等于绑定与类型。
      */
-    private static JsonObject Tier(string language, bool hasAdapter)
+    private static JsonObject Tier(string language, bool hasCompiler)
         => new()
         {
-            ["value"] = hasAdapter ? "c" : "b",
-            ["source"] = hasAdapter ? "compiler" : "lsp",
-            ["detail"] = hasAdapter
+            ["value"] = hasCompiler ? "c" : "b",
+            ["source"] = hasCompiler ? "compiler" : "lsp",
+            ["detail"] = hasCompiler
                 ? $"{language} has a compiler-backed adapter loaded"
                 : $"no compiler adapter for {language}; tools report server text and parser structure only",
         };
 
     /** 每一层写清来源与缺失原因; 缺失原因只来自 server capability 或 adapter 缺席。 */
-    private static JsonArray Layers(LspCapabilityProfile? capabilities, bool hasAdapter)
+    private static JsonArray Layers(LspCapabilityProfile? capabilities, bool hasCompiler)
         => new(
         [
-            Layer(capabilities, hasAdapter, "outline", requiresAdapter: false),
-            Layer(capabilities, hasAdapter, "syntax", requiresAdapter: true),
-            Layer(capabilities, hasAdapter, "selection", requiresAdapter: false),
-            Layer(capabilities, hasAdapter, "symbols", requiresAdapter: false),
-            Layer(capabilities, hasAdapter, "types", requiresAdapter: false),
-            Layer(capabilities, hasAdapter, "references", requiresAdapter: false),
-            Layer(capabilities, hasAdapter, "hierarchy", requiresAdapter: false),
-            Layer(capabilities, hasAdapter, "diagnostics", requiresAdapter: false),
-            Layer(capabilities, hasAdapter, "search", requiresAdapter: false),
-            Layer(capabilities, hasAdapter, "refactor", requiresAdapter: false),
+            Layer(capabilities, hasCompiler, "outline", requiresAdapter: false),
+            Layer(capabilities, hasCompiler, "syntax", requiresAdapter: true),
+            Layer(capabilities, hasCompiler, "selection", requiresAdapter: false),
+            Layer(capabilities, hasCompiler, "symbols", requiresAdapter: false),
+            Layer(capabilities, hasCompiler, "types", requiresAdapter: false),
+            Layer(capabilities, hasCompiler, "references", requiresAdapter: false),
+            Layer(capabilities, hasCompiler, "hierarchy", requiresAdapter: false),
+            Layer(capabilities, hasCompiler, "diagnostics", requiresAdapter: false),
+            Layer(capabilities, hasCompiler, "search", requiresAdapter: false),
+            Layer(capabilities, hasCompiler, "refactor", requiresAdapter: false),
         ]);
 
     private static JsonObject Layer(
         LspCapabilityProfile? capabilities,
-        bool hasAdapter,
+        bool hasCompiler,
         string layer,
         bool requiresAdapter)
     {
@@ -110,8 +110,8 @@ internal static class LspCapabilitiesTool
             ? "no language server session"
             : !capabilities.Supplies(layer)
                 ? $"server does not supply the {layer} layer"
-                : requiresAdapter && !hasAdapter
-                    ? "no adapter for this language"
+                : requiresAdapter && !hasCompiler
+                    ? "no compiler adapter for this language"
                     : null;
         return new JsonObject
         {

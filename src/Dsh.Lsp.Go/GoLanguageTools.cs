@@ -55,7 +55,7 @@ public sealed class GoLanguageTools(GoAnalyzer analyzer, GoFlowProvider flow) : 
         {
             Name = $"{LanguageId}_{name}",
             Description = description,
-            Parameters = LspToolSupport.Parameters(properties, "path"),
+            Parameters = LspToolSupport.Parameters(properties, [.. parameters]),
             Output = LspToolSupport.Output(),
             Execute = execute,
             IsConcurrencySafe = _ => true,

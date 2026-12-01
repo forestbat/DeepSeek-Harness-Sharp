@@ -55,7 +55,7 @@ public sealed class JavaLanguageTools(JavaAnalyzer analyzer, JavaFlowProvider fl
         {
             Name = $"{LanguageId}_{name}",
             Description = description,
-            Parameters = LspToolSupport.Parameters(properties, "path"),
+            Parameters = LspToolSupport.Parameters(properties, [.. parameters]),
             Output = LspToolSupport.Output(),
             Execute = execute,
             IsConcurrencySafe = _ => true,

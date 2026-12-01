@@ -153,7 +153,15 @@ internal static class RustToolchain
     private static async Task<object?> CratesAsync(JsonElement args, ToolRunContext exec, LspToolSession session)
     {
         var (_, _, path) = await LocateAsync(args, exec, session).ConfigureAwait(false);
-        var (result, error) = await RequestAsync(args, exec, session, path, ViewCrateGraph, null).ConfigureAwait(false);
+        // 服务器这个请求的参数是必填的 { full: bool }: 缺了它只会回 "missing field `full`"。
+        var (result, error) = await RequestAsync(
+                args,
+                exec,
+                session,
+                path,
+                ViewCrateGraph,
+                new JsonObject { ["full"] = LspToolSupport.Bool(args, "include_dependencies", true) })
+            .ConfigureAwait(false);
         if (result is not { } value || value.ValueKind == JsonValueKind.Null)
             return Unavailable(error ?? "rust-analyzer returned no crate graph");
 

@@ -69,12 +69,12 @@ public sealed class TypeScriptLanguageTools(
         if (parameters.Contains("end_line"))
             properties["end_line"] = LspToolSupport.LineParameter("1-based last line of the range.");
         if (parameters.Contains("end_character"))
-            properties["end_character"] = LspToolSupport.CharacterParameter();
+            properties["end_character"] = LspToolSupport.CharacterParameter("1-based last UTF-16 column of the range.");
         return new ToolDefinition
         {
             Name = $"{languageId}_{name}",
             Description = description,
-            Parameters = LspToolSupport.Parameters(properties, "path"),
+            Parameters = LspToolSupport.Parameters(properties, [.. parameters]),
             Output = LspToolSupport.Output(),
             Execute = execute,
             IsConcurrencySafe = _ => true,
