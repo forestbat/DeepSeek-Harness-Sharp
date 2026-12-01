@@ -223,23 +223,17 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
 
         if (bus is not null)
         {
-            var trust = AgentTurnAttribution.Current?.TrustLevel == MessageTrustLevel.ExternalAgent
-                ? MessageTrustLevel.ExternalAgent
-                : MessageTrustLevel.TrustedPeerAgent;
+            var trust = AgentEnvelopeFactory.ResolveAgentTrust(AgentTurnAttribution.Current);
             var targetAgentId = parentAgent?.AgentId ?? AgentId.FromSession(parentSessionId);
-            var envelope = new AgentEnvelope(
-                EnvelopeId: $"subagent-parent-{Guid.NewGuid():N}",
-                TargetAgentId: targetAgentId,
-                TargetSessionId: parentSessionId,
-                Sender: new MessagePrincipal(
-                    PrincipalKind.Agent,
-                    sender.AgentId.Value,
-                    sender.Session.Header.SubagentLabel ?? sender.Id.Value),
-                TrustLevel: trust,
-                Intent: intent == AgentMessageIntent.Control ? AgentMessageIntent.Task : intent,
-                Body: text,
-                CreatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                WakeIfSuspended: true);
+            var envelope = AgentEnvelopeFactory.Create(
+                targetAgentId,
+                AgentEnvelopeFactory.PrincipalForAgent(sender, useSubagentLabel: true),
+                trust,
+                intent,
+                text,
+                targetSessionId: parentSessionId,
+                envelopePrefix: "subagent-parent",
+                downgradeControl: true);
             var delivery = await bus.SendAsync(envelope, cancellationToken).ConfigureAwait(false);
             if (delivery.Status == AgentDeliveryStatus.Rejected)
             {
@@ -295,24 +289,18 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
                     $"target agent \"{peerKey}\" is unknown or not reachable",
                     SubagentErrorCodes.ContinuationUnavailable);
             }
-            var trust = AgentTurnAttribution.Current?.TrustLevel == MessageTrustLevel.ExternalAgent
-                ? MessageTrustLevel.ExternalAgent
-                : MessageTrustLevel.TrustedPeerAgent;
+            var trust = AgentEnvelopeFactory.ResolveAgentTrust(AgentTurnAttribution.Current);
             var targetAgentId = liveInRegistry?.AgentId ?? profile?.AgentId ?? peerAgentId;
             var targetSessionId = liveInRegistry?.Id ?? profile?.ActiveSessionId;
-            var envelope = new AgentEnvelope(
-                EnvelopeId: $"subagent-peer-{Guid.NewGuid():N}",
-                TargetAgentId: targetAgentId,
-                TargetSessionId: targetSessionId,
-                Sender: new MessagePrincipal(
-                    PrincipalKind.Agent,
-                    sender.AgentId.Value,
-                    sender.Session.Header.SubagentLabel ?? sender.Id.Value),
-                TrustLevel: trust,
-                Intent: intent == AgentMessageIntent.Control ? AgentMessageIntent.Task : intent,
-                Body: PlainText(content),
-                CreatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                WakeIfSuspended: true);
+            var envelope = AgentEnvelopeFactory.Create(
+                targetAgentId,
+                AgentEnvelopeFactory.PrincipalForAgent(sender, useSubagentLabel: true),
+                trust,
+                intent,
+                PlainText(content),
+                targetSessionId: targetSessionId,
+                envelopePrefix: "subagent-peer",
+                downgradeControl: true);
             var delivery = await bus.SendAsync(envelope, cancellationToken).ConfigureAwait(false);
             if (delivery.Status == AgentDeliveryStatus.Rejected)
             {

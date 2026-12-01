@@ -252,21 +252,17 @@ public static class AgentCoordinationTools
                 ? parsedIntent
                 : AgentMessageIntent.Task;
             var targetSessionText = OptionalString(args, "target_session_id");
-            var trust = AgentTurnAttribution.Current?.TrustLevel == MessageTrustLevel.ExternalAgent
-                ? MessageTrustLevel.ExternalAgent
-                : MessageTrustLevel.TrustedPeerAgent;
-            var envelope = new AgentEnvelope(
-                $"env-{Guid.NewGuid():N}",
+            var trust = AgentEnvelopeFactory.ResolveAgentTrust(AgentTurnAttribution.Current);
+            var envelope = AgentEnvelopeFactory.Create(
                 targetId,
-                targetSessionText is { Length: > 0 } ? SessionId.Create(targetSessionText) : null,
                 SenderFrom(exec.Agent),
                 trust,
                 intent,
                 body,
-                OptionalString(args, "correlation_id"),
-                OptionalString(args, "idempotency_key"),
-                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                BoolArg(args, "wake_if_suspended") ?? true);
+                targetSessionId: targetSessionText is { Length: > 0 } ? SessionId.Create(targetSessionText) : null,
+                correlationId: OptionalString(args, "correlation_id"),
+                idempotencyKey: OptionalString(args, "idempotency_key"),
+                wakeIfSuspended: BoolArg(args, "wake_if_suspended") ?? true);
             var delivery = await bus.SendAsync(envelope, exec.Signal).ConfigureAwait(false);
             return JsonSerializer.SerializeToElement(delivery, DshAgentJsonContext.Default.AgentDeliveryResult);
         },
@@ -356,8 +352,6 @@ public static class AgentCoordinationTools
     }
 
     private static MessagePrincipal SenderFrom(IAgent? agent)
-        => agent is null
-            ? new MessagePrincipal(PrincipalKind.System, "coordination-tools", "AgentCoordinationTools")
-            : new MessagePrincipal(PrincipalKind.Agent, agent.AgentId.Value);
+        => AgentEnvelopeFactory.PrincipalForAgent(agent, "coordination-tools", "AgentCoordinationTools");
 
 }

@@ -498,17 +498,17 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         lock (_stateLock)
             _pendingPrompts[correlationId] = new PendingAgentPrompt(room.Id, roomMessage.MessageId, targetAgentId, agentDisplayName);
 
-        var trustLevel = roomMessage.SenderKind == PrincipalKind.ExternalChannel
-            ? MessageTrustLevel.ExternalAgent
-            : roomMessage.SenderKind == PrincipalKind.Human
-                && senderRole == RoomRole.Owner
-                && string.Equals(roomMessage.SenderPrincipalId, room.OwnerPrincipalId, StringComparison.Ordinal)
-                ? MessageTrustLevel.OwnerHuman
-                : MessageTrustLevel.DelegatedHuman;
+        var isRoomOwnerPrincipal = string.Equals(roomMessage.SenderPrincipalId, room.OwnerPrincipalId, StringComparison.Ordinal);
+        var trustLevel = AgentEnvelopeFactory.ResolveRoomTrust(
+            senderRole,
+            isInviteScoped: senderRole != RoomRole.Owner && senderRole != RoomRole.AgentParticipant,
+            roomMessage.SenderKind,
+            isRoomOwnerPrincipal);
         var senderKind = roomMessage.SenderKind switch
         {
             PrincipalKind.RemoteUser => PrincipalKind.RemoteUser,
             PrincipalKind.ExternalChannel => PrincipalKind.ExternalChannel,
+            PrincipalKind.Agent => PrincipalKind.Agent,
             _ => PrincipalKind.Human,
         };
         var sender = new MessagePrincipal(
@@ -517,19 +517,17 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
             roomMessage.SenderDisplayName,
             ChannelId: room.Id.Value);
         var promptBody = $"[Room: {room.Name} ({room.Id.Value})] {roomMessage.SenderDisplayName}: {roomMessage.Body}";
-        var envelope = new AgentEnvelope(
-            $"env-{Guid.NewGuid():N}",
+        var envelope = AgentEnvelopeFactory.Create(
             targetAgentId,
-            null,
             sender,
             trustLevel,
             AgentMessageIntent.Task,
             promptBody,
-            correlationId,
-            correlationId,
-            roomMessage.Timestamp,
-            WakeIfSuspended: true,
-            new Dictionary<string, string>
+            correlationId: correlationId,
+            idempotencyKey: correlationId,
+            createdAt: roomMessage.Timestamp,
+            wakeIfSuspended: true,
+            metadata: new Dictionary<string, string>
             {
                 ["roomId"] = room.Id.Value,
                 ["roomMessageId"] = roomMessage.MessageId,

@@ -345,19 +345,19 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
                 }
             }
 
-            var envelope = new AgentEnvelope(
-                envelopeId,
+            var envelope = AgentEnvelopeFactory.Create(
                 binding.TargetAgentId,
-                null,
                 sender,
                 trustLevel,
                 AgentMessageIntent.Task,
                 message.Body,
-                correlationId,
-                dedupKey ?? envelopeId,
-                message.Timestamp > 0 ? message.Timestamp : _clock.GetUtcNow().ToUnixTimeMilliseconds(),
-                WakeIfSuspended: true,
-                metadata);
+                correlationId: correlationId,
+                idempotencyKey: dedupKey ?? envelopeId,
+                createdAt: message.Timestamp > 0 ? message.Timestamp : _clock.GetUtcNow().ToUnixTimeMilliseconds(),
+                wakeIfSuspended: true,
+                metadata: metadata,
+                downgradeControl: true,
+                envelopeId: envelopeId);
 
             var result = await bus.SendAsync(envelope, cancellationToken).ConfigureAwait(false);
             if (result.Status != AgentDeliveryStatus.Rejected)
@@ -487,9 +487,7 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
         var fired = 0;
         var rejected = 0;
         var now = _clock.GetUtcNow().ToUnixTimeMilliseconds();
-        var trustLevel = IsExternalSource(sourceKind)
-            ? MessageTrustLevel.ExternalAgent
-            : MessageTrustLevel.DelegatedHuman;
+        var trustLevel = AgentEnvelopeFactory.ResolveTriggerTrust(IsExternalSource(sourceKind));
 
         foreach (var rule in matching)
         {
@@ -525,24 +523,24 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
             {
                 _triggerEngine.EnsureSubscribed(rule.TargetAgentId, bus);
                 var body = FormatTriggerPrompt(rule.PromptTemplate, sourceKind, eventName, payloadSummary);
-                var envelope = new AgentEnvelope(
-                    $"trg-{Guid.NewGuid():N}",
+                var envelope = AgentEnvelopeFactory.Create(
                     rule.TargetAgentId,
-                    null,
                     new MessagePrincipal(PrincipalKind.System, $"trigger:{rule.RuleId}", rule.Name),
                     trustLevel,
                     AgentMessageIntent.Task,
                     body,
-                    $"trigger:{rule.RuleId}:{Guid.NewGuid():N}",
-                    dedupKey,
-                    now,
-                    WakeIfSuspended: rule.WakeAgent,
-                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    correlationId: $"trigger:{rule.RuleId}:{Guid.NewGuid():N}",
+                    idempotencyKey: dedupKey,
+                    createdAt: now,
+                    wakeIfSuspended: rule.WakeAgent,
+                    metadata: new Dictionary<string, string>(StringComparer.Ordinal)
                     {
                         ["triggerRuleId"] = rule.RuleId,
                         ["sourceKind"] = sourceKind,
                         ["eventName"] = eventName,
-                    });
+                    },
+                    envelopePrefix: "trg",
+                    downgradeControl: true);
 
                 var result = await bus.SendAsync(envelope, cancellationToken).ConfigureAwait(false);
                 if (result.Status == AgentDeliveryStatus.Rejected)
@@ -763,18 +761,11 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
         var signatureVerified = message.Headers is not null
             && message.Headers.TryGetValue("x-dsh-signature-verified", out var verified)
             && string.Equals(verified, "true", StringComparison.OrdinalIgnoreCase);
-        if (!signatureVerified)
-            return MessageTrustLevel.ExternalAgent;
-
-        var configuredTrust = binding.Metadata.GetValueOrDefault("trustLevel");
-        var trustedOwnerId = binding.Metadata.GetValueOrDefault("trustedOwnerPrincipalId");
-        if (string.Equals(configuredTrust, nameof(MessageTrustLevel.OwnerHuman), StringComparison.OrdinalIgnoreCase)
-            && !string.IsNullOrWhiteSpace(trustedOwnerId)
-            && string.Equals(trustedOwnerId, message.SenderId, StringComparison.Ordinal))
-        {
-            return MessageTrustLevel.OwnerHuman;
-        }
-        return MessageTrustLevel.ExternalAgent;
+        return AgentEnvelopeFactory.ResolveChannelTrust(
+            signatureVerified,
+            binding.Metadata.GetValueOrDefault("trustLevel"),
+            binding.Metadata.GetValueOrDefault("trustedOwnerPrincipalId"),
+            message.SenderId);
     }
 
     private static bool IsAutoReplyDisabled(ChannelBinding binding)
