@@ -30,6 +30,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         public List<RoomMessage> Messages { get; } = [];
         public int MessageBytes { get; set; }
         public bool MessagesLoaded { get; set; }
+        public FileStatStamp MessagesStamp { get; set; } = FileStatStamp.Missing;
     }
 
     private sealed record PendingAgentPrompt(
@@ -43,6 +44,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
     private readonly Lock _stateLock = new();
     private readonly SemaphoreSlim _persistLock = new(1, 1);
     private readonly Dictionary<RoomId, RoomState> _rooms = [];
+    private FileStatStamp? _roomsFileStamp;
     private readonly Dictionary<string, PendingAgentPrompt> _pendingPrompts = new(StringComparer.Ordinal);
     private readonly HashSet<string> _projectedCorrelations = new(StringComparer.Ordinal);
     private readonly HashSet<AgentId> _subscribedAgents = [];
@@ -107,40 +109,10 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
     }
 
     public CollaborationRoom? GetRoom(RoomId roomId)
-    {
-        _persistLock.Wait();
-        try
-        {
-            using var fileLock = OwnerOnlyAtomicFile.AcquireLockFile(LockFilePath(), timeout: TimeSpan.FromSeconds(15));
-            lock (_stateLock)
-            {
-                ReloadRoomsFromDiskLocked();
-                return _rooms.TryGetValue(roomId, out var state) ? state.Room : null;
-            }
-        }
-        finally
-        {
-            _persistLock.Release();
-        }
-    }
+        => ReadRoomsState(() => _rooms.TryGetValue(roomId, out var state) ? state.Room : null);
 
     public IReadOnlyList<CollaborationRoom> ListRooms()
-    {
-        _persistLock.Wait();
-        try
-        {
-            using var fileLock = OwnerOnlyAtomicFile.AcquireLockFile(LockFilePath(), timeout: TimeSpan.FromSeconds(15));
-            lock (_stateLock)
-            {
-                ReloadRoomsFromDiskLocked();
-                return _rooms.Values.Select(entry => entry.Room).OrderBy(room => room.CreatedAt).ToList();
-            }
-        }
-        finally
-        {
-            _persistLock.Release();
-        }
-    }
+        => ReadRoomsState(() => _rooms.Values.Select(entry => entry.Room).OrderBy(room => room.CreatedAt).ToList());
 
     public async Task<RoomInvite> CreateInviteAsync(
         RoomId roomId,
@@ -420,6 +392,22 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
     {
         if (limit <= 0)
             return [];
+
+        lock (_stateLock)
+        {
+            if (!AreRoomsStaleLocked()
+                && _rooms.TryGetValue(roomId, out var cachedState)
+                && cachedState.MessagesLoaded
+                && cachedState.MessagesStamp == CurrentMessagesStamp(roomId))
+            {
+                return cachedState.Messages
+                    .Where(msg => msg.Seq > afterSeq)
+                    .OrderBy(msg => msg.Seq)
+                    .Take(limit)
+                    .ToList();
+            }
+        }
+
         _persistLock.Wait();
         try
         {
@@ -447,41 +435,11 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
     {
         if (string.IsNullOrWhiteSpace(principalId) || string.IsNullOrWhiteSpace(action))
             return false;
-        _persistLock.Wait();
-        try
-        {
-            using var fileLock = OwnerOnlyAtomicFile.AcquireLockFile(LockFilePath(), timeout: TimeSpan.FromSeconds(15));
-            lock (_stateLock)
-            {
-                ReloadRoomsFromDiskLocked();
-                if (!_rooms.TryGetValue(roomId, out var state))
-                    return false;
-                return CanPerformLocked(state.Room, principalId, action);
-            }
-        }
-        finally
-        {
-            _persistLock.Release();
-        }
+        return ReadRoomsState(() => _rooms.TryGetValue(roomId, out var state) && CanPerformLocked(state.Room, principalId, action));
     }
 
     public IReadOnlyList<RoomInvite> ListInvites(RoomId roomId)
-    {
-        _persistLock.Wait();
-        try
-        {
-            using var fileLock = OwnerOnlyAtomicFile.AcquireLockFile(LockFilePath(), timeout: TimeSpan.FromSeconds(15));
-            lock (_stateLock)
-            {
-                ReloadRoomsFromDiskLocked();
-                return _rooms.TryGetValue(roomId, out var state) ? state.Invites.ToList() : [];
-            }
-        }
-        finally
-        {
-            _persistLock.Release();
-        }
-    }
+        => ReadRoomsState(() => _rooms.TryGetValue(roomId, out var state) ? state.Invites.ToList() : []);
 
     public void Dispose()
     {
@@ -809,10 +767,51 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
     private CollabRoomsDocument CaptureRoomsDocumentLocked()
         => new([.. _rooms.Values.Select(entry => new CollabRoomEntry(entry.Room, [.. entry.Invites], entry.NextSeq))]);
 
+    private T ReadRoomsState<T>(Func<T> readLocked)
+    {
+        lock (_stateLock)
+        {
+            if (!AreRoomsStaleLocked())
+                return readLocked();
+        }
+
+        _persistLock.Wait();
+        try
+        {
+            using var fileLock = OwnerOnlyAtomicFile.AcquireLockFile(LockFilePath(), timeout: TimeSpan.FromSeconds(15));
+            lock (_stateLock)
+            {
+                ReloadRoomsFromDiskLocked();
+                return readLocked();
+            }
+        }
+        finally
+        {
+            _persistLock.Release();
+        }
+    }
+
+    private bool AreRoomsStaleLocked()
+    {
+        if (RoomsFilePath() is not { } roomsPath)
+            return false;
+        return _roomsFileStamp != OwnerOnlyAtomicFile.ReadStatStamp(roomsPath);
+    }
+
     private void LoadFromDisk()
     {
-        if (RoomsFilePath() is null)
+        if (RoomsFilePath() is not { } roomsPath)
+        {
+            lock (_stateLock)
+                _roomsFileStamp = FileStatStamp.Missing;
             return;
+        }
+        if (!File.Exists(roomsPath))
+        {
+            lock (_stateLock)
+                _roomsFileStamp = FileStatStamp.Missing;
+            return;
+        }
         using var fileLock = OwnerOnlyAtomicFile.AcquireLockFile(LockFilePath(), timeout: TimeSpan.FromSeconds(15));
         lock (_stateLock)
             ReloadRoomsFromDiskLocked();
@@ -822,7 +821,16 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
     {
         if (RoomsFilePath() is not { } roomsPath)
             return;
+        var currentStamp = OwnerOnlyAtomicFile.ReadStatStamp(roomsPath);
+        if (_roomsFileStamp == currentStamp)
+            return;
+        if (!currentStamp.Exists)
+        {
+            _roomsFileStamp = FileStatStamp.Missing;
+            return;
+        }
         var doc = OwnerOnlyAtomicFile.ReadJson(roomsPath, DshCollabJsonContext.Default.CollabRoomsDocument);
+        _roomsFileStamp = OwnerOnlyAtomicFile.ReadStatStamp(roomsPath);
         if (doc is null)
             return;
         HashSet<RoomId> present = [];
@@ -834,10 +842,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
                 existing.Room = entry.Room;
                 existing.Invites.Clear();
                 existing.Invites.AddRange(entry.Invites);
-                existing.NextSeq = Math.Max(1, entry.NextSeq);
-                existing.MessagesLoaded = false;
-                existing.Messages.Clear();
-                existing.MessageBytes = 0;
+                existing.NextSeq = Math.Max(existing.NextSeq, entry.NextSeq);
             }
             else
             {
@@ -850,9 +855,11 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
 
     private void EnsureMessagesLoadedLocked(RoomState state)
     {
-        if (state.MessagesLoaded && _collabDirectory is null)
+        var currentStamp = CurrentMessagesStamp(state.Room.Id);
+        if (state.MessagesLoaded && state.MessagesStamp == currentStamp)
             return;
         state.MessagesLoaded = true;
+        state.MessagesStamp = currentStamp;
         state.Messages.Clear();
         state.MessageBytes = 0;
 
@@ -884,16 +891,37 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
             state.NextSeq = Math.Max(state.NextSeq, state.Messages[^1].Seq + 1);
     }
 
+    private FileStatStamp CurrentMessagesStamp(RoomId roomId)
+    {
+        if (MessagesLogPath(roomId) is { } logPath && File.Exists(logPath))
+            return OwnerOnlyAtomicFile.ReadStatStamp(logPath);
+        if (MessagesFilePath(roomId) is { } legacyPath && File.Exists(legacyPath))
+            return OwnerOnlyAtomicFile.ReadStatStamp(legacyPath);
+        return FileStatStamp.Missing;
+    }
+
     private async Task PersistRoomsAsync(CollabRoomsDocument document, CancellationToken cancellationToken)
     {
         if (RoomsFilePath() is { } path)
+        {
             await OwnerOnlyAtomicFile.WriteJsonAsync(path, document, DshCollabJsonContext.Default.CollabRoomsDocument, cancellationToken).ConfigureAwait(false);
+            lock (_stateLock)
+                _roomsFileStamp = OwnerOnlyAtomicFile.ReadStatStamp(path);
+        }
     }
 
     private async Task AppendMessageAsync(RoomMessage message, CancellationToken cancellationToken)
     {
         if (MessagesLogPath(message.RoomId) is { } path)
+        {
             await OwnerOnlyAtomicFile.AppendJsonLineAsync(path, message, DshCollabJsonContext.Default.RoomMessage, cancellationToken).ConfigureAwait(false);
+            var stamp = OwnerOnlyAtomicFile.ReadStatStamp(path);
+            lock (_stateLock)
+            {
+                if (_rooms.TryGetValue(message.RoomId, out var state) && state.MessagesLoaded)
+                    state.MessagesStamp = stamp;
+            }
+        }
     }
 
     private string? LockFilePath()

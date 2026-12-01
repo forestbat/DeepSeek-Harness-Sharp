@@ -16,6 +16,7 @@ public sealed class ScheduleWakeIndex
     private readonly Lock _gate = new();
     private readonly string? _indexFilePath;
     private readonly List<ScheduleWakeEntry> _entries = [];
+    private FileStatStamp? _lastStamp;
 
     public ScheduleWakeIndex(string? indexFilePath = null)
     {
@@ -50,7 +51,7 @@ public sealed class ScheduleWakeIndex
         lock (_gate)
         {
             using var fileLock = AcquireFileLock(createDirectory: true);
-            if (fileLock is not null)
+            if (fileLock is not null && _lastStamp != OwnerOnlyAtomicFile.ReadStatStamp(_indexFilePath))
                 LoadLocked();
 
             var index = _entries.FindIndex(item => item.SessionId == entry.SessionId);
@@ -73,7 +74,7 @@ public sealed class ScheduleWakeIndex
         lock (_gate)
         {
             using var fileLock = AcquireFileLock(createDirectory: true);
-            if (fileLock is not null)
+            if (fileLock is not null && _lastStamp != OwnerOnlyAtomicFile.ReadStatStamp(_indexFilePath))
                 LoadLocked();
 
             var removed = _entries.RemoveAll(item => item.AgentId == agentId && item.SessionId == sessionId);
@@ -89,7 +90,7 @@ public sealed class ScheduleWakeIndex
         lock (_gate)
         {
             using var fileLock = AcquireFileLock(createDirectory: true);
-            if (fileLock is not null)
+            if (fileLock is not null && _lastStamp != OwnerOnlyAtomicFile.ReadStatStamp(_indexFilePath))
                 LoadLocked();
 
             var removed = _entries.RemoveAll(item => item.SessionId == sessionId);
@@ -127,15 +128,20 @@ public sealed class ScheduleWakeIndex
     {
         if (_indexFilePath is null || LockFilePath is not { } lockPath)
             return;
-        if (!File.Exists(_indexFilePath) && !File.Exists(lockPath))
+        var current = OwnerOnlyAtomicFile.ReadStatStamp(_indexFilePath);
+        if (_lastStamp == current)
+            return;
+        if (!current.Exists)
         {
             _entries.Clear();
+            _lastStamp = FileStatStamp.Missing;
             return;
         }
         using var fileLock = AcquireFileLock(createDirectory: false);
         if (fileLock is null)
         {
             _entries.Clear();
+            _lastStamp = FileStatStamp.Missing;
             return;
         }
         LoadLocked();
@@ -149,6 +155,7 @@ public sealed class ScheduleWakeIndex
         _entries.Clear();
         if (loaded is not null)
             _entries.AddRange(loaded);
+        _lastStamp = OwnerOnlyAtomicFile.ReadStatStamp(_indexFilePath);
     }
 
     private FileStream? AcquireFileLock(bool createDirectory)
@@ -161,8 +168,10 @@ public sealed class ScheduleWakeIndex
         if (_entries.Count == 0)
         {
             OwnerOnlyAtomicFile.TryDelete(_indexFilePath);
+            _lastStamp = FileStatStamp.Missing;
             return;
         }
         OwnerOnlyAtomicFile.WriteJson(_indexFilePath, _entries, DshScheduleJsonContext.Default.ListScheduleWakeEntry);
+        _lastStamp = OwnerOnlyAtomicFile.ReadStatStamp(_indexFilePath);
     }
 }
