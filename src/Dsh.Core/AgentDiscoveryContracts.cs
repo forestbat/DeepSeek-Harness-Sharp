@@ -41,7 +41,8 @@ public sealed record AgentTrustRecord(
     AgentTrustPermissions Permissions,
     string UpdatedByPrincipalId,
     long UpdatedAt,
-    string? Note = null);
+    string? Note = null,
+    string? PublicKey = null);
 
 public interface IAgentDiscoveryProvider
 {
@@ -62,4 +63,8 @@ public interface IAgentDiscoveryService
     AgentTrustRecord? GetTrust(string cardId);
     AgentTrustRecord GrantTrust(string cardId, AgentTrustPermissions permissions, string actorPrincipalId, string? note = null);
     AgentTrustRecord RevokeTrust(string cardId, string actorPrincipalId, string? reason = null);
+    bool IsTrustedFor(string cardId, Func<AgentTrustPermissions, bool> check)
+        => GetTrust(cardId) is { Status: AgentTrustStatus.Trusted } record && check(record.Permissions);
+    AgentTrustRecord? FindTrustForTarget(AgentId? agentId = null, string? endpoint = null, string? targetId = null) => null;
+    bool RequiresExplicitTrust(string cardId) => false;
 }

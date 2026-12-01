@@ -79,7 +79,7 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
             foreach (var card in discovered.Values)
             {
                 _knownCards[card.CardId] = card;
-                if (!_trustRecords.ContainsKey(card.CardId))
+                if (!_trustRecords.TryGetValue(card.CardId, out var existing))
                 {
                     _trustRecords[card.CardId] = new AgentTrustRecord(
                         card.CardId,
@@ -89,7 +89,22 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
                         NoPermissions,
                         "system:discovery",
                         now,
-                        "Discovered; explicit approval required");
+                        "Discovered; explicit approval required",
+                        card.PublicKey);
+                    dirty = true;
+                }
+                else if (existing.Status == AgentTrustStatus.Trusted && HasIdentityChanged(existing, card))
+                {
+                    _trustRecords[card.CardId] = new AgentTrustRecord(
+                        card.CardId,
+                        card.Name,
+                        card.Endpoint,
+                        AgentTrustStatus.PendingApproval,
+                        NoPermissions,
+                        "system:discovery",
+                        now,
+                        "Card endpoint or public key changed; re-approval required",
+                        card.PublicKey);
                     dirty = true;
                 }
             }
@@ -137,7 +152,21 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
                     NoPermissions,
                     "system:import",
                     now,
-                    "Imported card awaiting explicit trust approval");
+                    "Imported card awaiting explicit trust approval",
+                    normalized.PublicKey);
+            }
+            else if (existing.Status == AgentTrustStatus.Trusted && HasIdentityChanged(existing, normalized))
+            {
+                _trustRecords[normalized.CardId] = new AgentTrustRecord(
+                    normalized.CardId,
+                    normalized.Name,
+                    normalized.Endpoint,
+                    AgentTrustStatus.PendingApproval,
+                    NoPermissions,
+                    "system:import",
+                    now,
+                    "Card endpoint or public key changed; re-approval required",
+                    normalized.PublicKey);
             }
             else if (existing.Status != AgentTrustStatus.Trusted)
             {
@@ -146,6 +175,7 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
                     Name = normalized.Name,
                     Endpoint = normalized.Endpoint,
                     Permissions = NoPermissions,
+                    PublicKey = normalized.PublicKey,
                 };
             }
             targetRevision = _trustPersister.MarkDirty();
@@ -191,7 +221,7 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
         long targetRevision;
         lock (_gate)
         {
-            var (name, endpoint) = ResolveCardIdentityLocked(cardId);
+            var (name, endpoint, publicKey) = ResolveCardIdentityLocked(cardId);
             updated = new AgentTrustRecord(
                 cardId,
                 name,
@@ -200,7 +230,8 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
                 permissions,
                 actorPrincipalId,
                 now,
-                note);
+                note,
+                publicKey);
             _trustRecords[cardId] = updated;
             targetRevision = _trustPersister.MarkDirty();
         }
@@ -218,7 +249,7 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
         long targetRevision;
         lock (_gate)
         {
-            var (name, endpoint) = ResolveCardIdentityLocked(cardId);
+            var (name, endpoint, publicKey) = ResolveCardIdentityLocked(cardId);
             revoked = new AgentTrustRecord(
                 cardId,
                 name,
@@ -227,7 +258,8 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
                 NoPermissions,
                 actorPrincipalId,
                 now,
-                reason ?? "Trust revoked");
+                reason ?? "Trust revoked",
+                publicKey);
             _trustRecords[cardId] = revoked;
             targetRevision = _trustPersister.MarkDirty();
         }
@@ -245,6 +277,70 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
             return _trustRecords.TryGetValue(cardId, out var record)
                 && record.Status == AgentTrustStatus.Trusted
                 && check(record.Permissions);
+        }
+    }
+
+    public AgentTrustRecord? FindTrustForTarget(AgentId? agentId = null, string? endpoint = null, string? targetId = null)
+    {
+        lock (_gate)
+        {
+            var candidates = new string?[]
+            {
+                targetId,
+                agentId is { } id ? $"local:{id.Value}" : null,
+                agentId?.Value,
+                !string.IsNullOrWhiteSpace(targetId) ? $"target:{targetId}" : null,
+            };
+            foreach (var candidate in candidates)
+            {
+                if (!string.IsNullOrWhiteSpace(candidate) && _trustRecords.TryGetValue(candidate, out var direct))
+                    return direct;
+            }
+
+            foreach (var card in _knownCards.Values.Concat(_importedCards.Values))
+            {
+                var matches = (agentId is { } targetAgent && card.AgentId == targetAgent)
+                    || (!string.IsNullOrWhiteSpace(endpoint) && string.Equals(card.Endpoint, endpoint, StringComparison.OrdinalIgnoreCase))
+                    || (!string.IsNullOrWhiteSpace(targetId)
+                        && (string.Equals(card.CardId, targetId, StringComparison.Ordinal)
+                            || string.Equals(card.Endpoint, targetId, StringComparison.OrdinalIgnoreCase)));
+                if (matches && _trustRecords.TryGetValue(card.CardId, out var matched))
+                    return matched;
+            }
+
+            if (!string.IsNullOrWhiteSpace(endpoint))
+            {
+                foreach (var record in _trustRecords.Values)
+                {
+                    if (string.Equals(record.Endpoint, endpoint, StringComparison.OrdinalIgnoreCase))
+                        return record;
+                }
+            }
+
+            return null;
+        }
+    }
+
+    public bool RequiresExplicitTrust(string cardId)
+    {
+        if (string.IsNullOrWhiteSpace(cardId))
+            return true;
+        lock (_gate)
+        {
+            if (_importedCards.ContainsKey(cardId))
+                return true;
+            if (_trustRecords.TryGetValue(cardId, out var record)
+                && record.Status is AgentTrustStatus.PendingApproval or AgentTrustStatus.Revoked or AgentTrustStatus.Trusted)
+            {
+                return true;
+            }
+            if (_knownCards.TryGetValue(cardId, out var card)
+                && card.CardId.StartsWith("local:", StringComparison.Ordinal)
+                && card.BackendKind == AgentBackendKind.Local)
+            {
+                return false;
+            }
+            return true;
         }
     }
 
@@ -339,15 +435,26 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
             DiscoveredAt: now,
             Metadata: profile.Metadata);
 
-    private (string Name, string Endpoint) ResolveCardIdentityLocked(string cardId)
+    private (string Name, string Endpoint, string? PublicKey) ResolveCardIdentityLocked(string cardId)
     {
         if (_knownCards.TryGetValue(cardId, out var card))
-            return (card.Name, card.Endpoint);
+            return (card.Name, card.Endpoint, card.PublicKey);
         if (_importedCards.TryGetValue(cardId, out var imported))
-            return (imported.Name, imported.Endpoint);
+            return (imported.Name, imported.Endpoint, imported.PublicKey);
         if (_trustRecords.TryGetValue(cardId, out var existing))
-            return (existing.Name, existing.Endpoint);
-        return (cardId, "unknown");
+            return (existing.Name, existing.Endpoint, existing.PublicKey);
+        return (cardId, "unknown", null);
+    }
+
+    private static bool HasIdentityChanged(AgentTrustRecord existing, DiscoveredAgentCard candidate)
+    {
+        if (!string.Equals(existing.Endpoint, candidate.Endpoint, StringComparison.Ordinal))
+            return true;
+        if (!string.IsNullOrEmpty(existing.PublicKey) && !string.Equals(existing.PublicKey, candidate.PublicKey, StringComparison.Ordinal))
+            return true;
+        if (string.IsNullOrEmpty(existing.PublicKey) && !string.IsNullOrEmpty(candidate.PublicKey))
+            return true;
+        return false;
     }
 
     private static bool MatchesQuery(DiscoveredAgentCard card, string? query)

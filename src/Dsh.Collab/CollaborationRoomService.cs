@@ -299,6 +299,17 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(actor.Id);
         ArgumentException.ThrowIfNullOrWhiteSpace(agentId.Value);
+        if (Ctx.Get<IAgentDiscoveryService>(IAgentDiscoveryService.ServiceName, false) is { } discovery)
+        {
+            var trust = discovery.FindTrustForTarget(agentId: agentId, targetId: agentId.Value);
+            if (trust is not null
+                && (trust.Status is AgentTrustStatus.Revoked or AgentTrustStatus.PendingApproval
+                    || (discovery.RequiresExplicitTrust(trust.CardId)
+                        && (trust.Status != AgentTrustStatus.Trusted || !trust.Permissions.AllowRoomParticipation))))
+            {
+                throw new UnauthorizedAccessException($"Agent '{agentId.Value}' is not trusted for room participation ({trust.Status}).");
+            }
+        }
         var now = NowMs();
 
         CollaborationRoom updatedRoom;

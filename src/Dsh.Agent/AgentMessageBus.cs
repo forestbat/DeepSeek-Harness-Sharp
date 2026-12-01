@@ -54,6 +54,23 @@ public sealed class AgentMessageBus(Context ctx) : Service(ctx, IAgentMessageBus
                 "ExternalAgent principals are not permitted to send Control messages.");
         }
 
+        if (Ctx.Get<IAgentDiscoveryService>(IAgentDiscoveryService.ServiceName, false) is { } discovery)
+        {
+            var trust = discovery.FindTrustForTarget(agentId: envelope.TargetAgentId, targetId: envelope.TargetAgentId.Value);
+            if (trust is not null
+                && (trust.Status is AgentTrustStatus.Revoked or AgentTrustStatus.PendingApproval
+                    || (discovery.RequiresExplicitTrust(trust.CardId)
+                        && (trust.Status != AgentTrustStatus.Trusted || !trust.Permissions.AllowMessaging))))
+            {
+                return new AgentDeliveryResult(
+                    envelope.EnvelopeId,
+                    AgentDeliveryStatus.Rejected,
+                    envelope.TargetAgentId,
+                    envelope.TargetSessionId,
+                    $"Agent '{envelope.TargetAgentId.Value}' is not trusted for messaging ({trust.Status}).");
+            }
+        }
+
         if (envelope.TargetSessionId is { } explicitSessionId)
         {
             var agents = Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false);

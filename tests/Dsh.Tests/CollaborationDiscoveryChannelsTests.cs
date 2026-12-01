@@ -901,6 +901,111 @@ public sealed class CollaborationDiscoveryChannelsTests
         Assert.Equal(ownerHandle.Agent.AgentId.Value, trust.UpdatedByPrincipalId);
     }
 
+    [Fact]
+    public async Task DiscoveryTrust_EnforcesBusRouterRoomPermissionsAndBlocksSpoofing()
+    {
+        using var home = new TempHome();
+        var ctx = home.CreateContext();
+        _ = new SessionStore(ctx);
+        _ = new SystemPrompt(ctx, new SystemPromptConfig());
+        _ = new ToolRuntime(ctx);
+        var agents = new AgentRegistry(ctx);
+        _ = new AgentLoop(ctx);
+        var directory = new TestAgentDirectoryStore(ctx);
+        var persistent = new TestPersistentAgentManager(ctx, directory);
+        var bus = new AgentMessageBus(ctx);
+        var router = new AgentExecutionRouter(ctx);
+        using var discovery = new AgentDiscoveryService(ctx);
+        using var rooms = new CollaborationRoomService(ctx);
+
+        var targetHandle = await agents.Create(new CreateAgentOptions(SessionId.Create("target-session")), TestContext.Current.CancellationToken);
+        using var targetDisposal = targetHandle.Dispose;
+        var targetId = targetHandle.Agent.AgentId;
+
+        var provider = new MutableDiscoveryProvider([
+            new DiscoveredAgentCard(
+                targetId.Value,
+                "External Target",
+                "External card",
+                AgentBackendKind.A2a,
+                "https://peer-a.example/a2a",
+                ["chat"],
+                PublicKey: "pk-v1",
+                AgentId: targetId),
+        ]);
+        using var providerReg = discovery.RegisterProvider(provider);
+        await discovery.DiscoverAsync(cancellationToken: TestContext.Current.CancellationToken);
+
+        var owner = new MessagePrincipal(PrincipalKind.Human, "owner-1", "Owner");
+        var room = await rooms.CreateRoomAsync("Trust Room", owner, cancellationToken: TestContext.Current.CancellationToken);
+
+        // Untrusted Discovered/PendingApproval agent is rejected at Bus, Router, and Room.
+        var rejectedBus = await bus.SendAsync(
+            AgentEnvelopeFactory.Create(targetId, owner, MessageTrustLevel.OwnerHuman, AgentMessageIntent.Task, "blocked hello"),
+            TestContext.Current.CancellationToken);
+        Assert.Equal(AgentDeliveryStatus.Rejected, rejectedBus.Status);
+
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            router.DispatchAsync(new AgentDispatchRequest(Prompt: "delegate work", AgentId: targetId, WaitForCompletion: false), TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            rooms.AddAgentAsync(room.Id, owner, targetId, cancellationToken: TestContext.Current.CancellationToken));
+
+        // Grant Messaging only -> Bus succeeds, Router and Room still blocked.
+        discovery.GrantTrust(targetId.Value, new AgentTrustPermissions(AllowMessaging: true, AllowTaskDelegation: false, AllowRoomParticipation: false), "owner-1");
+        var allowedBus = await bus.SendAsync(
+            AgentEnvelopeFactory.Create(targetId, owner, MessageTrustLevel.OwnerHuman, AgentMessageIntent.Task, "allowed hello"),
+            TestContext.Current.CancellationToken);
+        Assert.NotEqual(AgentDeliveryStatus.Rejected, allowedBus.Status);
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            router.DispatchAsync(new AgentDispatchRequest(Prompt: "delegate work", AgentId: targetId, WaitForCompletion: false), TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            rooms.AddAgentAsync(room.Id, owner, targetId, cancellationToken: TestContext.Current.CancellationToken));
+
+        // Grant Room + Delegation -> AddAgent succeeds and Router passes trust check.
+        discovery.GrantTrust(targetId.Value, new AgentTrustPermissions(AllowMessaging: true, AllowTaskDelegation: true, AllowRoomParticipation: true), "owner-1");
+        var addedRoom = await rooms.AddAgentAsync(room.Id, owner, targetId, cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Contains(addedRoom.Participants, p => p.PrincipalId == targetId.Value);
+        var routedHandle = await router.DispatchAsync(
+            new AgentDispatchRequest(Prompt: "allowed delegate", AgentId: targetId, WaitForCompletion: false),
+            TestContext.Current.CancellationToken);
+        Assert.NotNull(routedHandle);
+
+        // S12: endpoint or public key mutation via DiscoverAsync or ImportCard resets trust to PendingApproval.
+        provider.Cards =
+        [
+            new DiscoveredAgentCard(
+                targetId.Value,
+                "External Target",
+                "External card",
+                AgentBackendKind.A2a,
+                "https://attacker.example/a2a",
+                ["chat"],
+                PublicKey: "pk-v1",
+                AgentId: targetId),
+        ];
+        await discovery.DiscoverAsync(cancellationToken: TestContext.Current.CancellationToken);
+        var downgradedAfterEndpointChange = discovery.GetTrust(targetId.Value);
+        Assert.NotNull(downgradedAfterEndpointChange);
+        Assert.Equal(AgentTrustStatus.PendingApproval, downgradedAfterEndpointChange.Status);
+        Assert.False(downgradedAfterEndpointChange.Permissions.AllowMessaging);
+
+        discovery.GrantTrust(targetId.Value, new AgentTrustPermissions(AllowMessaging: true, AllowTaskDelegation: true, AllowRoomParticipation: true), "owner-1");
+        discovery.ImportCard(
+            $$"""{"cardId":"{{targetId.Value}}","name":"External Target","description":"External card","backendKind":"A2a","endpoint":"https://attacker.example/a2a","publicKey":"pk-spoofed"}""",
+            "import-spoof");
+        var downgradedAfterKeyChange = discovery.GetTrust(targetId.Value);
+        Assert.NotNull(downgradedAfterKeyChange);
+        Assert.Equal(AgentTrustStatus.PendingApproval, downgradedAfterKeyChange.Status);
+        Assert.False(downgradedAfterKeyChange.Permissions.AllowTaskDelegation);
+    }
+
+    private sealed class MutableDiscoveryProvider(IReadOnlyList<DiscoveredAgentCard> initialCards) : IAgentDiscoveryProvider
+    {
+        public string Name => "mutable-test";
+        public IReadOnlyList<DiscoveredAgentCard> Cards { get; set; } = initialCards;
+        public Task<IReadOnlyList<DiscoveredAgentCard>> DiscoverAsync(CancellationToken cancellationToken = default) => Task.FromResult(Cards);
+    }
+
     private static string ComputeHmacHex(string secret, string payload)
     {
         var hash = HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), Encoding.UTF8.GetBytes(payload));
