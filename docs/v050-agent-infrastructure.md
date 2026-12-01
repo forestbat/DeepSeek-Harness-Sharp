@@ -219,6 +219,19 @@
 | 类别 | 覆盖范围 | 外部依赖形式 | CI 触发方式 |
 |---|---|---|---|
 | **核心契约与存储单元测试** | 身份、信箱、文件锁、权限矩阵、触发匹配、A2A/MA2A/Fleet/ACP 状态映射 | 全内存或本地临时目录，无真实外网请求 | 默认快速回归集必跑 |
-| **本地传输与端到端组件测试** | `IAgentMessageBus`、`PersistentAgentManager`、`CollaborationRoomService`、`AgentDiscoveryService`、`ChannelWebhookListener`、`MeshHost`、GUI 视图模型 | 真实本地 Loopback HTTP / UDS / 文件系统 / `MockDeepSeekServer`（本地 Kestrel 脚本化 SSE 响应，非真模型） | 默认快速回归集必跑 |
+| **本地传输与端到端组件测试** | `IAgentMessageBus`、`PersistentAgentManager`、`CollaborationRoomService`、`AgentDiscoveryService`、`ChannelWebhookListener`、`MeshHost`、GUI 视图模型 | 真实本地 Loopback HTTP / UDS / 文件系统 / `V050MockDeepSeekServer`（本地 Kestrel 脚本化 SSE 响应，非真模型） | 默认快速回归集必跑 |
 | **AOT 与程序集边界检查** | `PluginReferenceRulesTests` 与 PublishAot/trim 兼容性验证 | 静态程序集引用图与 MSBuild 裁剪发布 | PR CI 必跑 |
 | **真实 LLM 冒烟测试** | 端到端提示词与真实 DeepSeek API 回路 | 标注 `[Trait("Category", "LlmSmoke")]`，需要真实 API 凭据 | 快速测试按 `-trait-` 过滤，需显式开启或发版验证 |
+
+v0.5.0 新增与重组测试文件按外部依赖边界划分如下：
+
+| 测试文件 | 验证模式 | 是否调用真实 LLM / 外部平台 |
+|---|---|---|
+| `PluginReferenceRulesTests.cs` | 静态程序集引用图检查 | 否（全静态分析） |
+| `AgentExecutionOrchestrationTests.cs` | 内存 Router/Backend 替身与协调工具状态流 | 否（内存替身） |
+| `ScheduleServiceTests.cs` | 临时目录 + `FakeTimeProvider` 调度与重试回归 | 否（脚本化 `WakeSession`） |
+| `MeshAndGuiRegressionTests.cs` | Avalonia 无头 UI 调度 + 内存 `IWorkspaceClient`/`IWorkspaceMesh` 替身 | 否（无头 UI + 内存替身） |
+| `AgentIdentityMessagingTests.cs`、`AgentLifecycleAndBusRegressionTests.cs` | 本地真实 JSONL/SQLite/文件锁持久化 + `V050MockDeepSeekServer`（本地 Kestrel HTTP/SSE） | 否（真实 HTTP/存储，响应脚本化） |
+| `CollaborationDiscoveryChannelsTests.cs`、`HostCollabChannelsRegressionTests.cs` | 真实 Loopback Webhook HTTP/HMAC/UDS JSON-RPC + 内存/stub 适配器 | 否（本地环回传输，无外网平台调用） |
+| `A2aTests.cs`、`ExecutionBackendsRegressionTests.cs`、`MeshHostAndGuiTests.cs`、`PluginGuiExtensibilityTests.cs`、`V050EndToEndScenarioTests.cs` | 真实 A2A/JSON-RPC/MeshHost/Avalonia 无头宿主 + 脚本化 LLM 适配器或 `MockDeepSeekServer` | 否（真实协议栈，脚本化模型响应） |
+| 标注 `[Trait("Category", "LlmSmoke")]` 的端到端用例 | 真实远端模型推理与流式响应回归 | 是（需配置真实凭据；`-trait- "Category=LlmSmoke"` 时跳过） |
