@@ -617,11 +617,15 @@ public sealed class CollaborationDiscoveryChannelsTests
 
         // 1. GitHub: unsigned request rejected with 401.
         var ghBody = """{"action":"completed","repository":{"full_name":"org/repo"},"sender":{"login":"octocat"},"workflow_run":{"name":"CI","conclusion":"failure"}}""";
-        var unsignedResp = await http.PostAsync(
-            $"{baseUrl}/webhooks/github",
-            new StringContent(ghBody, Encoding.UTF8, "application/json"),
-            TestContext.Current.CancellationToken);
-        Assert.Equal(HttpStatusCode.Unauthorized, unsignedResp.StatusCode);
+        using (var unsignedReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/webhooks/github")
+        {
+            Content = new StringContent(ghBody, Encoding.UTF8, "application/json"),
+        })
+        {
+            unsignedReq.Headers.Add("X-GitHub-Event", "workflow_run");
+            var unsignedResp = await http.SendAsync(unsignedReq, TestContext.Current.CancellationToken);
+            Assert.Equal(HttpStatusCode.Unauthorized, unsignedResp.StatusCode);
+        }
 
         // 2. GitHub: signed request wakes ciAgent + triggers watchdogAgent.
         var ghSig = "sha256=" + ComputeHmacHex("super-github-secret", ghBody);
@@ -1055,6 +1059,83 @@ public sealed class CollaborationDiscoveryChannelsTests
 
         await listener.StopAsync();
         Assert.False(listener.IsListening);
+    }
+
+    [Fact]
+    public async Task GitHubAndDiscordAdapters_ValidateHeadersSchemaTimestampAndDeterministicDedup()
+    {
+        using var home = new TempHome();
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var ctx = home.CreateContext();
+        var directory = new TestAgentDirectoryStore(ctx);
+        var persistent = new TestPersistentAgentManager(ctx, directory);
+        _ = new TestAgentMessageBus(ctx, persistent);
+        using var router = new ExternalChannelRouter(ctx, clock);
+        await using var outboundSink = new LoopbackWebhookCapture();
+
+        var agentId = AgentId.Create("agent-adapters");
+        await persistent.CreateAsync(new AgentProfileRegistration(agentId.Value, AgentId: agentId), TestContext.Current.CancellationToken);
+
+        var github = new WebhookChannelAdapter(router, () => new HttpClient());
+        var discord = new DiscordChannelAdapter(router, () => new HttpClient());
+
+        router.Bind(new ChannelBinding(
+            "gh-bind",
+            WebhookChannelAdapter.Kind,
+            "org/repo",
+            agentId,
+            OutboundUrl: outboundSink.UrlFor("/gh-outbound"),
+            SecretRef: "gh-secret"));
+        router.SetSecret("gh-secret", "gh-secret-val");
+
+        router.Bind(new ChannelBinding(
+            "dc-bind",
+            DiscordChannelAdapter.Kind,
+            "chan-1",
+            agentId,
+            SecretRef: "dc-secret"));
+        router.SetSecret("dc-secret", "dc-secret-val");
+
+        // GitHub outbound uses { "body": ... }.
+        var ghBinding = Assert.Single(router.FindBindings(WebhookChannelAdapter.Kind, "org/repo", "gh-bind"));
+        await github.SendAsync(ghBinding, new ChannelOutboundMessage("gh-bind", WebhookChannelAdapter.Kind, "org/repo", "Issue comment body"), TestContext.Current.CancellationToken);
+        Assert.True(outboundSink.Received.TryDequeue(out var ghOutbound));
+        Assert.Equal("/gh-outbound", ghOutbound.Path);
+        Assert.Contains("\"body\"", ghOutbound.Body);
+        Assert.DoesNotContain("\"content\"", ghOutbound.Body);
+
+        // Missing x-github-event returns 400.
+        var missingEventResult = await github.HandleInboundAsync(
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+            Encoding.UTF8.GetBytes("""{"repository":{"full_name":"org/repo"}}"""),
+            TestContext.Current.CancellationToken);
+        Assert.Equal(400, missingEventResult.StatusCode);
+
+        // Stale x-signature-timestamp on Discord returns 401.
+        var dcPayload = Encoding.UTF8.GetBytes("""{"channel_id":"chan-1","content":"hello without id"}""");
+        var dcSig = "sha256=" + ComputeHmacHex("dc-secret-val", Encoding.UTF8.GetString(dcPayload));
+        var staleTimestamp = (clock.GetUtcNow().ToUnixTimeSeconds() - 600).ToString();
+        var staleDiscordResult = await discord.HandleInboundAsync(
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["x-hub-signature-256"] = dcSig,
+                ["x-signature-timestamp"] = staleTimestamp,
+            },
+            dcPayload,
+            TestContext.Current.CancellationToken);
+        Assert.Equal(401, staleDiscordResult.StatusCode);
+
+        // Fresh Discord payload without "id" deduplicates on identical replay.
+        var freshHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["x-hub-signature-256"] = dcSig,
+            ["x-signature-timestamp"] = clock.GetUtcNow().ToUnixTimeSeconds().ToString(),
+        };
+        var firstDiscord = await discord.HandleInboundAsync(freshHeaders, dcPayload, TestContext.Current.CancellationToken);
+        Assert.Equal(200, firstDiscord.StatusCode);
+        var replayDiscord = await discord.HandleInboundAsync(freshHeaders, dcPayload, TestContext.Current.CancellationToken);
+        Assert.Equal(200, replayDiscord.StatusCode);
+        Assert.Contains(nameof(AgentDeliveryStatus.Deduplicated), replayDiscord.JsonBody);
     }
 
     private sealed class MutableDiscoveryProvider(IReadOnlyList<DiscoveredAgentCard> initialCards) : IAgentDiscoveryProvider

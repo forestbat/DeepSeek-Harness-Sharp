@@ -19,6 +19,8 @@ internal sealed record SlackUrlVerificationResponse(string Challenge);
 
 internal sealed record DiscordOutboundPayload(string Content);
 
+internal sealed record GitHubOutboundPayload(string Body);
+
 internal sealed record DiscordPongResponse(int Type);
 
 internal sealed record WebhookAckResponse(
@@ -38,6 +40,7 @@ internal sealed record WebhookAckResponse(
 [JsonSerializable(typeof(SlackOutboundPayload))]
 [JsonSerializable(typeof(SlackUrlVerificationResponse))]
 [JsonSerializable(typeof(DiscordOutboundPayload))]
+[JsonSerializable(typeof(GitHubOutboundPayload))]
 [JsonSerializable(typeof(DiscordPongResponse))]
 [JsonSerializable(typeof(WebhookAckResponse))]
 [JsonSerializable(typeof(ChannelBinding))]

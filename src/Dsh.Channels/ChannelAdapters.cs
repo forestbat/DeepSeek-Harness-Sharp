@@ -22,8 +22,8 @@ public sealed class WebhookChannelAdapter(ExternalChannelRouter router, Func<Htt
 
         using var client = httpFactory();
         var payload = JsonSerializer.SerializeToUtf8Bytes(
-            new DiscordOutboundPayload(message.Body),
-            DshChannelsJsonContext.Default.DiscordOutboundPayload);
+            new GitHubOutboundPayload(message.Body),
+            DshChannelsJsonContext.Default.GitHubOutboundPayload);
         using var request = new HttpRequestMessage(HttpMethod.Post, binding.OutboundUrl)
         {
             Content = new ByteArrayContent(payload),
@@ -38,8 +38,9 @@ public sealed class WebhookChannelAdapter(ExternalChannelRouter router, Func<Htt
         byte[] rawBody,
         CancellationToken cancellationToken)
     {
-        headers.TryGetValue("x-github-event", out var ghEvent);
-        var eventName = string.IsNullOrWhiteSpace(ghEvent) ? "push" : ghEvent.Trim();
+        if (!headers.TryGetValue("x-github-event", out var ghEvent) || string.IsNullOrWhiteSpace(ghEvent))
+            return new WebhookHandleResult(400, JsonError("Missing x-github-event header."));
+        var eventName = ghEvent.Trim();
         headers.TryGetValue("x-github-delivery", out var deliveryId);
         headers.TryGetValue("x-hub-signature-256", out var signature);
         headers.TryGetValue("x-dsh-binding-id", out var explicitBindingId);
@@ -429,13 +430,24 @@ public sealed class DiscordChannelAdapter(ExternalChannelRouter router, Func<Htt
             }
 
             var channelId = GetString(root, "channel_id") ?? GetString(root, "channelId");
+            if (headers.TryGetValue("x-signature-timestamp", out var tsHeader))
+            {
+                if (!long.TryParse(tsHeader, out var tsSeconds)
+                    || Math.Abs(router.Clock.GetUtcNow().ToUnixTimeSeconds() - tsSeconds) > 300)
+                {
+                    return new WebhookHandleResult(401, JsonError("Stale or invalid Discord request timestamp."));
+                }
+            }
             var candidates = router.FindBindings(Kind, channelId, explicitBindingId);
             var binding = MatchAuthorizedBinding(candidates, headers, rawBody);
             if (binding is null)
                 return new WebhookHandleResult(401, JsonError("No matching Discord binding or invalid webhook token."));
 
             var (body, eventType) = ExtractDiscordBody(root);
-            var messageId = GetString(root, "id") ?? $"discord-{Guid.NewGuid():N}";
+            var rawId = GetString(root, "id");
+            var messageId = string.IsNullOrWhiteSpace(rawId)
+                ? $"discord-sha256:{Convert.ToHexStringLower(SHA256.HashData(rawBody))}"
+                : rawId;
             var threadId = GetString(root, "thread_id")
                 ?? TryNestedString(root, "message_reference", "message_id")
                 ?? channelId
