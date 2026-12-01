@@ -13,11 +13,28 @@ namespace Dsh.Lsp.Tools;
  *
  * 十一个工具都按 (root, provider 版本) 复用同一个 LspWorkspace; provider 变化时整体重建,
  * 因为已建立的会话带着旧的 provider, 继续用会读到上一套 adapter 的结果。
+ *
+ * 每个工作区背后是真实的语言服务器进程, 因此缓存有上限: 挨个工程问遍二十门语言时,
+ * JVM 系服务器各占数百 MB, 不淘汰就会把机器内存吃光 (实测 15 GB 机器上 JVM 直接 OOM 退出)。
  */
 internal sealed class LspToolSession : IDisposable
 {
-    private readonly ConcurrentDictionary<string, LspWorkspace> _workspaces = new(StringComparer.OrdinalIgnoreCase);
+    private const int MaxIdleWorkspaces = 4;
+    private static readonly TimeSpan IdleBeforeEviction = TimeSpan.FromMinutes(2);
+
+    private readonly ConcurrentDictionary<string, Entry> _workspaces = new(StringComparer.OrdinalIgnoreCase);
     private readonly LspProviderRegistry? _providers;
+
+    private sealed class Entry(LspWorkspace workspace)
+    {
+        private long _lastUsed = Environment.TickCount64;
+
+        public LspWorkspace Workspace { get; } = workspace;
+
+        public void Touch() => Interlocked.Exchange(ref _lastUsed, Environment.TickCount64);
+
+        public bool IdleFor(TimeSpan span) => Environment.TickCount64 - Interlocked.Read(ref _lastUsed) > span.TotalMilliseconds;
+    }
 
     public LspToolSession(LspProviderRegistry? providers)
     {
@@ -41,21 +58,59 @@ internal sealed class LspToolSession : IDisposable
     {
         var root = RootFor(args, exec);
         // 缓存键带 provider 版本, 但工作区根必须是纯目录: 把键当根会让服务器的工作目录带 "|0" 后缀。
-        var workspace = _workspaces.GetOrAdd(
-            $"{root}|{_providers?.Version ?? 0}",
-            _ =>
+        var key = $"{root}|{_providers?.Version ?? 0}";
+        var entry = _workspaces.GetOrAdd(key, static (_, state) => new Entry(Create(state.Root, state.Providers)), (Root: root, Providers: _providers));
+        entry.Touch();
+        EvictIdle(key);
+        return (entry.Workspace, root);
+    }
+
+    private static LspWorkspace Create(string root, LspProviderRegistry? providers)
+    {
+        var snapshot = providers?.Snapshot();
+        return new LspWorkspace(
+            root,
+            syntaxTreeProvider: snapshot?.SyntaxTree,
+            structuredTypeProvider: snapshot?.StructuredType,
+            flowProvider: snapshot?.Flow,
+            declarationProvider: snapshot?.Declarations,
+            referenceProvider: snapshot?.References,
+            zoneProvider: snapshot?.Zone);
+    }
+
+    /**
+     * 只淘汰「够久没用过」的工作区, 且要留出余量: 淘汰一个正在被并发调用使用的工作区会让
+     * 那次调用失败, 所以宁可多留几个也不动刚用过的那些。
+     */
+    private void EvictIdle(string currentKey)
+    {
+        if (_workspaces.Count <= MaxIdleWorkspaces + 1)
+            return;
+        foreach (var (key, entry) in _workspaces)
+        {
+            if (_workspaces.Count <= MaxIdleWorkspaces)
+                break;
+            if (string.Equals(key, currentKey, StringComparison.OrdinalIgnoreCase) || !entry.IdleFor(IdleBeforeEviction))
+                continue;
+            if (_workspaces.TryRemove(key, out var removed))
+                Dispose(removed.Workspace);
+        }
+    }
+
+    private static void Dispose(LspWorkspace workspace)
+    {
+        // 淘汰发生在工具调用路径上, 不能同步等关闭握手: 关掉会话本身即可, 进程随会话退出。
+        _ = Task.Run(async () =>
+        {
+            try
             {
-                var snapshot = _providers?.Snapshot();
-                return new LspWorkspace(
-                    root,
-                    syntaxTreeProvider: snapshot?.SyntaxTree,
-                    structuredTypeProvider: snapshot?.StructuredType,
-                    flowProvider: snapshot?.Flow,
-                    declarationProvider: snapshot?.Declarations,
-                    referenceProvider: snapshot?.References,
-                    zoneProvider: snapshot?.Zone);
-            });
-        return (workspace, root);
+                await workspace.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // 淘汰失败不影响正在返回的结果, 进程退出时会一并回收。
+            }
+        });
     }
 
     public bool HasAdapter(string language)
@@ -82,8 +137,8 @@ internal sealed class LspToolSession : IDisposable
 
     private void Reset()
     {
-        foreach (var workspace in _workspaces.Values)
-            workspace.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        foreach (var entry in _workspaces.Values)
+            entry.Workspace.DisposeAsync().AsTask().GetAwaiter().GetResult();
         _workspaces.Clear();
     }
 }
