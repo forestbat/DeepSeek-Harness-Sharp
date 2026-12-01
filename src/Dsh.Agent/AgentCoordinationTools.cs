@@ -1,8 +1,8 @@
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Runtime;
+using static Dsh.Agent.ToolArgHelper;
 
 namespace Dsh.Agent;
 
@@ -45,7 +45,7 @@ public static class AgentCoordinationTools
         Name = "agent_targets",
         Description = "List available local and remote agent execution targets and known persistent agent profiles.",
         Parameters = EmptyObjectSchema(),
-        Output = Output(Schema("""
+        Output = JsonOutput(ParseSchema("""
             {
               "type": "object",
               "required": ["targets", "agents"],
@@ -72,7 +72,7 @@ public static class AgentCoordinationTools
     {
         Name = "agent_spawn",
         Description = "Spawn or dispatch a persistent agent on a local or remote execution target.",
-        Parameters = Schema("""
+        Parameters = ParseSchema("""
             {
               "type": "object",
               "additionalProperties": false,
@@ -88,7 +88,7 @@ public static class AgentCoordinationTools
               }
             }
             """),
-        Output = Output(Schema("""
+        Output = JsonOutput(ParseSchema("""
             {
               "type": "object",
               "required": ["agentId", "backendKind", "targetId", "state", "completed"],
@@ -111,21 +111,21 @@ public static class AgentCoordinationTools
         {
             var router = ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName)
                 ?? throw new InvalidOperationException("agent_spawn requires the agentExecutionRouter service");
-            var backendText = StringArg(args, "backend");
+            var backendText = OptionalString(args, "backend");
             AgentBackendKind? preferredBackend = backendText is not null && Enum.TryParse<AgentBackendKind>(backendText, ignoreCase: true, out var parsedBackend)
                 ? parsedBackend
                 : null;
-            var rawAgentId = StringArg(args, "agent_id");
+            var rawAgentId = OptionalString(args, "agent_id");
             var request = new AgentDispatchRequest(
-                TargetId: StringArg(args, "target_id"),
+                TargetId: OptionalString(args, "target_id"),
                 PreferredBackend: preferredBackend,
-                Prompt: StringArg(args, "prompt"),
-                Cwd: StringArg(args, "cwd"),
-                Name: StringArg(args, "name"),
+                Prompt: OptionalString(args, "prompt"),
+                Cwd: OptionalString(args, "cwd"),
+                Name: OptionalString(args, "name"),
                 AgentId: rawAgentId is { Length: > 0 } ? AgentId.Create(rawAgentId) : null,
                 WaitForCompletion: BoolArg(args, "wait_for_completion") ?? false,
                 Sender: SenderFrom(exec.Agent),
-                AgentPreset: StringArg(args, "agent_preset"));
+                AgentPreset: OptionalString(args, "agent_preset"));
             var handle = await router.DispatchAsync(request, exec.Signal).ConfigureAwait(false);
             var snapshot = await handle.GetStatusAsync(exec.Signal).ConfigureAwait(false);
             return JsonSerializer.SerializeToElement(snapshot, DshAgentJsonContext.Default.AgentExecutionSnapshot);
@@ -136,7 +136,7 @@ public static class AgentCoordinationTools
     {
         Name = "agent_wake",
         Description = "Wake a suspended or offline persistent agent and flush its offline mailbox.",
-        Parameters = Schema("""
+        Parameters = ParseSchema("""
             {
               "type": "object",
               "additionalProperties": false,
@@ -146,7 +146,7 @@ public static class AgentCoordinationTools
               }
             }
             """),
-        Output = Output(Schema("""
+        Output = JsonOutput(ParseSchema("""
             {
               "type": "object",
               "required": ["agentId", "sessionId", "status"],
@@ -161,7 +161,7 @@ public static class AgentCoordinationTools
         {
             var manager = ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName)
                 ?? throw new InvalidOperationException("agent_wake requires the persistentAgents service");
-            var agentId = RequireStringArg(args, "agent_id");
+            var agentId = RequireString(args, "agent_id");
             var agent = await manager.WakeAsync(AgentId.Create(agentId), exec.Signal).ConfigureAwait(false);
             return JsonSerializer.SerializeToElement(
                 new AgentWakeToolResult(agent.AgentId, agent.Id, agent.Status.ToString()),
@@ -173,7 +173,7 @@ public static class AgentCoordinationTools
     {
         Name = "agent_suspend",
         Description = "Suspend a live persistent agent, releasing its runtime handle while keeping its profile and session on disk.",
-        Parameters = Schema("""
+        Parameters = ParseSchema("""
             {
               "type": "object",
               "additionalProperties": false,
@@ -183,7 +183,7 @@ public static class AgentCoordinationTools
               }
             }
             """),
-        Output = Output(Schema("""
+        Output = JsonOutput(ParseSchema("""
             {
               "type": "object",
               "required": ["agentId", "suspended"],
@@ -197,7 +197,7 @@ public static class AgentCoordinationTools
         {
             var manager = ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName)
                 ?? throw new InvalidOperationException("agent_suspend requires the persistentAgents service");
-            var targetId = AgentId.Create(RequireStringArg(args, "agent_id"));
+            var targetId = AgentId.Create(RequireString(args, "agent_id"));
             if (exec.Agent?.AgentId == targetId)
                 throw new InvalidOperationException($"agent \"{targetId}\" cannot suspend itself from within its own running turn");
             await manager.SuspendAsync(targetId, exec.Signal).ConfigureAwait(false);
@@ -211,7 +211,7 @@ public static class AgentCoordinationTools
     {
         Name = "agent_message",
         Description = "Send an envelope to a target agent (live steer/followup or wake/offline delivery).",
-        Parameters = Schema("""
+        Parameters = ParseSchema("""
             {
               "type": "object",
               "additionalProperties": false,
@@ -227,7 +227,7 @@ public static class AgentCoordinationTools
               }
             }
             """),
-        Output = Output(Schema("""
+        Output = JsonOutput(ParseSchema("""
             {
               "type": "object",
               "required": ["envelopeId", "status", "targetAgentId"],
@@ -245,13 +245,13 @@ public static class AgentCoordinationTools
         {
             var bus = ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName)
                 ?? throw new InvalidOperationException("agent_message requires the agentBus service");
-            var targetId = AgentId.Create(RequireStringArg(args, "target_agent_id"));
-            var body = RequireStringArg(args, "body");
-            var intentText = StringArg(args, "intent");
+            var targetId = AgentId.Create(RequireString(args, "target_agent_id"));
+            var body = RequireString(args, "body");
+            var intentText = OptionalString(args, "intent");
             var intent = intentText is not null && Enum.TryParse<AgentMessageIntent>(intentText, ignoreCase: true, out var parsedIntent)
                 ? parsedIntent
                 : AgentMessageIntent.Task;
-            var targetSessionText = StringArg(args, "target_session_id");
+            var targetSessionText = OptionalString(args, "target_session_id");
             var trust = AgentTurnAttribution.Current?.TrustLevel == MessageTrustLevel.ExternalAgent
                 ? MessageTrustLevel.ExternalAgent
                 : MessageTrustLevel.TrustedPeerAgent;
@@ -263,8 +263,8 @@ public static class AgentCoordinationTools
                 trust,
                 intent,
                 body,
-                StringArg(args, "correlation_id"),
-                StringArg(args, "idempotency_key"),
+                OptionalString(args, "correlation_id"),
+                OptionalString(args, "idempotency_key"),
                 DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                 BoolArg(args, "wake_if_suspended") ?? true);
             var delivery = await bus.SendAsync(envelope, exec.Signal).ConfigureAwait(false);
@@ -283,7 +283,7 @@ public static class AgentCoordinationTools
     {
         Name = "agent_subscribe",
         Description = "Subscribe an agent to runtime lifecycle events emitted by another agent.",
-        Parameters = Schema("""
+        Parameters = ParseSchema("""
             {
               "type": "object",
               "additionalProperties": false,
@@ -300,7 +300,7 @@ public static class AgentCoordinationTools
               }
             }
             """),
-        Output = Output(Schema("""
+        Output = JsonOutput(ParseSchema("""
             {
               "type": "object",
               "required": ["subscriptionId", "publisherAgentId", "wakeSubscriber"],
@@ -317,8 +317,8 @@ public static class AgentCoordinationTools
         {
             var bus = ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName)
                 ?? throw new InvalidOperationException("agent_subscribe requires the agentBus service");
-            var publisherId = AgentId.Create(RequireStringArg(args, "publisher_agent_id"));
-            var subscriberText = StringArg(args, "subscriber_agent_id");
+            var publisherId = AgentId.Create(RequireString(args, "publisher_agent_id"));
+            var subscriberText = OptionalString(args, "subscriber_agent_id");
             AgentId? subscriberId = subscriberText is { Length: > 0 }
                 ? AgentId.Create(subscriberText)
                 : exec.Agent?.AgentId;
@@ -359,32 +359,5 @@ public static class AgentCoordinationTools
         => agent is null
             ? new MessagePrincipal(PrincipalKind.System, "coordination-tools", "AgentCoordinationTools")
             : new MessagePrincipal(PrincipalKind.Agent, agent.AgentId.Value);
-
-    private static string RequireStringArg(JsonElement args, string name)
-        => StringArg(args, name) is { Length: > 0 } value
-            ? value
-            : throw new ArgumentException($"\"{name}\" must be a non-empty string");
-
-    private static string? StringArg(JsonElement args, string name)
-        => args.ValueKind == JsonValueKind.Object
-            && args.TryGetProperty(name, out var element)
-            && element.ValueKind == JsonValueKind.String
-            ? element.GetString()
-            : null;
-
-    private static bool? BoolArg(JsonElement args, string name)
-        => args.ValueKind == JsonValueKind.Object
-            && args.TryGetProperty(name, out var element)
-            && element.ValueKind is JsonValueKind.True or JsonValueKind.False
-            ? element.GetBoolean()
-            : null;
-
-    private static ToolOutputDefinition Output(JsonObject schema)
-        => new(schema, (_, value) => [new TextBlock(value.GetRawText())]);
-
-    private static JsonObject EmptyObjectSchema()
-        => new() { ["type"] = "object", ["properties"] = new JsonObject(), ["additionalProperties"] = false };
-
-    private static JsonObject Schema(string json) => JsonNode.Parse(json)!.AsObject();
 
 }

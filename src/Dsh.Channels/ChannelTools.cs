@@ -4,6 +4,7 @@ using Dsh.Agent;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Runtime;
+using static Dsh.Agent.ToolArgHelper;
 
 namespace Dsh.Channels;
 
@@ -33,7 +34,7 @@ public static class ChannelTools
     {
         Name = ChannelBindTool,
         Description = "Bind, unbind, or list external channel bindings (github, slack, discord) routed to persistent agents.",
-        Parameters = Schema(
+        Parameters = ObjectSchema(
             ["action"],
             new JsonObject
             {
@@ -125,7 +126,7 @@ public static class ChannelTools
     {
         Name = ChannelSendTool,
         Description = "Send an outbound message through a bound external channel adapter.",
-        Parameters = Schema(
+        Parameters = ObjectSchema(
             ["binding_id", "body"],
             new JsonObject
             {
@@ -154,7 +155,7 @@ public static class ChannelTools
     {
         Name = TriggerAddTool,
         Description = "Register an automation trigger rule matching external or agent runtime events to wake or message a target agent.",
-        Parameters = Schema(
+        Parameters = ObjectSchema(
             ["name", "source_kind", "event_pattern", "target_agent_id", "prompt_template"],
             new JsonObject
             {
@@ -195,7 +196,7 @@ public static class ChannelTools
     {
         Name = TriggerListTool,
         Description = "List configured automation trigger rules, optionally filtered by source kind.",
-        Parameters = Schema(
+        Parameters = ObjectSchema(
             [],
             new JsonObject
             {
@@ -224,35 +225,5 @@ public static class ChannelTools
             return Task.FromResult<object?>(new JsonObject { ["triggers"] = rows });
         },
     };
-
-    private static JsonObject Schema(string[] required, JsonObject properties)
-    {
-        var requiredArray = new JsonArray();
-        foreach (var item in required)
-            requiredArray.Add(item);
-        return new JsonObject
-        {
-            ["type"] = "object",
-            ["additionalProperties"] = false,
-            ["required"] = requiredArray,
-            ["properties"] = properties,
-        };
-    }
-
-    private static ToolOutputDefinition ObjectOutput(Func<JsonElement, string> summarize)
-        => new(new JsonObject { ["type"] = "object" }, (_, value) => [new TextBlock(summarize(value))]);
-
-    private static string RequireString(JsonElement args, string name)
-        => OptionalString(args, name) ?? throw new ArgumentException($"Missing required string argument '{name}'.");
-
-    private static string? OptionalString(JsonElement args, string name)
-        => args.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.String
-            ? prop.GetString() is { Length: > 0 } value ? value : null
-            : null;
-
-    private static bool BoolOr(JsonElement args, string name, bool fallback)
-        => args.TryGetProperty(name, out var prop) && prop.ValueKind is JsonValueKind.True or JsonValueKind.False
-            ? prop.GetBoolean()
-            : fallback;
 
 }

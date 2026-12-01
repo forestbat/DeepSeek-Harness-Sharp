@@ -4,6 +4,7 @@ using Dsh.Agent;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Runtime;
+using static Dsh.Agent.ToolArgHelper;
 
 namespace Dsh.Collab;
 
@@ -39,7 +40,7 @@ public static class CollabTools
     {
         Name = RoomCreateTool,
         Description = "Create a multi-user collaboration room and add the caller as owner.",
-        Parameters = Schema(
+        Parameters = ObjectSchema(
             ["name"],
             new JsonObject
             {
@@ -72,7 +73,7 @@ public static class CollabTools
     {
         Name = RoomInviteTool,
         Description = "Create a cryptographically random invite token for a collaboration room.",
-        Parameters = Schema(
+        Parameters = ObjectSchema(
             ["room_id", "role"],
             new JsonObject
             {
@@ -110,7 +111,7 @@ public static class CollabTools
     {
         Name = RoomJoinTool,
         Description = "Redeem an invite token to join a collaboration room.",
-        Parameters = Schema(
+        Parameters = ObjectSchema(
             ["token"],
             new JsonObject
             {
@@ -136,7 +137,7 @@ public static class CollabTools
     {
         Name = RoomPostTool,
         Description = "Post a message to a collaboration room, optionally targeting an @agent participant.",
-        Parameters = Schema(
+        Parameters = ObjectSchema(
             ["room_id", "body"],
             new JsonObject
             {
@@ -167,7 +168,7 @@ public static class CollabTools
     {
         Name = RoomReadTool,
         Description = "Read messages from a collaboration room after a sequence cursor.",
-        Parameters = Schema(
+        Parameters = ObjectSchema(
             ["room_id"],
             new JsonObject
             {
@@ -212,7 +213,7 @@ public static class CollabTools
     {
         Name = AgentDiscoverTool,
         Description = "Discover local or remote agents, import a shared agent card, or export a local agent card. Discovery never grants trust permissions.",
-        Parameters = Schema(
+        Parameters = ObjectSchema(
             [],
             new JsonObject
             {
@@ -268,7 +269,7 @@ public static class CollabTools
     {
         Name = AgentTrustTool,
         Description = "List, inspect, grant, or revoke explicit trust permissions for discovered agents.",
-        Parameters = Schema(
+        Parameters = ObjectSchema(
             ["action"],
             new JsonObject
             {
@@ -350,45 +351,5 @@ public static class CollabTools
             return new MessagePrincipal(PrincipalKind.Human, agent.AgentId.Value, agent.AgentId.Value);
         return new MessagePrincipal(PrincipalKind.Human, "owner", "owner");
     }
-
-    private static JsonObject Schema(string[] required, JsonObject properties)
-    {
-        var requiredArray = new JsonArray();
-        foreach (var item in required)
-            requiredArray.Add(item);
-        return new JsonObject
-        {
-            ["type"] = "object",
-            ["additionalProperties"] = false,
-            ["required"] = requiredArray,
-            ["properties"] = properties,
-        };
-    }
-
-    private static ToolOutputDefinition ObjectOutput(Func<JsonElement, string> summarize)
-        => new(new JsonObject { ["type"] = "object" }, (_, value) => [new TextBlock(summarize(value))]);
-
-    private static string RequireString(JsonElement args, string name)
-        => OptionalString(args, name) ?? throw new ArgumentException($"Missing required string argument '{name}'.");
-
-    private static string? OptionalString(JsonElement args, string name)
-        => args.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.String
-            ? prop.GetString() is { Length: > 0 } value ? value : null
-            : null;
-
-    private static bool BoolOr(JsonElement args, string name, bool fallback)
-        => args.TryGetProperty(name, out var prop) && prop.ValueKind is JsonValueKind.True or JsonValueKind.False
-            ? prop.GetBoolean()
-            : fallback;
-
-    private static int? IntOr(JsonElement args, string name)
-        => args.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.Number
-            ? prop.GetInt32()
-            : null;
-
-    private static long? LongOr(JsonElement args, string name)
-        => args.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.Number
-            ? prop.GetInt64()
-            : null;
 
 }
