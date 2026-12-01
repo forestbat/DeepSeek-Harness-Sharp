@@ -616,69 +616,12 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         var path = FindLog(id);
         if (path is null)
             return null;
-        var index = SessionLogIndex.TryLoad(path);
-        if (index is null)
+        if (SessionLogIndex.TryLoad(path) is null)
         {
             // 索引缺失/与文件不符: 全量解析一次把它重建出来(此后都走按帧切字节)。
             _ = ReadStoredLog(path, id);
-            index = SessionLogIndex.TryLoad(path);
         }
-        if (index is not { Frames.Count: > 1 })
-            return null;
-        var entries = index.Frames;
-        var headerFrame = ReadFrameBytes(path, entries[0]);
-        if (headerFrame is null)
-            return null;
-        var metadata = SessionLogHeader.ParseHeaderRecord(ZstdFrames.DecompressFrame(headerFrame, 0));
-        return new SessionLogFrames(metadata.Meta, metadata.InheritedEventCount, headerFrame, index.EventCount,
-            (fromEvent, maxEvents) => Covering(path, entries, fromEvent, maxEvents));
-    }
-
-    /**
-     * 按事件区间从文件读帧: 帧边界只落在行边界上, 所以交出的是"覆盖该区间的整帧"。
-     *
-     * **整段枚举共用一个句柄**: 现场那份 383MB 的会话是 104 万帧(一条事件一帧), 逐帧开关文件
-     * 就是上百万次 open —— `SessionLogWindowReader.ReadFramePlain` 那条注释记的正是这笔账
-     * (69,608 次打开 5.4 s vs 裸读全部字节 21 ms)。这里把句柄开在枚举外面, 每帧只 seek + read。
-     */
-    private static IEnumerable<SessionLogFrames.Frame> Covering(
-        string path, IReadOnlyList<FrameEntry> entries, long fromEvent, int maxEvents)
-    {
-        var total = entries[^1].FirstSeq + entries[^1].EventCount;
-        var start = Math.Clamp(fromEvent, 0, total);
-        var count = maxEvents > 0 ? Math.Min(maxEvents, total - start) : total - start;
-        if (count <= 0)
-            yield break;
-        var (from, to) = SessionLogIndex.Covering(entries, start, count);
-        if (from < 0)
-            yield break;
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, LiveLogReadShare);
-        var buffer = Array.Empty<byte>();
-        for (var slot = Math.Max(1, from); slot <= to; slot += 1)
-        {
-            var entry = entries[slot];
-            var length = (int)(entry.End - entry.Start);
-            if (buffer.Length < length)
-                buffer = new byte[length];
-            stream.Position = entry.Start;
-            stream.ReadExactly(buffer, 0, length);
-            yield return new SessionLogFrames.Frame(entry.FirstSeq, entry.EventCount, buffer[..length])
-            {
-                MinReplaceStart = entry.MinReplaceStart,
-            };
-        }
-    }
-
-    private static byte[]? ReadFrameBytes(string path, FrameEntry entry)
-    {
-        try
-        {
-            return ReadFrameRanges(path, [entry], new int[1], out _);
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-            return null;
-        }
+        return SessionLogFile.ReadFrames(path);
     }
 
     /**

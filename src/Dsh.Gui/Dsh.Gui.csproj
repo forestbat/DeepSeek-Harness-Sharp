@@ -20,7 +20,7 @@
     <ProjectReference Include="..\Dsh.Llm\Dsh.Llm.csproj" />
     <ProjectReference Include="..\Dsh.Notifications\Dsh.Notifications.csproj" />
     <ProjectReference Include="..\Dsh.Pty\Dsh.Pty.csproj" />
-    <ProjectReference Include="..\Dsh.Persistence\Dsh.Persistence.csproj" />
+    <ProjectReference Include="..\Dsh.Persistence.Core\Dsh.Persistence.Core.csproj" />
     <ProjectReference Include="..\Dsh.Runtime\Dsh.Runtime.csproj" />
   </ItemGroup>
 

@@ -19,7 +19,9 @@
   <ItemGroup>
 
     <InternalsVisibleTo Include="Dsh.Agent" />
-    <InternalsVisibleTo Include="Dsh.Persistence" />
+    <InternalsVisibleTo Include="Dsh.Persistence.Core" />
+    <InternalsVisibleTo Include="Dsh.Persistence.File" />
+    <InternalsVisibleTo Include="Dsh.Persistence.Database" />
     <InternalsVisibleTo Include="Dsh.Tests" />
 
   </ItemGroup>

@@ -629,6 +629,8 @@ plugins:
 #     落盘结果保留天数
 #     retain_days:
 #   会话后端: 缺省跟现状一样是 jsonl 目录; 选了 database 就用本地库(库不存在时自动从 jsonl 导入)
+#   两个后端各是一个插件包: @deepseek-ai/dsh-persistence(jsonl) 与 @deepseek-ai/dsh-persistence-database(本地库, 自带引擎)
+#   这里选谁, 就由谁提供会话库; 另一个即使启用也不注册
 #   session_store:
 #     `jsonl`(默认) 或 `database`
 #     backend:
