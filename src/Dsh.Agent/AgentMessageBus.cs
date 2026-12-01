@@ -427,15 +427,6 @@ public sealed class AgentMessageBus(Context ctx) : Service(ctx, IAgentMessageBus
                 && _seenIdempotencyKeys.Contains((envelope.TargetAgentId, key)))
                 return false;
 
-            foreach (var existing in PeekOffline(envelope.TargetAgentId))
-            {
-                if (string.Equals(existing.EnvelopeId, envelope.EnvelopeId, StringComparison.Ordinal))
-                    return false;
-                if (envelope.IdempotencyKey is { Length: > 0 } offlineKey
-                    && string.Equals(existing.IdempotencyKey, offlineKey, StringComparison.Ordinal))
-                    return false;
-            }
-
             _seenEnvelopeIds.Add((envelope.TargetAgentId, envelope.EnvelopeId));
             if (envelope.IdempotencyKey is { Length: > 0 } reservedKey)
                 _seenIdempotencyKeys.Add((envelope.TargetAgentId, reservedKey));

@@ -4,9 +4,24 @@ using System.Text.Json.Serialization.Metadata;
 
 namespace Dsh.Runtime;
 
+/** Captures file presence, write timestamp ticks, and byte length for cheap external-change detection. */
+public readonly record struct FileStatStamp(bool Exists, long LastWriteUtcTicks, long Length)
+{
+    public static readonly FileStatStamp Missing = new(false, 0, 0);
+}
+
 /** Provides owner-only cross-process file locking and crash-safe atomic JSON persistence. */
 public static class OwnerOnlyAtomicFile
 {
+    public static FileStatStamp ReadStatStamp(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return FileStatStamp.Missing;
+        var info = new FileInfo(path);
+        return info.Exists
+            ? new FileStatStamp(true, info.LastWriteTimeUtc.Ticks, info.Length)
+            : FileStatStamp.Missing;
+    }
     private const UnixFileMode OwnerDirectoryMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
     private const UnixFileMode OwnerFileMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
     private static readonly TimeSpan DefaultLockTimeout = TimeSpan.FromSeconds(5);
