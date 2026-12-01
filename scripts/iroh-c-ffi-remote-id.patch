@@ -1,0 +1,28 @@
+diff --git a/src/endpoint.rs b/src/endpoint.rs
+index 8bd93a0f..6f6245ff 100644
+--- a/src/endpoint.rs
++++ b/src/endpoint.rs
+@@ -406,6 +406,23 @@ pub async fn connection_free(conn: repr_c::Box<Connection>) {
+     })
+ }
+ 
++/// Returns the authenticated remote endpoint public key for this connection.
++#[ffi_export(executor=tokio_executor)]
++pub async fn connection_remote_id(
++    conn: &repr_c::Box<Connection>,
++    out: &mut crate::key::PublicKey,
++) -> EndpointResult {
++    ffi_await!(async move {
++        match conn.connection.read().await.as_ref() {
++            Some(connection) => {
++                *out = connection.remote_id().into();
++                EndpointResult::Ok
++            }
++            None => EndpointResult::ConnectionTypeError,
++        }
++    })
++}
++
+ /// Estimated roundtrip time for the current connection's selected path in milli seconds.
+ /// Returns 0 if no path is selected.
+ #[ffi_export(executor=tokio_executor)]
