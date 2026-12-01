@@ -223,10 +223,12 @@ public sealed class V050EndToEndScenarioTests
 
             // Unsigned GitHub webhook must be rejected (401).
             var ghPayload = """{"action":"completed","conclusion":"success"}""";
-            var badResponse = await http.PostAsync(
-                $"http://127.0.0.1:{webhookPort}/webhooks/github",
-                new StringContent(ghPayload, Encoding.UTF8, "application/json"),
-                Ct);
+            using var badRequest = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{webhookPort}/webhooks/github")
+            {
+                Content = new StringContent(ghPayload, Encoding.UTF8, "application/json"),
+            };
+            badRequest.Headers.Add("X-GitHub-Event", "workflow_run");
+            var badResponse = await http.SendAsync(badRequest, Ct);
             Assert.Equal(HttpStatusCode.Unauthorized, badResponse.StatusCode);
 
             // Signed Slack webhook wakes the suspended Personal Assistant.
