@@ -157,10 +157,14 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
 
     public async Task<AgentDeliveryResult> SendToAgentAsync(RemoteMeshSendRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
     {
+        if (request.Intent == AgentMessageIntent.Control)
+        {
+            var controlDecision = MeshAuthorization.CanSendControlIntent(caller.Role, caller.IsInviteScoped);
+            if (!controlDecision.Allowed)
+                throw new LocalRpcException(controlDecision.Reason ?? "not authorized to send Control messages") { ErrorCode = RemoteHostServer.Unauthorized };
+        }
         if (caller.IsInviteScoped)
         {
-            if (request.Intent == AgentMessageIntent.Control)
-                throw new LocalRpcException("invite-scoped callers cannot send Control messages") { ErrorCode = RemoteHostServer.Unauthorized };
             var targetAgentId = AgentId.Create(request.AgentId);
             if (!CanAccessAgent(caller, targetAgentId, RoomActions.PromptAgent))
                 throw new LocalRpcException($"invite-scoped role {caller.Role} is not authorized to prompt agent '{request.AgentId}'") { ErrorCode = RemoteHostServer.Unauthorized };
@@ -170,10 +174,6 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
             {
                 throw new LocalRpcException($"invite-scoped role {caller.Role} is not authorized to prompt session '{request.TargetSessionId}'") { ErrorCode = RemoteHostServer.Unauthorized };
             }
-        }
-        else if (caller.Role != RoomRole.Owner && request.Intent == AgentMessageIntent.Control)
-        {
-            throw new LocalRpcException("only Owner principals can send Control messages") { ErrorCode = RemoteHostServer.Unauthorized };
         }
 
         var bus = RequireBus();
@@ -229,8 +229,9 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
     public Task<RoomMessage> PostRoomMessageAsync(RemoteRoomPostRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
     {
         var roomId = RoomId.Create(request.RoomId);
-        if (caller.IsInviteScoped && caller.ScopedRoomId != roomId)
-            throw new LocalRpcException($"invite-scoped caller is not authorized to post to room '{request.RoomId}'") { ErrorCode = RemoteHostServer.Unauthorized };
+        var scopeDecision = MeshAuthorization.CanAccessScopedRoom(caller.ScopedRoomId, roomId, caller.IsInviteScoped);
+        if (!scopeDecision.Allowed)
+            throw new LocalRpcException(scopeDecision.Reason ?? "unauthorized room access") { ErrorCode = RemoteHostServer.Unauthorized };
         AgentId? targetAgentId = string.IsNullOrWhiteSpace(request.TargetAgentId) ? null : AgentId.Create(request.TargetAgentId);
         return RequireRooms().PostMessageAsync(
             roomId,
@@ -245,8 +246,9 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
     {
         var rooms = RequireRooms();
         var roomId = RoomId.Create(request.RoomId);
-        if (caller.IsInviteScoped && caller.ScopedRoomId != roomId)
-            throw new LocalRpcException($"invite-scoped caller is not authorized to read room '{request.RoomId}'") { ErrorCode = RemoteHostServer.Unauthorized };
+        var scopeDecision = MeshAuthorization.CanAccessScopedRoom(caller.ScopedRoomId, roomId, caller.IsInviteScoped);
+        if (!scopeDecision.Allowed)
+            throw new LocalRpcException(scopeDecision.Reason ?? "unauthorized room access") { ErrorCode = RemoteHostServer.Unauthorized };
         if ((caller.IsInviteScoped || caller.Role != RoomRole.Owner) && !rooms.CanPerform(roomId, caller.PrincipalId, RoomActions.Read))
             throw new LocalRpcException($"role {caller.Role} is not authorized to read room '{request.RoomId}'") { ErrorCode = RemoteHostServer.Unauthorized };
         return Task.FromResult(rooms.ReadMessages(roomId, request.AfterSeq, request.Limit));
@@ -439,9 +441,7 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
     }
 
     private static bool IsActiveAgentParticipant(CollaborationRoom? room, AgentId agentId)
-        => room is not null && room.Participants.Any(p =>
-            (p.Role == RoomRole.AgentParticipant || p.AgentId is not null)
-            && (p.AgentId == agentId || string.Equals(p.PrincipalId, agentId.Value, StringComparison.Ordinal)));
+        => MeshAuthorization.IsAgentParticipant(room, agentId);
 
     private void Unsubscribe(MeshSubscriber subscriber)
     {

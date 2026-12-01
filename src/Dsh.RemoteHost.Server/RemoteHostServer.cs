@@ -154,17 +154,7 @@ public sealed class RemoteHostServer(
         RemoteHostEndpoint.DefaultRoot(),
         Capabilities);
 
-    private enum HostAction
-    {
-        Read,
-        HostRead,
-        SendMessage,
-        MutateSession,
-        Approve,
-        Admin,
-    }
-
-    private static readonly HashSet<string> InviteVisibleCapabilities = new(StringComparer.Ordinal)
+    private static readonly HashSet<string> InviteReadCapabilities = new(StringComparer.Ordinal)
     {
         HostProtocol.PendingBroadcastCapability,
         HostProtocol.SessionRegistryCapability,
@@ -310,28 +300,18 @@ public sealed class RemoteHostServer(
         private void Authorize(HostAction action)
         {
             EnsureAuthenticated();
-            if (_inviteAuthenticated && action is HostAction.Admin or HostAction.MutateSession or HostAction.HostRead)
-                throw new LocalRpcException($"invite-scoped role {_role} is not authorized to perform this operation") { ErrorCode = Unauthorized };
-            var allowed = _role switch
-            {
-                RoomRole.Owner => true,
-                RoomRole.Approver => action != HostAction.Admin,
-                RoomRole.Collaborator => action switch
-                {
-                    HostAction.Read or HostAction.HostRead or HostAction.SendMessage or HostAction.MutateSession => true,
-                    HostAction.Approve => _allowCollaboratorApprovals,
-                    _ => false,
-                },
-                _ => action is HostAction.Read or HostAction.HostRead,
-            };
-            if (!allowed)
-                throw new LocalRpcException($"role {_role} is not authorized to perform this operation") { ErrorCode = Unauthorized };
+            var decision = MeshAuthorization.AuthorizeHostAction(_role, action, _inviteAuthenticated, _allowCollaboratorApprovals);
+            if (!decision.Allowed)
+                throw new LocalRpcException(decision.Reason ?? $"role {_role} is not authorized to perform this operation") { ErrorCode = Unauthorized };
         }
 
         private IReadOnlyList<string> EffectiveCapabilities()
-            => _inviteAuthenticated
-                ? [.. server.Capabilities.Where(InviteVisibleCapabilities.Contains)]
-                : server.Capabilities;
+            => MeshAuthorization.FilterVisibleCapabilities(
+                server.Capabilities,
+                _role,
+                _inviteAuthenticated,
+                _allowCollaboratorApprovals,
+                InviteReadCapabilities);
 
         private async Task<IReadOnlyList<RemoteSessionSummary>> FilterAccessibleSessionsAsync(
             IReadOnlyList<RemoteSessionSummary> sessions,
