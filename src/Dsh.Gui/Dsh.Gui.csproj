@@ -6,7 +6,6 @@
     <ProjectReference Include="..\Dsh.Agent\Dsh.Agent.csproj" />
     <ProjectReference Include="..\Dsh.Ma2a\Dsh.Ma2a.csproj" />
     <ProjectReference Include="..\Dsh.Sdk\Dsh.Sdk.csproj" />
-    <ProjectReference Include="..\Dsh.Account\Dsh.Account.csproj" />
     <ProjectReference Include="..\Dsh.SessionQuery\Dsh.SessionQuery.csproj" />
     <ProjectReference Include="..\Dsh.RemoteHost.Contracts\Dsh.RemoteHost.Contracts.csproj" />
     <!-- 会话历史按 TotalEventCount 续页: 单页快照只覆盖一段, 分页重载在具体客户端上。 -->

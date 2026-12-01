@@ -1,8 +1,12 @@
-using Dsh.Core;
+namespace Dsh.Core;
 
-namespace Dsh.Account;
-
-/** 账号交互阶段: GUI 只读它决定展示哪一屏。 */
+/**
+ * DeepSeek 账号的契约: 前端(GUI/TUI/Android)只看到这份快照与接口, 实现由 `@deepseek-ai/dsh-account` 插件注册。
+ *
+ * 放在 Dsh.Core 而不是账号实现工程里, 是为了让前端**不引用**实现工程:
+ * 插件在, `ctx.Get<IAccountService>("account", false)` 就拿得到, 相关界面随之可用;
+ * 插件被禁用或没随包发布, 同一个查询返回 null, 前端据此隐藏/禁用登录入口, 而不是加载失败。
+ */
 public enum AccountPhase
 {
     SignedOut,
@@ -47,15 +51,22 @@ public sealed record AccountWallet(string Currency, string Balance);
 
 public sealed record AccountBalance(IReadOnlyList<AccountWallet> NormalWallets, IReadOnlyList<AccountWallet> BonusWallets);
 
-/** 账号状态快照: GUI 消费的唯一状态形态。 */
+/** 账号状态快照: 前端消费的唯一状态形态。 */
 public sealed record AccountSnapshot(
     AccountPhase Phase,
     AccountProfile? Profile,
     AccountBalance? Balance,
     string? AuthorizeUrl,
-    string? FailureCode);
+    string? FailureCode)
+{
+    /**
+     * 本次登录等待回调的本机地址(如 `http://127.0.0.1:51234/oauth/callback`), 未在等待时为 null。
+     * 服务器上的 TUI 用它在别处手动完成登录: 浏览器能打开的机器要能访问到这个地址。
+     */
+    public string? RedirectUri { get; init; }
+}
 
-/** 账号服务 seam: GUI 只依赖它, 便于 VM 层注入假实现; 实现由 account 插件注册。 */
+/** 账号服务 seam: 前端只依赖它, 便于 VM 层注入假实现; 实现由 account 插件注册。 */
 public interface IAccountService
 {
     public const string ServiceName = "account";

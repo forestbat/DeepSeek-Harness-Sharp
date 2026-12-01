@@ -56,6 +56,9 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     /** 每个日志一份帧视图(切帧只需要读一遍文件, 不解压), 活会话追加时只补扫新增段。 */
     private readonly Dictionary<string, SessionLogWindowReader> _windowReaders = new(StringComparer.Ordinal);
     private readonly object _windowGate = new();
+    /** 每个日志的负载回读来源(全量打开时事件按序号取回负载); 与帧视图同生共死。 */
+    private readonly Dictionary<string, (SessionLogWindowReader Reader, ISessionEventSource Source)> _payloadSources = new(StringComparer.Ordinal);
+    private readonly object _payloadSourceGate = new();
     private int _pendingCounter;
     private readonly Lazy<bool> _rootEncodingCheck;
     /** 读日志发现损伤时的告警出口: 由插件注入 logger, 让"这次打开是降级的"在日志里可见。 */
@@ -487,6 +490,7 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     {
         lock (_windowGate)
             _windowReaders.Remove(path);
+        DropPayloadSource(path);
     }
 
     /** 索引与日志不再相符(帧边界错位): 索引与帧视图一起丢掉, 下一次全量打开会按日志重建索引。 */
@@ -846,6 +850,137 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         => _compression == JsonlCompression.Zstd && SessionLogIndex.TryLoad(path) is null;
 
     /**
+     * 全量打开时的负载回读来源: 事件只留信封, 访问 `Data` 时才按序号去日志里取。
+     *
+     * 为什么不让事件直接持有记录切片: 一份 104 万事件的日志, 解压后的明文是 546MB(实测占常驻的 75%),
+     * 每条事件的切片都指向同一个大数组, 于是只要有一条事件活着, 整份明文就活着。
+     * 走回读则常驻只剩事件对象本身(实测 119MB)。
+     *
+     * **按页取、留一页**: 逐条扫负载的调用方(全文搜索、时间线、事件图、收件箱)是按序号顺序访问的,
+     * 一条一次回读等于每条都重新开文件 + 解压一帧(实测 129µs/条, 百万条就是两分钟)。
+     * 按页取则把这份开销摊到整页上, 顺序扫描与全量读同一个量级; 只留最近几页(按字节预算), 换页时自然淘汰。
+     *
+     * **走 `ReadWindowPage` 而不是直接读帧视图**: 那一条自带"索引与日志对不上就丢掉重切、
+     * 那段字节不自洽就整份解析并原子重写"的三次重试。回读绕开它, 一次索引错位就会变成
+     * "打开很快、点开某条消息才炸"——只加载半截那类事故正是这么来的。
+     */
+    private sealed class FramePayloadSource(string path, JsonlSessionPersistence owner) : ISessionEventSource
+    {
+        /** 一页的条数: 与 `Session.PageSize` 同量级, 让"扫一遍"的换页次数与折叠时的页数相当。 */
+        private const int PageEvents = 4096;
+
+        /**
+         * 页缓存的字节预算。
+         *
+         * 顺序扫负载时相邻页会连着被访问, 只留一页等于每页重解压一次。
+         * 上限按字节算而不是按页数: 一页的明文大小取决于帧的密度, 用条数当闸门会让"大工具输出"那种页吃掉几十 MB。
+         */
+        private const long PageCacheBudgetBytes = 48L * 1024 * 1024;
+
+        private readonly Lock _gate = new();
+        private readonly Dictionary<long, List<SessionEvent>> _pages = [];
+        private readonly Queue<long> _order = [];
+        private long _cachedBytes;
+
+        public SessionEventPayload ReadPayload(long seq)
+        {
+            lock (_gate)
+            {
+                var key = PageKey(seq);
+                if (_pages.TryGetValue(key, out var cached) && At(cached, seq) is { } hit)
+                    return hit.Data;
+                // 页边界对齐到页号: 同一页永远从同一处取, 页键才稳定(从"当前这一条"起取会让缓存永不命中)。
+                var page = ReadPage(key * PageEvents);
+                if (page.Count > 0 && At(page, seq) is { } payload)
+                {
+                    Store(key, page);
+                    return payload.Data;
+                }
+                // 整页取不到这一条时退回单条读: 页边界落在帧中间(粗帧日志)时, 一页可能不含这条。
+                var single = ReadPage(seq);
+                if (At(single, seq) is { } exact)
+                    return exact.Data;
+                // 这一条确实不在日志里(被截断/被修复裁掉): 如实报错, 不伪造内容。
+                throw new FormatException($"session event #{seq} could not be read back from the log");
+            }
+        }
+
+        /** 从 [from] 起读一页; 读不出来(截断、坏帧、索引失效)由 `ReadWindowPage` 负责重试, 这里只兜底成空。 */
+        private List<SessionEvent> ReadPage(long from)
+        {
+            try
+            {
+                return [.. owner.ReadWindowPage(path, from, PageEvents)];
+            }
+            catch (Exception error) when (error is FormatException or IOException or InvalidOperationException)
+            {
+                return [];
+            }
+        }
+
+        /** 页内序号连续, 所以定位是减法加一次核对, 不在这几千条里线性找。 */
+        private static SessionEvent? At(List<SessionEvent> page, long seq)
+        {
+            if (page.Count == 0)
+                return null;
+            var offset = seq - page[0].Seq;
+            if (offset < 0 || offset >= page.Count)
+                return null;
+            var candidate = page[(int)offset];
+            return candidate.Seq == seq ? candidate : null;
+        }
+
+        private static long PageKey(long seq) => seq / PageEvents;
+
+        /** 记下这一页并淘汰超出预算的旧页(按条数估字节: 每条事件对象加它指向的记录)。 */
+        private void Store(long key, List<SessionEvent> events)
+        {
+            if (_pages.ContainsKey(key))
+                return;
+            var bytes = events.Sum(sessionEvent => 120L + sessionEvent.RecordLength);
+            _pages[key] = events;
+            _order.Enqueue(key);
+            _cachedBytes += bytes;
+            while (_cachedBytes > PageCacheBudgetBytes && _order.Count > 1)
+            {
+                var evicted = _order.Dequeue();
+                if (_pages.Remove(evicted, out var stale))
+                    _cachedBytes -= stale.Sum(sessionEvent => 120L + sessionEvent.RecordLength);
+            }
+        }
+    }
+
+    /**
+     * 这个日志的负载回读来源; 建不出来(没有可用的帧视图)时返回 null ——
+     * 那时事件照旧攥着明文切片, 慢一点但能读, 不因为一个加速设施缺失就打不开。
+     *
+     * 与帧视图**同生共死**: 日志被重写(改名/重切帧/截断)之后旧的帧边界不再成立,
+     * 缓存里那份回读来源会按错位的边界去解压, 表现出来就是"某条事件的负载取不回来"。
+     */
+    private ISessionEventSource? PayloadSource(string path)
+    {
+        if (_compression != JsonlCompression.Zstd)
+            return null;
+        if (WindowReader(path) is not { } reader || !reader.TryExtend())
+            return null;
+        lock (_payloadSourceGate)
+        {
+            if (_payloadSources.TryGetValue(path, out var cached) && ReferenceEquals(cached.Reader, reader))
+                return cached.Source;
+            var source = new FramePayloadSource(path, this);
+            _payloadSources[path] = (reader, source);
+            return source;
+        }
+    }
+
+    /** 日志的字节与 seq 不再一一对应(重写/截断/重切帧)时作废回读来源。 */
+    private void DropPayloadSource(string path)
+    {
+        lock (_payloadSourceGate)
+            _payloadSources.Remove(path);
+    }
+
+    /**
      * 只解压覆盖 [offset, offset + count) 的帧: 索引可信时读一窗就是几十毫秒, 而不是全量展开。
      * 索引缺失或与文件结构对不上(被截断、重写、末尾半帧)返回 null, 调用方退回全量解析并重建索引。
      */
@@ -956,7 +1091,7 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         ParsedLog parsed;
         try
         {
-            parsed = _compression == JsonlCompression.Zstd ? ReadZstdPrefix(buffer, rebuildIndex) : ReadPlainPrefix(buffer);
+            parsed = _compression == JsonlCompression.Zstd ? ReadZstdPrefix(buffer, path, rebuildIndex) : ReadPlainPrefix(buffer);
         }
         catch (SessionFormatUnsupportedException error)
         {
@@ -999,6 +1134,9 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         var dropped = 0;
         for (var index = events.Count - 1; index >= 0; index -= 1)
         {
+            // 先看类型: 负载是惰性的, 在别的类型上问一次就等于把整份日志的负载全物化回来。
+            if (events[index].Type != SessionEventTypes.RequestHeader)
+                continue;
             if (events[index].Data is not RequestHeaderPayload { Reason: "fallback" })
                 continue;
             events.RemoveAt(index);
@@ -1249,15 +1387,21 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
             return;
         try
         {
-            // 长度与条数一律以**日志**为准: 会话可能比落盘多几条待写事件, 拿会话的数字会让缓存永远对不上。
+            // 条数写**折叠进度**(旁车描述的是"折到哪儿"), 但只到"已落盘"为止:
+            // 恢复时补的收尾事件(`session/end-seed` 等)还在内存里, 声明比日志多会让读侧 `Fits` 判死;
+            // 反过来把日志总条数写进这一格, 就是让只折了一段的快照冒充"折完了", 下次窗口化打开少一截历史。
+            // 数据库后端同样记折叠进度, 裁法也走同一个 `ClipTo`。
             var logLength = new FileInfo(path).Length;
-            var totalEvents = WindowReader(path)?.TotalEvents ?? fold.TotalEvents;
+            if (fold.ClipTo(SessionLogIndex.TryLoad(path)?.EventCount ?? fold.TotalEvents) is not { } durable)
+                return;
+            var nodes = durable.Nodes;
+            var totalEvents = durable.TotalEvents;
             var header = string.Create(CultureInfo.InvariantCulture,
-                $"{SurfaceFoldMagic} {logLength} {totalEvents} {fold.ReplaceGeneration} {fold.Nodes.Count} {SurfaceFoldVersion}");
+                $"{SurfaceFoldMagic} {logLength} {totalEvents} {fold.ReplaceGeneration} {nodes.Count} {SurfaceFoldVersion}");
             var headerFrame = ZstdFrames.CompressFrame(Encoding.UTF8.GetBytes(header + "\n"));
-            var payloadFrame = ZstdFrames.CompressFrame(EncodeSurfaceNodes(fold.Nodes));
+            var payloadFrame = ZstdFrames.CompressFrame(EncodeSurfaceNodes(nodes));
             // 尾部那条尾部信息(request/header 与 request/context 的折叠值)自带一帧: 老版本没有这一帧, 读到就是没有。
-            var metaFrame = ZstdFrames.CompressFrame(EncodeSurfaceMeta(fold));
+            var metaFrame = ZstdFrames.CompressFrame(EncodeSurfaceMeta(durable));
             var sidecar = SurfaceFoldPath(path);
             var temp = $"{sidecar}.{Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant()}.tmp";
             using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -1356,13 +1500,29 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         return new ParsedLog(scan.Meta, scan.Events, tornTail, [], scan.InheritedEventCount, scan.Damage);
     }
 
-    private ParsedLog ReadZstdPrefix(byte[] buffer, bool collectFrames)
+    private ParsedLog ReadZstdPrefix(byte[] buffer, string path, bool collectFrames)
     {
         var scan = ZstdFrames.Scan(buffer);
         if (scan.Frames.Count == 0) throw new FormatException("empty or header-less Zstandard session log");
         var headerPlaintext = DecompressFrame(buffer, scan.Frames[0]);
         AssertZstdHeaderFrame(headerPlaintext);
-        var scanner = new SessionLogScanner(headerPlaintext);
+        // 帧级损伤(坏帧、末尾半帧)在解码任何记录之前就知道: 那种日志的事件来自"半帧里还能读出来的部分",
+        // 按 seq 回读不保证取得到, 所以直接不让事件持有回读来源。判据只来自这一次看到的字节,
+        // 日志一旦被修好(截尾/重写/重切帧)下一次打开就重新走回读。
+        var frameLevelClean = scan.Damaged.Count == 0 && scan.TornStart is null;
+        var source = frameLevelClean ? PayloadSource(path) : null;
+        var (parsed, clean) = ScanZstd(buffer, scan, headerPlaintext, collectFrames, source);
+        if (clean || source is null)
+            return parsed;
+        // 记录级损伤会让收尾重编号(Normalize), seq 与磁盘字节从此不再一一对应: 重解一遍, 事件直接攥着明文。
+        return ScanZstd(buffer, scan, headerPlaintext, collectFrames, null).Parsed;
+    }
+
+    /** 按给定的负载来源解析一遍; 返回"日志是否干净可回读"(没有损伤、没有半帧)。 */
+    private (ParsedLog Parsed, bool Clean) ScanZstd(byte[] buffer, ZstdFrames.ScanResult scan,
+        byte[] headerPlaintext, bool collectFrames, ISessionEventSource? payloadSource)
+    {
+        var scanner = new SessionLogScanner(headerPlaintext, 0, payloadSource);
         // 每帧解压后的字节数: 解压前就算出来(只是读帧头, 1M 帧几十毫秒), 解压才能一次开够目标数组。
         var sizes = ZstdFrames.PlaintextSizes(buffer, scan.Frames);
         // 拼接帧一次解整段最快; 单帧坏掉时退回逐帧, 把可读的帧全取出来。
@@ -1375,7 +1535,8 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         {
             var complete = scanner.Finish();
             var reported = complete.Damage.Plus(frameDamage, scan.Damaged.Count > 0 ? scan.Damaged[0].Start : null);
-            return new ParsedLog(complete.Meta, complete.Events, null, [], complete.InheritedEventCount, reported, frames);
+            return (new ParsedLog(complete.Meta, complete.Events, null, [], complete.InheritedEventCount, reported, frames),
+                !reported.Any && payloadSource is not null);
         }
         // 尾帧里可能还藏着完整记录: 收下它们。只有损伤确实发生在完整帧里时才保留字节并修复,
         // 否则这就是一次普通的"半帧崩溃", 截掉那半帧即可。
@@ -1384,13 +1545,16 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         scanner.Write(ZstdFrames.DecompressPrefix(buffer[tornStart..]));
         var finished = scanner.Finish();
         var realDamage = frameDamage > 0 || damageBeforeTail > 0;
-        return new ParsedLog(
+        var tornParsed = new ParsedLog(
             finished.Meta,
             finished.Events,
             realDamage ? null : tornStart,
             [.. finished.Events.Skip((int)eventsBeforeTail)],
             finished.InheritedEventCount,
             realDamage ? finished.Damage.Plus(frameDamage, scan.Damaged.Count > 0 ? scan.Damaged[0].Start : null) : LogDamage.None);
+        // 半帧意味着日志末尾有一截不属于任何事件: 那条路的事件来自"半帧里还能读出来的部分",
+        // 按 seq 回读不保证取得到, 所以这种日志不走回读。
+        return (tornParsed, false);
     }
 
     private static byte[] DecompressFrame(byte[] buffer, ZstdFrames.FrameRange frame)
@@ -1409,12 +1573,12 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     {
         if (!collect)
         {
-            scanner.Write(decoded);
+            scanner.WriteAll(decoded);
             return null;
         }
         if (!TilesFile(compressed.Length, ranges) || sizes is not { } plaintextSizes)
         {
-            scanner.Write(decoded);
+            scanner.WriteAll(decoded);
             return null;
         }
         long plaintext = 0;
@@ -1422,19 +1586,25 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
             plaintext += plaintextSizes[slot];
         if (plaintext != decoded.Length)
         {
-            scanner.Write(decoded);
+            scanner.WriteAll(decoded);
             return null;
         }
-        var entries = new List<FrameEntry>(ranges.Count) { new(0, ranges[0].End, 0, 0) };
+        // 每帧的明文按帧头给的长度切开: 帧边界只落在行边界上, 于是每帧都是一份自洽的明文。
+        var slices = new ReadOnlyMemory<byte>[ranges.Count - 1];
         var at = 0;
-        long seq = 0;
         for (var slot = 1; slot < ranges.Count; slot += 1)
         {
             var length = (int)plaintextSizes[slot];
-            scanner.Write(decoded.AsSpan(at, length));
-            var count = (int)(scanner.Checkpoint().EventCount - seq);
-            entries.Add(new FrameEntry(ranges[slot].Start, ranges[slot].End, seq, count));
+            slices[slot - 1] = decoded.AsMemory(at, length);
             at += length;
+        }
+        var counts = scanner.WriteFrames(slices);
+        var entries = new List<FrameEntry>(ranges.Count) { new(0, ranges[0].End, 0, 0) };
+        long seq = 0;
+        for (var slot = 1; slot < ranges.Count; slot += 1)
+        {
+            var count = counts[slot - 1];
+            entries.Add(new FrameEntry(ranges[slot].Start, ranges[slot].End, seq, count));
             seq += count;
         }
         // 打包记录跨帧时那一帧的差分计数是 0: 合并成整数条记录的帧, 否则索引校验不过、切字节会切出半条记录。

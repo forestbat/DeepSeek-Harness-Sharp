@@ -97,10 +97,14 @@ internal readonly record struct PromptRequestStats(
     private static bool IsCheckpointMessage(Message message)
         => message.Source is PluginMessageSource { CompactionId: not null };
 
-    private static bool IsCheckpointEvent(SessionEvent? sessionEvent) => sessionEvent?.Data switch
+    /**
+     * 先按 `Type` 筛再取 `Data`: 这个谓词要扫到尾窗下界, 而负载是惰性回读的 ——
+     * 每条都取一次 `Data` 就是把尾窗整段解压+解码一遍(`safety/decision` 这类占九成以上的事件根本不该碰)。
+     */
+    private static bool IsCheckpointEvent(SessionEvent? sessionEvent) => sessionEvent?.Type switch
     {
-        UserMessagePayload user => IsCheckpointMessage(user.Message),
-        SystemMessagePayload system => IsCheckpointMessage(system.Message),
+        SessionEventTypes.UserMessage => sessionEvent.Data is UserMessagePayload user && IsCheckpointMessage(user.Message),
+        SessionEventTypes.SystemMessage => sessionEvent.Data is SystemMessagePayload system && IsCheckpointMessage(system.Message),
         _ => false,
     };
 }

@@ -133,10 +133,12 @@ public sealed class HostChatSession : IDisposable
         IReadOnlyList<RemoteCommandDescriptor> commands;
         if (sessionId is not null)
         {
+            // 接上会话与取历史互不依赖, 并行发出去; 打开是两者的较大者, 不是和。
+            // 列命令依赖"会话已经接上"(宿主按会话查命令), 所以排在 resume 之后 —— 它本身很便宜。
             var resumeTask = lease.Client.ResumeSessionAsync(sessionId, cancellationToken);
             var loadTask = LoadSnapshotAsync(lease.Client, MachineSpec.LocalName, sessionId, projections, cancellationToken);
-            var commandsTask = lease.Client.SessionEditing.ListSessionCommandsAsync(sessionId, cancellationToken);
             info = await resumeTask.ConfigureAwait(false);
+            var commandsTask = lease.Client.SessionEditing.ListSessionCommandsAsync(sessionId, cancellationToken);
             loaded = await loadTask.ConfigureAwait(false);
             commands = await commandsTask.ConfigureAwait(false);
         }
@@ -964,7 +966,8 @@ public sealed class HostChatSession : IDisposable
                 ObserveDeliverables(batch);
             for (var offset = 0; offset < batch.Count; offset += 1)
             {
-                if (batch[offset].Data is TurnStartPayload)
+                // 先看类型: 惰性历史里取一次 `Data` 就是解一次帧, 而这里每条事件都会走一遍。
+                if (batch[offset].Type == SessionEventTypes.TurnStart)
                     turnStart = next + offset;
             }
             next += count;
@@ -1014,6 +1017,9 @@ public sealed class HostChatSession : IDisposable
     {
         foreach (var sessionEvent in events)
         {
+            // 先看类型: 交付物在整段历史里只有几条, 为它们给每条事件解一次负载不值得。
+            if (sessionEvent.Type != DeliverablesPresentedPayload.EventType)
+                continue;
             if (sessionEvent.Data is DeliverablesPresentedPayload)
                 _deliverableEvents.Add(sessionEvent);
         }

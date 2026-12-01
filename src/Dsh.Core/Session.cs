@@ -240,6 +240,19 @@ public sealed class Session
     /** 收尾时补写一次: 把最后一个不满页也盖上。 */
     public SurfaceFoldSnapshot? FoldSnapshotOnClose() => FoldSnapshot();
 
+    /**
+     * 立刻把表面折到日志末尾, 折完返回 true。
+     *
+     * 加载路径本身**从不主动折**(打开会话不该付这一遍); 需要写检查点的人在这里显式付一次,
+     * 换来的是下一次冷启动只读尾窗。折不完(或日志为空)时返回 false, 调用方不要写检查点 ——
+     * 半截的检查点会让下次窗口化打开少一截历史。
+     */
+    public bool FoldToEnd()
+    {
+        _ = _surfaceManager.Nodes;
+        return TotalCount > 0 && _surfaceManager.FoldedThrough + 1 == TotalCount;
+    }
+
     /** 完整性不变量: 表面必须已折到日志末尾。测试与基准用它证明"没有少一截"。 */
     public void AssertFullyFolded()
     {
@@ -680,22 +693,32 @@ public sealed class Session
         Volatile.Write(ref _snapshot, new SessionLog(_buffer, _count, _residentFrom, _pages));
     }
 
+    /**
+     * 折叠"从负载里能读出来的那几样派生状态": 请求头、请求上下文、工作目录、回退区间。
+     *
+     * **先按类型分派, 只有这四种才取负载**。负载是惰性的(打开时只解信封), 在这里无条件取一次
+     * 等于把整份日志的百万个负载全物化回来 —— 而其余类型(安全决策审计占九成以上)对这里毫无用处。
+     */
     private void FoldAggregates(SessionEvent sessionEvent)
     {
-        switch (sessionEvent.Data)
+        switch (sessionEvent.Type)
         {
-            case RequestHeaderPayload header:
-                Volatile.Write(ref _headerFold, Core.RequestHeader.Canonicalize(header.Header));
+            case SessionEventTypes.RequestHeader:
+                if (sessionEvent.Data is RequestHeaderPayload header)
+                    Volatile.Write(ref _headerFold, Core.RequestHeader.Canonicalize(header.Header));
                 break;
-            case RequestContextPayload context:
-                Volatile.Write(ref _contextFold, context);
+            case SessionEventTypes.RequestContext:
+                if (sessionEvent.Data is RequestContextPayload context)
+                    Volatile.Write(ref _contextFold, context);
                 break;
-            case WorkingDirectoryChangedPayload change:
-                Volatile.Write(ref _workingDirectoryFold, change.Cwd);
+            case SessionEventTypes.WorkingDirectoryChange:
+                if (sessionEvent.Data is WorkingDirectoryChangedPayload change)
+                    Volatile.Write(ref _workingDirectoryFold, change.Cwd);
                 break;
             // 回退区间与"会话里还剩什么"一起由日志派生: 重建折叠状态时(截断/载入)必须重算, 否则会漏掉或留住旧区间。
-            case SessionRevertPayload revert:
-                _reverted.Add((revert.TargetSeq, sessionEvent.Seq));
+            case SessionEventTypes.SessionRevert:
+                if (sessionEvent.Data is SessionRevertPayload revert)
+                    _reverted.Add((revert.TargetSeq, sessionEvent.Seq));
                 break;
         }
     }

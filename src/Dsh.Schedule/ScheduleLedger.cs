@@ -25,6 +25,10 @@ public sealed class ScheduleLedger
             var hasOrphan = false;
             foreach (var sessionEvent in session.SnapshotEvents(residentFrom))
             {
+                // 先按类型筛: 负载是惰性回读的, 全驻留的百万条会话上"每条取一次 Data"要 20s 以上
+                // (agent 创建时 Arming 会走这里, 于是每次打开会话都付一遍)。
+                if (sessionEvent.Type != ScheduleChangePayload.EventType)
+                    continue;
                 if (session.IsReverted(sessionEvent.Seq))
                     continue;
                 if (sessionEvent.Data is not ScheduleChangePayload payload)
@@ -44,9 +48,9 @@ public sealed class ScheduleLedger
         var changes = new List<(long Seq, ScheduleChange Change)>();
         foreach (var sessionEvent in session.SnapshotEvents(session.InheritedEventCount))
         {
-            if (sessionEvent.Data is SessionRevertPayload revert)
+            if (sessionEvent.Type == SessionRevertPayload.EventType && sessionEvent.Data is SessionRevertPayload revert)
                 revertedRanges.Add((revert.TargetSeq, sessionEvent.Seq));
-            else if (sessionEvent.Data is ScheduleChangePayload payload)
+            else if (sessionEvent.Type == ScheduleChangePayload.EventType && sessionEvent.Data is ScheduleChangePayload payload)
                 changes.Add((sessionEvent.Seq, payload.Change));
         }
 

@@ -63,8 +63,10 @@ public sealed class DeepSeekAccountRouteTests
         var chat = Assert.Single(endpoint.Requests, request => request.Path.EndsWith("/chat/completions", StringComparison.Ordinal));
         Assert.Equal("account-token", chat.Header(LlmCredential.DshAuthTokenHeader));
         Assert.Null(chat.Header("Authorization"));
-        var listing = Assert.Single(endpoint.Requests, request => request.Path.EndsWith("/models", StringComparison.Ordinal));
-        Assert.Equal("account-token", listing.Header(LlmCredential.DshAuthTokenHeader));
+        // 清单可能被多处各问一次(适配器发现 + 账号路由), 只要求它们都带账号令牌。
+        Assert.All(
+            endpoint.Requests.Where(request => request.Path.EndsWith("/models", StringComparison.Ordinal)),
+            listing => Assert.Equal("account-token", listing.Header(LlmCredential.DshAuthTokenHeader)));
     }
 
     /** 端点拒绝账号令牌: 失败的分类是"需要重新登录", 并清掉本地登录态, 而不是 API Key 无效。 */
@@ -115,7 +117,7 @@ public sealed class DeepSeekAccountRouteTests
         Assert.Null(chat.Header(LlmCredential.DshAuthTokenHeader));
     }
 
-    private static string Settings(AccountEndpoint endpoint, string? apiKey)
+    private static string Settings(AccountEndpoint endpoint, string? apiKey, string type = "deepseek")
         => $"""
             plugins:
               "@deepseek-ai/dsh-account":
@@ -124,7 +126,7 @@ public sealed class DeepSeekAccountRouteTests
                 allowLoopbackHttp: true
             providers:
               ds:
-                type: deepseek
+                type: {type}
                 options:
                   baseUrl: {endpoint.BaseUrl}{(apiKey is null ? "" : $"\n      apiKey: {apiKey}")}
             """;
@@ -155,7 +157,7 @@ public sealed class DeepSeekAccountRouteTests
         Assert.All(chats, chat => Assert.Equal("account-token", chat.Header(LlmCredential.DshAuthTokenHeader)));
     }
 
-    /** 用户配了自己的 provider: 兜底不介入, 也不往 settings.yaml 里写 deepseek-account。 */
+    /** 用户配了自己的 provider 且它是账号路由: 不再另写一条 `deepseek-account`。 */
     [Fact]
     public async Task ConfiguredProvider_KeepsTheFallbackOut()
     {
@@ -174,6 +176,26 @@ public sealed class DeepSeekAccountRouteTests
         Assert.All(chats, chat => Assert.Equal("Bearer sk-test", chat.Header("Authorization")));
         var settings = HarnessSettings.Load(home.Home);
         Assert.DoesNotContain("deepseek-account", settings.Providers.Keys);
+    }
+
+    /** 用户配了自己的 provider 但不用账号令牌: 登录账号仍然开一条账号路由并写回 settings。 */
+    [Fact]
+    public async Task SignedInAccount_AddsItsOwnRoute_BesideConfiguredProviders()
+    {
+        await using var endpoint = await AccountEndpoint.StartAsync();
+        using var home = new TestHome(Settings(endpoint, apiKey: "sk-test", type: "openai-compatible"), signedIn: true);
+        using var app = await HarnessComposer.Compose(new HarnessOptions(home.Home, home.Root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+        await using var fixture = await AgentFixture.StartAsync(app.Ctx);
+
+        var model = await fixture.RunTurnAsync(TestContext.Current.CancellationToken);
+
+        var llm = app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!;
+        Assert.Contains(llm.ListProviders(), provider => provider.Id == "deepseek-account");
+        Assert.Equal("deepseek-flash", model);
+        var settings = HarnessSettings.Load(home.Home);
+        var persisted = Assert.Single(settings.Providers, entry => entry.Key == "deepseek-account").Value;
+        Assert.Equal(ProviderTypes.DeepSeek, persisted.Type);
+        Assert.Null(persisted.Options!.ApiKey);
     }
 
     /** 兜底路由写回 settings.yaml: 下次启动直接按配置注册, 不必再为"用哪个模型"问一次端点。 */

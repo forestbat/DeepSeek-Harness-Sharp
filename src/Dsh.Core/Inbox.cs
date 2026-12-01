@@ -61,6 +61,10 @@ public sealed class Inbox : IDisposable
         var from = Math.Max(_session.InheritedEventCount, _session.ResidentFrom);
         foreach (var sessionEvent in _session.SnapshotEvents(from))
         {
+            // 先看类型再取负载: 负载是惰性回读的, 全驻留的百万条会话上"每条取一次 Data"
+            // 就是每条解一次压+解一次码 —— 实测把每次 agent 构造(打开会话必经)拖到 21s。
+            if (sessionEvent.Type != SessionEventTypes.AgentInboxSpliced)
+                continue;
             if (sessionEvent.Data is not InboxSplicePayload splice)
                 continue;
             // 回退只追加: 被回退区间里的 splice 已经不生效, 跳过后面的清理才不会把撤回的那条又摆回来。

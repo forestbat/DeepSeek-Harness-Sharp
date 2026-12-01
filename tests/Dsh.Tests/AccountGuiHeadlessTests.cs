@@ -5,6 +5,7 @@ using Avalonia.Input;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Dsh.Account;
+using Dsh.Core;
 using Dsh.Gui.ViewModels;
 using Dsh.Gui.Views;
 using Button = Avalonia.Controls.Button;
@@ -18,6 +19,51 @@ namespace Dsh.Tests;
 [Collection(GuiSerialCollection.CollectionName)]
 public sealed class AccountGuiHeadlessTests
 {
+    /**
+     * 联动: 账号插件被禁用时账号服务不存在, 标题栏登录按钮随之隐藏、账号页只有"不可用"说明。
+     * GUI 不引用账号实现工程, 只按 ctx 里有没有这个服务来决定功能是否存在。
+     */
+    [Fact]
+    public async Task AccountEntryPoints_Disappear_WhenTheAccountPluginIsDisabled() => await HeadlessGui.RunAsync(async () =>
+    {
+        var environment = await GuiTestEnvironment.CreateIsolatedAsync("""
+            logging:
+              file: false
+            plugins:
+              "@deepseek-ai/dsh-account": false
+            """);
+        await using var environmentScope = environment;
+        var window = new MainWindow(environment.App, await environment.OpenChatAsync()) { Width = 1200, Height = 800 };
+        var viewModel = window.ViewModel!;
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+        window.UpdateLayout();
+        Dispatcher.UIThread.RunJobs();
+        try
+        {
+            Assert.False(viewModel.Preferences.Account.IsAvailable);
+            var button = window.GetVisualDescendants().OfType<Button>().Single(candidate => candidate.Name == "TitleAccount");
+            Assert.False(button.IsVisible);
+
+            viewModel.ShowSettingsCommand.Execute(null);
+            var account = viewModel.Preferences.Sections.First(section => section.Section == SettingsSection.Account);
+            account.SelectCommand!.Execute(account);
+            Dispatcher.UIThread.RunJobs();
+            var settings = window.GetVisualDescendants().OfType<SettingsPageView>().Single();
+            // 页面上保留"账号功能不可用"的说明, 但没有"登录到 DeepSeek"按钮。
+            var signIn = settings.GetVisualDescendants().OfType<Button>()
+                .FirstOrDefault(candidate => candidate.Name == "AccountSignIn");
+            Assert.True(signIn is null || !signIn.IsEffectivelyVisible);
+            Assert.Contains(settings.GetVisualDescendants().OfType<TextBlock>(),
+                block => block.IsEffectivelyVisible && block.Text == "账号插件未加载，登录功能不可用。");
+        }
+        finally
+        {
+            window.Close();
+            Dispatcher.UIThread.RunJobs();
+        }
+    });
+
     [Fact]
     public async Task SettingsAccountSection_RendersAndWiresRealService() => await HeadlessGui.RunAsync(async () =>
     {

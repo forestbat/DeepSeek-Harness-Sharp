@@ -53,7 +53,7 @@ public sealed class ProviderRegistrar : IDisposable
         if (llm is null || factories is null || credentials is null)
             return null;
         var registrar = new ProviderRegistrar(ctx, options, HarnessSettings.Load(options.Home), factories,
-            AccountRouteFallback.Register(ctx, options.Home, options.Provider));
+            AccountRouteFallback.Register(ctx, options.Home));
         registrar.Sync();
         return registrar;
     }
@@ -99,8 +99,8 @@ public sealed class ProviderRegistrar : IDisposable
             }
         }
 
-        // 一个 provider 都没注册成功(零配置或只登录了账号)时, 用账号令牌兜底开一条 DeepSeek 路由。
-        _accountFallback?.Sync(anyProviderRegistered: served.Count > 0);
+        // 账号登录也可能在启动后就绪: 让账号路由自己按登录态重新同步, 与这里注册了几条 provider 无关。
+        _accountFallback?.Refresh();
     }
 
     /** 单个 provider 条目的注册结果:句柄、命中的 wire 与来源插件,或失败原因。 */
@@ -153,7 +153,9 @@ public sealed class ProviderRegistrar : IDisposable
             ?? $"{EnvironmentName(id)}_API_KEY";
         var apiKey = (isDefault ? options.ApiKey : null) ?? provider.Options?.ApiKey;
         var resolvedKey = string.IsNullOrWhiteSpace(apiKey) ? credentials.Get(apiKeyEnv) : apiKey;
-        if (string.IsNullOrWhiteSpace(resolvedKey) && !AccountCovers(ctx, baseUrl))
+        // 缺 key 时只有"会用账号令牌补位"的 wire 才照常注册: 别的 wire 注册出来只会发一个没有凭据的请求
+        // (openai 族的客户端甚至不接受空 key), 因此照旧跳过并给出可执行的提示。
+        if (string.IsNullOrWhiteSpace(resolvedKey) && !AccountCredentialRoute.Applies(ctx, definition, baseUrl))
         {
             return new ProviderRegistrationResult(null, Wire: wire, Source: source,
                 Error: $"provider \"{id}\" skipped: API key is not configured "
@@ -180,14 +182,6 @@ public sealed class ProviderRegistrar : IDisposable
             specs,
             resolution.ApiStyle);
         return new ProviderRegistrationResult(llm.RegisterAdapter([id], factory!.Create(resolved)), wire, source);
-    }
-
-    /** 没配 API key 时, 账号凭据源能覆盖该 baseUrl 的 origin 就照常注册, 令牌在请求时按 origin 取。 */
-    private static bool AccountCovers(Context ctx, string baseUrl)
-    {
-        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var destination))
-            return false;
-        return ctx.Get<IInferenceCredentials>(IInferenceCredentials.ServiceName, false)?.Covers(destination) is true;
     }
 
     /** 当前可供 `type` 使用的类型名(未知类型报错时提示用户)。 */

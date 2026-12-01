@@ -12,14 +12,15 @@ subagent:
   default_model: deepseek-official/deepseek-v4-flash
 
 # LLM 提供方；未配置 key 的 provider 会被跳过
+# 例外：deepseek 类型会用 dsharp 里登录的 DeepSeek 账号令牌，没配 key 也照常可用
 providers:
   deepseek-official:
     # openai-compatible | openai-compatible(response) | anthropic | deepseek
-    type: openai-compatible
+    type: deepseek
     options:
       # 接口地址
       baseUrl: https://api.deepseek.com
-      # API key 环境变量；也可直接写 apiKey
+      # API key 环境变量；也可直接写 apiKey。不配则用登录的账号额度
       apiKeyEnv: DEEPSEEK_API_KEY
     # 可选模型 = 这里声明的 ∪ models.dev 目录已收录的 ∪ 端点 GET /models 自报的；目录和端点都已收录的不用列
     models: {}

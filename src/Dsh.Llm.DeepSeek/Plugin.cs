@@ -28,7 +28,8 @@ internal sealed class DeepSeekAdapterFactory(string homeRoot, Context ctx) : ILl
         new("deepseek",
             DefaultBaseUrl: "https://api.deepseek.com",
             DefaultApiKeyEnv: "DEEPSEEK_API_KEY",
-            SelfDescribing: true),
+            SelfDescribing: true,
+            AcceptsAccountCredential: true),
     ];
 
     public LlmAdapter Create(ResolvedLlmProvider provider)

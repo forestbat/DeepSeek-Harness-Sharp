@@ -111,5 +111,7 @@ internal sealed class FakeAccountService : IAccountService
 
     public Task<AccountBalance?> GetBalanceAsync(CancellationToken cancellationToken) => BalanceHandler(cancellationToken);
 
+    public void RaiseChanged() => Changed?.Invoke();
+
     public void RaiseSessionExpired() => SessionExpired?.Invoke();
 }
