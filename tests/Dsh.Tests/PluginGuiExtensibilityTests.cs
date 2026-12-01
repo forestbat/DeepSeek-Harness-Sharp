@@ -581,6 +581,9 @@ public sealed class PluginGuiExtensibilityTests
                 await viewModel.SubmitCommand.ExecuteAsync(null);
                 Render(window);
 
+                Assert.Equal(ActivationState.Active, hostApp.Composition.Find("@test/gui-dual")?.State);
+                Assert.Equal(ActivationState.Active, guiApp.Composition.Find("@test/gui-dual")?.State);
+                Assert.True(viewModel.Workbench.HasToolbarItems);
                 Assert.NotNull(FindControlByText<Button>(window.FindControl<ItemsControl>("PluginToolbarHost")!, "toolbar:dual-v2"));
 
                 viewModel.Composer.Input = "/plugins remove @test/gui-dual";

@@ -323,13 +323,14 @@ public sealed class GuiWorkbench : INotifyPropertyChanged, IDisposable
             _refreshAgain = true;
             return;
         }
+        var flushLayout = false;
         _refreshing = true;
         try
         {
             do
             {
                 _refreshAgain = false;
-                Reconcile();
+                flushLayout |= Reconcile();
             }
             while (_refreshAgain);
         }
@@ -337,9 +338,11 @@ public sealed class GuiWorkbench : INotifyPropertyChanged, IDisposable
         {
             _refreshing = false;
         }
+        if (flushLayout && _appliedWindow is { } window && Dispatcher.UIThread.CheckAccess())
+            window.UpdateLayout();
     }
 
-    private void Reconcile()
+    private bool Reconcile()
     {
         MainViewModel? viewModel;
         Window? window;
@@ -357,29 +360,34 @@ public sealed class GuiWorkbench : INotifyPropertyChanged, IDisposable
                 ? null
                 : _pages.Snapshot();
         }
+        var removedOrReplaced = false;
         if (!ReferenceEquals(_appliedViewModel, viewModel))
-            BindViewModel(viewModel);
-        ApplyTemplates(window, templates);
+            removedOrReplaced |= BindViewModel(viewModel);
+        removedOrReplaced |= ApplyTemplates(window, templates);
         if (viewModel is not { IsDisposed: false })
-            return;
+            return removedOrReplaced;
         if (pages is not null)
-            ApplyPages(viewModel, pages, pageVersion);
+            removedOrReplaced |= ApplyPages(viewModel, pages, pageVersion);
         var shell = viewModel.CreateShellContext();
-        ApplySlots(_toolbar, shell);
-        ApplySlots(_settingsPanels, shell);
+        removedOrReplaced |= ApplySlots(_toolbar, shell);
+        removedOrReplaced |= ApplySlots(_settingsPanels, shell);
         var session = viewModel.CreateSessionContext();
-        ApplySlots(_chatHeader, session);
-        ApplySlots(_chatBanners, session);
-        ApplySlots(_statusItems, session);
+        removedOrReplaced |= ApplySlots(_chatHeader, session);
+        removedOrReplaced |= ApplySlots(_chatBanners, session);
+        removedOrReplaced |= ApplySlots(_statusItems, session);
+        return removedOrReplaced;
     }
 
-    private void BindViewModel(MainViewModel? viewModel)
+    private bool BindViewModel(MainViewModel? viewModel)
     {
+        var removed = false;
         if (_appliedViewModel is { } previous)
         {
             previous.PropertyChanged -= OnViewModelPropertyChanged;
             foreach (var (id, page) in _appliedPages)
                 ChangePage(previous, id, page.Entry, null, reopen: false);
+            removed = _appliedPages.Count > 0 || _toolbar.Items.Count > 0 || _settingsPanels.Items.Count > 0
+                || _chatHeader.Items.Count > 0 || _chatBanners.Items.Count > 0 || _statusItems.Items.Count > 0;
             _appliedPages.Clear();
             ClearSlots(_toolbar);
             ClearSlots(_settingsPanels);
@@ -393,38 +401,47 @@ public sealed class GuiWorkbench : INotifyPropertyChanged, IDisposable
         if (viewModel is not null)
             viewModel.PropertyChanged += OnViewModelPropertyChanged;
         OnPropertyChanged(nameof(Workspace));
+        return removed;
     }
 
-    private void ApplyTemplates(Window? window, TemplateRegistration[] templates)
+    private bool ApplyTemplates(Window? window, TemplateRegistration[] templates)
     {
+        var removed = false;
         if (!ReferenceEquals(_appliedWindow, window))
         {
             if (_appliedWindow is { } previous)
                 foreach (var registration in _appliedTemplates)
+                {
                     previous.DataTemplates.Remove(registration.Wrapper);
+                    removed = true;
+                }
             _appliedTemplates.Clear();
             _appliedWindow = window;
         }
         if (window is null)
-            return;
+            return removed;
         var desired = templates.ToHashSet();
         foreach (var registration in _appliedTemplates.Where(item => !desired.Contains(item)).ToArray())
         {
             window.DataTemplates.Remove(registration.Wrapper);
             _appliedTemplates.Remove(registration);
+            removed = true;
         }
         foreach (var registration in templates)
             if (_appliedTemplates.Add(registration))
                 window.DataTemplates.Add(registration.Wrapper);
+        return removed;
     }
 
-    private void ApplyPages(MainViewModel viewModel, PageRegistration[] effective, int version)
+    private bool ApplyPages(MainViewModel viewModel, PageRegistration[] effective, int version)
     {
+        var changed = false;
         var ids = effective.Select(page => page.Id).ToHashSet(StringComparer.Ordinal);
         foreach (var (id, previous) in _appliedPages.Where(item => !ids.Contains(item.Key)).ToArray())
         {
             ChangePage(viewModel, id, previous.Entry, null);
             _appliedPages.Remove(id);
+            changed = true;
         }
         foreach (var registration in effective)
         {
@@ -437,8 +454,10 @@ public sealed class GuiWorkbench : INotifyPropertyChanged, IDisposable
             };
             ChangePage(viewModel, registration.Id, previous.Entry, entry);
             _appliedPages[registration.Id] = (registration, entry);
+            changed = true;
         }
         _appliedPageVersion = version;
+        return changed;
     }
 
     private void ChangePage(MainViewModel viewModel, string id, WorkspacePageEntry? previous, WorkspacePageEntry? next, bool reopen = true)
@@ -476,7 +495,7 @@ public sealed class GuiWorkbench : INotifyPropertyChanged, IDisposable
             _evictedPageId = null;
     }
 
-    private void ApplySlots<TContext>(SlotGroup<TContext> group, TContext context) where TContext : struct
+    private bool ApplySlots<TContext>(SlotGroup<TContext> group, TContext context) where TContext : struct
     {
         SlotRegistration<TContext>[] effective;
         int version;
@@ -485,15 +504,16 @@ public sealed class GuiWorkbench : INotifyPropertyChanged, IDisposable
         {
             version = group.Registrations.Version;
             if (!contextChanged && group.Version == version)
-                return;
+                return false;
             effective = group.Registrations.Snapshot();
         }
         var hadItems = group.Items.Count > 0;
         try
         {
-            SyncSlots(group, effective, context, contextChanged);
+            var removedOrReplaced = SyncSlots(group, effective, context, contextChanged);
             group.Context = context;
             group.Version = version;
+            return removedOrReplaced;
         }
         finally
         {
@@ -502,26 +522,28 @@ public sealed class GuiWorkbench : INotifyPropertyChanged, IDisposable
         }
     }
 
-    private void SyncSlots<TContext>(SlotGroup<TContext> group, SlotRegistration<TContext>[] desired, TContext context, bool contextChanged)
+    private static bool SyncSlots<TContext>(SlotGroup<TContext> group, SlotRegistration<TContext>[] desired, TContext context, bool contextChanged)
         where TContext : struct
     {
         var positions = new Dictionary<string, int>(desired.Length, StringComparer.Ordinal);
         for (var index = 0; index < desired.Length; index++)
             positions.Add(desired[index].Id, index);
 
+        var removedOrReplaced = false;
         var ordered = new GuiSlotItem[desired.Length];
         for (var index = group.Items.Count - 1; index >= 0; index--)
         {
             var item = group.Items[index];
             if (positions.Remove(item.Id, out var position))
             {
-                UpdateSlot(item, desired[position], context, contextChanged);
+                removedOrReplaced |= UpdateSlot(item, desired[position], context, contextChanged);
                 ordered[position] = item;
             }
             else
             {
                 ReleaseSlot(item);
                 group.Items.RemoveAt(index);
+                removedOrReplaced = true;
             }
         }
         for (var index = 0; index < desired.Length; index++)
@@ -535,21 +557,25 @@ public sealed class GuiWorkbench : INotifyPropertyChanged, IDisposable
             ordered[index] = item;
         }
         CollectionSync.Sync(group.Items, ordered);
+        return removedOrReplaced;
     }
 
-    private static void UpdateSlot<TContext>(GuiSlotItem item, SlotRegistration<TContext> registration, TContext context, bool contextChanged)
+    private static bool UpdateSlot<TContext>(GuiSlotItem item, SlotRegistration<TContext> registration, TContext context, bool contextChanged)
         where TContext : struct
     {
         if (!contextChanged && ReferenceEquals(item.Owner, registration))
-            return;
+            return false;
+        var replaced = false;
         var content = registration.CreateControl(context);
         if (!ReferenceEquals(item.Content, content))
         {
+            replaced = item.Content is not null;
             ReleaseSlot(item);
             item.Content = content;
         }
         item.Owner = registration;
         item.Title = registration.Title;
+        return replaced;
     }
 
     private void ClearSlots<TContext>(SlotGroup<TContext> group) where TContext : struct
