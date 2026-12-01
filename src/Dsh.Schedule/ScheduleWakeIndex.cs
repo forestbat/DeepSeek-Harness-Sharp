@@ -1,6 +1,6 @@
-using System.Text.Json;
 using Dsh.Core;
 using Dsh.Llm;
+using Dsh.Runtime;
 
 namespace Dsh.Schedule;
 
@@ -13,11 +13,6 @@ public sealed record ScheduleWakeEntry(
 /** Persists the earliest due reminder timestamp per agent/session at `<home>/schedules/wake-index.json`. */
 public sealed class ScheduleWakeIndex
 {
-    private const UnixFileMode OwnerDirectoryMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
-    private const UnixFileMode OwnerFileMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-    private const int LockRetryDelayMs = 5;
-    private const int MaxLockWaitMs = 5000;
-
     private readonly Lock _gate = new();
     private readonly string? _indexFilePath;
     private readonly List<ScheduleWakeEntry> _entries = [];
@@ -150,59 +145,14 @@ public sealed class ScheduleWakeIndex
     {
         if (_indexFilePath is null)
             return;
-        if (!File.Exists(_indexFilePath))
-        {
-            _entries.Clear();
-            return;
-        }
-        var bytes = File.ReadAllBytes(_indexFilePath);
-        if (bytes.Length == 0)
-        {
-            _entries.Clear();
-            return;
-        }
-        var loaded = JsonSerializer.Deserialize(bytes, DshScheduleJsonContext.Default.ListScheduleWakeEntry);
+        var loaded = OwnerOnlyAtomicFile.ReadJson(_indexFilePath, DshScheduleJsonContext.Default.ListScheduleWakeEntry);
         _entries.Clear();
         if (loaded is not null)
             _entries.AddRange(loaded);
     }
 
     private FileStream? AcquireFileLock(bool createDirectory)
-    {
-        if (LockFilePath is not { } lockPath)
-            return null;
-        var directory = Path.GetDirectoryName(lockPath);
-        if (string.IsNullOrEmpty(directory))
-            throw new InvalidOperationException($"invalid wake index path \"{_indexFilePath}\"");
-        if (createDirectory)
-            EnsureDirectory(directory);
-        else if (!Directory.Exists(directory))
-            return null;
-
-        var deadline = Environment.TickCount64 + MaxLockWaitMs;
-        while (true)
-        {
-            try
-            {
-                var options = new FileStreamOptions
-                {
-                    Mode = FileMode.OpenOrCreate,
-                    Access = FileAccess.ReadWrite,
-                    Share = FileShare.None,
-                };
-                if (!OperatingSystem.IsWindows())
-                    options.UnixCreateMode = OwnerFileMode;
-                var stream = new FileStream(lockPath, options);
-                if (!OperatingSystem.IsWindows())
-                    File.SetUnixFileMode(lockPath, OwnerFileMode);
-                return stream;
-            }
-            catch (IOException) when (Environment.TickCount64 < deadline)
-            {
-                Thread.Sleep(LockRetryDelayMs);
-            }
-        }
-    }
+        => OwnerOnlyAtomicFile.AcquireLockFile(LockFilePath, createDirectory);
 
     private void PersistLocked()
     {
@@ -210,60 +160,9 @@ public sealed class ScheduleWakeIndex
             return;
         if (_entries.Count == 0)
         {
-            TryDelete(_indexFilePath);
+            OwnerOnlyAtomicFile.TryDelete(_indexFilePath);
             return;
         }
-        var directory = Path.GetDirectoryName(_indexFilePath)
-            ?? throw new InvalidOperationException($"invalid wake index path \"{_indexFilePath}\"");
-        EnsureDirectory(directory);
-        var tempPath = $"{_indexFilePath}.{Guid.NewGuid():N}.tmp";
-        try
-        {
-            var options = new FileStreamOptions
-            {
-                Mode = FileMode.CreateNew,
-                Access = FileAccess.Write,
-                Share = FileShare.None,
-            };
-            if (!OperatingSystem.IsWindows())
-                options.UnixCreateMode = OwnerFileMode;
-            using (var stream = new FileStream(tempPath, options))
-            {
-                JsonSerializer.Serialize(stream, _entries, DshScheduleJsonContext.Default.ListScheduleWakeEntry);
-                stream.Flush(flushToDisk: true);
-            }
-            File.Move(tempPath, _indexFilePath, overwrite: true);
-        }
-        catch
-        {
-            TryDelete(tempPath);
-            throw;
-        }
-    }
-
-    private static void EnsureDirectory(string directory)
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            Directory.CreateDirectory(directory);
-            return;
-        }
-        Directory.CreateDirectory(directory, OwnerDirectoryMode);
-        File.SetUnixFileMode(directory, OwnerDirectoryMode);
-    }
-
-    private static void TryDelete(string path)
-    {
-        try
-        {
-            if (File.Exists(path))
-                File.Delete(path);
-        }
-        catch (IOException)
-        {
-        }
-        catch (UnauthorizedAccessException)
-        {
-        }
+        OwnerOnlyAtomicFile.WriteJson(_indexFilePath, _entries, DshScheduleJsonContext.Default.ListScheduleWakeEntry);
     }
 }

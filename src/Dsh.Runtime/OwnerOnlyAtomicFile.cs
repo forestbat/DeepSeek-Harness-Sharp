@@ -1,0 +1,191 @@
+using System.Diagnostics;
+using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
+
+namespace Dsh.Runtime;
+
+/** Provides owner-only cross-process file locking and crash-safe atomic JSON persistence. */
+public static class OwnerOnlyAtomicFile
+{
+    private const UnixFileMode OwnerDirectoryMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+    private const UnixFileMode OwnerFileMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+    private static readonly TimeSpan DefaultLockTimeout = TimeSpan.FromSeconds(5);
+    private const int DefaultLockRetryDelayMs = 10;
+
+    public static void EnsureDirectory(string directory)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(directory);
+            return;
+        }
+        Directory.CreateDirectory(directory, OwnerDirectoryMode);
+        File.SetUnixFileMode(directory, OwnerDirectoryMode);
+    }
+
+    public static FileStream? AcquireLock(string targetPath, bool createDirectory = true, TimeSpan? timeout = null)
+        => AcquireLockFile($"{targetPath}.lock", createDirectory, timeout);
+
+    public static ValueTask<FileStream?> AcquireLockAsync(
+        string targetPath,
+        CancellationToken cancellationToken = default,
+        bool createDirectory = true,
+        TimeSpan? timeout = null)
+        => AcquireLockFileAsync($"{targetPath}.lock", cancellationToken, createDirectory, timeout);
+
+    public static FileStream? AcquireLockFile(string? lockPath, bool createDirectory = true, TimeSpan? timeout = null)
+    {
+        if (string.IsNullOrWhiteSpace(lockPath) || !PrepareLockDirectory(lockPath, createDirectory))
+            return null;
+        var limit = timeout ?? DefaultLockTimeout;
+        var started = Stopwatch.GetTimestamp();
+        while (true)
+        {
+            try
+            {
+                return OpenLockStream(lockPath);
+            }
+            catch (IOException) when (Stopwatch.GetElapsedTime(started) < limit)
+            {
+                Thread.Sleep(DefaultLockRetryDelayMs);
+            }
+        }
+    }
+
+    public static async ValueTask<FileStream?> AcquireLockFileAsync(
+        string? lockPath,
+        CancellationToken cancellationToken = default,
+        bool createDirectory = true,
+        TimeSpan? timeout = null)
+    {
+        if (string.IsNullOrWhiteSpace(lockPath))
+            return null;
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!PrepareLockDirectory(lockPath, createDirectory))
+            return null;
+        var limit = timeout ?? DefaultLockTimeout;
+        var started = Stopwatch.GetTimestamp();
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                return OpenLockStream(lockPath);
+            }
+            catch (IOException) when (Stopwatch.GetElapsedTime(started) < limit)
+            {
+                await Task.Delay(DefaultLockRetryDelayMs, cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    public static T? ReadJson<T>(string path, JsonTypeInfo<T> typeInfo)
+    {
+        if (!File.Exists(path))
+            return default;
+        var bytes = File.ReadAllBytes(path);
+        return bytes.Length == 0 ? default : JsonSerializer.Deserialize(bytes, typeInfo);
+    }
+
+    public static void WriteJson<T>(string path, T value, JsonTypeInfo<T> typeInfo)
+    {
+        var tempPath = PrepareTempPath(path);
+        try
+        {
+            using (var stream = OpenTempStream(tempPath, async: false))
+            {
+                JsonSerializer.Serialize(stream, value, typeInfo);
+                stream.Flush(flushToDisk: true);
+            }
+            File.Move(tempPath, path, overwrite: true);
+        }
+        catch
+        {
+            TryDelete(tempPath);
+            throw;
+        }
+    }
+
+    public static async Task WriteJsonAsync<T>(string path, T value, JsonTypeInfo<T> typeInfo, CancellationToken cancellationToken = default)
+    {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(value, typeInfo);
+        var tempPath = PrepareTempPath(path);
+        try
+        {
+            await using (var stream = OpenTempStream(tempPath, async: true))
+            {
+                await stream.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
+                await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                stream.Flush(flushToDisk: true);
+            }
+            File.Move(tempPath, path, overwrite: true);
+        }
+        catch
+        {
+            TryDelete(tempPath);
+            throw;
+        }
+    }
+
+    public static void TryDelete(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private static string PrepareTempPath(string path)
+    {
+        var directory = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(directory))
+            EnsureDirectory(directory);
+        return $"{path}.{Guid.NewGuid():N}.tmp";
+    }
+
+    private static bool PrepareLockDirectory(string lockPath, bool createDirectory)
+    {
+        var directory = Path.GetDirectoryName(lockPath)
+            ?? throw new InvalidOperationException($"invalid lock path \"{lockPath}\"");
+        if (createDirectory)
+        {
+            EnsureDirectory(directory);
+            return true;
+        }
+        return Directory.Exists(directory);
+    }
+
+    private static FileStream OpenLockStream(string lockPath)
+    {
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.OpenOrCreate,
+            Access = FileAccess.ReadWrite,
+            Share = FileShare.None,
+        };
+        if (!OperatingSystem.IsWindows())
+            options.UnixCreateMode = OwnerFileMode;
+        return new FileStream(lockPath, options);
+    }
+
+    private static FileStream OpenTempStream(string tempPath, bool async)
+    {
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.Write,
+            Share = FileShare.None,
+            Options = async ? FileOptions.Asynchronous : FileOptions.None,
+        };
+        if (!OperatingSystem.IsWindows())
+            options.UnixCreateMode = OwnerFileMode;
+        return new FileStream(tempPath, options);
+    }
+}

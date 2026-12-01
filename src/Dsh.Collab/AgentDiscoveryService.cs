@@ -20,13 +20,11 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
     private readonly TimeProvider _clock;
     private readonly string? _collabDirectory;
     private readonly Lock _gate = new();
-    private readonly SemaphoreSlim _persistLock = new(1, 1);
+    private readonly RevisionSnapshotPersister<AgentTrustStoreDocument> _trustPersister = new();
     private readonly List<IAgentDiscoveryProvider> _providers = [];
     private readonly Dictionary<string, DiscoveredAgentCard> _knownCards = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DiscoveredAgentCard> _importedCards = new(StringComparer.Ordinal);
     private readonly Dictionary<string, AgentTrustRecord> _trustRecords = new(StringComparer.Ordinal);
-    private long _trustRevision;
-    private long _persistedRevision;
 
     public AgentDiscoveryService(Context ctx, TimeProvider? clock = null, string? collabDirectory = null)
         : base(ctx, IAgentDiscoveryService.ServiceName)
@@ -96,7 +94,7 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
                 }
             }
             if (dirty)
-                targetRevision = ++_trustRevision;
+                targetRevision = _trustPersister.MarkDirty();
         }
         if (targetRevision is { } rev)
             await PersistLatestTrustAsync(rev, cancellationToken).ConfigureAwait(false);
@@ -150,7 +148,7 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
                     Permissions = NoPermissions,
                 };
             }
-            targetRevision = ++_trustRevision;
+            targetRevision = _trustPersister.MarkDirty();
         }
         PersistLatestTrustSync(targetRevision);
         return normalized;
@@ -204,7 +202,7 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
                 now,
                 note);
             _trustRecords[cardId] = updated;
-            targetRevision = ++_trustRevision;
+            targetRevision = _trustPersister.MarkDirty();
         }
         PersistLatestTrustSync(targetRevision);
         return updated;
@@ -231,7 +229,7 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
                 now,
                 reason ?? "Trust revoked");
             _trustRecords[cardId] = revoked;
-            targetRevision = ++_trustRevision;
+            targetRevision = _trustPersister.MarkDirty();
         }
         PersistLatestTrustSync(targetRevision);
         return revoked;
@@ -254,7 +252,7 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
     {
         lock (_gate)
             _providers.Clear();
-        _persistLock.Dispose();
+        _trustPersister.Dispose();
     }
 
     private async Task<IReadOnlyList<DiscoveredAgentCard>> CollectBuiltInCardsAsync(CancellationToken cancellationToken)
@@ -364,9 +362,10 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
 
     private void LoadFromDisk()
     {
-        if (TrustFilePath() is not { } path)
+        if (TrustFilePath() is not { } path || !File.Exists(path))
             return;
-        var doc = CollabStorage.ReadJson(path, DshCollabJsonContext.Default.AgentTrustStoreDocument);
+        using var fileLock = OwnerOnlyAtomicFile.AcquireLock(path);
+        var doc = OwnerOnlyAtomicFile.ReadJson(path, DshCollabJsonContext.Default.AgentTrustStoreDocument);
         if (doc is null)
             return;
         lock (_gate)
@@ -388,60 +387,32 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
     }
 
     private void PersistLatestTrustSync(long targetRevision)
-    {
-        if (TrustFilePath() is not { } path)
-            return;
-        _persistLock.Wait();
-        try
-        {
-            var (document, capturedRevision) = CaptureIfPending(targetRevision);
-            if (document is null)
-                return;
-            CollabStorage.WriteJsonAtomic(path, document, DshCollabJsonContext.Default.AgentTrustStoreDocument);
-            MarkPersisted(capturedRevision);
-        }
-        finally
-        {
-            _persistLock.Release();
-        }
-    }
+        => _trustPersister.FlushSync(
+            targetRevision,
+            TrustFilePath(),
+            CaptureDocument,
+            static (path, document) =>
+            {
+                using var fileLock = OwnerOnlyAtomicFile.AcquireLock(path);
+                OwnerOnlyAtomicFile.WriteJson(path, document, DshCollabJsonContext.Default.AgentTrustStoreDocument);
+            });
 
-    private async Task PersistLatestTrustAsync(long targetRevision, CancellationToken cancellationToken)
-    {
-        if (TrustFilePath() is not { } path)
-            return;
-        await _persistLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            var (document, capturedRevision) = CaptureIfPending(targetRevision);
-            if (document is null)
-                return;
-            await CollabStorage.WriteJsonAtomicAsync(path, document, DshCollabJsonContext.Default.AgentTrustStoreDocument, cancellationToken).ConfigureAwait(false);
-            MarkPersisted(capturedRevision);
-        }
-        finally
-        {
-            _persistLock.Release();
-        }
-    }
+    private Task PersistLatestTrustAsync(long targetRevision, CancellationToken cancellationToken)
+        => _trustPersister.FlushAsync(
+            targetRevision,
+            TrustFilePath(),
+            CaptureDocument,
+            static async (path, document, token) =>
+            {
+                using var fileLock = await OwnerOnlyAtomicFile.AcquireLockAsync(path, token).ConfigureAwait(false);
+                await OwnerOnlyAtomicFile.WriteJsonAsync(path, document, DshCollabJsonContext.Default.AgentTrustStoreDocument, token).ConfigureAwait(false);
+            },
+            cancellationToken);
 
-    private (AgentTrustStoreDocument? Document, long Revision) CaptureIfPending(long targetRevision)
+    private AgentTrustStoreDocument CaptureDocument()
     {
         lock (_gate)
-        {
-            if (_persistedRevision >= targetRevision || _persistedRevision >= _trustRevision)
-                return (null, _persistedRevision);
-            return (CaptureDocumentLocked(), _trustRevision);
-        }
-    }
-
-    private void MarkPersisted(long revision)
-    {
-        lock (_gate)
-        {
-            if (revision > _persistedRevision)
-                _persistedRevision = revision;
-        }
+            return CaptureDocumentLocked();
     }
 
     private string? TrustFilePath()

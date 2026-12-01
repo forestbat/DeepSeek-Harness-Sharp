@@ -31,7 +31,9 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
     private readonly TimeProvider _clock;
     private readonly string? _channelsDirectory;
     private readonly Lock _stateLock = new();
-    private readonly SemaphoreSlim _persistLock = new(1, 1);
+    private readonly RevisionSnapshotPersister<ChannelBindingsDocument> _bindingsPersister = new();
+    private readonly RevisionSnapshotPersister<AutomationTriggersDocument> _triggersPersister = new();
+    private readonly RevisionSnapshotPersister<ChannelDedupDocument> _dedupPersister = new();
     private readonly Dictionary<string, IExternalChannelAdapter> _adapters = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, ChannelBinding> _bindings = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> _bindingRevisions = new(StringComparer.Ordinal);
@@ -42,12 +44,6 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
     private readonly Dictionary<string, TaskCompletionSource<InFlightDeliveryOutcome>> _inFlightDedup = new(StringComparer.Ordinal);
     private readonly Dictionary<string, PendingReplyRoute> _pendingReplies = new(StringComparer.Ordinal);
     private readonly AutomationTriggerEngine _triggerEngine;
-    private long _bindingsRev;
-    private long _persistedBindingsRev;
-    private long _triggersRev;
-    private long _persistedTriggersRev;
-    private long _dedupRev;
-    private long _persistedDedupRev;
     private bool _disposed;
 
     public ExternalChannelRouter(Context ctx, TimeProvider? clock = null, string? channelsDirectory = null)
@@ -168,7 +164,7 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
             _bindings[normalized.BindingId] = normalized;
             _bindingRevisions[normalized.BindingId] = _bindingRevisions.GetValueOrDefault(normalized.BindingId) + 1;
             RemovePendingRepliesForBindingLocked(normalized.BindingId);
-            targetRevision = ++_bindingsRev;
+            targetRevision = _bindingsPersister.MarkDirty();
         }
         PersistLatestBindingsSync(targetRevision);
         _triggerEngine.EnsureSubscribed(normalized.TargetAgentId);
@@ -188,7 +184,7 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
             {
                 _bindingRevisions.Remove(bindingId);
                 RemovePendingRepliesForBindingLocked(bindingId);
-                targetRevision = ++_bindingsRev;
+                targetRevision = _bindingsPersister.MarkDirty();
             }
         }
         if (targetRevision is { } rev)
@@ -373,7 +369,7 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
                     lock (_stateLock)
                     {
                         RecordDedupLocked(dedupKey);
-                        dedupRevision = ++_dedupRev;
+                        dedupRevision = _dedupPersister.MarkDirty();
                     }
                     await PersistLatestDedupAsync(dedupRevision, cancellationToken).ConfigureAwait(false);
                 }
@@ -433,7 +429,7 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
         lock (_stateLock)
         {
             _triggers[normalized.RuleId] = normalized;
-            targetRevision = ++_triggersRev;
+            targetRevision = _triggersPersister.MarkDirty();
         }
         PersistLatestTriggersSync(targetRevision);
         _triggerEngine.EnsureSubscribed(normalized.TargetAgentId);
@@ -450,7 +446,7 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
         {
             removed = _triggers.Remove(ruleId);
             if (removed)
-                targetRevision = ++_triggersRev;
+                targetRevision = _triggersPersister.MarkDirty();
         }
         if (targetRevision is { } rev)
             PersistLatestTriggersSync(rev);
@@ -564,7 +560,7 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
                         lock (_stateLock)
                         {
                             RecordDedupLocked(dedupKey);
-                            dedupRevision = ++_dedupRev;
+                            dedupRevision = _dedupPersister.MarkDirty();
                         }
                         await PersistLatestDedupAsync(dedupRevision, cancellationToken).ConfigureAwait(false);
                     }
@@ -629,7 +625,9 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
             return;
         _disposed = true;
         _triggerEngine.Dispose();
-        _persistLock.Dispose();
+        _bindingsPersister.Dispose();
+        _triggersPersister.Dispose();
+        _dedupPersister.Dispose();
     }
 
     private string? ExtractReplyText(AgentRuntimeEvent runtimeEvent)
@@ -834,129 +832,82 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
 
     private void LoadFromDisk()
     {
-        if (BindingsFilePath() is { } bindingsPath
-            && ChannelStorage.ReadJson(bindingsPath, DshChannelsJsonContext.Default.ChannelBindingsDocument) is { } bindingsDoc)
+        if (BindingsFilePath() is { } bindingsPath && File.Exists(bindingsPath))
         {
-            lock (_stateLock)
+            using var fileLock = OwnerOnlyAtomicFile.AcquireLock(bindingsPath);
+            if (OwnerOnlyAtomicFile.ReadJson(bindingsPath, DshChannelsJsonContext.Default.ChannelBindingsDocument) is { } bindingsDoc)
             {
-                foreach (var binding in bindingsDoc.Bindings)
+                lock (_stateLock)
                 {
-                    _bindings[binding.BindingId] = binding;
-                    _bindingRevisions[binding.BindingId] = 1;
+                    foreach (var binding in bindingsDoc.Bindings)
+                    {
+                        _bindings[binding.BindingId] = binding;
+                        _bindingRevisions[binding.BindingId] = 1;
+                    }
                 }
             }
         }
 
-        if (TriggersFilePath() is { } triggersPath
-            && ChannelStorage.ReadJson(triggersPath, DshChannelsJsonContext.Default.AutomationTriggersDocument) is { } triggersDoc)
+        if (TriggersFilePath() is { } triggersPath && File.Exists(triggersPath))
         {
-            lock (_stateLock)
+            using var fileLock = OwnerOnlyAtomicFile.AcquireLock(triggersPath);
+            if (OwnerOnlyAtomicFile.ReadJson(triggersPath, DshChannelsJsonContext.Default.AutomationTriggersDocument) is { } triggersDoc)
             {
-                foreach (var trigger in triggersDoc.Triggers)
-                    _triggers[trigger.RuleId] = trigger;
+                lock (_stateLock)
+                {
+                    foreach (var trigger in triggersDoc.Triggers)
+                        _triggers[trigger.RuleId] = trigger;
+                }
             }
         }
 
-        if (DedupFilePath() is { } dedupPath
-            && ChannelStorage.ReadJson(dedupPath, DshChannelsJsonContext.Default.ChannelDedupDocument) is { } dedupDoc)
+        if (DedupFilePath() is { } dedupPath && File.Exists(dedupPath))
         {
-            lock (_stateLock)
+            using var fileLock = OwnerOnlyAtomicFile.AcquireLock(dedupPath);
+            if (OwnerOnlyAtomicFile.ReadJson(dedupPath, DshChannelsJsonContext.Default.ChannelDedupDocument) is { } dedupDoc)
             {
-                foreach (var id in dedupDoc.SeenMessageIds)
-                    RecordDedupLocked(id);
+                lock (_stateLock)
+                {
+                    foreach (var id in dedupDoc.SeenMessageIds)
+                        RecordDedupLocked(id);
+                }
             }
         }
     }
 
     private void PersistLatestBindingsSync(long targetRevision)
-    {
-        if (BindingsFilePath() is not { } path)
-            return;
-        _persistLock.Wait();
-        try
-        {
-            ChannelBindingsDocument? document = null;
-            long capturedRevision;
-            lock (_stateLock)
+        => _bindingsPersister.FlushSync(
+            targetRevision,
+            BindingsFilePath(),
+            () => { lock (_stateLock) return new ChannelBindingsDocument([.. _bindings.Values]); },
+            static (path, document) =>
             {
-                capturedRevision = _bindingsRev;
-                if (_persistedBindingsRev < targetRevision && _persistedBindingsRev < capturedRevision)
-                    document = new ChannelBindingsDocument([.. _bindings.Values]);
-            }
-            if (document is null)
-                return;
-            ChannelStorage.WriteJsonAtomic(path, document, DshChannelsJsonContext.Default.ChannelBindingsDocument);
-            lock (_stateLock)
-            {
-                if (capturedRevision > _persistedBindingsRev)
-                    _persistedBindingsRev = capturedRevision;
-            }
-        }
-        finally
-        {
-            _persistLock.Release();
-        }
-    }
+                using var fileLock = OwnerOnlyAtomicFile.AcquireLock(path);
+                OwnerOnlyAtomicFile.WriteJson(path, document, DshChannelsJsonContext.Default.ChannelBindingsDocument);
+            });
 
     private void PersistLatestTriggersSync(long targetRevision)
-    {
-        if (TriggersFilePath() is not { } path)
-            return;
-        _persistLock.Wait();
-        try
-        {
-            AutomationTriggersDocument? document = null;
-            long capturedRevision;
-            lock (_stateLock)
+        => _triggersPersister.FlushSync(
+            targetRevision,
+            TriggersFilePath(),
+            () => { lock (_stateLock) return new AutomationTriggersDocument([.. _triggers.Values]); },
+            static (path, document) =>
             {
-                capturedRevision = _triggersRev;
-                if (_persistedTriggersRev < targetRevision && _persistedTriggersRev < capturedRevision)
-                    document = new AutomationTriggersDocument([.. _triggers.Values]);
-            }
-            if (document is null)
-                return;
-            ChannelStorage.WriteJsonAtomic(path, document, DshChannelsJsonContext.Default.AutomationTriggersDocument);
-            lock (_stateLock)
-            {
-                if (capturedRevision > _persistedTriggersRev)
-                    _persistedTriggersRev = capturedRevision;
-            }
-        }
-        finally
-        {
-            _persistLock.Release();
-        }
-    }
+                using var fileLock = OwnerOnlyAtomicFile.AcquireLock(path);
+                OwnerOnlyAtomicFile.WriteJson(path, document, DshChannelsJsonContext.Default.AutomationTriggersDocument);
+            });
 
-    private async Task PersistLatestDedupAsync(long targetRevision, CancellationToken cancellationToken)
-    {
-        if (DedupFilePath() is not { } path)
-            return;
-        await _persistLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            ChannelDedupDocument? document = null;
-            long capturedRevision;
-            lock (_stateLock)
+    private Task PersistLatestDedupAsync(long targetRevision, CancellationToken cancellationToken)
+        => _dedupPersister.FlushAsync(
+            targetRevision,
+            DedupFilePath(),
+            () => { lock (_stateLock) return new ChannelDedupDocument([.. _dedupOrder]); },
+            static async (path, document, token) =>
             {
-                capturedRevision = _dedupRev;
-                if (_persistedDedupRev < targetRevision && _persistedDedupRev < capturedRevision)
-                    document = new ChannelDedupDocument([.. _dedupOrder]);
-            }
-            if (document is null)
-                return;
-            await ChannelStorage.WriteJsonAtomicAsync(path, document, DshChannelsJsonContext.Default.ChannelDedupDocument, cancellationToken).ConfigureAwait(false);
-            lock (_stateLock)
-            {
-                if (capturedRevision > _persistedDedupRev)
-                    _persistedDedupRev = capturedRevision;
-            }
-        }
-        finally
-        {
-            _persistLock.Release();
-        }
-    }
+                using var fileLock = await OwnerOnlyAtomicFile.AcquireLockAsync(path, token).ConfigureAwait(false);
+                await OwnerOnlyAtomicFile.WriteJsonAsync(path, document, DshChannelsJsonContext.Default.ChannelDedupDocument, token).ConfigureAwait(false);
+            },
+            cancellationToken);
 
     private string? BindingsFilePath()
         => _channelsDirectory is null ? null : Path.Combine(_channelsDirectory, BindingsFileName);

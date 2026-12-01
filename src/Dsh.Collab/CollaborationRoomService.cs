@@ -81,7 +81,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         await _persistLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            using var fileLock = await CollabStorage.AcquireLockAsync(LockFilePath(), cancellationToken).ConfigureAwait(false);
+            using var fileLock = await OwnerOnlyAtomicFile.AcquireLockFileAsync(LockFilePath(), cancellationToken, timeout: TimeSpan.FromSeconds(15)).ConfigureAwait(false);
             CollabRoomsDocument snapshot;
             lock (_stateLock)
             {
@@ -105,7 +105,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         _persistLock.Wait();
         try
         {
-            using var fileLock = CollabStorage.AcquireLock(LockFilePath());
+            using var fileLock = OwnerOnlyAtomicFile.AcquireLockFile(LockFilePath(), timeout: TimeSpan.FromSeconds(15));
             lock (_stateLock)
             {
                 ReloadRoomsFromDiskLocked();
@@ -123,7 +123,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         _persistLock.Wait();
         try
         {
-            using var fileLock = CollabStorage.AcquireLock(LockFilePath());
+            using var fileLock = OwnerOnlyAtomicFile.AcquireLockFile(LockFilePath(), timeout: TimeSpan.FromSeconds(15));
             lock (_stateLock)
             {
                 ReloadRoomsFromDiskLocked();
@@ -163,7 +163,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         await _persistLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            using var fileLock = await CollabStorage.AcquireLockAsync(LockFilePath(), cancellationToken).ConfigureAwait(false);
+            using var fileLock = await OwnerOnlyAtomicFile.AcquireLockFileAsync(LockFilePath(), cancellationToken, timeout: TimeSpan.FromSeconds(15)).ConfigureAwait(false);
             CollabRoomsDocument snapshot;
             lock (_stateLock)
             {
@@ -196,7 +196,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         await _persistLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            using var fileLock = await CollabStorage.AcquireLockAsync(LockFilePath(), cancellationToken).ConfigureAwait(false);
+            using var fileLock = await OwnerOnlyAtomicFile.AcquireLockFileAsync(LockFilePath(), cancellationToken, timeout: TimeSpan.FromSeconds(15)).ConfigureAwait(false);
             CollabRoomsDocument snapshot;
             lock (_stateLock)
             {
@@ -255,7 +255,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         await _persistLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            using var fileLock = await CollabStorage.AcquireLockAsync(LockFilePath(), cancellationToken).ConfigureAwait(false);
+            using var fileLock = await OwnerOnlyAtomicFile.AcquireLockFileAsync(LockFilePath(), cancellationToken, timeout: TimeSpan.FromSeconds(15)).ConfigureAwait(false);
             CollabRoomsDocument? snapshot = null;
             var revoked = false;
             lock (_stateLock)
@@ -296,7 +296,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         await _persistLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            using var fileLock = await CollabStorage.AcquireLockAsync(LockFilePath(), cancellationToken).ConfigureAwait(false);
+            using var fileLock = await OwnerOnlyAtomicFile.AcquireLockFileAsync(LockFilePath(), cancellationToken, timeout: TimeSpan.FromSeconds(15)).ConfigureAwait(false);
             CollabRoomsDocument snapshot;
             lock (_stateLock)
             {
@@ -346,7 +346,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         await _persistLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            using var fileLock = await CollabStorage.AcquireLockAsync(LockFilePath(), cancellationToken).ConfigureAwait(false);
+            using var fileLock = await OwnerOnlyAtomicFile.AcquireLockFileAsync(LockFilePath(), cancellationToken, timeout: TimeSpan.FromSeconds(15)).ConfigureAwait(false);
             CollabRoomsDocument roomsSnapshot;
             CollabRoomMessagesDocument messagesSnapshot;
             lock (_stateLock)
@@ -400,7 +400,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         _persistLock.Wait();
         try
         {
-            using var fileLock = CollabStorage.AcquireLock(LockFilePath());
+            using var fileLock = OwnerOnlyAtomicFile.AcquireLockFile(LockFilePath(), timeout: TimeSpan.FromSeconds(15));
             lock (_stateLock)
             {
                 ReloadRoomsFromDiskLocked();
@@ -427,7 +427,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         _persistLock.Wait();
         try
         {
-            using var fileLock = CollabStorage.AcquireLock(LockFilePath());
+            using var fileLock = OwnerOnlyAtomicFile.AcquireLockFile(LockFilePath(), timeout: TimeSpan.FromSeconds(15));
             lock (_stateLock)
             {
                 ReloadRoomsFromDiskLocked();
@@ -447,7 +447,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         _persistLock.Wait();
         try
         {
-            using var fileLock = CollabStorage.AcquireLock(LockFilePath());
+            using var fileLock = OwnerOnlyAtomicFile.AcquireLockFile(LockFilePath(), timeout: TimeSpan.FromSeconds(15));
             lock (_stateLock)
             {
                 ReloadRoomsFromDiskLocked();
@@ -801,7 +801,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
     {
         if (RoomsFilePath() is null)
             return;
-        using var fileLock = CollabStorage.AcquireLock(LockFilePath());
+        using var fileLock = OwnerOnlyAtomicFile.AcquireLockFile(LockFilePath(), timeout: TimeSpan.FromSeconds(15));
         lock (_stateLock)
             ReloadRoomsFromDiskLocked();
     }
@@ -810,7 +810,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
     {
         if (RoomsFilePath() is not { } roomsPath)
             return;
-        var doc = CollabStorage.ReadJson(roomsPath, DshCollabJsonContext.Default.CollabRoomsDocument);
+        var doc = OwnerOnlyAtomicFile.ReadJson(roomsPath, DshCollabJsonContext.Default.CollabRoomsDocument);
         if (doc is null)
             return;
         HashSet<RoomId> present = [];
@@ -843,7 +843,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         if (MessagesFilePath(state.Room.Id) is not { } path)
             return;
         state.Messages.Clear();
-        var doc = CollabStorage.ReadJson(path, DshCollabJsonContext.Default.CollabRoomMessagesDocument);
+        var doc = OwnerOnlyAtomicFile.ReadJson(path, DshCollabJsonContext.Default.CollabRoomMessagesDocument);
         if (doc is null)
             return;
         state.Messages.AddRange(doc.Messages.OrderBy(msg => msg.Seq));
@@ -854,13 +854,13 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
     private async Task PersistRoomsAsync(CollabRoomsDocument document, CancellationToken cancellationToken)
     {
         if (RoomsFilePath() is { } path)
-            await CollabStorage.WriteJsonAtomicAsync(path, document, DshCollabJsonContext.Default.CollabRoomsDocument, cancellationToken).ConfigureAwait(false);
+            await OwnerOnlyAtomicFile.WriteJsonAsync(path, document, DshCollabJsonContext.Default.CollabRoomsDocument, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task PersistMessagesAsync(CollabRoomMessagesDocument document, CancellationToken cancellationToken)
     {
         if (MessagesFilePath(document.RoomId) is { } path)
-            await CollabStorage.WriteJsonAtomicAsync(path, document, DshCollabJsonContext.Default.CollabRoomMessagesDocument, cancellationToken).ConfigureAwait(false);
+            await OwnerOnlyAtomicFile.WriteJsonAsync(path, document, DshCollabJsonContext.Default.CollabRoomMessagesDocument, cancellationToken).ConfigureAwait(false);
     }
 
     private string? LockFilePath()
