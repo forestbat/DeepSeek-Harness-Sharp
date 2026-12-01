@@ -115,6 +115,37 @@ public sealed class Inbox : IDisposable
         }
     }
 
+    public int NextTurnCount
+    {
+        get
+        {
+            lock (_gate)
+                return _nextTurn.Count;
+        }
+    }
+
+    public int NextStepCount
+    {
+        get
+        {
+            lock (_gate)
+                return _nextStep.Count;
+        }
+    }
+
+    public IReadOnlyList<UserMessage> SnapshotPending()
+    {
+        lock (_gate)
+        {
+            if (_nextTurn.Count == 0 && _nextStep.Count == 0)
+                return [];
+            List<UserMessage> snapshot = new(_nextTurn.Count + _nextStep.Count);
+            snapshot.AddRange(_nextTurn);
+            snapshot.AddRange(_nextStep);
+            return snapshot;
+        }
+    }
+
     public IReadOnlyList<UserMessage> NextTurn
     {
         get

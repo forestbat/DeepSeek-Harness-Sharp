@@ -58,6 +58,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
     private readonly RuntimeContextProjection _runtimeContext;
     private readonly SystemPromptProjection _systemPrompt;
     private readonly ConcurrentDictionary<MessageId, MessageAttribution> _attributions = [];
+    private volatile MessageAttribution? _activeTurnAttribution;
     private readonly Action<Session, SessionEvent> _onSessionAppended;
     private PromptAssembly? _pendingAssembly;
     private string? _pendingReminder;
@@ -181,7 +182,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
     private void OnSessionAppended(Session session, SessionEvent sessionEvent)
     {
         if (sessionEvent.Type == "approval/asked")
-            _ = PublishRuntimeEventAsync(AgentRuntimeEventKind.ApprovalRequested, $"Approval requested in session {session.Id}", AgentTurnAttribution.Current?.CorrelationId);
+            _ = PublishRuntimeEventAsync(AgentRuntimeEventKind.ApprovalRequested, $"Approval requested in session {session.Id}", _activeTurnAttribution?.CorrelationId ?? AgentTurnAttribution.Current?.CorrelationId);
     }
 
     private async Task PublishRuntimeEventAsync(AgentRuntimeEventKind kind, string summary, string? correlationId = null, string? detail = null)
@@ -531,6 +532,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
         }
         phase.Turn = turn;
         var initialAttribution = PeekPendingAttribution();
+        _activeTurnAttribution = initialAttribution;
         await PublishRuntimeEventAsync(AgentRuntimeEventKind.TurnStarted, $"Turn {turn} started", initialAttribution?.CorrelationId);
         var target = InboxTargets.NextTurn;
         try
@@ -550,6 +552,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
                 {
                     attributionScope?.Dispose();
                     activeAttribution = stepAttribution;
+                    _activeTurnAttribution = activeAttribution;
                     attributionScope = AgentTurnAttribution.Enter(activeAttribution);
                 }
                 if (turnEnds is not null && enter.Messages.Count == 0)
@@ -588,12 +591,12 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
                     Session.Append(new StepEndPayload(turn, step));
                 }
                 signal.ThrowIfCancellationRequested();
-                if (turnEnds is not null && Inbox.NextStep.Count == 0)
+                if (turnEnds is not null && Inbox.NextStepCount == 0)
                 {
                     await Dispatch.Serial(new AgentTurnStoppingNotification(new AgentTurnStoppingPayload(this, turn, signal)));
                     signal.ThrowIfCancellationRequested();
                 }
-                if (turnEnds is not null && Inbox.NextStep.Count == 0)
+                if (turnEnds is not null && Inbox.NextStepCount == 0)
                     break;
                 target = InboxTargets.NextStep;
             }
@@ -633,6 +636,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
                 _ => (AgentRuntimeEventKind.TurnFailed, $"Turn {turn} ended", "unknown"),
             };
             await PublishRuntimeEventAsync(eventKind, summary, activeAttribution?.CorrelationId ?? initialAttribution?.CorrelationId, detail);
+            _activeTurnAttribution = null;
             attributionScope?.Dispose();
         }
         if (!Inbox.HasPending)

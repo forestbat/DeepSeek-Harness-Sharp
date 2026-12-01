@@ -102,11 +102,13 @@
   - 携带未知 `contextId` 的续接请求直接返回 JSON-RPC `InvalidParams` 错误，**禁止静默新建空会话**伪装成续聊成功；
   - 客户端绑定校验：由某外部客户端认证/创建的 `contextId` 仅允许同一绑定主体续接或查询，防止通过猜测 `SessionId`/`AgentId` 向他人会话注入内容。
 - 客户端与工具复用统一上下文映射规则（`A2aContextMapping` / `Ma2aTaskMapping`）：仅在复用同一 `SessionId` 或显式传入既有 `context_id`/`task_id` 时延续会话，不将随机新建 `AgentId` 误传作历史 `contextId`。
+- `A2aRemoteClient.SendAsync` 默认携带 `ReturnImmediately = true` 获取服务端 `taskId` 后再按需等待或取消，以便在调用方 `CancellationToken` 触发时立即发送 `CancelTask` 而非阻塞在单次长连接 POST 中。
 
 ---
 
 ## 5. 状态变更与完成通知模型
 
+- `Session.Append` 在多写者并发时由持有排空权（drainer）的调用线程串行排空已提交事件并派发 `Appended` 订阅者；因此 `AgentLoopAgent` 通过实例字段 `_activeTurnAttribution` 显式携带回合相关性，不在 `Session.Appended` 回调中假设 `AsyncLocal` 与当前回合线程一致。
 - 目标模型为**事件驱动完成通知，取消热循环轮询**：
   - 本地后端通过 `IAgentMessageBus.Subscribe` 监听 `TurnCompleted`/`TurnFailed` 或会话回合结束事件触发句柄完成；
   - 远端后端在支持推送或连接状态回调时由推送驱动本地缓存快照更新，`GetStatusAsync` 默认读取或按需低频刷新，不再以 `50ms` 紧循环叠加内层 `250ms/300ms` 轮询放大 RPC 次数。

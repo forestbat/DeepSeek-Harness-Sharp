@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Collections.Immutable;
 using System.Diagnostics;
 using Dsh.Runtime;
 using Dsh.Llm;
@@ -52,9 +54,9 @@ public sealed class AgentRegistry(Context ctx) : Service(ctx, ServiceName)
     private static readonly AsyncLocal<IAgent?> InitiatorSlot = new();
 
     private readonly Lock _gate = new();
-    private readonly Dictionary<SessionId, IAgent> _agents = [];
-    private readonly Dictionary<SessionId, IAgent> _owners = [];
-    private readonly Dictionary<AgentId, List<IAgent>> _byAgent = [];
+    private readonly ConcurrentDictionary<SessionId, IAgent> _agents = [];
+    private readonly ConcurrentDictionary<SessionId, IAgent> _owners = [];
+    private readonly ConcurrentDictionary<AgentId, ImmutableArray<IAgent>> _byAgent = [];
     private AgentLoop? _factory;
 
     public IAgent? CurrentInitiator() => InitiatorSlot.Value;
@@ -132,72 +134,54 @@ public sealed class AgentRegistry(Context ctx) : Service(ctx, ServiceName)
     {
         lock (_gate)
         {
-            if (_agents.ContainsKey(agent.Id))
+            if (!_agents.TryAdd(agent.Id, agent))
                 throw new InvalidOperationException($"agent \"{agent.Id}\" is already registered");
-            _agents[agent.Id] = agent;
             if (owner is not null)
                 _owners[agent.Id] = owner;
-            if (!_byAgent.TryGetValue(agent.AgentId, out var list))
-            {
-                list = [];
-                _byAgent[agent.AgentId] = list;
-            }
-            list.Add(agent);
+            _byAgent.AddOrUpdate(
+                agent.AgentId,
+                static (_, added) => [added],
+                static (_, existing, added) => existing.Add(added),
+                agent);
         }
         Ctx.Emit(new AgentCreatedNotification(agent));
     }
 
     public IAgent? Get(SessionId id)
-    {
-        lock (_gate)
-            return _agents.TryGetValue(id, out var agent) ? agent : null;
-    }
+        => _agents.GetValueOrDefault(id);
 
     public IAgent? GetByAgent(AgentId agentId)
-    {
-        lock (_gate)
-            return _byAgent.TryGetValue(agentId, out var list) && list.Count > 0 ? list[^1] : null;
-    }
+        => _byAgent.TryGetValue(agentId, out var list) && list.Length > 0 ? list[^1] : null;
 
     public IReadOnlyList<IAgent> ListByAgent(AgentId agentId)
-    {
-        lock (_gate)
-            return _byAgent.TryGetValue(agentId, out var list) ? [.. list] : [];
-    }
+        => _byAgent.TryGetValue(agentId, out var list) ? list : [];
 
     public IReadOnlyList<IAgent> List()
-    {
-        lock (_gate)
-            return [.. _agents.Values];
-    }
+        => [.. _agents.Values];
 
     public void Remove(SessionId id) => Unregister(id);
 
     public bool IsOwnedBy(SessionId id, IAgent owner)
-    {
-        lock (_gate)
-            return _owners.TryGetValue(id, out var existing) && ReferenceEquals(existing, owner);
-    }
+        => _owners.TryGetValue(id, out var existing) && ReferenceEquals(existing, owner);
 
     public IReadOnlyList<IAgent> Roots()
-    {
-        lock (_gate)
-            return [.. _agents.Values.Where(agent => !_owners.ContainsKey(agent.Id))];
-    }
+        => [.. _agents.Values.Where(agent => !_owners.ContainsKey(agent.Id))];
 
     private void Unregister(SessionId id)
     {
         IAgent? agent;
         lock (_gate)
         {
-            if (!_agents.Remove(id, out agent))
+            if (!_agents.TryRemove(id, out agent))
                 return;
-            _owners.Remove(id);
+            _owners.TryRemove(id, out _);
             if (_byAgent.TryGetValue(agent.AgentId, out var list))
             {
-                list.Remove(agent);
-                if (list.Count == 0)
-                    _byAgent.Remove(agent.AgentId);
+                var updated = list.Remove(agent);
+                if (updated.IsEmpty)
+                    _byAgent.TryRemove(agent.AgentId, out _);
+                else
+                    _byAgent[agent.AgentId] = updated;
             }
         }
         Ctx.Emit(new AgentDisposedNotification(agent));
