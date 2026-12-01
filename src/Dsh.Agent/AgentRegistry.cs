@@ -57,6 +57,7 @@ public sealed class AgentRegistry(Context ctx) : Service(ctx, ServiceName)
     private readonly ConcurrentDictionary<SessionId, IAgent> _agents = [];
     private readonly ConcurrentDictionary<SessionId, IAgent> _owners = [];
     private readonly ConcurrentDictionary<AgentId, ImmutableArray<IAgent>> _byAgent = [];
+    private IAgent[] _orderedAgents = [];
     private AgentLoop? _factory;
 
     public IAgent? CurrentInitiator() => InitiatorSlot.Value;
@@ -143,6 +144,7 @@ public sealed class AgentRegistry(Context ctx) : Service(ctx, ServiceName)
                 static (_, added) => [added],
                 static (_, existing, added) => existing.Add(added),
                 agent);
+            Volatile.Write(ref _orderedAgents, [.. _orderedAgents, agent]);
         }
         Ctx.Emit(new AgentCreatedNotification(agent));
     }
@@ -157,7 +159,7 @@ public sealed class AgentRegistry(Context ctx) : Service(ctx, ServiceName)
         => _byAgent.TryGetValue(agentId, out var list) ? list : [];
 
     public IReadOnlyList<IAgent> List()
-        => [.. _agents.Values];
+        => Volatile.Read(ref _orderedAgents);
 
     public void Remove(SessionId id) => Unregister(id);
 
@@ -165,7 +167,7 @@ public sealed class AgentRegistry(Context ctx) : Service(ctx, ServiceName)
         => _owners.TryGetValue(id, out var existing) && ReferenceEquals(existing, owner);
 
     public IReadOnlyList<IAgent> Roots()
-        => [.. _agents.Values.Where(agent => !_owners.ContainsKey(agent.Id))];
+        => [.. Volatile.Read(ref _orderedAgents).Where(agent => !_owners.ContainsKey(agent.Id))];
 
     private void Unregister(SessionId id)
     {
@@ -183,6 +185,7 @@ public sealed class AgentRegistry(Context ctx) : Service(ctx, ServiceName)
                 else
                     _byAgent[agent.AgentId] = updated;
             }
+            Volatile.Write(ref _orderedAgents, [.. _orderedAgents.Where(existing => !ReferenceEquals(existing, agent))]);
         }
         Ctx.Emit(new AgentDisposedNotification(agent));
     }
