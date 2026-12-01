@@ -234,7 +234,7 @@ public sealed class V050EndToEndScenarioTests
             // Signed Slack webhook wakes the suspended Personal Assistant.
             var slackPayload = """{"type":"event_callback","event":{"type":"message","channel":"C_LAB_OPS","user":"U_OWNER","text":"summarize ci","ts":"1700000000.1","thread_ts":"1700000000.1"}}""";
             var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
-            var slackSig = ComputeHmacHex("slack-signing-secret", $"v0:{ts}:{slackPayload}");
+            var slackSig = V050TestHelpers.ComputeHmacHex("slack-signing-secret", $"v0:{ts}:{slackPayload}");
             using var slackRequest = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{webhookPort}/webhooks/slack")
             {
                 Content = new StringContent(slackPayload, Encoding.UTF8, "application/json"),
@@ -420,13 +420,5 @@ public sealed class V050EndToEndScenarioTests
         {
             TempTree.Delete(root);
         }
-    }
-
-    private static string ComputeHmacHex(string secret, string payload)
-    {
-        var key = Encoding.UTF8.GetBytes(secret);
-        var data = Encoding.UTF8.GetBytes(payload);
-        var hash = HMACSHA256.HashData(key, data);
-        return Convert.ToHexStringLower(hash);
     }
 }

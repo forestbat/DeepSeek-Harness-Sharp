@@ -665,7 +665,7 @@ public sealed class MeshHostAndGuiTests
         ];
         private readonly ConcurrentDictionary<string, AgentTrustRecord> _trust = new(StringComparer.Ordinal);
 
-        public IDisposable RegisterProvider(IAgentDiscoveryProvider provider) => new Noop();
+        public IDisposable RegisterProvider(IAgentDiscoveryProvider provider) => V050TestHelpers.NoopDisposable;
         public Task<IReadOnlyList<DiscoveredAgentCard>> DiscoverAsync(string? query = null, CancellationToken cancellationToken = default)
             => Task.FromResult<IReadOnlyList<DiscoveredAgentCard>>(
                 string.IsNullOrWhiteSpace(query)
@@ -691,8 +691,6 @@ public sealed class MeshHostAndGuiTests
             _trust[cardId] = record;
             return record;
         }
-
-        private sealed class Noop : IDisposable { public void Dispose() { } }
     }
 
     private sealed class InMemoryChannelRouter : IExternalChannelRouter
@@ -703,7 +701,7 @@ public sealed class MeshHostAndGuiTests
             new("trig-1", "CI Failure", "webhook", "ci.failed", AgentId.Create("agent-ci"), "Investigate failure"),
         ];
 
-        public IDisposable RegisterAdapter(IExternalChannelAdapter adapter) => new Noop();
+        public IDisposable RegisterAdapter(IExternalChannelAdapter adapter) => V050TestHelpers.NoopDisposable;
         public ChannelBinding Bind(ChannelBinding binding) { _bindings.Add(binding); return binding; }
         public bool Unbind(string bindingId) => _bindings.RemoveAll(b => b.BindingId == bindingId) > 0;
         public IReadOnlyList<ChannelBinding> ListBindings() => [.. _bindings];
@@ -713,7 +711,6 @@ public sealed class MeshHostAndGuiTests
         public bool RemoveTrigger(string ruleId) => _triggers.RemoveAll(t => t.RuleId == ruleId) > 0;
         public IReadOnlyList<AutomationTriggerRule> ListTriggers() => [.. _triggers];
         public Task<int> FireTriggerAsync(string sourceKind, string eventName, string payloadSummary, CancellationToken cancellationToken = default) => Task.FromResult(0);
-        private sealed class Noop : IDisposable { public void Dispose() { } }
     }
 }
 

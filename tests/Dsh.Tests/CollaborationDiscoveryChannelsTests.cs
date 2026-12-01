@@ -628,7 +628,7 @@ public sealed class CollaborationDiscoveryChannelsTests
         }
 
         // 2. GitHub: signed request wakes ciAgent + triggers watchdogAgent.
-        var ghSig = "sha256=" + ComputeHmacHex("super-github-secret", ghBody);
+        var ghSig = "sha256=" + V050TestHelpers.ComputeHmacHex("super-github-secret", ghBody);
         using (var ghReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/webhooks/github")
         {
             Content = new StringContent(ghBody, Encoding.UTF8, "application/json"),
@@ -647,7 +647,7 @@ public sealed class CollaborationDiscoveryChannelsTests
         // 3. Slack: url_verification + signed event_callback + outbound HTTP reply.
         var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
         var slackChallengeBody = """{"type":"url_verification","challenge":"challenge-xyz"}""";
-        var slackChallengeSig = "v0=" + ComputeHmacHex("super-slack-secret", $"v0:{ts}:{slackChallengeBody}");
+        var slackChallengeSig = "v0=" + V050TestHelpers.ComputeHmacHex("super-slack-secret", $"v0:{ts}:{slackChallengeBody}");
         using (var challengeReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/webhooks/slack")
         {
             Content = new StringContent(slackChallengeBody, Encoding.UTF8, "application/json"),
@@ -662,7 +662,7 @@ public sealed class CollaborationDiscoveryChannelsTests
         }
 
         var slackEventBody = """{"type":"event_callback","event_id":"Ev001","event":{"type":"app_mention","user":"U777","text":"deploy status?","channel":"C12345","ts":"1700000.100"}}""";
-        var slackEventSig = "v0=" + ComputeHmacHex("super-slack-secret", $"v0:{ts}:{slackEventBody}");
+        var slackEventSig = "v0=" + V050TestHelpers.ComputeHmacHex("super-slack-secret", $"v0:{ts}:{slackEventBody}");
         using (var eventReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/webhooks/slack")
         {
             Content = new StringContent(slackEventBody, Encoding.UTF8, "application/json"),
@@ -701,7 +701,7 @@ public sealed class CollaborationDiscoveryChannelsTests
 
         // 4. Slack stale timestamp (>300s) rejected with 401.
         var staleTs = DateTimeOffset.UtcNow.AddMinutes(-10).ToUnixTimeSeconds().ToString();
-        var staleSig = "v0=" + ComputeHmacHex("super-slack-secret", $"v0:{staleTs}:{slackEventBody}");
+        var staleSig = "v0=" + V050TestHelpers.ComputeHmacHex("super-slack-secret", $"v0:{staleTs}:{slackEventBody}");
         using (var staleReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/webhooks/slack")
         {
             Content = new StringContent(slackEventBody, Encoding.UTF8, "application/json"),
@@ -1118,7 +1118,7 @@ public sealed class CollaborationDiscoveryChannelsTests
 
         // Stale x-signature-timestamp on Discord returns 401.
         var dcPayload = Encoding.UTF8.GetBytes("""{"channel_id":"chan-1","content":"hello without id"}""");
-        var dcSig = "sha256=" + ComputeHmacHex("dc-secret-val", Encoding.UTF8.GetString(dcPayload));
+        var dcSig = "sha256=" + V050TestHelpers.ComputeHmacHex("dc-secret-val", Encoding.UTF8.GetString(dcPayload));
         var staleTimestamp = (clock.GetUtcNow().ToUnixTimeSeconds() - 600).ToString();
         var staleDiscordResult = await discord.HandleInboundAsync(
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -1148,11 +1148,5 @@ public sealed class CollaborationDiscoveryChannelsTests
         public string Name => "mutable-test";
         public IReadOnlyList<DiscoveredAgentCard> Cards { get; set; } = initialCards;
         public Task<IReadOnlyList<DiscoveredAgentCard>> DiscoverAsync(CancellationToken cancellationToken = default) => Task.FromResult(Cards);
-    }
-
-    private static string ComputeHmacHex(string secret, string payload)
-    {
-        var hash = HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), Encoding.UTF8.GetBytes(payload));
-        return Convert.ToHexStringLower(hash);
     }
 }

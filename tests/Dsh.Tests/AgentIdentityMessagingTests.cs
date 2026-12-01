@@ -1,4 +1,3 @@
-using System.Net;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -12,10 +11,6 @@ using Dsh.Runtime;
 using Dsh.Schedule;
 using Dsh.Subprocess;
 using Dsh.Tools;
-using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Http;
-using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Time.Testing;
 
 namespace Dsh.Tests;
@@ -29,169 +24,10 @@ public sealed class AgentIdentityMessagingTests : IDisposable
 
     public void Dispose() => TempTree.Delete(_root);
 
-    private sealed class MockDeepSeekServer : IAsyncDisposable
-    {
-        private readonly WebApplication _application;
-        private readonly Func<string, IReadOnlyList<string>> _script;
-
-        private MockDeepSeekServer(Func<string, IReadOnlyList<string>> script)
-        {
-            _script = script;
-            var builder = WebApplication.CreateSlimBuilder();
-            builder.Logging.ClearProviders();
-            builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
-            _application = builder.Build();
-            _application.Run(Serve);
-        }
-
-        public static async Task<MockDeepSeekServer> StartAsync(Func<string, IReadOnlyList<string>> script)
-        {
-            var server = new MockDeepSeekServer(script);
-            try
-            {
-                await server._application.StartAsync(TestContext.Current.CancellationToken);
-                server.Port = new Uri(server._application.Urls.Single()).Port;
-                return server;
-            }
-            catch
-            {
-                await server.DisposeAsync();
-                throw;
-            }
-        }
-
-        public int Port { get; private set; }
-        public string BaseUrl => $"http://127.0.0.1:{Port}";
-        public List<string> RequestBodies { get; } = [];
-
-        private async Task Serve(HttpContext context)
-        {
-            using var reader = new StreamReader(context.Request.Body);
-            var body = await reader.ReadToEndAsync(context.RequestAborted);
-            lock (RequestBodies)
-                RequestBodies.Add(body);
-            context.Response.ContentType = "text/event-stream";
-            foreach (var line in _script(body))
-            {
-                var bytes = Encoding.UTF8.GetBytes($"{line}\n");
-                await context.Response.Body.WriteAsync(bytes, context.RequestAborted);
-                await context.Response.Body.FlushAsync(context.RequestAborted);
-            }
-        }
-
-        public ValueTask DisposeAsync() => _application.DisposeAsync();
-    }
-
-    private sealed class RuntimeHarness : IDisposable
-    {
-        private readonly List<IDisposable> _disposables = [];
-
-        public Context Ctx { get; } = new();
-        public HarnessHome Home { get; }
-        public DshPaths Paths { get; }
-        public SessionStore Sessions { get; }
-        public ToolRuntime Tools { get; }
-        public AgentRegistry Agents { get; }
-        public JsonlSessionPersistence SessionPersistence { get; }
-        public JsonAgentProfileStore ProfileStore { get; }
-        public JsonOfflineMailboxStore MailboxStore { get; }
-        public PersistentAgentManager Manager { get; }
-        public AgentMessageBus Bus { get; }
-        public AgentExecutionRouter Router { get; }
-        public string WorkspaceDir { get; }
-
-        public RuntimeHarness(string root, string? llmBaseUrl = null)
-        {
-            Home = HarnessHome.Resolve(Path.Combine(root, "home"));
-            WorkspaceDir = Path.Combine(root, "workspace");
-            Directory.CreateDirectory(Home.Root);
-            Directory.CreateDirectory(WorkspaceDir);
-            Paths = DshPaths.Default(Home.Root);
-            Ctx.SetOwn(DshPaths.PropName, Paths);
-            Ctx.SetOwn("harnessOptions", new HarnessOptions(Home));
-
-            Sessions = new SessionStore(Ctx);
-            _ = new SessionProjectionRegistry(Ctx);
-            _ = new SystemPrompt(Ctx, new SystemPromptConfig());
-            Tools = new ToolRuntime(Ctx);
-            var llm = new LlmRuntime(Ctx);
-            Agents = new AgentRegistry(Ctx);
-
-            SessionPersistence = new JsonlSessionPersistence(Paths.SessionsPath);
-            Ctx.Provide(ISessionPersistence.ServiceName, SessionPersistence);
-            _disposables.Add(SessionPersistence);
-            _disposables.Add(Dsh.Persistence.Plugin.WirePersistence(Ctx, SessionPersistence));
-
-            var agentsRoot = Paths.Path("agents");
-            ProfileStore = new JsonAgentProfileStore(Ctx, agentsRoot);
-            MailboxStore = new JsonOfflineMailboxStore(Ctx, agentsRoot);
-
-            _ = new AgentLoop(Ctx, persistenceFor: _ => SessionPersistence);
-            Manager = new PersistentAgentManager(Ctx);
-            _disposables.Add(Manager);
-            Bus = new AgentMessageBus(Ctx);
-            Router = new AgentExecutionRouter(Ctx);
-            _disposables.Add(AgentCoordinationTools.Register(Ctx));
-
-            if (llmBaseUrl is not null)
-            {
-                var connection = new Dsh.Llm.DeepSeek.DeepSeekConnectionOptions(
-                    llmBaseUrl,
-                    "TEST_KEY",
-                    new Dsh.Llm.DeepSeek.RequestDefaults(),
-                    Dsh.Llm.DeepSeek.DeepSeekConnectionOptions.DefaultMaxTokens,
-                    Dsh.Llm.DeepSeek.DeepSeekConnectionOptions.DefaultContextWindowValue,
-                    [new ProviderModelSpec("test-model", SystemPromptUpdate: SystemPromptUpdateModes.InHistory)],
-                    new Dsh.Llm.DeepSeek.DeepSeekModelListing([new Dsh.Llm.DeepSeek.DeepSeekListedModel("test-model")]),
-                    Dsh.Llm.DeepSeek.DeepSeekConnectionOptions.DefaultStreamIdleTimeoutMs,
-                    ResolvedRetryPolicy.Resolve(null, "test"));
-                var adapter = new Dsh.Llm.DeepSeek.DeepSeekAdapter("test-provider", new Dsh.Llm.DeepSeek.DeepSeekAdapterOptions
-                {
-                    Options = () => connection,
-                    ResolveCredential = (_, _) => Task.FromResult(new LlmCredential("sk-test", LlmCredentialScheme.Bearer)),
-                    ResolveUserId = () => "test-user",
-                });
-                llm.RegisterAdapter(["test-provider"], adapter);
-            }
-        }
-
-        public void Track(IDisposable disposable) => _disposables.Add(disposable);
-
-        public void Dispose()
-        {
-            for (var index = _disposables.Count - 1; index >= 0; index--)
-                _disposables[index].Dispose();
-        }
-    }
-
-    private static string[] TextSse(string text) =>
-    [
-        """data: {"choices":[{"delta":{"role":"assistant","content":null,"reasoning_content":""}}]}""",
-        "",
-        $$$"""data: {"choices":[{"delta":{"content":{{{JsonSerializer.Serialize(text)}}}}}]}""",
-        "",
-        """data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}""",
-        "",
-        "data: [DONE]",
-        "",
-    ];
-
-    private static string[] ToolCallSse(string callId, string toolName, string argumentsJson) =>
-    [
-        """data: {"choices":[{"delta":{"role":"assistant","content":null,"reasoning_content":""}}]}""",
-        "",
-        $$$$"""data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":{{{{JsonSerializer.Serialize(callId)}}}},"type":"function","function":{"name":{{{{JsonSerializer.Serialize(toolName)}}}},"arguments":{{{{JsonSerializer.Serialize(argumentsJson)}}}}}}]}}]}""",
-        "",
-        """data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}""",
-        "",
-        "data: [DONE]",
-        "",
-    ];
-
     [Fact]
     public async Task MultiSessionPerAgentId_RoutesTargetedAndActiveSessions()
     {
-        using var harness = new RuntimeHarness(_root);
+        using var harness = new V050AgentRuntimeHarness(_root);
         var ct = TestContext.Current.CancellationToken;
 
         var profile = await harness.Manager.CreateAsync(
@@ -247,7 +83,7 @@ public sealed class AgentIdentityMessagingTests : IDisposable
         var agentId = AgentId.Create("agent-persistent-1");
         SessionId initialSessionId;
         {
-            using var harness = new RuntimeHarness(_root);
+            using var harness = new V050AgentRuntimeHarness(_root);
             var ct = TestContext.Current.CancellationToken;
             var profile = await harness.Manager.CreateAsync(
                 new AgentProfileRegistration("worker", AgentId: agentId, Cwd: harness.WorkspaceDir),
@@ -312,7 +148,7 @@ public sealed class AgentIdentityMessagingTests : IDisposable
 
         // Reload from disk with fresh stores and manager, then wake and verify flush.
         {
-            using var reloaded = new RuntimeHarness(_root);
+            using var reloaded = new V050AgentRuntimeHarness(_root);
             var ct = TestContext.Current.CancellationToken;
             var wokenEvents = new List<AgentRuntimeEvent>();
             using var sub = reloaded.Bus.Subscribe(
@@ -357,18 +193,18 @@ public sealed class AgentIdentityMessagingTests : IDisposable
     public async Task LiveMidRunSteerAndFollowup_InjectsWithoutStoppingSession()
     {
         var callCount = 0;
-        await using var server = await MockDeepSeekServer.StartAsync(_ =>
+        await using var server = await V050MockDeepSeekServer.StartAsync(_ =>
         {
             var current = Interlocked.Increment(ref callCount);
             return current switch
             {
-                1 => ToolCallSse("call-hold", "hold_step", "{}"),
-                2 => TextSse("steered ack"),
-                _ => TextSse("followup ack"),
+                1 => V050TestHelpers.ToolCallSse("call-hold", "hold_step", "{}"),
+                2 => V050TestHelpers.TextSse("steered ack"),
+                _ => V050TestHelpers.TextSse("followup ack"),
             };
         });
 
-        using var harness = new RuntimeHarness(_root, server.BaseUrl);
+        using var harness = new V050AgentRuntimeHarness(_root, server.BaseUrl);
         var ct = TestContext.Current.CancellationToken;
         var toolEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseTool = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -458,15 +294,15 @@ public sealed class AgentIdentityMessagingTests : IDisposable
         var externalTarget = Path.Combine(_root, "workspace", "external-blocked.txt");
 
         var llmTurn = 0;
-        await using var server = await MockDeepSeekServer.StartAsync(_ =>
+        await using var server = await V050MockDeepSeekServer.StartAsync(_ =>
         {
             var current = Interlocked.Increment(ref llmTurn);
             if (current == 1)
-                return ToolCallSse("call-write-ext", WriteTool.ToolName, JsonSerializer.Serialize(new { file_path = externalTarget, content = "pwned" }));
-            return TextSse("done");
+                return V050TestHelpers.ToolCallSse("call-write-ext", WriteTool.ToolName, JsonSerializer.Serialize(new { file_path = externalTarget, content = "pwned" }));
+            return V050TestHelpers.TextSse("done");
         });
 
-        using var harness = new RuntimeHarness(_root, server.BaseUrl);
+        using var harness = new V050AgentRuntimeHarness(_root, server.BaseUrl);
         var ct = TestContext.Current.CancellationToken;
         await File.WriteAllTextAsync(harness.Home.SettingsFile, "safety:\n  autoApprove: true\n", ct);
         _ = new SafetyPolicySource(harness.Ctx, HarnessSettings.CreatePolicyReader(harness.Home, HarnessSettings.Load(harness.Home)));
@@ -547,8 +383,8 @@ public sealed class AgentIdentityMessagingTests : IDisposable
     [Fact]
     public async Task EventSubscription_WakesSuspendedSupervisorAgent()
     {
-        await using var server = await MockDeepSeekServer.StartAsync(_ => TextSse("worker finished"));
-        using var harness = new RuntimeHarness(_root, server.BaseUrl);
+        await using var server = await V050MockDeepSeekServer.StartAsync(_ => V050TestHelpers.TextSse("worker finished"));
+        using var harness = new V050AgentRuntimeHarness(_root, server.BaseUrl);
         var ct = TestContext.Current.CancellationToken;
 
         var supervisorProfile = await harness.Manager.CreateAsync(
@@ -608,7 +444,7 @@ public sealed class AgentIdentityMessagingTests : IDisposable
     [Fact]
     public async Task ScheduleWakeIndex_WakesSuspendedPersistentAgentWhenDue()
     {
-        using var harness = new RuntimeHarness(_root);
+        using var harness = new V050AgentRuntimeHarness(_root);
         var ct = TestContext.Current.CancellationToken;
         var time = new FakeTimeProvider(BaseTime);
         using var schedules = new ScheduleService(harness.Ctx, time);
@@ -656,42 +492,28 @@ public sealed class AgentIdentityMessagingTests : IDisposable
     [Fact]
     public async Task ExecutionRouterAndCoordinationTools_DispatchAndValidateSchemas()
     {
-        using var harness = new RuntimeHarness(_root);
+        using var harness = new V050AgentRuntimeHarness(_root);
         var ct = TestContext.Current.CancellationToken;
 
-        var targetsResult = await ExecuteTool(harness, "agent_targets", "{}");
+        var targetsResult = await V050TestHelpers.ExecuteToolAsync(harness.Tools, "agent_targets", "{}");
         var targets = targetsResult.GetProperty("targets").EnumerateArray().ToList();
         Assert.Contains(targets, target => target.GetProperty("targetId").GetString() == LocalAgentExecutionBackend.LocalTargetId);
 
-        var spawned = await ExecuteTool(harness, "agent_spawn", """{"name":"tool-worker","wait_for_completion":false}""");
+        var spawned = await V050TestHelpers.ExecuteToolAsync(harness.Tools, "agent_spawn", """{"name":"tool-worker","wait_for_completion":false}""");
         var spawnedId = spawned.GetProperty("agentId").GetString()!;
         Assert.NotEmpty(spawnedId);
 
-        var suspended = await ExecuteTool(harness, "agent_suspend", $$"""{"agent_id":{{JsonSerializer.Serialize(spawnedId)}}}""");
+        var suspended = await V050TestHelpers.ExecuteToolAsync(harness.Tools, "agent_suspend", $$"""{"agent_id":{{JsonSerializer.Serialize(spawnedId)}}}""");
         Assert.True(suspended.GetProperty("suspended").GetBoolean());
         Assert.Null(harness.Agents.GetByAgent(AgentId.Create(spawnedId)));
 
-        var delivered = await ExecuteTool(harness, "agent_message", $$"""{"target_agent_id":{{JsonSerializer.Serialize(spawnedId)}},"body":"wake via message","intent":"task","wake_if_suspended":true}""");
+        var delivered = await V050TestHelpers.ExecuteToolAsync(harness.Tools, "agent_message", $$"""{"target_agent_id":{{JsonSerializer.Serialize(spawnedId)}},"body":"wake via message","intent":"task","wake_if_suspended":true}""");
         Assert.Equal("WokeAndDelivered", delivered.GetProperty("status").GetString());
 
-        var woken = await ExecuteTool(harness, "agent_wake", $$"""{"agent_id":{{JsonSerializer.Serialize(spawnedId)}}}""");
+        var woken = await V050TestHelpers.ExecuteToolAsync(harness.Tools, "agent_wake", $$"""{"agent_id":{{JsonSerializer.Serialize(spawnedId)}}}""");
         Assert.Equal(spawnedId, woken.GetProperty("agentId").GetString());
 
-        var subscribed = await ExecuteTool(harness, "agent_subscribe", $$"""{"publisher_agent_id":{{JsonSerializer.Serialize(spawnedId)}},"kinds":["TurnCompleted"]}""");
+        var subscribed = await V050TestHelpers.ExecuteToolAsync(harness.Tools, "agent_subscribe", $$"""{"publisher_agent_id":{{JsonSerializer.Serialize(spawnedId)}},"kinds":["TurnCompleted"]}""");
         Assert.Equal(spawnedId, subscribed.GetProperty("publisherAgentId").GetString());
-    }
-
-    private static async Task<JsonElement> ExecuteTool(RuntimeHarness harness, string name, string argumentsJson)
-    {
-        var result = await harness.Tools.Execute(new ToolExecutionInput
-        {
-            CallId = ToolCallId.Create($"call-{Guid.NewGuid():N}"),
-            Name = name,
-            Arguments = JsonDocument.Parse(argumentsJson).RootElement,
-            RawArguments = argumentsJson,
-            Signal = TestContext.Current.CancellationToken,
-        });
-        var success = Assert.IsType<ToolExecutionResult.Success>(result);
-        return success.Value;
     }
 }
