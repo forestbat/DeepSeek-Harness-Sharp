@@ -472,6 +472,30 @@ public sealed class CollaborationDiscoveryChannelsTests
     }
 
     [Fact]
+    public async Task CollabRoom_HashesInviteTokensAndForbidsOwnerInvites()
+    {
+        using var home = new TempHome();
+        using var rooms = new CollaborationRoomService(home.CreateContext());
+        var owner = new MessagePrincipal(PrincipalKind.Human, "owner-1", "Owner");
+        var collab = new MessagePrincipal(PrincipalKind.RemoteUser, "collab-2", "Collaborator");
+        var room = await rooms.CreateRoomAsync("Secure Invites", owner, cancellationToken: TestContext.Current.CancellationToken);
+
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            rooms.CreateInviteAsync(room.Id, owner, RoomRole.Owner, cancellationToken: TestContext.Current.CancellationToken));
+
+        var invite = await rooms.CreateInviteAsync(room.Id, owner, RoomRole.Collaborator, cancellationToken: TestContext.Current.CancellationToken);
+        var roomsJson = File.ReadAllText(Path.Combine(home.Root, "collab", "rooms.json"));
+        Assert.DoesNotContain(invite.Token, roomsJson, StringComparison.Ordinal);
+        Assert.Contains("sha256:", roomsJson, StringComparison.Ordinal);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            rooms.RedeemInviteAsync("wrong-token", collab, cancellationToken: TestContext.Current.CancellationToken));
+
+        var joined = await rooms.RedeemInviteAsync(invite.Token, collab, cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Contains(joined.Participants, p => p.PrincipalId == "collab-2" && p.Role == RoomRole.Collaborator);
+    }
+
+    [Fact]
     public async Task Discovery_NeverGrantsTrustAutomaticallyAndSupportsGrantRevoke()
     {
         using var home = new TempHome();

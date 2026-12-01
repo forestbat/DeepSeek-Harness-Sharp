@@ -81,7 +81,7 @@ public static class CollabTools
                 ["role"] = new JsonObject
                 {
                     ["type"] = "string",
-                    ["enum"] = new JsonArray("Owner", "Approver", "Collaborator", "Observer", "AgentParticipant"),
+                    ["enum"] = new JsonArray("Approver", "Collaborator", "Observer", "AgentParticipant"),
                 },
                 ["ttl_seconds"] = new JsonObject { ["type"] = "integer" },
                 ["max_uses"] = new JsonObject { ["type"] = "integer" },

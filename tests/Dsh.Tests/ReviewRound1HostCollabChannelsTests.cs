@@ -47,10 +47,10 @@ public sealed class ReviewRound1HostCollabChannelsTests
         var room = await ownerMesh.CreateRoomAsync("scoped-room", new RoomPolicy(), Ct);
         await rooms.AddAgentAsync(room.Id, new MessagePrincipal(PrincipalKind.Human, room.OwnerPrincipalId, "Owner"), roomAgent.AgentId, roomAgent.Name, Ct);
 
-        // Even an invite with RoomRole.Owner must NOT gain HostAction.Admin or host-wide mutation capabilities.
-        var ownerInvite = await ownerMesh.CreateInviteAsync(room.Id.Value, RoomRole.Owner, cancellationToken: Ct);
+        // Even an invite with RoomRole.Approver must NOT gain HostAction.Admin or host-wide mutation capabilities.
+        var ownerInvite = await ownerMesh.CreateInviteAsync(room.Id.Value, RoomRole.Approver, cancellationToken: Ct);
         await using var invitedOwner = await host.ConnectAsync("invited-owner", principalId: "guest-owner", inviteToken: ownerInvite.Token, cancellationToken: Ct);
-        Assert.Equal(nameof(RoomRole.Owner), invitedOwner.Hello.Role);
+        Assert.Equal(nameof(RoomRole.Approver), invitedOwner.Hello.Role);
         var invitedOwnerMesh = invitedOwner.GetCapability<IWorkspaceMesh>()!;
 
         // Admin RPCs denied.
@@ -170,7 +170,7 @@ public sealed class ReviewRound1HostCollabChannelsTests
 
             var ownerPrincipal = new MessagePrincipal(PrincipalKind.Human, "owner", "Owner");
             var room = await rooms.CreateRoomAsync("git-edit-room", ownerPrincipal, cancellationToken: Ct);
-            var invite = await rooms.CreateInviteAsync(room.Id, ownerPrincipal, RoomRole.Owner, cancellationToken: Ct);
+            var invite = await rooms.CreateInviteAsync(room.Id, ownerPrincipal, RoomRole.Approver, cancellationToken: Ct);
 
             using var pending = new HostPendingDecisions();
             await using var sessions = await HostSessionRegistry.OpenAsync(Path.Combine(dir, "sessions.json"), pending, Ct);

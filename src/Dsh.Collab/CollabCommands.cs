@@ -78,7 +78,7 @@ public static class CollabCommands
             {
                 var parts = rest.Split(' ', StringSplitOptions.RemoveEmptyEntries);
                 if (parts.Length < 2 || !Enum.TryParse<RoomRole>(parts[1], ignoreCase: true, out var role))
-                    return new CommandResult.Error("usage: /room invite <roomId> <Owner|Approver|Collaborator|Observer|AgentParticipant> [ttlSeconds] [maxUses]");
+                    return new CommandResult.Error("usage: /room invite <roomId> <Approver|Collaborator|Observer|AgentParticipant> [ttlSeconds] [maxUses]");
                 TimeSpan? ttl = parts.Length >= 3 && int.TryParse(parts[2], out var seconds) ? TimeSpan.FromSeconds(seconds) : null;
                 var maxUses = parts.Length >= 4 && int.TryParse(parts[3], out var uses) ? uses : 1;
                 var invite = await rooms.CreateInviteAsync(RoomId.Create(parts[0]), actor, role, ttl, maxUses, invocation.Signal).ConfigureAwait(false);

@@ -55,7 +55,7 @@ public sealed class ReviewRound2HostCollabChannelsTests
             var ownerPrincipal = new MessagePrincipal(PrincipalKind.Human, "owner", "Owner");
             var room = await rooms.CreateRoomAsync("room-a", ownerPrincipal, cancellationToken: Ct);
             await rooms.AddAgentAsync(room.Id, ownerPrincipal, roomAgent.AgentId, roomAgent.Name, Ct);
-            var invite = await rooms.CreateInviteAsync(room.Id, ownerPrincipal, RoomRole.Owner, cancellationToken: Ct);
+            var invite = await rooms.CreateInviteAsync(room.Id, ownerPrincipal, RoomRole.Approver, cancellationToken: Ct);
 
             using var pending = new HostPendingDecisions();
             await using var sessions = await HostSessionRegistry.OpenAsync(Path.Combine(dir, "sessions.json"), pending, Ct);
@@ -215,8 +215,8 @@ public sealed class ReviewRound2HostCollabChannelsTests
         var room = await rooms.CreateRoomAsync("r2-f6-room", realOwner, cancellationToken: Ct);
         await rooms.AddAgentAsync(room.Id, realOwner, agentProfile.AgentId, agentProfile.Name, Ct);
 
-        // Even a RoomRole.Owner invite must map to RemoteUser + DelegatedHuman across both room and direct session messaging.
-        var ownerInvite = await rooms.CreateInviteAsync(room.Id, realOwner, RoomRole.Owner, cancellationToken: Ct);
+        // Even a RoomRole.Approver invite must map to RemoteUser + DelegatedHuman across both room and direct session messaging.
+        var ownerInvite = await rooms.CreateInviteAsync(room.Id, realOwner, RoomRole.Approver, cancellationToken: Ct);
         var server = new RemoteHostServer(new RemoteHostServerOptions(Token: "master"), backend);
         var (clientStream, serverStream) = FullDuplexStream.CreatePair();
         var serverTask = server.ServeAsync(serverStream, Ct);

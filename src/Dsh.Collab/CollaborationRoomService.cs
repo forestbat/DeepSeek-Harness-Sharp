@@ -13,6 +13,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
     private const string RoomsFileName = "rooms.json";
     private const string LockFileName = ".collab.lock";
     private const string MessagesDirectoryName = "messages";
+    private const string HashedTokenPrefix = "sha256:";
     private const int InviteTokenByteCount = 24;
     private static readonly TimeSpan DefaultInviteTtl = TimeSpan.FromHours(24);
     public const int MaxMessageBytes = 4 * 1024;
@@ -150,15 +151,18 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(actor.Id);
+        if (role == RoomRole.Owner)
+            throw new ArgumentException("Room invites cannot grant the Owner role.", nameof(role));
         if (maxUses < 1)
             throw new ArgumentOutOfRangeException(nameof(maxUses), "maxUses must be at least 1.");
         var effectiveTtl = ttl ?? DefaultInviteTtl;
         var now = NowMs();
         var expiresAt = now + (long)effectiveTtl.TotalMilliseconds;
-        var invite = new RoomInvite(
+        var plaintextToken = GenerateInviteToken();
+        var storedInvite = new RoomInvite(
             $"inv-{Guid.NewGuid():N}",
             roomId,
-            GenerateInviteToken(),
+            HashInviteToken(plaintextToken),
             role,
             actor.Id,
             now,
@@ -175,11 +179,11 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
                 ReloadRoomsFromDiskLocked();
                 var state = RequireRoomLocked(roomId);
                 AssertCanPerformLocked(state.Room, actor.Id, RoomActions.Invite);
-                state.Invites.Add(invite);
+                state.Invites.Add(storedInvite);
                 snapshot = CaptureRoomsDocumentLocked();
             }
             await PersistRoomsAsync(snapshot, cancellationToken).ConfigureAwait(false);
-            return invite;
+            return storedInvite with { Token = plaintextToken };
         }
         finally
         {
@@ -762,19 +766,27 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
 
     private (RoomState State, int InviteIndex) FindInviteByTokenLocked(string token)
     {
-        var candidateBytes = Encoding.UTF8.GetBytes(token);
+        var candidateBytes = Encoding.UTF8.GetBytes(HashInviteToken(token));
         foreach (var state in _rooms.Values)
         {
             for (var index = 0; index < state.Invites.Count; index++)
             {
-                var expectedBytes = Encoding.UTF8.GetBytes(state.Invites[index].Token);
+                var storedToken = state.Invites[index].Token;
+                if (!storedToken.StartsWith(HashedTokenPrefix, StringComparison.Ordinal))
+                    continue;
+                var expectedBytes = Encoding.UTF8.GetBytes(storedToken);
                 if (expectedBytes.Length == candidateBytes.Length
                     && CryptographicOperations.FixedTimeEquals(expectedBytes, candidateBytes))
+                {
                     return (state, index);
+                }
             }
         }
         throw new InvalidOperationException("Invite token is invalid.");
     }
+
+    private static string HashInviteToken(string token)
+        => $"{HashedTokenPrefix}{Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(token)))}";
 
     private static string GenerateInviteToken()
     {
