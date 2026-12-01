@@ -261,15 +261,11 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         AgentMessageIntent intent,
         CancellationToken cancellationToken)
     {
-        var agents = Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false);
-        var persistent = Ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, false);
         var bus = Ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false);
         var peerSessionId = SessionId.Create(peerKey);
         var peerAgentId = AgentId.Create(peerKey);
 
-        var liveInRegistry = agents?.Get(peerSessionId)
-            ?? agents?.List().FirstOrDefault(agent =>
-                agent.AgentId == peerAgentId || agent.Session.Header.AgentId == peerAgentId);
+        var liveInRegistry = AgentTargetResolver.ResolveLiveAgent(Ctx, peerAgentId, peerSessionId);
         var headlessPeer = liveInRegistry is null ? GetLive(peerSessionId) : null;
 
         if (headlessPeer is not null)
@@ -280,9 +276,7 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
 
         if (bus is not null)
         {
-            var profile = persistent?.Get(peerAgentId)
-                ?? persistent?.List().FirstOrDefault(item =>
-                    item.ActiveSessionId == peerSessionId || item.SessionIds.Contains(peerSessionId));
+            var profile = AgentTargetResolver.ResolveProfile(Ctx, peerAgentId, peerSessionId);
             if (liveInRegistry is null && profile is null)
             {
                 throw new SubagentException(

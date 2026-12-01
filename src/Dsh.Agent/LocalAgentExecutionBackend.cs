@@ -84,12 +84,8 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
             return null;
         }
 
-        var agents = ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false);
         var manager = ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, false);
-
-        var live = (manager?.Get(agentId)?.ActiveSessionId is { } activeSid ? agents?.Get(activeSid) : null)
-            ?? agents?.GetByAgent(agentId);
-        if (live is not null)
+        if (AgentTargetResolver.ResolveLiveAgent(ctx, agentId) is { } live)
             return new LocalAgentExecutionHandle(ctx, live);
 
         if (manager?.Get(agentId) is { BackendKind: AgentBackendKind.Local, State: not AgentLifecycleState.Disposed })
@@ -262,7 +258,7 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
                 priorSteer = _submittedSteer;
                 if (intent == AgentMessageIntent.Steer && agent.Status == AgentStatus.Running)
                 {
-                    capturedSinceSeq = FindOpenTurnStartSeq(agent.Session) ?? agent.Session.Seq;
+                    capturedSinceSeq = AgentTurnOutcomeReader.FindOpenTurnStartSeq(agent.Session) ?? agent.Session.Seq;
                     capturedSteer = true;
                 }
                 else
@@ -279,18 +275,14 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
                 var bus = ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false);
                 if (bus is not null)
                 {
-                    var trust = AgentTurnAttribution.Current?.TrustLevel == MessageTrustLevel.ExternalAgent
-                        ? MessageTrustLevel.ExternalAgent
-                        : MessageTrustLevel.TrustedPeerAgent;
-                    var envelope = new AgentEnvelope(
-                        $"env-{Guid.NewGuid():N}",
+                    var trust = AgentEnvelopeFactory.ResolveAgentTrust(AgentTurnAttribution.Current);
+                    var envelope = AgentEnvelopeFactory.Create(
                         agent.AgentId,
-                        agent.Id,
                         sender ?? new MessagePrincipal(PrincipalKind.System, "execution-router", "LocalAgentExecutionBackend"),
                         trust,
                         intent,
                         message,
-                        CreatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                        targetSessionId: agent.Id);
                     await bus.SendAsync(envelope, cancellationToken).ConfigureAwait(false);
                 }
                 else
@@ -324,25 +316,23 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
             lock (_turnGate)
                 sinceSeq = _submittedSinceSeq;
             var state = agent.Status == AgentStatus.Running ? AgentLifecycleState.Active : AgentLifecycleState.Idle;
-            var turn = ReadTurnOutcome(agent.Session, sinceSeq);
+            var turn = AgentTurnOutcomeReader.ReadTurnOutcome(agent.Session, sinceSeq);
             var completed = sinceSeq is not null
                 ? agent.Status == AgentStatus.Idle && turn.TurnEnded
                 : agent.Status == AgentStatus.Idle;
-            var outcome = completed && turn.TurnEnded
-                ? MapOutcome(turn.Reason)
-                : null;
-            var snapshot = new AgentExecutionSnapshot(
+            var (outcome, _) = completed && turn.TurnEnded
+                ? AgentTurnOutcomeReader.ClassifyTurnEnd(turn.Reason, includeStatusErrorText: false)
+                : (null, null);
+            return Task.FromResult(AgentExecutionSnapshotFactory.Create(
                 agent.AgentId,
                 agent.Id,
                 AgentBackendKind.Local,
                 LocalTargetId,
                 state,
-                Completed: completed,
-                Output: turn.Output,
-                Error: turn.Error,
-                UpdatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                Outcome: outcome);
-            return Task.FromResult(snapshot);
+                completed: completed,
+                output: turn.Output,
+                error: turn.Error,
+                outcome: outcome));
         }
 
         public async Task CancelAsync(CancellationToken cancellationToken = default)
@@ -352,75 +342,5 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
         }
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
-
-        private readonly record struct TurnOutcomeInfo(
-            string? Output,
-            string? Error,
-            bool TurnEnded,
-            TurnEndReason? Reason);
-
-        private static long? FindOpenTurnStartSeq(Session session)
-        {
-            var events = session.ResidentEvents();
-            for (var index = events.Count - 1; index >= 0; index--)
-            {
-                var evt = events[index];
-                if (session.IsReverted(evt.Seq))
-                    continue;
-                if (evt.Data is TurnEndPayload)
-                    return null;
-                if (evt.Data is TurnStartPayload)
-                    return evt.Seq;
-            }
-            return null;
-        }
-
-        private static TurnOutcomeInfo ReadTurnOutcome(Session session, long? sinceSeq)
-        {
-            var fromSeq = sinceSeq is { } minSeq ? Math.Max(session.ResidentFrom, minSeq) : session.ResidentFrom;
-            var events = session.SnapshotEvents(fromSeq);
-            var hasTurn = sinceSeq is null;
-            var seenTurnStart = false;
-            string? output = null;
-            bool turnEnded = false;
-            TurnEndReason? reason = null;
-
-            foreach (var evt in events)
-            {
-                if (session.IsReverted(evt.Seq))
-                    continue;
-                switch (evt.Data)
-                {
-                    case TurnStartPayload:
-                        hasTurn = true;
-                        seenTurnStart = true;
-                        output = null;
-                        turnEnded = false;
-                        reason = null;
-                        break;
-                    case AssistantMessagePayload assistant when hasTurn:
-                        output = string.Concat(assistant.Message.Content.OfType<TextBlock>().Select(block => block.Text));
-                        break;
-                    case TurnEndPayload end when hasTurn:
-                        turnEnded = true;
-                        reason = end.Reason;
-                        break;
-                }
-            }
-
-            if (sinceSeq is not null && !seenTurnStart)
-                return new TurnOutcomeInfo(Output: null, Error: null, TurnEnded: false, Reason: null);
-
-            var error = reason is TurnEndReason.Error turnError ? turnError.Failure.Message : null;
-            return new TurnOutcomeInfo(output, error, turnEnded, reason);
-        }
-
-        private static AgentExecutionOutcome? MapOutcome(TurnEndReason? reason) => reason switch
-        {
-            TurnEndReason.Completed or TurnEndReason.MaxTokens => AgentExecutionOutcome.Completed,
-            TurnEndReason.Aborted or TurnEndReason.Interrupted => AgentExecutionOutcome.Cancelled,
-            TurnEndReason.Error or TurnEndReason.Blocked => AgentExecutionOutcome.Failed,
-            _ => null,
-        };
     }
 }

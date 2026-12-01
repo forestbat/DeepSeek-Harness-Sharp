@@ -423,22 +423,9 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
     }
 
     private AgentId? ResolveSessionAgentId(string sessionId)
-    {
-        if (string.IsNullOrWhiteSpace(sessionId))
-            return null;
-        var sid = SessionId.Create(sessionId);
-        if (Agents is { } agents)
-        {
-            foreach (var profile in agents.List())
-            {
-                if (profile.ActiveSessionId == sid || profile.SessionIds.Contains(sid))
-                    return profile.AgentId;
-            }
-        }
-        if (_ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, strict: false)?.Get(sid) is { } liveAgent)
-            return liveAgent.AgentId;
-        return null;
-    }
+        => string.IsNullOrWhiteSpace(sessionId)
+            ? null
+            : AgentTargetResolver.ResolveSessionAgentId(_ctx, SessionId.Create(sessionId));
 
     private static bool IsActiveAgentParticipant(CollaborationRoom? room, AgentId agentId)
         => MeshAuthorization.IsAgentParticipant(room, agentId);
