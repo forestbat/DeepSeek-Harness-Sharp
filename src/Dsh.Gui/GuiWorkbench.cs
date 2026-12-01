@@ -76,6 +76,7 @@ public sealed class GuiWorkbench : INotifyPropertyChanged, IDisposable
     public event PropertyChangedEventHandler? PropertyChanged;
 
     private const string DefaultPluginIconPath = "M12 2a2.5 2.5 0 0 1 2.5 2.5V6h3A1.5 1.5 0 0 1 19 7.5v3h1.5a2.5 2.5 0 0 1 0 5H19v3a1.5 1.5 0 0 1-1.5 1.5h-3v-1.5a2.5 2.5 0 0 0-5 0V20h-3A1.5 1.5 0 0 1 5 18.5v-3H3.5a2.5 2.5 0 0 1 0-5H5v-3A1.5 1.5 0 0 1 6.5 6h3V4.5A2.5 2.5 0 0 1 12 2Z";
+    private static readonly TimeSpan TeardownWaitTimeout = TimeSpan.FromSeconds(2);
 
     private readonly Lock _gate = new();
     private readonly RegistrationSet<PageRegistration> _pages = new();
@@ -183,7 +184,7 @@ public sealed class GuiWorkbench : INotifyPropertyChanged, IDisposable
                 _templates.Remove(registration);
                 registration.Detach();
             }
-            RefreshUi();
+            RefreshUi(waitForTeardown: true);
         });
     }
 
@@ -254,7 +255,7 @@ public sealed class GuiWorkbench : INotifyPropertyChanged, IDisposable
                 template.Detach();
             _templates.Clear();
         }
-        RefreshUi();
+        RefreshUi(waitForTeardown: true);
     }
 
     private IDisposable RegisterSlot<TContext>(SlotGroup<TContext> group, string id, string? title, Func<TContext, Control> factory)
@@ -281,17 +282,33 @@ public sealed class GuiWorkbench : INotifyPropertyChanged, IDisposable
                 registrations.Remove(id, registration);
                 registration.Detach();
             }
-            RefreshUi();
+            RefreshUi(waitForTeardown: true);
         });
     }
 
-    private void RefreshUi()
+    private void RefreshUi(bool waitForTeardown = false)
     {
         if (Application.Current is null)
             return;
         if (Dispatcher.UIThread.CheckAccess())
         {
             ApplyChangesAndReportFailure();
+            return;
+        }
+        if (waitForTeardown)
+        {
+            try
+            {
+                Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    Interlocked.Exchange(ref _refreshScheduled, 0);
+                    ApplyChangesAndReportFailure();
+                }).GetTask().Wait(TeardownWaitTimeout);
+            }
+            catch (Exception)
+            {
+                // Dispatcher may be shutting down during host teardown; disposal must not throw.
+            }
             return;
         }
         if (Interlocked.Exchange(ref _refreshScheduled, 1) == 0)
