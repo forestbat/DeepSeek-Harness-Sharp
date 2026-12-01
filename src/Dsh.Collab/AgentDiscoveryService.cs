@@ -260,20 +260,19 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
         var now = NowMs();
         var cards = new Dictionary<string, DiscoveredAgentCard>(StringComparer.Ordinal);
 
-        if (Ctx.Get<IAgentDirectoryStore>(IAgentDirectoryStore.ServiceName, false) is { } directory)
-        {
-            foreach (var profile in directory.List())
-            {
-                var card = CardFromProfile(profile, now, "local-directory");
-                cards.TryAdd(card.CardId, card);
-            }
-        }
-
         if (Ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, false) is { } manager)
         {
             foreach (var profile in manager.List())
             {
                 var card = CardFromProfile(profile, now, "persistent-agents");
+                cards.TryAdd(card.CardId, card);
+            }
+        }
+        else if (Ctx.Get<IAgentDirectoryStore>(IAgentDirectoryStore.ServiceName, false) is { } directory)
+        {
+            foreach (var profile in directory.List())
+            {
+                var card = CardFromProfile(profile, now, "local-directory");
                 cards.TryAdd(card.CardId, card);
             }
         }
@@ -302,10 +301,16 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
 
     private AgentProfile? ResolveLocalProfile(AgentId agentId)
     {
-        if (Ctx.Get<IAgentDirectoryStore>(IAgentDirectoryStore.ServiceName, false)?.Get(agentId) is { } stored)
+        var manager = Ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, false);
+        if (manager is not null)
+        {
+            if (manager.Get(agentId) is { } managed)
+                return managed;
+        }
+        else if (Ctx.Get<IAgentDirectoryStore>(IAgentDirectoryStore.ServiceName, false)?.Get(agentId) is { } stored)
+        {
             return stored;
-        if (Ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, false)?.Get(agentId) is { } managed)
-            return managed;
+        }
         var live = Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false)?
             .List()
             .FirstOrDefault(agent => agent.AgentId == agentId || agent.Id.Value == agentId.Value);
