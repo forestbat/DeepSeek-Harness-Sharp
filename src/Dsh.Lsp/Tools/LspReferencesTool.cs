@@ -48,6 +48,8 @@ internal static class LspReferencesTool
         var snapshot = await workspace.GetSnapshotAsync(path, null, exec.Signal).ConfigureAwait(false);
         var includeDeclaration = LspToolSupport.Bool(args, "include_declaration", true);
         var documentOnly = string.Equals(LspJson.String(args, "scope"), "document", StringComparison.OrdinalIgnoreCase);
+        // 只在本文件里找高亮时不依赖索引, 服务器加载期间也不会不完整。
+        var pending = documentOnly ? null : workspace.PendingWork(path);
         var locations = documentOnly
             ? (await workspace.GetHighlightsAsync(path, position, exec.Signal).ConfigureAwait(false))
                 .Select(highlight => new LspLocation(snapshot.Document.Uri, highlight.Range))
@@ -62,8 +64,8 @@ internal static class LspReferencesTool
             ["document"] = LspOutlineTool.Document(snapshot),
             ["metadata"] = LspToolSupport.Metadata(
                 documentOnly ? "lsp:documentHighlight" : "lsp:references",
-                more,
-                more ? "result paginated by limit" : null),
+                pending is not null || more,
+                pending ?? (more ? "result paginated by limit" : null)),
             ["scope"] = documentOnly ? "document" : "workspace",
             ["derived"] = documentOnly ? LspToolSupport.Derived("evidence") : null,
             ["references"] = new JsonArray(page.Select((location, index) => (JsonNode?)new JsonObject
@@ -87,7 +89,7 @@ internal static class LspReferencesTool
             return null;
         return syntax.Nodes
             .Where(node => node.Range.Contains(location.Range))
-            .OrderBy(node => node.Range.End.CompareTo(node.Range.Start))
+            .OrderBy(node => node.Range.Span)
             .Select(node => node.Name)
             .FirstOrDefault();
     }

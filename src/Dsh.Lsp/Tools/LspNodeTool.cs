@@ -70,8 +70,7 @@ internal static class LspNodeTool
             : syntax.Nodes
                 .Where(candidate => !ReferenceEquals(candidate, node)
                     && candidate.Range.Contains(node.Range))
-                .OrderByDescending(candidate => candidate.Range.Start.CompareTo(candidate.Range.End) * -1)
-                .ThenBy(candidate => candidate.Range.End.CompareTo(candidate.Range.Start))
+                .OrderByDescending(candidate => candidate.Range.Span)
                 .Take(up)
                 .ToArray();
         return new JsonArray(ancestors.Select(candidate => (JsonNode?)LspOutlineTool.Node(candidate, [], 1)).ToArray());
@@ -84,7 +83,7 @@ internal static class LspNodeTool
         var declaration = syntax.Nodes
             .Where(candidate => candidate.SelectionRange.Contains(node.SelectionRange.Start)
                 && IsDeclarationKind(candidate))
-            .OrderBy(candidate => candidate.Range.End.CompareTo(candidate.Range.Start))
+            .OrderBy(candidate => candidate.Range.Span)
             .FirstOrDefault();
         return declaration is null ? null : LspOutlineTool.Node(declaration, [], 1);
     }

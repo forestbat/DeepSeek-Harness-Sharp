@@ -1042,6 +1042,22 @@ public sealed class LspWorkspace : IAsyncDisposable
         return session.Capabilities;
     }
 
+    /**
+     * 服务器仍在加载项目或建立索引时给出原因; 此时请求照样有回答, 但可能只是部分。
+     * 会话还没建好就没有「进行中的工作」可说, 一律返回 null。
+     */
+    public string? PendingWork(string path)
+    {
+        var profile = LanguageCatalog.FindByPath(Path.GetFullPath(path));
+        if (profile is null
+            || !_sessions.TryGetValue(profile.Id, out var lazy)
+            || !lazy.IsValueCreated
+            || !lazy.Value.IsCompletedSuccessfully)
+            return null;
+        var progress = lazy.Value.Result.Progress;
+        return progress.IsWorking ? progress.Detail : null;
+    }
+
     public async Task OpenFileAsync(string path, CancellationToken cancellationToken = default)
     {
         var fullPath = Path.GetFullPath(path);

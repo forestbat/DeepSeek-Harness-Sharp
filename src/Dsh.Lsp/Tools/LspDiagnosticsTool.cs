@@ -46,6 +46,7 @@ internal static class LspDiagnosticsTool
         var path = LspToolSession.ResolvePath(args, exec, session);
         var (workspace, _) = session.Resolve(args, exec);
         var snapshot = await workspace.GetSnapshotAsync(path, null, exec.Signal).ConfigureAwait(false);
+        var pending = workspace.PendingWork(path);
         var server = await workspace.GetDiagnosticsAsync(path, exec.Signal).ConfigureAwait(false);
         var window = Window(args);
         var maxSeverity = Severity(LspJson.String(args, "min_severity"));
@@ -61,8 +62,8 @@ internal static class LspDiagnosticsTool
             ["document"] = LspOutlineTool.Document(snapshot),
             ["metadata"] = LspToolSupport.Metadata(
                 "lsp+validation",
-                false,
-                diagnostics.Length == 0 && validation.Length == 0 ? "no diagnostics reported for this range" : null),
+                pending is not null,
+                pending ?? (diagnostics.Length == 0 && validation.Length == 0 ? "no diagnostics reported for this range" : null)),
             ["source"] = new JsonObject
             {
                 ["server"] = diagnostics.Length,

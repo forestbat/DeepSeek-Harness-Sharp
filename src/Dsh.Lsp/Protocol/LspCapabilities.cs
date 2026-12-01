@@ -65,6 +65,24 @@ public sealed record LspCapabilityProfile(
         "workspace/executeCommand" => ExecuteCommand,
         _ => false,
     };
+
+    /**
+     * 层名到 server 能力: 工具面据此报告每一层缺在哪。
+     * 诊断可以推也可以拉, 接管了文档同步的服务器一定会推送 publishDiagnostics。
+     */
+    public bool Supplies(string layer) => layer switch
+    {
+        "outline" or "syntax" => DocumentSymbol,
+        "selection" => SelectionRange,
+        "symbols" => Definition,
+        "types" => Hover,
+        "references" => References,
+        "hierarchy" => CallHierarchy,
+        "diagnostics" => PullDiagnostics || SyncKind != LspTextDocumentSyncKind.None,
+        "search" => WorkspaceSymbol,
+        "refactor" => Rename,
+        _ => false,
+    };
 }
 
 public static class LspCapabilityParser
@@ -99,7 +117,9 @@ public static class LspCapabilityParser
             Provider(capabilities, "implementationProvider"),
             LspJson.Property(capabilities, "diagnosticProvider") is { } diagnostic
                 && diagnostic.ValueKind == JsonValueKind.Object,
-            Provider(LspJson.Property(capabilities, "workspace"), "symbolProvider"),
+            // workspaceSymbolProvider 是规范键; workspace.symbolProvider 是若干旧服务器的写法。
+            Provider(capabilities, "workspaceSymbolProvider")
+                || Provider(LspJson.Property(capabilities, "workspace"), "symbolProvider"),
             LspJson.String(capabilities, "positionEncoding") ?? "utf-16",
             Strings(legend, "tokenTypes"),
             Strings(legend, "tokenModifiers"),

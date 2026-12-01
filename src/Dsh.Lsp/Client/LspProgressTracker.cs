@@ -1,0 +1,65 @@
+using System.Text.Json;
+using Dsh.Lsp.Protocol;
+
+namespace Dsh.Lsp.Client;
+
+/**
+ * 服务器工作量进度 ($/progress) 的本机视图。
+ *
+ * begin 开一段, end 收一段, report 只更新说明; 服务器加载解决方案期间照样回答请求,
+ * 所以工具面要据此把结果标成 partial, 而不是当成完整答案。
+ */
+public sealed class LspProgressTracker
+{
+    private readonly object _gate = new();
+    private readonly HashSet<string> _tokens = new(StringComparer.Ordinal);
+
+    public bool IsWorking
+    {
+        get
+        {
+            lock (_gate)
+                return _tokens.Count > 0;
+        }
+    }
+
+    /** 最近一次 begin/report 的标题或说明; 没有进行中的工作时为 null。 */
+    public string? Detail { get; private set; }
+
+    public void Apply(JsonElement? parameters)
+    {
+        var value = LspJson.Property(parameters, "value");
+        var token = TokenKey(LspJson.Property(parameters, "token"));
+        var kind = LspJson.String(value, "kind");
+        lock (_gate)
+        {
+            switch (kind)
+            {
+                case "begin":
+                    if (token is not null)
+                        _tokens.Add(token);
+                    Detail = LspJson.String(value, "title") ?? LspJson.String(value, "message") ?? Detail;
+                    break;
+                case "report":
+                    Detail = LspJson.String(value, "message") ?? Detail;
+                    break;
+                case "end":
+                    if (token is not null)
+                        _tokens.Remove(token);
+                    if (_tokens.Count == 0)
+                        Detail = null;
+                    break;
+            }
+        }
+    }
+
+    private static string? TokenKey(JsonElement? token)
+        => token is { } value
+            ? value.ValueKind switch
+            {
+                JsonValueKind.String => value.GetString(),
+                JsonValueKind.Number => value.GetRawText(),
+                _ => null,
+            }
+            : null;
+}

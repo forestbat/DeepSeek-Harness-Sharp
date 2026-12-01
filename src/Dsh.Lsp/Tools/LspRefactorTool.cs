@@ -73,7 +73,7 @@ internal static class LspRefactorTool
                     ["metadata"] = LspToolSupport.Metadata("textDocument/documentSymbol", true, "several symbols cover this position"),
                     ["candidates"] = candidates,
                     ["selectedIndex"] = null,
-                    ["hint"] = "pass line and character that fall inside one candidate, or narrow the position",
+                    ["hint"] = "pass line and character inside the name of one candidate, or narrow the position",
                 },
             };
         }
@@ -102,13 +102,15 @@ internal static class LspRefactorTool
     }
 
     /**
-     * 一个位置上覆盖多个符号时, 服务器与用户看到的不是同一个目标。
-     * 这里列出候选并要求回传更精确的位置, 不替调用方猜。
+     * 一个位置的名字落在多个符号上时, 服务器与用户看到的不是同一个目标。
+     * 这里列出候选并要求回传更精确的位置, 不替调用方猜;
+     * 判据是名字本身 (SelectionRange) 而不是整段 Range, 否则命名空间会把整份文件都变成歧义。
      */
     private static JsonArray? Candidates(DocumentSnapshot snapshot, LspPosition position)
     {
         var matches = snapshot.Syntax.Nodes
-            .Where(node => node.Range.Contains(position))
+            .Where(node => node.SelectionRange.Contains(position))
+            .OrderBy(node => node.Range.Span)
             .Select((node, index) => (node, index))
             .ToArray();
         return matches.Length <= 1
@@ -263,7 +265,7 @@ internal static class LspRefactorTool
         var conflicts = new JsonArray();
         foreach (var document in edit.Documents)
         {
-            var ordered = document.Edits.OrderBy(editFact => editFact.Range.Start.CompareTo(editFact.Range.End)).ToArray();
+            var ordered = document.Edits.OrderBy(editFact => editFact.Range.Start).ToArray();
             for (var index = 1; index < ordered.Length; index++)
             {
                 if (!ordered[index - 1].Range.Overlaps(ordered[index].Range))

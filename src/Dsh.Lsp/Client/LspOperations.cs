@@ -133,7 +133,10 @@ public sealed class LspOperations(
         if (LspJson.Property(value, "changes") is { ValueKind: JsonValueKind.Object } changes)
         {
             foreach (var property in changes.EnumerateObject())
-                AddDocument(documents, property.Name, property.Value, positionsFor?.Invoke(property.Name));
+            {
+                var changeUri = LspDocumentUri.Normalize(property.Name);
+                AddDocument(documents, changeUri, property.Value, positionsFor?.Invoke(changeUri));
+            }
         }
 
         var operations = new List<WorkspaceFileOperation>();
@@ -145,7 +148,7 @@ public sealed class LspOperations(
                     if (LspJson.String(change, "uri") is { } createUri)
                         operations.Add(new WorkspaceFileOperation(
                             WorkspaceFileOperationKind.Create,
-                            createUri,
+                            LspDocumentUri.Normalize(createUri),
                             Overwrite: OptionBool(change, "overwrite"),
                             IgnoreIfExists: OptionBool(change, "ignoreIfExists")));
                     continue;
@@ -153,8 +156,8 @@ public sealed class LspOperations(
                     if (LspJson.String(change, "oldUri") is { } oldUri && LspJson.String(change, "newUri") is { } newUri)
                         operations.Add(new WorkspaceFileOperation(
                             WorkspaceFileOperationKind.Rename,
-                            oldUri,
-                            newUri,
+                            LspDocumentUri.Normalize(oldUri),
+                            LspDocumentUri.Normalize(newUri),
                             OptionBool(change, "overwrite"),
                             OptionBool(change, "ignoreIfExists")));
                     continue;
@@ -162,12 +165,12 @@ public sealed class LspOperations(
                     if (LspJson.String(change, "uri") is { } deleteUri)
                         operations.Add(new WorkspaceFileOperation(
                             WorkspaceFileOperationKind.Delete,
-                            deleteUri,
+                            LspDocumentUri.Normalize(deleteUri),
                             IgnoreIfExists: OptionBool(change, "ignoreIfExists")));
                     continue;
             }
 
-            var uri = LspJson.String(LspJson.Property(change, "textDocument"), "uri");
+            var uri = LspJson.String(LspJson.Property(change, "textDocument"), "uri") is { } documentUri ? LspDocumentUri.Normalize(documentUri) : null;
             if (uri is not null)
                 AddDocument(
                     documents,
@@ -204,7 +207,7 @@ public sealed class LspOperations(
             .Select(item =>
             {
                 var location = LspJson.Property(item, "location");
-                var uri = LspJson.String(location, "uri");
+                var uri = LspJson.String(location, "uri") is { } reportedUri ? LspDocumentUri.Normalize(reportedUri) : null;
                 var range = LspJson.Range(LspJson.Property(location, "range")) is { } reported
                     ? positionsFor?.Invoke(uri ?? string.Empty)?.FromWire(reported) ?? reported
                     : (LspRange?)null;

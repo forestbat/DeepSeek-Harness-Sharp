@@ -50,6 +50,7 @@ internal static class LspSearchTool
         var cursor = Math.Max(0, LspToolSupport.Int(args, "cursor", 0));
         var stubsOnly = string.Equals(LspJson.String(args, "scope"), "stubs", StringComparison.OrdinalIgnoreCase);
         var snapshot = await workspace.GetSnapshotAsync(path, null, exec.Signal).ConfigureAwait(false);
+        var pending = workspace.PendingWork(path);
         var symbols = stubsOnly
             ? []
             : (await workspace.GetWorkspaceSymbolsAsync(
@@ -81,8 +82,8 @@ internal static class LspSearchTool
             ["document"] = LspOutlineTool.Document(snapshot),
             ["metadata"] = LspToolSupport.Metadata(
                 stubsOnly ? "stubIndex" : "workspace/symbol",
-                more,
-                more ? "result paginated by limit" : null),
+                pending is not null || more,
+                pending ?? (more ? "result paginated by limit" : null)),
             ["scope"] = stubsOnly ? "stubs" : "workspace",
             ["derived"] = stubsOnly ? LspToolSupport.Derived("heuristic") : null,
             ["symbols"] = new JsonArray(page.Select((hit, index) => (JsonNode?)new JsonObject

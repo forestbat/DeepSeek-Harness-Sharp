@@ -133,9 +133,18 @@ public sealed class SymbolGraphBuilder(ILspRequestChannel channel, LspCapability
         if (value.ValueKind != JsonValueKind.Array)
             return [];
         var locations = new List<LspLocation>();
+        var seen = new HashSet<(string Uri, int StartLine, int StartCharacter, int EndLine, int EndCharacter)>();
         foreach (var item in value.EnumerateArray())
         {
-            if (ParseLocation(item, positions) is { } location)
+            if (ParseLocation(item, positions) is not { } location)
+                continue;
+            // 服务器会把声明重复报一次 (roslyn 在 includeDeclaration 时如此)，同一位置只留一条。
+            if (seen.Add((
+                    location.Uri,
+                    location.Range.Start.Line,
+                    location.Range.Start.Character,
+                    location.Range.End.Line,
+                    location.Range.End.Character)))
                 locations.Add(location);
         }
 
@@ -152,6 +161,6 @@ public sealed class SymbolGraphBuilder(ILspRequestChannel channel, LspCapability
             ?? LspJson.Range(LspJson.Property(item, "range"));
         if (targetUri is null || range is null)
             return null;
-        return new LspLocation(targetUri, positions?.FromWire(range.Value) ?? range.Value);
+        return new LspLocation(LspDocumentUri.Normalize(targetUri), positions?.FromWire(range.Value) ?? range.Value);
     }
 }

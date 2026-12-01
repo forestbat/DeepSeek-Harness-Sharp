@@ -174,7 +174,7 @@ public sealed class HierarchyGraphBuilder(ILspRequestChannel channel, LspCapabil
 
     private static HierarchyNode? ParseNode(JsonElement item, LspWirePositions positions)
     {
-        var uri = LspJson.String(item, "uri");
+        var uri = LspJson.String(item, "uri") is { } reportedUri ? LspDocumentUri.Normalize(reportedUri) : null;
         var range = LspJson.Range(LspJson.Property(item, "range"));
         var selection = LspJson.Range(LspJson.Property(item, "selectionRange")) ?? range;
         if (uri is null || range is null || selection is null)

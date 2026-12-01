@@ -43,7 +43,7 @@ public sealed class LspClientSession : ILspRequestChannel, IAsyncDisposable
 
     public event Action<LspDiagnosticSnapshot>? DiagnosticsPublished;
 
-    public event Action<JsonElement?>? ProgressChanged;
+    public LspProgressTracker Progress { get; } = new();
 
     public LspCapabilityProfile Capabilities
     {
@@ -544,7 +544,7 @@ public sealed class LspClientSession : ILspRequestChannel, IAsyncDisposable
     {
         if (method == "$/progress")
         {
-            ProgressChanged?.Invoke(parameters);
+            Progress.Apply(parameters);
             return;
         }
 

@@ -88,29 +88,28 @@ internal static class LspCapabilitiesTool
     private static JsonArray Layers(LspCapabilityProfile? capabilities, bool hasAdapter)
         => new(
         [
-            Layer(capabilities, hasAdapter, "outline", "documentSymbol", requiresAdapter: false),
-            Layer(capabilities, hasAdapter, "syntax", "documentSymbol", requiresAdapter: true),
-            Layer(capabilities, hasAdapter, "selection", "textDocument/selectionRange", requiresAdapter: false),
-            Layer(capabilities, hasAdapter, "symbols", "textDocument/definition", requiresAdapter: false),
-            Layer(capabilities, hasAdapter, "types", "textDocument/hover", requiresAdapter: false),
-            Layer(capabilities, hasAdapter, "references", "textDocument/references", requiresAdapter: false),
-            Layer(capabilities, hasAdapter, "hierarchy", "textDocument/prepareCallHierarchy", requiresAdapter: false),
-            Layer(capabilities, hasAdapter, "diagnostics", "textDocument/diagnostic", requiresAdapter: false),
-            Layer(capabilities, hasAdapter, "search", "workspace/symbol", requiresAdapter: false),
-            Layer(capabilities, hasAdapter, "refactor", "textDocument/rename", requiresAdapter: false),
+            Layer(capabilities, hasAdapter, "outline", requiresAdapter: false),
+            Layer(capabilities, hasAdapter, "syntax", requiresAdapter: true),
+            Layer(capabilities, hasAdapter, "selection", requiresAdapter: false),
+            Layer(capabilities, hasAdapter, "symbols", requiresAdapter: false),
+            Layer(capabilities, hasAdapter, "types", requiresAdapter: false),
+            Layer(capabilities, hasAdapter, "references", requiresAdapter: false),
+            Layer(capabilities, hasAdapter, "hierarchy", requiresAdapter: false),
+            Layer(capabilities, hasAdapter, "diagnostics", requiresAdapter: false),
+            Layer(capabilities, hasAdapter, "search", requiresAdapter: false),
+            Layer(capabilities, hasAdapter, "refactor", requiresAdapter: false),
         ]);
 
     private static JsonObject Layer(
         LspCapabilityProfile? capabilities,
         bool hasAdapter,
         string layer,
-        string method,
         bool requiresAdapter)
     {
         var missing = capabilities is null
             ? "no language server session"
-            : !capabilities.Supports(method)
-                ? $"server does not advertise {method}"
+            : !capabilities.Supplies(layer)
+                ? $"server does not supply the {layer} layer"
                 : requiresAdapter && !hasAdapter
                     ? "no adapter for this language"
                     : null;

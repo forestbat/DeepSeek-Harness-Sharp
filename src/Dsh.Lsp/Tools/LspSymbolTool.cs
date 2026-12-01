@@ -47,13 +47,14 @@ internal static class LspSymbolTool
         var implementation = await workspace.GetImplementationAsync(path, position, exec.Signal).ConfigureAwait(false);
         var hover = await workspace.GetHoverAsync(path, position, exec.Signal).ConfigureAwait(false);
         var resolved = Resolve(symbols, position);
+        var pending = workspace.PendingWork(path);
         return new JsonObject
         {
             ["document"] = LspOutlineTool.Document(snapshot),
             ["metadata"] = LspToolSupport.Metadata(
                 resolved is null ? snapshot.Syntax.SourceKind : resolved.Provenance ?? snapshot.Syntax.SourceKind,
-                snapshot.Syntax.IsPartial,
-                resolved is null ? "no symbol covers this position" : null),
+                pending is not null || snapshot.Syntax.IsPartial,
+                pending ?? (resolved is null ? "no symbol covers this position" : null)),
             ["symbol"] = Symbol(symbols, resolved),
             ["declarations"] = LspToolSupport.Locations(declaration),
             ["definitions"] = LspToolSupport.Locations(definition),
@@ -69,7 +70,7 @@ internal static class LspSymbolTool
     private static SymbolNode? Resolve(SymbolGraph graph, LspPosition position)
         => graph.Nodes
             .Where(node => node.Range.Contains(position) || node.SelectionRange.Contains(position))
-            .OrderBy(node => node.Range.End.CompareTo(node.Range.Start))
+            .OrderBy(node => node.Range.Span)
             .FirstOrDefault();
 
     private static JsonObject? Symbol(SymbolGraph graph, SymbolNode? node)
@@ -78,7 +79,7 @@ internal static class LspSymbolTool
             return null;
         var container = graph.Nodes
             .Where(candidate => !ReferenceEquals(candidate, node) && candidate.Range.Contains(node.Range))
-            .OrderBy(candidate => candidate.Range.End.CompareTo(candidate.Range.Start))
+            .OrderBy(candidate => candidate.Range.Span)
             .FirstOrDefault();
         return new JsonObject
         {

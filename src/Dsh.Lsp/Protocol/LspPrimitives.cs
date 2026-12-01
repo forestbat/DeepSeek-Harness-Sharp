@@ -19,6 +19,9 @@ public readonly record struct LspRange(LspPosition Start, LspPosition End)
 {
     public bool IsEmpty => Start == End;
 
+    /** 行优先的跨度: 同一文件里按它升序排就是从最内层到最外层。 */
+    public (int Lines, int Characters) Span => (End.Line - Start.Line, End.Character - Start.Character);
+
     public bool Contains(LspPosition position) => position.CompareTo(Start) >= 0 && position.CompareTo(End) < 0;
 
     public bool Contains(LspRange range) => range.Start.CompareTo(Start) >= 0 && range.End.CompareTo(End) <= 0;
@@ -88,7 +91,11 @@ public static class LspDocumentUri
     {
         if (Uri.TryCreate(uri, UriKind.Absolute, out var parsed) && parsed.IsFile)
         {
-            path = parsed.LocalPath;
+            // "%3A" 形式的盘符会让 LocalPath 以 '/' 开头, 直接当路径用会拼成当前盘的相对路径。
+            var local = parsed.LocalPath;
+            if (OperatingSystem.IsWindows() && local.Length > 2 && local[0] == '/' && local[2] == ':')
+                local = local[1..];
+            path = local;
             return true;
         }
 
@@ -100,6 +107,18 @@ public static class LspDocumentUri
     {
         if (!Uri.TryCreate(uri, UriKind.Absolute, out var parsed))
             return uri;
+        if (!parsed.IsFile)
+            return parsed.AbsoluteUri;
+        // 服务器回的 file URI 可能写成 file:///d%3A/...，Uri.LocalPath 会给出 "/d:/..."，
+        // 直接交给 GetFullPath 会拼成当前盘的相对路径，所以先去掉盘符前的那一个 '/' 并统一盘符大小写。
+        var path = parsed.LocalPath;
+        if (OperatingSystem.IsWindows() && path.Length > 1)
+        {
+            var drive = path[0] == '/' ? path[1..] : path;
+            if (drive.Length > 1 && drive[1] == ':')
+                return FromPath(char.ToUpperInvariant(drive[0]) + drive[1..]);
+        }
+
         return parsed.AbsoluteUri;
     }
 }

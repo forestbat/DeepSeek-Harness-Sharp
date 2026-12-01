@@ -72,6 +72,77 @@ public sealed class LspStructuredTests
         Assert.Equal(Path.GetFullPath(path), Path.GetFullPath(roundTripped));
     }
 
+    [Theory]
+    [InlineData("file:///d%3A/work/sample.cs")]
+    [InlineData("file:///D:/work/sample.cs")]
+    public void DocumentUri_NormalizesTheFormsServersSendBack(string serverUri)
+    {
+        var canonical = LspDocumentUri.FromPath(OperatingSystem.IsWindows() ? @"D:\work\sample.cs" : "/work/sample.cs");
+        Assert.Equal(canonical, LspDocumentUri.Normalize(serverUri));
+    }
+
+    [Fact]
+    public void Range_SpanOrdersInnerRangesFirst()
+    {
+        var outer = new LspRange(new LspPosition(2, 0), new LspPosition(49, 1));
+        var inner = new LspRange(new LspPosition(13, 0), new LspPosition(49, 1));
+
+        Assert.True(inner.Span.CompareTo(outer.Span) < 0);
+        Assert.Equal(inner, new[] { outer, inner }.OrderBy(range => range.Span).First());
+    }
+
+    [Fact]
+    public void Locations_DropDuplicateDeclarationsAndNormalizeServerUris()
+    {
+        using var document = JsonDocument.Parse("""
+            [
+              {"uri":"file:///d%3A/work/sample.cs","range":{"start":{"line":13,"character":20},"end":{"line":13,"character":29}}},
+              {"uri":"file:///d%3A/work/sample.cs","range":{"start":{"line":13,"character":20},"end":{"line":13,"character":29}}},
+              {"uri":"file:///d%3A/work/sample.cs","range":{"start":{"line":20,"character":4},"end":{"line":20,"character":9}}}
+            ]
+            """);
+
+        var locations = SymbolGraphBuilder.ParseLocations(document.RootElement);
+
+        Assert.Equal(2, locations.Count);
+        Assert.All(locations, location => Assert.Equal(LspDocumentUri.Normalize(location.Uri), location.Uri));
+    }
+
+    [Fact]
+    public void Capabilities_ReadWorkspaceSymbolsFromTheSpecKeyAndDeriveLayers()
+    {
+        using var document = JsonDocument.Parse("""
+            {"capabilities":{"documentSymbolProvider":true,"workspaceSymbolProvider":true,"textDocumentSync":{"change":2}}}
+            """);
+        var capabilities = LspCapabilityParser.Parse(document.RootElement);
+
+        Assert.True(capabilities.WorkspaceSymbol);
+        Assert.True(capabilities.Supplies("outline"));
+        Assert.True(capabilities.Supplies("search"));
+        // 只推送诊断的服务器没有 diagnosticProvider, 但它接管了文档同步, 诊断照样可用。
+        Assert.False(capabilities.PullDiagnostics);
+        Assert.True(capabilities.Supplies("diagnostics"));
+    }
+
+    [Fact]
+    public void Progress_TracksBeginReportAndEnd()
+    {
+        var tracker = new LspProgressTracker();
+        tracker.Apply(ParseJson("""{"token":"a","value":{"kind":"begin","title":"Loading solution"}}"""));
+        tracker.Apply(ParseJson("""{"token":"b","value":{"kind":"begin","title":"Restoring"}}"""));
+        Assert.True(tracker.IsWorking);
+        Assert.Equal("Restoring", tracker.Detail);
+
+        tracker.Apply(ParseJson("""{"token":"a","value":{"kind":"end"}}"""));
+        Assert.True(tracker.IsWorking);
+        tracker.Apply(ParseJson("""{"token":"b","value":{"kind":"report","message":"restored"}}"""));
+        Assert.Equal("restored", tracker.Detail);
+
+        tracker.Apply(ParseJson("""{"token":"b","value":{"kind":"end"}}"""));
+        Assert.False(tracker.IsWorking);
+        Assert.Null(tracker.Detail);
+    }
+
     [Fact(Timeout = 30000)]
     public async Task SyntaxBuilder_ReconstructsHierarchyFoldingAndTokens()
     {

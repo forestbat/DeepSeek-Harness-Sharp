@@ -136,7 +136,7 @@ public sealed record SyntaxSnapshot(
             .ToArray();
         return candidates.FirstOrDefault(candidate => candidate.Range == lspNode.Range)
             ?? candidates
-                .OrderBy(candidate => candidate.Range.End.CompareTo(candidate.Range.Start))
+                .OrderBy(candidate => candidate.Range.Span)
                 .FirstOrDefault(candidate => candidate.Range.Contains(lspNode.Range)
                     || lspNode.Range.Contains(candidate.Range));
     }

@@ -76,7 +76,7 @@ public sealed class SyntaxSnapshotBuilder(ILspRequestChannel channel, LspCapabil
                 var result = await channel.RequestAsync("workspace/symbol", new JsonObject { ["query"] = query }, cancellationToken)
                     .ConfigureAwait(false);
                 var symbols = LspJson.Items(result)
-                    .Where(item => LspJson.String(LspJson.Property(item, "location"), "uri") == document.Uri)
+                    .Where(item => LspDocumentUri.Normalize(LspJson.String(LspJson.Property(item, "location"), "uri") ?? string.Empty) == document.Uri)
                     .Select(item => ParseSymbolInformation(item, document.Version, wire))
                     .ToArray();
                 if (symbols.Length > 0)

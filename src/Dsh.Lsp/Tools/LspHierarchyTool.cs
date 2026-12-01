@@ -56,6 +56,7 @@ internal static class LspHierarchyTool
         var path = LspToolSession.ResolvePath(args, exec, session);
         var (workspace, _) = session.Resolve(args, exec);
         var snapshot = await workspace.GetSnapshotAsync(path, null, exec.Signal).ConfigureAwait(false);
+        var pending = workspace.PendingWork(path);
         var kind = LspJson.String(args, "kind") ?? "call";
         var direction = LspJson.String(args, "direction") ?? "both";
         var maxNodes = Math.Max(1, LspToolSupport.Int(args, "max_nodes", DefaultMaxNodes));
@@ -68,8 +69,8 @@ internal static class LspHierarchyTool
             ["document"] = LspOutlineTool.Document(snapshot),
             ["metadata"] = LspToolSupport.Metadata(
                 kind == "type" ? "lsp:typeHierarchy" : "lsp:callHierarchy",
-                more,
-                more ? "result paginated by max_nodes" : null),
+                pending is not null || more,
+                pending ?? (more ? "result paginated by max_nodes" : null)),
             ["kind"] = kind,
             ["direction"] = direction,
             ["depth"] = Math.Max(1, LspToolSupport.Int(args, "depth", DefaultDepth)),
