@@ -67,7 +67,7 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
         ArgumentException.ThrowIfNullOrWhiteSpace(adapter.AdapterKind);
         lock (_stateLock)
             _adapters[adapter.AdapterKind] = adapter;
-        return new AdapterRegistration(() =>
+        return new CallbackDisposable(() =>
         {
             lock (_stateLock)
             {
@@ -967,14 +967,4 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
     private string? DedupFilePath()
         => _channelsDirectory is null ? null : Path.Combine(_channelsDirectory, DedupFileName);
 
-    private sealed class AdapterRegistration(Action dispose) : IDisposable
-    {
-        private int _disposed;
-
-        public void Dispose()
-        {
-            if (Interlocked.Exchange(ref _disposed, 1) == 0)
-                dispose();
-        }
-    }
 }

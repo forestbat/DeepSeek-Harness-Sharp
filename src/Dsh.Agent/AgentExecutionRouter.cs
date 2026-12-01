@@ -19,7 +19,7 @@ public sealed class AgentExecutionRouter : Service, IAgentExecutionRouter
         ArgumentNullException.ThrowIfNull(backend);
         lock (_gate)
             _backends.Add(backend);
-        return new BackendRegistration(() =>
+        return new CallbackDisposable(() =>
         {
             lock (_gate)
                 _backends.Remove(backend);
@@ -77,14 +77,4 @@ public sealed class AgentExecutionRouter : Service, IAgentExecutionRouter
             return [.. _backends];
     }
 
-    private sealed class BackendRegistration(Action dispose) : IDisposable
-    {
-        private int _disposed;
-
-        public void Dispose()
-        {
-            if (Interlocked.Exchange(ref _disposed, 1) == 0)
-                dispose();
-        }
-    }
 }

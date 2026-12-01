@@ -228,7 +228,7 @@ public sealed class AgentMessageBus(Context ctx) : Service(ctx, IAgentMessageBus
         var entry = new SubscriptionEntry(subscription, handler);
         lock (_subscriptionGate)
             _subscriptions.Add(entry);
-        return new SubscriptionHandle(() =>
+        return new CallbackDisposable(() =>
         {
             lock (_subscriptionGate)
                 _subscriptions.Remove(entry);
@@ -486,14 +486,4 @@ public sealed class AgentMessageBus(Context ctx) : Service(ctx, IAgentMessageBus
         }
     }
 
-    private sealed class SubscriptionHandle(Action dispose) : IDisposable
-    {
-        private int _disposed;
-
-        public void Dispose()
-        {
-            if (Interlocked.Exchange(ref _disposed, 1) == 0)
-                dispose();
-        }
-    }
 }

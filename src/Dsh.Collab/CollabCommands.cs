@@ -12,7 +12,7 @@ public static class CollabCommands
     {
         var commands = ctx.Get<CommandsService>(CommandsService.ServiceName, false);
         if (commands is null)
-            return new DisposeBundle([]);
+            return new DisposeBag();
 
         var roomCommand = commands.Register(new CommandDefinition
         {
@@ -48,7 +48,7 @@ public static class CollabCommands
             Handler = invocation => HandleDiscoverAsync(invocation, discovery),
         });
 
-        return new DisposeBundle([roomCommand, discoverCommand]);
+        return new DisposeBag([roomCommand, discoverCommand]);
     }
 
     private static async Task<CommandResult> HandleRoomAsync(CommandInvocation invocation, ICollaborationRoomService rooms)
@@ -178,12 +178,4 @@ public static class CollabCommands
         }
     }
 
-    private sealed class DisposeBundle(IReadOnlyList<IDisposable> disposables) : IDisposable
-    {
-        public void Dispose()
-        {
-            foreach (var disposable in disposables)
-                disposable.Dispose();
-        }
-    }
 }

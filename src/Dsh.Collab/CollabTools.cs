@@ -21,9 +21,9 @@ public static class CollabTools
     {
         var tools = ctx.Get<ToolRuntime>(ToolRuntime.ServiceName, false);
         if (tools is null)
-            return new DisposeBundle([]);
+            return new DisposeBag();
 
-        return new DisposeBundle(
+        return new DisposeBag(
         [
             tools.Register(CreateRoomTool(rooms)),
             tools.Register(InviteRoomTool(rooms)),
@@ -391,12 +391,4 @@ public static class CollabTools
             ? prop.GetInt64()
             : null;
 
-    private sealed class DisposeBundle(IReadOnlyList<IDisposable> disposables) : IDisposable
-    {
-        public void Dispose()
-        {
-            foreach (var disposable in disposables)
-                disposable.Dispose();
-        }
-    }
 }

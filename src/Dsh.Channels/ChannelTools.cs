@@ -18,9 +18,9 @@ public static class ChannelTools
     {
         var tools = ctx.Get<ToolRuntime>(ToolRuntime.ServiceName, false);
         if (tools is null)
-            return new DisposeBundle([]);
+            return new DisposeBag();
 
-        return new DisposeBundle(
+        return new DisposeBag(
         [
             tools.Register(BindTool(router)),
             tools.Register(SendTool(router)),
@@ -255,12 +255,4 @@ public static class ChannelTools
             ? prop.GetBoolean()
             : fallback;
 
-    private sealed class DisposeBundle(IReadOnlyList<IDisposable> disposables) : IDisposable
-    {
-        public void Dispose()
-        {
-            foreach (var disposable in disposables)
-                disposable.Dispose();
-        }
-    }
 }

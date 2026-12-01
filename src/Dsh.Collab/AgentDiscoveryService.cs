@@ -41,7 +41,7 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
         ArgumentNullException.ThrowIfNull(provider);
         lock (_gate)
             _providers.Add(provider);
-        return new ProviderRegistration(() =>
+        return new CallbackDisposable(() =>
         {
             lock (_gate)
                 _providers.Remove(provider);
@@ -449,14 +449,4 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
 
     private long NowMs() => _clock.GetUtcNow().ToUnixTimeMilliseconds();
 
-    private sealed class ProviderRegistration(Action dispose) : IDisposable
-    {
-        private int _disposed;
-
-        public void Dispose()
-        {
-            if (Interlocked.Exchange(ref _disposed, 1) == 0)
-                dispose();
-        }
-    }
 }

@@ -1,5 +1,6 @@
 using System.Text.Json.Serialization;
 using Dsh.Llm;
+using Dsh.Runtime;
 
 namespace Dsh.Core;
 
@@ -140,17 +141,6 @@ public static class AgentTurnAttribution
     {
         var previous = CurrentSlot.Value;
         CurrentSlot.Value = attribution;
-        return new Scope(() => CurrentSlot.Value = previous);
-    }
-
-    private sealed class Scope(Action restore) : IDisposable
-    {
-        private int _disposed;
-
-        public void Dispose()
-        {
-            if (Interlocked.Exchange(ref _disposed, 1) == 0)
-                restore();
-        }
+        return new CallbackDisposable(() => CurrentSlot.Value = previous);
     }
 }

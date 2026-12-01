@@ -10,7 +10,7 @@ public static class ChannelCommands
     {
         var commands = ctx.Get<CommandsService>(CommandsService.ServiceName, false);
         if (commands is null)
-            return new DisposeBundle([]);
+            return new DisposeBag();
 
         var command = commands.Register(new CommandDefinition
         {
@@ -138,12 +138,4 @@ public static class ChannelCommands
         }
     }
 
-    private sealed class DisposeBundle(IReadOnlyList<IDisposable> disposables) : IDisposable
-    {
-        public void Dispose()
-        {
-            foreach (var disposable in disposables)
-                disposable.Dispose();
-        }
-    }
 }

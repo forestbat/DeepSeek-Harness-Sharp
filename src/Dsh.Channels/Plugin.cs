@@ -61,7 +61,7 @@ public sealed class Plugin(string packageName) : IDshPlugin
         registrations.Add(listener);
         registrations.Add(router);
         registrations.Reverse();
-        return new DisposeBundle(registrations);
+        return new DisposeBag(registrations);
     }
 
     private static void ApplyConfigSecrets(ExternalChannelRouter router, IReadOnlyDictionary<string, object?>? dict)
@@ -98,12 +98,4 @@ public sealed class Plugin(string packageName) : IDshPlugin
         return port > 0 ? (host, port) : null;
     }
 
-    private sealed class DisposeBundle(IReadOnlyList<IDisposable> disposables) : IDisposable
-    {
-        public void Dispose()
-        {
-            foreach (var disposable in disposables)
-                disposable.Dispose();
-        }
-    }
 }

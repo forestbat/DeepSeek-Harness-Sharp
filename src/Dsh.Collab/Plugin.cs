@@ -31,15 +31,6 @@ public sealed class Plugin(string packageName) : IDshPlugin
         var discovery = new AgentDiscoveryService(ctx, collabDirectory: collabDir);
         var tools = CollabTools.Apply(ctx, rooms, discovery);
         var commands = CollabCommands.Apply(ctx, rooms, discovery);
-        return new DisposeBundle([commands, tools, discovery, rooms]);
-    }
-
-    private sealed class DisposeBundle(IReadOnlyList<IDisposable> disposables) : IDisposable
-    {
-        public void Dispose()
-        {
-            foreach (var disposable in disposables)
-                disposable.Dispose();
-        }
+        return new DisposeBag([commands, tools, discovery, rooms]);
     }
 }

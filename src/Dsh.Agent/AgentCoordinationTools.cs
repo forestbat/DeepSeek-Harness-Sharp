@@ -26,19 +26,18 @@ public static class AgentCoordinationTools
     {
         var tools = ctx.Get<ToolRuntime>(ToolRuntime.ServiceName, false);
         if (tools is null)
-            return new Bundle([]);
+            return new DisposeBag();
 
-        List<IDisposable> subscriptions = [];
-        IDisposable[] registrations =
+        var bag = new DisposeBag(
         [
             tools.Register(TargetsTool(ctx)),
             tools.Register(SpawnTool(ctx)),
             tools.Register(WakeTool(ctx)),
             tools.Register(SuspendTool(ctx)),
             tools.Register(MessageTool(ctx)),
-            tools.Register(SubscribeTool(ctx, subscriptions)),
-        ];
-        return new Bundle(registrations, subscriptions);
+        ]);
+        bag.Add(tools.Register(SubscribeTool(ctx, bag)));
+        return bag;
     }
 
     private static ToolDefinition TargetsTool(Context ctx) => new()
@@ -280,7 +279,7 @@ public static class AgentCoordinationTools
         AgentRuntimeEventKind.ApprovalRequested,
     ];
 
-    private static ToolDefinition SubscribeTool(Context ctx, List<IDisposable> subscriptions) => new()
+    private static ToolDefinition SubscribeTool(Context ctx, DisposeBag subscriptions) => new()
     {
         Name = "agent_subscribe",
         Description = "Subscribe an agent to runtime lifecycle events emitted by another agent.",
@@ -334,8 +333,7 @@ public static class AgentCoordinationTools
                 kinds,
                 wakeSubscriber);
             var handle = bus.Subscribe(subscription);
-            lock (subscriptions)
-                subscriptions.Add(handle);
+            subscriptions.Add(handle);
             return Task.FromResult<object?>(
                 JsonSerializer.SerializeToElement(subscription, DshAgentJsonContext.Default.AgentEventSubscription));
         },
@@ -389,20 +387,4 @@ public static class AgentCoordinationTools
 
     private static JsonObject Schema(string json) => JsonNode.Parse(json)!.AsObject();
 
-    private sealed class Bundle(IDisposable[] registrations, List<IDisposable>? subscriptions = null) : IDisposable
-    {
-        public void Dispose()
-        {
-            foreach (var registration in registrations)
-                registration.Dispose();
-            if (subscriptions is null)
-                return;
-            lock (subscriptions)
-            {
-                foreach (var subscription in subscriptions)
-                    subscription.Dispose();
-                subscriptions.Clear();
-            }
-        }
-    }
 }
