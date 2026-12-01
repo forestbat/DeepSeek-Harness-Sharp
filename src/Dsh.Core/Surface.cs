@@ -314,6 +314,12 @@ public static class Surface
         {
             var log = _logProvider();
             var expectedSeq = log.Count;
+            // 检查点已经把这一条折过了: 窗口重放与检查点覆盖的区间是**重叠**的
+            // (检查点折到日志末尾, 尾窗也常驻同一批事件)。再折一次不是在原处重折, 而是把一条早期事件
+            // 折到"已经长到末尾"的表面上 —— 一条早期的 session/revert 会因此对不上当时覆盖的区间,
+            // 恢复整份会话就以 "must cover [...] back from seq ..." 失败(用户看到的是会话打不开)。
+            if (sessionEvent.Seq <= _lastProcessedSeq)
+                return;
             // 窗口会话的前缀还没折过(状态停在常驻窗口之前)时, 立刻补折等于恢复大会话时先把整段历史读一遍。
             // 这里先不做即时校验; 折叠会在第一次真正需要表面时发生, ProcessDelta 用同一套规则逐条校验。
             // 非窗口会话的 residentFrom 是 0, 这条分支永远不成立, 追加时的校验强度不变。
