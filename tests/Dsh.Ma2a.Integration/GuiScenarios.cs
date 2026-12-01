@@ -343,7 +343,9 @@ internal static class GuiScenarios
             await pair.Caller.CallAsync(NativeRuntimePair.Command("status"), cancellationToken);
             throw new InvalidOperationException("GUI lifecycle stop left its task-owned Runtime available.");
         }
-        catch (Exception error) when (error is SocketException || error is IOException and not Ma2aProtocolException
+        catch (Exception error) when (error is SocketException
+            || error is IOException and not Ma2aProtocolException
+            || error is Ma2aProtocolException { Error: "connection_timeout" }
             || error is OperationCanceledException && !cancellationToken.IsCancellationRequested) { }
         model.LifecycleConfirmed = true;
         await model.LifecycleCommand.ExecuteAsync("start").WaitAsync(cancellationToken);

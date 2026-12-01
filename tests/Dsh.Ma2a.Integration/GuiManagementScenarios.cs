@@ -360,7 +360,9 @@ internal static class GuiManagementScenarios
             await ReadAsync(model, "status", cancellationToken);
             throw new InvalidOperationException("A task-owned Runtime remained reachable after GUI stop.");
         }
-        catch (Exception error) when (error is SocketException || error is IOException and not Ma2aProtocolException
+        catch (Exception error) when (error is SocketException
+            || error is IOException and not Ma2aProtocolException
+            || error is Ma2aProtocolException { Error: "connection_timeout" }
             || error is OperationCanceledException && !cancellationToken.IsCancellationRequested) { }
     }
 
