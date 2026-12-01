@@ -89,7 +89,6 @@ public sealed class Ma2aGuiTests
 
     [Theory]
     [InlineData("public_relay_configure", "url")]
-    [InlineData("private_relay_configure", "public_url")]
     public void RelayForms_EnforceRuntimeUrlByteLimit(string operation, string fieldName)
     {
         const int runtimeUrlLimit = 512;

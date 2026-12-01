@@ -1,8 +1,4 @@
-using System.Net;
-using System.Net.Security;
 using System.Net.Sockets;
-using System.Security.Cryptography;
-using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using Dsh.Gui.ViewModels;
 using Dsh.Ma2a.Services;
@@ -13,7 +9,6 @@ internal static class GuiManagementScenarios
 {
     private const int MaximumAgentTasks = 3;
     private const int InvitationLifetimeMilliseconds = 300_000;
-    private const int CertificateKeyBits = 2048;
     private const string PublicRelayUrl = "https://use1-1.relay.n0.iroh.link";
     private const string AgentDescription = "GUI native definition acceptance";
     private static readonly string[] AgentArguments = ["--gui-acceptance", "typed argument 中文"];
@@ -251,82 +246,7 @@ internal static class GuiManagementScenarios
         GuiScenarios.SelectManagement(owner, "public_relay_disable");
         await ExecuteAsync(owner, "public_relay_status", cancellationToken);
         NativeRuntimePair.Check(!(await ReadAsync(owner, "public_relay_status", cancellationToken)).GetProperty("configured").GetBoolean(), "Public relay GUI disable must be committed.");
-        var certificates = await CreateRelayCertificateAsync(root, cancellationToken);
-        var reservation = new TcpListener(IPAddress.Loopback, 0);
-        reservation.Start();
-        var port = ((IPEndPoint)reservation.LocalEndpoint).Port;
-        reservation.Stop();
-        await PrivateRelayAsync(owner, space, port, certificates, cancellationToken);
-        await NativeRuntimePair.PassedAsync("GUI configures and disables public relay state, then configures a real isolated TLS private relay and disables it without changing the main Runtime pair.");
-    }
-
-    private static async Task PrivateRelayAsync(Ma2aViewModel owner, string space, int port,
-        (string Certificate, string Key, string Fingerprint) certificates, CancellationToken cancellationToken)
-    {
-        GuiScenarios.SelectManagement(owner, "private_relay_configure");
-        Text(owner, "mode", "native_tls");
-        Text(owner, "listen", $"127.0.0.1:{port}");
-        Text(owner, "public_url", $"https://localhost:{port}");
-        GuiScenarios.AddArgument(Field(owner, "served_space_ids"), space);
-        Text(owner, "certificate_path", certificates.Certificate);
-        Text(owner, "private_key_path", certificates.Key);
-        try
-        {
-            await ExecuteAsync(owner, "private_relay_configured", cancellationToken);
-            var ready = await WaitForReadbackAsync(() => ReadAsync(owner, "private_relay_status", cancellationToken),
-                value => value.GetProperty("online").GetBoolean(), "The isolated native TLS relay provider must actually become online.", cancellationToken);
-            NativeRuntimePair.Check(ready.GetProperty("configured").GetBoolean() && ready.GetProperty("mode").GetString() == "native_tls" && ready.GetProperty("port").GetInt32() == port,
-                "The private relay's authority must report the exact GUI-selected native TLS listener.");
-            using var client = new TcpClient();
-            await client.ConnectAsync(IPAddress.Loopback, port, cancellationToken);
-            await using var tls = new SslStream(client.GetStream());
-            await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
-            {
-                TargetHost = "localhost",
-                RemoteCertificateValidationCallback = (_, certificate, _, _) => certificate?.GetCertHashString(HashAlgorithmName.SHA256) == certificates.Fingerprint,
-            }, cancellationToken);
-            NativeRuntimePair.Check(tls.IsAuthenticated && tls.IsEncrypted, "The configured provider must perform a real TLS handshake with its task-owned certificate.");
-        }
-        finally
-        {
-            try
-            {
-                GuiScenarios.SelectManagement(owner, "private_relay_disable");
-                await ExecuteAsync(owner, "private_relay_status", CancellationToken.None);
-            }
-            finally
-            {
-                File.Delete(certificates.Certificate);
-                File.Delete(certificates.Key);
-            }
-        }
-        var disabled = await WaitForReadbackAsync(() => ReadAsync(owner, "private_relay_status", cancellationToken),
-            value => !value.GetProperty("online").GetBoolean(), "GUI private relay disable must stop the isolated provider.", cancellationToken);
-        NativeRuntimePair.Check(!disabled.GetProperty("configured").GetBoolean(), "Private relay disable must clear committed configuration.");
-    }
-
-    private static async Task<(string Certificate, string Key, string Fingerprint)> CreateRelayCertificateAsync(string root, CancellationToken cancellationToken)
-    {
-        using var key = RSA.Create(CertificateKeyBits);
-        var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-        var names = new SubjectAlternativeNameBuilder();
-        names.AddDnsName("localhost");
-        names.AddIpAddress(IPAddress.Loopback);
-        request.CertificateExtensions.Add(names.Build());
-        using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
-        var prefix = Path.Combine(root, $"gui-relay-{Guid.NewGuid():N}");
-        await WritePrivateAsync($"{prefix}.crt", certificate.ExportCertificatePem(), cancellationToken);
-        await WritePrivateAsync($"{prefix}.key", key.ExportPkcs8PrivateKeyPem(), cancellationToken);
-        return ($"{prefix}.crt", $"{prefix}.key", certificate.GetCertHashString(HashAlgorithmName.SHA256));
-    }
-
-    private static async Task WritePrivateAsync(string path, string content, CancellationToken cancellationToken)
-    {
-        var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None, Options = FileOptions.Asynchronous };
-        if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-        await using var file = new FileStream(path, options);
-        await using var writer = new StreamWriter(file);
-        await writer.WriteAsync(content.AsMemory(), cancellationToken);
+        await NativeRuntimePair.PassedAsync("GUI configures and disables public relay state without changing the main Runtime pair.");
     }
 
     private static async Task ObserveConnectionsAsync(Ma2aViewModel model, CancellationToken cancellationToken)

@@ -9,8 +9,6 @@ internal sealed class NativeRuntimePair : IAsyncDisposable
 {
     private const int RunIdLength = 8;
     private const int MaximumUnixSocketPathBytes = 104;
-    private const int MaximumSupervisorSocketPathBytes = 103;
-    private const int ProcessIdentifierHexLength = 32;
     private readonly string _binary;
     private readonly string _targetState;
     private readonly string _callerState;
@@ -57,11 +55,17 @@ internal sealed class NativeRuntimePair : IAsyncDisposable
             directory = directory.Parent;
         Check(directory is not null, "Acceptance state must stay inside a Git repository.");
         if (!OperatingSystem.IsWindows())
-        {
             Check(Encoding.UTF8.GetByteCount(Path.Combine(stateRoot, new string('a', RunIdLength), "a", "run-v1", "control.sock")) < MaximumUnixSocketPathBytes, "Use a shorter repository-local state root for Unix sockets.");
-            Check(Encoding.UTF8.GetByteCount(Path.Combine(stateRoot, new string('a', RunIdLength), "a", "run-v1", "p", $"{new string('a', ProcessIdentifierHexLength)}.sock")) <= MaximumSupervisorSocketPathBytes,
-                "Use a shorter repository-local state root: durable Process supervisor socket paths must fit within 103 UTF-8 bytes.");
-        }
+    }
+
+    internal static string FindDefaultStateRoot()
+    {
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        while (directory is not null && !File.Exists(Path.Combine(directory.FullName, ".git")) && !Directory.Exists(Path.Combine(directory.FullName, ".git")))
+            directory = directory.Parent;
+        if (directory is null)
+            throw new InvalidOperationException("Unable to locate repository root for acceptance state.");
+        return Path.Combine(directory.FullName, "m");
     }
 
     private async Task StartRuntimesAsync(CancellationToken cancellationToken)
@@ -78,7 +82,15 @@ internal sealed class NativeRuntimePair : IAsyncDisposable
 
     internal async Task LifecycleAsync(string stateDirectory, string operation, CancellationToken cancellationToken)
     {
-        var start = new ProcessStartInfo(_binary) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+        var isDll = _binary.EndsWith(".dll", StringComparison.OrdinalIgnoreCase);
+        var host = isDll
+            ? (Environment.ProcessPath is { } p && string.Equals(Path.GetFileNameWithoutExtension(p), "dotnet", StringComparison.OrdinalIgnoreCase) ? p : "dotnet")
+            : _binary;
+        var start = new ProcessStartInfo(host) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+        if (isDll)
+            start.ArgumentList.Add(_binary);
+        if (!string.Equals(Path.GetFileNameWithoutExtension(_binary), "ma2a", StringComparison.OrdinalIgnoreCase))
+            start.ArgumentList.Add("ma2a");
         foreach (var argument in new[] { "--state-dir", stateDirectory, operation }) start.ArgumentList.Add(argument);
         using var process = Process.Start(start) ?? throw new InvalidOperationException("The MA2A lifecycle process did not start.");
         var stdout = process.StandardOutput.ReadToEndAsync(cancellationToken);

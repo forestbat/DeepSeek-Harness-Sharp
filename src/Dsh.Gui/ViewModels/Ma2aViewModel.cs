@@ -40,7 +40,7 @@ public sealed partial class Ma2aViewModel : ObservableObject, IDisposable
     public Ma2aRemoteViewModel Remote { get; }
 
     [ObservableProperty] private string _stateDirectory = DefaultStateDirectory();
-    [ObservableProperty] private string _executable = "ma2a";
+    [ObservableProperty] private string _executable = Environment.ProcessPath ?? "dsharp";
     [ObservableProperty] private string _selectedGroup;
     [ObservableProperty] private Ma2aCommandDefinition? _selectedCommand;
     [ObservableProperty] private string _status = "选择 MA2A 状态目录并连接。连接不会启动 Runtime。";
@@ -254,10 +254,7 @@ public sealed partial class Ma2aViewModel : ObservableObject, IDisposable
         try
         {
             _ = CreateClient();
-            var start = new ProcessStartInfo(Executable) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true };
-            start.ArgumentList.Add("--state-dir");
-            start.ArgumentList.Add(StateDirectory);
-            start.ArgumentList.Add(operation);
+            var start = BuildLifecycleStartInfo(Executable, StateDirectory, operation);
             using var process = Process.Start(start) ?? throw new IOException("Unable to start MA2A lifecycle command.");
             var output = process.StandardOutput.ReadToEndAsync();
             var error = process.StandardError.ReadToEndAsync();
@@ -271,6 +268,29 @@ public sealed partial class Ma2aViewModel : ObservableObject, IDisposable
             else await ConnectAsync(_lifetime.Token);
         }
         catch (Exception error) { Status = error.Message; }
+    }
+
+    private static ProcessStartInfo BuildLifecycleStartInfo(string executable, string stateDirectory, string operation)
+    {
+        var isDotnetDll = executable.EndsWith(".dll", StringComparison.OrdinalIgnoreCase);
+        var host = isDotnetDll
+            ? (Environment.ProcessPath is { } p && string.Equals(Path.GetFileNameWithoutExtension(p), "dotnet", StringComparison.OrdinalIgnoreCase) ? p : "dotnet")
+            : executable;
+        var start = new ProcessStartInfo(host)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardError = true,
+            RedirectStandardOutput = true,
+        };
+        if (isDotnetDll)
+            start.ArgumentList.Add(executable);
+        if (!string.Equals(Path.GetFileNameWithoutExtension(executable), "ma2a", StringComparison.OrdinalIgnoreCase))
+            start.ArgumentList.Add("ma2a");
+        start.ArgumentList.Add("--state-dir");
+        start.ArgumentList.Add(stateDirectory);
+        start.ArgumentList.Add(operation);
+        return start;
     }
 
     private static async Task WaitForLauncherAsync(Process process, CancellationToken cancellationToken)

@@ -1,4 +1,22 @@
 using Dsh.Ma2a.Integration;
+using Dsh.Ma2a.Runtime;
+
+if (args is ["ma2a", ..])
+    return await Ma2aRuntimeCli.RunAsync(args[1..]);
+
+if (args is ["--example-agent", ..])
+{
+    using var agentCts = new CancellationTokenSource();
+    Console.CancelKeyPress += (_, eventArgs) => { eventArgs.Cancel = true; agentCts.Cancel(); };
+    return await ExampleWorkers.RunAgentAsync(args[1..], agentCts.Token);
+}
+
+if (args is ["--example-service", ..])
+{
+    using var serviceCts = new CancellationTokenSource();
+    Console.CancelKeyPress += (_, eventArgs) => { eventArgs.Cancel = true; serviceCts.Cancel(); };
+    return await ExampleWorkers.RunServiceAsync(args[1..], serviceCts.Token);
+}
 
 if (args.Length is 6 or 8 && args[0] is "--cross-state" or "--cross-full" && args[2] == "--target-file" && args[4] == "--root")
 {
@@ -26,9 +44,27 @@ if (args.Length is 6 or 8 && args[0] is "--cross-state" or "--cross-full" && arg
     }
 }
 
-if (args.Length != 4 || args[0] != "--ma2a" || args[2] != "--state-root")
+string binary;
+string stateRoot;
+var ephemeralRoot = false;
+if (args.Length == 4 && args[0] == "--ma2a" && args[2] == "--state-root")
 {
-    await Console.Error.WriteLineAsync("Usage: Dsh.Ma2a.Integration --ma2a <absolute-binary> --state-root <repo-local-directory>");
+    binary = args[1];
+    stateRoot = args[3];
+}
+else if (args.Length == 0)
+{
+    var processPath = Environment.ProcessPath
+        ?? throw new InvalidOperationException("Unable to locate Dsh.Ma2a.Integration executable.");
+    binary = string.Equals(Path.GetFileNameWithoutExtension(processPath), "dotnet", StringComparison.OrdinalIgnoreCase)
+        ? typeof(NativeRuntimePair).Assembly.Location
+        : processPath;
+    stateRoot = NativeRuntimePair.FindDefaultStateRoot();
+    ephemeralRoot = true;
+}
+else
+{
+    await Console.Error.WriteLineAsync("Usage: Dsh.Ma2a.Integration [--ma2a <absolute-binary> --state-root <repo-local-directory>]");
     return 2;
 }
 
@@ -36,7 +72,7 @@ try
 {
     using var cancellation = new CancellationTokenSource();
     Console.CancelKeyPress += (_, eventArgs) => { eventArgs.Cancel = true; cancellation.Cancel(); };
-    await using var pair = await NativeRuntimePair.StartAsync(args[1], args[3], cancellation.Token);
+    await using var pair = await NativeRuntimePair.StartAsync(binary, stateRoot, cancellation.Token);
     await ControlScenarios.InitializeAsync(pair, cancellation.Token);
     await ServicesScenarios.RunAsync(pair, cancellation.Token);
     await GuiScenarios.RunAsync(pair, cancellation.Token);
@@ -49,4 +85,9 @@ catch (Exception error)
 {
     await Console.Error.WriteLineAsync($"FAIL {error.GetType().Name}: {error.Message}");
     return 1;
+}
+finally
+{
+    if (ephemeralRoot && Directory.Exists(stateRoot))
+        try { Directory.Delete(stateRoot, recursive: true); } catch { }
 }

@@ -24,13 +24,12 @@ public sealed record Ma2aCommandDefinition(string Operation, JsonElement Schema)
         _ when Operation.StartsWith("process_", StringComparison.Ordinal) => "持久进程",
         _ when Operation.StartsWith("service_", StringComparison.Ordinal) => "资源暴露 / 托管服务",
         _ when Operation.Contains("relay", StringComparison.Ordinal) => "连接 / 中继",
-        _ when Operation.StartsWith("ui_", StringComparison.Ordinal) || Operation == "session_revoke_all" => "Web 控制台",
         _ => "Runtime / Endpoint",
     };
 
     public string Label => Operation.Replace('_', ' ');
     public bool IsMutation => Schema.GetProperty("fields").TryGetProperty("request_id", out _);
-    public bool RequiresConfirmation => IsMutation || Operation is "ui_start" or "ui_stop";
+    public bool RequiresConfirmation => IsMutation;
     public IReadOnlyList<Ma2aFieldViewModel> CreateFields() => Schema.GetProperty("fields").EnumerateObject()
         .Where(field => field.Name != "request_id")
         .Select(field => new Ma2aFieldViewModel(field.Name, field.Value)).ToArray();

@@ -106,8 +106,31 @@ internal static class AgentServiceScenarios
 
     internal static string ExampleBinary(NativeRuntimePair pair, string name)
     {
-        var path = Path.Combine(Path.GetDirectoryName(pair.BinaryPath)!, OperatingSystem.IsWindows() ? $"{name}.exe" : name);
-        NativeRuntimePair.Check(File.Exists(path), "Build the MA2A SDK example binaries next to the selected Runtime before acceptance.");
+        var binDir = Path.Combine(pair.Root, "bin");
+        Directory.CreateDirectory(binDir);
+        var flag = name switch
+        {
+            "ma2a-example-agent" => "--example-agent",
+            "ma2a-example-service" => "--example-service",
+            _ => throw new ArgumentException($"Unknown MA2A example worker '{name}'.", nameof(name)),
+        };
+        var hostExe = Environment.ProcessPath
+            ?? throw new InvalidOperationException("Unable to resolve current Dsh.Ma2a.Integration executable.");
+        var isDotnet = string.Equals(Path.GetFileNameWithoutExtension(hostExe), "dotnet", StringComparison.OrdinalIgnoreCase);
+        var entryDll = Environment.GetCommandLineArgs().FirstOrDefault() ?? typeof(AgentServiceScenarios).Assembly.Location;
+
+        if (OperatingSystem.IsWindows())
+        {
+            var scriptPath = Path.Combine(binDir, $"{name}.cmd");
+            var invoke = isDotnet ? $"\"{hostExe}\" \"{entryDll}\"" : $"\"{hostExe}\"";
+            File.WriteAllText(scriptPath, $"@echo off\r\n{invoke} {flag} %*\r\n");
+            return scriptPath;
+        }
+
+        var path = Path.Combine(binDir, name);
+        var unixInvoke = isDotnet ? $"exec \"{hostExe}\" \"{entryDll}\" {flag} \"$@\"" : $"exec \"{hostExe}\" {flag} \"$@\"";
+        File.WriteAllText(path, $"#!/bin/sh\n{unixInvoke}\n");
+        File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         return path;
     }
 
