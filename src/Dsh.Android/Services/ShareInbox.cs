@@ -1,14 +1,12 @@
 namespace Dsh.Android.Services;
 
-public sealed record ShareItem(string Text, string Name, string MediaType, byte[] Image, string Error, long ImageGeneration = 0)
+public sealed record ShareItem(string Text, string Name, string MediaType, byte[] Image, string Error)
 {
     public static ShareItem ForText(string text) => new(text, "", "", [], "");
 
-    public static ShareItem ForImage(string name, string mediaType, byte[] image, long imageGeneration = 0)
-        => new("", name, mediaType, image, "", imageGeneration);
+    public static ShareItem ForImage(string name, string mediaType, byte[] image) => new("", name, mediaType, image, "");
 
-    public static ShareItem ForError(string error, long imageGeneration = 0)
-        => new("", "", "", [], error, imageGeneration);
+    public static ShareItem ForError(string error) => new("", "", "", [], error);
 }
 
 /**
@@ -19,36 +17,8 @@ public static class ShareInbox
 {
     private static readonly Lock Gate = new();
     private static readonly Queue<ShareItem> Pending = new();
-    private static long _imageGeneration;
 
     public static event Action? Changed;
-
-    public static long BeginImageSelection()
-    {
-        lock (Gate)
-        {
-            var generation = ++_imageGeneration;
-            if (Pending.Count > 0)
-            {
-                var retained = new Queue<ShareItem>(Pending.Count);
-                while (Pending.Count > 0)
-                {
-                    var item = Pending.Dequeue();
-                    if (item.ImageGeneration == 0 && item.Image.Length == 0)
-                        retained.Enqueue(item);
-                }
-                while (retained.Count > 0)
-                    Pending.Enqueue(retained.Dequeue());
-            }
-            return generation;
-        }
-    }
-
-    public static bool IsCurrentImageSelection(long generation)
-    {
-        lock (Gate)
-            return generation > 0 && generation == _imageGeneration;
-    }
 
     public static void Offer(ShareItem item)
     {
@@ -57,29 +27,9 @@ public static class ShareInbox
         Changed?.Invoke();
     }
 
-    public static void OfferImage(ShareItem item, long generation)
-    {
-        lock (Gate)
-        {
-            if (generation <= 0 || generation != _imageGeneration)
-                return;
-            Pending.Enqueue(item with { ImageGeneration = generation });
-        }
-        Changed?.Invoke();
-    }
-
     public static ShareItem? Take()
     {
         lock (Gate)
-        {
-            while (Pending.Count > 0)
-            {
-                var item = Pending.Dequeue();
-                if (item.ImageGeneration > 0 && item.ImageGeneration != _imageGeneration)
-                    continue;
-                return item;
-            }
-            return null;
-        }
+            return Pending.Count > 0 ? Pending.Dequeue() : null;
     }
 }

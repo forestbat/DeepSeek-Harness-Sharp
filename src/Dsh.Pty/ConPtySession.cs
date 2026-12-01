@@ -17,7 +17,7 @@ internal sealed class ConPtySession : IDisposable
     private readonly IntPtr _threadHandle;
     private readonly FileStream _input;
     private readonly FileStream _output;
-    private int _disposed;
+    private bool _disposed;
 
     private ConPtySession(IntPtr pseudoConsole, IntPtr processHandle, IntPtr threadHandle, int pid, FileStream input, FileStream output)
     {
@@ -144,14 +144,14 @@ internal sealed class ConPtySession : IDisposable
 
     public void Resize(int rows, int columns)
     {
-        if (Volatile.Read(ref _disposed) != 0)
+        if (_disposed)
             return;
         ResizePseudoConsole(_pseudoConsole, new Coord((short)Math.Max(1, columns), (short)Math.Max(1, rows)));
     }
 
     public async Task StopAsync()
     {
-        if (Volatile.Read(ref _disposed) != 0)
+        if (_disposed)
             return;
         try
         {
@@ -161,16 +161,13 @@ internal sealed class ConPtySession : IDisposable
         catch
         {
         }
-        finally
-        {
-            Dispose();
-        }
     }
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        if (_disposed)
             return;
+        _disposed = true;
         ClosePseudoConsole(_pseudoConsole);
         _input.Dispose();
         _output.Dispose();

@@ -1,6 +1,5 @@
 using System.Security.Cryptography;
 using System.Text.Json;
-using Dsh.Plugins;
 
 namespace Dsh.Boot;
 
@@ -17,30 +16,9 @@ public static class PluginInstall
     {
         var installed = ResolveInstallPath(sourcePath, pluginsRoot);
         var staging = Path.GetDirectoryName(installed)!;
-        var name = Path.GetFileNameWithoutExtension(sourcePath);
-        var files = ArtifactFiles(sourcePath);
-        if (files.All(file => PathsEqual(file, Path.Combine(staging, Path.GetFileName(file)))))
-            return installed;
-        if (!overwrite)
-            ValidateNoConflicts(files, staging);
-        var stageDir = Path.Combine(pluginsRoot, PluginHost.StagingDirectoryName, $"{name}-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(stageDir);
-        try
-        {
-            foreach (var file in files)
-            {
-                var fileName = Path.GetFileName(file);
-                var liveDestination = Path.Combine(staging, fileName);
-                if (!overwrite && File.Exists(liveDestination))
-                    continue;
-                File.Copy(file, Path.Combine(stageDir, fileName), overwrite: true);
-            }
-            CommitStagedFiles(stageDir, staging, pluginsRoot, name, overwrite);
-        }
-        finally
-        {
-            TryDeleteDirectory(stageDir);
-        }
+        Directory.CreateDirectory(staging);
+        foreach (var file in ArtifactFiles(sourcePath))
+            CopyIfChanged(file, Path.Combine(staging, Path.GetFileName(file)), overwrite);
         return installed;
     }
 
@@ -110,74 +88,19 @@ public static class PluginInstall
         return JsonDocument.Parse(bytes);
     }
 
-    private static void ValidateNoConflicts(IReadOnlyList<string> files, string staging)
-    {
-        foreach (var file in files)
-        {
-            var destination = Path.Combine(staging, Path.GetFileName(file));
-            if (!PathsEqual(file, destination) && File.Exists(destination) && !ContentEquals(file, destination))
-                throw new InvalidOperationException($"conflicting file already installed: {destination}");
-        }
-    }
-
-    private static void CommitStagedFiles(string stageDir, string staging, string pluginsRoot, string name, bool overwrite)
-    {
-        if (!Directory.Exists(staging))
-        {
-            Directory.Move(stageDir, staging);
-            return;
-        }
-        if (overwrite)
-        {
-            var backupDir = Path.Combine(pluginsRoot, PluginHost.StagingDirectoryName, $"{name}-backup-{Guid.NewGuid():N}");
-            Directory.Move(staging, backupDir);
-            var committed = false;
-            try
-            {
-                Directory.Move(stageDir, staging);
-                committed = true;
-            }
-            finally
-            {
-                if (!committed && Directory.Exists(backupDir) && !Directory.Exists(staging))
-                {
-                    try
-                    {
-                        Directory.Move(backupDir, staging);
-                    }
-                    catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-                    {
-                    }
-                }
-            }
-            TryDeleteDirectory(backupDir);
-            return;
-        }
-        foreach (var stagedFile in Directory.EnumerateFiles(stageDir))
-        {
-            var destination = Path.Combine(staging, Path.GetFileName(stagedFile));
-            if (!File.Exists(destination))
-                File.Move(stagedFile, destination, overwrite: false);
-        }
-    }
-
-    private static bool PathsEqual(string left, string right)
+    private static void CopyIfChanged(string source, string destination, bool overwrite)
     {
         var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        return string.Equals(Path.GetFullPath(left), Path.GetFullPath(right), comparison);
-    }
-
-    private static void TryDeleteDirectory(string directory)
-    {
-        if (!Directory.Exists(directory))
+        if (string.Equals(Path.GetFullPath(source), Path.GetFullPath(destination), comparison))
             return;
-        try
+        if (File.Exists(destination))
         {
-            Directory.Delete(directory, recursive: true);
+            if (ContentEquals(source, destination))
+                return;
+            if (!overwrite)
+                throw new InvalidOperationException($"conflicting file already installed: {destination}");
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-        }
+        File.Copy(source, destination, overwrite: overwrite);
     }
 
     private static bool ContentEquals(string a, string b)

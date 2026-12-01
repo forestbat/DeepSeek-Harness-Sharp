@@ -8,10 +8,6 @@ namespace Dsh.Boot;
 
 public sealed class HarnessPluginManager : IDisposable
 {
-    private const int CollectionGcRounds = 15;
-    private const int FileRetryAttempts = 15;
-    private const int FileRetryDelayMs = 25;
-
     private readonly PluginHost _host;
     private readonly Composition _composition;
     private readonly HarnessHome _home;
@@ -134,7 +130,7 @@ public sealed class HarnessPluginManager : IDisposable
         if (domain.Any(HasLeakedPackage))
             return message;
         _artifactPaths.Remove(trimmed);
-        var uninstall = await UninstallInstalledAsync(trimmed);
+        var uninstall = UninstallInstalled(trimmed);
         return uninstall is null ? message : $"{message}; {uninstall}";
     }
 
@@ -151,31 +147,22 @@ public sealed class HarnessPluginManager : IDisposable
         return Removed(package, leaked);
     }
 
-    private async Task<string?> UninstallInstalledAsync(string package)
+    private string? UninstallInstalled(string package)
     {
         if (!_installedDirectories.Remove(package, out var directory))
             return null;
         // A deployment can contain multiple packages. Removing one must not delete its siblings' files.
         if (_installedDirectories.Values.Contains(directory, StringComparer.Ordinal))
             return "installation directory retained for other packages";
-        for (var attempt = 0; ; attempt++)
+        try
         {
-            try
-            {
-                PluginInstall.Uninstall(directory, _pluginsDirectory);
-                return $"已删除安装目录 {directory}";
-            }
-            catch (Exception error) when (attempt + 1 < FileRetryAttempts && error is IOException or UnauthorizedAccessException)
-            {
-                GC.Collect(2, GCCollectionMode.Forced, blocking: true);
-                GC.WaitForPendingFinalizers();
-                await Task.Delay(FileRetryDelayMs);
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
-            {
-                _installedDirectories[package] = directory;
-                return $"删除安装目录失败: {directory}: {error.Message}";
-            }
+            PluginInstall.Uninstall(directory, _pluginsDirectory);
+            return $"已删除安装目录 {directory}";
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            _installedDirectories[package] = directory;
+            return $"删除安装目录失败: {directory}: {error.Message}";
         }
     }
 
@@ -409,46 +396,21 @@ public sealed class HarnessPluginManager : IDisposable
             await PersistAsync(trimmed, existing => Toggled(existing, enabled: true), commit);
         var domain = CaptureDomain(trimmed);
         var previousDirectory = _installedDirectories.GetValueOrDefault(trimmed);
-        var wasActive = domain.Any(member => _composition.Find(member) is not null);
         var unloaded = await ReleaseDomainForMutationAsync(trimmed, domain, reclaimArtifact: true, signal);
         if (unloaded is not null)
             return unloaded;
         signal.ThrowIfCancellationRequested();
         var targetArtifact = sourcePath.Path is not null
-            ? await InstallReloadArtifactAsync(trimmed, sourcePath.Path, previousDirectory)
+            ? InstallReloadArtifact(trimmed, sourcePath.Path, previousDirectory)
             : (Path: existingArtifact, Error: (string?)null);
         if (targetArtifact.Error is not null)
-        {
-            if (!wasActive)
-                return targetArtifact.Error;
-            var restored = await RestorePreviousActivationAsync(existingArtifact, domain, signal);
-            return $"{targetArtifact.Error}; {restored}";
-        }
+            return targetArtifact.Error;
         if (targetArtifact.Path is { } path)
             return $"plugin {trimmed} reloaded; {await LoadAndActivateArtifactAsync(path, signal)}";
         if (_sandbox is not null)
             Track(await _sandbox.ScanAsync(signal));
         var messages = await ActivatePackagesAsync(domain);
         return messages.Count == 0 ? $"plugin {trimmed} reloaded" : $"plugin {trimmed} reloaded; {string.Join("; ", messages)}";
-    }
-
-    private async Task<string> RestorePreviousActivationAsync(string? existingArtifact, IReadOnlyList<string> domain, CancellationToken signal)
-    {
-        try
-        {
-            if (existingArtifact is not null && File.Exists(existingArtifact))
-                return $"previous activation restore: {await LoadAndActivateArtifactAsync(existingArtifact, signal)}";
-            if (_sandbox is not null)
-                Track(await _sandbox.ScanAsync(signal));
-            var messages = await ActivatePackagesAsync(domain);
-            return messages.Count == 0
-                ? "previous activation restore skipped (no packages to activate)"
-                : $"previous activation restore: {string.Join("; ", messages)}";
-        }
-        catch (Exception error) when (error is not OperationCanceledException)
-        {
-            return $"previous activation restore failed: {error.Message}";
-        }
     }
 
     private async Task<(string? Path, string? Error)> ValidateReloadSourceAsync(string package, string? artifactPath, CancellationToken signal)
@@ -496,28 +458,14 @@ public sealed class HarnessPluginManager : IDisposable
         return collected ? null : retained;
     }
 
-    private async Task<(string? Path, string? Error)> InstallReloadArtifactAsync(string package, string sourcePath, string? previousDirectory)
+    private (string? Path, string? Error) InstallReloadArtifact(string package, string sourcePath, string? previousDirectory)
     {
         try
         {
-            string installed;
-            for (var attempt = 0; ; attempt++)
-            {
-                try
-                {
-                    installed = PluginInstall.Install(sourcePath, _pluginsDirectory, overwrite: true);
-                    break;
-                }
-                catch (Exception error) when (attempt + 1 < FileRetryAttempts && error is IOException or UnauthorizedAccessException)
-                {
-                    GC.Collect(2, GCCollectionMode.Forced, blocking: true);
-                    GC.WaitForPendingFinalizers();
-                    await Task.Delay(FileRetryDelayMs);
-                }
-            }
+            var installed = PluginInstall.Install(sourcePath, _pluginsDirectory, overwrite: true);
             var directory = Path.GetDirectoryName(installed)!;
             if (previousDirectory is not null && !PathsEqual(previousDirectory, directory))
-                await UninstallInstalledAsync(package);
+                UninstallInstalled(package);
             _installedDirectories[package] = directory;
             return (installed, null);
         }
@@ -607,7 +555,7 @@ public sealed class HarnessPluginManager : IDisposable
             OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         foreach (var subdirectory in Directory.EnumerateDirectories(_pluginsDirectory).OrderBy(path => path, StringComparer.Ordinal))
         {
-            if (Path.GetFileName(subdirectory) is PluginHost.SharedPoolDirectoryName or PluginHost.StagingDirectoryName)
+            if (Path.GetFileName(subdirectory) == PluginHost.SharedPoolDirectoryName)
                 continue;
             foreach (var file in Directory.EnumerateFiles(subdirectory).OrderBy(path => path, StringComparer.Ordinal))
             {
@@ -875,7 +823,7 @@ public sealed class HarnessPluginManager : IDisposable
     {
         var (collected, report) = await Task.Run(() =>
         {
-            var success = PluginUnloader.WaitForCollection(weak, out var detail, maxRounds: CollectionGcRounds);
+            var success = PluginUnloader.WaitForCollection(weak, out var detail);
             return (success, detail);
         });
         if (collected)

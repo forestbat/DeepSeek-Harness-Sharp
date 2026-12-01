@@ -22,7 +22,6 @@ namespace Dsh.Android;
 public class MainActivity : AvaloniaMainActivity
 {
     private const int PostNotificationsRequest = 1;
-    private CancellationTokenSource? _shareImageCts;
 
     /** 前台服务只允许在 App 可交互时启动; 自动连接发生在 Activity 创建之前, 由 OnResume 补启。 */
     public static bool IsForeground { get; private set; }
@@ -83,18 +82,6 @@ public class MainActivity : AvaloniaMainActivity
         base.OnPause();
     }
 
-    protected override void OnDestroy()
-    {
-        try
-        {
-            Interlocked.Exchange(ref _shareImageCts, null)?.Cancel();
-        }
-        catch (ObjectDisposedException)
-        {
-        }
-        base.OnDestroy();
-    }
-
     /** 分享只接受单条: 一段文字或一张图; 多图分享走同一入口会分多次处理, 这里不排队多张。 */
     private void HandleShare(Intent? intent)
     {
@@ -106,68 +93,36 @@ public class MainActivity : AvaloniaMainActivity
             ? intent.GetParcelableExtra(Intent.ExtraStream, Java.Lang.Class.FromType(typeof(global::Android.Net.Uri)))
             : intent.GetParcelableExtra(Intent.ExtraStream);
         if (stream is global::Android.Net.Uri { Scheme: not null } uri)
-        {
-            var generation = ShareInbox.BeginImageSelection();
-            var cts = new CancellationTokenSource();
-            var previous = Interlocked.Exchange(ref _shareImageCts, cts);
-            try
-            {
-                previous?.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-            var declaredType = intent.Type;
-            var token = cts.Token;
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await OfferImage(uri, declaredType, generation, token).ConfigureAwait(false);
-                }
-                finally
-                {
-                    Interlocked.CompareExchange(ref _shareImageCts, null, cts);
-                    cts.Dispose();
-                }
-            });
-        }
+            OfferImage(uri, intent.Type);
     }
 
-    private async Task OfferImage(global::Android.Net.Uri uri, string? declaredType, long generation, CancellationToken token)
+    private void OfferImage(global::Android.Net.Uri uri, string? declaredType)
     {
         try
         {
-            if (token.IsCancellationRequested || !ShareInbox.IsCurrentImageSelection(generation))
-                return;
             using var input = ContentResolver?.OpenInputStream(uri);
             if (input is null)
             {
-                ShareInbox.OfferImage(ShareItem.ForError("无法读取分享的图片", generation), generation);
+                ShareInbox.Offer(ShareItem.ForError("无法读取分享的图片"));
                 return;
             }
-            var read = await ImageAttachments.ReadBoundedAsync(input, cancellationToken: token).ConfigureAwait(false);
-            if (read.IsEmpty || read.ExceedsLimit || read.Bytes is not { } bytes)
+            using var buffer = new MemoryStream();
+            input.CopyTo(buffer);
+            if (buffer.Length == 0 || buffer.Length > ImageAttachments.MaxBytes)
             {
-                ShareInbox.OfferImage(
-                    ShareItem.ForError($"分享的图片为空或超过 {ImageAttachments.MaxBytes / (1024 * 1024)} MB", generation),
-                    generation);
+                ShareInbox.Offer(ShareItem.ForError($"分享的图片为空或超过 {ImageAttachments.MaxBytes / (1024 * 1024)} MB"));
                 return;
             }
-            var name = DisplayName(uri);
+            var bytes = buffer.ToArray();
             var mediaType = ImageAttachments.Sniff(bytes)
-                ?? ImageAttachments.MediaTypeForExtension(Path.GetExtension(name))
+                ?? ImageAttachments.MediaTypeForExtension(Path.GetExtension(DisplayName(uri)))
                 ?? declaredType
                 ?? "image/png";
-            ShareInbox.OfferImage(ShareItem.ForImage(name, mediaType, bytes, generation), generation);
-        }
-        catch (System.OperationCanceledException) when (token.IsCancellationRequested || !ShareInbox.IsCurrentImageSelection(generation))
-        {
+            ShareInbox.Offer(ShareItem.ForImage(DisplayName(uri), mediaType, bytes));
         }
         catch (Exception error)
         {
-            if (!token.IsCancellationRequested && ShareInbox.IsCurrentImageSelection(generation))
-                ShareInbox.OfferImage(ShareItem.ForError($"读取分享的图片失败: {error.Message}", generation), generation);
+            ShareInbox.Offer(ShareItem.ForError($"读取分享的图片失败: {error.Message}"));
         }
     }
 

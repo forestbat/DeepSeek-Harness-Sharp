@@ -240,7 +240,7 @@ internal sealed class SshProxyProcess : IAsyncDisposable
                 throw new IOException("The SSH authentication secret could not be removed.");
             try
             {
-                SshTransport.DeleteAskPass(path);
+                File.Delete(path);
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {

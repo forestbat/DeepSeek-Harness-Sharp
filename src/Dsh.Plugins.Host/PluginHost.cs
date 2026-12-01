@@ -33,7 +33,6 @@ public class PluginHost
     private const string RegistrationsMethodName = "Registrations";
     private const string SharedDependenciesMethodName = "SharedDependencies";
     public const string SharedPoolDirectoryName = ".shared";
-    public const string StagingDirectoryName = ".staging";
 
     public PluginCatalog Catalog { get; } = new();
 
@@ -205,7 +204,7 @@ public class PluginHost
         var seenAssemblies = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var subdirectory in Directory.EnumerateDirectories(directory).OrderBy(path => path, StringComparer.Ordinal))
         {
-            if (Path.GetFileName(subdirectory) is SharedPoolDirectoryName or StagingDirectoryName)
+            if (Path.GetFileName(subdirectory) == SharedPoolDirectoryName)
                 continue;
             foreach (var file in Directory.EnumerateFiles(subdirectory).OrderBy(path => path, StringComparer.Ordinal))
                 LoadArtifact(file, subdirectory, seenAssemblies, nativeBridge, packages, managed, nativePlugins, skipped, flatLayout: false);
