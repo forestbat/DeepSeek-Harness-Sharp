@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
+using Dsh.Pty;
 
 namespace Dsh.Ma2a.Runtime;
 
@@ -100,32 +101,35 @@ public static class Ma2aRuntimeCli
         Directory.CreateDirectory(stateDir);
         CleanupStaleSocket(stateDir);
 
-        var startInfo = BuildServeProcessStartInfo(stateDir);
-        using var child = Process.Start(startInfo)
-            ?? throw new InvalidOperationException("Failed to launch MA2A serve process.");
-        child.StandardInput.Close();
-        _ = child.StandardOutput.ReadToEndAsync(CancellationToken.None);
-        var childErrTask = child.StandardError.ReadToEndAsync(CancellationToken.None);
+        var (fileName, arguments) = BuildServeCommand(stateDir);
+        var daemonLifetime = BackgroundProcess.Start(
+            fileName, arguments, Directory.GetCurrentDirectory(), new Dictionary<string, string?>());
 
         var stopwatch = Stopwatch.StartNew();
         while (stopwatch.Elapsed < StartupDeadline)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (child.HasExited)
-            {
-                var errText = await childErrTask.ConfigureAwait(false);
-                if (!string.IsNullOrWhiteSpace(errText))
-                    await Console.Error.WriteLineAsync(errText).ConfigureAwait(false);
-                await Console.Error.WriteLineAsync($"MA2A serve exited prematurely with code {child.ExitCode}.").ConfigureAwait(false);
-                return child.ExitCode != 0 ? child.ExitCode : 1;
-            }
             if (await IsHealthyAsync(stateDir, cancellationToken).ConfigureAwait(false))
                 return 0;
+            if (daemonLifetime.IsCompleted)
+            {
+                await Console.Error.WriteLineAsync("MA2A serve exited prematurely.").ConfigureAwait(false);
+                return 1;
+            }
             await Task.Delay(100, cancellationToken).ConfigureAwait(false);
         }
 
         await Console.Error.WriteLineAsync("Timed out waiting for MA2A runtime to become ready.").ConfigureAwait(false);
-        try { if (!child.HasExited) child.Kill(entireProcessTree: true); } catch { }
+        if (TryReadPid(stateDir) is { } pid)
+        {
+            try
+            {
+                using var process = Process.GetProcessById(pid);
+                if (!process.HasExited)
+                    process.Kill(entireProcessTree: true);
+            }
+            catch { }
+        }
         return 1;
     }
 
@@ -192,31 +196,19 @@ public static class Ma2aRuntimeCli
         }
     }
 
-    private static ProcessStartInfo BuildServeProcessStartInfo(string stateDir)
+    private static (string FileName, IReadOnlyList<string> Arguments) BuildServeCommand(string stateDir)
     {
-        var processPath = Environment.ProcessPath
+        var executable = Environment.ProcessPath
             ?? throw new InvalidOperationException("Unable to determine current executable path.");
-        var exeName = Path.GetFileNameWithoutExtension(processPath);
-        var startInfo = new ProcessStartInfo(processPath)
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-        if (string.Equals(exeName, "dotnet", StringComparison.OrdinalIgnoreCase))
+        List<string> arguments = [];
+        if (string.Equals(Path.GetFileNameWithoutExtension(executable), "dotnet", StringComparison.OrdinalIgnoreCase))
         {
             var entryDll = Environment.GetCommandLineArgs().FirstOrDefault();
             if (!string.IsNullOrWhiteSpace(entryDll))
-                startInfo.ArgumentList.Add(entryDll);
+                arguments.Add(entryDll);
         }
-        startInfo.ArgumentList.Add("ma2a");
-        startInfo.ArgumentList.Add("--state-dir");
-        startInfo.ArgumentList.Add(stateDir);
-        startInfo.ArgumentList.Add("--daemon");
-        startInfo.ArgumentList.Add("serve");
-        return startInfo;
+        arguments.AddRange(["ma2a", "--state-dir", stateDir, "--daemon", "serve"]);
+        return (executable, arguments);
     }
 
     private static int? TryReadPid(string stateDir)
