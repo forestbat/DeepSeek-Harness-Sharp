@@ -52,6 +52,7 @@ internal sealed record WebhookAckResponse(
 [JsonSerializable(typeof(AgentId))]
 [JsonSerializable(typeof(RoomId))]
 [JsonSerializable(typeof(SessionId))]
+[JsonSerializable(typeof(string))]
 [JsonSerializable(typeof(IReadOnlyDictionary<string, string>))]
 internal sealed partial class DshChannelsJsonContext : JsonSerializerContext
 {

@@ -65,6 +65,20 @@ public interface IAgentExecutionHandle : IAsyncDisposable
 
     Task<AgentExecutionSnapshot> GetStatusAsync(CancellationToken cancellationToken = default);
     Task CancelAsync(CancellationToken cancellationToken = default);
+
+    async Task<AgentExecutionSnapshot> WaitForCompletionAsync(CancellationToken cancellationToken = default)
+    {
+        var delayMs = 100;
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var snapshot = await GetStatusAsync(cancellationToken).ConfigureAwait(false);
+            if (snapshot.Completed)
+                return snapshot;
+            await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
+            delayMs = Math.Min(delayMs * 2, 1000);
+        }
+    }
 }
 
 public interface IAgentExecutionBackend

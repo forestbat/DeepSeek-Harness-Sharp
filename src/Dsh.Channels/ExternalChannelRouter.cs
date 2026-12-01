@@ -1,3 +1,5 @@
+using System.Text;
+using System.Text.Json;
 using Dsh.Agent;
 using Dsh.Core;
 using Dsh.Llm;
@@ -10,6 +12,7 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
     private const string BindingsFileName = "bindings.json";
     private const string TriggersFileName = "triggers.json";
     private const string DedupFileName = "dedup.json";
+    private const string DedupLogFileName = "dedup.jsonl";
     private const int MaxDedupEntries = 10_000;
     private const int MaxPendingReplies = 4096;
     private const long PendingReplyTtlMs = 3_600_000;
@@ -36,7 +39,8 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
     private readonly Lock _stateLock = new();
     private readonly RevisionSnapshotPersister<ChannelBindingsDocument> _bindingsPersister = new();
     private readonly RevisionSnapshotPersister<AutomationTriggersDocument> _triggersPersister = new();
-    private readonly RevisionSnapshotPersister<ChannelDedupDocument> _dedupPersister = new();
+    private readonly SemaphoreSlim _dedupIoLock = new(1, 1);
+    private int _dedupLogLines;
     private readonly Dictionary<string, IExternalChannelAdapter> _adapters = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, ChannelBinding> _bindings = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> _bindingRevisions = new(StringComparer.Ordinal);
@@ -371,13 +375,14 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
                 delivered = true;
                 if (dedupKey is not null)
                 {
-                    long dedupRevision;
+                    bool shouldCompact;
                     lock (_stateLock)
                     {
                         RecordDedupLocked(dedupKey);
-                        dedupRevision = _dedupPersister.MarkDirty();
+                        _dedupLogLines++;
+                        shouldCompact = _dedupLogLines >= MaxDedupEntries * 2;
                     }
-                    await PersistLatestDedupAsync(dedupRevision, cancellationToken).ConfigureAwait(false);
+                    await PersistDedupEntryAsync(dedupKey, shouldCompact, cancellationToken).ConfigureAwait(false);
                 }
             }
             return result;
@@ -560,13 +565,14 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
                         fired++;
                     if (dedupKey is not null)
                     {
-                        long dedupRevision;
+                        bool shouldCompact;
                         lock (_stateLock)
                         {
                             RecordDedupLocked(dedupKey);
-                            dedupRevision = _dedupPersister.MarkDirty();
+                            _dedupLogLines++;
+                            shouldCompact = _dedupLogLines >= MaxDedupEntries * 2;
                         }
-                        await PersistLatestDedupAsync(dedupRevision, cancellationToken).ConfigureAwait(false);
+                        await PersistDedupEntryAsync(dedupKey, shouldCompact, cancellationToken).ConfigureAwait(false);
                     }
                 }
             }
@@ -631,7 +637,7 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
         _triggerEngine.Dispose();
         _bindingsPersister.Dispose();
         _triggersPersister.Dispose();
-        _dedupPersister.Dispose();
+        _dedupIoLock.Dispose();
     }
 
     private string? ExtractReplyText(AgentRuntimeEvent runtimeEvent)
@@ -901,6 +907,25 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
                 }
             }
         }
+
+        if (DedupLogPath() is { } dedupLogPath && File.Exists(dedupLogPath))
+        {
+            using var fileLock = OwnerOnlyAtomicFile.AcquireLock(dedupLogPath);
+            var lines = 0;
+            foreach (var line in File.ReadLines(dedupLogPath, Encoding.UTF8))
+            {
+                if (string.IsNullOrWhiteSpace(line))
+                    continue;
+                lines++;
+                if (JsonSerializer.Deserialize(line, DshChannelsJsonContext.Default.String) is { Length: > 0 } id)
+                {
+                    lock (_stateLock)
+                        RecordDedupLocked(id);
+                }
+            }
+            lock (_stateLock)
+                _dedupLogLines = lines;
+        }
     }
 
     private void PersistLatestBindingsSync(long targetRevision)
@@ -925,17 +950,50 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
                 OwnerOnlyAtomicFile.WriteJson(path, document, DshChannelsJsonContext.Default.AutomationTriggersDocument);
             });
 
-    private Task PersistLatestDedupAsync(long targetRevision, CancellationToken cancellationToken)
-        => _dedupPersister.FlushAsync(
-            targetRevision,
-            DedupFilePath(),
-            () => { lock (_stateLock) return new ChannelDedupDocument([.. _dedupOrder]); },
-            static async (path, document, token) =>
+    private async Task PersistDedupEntryAsync(string dedupKey, bool compact, CancellationToken cancellationToken)
+    {
+        if (DedupLogPath() is not { } logPath || _disposed)
+            return;
+
+        await _dedupIoLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_disposed)
+                return;
+            using var fileLock = await OwnerOnlyAtomicFile.AcquireLockAsync(logPath, cancellationToken).ConfigureAwait(false);
+            if (!compact)
             {
-                using var fileLock = await OwnerOnlyAtomicFile.AcquireLockAsync(path, token).ConfigureAwait(false);
-                await OwnerOnlyAtomicFile.WriteJsonAsync(path, document, DshChannelsJsonContext.Default.ChannelDedupDocument, token).ConfigureAwait(false);
-            },
-            cancellationToken);
+                await OwnerOnlyAtomicFile.AppendJsonLineAsync(logPath, dedupKey, DshChannelsJsonContext.Default.String, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            List<string> active;
+            lock (_stateLock)
+            {
+                active = [.. _dedupOrder];
+                _dedupLogLines = active.Count;
+            }
+            if (Directory.GetParent(logPath)?.FullName is { } dir)
+                OwnerOnlyAtomicFile.EnsureDirectory(dir);
+            var sb = new StringBuilder();
+            foreach (var key in active)
+            {
+                sb.Append(JsonSerializer.Serialize(key, DshChannelsJsonContext.Default.String));
+                sb.Append('\n');
+            }
+            var temp = $"{logPath}.tmp.{Guid.NewGuid():N}";
+            await File.WriteAllTextAsync(temp, sb.ToString(), Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(temp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            File.Move(temp, logPath, overwrite: true);
+            if (DedupFilePath() is { } legacyPath)
+                OwnerOnlyAtomicFile.TryDelete(legacyPath);
+        }
+        finally
+        {
+            _dedupIoLock.Release();
+        }
+    }
 
     private string? BindingsFilePath()
         => _channelsDirectory is null ? null : Path.Combine(_channelsDirectory, BindingsFileName);
@@ -945,5 +1003,8 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
 
     private string? DedupFilePath()
         => _channelsDirectory is null ? null : Path.Combine(_channelsDirectory, DedupFileName);
+
+    private string? DedupLogPath()
+        => _channelsDirectory is null ? null : Path.Combine(_channelsDirectory, DedupLogFileName);
 
 }

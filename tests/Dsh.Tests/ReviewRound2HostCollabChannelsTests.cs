@@ -309,6 +309,7 @@ public sealed class ReviewRound2HostCollabChannelsTests
                 new ChannelInboundMessage("slack-wild", "slack", "C_CONCRETE", "m1", "u1", "U1", "hello", 1000, "t1"), Ct);
             var corr1 = bus.Sent.Last(e => e.EnvelopeId == d1.EnvelopeId).CorrelationId!;
             await bus.PublishEventAsync(new AgentRuntimeEvent("e1", agentA, null, AgentRuntimeEventKind.TurnCompleted, "d", 1001, corr1, "reply concrete"), Ct);
+            await V050TestHelpers.WaitUntilAsync(() => !posted.IsEmpty, Ct);
             Assert.Single(posted);
             Assert.Equal("C_CONCRETE", posted.TryDequeue(out var firstPost) ? firstPost.ChannelKey : null);
 
@@ -318,6 +319,7 @@ public sealed class ReviewRound2HostCollabChannelsTests
             var corr2 = bus.Sent.Last(e => e.EnvelopeId == d2.EnvelopeId).CorrelationId!;
             router.Bind(new ChannelBinding("slack-wild", "slack", "C_NEW", agentB, OutboundUrl: "https://slack.example.invalid/post"));
             await bus.PublishEventAsync(new AgentRuntimeEvent("e2", agentA, null, AgentRuntimeEventKind.TurnCompleted, "d", 1003, corr2, "stale"), Ct);
+            await Task.Delay(50, Ct);
             Assert.Empty(posted);
 
             // Disabling blocks both SendOutboundAsync and pending reply forwarding.
@@ -328,6 +330,7 @@ public sealed class ReviewRound2HostCollabChannelsTests
             await Assert.ThrowsAsync<InvalidOperationException>(() =>
                 router.SendOutboundAsync(new ChannelOutboundMessage("slack-wild", "blocked", ChannelKey: "C_NEW"), Ct));
             await bus.PublishEventAsync(new AgentRuntimeEvent("e3", agentB, null, AgentRuntimeEventKind.TurnCompleted, "d", 1005, corr3, "disabled"), Ct);
+            await Task.Delay(50, Ct);
             Assert.Empty(posted);
 
             // Unbinding drops pending reply routes.
@@ -337,6 +340,7 @@ public sealed class ReviewRound2HostCollabChannelsTests
             var corr4 = bus.Sent.Last(e => e.EnvelopeId == d4.EnvelopeId).CorrelationId!;
             Assert.True(router.Unbind("slack-wild"));
             await bus.PublishEventAsync(new AgentRuntimeEvent("e4", agentB, null, AgentRuntimeEventKind.TurnCompleted, "d", 1007, corr4, "unbound"), Ct);
+            await Task.Delay(50, Ct);
             Assert.Empty(posted);
         }
         finally

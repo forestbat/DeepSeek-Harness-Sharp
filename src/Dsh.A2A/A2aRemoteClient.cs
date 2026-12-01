@@ -39,7 +39,6 @@ public sealed class A2aRemoteClient(
     TimeSpan? cardCacheTtl = null,
     TimeProvider? clock = null) : IDisposable
 {
-    private const int PollIntervalMs = 300;
     private const int MaxCardCacheEntries = 256;
     private const string ProtocolVersionHeader = "A2A-Version";
     private static readonly TimeSpan DefaultCardCacheTtl = TimeSpan.FromMinutes(5);
@@ -384,12 +383,14 @@ public sealed class A2aRemoteClient(
     private static async Task<AgentTask> PollAsync(A2AClient client, AgentTask task, int timeoutSeconds, CancellationToken cancellationToken)
     {
         var deadline = DateTimeOffset.UtcNow.AddSeconds(timeoutSeconds);
+        var delayMs = 150;
         try
         {
             while (!IsTerminal(task.Status.State) && DateTimeOffset.UtcNow < deadline)
             {
-                await Task.Delay(PollIntervalMs, cancellationToken).ConfigureAwait(false);
+                await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
                 task = await client.GetTaskAsync(new GetTaskRequest { Id = task.Id }, cancellationToken).ConfigureAwait(false);
+                delayMs = Math.Min(delayMs * 2, 500);
             }
             return task;
         }

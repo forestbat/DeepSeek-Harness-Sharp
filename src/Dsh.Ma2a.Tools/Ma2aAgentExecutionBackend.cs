@@ -14,7 +14,6 @@ public sealed class Ma2aAgentExecutionBackend : IAgentExecutionBackend
 {
     public const string TargetPrefix = "ma2a:";
     private const string LocalEndpointAlias = "local";
-    private const int PollIntervalMs = 250;
     private const int MaxTrackedHandles = 256;
     private static readonly TimeSpan DefaultTaskTimeout = TimeSpan.FromSeconds(120);
 
@@ -560,6 +559,7 @@ public sealed class Ma2aAgentExecutionBackend : IAgentExecutionBackend
         internal async Task<AgentExecutionSnapshot> WaitForCompletionAsync(CancellationToken cancellationToken)
         {
             var deadline = DateTimeOffset.UtcNow.Add(DefaultTaskTimeout);
+            var delayMs = 150;
             try
             {
                 while (true)
@@ -568,7 +568,8 @@ public sealed class Ma2aAgentExecutionBackend : IAgentExecutionBackend
                     var snapshot = await GetStatusAsync(cancellationToken).ConfigureAwait(false);
                     if (snapshot.Completed || DateTimeOffset.UtcNow >= deadline)
                         return snapshot;
-                    await Task.Delay(PollIntervalMs, cancellationToken).ConfigureAwait(false);
+                    await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
+                    delayMs = Math.Min(delayMs * 2, 500);
                 }
             }
             catch (OperationCanceledException)

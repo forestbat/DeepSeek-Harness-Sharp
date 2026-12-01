@@ -546,6 +546,7 @@ public sealed class ReviewRound1HostCollabChannelsTests
             await bus.PublishEventAsync(new AgentRuntimeEvent("e1", agentA, null, AgentRuntimeEventKind.TurnCompleted, "d1", 1001, env1.CorrelationId, "reply 1"), Ct);
             await bus.PublishEventAsync(new AgentRuntimeEvent("e2", agentA, null, AgentRuntimeEventKind.TurnCompleted, "d2", 1002, env2.CorrelationId, "reply 2"), Ct);
 
+            await V050TestHelpers.WaitUntilAsync(() => outboundPosts.Count >= 2, Ct);
             Assert.Equal(2, outboundPosts.Count);
             Assert.Contains(outboundPosts, item => item.Body == "reply 1" && item.ThreadId == "1700.77");
             Assert.Contains(outboundPosts, item => item.Body == "reply 2" && item.ThreadId == "1700.77");

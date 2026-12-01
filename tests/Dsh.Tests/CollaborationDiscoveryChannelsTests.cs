@@ -690,7 +690,9 @@ public sealed class CollaborationDiscoveryChannelsTests
             slackEnvelope.CorrelationId,
             "Deploy v0.5.0 succeeded on all nodes."), TestContext.Current.CancellationToken);
 
-        Assert.True(outboundSink.Received.TryDequeue(out var slackOutbound));
+        (string Path, string? Authorization, string Body) slackOutbound = default;
+        await V050TestHelpers.WaitUntilAsync(() => outboundSink.Received.TryDequeue(out slackOutbound), TestContext.Current.CancellationToken);
+        Assert.False(string.IsNullOrEmpty(slackOutbound.Path));
         Assert.Equal("/slack-post", slackOutbound.Path);
         Assert.Equal("Bearer xoxb-test-token", slackOutbound.Authorization);
         Assert.Contains("C12345", slackOutbound.Body);
@@ -757,7 +759,9 @@ public sealed class CollaborationDiscoveryChannelsTests
             discordEnvelope.CorrelationId,
             "Hello Discord!"), TestContext.Current.CancellationToken);
 
-        Assert.True(outboundSink.Received.TryDequeue(out var discordOutbound));
+        (string Path, string? Authorization, string Body) discordOutbound = default;
+        await V050TestHelpers.WaitUntilAsync(() => outboundSink.Received.TryDequeue(out discordOutbound), TestContext.Current.CancellationToken);
+        Assert.False(string.IsNullOrEmpty(discordOutbound.Path));
         Assert.Equal("/discord-post", discordOutbound.Path);
         Assert.Contains("Hello Discord!", discordOutbound.Body);
 
@@ -778,6 +782,7 @@ public sealed class CollaborationDiscoveryChannelsTests
             AgentRuntimeEventKind.TurnFailed,
             "Tool execution timed out",
             DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()), TestContext.Current.CancellationToken);
+        await V050TestHelpers.WaitUntilAsync(() => persistent.WokenAgents.Contains(watchdogAgentId), TestContext.Current.CancellationToken);
         Assert.Contains(watchdogAgentId, persistent.WokenAgents);
     }
 

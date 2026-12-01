@@ -444,8 +444,6 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
 
     private sealed class RemoteSubagentRun : ISubagentRun
     {
-        private const int PollIntervalMs = 50;
-
         private readonly IAgentExecutionRouter _router;
         private readonly CancellationTokenSource _ownAbort;
         private readonly CancellationTokenRegistration _parentRegistration;
@@ -535,15 +533,9 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
                     return AbortedResult();
                 }
 
-                AgentExecutionSnapshot snapshot;
-                while (true)
-                {
-                    _ownAbort.Token.ThrowIfCancellationRequested();
-                    snapshot = await handle.GetStatusAsync(_ownAbort.Token).ConfigureAwait(false);
-                    if (snapshot.Completed || _cancelled)
-                        break;
-                    await Task.Delay(PollIntervalMs, _ownAbort.Token).ConfigureAwait(false);
-                }
+                using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(_ownAbort.Token);
+                waitCts.CancelAfter(TimeSpan.FromMinutes(30));
+                var snapshot = await handle.WaitForCompletionAsync(waitCts.Token).ConfigureAwait(false);
 
                 if (_cancelled)
                 {

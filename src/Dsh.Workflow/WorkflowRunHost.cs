@@ -185,8 +185,6 @@ public sealed class WorkflowRunHost : IWorkflowRun
 
     private sealed class RemoteChildHandle : IChildHandle
     {
-        private const int PollIntervalMs = 50;
-
         private readonly CancellationTokenSource _cts;
         private IAgentExecutionHandle? _handle;
 
@@ -235,15 +233,9 @@ public sealed class WorkflowRunHost : IWorkflowRun
                     await BestEffortCancelAsync(handle).ConfigureAwait(false);
                     throw new OperationCanceledException(_cts.Token);
                 }
-                AgentExecutionSnapshot snapshot;
-                while (true)
-                {
-                    _cts.Token.ThrowIfCancellationRequested();
-                    snapshot = await handle.GetStatusAsync(_cts.Token).ConfigureAwait(false);
-                    if (snapshot.Completed)
-                        break;
-                    await Task.Delay(PollIntervalMs, _cts.Token).ConfigureAwait(false);
-                }
+                using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                waitCts.CancelAfter(TimeSpan.FromMinutes(30));
+                var snapshot = await handle.WaitForCompletionAsync(waitCts.Token).ConfigureAwait(false);
                 if (!snapshot.Completed)
                     throw new WorkflowError("remote agent did not complete", WorkflowErrorCodes.AgentResult);
                 if (snapshot.Outcome == AgentExecutionOutcome.Cancelled)

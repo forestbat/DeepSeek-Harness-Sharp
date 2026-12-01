@@ -341,6 +341,12 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
             await agent.WhenIdle().WaitAsync(cancellationToken).ConfigureAwait(false);
         }
 
+        public async Task<AgentExecutionSnapshot> WaitForCompletionAsync(CancellationToken cancellationToken = default)
+        {
+            await agent.WhenIdle().WaitAsync(cancellationToken).ConfigureAwait(false);
+            return await GetStatusAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 }
