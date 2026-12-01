@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using A2A;
 using Dsh.Agent;
 using Dsh.Boot;
@@ -19,6 +20,8 @@ namespace Dsh.A2A;
 public sealed class DshAgentHandler(Context ctx, string? provider = null, string? model = null)
     : IAgentHandler, IDisposable
 {
+    private sealed record ExposedTarget(AgentId? AgentId, SessionId? SessionId, string? OwnerClientId);
+
     private sealed class SessionRecord
     {
         public required AgentId AgentId { get; init; }
@@ -26,6 +29,7 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
         public AgentHandle? Handle { get; init; }
         public IAgent? Agent { get; set; }
         public bool Owned { get; init; }
+        public string? OwnerClientId { get; init; }
         public SemaphoreSlim Gate { get; } = new(1, 1);
     }
 
@@ -43,10 +47,43 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
     private readonly string? _provider = provider;
     private readonly string? _model = model;
     private readonly Dictionary<string, SessionRecord> _sessions = [];
+    private readonly Dictionary<string, ExposedTarget> _exposedTargets = [];
     /** task id -> 任务执行隔离状态: 取消只停本任务, 等待与结果采集只认本任务认领的 turn。 */
     private readonly Dictionary<string, TaskExecution> _byTask = [];
     private readonly HashSet<string> _preCanceledTasks = [];
     private readonly Lock _gate = new();
+
+    public IDisposable ExposeSession(SessionId sessionId, string? ownerClientId = null)
+        => ExposeTarget(sessionId.Value, sessionId: sessionId, ownerClientId: ownerClientId);
+
+    public IDisposable ExposeAgent(AgentId agentId, string? ownerClientId = null)
+        => ExposeTarget(agentId.Value, agentId: agentId, ownerClientId: ownerClientId);
+
+    public IDisposable ExposeTarget(
+        string contextId,
+        AgentId? agentId = null,
+        SessionId? sessionId = null,
+        string? ownerClientId = null)
+    {
+        var normalizedId = A2aContextMapping.NormalizeContextId(contextId)
+            ?? throw new ArgumentException("Exposed A2A contextId cannot be empty.", nameof(contextId));
+        if (agentId is null && sessionId is null)
+            throw new ArgumentException("Exposed A2A target must specify AgentId or SessionId.");
+
+        var normalizedOwner = A2aContextMapping.NormalizeContextId(ownerClientId);
+        var entry = new ExposedTarget(agentId, sessionId, normalizedOwner);
+        lock (_gate)
+            _exposedTargets[normalizedId] = entry;
+
+        return new CallbackDisposable(() =>
+        {
+            lock (_gate)
+            {
+                if (_exposedTargets.TryGetValue(normalizedId, out var current) && ReferenceEquals(current, entry))
+                    _exposedTargets.Remove(normalizedId);
+            }
+        });
+    }
 
     public async Task ExecuteAsync(RequestContext context, AgentEventQueue eventQueue, CancellationToken cancellationToken)
     {
@@ -221,21 +258,47 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
 
     private async Task<SessionRecord> ResolveSessionAsync(RequestContext context, CancellationToken cancellationToken)
     {
+        var callerClientId = ExtractCallerClientId(context);
+        var requestedContextId = A2aContextMapping.NormalizeContextId(context.Message?.ContextId);
+        if (requestedContextId is not null)
+        {
+            ExposedTarget? exposed;
+            lock (_gate)
+            {
+                if (_sessions.TryGetValue(requestedContextId, out var existing))
+                {
+                    EnsureClientOwnership(existing.OwnerClientId, callerClientId, requestedContextId);
+                    return existing;
+                }
+                _exposedTargets.TryGetValue(requestedContextId, out exposed);
+            }
+
+            if (exposed is null)
+                throw new A2AException($"Unknown or unexposed A2A contextId '{requestedContextId}'.", A2AErrorCode.InvalidParams);
+
+            EnsureClientOwnership(exposed.OwnerClientId, callerClientId, requestedContextId);
+            var matched = TryResolveExistingTarget(exposed.AgentId, exposed.SessionId, exposed.OwnerClientId ?? callerClientId)
+                ?? throw new A2AException($"Exposed A2A target '{requestedContextId}' does not exist.", A2AErrorCode.InvalidParams);
+
+            lock (_gate)
+            {
+                if (_sessions.TryGetValue(requestedContextId, out var existing))
+                {
+                    EnsureClientOwnership(existing.OwnerClientId, callerClientId, requestedContextId);
+                    return existing;
+                }
+                _sessions[requestedContextId] = matched;
+            }
+            return matched;
+        }
+
         lock (_gate)
         {
             if (_sessions.TryGetValue(context.ContextId, out var existing))
-                return existing;
-        }
-
-        if (TryResolveExistingTarget(context.ContextId) is { } matched)
-        {
-            lock (_gate)
             {
-                if (_sessions.TryGetValue(context.ContextId, out var existing))
-                    return existing;
-                _sessions[context.ContextId] = matched;
+                EnsureClientOwnership(existing.OwnerClientId, callerClientId, context.ContextId);
+                return existing;
             }
-            return matched;
         }
 
         var agents = _ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false)
@@ -251,12 +314,14 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
             Handle = handle,
             Agent = handle.Agent,
             Owned = true,
+            OwnerClientId = callerClientId,
         };
         lock (_gate)
         {
             if (_sessions.TryGetValue(context.ContextId, out var raced))
             {
                 handle.Dispose.Dispose();
+                EnsureClientOwnership(raced.OwnerClientId, callerClientId, context.ContextId);
                 return raced;
             }
             _sessions[context.ContextId] = created;
@@ -264,12 +329,9 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
         return created;
     }
 
-    private SessionRecord? TryResolveExistingTarget(string contextId)
+    private SessionRecord? TryResolveExistingTarget(AgentId? targetAgentId, SessionId? targetSessionId, string? ownerClientId)
     {
-        var sessionId = SessionId.Create(contextId);
-        var agentId = AgentId.Create(contextId);
-
-        if (AgentTargetResolver.ResolveLiveAgent(_ctx, agentId, sessionId) is { } liveTarget)
+        if (AgentTargetResolver.ResolveLiveAgent(_ctx, targetAgentId, targetSessionId) is { } liveTarget)
         {
             return new SessionRecord
             {
@@ -277,10 +339,11 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
                 TargetSessionId = liveTarget.Id,
                 Agent = liveTarget,
                 Owned = false,
+                OwnerClientId = ownerClientId,
             };
         }
 
-        if (AgentTargetResolver.ResolveProfile(_ctx, agentId, sessionId) is not { } profile)
+        if (AgentTargetResolver.ResolveProfile(_ctx, targetAgentId, targetSessionId) is not { } profile)
             return null;
 
         var live = AgentTargetResolver.ResolveLiveAgent(_ctx, profile.AgentId, profile.ActiveSessionId);
@@ -290,7 +353,31 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
             TargetSessionId = live?.Id ?? profile.ActiveSessionId,
             Agent = live,
             Owned = false,
+            OwnerClientId = ownerClientId,
         };
+    }
+
+    private static void EnsureClientOwnership(string? ownerClientId, string? callerClientId, string contextId)
+    {
+        if (string.IsNullOrEmpty(ownerClientId))
+            return;
+        if (!string.Equals(ownerClientId, callerClientId, StringComparison.Ordinal))
+            throw new A2AException($"Client is not authorized to access A2A contextId '{contextId}'.", A2AErrorCode.InvalidParams);
+    }
+
+    private static string? ExtractCallerClientId(RequestContext context)
+        => TryMetadataString(context.Message?.Metadata, "clientId")
+            ?? TryMetadataString(context.Message?.Metadata, "callerId")
+            ?? TryMetadataString(context.Metadata, "clientId")
+            ?? TryMetadataString(context.Metadata, "callerId");
+
+    private static string? TryMetadataString(IReadOnlyDictionary<string, JsonElement>? metadata, string key)
+    {
+        if (metadata is null || !metadata.TryGetValue(key, out var element))
+            return null;
+        return element.ValueKind == JsonValueKind.String
+            ? A2aContextMapping.NormalizeContextId(element.GetString())
+            : null;
     }
 
     private async Task<(IAgent? Agent, long StartSeq, MessageId? QueuedMessageId, string? RejectedReason)> InjectMessageAsync(

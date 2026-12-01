@@ -9,7 +9,7 @@ internal static class A2aContextMapping
         => string.IsNullOrWhiteSpace(contextId) ? null : contextId.Trim();
 
     public static string? ResolveDispatchContextId(AgentDispatchRequest request)
-        => NormalizeContextId(request.SessionId?.Value) ?? NormalizeContextId(request.AgentId?.Value);
+        => NormalizeContextId(request.SessionId?.Value);
 
     public static string? PreferReturnedContextId(string? taskContextId, string? fallbackContextId)
         => NormalizeContextId(taskContextId) ?? NormalizeContextId(fallbackContextId);

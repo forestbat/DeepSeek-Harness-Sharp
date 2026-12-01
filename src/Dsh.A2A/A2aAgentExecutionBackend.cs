@@ -86,8 +86,10 @@ public sealed class A2aAgentExecutionBackend : IAgentExecutionBackend
         try
         {
             var tasks = await _client.ListAsync(remoteTarget, agentId.Value, 10, cancellationToken).ConfigureAwait(false);
-            var latest = tasks.Tasks.LastOrDefault();
-            var seedResult = latest is null ? null : new A2aTaskResult(true, latest, latest.Answer, latest.Error);
+            if (tasks.Tasks is not { Count: > 0 })
+                return null;
+            var latest = tasks.Tasks[^1];
+            var seedResult = new A2aTaskResult(true, latest, latest.Answer, latest.Error);
             var handle = new A2aExecutionHandle(
                 _client,
                 remoteTarget,

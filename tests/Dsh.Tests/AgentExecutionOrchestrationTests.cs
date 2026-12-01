@@ -765,6 +765,8 @@ public sealed class AgentExecutionOrchestrationTests
             Options: new AgentOptions("test-provider", "test-model")), ct);
 
         using var handler = new DshAgentHandler(ctx, "test-provider", "test-model");
+        using var exposedLive = handler.ExposeSession(liveHandle.Agent.Id);
+        using var exposedSuspended = handler.ExposeAgent(suspendedProfile.AgentId);
         using var host = new A2aHost(handler, new A2aHostOptions());
         host.Start();
         using var client = new A2AClient(new Uri(host.Endpoint));
@@ -802,20 +804,135 @@ public sealed class AgentExecutionOrchestrationTests
         Assert.Equal(TaskState.Completed, r2.Task!.Status.State);
         Assert.Equal("woken-reply", r2.Task.Status.Message!.Parts[0].Text);
 
-        // 3. Brand new contextId still creates a new session.
+        // 3. Omitted contextId creates a new server-assigned A2A session.
         var r3 = await client.SendMessageAsync(new SendMessageRequest
         {
             Message = new A2AMessage
             {
                 MessageId = Guid.NewGuid().ToString("N"),
-                ContextId = "brand-new-a2a-session",
                 Role = A2ARole.User,
                 Parts = [A2APart.FromText("hello new")],
             },
         }, ct);
         Assert.Equal(TaskState.Completed, r3.Task!.Status.State);
         Assert.Equal("fresh-reply", r3.Task.Status.Message!.Parts[0].Text);
-        Assert.NotNull(agents.Get(SessionId.Create("brand-new-a2a-session")));
+        Assert.False(string.IsNullOrWhiteSpace(r3.Task.ContextId));
+        Assert.NotNull(agents.Get(SessionId.Create(r3.Task.ContextId)));
+    }
+
+    [Fact]
+    public async Task DshAgentHandler_RejectsUnknownOrUnexposedContextIdAndCrossClientOwnership()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var llmServer = await MockLlmServer.StartAsync("alice-ok", "created-ok");
+        var ctx = CreateLlmContext(llmServer.BaseUrl);
+        var agents = ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
+        var persistent = new TestPersistentManager(ctx);
+        ctx.Provide(IPersistentAgentManager.ServiceName, persistent);
+        var bus = new TestMessageBus(ctx, persistent);
+        ctx.Provide(IAgentMessageBus.ServiceName, bus);
+
+        var unexposedHandle = await agents.Create(new CreateAgentOptions(
+            SessionId.Create("unexposed-live-session"),
+            null,
+            new AgentOptions("test-provider", "test-model")), ct);
+        var aliceHandle = await agents.Create(new CreateAgentOptions(
+            SessionId.Create("alice-owned-session"),
+            null,
+            new AgentOptions("test-provider", "test-model")), ct);
+
+        using var handler = new DshAgentHandler(ctx, "test-provider", "test-model");
+        using var aliceExposure = handler.ExposeSession(aliceHandle.Agent.Id, ownerClientId: "alice");
+        using var host = new A2aHost(handler, new A2aHostOptions());
+        host.Start();
+        using var client = new A2AClient(new Uri(host.Endpoint));
+
+        var unknownErr = await Assert.ThrowsAsync<A2AException>(() => client.SendMessageAsync(new SendMessageRequest
+        {
+            Message = new A2AMessage
+            {
+                MessageId = Guid.NewGuid().ToString("N"),
+                ContextId = "unknown-external-context",
+                Role = A2ARole.User,
+                Parts = [A2APart.FromText("hi")],
+            },
+        }, ct));
+        Assert.Equal(A2AErrorCode.InvalidParams, unknownErr.ErrorCode);
+
+        var unexposedErr = await Assert.ThrowsAsync<A2AException>(() => client.SendMessageAsync(new SendMessageRequest
+        {
+            Message = new A2AMessage
+            {
+                MessageId = Guid.NewGuid().ToString("N"),
+                ContextId = unexposedHandle.Agent.Id.Value,
+                Role = A2ARole.User,
+                Parts = [A2APart.FromText("hi")],
+            },
+        }, ct));
+        Assert.Equal(A2AErrorCode.InvalidParams, unexposedErr.ErrorCode);
+
+        var bobErr = await Assert.ThrowsAsync<A2AException>(() => client.SendMessageAsync(new SendMessageRequest
+        {
+            Message = new A2AMessage
+            {
+                MessageId = Guid.NewGuid().ToString("N"),
+                ContextId = aliceHandle.Agent.Id.Value,
+                Role = A2ARole.User,
+                Parts = [A2APart.FromText("hi")],
+                Metadata = new Dictionary<string, JsonElement>
+                {
+                    ["clientId"] = JsonSerializer.SerializeToElement("bob"),
+                },
+            },
+        }, ct));
+        Assert.Equal(A2AErrorCode.InvalidParams, bobErr.ErrorCode);
+
+        var aliceOk = await client.SendMessageAsync(new SendMessageRequest
+        {
+            Message = new A2AMessage
+            {
+                MessageId = Guid.NewGuid().ToString("N"),
+                ContextId = aliceHandle.Agent.Id.Value,
+                Role = A2ARole.User,
+                Parts = [A2APart.FromText("hi")],
+                Metadata = new Dictionary<string, JsonElement>
+                {
+                    ["clientId"] = JsonSerializer.SerializeToElement("alice"),
+                },
+            },
+        }, ct);
+        Assert.Equal(TaskState.Completed, aliceOk.Task!.Status.State);
+
+        var createdByAlice = await client.SendMessageAsync(new SendMessageRequest
+        {
+            Message = new A2AMessage
+            {
+                MessageId = Guid.NewGuid().ToString("N"),
+                Role = A2ARole.User,
+                Parts = [A2APart.FromText("start owned")],
+                Metadata = new Dictionary<string, JsonElement>
+                {
+                    ["clientId"] = JsonSerializer.SerializeToElement("alice"),
+                },
+            },
+        }, ct);
+        Assert.Equal(TaskState.Completed, createdByAlice.Task!.Status.State);
+
+        var hijackErr = await Assert.ThrowsAsync<A2AException>(() => client.SendMessageAsync(new SendMessageRequest
+        {
+            Message = new A2AMessage
+            {
+                MessageId = Guid.NewGuid().ToString("N"),
+                ContextId = createdByAlice.Task.ContextId,
+                Role = A2ARole.User,
+                Parts = [A2APart.FromText("hijack")],
+                Metadata = new Dictionary<string, JsonElement>
+                {
+                    ["clientId"] = JsonSerializer.SerializeToElement("bob"),
+                },
+            },
+        }, ct));
+        Assert.Equal(A2AErrorCode.InvalidParams, hijackErr.ErrorCode);
     }
 
     [Fact]

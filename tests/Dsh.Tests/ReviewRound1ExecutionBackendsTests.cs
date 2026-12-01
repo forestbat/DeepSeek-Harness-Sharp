@@ -76,6 +76,7 @@ public sealed class ReviewRound1ExecutionBackendsTests
         var sharedAgent = sharedHandle.Agent;
 
         using var handler = new DshAgentHandler(ctx, "test-provider", "test-model");
+        using var exposed = handler.ExposeSession(sharedAgent.Id);
         using var host = new A2aHost(handler, new A2aHostOptions());
         host.Start();
         using var client = new A2AClient(new Uri(host.Endpoint));
@@ -153,6 +154,7 @@ public sealed class ReviewRound1ExecutionBackendsTests
         var sharedAgent = (AgentLoopAgent)sharedHandle.Agent;
 
         using var handler = new DshAgentHandler(ctx, "test-provider", "test-model");
+        using var exposed = handler.ExposeSession(sharedAgent.Id);
         using var host = new A2aHost(handler, new A2aHostOptions());
         host.Start();
         using var client = new A2AClient(new Uri(host.Endpoint));
