@@ -182,7 +182,10 @@ internal sealed class Ma2aProcessManager : IDisposable
     {
         var idBytes = RandomNumberGenerator.GetBytes(16);
         var idHex = Convert.ToHexStringLower(idBytes);
-        var startInfo = new ProcessStartInfo(program)
+        var useCmdWrapper = OperatingSystem.IsWindows()
+            && (program.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase)
+                || program.EndsWith(".bat", StringComparison.OrdinalIgnoreCase));
+        var startInfo = new ProcessStartInfo(useCmdWrapper ? "cmd.exe" : program)
         {
             RedirectStandardInput = enableStdin,
             RedirectStandardOutput = true,
@@ -190,6 +193,12 @@ internal sealed class Ma2aProcessManager : IDisposable
             UseShellExecute = false,
             WorkingDirectory = string.IsNullOrWhiteSpace(workingDirectory) ? Environment.CurrentDirectory : workingDirectory,
         };
+        if (useCmdWrapper)
+        {
+            startInfo.ArgumentList.Add("/d");
+            startInfo.ArgumentList.Add("/c");
+            startInfo.ArgumentList.Add(program);
+        }
         foreach (var arg in arguments)
             startInfo.ArgumentList.Add(arg);
         if (environment is not null)

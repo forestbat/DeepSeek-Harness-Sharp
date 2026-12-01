@@ -247,12 +247,32 @@ internal static class AgentServiceScenarios
             await NativeRuntimePair.PassedAsync("native Hosted Service discovery/unary/bytes/stream/resource cancellation using real SDK example");
         }, cancellationToken);
 
+    private static ProcessStartInfo CreateExampleProcessStartInfo(string binary, params string[] arguments)
+    {
+        var useCmdWrapper = OperatingSystem.IsWindows()
+            && (binary.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase)
+                || binary.EndsWith(".bat", StringComparison.OrdinalIgnoreCase));
+        var info = new ProcessStartInfo(useCmdWrapper ? "cmd.exe" : binary)
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        if (useCmdWrapper)
+        {
+            info.ArgumentList.Add("/d");
+            info.ArgumentList.Add("/c");
+            info.ArgumentList.Add(binary);
+        }
+        foreach (var argument in arguments) info.ArgumentList.Add(argument);
+        return info;
+    }
+
     internal static async Task WithHostedServiceAsync(NativeRuntimePair pair,
         Func<string, CancellationToken, Task> scenario, CancellationToken cancellationToken)
     {
         var binary = ExampleBinary(pair, "ma2a-example-service");
-        var manifestStart = new ProcessStartInfo(binary) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
-        manifestStart.ArgumentList.Add("manifest");
+        var manifestStart = CreateExampleProcessStartInfo(binary, "manifest");
         using var manifestProcess = Process.Start(manifestStart) ?? throw new InvalidOperationException("SDK example manifest command did not start.");
         var manifestOutput = manifestProcess.StandardOutput.ReadToEndAsync(cancellationToken);
         var manifestError = manifestProcess.StandardError.ReadToEndAsync(cancellationToken);
@@ -267,8 +287,7 @@ internal static class AgentServiceScenarios
         start["service"] = ServiceName;
         await pair.Target.CallAsync(start, cancellationToken);
         await pair.ExposeAsync("service", new JsonObject { ["service"] = ServiceName }, cancellationToken);
-        var hostStart = new ProcessStartInfo(binary) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
-        foreach (var argument in new[] { "serve", pair.TargetStateDirectory, ServiceName }) hostStart.ArgumentList.Add(argument);
+        var hostStart = CreateExampleProcessStartInfo(binary, "serve", pair.TargetStateDirectory, ServiceName);
         using var host = Process.Start(hostStart) ?? throw new InvalidOperationException("SDK example service did not start.");
         var stdout = host.StandardOutput.ReadToEndAsync(cancellationToken);
         var stderr = host.StandardError.ReadToEndAsync(cancellationToken);

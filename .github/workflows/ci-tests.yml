@@ -187,12 +187,8 @@ jobs:
           dotnet tests/Dsh.Ma2a.ToolTests/bin/Debug/net11.0/Dsh.Ma2a.ToolTests.dll -failSkips
           dotnet build tests/Dsh.Ma2a.Integration/Dsh.Ma2a.Integration.csproj -c Debug -m:1 --nologo
           if [ "$HAS_FFI" = true ]; then
-            INTEGRATION_EXE="tests/Dsh.Ma2a.Integration/bin/Debug/net11.0/Dsh.Ma2a.Integration"
-            if [ "$RUNNER_OS" = "Windows" ]; then
-              INTEGRATION_EXE="$INTEGRATION_EXE.exe"
-            fi
             trap 'rm -rf m' EXIT
-            "$INTEGRATION_EXE" --ma2a "$INTEGRATION_EXE" --state-root "$PWD/m"
+            dotnet tests/Dsh.Ma2a.Integration/bin/Debug/net11.0/Dsh.Ma2a.Integration.dll
           fi
 
       - name: Validate the explicitly installed native Iroh test fixture

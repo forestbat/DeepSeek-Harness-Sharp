@@ -71,7 +71,9 @@ public static class Ma2aRuntimeCli
         }
         await using var host = await Ma2aRuntimeHost.StartAsync(stateDir, cancellationToken).ConfigureAwait(false);
 
-        using var sigTerm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, _ => host.RequestShutdown());
+        using var sigTerm = OperatingSystem.IsWindows()
+            ? null
+            : PosixSignalRegistration.Create(PosixSignal.SIGTERM, _ => host.RequestShutdown());
         ConsoleCancelEventHandler ctrlC = (_, e) =>
         {
             e.Cancel = true;

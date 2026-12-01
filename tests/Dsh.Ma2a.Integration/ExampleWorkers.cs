@@ -13,6 +13,8 @@ internal static class ExampleWorkers
 {
     public static async Task<int> RunAgentAsync(string[] args, CancellationToken cancellationToken)
     {
+        Console.InputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        Console.OutputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
         _ = args; // Additional agent arguments are verified by caller configuration tests.
         string? stateDir = null;
         var waitingPrompts = new ConcurrentDictionary<string, (string Prompt, string ArtifactDir)>(StringComparer.Ordinal);
@@ -212,6 +214,8 @@ internal static class ExampleWorkers
 
     public static async Task<int> RunServiceAsync(string[] args, CancellationToken cancellationToken)
     {
+        Console.InputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        Console.OutputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
         if (args is ["manifest"])
         {
             var manifest = new JsonObject
