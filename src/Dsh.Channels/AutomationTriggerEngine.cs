@@ -12,11 +12,9 @@ internal sealed class AutomationTriggerEngine : IDisposable
     private readonly Context _ctx;
     private readonly ExternalChannelRouter _router;
     private readonly Lock _gate = new();
-    private readonly HashSet<AgentId> _subscribedAgents = [];
     private readonly List<IDisposable> _busSubscriptions = [];
     private readonly Queue<string> _seenOrder = new();
     private readonly HashSet<string> _seenEventIds = new(StringComparer.Ordinal);
-    private readonly Func<bool>? _agentCreatedSubscription;
     private IAgentMessageBus? _subscribedBus;
     private bool _disposed;
 
@@ -24,46 +22,18 @@ internal sealed class AutomationTriggerEngine : IDisposable
     {
         _ctx = ctx;
         _router = router;
-        _agentCreatedSubscription = ctx.On<AgentCreatedNotification>(
-            notification => EnsureSubscribed(notification.Agent.AgentId),
-            new EventOptions { Global = true });
 
         if (ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false) is { } bus)
             AttachBus(bus);
     }
 
-    public void EnsureSubscribed(AgentId agentId, IAgentMessageBus? resolvedBus = null)
+    public void EnsureSubscribed(AgentId _, IAgentMessageBus? resolvedBus = null)
     {
         if (_disposed)
             return;
         var bus = resolvedBus ?? _ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false);
-        if (bus is null)
-            return;
-
-        AttachBus(bus);
-        if (string.IsNullOrWhiteSpace(agentId.Value))
-            return;
-
-        bool shouldSubscribe;
-        lock (_gate)
-            shouldSubscribe = _subscribedAgents.Add(agentId);
-
-        if (shouldSubscribe)
-        {
-            var subscription = new AgentEventSubscription(
-                $"channels-agent-{agentId.Value}-{Guid.NewGuid():N}",
-                agentId,
-                null,
-                [
-                    AgentRuntimeEventKind.TurnCompleted,
-                    AgentRuntimeEventKind.TurnFailed,
-                    AgentRuntimeEventKind.ApprovalRequested,
-                ],
-                WakeSubscriber: false);
-            var handle = bus.Subscribe(subscription, OnRuntimeEventAsync);
-            lock (_gate)
-                _busSubscriptions.Add(handle);
-        }
+        if (bus is not null)
+            AttachBus(bus);
     }
 
     public static bool MatchesSourceKind(string ruleSourceKind, string actualSourceKind, string eventName)
@@ -90,11 +60,11 @@ internal sealed class AutomationTriggerEngine : IDisposable
             return false;
         if (pattern == "*")
             return true;
-        if (WildcardMatch(pattern, eventName))
+        if (WildcardPattern.Matches(pattern, eventName))
             return true;
 
         var normalizedEvent = eventName.Replace(".", "_", StringComparison.Ordinal);
-        if (WildcardMatch(pattern, normalizedEvent))
+        if (WildcardPattern.Matches(pattern, normalizedEvent))
             return true;
 
         var pascal = eventName switch
@@ -104,7 +74,7 @@ internal sealed class AutomationTriggerEngine : IDisposable
             "approval.requested" => nameof(AgentRuntimeEventKind.ApprovalRequested),
             _ => null,
         };
-        return pascal is not null && WildcardMatch(pattern, pascal);
+        return pascal is not null && WildcardPattern.Matches(pattern, pascal);
     }
 
     public void Dispose()
@@ -112,13 +82,11 @@ internal sealed class AutomationTriggerEngine : IDisposable
         if (_disposed)
             return;
         _disposed = true;
-        _agentCreatedSubscription?.Invoke();
         List<IDisposable> handles;
         lock (_gate)
         {
             handles = [.. _busSubscriptions];
             _busSubscriptions.Clear();
-            _subscribedAgents.Clear();
             _subscribedBus = null;
         }
         foreach (var handle in handles)
@@ -135,7 +103,6 @@ internal sealed class AutomationTriggerEngine : IDisposable
             {
                 stale = [.. _busSubscriptions];
                 _busSubscriptions.Clear();
-                _subscribedAgents.Clear();
                 _subscribedBus = bus;
                 subscribeWildcard = true;
             }
@@ -163,17 +130,6 @@ internal sealed class AutomationTriggerEngine : IDisposable
         var wildcardHandle = bus.Subscribe(wildcard, OnRuntimeEventAsync);
         lock (_gate)
             _busSubscriptions.Add(wildcardHandle);
-
-        if (_ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false) is { } registry)
-        {
-            foreach (var agent in registry.List())
-                EnsureSubscribed(agent.AgentId, bus);
-        }
-        if (_ctx.Get<IAgentDirectoryStore>(IAgentDirectoryStore.ServiceName, false) is { } directory)
-        {
-            foreach (var profile in directory.List())
-                EnsureSubscribed(profile.AgentId, bus);
-        }
     }
 
     private async ValueTask OnRuntimeEventAsync(AgentRuntimeEvent runtimeEvent)
@@ -230,42 +186,5 @@ internal sealed class AutomationTriggerEngine : IDisposable
                 _seenEventIds.Remove(_seenOrder.Dequeue());
             return true;
         }
-    }
-
-    private static bool WildcardMatch(string pattern, string input)
-    {
-        var p = 0;
-        var s = 0;
-        var starIndex = -1;
-        var matchIndex = 0;
-
-        while (s < input.Length)
-        {
-            if (p < pattern.Length && char.ToLowerInvariant(pattern[p]) == char.ToLowerInvariant(input[s]))
-            {
-                p++;
-                s++;
-            }
-            else if (p < pattern.Length && pattern[p] == '*')
-            {
-                starIndex = p;
-                matchIndex = s;
-                p++;
-            }
-            else if (starIndex != -1)
-            {
-                p = starIndex + 1;
-                matchIndex++;
-                s = matchIndex;
-            }
-            else
-            {
-                return false;
-            }
-        }
-
-        while (p < pattern.Length && pattern[p] == '*')
-            p++;
-        return p == pattern.Length;
     }
 }
