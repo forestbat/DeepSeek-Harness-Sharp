@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -7,6 +6,7 @@ using Dsh.Agent;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Ma2a.Services;
+using Dsh.Runtime;
 
 namespace Dsh.Ma2a.Tools;
 
@@ -15,11 +15,12 @@ public sealed class Ma2aAgentExecutionBackend : IAgentExecutionBackend
     public const string TargetPrefix = "ma2a:";
     private const string LocalEndpointAlias = "local";
     private const int PollIntervalMs = 250;
+    private const int MaxTrackedHandles = 256;
     private static readonly TimeSpan DefaultTaskTimeout = TimeSpan.FromSeconds(120);
 
     private readonly string _stateDirectory;
     private readonly Func<string, Ma2aClient> _clientFactory;
-    private readonly ConcurrentDictionary<AgentId, Ma2aExecutionHandle> _handles = new();
+    private readonly BoundedCache<AgentId, Ma2aExecutionHandle> _handles = new(MaxTrackedHandles);
 
     public Ma2aAgentExecutionBackend(string? stateDirectory = null, Func<string, Ma2aClient>? clientFactory = null)
     {
@@ -93,7 +94,7 @@ public sealed class Ma2aAgentExecutionBackend : IAgentExecutionBackend
             agentId,
             targetId,
             isLocal);
-        _handles[agentId] = handle;
+        _handles.Set(agentId, handle, static h => h.IsCompleted);
 
         if (request.WaitForCompletion && prompt.Length > 0)
             await handle.WaitForCompletionAsync(cancellationToken).ConfigureAwait(false);
@@ -119,7 +120,7 @@ public sealed class Ma2aAgentExecutionBackend : IAgentExecutionBackend
         try
         {
             _ = await handle.GetStatusAsync(cancellationToken).ConfigureAwait(false);
-            _handles[agentId] = handle;
+            _handles.Set(agentId, handle, static h => h.IsCompleted);
             return handle;
         }
         catch (Exception error) when (IsTransientUnavailable(error))
@@ -490,10 +491,13 @@ public sealed class Ma2aAgentExecutionBackend : IAgentExecutionBackend
         string targetId,
         bool isLocal) : IAgentExecutionHandle
     {
+        private volatile bool _isCompleted;
+
         public AgentId AgentId { get; } = agentId;
         public SessionId? SessionId { get; } = Dsh.Llm.SessionId.Create(taskId);
         public AgentBackendKind BackendKind => AgentBackendKind.Ma2a;
         public string TargetId { get; } = targetId;
+        internal bool IsCompleted => _isCompleted;
 
         public async Task<AgentExecutionSnapshot> SendAsync(
             string message,
@@ -516,7 +520,9 @@ public sealed class Ma2aAgentExecutionBackend : IAgentExecutionBackend
                     ["task_id"] = taskId,
                 }, cancellationToken).ConfigureAwait(false);
                 var payload = response.GetProperty("result").GetProperty("payload");
-                return ParseLocalSnapshot(payload);
+                var localSnapshot = ParseLocalSnapshot(payload);
+                _isCompleted = localSnapshot.Completed;
+                return localSnapshot;
             }
 
             var remote = await CallRemoteAgentServiceAsync(
@@ -524,7 +530,9 @@ public sealed class Ma2aAgentExecutionBackend : IAgentExecutionBackend
                 endpointId,
                 Ma2aServiceRequests.AgentGet(agentName, taskId),
                 cancellationToken).ConfigureAwait(false);
-            return ParseRemoteSnapshot(remote);
+            var remoteSnapshot = ParseRemoteSnapshot(remote);
+            _isCompleted = remoteSnapshot.Completed;
+            return remoteSnapshot;
         }
 
         public async Task CancelAsync(CancellationToken cancellationToken = default)

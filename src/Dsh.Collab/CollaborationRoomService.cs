@@ -19,6 +19,8 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
     public const int MaxMessageBytes = 4 * 1024;
     public const int MaxMessagesPerRoom = 1000;
     public const int MaxBytesPerRoom = 2 * 1024 * 1024;
+    private const int MaxProjectedCorrelations = 4096;
+    private const long PendingPromptTtlMs = 3_600_000;
 
     public event Action<RoomId>? RoomChanged;
 
@@ -37,7 +39,8 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         RoomId RoomId,
         string MessageId,
         AgentId AgentId,
-        string AgentDisplayName);
+        string AgentDisplayName,
+        long CreatedAtMs);
 
     private readonly TimeProvider _clock;
     private readonly string? _collabDirectory;
@@ -46,7 +49,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
     private readonly Dictionary<RoomId, RoomState> _rooms = [];
     private FileStatStamp? _roomsFileStamp;
     private readonly Dictionary<string, PendingAgentPrompt> _pendingPrompts = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _projectedCorrelations = new(StringComparer.Ordinal);
+    private readonly BoundedSet<string> _projectedCorrelations = new(MaxProjectedCorrelations, StringComparer.Ordinal);
     private readonly HashSet<AgentId> _subscribedAgents = [];
     private readonly List<IDisposable> _busSubscriptions = [];
     private IAgentMessageBus? _subscribedBus;
@@ -475,9 +478,13 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         var correlationId = $"room:{room.Id.Value}:{roomMessage.MessageId}";
         var agentParticipant = room.Participants.FirstOrDefault(p => p.AgentId == targetAgentId || p.PrincipalId == targetAgentId.Value);
         var agentDisplayName = agentParticipant?.DisplayName ?? targetAgentId.Value;
+        var now = NowMs();
 
         lock (_stateLock)
-            _pendingPrompts[correlationId] = new PendingAgentPrompt(room.Id, roomMessage.MessageId, targetAgentId, agentDisplayName);
+        {
+            SweepExpiredPromptsLocked(now);
+            _pendingPrompts[correlationId] = new PendingAgentPrompt(room.Id, roomMessage.MessageId, targetAgentId, agentDisplayName, now);
+        }
 
         var isRoomOwnerPrincipal = string.Equals(roomMessage.SenderPrincipalId, room.OwnerPrincipalId, StringComparison.Ordinal);
         var trustLevel = AgentEnvelopeFactory.ResolveRoomTrust(
@@ -581,8 +588,10 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
             return;
 
         PendingAgentPrompt? pending;
+        var now = NowMs();
         lock (_stateLock)
         {
+            SweepExpiredPromptsLocked(now);
             if (!_pendingPrompts.TryGetValue(runtimeEvent.CorrelationId, out pending))
                 return;
             if (!_projectedCorrelations.Add(runtimeEvent.CorrelationId))
@@ -939,6 +948,22 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         => _collabDirectory is null
             ? null
             : Path.Combine(_collabDirectory, MessagesDirectoryName, $"{CollabStorage.SanitizeFileSegment(roomId.Value)}.json");
+
+    private void SweepExpiredPromptsLocked(long nowMs)
+    {
+        if (_pendingPrompts.Count == 0)
+            return;
+        List<string>? expired = null;
+        foreach (var (key, entry) in _pendingPrompts)
+        {
+            if (nowMs - entry.CreatedAtMs > PendingPromptTtlMs)
+                (expired ??= []).Add(key);
+        }
+        if (expired is null)
+            return;
+        foreach (var key in expired)
+            _pendingPrompts.Remove(key);
+    }
 
     private long NowMs() => _clock.GetUtcNow().ToUnixTimeMilliseconds();
 }

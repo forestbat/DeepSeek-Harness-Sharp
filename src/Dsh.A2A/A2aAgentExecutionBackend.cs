@@ -11,10 +11,11 @@ public sealed class A2aAgentExecutionBackend : IAgentExecutionBackend
 {
     public const string TargetPrefix = "a2a:";
     private const int DefaultTimeoutSeconds = 120;
+    private const int MaxTrackedHandles = 256;
 
     private readonly IReadOnlyDictionary<string, A2aRemoteSettings> _remotes;
     private readonly A2aRemoteClient _client;
-    private readonly ConcurrentDictionary<AgentId, A2aExecutionHandle> _handles = new();
+    private readonly BoundedCache<AgentId, A2aExecutionHandle> _handles = new(MaxTrackedHandles);
 
     public A2aAgentExecutionBackend(
         IReadOnlyDictionary<string, A2aRemoteSettings> remotes,
@@ -69,7 +70,7 @@ public sealed class A2aAgentExecutionBackend : IAgentExecutionBackend
         var agentId = request.AgentId ?? AgentId.Create(resolvedContextId ?? result.Task?.Id ?? Guid.NewGuid().ToString("N"));
         var sessionId = resolvedContextId is { Length: > 0 } ? SessionId.Create(resolvedContextId) : (SessionId?)null;
         var handle = new A2aExecutionHandle(_client, remoteTarget, safeTargetId, agentId, sessionId, resolvedContextId, result);
-        _handles[agentId] = handle;
+        _handles.Set(agentId, handle, static h => h.IsCompleted);
         return handle;
     }
 
@@ -98,7 +99,7 @@ public sealed class A2aAgentExecutionBackend : IAgentExecutionBackend
                 SessionId.Create(agentId.Value),
                 agentId.Value,
                 seedResult);
-            _handles[agentId] = handle;
+            _handles.Set(agentId, handle, static h => h.IsCompleted);
             return handle;
         }
         catch (Exception error) when (error is not OperationCanceledException)
@@ -159,6 +160,7 @@ public sealed class A2aAgentExecutionBackend : IAgentExecutionBackend
         public SessionId? SessionId { get; private set; } = sessionId;
         public AgentBackendKind BackendKind => AgentBackendKind.A2a;
         public string TargetId { get; } = targetId;
+        internal bool IsCompleted => _latest.Completed;
 
         public async Task<AgentExecutionSnapshot> SendAsync(
             string message,

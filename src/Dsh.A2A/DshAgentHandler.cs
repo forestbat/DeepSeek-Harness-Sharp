@@ -20,6 +20,9 @@ namespace Dsh.A2A;
 public sealed class DshAgentHandler(Context ctx, string? provider = null, string? model = null)
     : IAgentHandler, IDisposable
 {
+    private const int MaxPreCanceledTasks = 1024;
+    private const int MaxTrackedSessions = 512;
+
     private sealed record ExposedTarget(AgentId? AgentId, SessionId? SessionId, string? OwnerClientId);
 
     private sealed class SessionRecord
@@ -30,6 +33,7 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
         public IAgent? Agent { get; set; }
         public bool Owned { get; init; }
         public string? OwnerClientId { get; init; }
+        public long LastUsedTicks { get; set; } = Environment.TickCount64;
         public SemaphoreSlim Gate { get; } = new(1, 1);
     }
 
@@ -50,7 +54,7 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
     private readonly Dictionary<string, ExposedTarget> _exposedTargets = [];
     /** task id -> 任务执行隔离状态: 取消只停本任务, 等待与结果采集只认本任务认领的 turn。 */
     private readonly Dictionary<string, TaskExecution> _byTask = [];
-    private readonly HashSet<string> _preCanceledTasks = [];
+    private readonly BoundedSet<string> _preCanceledTasks = new(MaxPreCanceledTasks);
     private readonly Lock _gate = new();
 
     public IDisposable ExposeSession(SessionId sessionId, string? ownerClientId = null)
@@ -268,6 +272,7 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
                 if (_sessions.TryGetValue(requestedContextId, out var existing))
                 {
                     EnsureClientOwnership(existing.OwnerClientId, callerClientId, requestedContextId);
+                    existing.LastUsedTicks = Environment.TickCount64;
                     return existing;
                 }
                 _exposedTargets.TryGetValue(requestedContextId, out exposed);
@@ -280,15 +285,19 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
             var matched = TryResolveExistingTarget(exposed.AgentId, exposed.SessionId, exposed.OwnerClientId ?? callerClientId)
                 ?? throw new A2AException($"Exposed A2A target '{requestedContextId}' does not exist.", A2AErrorCode.InvalidParams);
 
+            SessionRecord? evictedMatched = null;
             lock (_gate)
             {
                 if (_sessions.TryGetValue(requestedContextId, out var existing))
                 {
                     EnsureClientOwnership(existing.OwnerClientId, callerClientId, requestedContextId);
+                    existing.LastUsedTicks = Environment.TickCount64;
                     return existing;
                 }
+                evictedMatched = EvictIdleSessionIfFullLocked();
                 _sessions[requestedContextId] = matched;
             }
+            DisposeEvictedRecord(evictedMatched);
             return matched;
         }
 
@@ -297,6 +306,7 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
             if (_sessions.TryGetValue(context.ContextId, out var existing))
             {
                 EnsureClientOwnership(existing.OwnerClientId, callerClientId, context.ContextId);
+                existing.LastUsedTicks = Environment.TickCount64;
                 return existing;
             }
         }
@@ -316,17 +326,53 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
             Owned = true,
             OwnerClientId = callerClientId,
         };
+        SessionRecord? evictedCreated = null;
         lock (_gate)
         {
             if (_sessions.TryGetValue(context.ContextId, out var raced))
             {
                 handle.Dispose.Dispose();
                 EnsureClientOwnership(raced.OwnerClientId, callerClientId, context.ContextId);
+                raced.LastUsedTicks = Environment.TickCount64;
                 return raced;
             }
+            evictedCreated = EvictIdleSessionIfFullLocked();
             _sessions[context.ContextId] = created;
         }
+        DisposeEvictedRecord(evictedCreated);
         return created;
+    }
+
+    private SessionRecord? EvictIdleSessionIfFullLocked()
+    {
+        if (_sessions.Count < MaxTrackedSessions)
+            return null;
+        string? oldestKey = null;
+        SessionRecord? oldestRecord = null;
+        foreach (var (key, record) in _sessions)
+        {
+            if (record.Gate.CurrentCount == 0)
+                continue;
+            if (record.Agent is { Status: AgentStatus.Running })
+                continue;
+            if (oldestRecord is null || record.LastUsedTicks < oldestRecord.LastUsedTicks)
+            {
+                oldestKey = key;
+                oldestRecord = record;
+            }
+        }
+        if (oldestKey is not null)
+            _sessions.Remove(oldestKey);
+        return oldestRecord;
+    }
+
+    private static void DisposeEvictedRecord(SessionRecord? record)
+    {
+        if (record is null)
+            return;
+        if (record.Owned && record.Handle is not null)
+            record.Handle.Dispose.Dispose();
+        record.Gate.Dispose();
     }
 
     private SessionRecord? TryResolveExistingTarget(AgentId? targetAgentId, SessionId? targetSessionId, string? ownerClientId)

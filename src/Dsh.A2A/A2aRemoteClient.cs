@@ -40,6 +40,7 @@ public sealed class A2aRemoteClient(
     TimeProvider? clock = null)
 {
     private const int PollIntervalMs = 300;
+    private const int MaxCardCacheEntries = 256;
     private const string ProtocolVersionHeader = "A2A-Version";
     private static readonly TimeSpan DefaultCardCacheTtl = TimeSpan.FromMinutes(5);
 
@@ -236,12 +237,33 @@ public sealed class A2aRemoteClient(
         Apply(cardHttp, headers);
         var card = await FetchCardAsync(baseUri, cardHttp, cancellationToken).ConfigureAwait(false);
         if (_cardCacheTtl > TimeSpan.Zero)
+        {
+            if (_cardCache.Count >= MaxCardCacheEntries)
+                TrimCardCache(_clock.GetUtcNow());
             _cardCache[cacheKey] = new CachedCard(card, _clock.GetUtcNow().Add(_cardCacheTtl));
+        }
         return card;
+    }
+
+    private void TrimCardCache(DateTimeOffset now)
+    {
+        foreach (var (key, entry) in _cardCache)
+        {
+            if (entry.ExpiresAt <= now)
+                _cardCache.TryRemove(key, out _);
+        }
+        while (_cardCache.Count >= MaxCardCacheEntries)
+        {
+            var oldest = _cardCache.MinBy(pair => pair.Value.ExpiresAt);
+            if (string.IsNullOrEmpty(oldest.Key) || !_cardCache.TryRemove(oldest.Key, out _))
+                break;
+        }
     }
 
     private static string BuildCardCacheKey(Uri baseUri, IReadOnlyDictionary<string, string> headers)
     {
+        if (headers.Count == 0)
+            return baseUri.AbsoluteUri;
         var sorted = headers
             .Select(pair => (Name: pair.Key.ToLowerInvariant(), pair.Value))
             .OrderBy(pair => pair.Name, StringComparer.Ordinal)

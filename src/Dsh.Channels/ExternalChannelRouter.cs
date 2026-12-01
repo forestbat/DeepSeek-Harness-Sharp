@@ -11,6 +11,8 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
     private const string TriggersFileName = "triggers.json";
     private const string DedupFileName = "dedup.json";
     private const int MaxDedupEntries = 10_000;
+    private const int MaxPendingReplies = 4096;
+    private const long PendingReplyTtlMs = 3_600_000;
     private const string InlineSecretPrefix = "inline:";
 
     private enum InFlightDeliveryOutcome
@@ -26,7 +28,8 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
         long BindingRevision,
         string ChannelKey,
         string? ThreadId,
-        string? ExternalMessageId);
+        string? ExternalMessageId,
+        long CreatedAtMs);
 
     private readonly TimeProvider _clock;
     private readonly string? _channelsDirectory;
@@ -328,18 +331,21 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
 
             if (!string.IsNullOrWhiteSpace(binding.OutboundUrl) && !IsAutoReplyDisabled(binding))
             {
+                var replyNow = _clock.GetUtcNow().ToUnixTimeMilliseconds();
                 lock (_stateLock)
                 {
                     if (_bindings.TryGetValue(binding.BindingId, out var current)
                         && current.Enabled
                         && _bindingRevisions.GetValueOrDefault(binding.BindingId) == bindingRevision)
                     {
+                        SweepPendingRepliesLocked(replyNow);
                         _pendingReplies[correlationId] = new PendingReplyRoute(
                             binding.BindingId,
                             bindingRevision,
                             replyChannelKey,
                             message.ThreadId,
-                            message.ExternalMessageId);
+                            message.ExternalMessageId,
+                            replyNow);
                         registeredReplyCorrelation = correlationId;
                     }
                 }
@@ -687,6 +693,37 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
                 ? "webhook"
                 : null;
         return alias is not null && _adapters.TryGetValue(alias, out var aliased) ? aliased : null;
+    }
+
+    internal void ClearPendingReply(string? correlationId)
+    {
+        if (string.IsNullOrWhiteSpace(correlationId))
+            return;
+        lock (_stateLock)
+            _pendingReplies.Remove(correlationId);
+    }
+
+    private void SweepPendingRepliesLocked(long nowMs)
+    {
+        if (_pendingReplies.Count == 0)
+            return;
+        List<string>? expired = null;
+        foreach (var (key, route) in _pendingReplies)
+        {
+            if (nowMs - route.CreatedAtMs > PendingReplyTtlMs)
+                (expired ??= []).Add(key);
+        }
+        if (expired is not null)
+        {
+            foreach (var key in expired)
+                _pendingReplies.Remove(key);
+        }
+        while (_pendingReplies.Count >= MaxPendingReplies)
+        {
+            var oldest = _pendingReplies.MinBy(pair => pair.Value.CreatedAtMs).Key;
+            if (string.IsNullOrEmpty(oldest) || !_pendingReplies.Remove(oldest))
+                break;
+        }
     }
 
     private void RemovePendingRepliesForBindingLocked(string bindingId)

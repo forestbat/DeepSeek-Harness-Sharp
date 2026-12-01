@@ -1,10 +1,10 @@
-using System.Collections.Concurrent;
 using System.Text;
 using Dsh.Agent;
 using Dsh.Boot;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.RemoteHost;
+using Dsh.Runtime;
 using Dsh.Workspace;
 
 namespace Dsh.Fleet;
@@ -14,11 +14,12 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
     public const string TargetPrefix = "fleet:";
     private const string LocalMachineName = MachineSpec.LocalName;
     private const string TerminalPresetKind = "terminal";
+    private const int MaxTrackedHandles = 256;
 
     private readonly IMachineCatalog _catalog;
     private readonly FleetClientLease _clientLease;
     private readonly string? _defaultCwd;
-    private readonly ConcurrentDictionary<AgentId, FleetExecutionHandle> _handles = new();
+    private readonly BoundedCache<AgentId, FleetExecutionHandle> _handles = new(MaxTrackedHandles);
 
     public FleetAgentExecutionBackend(FleetService fleet)
         : this(
@@ -97,7 +98,7 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
             hasPrompt,
             messageId,
             requiresTurnStart);
-        _handles[agentId] = handle;
+        _handles.Set(agentId, handle, static h => h.IsCompleted);
 
         if (!initialSent && request.Prompt is { Length: > 0 } prompt)
         {
@@ -129,7 +130,7 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
             var matched = await TryAttachOnMachineAsync(machine, agentId, cancellationToken).ConfigureAwait(false);
             if (matched is not null)
             {
-                _handles[agentId] = matched;
+                _handles.Set(agentId, matched, static h => h.IsCompleted);
                 return matched;
             }
         }
@@ -345,6 +346,7 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
         public SessionId? SessionId { get; } = sessionId;
         public AgentBackendKind BackendKind => AgentBackendKind.Fleet;
         public string TargetId { get; } = targetId;
+        internal bool IsCompleted => _latest.Completed;
 
         public async Task<AgentExecutionSnapshot> SendAsync(
             string message,

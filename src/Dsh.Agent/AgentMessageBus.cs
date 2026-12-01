@@ -10,6 +10,7 @@ namespace Dsh.Agent;
 public sealed class AgentMessageBus(Context ctx) : Service(ctx, IAgentMessageBus.ServiceName), IAgentMessageBus
 {
     public const string MessagePluginName = "agent-bus";
+    private const int MaxSeenEntries = 10_000;
 
     private sealed record SubscriptionEntry(
         AgentEventSubscription Subscription,
@@ -22,8 +23,8 @@ public sealed class AgentMessageBus(Context ctx) : Service(ctx, IAgentMessageBus
     private readonly Lock _dedupGate = new();
     private readonly List<SubscriptionEntry> _subscriptions = [];
     private readonly Dictionary<AgentId, List<AgentEnvelope>> _fallbackMailbox = [];
-    private readonly HashSet<(AgentId Agent, string EnvelopeId)> _seenEnvelopeIds = [];
-    private readonly HashSet<(AgentId Agent, string Key)> _seenIdempotencyKeys = [];
+    private readonly BoundedSet<(AgentId Agent, string EnvelopeId)> _seenEnvelopeIds = new(MaxSeenEntries);
+    private readonly BoundedSet<(AgentId Agent, string Key)> _seenIdempotencyKeys = new(MaxSeenEntries);
     private readonly ConcurrentDictionary<MessageId, MessageAttribution> _attributions = [];
     private readonly ConcurrentDictionary<AgentId, SemaphoreSlim> _flushLocks = [];
 

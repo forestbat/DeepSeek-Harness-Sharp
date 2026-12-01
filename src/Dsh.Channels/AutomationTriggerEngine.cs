@@ -150,6 +150,10 @@ internal sealed class AutomationTriggerEngine : IDisposable
                 _ctx.LoggerFor(IExternalChannelRouter.ServiceName).Warn($"Outbound channel reply failed: {error.Message}");
             }
         }
+        else if (runtimeEvent.Kind == AgentRuntimeEventKind.TurnFailed)
+        {
+            _router.ClearPendingReply(runtimeEvent.CorrelationId);
+        }
 
         var eventName = runtimeEvent.Kind switch
         {
