@@ -98,12 +98,17 @@ internal static class Ma2aLengthPrefixedFrame
     /** Bidirectional relay between local IPC stream (after `stream_open` ACK) and remote `ma2a/service/1` bi-stream. */
     public static async Task RelayBidirectionalAsync(Stream localStream, IrohBiStream remoteStream, CancellationToken cancellationToken)
     {
-        var upstream = PumpLocalToRemoteAsync(localStream, remoteStream, cancellationToken);
-        var downstream = PumpRemoteToLocalAsync(remoteStream, localStream, cancellationToken);
+        using var relayCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var upstream = PumpLocalToRemoteAsync(localStream, remoteStream, relayCts, cancellationToken);
+        var downstream = PumpRemoteToLocalAsync(remoteStream, localStream, relayCts.Token);
         await Task.WhenAll(upstream, downstream).ConfigureAwait(false);
     }
 
-    private static async Task PumpLocalToRemoteAsync(Stream localStream, IrohBiStream remoteStream, CancellationToken cancellationToken)
+    private static async Task PumpLocalToRemoteAsync(
+        Stream localStream,
+        IrohBiStream remoteStream,
+        CancellationTokenSource relayCts,
+        CancellationToken cancellationToken)
     {
         var buffer = new byte[65_545];
         try
@@ -118,10 +123,14 @@ internal static class Ma2aLengthPrefixedFrame
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
         catch (IOException) { }
+        catch (ObjectDisposedException) { }
         finally
         {
             try { await remoteStream.FinishSendAsync(CancellationToken.None).ConfigureAwait(false); }
             catch { }
+            // Once the local client disconnects, downstream can no longer deliver frames; cancel so the remote stream closes immediately.
+            try { await relayCts.CancelAsync().ConfigureAwait(false); }
+            catch (ObjectDisposedException) { }
         }
     }
 

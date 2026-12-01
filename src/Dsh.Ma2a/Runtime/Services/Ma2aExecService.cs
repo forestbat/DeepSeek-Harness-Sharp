@@ -62,7 +62,11 @@ internal static class Ma2aExecService
             {
                 var frame = await Ma2aLengthPrefixedFrame.TryReadServiceFrameAsync(stream, execCts.Token).ConfigureAwait(false);
                 if (frame is null)
+                {
+                    cancelledByClient = true;
+                    execCts.Cancel();
                     break;
+                }
                 if (frame.Value.Kind == Ma2aFrameKind.Cancel)
                 {
                     cancelledByClient = true;
