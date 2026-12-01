@@ -50,12 +50,23 @@ internal static class LspReferencesTool
         var documentOnly = string.Equals(LspJson.String(args, "scope"), "document", StringComparison.OrdinalIgnoreCase);
         // 只在本文件里找高亮时不依赖索引, 服务器加载期间也不会不完整。
         var pending = documentOnly ? null : workspace.PendingWork(path);
-        var locations = documentOnly
-            ? (await workspace.GetHighlightsAsync(path, position, exec.Signal).ConfigureAwait(false))
-                .Select(highlight => new LspLocation(snapshot.Document.Uri, highlight.Range))
-                .ToArray()
-            : (await workspace.GetReferencesAsync(path, position, includeDeclaration, exec.Signal).ConfigureAwait(false))
-                .ToArray();
+        string? failure = null;
+        LspLocation[] locations;
+        try
+        {
+            locations = documentOnly
+                ? (await workspace.GetHighlightsAsync(path, position, exec.Signal).ConfigureAwait(false))
+                    .Select(highlight => new LspLocation(snapshot.Document.Uri, highlight.Range))
+                    .ToArray()
+                : (await workspace.GetReferencesAsync(path, position, includeDeclaration, exec.Signal).ConfigureAwait(false))
+                    .ToArray();
+        }
+        catch (Exception error) when (error is LspResponseException or LspRequestTimeoutException or IOException)
+        {
+            // 服务器声明了 references 却对这一点答不出 (gopls 对非标识符位置如此), 如实报没有引用。
+            failure = error.Message;
+            locations = [];
+        }
         var limit = Math.Max(1, LspToolSupport.Int(args, "limit", DefaultLimit));
         var cursor = Math.Max(0, LspToolSupport.Int(args, "cursor", 0));
         var (page, more) = LspToolSupport.Page(locations, limit, cursor);
@@ -64,8 +75,8 @@ internal static class LspReferencesTool
             ["document"] = LspOutlineTool.Document(snapshot),
             ["metadata"] = LspToolSupport.Metadata(
                 documentOnly ? "lsp:documentHighlight" : "lsp:references",
-                pending is not null || more,
-                pending ?? (more ? "result paginated by limit" : null)),
+                pending is not null || more || failure is not null,
+                pending ?? failure ?? (more ? "result paginated by limit" : null)),
             ["scope"] = documentOnly ? "document" : "workspace",
             ["derived"] = documentOnly ? LspToolSupport.Derived("evidence") : null,
             ["references"] = new JsonArray(page.Select((location, index) => (JsonNode?)new JsonObject

@@ -108,7 +108,9 @@ public sealed class LspClientSession : ILspRequestChannel, IAsyncDisposable
         if (_options.InitializationOptions is not null)
             parameters["initializationOptions"] = _options.InitializationOptions.DeepClone();
 
-        var result = await _connection.RequestAsync("initialize", parameters, cancellationToken).ConfigureAwait(false);
+        var result = await _connection
+            .RequestAsync("initialize", parameters, cancellationToken, _options.EffectiveStartupTimeout)
+            .ConfigureAwait(false);
         var capabilities = LspCapabilityParser.Parse(result);
         lock (_stateGate)
         {

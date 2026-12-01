@@ -170,10 +170,14 @@ public sealed class CssLanguageTools : ILanguageToolProvider
                     var declarations = new JsonObject();
                     foreach (var declaration in style.Style)
                         declarations[declaration.Name] = declaration.Value;
+                    // SCSS 的嵌套与 @if 会被解析成选择器为空块: 它没有选择器也就没有特异性, 照样列出。
+                    var specificity = style.Selector is { } selector
+                        ? $"{selector.Specificity.Ids},{selector.Specificity.Classes},{selector.Specificity.Tags}"
+                        : null;
                     rules.Add(new JsonObject
                     {
                         ["selector"] = style.SelectorText,
-                        ["specificity"] = $"{style.Selector.Specificity.Ids},{style.Selector.Specificity.Classes},{style.Selector.Specificity.Tags}",
+                        ["specificity"] = specificity,
                         ["declarations"] = declarations,
                     });
                     break;

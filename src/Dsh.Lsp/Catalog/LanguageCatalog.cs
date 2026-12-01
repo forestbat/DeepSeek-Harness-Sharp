@@ -1,4 +1,4 @@
-﻿using Dsh.Lsp.Client;
+using Dsh.Lsp.Client;
 
 namespace Dsh.Lsp.Catalog;
 
@@ -261,7 +261,7 @@ public static class LanguageCatalog
             "shellscript",
             "Shell",
             ["shellscript", "bash", "sh"],
-            [".sh", ".bash", ".zsh", ".ksh"],
+            [".sh", ".bash", ".zsh", ".ksh", ".bats"],
             [],
             false,
             new LspServerLaunch("bash-language-server", ["start"],

@@ -41,11 +41,12 @@ internal static class LspSymbolTool
         var snapshot = await workspace.GetSnapshotAsync(path, null, exec.Signal).ConfigureAwait(false);
         var symbols = await workspace.GetSymbolsAtAsync(path, position, null, exec.Signal).ConfigureAwait(false);
         var types = await workspace.GetTypesAtAsync(path, position, null, exec.Signal).ConfigureAwait(false);
-        var declaration = await workspace.GetDeclarationAsync(path, position, exec.Signal).ConfigureAwait(false);
-        var definition = await workspace.GetDefinitionAsync(path, position, exec.Signal).ConfigureAwait(false);
-        var typeDefinition = await workspace.GetTypeDefinitionAsync(path, position, exec.Signal).ConfigureAwait(false);
-        var implementation = await workspace.GetImplementationAsync(path, position, exec.Signal).ConfigureAwait(false);
-        var hover = await workspace.GetHoverAsync(path, position, exec.Signal).ConfigureAwait(false);
+        var failures = new List<string>();
+        var declaration = await TryAsync(() => workspace.GetDeclarationAsync(path, position, exec.Signal), "declaration", failures).ConfigureAwait(false);
+        var definition = await TryAsync(() => workspace.GetDefinitionAsync(path, position, exec.Signal), "definition", failures).ConfigureAwait(false);
+        var typeDefinition = await TryAsync(() => workspace.GetTypeDefinitionAsync(path, position, exec.Signal), "typeDefinition", failures).ConfigureAwait(false);
+        var implementation = await TryAsync(() => workspace.GetImplementationAsync(path, position, exec.Signal), "implementation", failures).ConfigureAwait(false);
+        var hover = await TryAsync(() => workspace.GetHoverAsync(path, position, exec.Signal), "hover", failures).ConfigureAwait(false);
         var resolved = Resolve(symbols, position);
         var pending = workspace.PendingWork(path);
         return new JsonObject
@@ -53,8 +54,8 @@ internal static class LspSymbolTool
             ["document"] = LspOutlineTool.Document(snapshot),
             ["metadata"] = LspToolSupport.Metadata(
                 resolved is null ? snapshot.Syntax.SourceKind : resolved.Provenance ?? snapshot.Syntax.SourceKind,
-                pending is not null || snapshot.Syntax.IsPartial,
-                pending ?? (resolved is null ? "no symbol covers this position" : null)),
+                pending is not null || snapshot.Syntax.IsPartial || failures.Count > 0,
+                pending ?? Missing(resolved, failures)),
             ["symbol"] = Symbol(symbols, resolved),
             ["declarations"] = LspToolSupport.Locations(declaration),
             ["definitions"] = LspToolSupport.Locations(definition),
@@ -65,6 +66,49 @@ internal static class LspSymbolTool
             ["type"] = TypeFacts(snapshot, types, resolved) is { Expression: { } typeExpression } ? LspTypeRenderer.Expression(typeExpression) : null,
             ["documentation"] = Documentation(hover),
         };
+    }
+
+    /**
+     * 每个位置请求单独降级: 服务器声明了能力不代表它对每个位置都能答.
+     * 一层的失败不该让整个符号查询失败, 但要如实写进 missing。
+     */
+    private static async Task<IReadOnlyList<LspLocation>> TryAsync(
+        Func<Task<IReadOnlyList<LspLocation>>> request,
+        string layer,
+        List<string> failures)
+    {
+        try
+        {
+            return await request().ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is LspResponseException or LspRequestTimeoutException or IOException)
+        {
+            failures.Add($"{layer}: {error.Message}");
+            return [];
+        }
+    }
+
+    private static async Task<string?> TryAsync(
+        Func<Task<string?>> request,
+        string layer,
+        List<string> failures)
+    {
+        try
+        {
+            return await request().ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is LspResponseException or LspRequestTimeoutException or IOException)
+        {
+            failures.Add($"{layer}: {error.Message}");
+            return null;
+        }
+    }
+
+    private static string? Missing(SymbolNode? resolved, List<string> failures)
+    {
+        if (failures.Count > 0)
+            return string.Join("; ", failures);
+        return resolved is null ? "no symbol covers this position" : null;
     }
 
     private static SymbolNode? Resolve(SymbolGraph graph, LspPosition position)

@@ -1,4 +1,4 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
@@ -158,7 +158,8 @@ public sealed class LspMessageConnection : IAsyncDisposable
     public async Task<JsonElement?> RequestAsync(
         string method,
         JsonNode? parameters = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        TimeSpan? timeout = null)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         var id = Interlocked.Increment(ref _nextId);
@@ -174,7 +175,7 @@ public sealed class LspMessageConnection : IAsyncDisposable
                 ["method"] = method,
                 ["params"] = parameters?.DeepClone(),
             }, cancellationToken).ConfigureAwait(false);
-            return await completion.Task.WaitAsync(_requestTimeout, cancellationToken).ConfigureAwait(false);
+            return await completion.Task.WaitAsync(timeout ?? _requestTimeout, cancellationToken).ConfigureAwait(false);
         }
         catch (TimeoutException) when (!cancellationToken.IsCancellationRequested)
         {

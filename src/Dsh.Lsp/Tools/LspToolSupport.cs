@@ -78,10 +78,7 @@ public static class LspToolSupport
     public const string GraphGroup = "lsp:graph";
     public const string EditGroup = "lsp:edit";
 
-    /**
-     * 每个工具的超时。语言服务器冷启动差别很大(jdtls 约 11 s, gopls 2.8 s, roslyn 约 5 s),
-     * 所以统一给到能包住冷启动的值, 由服务器自己的初始化超时先失败。
-     */
+    /** 工具声明的超时预算; 真正生效的是连接层每次请求的 LspClientOptions.RequestTimeout。 */
     public const int DefaultTimeoutMs = 30_000;
 
     /**
@@ -116,6 +113,16 @@ public static class LspToolSupport
         }
 
         return values;
+    }
+
+    /** 解析一个路径型参数: 相对路径按 root 展开, root 缺省时用会话工作目录。 */
+    public static string ResolvePath(JsonElement args, string name, ToolRunContext exec)
+    {
+        var value = LspJson.String(args, name) ?? throw new ArgumentException($"{name} is required");
+        var root = LspJson.String(args, "root")
+            ?? exec.Agent?.Session.WorkingDirectory
+            ?? Environment.CurrentDirectory;
+        return Path.GetFullPath(Path.IsPathRooted(value) ? value : Path.Combine(root, value));
     }
 
     /** 1-based 入参换成 LSP 的 0-based 位置, 与既有工具保持同一套换算。 */

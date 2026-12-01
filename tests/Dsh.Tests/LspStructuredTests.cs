@@ -1,5 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Dsh.Agent;
+using Dsh.Llm;
 using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Catalog;
 using Dsh.Lsp.Client;
@@ -7,6 +9,7 @@ using Dsh.Lsp.Model;
 using Dsh.Lsp.Protocol;
 using Dsh.Lsp.TreeSitter;
 using Dsh.Lsp.Workspace;
+using Dsh.Runtime;
 
 namespace Dsh.Tests;
 
@@ -81,10 +84,56 @@ public sealed class LspStructuredTests
         Assert.Equal(canonical, LspDocumentUri.Normalize(serverUri));
     }
 
+    /**
+     * SCSS 的嵌套与 @if 会被解析成选择器为空块。它没有选择器也就没有特异性,
+     * 但照样要列出来, 不能让整个工具因为一次空引用失败。
+     */
+    [Fact]
+    public async Task CssRules_ListSelectorsBlocksWithoutASelector()
+    {
+        var directory = TempTree.CreateDirectory("lsp-css");
+        try
+        {
+            var path = Path.Combine(directory, "sample.scss");
+            await File.WriteAllTextAsync(path, """
+                .app {
+                  color: red;
+                  &:hover { color: blue; }
+                }
+                """, TestContext.Current.CancellationToken);
+            var ctx = new Context();
+            _ = new SystemPrompt(ctx, new SystemPromptConfig());
+            var tools = new ToolRuntime(ctx);
+            foreach (var definition in new Dsh.Lsp.Language.CssLanguageTools().CreateTools())
+                tools.Register(definition);
+
+            var result = await tools.Execute(new ToolExecutionInput
+            {
+                CallId = ToolCallId.Create($"call-{Guid.NewGuid():N}"),
+                Name = "css_rules",
+                Arguments = JsonDocument.Parse($$"""{"path":{{JsonSerializer.Serialize(path)}}}""").RootElement,
+                Signal = TestContext.Current.CancellationToken,
+            });
+            var text = string.Concat(result.Content.OfType<TextBlock>().Select(block => block.Text));
+            Assert.False(result.IsError, text);
+            Assert.Contains(".app", text, StringComparison.Ordinal);
+        }
+        finally
+        {
+            TempTree.Delete(directory);
+        }
+    }
+
+    /** bats 是 shell 脚本, 必须落到 shell 语言档, 否则连通用工具都用不了。 */
+    [Fact]
+    public void Catalog_ResolvesBatsAsShell()
+    {
+        Assert.Equal("shellscript", LanguageCatalog.ResolveByPath("lib/tests/greeter.bats").Id);
+    }
+
     [Fact]
     public void Range_SpanOrdersInnerRangesFirst()
-    {
-        var outer = new LspRange(new LspPosition(2, 0), new LspPosition(49, 1));
+    {        var outer = new LspRange(new LspPosition(2, 0), new LspPosition(49, 1));
         var inner = new LspRange(new LspPosition(13, 0), new LspPosition(49, 1));
 
         Assert.True(inner.Span.CompareTo(outer.Span) < 0);

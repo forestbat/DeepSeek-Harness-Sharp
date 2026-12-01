@@ -82,7 +82,7 @@ public sealed class XmlLanguageTools : ILanguageToolProvider
     private static async Task<object?> ValidateAsync(JsonElement args, ToolRunContext exec)
     {
         var document = await ReadAsync(args, exec).ConfigureAwait(false);
-        var schemaPath = Path.GetFullPath(LspJson.String(args, "schema_path")!);
+        var schemaPath = LspToolSupport.ResolvePath(args, "schema_path", exec);
         var errors = new List<string>();
         var schemas = new XmlSchemaSet();
         await using (var stream = File.OpenRead(schemaPath))
