@@ -96,7 +96,13 @@ internal sealed class ExternalAgentSessions : IAsyncDisposable
         => _live.TryGetValue(sessionId, out var session) ? session : null;
 
     public Task WaitTurnAsync(string sessionId, CancellationToken cancellationToken = default)
-        => TryGetSession(sessionId)?.WaitTurnAsync(cancellationToken) ?? Task.CompletedTask;
+    {
+        if (TryGetSession(sessionId) is { } session)
+            return session.WaitTurnAsync(cancellationToken);
+        if (Registry.Get(sessionId) is { Status: HostSessionStatuses.Exited })
+            return Task.CompletedTask;
+        throw new KeyNotFoundException($"external session \"{sessionId}\" is not running");
+    }
 
     public IReadOnlyList<SessionEvent>? TryReadTranscriptEvents(string sessionId)
     {

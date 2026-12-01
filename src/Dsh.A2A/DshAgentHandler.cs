@@ -479,7 +479,7 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
                 startSeq = null;
             record.Agent = deliveredAgent;
             record.TargetSessionId = deliveredAgent.Id;
-            var effectiveStartSeq = startSeq ?? ResolveInjectedStartSeq(deliveredAgent.Session, context.TaskId);
+            var effectiveStartSeq = startSeq ?? ResolveInjectedStartSeq(deliveredAgent.Session, context.TaskId, preLive?.Session.Seq);
             var queuedMessageId = delivery.DeliveredMessageId
                 ?? ResolveQueuedMessageId(deliveredAgent.Session, effectiveStartSeq, context.TaskId);
             return (deliveredAgent, effectiveStartSeq, queuedMessageId, null);
@@ -686,10 +686,10 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
         return AgentTargetResolver.ResolveLiveAgent(_ctx, record.AgentId, record.TargetSessionId);
     }
 
-    private static long ResolveInjectedStartSeq(Session session, string taskId)
+    private static long ResolveInjectedStartSeq(Session session, string taskId, long? minSeq = null)
     {
         var envelopeId = $"a2a-{taskId}";
-        var events = session.SnapshotEvents();
+        var events = minSeq is { } floor ? session.SnapshotEvents(floor) : session.ResidentEvents();
         for (var i = events.Count - 1; i >= 0; i--)
         {
             if (events[i].Data is AgentEnvelopePayload payload && payload.Envelope.EnvelopeId == envelopeId)
@@ -706,7 +706,7 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
             if (events[i].Data is TurnStartPayload)
                 return events[i].Seq;
         }
-        return 0;
+        return minSeq ?? session.ResidentFrom;
     }
 
     private string Cwd()

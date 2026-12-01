@@ -34,7 +34,8 @@ public sealed class Plugin(string packageName) : IDshPlugin
         var router = new ExternalChannelRouter(ctx, channelsDirectory: channelsDir);
         ApplyConfigSecrets(router, dict);
 
-        HttpClient CreateHttpClient() => new(OutboundProxy.FromContext(ctx).CreateHandler(), disposeHandler: true);
+        var sharedHandler = OutboundProxy.FromContext(ctx).CreateHandler();
+        HttpClient CreateHttpClient() => new(sharedHandler, disposeHandler: false);
         var github = new WebhookChannelAdapter(router, CreateHttpClient);
         var slack = new SlackChannelAdapter(router, CreateHttpClient);
         var discord = new DiscordChannelAdapter(router, CreateHttpClient);
@@ -57,7 +58,7 @@ public sealed class Plugin(string packageName) : IDshPlugin
         var tools = ChannelTools.Apply(ctx, router);
         var commands = ChannelCommands.Apply(ctx, router, listener);
 
-        return new DisposeBag([listener, commands, tools, ..adapterRegistrations, router]);
+        return new DisposeBag([listener, commands, tools, ..adapterRegistrations, router, sharedHandler]);
     }
 
     private static void ApplyConfigSecrets(ExternalChannelRouter router, IReadOnlyDictionary<string, object?>? dict)

@@ -10,6 +10,7 @@ internal sealed class AcpAgentExecutionBackend(ExternalAgentSessions agents, Hos
 {
     private const string TargetPrefix = "acp:";
     private const string SessionTargetPrefix = "acp:session:";
+    private static readonly TimeSpan DefaultWaitTimeout = TimeSpan.FromMinutes(30);
 
     public AgentBackendKind Kind => AgentBackendKind.Acp;
 
@@ -152,11 +153,13 @@ internal sealed class AcpAgentExecutionBackend(ExternalAgentSessions agents, Hos
         string sessionId,
         CancellationToken cancellationToken)
     {
+        using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadlineCts.CancelAfter(DefaultWaitTimeout);
         try
         {
-            await agents.WaitTurnAsync(sessionId, cancellationToken).ConfigureAwait(false);
+            await agents.WaitTurnAsync(sessionId, deadlineCts.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || deadlineCts.IsCancellationRequested)
         {
             try
             {

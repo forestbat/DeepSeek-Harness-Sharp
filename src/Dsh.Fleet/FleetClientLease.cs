@@ -6,6 +6,7 @@ namespace Dsh.Fleet;
 internal sealed class FleetClientLease(Func<IWorkspaceClient> connect) : IDisposable
 {
     private readonly Lock _gate = new();
+    private readonly SemaphoreSlim _startGate = new(1, 1);
     private IWorkspaceClient? _client;
     private bool _disposed;
 
@@ -26,20 +27,50 @@ internal sealed class FleetClientLease(Func<IWorkspaceClient> connect) : IDispos
 
     public async Task<IWorkspaceClient> GetOrStartAsync(CancellationToken cancellationToken)
     {
-        IWorkspaceClient client;
+        IWorkspaceClient? existing;
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_client is null)
+            existing = _client;
+        }
+        if (existing is not null)
+        {
+            await existing.WaitSettledAsync(cancellationToken).ConfigureAwait(false);
+            return existing;
+        }
+
+        IWorkspaceClient client;
+        await _startGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            lock (_gate)
             {
-                client = connect();
-                client.Start();
-                _client = client;
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                existing = _client;
+            }
+            if (existing is not null)
+            {
+                client = existing;
             }
             else
             {
-                client = _client;
+                var started = connect();
+                started.Start();
+                lock (_gate)
+                {
+                    if (_disposed)
+                    {
+                        started.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                        throw new ObjectDisposedException(nameof(FleetClientLease));
+                    }
+                    _client = started;
+                    client = started;
+                }
             }
+        }
+        finally
+        {
+            _startGate.Release();
         }
         await client.WaitSettledAsync(cancellationToken).ConfigureAwait(false);
         return client;

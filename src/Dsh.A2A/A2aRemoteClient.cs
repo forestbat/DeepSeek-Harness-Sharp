@@ -37,20 +37,24 @@ public sealed class A2aRemoteClient(
     IReadOnlyDictionary<string, A2aRemoteSettings> remotes,
     OutboundProxy? proxy = null,
     TimeSpan? cardCacheTtl = null,
-    TimeProvider? clock = null)
+    TimeProvider? clock = null) : IDisposable
 {
     private const int PollIntervalMs = 300;
     private const int MaxCardCacheEntries = 256;
     private const string ProtocolVersionHeader = "A2A-Version";
     private static readonly TimeSpan DefaultCardCacheTtl = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan DefaultRpcTimeout = TimeSpan.FromSeconds(30);
 
     private sealed record CachedCard(AgentCard Card, DateTimeOffset ExpiresAt);
 
     private readonly IReadOnlyDictionary<string, A2aRemoteSettings> _remotes = remotes;
     private readonly OutboundProxy _proxy = proxy ?? new OutboundProxy();
+    private readonly HttpMessageHandler _sharedHandler = (proxy ?? new OutboundProxy()).CreateHandler();
     private readonly TimeSpan _cardCacheTtl = cardCacheTtl ?? DefaultCardCacheTtl;
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
     private readonly ConcurrentDictionary<string, CachedCard> _cardCache = new(StringComparer.Ordinal);
+
+    public void Dispose() => _sharedHandler.Dispose();
 
     public async Task<A2aCardResult> CardAsync(string target, CancellationToken cancellationToken)
     {
@@ -104,35 +108,41 @@ public sealed class A2aRemoteClient(
 
     public async Task<A2aTaskResult> GetAsync(string target, string taskId, CancellationToken cancellationToken)
     {
-        var (_, client, http) = await ConnectAsync(target, cancellationToken).ConfigureAwait(false);
+        using var rpcCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        rpcCts.CancelAfter(DefaultRpcTimeout);
+        var (_, client, http) = await ConnectAsync(target, rpcCts.Token).ConfigureAwait(false);
         using (http)
         using (client)
         {
-            var task = await client.GetTaskAsync(new GetTaskRequest { Id = taskId }, cancellationToken).ConfigureAwait(false);
+            var task = await client.GetTaskAsync(new GetTaskRequest { Id = taskId }, rpcCts.Token).ConfigureAwait(false);
             return new A2aTaskResult(true, View(task), null, null);
         }
     }
 
     public async Task<A2aTasksResult> ListAsync(string target, string? contextId, int pageSize, CancellationToken cancellationToken)
     {
-        var (_, client, http) = await ConnectAsync(target, cancellationToken).ConfigureAwait(false);
+        using var rpcCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        rpcCts.CancelAfter(DefaultRpcTimeout);
+        var (_, client, http) = await ConnectAsync(target, rpcCts.Token).ConfigureAwait(false);
         using (http)
         using (client)
         {
             var response = await client.ListTasksAsync(
                 new ListTasksRequest { ContextId = contextId, PageSize = pageSize },
-                cancellationToken).ConfigureAwait(false);
+                rpcCts.Token).ConfigureAwait(false);
             return new A2aTasksResult(true, [.. response.Tasks.Select(task => View(task))], null);
         }
     }
 
     public async Task<A2aTaskResult> CancelAsync(string target, string taskId, CancellationToken cancellationToken)
     {
-        var (_, client, http) = await ConnectAsync(target, cancellationToken).ConfigureAwait(false);
+        using var rpcCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        rpcCts.CancelAfter(DefaultRpcTimeout);
+        var (_, client, http) = await ConnectAsync(target, rpcCts.Token).ConfigureAwait(false);
         using (http)
         using (client)
         {
-            var task = await client.CancelTaskAsync(new CancelTaskRequest { Id = taskId }, cancellationToken).ConfigureAwait(false);
+            var task = await client.CancelTaskAsync(new CancelTaskRequest { Id = taskId }, rpcCts.Token).ConfigureAwait(false);
             return new A2aTaskResult(true, View(task), null, null);
         }
     }
@@ -188,7 +198,7 @@ public sealed class A2aRemoteClient(
         if (!rpcHeaders.ContainsKey(ProtocolVersionHeader)
             && card.SupportedInterfaces.FirstOrDefault()?.ProtocolVersion is { Length: > 0 } version)
             rpcHeaders[ProtocolVersionHeader] = version;
-        var http = new HttpClient(_proxy.CreateHandler()) { Timeout = Timeout.InfiniteTimeSpan };
+        var http = new HttpClient(_sharedHandler, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
         Apply(http, rpcHeaders);
         return (card, new A2AClient(rpcUri, http), http);
     }
@@ -233,9 +243,11 @@ public sealed class A2aRemoteClient(
             return cached.Card;
         }
 
-        using var cardHttp = new HttpClient(_proxy.CreateHandler()) { Timeout = Timeout.InfiniteTimeSpan };
+        using var cardCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cardCts.CancelAfter(DefaultRpcTimeout);
+        using var cardHttp = new HttpClient(_sharedHandler, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
         Apply(cardHttp, headers);
-        var card = await FetchCardAsync(baseUri, cardHttp, cancellationToken).ConfigureAwait(false);
+        var card = await FetchCardAsync(baseUri, cardHttp, cardCts.Token).ConfigureAwait(false);
         if (_cardCacheTtl > TimeSpan.Zero)
         {
             if (_cardCache.Count >= MaxCardCacheEntries)
