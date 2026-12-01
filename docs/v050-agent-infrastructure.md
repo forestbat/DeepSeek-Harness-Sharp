@@ -120,11 +120,11 @@
 ## 6. 协作室与 `SwarmBoard` 边界
 
 - **职责划分**：
-  - `CollaborationRoomService`（`Dsh.Collab`）负责**协作室身份与治理**：房间目录、成员名册（`RoomParticipant`）、角色 RBAC（`Owner` / `Approver` / `Collaborator` / `Observer` / `AgentParticipant`）、房策略（`RoomPolicy`）、邀请创建/校验/撤销、以及房间内对 `AgentParticipant` 的 `@` 定向唤醒与归因注入；其元数据保存在 `<home>/collab/rooms.json`。
-  - `SwarmBoard`（`Dsh.Board`）负责**结构化消息存储与行级协作机制**：`board_id` 使用显式房间命名空间（`$"room:{roomId.Value}"`），房间消息复用 `SwarmBoard` 通道，自然继承看板的消息去重键与存储配额上限（单条 4 KiB、单板 1000 条、2 MiB）。
+  - `SwarmBoard`（`Dsh.Board`）负责**内存级会话实时协作看板**：同一任务的多会话（或显式 `board_id`）之间发布进度（`INFO`/`ASK`/`RESULT`/`HOLD`/`VETO`）与文件行级软占用声明（`board_claim`），执行单条 4 KiB、单板 1000 条、2 MiB 配额上限。
+  - `CollaborationRoomService`（`Dsh.Collab`）负责**持久化多方协作室**：房间目录、成员名册（`RoomParticipant`）、角色 RBAC（`Owner` / `Approver` / `Collaborator` / `Observer` / `AgentParticipant`）、房策略（`RoomPolicy`）、邀请创建/校验/撤销、以及房间内对 `AgentParticipant` 的 `@` 定向唤醒与归因注入；房间元数据保存在 `<home>/collab/rooms.json`，消息采用仅追加 JSONL 日志 `<home>/collab/messages/<room>.jsonl` 持久化（并对齐执行单条 4 KiB、单房 1000 条、2 MiB 配额上限），避免每次发言整份重写所有房间元数据。
 - **模型何时使用哪组工具**：
-  - 当参与同一任务的多会话需要自由张贴进度（`INFO`/`ASK`/`RESULT`/`HOLD`/`VETO`）或声明文件行级占用（`board_claim`）时，使用 `board_*`；
-  - 当协作需要跨人类/远程协作者与 Agent 的邀请准入、角色分权（例如 `Observer` 只读、`Collaborator` 禁 `ManageMembers`）与明确路由到休眠 Agent 时，使用 `room_*`。
+  - 当本地同一任务的多会话需要快速协调进度或声明文件行级占用时，使用 `board_*`；
+  - 当协作需要跨人类/远程协作者与 Agent 的邀请准入、角色分权（例如 `Observer` 只读、`Collaborator` 禁 `ManageMembers`）、跨重启持久化时间线与定向唤醒休眠 Agent 时，使用 `room_*`。
 
 ---
 
@@ -170,7 +170,7 @@
 | 目录（`<home>` 下） | 存储内容 | 格式与写入原语 |
 |---|---|---|
 | `<home>/agents/` | `profiles.json`、离线信箱 `mailbox/*.json` | 由 `Dsh.Runtime.OwnerOnlyAtomicFile` 提供跨进程 `.lock` 文件（Unix 0600，目录 0700）、临时文件 `Flush(flushToDisk: true)` + `File.Move` 原子替换；同步与异步路径均强制刷盘 |
-| `<home>/collab/` | `rooms.json`、`trust.json` | 同上 `OwnerOnlyAtomicFile` + `RevisionSnapshotPersister` 修订版本号门控落盘（房间消息内容存于 `SwarmBoard`） |
+| `<home>/collab/` | `rooms.json`、`messages/<room>.jsonl`、`trust.json` | 元数据与信任表由 `OwnerOnlyAtomicFile` + `RevisionSnapshotPersister` 原子落盘；房间消息以仅追加 JSONL 落盘（单条 4 KiB、单房 1000 条、2 MiB 上限） |
 | `<home>/channels/` | `bindings.json`、`triggers.json`、`dedup.*` | 同上 `OwnerOnlyAtomicFile` + `RevisionSnapshotPersister`；去重窗口受限于有界容量并采用增量/周期落盘策略，避免每次 webhook 全量重序列化 |
 | `<home>/schedules/` | 唤醒索引 `wake-index.json` | 索引为空时删除文件；其余由 `OwnerOnlyAtomicFile` 读写 |
 

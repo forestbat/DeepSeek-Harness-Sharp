@@ -375,7 +375,7 @@ public sealed class CollaborationDiscoveryChannelsTests
             rooms.CreateInviteAsync(room.Id, observer, RoomRole.Observer, cancellationToken: TestContext.Current.CancellationToken));
 
         await rooms.PostMessageAsync(room.Id, collab, "Investigating issue", cancellationToken: TestContext.Current.CancellationToken);
-        Assert.True(File.Exists(Path.Combine(home.Root, "collab", "messages", $"{room.Id.Value}.json")));
+        Assert.True(File.Exists(Path.Combine(home.Root, "collab", "messages", $"{room.Id.Value}.jsonl")));
 
         // Verify persistence reload across service restart.
         var secondCtx = home.CreateContext();
@@ -440,6 +440,35 @@ public sealed class CollaborationDiscoveryChannelsTests
         Assert.Equal("PR #42 looks clean; all invariants hold.", reply.Body);
         Assert.Equal(ownerPrompt.MessageId, reply.ReplyToMessageId);
         Assert.Equal(coderId.Value, reply.SenderPrincipalId);
+    }
+
+    [Fact]
+    public async Task CollabRoom_EnforcesMessageQuotaAndPersistsAppendOnlyJsonlAcrossRestart()
+    {
+        using var home = new TempHome();
+        var ctx = home.CreateContext();
+        using var rooms = new CollaborationRoomService(ctx);
+        var owner = new MessagePrincipal(PrincipalKind.Human, "owner-1", "Owner");
+        var room = await rooms.CreateRoomAsync("Quota Room", owner, cancellationToken: TestContext.Current.CancellationToken);
+
+        var oversized = new string('x', CollaborationRoomService.MaxMessageBytes + 1);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            rooms.PostMessageAsync(room.Id, owner, oversized, cancellationToken: TestContext.Current.CancellationToken));
+
+        var m1 = await rooms.PostMessageAsync(room.Id, owner, "first line", cancellationToken: TestContext.Current.CancellationToken);
+        var m2 = await rooms.PostMessageAsync(room.Id, owner, "second line", cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal(1, m1.Seq);
+        Assert.Equal(2, m2.Seq);
+
+        var logPath = Path.Combine(home.Root, "collab", "messages", $"{room.Id.Value}.jsonl");
+        Assert.True(File.Exists(logPath));
+        Assert.Equal(2, File.ReadAllLines(logPath).Count(line => !string.IsNullOrWhiteSpace(line)));
+
+        using var reloaded = new CollaborationRoomService(home.CreateContext());
+        var messages = reloaded.ReadMessages(room.Id);
+        Assert.Equal(["first line", "second line"], messages.Select(m => m.Body));
+        var m3 = await reloaded.PostMessageAsync(room.Id, owner, "third line", cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal(3, m3.Seq);
     }
 
     [Fact]

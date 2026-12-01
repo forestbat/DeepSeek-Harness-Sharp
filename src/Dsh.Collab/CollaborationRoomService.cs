@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using Dsh.Agent;
 using Dsh.Core;
 using Dsh.Llm;
@@ -14,6 +15,9 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
     private const string MessagesDirectoryName = "messages";
     private const int InviteTokenByteCount = 24;
     private static readonly TimeSpan DefaultInviteTtl = TimeSpan.FromHours(24);
+    public const int MaxMessageBytes = 4 * 1024;
+    public const int MaxMessagesPerRoom = 1000;
+    public const int MaxBytesPerRoom = 2 * 1024 * 1024;
 
     public event Action<RoomId>? RoomChanged;
 
@@ -23,6 +27,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         public List<RoomInvite> Invites { get; } = invites;
         public long NextSeq { get; set; } = nextSeq;
         public List<RoomMessage> Messages { get; } = [];
+        public int MessageBytes { get; set; }
         public bool MessagesLoaded { get; set; }
     }
 
@@ -336,6 +341,9 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sender.Id);
         ArgumentException.ThrowIfNullOrWhiteSpace(body);
+        var bodyBytes = Encoding.UTF8.GetByteCount(body);
+        if (bodyBytes > MaxMessageBytes)
+            throw new InvalidOperationException($"Room message exceeds maximum size of {MaxMessageBytes} bytes.");
         var now = NowMs();
 
         RoomMessage message;
@@ -347,14 +355,16 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         try
         {
             using var fileLock = await OwnerOnlyAtomicFile.AcquireLockFileAsync(LockFilePath(), cancellationToken, timeout: TimeSpan.FromSeconds(15)).ConfigureAwait(false);
-            CollabRoomsDocument roomsSnapshot;
-            CollabRoomMessagesDocument messagesSnapshot;
             lock (_stateLock)
             {
                 ReloadRoomsFromDiskLocked();
                 var state = RequireRoomLocked(roomId);
                 EnsureMessagesLoadedLocked(state);
                 AssertCanPerformLocked(state.Room, sender.Id, RoomActions.Post);
+                if (state.Messages.Count >= MaxMessagesPerRoom)
+                    throw new InvalidOperationException($"Room '{roomId.Value}' reached maximum message count ({MaxMessagesPerRoom}).");
+                if (state.MessageBytes + bodyBytes > MaxBytesPerRoom)
+                    throw new InvalidOperationException($"Room '{roomId.Value}' reached maximum message byte budget ({MaxBytesPerRoom} bytes).");
                 senderRole = ResolveRoleLocked(state.Room, sender.Id)
                     ?? throw new UnauthorizedAccessException($"Principal '{sender.Id}' is not a participant of room '{roomId.Value}'.");
                 resolvedTargetAgent = ResolveTargetAgent(state.Room, body, targetAgentId);
@@ -373,13 +383,11 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
                     resolvedTargetAgent,
                     replyToMessageId);
                 state.Messages.Add(message);
+                state.MessageBytes += bodyBytes;
                 state.Room = state.Room with { UpdatedAt = now };
                 roomSnapshot = state.Room;
-                roomsSnapshot = CaptureRoomsDocumentLocked();
-                messagesSnapshot = new CollabRoomMessagesDocument(roomId, [.. state.Messages]);
             }
-            await PersistRoomsAsync(roomsSnapshot, cancellationToken).ConfigureAwait(false);
-            await PersistMessagesAsync(messagesSnapshot, cancellationToken).ConfigureAwait(false);
+            await AppendMessageAsync(message, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -806,6 +814,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
                 existing.NextSeq = Math.Max(1, entry.NextSeq);
                 existing.MessagesLoaded = false;
                 existing.Messages.Clear();
+                existing.MessageBytes = 0;
             }
             else
             {
@@ -821,13 +830,33 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         if (state.MessagesLoaded && _collabDirectory is null)
             return;
         state.MessagesLoaded = true;
-        if (MessagesFilePath(state.Room.Id) is not { } path)
-            return;
         state.Messages.Clear();
-        var doc = OwnerOnlyAtomicFile.ReadJson(path, DshCollabJsonContext.Default.CollabRoomMessagesDocument);
-        if (doc is null)
-            return;
-        state.Messages.AddRange(doc.Messages.OrderBy(msg => msg.Seq));
+        state.MessageBytes = 0;
+
+        if (MessagesLogPath(state.Room.Id) is { } logPath && File.Exists(logPath))
+        {
+            foreach (var line in File.ReadLines(logPath, Encoding.UTF8))
+            {
+                if (string.IsNullOrWhiteSpace(line))
+                    continue;
+                if (JsonSerializer.Deserialize(line, DshCollabJsonContext.Default.RoomMessage) is { } msg)
+                {
+                    state.Messages.Add(msg);
+                    state.MessageBytes += Encoding.UTF8.GetByteCount(msg.Body);
+                }
+            }
+            state.Messages.Sort((a, b) => a.Seq.CompareTo(b.Seq));
+        }
+        else if (MessagesFilePath(state.Room.Id) is { } legacyPath && File.Exists(legacyPath))
+        {
+            var doc = OwnerOnlyAtomicFile.ReadJson(legacyPath, DshCollabJsonContext.Default.CollabRoomMessagesDocument);
+            if (doc is not null)
+            {
+                state.Messages.AddRange(doc.Messages.OrderBy(msg => msg.Seq));
+                state.MessageBytes = state.Messages.Sum(msg => Encoding.UTF8.GetByteCount(msg.Body));
+            }
+        }
+
         if (state.Messages.Count > 0)
             state.NextSeq = Math.Max(state.NextSeq, state.Messages[^1].Seq + 1);
     }
@@ -838,10 +867,10 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
             await OwnerOnlyAtomicFile.WriteJsonAsync(path, document, DshCollabJsonContext.Default.CollabRoomsDocument, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task PersistMessagesAsync(CollabRoomMessagesDocument document, CancellationToken cancellationToken)
+    private async Task AppendMessageAsync(RoomMessage message, CancellationToken cancellationToken)
     {
-        if (MessagesFilePath(document.RoomId) is { } path)
-            await OwnerOnlyAtomicFile.WriteJsonAsync(path, document, DshCollabJsonContext.Default.CollabRoomMessagesDocument, cancellationToken).ConfigureAwait(false);
+        if (MessagesLogPath(message.RoomId) is { } path)
+            await OwnerOnlyAtomicFile.AppendJsonLineAsync(path, message, DshCollabJsonContext.Default.RoomMessage, cancellationToken).ConfigureAwait(false);
     }
 
     private string? LockFilePath()
@@ -849,6 +878,11 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
 
     private string? RoomsFilePath()
         => _collabDirectory is null ? null : Path.Combine(_collabDirectory, RoomsFileName);
+
+    private string? MessagesLogPath(RoomId roomId)
+        => _collabDirectory is null
+            ? null
+            : Path.Combine(_collabDirectory, MessagesDirectoryName, $"{CollabStorage.SanitizeFileSegment(roomId.Value)}.jsonl");
 
     private string? MessagesFilePath(RoomId roomId)
         => _collabDirectory is null

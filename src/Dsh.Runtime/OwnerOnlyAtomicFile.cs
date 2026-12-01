@@ -127,6 +127,33 @@ public static class OwnerOnlyAtomicFile
         }
     }
 
+    public static async Task AppendJsonLineAsync<T>(string path, T value, JsonTypeInfo<T> typeInfo, CancellationToken cancellationToken = default)
+    {
+        var json = JsonSerializer.SerializeToUtf8Bytes(value, typeInfo);
+        var line = new byte[json.Length + 1];
+        json.CopyTo(line, 0);
+        line[json.Length] = (byte)'\n';
+
+        var directory = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(directory))
+            EnsureDirectory(directory);
+
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.Append,
+            Access = FileAccess.Write,
+            Share = FileShare.Read,
+            Options = FileOptions.Asynchronous,
+        };
+        if (!OperatingSystem.IsWindows())
+            options.UnixCreateMode = OwnerFileMode;
+
+        await using var stream = new FileStream(path, options);
+        await stream.WriteAsync(line, cancellationToken).ConfigureAwait(false);
+        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        stream.Flush(flushToDisk: true);
+    }
+
     public static void TryDelete(string path)
     {
         try
