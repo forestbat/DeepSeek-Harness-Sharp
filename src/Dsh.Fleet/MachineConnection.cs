@@ -20,6 +20,7 @@ public sealed class MachineConnection : IWorkspaceMachine
     private readonly RemoteHostSubscriptions _subscriptions;
     private readonly CancellationTokenSource _lifetime = new();
     private readonly TaskCompletionSource _settled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly SemaphoreSlim _retry = new(0);
     private TaskCompletionSource<HostLease> _connected = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private string? _commandPath;
     private Task? _loop;
@@ -89,6 +90,19 @@ public sealed class MachineConnection : IWorkspaceMachine
 
     public void Start() => _loop ??= RunAsync(_lifetime.Token);
 
+    /** 连续失败触顶后重新开始重连(重置计数与退避), 由用户显式触发。 */
+    public Task RetryAsync()
+    {
+        try
+        {
+            _retry.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        return Task.CompletedTask;
+    }
+
     /** Completes once the first attempt has connected, failed, or ended during disposal. */
     public Task WaitSettledAsync(CancellationToken cancellationToken) => _settled.Task.WaitAsync(cancellationToken);
 
@@ -155,6 +169,7 @@ public sealed class MachineConnection : IWorkspaceMachine
         {
             _settled.TrySetResult();
             _lifetime.Dispose();
+            _retry.Dispose();
         }
     }
 
@@ -171,14 +186,24 @@ public sealed class MachineConnection : IWorkspaceMachine
                 failures++;
             else
             {
-                failures = 0;
-                await ServeAsync(link, cancellationToken).ConfigureAwait(false);
+                // 只有报错或心跳超时才算失败: 用户/LLM 随时可能断开, 正常结束不该消耗重连次数。
+                failures = await ServeAsync(link, cancellationToken).ConfigureAwait(false) ? failures + 1 : 0;
                 everConnected |= State == MachineConnectionState.Connected;
             }
 
             SetState(_options.AutoReconnect && everConnected ? MachineConnectionState.Reconnecting : MachineConnectionState.Offline, Detail);
             _settled.TrySetResult();
-            if (!_options.AutoReconnect || !await DelayAsync(_options.Backoff(failures), cancellationToken).ConfigureAwait(false))
+            if (!_options.AutoReconnect)
+                break;
+            if (_options.ReconnectMaxAttempts > 0 && failures >= _options.ReconnectMaxAttempts)
+            {
+                // 连续失败触顶: 停在离线状态等用户显式重试, 不再无限重连。
+                SetState(MachineConnectionState.Offline, $"连续 {failures} 次重连失败，已停止重试（{Detail}）");
+                await _retry.WaitAsync(cancellationToken).ConfigureAwait(false);
+                failures = 0;
+                continue;
+            }
+            if (!await DelayAsync(_options.Backoff(failures), cancellationToken).ConfigureAwait(false))
                 break;
         }
 
@@ -262,11 +287,14 @@ public sealed class MachineConnection : IWorkspaceMachine
     }
 
     /** Publishes the lease only after all provided domains supplied their initial authoritative projection. */
-    private async Task ServeAsync(HostLink link, CancellationToken cancellationToken)
+    /** 返回 true 表示这次连接以报错或心跳超时结束, 应计入连续失败; 正常断开返回 false。 */
+    private async Task<bool> ServeAsync(HostLink link, CancellationToken cancellationToken)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Task[] pumps = [];
+        var failed = false;
+        var heartbeatsLost = false;
         try
         {
             Info = await link.Client.InfoAsync(lifetime.Token).ConfigureAwait(false);
@@ -282,11 +310,13 @@ public sealed class MachineConnection : IWorkspaceMachine
             await projections.Ready.ConfigureAwait(false);
             Publish(new HostLease(link.Client, lifetime.Token, closed.Task), link.Process);
             await (await ended.ConfigureAwait(false)).ConfigureAwait(false);
-            Detail = "connection lost";
+            heartbeatsLost = projections.Watch.IsCompletedSuccessfully && projections.Watch.Result;
+            Detail = heartbeatsLost ? "host stopped answering heartbeats" : "connection lost";
         }
         catch (Exception error) when (!cancellationToken.IsCancellationRequested)
         {
             Detail = error.Message;
+            failed = true;
         }
         finally
         {
@@ -296,9 +326,10 @@ public sealed class MachineConnection : IWorkspaceMachine
             await link.DisposeAsync().ConfigureAwait(false);
             await Task.WhenAll(pumps).ConfigureAwait(false);
         }
+        return failed || heartbeatsLost;
     }
 
-    private (Task[] Pumps, Task Ready) StartPumps(HostLink link, CancellationToken cancellationToken)
+    private (Task[] Pumps, Task Ready, Task<bool> Watch) StartPumps(HostLink link, CancellationToken cancellationToken)
     {
         var client = link.Client;
         if (!client.Supports(HostProtocol.SessionRegistryCapability) || !client.Supports(HostProtocol.PendingBroadcastCapability))
@@ -312,8 +343,9 @@ public sealed class MachineConnection : IWorkspaceMachine
             (pumps[2], ready[2]) = StartPump(client.Notifications.NotificationChangesAsync(cancellationToken), ApplyNotifications);
         else
             ApplyNotifications(null);
-        pumps[^1] = WatchAsync(link, cancellationToken);
-        return (pumps, Task.WhenAll(ready));
+        var watch = WatchAsync(link, cancellationToken);
+        pumps[^1] = watch;
+        return (pumps, Task.WhenAll(ready), watch);
     }
 
     private static (Task Pump, Task Ready) StartPump<T>(IAsyncEnumerable<T> source, Action<T> apply)
@@ -345,17 +377,19 @@ public sealed class MachineConnection : IWorkspaceMachine
     }
 
     /** Returns when the ssh process exits, a heartbeat ping fails, or the client is shutting down. */
-    private async Task WatchAsync(HostLink link, CancellationToken cancellationToken)
+    /** 返回 true 表示心跳探测失败(超时或报错), 这是需要计入连续失败的断线原因。 */
+    private async Task<bool> WatchAsync(HostLink link, CancellationToken cancellationToken)
     {
         var exited = link.Exited;
         while (!cancellationToken.IsCancellationRequested)
         {
             var tick = Task.Delay(_options.HeartbeatInterval, cancellationToken);
             if (await Task.WhenAny(tick, exited).ConfigureAwait(false) == exited || tick.IsCanceled)
-                return;
+                return false;
             if (!await PingAsync(link.Client, cancellationToken).ConfigureAwait(false))
-                return;
+                return true;
         }
+        return false;
     }
 
     private async Task<bool> PingAsync(RemoteHostClient client, CancellationToken cancellationToken)

@@ -8,6 +8,9 @@ public static class RemoteHostConnector
 {
     private const int ProbeConnectAttempts = 10;
     private static readonly TimeSpan HostProbeTimeout = TimeSpan.FromSeconds(5);
+
+    /** 握手封顶比探针略长一点, 让先到的取消先说话。 */
+    private static readonly TimeSpan HandshakeSlack = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan ConnectAttemptTimeout = TimeSpan.FromMilliseconds(700);
 
     public static async Task<bool> IsReachableAsync(string? root, CancellationToken cancellationToken)
@@ -43,10 +46,15 @@ public static class RemoteHostConnector
 
         try
         {
-            return await RemoteHostClient.ConnectAsync(stream, token, clientName, probe.Token).ConfigureAwait(false);
+            // 只 accept、从不回 hello 的对端不会观察 probe 的取消: 用显式的超时把这次握手封顶,
+            // 否则探针永远不返回, 本地客户端会一直卡在连接上。
+            return await RemoteHostClient.ConnectAsync(stream, token, clientName, probe.Token)
+                .WaitAsync(HostProbeTimeout + HandshakeSlack, cancellationToken).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception error) when (error is OperationCanceledException or TimeoutException
+            && !cancellationToken.IsCancellationRequested)
         {
+            await stream.DisposeAsync().ConfigureAwait(false);
             return null;
         }
     }

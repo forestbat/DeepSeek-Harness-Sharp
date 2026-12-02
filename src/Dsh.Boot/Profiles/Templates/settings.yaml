@@ -90,6 +90,8 @@ rules: []
 #     via: auto
 #     # 仅远端下载部署包时使用；留空跟随远端代理或直连
 #     serverProxy: http://127.0.0.1:7890
+#   # 连续失败(建连报错或心跳超时)达到该次数就停止重连，等用户手动重试；0 表示不限，正常断开不计入
+#   reconnect_max_attempts: 5
 
 # 插件沙箱；false 时保持现有加载/执行方式
 sandbox:
@@ -670,6 +672,8 @@ plugins:
 #     via:
 #     远端下载部署包时的代理
 #     serverProxy:
+#   连续失败(建连报错或心跳超时)达到该次数就停止重连, 等用户手动重试; 0 表示不限
+#   reconnect_max_attempts:
 # 本机 HTTP 出口
 # network:
 #   出口代理

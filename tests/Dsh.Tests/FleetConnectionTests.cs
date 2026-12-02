@@ -26,6 +26,9 @@ public sealed class FleetConnectionTests
         HeartbeatInterval = TimeSpan.FromMilliseconds(200),
         InitialBackoff = TimeSpan.FromMilliseconds(100),
         MaxBackoff = TimeSpan.FromSeconds(1),
+        // 这些用例验证的是"宿主重启后能恢复", 不是重连上限(那条由 FleetReconnectLimitTests 覆盖):
+        // 上限设成 5 会让"停一会儿再起来"的用例恰好停在停摆状态。
+        ReconnectMaxAttempts = 0,
     };
 
     [Fact(Explicit = true)]
@@ -159,10 +162,11 @@ public sealed class FleetConnectionTests
         // 回退只追加: 号不回退, 所以读者不该被重置, 回退事件就按它自己的号顺流送达。
         // (旧契约"截断先通知 Reset 再复用序号"随物理截断一起删除, 见 SessionRevertTests。)
         Assert.NotNull(session.Revert(sharedFrom));
-        await WaitForAsync(() => Events(second).Any(item => !item.Reset && EventSeq(item) == sharedFrom));
+        // 回退事件拿到的是尾部的新号, 不是 sharedFrom: 等读者追上当前尾部, 而不是等一个早就存在的号。
+        await WaitForAsync(() => Events(second).Count >= session.Seq - sharedFrom);
         Assert.DoesNotContain(Events(second), item => item.Reset);
         session.Append(new TurnStartPayload(5));
-        await WaitForAsync(() => Events(second).Any(item => !item.Reset && EventSeq(item) == sharedFrom + 1));
+        await WaitForAsync(() => Events(second).Count >= session.Seq - sharedFrom);
         var afterRevert = Events(second).Select(EventSeq).ToArray();
         // 没有 Reset 就没有重放: 这名读者手里仍然只有自己订的那一段, 只是多出回退与它后面那两条。
         Assert.Equal(Enumerable.Range((int)sharedFrom, (int)(session.Seq - sharedFrom)).Select(index => (long)index), afterRevert);
