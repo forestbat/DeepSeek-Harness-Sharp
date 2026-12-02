@@ -1,3 +1,4 @@
+using Dsh.Lsp.Toolchain;
 using Dsh.Plugins;
 using Dsh.Runtime;
 
@@ -6,9 +7,9 @@ using Dsh.Runtime;
 namespace Dsh.Lsp.TypeScript;
 
 /**
- * TypeScript / JavaScript 的 C 档 adapter。
+ * TypeScript / JavaScript 的编译期 adapter。
  *
- * node 或 typescript 包缺席时不注册任何东西, 由 Dsh.Lsp 的 B 档 profile 兜住。
+ * node 或 typescript 包缺席时不注册任何语义 provider, 这两种语言的专属工具由 Dsh.Lsp 的服务器档 profile 提供。
  */
 public sealed class Plugin : IDshPlugin
 {
@@ -18,14 +19,20 @@ public sealed class Plugin : IDshPlugin
     {
         var registry = ctx.Get<LspProviderRegistry>(LspProviderRegistry.ServiceName)
             ?? throw new InvalidOperationException("lspProviders is required for the TypeScript LSP adapter");
-        var analyzer = new TypeScriptAnalyzer(new TypeScriptOptions());
+        var analyzer = new TypeScriptAnalyzer(TypeScriptOptions.Resolve(config));
+        var toolchain = registry.Describe(ToolchainDescriptor.For(
+            "typescript-compiler",
+            ["typescript", "typescriptreact", "javascript", "javascriptreact"],
+            analyzer.Install(),
+            analyzer.Unavailable()));
         if (!analyzer.IsAvailable)
-            return new NoRegistration();
+            return new Registration([toolchain]);
 
         var types = new TypeScriptTypeProvider(analyzer);
         var flow = new TypeScriptFlowProvider(analyzer);
         return new Registration(
         [
+            toolchain,
             registry.Register(
                 "typescript-compiler",
                 structuredType: types,
@@ -48,10 +55,4 @@ public sealed class Plugin : IDshPlugin
         }
     }
 
-    private sealed class NoRegistration : IDisposable
-    {
-        public void Dispose()
-        {
-        }
-    }
 }

@@ -9,7 +9,7 @@ using Dsh.Lsp.Tools;
 
 namespace Dsh.Lsp.Java;
 
-/** C 档工具族: 成员、擦除与通配符、控制流、项目模型全部来自 javac。 */
+/** Java 的工具族: 成员、擦除与通配符、控制流、项目模型全部来自 javac。 */
 public sealed class JavaLanguageTools(JavaAnalyzer analyzer, JavaFlowProvider flow) : ILanguageToolProvider
 {
     private const string LanguageId = "java";

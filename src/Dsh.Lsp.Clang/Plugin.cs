@@ -1,3 +1,4 @@
+using Dsh.Lsp.Toolchain;
 using Dsh.Plugins;
 using Dsh.Runtime;
 
@@ -6,9 +7,9 @@ using Dsh.Runtime;
 namespace Dsh.Lsp.Clang;
 
 /**
- * C 与 C++ 的 C 档 adapter: 两者共用 clang, 各有一套 profile 与工具名。
+ * C 与 C++ 的编译期 adapter: 两者共用 clang, 各有一套 profile 与工具名。
  *
- * clang 缺席时不注册任何东西, 由 Dsh.Lsp 的 B 档 profile 兜住。
+ * clang 缺席时不注册任何语义 provider, 这两种语言的专属工具由 Dsh.Lsp 的服务器档 profile 提供。
  */
 public sealed class Plugin : IDshPlugin
 {
@@ -18,13 +19,16 @@ public sealed class Plugin : IDshPlugin
     {
         var registry = ctx.Get<LspProviderRegistry>(LspProviderRegistry.ServiceName)
             ?? throw new InvalidOperationException("lspProviders is required for the clang LSP adapter");
-        var analyzer = new ClangAnalyzer(new ClangOptions());
+        var analyzer = new ClangAnalyzer(ClangOptions.Resolve(config));
+        var toolchain = registry.Describe(
+            ToolchainDescriptor.For("clang-ast", ["c", "cpp", "c++"], analyzer.Install(), analyzer.Unavailable()));
         if (!analyzer.IsAvailable)
-            return new NoRegistration();
+            return new Registration([toolchain]);
 
         var flow = new ClangFlowProvider(analyzer);
         return new Registration(
         [
+            toolchain,
             registry.Register(
                 "clang-ast",
                 structuredType: new ClangTypeProvider(analyzer),
@@ -47,10 +51,4 @@ public sealed class Plugin : IDshPlugin
         }
     }
 
-    private sealed class NoRegistration : IDisposable
-    {
-        public void Dispose()
-        {
-        }
-    }
 }

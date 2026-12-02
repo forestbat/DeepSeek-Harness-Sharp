@@ -59,7 +59,7 @@ public sealed class LspTypeScriptTests
 
         var missingNode = new TypeScriptAnalyzer(new TypeScriptOptions(NodePath: "dsh-no-such-node-binary"));
         Assert.False(missingNode.IsAvailable);
-        Assert.Contains("not on PATH", missingNode.Unavailable(), StringComparison.Ordinal);
+        Assert.Contains("is not a usable node executable", missingNode.Unavailable(), StringComparison.Ordinal);
     }
 
     [Fact]

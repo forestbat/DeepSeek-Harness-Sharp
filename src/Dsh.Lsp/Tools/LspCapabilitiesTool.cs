@@ -63,25 +63,25 @@ internal static class LspCapabilitiesTool
                     ["renameSupported"] = supports,
                 },
             ["adapters"] = session.Adapters(language),
-            ["tier"] = Tier(language, session.HasCompilerSemantics(language)),
+            ["semantics"] = Semantics(language, session.HasCompilerSemantics(language)),
+            ["toolchains"] = session.Toolchains(language),
             ["layers"] = Layers(capabilities, session.HasCompilerSemantics(language)),
             ["raw"] = raw is { } value ? JsonNode.Parse(value.GetRawText()) : null,
         };
     }
 
     /**
-     * 档位是「这门语言现在能拿到多少语义」: c 有编译器/分析器给的真实类型与绑定, b 只有服务器文本与自己的解析。
+     * 这门语言的语义从哪来: compiler 表示有分析器给出真实绑定与类型, server 表示只有服务器文本与自己的解析。
      *
-     * 只给语法树的来源 (tree-sitter) 不算 c: 结构不等于绑定与类型。
+     * 只给语法树的来源 (tree-sitter) 不算 compiler: 结构不等于绑定与类型。
      */
-    private static JsonObject Tier(string language, bool hasCompiler)
+    private static JsonObject Semantics(string language, bool hasCompiler)
         => new()
         {
-            ["value"] = hasCompiler ? "c" : "b",
-            ["source"] = hasCompiler ? "compiler" : "lsp",
+            ["value"] = hasCompiler ? "compiler" : "server",
             ["detail"] = hasCompiler
-                ? $"{language} has a compiler-backed adapter loaded"
-                : $"no compiler adapter for {language}; tools report server text and parser structure only",
+                ? $"{language} has a compiler-backed analyzer loaded"
+                : $"no compiler-backed analyzer for {language}; tools report server text and parser structure only",
         };
 
     /** 每一层写清来源与缺失原因; 缺失原因只来自 server capability 或 adapter 缺席。 */

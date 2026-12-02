@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using Dsh.Agent;
 using Dsh.Lsp.Catalog;
 using Dsh.Lsp.Protocol;
+using Dsh.Lsp.Toolchain;
 using Dsh.Lsp.Workspace;
 
 namespace Dsh.Lsp.Tools;
@@ -114,10 +115,10 @@ internal sealed class LspToolSession : IDisposable
     }
 
     /**
-     * 该语言有没有编译器级语义来源; tree-sitter 只给结构, 不算。
+     * 该语言有没有编译期语义来源; tree-sitter 只给结构, 不算。
      *
      * Rust 的实现只注册工具而不注册 provider (它走 rust-analyzer 的私有请求),
-     * 所以 rust-analyzer 在场时由工具自己回答这个档位。
+     * 所以 rust-analyzer 在场时由工具自己回答。
      */
     public bool HasCompilerSemantics(string language)
         => string.Equals(language, "rust", StringComparison.OrdinalIgnoreCase)
@@ -130,6 +131,12 @@ internal sealed class LspToolSession : IDisposable
         return new JsonArray(adapters.Select(adapter => (JsonNode?)adapter).ToArray());
     }
 
+    /** 该语言的分析器用了哪一份工具链, 以及从哪一层找到的。 */
+    public JsonArray Toolchains(string language)
+    {
+        var descriptors = _providers?.ToolchainsFor(language) ?? [];
+        return new JsonArray(descriptors.Select(descriptor => (JsonNode?)ToolchainReport.Json(descriptor)).ToArray());
+    }
     public void Dispose()
     {
         if (_providers is not null)

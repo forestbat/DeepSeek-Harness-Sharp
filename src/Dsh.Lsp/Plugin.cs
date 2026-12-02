@@ -4,15 +4,18 @@ using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Language;
 using Dsh.Lsp.Tools;
 using Dsh.Lsp.TreeSitter;
+using Dsh.Lsp.Toolchain;
 
 [assembly: DshPlugin("@deepseek-ai/dsh-lsp")]
 
 namespace Dsh.Lsp;
 
-/** LSP 是能力, 不是入口: 提供 stdio 服务, 有工具运行时时再注册 lsp_* 工具。 */
+/**
+ * LSP 是能力, 不是入口: 提供 stdio 服务, 有工具运行时时再注册 lsp_* 工具。
+ */
 public sealed class Plugin : IDshPlugin
 {
-    /** C 档 adapter 按此顺序加载; 先注册的 B 档 profile 被同语言的 C 档替换。 */
+    /** 本地分析器 adapter 的加载顺序; 先注册的同语言 profile 被后加载的 adapter 替换。 */
     private static readonly string[] CompilerAdapters =
     [
         "Dsh.Lsp.Python.dll",
@@ -34,15 +37,15 @@ public sealed class Plugin : IDshPlugin
             "tree-sitter",
             syntaxTree: treeSitter,
             zone: new LanguageZoneProvider());
-        var rustProfile = RustToolchain.Available()
-            ? new NoopDisposable()
+        var rust = RustToolchain.Install();
+        var rustProfile = rust is not null
+            ? registry.Describe(ToolchainDescriptor.For("rust-analyzer", ["rust"], rust, null))
             : registry.RegisterLanguage(new LspLanguageTools(LspLanguageProfiles.Rust, null, treeSitter));
         var languageRegistrations = new List<IDisposable>
         {
-            // B 档: 没有 C 档 adapter 时这些 profile 负责出该语言专属的工具。
+            // 没有本地分析器时, 这些 profile 负责出该语言专属的工具。
             registry.RegisterLanguage(new LspLanguageTools(LspLanguageProfiles.Java, null, treeSitter)),
             registry.RegisterLanguage(new LspLanguageTools(LspLanguageProfiles.TypeScript, null, treeSitter)),
-            // Rust 有 rust-analyzer 时由 LspToolSet 注册 C 档工具, 这一档就不必出现。
             rustProfile,
             registry.RegisterLanguage(new LspLanguageTools(LspLanguageProfiles.Kotlin, null, treeSitter)),
             registry.RegisterLanguage(new LspLanguageTools(LspLanguageProfiles.Swift, null, treeSitter)),
@@ -69,13 +72,6 @@ public sealed class Plugin : IDshPlugin
             languageRegistrations,
             roslynRegistration,
             adapterRegistrations);
-    }
-
-    private sealed class NoopDisposable : IDisposable
-    {
-        public void Dispose()
-        {
-        }
     }
 
     private sealed class Registration(

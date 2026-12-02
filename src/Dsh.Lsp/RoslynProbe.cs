@@ -1,4 +1,4 @@
-﻿using System.Reflection;
+using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using System.Runtime.Loader;
@@ -10,6 +10,9 @@ namespace Dsh.Lsp;
 public static class RoslynProbe
 {
     private const string AdapterName = "Dsh.Lsp.CSharp.dll";
+
+    /** 上一次成功加载用的程序集目录: 供能力报告说明这份编译器语义来自哪里。 */
+    public static string? ResolvedDirectory { get; private set; }
 
     public static IDisposable? TryLoad(
         Context context,
@@ -69,6 +72,7 @@ public static class RoslynProbe
             }
 
             var plugin = (IDshPlugin)Activator.CreateInstance(pluginType)!;
+            ResolvedDirectory = compatibleDirectories[0];
             return plugin.Apply(context, null);
         }
         catch (Exception exception)
@@ -128,11 +132,14 @@ public static class RoslynProbe
     {
         yield return adapterDirectory;
         yield return Path.Combine(adapterDirectory, "roslyn");
-        var dotnetRoots = new[]
+        var dotnetRoots = new List<string>
         {
             Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
         };
+        // DOTNET_ROOT 指向 SDK 根: 装在自定义位置时只有它能指对。
+        if (Environment.GetEnvironmentVariable("DOTNET_ROOT") is { Length: > 0 } dotnetRoot && Directory.Exists(dotnetRoot))
+            dotnetRoots.Insert(0, dotnetRoot);
         foreach (var root in dotnetRoots)
         {
             var sdks = Path.Combine(root, ".dotnet", "sdk");

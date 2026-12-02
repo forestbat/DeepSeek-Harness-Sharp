@@ -9,7 +9,7 @@ using Dsh.Lsp.Tools;
 namespace Dsh.Lsp.PowerShell;
 
 /**
- * PowerShell 的 B 档工具族: 作用域、命令与参数、类定义。
+ * PowerShell 的工具族: 作用域、命令与参数、类定义。
  *
  * 这三样是 PowerShell 解析器真正给出的东西; 类型系统层面它没有可报的内容, 所以不编一个。
  */

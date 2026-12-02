@@ -1,3 +1,4 @@
+using Dsh.Lsp.Toolchain;
 using Dsh.Plugins;
 using Dsh.Runtime;
 
@@ -13,10 +14,15 @@ public sealed class Plugin : IDshPlugin
     {
         var registry = ctx.Get<LspProviderRegistry>(LspProviderRegistry.ServiceName)
             ?? throw new InvalidOperationException("lspProviders is required for the C# LSP adapter");
+        var toolchain = registry.Describe(new ToolchainDescriptor(
+            "csharp-roslyn",
+            ["csharp", "c#"],
+            RoslynProbe.ResolvedDirectory));
         var types = new CSharpTypeProvider();
         var flow = new CSharpFlowProvider();
         return new Registration(
         [
+            toolchain,
             registry.Register(
                 "csharp-roslyn",
                 new CSharpSyntaxTreeProvider(),

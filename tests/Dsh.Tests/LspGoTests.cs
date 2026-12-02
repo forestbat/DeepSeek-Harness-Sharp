@@ -64,7 +64,7 @@ public sealed class LspGoTests
     {
         var missing = new GoAnalyzer(new GoOptions(GoPath: "dsh-no-such-go-binary"));
         Assert.False(missing.IsAvailable);
-        Assert.Contains("not on PATH", missing.Unavailable(), StringComparison.Ordinal);
+        Assert.Contains("is not a usable go executable", missing.Unavailable(), StringComparison.Ordinal);
 
         var disabled = new GoAnalyzer(new GoOptions(Enabled: false));
         Assert.False(disabled.IsAvailable);

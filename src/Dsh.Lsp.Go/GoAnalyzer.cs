@@ -2,6 +2,7 @@ using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dsh.Lsp.Analysis;
+using Dsh.Lsp.Toolchain;
 
 namespace Dsh.Lsp.Go;
 
@@ -9,7 +10,7 @@ namespace Dsh.Lsp.Go;
  * Go 的语义来源: go/types、go/ast、go/cfg 通过一个 Go 子程序给出。
  *
  * 分析器以源码随包发布, 首次运行由 go 工具链编译(之后走构建缓存)。
- * 找不到 go 时整层缺席, 由 B 档 profile 兜住。
+ * 找不到 go 时整层缺席, 该语言的专属工具由 Dsh.Lsp 的服务器档 profile 提供。
  */
 public sealed class GoAnalyzer(GoOptions options)
 {
@@ -34,8 +35,27 @@ public sealed class GoAnalyzer(GoOptions options)
     {
         if (!options.Enabled)
             return "the Go analyzer is disabled in configuration";
-        return AnalyzerSidecar.Resolve(options.GoPath) is null ? $"'{options.GoPath}' is not on PATH" : null;
+        if (Install() is not null)
+            return null;
+        return options.GoPath is { Length: > 0 } configured
+            ? $"the configured goPath '{configured}' is not a usable go executable"
+            : "no 'go' toolchain found: check the project, GOROOT, PATH, or a known install location";
     }
+
+    /** 找到的那一份 go: 供能力报告说明用的是哪一个、从哪一层找到的。 */
+    public ToolchainInstall? Install()
+        => options.Enabled
+            ? ToolchainLocator.Locate(new ToolchainQuery("go")
+            {
+                ExplicitPath = options.GoPath,
+                EnvironmentHomes = ["GOROOT"],
+                WellKnown = OperatingSystem.IsWindows()
+                    ? ["%USERPROFILE%\\sdk\\go*\\bin", "%ProgramFiles%\\Go\\bin"]
+                    : ["/usr/local/go/bin", "/usr/lib/go/bin"],
+            })
+            : null;
+
+    public string? Go() => Install()?.Executable;
 
     public async Task<JsonElement?> InvokeAsync(
         string kind,
@@ -45,16 +65,16 @@ public sealed class GoAnalyzer(GoOptions options)
         CancellationToken cancellationToken = default)
     {
         LastError = null;
-        var reason = Unavailable();
-        if (reason is not null)
+        var go = Go();
+        if (go is null)
         {
-            LastError = reason;
+            LastError = Unavailable();
             return null;
         }
 
         var directory = EnsureDriver();
         var sidecar = new AnalyzerSidecar(
-            new SidecarLaunch(options.GoPath, ["run", "."], Timeout: options.Timeout ?? GoOptions.DefaultTimeout),
+            new SidecarLaunch(go, ["run", "."], Timeout: options.Timeout ?? GoOptions.DefaultTimeout),
             Name);
         var request = new JsonObject
         {

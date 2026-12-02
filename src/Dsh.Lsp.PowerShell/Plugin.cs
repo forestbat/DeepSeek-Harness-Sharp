@@ -1,3 +1,4 @@
+using Dsh.Lsp.Toolchain;
 using Dsh.Plugins;
 using Dsh.Runtime;
 
@@ -6,9 +7,9 @@ using Dsh.Runtime;
 namespace Dsh.Lsp.PowerShell;
 
 /**
- * PowerShell 的 B 档 adapter: 结构来自 PowerShell 自己的解析器, 停在 AST 层。
+ * PowerShell 的结构 adapter: 结构来自 PowerShell 自己的解析器, 只到 AST 层。
  *
- * pwsh 缺席时不注册任何东西, 由 Dsh.Lsp 的降级 profile 兜住。
+ * pwsh 缺席时不注册任何东西, 该语言的专属工具由 Dsh.Lsp 的 profile 提供。
  */
 public sealed class Plugin : IDshPlugin
 {
@@ -18,16 +19,20 @@ public sealed class Plugin : IDshPlugin
     {
         var registry = ctx.Get<LspProviderRegistry>(LspProviderRegistry.ServiceName)
             ?? throw new InvalidOperationException("lspProviders is required for the PowerShell LSP adapter");
-        var analyzer = new PowerShellAnalyzer(new PowerShellOptions());
+        var analyzer = new PowerShellAnalyzer(PowerShellOptions.Resolve(config));
+        var toolchain = registry.Describe(
+            ToolchainDescriptor.For("powershell-parser", ["powershell"], analyzer.Install(), analyzer.Unavailable()));
         if (!analyzer.IsAvailable)
-            return new NoRegistration();
-        return registry.RegisterLanguage(new PowerShellLanguageTools(analyzer));
+            return toolchain;
+        return new Registration(toolchain, registry.RegisterLanguage(new PowerShellLanguageTools(analyzer)));
     }
 
-    private sealed class NoRegistration : IDisposable
+    private sealed class Registration(IDisposable toolchain, IDisposable tools) : IDisposable
     {
         public void Dispose()
         {
+            tools.Dispose();
+            toolchain.Dispose();
         }
     }
 }

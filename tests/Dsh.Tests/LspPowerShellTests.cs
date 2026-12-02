@@ -57,7 +57,7 @@ public sealed class LspPowerShellTests
     {
         var missing = new PowerShellAnalyzer(new PowerShellOptions(PwshPath: "dsh-no-such-pwsh"));
         Assert.False(missing.IsAvailable);
-        Assert.Contains("not on PATH", missing.Unavailable(), StringComparison.Ordinal);
+        Assert.Contains("is not a usable pwsh executable", missing.Unavailable(), StringComparison.Ordinal);
 
         var disabled = new PowerShellAnalyzer(new PowerShellOptions(Enabled: false));
         Assert.Contains("disabled", disabled.Unavailable(), StringComparison.Ordinal);

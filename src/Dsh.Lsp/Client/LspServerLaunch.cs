@@ -1,5 +1,6 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using Dsh.Lsp.Protocol;
+using Dsh.Lsp.Toolchain;
 
 namespace Dsh.Lsp.Client;
 
@@ -73,6 +74,9 @@ public static class LspServerProcess
                 startInfo.Environment[name] = value;
         }
 
+        // 服务器可能来自非 PATH 目录: 它自己唤起的工具(编译器、包管理器)要能从同目录找到。
+        startInfo.Environment["PATH"] = ToolchainFiles.ChildPath(Path.GetDirectoryName(executable));
+
         return startInfo;
     }
 
@@ -100,25 +104,7 @@ public static class LspExecutableResolver
             return null;
         if (Path.IsPathRooted(executable) || executable.Contains(Path.DirectorySeparatorChar) || executable.Contains(Path.AltDirectorySeparatorChar))
             return File.Exists(executable) ? Path.GetFullPath(executable) : null;
-
-        var extensions = OperatingSystem.IsWindows()
-            ? (Environment.GetEnvironmentVariable("PATHEXT") ?? ".EXE;.CMD;.BAT").Split(';', StringSplitOptions.RemoveEmptyEntries)
-            : [string.Empty];
-        foreach (var directory in (Environment.GetEnvironmentVariable("PATH") ?? string.Empty)
-                     .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-        {
-            foreach (var extension in extensions)
-            {
-                var candidate = Path.Combine(directory, executable + extension);
-                if (File.Exists(candidate))
-                    return candidate;
-            }
-
-            var exact = Path.Combine(directory, executable);
-            if (File.Exists(exact))
-                return exact;
-        }
-
-        return null;
+        // 服务器与本地分析器走同一条发现链: 只查 PATH 会漏掉 npm 全局、cargo bin、自装目录里的那些。
+        return ToolchainLocator.Locate(new ToolchainQuery(executable))?.Executable;
     }
 }

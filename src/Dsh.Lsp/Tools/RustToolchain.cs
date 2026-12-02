@@ -4,11 +4,12 @@ using Dsh.Agent;
 using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Client;
 using Dsh.Lsp.Protocol;
+using Dsh.Lsp.Toolchain;
 
 namespace Dsh.Lsp.Tools;
 
 /**
- * Rust 的 C 档: 语义来自 rust-analyzer 自己算出来的东西。
+ * Rust 的编译期语义: 来自 rust-analyzer 自己算出来的东西。
  *
  * - `rust_types`: 类型推断结果 (inlayHint 里 kind=Type 的注解), 是服务器按真实类型标注的, 不是 hover 文本。
  * - `rust_macro`: 宏展开结果。
@@ -16,7 +17,7 @@ namespace Dsh.Lsp.Tools;
  *
  * 服务器不给结果时如实报告原因, 不退回猜测。
  */
-internal static class RustToolchain
+public static class RustToolchain
 {
     public const string InlayHint = "textDocument/inlayHint";
     public const string ExpandMacro = "rust-analyzer/expandMacro";
@@ -32,10 +33,20 @@ internal static class RustToolchain
         LanguageMemberKinds.Field | LanguageMemberKinds.Method | LanguageMemberKinds.NestedType,
         LanguageFlowFeatures.None);
 
-    /** rust-analyzer 在 PATH 上才算有 C 档; 否则保留 B 档 profile。 */
-    public static bool Available() => AnalyzerSidecar.Resolve("rust-analyzer") is not null;
+    /** 找到的那一份 rust-analyzer; 缺席时这门语言走服务器档 profile。 */
+    public static ToolchainInstall? Install()
+        => ToolchainLocator.Locate(new ToolchainQuery("rust-analyzer")
+        {
+            EnvironmentHomes = ["CARGO_HOME", "RUSTUP_HOME"],
+            WellKnown = OperatingSystem.IsWindows()
+                ? ["%USERPROFILE%\\.cargo\\bin", "%USERPROFILE%\\.rustup\\toolchains\\*\\bin"]
+                : ["~/.cargo/bin", "~/.rustup/toolchains/*/bin"],
+        });
 
-    public static IReadOnlyList<ToolDefinition> Create(LspToolSession session) =>
+    /** rust-analyzer 找得到才算有编译期语义; 否则保留服务器档 profile。 */
+    public static bool Available() => Install() is not null;
+
+    internal static IReadOnlyList<ToolDefinition> Create(LspToolSession session) =>
     [
         new()
         {

@@ -9,7 +9,7 @@ using Dsh.Lsp.Tools;
 
 namespace Dsh.Lsp.Clang;
 
-/** C / C++ 的 C 档工具族: 成员、去糖类型、控制流、编译参数全部来自 clang。 */
+/** C / C++ 的工具族: 成员、去糖类型、控制流、编译参数全部来自 clang。 */
 public sealed class ClangLanguageTools(
     string languageId,
     LanguageInfoProfile profile,

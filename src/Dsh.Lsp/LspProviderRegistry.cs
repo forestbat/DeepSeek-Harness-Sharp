@@ -1,5 +1,6 @@
 using Dsh.Agent;
 using Dsh.Lsp.Analysis;
+using Dsh.Lsp.Toolchain;
 using Dsh.Lsp.TreeSitter;
 using Dsh.Runtime;
 
@@ -30,6 +31,7 @@ public sealed class LspProviderRegistry(Context ctx) : Service(ctx, ServiceName)
 
     private readonly List<Entry> _entries = [];
     private readonly List<ILanguageToolProvider> _languages = [];
+    private readonly List<ToolchainDescriptor> _toolchains = [];
     private long _version;
 
     public event Action? Changed;
@@ -131,16 +133,40 @@ public sealed class LspProviderRegistry(Context ctx) : Service(ctx, ServiceName)
             .ToArray();
 
     /**
-     * 该语言有没有「编译器/分析器级」的语义来源。
+     * 该语言有没有编译期语义来源(绑定、类型、引用)。
      *
-     * 只有语法树能力的来源 (tree-sitter) 不算: 它给的是结构, 不是绑定与类型,
-     * 那正是 B 档的定义。这里按 provider 能力判定, 不按来源名字猜。
+     * 只有语法树能力的来源 (tree-sitter) 不算: 它给的是结构, 不是绑定与类型。
+     * 这里按 provider 能力判定, 不按来源名字猜。
      */
     public bool HasCompilerSemantics(string language)
         => EntriesFor(language).Any(entry => entry.StructuredType is not null
             || entry.Flow is not null
             || entry.Declarations is not null
             || entry.References is not null);
+
+    /** 登记某个分析器用的工具链: 找到的是哪一份、从哪一层找到的; 不可用时给缺失原因。 */
+    public IDisposable Describe(ToolchainDescriptor descriptor)
+    {
+        _toolchains.RemoveAll(existing => string.Equals(existing.Role, descriptor.Role, StringComparison.Ordinal));
+        _toolchains.Add(descriptor);
+        Interlocked.Increment(ref _version);
+        Changed?.Invoke();
+        return new Subscription(() =>
+        {
+            if (_toolchains.Remove(descriptor))
+            {
+                Interlocked.Increment(ref _version);
+                Changed?.Invoke();
+            }
+        });
+    }
+
+    /** 该语言的分析器用了哪些工具链; 未注册分析器的语言返回空。 */
+    public IReadOnlyList<ToolchainDescriptor> ToolchainsFor(string language)
+        => _toolchains
+            .Where(descriptor => descriptor.LanguageIds.Count == 0
+                || descriptor.LanguageIds.Contains(language, StringComparer.OrdinalIgnoreCase))
+            .ToArray();
 
     private IEnumerable<Entry> EntriesFor(string language)
         => _entries
@@ -151,8 +177,8 @@ public sealed class LspProviderRegistry(Context ctx) : Service(ctx, ServiceName)
     /**
      * 语言专属工具族: 由 adapter 连同 provider 一起注册。
      *
-     * 同一门语言后注册者胜出: C 档 adapter 在 Dsh.Lsp 之后加载, 于是天然盖住 B 档 profile;
-     * adapter 缺席时 B 档 profile 原地生效。
+     * 同一门语言后注册者胜出: 编译器 adapter 在 Dsh.Lsp 之后加载, 于是盖住服务器档 profile;
+     * adapter 缺席时服务器档 profile 原地生效。
      */
     public IDisposable RegisterLanguage(ILanguageToolProvider provider)
     {

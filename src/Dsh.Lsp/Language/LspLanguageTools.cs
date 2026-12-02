@@ -136,7 +136,7 @@ public sealed class LspLanguageTools(
         };
 }
 
-/** 没有 C 档 adapter 时各语言的降级 profile: 只写该语言确实成立的语义。 */
+/** 没有本地分析器时各语言的 profile: 只写该语言确实成立的语义。 */
 public static class LspLanguageProfiles
 {
     public static LanguageInfoProfile Java { get; } = new(
@@ -169,7 +169,10 @@ public static class LspLanguageProfiles
         LanguageMemberKinds.Field | LanguageMemberKinds.Method,
         LanguageFlowFeatures.None);
 
-    /** kotlin-compiler-embeddable 的 BindingContext 是内部 API, 每个 Kotlin 版本都会变, 所以停在 B 档。 */
+    /**
+     * Kotlin 的编译器接口是有的(kotlin-compiler-embeddable 的 BindingContext 或 JetBrains Analysis API),
+     * 代价是绑定编译器版本、且 Analysis API 随 IDE 构建号发版; 这里只用服务器文本与 tree-sitter 结构。
+     */
     public static LanguageInfoProfile Kotlin { get; } = new(
         "kotlin",
         LanguageTypeSystem.Nominal,
@@ -181,7 +184,10 @@ public static class LspLanguageProfiles
             | LanguageMemberKinds.NestedType | LanguageMemberKinds.ExtensionMethod,
         LanguageFlowFeatures.None);
 
-    /** 类型信息在 sourcekitd 的私有 JSON 协议里, 只能从 sourcekit-lsp 侧间接取, 所以停在 B 档。 */
+    /**
+     * Swift 的公开接口是 swiftc 自己(带 -sdk 的 -dump-ast 给出已解析类型与声明引用), 另有官方 swift-syntax;
+     * 代价是要自己解析它的文本输出并定位 SDK; 这里只用服务器文本与 tree-sitter 结构。
+     */
     public static LanguageInfoProfile Swift { get; } = new(
         "swift",
         LanguageTypeSystem.Nominal,

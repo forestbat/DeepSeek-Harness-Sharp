@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Dsh.Lsp.Toolchain;
 
 namespace Dsh.Lsp.Analysis;
 
@@ -61,6 +62,7 @@ public sealed class AnalyzerSidecar(SidecarLaunch launch, string name)
             startInfo.ArgumentList.Add(argument);
         if (!string.IsNullOrWhiteSpace(workingDirectory) && Directory.Exists(workingDirectory))
             startInfo.WorkingDirectory = workingDirectory;
+        startInfo.Environment["PATH"] = ToolchainFiles.ChildPath(Path.GetDirectoryName(executable));
         if (launch.Environment is not null)
         {
             foreach (var (key, value) in launch.Environment)
@@ -123,45 +125,5 @@ public sealed class AnalyzerSidecar(SidecarLaunch launch, string name)
     }
 
     /** 绝对路径直接用; 裸名字按 PATH 查。 */
-    public static string? Resolve(string fileName)
-    {
-        if (Path.IsPathRooted(fileName))
-            return File.Exists(fileName) ? fileName : null;
-        if (fileName.Length == 0)
-            return null;
-        foreach (var directory in Paths())
-        {
-            foreach (var suffix in ExecutableSuffixes())
-            {
-                var candidate = Path.Combine(directory, fileName + suffix);
-                if (File.Exists(candidate))
-                    return candidate;
-            }
-        }
-
-        return null;
-    }
-
-    private static IEnumerable<string> Paths()
-    {
-        var path = Environment.GetEnvironmentVariable("PATH");
-        if (string.IsNullOrEmpty(path))
-            yield break;
-        foreach (var directory in path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-        {
-            if (Directory.Exists(directory))
-                yield return directory;
-        }
-    }
-
-    private static IEnumerable<string> ExecutableSuffixes()
-    {
-        yield return string.Empty;
-        if (OperatingSystem.IsWindows())
-        {
-            yield return ".exe";
-            yield return ".cmd";
-            yield return ".bat";
-        }
-    }
+    public static string? Resolve(string fileName) => ToolchainFiles.Resolve(fileName);
 }

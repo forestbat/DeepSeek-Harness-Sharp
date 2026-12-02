@@ -12,9 +12,12 @@ internal static class PythonAstRuntime
         object? payload = null,
         CancellationToken cancellationToken = default)
     {
+        var interpreter = PythonInterpreter.Path;
+        if (interpreter is null)
+            return null;
         var startInfo = new ProcessStartInfo
         {
-            FileName = "python",
+            FileName = interpreter,
             UseShellExecute = false,
             RedirectStandardInput = true,
             RedirectStandardOutput = true,

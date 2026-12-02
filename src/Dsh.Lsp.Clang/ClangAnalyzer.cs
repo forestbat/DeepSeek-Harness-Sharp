@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using Dsh.Lsp.Analysis;
+using Dsh.Lsp.Toolchain;
 
 namespace Dsh.Lsp.Clang;
 
@@ -26,48 +27,42 @@ public sealed class ClangAnalyzer(ClangOptions options)
     {
         if (!options.Enabled)
             return "the clang analyzer is disabled in configuration";
-        return Clang() is null ? "clang was not found: set ClangPath or install LLVM" : null;
+        if (Install() is not null)
+            return null;
+        return options.ClangPath is { Length: > 0 } configured
+            ? $"the configured clangPath '{configured}' is not a usable clang executable"
+            : "no 'clang' found: check the project, LLVM_HOME, PATH, or a known install location";
     }
 
-    /** 第一个可用的 clang: 显式指定 > PATH > 各平台的常见安装位置。 */
-    public string? Clang()
-    {
-        // 显式指定就是唯一答案: 指错了应当报不可用, 而不是悄悄换成另一个 clang。
-        if (!string.IsNullOrWhiteSpace(options.ClangPath))
-            return AnalyzerSidecar.Resolve(options.ClangPath);
-        foreach (var candidate in Candidates())
-        {
-            if (AnalyzerSidecar.Resolve(candidate) is { } resolved)
-                return resolved;
-        }
-
-        return null;
-    }
-
-    private IEnumerable<string> Candidates()
-    {
-        yield return "clang";
-        if (OperatingSystem.IsWindows())
-        {
-            // LLVM 的 Windows 安装包默认不进 PATH, 需要主动找。
-            foreach (var root in new[]
-                     {
-                         Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-                         Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
-                     })
+    /** 找到的那一份 clang: 供能力报告说明用的是哪一个、从哪一层找到的。 */
+    public ToolchainInstall? Install()
+        => options.Enabled
+            ? ToolchainLocator.Locate(new ToolchainQuery("clang")
             {
-                yield return Path.Combine(root, "LLVM", "bin", "clang.exe");
-            }
+                ExplicitPath = options.ClangPath,
+                EnvironmentHomes = ["LLVM_HOME"],
+                WellKnown = WellKnownDirectories(),
+            })
+            : null;
 
-            yield break;
-        }
+    /** 各平台的常见安装位置: 显式指定与 PATH 都落空时才用。 */
+    public string? Clang() => Install()?.Executable;
 
-        yield return "/usr/bin/clang";
-        yield return "/usr/local/bin/clang";
-        yield return "/opt/homebrew/opt/llvm/bin/clang";
-        foreach (var directory in Directory.Exists("/usr/lib") ? Directory.EnumerateDirectories("/usr/lib", "llvm-*") : [])
-            yield return Path.Combine(directory, "bin", "clang");
-    }
+    private static IReadOnlyList<string> WellKnownDirectories()
+        => OperatingSystem.IsWindows()
+            ?
+            [
+                // LLVM 的 Windows 安装包默认不进 PATH, 需要主动找。
+                "%ProgramFiles%\\LLVM\\bin",
+                "%ProgramFiles(x86)%\\LLVM\\bin",
+                "%ProgramFiles%\\Microsoft Visual Studio\\*\\*\\VC\\Tools\\Llvm\\x64\\bin",
+            ]
+            :
+            [
+                "/usr/lib/llvm-*/bin",
+                "/opt/homebrew/opt/llvm/bin",
+                "/usr/local/opt/llvm/bin",
+            ];
 
     public async Task<ClangNode?> ParseAsync(string path, CancellationToken cancellationToken = default)
     {

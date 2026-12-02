@@ -68,7 +68,7 @@ public sealed class LspRustTests
             .ToArray();
         if (!RustAnalyzerAvailable())
         {
-            // 没有 rust-analyzer 时 Rust 停在 B 档, 由 Dsh.Lsp 注册 profile 工具。
+            // 没有 rust-analyzer 时没有编译期语义, 由 Dsh.Lsp 注册该语言的 profile 工具。
             Assert.DoesNotContain("rust_types", names);
             return;
         }
@@ -88,8 +88,6 @@ public sealed class LspRustTests
         {
             if (!RustAnalyzerAvailable())
                 Assert.Skip("rust-analyzer is not on PATH");
-            if (AnalyzerSidecar.Resolve("cargo") is null)
-                Assert.Skip("cargo is not on PATH; rust-analyzer needs it to load the crate");
 
             var text = await File.ReadAllTextAsync(Path.Combine(root, "src", "main.rs"), TestContext.Current.CancellationToken);
             using var harness = new Harness(root);
@@ -119,8 +117,6 @@ public sealed class LspRustTests
         {
             if (!RustAnalyzerAvailable())
                 Assert.Skip("rust-analyzer is not on PATH");
-            if (AnalyzerSidecar.Resolve("cargo") is null)
-                Assert.Skip("cargo is not on PATH; rust-analyzer needs it to load the crate");
 
             var text = await File.ReadAllTextAsync(Path.Combine(root, "src", "main.rs"), TestContext.Current.CancellationToken);
             var anchor = text.IndexOf("twice!(", StringComparison.Ordinal);
@@ -137,7 +133,7 @@ public sealed class LspRustTests
         }
     }
 
-    private static bool RustAnalyzerAvailable() => AnalyzerSidecar.Resolve("rust-analyzer") is not null;
+    private static bool RustAnalyzerAvailable() => RustToolchain.Available();
 
     private static int LineOf(string text, string anchor)
     {

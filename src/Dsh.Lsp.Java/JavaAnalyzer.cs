@@ -2,6 +2,7 @@ using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dsh.Lsp.Analysis;
+using Dsh.Lsp.Toolchain;
 
 namespace Dsh.Lsp.Java;
 
@@ -9,7 +10,7 @@ namespace Dsh.Lsp.Java;
  * Java 的语义来源: javac 自己的 com.sun.source API, 由 JDK 的 java 以单文件源码方式运行。
  *
  * 必须是 JDK 而不是 JRE: 判据是 java 旁边有 javac。
- * 找不到合格 JDK 时整层缺席, 由 B 档 profile 兜住。
+ * 找不到合格 JDK 时整层缺席, 该语言的专属工具由 Dsh.Lsp 的服务器档 profile 提供。
  */
 public sealed class JavaAnalyzer(JavaOptions options)
 {
@@ -26,44 +27,39 @@ public sealed class JavaAnalyzer(JavaOptions options)
     {
         if (!options.Enabled)
             return "the Java analyzer is disabled in configuration";
-        return Java() is null
-            ? "no JDK found: java must sit next to javac (set JavaPath or JAVA_HOME)"
+        if (Install() is not null)
+            return null;
+        return options.JavaPath is { Length: > 0 } configured
+            ? $"the configured javaPath '{configured}' is not a JDK: java must sit next to javac"
+            : "no JDK found: check JAVA_HOME, PATH, or a known install location";
+    }
+
+    /** 找到的那一份 JDK: 供能力报告说明用的是哪一个、从哪一层找到的。 */
+    public ToolchainInstall? Install()
+        => options.Enabled
+            ? ToolchainLocator.Locate(new ToolchainQuery("java")
+            {
+                ExplicitPath = options.JavaPath,
+                EnvironmentHomes = ["JAVA_HOME"],
+                RequiredSiblings = ["javac"],
+                WellKnown = WellKnownDirectories(),
+            })
             : null;
-    }
 
-    /** 第一个合格 JDK 的 java 可执行文件。 */
-    public string? Java()
+    public string? Java() => Install()?.Executable;
+
+    private static IReadOnlyList<string> WellKnownDirectories()
     {
-        foreach (var candidate in Candidates())
-        {
-            if (File.Exists(candidate) && Sibling(candidate, "javac") is not null)
-                return candidate;
-        }
-
-        return null;
-    }
-
-    private IEnumerable<string> Candidates()
-    {
-        // 显式指定就是唯一答案: 指错了应当报不可用, 而不是悄悄换成另一个 JDK。
-        if (!string.IsNullOrWhiteSpace(options.JavaPath))
-        {
-            yield return options.JavaPath;
-            yield break;
-        }
-
-        var home = Environment.GetEnvironmentVariable("JAVA_HOME");
-        if (!string.IsNullOrWhiteSpace(home))
-            yield return Path.Combine(home, "bin", Executable("java"));
-        foreach (var directory in (Environment.GetEnvironmentVariable("PATH") ?? string.Empty)
-                     .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-        {
-            if (Directory.Exists(directory))
-                yield return Path.Combine(directory, Executable("java"));
-        }
-
-        foreach (var installation in JetBrainsInstallations())
-            yield return Path.Combine(installation, "jbr", "bin", Executable("java"));
+        if (!OperatingSystem.IsWindows())
+            return ["/usr/lib/jvm/*/bin", "~/.sdkman/candidates/java/current/bin", "/opt/homebrew/opt/openjdk/bin"];
+        return
+        [
+            "%ProgramFiles%\\Java\\jdk*\\bin",
+            "%ProgramFiles%\\Eclipse Adoptium\\jdk*\\bin",
+            "%ProgramFiles%\\Microsoft\\jdk*\\bin",
+            "%ProgramFiles%\\Zulu\\zulu*\\bin",
+            .. JetBrainsInstallations().Select(installation => Path.Combine(installation, "jbr", "bin")),
+        ];
     }
 
     /** JetBrains 运行时自带完整 JDK, 没有别的 JDK 时也能给出真正的 javac 语义。 */
@@ -83,18 +79,6 @@ public sealed class JavaAnalyzer(JavaOptions options)
             foreach (var installation in Directory.EnumerateDirectories(jetbrains))
                 yield return installation;
         }
-    }
-
-    private static string Executable(string name)
-        => OperatingSystem.IsWindows() ? $"{name}.exe" : name;
-
-    private static string? Sibling(string java, string name)
-    {
-        var directory = Path.GetDirectoryName(java);
-        if (directory is null)
-            return null;
-        var candidate = Path.Combine(directory, Executable(name));
-        return File.Exists(candidate) ? candidate : null;
     }
 
     public async Task<JsonElement?> InvokeAsync(

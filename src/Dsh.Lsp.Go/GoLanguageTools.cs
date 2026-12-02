@@ -9,7 +9,7 @@ using Dsh.Lsp.Tools;
 
 namespace Dsh.Lsp.Go;
 
-/** C 档工具族: 成员、转换、控制流、包模型全部来自 go/types 与 go/cfg。 */
+/** Go 的工具族: 成员、转换、控制流、包模型全部来自 go/types 与 go/cfg。 */
 public sealed class GoLanguageTools(GoAnalyzer analyzer, GoFlowProvider flow) : ILanguageToolProvider
 {
     private const string LanguageId = "go";

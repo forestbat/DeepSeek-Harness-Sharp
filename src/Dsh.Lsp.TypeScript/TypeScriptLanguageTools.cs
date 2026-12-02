@@ -10,7 +10,7 @@ using Dsh.Lsp.Tools;
 namespace Dsh.Lsp.TypeScript;
 
 /**
- * C 档工具族: 类型、签名、收窄、控制流、tsconfig 全部来自 TypeScript 编译器。
+ * TypeScript 的工具族: 类型、签名、收窄、控制流、tsconfig 全部来自 TypeScript 编译器。
  *
  * 同一个引擎服务两门语言, 所以按语言实例化两次, 工具名带语言前缀。
  */
