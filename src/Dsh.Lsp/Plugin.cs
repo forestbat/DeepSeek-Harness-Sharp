@@ -24,6 +24,7 @@ public sealed class Plugin : IDshPlugin
         "Dsh.Lsp.Java.dll",
         "Dsh.Lsp.Clang.dll",
         "Dsh.Lsp.PowerShell.dll",
+        "Dsh.Lsp.Swift.dll",
     ];
 
     public string[] Inject => [];

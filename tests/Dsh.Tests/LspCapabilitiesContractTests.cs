@@ -18,6 +18,7 @@ public sealed class LspCapabilitiesContractTests
     [InlineData("python")]
     [InlineData("rust")]
     [InlineData("powershell")]
+    [InlineData("swift")]
     [InlineData("kotlin")]
     [InlineData("xml")]
     public async Task Capabilities_DescribeSemanticsAndToolchains(string language)

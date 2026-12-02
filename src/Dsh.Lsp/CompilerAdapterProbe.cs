@@ -1,4 +1,4 @@
-﻿using System.Reflection;
+using System.Reflection;
 using System.Runtime.Loader;
 using Dsh.Plugins;
 using Dsh.Runtime;
@@ -11,17 +11,21 @@ public static class CompilerAdapterProbe
     {
         error = null;
         var assemblyName = Path.GetFileNameWithoutExtension(adapterName);
-        if (AppDomain.CurrentDomain.GetAssemblies()
-            .Any(assembly => assembly.GetName().Name == assemblyName))
-            return null;
-        var adapter = CandidateDirectories()
-            .Select(directory => Path.Combine(directory, adapterName))
-            .FirstOrDefault(File.Exists);
-        if (adapter is null)
-            return null;
+        // 已经加载过就不再从磁盘读第二份; 但也不能因此跳过注册(宿主可能直接引用了这个 adapter)。
+        var assembly = AppDomain.CurrentDomain.GetAssemblies()
+            .FirstOrDefault(loaded => loaded.GetName().Name == assemblyName);
+        if (assembly is null)
+        {
+            var adapter = CandidateDirectories()
+                .Select(directory => Path.Combine(directory, adapterName))
+                .FirstOrDefault(File.Exists);
+            if (adapter is null)
+                return null;
+            assembly = AssemblyLoadContext.Default.LoadFromAssemblyPath(adapter);
+        }
+
         try
         {
-            var assembly = AssemblyLoadContext.Default.LoadFromAssemblyPath(adapter);
             var pluginType = assembly.GetTypes().FirstOrDefault(type =>
                 type.Name == "Plugin" && typeof(IDshPlugin).IsAssignableFrom(type));
             if (pluginType is null)

@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <Import Project="..\..\src\Dsh.Plugins.Generator\DshPluginHost.props" />
 
@@ -110,6 +110,7 @@
     <ProjectReference Include="..\..\src\Dsh.Lsp\Dsh.Lsp.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Lsp.CSharp\Dsh.Lsp.CSharp.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Lsp.Python\Dsh.Lsp.Python.csproj" />
+    <ProjectReference Include="..\..\src\Dsh.Lsp.Swift\Dsh.Lsp.Swift.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Telemetry\Dsh.Telemetry.csproj" />
     <ProjectReference Include="..\..\src\Dsh.E2b\Dsh.E2b.csproj" />
     <ProjectReference Include="..\..\src\Dsh.SessionGraph\Dsh.SessionGraph.csproj" />
