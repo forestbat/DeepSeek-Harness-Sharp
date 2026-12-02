@@ -1810,10 +1810,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         // 整段重放已经结束, 现在请视图重新落点: 上次读的那条还在就回到它, 不在就贴最新。
         TranscriptRestoreRequested?.Invoke(TranscriptRestoreAnchor);
         Workbench.NotifySessionChanged();
-        // 只有"投影确实到了日志末尾、中途也没有跳号"的这一份才值得存: 少一段的投影存下来,
-        // 下次重开就是直接还原成那个少一段的界面(实测 887,072 条的会话因此永远停在 53.8%)。
-        // 命中缓存且没有新事件的这一种由 SaveProjectionAsync 自己判掉(见 MainViewModel.Projection)。
-        if (_chat.HistoryIncomplete is null && _gaps.Count == 0 && _renderedSeq >= _chat.TotalEventCount)
+        // 存的是"连续前缀": 只要没有缺口就值得存, 不必等投影到末尾 —— 否则一直跑着的会话
+        // 永远等不到那一刻, 每次切换都得从 0 重放(实测 526k 条的会话因此每次 3–8 秒)。
+        // 缺口/半截载入的那一份仍然不存: 存了就是给下次重开准备一个"少一段"的界面。
+        if (_gaps.Count == 0)
             _ = SaveProjectionAsync();
         ReportOpenCost();
     }
@@ -1879,11 +1879,13 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _openProbe = null;
         var id = _chat.Id.Value;
         var events = _chat.TotalEventCount;
+        // 分段耗时要在切走之前取: 这一段描述的是刚刚那次载入。
+        var phase = _chat.OpenPhaseText;
         // 首帧那次标记是 Post(Render) 出去的: 快照也要排在同一优先级之后, 否则 firstPaint 永远是 -1。
-        Dispatcher.UIThread.Post(() => PublishOpenCost(probe, id, events), DispatcherPriority.Render);
+        Dispatcher.UIThread.Post(() => PublishOpenCost(probe, id, events, phase), DispatcherPriority.Render);
     }
 
-    private void PublishOpenCost(SessionOpenProbe probe, string id, long events)
+    private void PublishOpenCost(SessionOpenProbe probe, string id, long events, string phase)
     {
         // 结构化结果留一份: 日志行给人看, 这份给验收与测试断言(同一个探针, 同一批数字)。
         LastOpenCost = probe.Snapshot(probe.ElapsedMs, events);
@@ -1894,7 +1896,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             await Task.Delay(1).ConfigureAwait(false);
             var line = probe.Finish(id, probe.ElapsedMs, events);
             if (line.Length > 0)
-                _ctx.LoggerFor("gui").Info("%s", line);
+                _ctx.LoggerFor("gui").Info("%s", $"{line} {phase}");
         });
     }
 

@@ -8,8 +8,12 @@ namespace Dsh.Gui.Services;
  *
  * 缓存是**可以没有**的东西: 读不出来、版本不对、修订对不上、文件坏了, 一律当作没命中, 由调用方退回
  * "解析 + 重放"那条正路。唯一的硬约束是绝不能把过期的投影当成当前状态 —— 那表现为"重开之后少一段",
- * 比慢难查得多, 所以校验分四层: 文件头格式版本、日志修订(长度与事件数只增不减)、覆盖完整性(NextSeq 必须等于
- * 写下时的总条数, 半截投影不写也不认)、末事件锚点(时刻+类型)。
+ * 比慢难查得多, 所以校验分四层: 文件头格式版本、日志修订(长度与事件数只增不减)、覆盖的连续前缀
+ * (Contiguous 为真且 NextSeq 不超过当前总条数)、末事件锚点(时刻+类型)。
+ *
+ * 存下来的是**前缀**而不是最终状态: `NextSeq` 之后的事件由调用方取回来重放, 忙闲/压缩进度这些
+ * "当下状态"也因此由那段尾部重新算出来。这一条让"一直在跑的大会话"也能有缓存 —— 以前那种会话
+ * 永远等不到"投影到末尾且不忙"的时刻, 于是每次打开都要从 0 重放。
  */
 public sealed class ProjectionCache(string root)
 {
@@ -47,9 +51,9 @@ public sealed class ProjectionCache(string root)
             return null;
         if (snapshot.LogLength > logLength || snapshot.TotalEvents > totalEvents || snapshot.NextSeq > totalEvents)
             return null;
-        // 只认"覆盖到末尾"的投影: NextSeq 落后于写下时的总条数, 说明这份投影是在历史没取全的状态下存的
-        // (跳号/重同步/半截载入), 它前面的内容不可信 —— 用它还原就是"重开之后少一段"。
-        if (snapshot.NextSeq != snapshot.TotalEvents)
+        // 只认"到 NextSeq 为止没有缺口"的投影: 缺口的投影把它前面那段还原出来, 缺的那一段永远不会再补,
+        // 就成了"重开之后少一段"。它**不必**覆盖到日志末尾 —— 覆盖到哪儿就续到哪儿, 后续事件由调用方补。
+        if (!snapshot.Contiguous)
             return null;
         return snapshot;
     }
@@ -69,16 +73,16 @@ public sealed class ProjectionCache(string root)
         return snapshot.LastEventType is not { Length: > 0 } type || string.Equals(anchor.Type, type, StringComparison.Ordinal);
     }
 
-    /** 存一份(原子替换: 先写临时文件再换过去, 半个文件不会被下次当成缓存读出来)。 */
+    /**
+     * 存一份(原子替换: 先写临时文件再换过去, 半个文件不会被下次当成缓存读出来)。
+     *
+     * 落盘的门槛只有"**连续**": 覆盖 [0, NextSeq) 没有缺口, 并且 NextSeq 到了日志里的真实位置。
+     * 它不必是"最终状态" —— 恢复后本来就要重放 [NextSeq, 末尾), 忙闲、压缩进度这类当下状态
+     * 由那段尾部重新算出来, 所以运行中的会话照样可以存(以前"忙就不存"正是大会话永远没有缓存的原因)。
+     */
     public async Task SaveAsync(string machine, string sessionId, ProjectionSnapshot snapshot, CancellationToken cancellationToken = default)
     {
-        // 只存"已经投影到日志末尾"的那一份: 跳号/半截载入时存下来的投影前面可能有个洞,
-        // 存了就是给下一次重开准备一个"少一段"的界面。
-        if (snapshot.NextSeq != snapshot.TotalEvents)
-            return;
-        // 忙着的界面不能当"下次打开的样子": 那个回合早就随进程结束了, 存下来只会固化出
-        // "一打开就按不动停止按钮"的死界面(真实发生过)。
-        if (snapshot.IsBusy || snapshot.CompactionBusy)
+        if (!snapshot.Contiguous || snapshot.NextSeq > snapshot.TotalEvents)
             return;
         var path = PathFor(machine, sessionId);
         byte[] bytes;

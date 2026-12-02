@@ -15,8 +15,8 @@ namespace Dsh.Gui.ViewModels;
 public sealed partial class MainViewModel
 {
     /**
-     * 把当前投影整段存进缓存(ShowSession 结束后调用)。
-     * 存的是"当前界面状态 + 它覆盖到的日志修订": 修订没变的下次打开就不必再解析重放。
+     * 把当前投影存进缓存(ShowSession 结束后调用)。
+     * 存的是"到 _renderedSeq 为止的连续前缀 + 它覆盖到的日志修订": 修订没变且进度没前进的就不重写。
      *
      * 命中缓存且之后没有新事件时**不重写**: 抓快照要遍历整个投影(UI 线程, 单次实测 940–1356MB 分配),
      * 编码约 1s, 写盘 5.6MB —— 而磁盘上那份覆盖的正是同一条末事件, 写下去的只是同样的内容 + 新的 mtime。
@@ -24,6 +24,9 @@ public sealed partial class MainViewModel
      */
     internal Task SaveProjectionAsync()
     {
+        // 有缺口就不存: 缺口在 NextSeq 上看不出来, 存下去就是"下次重开少一段"。
+        if (_gaps.Count > 0)
+            return Task.CompletedTask;
         var anchor = _chat.AnchorFor(_renderedSeq);
         if (_chat.CachedProjection is { } cached && CoversSameRevision(cached, anchor))
             return Task.CompletedTask;
@@ -32,9 +35,9 @@ public sealed partial class MainViewModel
 
     /** 磁盘上那份缓存覆盖的修订与锚点, 与这次渲染到达的位置完全一致 ⇒ 再存一次也存不出新东西。 */
     private static bool CoversSameRevision(ProjectionSnapshot cached, ProjectionAnchor anchor)
-        => anchor.NextSeq == cached.NextSeq
-            && anchor.TotalEvents == cached.TotalEvents
-            && anchor.LogLength == cached.LogLength
+        => cached.NextSeq >= anchor.NextSeq
+            && cached.TotalEvents <= anchor.TotalEvents
+            && cached.LogLength <= anchor.LogLength
             && anchor.LastEventTime == cached.LastEventTime
             && string.Equals(anchor.LastEventType, cached.LastEventType, StringComparison.Ordinal);
 
@@ -96,6 +99,9 @@ public sealed partial class MainViewModel
         {
             FormatVersion = ProjectionSnapshot.CurrentFormatVersion,
             NextSeq = anchor.NextSeq,
+            // 调用方(SaveProjectionAsync)已经确认没有缺口; 这份快照因此是可以续投的前缀,
+            // 不必覆盖到日志末尾。
+            Contiguous = true,
             TotalEvents = anchor.TotalEvents,
             LogLength = anchor.LogLength,
             LastEventTime = anchor.LastEventTime,

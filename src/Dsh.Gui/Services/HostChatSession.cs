@@ -47,6 +47,9 @@ public sealed class HostChatSession : IDisposable
     /** 点开会话到历史到手(宿主读日志 + 分页传到客户端)花了多少毫秒: 用户其实一直在等这一段。 */
     private long _openMs;
 
+    /** 这一段里的分段耗时: 只有 total_ms 时看不出是传输慢还是宿主读日志慢。 */
+    private string _switchPhaseMs = "";
+
     private HostChatSession(
         FleetWorkspace fleet,
         string machine,
@@ -89,10 +92,11 @@ public sealed class HostChatSession : IDisposable
     public ProjectionSnapshot? CachedProjection { get; private set; }
 
     /**
-     * 本次载入没能取全历史时的说明(null 表示整段都在手上)。
+     * 本次没能取全历史时的说明(null 表示整段都在手上)。
      *
      * 会话照样打开: 界面显示已经拿到的那段连续前缀, 并把缺的起点告诉用户 —— 打不开比少一段严重,
-     * 悄悄少一段又比说清楚严重。这种状态下也**不写投影缓存**(见 ProjectionCache.SaveAsync)。
+     * 悄悄少一段又比说清楚严重。这条说明不影响投影缓存: 缓存按"到 NextSeq 为止有没有缺口"判定,
+     * 取不全但连续的那一份照样可以存、下次接着续。
      */
     public string? HistoryIncomplete { get; private set; }
 
@@ -153,6 +157,8 @@ public sealed class HostChatSession : IDisposable
             loaded.Incomplete);
         chat.Commands = commands;
         chat._openMs = clock.ElapsedMilliseconds;
+        chat._switchPhaseMs = $"open total_ms={chat._openMs} events={loaded.Snapshot.TotalEventCount}"
+            + $" cached={loaded.Cached is not null}";
         return chat;
     }
 
@@ -714,11 +720,15 @@ public sealed class HostChatSession : IDisposable
         CancellationToken cancellationToken = default)
     {
         var navigation = ++_navigationGeneration;
+        // 切换也要记这一段: 没有它, 前端的"点击→首屏"只能拿到上一次 OpenAsync 的陈旧值,
+        // 于是每次切换都多算一遍进程首次打开的开销(日志里 viewport_ms 因此恒为同一个数)。
+        var clock = System.Diagnostics.Stopwatch.StartNew();
         var connection = Fleet.Find(machine) ?? throw new InvalidOperationException($"no machine named \"{machine}\"");
         var client = (await connection.WaitConnectedAsync(cancellationToken).ConfigureAwait(false)).Client;
         var info = kind == HostSessionKinds.Harness
             ? await client.ResumeSessionAsync(id, cancellationToken).ConfigureAwait(false)
             : ToInfo(await ResumeAgentAsync(connection, client, id, cancellationToken).ConfigureAwait(false));
+        var resumeMs = clock.ElapsedMilliseconds;
         var snapshotTask = LoadSnapshotAsync(client, machine, id, _projections, cancellationToken);
         var commandsTask = kind == HostSessionKinds.Harness
             ? client.SessionEditing.ListSessionCommandsAsync(id, cancellationToken)
@@ -727,6 +737,9 @@ public sealed class HostChatSession : IDisposable
         var loaded = await snapshotTask.ConfigureAwait(false);
         var snapshot = loaded.Snapshot;
         var commands = await commandsTask.ConfigureAwait(false);
+        var historyMs = clock.ElapsedMilliseconds;
+        var cached = loaded.Cached;
+        var total = snapshot.TotalEventCount;
         var header = snapshot.Header;
         var events = snapshot.Events;
         await Dispatcher.UIThread.InvokeAsync(() =>
@@ -752,6 +765,11 @@ public sealed class HostChatSession : IDisposable
             Reset?.Invoke();
             Follow();
         });
+        // 从"点击会话"到"历史与命令都到手"的耗时: 前端把这一段接进自己那三个刻度,
+        // 否则切换的开销在打点里根本不存在(用户等的正是这一段)。
+        _openMs = clock.ElapsedMilliseconds;
+        _switchPhaseMs = $"switch resume_ms={resumeMs} history_ms={historyMs} total_ms={_openMs}"
+            + $" cached_next_seq={cached?.NextSeq ?? -1} events={total}";
     }
 
     public Task ReloadAsync(CancellationToken cancellationToken = default)
@@ -856,6 +874,9 @@ public sealed class HostChatSession : IDisposable
 
     /** 打开这一段(宿主读日志 + 分页传输)的耗时; 探针用它把'点击→首屏'接完整。 */
     public long OpenMs => _openMs;
+
+    /** 打开这一段的拆分(开/切换共用同一行格式), 只进日志。 */
+    public string OpenPhaseText => _switchPhaseMs;
 
     public async Task<bool> FillAsync(SeqRange gap, CancellationToken cancellationToken = default)
     {

@@ -19,13 +19,16 @@ namespace Dsh.Tests;
 public sealed class ProjectionCacheTests
 {
     /**
-     * 忙着的界面不入缓存: 那个回合已经随进程结束, 存下来就是"一打开就按不动停止按钮"的死界面。
-     * 到达日志末尾但仍在跑的这一份同样不能存。
+     * 忙着的界面**可以**入缓存: 存的是到 NextSeq 为止的连续前缀, 恢复后要重放尾部,
+     * 忙闲由尾部重新算出来。以前"忙就不存"是大会话永远没有缓存的原因(一直在跑的会话
+     * 切走一次就要从 0 重放几秒)。
+     *
+     * 唯一不能放宽的是**连续**: 有缺口的投影存下去, 下次重开就是"少一段"。
      */
     [Fact]
-    public async Task Store_RejectsABusyProjection()
+    public async Task Store_AcceptsABusyPrefix_AndRejectsAGappedProjection()
     {
-        var root = Path.Combine(Path.GetTempPath(), $"dsh-projection-busy-{Guid.NewGuid():N}");
+        var root = Path.Combine(Path.GetTempPath(), $"dsh-projection-prefix-{Guid.NewGuid():N}");
         try
         {
             var cache = new ProjectionCache(root);
@@ -35,11 +38,32 @@ public sealed class ProjectionCacheTests
             await cache.SaveAsync("local", "busy-1", busy, TestContext.Current.CancellationToken);
             await cache.SaveAsync("local", "busy-2", compaction, TestContext.Current.CancellationToken);
 
-            Assert.False(File.Exists(cache.PathFor("local", "busy-1")), "a busy projection must not be cached");
-            Assert.False(File.Exists(cache.PathFor("local", "busy-2")), "a compaction-busy projection must not be cached");
-            // 同一份内容把忙碌位清掉就照常存: 判据只有"忙不忙", 不是别的副作用。
-            await cache.SaveAsync("local", "idle", busy with { IsBusy = false }, TestContext.Current.CancellationToken);
-            Assert.True(File.Exists(cache.PathFor("local", "idle")));
+            Assert.True(File.Exists(cache.PathFor("local", "busy-1")), "a busy prefix must still be cacheable");
+            Assert.True(File.Exists(cache.PathFor("local", "busy-2")));
+
+            var gapped = Snapshot(nextSeq: 8, totalEvents: 8) with { Contiguous = false };
+            await cache.SaveAsync("local", "gapped", gapped, TestContext.Current.CancellationToken);
+            Assert.False(File.Exists(cache.PathFor("local", "gapped")), "a projection with a hole must not be cached");
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+                Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /** 前缀不必覆盖到日志末尾: 落后于当前总条数的那一份照样是合法缓存, 剩下的由调用方按增量补。 */
+    [Fact]
+    public async Task Store_KeepsAPrefixThatIsBehindTheLogTail()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"dsh-projection-prefix-short-{Guid.NewGuid():N}");
+        try
+        {
+            var cache = new ProjectionCache(root);
+            await cache.SaveAsync("local", "p-1", Snapshot(nextSeq: 5, totalEvents: 5), TestContext.Current.CancellationToken);
+            var loaded = cache.TryLoad("local", "p-1", logLength: 4096, totalEvents: 500);
+            Assert.NotNull(loaded);
+            Assert.Equal(5, loaded.NextSeq);
         }
         finally
         {
@@ -53,6 +77,7 @@ public sealed class ProjectionCacheTests
     {
         FormatVersion = ProjectionSnapshot.CurrentFormatVersion,
         NextSeq = nextSeq,
+        Contiguous = true,
         TotalEvents = totalEvents,
         LogLength = 4096,
         LastEventTime = 1700000000000,
@@ -345,6 +370,43 @@ public sealed class ProjectionCacheTests
             Assert.Equal(writtenAt, await SettledWriteTimeAsync(path));
             Assert.Equal(writtenBytes, await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken));
         }
+    });
+
+    /**
+     * 正在跑的会话也要能存缓存, 并且恢复出来的界面与整段重放一致。
+     *
+     * 这是"大会话永远没有缓存"那类缺陷的回归: 以前 `SaveAsync` 见到 `IsBusy` 直接拒写,
+     * 于是一个连续跑着回合的会话(实测有 47 分钟一直在跑的那种)每次切换都要从 0 重放几秒。
+     * 前缀语义下忙闲由恢复后的尾部重放重新算出来, 存下来的那份仍然可以接着用。
+     */
+    [Fact]
+    public async Task ABusySession_StillCachesItsPrefix() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
+        var session = environment.Agent.Session;
+        AppendTranscript(session);
+        // 开一个回合但不收尾: 界面处于"正在跑"的状态(用户正是在这种时候切走)。
+        Append(session, new TurnStartPayload(2));
+        Append(session, new StepStartPayload(2, 1));
+        await FlushSessionsAsync(environment);
+        var cache = ProjectionCache.ForHome(environment.App.Home.Root);
+        var id = environment.Agent.Id;
+        var path = cache.PathFor(MachineSpec.LocalName, id.Value);
+
+        var first = await environment.OpenChatAsync(id, cache);
+        var busy = new MainViewModel(environment.App, first);
+        Assert.True(busy.IsBusy, "precondition: 打开之后界面应当处于忙碌态");
+        var expected = Dump(busy);
+        await busy.SaveProjectionAsync();
+        first.Dispose();
+        Assert.True(File.Exists(path), $"正在跑的会话也必须写缓存: {path}");
+        Assert.True(cache.TryLoad(MachineSpec.LocalName, id.Value, logLength: 1 << 20, totalEvents: session.Seq)?.IsBusy,
+            "忙碌标记要原样存下来(恢复后由尾部重放校正)");
+
+        var second = await environment.OpenChatAsync(id, cache);
+        Assert.NotNull(second.CachedProjection);
+        await using var restored = new MainViewModel(environment.App, second);
+        Assert.Equal(expected, Dump(restored));
     });
 
     /** 等缓存文件的 mtime 写静下来: 打开会话时那次保存是后台发起的, 可能晚于显式等待的那次落盘。 */
