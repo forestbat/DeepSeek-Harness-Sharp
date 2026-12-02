@@ -58,8 +58,8 @@ internal sealed class DeepSeekAdapterFactory(string homeRoot, Context ctx) : ILl
     }
 
     /**
-     * 凭据解析: settings 里的 API Key 优先, 否则用账号登录换来的令牌。
-     * 两者走不同的请求头, 由端点自己区分; 都没有时按"缺凭据"报错, 并区分"没登录"与"key 不可用"。
+     * 凭据解析: settings 里的 API Key 优先, 其次是客户端随请求带来的账号令牌(远端没有登录态时),
+     * 最后才是本机的账号登录令牌。三者走不同的请求头, 由端点自己区分。
      */
     private Func<CancellationToken, Task<LlmCredential>> CredentialResolver(ResolvedLlmProvider provider, string baseUrl)
         => cancellationToken =>
@@ -67,6 +67,8 @@ internal sealed class DeepSeekAdapterFactory(string homeRoot, Context ctx) : ILl
             cancellationToken.ThrowIfCancellationRequested();
             if (provider.ApiKey is not null && ApiKey.Normalize(provider.ApiKey, out var key, out _))
                 return Task.FromResult(new LlmCredential(key, LlmCredentialScheme.Bearer));
+            if (provider.AuthToken is { Length: > 0 } forwarded)
+                return Task.FromResult(new LlmCredential(forwarded, LlmCredentialScheme.DshAuthToken));
             var (accountCredential, covered) = InferenceCredentials.Resolve(ctx, baseUrl);
             if (accountCredential is not null)
                 return Task.FromResult(accountCredential);

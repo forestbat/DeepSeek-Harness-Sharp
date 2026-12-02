@@ -29,7 +29,11 @@ public sealed record ProviderModelSpec(
     /** settings 里手填的最大输出; null 表示交给目录/端点探测。 */
     int? MaxOutputTokens = null);
 
-/** 宿主解析好的 provider 配置:适配器工厂只依赖这份数据构造适配器。 */
+/**
+ * 宿主解析好的 provider 配置:适配器工厂只依赖这份数据构造适配器。
+ * AuthToken 是客户端随请求带来的账号令牌, 只在本会话的适配器内存里存在 —— 绝不落盘、绝不写进 settings.yaml:
+ * 写进去等于把这台机器上任何能读 home 目录的进程都变成"已登录"。
+ */
 public sealed record ResolvedLlmProvider(
     string ProviderId,
     string Wire,
@@ -37,7 +41,8 @@ public sealed record ResolvedLlmProvider(
     string ApiKeyEnv,
     string? ApiKey,
     IReadOnlyList<ProviderModelSpec> Models,
-    string? ApiStyle = null);
+    string? ApiStyle = null,
+    string? AuthToken = null);
 
 /** 适配器插件在 Apply 中登记它:宿主按 provider 的 wire 类型选择工厂并构造适配器。 */
 public interface ILlmAdapterFactory

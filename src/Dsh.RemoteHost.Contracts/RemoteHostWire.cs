@@ -114,8 +114,17 @@ public sealed record RemoteModelMetadata(
 /**
  * 客户端 settings.yaml 里的 provider 定义。远端宿主可能根本没有这条配置(甚至连 settings.yaml 都没有),
  * 由客户端随请求带上, 宿主据此在会话上按需注册适配器 —— 同一个宿主可以被多个用不同 key 的客户端同时使用。
+ *
+ * AuthToken 是账号登录换来的平台令牌(走 x-dsh-auth-token): 宿主自己没有登录态, 而远端落盘等于把这台机器上
+ * 任何能读 home 的进程都变成"已登录", 所以它只随请求进来、只活在该会话的适配器内存里, 绝不持久化。
  */
-public sealed record RemoteProviderSpec(string Id, string? Type = null, string? BaseUrl = null, string? ApiKey = null, string? ApiKeyEnv = null);
+public sealed record RemoteProviderSpec(
+    string Id,
+    string? Type = null,
+    string? BaseUrl = null,
+    string? ApiKey = null,
+    string? ApiKeyEnv = null,
+    string? AuthToken = null);
 
 public sealed record RemoteSessionCreateRequest(string Cwd, RemoteModelRoute? Route = null, RemoteProviderSpec? Provider = null);
 

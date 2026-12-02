@@ -194,7 +194,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             Home,
             () => (_chat.Machine, _chat.Id.Value),
             () => new WorkspacePageContext(_chat.Machine, CurrentWorkspace),
-            () => LocalModelProfile.For(Home, Composer.ModelLabel, Composer.ReasoningLabel, ModelMetadata));
+            () => LocalModelProfile.For(Home, Composer.ModelLabel, Composer.ReasoningLabel, ModelMetadata, AccountToken));
         workspace.NavigationRequested += destination => Page = destination switch
         {
             WorkspaceDestination.Session => AppPage.FleetSession,
@@ -1278,7 +1278,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         try
         {
             // 带上本地 GUI 的 provider 定义: 远端会话按本地选择执行, 宿主自己的配置只作兜底。
-            var result = await _chat.SelectModelAsync(LocalModelProfile.For(Home, model, Composer.ReasoningLabel, ModelMetadata));
+            var result = await _chat.SelectModelAsync(LocalModelProfile.For(Home, model, Composer.ReasoningLabel, ModelMetadata, AccountToken));
             StatusText = result.Text ?? "";
             if (result.Success)
                 RefreshReasoningEfforts();
@@ -1717,7 +1717,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             if (_chat.Machine != machine || _chat.Id.Value != id || _chat.Kind != kind)
                 // 远端会话恢复时带上本地 GUI 的选择与 provider 定义: 宿主缺这条配置也能跑, 且只影响本会话。
                 await _chat.SwitchToAsync(machine, id, kind, cancellationToken: default,
-                    profile: LocalModelProfile.For(Home, Composer.ModelLabel, Composer.ReasoningLabel, ModelMetadata));
+                    profile: LocalModelProfile.For(Home, Composer.ModelLabel, Composer.ReasoningLabel, ModelMetadata, AccountToken));
             Page = AppPage.Chat;
         }
         catch (Exception error)
@@ -1731,7 +1731,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         // 手输的 /model 也按本地 GUI 的 provider 定义走, 否则远端会话只能切宿主自己配过的 provider。
         if (ModelCommandArgument(text) is { } model)
         {
-            var result = await _chat.SelectModelAsync(LocalModelProfile.For(Home, model, Composer.ReasoningLabel, ModelMetadata));
+            var result = await _chat.SelectModelAsync(LocalModelProfile.For(Home, model, Composer.ReasoningLabel, ModelMetadata, AccountToken));
             AppendMessage(new MessageViewModel("系统", result.Text ?? "", MessageKind.System, false));
             return;
         }
@@ -1745,6 +1745,24 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             AppendMessage(new MessageViewModel("系统", output, MessageKind.System, false));
         if (execution.FollowupPrompt is { Length: > 0 } prompt)
             await _chat.SendAsync(ExpandMentions(prompt));
+    }
+
+    /** 把本会话实际的模型元数据登记到宿主(只补元数据, 不改会话的模型选择)。 */
+    private async Task RememberSessionModelAsync()
+    {
+        var chat = _chat;
+        var label = Composer.ModelLabel;
+        if (_disposed || !label.Contains('/'))
+            return;
+        try
+        {
+            await chat.RememberModelAsync(LocalModelProfile.For(Home, label, Composer.ReasoningLabel, ModelMetadata, AccountToken));
+        }
+        catch (Exception error)
+        {
+            // 元数据只是"能不能选某个档位"的补充信息: 失败不该打断打开会话。
+            _ctx.LoggerFor("gui").Warn($"session model metadata: {error.Message}");
+        }
     }
 
     private static string? ModelCommandArgument(string text)
@@ -1776,6 +1794,26 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             : null;
     }
 
+    /**
+     * 账号登录的凭据: 本地登录态里的平台令牌, 随请求带给远端宿主。
+     * 只有"这条 provider 的端点正是账号供令牌的 origin"时才给 —— 别的端点拿到这个令牌也没有意义。
+     * 令牌只活在远端会话的适配器内存里, 不落盘; 宿主上任何进程都读不到它。
+     */
+    private string? AccountToken(string provider, string? baseUrl)
+    {
+        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var destination))
+            return null;
+        try
+        {
+            return _ctx.Get<IInferenceCredentials>(IInferenceCredentials.ServiceName, false)?.TryGetToken(destination);
+        }
+        catch (Exception error)
+        {
+            _ctx.LoggerFor("gui").Warn($"account token lookup failed for provider \"{provider}\": {error.Message}");
+            return null;
+        }
+    }
+
     private async Task NewSessionAsync()
     {
         // 显式设置的工作区优先于当前会话目录: 设置项的意义就是让用户摆脱"会话永远落在启动目录"
@@ -1785,7 +1823,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         Page = AppPage.Chat;
         try
         {
-            var profile = LocalModelProfile.For(Home, Composer.ModelLabel, Composer.ReasoningLabel, ModelMetadata);
+            var profile = LocalModelProfile.For(Home, Composer.ModelLabel, Composer.ReasoningLabel, ModelMetadata, AccountToken);
             var created = await (await _chat.ClientAsync()).CreateSessionAsync(cwd, cancellationToken: default, route: profile.Route, provider: profile.Provider);
             await _chat.SwitchAsync(created.Id);
             RefreshSessions();
@@ -1852,6 +1890,9 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             _ = FillGapsAsync();
         RefreshModelLabels();
         ReportHistoryCompleteness();
+        // 会话自己的模型元数据单独登记一次: 打开会话时带过去的是上一个会话的选择, 与本会话模型不同,
+        // 少了这一步远端就没有本会话模型的推理档位(表现为"不支持 max"之类)。
+        _ = RememberSessionModelAsync();
         SelectedSession = FindSession(_chat.Id);
         Subagents.SetRoot(_chat.Id);
         SyncSubagentWatch();
@@ -2959,3 +3000,5 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     };
 
 }
+
+

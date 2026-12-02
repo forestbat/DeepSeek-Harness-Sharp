@@ -36,13 +36,15 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
     public async Task<RemoteSessionSummary> CreateSessionAsync(string cwd, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken)
     {
         var resolved = HostPathPolicy.Expand(cwd);
+        // 用户此刻选的模型就是这个新会话的初始选择; 没给选择时用宿主默认。
         var handle = await runtime.Registry.Create(
-            new CreateAgentOptions(Cwd: resolved, AgentOptions: HostModelSelection.AgentOptionsFor(route) ?? runtime.DefaultAgentOptions),
-            cancellationToken).ConfigureAwait(false);
+            new CreateAgentOptions(Cwd: resolved, AgentOptions: HostModelSelection.AgentOptionsFor(route) ?? runtime.DefaultAgentOptions), cancellationToken).ConfigureAwait(false);
         runtime.Own(handle);
         runtime.Track(handle.Agent);
         HostModelSelection.BindProvider(runtime, handle.Agent.Id.Value, provider);
-        HostModelSelection.ApplyRoute(runtime, handle.Agent.Id.Value, handle.Agent, route);
+        // 新建会话: 客户端的当前选择就是它的初始选择(用户此刻确实选了它)。
+        HostModelSelection.SelectRoute(handle.Agent, route);
+        HostModelSelection.RememberRoute(runtime, handle.Agent.Id.Value, route);
         return Describe(handle.Agent);
     }
 
@@ -62,18 +64,19 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
         if (runtime.Registry.Get(id) is { } live)
         {
             // 活会话也要按本次客户端的规格重新绑定: 同一个宿主上可能有另一个客户端带着自己的 key 接手它。
+            // 但模型不跟着变 —— 会话用什么模型只由用户在该会话里的选择决定。
             HostModelSelection.BindProvider(runtime, sessionId, provider);
-            HostModelSelection.ApplyRoute(runtime, sessionId, live, route);
+            HostModelSelection.RememberRoute(runtime, sessionId, route);
             runtime.Track(live);
             return Describe(live);
         }
         var handle = runtime.Registry.Resume(
-            new ResumeAgentOptions(id, HostModelSelection.AgentOptionsFor(route) ?? runtime.DefaultAgentOptions), CancellationToken.None)
+            new ResumeAgentOptions(id, runtime.DefaultAgentOptions), CancellationToken.None)
             .GetAwaiter().GetResult();
         runtime.Own(handle);
         runtime.Track(handle.Agent);
         HostModelSelection.BindProvider(runtime, sessionId, provider);
-        HostModelSelection.ApplyRoute(runtime, sessionId, handle.Agent, route);
+        HostModelSelection.RememberRoute(runtime, sessionId, route);
         return Describe(handle.Agent);
     }
 

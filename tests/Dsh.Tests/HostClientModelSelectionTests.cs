@@ -99,11 +99,17 @@ public sealed class HostClientModelSelectionTests
             await backend.Session.SendMessageAsync(created, "hello-two", [], cancellationToken);
             await agent.WhenIdle();
 
-            var conversations = endpoint.Requests.Where(request => request.Path.EndsWith("/chat/completions", StringComparison.Ordinal)).ToArray();
-            Assert.All(conversations.Where(request => request.Body.Contains("hello-one", StringComparison.Ordinal)),
-                request => Assert.Equal("Bearer key-one", request.Authorization));
-            Assert.All(conversations.Where(request => request.Body.Contains("hello-two", StringComparison.Ordinal)),
-                request => Assert.Equal("Bearer key-two", request.Authorization));
+            var conversations = endpoint.Requests.Where(request => request.Path.EndsWith("/chat/completions", StringComparison.Ordinal)
+                // 标题/摘要/记忆这些旁路请求出现在哪一轮之后不确定, 它们不是"这一轮对话"的证据。
+                && !request.Body.Contains("You maintain", StringComparison.Ordinal)).ToArray();
+            // 第二轮请求带着第一轮的历史, 所以"body 含 hello-one"会同时命中两轮; 按最新一条用户消息区分。
+            var firstTurn = conversations.Where(request => request.Body.Contains("hello-one", StringComparison.Ordinal)
+                && !request.Body.Contains("hello-two", StringComparison.Ordinal)).ToArray();
+            var secondTurn = conversations.Where(request => request.Body.Contains("hello-two", StringComparison.Ordinal)).ToArray();
+            Assert.NotEmpty(firstTurn);
+            Assert.NotEmpty(secondTurn);
+            Assert.All(firstTurn, request => Assert.Equal("Bearer key-one", request.Authorization));
+            Assert.All(secondTurn, request => Assert.Equal("Bearer key-two", request.Authorization));
         }
         finally
         {
@@ -196,6 +202,112 @@ public sealed class HostClientModelSelectionTests
                 text += delta.Text;
         }
         return text;
+    }
+
+    /**
+     * 打开/恢复会话不得改写它的模型: 客户端切换会话时带的是"另一个会话"的选择,
+     * 一旦宿主据此追加请求头, 两个会话的模型就会互相污染。
+     */
+    [Fact]
+    public async Task Resume_KeepsTheSessionsOwnModel_EvenWhenTheClientSendsAnotherSelection()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var root = TempTree.CreateDirectory("host-resume-keeps-model");
+        var home = HarnessHome.Resolve(root);
+        await using var endpoint = await StubEndpoint.StartAsync();
+        try
+        {
+            await File.WriteAllTextAsync(home.SettingsFile, GuiTestEnvironment.HomeSettings, cancellationToken);
+            using var app = await HarnessComposer.Compose(
+                new HarnessOptions(home, Cwd: root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+            await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, HostPtyDaemonForTests.Unused, cancellationToken);
+
+            var sessionId = await CreateAndAskAsync(app, backend, root, endpoint.BaseUrl, "key-one", "hello-one", cancellationToken);
+            var agent = app.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!.Get(SessionId.Create(sessionId))!;
+            var before = agent.Session.RequestHeader()!.Config;
+
+            // 另一个会话(可能是远端机器上的另一个模型)的选择被带了过来。
+            var other = new RemoteModelRoute(ProviderId, "some-other-model");
+            await backend.Session.ResumeSessionAsync(sessionId, other,
+                new RemoteProviderSpec(ProviderId, "openai-compatible", endpoint.BaseUrl, "key-other"), cancellationToken);
+
+            var after = agent.Session.RequestHeader()!.Config;
+            Assert.Equal(before.Provider, after.Provider);
+            Assert.Equal(before.Model, after.Model);
+
+            // 客户端带来的模型元数据仍然记在会话上: 它是"这个模型支持什么", 不是"这个会话用什么"。
+            var llm = app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!;
+            llm.RegisterSessionModelInfo(sessionId, new LlmResolvedModelInfo(
+                before.Provider, before.Model, before.Model, Reasoning: LlmModelReasoningInfo.FromIds(["low", "max"])));
+            Assert.NotNull(llm.ResolveModelInfo(before.Provider, before.Model, sessionId).Reasoning);
+        }
+        finally
+        {
+            TempTree.Delete(root);
+        }
+    }
+
+    /**
+     * 重开会话后 provider 必须还在: 远端 settings.yaml 里那条 key 常常是占位符,
+     * 会话级绑定一旦丢失, 请求就回落到宿主全局 adapter, 表现为 HTTP 401 无效令牌。
+     */
+    [Fact]
+    public async Task ReopeningASession_KeepsItsClientProviderAcrossResumes()
+    {
+        var ctx = new Context();
+        var llm = new LlmRuntime(ctx);
+        // 前两轮模拟"绑定 → 重新绑定": 新注册先落地, 旧句柄随后释放, 必须不能删掉新注册。
+        var first = llm.RegisterSessionAdapter("s1", ProviderId, new MarkerAdapter("round-0"));
+        Assert.Equal("round-0", await FirstTextAsync(llm, "s1"));
+        llm.UnregisterSessionAdapter("s1", ProviderId);
+        var second = llm.RegisterSessionAdapter("s1", ProviderId, new MarkerAdapter("round-1"));
+        first.Dispose();
+        Assert.Equal("round-1", await FirstTextAsync(llm, "s1"));
+        llm.UnregisterSessionAdapter("s1", ProviderId);
+        using var third = llm.RegisterSessionAdapter("s1", ProviderId, new MarkerAdapter("final"));
+        second.Dispose();
+        Assert.Equal("final", await FirstTextAsync(llm, "s1"));
+    }
+
+    /**
+     * 宿主配置里缺这条 provider 时补写一次, 已有则绝不覆盖:
+     * 覆盖会换掉同一 Host 上别的客户端的 key, 也会抹掉用户手写的 models/context_window。
+     */
+    [Fact]
+    public async Task ClientProvider_FillsAMissingHostEntry_AndNeverOverwritesAnExistingOne()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var root = TempTree.CreateDirectory("host-provider-persist");
+        var home = HarnessHome.Resolve(root);
+        await using var endpoint = await StubEndpoint.StartAsync();
+        try
+        {
+            await File.WriteAllTextAsync(home.SettingsFile, GuiTestEnvironment.HomeSettings, cancellationToken);
+            using var app = await HarnessComposer.Compose(
+                new HarnessOptions(home, Cwd: root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+            await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, HostPtyDaemonForTests.Unused, cancellationToken);
+
+            await CreateAndAskAsync(app, backend, root, endpoint.BaseUrl, "key-one", "hello-one", cancellationToken);
+            var written = HarnessSettings.Load(home).ResolveProvider(ProviderId);
+            Assert.NotNull(written);
+            Assert.Equal(endpoint.BaseUrl, written.Options!.BaseUrl);
+            Assert.Equal("key-one", written.Options.ApiKey);
+
+            // 第二次带不同的 key: 已有条目保持原样, 会话仍然用新 key(会话级绑定覆盖全局)。
+            var second = await CreateAndAskAsync(app, backend, root, endpoint.BaseUrl, "key-two", "hello-two", cancellationToken);
+            Assert.Equal("key-one", HarnessSettings.Load(home).ResolveProvider(ProviderId)!.Options!.ApiKey);
+            var conversations = endpoint.Requests
+                .Where(request => request.Path.EndsWith("/chat/completions", StringComparison.Ordinal)
+                    && request.Body.Contains("hello-two", StringComparison.Ordinal))
+                .ToArray();
+            Assert.NotEmpty(conversations);
+            Assert.All(conversations, request => Assert.Equal("Bearer key-two", request.Authorization));
+            Assert.Equal(ProviderId, app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!.ResolveModelInfo(ProviderId, Model, second).Provider);
+        }
+        finally
+        {
+            TempTree.Delete(root);
+        }
     }
 
     private static async Task<string> CreateAndAskAsync(

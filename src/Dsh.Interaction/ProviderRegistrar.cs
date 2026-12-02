@@ -111,14 +111,16 @@ public sealed class ProviderRegistrar : IDisposable
         string? Error = null);
 
     /** 按 settings.yaml 的一个 provider 条目登记适配器;CLI 覆盖仅作用于默认 provider。
-     *  sessionId 非空时登记为会话级绑定: 同一宿主上多个客户端用同一 provider id 配不同 key 时互不覆盖。 */
+     *  sessionId 非空时登记为会话级绑定: 同一宿主上多个客户端用同一 provider id 配不同 key 时互不覆盖。
+     *  authToken 是客户端随请求带来的账号令牌: 它只活在这个会话的适配器里, 不写回 settings。 */
     public static ProviderRegistrationResult RegisterProvider(
         Context ctx,
         HarnessOptions options,
         string id,
         ProviderSettings provider,
         bool isDefault,
-        string? sessionId = null)
+        string? sessionId = null,
+        string? authToken = null)
     {
         var llm = ctx.Get<LlmRuntime>(LlmRuntime.ServiceName, false);
         var factories = ctx.Get<LlmAdapterFactoryRegistry>(LlmAdapterFactoryRegistry.ServiceName, false);
@@ -157,7 +159,9 @@ public sealed class ProviderRegistrar : IDisposable
         var resolvedKey = string.IsNullOrWhiteSpace(apiKey) ? credentials.Get(apiKeyEnv) : apiKey;
         // 缺 key 时只有"会用账号令牌补位"的 wire 才照常注册: 别的 wire 注册出来只会发一个没有凭据的请求
         // (openai 族的客户端甚至不接受空 key), 因此照旧跳过并给出可执行的提示。
-        if (string.IsNullOrWhiteSpace(resolvedKey) && !AccountCredentialRoute.Applies(ctx, definition, baseUrl))
+        // 客户端带来了账号令牌时同理由它供凭据 —— 宿主自己没有登录态, 但这次请求有。
+        var forwarded = authToken is { Length: > 0 };
+        if (string.IsNullOrWhiteSpace(resolvedKey) && !forwarded && !AccountCredentialRoute.Applies(ctx, definition, baseUrl))
         {
             return new ProviderRegistrationResult(null, Wire: wire, Source: source,
                 Error: $"provider \"{id}\" skipped: API key is not configured "
@@ -182,7 +186,8 @@ public sealed class ProviderRegistrar : IDisposable
             apiKeyEnv,
             resolvedKey,
             specs,
-            resolution.ApiStyle);
+            resolution.ApiStyle,
+            AuthToken: forwarded ? authToken : null);
         var handle = sessionId is null
             ? llm.RegisterAdapter([id], factory!.Create(resolved))
             : llm.RegisterSessionAdapter(sessionId, id, factory!.Create(resolved));

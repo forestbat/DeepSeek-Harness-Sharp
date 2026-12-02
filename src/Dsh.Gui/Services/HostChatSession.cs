@@ -733,6 +733,8 @@ public sealed class HostChatSession : IDisposable
         var connection = Fleet.Find(machine) ?? throw new InvalidOperationException($"no machine named \"{machine}\"");
         var client = (await connection.WaitConnectedAsync(cancellationToken).ConfigureAwait(false)).Client;
         var info = kind == HostSessionKinds.Harness
+            // 打开/切换会话带上 provider 规格(端点与 key)与模型元数据(推理档位/窗口), 但宿主不会据此改写会话的模型:
+            // 会话用什么模型只由用户在该会话里的选择决定, 否则打开 A 会把 B 的模型写进 A。
             ? await client.ResumeSessionAsync(id, cancellationToken, profile?.Route, profile?.Provider).ConfigureAwait(false)
             : ToInfo(await ResumeAgentAsync(connection, client, id, cancellationToken).ConfigureAwait(false));
         var resumeMs = clock.ElapsedMilliseconds;
@@ -1098,6 +1100,18 @@ public sealed class HostChatSession : IDisposable
         await client.ResumeSessionAsync(Info.Id, _lifetime.Token, route, profile.Provider);
         return await client.SessionEditing.ExecuteSessionCommandAsync(
             Info.Id, $"/model {route.Provider}/{route.Model}", _lifetime.Token);
+    }
+
+    /**
+     * 把本地解析出的模型元数据交给宿主(只登记, 不改会话的模型), 让远端也能认这个模型的推理档位。
+     * 打开会话时用的是上一个会话的选择, 与本会话模型不一致, 因此本会话自己的模型要单独补一次。
+     */
+    public async Task RememberModelAsync(LocalModelProfile profile)
+    {
+        if (!IsHarness || profile.Route is not { } route)
+            return;
+        var client = await ClientAsync(_lifetime.Token);
+        await client.ResumeSessionAsync(Info.Id, _lifetime.Token, route, profile.Provider);
     }
 
     public async Task SendAsync(string text, IReadOnlyList<RemoteImageBlock>? images = null)

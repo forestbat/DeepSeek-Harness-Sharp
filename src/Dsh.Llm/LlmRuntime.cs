@@ -51,16 +51,22 @@ public sealed class LlmRuntime : Service
 
     public AdapterRegistrationHandle RegisterAdapter(IReadOnlyList<string> providers, LlmAdapter adapter)
     {
-        foreach (var provider in providers)
+        Registration[] registrations = [.. providers.Select(provider =>
         {
             if (_adapters.ContainsKey(provider))
                 throw new InvalidOperationException($"provider \"{provider}\" already has a registered adapter");
-            _adapters[provider] = new Registration(adapter, adapter.ProviderInfo, adapter.ProviderRetryPolicy);
-        }
+            var registration = new Registration(adapter, adapter.ProviderInfo, adapter.ProviderRetryPolicy);
+            _adapters[provider] = registration;
+            return registration;
+        })];
+        // 只移除自己登记的那一条: 同一 provider 可能已经被重新注册过, 无条件删键会把新的那条一起删掉。
         return new AdapterRegistrationHandle(() =>
         {
-            foreach (var provider in providers)
-                _adapters.Remove(provider);
+            for (var index = 0; index < providers.Count; index++)
+            {
+                if (_adapters.TryGetValue(providers[index], out var current) && ReferenceEquals(current, registrations[index]))
+                    _adapters.Remove(providers[index]);
+            }
         });
     }
 
@@ -78,8 +84,14 @@ public sealed class LlmRuntime : Service
         var key = (sessionId, provider);
         if (_sessionAdapters.ContainsKey(key))
             throw new InvalidOperationException($"session \"{sessionId}\" already has a registered adapter for provider \"{provider}\"");
-        _sessionAdapters[key] = new Registration(adapter, adapter.ProviderInfo, adapter.ProviderRetryPolicy);
-        return new AdapterRegistrationHandle(() => _sessionAdapters.Remove(key));
+        var registration = new Registration(adapter, adapter.ProviderInfo, adapter.ProviderRetryPolicy);
+        _sessionAdapters[key] = registration;
+        // 同 RegisterAdapter: 只移除自己登记的那一条, 不误删后来重新绑定的同名 provider。
+        return new AdapterRegistrationHandle(() =>
+        {
+            if (_sessionAdapters.TryGetValue(key, out var current) && ReferenceEquals(current, registration))
+                _sessionAdapters.Remove(key);
+        });
     }
 
     public void UnregisterSessionAdapter(string sessionId, string provider)
