@@ -80,7 +80,7 @@ public static class AgentCoordinationTools
                 "name": { "type": "string", "description": "Display name for the spawned agent." },
                 "prompt": { "type": "string", "description": "Optional initial task prompt to dispatch." },
                 "target_id": { "type": "string", "description": "Target identifier from agent_targets." },
-                "backend": { "type": "string", "description": "Backend kind: local, fleet, ma2a, a2a, acp, or plugin." },
+                "backend": { "type": "string", "description": "Backend kind: local, fleet, fabric, a2a, acp, or plugin." },
                 "cwd": { "type": "string", "description": "Optional working directory." },
                 "agent_id": { "type": "string", "description": "Optional existing AgentId to dispatch to." },
                 "agent_preset": { "type": "string", "description": "Optional agent preset name." },

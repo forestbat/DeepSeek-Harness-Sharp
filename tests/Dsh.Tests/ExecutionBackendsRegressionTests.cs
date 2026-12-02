@@ -16,8 +16,8 @@ using Dsh.GitInspect;
 using Dsh.Host;
 using Dsh.Interaction;
 using Dsh.Llm;
-using Dsh.Ma2a;
-using Dsh.Ma2a.Tools;
+using Dsh.Fabric;
+using Dsh.Fabric.Tools;
 using Dsh.RemoteHost;
 using Dsh.Runtime;
 using Dsh.Sdk;
@@ -1245,7 +1245,7 @@ public sealed class ExecutionBackendsRegressionTests
         Assert.Equal("high", createReq.ReasoningEffort);
         Assert.Equal(2, createReq.DelegationDepth);
 
-        // 2. A2A & MA2A reject unsupported depth, preset, and options.
+        // 2. A2A & Fabric reject unsupported depth, preset, and options.
         var a2aBackend = new A2aAgentExecutionBackend(new Dictionary<string, A2aRemoteSettings>());
         await Assert.ThrowsAsync<NotSupportedException>(() => a2aBackend.DispatchAsync(new AgentDispatchRequest(
             TargetId: "a2a:http://127.0.0.1:9999",
@@ -1260,17 +1260,17 @@ public sealed class ExecutionBackendsRegressionTests
             Prompt: "hi",
             AgentPreset: "codex"), Ct));
 
-        var ma2aBackend = new Ma2aAgentExecutionBackend();
-        await Assert.ThrowsAsync<NotSupportedException>(() => ma2aBackend.DispatchAsync(new AgentDispatchRequest(
-            TargetId: "ma2a:agent",
+        var fabricBackend = new FabricAgentExecutionBackend();
+        await Assert.ThrowsAsync<NotSupportedException>(() => fabricBackend.DispatchAsync(new AgentDispatchRequest(
+            TargetId: "fabric:agent",
             Prompt: "hi",
             EnforceDelegationDepth: true), Ct));
-        await Assert.ThrowsAsync<NotSupportedException>(() => ma2aBackend.DispatchAsync(new AgentDispatchRequest(
-            TargetId: "ma2a:agent",
+        await Assert.ThrowsAsync<NotSupportedException>(() => fabricBackend.DispatchAsync(new AgentDispatchRequest(
+            TargetId: "fabric:agent",
             Prompt: "hi",
             AgentOptions: new AgentOptions("deepseek", "deepseek-chat")), Ct));
-        await Assert.ThrowsAsync<NotSupportedException>(() => ma2aBackend.DispatchAsync(new AgentDispatchRequest(
-            TargetId: "ma2a:agent",
+        await Assert.ThrowsAsync<NotSupportedException>(() => fabricBackend.DispatchAsync(new AgentDispatchRequest(
+            TargetId: "fabric:agent",
             Prompt: "hi",
             AgentPreset: "codex"), Ct));
 
@@ -1459,26 +1459,26 @@ public sealed class ExecutionBackendsRegressionTests
     }
 
     [Fact]
-    public async Task R2_F13_F16_Ma2aBackend_CancelsOnWaitAbort_AndMapsOutcomes()
+    public async Task R2_F13_F16_FabricBackend_CancelsOnWaitAbort_AndMapsOutcomes()
     {
         if (OperatingSystem.IsWindows())
-            Assert.Skip("uses a Unix domain socket test double for the MA2A daemon");
+            Assert.Skip("uses a Unix domain socket test double for the Fabric daemon");
 
         var stateDir = Path.Combine(TempTree.RepositoryRoot, ".m2-" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(Path.Combine(stateDir, "run-v1"));
         var socketPath = Path.Combine(stateDir, "run-v1", "control.sock");
-        await using var server = new FakeMa2aControlServer(socketPath);
+        await using var server = new FakeFabricControlServer(socketPath);
         server.Start();
 
         try
         {
-            var backend = new Ma2aAgentExecutionBackend(stateDir);
+            var backend = new FabricAgentExecutionBackend(stateDir);
 
             // 1. WaitForCompletion cancellation triggers best-effort agent_task_cancel before rethrowing.
             server.InspectState = "working";
             using var abortCts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
             var waitTask = backend.DispatchAsync(new AgentDispatchRequest(
-                TargetId: "ma2a:local:worker",
+                TargetId: "fabric:local:worker",
                 Prompt: "slow",
                 WaitForCompletion: true), abortCts.Token);
             await server.InspectEntered.Task.WaitAsync(Ct);
@@ -1489,7 +1489,7 @@ public sealed class ExecutionBackendsRegressionTests
             // 2. Cancelled state -> Outcome.Cancelled, Output: null, non-empty Error.
             server.InspectState = "cancelled";
             await using var cancelledHandle = await backend.DispatchAsync(new AgentDispatchRequest(
-                TargetId: "ma2a:local:worker",
+                TargetId: "fabric:local:worker",
                 Prompt: "cancel",
                 WaitForCompletion: true), Ct);
             var cancelledSnap = await cancelledHandle.GetStatusAsync(Ct);
@@ -1500,7 +1500,7 @@ public sealed class ExecutionBackendsRegressionTests
             // 3. Failed state -> Outcome.Failed, Output: null, non-empty Error.
             server.InspectState = "failed";
             await using var failedHandle = await backend.DispatchAsync(new AgentDispatchRequest(
-                TargetId: "ma2a:local:worker",
+                TargetId: "fabric:local:worker",
                 Prompt: "fail",
                 WaitForCompletion: true), Ct);
             var failedSnap = await failedHandle.GetStatusAsync(Ct);
@@ -1510,14 +1510,14 @@ public sealed class ExecutionBackendsRegressionTests
 
             // 4. Completed state -> Outcome.Completed.
             server.InspectState = "completed";
-            server.InspectOutput = "ma2a-ok";
+            server.InspectOutput = "fabric-ok";
             await using var okHandle = await backend.DispatchAsync(new AgentDispatchRequest(
-                TargetId: "ma2a:local:worker",
+                TargetId: "fabric:local:worker",
                 Prompt: "ok",
                 WaitForCompletion: true), Ct);
             var okSnap = await okHandle.GetStatusAsync(Ct);
             Assert.Equal(AgentExecutionOutcome.Completed, okSnap.Outcome);
-            Assert.Equal("ma2a-ok", okSnap.Output);
+            Assert.Equal("fabric-ok", okSnap.Output);
         }
         finally
         {
@@ -1976,14 +1976,14 @@ public sealed class ExecutionBackendsRegressionTests
         }
     }
 
-    private sealed class FakeMa2aControlServer : IAsyncDisposable
+    private sealed class FakeFabricControlServer : IAsyncDisposable
     {
         private readonly Socket _listener;
         private readonly CancellationTokenSource _stop = new();
         private Task? _loop;
         private int _disposed;
 
-        public FakeMa2aControlServer(string socketPath)
+        public FakeFabricControlServer(string socketPath)
         {
             if (File.Exists(socketPath))
                 File.Delete(socketPath);
@@ -2082,7 +2082,7 @@ public sealed class ExecutionBackendsRegressionTests
 
                 var envelope = new JsonObject
                 {
-                    ["version"] = Ma2aClient.ApiVersion,
+                    ["version"] = FabricClient.ApiVersion,
                     ["request_id"] = reqId,
                     ["revision"] = 1,
                     ["result"] = new JsonObject

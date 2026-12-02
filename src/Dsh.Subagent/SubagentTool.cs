@@ -139,12 +139,12 @@ public static class SubagentTool
             ["target"] = new JsonObject
             {
                 ["type"] = "string",
-                ["description"] = "Optional execution target id (e.g. \"fleet:machine\", \"ma2a:endpoint:agent\", \"a2a:remote\", or \"local\").",
+                ["description"] = "Optional execution target id (e.g. \"fleet:machine\", \"fabric:endpoint:agent\", \"a2a:remote\", or \"local\").",
             },
             ["backend"] = new JsonObject
             {
                 ["type"] = "string",
-                ["description"] = "Optional execution backend kind (Local, Fleet, Ma2a, A2a, Acp, Plugin).",
+                ["description"] = "Optional execution backend kind (Local, Fleet, Fabric, A2a, Acp, Plugin).",
             },
         };
         if (config.EnableRunInBackground)

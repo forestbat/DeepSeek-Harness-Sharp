@@ -36,8 +36,8 @@ public static class HarnessEntrypoint
             return await WebHostLauncher.RunAsync(args[1..]);
         if (args.Length >= 2 && args[0] == "host" && args[1] == "web")
             return await WebHostLauncher.RunAsync(args[2..]);
-        if (args is ["ma2a", ..])
-            return await global::Dsh.Ma2a.Runtime.Ma2aRuntimeCli.RunAsync(args[1..]);
+        if (args is ["fabric", ..])
+            return await global::Dsh.Fabric.Runtime.FabricRuntimeCli.RunAsync(args[1..]);
         // machine/session/doctor have their own options (--host, --machine, ...): they are parsed as a whole, not by the loop below.
         if (FleetCli.Handles(args) && !args.Contains("--help") && !args.Contains("-h"))
             return await FleetCli.RunAsync(HarnessStorage.ResolveDefaultHome(), args, (home, sessionId) => RunEntrypointAsync(home, "tui", sessionId));

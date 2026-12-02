@@ -27,7 +27,7 @@ public sealed class WorkspacePageEntry(string id, string label, Geometry icon, F
 public sealed partial class MachinesPageViewModel(MachinesViewModel machines) : ObservableObject
 {
     public MachinesViewModel Machines { get; } = machines;
-    public Ma2aViewModel NativeConsole { get; } = new();
+    public FabricViewModel NativeConsole { get; } = new();
 
     [ObservableProperty]
     private int _selectedTabIndex;

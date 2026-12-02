@@ -30,7 +30,7 @@ public enum AgentBackendKind
 {
     Local,
     Fleet,
-    Ma2a,
+    Fabric,
     A2a,
     Acp,
     Plugin,
