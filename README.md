@@ -224,7 +224,7 @@ network:
 2. **通用 Agent 基础设施（0.5.0）**：
    - **长期身份与持久化休眠唤醒**：`AgentId` 独立于单次 `SessionId`，支持一个 Agent 关联多个会话并在 `Idle` / `Suspended` 之间按消息、订阅事件或定时任务唤醒，自动冲刷离线信箱（工具：`agent_targets`、`agent_spawn`、`agent_wake`、`agent_suspend`、`agent_message`、`agent_subscribe`；命令：`/agent`）。
    - **统一消息与信任分级**：消息区分 `OwnerHuman`、`DelegatedHuman`、`TrustedPeerAgent` 与 `ExternalAgent`，可直接进入目标 Agent 当前运行中或休眠中的收件箱，无需停止或重建会话；`ExternalAgent` 无法直接触发高权限控制操作或绕过审批策略。
-   - **统一远端执行**：本地 `AgentLoop`、Fleet 远程主机、MA2A、A2A 与 Host ACP 会话共用统一调度路由，可在同一个 `workflow` 中混合调度本地与远端 Agent；`SwarmBoard` 支持指定显式 `board_id` 用于跨根会话团队协作。
+   - **统一远端执行**：本地 `AgentLoop`、Fleet 远程主机、Fabric、A2A 与 Host ACP 会话共用统一调度路由，可在同一个 `workflow` 中混合调度本地与远端 Agent；`SwarmBoard` 支持指定显式 `board_id` 用于跨根会话团队协作。
    - **多人协作空间与发现授权（`@deepseek-ai/dsh-collab`）**：将单个 Agent 的内部 Session 与多人共享的 `CollaborationRoom` 分离，支持 `Owner`、`Approver`、`Collaborator`、`Observer` 与 `AgentParticipant` 角色和可撤销邀请令牌；Agent Discovery 与显式 Trust 授权分离（发现卡片不自动授予文件、工具或会话权限）。工具：`room_create`、`room_invite`、`room_join`、`room_post`、`room_read`、`agent_discover`、`agent_trust`；命令：`/room`、`/discover`。
    - **外部通道与事件触发（`@deepseek-ai/dsh-channels`）**：支持 Webhook（含 GitHub `X-Hub-Signature-256` HMAC-SHA256 验签）、Slack（`X-Slack-Signature` 与回复）、Discord 与自动化触发规则唤醒休眠 Agent。工具：`channel_bind`、`channel_send`、`trigger_add`、`trigger_list`；命令：`/channel`。
    - **工作台与远端协议**：GUI 新增 **智能体网络（Mesh）** 页面统一管理 Agent、协作空间、发现授权与外部通道；`HostProtocol` 维持版本 2，通过增量能力协商向桌面端、Web 与移动客户端开放。
