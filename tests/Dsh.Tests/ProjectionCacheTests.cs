@@ -209,7 +209,7 @@ public sealed class ProjectionCacheTests
         var second = await environment.OpenChatAsync(id, cache);
         Assert.NotNull(second.CachedProjection);
         var resets = 0;
-        second.Reset += () => resets += 1;
+        second.Reset += () => { resets += 1; return Task.CompletedTask; };
         try
         {
             Append(session, new TurnStartPayload(2));
