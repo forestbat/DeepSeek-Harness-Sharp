@@ -3,7 +3,12 @@ namespace Dsh.Lsp.Toolchain;
 /** 可执行文件的定位原语: 后缀补齐、PATH 查找、同目录命令。 */
 public static class ToolchainFiles
 {
-    /** 按平台习惯补齐可执行后缀: 已经有后缀的原样返回。 */
+    /**
+     * 按平台习惯补齐可执行后缀: 已经有后缀的原样返回。
+     *
+     * Windows 上先试 PATHEXT 里的后缀再试原名: npm 的 .cmd 包装旁边还有一份同名的 sh 脚本,
+     * 先命中 sh 脚本会启动不起来。
+     */
     public static IEnumerable<string> WithSuffixes(string name)
     {
         var trimmed = name.Trim();
@@ -15,12 +20,14 @@ public static class ToolchainFiles
             yield break;
         }
 
+        if (OperatingSystem.IsWindows())
+        {
+            yield return $"{trimmed}.exe";
+            yield return $"{trimmed}.cmd";
+            yield return $"{trimmed}.bat";
+        }
+
         yield return trimmed;
-        if (!OperatingSystem.IsWindows())
-            yield break;
-        yield return $"{trimmed}.exe";
-        yield return $"{trimmed}.cmd";
-        yield return $"{trimmed}.bat";
     }
 
     /** 裸命令名只按 PATH 查; 带目录的路径只按文件系统查。 */

@@ -95,6 +95,28 @@ public sealed class LspToolchainTests : IDisposable
     }
 
     [Fact]
+    public void WindowsShim_PrefersTheLaunchableCommandOverAnExtensionlessScript()
+    {
+        if (!OperatingSystem.IsWindows())
+            Assert.Skip("npm 的 .cmd 包装只在 Windows 上出现");
+
+        var directory = Folder("npm-shim");
+        // npm 在 Windows 上同时留一份同名的 sh 脚本, 先命中它就会启动不起来。
+        File.WriteAllText(Path.Combine(directory, "fixture-cli"), "#!/bin/sh\n");
+        File.WriteAllText(Path.Combine(directory, "fixture-cli.cmd"), "@echo fixture");
+
+        var hit = ToolchainLocator.Locate(new ToolchainQuery("fixture-cli")
+        {
+            ProjectDirectory = directory,
+            ProjectCandidates = ["fixture-cli"],
+            SharedDirectories = false,
+        });
+
+        Assert.NotNull(hit);
+        Assert.EndsWith(".cmd", hit.Executable, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public void Expand_MatchesWildcardDirectoriesOnly()
     {
         var first = Folder("jdk-17");
