@@ -15,7 +15,7 @@ public sealed record SessionRef(
     RemoteSessionSummary? Summary = null);
 
 /** Session mutations that always use the session's own machine, never the connection of the chat in view. */
-public sealed class SessionActions(FleetWorkspace fleet, HarnessHome home, Func<(string Machine, string SessionId)>? current = null)
+public sealed class SessionActions(FleetWorkspace fleet, HarnessHome home, Func<(string Machine, string SessionId)>? current = null, Func<LocalModelProfile>? profile = null)
 {
     public async Task RenameAsync(SessionRef session, string title, CancellationToken cancellationToken)
     {
@@ -59,7 +59,8 @@ public sealed class SessionActions(FleetWorkspace fleet, HarnessHome home, Func<
         var summary = session.Summary ?? throw new InvalidOperationException($"找不到会话 {session.SessionId}");
         if (summary.Kind != HostSessionKinds.Harness)
             return (await lease.Client.Agent.ResumeAgentAsync(session.SessionId, cancellationToken)).SessionId;
-        return (await lease.Client.ResumeSessionAsync(session.SessionId, cancellationToken)).Id;
+        var model = profile?.Invoke() ?? LocalModelProfile.None;
+        return (await lease.Client.ResumeSessionAsync(session.SessionId, cancellationToken, model.Route, model.Provider)).Id;
     }
 
     public bool IsCurrent(SessionRef session)

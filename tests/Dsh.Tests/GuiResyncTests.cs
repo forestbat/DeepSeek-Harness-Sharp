@@ -263,11 +263,11 @@ public sealed class GuiResyncTests
             public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken)
                 => inner.ListSessionsAsync(cancellationToken);
 
-            public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken)
-                => inner.CreateSessionAsync(cwd, cancellationToken);
+            public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken)
+                => inner.CreateSessionAsync(cwd, route, provider, cancellationToken);
 
-            public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken)
-                => inner.ResumeSessionAsync(sessionId, cancellationToken);
+            public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken)
+                => inner.ResumeSessionAsync(sessionId, route, provider, cancellationToken);
 
             public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(
                 string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken)

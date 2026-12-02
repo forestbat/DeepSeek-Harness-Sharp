@@ -110,13 +110,15 @@ public sealed class ProviderRegistrar : IDisposable
         string? Source = null,
         string? Error = null);
 
-    /** 按 settings.yaml 的一个 provider 条目登记适配器;CLI 覆盖仅作用于默认 provider。 */
+    /** 按 settings.yaml 的一个 provider 条目登记适配器;CLI 覆盖仅作用于默认 provider。
+     *  sessionId 非空时登记为会话级绑定: 同一宿主上多个客户端用同一 provider id 配不同 key 时互不覆盖。 */
     public static ProviderRegistrationResult RegisterProvider(
         Context ctx,
         HarnessOptions options,
         string id,
         ProviderSettings provider,
-        bool isDefault)
+        bool isDefault,
+        string? sessionId = null)
     {
         var llm = ctx.Get<LlmRuntime>(LlmRuntime.ServiceName, false);
         var factories = ctx.Get<LlmAdapterFactoryRegistry>(LlmAdapterFactoryRegistry.ServiceName, false);
@@ -181,7 +183,10 @@ public sealed class ProviderRegistrar : IDisposable
             resolvedKey,
             specs,
             resolution.ApiStyle);
-        return new ProviderRegistrationResult(llm.RegisterAdapter([id], factory!.Create(resolved)), wire, source);
+        var handle = sessionId is null
+            ? llm.RegisterAdapter([id], factory!.Create(resolved))
+            : llm.RegisterSessionAdapter(sessionId, id, factory!.Create(resolved));
+        return new ProviderRegistrationResult(handle, wire, source);
     }
 
     /** 当前可供 `type` 使用的类型名(未知类型报错时提示用户)。 */

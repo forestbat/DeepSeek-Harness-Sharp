@@ -95,9 +95,31 @@ public sealed record RemoteQuestionAnswerItem(string Id, IReadOnlyList<string> S
 
 public sealed record RemoteQuestionResponse(string RequestId, IReadOnlyList<RemoteQuestionAnswerItem> Answers, string Status = "answered", string? Reason = null);
 
-public sealed record RemoteSessionCreateRequest(string Cwd);
+/**
+ * 客户端当前的模型选择: 远端会话的 provider/model/推理强度一律以客户端为准, 宿主自己的 settings.yaml 只作兜底。
+ * 缺省(或 provider/model 为空)表示沿用宿主配置。
+ */
+public sealed record RemoteModelRoute(string Provider, string Model, string? ReasoningEffort = null, RemoteModelMetadata? Metadata = null);
 
-public sealed record RemoteSessionRef(string SessionId);
+/**
+ * 客户端解析出的模型元数据(推理档位/上下文窗口/输出上限)。
+ * 远端宿主可能没有同名模型的目录快照或探测缓存, 那时它会认为模型"不支持推理强度", 由客户端补齐即可。
+ */
+public sealed record RemoteModelMetadata(
+    IReadOnlyList<string>? ReasoningEfforts = null,
+    string? DefaultReasoningEffort = null,
+    int? ContextWindow = null,
+    int? MaxOutputTokens = null);
+
+/**
+ * 客户端 settings.yaml 里的 provider 定义。远端宿主可能根本没有这条配置(甚至连 settings.yaml 都没有),
+ * 由客户端随请求带上, 宿主据此在会话上按需注册适配器 —— 同一个宿主可以被多个用不同 key 的客户端同时使用。
+ */
+public sealed record RemoteProviderSpec(string Id, string? Type = null, string? BaseUrl = null, string? ApiKey = null, string? ApiKeyEnv = null);
+
+public sealed record RemoteSessionCreateRequest(string Cwd, RemoteModelRoute? Route = null, RemoteProviderSpec? Provider = null);
+
+public sealed record RemoteSessionRef(string SessionId, RemoteModelRoute? Route = null, RemoteProviderSpec? Provider = null);
 
 public sealed record RemoteMessageRequest(string SessionId, string Text, IReadOnlyList<RemoteImageBlock>? Images = null);
 
@@ -217,7 +239,10 @@ public sealed record RemoteAgentStartRequest(
     string? Title = null,
     int? Columns = null,
     int? Rows = null,
-    IReadOnlyDictionary<string, string>? Environment = null);
+    IReadOnlyDictionary<string, string>? Environment = null,
+    /** 只有 dsharp(harness) 会话用得到: 客户端的模型选择与 provider 定义, 含义与 host.session.create 一致。 */
+    RemoteModelRoute? Route = null,
+    RemoteProviderSpec? Provider = null);
 
 /** host.agent.prompt: one user turn for an ACP or harness session. */
 public sealed record RemoteAgentPrompt(string SessionId, string Text);

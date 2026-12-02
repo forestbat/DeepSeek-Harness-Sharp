@@ -13,6 +13,8 @@ namespace Dsh.Host;
 internal sealed class HarnessRemoteRuntime(HarnessApp app, HostSessionRegistry sessions, HostPendingDecisions pending, HarnessSessionTracker tracker)
 {
     private readonly ConcurrentDictionary<string, AgentHandle> _handles = new(StringComparer.Ordinal);
+    /** 会话级 provider 绑定: 客户端随请求带来的 endpoint/key 只作用于它自己的会话。 */
+    private readonly ConcurrentDictionary<(string SessionId, string Provider), IDisposable> _sessionProviders = [];
 
     internal HarnessApp App => app;
 
@@ -47,10 +49,29 @@ internal sealed class HarnessRemoteRuntime(HarnessApp app, HostSessionRegistry s
 
     internal void Own(AgentHandle handle) => _handles[handle.Agent.Id.Value] = handle;
 
+    /** 绑定(或替换)某个会话的 provider: 同名 provider 的新规格覆盖旧规格, 旧适配器随之注销。 */
+    internal void BindSessionProvider(string sessionId, string provider, IDisposable handle)
+    {
+        if (_sessionProviders.TryRemove((sessionId, provider), out var previous))
+            previous.Dispose();
+        _sessionProviders[(sessionId, provider)] = handle;
+    }
+
+    private void ReleaseSessionProviders(string sessionId)
+    {
+        app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName, false)?.UnregisterSessionModelInfos(sessionId);
+        foreach (var key in _sessionProviders.Keys.Where(key => string.Equals(key.SessionId, sessionId, StringComparison.Ordinal)).ToList())
+        {
+            if (_sessionProviders.TryRemove(key, out var handle))
+                handle.Dispose();
+        }
+    }
+
     internal void Track(IAgent agent) => tracker.Track(agent);
 
     internal void Release(string sessionId)
     {
+        ReleaseSessionProviders(sessionId);
         if (_handles.TryRemove(sessionId, out var handle))
             handle.Dispose.Dispose();
     }

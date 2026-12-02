@@ -102,7 +102,10 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPu
         {
             client = new RemoteHostClient(channel);
             target.Client = client;
-            var hello = await client._rpc.HelloAsync(new HostHelloRequest(token, HostProtocol.Version, clientName), cancellationToken).ConfigureAwait(false);
+            // 对端只 accept 不回包时, StreamJsonRpc 的取消不一定会结束挂起的握手; 在这里显式封顶,
+// 让每个调用方传进来的 token 都真正有效(否则本地/SSH 客户端会永久卡住)。
+            var hello = await client._rpc.HelloAsync(new HostHelloRequest(token, HostProtocol.Version, clientName), cancellationToken)
+                .WaitAsync(cancellationToken).ConfigureAwait(false);
             if (!hello.Ok)
             {
                 if (hello.ProtocolVersion != HostProtocol.Version)
@@ -133,11 +136,11 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPu
     public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken = default)
         => _rpc.ListSessionsAsync(cancellationToken);
 
-    public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default)
-        => _rpc.CreateSessionAsync(new RemoteSessionCreateRequest(cwd), cancellationToken);
+    public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null)
+        => _rpc.CreateSessionAsync(new RemoteSessionCreateRequest(cwd, route, provider), cancellationToken);
 
-    public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken = default)
-        => _rpc.ResumeSessionAsync(new RemoteSessionRef(sessionId), cancellationToken);
+    public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null)
+        => _rpc.ResumeSessionAsync(new RemoteSessionRef(sessionId, route, provider), cancellationToken);
 
     /** 整段历史从第一条开始取; 一页装不下由调用方按 TotalEventCount 续取。 */
     public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, CancellationToken cancellationToken = default)

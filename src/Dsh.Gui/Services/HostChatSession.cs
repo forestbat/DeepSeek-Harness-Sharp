@@ -100,7 +100,13 @@ public sealed class HostChatSession : IDisposable
      */
     public string? HistoryIncomplete { get; private set; }
 
-    public event Action? Reset;
+    /**
+     * 换好会话、等界面把历史投影出来: 订阅方返回的 Task 完成时, 整段历史已经进视图模型。
+     *
+     * 契约是"投影完再开始跟进实时流" —— 两者交错会让序号游标一会儿跳到新事件、一会儿回到旧批次。
+     * 返回 Task 而不是 void, 是为了让投影可以分帧: 长会话的首屏在第一批之后就能出现。
+     */
+    public event Func<Task>? Reset;
     public event Action<IReadOnlyList<SessionEvent>>? Received;
 
     /** 缺口按区间补齐之后到手的迟到事件(序号小于当前已渲染位置): 视图要把它们插回原位。 */
@@ -717,7 +723,8 @@ public sealed class HostChatSession : IDisposable
         string machine,
         string id,
         string kind,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        LocalModelProfile? profile = null)
     {
         var navigation = ++_navigationGeneration;
         // 切换也要记这一段: 没有它, 前端的"点击→首屏"只能拿到上一次 OpenAsync 的陈旧值,
@@ -726,7 +733,7 @@ public sealed class HostChatSession : IDisposable
         var connection = Fleet.Find(machine) ?? throw new InvalidOperationException($"no machine named \"{machine}\"");
         var client = (await connection.WaitConnectedAsync(cancellationToken).ConfigureAwait(false)).Client;
         var info = kind == HostSessionKinds.Harness
-            ? await client.ResumeSessionAsync(id, cancellationToken).ConfigureAwait(false)
+            ? await client.ResumeSessionAsync(id, cancellationToken, profile?.Route, profile?.Provider).ConfigureAwait(false)
             : ToInfo(await ResumeAgentAsync(connection, client, id, cancellationToken).ConfigureAwait(false));
         var resumeMs = clock.ElapsedMilliseconds;
         var snapshotTask = LoadSnapshotAsync(client, machine, id, _projections, cancellationToken);
@@ -742,7 +749,13 @@ public sealed class HostChatSession : IDisposable
         var total = snapshot.TotalEventCount;
         var header = snapshot.Header;
         var events = snapshot.Events;
-        await Dispatcher.UIThread.InvokeAsync(() =>
+        // 这两项必须在派发**之前**写好: `Reset?.Invoke()` 会在 UI 线程上同步跑 ShowSession,
+        // 那里正是 new SessionOpenProbe(_chat.OpenMs) 的地方 —— 写在派发之后, 每次切换都在报
+        // 上一次的数(日志里 viewport_ms 于是恒为进程首次打开的那一个)。
+        _openMs = clock.ElapsedMilliseconds;
+        _switchPhaseMs = $"switch resume_ms={resumeMs} history_ms={historyMs} total_ms={_openMs}"
+            + $" cached_next_seq={cached?.NextSeq ?? -1} events={total}";
+        await Dispatcher.UIThread.InvokeAsync(async () =>
         {
             if (navigation != _navigationGeneration || _lifetime.IsCancellationRequested)
                 return;
@@ -762,14 +775,13 @@ public sealed class HostChatSession : IDisposable
                 ObserveDeliverables(events);
             _nextSeq = Math.Max(loaded.Cached?.NextSeq ?? 0, NextSeqOf(_events));
             Commands = commands;
-            Reset?.Invoke();
+            // 投影可能在多帧里完成(长会话): 等它整段进完再跟进实时流。
+            // 逐个等: 多播委托的返回值只带最后一个订阅者, 那样前面的投影就没被等。
+            if (Reset is { } reset)
+                foreach (var handler in reset.GetInvocationList().Cast<Func<Task>>())
+                    await handler().ConfigureAwait(true);
             Follow();
         });
-        // 从"点击会话"到"历史与命令都到手"的耗时: 前端把这一段接进自己那三个刻度,
-        // 否则切换的开销在打点里根本不存在(用户等的正是这一段)。
-        _openMs = clock.ElapsedMilliseconds;
-        _switchPhaseMs = $"switch resume_ms={resumeMs} history_ms={historyMs} total_ms={_openMs}"
-            + $" cached_next_seq={cached?.NextSeq ?? -1} events={total}";
     }
 
     public Task ReloadAsync(CancellationToken cancellationToken = default)
@@ -1074,6 +1086,20 @@ public sealed class HostChatSession : IDisposable
         return result.Known ? result.Text ?? "" : $"未知命令: {line}";
     }
 
+    /**
+     * 切模型: 先用恢复会话的请求把客户端的路由与 provider 规格带给宿主(宿主按会话注册, 只影响本会话),
+     * 再用 `/model` 校验并写请求头 —— 不改线协议, 老宿主不认识新字段时 `/model` 会如实报错, 界面回滚。
+     */
+    public async Task<RemoteCommandResult> SelectModelAsync(LocalModelProfile profile)
+    {
+        if (!IsHarness || profile.Route is not { } route)
+            return new RemoteCommandResult(false, null, null);
+        var client = await ClientAsync(_lifetime.Token);
+        await client.ResumeSessionAsync(Info.Id, _lifetime.Token, route, profile.Provider);
+        return await client.SessionEditing.ExecuteSessionCommandAsync(
+            Info.Id, $"/model {route.Provider}/{route.Model}", _lifetime.Token);
+    }
+
     public async Task SendAsync(string text, IReadOnlyList<RemoteImageBlock>? images = null)
     {
         var client = await ClientAsync(_lifetime.Token);
@@ -1115,6 +1141,3 @@ public sealed class HostChatSession : IDisposable
         _subscription?.Cancel();
     }
 }
-
-
-

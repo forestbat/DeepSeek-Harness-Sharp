@@ -33,12 +33,16 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
         return Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([.. byId.Values.OrderByDescending(info => info.UpdatedAt)]);
     }
 
-    public async Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken)
+    public async Task<RemoteSessionSummary> CreateSessionAsync(string cwd, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken)
     {
         var resolved = HostPathPolicy.Expand(cwd);
-        var handle = await runtime.Registry.Create(new CreateAgentOptions(Cwd: resolved, AgentOptions: runtime.DefaultAgentOptions), cancellationToken).ConfigureAwait(false);
+        var handle = await runtime.Registry.Create(
+            new CreateAgentOptions(Cwd: resolved, AgentOptions: HostModelSelection.AgentOptionsFor(route) ?? runtime.DefaultAgentOptions),
+            cancellationToken).ConfigureAwait(false);
         runtime.Own(handle);
         runtime.Track(handle.Agent);
+        HostModelSelection.BindProvider(runtime, handle.Agent.Id.Value, provider);
+        HostModelSelection.ApplyRoute(runtime, handle.Agent.Id.Value, handle.Agent, route);
         return Describe(handle.Agent);
     }
 
@@ -49,21 +53,27 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
      * "取表头 / 取切片"就全被排在它后面 —— 实测那一次打开里表头请求等了 17s 才开始。
      * 交给线程池之后两者真正并行, 打开时间从"和"降到"较大者"。
      */
-    public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken)
-        => Task.Run(() => ResumeBlocking(sessionId), cancellationToken);
+    public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken)
+        => Task.Run(() => ResumeBlocking(sessionId, route, provider), cancellationToken);
 
-    private RemoteSessionSummary ResumeBlocking(string sessionId)
+    private RemoteSessionSummary ResumeBlocking(string sessionId, RemoteModelRoute? route, RemoteProviderSpec? provider)
     {
         var id = SessionId.Create(sessionId);
         if (runtime.Registry.Get(id) is { } live)
         {
+            // 活会话也要按本次客户端的规格重新绑定: 同一个宿主上可能有另一个客户端带着自己的 key 接手它。
+            HostModelSelection.BindProvider(runtime, sessionId, provider);
+            HostModelSelection.ApplyRoute(runtime, sessionId, live, route);
             runtime.Track(live);
             return Describe(live);
         }
-        var handle = runtime.Registry.Resume(new ResumeAgentOptions(id, runtime.DefaultAgentOptions), CancellationToken.None)
+        var handle = runtime.Registry.Resume(
+            new ResumeAgentOptions(id, HostModelSelection.AgentOptionsFor(route) ?? runtime.DefaultAgentOptions), CancellationToken.None)
             .GetAwaiter().GetResult();
         runtime.Own(handle);
         runtime.Track(handle.Agent);
+        HostModelSelection.BindProvider(runtime, sessionId, provider);
+        HostModelSelection.ApplyRoute(runtime, sessionId, handle.Agent, route);
         return Describe(handle.Agent);
     }
 
