@@ -3,7 +3,6 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Dsh.Runtime;
 using Dsh.Transport;
-using Dsh.Core;
 using Dsh.Agent;
 using Dsh.Safety;
 
@@ -476,6 +475,9 @@ public sealed class SubprocessService : Service, IDisposable
         {
             FileName = spec.Argv[0],
             WorkingDirectory = spec.Cwd,
+            // 不指定时 ProcessStartInfo 用控制台 ANSI 代码页编码 stdin: 非 ASCII 的程序文本会被写成
+            // GBK 一类的字节, 而子进程按 UTF-8 解码就得到替换字符。
+            StandardInputEncoding = new UTF8Encoding(false),
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
