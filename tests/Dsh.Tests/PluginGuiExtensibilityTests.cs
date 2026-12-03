@@ -458,7 +458,10 @@ public sealed class PluginGuiExtensibilityTests
                 Assert.Equal("", viewModel.Preferences.PluginInput);
                 viewModel.ShowChatCommand.Execute(null);
                 Render(window);
-                Assert.True(FindControlByText<TextBlock>(chatView.FindControl<ItemsControl>("PluginChatBannerHost")!, "banner:v3:kept-greeting").IsEffectivelyVisible);
+                // 上面去过市场页再切回来, 聊天视图可能已被重建: 之前抓的 chatView 会是一个孤儿,
+                // 在它里面当然找不到新的 banner。这里按当前窗口重新定位。
+                var reloadedChat = window.GetVisualDescendants().OfType<ChatView>().Single();
+                Assert.True(FindControlByText<TextBlock>(reloadedChat.FindControl<ItemsControl>("PluginChatBannerHost")!, "banner:v3:kept-greeting").IsEffectivelyVisible);
             }
             finally
             {
