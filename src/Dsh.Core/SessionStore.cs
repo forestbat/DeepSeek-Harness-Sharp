@@ -11,21 +11,16 @@ namespace Dsh.Core;
  * 中间任何一次字典扩容都可能让 Announce 读不到刚写进去的键, 于是抛
  * `session "..." is not entered in the store`(或者更糟: 无锁并发写损坏字典内部状态)。
  */
-public sealed class SessionStore : Service, ISessionLineage
+public sealed class SessionStore : Service
 {
     public const string ServiceName = "sessions";
 
     public SessionStore(Context ctx) : base(ctx, ServiceName)
     {
-        // 会话树查询登记在同一把服务名之外: llm 只能引用 Dsh.Llm, 因此由内核把谱系喂给它。
-        ctx.Provide(ISessionLineage.ServiceName, this, static () => true);
-    }
-
-    /** 谱系树根: 主会话是它自己, 子代理会话取头部继承下来的根。 */
-    public string? RootOf(string sessionId)
-    {
-        var header = Get(SessionId.Create(sessionId))?.Header;
-        return header is null ? null : (header.RootSession ?? header.Id).Value;
+        // 会话树查询登记在另一把服务名上: llm 只能引用 Dsh.Llm, 因此由内核把谱系喂给它。
+        // 必须是独立实例 —— 服务表的类型索引按实例类型建立, 同一个实例占两个名字会让
+        // 按类型取 SessionStore 的调用方被判成 AMBIGUOUS_SERVICE。
+        ctx.Provide(ISessionLineage.ServiceName, new SessionLineageService(this));
     }
 
     private sealed class Entry

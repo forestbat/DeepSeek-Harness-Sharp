@@ -100,8 +100,10 @@ public sealed class HostClientModelSelectionTests
             await agent.WhenIdle();
 
             var conversations = endpoint.Requests.Where(request => request.Path.EndsWith("/chat/completions", StringComparison.Ordinal)
-                // 标题/摘要/记忆这些旁路请求出现在哪一轮之后不确定, 它们不是"这一轮对话"的证据。
-                && !request.Body.Contains("You maintain", StringComparison.Ordinal)).ToArray();
+                // 标题/摘要/记忆这些旁路请求出现在哪一轮之后不确定, 它们不是"这一轮对话"的证据;
+                // 它们把历史正文一并带上, 所以必须按提示词排除, 否则会被当成上一轮对话。
+                && !request.Body.Contains("You maintain", StringComparison.Ordinal)
+                && !request.Body.Contains("You are summarizing", StringComparison.Ordinal)).ToArray();
             // 第二轮请求带着第一轮的历史, 所以"body 含 hello-one"会同时命中两轮; 按最新一条用户消息区分。
             var firstTurn = conversations.Where(request => request.Body.Contains("hello-one", StringComparison.Ordinal)
                 && !request.Body.Contains("hello-two", StringComparison.Ordinal)).ToArray();

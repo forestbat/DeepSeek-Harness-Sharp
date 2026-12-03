@@ -19,7 +19,8 @@ public sealed class SilentPeerProbeTests
     [Fact]
     public async Task Probe_GivesUpWhenThePeerNeverAnswersTheHandshake()
     {
-        var home = TempTree.CreateDirectory("silent-probe");
+        // 套接字路径必须短: 这棵树要放下 <home>/run/host.sock。
+        var home = TempTree.CreateSocketDirectory("sp");
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         var port = ((IPEndPoint)listener.LocalEndpoint!).Port;

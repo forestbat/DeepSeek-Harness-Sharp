@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using Dsh.Boot;
 using Dsh.Host;
 
