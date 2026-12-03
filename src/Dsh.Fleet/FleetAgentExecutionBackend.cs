@@ -214,6 +214,9 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
                 throw new NotSupportedException("Fleet host does not support overriding max_tokens.");
         }
 
+        var route = HasExplicitModelOptions(opt)
+            ? new RemoteModelRoute(opt?.Provider ?? "", opt?.Model ?? "", opt?.ReasoningEffort?.Value)
+            : null;
         var cwd = request.Cwd ?? machine.Info?.HomeRoot ?? _defaultCwd ?? "";
         if (request.AgentPreset is { Length: > 0 } agentPreset && host.Supports(AgentProtocol.Capability))
         {
@@ -224,9 +227,7 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
                     InitialPrompt: isDsharpPreset ? null : request.Prompt,
                     Mode: isDsharpPreset ? null : RemoteAgentModes.Acp,
                     Title: request.Name,
-                    Provider: opt?.Provider,
-                    Model: opt?.Model,
-                    ReasoningEffort: opt?.ReasoningEffort?.Value,
+                    Route: route,
                     DelegationDepth: request.DelegationDepth),
                 cancellationToken).ConfigureAwait(false);
             var isExternal = !string.Equals(started.AgentKind, HostAgentKinds.Dsharp, StringComparison.Ordinal);
@@ -252,10 +253,8 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
             ? await host.CreateSessionAsync(
                 new RemoteSessionCreateRequest(
                     cwd,
-                    opt?.Provider,
-                    opt?.Model,
-                    opt?.ReasoningEffort?.Value,
-                    request.DelegationDepth),
+                    Route: route,
+                    DelegationDepth: request.DelegationDepth),
                 cancellationToken).ConfigureAwait(false)
             : await host.CreateSessionAsync(cwd, cancellationToken).ConfigureAwait(false);
         return (created.SessionId, 0, false, false, false);

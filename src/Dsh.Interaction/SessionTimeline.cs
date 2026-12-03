@@ -54,6 +54,10 @@ public static class SessionTimeline
     /** 用户自己发的消息才算数: 插件/工具投回来的消息不属于"我说过的话"。 */
     public static string UserText(SessionEvent sessionEvent)
     {
+        // 先比类型再取载荷: 这个谓词沿整段历史逐条问过(索引/跳转/回放都会走到),
+        // 而只有用户消息才可能算出文字 —— 其余类型的载荷一条都不必取。
+        if (sessionEvent.Type != SessionEventTypes.UserMessage)
+            return "";
         if (sessionEvent.Data is not UserMessagePayload user || user.Message.Source is not UserMessageSource)
             return "";
         return UserFacingText.StripSystemReminders(TextOf(user.Message));
@@ -79,8 +83,10 @@ public static class SessionTimeline
         {
             if (events[index].Seq > seq)
                 continue;
-            if (events[index].Data is TurnStartPayload)
-                return events[index].Seq;
+            // 先比类型: 这个循环从尾往前扫到第一个回合起点, 中间那些审计事件不必各解一次载荷。
+            if (events[index].Type != SessionEventTypes.TurnStart)
+                continue;
+            return events[index].Seq;
         }
         return 0;
     }

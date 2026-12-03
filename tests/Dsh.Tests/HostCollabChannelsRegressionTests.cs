@@ -749,7 +749,7 @@ public sealed class HostCollabChannelsRegressionTests
         var registry = env.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
 
         // Create a real harness session and register it as a persistent agent in a room.
-        var sessionSummary = await backend.Session.CreateSessionAsync(env.App.Home.Root, Ct);
+        var sessionSummary = await backend.Session.CreateSessionAsync(env.App.Home.Root, route: null, provider: null, Ct);
         var agents = env.App.Ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName)!;
         var agentProfile = await agents.CreateAsync(
             new AgentProfileRegistration("room-worker", InitialSessionId: SessionId.Create(sessionSummary.SessionId)),
@@ -1290,9 +1290,7 @@ public sealed class HostCollabChannelsRegressionTests
         var created = await owner.CreateSessionAsync(
             new RemoteSessionCreateRequest(
                 env.App.Home.Root,
-                Provider: "deepseek",
-                Model: "deepseek-reasoner",
-                ReasoningEffort: "high",
+                Route: new RemoteModelRoute("deepseek", "deepseek-reasoner", "high"),
                 DelegationDepth: 2),
             Ct);
         var registry = env.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
@@ -1562,9 +1560,9 @@ public sealed class HostCollabChannelsRegressionTests
             => Task.FromResult(new HostInfo(HostProtocol.Version, HostProtocol.ReleaseVersion, "linux", directory));
         public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken)
             => Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([]);
-        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken)
+        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken)
             => throw new NotSupportedException();
-        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken)
+        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken)
             => throw new NotSupportedException();
         public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken)
             => throw new NotSupportedException();
@@ -1632,9 +1630,9 @@ public sealed class HostCollabChannelsRegressionTests
             => Task.FromResult(new HostInfo(HostProtocol.Version, HostProtocol.ReleaseVersion, "linux", _directory));
         public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken)
             => Task.FromResult(Sessions.List());
-        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken)
+        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken)
             => throw new NotSupportedException();
-        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken)
+        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken)
             => throw new NotSupportedException();
         public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken)
             => Task.FromResult(new RemoteSessionSnapshot(Sessions.Get(sessionId)!.Header, [], 0));

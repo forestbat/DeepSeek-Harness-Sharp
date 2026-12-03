@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    会话持久化的公共层: 日志磁盘格式(帧/zstd/头行/帧索引/表面折叠编码)、句柄缓冲与异常,
+    以及后端无关的装配(/session、/rename 命令与句柄登记表)。
+    两个后端都按这一份格式读写(数据库把帧原样存成行), 所以它不属于任何一个后端 ——
+    拆开之后文件插件与库插件互不引用, 各自都可以单独安装。
+  -->
+  <ItemGroup>
+    <ProjectReference Include="..\Dsh.Agent\Dsh.Agent.csproj" />
+    <ProjectReference Include="..\Dsh.Interaction\Dsh.Interaction.csproj" />
+    <ProjectReference Include="..\Dsh.Plugins.Abstractions\Dsh.Plugins.Abstractions.csproj" />
+    <ProjectReference Include="..\Dsh.Runtime\Dsh.Runtime.csproj" />
+    <ProjectReference Include="..\Dsh.Core\Dsh.Core.csproj" />
+    <ProjectReference Include="..\Dsh.Llm\Dsh.Llm.csproj" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Dsh.Persistence.File" />
+    <InternalsVisibleTo Include="Dsh.Persistence.Database" />
+    <InternalsVisibleTo Include="Dsh.Tests" />
+  </ItemGroup>
+
+</Project>

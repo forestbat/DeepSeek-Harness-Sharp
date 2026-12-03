@@ -168,6 +168,9 @@ public sealed class HarnessSettings
             .Deserialize<HarnessSettings>(text);
         settings.Safety?.Validate();
         settings.Scripts?.Permissions?.Validate();
+        // `providers:` 后面留空(YAML 里是 null)时反序列化会把整个字典置空:
+        // 那样后面每一处 Providers[...] 都会空引用, 而"删光 provider"是完全合法的配置。
+        settings.Providers ??= [];
         return settings;
     }
 

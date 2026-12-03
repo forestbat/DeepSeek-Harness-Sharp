@@ -17,15 +17,12 @@ internal sealed class HarnessRemoteAgentBackend(
         if (request.AgentKind != HostAgentKinds.Dsharp)
             return await agents.StartAsync(request, cancellationToken).ConfigureAwait(false);
         var directory = await ExternalAgentSessions.PrepareDirectoryAsync(request.ProjectPath, request.Worktree, cancellationToken).ConfigureAwait(false);
-        var hasOptions = request.Provider is not null
-            || request.Model is not null
-            || request.ReasoningEffort is not null
-            || request.DelegationDepth is not null;
+        var hasOptions = request.DelegationDepth is not null;
         var created = hasOptions && session is IRemoteSessionOptionsBackend optionsBackend
             ? await optionsBackend.CreateSessionAsync(
-                new RemoteSessionCreateRequest(directory, request.Provider, request.Model, request.ReasoningEffort, request.DelegationDepth),
+                new RemoteSessionCreateRequest(directory, request.Route, request.Provider, request.DelegationDepth),
                 cancellationToken).ConfigureAwait(false)
-            : await session.CreateSessionAsync(directory, cancellationToken).ConfigureAwait(false);
+            : await session.CreateSessionAsync(directory, request.Route, request.Provider, cancellationToken).ConfigureAwait(false);
         if (request.InitialPrompt is { } prompt)
             await session.SendMessageAsync(created.Id, prompt, [], cancellationToken).ConfigureAwait(false);
         return runtime.Sessions.Get(created.Id) ?? throw new InvalidOperationException($"session {created.Id} was not registered");
@@ -73,7 +70,7 @@ internal sealed class HarnessRemoteAgentBackend(
     {
         if (KindOf(sessionId) != HostSessionKinds.Harness)
             return await agents.ResumeAsync(sessionId, cancellationToken).ConfigureAwait(false);
-        await session.ResumeSessionAsync(sessionId, cancellationToken).ConfigureAwait(false);
+        await session.ResumeSessionAsync(sessionId, null, null, cancellationToken).ConfigureAwait(false);
         return runtime.Sessions.Get(sessionId) ?? throw new InvalidOperationException($"session {sessionId} was not registered");
     }
 

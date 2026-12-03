@@ -1240,9 +1240,9 @@ public sealed class ExecutionBackendsRegressionTests
             AgentOptions: new AgentOptions("deepseek", "deepseek-reasoner", ReasoningEffortId.Create("high")),
             WaitForCompletion: false), Ct);
         var createReq = Assert.Single(capableHost.CreateRequests);
-        Assert.Equal("deepseek", createReq.Provider);
-        Assert.Equal("deepseek-reasoner", createReq.Model);
-        Assert.Equal("high", createReq.ReasoningEffort);
+        Assert.Equal("deepseek", createReq.Route?.Provider);
+        Assert.Equal("deepseek-reasoner", createReq.Route?.Model);
+        Assert.Equal("high", createReq.Route?.ReasoningEffort);
         Assert.Equal(2, createReq.DelegationDepth);
 
         // 2. A2A & Fabric reject unsupported depth, preset, and options.
@@ -1802,8 +1802,8 @@ public sealed class ExecutionBackendsRegressionTests
         public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken = default)
             => Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([.. _summaries]);
 
-        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default)
-            => CreateSessionAsync(new RemoteSessionCreateRequest(cwd), cancellationToken);
+        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null)
+            => CreateSessionAsync(new RemoteSessionCreateRequest(cwd, route, provider), cancellationToken);
 
         public Task<RemoteSessionSummary> CreateSessionAsync(RemoteSessionCreateRequest request, CancellationToken cancellationToken = default)
         {
@@ -1815,7 +1815,7 @@ public sealed class ExecutionBackendsRegressionTests
             return Task.FromResult(summary);
         }
 
-        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken = default)
+        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null)
             => Task.FromResult(_summaries.First(s => s.SessionId == sessionId));
 
         public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, CancellationToken cancellationToken = default)
@@ -2337,7 +2337,7 @@ public sealed class ExecutionBackendsRegressionTests
         public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken = default)
             => Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([.. _summaries]);
 
-        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default)
+        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null)
         {
             var id = $"delayed-{Guid.NewGuid():N}";
             var summary = new RemoteSessionSummary(id, cwd, HostSessionStatuses.Running, 0, id, null, 0);
@@ -2346,7 +2346,7 @@ public sealed class ExecutionBackendsRegressionTests
             return Task.FromResult(summary);
         }
 
-        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken = default)
+        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null)
             => Task.FromResult(_summaries.First(s => s.SessionId == sessionId));
 
         public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, CancellationToken cancellationToken = default)
@@ -2470,8 +2470,8 @@ public sealed class ExecutionBackendsRegressionTests
         public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken = default)
             => Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([.. _summaries]);
 
-        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null) => throw new NotSupportedException();
+        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null) => throw new NotSupportedException();
 
         public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, CancellationToken cancellationToken = default)
         {

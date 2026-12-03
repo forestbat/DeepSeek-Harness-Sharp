@@ -519,12 +519,10 @@ public sealed class DatabaseSessionPersistenceTests : IDisposable
     {
         var root = NewRoot();
         var context = new Context();
-        var (created, owned) = Dsh.Persistence.Plugin.CreatePersistence(
+        using var persistence = Dsh.Persistence.Database.Plugin.Create(
             DshPaths.Resolve(root),
             new SessionStorageSettings { Backend = SessionStorageSettings.DatabaseBackend },
             context.LoggerFor("test"));
-        using var bundle = owned;
-        var persistence = Assert.IsType<DatabaseSessionPersistence>(created);
         var session = BuildSourceSession();
         var events = session.SnapshotEvents();
         using (var handle = persistence.Create(session.Header))
@@ -535,6 +533,27 @@ public sealed class DatabaseSessionPersistenceTests : IDisposable
         using var reader = persistence.Open(session.Header.Id, Dsh.Core.SessionAccess.Read);
         AssertEventsEqual(events, reader.Read());
         Assert.True(File.Exists(Path.Combine(root, "sessions.db")));
+    }
+
+    /**
+     * 两个后端分成两个插件包, 由 `storage.session_store.backend` 决定谁注册会话库。
+     *
+     * 两个包都被启用时只能有一个提供者: 没被选中的那个必须什么都不注册, 否则服务重复注册。
+     */
+    [Fact]
+    public void OnlyTheSelectedBackendRegistersTheStore()
+    {
+        var root = NewRoot();
+        var context = new Context();
+        context.SetOwn("dshHomePath", root);
+        _ = new Dsh.Interaction.CommandsService(context);
+        context.SetOwn(SessionStorageSettings.PropName,
+            new SessionStorageSettings { Backend = SessionStorageSettings.DatabaseBackend });
+        using var database = new Dsh.Persistence.Database.Plugin(Dsh.Persistence.Database.Plugin.DatabaseBackend)
+            .Apply(context, null);
+        using var file = new Dsh.Persistence.Plugin(Dsh.Persistence.Plugin.FileBackend).Apply(context, null);
+        var persistence = context.Get<ISessionPersistence>(ISessionPersistence.ServiceName);
+        Assert.IsType<DatabaseSessionPersistence>(persistence);
     }
     [Fact]
     public void EscrowedFrames_AreReplayedOnNextOpen()

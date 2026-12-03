@@ -145,7 +145,10 @@ public sealed record SessionEvent
             return resolve().Data;
         if (_lazy is ISessionEventSource source)
             return source.ReadPayload(Seq);
-        return SessionEventCodec.DecodeRecordPayload(_rawRecord);
+        // 信封在构造这条事件时已经解过了(见 ChunkRows.ParseEnvelope), 这里缺的只有 data:
+        // 再走一遍完整反序列化会把同一份记录的信封重扫一遍、还白建一个丢掉就没人用的 SessionEvent ——
+        // 百万条事件就是白付一倍。
+        return SessionEventCodec.DecodeDataOnly(_rawRecord, Type);
     }
 
     public bool Ignorable { get; init; }
@@ -353,19 +356,6 @@ public static class SessionEventCodec
         }
         payload = null!;
         return false;
-    }
-
-    /**
-     * 惰性负载的物化: 把整条记录再解一遍, 取它的 payload。
-     * 复用完整解码器而不是另写一个只解 data 的分支 —— 未知类型、旧格式拒绝、通道校验都在那一条路上, 分叉就会走偏。
-     */
-    internal static SessionEventPayload DecodeRecordPayload(ReadOnlyMemory<byte> record)
-    {
-        if (record.IsEmpty)
-            throw new JsonException("session event has no payload source");
-        var decoded = JsonSerializer.Deserialize(record.Span, DshJson.Info<SessionEvent>())
-            ?? throw new JsonException("stored session record deserialized to null");
-        return decoded.Data;
     }
 
     /**

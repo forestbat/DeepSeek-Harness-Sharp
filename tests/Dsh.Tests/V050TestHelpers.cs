@@ -204,7 +204,7 @@ internal sealed class V050AgentRuntimeHarness : IDisposable
             _disposables.Add(jsonl);
         }
         Ctx.Provide(ISessionPersistence.ServiceName, SessionPersistence);
-        _disposables.Add(Dsh.Persistence.Plugin.WirePersistence(Ctx, SessionPersistence));
+        _disposables.Add(Dsh.Persistence.PersistenceWiring.WirePersistence(Ctx, SessionPersistence));
 
         var agentsRoot = Paths.Path("agents");
         ProfileStore = new JsonAgentProfileStore(Ctx, agentsRoot);

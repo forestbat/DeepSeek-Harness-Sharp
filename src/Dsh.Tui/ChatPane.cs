@@ -936,9 +936,17 @@ public sealed class ChatPane : ITuiPane
     /** 把这一页渲染进一份独立转录, 再整块前置; 页尾未闭合的构造就地收口, 保证接缝干净。 */
     private void PrependOlderPage(List<SessionEvent> page, long from, int? anchor, long anchorSeq)
     {
+        // 这一页里可能带着回退事件: 被它收掉的那几句在日志里仍然存在, 但已经不属于会话。
+        // 先把本页的回退区间收进索引, 再按索引过滤渲染 —— 否则补页会把用户已经回退掉的话重新画出来,
+        // 渲染器里的用户消息于是比索引多出几条, 而跳转按"第几条用户消息"定位, 整体错位后落到相邻消息上。
+        var scanned = TranscriptHistoryIndex.OfEvents(page, from, KnownRevertedRanges);
+        foreach (var (rangeFrom, rangeTo) in scanned.Reverted)
+            _timeline.AddReverted(rangeFrom, rangeTo);
         var staged = new TranscriptRenderer(_maintenance);
         foreach (var sessionEvent in page)
         {
+            if (sessionEvent.Type == SessionEventTypes.SessionRevert || IsReverted(sessionEvent.Seq))
+                continue;
             // 只生成文本: 统计、忙碌状态、回合编号描述的是"会话现在在哪", 补进来的旧历史不该改它们。
             staged.AppendSessionEvent(sessionEvent, replay: true);
         }
@@ -948,7 +956,6 @@ public sealed class ChatPane : ITuiPane
         var delta = Renderer.PrependFrom(staged);
         ShiftHistoryOffsets(delta, staged);
         _replayFrom = from;
-        var scanned = TranscriptHistoryIndex.OfEvents(page, from, KnownRevertedRanges);
         _timeline.MergeEarlier(scanned.Messages, scanned.TurnStarts, scanned.Reverted, scanned.CoveredFrom);
         RestoreAnchor(anchor is { } offset ? offset + delta : null, anchorSeq);
     }
@@ -1106,6 +1113,9 @@ public sealed class ChatPane : ITuiPane
         _reverted.Clear();
         foreach (var sessionEvent in Session.ResidentEvents())
         {
+            // 先比类型: 回退事件在日志里极少, 其余类型一条载荷都不必取。
+            if (sessionEvent.Type != SessionEventTypes.SessionRevert)
+                continue;
             if (sessionEvent.Data is SessionRevertPayload revert)
                 _reverted.Add((revert.TargetSeq, sessionEvent.Seq));
         }
@@ -1116,56 +1126,63 @@ public sealed class ChatPane : ITuiPane
 
     private bool IsReverted(long seq) => _timeline.Contains(seq);
 
+    /**
+     * 一行事件进转录。
+     *
+     * **先比类型再读载荷**: 载荷是惰性回读的, 逐条取 `Data` 就是逐条解压+解码。回放一份尾窗
+     * (两万条)时这一句对每条事件都要问一遍, 而下面真正要看载荷的只有少数几类 —— 其余类型先用
+     * 信封上的 `Type` 挡掉。与 GUI 那边 `HostChatSession` 的回合扫描同一条判据(同一份日志、同一种反模式)。
+     */
     public void ProcessSessionEvent(SessionEvent sessionEvent, bool replay = false)
     {
         if (sessionEvent.Seq < RenderedSeq)
             return;
         RenderedSeq = sessionEvent.Seq + 1;
+        var type = sessionEvent.Type;
         // 回退是一条只追加的事件: 被它收掉的那一段在日志里仍然存在, 但不再属于会话。
         // 界面上它就表现为"少了一段", 增量删除不划算 —— 整段重画一次(与打开会话时的回放同一条路)。
-        if (sessionEvent.Data is SessionRevertPayload revert)
+        if (type == SessionEventTypes.SessionRevert)
         {
-            if (!replay)
+            if (!replay && sessionEvent.Data is SessionRevertPayload revert)
                 RedrawAfterRevert(revert);
             return;
         }
         if (IsReverted(sessionEvent.Seq))
             return;
-        // 回合号按"回合起点在日志里的先后"编: payload 里的 turn 只用于配对, 多宿主驱动时会重复(方案 §8.1)。
-        if (sessionEvent.Data is TurnStartPayload)
+        if (type == SessionEventTypes.TurnStart)
         {
+            // 回合号按"回合起点在日志里的先后"编: payload 里的 turn 只用于配对, 多宿主驱动时会重复(方案 §8.1)。
             _displayTurn += 1;
             _currentDisplayTurn = _displayTurn;
+            SetBusy(true);
+            _timeline.AddTurnStart(sessionEvent.Seq);
         }
-        TrackContextUsage(sessionEvent.Data, _currentDisplayTurn);
-        switch (sessionEvent.Data)
+        else if (type == SessionEventTypes.TurnEnd)
         {
-            case TurnStartPayload:
-                SetBusy(true);
-                break;
-            case TurnEndPayload:
-                SetBusy(false);
-                break;
+            SetBusy(false);
         }
+        TrackContextUsage(sessionEvent, _currentDisplayTurn);
 
         // 上下文整理可能长达数分钟, 期间必须让状态行显示出来; 否则用户只会看到界面没反应,
         // 然后再触发一次 —— 那次必然撞上"已在进行"。只认实时事件: 重放里残留的未闭合标记
         // 属于早已退出的进程, 不能把界面卡在"进行中"。
+        // `Describe` 自己先比类型再取载荷(见 CompactionMaintenancePresenter), 所以这里不必再包一层判断。
         if (!replay && _maintenance?.Describe(sessionEvent) is { } maintenance)
             TrackMaintenance(maintenance);
 
-        if (sessionEvent.Data is ToolCallPayload call)
+        if (type == SessionEventTypes.ToolCall && sessionEvent.Data is ToolCallPayload call)
             _pendingSubagentCalls[call.CallId] = (Renderer.CurrentLength, call.Arguments);
 
         // 时间线索引与回退边界在回放时顺手累积: /timestamp 与 /timestamp revert 之后都只读内存。
         // 过滤规则复用 SessionTimeline.UserText, 不在这里另写一套"什么算用户消息"。
-        if (sessionEvent.Data is TurnStartPayload)
-            _timeline.AddTurnStart(sessionEvent.Seq);
-        var userText = SessionTimeline.UserText(sessionEvent);
-        if (userText.Length > 0)
-            _timeline.AddMessage(sessionEvent.Seq, sessionEvent.Time, userText);
+        if (type == SessionEventTypes.UserMessage)
+        {
+            var userText = SessionTimeline.UserText(sessionEvent);
+            if (userText.Length > 0)
+                _timeline.AddMessage(sessionEvent.Seq, sessionEvent.Time, userText);
+        }
 
-        if (sessionEvent.Data is ToolResultPayload result)
+        if (type == SessionEventTypes.ToolResult && sessionEvent.Data is ToolResultPayload result)
         {
             var pending = _pendingSubagentCalls.Remove(result.Message.Block.ToolCallId, out var tracked)
                 ? tracked
@@ -1209,29 +1226,44 @@ public sealed class ChatPane : ITuiPane
     }
 
     /** 上下文占用: 请求上下文给容量分母, 流式/最终用量给分子(只认最近一次请求的提示词)。 */
-    private void TrackContextUsage(SessionEventPayload payload, int displayTurn)
+    private void TrackContextUsage(SessionEvent sessionEvent, int displayTurn)
     {
-        switch (payload)
+        // 先比类型: 回放尾窗时这里每条事件都要过一遍, 而真正与用量有关的只有下面这几类 ——
+        // 其余类型一条载荷都不必取。
+        switch (sessionEvent.Type)
         {
-            case RequestContextPayload context:
-                // 上下文窗口到达 = 一次请求开始: 从这里起算首 token 与 LLM 用时。
-                _stats.ObserveRequestContext(context.ContextWindow);
-                _stats.RequestStarted();
+            case SessionEventTypes.RequestContext:
+                if (sessionEvent.Data is RequestContextPayload context)
+                {
+                    // 上下文窗口到达 = 一次请求开始: 从这里起算首 token 与 LLM 用时。
+                    _stats.ObserveRequestContext(context.ContextWindow);
+                    _stats.RequestStarted();
+                }
                 break;
-            case AssistantChunkPayload { Chunk: StreamChunk.Usage usage }:
-                _stats.ObserveUsage(usage.Value);
+            case SessionEventTypes.AssistantChunk:
+                switch (sessionEvent.Data)
+                {
+                    case AssistantChunkPayload { Chunk: StreamChunk.Usage usage }:
+                        _stats.ObserveUsage(usage.Value);
+                        break;
+                    case AssistantChunkPayload chunk:
+                        _stats.ObserveTurn(displayTurn, chunk.Step);
+                        _stats.FirstTokenArrived();
+                        break;
+                }
                 break;
-            case AssistantChunkPayload chunk:
-                _stats.ObserveTurn(displayTurn, chunk.Step);
-                _stats.FirstTokenArrived();
+            case SessionEventTypes.AssistantMessage:
+                if (sessionEvent.Data is AssistantMessagePayload message)
+                {
+                    _stats.ObserveTurn(displayTurn, message.Step);
+                    if (message.Usage is { } messageUsage)
+                        _stats.ObserveUsage(messageUsage);
+                    _stats.RequestFinished();
+                }
                 break;
-            case AssistantMessagePayload { Usage: { } messageUsage } message:
-                _stats.ObserveTurn(displayTurn, message.Step);
-                _stats.ObserveUsage(messageUsage);
-                _stats.RequestFinished();
-                break;
-            case ToolCallPayload call:
-                _stats.ObserveTurn(displayTurn, call.Step);
+            case SessionEventTypes.ToolCall:
+                if (sessionEvent.Data is ToolCallPayload call)
+                    _stats.ObserveTurn(displayTurn, call.Step);
                 break;
         }
     }
@@ -1253,8 +1285,10 @@ public sealed class ChatPane : ITuiPane
         var renderer = new TranscriptRenderer();
         foreach (var sessionEvent in session.OwnEvents())
         {
-            if (sessionEvent.Data is ToolCallPayload or ToolResultPayload)
-                renderer.AppendSessionEvent(sessionEvent);
+            // 先比类型: 这里只收工具调用与结果, 其余类型的载荷一条都不必取。
+            if (sessionEvent.Type is not (SessionEventTypes.ToolCall or SessionEventTypes.ToolResult))
+                continue;
+            renderer.AppendSessionEvent(sessionEvent);
         }
 
         var lines = new List<string>(renderer.LineCount + 1);

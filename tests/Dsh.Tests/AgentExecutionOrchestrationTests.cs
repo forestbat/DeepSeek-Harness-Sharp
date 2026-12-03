@@ -474,7 +474,7 @@ public sealed class AgentExecutionOrchestrationTests
         public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken = default)
             => Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([.. _summaries]);
 
-        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default)
+        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null)
         {
             var id = $"fleet-sess-{Guid.NewGuid():N}";
             var summary = new RemoteSessionSummary(id, cwd, HostSessionStatuses.Idle, 0, id, null, 0);
@@ -483,7 +483,7 @@ public sealed class AgentExecutionOrchestrationTests
             return Task.FromResult(summary);
         }
 
-        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken = default)
+        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null)
             => Task.FromResult(_summaries.First(s => s.SessionId == sessionId));
 
         public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, CancellationToken cancellationToken = default)

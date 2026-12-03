@@ -85,6 +85,9 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     /** 缺口补齐的进行中标记: 同一时刻只跑一趟, 免得同一段被反复取。 */
     private bool _gapFillRunning;
 
+    /** 整段历史的重放还在进行(分帧重放时包括两帧之间): 期间不许取整段历史的索引、也不许补洞。 */
+    private bool _replayInProgress;
+
     /** 被撤回掉、不该再出现在界面上的序号区间: 迟到补洞与重放都要按它过滤。 */
     private readonly List<SeqRange> _reverted = [];
     private MessageViewModel? _openAssistant;
@@ -171,13 +174,13 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _subagentWatch = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, (_, _) => TickSubagentWatch());
         _subagentWatch.Stop();
         Subagents.Changed += SyncSubagentWatch;
-        chat.Reset += ShowSession;
+        chat.Reset += ShowSessionAsync;
 
         chat.Received += OnChatReceived;
         chat.Filled += ApplyFilled;
         chat.Failed += SetStatus;
-        ShowSession();
-        chat.Follow();
+        // 投影完再跟进实时流: `ShowSessionAsync` 把回调放在整段历史进完之后。
+        _ = ShowSessionAsync(chat.Follow);
         Page = AppPage.Dashboard;
         Workbench.AttachViewModel(this);
     }
@@ -190,7 +193,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             Gui,
             Home,
             () => (_chat.Machine, _chat.Id.Value),
-            () => new WorkspacePageContext(_chat.Machine, CurrentWorkspace));
+            () => new WorkspacePageContext(_chat.Machine, CurrentWorkspace),
+            () => LocalModelProfile.For(Home, Composer.ModelLabel, Composer.ReasoningLabel, ModelMetadata, AccountToken));
         workspace.NavigationRequested += destination => Page = destination switch
         {
             WorkspaceDestination.Session => AppPage.FleetSession,
@@ -1273,7 +1277,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         SessionSubtitle = model;
         try
         {
-            var result = await _chat.ExecuteAsync($"/model {model}");
+            // 带上本地 GUI 的 provider 定义: 远端会话按本地选择执行, 宿主自己的配置只作兜底。
+            var result = await _chat.SelectModelAsync(LocalModelProfile.For(Home, model, Composer.ReasoningLabel, ModelMetadata, AccountToken));
             StatusText = result.Text ?? "";
             if (result.Success)
                 RefreshReasoningEfforts();
@@ -1362,7 +1367,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             dialog?.Invalidate();
         _pendingDialogs.Clear();
         _chat.Fleet.Changed -= OnFleetChanged;
-        _chat.Reset -= ShowSession;
+        _chat.Reset -= ShowSessionAsync;
 
         _chat.Received -= OnChatReceived;
         _chat.Filled -= ApplyFilled;
@@ -1710,7 +1715,9 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             var kind = Workspace.Dashboard.Find(machine, id)?.Kind ?? HostSessionKinds.Harness;
             if (_chat.Machine != machine || _chat.Id.Value != id || _chat.Kind != kind)
-                await _chat.SwitchToAsync(machine, id, kind);
+                // 远端会话恢复时带上本地 GUI 的选择与 provider 定义: 宿主缺这条配置也能跑, 且只影响本会话。
+                await _chat.SwitchToAsync(machine, id, kind, cancellationToken: default,
+                    profile: LocalModelProfile.For(Home, Composer.ModelLabel, Composer.ReasoningLabel, ModelMetadata, AccountToken));
             Page = AppPage.Chat;
         }
         catch (Exception error)
@@ -1721,6 +1728,13 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     private async Task RunCommandAsync(string text)
     {
+        // 手输的 /model 也按本地 GUI 的 provider 定义走, 否则远端会话只能切宿主自己配过的 provider。
+        if (ModelCommandArgument(text) is { } model)
+        {
+            var result = await _chat.SelectModelAsync(LocalModelProfile.For(Home, model, Composer.ReasoningLabel, ModelMetadata, AccountToken));
+            AppendMessage(new MessageViewModel("系统", result.Text ?? "", MessageKind.System, false));
+            return;
+        }
         var execution = await _pluginCoordinator.ExecuteAsync(text);
         if (!execution.Known)
         {
@@ -1733,6 +1747,73 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             await _chat.SendAsync(ExpandMentions(prompt));
     }
 
+    /** 把本会话实际的模型元数据登记到宿主(只补元数据, 不改会话的模型选择)。 */
+    private async Task RememberSessionModelAsync()
+    {
+        var chat = _chat;
+        var label = Composer.ModelLabel;
+        if (_disposed || !label.Contains('/'))
+            return;
+        try
+        {
+            await chat.RememberModelAsync(LocalModelProfile.For(Home, label, Composer.ReasoningLabel, ModelMetadata, AccountToken));
+        }
+        catch (Exception error)
+        {
+            // 元数据只是"能不能选某个档位"的补充信息: 失败不该打断打开会话。
+            _ctx.LoggerFor("gui").Warn($"session model metadata: {error.Message}");
+        }
+    }
+
+    private static string? ModelCommandArgument(string text)
+    {
+        var trimmed = text.Trim();
+        if (!trimmed.StartsWith("/model ", StringComparison.Ordinal))
+            return null;
+        var argument = trimmed["/model ".Length..].Trim();
+        return argument.Contains('/') ? argument : null;
+    }
+
+    /** 本地解析出的模型元数据: 远端宿主没有这个模型的目录快照/探测缓存时, 靠它认推理档位与上下文窗口。 */
+    private RemoteModelMetadata? ModelMetadata(string provider, string model)
+    {
+        LlmResolvedModelInfo? info;
+        try
+        {
+            info = _ctx.Get<LlmRuntime>(LlmRuntime.ServiceName, false)?.ResolveModelInfo(provider, model);
+        }
+        catch (LlmException)
+        {
+            return null;
+        }
+        if (info is null)
+            return null;
+        var efforts = info.Reasoning?.Efforts.Select(effort => effort.Id.Value).ToArray();
+        return efforts is { Length: > 0 } || info.ContextWindow is not null || info.DefaultMaxTokens is not null
+            ? new RemoteModelMetadata(efforts, info.Reasoning?.DefaultEffort?.Value, info.ContextWindow, info.DefaultMaxTokens)
+            : null;
+    }
+
+    /**
+     * 账号登录的凭据: 本地登录态里的平台令牌, 随请求带给远端宿主。
+     * 只有"这条 provider 的端点正是账号供令牌的 origin"时才给 —— 别的端点拿到这个令牌也没有意义。
+     * 令牌只活在远端会话的适配器内存里, 不落盘; 宿主上任何进程都读不到它。
+     */
+    private string? AccountToken(string provider, string? baseUrl)
+    {
+        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var destination))
+            return null;
+        try
+        {
+            return _ctx.Get<IInferenceCredentials>(IInferenceCredentials.ServiceName, false)?.TryGetToken(destination);
+        }
+        catch (Exception error)
+        {
+            _ctx.LoggerFor("gui").Warn($"account token lookup failed for provider \"{provider}\": {error.Message}");
+            return null;
+        }
+    }
+
     private async Task NewSessionAsync()
     {
         // 显式设置的工作区优先于当前会话目录: 设置项的意义就是让用户摆脱"会话永远落在启动目录"
@@ -1742,7 +1823,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         Page = AppPage.Chat;
         try
         {
-            var created = await (await _chat.ClientAsync()).CreateSessionAsync(cwd);
+            var profile = LocalModelProfile.For(Home, Composer.ModelLabel, Composer.ReasoningLabel, ModelMetadata, AccountToken);
+            var created = await (await _chat.ClientAsync()).CreateSessionAsync(cwd, cancellationToken: default, route: profile.Route, provider: profile.Provider);
             await _chat.SwitchAsync(created.Id);
             RefreshSessions();
         }
@@ -1752,8 +1834,18 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
-    private void ShowSession()
+    /**
+     * 把整段历史投影进界面; `onReplayed` 在这一段完全进完之后才跑(初始打开时是 `chat.Follow`)。
+     *
+     * 分帧的理由: 550k 条的会话投影一次要 7–9 s, 一口气做完用户就盯着空窗口等整段解析完。
+     * 这里每投影满 `ProjectionSliceMs` 就让一帧出去(含渲染), 于是首屏出现在第一批之后, 剩下的在后台补完。
+     * 让帧出去的同时把 `Messages` 刷到最终文本并通知一次, 否则视图看不到已经投影好的那部分。
+     */
+    private Task ShowSessionAsync() => ShowSessionAsync(onReplayed: null);
+
+    private async Task ShowSessionAsync(Action? onReplayed = null)
     {
+        var session = _chat;
         _openProbe?.Stop();
         // 从"点击会话"起算: HostChatSession 已经把它读历史的那一段计时留下来了。
         _openProbe = new SessionOpenProbe(_chat.OpenMs);
@@ -1790,11 +1882,17 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         // 投影缓存命中: 整段历史不必再解析重放, 直接还原出上次的界面状态, 再按增量补上缓存之后的事件。
         if (_chat.CachedProjection is { } projection)
             RestoreProjection(projection);
-        ApplyHistory(_chat.HistoryBatches());
+        await ApplyHistoryAsync(_chat.HistoryBatches()).ConfigureAwait(true);
+        // 分帧期间用户可能已经切走: 这个会话的收尾不再有意义(切过去的那个已经在跑自己的一份)。
+        if (_disposed || !ReferenceEquals(session, _chat))
+            return;
         if (_gaps.Count > 0)
             _ = FillGapsAsync();
         RefreshModelLabels();
         ReportHistoryCompleteness();
+        // 会话自己的模型元数据单独登记一次: 打开会话时带过去的是上一个会话的选择, 与本会话模型不同,
+        // 少了这一步远端就没有本会话模型的推理档位(表现为"不支持 max"之类)。
+        _ = RememberSessionModelAsync();
         SelectedSession = FindSession(_chat.Id);
         Subagents.SetRoot(_chat.Id);
         SyncSubagentWatch();
@@ -1804,18 +1902,17 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _ = LoadTimelineAsync();
         OnPropertyChanged(nameof(CurrentSessionId));
         RefreshPendingDialogs();
-        // 回放结束 = 输入区可用; 首屏就是这一帧(内容已经进视图模型, 下一次渲染会把它画出来)。
-        _openProbe?.MarkFirstPaint();
-        _openProbe?.MarkInteractive();
-        // 整段重放已经结束, 现在请视图重新落点: 上次读的那条还在就回到它, 不在就贴最新。
+        // 首屏/可输入的那两个刻度在第一批投影之后就已经记过了(见 ApplyHistoryAsync):
+        // 这里只剩"整段重放结束", 请视图重新落点 —— 上次读的那条还在就回到它, 不在就贴最新。
         TranscriptRestoreRequested?.Invoke(TranscriptRestoreAnchor);
         Workbench.NotifySessionChanged();
-        // 只有"投影确实到了日志末尾、中途也没有跳号"的这一份才值得存: 少一段的投影存下来,
-        // 下次重开就是直接还原成那个少一段的界面(实测 887,072 条的会话因此永远停在 53.8%)。
-        // 命中缓存且没有新事件的这一种由 SaveProjectionAsync 自己判掉(见 MainViewModel.Projection)。
-        if (_chat.HistoryIncomplete is null && _gaps.Count == 0 && _renderedSeq >= _chat.TotalEventCount)
+        // 存的是"连续前缀": 只要没有缺口就值得存, 不必等投影到末尾 —— 否则一直跑着的会话
+        // 永远等不到那一刻, 每次切换都得从 0 重放(实测 526k 条的会话因此每次 3–8 秒)。
+        // 缺口/半截载入的那一份仍然不存: 存了就是给下次重开准备一个"少一段"的界面。
+        if (_gaps.Count == 0)
             _ = SaveProjectionAsync();
         ReportOpenCost();
+        onReplayed?.Invoke();
     }
 
     /** 上一次打开的可感知代价(首屏/可输入/最长卡顿/收尾); 没打开过时为 null。 */
@@ -1879,11 +1976,13 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _openProbe = null;
         var id = _chat.Id.Value;
         var events = _chat.TotalEventCount;
+        // 分段耗时要在切走之前取: 这一段描述的是刚刚那次载入。
+        var phase = _chat.OpenPhaseText;
         // 首帧那次标记是 Post(Render) 出去的: 快照也要排在同一优先级之后, 否则 firstPaint 永远是 -1。
-        Dispatcher.UIThread.Post(() => PublishOpenCost(probe, id, events), DispatcherPriority.Render);
+        Dispatcher.UIThread.Post(() => PublishOpenCost(probe, id, events, phase), DispatcherPriority.Render);
     }
 
-    private void PublishOpenCost(SessionOpenProbe probe, string id, long events)
+    private void PublishOpenCost(SessionOpenProbe probe, string id, long events, string phase)
     {
         // 结构化结果留一份: 日志行给人看, 这份给验收与测试断言(同一个探针, 同一批数字)。
         LastOpenCost = probe.Snapshot(probe.ElapsedMs, events);
@@ -1894,7 +1993,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             await Task.Delay(1).ConfigureAwait(false);
             var line = probe.Finish(id, probe.ElapsedMs, events);
             if (line.Length > 0)
-                _ctx.LoggerFor("gui").Info("%s", line);
+                _ctx.LoggerFor("gui").Info("%s", $"{line} {phase}");
         });
     }
 
@@ -1993,18 +2092,49 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
      * 收尾(把每条消息刷到最终文本 + 通知视图)只在全部批跑完之后做一次 ——
      * 与"一次性喂整段"逐字段等价, 差别只在内存占用。
      */
-    private void ApplyHistory(IEnumerable<IReadOnlyList<SessionEvent>> batches)
+    /**
+     * 每投影满这么久就让一帧出去: 首屏不必等整段历史(百万条、7–9 s)投影完。
+     * 120 ms 是按"人还看得出连续"取的: 再小就一直停在渲染上, 再大就变成卡顿。
+     */
+    private const int ProjectionSliceMs = 120;
+
+    /**
+     * 整段历史的投影; 每满一个时间片就让一帧出去(含渲染), 于是首屏出现在第一批之后。
+     *
+     * 让帧出去之前先把消息刷到最终文本并通知一次 —— 视图只画"已经被通知过"的内容。
+     * 中途切走时不必再往下投影: 序号游标属于当前会话, 继续写会把两个会话的状态混在一起。
+     */
+    private async Task ApplyHistoryAsync(IEnumerable<IReadOnlyList<SessionEvent>> batches)
     {
+        var session = _chat;
+        _replayInProgress = true;
         try
         {
+            var sliceStart = Environment.TickCount64;
+            var firstFrame = true;
             foreach (var batch in batches)
             {
                 if (!ApplyEventsCore(batch, replay: true))
                     return;
+                if (firstFrame)
+                {
+                    // 首屏与"可输入"在第一批之后就算达成: 之后是后台补完, 不该算进用户等待。
+                    _openProbe?.MarkFirstPaint();
+                    _openProbe?.MarkInteractive();
+                    firstFrame = false;
+                }
+                if (Environment.TickCount64 - sliceStart < ProjectionSliceMs)
+                    continue;
+                FinishReplay();
+                await Dispatcher.UIThread.InvokeAsync(static () => { }, DispatcherPriority.Background);
+                if (_disposed || !ReferenceEquals(session, _chat))
+                    return;
+                sliceStart = Environment.TickCount64;
             }
         }
         finally
         {
+            _replayInProgress = false;
             // 提前返回也收尾: 否则每条消息的正文停在最后一帧之前, 界面看着就是"没写完"。
             FinishReplay();
         }
@@ -2071,7 +2201,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             $"session event gap: missing #{start}..#{end - 1} ({end - start} events); kept the rest, {missing} missing in total");
         StatusText = $"会话历史缺 {missing} 条(#{start}..#{end - 1})";
         // 重放途中不动索引(历史是一个惰性迭代器, 边迭代边补会把批次的边界挪掉); 等这一遍走完再补。
-        if (!_replaying)
+        // 判据是"整段重放是否还在进行", 不是"此刻是否在逐条投影": 分帧重放时两批之间也不许动索引。
+        if (!_replayInProgress)
             _ = FillGapsAsync();
     }
 
@@ -2138,6 +2269,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             ShrinkGap(sessionEvent.Seq);
         FinishReplay();
         StatusText = _gaps.Count == 0 ? "准备就绪" : $"会话历史缺 {_gaps.Sum(gap => gap.Count)} 条";
+        // 缺口补回来了就再试一次落检查点: 打开那一刻若正好有一条事件还没到(宿主在打开途中追加),
+        // 当次不会存投影, 而缺口随即就被补齐 —— 不给这一次机会的话, 这个会话往后每次都整段重放。
+        if (_gaps.Count == 0)
+            _ = SaveProjectionAsync();
     }
 
     private bool IsMissing(long seq) => _gaps.Exists(gap => seq >= gap.Start && seq < gap.End);
@@ -2201,32 +2336,23 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             return;
         // 补洞回来的事件属于更早的回合: 它们只负责把正文/工具卡片补出来,
         // 不许改忙闲、统计、模型标签这些"当下状态"(那是实时流的事)。
-        if (_fillingGap)
-        {
-            switch (sessionEvent.Data)
-            {
-                case UserMessagePayload:
-                case AssistantMessagePayload:
-                case ToolCallPayload:
-                case ToolResultPayload:
-                case DeliverablesPresentedPayload:
-                    break;
-                default:
-                    return;
-            }
-        }
-        if (sessionEvent.Data is TurnStartPayload or TurnEndPayload)
+        if (_fillingGap && !FillsGap(sessionEvent.Type))
+            return;
+        if (sessionEvent.Type is SessionEventTypes.TurnStart or SessionEventTypes.TurnEnd)
             foreach (var node in AllSessions().Where(node => node.SessionId == _chat.Id))
-                node.IsRunning = sessionEvent.Data is TurnStartPayload;
+                node.IsRunning = sessionEvent.Type == SessionEventTypes.TurnStart;
         // 上下文整理(压缩)的进度由插件经由中立视图给出, 界面层因此不引用该插件。
         if (_maintenance?.Describe(sessionEvent) is { } maintenance)
         {
             ApplyMaintenance(sessionEvent.Seq, maintenance, replay);
             return;
         }
-        switch (sessionEvent.Data)
+        // 按 `Type` 分派而不是按载荷类型: 载荷是惰性物化的, 而回放对**每一条**事件(百万条量级)
+        // 都要问一遍"这条关不关心"。按载荷分派等于为了回答这个问题先把载荷解出来 —— 审计/插件事件
+        // 占多数的会话上就是白解整份日志。`Type` 来自信封, 取它不解任何东西。
+        switch (sessionEvent.Type)
         {
-            case TurnStartPayload:
+            case SessionEventTypes.TurnStart:
                 _openTurnStartSeq = sessionEvent.Seq;
                 IsBusy = true;
                 // 回合号按"回合起点在日志里的先后"编: payload 里的 turn 只用于 turn/start ↔ turn/end 配对,
@@ -2236,10 +2362,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 TokenStats.ObserveTurn(_currentDisplayTurn, 0);
                 AddTrace(sessionEvent.Seq, TraceKind.Turn, $"第 {_currentDisplayTurn} 轮");
                 break;
-            case StepStartPayload step:
+            case SessionEventTypes.StepStart when sessionEvent.Data is StepStartPayload step:
                 TokenStats.ObserveTurn(_currentDisplayTurn, step.Step);
                 break;
-            case TurnEndPayload turn:
+            case SessionEventTypes.TurnEnd when sessionEvent.Data is TurnEndPayload turn:
                 _openTurnStartSeq = null;
                 IsBusy = false;
                 _cancelSentAt = null;
@@ -2247,55 +2373,55 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 AddTrace(sessionEvent.Seq, TraceKind.Turn, $"第 {_currentDisplayTurn} 轮结束", TurnEndText(turn.Reason));
                 ApplyTurnEnd(turn.Reason);
                 break;
-            case UserMessagePayload user:
+            case SessionEventTypes.UserMessage when sessionEvent.Data is UserMessagePayload user:
                 ApplyUserMessage(sessionEvent.Seq, user);
                 break;
-            case RequestHeaderPayload header:
+            case SessionEventTypes.RequestHeader when sessionEvent.Data is RequestHeaderPayload header:
                 _requestHeader = header.Header.Config;
                 TokenStats.RequestStarted();
                 RefreshModelLabels();
                 break;
-            case AssistantChunkPayload chunk:
+            case SessionEventTypes.AssistantChunk when sessionEvent.Data is AssistantChunkPayload chunk:
                 ApplyChunk(sessionEvent.Seq, chunk.Chunk, replay);
                 break;
-            case AssistantMessagePayload assistant:
+            case SessionEventTypes.AssistantMessage when sessionEvent.Data is AssistantMessagePayload assistant:
                 ApplyAssistant(SessionText.AssistantText(assistant.Message.Content));
                 break;
-            case ToolCallPayload call:
+            case SessionEventTypes.ToolCall when sessionEvent.Data is ToolCallPayload call:
                 ApplyToolCall(sessionEvent.Seq, call);
                 break;
-            case ToolResultPayload result:
+            case SessionEventTypes.ToolResult when sessionEvent.Data is ToolResultPayload result:
                 ApplyToolResult(sessionEvent.Seq, result);
                 break;
-            case RequestContextPayload context:
+            case SessionEventTypes.RequestContext when sessionEvent.Data is RequestContextPayload context:
                 // 请求元数据(provider/model)只在轨迹里出现, 进正文会和运行时上下文注入行重复。
                 TokenStats.ObserveRequestContext(context.ContextWindow);
                 AddTrace(sessionEvent.Seq, TraceKind.Context, $"请求上下文 · {context.Provider}/{context.Model}", context.SystemPromptUpdate ?? "");
                 break;
-            case CommandRunPayload run:
+            case CommandEvents.Run when sessionEvent.Data is CommandRunPayload run:
                 AddTrace(sessionEvent.Seq, TraceKind.Command, $"命令 /{run.Name}", run.Args ?? "");
                 break;
-            case ApprovalAskedPayload asked:
+            case ApprovalEvents.Asked when sessionEvent.Data is ApprovalAskedPayload asked:
                 AddTrace(sessionEvent.Seq, TraceKind.Approval, $"审批 {asked.ToolName}", ApprovalHints.PrimaryArgument(asked.ToolName, asked.Arguments));
                 break;
-            case ApprovalGrantedPayload granted:
+            case ApprovalEvents.Granted when sessionEvent.Data is ApprovalGrantedPayload granted:
                 AddTrace(sessionEvent.Seq, TraceKind.Approval, $"本会话不再询问 {granted.ToolName}");
                 break;
-            case ApprovalDecidedPayload decided:
+            case ApprovalEvents.Decided when sessionEvent.Data is ApprovalDecidedPayload decided:
                 AddTrace(sessionEvent.Seq, TraceKind.Approval, $"审批结果 {decided.Outcome}");
                 break;
-            case SettingsMutationAuditPayload mutation:
+            case SettingsMutationAuditPayload.EventType when sessionEvent.Data is SettingsMutationAuditPayload mutation:
                 AddTrace(sessionEvent.Seq, TraceKind.Approval, $"settings {mutation.Outcome} · {mutation.ToolName}",
                     $"{mutation.Path}\n{mutation.Diff}\nbeforeHash={mutation.BeforeHash}\nafterHash={mutation.AfterHash}");
                 if (!replay)
                     SetStatus($"settings {mutation.Outcome}: {mutation.Path}");
                 break;
-            case DeliverablesPresentedPayload presented:
+            case DeliverablesPresentedPayload.EventType when sessionEvent.Data is DeliverablesPresentedPayload presented:
                 Deliverables.Observe(sessionEvent);
                 AddTrace(sessionEvent.Seq, TraceKind.Tool, $"交付物 {presented.Files.Count} 个", string.Join('\n', presented.Files.Select(file => file.Path)));
                 break;
             // 回退(阶段 4a)是一条普通事件: 日志没变短, 所以界面自己把那段内容收掉。
-            case SessionRevertPayload revert:
+            case SessionEventTypes.SessionRevert when sessionEvent.Data is SessionRevertPayload revert:
                 DropTranscriptTail(revert.TargetSeq);
                 // 回退点之后、回退事件之前的这段内容再也不该出现(重放/补洞都不许把它捡回来)。
                 AddRevertedRange(new SeqRange(revert.TargetSeq, sessionEvent.Seq));
@@ -2314,6 +2440,15 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 break;
         }
     }
+
+    /**
+     * 补洞只补正文与工具卡片: 忙闲、统计、模型标签是"当下状态", 由实时流负责。
+     * 判据用 `Type`(信封里就有), 不必为此物化载荷 —— 补洞的区间可能有几千条, 而其中绝大多数用不上载荷。
+     */
+    private static bool FillsGap(string type)
+        => type is SessionEventTypes.UserMessage or SessionEventTypes.AssistantMessage
+            or SessionEventTypes.ToolCall or SessionEventTypes.ToolResult
+            or DeliverablesPresentedPayload.EventType;
 
     private void ApplyUserMessage(long seq, UserMessagePayload payload)
     {
@@ -2865,3 +3000,5 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     };
 
 }
+
+

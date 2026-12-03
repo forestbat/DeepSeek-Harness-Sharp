@@ -448,7 +448,7 @@ public sealed class MeshHostAndGuiTests
         public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken)
             => Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([.. _sessions.Values]);
 
-        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken)
+        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken)
         {
             var summary = new RemoteSessionSummary($"session-{_sessions.Count + 1}", cwd, HostSessionStatuses.Idle, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), "Test", null, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             _sessions[summary.Id] = summary;
@@ -457,7 +457,7 @@ public sealed class MeshHostAndGuiTests
             return Task.FromResult(summary);
         }
 
-        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken)
+        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken)
             => Task.FromResult(_sessions[sessionId]);
 
         public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken)
@@ -484,12 +484,13 @@ public sealed class MeshHostAndGuiTests
             => Task.FromResult<IReadOnlyList<RemoteAgentCatalogEntry>>([]);
 
         public Task<RemoteSessionSummary> StartAgentAsync(RemoteAgentStartRequest request, CancellationToken cancellationToken)
-            => CreateSessionAsync(request.ProjectPath, cancellationToken);
+            => CreateSessionAsync(request.ProjectPath, request.Route, request.Provider, cancellationToken);
 
         public Task PromptAgentAsync(string sessionId, string text, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task CancelAgentAsync(string sessionId, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task StopAgentAsync(string sessionId, CancellationToken cancellationToken) => Task.CompletedTask;
-        public Task<RemoteSessionSummary> ResumeAgentAsync(string sessionId, CancellationToken cancellationToken) => ResumeSessionAsync(sessionId, cancellationToken);
+        public Task<RemoteSessionSummary> ResumeAgentAsync(string sessionId, CancellationToken cancellationToken)
+            => ResumeSessionAsync(sessionId, route: null, provider: null, cancellationToken);
         public Task<string> StartPtyAsync(RemotePtyStartRequest request, CancellationToken cancellationToken) => Task.FromResult($"pty-{Guid.NewGuid():N}");
         public Task WritePtyAsync(string ptyId, byte[] data, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task ResizePtyAsync(string ptyId, int columns, int rows, CancellationToken cancellationToken) => Task.CompletedTask;

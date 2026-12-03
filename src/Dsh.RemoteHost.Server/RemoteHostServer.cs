@@ -470,13 +470,13 @@ public sealed class RemoteHostServer(
             Authorize(HostAction.MutateSession);
             if (Backend.Session is IRemoteSessionOptionsBackend optionsBackend)
                 return await optionsBackend.CreateSessionAsync(request, cancellationToken).ConfigureAwait(false);
-            return await Backend.Session.CreateSessionAsync(request.Cwd, cancellationToken).ConfigureAwait(false);
+            return await Backend.Session.CreateSessionAsync(request.Cwd, request.Route, request.Provider, cancellationToken).ConfigureAwait(false);
         }
 
         public async Task<RemoteSessionSummary> ResumeSessionAsync(RemoteSessionRef request, CancellationToken cancellationToken)
         {
             Authorize(HostAction.MutateSession);
-            return await Backend.Session.ResumeSessionAsync(request.SessionId, cancellationToken).ConfigureAwait(false);
+            return await Backend.Session.ResumeSessionAsync(request.SessionId, request.Route, request.Provider, cancellationToken).ConfigureAwait(false);
         }
 
         public async Task<RemoteSubscriptionRef> SubscribeAsync(RemoteSubscribeRequest request, CancellationToken cancellationToken)

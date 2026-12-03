@@ -1,15 +1,15 @@
 # DeepSeek Harness 配置文件模板（settings.yaml v2）
 # 首次启动时生成；可手动编辑，注释不会影响运行。
 
-# 全局默认模型，格式为 provider/model
-global_default_model: deepseek-official/deepseek-v4-flash
+# 全局默认模型，格式为 provider/model；留空则用登录的账号或首次可用的模型
+global_default_model:
 
-# 压缩（compaction）使用的模型，格式为 provider/model
-compaction_model: deepseek-official/deepseek-v4-flash
+# 压缩（compaction）使用的模型，格式为 provider/model；留空则跟随当前会话模型
+compaction_model:
 
-# 子代理默认模型；未指定 provider/model 时使用，删掉则跟随当前会话
+# 子代理默认模型；留空则跟随当前会话
 subagent:
-  default_model: deepseek-official/deepseek-v4-flash
+  default_model:
 
 # LLM 提供方；未配置 key 的 provider 会被跳过
 # 例外：deepseek 类型会用 dsharp 里登录的 DeepSeek 账号令牌，没配 key 也照常可用
@@ -90,6 +90,8 @@ rules: []
 #     via: auto
 #     # 仅远端下载部署包时使用；留空跟随远端代理或直连
 #     serverProxy: http://127.0.0.1:7890
+#   # 连续失败(建连报错或心跳超时)达到该次数就停止重连，等用户手动重试；0 表示不限，正常断开不计入
+#   reconnect_max_attempts: 5
 
 # 插件沙箱；false 时保持现有加载/执行方式
 sandbox:
@@ -630,6 +632,8 @@ plugins:
 #     落盘结果保留天数
 #     retain_days:
 #   会话后端: 缺省跟现状一样是 jsonl 目录; 选了 database 就用本地库(库不存在时自动从 jsonl 导入)
+#   两个后端各是一个插件包: @deepseek-ai/dsh-persistence(jsonl) 与 @deepseek-ai/dsh-persistence-database(本地库, 自带引擎)
+#   这里选谁, 就由谁提供会话库; 另一个即使启用也不注册
 #   session_store:
 #     `jsonl`(默认) 或 `database`
 #     backend:
@@ -669,6 +673,8 @@ plugins:
 #     via:
 #     远端下载部署包时的代理
 #     serverProxy:
+#   连续失败(建连报错或心跳超时)达到该次数就停止重连, 等用户手动重试; 0 表示不限
+#   reconnect_max_attempts:
 # 本机 HTTP 出口
 # network:
 #   出口代理

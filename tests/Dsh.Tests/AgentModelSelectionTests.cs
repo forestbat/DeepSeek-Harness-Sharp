@@ -132,7 +132,7 @@ public class AgentModelSelectionTests
             using var defaultsRegistration = llm.RegisterAdapter(["host-provider"], defaultsAdapter);
             using var selectedRegistration = llm.RegisterAdapter(["session-provider"], selectedAdapter);
             await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, HostPtyDaemonForTests.Unused, cancellationToken);
-            var created = await backend.Session.CreateSessionAsync(root, cancellationToken);
+            var created = await backend.Session.CreateSessionAsync(root, null, null, cancellationToken);
             var id = SessionId.Create(created.Id);
             var registry = app.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
             var agent = Assert.IsType<AgentLoopAgent>(registry.Get(id));
@@ -145,7 +145,7 @@ public class AgentModelSelectionTests
                 await app.Ctx.Get<SessionStore>(SessionStore.ServiceName)!.Flush(agent.Session);
                 await backend.Agent.StopAgentAsync(created.Id, cancellationToken);
                 Assert.Null(registry.Get(id));
-                await backend.Session.ResumeSessionAsync(created.Id, cancellationToken);
+                await backend.Session.ResumeSessionAsync(created.Id, null, null, cancellationToken);
                 var resumed = Assert.IsType<AgentLoopAgent>(registry.Get(id));
                 Assert.NotSame(agent, resumed);
                 agent = resumed;

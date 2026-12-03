@@ -915,7 +915,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
         PreparedLlmCall? preparedCall;
         try
         {
-            preparedCall = await llm.PrepareCall(proposedConfig, signal);
+            preparedCall = await llm.PrepareCall(proposedConfig, signal, Id.Value);
             config = preparedCall.Config;
         }
         catch (LlmException error) when (error.Code == LlmFailureCodes.NoAdapter)
