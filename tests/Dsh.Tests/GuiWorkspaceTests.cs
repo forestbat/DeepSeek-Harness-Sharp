@@ -437,7 +437,41 @@ public sealed class GuiWorkspaceTests(ITestOutputHelper output)
         });
     }
 
-/** The test page is a plain TextBlock: it stands in for a module's page and only checks the navigation contract. */
+/**
+     * “打开”在页面所在机器上选目录: 页面把机器和当前路径交给选择器, 选定后按新路径重开, 本机的文件对话框不参与。
+     * 这里没有连上机器, 所以建内容那一步不会被调用。
+     */
+    [Fact]
+    public async Task HostPage_PickAndOpen_UsesThePagesMachinePicker()
+    {
+        await using var gui = await GuiTestEnvironment.CreateAsync();
+        await HeadlessGui.RunAsync(async () =>
+        {
+            var fleet = new FleetWorkspace(new FleetWorkspaceServices(new MachineStore(gui.App.Home), Options, () => new FleetClient([], Options)));
+            (string Machine, string? Current) asked = default;
+            var page = new HostPageViewModel(fleet, "文件", FilesProtocol.Capability, "alpha", "/home/pub/project",
+                (_, _, _, _) => throw new InvalidOperationException("content is only built on a connection"),
+                (machine, current) =>
+                {
+                    asked = (machine, current);
+                    return Task.FromResult<string?>("/home/pub/other");
+                });
+            try
+            {
+                Assert.True(page.IsPathReadOnly);
+                await page.PickAndOpenCommand.ExecuteAsync(null);
+                Assert.Equal(("alpha", "/home/pub/project"), asked);
+                Assert.Equal("/home/pub/other", page.Path);
+            }
+            finally
+            {
+                page.Dispose();
+                await fleet.DisposeAsync();
+            }
+        });
+    }
+
+    /** The test page is a plain TextBlock: it stands in for a module's page and only checks the navigation contract. */
     [Fact]
     public async Task WorkspacePages_ShowNothingUntilRegistered_ThenOpenWithTheWorkspaceContext()
     {
@@ -569,6 +603,17 @@ public sealed class GuiWorkspaceTests(ITestOutputHelper output)
                 Assert.Equal(("alpha", repo.Root), (files.Machine, files.Path));
                 await UntilAsync(() => files.Content is FilesViewModel { Roots: [{ Path: var root }] } && root == repo.Root, "files on the session's project");
                 output.WriteLine("Contributed pages: files loaded; restarting the host.");
+                // “打开”必须在页面那台机器上选目录, 而不是弹本机的文件对话框。
+                (string Machine, string? Current) asked = default;
+                workspace.FolderPicker = (machine, current) =>
+                {
+                    asked = (machine, current);
+                    return Task.FromResult<string?>(null);
+                };
+                Assert.True(files.IsPathReadOnly);
+                await files.PickAndOpenCommand.ExecuteAsync(null);
+                Assert.Equal(("alpha", repo.Root), asked);
+                Assert.Equal(repo.Root, files.Path);
                 var firstLink = files.Content;
                 await alpha.RestartHostAsync(ct);
                 await UntilAsync(
