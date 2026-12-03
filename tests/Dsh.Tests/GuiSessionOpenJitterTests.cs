@@ -52,6 +52,7 @@ public sealed class GuiSessionOpenJitterTests
                 .Where(line => line.Contains("Dsh.", StringComparison.Ordinal) && !line.Contains("Dsh.Tests", StringComparison.Ordinal))
                 .Take(6)
                 .Select(line => line.Trim())));
+            return Task.CompletedTask;
         };
         await using var viewModel = new MainViewModel(environment.App, chat);
         var view = new ChatView { DataContext = viewModel };
@@ -96,6 +97,7 @@ public sealed class GuiSessionOpenJitterTests
                 .Where(line => line.Contains("Dsh.", StringComparison.Ordinal) && !line.Contains("Dsh.Tests", StringComparison.Ordinal))
                 .Take(4)
                 .Select(line => line.Trim())));
+            return Task.CompletedTask;
         };
         await using var viewModel = new MainViewModel(environment.App, chat);
         var view = new ChatView { DataContext = viewModel };
@@ -198,11 +200,15 @@ public sealed class GuiSessionOpenJitterTests
         AppendHistory(session, PageTurns, varied: true);
         var chat = await environment.OpenChatAsync();
         var resets = new List<string>();
-        chat.Reset += () => resets.Add(string.Join(" <- ", Environment.StackTrace
-            .Split('\n', StringSplitOptions.RemoveEmptyEntries)
-            .Where(line => line.Contains("Dsh.", StringComparison.Ordinal) && !line.Contains("Dsh.Tests", StringComparison.Ordinal))
-            .Take(5)
-            .Select(line => line.Trim())));
+        chat.Reset += () =>
+        {
+            resets.Add(string.Join(" <- ", Environment.StackTrace
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                .Where(line => line.Contains("Dsh.", StringComparison.Ordinal) && !line.Contains("Dsh.Tests", StringComparison.Ordinal))
+                .Take(5)
+                .Select(line => line.Trim())));
+            return Task.CompletedTask;
+        };
         await using var viewModel = new MainViewModel(environment.App, chat);
         var view = new ChatView { DataContext = viewModel };
         var window = new Window { Width = WindowWidth, Height = WindowHeight, Content = view };
@@ -331,7 +337,7 @@ public sealed class GuiSessionOpenJitterTests
         AppendHistory(session, Turns);
         var chat = await environment.OpenChatAsync();
         var rebuilds = 0;
-        chat.Reset += () => rebuilds++;
+        chat.Reset += () => { rebuilds++; return Task.CompletedTask; };
         await using var viewModel = new MainViewModel(environment.App, chat);
         var view = new ChatView { DataContext = viewModel };
         var window = new Window { Width = WindowWidth, Height = WindowHeight, Content = view };

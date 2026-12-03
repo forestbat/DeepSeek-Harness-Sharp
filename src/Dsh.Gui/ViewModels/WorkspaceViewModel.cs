@@ -44,13 +44,14 @@ public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposa
         GuiSettings? gui = null,
         HarnessHome? home = null,
         Func<(string Machine, string SessionId)>? current = null,
-        Func<WorkspacePageContext>? pageContext = null)
+        Func<WorkspacePageContext>? pageContext = null,
+        Func<LocalModelProfile>? profile = null)
     {
         Fleet = fleet;
         _toast = toast;
         _pageContext = pageContext;
-        Actions = new FleetSessionActions(fleet);
-        SessionActions = new SessionActions(fleet, home ?? fleet.Services.LocalHome ?? new HarnessHome(Environment.CurrentDirectory), current);
+        Actions = new FleetSessionActions(fleet, profile);
+        SessionActions = new SessionActions(fleet, home ?? fleet.Services.LocalHome ?? new HarnessHome(Environment.CurrentDirectory), current, profile);
         Dashboard = new DashboardViewModel(fleet, gui, SessionActions, current);
         Dashboard.ActionReported += toast;
         Notifications = new NotificationCenterViewModel(fleet, (machine, session) => Dashboard.Find(machine, session)?.Title) { Toast = toast };
@@ -84,13 +85,12 @@ public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposa
 
     public WorkspacePages Pages { get; } = new();
 
-    /** Opens the folder picker used by path-based host pages (Git). */
-    public Func<Task<string?>>? FolderPicker { get; set; }
+    /** Opens a directory picker on the page's machine: (machine, current path) → the chosen directory, or null when cancelled. */
+    public Func<string, string?, Task<string?>>? FolderPicker { get; set; }
     public Func<string, string, EditorOpenWithViewModel>? CreateEditorPicker { get; set; }
 
-    private string? GitWorkspaceMachine { get; set; }
-
-    private string? GitWorkspacePath { get; set; }
+    private Task<string?> PickFolderAsync(string machine, string? current)
+        => FolderPicker?.Invoke(machine, current) ?? Task.FromResult<string?>(null);
 
     /** Machine management, shared by its workspace page and the machine page navigation. */
     public MachinesViewModel Machines { get; }
@@ -221,9 +221,10 @@ public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposa
         if (entry is null)
             return;
         _pendingOpen = null;
-        var context = _pageContext?.Invoke() ?? new WorkspacePageContext(ActiveSession?.Machine, ActiveSession?.Card.ProjectPath);
-        if (entry.Id == WorkspacePages.Git && GitWorkspacePath is { Length: > 0 } explicitGitPath)
-            context = new(GitWorkspaceMachine ?? context.Machine, explicitGitPath);
+        // 正在查看的会话决定页面的机器与目录; 没有会话在眼前时才问调用方(当前聊天会话)。
+        var context = ActiveSession is { } active
+            ? new WorkspacePageContext(active.Machine, active.Card.ProjectPath)
+            : _pageContext?.Invoke() ?? new WorkspacePageContext(null, null);
         if (entry.Create(context) is not { } content)
             return;
         ActivePage = entry;
@@ -249,6 +250,7 @@ public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposa
 
     /**
      * The pages this module contributes: files and Git on the machine and project of the session in view (this computer's home directory from the dashboard), and machine management.
+     * Their path follows that session, and "打开" picks another directory on that same machine.
      * Files and Git need the host capabilities fs.transfer and git.inspect; a new session asked for from a Git worktree opens the new-session form in that worktree.
      */
     public void RegisterHostPages(Geometry filesIcon, Geometry gitIcon, Geometry machinesIcon)
@@ -264,7 +266,8 @@ public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposa
                     if (files.OpenWith is not null) await files.OpenWith.RefreshAsync();
                 }
                 return files;
-            })));
+            },
+            folderPicker: PickFolderAsync)));
         Pages.RegisterDefault(1, new WorkspacePageEntry(WorkspacePages.Git, "Git", gitIcon, context => new HostPageViewModel(
             Fleet, "Git", GitProtocol.Capability, context.Machine ?? MachineSpec.LocalName, context.ProjectPath ?? "",
             async (host, machine, path, style) =>
@@ -274,8 +277,7 @@ public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposa
                 await git.RefreshAsync();
                 return git;
             },
-            folderPicker: () => FolderPicker?.Invoke() ?? Task.FromResult<string?>(null),
-            pathSelected: (machine, path) => (GitWorkspaceMachine, GitWorkspacePath) = (machine, path))));
+            folderPicker: PickFolderAsync)));
         Pages.RegisterDefault(2, new WorkspacePageEntry(WorkspacePages.Machines, "机器", machinesIcon, _ => _machinesPage ??= new(Machines)));
     }
 

@@ -670,6 +670,7 @@ public sealed class PluginGuiExtensibilityTests
     private static async Task InstallViaMarketAsync(MainWindow window, string dllPath, string package)
     {
         var viewModel = window.ViewModel!;
+        var pagesBefore = viewModel.Workspace.Pages.Available.Count;
         viewModel.ShowMarketCommand.Execute(null);
         await GuiTestEnvironment.WaitForAsync(viewModel.Preferences.Plugins, () => viewModel.Preferences.Plugins.Count > 0);
         Render(window);
@@ -677,6 +678,9 @@ public sealed class PluginGuiExtensibilityTests
         await viewModel.Preferences.AddPluginCommand.ExecuteAsync(null);
         await GuiTestEnvironment.WaitForAsync(viewModel.Preferences.Plugins,
             () => viewModel.Preferences.Plugins.Any(row => row.Package == package && row.Enabled));
+        // 界面贡献在插件行"已启用"之后才由激活流程挂上: 页面列表的更新晚一步, 不能立即断言。
+        await GuiTestEnvironment.WaitForAsync(viewModel.Workspace.Pages.Available,
+            () => viewModel.Workspace.Pages.Available.Count > pagesBefore);
     }
 
     private static IReadOnlyList<Button> MarketRowButtons(Window window, string package)

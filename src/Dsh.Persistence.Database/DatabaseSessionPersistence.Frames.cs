@@ -19,16 +19,18 @@ public sealed partial class DatabaseSessionPersistence
      */
     public int ImportFrom(string jsonlRoot, Action<string>? progress = null)
     {
-        using var source = new JsonlSessionPersistence(jsonlRoot, warn: Warn);
         var imported = 0;
-        foreach (var snapshot in source.List())
+        foreach (var snapshot in SessionLogFile.List(jsonlRoot))
         {
             if (RowExists(snapshot.Header.Id))
                 continue;
+            var path = JsonlLayout.LogPath(jsonlRoot, snapshot.Header.Cwd, snapshot.Header.Id, JsonlCompression.Zstd);
+            if (!File.Exists(path))
+                path = JsonlLayout.LogPath(jsonlRoot, snapshot.Header.Cwd, snapshot.Header.Id, JsonlCompression.None);
             // Zstd 日志走帧视图(原样字节); 明文日志没有帧, 退回"读事件 + 同一套切帧规则"。
-            var frames = source.TryReadLogFrames(snapshot.Header.Id)
+            var frames = SessionLogFile.ReadFrames(path)
                 ?? SessionLogFrames.FromEvents(snapshot.Header, snapshot.InheritedEventCount,
-                    ReadAllEvents(source, snapshot.Header.Id), WriteBatch.MaxPlaintextBytes, PackChunks);
+                    SessionLogFile.ReadAllEvents(path, Warn), WriteBatch.MaxPlaintextBytes, PackChunks);
             InsertLog(frames, generation: 0);
             imported += 1;
             progress?.Invoke($"imported \"{snapshot.Header.Id}\": {frames.TotalEventCount} event(s)");
@@ -234,12 +236,6 @@ public sealed partial class DatabaseSessionPersistence
         }
     }
 
-    /** 明文日志没有帧视图时退回事件读取(切帧仍走共享的 `SessionLogFrames.FromEvents`)。 */
-    private static IReadOnlyList<SessionEvent> ReadAllEvents(JsonlSessionPersistence source, SessionId id)
-    {
-        using var handle = source.Open(id, SessionAccess.Read);
-        return handle.Read();
-    }
 }
 
 

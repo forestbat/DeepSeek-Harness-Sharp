@@ -1,6 +1,6 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
-using Dsh.Account;
+using Dsh.Core;
 
 namespace Dsh.Gui.ViewModels;
 
@@ -105,8 +105,9 @@ public sealed partial class AccountPanelViewModel : ObservableObject
             var profile = await _service.GetProfileAsync(cancellationToken);
             if (profile is null)
             {
-                if (Stage != AccountPhase.Failed)
-                    Stage = AccountPhase.SignedOut;
+                // 拉不到资料时以服务的判断为准: 它已经把"没有授权/授权被拒"落成 SignedOut.
+                if (_service.Snapshot.Phase != AccountPhase.Failed)
+                    Stage = _service.Snapshot.Phase;
                 ResetProfile();
                 return;
             }
@@ -222,13 +223,16 @@ public sealed partial class AccountPanelViewModel : ObservableObject
         Status = _service.OpenPlatformPage(page) ? "" : "无法打开浏览器，请手动访问 platform.deepseek.com";
     }
 
+    /**
+     * 阶段直接照搬服务: 有授权就是已登录, 资料要等 RefreshAsync 去拉.
+     * 不能因为"还没拉到资料"就改判未登录 —— 那会让重启后的窗口一直显示"登录到 DeepSeek",
+     * 用户会以为登录态没保存下来.
+     */
     private void SyncFromService()
     {
         if (_service is null)
             return;
-        Stage = _service.Snapshot.Phase == AccountPhase.SignedIn && _service.Snapshot.Profile is null
-            ? AccountPhase.SignedOut
-            : _service.Snapshot.Phase;
+        Stage = _service.Snapshot.Phase;
     }
 
     private void ApplyProfile(AccountProfile profile)

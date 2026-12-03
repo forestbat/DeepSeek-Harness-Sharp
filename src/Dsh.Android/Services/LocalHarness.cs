@@ -1,4 +1,5 @@
 using Dsh.Boot;
+using Dsh.Core;
 using Dsh.Gui.Shared.Mobile;
 using Dsh.Host;
 using Dsh.RemoteHost;
@@ -50,8 +51,8 @@ public sealed class LocalHarness(MachineStore machines, LocalAgentStore store, F
     public bool Running => State == MobileConnectionState.Connected;
 
     /** 本机 harness 的账号服务; 未启动或插件没组合出来时为 null。 */
-    public Dsh.Account.IAccountService? Account
-        => _app?.Ctx.Get<Dsh.Account.IAccountService>(Dsh.Account.IAccountService.ServiceName, false);
+    public IAccountService? Account
+        => _app?.Ctx.Get<IAccountService>(IAccountService.ServiceName, false);
 
     public void Start() => _ = StartAsync();
 

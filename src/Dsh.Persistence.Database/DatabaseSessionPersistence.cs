@@ -430,16 +430,13 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
         var row = ReadRow(id);
         if (row is null || fold.Nodes.Count == 0)
             return;
-        // 检查点声明的条数不得超过**已落盘**条数: 恢复出来的会话常带着一条尚未落盘的内存事件
-        // (比如 session/end-seed 标记), 写成 fold.TotalEvents 会让读侧的 Fits 判死(声明 > 日志)。
-        // 节点若指向未落盘的事件, 这份检查点就整份不写。
         // 检查点只能描述**已落盘**的事件: 恢复出来的会话常带着尚未落盘的内存事件(合成收尾、end-seed 标记),
-        // 折进去的节点会指向日志之外。这类检查点整份不写 —— 宿主落盘尾部之后的下一份才有效。
-        var durable = row.DurabilitySeq;
-        if (fold.TotalEvents > durable || fold.Nodes.Any(node => node >= durable))
+        // 折进去的节点会指向日志之外。按已落盘条数裁掉那一截(与 JSONL 后端同一个 `ClipTo`) ——
+        // 整份丢弃会让"每次恢复都白折一遍"(库这边冷开就是整份重折), 而裁过的那段仍然有效。
+        if (fold.ClipTo(row.DurabilitySeq) is not { } durable)
             return;
-        var nodes = SurfaceFoldCodec.EncodeNodes(fold.Nodes);
-        var meta = SurfaceFoldCodec.EncodeMeta(fold);
+        var encodedNodes = SurfaceFoldCodec.EncodeNodes(durable.Nodes);
+        var meta = SurfaceFoldCodec.EncodeMeta(durable);
         Store.Admin(connection => connection.Execute(
             "INSERT OR REPLACE INTO surface_fold(session_id, generation, event_count, replace_generation, nodes, fold_meta, updated_at) " +
             "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -448,9 +445,9 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
                 statement.BindText(1, id.Value);
                 statement.BindInt(2, row.Generation);
                 // 记的是**折叠进度**, 不是日志总长: 部分检查点读回来从折到的地方接着折。
-                statement.BindInt(3, fold.TotalEvents);
-                statement.BindInt(4, fold.ReplaceGeneration);
-                statement.BindBlob(5, nodes);
+                statement.BindInt(3, durable.TotalEvents);
+                statement.BindInt(4, durable.ReplaceGeneration);
+                statement.BindBlob(5, encodedNodes);
                 // 与 JSONL 的 `.surface` 第三帧同一份编码: 同一份检查点在两个后端之间可以互换。
                 statement.BindBlob(6, meta);
                 statement.BindInt(7, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());

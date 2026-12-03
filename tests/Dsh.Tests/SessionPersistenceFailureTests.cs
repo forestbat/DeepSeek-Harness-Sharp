@@ -42,7 +42,7 @@ public sealed class SessionPersistenceFailureTests : IDisposable
         // 而不是在每条事件上各撞一次。
         using var persistence = new JsonlSessionPersistence(_root, compression: JsonlCompression.None,
             writeBatch: new JsonlWriteBatch(MaxEvents: 4, Interval: TimeSpan.FromHours(1)));
-        using var wiring = PersistencePlugin.WirePersistence(ctx, persistence);
+        using var wiring = Dsh.Persistence.PersistenceWiring.WirePersistence(ctx, persistence);
         var session = CreateSession();
 
         AppendAndPublish(ctx, session, new TurnStartPayload(1));
@@ -78,7 +78,7 @@ public sealed class SessionPersistenceFailureTests : IDisposable
     {
         var ctx = new Context(LoggingSetup.Create(new LoggingOptions { Level = "Debug" }));
         using var persistence = new JsonlSessionPersistence(_root, compression: JsonlCompression.None);
-        using var wiring = PersistencePlugin.WirePersistence(ctx, persistence);
+        using var wiring = Dsh.Persistence.PersistenceWiring.WirePersistence(ctx, persistence);
         var session = CreateSession();
 
         AppendAndPublish(ctx, session, new TurnStartPayload(1));
@@ -101,7 +101,7 @@ public sealed class SessionPersistenceFailureTests : IDisposable
         using var logging = LoggingSetup.Create(new LoggingOptions { Level = "Debug" });
         var ctx = new Context(logging);
         using var persistence = new JsonlSessionPersistence(_root, compression: JsonlCompression.None);
-        using var wiring = PersistencePlugin.WirePersistence(ctx, persistence);
+        using var wiring = Dsh.Persistence.PersistenceWiring.WirePersistence(ctx, persistence);
         var session = CreateSession();
 
         // 先把会话写出一条事件, 接线顺带把发号票接上。
@@ -128,7 +128,7 @@ public sealed class SessionPersistenceFailureTests : IDisposable
         using var logging = LoggingSetup.Create(new LoggingOptions { Level = "Debug" });
         var ctx = new Context(logging);
         using var persistence = new JsonlSessionPersistence(_root, compression: JsonlCompression.None);
-        using var wiring = PersistencePlugin.WirePersistence(ctx, persistence);
+        using var wiring = Dsh.Persistence.PersistenceWiring.WirePersistence(ctx, persistence);
         var session = CreateSession();
 
         AppendAndPublish(ctx, session, new TurnStartPayload(1));
@@ -168,7 +168,7 @@ public sealed class SessionPersistenceFailureTests : IDisposable
         var ctx = new Context(logging);
         using var persistence = new JsonlSessionPersistence(_root, compression: JsonlCompression.None,
             writeBatch: new JsonlWriteBatch(MaxEvents: 4, Interval: TimeSpan.FromHours(1)));
-        using var wiring = PersistencePlugin.WirePersistence(ctx, persistence);
+        using var wiring = Dsh.Persistence.PersistenceWiring.WirePersistence(ctx, persistence);
         var session = CreateSession();
 
         AppendAndPublish(ctx, session, new TurnStartPayload(1));
@@ -202,7 +202,7 @@ public sealed class SessionPersistenceFailureTests : IDisposable
     {
         var ctx = new Context(LoggingSetup.Create(new LoggingOptions { Level = "Debug" }));
         using var persistence = new JsonlSessionPersistence(_root, compression: JsonlCompression.Zstd);
-        using var wiring = PersistencePlugin.WirePersistence(ctx, persistence);
+        using var wiring = Dsh.Persistence.PersistenceWiring.WirePersistence(ctx, persistence);
         var session = CreateSession();
 
         AppendAndPublish(ctx, session, new TurnStartPayload(1));

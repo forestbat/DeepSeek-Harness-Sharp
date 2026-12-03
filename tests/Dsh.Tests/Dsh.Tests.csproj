@@ -77,7 +77,8 @@
     <ProjectReference Include="..\..\src\Dsh.Toon\Dsh.Toon.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Compaction\Dsh.Compaction.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Interaction\Dsh.Interaction.csproj" />
-    <ProjectReference Include="..\..\src\Dsh.Persistence\Dsh.Persistence.csproj" />
+    <ProjectReference Include="..\..\src\Dsh.Persistence.File\Dsh.Persistence.File.csproj" />
+    <ProjectReference Include="..\..\src\Dsh.Persistence.Database\Dsh.Persistence.Database.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Subagent\Dsh.Subagent.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Tools\Dsh.Tools.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Boot\Dsh.Boot.csproj" />

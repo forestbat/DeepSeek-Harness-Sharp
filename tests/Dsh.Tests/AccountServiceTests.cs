@@ -213,6 +213,56 @@ public sealed class AccountServiceTests
     }
 
 
+    /** 重启后构造的服务立刻就是"已登录": 授权在盘上, 不该等用户再登录一次才显示账号。 */
+    [Fact]
+    public void NewService_RestoresSignedInPhaseFromTheStoredGrant()
+    {
+        using var home = new AccountTempHome();
+        new AccountStore(home.Home).WriteGrant(new AccountGrant(1, "grant-token", Origin));
+
+        using var service = new AccountService(new Context(), Config(), home.Home,
+            new AccountHttpHandler(_ => AccountHttpHandler.Json("{}")), _ => true);
+
+        Assert.Equal(AccountPhase.SignedIn, service.Snapshot.Phase);
+        Assert.Equal("grant-token", service.TryGetToken(new Uri(AccountConfig.DefaultInferenceOrigin)));
+    }
+
+    /** 没有授权(或被别的签发者作废)时照旧是未登录, 不能凭空显示已登录。 */
+    [Fact]
+    public void NewService_WithoutAUsableGrant_StaysSignedOut()
+    {
+        using var home = new AccountTempHome();
+        new AccountStore(home.Home).WriteGrant(new AccountGrant(1, "grant-token", "https://other.test"));
+
+        using var service = new AccountService(new Context(), Config(), home.Home,
+            new AccountHttpHandler(_ => AccountHttpHandler.Json("{}")), _ => true);
+
+        Assert.Equal(AccountPhase.SignedOut, service.Snapshot.Phase);
+    }
+
+    /** 推理侧订阅登录态用的就是账号服务那一个 Changed: 登录/退出都必须通知到它。 */
+    [Fact]
+    public async Task InferenceCredential_Changed_FollowsLoginAndLogout()
+    {
+        using var home = new AccountTempHome();
+        var ctx = new Context();
+        var handler = new AccountHttpHandler(_ => AccountHttpHandler.Json(AccountHttpHandler.Envelope(
+            """{"id":"u-1","mobile":"13812345678","id_profile":{"name":"小明"}}""")));
+        using var service = new AccountService(ctx, Config(), home.Home, handler, _ => true);
+        var credentials = ctx.Get<IInferenceCredentials>(IInferenceCredentials.ServiceName)!;
+        var changes = 0;
+        credentials.Changed += () => changes++;
+
+        await service.SignOutAsync();
+        Assert.True(changes > 0);
+
+        var before = changes;
+        new AccountStore(home.Home).WriteGrant(new AccountGrant(1, "grant-token", Origin));
+        Assert.NotNull(await service.GetProfileAsync(TestContext.Current.CancellationToken));
+        Assert.True(changes > before);
+    }
+
+
     private static async Task WaitForAsync(Func<bool> condition)
     {
         for (var attempt = 0; attempt < 400 && !condition(); attempt++)

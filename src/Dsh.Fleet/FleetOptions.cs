@@ -1,4 +1,5 @@
 using Dsh.Runtime;
+using Dsh.Workspace;
 
 namespace Dsh.Fleet;
 
@@ -37,6 +38,9 @@ public sealed record FleetOptions
     public TimeSpan HeartbeatInterval { get; init; } = DefaultHeartbeatInterval;
 
     public TimeSpan HeartbeatTimeout { get; init; } = DefaultHeartbeatTimeout;
+
+    /** 连续失败(建连报错或心跳超时)达到该次数就停止重连, 0 表示不限; 由 settings.yaml 的 fleet.reconnect.max_attempts 提供。 */
+    public int ReconnectMaxAttempts { get; init; } = ReconnectSettings.DefaultMaxAttempts;
 
     public Func<MachineSpec, CancellationToken, Task>? StartLocalHost { get; init; }
 

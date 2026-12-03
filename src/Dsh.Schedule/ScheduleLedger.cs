@@ -20,6 +20,10 @@ public sealed class ScheduleLedger
         var ledger = new ScheduleLedger();
         foreach (var sessionEvent in session.SnapshotEvents(Math.Max(session.InheritedEventCount, session.ResidentFrom)))
         {
+            // 先按类型筛: 负载是惰性回读的, 全驻留的百万条会话上"每条取一次 Data"要 20s 以上
+            // (agent 创建时 Arming 会走这里, 于是每次打开会话都付一遍)。
+            if (sessionEvent.Type != ScheduleChangePayload.EventType)
+                continue;
             if (sessionEvent.Data is ScheduleChangePayload payload)
                 ledger.Apply(payload.Change);
         }

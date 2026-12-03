@@ -33,22 +33,35 @@ public sealed partial class RemoteFolderPickerViewModel(IWorkspaceFiles files) :
             return;
         Busy = true;
         Status = null;
+        var start = string.IsNullOrWhiteSpace(target) ? RemotePaths.Home : target;
+        var failure = await TryLoadAsync(start);
+        // 会话记录的目录可能不在这台机器上(例如跨平台的残留路径): 退回家目录让用户自己往下走。
+        if (failure is not null && start != RemotePaths.Home)
+        {
+            Status = failure;
+            failure = await TryLoadAsync(RemotePaths.Home);
+        }
+        if (failure is not null)
+            Status = failure;
+        Busy = false;
+    }
+
+    /** 加载一层目录; 失败时返回错误文本, 成功返回 null。 */
+    private async Task<string?> TryLoadAsync(string target)
+    {
         try
         {
-            var listing = await files.ListDirectoryAsync(string.IsNullOrWhiteSpace(target) ? RemotePaths.Home : target);
+            var listing = await files.ListDirectoryAsync(target);
             _parent = listing.Parent;
             Path = listing.Path;
             Directories.Clear();
             foreach (var entry in listing.Entries.Where(item => item.IsDirectory))
                 Directories.Add(entry);
+            return null;
         }
         catch (Exception error)
         {
-            Status = error.Message;
-        }
-        finally
-        {
-            Busy = false;
+            return error.Message;
         }
     }
 

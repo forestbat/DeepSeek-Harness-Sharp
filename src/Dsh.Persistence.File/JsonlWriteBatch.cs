@@ -17,10 +17,11 @@ namespace Dsh.Persistence;
  */
 public readonly record struct JsonlWriteBatch(int MaxEvents, TimeSpan Interval)
 {
-    public const int DefaultMaxEvents = 20_000;
+    /** 条数与明文字节上限与数据库后端共用一份(见 `SessionFrameWriter`), 只有时间上限是文件特有的。 */
+    public const int DefaultMaxEvents = SessionFrameWriter.DefaultMaxEvents;
 
     /** 1 MB: 128 条 8 KB 的工具输出、或 ~2,000 条普通事件落成一帧; 见 plans/帧粒度调粗-2026-11-19.md 的参数扫描。 */
-    public const int DefaultMaxPlaintextBytes = 1024 * 1024;
+    public const int DefaultMaxPlaintextBytes = SessionFrameWriter.DefaultMaxPlaintextBytes;
 
     public static readonly TimeSpan DefaultInterval = TimeSpan.FromMilliseconds(100);
 

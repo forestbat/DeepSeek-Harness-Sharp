@@ -69,7 +69,9 @@ internal sealed class JsonlSessionHandle(
         }
 
         // 要一个窗口就走缺页重读: 解压命中帧即可, 不必把整份日志展开成事件数组。
-        if (length is { } window && window < int.MaxValue && offset > 0
+        // offset 从 0 起同样要走这条路: 打开会话时的"表头那一页"(from=0, maxEvents=1)如果落到下面的整份读,
+        // 就是为一个事件解析 383MB 日志(实测 4.8s), 而它在每次打开里都要付一遍。
+        if (length is { } window && window < int.MaxValue
             && storage.TryReadWindow(path, Id, offset, (int)window) is { } windowed)
         {
             // 窗口已按 [offset, offset + window) 过滤过, 这里不能再按绝对 offset 切一遍。

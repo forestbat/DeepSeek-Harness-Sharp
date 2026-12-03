@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using Avalonia.Threading;
 using Dsh.Fleet;
 using Dsh.Gui.Services;
 using Dsh.Gui.ViewModels;
@@ -24,7 +25,7 @@ public sealed class SessionOpenCostBenchTests
     /** 覆盖不同量级: 百万条级、二十万条级、十万条级与一份中等会话。 */
     private static readonly string[] Candidates =
     [
-        "345b074a-52b8-456d-8f38-ce2db04d2eb4",
+        "1a2c40ac-67e9-4c26-84d8-fc956032cbc8",
         "455709ad-3305-4270-85e6-483aa60b673e",
         "b596a42c-76e4-43de-9a1c-b145da1f5806",
         "32f77636-0564-4ad1-8371-722c834032fb",
@@ -42,8 +43,8 @@ public sealed class SessionOpenCostBenchTests
         report.AppendLine("口径: 宿主与 GUI 客户端同进程(进程内监听), 内存是两者之和; 生产里宿主是独立进程。");
         report.AppendLine("冷开 = 本进程第一次打开这份日志(含一次性的帧正形与索引重建); 温开 = 紧接着再打开一次(索引与解析缓存已热)。");
         report.AppendLine();
-        report.AppendLine("| 会话 | 日志 | 事件数 | 冷开 | 温开 | 投影(GUI) | 进程常驻(冷开前→冷开后) | 托管堆增加 |");
-        report.AppendLine("| --- | --- | --- | --- | --- | --- | --- | --- |");
+        report.AppendLine("| 会话 | 日志 | 事件数 | 冷开 | 温开 | 投影(GUI) | 首屏/可输入/最长卡顿 | 进程常驻(冷开前→冷开后) | 托管堆增加 |");
+        report.AppendLine("| --- | --- | --- | --- | --- | --- | --- | --- | --- |");
 
         var measured = 0;
         foreach (var candidate in Candidates)
@@ -94,6 +95,7 @@ public sealed class SessionOpenCostBenchTests
         HostChatSession? coldChat = null;
         var projectionMs = -1L;
         long projectionHeap = 0;
+        OpenCostResult? cost = null;
         var events = 0;
         await HeadlessGui.RunAsync(async () =>
         {
@@ -103,8 +105,16 @@ public sealed class SessionOpenCostBenchTests
             var heapBeforeProjection = GC.GetTotalMemory(forceFullCollection: true);
             var projection = Stopwatch.StartNew();
             var viewModel = new MainViewModel(gui.App, coldChat);
+            // 投影是分帧的(每 120 ms 让一帧出去): 构造返回时整段历史还没进完, 所以要等到收尾打点出现为止 ——
+            // 那一个打点就是"整段重放结束"的判据, 拿它算投影总时长才和旧口径可比。
+            while (projection.Elapsed < TimeSpan.FromMinutes(5) && viewModel.LastOpenCost is null)
+            {
+                Dispatcher.UIThread.RunJobs();
+                await Task.Delay(1);
+            }
             projection.Stop();
             projectionMs = projection.ElapsedMilliseconds;
+            cost = viewModel.LastOpenCost;
             projectionHeap = GC.GetTotalMemory(forceFullCollection: true) - heapBeforeProjection;
             Assert.NotEmpty(viewModel.Messages);
         });
@@ -119,8 +129,12 @@ public sealed class SessionOpenCostBenchTests
         });
 
         coldChat?.Dispose();
+        var marks = cost is { } value
+            ? $"vp={value.ViewportMs} fp={value.FirstPaintMs} int={value.InteractiveMs} stall={value.StallMs} total={value.TotalMs}"
+            : "-/-/-";
         return $"| {probe.Id.Value[..8]} | {logMb}MB | {events} | {cold.ElapsedMilliseconds}ms | {warm.ElapsedMilliseconds}ms "
-            + $"| {projectionMs}ms | {(residentAfter - residentBefore) / Megabyte}MB | {(heapAfter - heapBefore) / Megabyte}MB "
+            + $"| {projectionMs}ms | {marks} "
+            + $"| {(residentAfter - residentBefore) / Megabyte}MB | {(heapAfter - heapBefore) / Megabyte}MB "
             + $"(投影 {projectionHeap / Megabyte}MB) |";
     }
 }

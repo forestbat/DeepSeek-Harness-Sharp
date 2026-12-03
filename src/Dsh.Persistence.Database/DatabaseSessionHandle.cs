@@ -7,8 +7,8 @@ namespace Dsh.Persistence.Database;
 public sealed record DatabaseWriteBatch(int MaxEvents, int MaxPlaintextBytes, TimeSpan Interval)
 {
     public static DatabaseWriteBatch Default { get; } = new(
-        MaxEvents: JsonlWriteBatch.DefaultMaxEvents,
-        MaxPlaintextBytes: JsonlWriteBatch.DefaultMaxPlaintextBytes,
+        MaxEvents: SessionFrameWriter.DefaultMaxEvents,
+        MaxPlaintextBytes: SessionFrameWriter.DefaultMaxPlaintextBytes,
         Interval: TimeSpan.FromMilliseconds(5));
 }
 

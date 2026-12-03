@@ -9,6 +9,8 @@ using Dsh.Core;
 using Dsh.Gui.Services;
 using Dsh.Gui.ViewModels;
 using Dsh.RemoteHost;
+// Dsh.Gui.Services 里有同名记录(远端模型选择), 这里要的是安卓本地模型配置。
+using LocalModelProfile = Dsh.Android.Services.LocalModelProfile;
 
 namespace Dsh.Android.ViewModels;
 
@@ -795,7 +797,7 @@ public sealed partial class MobileShellViewModel : ObservableObject, IAsyncDispo
     private bool _isSigningIn;
 
     /** 本机 host 里的账号服务; 手机不自己实现登录, 直接用 harness 那套 PKCE。 */
-    private Dsh.Account.IAccountService? LocalAccount => _local?.Account;
+    private IAccountService? LocalAccount => _local?.Account;
 
     private bool CanSignIn() => !IsSigningIn && _local is not null;
 
@@ -851,10 +853,10 @@ public sealed partial class MobileShellViewModel : ObservableObject, IAsyncDispo
         }
         AccountStatus = account.Snapshot switch
         {
-            { Phase: Dsh.Account.AccountPhase.SignedIn } snapshot
+            { Phase: AccountPhase.SignedIn } snapshot
                 => snapshot.Profile?.MaskedContact is { Length: > 0 } contact ? $"已登录 · {contact}" : "已登录",
-            { Phase: Dsh.Account.AccountPhase.WaitingBrowser } => "等待浏览器里完成登录…",
-            { Phase: Dsh.Account.AccountPhase.Failed } snapshot => $"登录失败：{snapshot.FailureCode}",
+            { Phase: AccountPhase.WaitingBrowser } => "等待浏览器里完成登录…",
+            { Phase: AccountPhase.Failed } snapshot => $"登录失败：{snapshot.FailureCode}",
             _ => "未登录",
         };
         SignInCommand.NotifyCanExecuteChanged();

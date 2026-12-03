@@ -283,8 +283,10 @@ public sealed class RemoteHostReaderInitializationTests
         public IRemoteNetworkBackend? Network => backend.Network;
         public Task<HostInfo> InfoAsync(CancellationToken ct) => backend.InfoAsync(ct);
         public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken ct) => backend.Session.ListSessionsAsync(ct);
-        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken ct) => backend.Session.CreateSessionAsync(cwd, ct);
-        public Task<RemoteSessionSummary> ResumeSessionAsync(string id, CancellationToken ct) => backend.Session.ResumeSessionAsync(id, ct);
+        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken ct)
+            => backend.Session.CreateSessionAsync(cwd, route, provider, ct);
+        public Task<RemoteSessionSummary> ResumeSessionAsync(string id, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken ct)
+            => backend.Session.ResumeSessionAsync(id, route, provider, ct);
         public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string id, long fromEvent, int maxEvents, CancellationToken ct) => backend.Session.GetSessionSnapshotAsync(id, fromEvent, maxEvents, ct);
         public Task SendMessageAsync(string id, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken ct) => backend.Session.SendMessageAsync(id, text, images, ct);
         public Task InterruptAsync(string id, CancellationToken ct) => backend.Session.InterruptAsync(id, ct);

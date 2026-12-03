@@ -124,8 +124,91 @@ public sealed class SessionFoldCheckpointTests : IDisposable
         Assert.Equal("deepseek-chat", windowed.RequestContext()?.Model);
     }
 
-    /** 检查点里的页号: 同一个页内不重复写, 跨页才写一次。 */
+    /**
+     * 检查点折过的那几条, 窗口重放时**不得再折一次**。
+     *
+     * 检查点折到日志末尾, 尾窗常驻的又是同一批事件 —— 两者本来重叠。以前的 `ValidateNext` 不看
+     * "这条已经折过", 于是把一条**早期的** `session/revert` 折到已经长到末尾的表面上: 它声明的
+     * `replace` 区间是当时的, 与现在的表面末尾对不上, 恢复整份会话直接失败
+     * ("must cover [...] back from seq ...")。用户看到的是这份日志从此打不开。
+     */
     [Fact]
+    public void WindowedRestore_DoesNotRefoldEventsTheCheckpointAlreadyCovered()
+    {
+        using var persistence = new JsonlSessionPersistence(_root, compression: JsonlCompression.Zstd);
+        var header = NewHeader();
+        using var handle = persistence.Create(header);
+        var session = Session.Create(header.Id, header: header);
+        session.AttachSequencer(handle.Sequencer);
+        // 第 1 回合: 一条用户消息; 第 2 回合: 再来一条, 然后把它回退掉(replace 覆盖到那一轮为止)。
+        handle.Append([
+            session.Append(new TurnStartPayload(1)),
+            session.Append(new UserMessagePayload(MessageFactory.CreateUserText("第一个问题")), new SurfaceOp.Append()),
+            session.Append(new TurnEndPayload(1, new TurnEndReason.Completed())),
+        ]);
+        var reverted = session.Append(new UserMessagePayload(MessageFactory.CreateUserText("第二个问题")), new SurfaceOp.Append());
+        handle.Append([reverted, session.Append(new TurnEndPayload(2, new TurnEndReason.Completed()))]);
+        handle.Append([session.Append(new SessionRevertPayload(reverted.Seq, "改主意了"), new SurfaceOp.Replace(reverted.Seq, reverted.Seq))]);
+        // 回退之后继续写: 表面末尾因此远远超过那次回退覆盖的区间。
+        for (var turn = 3; turn <= 12; turn += 1)
+        {
+            handle.Append([
+                session.Append(new TurnStartPayload(turn)),
+                session.Append(new UserMessagePayload(MessageFactory.CreateUserText($"第 {turn} 个问题")), new SurfaceOp.Append()),
+                session.Append(new TurnEndPayload(turn, new TurnEndReason.Completed())),
+            ]);
+        }
+        handle.Flush();
+        // 整份恢复并写完检查点(与 SessionRestore 走同一条路), 之后重开就只剩尾窗 + 检查点。
+        using (var reader = persistence.Open(header.Id, SessionAccess.Read))
+        {
+            var full = SessionRestore.Restore(header.Id, persistence, reader);
+            _ = full.DeriveMessages();
+        }
+        Assert.NotNull(persistence.TryLoadSurfaceFold(header.Id));
+
+        // 尾窗覆盖到那条回退事件(窗口重放会再次经过它), 检查点也已折过它: 以前在这里抛。
+        var paged = persistence.TryOpenWindow(header.Id, tailEvents: (int)(session.Seq - reverted.Seq + 2))!.Value;
+        var adopted = persistence.TryLoadSurfaceFold(header.Id);
+        using var reopened = persistence.Open(header.Id, SessionAccess.Read);
+        var windowed = Session.FromWindow(header.Id, paged, reopened.Header, 0, adopted);
+        windowed.AssertFullyFolded();
+        // 回退仍然生效: 被收掉的那条消息不在消息序列里。
+        var messages = windowed.DeriveMessages();
+        Assert.DoesNotContain(messages, message => message.Content.OfType<TextBlock>().Any(block => block.Text == "第二个问题"));
+        Assert.Contains(messages, message => message.Content.OfType<TextBlock>().Any(block => block.Text == "第一个问题"));
+    }
+
+    /**
+     * 越界的检查点按已落盘条数裁掉, 而不是整份不写。
+     *
+     * 恢复时补的收尾事件还在内存里: 照原样写下去, 节点指向日志之外、声明条数多于日志。
+     * 两个后端都按同一个 `ClipTo` 裁 —— 整份丢弃的后果是"每次恢复都白折一遍", 而库那边冷开就是整份重折。
+     */
+    [Fact]
+    public void OvershootingCheckpoint_IsClippedToTheDurableTail()
+    {
+        var header = NewHeader();
+        var session = Session.Create(header.Id, header: header);
+        for (var turn = 1; turn <= 3; turn += 1)
+        {
+            session.Append(new TurnStartPayload(turn));
+            session.Append(new UserMessagePayload(MessageFactory.CreateUserText($"问题 {turn}")), new SurfaceOp.Append());
+        }
+        _ = session.DeriveMessages();
+        var fold = session.FoldSnapshot()!;
+        var stored = fold.TotalEvents - 2;
+        var clipped = fold.ClipTo(stored);
+        Assert.NotNull(clipped);
+        Assert.Equal(stored, clipped!.TotalEvents);
+        Assert.All(clipped.Nodes, seq => Assert.InRange(seq, 0, stored - 1));
+        Assert.Equal([.. fold.Nodes.Where(seq => seq < stored)], clipped.Nodes);
+        // 裁到第一个节点之前就是一个都留不下: 那种日志没有可省的折叠, 不写空检查点。
+        Assert.Null(fold.ClipTo(fold.Nodes[0]));
+        Assert.Null(fold.ClipTo(0));
+    }
+
+    /** 检查点里的页号: 同一个页内不重复写, 跨页才写一次。 */    [Fact]
     public void FoldSnapshotIfDue_WritesOncePerReadPage()
     {
         var header = NewHeader();

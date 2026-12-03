@@ -43,7 +43,27 @@ public static class SessionRestore
         // 只对"本会话自有"的事件补中断收尾; 种子(fork 前缀)是冻结历史, 不在其中(见 InterruptedTurnClosers)。
         var fullClosers = SessionRepair.InterruptedTurnClosers(persisted, handle.InheritedEventCount);
         var events = fullClosers.Count > 0 ? [.. persisted, .. fullClosers] : persisted;
-        return Session.FromRestore(id, events, handle.Header, handle.InheritedEventCount);
+        var restored = Session.FromRestore(id, events, handle.Header, handle.InheritedEventCount);
+        SaveCheckpointAfterFullRestore(persistence, id, restored, handle.Count);
+        return restored;
+    }
+
+    /**
+     * 整份恢复刚把整条日志折完: 趁现在写一次检查点, 下次冷启动就能走窗口化(读尾窗 + 用检查点),
+     * 不必再把整份日志解析一遍。383MB 那份实测: 无检查点 1,305–1,800ms, 有检查点 54–65ms。
+     *
+     * 只在**折叠确实跟到日志末尾**时写(`FoldToEnd`), 其余情形宁可不写: 半截的检查点会让下次
+     * 窗口化打开少一截历史, 而界面上看不出来。至于"恢复时补的收尾事件还没落盘"那一层, 在这里按已落盘条数
+     * 裁掉(`TotalEvents` 与节点都是): 两个后端都要求检查点不得指向日志之外, 库后端更是整份拒收 ——
+     * 裁在这里, 才有同样的一份检查点写下去(否则每次恢复都白折一遍)。
+     */
+    private static void SaveCheckpointAfterFullRestore(
+        ISessionPersistence persistence, SessionId id, Session restored, long storedCount)
+    {
+        if (storedCount <= 0 || !restored.FoldToEnd() || restored.FoldSnapshot() is not { } fold)
+            return;
+        if (fold.ClipTo(storedCount) is { } durable)
+            persistence.SaveSurfaceFold(id, durable);
     }
 
     /** 从日志里补回请求头/上下文(后台): 从尾部往前按页找, 找到就停; 有上限, 找不到就算了(按 Options 走)。 */

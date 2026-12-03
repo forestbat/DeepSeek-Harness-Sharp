@@ -35,8 +35,16 @@ public sealed record DeploySettings
     public string? ServerProxy { get; init; }
 }
 
+/** 断线重连策略: 连续失败(建连报错或心跳超时)达到 MaxAttempts 就停止, 0 表示不限。正常断开不计入。 */
+public sealed record ReconnectSettings
+{
+    public const int DefaultMaxAttempts = 5;
+
+    public int MaxAttempts { get; init; } = DefaultMaxAttempts;
+}
+
 /** The persisted fleet configuration: the SSH and extra local machines (the default local machine is implicit) and the deployment preferences. */
-public sealed record FleetConfig(IReadOnlyList<MachineSpec> Machines, DeploySettings Deploy)
+public sealed record FleetConfig(IReadOnlyList<MachineSpec> Machines, DeploySettings Deploy, ReconnectSettings? Reconnect = null)
 {
     public static FleetConfig Empty { get; } = new([], new DeploySettings());
 

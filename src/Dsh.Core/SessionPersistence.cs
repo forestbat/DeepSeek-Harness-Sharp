@@ -157,6 +157,22 @@ public sealed record SurfaceFoldSnapshot(
     /** 快照只对"日志没变短、事件没变少"的日志有效。 */
     public bool Fits(long logLength, long totalEvents)
         => LogLength <= logLength && TotalEvents <= totalEvents && Nodes.Count <= TotalEvents;
+
+    /**
+     * 把检查点裁到**已落盘**的那一段: 恢复出来的会话常带着还没落盘的内存事件(合成收尾、`session/end-seed`),
+     * 照原样写下去, 节点与条数就会指向日志之外。
+     *
+     * 三个写入方(两个后端 + 恢复路径)都要这一步, 裁法必须一致, 否则同一份检查点在两个后端之间对不上;
+     * 裁完一个节点都不剩时返回 null —— 那种日志没有可省的折叠, 不该落一份空检查点。
+     */
+    public SurfaceFoldSnapshot? ClipTo(long durableEvents)
+    {
+        var totalEvents = Math.Min(TotalEvents, durableEvents);
+        if (totalEvents <= 0)
+            return null;
+        var nodes = Nodes.Where(seq => seq < totalEvents).ToList();
+        return nodes.Count == 0 ? null : this with { Nodes = nodes, TotalEvents = totalEvents };
+    }
 }
 
 /** 折叠检查点的尾部信息: 尾窗里常常没有这两条事件, 带上它们才能少扫一遍前缀。 */

@@ -18,7 +18,8 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\Dsh.Agent\Dsh.Agent.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Core\Dsh.Core.csproj" />
-    <ProjectReference Include="..\..\src\Dsh.Persistence\Dsh.Persistence.csproj" />
+    <ProjectReference Include="..\..\src\Dsh.Persistence.File\Dsh.Persistence.File.csproj" />
+    <ProjectReference Include="..\..\src\Dsh.Persistence.Database\Dsh.Persistence.Database.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Runtime\Dsh.Runtime.csproj" />
   </ItemGroup>
 

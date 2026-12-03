@@ -52,7 +52,7 @@ public static class SessionLogFrameCodec
         var plain = ZstdFrames.DecompressFrame(sliceBytes, frame.Start, frame.End - frame.Start, frame.Start);
         if (envelope.LineStart < 0 || envelope.LineStart + envelope.LineLength > plain.Length)
             throw new FormatException($"envelope #{envelope.Seq} points outside the frame at byte {frame.Start}");
-        var decoded = ChunkRows.DecodeStorageRecordLazy(plain.AsMemory(envelope.LineStart, envelope.LineLength));
+        var decoded = ChunkRows.DecodeStorageRecord(plain.AsMemory(envelope.LineStart, envelope.LineLength));
         foreach (var sessionEvent in decoded)
         {
             if (sessionEvent.Seq == envelope.Seq)
@@ -129,43 +129,47 @@ public static class SessionLogFrameCodec
      * 否则一份"被两个写入者交错写过"的日志会让每一页都读不回来。
      * 只有"前一半已提交、后一半还在前面"这种交错形状才当损伤抛出去。
      */
-    internal static List<SessionEvent> DecodePlain(byte[] plain, long frameStart)
+    internal static List<SessionEvent> DecodePlain(ReadOnlyMemory<byte> plain, long frameStart)
     {
         var events = new List<SessionEvent>();
         long? next = null;
+        var span = plain.Span;
         var lineStart = 0;
-        while (lineStart < plain.Length)
+        while (lineStart < span.Length)
         {
-            var newline = Array.IndexOf(plain, (byte)'\n', lineStart);
+            var newline = span[lineStart..].IndexOf((byte)'\n');
             if (newline < 0)
                 break;
-            var line = plain.AsMemory(lineStart, newline - lineStart);
-            lineStart = newline + 1;
+            // newline 是相对 lineStart 的位置。
+            var line = plain.Slice(lineStart, newline);
+            lineStart += newline + 1;
             if (line.IsEmpty)
                 continue;
-            IReadOnlyList<SessionEvent> decoded;
+            int added;
             try
             {
-                decoded = ChunkRows.DecodeStorageRecordLazy(line);
+                added = ChunkRows.DecodeStorageRecord(line, events);
             }
             catch (Exception error) when (error is not SessionFormatUnsupportedException)
             {
                 throw new FormatException(
                     $"session log frame at byte {frameStart} has an unreadable record: {error.Message}", error);
             }
-            if (decoded.Count == 0)
+            if (added == 0)
                 continue;
-            var firstSeq = decoded[0].Seq;
-            var lastSeq = decoded[^1].Seq;
+            var firstSeq = events[events.Count - added].Seq;
+            var lastSeq = events[^1].Seq;
             if (next is { } expected)
             {
                 if (lastSeq < expected)
+                {
+                    events.RemoveRange(events.Count - added, added);
                     continue;
+                }
                 if (firstSeq != expected)
                     throw new FormatException(
                         $"session log range at byte {frameStart} has out-of-order seq ({expected} -> {firstSeq})");
             }
-            events.AddRange(decoded);
             next = lastSeq + 1;
         }
         return events;

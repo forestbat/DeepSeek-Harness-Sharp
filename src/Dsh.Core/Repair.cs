@@ -89,6 +89,9 @@ public static class SessionRepair
     /**
      * 扫一遍窗口, 只记"能据此判断未闭合"的东西: 见过的最大回合/步号、窗口内是否还有未闭合的 turn、悬空调用。
      * 回合/步边界会清空悬空调用(与旧行为一致): 边界之后还欠着的调用不算这一轮的中断。
+     *
+     * **先按类型分派**: 负载是惰性的(打开时只解信封), 在这里无条件取一次等于把整份尾窗的负载全物化回来。
+     * 只有这七种事件对判据有用, 其余(安全决策审计、chunk 之外的一切)一条负载都不解。
      */
     private static ScanResult Scan(IReadOnlyList<SessionEvent> events, long inheritedEventCount)
     {
@@ -101,40 +104,40 @@ public static class SessionRepair
         foreach (var sessionEvent in events.Skip((int)Math.Clamp(inheritedEventCount, 0, events.Count)))
         {
             last = sessionEvent;
-            switch (sessionEvent.Data)
+            switch (sessionEvent.Type)
             {
-                case TurnStartPayload turnStart:
+                case SessionEventTypes.TurnStart when sessionEvent.Data is TurnStartPayload turnStart:
                     turn = Pick(turn, turnStart.Turn);
                     turnOpen = true;
                     openStep = null;
                     pending.Clear();
                     break;
-                case TurnEndPayload turnEnd:
+                case SessionEventTypes.TurnEnd when sessionEvent.Data is TurnEndPayload turnEnd:
                     turn = Pick(turn, turnEnd.Turn);
                     turnOpen = false;
                     openStep = null;
                     pending.Clear();
                     break;
-                case StepStartPayload stepStart:
+                case SessionEventTypes.StepStart when sessionEvent.Data is StepStartPayload stepStart:
                     turn = Pick(turn, stepStart.Turn);
                     openStep = stepStart.Step;
                     openStepTurn = stepStart.Turn;
                     break;
-                case StepEndPayload:
+                case SessionEventTypes.StepEnd:
                     openStep = null;
                     pending.Clear();
                     break;
-                case AssistantMessagePayload assistantMessage:
+                case SessionEventTypes.AssistantMessage when sessionEvent.Data is AssistantMessagePayload assistantMessage:
                     turn = Pick(turn, assistantMessage.Turn);
                     foreach (var block in assistantMessage.Message.Content.OfType<ToolCallBlock>())
                         pending[block.Id] = new PendingCall(assistantMessage.Turn, assistantMessage.Step, null);
                     break;
-                case ToolCallPayload toolCall:
+                case SessionEventTypes.ToolCall when sessionEvent.Data is ToolCallPayload toolCall:
                     turn = Pick(turn, toolCall.Turn);
                     if (pending.TryGetValue(toolCall.CallId, out var entry))
                         pending[toolCall.CallId] = entry with { CallSeq = sessionEvent.Seq };
                     break;
-                case ToolResultPayload toolResult:
+                case SessionEventTypes.ToolResult when sessionEvent.Data is ToolResultPayload toolResult:
                     turn = Pick(turn, toolResult.Turn);
                     pending.Remove(toolResult.Message.ToolSource.CallId);
                     break;
@@ -150,16 +153,17 @@ public static class SessionRepair
      *
      * 取"窗口里最后一个带回合号的事件"而不是"最后一个 turn/start": 一个回合可以超过两万条事件,
      * 那样 turn/start 会落在窗口之外, 只认 turn/start 的写法会把回合号误判成 0(下一回合与历史撞号)。
+     * 只解这五种事件的负载: 其余类型(占九成以上的审计记录)一条都不碰。
      */
     public static int LastTurnOf(Session session)
     {
-        var last = session.LastResidentEventWhere(sessionEvent => sessionEvent.Data switch
+        var last = session.LastResidentEventWhere(sessionEvent => sessionEvent.Type switch
         {
-            TurnStartPayload => true,
-            StepStartPayload => true,
-            AssistantMessagePayload => true,
-            ToolCallPayload => true,
-            ToolResultPayload => true,
+            SessionEventTypes.TurnStart => true,
+            SessionEventTypes.StepStart => true,
+            SessionEventTypes.AssistantMessage => true,
+            SessionEventTypes.ToolCall => true,
+            SessionEventTypes.ToolResult => true,
             _ => false,
         });
         return last?.Data switch

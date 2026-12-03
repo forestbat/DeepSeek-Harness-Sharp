@@ -36,11 +36,11 @@ internal sealed class ShortPageProbe
         public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken)
             => inner.ListSessionsAsync(cancellationToken);
 
-        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken)
-            => inner.CreateSessionAsync(cwd, cancellationToken);
+        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken)
+            => inner.CreateSessionAsync(cwd, route, provider, cancellationToken);
 
-        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken)
-            => inner.ResumeSessionAsync(sessionId, cancellationToken);
+        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken)
+            => inner.ResumeSessionAsync(sessionId, route, provider, cancellationToken);
 
         /** 每次都少给最后一条: 客户端补不齐, 但必须能打开并说清楚。 */
         public async Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(

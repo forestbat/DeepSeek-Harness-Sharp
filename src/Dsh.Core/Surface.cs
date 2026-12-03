@@ -5,6 +5,14 @@ namespace Dsh.Core;
 
 public sealed record SurfaceFoldReplacement(long Seq, long Start, long End, IReadOnlyList<long> ShadowedSeqs);
 
+/**
+ * 表面节点与替换代数的一份**一致**快照(见 `Session.TakeSurfaceSnapshot`)。
+ *
+ * 节点表本身是活的: 追加与替换会在别的线程上发生。任何"按顺序扫一遍表面"的判断(工具配对余额、
+ * 计量、选区)都必须基于这样一份快照, 否则读到的是错位的序号序列。
+ */
+public readonly record struct SurfaceSnapshot(IReadOnlyList<long> Nodes, int ReplaceGeneration);
+
 public sealed record SurfaceFoldResult(IReadOnlyList<long> Nodes, IReadOnlyList<SurfaceFoldReplacement> Replacements,
     /** 折叠时发现但**没有**让整份会话失败的问题(例如某次 replace 的来源清单缺节点): 便于诊断, 不拦加载。 */
     IReadOnlyList<string>? Damage = null);
@@ -134,6 +142,17 @@ public static class Surface
 
         /** 回退: 收掉的区间**不留节点**(与摘要不同, 回退要的结果是那一段不存在)。 */
         public sealed record Revert(long Seq, long Start, long End, int StartIdx, int EndIdx, IReadOnlyList<long> ShadowedSeqs) : Plan;
+
+        /**
+         * 要替换的区间整个不在本地表面上(已经被更早的一次替换收掉): 表面上什么都不用改。
+         *
+         * 这里**不能**像"区间起点在本窗口之前"那样把新节点插到表头: 那条规则是给摘要用的
+         * (摘要节点要站在被它收掉的那一段的位置上)。一次 tool/result 的原地重写(见 ToolResultPruner)
+         * 落到这里时那条结果本来就不在表上了, 再插到表头就是一条"没有对应工具调用"的结果 ——
+         * 表面从此配不平, 下一次压缩会直接报
+         * `tool-pairing balance: tool/result ... has no matching tool-call (corrupt surface)`。
+         */
+        public sealed record None(long Seq) : Plan;
     }
 
     private sealed class FoldState
@@ -145,13 +164,19 @@ public static class Surface
         public int ReplaceGeneration;
     }
 
+    /**
+     * 这条事件要怎么改表面。
+     *
+     * **先按类型判, 只有真会改表面的才取负载**: 负载是惰性的(打开时只解信封), 在这里无条件取一次
+     * 等于把整份日志的负载全物化回来 —— 而绝大多数事件(chunk、审计、回合边界)对表面没有任何作用。
+     */
     private static Plan? PlanSurfaceEvent(
         FoldState state, SessionEvent sessionEvent, long expectedSeq, Func<long, SessionEvent?> eventAt, bool strict = true)
     {
         if (sessionEvent.Seq != expectedSeq)
             throw new InvalidOperationException($"session event seq {sessionEvent.Seq} is not contiguous; expected {expectedSeq}");
         var surfaceOp = sessionEvent.SurfaceOp;
-        if (sessionEvent.Data is SessionRevertPayload revert)
+        if (sessionEvent.Type == SessionEventTypes.SessionRevert && sessionEvent.Data is SessionRevertPayload revert)
             return PlanRevert(state, sessionEvent, revert, surfaceOp, strict);
         if (!IsSurfaceEligibleType(sessionEvent.Type))
         {
@@ -183,6 +208,9 @@ public static class Surface
             AssertProvenance(state, sessionEvent, shadowedHere, strict);
             AssertToolResultRewrite(sessionEvent, replace.Start, replace.End, shadowedHere, eventAt);
             AssertSystemMessage(sessionEvent);
+            // 起点与终点都不在本地表面上: 这段已经被更早的替换收掉了, 表面上什么都不该改(见 Plan.None)。
+            if (endIdx < 0)
+                return new Plan.None(sessionEvent.Seq);
             return new Plan.Replace(sessionEvent.Seq, replace.Start, replace.End, 0, endIdx, shadowedHere);
         }
         if (endIdx == -1)
@@ -213,6 +241,10 @@ public static class Surface
                 state.Nodes.RemoveRange(revert.StartIdx, revert.EndIdx - revert.StartIdx + 1);
                 state.ReplaceGeneration += 1;
                 return new SurfaceFoldReplacement(revert.Seq, revert.Start, revert.End, revert.ShadowedSeqs);
+            case Plan.None none:
+                // 表面上没有它要改的东西, 但这次替换确实发生过: 记下来供诊断, 不动节点表。
+                state.ReplaceGeneration += 1;
+                return new SurfaceFoldReplacement(none.Seq, 0, 0, []);
             default:
                 return null;
         }
@@ -308,6 +340,12 @@ public static class Surface
         {
             var log = _logProvider();
             var expectedSeq = log.Count;
+            // 检查点已经把这一条折过了: 窗口重放与检查点覆盖的区间是**重叠**的
+            // (检查点折到日志末尾, 尾窗也常驻同一批事件)。再折一次不是在原处重折, 而是把一条早期事件
+            // 折到"已经长到末尾"的表面上 —— 一条早期的 session/revert 会因此对不上当时覆盖的区间,
+            // 恢复整份会话就以 "must cover [...] back from seq ..." 失败(用户看到的是会话打不开)。
+            if (sessionEvent.Seq <= _lastProcessedSeq)
+                return;
             // 窗口会话的前缀还没折过(状态停在常驻窗口之前)时, 立刻补折等于恢复大会话时先把整段历史读一遍。
             // 这里先不做即时校验; 折叠会在第一次真正需要表面时发生, ProcessDelta 用同一套规则逐条校验。
             // 非窗口会话的 residentFrom 是 0, 这条分支永远不成立, 追加时的校验强度不变。
@@ -362,6 +400,16 @@ public static class Surface
         /** 日志末条事件的绝对 seq; 空日志返回 baseSeq - 1。 */
         private long TailSeq(IReadOnlyList<SessionEvent> log) => log.Count - 1;
 
+        /**
+         * 折叠状态只允许一个线程推进。
+         *
+         * 读方(`Nodes`/`ReplaceGeneration`/`FoldedThrough`)会在任意线程上触发"把新事件折进来",
+         * 写方追加时也在折; 两边同时进 `ProcessDelta` 会把同一条节点追加两次 —— 表面上于是出现
+         * 一个重复的序号, 余额扫描就会把它读成"有工具结果、前面却没有对应调用", 压缩直接报
+         * `tool-pairing balance ... (corrupt surface)`。
+         */
+        private readonly Lock _gate = new();
+
         private void EnsureProcessed()
         {
             var log = _logProvider();
@@ -369,6 +417,12 @@ public static class Surface
         }
 
         private void EnsureProcessed(IReadOnlyList<SessionEvent> log)
+        {
+            lock (_gate)
+                EnsureProcessedLocked(log);
+        }
+
+        private void EnsureProcessedLocked(IReadOnlyList<SessionEvent> log)
         {
             if (_lastProcessedSeq < TailSeq(log))
                 ProcessDelta(log);
@@ -403,20 +457,23 @@ public static class Surface
          */
         public void Refold(Func<long, SessionEvent?> eventAt, long from, long to)
         {
-            _state.Nodes.Clear();
-            _state.ReplaceGeneration = 0;
-            _state.Damage.Clear();
-            _replacements.Clear();
-            _pendingPlan = null;
-            _lastProcessedSeq = from - 1;
-            for (var seq = from; seq < to; seq += 1)
+            lock (_gate)
             {
-                _lastProcessedSeq = seq;
-                if (eventAt(seq) is not { } sessionEvent)
-                    continue;
-                var replacement = ApplyPlan(_state, PlanSurfaceEvent(_state, sessionEvent, seq, eventAt, strict: false));
-                if (replacement is not null)
-                    _replacements.Add(replacement);
+                _state.Nodes.Clear();
+                _state.ReplaceGeneration = 0;
+                _state.Damage.Clear();
+                _replacements.Clear();
+                _pendingPlan = null;
+                _lastProcessedSeq = from - 1;
+                for (var seq = from; seq < to; seq += 1)
+                {
+                    _lastProcessedSeq = seq;
+                    if (eventAt(seq) is not { } sessionEvent)
+                        continue;
+                    var replacement = ApplyPlan(_state, PlanSurfaceEvent(_state, sessionEvent, seq, eventAt, strict: false));
+                    if (replacement is not null)
+                        _replacements.Add(replacement);
+                }
             }
         }
 

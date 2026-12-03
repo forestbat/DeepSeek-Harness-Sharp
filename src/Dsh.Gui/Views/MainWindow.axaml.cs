@@ -14,6 +14,7 @@ using Dsh.Boot;
 using Dsh.Gui.Services;
 using Dsh.Gui.Terminal;
 using Dsh.Gui.ViewModels;
+using Dsh.RemoteHost;
 
 namespace Dsh.Gui.Views;
 
@@ -58,7 +59,7 @@ public sealed partial class MainWindow : Window
         ViewModel.FilePicker = PickAsync;
         ViewModel.Preferences.PluginFilePicker = PickPluginLibraryAsync;
         ViewModel.Workspace.Machines.IrohFilePicker = PickIrohExecutableAsync;
-        ViewModel.Workspace.FolderPicker = async () => (await PickAsync(false, true)).FirstOrDefault();
+        ViewModel.Workspace.FolderPicker = PickMachineFolderAsync;
         ViewModel.Preferences.Applied += ApplyAppearance;
         ViewModel.Preferences.Preview += ApplyPreview;
         AddHandler(KeyDownEvent, OnWorkspaceKeyDown, RoutingStrategies.Bubble);
@@ -461,6 +462,32 @@ public sealed partial class MainWindow : Window
         {
             ViewModel?.SetStatus($"复制失败: {error.Message}");
         }
+    }
+
+    /**
+     * 文件/Git 选项卡的“打开”: 在**那台机器**上浏览目录。本机的文件对话框只会给出本机路径(D:\...),
+     * 送给远端就是一台机器上的路径跑到另一台机器上, 所以这里走 host 的文件域。
+     */
+    private async Task<string?> PickMachineFolderAsync(string machine, string? current)
+    {
+        if (ViewModel?.Workspace.Fleet.Find(machine) is not { } connection)
+            return null;
+        WorkspaceHostLease lease;
+        try
+        {
+            lease = await connection.WaitConnectedAsync(CancellationToken.None);
+        }
+        catch (Exception error) when (error is IOException or StreamJsonRpc.RemoteRpcException or OperationCanceledException or InvalidOperationException)
+        {
+            ViewModel?.SetStatus($"{machine} 未连接: {error.Message}");
+            return null;
+        }
+        if (!lease.Client.Supports(FilesProtocol.Capability))
+        {
+            ViewModel?.SetStatus($"{machine} 上的 host 不支持浏览目录，请先升级该机器上的 dsharp");
+            return null;
+        }
+        return await new RemoteFolderPickerWindow(lease.Client.Files, current).ShowDialog<string?>(this);
     }
 
     private async Task<IReadOnlyList<string>> PickAsync(bool allowMultiple, bool folders)

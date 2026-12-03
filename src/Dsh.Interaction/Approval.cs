@@ -61,6 +61,12 @@ public sealed class ApprovalService : Service, IApprovalService
 
     private readonly ApprovalConfig _config;
 
+    /** 上一次算出来的有效策略: 事件只追加, 所以同一条会话上 Seq 没变就还是那个答案。 */
+    private readonly Lock _policyGate = new();
+    private Session? _policySession;
+    private long _policySeq = -1;
+    private ApprovalPolicy _policyValue;
+
     public ApprovalService(Context ctx, ApprovalConfig? config = null) : base(ctx, ServiceName)
     {
         _config = config ?? new ApprovalConfig();
@@ -83,9 +89,12 @@ public sealed class ApprovalService : Service, IApprovalService
     /**
      * 会话里最后一次显式设置过的策略; 只看常驻尾窗。
      * 窗口化恢复的会话往前扫到 seq 0 等于把整份日志按页读回来(实测 26s), 而策略是会话级设置, 最近的就在尾巴上。
+     *
+     * 先按 `Type` 筛再取 `Data`: 负载是惰性回读的, 对尾窗里每条事件都取一次 `Data` 就是每条一次解压+解码
+     * (实测 10 万条尾窗上单次 `EffectivePolicy` 要 107ms, host 给每片日志配策略时乘上片数就是几十秒)。
      */
     public static ApprovalPolicy? OverrideOf(Session session)
-        => session.LastResidentEventWhere(sessionEvent => sessionEvent.Data is ApprovalPolicyPayload)?.Data
+        => session.LastResidentEventWhere(sessionEvent => sessionEvent.Type == ApprovalEvents.Policy)?.Data
             is ApprovalPolicyPayload payload
             ? payload.Policy
             : null;
@@ -96,16 +105,40 @@ public sealed class ApprovalService : Service, IApprovalService
      * 只认本会话自己的事件: fork 出来的会话带着父会话的历史, 但那是别的会话的授权, 不该跟着搬过来;
      * 同一会话恢复时要认得自己此前的授权, 因此下界是继承条数而不是恢复点。
      * 尾窗之外的授权查不到就再问一次, 方向是更保守而不是更松。
+     * 同样先按 `Type` 筛: 这个谓词要扫到尾窗下界, 每条都取 `Data` 等于把尾窗整段解压一遍。
      */
     public static bool HasGrant(Session session, string toolName)
         => session.LastOwnEventWhere(sessionEvent =>
-                sessionEvent.Data is ApprovalGrantedPayload payload
+                sessionEvent.Type == ApprovalEvents.Granted
+                && sessionEvent.Data is ApprovalGrantedPayload payload
                 && string.Equals(payload.ToolName, toolName, StringComparison.Ordinal))
             is not null;
 
-    public ApprovalPolicy EffectivePolicy(Session session) => OverrideOf(session) ?? _config.Policy;
-    public bool IsDenied(IAgent agent) => EffectivePolicy(agent.Session) == ApprovalPolicy.Never;
+    /**
+     * 有效策略 = 会话里最后一次显式设置 ?? 启动配置。
+     *
+     * 会话里没有"策略"事件时这次查找要扫完整个常驻区间: 百万条全驻留的会话上单次要 38ms,
+     * 而 host 给每一片日志都配一次策略(百万条会话 522 片)—— 522 次全扫就是 20 秒。
+     * 事件只追加, 所以"同一条会话、Seq 没变"时答案一定没变: 记住上一次的结果。
+     */
+    public ApprovalPolicy EffectivePolicy(Session session)
+    {
+        lock (_policyGate)
+        {
+            if (ReferenceEquals(_policySession, session) && _policySeq == session.Seq)
+                return _policyValue;
+        }
+        var value = OverrideOf(session) ?? _config.Policy;
+        lock (_policyGate)
+        {
+            _policySession = session;
+            _policySeq = session.Seq;
+            _policyValue = value;
+        }
+        return value;
+    }
 
+    public bool IsDenied(IAgent agent) => EffectivePolicy(agent.Session) == ApprovalPolicy.Never;
     /**
      * 只看事件流也能算出有效策略: 调用方(例如 host 给未加载会话出快照)手里只有事件,
      * 为了一个策略值去 Session.FromRestore 重建整篇派生状态不值得。
@@ -116,6 +149,8 @@ public sealed class ApprovalService : Service, IApprovalService
     {
         for (var index = events.Count - 1; index >= 0; index--)
         {
+            if (events[index].Type != ApprovalEvents.Policy)
+                continue;
             if (events[index].Data is ApprovalPolicyPayload payload)
                 return payload.Policy;
         }

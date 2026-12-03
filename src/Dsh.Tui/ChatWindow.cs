@@ -1418,7 +1418,11 @@ public sealed partial class ChatWindow : IDisposable
 
     private IReadOnlyList<LocalCommand>? _localCommands;
 
-    /** TUI 本地命令(未注册到 CommandsService): 浮层菜单项与分发表同源, 避免新增命令只改一处。 */
+    /**
+     * TUI 本地命令(未注册到 CommandsService): 浮层菜单项与分发表同源, 避免新增命令只改一处。
+     * 依赖可选插件(如账号登录)的命令照样留在这里负责"说清为什么不可用", 但不出现在菜单里:
+     * 插件被禁用或没随包发布时, 用户不该在候选里看到它, 手动敲进来则要拿到原因而不是被当成普通消息发给模型。
+     */
     private IReadOnlyList<LocalCommand> LocalCommands => _localCommands ??=
     [
         new("new", "开始新会话(可带目录)", NewSession),
@@ -1439,14 +1443,20 @@ public sealed partial class ChatWindow : IDisposable
         new("timestamp", "定位/回退/派生到某条用户消息", TimestampCommand,
             [new CommandArgumentSchema("action", "select", "jump(查看) / revert(截断到该消息之前) / fork(派生新会话)"),
              new CommandArgumentSchema("seq", "select", "用户消息 seq(见 /timestamp 无参数列出)")]),
+        new("login", "登录 DeepSeek 账号(在服务端拉起浏览器)", LoginCommand),
     ];
 
-    /** 供 ChatPane 追加进命令浮层(按名字去重)。 */
+    /** 账号服务由 `@deepseek-ai/dsh-account` 插件注册; 插件不在时为 null, 相关入口随之消失。 */
+    private IAccountService? AccountService => _ctx.Get<IAccountService>(IAccountService.ServiceName, false);
+
+    /** 供 ChatPane 追加进命令浮层(按名字去重)。依赖账号插件的命令在插件缺席时不进候选。 */
     internal IReadOnlyList<CommandDescriptor> LocalCommandDescriptors
-        => [.. LocalCommands.Select(command => new CommandDescriptor(
-            command.Name,
-            command.Description,
-            ArgumentSchemas: command.ArgumentSchemas))];
+        => [.. LocalCommands
+            .Where(command => AccountService is not null || !string.Equals(command.Name, "login", StringComparison.Ordinal))
+            .Select(command => new CommandDescriptor(
+                command.Name,
+                command.Description,
+                ArgumentSchemas: command.ArgumentSchemas))];
 
     private sealed record LocalCommand(
         string Name,
@@ -2023,6 +2033,124 @@ public sealed partial class ChatWindow : IDisposable
             pane.AppendRaw($"  command failed: {error.Message}\n");
         }
     }
+
+    /**
+     * /login: 与 GUI 的"登录到 DeepSeek"等同 —— 账号服务在**本进程所在机器**上起回环回调并拉起浏览器。
+     * 远程服务器上浏览器通常打不开, 所以另外把授权地址与回调地址打印出来, 用户可以在能上网的机器上完成登录后再回来。
+     * 命令本身不等登录结束(否则整个 TUI 会卡在一条命令上): 登录结果由账号服务自己写盘, 下次请求即生效。
+     */
+    private async Task LoginCommand(ChatPane pane, string text)
+    {
+        if (AccountService is not { } account)
+        {
+            QueueAction(() => pane.AppendRaw("  login unavailable: @deepseek-ai/dsh-account plugin is not loaded\n"));
+            return;
+        }
+        if (account.Snapshot.Phase == AccountPhase.SignedIn)
+        {
+            await ShowAccountAsync(pane, account);
+            return;
+        }
+
+        QueueAction(() => pane.AppendRaw("  正在向 DeepSeek 申请登录授权…\n"));
+        // 授权地址一出来就打印: 用户要在浏览器里打开它, 等整个 PKCE 流程结束才说就太晚了。
+        var authorizeUrl = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        account.Changed += OnChanged;
+        try
+        {
+            var signIn = account.SignInAsync(_lifetime.Token);
+            _ = ObserveSignInAsync(signIn, authorizeUrl);
+            var instructions = await authorizeUrl.Task;
+            if (instructions.Length > 0)
+                QueueAction(() => AppendLoginInstructions(pane, instructions));
+            await signIn;
+            var title = AccountTitle(account.Snapshot);
+            QueueAction(() => pane.AppendRaw($"  登录成功: {title}\n"));
+        }
+        catch (OperationCanceledException)
+        {
+            QueueAction(() => pane.AppendRaw("  登录已取消\n"));
+        }
+        catch (Exception error)
+        {
+            var message = error is AccountException accountError
+                ? AccountFailureText(accountError.Failure)
+                : error.Message;
+            QueueAction(() => pane.AppendRaw($"  登录失败: {message}\n"));
+        }
+        finally
+        {
+            account.Changed -= OnChanged;
+        }
+
+        void OnChanged()
+        {
+            var current = account.Snapshot;
+            if (current.AuthorizeUrl is not { Length: > 0 } url)
+                return;
+            var redirect = current.RedirectUri is { Length: > 0 } uri ? uri : "";
+            authorizeUrl.TrySetResult($"{url}\n{redirect}");
+        }
+    }
+
+    /** 失败的登录也要让等待授权地址的分支结束, 否则命令会一直挂着等一个不会出现的地址。 */
+    private static async Task ObserveSignInAsync(Task<AccountProfile?> signIn, TaskCompletionSource<string> authorizeUrl)
+    {
+        try
+        {
+            await signIn;
+        }
+        catch (Exception)
+        {
+            authorizeUrl.TrySetResult("");
+        }
+    }
+
+    private static void AppendLoginInstructions(ChatPane pane, string authorizeAndRedirect)
+    {
+        if (authorizeAndRedirect.Length == 0)
+            return;
+        pane.AppendRaw("  若浏览器没有自动打开, 请在浏览器中手动打开:\n");
+        foreach (var line in authorizeAndRedirect.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            pane.AppendRaw($"  {line.Trim()}\n");
+        pane.AppendRaw("  在另一台机器上打开浏览器时, 需先把回调端口转发到运行 dsharp 的机器\n");
+    }
+
+    /** /login 重复执行时的"已登录"分支: 显示账号与余额, 与 GUI 的账号页同一数据源。 */
+    private async Task ShowAccountAsync(ChatPane pane, IAccountService account)
+    {
+        var lines = new List<string> { $"  已登录: {AccountTitle(account.Snapshot)}" };
+        try
+        {
+            if (await account.GetBalanceAsync(_lifetime.Token) is { } balance)
+            {
+                lines.AddRange(balance.NormalWallets.Select(wallet => $"  余额: {wallet.Currency} {wallet.Balance}"));
+                lines.AddRange(balance.BonusWallets.Select(wallet => $"  赠金: {wallet.Currency} {wallet.Balance}"));
+            }
+        }
+        catch (AccountException error)
+        {
+            lines.Add($"  余额读取失败: {AccountFailureText(error.Failure)}");
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        var text = string.Join('\n', lines) + "\n";
+        QueueAction(() => pane.AppendRaw(text));
+    }
+
+    private static string AccountTitle(AccountSnapshot snapshot)
+        => snapshot.Profile?.Name ?? snapshot.Profile?.MaskedContact ?? "DeepSeek 账号";
+
+    private static string AccountFailureText(AccountFailure failure) => failure switch
+    {
+        AccountFailure.Network => "网络不可用或平台未响应",
+        AccountFailure.Protocol => "平台响应不符合预期(接口可能已变更)",
+        AccountFailure.Storage => "本地凭据读写失败",
+        AccountFailure.Expired => "登录态已过期, 请重新登录",
+        _ => "登录失败",
+    };
 
     /** /gpu [编号|auto]: 列出本机显卡并选择下次启动用的卡; 选择写设置文件(GUI 设置页共用同一键), 重启进程后生效。 */
     private void SelectGpu(ChatPane pane, string text)

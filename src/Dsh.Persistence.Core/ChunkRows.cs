@@ -309,33 +309,46 @@ internal static class ChunkRows
      */
     internal readonly record struct EncodedRecord(string Line, long FirstSeq, int EventCount, long MinReplaceStart);
 
-    public static IReadOnlyList<SessionEvent> DecodeStorageRecord(ReadOnlySpan<byte> line)
+    /**
+     * 解一条存储记录, 把结果**追加**到 `into`; 返回追加的条数。
+     *
+     * 只解出信封(type/seq/time/ignorable/surfaceOp), `data` 留到访问时再解 —— 事件持有的是这块明文里的
+     * 一个切片(同一段的所有记录共用一个数组), 所以每条事件不额外分配负载, 百万条日志也不必物化百万个 payload。
+     * 追加而不是返回列表: 逐行解析一千万次, 每次多一个单元素数组就是白白的一批垃圾。
+     *
+     * `payloadSource` 非空时事件**不持有明文切片**, 负载按序号回读(见 `ISessionEventSource`):
+     * 全量打开那条路要用它, 否则整份解压后的明文会被一百万条事件一直吊着。
+     */
+    public static int DecodeStorageRecord(ReadOnlyMemory<byte> record, List<SessionEvent> into,
+        ISessionEventSource? payloadSource = null)
     {
-        if (ChunkRowTagOf(line) is { } tag)
-            return ExpandRow(line, tag);
-        ValidateTypeTag(line);
-        var sessionEvent = JsonSerializer.Deserialize(line, DshJson.Info<SessionEvent>())
-            ?? throw new FormatException("stored session record deserialized to null");
-        return [sessionEvent];
+        // chunk 打包行要展开成多条, 没有"一段连续明文"可用, 只能当场物化。
+        // 解信封时顺手把 type 拿到(它总是第一个属性), 于是这里不为"是不是打包行"多扫一遍记录。
+        if (ParseEnvelope(record, payloadSource, out var chunkTag) is { } envelope)
+        {
+            into.Add(envelope);
+            return 1;
+        }
+        var expanded = ExpandRow(record.Span, chunkTag!);
+        into.AddRange(expanded);
+        return expanded.Count;
+    }
+
+    /** 单条记录的解码(调用方只关心内容、不追加到既有列表时用它)。 */
+    public static IReadOnlyList<SessionEvent> DecodeStorageRecord(ReadOnlyMemory<byte> record)
+    {
+        List<SessionEvent> into = [];
+        DecodeStorageRecord(record, into);
+        return into;
     }
 
     /**
-     * 窗口读取专用: 只解出信封(type/seq/time/ignorable/surfaceOp), `data` 留到访问时再解。
+     * 解一条记录的信封, 返回 null 表示这是一条 chunk 打包行(`chunkTag` 就是它的类型标签)。
      *
-     * 事件持有的是"这一帧明文数组里的一条记录", 一帧的记录共用同一个数组, 所以每条事件不额外分配字节。
-     * 全量读取不走这里 —— 那条路径要把整份日志留在内存里, 逐条留原始记录等于明文再存一份。
+     * 一次顺序扫完: type/seq/time/ignorable/surfaceOp/sourceEventSeqs/data, data 只 Skip 不建负载。
      */
-    public static IReadOnlyList<SessionEvent> DecodeStorageRecordLazy(ReadOnlyMemory<byte> record)
-    {
-        var span = record.Span;
-        // chunk 打包行要展开成多条, 没有"一段连续明文"可用, 只能当场物化。
-        if (ChunkRowTagOf(span) is { } tag)
-            return ExpandRow(span, tag);
-        ValidateTypeTag(span);
-        return [ParseEnvelope(record)];
-    }
-
-    private static SessionEvent ParseEnvelope(ReadOnlyMemory<byte> record)
+    private static SessionEvent? ParseEnvelope(ReadOnlyMemory<byte> record, ISessionEventSource? payloadSource,
+        out string? chunkTag)
     {
         var reader = new Utf8JsonReader(record.Span);
         string? type = null;
@@ -345,6 +358,8 @@ internal static class ChunkRows
         SurfaceOp? surfaceOp = null;
         IReadOnlyList<long>? sourceEventSeqs = null;
         var hasData = false;
+        var fallback = false;
+        chunkTag = null;
         if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
             throw new FormatException("stored session records must be objects");
         while (reader.Read())
@@ -356,49 +371,160 @@ internal static class ChunkRows
             if (reader.ValueTextEquals("type"u8))
             {
                 reader.Read();
-                type = reader.GetString();
+                // 已知类型取注册表里的规范实例: 百万条日志不必解出百万份同样的 string。
+                type = reader.TokenType == JsonTokenType.String ? SessionEventCodec.TypeNameOf(reader.ValueSpan) : null;
+                // 打包行的外壳是 {type, seq0, time0, data}: 见到它直接交出去, 不按普通记录的要求报错。
+                if (ChunkTagOfType(type) is { } tag)
+                {
+                    chunkTag = tag;
+                    return null;
+                }
+                continue;
             }
-            else if (reader.ValueTextEquals("seq"u8))
+            if (reader.ValueTextEquals("seq0"u8))
+            {
+                // 打包行的属性顺序不是我们写的那种: 再按标签判一次, 判出来同样交出。
+                if (ChunkRowTagOf(record.Span) is { } slowTag)
+                {
+                    chunkTag = slowTag;
+                    return null;
+                }
+                continue;
+            }
+            if (reader.ValueTextEquals("seq"u8))
             {
                 reader.Read();
                 seq = reader.GetInt64();
+                continue;
             }
-            else if (reader.ValueTextEquals("time"u8))
+            if (reader.ValueTextEquals("time"u8))
             {
                 reader.Read();
                 time = reader.GetInt64();
+                continue;
             }
-            else if (reader.ValueTextEquals("ignorable"u8))
+            if (reader.ValueTextEquals("ignorable"u8))
             {
                 reader.Read();
                 ignorable = reader.GetBoolean();
+                continue;
             }
-            else if (reader.ValueTextEquals("surfaceOp"u8))
+            if (reader.ValueTextEquals("surfaceOp"u8))
             {
                 reader.Read();
                 surfaceOp = ReadSurfaceOp(ref reader);
+                continue;
             }
-            else if (reader.ValueTextEquals("sourceEventSeqs"u8))
+            if (reader.ValueTextEquals("sourceEventSeqs"u8))
             {
                 // 窗口读也要保留来源列表: 跨边界的 replace 要靠它判断"被收掉的那段还在不在"。
                 reader.Read();
                 sourceEventSeqs = SeqRanges.Decode(ref reader, seq >= 0 ? seq : long.MaxValue);
+                continue;
             }
-            else if (reader.ValueTextEquals("data"u8))
+            if (reader.ValueTextEquals("data"u8))
             {
                 reader.Read();
                 hasData = true;
-                reader.Skip();
+                fallback = SkipPayload(ref reader, type);
+                continue;
             }
-            else
-            {
-                reader.Read();
-                reader.Skip();
-            }
+            reader.Read();
+            reader.Skip();
         }
         if (type is null || seq < 0 || !hasData)
             throw new FormatException("stored session record has an invalid envelope");
+        // 只有退役的目录内格式要拒绝: request/header 的 reason="fallback" 来自已下线的预发布版 harness,
+        // 它的请求头解释不了的语义不能当上下文发给模型。其余类型(含本 harness 不认识的)一律原样保留。
+        if (fallback && type == SessionEventTypes.RequestHeader)
+            throw new SessionFormatUnsupportedException(
+                "session log contains a request/header event with the unsupported legacy reason \"fallback\"; refusing to interpret the log — it was written by a retired pre-release harness");
+        if (payloadSource is { } source)
+        {
+            // 打开期间**一定会被问负载**的那几种事件当场物化, 其余走回读。
+            // 依据是打开路径的固定访问模式: 折叠要 request/header、request/context、working-directory/change、
+            // session/revert, 派生消息要那五种 surface-eligible 类型。它们总共只有几百条, 留着不占什么;
+            // 而如果也让它们回读, 取 400 条散落的负载就等于把整份日志重解压一遍(粗帧日志上实测 3 倍慢)。
+            if (NeedsPayloadWhileOpening(type) && TryReadPayload(type, record, out var eager))
+                return new SessionEvent(type, seq, time, ignorable, surfaceOp, null, source)
+                    { SourceEventSeqs = sourceEventSeqs, Data = eager };
+            return new SessionEvent(type, seq, time, ignorable, surfaceOp, null, source) { SourceEventSeqs = sourceEventSeqs };
+        }
         return new SessionEvent(type, seq, time, ignorable, surfaceOp, null, record) { SourceEventSeqs = sourceEventSeqs };
+    }
+
+    /**
+     * 打开期间必然会被访问负载的类型。
+     *
+     * 依据是打开路径的固定访问模式, 不是猜:
+     * - 折叠: request/header、request/context、working-directory/change、session/revert;
+     * - 派生消息: 五种 surface-eligible 类型;
+     * - 中断收尾(`SessionRepair.Scan`)要读每条 turn/step/tool 事件的回合号与步号。
+     * 这些事件的负载都很小(几个整数到一段文本), 而如果让它们也走回读, 每一类都会把整份日志按页重解一遍。
+     */
+    private static bool NeedsPayloadWhileOpening(string type)
+        => type switch
+        {
+            SessionEventTypes.RequestHeader => true,
+            SessionEventTypes.RequestContext => true,
+            SessionEventTypes.WorkingDirectoryChange => true,
+            SessionEventTypes.SessionRevert => true,
+            SessionEventTypes.TurnStart => true,
+            SessionEventTypes.TurnEnd => true,
+            SessionEventTypes.StepStart => true,
+            SessionEventTypes.StepEnd => true,
+            SessionEventTypes.ToolCall => true,
+            SessionEventTypes.AssistantMessage => true,
+            SessionEventTypes.ToolResult => true,
+            SessionEventTypes.UserMessage => true,
+            SessionEventTypes.SystemMessage => true,
+            _ => false,
+        };
+
+    /** 解这一条记录的负载; 解不出来就返回 false(交给回读路径, 它有自己的容错)。 */
+    private static bool TryReadPayload(string type, ReadOnlyMemory<byte> record, out SessionEventPayload payload)
+    {
+        try
+        {
+            // 只解 data 那一段: 整条记录再走一遍完整反序列化(含信封与 surfaceOp)在这里是白付的。
+            payload = SessionEventCodec.DecodeDataOnly(record, type);
+            return payload.Type == type;
+        }
+        catch (Exception error) when (error is JsonException or FormatException)
+        {
+            payload = null!;
+            return false;
+        }
+    }
+
+    /**
+     * 跳过一个负载, 返回它是不是退役格式(request/header 的 `reason:"fallback"`)。
+     *
+     * 判据只对 request/header 成立, 所以别的类型一个字段都不读: 序列化时 type 排在 data 之前,
+     * 于是常规记录在这里只付一次 Skip, 不必"先扫一遍找类型、再为校验扫第二遍"。
+     * type 还没读到时(旧日志或手写 JSON 可能把 data 写在前面)照旧扫一遍顶层属性 —— 那条路只在小日志上走。
+     */
+    private static bool SkipPayload(ref Utf8JsonReader reader, string? type)
+    {
+        var mayBeRetired = type is null || type == SessionEventTypes.RequestHeader;
+        if (!mayBeRetired || reader.TokenType != JsonTokenType.StartObject)
+        {
+            reader.Skip();
+            return false;
+        }
+        var fallback = false;
+        while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+        {
+            if (reader.ValueTextEquals("reason"u8))
+            {
+                reader.Read();
+                fallback = reader.TokenType == JsonTokenType.String && reader.ValueTextEquals("fallback"u8);
+                continue;
+            }
+            reader.Read();
+            reader.Skip();
+        }
+        return fallback;
     }
 
     private static SurfaceOp ReadSurfaceOp(ref Utf8JsonReader reader)
@@ -436,84 +562,6 @@ internal static class ChunkRows
             }
         }
         return replace ? new SurfaceOp.Replace(start, end) : throw new FormatException("invalid replace surfaceOp");
-    }
-
-    /** 未转义的 UTF-8 字节与常量比较: type 标签都是纯 ASCII, 不需要解码成字符串。 */
-    private static readonly byte[] RequestHeaderType = Encoding.UTF8.GetBytes(SessionEventTypes.RequestHeader);
-
-    private static bool IsType(ReadOnlySpan<byte> value, ReadOnlySpan<byte> expected) => value.SequenceEqual(expected);
-
-    /**
-     * 快速路径上的类型标签校验: 只拒绝**已退役的目录内格式**, 未知类型照样收下。
-     *
-     * 未知类型(多半来自更新的 harness)不再拒绝解释: 它们被解码成不透明记录原样保留,
-     * 序号不重排, 于是 sourceEventSeqs / surfaceOp.start 这类"指向别的序号"的字段仍然对得上。
-     * 只顺序扫到 type 与 request/header 的 data.reason 就停, 不建树。
-     */
-    private static void ValidateTypeTag(ReadOnlySpan<byte> line)
-    {
-        ReadOnlySpan<byte> type = default;
-        bool fallback = false;
-        var reader = new Utf8JsonReader(line);
-        try
-        {
-            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
-                throw new FormatException("stored session records must be objects");
-            while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
-            {
-                if (reader.ValueTextEquals("type"u8))
-                {
-                    reader.Read();
-                    type = reader.TokenType == JsonTokenType.String ? reader.ValueSpan : default;
-                }
-                else if (reader.ValueTextEquals("data"u8))
-                {
-                    // 只有 request/header 的 data.reason 需要看, 用 Skip 跳过大块正文。
-                    reader.Read();
-                    if (reader.TokenType == JsonTokenType.StartObject)
-                    {
-                        while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
-                        {
-                            if (reader.ValueTextEquals("reason"u8))
-                            {
-                                reader.Read();
-                                fallback = reader.TokenType == JsonTokenType.String && reader.ValueTextEquals("fallback"u8);
-                            }
-                            else
-                            {
-                                reader.Read();
-                                reader.Skip();
-                            }
-                        }
-                    }
-                    else
-                    {
-                        reader.Skip();
-                    }
-                    continue;
-                }
-                else
-                {
-                    reader.Read();
-                    reader.Skip();
-                    continue;
-                }
-                // 只有 request/header 才需要继续扫 data.reason(退役格式要拒绝); 其余类型(含未知类型)到此为止。
-                if (!type.IsEmpty && !IsType(type, RequestHeaderType))
-                    break;
-            }
-        }
-        catch (JsonException error)
-        {
-            throw new FormatException("corrupt session log: stored record is not valid JSON", error);
-        }
-        if (type.IsEmpty)
-            return;
-        // 只有退役格式(request/header 的 reason="fallback")要拒绝; 其余类型(含本 harness 不认识的)一律放行,
-        // 未知类型由 SessionEventCodec 解成不透明记录原样保留。
-        if (IsType(type, RequestHeaderType) && fallback)
-            throw new SessionFormatUnsupportedException(
-                "session log contains a request/header event with the unsupported legacy reason \"fallback\"; refusing to interpret the log — it was written by a retired pre-release harness");
     }
 
     private static string SerializeEvent(SessionEvent sessionEvent)
@@ -675,7 +723,7 @@ internal static class ChunkRows
 
     /**
      * 打包行的类型标签: 命中三个 chunk 行标签之一才返回, 其余记录不在这里处理。
-     * 只扫到 type 为止(序列化时 type 是第一个属性), 不建树、不把整行解成字符串。
+     * 逐条解析先解信封、再从**已解出的 type** 问一句(见 DecodeStorageRecord), 所以这条只给"没有信封可用"的调用方。
      */
     private static string? ChunkRowTagOf(ReadOnlySpan<byte> line)
     {
@@ -691,10 +739,7 @@ internal static class ChunkRows
                     reader.Read();
                     if (reader.TokenType != JsonTokenType.String)
                         return null;
-                    if (reader.ValueTextEquals(TextChunksTag)) return TextChunksTag;
-                    if (reader.ValueTextEquals(ReasoningChunksTag)) return ReasoningChunksTag;
-                    if (reader.ValueTextEquals(ToolCallChunksTag)) return ToolCallChunksTag;
-                    return null;
+                    return ChunkTagOfType(SessionEventCodec.TypeNameOf(reader.ValueSpan));
                 }
                 reader.Read();
                 reader.Skip();
@@ -707,6 +752,15 @@ internal static class ChunkRows
         }
         return null;
     }
+
+    /** type 是不是三个打包行标签之一。 */
+    private static string? ChunkTagOfType(string? type) => type switch
+    {
+        TextChunksTag => TextChunksTag,
+        ReasoningChunksTag => ReasoningChunksTag,
+        ToolCallChunksTag => ToolCallChunksTag,
+        _ => null,
+    };
 
     private static IReadOnlyList<SessionEvent> ExpandRow(ReadOnlySpan<byte> line, string tag)
     {

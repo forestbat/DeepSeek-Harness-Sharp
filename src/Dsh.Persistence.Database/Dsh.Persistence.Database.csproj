@@ -3,8 +3,10 @@
   <Import Project="..\Dsh.Plugins.Generator\DshPluginPackage.props" />
 
   <ItemGroup>
-    <ProjectReference Include="..\Dsh.Agent\Dsh.Agent.csproj" />
+    <!-- 只依赖公共层(磁盘格式 + 装配): 与文件后端是并列的两个可选后端, 谁也不引用谁。 -->
+    <ProjectReference Include="..\Dsh.Persistence.Core\Dsh.Persistence.Core.csproj" />
     <ProjectReference Include="..\Dsh.Plugins.Abstractions\Dsh.Plugins.Abstractions.csproj" />
+    <!-- 插件 Inject 声明的服务(CommandsService)在 Dsh.Interaction。 -->
     <ProjectReference Include="..\Dsh.Interaction\Dsh.Interaction.csproj" />
     <ProjectReference Include="..\Dsh.Core\Dsh.Core.csproj" />
     <ProjectReference Include="..\Dsh.Runtime\Dsh.Runtime.csproj" />
@@ -14,7 +16,7 @@
     <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <!-- 取引擎结果缓冲的只读区间(零拷贝解码), 唯一用到指针的地方在 Database/TursoDatabase.cs。 -->
+    <!-- 取引擎结果缓冲的只读区间(零拷贝解码), 唯一用到指针的地方在 TursoDatabase.cs。 -->
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <!--
       原生库的 RID: 发布用 -r 指定的那个, 普通构建用构建机的 RID。
@@ -25,18 +27,24 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- 只取原生库(turso_sdk_kit), 不引用任何托管门面: 产品路径直调 turso.h 的 C ABI。 -->
+    <InternalsVisibleTo Include="Dsh.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!--
+      引擎随插件一起打包: 原生库(turso_sdk_kit)从 NuGet 取, 头文件(turso.h)随本模块提交。
+      用户装这个插件包就自带引擎, 不必自己下 turso。
+    -->
     <PackageReference Include="Turso.Data.Native" Version="0.8.3" GeneratePathProperty="true" ExcludeAssets="all" PrivateAssets="all" />
     <None Include="$(PkgTurso_Data_Native)/runtimes/$(DshTursoRid)/native/*"
           Link="%(Filename)%(Extension)"
           Visible="false"
           CopyToOutputDirectory="PreserveNewest"
           CopyToPublishDirectory="PreserveNewest" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <InternalsVisibleTo Include="Dsh.Tests" />
+    <None Include="native\turso.h"
+          Link="turso.h"
+          CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>
-

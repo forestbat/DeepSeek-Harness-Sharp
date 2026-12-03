@@ -254,7 +254,7 @@ public sealed class EditorLauncherTests
         using var fixture = new FakeEditorFixture();
         var executable = Path.Combine(fixture.Root, "fake-editor.cmd");
         var powershell = EditorDetector.FindOnPath("powershell.exe")!;
-        File.WriteAllText(executable, $"@echo off\r\n\"{powershell}\" -NoProfile -NonInteractive -File \"{Path.Combine(fixture.Root, "fake-editor.ps1")}\" %*\r\n");
+        File.WriteAllText(executable, $"@echo off\r\n\"{powershell}\" {FakeEditorFixture.ScriptArguments} \"{Path.Combine(fixture.Root, "fake-editor.ps1")}\" %*\r\n");
         var descriptor = fixture.Profile("batch") with
         {
             Command = executable,
@@ -591,7 +591,7 @@ public sealed class EditorLauncherTests
                 File.WriteAllText(Script, "if ($args[0] -eq 'fail') { exit 7 }\n[System.IO.File]::WriteAllLines($env:DSH_FAKE_EDITOR_OUTPUT, [string[]](@($args) + @((Get-Location).Path, $env:DSH_FAKE_EDITOR_VALUE)))\n");
             else File.WriteAllText(Script, "#!/bin/sh\nif [ \"$1\" = fail ]; then exit 7; fi\n{ printf '%s\\n' \"$@\"; pwd -P; printf '%s\\n' \"$DSH_FAKE_EDITOR_VALUE\"; } > \"$DSH_FAKE_EDITOR_OUTPUT\"\n");
             if (OperatingSystem.IsWindows())
-                File.WriteAllText(Executable, $"@echo off\r\n\"{CatalogCommand()}\" -NoProfile -NonInteractive -File \"{Script}\" %*\r\n");
+                File.WriteAllText(Executable, $"@echo off\r\n\"{CatalogCommand()}\" {ScriptArguments} \"{Script}\" %*\r\n");
             else File.SetUnixFileMode(Script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         }
         public EditorDescriptor Profile(string id, bool fail = false)
@@ -605,6 +605,15 @@ public sealed class EditorLauncherTests
             };
         }
         private static string CatalogCommand() => EditorDetector.FindOnPath("powershell.exe") ?? throw new InvalidOperationException("Windows PowerShell is required for the explicitly labeled fake-editor argv/cwd/env fixture.");
+
+        /**
+         * 跑这份假编辑器时要带的参数。
+         *
+         * 必须显式 `-ExecutionPolicy Bypass`: 这台机器的策略可能是 Restricted, 那时 `-File xxx.ps1`
+         * 直接报"禁止运行脚本", 二十来个用例就全挂在"编辑器退出码 1"上 —— 而它们验的是参数/工作目录/
+         * 环境变量的传递, 与宿主的脚本策略无关。
+         */
+        internal const string ScriptArguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File";
         public EditorLauncher Service(params EditorDescriptor[] profiles) => Service(new() { Editors = profiles }, profiles);
         public EditorLauncher Service(EditorOptions options, params EditorDescriptor[] profiles)
         {

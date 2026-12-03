@@ -22,12 +22,21 @@ public sealed record ProjectionSnapshot
      * 只**加**字段(带默认值、读出来是"没设过")不用 +1: 旧文件仍能还原出与当时一致的界面,
      * diff 预览那组字段(LineCount/DiffResultSeq)就是这种加法。
      */
-    public const int CurrentFormatVersion = 2;
+    public const int CurrentFormatVersion = 3;
 
     public required int FormatVersion { get; init; }
 
     /** 已投影到的下一条序号(= 最后一条事件的序号 + 1); 恢复之后从这里接着增量。 */
     public required long NextSeq { get; init; }
+
+    /**
+     * 这份投影覆盖的 [0, NextSeq) **没有缺口**。
+     *
+     * 它是"能不能拿来续投"的唯一判据: 有缺口的投影里, 消息之间少的那一段永远不会再被补画,
+     * 用它续下去就是"重开之后少一段"。写成字段而不是靠调用方自觉, 是因为读侧没法自己验证 ——
+     * 有缺口和没缺口的投影在 NextSeq 上长得一模一样。
+     */
+    public required bool Contiguous { get; init; }
 
     /** 与 NextSeq 对应的日志修订: 事件总数与已落盘字节数; 日志只追加, 两者不会变小。 */
     public required long TotalEvents { get; init; }
