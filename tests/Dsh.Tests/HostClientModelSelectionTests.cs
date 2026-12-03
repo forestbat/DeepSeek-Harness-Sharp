@@ -186,6 +186,35 @@ public sealed class HostClientModelSelectionTests
         Assert.Equal("two", await FirstTextAsync(llm, "s2"));
     }
 
+    /**
+     * 子代理自己没有 provider 绑定: 它的请求要沿着会话树上溯, 用根会话投递进来的那一份。
+     * 否则子代理会落到进程级适配器, 在远端宿主上表现为 no adapter。
+     */
+    [Fact]
+    public async Task SubagentSession_InheritsTheRootSessionsProvider()
+    {
+        var ctx = new Context();
+        var store = new SessionStore(ctx);
+        var rootId = SessionId.Create("root");
+        var childId = SessionId.Create("child");
+        store.Create(rootId);
+        store.Create(childId, header: new SessionHeader
+        {
+            Version = SessionHeader.SessionFormatVersion,
+            Id = childId,
+            CreatedAt = 1,
+            IsSeeded = false,
+            ParentSession = rootId,
+            RootSession = rootId,
+        });
+        var llm = new LlmRuntime(ctx);
+        using var registration = llm.RegisterSessionAdapter(rootId.Value, ProviderId, new MarkerAdapter("root-key"));
+
+        Assert.Equal("root-key", await FirstTextAsync(llm, childId.Value));
+        // 不是同一个线程的会话照旧走进程级表: 树上溯只认真正有根的那一个。
+        Assert.Throws<LlmException>(() => llm.ResolveModelInfo(ProviderId, Model, "stranger"));
+    }
+
     private static async Task<string> FirstTextAsync(LlmRuntime llm, string sessionId)
     {
         var text = "";
@@ -270,11 +299,11 @@ public sealed class HostClientModelSelectionTests
     }
 
     /**
-     * 宿主配置里缺这条 provider 时补写一次, 已有则绝不覆盖:
-     * 覆盖会换掉同一 Host 上别的客户端的 key, 也会抹掉用户手写的 models/context_window。
+     * 客户端带来的凭据只活在该会话的适配器里, 不写进宿主的 settings.yaml:
+     * 写进去就成了宿主全局配置, 同一 Host 上别的客户端会跟着花这支 key 的钱。
      */
     [Fact]
-    public async Task ClientProvider_FillsAMissingHostEntry_AndNeverOverwritesAnExistingOne()
+    public async Task ClientProvider_StaysInTheSessionAndNeverWritesHostSettings()
     {
         var cancellationToken = TestContext.Current.CancellationToken;
         var root = TempTree.CreateDirectory("host-provider-persist");
@@ -288,14 +317,11 @@ public sealed class HostClientModelSelectionTests
             await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, HostPtyDaemonForTests.Unused, cancellationToken);
 
             await CreateAndAskAsync(app, backend, root, endpoint.BaseUrl, "key-one", "hello-one", cancellationToken);
-            var written = HarnessSettings.Load(home).ResolveProvider(ProviderId);
-            Assert.NotNull(written);
-            Assert.Equal(endpoint.BaseUrl, written.Options!.BaseUrl);
-            Assert.Equal("key-one", written.Options.ApiKey);
+            Assert.Null(HarnessSettings.Load(home).ResolveProvider(ProviderId));
 
-            // 第二次带不同的 key: 已有条目保持原样, 会话仍然用新 key(会话级绑定覆盖全局)。
+            // 第二次带不同的 key: 同样不落盘, 会话用自己投递的那一支。
             var second = await CreateAndAskAsync(app, backend, root, endpoint.BaseUrl, "key-two", "hello-two", cancellationToken);
-            Assert.Equal("key-one", HarnessSettings.Load(home).ResolveProvider(ProviderId)!.Options!.ApiKey);
+            Assert.Null(HarnessSettings.Load(home).ResolveProvider(ProviderId));
             var conversations = endpoint.Requests
                 .Where(request => request.Path.EndsWith("/chat/completions", StringComparison.Ordinal)
                     && request.Body.Contains("hello-two", StringComparison.Ordinal))
@@ -303,6 +329,49 @@ public sealed class HostClientModelSelectionTests
             Assert.NotEmpty(conversations);
             Assert.All(conversations, request => Assert.Equal("Bearer key-two", request.Authorization));
             Assert.Equal(ProviderId, app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!.ResolveModelInfo(ProviderId, Model, second).Provider);
+        }
+        finally
+        {
+            TempTree.Delete(root);
+        }
+    }
+
+    /**
+     * 宿主重启后会话适配器没有了: 客户端下一次发消息重新投递规格就该继续跑, 而不是报 no adapter。
+     */
+    [Fact]
+    public async Task MessageAfterTheAdaptorIsGone_RedeliversTheProviderAndKeepsWorking()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var root = TempTree.CreateDirectory("host-provider-redeliver");
+        var home = HarnessHome.Resolve(root);
+        await using var endpoint = await StubEndpoint.StartAsync();
+        try
+        {
+            await File.WriteAllTextAsync(home.SettingsFile, GuiTestEnvironment.HomeSettings, cancellationToken);
+            string sessionId;
+            using (var app = await HarnessComposer.Compose(
+                new HarnessOptions(home, Cwd: root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime))
+            {
+                await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, HostPtyDaemonForTests.Unused, cancellationToken);
+                sessionId = await CreateAndAskAsync(app, backend, root, endpoint.BaseUrl, "key-after-restart", "hello-before", cancellationToken);
+            }
+
+            // 宿主进程重来: 会话级的 provider 绑定与已投递规格摘要都不在了。
+            using var restarted = await HarnessComposer.Compose(
+                new HarnessOptions(home, Cwd: root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+            await using var restartedBackend = await HarnessRemoteHostBackend.CreateAsync(restarted, HostPtyDaemonForTests.Unused, cancellationToken);
+            var spec = new RemoteProviderSpec(ProviderId, "openai-compatible", endpoint.BaseUrl, "key-after-restart");
+            await restartedBackend.Session.ResumeSessionAsync(sessionId, null, spec, cancellationToken);
+            await restartedBackend.Session.SendMessageAsync(sessionId, "hello-after", [], cancellationToken);
+            await restarted.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!.Get(SessionId.Create(sessionId))!.WhenIdle();
+
+            var after = endpoint.Requests
+                .Where(request => request.Path.EndsWith("/chat/completions", StringComparison.Ordinal)
+                    && request.Body.Contains("hello-after", StringComparison.Ordinal))
+                .ToArray();
+            Assert.NotEmpty(after);
+            Assert.All(after, request => Assert.Equal("Bearer key-after-restart", request.Authorization));
         }
         finally
         {

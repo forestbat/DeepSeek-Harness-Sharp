@@ -43,6 +43,9 @@ public sealed class LlmRuntime : Service
     /** 会话级模型元数据: 客户端带来自己解析出的推理档位/窗口, 远端没有目录快照时用它补齐。 */
     private readonly Dictionary<(string SessionId, string Provider, string Model), LlmResolvedModelInfo> _sessionModels = [];
     private readonly LlmStreamLimits _streamLimits;
+    /** 会话树查询: 首次用到时解析并缓存, 组合完成后才可能就绪。 */
+    private ISessionLineage? _lineage;
+    private bool _lineageResolved;
 
     public LlmRuntime(Context ctx, LlmStreamLimits? streamLimits = null) : base(ctx, ServiceName)
     {
@@ -107,8 +110,19 @@ public sealed class LlmRuntime : Service
             _sessionModels.Remove(key);
     }
 
+    /** 会话级模型元数据: 同样沿会话树上溯, 子代理才能拿到客户端解析出的推理档位。 */
+    private LlmResolvedModelInfo? SessionModelInfoOf(string sessionId, string provider, string model)
+    {
+        if (_sessionModels.TryGetValue((sessionId, provider, model), out var exact))
+            return exact;
+        var root = Lineage()?.RootOf(sessionId);
+        return root is { Length: > 0 } && !string.Equals(root, sessionId, StringComparison.Ordinal)
+            ? _sessionModels.GetValueOrDefault((root, provider, model))
+            : null;
+    }
+
     private LlmResolvedModelInfo WithSessionModelInfo(LlmResolvedModelInfo info, string provider, string model, string? sessionId)
-        => sessionId is not null && _sessionModels.TryGetValue((sessionId, provider, model), out var known)
+        => sessionId is not null && SessionModelInfoOf(sessionId, provider, model) is { } known
             ? info with
             {
                 ContextWindow = info.ContextWindow ?? known.ContextWindow,
@@ -145,6 +159,24 @@ public sealed class LlmRuntime : Service
         return await registration.Adapter.ProbeContextWindowAsync(model, cancellationToken).ConfigureAwait(false);
     }
 
+    /** 会话级绑定的实际键: 先认自己, 再认它所属的根会话。 */
+    private bool TrySessionAdapter(string sessionId, string provider, out Registration registration)
+    {
+        if (_sessionAdapters.TryGetValue((sessionId, provider), out registration!))
+            return true;
+        var root = Lineage()?.RootOf(sessionId);
+        return root is { Length: > 0 }
+            && !string.Equals(root, sessionId, StringComparison.Ordinal)
+            && _sessionAdapters.TryGetValue((root, provider), out registration!);
+    }
+
+    private ISessionLineage? Lineage()
+    {
+        if (!_lineageResolved && (_lineage = Ctx.Get<ISessionLineage>(ISessionLineage.ServiceName, false)) is not null)
+            _lineageResolved = true;
+        return _lineage;
+    }
+
     private Registration RegistrationFor(string provider, string? sessionId = null)
     {
         if (string.IsNullOrWhiteSpace(provider))
@@ -153,7 +185,7 @@ public sealed class LlmRuntime : Service
                 "no LLM provider is configured; set `global_default_model` or add a `providers` entry in settings.yaml",
                 LlmFailureCodes.NoAdapter));
         }
-        if (sessionId is not null && _sessionAdapters.TryGetValue((sessionId, provider), out var scoped))
+        if (sessionId is not null && TrySessionAdapter(sessionId, provider, out var scoped))
             return scoped;
         return _adapters.TryGetValue(provider, out var registration)
             ? registration

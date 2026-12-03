@@ -28,6 +28,50 @@ public sealed class FleetReconnectLimitTests
         }
     }
 
+    /**
+     * 用户下一次动作就是复位入口: 触顶后不重启 GUI 也能重新连, 但重连次数本身仍受上限约束。
+     */
+    [Fact]
+    public async Task Reconnect_ResumesWhenAUserActionWaitsForTheConnection()
+    {
+        var home = TempTree.CreateDirectory("reconnect-user-action");
+        try
+        {
+            var options = new FleetOptions
+            {
+                ClientName = "reconnect-user-action",
+                InitialBackoff = TimeSpan.FromMilliseconds(1),
+                MaxBackoff = TimeSpan.FromMilliseconds(1),
+                ReconnectMaxAttempts = 3,
+            };
+            await using var connection = new MachineConnection(MachineSpec.Local(home, "dead"), options);
+            var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            connection.StateChanged += _ =>
+            {
+                if (connection.Detail?.Contains("已停止重试", StringComparison.Ordinal) == true)
+                    stopped.TrySetResult();
+            };
+            connection.Start();
+            await stopped.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+
+            // 用户发起的等待会放行一轮重连: 状态表离开"已停止重试", 由用户自己取消等待。
+            using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var waiting = connection.WaitConnectedAsync(cancel.Token);
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+            while (DateTime.UtcNow < deadline
+                && connection.Detail?.Contains("已停止重试", StringComparison.Ordinal) == true)
+                await Task.Delay(20, Ct);
+            Assert.DoesNotContain("已停止重试", connection.Detail ?? "", StringComparison.Ordinal);
+
+            await cancel.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await waiting);
+        }
+        finally
+        {
+            TempTree.Delete(home);
+        }
+    }
+
     [Fact]
     public async Task Reconnect_StopsAfterTheConfiguredFailures_AndResumesOnRetry()
     {

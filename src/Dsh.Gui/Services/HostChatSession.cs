@@ -28,6 +28,8 @@ public sealed class HostChatSession : IDisposable
     private readonly List<SessionEvent> _deliverableEvents = [];
     /** 交付物是否随折叠批次认出来: 惰性历史为 true(打开时不扫整段), 整段物化时为 false(打开时扫一次)。 */
     private bool _observeBatches;
+    /** 最近一次投递给宿主的本地模型档案: 每条消息都要把凭据重新投递一次, 宿主重启后由此自愈。 */
+    private LocalModelProfile? _profile;
     /** 投影缓存: 命中时整段历史不必解析, 只补缓存之后的增量事件。 */
     private readonly ProjectionCache? _projections;
     /** 下一条事件的序号。是字段而不是"列表末条 + 1": 列表可能整段没取(投影缓存命中)或被卸载。 */
@@ -727,6 +729,8 @@ public sealed class HostChatSession : IDisposable
         LocalModelProfile? profile = null)
     {
         var navigation = ++_navigationGeneration;
+        if (profile is not null)
+            _profile = profile;
         // 切换也要记这一段: 没有它, 前端的"点击→首屏"只能拿到上一次 OpenAsync 的陈旧值,
         // 于是每次切换都多算一遍进程首次打开的开销(日志里 viewport_ms 因此恒为同一个数)。
         var clock = System.Diagnostics.Stopwatch.StartNew();
@@ -1097,6 +1101,7 @@ public sealed class HostChatSession : IDisposable
         if (!IsHarness || profile.Route is not { } route)
             return new RemoteCommandResult(false, null, null);
         var client = await ClientAsync(_lifetime.Token);
+        _profile = profile;
         await client.ResumeSessionAsync(Info.Id, _lifetime.Token, route, profile.Provider);
         return await client.SessionEditing.ExecuteSessionCommandAsync(
             Info.Id, $"/model {route.Provider}/{route.Model}", _lifetime.Token);
@@ -1110,6 +1115,7 @@ public sealed class HostChatSession : IDisposable
     {
         if (!IsHarness || profile.Route is not { } route)
             return;
+        _profile = profile;
         var client = await ClientAsync(_lifetime.Token);
         await client.ResumeSessionAsync(Info.Id, _lifetime.Token, route, profile.Provider);
     }
@@ -1122,7 +1128,9 @@ public sealed class HostChatSession : IDisposable
             await client.Agent.PromptAgentAsync(Info.Id, text, _lifetime.Token);
             return;
         }
-        await client.ResumeSessionAsync(Info.Id, _lifetime.Token);
+        // 带上当前 provider 规格(不带 route: 会话用什么模型只由用户在该会话里的选择决定):
+        // 宿主重启后会话适配器已经没了, 只靠这条投递才能继续发消息, 而不是报 no adapter。
+        await client.ResumeSessionAsync(Info.Id, _lifetime.Token, route: null, _profile?.Provider);
         await client.SendMessageAsync(Info.Id, text, images ?? [], _lifetime.Token);
     }
 

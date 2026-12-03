@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using Dsh.Boot;
 using Dsh.Core;
 using Dsh.Interaction;
@@ -39,21 +41,21 @@ internal static class HostModelSelection
 
     /**
      * 按会话注册客户端带来的 provider: 同名 provider 的新规格覆盖旧规格, 不波及宿主上别的会话。
-     * 宿主 settings.yaml 里没有这条 provider 时顺手补写一次(只在缺失时写), 这样进程重启后
-     * 会话级绑定虽然没了, 也不会静默回落到"有配置但 key 是占位符"的那条, 变成 HTTP 401。
-     *
-     * AuthToken 不参与补写: 账号令牌只随这次请求进来、只活在本会话的适配器里。
+     * 凭据只活在这个会话的适配器里, 不进宿主 settings.yaml —— 客户端是投递者, 每次消息都可以重新投递。
+     * 规格与上次投递的完全一致时不动适配器: 每条消息都重建一次等于把已建立的连接池丢掉。
      */
     internal static void BindProvider(HarnessRemoteRuntime runtime, string sessionId, RemoteProviderSpec? spec)
     {
         if (spec is not { Id.Length: > 0 } declared)
+            return;
+        var digest = SpecDigest(declared);
+        if (!runtime.SpecChanged(sessionId, declared.Id, digest) && runtime.HasSessionProvider(sessionId, declared.Id))
             return;
         var settings = new ProviderSettings
         {
             Type = declared.Type,
             Options = new ProviderOptions { BaseUrl = declared.BaseUrl, ApiKey = declared.ApiKey, ApiKeyEnv = declared.ApiKeyEnv },
         };
-        PersistIfAbsent(runtime.App.Home, declared.Id, settings);
         // 先注销本会话可能已有的同名绑定: 客户端换了 key/端点之后要立即生效。
         runtime.App.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName, false)?.UnregisterSessionAdapter(sessionId, declared.Id);
         var result = ProviderRegistrar.RegisterProvider(
@@ -62,34 +64,13 @@ internal static class HostModelSelection
         if (result.Handle is null)
             throw new InvalidOperationException($"client provider \"{declared.Id}\" was not registered on the host: {result.Error}");
         runtime.BindSessionProvider(sessionId, declared.Id, result.Handle);
+        runtime.RememberSpec(sessionId, declared.Id, digest);
     }
 
-    /**
-     * 只在宿主配置里确实没有这条 provider 时补写, 已有则一字不动。
-     * 覆盖写会把同一 Host 上别的客户端配的 key 换掉, 也会抹掉用户手写的 models/context_window 等字段。
-     */
-    private static void PersistIfAbsent(HarnessHome home, string providerId, ProviderSettings settings)
-    {
-        try
-        {
-            if (HarnessSettings.Load(home).ResolveProvider(providerId) is not null)
-                return;
-            // 客户端没带可用 key 时不写: 留一条没有凭据的配置只会在以后变成更难查的 401。
-            if (string.IsNullOrWhiteSpace(settings.Options?.ApiKey) && string.IsNullOrWhiteSpace(settings.Options?.ApiKeyEnv))
-                return;
-            HarnessSettings.Update(home, document =>
-            {
-                if (document.ResolveProvider(providerId) is not null)
-                    return false;
-                document.Providers[providerId] = settings;
-                return true;
-            });
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
-        {
-            // 宿主配置可能是只读挂载: 补写失败不该让这次会话起不来, 会话级绑定仍然有效。
-        }
-    }
+    /** 规格摘要: 系统里不再留明文副本, 只比指纹决定要不要重建适配器。 */
+    private static string SpecDigest(RemoteProviderSpec spec)
+        => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
+            $"{spec.Type}\n{spec.BaseUrl}\n{spec.ApiKeyEnv}\n{spec.ApiKey}\n{spec.AuthToken}")));
 
     /**
      * 会话的模型只由用户在该会话里的选择决定: 打开/恢复会话绝不改写它的请求头。
