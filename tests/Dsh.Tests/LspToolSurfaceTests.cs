@@ -195,17 +195,17 @@ public sealed class LspToolSurfaceTests
         }
     }
 
-    private sealed class FakeLanguageTools : Dsh.Lsp.Analysis.ILanguageToolProvider
+    private sealed class FakeLanguageTools : ILanguageToolProvider
     {
-        public Dsh.Lsp.Analysis.LanguageInfoProfile Profile { get; } = new(
+        public LanguageInfoProfile Profile { get; } = new(
             "fixture",
-            Dsh.Lsp.Analysis.LanguageTypeSystem.Nominal,
-            Dsh.Lsp.Analysis.LanguageGenerics.Invariant,
-            Dsh.Lsp.Analysis.LanguageNullability.None,
-            Dsh.Lsp.Analysis.LanguageOverloads.FullResolution,
-            Dsh.Lsp.Analysis.LanguageConversions.Implicit,
-            Dsh.Lsp.Analysis.LanguageMemberKinds.Method,
-            Dsh.Lsp.Analysis.LanguageFlowFeatures.None);
+            LanguageTypeSystem.Nominal,
+            LanguageGenerics.Invariant,
+            LanguageNullability.None,
+            LanguageOverloads.FullResolution,
+            LanguageConversions.Implicit,
+            LanguageMemberKinds.Method,
+            LanguageFlowFeatures.None);
 
         public IReadOnlyList<ToolDefinition> CreateTools() =>
         [
