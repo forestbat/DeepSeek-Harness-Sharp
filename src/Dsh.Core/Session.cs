@@ -583,6 +583,18 @@ public sealed class Session
         return sessionEvent;
     }
 
+    /**
+     * 表面节点与替换代数的一致快照: 追加与替换都在写锁里发生, 因此这份快照不会被"追加到一半"读到。
+     *
+     * 任何按顺序扫一遍表面的判断(工具配对余额、计量、选区)都必须基于它, 否则读到的是错位的序号序列 ——
+     * 现场故障就是压缩报 `tool/result ... has no matching tool-call (corrupt surface)`, 而日志其实配平。
+     */
+    public SurfaceSnapshot TakeSurfaceSnapshot()
+    {
+        lock (_writeGate)
+            return new SurfaceSnapshot([.. _surfaceManager.Nodes], _surfaceManager.ReplaceGeneration);
+    }
+
     public void Rename(string title)
     {
         Header = Header with { Title = title };

@@ -14,7 +14,13 @@ namespace Dsh.Persistence.Database;
  */
 internal static class EventStoreSchema
 {
-    public const int Version = 1;
+    /**
+     * 库结构版本。升到 2 的唯一原因是 `surface_fold` 里那份折叠检查点的格式没变、**内容**变可信了:
+     * v1 时窗口化会话会把"区间整个落在常驻窗口之前"的 replace 当成插到表头, 检查点里因此攒下一批
+     * 前面没有对应工具调用的结果, 之后每次压缩都报 `tool-pairing balance ... (corrupt surface)`。
+     * 折叠已修好(见 `Surface.Plan.None`), 旧检查点只能作废重折 —— 它只是缓存。
+     */
+    public const int Version = 2;
 
     /**
      * 建表脚本。全文搜索的位置在这里预留(与事件同库, 粒度是事件, 靠 seq 指回 frame):
@@ -81,8 +87,12 @@ internal static class EventStoreSchema
     {
         connection.ExecuteScript(ConfigureScript);
         connection.ExecuteScript(CreateScript);
-        var version = connection.Scalar("SELECT value FROM meta WHERE key = 'schema_version'", null);
-        _ = version;
+        var known = connection.Scalar("SELECT COUNT(*) FROM meta WHERE key = 'schema_version'", null);
+        // 折叠检查点是纯缓存: 版本一变就整表丢掉, 重折一遍比留着一份格式对不上的节点表安全得多。
+        if (known == 0 || connection.Scalar(
+                "SELECT COUNT(*) FROM meta WHERE key = 'schema_version' AND CAST(value AS INTEGER) < ?1",
+                statement => statement.BindInt(1, Version)) > 0)
+            connection.Execute("DELETE FROM surface_fold");
         connection.Execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?1)",
             statement => statement.BindText(1, Version.ToString(CultureInfo.InvariantCulture)));
     }

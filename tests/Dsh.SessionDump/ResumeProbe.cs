@@ -112,7 +112,103 @@ internal static class ResumeProbe
         return 0;
     }
 
-    public static int Run(string root, string sessionId, int tailEvents)
+    /**
+     * 工具配对余额探针: 只折到 `upToSeq`(不含)这一条为止, 然后按 surface 顺序算"未回应的工具调用数",
+     * 把第一次变负的位置连同它前后的节点打出来。
+     *
+     * 压缩报 `tool-pairing balance: tool/result ... has no matching tool-call` 时, 现场早就被后续事件
+     * 改过去了; 这个探针回到出事的那一刻看余额, 用来判断是"哪一条把对子劈开了"。
+     */
+    public static int Balance(string root, string sessionId, long upToSeq)
+    {
+        using var persistence = new JsonlSessionPersistence(root, warn: message => Console.WriteLine($"  warn: {message}"));
+        var id = SessionId.Create(sessionId);
+        using var handle = persistence.Open(id, SessionAccess.Read);
+        var events = handle.Read().Where(e => e.Seq < upToSeq).ToList();
+        Console.WriteLine($"{sessionId}: {events.Count} events up to #{upToSeq}");
+        var fold = Surface.Fold(events);
+        var bySeq = events.ToDictionary(e => e.Seq);
+        var balance = 0;
+        var firstNegative = -1;
+        for (var index = 0; index < fold.Nodes.Count; index++)
+        {
+            var seq = fold.Nodes[index];
+            var delta = bySeq[seq].Data switch
+            {
+                AssistantMessagePayload assistant => assistant.Message.Content.OfType<ToolCallBlock>().Count(),
+                ToolResultPayload => -1,
+                _ => 0,
+            };
+            balance += delta;
+            if (balance < 0 && firstNegative < 0)
+                firstNegative = index;
+        }
+        Console.WriteLine($"surface {fold.Nodes.Count} nodes, final balance {balance}, first negative at {(firstNegative < 0 ? "none" : firstNegative.ToString())}");
+        if (fold.Nodes.Count <= 40)
+            Console.WriteLine($"  nodes: {string.Join(", ", fold.Nodes.Select(seq => $"#{seq}:{bySeq[seq].Type}"))}");
+        if (firstNegative >= 0)
+        {
+            for (var index = Math.Max(0, firstNegative - 6); index <= Math.Min(fold.Nodes.Count - 1, firstNegative + 2); index++)
+            {
+                var seq = fold.Nodes[index];
+                var sessionEvent = bySeq[seq];
+                var callId = sessionEvent.Data is ToolResultPayload result ? result.Message.ToolSource.CallId.Value : "";
+                var mark = index == firstNegative ? " <<<" : "";
+                Console.WriteLine($"  [{index}] #{seq} {sessionEvent.Type} {callId}{mark}\n      op={Describe(sessionEvent.SurfaceOp)} sources={(sessionEvent.SourceEventSeqs is { } sources ? sources.Count : 0)}");
+            }
+        }
+        return firstNegative < 0 ? 0 : 1;
+    }
+
+    private static string Describe(SurfaceOp? op) => op switch
+    {
+        SurfaceOp.Replace replace => $"replace[{replace.Start},{replace.End}]",
+        null => "-",
+        _ => op.GetType().Name,
+    };
+
+    /**
+     * 折叠检查点探针: 把 `*.surface` 里那份检查点与"从头折一遍"的结果对照, 找出第一处分歧。
+     *
+     * 现场故障: 命中检查点打开时表面多出十几条节点, 其中一条工具结果前面没有它的调用,
+     * 压缩于是报 `tool-pairing balance ... (corrupt surface)`; 同一份日志不带检查点折出来却是配平的。
+     */
+    public static int Fold(string root, string sessionId)
+    {
+        using var persistence = new JsonlSessionPersistence(root, warn: message => Console.WriteLine($"  warn: {message}"));
+        var id = SessionId.Create(sessionId);
+        using var handle = persistence.Open(id, SessionAccess.Read);
+        var events = handle.Read();
+        var fresh = Surface.Fold(events);
+        var cached = persistence.TryLoadSurfaceFold(id);
+        Console.WriteLine($"{sessionId}: events {events.Count}, fresh fold {fresh.Nodes.Count} nodes");
+        if (cached is not { } snapshot)
+        {
+            Console.WriteLine("  no surface checkpoint (or it was rejected)");
+            return 0;
+        }
+        Console.WriteLine($"  checkpoint: foldedThrough {snapshot.TotalEvents}, generation {snapshot.ReplaceGeneration}, {snapshot.Nodes.Count} nodes");
+        var adopted = Session.FromWindow(
+            id,
+            new SessionWindow(0, events.Count, events, (offset, count) => [.. events.Skip((int)offset).Take(count)]),
+            handle.Header,
+            handle.InheritedEventCount,
+            snapshot);
+        var adoptedNodes = adopted.SurfaceManager.Nodes;
+        Console.WriteLine($"  adopted fold {adoptedNodes.Count} nodes, generation {adopted.SurfaceManager.ReplaceGeneration}");
+        var divergence = 0;
+        while (divergence < Math.Min(adoptedNodes.Count, fresh.Nodes.Count)
+            && adoptedNodes[divergence] == fresh.Nodes[divergence])
+            divergence += 1;
+        Console.WriteLine(divergence == adoptedNodes.Count && divergence == fresh.Nodes.Count
+            ? "  identical"
+            : $"  first difference at index {divergence}: adopted #{adoptedNodes.ElementAtOrDefault(divergence)} vs fresh #{fresh.Nodes.ElementAtOrDefault(divergence)}");
+        foreach (var seq in adoptedNodes.Skip(divergence).Take(12))
+            Console.WriteLine($"    adopted-only #{seq}: {handle.Read().FirstOrDefault(e => e.Seq == seq)?.Type}");
+        return 0;
+    }
+
+public static int Run(string root, string sessionId, int tailEvents)
     {
         using var persistence = new JsonlSessionPersistence(root, warn: message => Console.WriteLine($"  warn: {message}"));
         var id = SessionId.Create(sessionId);
