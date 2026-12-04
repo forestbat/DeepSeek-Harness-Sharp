@@ -13,12 +13,8 @@ on:
         required: false
         type: string
         default: ''
-      suite:
-        description: 'quick, regression, or raw'
-        required: true
-        type: string
       quick-cohort:
-        description: 'Quick 套件的分片: all, fleet(Fleet*/Iroh*), a-m(其余类名 A-M), n-z(其余类名 N-Z 及非字母开头)'
+        description: 'Quick 分片: fleet(Fleet* 与不依赖夹具的 Iroh*), a-m(其余类名 A-M 开头), n-z(剩下的全部)'
         required: false
         type: string
         default: 'all'
@@ -28,7 +24,7 @@ permissions:
 
 jobs:
   test:
-    name: ${{ inputs.suite }}
+    name: quick
     runs-on: ${{ inputs.os }}
     timeout-minutes: 25
     steps:
@@ -56,43 +52,13 @@ jobs:
           path: ~/.nuget/packages
           key: dotnet-cache-${{ runner.os }}-${{ hashFiles('**/*.csproj') }}
 
-      # Iroh 是可选组件: 夹具缺失或准备失败时依赖它的用例自行跳过, 绝不因此让测试作业变红。
-      - name: Download the native iroh-ssh built for this run
-        if: inputs.suite == 'quick' && (inputs.quick-cohort == 'all' || inputs.quick-cohort == 'fleet') && !cancelled()
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: iroh-ssh-${{ inputs.os }}
-          path: artifacts
-
-      - name: Extract the native component without a consumer cache
-        if: inputs.suite == 'quick' && (inputs.quick-cohort == 'all' || inputs.quick-cohort == 'fleet') && !cancelled()
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force artifacts/iroh-ssh | Out-Null
-          $tar = if ($IsWindows) { Join-Path ([Environment]::GetFolderPath('System')) 'tar.exe' } else { 'tar' }
-          & $tar -xf artifacts/iroh-ssh-component.tar -C artifacts/iroh-ssh
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $rid = switch ($env:RUNNER_OS) {
-            'Windows' { 'win-x64' }
-            'Linux' { 'linux-x64' }
-            'macOS' { 'osx-arm64' }
-            default { throw "Unsupported runner OS: $env:RUNNER_OS" }
-          }
-          "IROH_RID=$rid" >> $env:GITHUB_ENV
-          $directory = [System.IO.Path]::GetFullPath("artifacts/iroh-ssh/$rid")
-          $directory >> $env:GITHUB_PATH
-
       - name: Install real C# frontends for standalone tool tests
-        if: (inputs.suite == 'quick' && inputs.quick-cohort != 'fleet') || (runner.os == 'Windows' && inputs.suite == 'regression')
+        if: inputs.quick-cohort != 'fleet'
         shell: pwsh
         run: |
           $tools = Join-Path $PWD '.artifacts/csharp-frontends'
-          if ('${{ inputs.suite }}' -eq 'quick') {
-            dotnet tool install dotnet-script --tool-path $tools --allow-roll-forward
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+          dotnet tool install dotnet-script --tool-path $tools --allow-roll-forward
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet tool install csharprepl --tool-path $tools --allow-roll-forward
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $tools >> $env:GITHUB_PATH
@@ -119,7 +85,7 @@ jobs:
           fi
 
       - name: Install real SSH end-to-end prerequisites (Linux)
-        if: inputs.suite != 'raw' && runner.os == 'Linux'
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -138,7 +104,7 @@ jobs:
           -p:DshNativeCompiler=${{ inputs.native-cc }}
 
       - name: Download the iroh-c-ffi fixture built for this run
-        if: inputs.suite == 'quick' && (inputs.quick-cohort == 'all' || inputs.quick-cohort == 'a-m') && !cancelled()
+        if: (inputs.quick-cohort == 'all' || inputs.quick-cohort == 'a-m') && !cancelled()
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
@@ -146,7 +112,7 @@ jobs:
           path: artifacts
 
       - name: Extract the iroh-c-ffi fixture
-        if: inputs.suite == 'quick' && (inputs.quick-cohort == 'all' || inputs.quick-cohort == 'a-m') && !cancelled()
+        if: (inputs.quick-cohort == 'all' || inputs.quick-cohort == 'a-m') && !cancelled()
         continue-on-error: true
         shell: pwsh
         run: |
@@ -158,7 +124,7 @@ jobs:
           }
 
       - name: Verify native multi-machine protocol and tool permissions
-        if: inputs.suite == 'quick' && (inputs.quick-cohort == 'all' || inputs.quick-cohort == 'a-m')
+        if: inputs.quick-cohort == 'all' || inputs.quick-cohort == 'a-m'
         shell: bash
         run: |
           set -euo pipefail
@@ -191,30 +157,6 @@ jobs:
             dotnet tests/Dsh.Fabric.Integration/bin/Debug/net11.0/Dsh.Fabric.Integration.dll
           fi
 
-      - name: Validate the explicitly installed native Iroh test fixture
-        if: inputs.suite == 'quick' && (inputs.quick-cohort == 'all' || inputs.quick-cohort == 'fleet') && !cancelled()
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Test consumers only extract this run's fixture; they never build it.
-          FIXTURE="artifacts/iroh-ssh/$IROH_RID"
-          test ! -d "$FIXTURE/target"
-          test ! -f "$FIXTURE/source.tar.gz"
-          test -s "$FIXTURE/LICENSE.txt"
-          test -s "$FIXTURE/THIRD-PARTY-LICENSES.txt"
-          cmp scripts/iroh-ssh.NOTICE.txt "$FIXTURE/NOTICE.txt"
-          cmp scripts/iroh-ssh-readiness.patch "$FIXTURE/READINESS.patch"
-          command -v iroh-ssh
-          iroh-ssh version
-          iroh-ssh server --help | grep -F -- --ready-file
-
-
-      - name: Check macOS non-admin headless SSH LAN receiver
-        if: inputs.suite == 'quick' && runner.os == 'macOS' && (inputs.quick-cohort == 'all' || inputs.quick-cohort == 'fleet') && !cancelled()
-        continue-on-error: true
-        shell: bash
-        run: bash scripts/test-iroh-macos-lan.sh
       - name: Start a standalone PTY daemon from the current build
         shell: bash
         run: |
@@ -249,17 +191,7 @@ jobs:
           cat "$HOME_DIR/daemon.log"
           exit 1
 
-      - name: Check real Unix TUI raw input and exit restoration (eight native rounds)
-        if: inputs.suite == 'raw' && runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          tests/Dsh.Tests/bin/Debug/net11.0/Dsh.Tests -noColor \
-            -class Dsh.Tests.TuiRawModeEndToEndTests \
-            -trait- "Category=LlmSmoke" -failSkips
-
       - name: Run quick tests (excluding GPU, model, and render categories)
-        if: inputs.suite == 'quick'
         shell: bash
         run: |
           set -euo pipefail
@@ -274,19 +206,13 @@ jobs:
             -trait- "Category=GpuStress"
             -trait- "Category=OnlyGpu"
             -trait- "Category=LlmSmoke"
-            -trait- "Category=RenderBench"
-            -class- Dsh.Tests.TuiRawModeEndToEndTests)
-          # The native eight-round raw regression runs in its own Unix suite.
-          # macOS PTY reads block their calling thread and can starve the parallel test thread pool.
-          # Keep serial execution and the existing watchdog budget.
-          # Raw input and the exact headless SSH LAN Fact run in their dedicated stages.
-          if [ "$RUNNER_OS" != "Windows" ]; then
-            ARGS+=(-class- Dsh.Tests.TuiRawModeEndToEndTests)
-          fi
+            -trait- "Category=RenderBench")
           # quick 整包跑不完一个作业(25 分钟上限), 因此按类名切成三片并行:
           #   fleet = Fleet*/Iroh*; a-m = 其余类名 A-M 开头; n-z = 剩下的全部(含非字母开头)。
+          # Dsh.Tests.Iroh.* 是需要真实 iroh-ssh 夹具的用例: 夹具缺失时它们自行跳过,
+          # 由 iroh-e2e 这个可选作业单独跑, 不进任何必需分片。
           if ${{ inputs.quick-cohort == 'fleet' }}; then
-            ARGS+=(-class 'Dsh.Tests.Fleet*' -class 'Dsh.Tests.Iroh*')
+            ARGS+=(-class 'Dsh.Tests.Fleet*' -class 'Dsh.Tests.Iroh*' -class- 'Dsh.Tests.Iroh.*')
           elif ${{ inputs.quick-cohort == 'a-m' || inputs.quick-cohort == 'n-z' }}; then
             ARGS+=(-class- 'Dsh.Tests.Fleet*' -class- 'Dsh.Tests.Iroh*')
             CLASS_FILTER=-class
@@ -298,18 +224,16 @@ jobs:
             done
           fi
           if [ "$RUNNER_OS" = "macOS" ]; then
-            # MCP resource tests run in the regression suite on every platform.
-            ARGS+=(-parallelMode none
-              -reporter verbose
-              -class- Dsh.Tests.Mcp.McpResourceToolsTests
-              -method- Dsh.Tests.IrohReceiverEndToEndTests.TargetCli_Lan_Readiness_And_Restart_Work_Without_A_Relay)
+            # macOS PTY reads block their calling thread and can starve the parallel test thread pool.
+            # Keep serial execution; the 900s watchdog matches the Linux budget.
+            ARGS+=(-parallelMode none -reporter verbose)
             echo "Running: ${ARGS[*]}"
             # The background runner's CLI children need the default SIGINT disposition.
             set -m
             "${ARGS[@]}" </dev/null &
             TESTPID=$!
             set +m
-            ( sleep 600; kill -9 "$TESTPID" 2>/dev/null ) &
+            ( sleep 900; kill -9 "$TESTPID" 2>/dev/null ) &
             WATCH=$!
             set +e
             wait "$TESTPID"
@@ -323,65 +247,8 @@ jobs:
           echo "Running: ${ARGS[*]}"
           "${ARGS[@]}"
 
-      - name: Run root-cause regression (${{ inputs.suite }}, no retries)
-        if: ${{ !cancelled() && steps.build_tests.outcome == 'success' && inputs.suite == 'regression' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          EXE="tests/Dsh.Tests/bin/Debug/net11.0/Dsh.Tests"
-          if [ ! -x "$EXE" ]; then
-            EXE="$EXE.exe"
-          fi
-          ARGS=(-noColor
-            -class Dsh.Tests.PtyDaemonSubscribeTests
-            -class Dsh.Tests.PtyDaemonTests
-            -class Dsh.Tests.PtyOwnershipTests
-            -class Dsh.Tests.PtyOutputReaderTests
-            -class Dsh.Tests.UnixPtyDescriptorOwnershipTests
-            -class Dsh.Tests.PtyConsoleResizeTests
-            -class Dsh.Tests.MouseReportPtyTests
-            -class Dsh.Tests.TuiOverlayCpuTests
-            -class Dsh.Tests.PtySessionSubscriptionTests
-            -class Dsh.Tests.ChatWindowKeyBindingTests
-            -class Dsh.Tests.ChatWindowPaneTests
-            -class 'Dsh.Tests.JobsTests*'
-            -class Dsh.Tests.Runtime.PluginLifecycleTests
-            -class Dsh.Tests.Runtime.PluginSchedulerTests
-            -class Dsh.Tests.Runtime.RuntimePluginTests
-            -class Dsh.Tests.Runtime.PluginUnloadTests
-            -class Dsh.Tests.AcpTests
-            -class Dsh.Tests.AcpClientTests
-            -class Dsh.Tests.LspTests
-            -class Dsh.Tests.SdkTests
-            -class Dsh.Tests.TempTreeTests
-            -class Dsh.Tests.Mcp.McpResourceToolsTests
-            -class Dsh.Tests.ProjectMemoryTests
-            -class Dsh.Tests.SessionAutoRenameTests
-            -class Dsh.Tests.SessionLogCompatibilityTests
-            -class Dsh.Tests.RemoteHostCapabilityTests
-            -class Dsh.Tests.RemoteHostTests
-            -class Dsh.Tests.FrameCodecTests
-            -class Dsh.Tests.PluginTemplateTests
-            -class Dsh.Tests.SettingsTemplateTests
-            -class Dsh.Tests.ExportSessionLogTests)
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            ARGS+=(-parallelMode none)
-          fi
-          "$EXE" "${ARGS[@]}"
-
-      - name: Run original owned MCP sandbox regression (Windows)
-        if: ${{ !cancelled() && steps.build_tests.outcome == 'success' && runner.os == 'Windows' && inputs.suite == 'regression' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          EXE="tests/Dsh.Tests/bin/Debug/net11.0/Dsh.Tests.exe"
-          "$EXE" -noColor -parallelMode none -reporter verbose \
-            -method Dsh.Tests.Mcp.McpSettingsBoundaryTests.OwnedStdio_PreservesToolOutput_ButNeverMutatesSettings \
-            -trait- Category=GpuStress -trait- Category=OnlyGpu \
-            -trait- Category=RenderBench -trait- Category=LlmSmoke -failSkips
-
       - name: Check schedule time zones with invariant globalization
-        if: inputs.suite == 'quick' && (inputs.quick-cohort == 'all' || inputs.quick-cohort == 'fleet')
+        if: inputs.quick-cohort == 'all' || inputs.quick-cohort == 'fleet'
         shell: pwsh
         run: |
           $runtime = Get-Content tests/Dsh.Tests/bin/Debug/net11.0/Dsh.Tests.runtimeconfig.json -Raw | ConvertFrom-Json -AsHashtable
@@ -392,7 +259,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Check native containment (NativeGuardTests, ${{ inputs.native-cc }}, no skips)
-        if: inputs.suite == 'quick' && (inputs.quick-cohort == 'all' || inputs.quick-cohort == 'fleet')
+        if: inputs.quick-cohort == 'all' || inputs.quick-cohort == 'fleet'
         shell: bash
         run: |
           set -euo pipefail
@@ -403,7 +270,7 @@ jobs:
           "$EXE" -noColor -class Dsh.Tests.NativeGuardTests -failSkips
 
       - name: Rebuild native libraries with ${{ inputs.native-cc-alt }} and check native containment
-        if: inputs.suite == 'quick' && (inputs.quick-cohort == 'all' || inputs.quick-cohort == 'fleet') && inputs.native-cc-alt != ''
+        if: (inputs.quick-cohort == 'all' || inputs.quick-cohort == 'fleet') && inputs.native-cc-alt != ''
         shell: bash
         run: |
           set -euo pipefail

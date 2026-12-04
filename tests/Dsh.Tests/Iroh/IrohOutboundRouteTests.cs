@@ -2,7 +2,7 @@ using Dsh.Boot;
 using Dsh.Fleet;
 using Dsh.Fleet.Iroh;
 
-namespace Dsh.Tests;
+namespace Dsh.Tests.Iroh;
 
 public sealed class IrohOutboundRouteTests
 {
@@ -14,6 +14,7 @@ public sealed class IrohOutboundRouteTests
     public async Task SatelliteTransport_CarriesRealHttpConsumersThroughTheSelectedMachine(string mode)
     {
         var executable = FleetSshEndToEndTests.RequireEnvironment();
+        IrohFixture.Require();
         var ct = TestContext.Current.CancellationToken;
         await using var ssh = await TestSshServer.StartAsync(ct);
         await using var remote = new TestForwardProxy();

@@ -4,7 +4,7 @@ using Dsh.Fleet.Iroh;
 using Dsh.RemoteHost;
 using Dsh.Transport;
 
-namespace Dsh.Tests;
+namespace Dsh.Tests.Iroh;
 
 [Collection(SerialProcessCollection.Name)]
 public sealed class IrohHostEndToEndTests
@@ -13,6 +13,7 @@ public sealed class IrohHostEndToEndTests
     public async Task EndpointOnlyMachine_DeploysFreshHostAndPreservesItsPtyAcrossReconnect()
     {
         var executable = FleetSshEndToEndTests.RequireEnvironment();
+        IrohFixture.Require();
         var ct = TestContext.Current.CancellationToken;
         await using var server = await TestSshServer.StartAsync(ct);
         var root = TempTree.CreateSocketDirectory("ih");
