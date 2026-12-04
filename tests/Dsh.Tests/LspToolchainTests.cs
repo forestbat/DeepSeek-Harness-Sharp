@@ -147,10 +147,10 @@ public sealed class LspToolchainTests : IDisposable
 
     /**
      * 一次探测落空不该变成永久的结论: 冷启动或机器繁忙会让第一次读版本失败,
-     * 但工具本身是好的。失败不入缓存, 调用方再问一次就能拿到版本。
+     * 但工具本身是好的。第二次机会足够把它读出来。
      */
     [Fact]
-    public void TransientProbeFailure_IsNotCached()
+    public void TransientProbeFailure_GetsASecondChance()
     {
         var directory = Folder("transient");
         var marker = Path.Combine(directory, "attempted");
@@ -174,6 +174,32 @@ public sealed class LspToolchainTests : IDisposable
 
         // 第一次退出码非 0(不算版本), 第二次照常报出版本。
         Assert.Equal("fixture 9.9.9", ToolchainVersions.Read(script));
+    }
+
+    /** 读不出就是读不出: 两次尝试之后记住结论, 不能让每个调用方各等两轮超时。 */
+    [Fact]
+    public void RepeatedProbeFailure_StopsAfterTwoAttempts()
+    {
+        var directory = Folder("failing");
+        var counter = Path.Combine(directory, "attempts.txt");
+        var script = Path.Combine(directory, OperatingSystem.IsWindows() ? "failing-version.cmd" : "failing-version");
+        if (OperatingSystem.IsWindows())
+        {
+            File.WriteAllText(script, $"""
+                @echo off
+                echo x>> "{counter}"
+                exit /b 3
+                """);
+        }
+        else
+        {
+            File.WriteAllText(script, $"#!/bin/sh\necho x >> '{counter}'\nexit 3\n");
+            File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        }
+
+        Assert.Null(ToolchainVersions.Read(script));
+        Assert.Null(ToolchainVersions.Read(script));
+        Assert.Equal(2, File.ReadAllLines(counter).Length);
     }
 
     private string Folder(string name)

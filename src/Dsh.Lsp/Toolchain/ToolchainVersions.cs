@@ -9,23 +9,19 @@ public static class ToolchainVersions
 {
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(10);
 
-    private static readonly ConcurrentDictionary<string, string> Cache =
+    private static readonly ConcurrentDictionary<string, string?> Cache =
         new(StringComparer.OrdinalIgnoreCase);
 
     /**
      * 版本是稳定属性, 读失败却是瞬时的: 冷启动、机器繁忙、超时都可能让一次探测落空。
-     * 因此只缓存成功的结果, 并在放弃前再探一次 —— 第二次数十毫秒就够, 因为驱动已经被读进页缓存。
+     * 所以先给它第二次机会(驱动已被读进页缓存, 第二次通常立刻返回), 再把结果记住 ——
+     * 包括记住"读不出来", 否则每个调用方都要为一个坏工具各等两轮超时。
      */
     public static string? Read(string executable)
     {
         if (string.IsNullOrWhiteSpace(executable))
             return null;
-        if (Cache.TryGetValue(executable, out var cached))
-            return cached;
-        var version = Probe(executable) ?? Probe(executable);
-        if (version is not null)
-            Cache[executable] = version;
-        return version;
+        return Cache.GetOrAdd(executable, key => Probe(key) ?? Probe(key));
     }
 
     private static string? Probe(string executable)

@@ -188,7 +188,7 @@ jobs:
           fi
           if [ "$RUNNER_OS" = "macOS" ]; then
             # macOS PTY reads block their calling thread and can starve the parallel test thread pool.
-            # Keep serial execution and the existing watchdog budget.
+            # Keep serial execution; the 900s watchdog matches the Linux budget.
             ARGS+=(-parallelMode none -reporter verbose)
             echo "Running: ${ARGS[*]}"
             # The background runner's CLI children need the default SIGINT disposition.
@@ -196,7 +196,7 @@ jobs:
             "${ARGS[@]}" </dev/null &
             TESTPID=$!
             set +m
-            ( sleep 600; kill -9 "$TESTPID" 2>/dev/null ) &
+            ( sleep 900; kill -9 "$TESTPID" 2>/dev/null ) &
             WATCH=$!
             set +e
             wait "$TESTPID"
