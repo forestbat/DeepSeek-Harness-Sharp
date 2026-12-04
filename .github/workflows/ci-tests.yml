@@ -90,10 +90,10 @@ jobs:
         run: |
           $tools = Join-Path $PWD '.artifacts/csharp-frontends'
           if ('${{ inputs.suite }}' -eq 'quick') {
-            dotnet tool install dotnet-script --version 2.0.1 --tool-path $tools --allow-roll-forward
+            dotnet tool install dotnet-script --tool-path $tools --allow-roll-forward
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          dotnet tool install csharprepl --version 0.9.2 --tool-path $tools --allow-roll-forward
+          dotnet tool install csharprepl --tool-path $tools --allow-roll-forward
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $tools >> $env:GITHUB_PATH
 

@@ -9,6 +9,8 @@ using Dsh.Core;
 using Dsh.Gui.Services;
 using Dsh.Gui.ViewModels;
 using Dsh.RemoteHost;
+// Dsh.Gui.Services 里有同名记录(远端模型选择), 这里要的是安卓本地模型配置。
+using LocalModelProfile = Dsh.Android.Services.LocalModelProfile;
 
 namespace Dsh.Android.ViewModels;
 

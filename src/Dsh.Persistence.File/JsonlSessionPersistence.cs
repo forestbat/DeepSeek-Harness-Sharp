@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -16,9 +15,16 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     private const int TailLockAttempts = 100;
     private static readonly TimeSpan TailLockRetryDelay = TimeSpan.FromMilliseconds(5);
     private const string BackendName = "session-persistence-jsonl";
-    /** 表面派生缓存的文件头魔数与版本: 格式一变就让旧缓存作废, 不要拿旧列表去当折叠结果。 */
+    /**
+     * 表面派生缓存的文件头魔数与版本: 格式一变就让旧缓存作废, 不要拿旧列表去当折叠结果。
+     *
+     * v2: 窗口化会话里"替换区间整个落在常驻窗口之前"的 replace 曾被当成"插到表头", 于是检查点里
+     * 攒下一批前面没有对应工具调用的结果(顺序还是反的), 之后每次压缩都报
+     * `tool-pairing balance: tool/result ... has no matching tool-call (corrupt surface)`。
+     * 折叠本身已经修好(见 `Surface.Plan.None`), 而 v1 写下的那些检查点只能作废重折。
+     */
     private const string SurfaceFoldMagic = "surface-fold";
-    private const int SurfaceFoldVersion = 1;
+    private const int SurfaceFoldVersion = 2;
     /** 超过这么多节点的表面就不缓存了: 没压过的百万级会话本来就要折一遍, 5MB 的缓存只会拖慢每次落盘。 */
     private const int MaxCachedSurfaceNodes = 32_768;
     private const string ArtifactKind = "jsonl";

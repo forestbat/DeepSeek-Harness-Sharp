@@ -20,7 +20,10 @@ public sealed class MachineConnection : IWorkspaceMachine
     private readonly RemoteHostSubscriptions _subscriptions;
     private readonly CancellationTokenSource _lifetime = new();
     private readonly TaskCompletionSource _settled = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly SemaphoreSlim _retry = new(0);
+    /** 触顶后停在离线, 一次用户动作放行一轮; 容量 1 让连点不会攒出多轮重连。 */
+    private readonly SemaphoreSlim _retry = new(0, 1);
+    /** 是否正停在上限之后: 只有这时才接受"重新开始一轮"。 */
+    private volatile bool _parked;
     private TaskCompletionSource<HostLease> _connected = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private string? _commandPath;
     private Task? _loop;
@@ -32,7 +35,8 @@ public sealed class MachineConnection : IWorkspaceMachine
         Machine = machine;
         Network = new FleetNetwork(this);
         _options = options;
-        _subscriptions = new RemoteHostSubscriptions(WaitConnectedAsync, _lifetime.Token);
+        // 订阅在后台自己转, 不能由它反复把上限清零; 只有用户发起的等待才允许重新开始一轮。
+        _subscriptions = new RemoteHostSubscriptions(token => WaitInternalAsync(token), _lifetime.Token);
     }
 
     public MachineSpec Machine { get; }
@@ -93,21 +97,37 @@ public sealed class MachineConnection : IWorkspaceMachine
     /** 连续失败触顶后重新开始重连(重置计数与退避), 由用户显式触发。 */
     public Task RetryAsync()
     {
+        RequestReconnect();
+        return Task.CompletedTask;
+    }
+
+    /** 放行一轮重连: 只有确实停在上限之后才有效, 因此后台轮询不会把上限顶穿。 */
+    public void RequestReconnect()
+    {
+        if (!_parked)
+            return;
         try
         {
-            _retry.Release();
+            if (_retry.CurrentCount == 0)
+                _retry.Release();
         }
-        catch (ObjectDisposedException)
+        catch (Exception error) when (error is SemaphoreFullException or ObjectDisposedException)
         {
         }
-        return Task.CompletedTask;
     }
 
     /** Completes once the first attempt has connected, failed, or ended during disposal. */
     public Task WaitSettledAsync(CancellationToken cancellationToken) => _settled.Task.WaitAsync(cancellationToken);
 
+    /** 用户发起的等待: 若机器停在上限之后, 这一次等待会先放行一轮重连。 */
     public Task<HostLease> WaitConnectedAsync(CancellationToken cancellationToken)
+        => WaitInternalAsync(cancellationToken, userInitiated: true);
+
+    /** 后台订阅用: 只等, 不复位上限, 否则轮询会把"不再无限重连"这条规则架空。 */
+    private Task<HostLease> WaitInternalAsync(CancellationToken cancellationToken, bool userInitiated = false)
     {
+        if (userInitiated)
+            RequestReconnect();
         lock (_gate)
             return _connected.Task.WaitAsync(cancellationToken);
     }
@@ -198,8 +218,17 @@ public sealed class MachineConnection : IWorkspaceMachine
             if (_options.ReconnectMaxAttempts > 0 && failures >= _options.ReconnectMaxAttempts)
             {
                 // 连续失败触顶: 停在离线状态等用户显式重试, 不再无限重连。
+                // 先置标志再公告状态: 看到"已停止重试"的调用方那一刻就应该能放行下一轮。
+                _parked = true;
                 SetState(MachineConnectionState.Offline, $"连续 {failures} 次重连失败，已停止重试（{Detail}）");
-                await _retry.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    await _retry.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _parked = false;
+                }
                 failures = 0;
                 continue;
             }

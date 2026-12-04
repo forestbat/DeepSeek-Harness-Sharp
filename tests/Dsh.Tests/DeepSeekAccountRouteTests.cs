@@ -321,11 +321,37 @@ public sealed class DeepSeekAccountRouteTests
 
         private AgentFixture(AgentRegistry agents) => _agents = agents;
 
-        public static Task<AgentFixture> StartAsync(Context ctx)
+        public static async Task<AgentFixture> StartAsync(Context ctx)
         {
             _ = ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false) ?? new AgentRegistry(ctx);
             _ = ctx.Get<AgentLoop>(AgentLoop.ServiceName, false) ?? new AgentLoop(ctx);
-            return Task.FromResult(new AgentFixture(ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!));
+            await WaitForAccountRouteAsync(ctx);
+            return new AgentFixture(ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!);
+        }
+
+        /**
+         * 等账号路由注册完。它在启动时是后台注册的(AccountRouteFallback.OnAccountChanged 用 Task.Run):
+         * 不等就跑一轮, 请求配置里 provider/model 还是空的, 那一轮会在驱动边界被吞掉(见 KickCore 的 catch),
+         * 表现为"很快就跑完、请求头是空模型"—— macOS CI 上 0.14s 就失败正是这个。
+         * 没有账号服务或未登录时立即返回: 那几条用例本来就该在没有路由的情况下跑。
+         */
+        private static async Task WaitForAccountRouteAsync(Context ctx)
+        {
+            var llm = ctx.Get<LlmRuntime>(LlmRuntime.ServiceName, false);
+            if (llm is null || InferenceCredentials.Origin(ctx) is not { } origin)
+                return;
+            var credentials = ctx.Get<IInferenceCredentials>(IInferenceCredentials.ServiceName, false);
+            if (credentials?.TryGetToken(origin) is not { Length: > 0 })
+                return;
+            // 账号可能落到自己那条 `deepseek-account`, 也可能落到用户已配的同类 provider 上;
+            // 判据统一成"有任一 provider 能列出模型", 不猜它选了哪一条。
+            var deadline = DateTimeOffset.UtcNow.AddSeconds(20);
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                if (llm.ListProviders().Any(provider => llm.ListModels(provider.Id).Count > 0))
+                    return;
+                await Task.Delay(25, TestContext.Current.CancellationToken);
+            }
         }
 
         /** 跑一轮并返回最终请求头里的模型; 失败由调用方从异常里看。 */

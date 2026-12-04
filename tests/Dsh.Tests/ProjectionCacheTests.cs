@@ -293,6 +293,9 @@ public sealed class ProjectionCacheTests
 
         var path = cache.PathFor(MachineSpec.LocalName, id.Value);
         Assert.True(File.Exists(path));
+        // 打开会话时那次保存是后台发起的, 可能晚于上面显式等待的那次落盘。不等它写静就写坏文件的话,
+        // 它会用一份有效快照盖掉这堆垃圾, 于是"缓存坏了"这条根本没被验证到(实测 CI 上偶发)。
+        await SettledWriteTimeAsync(path);
         await File.WriteAllBytesAsync(path, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], TestContext.Current.CancellationToken);
 
         var second = await environment.OpenChatAsync(id, cache);

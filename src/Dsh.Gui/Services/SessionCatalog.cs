@@ -87,18 +87,25 @@ public sealed class SessionCatalog(Context ctx, FleetWorkspace fleet)
         return node;
     }
 
-    /** 分组键: 归一化后的完整路径; 空 cwd 归到一个占位组。 */
-    public static string WorkspacePath(string? cwd)
+    /**
+     * 分组键: 归一化后的完整路径; 空 cwd 归到一个占位组。
+     * 只有本机路径能用本机 OS 规则归一化: 远端路径交给 Path.GetFullPath 会变成 "D:\home\pub\x" 这类客户端路径
+     * (远端 Linux 上是 /home/pub/x), 再被当成页面路径送回远端就是一个不存在的目录。
+     */
+    public static string WorkspacePath(string? cwd, bool localMachine = true)
     {
         if (string.IsNullOrWhiteSpace(cwd))
             return UnspecifiedWorkspace;
+        var trimmed = cwd.Trim();
+        if (!localMachine)
+            return trimmed;
         try
         {
-            return Path.GetFullPath(cwd.Trim());
+            return Path.GetFullPath(trimmed);
         }
         catch (Exception)
         {
-            return cwd.Trim();
+            return trimmed;
         }
     }
 

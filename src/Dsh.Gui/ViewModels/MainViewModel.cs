@@ -193,7 +193,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             Gui,
             Home,
             () => (_chat.Machine, _chat.Id.Value),
-            () => new WorkspacePageContext(_chat.Machine, CurrentWorkspace),
+            ChatPageContext,
             () => LocalModelProfile.For(Home, Composer.ModelLabel, Composer.ReasoningLabel, ModelMetadata, AccountToken));
         workspace.NavigationRequested += destination => Page = destination switch
         {
@@ -651,9 +651,15 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         RefreshSessions();
     }
 
+    /**
+     * 没有会话在眼前时(工作台/聊天页), 文件/Git 选项卡跟随当前聊天会话的机器与目录。
+     * 会话在眼前时由工作区自己用那张卡片上的机器与 ProjectPath —— 那是**那台机器**上的原样路径, 不能再经本机 Path 归一化。
+     */
+    private WorkspacePageContext ChatPageContext() => new(_chat.Machine, CurrentWorkspace);
+
     private void UpdateCurrentWorkspace()
     {
-        var updated = SessionCatalog.WorkspacePath(_chat.Header.Cwd);
+        var updated = SessionCatalog.WorkspacePath(_chat.Header.Cwd, _chat.Machine == MachineSpec.LocalName);
         if (string.Equals(CurrentWorkspace, updated, StringComparison.Ordinal))
             return;
         CurrentWorkspace = updated;
@@ -1816,10 +1822,12 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     private async Task NewSessionAsync()
     {
-        // 显式设置的工作区优先于当前会话目录: 设置项的意义就是让用户摆脱"会话永远落在启动目录"
-        var cwd = Gui.Load().DefaultWorkspace
+        // 显式设置的工作区优先于当前会话目录: 设置项的意义就是让用户摆脱"会话永远落在启动目录"。
+        // 但它是**本机**路径, 只对本机有意义; 送给远端会被当成相对路径拼到那台机器的家目录下(/home/pub/D:\...)。
+        var localMachine = _chat.Machine == MachineSpec.LocalName;
+        var cwd = (localMachine ? Gui.Load().DefaultWorkspace : null)
             ?? _chat.Header.Cwd
-            ?? Environment.CurrentDirectory;
+            ?? (localMachine ? Environment.CurrentDirectory : RemotePaths.Home);
         Page = AppPage.Chat;
         try
         {
