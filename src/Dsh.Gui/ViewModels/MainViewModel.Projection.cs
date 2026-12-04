@@ -45,12 +45,14 @@ public sealed partial class MainViewModel
     internal ProjectionSnapshot CaptureProjection(ProjectionAnchor anchor)
     {
         var positions = new Dictionary<MessageViewModel, int>(Messages.Count, ReferenceEqualityComparer.Instance);
-        for (var index = 0; index < Messages.Count; index++)
-            positions[Messages[index]] = index;
         var diffs = new List<DiffCardSnapshot>();
         var messages = new List<MessageSnapshot>(Messages.Count);
         foreach (var message in Messages)
         {
+            // 排队气泡不是事件, 由 Queued 单独存: 混进 Messages 会让恢复时多出一条一模一样的气泡。
+            if (message.IsQueued)
+                continue;
+            positions[message] = messages.Count;
             int? diff = null;
             if (message.Diff is { } card)
             {
@@ -131,6 +133,11 @@ public sealed partial class MainViewModel
             Diffs = diffs,
             DisplayTurn = _displayTurn,
             CurrentDisplayTurn = _currentDisplayTurn,
+            Queued =
+            [
+                .. _queuedNextTurn.Select(text => new QueuedUserSnapshot(InboxTargets.NextTurn, text)),
+                .. _queuedNextStep.Select(text => new QueuedUserSnapshot(InboxTargets.NextStep, text)),
+            ],
         };
     }
 
@@ -224,6 +231,12 @@ public sealed partial class MainViewModel
                 presentation.Seq,
                 (IReadOnlyList<PresentedFile>)[.. presentation.Files.Select(file => new PresentedFile(file.Path, file.Description))]))],
             canOpen: true);
+        // 队列也要跟着缓存走: 存的是"还排着的正文", 恢复之后按它重画尾部那组"⏸ 已排队"。
+        _queuedNextTurn.Clear();
+        _queuedNextStep.Clear();
+        foreach (var queued in snapshot.Queued)
+            (queued.Target == InboxTargets.NextStep ? _queuedNextStep : _queuedNextTurn).Add(queued.Text);
+        RefreshQueuedMessages();
         MessagesChanged?.Invoke();
     }
 

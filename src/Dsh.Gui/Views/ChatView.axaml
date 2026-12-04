@@ -195,7 +195,7 @@
         <DataTemplate x:DataType="vm:MessageViewModel">
             <Border Classes="Msg" Classes.user="{Binding IsUser}" HorizontalAlignment="{Binding Align}">
               <StackPanel Spacing="3">
-                <TextBlock Text="{Binding Role}" Classes="Tertiary" IsVisible="{Binding HasRole}" />
+                <TextBlock Text="{Binding RoleLabel}" Classes="Tertiary" IsVisible="{Binding HasRole}" />
 
                 <!--
                   折叠按钮放在预览行**上面**: 展开时预览行会消失, 按钮若在它下面就会上移一行(实测 20px),
