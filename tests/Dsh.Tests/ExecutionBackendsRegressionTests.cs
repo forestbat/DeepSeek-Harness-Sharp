@@ -703,6 +703,7 @@ public sealed class ExecutionBackendsRegressionTests
             try
             {
                 var fabricBackend = new FabricAgentExecutionBackend(stateDir);
+                server.InspectOutput = "fabric-waited-output";
                 server.InspectState = "working";
                 await using var fabricHandle = await fabricBackend.DispatchAsync(new AgentDispatchRequest(
                     TargetId: "fabric:local:worker",
@@ -712,7 +713,6 @@ public sealed class ExecutionBackendsRegressionTests
                 var fabricWaitTask = fabricHandle.WaitForCompletionAsync(Ct);
                 await server.InspectEntered.Task.WaitAsync(Ct);
                 server.InspectState = "completed";
-                server.InspectOutput = "fabric-waited-output";
                 var fabricDone = await fabricWaitTask;
                 Assert.True(fabricDone.Completed);
                 Assert.Equal(AgentExecutionOutcome.Completed, fabricDone.Outcome);
