@@ -47,3 +47,7 @@ kubeconfig
 
 # 本机构建环境路径(JDK/Android SDK)
 android.local.props
+
+# Python 缓存(选测规则脚本与其单测)
+__pycache__/
+*.pyc

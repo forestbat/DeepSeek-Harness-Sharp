@@ -1,7 +1,7 @@
 using Dsh.Fleet;
 using Dsh.Fleet.Iroh;
 
-namespace Dsh.Tests;
+namespace Dsh.Tests.Iroh;
 
 public sealed class IrohMultiplexingTests
 {
@@ -9,7 +9,7 @@ public sealed class IrohMultiplexingTests
     public async Task ExistingTcpMaster_CannotExecuteCommandsForAnIrohEndpoint()
     {
         _ = FleetSshEndToEndTests.RequireEnvironment();
-        _ = IrohSshComponent.RequireExecutable();
+        IrohFixture.Require();
         var ct = TestContext.Current.CancellationToken;
         await using var server = await TestSshServer.StartAsync(ct);
         // OpenSSH adds a random suffix while binding, so the socket itself uses the shallow unique path.

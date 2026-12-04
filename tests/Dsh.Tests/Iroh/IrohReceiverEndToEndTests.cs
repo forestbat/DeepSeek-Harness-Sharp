@@ -2,7 +2,7 @@ using Dsh.Boot;
 using Dsh.Fleet;
 using Dsh.Fleet.Iroh;
 
-namespace Dsh.Tests;
+namespace Dsh.Tests.Iroh;
 
 public sealed class IrohReceiverEndToEndTests
 {
@@ -15,6 +15,7 @@ public sealed class IrohReceiverEndToEndTests
     private static async Task ExerciseReceiverLifecycleAsync(bool directOnly, CancellationToken ct)
     {
         var executable = FleetSshEndToEndTests.RequireEnvironment();
+        IrohFixture.Require();
         await using var server = await TestSshServer.StartAsync(ct);
         var root = TempTree.CreateSocketDirectory("ie");
         // A dead custom relay must still permit discovery and transport through the LAN.
