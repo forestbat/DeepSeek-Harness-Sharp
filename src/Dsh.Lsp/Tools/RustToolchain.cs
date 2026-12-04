@@ -33,7 +33,11 @@ public static class RustToolchain
         LanguageMemberKinds.Field | LanguageMemberKinds.Method | LanguageMemberKinds.NestedType,
         LanguageFlowFeatures.None);
 
-    /** 找到的那一份 rust-analyzer; 缺席时这门语言走服务器档 profile。 */
+    /**
+     * 找到的那一份 rust-analyzer; 缺席时这门语言走服务器档 profile。
+     *
+     * 只找到文件不算数: rustup 会给没装组件的工具留一个同名代理, 它一跑就退, 会话连初始化都过不去。
+     */
     public static ToolchainInstall? Install()
         => ToolchainLocator.Locate(new ToolchainQuery("rust-analyzer")
         {
@@ -41,7 +45,9 @@ public static class RustToolchain
             WellKnown = OperatingSystem.IsWindows()
                 ? ["%USERPROFILE%\\.cargo\\bin", "%USERPROFILE%\\.rustup\\toolchains\\*\\bin"]
                 : ["~/.cargo/bin", "~/.rustup/toolchains/*/bin"],
-        });
+        }) is { } install && ToolchainVersions.Read(install.Executable) is not null
+            ? install
+            : null;
 
     /** rust-analyzer 找得到才算有编译期语义; 否则保留服务器档 profile。 */
     public static bool Available() => Install() is not null;

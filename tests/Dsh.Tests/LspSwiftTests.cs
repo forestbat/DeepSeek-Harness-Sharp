@@ -159,7 +159,13 @@ public sealed class LspSwiftTests
         var analyzer = new SwiftAnalyzer(new SwiftOptions());
         if (!analyzer.IsAvailable)
         {
-            Assert.Empty(names);
+            // 没有 swiftc 就没有编译期语义: 只剩服务器档 profile 那个通用工具, 且报告必须明说没有编译器。
+            Assert.Equal(["swift_type_system"], names);
+            var fallback = await CapabilitiesAsync(runtime);
+            Assert.Equal("server", fallback["semantics"]!["value"]!.GetValue<string>());
+            var absent = Assert.Single(fallback["toolchains"]!.AsArray());
+            Assert.Equal("swiftc-ast", absent!["role"]!.GetValue<string>());
+            Assert.False(absent["available"]!.GetValue<bool>());
             return;
         }
 

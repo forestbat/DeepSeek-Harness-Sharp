@@ -92,6 +92,10 @@ rules: []
 #     serverProxy: http://127.0.0.1:7890
 #   # 连续失败(建连报错或心跳超时)达到该次数就停止重连，等用户手动重试；0 表示不限，正常断开不计入
 #   reconnect_max_attempts: 5
+#   # machine_sessions/machine_send_message 等一台机器连上的上限秒数；已经停下的机器直接按状态报告，不会一直等
+#   session_connect_wait_seconds: 20
+#   # machine_sessions 一次最多列出多少个会话
+#   session_list_limit: 40
 
 # 插件沙箱；false 时保持现有加载/执行方式
 sandbox:
@@ -685,6 +689,10 @@ plugins:
 #     serverProxy:
 #   连续失败(建连报错或心跳超时)达到该次数就停止重连, 等用户手动重试; 0 表示不限
 #   reconnect_max_attempts:
+#   machine_* 工具等一台机器连上的上限秒数; 连不上的机器不会把整个调用拖住
+#   session_connect_wait_seconds:
+#   machine_* 工具一次最多列出多少个会话
+#   session_list_limit:
 # 本机 HTTP 出口
 # network:
 #   出口代理

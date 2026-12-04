@@ -147,12 +147,8 @@ public static class RoslynProbe
             {
                 foreach (var sdk in Directory.EnumerateDirectories(sdks).OrderDescending())
                 {
-                    yield return Path.Combine(sdk, "Roslyn", "bincore");
-                    foreach (var tool in Directory.EnumerateDirectories(sdk, "*", SearchOption.AllDirectories))
-                    {
-                        if (HasWorkspaces(tool))
-                            yield return tool;
-                    }
+                    foreach (var directory in SdkRoslynDirectories(sdk))
+                        yield return directory;
                 }
             }
 
@@ -161,12 +157,8 @@ public static class RoslynProbe
             {
                 foreach (var sdk in Directory.EnumerateDirectories(programSdks).OrderDescending())
                 {
-                    yield return Path.Combine(sdk, "Roslyn", "bincore");
-                    foreach (var tool in Directory.EnumerateDirectories(sdk, "*", SearchOption.AllDirectories))
-                    {
-                        if (HasWorkspaces(tool))
-                            yield return tool;
-                    }
+                    foreach (var directory in SdkRoslynDirectories(sdk))
+                        yield return directory;
                 }
             }
         }
@@ -183,14 +175,27 @@ public static class RoslynProbe
                     continue;
                 foreach (var sdk in Directory.EnumerateDirectories(sdks).OrderDescending())
                 {
-                    yield return Path.Combine(sdk, "Roslyn", "bincore");
-                    foreach (var tool in Directory.EnumerateDirectories(sdk, "*", SearchOption.AllDirectories))
-                    {
-                        if (HasWorkspaces(tool))
-                            yield return tool;
-                    }
+                    foreach (var directory in SdkRoslynDirectories(sdk))
+                        yield return directory;
                 }
             }
+        }
+    }
+
+    /**
+     * 一份 SDK 里的 Roslyn 程序集: 编译器在 Roslyn/bincore, Workspaces 只随 SDK 自带的 dotnet 工具
+     * (例如 dotnet-format)发货, 所以只扫 DotnetTools —— 整份 SDK 递归有一千多个目录, 每次启动都扫太贵。
+     */
+    private static IEnumerable<string> SdkRoslynDirectories(string sdk)
+    {
+        yield return Path.Combine(sdk, "Roslyn", "bincore");
+        var tools = Path.Combine(sdk, "DotnetTools");
+        if (!Directory.Exists(tools))
+            yield break;
+        foreach (var tool in Directory.EnumerateDirectories(tools, "*", SearchOption.AllDirectories))
+        {
+            if (HasWorkspaces(tool))
+                yield return tool;
         }
     }
 

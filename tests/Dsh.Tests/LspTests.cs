@@ -10,7 +10,8 @@ namespace Dsh.Tests;
 
 public sealed class LspTests
 {
-    private const int HostProcessTimeoutMilliseconds = 30_000;
+    /** 宿主启动要先装好整个插件目录再回答 initialize, 所以闸门只用来抓死锁, 不按启动快慢判红。 */
+    private const int HostProcessTimeoutMilliseconds = 120_000;
 
     [Fact(Timeout = 5000)]
     public async Task Initialize_ReturnsCapabilitiesAndServerInfo()

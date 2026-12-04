@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 
 namespace Dsh.Lsp.Protocol;
 
@@ -103,22 +103,32 @@ public static class LspDocumentUri
         return false;
     }
 
+    /**
+     * 把服务器回传的 file URI 收成这台机器上的规范形式。
+     *
+     * 服务器可能写成 file:///d%3A/... 或 file:///D:/...: Uri.LocalPath 给出 "/d:/..."，
+     * 直接交给 GetFullPath 会拼成当前盘的相对路径，所以先处理盘符。
+     * 盘符只在这台机器是 Windows 时才有意义: 是就保留并统一成大写盘符，不是就去掉。
+     */
     public static string Normalize(string uri)
     {
         if (!Uri.TryCreate(uri, UriKind.Absolute, out var parsed))
             return uri;
         if (!parsed.IsFile)
             return parsed.AbsoluteUri;
-        // 服务器回的 file URI 可能写成 file:///d%3A/...，Uri.LocalPath 会给出 "/d:/..."，
-        // 直接交给 GetFullPath 会拼成当前盘的相对路径，所以先去掉盘符前的那一个 '/' 并统一盘符大小写。
-        var path = parsed.LocalPath;
-        if (OperatingSystem.IsWindows() && path.Length > 1)
-        {
-            var drive = path[0] == '/' ? path[1..] : path;
-            if (drive.Length > 1 && drive[1] == ':')
-                return FromPath(char.ToUpperInvariant(drive[0]) + drive[1..]);
-        }
+        return LocalPath(parsed.LocalPath) is { } path
+            ? FromPath(path)
+            : parsed.AbsoluteUri;
+    }
 
-        return parsed.AbsoluteUri;
+    /** 带盘符的绝对路径按本机平台改写; 没有盘符时返回 null, 调用方保持原样。 */
+    private static string? LocalPath(string local)
+    {
+        var withoutRoot = local.StartsWith('/') ? local[1..] : local;
+        if (withoutRoot.Length < 2 || withoutRoot[1] != ':')
+            return null;
+        return OperatingSystem.IsWindows()
+            ? char.ToUpperInvariant(withoutRoot[0]) + withoutRoot[1..]
+            : withoutRoot[2..];
     }
 }

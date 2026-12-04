@@ -50,7 +50,8 @@ public static class ToolchainVersions
             }
 
             var text = FirstLine(output.GetAwaiter().GetResult());
-            return text ?? FirstLine(error.GetAwaiter().GetResult());
+            // 退出的工具没报版本: 把它的错误文本当成版本会让能力报告编出一个并不存在的版本。
+            return process.ExitCode == 0 ? text ?? FirstLine(error.GetAwaiter().GetResult()) : null;
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
