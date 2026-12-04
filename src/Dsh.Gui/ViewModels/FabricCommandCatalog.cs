@@ -8,7 +8,7 @@ public static class FabricCommandCatalog
     private static readonly JsonElement Contract = Dsh.Fabric.FabricLocalContract.Contract;
 
     public static IReadOnlyList<FabricCommandDefinition> Commands { get; } = Contract.GetProperty("commands")
-        .EnumerateObject().Where(command => command.Name is not ("snapshot_fetch" or "stream_open" or "service_attach" or "service_accept"))
+        .EnumerateObject().Where(command => command.Name is not ("snapshot_fetch" or "stream_open" or "service_attach" or "service_accept" or "graceful_shutdown"))
         .Select(command => new FabricCommandDefinition(command.Name, command.Value)).ToArray();
 
     public static JsonElement Resolve(JsonElement schema) => schema.TryGetProperty("ref", out var reference)

@@ -1,8 +1,25 @@
 diff --git a/src/endpoint.rs b/src/endpoint.rs
-index 8bd93a0f..6f6245ff 100644
+index 8bd93a0..71dab94 100644
 --- a/src/endpoint.rs
 +++ b/src/endpoint.rs
-@@ -406,6 +406,23 @@ pub async fn connection_free(conn: repr_c::Box<Connection>) {
+@@ -360,12 +360,10 @@ pub async fn connection_accept_bi(
+     recv: &mut repr_c::Box<RecvStream>,
+ ) -> EndpointResult {
+     ffi_await!(async move {
+-        let res = conn
+-            .connection
+-            .read()
+-            .await
+-            .as_ref()
+-            .expect("connection not initialized")
++        let Some(connection) = conn.connection.read().await.clone() else {
++            return EndpointResult::AcceptBiFailed;
++        };
++        let res = connection
+             .accept_bi()
+             .await
+             .context("accept_uni");
+@@ -406,6 +404,23 @@ pub async fn connection_free(conn: repr_c::Box<Connection>) {
      })
  }
  
@@ -26,3 +43,82 @@ index 8bd93a0f..6f6245ff 100644
  /// Estimated roundtrip time for the current connection's selected path in milli seconds.
  /// Returns 0 if no path is selected.
  #[ffi_export(executor=tokio_executor)]
+@@ -615,12 +630,13 @@ pub async fn endpoint_accept(
+ async fn accept_conn(
+     ep: &repr_c::Box<Endpoint>,
+ ) -> Result<(Vec<u8>, iroh::endpoint::Connection), AcceptError> {
+-    let mut conn = ep
++    let endpoint = ep
+         .ep
+         .read()
+         .await
+-        .as_ref()
+-        .expect("endpoint not initalized")
++        .clone()
++        .ok_or_else(|| AcceptError::ConnectionClosed(anyhow::anyhow!("connection closed")))?;
++    let mut conn = endpoint
+         .accept()
+         .await
+         .ok_or(AcceptError::ConnectionClosed(anyhow::anyhow!(
+@@ -787,12 +803,10 @@ pub async fn connection_open_bi(
+     recv: &mut repr_c::Box<RecvStream>,
+ ) -> EndpointResult {
+     ffi_await!(async move {
+-        let res = conn
+-            .connection
+-            .read()
+-            .await
+-            .as_ref()
+-            .expect("connection not initialized")
++        let Some(connection) = conn.connection.read().await.clone() else {
++            return EndpointResult::ConnectBiError;
++        };
++        let res = connection
+             .open_bi()
+             .await;
+ 
+@@ -864,12 +878,10 @@ pub async fn endpoint_connect(
+     out: &repr_c::Box<Connection>,
+ ) -> EndpointResult {
+     ffi_await!(async move {
+-        let conn = ep
+-            .ep
+-            .read()
+-            .await
+-            .as_ref()
+-            .expect("endpoint not initialized")
++        let Some(endpoint) = ep.ep.read().await.clone() else {
++            return EndpointResult::ConnectError;
++        };
++        let conn = endpoint
+             .connect(endpoint_addr, alpn.as_ref())
+             .await;
+ 
+@@ -895,13 +907,20 @@ pub async fn endpoint_connect(
+ #[ffi_export(executor=tokio_executor)]
+ pub async fn endpoint_close(ep: repr_c::Box<Endpoint>) {
+     ffi_await!(async move {
+-        ep.ep
+-            .write()
+-            .await
+-            .take()
+-            .expect("endpoint not initialized")
+-            .close()
+-            .await
++        if let Some(endpoint) = ep.ep.write().await.take() {
++            endpoint.close().await;
++        }
++    })
++}
++
++/// Closes the underlying iroh endpoint without freeing the FFI handle,
++/// allowing concurrent accept/connect calls to unwind cleanly before `endpoint_free`.
++#[ffi_export(executor=tokio_executor)]
++pub async fn endpoint_shutdown(ep: &repr_c::Box<Endpoint>) {
++    ffi_await!(async move {
++        if let Some(endpoint) = ep.ep.write().await.take() {
++            endpoint.close().await;
++        }
+     })
+ }
+ 

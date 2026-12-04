@@ -1,15 +1,15 @@
 using System.Collections.ObjectModel;
-using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using Dsh.Boot;
 using Dsh.Fabric;
 
 namespace Dsh.Gui.ViewModels;
 
-/** The operator console attaches to a Runtime; disposing the page only detaches its local client. */
+/** The operator console attaches to a Host-embedded Fabric node; disposing the page only detaches its local client. */
 public sealed partial class FabricViewModel : ObservableObject, IDisposable
 {
     private readonly CancellationTokenSource _lifetime = new();
@@ -25,8 +25,9 @@ public sealed partial class FabricViewModel : ObservableObject, IDisposable
     private bool _disposed;
     private const int RefreshIntervalSeconds = 5;
 
-    public FabricViewModel()
+    public FabricViewModel(string? defaultStateDirectory = null)
     {
+        _stateDirectory = string.IsNullOrWhiteSpace(defaultStateDirectory) ? DefaultStateDirectory() : defaultStateDirectory;
         _selectedGroup = Groups[0];
         SelectGroup();
         Remote = new FabricRemoteViewModel(() => CreateClient());
@@ -39,15 +40,13 @@ public sealed partial class FabricViewModel : ObservableObject, IDisposable
     public ObservableCollection<FabricResultNode> Result { get; } = [];
     public FabricRemoteViewModel Remote { get; }
 
-    [ObservableProperty] private string _stateDirectory = DefaultStateDirectory();
-    [ObservableProperty] private string _executable = Environment.ProcessPath ?? "dsharp";
+    [ObservableProperty] private string _stateDirectory;
     [ObservableProperty] private string _selectedGroup;
     [ObservableProperty] private FabricCommandDefinition? _selectedCommand;
-    [ObservableProperty] private string _status = "选择 Fabric 状态目录并连接。连接不会启动 Runtime。";
+    [ObservableProperty] private string _status = "连接到当前 Host 的 Fabric 节点（生命周期随 Host 管理）。";
     [ObservableProperty] private string _endpoint = "未连接";
     [ObservableProperty] private bool _connected;
     [ObservableProperty] private bool _confirmed;
-    [ObservableProperty] private bool _lifecycleConfirmed;
     [ObservableProperty] private bool _hasPending;
     [ObservableProperty] private string _requestId = "";
 
@@ -67,11 +66,10 @@ public sealed partial class FabricViewModel : ObservableObject, IDisposable
     {
         "space_grant" => "权限替换该成员的八项授权。授权与本机资源暴露分别管理。",
         "service_expose" or "service_unexpose" => "仅填写所选 kind 对应的字段；其余可选字段保持空值。",
-        "space_invite" => "邀请写入 Runtime 所在机器的 output path；邀请内容不会出现在普通状态列表中。",
+        "space_invite" => "邀请写入 Host 所在机器的 output path；邀请内容不会出现在普通状态列表中。",
         "process_delete" => "仅能归档已结束的进程，并删除其输出。",
         "agent_define" => "program 必须实现 Fabric Agent stdio 协议；普通命令行程序不能直接作为 Agent。",
-        "graceful_shutdown" => "这会显式停止当前 Runtime。关闭本页面不会执行此操作。",
-        _ => "参数由 Fabric 原生协议定义。空值、授权和服务生命周期以 Runtime 的响应为准。",
+        _ => "参数由 Fabric 原生协议定义。空值、授权和服务生命周期以 Host 的响应为准。",
     };
 
     partial void OnSelectedGroupChanged(string value) => SelectGroup();
@@ -246,65 +244,6 @@ public sealed partial class FabricViewModel : ObservableObject, IDisposable
         HasPending = false;
     }
 
-    [RelayCommand]
-    private async Task LifecycleAsync(string operation)
-    {
-        if (operation is not ("start" or "stop" or "restart")) return;
-        if (!LifecycleConfirmed) { Status = "请确认显式改变 Runtime 生命周期。"; return; }
-        try
-        {
-            _ = CreateClient();
-            var start = BuildLifecycleStartInfo(Executable, StateDirectory, operation);
-            using var process = Process.Start(start) ?? throw new IOException("Unable to start Fabric lifecycle command.");
-            var output = process.StandardOutput.ReadToEndAsync();
-            var error = process.StandardError.ReadToEndAsync();
-            await WaitForLauncherAsync(process, _lifetime.Token);
-            var standardOutput = await output;
-            var standardError = await error;
-            _lifetime.Token.ThrowIfCancellationRequested();
-            LifecycleConfirmed = false;
-            if (process.ExitCode != 0) { Status = string.IsNullOrWhiteSpace(standardError) ? $"Fabric exit {process.ExitCode}: {standardOutput}" : standardError; return; }
-            if (operation == "stop") { Disconnect(); Status = "Runtime 已停止。"; }
-            else await ConnectAsync(_lifetime.Token);
-        }
-        catch (Exception error) { Status = error.Message; }
-    }
-
-    private static ProcessStartInfo BuildLifecycleStartInfo(string executable, string stateDirectory, string operation)
-    {
-        var isDotnetDll = executable.EndsWith(".dll", StringComparison.OrdinalIgnoreCase);
-        var host = isDotnetDll
-            ? (Environment.ProcessPath is { } p && string.Equals(Path.GetFileNameWithoutExtension(p), "dotnet", StringComparison.OrdinalIgnoreCase) ? p : "dotnet")
-            : executable;
-        var start = new ProcessStartInfo(host)
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardError = true,
-            RedirectStandardOutput = true,
-        };
-        if (isDotnetDll)
-            start.ArgumentList.Add(executable);
-        if (!string.Equals(Path.GetFileNameWithoutExtension(executable), "fabric", StringComparison.OrdinalIgnoreCase))
-            start.ArgumentList.Add("fabric");
-        start.ArgumentList.Add("--state-dir");
-        start.ArgumentList.Add(stateDirectory);
-        start.ArgumentList.Add(operation);
-        return start;
-    }
-
-    private static async Task WaitForLauncherAsync(Process process, CancellationToken cancellationToken)
-    {
-        using var cancellation = cancellationToken.Register(() => StopLauncher(process));
-        await process.WaitForExitAsync();
-    }
-
-    private static void StopLauncher(Process process)
-    {
-        try { if (!process.HasExited) process.Kill(entireProcessTree: false); }
-        catch (InvalidOperationException) when (process.HasExited) { }
-    }
-
     private void Invalidate(Exception error)
     {
         _stamp = null;
@@ -333,9 +272,7 @@ public sealed partial class FabricViewModel : ObservableObject, IDisposable
         foreach (var item in FabricResultNode.ChildrenOf(value)) target.Add(item);
     }
 
-    private static string DefaultStateDirectory() => OperatingSystem.IsWindows()
-        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "fabric")
-        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "state", "fabric");
+    private static string DefaultStateDirectory() => HarnessHome.Resolve().FabricPath;
 
     internal void SetObservationActive(bool active)
     {

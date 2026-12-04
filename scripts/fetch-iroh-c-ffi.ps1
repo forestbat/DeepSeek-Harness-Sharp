@@ -10,7 +10,7 @@ $ErrorActionPreference = 'Stop'
 $RootDir = Split-Path -Parent $PSScriptRoot
 $Revision = '013d896ad64cb7acb712f870c59b678bc05f2f10'
 $SourceSha256 = '907b9ca210c94024b6c5a5239ebb5ff6f6f982d14fdef956b6664f051bfb93e5'
-$PatchSha256 = 'd7f4092a7ab0eb300eeb7b2a53a38d55a0cbc0c5cc82e5578eee9d06dfa54257'
+$PatchSha256 = 'ad475a591561685a4ac3be9bbac0a7d4322a797a4607db046b4f78f81195f2f7'
 $Patch = Join-Path $PSScriptRoot 'iroh-c-ffi-remote-id.patch'
 if ((Get-FileHash -LiteralPath $Patch -Algorithm SHA256).Hash.ToLowerInvariant() -ne $PatchSha256) { throw 'iroh-c-ffi remote-id patch SHA256 mismatch.' }
 $Toolchain = '1.93.0'

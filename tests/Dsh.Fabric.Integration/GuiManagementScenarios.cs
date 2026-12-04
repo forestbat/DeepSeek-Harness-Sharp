@@ -1,5 +1,6 @@
 using System.Net.Sockets;
 using System.Text.Json;
+using Dsh.Fabric.Runtime;
 using Dsh.Gui.ViewModels;
 using Dsh.Fabric.Services;
 
@@ -42,7 +43,7 @@ internal static class GuiManagementScenarios
         }
         catch
         {
-            using var cleanup = new FabricViewModel { StateDirectory = target.StateDirectory, Executable = target.Executable };
+            using var cleanup = new FabricViewModel(target.StateDirectory);
             await StopAgentAsync(cleanup, pair, name, CancellationToken.None);
             throw;
         }
@@ -127,15 +128,20 @@ internal static class GuiManagementScenarios
     {
         await ObserveConnectionsAsync(caller, cancellationToken);
         await ObserveConnectionsAsync(target, cancellationToken);
-        using var owner = new FabricViewModel { StateDirectory = Path.Combine(pair.Root, "r"), Executable = pair.BinaryPath };
-        using var member = new FabricViewModel { StateDirectory = Path.Combine(pair.Root, "s"), Executable = pair.BinaryPath };
-        var started = new List<FabricViewModel>();
+        var ownerDir = Path.Combine(pair.Root, "r");
+        var memberDir = Path.Combine(pair.Root, "s");
+        using var owner = new FabricViewModel(ownerDir);
+        using var member = new FabricViewModel(memberDir);
+        FabricRuntimeHost? ownerHost = null;
+        FabricRuntimeHost? memberHost = null;
         try
         {
-            started.Add(owner);
-            await LifecycleAsync(owner, "start", cancellationToken);
-            started.Add(member);
-            await LifecycleAsync(member, "start", cancellationToken);
+            ownerHost = await FabricRuntimeHost.StartAsync(ownerDir, cancellationToken);
+            await owner.ConnectCommand.ExecuteAsync(null);
+            NativeRuntimePair.Check(owner.Connected, "Isolated owner Host-embedded Fabric must connect.");
+            memberHost = await FabricRuntimeHost.StartAsync(memberDir, cancellationToken);
+            await member.ConnectCommand.ExecuteAsync(null);
+            NativeRuntimePair.Check(member.Connected, "Isolated member Host-embedded Fabric must connect.");
             var firstSpace = await JoinSpaceAsync(owner, member, pair.Root, cancellationToken);
             await ExposuresAsync(owner, member, firstSpace, pair.Root, cancellationToken);
             GuiScenarios.SelectManagement(member, "space_leave");
@@ -145,11 +151,11 @@ internal static class GuiManagementScenarios
             var secondSpace = await JoinSpaceAsync(owner, member, pair.Root, cancellationToken);
             await RevokeAsync(owner, member, secondSpace, cancellationToken);
             await RelaysAsync(owner, firstSpace, pair.Root, cancellationToken);
-            await NativeRuntimePair.PassedAsync("GUI invitation redemption, explicit departure, membership revocation and exposure replacement run on isolated task-owned Runtimes.");
+            await NativeRuntimePair.PassedAsync("GUI invitation redemption, explicit departure, membership revocation and exposure replacement run on isolated Host-embedded Fabric nodes.");
         }
         finally
         {
-            await StopOwnedRuntimesAsync(started);
+            await StopOwnedHostsAsync([(member, memberHost), (owner, ownerHost)]);
         }
     }
 
@@ -348,33 +354,27 @@ internal static class GuiManagementScenarios
         NativeRuntimePair.Check(!model.HasPending && GuiScenarios.Labels(model.Result).Contains($"type: {expected}"), $"GUI {operation} must return native result {expected}; private response details were withheld.");
     }
 
-    private static async Task LifecycleAsync(FabricViewModel model, string operation, CancellationToken cancellationToken)
-    {
-        model.LifecycleConfirmed = true;
-        await model.LifecycleCommand.ExecuteAsync(operation).WaitAsync(cancellationToken);
-        NativeRuntimePair.Check(model.Connected == (operation != "stop"), "The isolated GUI Runtime lifecycle must reach the requested state.");
-        if (operation != "stop") return;
-        NativeRuntimePair.Check(model.Status == "Runtime 已停止。", "The isolated Runtime must confirm its explicit stop command.");
-        try
-        {
-            await ReadAsync(model, "status", cancellationToken);
-            throw new InvalidOperationException("A task-owned Runtime remained reachable after GUI stop.");
-        }
-        catch (Exception error) when (error is SocketException
-            || error is IOException and not FabricProtocolException
-            || error is FabricProtocolException { Error: "connection_timeout" }
-            || error is OperationCanceledException && !cancellationToken.IsCancellationRequested) { }
-    }
-
-    private static async Task StopOwnedRuntimesAsync(IReadOnlyList<FabricViewModel> started)
+    private static async Task StopOwnedHostsAsync(IReadOnlyList<(FabricViewModel Model, FabricRuntimeHost? Host)> owned)
     {
         var errors = new List<Exception>();
-        foreach (var model in started.Reverse())
+        foreach (var (model, host) in owned)
         {
-            try { await LifecycleAsync(model, "stop", CancellationToken.None); }
+            if (host is null) continue;
+            try
+            {
+                await host.DisposeAsync();
+                try
+                {
+                    await ReadAsync(model, "status", CancellationToken.None);
+                    throw new InvalidOperationException("A Host-embedded Fabric node remained reachable after disposal.");
+                }
+                catch (Exception error) when (error is SocketException
+                    || error is IOException and not FabricProtocolException
+                    || error is FabricProtocolException { Error: "connection_timeout" }) { }
+            }
             catch (Exception error) { errors.Add(error); }
         }
-        if (errors.Count != 0) throw new AggregateException("Isolated GUI Runtime cleanup failed.", errors);
-        await NativeRuntimePair.PassedAsync("Both isolated GUI management Runtimes are explicitly stopped and their native status endpoints are unreachable.");
+        if (errors.Count != 0) throw new AggregateException("Isolated Host-embedded Fabric cleanup failed.", errors);
+        await NativeRuntimePair.PassedAsync("Both isolated Host-embedded Fabric nodes are stopped and their native status endpoints are unreachable.");
     }
 }

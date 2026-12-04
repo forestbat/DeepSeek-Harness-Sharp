@@ -1,4 +1,5 @@
 using Dsh.Agent;
+using Dsh.Boot;
 using Dsh.Core;
 using Dsh.Plugins;
 using Dsh.Runtime;
@@ -13,14 +14,14 @@ public sealed class Plugin : IDshPlugin
 
     public IDisposable Apply(Context ctx, object? config)
     {
-        var tools = new FabricTools().Register(ctx);
+        var home = (ctx.GetProp("harnessOptions") as HarnessOptions)?.Home ?? HarnessHome.Resolve();
+        var stateDir = (config as IReadOnlyDictionary<string, object?>)?.GetValueOrDefault("stateDirectory") as string
+            ?? ctx.GetProp("fabricStateDirectory") as string
+            ?? home.FabricPath;
+        var tools = new FabricTools(stateDir).Register(ctx);
         IDisposable? backendRegistration = null;
         if (ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName, false) is { } router)
-        {
-            var stateDir = (config as IReadOnlyDictionary<string, object?>)?.GetValueOrDefault("stateDirectory") as string
-                ?? ctx.GetProp("fabricStateDirectory") as string;
             backendRegistration = router.RegisterBackend(new FabricAgentExecutionBackend(stateDir));
-        }
         return new CompositeDisposable(tools, backendRegistration);
     }
 

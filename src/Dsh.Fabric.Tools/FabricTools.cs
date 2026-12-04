@@ -10,7 +10,7 @@ using Dsh.Safety;
 
 namespace Dsh.Fabric.Tools;
 
-public sealed class FabricTools : IDisposable
+public sealed class FabricTools(string? defaultStateDirectory = null) : IDisposable
 {
     private const int MaximumSessions = 32;
     private sealed record OwnedSession(FabricServiceSession Session, string? Owner);
@@ -33,11 +33,11 @@ public sealed class FabricTools : IDisposable
         _registrations.Add(tools.Register(Define("fabric_service_prepare", "Prepare a named native service request for fabric_stream_open. Fields: files use path ROOT:/path, offset/length/destination; exec/shell/process.start use program,args,cwd,stdin; process uses id; agent uses agent,task,text; service.call uses name,version,operation,hex; proxy uses host,port. A returned body preserves native types and binary identifiers.",
             new JsonObject { ["operation"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray(FabricToolRequests.Operations.Select(value => (JsonNode?)JsonValue.Create(value)).ToArray()) }, ["arguments"] = new JsonObject { ["type"] = "object" } }.ToJsonString(),
             ["operation", "arguments"], (arguments, _) => Task.FromResult<object?>(FabricToolRequests.Prepare(arguments.GetProperty("operation").GetString()!, JsonNode.Parse(arguments.GetProperty("arguments").GetRawText())!.AsObject())))));
-        _registrations.Add(tools.Register(Define("fabric_command", "Call a native Fabric local command. Discover fields with fabric_describe. Supply a stable request_id for mutations; never retry an unknown outcome with a new ID.",
-            """{"state_directory":{"type":"string"},"command":{"type":"object"}}""", ["state_directory", "command"], CommandAsync)));
-        _registrations.Add(tools.Register(Define("fabric_stream_open", "Open a native Fabric service session. Body follows the service protocol; encode binary values as {\"$bytes\":\"lowercasehex\"}. Read until the terminal outcome, then close. Cancellation or early close may leave an unknown outcome.",
+        _registrations.Add(tools.Register(Define("fabric_command", "Call a native Fabric local command on the Host's embedded Fabric node. Discover fields with fabric_describe. Supply a stable request_id for mutations; never retry an unknown outcome with a new ID.",
+            """{"state_directory":{"type":"string"},"command":{"type":"object"}}""", ["command"], CommandAsync)));
+        _registrations.Add(tools.Register(Define("fabric_stream_open", "Open a native Fabric service session via the Host's embedded Fabric node. Body follows the service protocol; encode binary values as {\"$bytes\":\"lowercasehex\"}. Read until the terminal outcome, then close. Cancellation or early close may leave an unknown outcome.",
             """{"state_directory":{"type":"string"},"target":{"type":"string"},"service":{"type":"string","enum":["files","transfer","exec","shell","proxy","process","agent","service"]},"request_id":{"type":"string"},"body":{}}""",
-            ["state_directory", "target", "service", "request_id", "body"], OpenAsync)));
+            ["target", "service", "request_id", "body"], OpenAsync)));
         _registrations.Add(tools.Register(Define("fabric_stream_read", "Wait for the next native service frame. Data frames return channel and data_hex. A terminal outcome is authoritative; events alone do not prove completion.",
             """{"handle":{"type":"string"}}""", ["handle"], ReadAsync)));
         _registrations.Add(tools.Register(Define("fabric_stream_write", "Send data, end, control or cancel on an open native service session. Data uses hexadecimal bytes, not text conversion.",
@@ -45,10 +45,23 @@ public sealed class FabricTools : IDisposable
             ["handle", "kind"], WriteAsync)));
         _registrations.Add(tools.Register(Define("fabric_stream_close", "Detach and release a native service session. Closing before its terminal outcome cancels the operation; durable processes and tasks retain their own lifecycle.",
             """{"handle":{"type":"string"}}""", ["handle"], CloseAsync)));
-        _registrations.Add(tools.Register(Define("fabric_transfer", "Upload or download a file through Fabric with BLAKE3 integrity verification. Remote paths use ROOT:/path. Downloads retain partial files for explicit resumption. Reuse request_id when checking an uncertain upload outcome.",
+        _registrations.Add(tools.Register(Define("fabric_transfer", "Upload or download a file through the Host's embedded Fabric node with BLAKE3 integrity verification. Remote paths use ROOT:/path. Downloads retain partial files for explicit resumption. Reuse request_id when checking an uncertain upload outcome.",
             """{"state_directory":{"type":"string"},"target":{"type":"string"},"direction":{"type":"string","enum":["upload","download"]},"remote_path":{"type":"string"},"local_path":{"type":"string"},"request_id":{"type":"string"},"replace":{"type":"boolean"},"resume":{"type":"boolean"}}""",
-            ["state_directory", "target", "direction", "remote_path", "local_path", "request_id"], TransferAsync, transfer: true)));
+            ["target", "direction", "remote_path", "local_path", "request_id"], TransferAsync, transfer: true)));
         return this;
+    }
+
+    private string ResolveStateDirectory(JsonElement arguments, ToolRunContext execution)
+    {
+        if (arguments.TryGetProperty("state_directory", out var explicitDir)
+            && explicitDir.ValueKind == JsonValueKind.String
+            && !string.IsNullOrWhiteSpace(explicitDir.GetString()))
+            return explicitDir.GetString()!;
+        var ctx = execution.Agent?.Ctx ?? _context;
+        return defaultStateDirectory
+            ?? ctx?.GetProp("fabricStateDirectory") as string
+            ?? (ctx?.GetProp("harnessOptions") as HarnessOptions)?.Home.FabricPath
+            ?? HarnessHome.Resolve().FabricPath;
     }
 
     private static Task<object?> DescribeAsync(JsonElement arguments, ToolRunContext execution)
@@ -68,7 +81,7 @@ public sealed class FabricTools : IDisposable
 
     private async Task<object?> CommandAsync(JsonElement arguments, ToolRunContext execution)
     {
-        var client = new FabricClient(arguments.GetProperty("state_directory").GetString()!);
+        var client = new FabricClient(ResolveStateDirectory(arguments, execution));
         var command = JsonNode.Parse(arguments.GetProperty("command").GetRawText())!.AsObject();
         if (command["operation"]?.GetValue<string>() == "space_invite" && command["output_path"] is JsonValue path)
             await SafetyFileAccess.AuthorizeAsync(path.GetValue<string>(), "write", execution, execution.Signal);
@@ -89,7 +102,7 @@ public sealed class FabricTools : IDisposable
         try
         {
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(execution.Signal, _lifetime.Token);
-            var client = new FabricClient(arguments.GetProperty("state_directory").GetString()!);
+            var client = new FabricClient(ResolveStateDirectory(arguments, execution));
             var session = await FabricServiceSession.OpenAsync(client,
                 arguments.GetProperty("target").GetString()!, arguments.GetProperty("service").GetString()!,
                 arguments.GetProperty("request_id").GetString()!, JsonNode.Parse(arguments.GetProperty("body").GetRawText())!, linked.Token);
@@ -183,7 +196,7 @@ public sealed class FabricTools : IDisposable
 
     private async Task<object?> TransferAsync(JsonElement arguments, ToolRunContext execution)
     {
-        var client = new FabricClient(arguments.GetProperty("state_directory").GetString()!);
+        var client = new FabricClient(ResolveStateDirectory(arguments, execution));
         var endpoint = arguments.GetProperty("target").GetString()!;
         var remote = arguments.GetProperty("remote_path").GetString()!;
         var local = Path.GetFullPath(arguments.GetProperty("local_path").GetString()!, execution.Agent?.Session.WorkingDirectory ?? Environment.CurrentDirectory);

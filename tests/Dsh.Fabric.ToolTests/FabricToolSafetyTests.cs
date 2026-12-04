@@ -167,6 +167,26 @@ public sealed class FabricToolSafetyTests : IDisposable
         Assert.False(Directory.Exists(_directory));
     }
 
+    [Fact]
+    public async Task CommandDefaultsStateDirectoryToHostHarnessHomeWhenOmitted()
+    {
+        var home = HarnessHome.Resolve(Path.Combine(_directory, "host-home"));
+        _context.SetOwn("harnessOptions", new HarnessOptions(home));
+        var invitation = Path.Combine(_directory, "host-invitation");
+        _policy.Blacklist["blocked-default-host-invite"] = new PermissionMatcher { Path = invitation, Intent = "write" };
+        var result = await ExecuteAsync("fabric_command", new JsonObject
+        {
+            ["command"] = new JsonObject
+            {
+                ["operation"] = "space_invite", ["request_id"] = new string('2', 32),
+                ["space_id"] = new string('1', 64), ["ttl_ms"] = 300_000, ["output_path"] = invitation,
+            },
+        });
+        Assert.True(result.IsError);
+        Assert.Contains("blocked-default-host-invite", Text(result));
+        Assert.False(Directory.Exists(_directory));
+    }
+
     private JsonObject TransferArguments(string direction, string target)
         => new()
         {

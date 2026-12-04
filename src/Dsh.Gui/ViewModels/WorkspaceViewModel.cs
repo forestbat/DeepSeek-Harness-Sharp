@@ -36,6 +36,7 @@ public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposa
     private bool _closingSessions;
     private readonly Action<string, string, bool> _toast;
     private readonly Func<WorkspacePageContext>? _pageContext;
+    private readonly string? _fabricStateDirectory;
     private (string Machine, string SessionId)? _pendingOpen;
 
     public WorkspaceViewModel(
@@ -50,8 +51,10 @@ public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposa
         Fleet = fleet;
         _toast = toast;
         _pageContext = pageContext;
+        var resolvedHome = home ?? fleet.Services.LocalHome;
+        _fabricStateDirectory = resolvedHome?.FabricPath;
         Actions = new FleetSessionActions(fleet, profile);
-        SessionActions = new SessionActions(fleet, home ?? fleet.Services.LocalHome ?? new HarnessHome(Environment.CurrentDirectory), current, profile);
+        SessionActions = new SessionActions(fleet, resolvedHome ?? new HarnessHome(Environment.CurrentDirectory), current, profile);
         Dashboard = new DashboardViewModel(fleet, gui, SessionActions, current);
         Dashboard.ActionReported += toast;
         Notifications = new NotificationCenterViewModel(fleet, (machine, session) => Dashboard.Find(machine, session)?.Title) { Toast = toast };
@@ -278,7 +281,7 @@ public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposa
                 return git;
             },
             folderPicker: PickFolderAsync)));
-        Pages.RegisterDefault(2, new WorkspacePageEntry(WorkspacePages.Machines, "机器", machinesIcon, _ => _machinesPage ??= new(Machines)));
+        Pages.RegisterDefault(2, new WorkspacePageEntry(WorkspacePages.Machines, "机器", machinesIcon, _ => _machinesPage ??= new(Machines, _fabricStateDirectory)));
     }
 
     /** Registers the 0.5.0 Agent Mesh workbench page in the workspace sidebar. */

@@ -54,6 +54,7 @@ public sealed class FabricNavigationTests
                 Assert.Equal(1, machinesPage.SelectedTabIndex);
                 var nativeView = VisibleView<FabricView>(tabs);
                 var console = Assert.IsType<FabricViewModel>(nativeView.DataContext);
+                Assert.Equal(environment.App.Home.FabricPath, console.StateDirectory);
                 var connect = nativeView.GetVisualDescendants().OfType<Button>().Single(button => Equals(button.Content, "连接"));
                 Assert.Same(console.ConnectCommand, connect.Command);
                 var directory = Path.Combine(environment.App.Home.Root, "native-runtime");

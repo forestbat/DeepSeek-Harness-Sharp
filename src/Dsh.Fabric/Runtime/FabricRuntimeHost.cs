@@ -1,13 +1,13 @@
-using System.Globalization;
+using System.Text;
 using Dsh.Fabric.Runtime.Iroh;
 using Dsh.Fabric.Runtime.Services;
-using Dsh.Transport;
 
 namespace Dsh.Fabric.Runtime;
 
-/** Coordinates the bound Iroh endpoint, Control protocol, all 7 remote service dispatchers, and the local IPC server. */
-internal sealed class FabricRuntimeHost : IAsyncDisposable
+/** Coordinates the Host-embedded Iroh endpoint, Control protocol, remote service dispatchers, and local IPC server. */
+public sealed class FabricRuntimeHost : IAsyncDisposable
 {
+    private const int MaximumUnixSocketPathBytes = 104;
     private readonly FabricStateStore _state;
     private readonly IrohEndpoint _endpoint;
     private readonly FabricControlProtocol _control;
@@ -19,7 +19,6 @@ internal sealed class FabricRuntimeHost : IAsyncDisposable
     private readonly FabricLocalServer _localServer;
     private readonly TaskCompletionSource _shutdownTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly CancellationTokenSource _cts = new();
-    private readonly string _pidPath;
     private Task? _acceptLoop;
 
     private FabricRuntimeHost(
@@ -38,12 +37,26 @@ internal sealed class FabricRuntimeHost : IAsyncDisposable
             state, _sessions, filesService, _processManager, _agentManager, _hostedServiceManager);
         _localServer = new FabricLocalServer(
             state, endpoint, _control, _processManager, _agentManager, _hostedServiceManager, RequestShutdown);
-        _pidPath = Path.Combine(state.StateDirectory, "run-v1", "runtime.pid");
     }
 
+    public static bool IsNativeTransportAvailable => IrohNativeLibrary.IsAvailable();
+    public string StateDirectory => _state.StateDirectory;
+    public string EndpointId => _endpoint.EndpointId;
     public Task ShutdownTask => _shutdownTcs.Task;
 
-    public static async Task<FabricRuntimeHost> StartAsync(string stateDirectory, CancellationToken cancellationToken)
+    /** Starts an embedded Fabric node inside a Host, returning null when the optional native transport is unavailable or the Unix socket path exceeds OS bounds. */
+    public static async Task<FabricRuntimeHost?> TryStartAsync(string stateDirectory, CancellationToken cancellationToken = default)
+    {
+        if (!IsNativeTransportAvailable)
+            return null;
+        var fullStateDir = Path.GetFullPath(stateDirectory);
+        if (!OperatingSystem.IsWindows()
+            && Encoding.UTF8.GetByteCount(Path.Combine(fullStateDir, "run-v1", "control.sock")) >= MaximumUnixSocketPathBytes)
+            return null;
+        return await StartAsync(fullStateDir, cancellationToken).ConfigureAwait(false);
+    }
+
+    public static async Task<FabricRuntimeHost> StartAsync(string stateDirectory, CancellationToken cancellationToken = default)
     {
         var fullStateDir = Path.GetFullPath(stateDirectory);
         var identity = FabricIdentity.LoadOrCreate(fullStateDir);
@@ -61,7 +74,6 @@ internal sealed class FabricRuntimeHost : IAsyncDisposable
         {
             var runDir = Path.Combine(fullStateDir, "run-v1");
             Directory.CreateDirectory(runDir);
-            OwnerOnlyFiles.Write(host._pidPath, Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
             host._acceptLoop = Task.Run(() => host.RunAcceptLoopAsync(host._cts.Token), CancellationToken.None);
             await host.ReconnectKnownPeersAsync(cancellationToken).ConfigureAwait(false);
             host._localServer.Start(host._cts.Token);
@@ -140,8 +152,6 @@ internal sealed class FabricRuntimeHost : IAsyncDisposable
         await _endpoint.DisposeAsync().ConfigureAwait(false);
         if (_acceptLoop is not null)
             try { await _acceptLoop.ConfigureAwait(false); } catch { }
-        if (File.Exists(_pidPath))
-            try { File.Delete(_pidPath); } catch { }
         _cts.Dispose();
     }
 }

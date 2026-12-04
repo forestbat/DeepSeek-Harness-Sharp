@@ -2,7 +2,11 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Dsh.Boot;
+using Dsh.Fabric;
+using Dsh.Fabric.Runtime;
 using Dsh.Fabric.Services;
+using Dsh.Host;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Threading;
@@ -392,5 +396,77 @@ public sealed class FabricGuiTests
             Assert.False(model.HasPending);
         }
         finally { TempTree.Delete(state); }
+    }
+
+    [Fact]
+    public void NativeManagementCatalog_OmitsStandaloneGracefulShutdown_AndDefaultsToHarnessHomeFabricPath()
+    {
+        Assert.DoesNotContain(FabricCommandCatalog.Commands, command => command.Operation == "graceful_shutdown");
+        var customHome = HarnessHome.Resolve(Path.Combine(Path.GetTempPath(), $"dsh-fabric-home-{Guid.NewGuid():N}"));
+        using var model = new FabricViewModel(customHome.FabricPath);
+        Assert.Equal(customHome.FabricPath, model.StateDirectory);
+    }
+
+    [Fact]
+    public async Task HarnessEntrypoint_DoesNotExposeStandaloneFabricCli()
+    {
+        var exitCode = await HarnessEntrypoint.RunAsync(["fabric", "--state-dir", Path.GetTempPath(), "status"]);
+        Assert.Equal(2, exitCode);
+    }
+
+    [Fact]
+    public async Task HarnessRemoteHostBackend_EmbedsIsolatedFabricPerHost_AndDisposesWithHost()
+    {
+        var rootA = TempTree.CreateCompactSocketDirectory();
+        var rootB = TempTree.CreateCompactSocketDirectory();
+        try
+        {
+            var cancellationToken = TestContext.Current.CancellationToken;
+            var homeA = HarnessHome.Resolve(rootA);
+            var homeB = HarnessHome.Resolve(rootB);
+            using var appA = await ConfigBoot.Compose(
+                new HarnessOptions(homeA, rootA, IsTui: false),
+                global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+            using var appB = await ConfigBoot.Compose(
+                new HarnessOptions(homeB, rootB, IsTui: false),
+                global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+
+            await using (var hostA = await HarnessRemoteHostBackend.CreateAsync(appA, cancellationToken: cancellationToken))
+            await using (var hostB = await HarnessRemoteHostBackend.CreateAsync(appB, cancellationToken: cancellationToken))
+            {
+                Assert.Equal(homeA.FabricPath, appA.Ctx.GetProp("fabricStateDirectory"));
+                Assert.Equal(homeB.FabricPath, appB.Ctx.GetProp("fabricStateDirectory"));
+                if (!FabricRuntimeHost.IsNativeTransportAvailable)
+                {
+                    Assert.Null(hostA.Fabric);
+                    Assert.Null(hostB.Fabric);
+                    return;
+                }
+
+                Assert.NotNull(hostA.Fabric);
+                Assert.NotNull(hostB.Fabric);
+                Assert.Equal(homeA.FabricPath, hostA.Fabric.StateDirectory);
+                Assert.Equal(homeB.FabricPath, hostB.Fabric.StateDirectory);
+                Assert.NotEqual(hostA.Fabric.EndpointId, hostB.Fabric.EndpointId);
+
+                var infoA = await new FabricClient(homeA.FabricPath).CallAsync(
+                    new JsonObject { ["operation"] = "endpoint_info" }, cancellationToken);
+                var infoB = await new FabricClient(homeB.FabricPath).CallAsync(
+                    new JsonObject { ["operation"] = "endpoint_info" }, cancellationToken);
+                Assert.Equal(hostA.Fabric.EndpointId, infoA.GetProperty("result").GetProperty("payload").GetProperty("endpoint_id").GetString());
+                Assert.Equal(hostB.Fabric.EndpointId, infoB.GetProperty("result").GetProperty("payload").GetProperty("endpoint_id").GetString());
+            }
+
+            if (FabricRuntimeHost.IsNativeTransportAvailable)
+            {
+                await Assert.ThrowsAnyAsync<Exception>(() => new FabricClient(homeA.FabricPath).CallAsync(
+                    new JsonObject { ["operation"] = "status" }, cancellationToken));
+            }
+        }
+        finally
+        {
+            TempTree.Delete(rootA);
+            TempTree.Delete(rootB);
+        }
     }
 }

@@ -24,21 +24,10 @@
       <TextBlock Text="{Binding Status}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
     </StackPanel>
     <TabControl Grid.Row="3">
-      <TabItem Header="Runtime / 节点 / Spaces">
+      <TabItem Header="Host / 节点 / Spaces">
         <Grid RowDefinitions="Auto,*" RowSpacing="12" Margin="0,12,0,0">
-          <Expander Header="Runtime 生命周期（显式操作）">
-            <StackPanel Spacing="8">
-              <TextBlock Text="离开页面会暂停后台刷新。停止或重启 Runtime 会影响正在进行的工作。" TextWrapping="Wrap" />
-              <TextBlock Text="Fabric 可执行程序" Classes="Secondary" />
-              <TextBox Text="{Binding Executable, Mode=TwoWay}" AutomationProperties.Name="Fabric 可执行程序" />
-              <CheckBox Content="我确认改变所选 Runtime 的生命周期" IsChecked="{Binding LifecycleConfirmed, Mode=TwoWay}" />
-              <WrapPanel ItemSpacing="8" LineSpacing="8">
-                <Button Content="启动" Command="{Binding LifecycleCommand}" CommandParameter="start" />
-                <Button Content="停止" Command="{Binding LifecycleCommand}" CommandParameter="stop" />
-                <Button Content="重启" Command="{Binding LifecycleCommand}" CommandParameter="restart" />
-              </WrapPanel>
-            </StackPanel>
-          </Expander>
+          <TextBlock Text="Fabric 节点由当前 Host 托管，生命周期随 Host 一并启停。离开页面仅暂停后台刷新，不会影响正在进行的协作任务。"
+                     Classes="Secondary" TextWrapping="Wrap" />
           <TreeView Grid.Row="1" ItemsSource="{Binding Snapshot}" />
         </Grid>
       </TabItem>

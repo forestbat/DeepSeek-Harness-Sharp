@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dsh.Agent;
+using Dsh.Boot;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Fabric.Services;
@@ -477,9 +478,7 @@ public sealed class FabricAgentExecutionBackend : IAgentExecutionBackend
     private static bool IsTransientUnavailable(Exception error)
         => error is FabricProtocolException or FabricServiceException or IOException or SocketException or InvalidOperationException;
 
-    private static string DefaultStateDirectory() => OperatingSystem.IsWindows()
-        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "fabric")
-        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "state", "fabric");
+    private static string DefaultStateDirectory() => HarnessHome.Resolve().FabricPath;
 
     private sealed class FabricExecutionHandle(
         FabricClient client,

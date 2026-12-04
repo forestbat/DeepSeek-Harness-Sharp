@@ -139,6 +139,7 @@ internal sealed unsafe class IrohNativeBindings
     private readonly delegate* unmanaged[Cdecl]<nint*, IrohVecUint8*, nint*, IrohEndpointResult> _endpointAcceptAny;
     private readonly delegate* unmanaged[Cdecl]<nint*, IrohSliceRefUint8, IrohEndpointAddr, nint*, IrohEndpointResult> _endpointConnect;
     private readonly delegate* unmanaged[Cdecl]<nint, void> _endpointClose;
+    private readonly delegate* unmanaged[Cdecl]<nint*, void> _endpointShutdown;
     private readonly delegate* unmanaged[Cdecl]<nint, void> _endpointFree;
 
     private readonly delegate* unmanaged[Cdecl]<IrohEndpointConfig> _endpointConfigDefault;
@@ -186,6 +187,7 @@ internal sealed unsafe class IrohNativeBindings
         _endpointAcceptAny = (delegate* unmanaged[Cdecl]<nint*, IrohVecUint8*, nint*, IrohEndpointResult>)Export(handle, "endpoint_accept_any");
         _endpointConnect = (delegate* unmanaged[Cdecl]<nint*, IrohSliceRefUint8, IrohEndpointAddr, nint*, IrohEndpointResult>)Export(handle, "endpoint_connect");
         _endpointClose = (delegate* unmanaged[Cdecl]<nint, void>)Export(handle, "endpoint_close");
+        _endpointShutdown = (delegate* unmanaged[Cdecl]<nint*, void>)Export(handle, "endpoint_shutdown");
         _endpointFree = (delegate* unmanaged[Cdecl]<nint, void>)Export(handle, "endpoint_free");
 
         _endpointConfigDefault = (delegate* unmanaged[Cdecl]<IrohEndpointConfig>)Export(handle, "endpoint_config_default");
@@ -368,6 +370,10 @@ internal sealed unsafe class IrohNativeBindings
     }
 
     public void CloseEndpoint(nint endpoint) => _endpointClose(endpoint);
+
+    public void ShutdownEndpoint(nint endpoint) => _endpointShutdown(&endpoint);
+
+    public void FreeEndpoint(nint endpoint) => _endpointFree(endpoint);
 
     public (nint SendStream, nint RecvStream) OpenBiStream(nint connection)
     {

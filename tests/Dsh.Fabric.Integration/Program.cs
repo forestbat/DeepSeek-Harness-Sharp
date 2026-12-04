@@ -1,8 +1,4 @@
 using Dsh.Fabric.Integration;
-using Dsh.Fabric.Runtime;
-
-if (args is ["fabric", ..])
-    return await FabricRuntimeCli.RunAsync(args[1..]);
 
 if (args is ["--example-agent", ..])
 {
@@ -44,27 +40,20 @@ if (args.Length is 6 or 8 && args[0] is "--cross-state" or "--cross-full" && arg
     }
 }
 
-string binary;
 string stateRoot;
 var ephemeralRoot = false;
-if (args.Length == 4 && args[0] == "--fabric" && args[2] == "--state-root")
+if (args.Length == 2 && args[0] == "--state-root")
 {
-    binary = args[1];
-    stateRoot = args[3];
+    stateRoot = args[1];
 }
 else if (args.Length == 0)
 {
-    var processPath = Environment.ProcessPath
-        ?? throw new InvalidOperationException("Unable to locate Dsh.Fabric.Integration executable.");
-    binary = string.Equals(Path.GetFileNameWithoutExtension(processPath), "dotnet", StringComparison.OrdinalIgnoreCase)
-        ? typeof(NativeRuntimePair).Assembly.Location
-        : processPath;
     stateRoot = NativeRuntimePair.FindDefaultStateRoot();
     ephemeralRoot = true;
 }
 else
 {
-    await Console.Error.WriteLineAsync("Usage: Dsh.Fabric.Integration [--fabric <absolute-binary> --state-root <repo-local-directory>]");
+    await Console.Error.WriteLineAsync("Usage: Dsh.Fabric.Integration [--state-root <repo-local-directory>]");
     return 2;
 }
 
@@ -72,13 +61,13 @@ try
 {
     using var cancellation = new CancellationTokenSource();
     Console.CancelKeyPress += (_, eventArgs) => { eventArgs.Cancel = true; cancellation.Cancel(); };
-    await using var pair = await NativeRuntimePair.StartAsync(binary, stateRoot, cancellation.Token);
+    await using var pair = await NativeRuntimePair.StartAsync(stateRoot, cancellation.Token);
     await ControlScenarios.InitializeAsync(pair, cancellation.Token);
     await ServicesScenarios.RunAsync(pair, cancellation.Token);
     await GuiScenarios.RunAsync(pair, cancellation.Token);
     await ToolScenarios.RunAsync(pair, cancellation.Token);
     await ControlScenarios.RevokeAndRestartAsync(pair, cancellation.Token);
-    await NativeRuntimePair.PassedAsync("All native Fabric Runtime scenarios passed.");
+    await NativeRuntimePair.PassedAsync("All Host-embedded Fabric scenarios passed.");
     return 0;
 }
 catch (Exception error)

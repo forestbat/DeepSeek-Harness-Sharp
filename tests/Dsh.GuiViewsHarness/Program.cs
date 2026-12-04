@@ -37,7 +37,7 @@ internal static class Program
             return 2;
         }
 
-        var project = args.Length > 1 ? Path.GetFullPath(args[1]) : Environment.CurrentDirectory;
+        var project = args.Length > 1 ? Path.GetFullPath(args[1]) : (view == "fabric" ? HarnessHome.Default().FabricPath : Environment.CurrentDirectory);
         var lifetime = new ClassicDesktopStyleApplicationLifetime { Args = args, ShutdownMode = ShutdownMode.OnMainWindowClose };
         AppBuilder.Configure<App>().UsePlatformDetect().UseManagedSystemDialogs().SetupWithLifetime(lifetime);
         var window = new Window { Title = $"dsh-gui-views {view}", Width = WindowWidth, Height = WindowHeight };

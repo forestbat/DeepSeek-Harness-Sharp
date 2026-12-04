@@ -45,8 +45,8 @@ internal static class GuiScenarios
 
     private static async Task RunConsoleAsync(NativeRuntimePair pair, CancellationToken cancellationToken)
     {
-        using var caller = new FabricViewModel { StateDirectory = pair.CallerStateDirectory, Executable = pair.BinaryPath };
-        using var target = new FabricViewModel { StateDirectory = pair.TargetStateDirectory, Executable = pair.BinaryPath };
+        using var caller = new FabricViewModel(pair.CallerStateDirectory);
+        using var target = new FabricViewModel(pair.TargetStateDirectory);
         using var canceled = cancellationToken.Register(() => { caller.Dispose(); target.Dispose(); });
         var view = new FabricView { DataContext = caller };
         var window = new Window { Content = view, Width = 1200, Height = 800 };
@@ -260,15 +260,14 @@ internal static class GuiScenarios
         var before = await pair.Caller.GetSnapshotAsync(cancellationToken);
         var boot = before.GetProperty("runtime_boot_id").GetString();
         model.Snapshot.Add(new FabricResultNode(StaleMarker, []));
-        model.LifecycleConfirmed = true;
-        await model.LifecycleCommand.ExecuteAsync("restart").WaitAsync(cancellationToken);
+        await pair.RestartCallerAsync(cancellationToken);
         await model.RefreshCommand.ExecuteAsync(null);
-        await UntilAsync(() => model.Connected && !model.Snapshot.Any(node => node.Label == StaleMarker), "A Runtime boot change must invalidate and replace the GUI projection.", cancellationToken);
+        await UntilAsync(() => model.Connected && !model.Snapshot.Any(node => node.Label == StaleMarker), "A Host Fabric restart must invalidate and replace the GUI projection.", cancellationToken);
         var after = await pair.Caller.GetSnapshotAsync(cancellationToken);
-        NativeRuntimePair.Check(after.GetProperty("runtime_boot_id").GetString() != boot, "The tested GUI refresh must span an actual Runtime restart.");
+        NativeRuntimePair.Check(after.GetProperty("runtime_boot_id").GetString() != boot, "The tested GUI refresh must span an actual Host Fabric restart.");
         NativeRuntimePair.Check(model.Endpoint == pair.CallerId, "GUI resynchronization must retain the persistent Endpoint identity.");
         NativeRuntimePair.Check(Labels(model.Snapshot).Contains($"space id: {pair.SpaceId}"), "GUI resynchronization must restore complete Space membership.");
-        await NativeRuntimePair.PassedAsync("GUI lifecycle restart resynchronizes the real Runtime and retains the persistent Endpoint identity.");
+        await NativeRuntimePair.PassedAsync("Host Fabric restart resynchronizes the GUI and retains the persistent Endpoint identity.");
     }
 
     private static async Task ProxyOutboundAsync(NativeRuntimePair pair, CancellationToken cancellationToken)
@@ -335,23 +334,23 @@ internal static class GuiScenarios
 
     private static async Task StopAndStartAsync(FabricViewModel model, NativeRuntimePair pair, CancellationToken cancellationToken)
     {
-        model.LifecycleConfirmed = true;
-        await model.LifecycleCommand.ExecuteAsync("stop").WaitAsync(cancellationToken);
-        NativeRuntimePair.Check(!model.Connected && model.Snapshot.Count == 0, "GUI lifecycle stop must detach and invalidate the Runtime projection.");
+        await pair.StopCallerAsync();
+        await model.RefreshCommand.ExecuteAsync(null);
+        NativeRuntimePair.Check(!model.Connected && model.Snapshot.Count == 0, "Host Fabric shutdown must detach and invalidate the GUI projection.");
         try
         {
             await pair.Caller.CallAsync(NativeRuntimePair.Command("status"), cancellationToken);
-            throw new InvalidOperationException("GUI lifecycle stop left its task-owned Runtime available.");
+            throw new InvalidOperationException("Host Fabric shutdown left the caller endpoint reachable.");
         }
         catch (Exception error) when (error is SocketException
             || error is IOException and not FabricProtocolException
             || error is FabricProtocolException { Error: "connection_timeout" }
             || error is OperationCanceledException && !cancellationToken.IsCancellationRequested) { }
-        model.LifecycleConfirmed = true;
-        await model.LifecycleCommand.ExecuteAsync("start").WaitAsync(cancellationToken);
-        NativeRuntimePair.Check(model.Connected && model.Endpoint == pair.CallerId, "GUI lifecycle start must reconnect to the same persistent Endpoint identity.");
+        await pair.StartCallerAsync(cancellationToken);
+        await model.ConnectCommand.ExecuteAsync(null);
+        NativeRuntimePair.Check(model.Connected && model.Endpoint == pair.CallerId, "Host Fabric restart must reconnect to the same persistent Endpoint identity.");
         await pair.Caller.CallAsync(NativeRuntimePair.Command("status"), cancellationToken);
-        await NativeRuntimePair.PassedAsync("GUI lifecycle stop proves Runtime absence; explicit start restores the same Endpoint and a live native connection.");
+        await NativeRuntimePair.PassedAsync("Host Fabric stop invalidates GUI state; Host restart restores the same Endpoint and a live native connection.");
     }
 
     internal static void SelectManagement(FabricViewModel model, string operation)
