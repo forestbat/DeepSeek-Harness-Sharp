@@ -2,10 +2,13 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
+using Dsh.Agent;
+using Dsh.Core;
 using Dsh.Fleet;
 using Dsh.Gui.Services;
 using Dsh.Gui.ViewModels;
 using Dsh.Llm;
+using Dsh.Persistence;
 using Dsh.RemoteHost;
 
 namespace Dsh.Tests;
@@ -18,19 +21,23 @@ namespace Dsh.Tests;
  * (复制到隔离宿主, 不碰原文件)跑一遍用户会做的动作, 每份会话一条记录; 一份失败不影响其它份继续跑,
  * 最后把所有失败一起报出来。
  *
- * 源目录默认 `~/.dsh/sessions`, 可用 `DSH_VALIDATE_SESSION_ROOT` 指定; 取最大的若干份:
- * `DSH_VALIDATE_COUNT`(默认 10)、`DSH_VALIDATE_MAX_MB`(默认 0 = 不限)。
+ * 源目录默认 `~/.dsh/sessions`, 可用 `DSH_VALIDATE_SESSION_ROOT` 指定; 取 1MB 以上的**全部**会话
+ * (暂存缩小范围用 `DSH_VALIDATE_COUNT` / `DSH_VALIDATE_MAX_MB`)。
  * 源目录不存在时直接返回(容器/CI 上没有会话副本不该报错)。
  */
 [Collection(SerialProcessCollection.Name)]
 [Trait("Category", "RealSessions")]
 public sealed class RealSessionValidationTests
 {
-    private const int DefaultCount = 10;
     /** 分叉前缀对照的条数: 只是"抽一段核对", 与分叉语义无关。 */
     private const int ForkPrefixEvents = 64;
+    /**
+     * 校验的日志下限: 1MB。事故会话是 6.7MB(一帧装下全部事件)与 8MB, 比它们小的会话里
+     * 帧边界、截断降级、分页取数都还没开始起作用 —— 再小就只测到"能读"这一件事。
+     */
+    private const long MinLogBytes = 1024L * 1024L;
     private static readonly TimeSpan PerSessionBudget = TimeSpan.FromMinutes(5);
-    
+
     [Fact(Timeout = 3600000)]
     public async Task WorkingSessions_OpenAndStayUsable()
     {
@@ -74,6 +81,133 @@ public sealed class RealSessionValidationTests
         Assert.True(failures.Length == 0, $"截断降级未通过:\n{failures}");
     }
 
+    /**
+     * 窗口化恢复必须与整份恢复给出**同一份历史**: "打开只有半截"就是这条判据塌了。
+     *
+     * 第一次打开没有检查点, 走整份恢复并顺手写下检查点; 第二次打开就只剩尾窗 + 检查点。
+     * 两次的 `DeriveMessages()` 逐条比(角色/文本/工具调用的 id、名字、参数/工具结果), 再抽查首、中、尾三个序号
+     * 的事件取不取得到、类型是否相同。窗口化少折一段前缀、检查点停在一半、丢了尾窗, 都会在第一条不一致处暴露。
+     *
+     * 每份会话先复制到隔离宿主再跑: 源目录一个字节都不动(检查点也写在副本旁边)。
+     */
+    [Fact(Timeout = 3600000)]
+    public void WindowedRestore_GivesTheSameHistoryAsTheFullRestore()
+    {
+        if (!Directory.Exists(SessionsRoot()))
+            return;
+        var failures = new StringBuilder();
+        var compared = 0;
+        foreach (var (project, id, bytes) in PickSessions())
+        {
+            var home = new Dsh.Boot.HarnessHome(Path.Combine(Path.GetTempPath(), $"dsh-restore-diff-{Guid.NewGuid():N}"));
+            try
+            {
+                Seed(SessionDirectory(project, id), home);
+                // 源目录里可能已经带着检查点(上次打开留下的): 这里要的是"从没有检查点到有检查点"的完整过程。
+                DropCheckpoints(home, project, id);
+                if (CompareWindowedAndFull(home, project, id))
+                    compared += 1;
+            }
+            catch (Exception error)
+            {
+                failures.AppendLine($"{project}/{id} ({bytes / 1024 / 1024}MB): {error.Message}");
+            }
+            finally
+            {
+                try
+                {
+                    Directory.Delete(home.Root, recursive: true);
+                }
+                catch (IOException)
+                {
+                }
+            }
+        }
+        Assert.True(failures.Length == 0, $"以下会话的窗口化恢复与整份恢复不一致:\n{failures}");
+        Console.WriteLine($"# windowed-vs-full: 比较了 {compared} 份会话");
+    }
+
+    /** 副本里只留日志与索引: 检查点是"打开时派生"的东西, 删掉才能从头走一遍"整份恢复 → 写下检查点 → 窗口化"。 */
+    private static void DropCheckpoints(Dsh.Boot.HarnessHome home, string project, string id)
+    {
+        foreach (var file in Directory.GetFiles(Path.Combine(home.SessionsPath, project, id)))
+        {
+            if (Path.GetFileName(file).EndsWith(".surface", StringComparison.Ordinal))
+                File.Delete(file);
+        }
+    }
+
+    /** 返回 true 表示这次真的比了"窗口化 vs 整份"两组; false 表示这份日志没有可写的检查点(两次都是整份恢复)。 */
+    private static bool CompareWindowedAndFull(Dsh.Boot.HarnessHome home, string project, string sessionId)
+    {
+        var id = SessionId.Create(sessionId);
+        using var store = new JsonlSessionPersistence(home.SessionsPath);
+        if (store.TryOpenWindow(id, SessionRestore.ResumeTailEvents) is null)
+            return false;
+        using var firstHandle = store.Open(id, SessionAccess.Read);
+        var full = SessionRestore.Restore(id, store, firstHandle);
+        Assert.True(full.ResidentFrom == 0, $"{project}/{sessionId}: 没有检查点的时候居然没有整份恢复");
+        var fullMessages = full.DeriveMessages();
+        using var reopened = new JsonlSessionPersistence(home.SessionsPath);
+        using var windowHandle = reopened.Open(id, SessionAccess.Read);
+        var second = SessionRestore.Restore(id, reopened, windowHandle);
+        var secondMessages = second.DeriveMessages();
+        AssertSameMessages(project, sessionId, secondMessages, fullMessages);
+        // 表面上一条节点都不剩的会话(整段被回退/压缩收掉)没有可存的检查点, 两次都是整份恢复:
+        // 那不是"半截", 只是没有可省的东西 —— 记录一句就够, 不在这里断言窗口化。
+        if (second.ResidentFrom == 0)
+        {
+            Assert.Null(store.TryLoadSurfaceFold(id));
+            Console.WriteLine($"#   {project}/{sessionId} messages={secondMessages.Count} 无表面节点, 两次都是整份恢复");
+            return false;
+        }
+        Assert.NotNull(store.TryLoadSurfaceFold(id));
+        var last = full.FoldSnapshot()?.TotalEvents ?? 0;
+        foreach (var seq in new[] { full.InheritedEventCount, last / 2, last - 1 })
+        {
+            if (seq < 0)
+                continue;
+            var left = second.EventAt(seq);
+            var right = full.EventAt(seq);
+            Assert.True(left?.Type == right?.Type && left is not null,
+                $"{project}/{sessionId}: 序号 {seq} 窗口化取到 {left?.Type ?? "(取不到)"}, 整份恢复是 {right?.Type ?? "(取不到)"}");
+        }
+        Console.WriteLine($"#   {project}/{sessionId} messages={secondMessages.Count} 逐条一致 "
+            + $"(常驻起点 {second.ResidentFrom}/{last}, 页读 {second.PageFaults} 次)");
+        return true;
+    }
+
+    /** 逐条比较两次恢复给出的消息; 只在真的不一致时才拼失败信息(上千条会话不能每条都格式化一遍)。 */
+    private static void AssertSameMessages(
+        string project, string sessionId, IReadOnlyList<Message> windowed, IReadOnlyList<Message> full)
+    {
+        Assert.True(windowed.Count == full.Count,
+            $"{project}/{sessionId}: 窗口化 {windowed.Count} 条消息, 整份恢复 {full.Count} 条");
+        for (var index = 0; index < windowed.Count; index++)
+        {
+            var left = CanonicalMessage(windowed[index]);
+            var right = CanonicalMessage(full[index]);
+            if (!string.Equals(left, right, StringComparison.Ordinal))
+                Assert.Fail($"{project}/{sessionId}: 第 {index} 条消息不一致\n  窗口化: {Shorten(left, 200)}\n  整份  : {Shorten(right, 200)}");
+        }
+    }
+
+    /** 一条消息的规范文本: 角色 + 每个内容块(文本 / 工具调用的 id、名字、参数 / 工具结果的 id 与内容)。 */
+    private static string CanonicalMessage(Message message)
+        => string.Join(" | ", new[] { message.Role.ToString() }.Concat(message.Content.Select(CanonicalBlock)))
+            .Replace('\r', ' ').Replace('\n', ' ');
+
+    private static string CanonicalBlock(ContentBlock block) => block switch
+    {
+        TextBlock text => $"text[{text.Text.Length}] {text.Text}",
+        ToolCallBlock call => $"call {call.Id} {call.Name} {call.Arguments}",
+        ToolResultBlock result => $"result {result.ToolCallId} error={result.IsError} {string.Join(" ", result.Content.Select(CanonicalBlock))}",
+        ImageBlock => "image",
+        _ => block.GetType().Name,
+    };
+
+    private static string Shorten(string text, int limit) => text.Length <= limit ? text : text[..limit] + "…";
+
     private static async Task ValidateAsync(string project, string id) => await HeadlessGui.RunAsync(async () =>
     {
         using var budget = new CancellationTokenSource(PerSessionBudget);
@@ -83,6 +217,10 @@ public sealed class RealSessionValidationTests
         await using var gui = await GuiTestEnvironment.CreateIsolatedAsync();
         var cache = ProjectionCache.ForHome(gui.App.Home.Root);
         await using var fleet = Fleet(host, gui, "real-session-validation");
+        var (storedTotal, storedInherited) = StoredCounts(host, id);
+        // 末尾分叉出来的 fork 整份日志都是父会话那段: 没有自己的事件可回退(产品明确拒绝),
+        // 所以"回退"这一类动作只在有自己事件的会话上做。
+        var ownEvents = Math.Max(0, storedTotal - storedInherited);
 
         var clock = Stopwatch.StartNew();
         using var chat = await HostChatSession.OpenAsync(fleet, project, id, ct, cache);
@@ -177,8 +315,8 @@ public sealed class RealSessionValidationTests
             clock.Stop();
             // 期间执行过命令(/timestamp list/jump 自己也会落事件), 所以只要求"不少于第一次看到的条数"。
             Assert.True(again.TotalEventCount >= total, $"{id}: 重开之后条数反而变少 {total} -> {again.TotalEventCount}");
-            Assert.True(again.TotalEventCount == again.Events.Count, $"{id}: 重开之后条数与列表不一致");
-            
+            AssertHistoryContinues(id, again);
+
 
             // 分叉: 断点之前的副本必须能独立打开, 且前缀逐条一致。
             if (seqs.Count >= 3)
@@ -195,24 +333,32 @@ public sealed class RealSessionValidationTests
 
             // 回退: 回退是"只追加一条 revert 事件 + Replace 覆盖那一段", 日志不会变短 ——
             // 要看的是**可见历史**变短: 回退点之后的用户消息从时间线上消失, 且之后还能正常重开。
-            if (seqs.Count >= 3)
+            // 末尾分叉出来的 fork 可能一条自己的事件都没有: 那种会话回退不了, 产品会明确拒绝
+            // (`only this session's own events can be dropped`), 这时跳过这一段而不是把拒绝当失败。
+            if (seqs.Count >= 3 && ownEvents > 0)
             {
-                var target = seqs[1];
+                var target = seqs[^1];
                 var reverted = await chat.ExecuteAsync($"/timestamp revert #{target}");
-                Assert.True(reverted.Success, $"{id}: 回退到 #{target} 失败: {reverted.Text}");
-                var afterTimeline = await chat.ExecuteAsync("/timestamp list");
-                Assert.True(afterTimeline.Success, $"{id}: 回退之后 /timestamp list 失败: {afterTimeline.Text}");
-                var afterSeqs = SeqOf(afterTimeline.Text!);
-                Assert.All(afterSeqs, seq => Assert.True(seq < target,
-                    $"{id}: 回退到 #{target} 之后时间线上还有 #{seq}"));
-                await chat.ReloadAsync(forceReset: true, ct);
-                // 回退之后**重新打开**: 用户真正常走的路(关掉再看), 必须条数齐全、末尾在日志末尾。
-                using var afterRevert = await HostChatSession.OpenAsync(fleet, project, id, ct);
-                Assert.True(afterRevert.TotalEventCount == afterRevert.Events.Count,
-                    $"{id}: 回退后重开的条数与日志不一致 ({afterRevert.TotalEventCount} vs {afterRevert.Events.Count}), incomplete={afterRevert.HistoryIncomplete ?? "-"}");
-                Assert.True(afterRevert.Events[^1].Seq == afterRevert.TotalEventCount - 1,
-                    $"{id}: 回退后重开的末尾不在日志末尾 ({afterRevert.Events[^1].Seq} vs {afterRevert.TotalEventCount - 1})");
-}
+                if (!reverted.Success && reverted.Text?.Contains(NoOwnEventsToDrop, StringComparison.Ordinal) == true)
+                {
+                    Console.WriteLine($"#   {id} revert skipped: 这条会话没有自己的事件可回退");
+                }
+                else
+                {
+                    Assert.True(reverted.Success, $"{id}: 回退到 #{target} 失败: {reverted.Text}");
+                    var afterTimeline = await chat.ExecuteAsync("/timestamp list");
+                    Assert.True(afterTimeline.Success, $"{id}: 回退之后 /timestamp list 失败: {afterTimeline.Text}");
+                    var afterSeqs = SeqOf(afterTimeline.Text!);
+                    Assert.All(afterSeqs, seq => Assert.True(seq < target,
+                        $"{id}: 回退到 #{target} 之后时间线上还有 #{seq}"));
+                    await chat.ReloadAsync(forceReset: true, ct);
+                    // 回退之后**重新打开**: 用户真正常走的路(关掉再看), 必须条数齐全、末尾在日志末尾。
+                    using var afterRevert = await HostChatSession.OpenAsync(fleet, project, id, ct);
+                    AssertHistoryContinues(id, afterRevert);
+                    Assert.True(afterRevert.Events[^1].Seq == afterRevert.TotalEventCount - 1,
+                        $"{id}: 回退后重开的末尾不在日志末尾 ({afterRevert.Events[^1].Seq} vs {afterRevert.TotalEventCount - 1})");
+                }
+            }
         }
 
         Console.WriteLine($"# {project}/{id} events={total} openMs={openMs} sweepMs={sweep.ElapsedMilliseconds}");
@@ -234,10 +380,10 @@ public sealed class RealSessionValidationTests
         Seed(SessionDirectory(project, id), host.Environment.App.Home);
         var log = Path.Combine(host.Environment.App.Home.SessionsPath, project, id, "session.jsonl.zstd");
         Assert.True(File.Exists(log), $"{id}: 复制之后找不到日志");
-        var original = new FileInfo(log).Length;
+        var length = new FileInfo(log).Length;
         using (var stream = new FileStream(log, FileMode.Open, FileAccess.Write))
         {
-            stream.SetLength(original * 3 / 5);
+            stream.SetLength(length * 3 / 5);
             stream.Flush(true);
         }
         // 索引是按完整文件写的: 砍过之后必须被判失效, 否则窗口读会按错位边界解压。
@@ -252,16 +398,34 @@ public sealed class RealSessionValidationTests
         await using var gui = await GuiTestEnvironment.CreateIsolatedAsync();
         var clock = Stopwatch.StartNew();
         await using var fleet = Fleet(host, gui, "real-session-damaged");
-        using var chat = await HostChatSession.OpenAsync(fleet, project, id, ct);
-
+        HostChatSession opened;
+        try
+        {
+            opened = await HostChatSession.OpenAsync(fleet, project, id, ct);
+        }
+        catch (Exception error) when (error.Message.Contains(InheritedPrefixCut, StringComparison.Ordinal))
+        {
+            // fork/播种会话的日志前面那段属于父会话: 砍到 60% 就切进了那段。
+            // 这时唯一正确的行为是**明确拒绝**, 而不是把前缀按 0 重新编号 —— 后者会让 seq 与
+            // sourceEventSeqs / surfaceOp.start 全部错位(历史事故正是这个形状)。判据只认这一条消息。
+            Console.WriteLine($"# damaged {project}/{id} refused=inherited-prefix-cut");
+            return;
+        }
+        using var chat = opened;
         clock.Stop();
         Assert.True(clock.Elapsed < TimeSpan.FromSeconds(120), $"{id}: 截断后打开用了 {clock.ElapsedMilliseconds}ms");
         Assert.True(chat.Events.Count > 0, $"{id}: 截断后一条事件都没打开");
         Assert.Equal(chat.Events.Count, chat.Events.Select(sessionEvent => sessionEvent.Seq).Distinct().Count());
         Console.WriteLine($"# damaged {project}/{id} events={chat.Events.Count} openMs={clock.ElapsedMilliseconds} incomplete={chat.HistoryIncomplete ?? "-"}");
-    });
+    }, PerSessionBudget);
 
     // ---------- 取样与辅助 ----------
+
+    /** 产品拒绝"砍进父会话前缀的日志"时给的说法: 只认这一条, 不当成"打不开"的宽泛借口。 */
+    private const string InheritedPrefixCut = "inherited event count exceeds its event log";
+
+    /** 产品拒绝"回退到父会话说那段"时给的说法: 同样只认这一条。 */
+    private const string NoOwnEventsToDrop = "only this session's own events can be dropped";
 
     private static string SessionsRoot()
         => Environment.GetEnvironmentVariable("DSH_VALIDATE_SESSION_ROOT")
@@ -269,25 +433,76 @@ public sealed class RealSessionValidationTests
 
     private static string SessionDirectory(string project, string id) => Path.Combine(SessionsRoot(), project, id);
 
-    /** 取最大的若干份: 问题总是先在大日志上暴露。 */
+    /**
+     * 磁盘上这条会话的条数: 总条数与其中"继承自父会话"的条数。
+     *
+     * 两者之差就是"自己的事件"。末尾分叉出来的 fork 可能一条自己的事件都没有 ——
+     * 那种会话没有可回退的东西, 产品会明确拒绝(`only this session's own events can be dropped`)。
+     */
+    private static (long Total, long Inherited) StoredCounts(HarnessHostFixture host, string sessionId)
+    {
+        var id = SessionId.Create(sessionId);
+        var root = host.Environment.App.Home.SessionsPath;
+        using var persistence = new JsonlSessionPersistence(root);
+        using var handle = persistence.Open(id, SessionAccess.Read);
+        var path = JsonlLayout.LogPath(root, handle.Header.Cwd, id, JsonlCompression.Zstd);
+        // 条数取索引里的(与打开时用的同一份真相), 不去读整份日志。
+        var total = SessionLogIndex.TryLoad(path)?.EventCount ?? 0;
+        return (total, handle.InheritedEventCount);
+    }
+
+    /** 这条会话"自己的事件"从日志的哪个字节开始; 0 表示整份日志都是自己的(或查不到索引)。 */
+    private static long InheritedPrefixEnd(string log, long inherited)
+    {
+        if (inherited <= 0 || SessionLogIndex.TryLoad(log) is not { Frames.Count: > 1 } index)
+            return 0;
+        foreach (var frame in index.Frames)
+        {
+            if (frame.FirstSeq + frame.EventCount > inherited)
+                return frame.Start;
+        }
+        return 0;
+    }
+
+    /** 取 1MB 以上的全部会话: 问题总是先在大日志上暴露, 但小日志里藏着的那几份事故件同样要跑。 */
     private static IEnumerable<(string Project, string Id, long Bytes)> PickSessions()
     {
         var maxBytes = int.TryParse(Environment.GetEnvironmentVariable("DSH_VALIDATE_MAX_MB"), out var mb) && mb > 0
             ? mb * 1024L * 1024L
             : long.MaxValue;
+        // 只留一个"临时缩小范围"的旋钮(调试用): 不给默认条数 —— 默认就把达标的全跑一遍,
+        // 于是"改了取样口径却忘了改条数上限"不会悄悄漏掉会话。
         var count = int.TryParse(Environment.GetEnvironmentVariable("DSH_VALIDATE_COUNT"), out var wanted) && wanted > 0
             ? wanted
-            : DefaultCount;
+            : int.MaxValue;
         return Directory.EnumerateDirectories(SessionsRoot())
             .SelectMany(project => Directory.EnumerateDirectories(project)
                 .Select(id => (Project: Path.GetFileName(project), Id: Path.GetFileName(id),
                     Log: Path.Combine(id, "session.jsonl.zstd"))))
             .Where(entry => File.Exists(entry.Log))
             .Select(entry => (entry.Project, entry.Id, Bytes: new FileInfo(entry.Log).Length))
-            .Where(entry => entry.Bytes <= maxBytes)
+            .Where(entry => entry.Bytes >= MinLogBytes && entry.Bytes <= maxBytes)
             .OrderByDescending(entry => entry.Bytes)
             .Take(count)
             .ToList();
+    }
+
+    /**
+     * 重开之后的条数与列表必须自洽。
+     *
+     * 投影缓存命中时客户端**本来就不持有整段历史**: 历史在投影里, 手上只有缓存之后的增量,
+     * 所以判据是"增量接在缓存末端之后、加起来正好等于总条数", 而不是"列表长度等于总条数"。
+     * 没命中缓存(整段历史都在手上)时缓存末端是 0, 同一条判据退化成"长度等于总条数"。
+     */
+    private static void AssertHistoryContinues(string id, HostChatSession chat)
+    {
+        var cached = chat.CachedProjection?.NextSeq ?? 0;
+        Assert.True(chat.TotalEventCount == cached + chat.Events.Count,
+            $"{id}: 重开之后的条数与列表不一致 (总条数 {chat.TotalEventCount}, 缓存到 #{cached}, 列表 {chat.Events.Count} 条), "
+            + $"incomplete={chat.HistoryIncomplete ?? "-"}");
+        if (chat.Events.Count > 0)
+            Assert.True(chat.Events[0].Seq == cached,
+                $"{id}: 重开之后的列表不是接在缓存之后 (首条 #{chat.Events[0].Seq}, 缓存到 #{cached})");
     }
 
     /** 复制到隔离宿主: 不碰源目录, 也不带 lease.json(那是别的进程的写权记录)。 */

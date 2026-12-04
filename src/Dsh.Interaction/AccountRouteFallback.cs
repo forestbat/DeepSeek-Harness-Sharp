@@ -7,16 +7,18 @@ using Dsh.Runtime.Events;
 namespace Dsh.Interaction;
 
 /**
- * 账号兜底路由: settings.yaml 里没有任何可用 provider 时(零配置, 或只登录了 DeepSeek 账号), 用账号令牌开一条 provider。
- * 只在"用户没有自己的模型可用"时生效: 有任何一条注册成功的 provider 就不介入, 也不写回 settings.yaml。
- * 模型取自端点 /models(账号当前能用的模型), 因此不需要用户手抄模型 id。
+ * 账号路由: 只要在 dsharp 里登录了 DeepSeek 账号, 就保证有一条能用账号令牌的 provider, 并把它写进 settings.yaml。
+ *
+ * 它**不看**用户有没有配别的 provider: 模板里的官方条目通常没有可用 key, 那种配置在首次使用时不等于
+ * "用户能对话", 因此账号登录必须自己留下一条可用路由。用户自己的配置如果已经走账号令牌(deepseek 类型 +
+ * 账号的推理 origin), 就不再另写一条重复的 `deepseek-account`。
  */
 public sealed class AccountRouteFallback : IDisposable
 {
-    /** 兜底 provider 的名字: 模板里的官方条目叫 deepseek-official, 这条专指"账号登录"。 */
+    /** 账号 provider 的名字: 模板里的官方条目叫 deepseek-official, 这条专指"账号登录"。 */
     public const string ProviderId = "deepseek-account";
 
-    /** 首轮注册时问一次端点清单的上限: 拿不到就不兜底, 不把空模型发给请求。 */
+    /** 问一次端点清单的上限: 拿不到就先不注册, 不把空模型发给请求。 */
     private static readonly TimeSpan ListingTimeout = TimeSpan.FromSeconds(10);
 
     private static readonly HttpClient ListingHttp = new();
@@ -25,97 +27,159 @@ public sealed class AccountRouteFallback : IDisposable
     private readonly LlmRuntime _llm;
     private readonly LlmAdapterFactoryRegistry _factories;
     private readonly HarnessHome _home;
-    private readonly string? _explicitProvider;
+    private readonly IInferenceCredentials? _credentials;
+    private readonly Lock _gate = new();
     private readonly Func<bool> _unsubscribeRequest;
     private IDisposable? _handle;
-    private string? _defaultModel;
+    private AccountRoute? _route;
 
     private AccountRouteFallback(
         Context ctx,
         LlmRuntime llm,
         LlmAdapterFactoryRegistry factories,
         HarnessHome home,
-        string? explicitProvider)
+        IInferenceCredentials? credentials)
     {
         _ctx = ctx;
         _llm = llm;
         _factories = factories;
         _home = home;
-        _explicitProvider = explicitProvider;
+        _credentials = credentials;
         _unsubscribeRequest = ctx.OnWaterfall<AgentRequestNotification>(SupplyDefaultRouteAsync, new EventOptions { Global = true });
+        // 登录态可以在进程起来之后才变化(用户在 GUI/TUI 里登录或退出): 变更即重新评估这条路由。
+        if (_credentials is not null)
+            _credentials.Changed += OnAccountChanged;
     }
 
-    public static AccountRouteFallback? Register(Context ctx, HarnessHome home, string? explicitProvider)
+    public static AccountRouteFallback? Register(Context ctx, HarnessHome home)
     {
         var llm = ctx.Get<LlmRuntime>(LlmRuntime.ServiceName, false);
         var factories = ctx.Get<LlmAdapterFactoryRegistry>(LlmAdapterFactoryRegistry.ServiceName, false);
         if (llm is null || factories is null)
             return null;
-        return new AccountRouteFallback(ctx, llm, factories, home, explicitProvider);
+        return new AccountRouteFallback(ctx, llm, factories, home,
+            ctx.Get<IInferenceCredentials>(IInferenceCredentials.ServiceName, false));
     }
 
-    /** 用户自己配了 provider, 或有 CLI 指定的 provider: 一律不兜底。 */
-    public void Sync(bool anyProviderRegistered)
+    /** 登录态变了: 登录成功就落盘并注册, 退出后撤掉这条路由。 */
+    private void OnAccountChanged()
     {
-        if (anyProviderRegistered)
+        if (!IsSignedIn())
+        {
             Release();
+            return;
+        }
+        // 事件来自登录流程本身, 这里不能阻塞它: 落盘与注册都在后台跑。
+        _ = Task.Run(() => EnsureSignedInRouteAsync(CancellationToken.None));
     }
 
     /**
-     * 会话没有 provider/model 时补上兜底路由。这里才注册 provider:
-     * 账号可能是在进程启动之后才登录的, 提前注册只会拿到一个"当时还没登录"的判断。
+     * provider 注册完成后再评估一次: 用户自己的 provider 可能刚被注册出来,
+     * 那条若是账号路由就用它, 免得同时存在两条走同一账号的 provider。
+     */
+    public void Refresh() => OnAccountChanged();
+
+    /**
+     * 会话没有 provider/model 时补上账号路由。这里也做一次检查:
+     * 账号可能是在进程启动之后才登录的, 启动时提前注册只会拿到一个"当时还没登录"的判断。
      */
     private async ValueTask<object?> SupplyDefaultRouteAsync(AgentRequestNotification notification, Func<ValueTask<object?>> next)
     {
         var proposed = await next().ConfigureAwait(false);
-        if (proposed is not LlmCallConfig config
-            || (config.Provider.Length > 0 && config.Model.Length > 0)
-            || _explicitProvider is not null)
-        {
+        if (proposed is not LlmCallConfig config || (config.Provider.Length > 0 && config.Model.Length > 0))
             return proposed;
-        }
-        if (await EnsureRegisteredAsync(notification.Payload.Signal).ConfigureAwait(false) is not { } model)
+        if (await EnsureSignedInRouteAsync(notification.Payload.Signal).ConfigureAwait(false) is not { } route)
             return proposed;
-        return config with { Provider = ProviderId, Model = model };
+        return config with { Provider = route.ProviderId, Model = route.Model };
     }
 
-    /** 账号可用且没有任何其它 provider 时注册兜底路由, 并返回端点清单里的第一个模型。 */
-    private async Task<string?> EnsureRegisteredAsync(CancellationToken cancellationToken)
+    /** 已登录时保证有条可用路由: 先落盘配置(下次启动直接用), 再按需注册适配器。 */
+    private async Task<AccountRoute?> EnsureSignedInRouteAsync(CancellationToken cancellationToken)
     {
+        if (!IsSignedIn())
+            return null;
+        lock (_gate)
+        {
+            if (_route is not null)
+                return _route;
+        }
+        var configured = AccountRouteSettings(HarnessSettings.Load(_home));
+        if (configured is { Model.Length: > 0 } known && IsRegistered(known.Id))
+            return Remember(known.Id, known.Model);
         if (InferenceCredentials.Origin(_ctx) is not { } origin
             || InferenceCredentials.Resolve(_ctx, origin.GetLeftPart(UriPartial.Authority)).Credential is not { } credential)
         {
             return null;
         }
-        if (_handle is not null)
-            return _defaultModel;
-        if (_llm.ListProviders().Count > 0)
-            return null;
-        if (!_factories.TryResolve(ProviderTypes.DeepSeek, out _, out var factory))
-            return null;
         var ids = await FetchModelIdsAsync(origin, credential, cancellationToken).ConfigureAwait(false);
         if (ids.Count == 0)
             return null;
+        if (configured is null)
+            Persist(origin, ids);
+        return Register(configured?.Id ?? ProviderId, origin, ids);
+    }
+
+    /** settings 里"会用账号令牌"的那条 provider; 用户自己配了就不再写 `deepseek-account`。 */
+    private (string Id, string? Model)? AccountRouteSettings(HarnessSettings settings)
+    {
+        if (settings.Providers.TryGetValue(ProviderId, out var own))
+            return (ProviderId, own.Models.Keys.FirstOrDefault());
+        foreach (var (id, provider) in settings.Providers)
+        {
+            if (AccountCredentialRoute.Applies(_ctx, _factories, provider))
+                return (id, provider.Models.Keys.FirstOrDefault());
+        }
+        return null;
+    }
+
+    private bool IsRegistered(string providerId)
+        => _llm.ListProviders().Any(provider => provider.Id == providerId);
+
+    private AccountRoute? Register(string providerId, Uri origin, IReadOnlyList<string> ids)
+    {
+        if (IsRegistered(providerId))
+            return Remember(providerId, ids[0]);
+        if (!_factories.TryResolve(ProviderTypes.DeepSeek, out _, out var factory))
+            return null;
         // 清单里的模型作为声明一起注册: 之后会话用哪个由清单决定, 不需要适配器再等一次网络。
         var provider = new ResolvedLlmProvider(
-            ProviderId,
+            providerId,
             ProviderTypes.DeepSeek,
             origin.GetLeftPart(UriPartial.Authority),
             "DEEPSEEK_API_KEY",
             ApiKey: null,
             Models: [.. ids.Select(id => new ProviderModelSpec(id))],
             ApiStyle: null);
-        _handle = _llm.RegisterAdapter([ProviderId], factory!.Create(provider));
-        _defaultModel = ids[0];
-        Persist(origin, ids);
+        var adapter = factory!.Create(provider);
+        var route = new AccountRoute(providerId, ids[0]);
+        lock (_gate)
+        {
+            _handle = _llm.RegisterAdapter([providerId], adapter);
+            _route = route;
+        }
         _ctx.LoggerFor("llm").Info("%s",
-            $"no provider with a usable credential is configured; requests default to the DeepSeek account as \"{ProviderId}\"");
-        return _defaultModel;
+            $"signed in to the DeepSeek account; requests can use it as \"{providerId}\"");
+        return route;
     }
 
+    private AccountRoute Remember(string providerId, string model)
+    {
+        var route = new AccountRoute(providerId, model);
+        lock (_gate)
+            _route = route;
+        return route;
+    }
+
+    /** 账号路由实际落到哪条 provider/模型: 用户自己配了 deepseek 类型时就不是 `deepseek-account`。 */
+    private sealed record AccountRoute(string ProviderId, string Model);
+
+    private bool IsSignedIn()
+        => InferenceCredentials.Origin(_ctx) is { } origin
+            && InferenceCredentials.Resolve(_ctx, origin.GetLeftPart(UriPartial.Authority)).Credential is not null;
+
     /**
-     * 把兜底路由写进 settings.yaml: 下次启动直接按配置注册, 不必再为"用哪个模型"问一次端点。
-     * 只在这条记录不存在或模型清单变了时写, 不动用户自己的 provider 与已有的其它设置。
+     * 把账号路由写进 settings.yaml: 下次启动直接按配置注册, 不必再为"用哪个模型"问一次端点。
+     * 只在这条记录不存在或模型清单变了时写, 不动用户自己的 provider。
      */
     private void Persist(Uri origin, IReadOnlyList<string> ids)
     {
@@ -170,14 +234,19 @@ public sealed class AccountRouteFallback : IDisposable
 
     private void Release()
     {
-        _handle?.Dispose();
-        _handle = null;
-        _defaultModel = null;
+        lock (_gate)
+        {
+            _handle?.Dispose();
+            _handle = null;
+            _route = null;
+        }
     }
 
     public void Dispose()
     {
         _unsubscribeRequest();
+        if (_credentials is not null)
+            _credentials.Changed -= OnAccountChanged;
         Release();
     }
 }

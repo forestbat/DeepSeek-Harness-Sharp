@@ -63,8 +63,10 @@ public sealed class DeepSeekAccountRouteTests
         var chat = Assert.Single(endpoint.Requests, request => request.Path.EndsWith("/chat/completions", StringComparison.Ordinal));
         Assert.Equal("account-token", chat.Header(LlmCredential.DshAuthTokenHeader));
         Assert.Null(chat.Header("Authorization"));
-        var listing = Assert.Single(endpoint.Requests, request => request.Path.EndsWith("/models", StringComparison.Ordinal));
-        Assert.Equal("account-token", listing.Header(LlmCredential.DshAuthTokenHeader));
+        // 清单可能被多处各问一次(适配器发现 + 账号路由), 只要求它们都带账号令牌。
+        Assert.All(
+            endpoint.Requests.Where(request => request.Path.EndsWith("/models", StringComparison.Ordinal)),
+            listing => Assert.Equal("account-token", listing.Header(LlmCredential.DshAuthTokenHeader)));
     }
 
     /** 端点拒绝账号令牌: 失败的分类是"需要重新登录", 并清掉本地登录态, 而不是 API Key 无效。 */
@@ -115,7 +117,7 @@ public sealed class DeepSeekAccountRouteTests
         Assert.Null(chat.Header(LlmCredential.DshAuthTokenHeader));
     }
 
-    private static string Settings(AccountEndpoint endpoint, string? apiKey)
+    private static string Settings(AccountEndpoint endpoint, string? apiKey, string type = "deepseek")
         => $"""
             plugins:
               "@deepseek-ai/dsh-account":
@@ -124,7 +126,7 @@ public sealed class DeepSeekAccountRouteTests
                 allowLoopbackHttp: true
             providers:
               ds:
-                type: deepseek
+                type: {type}
                 options:
                   baseUrl: {endpoint.BaseUrl}{(apiKey is null ? "" : $"\n      apiKey: {apiKey}")}
             """;
@@ -155,7 +157,7 @@ public sealed class DeepSeekAccountRouteTests
         Assert.All(chats, chat => Assert.Equal("account-token", chat.Header(LlmCredential.DshAuthTokenHeader)));
     }
 
-    /** 用户配了自己的 provider: 兜底不介入, 也不往 settings.yaml 里写 deepseek-account。 */
+    /** 用户配了自己的 provider 且它是账号路由: 不再另写一条 `deepseek-account`。 */
     [Fact]
     public async Task ConfiguredProvider_KeepsTheFallbackOut()
     {
@@ -174,6 +176,26 @@ public sealed class DeepSeekAccountRouteTests
         Assert.All(chats, chat => Assert.Equal("Bearer sk-test", chat.Header("Authorization")));
         var settings = HarnessSettings.Load(home.Home);
         Assert.DoesNotContain("deepseek-account", settings.Providers.Keys);
+    }
+
+    /** 用户配了自己的 provider 但不用账号令牌: 登录账号仍然开一条账号路由并写回 settings。 */
+    [Fact]
+    public async Task SignedInAccount_AddsItsOwnRoute_BesideConfiguredProviders()
+    {
+        await using var endpoint = await AccountEndpoint.StartAsync();
+        using var home = new TestHome(Settings(endpoint, apiKey: "sk-test", type: "openai-compatible"), signedIn: true);
+        using var app = await HarnessComposer.Compose(new HarnessOptions(home.Home, home.Root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+        await using var fixture = await AgentFixture.StartAsync(app.Ctx);
+
+        var model = await fixture.RunTurnAsync(TestContext.Current.CancellationToken);
+
+        var llm = app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!;
+        Assert.Contains(llm.ListProviders(), provider => provider.Id == "deepseek-account");
+        Assert.Equal("deepseek-flash", model);
+        var settings = HarnessSettings.Load(home.Home);
+        var persisted = Assert.Single(settings.Providers, entry => entry.Key == "deepseek-account").Value;
+        Assert.Equal(ProviderTypes.DeepSeek, persisted.Type);
+        Assert.Null(persisted.Options!.ApiKey);
     }
 
     /** 兜底路由写回 settings.yaml: 下次启动直接按配置注册, 不必再为"用哪个模型"问一次端点。 */
@@ -299,11 +321,37 @@ public sealed class DeepSeekAccountRouteTests
 
         private AgentFixture(AgentRegistry agents) => _agents = agents;
 
-        public static Task<AgentFixture> StartAsync(Context ctx)
+        public static async Task<AgentFixture> StartAsync(Context ctx)
         {
             _ = ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false) ?? new AgentRegistry(ctx);
             _ = ctx.Get<AgentLoop>(AgentLoop.ServiceName, false) ?? new AgentLoop(ctx);
-            return Task.FromResult(new AgentFixture(ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!));
+            await WaitForAccountRouteAsync(ctx);
+            return new AgentFixture(ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!);
+        }
+
+        /**
+         * 等账号路由注册完。它在启动时是后台注册的(AccountRouteFallback.OnAccountChanged 用 Task.Run):
+         * 不等就跑一轮, 请求配置里 provider/model 还是空的, 那一轮会在驱动边界被吞掉(见 KickCore 的 catch),
+         * 表现为"很快就跑完、请求头是空模型"—— macOS CI 上 0.14s 就失败正是这个。
+         * 没有账号服务或未登录时立即返回: 那几条用例本来就该在没有路由的情况下跑。
+         */
+        private static async Task WaitForAccountRouteAsync(Context ctx)
+        {
+            var llm = ctx.Get<LlmRuntime>(LlmRuntime.ServiceName, false);
+            if (llm is null || InferenceCredentials.Origin(ctx) is not { } origin)
+                return;
+            var credentials = ctx.Get<IInferenceCredentials>(IInferenceCredentials.ServiceName, false);
+            if (credentials?.TryGetToken(origin) is not { Length: > 0 })
+                return;
+            // 账号可能落到自己那条 `deepseek-account`, 也可能落到用户已配的同类 provider 上;
+            // 判据统一成"有任一 provider 能列出模型", 不猜它选了哪一条。
+            var deadline = DateTimeOffset.UtcNow.AddSeconds(20);
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                if (llm.ListProviders().Any(provider => llm.ListModels(provider.Id).Count > 0))
+                    return;
+                await Task.Delay(25, TestContext.Current.CancellationToken);
+            }
         }
 
         /** 跑一轮并返回最终请求头里的模型; 失败由调用方从异常里看。 */

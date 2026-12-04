@@ -125,7 +125,7 @@ public class BasicCompactionEngine : CompactionEngine, IDisposable
          * 不拿默认值凑一个阈值 —— 猜小会把健康会话压穿，猜大则会让请求撞上服务端上限。
          * 窗口未知时真正的兜底是服务端自己的拒绝: ContextWindowExceeded 走 ContextOverflow 分支(剪枝 + 压缩 + 重试)。
          */
-        var contextWindow = await _llm.ResolveContextWindowAsync(target.Value.Provider, target.Value.Model, signal)
+        var contextWindow = await _llm.ResolveContextWindowAsync(target.Value.Provider, target.Value.Model, signal, agent.Id.Value)
             .ConfigureAwait(false);
         CompactionRegion.AssertNoActiveCompaction(agent.Session, "automatic pressure compaction");
         var targetKey = $"{target.Value.Provider}/{target.Value.Model}";

@@ -13,6 +13,9 @@ internal sealed class HostLink(RemoteHostClient client, SshHostLauncher.Connecti
     /** How many 100 ms connection attempts a freshly started local host gets to compose its plugins and bind its socket. */
     private const int StartedHostConnectAttempts = 300;
 
+    /** 本地端点可能是残留进程: 握手超过这个时间就当作不可用, 交给重连循环。 */
+    private static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(30);
+
     public RemoteHostClient Client { get; } = client;
 
     public Process? Process => ssh?.Process;
@@ -34,7 +37,24 @@ internal sealed class HostLink(RemoteHostClient client, SshHostLauncher.Connecti
         }
 
         var stream = await RemoteHostConnector.ConnectAsync(root, cancellationToken, attempts).ConfigureAwait(false);
-        var connected = await RemoteHostClient.ConnectAsync(stream, null, options.ClientName, cancellationToken).ConfigureAwait(false);
+        RemoteHostClient connected;
+        try
+        {
+            // 端口文件可能还指向一个残留对端: TCP 连得上不等于它是宿主, 握手必须有上限。
+            connected = await RemoteHostClient.ConnectAsync(stream, null, options.ClientName, cancellationToken)
+                .WaitAsync(HandshakeTimeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException error)
+        {
+            await stream.DisposeAsync().ConfigureAwait(false);
+            throw new IOException("the local host did not answer the handshake in time", error);
+        }
+        catch (OperationCanceledException error) when (!cancellationToken.IsCancellationRequested)
+        {
+            await stream.DisposeAsync().ConfigureAwait(false);
+            throw new IOException("the local host did not answer the handshake in time", error);
+        }
+
         return new HostLink(connected, null);
     }
 

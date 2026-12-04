@@ -29,6 +29,7 @@ public sealed class AccountService : Service, IAccountService, IInferenceCredent
     private TaskCompletionSource<AccountProfile?>? _attemptCompletion;
     private string? _authorizeId;
     private string? _authorizeUrl;
+    private string? _redirectUri;
     private string? _verifier;
     private AccountProfile? _profile;
     private AccountBalance? _balance;
@@ -52,12 +53,23 @@ public sealed class AccountService : Service, IAccountService, IInferenceCredent
         _store = new AccountStore(home, protector);
         var handler = httpHandler ?? OutboundProxy.FromContext(ctx).CreateHandler(allowAutoRedirect: false);
         _client = new PlatformClient(handler, Origin, config.ClientPlatform, Version(), config.Locale, config.RequestTimeoutMs, disposeHandler: true, Log);
+        // 上次进程留下的授权就是当前登录态: 不在这里恢复, 账号页会一直显示"未登录", 直到用户重新登录一次。
+        // 只读本地授权, 不问网络; 资料与余额由 UI 的 RefreshAsync 主动拉取。
+        if (_store.ReadGrant(Origin) is not null)
+            _phase = AccountPhase.SignedIn;
         ctx.Provide(IInferenceCredentials.ServiceName, this, Check);
     }
 
     public event Action? Changed;
 
     public event Action? SessionExpired;
+
+    /** 推理侧只关心"令牌还能不能用": 登录/退出/失效都经这一处转发。 */
+    event Action? IInferenceCredentials.Changed
+    {
+        add => Changed += value;
+        remove => Changed -= value;
+    }
 
     public string Origin { get; }
 
@@ -71,7 +83,10 @@ public sealed class AccountService : Service, IAccountService, IInferenceCredent
         get
         {
             lock (_gate)
-                return new AccountSnapshot(_phase, _profile, _balance, _authorizeUrl, _failureCode);
+                return new AccountSnapshot(_phase, _profile, _balance, _authorizeUrl, _failureCode)
+                {
+                    RedirectUri = _redirectUri,
+                };
         }
     }
 
@@ -237,6 +252,7 @@ public sealed class AccountService : Service, IAccountService, IInferenceCredent
         {
             _authorizeId = null;
             _verifier = verifier;
+            _redirectUri = callback.RedirectUri;
         }
         try
         {
@@ -293,6 +309,7 @@ public sealed class AccountService : Service, IAccountService, IInferenceCredent
             {
                 _authorizeId = null;
                 _authorizeUrl = null;
+                _redirectUri = null;
                 _verifier = null;
             }
         }

@@ -33,26 +33,50 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
         return Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([.. byId.Values.OrderByDescending(info => info.UpdatedAt)]);
     }
 
-    public async Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken)
+    public async Task<RemoteSessionSummary> CreateSessionAsync(string cwd, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken)
     {
         var resolved = HostPathPolicy.Expand(cwd);
-        var handle = await runtime.Registry.Create(new CreateAgentOptions(Cwd: resolved, AgentOptions: runtime.DefaultAgentOptions), cancellationToken).ConfigureAwait(false);
+        // 用户此刻选的模型就是这个新会话的初始选择; 没给选择时用宿主默认。
+        var handle = await runtime.Registry.Create(
+            new CreateAgentOptions(Cwd: resolved, AgentOptions: HostModelSelection.AgentOptionsFor(route) ?? runtime.DefaultAgentOptions), cancellationToken).ConfigureAwait(false);
         runtime.Own(handle);
         runtime.Track(handle.Agent);
+        HostModelSelection.BindProvider(runtime, handle.Agent.Id.Value, provider);
+        // 新建会话: 客户端的当前选择就是它的初始选择(用户此刻确实选了它)。
+        HostModelSelection.SelectRoute(handle.Agent, route);
+        HostModelSelection.RememberRoute(runtime, handle.Agent.Id.Value, route);
         return Describe(handle.Agent);
     }
 
-    public async Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken)
+    /**
+     * 接上一个会话: 读整份日志并折叠(`AgentLoop.Resume` 是同步的, 见下)。
+     *
+     * 这段是同步的磁盘+CPU 活(百万条会话几秒)。留在 JSON-RPC 的读循环上做完, 客户端同时发出的
+     * "取表头 / 取切片"就全被排在它后面 —— 实测那一次打开里表头请求等了 17s 才开始。
+     * 交给线程池之后两者真正并行, 打开时间从"和"降到"较大者"。
+     */
+    public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken)
+        => Task.Run(() => ResumeBlocking(sessionId, route, provider), cancellationToken);
+
+    private RemoteSessionSummary ResumeBlocking(string sessionId, RemoteModelRoute? route, RemoteProviderSpec? provider)
     {
         var id = SessionId.Create(sessionId);
         if (runtime.Registry.Get(id) is { } live)
         {
+            // 活会话也要按本次客户端的规格重新绑定: 同一个宿主上可能有另一个客户端带着自己的 key 接手它。
+            // 但模型不跟着变 —— 会话用什么模型只由用户在该会话里的选择决定。
+            HostModelSelection.BindProvider(runtime, sessionId, provider);
+            HostModelSelection.RememberRoute(runtime, sessionId, route);
             runtime.Track(live);
             return Describe(live);
         }
-        var handle = await runtime.Registry.Resume(new ResumeAgentOptions(id, runtime.DefaultAgentOptions), cancellationToken).ConfigureAwait(false);
+        var handle = runtime.Registry.Resume(
+            new ResumeAgentOptions(id, runtime.DefaultAgentOptions), CancellationToken.None)
+            .GetAwaiter().GetResult();
         runtime.Own(handle);
         runtime.Track(handle.Agent);
+        HostModelSelection.BindProvider(runtime, sessionId, provider);
+        HostModelSelection.RememberRoute(runtime, sessionId, route);
         return Describe(handle.Agent);
     }
 
@@ -118,9 +142,16 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
      * 一段历史, 以日志字节交付: 只按帧索引切磁盘上的字节, 不解压、不物化、不序列化。
      *
      * 会话在内存里也只切磁盘: 内存里的尾巴可能在落盘批量里还没写出, 那几条由实时事件流补, 与切片按序号接上。
+     *
+     * 切一片是同步的磁盘活(这份日志一条事件一帧, 2000 条就是 2000 次 seek+read, 30ms 量级)。
+     * 留在 JSON-RPC 的读循环上做完, 客户端并发的 4 片就被排成一串(实测每片从 66ms 涨到 280ms, 整份打开 60s);
+     * 交给线程池之后 4 片真正并行。
      */
     public Task<RemoteLogSlice> GetSessionLogSliceAsync(
         string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken)
+        => Task.Run(() => ReadLogSlice(sessionId, fromEvent, maxEvents), cancellationToken);
+
+    private RemoteLogSlice ReadLogSlice(string sessionId, long fromEvent, int maxEvents)
     {
         var id = SessionId.Create(sessionId);
         var persistence = runtime.Persistence
@@ -131,9 +162,9 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
         var policy = runtime.Store.Get(id) is { } session
             ? approvals?.EffectivePolicy(session).ToString()
             : null;
-        return Task.FromResult(new RemoteLogSlice(
+        return new RemoteLogSlice(
             slice.Bytes, slice.Header, slice.FromSeq, slice.EventCount, slice.TotalEventCount, policy,
-            slice.ContentHash));
+            slice.ContentHash);
     }
 
     /** 窗口化打开的尾窗: 服务一页历史足够, 剩下的按页取。 */
@@ -269,7 +300,10 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
     {
         for (var seq = session.Seq - 1; seq >= session.ResidentFrom; seq--)
         {
-            if (session.EventAt(seq)?.Data is not UserMessagePayload { Message.Source: UserMessageSource } user)
+            // 先看类型: 负载是惰性回读的, 对尾窗里每条事件取一次 `Data` 就是每条一次解压+解码。
+            if (session.EventAt(seq) is not { Type: SessionEventTypes.UserMessage } sessionEvent)
+                continue;
+            if (sessionEvent.Data is not UserMessagePayload { Message.Source: UserMessageSource } user)
                 continue;
             var text = string.Concat(user.Message.Content.OfType<TextBlock>().Select(block => block.Text));
             if (text.Length > 0)

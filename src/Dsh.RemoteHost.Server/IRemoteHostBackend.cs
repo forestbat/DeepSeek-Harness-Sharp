@@ -25,8 +25,10 @@ public interface IRemoteHostBackend
 public interface IRemoteSessionBackend
 {
     Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken);
-    Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken);
-    Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken);
+
+    /** Route/Provider 来自客户端: 远端会话的模型选择以客户端为准, 宿主自身配置只作兜底。 */
+    Task<RemoteSessionSummary> CreateSessionAsync(string cwd, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken);
+    Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken);
     /**
      * 一段历史: 从 fromEvent(绝对序号)起, 最多 maxEvents 条(0 表示由实现决定一页多大)。
      * 传范围而不是"整段历史再由服务端切": 百万级事件的会话每次翻页都整份物化一遍, 峰值内存与耗时都随历史长度走。

@@ -141,31 +141,37 @@ public sealed class GuiHistoryPagingTests
         Assert.True(probe.SnapshotRequests < 40, $"the client made {probe.SnapshotRequests} snapshot requests for one open");
     });
 
-    /** 投影缓存只认"覆盖到日志末尾"的那一份: 半截投影既不写也不读。 */
+    /**
+     * 投影缓存认"连续前缀", 不认"有缺口的前缀"。
+     *
+     * 这条判据来自一次真实事故: 887,072 条事件的会话曾把"到 53.8% 为止"的那一份存了下来, 之后每次重开
+     * 都停在 53.8%。所以门槛不是"覆盖到末尾"(那样一直在跑的会话永远没有缓存), 而是**连续** ——
+     * 覆盖到哪儿都能续, 中间少一段就一律不写也不读。
+     */
     [Fact]
-    public async Task PartialProjection_IsNeitherSavedNorLoaded()
+    public async Task PrefixProjection_IsSavedAndLoaded_ButAGappedOneIsNot()
     {
         var root = Path.Combine(Path.GetTempPath(), $"dsh-partial-cache-{Guid.NewGuid():N}");
         Directory.CreateDirectory(root);
         try
         {
             var cache = new ProjectionCache(root);
-            var partial = Snapshot(nextSeq: 477_300, totalEvents: 887_072);
-            await cache.SaveAsync("local", "s-1", partial, Ct);
-            Assert.False(File.Exists(cache.PathFor("local", "s-1")), "a partial projection must not be written");
-
-            // 上一个版本(或别的写入方)留下的半截缓存: 读的时候同样不认。
-            var path = cache.PathFor("local", "s-1");
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            await File.WriteAllBytesAsync(path, ProjectionSnapshotCodec.Encode(partial), Ct);
-            Assert.Null(cache.TryLoad("local", "s-1", logLength: 100, totalEvents: 887_072));
-
-            // 完整的那一份照常命中。
-            var complete = Snapshot(nextSeq: 887_072, totalEvents: 887_072);
-            await cache.SaveAsync("local", "s-1", complete, Ct);
+            // 到 477,300 为止是连续的: 可以存, 也可以读(剩下的 409,772 条由调用方补)。
+            var prefix = Snapshot(nextSeq: 477_300, totalEvents: 477_300);
+            await cache.SaveAsync("local", "s-1", prefix, Ct);
+            Assert.True(File.Exists(cache.PathFor("local", "s-1")), "a contiguous prefix must be written");
             var loaded = cache.TryLoad("local", "s-1", logLength: 100, totalEvents: 887_072);
             Assert.NotNull(loaded);
-            Assert.Equal(887_072, loaded.NextSeq);
+            Assert.Equal(477_300, loaded.NextSeq);
+
+            // 有缺口的那一份(哪怕条数与日志对得上)既不写也不读。
+            var gapped = Snapshot(nextSeq: 477_300, totalEvents: 887_072) with { Contiguous = false };
+            await cache.SaveAsync("local", "s-2", gapped, Ct);
+            Assert.False(File.Exists(cache.PathFor("local", "s-2")), "a gapped projection must not be written");
+            var path = cache.PathFor("local", "s-3");
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            await File.WriteAllBytesAsync(path, ProjectionSnapshotCodec.Encode(gapped), Ct);
+            Assert.Null(cache.TryLoad("local", "s-3", logLength: 100, totalEvents: 887_072));
         }
         finally
         {
@@ -177,6 +183,7 @@ public sealed class GuiHistoryPagingTests
     {
         FormatVersion = ProjectionSnapshot.CurrentFormatVersion,
         NextSeq = nextSeq,
+        Contiguous = true,
         TotalEvents = totalEvents,
         LogLength = 100,
         RenderedAny = true,

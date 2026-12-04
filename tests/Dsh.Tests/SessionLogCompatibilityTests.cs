@@ -206,7 +206,7 @@ public sealed class SessionLogCompatibilityTests : IDisposable
             Assert.NotSame(typeof(SessionEventCodec).Assembly, core);
             var codec = core.GetType("Dsh.Core.SessionEventCodec", throwOnError: true)!;
             Assert.False((bool)codec.GetMethod(nameof(SessionEventCodec.IsRegistered))!.Invoke(null, [IgnorableType])!);
-            var persistenceAssembly = context.LoadFromAssemblyName(new AssemblyName("Dsh.Persistence"));
+            var persistenceAssembly = context.LoadFromAssemblyName(new AssemblyName("Dsh.Persistence.File"));
             var persistenceType = persistenceAssembly.GetType(typeof(JsonlSessionPersistence).FullName!, throwOnError: true)!;
             var constructor = persistenceType.GetConstructors().Single();
             var arguments = constructor.GetParameters().Select((parameter, index) => index == 0 ? _root : parameter.DefaultValue).ToArray();

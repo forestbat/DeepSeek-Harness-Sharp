@@ -277,26 +277,44 @@ public sealed class DatabaseSessionPersistenceTests : IDisposable
         {
             var opened = SessionRestore.Restore(session.Header.Id, persistence, handle);
             _ = opened.DeriveMessages();
-            // 与宿主 resume 同一步: 恢复出来的会话比日志多一条(end-seed 标记), 先落盘再写检查点。
-            using (var writer = persistence.Open(session.Header.Id, SessionAccess.Write))
-            {
-                writer.Append(opened.SnapshotEvents(writer.Count));
-                writer.Flush();
-            }
+            // 恢复路径自己就该留下检查点: 不必等宿主下一次落盘(等不到的时候就是"每次冷启动都整份读")。
+            // 恢复出来的会话比日志多一条(end-seed 标记), 交给持久化层的那份必须已经裁到已落盘条数 ——
+            // 库后端会整份拒收越界的检查点, 裁在前一步才是两个后端都走得通的那一份。
             fold = opened.FoldSnapshot() ?? throw new InvalidOperationException("折叠没有跟上日志末尾");
-            persistence.SaveSurfaceFold(session.Header.Id, fold);
         }
         var loaded = persistence.TryLoadSurfaceFold(session.Header.Id);
         Assert.NotNull(loaded);
-        Assert.Equal(fold.Nodes, loaded.Nodes);
-        // 检查点记的是"折到第几条": 读回来必须与写下去的一致(读侧据此接着折)。
-        // 恢复出来的会话会多一条 end-seed 标记, 宿主把它落盘之后再写检查点, 所以这里比原日志多一条。
-        Assert.Equal(fold.TotalEvents, loaded.TotalEvents);
-        Assert.Equal(events.Count + 1, loaded.TotalEvents);
+        // 恢复出来的会话确实比日志多一条(否则下面的裁剪就是在测一个不存在的情形)。
+        Assert.Equal(events.Count + 1, fold.TotalEvents);
+        Assert.Equal(events.Count, loaded.TotalEvents);
+        Assert.All(loaded.Nodes, seq => Assert.InRange(seq, 0, events.Count - 1));
+        Assert.Equal([.. fold.Nodes.Where(seq => seq < events.Count)], loaded.Nodes);
     }
 
-    /** 部分进度(只折了一部分)的检查点也必须能存能读: 只读打开不会折到日志末尾。 */
+    /** 越界的检查点(声明比库里的还多)按已落盘条数裁掉, 而不是整份丢弃: 丢掉等于每次恢复都白折一遍。 */
     [Fact]
+    public void SurfaceFold_BeyondTheStoredTail_IsClippedNotDropped()
+    {
+        var root = NewRoot();
+        var session = BuildSourceSession();
+        var events = session.SnapshotEvents();
+        using var persistence = Open(root);
+        using (var handle = persistence.Create(session.Header))
+        {
+            handle.Append(events);
+            handle.Flush();
+        }
+        // 恢复出来的会话会比日志多一条(合成收尾/end-seed): 节点与条数都越界。
+        var overshoot = new SurfaceFoldSnapshot(
+            [0L, 2L, events.Count + 3], events.Count + 1, events.Count + 1, 0);
+        persistence.SaveSurfaceFold(session.Header.Id, overshoot);
+        var loaded = persistence.TryLoadSurfaceFold(session.Header.Id);
+        Assert.NotNull(loaded);
+        Assert.Equal(events.Count, loaded.TotalEvents);
+        Assert.Equal([0L, 2L], loaded.Nodes);
+    }
+
+    /** 部分进度(只折了一部分)的检查点也必须能存能读: 只读打开不会折到日志末尾。 */    [Fact]
     public void SurfaceFold_PartialProgress_RoundTrips()
     {
         var root = NewRoot();
@@ -308,11 +326,12 @@ public sealed class DatabaseSessionPersistenceTests : IDisposable
             handle.Append(events);
             handle.Flush();
         }
-        var partial = new SurfaceFoldSnapshot([0L, 2L], 0, 2, 0);
+        // 折过前两条事件: 进度 2, 表面节点只能落在 [0,2) 内(产品写的检查点就是这个形状)。
+        var partial = new SurfaceFoldSnapshot([0L, 1L], 0, 2, 0);
         persistence.SaveSurfaceFold(session.Header.Id, partial);
         var loaded = persistence.TryLoadSurfaceFold(session.Header.Id);
         Assert.NotNull(loaded);
-        Assert.Equal([0L, 2L], loaded.Nodes);
+        Assert.Equal([0L, 1L], loaded.Nodes);
         Assert.Equal(2, loaded.TotalEvents);
     }
 
@@ -500,12 +519,10 @@ public sealed class DatabaseSessionPersistenceTests : IDisposable
     {
         var root = NewRoot();
         var context = new Context();
-        var (created, owned) = Dsh.Persistence.Plugin.CreatePersistence(
+        using var persistence = Dsh.Persistence.Database.Plugin.Create(
             DshPaths.Resolve(root),
             new SessionStorageSettings { Backend = SessionStorageSettings.DatabaseBackend },
             context.LoggerFor("test"));
-        using var bundle = owned;
-        var persistence = Assert.IsType<DatabaseSessionPersistence>(created);
         var session = BuildSourceSession();
         var events = session.SnapshotEvents();
         using (var handle = persistence.Create(session.Header))
@@ -516,6 +533,27 @@ public sealed class DatabaseSessionPersistenceTests : IDisposable
         using var reader = persistence.Open(session.Header.Id, Dsh.Core.SessionAccess.Read);
         AssertEventsEqual(events, reader.Read());
         Assert.True(File.Exists(Path.Combine(root, "sessions.db")));
+    }
+
+    /**
+     * 两个后端分成两个插件包, 由 `storage.session_store.backend` 决定谁注册会话库。
+     *
+     * 两个包都被启用时只能有一个提供者: 没被选中的那个必须什么都不注册, 否则服务重复注册。
+     */
+    [Fact]
+    public void OnlyTheSelectedBackendRegistersTheStore()
+    {
+        var root = NewRoot();
+        var context = new Context();
+        context.SetOwn("dshHomePath", root);
+        _ = new Dsh.Interaction.CommandsService(context);
+        context.SetOwn(SessionStorageSettings.PropName,
+            new SessionStorageSettings { Backend = SessionStorageSettings.DatabaseBackend });
+        using var database = new Dsh.Persistence.Database.Plugin(Dsh.Persistence.Database.Plugin.DatabaseBackend)
+            .Apply(context, null);
+        using var file = new Dsh.Persistence.Plugin(Dsh.Persistence.Plugin.FileBackend).Apply(context, null);
+        var persistence = context.Get<ISessionPersistence>(ISessionPersistence.ServiceName);
+        Assert.IsType<DatabaseSessionPersistence>(persistence);
     }
     [Fact]
     public void EscrowedFrames_AreReplayedOnNextOpen()

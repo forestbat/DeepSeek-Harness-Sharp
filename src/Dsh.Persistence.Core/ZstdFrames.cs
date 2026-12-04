@@ -332,28 +332,71 @@ public static class ZstdFrames
         if (skip >= frames.Count)
             return [];
         var from = frames[skip].Start;
-        var to = frames[^1].End;
         try
         {
-            if (PlaintextLength(plaintextSizes, skip, frames.Count) is { } total && total <= int.MaxValue)
-                return DecompressInto(buffer, from, to - from, (int)total);
-            return DecompressBytes(buffer, from, to - from, Math.Max(16, buffer.Length));
+            if (plaintextSizes is not null && PlaintextLength(plaintextSizes, skip, frames.Count) is { } total
+                && total is >= 0 and <= int.MaxValue)
+                return DecompressInto(buffer, frames, skip, (int)total, plaintextSizes);
+            return DecompressBytes(buffer, from, frames[^1].End - from, Math.Max(16, buffer.Length));
         }
-        catch (Exception error)
+        catch (Exception error) when (error is not FormatException)
         {
             throw new FormatException($"corrupt Zstandard session log: frame at byte {from} failed validation", error);
         }
     }
 
-    /** 这些帧解压后的总字节数; 有一帧没写长度就返回 null(长度不可知, 不能按它开数组)。 */
-    private static long? PlaintextLength(long[]? plaintextSizes, int skip, int count)
+    /** 这些帧解压后的总字节数; plaintextSizes 覆盖不全时返回 -1(长度不可知, 不能按它开数组)。 */
+    private static long PlaintextLength(long[] plaintextSizes, int skip, int count)
     {
-        if (plaintextSizes is null || plaintextSizes.Length < count)
-            return null;
+        if (plaintextSizes.Length < count)
+            return -1;
         long total = 0;
         for (var slot = skip; slot < count; slot += 1)
             total += plaintextSizes[slot];
         return total;
+    }
+
+    /**
+     * 把一组**连续的**帧逐帧并行解压, 每帧解出来的明文各自成块返回。
+     *
+     * 与 `DecompressFrames` 的区别是它不要求"拼成一整块": 调用方(按页读一窗)只要拿到每帧的明文,
+     * 按序拼不拼由它自己决定。逐帧并行是这里的关键 —— 一条事件一帧的日志上, 一次读窗就是几千帧。
+     */
+    public static byte[][] DecompressFramesParallel(IReadOnlyList<FrameRange> frames, byte[] buffer, long[] sizes)
+    {
+        var plains = new byte[frames.Count][];
+        var workers = Math.Min(Environment.ProcessorCount, frames.Count);
+        if (workers <= 1)
+        {
+            for (var slot = 0; slot < frames.Count; slot += 1)
+                plains[slot] = DecompressFrameIntoSlot(frames[slot], buffer, sizes[slot]);
+            return plains;
+        }
+        var blocks = new Task[workers];
+        for (var worker = 0; worker < workers; worker += 1)
+        {
+            var index = worker;
+            blocks[index] = Task.Run(() =>
+            {
+                for (var slot = index; slot < frames.Count; slot += workers)
+                    plains[slot] = DecompressFrameIntoSlot(frames[slot], buffer, sizes[slot]);
+            });
+        }
+        Task.WaitAll(blocks);
+        return plains;
+    }
+
+    private static byte[] DecompressFrameIntoSlot(FrameRange frame, byte[] buffer, long size)
+    {
+        var length = frame.End - frame.Start;
+        if (size is > 0 and <= int.MaxValue)
+        {
+            var plain = new byte[size];
+            if (ZstandardDecoder.TryDecompress(buffer.AsSpan(frame.Start, length), plain, out var written)
+                && written == plain.Length)
+                return plain;
+        }
+        return DecompressFrame(buffer, frame.Start, length, frame.Start);
     }
             /**
      * 逐帧解压, 单帧解不出来就跳过并报告。
@@ -410,26 +453,106 @@ public static class ZstdFrames
         return output.ToArray();
     }
 
-    /** 按帧头声明的总长度开一块目标数组, 边解压边填: 明文只落一份。 */
-    private static byte[] DecompressInto(byte[] source, int offset, int length, int total)
+    /**
+     * 按帧头声明的总长度开一块目标数组, 逐帧解压进去: 明文只落一份, 也不为每帧再开一个数组。
+     *
+     * 一条事件一帧的日志有上百万帧, 逐帧走流式解压就是上百万次"新建解压上下文 + 帧间状态切换"
+     * (实测占全量读的三分之一)。这里每帧直接调一次一次性解压, 解到同一块缓冲的对应位置上。
+     *
+     * **帧之间没有依赖**(zstd 每一帧都是一个独立解压单元, 我们不使用字典帧), 所以按 CPU 核数并行解:
+     * 383MB 的那份会话解压占全量读的一半以上, 而单核只能用一个核。
+     */
+    private static byte[] DecompressInto(byte[] source, IReadOnlyList<FrameRange> frames, int skip, int total,
+        long[] plaintextSizes)
     {
         var plain = new byte[total];
-        using var input = new MemoryStream(source, offset, length, writable: false);
-        using var stream = new ZstandardStream(input, CompressionMode.Decompress);
-        var read = 0;
-        while (read < plain.Length)
+        var offsets = new int[frames.Count + 1];
+        var at = 0;
+        for (var slot = skip; slot < frames.Count; slot += 1)
         {
-            var chunk = stream.Read(plain, read, plain.Length - read);
-            if (chunk == 0)
-                break;
-            read += chunk;
+            offsets[slot] = at;
+            at += (int)plaintextSizes[slot];
         }
-        // 帧头声明的长度与实际明文不符(外部写入方把 content size 写错): 老老实实退回长度不可知的路径重解一遍。
-        // 少一次分配不值得换来"按长度把事件截掉"。
-        if (read != plain.Length)
-            return DecompressBytes(source, offset, length, Math.Max(16, total));
-        Span<byte> probe = stackalloc byte[1];
-        return stream.Read(probe) > 0 ? DecompressBytes(source, offset, length, Math.Max(16, total)) : plain;
+        offsets[frames.Count] = at;
+        // 按帧段的固定块并行: 一条事件一帧的日志有上百万帧, 帧之间没有依赖(zstd 每帧是独立解压单元,
+        // 我们不写字典帧), 于是解压能吃满所有核 —— 它是现在全量读里最大的一段。
+        var workers = Math.Min(Environment.ProcessorCount, frames.Count - skip);
+        var failed = 0;
+        if (workers <= 1)
+        {
+            if (!DecompressBlock(source, frames, offsets, skip, frames.Count, plain)) failed = 1;
+        }
+        else
+        {
+            // **按明文字节数分组, 不按帧数**: 帧的大小差两个数量级(chunk 帧几百字节、工具输出帧上兆),
+            // 按帧数均分会让某个核分到几帧超大帧而其它核早早就空了(实测 13.9MB 的粗帧日志因此慢 3 倍)。
+            var bounds = SplitByPlaintext(frames, skip, plaintextSizes, workers);
+            var blocks = new Task[workers];
+            for (var worker = 0; worker < workers; worker += 1)
+            {
+                var (from, to) = bounds[worker];
+                blocks[worker] = Task.Run(() =>
+                {
+                    if (!DecompressBlock(source, frames, offsets, from, to, plain))
+                        Interlocked.Exchange(ref failed, 1);
+                });
+            }
+            Task.WaitAll(blocks);
+        }
+        return failed != 0
+            ? DecompressBytes(source, frames[skip].Start, frames[^1].End - frames[skip].Start, Math.Max(16, source.Length))
+            : plain;
+    }
+
+    /** 把 [skip, count) 切成 workers 段, 每段解压后的字节数大致相当。 */
+    private static (int From, int To)[] SplitByPlaintext(
+        IReadOnlyList<FrameRange> frames, int skip, long[] plaintextSizes, int workers)
+    {
+        var bounds = new (int From, int To)[workers];
+        long total = 0;
+        for (var slot = skip; slot < frames.Count; slot += 1)
+            total += plaintextSizes[slot];
+        var target = total / Math.Max(1, workers);
+        var from = skip;
+        var accumulated = 0L;
+        for (var worker = 0; worker < workers; worker += 1)
+        {
+            if (worker == workers - 1)
+            {
+                bounds[worker] = (from, frames.Count);
+                break;
+            }
+            var to = from;
+            while (to < frames.Count && accumulated < target)
+            {
+                accumulated += plaintextSizes[to];
+                to += 1;
+            }
+            // 至少前进一帧, 否则超大帧会让这一段永远空着、剩下的活全压到最后一个核。
+            if (to == from)
+                to = Math.Min(frames.Count, from + 1);
+            bounds[worker] = (from, to);
+            from = to;
+            accumulated = 0;
+        }
+        return bounds;
+    }
+
+    /** 解 [from, to) 这一段帧到它们在明文缓冲里的位置; 有一帧解出来的长度与帧头声明不符就返回 false。 */
+    private static bool DecompressBlock(
+        byte[] source, IReadOnlyList<FrameRange> frames, int[] offsets, int from, int to, byte[] plain)
+    {
+        for (var slot = from; slot < to; slot += 1)
+        {
+            var frame = frames[slot];
+            var start = offsets[slot];
+            var room = offsets[slot + 1] - start;
+            if (!ZstandardDecoder.TryDecompress(
+                    source.AsSpan(frame.Start, frame.End - frame.Start), plain.AsSpan(start, room), out var written)
+                || written != room)
+                return false;
+        }
+        return true;
     }
 
     /** 长度不可知时退回边解边扩容: 输入仍不复制, 明文只多一次 ToArray。 */

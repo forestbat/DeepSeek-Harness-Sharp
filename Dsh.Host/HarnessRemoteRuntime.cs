@@ -13,6 +13,10 @@ namespace Dsh.Host;
 internal sealed class HarnessRemoteRuntime(HarnessApp app, HostSessionRegistry sessions, HostPendingDecisions pending, HarnessSessionTracker tracker)
 {
     private readonly ConcurrentDictionary<string, AgentHandle> _handles = new(StringComparer.Ordinal);
+    /** 会话级 provider 绑定: 客户端随请求带来的 endpoint/key 只作用于它自己的会话。 */
+    private readonly ConcurrentDictionary<(string SessionId, string Provider), IDisposable> _sessionProviders = [];
+    /** 已投递规格的摘要: 每条消息都会重新投递凭据, 规格没变时不该重建适配器。 */
+    private readonly ConcurrentDictionary<(string SessionId, string Provider), string> _sessionSpecs = [];
 
     internal HarnessApp App => app;
 
@@ -47,10 +51,43 @@ internal sealed class HarnessRemoteRuntime(HarnessApp app, HostSessionRegistry s
 
     internal void Own(AgentHandle handle) => _handles[handle.Agent.Id.Value] = handle;
 
+    /** 绑定(或替换)某个会话的 provider: 同名 provider 的新规格覆盖旧规格, 旧适配器随之注销。 */
+    internal void BindSessionProvider(string sessionId, string provider, IDisposable handle)
+    {
+        if (_sessionProviders.TryRemove((sessionId, provider), out var previous))
+            previous.Dispose();
+        _sessionProviders[(sessionId, provider)] = handle;
+    }
+
+    /** 这份规格与上次投递的是否不同; 系统里不再保留明文副本, 只比摘要。 */
+    internal bool SpecChanged(string sessionId, string provider, string digest)
+        => !_sessionSpecs.TryGetValue((sessionId, provider), out var known)
+            || !string.Equals(known, digest, StringComparison.Ordinal);
+
+    internal void RememberSpec(string sessionId, string provider, string digest)
+        => _sessionSpecs[(sessionId, provider)] = digest;
+
+    /** 该会话是否还有一个活着的适配器: 摘要相同但适配器已被释放时仍要重投一次。 */
+    internal bool HasSessionProvider(string sessionId, string provider)
+        => _sessionProviders.ContainsKey((sessionId, provider));
+
+    private void ReleaseSessionProviders(string sessionId)
+    {
+        app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName, false)?.UnregisterSessionModelInfos(sessionId);
+        foreach (var key in _sessionProviders.Keys.Where(key => string.Equals(key.SessionId, sessionId, StringComparison.Ordinal)).ToList())
+        {
+            if (_sessionProviders.TryRemove(key, out var handle))
+                handle.Dispose();
+        }
+        foreach (var key in _sessionSpecs.Keys.Where(key => string.Equals(key.SessionId, sessionId, StringComparison.Ordinal)).ToList())
+            _sessionSpecs.TryRemove(key, out _);
+    }
+
     internal void Track(IAgent agent) => tracker.Track(agent);
 
     internal void Release(string sessionId)
     {
+        ReleaseSessionProviders(sessionId);
         if (_handles.TryRemove(sessionId, out var handle))
             handle.Dispose.Dispose();
     }

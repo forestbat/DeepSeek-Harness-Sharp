@@ -134,6 +134,34 @@ public sealed class ProviderRegistrationTests
         Assert.Contains("no LLM provider is configured", failure.Failure.Message);
     }
 
+    /**
+     * 缺 key 时只有声明"会用账号令牌"的 wire 才注册。
+     * openai 兼容族拿到账号令牌也发不出去(它只发 Bearer), 注册出来只会把"缺 key"换成一次 401。
+     */
+    [Theory]
+    [InlineData("openai-compatible")]
+    [InlineData("openai-compatible(response)")]
+    [InlineData("anthropic-messages")]
+    public async Task Compose_SkipsCredentiallessProviderWhoseWireCannotUseTheAccountToken(string type)
+    {
+        using var home = new TestHome($"""
+            plugins:
+              "@deepseek-ai/dsh-account":
+                allowLoopbackHttp: true
+            providers:
+              relay:
+                type: {type}
+                options:
+                  baseUrl: https://api.deepseek.com
+                  apiKeyEnv: DSH_TEST_MISSING_KEY
+            """);
+        using var app = await HarnessComposer.Compose(new HarnessOptions(home.Home, home.Root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+
+        var llm = app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!;
+        Assert.Empty(llm.ListProviders());
+        Assert.Contains(app.Ctx.Root.Logger.Buffer, message => message.Text.Contains("skipped: API key is not configured"));
+    }
+
     private sealed class TestHome : IDisposable
     {
         public TestHome(string settings)

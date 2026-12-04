@@ -17,12 +17,11 @@ public sealed partial class HostPageViewModel : ObservableObject, IDisposable
     private readonly FleetWorkspace _fleet;
     private readonly string _capability;
     private readonly Func<IWorkspaceHost, string, string, RemotePathStyle, Task<OperationViewModel>> _build;
-    private readonly Func<Task<string?>>? _folderPicker;
-    private readonly Action<string, string>? _pathSelected;
+    private readonly Func<string, string?, Task<string?>>? _folderPicker;
     private CancellationTokenSource? _run;
     private IWorkspaceMachine? _connection;
 
-    /** build receives the connected client, machine, path and the connection's already-known path style. */
+    /** build receives the connected client, machine, path and the connection's already-known path style; folderPicker browses one machine's directories. */
     public HostPageViewModel(
         FleetWorkspace fleet,
         string title,
@@ -30,10 +29,9 @@ public sealed partial class HostPageViewModel : ObservableObject, IDisposable
         string machine,
         string path,
         Func<IWorkspaceHost, string, string, RemotePathStyle, Task<OperationViewModel>> build,
-        Func<Task<string?>>? folderPicker = null,
-        Action<string, string>? pathSelected = null)
+        Func<string, string?, Task<string?>>? folderPicker = null)
     {
-        (_fleet, _capability, _build, Title, _folderPicker, _pathSelected) = (fleet, capability, build, title, folderPicker, pathSelected);
+        (_fleet, _capability, _build, Title, _folderPicker) = (fleet, capability, build, title, folderPicker);
         _machine = machine;
         _path = path;
         RefreshMachineNames();
@@ -77,7 +75,7 @@ public sealed partial class HostPageViewModel : ObservableObject, IDisposable
         await RunAsync(_connection, Machine, Path.Trim(), _run.Token);
     }
 
-    /** The visible Open button: Git picks a repository folder instead of asking for a typed path. */
+    /** The visible Open button: the path is chosen on the page's machine instead of being typed on this one. */
     [RelayCommand]
     private async Task PickAndOpenAsync()
     {
@@ -86,11 +84,9 @@ public sealed partial class HostPageViewModel : ObservableObject, IDisposable
             await OpenAsync();
             return;
         }
-        var path = await _folderPicker();
-        if (string.IsNullOrWhiteSpace(path))
+        if (await _folderPicker(Machine, Path) is not { Length: > 0 } path)
             return;
         Path = path;
-        _pathSelected?.Invoke(Machine, path);
         await OpenAsync();
     }
 
@@ -114,7 +110,7 @@ public sealed partial class HostPageViewModel : ObservableObject, IDisposable
         }
         if (path.Length == 0)
         {
-            Status = _folderPicker is null ? "请输入路径后打开" : "点击“打开”选择 Git 仓库目录";
+            Status = _folderPicker is null ? "请输入路径后打开" : $"点击“打开”，在 {machine} 上选择目录";
             IsOpening = false;
             return;
         }

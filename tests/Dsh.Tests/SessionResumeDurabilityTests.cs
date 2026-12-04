@@ -48,7 +48,7 @@ public sealed class SessionResumeDurabilityTests : IDisposable
         {
             using var logging = LoggingSetup.Create(new LoggingOptions { Level = "Debug" });
             var context = new Context(logging);
-            using (var wiring = PersistencePlugin.WirePersistence(context, persistence))
+            using (var wiring = Dsh.Persistence.PersistenceWiring.WirePersistence(context, persistence))
             {
                 using var handle = persistence.Open(header.Id, SessionAccess.Read);
                 var history = handle.Read();

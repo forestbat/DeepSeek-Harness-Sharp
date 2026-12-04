@@ -13,6 +13,10 @@ public sealed class FleetSettings
 
     [YamlMember(Alias = "deploy")]
     public FleetDeploySettings? Deploy { get; set; }
+
+    /** 连续失败(建连报错或心跳超时)达到该次数就停止重连, 等用户手动重试; 0 表示不限。正常断开不计入。 */
+    [YamlMember(Alias = "reconnect_max_attempts")]
+    public int? ReconnectMaxAttempts { get; set; }
 }
 
 /** 一台机器; kind 为 ssh、iroh、wsl 或 local, local 只用 name 与 harnessHome。 */

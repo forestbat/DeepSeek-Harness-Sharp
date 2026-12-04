@@ -66,7 +66,7 @@ public sealed class MachineStore(HarnessHome home) : IMachineCatalog
 
     private static FleetConfig FromSettings(FleetSettings fleet)
     {
-        var config = new FleetConfig([.. fleet.Machines.Select(FromSettings)], FromSettings(fleet.Deploy));
+        var config = new FleetConfig([.. fleet.Machines.Select(FromSettings)], FromSettings(fleet.Deploy), FromSettings(fleet.ReconnectMaxAttempts));
         foreach (var machine in config.Machines)
             ValidateOutboundTunnel(machine);
         return config;
@@ -108,12 +108,21 @@ public sealed class MachineStore(HarnessHome home) : IMachineCatalog
         };
     }
 
+    private static ReconnectSettings FromSettings(int? maxAttempts)
+        => maxAttempts is { } attempts ? new ReconnectSettings { MaxAttempts = attempts } : new ReconnectSettings();
+
     /** Defaults are left out, so the section only shows what the user chose; an empty list with default preferences removes the section. */
     private static FleetSettings? ToSettings(FleetConfig config)
     {
-        if (config.Machines.Count == 0 && config.Deploy == new DeploySettings())
+        var reconnectIsDefault = config.Reconnect is null || config.Reconnect == new ReconnectSettings();
+        if (config.Machines.Count == 0 && config.Deploy == new DeploySettings() && reconnectIsDefault)
             return null;
-        return new FleetSettings { Machines = [.. config.Machines.Select(ToSettings)], Deploy = ToSettings(config.Deploy) };
+        return new FleetSettings
+        {
+            Machines = [.. config.Machines.Select(ToSettings)],
+            Deploy = ToSettings(config.Deploy),
+            ReconnectMaxAttempts = reconnectIsDefault ? null : config.Reconnect!.MaxAttempts,
+        };
     }
 
     private static MachineSettings ToSettings(MachineSpec machine)

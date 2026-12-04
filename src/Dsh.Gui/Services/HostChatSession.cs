@@ -28,6 +28,8 @@ public sealed class HostChatSession : IDisposable
     private readonly List<SessionEvent> _deliverableEvents = [];
     /** 交付物是否随折叠批次认出来: 惰性历史为 true(打开时不扫整段), 整段物化时为 false(打开时扫一次)。 */
     private bool _observeBatches;
+    /** 最近一次投递给宿主的本地模型档案: 每条消息都要把凭据重新投递一次, 宿主重启后由此自愈。 */
+    private LocalModelProfile? _profile;
     /** 投影缓存: 命中时整段历史不必解析, 只补缓存之后的增量事件。 */
     private readonly ProjectionCache? _projections;
     /** 下一条事件的序号。是字段而不是"列表末条 + 1": 列表可能整段没取(投影缓存命中)或被卸载。 */
@@ -46,6 +48,9 @@ public sealed class HostChatSession : IDisposable
 
     /** 点开会话到历史到手(宿主读日志 + 分页传到客户端)花了多少毫秒: 用户其实一直在等这一段。 */
     private long _openMs;
+
+    /** 这一段里的分段耗时: 只有 total_ms 时看不出是传输慢还是宿主读日志慢。 */
+    private string _switchPhaseMs = "";
 
     private HostChatSession(
         FleetWorkspace fleet,
@@ -89,14 +94,21 @@ public sealed class HostChatSession : IDisposable
     public ProjectionSnapshot? CachedProjection { get; private set; }
 
     /**
-     * 本次载入没能取全历史时的说明(null 表示整段都在手上)。
+     * 本次没能取全历史时的说明(null 表示整段都在手上)。
      *
      * 会话照样打开: 界面显示已经拿到的那段连续前缀, 并把缺的起点告诉用户 —— 打不开比少一段严重,
-     * 悄悄少一段又比说清楚严重。这种状态下也**不写投影缓存**(见 ProjectionCache.SaveAsync)。
+     * 悄悄少一段又比说清楚严重。这条说明不影响投影缓存: 缓存按"到 NextSeq 为止有没有缺口"判定,
+     * 取不全但连续的那一份照样可以存、下次接着续。
      */
     public string? HistoryIncomplete { get; private set; }
 
-    public event Action? Reset;
+    /**
+     * 换好会话、等界面把历史投影出来: 订阅方返回的 Task 完成时, 整段历史已经进视图模型。
+     *
+     * 契约是"投影完再开始跟进实时流" —— 两者交错会让序号游标一会儿跳到新事件、一会儿回到旧批次。
+     * 返回 Task 而不是 void, 是为了让投影可以分帧: 长会话的首屏在第一批之后就能出现。
+     */
+    public event Func<Task>? Reset;
     public event Action<IReadOnlyList<SessionEvent>>? Received;
 
     /** 缺口按区间补齐之后到手的迟到事件(序号小于当前已渲染位置): 视图要把它们插回原位。 */
@@ -133,10 +145,12 @@ public sealed class HostChatSession : IDisposable
         IReadOnlyList<RemoteCommandDescriptor> commands;
         if (sessionId is not null)
         {
+            // 接上会话与取历史互不依赖, 并行发出去; 打开是两者的较大者, 不是和。
+            // 列命令依赖"会话已经接上"(宿主按会话查命令), 所以排在 resume 之后 —— 它本身很便宜。
             var resumeTask = lease.Client.ResumeSessionAsync(sessionId, cancellationToken);
             var loadTask = LoadSnapshotAsync(lease.Client, MachineSpec.LocalName, sessionId, projections, cancellationToken);
-            var commandsTask = lease.Client.SessionEditing.ListSessionCommandsAsync(sessionId, cancellationToken);
             info = await resumeTask.ConfigureAwait(false);
+            var commandsTask = lease.Client.SessionEditing.ListSessionCommandsAsync(sessionId, cancellationToken);
             loaded = await loadTask.ConfigureAwait(false);
             commands = await commandsTask.ConfigureAwait(false);
         }
@@ -151,6 +165,8 @@ public sealed class HostChatSession : IDisposable
             loaded.Incomplete);
         chat.Commands = commands;
         chat._openMs = clock.ElapsedMilliseconds;
+        chat._switchPhaseMs = $"open total_ms={chat._openMs} events={loaded.Snapshot.TotalEventCount}"
+            + $" cached={loaded.Cached is not null}";
         return chat;
     }
 
@@ -709,14 +725,23 @@ public sealed class HostChatSession : IDisposable
         string machine,
         string id,
         string kind,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        LocalModelProfile? profile = null)
     {
         var navigation = ++_navigationGeneration;
+        if (profile is not null)
+            _profile = profile;
+        // 切换也要记这一段: 没有它, 前端的"点击→首屏"只能拿到上一次 OpenAsync 的陈旧值,
+        // 于是每次切换都多算一遍进程首次打开的开销(日志里 viewport_ms 因此恒为同一个数)。
+        var clock = System.Diagnostics.Stopwatch.StartNew();
         var connection = Fleet.Find(machine) ?? throw new InvalidOperationException($"no machine named \"{machine}\"");
         var client = (await connection.WaitConnectedAsync(cancellationToken).ConfigureAwait(false)).Client;
         var info = kind == HostSessionKinds.Harness
-            ? await client.ResumeSessionAsync(id, cancellationToken).ConfigureAwait(false)
+            // 打开/切换会话带上 provider 规格(端点与 key)与模型元数据(推理档位/窗口), 但宿主不会据此改写会话的模型:
+            // 会话用什么模型只由用户在该会话里的选择决定, 否则打开 A 会把 B 的模型写进 A。
+            ? await client.ResumeSessionAsync(id, cancellationToken, profile?.Route, profile?.Provider).ConfigureAwait(false)
             : ToInfo(await ResumeAgentAsync(connection, client, id, cancellationToken).ConfigureAwait(false));
+        var resumeMs = clock.ElapsedMilliseconds;
         var snapshotTask = LoadSnapshotAsync(client, machine, id, _projections, cancellationToken);
         var commandsTask = kind == HostSessionKinds.Harness
             ? client.SessionEditing.ListSessionCommandsAsync(id, cancellationToken)
@@ -725,9 +750,18 @@ public sealed class HostChatSession : IDisposable
         var loaded = await snapshotTask.ConfigureAwait(false);
         var snapshot = loaded.Snapshot;
         var commands = await commandsTask.ConfigureAwait(false);
+        var historyMs = clock.ElapsedMilliseconds;
+        var cached = loaded.Cached;
+        var total = snapshot.TotalEventCount;
         var header = snapshot.Header;
         var events = snapshot.Events;
-        await Dispatcher.UIThread.InvokeAsync(() =>
+        // 这两项必须在派发**之前**写好: `Reset?.Invoke()` 会在 UI 线程上同步跑 ShowSession,
+        // 那里正是 new SessionOpenProbe(_chat.OpenMs) 的地方 —— 写在派发之后, 每次切换都在报
+        // 上一次的数(日志里 viewport_ms 于是恒为进程首次打开的那一个)。
+        _openMs = clock.ElapsedMilliseconds;
+        _switchPhaseMs = $"switch resume_ms={resumeMs} history_ms={historyMs} total_ms={_openMs}"
+            + $" cached_next_seq={cached?.NextSeq ?? -1} events={total}";
+        await Dispatcher.UIThread.InvokeAsync(async () =>
         {
             if (navigation != _navigationGeneration || _lifetime.IsCancellationRequested)
                 return;
@@ -747,7 +781,11 @@ public sealed class HostChatSession : IDisposable
                 ObserveDeliverables(events);
             _nextSeq = Math.Max(loaded.Cached?.NextSeq ?? 0, NextSeqOf(_events));
             Commands = commands;
-            Reset?.Invoke();
+            // 投影可能在多帧里完成(长会话): 等它整段进完再跟进实时流。
+            // 逐个等: 多播委托的返回值只带最后一个订阅者, 那样前面的投影就没被等。
+            if (Reset is { } reset)
+                foreach (var handler in reset.GetInvocationList().Cast<Func<Task>>())
+                    await handler().ConfigureAwait(true);
             Follow();
         });
     }
@@ -854,6 +892,9 @@ public sealed class HostChatSession : IDisposable
 
     /** 打开这一段(宿主读日志 + 分页传输)的耗时; 探针用它把'点击→首屏'接完整。 */
     public long OpenMs => _openMs;
+
+    /** 打开这一段的拆分(开/切换共用同一行格式), 只进日志。 */
+    public string OpenPhaseText => _switchPhaseMs;
 
     public async Task<bool> FillAsync(SeqRange gap, CancellationToken cancellationToken = default)
     {
@@ -964,7 +1005,8 @@ public sealed class HostChatSession : IDisposable
                 ObserveDeliverables(batch);
             for (var offset = 0; offset < batch.Count; offset += 1)
             {
-                if (batch[offset].Data is TurnStartPayload)
+                // 先看类型: 惰性历史里取一次 `Data` 就是解一次帧, 而这里每条事件都会走一遍。
+                if (batch[offset].Type == SessionEventTypes.TurnStart)
                     turnStart = next + offset;
             }
             next += count;
@@ -1014,6 +1056,9 @@ public sealed class HostChatSession : IDisposable
     {
         foreach (var sessionEvent in events)
         {
+            // 先看类型: 交付物在整段历史里只有几条, 为它们给每条事件解一次负载不值得。
+            if (sessionEvent.Type != DeliverablesPresentedPayload.EventType)
+                continue;
             if (sessionEvent.Data is DeliverablesPresentedPayload)
                 _deliverableEvents.Add(sessionEvent);
         }
@@ -1047,6 +1092,34 @@ public sealed class HostChatSession : IDisposable
         return result.Known ? result.Text ?? "" : $"未知命令: {line}";
     }
 
+    /**
+     * 切模型: 先用恢复会话的请求把客户端的路由与 provider 规格带给宿主(宿主按会话注册, 只影响本会话),
+     * 再用 `/model` 校验并写请求头 —— 不改线协议, 老宿主不认识新字段时 `/model` 会如实报错, 界面回滚。
+     */
+    public async Task<RemoteCommandResult> SelectModelAsync(LocalModelProfile profile)
+    {
+        if (!IsHarness || profile.Route is not { } route)
+            return new RemoteCommandResult(false, null, null);
+        var client = await ClientAsync(_lifetime.Token);
+        _profile = profile;
+        await client.ResumeSessionAsync(Info.Id, _lifetime.Token, route, profile.Provider);
+        return await client.SessionEditing.ExecuteSessionCommandAsync(
+            Info.Id, $"/model {route.Provider}/{route.Model}", _lifetime.Token);
+    }
+
+    /**
+     * 把本地解析出的模型元数据交给宿主(只登记, 不改会话的模型), 让远端也能认这个模型的推理档位。
+     * 打开会话时用的是上一个会话的选择, 与本会话模型不一致, 因此本会话自己的模型要单独补一次。
+     */
+    public async Task RememberModelAsync(LocalModelProfile profile)
+    {
+        if (!IsHarness || profile.Route is not { } route)
+            return;
+        _profile = profile;
+        var client = await ClientAsync(_lifetime.Token);
+        await client.ResumeSessionAsync(Info.Id, _lifetime.Token, route, profile.Provider);
+    }
+
     public async Task SendAsync(string text, IReadOnlyList<RemoteImageBlock>? images = null)
     {
         var client = await ClientAsync(_lifetime.Token);
@@ -1055,7 +1128,9 @@ public sealed class HostChatSession : IDisposable
             await client.Agent.PromptAgentAsync(Info.Id, text, _lifetime.Token);
             return;
         }
-        await client.ResumeSessionAsync(Info.Id, _lifetime.Token);
+        // 带上当前 provider 规格(不带 route: 会话用什么模型只由用户在该会话里的选择决定):
+        // 宿主重启后会话适配器已经没了, 只靠这条投递才能继续发消息, 而不是报 no adapter。
+        await client.ResumeSessionAsync(Info.Id, _lifetime.Token, route: null, _profile?.Provider);
         await client.SendMessageAsync(Info.Id, text, images ?? [], _lifetime.Token);
     }
 
@@ -1088,6 +1163,3 @@ public sealed class HostChatSession : IDisposable
         _subscription?.Cancel();
     }
 }
-
-
-

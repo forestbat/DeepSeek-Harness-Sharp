@@ -56,7 +56,7 @@ public sealed class SessionOpenProbe
     /**
      * 会话视口出现的时间(毫秒): 点击之后界面切到这条会话、用户看到"已经进来了"的那一刻。
      *
-     * 与 `firstPaint`(整段历史都投影完) 分开: 用户说"打开用了 5 秒"量的是这一个,
+     * 与 `firstPaint`(第一批内容画出来) 分开: 用户说"打开用了 5 秒"量的是这一个,
      * 而百万条会话把历史铺完还要更久 —— 两个数混在一起就永远对不上秒表。
      */
     public void MarkViewport() => _viewport = _viewport < 0 ? _alreadyElapsedMs + _clock.ElapsedMilliseconds : _viewport;

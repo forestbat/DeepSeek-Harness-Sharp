@@ -23,7 +23,7 @@ public static class ToolPairing
         _ => 0,
     };
 
-    private static BalanceCache ExtendCache(Session session, BalanceCache cache, IReadOnlyList<long> seqs)
+    private static void ExtendCache(Session session, BalanceCache cache, IReadOnlyList<long> seqs)
     {
         var processed = cache.CutBalanced.Count - 1;
         var pendingCuts = new List<bool>();
@@ -42,24 +42,28 @@ public static class ToolPairing
         }
         cache.CutBalanced.AddRange(pendingCuts);
         cache.InProgressToolCalls = inProgress;
-        return cache;
     }
 
     private static BalanceCache CacheFor(Session session)
     {
-        var seqs = session.SurfaceManager.Nodes;
-        var generation = session.SurfaceManager.ReplaceGeneration;
+        /*
+         * 节点表是活的(追加与替换会在线性的别的线程上发生), 而余额是一趟严格顺序的扫描:
+         * 扫描期间列表被改写会读出错位的序号, 于是凭空出现"有工具结果、前面却没有它的调用"。
+         * 现场故障就是这么来的 —— 压缩对一个完好的会话报 `tool-pairing balance ... (corrupt surface)`。
+         * 因此这里只按 `TakeSurfaceSnapshot` 的一致快照算。
+         */
+        var snapshot = session.TakeSurfaceSnapshot();
+        var seqs = snapshot.Nodes;
         var cache = Caches.GetValue(session, _ => new BalanceCache());
-        if (cache.Generation != generation || cache.CutBalanced.Count - 1 > seqs.Count)
+        if (cache.Generation != snapshot.ReplaceGeneration || cache.CutBalanced.Count - 1 > seqs.Count)
         {
-            cache.Generation = generation;
+            cache.Generation = snapshot.ReplaceGeneration;
             cache.CutBalanced = [true];
-            cache.IndexBySeq = new Dictionary<long, int>();
+            cache.IndexBySeq = [];
             cache.InProgressToolCalls = 0;
-            return ExtendCache(session, cache, seqs);
         }
         if (cache.CutBalanced.Count - 1 < seqs.Count)
-            return ExtendCache(session, cache, seqs);
+            ExtendCache(session, cache, seqs);
         return cache;
     }
 

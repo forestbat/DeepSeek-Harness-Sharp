@@ -15,6 +15,16 @@ internal readonly record struct EncodedFrame(byte[] Content, long FirstSeq, int 
  */
 internal static class SessionFrameWriter
 {
+    /**
+     * 一次写盘窗口的默认上限: 条数与明文字节。
+     *
+     * 两个后端各自有自己的时间间隔(文件按写盘批、库按提交道), 但"一批攒多少"必须一致 ——
+     * 攒出来的帧要能互相搬运, 切帧规则一样才切得出同样的字节。
+     */
+    public const int DefaultMaxEvents = 20_000;
+
+    public const int DefaultMaxPlaintextBytes = 1024 * 1024;
+
     public static List<EncodedFrame> Encode(IReadOnlyList<SessionEvent> events, bool packChunks, int maxPlaintextBytes, bool compress)
     {
         var records = ChunkRows.EncodeRecords(events, packChunks);

@@ -1,69 +1,25 @@
-using Dsh.Runtime;
-using Dsh.Runtime.Events;
+using Dsh.Agent;
 using Dsh.Core;
 using Dsh.Interaction;
 using Dsh.Llm;
 using Dsh.Plugins;
-using Dsh.Persistence.Database;
-
-[assembly: DshPlugin(Dsh.Persistence.Plugin.Persistence)]
+using Dsh.Runtime;
+using Dsh.Runtime.Events;
 
 namespace Dsh.Persistence;
-
-public sealed class Plugin(string packageName) : IDshPlugin
+/**
+ * 两个后端共用的装配: 提供服务、注册 `/session`、`/rename` 命令, 再把句柄登记表接上。
+ *
+ * 后端本身只决定"事件写到哪里"; 这一段与后端无关, 所以只有一份(数据库插件通过 InternalsVisibleTo 复用它)。
+ */
+internal static class PersistenceWiring
 {
-    internal const string Persistence = "@deepseek-ai/dsh-persistence";
-
-    public string[] Inject => packageName switch
+    public static IDisposable Install(Context ctx, ISessionPersistence persistence, IDisposable owned)
     {
-        Persistence => [SessionStore.ServiceName, CommandsService.ServiceName],
-        _ => throw new InvalidOperationException($"Unknown DSH package '{packageName}'."),
-    };
-
-    public IDisposable Apply(Context ctx, object? config) => packageName switch
-    {
-        Persistence => RegisterPersistence(ctx, config),
-        _ => throw new InvalidOperationException($"Unknown DSH package '{packageName}'."),
-    };
-
-    private static IDisposable RegisterPersistence(Context ctx, object? _)
-    {
-        var paths = DshPaths.FromContext(ctx)
-            ?? throw new InvalidOperationException("dshPaths/dshHomePath is required for the persistence plugin");
-        var logger = ctx.LoggerFor("sessionPersistence");
-        var (persistence, owned) = CreatePersistence(paths, SessionStorageSettings.FromContext(ctx), logger);
         ctx.Provide(ISessionPersistence.ServiceName, persistence);
         var command = SessionCommand.Register(ctx, persistence);
         var wiring = WirePersistence(ctx, persistence);
         return new DisposableBundle(owned, command, wiring);
-    }
-
-    /** 两个后端并存: `storage.session_store.backend` 选 `database` 时换成本地库, 其余情况保持 jsonl 目录。 */
-    internal static (ISessionPersistence Persistence, IDisposable Owned) CreatePersistence(
-        DshPaths paths, SessionStorageSettings settings, Logger logger)
-    {
-        if (!settings.UsesDatabase)
-        {
-            var jsonl = new JsonlSessionPersistence(paths.SessionsPath, warn: message => logger.Warn(message));
-            return (jsonl, jsonl);
-        }
-        var databasePath = settings.ResolveDatabasePath(paths);
-        var fresh = !File.Exists(databasePath);
-        var options = new EventStoreOptions
-        {
-            Driver = string.Equals(settings.Io, "io_uring", StringComparison.OrdinalIgnoreCase)
-                ? TursoIoDriver.IoUring
-                : TursoIoDriver.Sync,
-            Lanes = settings.Lanes is { } lanes
-                ? CommitLaneOptions.Default with { LaneCount = Math.Max(1, lanes) }
-                : CommitLaneOptions.Default,
-        };
-        var persistence = new DatabaseSessionPersistence(databasePath, options, warn: message => logger.Warn(message));
-        // 第一次选 database: 把现成的 jsonl 日志原样导进来(头帧与帧字节都不重编码)。
-        if (fresh && Directory.Exists(paths.SessionsPath))
-            logger.Info($"session database: import {persistence.ImportFrom(paths.SessionsPath)} session(s) from {paths.SessionsPath}");
-        logger.Info($"session database: {databasePath} (engine {persistence.EngineVersion}, node {persistence.NodeId})");
-        return (persistence, persistence);
     }
 
     internal static IDisposable WirePersistence(Context ctx, ISessionPersistence persistence)
@@ -206,11 +162,13 @@ public sealed class Plugin(string packageName) : IDshPlugin
                 handles.Remove(notification.Session.Id, out handle);
             if (handle is null)
                 return;
+            // 先把尾部落盘再写检查点: 检查点只能描述已落盘的事件, 反过来顺序时库里那一条(恢复补的收尾事件)
+            // 还在缓冲里, 库后端会整份拒收 —— 于是每次关闭都白折一遍。
+            handle.Flush();
             // 收尾时补写一次检查点: 最后一个不满页也盖上, 下次打开直接从它的末尾接着折。
             if (notification.Session.FoldSnapshotOnClose() is { } fold)
                 persistence.SaveSurfaceFold(notification.Session.Id, fold);
             // 关闭放在锁外: Close 会回调本类释放句柄登记, 持锁关闭等于把锁交给被调方。
-            handle.Flush();
             handle.Close();
         });
         return new DisposableBundle(
@@ -220,7 +178,6 @@ public sealed class Plugin(string packageName) : IDshPlugin
 
             new CallbackDisposable(() => disposed()));
     }
-
 
     /** 重试也不会好的错误: 日志被别的写入方推进, 或会话已被别的写句柄占用。 */
     private static bool IsTerminal(SessionPersistenceException error)
@@ -317,20 +274,18 @@ public sealed class Plugin(string packageName) : IDshPlugin
         return handle;
     }
 
-    private sealed class DisposableBundle(params IDisposable[] disposables) : IDisposable
-    {
-        public void Dispose()
-        {
-            foreach (var disposable in disposables)
-                disposable.Dispose();
-        }
-    }
-
     private sealed class CallbackDisposable(Action dispose) : IDisposable
     {
         public void Dispose() => dispose();
     }
 }
 
-
-
+/** 一组要一起释放的东西; 空组表示"这个后端没被选中", 用于插件什么都不注册的情形。 */
+internal sealed class DisposableBundle(params IDisposable[] disposables) : IDisposable
+{
+    public void Dispose()
+    {
+        foreach (var disposable in disposables)
+            disposable.Dispose();
+    }
+}

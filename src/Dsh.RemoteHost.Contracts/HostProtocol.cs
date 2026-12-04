@@ -127,6 +127,8 @@ public sealed record HostInfo(int ProtocolVersion, string HostVersion, string Pl
 [JsonSerializable(typeof(IReadOnlyList<RemoteQuestionOption>))]
 [JsonSerializable(typeof(RemoteSessionCreateRequest))]
 [JsonSerializable(typeof(RemoteSessionRef))]
+[JsonSerializable(typeof(RemoteModelRoute))]
+[JsonSerializable(typeof(RemoteModelMetadata))]
 [JsonSerializable(typeof(RemoteSubscribeRequest))]
 [JsonSerializable(typeof(RemoteSubscriptionRef))]
 [JsonSerializable(typeof(RemoteEventFrame))]
@@ -406,4 +408,3 @@ public static class HostProtocolCatalog
             ["NetworkReload"] = NetworkProtocol.ReloadCapability,
         });
 }
-

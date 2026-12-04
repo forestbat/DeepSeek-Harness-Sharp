@@ -57,6 +57,26 @@ internal static class Program
             var tail = resumeIndex + 2 < args.Length && int.TryParse(args[resumeIndex + 2], out var tailEvents) ? tailEvents : 20_000;
             return ResumeProbe.Run(root, args[resumeIndex + 1], tail);
         }
+        var foldIndex = Array.IndexOf(args, "--fold-probe");
+        if (foldIndex >= 0)
+        {
+            if (foldIndex + 1 >= args.Length)
+            {
+                Console.Error.WriteLine("用法: Dsh.SessionDump <sessionsRoot> --fold-probe <会话id>");
+                return 2;
+            }
+            return ResumeProbe.Fold(root, args[foldIndex + 1]);
+        }
+        var balanceIndex = Array.IndexOf(args, "--balance-probe");
+        if (balanceIndex >= 0)
+        {
+            if (balanceIndex + 2 >= args.Length)
+            {
+                Console.Error.WriteLine("用法: Dsh.SessionDump <sessionsRoot> --balance-probe <会话id> <截止序号(不含)>");
+                return 2;
+            }
+            return ResumeProbe.Balance(root, args[balanceIndex + 1], long.Parse(args[balanceIndex + 2], CultureInfo.InvariantCulture));
+        }
         var fullIndex = Array.IndexOf(args, "--full-probe");
         if (fullIndex >= 0)
         {

@@ -458,7 +458,10 @@ public sealed class PluginGuiExtensibilityTests
                 Assert.Equal("", viewModel.Preferences.PluginInput);
                 viewModel.ShowChatCommand.Execute(null);
                 Render(window);
-                Assert.True(FindControlByText<TextBlock>(chatView.FindControl<ItemsControl>("PluginChatBannerHost")!, "banner:v3:kept-greeting").IsEffectivelyVisible);
+                // 上面去过市场页再切回来, 聊天视图可能已被重建: 之前抓的 chatView 会是一个孤儿,
+                // 在它里面当然找不到新的 banner。这里按当前窗口重新定位。
+                var reloadedChat = window.GetVisualDescendants().OfType<ChatView>().Single();
+                Assert.True(FindControlByText<TextBlock>(reloadedChat.FindControl<ItemsControl>("PluginChatBannerHost")!, "banner:v3:kept-greeting").IsEffectivelyVisible);
             }
             finally
             {
@@ -670,6 +673,7 @@ public sealed class PluginGuiExtensibilityTests
     private static async Task InstallViaMarketAsync(MainWindow window, string dllPath, string package)
     {
         var viewModel = window.ViewModel!;
+        var pagesBefore = viewModel.Workspace.Pages.Available.Count;
         viewModel.ShowMarketCommand.Execute(null);
         await GuiTestEnvironment.WaitForAsync(viewModel.Preferences.Plugins, () => viewModel.Preferences.Plugins.Count > 0);
         Render(window);
@@ -677,6 +681,9 @@ public sealed class PluginGuiExtensibilityTests
         await viewModel.Preferences.AddPluginCommand.ExecuteAsync(null);
         await GuiTestEnvironment.WaitForAsync(viewModel.Preferences.Plugins,
             () => viewModel.Preferences.Plugins.Any(row => row.Package == package && row.Enabled));
+        // 界面贡献在插件行"已启用"之后才由激活流程挂上: 页面列表的更新晚一步, 不能立即断言。
+        await GuiTestEnvironment.WaitForAsync(viewModel.Workspace.Pages.Available,
+            () => viewModel.Workspace.Pages.Available.Count > pagesBefore);
     }
 
     private static IReadOnlyList<Button> MarketRowButtons(Window window, string package)

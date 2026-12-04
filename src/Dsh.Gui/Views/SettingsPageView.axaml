@@ -178,8 +178,11 @@
                 <StackPanel Spacing="8" IsVisible="{Binding Preferences.Account.IsSignedOut}">
                   <TextBlock Text="未登录：点击登录后会在系统浏览器打开 DeepSeek 授权页。" Classes="Secondary" TextWrapping="Wrap" />
                   <Button Name="AccountSignIn" Classes="Primary" HorizontalAlignment="Left" Content="登录到 DeepSeek"
+                          IsVisible="{Binding Preferences.Account.IsAvailable}"
                           IsEnabled="{Binding Preferences.Account.CanSignIn}"
                           Command="{Binding Preferences.Account.SignInCommand}" />
+                  <TextBlock Text="账号插件未加载，登录功能不可用。" Classes="Tertiary" TextWrapping="Wrap"
+                             IsVisible="{Binding !Preferences.Account.IsAvailable}" />
                 </StackPanel>
 
                 <StackPanel Spacing="8" IsVisible="{Binding Preferences.Account.IsWaiting}">

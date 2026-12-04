@@ -323,7 +323,13 @@ internal sealed class SessionLogWindowReader
         return events;
     }
 
-    /** 只把一帧读进来并解压, 不解码成事件: 学条数只需要明文。 */
+    /**
+     * 把 [start, end) 这段字节读进来并解压成明文, 不解码成事件。
+     *
+     * 区间里通常是**很多帧**(一条事件一帧的日志上, 一页 4096 条就是 4096 帧):
+     * 那些帧必须逐帧并行解, 不能交给"解一帧"的入口 —— 后者会整段退回流式解压,
+     * 实测慢 8 倍(23MB/s vs 182MB/s)。帧头只落在行边界上, 所以解出来的明文拼接起来仍然自洽。
+     */
     private byte[] ReadFramePlain(long start, long end, FileStream? shared)
     {
         var buffer = new byte[end - start];
@@ -344,9 +350,25 @@ internal sealed class SessionLogWindowReader
 
         var readMilliseconds = readClock.ElapsedMilliseconds;
         var decompressClock = Stopwatch.StartNew();
-        var plain = ZstdFrames.DecompressFrame(buffer, 0, buffer.Length, (int)start);
-        WindowReadStats.Add(readMilliseconds, decompressClock.ElapsedMilliseconds, 0, buffer.Length, plain.Length, 0, 1);
+        var plains = DecompressWholeFrames(buffer);
+        var plain = plains.Length == 1
+            ? plains[0]
+            : [.. plains.SelectMany(chunk => chunk)];
+        WindowReadStats.Add(readMilliseconds, decompressClock.ElapsedMilliseconds, 0, buffer.Length, plain.Length, 0,
+            plains.Length);
         return plain;
+    }
+
+    /** 把这一整段字节按帧切开逐帧解压; 切不出帧(半帧/坏帧)时退回"解一帧"的容错路径。 */
+    private static byte[][] DecompressWholeFrames(byte[] buffer)
+    {
+        var scan = ZstdFrames.Scan(buffer);
+        if (scan.Frames.Count == 0 || scan.Damaged.Count > 0 || scan.TornStart is not null)
+            return [ZstdFrames.DecompressFrame(buffer, 0, buffer.Length, 0)];
+        var sizes = ZstdFrames.PlaintextSizes(buffer, scan.Frames);
+        if (sizes is null)
+            return [ZstdFrames.DecompressFrame(buffer, 0, buffer.Length, 0)];
+        return ZstdFrames.DecompressFramesParallel(scan.Frames, buffer, sizes);
     }
 
     /**

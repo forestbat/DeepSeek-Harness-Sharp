@@ -38,7 +38,14 @@ public sealed class LlmRuntime : Service
     private sealed record PreparedDispatch(Registration Registration, PreparedAdapterCall AdapterCall, LlmResolvedModelInfo ModelInfo);
 
     private readonly Dictionary<string, Registration> _adapters = [];
+    /** 会话级 provider 绑定: 同一个宿主机上, 不同客户端可以用同一个 provider id 配各自的端点与 key。 */
+    private readonly Dictionary<(string SessionId, string Provider), Registration> _sessionAdapters = [];
+    /** 会话级模型元数据: 客户端带来自己解析出的推理档位/窗口, 远端没有目录快照时用它补齐。 */
+    private readonly Dictionary<(string SessionId, string Provider, string Model), LlmResolvedModelInfo> _sessionModels = [];
     private readonly LlmStreamLimits _streamLimits;
+    /** 会话树查询: 首次用到时解析并缓存, 组合完成后才可能就绪。 */
+    private ISessionLineage? _lineage;
+    private bool _lineageResolved;
 
     public LlmRuntime(Context ctx, LlmStreamLimits? streamLimits = null) : base(ctx, ServiceName)
     {
@@ -47,16 +54,22 @@ public sealed class LlmRuntime : Service
 
     public AdapterRegistrationHandle RegisterAdapter(IReadOnlyList<string> providers, LlmAdapter adapter)
     {
-        foreach (var provider in providers)
+        Registration[] registrations = [.. providers.Select(provider =>
         {
             if (_adapters.ContainsKey(provider))
                 throw new InvalidOperationException($"provider \"{provider}\" already has a registered adapter");
-            _adapters[provider] = new Registration(adapter, adapter.ProviderInfo, adapter.ProviderRetryPolicy);
-        }
+            var registration = new Registration(adapter, adapter.ProviderInfo, adapter.ProviderRetryPolicy);
+            _adapters[provider] = registration;
+            return registration;
+        })];
+        // 只移除自己登记的那一条: 同一 provider 可能已经被重新注册过, 无条件删键会把新的那条一起删掉。
         return new AdapterRegistrationHandle(() =>
         {
-            foreach (var provider in providers)
-                _adapters.Remove(provider);
+            for (var index = 0; index < providers.Count; index++)
+            {
+                if (_adapters.TryGetValue(providers[index], out var current) && ReferenceEquals(current, registrations[index]))
+                    _adapters.Remove(providers[index]);
+            }
         });
     }
 
@@ -64,6 +77,59 @@ public sealed class LlmRuntime : Service
     {
         _adapters.Remove(provider);
     }
+
+    /**
+     * 把一个 provider 绑定到具体会话: 远端宿主可能同时服务多个客户端, 各自用同一个 provider id 配不同的
+     * key/端点, 因此这层绑定不能进进程级的 _adapters(后来的会把先来的覆盖掉)。
+     */
+    public AdapterRegistrationHandle RegisterSessionAdapter(string sessionId, string provider, LlmAdapter adapter)
+    {
+        var key = (sessionId, provider);
+        if (_sessionAdapters.ContainsKey(key))
+            throw new InvalidOperationException($"session \"{sessionId}\" already has a registered adapter for provider \"{provider}\"");
+        var registration = new Registration(adapter, adapter.ProviderInfo, adapter.ProviderRetryPolicy);
+        _sessionAdapters[key] = registration;
+        // 同 RegisterAdapter: 只移除自己登记的那一条, 不误删后来重新绑定的同名 provider。
+        return new AdapterRegistrationHandle(() =>
+        {
+            if (_sessionAdapters.TryGetValue(key, out var current) && ReferenceEquals(current, registration))
+                _sessionAdapters.Remove(key);
+        });
+    }
+
+    public void UnregisterSessionAdapter(string sessionId, string provider)
+        => _sessionAdapters.Remove((sessionId, provider));
+
+    /** 记录客户端解析出的模型元数据; 适配器自己知道的部分不覆盖, 只补空缺。 */
+    public void RegisterSessionModelInfo(string sessionId, LlmResolvedModelInfo info)
+        => _sessionModels[(sessionId, info.Provider, info.Id)] = info;
+
+    public void UnregisterSessionModelInfos(string sessionId)
+    {
+        foreach (var key in _sessionModels.Keys.Where(key => string.Equals(key.SessionId, sessionId, StringComparison.Ordinal)).ToList())
+            _sessionModels.Remove(key);
+    }
+
+    /** 会话级模型元数据: 同样沿会话树上溯, 子代理才能拿到客户端解析出的推理档位。 */
+    private LlmResolvedModelInfo? SessionModelInfoOf(string sessionId, string provider, string model)
+    {
+        if (_sessionModels.TryGetValue((sessionId, provider, model), out var exact))
+            return exact;
+        var root = Lineage()?.RootOf(sessionId);
+        return root is { Length: > 0 } && !string.Equals(root, sessionId, StringComparison.Ordinal)
+            ? _sessionModels.GetValueOrDefault((root, provider, model))
+            : null;
+    }
+
+    private LlmResolvedModelInfo WithSessionModelInfo(LlmResolvedModelInfo info, string provider, string model, string? sessionId)
+        => sessionId is not null && SessionModelInfoOf(sessionId, provider, model) is { } known
+            ? info with
+            {
+                ContextWindow = info.ContextWindow ?? known.ContextWindow,
+                DefaultMaxTokens = info.DefaultMaxTokens ?? known.DefaultMaxTokens,
+                Reasoning = info.Reasoning ?? known.Reasoning,
+            }
+            : info;
 
     [RemoteCallable]
     public IReadOnlyList<LlmProviderInfo> ListProviders()
@@ -74,25 +140,44 @@ public sealed class LlmRuntime : Service
             ? registration.Adapter.ListModels()
             : throw new LlmException(new LlmFailure($"no adapter registered for provider \"{provider}\"", LlmFailureCodes.NoAdapter));
 
-    public LlmResolvedModelInfo ResolveModelInfo(string provider, string model)
+    public LlmResolvedModelInfo ResolveModelInfo(string provider, string model, string? sessionId = null)
     {
-        var registration = RegistrationFor(provider);
-        return registration.Adapter.ResolveModel(model) ?? new LlmResolvedModelInfo(provider, model, model);
+        var registration = RegistrationFor(provider, sessionId);
+        var info = registration.Adapter.ResolveModel(model) ?? new LlmResolvedModelInfo(provider, model, model);
+        return WithSessionModelInfo(info, provider, model, sessionId);
     }
 
     /**
      * 上下文窗口: 先取目录(models.dev 快照/adapter 声明), 目录没有这个模型时问端点自己。
      * 自动压缩用它算触发阈值; 都拿不到才返回 null, 由调用方决定怎么降级。
      */
-    public async Task<int?> ResolveContextWindowAsync(string provider, string model, CancellationToken cancellationToken)
+    public async Task<int?> ResolveContextWindowAsync(string provider, string model, CancellationToken cancellationToken, string? sessionId = null)
     {
-        var registration = RegistrationFor(provider);
-        if (registration.Adapter.ResolveModel(model)?.ContextWindow is { } declared)
+        var registration = RegistrationFor(provider, sessionId);
+        if (ResolveModelInfo(provider, model, sessionId).ContextWindow is { } declared)
             return declared;
         return await registration.Adapter.ProbeContextWindowAsync(model, cancellationToken).ConfigureAwait(false);
     }
 
-    private Registration RegistrationFor(string provider)
+    /** 会话级绑定的实际键: 先认自己, 再认它所属的根会话。 */
+    private bool TrySessionAdapter(string sessionId, string provider, out Registration registration)
+    {
+        if (_sessionAdapters.TryGetValue((sessionId, provider), out registration!))
+            return true;
+        var root = Lineage()?.RootOf(sessionId);
+        return root is { Length: > 0 }
+            && !string.Equals(root, sessionId, StringComparison.Ordinal)
+            && _sessionAdapters.TryGetValue((root, provider), out registration!);
+    }
+
+    private ISessionLineage? Lineage()
+    {
+        if (!_lineageResolved && (_lineage = Ctx.Get<ISessionLineage>(ISessionLineage.ServiceName, false)) is not null)
+            _lineageResolved = true;
+        return _lineage;
+    }
+
+    private Registration RegistrationFor(string provider, string? sessionId = null)
     {
         if (string.IsNullOrWhiteSpace(provider))
         {
@@ -100,14 +185,16 @@ public sealed class LlmRuntime : Service
                 "no LLM provider is configured; set `global_default_model` or add a `providers` entry in settings.yaml",
                 LlmFailureCodes.NoAdapter));
         }
+        if (sessionId is not null && TrySessionAdapter(sessionId, provider, out var scoped))
+            return scoped;
         return _adapters.TryGetValue(provider, out var registration)
             ? registration
             : throw new LlmException(new LlmFailure($"no adapter registered for provider \"{provider}\"", LlmFailureCodes.NoAdapter));
     }
 
-    public Task<PreparedLlmCall> PrepareCall(LlmCallConfig config, CancellationToken signal = default)
+    public Task<PreparedLlmCall> PrepareCall(LlmCallConfig config, CancellationToken signal = default, string? sessionId = null)
     {
-        var registration = RegistrationFor(config.Provider);
+        var registration = RegistrationFor(config.Provider, sessionId);
         if (string.IsNullOrWhiteSpace(config.Model))
         {
             throw new LlmException(new LlmFailure(
@@ -115,8 +202,9 @@ public sealed class LlmRuntime : Service
                 LlmFailureCodes.NoAdapter));
         }
         var adapterCall = registration.Adapter.PrepareCall(config.Model, signal);
-        var modelInfo = registration.Adapter.ResolveModel(adapterCall.Model)
-            ?? new LlmResolvedModelInfo(config.Provider, adapterCall.Model, adapterCall.Model);
+        var modelInfo = WithSessionModelInfo(
+            registration.Adapter.ResolveModel(adapterCall.Model) ?? new LlmResolvedModelInfo(config.Provider, adapterCall.Model, adapterCall.Model),
+            config.Provider, adapterCall.Model, sessionId);
         var resolved = ResolveCallWithInfo(config, modelInfo);
         var adapterDefaults = new LlmCallConfigAdapterDefaults(
             config.ReasoningEffort is null && resolved.ReasoningEffort is not null,
@@ -191,7 +279,7 @@ public sealed class LlmRuntime : Service
         StreamChunk? openFailure = null;
         try
         {
-            var registration = prepared?.Registration ?? RegistrationFor(options.Provider);
+            var registration = prepared?.Registration ?? RegistrationFor(options.Provider, options.SessionId?.Value);
             var dispatch = prepared?.AdapterCall.Stream ?? registration.Adapter.Stream;
             var modelInfo = prepared?.ModelInfo ?? registration.Adapter.ResolveModel(options.Model);
             // 先补缺字节的图(会话里引用了、盘上已没有), 再按模型能力决定要不要把图换成纯文本提示。

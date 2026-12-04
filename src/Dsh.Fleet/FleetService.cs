@@ -63,6 +63,7 @@ public sealed class FleetService : IDisposable, IWorkspaceProvider
             var client = new FleetClient([MachineSpec.Local(Home.Root), .. config.Machines], options with
             {
                 Deploy = config.Deploy,
+                ReconnectMaxAttempts = config.Reconnect?.MaxAttempts ?? ReconnectSettings.DefaultMaxAttempts,
                 LocalHome = Home,
                 LocalProxy = OutboundRoute.Proxy,
                 AcquireOutboundRoute = OutboundRoute.AcquireAsync,
