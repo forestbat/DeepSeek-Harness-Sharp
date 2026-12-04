@@ -25,7 +25,7 @@ internal sealed class FleetClientLease(Func<IWorkspaceClient> connect) : IDispos
             ObjectDisposedException.ThrowIf(_disposed, owner);
     }
 
-    public async Task<IWorkspaceClient> GetOrStartAsync(CancellationToken cancellationToken)
+    public async Task<IWorkspaceClient> GetOrStartAsync(CancellationToken cancellationToken, TimeSpan? settleTimeout = null)
     {
         IWorkspaceClient? existing;
         lock (_gate)
@@ -35,7 +35,7 @@ internal sealed class FleetClientLease(Func<IWorkspaceClient> connect) : IDispos
         }
         if (existing is not null)
         {
-            await existing.WaitSettledAsync(cancellationToken).ConfigureAwait(false);
+            await SettleAsync(existing, settleTimeout, cancellationToken).ConfigureAwait(false);
             return existing;
         }
 
@@ -72,8 +72,26 @@ internal sealed class FleetClientLease(Func<IWorkspaceClient> connect) : IDispos
         {
             _startGate.Release();
         }
-        await client.WaitSettledAsync(cancellationToken).ConfigureAwait(false);
+        await SettleAsync(client, settleTimeout, cancellationToken).ConfigureAwait(false);
         return client;
+    }
+
+    private static async Task SettleAsync(IWorkspaceClient client, TimeSpan? settleTimeout, CancellationToken cancellationToken)
+    {
+        if (settleTimeout is not { } limit)
+        {
+            await client.WaitSettledAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(limit);
+        try
+        {
+            await client.WaitSettledAsync(deadline.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+        }
     }
 
     public void Dispose()

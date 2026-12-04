@@ -459,9 +459,9 @@ public sealed class PluginGuiExtensibilityTests
 
                 Assert.Equal("", viewModel.Preferences.PluginInput);
                 viewModel.ShowChatCommand.Execute(null);
-                Render(window);
-                // 上面去过市场页再切回来, 聊天视图可能已被重建: 之前抓的 chatView 会是一个孤儿,
-                // 在它里面当然找不到新的 banner。这里按当前窗口重新定位。
+                // 上面去过市场页再切回来, 聊天视图可能已被重建, 而且插件重载后的横幅是异步刷新的:
+                // 按当前窗口等横幅文字出现, 不要渲染一次就断言。
+                await WaitForChatBannerAsync(window, "banner:v3:kept-greeting");
                 var reloadedChat = window.GetVisualDescendants().OfType<ChatView>().Single();
                 Assert.True(FindControlByText<TextBlock>(reloadedChat.FindControl<ItemsControl>("PluginChatBannerHost")!, "banner:v3:kept-greeting").IsEffectivelyVisible);
             }
@@ -724,6 +724,27 @@ public sealed class PluginGuiExtensibilityTests
         Dispatcher.UIThread.RunJobs();
         window.UpdateLayout();
     }
+
+    /** 等聊天横幅出现: 每轮都泵一下界面线程, 超时把当时看到的横幅文字一起报出来。 */
+    private static async Task WaitForChatBannerAsync(Window window, string text)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(20);
+        while (DateTime.UtcNow < deadline)
+        {
+            Render(window);
+            if (ChatBanners(window).Contains(text, StringComparer.Ordinal))
+                return;
+            await GuiTestEnvironment.PumpAsync(Task.Delay(25));
+        }
+
+        Assert.Fail($"chat banner '{text}' never appeared; banners: [{string.Join(", ", ChatBanners(window))}]");
+    }
+
+    private static IReadOnlyList<string> ChatBanners(Window window)
+        => [.. window.GetVisualDescendants().OfType<ChatView>()
+            .SelectMany(view => view.FindControl<ItemsControl>("PluginChatBannerHost")?.GetVisualDescendants().OfType<TextBlock>() ?? [])
+            .Select(block => block.Text)
+            .Where(text => text is { Length: > 0 })];
 
     private static string CompileGuiPlugin(string root, string folder, string assemblyName, string package, string tag)
     {

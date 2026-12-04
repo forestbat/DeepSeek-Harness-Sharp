@@ -51,6 +51,14 @@
     <Project Path="src/Dsh.Lsp/Dsh.Lsp.csproj" />
     <Project Path="src/Dsh.Fabric/Dsh.Fabric.csproj" />
     <Project Path="src/Dsh.Fabric.Tools/Dsh.Fabric.Tools.csproj" />
+    <Project Path="src/Dsh.Lsp.CSharp/Dsh.Lsp.CSharp.csproj" />
+    <Project Path="src/Dsh.Lsp.Python/Dsh.Lsp.Python.csproj" />
+    <Project Path="src/Dsh.Lsp.TypeScript/Dsh.Lsp.TypeScript.csproj" />
+    <Project Path="src/Dsh.Lsp.Go/Dsh.Lsp.Go.csproj" />
+    <Project Path="src/Dsh.Lsp.Java/Dsh.Lsp.Java.csproj" />
+    <Project Path="src/Dsh.Lsp.Clang/Dsh.Lsp.Clang.csproj" />
+    <Project Path="src/Dsh.Lsp.PowerShell/Dsh.Lsp.PowerShell.csproj" />
+    <Project Path="src/Dsh.Lsp.Swift/Dsh.Lsp.Swift.csproj" />
     <Project Path="src/Dsh.Mcp/Dsh.Mcp.csproj" />
     <Project Path="src/Dsh.Memory/Dsh.Memory.csproj" />
     <Project Path="src/Dsh.Notifications/Dsh.Notifications.csproj" />
