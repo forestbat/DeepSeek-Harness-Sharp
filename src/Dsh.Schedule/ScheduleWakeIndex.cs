@@ -151,11 +151,11 @@ public sealed class ScheduleWakeIndex
     {
         if (_indexFilePath is null)
             return;
-        var loaded = OwnerOnlyAtomicFile.ReadJson(_indexFilePath, DshScheduleJsonContext.Default.ListScheduleWakeEntry);
+        var (loaded, stamp) = OwnerOnlyAtomicFile.ReadJsonWithVerifiedStamp(_indexFilePath, DshScheduleJsonContext.Default.ListScheduleWakeEntry);
         _entries.Clear();
         if (loaded is not null)
             _entries.AddRange(loaded);
-        _lastStamp = OwnerOnlyAtomicFile.ReadStatStamp(_indexFilePath);
+        _lastStamp = stamp;
     }
 
     private FileStream? AcquireFileLock(bool createDirectory)

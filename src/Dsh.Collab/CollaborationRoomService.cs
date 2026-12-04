@@ -838,8 +838,8 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
             _roomsFileStamp = FileStatStamp.Missing;
             return;
         }
-        var doc = OwnerOnlyAtomicFile.ReadJson(roomsPath, DshCollabJsonContext.Default.CollabRoomsDocument);
-        _roomsFileStamp = OwnerOnlyAtomicFile.ReadStatStamp(roomsPath);
+        var (doc, stamp) = OwnerOnlyAtomicFile.ReadJsonWithVerifiedStamp(roomsPath, DshCollabJsonContext.Default.CollabRoomsDocument);
+        _roomsFileStamp = stamp;
         if (doc is null)
             return;
         HashSet<RoomId> present = [];
@@ -868,32 +868,42 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         if (state.MessagesLoaded && state.MessagesStamp == currentStamp)
             return;
         state.MessagesLoaded = true;
-        state.MessagesStamp = currentStamp;
         state.Messages.Clear();
         state.MessageBytes = 0;
 
         if (MessagesLogPath(state.Room.Id) is { } logPath && File.Exists(logPath))
         {
-            foreach (var line in File.ReadLines(logPath, Encoding.UTF8))
+            var (text, verifiedStamp) = OwnerOnlyAtomicFile.ReadTextWithVerifiedStamp(logPath);
+            state.MessagesStamp = verifiedStamp;
+            if (!string.IsNullOrEmpty(text))
             {
-                if (string.IsNullOrWhiteSpace(line))
-                    continue;
-                if (JsonSerializer.Deserialize(line, DshCollabJsonContext.Default.RoomMessage) is { } msg)
+                using var reader = new StringReader(text);
+                while (reader.ReadLine() is { } line)
                 {
-                    state.Messages.Add(msg);
-                    state.MessageBytes += Encoding.UTF8.GetByteCount(msg.Body);
+                    if (string.IsNullOrWhiteSpace(line))
+                        continue;
+                    if (JsonSerializer.Deserialize(line, DshCollabJsonContext.Default.RoomMessage) is { } msg)
+                    {
+                        state.Messages.Add(msg);
+                        state.MessageBytes += Encoding.UTF8.GetByteCount(msg.Body);
+                    }
                 }
             }
             state.Messages.Sort((a, b) => a.Seq.CompareTo(b.Seq));
         }
         else if (MessagesFilePath(state.Room.Id) is { } legacyPath && File.Exists(legacyPath))
         {
-            var doc = OwnerOnlyAtomicFile.ReadJson(legacyPath, DshCollabJsonContext.Default.CollabRoomMessagesDocument);
+            var (doc, verifiedStamp) = OwnerOnlyAtomicFile.ReadJsonWithVerifiedStamp(legacyPath, DshCollabJsonContext.Default.CollabRoomMessagesDocument);
+            state.MessagesStamp = verifiedStamp;
             if (doc is not null)
             {
                 state.Messages.AddRange(doc.Messages.OrderBy(msg => msg.Seq));
                 state.MessageBytes = state.Messages.Sum(msg => Encoding.UTF8.GetByteCount(msg.Body));
             }
+        }
+        else
+        {
+            state.MessagesStamp = FileStatStamp.Missing;
         }
 
         if (state.Messages.Count > 0)

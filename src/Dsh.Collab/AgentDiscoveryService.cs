@@ -25,6 +25,7 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
     private readonly Dictionary<string, DiscoveredAgentCard> _knownCards = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DiscoveredAgentCard> _importedCards = new(StringComparer.Ordinal);
     private readonly Dictionary<string, AgentTrustRecord> _trustRecords = new(StringComparer.Ordinal);
+    private TrustSnapshot _snapshot = TrustSnapshot.Empty;
 
     public AgentDiscoveryService(Context ctx, TimeProvider? clock = null, string? collabDirectory = null)
         : base(ctx, IAgentDiscoveryService.ServiceName)
@@ -110,6 +111,8 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
             }
             if (dirty)
                 targetRevision = _trustPersister.MarkDirty();
+            if (discovered.Count > 0)
+                PublishSnapshotLocked();
         }
         if (targetRevision is { } rev)
             await PersistLatestTrustAsync(rev, cancellationToken).ConfigureAwait(false);
@@ -179,6 +182,7 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
                 };
             }
             targetRevision = _trustPersister.MarkDirty();
+            PublishSnapshotLocked();
         }
         PersistLatestTrustSync(targetRevision);
         return normalized;
@@ -234,6 +238,7 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
                 publicKey);
             _trustRecords[cardId] = updated;
             targetRevision = _trustPersister.MarkDirty();
+            PublishSnapshotLocked();
         }
         PersistLatestTrustSync(targetRevision);
         return updated;
@@ -262,6 +267,7 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
                 publicKey);
             _trustRecords[cardId] = revoked;
             targetRevision = _trustPersister.MarkDirty();
+            PublishSnapshotLocked();
         }
         PersistLatestTrustSync(targetRevision);
         return revoked;
@@ -272,76 +278,66 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
         ArgumentNullException.ThrowIfNull(check);
         if (string.IsNullOrWhiteSpace(cardId))
             return false;
-        lock (_gate)
-        {
-            return _trustRecords.TryGetValue(cardId, out var record)
-                && record.Status == AgentTrustStatus.Trusted
-                && check(record.Permissions);
-        }
+        var snapshot = Volatile.Read(ref _snapshot);
+        return snapshot.TrustByCardId.TryGetValue(cardId, out var record)
+            && record.Status == AgentTrustStatus.Trusted
+            && check(record.Permissions);
     }
 
     public AgentTrustRecord? FindTrustForTarget(AgentId? agentId = null, string? endpoint = null, string? targetId = null)
     {
-        lock (_gate)
+        var snapshot = Volatile.Read(ref _snapshot);
+        if (TryLookupByCandidate(snapshot.TrustByCardId, targetId) is { } directTarget)
+            return directTarget;
+        if (agentId is { } id && TryLookupByCandidate(snapshot.TrustByCardId, $"local:{id.Value}") is { } localDirect)
+            return localDirect;
+        if (TryLookupByCandidate(snapshot.TrustByCardId, agentId?.Value) is { } agentDirect)
+            return agentDirect;
+        if (!string.IsNullOrWhiteSpace(targetId)
+            && TryLookupByCandidate(snapshot.TrustByCardId, $"target:{targetId}") is { } targetPrefixed)
         {
-            var candidates = new string?[]
-            {
-                targetId,
-                agentId is { } id ? $"local:{id.Value}" : null,
-                agentId?.Value,
-                !string.IsNullOrWhiteSpace(targetId) ? $"target:{targetId}" : null,
-            };
-            foreach (var candidate in candidates)
-            {
-                if (!string.IsNullOrWhiteSpace(candidate) && _trustRecords.TryGetValue(candidate, out var direct))
-                    return direct;
-            }
-
-            foreach (var card in _knownCards.Values.Concat(_importedCards.Values))
-            {
-                var matches = (agentId is { } targetAgent && card.AgentId == targetAgent)
-                    || (!string.IsNullOrWhiteSpace(endpoint) && string.Equals(card.Endpoint, endpoint, StringComparison.OrdinalIgnoreCase))
-                    || (!string.IsNullOrWhiteSpace(targetId)
-                        && (string.Equals(card.CardId, targetId, StringComparison.Ordinal)
-                            || string.Equals(card.Endpoint, targetId, StringComparison.OrdinalIgnoreCase)));
-                if (matches && _trustRecords.TryGetValue(card.CardId, out var matched))
-                    return matched;
-            }
-
-            if (!string.IsNullOrWhiteSpace(endpoint))
-            {
-                foreach (var record in _trustRecords.Values)
-                {
-                    if (string.Equals(record.Endpoint, endpoint, StringComparison.OrdinalIgnoreCase))
-                        return record;
-                }
-            }
-
-            return null;
+            return targetPrefixed;
         }
+
+        if (agentId is { } targetAgent
+            && !string.IsNullOrWhiteSpace(targetAgent.Value)
+            && snapshot.CardTrustByAgentId.TryGetValue(targetAgent.Value, out var matchedByAgent))
+        {
+            return matchedByAgent;
+        }
+        if (!string.IsNullOrWhiteSpace(endpoint)
+            && snapshot.CardTrustByEndpoint.TryGetValue(endpoint, out var matchedByEndpoint))
+        {
+            return matchedByEndpoint;
+        }
+        if (!string.IsNullOrWhiteSpace(targetId)
+            && snapshot.CardTrustByEndpoint.TryGetValue(targetId, out var matchedByTargetEndpoint))
+        {
+            return matchedByTargetEndpoint;
+        }
+
+        if (!string.IsNullOrWhiteSpace(endpoint)
+            && snapshot.RecordTrustByEndpoint.TryGetValue(endpoint, out var matchedByRecordEndpoint))
+        {
+            return matchedByRecordEndpoint;
+        }
+
+        return null;
     }
 
     public bool RequiresExplicitTrust(string cardId)
     {
         if (string.IsNullOrWhiteSpace(cardId))
             return true;
-        lock (_gate)
+        var snapshot = Volatile.Read(ref _snapshot);
+        if (snapshot.ImportedCardIds.Contains(cardId))
+            return true;
+        if (snapshot.TrustByCardId.TryGetValue(cardId, out var record)
+            && record.Status is AgentTrustStatus.PendingApproval or AgentTrustStatus.Revoked or AgentTrustStatus.Trusted)
         {
-            if (_importedCards.ContainsKey(cardId))
-                return true;
-            if (_trustRecords.TryGetValue(cardId, out var record)
-                && record.Status is AgentTrustStatus.PendingApproval or AgentTrustStatus.Revoked or AgentTrustStatus.Trusted)
-            {
-                return true;
-            }
-            if (_knownCards.TryGetValue(cardId, out var card)
-                && card.CardId.StartsWith("local:", StringComparison.Ordinal)
-                && card.BackendKind == AgentBackendKind.Local)
-            {
-                return false;
-            }
             return true;
         }
+        return !snapshot.ImplicitlyTrustedLocalCardIds.Contains(cardId);
     }
 
     public void Dispose()
@@ -495,7 +491,71 @@ public sealed class AgentDiscoveryService : Service, IAgentDiscoveryService, IDi
                     : record with { Permissions = NoPermissions };
                 _trustRecords[record.CardId] = sanitized;
             }
+            PublishSnapshotLocked();
         }
+    }
+
+    private static AgentTrustRecord? TryLookupByCandidate(
+        Dictionary<string, AgentTrustRecord> trustByCardId,
+        string? candidate)
+    {
+        if (string.IsNullOrWhiteSpace(candidate))
+            return null;
+        return trustByCardId.TryGetValue(candidate, out var record) ? record : null;
+    }
+
+    private void PublishSnapshotLocked()
+    {
+        var trustByCardId = new Dictionary<string, AgentTrustRecord>(_trustRecords, StringComparer.Ordinal);
+        var importedCardIds = new HashSet<string>(_importedCards.Keys, StringComparer.Ordinal);
+        var implicitlyTrustedLocalCardIds = new HashSet<string>(StringComparer.Ordinal);
+        var cardTrustByAgentId = new Dictionary<string, AgentTrustRecord>(StringComparer.Ordinal);
+        var cardTrustByEndpoint = new Dictionary<string, AgentTrustRecord>(StringComparer.OrdinalIgnoreCase);
+        var recordTrustByEndpoint = new Dictionary<string, AgentTrustRecord>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var card in _knownCards.Values.Concat(_importedCards.Values))
+        {
+            if (card.CardId.StartsWith("local:", StringComparison.Ordinal) && card.BackendKind == AgentBackendKind.Local)
+                implicitlyTrustedLocalCardIds.Add(card.CardId);
+
+            if (!trustByCardId.TryGetValue(card.CardId, out var matched))
+                continue;
+            if (card.AgentId is { } cardAgent && !string.IsNullOrWhiteSpace(cardAgent.Value))
+                cardTrustByAgentId.TryAdd(cardAgent.Value, matched);
+            if (!string.IsNullOrWhiteSpace(card.Endpoint))
+                cardTrustByEndpoint.TryAdd(card.Endpoint, matched);
+        }
+
+        foreach (var record in trustByCardId.Values)
+        {
+            if (!string.IsNullOrWhiteSpace(record.Endpoint))
+                recordTrustByEndpoint.TryAdd(record.Endpoint, record);
+        }
+
+        Volatile.Write(ref _snapshot, new TrustSnapshot(
+            trustByCardId,
+            importedCardIds,
+            implicitlyTrustedLocalCardIds,
+            cardTrustByAgentId,
+            cardTrustByEndpoint,
+            recordTrustByEndpoint));
+    }
+
+    private sealed record TrustSnapshot(
+        Dictionary<string, AgentTrustRecord> TrustByCardId,
+        HashSet<string> ImportedCardIds,
+        HashSet<string> ImplicitlyTrustedLocalCardIds,
+        Dictionary<string, AgentTrustRecord> CardTrustByAgentId,
+        Dictionary<string, AgentTrustRecord> CardTrustByEndpoint,
+        Dictionary<string, AgentTrustRecord> RecordTrustByEndpoint)
+    {
+        public static readonly TrustSnapshot Empty = new(
+            new Dictionary<string, AgentTrustRecord>(StringComparer.Ordinal),
+            new HashSet<string>(StringComparer.Ordinal),
+            new HashSet<string>(StringComparer.Ordinal),
+            new Dictionary<string, AgentTrustRecord>(StringComparer.Ordinal),
+            new Dictionary<string, AgentTrustRecord>(StringComparer.OrdinalIgnoreCase),
+            new Dictionary<string, AgentTrustRecord>(StringComparer.OrdinalIgnoreCase));
     }
 
     private void PersistLatestTrustSync(long targetRevision)

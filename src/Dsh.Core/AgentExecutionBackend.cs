@@ -66,17 +66,30 @@ public interface IAgentExecutionHandle : IAsyncDisposable
     Task<AgentExecutionSnapshot> GetStatusAsync(CancellationToken cancellationToken = default);
     Task CancelAsync(CancellationToken cancellationToken = default);
 
-    async Task<AgentExecutionSnapshot> WaitForCompletionAsync(CancellationToken cancellationToken = default)
+    Task<AgentExecutionSnapshot> WaitForCompletionAsync(CancellationToken cancellationToken = default)
+        => AgentExecutionHandlePolling.PollUntilCompletedAsync(this, cancellationToken: cancellationToken);
+}
+
+public static class AgentExecutionHandlePolling
+{
+    public static async Task<AgentExecutionSnapshot> PollUntilCompletedAsync(
+        IAgentExecutionHandle handle,
+        TimeSpan? timeout = null,
+        int initialDelayMs = 100,
+        int maxDelayMs = 1000,
+        CancellationToken cancellationToken = default)
     {
-        var delayMs = 100;
+        ArgumentNullException.ThrowIfNull(handle);
+        var deadline = timeout is { } span ? DateTimeOffset.UtcNow.Add(span) : (DateTimeOffset?)null;
+        var delayMs = Math.Max(1, initialDelayMs);
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var snapshot = await GetStatusAsync(cancellationToken).ConfigureAwait(false);
-            if (snapshot.Completed)
+            var snapshot = await handle.GetStatusAsync(cancellationToken).ConfigureAwait(false);
+            if (snapshot.Completed || (deadline is { } limit && DateTimeOffset.UtcNow >= limit))
                 return snapshot;
             await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
-            delayMs = Math.Min(delayMs * 2, 1000);
+            delayMs = Math.Min(delayMs * 2, maxDelayMs);
         }
     }
 }

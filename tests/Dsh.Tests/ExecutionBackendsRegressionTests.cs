@@ -663,6 +663,123 @@ public sealed class ExecutionBackendsRegressionTests
     }
 
     [Fact]
+    public async Task N2_P2_ExecutionHandles_WaitForCompletionAsync_WorksDirectlyAcrossBackends()
+    {
+        // 1. Fleet handle waits event-driven after optional GetStatusAsync partial check.
+        var spec = new MachineSpec("gpu-wait", MachineKinds.Ssh, "10.0.0.20", 22, "dev", SshAuth.Agent);
+        var host = new DelayedFleetHost();
+        using var fleet = new FleetAgentExecutionBackend(
+            new MemoryCatalog(spec),
+            () => new MemoryFleetClient(new MemoryFleetMachine(spec, host)));
+
+        await using var fleetHandle = await fleet.DispatchAsync(new AgentDispatchRequest(
+            TargetId: "fleet:gpu-wait",
+            Prompt: "compute-wait",
+            WaitForCompletion: false), Ct);
+
+        var partialSnap = await fleetHandle.GetStatusAsync(Ct);
+        Assert.False(partialSnap.Completed);
+
+        var fleetWaitTask = fleetHandle.WaitForCompletionAsync(Ct);
+        await host.SubscribeEntered.Task.WaitAsync(Ct);
+        host.EmitTurnCompletion(fleetHandle.SessionId!.Value.Value, "fleet-waited-output");
+        var fleetDone = await fleetWaitTask;
+        Assert.True(fleetDone.Completed);
+        Assert.Equal(AgentExecutionOutcome.Completed, fleetDone.Outcome);
+        Assert.Equal("fleet-waited-output", fleetDone.Output);
+        // Subsequent WaitForCompletionAsync returns immediately when already settled.
+        var fleetCached = await fleetHandle.WaitForCompletionAsync(Ct);
+        Assert.Equal("fleet-waited-output", fleetCached.Output);
+
+        // 2. Fabric handle exposes public WaitForCompletionAsync via IAgentExecutionHandle.
+        if (!OperatingSystem.IsWindows())
+        {
+            var stateDir = Path.Combine(TempTree.RepositoryRoot, ".m2-wait-" + Guid.NewGuid().ToString("N")[..8]);
+            Directory.CreateDirectory(Path.Combine(stateDir, "run-v1"));
+            var socketPath = Path.Combine(stateDir, "run-v1", "control.sock");
+            await using var server = new FakeFabricControlServer(socketPath);
+            server.Start();
+
+            try
+            {
+                var fabricBackend = new FabricAgentExecutionBackend(stateDir);
+                server.InspectState = "working";
+                await using var fabricHandle = await fabricBackend.DispatchAsync(new AgentDispatchRequest(
+                    TargetId: "fabric:local:worker",
+                    Prompt: "fabric-async",
+                    WaitForCompletion: false), Ct);
+
+                var fabricWaitTask = fabricHandle.WaitForCompletionAsync(Ct);
+                await server.InspectEntered.Task.WaitAsync(Ct);
+                server.InspectState = "completed";
+                server.InspectOutput = "fabric-waited-output";
+                var fabricDone = await fabricWaitTask;
+                Assert.True(fabricDone.Completed);
+                Assert.Equal(AgentExecutionOutcome.Completed, fabricDone.Outcome);
+                Assert.Equal("fabric-waited-output", fabricDone.Output);
+            }
+            finally
+            {
+                if (Directory.Exists(stateDir))
+                    Directory.Delete(stateDir, recursive: true);
+            }
+
+            // 3. ACP handle WaitForCompletionAsync uses event-driven WaitTurnWithCancelAsync.
+            await using var env = await GuiTestEnvironment.CreateIsolatedAsync();
+            await using var hostBackend = await HarnessRemoteHostBackend.CreateAsync(env.App, HostPtyDaemonForTests.Unused, Ct);
+            var router = env.App.Ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName)!;
+            var scriptDir = Path.Combine(TempTree.RepositoryRoot, "tests/.scratch/test-tmp", $"n2-acp-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(scriptDir);
+            var scriptPath = Path.Combine(scriptDir, "acp-peer.sh");
+            try
+            {
+                await File.WriteAllTextAsync(scriptPath, """
+                    #!/bin/sh
+                    while IFS= read -r line; do
+                      id=${line#*\"id\":}
+                      id=${id%%,*}
+                      id=${id%%\}*}
+                      case "$line" in
+                        *'"method":"initialize"'*)
+                          printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+                          ;;
+                        *'"method":"session/new"'*)
+                          printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"n2-acp-sess"}}\n' "$id"
+                          ;;
+                        *'"method":"session/prompt"'*)
+                          sleep 0.1
+                          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"n2-acp-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"acp-waited-output"}}}}\n'
+                          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+                          ;;
+                      esac
+                    done
+                    """, Ct);
+
+                await using var acpHandle = await router.DispatchAsync(new AgentDispatchRequest(
+                    PreferredBackend: AgentBackendKind.Acp,
+                    Prompt: "async-turn",
+                    Cwd: scriptDir,
+                    WaitForCompletion: false,
+                    Metadata: new Dictionary<string, string>
+                    {
+                        ["executable"] = "/bin/sh",
+                        ["arguments"] = scriptPath,
+                    }), Ct);
+
+                var acpDone = await acpHandle.WaitForCompletionAsync(Ct);
+                Assert.True(acpDone.Completed);
+                Assert.Equal(AgentExecutionOutcome.Completed, acpDone.Outcome);
+                Assert.Equal("acp-waited-output", acpDone.Output);
+            }
+            finally
+            {
+                if (Directory.Exists(scriptDir))
+                    Directory.Delete(scriptDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
     public async Task F21_FleetBackend_UsesAcpModeForExternalPresets_AndRejectsTerminalSessions()
     {
         var spec = new MachineSpec("remote-box", MachineKinds.Ssh, "10.0.0.20", 22, "dev", SshAuth.Agent);
@@ -2317,6 +2434,7 @@ public sealed class ExecutionBackendsRegressionTests
     private sealed class DelayedFleetHost : IWorkspaceHost
     {
         private readonly Dictionary<string, List<SessionEvent>> _events = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, SemaphoreSlim> _signals = new(StringComparer.Ordinal);
         private readonly List<RemoteSessionSummary> _summaries = [];
 
         public TaskCompletionSource SubscribeEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2342,7 +2460,11 @@ public sealed class ExecutionBackendsRegressionTests
             var id = $"delayed-{Guid.NewGuid():N}";
             var summary = new RemoteSessionSummary(id, cwd, HostSessionStatuses.Running, 0, id, null, 0);
             _summaries.Add(summary);
-            _events[id] = [];
+            lock (_events)
+            {
+                _events[id] = [];
+                _signals[id] = new SemaphoreSlim(0);
+            }
             return Task.FromResult(summary);
         }
 
@@ -2351,11 +2473,14 @@ public sealed class ExecutionBackendsRegressionTests
 
         public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, CancellationToken cancellationToken = default)
         {
-            var list = _events[sessionId];
-            return Task.FromResult(new RemoteSessionSnapshot(
-                new SessionHeader { Version = 0, Id = SessionId.Create(sessionId), CreatedAt = 0, IsSeeded = false },
-                [.. list],
-                list.Count));
+            lock (_events)
+            {
+                var list = _events[sessionId];
+                return Task.FromResult(new RemoteSessionSnapshot(
+                    new SessionHeader { Version = 0, Id = SessionId.Create(sessionId), CreatedAt = 0, IsSeeded = false },
+                    [.. list],
+                    list.Count));
+            }
         }
 
         public async IAsyncEnumerable<RemoteSessionEvent> SubscribeAsync(
@@ -2364,8 +2489,28 @@ public sealed class ExecutionBackendsRegressionTests
             [EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
             SubscribeEntered.TrySetResult();
-            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
-            yield break;
+            var nextSeq = fromSeq;
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                List<SessionEvent> batch;
+                SemaphoreSlim? signal;
+                lock (_events)
+                {
+                    batch = _events.TryGetValue(sessionId, out var list)
+                        ? list.Where(e => e.Seq >= nextSeq).ToList()
+                        : [];
+                    _signals.TryGetValue(sessionId, out signal);
+                }
+                foreach (var ev in batch)
+                {
+                    nextSeq = Math.Max(nextSeq, ev.Seq + 1);
+                    yield return new RemoteSessionEvent(sessionId, ev);
+                }
+                if (signal is not null)
+                    await signal.WaitAsync(cancellationToken).ConfigureAwait(false);
+                else
+                    await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
+            }
         }
 
         public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken = default)
@@ -2373,15 +2518,20 @@ public sealed class ExecutionBackendsRegressionTests
 
         public void EmitTurnCompletion(string sessionId, string text)
         {
-            var list = _events[sessionId];
-            var seq = list.Count;
-            var assistant = new AssistantMessagePayload(1, 1, MessageFactory.CreateAssistantMessage([new TextBlock(text)], "p", "m"));
-            var turnEnd = new TurnEndPayload(1, new TurnEndReason.Completed());
-            list.Add(new SessionEvent { Type = assistant.Type, Seq = seq, Time = 0, Data = assistant });
-            list.Add(new SessionEvent { Type = turnEnd.Type, Seq = seq + 1, Time = 0, Data = turnEnd });
-            var idx = _summaries.FindIndex(s => s.SessionId == sessionId);
-            if (idx >= 0)
-                _summaries[idx] = _summaries[idx] with { Status = HostSessionStatuses.Idle };
+            lock (_events)
+            {
+                var list = _events[sessionId];
+                var seq = list.Count;
+                var assistant = new AssistantMessagePayload(1, 1, MessageFactory.CreateAssistantMessage([new TextBlock(text)], "p", "m"));
+                var turnEnd = new TurnEndPayload(1, new TurnEndReason.Completed());
+                list.Add(new SessionEvent { Type = assistant.Type, Seq = seq, Time = 0, Data = assistant });
+                list.Add(new SessionEvent { Type = turnEnd.Type, Seq = seq + 1, Time = 0, Data = turnEnd });
+                var idx = _summaries.FindIndex(s => s.SessionId == sessionId);
+                if (idx >= 0)
+                    _summaries[idx] = _summaries[idx] with { Status = HostSessionStatuses.Idle };
+                if (_signals.TryGetValue(sessionId, out var signal))
+                    signal.Release();
+            }
         }
 
         public Task InterruptAsync(string sessionId, CancellationToken cancellationToken = default)

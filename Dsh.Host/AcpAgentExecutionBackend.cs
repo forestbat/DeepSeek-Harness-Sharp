@@ -302,6 +302,15 @@ internal sealed class AcpAgentExecutionBackend(ExternalAgentSessions agents, Hos
         public Task CancelAsync(CancellationToken cancellationToken = default)
             => agents.CancelAsync(sessionId.Value, cancellationToken);
 
+        public async Task<AgentExecutionSnapshot> WaitForCompletionAsync(CancellationToken cancellationToken = default)
+        {
+            var current = await GetStatusAsync(cancellationToken).ConfigureAwait(false);
+            if (current.Completed)
+                return current;
+            await WaitTurnWithCancelAsync(agents, sessionId.Value, cancellationToken).ConfigureAwait(false);
+            return await GetStatusAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 }

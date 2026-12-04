@@ -556,21 +556,14 @@ public sealed class FabricAgentExecutionBackend : IAgentExecutionBackend
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 
-        internal async Task<AgentExecutionSnapshot> WaitForCompletionAsync(CancellationToken cancellationToken)
+        public async Task<AgentExecutionSnapshot> WaitForCompletionAsync(CancellationToken cancellationToken = default)
         {
-            var deadline = DateTimeOffset.UtcNow.Add(DefaultTaskTimeout);
-            var delayMs = 150;
             try
             {
-                while (true)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var snapshot = await GetStatusAsync(cancellationToken).ConfigureAwait(false);
-                    if (snapshot.Completed || DateTimeOffset.UtcNow >= deadline)
-                        return snapshot;
-                    await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
-                    delayMs = Math.Min(delayMs * 2, 500);
-                }
+                return await AgentExecutionHandlePolling.PollUntilCompletedAsync(
+                    this,
+                    timeout: DefaultTaskTimeout,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {

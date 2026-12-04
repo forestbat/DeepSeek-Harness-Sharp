@@ -148,16 +148,14 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
     private MessageAttribution? PeekPendingAttribution()
     {
         var bus = Ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false) as AgentMessageBus;
-        foreach (var candidate in Inbox.NextStep.Concat(Inbox.NextTurn))
+        return Inbox.FindFirstPending(candidate =>
         {
             if (_attributions.TryGetValue(candidate.Id, out var local))
                 return local;
             if (Inbox.PeekAttribution(candidate.Id) is { } inboxAttr)
                 return inboxAttr;
-            if (bus?.PeekAttribution(candidate.Id) is { } busAttr)
-                return busAttr;
-        }
-        return null;
+            return bus?.PeekAttribution(candidate.Id);
+        });
     }
 
     private MessageAttribution? TakeStepAttribution(IReadOnlyList<UserMessage> messages)

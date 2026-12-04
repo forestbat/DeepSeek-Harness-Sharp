@@ -10,6 +10,7 @@ internal sealed class AutomationTriggerEngine : IDisposable
 {
     private const int MaxSeenEvents = 4096;
     private const int MaxQueuedEvents = 512;
+    private const int DropWarningInterval = 64;
 
     private readonly Context _ctx;
     private readonly ExternalChannelRouter _router;
@@ -17,22 +18,27 @@ internal sealed class AutomationTriggerEngine : IDisposable
     private readonly List<IDisposable> _busSubscriptions = [];
     private readonly Queue<string> _seenOrder = new();
     private readonly HashSet<string> _seenEventIds = new(StringComparer.Ordinal);
-    private readonly Channel<AgentRuntimeEvent> _eventQueue = Channel.CreateBounded<AgentRuntimeEvent>(
-        new BoundedChannelOptions(MaxQueuedEvents)
-        {
-            FullMode = BoundedChannelFullMode.DropOldest,
-            SingleReader = true,
-            SingleWriter = false,
-        });
+    private readonly Channel<AgentRuntimeEvent> _eventQueue;
     private readonly CancellationTokenSource _workerCts = new();
     private readonly Task _workerTask;
+    private long _droppedEventCount;
     private IAgentMessageBus? _subscribedBus;
     private bool _disposed;
+
+    internal long DroppedEventCount => Volatile.Read(ref _droppedEventCount);
 
     public AutomationTriggerEngine(Context ctx, ExternalChannelRouter router)
     {
         _ctx = ctx;
         _router = router;
+        _eventQueue = Channel.CreateBounded<AgentRuntimeEvent>(
+            new BoundedChannelOptions(MaxQueuedEvents)
+            {
+                FullMode = BoundedChannelFullMode.DropOldest,
+                SingleReader = true,
+                SingleWriter = false,
+            },
+            OnEventDropped);
         _workerTask = ProcessEventsAsync(_workerCts.Token);
 
         if (ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false) is { } bus)
@@ -165,6 +171,16 @@ internal sealed class AutomationTriggerEngine : IDisposable
 
         _eventQueue.Writer.TryWrite(runtimeEvent);
         return ValueTask.CompletedTask;
+    }
+
+    private void OnEventDropped(AgentRuntimeEvent dropped)
+    {
+        var totalDropped = Interlocked.Increment(ref _droppedEventCount);
+        if (totalDropped == 1 || totalDropped % DropWarningInterval == 0)
+        {
+            _ctx.LoggerFor(IExternalChannelRouter.ServiceName).Warn(
+                $"Automation trigger event queue overflow: capacity={MaxQueuedEvents}, dropped={totalDropped}, droppedEventId={dropped.EventId}");
+        }
     }
 
     private async Task ProcessEventsAsync(CancellationToken cancellationToken)

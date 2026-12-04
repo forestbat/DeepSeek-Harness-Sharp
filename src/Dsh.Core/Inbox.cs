@@ -173,6 +173,43 @@ public sealed class Inbox : IDisposable
         }
     }
 
+    public TResult? FindFirstPending<TResult>(Func<UserMessage, TResult?> selector) where TResult : class
+    {
+        ArgumentNullException.ThrowIfNull(selector);
+        lock (_gate)
+        {
+            foreach (var message in _nextStep)
+            {
+                if (selector(message) is { } selected)
+                    return selected;
+            }
+            foreach (var message in _nextTurn)
+            {
+                if (selector(message) is { } selected)
+                    return selected;
+            }
+            return null;
+        }
+    }
+
+    public bool ContainsPending(MessageId messageId)
+    {
+        lock (_gate)
+        {
+            foreach (var message in _nextStep)
+            {
+                if (message.Id == messageId)
+                    return true;
+            }
+            foreach (var message in _nextTurn)
+            {
+                if (message.Id == messageId)
+                    return true;
+            }
+            return false;
+        }
+    }
+
     public MessageAttribution? PeekAttribution(MessageId messageId)
     {
         lock (_gate)

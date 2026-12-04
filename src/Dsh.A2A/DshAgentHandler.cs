@@ -637,8 +637,7 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
     }
 
     private static bool IsMessagePendingInInbox(Inbox inbox, MessageId messageId)
-        => inbox.NextTurn.Any(message => message.Id == messageId)
-            || inbox.NextStep.Any(message => message.Id == messageId);
+        => inbox.ContainsPending(messageId);
 
     private static MessageId? ResolveQueuedMessageId(Session session, long startSeq, string taskId)
     {

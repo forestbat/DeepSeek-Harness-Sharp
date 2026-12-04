@@ -1297,4 +1297,94 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
         Assert.NotNull(snap3.Error);
         Assert.Null(snap3.Output);
     }
+
+    [Fact]
+    public void P4_Inbox_ZeroCopyPendingLookups_PrioritizeNextStepAndTrackContainsPending()
+    {
+        var ctx = new Context();
+        var store = new SessionStore(ctx);
+        var session = store.Create(SessionId.Create($"inbox-zero-copy-{Guid.NewGuid():N}"));
+        using var inbox = new Inbox(session, new InboxNotifications());
+
+        var turnMsg = new UserMessage
+        {
+            Id = MessageId.Create("turn-msg-1"),
+            Content = [new TextBlock("turn payload")],
+            Source = new PluginMessageSource("test"),
+        };
+        var stepMsg = new UserMessage
+        {
+            Id = MessageId.Create("step-msg-1"),
+            Content = [new TextBlock("step payload")],
+            Source = new PluginMessageSource("test"),
+        };
+
+        inbox.Splice(InboxTargets.NextTurn, int.MaxValue, 0, [turnMsg]);
+        inbox.Splice(InboxTargets.NextStep, int.MaxValue, 0, [stepMsg]);
+
+        Assert.True(inbox.ContainsPending(turnMsg.Id));
+        Assert.True(inbox.ContainsPending(stepMsg.Id));
+        Assert.False(inbox.ContainsPending(MessageId.Create("missing-msg")));
+
+        // NextStep must be inspected before NextTurn.
+        var prioritized = inbox.FindFirstPending(msg =>
+            msg.Id == turnMsg.Id || msg.Id == stepMsg.Id ? msg.Id.Value : null);
+        Assert.Equal(stepMsg.Id.Value, prioritized);
+
+        inbox.Clear(msg => msg.Id != stepMsg.Id);
+        Assert.False(inbox.ContainsPending(stepMsg.Id));
+        Assert.True(inbox.ContainsPending(turnMsg.Id));
+
+        var fallback = inbox.FindFirstPending(msg =>
+            msg.Id == turnMsg.Id || msg.Id == stepMsg.Id ? msg.Id.Value : null);
+        Assert.Equal(turnMsg.Id.Value, fallback);
+    }
+
+    [Fact]
+    public async Task N3_ProfileAndMailboxStores_ConcurrentWritesAcrossInstances_NeverReadStaleCachedData()
+    {
+        var agentsRoot = Path.Combine(_root, "n3-concurrent-stores");
+        var ctx1 = new Context();
+        var ctx2 = new Context();
+        var profiles1 = new JsonAgentProfileStore(ctx1, agentsRoot);
+        var profiles2 = new JsonAgentProfileStore(ctx2, agentsRoot);
+        var mailbox1 = new JsonOfflineMailboxStore(ctx1, agentsRoot);
+        var mailbox2 = new JsonOfflineMailboxStore(ctx2, agentsRoot);
+
+        var targetId = AgentId.Create("n3-shared-target");
+        var sender = new MessagePrincipal(PrincipalKind.Agent, "writer");
+        const int rounds = 12;
+
+        using var barrier = new Barrier(2);
+        var writerA = Task.Run(() =>
+        {
+            barrier.SignalAndWait();
+            for (var i = 0; i < rounds; i++)
+            {
+                var id = AgentId.Create($"n3-a-{i}");
+                profiles1.Save(new AgentProfile(id, $"a-{i}", null, AgentBackendKind.Local, null, [], AgentLifecycleState.Suspended, CreatedAt: i + 1, UpdatedAt: i + 1));
+                Assert.True(mailbox1.Enqueue(new AgentEnvelope($"env-a-{i}", targetId, null, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Task, $"a-{i}")));
+            }
+        }, TestContext.Current.CancellationToken);
+
+        var writerB = Task.Run(() =>
+        {
+            barrier.SignalAndWait();
+            for (var i = 0; i < rounds; i++)
+            {
+                var id = AgentId.Create($"n3-b-{i}");
+                profiles2.Save(new AgentProfile(id, $"b-{i}", null, AgentBackendKind.Local, null, [], AgentLifecycleState.Suspended, CreatedAt: i + 1, UpdatedAt: i + 1));
+                Assert.True(mailbox2.Enqueue(new AgentEnvelope($"env-b-{i}", targetId, null, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Task, $"b-{i}")));
+            }
+        }, TestContext.Current.CancellationToken);
+
+        await Task.WhenAll(writerA, writerB);
+
+        var allProfiles1 = profiles1.List();
+        var allProfiles2 = profiles2.List();
+        Assert.Equal(rounds * 2, allProfiles1.Count);
+        Assert.Equal(rounds * 2, allProfiles2.Count);
+        Assert.Equal(rounds * 2, mailbox1.Peek(targetId).Count);
+        Assert.Equal(rounds * 2, mailbox2.Peek(targetId).Count);
+    }
 }

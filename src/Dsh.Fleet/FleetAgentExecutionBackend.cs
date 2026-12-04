@@ -438,15 +438,29 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
                 await lease.Client.InterruptAsync(sessionId.Value, cancellationToken).ConfigureAwait(false);
         }
 
+        public async Task<AgentExecutionSnapshot> WaitForCompletionAsync(CancellationToken cancellationToken = default)
+        {
+            if (_turnSettled || _latest.Completed)
+                return _latest;
+            return await SubscribeUntilTurnSettledAsync(_lastSeq, cancellationToken).ConfigureAwait(false);
+        }
+
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 
-        internal async Task<AgentExecutionSnapshot> WaitForTurnCompletionAsync(
+        internal Task<AgentExecutionSnapshot> WaitForTurnCompletionAsync(
             long fromSeq,
             string? turnExpectedMessageId,
             bool turnRequiresStart,
             CancellationToken cancellationToken)
         {
             ResetTurnState(fromSeq, awaitingTurn: true, turnExpectedMessageId, turnRequiresStart);
+            return SubscribeUntilTurnSettledAsync(fromSeq, cancellationToken);
+        }
+
+        private async Task<AgentExecutionSnapshot> SubscribeUntilTurnSettledAsync(
+            long fromSeq,
+            CancellationToken cancellationToken)
+        {
             try
             {
                 await foreach (var item in machine.SubscribeAsync(sessionId.Value, fromSeq, cancellationToken).ConfigureAwait(false))

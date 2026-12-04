@@ -105,14 +105,14 @@ public sealed class JsonAgentProfileStore : Service, IAgentDirectoryStore
 
     private void ReloadLocked()
     {
-        var loaded = OwnerOnlyAtomicFile.ReadJson(_profilesPath, DshPersistenceJsonContext.Default.ListAgentProfile);
+        var (loaded, stamp) = OwnerOnlyAtomicFile.ReadJsonWithVerifiedStamp(_profilesPath, DshPersistenceJsonContext.Default.ListAgentProfile);
         _profiles.Clear();
         if (loaded is not null)
         {
             foreach (var profile in loaded)
                 _profiles[profile.AgentId] = profile;
         }
-        _lastStamp = OwnerOnlyAtomicFile.ReadStatStamp(_profilesPath);
+        _lastStamp = stamp;
     }
 
     private void PersistLocked()

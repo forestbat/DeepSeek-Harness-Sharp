@@ -131,6 +131,7 @@ public sealed class CollaborationDiscoveryChannelsTests
         private readonly List<(AgentEventSubscription Sub, Func<AgentRuntimeEvent, ValueTask>? Handler)> _subscriptions = [];
 
         public ConcurrentQueue<AgentEnvelope> SentEnvelopes { get; } = new();
+        public Func<CancellationToken, Task>? OnSendGate { get; set; }
 
         public TestAgentMessageBus(Context ctx, IPersistentAgentManager? agents = null)
         {
@@ -141,6 +142,8 @@ public sealed class CollaborationDiscoveryChannelsTests
         public async Task<AgentDeliveryResult> SendAsync(AgentEnvelope envelope, CancellationToken cancellationToken = default)
         {
             SentEnvelopes.Enqueue(envelope);
+            if (OnSendGate is { } gate)
+                await gate(cancellationToken).ConfigureAwait(false);
             var status = AgentDeliveryStatus.DeliveredLive;
             if (_agents?.Get(envelope.TargetAgentId) is { State: AgentLifecycleState.Suspended } && envelope.WakeIfSuspended)
             {
@@ -1141,6 +1144,158 @@ public sealed class CollaborationDiscoveryChannelsTests
         var replayDiscord = await discord.HandleInboundAsync(freshHeaders, dcPayload, TestContext.Current.CancellationToken);
         Assert.Equal(200, replayDiscord.StatusCode);
         Assert.Contains(nameof(AgentDeliveryStatus.Deduplicated), replayDiscord.JsonBody);
+    }
+
+    [Fact]
+    public async Task N5_AgentDiscoveryService_LockFreeTrustSnapshot_ConsistentUnderConcurrentReadsAndWrites()
+    {
+        using var home = new TempHome();
+        var ctx = home.CreateContext();
+        using var discovery = new AgentDiscoveryService(ctx);
+
+        var localId = AgentId.Create("n5-local-agent");
+        var extId = AgentId.Create("n5-ext-agent");
+        var provider = new MutableDiscoveryProvider([
+            new DiscoveredAgentCard("local:n5-local-agent", "Local", "Local worker", AgentBackendKind.Local, "local://n5-local-agent", ["chat"], AgentId: localId),
+        ]);
+        using var reg = discovery.RegisterProvider(provider);
+        await discovery.DiscoverAsync(cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.False(discovery.RequiresExplicitTrust("local:n5-local-agent"));
+
+        discovery.ImportCard(
+            $$"""{"cardId":"ext:n5-beta","name":"Beta","description":"External card","agentId":"{{extId.Value}}","backendKind":"A2a","endpoint":"https://beta.example/a2a"}""",
+            "owner-1");
+        Assert.True(discovery.RequiresExplicitTrust("ext:n5-beta"));
+        Assert.NotNull(discovery.FindTrustForTarget(extId, "https://beta.example/a2a", "ext:n5-beta"));
+
+        using var barrier = new Barrier(6);
+        var readers = Enumerable.Range(0, 4).Select(readerIndex => Task.Run(() =>
+        {
+            _ = readerIndex;
+            barrier.SignalAndWait();
+            for (var i = 0; i < 200; i++)
+            {
+                Assert.False(discovery.RequiresExplicitTrust("local:n5-local-agent"));
+                Assert.True(discovery.RequiresExplicitTrust("ext:n5-beta"));
+                _ = discovery.FindTrustForTarget(extId, "https://beta.example/a2a", "ext:n5-beta");
+                _ = discovery.IsTrustedFor("ext:n5-beta", p => p.AllowMessaging);
+            }
+        }, TestContext.Current.CancellationToken)).ToArray();
+
+        var writers = Enumerable.Range(0, 2).Select(writerIdx => Task.Run(async () =>
+        {
+            barrier.SignalAndWait();
+            for (var i = 0; i < 20; i++)
+            {
+                if ((i + writerIdx) % 2 == 0)
+                    discovery.GrantTrust("ext:n5-beta", new AgentTrustPermissions(AllowMessaging: true), "owner-1");
+                else
+                    discovery.RevokeTrust("ext:n5-beta", "owner-1", "rotate");
+                await discovery.DiscoverAsync(cancellationToken: TestContext.Current.CancellationToken);
+            }
+        }, TestContext.Current.CancellationToken)).ToArray();
+
+        await Task.WhenAll(readers.Concat(writers));
+
+        discovery.GrantTrust("ext:n5-beta", new AgentTrustPermissions(AllowMessaging: true), "owner-1");
+        var trusted = discovery.FindTrustForTarget(endpoint: "https://beta.example/a2a");
+        Assert.NotNull(trusted);
+        Assert.Equal(AgentTrustStatus.Trusted, trusted.Status);
+        Assert.True(discovery.IsTrustedFor("ext:n5-beta", p => p.AllowMessaging));
+    }
+
+    [Fact]
+    public async Task N3_CollaborationRoomService_ExternalWritesAndConcurrentAppends_NeverMissRoomsOrMessages()
+    {
+        using var home = new TempHome();
+        var ctx1 = home.CreateContext();
+        var ctx2 = home.CreateContext();
+        using var rooms1 = new CollaborationRoomService(ctx1);
+        using var rooms2 = new CollaborationRoomService(ctx2);
+
+        var owner = new MessagePrincipal(PrincipalKind.Human, "owner-1", "Owner");
+        var roomA = await rooms1.CreateRoomAsync("room-a", owner, cancellationToken: TestContext.Current.CancellationToken);
+        var roomB = await rooms2.CreateRoomAsync("room-b", owner, cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Contains(rooms1.ListRooms(), room => room.Id == roomB.Id);
+        Assert.Contains(rooms2.ListRooms(), room => room.Id == roomA.Id);
+
+        const int perInstance = 10;
+        var post1 = Task.Run(async () =>
+        {
+            for (var i = 0; i < perInstance; i++)
+                await rooms1.PostMessageAsync(roomA.Id, owner, $"r1-{i}", cancellationToken: TestContext.Current.CancellationToken);
+        }, TestContext.Current.CancellationToken);
+        var post2 = Task.Run(async () =>
+        {
+            for (var i = 0; i < perInstance; i++)
+                await rooms2.PostMessageAsync(roomA.Id, owner, $"r2-{i}", cancellationToken: TestContext.Current.CancellationToken);
+        }, TestContext.Current.CancellationToken);
+        await Task.WhenAll(post1, post2);
+
+        var from1 = rooms1.ReadMessages(roomA.Id, limit: 100);
+        var from2 = rooms2.ReadMessages(roomA.Id, limit: 100);
+        Assert.Equal(perInstance * 2, from1.Count);
+        Assert.Equal(perInstance * 2, from2.Count);
+    }
+
+    [Fact]
+    public async Task P11_AutomationTriggerEngine_QueueOverflow_TracksAndLogsDroppedEvents()
+    {
+        using var home = new TempHome();
+        var ctx = home.CreateContext();
+        var directory = new TestAgentDirectoryStore(ctx);
+        var persistent = new TestPersistentAgentManager(ctx, directory);
+        var bus = new TestAgentMessageBus(ctx, persistent);
+        using var router = new ExternalChannelRouter(ctx);
+
+        var watchdog = await persistent.CreateAsync(new AgentProfileRegistration("overflow-watchdog"), TestContext.Current.CancellationToken);
+        router.AddTrigger(new AutomationTriggerRule(
+            "overflow-rule",
+            "Overflow trigger",
+            "agent",
+            "turn.failed",
+            watchdog.AgentId,
+            "{summary}"));
+
+        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseWorker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bus.OnSendGate = _ =>
+        {
+            firstEntered.TrySetResult();
+            return releaseWorker.Task;
+        };
+
+        using var engine = new AutomationTriggerEngine(ctx, router);
+        engine.EnsureSubscribed(watchdog.AgentId, bus);
+
+        var sourceAgent = AgentId.Create("overflow-source");
+        await bus.PublishEventAsync(new AgentRuntimeEvent(
+            "evt-gate-0",
+            sourceAgent,
+            null,
+            AgentRuntimeEventKind.TurnFailed,
+            "gate trigger",
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()), TestContext.Current.CancellationToken);
+        await firstEntered.Task.WaitAsync(TestContext.Current.CancellationToken);
+
+        for (var i = 1; i <= 600; i++)
+        {
+            await bus.PublishEventAsync(new AgentRuntimeEvent(
+                $"evt-flood-{i}",
+                sourceAgent,
+                null,
+                AgentRuntimeEventKind.TurnFailed,
+                $"flood-{i}",
+                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()), TestContext.Current.CancellationToken);
+        }
+
+        releaseWorker.TrySetResult();
+
+        Assert.True(engine.DroppedEventCount >= 80, $"Expected at least 80 dropped events, saw {engine.DroppedEventCount}");
+        Assert.Contains(ctx.Root.Logger.Buffer, message =>
+            message.Text.Contains("Automation trigger event queue overflow", StringComparison.Ordinal));
     }
 
     private sealed class MutableDiscoveryProvider(IReadOnlyList<DiscoveredAgentCard> initialCards) : IAgentDiscoveryProvider

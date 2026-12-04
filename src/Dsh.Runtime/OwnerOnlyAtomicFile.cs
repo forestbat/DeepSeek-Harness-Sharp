@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 
@@ -13,6 +14,8 @@ public readonly record struct FileStatStamp(bool Exists, long LastWriteUtcTicks,
 /** Provides owner-only cross-process file locking and crash-safe atomic JSON persistence. */
 public static class OwnerOnlyAtomicFile
 {
+    private const int MaxVerifiedReadAttempts = 4;
+
     public static FileStatStamp ReadStatStamp(string? path)
     {
         if (string.IsNullOrWhiteSpace(path))
@@ -100,6 +103,54 @@ public static class OwnerOnlyAtomicFile
             return default;
         var bytes = File.ReadAllBytes(path);
         return bytes.Length == 0 ? default : JsonSerializer.Deserialize(bytes, typeInfo);
+    }
+
+    /**
+     * Reads JSON while checking the file's stamp before and after reading so concurrent replacement
+     * between content read and stat capture cannot pin stale bytes as fresh.
+     */
+    public static (T? Value, FileStatStamp Stamp) ReadJsonWithVerifiedStamp<T>(string path, JsonTypeInfo<T> typeInfo)
+    {
+        var (bytes, stamp) = ReadBytesWithVerifiedStamp(path);
+        if (bytes.Length == 0)
+            return (default, stamp);
+        return (JsonSerializer.Deserialize(bytes, typeInfo), stamp);
+    }
+
+    /**
+     * Reads UTF-8 text while checking the file's stamp before and after reading so concurrent replacement
+     * cannot pin partial or stale text under a newer stamp.
+     */
+    public static (string? Text, FileStatStamp Stamp) ReadTextWithVerifiedStamp(string path)
+    {
+        var (bytes, stamp) = ReadBytesWithVerifiedStamp(path);
+        if (bytes.Length == 0)
+            return (stamp.Exists ? string.Empty : null, stamp);
+        return (Encoding.UTF8.GetString(bytes), stamp);
+    }
+
+    private static (byte[] Bytes, FileStatStamp Stamp) ReadBytesWithVerifiedStamp(string path)
+    {
+        byte[] lastBytes = [];
+        for (var attempt = 0; attempt < MaxVerifiedReadAttempts; attempt++)
+        {
+            var before = ReadStatStamp(path);
+            if (!before.Exists)
+                return ([], FileStatStamp.Missing);
+            try
+            {
+                lastBytes = File.ReadAllBytes(path);
+            }
+            catch (FileNotFoundException)
+            {
+                return ([], FileStatStamp.Missing);
+            }
+            var after = ReadStatStamp(path);
+            if (before == after)
+                return (lastBytes, after);
+        }
+        // Leave stamp unverified when concurrent writers mutate across every retry so the next read re-checks disk.
+        return (lastBytes, FileStatStamp.Missing);
     }
 
     public static void WriteJson<T>(string path, T value, JsonTypeInfo<T> typeInfo)

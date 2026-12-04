@@ -111,10 +111,11 @@ public sealed class JsonOfflineMailboxStore : Service, IOfflineMailboxStore
 
     private List<AgentEnvelope> ReloadLocked(AgentId agentId, string path)
     {
-        var loaded = OwnerOnlyAtomicFile.ReadJson(path, DshPersistenceJsonContext.Default.ListAgentEnvelope) ?? [];
-        _mailboxes[agentId] = loaded;
-        _lastStamps[agentId] = OwnerOnlyAtomicFile.ReadStatStamp(path);
-        return loaded;
+        var (loaded, stamp) = OwnerOnlyAtomicFile.ReadJsonWithVerifiedStamp(path, DshPersistenceJsonContext.Default.ListAgentEnvelope);
+        var queue = loaded ?? [];
+        _mailboxes[agentId] = queue;
+        _lastStamps[agentId] = stamp;
+        return queue;
     }
 
     private void PersistLocked(AgentId agentId, string path, List<AgentEnvelope> queue)
