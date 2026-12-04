@@ -42,6 +42,7 @@ public sealed class FabricServiceSession : IAsyncDisposable
     private readonly HashSet<byte> _endedOutputs = [];
     private bool _accepted;
     private volatile bool _terminal;
+    private bool _writeFailed;
     private bool _disposed;
 
     internal FabricServiceSession(Stream stream, string service, JsonNode body)
@@ -255,6 +256,7 @@ public sealed class FabricServiceSession : IAsyncDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_terminal) throw new InvalidOperationException("The service operation has ended.");
+            if (_writeFailed) throw new FabricServiceException(OutcomeUnknownStatus, false, "Service write failed; operation outcome is unknown.");
             _writeHeader[0] = (byte)kind;
             BinaryPrimitives.WriteUInt32BigEndian(_writeHeader.AsSpan(1), (uint)payloadLength);
             if (dataChannel is { } channel) _writeHeader[HeaderLength] = channel;
@@ -262,10 +264,15 @@ public sealed class FabricServiceSession : IAsyncDisposable
             await _stream.WriteAsync(payload, cancellationToken);
             await _stream.FlushAsync(cancellationToken);
         }
-        catch (Exception error) when (error is IOException or OperationCanceledException)
+        catch (OperationCanceledException)
         {
             await DisposeAsync();
-            if (error is OperationCanceledException) throw;
+            throw;
+        }
+        catch (IOException error) when (error is not FabricServiceException)
+        {
+            // Keep the receive half open so a concurrent ReadAsync can still observe an early terminal Outcome buffered on the stream.
+            _writeFailed = true;
             throw new FabricServiceException(OutcomeUnknownStatus, false, "Service write failed; operation outcome is unknown.", error);
         }
     }

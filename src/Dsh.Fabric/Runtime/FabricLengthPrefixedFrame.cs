@@ -99,8 +99,9 @@ internal static class FabricLengthPrefixedFrame
     public static async Task RelayBidirectionalAsync(Stream localStream, IrohBiStream remoteStream, CancellationToken cancellationToken)
     {
         using var relayCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var upstream = PumpLocalToRemoteAsync(localStream, remoteStream, relayCts, cancellationToken);
-        var downstream = PumpRemoteToLocalAsync(remoteStream, localStream, relayCts.Token);
+        using var drainCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var upstream = PumpLocalToRemoteAsync(localStream, remoteStream, relayCts, drainCts.Token);
+        var downstream = PumpRemoteToLocalAsync(remoteStream, localStream, relayCts.Token, drainCts);
         await Task.WhenAll(upstream, downstream).ConfigureAwait(false);
     }
 
@@ -112,6 +113,7 @@ internal static class FabricLengthPrefixedFrame
     {
         var buffer = new byte[65_545];
         var localClosed = false;
+        var remoteWriteClosed = false;
         try
         {
             while (true)
@@ -136,12 +138,25 @@ internal static class FabricLengthPrefixedFrame
                     localClosed = true;
                     break;
                 }
-                await remoteStream.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                if (remoteWriteClosed)
+                    continue;
+                try
+                {
+                    await remoteStream.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                }
+                catch (IOException)
+                {
+                    remoteWriteClosed = true;
+                    try { await remoteStream.FinishSendAsync(CancellationToken.None).ConfigureAwait(false); }
+                    catch { }
+                }
+                catch (ObjectDisposedException)
+                {
+                    remoteWriteClosed = true;
+                }
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
-        catch (IOException) { }
-        catch (ObjectDisposedException) { }
         finally
         {
             try { await remoteStream.FinishSendAsync(CancellationToken.None).ConfigureAwait(false); }
@@ -155,7 +170,11 @@ internal static class FabricLengthPrefixedFrame
         }
     }
 
-    private static async Task PumpRemoteToLocalAsync(IrohBiStream remoteStream, Stream localStream, CancellationToken cancellationToken)
+    private static async Task PumpRemoteToLocalAsync(
+        IrohBiStream remoteStream,
+        Stream localStream,
+        CancellationToken cancellationToken,
+        CancellationTokenSource drainCts)
     {
         var buffer = new byte[65_545];
         try
@@ -168,6 +187,14 @@ internal static class FabricLengthPrefixedFrame
                 await localStream.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
                 await localStream.FlushAsync(cancellationToken).ConfigureAwait(false);
             }
+            if (localStream is System.Net.Sockets.NetworkStream networkStream)
+            {
+                try { networkStream.Socket.Shutdown(System.Net.Sockets.SocketShutdown.Send); }
+                catch { }
+            }
+            // Give the local client a short grace window to read the final Outcome and close its write half cleanly without triggering socket RST.
+            try { drainCts.CancelAfter(TimeSpan.FromSeconds(5)); }
+            catch (ObjectDisposedException) { }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
         catch (IOException) { }
