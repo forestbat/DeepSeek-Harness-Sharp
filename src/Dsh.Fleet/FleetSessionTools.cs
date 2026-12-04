@@ -154,7 +154,10 @@ public sealed class FleetSessionTools : IDisposable
             MachineConnectionState.Deploying => "部署中",
             _ => target.State.ToString(),
         };
-        return target.Detail is { Length: > 0 } detail ? $"{state} · {detail}" : state;
+        // 一条机器一行: 底层错误自带换行, 直接拼进去会把列表截断成几行。
+        return target.Detail is { Length: > 0 } detail
+            ? $"{state} · {string.Join(' ', detail.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))}"
+            : state;
     }
 
     private async Task<IWorkspaceClient> ClientAsync(CancellationToken cancellationToken)

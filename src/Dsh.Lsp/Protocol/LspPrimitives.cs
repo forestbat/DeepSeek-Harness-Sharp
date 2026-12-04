@@ -106,9 +106,9 @@ public static class LspDocumentUri
     /**
      * 把服务器回传的 file URI 收成这台机器上的规范形式。
      *
-     * 服务器可能写成 file:///d%3A/... 或 file:///D:/...: Uri.LocalPath 给出 "/d:/..."，
-     * 直接交给 GetFullPath 会拼成当前盘的相对路径，所以先处理盘符。
-     * 盘符只在这台机器是 Windows 时才有意义: 是就保留并统一成大写盘符，不是就去掉。
+     * 服务器可能写成 file:///d%3A/... 或 file:///D:/...: 先按 URI 自己的路径段处理盘符,
+     * 再交给 GetFullPath。盘符只在这台机器是 Windows 时才有意义: 是就保留并统一成大写, 不是就去掉。
+     * 用 AbsolutePath 而不是 LocalPath: 后者会按本机规则改写 DOS 路径, 在非 Windows 上连盘符后的斜杠都不留。
      */
     public static string Normalize(string uri)
     {
@@ -116,7 +116,7 @@ public static class LspDocumentUri
             return uri;
         if (!parsed.IsFile)
             return parsed.AbsoluteUri;
-        return LocalPath(parsed.LocalPath) is { } path
+        return LocalPath(Uri.UnescapeDataString(parsed.AbsolutePath)) is { } path
             ? FromPath(path)
             : parsed.AbsoluteUri;
     }
