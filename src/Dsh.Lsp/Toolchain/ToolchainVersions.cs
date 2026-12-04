@@ -9,14 +9,23 @@ public static class ToolchainVersions
 {
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(10);
 
-    private static readonly ConcurrentDictionary<string, string?> Cache =
+    private static readonly ConcurrentDictionary<string, string> Cache =
         new(StringComparer.OrdinalIgnoreCase);
 
+    /**
+     * 版本是稳定属性, 读失败却是瞬时的: 冷启动、机器繁忙、超时都可能让一次探测落空。
+     * 因此只缓存成功的结果, 并在放弃前再探一次 —— 第二次数十毫秒就够, 因为驱动已经被读进页缓存。
+     */
     public static string? Read(string executable)
     {
         if (string.IsNullOrWhiteSpace(executable))
             return null;
-        return Cache.GetOrAdd(executable, Probe);
+        if (Cache.TryGetValue(executable, out var cached))
+            return cached;
+        var version = Probe(executable) ?? Probe(executable);
+        if (version is not null)
+            Cache[executable] = version;
+        return version;
     }
 
     private static string? Probe(string executable)
@@ -34,6 +43,9 @@ public static class ToolchainVersions
                 StandardOutputEncoding = new UTF8Encoding(false),
                 StandardErrorEncoding = new UTF8Encoding(false),
             };
+            // 探测不该依赖调用方的当前目录: 那里可能已经不存在(Linux 上进程会因此起不来)。
+            if (Path.GetDirectoryName(executable) is { Length: > 0 } directory && Directory.Exists(directory))
+                startInfo.WorkingDirectory = directory;
             foreach (var argument in Arguments(executable))
                 startInfo.ArgumentList.Add(argument);
 

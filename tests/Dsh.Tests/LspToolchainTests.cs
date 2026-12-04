@@ -145,6 +145,37 @@ public sealed class LspToolchainTests : IDisposable
         Assert.Equal("fixture 9.9.9", ToolchainVersions.Read(script));
     }
 
+    /**
+     * 一次探测落空不该变成永久的结论: 冷启动或机器繁忙会让第一次读版本失败,
+     * 但工具本身是好的。失败不入缓存, 调用方再问一次就能拿到版本。
+     */
+    [Fact]
+    public void TransientProbeFailure_IsNotCached()
+    {
+        var directory = Folder("transient");
+        var marker = Path.Combine(directory, "attempted");
+        var script = Path.Combine(directory, OperatingSystem.IsWindows() ? "transient-version.cmd" : "transient-version");
+        if (OperatingSystem.IsWindows())
+        {
+            File.WriteAllText(script, $"""
+                @echo off
+                if not exist "{marker}" (
+                  echo x > "{marker}"
+                  exit /b 3
+                )
+                echo fixture 9.9.9
+                """);
+        }
+        else
+        {
+            File.WriteAllText(script, $"#!/bin/sh\nif [ ! -f '{marker}' ]; then : > '{marker}'; exit 3; fi\necho fixture 9.9.9\n");
+            File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        }
+
+        // 第一次退出码非 0(不算版本), 第二次照常报出版本。
+        Assert.Equal("fixture 9.9.9", ToolchainVersions.Read(script));
+    }
+
     private string Folder(string name)
     {
         var directory = Path.Combine(_root, name);
