@@ -8,28 +8,23 @@ namespace Dsh.Fleet;
 public sealed class WslTransport(MachineSpec machine, string? executablePath = null) : IRemoteMachineTransport
 {
     private static readonly TimeSpan ListDistrosTimeout = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan DefaultCommandTimeout = TimeSpan.FromMinutes(10);
+    // Must exceed RemoteDsharpInstaller.ServerDownloadMaxSeconds (900s) + curl retries so slow server downloads complete before transport timeout.
+    internal static readonly TimeSpan DefaultCommandTimeout = TimeSpan.FromMinutes(20);
     private const int UploadBufferSize = 81920;
 
     private readonly string? _executablePath = string.IsNullOrWhiteSpace(executablePath) ? null : executablePath;
 
     public MachineSpec Machine => machine;
 
-    public static bool IsAvailable(string? executablePath = null)
-        => WslExecutable.IsAvailable(executablePath);
-
-    public static string ResolveExecutable(string? executablePath = null)
-        => WslExecutable.Require(executablePath);
-
     public static async Task<IReadOnlyList<string>> ListDistrosAsync(CancellationToken cancellationToken, string? executablePath = null)
     {
-        var startInfo = NewStartInfo(ResolveExecutable(executablePath));
+        var startInfo = NewStartInfo(WslExecutable.Require(executablePath));
         startInfo.ArgumentList.Add("--list");
         startInfo.ArgumentList.Add("--quiet");
         var result = NormalizeFailure(await SshTransport.CaptureProcessAsync(startInfo, cancellationToken, timeout: ListDistrosTimeout).ConfigureAwait(false));
         if (result.ExitCode != 0)
             throw new IOException($"wsl --list 失败: {result.FailureDetail}");
-        return DecodeListOutput(result.StdOut);
+        return WslExecutable.DecodeListOutput(result.StdOut);
     }
 
     internal static IRemoteMachineTransport Create(MachineSpec machine, FleetOptions options) => machine.Kind switch
@@ -75,12 +70,15 @@ public sealed class WslTransport(MachineSpec machine, string? executablePath = n
     }
 
     public string CommandLine(string command)
-        => string.Join(' ', BuildArguments(command).Prepend(WslExecutable.ExecutableName).Select(QuoteWindowsArgument));
+    {
+        var executable = _executablePath ?? WslExecutable.ExecutableName;
+        return string.Join(' ', BuildArguments(command).Prepend(executable).Select(argument => WindowsCommandLine.QuoteArgument(argument)));
+    }
 
     private ProcessStartInfo BuildStartInfo(string command)
     {
         machine.ValidateTransportSettings();
-        var startInfo = NewStartInfo(ResolveExecutable(_executablePath));
+        var startInfo = NewStartInfo(WslExecutable.Require(_executablePath));
         foreach (var argument in BuildArguments(command))
             startInfo.ArgumentList.Add(argument);
         return startInfo;
@@ -99,8 +97,10 @@ public sealed class WslTransport(MachineSpec machine, string? executablePath = n
             arguments.Add("-u");
             arguments.Add(machine.User);
         }
+        // UploadAsync relative paths and deployment scripts assume cwd starts at the Linux home directory (~).
         arguments.Add("--cd");
         arguments.Add("~");
+        // Transport intentionally runs non-login `/bin/sh -c` (unlike WslTool's `bash -lc`) so login banners do not corrupt framed stdio.
         arguments.Add("--exec");
         arguments.Add("/bin/sh");
         arguments.Add("-c");
@@ -133,39 +133,17 @@ public sealed class WslTransport(MachineSpec machine, string? executablePath = n
     /** `wsl.exe` itself often writes service errors to stdout and exits with an HRESULT/negative status while stderr stays empty. */
     private static RemoteProcessResult NormalizeFailure(RemoteProcessResult result)
     {
-        var transportFailed = result.ExitCode is < 0 or > 255;
+        // `wsl.exe` returns negative HRESULT codes (e.g. -1) on Windows host/service failures, whereas 255 can be a normal guest command exit code.
+        var transportFailed = result.ExitCode < 0;
         var stdErr = result.StdErr;
         if (result.ExitCode != 0 && string.IsNullOrWhiteSpace(stdErr) && !string.IsNullOrWhiteSpace(result.StdOut))
             stdErr = result.StdOut;
-        return new RemoteProcessResult(result.ExitCode, result.StdOut, stdErr, transportFailed);
-    }
-
-    /** Quotes Windows command-line arguments so CommandLine strings stay copy-pastable in cmd.exe and PowerShell. */
-    private static string QuoteWindowsArgument(string value)
-    {
-        if (value.Length != 0 && !value.Any(static character => char.IsWhiteSpace(character) || character == '"'))
-            return value;
-        var text = new StringBuilder("\"");
-        var slashes = 0;
-        foreach (var character in value)
+        if (result.ExitCode != 0
+            && stdErr.Contains("Invalid command line option", StringComparison.OrdinalIgnoreCase)
+            && stdErr.Contains("--cd", StringComparison.Ordinal))
         {
-            if (character == '\\')
-            {
-                slashes++;
-                continue;
-            }
-            text.Append('\\', character == '"' ? slashes * 2 + 1 : slashes).Append(character);
-            slashes = 0;
+            stdErr = $"{stdErr.TrimEnd()} (WSL 2.0+ is required; update with `wsl.exe --update` from an elevated prompt)";
         }
-        return text.Append('\\', slashes * 2).Append('"').ToString();
-    }
-
-    /** `wsl.exe --list --quiet` historically writes UTF-16LE with a BOM even when read as UTF-8, leaving NUL/BOM bytes between characters. */
-    private static string[] DecodeListOutput(string output)
-    {
-        var normalized = output.Replace("\0", "", StringComparison.Ordinal).Replace("\uFEFF", "", StringComparison.Ordinal);
-        return [.. normalized
-            .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Where(line => line.Length > 0)];
+        return new RemoteProcessResult(result.ExitCode, result.StdOut, stdErr, transportFailed);
     }
 }

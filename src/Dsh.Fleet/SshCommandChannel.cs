@@ -4,7 +4,7 @@ using Dsh.Transport;
 
 namespace Dsh.Fleet;
 
-/** Internal process lease for the host handshake; never exposed as a second raw web/relay API. */
+/** Internal process lease shared by SSH and WSL host handshakes; never exposed as a second raw web/relay API. */
 internal sealed class SshCommandChannel : IDisposable
 {
     private const int HandshakeBannerLimit = 512;
@@ -49,7 +49,7 @@ internal sealed class SshCommandChannel : IDisposable
         }
     }
 
-    /** Captures initial stdout bytes only until handshake succeeds, surfacing plain-text startup errors like wsl.exe's stdout messages. */
+    /** Captures initial stdout bytes only until handshake succeeds across both SSH and WSL sessions, surfacing plain-text startup errors like wsl.exe's stdout messages. */
     private sealed class HandshakePreviewStream(Stream inner, int limit) : Stream
     {
         private readonly object _gate = new();

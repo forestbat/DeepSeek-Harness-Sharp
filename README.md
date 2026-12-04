@@ -205,6 +205,11 @@ fleet:
       user: dev
       auth: key            # agent | key | password
       keyPath: ~/.ssh/id_ed25519
+    - name: local-wsl
+      kind: wsl            # 仅 Windows 客户端可用
+      wslDistro: Ubuntu-24.04
+      user: dev
+      remotePath: ~/repos
   deploy:
     autoDeploy: true
 
@@ -344,7 +349,7 @@ scripts:
 已启动的本机运行时可以直接连接，需要启动、停止或重启时使用页面上的操作。
 切换页面后可以回来继续查看同一个连接，退出工作台会解除附着，运行时和已启动的任务继续运行。
 
-在 **机器 → 机器管理** 中管理使用 SSH 或 SSH-over-Iroh 的 DSH Host，包括会话和机器配置。
+在 **机器 → 机器管理** 中管理使用 SSH、SSH-over-Iroh 或本地 WSL（Windows）的 DSH Host，包括会话和机器配置。
 跨机协作通过本机运行时的版本 1 控制接口访问 Iroh 对端，管理协作空间、成员和服务授权。
 要访问远端服务，两端需要加入同一个空间，调用方需获得相应授权，对端需开放对应资源。
 例如，文件服务使用 `ROOT:/path`，其中 `ROOT` 是对端开放的目录名称。

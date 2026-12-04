@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using Dsh.Boot;
 using Dsh.Fleet;
 using Dsh.RemoteHost;
+using Dsh.Runtime;
 
 namespace Dsh.Tests;
 
@@ -64,6 +65,8 @@ public sealed class WslFleetTests : IDisposable
 
         Assert.Equal("wsl.exe --cd ~ --exec /bin/sh -c \"echo ok\"", new WslTransport(defaultMachine).CommandLine("echo ok"));
         Assert.Equal("wsl.exe -d Ubuntu-24.04 -u alice --cd ~ --exec /bin/sh -c \"echo 'hi'\"", new WslTransport(namedMachine).CommandLine("echo 'hi'"));
+        Assert.Equal("\"C:\\Program Files\\WSL\\wsl.exe\" -d Ubuntu-24.04 -u alice --cd ~ --exec /bin/sh -c \"echo ok\"",
+            new WslTransport(namedMachine, @"C:\Program Files\WSL\wsl.exe").CommandLine("echo ok"));
     }
 
     [Fact]
@@ -111,12 +114,27 @@ public sealed class WslFleetTests : IDisposable
         Assert.Equal(("wsl", DoctorOutcome.Failed), (missingCheck.Name, missingCheck.Outcome));
         Assert.Contains("WSL is not installed", missingCheck.Detail, StringComparison.Ordinal);
 
-        if (OperatingSystem.IsWindows())
-            return;
-
-        var errorShim = Path.Combine(_root, "wsl-stdout-error.sh");
-        File.WriteAllText(errorShim, "#!/bin/sh\nprintf 'Wsl/Service/WSL_E_DISTRO_NOT_FOUND\\n'\nexit 1\n");
-        File.SetUnixFileMode(errorShim, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var errorShim = CreatePlatformShim(
+            _root,
+            "wsl-stdout-error",
+            cmdBody: """
+                @echo off
+                if "%~1"=="--list" (
+                  echo Ubuntu-24.04
+                  exit /b 0
+                )
+                echo Wsl/Service/WSL_E_DISTRO_NOT_FOUND
+                exit /b 1
+                """,
+            shBody: """
+                #!/bin/sh
+                if [ "${1:-}" = "--list" ] && [ "${2:-}" = "--quiet" ]; then
+                  printf 'Ubuntu-24.04\n'
+                  exit 0
+                fi
+                printf 'Wsl/Service/WSL_E_DISTRO_NOT_FOUND\n'
+                exit 1
+                """);
 
         var machine = MachineSpec.Wsl("missing-distro", "NonExistent");
         var transport = new WslTransport(machine, errorShim);
@@ -138,6 +156,149 @@ public sealed class WslFleetTests : IDisposable
             new FleetOptions { WslExecutablePath = errorShim, ClientName = "test" },
             Ct));
         Assert.Contains("WSL_E_DISTRO_NOT_FOUND", linkError.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task WslTransport_NormalizeFailure_TreatsOnlyNegativeExitCodesAsTransportFailed_AndTranslatesUnsupportedCd()
+    {
+        var flag255 = Path.Combine(_root, "mode-255.flag");
+        var flagLegacy = Path.Combine(_root, "mode-legacy.flag");
+        var shim = CreatePlatformShim(
+            _root,
+            "wsl-exit-codes",
+            cmdBody: $"""
+                @echo off
+                if exist "{flag255}" (
+                  echo guest command exited 255>&2
+                  exit /b 255
+                )
+                if exist "{flagLegacy}" (
+                  echo Invalid command line option: --cd
+                  exit /b 1
+                )
+                echo Wsl/Service/E_FAIL
+                exit /b -1
+                """,
+            shBody: $"""
+                #!/bin/sh
+                if [ -f {RemoteShell.Quote(flag255)} ]; then
+                  printf 'guest command exited 255\n' >&2
+                  exit 255
+                fi
+                if [ -f {RemoteShell.Quote(flagLegacy)} ]; then
+                  printf 'Invalid command line option: --cd\n'
+                  exit 1
+                fi
+                printf 'Wsl/Service/E_FAIL\n'
+                exit 255
+                """);
+
+        var machine = MachineSpec.Wsl("wsl-codes", "Ubuntu-24.04");
+        var transport = new WslTransport(machine, shim);
+
+        await File.WriteAllTextAsync(flag255, "1", Ct);
+        var exit255 = await transport.CaptureAsync("exit 255", Ct);
+        Assert.Equal(255, exit255.ExitCode);
+        Assert.False(exit255.TransportFailed);
+        File.Delete(flag255);
+
+        await File.WriteAllTextAsync(flagLegacy, "1", Ct);
+        var legacy = await transport.CaptureAsync("true", Ct);
+        Assert.False(legacy.TransportFailed);
+        Assert.Contains("wsl.exe --update", legacy.FailureDetail, StringComparison.Ordinal);
+        File.Delete(flagLegacy);
+
+        if (OperatingSystem.IsWindows())
+        {
+            var neg = await transport.CaptureAsync("true", Ct);
+            Assert.True(neg.ExitCode < 0, $"Expected negative exit code, saw {neg.ExitCode}");
+            Assert.True(neg.TransportFailed);
+        }
+    }
+
+    [Fact]
+    public async Task WslExecutable_ProbeAndDoctor_RejectsEmptyDistros_AndNonWindowsRequireGivesPlatformMessage()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            var nonWin = Assert.Throws<InvalidOperationException>(() => WslExecutable.Require());
+            Assert.Contains("Windows", nonWin.Message, StringComparison.Ordinal);
+            var nonWinProbe = WslExecutable.Probe();
+            Assert.False(nonWinProbe.Available);
+            Assert.Contains("Windows", nonWinProbe.Reason, StringComparison.Ordinal);
+        }
+
+        var emptyShim = CreatePlatformShim(
+            _root,
+            "wsl-empty-distros",
+            cmdBody: "@echo off\r\nexit /b 0\r\n",
+            shBody: "#!/bin/sh\nexit 0\n");
+
+        var probe = WslExecutable.Probe(emptyShim);
+        Assert.False(probe.Available);
+        Assert.Contains("no installed distributions", probe.Reason, StringComparison.Ordinal);
+        Assert.False(WslExecutable.IsAvailable(emptyShim));
+
+        var doctorChecks = await FleetDoctor.CheckAsync(MachineSpec.Wsl("wsl-no-distro"), new FleetOptions { WslExecutablePath = emptyShim }, Ct);
+        var doctorCheck = Assert.Single(doctorChecks);
+        Assert.Equal(("wsl", DoctorOutcome.Failed), (doctorCheck.Name, doctorCheck.Outcome));
+        Assert.Contains("no installed distributions", doctorCheck.Detail, StringComparison.Ordinal);
+
+        var stubFailShim = CreatePlatformShim(
+            _root,
+            "wsl-stub-fail",
+            cmdBody: "@echo off\r\necho Windows Subsystem for Linux has no installed distributions.\r\nexit /b 1\r\n",
+            shBody: "#!/bin/sh\nprintf 'Windows Subsystem for Linux has no installed distributions.\\n'\nexit 1\n");
+
+        var stubProbe = WslExecutable.Probe(stubFailShim);
+        Assert.False(stubProbe.Available);
+        Assert.Contains("WSL is not ready", stubProbe.Reason, StringComparison.Ordinal);
+        Assert.Contains("no installed distributions", stubProbe.Reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task WslTransport_CommandTimeoutExceedsServerDownloadBudget_AndAutoModeFallsBack()
+    {
+        Assert.True(WslTransport.DefaultCommandTimeout > TimeSpan.FromSeconds(RemoteDsharpInstaller.ServerDownloadMaxSeconds));
+        Assert.Contains($"--max-time {RemoteDsharpInstaller.ServerDownloadMaxSeconds}",
+            RemoteDsharpInstaller.BuildServerDownloadScript(new DeploySettings(), "linux-x64", ""),
+            StringComparison.Ordinal);
+
+        var store = new MachineStore(new HarnessHome(_root));
+        await File.WriteAllTextAsync(store.FilePath, "fleet:\n  machines:\n    - name: bad-wsl\n      kind: wsl\n      wslDistro: \"bad\\nname\"\n", Ct);
+        Assert.Throws<InvalidOperationException>(() => store.Load());
+
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("POSIX shell shim only");
+            return;
+        }
+
+        var wslHome = Directory.CreateDirectory(Path.Combine(_root, "wsl-auto-home")).FullName;
+        var harness = TempTree.CreateSocketDirectory("wsla");
+        try
+        {
+            var shim = CreateWslShim(_root, wslHome);
+            var machine = MachineSpec.Wsl("wsl-auto", "Ubuntu-24.04", harnessHome: harness);
+            var transport = WslTransport.Create(machine, new FleetOptions { WslExecutablePath = shim });
+            var rid = RuntimeInformation.RuntimeIdentifier;
+
+            var deployed = await new RemoteDsharpInstaller(transport).EnsureAsync(
+                new DeploySettings
+                {
+                    Via = DownloadVia.Auto,
+                    ReleaseBaseUrl = "http://127.0.0.1:1/unreachable",
+                },
+                null,
+                Ct,
+                (_, targetRid, _) => CreateFakeDsharpArchiveAsync(_root, targetRid));
+            Assert.False(deployed.AlreadyPresent);
+            Assert.Equal(Path.Combine(wslHome, ".dsharp", rid, "dsharp"), deployed.CommandPath);
+        }
+        finally
+        {
+            TempTree.Delete(harness);
+        }
     }
 
     [Fact]
@@ -250,6 +411,21 @@ public sealed class WslFleetTests : IDisposable
             RealHostProcesses.KillAll(harness);
             TempTree.Delete(harness);
         }
+    }
+
+    private static string CreatePlatformShim(string root, string name, string cmdBody, string shBody)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            var cmdPath = Path.Combine(root, $"{name}.cmd");
+            File.WriteAllText(cmdPath, cmdBody.Replace("\r\n", "\n", StringComparison.Ordinal).Replace("\n", "\r\n", StringComparison.Ordinal));
+            return cmdPath;
+        }
+
+        var shPath = Path.Combine(root, $"{name}.sh");
+        File.WriteAllText(shPath, shBody);
+        File.SetUnixFileMode(shPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        return shPath;
     }
 
     private static string CreateWslShim(string root, string wslHome, string? logFile = null)

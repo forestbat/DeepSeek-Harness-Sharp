@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using Dsh.Core;
+using Dsh.Runtime;
 
 namespace Dsh.Ide.Launch;
 
@@ -90,19 +91,7 @@ public static class EditorTemplates
     public static string QuotePosix(string value) => $"'{value.Replace("'", "'\\''")}'";
     public static string QuotePowerShell(string value) => $"'{value.Replace("'", "''")}'";
     public static string QuoteWindowsArgument(string value)
-    {
-        var result = new StringBuilder("\"");
-        var slashes = 0;
-        foreach (var character in value)
-        {
-            if (character == '\\') { slashes++; continue; }
-            if (character == '"') { result.Append('\\', slashes * 2 + 1); result.Append('"'); }
-            else { result.Append('\\', slashes); result.Append(character); }
-            slashes = 0;
-        }
-        result.Append('\\', slashes * 2);
-        return result.Append('"').ToString();
-    }
+        => WindowsCommandLine.QuoteArgument(value, alwaysQuote: true);
     public static string QuoteCmdArgument(string value, string percentVariable)
     {
         if (value.IndexOfAny(['\0', '\r', '\n']) >= 0) throw new ArgumentException("Batch arguments cannot contain control characters.");

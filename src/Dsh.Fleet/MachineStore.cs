@@ -68,7 +68,11 @@ public sealed class MachineStore(HarnessHome home) : IMachineCatalog
     {
         var config = new FleetConfig([.. fleet.Machines.Select(FromSettings)], FromSettings(fleet.Deploy), FromSettings(fleet.ReconnectMaxAttempts));
         foreach (var machine in config.Machines)
+        {
             ValidateOutboundTunnel(machine);
+            if (machine.IsWsl)
+                machine.ValidateTransportSettings();
+        }
         return config;
     }
 

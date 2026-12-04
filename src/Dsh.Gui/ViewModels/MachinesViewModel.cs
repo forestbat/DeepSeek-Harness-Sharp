@@ -418,7 +418,12 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
         else
             Editor = null;
         if (value is not null && !value.IsImplicit && value.Spec.IsWsl && WslAvailable)
-            _ = RefreshWslDistrosAsync();
+        {
+            if (_cachedWslDistros is { } cachedDistros)
+                Editor?.SetWslDistros(cachedDistros);
+            else
+                _ = RefreshWslDistrosAsync();
+        }
         RefreshFromFleet();
     }
 
@@ -446,6 +451,7 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
             var distros = await administration.ListWslDistrosAsync(current.Token);
             if (current.IsCancellationRequested)
                 return;
+            _cachedWslDistros = distros;
             OnUi(() =>
             {
                 if (!current.IsCancellationRequested && ReferenceEquals(Editor, editor))
@@ -471,6 +477,7 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
     }
 
     private CancellationTokenSource? _wslRefresh;
+    private IReadOnlyList<string>? _cachedWslDistros;
 
     [RelayCommand]
     private Task SaveAsync() => RunAsync(() =>
@@ -581,7 +588,12 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
             IrohExecutablePath = kind == MachineKinds.Iroh ? IrohExecutable ?? "" : "",
         };
         if (kind == MachineKinds.Wsl && WslAvailable)
-            _ = RefreshWslDistrosAsync();
+        {
+            if (_cachedWslDistros is { } cachedDistros)
+                Editor.SetWslDistros(cachedDistros);
+            else
+                _ = RefreshWslDistrosAsync();
+        }
     }
 
     [RelayCommand]

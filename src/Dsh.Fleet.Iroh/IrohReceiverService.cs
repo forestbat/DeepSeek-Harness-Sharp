@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Security;
 using System.Text;
 using System.Xml.Linq;
+using Dsh.Runtime;
 
 namespace Dsh.Fleet.Iroh;
 
@@ -231,7 +232,7 @@ public static partial class IrohReceiver
         {
             var sid = System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value ?? throw new IOException("Cannot resolve the current Windows user.");
             var command = SecurityElement.Escape(executable);
-            var args = SecurityElement.Escape(string.Join(' ', arguments.Select(QuoteWindows)));
+            var args = SecurityElement.Escape(string.Join(' ', arguments.Select(argument => WindowsCommandLine.QuoteArgument(argument, alwaysQuote: true))));
             var text = $"<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId></LogonTrigger></Triggers><Principals><Principal id=\"Author\"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Enabled>true</Enabled><RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure></Settings><Actions Context=\"Author\"><Exec><Command>{command}</Command><Arguments>{args}</Arguments></Exec></Actions></Task>";
             await File.WriteAllTextAsync(TaskPath, text, Encoding.Unicode, cancellationToken).ConfigureAwait(false);
             await RequireCommandAsync("schtasks.exe", ["/Create", "/TN", name, "/XML", TaskPath, "/F"], cancellationToken).ConfigureAwait(false);
@@ -289,22 +290,5 @@ public static partial class IrohReceiver
 
         private static string QuoteSystemd(string value)
             => $"\"{value.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("\"", "\\\"", StringComparison.Ordinal).Replace("%", "%%", StringComparison.Ordinal).Replace("$", "$$", StringComparison.Ordinal).Replace("\n", "\\n", StringComparison.Ordinal).Replace("\r", "\\r", StringComparison.Ordinal)}\"";
-
-        private static string QuoteWindows(string value)
-        {
-            var builder = new StringBuilder("\"");
-            var slashes = 0;
-            foreach (var c in value)
-            {
-                if (c == '\\')
-                    slashes++;
-                else
-                {
-                    builder.Append('\\', c == '"' ? slashes * 2 + 1 : slashes).Append(c);
-                    slashes = 0;
-                }
-            }
-            return builder.Append('\\', slashes * 2).Append('"').ToString();
-        }
     }
 }

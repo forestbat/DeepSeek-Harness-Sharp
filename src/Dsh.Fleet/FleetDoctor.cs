@@ -29,6 +29,15 @@ public static class FleetDoctor
             DoctorCheck reach;
             try
             {
+                if (machine.IsWsl && transport is null)
+                {
+                    var probe = WslExecutable.Probe(options.WslExecutablePath);
+                    if (!probe.Available)
+                    {
+                        checks.Add(new DoctorCheck("wsl", DoctorOutcome.Failed, probe.Reason ?? "WSL is not ready."));
+                        return checks;
+                    }
+                }
                 transport ??= WslTransport.Create(machine, options);
                 reach = machine.IsWsl
                     ? await CheckWslAsync(machine, transport, cancellationToken).ConfigureAwait(false)

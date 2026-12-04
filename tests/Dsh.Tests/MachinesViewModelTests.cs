@@ -380,12 +380,39 @@ public sealed class MachinesViewModelTests : IDisposable
         Assert.False(unavailable.WslAvailable);
         Assert.False(unavailable.NewWslCommand.CanExecute(null));
 
-        if (OperatingSystem.IsWindows())
-            return;
+        var emptyDistroShim = CreateWslShim("wsl-vm-empty", "@echo off\r\nexit /b 0\r\n", "#!/bin/sh\nexit 0\n");
+        var emptyVm = new MachinesViewModel(new FleetWorkspaceServices(store, new FleetOptions { WslExecutablePath = emptyDistroShim }));
+        emptyVm.Load();
+        Assert.False(emptyVm.WslAvailable);
+        Assert.False(emptyVm.NewWslCommand.CanExecute(null));
 
-        var shim = Path.Combine(_home, "wsl-vm-shim.sh");
-        File.WriteAllText(shim, "#!/bin/sh\nif [ \"${1:-}\" = \"--list\" ]; then printf 'Ubuntu-24.04\\nArch\\n'; fi\n");
-        File.SetUnixFileMode(shim, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var listLog = Path.Combine(_home, "wsl-list.log");
+        var failFlag = Path.Combine(_home, "wsl-vm-fail.flag");
+        var shim = CreateWslShim(
+            "wsl-vm-shim",
+            $$"""
+                @echo off
+                echo listed>>"{{listLog}}"
+                if exist "{{failFlag}}" (
+                  echo Wsl/Service/WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED
+                  exit /b 1
+                )
+                if "%~1"=="--list" (
+                  echo Ubuntu-24.04
+                  echo Arch
+                )
+                """,
+            $$"""
+                #!/bin/sh
+                printf 'listed\n' >> '{{listLog}}'
+                if [ -f '{{failFlag}}' ]; then
+                  printf 'Wsl/Service/WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED\n'
+                  exit 1
+                fi
+                if [ "${1:-}" = "--list" ]; then
+                  printf 'Ubuntu-24.04\nArch\n'
+                fi
+                """);
 
         var viewModel = new MachinesViewModel(new FleetWorkspaceServices(store, new FleetOptions { WslExecutablePath = shim }));
         viewModel.Load();
@@ -399,6 +426,7 @@ public sealed class MachinesViewModelTests : IDisposable
 
         await viewModel.RefreshWslDistrosCommand.ExecuteAsync(null);
         Assert.Equal(["Ubuntu-24.04", "Arch"], viewModel.Editor.WslDistros);
+        var countBeforeSave = File.ReadAllLines(listLog).Length;
 
         viewModel.Editor.Name = "wsl-ubuntu";
         viewModel.Editor.SelectedWslDistro = "Ubuntu-24.04";
@@ -412,15 +440,28 @@ public sealed class MachinesViewModelTests : IDisposable
         Assert.Equal((MachineKinds.Wsl, "wsl-ubuntu", "Ubuntu-24.04", "dev", "~/repos", "~/.dsh-wsl"),
             (saved.Kind, saved.Name, saved.WslDistro, saved.User, saved.RemotePath, saved.HarnessHome));
         Assert.Equal("WSL", viewModel.Machines.Single(row => row.Name == "wsl-ubuntu").KindText);
+        // Cached distros prevent Save -> Load -> Selected from re-spawning wsl.exe --list.
+        Assert.Equal(countBeforeSave, File.ReadAllLines(listLog).Length);
 
-        var failingShim = Path.Combine(_home, "wsl-vm-fail.sh");
-        File.WriteAllText(failingShim, "#!/bin/sh\nprintf 'Wsl/Service/WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED\\n'\nexit 1\n");
-        File.SetUnixFileMode(failingShim, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        var failingVm = new MachinesViewModel(new FleetWorkspaceServices(store, new FleetOptions { WslExecutablePath = failingShim }));
-        failingVm.Load();
-        await failingVm.RefreshWslDistrosCommand.ExecuteAsync(null);
-        Assert.True(failingVm.StatusIsError);
-        Assert.Contains("WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED", failingVm.Status, StringComparison.Ordinal);
+        File.WriteAllText(failFlag, "1");
+        await viewModel.RefreshWslDistrosCommand.ExecuteAsync(null);
+        Assert.True(viewModel.StatusIsError);
+        Assert.Contains("WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED", viewModel.Status, StringComparison.Ordinal);
+    }
+
+    private string CreateWslShim(string name, string cmdBody, string shBody)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            var path = Path.Combine(_home, $"{name}.cmd");
+            File.WriteAllText(path, cmdBody.Replace("\r\n", "\n", StringComparison.Ordinal).Replace("\n", "\r\n", StringComparison.Ordinal));
+            return path;
+        }
+
+        var shPath = Path.Combine(_home, $"{name}.sh");
+        File.WriteAllText(shPath, shBody);
+        File.SetUnixFileMode(shPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        return shPath;
     }
 
     private static void Fill(MachineEditorViewModel editor, string name, string auth)
