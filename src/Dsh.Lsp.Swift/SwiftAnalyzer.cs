@@ -32,7 +32,8 @@ public sealed class SwiftAnalyzer(SwiftOptions options)
                 : "no 'swiftc' found: check the project, PATH, or a known install location";
         }
 
-        return Sdk() is null
+        // 只有 Windows 需要显式给 -sdk: 其他平台由 swiftc 自己找标准库。
+        return OperatingSystem.IsWindows() && Sdk() is null
             ? "swiftc was found but its platform SDK was not: set sdkPath to the Windows SDK directory"
             : null;
     }
