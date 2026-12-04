@@ -354,6 +354,19 @@ public sealed class SubprocessService : Service, IDisposable
 
     private static readonly Regex SensitiveEnvPattern = new("KEY|PASSWORD|SECRET|TOKEN", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    /**
+     * 本进程注册过 MSBuild 时(例如 C# adapter 用 MSBuildLocator 注册了某一版 SDK), 它会把那一版 SDK 的路径
+     * 写进这几个变量。子进程继承后就把自己的 SDK 固定成同一版: dotnet-script 的 restore 于是用旧 SDK 的
+     * targets 去还原新 TFM 的脚本项目, 直接失败(NETSDK1045)。脚本与语言服务器必须各自解析自己的 SDK。
+     */
+    private static readonly HashSet<string> HostedMsBuildEnvNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "MSBUILD_EXE_PATH",
+        "MSBuildSDKsPath",
+        "MSBUILD_SDK_RESOLVER_CLI_DIR",
+        "MSBuildExtensionsPath",
+    };
+
     /** 没有存储配置(独立组合/单元测试)时溢出的落点, 与历史位置一致。 */
     private const string FallbackSpillDirectoryName = "dsh-spill";
     private readonly List<SubprocessHandle> _running = [];
@@ -373,6 +386,7 @@ public sealed class SubprocessService : Service, IDisposable
         foreach (var key in Environment.GetEnvironmentVariables().Keys.Cast<string>())
         {
             if (SensitiveEnvPattern.IsMatch(key)) continue;
+            if (HostedMsBuildEnvNames.Contains(key)) continue;
             if (key.StartsWith(DshEnvPrefix, StringComparison.OrdinalIgnoreCase)) continue;
             if (Environment.GetEnvironmentVariable(key) is { } value)
                 env[key] = value;

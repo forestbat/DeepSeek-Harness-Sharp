@@ -47,6 +47,14 @@
     <Project Path="src/Dsh.Llm.OpenAi/Dsh.Llm.OpenAi.csproj" />
     <Project Path="src/Dsh.Llm/Dsh.Llm.csproj" />
     <Project Path="src/Dsh.Lsp/Dsh.Lsp.csproj" />
+    <Project Path="src/Dsh.Lsp.CSharp/Dsh.Lsp.CSharp.csproj" />
+    <Project Path="src/Dsh.Lsp.Python/Dsh.Lsp.Python.csproj" />
+    <Project Path="src/Dsh.Lsp.TypeScript/Dsh.Lsp.TypeScript.csproj" />
+    <Project Path="src/Dsh.Lsp.Go/Dsh.Lsp.Go.csproj" />
+    <Project Path="src/Dsh.Lsp.Java/Dsh.Lsp.Java.csproj" />
+    <Project Path="src/Dsh.Lsp.Clang/Dsh.Lsp.Clang.csproj" />
+    <Project Path="src/Dsh.Lsp.PowerShell/Dsh.Lsp.PowerShell.csproj" />
+  <Project Path="src/Dsh.Lsp.Swift/Dsh.Lsp.Swift.csproj" />
     <Project Path="src/Dsh.Ma2a/Dsh.Ma2a.csproj" />
     <Project Path="src/Dsh.Ma2a.Tools/Dsh.Ma2a.Tools.csproj" />
     <Project Path="src/Dsh.Mcp/Dsh.Mcp.csproj" />

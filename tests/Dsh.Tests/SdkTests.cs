@@ -14,6 +14,9 @@ namespace Dsh.Tests;
 
 public sealed class SdkTests
 {
+    /** 组合整个插件目录(含各语言 adapter 的探测)要按加载时间给预算, 与传输层的 5 秒不是一回事。 */
+    private const int CompositionTimeoutMilliseconds = 60_000;
+
     /** 零配置不兜底后,SDK 测试需要显式 provider 配置;baseUrl 指向回环端口避免真实网络请求。 */
     private static void WriteProviderSettings(string home)
     {
@@ -262,7 +265,7 @@ public sealed class SdkTests
         TempTree.DeleteOnce(home);
     }
 
-    [Fact(Timeout = 5000)]
+    [Fact(Timeout = CompositionTimeoutMilliseconds)]
     public async Task SdkServer_ShutdownWaitsForCancelledPromptBeforeReleasingSession()
     {
         var home = Path.Combine(AppContext.BaseDirectory, "sdk-test-home", Guid.NewGuid().ToString("N"));
@@ -346,7 +349,7 @@ public sealed class SdkTests
         TempTree.DeleteOnce(home);
     }
 
-    [Fact(Timeout = 5000)]
+    [Fact(Timeout = CompositionTimeoutMilliseconds)]
     public async Task SdkServer_AcceptsTsWireInitializeRequest()
     {
         var home = Path.Combine(AppContext.BaseDirectory, "sdk-test-home", Guid.NewGuid().ToString("N"));

@@ -1,10 +1,8 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dsh.Agent;
-using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Runtime;
-using Dsh.Workspace;
 
 namespace Dsh.Fleet;
 
@@ -17,17 +15,17 @@ public sealed class FleetSessionTools : IDisposable
     public const string SessionsTool = "machine_sessions";
     public const string SendTool = "machine_send_message";
 
-    private const int MaxListedSessions = 40;
-
     private readonly Func<IWorkspaceClient> _connect;
+    private readonly SessionToolSettings _settings;
     private readonly IReadOnlyList<IDisposable> _registrations;
     private readonly Lock _gate = new();
     private IWorkspaceClient? _client;
     private bool _disposed;
 
-    public FleetSessionTools(Context ctx, Func<IWorkspaceClient> connect)
+    public FleetSessionTools(Context ctx, SessionToolSettings settings, Func<IWorkspaceClient> connect)
     {
         _connect = connect;
+        _settings = settings;
         var tools = ctx.Get<ToolRuntime>(ToolRuntime.ServiceName)
             ?? throw new InvalidOperationException("tool runtime is not available");
         // fleet 的 ssh 通道要外挂 ssh 程序; Android 上没有, 别把用不了的工具摆给模型看。
@@ -82,17 +80,22 @@ public sealed class FleetSessionTools : IDisposable
             var name = target.Machine.Name;
             try
             {
-                var lease = await target.WaitConnectedAsync(cancellationToken).ConfigureAwait(false);
-                var sessions = await lease.Client.ListSessionsAsync(cancellationToken).ConfigureAwait(false);
+                var lease = await LeaseAsync(target, cancellationToken).ConfigureAwait(false);
+                if (lease is not { } connected)
+                {
+                    lines.Add($"{name} · 不可用 · {Status(target)}");
+                    continue;
+                }
+                var sessions = await connected.Client.ListSessionsAsync(cancellationToken).ConfigureAwait(false);
                 lines.Add(sessions.Count == 0
                     ? $"{name} · 已连接 · 没有会话"
                     : $"{name} · 已连接 · {sessions.Count} 个会话");
                 lines.AddRange(sessions
                     .OrderByDescending(session => session.LastActivityAt)
-                    .Take(MaxListedSessions)
+                    .Take(_settings.ListLimit)
                     .Select(session => $"  {session.SessionId} · {session.Title ?? session.Cwd} · {session.Status}"));
             }
-            catch (Exception error) when (error is not OperationCanceledException)
+            catch (Exception error) when (!cancellationToken.IsCancellationRequested)
             {
                 lines.Add($"{name} · 不可用 · {error.Message}");
             }
@@ -108,16 +111,54 @@ public sealed class FleetSessionTools : IDisposable
             return ToolAnswer.Failure("需要要发送的 text");
         var client = await ClientAsync(cancellationToken).ConfigureAwait(false);
         var target = Find(client, machine);
-        var lease = await target.WaitConnectedAsync(cancellationToken).ConfigureAwait(false);
+        var lease = await LeaseAsync(target, cancellationToken).ConfigureAwait(false);
+        if (lease is not { } connected)
+            return ToolAnswer.Failure($"{target.Machine.Name} 未连接: {Status(target)}");
         var session = sessionId is { Length: > 0 }
             ? sessionId
-            : (await lease.Client.CreateSessionAsync(cwd is { Length: > 0 } ? cwd : target.Info?.HomeRoot ?? "", cancellationToken).ConfigureAwait(false)).SessionId;
-        await lease.Client.SendMessageAsync(session, text, [], cancellationToken).ConfigureAwait(false);
+            : (await connected.Client.CreateSessionAsync(cwd is { Length: > 0 } ? cwd : target.Info?.HomeRoot ?? "", cancellationToken).ConfigureAwait(false)).SessionId;
+        await connected.Client.SendMessageAsync(session, text, [], cancellationToken).ConfigureAwait(false);
         return ToolAnswer.Success($"已发送到 {target.Machine.Name}/{session}");
     }
 
     private static IWorkspaceMachine Find(IWorkspaceClient client, string machine)
         => client.Find(machine) ?? throw new InvalidOperationException($"没有这台机器: {machine}; 先用 {SessionsTool} 看看有哪些机器");
+
+    /**
+     * 已经停下重试的机器直接按状态报告, 别再替它放行一轮重连; 正在连的机器也只等一个上限。
+     * 否则一次列会话会被一台连不上的机器挂到调用方取消为止。
+     */
+    private async Task<WorkspaceHostLease?> LeaseAsync(IWorkspaceMachine target, CancellationToken cancellationToken)
+    {
+        if (target.State == MachineConnectionState.Offline)
+            return null;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(_settings.ConnectWait);
+        try
+        {
+            return await target.WaitConnectedAsync(deadline.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+    }
+
+    private static string Status(IWorkspaceMachine target)
+    {
+        var state = target.State switch
+        {
+            MachineConnectionState.Offline => "离线",
+            MachineConnectionState.Connecting => "连接中",
+            MachineConnectionState.Reconnecting => "重连中",
+            MachineConnectionState.Deploying => "部署中",
+            _ => target.State.ToString(),
+        };
+        // 一条机器一行: 底层错误自带换行, 直接拼进去会把列表截断成几行。
+        return target.Detail is { Length: > 0 } detail
+            ? $"{state} · {string.Join(' ', detail.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))}"
+            : state;
+    }
 
     private async Task<IWorkspaceClient> ClientAsync(CancellationToken cancellationToken)
     {
@@ -127,8 +168,22 @@ public sealed class FleetSessionTools : IDisposable
             ObjectDisposedException.ThrowIf(_disposed, this);
             client = _client ??= Start();
         }
-        await client.WaitSettledAsync(cancellationToken).ConfigureAwait(false);
+        await SettleAsync(client, cancellationToken).ConfigureAwait(false);
         return client;
+    }
+
+    /** 首轮建连只等一个上限: 一台连不上的机器不该让所有机器陪它一起等; 到点就按各机当前状态报告。 */
+    private async Task SettleAsync(IWorkspaceClient client, CancellationToken cancellationToken)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(_settings.ConnectWait);
+        try
+        {
+            await client.WaitSettledAsync(deadline.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+        }
     }
 
     private IWorkspaceClient Start()
