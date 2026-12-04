@@ -179,10 +179,11 @@ public sealed partial class FabricRemoteViewModel(Func<FabricClient> client) : O
             while (true)
             {
                 reading = session.ReadAsync(exchanging.Token);
-                if (!sending.IsCompletedSuccessfully)
+                if (!sending.IsCompletedSuccessfully && !IsInterruptedSend(sending))
                 {
                     await Task.WhenAny(reading, sending);
-                    if (!reading.IsCompleted && !session.IsTerminal) await sending;
+                    if (!reading.IsCompleted && !session.IsTerminal && sending.IsFaulted && !IsInterruptedSend(sending))
+                        await sending;
                 }
                 var frame = await reading;
                 reading = null;
@@ -205,6 +206,12 @@ public sealed partial class FabricRemoteViewModel(Func<FabricClient> client) : O
             catch (Exception) when (exchanging.IsCancellationRequested) { }
         }
     }
+
+    private static bool IsInterruptedSend(Task sending)
+        => sending.IsFaulted
+            && sending.Exception?.GetBaseException() is System.Net.Sockets.SocketException
+                or ObjectDisposedException
+                or (IOException and not FileNotFoundException and not DirectoryNotFoundException);
 
     private async Task ReceiveDataAsync(FabricServiceFrame frame, Stream? output, bool decodeAgentEvents, CancellationToken cancellationToken)
     {

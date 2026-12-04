@@ -111,13 +111,31 @@ internal static class FabricLengthPrefixedFrame
         CancellationToken cancellationToken)
     {
         var buffer = new byte[65_545];
+        var localClosed = false;
         try
         {
             while (true)
             {
-                var read = await localStream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
-                if (read == 0)
+                int read;
+                try
+                {
+                    read = await localStream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+                }
+                catch (IOException)
+                {
+                    localClosed = true;
                     break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    localClosed = true;
+                    break;
+                }
+                if (read == 0)
+                {
+                    localClosed = true;
+                    break;
+                }
                 await remoteStream.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
             }
         }
@@ -128,9 +146,12 @@ internal static class FabricLengthPrefixedFrame
         {
             try { await remoteStream.FinishSendAsync(CancellationToken.None).ConfigureAwait(false); }
             catch { }
-            // Once the local client disconnects, downstream can no longer deliver frames; cancel so the remote stream closes immediately.
-            try { await relayCts.CancelAsync().ConfigureAwait(false); }
-            catch (ObjectDisposedException) { }
+            // Cancel downstream only when the local side closed; if the remote closed upstream after an early unary Outcome, let downstream finish draining.
+            if (localClosed)
+            {
+                try { await relayCts.CancelAsync().ConfigureAwait(false); }
+                catch (ObjectDisposedException) { }
+            }
         }
     }
 
