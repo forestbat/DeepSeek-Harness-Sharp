@@ -45,6 +45,21 @@ public sealed class FleetSessionToolsTests
         Assert.Contains("offline-host 未连接: 离线", text, StringComparison.Ordinal);
     }
 
+    /** 首轮建连也要有上限: 客户端迟迟不 settle 时按各机当前状态报告, 而不是一直等下去。 */
+    [Fact]
+    public async Task Sessions_GiveUpOnASlowFirstAttemptAndReportTheCurrentState()
+    {
+        using var harness = new Harness(new SessionToolSettings { ConnectWaitSeconds = 1 });
+        harness.BlockSettle = true;
+        _ = await harness.OfflineMachineAsync("offline-host");
+
+        var started = DateTime.UtcNow;
+        var answer = await harness.Execute(FleetSessionTools.SessionsTool, new { });
+
+        Assert.Contains("offline-host · 不可用 · 离线", Assert.Single(answer), StringComparison.Ordinal);
+        Assert.True(DateTime.UtcNow - started < TimeSpan.FromSeconds(15), "a blocked first attempt must not hold the call");
+    }
+
     [Fact]
     public void Settings_ReadTheSessionToolThresholds()
     {
@@ -91,15 +106,20 @@ public sealed class FleetSessionToolsTests
         private readonly ToolRuntime _tools;
         private readonly List<MachineConnection> _machines = [];
         private readonly string _home;
+        private readonly SessionToolSettings _settings;
         private FleetSessionTools? _registration;
 
-        public Harness()
+        public Harness(SessionToolSettings? settings = null)
         {
             _home = TempTree.CreateDirectory("fleet-session-tools");
+            _settings = settings ?? new SessionToolSettings();
             _ctx = new Context();
             _ = new SystemPrompt(_ctx, new SystemPromptConfig());
             _tools = new ToolRuntime(_ctx);
         }
+
+        /** true 时客户端的首轮 settle 永不结束, 用来验工具的等待上限。 */
+        public bool BlockSettle { get; set; }
 
         /** 一台连不到宿主的机器: 空 home 没有宿主进程, 连一次就报错并停在离线。 */
         public async Task<IWorkspaceMachine> OfflineMachineAsync(string name)
@@ -126,8 +146,8 @@ public sealed class FleetSessionToolsTests
 
             _registration ??= new FleetSessionTools(
                 _ctx,
-                new SessionToolSettings(),
-                () => new FakeClient(_machines.Cast<IWorkspaceMachine>().ToArray()));
+                _settings,
+                () => new FakeClient(_machines.Cast<IWorkspaceMachine>().ToArray()) { BlockSettle = BlockSettle });
             return connection;
         }
 
@@ -168,7 +188,11 @@ public sealed class FleetSessionToolsTests
         public void Start() { }
 
         public Task WaitSettledAsync(CancellationToken cancellationToken)
-            => Task.WhenAll(Machines.Select(machine => machine.WaitSettledAsync(cancellationToken)));
+            => BlockSettle
+                ? Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken)
+                : Task.WhenAll(Machines.Select(machine => machine.WaitSettledAsync(cancellationToken)));
+
+        public bool BlockSettle { get; init; }
 
         public IReadOnlyList<FleetMachineStatus> Statuses() => [];
         public IReadOnlyList<FleetSession> Sessions() => [];

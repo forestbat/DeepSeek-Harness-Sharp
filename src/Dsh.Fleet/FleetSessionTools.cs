@@ -165,8 +165,22 @@ public sealed class FleetSessionTools : IDisposable
             ObjectDisposedException.ThrowIf(_disposed, this);
             client = _client ??= Start();
         }
-        await client.WaitSettledAsync(cancellationToken).ConfigureAwait(false);
+        await SettleAsync(client, cancellationToken).ConfigureAwait(false);
         return client;
+    }
+
+    /** 首轮建连只等一个上限: 一台连不上的机器不该让所有机器陪它一起等; 到点就按各机当前状态报告。 */
+    private async Task SettleAsync(IWorkspaceClient client, CancellationToken cancellationToken)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(_settings.ConnectWait);
+        try
+        {
+            await client.WaitSettledAsync(deadline.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+        }
     }
 
     private IWorkspaceClient Start()
