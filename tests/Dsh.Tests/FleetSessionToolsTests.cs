@@ -3,6 +3,7 @@ using Dsh.Agent;
 using Dsh.Boot;
 using Dsh.Fleet;
 using Dsh.Llm;
+using Dsh.RemoteHost;
 using Dsh.Runtime;
 
 namespace Dsh.Tests;
@@ -58,6 +59,23 @@ public sealed class FleetSessionToolsTests
 
         Assert.Contains("offline-host · 不可用 · 离线", Assert.Single(answer), StringComparison.Ordinal);
         Assert.True(DateTime.UtcNow - started < TimeSpan.FromSeconds(15), "a blocked first attempt must not hold the call");
+    }
+
+    /** 一台机器一行: 底层错误自带换行, 不能把列表拆成几行。 */
+    [Fact]
+    public async Task Sessions_KeepOneLinePerMachineEvenWhenTheReasonWraps()
+    {
+        using var harness = new Harness();
+        harness.Register(new StubMachine(
+            "offline-host",
+            MachineConnectionState.Offline,
+            "连续 1 次重连失败，已停止重试（The path /home/runner/work does not exist\nActual value was /home/runner/work）"));
+
+        var answer = await harness.Execute(FleetSessionTools.SessionsTool, new { });
+
+        var line = Assert.Single(answer);
+        Assert.Contains("offline-host · 不可用 · 离线 · 连续 1 次重连失败", line, StringComparison.Ordinal);
+        Assert.DoesNotContain('\n', line);
     }
 
     [Fact]
@@ -121,6 +139,12 @@ public sealed class FleetSessionToolsTests
         /** true 时客户端的首轮 settle 永不结束, 用来验工具的等待上限。 */
         public bool BlockSettle { get; set; }
 
+        public void Register(params IWorkspaceMachine[] machines)
+            => _registration ??= new FleetSessionTools(
+                _ctx,
+                _settings,
+                () => new FakeClient(machines) { BlockSettle = BlockSettle });
+
         /** 一台连不到宿主的机器: 空 home 没有宿主进程, 连一次就报错并停在离线。 */
         public async Task<IWorkspaceMachine> OfflineMachineAsync(string name)
         {
@@ -144,10 +168,7 @@ public sealed class FleetSessionToolsTests
                 await Task.Delay(20, Ct);
             }
 
-            _registration ??= new FleetSessionTools(
-                _ctx,
-                _settings,
-                () => new FakeClient(_machines.Cast<IWorkspaceMachine>().ToArray()) { BlockSettle = BlockSettle });
+            Register([.. _machines]);
             return connection;
         }
 
@@ -198,6 +219,38 @@ public sealed class FleetSessionToolsTests
         public IReadOnlyList<FleetSession> Sessions() => [];
         public IReadOnlyList<FleetMachineGroup> Groups() => [];
         public IReadOnlyList<FleetPendingItem> Pending() => [];
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    /** 只要状态与错误文本的机器: 其余成员在离线用例里不会被读到。 */
+    private sealed class StubMachine(string name, MachineConnectionState state, string? detail) : IWorkspaceMachine
+    {
+        public MachineSpec Machine { get; } = MachineSpec.Local(name: name);
+        public MachineConnectionState State { get; } = state;
+        public string? Detail { get; } = detail;
+        public HostInfo? Info => null;
+        public HostHelloResponse? Hello => null;
+        public IReadOnlyList<RemoteSessionSummary> Sessions => [];
+        public RemotePendingList Pending => throw new NotSupportedException();
+        public RemoteNotifyPage? Notifications => null;
+        public int UnreadNotifications => 0;
+        public IWorkspaceMachineNetwork Network => throw new NotSupportedException();
+        public event Action<IWorkspaceMachine>? StateChanged { add { } remove { } }
+        public event Action<IWorkspaceMachine>? SessionsChanged { add { } remove { } }
+        public event Action<IWorkspaceMachine>? PendingChanged { add { } remove { } }
+        public event Action<IWorkspaceMachine, RemoteNotificationChange?>? NotificationsChanged { add { } remove { } }
+        public void Start() { }
+        public Task WaitSettledAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task<WorkspaceHostLease> WaitConnectedAsync(CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+
+        public IAsyncEnumerable<RemoteSessionEvent> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+
+        public Task AttachPtyAsync(string ptyId, Stream input, Stream output, CancellationToken cancellationToken,
+            Func<IWorkspaceHost, CancellationToken, Task>? prepare = null)
+            => throw new NotSupportedException();
+
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 }
