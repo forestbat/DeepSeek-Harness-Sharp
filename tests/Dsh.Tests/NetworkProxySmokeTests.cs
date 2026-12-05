@@ -422,11 +422,11 @@ public sealed class NetworkProxySmokeTests
                 await gui.ClickAsync("id", "LocalProxySave", Ct);
                 await WaitUntilAsync(() => HarnessSettings.Load(home).Network?.OutboundProxy?.Url == secondUrl, "The actual GUI must save the shared baseline.");
                 phase = "tui-reload";
-                await Console.Out.WriteLineAsync($"SHARED_SETTINGS phase={phase}");
+                await Console.Out.WriteLineAsync($"SHARED_SETTINGS phase={phase}", Ct);
                 await tui.WriteAsync("/proxy reload\r"u8.ToArray(), Ct);
                 await WaitForTuiTextAsync(tui, secondUrl);
                 phase = "tui-query";
-                await Console.Out.WriteLineAsync($"SHARED_SETTINGS phase={phase}");
+                await Console.Out.WriteLineAsync($"SHARED_SETTINGS phase={phase}", Ct);
                 await tui.WriteAsync("/proxy"u8.ToArray(), Ct);
                 await WaitForTuiTextAsync(tui, "Commands -");
                 await tui.WriteAsync("\x1b"u8.ToArray(), Ct);
@@ -464,7 +464,7 @@ public sealed class NetworkProxySmokeTests
         }
         finally
         {
-            await Console.Out.WriteLineAsync($"SHARED_SETTINGS phase={phase}");
+            await Console.Out.WriteLineAsync($"SHARED_SETTINGS phase={phase}", Ct);
             await DeleteSurfaceHomeAsync(root);
             guard.AssertUnchanged();
         }
@@ -797,7 +797,7 @@ public sealed class NetworkProxySmokeTests
             foreach (var target in new[] { (Name: "A", Root: aRoot, Proxy: aProxy), (Name: "B", Root: bRoot, Proxy: bProxy) })
             {
                 var elapsed = Stopwatch.StartNew();
-                await Console.Out.WriteLineAsync($"REAL_SSH_TUI {target.Name} prepare {elapsed.ElapsedMilliseconds}ms");
+                await Console.Out.WriteLineAsync($"REAL_SSH_TUI {target.Name} prepare {elapsed.ElapsedMilliseconds}ms", Ct);
                 var home = new HarnessHome(target.Root);
                 var (_, providerHost) = PrepareModelHome(home);
                 SaveSurfaceSettings(home, $"http://127.0.0.1:{target.Proxy.Port}", HttpsTarget);
@@ -823,24 +823,24 @@ public sealed class NetworkProxySmokeTests
                         ["SSH_AUTH_SOCK"] = null, ["SSH_ASKPASS"] = null, ["SSH_ASKPASS_REQUIRE"] = null, ["GIT_ASKPASS"] = null,
                     },
                 }, cancellationToken: Ct);
-                await Console.Out.WriteLineAsync($"REAL_SSH_TUI {target.Name} pty-started {elapsed.ElapsedMilliseconds}ms");
+                await Console.Out.WriteLineAsync($"REAL_SSH_TUI {target.Name} pty-started {elapsed.ElapsedMilliseconds}ms", Ct);
                 await WaitForTuiReadyAsync(tui);
-                await Console.Out.WriteLineAsync($"REAL_SSH_TUI {target.Name} ready {elapsed.ElapsedMilliseconds}ms");
+                await Console.Out.WriteLineAsync($"REAL_SSH_TUI {target.Name} ready {elapsed.ElapsedMilliseconds}ms", Ct);
                 var completed = WaitForPersistedTurnAsync(home);
                 var traffic = target.Proxy.Requests.Count;
                 var addresses = await WebFetchHttpNetwork.ResolvePublicAddresses("example.com", Ct);
                 await tui.WriteAsync(Encoding.UTF8.GetBytes(ModelWebPrompt + "\r"), Ct);
-                await Console.Out.WriteLineAsync($"REAL_SSH_TUI {target.Name} prompt-written {elapsed.ElapsedMilliseconds}ms");
+                await Console.Out.WriteLineAsync($"REAL_SSH_TUI {target.Name} prompt-written {elapsed.ElapsedMilliseconds}ms", Ct);
                 var turn = await completed;
-                await Console.Out.WriteLineAsync($"REAL_SSH_TUI {target.Name} turn-persisted {elapsed.ElapsedMilliseconds}ms");
+                await Console.Out.WriteLineAsync($"REAL_SSH_TUI {target.Name} turn-persisted {elapsed.ElapsedMilliseconds}ms", Ct);
                 await AssertModelWebTurnAsync(turn, target.Proxy.Requests.ToArray()[traffic..], providerHost, addresses, home);
-                await Console.Out.WriteLineAsync($"REAL_SSH_TUI {target.Name} tools-and-routes-proved {elapsed.ElapsedMilliseconds}ms");
+                await Console.Out.WriteLineAsync($"REAL_SSH_TUI {target.Name} tools-and-routes-proved {elapsed.ElapsedMilliseconds}ms", Ct);
                 await CaptureCompletedTuiAsync(tui);
-                await Console.Out.WriteLineAsync($"REAL_SSH_TUI {target.Name} completed-screen-captured {elapsed.ElapsedMilliseconds}ms");
+                await Console.Out.WriteLineAsync($"REAL_SSH_TUI {target.Name} completed-screen-captured {elapsed.ElapsedMilliseconds}ms", Ct);
                 await tui.WriteAsync("/exit\r"u8.ToArray(), Ct);
                 await tui.WaitForExitAsync(Ct);
                 Assert.Equal(0, tui.ExitCode);
-                await Console.Out.WriteLineAsync($"REAL_SSH_TUI {target.Name} exited {elapsed.ElapsedMilliseconds}ms");
+                await Console.Out.WriteLineAsync($"REAL_SSH_TUI {target.Name} exited {elapsed.ElapsedMilliseconds}ms", Ct);
             }
         }
         finally
@@ -2114,5 +2114,4 @@ public static class StartupHook
     }
 }
 #endif
-
 

@@ -74,7 +74,7 @@ public sealed class SessionFoldCheckpointTests : IDisposable
 
         // R2: 两条路径的消息逐条一致; R4: 请求头/上下文恢复后可用。
         Assert.Equal(full.Count, windowed.DeriveMessages().Count);
-        Assert.True(RequestHeader.Equals(expectedHeader, windowed.RequestHeader()));
+        Assert.True(RequestHeader.Equals(expectedHeader, Assert.IsType<EpochHeader>(windowed.RequestHeader())));
         Assert.Equal("deepseek-chat", windowed.RequestContext()?.Model);
     }
 
@@ -120,7 +120,7 @@ public sealed class SessionFoldCheckpointTests : IDisposable
 
         // 补回: 与 AgentLoop.BackfillFoldMeta 同一件事(这里直接调产品入口)。
         windowed.AdoptFoldMeta(expected, context);
-        Assert.True(RequestHeader.Equals(expected, windowed.RequestHeader()));
+        Assert.True(RequestHeader.Equals(expected, Assert.IsType<EpochHeader>(windowed.RequestHeader())));
         Assert.Equal("deepseek-chat", windowed.RequestContext()?.Model);
     }
 

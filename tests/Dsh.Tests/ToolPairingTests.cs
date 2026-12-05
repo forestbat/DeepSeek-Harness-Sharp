@@ -111,7 +111,7 @@ public sealed class ToolPairingTests
                 turn += 1;
                 AppendToolTurn(session, turn, $"call-{turn}");
             }
-        });
+        }, TestContext.Current.CancellationToken);
         try
         {
             var deadline = DateTime.UtcNow.AddSeconds(2);

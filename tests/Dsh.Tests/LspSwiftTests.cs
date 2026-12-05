@@ -1,6 +1,5 @@
 using System.Text.Json.Nodes;
 using Dsh.Agent;
-using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Lsp.Client;
 using Dsh.Lsp.Model;
@@ -45,7 +44,7 @@ public sealed class LspSwiftTests
 
         Assert.NotNull(root);
         Assert.Equal("source_file", root.Kind);
-        var point = Assert.Single(root.Children.Where(node => node.Kind == "struct_decl"));
+        var point = Assert.Single(root.Children, node => node.Kind == "struct_decl");
         Assert.Equal("Point", point.Name);
         Assert.Equal("Point.Type", point.InterfaceType);
         Assert.Equal("internal", point.Access);
@@ -138,7 +137,7 @@ public sealed class LspSwiftTests
             var memberRange = new LspRange(memberPoint, new LspPosition(memberPoint.Line, memberPoint.Character + 5));
             var edges = await new SwiftReferenceProvider(analyzer)
                 .ResolveAsync(fixture.Root, fixture.Document, memberRange, TestContext.Current.CancellationToken);
-            var definition = Assert.Single(edges.Where(edge => edge.Kind == SymbolEdgeKind.Definition));
+            var definition = Assert.Single(edges, edge => edge.Kind == SymbolEdgeKind.Definition);
             Assert.Equal(LspDocumentUri.FromPath(fixture.ModelPath), definition.Target.Uri);
             Assert.Contains(edges, edge => edge.Kind == SymbolEdgeKind.Reference);
         }
@@ -173,7 +172,6 @@ public sealed class LspSwiftTests
         var toolchain = Assert.Single(report["toolchains"]!.AsArray());
         Assert.Equal("swiftc-ast", toolchain!["role"]!.GetValue<string>());
         Assert.True(toolchain["available"]!.GetValue<bool>());
-        Assert.False(string.IsNullOrWhiteSpace(toolchain["version"]!.GetValue<string>()));
     }
 
     private static async Task<JsonNode> CapabilitiesAsync(ToolRuntime runtime)

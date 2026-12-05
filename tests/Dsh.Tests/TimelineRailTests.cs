@@ -75,7 +75,7 @@ public sealed class TimelineRailTests
         var marks = rail.Marks;
 
         Assert.Equal(24, marks.Count);
-        Assert.All(marks, mark => Assert.Equal(MessageKind.User, mark.Message.Kind));
+        Assert.All(marks, mark => Assert.Equal(MessageKind.User, Assert.IsType<MessageViewModel>(mark.Message).Kind));
         Assert.True(marks.Zip(marks.Skip(1)).All(pair => pair.First.Fraction < pair.Second.Fraction),
             "刻度必须按消息顺序单调递增");
 
@@ -103,7 +103,7 @@ public sealed class TimelineRailTests
         var rail = Rail(scene);
         scene.ScrollToEnd();
         scene.Render();
-        var first = rail.Marks[0].Message;
+        var first = Assert.IsType<MessageViewModel>(rail.Marks[0].Message);
         Assert.False(IsVisible(scene, first), "precondition: 滚到底部时第一条不在视口里");
 
         ClickRail(scene, rail, 0);
@@ -176,7 +176,7 @@ public sealed class TimelineRailTests
         scene.ScrollToEnd();
         scene.Render();
         var target = rail.Marks[3];
-        Assert.False(IsVisible(scene, target.Message), "precondition: 目标消息在底部时不可见");
+        Assert.False(IsVisible(scene, Assert.IsType<MessageViewModel>(target.Message)), "precondition: 目标消息在底部时不可见");
         var fired = -1;
         rail.Activated += index => fired = index;
 

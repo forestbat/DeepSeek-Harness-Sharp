@@ -99,7 +99,7 @@ public sealed class FabricNavigationTests
             }
 
             Assert.Null(workspace.PageContent);
-            Assert.Empty(window.GetVisualDescendants().OfType<FabricView>().Where(view => view.IsAttachedToVisualTree()));
+            Assert.DoesNotContain(window.GetVisualDescendants().OfType<FabricView>(), view => view.IsAttachedToVisualTree());
         });
 
     private static TabControl MachinesTabs(MainWindow window) => window.GetVisualDescendants()

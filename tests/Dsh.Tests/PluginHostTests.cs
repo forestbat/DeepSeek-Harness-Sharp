@@ -74,7 +74,10 @@ public sealed class PluginHostTests
             Assert.Contains("reloaded", recovered);
             AssertSampleActive(composition);
             Assert.Equal(File.ReadAllBytes(source), File.ReadAllBytes(installed));
-            Assert.Null(await manager.DetachForExternalMutationAsync(SamplePackage, reclaimArtifact: true));
+            Assert.Null(await manager.DetachForExternalMutationAsync(
+                SamplePackage,
+                reclaimArtifact: true,
+                cancellationToken: TestContext.Current.CancellationToken));
         }
         finally { TempTree.Delete(root); }
     }
@@ -420,5 +423,4 @@ public sealed class TestPlugin : IDshPlugin
         }
     }
 }
-
 

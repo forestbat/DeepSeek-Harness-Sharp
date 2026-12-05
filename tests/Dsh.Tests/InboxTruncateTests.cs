@@ -105,7 +105,8 @@ public sealed class InboxTruncateTests
         var handle = await agents.Create(new CreateAgentOptions(
             SessionId.Create($"session-{Guid.NewGuid():N}"),
             Path.GetTempPath(),
-            new AgentOptions("provider", "model")));
+            new AgentOptions("provider", "model")),
+            TestContext.Current.CancellationToken);
         var agent = (AgentLoopAgent)handle.Agent;
         await agent.WhenIdle();
 

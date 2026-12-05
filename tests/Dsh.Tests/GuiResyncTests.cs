@@ -28,7 +28,8 @@ public sealed class GuiResyncTests
     public async Task StreamEventsAfterAGap_KeepTheTailAndClearBusy() => await HeadlessGui.RunAsync(async () =>
     {
         var probe = new DroppingFollowProbe();
-        await using var host = await HarnessHostFixture.CreateAsync("rs1", Ct, decorateBackend: probe.Decorate);
+        await using var host = await HarnessHostFixture.CreateAsync(
+            "rs1", TestContext.Current.CancellationToken, decorateBackend: probe.Decorate);
         var session = host.Environment.Agent.Session;
         var id = session.Id.Value;
         for (var turn = 1; turn <= 3; turn += 1)
@@ -84,7 +85,8 @@ public sealed class GuiResyncTests
     public async Task GapDoesNotReloadTheWholeHistory() => await HeadlessGui.RunAsync(async () =>
     {
         var probe = new DroppingFollowProbe();
-        await using var host = await HarnessHostFixture.CreateAsync("rs2", Ct, decorateBackend: probe.Decorate);
+        await using var host = await HarnessHostFixture.CreateAsync(
+            "rs2", TestContext.Current.CancellationToken, decorateBackend: probe.Decorate);
         var session = host.Environment.Agent.Session;
         var id = session.Id.Value;
         AppendTurn(session, 1, "第一轮");
@@ -133,7 +135,8 @@ public sealed class GuiResyncTests
     public async Task RevertedRange_IsNotResurrectedByALateFill() => await HeadlessGui.RunAsync(async () =>
     {
         var probe = new DroppingFollowProbe();
-        await using var host = await HarnessHostFixture.CreateAsync("rs3", Ct, decorateBackend: probe.Decorate);
+        await using var host = await HarnessHostFixture.CreateAsync(
+            "rs3", TestContext.Current.CancellationToken, decorateBackend: probe.Decorate);
         var session = host.Environment.Agent.Session;
         var id = session.Id.Value;
         for (var turn = 1; turn <= 2; turn += 1)
@@ -310,4 +313,3 @@ public sealed class GuiResyncTests
         }
     }
 }
-
