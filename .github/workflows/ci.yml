@@ -7,11 +7,30 @@ name: 构建校验
 #   - 测试：platform × quick 分片的一个矩阵(见 ci-tests.yml);
 #   - 发布校验：AOT(只在 PR 上跑), 以及独立的 Android APK;
 #   - 真实 Iroh 测试夹具与端到端：可选组件, 准备或执行失败只提示, 不阻塞任何测试与发布。
+#
+# 哪些作业跑不跑由 GitHub 自己的机制决定: 纯文档改动靠 paths-ignore 跳过整个工作流,
+# AOT 靠 event_name 判定。不再另写一份"根据改动路径选作业"的脚本 —— 那份脚本的规则
+# 一半是 paths-ignore 能表达的, 另一半(每次都跑测试)本来就是现状。
 on:
   push:
+    # tag 也要跑: 发布工作流按"该提交的 CI 结果"决定发哪些平台, 而纯文档提交在 master 上
+    # 被 paths-ignore 跳过时, tag 指向它就永远读不到 CI 结果。
     branches: [master]
+    tags: ['v*']
+    paths-ignore:
+      - 'docs/**'
+      - 'plans/**'
+      - '.omo/**'
+      - '**/*.md'
+      - 'LICENSE*'
   pull_request:
     types: [opened, synchronize, reopened]
+    paths-ignore:
+      - 'docs/**'
+      - 'plans/**'
+      - '.omo/**'
+      - '**/*.md'
+      - 'LICENSE*'
   workflow_dispatch:
     inputs:
       aot:
@@ -27,41 +46,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  changes:
-    name: 判定受影响校验
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      tests: ${{ steps.select.outputs.tests }}
-      android: ${{ steps.select.outputs.android }}
-      aot: ${{ steps.select.outputs.aot }}
-      validate: ${{ steps.select.outputs.validate }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.number) || github.sha }}
-          fetch-depth: 0
-      - name: 校验检出提交包含当前 PR head
-        if: github.event_name == 'pull_request'
-        shell: bash
-        env:
-          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: git merge-base --is-ancestor "$EXPECTED_HEAD_SHA" HEAD
-      - name: 根据变更选择作业
-        id: select
-        shell: bash
-        run: >
-          python3 scripts/select-ci.py
-          --event '${{ github.event_name }}'
-          --base '${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}'
-          --head HEAD
-          --aot '${{ inputs.aot == true }}'
-          --output "$GITHUB_OUTPUT"
-
   validate:
-    name: 工作流与选测规则校验
-    needs: changes
-    if: needs.changes.outputs.validate == 'true'
+    name: 工作流校验
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -76,15 +62,11 @@ jobs:
           EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: git merge-base --is-ancestor "$EXPECTED_HEAD_SHA" HEAD
       - uses: docker://rhysd/actionlint:1.7.12
-      - name: 验证变更选择边界
-        run: python3 -m unittest discover -s tests/ci -v
 
   # 真实的 iroh-ssh 是可选的本地网络组件: 夹具准备失败时依赖它的用例自行跳过,
   # 因此这里只提示, 不阻塞测试与发布(continue-on-error 让作业结论保持成功)。
   iroh-fixture:
     name: 准备真实 Iroh 测试夹具（${{ matrix.rid }}）
-    needs: changes
-    if: needs.changes.outputs.tests == 'true'
     continue-on-error: true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
@@ -96,8 +78,6 @@ jobs:
             rid: win-x64
           - os: ubuntu-latest
             rid: linux-x64
-          - os: macos-latest
-            rid: osx-arm64
     steps:
       - uses: actions/checkout@v4
         with:
@@ -133,15 +113,6 @@ jobs:
           else
             bash scripts/fetch-iroh-ssh.sh "${{ matrix.rid }}"
           fi
-      - name: 校验 macOS 原生可执行文件的本地网络用途声明
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          set -euo pipefail
-          otool -X -P artifacts/iroh-ssh/osx-arm64/iroh-ssh > artifacts/iroh-ssh.Info.plist
-          plutil -lint artifacts/iroh-ssh.Info.plist
-          plutil -extract NSLocalNetworkUsageDescription raw artifacts/iroh-ssh.Info.plist
-          plutil -extract NSBonjourServices.0 raw artifacts/iroh-ssh.Info.plist
       - name: 打包原生组件（保留 Unix 执行权限）
         shell: pwsh
         run: |
@@ -161,8 +132,6 @@ jobs:
 
   iroh-c-ffi-fixture:
     name: 准备 Iroh C FFI 测试夹具（${{ matrix.rid }}）
-    needs: changes
-    if: needs.changes.outputs.tests == 'true'
     continue-on-error: true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
@@ -229,11 +198,12 @@ jobs:
 
   # 真实 iroh 端到端是可选校验: iroh-ssh 是可选依赖, 夹具缺失时用例自行跳过,
   # 作业失败、超时或被取消都不进入必需校验列表, 也不会拖住 quick 分片。
-  # Windows 不在此矩阵: 真实 SSH 夹具依赖 POSIX sshd (/usr/sbin/sshd), 那里只会全数跳过。
+  # 只有 Linux: 真实 SSH 端到端依赖 POSIX sshd(/usr/sbin/sshd), Windows 上只会全数跳过;
+  # 托管 macOS 上无中继的 LAN 直连连不通, 该分片曾连续 6 次失败且把 macOS 夹具的 7 分钟编译白烧掉,
+  # 因此 macOS 不再进入这里, 也就不再准备它的夹具。
   iroh-e2e:
     name: 真实 Iroh 端到端（${{ matrix.rid }}，可选）
-    needs: [changes, iroh-fixture]
-    if: needs.changes.outputs.tests == 'true'
+    needs: [iroh-fixture]
     continue-on-error: true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -243,8 +213,6 @@ jobs:
         include:
           - os: ubuntu-latest
             rid: linux-x64
-          - os: macos-latest
-            rid: osx-arm64
     steps:
       - uses: actions/checkout@v4
         with:
@@ -293,8 +261,7 @@ jobs:
           command -v iroh-ssh
           iroh-ssh version
           iroh-ssh server --help | grep -F -- --ready-file
-      - name: Install real SSH end-to-end prerequisites (Linux)
-        if: runner.os == 'Linux'
+      - name: Install real SSH end-to-end prerequisites
         shell: bash
         run: |
           set -euo pipefail
@@ -317,26 +284,18 @@ jobs:
             EXE="$EXE.exe"
           fi
           ARGS=("$EXE" -noColor -class 'Dsh.Tests.Iroh.*')
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            ARGS+=(-parallelMode none -reporter verbose)
-          elif command -v timeout >/dev/null 2>&1; then
+          if command -v timeout >/dev/null 2>&1; then
             ARGS=(timeout 600 "${ARGS[@]}")
           fi
           echo "Running: ${ARGS[*]}"
           "${ARGS[@]}"
-      - name: Check macOS non-admin headless SSH LAN receiver
-        if: runner.os == 'macOS'
-        continue-on-error: true
-        shell: bash
-        run: bash scripts/test-iroh-macos-lan.sh
 
   # quick 按类名切成三片并行: 整包在一个作业里会超过 25 分钟的作业上限。
   # 片名只说"跑哪些类", 不再用 remainder/rest 这类同义反复的叫法。
   # 这里不依赖 iroh 夹具: 可选依赖的准备进度不该拖住任何必需校验。
   test-quick:
     name: 测试（${{ matrix.platform.os }}，quick-${{ matrix.cohort }}）
-    needs: [changes, iroh-c-ffi-fixture]
-    if: ${{ !cancelled() && needs.changes.outputs.tests == 'true' }}
+    needs: [iroh-c-ffi-fixture]
     strategy:
       fail-fast: false
       matrix:
@@ -360,8 +319,9 @@ jobs:
 
   aot:
     name: AOT 构建（${{ matrix.rid }}）
-    needs: [changes]
-    if: needs.changes.outputs.aot == 'true'
+    # AOT 一次要跑几十分钟, 只给 PR 与手动运行, master 推送不跑:
+    # 合入之后由 master 那次的测试结果把关, 不必再花同样的时间重建发布档。
+    if: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.aot) }}
     strategy:
       fail-fast: false
       matrix:
@@ -380,15 +340,13 @@ jobs:
 
   android:
     name: Android APK 构建
-    needs: [changes]
     # 独立于桌面入口: 自己的 runner、自己的产物, 不进 AOT 的 RID 矩阵。
-    if: needs.changes.outputs.android == 'true'
     uses: ./.github/workflows/ci-android.yml
     secrets: inherit
 
   result:
     name: CI 结果
-    needs: [changes, validate, iroh-fixture, iroh-c-ffi-fixture, test-quick, aot, android]
+    needs: [validate, iroh-fixture, iroh-c-ffi-fixture, test-quick, aot, android]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -396,7 +354,6 @@ jobs:
       - name: 汇总必需校验结果
         shell: bash
         env:
-          CHANGES: ${{ needs.changes.result }}
           VALIDATE: ${{ needs.validate.result }}
           QUICK: ${{ needs.test-quick.result }}
           AOT: ${{ needs.aot.result }}
@@ -407,12 +364,12 @@ jobs:
           set -euo pipefail
           # 这个列表就是"必需校验"的全部: 真实 Iroh 夹具与端到端是可选的, 单独判定, 只提示不判红。
           failed=""
-          for state in "$CHANGES" "$VALIDATE" "$QUICK" "$AOT" "$ANDROID"; do
+          for state in "$VALIDATE" "$QUICK" "$AOT" "$ANDROID"; do
             case "$state" in
               failure|cancelled) failed="$failed $state" ;;
             esac
           done
-          echo "必需校验: $QUICK | iroh-fixture: $IROH | iroh-c-ffi-fixture: $IROH_FFI"
+          echo "必需校验: 工作流校验=$VALIDATE 测试=$QUICK AOT=$AOT APK=$ANDROID | iroh-fixture: $IROH | iroh-c-ffi-fixture: $IROH_FFI"
           if [ "$IROH" = "failure" ]; then
             echo "::warning::真实 Iroh 测试夹具准备失败; 依赖它的用例已跳过, 不判红"
           fi
@@ -420,7 +377,7 @@ jobs:
             echo "::warning::Iroh C FFI 测试夹具准备失败; 依赖它的用例已跳过, 不判红"
           fi
           if [ -n "$failed" ]; then
-            echo "::error::受影响的 CI 校验失败或被取消:$failed"
+            echo "::error::CI 校验失败或被取消:$failed"
             exit 1
           fi
-          echo '受影响的 CI 校验全部通过；不相关的校验已跳过'
+          echo 'CI 校验全部通过'

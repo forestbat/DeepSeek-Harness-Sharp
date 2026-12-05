@@ -93,6 +93,17 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private MessageViewModel? _openAssistant;
     private MessageViewModel? _openReasoning;
 
+    /**
+     * 宿主 inbox 里还排着、没被回合取用的用户消息正文(下一轮 / 下一步)。
+     * 由 `agent/inbox/spliced` 事件投影出来 —— 它不是 user/message 事件, 所以不能当历史消息;
+     * 但它必须可见, 否则用户忙时发出去的消息像是丢了(与 TUI 的"⏸ 已排队"一致)。
+     */
+    private readonly List<string> _queuedNextTurn = [];
+    private readonly List<string> _queuedNextStep = [];
+
+    /** 上面两条队列在转录末尾画出来的气泡, 顺序与队列一致(先下一轮, 后下一步)。 */
+    private readonly List<MessageViewModel> _queuedMessages = [];
+
     /** 忙碌位是否由上下文整理置上: 自动压缩在回合内, 结束后不能替回合清掉 IsBusy。 */
     private bool _compactionBusy;
 
@@ -788,7 +799,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             attachment.Name, Convert.ToBase64String(attachment.Png))).ToList();
         try
         {
-            // The Host event stream is the only source of user-message rendering.
+            // 用户消息只由宿主的事件流画: 回合在跑时投递先进 inbox, 界面按那条 splice 事件标成"⏸ 已排队"。
             await _chat.SendAsync(ExpandMentions(text), images);
             Composer.Input = "";
             CloseSuggestions();
@@ -1876,6 +1887,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _openAssistant = null;
         _openReasoning = null;
         Messages.Clear();
+        // 队列也是"这条会话的": 换会话时先清空, 再由这一遍重放里的 splice 重新投影出来。
+        _queuedNextTurn.Clear();
+        _queuedNextStep.Clear();
+        _queuedMessages.Clear();
         TraceItems.Clear();
         TraceView.Clear();
         _lastUserMessages.Clear();
@@ -2255,6 +2270,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         if (_disposed)
             return;
         var applied = 0;
+        var skippedSplice = false;
         _fillingGap = true;
         try
         {
@@ -2262,6 +2278,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             {
                 if (!IsMissing(sessionEvent.Seq))
                     continue;
+                // 补回来的是更早的事件, 按序号插回去之后"队列按索引增删"的前提已经不成立;
+                // 宁可整条队列先收掉(下一条 splice 会重建), 也不留一条永远取不走的"已排队"。
+                if (sessionEvent.Type == SessionEventTypes.AgentInboxSpliced)
+                    skippedSplice = true;
                 _currentSeq = sessionEvent.Seq;
                 ApplyEvent(sessionEvent, replay: true);
                 applied += 1;
@@ -2271,6 +2291,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             _fillingGap = false;
         }
+        if (skippedSplice)
+            ClearQueuedMessages();
         if (applied == 0)
             return;
         foreach (var sessionEvent in events)
@@ -2428,9 +2450,15 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 Deliverables.Observe(sessionEvent);
                 AddTrace(sessionEvent.Seq, TraceKind.Tool, $"交付物 {presented.Files.Count} 个", string.Join('\n', presented.Files.Select(file => file.Path)));
                 break;
+            // 队列的入队/取走/取消都只以"日志里的 splice"为准: 它既是最先到的, 也是重开/切回会话后唯一还在的来源。
+            case SessionEventTypes.AgentInboxSpliced when sessionEvent.Data is InboxSplicePayload splice:
+                ApplyInboxSplice(splice);
+                break;
             // 回退(阶段 4a)是一条普通事件: 日志没变短, 所以界面自己把那段内容收掉。
             case SessionEventTypes.SessionRevert when sessionEvent.Data is SessionRevertPayload revert:
                 DropTranscriptTail(revert.TargetSeq);
+                // 回退只在回合边界切, 所以还排着的消息都是那次回合起点之后入队的, 随回退一并作废。
+                ClearQueuedMessages();
                 // 回退点之后、回退事件之前的这段内容再也不该出现(重放/补洞都不许把它捡回来)。
                 AddRevertedRange(new SeqRange(revert.TargetSeq, sessionEvent.Seq));
                 _chat.ForgetProjection();
@@ -2482,6 +2510,65 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 AppendMessage(new MessageViewModel(payload.Message.Source.Kind, text, MessageKind.System, false));
                 break;
         }
+    }
+
+    /**
+     * 宿主 inbox 的队列变了(入队 / 取走 / 取消): 转录末尾那组"⏸ 已排队"跟着重画。
+     *
+     * 队列本身不是消息事件(被回合取走之后才成为 user/message), 但它的 splice 就在日志里,
+     * 所以这里按日志投影而不是本地记账: 切走再切回、别的客户端发的、缓存恢复之后, 看到的是同一份。
+     */
+    private void ApplyInboxSplice(InboxSplicePayload splice)
+    {
+        var pending = splice.Target switch
+        {
+            InboxTargets.NextTurn => _queuedNextTurn,
+            InboxTargets.NextStep => _queuedNextStep,
+            _ => null,
+        };
+        if (pending is null)
+            return;
+        // splice.Start 用 int.MaxValue 表示"追加到末尾", 越界的一律夹到列表长度。
+        var start = splice.Start >= pending.Count ? pending.Count : (int)Math.Max(splice.Start, 0);
+        var removed = (int)Math.Clamp(splice.RemovedCount ?? 0, 0, pending.Count - start);
+        pending.RemoveRange(start, removed);
+        pending.InsertRange(start, splice.Inserted.Select(QueuedText));
+        RefreshQueuedMessages();
+    }
+
+    /** 队列里的正文: 与 user/message 事件走同一段取文本逻辑, 图片消息在这里同样只留正文。 */
+    private static string QueuedText(UserMessage message)
+        => UserFacingText.StripSystemReminders(SessionText.ContentText(message.Content));
+
+    /** 按当前队列重画尾部那组排队气泡: 队列很短, 整体重画比逐条增删更容易保持顺序。 */
+    private void RefreshQueuedMessages()
+    {
+        var changed = _queuedMessages.Count > 0;
+        foreach (var message in _queuedMessages)
+            Messages.Remove(message);
+        _queuedMessages.Clear();
+        // 只在这时候画: 回合在跑(或正在压缩), 投递才真的会等下一轮。空闲时投递会被立刻取走,
+        // 画出来只会让每条普通消息先闪一下"⏸ 已排队"。
+        if (IsBusy || _compactionBusy)
+        {
+            foreach (var text in _queuedNextTurn.Concat(_queuedNextStep))
+            {
+                if (text.Length == 0)
+                    continue;
+                _queuedMessages.Add(AppendMessage(new MessageViewModel("你", text, MessageKind.User, false) { IsQueued = true }));
+                changed = true;
+            }
+        }
+        if (changed)
+            MessagesChanged?.Invoke();
+    }
+
+    /** 整条队列作废(回退之后、或补洞打断了增量语义): 收掉气泡, 不留下一条取不走的"已排队"。 */
+    private void ClearQueuedMessages()
+    {
+        _queuedNextTurn.Clear();
+        _queuedNextStep.Clear();
+        RefreshQueuedMessages();
     }
 
     private void ApplyTurnEnd(TurnEndReason reason)
@@ -2760,12 +2847,23 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             Title = title,
             Detail = Preview(detail),
             Time = DateTimeOffset.Now.ToString("HH:mm:ss"),
-            Message = Messages.Count > 0 ? Messages[^1] : null,
+            Message = LastTranscriptMessage(),
         };
         TraceItems.Add(trace);
         var selected = TraceFilters.FirstOrDefault(filter => filter.IsSelected);
         if (selected?.Kind is null || selected.Kind == kind)
             TraceView.Add(trace);
+    }
+
+    /** 轨迹回跳只指向事件画出来的那条: 排队气泡随时会被取走, 指向它等于指向一个马上消失的目标。 */
+    private MessageViewModel? LastTranscriptMessage()
+    {
+        for (var index = Messages.Count - 1; index >= 0; index -= 1)
+        {
+            if (!Messages[index].IsQueued)
+                return Messages[index];
+        }
+        return null;
     }
 
     private string ExpandMentions(string text)

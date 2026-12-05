@@ -7,7 +7,7 @@
   <DataTemplate x:Key="Template.TranscriptMessage" x:DataType="vm:MessageViewModel">
     <Border Classes="Msg" Classes.user="{Binding IsUser}" HorizontalAlignment="{Binding Align}">
       <StackPanel Spacing="3">
-        <TextBlock Text="{Binding Role}" Classes="Tertiary" IsVisible="{Binding HasRole}" />
+        <TextBlock Text="{Binding RoleLabel}" Classes="Tertiary" IsVisible="{Binding HasRole}" />
         <SelectableTextBlock Text="{Binding Preview}" Classes="Secondary" IsVisible="{Binding ShowPreview}" />
         <views:MarkdownView Text="{Binding Text}" IsVisible="{Binding ShowMarkdown}" />
         <SelectableTextBlock Text="{Binding Text}" Classes="Body" IsVisible="{Binding ShowPlainBody}" />

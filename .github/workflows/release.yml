@@ -139,18 +139,27 @@ jobs:
           echo "reuse_run_id=" >> "$GITHUB_OUTPUT"
 
           RUN_ID=$(gh api "repos/$REPOSITORY/actions/runs?head_sha=$SHA&per_page=100" \
-            --jq '[.workflow_runs[] | select(.name == "构建校验" and .status == "completed")][0].id // empty')
+            --jq '[.workflow_runs[] | select(.name == "构建校验")][0].id // empty')
           if [ -z "$RUN_ID" ]; then
-            echo "::error::找不到 $SHA 已完成的 ci.yml 运行；先让 CI 跑完再发布"
+            echo "::error::找不到 $SHA 的 ci.yml 运行: 该提交可能只有文档改动(被 paths-ignore 跳过), 或 CI 还没被触发"
             exit 1
           fi
+          # tag 推送与 CI 是同时开始的: 那一刻 CI 还在排队, 逐作业结论根本还不存在。
+          # 用 gh 自己等它收尾(上限 100 分钟), 不要把时间竞态判成发布失败。
+          # 不加 --exit-status: 这里只关心"跑完了好读每平台的结论", 红了也由下面按平台判定。
+          timeout 100m gh run watch "$RUN_ID" --repo "$REPOSITORY" --interval 30 >/dev/null 2>&1 || true
           echo "using ci run $RUN_ID"
+
+          # 只看最后一次 attempt: 同一个 run 的历次 attempt 会一起出现在 jobs 列表里。
+          attempt_of() { gh api "repos/$REPOSITORY/actions/runs/$RUN_ID" --jq '.run_attempt'; }
+          ATTEMPT=$(attempt_of)
+          echo "ci run $RUN_ID attempt $ATTEMPT"
 
           check_os() {
             local prefix="测试（$1"
             gh api "repos/$REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" \
-              | jq -r --arg prefix "$prefix" '
-                [.jobs[] | select(.name | startswith($prefix))] as $jobs
+              | jq -r --arg prefix "$prefix" --argjson attempt "$ATTEMPT" '
+                [.jobs[] | select(.name | startswith($prefix)) | select(.run_attempt == $attempt)] as $jobs
                 | if ($jobs | length) == 0 then "missing"
                   elif any($jobs[]; .conclusion != "success" and .conclusion != "skipped") then "failed"
                   elif any($jobs[]; .conclusion == "success") then "passed"
@@ -158,6 +167,21 @@ jobs:
           }
 
           enabled() { [ "$REQUESTED" = "all" ] || [ "$REQUESTED" = "$1" ]; }
+
+          # 托管 macOS runner 在高峰期可能一直分不到机器, 作业排队 15 分钟后由 GitHub 取消,
+          # 一个步骤都没跑。那是基础设施而不是测试失败: 用 gh 自己的重跑把这类作业再来一遍,
+          # 有界重试一次, 免得一个平台的容量问题把整个版本钉在红灯上。
+          if [ "$(gh api "repos/$REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" --jq \
+                --argjson attempt "$ATTEMPT" '
+                  [.jobs[] | select(.run_attempt == $attempt)
+                          | select(.conclusion == "cancelled" and ([.steps[]? | select(.conclusion)] | length) == 0)]
+                  | length')" != "0" ]; then
+            echo "::warning::有作业没拿到 runner 就被取消, 重跑失败作业一次"
+            gh run rerun "$RUN_ID" --repo "$REPOSITORY" --failed >/dev/null 2>&1 || true
+            timeout 100m gh run watch "$RUN_ID" --repo "$REPOSITORY" --interval 30 >/dev/null 2>&1 || true
+            ATTEMPT=$(attempt_of)
+            echo "ci run $RUN_ID attempt $ATTEMPT after rerun"
+          fi
           declare -A STATES
           for platform in windows linux macos; do
             if ! enabled "$platform"; then
@@ -191,8 +215,8 @@ jobs:
             android_state=false
           else
             android_state=$(gh api "repos/$REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" \
-              | jq -r '
-                [.jobs[] | select(.name | startswith("Android APK 构建"))] as $jobs
+              | jq -r --argjson attempt "$ATTEMPT" '
+                [.jobs[] | select(.name | startswith("Android APK 构建")) | select(.run_attempt == $attempt)] as $jobs
                 | if ($jobs | length) == 0 then "missing"
                   elif any($jobs[]; .conclusion != "success" and .conclusion != "skipped") then "failed"
                   elif any($jobs[]; .conclusion == "success") then "passed"
