@@ -21,23 +21,41 @@
       <ComboBox Grid.Row="0" Grid.Column="1" Name="MachineBox" HorizontalAlignment="Stretch"
                 ItemsSource="{Binding Machines}" SelectedItem="{Binding Machine}" />
 
-      <TextBlock Grid.Row="1" Text="Agent" Classes="Secondary" VerticalAlignment="Center" />
-      <ComboBox Grid.Row="1" Grid.Column="1" Name="AgentBox" HorizontalAlignment="Stretch"
-                ItemsSource="{Binding Agents}" SelectedItem="{Binding Agent}">
-        <ComboBox.Styles>
-          <Style Selector="ComboBoxItem" x:DataType="vm:AgentChoiceViewModel">
-            <Setter Property="IsEnabled" Value="{Binding IsAvailable}" />
-          </Style>
-        </ComboBox.Styles>
-        <ComboBox.ItemTemplate>
-          <DataTemplate x:DataType="vm:AgentChoiceViewModel">
-            <StackPanel Orientation="Horizontal" Spacing="8" Opacity="{Binding ItemOpacity}">
-              <TextBlock Text="{Binding Label}" />
-              <TextBlock Text="{Binding Detail}" Classes="Tertiary" VerticalAlignment="Center" />
-            </StackPanel>
-          </DataTemplate>
-        </ComboBox.ItemTemplate>
-      </ComboBox>
+      <TextBlock Grid.Row="1" Text="Agent" Classes="Secondary" VerticalAlignment="Top" Margin="0,6,0,0" />
+      <StackPanel Grid.Row="1" Grid.Column="1" Spacing="6">
+        <ComboBox Name="AgentBox" HorizontalAlignment="Stretch"
+                  ItemsSource="{Binding Agents}" SelectedItem="{Binding Agent}">
+          <ComboBox.Styles>
+            <Style Selector="ComboBoxItem" x:DataType="vm:AgentChoiceViewModel">
+              <Setter Property="IsEnabled" Value="{Binding IsAvailable}" />
+            </Style>
+          </ComboBox.Styles>
+          <ComboBox.ItemTemplate>
+            <DataTemplate x:DataType="vm:AgentChoiceViewModel">
+              <StackPanel Orientation="Horizontal" Spacing="8" Opacity="{Binding ItemOpacity}">
+                <TextBlock Text="{Binding Label}" />
+                <TextBlock Text="{Binding Detail}" Classes="Tertiary" VerticalAlignment="Center" />
+              </StackPanel>
+            </DataTemplate>
+          </ComboBox.ItemTemplate>
+        </ComboBox>
+        <ItemsControl ItemsSource="{Binding InstallableMissingAgents}" IsVisible="{Binding HasInstallableMissingAgents}">
+          <ItemsControl.ItemsPanel>
+            <ItemsPanelTemplate>
+              <WrapPanel ItemSpacing="6" LineSpacing="6" />
+            </ItemsPanelTemplate>
+          </ItemsControl.ItemsPanel>
+          <ItemsControl.ItemTemplate>
+            <DataTemplate x:DataType="vm:AgentInstallActionViewModel">
+              <Button Classes="Chip"
+                      Content="{Binding ButtonLabel}"
+                      Command="{Binding $parent[Window].((vm:NewSessionViewModel)DataContext).InstallMissingAgentCommand}"
+                      CommandParameter="{Binding}"
+                      IsEnabled="{Binding !$parent[Window].((vm:NewSessionViewModel)DataContext).IsBusy}" />
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+      </StackPanel>
 
       <TextBlock Grid.Row="2" Text="项目目录" Classes="Secondary" VerticalAlignment="Center" />
       <Grid Grid.Row="2" Grid.Column="1" ColumnDefinitions="*,Auto" ColumnSpacing="6">
