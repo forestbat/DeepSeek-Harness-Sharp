@@ -1,0 +1,218 @@
+# Install methods and config actions used by the software catalog.
+
+schema = 1
+min_engine = "0.1.0"
+
+[env]
+path = [
+  "~/.local/bin",
+  "~/.cargo/bin",
+  "~/go/bin",
+  "~/.go/bin",
+  "~/.fzf/bin",
+  "~/.local/share/fnm",
+  "~/.local/share/fnm/aliases/default/bin",
+  "~/.pixi/bin",
+  "~/.bun/bin",
+  "~/.opencode/bin",
+  "~/.nvim/bin",
+  "~/AppData/Local/dsh-software/bin",
+  "~/scoop/shims",
+  "/opt/homebrew/bin",
+  "/opt/homebrew/sbin",
+  "~/Library/Application Support/fnm/aliases/default/bin",
+]
+shell_path = ["~/.local/bin"]
+bin_dir = { user = "~/.local/bin", system = "/usr/local/bin", windows_user = "~/AppData/Local/dsh-software/bin" }
+
+# ---------------------------------------------------------------------------------------------
+# Install methods
+# ---------------------------------------------------------------------------------------------
+
+[methods.apt]
+desc = "Debian/Ubuntu package"
+when = ["family:debian"]
+scope = "system"
+install = "native:apt-refresh && { {sudo} env DEBIAN_FRONTEND=noninteractive apt-get install -y {package} || { {sudo} apt-get update && {sudo} env DEBIAN_FRONTEND=noninteractive apt-get install -y {package}; }; }"
+installed = { cmd = "dpkg-query -W -f='${Version}\\n' {package}", regex = '^(?:\d+:)?(\S+)' }
+update = "native:apt-refresh && {sudo} env DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y {package}"
+latest = { cmd = "apt-cache policy {package}", regex = 'Candidate: (?:\d+:)?(\d\S*)' }
+
+[methods.dnf]
+desc = "Fedora/RHEL package"
+when = ["family:fedora"]
+scope = "system"
+install = "{sudo} dnf install -y {package}"
+update = "{sudo} dnf upgrade -y {package}"
+installed = { cmd = "rpm -q --qf '%{{EVR}}\\n' {package}", regex = '^(?:\d+:)?(\S+)' }
+latest = { cmd = "dnf -q -C repoquery --latest-limit=1 --qf '%{{evr}}\\n' {package}", regex = '^(?:\d+:)?(\S+)' }
+
+[methods.pacman]
+desc = "Arch package"
+when = ["family:arch"]
+scope = "system"
+install = "{sudo} pacman -S --needed --noconfirm {package} || {sudo} pacman -Syu --needed --noconfirm {package}"
+installed = { cmd = "pacman -Q {package}", regex = '^\S+ (?:\d+:)?(\S+)' }
+update = "{sudo} pacman -S --needed --noconfirm {package}"
+latest = { cmd = "pacman -Si {package}", regex = '(?m)^Version\s*:\s*(?:\d+:)?(\S+)' }
+
+[methods.zypper]
+desc = "openSUSE package"
+when = ["family:suse"]
+scope = "system"
+install = "{sudo} zypper --non-interactive install {package}"
+update = "{sudo} zypper --non-interactive update {package}"
+installed = { cmd = "rpm -q --qf '%{{EVR}}\\n' {package}", regex = '^(?:\d+:)?(\S+)' }
+latest = { cmd = "zypper -n --no-refresh info {package}", regex = '(?m)^Version\s*:\s*(?:\d+:)?(\S+)' }
+
+[methods.brew]
+desc = "Homebrew package"
+when = ["os:macos"]
+expects = ["homebrew"]
+scope = "user"
+install = "HOMEBREW_NO_ENV_HINTS=1 brew install {package}"
+update = "HOMEBREW_NO_ENV_HINTS=1 brew upgrade {package}"
+installed = { cmd = "ls \"$(brew --prefix)/Cellar/{package}\" 2>/dev/null | head -n 1", regex = '(\S+)' }
+latest = { http = "https://formulae.brew.sh/api/formula/{package}.json", json = "versions.stable" }
+
+[methods.winget]
+desc = "Windows Package Manager (winget)"
+when = ["os:windows"]
+expects = ["winget"]
+scope = "user"
+install = "winget install --id {package} --exact --silent --accept-package-agreements --accept-source-agreements --scope user"
+update = "winget upgrade --id {package} --exact --silent --accept-package-agreements --accept-source-agreements"
+installed = { cmd = "winget list --id {package} --exact --accept-source-agreements", regex = '(?m)\S+\s+(\d[\w.\-+]*)\s*$' }
+
+[methods.scoop]
+desc = "Scoop user-scope Windows package"
+when = ["os:windows"]
+expects = ["scoop"]
+scope = "user"
+install = "scoop install {package}"
+update = "scoop update {package}"
+installed = { cmd = "scoop list {package}", regex = '(?m)^\s*{package}\s+(\S+)' }
+
+[methods.choco]
+desc = "Chocolatey Windows package"
+when = ["os:windows"]
+expects = ["choco"]
+scope = "system"
+install = "choco install {package} -y --no-progress"
+update = "choco upgrade {package} -y --no-progress"
+installed = { cmd = "choco list --exact {package} --limit-output", regex = '(?m)^{package}\|(\S+)' }
+
+[methods.cargo]
+desc = "Rust crate built or fetched with cargo"
+expects = ["rust-toolchain"]
+scope = "user"
+install = "native:cargo-install {package}"
+installed = { cmd = "cargo install --list", regex = '(?m)^{package} v(\S+):' }
+latest = { http = "https://crates.io/api/v1/crates/{package}", json = "crate.max_stable_version" }
+
+[methods.pipx]
+desc = "Python application in an isolated venv"
+expects = ["pipx"]
+scope = "user"
+install = "pipx install --force {package}"
+update = "pipx upgrade {package}"
+installed = { cmd = "pipx list --short", regex = '(?m)^{package} (\S+)' }
+latest = { http = "https://pypi.org/pypi/{package}/json", json = "info.version" }
+
+[methods.npm]
+desc = "Global npm package"
+expects = ["nodejs"]
+scope = "user"
+install = "npm install -g {package}"
+update = "npm install -g {package}@latest"
+installed = { cmd = "npm ls -g --depth=0", regex = '(?m)(?:^|\s){package}@(\S+)' }
+latest = { http = "https://registry.npmjs.org/{package}/latest", json = "version" }
+
+[methods.go]
+desc = "Go module built with go install"
+expects = ["go"]
+scope = "user"
+install = "go install {package}@latest"
+latest = { http = "https://proxy.golang.org/{package}/@latest", json = "Version" }
+
+[methods.github-release]
+desc = "Prebuilt binary from a GitHub release"
+scope = "any"
+defaults = { bins = ["{bin}"] }
+install = "native:fetch-release --repo {repo} --asset {asset} --bin {bins} --to {bin_dir}"
+latest = { http = "https://api.github.com/repos/{repo}/releases/latest", json = "tag_name" }
+
+[methods.script]
+desc = "Vendor install script fetched over HTTPS"
+when = ["!os:windows"]
+expects = ["curl"]
+scope = "user"
+defaults = { shell = "sh", args = [] }
+install = "curl -fsSL {url} | {sudo} {shell} -s -- {args}"
+
+[methods.ps-script]
+desc = "PowerShell vendor install script"
+when = ["os:windows"]
+scope = "user"
+install = "irm {url} | iex"
+
+[methods.file]
+desc = "Copy a local binary (self-built tools in a local overlay)"
+scope = "any"
+when = ["!os:windows"]
+install = "{sudo} install -D -m 755 {source} {bin_dir}/{bin}"
+
+# ---------------------------------------------------------------------------------------------
+# Config actions (check / apply / revert)
+# ---------------------------------------------------------------------------------------------
+
+[actions.file]
+desc = "Whole file with fixed content"
+defaults = { mode = "644" }
+check = "native:fs:write --check {path} --mode {mode} --content {content}"
+apply = "native:fs:write {path} --mode {mode} --content {content}"
+revert = "native:fs:restore {path}"
+
+[actions.block]
+desc = "Marked block inside a file (rc files, config fragments)"
+defaults = { comment = "#" }
+check = "native:fs:block --check {path} --id {block} --comment {comment} --content {content}"
+apply = "native:fs:block {path} --id {block} --comment {comment} --content {content}"
+revert = "native:fs:block --remove {path} --id {block} --comment {comment}"
+
+[actions.toml-set]
+desc = "Set one key in a TOML file, keeping the rest of the file"
+check = "native:fs:toml-set --check {file} {key} {value}"
+apply = "native:fs:toml-set {file} {key} {value}"
+revert = "native:fs:restore {file} --key {key}"
+
+[actions.ini-set]
+desc = "Set one key in an INI file section"
+check = "native:fs:ini-set --check {file} {section} {key} {value}"
+apply = "native:fs:ini-set {file} {section} {key} {value}"
+revert = "native:fs:restore {file} --key {section}.{key}"
+
+[actions.line]
+desc = "One whole line found by a regex"
+defaults = { after = "" }
+check = "native:fs:line --check {file} --match {match} --line {line} --after {after}"
+apply = "native:fs:line {file} --match {match} --line {line} --after {after}"
+revert = "native:fs:restore {file} --key {match}"
+
+[actions.link]
+desc = "Symbolic link"
+check = "native:fs:link --check {target} {link}"
+apply = "native:fs:link {target} {link}"
+revert = "native:fs:restore {link}"
+
+[actions.keep]
+desc = "Snapshot original file before an external script updates it"
+check = "native:fs:keep --check {path}"
+apply = "native:fs:keep {path}"
+revert = "native:fs:restore {path}"
+
+[actions.user-group]
+desc = "Supplementary group membership for the target user"
+check = "id -nG {user} | tr ' ' '\\n' | grep -x {group} >/dev/null"
+apply = "{sudo} groupadd -f {group} && {sudo} usermod -aG {group} {user}"
+revert = "{sudo} gpasswd -d {user} {group}"

@@ -1,0 +1,326 @@
+# Distribution and Windows package manager foundations.
+
+[tools.homebrew]
+desc = "Homebrew, the package manager used by macOS routes"
+when = ["os:macos"]
+bin = "brew"
+detect = { cmd = "brew --version", version = 'Homebrew (\S+)' }
+manual = "https://brew.sh (then open a new terminal)"
+shell = { path = ["/opt/homebrew/bin", "/opt/homebrew/sbin"] }
+
+[tools.winget]
+desc = "Windows Package Manager CLI"
+when = ["os:windows"]
+bin = "winget"
+detect = { cmd = "winget --version", version = 'v?(\S+)' }
+manual = "Install App Installer from Microsoft Store (https://aka.ms/getwinget)"
+
+[tools.scoop]
+desc = "Scoop user-scope installer for Windows"
+when = ["os:windows"]
+bin = "scoop"
+detect = { cmd = "scoop --version", version = '(\d[\w.\-]+)' }
+install = [{ method = "ps-script", url = "https://get.scoop.sh" }]
+shell = { path = ["~/scoop/shims"] }
+
+[tools.choco]
+desc = "Chocolatey package manager for Windows"
+when = ["os:windows"]
+bin = "choco"
+detect = { cmd = "choco --version", version = '(\S+)' }
+install = [{ run = "Set-ExecutionPolicy Bypass -Scope Process -Force; irm https://community.chocolatey.org/install.ps1 | iex", scope = "system" }]
+
+[tools.git]
+desc = "Version control"
+detect = { cmd = "git --version", version = 'git version (\S+)' }
+install = [
+  { method = "brew", package = "git", depends = ["homebrew"] },
+  { method = "apt", package = "git" },
+  { method = "dnf", package = "git" },
+  { method = "pacman", package = "git" },
+  { method = "zypper", package = "git" },
+  { method = "winget", package = "Git.Git", depends = ["winget"] },
+  { method = "scoop", package = "git", depends = ["scoop"] },
+  { method = "choco", package = "git", depends = ["choco"] },
+]
+
+[tools.git-lfs]
+desc = "Large file support for git"
+detect = { cmd = "git-lfs --version", version = 'git-lfs/(\S+)' }
+install = [
+  { method = "brew", package = "git-lfs", depends = ["homebrew"] },
+  { method = "apt", package = "git-lfs" },
+  { method = "dnf", package = "git-lfs" },
+  { method = "pacman", package = "git-lfs" },
+  { method = "zypper", package = "git-lfs" },
+  { method = "winget", package = "GitHub.GitLFS", depends = ["winget"] },
+  { method = "scoop", package = "git-lfs", depends = ["scoop"] },
+  { method = "choco", package = "git-lfs", depends = ["choco"] },
+]
+
+[tools.curl]
+desc = "HTTP client"
+install = [
+  { method = "apt", package = "curl" },
+  { method = "dnf", package = "curl" },
+  { method = "pacman", package = "curl" },
+  { method = "zypper", package = "curl" },
+  { method = "scoop", package = "curl", depends = ["scoop"] },
+  { method = "choco", package = "curl", depends = ["choco"] },
+]
+
+[tools.wget]
+desc = "HTTP/FTP downloader"
+install = [
+  { method = "brew", package = "wget", depends = ["homebrew"] },
+  { method = "apt", package = "wget" },
+  { method = "dnf", package = "wget" },
+  { method = "pacman", package = "wget" },
+  { method = "zypper", package = "wget" },
+  { method = "winget", package = "JernejSimoncic.Wget", depends = ["winget"] },
+  { method = "scoop", package = "wget", depends = ["scoop"] },
+  { method = "choco", package = "wget", depends = ["choco"] },
+]
+
+[tools.zsh]
+desc = "Z shell"
+when = ["!os:windows"]
+install = [
+  { method = "apt", package = "zsh" },
+  { method = "dnf", package = "zsh" },
+  { method = "pacman", package = "zsh" },
+  { method = "zypper", package = "zsh" },
+]
+
+[tools.vim]
+desc = "Vi IMproved"
+detect = { cmd = "vim --version", version = 'Vi IMproved (\d+\.\d+)' }
+install = [
+  { method = "apt", package = "vim" },
+  { method = "dnf", package = "vim" },
+  { method = "pacman", package = "vim" },
+  { method = "zypper", package = "vim" },
+  { method = "winget", package = "vim.vim", depends = ["winget"] },
+  { method = "scoop", package = "vim", depends = ["scoop"] },
+  { method = "choco", package = "vim", depends = ["choco"] },
+]
+
+[tools.tmux]
+desc = "Terminal multiplexer"
+when = ["!os:windows"]
+detect = { cmd = "tmux -V", version = 'tmux (\S+)' }
+install = [
+  { method = "brew", package = "tmux", depends = ["homebrew"] },
+  { method = "apt", package = "tmux" },
+  { method = "dnf", package = "tmux" },
+  { method = "pacman", package = "tmux" },
+  { method = "zypper", package = "tmux" },
+]
+
+[tools.screen]
+desc = "GNU Screen terminal multiplexer"
+when = ["!os:windows"]
+detect = { cmd = "(screen -v || true) 2>&1 | grep 'Screen version'" }
+install = [
+  { method = "apt", package = "screen" },
+  { method = "dnf", package = "screen" },
+  { method = "pacman", package = "screen" },
+  { method = "zypper", package = "screen" },
+]
+
+[tools.build-tools]
+desc = "C compiler, make and perl (building crates and sources)"
+when = ["!os:windows"]
+bins = ["gcc", "make", "perl"]
+detect = { cmd = "gcc --version && make --version >/dev/null && perl -v >/dev/null", version = 'gcc \S+ (?:\([^)]*\) )?(\S+)' }
+install = [
+  { method = "apt", package = ["build-essential", "gcc", "make", "perl"] },
+  { method = "dnf", package = ["gcc", "make", "perl"] },
+  { method = "pacman", package = ["base-devel", "binutils", "gcc", "make", "perl"] },
+  { method = "zypper", package = ["gcc", "make", "perl"] },
+]
+
+[tools.python3]
+desc = "Python 3 with pip and venv"
+bin = "python3"
+bins = ["python3", "python"]
+detect = { cmd = "python3 --version", version = 'Python (\S+)' }
+install = [
+  { method = "apt", package = ["python3", "python3-venv", "python3-pip"] },
+  { method = "dnf", package = ["python3", "python3-pip", "python3-devel"] },
+  { method = "pacman", package = "python-pip" },
+  { method = "zypper", package = ["python3", "python3-pip", "python3-devel", "python3-curses"] },
+  { method = "winget", package = "Python.Python.3.12", depends = ["winget"] },
+  { method = "scoop", package = "python", depends = ["scoop"] },
+  { method = "choco", package = "python", depends = ["choco"] },
+]
+
+[tools.unzip]
+desc = "Extract zip archives"
+when = ["!os:windows"]
+detect = { cmd = "unzip -v", version = 'UnZip (\S+)' }
+install = [
+  { method = "apt", package = "unzip" },
+  { method = "dnf", package = "unzip" },
+  { method = "pacman", package = "unzip" },
+  { method = "zypper", package = "unzip" },
+]
+
+[tools.p7zip]
+desc = "7-Zip archiver"
+bin = "7z"
+detect = { cmd = "7z i", version = '7-Zip[^\d]*(\d+\.\d+)' }
+install = [
+  { method = "brew", package = "p7zip", depends = ["homebrew"] },
+  { method = "apt", package = "p7zip-full" },
+  { method = "dnf", package = "7zip" },
+  { method = "pacman", package = "7zip" },
+  { method = "zypper", package = "7zip" },
+  { method = "winget", package = "7zip.7zip", depends = ["winget"] },
+  { method = "scoop", package = "7zip", depends = ["scoop"] },
+  { method = "choco", package = "7zip", depends = ["choco"] },
+]
+
+[tools.xsel]
+desc = "X selection (clipboard) command line tool"
+when = ["os:linux"]
+detect = { cmd = "command -v xsel" }
+install = [
+  { method = "apt", package = "xsel" },
+  { method = "dnf", package = "xsel" },
+  { method = "pacman", package = "xsel" },
+  { method = "zypper", package = "xsel" },
+]
+
+[tools.mosh]
+desc = "Mobile shell (roaming SSH)"
+when = ["!os:windows"]
+install = [
+  { method = "brew", package = "mosh", depends = ["homebrew"] },
+  { method = "apt", package = "mosh" },
+  { method = "dnf", package = "mosh" },
+  { method = "pacman", package = "mosh" },
+  { method = "zypper", package = "mosh" },
+]
+
+[tools.nmap]
+desc = "Network scanner"
+install = [
+  { method = "brew", package = "nmap", depends = ["homebrew"] },
+  { method = "apt", package = "nmap" },
+  { method = "dnf", package = "nmap" },
+  { method = "pacman", package = "nmap" },
+  { method = "zypper", package = "nmap" },
+  { method = "winget", package = "Insecure.Nmap", depends = ["winget"] },
+  { method = "scoop", package = "nmap", depends = ["scoop"] },
+  { method = "choco", package = "nmap", depends = ["choco"] },
+]
+
+[tools.iperf3]
+desc = "Network bandwidth measurement"
+install = [
+  { method = "brew", package = "iperf3", depends = ["homebrew"] },
+  { method = "apt", package = "iperf3" },
+  { method = "dnf", package = "iperf3" },
+  { method = "pacman", package = "iperf3" },
+  { method = "zypper", package = "iperf" },
+  { method = "scoop", package = "iperf3", depends = ["scoop"] },
+  { method = "choco", package = "iperf3", depends = ["choco"] },
+]
+
+[tools.iputils-ping]
+desc = "ping"
+when = ["os:linux"]
+bin = "ping"
+detect = { cmd = "ping -V" }
+install = [
+  { method = "apt", package = "iputils-ping" },
+  { method = "dnf", package = "iputils" },
+  { method = "pacman", package = "iputils" },
+  { method = "zypper", package = "iputils" },
+]
+
+[tools.net-tools]
+desc = "ifconfig, netstat, route"
+when = ["os:linux"]
+bin = "ifconfig"
+bins = ["ifconfig", "netstat"]
+detect = { cmd = "PATH=\"$PATH:/sbin:/usr/sbin\" netstat --version 2>&1 | grep net-tools" }
+install = [
+  { method = "apt", package = "net-tools" },
+  { method = "dnf", package = "net-tools" },
+  { method = "pacman", package = "net-tools" },
+  { method = "zypper", package = "net-tools-deprecated" },
+]
+
+[tools.pciutils]
+desc = "lspci (PCI device listing)"
+when = ["os:linux"]
+bin = "lspci"
+detect = { cmd = "PATH=\"$PATH:/sbin:/usr/sbin\" lspci --version" }
+install = [
+  { method = "apt", package = "pciutils" },
+  { method = "dnf", package = "pciutils" },
+  { method = "pacman", package = "pciutils" },
+  { method = "zypper", package = "pciutils" },
+]
+
+[tools.openssh-server]
+desc = "SSH server"
+when = ["os:linux"]
+bin = "sshd"
+detect = { cmd = "PATH=\"$PATH:/sbin:/usr/sbin\" command -v sshd" }
+install = [
+  { method = "apt", package = "openssh-server" },
+  { method = "dnf", package = "openssh-server" },
+  { method = "pacman", package = "openssh" },
+  { method = "zypper", package = "openssh-server" },
+]
+
+[tools.libfuse2]
+when = ["os:linux"]
+desc = "FUSE 2 library (AppImages)"
+bins = []
+detect = { cmd = "PATH=\"$PATH:/sbin:/usr/sbin\" ldconfig -p | grep -F libfuse.so.2 >/dev/null" }
+install = [
+  { method = "apt", package = "libfuse2" },
+  { method = "dnf", package = "fuse-libs" },
+  { method = "pacman", package = "fuse2" },
+  { method = "zypper", package = "libfuse2" },
+]
+
+[tools.fontconfig]
+when = ["!os:windows"]
+desc = "Font configuration and fc-cache"
+bin = "fc-cache"
+detect = { cmd = "fc-cache --version 2>&1" }
+install = [
+  { method = "apt", package = "fontconfig" },
+  { method = "dnf", package = "fontconfig" },
+  { method = "pacman", package = "fontconfig" },
+  { method = "zypper", package = "fontconfig" },
+]
+
+[tools.apt-tools]
+desc = "apt-utils and add-apt-repository"
+when = ["family:debian"]
+bin = "add-apt-repository"
+detect = { cmd = "command -v add-apt-repository" }
+install = [{ method = "apt", package = ["apt-utils", "software-properties-common"] }]
+
+[tools.yay]
+desc = "AUR helper"
+when = ["family:arch"]
+install = [
+  { method = "pacman", package = "yay", when = ["distro:manjaro"] },
+  { run = "git clone https://aur.archlinux.org/yay.git && cd yay && makepkg -si --noconfirm", when = ["distro:arch"], depends = ["git", "build-tools"], latest = { http = "https://aur.archlinux.org/rpc/v5/info/yay", json = "results.0.Version" } },
+]
+
+[bundles.base]
+name = "Base"
+desc = "Distribution and Windows package-manager foundations"
+items = [
+  "homebrew", "winget", "scoop", "choco", "git", "git-lfs", "curl", "wget", "zsh", "vim", "tmux",
+  "screen", "build-tools", "python3", "unzip", "p7zip", "xsel", "mosh", "nmap", "iperf3",
+  "iputils-ping", "net-tools", "pciutils", "openssh-server", "libfuse2", "fontconfig", "apt-tools", "yay",
+]
