@@ -16,25 +16,37 @@ public sealed class SessionModelMetadataTests
     private const string Model = "deepseek-v4.1-flash-1017";
 
     [Fact]
-    public void SessionMetadata_SuppliesReasoningTheAdapterDoesNotKnow()
+    public async Task SessionMetadata_SuppliesReasoningTheAdapterDoesNotKnow()
     {
         var llm = new LlmRuntime(new Context());
         llm.RegisterAdapter([Relay], new RelayAdapter());
         var max = ReasoningEffortId.Create("max");
 
-        var rejected = Assert.Throws<LlmException>(() => { _ = llm.PrepareCall(new LlmCallConfig(Relay, Model, max)); });
+        var rejected = Assert.Throws<LlmException>(() =>
+        {
+            _ = llm.PrepareCall(new LlmCallConfig(Relay, Model, max), TestContext.Current.CancellationToken);
+        });
         Assert.Equal("UNSUPPORTED_REASONING_EFFORT", rejected.Failure.Code);
 
         llm.RegisterSessionModelInfo("session-a", new LlmResolvedModelInfo(
             Relay, Model, Model, ContextWindow: 200_000, Reasoning: LlmModelReasoningInfo.FromIds(["low", "medium", "high", "max"])));
 
-        var prepared = llm.PrepareCall(new LlmCallConfig(Relay, Model, max), sessionId: "session-a").GetAwaiter().GetResult();
+        var prepared = await llm.PrepareCall(
+            new LlmCallConfig(Relay, Model, max),
+            TestContext.Current.CancellationToken,
+            sessionId: "session-a");
         Assert.Equal(max, prepared.Config.ReasoningEffort);
         Assert.Equal(200_000, prepared.ContextWindow);
         Assert.Equal(4, llm.ResolveModelInfo(Relay, Model, "session-a").Reasoning!.Efforts.Count);
 
         // 别的会话不受影响: 客户端带来的端点与档位不能泄漏给同一宿主上的其他会话。
-        Assert.Throws<LlmException>(() => { _ = llm.PrepareCall(new LlmCallConfig(Relay, Model, max), sessionId: "session-b"); });
+        Assert.Throws<LlmException>(() =>
+        {
+            _ = llm.PrepareCall(
+                new LlmCallConfig(Relay, Model, max),
+                TestContext.Current.CancellationToken,
+                sessionId: "session-b");
+        });
         Assert.Null(llm.ResolveModelInfo(Relay, Model, "session-b").Reasoning);
     }
 

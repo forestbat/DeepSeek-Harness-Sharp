@@ -736,8 +736,8 @@ public sealed class PluginGuiExtensibilityTests
     private static IReadOnlyList<string> ChatBanners(Window window)
         => [.. window.GetVisualDescendants().OfType<ChatView>()
             .SelectMany(view => view.FindControl<ItemsControl>("PluginChatBannerHost")?.GetVisualDescendants().OfType<TextBlock>() ?? [])
-            .Select(block => block.Text)
-            .Where(text => text is { Length: > 0 })];
+            .Select(block => block.Text ?? string.Empty)
+            .Where(text => text.Length > 0)];
 
     private static string CompileGuiPlugin(string root, string folder, string assemblyName, string package, string tag)
     {

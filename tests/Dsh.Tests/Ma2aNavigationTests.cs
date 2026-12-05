@@ -98,7 +98,7 @@ public sealed class Ma2aNavigationTests
             }
 
             Assert.Null(workspace.PageContent);
-            Assert.Empty(window.GetVisualDescendants().OfType<Ma2aView>().Where(view => view.IsAttachedToVisualTree()));
+            Assert.DoesNotContain(window.GetVisualDescendants().OfType<Ma2aView>(), view => view.IsAttachedToVisualTree());
         });
 
     private static TabControl MachinesTabs(MainWindow window) => window.GetVisualDescendants()

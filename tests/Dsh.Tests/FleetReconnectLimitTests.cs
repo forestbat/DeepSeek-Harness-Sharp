@@ -20,7 +20,7 @@ public sealed class FleetReconnectLimitTests
         {
             File.WriteAllText(Path.Combine(home, "settings.yaml"), "fleet:\n  machines: []\n  reconnect_max_attempts: 3\n");
             var config = new MachineStore(new HarnessHome(home)).Load();
-            Assert.Equal(3, config.Reconnect.MaxAttempts);
+            Assert.Equal(3, Assert.IsType<ReconnectSettings>(config.Reconnect).MaxAttempts);
         }
         finally
         {

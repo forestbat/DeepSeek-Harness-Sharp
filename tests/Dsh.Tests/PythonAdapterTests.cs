@@ -18,7 +18,8 @@ public sealed class PythonAdapterTests
         var declarations = await provider.ExtractAsync(
             document,
             null,
-            new SymbolGraph(document.Uri, document.Version, [], []));
+            new SymbolGraph(document.Uri, document.Version, [], []),
+            TestContext.Current.CancellationToken);
         Assert.Contains(declarations, declaration => declaration.Name == "Demo");
         Assert.Contains(declarations, declaration => declaration.Name == "add");
         Assert.Contains(declarations, declaration => declaration.Name == "value");
@@ -32,7 +33,8 @@ public sealed class PythonAdapterTests
         var provider = new PythonTypeProvider();
         var type = await provider.ResolveAsync(
             document,
-            new LspRange(new LspPosition(0, 0), new LspPosition(0, 6)));
+            new LspRange(new LspPosition(0, 0), new LspPosition(0, 6)),
+            TestContext.Current.CancellationToken);
 
         Assert.NotNull(type);
         Assert.Equal(TypeExpressionKind.Generic, type.Kind);
@@ -55,7 +57,8 @@ public sealed class PythonAdapterTests
         var provider = new PythonFlowProvider();
         var flow = await provider.BuildAsync(
             document,
-            new LspRange(new LspPosition(0, 4), new LspPosition(0, 10)));
+            new LspRange(new LspPosition(0, 4), new LspPosition(0, 10)),
+            TestContext.Current.CancellationToken);
 
         Assert.NotNull(flow);
         Assert.NotEmpty(flow.Nodes);
@@ -74,7 +77,8 @@ public sealed class PythonAdapterTests
         var edges = await provider.ResolveAsync(
             ".",
             document,
-            new LspRange(new LspPosition(0, 0), new LspPosition(0, 5)));
+            new LspRange(new LspPosition(0, 0), new LspPosition(0, 5)),
+            TestContext.Current.CancellationToken);
 
         Assert.Contains(edges, edge => edge.Kind == SymbolEdgeKind.Definition);
         Assert.Contains(edges, edge => edge.Kind == SymbolEdgeKind.Reference

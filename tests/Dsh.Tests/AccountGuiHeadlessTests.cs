@@ -120,7 +120,7 @@ public sealed class AccountGuiHeadlessTests
             var button = window.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "TitleAccount");
             Assert.True(button.IsEffectivelyVisible);
             Assert.Equal("登录到 DeepSeek", button.Content);
-            Assert.Equal(WindowDecorationProperties.GetElementRole(button), WindowDecorationsElementRole.DecorationsElement);
+            Assert.Equal(WindowDecorationsElementRole.DecorationsElement, WindowDecorationProperties.GetElementRole(button));
             Assert.Equal(VerticalAlignment.Center, button.VerticalContentAlignment);
 
             // 上下留白对称: 按钮在标题栏里垂直居中, 不是贴着上沿。
@@ -170,7 +170,7 @@ public sealed class AccountGuiHeadlessTests
             var button = window.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "TitleAccount");
             Assert.True(button.IsEffectivelyVisible);
             Assert.Equal("小明", button.Content);
-            Assert.True(button.Classes.Contains("signedIn"));
+            Assert.Contains("signedIn", button.Classes);
         }
         finally
         {

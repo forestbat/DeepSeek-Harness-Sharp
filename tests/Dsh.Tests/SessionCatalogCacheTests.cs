@@ -23,7 +23,7 @@ public class SessionCatalogCacheTests
         await using var env = await GuiTestEnvironment.CreateAsync();
         // 空会话不落盘: 先写入一条消息, 让这个会话真正出现在磁盘上。
         env.Agent.Session.Append(new UserMessagePayload(MessageFactory.CreateUserText("缓存用例")), new SurfaceOp.Append());
-        env.App.Ctx.Get<SessionStore>(SessionStore.ServiceName)!.Flush(env.Agent.Session).GetAwaiter().GetResult();
+        await env.App.Ctx.Get<SessionStore>(SessionStore.ServiceName)!.Flush(env.Agent.Session);
         var persistence = env.App.Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName);
         Assert.NotNull(persistence);
         await using var fleet = FleetWorkspace.ForContext(env.App.Ctx, env.App.Home, null);

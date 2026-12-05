@@ -14,6 +14,7 @@ public class DaemonInputReaderTests
     [Fact(Timeout = 30000)]
     public void ReadsPaste_ShiftEnter_AndCjkPunctuation_FromTheByteChannel()
     {
+        var token = TestContext.Current.CancellationToken;
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         try
@@ -26,21 +27,21 @@ public class DaemonInputReaderTests
 
             // ① 括号粘贴: 一个事件, 换行原样保留
             writer.Write("\u001b[200~第一行\r\n第二行\u001b[201~"u8);
-            var paste = ReadUntil(reader, input => input.IsPaste);
+            var paste = ReadUntil(reader, input => input.IsPaste, token);
             Assert.Equal("第一行\r\n第二行", paste.Paste);
 
             // ② 中文歧义标点: 逐字插入, 不被换成 ASCII
             writer.Write("“好”……——"u8);
             var text = new StringBuilder();
             while (text.Length < "“好”……——".Length)
-                text.Append(ReadUntil(reader, _ => true).Key.KeyChar);
+                text.Append(ReadUntil(reader, _ => true, token).Key.KeyChar);
             Assert.Equal("“好”……——", text.ToString());
 
             // ③ Shift+Enter 的两种编码都解成"带 Shift 的 Enter"
             foreach (var sequence in new[] { "\u001b[13;2u", "\u001b[27;2;13~" })
             {
                 writer.Write(Encoding.ASCII.GetBytes(sequence));
-                var lineBreak = ReadUntil(reader, input => input.Key.Key == ConsoleKey.Enter);
+                var lineBreak = ReadUntil(reader, input => input.Key.Key == ConsoleKey.Enter, token);
                 Assert.True((lineBreak.Key.Modifiers & ConsoleModifiers.Shift) != 0, sequence);
             }
         }
@@ -50,9 +51,9 @@ public class DaemonInputReaderTests
         }
     }
 
-    private static TerminalInputEvent ReadUntil(DaemonInputReader reader, Func<TerminalInputEvent, bool> match)
+    private static TerminalInputEvent ReadUntil(
+        DaemonInputReader reader, Func<TerminalInputEvent, bool> match, CancellationToken token)
     {
-        var token = TestContext.Current.CancellationToken;
         var deadline = DateTime.UtcNow.AddSeconds(5);
         while (DateTime.UtcNow < deadline && !token.IsCancellationRequested)
         {
@@ -64,4 +65,3 @@ public class DaemonInputReaderTests
         throw new InvalidOperationException("输入事件没有到达");
     }
 }
-

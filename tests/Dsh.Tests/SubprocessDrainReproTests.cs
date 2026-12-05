@@ -28,7 +28,9 @@ public class SubprocessDrainReproTests
             Signal = abort.Token,
         });
 
-        var done = await Task.WhenAny(handle.Done, Task.Delay(TimeSpan.FromSeconds(20)));
+        var done = await Task.WhenAny(
+            handle.Done,
+            Task.Delay(TimeSpan.FromSeconds(20), TestContext.Current.CancellationToken));
 
         Assert.True(ReferenceEquals(done, handle.Done),
             $"根进程退出后 Done 仍未完成: 孙进程继承了 stdout, 排空永远等不到 EOF (pid {handle.Pid})");
@@ -46,17 +48,19 @@ public class SubprocessDrainReproTests
             Cwd = Path.GetTempPath(),
             Signal = abort.Token,
         });
-        await Task.Delay(500);
+        await Task.Delay(500, TestContext.Current.CancellationToken);
 
         abort.Cancel();
-        var done = await Task.WhenAny(handle.Done, Task.Delay(TimeSpan.FromSeconds(20)));
+        var done = await Task.WhenAny(
+            handle.Done,
+            Task.Delay(TimeSpan.FromSeconds(20), TestContext.Current.CancellationToken));
 
         Assert.True(ReferenceEquals(done, handle.Done),
             $"取消之后 Done 仍未完成: 停止按钮点多少次都不会有反应 (pid {handle.Pid})");
     }
 
     [Fact(Timeout = 120000)]
-    public void ShellTool_ReturnsWhenGrandchildKeepsStdoutOpen()
+    public async Task ShellTool_ReturnsWhenGrandchildKeepsStdoutOpen()
     {
         if (!ShellProbe.Pwsh)
             Assert.Skip("pwsh 不可用, 跳过依赖外部 shell 的用例");
@@ -78,10 +82,10 @@ public class SubprocessDrainReproTests
             Signal = default,
         });
 
-        var finished = result.Wait(TimeSpan.FromSeconds(30));
-        Assert.True(finished,
+        var finished = await Task.WhenAny(result, Task.Delay(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+        Assert.True(ReferenceEquals(finished, result),
             "工具调用被孙进程占着的管道拖住, 永远不返回: 这就是停止按钮没反应的原因");
-        Assert.False(result.Result.IsError);
+        Assert.False((await result).IsError);
     }
 
     /** 启动一个后台且与父进程脱离的孙进程, 它继承父进程的 stdout/stderr 管道。 */

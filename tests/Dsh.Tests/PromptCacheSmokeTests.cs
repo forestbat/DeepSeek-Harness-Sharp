@@ -51,7 +51,7 @@ public sealed class PromptCacheSmokeTests
         var rates = await RunRounds(adapter);
 
         var report = $"{channel} ({adapter.ProviderInfo.Id}) hit rates: {string.Join(", ", rates.Select(rate => rate.ToString("P2")))}";
-        await Console.Out.WriteLineAsync(report);
+        await Console.Out.WriteLineAsync(report, TestContext.Current.CancellationToken);
         Assert.True(rates.Length == Rounds, $"{report} — expected {Rounds} measured requests");
         Assert.True(rates[2..].All(rate => rate >= ExpectedHitRate), report);
     }
@@ -89,7 +89,8 @@ public sealed class PromptCacheSmokeTests
                 .OfType<AssistantMessagePayload>()
                 .Select(payload => payload.Usage)
                 .Where(usage => usage is { InputTokens: > 0 })
-                .Select(usage => (double)usage!.CacheReadTokens / usage.InputTokens),
+                // 未报告缓存命中就是 0: 直接 cast double? 会在没有该字段时抛异常。
+                .Select(usage => (usage!.CacheReadTokens ?? 0) / usage.InputTokens),
         ];
     }
 
@@ -124,6 +125,5 @@ public sealed class PromptCacheSmokeTests
         });
     }
 }
-
 
 

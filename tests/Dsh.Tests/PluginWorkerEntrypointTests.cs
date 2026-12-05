@@ -35,13 +35,13 @@ public sealed class PluginWorkerEntrypointTests
             using var peer = JsonRpcChannel.ServeMethods(stream, PluginSandboxWire.Formatter(), new Broker(tools).Methods());
             Task<T> Ask<T>(string method, object request) => peer.InvokeAsync<T>(method, signal, request);
             PluginSandboxReady ready;
-            try { ready = await Ask<PluginSandboxReady>(PluginSandboxMethods.Ready, new PluginSandboxAck()).WaitAsync(TimeSpan.FromSeconds(6)); }
+            try { ready = await Ask<PluginSandboxReady>(PluginSandboxMethods.Ready, new PluginSandboxAck()).WaitAsync(TimeSpan.FromSeconds(6), TestContext.Current.CancellationToken); }
             catch (Exception handshake)
             {
                 process.StandardInput.Close();
                 process.Kill(entireProcessTree: true);
                 string detail;
-                try { detail = await error.WaitAsync(TimeSpan.FromSeconds(2)); } catch (Exception) { detail = ""; }
+                try { detail = await error.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken); } catch (Exception) { detail = ""; }
                 throw new InvalidOperationException($"{handshake.GetType().Name}: {handshake.Message}; stderr: {detail}", handshake);
             }            Assert.Equal(PluginSandboxMethods.Version, ready.Version);
             Assert.Equal(process.Id, ready.Pid);

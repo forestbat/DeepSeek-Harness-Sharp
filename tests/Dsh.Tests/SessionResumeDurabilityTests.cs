@@ -28,7 +28,7 @@ public sealed class SessionResumeDurabilityTests : IDisposable
     }
 
     [Fact]
-    public void ResumingAnInterruptedTurn_PersistsTheSyntheticClosers_EveryTime()
+    public async Task ResumingAnInterruptedTurn_PersistsTheSyntheticClosers_EveryTime()
     {
         using var persistence = new JsonlSessionPersistence(_root, compression: JsonlCompression.None);
         var header = NewHeader();
@@ -59,15 +59,15 @@ public sealed class SessionResumeDurabilityTests : IDisposable
                 var resumed = Session.FromRestore(header.Id, [.. history, .. closers], handle.Header, handle.InheritedEventCount);
 
                 // 接线接管磁盘日志: 内存里多出来的尾部(合成收尾)在**没有后续事件**的情况下也要落盘。
-                context.Events.Parallel(new SessionCreatedNotification(resumed)).GetAwaiter().GetResult();
-                context.Events.Parallel(new SessionFlushNotification(resumed)).GetAwaiter().GetResult();
+                await context.Events.Parallel(new SessionCreatedNotification(resumed));
+                await context.Events.Parallel(new SessionFlushNotification(resumed));
 
                 stored = persistence.StoredEventCount(header.Id);
                 Assert.True(resumed.Seq == stored,
                     $"第 {attempt + 1} 次恢复后: 内存 {resumed.Seq} 条, 磁盘 {stored} 条, 历史 {history.Count} 条, 合成收尾 {closers.Count} 条");
 
                 // 会话生命周期结束: 让接线收掉写句柄, 下一轮才能重新接管同一份日志。
-                context.Events.Parallel(new SessionDisposedNotification(resumed)).GetAwaiter().GetResult();
+                await context.Events.Parallel(new SessionDisposedNotification(resumed));
             }
         }
     }

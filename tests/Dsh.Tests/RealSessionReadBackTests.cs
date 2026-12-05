@@ -39,6 +39,7 @@ public sealed class RealSessionReadBackTests
             var ran = 0;
             foreach (var (id, bytes) in Sessions(root))
             {
+                TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
                 using var handle = persistence.Open(id, SessionAccess.Read);
                 var baseline = Live();
                 var events = handle.Read();
