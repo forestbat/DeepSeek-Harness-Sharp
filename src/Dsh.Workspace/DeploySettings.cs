@@ -43,8 +43,27 @@ public sealed record ReconnectSettings
     public int MaxAttempts { get; init; } = DefaultMaxAttempts;
 }
 
+/** machine_* 工具的阈值: 一台连不上的机器最多等多久, 一次最多列多少会话。 */
+public sealed record SessionToolSettings
+{
+    public const int DefaultConnectWaitSeconds = 20;
+    public const int DefaultListLimit = 40;
+
+    public int ConnectWaitSeconds { get; init; } = DefaultConnectWaitSeconds;
+
+    public int ListLimit { get; init; } = DefaultListLimit;
+
+    public TimeSpan ConnectWait => TimeSpan.FromSeconds(ConnectWaitSeconds);
+
+    public bool IsDefault => this == new SessionToolSettings();
+}
+
 /** The persisted fleet configuration: the SSH and extra local machines (the default local machine is implicit) and the deployment preferences. */
-public sealed record FleetConfig(IReadOnlyList<MachineSpec> Machines, DeploySettings Deploy, ReconnectSettings? Reconnect = null)
+public sealed record FleetConfig(
+    IReadOnlyList<MachineSpec> Machines,
+    DeploySettings Deploy,
+    ReconnectSettings? Reconnect = null,
+    SessionToolSettings? SessionTools = null)
 {
     public static FleetConfig Empty { get; } = new([], new DeploySettings());
 

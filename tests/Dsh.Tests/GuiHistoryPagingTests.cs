@@ -35,7 +35,7 @@ public sealed class GuiHistoryPagingTests
     public async Task AnyPageBudget_DeliversTheWholeHistory(int pageBytes) => await HeadlessGui.RunAsync(async () =>
     {
         await using var host = await HarnessHostFixture.CreateAsync(
-            "pg", Ct,
+            "pg", TestContext.Current.CancellationToken,
             hiddenCapabilities: [HostProtocol.LogSliceCapability],
             snapshotPageBytes: pageBytes);
         var session = host.Environment.Agent.Session;
@@ -103,7 +103,7 @@ public sealed class GuiHistoryPagingTests
     {
         var probe = new ShortPageProbe();
         await using var host = await HarnessHostFixture.CreateAsync(
-            "pg2", Ct, decorateBackend: probe.Decorate, snapshotPageBytes: 4_096);
+            "pg2", TestContext.Current.CancellationToken, decorateBackend: probe.Decorate, snapshotPageBytes: 4_096);
         var session = host.Environment.Agent.Session;
         var id = session.Id.Value;
         for (var turn = 1; turn <= 20; turn += 1)

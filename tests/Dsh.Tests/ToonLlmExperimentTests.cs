@@ -34,7 +34,8 @@ public sealed class ToonLlmExperimentTests
             ReasoningEffort: "high");
         using var app = await HarnessComposer.Compose(options, global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
         await Console.Error.WriteLineAsync(
-            $"activations: {string.Join(", ", app.Composition!.Activations.Select(a => a.Name))}");
+            $"activations: {string.Join(", ", app.Composition!.Activations.Select(a => a.Name))}",
+            TestContext.Current.CancellationToken);
         var failures = new List<string>();
         app.Ctx.On<AgentErrorNotification>(notification => failures.Add(notification.Error.ToString()), new EventOptions { Global = true });
 

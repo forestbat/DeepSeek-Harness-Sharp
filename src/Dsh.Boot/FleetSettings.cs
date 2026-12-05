@@ -17,6 +17,14 @@ public sealed class FleetSettings
     /** 连续失败(建连报错或心跳超时)达到该次数就停止重连, 等用户手动重试; 0 表示不限。正常断开不计入。 */
     [YamlMember(Alias = "reconnect_max_attempts")]
     public int? ReconnectMaxAttempts { get; set; }
+
+    /** machine_* 工具等一台机器连上的上限秒数; 连不上的机器不会把整个调用拖住。 */
+    [YamlMember(Alias = "session_connect_wait_seconds")]
+    public int? SessionConnectWaitSeconds { get; set; }
+
+    /** machine_* 工具一次最多列出多少个会话。 */
+    [YamlMember(Alias = "session_list_limit")]
+    public int? SessionListLimit { get; set; }
 }
 
 /** 一台机器; kind 为 ssh、iroh、wsl 或 local, local 只用 name 与 harnessHome。 */

@@ -66,7 +66,11 @@ public sealed class MachineStore(HarnessHome home) : IMachineCatalog
 
     private static FleetConfig FromSettings(FleetSettings fleet)
     {
-        var config = new FleetConfig([.. fleet.Machines.Select(FromSettings)], FromSettings(fleet.Deploy), FromSettings(fleet.ReconnectMaxAttempts));
+        var config = new FleetConfig(
+            [.. fleet.Machines.Select(FromSettings)],
+            FromSettings(fleet.Deploy),
+            FromSettings(fleet.ReconnectMaxAttempts),
+            FromSettings(fleet.SessionConnectWaitSeconds, fleet.SessionListLimit));
         foreach (var machine in config.Machines)
         {
             ValidateOutboundTunnel(machine);
@@ -115,17 +119,34 @@ public sealed class MachineStore(HarnessHome home) : IMachineCatalog
     private static ReconnectSettings FromSettings(int? maxAttempts)
         => maxAttempts is { } attempts ? new ReconnectSettings { MaxAttempts = attempts } : new ReconnectSettings();
 
+    private static SessionToolSettings FromSettings(int? connectWaitSeconds, int? listLimit)
+    {
+        var defaults = new SessionToolSettings();
+        var settings = new SessionToolSettings
+        {
+            ConnectWaitSeconds = connectWaitSeconds ?? defaults.ConnectWaitSeconds,
+            ListLimit = listLimit ?? defaults.ListLimit,
+        };
+        if (settings.ConnectWaitSeconds < 1 || settings.ListLimit < 1)
+            throw new InvalidOperationException(
+                "fleet.session_connect_wait_seconds 与 fleet.session_list_limit 必须是正数");
+        return settings;
+    }
+
     /** Defaults are left out, so the section only shows what the user chose; an empty list with default preferences removes the section. */
     private static FleetSettings? ToSettings(FleetConfig config)
     {
         var reconnectIsDefault = config.Reconnect is null || config.Reconnect == new ReconnectSettings();
-        if (config.Machines.Count == 0 && config.Deploy == new DeploySettings() && reconnectIsDefault)
+        var sessionTools = config.SessionTools ?? new SessionToolSettings();
+        if (config.Machines.Count == 0 && config.Deploy == new DeploySettings() && reconnectIsDefault && sessionTools.IsDefault)
             return null;
         return new FleetSettings
         {
             Machines = [.. config.Machines.Select(ToSettings)],
             Deploy = ToSettings(config.Deploy),
             ReconnectMaxAttempts = reconnectIsDefault ? null : config.Reconnect!.MaxAttempts,
+            SessionConnectWaitSeconds = sessionTools.IsDefault ? null : sessionTools.ConnectWaitSeconds,
+            SessionListLimit = sessionTools.IsDefault ? null : sessionTools.ListLimit,
         };
     }
 

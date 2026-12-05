@@ -77,6 +77,12 @@ public sealed record ProjectionSnapshot
     public int DisplayTurn { get; init; }
 
     public int CurrentDisplayTurn { get; init; }
+
+    /**
+     * 宿主 inbox 里还排着的用户消息(下一轮 / 下一步)。它们不是消息事件, 因此不进 Messages,
+     * 但要跟着缓存走: 少了这一段, 重开之后那条"⏸ 已排队"就消失了(旧缓存读出来是空队列)。
+     */
+    public IReadOnlyList<QueuedUserSnapshot> Queued { get; init; } = [];
 }
 
 public sealed record LlmHeaderSnapshot(
@@ -189,6 +195,9 @@ public sealed record TraceSnapshot
 }
 
 public sealed record PendingToolSnapshot(string CallId, string Name, string Arguments, int Message);
+
+/** 队列里的一条用户消息: 目标(下一轮/下一步) + 正文; 正文就是气泡上那行字。 */
+public sealed record QueuedUserSnapshot(string Target, string Text);
 
 public sealed record DeliverablePresentationSnapshot(long Seq, IReadOnlyList<PresentedFileSnapshot> Files);
 

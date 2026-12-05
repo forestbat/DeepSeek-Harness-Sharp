@@ -82,11 +82,13 @@ public sealed class TuiHistoryAcceptanceTests
                 var row = await ValidateAsync(root, pick, random);
                 if (row is null)
                 {
-                    await Console.Out.WriteLineAsync($"skip {pick.Id} ({pick.Megabytes}MB): 日志里没有事件, 无历史可验收");
+                    await Console.Out.WriteLineAsync(
+                        $"skip {pick.Id} ({pick.Megabytes}MB): 日志里没有事件, 无历史可验收",
+                        TestContext.Current.CancellationToken);
                     continue;
                 }
                 await File.AppendAllLinesAsync(csv, [row], TestContext.Current.CancellationToken);
-                await Console.Out.WriteLineAsync($"ok   {pick.Id} ({pick.Megabytes}MB) {row}");
+                await Console.Out.WriteLineAsync($"ok   {pick.Id} ({pick.Megabytes}MB) {row}", TestContext.Current.CancellationToken);
                 // 列序: session,mb,events,residentFrom,reverted,turns,…,jumps(index 11)
                 if (int.TryParse(row.Split(',')[11], out var jumps) && jumps >= MultiJumpThreshold)
                     multiJumpSessions += 1;
@@ -94,7 +96,9 @@ public sealed class TuiHistoryAcceptanceTests
             catch (Exception error)
             {
                 failures.AppendLine($"{pick.Project}/{pick.Id} ({pick.Megabytes}MB): {error.Message}");
-                await Console.Out.WriteLineAsync($"FAIL {pick.Id} ({pick.Megabytes}MB): {error.Message}");
+                await Console.Out.WriteLineAsync(
+                    $"FAIL {pick.Id} ({pick.Megabytes}MB): {error.Message}",
+                    TestContext.Current.CancellationToken);
             }
         }
 
@@ -406,7 +410,6 @@ public sealed class TuiHistoryAcceptanceTests
 
 
 }
-
 
 
 

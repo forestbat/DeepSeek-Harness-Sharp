@@ -88,6 +88,13 @@ public sealed partial class MessageViewModel : ObservableObject
     [ObservableProperty]
     private bool _isStreaming;
 
+    /**
+     * 宿主 inbox 里还没被回合取用的用户消息: 它还不是 user/message 事件, 但必须画出来 ——
+     * 发完消息却什么都看不到, 用户会以为那条提示丢了(与 TUI 的"⏸ 已排队"一致)。
+     */
+    [ObservableProperty]
+    private bool _isQueued;
+
     [ObservableProperty]
     private bool _isExpanded;
 
@@ -209,6 +216,11 @@ public sealed partial class MessageViewModel : ObservableObject
     /** 上下文注入行自带说明文案, 不再重复显示角色标签。 */
     public bool HasRole => Kind != MessageKind.Context;
 
+    /** 气泡上的角色标签: 排队中的消息用"⏸ 已排队"替掉角色名。 */
+    public string RoleLabel => IsQueued ? QueuedRoleLabel : Role;
+
+    public const string QueuedRoleLabel = "⏸ 已排队";
+
     public HorizontalAlignment Align => IsUser ? HorizontalAlignment.Right : HorizontalAlignment.Left;
 
     /** 思考/工具/结果/上下文/系统消息可折叠; 摊平后不超过 PreviewChars 的短消息默认展开, 流式消息构造时内容未定, 默认折叠。 */
@@ -325,6 +337,8 @@ public sealed partial class MessageViewModel : ObservableObject
     }
 
     partial void OnTextChanged(string value) => OnPropertyChanged(nameof(BodyText));
+
+    partial void OnIsQueuedChanged(bool value) => OnPropertyChanged(nameof(RoleLabel));
 
     partial void OnDetailChanged(string value)
     {

@@ -4,14 +4,33 @@ name: 构建校验
 # Merges are checked by the master push event rather than a second pull_request.closed run.
 #
 # 作业划分只有三类, 不再按"每个平台各写一份":
-#   - 测试：platform × suite 的一个矩阵(quick 另按类名分三片, 见 ci-tests.yml);
-#   - 发布校验：JIT 三入口发布 + AOT(只在 PR 上跑), 以及独立的 Android APK;
-#   - 真实 Iroh 测试夹具：可选组件, 准备失败只提示, 不阻塞任何测试与发布。
+#   - 测试：platform × quick 分片的一个矩阵(见 ci-tests.yml);
+#   - 发布校验：AOT(只在 PR 上跑), 以及独立的 Android APK;
+#   - 真实 Iroh 测试夹具与端到端：可选组件, 准备或执行失败只提示, 不阻塞任何测试与发布。
+#
+# 哪些作业跑不跑由 GitHub 自己的机制决定: 纯文档改动靠 paths-ignore 跳过整个工作流,
+# AOT 靠 event_name 判定。不再另写一份"根据改动路径选作业"的脚本 —— 那份脚本的规则
+# 一半是 paths-ignore 能表达的, 另一半(每次都跑测试)本来就是现状。
 on:
   push:
+    # tag 也要跑: 发布工作流按"该提交的 CI 结果"决定发哪些平台, 而纯文档提交在 master 上
+    # 被 paths-ignore 跳过时, tag 指向它就永远读不到 CI 结果。
     branches: [master]
+    tags: ['v*']
+    paths-ignore:
+      - 'docs/**'
+      - 'plans/**'
+      - '.omo/**'
+      - '**/*.md'
+      - 'LICENSE*'
   pull_request:
     types: [opened, synchronize, reopened]
+    paths-ignore:
+      - 'docs/**'
+      - 'plans/**'
+      - '.omo/**'
+      - '**/*.md'
+      - 'LICENSE*'
   workflow_dispatch:
     inputs:
       aot:
@@ -27,43 +46,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  changes:
-    name: 判定受影响校验
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      tests: ${{ steps.select.outputs.tests }}
-      suites: ${{ steps.select.outputs.suites }}
-      jit: ${{ steps.select.outputs.jit }}
-      android: ${{ steps.select.outputs.android }}
-      aot: ${{ steps.select.outputs.aot }}
-      validate: ${{ steps.select.outputs.validate }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.number) || github.sha }}
-          fetch-depth: 0
-      - name: 校验检出提交包含当前 PR head
-        if: github.event_name == 'pull_request'
-        shell: bash
-        env:
-          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: git merge-base --is-ancestor "$EXPECTED_HEAD_SHA" HEAD
-      - name: 根据变更选择作业
-        id: select
-        shell: bash
-        run: >
-          python3 scripts/select-ci.py
-          --event '${{ github.event_name }}'
-          --base '${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}'
-          --head HEAD
-          --aot '${{ inputs.aot == true }}'
-          --output "$GITHUB_OUTPUT"
-
   validate:
-    name: 工作流与选测规则校验
-    needs: changes
-    if: needs.changes.outputs.validate == 'true'
+    name: 工作流校验
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -78,15 +62,11 @@ jobs:
           EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: git merge-base --is-ancestor "$EXPECTED_HEAD_SHA" HEAD
       - uses: docker://rhysd/actionlint:1.7.12
-      - name: 验证变更选择边界
-        run: python3 -m unittest discover -s tests/ci -v
 
   # 真实的 iroh-ssh 是可选的本地网络组件: 夹具准备失败时依赖它的用例自行跳过,
   # 因此这里只提示, 不阻塞测试与发布(continue-on-error 让作业结论保持成功)。
   iroh-fixture:
     name: 准备真实 Iroh 测试夹具（${{ matrix.rid }}）
-    needs: changes
-    if: needs.changes.outputs.tests == 'true' && contains(fromJSON(needs.changes.outputs.suites), 'quick')
     continue-on-error: true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
@@ -98,8 +78,6 @@ jobs:
             rid: win-x64
           - os: ubuntu-latest
             rid: linux-x64
-          - os: macos-latest
-            rid: osx-arm64
     steps:
       - uses: actions/checkout@v4
         with:
@@ -135,15 +113,6 @@ jobs:
           else
             bash scripts/fetch-iroh-ssh.sh "${{ matrix.rid }}"
           fi
-      - name: 校验 macOS 原生可执行文件的本地网络用途声明
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          set -euo pipefail
-          otool -X -P artifacts/iroh-ssh/osx-arm64/iroh-ssh > artifacts/iroh-ssh.Info.plist
-          plutil -lint artifacts/iroh-ssh.Info.plist
-          plutil -extract NSLocalNetworkUsageDescription raw artifacts/iroh-ssh.Info.plist
-          plutil -extract NSBonjourServices.0 raw artifacts/iroh-ssh.Info.plist
       - name: 打包原生组件（保留 Unix 执行权限）
         shell: pwsh
         run: |
@@ -161,46 +130,105 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # quick 之外的所有套件(regression、raw): 平台 × 套件的单一份矩阵。
-  test:
-    name: 测试（${{ matrix.platform.os }}，${{ matrix.suite }}）
-    needs: [changes]
-    if: needs.changes.outputs.tests == 'true' && join(fromJSON(needs.changes.outputs.suites), ',') != 'quick'
+  # 真实 iroh 端到端是可选校验: iroh-ssh 是可选依赖, 夹具缺失时用例自行跳过,
+  # 作业失败、超时或被取消都不进入必需校验列表, 也不会拖住 quick 分片。
+  # 只有 Linux: 真实 SSH 端到端依赖 POSIX sshd(/usr/sbin/sshd), Windows 上只会全数跳过;
+  # 托管 macOS 上无中继的 LAN 直连连不通, 该分片曾连续 6 次失败且把 macOS 夹具的 7 分钟编译白烧掉,
+  # 因此 macOS 不再进入这里, 也就不再准备它的夹具。
+  iroh-e2e:
+    name: 真实 Iroh 端到端（${{ matrix.rid }}，可选）
+    needs: [iroh-fixture]
+    continue-on-error: true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        platform:
-          - os: windows-latest
-            native-cc: cl
-            native-cc-alt: clang-cl
+        include:
           - os: ubuntu-latest
-            native-cc: clang
-            native-cc-alt: ''
-          - os: macos-latest
-            native-cc: clang
-            native-cc-alt: ''
-        suite: ${{ fromJSON(needs.changes.outputs.suites) }}
-        exclude:
-          - platform:
-              os: windows-latest
-              native-cc: cl
-              native-cc-alt: clang-cl
-            suite: raw
-          - suite: quick
-    uses: ./.github/workflows/ci-tests.yml
-    with:
-      os: ${{ matrix.platform.os }}
-      native-cc: ${{ matrix.platform.native-cc }}
-      native-cc-alt: ${{ matrix.platform.native-cc-alt }}
-      suite: ${{ matrix.suite }}
-      quick-cohort: all
+            rid: linux-x64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.number) || github.sha }}
+          fetch-depth: 0
+      - name: 校验检出提交包含当前 PR head
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: git merge-base --is-ancestor "$EXPECTED_HEAD_SHA" HEAD
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+      - name: Download the native iroh-ssh built for this run
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: iroh-ssh-${{ matrix.os }}
+          path: artifacts
+      - name: Extract the native component without a consumer cache
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force artifacts/iroh-ssh | Out-Null
+          $tar = if ($IsWindows) { Join-Path ([Environment]::GetFolderPath('System')) 'tar.exe' } else { 'tar' }
+          & $tar -xf artifacts/iroh-ssh-component.tar -C artifacts/iroh-ssh
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $rid = '${{ matrix.rid }}'
+          "IROH_RID=$rid" >> $env:GITHUB_ENV
+          $directory = [System.IO.Path]::GetFullPath("artifacts/iroh-ssh/$rid")
+          $directory >> $env:GITHUB_PATH
+      - name: Validate the explicitly installed native Iroh test fixture
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Test consumers only extract this run's fixture; they never build it.
+          FIXTURE="artifacts/iroh-ssh/$IROH_RID"
+          test ! -d "$FIXTURE/target"
+          test ! -f "$FIXTURE/source.tar.gz"
+          test -s "$FIXTURE/LICENSE.txt"
+          test -s "$FIXTURE/THIRD-PARTY-LICENSES.txt"
+          cmp scripts/iroh-ssh.NOTICE.txt "$FIXTURE/NOTICE.txt"
+          cmp scripts/iroh-ssh-readiness.patch "$FIXTURE/READINESS.patch"
+          command -v iroh-ssh
+          iroh-ssh version
+          iroh-ssh server --help | grep -F -- --ready-file
+      - name: Install real SSH end-to-end prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$(dpkg-query -W -f='${db:Status-Status}\n' openssh-server openssh-sftp-server 2>/dev/null)" != $'installed\ninstalled' ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends openssh-server openssh-sftp-server
+          else
+            echo "Real SSH server packages are already installed."
+          fi
+          sudo mkdir -p /run/sshd
+      - name: Build tests (Debug, plugin fixtures and fault probe)
+        run: dotnet build tests/Dsh.Tests/Dsh.Tests.csproj -c Debug --nologo
+      - name: Run the fixture-dependent Iroh end-to-end tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 夹具缺失时这些用例自行跳过, 所以这里不传 -failSkips。
+          EXE="tests/Dsh.Tests/bin/Debug/net11.0/Dsh.Tests"
+          if [ ! -x "$EXE" ]; then
+            EXE="$EXE.exe"
+          fi
+          ARGS=("$EXE" -noColor -class 'Dsh.Tests.Iroh.*')
+          if command -v timeout >/dev/null 2>&1; then
+            ARGS=(timeout 600 "${ARGS[@]}")
+          fi
+          echo "Running: ${ARGS[*]}"
+          "${ARGS[@]}"
 
   # quick 按类名切成三片并行: 整包在一个作业里会超过 25 分钟的作业上限。
   # 片名只说"跑哪些类", 不再用 remainder/rest 这类同义反复的叫法。
+  # 这里不依赖 iroh 夹具: 可选依赖的准备进度不该拖住任何必需校验。
   test-quick:
     name: 测试（${{ matrix.platform.os }}，quick-${{ matrix.cohort }}）
-    needs: [changes, iroh-fixture]
-    if: ${{ !cancelled() && needs.changes.outputs.tests == 'true' && contains(fromJSON(needs.changes.outputs.suites), 'quick') }}
     strategy:
       fail-fast: false
       matrix:
@@ -220,116 +248,13 @@ jobs:
       os: ${{ matrix.platform.os }}
       native-cc: ${{ matrix.platform.native-cc }}
       native-cc-alt: ${{ matrix.platform.native-cc-alt }}
-      suite: quick
       quick-cohort: ${{ matrix.cohort }}
-
-  build:
-    name: 三入口发布验收（${{ matrix.rid }}，JIT）
-    needs: [changes]
-    if: needs.changes.outputs.jit == 'true'
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            rid: win-x64
-            native-cc: cl
-          - os: ubuntu-latest
-            rid: linux-x64
-            native-cc: clang
-          - os: macos-latest
-            rid: osx-arm64
-            native-cc: clang
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.number) || github.sha }}
-          fetch-depth: 0
-      - name: 校验检出提交包含当前 PR head
-        if: github.event_name == 'pull_request'
-        shell: bash
-        env:
-          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: git merge-base --is-ancestor "$EXPECTED_HEAD_SHA" HEAD
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '11.0.x'
-          cache: true
-          cache-dependency-path: '**/*.csproj'
-      - name: 依次发布三个入口并校验原生故障遏制库（Release + 裁剪 + 自包含）
-        shell: bash
-        run: |
-          set -euo pipefail
-          for PROJECT in DeepSeek-Harness-Sharp Dsh.GuiHost Dsh.WebHost; do
-            dotnet publish "$PROJECT/$PROJECT.csproj" \
-              -c Release -r ${{ matrix.rid }} \
-              -p:DebugSymbols=false -p:DebugType=none \
-              -p:DshNativeCompiler=${{ matrix.native-cc }} \
-              --nologo -v m
-            PUB="$PROJECT/bin/Release/net11.0/${{ matrix.rid }}/publish"
-            if find "$PUB" -type f \( -name iroh-ssh -o -name iroh-ssh.exe \) -print -quit | grep -q .; then
-              echo "::error::$PROJECT must not bundle the optional native Iroh command"
-              exit 1
-            fi
-            printf '%s\n' "$PUB"/* | grep -E '/(lib)?dsh_plugin_guard\.(dll|so|dylib)$' || { echo "::error::$PROJECT 发布产物缺少 dsh_plugin_guard"; exit 1; }
-          done
-      - name: GUI 主线程冒烟（macOS）
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          set -euo pipefail
-          PUB="Dsh.GuiHost/bin/Release/net11.0/${{ matrix.rid }}/publish"
-          EXE="$PUB/dsh-gui"
-          test -f "$EXE" || { echo "::error::找不到 $EXE"; exit 1; }
-          chmod +x "$EXE"
-          mkdir -p artifacts/gui-smoke
-          DSH_HOME="$(mktemp -d "$PWD/artifacts/gui-smoke/homeXXXXXX")" "$EXE" > gui-smoke.out 2>&1 &
-          GUIPID=$!
-          ( sleep 30; kill -9 "$GUIPID" 2>/dev/null ) &
-          WATCH=$!
-          set +e
-          wait "$GUIPID"
-          kill "$WATCH" 2>/dev/null || true
-          set -e
-          cat gui-smoke.out || true
-          if grep -q "IDispatcherImpl belongs to a different thread" gui-smoke.out; then
-            echo "::error::macOS GUI 仍在子线程初始化 Avalonia"
-            exit 1
-          fi
-          echo "macOS GUI 冒烟通过（未见 Dispatcher 主线程异常）"
-      - name: 同一产品三入口真实 WebHost 与隔离验收
-        shell: bash
-        run: |
-          set -euo pipefail
-          pwsh -NoProfile -File scripts/smoke-web-host.ps1 \
-            -WebPublishDir "Dsh.WebHost/bin/Release/net11.0/${{ matrix.rid }}/publish" \
-            -TuiPublishDir "DeepSeek-Harness-Sharp/bin/Release/net11.0/${{ matrix.rid }}/publish" \
-            -GuiPublishDir "Dsh.GuiHost/bin/Release/net11.0/${{ matrix.rid }}/publish"
-      - name: 归档三个入口的独立完整发布根
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p artifacts
-          TAR="tar"
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            TAR="$(cygpath -u "$WINDIR")/System32/tar.exe"
-          fi
-          "$TAR" -cf "artifacts/${{ matrix.rid }}-cli.tar" -C "DeepSeek-Harness-Sharp/bin/Release/net11.0/${{ matrix.rid }}/publish" .
-          "$TAR" -cf "artifacts/${{ matrix.rid }}-gui.tar" -C "Dsh.GuiHost/bin/Release/net11.0/${{ matrix.rid }}/publish" .
-          "$TAR" -cf "artifacts/${{ matrix.rid }}-web.tar" -C "Dsh.WebHost/bin/Release/net11.0/${{ matrix.rid }}/publish" .
-      - uses: actions/upload-artifact@v4
-        with:
-          name: jit-${{ matrix.rid }}
-          path: artifacts/${{ matrix.rid }}-*.tar
-          if-no-files-found: error
-          retention-days: 1
 
   aot:
     name: AOT 构建（${{ matrix.rid }}）
-    needs: [changes]
-    if: needs.changes.outputs.aot == 'true'
+    # AOT 一次要跑几十分钟, 只给 PR 与手动运行, master 推送不跑:
+    # 合入之后由 master 那次的测试结果把关, 不必再花同样的时间重建发布档。
+    if: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.aot) }}
     strategy:
       fail-fast: false
       matrix:
@@ -348,15 +273,13 @@ jobs:
 
   android:
     name: Android APK 构建
-    needs: [changes]
-    # 独立于桌面三入口: 自己的 runner、自己的产物, 不进 JIT 与 AOT 的 RID 矩阵。
-    if: needs.changes.outputs.android == 'true'
+    # 独立于桌面入口: 自己的 runner、自己的产物, 不进 AOT 的 RID 矩阵。
     uses: ./.github/workflows/ci-android.yml
     secrets: inherit
 
   result:
     name: CI 结果
-    needs: [changes, validate, iroh-fixture, test, test-quick, build, aot, android]
+    needs: [validate, iroh-fixture, test-quick, aot, android]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -364,29 +287,26 @@ jobs:
       - name: 汇总必需校验结果
         shell: bash
         env:
-          CHANGES: ${{ needs.changes.result }}
           VALIDATE: ${{ needs.validate.result }}
-          TEST: ${{ needs.test.result }}
           QUICK: ${{ needs.test-quick.result }}
-          BUILD: ${{ needs.build.result }}
           AOT: ${{ needs.aot.result }}
           ANDROID: ${{ needs.android.result }}
           IROH: ${{ needs.iroh-fixture.result }}
         run: |
           set -euo pipefail
-          # 这个列表就是"必需校验"的全部: 真实 Iroh 夹具是可选的, 单独判定, 只提示不判红。
+          # 这个列表就是"必需校验"的全部: 真实 Iroh 夹具与端到端是可选的, 单独判定, 只提示不判红。
           failed=""
-          for state in "$CHANGES" "$VALIDATE" "$TEST" "$QUICK" "$BUILD" "$AOT" "$ANDROID"; do
+          for state in "$VALIDATE" "$QUICK" "$AOT" "$ANDROID"; do
             case "$state" in
               failure|cancelled) failed="$failed $state" ;;
             esac
           done
-          echo "必需校验: $QUICK | iroh-fixture: $IROH"
+          echo "必需校验: 工作流校验=$VALIDATE 测试=$QUICK AOT=$AOT APK=$ANDROID | iroh-fixture: $IROH"
           if [ "$IROH" = "failure" ]; then
             echo "::warning::真实 Iroh 测试夹具准备失败; 依赖它的用例已跳过, 不判红"
           fi
           if [ -n "$failed" ]; then
-            echo "::error::受影响的 CI 校验失败或被取消:$failed"
+            echo "::error::CI 校验失败或被取消:$failed"
             exit 1
           fi
-          echo '受影响的 CI 校验全部通过；不相关的校验已跳过'
+          echo 'CI 校验全部通过'

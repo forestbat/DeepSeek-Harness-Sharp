@@ -47,6 +47,7 @@ public sealed class RealSessionValidationTests
         var ran = 0;
         foreach (var (project, id, bytes) in PickSessions())
         {
+            TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
             ran += 1;
             try
             {
@@ -69,6 +70,7 @@ public sealed class RealSessionValidationTests
         var failures = new StringBuilder();
         foreach (var (project, id, bytes) in PickSessions())
         {
+            TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
             try
             {
                 await ValidateDamagedAsync(project, id);
@@ -99,6 +101,7 @@ public sealed class RealSessionValidationTests
         var compared = 0;
         foreach (var (project, id, bytes) in PickSessions())
         {
+            TestContext.Current.CancellationToken.ThrowIfCancellationRequested();
             var home = new Dsh.Boot.HarnessHome(Path.Combine(Path.GetTempPath(), $"dsh-restore-diff-{Guid.NewGuid():N}"));
             try
             {

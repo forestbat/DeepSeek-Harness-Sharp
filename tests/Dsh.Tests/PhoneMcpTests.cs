@@ -10,11 +10,13 @@ public sealed class PhoneMcpTests
     private const string Token = "0123456789abcdef";
 
     [Fact]
-    public void InitializeEchoesProtocolVersionAndAdvertisesTools()
+    public async Task InitializeEchoesProtocolVersionAndAdvertisesTools()
     {
         var protocol = new PhoneMcpProtocol(new FakePhone());
 
-        var reply = protocol.HandleAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}""").GetAwaiter().GetResult();
+        var reply = await protocol.HandleAsync(
+            """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}""",
+            TestContext.Current.CancellationToken);
 
         var result = Result(reply);
         Assert.Equal("2025-06-18", result["protocolVersion"]!.GetValue<string>());
@@ -23,11 +25,13 @@ public sealed class PhoneMcpTests
     }
 
     [Fact]
-    public void ToolsListDescribesPhoneCapabilities()
+    public async Task ToolsListDescribesPhoneCapabilities()
     {
         var protocol = new PhoneMcpProtocol(new FakePhone());
 
-        var tools = Result(protocol.HandleAsync("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""").GetAwaiter().GetResult())["tools"]!.AsArray();
+        var tools = Result(await protocol.HandleAsync(
+            """{"jsonrpc":"2.0","id":2,"method":"tools/list"}""",
+            TestContext.Current.CancellationToken))["tools"]!.AsArray();
 
         var names = tools.Select(tool => tool!["name"]!.GetValue<string>()).ToList();
         Assert.Contains("launch_app", names);
@@ -65,9 +69,13 @@ public sealed class PhoneMcpTests
     }
 
     [Fact]
-    public void NotificationHasNoResponseBody() =>
-        Assert.Null(new PhoneMcpProtocol(new FakePhone())
-            .HandleAsync("""{"jsonrpc":"2.0","method":"notifications/initialized"}""").GetAwaiter().GetResult());
+    public async Task NotificationHasNoResponseBody()
+    {
+        Assert.Null(await new PhoneMcpProtocol(new FakePhone())
+            .HandleAsync(
+                """{"jsonrpc":"2.0","method":"notifications/initialized"}""",
+                TestContext.Current.CancellationToken));
+    }
 
     [Fact]
     public async Task HttpEndpointAcceptsTheTokenInThePath()
