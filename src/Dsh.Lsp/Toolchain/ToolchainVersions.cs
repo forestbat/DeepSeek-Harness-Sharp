@@ -13,15 +13,15 @@ public static class ToolchainVersions
         new(StringComparer.OrdinalIgnoreCase);
 
     /**
-     * 版本是稳定属性, 读失败却是瞬时的: 冷启动、机器繁忙、超时都可能让一次探测落空。
-     * 所以先给它第二次机会(驱动已被读进页缓存, 第二次通常立刻返回), 再把结果记住 ——
-     * 包括记住"读不出来", 否则每个调用方都要为一个坏工具各等两轮超时。
+     * 版本是尽力而为的元数据: 读得出就报, 读不出就是 null, 结论按路径缓存。
+     * 这里不做重试 —— 没有任何机制保证第二次就能读到, 多探一次只是把一个不确定的等待
+     * 变成两个, 并不能给出更强的保证。
      */
     public static string? Read(string executable)
     {
         if (string.IsNullOrWhiteSpace(executable))
             return null;
-        return Cache.GetOrAdd(executable, key => Probe(key) ?? Probe(key));
+        return Cache.GetOrAdd(executable, Probe);
     }
 
     private static string? Probe(string executable)
