@@ -84,6 +84,9 @@
     <Project Path="src/Dsh.SessionGraph/Dsh.SessionGraph.csproj" />
     <Project Path="src/Dsh.SessionQuery/Dsh.SessionQuery.csproj" />
     <Project Path="src/Dsh.Skills/Dsh.Skills.csproj" />
+    <Project Path="src/Dsh.Software/Dsh.Software.csproj" />
+    <Project Path="src/Dsh.Software.Gui/Dsh.Software.Gui.csproj" />
+    <Project Path="src/Dsh.Software.Tools/Dsh.Software.Tools.csproj" />
     <Project Path="src/Dsh.Subagent/Dsh.Subagent.csproj" />
     <Project Path="src/Dsh.Telemetry/Dsh.Telemetry.csproj" />
     <Project Path="src/Dsh.Tools/Dsh.Tools.csproj" />
