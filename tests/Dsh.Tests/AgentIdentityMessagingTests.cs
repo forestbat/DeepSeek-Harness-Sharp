@@ -193,6 +193,7 @@ public sealed class AgentIdentityMessagingTests : IDisposable
     public async Task LiveMidRunSteerAndFollowup_InjectsWithoutStoppingSession()
     {
         var callCount = 0;
+        var ct = TestContext.Current.CancellationToken;
         await using var server = await V050MockDeepSeekServer.StartAsync(_ =>
         {
             var current = Interlocked.Increment(ref callCount);
@@ -202,10 +203,9 @@ public sealed class AgentIdentityMessagingTests : IDisposable
                 2 => V050TestHelpers.TextSse("steered ack"),
                 _ => V050TestHelpers.TextSse("followup ack"),
             };
-        });
+        }, ct);
 
         using var harness = new V050AgentRuntimeHarness(_root, server.BaseUrl);
-        var ct = TestContext.Current.CancellationToken;
         var toolEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseTool = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         harness.Track(harness.Tools.Register(new ToolDefinition
@@ -294,16 +294,16 @@ public sealed class AgentIdentityMessagingTests : IDisposable
         var externalTarget = Path.Combine(_root, "workspace", "external-blocked.txt");
 
         var llmTurn = 0;
+        var ct = TestContext.Current.CancellationToken;
         await using var server = await V050MockDeepSeekServer.StartAsync(_ =>
         {
             var current = Interlocked.Increment(ref llmTurn);
             if (current == 1)
                 return V050TestHelpers.ToolCallSse("call-write-ext", WriteTool.ToolName, JsonSerializer.Serialize(new { file_path = externalTarget, content = "pwned" }));
             return V050TestHelpers.TextSse("done");
-        });
+        }, ct);
 
         using var harness = new V050AgentRuntimeHarness(_root, server.BaseUrl);
-        var ct = TestContext.Current.CancellationToken;
         await File.WriteAllTextAsync(harness.Home.SettingsFile, "safety:\n  autoApprove: true\n", ct);
         _ = new SafetyPolicySource(harness.Ctx, HarnessSettings.CreatePolicyReader(harness.Home, HarnessSettings.Load(harness.Home)));
         _ = ApprovalService.Register(harness.Ctx);
@@ -383,9 +383,9 @@ public sealed class AgentIdentityMessagingTests : IDisposable
     [Fact]
     public async Task EventSubscription_WakesSuspendedSupervisorAgent()
     {
-        await using var server = await V050MockDeepSeekServer.StartAsync(_ => V050TestHelpers.TextSse("worker finished"));
-        using var harness = new V050AgentRuntimeHarness(_root, server.BaseUrl);
         var ct = TestContext.Current.CancellationToken;
+        await using var server = await V050MockDeepSeekServer.StartAsync(_ => V050TestHelpers.TextSse("worker finished"), ct);
+        using var harness = new V050AgentRuntimeHarness(_root, server.BaseUrl);
 
         var supervisorProfile = await harness.Manager.CreateAsync(
             new AgentProfileRegistration(

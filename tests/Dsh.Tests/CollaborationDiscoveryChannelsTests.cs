@@ -888,6 +888,7 @@ public sealed class CollaborationDiscoveryChannelsTests
 
         var inviteExec = await commands.Execute(ownerHandle.Agent, $"/room invite {room.Id.Value} Collaborator", TestContext.Current.CancellationToken);
         var inviteSuccess = Assert.IsType<CommandResult.Success>(inviteExec?.Result);
+        Assert.NotNull(inviteSuccess.Text);
         var token = inviteSuccess.Text.Split(": ", StringSplitOptions.TrimEntries)[^1];
 
         var deniedRead = await commands.Execute(guestHandle.Agent, $"/room read {room.Id.Value}", TestContext.Current.CancellationToken);

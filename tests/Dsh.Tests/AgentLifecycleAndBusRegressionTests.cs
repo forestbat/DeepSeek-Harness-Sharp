@@ -112,7 +112,7 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
             if (current == 1)
                 return V050TestHelpers.ToolCallSse("call-write-restored", WriteTool.ToolName, JsonSerializer.Serialize(new { file_path = externalTarget, content = "pwned" }));
             return V050TestHelpers.TextSse("done");
-        });
+        }, TestContext.Current.CancellationToken);
 
         var agentId = AgentId.Create("agent-f9-restart");
         SessionId sessionId;
@@ -285,7 +285,7 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
     public async Task F15_InboxConcurrentSpliceAndClaim_PreservesValidReplayLog()
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var server = await V050MockDeepSeekServer.StartAsync(_ => V050TestHelpers.TextSse("ok"));
+        await using var server = await V050MockDeepSeekServer.StartAsync(_ => V050TestHelpers.TextSse("ok"), ct);
         using var harness = new V050AgentRuntimeHarness(_root, server.BaseUrl);
         var profile = await harness.Manager.CreateAsync(
             new AgentProfileRegistration(
