@@ -1,0 +1,389 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Dsh.Agent;
+using Dsh.Boot;
+using Dsh.Core;
+using Dsh.Fleet;
+using Dsh.Gui.Services;
+using Dsh.Gui.ViewModels;
+using Dsh.Interaction;
+using Dsh.Llm;
+using Dsh.Plugins;
+using Dsh.RemoteHost;
+using Dsh.Runtime;
+using Dsh.Safety;
+using Dsh.Software;
+using Dsh.Software.Execution;
+using Dsh.Software.Gui;
+using Dsh.Software.Platform;
+using Dsh.Software.Tools;
+using Dsh.Workspace;
+
+namespace Dsh.Tests;
+
+/** End-to-end tests for SoftwareExecutor, Host RPC software domain, Agent tools, SoftwarePageViewModel, and NewSessionWindow integration. */
+public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
+{
+    private readonly string _root = TempTree.CreateDirectory("software-int");
+
+    public void Dispose() => TempTree.Delete(_root);
+
+    [Fact]
+    public async Task SoftwareService_ExecutesInstallPlanVerifiesResultAndPersistsState()
+    {
+        var overlayDir = Path.Combine(_root, "overlays");
+        Directory.CreateDirectory(overlayDir);
+        var overlayPath = Path.Combine(overlayDir, "test-tool.toml");
+        File.WriteAllText(overlayPath, """
+            [tools.demo-cli]
+            desc = "Test native CLI tool"
+            detect = { cmd = "demo-cli --version", version = 'demo-cli (\S+)' }
+            install = [{ run = "echo installing demo-cli SECRET_TOKEN=supersecret12345" }]
+            """);
+
+        var home = new HarnessHome(Path.Combine(_root, "dsh-home"));
+        var runner = new ScriptedRunner();
+        using var service = new SoftwareService(
+            home,
+            new SoftwareOptions { CatalogOverlayPaths = [overlayPath] },
+            homeDirOverride: _root,
+            runnerOverride: runner);
+
+        var before = await service.QuerySnapshotAsync(cancellationToken: TestContext.Current.CancellationToken);
+        var demoItem = Assert.Single(before.Items, i => i.Status.Id == "demo-cli");
+        Assert.False(demoItem.Status.Present);
+
+        List<SoftwareRunEvent> events = [];
+        var run = await service.RunAsync(
+            "run-1",
+            "install",
+            ["demo-cli"],
+            onEvent: ev => events.Add(ev),
+            cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.True(run.Succeeded);
+        Assert.Equal((1, 1, 0), (run.Ok, run.Total, run.Failed));
+        Assert.Contains(events, e => e.Event == "unit_done" && e.Outcome == "ok" && e.Version == "2.4.1");
+
+        var after = await service.QuerySnapshotAsync(cancellationToken: TestContext.Current.CancellationToken);
+        var installed = Assert.Single(after.Items, i => i.Status.Id == "demo-cli");
+        Assert.True(installed.Status.Present);
+        Assert.Equal("2.4.1", installed.Status.Version);
+        Assert.Equal("managed", installed.Status.Ownership);
+
+        var doctor = service.Doctor();
+        Assert.Equal(SoftwareService.EngineVersion, doctor.EngineVersion);
+        Assert.Empty(doctor.Warnings);
+    }
+
+    [Fact(Timeout = 15000)]
+    public async Task HostRpcAndAgentTools_RoundTripSoftwareStatusPlanAndApprovedInstall()
+    {
+        await using var host = await HarnessHostFixture.CreateAsync("swr", TestContext.Current.CancellationToken);
+        await using var client = await host.ConnectAsync("software-client", TestContext.Current.CancellationToken);
+
+        Assert.True(client.Supports(SoftwareProtocol.Capability));
+        var ensured = await client.Software.EnsureAsync(cancellationToken: TestContext.Current.CancellationToken);
+        Assert.True(ensured.Available);
+        Assert.True(ensured.PlatformSupported);
+
+        var snapshot = await client.Software.StatusAsync(cancellationToken: TestContext.Current.CancellationToken);
+        Assert.True(snapshot.Available);
+        Assert.NotEmpty(snapshot.Items);
+
+        var explain = await client.Software.ExplainAsync("ripgrep", TestContext.Current.CancellationToken);
+        Assert.Equal("ripgrep", explain.Item.Id);
+
+        // Agent tools safety gate + read-only verification
+        var home = new HarnessHome(Path.Combine(_root, "tools-home"));
+        var overlayPath = Path.Combine(_root, "tool-overlay.toml");
+        File.WriteAllText(overlayPath, """
+            [tools.sample-pkg]
+            desc = "Sample pkg"
+            detect = { cmd = "sample-pkg --version", version = 'v(\S+)' }
+            install = [{ run = "install sample-pkg" }]
+            """);
+
+        var ctx = new Context();
+        _ = new SystemPrompt(ctx, new SystemPromptConfig());
+        var runtime = new ToolRuntime(ctx);
+        _ = new LlmRuntime(ctx);
+        _ = new SafetyPolicySource(ctx, () => new HarnessSettings { Safety = new SafetySettings { AutoApprove = false } });
+        _ = ApprovalService.Register(ctx);
+        var sessionId = SessionId.Create(Guid.NewGuid().ToString("N"));
+        var session = Session.Create(sessionId, null, new SessionHeader
+        {
+            Version = SessionHeader.SessionFormatVersion,
+            Id = sessionId,
+            Cwd = _root,
+            CreatedAt = 0,
+            IsSeeded = false,
+        });
+        session.Append(new TurnStartPayload(1));
+        using var agent = new AgentLoopAgent(ctx, sessionId, new AgentOptions(), session, _ => 0);
+
+        using var service = new SoftwareService(home, new SoftwareOptions { CatalogOverlayPaths = [overlayPath] }, homeDirOverride: _root, runnerOverride: new ScriptedRunner());
+        using var tools = new SoftwareTools(service).Register(ctx);
+
+        var statusTool = runtime.Get("software_status")!;
+        Assert.NotNull(statusTool);
+        var installTool = runtime.Get("software_install")!;
+        Assert.NotNull(installTool);
+        Assert.True(statusTool.IsConcurrencySafe?.Invoke(JsonDocument.Parse("{}").RootElement));
+        Assert.True(installTool.MediatesFileAccess);
+
+        using (ApprovalAnswerers.DenyAll(ctx))
+        {
+            var denied = await runtime.Execute(new ToolExecutionInput
+            {
+                CallId = ToolCallId.Create(Guid.NewGuid().ToString("N")),
+                Name = "software_install",
+                Arguments = JsonDocument.Parse("""{"items":["sample-pkg"]}""").RootElement,
+                Agent = agent,
+                Signal = TestContext.Current.CancellationToken,
+            });
+            Assert.True(denied.IsError);
+        }
+
+        using (ApprovalAnswerers.AutoApprove(ctx))
+        {
+            var approved = await runtime.Execute(new ToolExecutionInput
+            {
+                CallId = ToolCallId.Create(Guid.NewGuid().ToString("N")),
+                Name = "software_install",
+                Arguments = JsonDocument.Parse("""{"items":["sample-pkg"]}""").RootElement,
+                Agent = agent,
+                Signal = TestContext.Current.CancellationToken,
+            });
+            var success = Assert.IsType<ToolExecutionResult.Success>(approved);
+            Assert.False(success.IsError);
+            Assert.True(success.Value.GetProperty("succeeded").GetBoolean());
+        }
+    }
+
+    [Fact]
+    public async Task SoftwarePageViewModel_AndNewSessionViewModel_ManageAndInstallMissingAgents()
+    {
+        var fakeHost = new FakeWorkspaceHost();
+        using var vm = new SoftwarePageViewModel(
+            (_, _) => Task.FromResult<IWorkspaceHost>(fakeHost),
+            ["local"],
+            "local",
+            autoLoad: false);
+
+        await vm.RefreshAsync();
+        Assert.Equal(2, vm.Items.Count);
+        Assert.True(vm.IsCapabilityAvailable);
+
+        vm.OnlyMissing = true;
+        var missing = Assert.Single(vm.Items);
+        Assert.Equal("codex", missing.Id);
+
+        await vm.InstallSelectedAsync();
+        Assert.Contains(vm.LogLines, line => line.Contains("codex", StringComparison.Ordinal));
+        Assert.True(fakeHost.SoftwareDomain.CodexInstalled);
+
+        // NewSessionViewModel integration via HarnessHostFixture + custom software backend
+        await using var host = await HarnessHostFixture.CreateAsync(
+            "sws",
+            TestContext.Current.CancellationToken,
+            decorateBackend: backend =>
+            {
+                var installed = false;
+                return new CatalogSwappingBackend(backend, () => installed, () => installed = true);
+            });
+        var fleetOptions = new FleetOptions();
+        await using var fleet = new FleetWorkspace(new FleetWorkspaceServices(
+            new MachineStore(new HarnessHome(host.Root)),
+            fleetOptions,
+            () => new FleetClient([MachineSpec.Local(host.Root, MachineSpec.LocalName)], fleetOptions)));
+        var fleetActions = new FleetSessionActions(fleet);
+        using var newSession = new NewSessionViewModel(fleet, fleetActions, MachineSpec.LocalName, _root);
+        fleet.Start();
+
+        for (var i = 0; i < 60 && !newSession.HasInstallableMissingAgents; i++)
+            await Task.Delay(50, TestContext.Current.CancellationToken);
+
+        var installAction = Assert.Single(newSession.InstallableMissingAgents);
+        Assert.Equal("codex", installAction.CatalogId);
+
+        await newSession.InstallMissingAgentCommand.ExecuteAsync(installAction);
+        Assert.Empty(newSession.InstallableMissingAgents);
+        Assert.True(newSession.Agents.Single(a => a.Entry.AgentKind == "codex").IsAvailable);
+    }
+
+    private sealed class ScriptedRunner : ISoftwareCommandRunner
+    {
+        private readonly HashSet<string> _installed = new(StringComparer.Ordinal);
+
+        public int RecommendedConcurrency(int requestedJobs) => requestedJobs;
+
+        public Task<CommandOutput> CaptureAsync(string command, SoftwareFacts facts, string effectivePath, TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            if (command.Contains("demo-cli --version", StringComparison.Ordinal))
+            {
+                return Task.FromResult(_installed.Contains("demo-cli")
+                    ? new CommandOutput(0, "demo-cli 2.4.1", "")
+                    : new CommandOutput(127, "", "not found"));
+            }
+            if (command.Contains("sample-pkg --version", StringComparison.Ordinal))
+            {
+                return Task.FromResult(_installed.Contains("sample-pkg")
+                    ? new CommandOutput(0, "v1.0.0", "")
+                    : new CommandOutput(127, "", "not found"));
+            }
+            return Task.FromResult(new CommandOutput(1, "", ""));
+        }
+
+        public Task<int> StreamAsync(string command, SoftwareFacts facts, string effectivePath, string workingDirectory, TimeSpan timeout, Action<string> onLine, CancellationToken cancellationToken)
+        {
+            if (command.Contains("demo-cli", StringComparison.Ordinal))
+            {
+                _installed.Add("demo-cli");
+                onLine("installing demo-cli...");
+            }
+            if (command.Contains("sample-pkg", StringComparison.Ordinal))
+            {
+                _installed.Add("sample-pkg");
+                onLine("installing sample-pkg...");
+            }
+            return Task.FromResult(0);
+        }
+
+        public Task<HttpQueryResult> HttpGetAsync(string url, CancellationToken cancellationToken)
+            => Task.FromResult(new HttpQueryResult(404, ""));
+
+        public Task<HttpDownloadResult> HttpDownloadToTempAsync(string url, string targetDirectory, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+    }
+
+    private sealed class FakeWorkspaceHost : IWorkspaceHost
+    {
+        public HostHelloResponse Hello => new(true, HostProtocol.Version, HostProtocol.ReleaseVersion, null, [SoftwareProtocol.Capability]);
+        public bool Supports(string capability) => capability == SoftwareProtocol.Capability;
+        public Task<long> PingAsync(CancellationToken cancellationToken = default) => Task.FromResult(1L);
+        public Task<HostInfo> InfoAsync(CancellationToken cancellationToken = default) => Task.FromResult(new HostInfo(HostProtocol.Version, HostProtocol.ReleaseVersion, "linux", "/tmp"));
+        public IWorkspaceAgents Agent => throw new NotSupportedException();
+        public T? GetCapability<T>() where T : class => null;
+        public IWorkspaceFiles Files => throw new NotSupportedException();
+        public IWorkspaceGit Git => throw new NotSupportedException();
+        public IWorkspaceNotifications Notifications => throw new NotSupportedException();
+        public IWorkspaceSessionEditing SessionEditing => throw new NotSupportedException();
+        public IWorkspacePlugins Plugins => throw new NotSupportedException();
+        public IWorkspaceNetwork Network => throw new NotSupportedException();
+        public IWorkspaceTerminals Pty => throw new NotSupportedException();
+        public FakeSoftwareDomain SoftwareDomain { get; } = new();
+        public IWorkspaceSoftware Software => SoftwareDomain;
+        public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([]);
+        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null) => throw new NotSupportedException();
+        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null) => throw new NotSupportedException();
+        public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public IAsyncEnumerable<RemoteSessionEvent> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task InterruptAsync(string sessionId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<string>> ListToolsAsync(string sessionId, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<string>>([]);
+        public IAsyncEnumerable<RemotePendingChange> PendingChangesAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<bool> RespondApprovalAsync(string requestId, bool allow, string? reason = null, CancellationToken cancellationToken = default, bool rememberForSession = false, bool cancelled = false) => throw new NotSupportedException();
+        public Task<bool> RespondQuestionAsync(string requestId, IReadOnlyList<RemoteQuestionAnswerItem> answers, CancellationToken cancellationToken = default, string status = "answered", string? reason = null) => throw new NotSupportedException();
+        public Task<RemotePendingList> ListPendingAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<RemoteSessionSummary>> ListHostSessionsAsync(CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([]);
+        public IAsyncEnumerable<RemoteSessionChange> HostSessionChangesAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
+    }
+
+    private sealed class FakeSoftwareDomain : IWorkspaceSoftware
+    {
+        public bool CodexInstalled { get; private set; }
+
+        public Task<RemoteSoftwareEnsureResult> EnsureAsync(bool installIfMissing = true, CancellationToken cancellationToken = default)
+            => Task.FromResult(new RemoteSoftwareEnsureResult(true, true, "1.0.0"));
+
+        public Task<RemoteSoftwareSnapshot> StatusAsync(bool refreshLatest = false, CancellationToken cancellationToken = default)
+            => Task.FromResult(new RemoteSoftwareSnapshot(
+                true,
+                true,
+                "1.0.0",
+                [
+                    new RemoteSoftwareItem("git", "tool", "base", "installed", true, "2.45.0", "managed", Description: "Git", IsRecommended: true),
+                    new RemoteSoftwareItem("codex", "tool", "ai-agents", CodexInstalled ? "installed" : "missing", CodexInstalled, CodexInstalled ? "0.2.0" : null, CodexInstalled ? "managed" : null, Description: "OpenAI Codex CLI", IsRecommended: true),
+                ]));
+
+        public Task<RemoteSoftwarePlan> PlanAsync(string operation, IReadOnlyList<string> items, CancellationToken cancellationToken = default)
+            => Task.FromResult(new RemoteSoftwarePlan(
+                [new RemoteSoftwarePlanUnit("codex", "tool", operation, "npm", "user", [new RemoteSoftwarePlanStep("install", "npm install -g @openai/codex")], [], "requested")],
+                [],
+                false));
+
+        public Task<RemoteSoftwareRunResult> RunAsync(string runId, string operation, IReadOnlyList<string> items, bool force = false, Action<RemoteSoftwareEvent>? onEvent = null, CancellationToken cancellationToken = default)
+        {
+            CodexInstalled = true;
+            onEvent?.Invoke(new RemoteSoftwareEvent(runId, "line", 0, "codex", Line: "installed codex"));
+            onEvent?.Invoke(new RemoteSoftwareEvent(runId, "unit_done", 0, "codex", Outcome: "ok", Version: "0.2.0"));
+            return Task.FromResult(new RemoteSoftwareRunResult(runId, true, 1, 1, 0, 0));
+        }
+
+        public Task<bool> CancelAsync(string runId, CancellationToken cancellationToken = default) => Task.FromResult(true);
+
+        public Task<RemoteSoftwareExplain> ExplainAsync(string itemId, CancellationToken cancellationToken = default)
+            => Task.FromResult(new RemoteSoftwareExplain(
+                new RemoteSoftwareItem(itemId, "tool", "ai-agents", "Codex CLI", CodexInstalled),
+                "OpenAI Codex CLI",
+                "codex --version",
+                CodexInstalled ? 0 : 1,
+                CodexInstalled ? "0.2.0" : "not found"));
+    }
+
+    private sealed class CatalogSwappingBackend(
+        IRemoteHostBackend inner,
+        Func<bool> isInstalled,
+        Action markInstalled) : IRemoteHostBackend, IRemoteAgentBackend, IRemoteSoftwareBackend
+    {
+        public HostPendingDecisions Pending => inner.Pending;
+        public HostSessionRegistry Sessions => inner.Sessions;
+        public Task<HostInfo> InfoAsync(CancellationToken cancellationToken) => inner.InfoAsync(cancellationToken);
+        public IRemoteSessionBackend Session => inner.Session;
+        public IRemoteAgentBackend Agent => this;
+        public IRemotePtyBackend? Pty => inner.Pty;
+        public HostFileSystem? Files => inner.Files;
+        public HostGitService? Git => inner.Git;
+        public HostNotificationCenter? Notifications => inner.Notifications;
+        public IRemoteSessionEditingBackend? SessionEditing => inner.SessionEditing;
+        public IRemotePluginsBackend? Plugins => inner.Plugins;
+        public IRemoteNetworkBackend? Network => inner.Network;
+        public IRemoteSoftwareBackend Software => this;
+        public IRemoteEditorBackend? Editor => inner.Editor;
+
+        public Task<IReadOnlyList<RemoteAgentCatalogEntry>> AgentCatalogAsync(CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<RemoteAgentCatalogEntry>>(
+            [
+                new RemoteAgentCatalogEntry(HostAgentKinds.Dsharp, "DSH", HostSessionKinds.Harness, true, false, false, true, false),
+                new RemoteAgentCatalogEntry("codex", "Codex", "codex", isInstalled(), true, true, true, false),
+            ]);
+
+        public Task<RemoteSessionSummary> StartAgentAsync(RemoteAgentStartRequest request, CancellationToken cancellationToken)
+            => inner.Agent!.StartAgentAsync(request, cancellationToken);
+        public Task PromptAgentAsync(string sessionId, string text, CancellationToken cancellationToken)
+            => inner.Agent!.PromptAgentAsync(sessionId, text, cancellationToken);
+        public Task CancelAgentAsync(string sessionId, CancellationToken cancellationToken)
+            => inner.Agent!.CancelAgentAsync(sessionId, cancellationToken);
+        public Task StopAgentAsync(string sessionId, CancellationToken cancellationToken)
+            => inner.Agent!.StopAgentAsync(sessionId, cancellationToken);
+        public Task<RemoteSessionSummary> ResumeAgentAsync(string sessionId, CancellationToken cancellationToken)
+            => inner.Agent!.ResumeAgentAsync(sessionId, cancellationToken);
+
+        public Task<RemoteSoftwareEnsureResult> EnsureAsync(bool installIfMissing, Action<string>? progress, CancellationToken cancellationToken)
+            => Task.FromResult(new RemoteSoftwareEnsureResult(true, true, "1.0.0"));
+        public Task<RemoteSoftwareSnapshot> StatusAsync(bool refreshLatest, CancellationToken cancellationToken)
+            => Task.FromResult(new RemoteSoftwareSnapshot(true, true, "1.0.0", []));
+        public Task<RemoteSoftwarePlan> PlanAsync(string operation, IReadOnlyList<string> items, CancellationToken cancellationToken)
+            => Task.FromResult(new RemoteSoftwarePlan([], [], false));
+        public Task<RemoteSoftwareRunResult> RunAsync(string runId, string operation, IReadOnlyList<string> items, bool force, Action<RemoteSoftwareEvent>? onEvent, CancellationToken cancellationToken)
+        {
+            markInstalled();
+            onEvent?.Invoke(new RemoteSoftwareEvent(runId, "line", 0, "codex", Line: "codex installed"));
+            return Task.FromResult(new RemoteSoftwareRunResult(runId, true, 1, 1, 0, 0));
+        }
+        public Task<bool> CancelAsync(string runId, CancellationToken cancellationToken) => Task.FromResult(true);
+        public Task<RemoteSoftwareExplain> ExplainAsync(string itemId, CancellationToken cancellationToken)
+            => Task.FromResult(new RemoteSoftwareExplain(new RemoteSoftwareItem(itemId, "tool", "ai-agents", itemId, isInstalled())));
+    }
+}

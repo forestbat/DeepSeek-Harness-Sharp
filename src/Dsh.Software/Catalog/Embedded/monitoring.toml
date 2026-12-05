@@ -1,0 +1,44 @@
+# System, GPU and network monitors.
+
+[tools.btop]
+desc = "Resource monitor"
+install = [
+  { method = "brew", package = "btop", depends = ["homebrew"] },
+  { method = "dnf", package = "btop" },
+  { method = "pacman", package = "btop", when = ["!container"] },
+  { method = "zypper", package = "btop" },
+  { method = "scoop", package = "btop", depends = ["scoop"] },
+  { method = "github-release", repo = "aristocratos/btop", asset = { x86_64 = "btop-x86_64-unknown-linux-musl.tar.gz", aarch64 = "btop-aarch64-unknown-linux-musl.tar.gz" } },
+]
+
+[tools.bottom]
+desc = "Graphical process and system monitor"
+bin = "btm"
+install = [
+  { method = "brew", package = "bottom", depends = ["homebrew"] },
+  { method = "winget", package = "Clement.bottom", depends = ["winget"] },
+  { method = "scoop", package = "bottom", depends = ["scoop"] },
+  { method = "cargo", package = "bottom", depends = ["cargo-binstall"], portable = true },
+]
+
+[tools.nvitop]
+desc = "Interactive NVIDIA GPU process viewer"
+detect = { cmd = "nvitop --version", version = 'nvitop (\S+)' }
+install = [{ method = "pipx", package = "nvitop", depends = ["pipx", "python3"] }]
+
+[tools.nviwatch]
+desc = "NVIDIA GPU monitor"
+install = [{ method = "cargo", package = "nviwatch", depends = ["cargo-binstall"], portable = true }]
+
+[tools.bandwhich]
+desc = "Bandwidth usage per process"
+install = [
+  { method = "brew", package = "bandwhich", depends = ["homebrew"] },
+  { method = "scoop", package = "bandwhich", depends = ["scoop"] },
+  { method = "cargo", package = "bandwhich", depends = ["cargo-binstall"], portable = true },
+]
+
+[bundles.monitoring]
+name = "Monitoring"
+desc = "System, GPU and network monitors"
+items = ["btop", "bottom", "nvitop", "nviwatch", "bandwhich"]

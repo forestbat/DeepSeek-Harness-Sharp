@@ -1,0 +1,48 @@
+# Curated composite bundles.
+
+[bundles.dsh-recommended]
+name = "Recommended"
+desc = "Recommended coding agents, runtimes, and CLI tools"
+items = [
+  "codex",
+  "claude",
+  "opencode",
+  "kilo",
+  "nodejs",
+  "uv",
+  "bun",
+  "ripgrep",
+  "fd",
+  "gh",
+  "git",
+  "lazygit",
+]
+
+[bundles.full]
+name = "Full"
+desc = "All default bundles excluding extras"
+bundles = [
+  "base", "shell", "toolchains", "terminal", "editors", "ai-agents", "monitoring", "containers",
+  "data-science", "secrets", "system",
+]
+
+[bundles.user]
+name = "User only"
+desc = "User-scope bundles and tools without elevated privileges"
+items = [
+  "oh-my-zsh", "zsh-autosuggestions", "zsh-syntax-highlighting", "zsh-theme", "zsh-plugins",
+  "zsh-settings", "tmux-colors", "git-settings",
+  "rust-toolchain", "cargo-binstall", "cargo-cache", "go", "fnm", "nodejs", "npm-prefix", "pm2", "pipx",
+  "uv", "pixi", "pixi-config", "bun",
+  "bat", "ncdu", "fzf", "lazygit", "zellij", "zellij-config", "herdr", "lsd", "delta", "duf",
+  "dust", "fd", "ripgrep", "gping", "procs", "xh", "viu", "rustscan", "scc", "gotify", "zoxide",
+  "micro", "superfile", "superfile-config", "yazi", "yazi-theme", "tldr", "rich-cli",
+  "speedtest-cli", "gdown", "gh",
+  "neovim", "lemonade", "texlab",
+  "codex", "codex-sandbox-network", "kilo", "antigravity", "cursor-agent", "claude", "opencode",
+  "oh-my-opencode", "openchamber", "omp",
+  "btop", "bottom", "nvitop", "nviwatch",
+  "lazydocker", "dive",
+  "miniconda", "conda-settings", "jupyter", "hf",
+  "infisical", "ienv",
+]

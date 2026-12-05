@@ -91,6 +91,17 @@ public interface IWorkspaceTerminals
     Task ResizePtyAsync(string ptyId, int columns, int rows, CancellationToken cancellationToken = default);
 }
 
+/** Typed software capability; the connection owner controls its lifetime. */
+public interface IWorkspaceSoftware
+{
+    Task<RemoteSoftwareEnsureResult> EnsureAsync(bool installIfMissing = true, CancellationToken cancellationToken = default);
+    Task<RemoteSoftwareSnapshot> StatusAsync(bool refreshLatest = false, CancellationToken cancellationToken = default);
+    Task<RemoteSoftwarePlan> PlanAsync(string operation, IReadOnlyList<string> items, CancellationToken cancellationToken = default);
+    Task<RemoteSoftwareRunResult> RunAsync(string runId, string operation, IReadOnlyList<string> items, bool force = false, Action<RemoteSoftwareEvent>? onEvent = null, CancellationToken cancellationToken = default);
+    Task<bool> CancelAsync(string runId, CancellationToken cancellationToken = default);
+    Task<RemoteSoftwareExplain> ExplainAsync(string itemId, CancellationToken cancellationToken = default);
+}
+
 /** Host-owned sessions and decisions, independent of the transport used to reach them. */
 public interface IWorkspaceHost
 {
@@ -108,6 +119,7 @@ public interface IWorkspaceHost
     IWorkspacePlugins Plugins { get; }
     IWorkspaceNetwork Network { get; }
     IWorkspaceTerminals Pty { get; }
+    IWorkspaceSoftware Software { get; }
     Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken = default);
     /** Route/Provider 是可选的: 给了就按客户端的模型选择与端点建会话, 远端自己的配置只作兜底。 */
     Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null);

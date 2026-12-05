@@ -1,0 +1,92 @@
+# Opt-in tools outside the default bundles.
+
+[tools.lunarvim]
+when = ["!os:windows"]
+desc = "LunarVim (release-1.4/neovim-0.9 branch)"
+bin = "lvim"
+depends = ["neovim", "git", "build-tools", "nodejs", "miniconda", "curl", "python3"]
+install = [{ lanes = ["npm"], run = "LV_BRANCH='release-1.4/neovim-0.9' PIP_BREAK_SYSTEM_PACKAGES=1 bash <(curl -s https://raw.githubusercontent.com/LunarVim/LunarVim/release-1.4/neovim-0.9/utils/installer/install.sh) -y && \"$HOME/miniconda3/bin/python\" -m pip install pynvim" }]
+
+[tools.gedit]
+when = ["os:linux"]
+desc = "GNOME text editor"
+detect = { cmd = "command -v gedit" }
+install = [
+  { method = "apt", package = "gedit" },
+  { method = "dnf", package = "gedit" },
+  { method = "pacman", package = "gedit" },
+  { method = "zypper", package = "gedit" },
+]
+
+[tools.tigervnc]
+when = ["os:linux"]
+desc = "VNC server"
+bin = "vncserver"
+detect = { cmd = "command -v vncserver || command -v Xvnc" }
+install = [
+  { method = "apt", package = ["tigervnc-standalone-server", "tigervnc-common", "tigervnc-xorg-extension"] },
+  { method = "dnf", package = "tigervnc-server" },
+  { method = "pacman", package = "tigervnc" },
+  { method = "zypper", package = ["tigervnc", "xorg-x11-Xvnc"] },
+]
+
+[tools.meslo-font]
+when = ["os:linux"]
+desc = "Meslo Nerd Font in ~/.local/share/fonts"
+bins = []
+depends = ["unzip", "fontconfig", "curl"]
+detect = { cmd = 'ls "$HOME"/.local/share/fonts/MesloLG*NerdFont*.ttf >/dev/null 2>&1' }
+install = [{ run = 'curl -fsSL -o Meslo.zip https://github.com/ryanoasis/nerd-fonts/releases/latest/download/Meslo.zip && mkdir -p "$HOME/.local/share/fonts" && unzip -o Meslo.zip -x "*Windows*" -d "$HOME/.local/share/fonts" && fc-cache -f' }]
+
+[tools.screenfetch]
+when = ["!os:windows"]
+desc = "System information with ASCII art"
+detect = { cmd = "screenfetch -V" }
+install = [
+  { method = "brew", package = "screenfetch", depends = ["homebrew"] },
+  { method = "apt", package = "screenfetch" },
+  { method = "dnf", package = "screenfetch" },
+  { method = "pacman", package = "screenfetch" },
+  { method = "zypper", package = "screenfetch" },
+]
+
+[tools.neofetch]
+when = ["!os:windows"]
+desc = "System information with ASCII art"
+detect = { cmd = "(neofetch --version || true) 2>&1 | grep 'Neofetch [0-9]'" }
+install = [
+  { method = "apt", package = "neofetch" },
+  { method = "zypper", package = "neofetch" },
+  { run = 'git clone --depth 1 --branch 7.1.0 https://github.com/dylanaraps/neofetch && make -C neofetch PREFIX="$HOME/.local" install', depends = ["git", "build-tools"] },
+]
+
+[tools.fastfetch]
+desc = "System information (neofetch successor)"
+install = [
+  { method = "brew", package = "fastfetch", depends = ["homebrew"] },
+  { method = "winget", package = "Fastfetch-cli.Fastfetch", depends = ["winget"] },
+  { method = "scoop", package = "fastfetch", depends = ["scoop"] },
+  { run = "{sudo} add-apt-repository -y ppa:zhangsongcui3371/fastfetch && {sudo} env DEBIAN_FRONTEND=noninteractive apt-get install -y fastfetch", scope = "system", when = ["family:ubuntu"], depends = ["apt-tools"], latest = { cmd = "apt-cache policy fastfetch", regex = 'Candidate: (?:\d+:)?([^-\s]+)' } },
+  { method = "dnf", package = "fastfetch" },
+  { method = "pacman", package = "fastfetch" },
+  { method = "zypper", package = "fastfetch" },
+]
+
+[tools.archey4]
+when = ["!os:windows"]
+desc = "System information"
+bin = "archey"
+install = [{ method = "pipx", package = "archey4", depends = ["pipx", "python3", "build-tools"] }]
+
+[tools.genact]
+desc = "Nonsense activity generator"
+install = [
+  { method = "brew", package = "genact", depends = ["homebrew"] },
+  { method = "scoop", package = "genact", depends = ["scoop"] },
+  { method = "cargo", package = "genact", depends = ["cargo-binstall"], portable = true },
+]
+
+[bundles.extras]
+name = "Extras"
+desc = "Opt-in items outside the default bundles"
+items = ["lunarvim", "gedit", "tigervnc", "meslo-font", "screenfetch", "neofetch", "fastfetch", "archey4", "genact", "git-credential-store"]

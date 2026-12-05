@@ -1,7 +1,10 @@
 using System.Collections.ObjectModel;
 using System.Text;
+using Avalonia;
+using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using Dsh.Software.Catalog;
 using Dsh.Workspace;
 using Dsh.GitInspect;
 using Dsh.Gui.Services;
@@ -42,6 +45,12 @@ public sealed class AgentChoiceViewModel(RemoteAgentCatalogEntry entry)
     public override string ToString() => Label;
 }
 
+/** One-click installer action shown when an external CLI agent is missing on a supported machine. */
+public sealed record AgentInstallActionViewModel(string AgentKind, string DisplayName, string CatalogId)
+{
+    public string ButtonLabel => $"安装 {DisplayName}";
+}
+
 /**
  * The new-session form: machine, agent (from the machine's catalog), project directory, terminal or ACP mode, git worktree, initial prompt, and the command of a user-defined agent.
  * Harness sessions start with the GUI's current model; everything else is decided by the host (host.agent.start).
@@ -66,7 +75,11 @@ public sealed partial class NewSessionViewModel : ObservableObject, IDisposable
 
     public ObservableCollection<AgentChoiceViewModel> Agents { get; } = [];
 
+    public ObservableCollection<AgentInstallActionViewModel> InstallableMissingAgents { get; } = [];
+
     public ObservableCollection<GitWorktree> Worktrees { get; } = [];
+
+    public bool HasInstallableMissingAgents => InstallableMissingAgents.Count > 0;
 
     [ObservableProperty]
     private string? _machine;
@@ -111,6 +124,7 @@ public sealed partial class NewSessionViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(StartCommand))]
+    [NotifyCanExecuteChangedFor(nameof(InstallMissingAgentCommand))]
     private bool _isBusy;
 
     /** Agents that run both in a terminal and over ACP let the user choose. */
@@ -226,6 +240,8 @@ public sealed partial class NewSessionViewModel : ObservableObject, IDisposable
     private async Task LoadCatalogAsync(CancellationToken cancellationToken)
     {
         Agents.Clear();
+        InstallableMissingAgents.Clear();
+        OnPropertyChanged(nameof(HasInstallableMissingAgents));
         Agent = null;
         if (Machine is null || _fleet.Find(Machine) is not { } connection)
         {
@@ -240,6 +256,20 @@ public sealed partial class NewSessionViewModel : ObservableObject, IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             foreach (var entry in entries)
                 Agents.Add(new AgentChoiceViewModel(entry));
+            if (lease.Client.Supports(SoftwareProtocol.Capability))
+            {
+                HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+                foreach (var entry in entries)
+                {
+                    if (entry.Available)
+                        continue;
+                    var catalogId = SoftwareCatalogRegistry.TryResolveItemId(entry.AgentKind)
+                        ?? SoftwareCatalogRegistry.TryResolveItemId(entry.DisplayName);
+                    if (catalogId is not null && seen.Add(catalogId))
+                        InstallableMissingAgents.Add(new AgentInstallActionViewModel(entry.AgentKind, entry.DisplayName, catalogId));
+                }
+                OnPropertyChanged(nameof(HasInstallableMissingAgents));
+            }
             Agent = Agents.FirstOrDefault(item => item.IsAvailable);
             Status = "";
         }
@@ -248,6 +278,63 @@ public sealed partial class NewSessionViewModel : ObservableObject, IDisposable
             if (!cancellationToken.IsCancellationRequested)
                 Status = $"读取 Agent 列表失败: {error.Message}";
         }
+    }
+
+    private bool CanInstallMissingAgent(AgentInstallActionViewModel? target) => !IsBusy && target is not null;
+
+    [RelayCommand(CanExecute = nameof(CanInstallMissingAgent))]
+    private async Task InstallMissingAgentAsync(AgentInstallActionViewModel? target)
+    {
+        if (target is null || Machine is not { } machine || _fleet.Find(machine) is not { } connection)
+            return;
+        IsBusy = true;
+        Status = $"正在安装 {target.DisplayName} ({target.CatalogId})…";
+        try
+        {
+            var lease = await connection.WaitConnectedAsync(CancellationToken.None);
+            if (!lease.Client.Supports(SoftwareProtocol.Capability))
+            {
+                Status = $"{machine} 不支持自动安装软件。";
+                return;
+            }
+            var result = await lease.Client.Software.RunAsync(
+                Guid.NewGuid().ToString("N"),
+                "install",
+                [target.CatalogId],
+                force: false,
+                onEvent: ev =>
+                {
+                    var text = !string.IsNullOrWhiteSpace(ev.Line) ? ev.Line : ev.Message;
+                    if (!string.IsNullOrWhiteSpace(text))
+                        PostStatus($"{target.DisplayName}: {text}");
+                },
+                CancellationToken.None);
+            if (result.Succeeded)
+            {
+                await LoadCatalogAsync(CancellationToken.None);
+                Status = $"{target.DisplayName} 安装完成。";
+            }
+            else
+            {
+                Status = $"{target.DisplayName} 安装失败（失败 {result.Failed} 项）。";
+            }
+        }
+        catch (Exception error) when (error is IOException or JsonRpcException or StreamJsonRpc.RemoteRpcException or InvalidOperationException or OperationCanceledException)
+        {
+            Status = $"安装失败: {error.Message}";
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    private void PostStatus(string message)
+    {
+        if (Application.Current is not null && !Dispatcher.UIThread.CheckAccess())
+            Dispatcher.UIThread.Post(() => Status = message);
+        else
+            Status = message;
     }
 
     private async Task LoadWorktreesAsync()

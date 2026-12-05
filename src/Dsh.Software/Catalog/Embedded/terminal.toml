@@ -1,0 +1,298 @@
+# Everyday terminal tools.
+
+[tools.bat]
+desc = "cat with syntax highlighting"
+bins = ["bat", "batcat"]
+detect = { cmd = "bat --version", version = 'bat (\S+)' }
+install = [
+  { method = "brew", package = "bat", depends = ["homebrew"] },
+  { method = "apt", package = "bat" },
+  { method = "dnf", package = "bat" },
+  { method = "pacman", package = "bat" },
+  { method = "zypper", package = "bat" },
+  { method = "winget", package = "sharkdp.bat", depends = ["winget"] },
+  { method = "scoop", package = "bat", depends = ["scoop"] },
+  { method = "choco", package = "bat", depends = ["choco"] },
+  { method = "github-release", repo = "sharkdp/bat", bins = ["bat"], asset = { x86_64 = "bat-v*-x86_64-unknown-linux-musl.tar.gz", aarch64 = "bat-v*-aarch64-unknown-linux-gnu.tar.gz", windows-x86_64 = "bat-v*-x86_64-pc-windows-msvc.zip" } },
+]
+
+[configs.bat-link]
+desc = "`bat` name for Debian's batcat"
+scope = "system"
+when = ["family:debian"]
+depends = ["bat"]
+steps = [{ use = "link", target = "/usr/bin/batcat", link = "/usr/local/bin/bat" }]
+
+[tools.ncdu]
+desc = "Disk usage analyzer"
+when = ["!os:windows"]
+install = [
+  { method = "brew", package = "ncdu", depends = ["homebrew"] },
+  { method = "apt", package = "ncdu" },
+  { method = "dnf", package = "ncdu" },
+  { method = "pacman", package = "ncdu" },
+  { method = "zypper", package = "ncdu" },
+  { run = "curl -fsSL https://dev.yorhel.nl/download/ncdu-2.9.1-linux-{arch}.tar.gz | tar -xz -C {bin_dir}", when = ["os:linux"], depends = ["curl"] },
+]
+
+[tools.fzf]
+desc = "Fuzzy finder"
+detect = { cmd = "fzf --version", version = '^(\S+)' }
+install = [
+  { run = 'git clone --depth 1 https://github.com/junegunn/fzf.git "$HOME/.fzf" && "$HOME/.fzf/install" --all --no-update-rc', when = ["!os:windows"], depends = ["git"], update = 'git -C "$HOME/.fzf" pull --ff-only && "$HOME/.fzf/install" --all --no-update-rc', latest = { http = "https://api.github.com/repos/junegunn/fzf/releases/latest", json = "tag_name" } },
+  { method = "winget", package = "junegunn.fzf", depends = ["winget"] },
+  { method = "scoop", package = "fzf", depends = ["scoop"] },
+  { method = "choco", package = "fzf", depends = ["choco"] },
+  { method = "github-release", repo = "junegunn/fzf", asset = { windows-x86_64 = "fzf-*-windows_amd64.zip", windows-aarch64 = "fzf-*-windows_arm64.zip" } },
+]
+shell = { path = ["~/.fzf/bin"], init = { zsh = '[ -f "$HOME/.fzf.zsh" ] && . "$HOME/.fzf.zsh"', bash = '[ -f "$HOME/.fzf.bash" ] && . "$HOME/.fzf.bash"' } }
+
+[tools.lazygit]
+desc = "Terminal UI for git"
+install = [
+  { method = "brew", package = "lazygit", depends = ["homebrew"] },
+  { method = "winget", package = "JesseDuffield.lazygit", depends = ["winget"] },
+  { method = "scoop", package = "lazygit", depends = ["scoop"] },
+  { method = "choco", package = "lazygit", depends = ["choco"] },
+  { method = "github-release", repo = "jesseduffield/lazygit", asset = { x86_64 = ["lazygit_*_linux_x86_64.tar.gz", "lazygit_*_Linux_x86_64.tar.gz"], aarch64 = ["lazygit_*_linux_arm64.tar.gz", "lazygit_*_Linux_arm64.tar.gz"], windows-x86_64 = "lazygit_*_Windows_x86_64.zip", windows-aarch64 = "lazygit_*_Windows_arm64.zip" } },
+]
+
+[tools.zellij]
+desc = "Terminal workspace (multiplexer)"
+when = ["!os:windows"]
+install = [
+  { method = "brew", package = "zellij", depends = ["homebrew"] },
+  { method = "cargo", package = "zellij", depends = ["cargo-binstall"], portable = true },
+]
+shell = { alias = { zel = "zellij" } }
+
+[configs.zellij-config]
+desc = "zellij starts locked"
+when = ["!os:windows"]
+depends = ["zellij"]
+steps = [
+  { use = "keep", path = "~/.config/zellij/config.kdl" },
+  { check = 'test -f "$HOME/.config/zellij/config.kdl"', run = 'mkdir -p "$HOME/.config/zellij" && zellij setup --dump-config > "$HOME/.config/zellij/config.kdl"' },
+  { use = "line", file = "~/.config/zellij/config.kdl", match = '^[[:space:]]*(//\s*)?default_mode\s+', line = 'default_mode "locked"' },
+]
+
+[tools.herdr]
+desc = "Terminal workspace manager"
+when = ["!os:windows"]
+depends = ["curl"]
+detect = { cmd = "herdr --version", version = '(\d+\.\d+\S*)' }
+install = [{ method = "script", url = "https://herdr.dev/install.sh", update = "herdr update", latest = { http = "https://herdr.dev/latest.json", json = "version" } }]
+
+[tools.lsd]
+desc = "ls with colours and icons"
+install = [
+  { method = "brew", package = "lsd", depends = ["homebrew"] },
+  { method = "winget", package = "lsd-rs.lsd", depends = ["winget"] },
+  { method = "scoop", package = "lsd", depends = ["scoop"] },
+  { method = "cargo", package = "lsd", depends = ["cargo-binstall"], portable = true },
+]
+shell = { alias = { ls = "lsd" } }
+
+[tools.delta]
+desc = "Syntax-highlighting pager for git diffs"
+install = [
+  { method = "brew", package = "git-delta", depends = ["homebrew"] },
+  { method = "winget", package = "dandavison.delta", depends = ["winget"] },
+  { method = "scoop", package = "delta", depends = ["scoop"] },
+  { method = "github-release", repo = "dandavison/delta", asset = { x86_64 = "delta-*-x86_64-unknown-linux-musl.tar.gz", aarch64 = "delta-*-aarch64-unknown-linux-gnu.tar.gz", windows-x86_64 = "delta-*-x86_64-pc-windows-msvc.zip" } },
+  { method = "cargo", package = "git-delta", depends = ["cargo-binstall"], portable = true },
+]
+
+[tools.duf]
+desc = "Disk usage overview (df replacement)"
+install = [
+  { method = "brew", package = "duf", depends = ["homebrew"] },
+  { method = "scoop", package = "duf", depends = ["scoop"] },
+  { method = "go", package = "github.com/muesli/duf", depends = ["go"], portable = true },
+]
+shell = { alias = { df = "duf" } }
+
+[tools.dust]
+desc = "Directory sizes (du replacement)"
+install = [
+  { method = "brew", package = "dust", depends = ["homebrew"] },
+  { method = "winget", package = "bootandy.dust", depends = ["winget"] },
+  { method = "scoop", package = "dust", depends = ["scoop"] },
+  { method = "cargo", package = "du-dust", depends = ["cargo-binstall"], portable = true },
+]
+
+[tools.fd]
+desc = "Fast find alternative"
+install = [
+  { method = "brew", package = "fd", depends = ["homebrew"] },
+  { method = "winget", package = "sharkdp.fd", depends = ["winget"] },
+  { method = "scoop", package = "fd", depends = ["scoop"] },
+  { method = "choco", package = "fd", depends = ["choco"] },
+  { method = "github-release", repo = "sharkdp/fd", asset = { x86_64 = "fd-v*-x86_64-unknown-linux-musl.tar.gz", aarch64 = "fd-v*-aarch64-unknown-linux-gnu.tar.gz", windows-x86_64 = "fd-v*-x86_64-pc-windows-msvc.zip" } },
+  { method = "cargo", package = "fd-find", depends = ["cargo-binstall"], portable = true },
+]
+
+[tools.ripgrep]
+desc = "Fast grep (with PCRE2)"
+bin = "rg"
+detect = { cmd = "rg --version", version = 'ripgrep (\S+)' }
+install = [
+  { method = "brew", package = "ripgrep", depends = ["homebrew"] },
+  { method = "winget", package = "BurntSushi.ripgrep.MSVC", depends = ["winget"] },
+  { method = "scoop", package = "ripgrep", depends = ["scoop"] },
+  { method = "choco", package = "ripgrep", depends = ["choco"] },
+  { method = "github-release", repo = "BurntSushi/ripgrep", asset = { x86_64 = "ripgrep-*-x86_64-unknown-linux-musl.tar.gz", aarch64 = "ripgrep-*-aarch64-unknown-linux-musl.tar.gz", windows-x86_64 = "ripgrep-*-x86_64-pc-windows-msvc.zip" } },
+  { run = "cargo install --locked --force --features pcre2 ripgrep", when = ["!os:windows"], depends = ["rust-toolchain", "build-tools"], portable = true, latest = { http = "https://crates.io/api/v1/crates/ripgrep", json = "crate.max_stable_version" } },
+]
+
+[tools.gping]
+desc = "ping with a graph"
+install = [
+  { method = "brew", package = "gping", depends = ["homebrew"] },
+  { method = "scoop", package = "gping", depends = ["scoop"] },
+  { method = "cargo", package = "gping", depends = ["cargo-binstall"], portable = true },
+]
+
+[tools.procs]
+desc = "Modern ps"
+install = [
+  { method = "brew", package = "procs", depends = ["homebrew"] },
+  { method = "scoop", package = "procs", depends = ["scoop"] },
+  { method = "cargo", package = "procs", depends = ["cargo-binstall"], portable = true },
+]
+
+[tools.xh]
+desc = "Friendly HTTP client"
+install = [
+  { method = "brew", package = "xh", depends = ["homebrew"] },
+  { method = "scoop", package = "xh", depends = ["scoop"] },
+  { method = "cargo", package = "xh", depends = ["cargo-binstall"], portable = true },
+]
+
+[tools.viu]
+desc = "Image viewer for the terminal"
+install = [
+  { method = "brew", package = "viu", depends = ["homebrew"] },
+  { method = "cargo", package = "viu", depends = ["cargo-binstall"], portable = true },
+]
+
+[tools.rustscan]
+desc = "Fast port scanner"
+install = [
+  { method = "brew", package = "rustscan", depends = ["homebrew"] },
+  { method = "cargo", package = "rustscan", depends = ["cargo-binstall"], portable = true },
+]
+
+[tools.scc]
+desc = "Code counter"
+install = [
+  { method = "brew", package = "scc", depends = ["homebrew"] },
+  { method = "scoop", package = "scc", depends = ["scoop"] },
+  { method = "go", package = "github.com/boyter/scc/v3", depends = ["go"], portable = true },
+]
+
+[tools.gotify]
+desc = "Gotify push-notification CLI"
+when = ["!os:windows"]
+detect = { cmd = "gotify version", version = 'Version:\s*(\S+)' }
+install = [{ run = 'go install github.com/gotify/cli@latest && mv "$(go env GOPATH)/bin/cli" "$(go env GOPATH)/bin/gotify"', depends = ["go"], portable = true, latest = { http = "https://proxy.golang.org/github.com/gotify/cli/@latest", json = "Version" } }]
+
+[tools.zoxide]
+desc = "Smarter cd"
+install = [
+  { method = "brew", package = "zoxide", depends = ["homebrew"] },
+  { method = "winget", package = "ajeetdsouza.zoxide", depends = ["winget"] },
+  { method = "scoop", package = "zoxide", depends = ["scoop"] },
+  { method = "github-release", repo = "ajeetdsouza/zoxide", asset = { x86_64 = "zoxide-*-x86_64-unknown-linux-musl.tar.gz", aarch64 = "zoxide-*-aarch64-unknown-linux-musl.tar.gz", windows-x86_64 = "zoxide-*-x86_64-pc-windows-msvc.zip" } },
+  { method = "script", url = "https://raw.githubusercontent.com/ajeetdsouza/zoxide/main/install.sh", shell = "bash", depends = ["curl"], latest = { http = "https://api.github.com/repos/ajeetdsouza/zoxide/releases/latest", json = "tag_name" } },
+]
+shell = { init = { zsh = 'eval "$(zoxide init zsh)"', bash = 'eval "$(zoxide init bash)"' } }
+
+[tools.micro]
+desc = "Terminal text editor"
+install = [
+  { method = "brew", package = "micro", depends = ["homebrew"] },
+  { method = "winget", package = "zyedidia.micro", depends = ["winget"] },
+  { method = "scoop", package = "micro", depends = ["scoop"] },
+  { run = "curl -fsSL https://getmic.ro | bash && mkdir -p {bin_dir} && install -m 755 micro {bin_dir}/micro", when = ["!os:windows"], depends = ["curl"], portable = true, latest = { http = "https://api.github.com/repos/zyedidia/micro/releases/latest", json = "tag_name" } },
+]
+
+[tools.superfile]
+desc = "Terminal file manager"
+bin = "spf"
+install = [
+  { method = "brew", package = "superfile", depends = ["homebrew"] },
+  { method = "scoop", package = "superfile", depends = ["scoop"] },
+  { method = "github-release", repo = "yorukot/superfile", asset = { x86_64 = "superfile-linux-v*-amd64.tar.gz", aarch64 = "superfile-linux-v*-arm64.tar.gz", windows-x86_64 = "superfile-windows-v*-amd64.zip" } },
+  { method = "script", url = "https://superfile.dev/install.sh", shell = "bash", depends = ["curl"], latest = { http = "https://api.github.com/repos/yorukot/superfile/releases/latest", json = "tag_name" } },
+]
+
+[configs.superfile-config]
+desc = "superfile default config without update checks"
+when = ["!os:windows"]
+depends = ["superfile", "curl"]
+steps = [
+  { use = "keep", path = "~/.config/superfile/config.toml" },
+  { check = 'test -f "$HOME/.config/superfile/config.toml"', run = 'mkdir -p "$HOME/.config/superfile" && curl -fsSL https://raw.githubusercontent.com/yorukot/superfile/main/src/superfile_config/config.toml -o "$HOME/.config/superfile/config.toml"' },
+  { use = "toml-set", file = "~/.config/superfile/config.toml", key = "auto_check_update", value = false },
+]
+
+[tools.yazi]
+desc = "Terminal file manager"
+bins = ["yazi", "ya"]
+detect = { cmd = "yazi --version", version = 'Yazi\s+(?:Version:\s*)?(\d\S*)' }
+install = [
+  { method = "brew", package = "yazi", depends = ["homebrew"] },
+  { method = "winget", package = "sxyazi.yazi", depends = ["winget"] },
+  { method = "scoop", package = "yazi", depends = ["scoop"] },
+  { method = "github-release", repo = "sxyazi/yazi", asset = { x86_64 = "yazi-x86_64-unknown-linux-musl.zip", aarch64 = "yazi-aarch64-unknown-linux-musl.zip", windows-x86_64 = "yazi-x86_64-pc-windows-msvc.zip" }, bins = ["yazi", "ya"] },
+  { run = "cargo install --force yazi-build", when = ["!os:windows"], depends = ["rust-toolchain", "build-tools"], portable = true, latest = { http = "https://crates.io/api/v1/crates/yazi-build", json = "crate.max_stable_version" } },
+]
+
+[configs.yazi-theme]
+desc = "yazi onedark flavor"
+when = ["!os:windows"]
+depends = ["yazi", "git"]
+steps = [
+  { check = 'test -d "$HOME/.config/yazi/flavors/onedark.yazi"', run = "ya pkg add damjee/onedark", revert = "ya pkg delete damjee/onedark" },
+  { use = "toml-set", file = "~/.config/yazi/theme.toml", key = "flavor.dark", value = "onedark" },
+]
+
+[tools.tldr]
+desc = "Simplified man pages"
+install = [{ method = "pipx", package = "tldr", depends = ["pipx"] }]
+
+[tools.rich-cli]
+desc = "Rich text and syntax highlighting in the terminal"
+bin = "rich"
+install = [{ method = "pipx", package = "rich-cli", depends = ["pipx"] }]
+
+[tools.speedtest-cli]
+desc = "Internet bandwidth test"
+bins = ["speedtest-cli", "speedtest"]
+install = [{ method = "pipx", package = "speedtest-cli", depends = ["pipx"] }]
+
+[tools.gdown]
+desc = "Google Drive downloader"
+install = [{ method = "pipx", package = "gdown", depends = ["pipx"] }]
+
+[tools.gh]
+desc = "GitHub CLI"
+detect = { cmd = "gh --version", version = 'gh version (\S+)' }
+install = [
+  { method = "brew", package = "gh", depends = ["homebrew"] },
+  { method = "winget", package = "GitHub.cli", depends = ["winget"] },
+  { method = "scoop", package = "gh", depends = ["scoop"] },
+  { method = "choco", package = "gh", depends = ["choco"] },
+  { method = "github-release", repo = "cli/cli", asset = { x86_64 = "gh_*_linux_amd64.tar.gz", aarch64 = "gh_*_linux_arm64.tar.gz", windows-x86_64 = "gh_*_windows_amd64.zip", windows-aarch64 = "gh_*_windows_arm64.zip" } },
+]
+
+[bundles.terminal]
+name = "Terminal"
+desc = "Daily terminal tools"
+items = [
+  "bat", "bat-link", "ncdu", "fzf", "lazygit", "zellij", "zellij-config", "herdr", "lsd", "delta",
+  "duf", "dust", "fd", "ripgrep", "gping", "procs", "xh", "viu", "rustscan", "scc", "gotify",
+  "zoxide", "micro", "superfile", "superfile-config", "yazi", "yazi-theme", "tldr", "rich-cli",
+  "speedtest-cli", "gdown", "gh",
+]

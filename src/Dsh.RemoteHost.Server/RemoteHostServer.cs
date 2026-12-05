@@ -69,6 +69,7 @@ public sealed class RemoteHostServer(
         if (backend.Network is IRemoteNetworkReloadBackend) capabilities.Add(NetworkProtocol.ReloadCapability);
         if (backend.Editor is not null) capabilities.Add(EditorProtocol.Capability);
         if (backend.Editor?.Clients is not null) capabilities.Add(EditorProtocol.ClientCapability);
+        if (backend.Software is not null) capabilities.Add(SoftwareProtocol.Capability);
         if (backend.Session is IRemoteLogSliceBackend) capabilities.Add(HostProtocol.LogSliceCapability);
         return capabilities;
     }
@@ -148,6 +149,7 @@ public sealed class RemoteHostServer(
         private bool _stopped;
         private Task? _hostPushes;
         private HostNetworkMethods? _network;
+        private HostSoftwareMethods? _software;
         private HostEditorMethods? _editor;
         private IHostPush? _push;
     
@@ -185,6 +187,11 @@ public sealed class RemoteHostServer(
                 _network = new HostNetworkMethods(network, EnsureAuthenticated, network as IRemoteNetworkReloadBackend, lifetime);
                 targets.Add(new(RpcTargetMetadata.FromShape<INetworkRpc>(), _network));
             }
+            if (backend.Software is { } software)
+            {
+                _software = new HostSoftwareMethods(software, EnsureAuthenticated, () => _push, lifetime);
+                targets.Add(new(RpcTargetMetadata.FromShape<ISoftwareRpc>(), _software));
+            }
             if (backend.Editor is { } editor)
             {
                 _editor = new HostEditorMethods(editor, EnsureAuthenticated, id, lifetime);
@@ -214,8 +221,24 @@ public sealed class RemoteHostServer(
 
         public async ValueTask DisposeDomainsAsync()
         {
-            try { if (_editor is not null) await _editor.DisposeAsync().ConfigureAwait(false); }
-            finally { if (_network is not null) await _network.DisposeAsync().ConfigureAwait(false); }
+            try
+            {
+                if (_editor is not null)
+                    await _editor.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                try
+                {
+                    if (_network is not null)
+                        await _network.DisposeAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    if (_software is not null)
+                        await _software.DisposeAsync().ConfigureAwait(false);
+                }
+            }
         }
 
         private IRemoteHostBackend Backend => server._backend ?? throw new LocalRpcException("this host serves no backend") { ErrorCode = JsonRpcException.InvalidParams };
