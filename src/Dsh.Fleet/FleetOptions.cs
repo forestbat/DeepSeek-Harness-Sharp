@@ -29,6 +29,9 @@ public sealed record FleetOptions
 
     public ISshTransportAdapter? SshTransportAdapter { get; init; }
 
+    /** Process-local DI/test override for the `wsl.exe` executable path; not exposed via user settings.yaml. */
+    public string? WslExecutablePath { get; init; }
+
     public bool AutoReconnect { get; init; } = true;
 
     public TimeSpan InitialBackoff { get; init; } = DefaultInitialBackoff;

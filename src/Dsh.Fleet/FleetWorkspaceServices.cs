@@ -1,5 +1,6 @@
 using Dsh.Boot;
 using Dsh.RemoteHost;
+using Dsh.Runtime;
 
 namespace Dsh.Fleet;
 
@@ -7,11 +8,17 @@ namespace Dsh.Fleet;
 public sealed class FleetWorkspaceServices(MachineStore store, FleetOptions options, Func<FleetClient>? factory = null,
     BorrowedOutboundRoute? outboundRoute = null) : IWorkspaceServices, IMachineAdministration
 {
+    private bool? _wslAvailable;
+
     public HarnessHome? LocalHome => options.LocalHome;
     public IMachineCatalog Store => store;
     public IMachineAdministration Administration => this;
     public bool IrohAvailable => options.SshTransportAdapter is { Kind: MachineKinds.Iroh };
     public string? IrohExecutable => IrohAvailable ? options.SshTransportAdapter!.FindExecutable() : null;
+    public bool WslAvailable => _wslAvailable ??= WslExecutable.IsAvailable(options.WslExecutablePath);
+
+    public Task<IReadOnlyList<string>> ListWslDistrosAsync(CancellationToken cancellationToken)
+        => WslExecutable.ListDistrosAsync(cancellationToken, options.WslExecutablePath);
 
     public IWorkspaceClient CreateClient()
     {

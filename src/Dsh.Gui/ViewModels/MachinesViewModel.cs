@@ -85,6 +85,8 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
 
     private void OnEditorPropertyChanged(object? sender, PropertyChangedEventArgs args)
     {
+        if (args.PropertyName == nameof(MachineEditorViewModel.Kind) && Editor is { IsSsh: true } editor && WslAvailable)
+            PopulateWslDistros(editor);
         if (args.PropertyName is nameof(MachineEditorViewModel.Name)
             or nameof(MachineEditorViewModel.Kind)
             or nameof(MachineEditorViewModel.Host)
@@ -351,6 +353,10 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
     [NotifyCanExecuteChangedFor(nameof(NewIrohCommand), nameof(EnableIrohCommand))]
     private bool _irohAvailable;
 
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(RefreshWslDistrosCommand))]
+    private bool _wslAvailable;
+
     /** 部署时无论远端版本都重新部署。 */
     [ObservableProperty]
     private bool _forceDeploy;
@@ -362,6 +368,7 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
     {
         var config = store.Load();
         IrohAvailable = administration.IrohAvailable;
+        WslAvailable = administration.WslAvailable;
         Deploy ??= DeploySettingsEditorViewModel.From(config.Deploy);
         var known = Machines.ToDictionary(row => row.Name, StringComparer.Ordinal);
         Machines.Clear();
@@ -407,9 +414,11 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
         RemoteOutboundRequiresRefresh = false;
         RemoteOutboundStatus = "";
         if (value is not null)
-            Editor = value.IsImplicit ? null : MachineEditorViewModel.From(value.Spec, IrohAvailable, IrohExecutable);
+            Editor = value.IsImplicit ? null : MachineEditorViewModel.From(value.Spec, IrohAvailable, IrohExecutable, WslAvailable);
         else
             Editor = null;
+        if (Editor is { IsSsh: true } editor && WslAvailable)
+            PopulateWslDistros(editor);
         RefreshFromFleet();
     }
 
@@ -421,6 +430,54 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
 
     [RelayCommand]
     private void NewLocal() => StartNew(MachineKinds.Local);
+
+    private void PopulateWslDistros(MachineEditorViewModel editor)
+    {
+        if (_cachedWslDistros is { } cachedDistros)
+            editor.SetWslDistros(cachedDistros);
+        else
+            _ = RefreshWslDistrosAsync();
+    }
+
+    [RelayCommand(CanExecute = nameof(WslAvailable))]
+    private async Task RefreshWslDistrosAsync()
+    {
+        var current = new CancellationTokenSource();
+        var previous = Interlocked.Exchange(ref _wslRefresh, current);
+        previous?.Cancel();
+        var editor = Editor;
+        try
+        {
+            var distros = await administration.ListWslDistrosAsync(current.Token);
+            if (current.IsCancellationRequested)
+                return;
+            _cachedWslDistros = distros;
+            OnUi(() =>
+            {
+                if (!current.IsCancellationRequested && ReferenceEquals(Editor, editor))
+                    editor?.SetWslDistros(distros);
+            });
+        }
+        catch (OperationCanceledException) when (current.IsCancellationRequested)
+        {
+        }
+        catch (Exception error) when (error is IOException or InvalidOperationException or Win32Exception)
+        {
+            OnUi(() =>
+            {
+                if (!current.IsCancellationRequested)
+                    Report(error.Message, isError: true);
+            });
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _wslRefresh, null, current);
+            current.Dispose();
+        }
+    }
+
+    private CancellationTokenSource? _wslRefresh;
+    private IReadOnlyList<string>? _cachedWslDistros;
 
     [RelayCommand]
     private Task SaveAsync() => RunAsync(() =>
@@ -520,11 +577,13 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
         IsDrafting = true;
         DraftKind = kind;
         DraftLabel = kind == MachineKinds.Local ? "正在新增本地 Harness Host" : "正在新增机器";
-        Editor = new MachineEditorViewModel(IrohAvailable)
+        Editor = new MachineEditorViewModel(IrohAvailable, WslAvailable)
         {
             Kind = kind,
             IrohExecutablePath = kind == MachineKinds.Iroh ? IrohExecutable ?? "" : "",
         };
+        if (Editor.IsSsh && WslAvailable)
+            PopulateWslDistros(Editor);
     }
 
     [RelayCommand]

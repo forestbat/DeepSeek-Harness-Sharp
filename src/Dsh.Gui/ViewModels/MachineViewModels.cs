@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Dsh.Runtime;
@@ -86,11 +87,13 @@ public sealed class DoctorCheckRow(DoctorCheck check)
  * 新增或编辑一台机器的表单, 覆盖 MachineSpec 的全部字段。
  * 本机条目只用名称与 harness home; 普通 SSH 用主机, SSH-over-iroh 用 Endpoint ID, 两者共用 SSH 认证与远端设置。
  */
-public sealed partial class MachineEditorViewModel(bool allowIroh = false) : ObservableObject
+public sealed partial class MachineEditorViewModel(bool allowIroh = false, bool allowWsl = false) : ObservableObject
 {
     private const int MaxPort = 65535;
+    private const string WslDefaultSshHost = "127.0.0.1";
     private OutboundTunnelSpec? _savedOutboundTunnel;
     private string? _savedSshProxy;
+    private string? _autoFilledWslName;
     private bool _updatingIrohTarget;
 
     public static IReadOnlyList<string> OutboundTunnelModes { get; } = ["proxyCommand", "localForward"];
@@ -131,6 +134,8 @@ public sealed partial class MachineEditorViewModel(bool allowIroh = false) : Obs
 
     public IReadOnlyList<string> Kinds => allowIroh ? AllKinds : BasicKinds;
 
+    public ObservableCollection<string> WslDistros { get; } = [];
+
     /** 编辑已有机器时的原名称(改名保存时替换原记录); 新增时为 null。 */
     public string? OriginalName { get; init; }
 
@@ -140,8 +145,11 @@ public sealed partial class MachineEditorViewModel(bool allowIroh = false) : Obs
     private string _name = "";
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(IsSsh), nameof(IsIroh), nameof(IsLocal), nameof(IsRemote))]
+    [NotifyPropertyChangedFor(nameof(IsSsh), nameof(IsIroh), nameof(IsLocal), nameof(IsRemote), nameof(ShowWslDistroPicker))]
     private string _kind = MachineKinds.Ssh;
+
+    [ObservableProperty]
+    private string? _selectedWslDistro;
 
     [ObservableProperty]
     private string _host = "";
@@ -199,13 +207,29 @@ public sealed partial class MachineEditorViewModel(bool allowIroh = false) : Obs
 
     public bool IsRemote => IsSsh || IsIroh;
 
+    public bool ShowWslDistroPicker => IsSsh && allowWsl;
+
     public bool IsPassword => Auth == SshAuth.Password;
 
     public bool IsKey => Auth == SshAuth.Key;
 
-    public static MachineEditorViewModel From(MachineSpec spec, bool allowIroh = false, string? irohExecutable = null)
+    internal void SetWslDistros(IReadOnlyList<string> distros)
     {
-        var editor = new MachineEditorViewModel(allowIroh || spec.IsIroh)
+        var previous = SelectedWslDistro;
+        lock (WslDistros)
+        {
+            WslDistros.Clear();
+            foreach (var distro in distros)
+                WslDistros.Add(distro);
+            SelectedWslDistro = previous is null
+                ? null
+                : distros.FirstOrDefault(item => string.Equals(item, previous, StringComparison.Ordinal));
+        }
+    }
+
+    public static MachineEditorViewModel From(MachineSpec spec, bool allowIroh = false, string? irohExecutable = null, bool allowWsl = false)
+    {
+        var editor = new MachineEditorViewModel(allowIroh || spec.IsIroh, allowWsl)
         {
             OriginalName = spec.Name,
             Name = spec.Name,
@@ -311,6 +335,30 @@ public sealed partial class MachineEditorViewModel(bool allowIroh = false) : Obs
     partial void OnEndpointIdChanged(string value) => UpdateIrohTargetFromParts();
 
     partial void OnKindChanged(string value) => UpdateIrohTargetFromParts();
+
+    partial void OnSelectedWslDistroChanged(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return;
+        var suggested = SuggestedNameForWslDistro(value);
+        if (string.IsNullOrWhiteSpace(Name) || string.Equals(Name, _autoFilledWslName, StringComparison.Ordinal))
+        {
+            Name = suggested;
+            _autoFilledWslName = suggested;
+        }
+        if (string.IsNullOrWhiteSpace(Host))
+            Host = WslDefaultSshHost;
+        if (string.IsNullOrWhiteSpace(Port))
+            Port = MachineSpec.DefaultSshPort.ToString();
+    }
+
+    private static string SuggestedNameForWslDistro(string distro)
+    {
+        var sanitized = distro.Trim().Replace('/', '-');
+        return sanitized.Length == 0 || string.Equals(sanitized, MachineSpec.LocalName, StringComparison.Ordinal)
+            ? $"wsl-{sanitized}"
+            : sanitized;
+    }
 
     partial void OnIrohTargetChanged(string value)
     {

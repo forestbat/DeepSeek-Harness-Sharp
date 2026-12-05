@@ -80,7 +80,19 @@
             <TextBlock Grid.Row="1" Classes="Label" Text="类型" />
             <ComboBox Grid.Row="1" Grid.Column="1" ItemsSource="{Binding Kinds}" SelectedItem="{Binding Kind, Mode=TwoWay}" />
           </Grid>
-          <TextBlock Classes="Tertiary" TextWrapping="Wrap" Text="ssh：普通 SSH；iroh：SSH-over-iroh；local：本机 home。两种远端连接共用 SSH 认证。" />
+          <TextBlock Classes="Tertiary" TextWrapping="Wrap" Text="ssh：普通 SSH；iroh：SSH-over-iroh；local：本机 home。前两者共用 SSH 认证。" />
+
+          <Grid ColumnDefinitions="140,*" RowDefinitions="Auto,Auto" RowSpacing="4" IsVisible="{Binding ShowWslDistroPicker}">
+            <TextBlock Classes="Label" Text="WSL 发行版" />
+            <Grid Grid.Column="1" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+              <ComboBox ItemsSource="{Binding WslDistros}" SelectedItem="{Binding SelectedWslDistro, Mode=TwoWay}"
+                        PlaceholderText="可选：选择已探测到的 WSL 发行版预填 SSH" />
+              <Button Grid.Column="1" Classes="Ghost" Content="刷新"
+                      Command="{Binding $parent[UserControl].((vm:MachinesViewModel)DataContext).RefreshWslDistrosCommand}" />
+            </Grid>
+            <TextBlock Grid.Row="1" Grid.Column="1" Classes="Tertiary" TextWrapping="Wrap"
+                       Text="WSL 作为普通 SSH 机器接入：选择后自动预填名称与 127.0.0.1，请在对应 WSL 内启动 sshd（多发行版请配置不同端口）。" />
+          </Grid>
 
           <Grid ColumnDefinitions="140,*,Auto,80" IsVisible="{Binding IsSsh}">
             <TextBlock Classes="Label" Text="SSH 主机" />
@@ -146,12 +158,12 @@
                 <TextBlock Classes="Label" Text="harness home" />
                 <TextBox Grid.Column="1" Text="{Binding HarnessHome, Mode=TwoWay}" PlaceholderText="SSH：留空 = 远端默认（~/.dsh）；本机条目必填" />
               </Grid>
-              <Grid ColumnDefinitions="140,*">
+              <Grid ColumnDefinitions="140,*" IsVisible="{Binding IsRemote}">
                 <TextBlock Classes="Label" Text="额外 ssh 选项" VerticalAlignment="Top" />
                 <TextBox Grid.Column="1" Text="{Binding SshOptions, Mode=TwoWay}" AcceptsReturn="True" MinHeight="60"
                          PlaceholderText="每行一个 Key=Value；Iroh 不允许覆盖 ProxyCommand" FontFamily="{DynamicResource Font.Mono}" />
               </Grid>
-              <Grid ColumnDefinitions="140,*">
+              <Grid ColumnDefinitions="140,*" IsVisible="{Binding IsRemote}">
                 <TextBlock Classes="Label" Text="Relay URLs" VerticalAlignment="Top" />
                 <TextBox Grid.Column="1" Text="{Binding RelayUrls, Mode=TwoWay}" AcceptsReturn="True" MinHeight="60"
                          PlaceholderText="每行一个 http(s) URL；留空使用默认 relay；普通 SSH 中用于首次引导" FontFamily="{DynamicResource Font.Mono}" />

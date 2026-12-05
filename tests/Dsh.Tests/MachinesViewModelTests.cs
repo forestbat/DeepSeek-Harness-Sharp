@@ -371,6 +371,118 @@ public sealed class MachinesViewModelTests : IDisposable
         Assert.Contains("nowhere", viewModel.Status, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task WslDistroPicker_IsHiddenWithoutWsl_AndPrefillsStandardSshMachineWhenAvailable()
+    {
+        var store = new MachineStore(new HarnessHome(_home));
+        var unavailable = new MachinesViewModel(new FleetWorkspaceServices(store, new FleetOptions { WslExecutablePath = Path.Combine(_home, "missing-wsl.exe") }));
+        unavailable.Load();
+        Assert.False(unavailable.WslAvailable);
+        Assert.False(unavailable.RefreshWslDistrosCommand.CanExecute(null));
+        unavailable.NewSshCommand.Execute(null);
+        Assert.False(unavailable.Editor!.ShowWslDistroPicker);
+
+        var emptyDistroShim = CreateWslShim("wsl-vm-empty", "@echo off\r\nexit /b 0\r\n", "#!/bin/sh\nexit 0\n");
+        var emptyVm = new MachinesViewModel(new FleetWorkspaceServices(store, new FleetOptions { WslExecutablePath = emptyDistroShim }));
+        emptyVm.Load();
+        Assert.False(emptyVm.WslAvailable);
+        emptyVm.NewSshCommand.Execute(null);
+        Assert.False(emptyVm.Editor!.ShowWslDistroPicker);
+
+        var listLog = Path.Combine(_home, "wsl-list.log");
+        var failFlag = Path.Combine(_home, "wsl-vm-fail.flag");
+        var shim = CreateWslShim(
+            "wsl-vm-shim",
+            $$"""
+                @echo off
+                echo listed>>"{{listLog}}"
+                if exist "{{failFlag}}" (
+                  echo Wsl/Service/WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED
+                  exit /b 1
+                )
+                if "%~1"=="--list" (
+                  echo Ubuntu-24.04
+                  echo Arch
+                  echo local
+                )
+                """,
+            $$"""
+                #!/bin/sh
+                printf 'listed\n' >> '{{listLog}}'
+                if [ -f '{{failFlag}}' ]; then
+                  printf 'Wsl/Service/WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED\n'
+                  exit 1
+                fi
+                if [ "${1:-}" = "--list" ]; then
+                  printf 'Ubuntu-24.04\nArch\nlocal\n'
+                fi
+                """);
+
+        var viewModel = new MachinesViewModel(new FleetWorkspaceServices(store, new FleetOptions { WslExecutablePath = shim }));
+        viewModel.Load();
+        Assert.True(viewModel.WslAvailable);
+        Assert.True(viewModel.RefreshWslDistrosCommand.CanExecute(null));
+
+        viewModel.NewLocalCommand.Execute(null);
+        Assert.False(viewModel.Editor!.ShowWslDistroPicker);
+
+        viewModel.NewSshCommand.Execute(null);
+        Assert.True(viewModel.Editor!.IsSsh);
+        Assert.True(viewModel.Editor.ShowWslDistroPicker);
+        Assert.Equal([MachineKinds.Ssh, MachineKinds.Local], viewModel.Editor.Kinds);
+
+        await viewModel.RefreshWslDistrosCommand.ExecuteAsync(null);
+        Assert.Equal(["Ubuntu-24.04", "Arch", "local"], viewModel.Editor.WslDistros);
+        var countBeforeSave = File.ReadAllLines(listLog).Length;
+
+        viewModel.Editor.SelectedWslDistro = "Ubuntu-24.04";
+        Assert.Equal(("Ubuntu-24.04", "127.0.0.1", "22"), (viewModel.Editor.Name, viewModel.Editor.Host, viewModel.Editor.Port));
+
+        viewModel.Editor.SelectedWslDistro = "Arch";
+        Assert.Equal(("Arch", "127.0.0.1", "22"), (viewModel.Editor.Name, viewModel.Editor.Host, viewModel.Editor.Port));
+
+        viewModel.Editor.SelectedWslDistro = "local";
+        Assert.Equal("wsl-local", viewModel.Editor.Name);
+
+        viewModel.Editor.Name = "wsl-ubuntu";
+        viewModel.Editor.SelectedWslDistro = "Ubuntu-24.04";
+        Assert.Equal("wsl-ubuntu", viewModel.Editor.Name);
+
+        viewModel.Editor.User = "dev";
+        viewModel.Editor.Port = "2222";
+        viewModel.Editor.RemotePath = "~/repos";
+        viewModel.Editor.HarnessHome = "~/.dsh-wsl";
+        await viewModel.SaveCommand.ExecuteAsync(null);
+
+        Assert.False(viewModel.StatusIsError, viewModel.Status);
+        var saved = Assert.Single(store.Load().Machines);
+        Assert.Equal((MachineKinds.Ssh, "wsl-ubuntu", "127.0.0.1", 2222, "dev", "~/repos", "~/.dsh-wsl"),
+            (saved.Kind, saved.Name, saved.Host, saved.Port, saved.User, saved.RemotePath, saved.HarnessHome));
+        Assert.Equal("SSH", viewModel.Machines.Single(row => row.Name == "wsl-ubuntu").KindText);
+        // Cached distros prevent Save -> Load -> Selected from re-spawning wsl.exe --list.
+        Assert.Equal(countBeforeSave, File.ReadAllLines(listLog).Length);
+
+        File.WriteAllText(failFlag, "1");
+        await viewModel.RefreshWslDistrosCommand.ExecuteAsync(null);
+        Assert.True(viewModel.StatusIsError);
+        Assert.Contains("WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED", viewModel.Status, StringComparison.Ordinal);
+    }
+
+    private string CreateWslShim(string name, string cmdBody, string shBody)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            var path = Path.Combine(_home, $"{name}.cmd");
+            File.WriteAllText(path, cmdBody.Replace("\r\n", "\n", StringComparison.Ordinal).Replace("\n", "\r\n", StringComparison.Ordinal));
+            return path;
+        }
+
+        var shPath = Path.Combine(_home, $"{name}.sh");
+        File.WriteAllText(shPath, shBody);
+        File.SetUnixFileMode(shPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        return shPath;
+    }
+
     private static void Fill(MachineEditorViewModel editor, string name, string auth)
     {
         (editor.Name, editor.Host, editor.Port, editor.User, editor.Auth) = (name, $"{name}.internal", "2222", "dev", auth);
