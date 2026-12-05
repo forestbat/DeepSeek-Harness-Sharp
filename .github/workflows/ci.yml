@@ -78,8 +78,6 @@ jobs:
             rid: win-x64
           - os: ubuntu-latest
             rid: linux-x64
-          - os: macos-latest
-            rid: osx-arm64
     steps:
       - uses: actions/checkout@v4
         with:
@@ -115,15 +113,6 @@ jobs:
           else
             bash scripts/fetch-iroh-ssh.sh "${{ matrix.rid }}"
           fi
-      - name: 校验 macOS 原生可执行文件的本地网络用途声明
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          set -euo pipefail
-          otool -X -P artifacts/iroh-ssh/osx-arm64/iroh-ssh > artifacts/iroh-ssh.Info.plist
-          plutil -lint artifacts/iroh-ssh.Info.plist
-          plutil -extract NSLocalNetworkUsageDescription raw artifacts/iroh-ssh.Info.plist
-          plutil -extract NSBonjourServices.0 raw artifacts/iroh-ssh.Info.plist
       - name: 打包原生组件（保留 Unix 执行权限）
         shell: pwsh
         run: |
@@ -143,7 +132,9 @@ jobs:
 
   # 真实 iroh 端到端是可选校验: iroh-ssh 是可选依赖, 夹具缺失时用例自行跳过,
   # 作业失败、超时或被取消都不进入必需校验列表, 也不会拖住 quick 分片。
-  # Windows 不在此矩阵: 真实 SSH 夹具依赖 POSIX sshd (/usr/sbin/sshd), 那里只会全数跳过。
+  # 只有 Linux: 真实 SSH 端到端依赖 POSIX sshd(/usr/sbin/sshd), Windows 上只会全数跳过;
+  # 托管 macOS 上无中继的 LAN 直连连不通, 该分片曾连续 6 次失败且把 macOS 夹具的 7 分钟编译白烧掉,
+  # 因此 macOS 不再进入这里, 也就不再准备它的夹具。
   iroh-e2e:
     name: 真实 Iroh 端到端（${{ matrix.rid }}，可选）
     needs: [iroh-fixture]
@@ -156,8 +147,6 @@ jobs:
         include:
           - os: ubuntu-latest
             rid: linux-x64
-          - os: macos-latest
-            rid: osx-arm64
     steps:
       - uses: actions/checkout@v4
         with:
@@ -206,8 +195,7 @@ jobs:
           command -v iroh-ssh
           iroh-ssh version
           iroh-ssh server --help | grep -F -- --ready-file
-      - name: Install real SSH end-to-end prerequisites (Linux)
-        if: runner.os == 'Linux'
+      - name: Install real SSH end-to-end prerequisites
         shell: bash
         run: |
           set -euo pipefail
@@ -230,18 +218,11 @@ jobs:
             EXE="$EXE.exe"
           fi
           ARGS=("$EXE" -noColor -class 'Dsh.Tests.Iroh.*')
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            ARGS+=(-parallelMode none -reporter verbose)
-          elif command -v timeout >/dev/null 2>&1; then
+          if command -v timeout >/dev/null 2>&1; then
             ARGS=(timeout 600 "${ARGS[@]}")
           fi
           echo "Running: ${ARGS[*]}"
           "${ARGS[@]}"
-      - name: Check macOS non-admin headless SSH LAN receiver
-        if: runner.os == 'macOS'
-        continue-on-error: true
-        shell: bash
-        run: bash scripts/test-iroh-macos-lan.sh
 
   # quick 按类名切成三片并行: 整包在一个作业里会超过 25 分钟的作业上限。
   # 片名只说"跑哪些类", 不再用 remainder/rest 这类同义反复的叫法。
