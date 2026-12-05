@@ -907,6 +907,13 @@ plugins:
 #   bundledSkillDir:
 #   收集缓存上限
 #   collectCacheMaxEntries:
+# @deepseek-ai/dsh-software:
+#   catalogOverlayPaths: []
+#   stepTimeoutSeconds:
+#   retries:
+#   jobs:
+#   stateDirectory:
+#   userMode:
 # 子代理
 # @deepseek-ai/dsh-subagent:
 #   子代理提供方
