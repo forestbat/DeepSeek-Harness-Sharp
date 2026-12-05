@@ -1,0 +1,85 @@
+# AI coding agents.
+
+[tools.codex]
+desc = "OpenAI Codex CLI"
+detect = { cmd = "codex --version", version = 'codex-cli (\S+)' }
+install = [
+  { method = "npm", package = "@openai/codex", depends = ["nodejs"] },
+]
+
+[configs.codex-sandbox-network]
+desc = "Allow network access in the codex workspace-write sandbox"
+depends = ["codex"]
+steps = [{ use = "toml-set", file = "~/.codex/config.toml", key = "sandbox_workspace_write.network_access", value = true }]
+
+[tools.kilo]
+desc = "Kilo Code CLI"
+detect = { cmd = "kilo --version" }
+install = [{ method = "npm", package = "@kilocode/cli", depends = ["nodejs"] }]
+
+[tools.antigravity]
+desc = "Google Antigravity CLI"
+when = ["!os:windows"]
+depends = ["curl"]
+bin = "agy"
+install = [{ method = "script", url = "https://antigravity.google/cli/install.sh", shell = "bash", latest = { http = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json", json = "version" } }]
+
+[tools.cursor-agent]
+desc = "Cursor agent CLI"
+when = ["!os:windows"]
+depends = ["curl"]
+bin = "agent"
+bins = ["agent", "cursor-agent"]
+install = [{ method = "script", url = "https://cursor.com/install", shell = "bash", update = "agent update", latest = { http = "https://cursor.com/install", regex = 'downloads\.cursor\.com/lab/(\d[\d.]*\d)' } }]
+
+[tools.claude]
+desc = "Claude Code"
+detect = { cmd = "claude --version", version = '(\d[\d.]*\d)' }
+install = [
+  { method = "script", url = "https://claude.ai/install.sh", shell = "bash", update = "claude update", depends = ["curl"], latest = { http = "https://registry.npmjs.org/@anthropic-ai/claude-code/latest", json = "version" } },
+  { method = "ps-script", url = "https://claude.ai/install.ps1", latest = { http = "https://registry.npmjs.org/@anthropic-ai/claude-code/latest", json = "version" } },
+  { method = "winget", package = "Anthropic.ClaudeCode", depends = ["winget"] },
+  { method = "npm", package = "@anthropic-ai/claude-code", depends = ["nodejs"] },
+]
+
+[tools.opencode]
+desc = "opencode agent"
+detect = { cmd = "opencode --version", version = '(\d[\d.]*\d)' }
+install = [
+  { method = "script", url = "https://opencode.ai/install", shell = "bash", update = "opencode upgrade", depends = ["curl"], latest = { http = "https://registry.npmjs.org/opencode-ai/latest", json = "version" } },
+  { method = "scoop", package = "opencode", depends = ["scoop"] },
+  { method = "winget", package = "SST.opencode", depends = ["winget"] },
+  { method = "choco", package = "opencode", depends = ["choco"] },
+  { method = "npm", package = "opencode-ai", depends = ["nodejs"] },
+]
+shell = { path = ["~/.opencode/bin"] }
+
+[configs.oh-my-opencode]
+desc = "oh-my-opencode plugin for opencode (no provider logins)"
+when = ["!os:windows"]
+depends = ["opencode", "bun"]
+steps = [
+  { use = "keep", path = "~/.config/opencode/opencode.json" },
+  { use = "keep", path = "~/.config/opencode/opencode.jsonc" },
+  { check = "grep -qsE 'oh-my-(opencode|openagent)' \"$HOME/.config/opencode/opencode.json\" \"$HOME/.config/opencode/opencode.jsonc\"", run = "bunx oh-my-opencode install --no-tui --claude=no --openai=no --gemini=no --copilot=no" },
+]
+
+[tools.openchamber]
+desc = "Web UI for opencode"
+when = ["!os:windows"]
+detect = { cmd = "command -v openchamber" }
+install = [{ run = "bun add -g @openchamber/web", depends = ["bun"], latest = { http = "https://registry.npmjs.org/@openchamber/web/latest", json = "version" } }]
+
+[tools.omp]
+desc = "omp agent CLI"
+when = ["!os:windows"]
+depends = ["curl"]
+install = [{ method = "script", url = "https://omp.sh/install", latest = { http = "https://build.stencil.so/api/products/omp/latest/linux-x86_64?channel=stable", json = "build.version" } }]
+
+[bundles.ai-agents]
+name = "AI agents"
+desc = "Coding agents and their settings"
+items = [
+  "codex", "codex-sandbox-network", "kilo", "antigravity", "cursor-agent", "claude", "opencode",
+  "oh-my-opencode", "openchamber", "omp",
+]
