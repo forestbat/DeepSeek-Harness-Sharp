@@ -85,6 +85,8 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
 
     private void OnEditorPropertyChanged(object? sender, PropertyChangedEventArgs args)
     {
+        if (args.PropertyName == nameof(MachineEditorViewModel.Kind) && Editor is { IsSsh: true } editor && WslAvailable)
+            PopulateWslDistros(editor);
         if (args.PropertyName is nameof(MachineEditorViewModel.Name)
             or nameof(MachineEditorViewModel.Kind)
             or nameof(MachineEditorViewModel.Host)
@@ -339,8 +341,6 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
 
     public bool IsDraftingIroh => IsDrafting && DraftKind == MachineKinds.Iroh;
 
-    public bool IsDraftingWsl => IsDrafting && DraftKind == MachineKinds.Wsl;
-
     public bool IsDraftingLocal => IsDrafting && DraftKind == MachineKinds.Local;
 
     public Func<Task<string?>>? IrohFilePicker { get; set; }
@@ -354,7 +354,7 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
     private bool _irohAvailable;
 
     [ObservableProperty]
-    [NotifyCanExecuteChangedFor(nameof(NewWslCommand), nameof(RefreshWslDistrosCommand))]
+    [NotifyCanExecuteChangedFor(nameof(RefreshWslDistrosCommand))]
     private bool _wslAvailable;
 
     /** 部署时无论远端版本都重新部署。 */
@@ -417,13 +417,8 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
             Editor = value.IsImplicit ? null : MachineEditorViewModel.From(value.Spec, IrohAvailable, IrohExecutable, WslAvailable);
         else
             Editor = null;
-        if (value is not null && !value.IsImplicit && value.Spec.IsWsl && WslAvailable)
-        {
-            if (_cachedWslDistros is { } cachedDistros)
-                Editor?.SetWslDistros(cachedDistros);
-            else
-                _ = RefreshWslDistrosAsync();
-        }
+        if (Editor is { IsSsh: true } editor && WslAvailable)
+            PopulateWslDistros(editor);
         RefreshFromFleet();
     }
 
@@ -433,11 +428,16 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
     [RelayCommand(CanExecute = nameof(IrohAvailable))]
     private void NewIroh() => StartNew(MachineKinds.Iroh);
 
-    [RelayCommand(CanExecute = nameof(WslAvailable))]
-    private void NewWsl() => StartNew(MachineKinds.Wsl);
-
     [RelayCommand]
     private void NewLocal() => StartNew(MachineKinds.Local);
+
+    private void PopulateWslDistros(MachineEditorViewModel editor)
+    {
+        if (_cachedWslDistros is { } cachedDistros)
+            editor.SetWslDistros(cachedDistros);
+        else
+            _ = RefreshWslDistrosAsync();
+    }
 
     [RelayCommand(CanExecute = nameof(WslAvailable))]
     private async Task RefreshWslDistrosAsync()
@@ -576,24 +576,14 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
         Selected = null;
         IsDrafting = true;
         DraftKind = kind;
-        DraftLabel = kind switch
-        {
-            MachineKinds.Local => "正在新增本地 Harness Host",
-            MachineKinds.Wsl => "正在新增 WSL 机器",
-            _ => "正在新增机器",
-        };
+        DraftLabel = kind == MachineKinds.Local ? "正在新增本地 Harness Host" : "正在新增机器";
         Editor = new MachineEditorViewModel(IrohAvailable, WslAvailable)
         {
             Kind = kind,
             IrohExecutablePath = kind == MachineKinds.Iroh ? IrohExecutable ?? "" : "",
         };
-        if (kind == MachineKinds.Wsl && WslAvailable)
-        {
-            if (_cachedWslDistros is { } cachedDistros)
-                Editor.SetWslDistros(cachedDistros);
-            else
-                _ = RefreshWslDistrosAsync();
-        }
+        if (Editor.IsSsh && WslAvailable)
+            PopulateWslDistros(Editor);
     }
 
     [RelayCommand]
@@ -614,7 +604,6 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
     {
         OnPropertyChanged(nameof(IsDraftingSsh));
         OnPropertyChanged(nameof(IsDraftingIroh));
-        OnPropertyChanged(nameof(IsDraftingWsl));
         OnPropertyChanged(nameof(IsDraftingLocal));
     }
 
@@ -625,11 +614,8 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
     {
         var config = store.Load();
         IrohAvailable = administration.IrohAvailable;
-        WslAvailable = administration.WslAvailable;
         if (spec.IsIroh && !IrohAvailable && !config.Machines.Any(machine => machine.Name == originalName && machine.IsIroh))
             throw new InvalidOperationException("Iroh requires an installed iroh-ssh command available to this application.");
-        if (spec.IsWsl && !WslAvailable && !config.Machines.Any(machine => machine.Name == originalName && machine.IsWsl))
-            throw new InvalidOperationException("WSL machines require Windows with wsl.exe available.");
         if (spec.Name != originalName && config.Machines.Any(machine => machine.Name == spec.Name))
             throw new InvalidOperationException($"已有名为 {spec.Name} 的机器");
         var replaced = originalName is not null && config.Machines.Any(machine => machine.Name == originalName);

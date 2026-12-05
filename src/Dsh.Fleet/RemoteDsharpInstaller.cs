@@ -25,7 +25,6 @@ public sealed class RemoteDsharpInstaller(IRemoteMachineTransport transport, ISs
     private const int NoDownloaderExitCode = 42;
 
     private static readonly TimeSpan DownloadTimeout = TimeSpan.FromMinutes(10);
-    internal const int ServerDownloadMaxSeconds = 900;
     private const int DownloadBufferSize = 81920;
 
     /** 停掉旧宿主后等它退出的轮询: 最多 50 次, 每次 0.2 秒。 */
@@ -138,7 +137,7 @@ public sealed class RemoteDsharpInstaller(IRemoteMachineTransport transport, ISs
         return "set -e; "
             + $"mkdir -p {dir}; "
             + $"cd {dir}; "
-            + $"if command -v curl >/dev/null 2>&1; then curl -fL --connect-timeout 15 --max-time {ServerDownloadMaxSeconds} --retry 2 {curlProxy}-o dsharp.tar.gz '{url}'; "
+            + $"if command -v curl >/dev/null 2>&1; then curl -fL --connect-timeout 15 --max-time 900 --retry 2 {curlProxy}-o dsharp.tar.gz '{url}'; "
             + $"elif command -v wget >/dev/null 2>&1; then wget {wgetProxy}--timeout=15 --tries=2 -O dsharp.tar.gz '{url}'; "
             + $"else echo __NO_DOWNLOADER__ >&2; exit {NoDownloaderExitCode}; fi; "
             + stopCommand
