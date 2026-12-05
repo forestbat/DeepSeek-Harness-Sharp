@@ -19,6 +19,7 @@ public interface IRemoteHostBackend
     IRemotePluginsBackend? Plugins { get; }
     IRemoteNetworkBackend? Network { get; }
     IRemoteEditorBackend? Editor => null;
+    IRemoteSoftwareBackend? Software => null;
 }
 
 /** Required session execution and event stream. Subscribe installs its live listener before returning. */
@@ -106,6 +107,16 @@ public interface IRemoteEditorBackend
     IEditorService Service { get; }
     Dsh.Ide.Bridge.EditorClientDispatcher? Clients { get; }
     HostPathPolicy? Paths => null;
+}
+
+public interface IRemoteSoftwareBackend
+{
+    Task<RemoteSoftwareEnsureResult> EnsureAsync(bool installIfMissing, Action<string>? progress, CancellationToken cancellationToken);
+    Task<RemoteSoftwareSnapshot> StatusAsync(bool refreshLatest, CancellationToken cancellationToken);
+    Task<RemoteSoftwarePlan> PlanAsync(string operation, IReadOnlyList<string> items, CancellationToken cancellationToken);
+    Task<RemoteSoftwareRunResult> RunAsync(string runId, string operation, IReadOnlyList<string> items, bool force, Action<RemoteSoftwareEvent>? onEvent, CancellationToken cancellationToken);
+    Task<bool> CancelAsync(string runId, CancellationToken cancellationToken);
+    Task<RemoteSoftwareExplain> ExplainAsync(string itemId, CancellationToken cancellationToken);
 }
 
 
