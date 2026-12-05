@@ -250,6 +250,29 @@ public partial interface ISessionEditingRpc
     Task<IReadOnlyList<RemoteSubagentInfo>> ListSubagentsAsync(RemoteSessionRef request, CancellationToken cancellationToken = default);
 }
 
+/** Software management RPC contract. */
+[JsonRpcContract, GenerateShape(IncludeMethods = MethodShapeFlags.PublicInstance)]
+public partial interface ISoftwareRpc
+{
+    [JsonRpcMethod(SoftwareProtocol.MethodEnsure)]
+    Task<RemoteSoftwareEnsureResult> EnsureAsync(RemoteSoftwareEnsureRequest request, CancellationToken cancellationToken = default);
+
+    [JsonRpcMethod(SoftwareProtocol.MethodStatus)]
+    Task<RemoteSoftwareSnapshot> StatusAsync(RemoteSoftwareStatusRequest request, CancellationToken cancellationToken = default);
+
+    [JsonRpcMethod(SoftwareProtocol.MethodPlan)]
+    Task<RemoteSoftwarePlan> PlanAsync(RemoteSoftwarePlanRequest request, CancellationToken cancellationToken = default);
+
+    [JsonRpcMethod(SoftwareProtocol.MethodRun)]
+    Task<RemoteSoftwareRunResult> RunAsync(RemoteSoftwareRunRequest request, CancellationToken cancellationToken = default);
+
+    [JsonRpcMethod(SoftwareProtocol.MethodCancel)]
+    Task<bool> CancelAsync(RemoteSoftwareCancelRequest request, CancellationToken cancellationToken = default);
+
+    [JsonRpcMethod(SoftwareProtocol.MethodExplain)]
+    Task<RemoteSoftwareExplain> ExplainAsync(RemoteSoftwareExplainRequest request, CancellationToken cancellationToken = default);
+}
+
 /** 服务端对客户端发起的推送: 实现方在 host 端, 由客户端对象订阅。 */[JsonRpcContract, GenerateShape(IncludeMethods = MethodShapeFlags.PublicInstance)]
 public partial interface IHostPush
 {
@@ -267,4 +290,7 @@ public partial interface IHostPush
 
     [JsonRpcMethod(PtyProtocol.NotificationPtyOutput)]
     Task PtyOutputAsync(RemotePtyFrame frame, CancellationToken cancellationToken = default);
+
+    [JsonRpcMethod(SoftwareProtocol.NotificationEvent)]
+    Task SoftwareEventAsync(RemoteSoftwareEvent frame, CancellationToken cancellationToken = default);
 }

@@ -20,6 +20,7 @@ public interface IRemoteHostBackend
     IRemoteNetworkBackend? Network { get; }
     IRemoteEditorBackend? Editor => null;
     IRemoteShareBackend? Share => null;
+    IRemoteSoftwareBackend? Software => null;
 }
 
 /** Required session execution and event stream. Subscribe installs its live listener before returning. */
@@ -115,6 +116,7 @@ public interface IRemoteEditorBackend
     HostPathPolicy? Paths => null;
 }
 
+<<<<<<< HEAD
 public interface IRemoteShareBackend
 {
     Task<HostShareStatusDto> StatusAsync(CancellationToken cancellationToken);
@@ -129,6 +131,16 @@ public interface IRemoteShareBackend
     Task<HostShareRevokeResult> RevokeAllAsync(HostShareRevokeAllRequest request, CancellationToken cancellationToken);
     Share.HostShareControl? Control => null;
     Dsh.Runtime.PermissionRules? ReadPermissionRules() => null;
+=======
+public interface IRemoteSoftwareBackend
+{
+    Task<RemoteSoftwareEnsureResult> EnsureAsync(bool installIfMissing, Action<string>? progress, CancellationToken cancellationToken);
+    Task<RemoteSoftwareSnapshot> StatusAsync(bool refreshLatest, CancellationToken cancellationToken);
+    Task<RemoteSoftwarePlan> PlanAsync(string operation, IReadOnlyList<string> items, CancellationToken cancellationToken);
+    Task<RemoteSoftwareRunResult> RunAsync(string runId, string operation, IReadOnlyList<string> items, bool force, Action<RemoteSoftwareEvent>? onEvent, CancellationToken cancellationToken);
+    Task<bool> CancelAsync(string runId, CancellationToken cancellationToken);
+    Task<RemoteSoftwareExplain> ExplainAsync(string itemId, CancellationToken cancellationToken);
+>>>>>>> 8691589a (feat(remotehost,host): wire software domain RPC contracts, server, client, and host backend)
 }
 
 
