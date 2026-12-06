@@ -1,0 +1,115 @@
+using System.Text.Json.Serialization;
+using Dsh.Llm;
+
+namespace Dsh.Core;
+
+[JsonConverter(typeof(JsonStringEnumConverter<AgentExecutionOutcome>))]
+public enum AgentExecutionOutcome
+{
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+public sealed record RemoteExecutionTarget(
+    string TargetId,
+    AgentBackendKind Kind,
+    string DisplayName,
+    string? MachineName = null,
+    string? Endpoint = null,
+    bool Available = true,
+    IReadOnlyList<string>? Capabilities = null,
+    IReadOnlyDictionary<string, string>? Metadata = null);
+
+public sealed record AgentDispatchRequest(
+    string? TargetId = null,
+    AgentBackendKind? PreferredBackend = null,
+    string? Prompt = null,
+    string? Cwd = null,
+    string? Name = null,
+    AgentId? AgentId = null,
+    SessionId? SessionId = null,
+    bool WaitForCompletion = true,
+    MessagePrincipal? Sender = null,
+    string? AgentPreset = null,
+    IReadOnlyDictionary<string, string>? Metadata = null,
+    int? DelegationDepth = null,
+    bool EnforceDelegationDepth = false,
+    AgentOptions? AgentOptions = null);
+
+public sealed record AgentExecutionSnapshot(
+    AgentId AgentId,
+    SessionId? SessionId,
+    AgentBackendKind BackendKind,
+    string TargetId,
+    AgentLifecycleState State,
+    string? Summary = null,
+    bool Completed = false,
+    string? Output = null,
+    string? Error = null,
+    long UpdatedAt = 0,
+    AgentExecutionOutcome? Outcome = null);
+
+public interface IAgentExecutionHandle : IAsyncDisposable
+{
+    AgentId AgentId { get; }
+    SessionId? SessionId { get; }
+    AgentBackendKind BackendKind { get; }
+    string TargetId { get; }
+
+    Task<AgentExecutionSnapshot> SendAsync(
+        string message,
+        AgentMessageIntent intent = AgentMessageIntent.Task,
+        MessagePrincipal? sender = null,
+        CancellationToken cancellationToken = default);
+
+    Task<AgentExecutionSnapshot> GetStatusAsync(CancellationToken cancellationToken = default);
+    Task CancelAsync(CancellationToken cancellationToken = default);
+
+    Task<AgentExecutionSnapshot> WaitForCompletionAsync(CancellationToken cancellationToken = default)
+        => AgentExecutionHandlePolling.PollUntilCompletedAsync(this, cancellationToken: cancellationToken);
+}
+
+public static class AgentExecutionHandlePolling
+{
+    public static async Task<AgentExecutionSnapshot> PollUntilCompletedAsync(
+        IAgentExecutionHandle handle,
+        TimeSpan? timeout = null,
+        int initialDelayMs = 100,
+        int maxDelayMs = 1000,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(handle);
+        var deadline = timeout is { } span ? DateTimeOffset.UtcNow.Add(span) : (DateTimeOffset?)null;
+        var delayMs = Math.Max(1, initialDelayMs);
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var snapshot = await handle.GetStatusAsync(cancellationToken).ConfigureAwait(false);
+            if (snapshot.Completed || (deadline is { } limit && DateTimeOffset.UtcNow >= limit))
+                return snapshot;
+            await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
+            delayMs = Math.Min(delayMs * 2, maxDelayMs);
+        }
+    }
+}
+
+public interface IAgentExecutionBackend
+{
+    AgentBackendKind Kind { get; }
+
+    Task<IReadOnlyList<RemoteExecutionTarget>> ListTargetsAsync(CancellationToken cancellationToken = default);
+    bool CanHandle(AgentDispatchRequest request);
+    Task<IAgentExecutionHandle> DispatchAsync(AgentDispatchRequest request, CancellationToken cancellationToken = default);
+    Task<IAgentExecutionHandle?> AttachAsync(AgentId agentId, string? targetId = null, CancellationToken cancellationToken = default);
+}
+
+public interface IAgentExecutionRouter
+{
+    const string ServiceName = "agentExecutionRouter";
+
+    IDisposable RegisterBackend(IAgentExecutionBackend backend);
+    Task<IReadOnlyList<RemoteExecutionTarget>> ListTargetsAsync(CancellationToken cancellationToken = default);
+    Task<IAgentExecutionHandle> DispatchAsync(AgentDispatchRequest request, CancellationToken cancellationToken = default);
+    Task<IAgentExecutionHandle?> AttachAsync(AgentId agentId, AgentBackendKind? preferredBackend = null, string? targetId = null, CancellationToken cancellationToken = default);
+}
