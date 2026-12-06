@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.Text;
 using System.Text.Json.Nodes;
 
 namespace Dsh.Fabric.Runtime;
@@ -64,8 +66,59 @@ internal sealed class FabricSpaceRecord
     public string OwnerEndpointId { get; set; } = string.Empty;
     public ulong Generation { get; set; } = 1;
     public string ChainHash { get; set; } = string.Empty;
+    public string PrevChainHash { get; set; } = string.Empty;
     public ulong RevokedCount { get; set; }
+    public string OwnerSignature { get; set; } = string.Empty;
     public Dictionary<string, FabricMemberRecord> Members { get; set; } = new(StringComparer.Ordinal);
+
+    public byte[] CanonicalSigningBytes()
+    {
+        using var stream = new MemoryStream();
+        WriteLengthPrefixed(stream, "fabric-space-v1"u8);
+        WriteLengthPrefixed(stream, Encoding.UTF8.GetBytes(SpaceId));
+        WriteLengthPrefixed(stream, Encoding.UTF8.GetBytes(Name));
+        WriteLengthPrefixed(stream, Encoding.UTF8.GetBytes(OwnerEndpointId));
+        WriteUInt64(stream, Generation);
+        WriteLengthPrefixed(stream, Encoding.UTF8.GetBytes(ChainHash));
+        WriteLengthPrefixed(stream, Encoding.UTF8.GetBytes(PrevChainHash));
+        WriteUInt64(stream, RevokedCount);
+
+        var orderedMembers = Members.Values.OrderBy(member => member.EndpointId, StringComparer.Ordinal).ToList();
+        WriteUInt64(stream, (ulong)orderedMembers.Count);
+        foreach (var member in orderedMembers)
+        {
+            WriteLengthPrefixed(stream, Encoding.UTF8.GetBytes(member.EndpointId));
+            var capabilities = (byte)(
+                (member.FilesRead ? 1 : 0)
+                | (member.FilesWrite ? 2 : 0)
+                | (member.Exec ? 4 : 0)
+                | (member.Shell ? 8 : 0)
+                | (member.Proxy ? 16 : 0)
+                | (member.Process ? 32 : 0)
+                | (member.Agent ? 64 : 0)
+                | (member.Service ? 128 : 0));
+            stream.WriteByte(capabilities);
+            stream.WriteByte(member.Revoked ? (byte)1 : (byte)0);
+        }
+        return stream.ToArray();
+    }
+
+    public bool HasValidOwnerSignature()
+    {
+        if (string.IsNullOrWhiteSpace(OwnerSignature) || string.IsNullOrWhiteSpace(ChainHash))
+            return false;
+        if (!FabricJson.IsHex(OwnerEndpointId, Ed25519.PublicKeySize))
+            return false;
+        try
+        {
+            var signature = FabricStateStore.Base64UrlDecode(OwnerSignature);
+            return FabricIdentity.Verify(OwnerEndpointId, CanonicalSigningBytes(), signature);
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+    }
 
     public JsonObject ToSummaryJson() => new()
     {
@@ -96,7 +149,9 @@ internal sealed class FabricSpaceRecord
         ["owner_endpoint_id"] = OwnerEndpointId,
         ["generation"] = Generation,
         ["chain_hash"] = ChainHash,
+        ["prev_chain_hash"] = PrevChainHash,
         ["revoked_count"] = RevokedCount,
+        ["owner_signature"] = OwnerSignature,
         ["members"] = new JsonArray([.. Members.Values.Select(m => (JsonNode)m.ToJson())]),
     };
 
@@ -121,9 +176,26 @@ internal sealed class FabricSpaceRecord
             OwnerEndpointId = obj["owner_endpoint_id"]?.GetValue<string>() ?? string.Empty,
             Generation = obj["generation"]?.GetValue<ulong>() ?? 1,
             ChainHash = obj["chain_hash"]?.GetValue<string>() ?? string.Empty,
+            PrevChainHash = obj["prev_chain_hash"]?.GetValue<string>() ?? string.Empty,
             RevokedCount = obj["revoked_count"]?.GetValue<ulong>() ?? 0,
+            OwnerSignature = obj["owner_signature"]?.GetValue<string>() ?? string.Empty,
             Members = members,
         };
+    }
+
+    private static void WriteLengthPrefixed(Stream stream, ReadOnlySpan<byte> bytes)
+    {
+        Span<byte> len = stackalloc byte[4];
+        BinaryPrimitives.WriteInt32BigEndian(len, bytes.Length);
+        stream.Write(len);
+        stream.Write(bytes);
+    }
+
+    private static void WriteUInt64(Stream stream, ulong value)
+    {
+        Span<byte> buffer = stackalloc byte[8];
+        BinaryPrimitives.WriteUInt64BigEndian(buffer, value);
+        stream.Write(buffer);
     }
 }
 

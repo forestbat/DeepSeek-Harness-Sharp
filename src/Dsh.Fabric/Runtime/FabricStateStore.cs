@@ -17,6 +17,8 @@ internal sealed class FabricStateStore
 {
     private const int MaxIdempotencyEntries = 2048;
     private const int MaxControlRounds = 64;
+    private const int MaxInvitations = 256;
+    private const int MaxKnownPeers = 512;
 
     private readonly string _stateFilePath;
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -26,6 +28,7 @@ internal sealed class FabricStateStore
     private readonly Dictionary<string, FabricAgentDefinition> _agents = new(StringComparer.Ordinal);
     private readonly Dictionary<string, FabricHostedServiceDefinition> _services = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _knownPeers = new(StringComparer.Ordinal);
+    private readonly Queue<string> _knownPeerOrder = new();
     private readonly Dictionary<string, FabricIdempotencyEntry> _idempotency = new(StringComparer.Ordinal);
     private readonly Queue<string> _idempotencyOrder = new();
     private readonly List<FabricControlRoundRecord> _controlRounds = [];
@@ -48,6 +51,24 @@ internal sealed class FabricStateStore
     public FabricIdentity Identity { get; }
     public string RuntimeBootId { get; }
     public bool HasPublicRelayConfigured => _publicRelayUrl is not null;
+    internal FabricStartupDiagnostics? TransportDiagnostics { get; set; }
+
+    public JsonObject BuildTransportJson()
+    {
+        var diag = TransportDiagnostics;
+        var selection = diag is null ? FabricTransportSelector.SelectProvider() : default;
+        var mode = diag?.Mode ?? selection.Mode;
+        var directAvailable = diag?.DirectAvailable ?? selection.DirectAvailable;
+        var irohAvailable = diag?.IrohAvailable ?? selection.IrohAvailable;
+        var addresses = diag?.ListenAddresses ?? [];
+        return new JsonObject
+        {
+            ["mode"] = mode,
+            ["direct_available"] = directAvailable,
+            ["iroh_available"] = irohAvailable,
+            ["listen_addresses"] = new JsonArray([.. addresses.Select(addr => (JsonNode)JsonValue.Create(addr)!)]),
+        };
+    }
 
     public event Action? AuthorizationChanged;
 
@@ -116,6 +137,7 @@ internal sealed class FabricStateStore
                     ["runtime_version"] = FabricProtocolConstants.RuntimeVersion,
                     ["online"] = true,
                 },
+                ["transport"] = BuildTransportJson(),
                 ["spaces"] = spacesArray,
                 ["control_sync"] = new JsonObject
                 {
@@ -219,6 +241,7 @@ internal sealed class FabricStateStore
             Name = name,
             OwnerEndpointId = Identity.EndpointId,
             Generation = 1,
+            PrevChainHash = string.Empty,
             ChainHash = chainHash,
             RevokedCount = 0,
             Members = new Dictionary<string, FabricMemberRecord>(StringComparer.Ordinal)
@@ -238,6 +261,7 @@ internal sealed class FabricStateStore
                 },
             },
         };
+        SignSpaceLocked(space);
         _spaces[spaceId] = space;
         return space.ToSummaryJson();
     }
@@ -275,6 +299,7 @@ internal sealed class FabricStateStore
         };
         var payloadBytes = Encoding.UTF8.GetBytes(claims.ToJsonString());
         var sig = Identity.Sign(payloadBytes);
+        PruneAndBoundInvitationsLocked();
         _invitations[nonce] = new FabricInvitationRecord
         {
             Nonce = nonce,
@@ -361,10 +386,11 @@ internal sealed class FabricStateStore
                 space.Members[callerEndpointId] = member;
             }
             member.Revoked = false;
+            space.PrevChainHash = space.ChainHash;
             space.Generation++;
-            space.ChainHash = HashHex(Encoding.UTF8.GetBytes($"enroll:{space.ChainHash}:{callerEndpointId}:{space.Generation}"));
-            if (!string.IsNullOrWhiteSpace(callerAddr))
-                _knownPeers[callerEndpointId] = callerAddr;
+            space.ChainHash = ComputeEnrollChainHash(space.PrevChainHash, callerEndpointId, space.Generation);
+            SignSpaceLocked(space);
+            RememberKnownPeerLocked(callerEndpointId, callerAddr);
             _revision++;
             SaveToDiskLocked();
             return space.ToPersistedJson();
@@ -372,34 +398,50 @@ internal sealed class FabricStateStore
         finally { _gate.Release(); }
     }
 
-    public async Task ApplySpaceFromPeerAsync(string peerEndpointId, string? peerAddr, JsonObject spaceObj, CancellationToken cancellationToken)
+    public async Task ApplySpaceFromPeerAsync(
+        string peerEndpointId,
+        string? peerAddr,
+        JsonObject spaceObj,
+        CancellationToken cancellationToken,
+        string? expectedSpaceId = null)
     {
         var incoming = FabricSpaceRecord.FromJson(spaceObj);
+        if (expectedSpaceId is not null && !string.Equals(incoming.SpaceId, expectedSpaceId, StringComparison.Ordinal))
+            throw new FabricApiException("unauthorized", "Returned Space identifier does not match invitation.");
+        if (!string.Equals(incoming.OwnerEndpointId, peerEndpointId, StringComparison.Ordinal)
+            || string.Equals(incoming.OwnerEndpointId, Identity.EndpointId, StringComparison.Ordinal)
+            || !incoming.HasValidOwnerSignature())
+            throw new FabricApiException("unauthorized", "Space update failed owner signature verification.");
+
         var authChanged = false;
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (!string.IsNullOrWhiteSpace(peerAddr))
-                _knownPeers[peerEndpointId] = peerAddr;
-
             if (_spaces.TryGetValue(incoming.SpaceId, out var existing))
             {
-                // Owner-authoritative updates or higher generation replace our cached view.
-                if (incoming.OwnerEndpointId == peerEndpointId || incoming.Generation > existing.Generation)
-                {
-                    if (incoming.Generation >= existing.Generation)
-                    {
-                        _spaces[incoming.SpaceId] = incoming;
-                        authChanged = true;
-                    }
-                }
+                if (!string.Equals(existing.OwnerEndpointId, incoming.OwnerEndpointId, StringComparison.Ordinal))
+                    throw new FabricApiException("unauthorized", "Space owner is immutable.");
+                if (incoming.Generation <= existing.Generation)
+                    throw new FabricApiException("unauthorized", "Space generation must increase monotonically.");
+                if (incoming.Generation == existing.Generation + 1
+                    && (string.IsNullOrWhiteSpace(incoming.PrevChainHash)
+                        || !string.Equals(incoming.PrevChainHash, existing.ChainHash, StringComparison.Ordinal)))
+                    throw new FabricApiException("unauthorized", "Space hash chain continuity check failed.");
+
+                _spaces[incoming.SpaceId] = incoming;
+                authChanged = true;
             }
             else if (incoming.Members.TryGetValue(Identity.EndpointId, out var self) && !self.Revoked)
             {
                 _spaces[incoming.SpaceId] = incoming;
                 authChanged = true;
             }
+            else
+            {
+                throw new FabricApiException("unauthorized", "Space state does not include an active membership for this endpoint.");
+            }
 
+            RememberKnownPeerLocked(peerEndpointId, peerAddr);
             if (authChanged)
             {
                 _revision++;
@@ -418,26 +460,41 @@ internal sealed class FabricStateStore
         JsonArray remoteSpaces,
         CancellationToken cancellationToken)
     {
+        var parsedIncoming = new List<FabricSpaceRecord>();
+        foreach (var item in remoteSpaces)
+        {
+            if (item is not JsonObject obj)
+                continue;
+            var incoming = FabricSpaceRecord.FromJson(obj);
+            if (!string.Equals(incoming.OwnerEndpointId, remoteEndpointId, StringComparison.Ordinal)
+                || string.Equals(incoming.OwnerEndpointId, Identity.EndpointId, StringComparison.Ordinal)
+                || !incoming.HasValidOwnerSignature())
+                throw new FabricApiException("unauthorized", "Synchronized Space update failed owner signature verification.");
+            parsedIncoming.Add(incoming);
+        }
+
         var authChanged = false;
         JsonArray reply;
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (!string.IsNullOrWhiteSpace(remoteAddr))
-                _knownPeers[remoteEndpointId] = remoteAddr;
+            var isKnownMember = _spaces.Values.Any(space => space.Members.ContainsKey(remoteEndpointId));
+            var grantsMembership = parsedIncoming.Any(space => space.Members.ContainsKey(Identity.EndpointId));
+            if (!isKnownMember && !grantsMembership)
+                throw new FabricApiException("unauthorized", "Caller is not an authorized Space peer.");
 
-            foreach (var item in remoteSpaces)
+            foreach (var incoming in parsedIncoming)
             {
-                if (item is not JsonObject obj)
-                    continue;
-                var incoming = FabricSpaceRecord.FromJson(obj);
-                if (incoming.OwnerEndpointId != remoteEndpointId)
-                    continue;
-
                 if (_spaces.TryGetValue(incoming.SpaceId, out var existing))
                 {
+                    if (!string.Equals(existing.OwnerEndpointId, incoming.OwnerEndpointId, StringComparison.Ordinal))
+                        throw new FabricApiException("unauthorized", "Space owner is immutable.");
                     if (incoming.Generation > existing.Generation)
                     {
+                        if (incoming.Generation == existing.Generation + 1
+                            && (string.IsNullOrWhiteSpace(incoming.PrevChainHash)
+                                || !string.Equals(incoming.PrevChainHash, existing.ChainHash, StringComparison.Ordinal)))
+                            throw new FabricApiException("unauthorized", "Space hash chain continuity check failed.");
                         _spaces[incoming.SpaceId] = incoming;
                         authChanged = true;
                     }
@@ -449,6 +506,7 @@ internal sealed class FabricStateStore
                 }
             }
 
+            RememberKnownPeerLocked(remoteEndpointId, remoteAddr);
             if (authChanged)
             {
                 _revision++;
@@ -486,14 +544,17 @@ internal sealed class FabricStateStore
         try
         {
             if (_spaces.TryGetValue(spaceId, out var space)
+                && string.Equals(space.OwnerEndpointId, Identity.EndpointId, StringComparison.Ordinal)
                 && space.Members.TryGetValue(departingPeerId, out var member)
                 && !member.Revoked)
             {
                 member.Revoked = true;
                 ClearCapabilities(member);
+                space.PrevChainHash = space.ChainHash;
                 space.Generation++;
                 space.RevokedCount++;
-                space.ChainHash = HashHex(Encoding.UTF8.GetBytes($"leave:{space.ChainHash}:{departingPeerId}:{space.Generation}"));
+                space.ChainHash = HashHex(Encoding.UTF8.GetBytes($"leave:{space.PrevChainHash}:{departingPeerId}:{space.Generation}"));
+                SignSpaceLocked(space);
                 _revision++;
                 SaveToDiskLocked();
                 changed = true;
@@ -531,8 +592,10 @@ internal sealed class FabricStateStore
         member.Process = process;
         member.Agent = agent;
         member.Service = service;
+        space.PrevChainHash = space.ChainHash;
         space.Generation++;
-        space.ChainHash = HashHex(Encoding.UTF8.GetBytes($"grant:{space.ChainHash}:{peerEndpointId}:{space.Generation}"));
+        space.ChainHash = HashHex(Encoding.UTF8.GetBytes($"grant:{space.PrevChainHash}:{peerEndpointId}:{space.Generation}"));
+        SignSpaceLocked(space);
         SaveToDiskLocked();
 
         return new JsonObject
@@ -564,9 +627,11 @@ internal sealed class FabricStateStore
 
         member.Revoked = true;
         ClearCapabilities(member);
+        space.PrevChainHash = space.ChainHash;
         space.Generation++;
         space.RevokedCount++;
-        space.ChainHash = HashHex(Encoding.UTF8.GetBytes($"revoke:{space.ChainHash}:{peerEndpointId}:{space.Generation}"));
+        space.ChainHash = HashHex(Encoding.UTF8.GetBytes($"revoke:{space.PrevChainHash}:{peerEndpointId}:{space.Generation}"));
+        SignSpaceLocked(space);
         SaveToDiskLocked();
         return new JsonObject
         {
@@ -583,8 +648,12 @@ internal sealed class FabricStateStore
         var member = space.Members[Identity.EndpointId];
         member.Revoked = true;
         ClearCapabilities(member);
+        space.PrevChainHash = space.ChainHash;
         space.Generation++;
         space.RevokedCount++;
+        space.ChainHash = HashHex(Encoding.UTF8.GetBytes($"leave:{space.PrevChainHash}:{Identity.EndpointId}:{space.Generation}"));
+        if (string.Equals(space.OwnerEndpointId, Identity.EndpointId, StringComparison.Ordinal))
+            SignSpaceLocked(space);
         _exposures.RemoveAll(exposure => exposure.SpaceId == spaceId);
         SaveToDiskLocked();
         var owner = space.OwnerEndpointId == Identity.EndpointId ? null : space.OwnerEndpointId;
@@ -647,8 +716,13 @@ internal sealed class FabricStateStore
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (!string.IsNullOrWhiteSpace(addr))
-                _knownPeers[endpointId] = addr;
+            RememberKnownPeerLocked(endpointId, addr);
+            if (_connections.Count >= MaxKnownPeers && !_connections.ContainsKey(endpointId))
+            {
+                var evict = _connections.Keys.FirstOrDefault(id => !_spaces.Values.Any(space => space.Members.ContainsKey(id)))
+                    ?? _connections.Keys.First();
+                _connections.Remove(evict);
+            }
             _connections[endpointId] = pathDescription;
         }
         finally { _gate.Release(); }
@@ -918,7 +992,8 @@ internal sealed class FabricStateStore
         if (json["known_peers"] is JsonObject peers)
             foreach (var kv in peers)
                 if (kv.Value?.GetValue<string>() is { } addr)
-                    _knownPeers[kv.Key] = addr;
+                    RememberKnownPeerLocked(kv.Key, addr);
+        PruneAndBoundInvitationsLocked();
     }
 
     private void SaveToDiskLocked()
@@ -945,13 +1020,65 @@ internal sealed class FabricStateStore
         return obj;
     }
 
+    private void SignSpaceLocked(FabricSpaceRecord space)
+        => space.OwnerSignature = Base64UrlEncode(Identity.Sign(space.CanonicalSigningBytes()));
+
+    internal static string ComputeEnrollChainHash(string prevChainHash, string endpointId, ulong generation)
+        => HashHex(Encoding.UTF8.GetBytes($"enroll:{prevChainHash}:{endpointId}:{generation}"));
+
+    private void PruneAndBoundInvitationsLocked()
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var expired = _invitations.Where(kv => kv.Value.ExpiresAtMs <= now).Select(kv => kv.Key).ToList();
+        foreach (var key in expired)
+            _invitations.Remove(key);
+
+        while (_invitations.Count >= MaxInvitations)
+        {
+            var oldestKey = _invitations.Values
+                .OrderBy(inv => inv.RedeemedByEndpointId is not null ? 0 : 1)
+                .ThenBy(inv => inv.ExpiresAtMs)
+                .Select(inv => inv.Nonce)
+                .First();
+            _invitations.Remove(oldestKey);
+        }
+    }
+
+    private void RememberKnownPeerLocked(string endpointId, string? addr)
+    {
+        if (string.IsNullOrWhiteSpace(addr) || !FabricJson.IsHex(endpointId, Ed25519.PublicKeySize))
+            return;
+
+        if (_knownPeers.Count >= MaxKnownPeers && !_knownPeers.ContainsKey(endpointId))
+        {
+            var remaining = _knownPeerOrder.Count;
+            while (_knownPeers.Count >= MaxKnownPeers && remaining-- > 0 && _knownPeerOrder.TryDequeue(out var oldest))
+            {
+                if (!_knownPeers.ContainsKey(oldest))
+                    continue;
+                if (_spaces.Values.Any(space => space.Members.ContainsKey(oldest)))
+                {
+                    _knownPeerOrder.Enqueue(oldest);
+                    continue;
+                }
+                _knownPeers.Remove(oldest);
+            }
+            if (_knownPeers.Count >= MaxKnownPeers && _knownPeerOrder.TryDequeue(out var forced))
+                _knownPeers.Remove(forced);
+        }
+
+        if (!_knownPeers.ContainsKey(endpointId))
+            _knownPeerOrder.Enqueue(endpointId);
+        _knownPeers[endpointId] = addr;
+    }
+
     private static string HashHex(byte[] bytes)
         => global::Blake3.Hasher.Hash(bytes).ToString();
 
-    private static string Base64UrlEncode(byte[] data)
+    internal static string Base64UrlEncode(byte[] data)
         => Convert.ToBase64String(data).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
-    private static byte[] Base64UrlDecode(string text)
+    internal static byte[] Base64UrlDecode(string text)
     {
         var padded = text.Replace('-', '+').Replace('_', '/');
         var mod = padded.Length % 4;

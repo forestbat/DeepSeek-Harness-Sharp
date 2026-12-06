@@ -53,9 +53,16 @@ internal sealed class FabricControlProtocol(IFabricPeerEndpoint endpoint, Fabric
 
         var spaceObj = reply["space"] as JsonObject
             ?? throw new FabricApiException("failed", "Issuer returned invalid Space payload.");
+        var expectedSpaceId = claims["space_id"]?.GetValue<string>()
+            ?? throw new FabricApiException("unauthorized", "Invitation omitted space_id.");
+        var returnedSpace = FabricSpaceRecord.FromJson(spaceObj);
+        var expectedChainHash = FabricStateStore.ComputeEnrollChainHash(returnedSpace.PrevChainHash, state.Identity.EndpointId, returnedSpace.Generation);
+        if (!string.Equals(returnedSpace.ChainHash, expectedChainHash, StringComparison.Ordinal))
+            throw new FabricApiException("unauthorized", "Returned Space chain_hash failed enrollment verification.");
+
         var peerAddr = reply["peer_addr"]?.GetValue<string>() ?? issuerAddr;
-        await state.ApplySpaceFromPeerAsync(issuerId, peerAddr, spaceObj, cancellationToken).ConfigureAwait(false);
-        await state.RecordControlRoundAsync(issuerId, "redeemed", spaceObj["space_id"]?.GetValue<string>(), cancellationToken).ConfigureAwait(false);
+        await state.ApplySpaceFromPeerAsync(issuerId, peerAddr, spaceObj, cancellationToken, expectedSpaceId).ConfigureAwait(false);
+        await state.RecordControlRoundAsync(issuerId, "redeemed", returnedSpace.SpaceId, cancellationToken).ConfigureAwait(false);
 
         return new JsonObject
         {
