@@ -4,21 +4,21 @@ using Dsh.Agent;
 using Dsh.Boot;
 using Dsh.Core;
 using Dsh.Llm;
-using Dsh.Ma2a.Services;
-using Dsh.Ma2a.Tools;
+using Dsh.Fabric.Services;
+using Dsh.Fabric.Tools;
 using Dsh.Runtime;
 
-namespace Dsh.Ma2a.ToolTests;
+namespace Dsh.Fabric.ToolTests;
 
-public sealed class Ma2aToolSafetyTests : IDisposable
+public sealed class FabricToolSafetyTests : IDisposable
 {
     private readonly Context _context = new();
     private readonly ToolRuntime _runtime;
-    private readonly Ma2aTools _tools = new();
+    private readonly FabricTools _tools = new();
     private readonly SafetySettings _policy = new() { AutoApprove = true };
-    private readonly string _directory = Path.Combine(Environment.CurrentDirectory, "plans", $"ma2a-tool-{Guid.NewGuid():N}");
+    private readonly string _directory = Path.Combine(Environment.CurrentDirectory, "plans", $"fabric-tool-{Guid.NewGuid():N}");
 
-    public Ma2aToolSafetyTests()
+    public FabricToolSafetyTests()
     {
         _ = new SystemPrompt(_context, new SystemPromptConfig());
         _runtime = new ToolRuntime(_context);
@@ -30,18 +30,18 @@ public sealed class Ma2aToolSafetyTests : IDisposable
     [Theory]
     [InlineData("upload", "read", "")]
     [InlineData("download", "write", "")]
-    [InlineData("download", "write", ".dsh-ma2a-part")]
-    [InlineData("download", "write", ".dsh-ma2a-part.meta")]
-    [InlineData("download", "write", ".dsh-ma2a-part.meta.new")]
-    [InlineData("download", "write", ".dsh-ma2a-part.lock")]
-    [InlineData("download", "read", ".dsh-ma2a-part")]
-    [InlineData("download", "read", ".dsh-ma2a-part.meta")]
+    [InlineData("download", "write", ".dsh-fabric-part")]
+    [InlineData("download", "write", ".dsh-fabric-part.meta")]
+    [InlineData("download", "write", ".dsh-fabric-part.meta.new")]
+    [InlineData("download", "write", ".dsh-fabric-part.lock")]
+    [InlineData("download", "read", ".dsh-fabric-part")]
+    [InlineData("download", "read", ".dsh-fabric-part.meta")]
     public async Task TransferHonorsActualLocalFilePolicyBeforeOpeningFilesOrConnecting(string direction, string intent, string suffix)
     {
         var target = Path.Combine(_directory, "payload.bin");
         _policy.Blacklist["blocked-transfer-file"] = new PermissionMatcher { Path = $"{target}{suffix}", Intent = intent };
 
-        var result = await ExecuteAsync("ma2a_transfer", TransferArguments(direction, target));
+        var result = await ExecuteAsync("fabric_transfer", TransferArguments(direction, target));
 
         Assert.True(result.IsError);
         Assert.Contains("blocked-transfer-file", Text(result));
@@ -51,7 +51,7 @@ public sealed class Ma2aToolSafetyTests : IDisposable
     [Fact]
     public async Task PrepareReturnsAUsableNativeRequestWithBinaryIdentifiers()
     {
-        var result = await ExecuteAsync("ma2a_service_prepare", new JsonObject
+        var result = await ExecuteAsync("fabric_service_prepare", new JsonObject
         {
             ["operation"] = "agent.cancel",
             ["arguments"] = new JsonObject { ["agent"] = "research", ["task"] = "00000000000000000000000000000001" },
@@ -59,9 +59,9 @@ public sealed class Ma2aToolSafetyTests : IDisposable
 
         var success = Assert.IsType<ToolExecutionResult.Success>(result);
         var prepared = JsonNode.Parse(success.Value.GetRawText())!.AsObject();
-        var encoded = Ma2aServiceSession.EncodeOpen(new string('1', 64), prepared["service"]!.GetValue<string>(), new string('2', 32), prepared["body"]!);
+        var encoded = FabricServiceSession.EncodeOpen(new string('1', 64), prepared["service"]!.GetValue<string>(), new string('2', 32), prepared["body"]!);
         Assert.NotEmpty(encoded);
-        var open = Ma2aCbor.Decode(encoded)!.AsObject();
+        var open = FabricCbor.Decode(encoded)!.AsObject();
         Assert.Equal(8UL, open["3"]!.GetValue<ulong>());
         Assert.NotNull(open["4"]);
     }
@@ -72,13 +72,13 @@ public sealed class Ma2aToolSafetyTests : IDisposable
         var fields = new JsonObject { ["path"] = "data:/file" };
         var arguments = new JsonObject { ["operation"] = "files.read", ["arguments"] = fields };
 
-        var result = await ExecuteAsync("ma2a_service_prepare", arguments);
+        var result = await ExecuteAsync("fabric_service_prepare", arguments);
 
         var success = Assert.IsType<ToolExecutionResult.Success>(result);
-        Assert.Equal(Ma2aServiceRequests.MaximumInlineFileBytes, success.Value.GetProperty("body")[3].GetInt32());
+        Assert.Equal(FabricServiceRequests.MaximumInlineFileBytes, success.Value.GetProperty("body")[3].GetInt32());
 
-        fields["length"] = Ma2aServiceRequests.MaximumInlineFileBytes + 1;
-        var oversized = await ExecuteAsync("ma2a_service_prepare", arguments);
+        fields["length"] = FabricServiceRequests.MaximumInlineFileBytes + 1;
+        var oversized = await ExecuteAsync("fabric_service_prepare", arguments);
 
         Assert.True(oversized.IsError);
     }
@@ -86,8 +86,8 @@ public sealed class Ma2aToolSafetyTests : IDisposable
     [Fact]
     public async Task PrepareKeepsThePublishedRenameFieldsAndMatchesTheDesktopRequest()
     {
-        var definition = Ma2aServiceOperations.All.Single(operation => operation.ToolName == "files.rename");
-        var result = await ExecuteAsync("ma2a_service_prepare", new JsonObject
+        var definition = FabricServiceOperations.All.Single(operation => operation.ToolName == "files.rename");
+        var result = await ExecuteAsync("fabric_service_prepare", new JsonObject
         {
             ["operation"] = "files.rename",
             ["arguments"] = new JsonObject { ["path"] = "data:/old", ["destination"] = "data:/new", ["replace"] = true },
@@ -105,7 +105,7 @@ public sealed class Ma2aToolSafetyTests : IDisposable
     [Fact]
     public async Task LocalCommandDescriptionPreservesReplayPolicyAndTypedFields()
     {
-        var result = await ExecuteAsync("ma2a_describe", new JsonObject { ["operation"] = "space_grant" });
+        var result = await ExecuteAsync("fabric_describe", new JsonObject { ["operation"] = "space_grant" });
 
         var success = Assert.IsType<ToolExecutionResult.Success>(result);
         Assert.Equal("space_grant", success.Value.GetProperty("operation").GetString());
@@ -118,10 +118,10 @@ public sealed class Ma2aToolSafetyTests : IDisposable
     [Fact]
     public void DisposingToolsUnregistersItsPublicSurface()
     {
-        Assert.NotNull(_runtime.Get("ma2a_transfer"));
+        Assert.NotNull(_runtime.Get("fabric_transfer"));
         _tools.Dispose();
-        Assert.Null(_runtime.Get("ma2a_transfer"));
-        Assert.Null(_runtime.Get("ma2a_stream_open"));
+        Assert.Null(_runtime.Get("fabric_transfer"));
+        Assert.Null(_runtime.Get("fabric_stream_open"));
     }
 
     [Fact]
@@ -129,7 +129,7 @@ public sealed class Ma2aToolSafetyTests : IDisposable
     {
         var invitation = Path.Combine(_directory, "invitation");
         _policy.Blacklist["blocked-invitation-output"] = new PermissionMatcher { Path = invitation, Intent = "write" };
-        var result = await ExecuteAsync("ma2a_command", new JsonObject
+        var result = await ExecuteAsync("fabric_command", new JsonObject
         {
             ["state_directory"] = Path.Combine(_directory, "absent-runtime"),
             ["command"] = new JsonObject
@@ -148,7 +148,7 @@ public sealed class Ma2aToolSafetyTests : IDisposable
     {
         var home = HarnessHome.Resolve(Path.Combine(_directory, "home"));
         _context.SetOwn("harnessOptions", new HarnessOptions(home));
-        var result = await ExecuteAsync("ma2a_transfer", TransferArguments("download", home.SettingsFile));
+        var result = await ExecuteAsync("fabric_transfer", TransferArguments("download", home.SettingsFile));
         Assert.True(result.IsError);
         Assert.Contains("settings", Text(result), StringComparison.OrdinalIgnoreCase);
         Assert.False(Directory.Exists(_directory));
@@ -157,13 +157,33 @@ public sealed class Ma2aToolSafetyTests : IDisposable
     [Fact]
     public async Task NativeServiceHandlesRequireAnActualDshSession()
     {
-        var result = await ExecuteAsync("ma2a_stream_open", new JsonObject
+        var result = await ExecuteAsync("fabric_stream_open", new JsonObject
         {
             ["state_directory"] = Path.Combine(_directory, "absent-runtime"), ["target"] = new string('1', 64),
-            ["service"] = "files", ["request_id"] = new string('2', 32), ["body"] = Ma2aServiceRequests.Stat("data:/"),
+            ["service"] = "files", ["request_id"] = new string('2', 32), ["body"] = FabricServiceRequests.Stat("data:/"),
         });
         Assert.True(result.IsError);
         Assert.Contains("DSH session", Text(result));
+        Assert.False(Directory.Exists(_directory));
+    }
+
+    [Fact]
+    public async Task CommandDefaultsStateDirectoryToHostHarnessHomeWhenOmitted()
+    {
+        var home = HarnessHome.Resolve(Path.Combine(_directory, "host-home"));
+        _context.SetOwn("harnessOptions", new HarnessOptions(home));
+        var invitation = Path.Combine(_directory, "host-invitation");
+        _policy.Blacklist["blocked-default-host-invite"] = new PermissionMatcher { Path = invitation, Intent = "write" };
+        var result = await ExecuteAsync("fabric_command", new JsonObject
+        {
+            ["command"] = new JsonObject
+            {
+                ["operation"] = "space_invite", ["request_id"] = new string('2', 32),
+                ["space_id"] = new string('1', 64), ["ttl_ms"] = 300_000, ["output_path"] = invitation,
+            },
+        });
+        Assert.True(result.IsError);
+        Assert.Contains("blocked-default-host-invite", Text(result));
         Assert.False(Directory.Exists(_directory));
     }
 
@@ -179,7 +199,7 @@ public sealed class Ma2aToolSafetyTests : IDisposable
     private Task<ToolExecutionResult> ExecuteAsync(string name, JsonObject arguments)
         => _runtime.Execute(new ToolExecutionInput
         {
-            CallId = ToolCallId.Create($"ma2a-{Guid.NewGuid():N}"), Name = name,
+            CallId = ToolCallId.Create($"fabric-{Guid.NewGuid():N}"), Name = name,
             Arguments = JsonSerializer.SerializeToElement(arguments), Signal = TestContext.Current.CancellationToken,
         });
 

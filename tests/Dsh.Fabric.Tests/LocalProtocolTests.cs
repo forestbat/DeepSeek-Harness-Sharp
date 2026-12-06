@@ -4,9 +4,9 @@ using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Ma2a;
+using Dsh.Fabric;
 
-namespace Dsh.Ma2a.Tests;
+namespace Dsh.Fabric.Tests;
 
 public sealed class LocalProtocolTests
 {
@@ -31,14 +31,14 @@ public sealed class LocalProtocolTests
         try
         {
             var statePath = directory.FullName;
-            var name = Ma2aConnection.WindowsPipeName(statePath);
+            var name = FabricConnection.WindowsPipeName(statePath);
             Assert.NotNull(name);
             var extendedPath = $@"\\?\{statePath}";
             var alternateCase = Path.Combine(directory.Parent!.FullName, directory.Name.ToLowerInvariant());
 
-            Assert.Equal(name, Ma2aConnection.WindowsPipeName(extendedPath));
-            Assert.Equal(name, Ma2aConnection.WindowsPipeName($"{alternateCase}/"));
-            Assert.NotEqual(name, Ma2aConnection.WindowsPipeName(directory.Parent.FullName));
+            Assert.Equal(name, FabricConnection.WindowsPipeName(extendedPath));
+            Assert.Equal(name, FabricConnection.WindowsPipeName($"{alternateCase}/"));
+            Assert.NotEqual(name, FabricConnection.WindowsPipeName(directory.Parent.FullName));
         }
         finally { directory.Delete(); }
     }
@@ -61,10 +61,10 @@ public sealed class LocalProtocolTests
             var statePath = Path.Combine(root.FullName, "MixedCaseState");
             var alias = Path.Combine(root.FullName, "mixedcasestate") + "/";
             Assert.False(Directory.Exists(alias));
-            var connecting = Ma2aConnection.ConnectAsync(alias, cancellationToken);
+            var connecting = FabricConnection.ConnectAsync(alias, cancellationToken);
             Assert.False(Directory.Exists(alias));
             Directory.CreateDirectory(statePath);
-            var pipeName = Assert.IsType<string>(Ma2aConnection.WindowsPipeName(statePath));
+            var pipeName = Assert.IsType<string>(FabricConnection.WindowsPipeName(statePath));
             await using var server = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1,
                 PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
 
@@ -97,8 +97,8 @@ public sealed class LocalProtocolTests
         var directory = createDirectory ? Directory.CreateDirectory(statePath) : null;
         try
         {
-            var error = await Assert.ThrowsAsync<Ma2aProtocolException>(
-                () => Ma2aConnection.ConnectAsync(statePath, deadline.Token));
+            var error = await Assert.ThrowsAsync<FabricProtocolException>(
+                () => FabricConnection.ConnectAsync(statePath, deadline.Token));
 
             Assert.Equal("connection_timeout", error.Error);
             Assert.Contains(expectedContext, error.Message);
@@ -123,7 +123,7 @@ public sealed class LocalProtocolTests
         var directory = createDirectory ? Directory.CreateDirectory(statePath) : null;
         try
         {
-            var connecting = Ma2aConnection.ConnectAsync(statePath, cancellation.Token);
+            var connecting = FabricConnection.ConnectAsync(statePath, cancellation.Token);
             cancellation.Cancel();
 
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => connecting);
@@ -143,7 +143,7 @@ public sealed class LocalProtocolTests
         var assignedDrives = DriveInfo.GetDrives().Select(drive => drive.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var driveRoot = Enumerable.Range('A', 'Z' - 'A' + 1)
             .Select(letter => $@"{(char)letter}:\").Last(candidate => !assignedDrives.Contains(candidate));
-        var connecting = Ma2aConnection.ConnectAsync(Path.Combine(driveRoot, "ControlState"), TestContext.Current.CancellationToken);
+        var connecting = FabricConnection.ConnectAsync(Path.Combine(driveRoot, "ControlState"), TestContext.Current.CancellationToken);
         var rejectedImmediately = connecting.IsFaulted;
 
         var error = await Assert.ThrowsAsync<DriveNotFoundException>(() => connecting);
@@ -180,9 +180,9 @@ public sealed class LocalProtocolTests
             var error = process.StandardError.ReadToEndAsync(cancellationToken);
             await process.WaitForExitAsync(cancellationToken);
             Assert.True(process.ExitCode == 0, await error);
-            var expected = Ma2aConnection.WindowsPipeName(state.FullName);
+            var expected = FabricConnection.WindowsPipeName(state.FullName);
             Assert.NotNull(expected);
-            Assert.Equal(expected, Ma2aConnection.WindowsPipeName(Path.Combine(junction, state.Name)));
+            Assert.Equal(expected, FabricConnection.WindowsPipeName(Path.Combine(junction, state.Name)));
         }
         finally
         {
@@ -196,10 +196,10 @@ public sealed class LocalProtocolTests
     public async Task FramesMatchThePrivateIpcWireFormat()
     {
         using var stream = new MemoryStream();
-        await Ma2aConnection.WriteAsync(stream, 7, "{}"u8.ToArray(), CancellationToken.None);
+        await FabricConnection.WriteAsync(stream, 7, "{}"u8.ToArray(), CancellationToken.None);
         Assert.Equal("0000000200000000000000077B7D", Convert.ToHexString(stream.ToArray()));
         stream.Position = 0;
-        using var reader = new Ma2aConnection.ResponseReader(stream, 7, TestContext.Current.CancellationToken);
+        using var reader = new FabricConnection.ResponseReader(stream, 7, TestContext.Current.CancellationToken);
         Assert.Equal("{}", Encoding.UTF8.GetString(await reader.ReadAsync(waitForReply: true)));
     }
 
@@ -208,10 +208,10 @@ public sealed class LocalProtocolTests
     {
         using var stream = new RecordingReadStream();
         var cancellationToken = TestContext.Current.CancellationToken;
-        await Ma2aConnection.WriteAsync(stream, 7, "{}"u8.ToArray(), cancellationToken);
-        await Ma2aConnection.WriteAsync(stream, 7, "[]"u8.ToArray(), cancellationToken);
+        await FabricConnection.WriteAsync(stream, 7, "{}"u8.ToArray(), cancellationToken);
+        await FabricConnection.WriteAsync(stream, 7, "[]"u8.ToArray(), cancellationToken);
         stream.Position = 0;
-        using var reader = new Ma2aConnection.ResponseReader(stream, 7, cancellationToken);
+        using var reader = new FabricConnection.ResponseReader(stream, 7, cancellationToken);
 
         Assert.Equal("{}", Encoding.UTF8.GetString(await reader.ReadAsync(waitForReply: true)));
         Assert.Equal("[]", Encoding.UTF8.GetString(await reader.ReadAsync()));
@@ -228,8 +228,8 @@ public sealed class LocalProtocolTests
     public async Task RejectsMismatchedCorrelationBeforeReadingPayload()
     {
         using var stream = new MemoryStream(Convert.FromHexString("0000000200000000000000087B7D"));
-        using var reader = new Ma2aConnection.ResponseReader(stream, 7, TestContext.Current.CancellationToken);
-        var error = await Assert.ThrowsAsync<Ma2aProtocolException>(() => reader.ReadAsync(waitForReply: true));
+        using var reader = new FabricConnection.ResponseReader(stream, 7, TestContext.Current.CancellationToken);
+        var error = await Assert.ThrowsAsync<FabricProtocolException>(() => reader.ReadAsync(waitForReply: true));
         Assert.Equal("correlation_mismatch", error.Error);
     }
 
@@ -237,8 +237,8 @@ public sealed class LocalProtocolTests
     public async Task RejectsOversizedResponseBeforeAllocation()
     {
         using var stream = new MemoryStream(Convert.FromHexString("000100010000000000000007"));
-        using var reader = new Ma2aConnection.ResponseReader(stream, 7, TestContext.Current.CancellationToken);
-        var error = await Assert.ThrowsAsync<Ma2aProtocolException>(() => reader.ReadAsync(waitForReply: true));
+        using var reader = new FabricConnection.ResponseReader(stream, 7, TestContext.Current.CancellationToken);
+        var error = await Assert.ThrowsAsync<FabricProtocolException>(() => reader.ReadAsync(waitForReply: true));
         Assert.Equal("invalid_frame", error.Error);
     }
 
@@ -247,15 +247,15 @@ public sealed class LocalProtocolTests
     [InlineData("""{"result":[{"revision":1,"revisi\u006fn":2}]}""")]
     public void RejectsDuplicateResponseFields(string response)
     {
-        var error = Assert.Throws<Ma2aProtocolException>(() => Ma2aJson.Parse(Encoding.UTF8.GetBytes(response)));
+        var error = Assert.Throws<FabricProtocolException>(() => FabricJson.Parse(Encoding.UTF8.GetBytes(response)));
         Assert.Equal("invalid_frame", error.Error);
     }
 
     [Fact]
     public void PreservesApiErrorAndRemediation()
     {
-        var response = Ma2aJson.Parse("""{"version":1,"error":"unauthorized","remediation":"Grant access first."}"""u8.ToArray());
-        var error = Assert.Throws<Ma2aProtocolException>(() => Ma2aJson.ValidateResponse(response, new JsonObject()));
+        var response = FabricJson.Parse("""{"version":1,"error":"unauthorized","remediation":"Grant access first."}"""u8.ToArray());
+        var error = Assert.Throws<FabricProtocolException>(() => FabricJson.ValidateResponse(response, new JsonObject()));
         Assert.Equal("unauthorized", error.Error);
         Assert.Equal("Grant access first.", error.Remediation);
     }
@@ -263,33 +263,33 @@ public sealed class LocalProtocolTests
     [Fact]
     public void RejectsResponseForAnotherMutation()
     {
-        var response = Ma2aJson.Parse("""{"version":1,"request_id":"00000000000000000000000000000001","revision":4,"result":{"type":"space_created","payload":{}}}"""u8.ToArray());
+        var response = FabricJson.Parse("""{"version":1,"request_id":"00000000000000000000000000000001","revision":4,"result":{"type":"space_created","payload":{}}}"""u8.ToArray());
         var command = new JsonObject { ["request_id"] = "00000000000000000000000000000002" };
-        Assert.Throws<Ma2aProtocolException>(() => Ma2aJson.ValidateResponse(response, command));
+        Assert.Throws<FabricProtocolException>(() => FabricJson.ValidateResponse(response, command));
     }
 
     [Fact]
     public void StreamUpgradeAcknowledgementHasNoMutationRequestId()
     {
-        var response = Ma2aJson.Parse("""{"version":1,"request_id":null,"revision":4,"result":{"type":"stream_opened","payload":{}}}"""u8.ToArray());
+        var response = FabricJson.Parse("""{"version":1,"request_id":null,"revision":4,"result":{"type":"stream_opened","payload":{}}}"""u8.ToArray());
         var command = new JsonObject { ["operation"] = "stream_open", ["request_id"] = "00000000000000000000000000000001" };
-        Ma2aJson.ValidateResponse(response, command);
+        FabricJson.ValidateResponse(response, command);
     }
 
     [Fact]
     public void StreamUpgradeRejectsAnUnexpectedMutationRequestId()
     {
-        var response = Ma2aJson.Parse("""{"version":1,"request_id":"00000000000000000000000000000001","revision":4,"result":{"type":"stream_opened","payload":{}}}"""u8.ToArray());
+        var response = FabricJson.Parse("""{"version":1,"request_id":"00000000000000000000000000000001","revision":4,"result":{"type":"stream_opened","payload":{}}}"""u8.ToArray());
         var command = new JsonObject { ["operation"] = "stream_open", ["request_id"] = "00000000000000000000000000000001" };
-        Assert.Throws<Ma2aProtocolException>(() => Ma2aJson.ValidateResponse(response, command));
+        Assert.Throws<FabricProtocolException>(() => FabricJson.ValidateResponse(response, command));
     }
 
     [Fact]
     public void OrdinaryMutationStillRequiresItsRequestId()
     {
-        var response = Ma2aJson.Parse("""{"version":1,"request_id":null,"revision":4,"result":{"type":"space_created","payload":{}}}"""u8.ToArray());
+        var response = FabricJson.Parse("""{"version":1,"request_id":null,"revision":4,"result":{"type":"space_created","payload":{}}}"""u8.ToArray());
         var command = new JsonObject { ["operation"] = "space_create", ["request_id"] = "00000000000000000000000000000001" };
-        Assert.Throws<Ma2aProtocolException>(() => Ma2aJson.ValidateResponse(response, command));
+        Assert.Throws<FabricProtocolException>(() => FabricJson.ValidateResponse(response, command));
     }
 
     [Fact]
@@ -303,8 +303,8 @@ public sealed class LocalProtocolTests
             ["data_hex"] = Convert.ToHexStringLower(Encoding.UTF8.GetBytes(envelope)),
         };
         using var stream = new MemoryStream();
-        using var reader = new Ma2aConnection.ResponseReader(stream, 7, TestContext.Current.CancellationToken);
-        var response = await Ma2aSnapshot.ReadAsync(reader, "snapshot_fetch", Ma2aJson.Parse(Encoding.UTF8.GetBytes(fragment.ToJsonString())));
+        using var reader = new FabricConnection.ResponseReader(stream, 7, TestContext.Current.CancellationToken);
+        var response = await FabricSnapshot.ReadAsync(reader, "snapshot_fetch", FabricJson.Parse(Encoding.UTF8.GetBytes(fragment.ToJsonString())));
         Assert.Equal(4UL, response.GetProperty("result").GetProperty("payload").GetProperty("revision").GetUInt64());
     }
 
@@ -319,23 +319,23 @@ public sealed class LocalProtocolTests
             ["data_hex"] = Convert.ToHexStringLower(Encoding.UTF8.GetBytes(envelope)),
         };
         using var stream = new MemoryStream();
-        using var reader = new Ma2aConnection.ResponseReader(stream, 7, TestContext.Current.CancellationToken);
-        await Assert.ThrowsAsync<Ma2aProtocolException>(() => Ma2aSnapshot.ReadAsync(reader, "snapshot_fetch", Ma2aJson.Parse(Encoding.UTF8.GetBytes(fragment.ToJsonString()))));
+        using var reader = new FabricConnection.ResponseReader(stream, 7, TestContext.Current.CancellationToken);
+        await Assert.ThrowsAsync<FabricProtocolException>(() => FabricSnapshot.ReadAsync(reader, "snapshot_fetch", FabricJson.Parse(Encoding.UTF8.GetBytes(fragment.ToJsonString()))));
     }
 
     [Fact]
     public async Task ReassemblesAllEntitiesAcrossResponseFramesBeyondTheSingleFrameLimit()
     {
         var (envelope, fragments) = FragmentedSnapshot();
-        Assert.True(envelope.Length > Ma2aConnection.MaximumResponseBytes);
+        Assert.True(envelope.Length > FabricConnection.MaximumResponseBytes);
         Assert.True(fragments.Length > 2);
         using var stream = ResponseFrames(fragments.Skip(1));
-        using var reader = new Ma2aConnection.ResponseReader(stream, SnapshotCorrelation, TestContext.Current.CancellationToken);
+        using var reader = new FabricConnection.ResponseReader(stream, SnapshotCorrelation, TestContext.Current.CancellationToken);
 
-        var response = await Ma2aSnapshot.ReadAsync(reader, "snapshot_fetch",
-            Ma2aJson.Parse(JsonSerializer.SerializeToUtf8Bytes(fragments[0])));
+        var response = await FabricSnapshot.ReadAsync(reader, "snapshot_fetch",
+            FabricJson.Parse(JsonSerializer.SerializeToUtf8Bytes(fragments[0])));
 
-        Ma2aJson.ValidateResponse(response, new JsonObject { ["operation"] = "snapshot_fetch" });
+        FabricJson.ValidateResponse(response, new JsonObject { ["operation"] = "snapshot_fetch" });
         Assert.Equal(SnapshotRevision, response.GetProperty("revision").GetUInt64());
         Assert.Equal(SnapshotBoot, response.GetProperty("runtime_boot_id").GetString());
         var payload = response.GetProperty("result").GetProperty("payload");
@@ -361,18 +361,18 @@ public sealed class LocalProtocolTests
             ["version"] = 1, ["request_id"] = null, ["revision"] = SnapshotRevision, ["runtime_boot_id"] = SnapshotBoot,
             ["result"] = new JsonObject { ["type"] = resultType, ["payload"] = payload },
         });
-        var padded = new byte[Ma2aSnapshot.MaximumSnapshotBytes + (oversized ? 1 : 0)];
+        var padded = new byte[FabricSnapshot.MaximumSnapshotBytes + (oversized ? 1 : 0)];
         envelope.CopyTo(padded, 0);
         padded.AsSpan(envelope.Length).Fill((byte)' ');
         var fragments = SnapshotFragments(padded);
-        var first = Ma2aJson.Parse(JsonSerializer.SerializeToUtf8Bytes(fragments[0]));
+        var first = FabricJson.Parse(JsonSerializer.SerializeToUtf8Bytes(fragments[0]));
         using var stream = ResponseFrames(fragments.Skip(1));
-        using var reader = new Ma2aConnection.ResponseReader(stream, SnapshotCorrelation, TestContext.Current.CancellationToken);
+        using var reader = new FabricConnection.ResponseReader(stream, SnapshotCorrelation, TestContext.Current.CancellationToken);
 
-        var read = Ma2aSnapshot.ReadAsync(reader, operation, first);
+        var read = FabricSnapshot.ReadAsync(reader, operation, first);
         if (oversized)
         {
-            var error = await Assert.ThrowsAsync<Ma2aProtocolException>(() => read);
+            var error = await Assert.ThrowsAsync<FabricProtocolException>(() => read);
             Assert.Equal("invalid_frame", error.Error);
         }
         else
@@ -391,7 +391,7 @@ public sealed class LocalProtocolTests
     public async Task DiscardsIncompleteOrInconsistentMultiFrameSnapshots(string corruption)
     {
         var (envelope, fragments) = FragmentedSnapshot();
-        Assert.True(envelope.Length > Ma2aConnection.MaximumResponseBytes);
+        Assert.True(envelope.Length > FabricConnection.MaximumResponseBytes);
         var remaining = fragments.Skip(1).ToList();
         switch (corruption)
         {
@@ -402,10 +402,10 @@ public sealed class LocalProtocolTests
             default: throw new ArgumentException("Unknown response fixture corruption.", nameof(corruption));
         }
         using var stream = ResponseFrames(remaining);
-        using var reader = new Ma2aConnection.ResponseReader(stream, SnapshotCorrelation, TestContext.Current.CancellationToken);
+        using var reader = new FabricConnection.ResponseReader(stream, SnapshotCorrelation, TestContext.Current.CancellationToken);
 
-        await Assert.ThrowsAnyAsync<IOException>(() => Ma2aSnapshot.ReadAsync(reader, "snapshot_fetch",
-            Ma2aJson.Parse(JsonSerializer.SerializeToUtf8Bytes(fragments[0]))));
+        await Assert.ThrowsAnyAsync<IOException>(() => FabricSnapshot.ReadAsync(reader, "snapshot_fetch",
+            FabricJson.Parse(JsonSerializer.SerializeToUtf8Bytes(fragments[0]))));
     }
 
     private static (byte[] Envelope, JsonObject[] Fragments) FragmentedSnapshot()
