@@ -41,20 +41,6 @@ public sealed class AgentExecutionRouter : Service, IAgentExecutionRouter
     public async Task<IAgentExecutionHandle> DispatchAsync(AgentDispatchRequest request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
-        if (Ctx.Get<IAgentDiscoveryService>(IAgentDiscoveryService.ServiceName, false) is { } discovery)
-        {
-            var trust = discovery.FindTrustForTarget(
-                agentId: request.AgentId,
-                endpoint: request.TargetId,
-                targetId: request.TargetId);
-            if (trust is not null
-                && (trust.Status is AgentTrustStatus.Revoked or AgentTrustStatus.PendingApproval
-                    || (discovery.RequiresExplicitTrust(trust.CardId)
-                        && (trust.Status != AgentTrustStatus.Trusted || !trust.Permissions.AllowTaskDelegation))))
-            {
-                throw new UnauthorizedAccessException($"Target '{trust.CardId}' is not trusted for task delegation ({trust.Status}).");
-            }
-        }
         var backends = SnapshotBackends();
         for (var index = backends.Count - 1; index >= 0; index--)
         {

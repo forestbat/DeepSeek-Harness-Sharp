@@ -3,38 +3,68 @@ using Dsh.Runtime;
 
 namespace Dsh.Persistence;
 
-/** Persists queued offline envelopes per agent under `<home>/agents/mailbox/<agentId>.json` with idempotency deduplication. */
+/** Persists queued offline envelopes per agent under `<home>/agents/mailbox/<agentId>.json` with idempotency deduplication, max-age pruning, and bounded queue capacity. */
 public sealed class JsonOfflineMailboxStore : Service, IOfflineMailboxStore
 {
+    public const int DefaultMaxEnvelopesPerAgent = IOfflineMailboxStore.DefaultMaxEnvelopesPerAgent;
+    public static readonly TimeSpan DefaultMaxEnvelopeAge = IOfflineMailboxStore.DefaultMaxEnvelopeAge;
+
     private const string MailboxDirectoryName = "mailbox";
 
     private readonly Lock _gate = new();
     private readonly string _mailboxDir;
+    private readonly int _maxEnvelopesPerAgent;
+    private readonly long _maxEnvelopeAgeMs;
+    private readonly TimeProvider _time;
     private readonly Dictionary<AgentId, List<AgentEnvelope>> _mailboxes = [];
     private readonly Dictionary<AgentId, FileStatStamp> _lastStamps = [];
 
-    public JsonOfflineMailboxStore(Context ctx, string? agentsRootPath = null)
+    public JsonOfflineMailboxStore(
+        Context ctx,
+        string? agentsRootPath = null,
+        int maxEnvelopesPerAgent = DefaultMaxEnvelopesPerAgent,
+        TimeSpan? maxEnvelopeAge = null,
+        TimeProvider? time = null)
         : base(ctx, IOfflineMailboxStore.ServiceName)
     {
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxEnvelopesPerAgent, 1);
+        var resolvedAge = maxEnvelopeAge ?? DefaultMaxEnvelopeAge;
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(resolvedAge, TimeSpan.Zero);
         var agentsRoot = agentsRootPath
             ?? DshPaths.FromContext(ctx)?.Path("agents")
             ?? throw new InvalidOperationException("dshPaths/dshHomePath is required for JsonOfflineMailboxStore");
         _mailboxDir = Path.Combine(agentsRoot, MailboxDirectoryName);
+        _maxEnvelopesPerAgent = maxEnvelopesPerAgent;
+        _maxEnvelopeAgeMs = Math.Max(1L, (long)resolvedAge.TotalMilliseconds);
+        _time = time ?? TimeProvider.System;
     }
 
-    public bool Enqueue(AgentEnvelope envelope)
+    public OfflineMailboxEnqueueStatus Enqueue(AgentEnvelope envelope)
     {
         ArgumentNullException.ThrowIfNull(envelope);
         lock (_gate)
         {
-            var path = PathFor(envelope.TargetAgentId);
+            var nowMs = _time.GetUtcNow().ToUnixTimeMilliseconds();
+            var normalized = envelope.CreatedAt > 0 ? envelope : envelope with { CreatedAt = nowMs };
+            var path = PathFor(normalized.TargetAgentId);
             using var fileLock = OwnerOnlyAtomicFile.AcquireLock(path);
-            var queue = GetOrReloadForWriteLocked(envelope.TargetAgentId, path);
-            if (IsDuplicate(queue, envelope))
-                return false;
-            queue.Add(envelope);
-            PersistLocked(envelope.TargetAgentId, path, queue);
-            return true;
+            var queue = GetOrReloadForWriteLocked(normalized.TargetAgentId, path);
+            var pruned = PruneExpiredLocked(queue, nowMs);
+            if (IsDuplicate(queue, normalized))
+            {
+                if (pruned > 0)
+                    PersistLocked(normalized.TargetAgentId, path, queue);
+                return OfflineMailboxEnqueueStatus.Duplicate;
+            }
+            if (queue.Count >= _maxEnvelopesPerAgent)
+            {
+                if (pruned > 0)
+                    PersistLocked(normalized.TargetAgentId, path, queue);
+                return OfflineMailboxEnqueueStatus.QuotaExceeded;
+            }
+            queue.Add(normalized);
+            PersistLocked(normalized.TargetAgentId, path, queue);
+            return OfflineMailboxEnqueueStatus.Enqueued;
         }
     }
 
@@ -42,10 +72,18 @@ public sealed class JsonOfflineMailboxStore : Service, IOfflineMailboxStore
     {
         lock (_gate)
         {
+            var nowMs = _time.GetUtcNow().ToUnixTimeMilliseconds();
             var path = PathFor(agentId);
             var current = OwnerOnlyAtomicFile.ReadStatStamp(path);
-            if (_lastStamps.TryGetValue(agentId, out var cachedStamp) && cachedStamp == current)
-                return _mailboxes.TryGetValue(agentId, out var cached) && cached.Count > 0 ? [.. cached] : [];
+            if (_lastStamps.TryGetValue(agentId, out var cachedStamp)
+                && cachedStamp == current
+                && _mailboxes.TryGetValue(agentId, out var cached))
+            {
+                if (cached.Count == 0)
+                    return [];
+                if (!HasExpired(cached, nowMs))
+                    return [.. cached];
+            }
 
             if (!current.Exists)
             {
@@ -57,6 +95,8 @@ public sealed class JsonOfflineMailboxStore : Service, IOfflineMailboxStore
 
             using var fileLock = OwnerOnlyAtomicFile.AcquireLock(path);
             var loaded = ReloadLocked(agentId, path);
+            if (PruneExpiredLocked(loaded, nowMs) > 0)
+                PersistLocked(agentId, path, loaded);
             return loaded.Count > 0 ? [.. loaded] : [];
         }
     }
@@ -65,6 +105,7 @@ public sealed class JsonOfflineMailboxStore : Service, IOfflineMailboxStore
     {
         lock (_gate)
         {
+            var nowMs = _time.GetUtcNow().ToUnixTimeMilliseconds();
             var path = PathFor(agentId);
             var current = OwnerOnlyAtomicFile.ReadStatStamp(path);
             if (!current.Exists && _lastStamps.TryGetValue(agentId, out var cachedStamp) && cachedStamp == FileStatStamp.Missing)
@@ -72,8 +113,13 @@ public sealed class JsonOfflineMailboxStore : Service, IOfflineMailboxStore
 
             using var fileLock = OwnerOnlyAtomicFile.AcquireLock(path);
             var queue = GetOrReloadForWriteLocked(agentId, path);
+            var pruned = PruneExpiredLocked(queue, nowMs);
             if (queue.Count == 0)
+            {
+                if (pruned > 0)
+                    PersistLocked(agentId, path, queue);
                 return [];
+            }
             List<AgentEnvelope> drained = [.. queue];
             queue.Clear();
             PersistLocked(agentId, path, queue);
@@ -145,4 +191,20 @@ public sealed class JsonOfflineMailboxStore : Service, IOfflineMailboxStore
         }
         return false;
     }
+
+    private bool HasExpired(List<AgentEnvelope> queue, long nowMs)
+    {
+        foreach (var envelope in queue)
+        {
+            if (IsExpired(envelope, nowMs))
+                return true;
+        }
+        return false;
+    }
+
+    private int PruneExpiredLocked(List<AgentEnvelope> queue, long nowMs)
+        => queue.RemoveAll(envelope => IsExpired(envelope, nowMs));
+
+    private bool IsExpired(AgentEnvelope envelope, long nowMs)
+        => envelope.CreatedAt > 0 && nowMs - envelope.CreatedAt >= _maxEnvelopeAgeMs;
 }

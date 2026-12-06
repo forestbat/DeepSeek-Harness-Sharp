@@ -13,10 +13,14 @@ public sealed record ScheduleWakeEntry(
 /** Persists the earliest due reminder timestamp per agent/session at `<home>/schedules/wake-index.json`. */
 public sealed class ScheduleWakeIndex
 {
+    public static readonly TimeSpan MaxRescanInterval = TimeSpan.FromSeconds(60);
+
     private readonly Lock _gate = new();
     private readonly string? _indexFilePath;
     private readonly List<ScheduleWakeEntry> _entries = [];
     private FileStatStamp? _lastStamp;
+
+    public bool IsPersisted => _indexFilePath is not null;
 
     public ScheduleWakeIndex(string? indexFilePath = null)
     {

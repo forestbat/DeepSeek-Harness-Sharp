@@ -298,9 +298,6 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
         var delivered = false;
         try
         {
-            if (binding.TargetRoomId is { } roomId)
-                await TryBridgeToRoomAsync(roomId, binding, message, cancellationToken).ConfigureAwait(false);
-
             _triggerEngine.EnsureSubscribed(binding.TargetAgentId, bus);
 
             var messageKey = !string.IsNullOrWhiteSpace(message.ExternalMessageId)
@@ -754,47 +751,6 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IDi
             && (string.IsNullOrWhiteSpace(channelKey)
                 || binding.ChannelKey == "*"
                 || string.Equals(binding.ChannelKey, channelKey, StringComparison.OrdinalIgnoreCase));
-
-    private async Task TryBridgeToRoomAsync(
-        RoomId roomId,
-        ChannelBinding binding,
-        ChannelInboundMessage message,
-        CancellationToken cancellationToken)
-    {
-        var rooms = Ctx.Get<ICollaborationRoomService>(ICollaborationRoomService.ServiceName, false);
-        if (rooms?.GetRoom(roomId) is not { } room)
-            return;
-
-        var sender = new MessagePrincipal(
-            PrincipalKind.ExternalChannel,
-            message.SenderId,
-            string.IsNullOrWhiteSpace(message.SenderName) ? message.SenderId : message.SenderName,
-            ChannelId: binding.BindingId);
-
-        MessagePrincipal? authorizedSender = null;
-        if (rooms.CanPerform(roomId, sender.Id, RoomActions.Post))
-            authorizedSender = sender;
-        else if (binding.Metadata?.TryGetValue("roomActorPrincipalId", out var actorId) == true
-            && !string.IsNullOrWhiteSpace(actorId)
-            && rooms.CanPerform(roomId, actorId, RoomActions.Post))
-            authorizedSender = sender with { Id = actorId };
-        else if (binding.Metadata?.GetValueOrDefault("bridgeToRoom") == "true"
-            && rooms.CanPerform(roomId, room.OwnerPrincipalId, RoomActions.Post))
-            authorizedSender = new MessagePrincipal(PrincipalKind.ExternalChannel, room.OwnerPrincipalId, sender.DisplayName, ChannelId: binding.BindingId);
-
-        if (authorizedSender is null)
-            return;
-
-        try
-        {
-            var notice = $"[{binding.AdapterKind}:{message.ChannelKey}] {sender.DisplayName}: {message.Body}";
-            await rooms.PostMessageAsync(roomId, authorizedSender, notice, cancellationToken: cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception error)
-        {
-            Ctx.LoggerFor(IExternalChannelRouter.ServiceName).Warn($"Failed to bridge inbound message to room '{roomId.Value}': {error.Message}");
-        }
-    }
 
     private static MessageTrustLevel ResolveTrustLevel(ChannelBinding binding, ChannelInboundMessage message)
     {

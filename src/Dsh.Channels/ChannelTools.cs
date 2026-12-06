@@ -47,7 +47,6 @@ public static class ChannelTools
                 ["adapter_kind"] = new JsonObject { ["type"] = "string" },
                 ["channel_key"] = new JsonObject { ["type"] = "string" },
                 ["target_agent_id"] = new JsonObject { ["type"] = "string" },
-                ["target_room_id"] = new JsonObject { ["type"] = "string" },
                 ["outbound_url"] = new JsonObject { ["type"] = "string" },
                 ["secret_ref"] = new JsonObject { ["type"] = "string" },
                 ["secret"] = new JsonObject { ["type"] = "string" },
@@ -73,7 +72,6 @@ public static class ChannelTools
                         ["adapterKind"] = binding.AdapterKind,
                         ["channelKey"] = binding.ChannelKey,
                         ["targetAgentId"] = binding.TargetAgentId.Value,
-                        ["targetRoomId"] = binding.TargetRoomId?.Value,
                         ["outboundUrl"] = binding.OutboundUrl,
                         ["enabled"] = binding.Enabled,
                     });
@@ -106,7 +104,6 @@ public static class ChannelTools
                 RequireString(args, "adapter_kind"),
                 RequireString(args, "channel_key"),
                 AgentId.Create(RequireString(args, "target_agent_id")),
-                OptionalString(args, "target_room_id") is { } room ? RoomId.Create(room) : null,
                 secretRef,
                 OptionalString(args, "outbound_url"),
                 BoolOr(args, "enabled", true)));

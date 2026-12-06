@@ -5,7 +5,6 @@ public sealed record ChannelBinding(
     string AdapterKind,
     string ChannelKey,
     AgentId TargetAgentId,
-    RoomId? TargetRoomId = null,
     string? SecretRef = null,
     string? OutboundUrl = null,
     bool Enabled = true,

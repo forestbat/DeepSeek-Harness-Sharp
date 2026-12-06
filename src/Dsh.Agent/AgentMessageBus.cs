@@ -19,10 +19,8 @@ public sealed class AgentMessageBus(Context ctx) : Service(ctx, IAgentMessageBus
     private static readonly AsyncLocal<ImmutableHashSet<AgentId>?> CausalChainSlot = new();
 
     private readonly Lock _subscriptionGate = new();
-    private readonly Lock _fallbackMailboxGate = new();
     private readonly Lock _dedupGate = new();
     private readonly List<SubscriptionEntry> _subscriptions = [];
-    private readonly Dictionary<AgentId, List<AgentEnvelope>> _fallbackMailbox = [];
     private readonly BoundedSet<(AgentId Agent, string EnvelopeId)> _seenEnvelopeIds = new(MaxSeenEntries);
     private readonly BoundedSet<(AgentId Agent, string Key)> _seenIdempotencyKeys = new(MaxSeenEntries);
     private readonly ConcurrentDictionary<MessageId, MessageAttribution> _attributions = [];
@@ -53,23 +51,6 @@ public sealed class AgentMessageBus(Context ctx) : Service(ctx, IAgentMessageBus
                 envelope.TargetAgentId,
                 envelope.TargetSessionId,
                 "ExternalAgent principals are not permitted to send Control messages.");
-        }
-
-        if (Ctx.Get<IAgentDiscoveryService>(IAgentDiscoveryService.ServiceName, false) is { } discovery)
-        {
-            var trust = discovery.FindTrustForTarget(agentId: envelope.TargetAgentId, targetId: envelope.TargetAgentId.Value);
-            if (trust is not null
-                && (trust.Status is AgentTrustStatus.Revoked or AgentTrustStatus.PendingApproval
-                    || (discovery.RequiresExplicitTrust(trust.CardId)
-                        && (trust.Status != AgentTrustStatus.Trusted || !trust.Permissions.AllowMessaging))))
-            {
-                return new AgentDeliveryResult(
-                    envelope.EnvelopeId,
-                    AgentDeliveryStatus.Rejected,
-                    envelope.TargetAgentId,
-                    envelope.TargetSessionId,
-                    $"Agent '{envelope.TargetAgentId.Value}' is not trusted for messaging ({trust.Status}).");
-            }
         }
 
         if (envelope.TargetSessionId is { } explicitSessionId)
@@ -166,23 +147,44 @@ public sealed class AgentMessageBus(Context ctx) : Service(ctx, IAgentMessageBus
                     DeliveredMessageId: queuedMessageId);
             }
 
-            if (!EnqueueOffline(envelope))
+            if (Ctx.Get<IOfflineMailboxStore>(IOfflineMailboxStore.ServiceName, false) is not { } store)
             {
-                committed = true;
                 return new AgentDeliveryResult(
                     envelope.EnvelopeId,
-                    AgentDeliveryStatus.Deduplicated,
+                    AgentDeliveryStatus.Rejected,
                     envelope.TargetAgentId,
                     envelope.TargetSessionId,
-                    "Duplicate offline envelope or idempotency key.");
+                    "offline mailbox store is not configured");
             }
-            committed = true;
-            return new AgentDeliveryResult(
-                envelope.EnvelopeId,
-                AgentDeliveryStatus.QueuedOffline,
-                envelope.TargetAgentId,
-                envelope.TargetSessionId,
-                "Target agent is offline or suspended.");
+
+            switch (store.Enqueue(envelope))
+            {
+                case OfflineMailboxEnqueueStatus.Duplicate:
+                    committed = true;
+                    return new AgentDeliveryResult(
+                        envelope.EnvelopeId,
+                        AgentDeliveryStatus.Deduplicated,
+                        envelope.TargetAgentId,
+                        envelope.TargetSessionId,
+                        "Duplicate offline envelope or idempotency key.");
+                case OfflineMailboxEnqueueStatus.QuotaExceeded:
+                    return new AgentDeliveryResult(
+                        envelope.EnvelopeId,
+                        AgentDeliveryStatus.Rejected,
+                        envelope.TargetAgentId,
+                        envelope.TargetSessionId,
+                        "offline mailbox quota exceeded");
+                case OfflineMailboxEnqueueStatus.Enqueued:
+                    committed = true;
+                    return new AgentDeliveryResult(
+                        envelope.EnvelopeId,
+                        AgentDeliveryStatus.QueuedOffline,
+                        envelope.TargetAgentId,
+                        envelope.TargetSessionId,
+                        "Target agent is offline or suspended.");
+                default:
+                    throw new InvalidOperationException("Unsupported offline mailbox enqueue status.");
+            }
         }
         finally
         {
@@ -202,6 +204,7 @@ public sealed class AgentMessageBus(Context ctx) : Service(ctx, IAgentMessageBus
             if (queued.Count == 0)
                 return 0;
 
+            var offlineStore = Ctx.Get<IOfflineMailboxStore>(IOfflineMailboxStore.ServiceName, false);
             var delivered = 0;
             foreach (var envelope in queued)
             {
@@ -212,14 +215,14 @@ public sealed class AgentMessageBus(Context ctx) : Service(ctx, IAgentMessageBus
                 if (IsAlreadyInSession(target.Session, envelope))
                 {
                     MarkSeen(envelope);
-                    RemoveOffline(agentId, envelope.EnvelopeId);
+                    offlineStore?.Remove(agentId, envelope.EnvelopeId);
                     continue;
                 }
                 DeliverToLiveAgent(target, envelope, AgentDeliveryStatus.WokeAndDelivered);
                 if (Ctx.Get<SessionStore>(SessionStore.ServiceName, false) is { } sessions)
                     await sessions.Flush(target.Session).ConfigureAwait(false);
                 MarkSeen(envelope);
-                RemoveOffline(agentId, envelope.EnvelopeId);
+                offlineStore?.Remove(agentId, envelope.EnvelopeId);
                 delivered++;
                 await PublishDeliveryEventAsync(envelope, target.Id, AgentDeliveryStatus.WokeAndDelivered, cancellationToken)
                     .ConfigureAwait(false);
@@ -233,12 +236,9 @@ public sealed class AgentMessageBus(Context ctx) : Service(ctx, IAgentMessageBus
     }
 
     public IReadOnlyList<AgentEnvelope> PeekOffline(AgentId agentId)
-    {
-        if (Ctx.Get<IOfflineMailboxStore>(IOfflineMailboxStore.ServiceName, false) is { } store)
-            return store.Peek(agentId);
-        lock (_fallbackMailboxGate)
-            return _fallbackMailbox.TryGetValue(agentId, out var list) ? [.. list] : [];
-    }
+        => Ctx.Get<IOfflineMailboxStore>(IOfflineMailboxStore.ServiceName, false) is { } store
+            ? store.Peek(agentId)
+            : [];
 
     public IDisposable Subscribe(AgentEventSubscription subscription, Func<AgentRuntimeEvent, ValueTask>? handler = null)
     {
@@ -454,45 +454,4 @@ public sealed class AgentMessageBus(Context ctx) : Service(ctx, IAgentMessageBus
                 _seenIdempotencyKeys.Add((envelope.TargetAgentId, key));
         }
     }
-
-    private bool EnqueueOffline(AgentEnvelope envelope)
-    {
-        if (Ctx.Get<IOfflineMailboxStore>(IOfflineMailboxStore.ServiceName, false) is { } store)
-            return store.Enqueue(envelope);
-        lock (_fallbackMailboxGate)
-        {
-            if (!_fallbackMailbox.TryGetValue(envelope.TargetAgentId, out var queue))
-            {
-                queue = [];
-                _fallbackMailbox[envelope.TargetAgentId] = queue;
-            }
-            if (queue.Any(item =>
-                string.Equals(item.EnvelopeId, envelope.EnvelopeId, StringComparison.Ordinal)
-                || (envelope.IdempotencyKey is { Length: > 0 } key && string.Equals(item.IdempotencyKey, key, StringComparison.Ordinal))))
-            {
-                return false;
-            }
-            queue.Add(envelope);
-            return true;
-        }
-    }
-
-    private void RemoveOffline(AgentId agentId, string envelopeId)
-    {
-        if (Ctx.Get<IOfflineMailboxStore>(IOfflineMailboxStore.ServiceName, false) is { } store)
-        {
-            store.Remove(agentId, envelopeId);
-            return;
-        }
-        lock (_fallbackMailboxGate)
-        {
-            if (_fallbackMailbox.TryGetValue(agentId, out var queue))
-            {
-                queue.RemoveAll(item => string.Equals(item.EnvelopeId, envelopeId, StringComparison.Ordinal));
-                if (queue.Count == 0)
-                    _fallbackMailbox.Remove(agentId);
-            }
-        }
-    }
-
 }

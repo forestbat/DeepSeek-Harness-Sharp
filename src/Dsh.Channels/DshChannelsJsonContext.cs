@@ -50,7 +50,6 @@ internal sealed record WebhookAckResponse(
 [JsonSerializable(typeof(AutomationTriggerRule))]
 [JsonSerializable(typeof(IReadOnlyList<AutomationTriggerRule>))]
 [JsonSerializable(typeof(AgentId))]
-[JsonSerializable(typeof(RoomId))]
 [JsonSerializable(typeof(SessionId))]
 [JsonSerializable(typeof(string))]
 [JsonSerializable(typeof(IReadOnlyDictionary<string, string>))]
