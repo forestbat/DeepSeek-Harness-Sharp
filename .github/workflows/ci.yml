@@ -290,12 +290,80 @@ jobs:
           echo "Running: ${ARGS[*]}"
           "${ARGS[@]}"
 
+  fabric-e2e:
+    name: 跨机 Fabric 端到端（${{ matrix.rid }}，可选）
+    needs: [iroh-c-ffi-fixture]
+    continue-on-error: true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rid: linux-x64
+          - os: windows-latest
+            rid: win-x64
+          - os: macos-latest
+            rid: osx-arm64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.number) || github.sha }}
+          fetch-depth: 0
+      - name: 校验检出提交包含当前 PR head
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: git merge-base --is-ancestor "$EXPECTED_HEAD_SHA" HEAD
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+      - name: 下载本轮构建的 Iroh C FFI 测试夹具
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: iroh-c-ffi-${{ matrix.os }}
+          path: artifacts
+      - name: 解包 Iroh C FFI 测试夹具
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          if (Test-Path artifacts/iroh-c-ffi-component.tar) {
+            New-Item -ItemType Directory -Force artifacts/iroh-c-ffi | Out-Null
+            $tar = if ($IsWindows) { Join-Path ([Environment]::GetFolderPath('System')) 'tar.exe' } else { 'tar' }
+            & $tar -xf artifacts/iroh-c-ffi-component.tar -C artifacts/iroh-c-ffi
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: 运行依赖可选原生夹具的 Fabric 测试与集成
+        shell: bash
+        env:
+          FFI_RID: ${{ matrix.rid }}
+        run: |
+          set -euo pipefail
+          LIB_DIR="artifacts/iroh-c-ffi/$FFI_RID"
+          if [ ! -f "$LIB_DIR/libiroh_c_ffi.so" ] && [ ! -f "$LIB_DIR/libiroh_c_ffi.dylib" ] && [ ! -f "$LIB_DIR/iroh_c_ffi.dll" ]; then
+            echo "::notice::Optional iroh-c-ffi native fixture for $FFI_RID is absent; skipping Fabric end-to-end checks."
+            exit 0
+          fi
+          dotnet build tests/Dsh.Fabric.Tests/Dsh.Fabric.Tests.csproj -c Debug -m:1 --nologo
+          FABRIC_ARGS=(-failSkips)
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            FABRIC_ARGS+=(-trait- "Platform=UnixOnly")
+          else
+            FABRIC_ARGS+=(-trait- "Platform=WindowsOnly")
+          fi
+          dotnet tests/Dsh.Fabric.Tests/bin/Debug/net11.0/Dsh.Fabric.Tests.dll "${FABRIC_ARGS[@]}"
+          dotnet build tests/Dsh.Fabric.Integration/Dsh.Fabric.Integration.csproj -c Debug -m:1 --nologo
+          trap 'rm -rf m' EXIT
+          dotnet tests/Dsh.Fabric.Integration/bin/Debug/net11.0/Dsh.Fabric.Integration.dll
+
   # quick 按类名切成三片并行: 整包在一个作业里会超过 25 分钟的作业上限。
   # 片名只说"跑哪些类", 不再用 remainder/rest 这类同义反复的叫法。
   # 这里不依赖 iroh 夹具: 可选依赖的准备进度不该拖住任何必需校验。
   test-quick:
     name: 测试（${{ matrix.platform.os }}，quick-${{ matrix.cohort }}）
-    needs: [iroh-c-ffi-fixture]
     strategy:
       fail-fast: false
       matrix:
@@ -346,7 +414,7 @@ jobs:
 
   result:
     name: CI 结果
-    needs: [validate, iroh-fixture, iroh-c-ffi-fixture, test-quick, aot, android]
+    needs: [validate, iroh-fixture, iroh-c-ffi-fixture, fabric-e2e, test-quick, aot, android]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -360,6 +428,7 @@ jobs:
           ANDROID: ${{ needs.android.result }}
           IROH: ${{ needs.iroh-fixture.result }}
           IROH_FFI: ${{ needs.iroh-c-ffi-fixture.result }}
+          FABRIC_E2E: ${{ needs.fabric-e2e.result }}
         run: |
           set -euo pipefail
           # 这个列表就是"必需校验"的全部: 真实 Iroh 夹具与端到端是可选的, 单独判定, 只提示不判红。
@@ -369,12 +438,15 @@ jobs:
               failure|cancelled) failed="$failed $state" ;;
             esac
           done
-          echo "必需校验: 工作流校验=$VALIDATE 测试=$QUICK AOT=$AOT APK=$ANDROID | iroh-fixture: $IROH | iroh-c-ffi-fixture: $IROH_FFI"
+          echo "必需校验: 工作流校验=$VALIDATE 测试=$QUICK AOT=$AOT APK=$ANDROID | iroh-fixture: $IROH | iroh-c-ffi-fixture: $IROH_FFI | fabric-e2e: $FABRIC_E2E"
           if [ "$IROH" = "failure" ]; then
             echo "::warning::真实 Iroh 测试夹具准备失败; 依赖它的用例已跳过, 不判红"
           fi
           if [ "$IROH_FFI" = "failure" ]; then
             echo "::warning::Iroh C FFI 测试夹具准备失败; 依赖它的用例已跳过, 不判红"
+          fi
+          if [ "$FABRIC_E2E" = "failure" ]; then
+            echo "::warning::跨机 Fabric 端到端测试失败; 该检查为可选, 不判红"
           fi
           if [ -n "$failed" ]; then
             echo "::error::CI 校验失败或被取消:$failed"
