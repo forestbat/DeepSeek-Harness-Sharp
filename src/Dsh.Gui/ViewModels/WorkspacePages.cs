@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using Avalonia.Media;
 using CommunityToolkit.Mvvm.ComponentModel;
+using Dsh.Fabric.Runtime;
 
 namespace Dsh.Gui.ViewModels;
 
@@ -24,10 +25,10 @@ public sealed class WorkspacePageEntry(string id, string label, Geometry icon, F
     public object? Create(WorkspacePageContext context) => factory(context);
 }
 
-public sealed partial class MachinesPageViewModel(MachinesViewModel machines, string? fabricStateDirectory = null) : ObservableObject
+public sealed partial class MachinesPageViewModel(MachinesViewModel machines, string? fabricStateDirectory = null, FabricHostControl? fabricHostControl = null) : ObservableObject
 {
     public MachinesViewModel Machines { get; } = machines;
-    public FabricViewModel NativeConsole { get; } = new(fabricStateDirectory);
+    public FabricViewModel NativeConsole { get; } = new(fabricStateDirectory, fabricHostControl);
 
     [ObservableProperty]
     private int _selectedTabIndex;

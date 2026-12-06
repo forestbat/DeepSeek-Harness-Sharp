@@ -20,13 +20,20 @@
       <Button Grid.Column="4" Content="断开" Command="{Binding DisconnectCommand}" />
     </Grid>
     <StackPanel Grid.Row="2" Spacing="4">
+      <WrapPanel ItemSpacing="8" LineSpacing="4" VerticalAlignment="Center">
+        <TextBlock Text="{Binding LifecycleStatus, StringFormat='节点状态: {0}'}" VerticalAlignment="Center" />
+        <TextBlock Text="{Binding TransportStatus, StringFormat='传输模式: {0}'}" VerticalAlignment="Center" Classes="Secondary" />
+        <Button Content="启动" Command="{Binding StartHostCommand}" />
+        <Button Content="停止" Command="{Binding StopHostCommand}" />
+        <Button Content="重启" Command="{Binding RestartHostCommand}" />
+      </WrapPanel>
       <SelectableTextBlock Text="{Binding Endpoint}" Classes="Mono Secondary" TextWrapping="Wrap" />
       <TextBlock Text="{Binding Status}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
     </StackPanel>
     <TabControl Grid.Row="3">
       <TabItem Header="Host / 节点 / Spaces">
         <Grid RowDefinitions="Auto,*" RowSpacing="12" Margin="0,12,0,0">
-          <TextBlock Text="Fabric 节点由当前 Host 托管，生命周期随 Host 一并启停。离开页面仅暂停后台刷新，不会影响正在进行的协作任务。"
+          <TextBlock Text="Fabric 节点由当前 Host 托管（默认内置直连加密传输，可选启用 Iroh P2P）。可在上方启停或重启节点，离开页面仅暂停后台刷新。"
                      Classes="Secondary" TextWrapping="Wrap" />
           <TreeView Grid.Row="1" ItemsSource="{Binding Snapshot}" />
         </Grid>

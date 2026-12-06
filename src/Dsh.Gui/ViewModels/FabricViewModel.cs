@@ -2,16 +2,20 @@ using System.Collections.ObjectModel;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Avalonia;
+using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Dsh.Boot;
 using Dsh.Fabric;
+using Dsh.Fabric.Runtime;
 
 namespace Dsh.Gui.ViewModels;
 
 /** The operator console attaches to a Host-embedded Fabric node; disposing the page only detaches its local client. */
 public sealed partial class FabricViewModel : ObservableObject, IDisposable
 {
+    private readonly FabricHostControl? _hostControl;
     private readonly CancellationTokenSource _lifetime = new();
     private CancellationTokenSource _snapshotAttachment = new();
     private CancellationTokenSource? _observation;
@@ -25,12 +29,20 @@ public sealed partial class FabricViewModel : ObservableObject, IDisposable
     private bool _disposed;
     private const int RefreshIntervalSeconds = 5;
 
-    public FabricViewModel(string? defaultStateDirectory = null)
+    public FabricViewModel(string? defaultStateDirectory = null, FabricHostControl? hostControl = null)
     {
-        _stateDirectory = string.IsNullOrWhiteSpace(defaultStateDirectory) ? DefaultStateDirectory() : defaultStateDirectory;
+        _hostControl = hostControl;
+        _stateDirectory = string.IsNullOrWhiteSpace(defaultStateDirectory)
+            ? (hostControl?.StateDirectory ?? DefaultStateDirectory())
+            : defaultStateDirectory;
         _selectedGroup = Groups[0];
         SelectGroup();
         Remote = new FabricRemoteViewModel(() => CreateClient());
+        if (_hostControl is not null)
+        {
+            _hostControl.StateChanged += OnHostStateChanged;
+            SyncFromHostControl();
+        }
     }
 
     public IReadOnlyList<string> Groups { get; } = FabricCommandCatalog.Commands.Select(command => command.Group).Distinct().ToArray();
@@ -45,10 +57,17 @@ public sealed partial class FabricViewModel : ObservableObject, IDisposable
     [ObservableProperty] private FabricCommandDefinition? _selectedCommand;
     [ObservableProperty] private string _status = "连接到当前 Host 的 Fabric 节点（生命周期随 Host 管理）。";
     [ObservableProperty] private string _endpoint = "未连接";
+    [ObservableProperty] private string _transportStatus = "未连接";
+    [ObservableProperty] private string _lifecycleStatus = "Stopped";
     [ObservableProperty] private bool _connected;
     [ObservableProperty] private bool _confirmed;
     [ObservableProperty] private bool _hasPending;
     [ObservableProperty] private string _requestId = "";
+
+    public bool CanControlHostLifecycle => MatchesHostControl();
+    public bool CanStartHost => MatchesHostControl() && !string.Equals(_hostControl!.State, "Running", StringComparison.Ordinal);
+    public bool CanStopHost => (MatchesHostControl() && string.Equals(_hostControl!.State, "Running", StringComparison.Ordinal)) || Connected;
+    public bool CanRestartHost => MatchesHostControl();
 
     partial void OnStateDirectoryChanged(string value)
     {
@@ -58,7 +77,10 @@ public sealed partial class FabricViewModel : ObservableObject, IDisposable
         _stamp = null;
         Connected = false;
         Snapshot.Clear();
+        SyncFromHostControl();
     }
+
+    partial void OnConnectedChanged(bool value) => NotifyLifecycleCanExecuteChanged();
 
     public bool RequiresConfirmation => SelectedCommand?.RequiresConfirmation ?? false;
     public bool CanExecuteSelected => !HasPending || SelectedCommand?.IsMutation != true;
@@ -123,7 +145,83 @@ public sealed partial class FabricViewModel : ObservableObject, IDisposable
         _stamp = null;
         Snapshot.Clear();
         Endpoint = "未连接";
+        SyncFromHostControl();
         Status = "已解除附着；Runtime、持久进程和 Agent 保持运行。";
+    }
+
+    [RelayCommand(CanExecute = nameof(CanStartHost))]
+    private async Task StartHostAsync(CancellationToken cancellationToken)
+    {
+        if (!MatchesHostControl())
+            return;
+
+        try
+        {
+            var diagnostics = await _hostControl!.StartAsync(cancellationToken);
+            SyncFromHostControl();
+            if (diagnostics.Succeeded)
+                await ConnectAsync(cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            Status = error.Message;
+        }
+    }
+
+    [RelayCommand(CanExecute = nameof(CanStopHost))]
+    private async Task StopHostAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (MatchesHostControl())
+            {
+                await _hostControl!.StopAsync(cancellationToken);
+                Disconnect();
+                SyncFromHostControl();
+                Status = "已停止当前 Host 的 Fabric 节点。";
+                return;
+            }
+
+            if (Connected)
+            {
+                var request = new JsonObject
+                {
+                    ["operation"] = "graceful_shutdown",
+                    ["request_id"] = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16)),
+                };
+                _ = await CreateClient().CallAsync(request, cancellationToken);
+                Disconnect();
+                LifecycleStatus = "Stopped";
+                TransportStatus = "未连接";
+                Status = "已向目标 Fabric 节点发送停止指令。";
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            Status = error.Message;
+        }
+    }
+
+    [RelayCommand(CanExecute = nameof(CanRestartHost))]
+    private async Task RestartHostAsync(CancellationToken cancellationToken)
+    {
+        if (!MatchesHostControl())
+            return;
+
+        try
+        {
+            var diagnostics = await _hostControl!.RestartAsync(cancellationToken);
+            SyncFromHostControl();
+            if (diagnostics.Succeeded)
+                await ConnectAsync(cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            Status = error.Message;
+        }
     }
 
     [RelayCommand]
@@ -167,6 +265,8 @@ public sealed partial class FabricViewModel : ObservableObject, IDisposable
         if (attachment != _snapshotAttachment || _disposed) return;
         var payload = snapshot.GetProperty("result").GetProperty("payload");
         Endpoint = payload.GetProperty("endpoint").GetProperty("endpoint_id").GetString()!;
+        TransportStatus = ReadTransportStatus(payload);
+        LifecycleStatus = MatchesHostControl() ? _hostControl!.State : "Running";
         UpdateSnapshot(FabricResultNode.ChildrenOf(payload));
         _stamp = ReadStamp(snapshot);
         Connected = true;
@@ -250,7 +350,93 @@ public sealed partial class FabricViewModel : ObservableObject, IDisposable
         Connected = false;
         Snapshot.Clear();
         Endpoint = "状态不可用";
+        SyncFromHostControl();
         Status = error.Message;
+    }
+
+    private bool MatchesHostControl()
+    {
+        if (_hostControl is null || string.IsNullOrWhiteSpace(StateDirectory) || !Path.IsPathFullyQualified(StateDirectory))
+            return false;
+        return string.Equals(Path.GetFullPath(StateDirectory), _hostControl.StateDirectory, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void OnHostStateChanged()
+    {
+        if (_disposed)
+            return;
+        if (Application.Current is null || Dispatcher.UIThread.CheckAccess())
+            SyncFromHostControl();
+        else
+            Dispatcher.UIThread.Post(SyncFromHostControl);
+    }
+
+    private void SyncFromHostControl()
+    {
+        if (MatchesHostControl())
+        {
+            LifecycleStatus = _hostControl!.State;
+            TransportStatus = FormatTransportDiagnostic(_hostControl.Diagnostic);
+            if (string.Equals(_hostControl.State, "Stopped", StringComparison.Ordinal) && Connected)
+            {
+                StopObservation();
+                _observeConnection = false;
+                ResetSnapshotAttachment();
+                Remote.Cancel();
+                Connected = false;
+                _stamp = null;
+                Snapshot.Clear();
+                Endpoint = "未连接";
+            }
+            else if (string.Equals(_hostControl.State, "Failed", StringComparison.Ordinal) && _hostControl.Diagnostic is { Error: not null } failure)
+            {
+                Status = failure.Remediation is null ? failure.Error : $"{failure.Error}（{failure.Remediation}）";
+            }
+        }
+        else
+        {
+            LifecycleStatus = Connected ? "Running" : "Stopped";
+            if (!Connected)
+                TransportStatus = "未连接";
+        }
+        NotifyLifecycleCanExecuteChanged();
+    }
+
+    private void NotifyLifecycleCanExecuteChanged()
+    {
+        OnPropertyChanged(nameof(CanControlHostLifecycle));
+        OnPropertyChanged(nameof(CanStartHost));
+        OnPropertyChanged(nameof(CanStopHost));
+        OnPropertyChanged(nameof(CanRestartHost));
+        StartHostCommand.NotifyCanExecuteChanged();
+        StopHostCommand.NotifyCanExecuteChanged();
+        RestartHostCommand.NotifyCanExecuteChanged();
+    }
+
+    private static string FormatTransportDiagnostic(FabricStartupDiagnostics? diagnostic)
+    {
+        if (diagnostic is null)
+            return "未启动";
+        var mode = diagnostic.IrohAvailable ? $"{diagnostic.Mode} (direct+iroh)" : diagnostic.Mode;
+        return diagnostic.ListenAddresses.Count > 0 ? $"{mode} ({diagnostic.ListenAddresses[0]})" : mode;
+    }
+
+    private static string ReadTransportStatus(JsonElement payload)
+    {
+        if (!payload.TryGetProperty("transport", out var transport) || transport.ValueKind != JsonValueKind.Object)
+            return "已连接";
+        var mode = transport.TryGetProperty("mode", out var modeProp) ? modeProp.GetString() ?? "unknown" : "unknown";
+        var irohAvailable = transport.TryGetProperty("iroh_available", out var irohProp) && irohProp.GetBoolean();
+        var label = irohAvailable ? $"{mode} (direct+iroh)" : mode;
+        if (transport.TryGetProperty("listen_addresses", out var addrs)
+            && addrs.ValueKind == JsonValueKind.Array
+            && addrs.GetArrayLength() > 0)
+        {
+            var first = addrs[0].GetString();
+            if (!string.IsNullOrWhiteSpace(first))
+                return $"{label} ({first})";
+        }
+        return label;
     }
 
     private static (ulong Revision, string? Boot) ReadStamp(JsonElement stamp)
@@ -308,6 +494,8 @@ public sealed partial class FabricViewModel : ObservableObject, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        if (_hostControl is not null)
+            _hostControl.StateChanged -= OnHostStateChanged;
         StopObservation();
         _lifetime.Cancel();
         _snapshotAttachment.Cancel();

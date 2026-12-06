@@ -3,6 +3,7 @@ using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Dsh.Boot;
+using Dsh.Fabric.Runtime;
 using Dsh.Workspace;
 using Dsh.Gui.Services;
 using Dsh.RemoteHost;
@@ -37,6 +38,7 @@ public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposa
     private readonly Action<string, string, bool> _toast;
     private readonly Func<WorkspacePageContext>? _pageContext;
     private readonly string? _fabricStateDirectory;
+    private readonly FabricHostControl? _fabricHostControl;
     private (string Machine, string SessionId)? _pendingOpen;
 
     public WorkspaceViewModel(
@@ -46,13 +48,15 @@ public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposa
         HarnessHome? home = null,
         Func<(string Machine, string SessionId)>? current = null,
         Func<WorkspacePageContext>? pageContext = null,
-        Func<LocalModelProfile>? profile = null)
+        Func<LocalModelProfile>? profile = null,
+        FabricHostControl? fabricHostControl = null)
     {
         Fleet = fleet;
         _toast = toast;
         _pageContext = pageContext;
         var resolvedHome = home ?? fleet.Services.LocalHome;
         _fabricStateDirectory = resolvedHome?.FabricPath;
+        _fabricHostControl = fabricHostControl;
         Actions = new FleetSessionActions(fleet, profile);
         SessionActions = new SessionActions(fleet, resolvedHome ?? new HarnessHome(Environment.CurrentDirectory), current, profile);
         Dashboard = new DashboardViewModel(fleet, gui, SessionActions, current);
@@ -281,7 +285,7 @@ public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposa
                 return git;
             },
             folderPicker: PickFolderAsync)));
-        Pages.RegisterDefault(2, new WorkspacePageEntry(WorkspacePages.Machines, "机器", machinesIcon, _ => _machinesPage ??= new(Machines, _fabricStateDirectory)));
+        Pages.RegisterDefault(2, new WorkspacePageEntry(WorkspacePages.Machines, "机器", machinesIcon, _ => _machinesPage ??= new(Machines, _fabricStateDirectory, _fabricHostControl)));
     }
 
     /** Opens the new-session form, preset to a machine and project when started from one. */

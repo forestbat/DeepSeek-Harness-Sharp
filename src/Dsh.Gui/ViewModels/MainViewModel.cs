@@ -7,6 +7,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Dsh.Boot;
 using Dsh.Core;
+using Dsh.Fabric.Runtime;
 using Dsh.Workspace;
 using Dsh.Gui.Services;
 using Dsh.Ide.Bridge;
@@ -205,7 +206,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             Home,
             () => (_chat.Machine, _chat.Id.Value),
             ChatPageContext,
-            () => LocalModelProfile.For(Home, Composer.ModelLabel, Composer.ReasoningLabel, ModelMetadata, AccountToken));
+            () => LocalModelProfile.For(Home, Composer.ModelLabel, Composer.ReasoningLabel, ModelMetadata, AccountToken),
+            _ctx.GetProp(FabricHostControl.PropName) as FabricHostControl);
         workspace.NavigationRequested += destination => Page = destination switch
         {
             WorkspaceDestination.Session => AppPage.FleetSession,
