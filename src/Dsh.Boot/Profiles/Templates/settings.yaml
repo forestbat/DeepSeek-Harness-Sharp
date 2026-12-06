@@ -781,6 +781,48 @@ plugins:
 #   executable: "csharprepl"
 # @deepseek-ai/dsh-csx:
 #   executable: "dotnet-script"
+# @deepseek-ai/dsh-decentralized:
+#   Configured relay WebSocket URLs for decentralized discovery and messaging.
+#   relays: []
+#   When true, outbound relay connections are restricted to private/loopback or explicitly allowed relays.
+#   privateRelaysOnly: true
+#   Whitelist of explicitly allowed relay URLs.
+#   allowedRelays: []
+#   Relative path under HarnessHome where the decentralized identity keypair file is stored.
+#   keypairFile: "decentralized/identity.json"
+#   Maximum inbound messages accepted per sender pubkey per minute.
+#   rateLimitPerMinute: 60
+#   Replay protection window duration in seconds.
+#   replayWindowSeconds: 300
+#   Timeout in milliseconds for relay discovery and publish round-trips.
+#   discoveryTimeoutMs: 5000
+#   Optional default local AgentId bound to inbound decentralized direct messages.
+#   defaultAgentId:
+# @deepseek-ai/dsh-federation:
+#   Local decentralized identifier (did:web or did:plc) for federated publishing.
+#   did:
+#   Local federated handle used for ATProto and WebFinger discovery.
+#   handle:
+#   Primary Personal Data Server (PDS) or directory base URL.
+#   pdsEndpoint:
+#   PLC directory base URL used when resolving did:plc identifiers.
+#   plcDirectoryEndpoint: "https://plc.directory"
+#   Configured third-party labeler and verifier endpoints.
+#   labelerEndpoints: []
+#   Additional federated directory or AppView endpoints queried during discovery.
+#   directoryEndpoints: []
+#   ActivityPub Actor URI exposed for structured server-to-server task dispatch.
+#   activityPubActorUri:
+#   Relative HTTP path for the ActivityPub inbox endpoint.
+#   activityPubInboxPath: "/ap/inbox"
+#   Relative HTTP path for the ActivityPub outbox endpoint.
+#   activityPubOutboxPath: "/ap/outbox"
+#   When true, outbound HTTP requests are restricted to loopback or private network endpoints.
+#   privateEndpointsOnly: false
+#   Timeout in milliseconds for federated HTTP and XRPC requests.
+#   requestTimeoutMs: 5000
+#   Optional default local AgentId targeted by inbound federated messages.
+#   defaultAgentId:
 # 目标模式
 # @deepseek-ai/dsh-goal:
 #   默认最大轮数
@@ -872,6 +914,19 @@ plugins:
 #     collection: "memory"
 #     加密 key
 #     key:
+# @deepseek-ai/dsh-org:
+#   Default maximum token budget allocated per workflow run.
+#   defaultTokenBudget:
+#   Default maximum cost budget in USD allocated per workflow run.
+#   defaultCostBudgetUsd: 5.0
+#   Default maximum wall-clock duration in seconds per workflow run.
+#   defaultDurationBudgetSeconds: 1800
+#   Maximum allowed recursive delegation depth across organizations.
+#   maxDelegationDepth: 4
+#   Default TTL in seconds for atomic task claim leases.
+#   defaultLeaseTtlSeconds: 300
+#   Relative directory under HarnessHome used to store Org packs and lease state.
+#   orgsDirectory: "orgs"
 # @deepseek-ai/dsh-ptc:
 #   debug_batching: false
 # 技能加载
