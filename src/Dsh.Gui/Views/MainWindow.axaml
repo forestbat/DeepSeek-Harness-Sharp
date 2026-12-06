@@ -118,7 +118,7 @@
                   <views:MachinesView DataContext="{Binding Machines}" />
                 </TabItem>
                 <TabItem Header="跨机协作">
-                  <views:Ma2aView DataContext="{Binding NativeConsole}" />
+                  <views:FabricView DataContext="{Binding NativeConsole}" />
                 </TabItem>
               </TabControl>
             </DataTemplate>

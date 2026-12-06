@@ -3,11 +3,11 @@
              xmlns:vm="using:Dsh.Gui.ViewModels"
              xmlns:views="using:Dsh.Gui.Views"
              xmlns:term="using:Dsh.Gui.Terminal"
-             x:Class="Dsh.Gui.Views.Ma2aRemoteView"
-             x:DataType="vm:Ma2aRemoteViewModel"
+             x:Class="Dsh.Gui.Views.FabricRemoteView"
+             x:DataType="vm:FabricRemoteViewModel"
              x:CompileBindings="True">
   <UserControl.DataTemplates>
-    <TreeDataTemplate DataType="vm:Ma2aResultNode" x:DataType="vm:Ma2aResultNode" ItemsSource="{Binding Children}">
+    <TreeDataTemplate DataType="vm:FabricResultNode" x:DataType="vm:FabricResultNode" ItemsSource="{Binding Children}">
       <SelectableTextBlock Text="{Binding Label}" TextWrapping="Wrap" />
     </TreeDataTemplate>
   </UserControl.DataTemplates>
@@ -16,14 +16,14 @@
       <TextBlock Text="目标 EndpointId" FontWeight="SemiBold" />
       <TextBox Grid.Row="1" Text="{Binding TargetEndpoint, Mode=TwoWay}" IsEnabled="{Binding !Busy}" AutomationProperties.Name="目标 EndpointId" />
       <ComboBox Grid.Row="2" ItemsSource="{Binding Operations}" SelectedItem="{Binding SelectedOperation, Mode=TwoWay}"
-                IsEnabled="{Binding !Busy}" HorizontalAlignment="Stretch" AutomationProperties.Name="MA2A 远端操作">
-        <ComboBox.ItemTemplate><DataTemplate x:DataType="vm:Ma2aRemoteOperation"><TextBlock Text="{Binding Label}" /></DataTemplate></ComboBox.ItemTemplate>
+                IsEnabled="{Binding !Busy}" HorizontalAlignment="Stretch" AutomationProperties.Name="Fabric 远端操作">
+        <ComboBox.ItemTemplate><DataTemplate x:DataType="vm:FabricRemoteOperation"><TextBlock Text="{Binding Label}" /></DataTemplate></ComboBox.ItemTemplate>
       </ComboBox>
       <TextBlock Grid.Row="3" Text="Files 使用 ROOT:/path；program 与 args 分开填写。传输完成后验证 BLAKE3。" TextWrapping="Wrap" Classes="Secondary" />
       <ScrollViewer Grid.Row="4">
         <StackPanel IsEnabled="{Binding !Busy}" Spacing="8" Margin="0,0,8,0">
           <ItemsControl ItemsSource="{Binding Fields}">
-            <ItemsControl.ItemTemplate><DataTemplate x:DataType="vm:Ma2aFieldViewModel"><views:Ma2aFieldView /></DataTemplate></ItemsControl.ItemTemplate>
+            <ItemsControl.ItemTemplate><DataTemplate x:DataType="vm:FabricFieldViewModel"><views:FabricFieldView /></DataTemplate></ItemsControl.ItemTemplate>
           </ItemsControl>
           <Expander Header="保存原始输出字节（可选）">
             <StackPanel Spacing="6">

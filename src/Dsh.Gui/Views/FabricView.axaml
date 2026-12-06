@@ -2,19 +2,19 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="using:Dsh.Gui.ViewModels"
              xmlns:views="using:Dsh.Gui.Views"
-             x:Class="Dsh.Gui.Views.Ma2aView"
-             x:DataType="vm:Ma2aViewModel"
+             x:Class="Dsh.Gui.Views.FabricView"
+             x:DataType="vm:FabricViewModel"
              x:CompileBindings="True">
   <UserControl.DataTemplates>
-    <TreeDataTemplate DataType="vm:Ma2aResultNode" x:DataType="vm:Ma2aResultNode" ItemsSource="{Binding Children}">
+    <TreeDataTemplate DataType="vm:FabricResultNode" x:DataType="vm:FabricResultNode" ItemsSource="{Binding Children}">
       <SelectableTextBlock Text="{Binding Label}" TextWrapping="Wrap" />
     </TreeDataTemplate>
   </UserControl.DataTemplates>
   <Grid RowDefinitions="Auto,Auto,Auto,*" RowSpacing="8" Margin="16">
-    <TextBlock Text="MA2A" Classes="Title" />
+    <TextBlock Text="Fabric" Classes="Title" />
     <Grid Grid.Row="1" ColumnDefinitions="Auto,*,Auto,Auto,Auto" ColumnSpacing="8">
       <TextBlock Text="状态目录" VerticalAlignment="Center" />
-      <TextBox Grid.Column="1" Text="{Binding StateDirectory, Mode=TwoWay}" AutomationProperties.Name="MA2A 状态目录" />
+      <TextBox Grid.Column="1" Text="{Binding StateDirectory, Mode=TwoWay}" AutomationProperties.Name="Fabric 状态目录" />
       <Button Grid.Column="2" Content="连接" Command="{Binding ConnectCommand}" />
       <Button Grid.Column="3" Content="刷新" Command="{Binding RefreshCommand}" />
       <Button Grid.Column="4" Content="断开" Command="{Binding DisconnectCommand}" />
@@ -24,21 +24,10 @@
       <TextBlock Text="{Binding Status}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
     </StackPanel>
     <TabControl Grid.Row="3">
-      <TabItem Header="Runtime / 节点 / Spaces">
+      <TabItem Header="Host / 节点 / Spaces">
         <Grid RowDefinitions="Auto,*" RowSpacing="12" Margin="0,12,0,0">
-          <Expander Header="Runtime 生命周期（显式操作）">
-            <StackPanel Spacing="8">
-              <TextBlock Text="离开页面会暂停后台刷新。停止或重启 Runtime 会影响正在进行的工作。" TextWrapping="Wrap" />
-              <TextBlock Text="MA2A 可执行程序" Classes="Secondary" />
-              <TextBox Text="{Binding Executable, Mode=TwoWay}" AutomationProperties.Name="MA2A 可执行程序" />
-              <CheckBox Content="我确认改变所选 Runtime 的生命周期" IsChecked="{Binding LifecycleConfirmed, Mode=TwoWay}" />
-              <WrapPanel ItemSpacing="8" LineSpacing="8">
-                <Button Content="启动" Command="{Binding LifecycleCommand}" CommandParameter="start" />
-                <Button Content="停止" Command="{Binding LifecycleCommand}" CommandParameter="stop" />
-                <Button Content="重启" Command="{Binding LifecycleCommand}" CommandParameter="restart" />
-              </WrapPanel>
-            </StackPanel>
-          </Expander>
+          <TextBlock Text="Fabric 节点由当前 Host 托管，生命周期随 Host 一并启停。离开页面仅暂停后台刷新，不会影响正在进行的协作任务。"
+                     Classes="Secondary" TextWrapping="Wrap" />
           <TreeView Grid.Row="1" ItemsSource="{Binding Snapshot}" />
         </Grid>
       </TabItem>
@@ -46,15 +35,15 @@
         <Grid ColumnDefinitions="*,6,*" Margin="0,12,0,0">
           <Grid RowDefinitions="Auto,Auto,Auto,*,Auto,Auto" RowSpacing="8">
             <ComboBox ItemsSource="{Binding Groups}" SelectedItem="{Binding SelectedGroup, Mode=TwoWay}" HorizontalAlignment="Stretch"
-                      AutomationProperties.Name="MA2A 管理分区" />
+                      AutomationProperties.Name="Fabric 管理分区" />
             <ComboBox Grid.Row="1" ItemsSource="{Binding Commands}" SelectedItem="{Binding SelectedCommand, Mode=TwoWay}"
-                      HorizontalAlignment="Stretch" AutomationProperties.Name="MA2A 原生操作">
-              <ComboBox.ItemTemplate><DataTemplate x:DataType="vm:Ma2aCommandDefinition"><TextBlock Text="{Binding Label}" /></DataTemplate></ComboBox.ItemTemplate>
+                      HorizontalAlignment="Stretch" AutomationProperties.Name="Fabric 原生操作">
+              <ComboBox.ItemTemplate><DataTemplate x:DataType="vm:FabricCommandDefinition"><TextBlock Text="{Binding Label}" /></DataTemplate></ComboBox.ItemTemplate>
             </ComboBox>
             <TextBlock Grid.Row="2" Text="{Binding OperationHint}" TextWrapping="Wrap" Classes="Secondary" />
             <ScrollViewer Grid.Row="3">
               <ItemsControl ItemsSource="{Binding Fields}" Margin="0,0,8,0">
-                <ItemsControl.ItemTemplate><DataTemplate x:DataType="vm:Ma2aFieldViewModel"><views:Ma2aFieldView /></DataTemplate></ItemsControl.ItemTemplate>
+                <ItemsControl.ItemTemplate><DataTemplate x:DataType="vm:FabricFieldViewModel"><views:FabricFieldView /></DataTemplate></ItemsControl.ItemTemplate>
               </ItemsControl>
             </ScrollViewer>
             <CheckBox Grid.Row="4" Content="我已核实目标、参数和操作影响" IsChecked="{Binding Confirmed, Mode=TwoWay}" />
@@ -75,7 +64,7 @@
         </Grid>
       </TabItem>
       <TabItem Header="远端文件 / 终端 / 服务">
-        <views:Ma2aRemoteView DataContext="{Binding Remote}" />
+        <views:FabricRemoteView DataContext="{Binding Remote}" />
       </TabItem>
     </TabControl>
   </Grid>

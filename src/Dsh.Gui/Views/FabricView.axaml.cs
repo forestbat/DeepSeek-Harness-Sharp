@@ -5,12 +5,12 @@ using Dsh.Gui.ViewModels;
 
 namespace Dsh.Gui.Views;
 
-public sealed partial class Ma2aView : UserControl
+public sealed partial class FabricView : UserControl
 {
-    private Ma2aViewModel? _observedViewModel;
+    private FabricViewModel? _observedViewModel;
     private readonly List<Visual> _visibilityAncestors = [];
 
-    public Ma2aView()
+    public FabricView()
     {
         InitializeComponent();
         AttachedToVisualTree += OnAttached;
@@ -42,9 +42,9 @@ public sealed partial class Ma2aView : UserControl
     }
 
     private void UpdateObservation() =>
-        Observe(IsEffectivelyVisible && this.IsAttachedToVisualTree() ? DataContext as Ma2aViewModel : null);
+        Observe(IsEffectivelyVisible && this.IsAttachedToVisualTree() ? DataContext as FabricViewModel : null);
 
-    private void Observe(Ma2aViewModel? viewModel)
+    private void Observe(FabricViewModel? viewModel)
     {
         if (ReferenceEquals(_observedViewModel, viewModel))
             return;
