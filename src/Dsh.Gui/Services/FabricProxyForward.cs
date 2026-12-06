@@ -2,17 +2,17 @@ using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
-using Dsh.Ma2a;
-using Dsh.Ma2a.Services;
+using Dsh.Fabric;
+using Dsh.Fabric.Services;
 
 namespace Dsh.Gui.Services;
 
 /** A local-only listener; each accepted socket gets its own authorized native Proxy stream. */
-public sealed class Ma2aProxyForward : IAsyncDisposable
+public sealed class FabricProxyForward : IAsyncDisposable
 {
     private readonly TcpListener _listener;
     private readonly CancellationTokenSource _lifetime;
-    private readonly Ma2aClient _client;
+    private readonly FabricClient _client;
     private readonly string _endpoint;
     private readonly JsonNode _body;
     private readonly Action<string> _report;
@@ -20,7 +20,7 @@ public sealed class Ma2aProxyForward : IAsyncDisposable
     private readonly Task _accepting;
     private const int MaximumConnections = 64;
 
-    public Ma2aProxyForward(Ma2aClient client, string endpoint, JsonNode body, ushort port,
+    public FabricProxyForward(FabricClient client, string endpoint, JsonNode body, ushort port,
         Action<string> report, CancellationToken cancellationToken)
     {
         _client = client;
@@ -61,9 +61,9 @@ public sealed class Ma2aProxyForward : IAsyncDisposable
             try
             {
                 var requestId = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
-                await using var session = await Ma2aServiceSession.OpenAsync(_client, _endpoint, "proxy", requestId, _body, connection.Token);
+                await using var session = await FabricServiceSession.OpenAsync(_client, _endpoint, "proxy", requestId, _body, connection.Token);
                 var admission = await session.ReadAsync(connection.Token);
-                if (admission.Kind == Ma2aFrameKind.Outcome) return;
+                if (admission.Kind == FabricFrameKind.Outcome) return;
                 var sending = SendAsync(socket.GetStream(), session, connection.Token);
                 var receiving = ReceiveAsync(socket, session, connection.Token);
                 await Task.WhenAny(sending, receiving);
@@ -75,25 +75,25 @@ public sealed class Ma2aProxyForward : IAsyncDisposable
         }
     }
 
-    private static async Task SendAsync(NetworkStream socket, Ma2aServiceSession session, CancellationToken cancellationToken)
+    private static async Task SendAsync(NetworkStream socket, FabricServiceSession session, CancellationToken cancellationToken)
     {
-        var buffer = new byte[Ma2aServiceSession.MaximumDataLength];
+        var buffer = new byte[FabricServiceSession.MaximumDataLength];
         int read;
         while ((read = await socket.ReadAsync(buffer, cancellationToken)) > 0)
             await session.SendDataAsync(0, buffer.AsMemory(0, read), cancellationToken);
         await session.EndAsync(cancellationToken: cancellationToken);
     }
 
-    private static async Task ReceiveAsync(TcpClient socket, Ma2aServiceSession session, CancellationToken cancellationToken)
+    private static async Task ReceiveAsync(TcpClient socket, FabricServiceSession session, CancellationToken cancellationToken)
     {
         while (true)
         {
             var frame = await session.ReadAsync(cancellationToken);
-            if (frame.Kind is Ma2aFrameKind.Data or Ma2aFrameKind.End && frame.Channel != 0)
+            if (frame.Kind is FabricFrameKind.Data or FabricFrameKind.End && frame.Channel != 0)
                 throw new InvalidDataException("Proxy received a non-proxy data channel.");
-            if (frame.Kind == Ma2aFrameKind.Data) await socket.GetStream().WriteAsync(frame.Data, cancellationToken);
-            else if (frame.Kind == Ma2aFrameKind.End) socket.Client.Shutdown(SocketShutdown.Send);
-            else if (frame.Kind == Ma2aFrameKind.Outcome) return;
+            if (frame.Kind == FabricFrameKind.Data) await socket.GetStream().WriteAsync(frame.Data, cancellationToken);
+            else if (frame.Kind == FabricFrameKind.End) socket.Client.Shutdown(SocketShutdown.Send);
+            else if (frame.Kind == FabricFrameKind.Outcome) return;
         }
     }
 

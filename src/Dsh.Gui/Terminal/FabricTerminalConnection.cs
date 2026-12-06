@@ -1,11 +1,11 @@
 using System.Text.Json.Nodes;
-using Dsh.Ma2a.Services;
+using Dsh.Fabric.Services;
 using Dsh.Pty;
 
 namespace Dsh.Gui.Terminal;
 
-/** Shares the existing VT screen and input encoder while MA2A owns the remote operation. */
-public sealed class Ma2aTerminalConnection(Ma2aServiceSession session, bool resize, bool writable,
+/** Shares the existing VT screen and input encoder while Fabric owns the remote operation. */
+public sealed class FabricTerminalConnection(FabricServiceSession session, bool resize, bool writable,
     Action<JsonNode?> metadata, Action<Exception> failed, CancellationToken lifetime) : ITerminalConnection, IAsyncDisposable
 {
     private readonly TaskCompletionSource _admitted = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -31,10 +31,10 @@ public sealed class Ma2aTerminalConnection(Ma2aServiceSession session, bool resi
         var frame = await session.ReadAsync(cancellationToken);
         switch (frame.Kind)
         {
-            case Ma2aFrameKind.Accept: _admitted.TrySetResult(); metadata(frame.DecodeCbor()); break;
-            case Ma2aFrameKind.Data: _remaining = frame.Data; break;
-            case Ma2aFrameKind.Control: metadata(frame.DecodeCbor()); break;
-            case Ma2aFrameKind.Outcome:
+            case FabricFrameKind.Accept: _admitted.TrySetResult(); metadata(frame.DecodeCbor()); break;
+            case FabricFrameKind.Data: _remaining = frame.Data; break;
+            case FabricFrameKind.Control: metadata(frame.DecodeCbor()); break;
+            case FabricFrameKind.Outcome:
                 _ended = true;
                 _admitted.TrySetCanceled();
                 metadata(frame.DecodeCbor());
@@ -54,7 +54,7 @@ public sealed class Ma2aTerminalConnection(Ma2aServiceSession session, bool resi
     {
         if (!resize) return;
         await _admitted.Task.WaitAsync(cancellationToken);
-        await session.ControlAsync(Ma2aServiceRequests.Resize(checked((ushort)size.Columns), checked((ushort)size.Rows)), cancellationToken);
+        await session.ControlAsync(FabricServiceRequests.Resize(checked((ushort)size.Columns), checked((ushort)size.Rows)), cancellationToken);
     }
 
     public async Task EndInputAsync(CancellationToken cancellationToken)
