@@ -7,13 +7,24 @@ namespace Dsh.Fabric.Tests;
 public sealed class IrohBindingTests
 {
     [Fact]
+    public void BundledNativeLibrary_IsCopiedWithNotices_AndMissingPathThrowsDllNotFoundException()
+    {
+        var nativeFile = OperatingSystem.IsWindows()
+            ? "iroh_c_ffi.dll"
+            : OperatingSystem.IsMacOS() ? "libiroh_c_ffi.dylib" : "libiroh_c_ffi.so";
+        Assert.True(File.Exists(Path.Combine(AppContext.BaseDirectory, nativeFile)), $"Missing bundled {nativeFile} in {AppContext.BaseDirectory}");
+        Assert.True(File.Exists(Path.Combine(AppContext.BaseDirectory, "licenses", "iroh-c-ffi", "NOTICE.txt")), $"Missing licenses/iroh-c-ffi/NOTICE.txt in {AppContext.BaseDirectory}");
+        Assert.True(IrohNativeLibrary.IsAvailable());
+
+        var missing = Path.Combine(AppContext.BaseDirectory, $"missing-{Guid.NewGuid():N}", nativeFile);
+        var error = Assert.Throws<DllNotFoundException>(() => IrohNativeLibrary.RequireHandle(missing));
+        Assert.Contains("scripts/fetch-iroh-c-ffi", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Ed25519Identity_MatchesIrohEndpointId_AndConnectsWithAuthenticatedRemoteId()
     {
-        if (!IrohNativeLibrary.IsAvailable())
-        {
-            Assert.Skip("Optional iroh-c-ffi native fixture is not built for this host.");
-            return;
-        }
+        Assert.True(IrohNativeLibrary.IsAvailable());
 
         var ct = TestContext.Current.CancellationToken;
         var root = Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, $"iroh-ffi-test-{Guid.NewGuid():N}")).FullName;
@@ -84,11 +95,7 @@ public sealed class IrohBindingTests
     [Fact(Timeout = 25_000)]
     public async Task MultipleAlpns_ControlThenService_ConnectsAndAcceptsCorrectAlpn()
     {
-        if (!IrohNativeLibrary.IsAvailable())
-        {
-            Assert.Skip("Optional iroh-c-ffi native fixture is not built for this host.");
-            return;
-        }
+        Assert.True(IrohNativeLibrary.IsAvailable());
 
         var ct = TestContext.Current.CancellationToken;
         var root = Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, $"iroh-multi-alpn-{Guid.NewGuid():N}")).FullName;
@@ -149,11 +156,7 @@ public sealed class IrohBindingTests
     [Fact(Timeout = 25_000)]
     public async Task ClientRestart_WithSameIdentity_ReconnectsToRunningServer()
     {
-        if (!IrohNativeLibrary.IsAvailable())
-        {
-            Assert.Skip("Optional iroh-c-ffi native fixture is not built for this host.");
-            return;
-        }
+        Assert.True(IrohNativeLibrary.IsAvailable());
 
         var ct = TestContext.Current.CancellationToken;
         var root = Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, $"iroh-restart-{Guid.NewGuid():N}")).FullName;
