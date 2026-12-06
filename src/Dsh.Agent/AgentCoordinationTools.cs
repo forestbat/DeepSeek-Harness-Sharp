@@ -19,9 +19,14 @@ public sealed record AgentSuspendToolResult(
     AgentId AgentId,
     bool Suspended);
 
-/** Registers model-facing agent coordination tools on ToolRuntime with AOT-safe schemas and serialization. */
+/** Registers model-facing agent coordination tools on ToolRuntime with AOT-safe schemas and progressive disclosure. */
 public static class AgentCoordinationTools
 {
+    private static readonly ToolDisclosure CoordinationDisclosure = new(
+        "agent_coordination",
+        "长期持久 Agent 协作（创建、唤醒、挂起、跨会话消息与事件订阅）；与当前会话临时 child worker 工具(subagent/send_message/interrupt_agent/list_agents)不同，agent_* 面向跨会话/调度/重启的持久 AgentId。",
+        DefaultVisible: false);
+
     public static IDisposable Register(Context ctx)
     {
         var tools = ctx.Get<ToolRuntime>(ToolRuntime.ServiceName, false);
@@ -43,7 +48,8 @@ public static class AgentCoordinationTools
     private static ToolDefinition TargetsTool(Context ctx) => new()
     {
         Name = "agent_targets",
-        Description = "List available local and remote agent execution targets and known persistent agent profiles.",
+        Description = "List available persistent agent execution targets and known persistent agent profiles (use list_agents for ephemeral in-session subagents).",
+        Disclosure = CoordinationDisclosure,
         Parameters = EmptyObjectSchema(),
         Output = JsonOutput(ParseSchema("""
             {
@@ -71,7 +77,8 @@ public static class AgentCoordinationTools
     private static ToolDefinition SpawnTool(Context ctx) => new()
     {
         Name = "agent_spawn",
-        Description = "Spawn or dispatch a persistent agent on a local or remote execution target.",
+        Description = "Spawn or dispatch a persistent agent across sessions and schedules (use subagent for ephemeral in-session child workers).",
+        Disclosure = CoordinationDisclosure,
         Parameters = ParseSchema("""
             {
               "type": "object",
@@ -80,7 +87,7 @@ public static class AgentCoordinationTools
                 "name": { "type": "string", "description": "Display name for the spawned agent." },
                 "prompt": { "type": "string", "description": "Optional initial task prompt to dispatch." },
                 "target_id": { "type": "string", "description": "Target identifier from agent_targets." },
-                "backend": { "type": "string", "description": "Backend kind: local, fleet, fabric, a2a, acp, or plugin." },
+                "backend": { "type": "string", "description": "Backend kind: local." },
                 "cwd": { "type": "string", "description": "Optional working directory." },
                 "agent_id": { "type": "string", "description": "Optional existing AgentId to dispatch to." },
                 "agent_preset": { "type": "string", "description": "Optional agent preset name." },
@@ -135,7 +142,8 @@ public static class AgentCoordinationTools
     private static ToolDefinition WakeTool(Context ctx) => new()
     {
         Name = "agent_wake",
-        Description = "Wake a suspended or offline persistent agent and flush its offline mailbox.",
+        Description = "Wake a suspended or offline persistent agent by AgentId and flush its offline mailbox.",
+        Disclosure = CoordinationDisclosure,
         Parameters = ParseSchema("""
             {
               "type": "object",
@@ -172,7 +180,8 @@ public static class AgentCoordinationTools
     private static ToolDefinition SuspendTool(Context ctx) => new()
     {
         Name = "agent_suspend",
-        Description = "Suspend a live persistent agent, releasing its runtime handle while keeping its profile and session on disk.",
+        Description = "Suspend a live persistent agent by AgentId, releasing its runtime handle while keeping its profile and session on disk.",
+        Disclosure = CoordinationDisclosure,
         Parameters = ParseSchema("""
             {
               "type": "object",
@@ -210,7 +219,8 @@ public static class AgentCoordinationTools
     private static ToolDefinition MessageTool(Context ctx) => new()
     {
         Name = "agent_message",
-        Description = "Send an envelope to a target agent (live steer/followup or wake/offline delivery).",
+        Description = "Send an envelope to a persistent target AgentId across sessions or offline storage (use send_message for ephemeral in-session subagents).",
+        Disclosure = CoordinationDisclosure,
         Parameters = ParseSchema("""
             {
               "type": "object",
@@ -278,7 +288,8 @@ public static class AgentCoordinationTools
     private static ToolDefinition SubscribeTool(Context ctx, DisposeBag subscriptions) => new()
     {
         Name = "agent_subscribe",
-        Description = "Subscribe an agent to runtime lifecycle events emitted by another agent.",
+        Description = "Subscribe a persistent agent to runtime lifecycle events emitted by another AgentId.",
+        Disclosure = CoordinationDisclosure,
         Parameters = ParseSchema("""
             {
               "type": "object",
