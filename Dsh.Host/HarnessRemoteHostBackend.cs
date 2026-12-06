@@ -21,9 +21,9 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
     private readonly ExternalAgentSessions _agents;
     private readonly HarnessDecisionBridge _decisions;
     private readonly HarnessSessionTracker _tracker;
-    private readonly FabricRuntimeHost? _fabric;
+    private readonly FabricHostControl _fabricControl;
 
-    private HarnessRemoteHostBackend(HarnessApp app, AcpSessionServices services, HostPtySessions ptys, ExternalAgentSessions agents, FabricRuntimeHost? fabric)
+    private HarnessRemoteHostBackend(HarnessApp app, AcpSessionServices services, HostPtySessions ptys, ExternalAgentSessions agents, FabricHostControl fabricControl)
     {
         app.Ctx.SetOwn("hostBackendInProcess", true);
         Pending = services.Pending;
@@ -35,7 +35,7 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
             : null;
         _ptys = ptys;
         _agents = agents;
-        _fabric = fabric;
+        _fabricControl = fabricControl;
         _decisions = new HarnessDecisionBridge(app.Ctx, Pending);
         _tracker = new HarnessSessionTracker(app.Ctx, Sessions, Pending);
         _runtime = new HarnessRemoteRuntime(app, Sessions, Pending, _tracker);
@@ -67,15 +67,17 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
         var ptys = new HostPtySessions(sessions, ptyDaemon ?? HostPtyDaemon.Default(), app.Home.Root);
         await ptys.RestoreAsync(cancellationToken).ConfigureAwait(false);
         var agents = new ExternalAgentSessions(app.Ctx, services, ptys);
-        var fabric = await FabricRuntimeHost.TryStartAsync(fabricStateDirectory, cancellationToken).ConfigureAwait(false);
+        var safetyPolicySource = app.Ctx.Get<SafetyPolicySource>(SafetyPolicySource.ServiceName, false);
+        var fabricControl = new FabricHostControl(fabricStateDirectory, () => safetyPolicySource?.Read().Safety);
+        app.Ctx.SetOwn(FabricHostControl.PropName, fabricControl);
+        await fabricControl.StartAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            return new HarnessRemoteHostBackend(app, services, ptys, agents, fabric);
+            return new HarnessRemoteHostBackend(app, services, ptys, agents, fabricControl);
         }
         catch
         {
-            if (fabric is not null)
-                await fabric.DisposeAsync().ConfigureAwait(false);
+            await fabricControl.DisposeAsync().ConfigureAwait(false);
             throw;
         }
     }
@@ -92,15 +94,15 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
     public IRemotePluginsBackend? Plugins { get; }
     public IRemoteNetworkBackend? Network { get; }
     public IRemoteEditorBackend? Editor { get; }
-    public FabricRuntimeHost? Fabric => _fabric;
+    public FabricHostControl FabricControl => _fabricControl;
+    public FabricRuntimeHost? Fabric => _fabricControl.Current;
 
     public Task<HostInfo> InfoAsync(CancellationToken cancellationToken) => Task.FromResult(_info);
 
     /** Stop notifications first; release decisions before agents; persist the registry after daemon owners detach. */
     public async ValueTask DisposeAsync()
     {
-        if (_fabric is not null)
-            await _fabric.DisposeAsync().ConfigureAwait(false);
+        await _fabricControl.DisposeAsync().ConfigureAwait(false);
         await Notifications.DisposeAsync().ConfigureAwait(false);
         _decisions.Dispose();
         Pending.Dispose();

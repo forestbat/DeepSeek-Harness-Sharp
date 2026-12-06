@@ -1,8 +1,10 @@
 using System.Collections.Concurrent;
+using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dsh.Agent;
 using Dsh.Boot;
+using Dsh.Fabric.Runtime;
 using Dsh.Llm;
 using Dsh.Fabric.Services;
 using Dsh.Runtime;
@@ -81,11 +83,19 @@ public sealed class FabricTools(string? defaultStateDirectory = null) : IDisposa
 
     private async Task<object?> CommandAsync(JsonElement arguments, ToolRunContext execution)
     {
-        var client = new FabricClient(ResolveStateDirectory(arguments, execution));
+        var stateDirectory = ResolveStateDirectory(arguments, execution);
+        var client = new FabricClient(stateDirectory);
         var command = JsonNode.Parse(arguments.GetProperty("command").GetRawText())!.AsObject();
         if (command["operation"]?.GetValue<string>() == "space_invite" && command["output_path"] is JsonValue path)
             await SafetyFileAccess.AuthorizeAsync(path.GetValue<string>(), "write", execution, execution.Signal);
-        return await client.CallAsync(command, execution.Signal);
+        try
+        {
+            return await client.CallAsync(command, execution.Signal);
+        }
+        catch (Exception error) when (error is IOException or TimeoutException or SocketException)
+        {
+            throw EnrichConnectionException(error, stateDirectory, execution);
+        }
     }
 
     private async Task<object?> OpenAsync(JsonElement arguments, ToolRunContext execution)
@@ -99,10 +109,11 @@ public sealed class FabricTools(string? defaultStateDirectory = null) : IDisposa
                 throw new InvalidOperationException("Close an existing Fabric session before opening another.");
             _opening++;
         }
+        var stateDirectory = ResolveStateDirectory(arguments, execution);
         try
         {
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(execution.Signal, _lifetime.Token);
-            var client = new FabricClient(ResolveStateDirectory(arguments, execution));
+            var client = new FabricClient(stateDirectory);
             var session = await FabricServiceSession.OpenAsync(client,
                 arguments.GetProperty("target").GetString()!, arguments.GetProperty("service").GetString()!,
                 arguments.GetProperty("request_id").GetString()!, JsonNode.Parse(arguments.GetProperty("body").GetRawText())!, linked.Token);
@@ -115,6 +126,10 @@ public sealed class FabricTools(string? defaultStateDirectory = null) : IDisposa
                 }
             await session.DisposeAsync();
             throw new ObjectDisposedException(nameof(FabricTools));
+        }
+        catch (Exception error) when (error is IOException or TimeoutException or SocketException)
+        {
+            throw EnrichConnectionException(error, stateDirectory, execution);
         }
         finally { lock (_lifecycleGate) _opening--; }
     }
@@ -196,7 +211,8 @@ public sealed class FabricTools(string? defaultStateDirectory = null) : IDisposa
 
     private async Task<object?> TransferAsync(JsonElement arguments, ToolRunContext execution)
     {
-        var client = new FabricClient(ResolveStateDirectory(arguments, execution));
+        var stateDirectory = ResolveStateDirectory(arguments, execution);
+        var client = new FabricClient(stateDirectory);
         var endpoint = arguments.GetProperty("target").GetString()!;
         var remote = arguments.GetProperty("remote_path").GetString()!;
         var local = Path.GetFullPath(arguments.GetProperty("local_path").GetString()!, execution.Agent?.Session.WorkingDirectory ?? Environment.CurrentDirectory);
@@ -216,13 +232,51 @@ public sealed class FabricTools(string? defaultStateDirectory = null) : IDisposa
             foreach (var path in new[] { partial, $"{partial}.meta" })
                 await SafetyFileAccess.AuthorizeAsync(path, "read", execution, execution.Signal);
         }
-        return direction switch
+        try
         {
-            "upload" => await FabricFileTransfer.UploadAsync(client, endpoint, remote, local, requestId, replace, cancellationToken: execution.Signal),
-            "download" => await FabricFileTransfer.DownloadAsync(client, endpoint, remote, local, requestId, replace,
-                !arguments.TryGetProperty("resume", out var resume) || resume.GetBoolean(), cancellationToken: execution.Signal),
-            _ => throw new ArgumentException("Unknown transfer direction."),
-        };
+            return direction switch
+            {
+                "upload" => await FabricFileTransfer.UploadAsync(client, endpoint, remote, local, requestId, replace, cancellationToken: execution.Signal),
+                "download" => await FabricFileTransfer.DownloadAsync(client, endpoint, remote, local, requestId, replace,
+                    !arguments.TryGetProperty("resume", out var resume) || resume.GetBoolean(), cancellationToken: execution.Signal),
+                _ => throw new ArgumentException("Unknown transfer direction."),
+            };
+        }
+        catch (Exception error) when (error is IOException or TimeoutException or SocketException)
+        {
+            throw EnrichConnectionException(error, stateDirectory, execution);
+        }
+    }
+
+    private Exception EnrichConnectionException(Exception error, string stateDirectory, ToolRunContext execution)
+    {
+        var control = (execution.Agent?.Ctx ?? _context)?.GetProp(FabricHostControl.PropName) as FabricHostControl;
+        if (control is null)
+            return error;
+
+        try
+        {
+            if (!string.Equals(control.StateDirectory, Path.GetFullPath(stateDirectory), StringComparison.OrdinalIgnoreCase))
+                return error;
+        }
+        catch (ArgumentException)
+        {
+            return error;
+        }
+
+        var parts = new List<string> { $"host_state={control.State}" };
+        if (control.Diagnostic is { } diagnostic)
+        {
+            parts.Add($"transport={diagnostic.Mode}");
+            if (!string.IsNullOrWhiteSpace(diagnostic.Error))
+                parts.Add($"startup_error={diagnostic.Error}");
+            if (!string.IsNullOrWhiteSpace(diagnostic.Remediation))
+                parts.Add($"remediation={diagnostic.Remediation}");
+        }
+        var suffix = $" ({string.Join(", ", parts)})";
+        return error is FabricProtocolException protocolError
+            ? new FabricProtocolException(protocolError.Error, $"{protocolError.Remediation ?? protocolError.Message}{suffix}")
+            : new IOException($"{error.Message}{suffix}", error);
     }
 
     private static ToolDefinition Define(string name, string description, string properties, string[] required,
