@@ -37,6 +37,7 @@ public class AskUserToolTests
         }
 
         public SessionId Id { get; } = session.Id;
+        public AgentId AgentId { get; } = session.Header.AgentId ?? AgentId.FromSession(session.Id);
         public Session Session { get; } = session;
         public ScopeKey ScopeKey { get; } = new();
         public Context Ctx { get; } = ctx;

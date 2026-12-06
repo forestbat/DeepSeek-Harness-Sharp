@@ -516,4 +516,212 @@ public sealed class AgentIdentityMessagingTests : IDisposable
         var subscribed = await V050TestHelpers.ExecuteToolAsync(harness.Tools, "agent_subscribe", $$"""{"publisher_agent_id":{{JsonSerializer.Serialize(spawnedId)}},"kinds":["TurnCompleted"]}""");
         Assert.Equal(spawnedId, subscribed.GetProperty("publisherAgentId").GetString());
     }
+
+    [Fact]
+    public async Task AgentCoordinationTools_UseProgressiveDisclosureAndDisambiguateFromSubagent()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var ctx = new Context();
+        ctx.SetOwn(ToolDisclosureSwitch.PropName, true);
+        _ = new SessionStore(ctx);
+        var prompt = new SystemPrompt(ctx, new SystemPromptConfig { IncludeHarnessIdentity = false });
+        var tools = new ToolRuntime(ctx);
+        _ = new LlmRuntime(ctx);
+        _ = new SessionProjectionRegistry(ctx);
+        var agents = new AgentRegistry(ctx);
+        _ = new AgentLoop(ctx);
+        using var reg = AgentCoordinationTools.Register(ctx);
+
+        var handle = await agents.Create(new CreateAgentOptions(), ct);
+        using var ownership = handle.Dispose;
+
+        string[] coordinationTools =
+        [
+            "agent_targets",
+            "agent_spawn",
+            "agent_wake",
+            "agent_suspend",
+            "agent_message",
+            "agent_subscribe",
+        ];
+
+        foreach (var toolName in coordinationTools)
+        {
+            var def = tools.Get(toolName);
+            Assert.NotNull(def);
+            Assert.NotNull(def.Disclosure);
+            Assert.Equal("agent_coordination", def.Disclosure.Group);
+            Assert.False(def.Disclosure.DefaultVisible);
+        }
+
+        Assert.Contains("subagent", tools.Get("agent_spawn")!.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("send_message", tools.Get("agent_message")!.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("list_agents", tools.Get("agent_targets")!.Description, StringComparison.OrdinalIgnoreCase);
+
+        var before = (await prompt.Assemble(new AssembleContext { Agent = handle.Agent })).Tools.Select(t => t.Name).ToList();
+        Assert.Contains(ToolRuntime.RouterToolName, before);
+        foreach (var toolName in coordinationTools)
+            Assert.DoesNotContain(toolName, before);
+
+        var routerResult = await tools.Execute(new ToolExecutionInput
+        {
+            CallId = ToolCallId.Create("call-router-open"),
+            Name = ToolRuntime.RouterToolName,
+            Arguments = JsonDocument.Parse("""{"group":"agent_coordination"}""").RootElement,
+            Agent = handle.Agent,
+            Signal = ct,
+        });
+        Assert.False(routerResult.IsError);
+
+        var after = (await prompt.Assemble(new AssembleContext { Agent = handle.Agent })).Tools.Select(t => t.Name).ToList();
+        foreach (var toolName in coordinationTools)
+            Assert.Contains(toolName, after);
+    }
+
+    private sealed class NeverCompletingExecutionHandle(AgentId agentId) : IAgentExecutionHandle
+    {
+        public AgentId AgentId { get; } = agentId;
+        public SessionId? SessionId => null;
+        public AgentBackendKind BackendKind => AgentBackendKind.Local;
+        public string TargetId => LocalAgentExecutionBackend.LocalTargetId;
+
+        public Task<AgentExecutionSnapshot> SendAsync(
+            string message,
+            AgentMessageIntent intent = AgentMessageIntent.Task,
+            MessagePrincipal? sender = null,
+            CancellationToken cancellationToken = default)
+            => GetStatusAsync(cancellationToken);
+
+        public Task<AgentExecutionSnapshot> GetStatusAsync(CancellationToken cancellationToken = default)
+            => Task.FromResult(new AgentExecutionSnapshot(
+                AgentId,
+                SessionId,
+                BackendKind,
+                TargetId,
+                AgentLifecycleState.Active,
+                "still running",
+                Completed: false));
+
+        public Task CancelAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    [Fact]
+    public async Task ExecutionHandlePolling_DefaultTimeoutAndExplicitTimeout_ThrowTimeoutException()
+    {
+        Assert.Equal(TimeSpan.FromSeconds(120), AgentExecutionHandlePolling.DefaultWaitTimeout);
+        var handle = new NeverCompletingExecutionHandle(AgentId.Create("timeout-agent"));
+        await Assert.ThrowsAsync<TimeoutException>(() => AgentExecutionHandlePolling.PollUntilCompletedAsync(
+            handle,
+            timeout: TimeSpan.FromMilliseconds(35),
+            initialDelayMs: 10,
+            maxDelayMs: 15,
+            cancellationToken: TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task TurnAttributionTrustLevel_ExplicitRank_StickyExternalTaintAndNextTurnReset()
+    {
+        Assert.Equal(0, MessageTrustLevel.OwnerHuman.RestrictivenessRank());
+        Assert.Equal(1, MessageTrustLevel.DelegatedHuman.RestrictivenessRank());
+        Assert.Equal(2, MessageTrustLevel.TrustedPeerAgent.RestrictivenessRank());
+        Assert.Equal(3, MessageTrustLevel.ExternalAgent.RestrictivenessRank());
+        Assert.Equal(3, ((MessageTrustLevel)999).RestrictivenessRank());
+        Assert.True(((MessageTrustLevel)999).IsAtLeastAsRestrictiveAs(MessageTrustLevel.ExternalAgent));
+        Assert.True(MessageTrustLevel.ExternalAgent.IsAtLeastAsRestrictiveAs(MessageTrustLevel.OwnerHuman));
+        Assert.False(MessageTrustLevel.OwnerHuman.IsAtLeastAsRestrictiveAs(MessageTrustLevel.ExternalAgent));
+
+        var outsideDir = Path.Combine(_root, "q6-outside");
+        Directory.CreateDirectory(outsideDir);
+        var taintedAttemptTarget = Path.Combine(outsideDir, "tainted-blocked.txt");
+        var cleanNextTurnTarget = Path.Combine(outsideDir, "next-turn-allowed.txt");
+
+        var llmCall = 0;
+        var ct = TestContext.Current.CancellationToken;
+        await using var server = await V050MockDeepSeekServer.StartAsync(_ =>
+        {
+            var step = Interlocked.Increment(ref llmCall);
+            return step switch
+            {
+                1 => V050TestHelpers.ToolCallSse("call-hold", "hold_and_verify_attribution", "{}"),
+                2 => V050TestHelpers.ToolCallSse("call-write-tainted", WriteTool.ToolName, JsonSerializer.Serialize(new { file_path = taintedAttemptTarget, content = "blocked" })),
+                3 => V050TestHelpers.TextSse("tainted turn ended"),
+                4 => V050TestHelpers.ToolCallSse("call-write-owner", WriteTool.ToolName, JsonSerializer.Serialize(new { file_path = cleanNextTurnTarget, content = "allowed" })),
+                _ => V050TestHelpers.TextSse("owner turn ended"),
+            };
+        }, ct);
+
+        using var harness = new V050AgentRuntimeHarness(_root, server.BaseUrl);
+        await File.WriteAllTextAsync(
+            harness.Home.SettingsFile,
+            "safety:\n  autoApprove: true\n  whitelist:\n    allow_probe:\n      tool: hold_and_verify_attribution\n",
+            ct);
+        _ = new SafetyPolicySource(harness.Ctx, HarnessSettings.CreatePolicyReader(harness.Home, HarnessSettings.Load(harness.Home)));
+        _ = ApprovalService.Register(harness.Ctx);
+        harness.Track(WriteTool.Register(harness.Ctx));
+
+        var targetProfile = await harness.Manager.CreateAsync(
+            new AgentProfileRegistration("taint-agent", Cwd: harness.WorkspaceDir, Options: new AgentOptions("test-provider", "test-model")),
+            ct);
+        var agent = await harness.Manager.WakeAsync(targetProfile.AgentId, ct);
+        var loopAgent = Assert.IsType<AgentLoopAgent>(agent);
+
+        MessageTrustLevel? taskRunTrust = null;
+        MessageTrustLevel? fallbackTrustWithoutAsyncLocal = null;
+        var holdEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseHold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        harness.Track(harness.Tools.Register(new ToolDefinition
+        {
+            Name = "hold_and_verify_attribution",
+            Description = "Verifies async-local flow and injects an OwnerHuman mid-turn steer.",
+            Parameters = new JsonObject { ["type"] = "object", ["properties"] = new JsonObject() },
+            Output = new ToolOutputDefinition(
+                new JsonObject { ["type"] = "object", ["properties"] = new JsonObject { ["ok"] = new JsonObject { ["type"] = "boolean" } } },
+                (_, value) => [new TextBlock(value.GetRawText())]),
+            Execute = async (_, _) =>
+            {
+                taskRunTrust = await Task.Run(() => AgentTurnAttribution.Current?.TrustLevel, ct);
+                using (AgentTurnAttribution.Enter(null))
+                {
+                    fallbackTrustWithoutAsyncLocal = AgentTurnAttribution.MostRestrictiveWith(loopAgent.ActiveTurnAttribution)?.TrustLevel;
+                }
+                holdEntered.TrySetResult();
+                await releaseHold.Task.WaitAsync(AsyncTimeout, ct);
+                return JsonSerializer.SerializeToElement(new { ok = true }, DshJson.Options);
+            },
+        }));
+
+        using var deny = ApprovalAnswerers.DenyAll(harness.Ctx);
+
+        // Turn 1 starts from ExternalAgent and receives a mid-turn OwnerHuman steer before step 2.
+        var externalSender = new MessagePrincipal(PrincipalKind.ExternalChannel, "ext-1", "External");
+        var ownerSender = new MessagePrincipal(PrincipalKind.Human, "owner-1", "Owner");
+        var firstTurn = await harness.Bus.SendAsync(
+            new AgentEnvelope("env-q6-ext", targetProfile.AgentId, null, externalSender, MessageTrustLevel.ExternalAgent, AgentMessageIntent.Task, "step 1"),
+            ct);
+        Assert.Equal(AgentDeliveryStatus.DeliveredLive, firstTurn.Status);
+
+        await holdEntered.Task.WaitAsync(AsyncTimeout, ct);
+        var midTurnSteer = await harness.Bus.SendAsync(
+            new AgentEnvelope("env-q6-steer-owner", targetProfile.AgentId, null, ownerSender, MessageTrustLevel.OwnerHuman, AgentMessageIntent.Steer, "now owner"),
+            ct);
+        Assert.Equal(AgentDeliveryStatus.DeliveredLive, midTurnSteer.Status);
+        releaseHold.TrySetResult();
+        await agent.WhenIdle().WaitAsync(AsyncTimeout, ct);
+
+        Assert.Equal(MessageTrustLevel.ExternalAgent, taskRunTrust);
+        Assert.Equal(MessageTrustLevel.ExternalAgent, fallbackTrustWithoutAsyncLocal);
+        Assert.False(File.Exists(taintedAttemptTarget));
+        Assert.Null(loopAgent.ActiveTurnAttribution);
+
+        // Turn 2 starts fresh from OwnerHuman; taint must not carry across turns.
+        var secondTurn = await harness.Bus.SendAsync(
+            new AgentEnvelope("env-q6-owner", targetProfile.AgentId, null, ownerSender, MessageTrustLevel.OwnerHuman, AgentMessageIntent.Task, "turn 2 owner write"),
+            ct);
+        Assert.Equal(AgentDeliveryStatus.DeliveredLive, secondTurn.Status);
+        await agent.WhenIdle().WaitAsync(AsyncTimeout, ct);
+
+        Assert.True(File.Exists(cleanNextTurnTarget));
+    }
 }
