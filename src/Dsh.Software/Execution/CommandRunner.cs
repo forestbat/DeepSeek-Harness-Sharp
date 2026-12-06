@@ -72,7 +72,43 @@ public sealed class ProcessCommandRunner : ISoftwareCommandRunner, IDisposable
     public async Task<CommandOutput> CaptureAsync(string command, SoftwareFacts facts, string effectivePath,
         TimeSpan timeout, CancellationToken cancellationToken)
     {
-        var startInfo = CreateStartInfo(command, facts, effectivePath, Directory.Exists(facts.HomeDir) ? facts.HomeDir : Path.GetTempPath());
+        var workingDir = Directory.Exists(facts.HomeDir) ? facts.HomeDir : Path.GetTempPath();
+        if (SoftwareShell.TryParseSimpleCommand(command, facts.Os) is { } simple)
+        {
+            var resolved = SoftwareShell.Which(simple.Executable, effectivePath, facts.Os);
+            if (resolved is null)
+                return new CommandOutput(127, "", $"{simple.Executable}: not found");
+
+            var ext = Path.GetExtension(resolved);
+            var isCmdBatch = facts.Os == "windows" &&
+                (ext.Equals(".cmd", StringComparison.OrdinalIgnoreCase) || ext.Equals(".bat", StringComparison.OrdinalIgnoreCase));
+            var isPowerShellScript = facts.Os == "windows" && ext.Equals(".ps1", StringComparison.OrdinalIgnoreCase);
+
+            if (!isPowerShellScript)
+            {
+                var fastStartInfo = CreateBaseStartInfo(facts, effectivePath, workingDir);
+                if (isCmdBatch)
+                    ConfigureCmdBatchStartInfo(fastStartInfo, resolved, effectivePath, simple.Arguments);
+                else
+                    ConfigureDirectStartInfo(fastStartInfo, resolved, simple.Arguments);
+
+                try
+                {
+                    return await RunCaptureStartInfoAsync(fastStartInfo, timeout, cancellationToken).ConfigureAwait(false);
+                }
+                catch (System.ComponentModel.Win32Exception) when (!isCmdBatch)
+                {
+                }
+            }
+        }
+
+        var startInfo = CreateStartInfo(command, facts, effectivePath, workingDir);
+        return await RunCaptureStartInfoAsync(startInfo, timeout, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<CommandOutput> RunCaptureStartInfoAsync(
+        ProcessStartInfo startInfo, TimeSpan timeout, CancellationToken cancellationToken)
+    {
         using var process = Process.Start(startInfo)
             ?? throw new InvalidOperationException("Failed to start shell process.");
         process.StandardInput.Close();
@@ -237,6 +273,13 @@ public sealed class ProcessCommandRunner : ISoftwareCommandRunner, IDisposable
 
     private static ProcessStartInfo CreateStartInfo(string command, SoftwareFacts facts, string effectivePath, string workingDirectory)
     {
+        var startInfo = CreateBaseStartInfo(facts, effectivePath, workingDirectory);
+        SoftwareShell.ConfigureShellCommand(startInfo, command, facts.Os);
+        return startInfo;
+    }
+
+    private static ProcessStartInfo CreateBaseStartInfo(SoftwareFacts facts, string effectivePath, string workingDirectory)
+    {
         var startInfo = new ProcessStartInfo
         {
             UseShellExecute = false,
@@ -255,8 +298,25 @@ public sealed class ProcessCommandRunner : ISoftwareCommandRunner, IDisposable
         startInfo.Environment["DSH_SOFTWARE_STATE_DIR"] = facts.StateDir;
         if (!string.IsNullOrWhiteSpace(facts.HomeDir))
             startInfo.Environment["HOME"] = facts.HomeDir;
-        SoftwareShell.ConfigureShellCommand(startInfo, command, facts.Os);
         return startInfo;
+    }
+
+    private static void ConfigureDirectStartInfo(ProcessStartInfo startInfo, string resolvedPath, IReadOnlyList<string> arguments)
+    {
+        startInfo.FileName = resolvedPath;
+        foreach (var arg in arguments)
+            startInfo.ArgumentList.Add(arg);
+    }
+
+    private static void ConfigureCmdBatchStartInfo(
+        ProcessStartInfo startInfo, string resolvedPath, string effectivePath, IReadOnlyList<string> arguments)
+    {
+        startInfo.FileName = SoftwareShell.Which("cmd.exe", effectivePath, "windows") ?? "cmd.exe";
+        StringBuilder cmdLine = new();
+        cmdLine.Append('"').Append(resolvedPath).Append('"');
+        foreach (var arg in arguments)
+            cmdLine.Append(' ').Append(arg);
+        startInfo.Arguments = $"/d /s /c \"{cmdLine}\"";
     }
 
     private static IReadOnlyList<string> CollectSecrets(IDictionary<string, string?> environment)

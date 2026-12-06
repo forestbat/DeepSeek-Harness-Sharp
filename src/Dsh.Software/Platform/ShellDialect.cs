@@ -3,10 +3,43 @@ using System.Text;
 
 namespace Dsh.Software.Platform;
 
+public readonly record struct SimpleCommand(string Executable, IReadOnlyList<string> Arguments);
+
 /** Cross-platform shell invocation, quoting, HOME expansion, and PATH executable resolution. */
 public static class SoftwareShell
 {
-    private static readonly string[] WindowsPathExts = [".exe", ".cmd", ".bat", ".ps1"];
+    private static readonly string[] WindowsPathExts = [".exe", ".cmd", ".bat", ".com", ".ps1"];
+    private static readonly HashSet<string> ShellBuiltinNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "command", "test", "[", "type", "which", "where", "source", ".",
+        "export", "unset", "eval", "exec", "if", "for", "while",
+        "Get-Command", "Test-Path", "cmd", "cmd.exe", "pwsh", "pwsh.exe",
+        "powershell", "powershell.exe", "bash", "bash.exe", "sh",
+    };
+
+    public static SimpleCommand? TryParseSimpleCommand(string command, string os)
+    {
+        if (string.IsNullOrWhiteSpace(command))
+            return null;
+
+        foreach (var ch in command)
+        {
+            if (ch is '|' or '&' or ';' or '>' or '<' or '$' or '(' or ')' or '`'
+                or '\'' or '"' or '\n' or '\r' or '*' or '?' or '~' or '='
+                or '{' or '}' or '%' or '^')
+            {
+                return null;
+            }
+            if (os != "windows" && ch == '\\')
+                return null;
+        }
+
+        var tokens = command.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
+        if (tokens.Length == 0 || ShellBuiltinNames.Contains(tokens[0]))
+            return null;
+
+        return new SimpleCommand(tokens[0], tokens[1..]);
+    }
 
     public static string ExpandHome(string path, string homeDir)
     {
@@ -77,7 +110,7 @@ public static class SoftwareShell
 
         void AddDir(string raw)
         {
-            var trimmed = raw.Trim();
+            var trimmed = raw.Trim().Trim('"');
             if (trimmed.Length == 0)
                 return;
             var expanded = ExpandHome(trimmed, homeDir);
@@ -106,8 +139,11 @@ public static class SoftwareShell
 
         var effectivePath = pathValue ?? Environment.GetEnvironmentVariable("PATH") ?? "";
         var sep = resolvedOs == "windows" ? ';' : ':';
-        foreach (var dir in effectivePath.Split(sep, StringSplitOptions.RemoveEmptyEntries))
+        foreach (var rawDir in effectivePath.Split(sep, StringSplitOptions.RemoveEmptyEntries))
         {
+            var dir = rawDir.Trim().Trim('"');
+            if (dir.Length == 0)
+                continue;
             var candidate = ResolveCandidateFile(Path.Combine(dir, command), resolvedOs);
             if (candidate is not null)
                 return candidate;
@@ -142,7 +178,10 @@ public static class SoftwareShell
     }
 
     private static bool HasExecutableExtension(string path)
-        => Path.HasExtension(path);
+    {
+        var ext = Path.GetExtension(path);
+        return WindowsPathExts.Any(candidate => candidate.Equals(ext, StringComparison.OrdinalIgnoreCase));
+    }
 
     private static bool IsSafeBarePosix(string value)
     {
