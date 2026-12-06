@@ -10,7 +10,7 @@ using Dsh.Gui.Views;
 namespace Dsh.Tests;
 
 [Collection(GuiSerialCollection.CollectionName)]
-public sealed class Ma2aNavigationTests
+public sealed class FabricNavigationTests
 {
     [Fact]
     public async Task MachinesPage_KeepsOneNativeConsoleAcrossTabChangesAndReopening()
@@ -52,8 +52,9 @@ public sealed class Ma2aNavigationTests
                 tabs.SelectedIndex = 1;
                 Render(window);
                 Assert.Equal(1, machinesPage.SelectedTabIndex);
-                var nativeView = VisibleView<Ma2aView>(tabs);
-                var console = Assert.IsType<Ma2aViewModel>(nativeView.DataContext);
+                var nativeView = VisibleView<FabricView>(tabs);
+                var console = Assert.IsType<FabricViewModel>(nativeView.DataContext);
+                Assert.Equal(environment.App.Home.FabricPath, console.StateDirectory);
                 var connect = nativeView.GetVisualDescendants().OfType<Button>().Single(button => Equals(button.Content, "连接"));
                 Assert.Same(console.ConnectCommand, connect.Command);
                 var directory = Path.Combine(environment.App.Home.Root, "native-runtime");
@@ -67,16 +68,16 @@ public sealed class Ma2aNavigationTests
                 Assert.Same(workspace.Machines, VisibleView<MachinesView>(tabs).DataContext);
                 tabs.SelectedIndex = 1;
                 Render(window);
-                Assert.Same(console, VisibleView<Ma2aView>(tabs).DataContext);
+                Assert.Same(console, VisibleView<FabricView>(tabs).DataContext);
                 Assert.Same(originalClient, workspace.Fleet.Client);
 
-                var shownConsole = VisibleView<Ma2aView>(tabs);
+                var shownConsole = VisibleView<FabricView>(tabs);
                 viewModel.ShowChatCommand.Execute(null);
                 Render(window);
                 Assert.False(shownConsole.IsAttachedToVisualTree() && shownConsole.IsEffectivelyVisible);
                 openMachines.Execute(machinesEntry.CommandParameter);
                 Render(window);
-                Assert.Same(console, VisibleView<Ma2aView>(MachinesTabs(window)).DataContext);
+                Assert.Same(console, VisibleView<FabricView>(MachinesTabs(window)).DataContext);
 
                 viewModel.ShowDashboardCommand.Execute(null);
                 Render(window);
@@ -85,7 +86,7 @@ public sealed class Ma2aNavigationTests
                 Render(window);
                 var reopened = MachinesTabs(window);
                 Assert.Equal(1, reopened.SelectedIndex);
-                var consoleView = VisibleView<Ma2aView>(reopened);
+                var consoleView = VisibleView<FabricView>(reopened);
                 Assert.Same(console, consoleView.DataContext);
                 Assert.Equal(directory, StateDirectoryBox(consoleView).Text);
                 Assert.Same(originalClient, workspace.Fleet.Client);
@@ -98,7 +99,7 @@ public sealed class Ma2aNavigationTests
             }
 
             Assert.Null(workspace.PageContent);
-            Assert.DoesNotContain(window.GetVisualDescendants().OfType<Ma2aView>(), view => view.IsAttachedToVisualTree());
+            Assert.DoesNotContain(window.GetVisualDescendants().OfType<FabricView>(), view => view.IsAttachedToVisualTree());
         });
 
     private static TabControl MachinesTabs(MainWindow window) => window.GetVisualDescendants()
@@ -107,8 +108,8 @@ public sealed class Ma2aNavigationTests
     private static T VisibleView<T>(Control parent) where T : Control => parent.GetVisualDescendants()
         .OfType<T>().Single(view => view.IsEffectivelyVisible);
 
-    private static TextBox StateDirectoryBox(Ma2aView view) => view.GetVisualDescendants().OfType<TextBox>()
-        .Single(box => AutomationProperties.GetName(box) == "MA2A 状态目录");
+    private static TextBox StateDirectoryBox(FabricView view) => view.GetVisualDescendants().OfType<TextBox>()
+        .Single(box => AutomationProperties.GetName(box) == "Fabric 状态目录");
 
     private static void Render(MainWindow window)
     {

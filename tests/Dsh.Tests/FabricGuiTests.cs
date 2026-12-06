@@ -2,7 +2,11 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Ma2a.Services;
+using Dsh.Boot;
+using Dsh.Fabric;
+using Dsh.Fabric.Runtime;
+using Dsh.Fabric.Services;
+using Dsh.Host;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Threading;
@@ -13,7 +17,7 @@ using Dsh.Gui.Views;
 namespace Dsh.Tests;
 
 [Collection(GuiSerialCollection.CollectionName)]
-public sealed class Ma2aGuiTests
+public sealed class FabricGuiTests
 {
     [Theory]
     [InlineData(false)]
@@ -37,7 +41,7 @@ public sealed class Ma2aGuiTests
                 using var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
                 listener.Bind(new UnixDomainSocketEndPoint(socketPath));
                 listener.Listen(1);
-                using var model = new Ma2aViewModel { StateDirectory = directory };
+                using var model = new FabricViewModel { StateDirectory = directory };
                 var cancellationToken = TestContext.Current.CancellationToken;
                 var connecting = model.ConnectCommand.ExecuteAsync(null);
                 using var accepted = await listener.AcceptAsync(cancellationToken);
@@ -61,13 +65,13 @@ public sealed class Ma2aGuiTests
     {
         await HeadlessGui.RunAsync(() =>
         {
-            using var model = new Ma2aViewModel();
+            using var model = new FabricViewModel();
             model.SelectedGroup = "Agents / 任务";
             model.SelectedCommand = model.Commands.Single(command => command.Operation == "agent_define");
             var arguments = model.Fields.Single(field => field.Name == "args");
             arguments.AddItemCommand.Execute(null);
             arguments.Items[0].Text = "--stdio";
-            var view = new Ma2aView { DataContext = model };
+            var view = new FabricView { DataContext = model };
             var window = new Window { Content = view, Width = 1200, Height = 800 };
             try
             {
@@ -89,12 +93,11 @@ public sealed class Ma2aGuiTests
 
     [Theory]
     [InlineData("public_relay_configure", "url")]
-    [InlineData("private_relay_configure", "public_url")]
     public void RelayForms_EnforceRuntimeUrlByteLimit(string operation, string fieldName)
     {
         const int runtimeUrlLimit = 512;
         const string prefix = "https://relay.example/";
-        var field = Ma2aCommandCatalog.Commands.Single(command => command.Operation == operation)
+        var field = FabricCommandCatalog.Commands.Single(command => command.Operation == operation)
             .CreateFields().Single(field => field.Name == fieldName);
         field.Text = $"{prefix}{new string('a', runtimeUrlLimit - prefix.Length)}";
         Assert.Equal(field.Text, field.BuildValue()!.GetValue<string>());
@@ -106,7 +109,7 @@ public sealed class Ma2aGuiTests
     [Fact]
     public void NativeGrantForm_ProducesAllEightIndependentPermissions()
     {
-        using var model = new Ma2aViewModel();
+        using var model = new FabricViewModel();
         model.SelectedGroup = "Spaces / 授权";
         model.SelectedCommand = model.Commands.Single(command => command.Operation == "space_grant");
         model.Fields.Single(field => field.Name == "space_id").Text = new string('a', 64);
@@ -127,7 +130,7 @@ public sealed class Ma2aGuiTests
     [Fact]
     public void NativeForms_KeepUnusedExposureFieldsNull_AndRejectNoncanonicalIdentity()
     {
-        using var model = new Ma2aViewModel();
+        using var model = new FabricViewModel();
         model.SelectedGroup = "资源暴露 / 托管服务";
         model.SelectedCommand = model.Commands.Single(command => command.Operation == "service_expose");
         var space = model.Fields.Single(field => field.Name == "space_id");
@@ -143,7 +146,7 @@ public sealed class Ma2aGuiTests
     [Fact]
     public void NativeForms_ValidateNestedCollections_WithoutRawJsonInput()
     {
-        var command = Ma2aCommandCatalog.Commands.Single(command => command.Operation == "agent_task_submit");
+        var command = FabricCommandCatalog.Commands.Single(command => command.Operation == "agent_task_submit");
         var message = command.CreateFields().Single(field => field.Name == "message");
         var part = Assert.Single(message.Children.Single(field => field.Name == "parts").Items);
         part.Children.Single(field => field.Name == "content").Text = "Inspect the authorized root.";
@@ -160,10 +163,10 @@ public sealed class Ma2aGuiTests
     {
         await HeadlessGui.RunAsync(() =>
         {
-            using var model = new Ma2aViewModel();
+            using var model = new FabricViewModel();
             var expected = new[] { "agent", "exec", "files", "process", "proxy", "service", "shell", "transfer" };
             Assert.Equal(expected, model.Remote.Operations.Select(operation => operation.Family).Distinct().Order().ToArray());
-            var view = new Ma2aRemoteView { DataContext = model.Remote };
+            var view = new FabricRemoteView { DataContext = model.Remote };
             var window = new Window { Content = view, Width = 1200, Height = 800 };
             try
             {
@@ -187,11 +190,11 @@ public sealed class Ma2aGuiTests
     [InlineData("send")]
     public void RemoteAgentMessage_UsesTheNativeUtf8ByteBoundary(string name)
     {
-        var operation = Ma2aRemoteOperation.Create().Single(item => item.Family == "agent" && item.Name == name);
+        var operation = FabricRemoteOperation.Create().Single(item => item.Family == "agent" && item.Name == name);
         var message = operation.Fields.Single(field => field.Name == "message");
-        message.Text = new string('界', Ma2aServiceRequests.MaximumAgentMessageBytes / Encoding.UTF8.GetByteCount("界"));
+        message.Text = new string('界', FabricServiceRequests.MaximumAgentMessageBytes / Encoding.UTF8.GetByteCount("界"));
 
-        Assert.Equal(Ma2aServiceRequests.MaximumAgentMessageBytes, Encoding.UTF8.GetByteCount(message.BuildValue()!.GetValue<string>()));
+        Assert.Equal(FabricServiceRequests.MaximumAgentMessageBytes, Encoding.UTF8.GetByteCount(message.BuildValue()!.GetValue<string>()));
         message.Text += "a";
         Assert.Throws<InvalidOperationException>(() => message.BuildValue());
     }
@@ -199,9 +202,9 @@ public sealed class Ma2aGuiTests
     [Fact]
     public void HostedInlineBody_UsesTheNativeBinaryBoundary()
     {
-        var operation = Ma2aRemoteOperation.Create().Single(item => item.Family == "service" && item.Name == "call");
+        var operation = FabricRemoteOperation.Create().Single(item => item.Family == "service" && item.Name == "call");
         var body = operation.Fields.Single(field => field.Name == "body_hex");
-        body.Text = Convert.ToHexStringLower(new byte[Ma2aServiceRequests.MaximumHostedCallBodyBytes]);
+        body.Text = Convert.ToHexStringLower(new byte[FabricServiceRequests.MaximumHostedCallBodyBytes]);
         operation.Fields.Single(field => field.Name == "version").Number = 1;
         operation.Fields.Single(field => field.Name == "service").Text = "example";
         operation.Fields.Single(field => field.Name == "operation").Text = "echo";
@@ -219,7 +222,7 @@ public sealed class Ma2aGuiTests
     [InlineData(" ", "", false)]
     public void HostedInputFile_IsOptionalAndExclusiveWithInlineInput(string? path, string hex, bool valid)
     {
-        var operation = Ma2aRemoteOperation.Create().Single(item => item.Family == "service" && item.Name == "call");
+        var operation = FabricRemoteOperation.Create().Single(item => item.Family == "service" && item.Name == "call");
         var file = operation.Fields.Single(field => field.Name == "input_file");
         Assert.True(file.IsNullable && file.IsNull);
         file.Text = path ?? "";
@@ -232,7 +235,7 @@ public sealed class Ma2aGuiTests
         {
             var prepared = operation.Prepare();
             Assert.NotNull(prepared.Body);
-            Assert.NotNull(Assert.IsType<Ma2aServiceOperations.StreamIntent>(prepared.Intent).SendInputAsync);
+            Assert.NotNull(Assert.IsType<FabricServiceOperations.StreamIntent>(prepared.Intent).SendInputAsync);
         }
         else Assert.Throws<ArgumentException>(() => operation.Prepare());
     }
@@ -242,13 +245,13 @@ public sealed class Ma2aGuiTests
     [InlineData("process", "process stdin", "input", false)]
     public void StreamInput_PreservesPayloadsLargerThanOneNativeFrame(string family, string name, string fieldName, bool hex)
     {
-        var operation = Ma2aRemoteOperation.Create().Single(item => item.Family == family && item.Name == name);
+        var operation = FabricRemoteOperation.Create().Single(item => item.Family == family && item.Name == name);
         var field = operation.Fields.Single(item => item.Name == fieldName);
-        var payload = new string('界', Ma2aServiceSession.MaximumDataLength);
+        var payload = new string('界', FabricServiceSession.MaximumDataLength);
         field.Text = hex ? Convert.ToHexStringLower(Encoding.UTF8.GetBytes(payload)) : payload;
 
         Assert.Equal(field.Text, field.BuildValue()!.GetValue<string>());
-        Assert.True(Encoding.UTF8.GetByteCount(payload) > Ma2aServiceSession.MaximumDataLength);
+        Assert.True(Encoding.UTF8.GetByteCount(payload) > FabricServiceSession.MaximumDataLength);
     }
 
     [Theory]
@@ -264,12 +267,12 @@ public sealed class Ma2aGuiTests
     [InlineData("transfer", "upload", "path")]
     public void RemotePaths_KeepTheRootAndSeparatorsOutsideTheComponentByteBudget(string family, string name, string fieldName)
     {
-        var operation = Ma2aRemoteOperation.Create().Single(item => item.Family == family && item.Name == name);
+        var operation = FabricRemoteOperation.Create().Single(item => item.Family == family && item.Name == name);
         var field = operation.Fields.Single(item => item.Name == fieldName);
         field.Text = $"{new string('a', 64)}:/{string.Join('/', Enumerable.Repeat(new string('b', 64), 64))}";
 
-        Assert.Equal(Ma2aServiceRequests.MaximumRemotePathTextBytes, Encoding.UTF8.GetByteCount(field.BuildValue()!.GetValue<string>()));
-        Assert.NotNull(Ma2aServiceRequests.Path(field.Text));
+        Assert.Equal(FabricServiceRequests.MaximumRemotePathTextBytes, Encoding.UTF8.GetByteCount(field.BuildValue()!.GetValue<string>()));
+        Assert.NotNull(FabricServiceRequests.Path(field.Text));
         field.Text += "b";
         Assert.Throws<InvalidOperationException>(() => field.BuildValue());
     }
@@ -277,11 +280,11 @@ public sealed class Ma2aGuiTests
     [Fact]
     public void FilesRead_PreservesTheNativeZeroLengthRequest()
     {
-        var operation = Ma2aRemoteOperation.Create().Single(item => item.Family == "files" && item.Name == "read");
+        var operation = FabricRemoteOperation.Create().Single(item => item.Family == "files" && item.Name == "read");
         var length = operation.Fields.Single(field => field.Name == "length");
         operation.Fields.Single(field => field.Name == "path").Text = "data:/file";
-        Assert.Equal((ulong)Ma2aServiceRequests.MaximumInlineFileBytes, length.BuildValue()!.GetValue<ulong>());
-        length.Number = Ma2aServiceRequests.MaximumInlineFileBytes + 1;
+        Assert.Equal((ulong)FabricServiceRequests.MaximumInlineFileBytes, length.BuildValue()!.GetValue<ulong>());
+        length.Number = FabricServiceRequests.MaximumInlineFileBytes + 1;
         Assert.Throws<InvalidOperationException>(() => length.BuildValue());
         length.Number = 0;
 
@@ -293,13 +296,13 @@ public sealed class Ma2aGuiTests
     [InlineData(true)]
     public void ProcessAttach_UsesTheRequestedStdinModeForBothTheWireAndTerminal(bool enableInput)
     {
-        var operation = Ma2aRemoteOperation.Create().Single(item => item.Family == "process" && item.Name == "process attach");
+        var operation = FabricRemoteOperation.Create().Single(item => item.Family == "process" && item.Name == "process attach");
         operation.Fields.Single(field => field.Name == "process_id").Text = new string('1', 32);
         operation.Fields.Single(field => field.Name == "stdin").Checked = enableInput;
 
         var prepared = operation.Prepare();
 
-        var terminal = Assert.IsType<Ma2aServiceOperations.TerminalIntent>(prepared.Intent);
+        var terminal = Assert.IsType<FabricServiceOperations.TerminalIntent>(prepared.Intent);
         Assert.Equal(enableInput, terminal.AllowsInput);
         Assert.Equal(enableInput, prepared.Body![3]!.GetValue<bool>());
         Assert.False(terminal.SupportsResize);
@@ -311,7 +314,7 @@ public sealed class Ma2aGuiTests
     [InlineData("agent", "artifact")]
     public void LocalTransferPaths_AreValidatedByTheLocalFilesystem(string family, string name)
     {
-        var operation = Ma2aRemoteOperation.Create().Single(item => item.Family == family && item.Name == name);
+        var operation = FabricRemoteOperation.Create().Single(item => item.Family == family && item.Name == name);
         var field = operation.Fields.Single(item => item.Name == "local_path");
         field.Text = new string('p', 4097);
 
@@ -322,7 +325,7 @@ public sealed class Ma2aGuiTests
     public void ResultTree_RetainsDistinctConnectivityAndAuthorizationFields()
     {
         using var value = JsonDocument.Parse("""{"connections":[{"state":"connected"}],"spaces":[{"files_read":false}],"reachability":{"direct":true}}""");
-        var nodes = Ma2aResultNode.ChildrenOf(value.RootElement);
+        var nodes = FabricResultNode.ChildrenOf(value.RootElement);
 
         Assert.Equal(["connections", "spaces", "reachability"], nodes.Select(node => node.Label));
         Assert.Equal("state: connected", Assert.Single(Assert.Single(nodes[0].Children).Children).Label);
@@ -335,8 +338,8 @@ public sealed class Ma2aGuiTests
         using var snapshot = JsonDocument.Parse("""{"peer_status":[{"peer_name":"peer \"A\"\nready"},true,false,null,18446744073709551615,[]]}""");
         var response = new JsonArray(new JsonObject { ["peer_name"] = "peer \"A\"\nready" }, true, false, null, ulong.MaxValue, new JsonArray());
         var responseBody = new JsonObject { ["peer_status"] = response };
-        var snapshotTree = Assert.Single(Ma2aResultNode.ChildrenOf(snapshot.RootElement));
-        var responseTree = Assert.Single(Ma2aResultNode.ChildrenOf(responseBody));
+        var snapshotTree = Assert.Single(FabricResultNode.ChildrenOf(snapshot.RootElement));
+        var responseTree = Assert.Single(FabricResultNode.ChildrenOf(responseBody));
 
         Assert.Equal("peer status", snapshotTree.Label);
         Assert.Equal(["[0]", "[1]: True", "[2]: False", "[3]: ", "[4]: 18446744073709551615", "[5]"],
@@ -346,7 +349,7 @@ public sealed class Ma2aGuiTests
         Assert.True(snapshotTree.HasSameContent(responseTree));
 
         response[1] = false;
-        Assert.False(snapshotTree.HasSameContent(Assert.Single(Ma2aResultNode.ChildrenOf(responseBody))));
+        Assert.False(snapshotTree.HasSameContent(Assert.Single(FabricResultNode.ChildrenOf(responseBody))));
     }
 
     [Theory]
@@ -356,17 +359,17 @@ public sealed class Ma2aGuiTests
     public void ResultTree_DisplaysRootScalars(string json, string label)
     {
         using var value = JsonDocument.Parse(json);
-        Assert.Equal(label, Assert.Single(Ma2aResultNode.ChildrenOf(value.RootElement)).Label);
-        Assert.Equal(label, Assert.Single(Ma2aResultNode.ChildrenOf(JsonNode.Parse(json))).Label);
+        Assert.Equal(label, Assert.Single(FabricResultNode.ChildrenOf(value.RootElement)).Label);
+        Assert.Equal(label, Assert.Single(FabricResultNode.ChildrenOf(JsonNode.Parse(json))).Label);
     }
 
     [Fact]
     public async Task FailedMutation_RetainsRequestIdentity_AndNeedsExplicitReconciliation()
     {
-        var state = TempTree.CreateSocketDirectory("ma2ag");
+        var state = TempTree.CreateSocketDirectory("fabricg");
         try
         {
-            using var model = new Ma2aViewModel { StateDirectory = state };
+            using var model = new FabricViewModel { StateDirectory = state };
             model.SelectedGroup = "Spaces / 授权";
             model.SelectedCommand = model.Commands.Single(command => command.Operation == "space_create");
             model.Fields.Single(field => field.Name == "name").Text = "gui-request-identity";
@@ -393,5 +396,77 @@ public sealed class Ma2aGuiTests
             Assert.False(model.HasPending);
         }
         finally { TempTree.Delete(state); }
+    }
+
+    [Fact]
+    public void NativeManagementCatalog_OmitsStandaloneGracefulShutdown_AndDefaultsToHarnessHomeFabricPath()
+    {
+        Assert.DoesNotContain(FabricCommandCatalog.Commands, command => command.Operation == "graceful_shutdown");
+        var customHome = HarnessHome.Resolve(Path.Combine(Path.GetTempPath(), $"dsh-fabric-home-{Guid.NewGuid():N}"));
+        using var model = new FabricViewModel(customHome.FabricPath);
+        Assert.Equal(customHome.FabricPath, model.StateDirectory);
+    }
+
+    [Fact]
+    public async Task HarnessEntrypoint_DoesNotExposeStandaloneFabricCli()
+    {
+        var exitCode = await HarnessEntrypoint.RunAsync(["fabric", "--state-dir", Path.GetTempPath(), "status"]);
+        Assert.Equal(2, exitCode);
+    }
+
+    [Fact]
+    public async Task HarnessRemoteHostBackend_EmbedsIsolatedFabricPerHost_AndDisposesWithHost()
+    {
+        var rootA = TempTree.CreateCompactSocketDirectory();
+        var rootB = TempTree.CreateCompactSocketDirectory();
+        try
+        {
+            var cancellationToken = TestContext.Current.CancellationToken;
+            var homeA = HarnessHome.Resolve(rootA);
+            var homeB = HarnessHome.Resolve(rootB);
+            using var appA = await ConfigBoot.Compose(
+                new HarnessOptions(homeA, rootA, IsTui: false),
+                global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+            using var appB = await ConfigBoot.Compose(
+                new HarnessOptions(homeB, rootB, IsTui: false),
+                global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+
+            await using (var hostA = await HarnessRemoteHostBackend.CreateAsync(appA, cancellationToken: cancellationToken))
+            await using (var hostB = await HarnessRemoteHostBackend.CreateAsync(appB, cancellationToken: cancellationToken))
+            {
+                Assert.Equal(homeA.FabricPath, appA.Ctx.GetProp("fabricStateDirectory"));
+                Assert.Equal(homeB.FabricPath, appB.Ctx.GetProp("fabricStateDirectory"));
+                if (!FabricRuntimeHost.IsNativeTransportAvailable)
+                {
+                    Assert.Null(hostA.Fabric);
+                    Assert.Null(hostB.Fabric);
+                    return;
+                }
+
+                Assert.NotNull(hostA.Fabric);
+                Assert.NotNull(hostB.Fabric);
+                Assert.Equal(homeA.FabricPath, hostA.Fabric.StateDirectory);
+                Assert.Equal(homeB.FabricPath, hostB.Fabric.StateDirectory);
+                Assert.NotEqual(hostA.Fabric.EndpointId, hostB.Fabric.EndpointId);
+
+                var infoA = await new FabricClient(homeA.FabricPath).CallAsync(
+                    new JsonObject { ["operation"] = "endpoint_info" }, cancellationToken);
+                var infoB = await new FabricClient(homeB.FabricPath).CallAsync(
+                    new JsonObject { ["operation"] = "endpoint_info" }, cancellationToken);
+                Assert.Equal(hostA.Fabric.EndpointId, infoA.GetProperty("result").GetProperty("payload").GetProperty("endpoint_id").GetString());
+                Assert.Equal(hostB.Fabric.EndpointId, infoB.GetProperty("result").GetProperty("payload").GetProperty("endpoint_id").GetString());
+            }
+
+            if (FabricRuntimeHost.IsNativeTransportAvailable)
+            {
+                await Assert.ThrowsAnyAsync<Exception>(() => new FabricClient(homeA.FabricPath).CallAsync(
+                    new JsonObject { ["operation"] = "status" }, cancellationToken));
+            }
+        }
+        finally
+        {
+            TempTree.Delete(rootA);
+            TempTree.Delete(rootB);
+        }
     }
 }
