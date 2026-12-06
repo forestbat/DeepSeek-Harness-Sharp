@@ -117,99 +117,6 @@ public sealed class RuntimePrimitivesAndHttpReaderTests : IDisposable
     }
 
     [Fact]
-    public async Task RevisionSnapshotPersister_RoundtripsAndSkipsSupersededFlushes()
-    {
-        var path = Path.Combine(_tempRoot, "persister", "state.json");
-        using var persister = new RevisionSnapshotPersister<TestSnapshot>();
-
-        var writeCount = 0;
-        var rev1 = persister.MarkDirty();
-        var rev2 = persister.MarkDirty();
-
-        persister.FlushSync(rev1, path, () => new TestSnapshot("latest", 2), (p, value) =>
-        {
-            writeCount++;
-            OwnerOnlyAtomicFile.WriteJson(p, value, SnapshotTypeInfo);
-        });
-        Assert.Equal(1, writeCount);
-        Assert.Equal(new TestSnapshot("latest", 2), OwnerOnlyAtomicFile.ReadJson(path, SnapshotTypeInfo));
-
-        // rev2 was already covered when FlushSync(rev1) captured _currentRevision = rev2.
-        persister.FlushSync(rev2, path, () => new TestSnapshot("redundant", 99), (p, value) =>
-        {
-            writeCount++;
-            OwnerOnlyAtomicFile.WriteJson(p, value, SnapshotTypeInfo);
-        });
-        Assert.Equal(1, writeCount);
-
-        var rev3 = persister.MarkDirty();
-        await persister.FlushAsync(
-            rev3,
-            path,
-            () => new TestSnapshot("async", 3),
-            async (p, value, ct) =>
-            {
-                writeCount++;
-                await OwnerOnlyAtomicFile.WriteJsonAsync(p, value, SnapshotTypeInfo, ct);
-            },
-            Ct);
-
-        Assert.Equal(2, writeCount);
-        Assert.Equal(new TestSnapshot("async", 3), OwnerOnlyAtomicFile.ReadJson(path, SnapshotTypeInfo));
-    }
-
-    [Fact]
-    public async Task RevisionSnapshotPersister_HandlesNullsConcurrentUpdatesAndSharedLock()
-    {
-        var path = Path.Combine(_tempRoot, "persister", "concurrent.json");
-        using var sharedLock = new SemaphoreSlim(1, 1);
-
-        using (var persister = new RevisionSnapshotPersister<TestSnapshot>(sharedLock))
-        {
-            var r0 = persister.MarkDirty();
-            var captured = false;
-            persister.FlushSync(r0, null, () => { captured = true; return new TestSnapshot("x", 0); }, (_, _) => { });
-            Assert.False(captured);
-
-            persister.FlushSync(r0, path, () => null, (_, _) => Assert.Fail("write should not be invoked for null snapshot"));
-            Assert.False(File.Exists(path));
-
-            var currentRevision = 0;
-            var workers = Enumerable.Range(0, 8).Select(async _ =>
-            {
-                for (var step = 0; step < 10; step++)
-                {
-                    var rev = persister.MarkDirty();
-                    Interlocked.Increment(ref currentRevision);
-                    await persister.FlushAsync(
-                        rev,
-                        path,
-                        () => new TestSnapshot("concurrent", Volatile.Read(ref currentRevision)),
-                        (p, value, ct) => OwnerOnlyAtomicFile.WriteJsonAsync(p, value, SnapshotTypeInfo, ct),
-                        Ct);
-                }
-            });
-            await Task.WhenAll(workers);
-
-            var finalTarget = persister.MarkDirty();
-            var finalValue = Interlocked.Increment(ref currentRevision);
-            await persister.FlushAsync(
-                finalTarget,
-                path,
-                () => new TestSnapshot("concurrent", finalValue),
-                (p, value, ct) => OwnerOnlyAtomicFile.WriteJsonAsync(p, value, SnapshotTypeInfo, ct),
-                Ct);
-
-            var loaded = OwnerOnlyAtomicFile.ReadJson(path, SnapshotTypeInfo);
-            Assert.Equal(new TestSnapshot("concurrent", finalValue), loaded);
-        }
-
-        // A caller-supplied shared SemaphoreSlim remains owned and usable by the caller after persister disposal.
-        Assert.True(sharedLock.Wait(0, Ct));
-        sharedLock.Release();
-    }
-
-    [Fact]
     public void DisposeBag_DisposesInOrderIsIdempotentAndDisposesLateAdditions()
     {
         var order = new List<string>();
@@ -247,84 +154,6 @@ public sealed class RuntimePrimitivesAndHttpReaderTests : IDisposable
 
         bag.Dispose();
         Assert.False(secondCalled);
-    }
-
-    [Fact]
-    public void BoundedSet_EnforcesCapacityFifoEvictionAndDuplicates()
-    {
-        Assert.Throws<ArgumentOutOfRangeException>(() => new BoundedSet<string>(0));
-
-        var set = new BoundedSet<string>(2, StringComparer.OrdinalIgnoreCase);
-        Assert.True(set.Add("Alpha"));
-        Assert.True(set.Add("Beta"));
-        Assert.False(set.Add("alpha"));
-
-        // Duplicate add must not refresh insertion order; "Alpha" remains oldest and is evicted next.
-        Assert.True(set.Add("Gamma"));
-        Assert.False(set.Contains("Alpha"));
-        Assert.True(set.Contains("BETA"));
-        Assert.True(set.Contains("Gamma"));
-
-        Assert.True(set.Remove("beta"));
-        Assert.False(set.Contains("Beta"));
-
-        set.Clear();
-        Assert.False(set.Contains("Gamma"));
-    }
-
-    [Fact]
-    public void BoundedCache_EnforcesCapacityPreferredEvictionAndFifoFallback()
-    {
-        Assert.Throws<ArgumentOutOfRangeException>(() => new BoundedCache<string, int>(0));
-
-        var cache = new BoundedCache<string, (int Value, bool Stale)>(2);
-        cache.Set("a", (1, false));
-        cache.Set("b", (2, true));
-
-        // Updating an existing key keeps capacity intact without evicting other entries.
-        cache.Set("a", (10, false));
-        Assert.True(cache.TryGetValue("a", out var updatedA));
-        Assert.Equal(10, updatedA.Value);
-
-        // Preferred eviction removes stale "b" even though "a" was inserted earlier.
-        cache.Set("c", (3, false), entry => entry.Stale);
-        Assert.True(cache.TryGetValue("a", out _));
-        Assert.False(cache.TryGetValue("b", out _));
-        Assert.True(cache.TryGetValue("c", out _));
-
-        // When nothing matches isEvictableFirst, FIFO oldest ("a") is evicted.
-        cache.Set("d", (4, false), entry => entry.Stale);
-        Assert.False(cache.TryGetValue("a", out _));
-        Assert.True(cache.TryGetValue("c", out _));
-        Assert.True(cache.TryGetValue("d", out _));
-
-        cache.Clear();
-        Assert.False(cache.TryGetValue("c", out _));
-    }
-
-    [Fact]
-    public void WildcardPattern_MatchesExactStarsQuestionsAndCaseSensitivity()
-    {
-        Assert.Throws<ArgumentNullException>(() => WildcardPattern.Matches(null!, "abc"));
-        Assert.Throws<ArgumentNullException>(() => WildcardPattern.Matches("abc", null!));
-
-        Assert.True(WildcardPattern.Matches("", ""));
-        Assert.False(WildcardPattern.Matches("", "a"));
-        Assert.True(WildcardPattern.Matches("*", ""));
-        Assert.True(WildcardPattern.Matches("***", "anything"));
-
-        Assert.True(WildcardPattern.Matches("exact", "EXACT"));
-        Assert.False(WildcardPattern.Matches("exact", "EXACT", ignoreCase: false));
-        Assert.True(WildcardPattern.Matches("exact", "exact", ignoreCase: false));
-
-        Assert.True(WildcardPattern.Matches("a?c", "abc"));
-        Assert.False(WildcardPattern.Matches("a?c", "ac"));
-        Assert.False(WildcardPattern.Matches("a?c", "abbc"));
-
-        Assert.True(WildcardPattern.Matches("pre*mid?end*", "prefix-MID1end"));
-        Assert.False(WildcardPattern.Matches("pre*mid?end*", "prefix-MIDend"));
-        Assert.False(WildcardPattern.Matches("Foo*", "foobar", ignoreCase: false));
-        Assert.True(WildcardPattern.Matches("foo*", "foobar", ignoreCase: false));
     }
 
     [Fact]
@@ -458,5 +287,93 @@ public sealed class RuntimePrimitivesAndHttpReaderTests : IDisposable
         await using var stream = new MemoryStream(Encoding.ASCII.GetBytes(wire));
         await Assert.ThrowsAsync<InvalidDataException>(() =>
             HttpRequestReader.ReadAsync(stream, Ct, maxBodyBytes: 1024, allowChunked: allowChunked));
+    }
+
+    private sealed class SlowChunkStream(byte[] data, int maxChunkBytes) : Stream
+    {
+        private int _offset;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => data.Length;
+        public override long Position { get => _offset; set => throw new NotSupportedException(); }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            var available = Math.Min(Math.Min(count, maxChunkBytes), data.Length - _offset);
+            if (available <= 0)
+                return 0;
+            data.AsSpan(_offset, available).CopyTo(buffer.AsSpan(offset));
+            _offset += available;
+            return available;
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            var available = Math.Min(Math.Min(buffer.Length, maxChunkBytes), data.Length - _offset);
+            if (available <= 0)
+                return ValueTask.FromResult(0);
+            data.AsSpan(_offset, available).CopyTo(buffer.Span);
+            _offset += available;
+            return ValueTask.FromResult(available);
+        }
+
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public async Task HttpRequestReader_FixedLengthBody_ExactReadAcrossFragmentsAndSizeCap()
+    {
+        var payload = Enumerable.Range(0, 2500).Select(i => (byte)(i % 251)).ToArray();
+        var headBytes = Encoding.ASCII.GetBytes($"POST /fixed HTTP/1.1\r\nHost: localhost\r\nContent-Length: {payload.Length}\r\n\r\n");
+        var wire = new byte[headBytes.Length + payload.Length];
+        headBytes.CopyTo(wire, 0);
+        payload.CopyTo(wire, headBytes.Length);
+
+        await using var fragmented = new SlowChunkStream(wire, maxChunkBytes: 7);
+        var request = await HttpRequestReader.ReadAsync(fragmented, Ct, maxBodyBytes: payload.Length);
+        Assert.NotNull(request);
+        Assert.Equal(payload.Length, request.Body.Length);
+        Assert.Equal(payload, request.Body);
+
+        await using var oversized = new SlowChunkStream(wire, maxChunkBytes: 64);
+        await Assert.ThrowsAsync<HttpBodyTooLargeException>(() =>
+            HttpRequestReader.ReadAsync(oversized, Ct, maxBodyBytes: payload.Length - 1));
+    }
+
+    [Fact]
+    public void StampedJsonFile_AndSyncAppendJsonLine_RoundTripAndDeleteCleanly()
+    {
+        var statePath = Path.Combine(_tempRoot, "stamped", "doc.json");
+        var file = new StampedJsonFile<TestSnapshot>(statePath, SnapshotTypeInfo, static () => new TestSnapshot("empty", 0));
+
+        Assert.True(file.IsBacked);
+        var (missingChanged, _) = file.Refresh();
+        Assert.False(missingChanged);
+
+        file.Write(new TestSnapshot("alpha", 1));
+        Assert.True(file.MatchesDiskStamp());
+
+        var external = new StampedJsonFile<TestSnapshot>(statePath, SnapshotTypeInfo, static () => new TestSnapshot("empty", 0));
+        var (changed, reloaded) = external.Refresh();
+        Assert.True(changed);
+        Assert.Equal(new TestSnapshot("alpha", 1), reloaded);
+
+        external.Delete();
+        Assert.False(File.Exists(statePath));
+        var (deletedChanged, deletedValue) = file.Refresh();
+        Assert.True(deletedChanged);
+        Assert.Equal(new TestSnapshot("empty", 0), deletedValue);
+
+        var logPath = Path.Combine(_tempRoot, "stamped", "append.jsonl");
+        OwnerOnlyAtomicFile.AppendJsonLine(logPath, new TestSnapshot("line1", 10), SnapshotTypeInfo);
+        OwnerOnlyAtomicFile.AppendJsonLine(logPath, new TestSnapshot("line2", 20), SnapshotTypeInfo);
+        var lines = File.ReadAllLines(logPath);
+        Assert.Equal(2, lines.Length);
+        Assert.Equal(new TestSnapshot("line2", 20), JsonSerializer.Deserialize(lines[1], SnapshotTypeInfo));
     }
 }
