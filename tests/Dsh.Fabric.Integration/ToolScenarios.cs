@@ -4,10 +4,10 @@ using Dsh.Agent;
 using Dsh.Boot;
 using Dsh.Core;
 using Dsh.Llm;
-using Dsh.Ma2a.Tools;
+using Dsh.Fabric.Tools;
 using Dsh.Runtime;
 
-namespace Dsh.Ma2a.Integration;
+namespace Dsh.Fabric.Integration;
 
 internal static class ToolScenarios
 {
@@ -21,7 +21,7 @@ internal static class ToolScenarios
         var runtime = new ToolRuntime(context);
         _ = new LlmRuntime(context);
         _ = new SafetyPolicySource(context, () => new HarnessSettings { Safety = new SafetySettings { AutoApprove = true } });
-        using var tools = new Ma2aTools();
+        using var tools = new FabricTools();
         tools.Register(context);
         using var owner = CreateAgent(context, pair.Root);
         using var other = CreateAgent(context, pair.Root);
@@ -47,13 +47,13 @@ internal static class ToolScenarios
         const string fileName = "tool-read-bytes.bin";
         await File.WriteAllBytesAsync(Path.Combine(pair.Root, "files", fileName), expected, cancellationToken);
         var handle = await OpenPreparedAsync(runtime, owner, pair, "files.read", new JsonObject { ["path"] = $"data:/{fileName}" }, cancellationToken);
-        var wrongOwner = await ExecuteAsync(runtime, other, "ma2a_stream_read", Handle(handle), cancellationToken);
+        var wrongOwner = await ExecuteAsync(runtime, other, "fabric_stream_read", Handle(handle), cancellationToken);
         NativeRuntimePair.Check(wrongOwner.IsError, "A second DSH session cannot read the first session's native service handle.");
         var received = new List<byte>();
         JsonElement frame;
         do
         {
-            frame = Success(await ExecuteAsync(runtime, owner, "ma2a_stream_read", Handle(handle), cancellationToken));
+            frame = Success(await ExecuteAsync(runtime, owner, "fabric_stream_read", Handle(handle), cancellationToken));
             if (frame.GetProperty("kind").GetString() != "Data") continue;
             NativeRuntimePair.Check(!frame.TryGetProperty("payload_hex", out var payload) || payload.ValueKind == JsonValueKind.Null,
                 "The tool must expose data bytes only once.");
@@ -61,9 +61,9 @@ internal static class ToolScenarios
         }
         while (frame.GetProperty("kind").GetString() != "Outcome");
         NativeRuntimePair.Check(received.SequenceEqual(expected), "The tool must preserve the file's bytes exactly.");
-        var ended = await ExecuteAsync(runtime, owner, "ma2a_stream_read", Handle(handle), cancellationToken);
+        var ended = await ExecuteAsync(runtime, owner, "fabric_stream_read", Handle(handle), cancellationToken);
         NativeRuntimePair.Check(ended.IsError, "Reading the terminal outcome automatically removes the native handle.");
-        Success(await ExecuteAsync(runtime, owner, "ma2a_stream_close", Handle(handle), cancellationToken));
+        Success(await ExecuteAsync(runtime, owner, "fabric_stream_close", Handle(handle), cancellationToken));
         await NativeRuntimePair.PassedAsync("Actual DSH ToolRuntime delivers native bytes once, rejects cross-session access, releases on terminal outcome and closes idempotently.");
     }
 
@@ -80,24 +80,24 @@ internal static class ToolScenarios
         for (var index = 0; index < CancellationIterations; index++)
         {
             var handle = await OpenPreparedAsync(runtime, owner, pair, "exec.run", arguments, cancellationToken);
-            var admission = Success(await ExecuteAsync(runtime, owner, "ma2a_stream_read", Handle(handle), cancellationToken));
+            var admission = Success(await ExecuteAsync(runtime, owner, "fabric_stream_read", Handle(handle), cancellationToken));
             NativeRuntimePair.Check(admission.GetProperty("kind").GetString() == "Accept", "The remote process accepts the native Exec stream before cancellation.");
             using var cancelled = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             cancelled.CancelAfter(ReadCancellationDelay);
-            var read = await ExecuteAsync(runtime, owner, "ma2a_stream_read", Handle(handle), cancelled.Token);
+            var read = await ExecuteAsync(runtime, owner, "fabric_stream_read", Handle(handle), cancelled.Token);
             NativeRuntimePair.Check(read.IsError && cancelled.IsCancellationRequested, "An in-flight native stream read observes caller cancellation.");
         }
         var finalHandle = await OpenPreparedAsync(runtime, owner, pair, "files.stat", new JsonObject { ["path"] = "data:/" }, cancellationToken);
-        Success(await ExecuteAsync(runtime, owner, "ma2a_stream_close", Handle(finalHandle), cancellationToken));
+        Success(await ExecuteAsync(runtime, owner, "fabric_stream_close", Handle(finalHandle), cancellationToken));
         await NativeRuntimePair.PassedAsync("Repeated cancellation beyond the native handle quota releases sessions and admits subsequent real operations.");
     }
 
     private static async Task<string> OpenPreparedAsync(ToolRuntime runtime, AgentLoopAgent owner, NativeRuntimePair pair,
         string operation, JsonObject arguments, CancellationToken cancellationToken)
     {
-        var prepared = Success(await ExecuteAsync(runtime, owner, "ma2a_service_prepare", new JsonObject
+        var prepared = Success(await ExecuteAsync(runtime, owner, "fabric_service_prepare", new JsonObject
         { ["operation"] = operation, ["arguments"] = arguments.DeepClone() }, cancellationToken));
-        var opened = Success(await ExecuteAsync(runtime, owner, "ma2a_stream_open", new JsonObject
+        var opened = Success(await ExecuteAsync(runtime, owner, "fabric_stream_open", new JsonObject
         {
             ["state_directory"] = pair.CallerStateDirectory, ["target"] = pair.TargetId,
             ["service"] = prepared.GetProperty("service").GetString(), ["request_id"] = Guid.NewGuid().ToString("N"),
@@ -108,12 +108,12 @@ internal static class ToolScenarios
 
     private static JsonObject Handle(string handle) => new() { ["handle"] = handle };
     private static JsonElement Success(ToolExecutionResult result)
-        => result is ToolExecutionResult.Success success ? success.Value : throw new InvalidOperationException("A native MA2A model-tool call failed.");
+        => result is ToolExecutionResult.Success success ? success.Value : throw new InvalidOperationException("A native Fabric model-tool call failed.");
     private static Task<ToolExecutionResult> ExecuteAsync(ToolRuntime runtime, AgentLoopAgent agent, string name,
         JsonObject arguments, CancellationToken cancellationToken)
         => runtime.Execute(new ToolExecutionInput
         {
-            CallId = ToolCallId.Create($"ma2a-{Guid.NewGuid():N}"), Name = name,
+            CallId = ToolCallId.Create($"fabric-{Guid.NewGuid():N}"), Name = name,
             Arguments = JsonSerializer.SerializeToElement(arguments), Agent = agent, Signal = cancellationToken,
         });
 }

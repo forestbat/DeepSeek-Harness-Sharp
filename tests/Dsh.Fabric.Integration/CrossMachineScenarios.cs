@@ -1,9 +1,9 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json.Nodes;
-using Dsh.Ma2a.Services;
+using Dsh.Fabric.Services;
 
-namespace Dsh.Ma2a.Integration;
+namespace Dsh.Fabric.Integration;
 
 internal static class CrossMachineScenarios
 {
@@ -17,8 +17,8 @@ internal static class CrossMachineScenarios
     {
         ValidateLocalState(stateDirectory);
         if (platform is not ("linux" or "windows")) throw new ArgumentException("Remote platform must be linux or windows.", nameof(platform));
-        _ = Ma2aServiceRequests.Path($"{authorizedRoot}:/");
-        var client = new Ma2aClient(stateDirectory);
+        _ = FabricServiceRequests.Path($"{authorizedRoot}:/");
+        var client = new FabricClient(stateDirectory);
         var endpoint = NativeRuntimePair.Payload(await client.CallAsync(NativeRuntimePair.Command("endpoint_info"), cancellationToken));
         NativeRuntimePair.Check(endpoint.GetProperty("endpoint_id").GetString() != targetEndpointId, "The target must be a different Runtime Endpoint.");
         var run = Guid.NewGuid().ToString("N");
@@ -41,7 +41,7 @@ internal static class CrossMachineScenarios
         NativeRuntimePair.Check(directory is not null, "Cross-machine acceptance state must stay inside a Git repository.");
     }
 
-    private static async Task EchoAsync(Ma2aClient client, string target, CancellationToken cancellationToken)
+    private static async Task EchoAsync(FabricClient client, string target, CancellationToken cancellationToken)
     {
         const string content = "cross-machine-native-echo";
         var command = NativeRuntimePair.Mutation("echo_call");
@@ -53,7 +53,7 @@ internal static class CrossMachineScenarios
         await NativeRuntimePair.PassedAsync("Cross-machine native Echo authenticated the configured target.");
     }
 
-    private static async Task FilesAndTransferAsync(Ma2aClient client, string target, string root, string run,
+    private static async Task FilesAndTransferAsync(FabricClient client, string target, string root, string run,
         string local, CancellationToken cancellationToken)
     {
         var small = $"{root}:/dsh-cross-{run}.txt";
@@ -63,9 +63,9 @@ internal static class CrossMachineScenarios
         var transferCreated = false;
         try
         {
-            await CallAsync(client, target, "files", Ma2aServiceRequests.Write(small, (uint)content.Length), content, cancellationToken);
+            await CallAsync(client, target, "files", FabricServiceRequests.Write(small, (uint)content.Length), content, cancellationToken);
             smallCreated = true;
-            var (_, read) = await CallAsync(client, target, "files", Ma2aServiceRequests.Read(small), null, cancellationToken);
+            var (_, read) = await CallAsync(client, target, "files", FabricServiceRequests.Read(small), null, cancellationToken);
             NativeRuntimePair.Check(read.SequenceEqual(content), "Cross-machine Files must read the exact bytes written.");
             await NativeRuntimePair.PassedAsync("Cross-machine native Files write/read preserved UTF-8 bytes.");
             var source = Path.Combine(local, "source.bin");
@@ -74,7 +74,7 @@ internal static class CrossMachineScenarios
             // Synthetic binary acceptance content is transferred through the real remote Runtime.
             Random.Shared.NextBytes(bytes);
             await File.WriteAllBytesAsync(source, bytes, cancellationToken);
-            var uploaded = await Ma2aFileTransfer.UploadAsync(client, target, remoteTransfer, source, RequestId(), cancellationToken: cancellationToken);
+            var uploaded = await FabricFileTransfer.UploadAsync(client, target, remoteTransfer, source, RequestId(), cancellationToken: cancellationToken);
             transferCreated = true;
             var (downloaded, prefixLength) = await ResumeCancelledDownloadAsync(client, target, remoteTransfer,
                 destination, bytes.Length, cancellationToken);
@@ -95,82 +95,82 @@ internal static class CrossMachineScenarios
         }
     }
 
-    private static async Task<(Ma2aTransferResult Result, long PrefixLength)> ResumeCancelledDownloadAsync(
-        Ma2aClient client, string target, string remote, string destination, int size, CancellationToken cancellationToken)
+    private static async Task<(FabricTransferResult Result, long PrefixLength)> ResumeCancelledDownloadAsync(
+        FabricClient client, string target, string remote, string destination, int size, CancellationToken cancellationToken)
     {
         using var interruption = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         try
         {
-            await Ma2aFileTransfer.DownloadAsync(client, target, remote, destination, RequestId(),
+            await FabricFileTransfer.DownloadAsync(client, target, remote, destination, RequestId(),
                 progress: new InterruptDownload(interruption), cancellationToken: interruption.Token);
             throw new InvalidOperationException("Cross-machine download completed without exercising cancellation.");
         }
         catch (OperationCanceledException) when (interruption.IsCancellationRequested && !cancellationToken.IsCancellationRequested) { }
-        var part = $"{destination}{Ma2aFileTransfer.PartialFileSuffix}";
+        var part = $"{destination}{FabricFileTransfer.PartialFileSuffix}";
         NativeRuntimePair.Check(!File.Exists(destination) && File.Exists(part) && File.Exists($"{part}.meta"),
             "Cross-machine cancellation must retain partial bytes and source identity without publishing the destination.");
         var prefixLength = new FileInfo(part).Length;
         NativeRuntimePair.Check(prefixLength > 0 && prefixLength < size,
             "Cross-machine cancellation must interrupt a nonempty partial download before the complete content.");
-        var downloaded = await Ma2aFileTransfer.DownloadAsync(client, target, remote, destination, RequestId(), cancellationToken: cancellationToken);
+        var downloaded = await FabricFileTransfer.DownloadAsync(client, target, remote, destination, RequestId(), cancellationToken: cancellationToken);
         NativeRuntimePair.Check(!File.Exists(part) && !File.Exists($"{part}.meta"),
             "Cross-machine verified publication must consume the partial content and resume identity.");
         return (downloaded, prefixLength);
     }
 
-    private sealed class InterruptDownload(CancellationTokenSource cancellation) : IProgress<Ma2aTransferProgress>
+    private sealed class InterruptDownload(CancellationTokenSource cancellation) : IProgress<FabricTransferProgress>
     {
-        public void Report(Ma2aTransferProgress value)
+        public void Report(FabricTransferProgress value)
         {
             if (value.Completed > 0 && value.Completed < value.Total) cancellation.Cancel();
         }
     }
 
-    private static async Task RemoveOwnedFileAsync(Ma2aClient client, string target, string path, List<Exception> errors)
+    private static async Task RemoveOwnedFileAsync(FabricClient client, string target, string path, List<Exception> errors)
     {
-        try { await CallAsync(client, target, "files", Ma2aServiceRequests.Remove(path), null, CancellationToken.None); }
+        try { await CallAsync(client, target, "files", FabricServiceRequests.Remove(path), null, CancellationToken.None); }
         catch (Exception error) { errors.Add(error); }
     }
 
-    private static async Task ExecAsync(Ma2aClient client, string target, string platform, CancellationToken cancellationToken)
+    private static async Task ExecAsync(FabricClient client, string target, string platform, CancellationToken cancellationToken)
     {
         var program = platform == "windows" ? "cmd.exe" : "/bin/sh";
         string[] arguments = platform == "windows" ? ["/c", "echo cross-machine-native-exec"] : ["-c", "printf cross-machine-native-exec"];
-        var (_, output) = await CallAsync(client, target, "exec", Ma2aServiceRequests.Exec(program, arguments), null, cancellationToken);
+        var (_, output) = await CallAsync(client, target, "exec", FabricServiceRequests.Exec(program, arguments), null, cancellationToken);
         NativeRuntimePair.Check(Encoding.UTF8.GetString(output).Trim() == "cross-machine-native-exec", "Cross-machine Exec must return actual remote process output.");
         await NativeRuntimePair.PassedAsync("Cross-machine native Exec returned the remote program's stdout.");
     }
 
-    private static async Task DurableProcessAsync(Ma2aClient client, string target, string platform, CancellationToken cancellationToken)
+    private static async Task DurableProcessAsync(FabricClient client, string target, string platform, CancellationToken cancellationToken)
     {
         var program = platform == "windows" ? "cmd.exe" : "/bin/cat";
         string[] arguments = platform == "windows" ? ["/c", "findstr ."] : [];
-        var (started, _) = await CallAsync(client, target, "process", Ma2aServiceRequests.ProcessStart(program, arguments, stdin: true), null, cancellationToken);
+        var (started, _) = await CallAsync(client, target, "process", FabricServiceRequests.ProcessStart(program, arguments, stdin: true), null, cancellationToken);
         var id = started?["1"]?[1]?[0]?["$bytes"]?.GetValue<string>()
             ?? throw new InvalidDataException("The remote Process start omitted its identifier.");
         try
         {
             await WaitForProcessAsync(client, target, id, cancellationToken);
             var input = Encoding.UTF8.GetBytes("cross-machine-durable-process\n");
-            var (_, attached) = await CallAsync(client, target, "process", Ma2aServiceRequests.ProcessAttach(id, stdin: true), input, cancellationToken);
+            var (_, attached) = await CallAsync(client, target, "process", FabricServiceRequests.ProcessAttach(id, stdin: true), input, cancellationToken);
             NativeRuntimePair.Check(Encoding.UTF8.GetString(attached).Trim() == "cross-machine-durable-process", "The remote durable Process must accept stdin after its creating stream closes.");
-            var (_, logs) = await CallAsync(client, target, "process", Ma2aServiceRequests.ProcessLogs(id), null, cancellationToken);
+            var (_, logs) = await CallAsync(client, target, "process", FabricServiceRequests.ProcessLogs(id), null, cancellationToken);
             NativeRuntimePair.Check(Encoding.UTF8.GetString(logs).Trim() == "cross-machine-durable-process", "A later stream must read the remote Process retained output.");
             await NativeRuntimePair.PassedAsync("Cross-machine durable Process start/inspect/attach/stdin/logs survives separate native streams.");
         }
         finally
         {
-            await CallAsync(client, target, "process", Ma2aServiceRequests.ProcessTerminate(id), null, CancellationToken.None);
-            await CallAsync(client, target, "process", Ma2aServiceRequests.ProcessDelete(id), null, CancellationToken.None);
+            await CallAsync(client, target, "process", FabricServiceRequests.ProcessTerminate(id), null, CancellationToken.None);
+            await CallAsync(client, target, "process", FabricServiceRequests.ProcessDelete(id), null, CancellationToken.None);
         }
     }
 
-    private static async Task WaitForProcessAsync(Ma2aClient client, string target, string id, CancellationToken cancellationToken)
+    private static async Task WaitForProcessAsync(FabricClient client, string target, string id, CancellationToken cancellationToken)
     {
         var elapsed = Stopwatch.StartNew();
         while (elapsed.Elapsed < ProcessStartupBudget)
         {
-            var (response, _) = await CallAsync(client, target, "process", Ma2aServiceRequests.ProcessInspect(id), null, cancellationToken);
+            var (response, _) = await CallAsync(client, target, "process", FabricServiceRequests.ProcessInspect(id), null, cancellationToken);
             NativeRuntimePair.Check(response?["1"]?[0]?.GetValue<ulong>() == 2, "A separate cross-machine stream must inspect the created Process.");
             var state = response?["1"]?[1]?[0]?[2]?.GetValue<ulong>() ?? throw new InvalidDataException("Remote Process inspection omitted state.");
             if (state == 2) return;
@@ -182,25 +182,25 @@ internal static class CrossMachineScenarios
 
     private static string RequestId() => Guid.NewGuid().ToString("N");
 
-    internal static async Task<(JsonNode? Outcome, byte[] Output)> CallAsync(Ma2aClient client, string target, string family,
+    internal static async Task<(JsonNode? Outcome, byte[] Output)> CallAsync(FabricClient client, string target, string family,
         JsonNode request, byte[]? input, CancellationToken cancellationToken)
     {
-        await using var session = await Ma2aServiceSession.OpenAsync(client, target, family, RequestId(), request, cancellationToken);
+        await using var session = await FabricServiceSession.OpenAsync(client, target, family, RequestId(), request, cancellationToken);
         using var output = new MemoryStream();
         while (true)
         {
             var frame = await session.ReadAsync(cancellationToken);
             switch (frame.Kind)
             {
-                case Ma2aFrameKind.Accept when input is not null:
+                case FabricFrameKind.Accept when input is not null:
                     await session.SendDataAsync(0, input, cancellationToken);
                     await session.EndAsync(cancellationToken: cancellationToken);
                     break;
-                case Ma2aFrameKind.Data:
+                case FabricFrameKind.Data:
                     if (output.Length + frame.Data.Length > MaximumOutputBytes) throw new InvalidDataException("Cross-machine acceptance output exceeded its bound.");
                     await output.WriteAsync(frame.Data, cancellationToken);
                     break;
-                case Ma2aFrameKind.Outcome: return (frame.DecodeCbor(), output.ToArray());
+                case FabricFrameKind.Outcome: return (frame.DecodeCbor(), output.ToArray());
             }
         }
     }

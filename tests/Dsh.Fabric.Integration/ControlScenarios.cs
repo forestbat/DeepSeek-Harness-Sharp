@@ -1,6 +1,6 @@
 using System.Text.Json.Nodes;
 
-namespace Dsh.Ma2a.Integration;
+namespace Dsh.Fabric.Integration;
 
 internal static class ControlScenarios
 {
@@ -22,7 +22,7 @@ internal static class ControlScenarios
         NativeRuntimePair.Check(members.GetArrayLength() == 2, "Enrollment must produce exactly two Space members.");
         await NativeRuntimePair.PassedAsync("Both enrolled Space members appear in native details.");
         var echo = NativeRuntimePair.Payload(await pair.Caller.CallAsync(Echo(pair.TargetId), cancellationToken));
-        NativeRuntimePair.Check(echo.GetProperty("payload").GetString() == "Native MA2A acceptance", "Echo must return the exact payload.");
+        NativeRuntimePair.Check(echo.GetProperty("payload").GetString() == "Native Fabric acceptance", "Echo must return the exact payload.");
         await pair.GrantAsync(true, cancellationToken);
         await pair.SyncAsync(cancellationToken);
         await NativeRuntimePair.PassedAsync("Authorized Echo, signed service grants and synchronization.");
@@ -67,14 +67,14 @@ internal static class ControlScenarios
     {
         var echo = NativeRuntimePair.Mutation("echo_call");
         echo["target_endpoint_id"] = target;
-        echo["payload"] = "Native MA2A acceptance";
+        echo["payload"] = "Native Fabric acceptance";
         return echo;
     }
 
     internal static async Task ExpectApiErrorAsync(Func<Task<System.Text.Json.JsonElement>> call, string expected)
     {
         try { await call(); }
-        catch (Ma2aProtocolException error) when (error.Error == expected) { return; }
+        catch (FabricProtocolException error) when (error.Error == expected) { return; }
         throw new InvalidOperationException($"The operation must be refused with {expected}.");
     }
 }

@@ -2,18 +2,18 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json.Nodes;
 using Dsh.Gui.ViewModels;
-using Dsh.Ma2a.Services;
-using static Dsh.Ma2a.Integration.GuiScenarios;
+using Dsh.Fabric.Services;
+using static Dsh.Fabric.Integration.GuiScenarios;
 
-namespace Dsh.Ma2a.Integration;
+namespace Dsh.Fabric.Integration;
 
-/** Exercises production GUI consumers against the actual MA2A SDK example Agent and service. */
+/** Exercises production GUI consumers against the actual Fabric SDK example Agent and service. */
 internal static class GuiRemoteServicesScenarios
 {
     private const int DuplexPayloadBytes = 4 * 1024 * 1024;
     private static readonly TimeSpan ProcessStartupBudget = TimeSpan.FromSeconds(10);
 
-    public static async Task RunAsync(Ma2aRemoteViewModel remote, NativeRuntimePair pair,
+    public static async Task RunAsync(FabricRemoteViewModel remote, NativeRuntimePair pair,
         string agentName, string serviceName, CancellationToken cancellationToken)
     {
         remote.TargetEndpoint = pair.TargetId;
@@ -22,12 +22,12 @@ internal static class GuiRemoteServicesScenarios
         await HostedAsync(remote, pair, serviceName, cancellationToken);
     }
 
-    private static async Task AgentsAsync(Ma2aRemoteViewModel remote, NativeRuntimePair pair, string agent, CancellationToken cancellationToken)
+    private static async Task AgentsAsync(FabricRemoteViewModel remote, NativeRuntimePair pair, string agent, CancellationToken cancellationToken)
     {
         SelectRemote(remote, "agent", "discover");
         await RunRemoteAsync(remote, cancellationToken);
         NativeRuntimePair.Check(Labels(remote.Results).Any(label => label.Contains(agent, StringComparison.Ordinal)), "GUI discovery must show the actual exposed SDK Agent.");
-        var content = new string('界', (Ma2aServiceRequests.MaximumAgentMessageBytes - "echo ".Length) / Encoding.UTF8.GetByteCount("界"));
+        var content = new string('界', (FabricServiceRequests.MaximumAgentMessageBytes - "echo ".Length) / Encoding.UTF8.GetByteCount("界"));
         var task = await SubmitAsync(remote, agent, $"echo {content}", cancellationToken);
         await WatchAsync(remote, agent, task, cancellationToken);
         SelectAgentTask(remote, "get", agent, task);
@@ -46,7 +46,7 @@ internal static class GuiRemoteServicesScenarios
         await NativeRuntimePair.PassedAsync("GUI Agent discovery/Unicode submit/send/watch/get/cancel/artifact consumes the actual SDK Agent and verifies artifact bytes.");
     }
 
-    private static async Task<string> SubmitAsync(Ma2aRemoteViewModel remote, string agent, string message, CancellationToken cancellationToken)
+    private static async Task<string> SubmitAsync(FabricRemoteViewModel remote, string agent, string message, CancellationToken cancellationToken)
     {
         SelectRemote(remote, "agent", "submit");
         Text(remote, "agent", agent);
@@ -55,14 +55,14 @@ internal static class GuiRemoteServicesScenarios
         return Identifier(remote);
     }
 
-    private static void SelectAgentTask(Ma2aRemoteViewModel remote, string operation, string agent, string task)
+    private static void SelectAgentTask(FabricRemoteViewModel remote, string operation, string agent, string task)
     {
         SelectRemote(remote, "agent", operation);
         Text(remote, "agent", agent);
         Text(remote, "task_id", task);
     }
 
-    private static async Task WatchAsync(Ma2aRemoteViewModel remote, string agent, string task, CancellationToken cancellationToken)
+    private static async Task WatchAsync(FabricRemoteViewModel remote, string agent, string task, CancellationToken cancellationToken)
     {
         SelectAgentTask(remote, "watch", agent, task);
         remote.Fields.Single(field => field.Name == "after").Number = 0;
@@ -70,7 +70,7 @@ internal static class GuiRemoteServicesScenarios
         NativeRuntimePair.Check(remote.Results.Any(node => node.Label == "Agent event") && remote.Results.Any(node => node.Label == "Outcome"), "GUI Watch must decode actual canonical CBOR events and receive the terminal task summary.");
     }
 
-    private static async Task CancelAgentAsync(Ma2aRemoteViewModel remote, string agent, CancellationToken cancellationToken)
+    private static async Task CancelAgentAsync(FabricRemoteViewModel remote, string agent, CancellationToken cancellationToken)
     {
         var sleeping = await SubmitAsync(remote, agent, "sleep 60000", cancellationToken);
         SelectAgentTask(remote, "cancel", agent, sleeping);
@@ -79,7 +79,7 @@ internal static class GuiRemoteServicesScenarios
         await WatchAsync(remote, agent, sleeping, cancellationToken);
     }
 
-    private static async Task ArtifactAsync(Ma2aRemoteViewModel remote, NativeRuntimePair pair, string agent, CancellationToken cancellationToken)
+    private static async Task ArtifactAsync(FabricRemoteViewModel remote, NativeRuntimePair pair, string agent, CancellationToken cancellationToken)
     {
         var source = Path.Combine(pair.Root, "gui-agent-source");
         Directory.CreateDirectory(source);
@@ -102,7 +102,7 @@ internal static class GuiRemoteServicesScenarios
         await DownloadArtifactAsync(remote, pair, agent, content, cancellationToken);
     }
 
-    private static async Task DownloadArtifactAsync(Ma2aRemoteViewModel remote, NativeRuntimePair pair, string agent, byte[] content, CancellationToken cancellationToken)
+    private static async Task DownloadArtifactAsync(FabricRemoteViewModel remote, NativeRuntimePair pair, string agent, byte[] content, CancellationToken cancellationToken)
     {
         var task = await SubmitAsync(remote, agent, $"fetch {pair.CallerId} gui-artifact /input.txt result.txt", cancellationToken);
         await WatchAsync(remote, agent, task, cancellationToken);
@@ -114,7 +114,7 @@ internal static class GuiRemoteServicesScenarios
         NativeRuntimePair.Check(remote.Results.Any(node => node.Label == "verified transfer") && (await File.ReadAllBytesAsync(path, cancellationToken)).SequenceEqual(content), "GUI artifact download must use the verified transfer driver and preserve the published SDK bytes.");
     }
 
-    private static string Identifier(Ma2aRemoteViewModel remote)
+    private static string Identifier(FabricRemoteViewModel remote)
     {
         NativeRuntimePair.Check(!remote.HasPending && remote.Results.Any(node => node.Label == "Outcome"), "GUI mutation must complete authoritatively before its identifier is used.");
         const string prefix = "$bytes: ";
@@ -123,7 +123,7 @@ internal static class GuiRemoteServicesScenarios
         return id;
     }
 
-    private static async Task ProcessAsync(Ma2aRemoteViewModel remote, NativeRuntimePair pair, CancellationToken cancellationToken)
+    private static async Task ProcessAsync(FabricRemoteViewModel remote, NativeRuntimePair pair, CancellationToken cancellationToken)
     {
         SelectRemote(remote, "process", "process start");
         Text(remote, "program", OperatingSystem.IsWindows() ? "cmd.exe" : "/bin/cat");
@@ -155,7 +155,7 @@ internal static class GuiRemoteServicesScenarios
         }
     }
 
-    private static async Task WaitForProcessAsync(Ma2aRemoteViewModel remote, string id, byte state, CancellationToken cancellationToken)
+    private static async Task WaitForProcessAsync(FabricRemoteViewModel remote, string id, byte state, CancellationToken cancellationToken)
     {
         var clock = Stopwatch.StartNew();
         while (true)
@@ -171,7 +171,7 @@ internal static class GuiRemoteServicesScenarios
         }
     }
 
-    private static async Task AssertProcessLogsAsync(Ma2aRemoteViewModel remote, NativeRuntimePair pair, string id, string input, CancellationToken cancellationToken)
+    private static async Task AssertProcessLogsAsync(FabricRemoteViewModel remote, NativeRuntimePair pair, string id, string input, CancellationToken cancellationToken)
     {
         SelectRemote(remote, "process", "process logs");
         Text(remote, "process_id", id);
@@ -184,12 +184,12 @@ internal static class GuiRemoteServicesScenarios
         await NativeRuntimePair.PassedAsync("GUI durable Process start/inspect/multi-frame stdin/logs preserve the complete payload beyond the former text limit.");
     }
 
-    private static async Task HostedAsync(Ma2aRemoteViewModel remote, NativeRuntimePair pair, string service, CancellationToken cancellationToken)
+    private static async Task HostedAsync(FabricRemoteViewModel remote, NativeRuntimePair pair, string service, CancellationToken cancellationToken)
     {
         SelectRemote(remote, "service", "describe");
         await RunRemoteAsync(remote, cancellationToken);
         NativeRuntimePair.Check(Labels(remote.Results).Any(label => label.Contains(service, StringComparison.Ordinal)), "GUI describe must render the actual ready hosted service and its versions/operations.");
-        var body = new byte[Ma2aServiceRequests.MaximumHostedCallBodyBytes];
+        var body = new byte[FabricServiceRequests.MaximumHostedCallBodyBytes];
         Random.Shared.NextBytes(body);
         SelectCall(remote, service, 1, "echo", body);
         var earlyInput = Path.Combine(pair.Root, "gui-hosted-early-input.bin");
@@ -204,7 +204,7 @@ internal static class GuiRemoteServicesScenarios
         await HostedCancelAsync(remote, service, cancellationToken);
     }
 
-    private static void SelectCall(Ma2aRemoteViewModel remote, string service, ushort version, string operation, byte[] body)
+    private static void SelectCall(FabricRemoteViewModel remote, string service, ushort version, string operation, byte[] body)
     {
         SelectRemote(remote, "service", "call");
         Text(remote, "service", service);
@@ -217,7 +217,7 @@ internal static class GuiRemoteServicesScenarios
         remote.Fields.Single(field => field.Name == "keep_input_open").Checked = false;
     }
 
-    private static async Task HostedPipeAsync(Ma2aRemoteViewModel remote, NativeRuntimePair pair, string service, CancellationToken cancellationToken)
+    private static async Task HostedPipeAsync(FabricRemoteViewModel remote, NativeRuntimePair pair, string service, CancellationToken cancellationToken)
     {
         var bytes = new byte[DuplexPayloadBytes];
         Random.Shared.NextBytes(bytes);
@@ -236,10 +236,10 @@ internal static class GuiRemoteServicesScenarios
         finally { remote.RawOutputPath = ""; }
     }
 
-    private static async Task HostedInteractiveAsync(Ma2aRemoteViewModel remote, NativeRuntimePair pair, string service, CancellationToken cancellationToken)
+    private static async Task HostedInteractiveAsync(FabricRemoteViewModel remote, NativeRuntimePair pair, string service, CancellationToken cancellationToken)
     {
         byte[] initial = [0, 255, 128];
-        var additional = new byte[Ma2aServiceSession.MaximumDataLength + 1];
+        var additional = new byte[FabricServiceSession.MaximumDataLength + 1];
         Random.Shared.NextBytes(additional);
         SelectCall(remote, service, 2, "pipe", []);
         Text(remote, "input_hex", Convert.ToHexStringLower(initial));
@@ -262,7 +262,7 @@ internal static class GuiRemoteServicesScenarios
         finally { await StopRunningAsync(remote, running); remote.RawOutputPath = ""; }
     }
 
-    private static async Task HostedCountAsync(Ma2aRemoteViewModel remote, NativeRuntimePair pair, string service, CancellationToken cancellationToken)
+    private static async Task HostedCountAsync(FabricRemoteViewModel remote, NativeRuntimePair pair, string service, CancellationToken cancellationToken)
     {
         SelectCall(remote, service, 2, "count", Encoding.UTF8.GetBytes("3"));
         remote.Fields.Single(field => field.Name == "keep_input_open").Checked = true;
@@ -275,7 +275,7 @@ internal static class GuiRemoteServicesScenarios
         finally { remote.RawOutputPath = ""; }
     }
 
-    private static async Task HostedCancelAsync(Ma2aRemoteViewModel remote, string service, CancellationToken cancellationToken)
+    private static async Task HostedCancelAsync(FabricRemoteViewModel remote, string service, CancellationToken cancellationToken)
     {
         SelectCall(remote, service, 2, "hold", []);
         remote.Fields.Single(field => field.Name == "keep_input_open").Checked = true;
@@ -293,7 +293,7 @@ internal static class GuiRemoteServicesScenarios
         finally { await StopRunningAsync(remote, running); }
     }
 
-    private static async Task StopRunningAsync(Ma2aRemoteViewModel remote, Task running)
+    private static async Task StopRunningAsync(FabricRemoteViewModel remote, Task running)
     {
         if (!running.IsCompleted) await remote.DetachCommand.ExecuteAsync(null);
         await running;
