@@ -883,7 +883,7 @@
     "text_bytes": 4096,
     "collection_items": 256
   },
-  "source_schema_sha256": "d9d0b863136863b12ea9dc44c61721363f3fb4606cadef89495430b08eef2612",
+  "source_schema_sha256": "1f4b18218c621b74e7be8d97453333fd3dbf5b749ec192034786ca836d43b163",
   "types": {
     "agent_message": {
       "type": "object",
