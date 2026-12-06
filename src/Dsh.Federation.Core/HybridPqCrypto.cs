@@ -347,11 +347,19 @@ public static class HybridPqCrypto
     {
         if (!forceBouncyCastleFallback && MLKem.IsSupported)
         {
-            using var kem = MLKem.ImportEncapsulationKey(MLKemAlgorithm.MLKem768, publicKey);
+            using var kem = MLKem.ImportEncapsulationKey(MLKemAlgorithm.MLKem768, publicKey.AsSpan());
             var ciphertext = new byte[MLKemAlgorithm.MLKem768.CiphertextSizeInBytes];
             var sharedSecret = new byte[MLKemAlgorithm.MLKem768.SharedSecretSizeInBytes];
-            kem.Encapsulate(ciphertext, sharedSecret);
-            return (ciphertext, sharedSecret);
+            try
+            {
+                kem.Encapsulate(ciphertext.AsSpan(), sharedSecret.AsSpan());
+                return (ciphertext, sharedSecret);
+            }
+            catch
+            {
+                CryptographicOperations.ZeroMemory(sharedSecret);
+                throw;
+            }
         }
         var encapsulator = new MLKemEncapsulator(MLKemParameters.ml_kem_768);
         encapsulator.Init(new ParametersWithRandom(MLKemPublicKeyParameters.FromEncoding(MLKemParameters.ml_kem_768, publicKey), BcRandom.Value!));
@@ -366,11 +374,19 @@ public static class HybridPqCrypto
         if (!forceBouncyCastleFallback && MLKem.IsSupported)
         {
             using var kem = privateKey.Length == MlKem768PrivateSeedBytes
-                ? MLKem.ImportPrivateSeed(MLKemAlgorithm.MLKem768, privateKey)
-                : MLKem.ImportDecapsulationKey(MLKemAlgorithm.MLKem768, privateKey);
+                ? MLKem.ImportPrivateSeed(MLKemAlgorithm.MLKem768, privateKey.AsSpan())
+                : MLKem.ImportDecapsulationKey(MLKemAlgorithm.MLKem768, privateKey.AsSpan());
             var sharedSecret = new byte[MLKemAlgorithm.MLKem768.SharedSecretSizeInBytes];
-            kem.Decapsulate(ciphertext, sharedSecret);
-            return sharedSecret;
+            try
+            {
+                kem.Decapsulate(ciphertext.AsSpan(), sharedSecret.AsSpan());
+                return sharedSecret;
+            }
+            catch
+            {
+                CryptographicOperations.ZeroMemory(sharedSecret);
+                throw;
+            }
         }
         var bcPriv = privateKey.Length == MlKem768PrivateSeedBytes
             ? MLKemPrivateKeyParameters.FromSeed(MLKemParameters.ml_kem_768, privateKey)
@@ -402,10 +418,12 @@ public static class HybridPqCrypto
         if (!forceBouncyCastleFallback && MLDsa.IsSupported)
         {
             using var dsa = privateKey.Length == MlDsa65PrivateSeedBytes
-                ? MLDsa.ImportMLDsaPrivateSeed(MLDsaAlgorithm.MLDsa65, privateKey)
-                : MLDsa.ImportMLDsaPrivateKey(MLDsaAlgorithm.MLDsa65, privateKey);
+                ? MLDsa.ImportMLDsaPrivateSeed(MLDsaAlgorithm.MLDsa65, privateKey.AsSpan())
+                : MLDsa.ImportMLDsaPrivateKey(MLDsaAlgorithm.MLDsa65, privateKey.AsSpan());
             var sig = new byte[MLDsaAlgorithm.MLDsa65.SignatureSizeInBytes];
-            dsa.SignData(message, sig);
+            dsa.SignData(message.AsSpan(), sig.AsSpan());
+            if (sig.Length != MlDsa65SignatureBytes)
+                throw new CryptographicException($"Unexpected ML-DSA-65 signature length: {sig.Length}.");
             return sig;
         }
         var bcPriv = privateKey.Length == MlDsa65PrivateSeedBytes
@@ -423,8 +441,8 @@ public static class HybridPqCrypto
         {
             if (!forceBouncyCastleFallback && MLDsa.IsSupported)
             {
-                using var dsa = MLDsa.ImportMLDsaPublicKey(MLDsaAlgorithm.MLDsa65, publicKey);
-                return dsa.VerifyData(message, signature);
+                using var dsa = MLDsa.ImportMLDsaPublicKey(MLDsaAlgorithm.MLDsa65, publicKey.AsSpan());
+                return dsa.VerifyData(message.AsSpan(), signature.AsSpan());
             }
             var bcPub = MLDsaPublicKeyParameters.FromEncoding(MLDsaParameters.ml_dsa_65, publicKey);
             var verifier = new MLDsaSigner(MLDsaParameters.ml_dsa_65, deterministic: true);
