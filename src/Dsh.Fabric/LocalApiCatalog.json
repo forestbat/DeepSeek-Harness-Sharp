@@ -1,5 +1,5 @@
 {
-  "schema": "ma2a.local-api",
+  "schema": "fabric.local-api",
   "version": 1,
   "commands": {
     "handshake": {
@@ -139,57 +139,6 @@
         }
       }
     },
-    "private_relay_configure": {
-      "required": [
-        "request_id",
-        "mode",
-        "listen",
-        "public_url",
-        "served_space_ids",
-        "certificate_path",
-        "private_key_path"
-      ],
-      "fields": {
-        "request_id": {
-          "ref": "request_id"
-        },
-        "mode": {
-          "ref": "relay_mode"
-        },
-        "listen": {
-          "type": "string",
-          "min_bytes": 1,
-          "max_bytes": 128
-        },
-        "public_url": {
-          "type": "string",
-          "min_bytes": 1,
-          "max_bytes": 512,
-          "format": "https_url_without_credentials"
-        },
-        "served_space_ids": {
-          "type": "array",
-          "max_items": 256,
-          "items": {
-            "ref": "space_id"
-          }
-        },
-        "certificate_path": {
-          "nullable": {
-            "ref": "path"
-          }
-        },
-        "private_key_path": {
-          "nullable": {
-            "ref": "path"
-          }
-        }
-      }
-    },
-    "private_relay_status": {
-      "required": [],
-      "fields": {}
-    },
     "public_relay_configure": {
       "required": [
         "request_id",
@@ -231,63 +180,11 @@
         }
       }
     },
-    "ui_password_set": {
-      "required": [
-        "request_id",
-        "password"
-      ],
-      "fields": {
-        "request_id": {
-          "ref": "request_id"
-        },
-        "password": {
-          "type": "string",
-          "min_bytes": 1,
-          "max_bytes": 1024
-        }
-      }
-    },
-    "ui_password_reset": {
-      "required": [
-        "request_id",
-        "password"
-      ],
-      "fields": {
-        "request_id": {
-          "ref": "request_id"
-        },
-        "password": {
-          "type": "string",
-          "min_bytes": 1,
-          "max_bytes": 1024
-        }
-      }
-    },
-    "session_revoke_all": {
-      "required": [
-        "request_id"
-      ],
-      "fields": {
-        "request_id": {
-          "ref": "request_id"
-        }
-      }
-    },
     "snapshot_fetch": {
       "required": [],
       "fields": {}
     },
     "graceful_shutdown": {
-      "required": [
-        "request_id"
-      ],
-      "fields": {
-        "request_id": {
-          "ref": "request_id"
-        }
-      }
-    },
-    "private_relay_disable": {
       "required": [
         "request_id"
       ],
@@ -318,50 +215,6 @@
       }
     },
     "snapshot_stamp": {
-      "required": [],
-      "fields": {}
-    },
-    "ui_init": {
-      "required": [
-        "request_id",
-        "password"
-      ],
-      "fields": {
-        "request_id": {
-          "ref": "request_id"
-        },
-        "password": {
-          "type": "string",
-          "min_bytes": 1,
-          "max_bytes": 1024
-        }
-      }
-    },
-    "ui_start": {
-      "required": [
-        "host",
-        "port"
-      ],
-      "fields": {
-        "host": {
-          "type": "string",
-          "min_bytes": 1,
-          "max_bytes": 253,
-          "format": "ip_or_hostname"
-        },
-        "port": {
-          "type": "integer",
-          "wire": "u16",
-          "minimum": 0,
-          "maximum": 65535
-        }
-      }
-    },
-    "ui_stop": {
-      "required": [],
-      "fields": {}
-    },
-    "ui_status": {
       "required": [],
       "fields": {}
     },
@@ -1121,13 +974,6 @@
       "type": "string",
       "format": "lowercase_hex",
       "bytes": 16
-    },
-    "relay_mode": {
-      "type": "enum",
-      "values": [
-        "native_tls",
-        "external_termination"
-      ]
     },
     "request_id": {
       "type": "string",

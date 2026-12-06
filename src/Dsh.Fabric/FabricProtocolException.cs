@@ -1,6 +1,6 @@
-namespace Dsh.Ma2a;
+namespace Dsh.Fabric;
 
-public sealed class Ma2aProtocolException(string error, string? remediation = null)
+public sealed class FabricProtocolException(string error, string? remediation = null)
     : IOException(remediation is null ? error : $"{error}: {remediation}")
 {
     public string Error { get; } = error;
