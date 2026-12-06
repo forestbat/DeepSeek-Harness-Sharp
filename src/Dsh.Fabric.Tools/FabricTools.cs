@@ -4,16 +4,16 @@ using System.Text.Json.Nodes;
 using Dsh.Agent;
 using Dsh.Boot;
 using Dsh.Llm;
-using Dsh.Ma2a.Services;
+using Dsh.Fabric.Services;
 using Dsh.Runtime;
 using Dsh.Safety;
 
-namespace Dsh.Ma2a.Tools;
+namespace Dsh.Fabric.Tools;
 
-public sealed class Ma2aTools : IDisposable
+public sealed class FabricTools(string? defaultStateDirectory = null) : IDisposable
 {
     private const int MaximumSessions = 32;
-    private sealed record OwnedSession(Ma2aServiceSession Session, string? Owner);
+    private sealed record OwnedSession(FabricServiceSession Session, string? Owner);
     private readonly ConcurrentDictionary<string, OwnedSession> _sessions = new();
     private readonly List<IDisposable> _registrations = [];
     private readonly object _lifecycleGate = new();
@@ -21,41 +21,54 @@ public sealed class Ma2aTools : IDisposable
     private Context? _context;
     private int _opening;
     private bool _disposed;
-    private static readonly JsonObject Catalog = JsonNode.Parse(Ma2aLocalContract.Contract.GetRawText())!.AsObject();
+    private static readonly JsonObject Catalog = JsonNode.Parse(FabricLocalContract.Contract.GetRawText())!.AsObject();
 
     public IDisposable Register(Context context)
     {
         _context = context;
         var tools = context.Get<ToolRuntime>(ToolRuntime.ServiceName)!;
-        _registrations.Add(tools.Register(Define("ma2a_describe", "Inspect native MA2A local command fields and types before calling it.",
+        _registrations.Add(tools.Register(Define("fabric_describe", "Inspect native Fabric local command fields and types before calling it.",
             new JsonObject { ["operation"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray(Catalog["commands"]!.AsObject().Select(pair => (JsonNode?)JsonValue.Create(pair.Key)).ToArray()) } }.ToJsonString(),
             ["operation"], DescribeAsync)));
-        _registrations.Add(tools.Register(Define("ma2a_service_prepare", "Prepare a named native service request for ma2a_stream_open. Fields: files use path ROOT:/path, offset/length/destination; exec/shell/process.start use program,args,cwd,stdin; process uses id; agent uses agent,task,text; service.call uses name,version,operation,hex; proxy uses host,port. A returned body preserves native types and binary identifiers.",
-            new JsonObject { ["operation"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray(Ma2aToolRequests.Operations.Select(value => (JsonNode?)JsonValue.Create(value)).ToArray()) }, ["arguments"] = new JsonObject { ["type"] = "object" } }.ToJsonString(),
-            ["operation", "arguments"], (arguments, _) => Task.FromResult<object?>(Ma2aToolRequests.Prepare(arguments.GetProperty("operation").GetString()!, JsonNode.Parse(arguments.GetProperty("arguments").GetRawText())!.AsObject())))));
-        _registrations.Add(tools.Register(Define("ma2a_command", "Call a native MA2A local command. Discover fields with ma2a_describe. Supply a stable request_id for mutations; never retry an unknown outcome with a new ID.",
-            """{"state_directory":{"type":"string"},"command":{"type":"object"}}""", ["state_directory", "command"], CommandAsync)));
-        _registrations.Add(tools.Register(Define("ma2a_stream_open", "Open a native MA2A service session. Body follows the service protocol; encode binary values as {\"$bytes\":\"lowercasehex\"}. Read until the terminal outcome, then close. Cancellation or early close may leave an unknown outcome.",
+        _registrations.Add(tools.Register(Define("fabric_service_prepare", "Prepare a named native service request for fabric_stream_open. Fields: files use path ROOT:/path, offset/length/destination; exec/shell/process.start use program,args,cwd,stdin; process uses id; agent uses agent,task,text; service.call uses name,version,operation,hex; proxy uses host,port. A returned body preserves native types and binary identifiers.",
+            new JsonObject { ["operation"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray(FabricToolRequests.Operations.Select(value => (JsonNode?)JsonValue.Create(value)).ToArray()) }, ["arguments"] = new JsonObject { ["type"] = "object" } }.ToJsonString(),
+            ["operation", "arguments"], (arguments, _) => Task.FromResult<object?>(FabricToolRequests.Prepare(arguments.GetProperty("operation").GetString()!, JsonNode.Parse(arguments.GetProperty("arguments").GetRawText())!.AsObject())))));
+        _registrations.Add(tools.Register(Define("fabric_command", "Call a native Fabric local command on the Host's embedded Fabric node. Discover fields with fabric_describe. Supply a stable request_id for mutations; never retry an unknown outcome with a new ID.",
+            """{"state_directory":{"type":"string"},"command":{"type":"object"}}""", ["command"], CommandAsync)));
+        _registrations.Add(tools.Register(Define("fabric_stream_open", "Open a native Fabric service session via the Host's embedded Fabric node. Body follows the service protocol; encode binary values as {\"$bytes\":\"lowercasehex\"}. Read until the terminal outcome, then close. Cancellation or early close may leave an unknown outcome.",
             """{"state_directory":{"type":"string"},"target":{"type":"string"},"service":{"type":"string","enum":["files","transfer","exec","shell","proxy","process","agent","service"]},"request_id":{"type":"string"},"body":{}}""",
-            ["state_directory", "target", "service", "request_id", "body"], OpenAsync)));
-        _registrations.Add(tools.Register(Define("ma2a_stream_read", "Wait for the next native service frame. Data frames return channel and data_hex. A terminal outcome is authoritative; events alone do not prove completion.",
+            ["target", "service", "request_id", "body"], OpenAsync)));
+        _registrations.Add(tools.Register(Define("fabric_stream_read", "Wait for the next native service frame. Data frames return channel and data_hex. A terminal outcome is authoritative; events alone do not prove completion.",
             """{"handle":{"type":"string"}}""", ["handle"], ReadAsync)));
-        _registrations.Add(tools.Register(Define("ma2a_stream_write", "Send data, end, control or cancel on an open native service session. Data uses hexadecimal bytes, not text conversion.",
+        _registrations.Add(tools.Register(Define("fabric_stream_write", "Send data, end, control or cancel on an open native service session. Data uses hexadecimal bytes, not text conversion.",
             """{"handle":{"type":"string"},"kind":{"type":"string","enum":["data","end","control","cancel"]},"channel":{"type":"integer","minimum":0,"maximum":255},"hex":{"type":"string","description":"Raw data or Hosted Service control bytes in hexadecimal."},"control":{}}""",
             ["handle", "kind"], WriteAsync)));
-        _registrations.Add(tools.Register(Define("ma2a_stream_close", "Detach and release a native service session. Closing before its terminal outcome cancels the operation; durable processes and tasks retain their own lifecycle.",
+        _registrations.Add(tools.Register(Define("fabric_stream_close", "Detach and release a native service session. Closing before its terminal outcome cancels the operation; durable processes and tasks retain their own lifecycle.",
             """{"handle":{"type":"string"}}""", ["handle"], CloseAsync)));
-        _registrations.Add(tools.Register(Define("ma2a_transfer", "Upload or download a file through MA2A with BLAKE3 integrity verification. Remote paths use ROOT:/path. Downloads retain partial files for explicit resumption. Reuse request_id when checking an uncertain upload outcome.",
+        _registrations.Add(tools.Register(Define("fabric_transfer", "Upload or download a file through the Host's embedded Fabric node with BLAKE3 integrity verification. Remote paths use ROOT:/path. Downloads retain partial files for explicit resumption. Reuse request_id when checking an uncertain upload outcome.",
             """{"state_directory":{"type":"string"},"target":{"type":"string"},"direction":{"type":"string","enum":["upload","download"]},"remote_path":{"type":"string"},"local_path":{"type":"string"},"request_id":{"type":"string"},"replace":{"type":"boolean"},"resume":{"type":"boolean"}}""",
-            ["state_directory", "target", "direction", "remote_path", "local_path", "request_id"], TransferAsync, transfer: true)));
+            ["target", "direction", "remote_path", "local_path", "request_id"], TransferAsync, transfer: true)));
         return this;
+    }
+
+    private string ResolveStateDirectory(JsonElement arguments, ToolRunContext execution)
+    {
+        if (arguments.TryGetProperty("state_directory", out var explicitDir)
+            && explicitDir.ValueKind == JsonValueKind.String
+            && !string.IsNullOrWhiteSpace(explicitDir.GetString()))
+            return explicitDir.GetString()!;
+        var ctx = execution.Agent?.Ctx ?? _context;
+        return defaultStateDirectory
+            ?? ctx?.GetProp("fabricStateDirectory") as string
+            ?? (ctx?.GetProp("harnessOptions") as HarnessOptions)?.Home.FabricPath
+            ?? HarnessHome.Resolve().FabricPath;
     }
 
     private static Task<object?> DescribeAsync(JsonElement arguments, ToolRunContext execution)
     {
         var operation = arguments.GetProperty("operation").GetString()!;
         var command = Catalog["commands"]?[operation]
-            ?? throw new ArgumentException("Unknown native MA2A command.");
+            ?? throw new ArgumentException("Unknown native Fabric command.");
         return Task.FromResult<object?>(new JsonObject
         {
             ["version"] = 1,
@@ -68,7 +81,7 @@ public sealed class Ma2aTools : IDisposable
 
     private async Task<object?> CommandAsync(JsonElement arguments, ToolRunContext execution)
     {
-        var client = new Ma2aClient(arguments.GetProperty("state_directory").GetString()!);
+        var client = new FabricClient(ResolveStateDirectory(arguments, execution));
         var command = JsonNode.Parse(arguments.GetProperty("command").GetRawText())!.AsObject();
         if (command["operation"]?.GetValue<string>() == "space_invite" && command["output_path"] is JsonValue path)
             await SafetyFileAccess.AuthorizeAsync(path.GetValue<string>(), "write", execution, execution.Signal);
@@ -83,14 +96,14 @@ public sealed class Ma2aTools : IDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_sessions.Count + _opening >= MaximumSessions)
-                throw new InvalidOperationException("Close an existing MA2A session before opening another.");
+                throw new InvalidOperationException("Close an existing Fabric session before opening another.");
             _opening++;
         }
         try
         {
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(execution.Signal, _lifetime.Token);
-            var client = new Ma2aClient(arguments.GetProperty("state_directory").GetString()!);
-            var session = await Ma2aServiceSession.OpenAsync(client,
+            var client = new FabricClient(ResolveStateDirectory(arguments, execution));
+            var session = await FabricServiceSession.OpenAsync(client,
                 arguments.GetProperty("target").GetString()!, arguments.GetProperty("service").GetString()!,
                 arguments.GetProperty("request_id").GetString()!, JsonNode.Parse(arguments.GetProperty("body").GetRawText())!, linked.Token);
             var handle = Guid.NewGuid().ToString("N");
@@ -101,7 +114,7 @@ public sealed class Ma2aTools : IDisposable
                     return new { handle };
                 }
             await session.DisposeAsync();
-            throw new ObjectDisposedException(nameof(Ma2aTools));
+            throw new ObjectDisposedException(nameof(FabricTools));
         }
         finally { lock (_lifecycleGate) _opening--; }
     }
@@ -115,13 +128,13 @@ public sealed class Ma2aTools : IDisposable
             var result = new
             {
                 kind = frame.Kind.ToString(),
-                payload_hex = frame.Kind == Ma2aFrameKind.Data ? null : Convert.ToHexStringLower(frame.Payload.Span),
-                channel = frame.Kind is Ma2aFrameKind.Data or Ma2aFrameKind.End ? (byte?)frame.Channel : null,
-                data_hex = frame.Kind == Ma2aFrameKind.Data ? Convert.ToHexStringLower(frame.Data.Span) : null,
-                cbor = frame.Kind is Ma2aFrameKind.Accept or Ma2aFrameKind.Outcome
-                    || frame.Kind == Ma2aFrameKind.Control && session.Service != "service" ? frame.DecodeCbor() : null,
+                payload_hex = frame.Kind == FabricFrameKind.Data ? null : Convert.ToHexStringLower(frame.Payload.Span),
+                channel = frame.Kind is FabricFrameKind.Data or FabricFrameKind.End ? (byte?)frame.Channel : null,
+                data_hex = frame.Kind == FabricFrameKind.Data ? Convert.ToHexStringLower(frame.Data.Span) : null,
+                cbor = frame.Kind is FabricFrameKind.Accept or FabricFrameKind.Outcome
+                    || frame.Kind == FabricFrameKind.Control && session.Service != "service" ? frame.DecodeCbor() : null,
             };
-            if (frame.Kind == Ma2aFrameKind.Outcome) await CloseAsync(arguments, execution);
+            if (frame.Kind == FabricFrameKind.Outcome) await CloseAsync(arguments, execution);
             return result;
         }
         catch (Exception error) when (error is IOException or OperationCanceledException)
@@ -171,19 +184,19 @@ public sealed class Ma2aTools : IDisposable
     {
         var handle = arguments.GetProperty("handle").GetString()!;
         if (!_sessions.TryGetValue(handle, out var owned)) return new { closed = true };
-        if (owned.Owner != execution.Agent?.Session.Id.Value) throw new ArgumentException("Unknown or closed MA2A service handle.");
+        if (owned.Owner != execution.Agent?.Session.Id.Value) throw new ArgumentException("Unknown or closed Fabric service handle.");
         if (_sessions.TryRemove(handle, out var removed)) await removed.Session.DisposeAsync();
         return new { closed = true };
     }
 
-    private Ma2aServiceSession Session(JsonElement arguments, ToolRunContext execution)
+    private FabricServiceSession Session(JsonElement arguments, ToolRunContext execution)
         => _sessions.TryGetValue(arguments.GetProperty("handle").GetString()!, out var owned)
             && owned.Owner == execution.Agent?.Session.Id.Value
-            ? owned.Session : throw new ArgumentException("Unknown or closed MA2A service handle.");
+            ? owned.Session : throw new ArgumentException("Unknown or closed Fabric service handle.");
 
     private async Task<object?> TransferAsync(JsonElement arguments, ToolRunContext execution)
     {
-        var client = new Ma2aClient(arguments.GetProperty("state_directory").GetString()!);
+        var client = new FabricClient(ResolveStateDirectory(arguments, execution));
         var endpoint = arguments.GetProperty("target").GetString()!;
         var remote = arguments.GetProperty("remote_path").GetString()!;
         var local = Path.GetFullPath(arguments.GetProperty("local_path").GetString()!, execution.Agent?.Session.WorkingDirectory ?? Environment.CurrentDirectory);
@@ -191,7 +204,7 @@ public sealed class Ma2aTools : IDisposable
         var replace = arguments.TryGetProperty("replace", out var overwrite) && overwrite.GetBoolean();
         var direction = arguments.GetProperty("direction").GetString();
         var activeSettings = ((execution.Agent?.Ctx ?? _context)?.GetProp("harnessOptions") as HarnessOptions)?.Home.SettingsFile;
-        var partial = $"{local}{Ma2aFileTransfer.PartialFileSuffix}";
+        var partial = $"{local}{FabricFileTransfer.PartialFileSuffix}";
         string[] writes = [local, partial, $"{partial}.meta", $"{partial}.meta.new", $"{partial}.lock"];
         if (direction == "download" && activeSettings is not null && writes.Any(path => CanonicalFilePath.SameFile(path, activeSettings)))
             throw new InvalidOperationException("Use the settings editor to update the active settings document with a reviewed diff.");
@@ -205,8 +218,8 @@ public sealed class Ma2aTools : IDisposable
         }
         return direction switch
         {
-            "upload" => await Ma2aFileTransfer.UploadAsync(client, endpoint, remote, local, requestId, replace, cancellationToken: execution.Signal),
-            "download" => await Ma2aFileTransfer.DownloadAsync(client, endpoint, remote, local, requestId, replace,
+            "upload" => await FabricFileTransfer.UploadAsync(client, endpoint, remote, local, requestId, replace, cancellationToken: execution.Signal),
+            "download" => await FabricFileTransfer.DownloadAsync(client, endpoint, remote, local, requestId, replace,
                 !arguments.TryGetProperty("resume", out var resume) || resume.GetBoolean(), cancellationToken: execution.Signal),
             _ => throw new ArgumentException("Unknown transfer direction."),
         };
@@ -225,11 +238,11 @@ public sealed class Ma2aTools : IDisposable
         },
         Output = new ToolOutputDefinition(new JsonObject { ["type"] = "object" },
             (_, value) => [new TextBlock(value.GetRawText())]),
-        Disclosure = new ToolDisclosure("ma2a", "Manage MA2A Runtime resources and call native remote services."),
+        Disclosure = new ToolDisclosure("fabric", "Manage Fabric Runtime resources and call native remote services."),
         MediatesFileAccess = transfer,
         WriteTargets = transfer ? (arguments, execution) => arguments.GetProperty("direction").GetString() == "download"
             ? [Path.GetFullPath(arguments.GetProperty("local_path").GetString()!, execution.Agent?.Session.WorkingDirectory ?? Environment.CurrentDirectory)] : []
-            : name == "ma2a_command" ? (arguments, _) => arguments.TryGetProperty("command", out var command)
+            : name == "fabric_command" ? (arguments, _) => arguments.TryGetProperty("command", out var command)
                 && command.TryGetProperty("operation", out var operation) && operation.GetString() == "space_invite"
                 && command.TryGetProperty("output_path", out var path) && path.ValueKind == JsonValueKind.String
                     ? [Path.GetFullPath(path.GetString()!)] : [] : null,
