@@ -419,9 +419,17 @@ public sealed class FabricGuiTests
     {
         var rootA = TempTree.CreateCompactSocketDirectory();
         var rootB = TempTree.CreateCompactSocketDirectory();
+        var fabricA = TempTree.CreateCompactSocketDirectory();
+        var fabricB = TempTree.CreateCompactSocketDirectory();
         try
         {
             var cancellationToken = TestContext.Current.CancellationToken;
+            if (!OperatingSystem.IsWindows())
+            {
+                TempTree.AssertFitsMacOsSocketLimit(Path.Combine(fabricA, "run-v1", "control.sock"));
+                TempTree.AssertFitsMacOsSocketLimit(Path.Combine(fabricB, "run-v1", "control.sock"));
+            }
+
             var homeA = HarnessHome.Resolve(rootA);
             var homeB = HarnessHome.Resolve(rootB);
             using var appA = await ConfigBoot.Compose(
@@ -430,43 +438,99 @@ public sealed class FabricGuiTests
             using var appB = await ConfigBoot.Compose(
                 new HarnessOptions(homeB, rootB, IsTui: false),
                 global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+            appA.Ctx.SetOwn("fabricStateDirectory", fabricA);
+            appB.Ctx.SetOwn("fabricStateDirectory", fabricB);
 
             await using (var hostA = await HarnessRemoteHostBackend.CreateAsync(appA, cancellationToken: cancellationToken))
             await using (var hostB = await HarnessRemoteHostBackend.CreateAsync(appB, cancellationToken: cancellationToken))
             {
-                Assert.Equal(homeA.FabricPath, appA.Ctx.GetProp("fabricStateDirectory"));
-                Assert.Equal(homeB.FabricPath, appB.Ctx.GetProp("fabricStateDirectory"));
-                if (!FabricRuntimeHost.IsNativeTransportAvailable)
-                {
-                    Assert.Null(hostA.Fabric);
-                    Assert.Null(hostB.Fabric);
-                    return;
-                }
+                Assert.Equal(fabricA, appA.Ctx.GetProp("fabricStateDirectory"));
+                Assert.Equal(fabricB, appB.Ctx.GetProp("fabricStateDirectory"));
+                Assert.True(FabricRuntimeHost.IsTransportAvailable);
+
+                var controlA = Assert.IsType<FabricHostControl>(appA.Ctx.GetProp(FabricHostControl.PropName));
+                Assert.Same(controlA, hostA.FabricControl);
+                Assert.Equal("Running", controlA.State);
 
                 Assert.NotNull(hostA.Fabric);
                 Assert.NotNull(hostB.Fabric);
-                Assert.Equal(homeA.FabricPath, hostA.Fabric.StateDirectory);
-                Assert.Equal(homeB.FabricPath, hostB.Fabric.StateDirectory);
+                Assert.Equal(fabricA, hostA.Fabric.StateDirectory);
+                Assert.Equal(fabricB, hostB.Fabric.StateDirectory);
                 Assert.NotEqual(hostA.Fabric.EndpointId, hostB.Fabric.EndpointId);
 
-                var infoA = await new FabricClient(homeA.FabricPath).CallAsync(
+                var infoA = await new FabricClient(fabricA).CallAsync(
                     new JsonObject { ["operation"] = "endpoint_info" }, cancellationToken);
-                var infoB = await new FabricClient(homeB.FabricPath).CallAsync(
+                var infoB = await new FabricClient(fabricB).CallAsync(
                     new JsonObject { ["operation"] = "endpoint_info" }, cancellationToken);
-                Assert.Equal(hostA.Fabric.EndpointId, infoA.GetProperty("result").GetProperty("payload").GetProperty("endpoint_id").GetString());
+                var payloadA = infoA.GetProperty("result").GetProperty("payload");
+                Assert.Equal(hostA.Fabric.EndpointId, payloadA.GetProperty("endpoint_id").GetString());
+                Assert.False(string.IsNullOrWhiteSpace(payloadA.GetProperty("transport").GetProperty("mode").GetString()));
                 Assert.Equal(hostB.Fabric.EndpointId, infoB.GetProperty("result").GetProperty("payload").GetProperty("endpoint_id").GetString());
             }
 
-            if (FabricRuntimeHost.IsNativeTransportAvailable)
-            {
-                await Assert.ThrowsAnyAsync<Exception>(() => new FabricClient(homeA.FabricPath).CallAsync(
-                    new JsonObject { ["operation"] = "status" }, cancellationToken));
-            }
+            await Assert.ThrowsAnyAsync<Exception>(() => new FabricClient(fabricA).CallAsync(
+                new JsonObject { ["operation"] = "status" }, cancellationToken));
         }
         finally
         {
             TempTree.Delete(rootA);
             TempTree.Delete(rootB);
+            TempTree.Delete(fabricA);
+            TempTree.Delete(fabricB);
+        }
+    }
+
+    [Fact]
+    public async Task FabricViewModel_ControlsHostLifecycle_AndTracksTransportStatus()
+    {
+        var root = TempTree.CreateCompactSocketDirectory();
+        var fabricDir = TempTree.CreateCompactSocketDirectory();
+        try
+        {
+            var cancellationToken = TestContext.Current.CancellationToken;
+            if (!OperatingSystem.IsWindows())
+                TempTree.AssertFitsMacOsSocketLimit(Path.Combine(fabricDir, "run-v1", "control.sock"));
+
+            var home = HarnessHome.Resolve(root);
+            using var app = await ConfigBoot.Compose(
+                new HarnessOptions(home, root, IsTui: false),
+                global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+            app.Ctx.SetOwn("fabricStateDirectory", fabricDir);
+
+            await using var host = await HarnessRemoteHostBackend.CreateAsync(app, cancellationToken: cancellationToken);
+            using var model = new FabricViewModel(host.FabricControl.StateDirectory, host.FabricControl);
+
+            Assert.True(model.CanControlHostLifecycle);
+            Assert.Equal("Running", model.LifecycleStatus);
+            Assert.False(model.StartHostCommand.CanExecute(null));
+            Assert.True(model.StopHostCommand.CanExecute(null));
+            Assert.True(model.RestartHostCommand.CanExecute(null));
+
+            await model.ConnectCommand.ExecuteAsync(null);
+            Assert.True(model.Connected);
+            Assert.NotEqual("未连接", model.TransportStatus);
+
+            await model.StopHostCommand.ExecuteAsync(null);
+            Assert.Equal("Stopped", host.FabricControl.State);
+            Assert.Null(host.Fabric);
+            Assert.Equal("Stopped", model.LifecycleStatus);
+            Assert.False(model.Connected);
+            Assert.True(model.StartHostCommand.CanExecute(null));
+
+            await model.StartHostCommand.ExecuteAsync(null);
+            Assert.Equal("Running", host.FabricControl.State);
+            Assert.NotNull(host.Fabric);
+            Assert.Equal("Running", model.LifecycleStatus);
+            Assert.True(model.Connected);
+
+            await model.RestartHostCommand.ExecuteAsync(null);
+            Assert.Equal("Running", host.FabricControl.State);
+            Assert.True(model.Connected);
+        }
+        finally
+        {
+            TempTree.Delete(root);
+            TempTree.Delete(fabricDir);
         }
     }
 }
