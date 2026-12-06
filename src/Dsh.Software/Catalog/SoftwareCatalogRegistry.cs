@@ -54,6 +54,7 @@ public static class SoftwareCatalogRegistry
         ["curl"] = "curl",
         ["lazygit"] = "lazygit",
         ["texlab"] = "texlab",
+        ["officecli"] = "officecli",
     };
 
     public static bool IsRecommended(string id) => RecommendedSet.Contains(id);

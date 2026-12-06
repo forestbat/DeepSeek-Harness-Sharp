@@ -24,11 +24,12 @@ public sealed class SoftwareCatalogAndFormatTests : IDisposable
         Assert.Contains(load.Layers, l => l.SourceName == "base.yaml" && l.OriginKind == "embedded");
         Assert.Contains(load.Layers, l => l.SourceName == "toolchains.yaml" && l.OriginKind == "embedded");
         Assert.Contains(load.Layers, l => l.SourceName == "ai-agents.yaml" && l.OriginKind == "embedded");
+        Assert.Contains(load.Layers, l => l.SourceName == "office.yaml" && l.OriginKind == "embedded");
         Assert.Contains(load.Layers, l => l.SourceName == "sets.json" && l.OriginKind == "embedded");
         Assert.DoesNotContain(load.Layers, l => l.SourceName.EndsWith(".toml", StringComparison.OrdinalIgnoreCase));
 
         Assert.True(load.Document.Methods.ContainsKey("dotnet-tool"));
-        foreach (var expectedTool in new[] { "dotnet-sdk", "nuget", "csharpier", "dotnet-script", "dotnet-outdated", "everything", "fd", "ripgrep", "git", "gh", "jq", "curl" })
+        foreach (var expectedTool in new[] { "dotnet-sdk", "nuget", "csharpier", "dotnet-script", "dotnet-outdated", "everything", "fd", "officecli", "ripgrep", "git", "gh", "jq", "curl" })
             Assert.True(load.Document.Tools.ContainsKey(expectedTool), $"Expected catalog tool '{expectedTool}'.");
 
         Assert.Contains("os:windows", load.Document.Tools["everything"].When);
@@ -49,8 +50,40 @@ public sealed class SoftwareCatalogAndFormatTests : IDisposable
             Assert.DoesNotContain(agentId, userExpanded);
         }
 
+        var officeCli = load.Document.Tools["officecli"];
+        Assert.Equal("office", officeCli.Category);
+        Assert.Equal("officecli --version", officeCli.Detect?.Cmd);
+        Assert.False(SoftwareCatalogRegistry.IsRecommended("officecli"));
+        Assert.Equal(["officecli"], load.Document.Bundles["office"].Items);
+        Assert.Contains("officecli", fullExpanded);
+        Assert.Contains("officecli", userExpanded);
+        Assert.DoesNotContain("officecli", recommendedExpanded);
+
+        var brewEntry = Assert.Single(officeCli.Install, e => e.Method == "brew");
+        Assert.Equal("officecli", brewEntry.Params["package"].AsString());
+        Assert.Equal(["homebrew"], brewEntry.Depends);
+
+        var psEntry = Assert.Single(officeCli.Install, e => e.Method == "ps-script");
+        Assert.Equal("https://raw.githubusercontent.com/iOfficeAI/OfficeCLI/main/install.ps1", psEntry.Params["url"].AsString());
+        Assert.Equal("tag_name", psEntry.Latest?.Json);
+
+        var scriptEntry = Assert.Single(officeCli.Install, e => e.Method == "script");
+        Assert.Equal("https://raw.githubusercontent.com/iOfficeAI/OfficeCLI/main/install.sh", scriptEntry.Params["url"].AsString());
+        Assert.Equal("bash", scriptEntry.Params["shell"].AsString());
+        Assert.Equal(["curl"], scriptEntry.Depends);
+        Assert.Equal("tag_name", scriptEntry.Latest?.Json);
+
+        var npmEntry = Assert.Single(officeCli.Install, e => e.Method == "npm");
+        Assert.Equal("@officecli/officecli", npmEntry.Params["package"].AsString());
+        Assert.Equal(["nodejs"], npmEntry.Depends);
+
+        var releaseEntry = Assert.Single(officeCli.Install, e => e.Method == "github-release");
+        Assert.Equal("iOfficeAI/OfficeCLI", releaseEntry.Params["repo"].AsString());
+
         Assert.Equal(SoftwareCatalogRegistry.RecommendedIds, load.Document.Bundles[SoftwareCatalogRegistry.RecommendedBundleId].Items);
         Assert.Equal(["dotnet-sdk", "nuget", "csharpier", "dotnet-script", "dotnet-outdated"], load.Document.Bundles["dotnet"].Items);
+
+        Assert.Equal("officecli", SoftwareCatalogRegistry.TryResolveItemId("officecli"));
 
         Assert.Equal("codex", SoftwareCatalogRegistry.TryResolveItemId("codex"));
         Assert.Equal("claude", SoftwareCatalogRegistry.TryResolveItemId("claude"));

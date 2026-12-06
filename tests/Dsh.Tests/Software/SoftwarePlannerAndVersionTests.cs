@@ -320,6 +320,66 @@ public sealed class SoftwarePlannerAndVersionTests : IDisposable
         Assert.Equal("github-release", linuxFdUnit.Via);
     }
 
+    [Fact]
+    public void Planner_SelectsCrossPlatformRoutesForOfficeCli()
+    {
+        var catalog = CatalogLoader.Load().Document;
+        Assert.Equal("1.0.163", SoftwareStatusProbe.ExtractVersion("officecli 1.0.163", catalog.Tools["officecli"].Detect?.Version));
+
+        var macFacts = CreateFacts("macos", "macos", ["macos", "darwin"], ["zsh", "bash"], userMode: true);
+        var homebrewPresent = new[]
+        {
+            new SoftwareItemStatus("homebrew", "tool", "base", "installed", Present: true, Version: "4.4.0"),
+        };
+        var macBrewPlan = SoftwarePlanner.PlanInstall(["officecli"], homebrewPresent, catalog, macFacts);
+        var macBrewUnit = Assert.Single(macBrewPlan.Units, u => u.Id == "officecli");
+        Assert.Equal("brew", macBrewUnit.Via);
+        Assert.Equal("user", macBrewUnit.Scope);
+        Assert.Contains("brew install officecli", macBrewUnit.Steps[0].Cmd, StringComparison.Ordinal);
+
+        var curlPresent = new[]
+        {
+            new SoftwareItemStatus("curl", "tool", "base", "installed", Present: true, Version: "8.7.1"),
+        };
+        var macScriptPlan = SoftwarePlanner.PlanInstall(["officecli"], curlPresent, catalog, macFacts);
+        var macScriptUnit = Assert.Single(macScriptPlan.Units, u => u.Id == "officecli");
+        Assert.Equal("script", macScriptUnit.Via);
+        Assert.Contains("https://raw.githubusercontent.com/iOfficeAI/OfficeCLI/main/install.sh", macScriptUnit.Steps[0].Cmd, StringComparison.Ordinal);
+
+        var winFacts = CreateFacts("windows", "windows", ["windows"], ["pwsh"], userMode: true);
+        var winPlan = SoftwarePlanner.PlanInstall(["officecli"], [], catalog, winFacts);
+        var winUnit = Assert.Single(winPlan.Units, u => u.Id == "officecli");
+        Assert.Equal("ps-script", winUnit.Via);
+        Assert.Equal("user", winUnit.Scope);
+        Assert.Contains("https://raw.githubusercontent.com/iOfficeAI/OfficeCLI/main/install.ps1", winUnit.Steps[0].Cmd, StringComparison.Ordinal);
+        Assert.Contains("| iex", winUnit.Steps[0].Cmd, StringComparison.Ordinal);
+
+        var linuxFacts = CreateFacts("linux", "ubuntu", ["ubuntu", "debian"], ["bash"], userMode: true);
+        var linuxScriptPlan = SoftwarePlanner.PlanInstall(["officecli"], curlPresent, catalog, linuxFacts);
+        var linuxScriptUnit = Assert.Single(linuxScriptPlan.Units, u => u.Id == "officecli");
+        Assert.Equal("script", linuxScriptUnit.Via);
+        Assert.Equal("user", linuxScriptUnit.Scope);
+        Assert.Contains("https://raw.githubusercontent.com/iOfficeAI/OfficeCLI/main/install.sh", linuxScriptUnit.Steps[0].Cmd, StringComparison.Ordinal);
+        Assert.Contains("bash -s --", linuxScriptUnit.Steps[0].Cmd, StringComparison.Ordinal);
+
+        var nodePresent = new[]
+        {
+            new SoftwareItemStatus("nodejs", "tool", "toolchains", "installed", Present: true, Version: "22.14.0"),
+        };
+        var linuxNpmPlan = SoftwarePlanner.PlanInstall(["officecli"], nodePresent, catalog, linuxFacts);
+        var linuxNpmUnit = Assert.Single(linuxNpmPlan.Units, u => u.Id == "officecli");
+        Assert.Equal("npm", linuxNpmUnit.Via);
+        Assert.Equal("user", linuxNpmUnit.Scope);
+        Assert.Contains("npm install -g", linuxNpmUnit.Steps[0].Cmd, StringComparison.Ordinal);
+        Assert.Contains("@officecli/officecli", linuxNpmUnit.Steps[0].Cmd, StringComparison.Ordinal);
+
+        var linuxFallbackPlan = SoftwarePlanner.PlanInstall(["officecli"], [], catalog, linuxFacts);
+        var linuxFallbackUnit = Assert.Single(linuxFallbackPlan.Units, u => u.Id == "officecli");
+        Assert.Equal("github-release", linuxFallbackUnit.Via);
+        Assert.Equal("iOfficeAI/OfficeCLI", linuxFallbackUnit.Steps[0].NativeApply?.Params["repo"]);
+        Assert.Equal("officecli-linux-x64", linuxFallbackUnit.Steps[0].NativeApply?.Params["asset"]);
+    }
+
     private sealed class RecordingProbeRunner(Func<string, CommandOutput> respond) : ISoftwareCommandRunner
     {
         public ConcurrentQueue<string> Commands { get; } = new();

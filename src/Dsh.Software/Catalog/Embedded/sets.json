@@ -34,7 +34,8 @@
         "toolchains",
         "terminal",
         "editors",
-        "containers"
+        "containers",
+        "office"
       ]
     },
     "user": {
@@ -66,7 +67,8 @@
         "neovim",
         "texlab",
         "lazydocker",
-        "dive"
+        "dive",
+        "officecli"
       ]
     }
   }
