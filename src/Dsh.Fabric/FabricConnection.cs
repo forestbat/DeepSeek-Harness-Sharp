@@ -5,9 +5,9 @@ using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using Dsh.Runtime;
 
-namespace Dsh.Ma2a;
+namespace Dsh.Fabric;
 
-internal static class Ma2aConnection
+internal static class FabricConnection
 {
     internal const int MaximumRequestBytes = 16_384;
     internal const int MaximumResponseBytes = 65_536;
@@ -22,7 +22,7 @@ internal static class Ma2aConnection
         if (missing)
             return null;
         // The daemon hashes the raw UTF-16LE code units of the resolved Windows path.
-        return $"ma2a-{Blake3.Hasher.Hash(MemoryMarshal.AsBytes((path ?? stateDirectory).AsSpan()))}";
+        return $"fabric-{Blake3.Hasher.Hash(MemoryMarshal.AsBytes((path ?? stateDirectory).AsSpan()))}";
     }
 
     internal static async Task<Stream> ConnectAsync(string stateDirectory, CancellationToken cancellationToken)
@@ -51,7 +51,7 @@ internal static class Ma2aConnection
                 if (pipe is not null)
                     await pipe.DisposeAsync();
                 if (error is OperationCanceledException && deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-                    throw new Ma2aProtocolException("connection_timeout", pipe is null
+                    throw new FabricProtocolException("connection_timeout", pipe is null
                         ? $"The runtime did not create the state directory '{stateDirectory}' before the connection timed out. Check the path and start the runtime."
                         : $"Timed out connecting to the named pipe for state directory '{stateDirectory}'. Check that the runtime is running for this directory.");
                 throw;
@@ -69,7 +69,7 @@ internal static class Ma2aConnection
     internal static async Task WriteAsync(Stream stream, ulong correlation, ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
     {
         if (payload.Length is 0 or > MaximumRequestBytes)
-            throw new Ma2aProtocolException("invalid_frame", "The local request exceeds the protocol bound.");
+            throw new FabricProtocolException("invalid_frame", "The local request exceeds the protocol bound.");
         var header = new byte[HeaderBytes];
         BinaryPrimitives.WriteUInt32BigEndian(header, (uint)payload.Length);
         BinaryPrimitives.WriteUInt64BigEndian(header.AsSpan(sizeof(uint)), correlation);
@@ -94,9 +94,9 @@ internal static class Ma2aConnection
             await ReadBoundedAsync(_header.AsMemory(1));
             var length = BinaryPrimitives.ReadUInt32BigEndian(_header);
             if (length is 0 or > MaximumResponseBytes)
-                throw new Ma2aProtocolException("invalid_frame", "The local response exceeds the protocol bound.");
+                throw new FabricProtocolException("invalid_frame", "The local response exceeds the protocol bound.");
             if (BinaryPrimitives.ReadUInt64BigEndian(_header.AsSpan(sizeof(uint))) != correlation)
-                throw new Ma2aProtocolException("correlation_mismatch");
+                throw new FabricProtocolException("correlation_mismatch");
             var payload = new byte[length];
             await ReadBoundedAsync(payload);
             return payload;
@@ -107,7 +107,7 @@ internal static class Ma2aConnection
             _deadline.CancelAfter(TransportDeadline);
             try { await stream.ReadExactlyAsync(buffer, _deadline.Token); }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            { throw new Ma2aProtocolException("invalid_frame", "The peer stalled while sending a frame."); }
+            { throw new FabricProtocolException("invalid_frame", "The peer stalled while sending a frame."); }
             finally { _deadline.CancelAfter(Timeout.InfiniteTimeSpan); }
         }
 
