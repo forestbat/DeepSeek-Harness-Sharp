@@ -2,7 +2,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
-namespace Dsh.Transport;
+namespace Dsh.Transport.Pqc;
 
 // JSON wire DTO for a hybrid encrypted envelope.
 public sealed record HybridEncryptedEnvelopeDto(

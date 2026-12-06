@@ -1,6 +1,7 @@
+using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
-using Dsh.Transport;
+using Dsh.Transport.Pqc;
 using Org.BouncyCastle.Crypto.Generators;
 using Org.BouncyCastle.Crypto.Parameters;
 using Org.BouncyCastle.Security;
@@ -223,7 +224,7 @@ public sealed class HybridPqCryptoTests
     [InlineData(true, true)]
     [InlineData(false, true)]
     [InlineData(true, false)]
-    public void HybridEncryption_CompactJsonRoundTripsAndRejectsMalformedPayloads(
+    public void HybridEncryption_CompactJsonAndUtf8RoundTripAndRejectMalformedPayloads(
         bool encryptWithFallback,
         bool decryptWithFallback)
     {
@@ -241,21 +242,182 @@ public sealed class HybridPqCryptoTests
         Assert.Contains("\"version\":1", compactJson, StringComparison.Ordinal);
         Assert.Contains($"\"algorithm\":\"{HybridPqCrypto.HybridEncryptionAlgorithm}\"", compactJson, StringComparison.Ordinal);
 
-        var decrypted = HybridPqCrypto.DecryptFromCompactJson(
-            keyPair,
-            compactJson,
+        Assert.Equal(plaintext, HybridPqCrypto.DecryptFromCompactJson(keyPair, compactJson, aad, decryptWithFallback));
+        Assert.Equal(plaintext, HybridPqCrypto.DecryptFromCompactJson(keyPair, Encoding.UTF8.GetBytes(compactJson), aad, decryptWithFallback));
+
+        var compactUtf8 = HybridPqCrypto.EncryptToCompactUtf8(
+            keyPair.PublicKey,
+            plaintext,
             aad,
-            forceBouncyCastleFallback: decryptWithFallback);
-        Assert.Equal(plaintext, decrypted);
+            forceBouncyCastleFallback: encryptWithFallback);
+        var compactUtf8String = Encoding.UTF8.GetString(compactUtf8);
+        Assert.DoesNotContain("\\u002B", compactUtf8String, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(plaintext, HybridPqCrypto.DecryptFromCompactJson(keyPair, compactUtf8, aad, decryptWithFallback));
+        Assert.Equal(plaintext, HybridPqCrypto.DecryptFromCompactJson(keyPair, compactUtf8String, aad, decryptWithFallback));
 
         Assert.ThrowsAny<CryptographicException>(() =>
             HybridPqCrypto.DecryptFromCompactJson(keyPair, compactJson, Encoding.UTF8.GetBytes("wrong-aad"), decryptWithFallback));
+        Assert.ThrowsAny<CryptographicException>(() =>
+            HybridPqCrypto.DecryptFromCompactJson(keyPair, compactUtf8, Encoding.UTF8.GetBytes("wrong-aad"), decryptWithFallback));
         Assert.Throws<CryptographicException>(() =>
             HybridPqCrypto.DecryptFromCompactJson(keyPair, "{not-valid-json", aad, decryptWithFallback));
         Assert.Throws<CryptographicException>(() =>
             HybridPqCrypto.DecryptFromCompactJson(keyPair, "{}", aad, decryptWithFallback));
         Assert.Throws<CryptographicException>(() =>
             HybridPqCrypto.DecryptFromCompactJson(keyPair, "null", aad, decryptWithFallback));
+        Assert.Throws<CryptographicException>(() =>
+            HybridPqCrypto.DecryptFromCompactJson(keyPair, ReadOnlySpan<byte>.Empty, aad, decryptWithFallback));
+        Assert.Throws<CryptographicException>(() =>
+            HybridPqCrypto.DecryptFromCompactJson(keyPair, "null"u8, aad, decryptWithFallback));
+        Assert.Throws<CryptographicException>(() =>
+            HybridPqCrypto.DecryptFromCompactJson(keyPair, "{}"u8, aad, decryptWithFallback));
+        Assert.Throws<CryptographicException>(() =>
+            HybridPqCrypto.DecryptFromCompactJson(keyPair, [0xFF, 0xFE], aad, decryptWithFallback));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void HybridBinaryWire_RoundTripsAndRejectsMalformedOrTamperedPayloads(
+        bool encryptWithFallback,
+        bool decryptWithFallback)
+    {
+        var encKeyPair = HybridPqCrypto.GenerateEncryptionKeyPair(forceBouncyCastleFallback: decryptWithFallback);
+        var plaintext = Encoding.UTF8.GetBytes("binary-wire-payload");
+        var aad = Encoding.UTF8.GetBytes("binary-wire-aad");
+
+        var wireBytes = HybridPqCrypto.EncryptToBytes(encKeyPair.PublicKey, plaintext, aad, encryptWithFallback);
+        var expectedHeaderBytes = 1 + sizeof(ushort) + Encoding.UTF8.GetByteCount(HybridPqCrypto.HybridEncryptionAlgorithm);
+        var expectedEnvelopeBytes = expectedHeaderBytes
+            + HybridPqCrypto.X25519KeyBytes
+            + HybridPqCrypto.MlKem768CiphertextBytes
+            + HybridPqCrypto.AesNonceBytes
+            + HybridPqCrypto.AesTagBytes
+            + plaintext.Length;
+        Assert.Equal(expectedEnvelopeBytes, wireBytes.Length);
+        Assert.Equal(plaintext, HybridPqCrypto.DecryptFromBytes(encKeyPair, wireBytes, aad, decryptWithFallback));
+
+        var parsedEnvelope = HybridPqCrypto.DeserializeEnvelope(wireBytes);
+        Assert.Equal(plaintext, HybridPqCrypto.Decrypt(encKeyPair, parsedEnvelope, aad, decryptWithFallback));
+        Assert.Equal(wireBytes, HybridPqCrypto.SerializeEnvelope(parsedEnvelope));
+
+        var emptyWire = HybridPqCrypto.EncryptToBytes(encKeyPair.PublicKey, [], [], encryptWithFallback);
+        Assert.Empty(HybridPqCrypto.DecryptFromBytes(encKeyPair, emptyWire, [], decryptWithFallback));
+
+        var classicEnvelope = HybridPqCrypto.Encrypt(encKeyPair.PublicKey, plaintext, aad, encryptWithFallback);
+        Assert.Equal(plaintext, HybridPqCrypto.DecryptFromBytes(encKeyPair, HybridPqCrypto.SerializeEnvelope(classicEnvelope), aad, decryptWithFallback));
+
+        Assert.Throws<CryptographicException>(() => HybridPqCrypto.DecryptFromBytes(encKeyPair, [], aad, decryptWithFallback));
+        Assert.Throws<CryptographicException>(() => HybridPqCrypto.DecryptFromBytes(encKeyPair, wireBytes.AsSpan(0, 2), aad, decryptWithFallback));
+        Assert.Throws<CryptographicException>(() => HybridPqCrypto.DecryptFromBytes(encKeyPair, emptyWire.AsSpan(0, emptyWire.Length - 1), [], decryptWithFallback));
+
+        var zeroAlgLen = (byte[])wireBytes.Clone();
+        BinaryPrimitives.WriteUInt16LittleEndian(zeroAlgLen.AsSpan(1, sizeof(ushort)), 0);
+        Assert.Throws<CryptographicException>(() => HybridPqCrypto.DeserializeEnvelope(zeroAlgLen));
+
+        var badUtf8Alg = (byte[])wireBytes.Clone();
+        badUtf8Alg[3] = 0xFF;
+        Assert.Throws<CryptographicException>(() => HybridPqCrypto.DeserializeEnvelope(badUtf8Alg));
+
+        var badVersion = (byte[])wireBytes.Clone();
+        badVersion[0] = 2;
+        Assert.Throws<CryptographicException>(() => HybridPqCrypto.DecryptFromBytes(encKeyPair, badVersion, aad, decryptWithFallback));
+
+        var badAlgWire = HybridPqCrypto.SerializeEnvelope(parsedEnvelope with { Algorithm = "x25519-only" });
+        Assert.Throws<CryptographicException>(() => HybridPqCrypto.DecryptFromBytes(encKeyPair, badAlgWire, aad, decryptWithFallback));
+
+        var zeroEphemeral = (byte[])wireBytes.Clone();
+        zeroEphemeral.AsSpan(expectedHeaderBytes, HybridPqCrypto.X25519KeyBytes).Clear();
+        Assert.Throws<CryptographicException>(() => HybridPqCrypto.DecryptFromBytes(encKeyPair, zeroEphemeral, aad, decryptWithFallback));
+
+        var tamperedWireCipher = (byte[])wireBytes.Clone();
+        tamperedWireCipher[^1] ^= 0xFF;
+        Assert.ThrowsAny<CryptographicException>(() => HybridPqCrypto.DecryptFromBytes(encKeyPair, tamperedWireCipher, aad, decryptWithFallback));
+
+        var signKeyPair = HybridPqCrypto.GenerateSigningKeyPair(forceBouncyCastleFallback: encryptWithFallback);
+        var signature = HybridPqCrypto.Sign(signKeyPair, plaintext, encryptWithFallback);
+        var sigWire = HybridPqCrypto.SerializeSignature(signature);
+        var expectedSigBytes = 1
+            + sizeof(ushort)
+            + Encoding.UTF8.GetByteCount(HybridPqCrypto.HybridSignatureAlgorithm)
+            + HybridPqCrypto.Ed25519SignatureBytes
+            + HybridPqCrypto.MlDsa65SignatureBytes;
+        Assert.Equal(expectedSigBytes, sigWire.Length);
+
+        var parsedSig = HybridPqCrypto.DeserializeSignature(sigWire);
+        Assert.Equal(sigWire, HybridPqCrypto.SerializeSignature(parsedSig));
+        Assert.True(HybridPqCrypto.Verify(signKeyPair.PublicKey, plaintext, parsedSig, decryptWithFallback));
+
+        Assert.Throws<CryptographicException>(() => HybridPqCrypto.DeserializeSignature(sigWire.AsSpan(0, sigWire.Length - 1)));
+        Assert.Throws<CryptographicException>(() => HybridPqCrypto.DeserializeSignature([.. sigWire, 0x00]));
+
+        var badSigAlgUtf8 = (byte[])sigWire.Clone();
+        badSigAlgUtf8[3] = 0xFF;
+        Assert.Throws<CryptographicException>(() => HybridPqCrypto.DeserializeSignature(badSigAlgUtf8));
+
+        var tamperedSigWire = (byte[])sigWire.Clone();
+        tamperedSigWire[^1] ^= 0x01;
+        Assert.False(HybridPqCrypto.Verify(signKeyPair.PublicKey, plaintext, HybridPqCrypto.DeserializeSignature(tamperedSigWire), decryptWithFallback));
+    }
+
+    [Fact]
+    public void HybridKeyPairs_CachePublicKeyAndPreserveValueEqualityAcrossWithMutations()
+    {
+        var enc = HybridPqCrypto.GenerateEncryptionKeyPair();
+        var encUncachedClone = enc with { };
+        var encPub1 = enc.PublicKey;
+        var encPub2 = enc.PublicKey;
+        Assert.Same(encPub1, encPub2);
+        Assert.Equal(enc, encUncachedClone);
+        Assert.Equal(enc.GetHashCode(), encUncachedClone.GetHashCode());
+
+        var encClone = enc with { };
+        Assert.Equal(enc, encClone);
+        Assert.Equal(enc.GetHashCode(), encClone.GetHashCode());
+        _ = encClone.PublicKey;
+        Assert.Equal(enc, encClone);
+
+        var encPrivChanged = enc with { X25519PrivateKey = new byte[HybridPqCrypto.X25519KeyBytes] };
+        Assert.Same(encPub1, encPrivChanged.PublicKey);
+        Assert.NotEqual(enc, encPrivChanged);
+
+        var newX25519Pub = (byte[])enc.X25519PublicKey.Clone();
+        var encXUpdated = enc with { X25519PublicKey = newX25519Pub };
+        Assert.NotSame(encPub1, encXUpdated.PublicKey);
+        Assert.Same(newX25519Pub, encXUpdated.PublicKey.X25519PublicKey);
+        Assert.NotEqual(enc, encXUpdated);
+
+        var newKemPub = (byte[])enc.MlKemPublicKey.Clone();
+        var encKemUpdated = enc with { MlKemPublicKey = newKemPub };
+        Assert.NotSame(encPub1, encKemUpdated.PublicKey);
+        Assert.Same(newKemPub, encKemUpdated.PublicKey.MlKemPublicKey);
+
+        var sign = HybridPqCrypto.GenerateSigningKeyPair();
+        var signPub1 = sign.PublicKey;
+        var signPub2 = sign.PublicKey;
+        Assert.Same(signPub1, signPub2);
+
+        var signClone = sign with { };
+        Assert.Equal(sign, signClone);
+        Assert.Equal(sign.GetHashCode(), signClone.GetHashCode());
+        _ = signClone.PublicKey;
+        Assert.Equal(sign, signClone);
+
+        var signPrivChanged = sign with { Ed25519PrivateKey = new byte[HybridPqCrypto.Ed25519KeyBytes] };
+        Assert.Same(signPub1, signPrivChanged.PublicKey);
+        Assert.NotEqual(sign, signPrivChanged);
+
+        var newEdPub = (byte[])sign.Ed25519PublicKey.Clone();
+        var signEdUpdated = sign with { Ed25519PublicKey = newEdPub };
+        Assert.NotSame(signPub1, signEdUpdated.PublicKey);
+        Assert.Same(newEdPub, signEdUpdated.PublicKey.Ed25519PublicKey);
+
+        var newDsaPub = (byte[])sign.MlDsaPublicKey.Clone();
+        var signDsaUpdated = sign with { MlDsaPublicKey = newDsaPub };
+        Assert.NotSame(signPub1, signDsaUpdated.PublicKey);
+        Assert.Same(newDsaPub, signDsaUpdated.PublicKey.MlDsaPublicKey);
     }
 
     [Fact]
