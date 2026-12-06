@@ -4,10 +4,10 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-namespace Dsh.Ma2a.Services;
+namespace Dsh.Fabric.Services;
 
 /// <summary>Lossless service values; byte strings use a single "$bytes" hexadecimal member.</summary>
-public static class Ma2aCbor
+public static class FabricCbor
 {
     private const int MaximumDepth = 32;
 

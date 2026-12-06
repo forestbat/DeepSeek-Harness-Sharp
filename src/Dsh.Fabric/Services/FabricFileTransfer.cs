@@ -3,35 +3,35 @@ using Dsh.Runtime;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-namespace Dsh.Ma2a.Services;
+namespace Dsh.Fabric.Services;
 
-public readonly record struct Ma2aTransferProgress(ulong Completed, ulong Total);
-public readonly record struct Ma2aTransferResult(ulong Bytes, ulong Size, string Blake3);
+public readonly record struct FabricTransferProgress(ulong Completed, ulong Total);
+public readonly record struct FabricTransferResult(ulong Bytes, ulong Size, string Blake3);
 
 /// <summary>Bounded, verified file transfers with durable download identity and explicit overwrite.</summary>
-public static class Ma2aFileTransfer
+public static class FabricFileTransfer
 {
-    public const string PartialFileSuffix = ".dsh-ma2a-part";
+    public const string PartialFileSuffix = ".dsh-fabric-part";
     private sealed record DownloadIdentity(string Endpoint, string Path, ulong Size, ulong ModifiedNanoseconds);
 
-    public static async Task<Ma2aTransferResult> UploadAsync(Ma2aClient client, string endpoint,
+    public static async Task<FabricTransferResult> UploadAsync(FabricClient client, string endpoint,
         string remotePath, string localPath, string requestId, bool replace = false,
-        IProgress<Ma2aTransferProgress>? progress = null, CancellationToken cancellationToken = default)
+        IProgress<FabricTransferProgress>? progress = null, CancellationToken cancellationToken = default)
     {
         DemandTransferFile(localPath, allowMissing: false);
         await using var source = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.Read,
-            Ma2aServiceSession.MaximumDataLength, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            FabricServiceSession.MaximumDataLength, FileOptions.Asynchronous | FileOptions.SequentialScan);
         var size = checked((ulong)source.Length);
         using var hasher = Hasher.New();
-        await using var session = await Ma2aServiceSession.OpenAsync(client, endpoint, "transfer", requestId,
-            Ma2aServiceRequests.Upload(remotePath, size, replace), cancellationToken);
+        await using var session = await FabricServiceSession.OpenAsync(client, endpoint, "transfer", requestId,
+            FabricServiceRequests.Upload(remotePath, size, replace), cancellationToken);
         var first = await session.ReadAsync(cancellationToken);
-        if (first.Kind == Ma2aFrameKind.Outcome)
+        if (first.Kind == FabricFrameKind.Outcome)
         {
             await HashPrefixAsync(source, hasher, cancellationToken);
             var replayed = DecodeResult(first);
             if (replayed.Size != size || replayed.Bytes != size || replayed.Blake3 != hasher.Finalize().ToString())
-                throw new Ma2aServiceException(32, false, "Upload replay does not match the selected source content.");
+                throw new FabricServiceException(32, false, "Upload replay does not match the selected source content.");
             return replayed;
         }
         var accepted = first.DecodeCbor() as JsonArray;
@@ -44,14 +44,14 @@ public static class Ma2aFileTransfer
         var terminal = await session.ReadAsync(cancellationToken);
         var result = DecodeResult(terminal);
         if (result.Bytes != size || result.Size != size || result.Blake3 != expectedHash)
-            throw new Ma2aServiceException(32, false, "Uploaded content failed its integrity check.");
+            throw new FabricServiceException(32, false, "Uploaded content failed its integrity check.");
         return result;
     }
 
-    private static async Task SendUploadAsync(Ma2aServiceSession session, FileStream source, ulong size,
-        Hasher hasher, IProgress<Ma2aTransferProgress>? progress, CancellationToken cancellationToken)
+    private static async Task SendUploadAsync(FabricServiceSession session, FileStream source, ulong size,
+        Hasher hasher, IProgress<FabricTransferProgress>? progress, CancellationToken cancellationToken)
     {
-        var buffer = new byte[Ma2aServiceSession.MaximumDataLength];
+        var buffer = new byte[FabricServiceSession.MaximumDataLength];
         ulong sent = 0;
         while (sent < size)
         {
@@ -61,26 +61,26 @@ public static class Ma2aFileTransfer
             hasher.Update(buffer.AsSpan(0, count));
             await session.SendDataAsync(0, buffer.AsMemory(0, count), cancellationToken);
             sent += (ulong)count;
-            progress?.Report(new Ma2aTransferProgress(sent, size));
+            progress?.Report(new FabricTransferProgress(sent, size));
         }
         if (source.Length != (long)size) throw new IOException("Upload source changed size.");
     }
 
-    public static Task<Ma2aTransferResult> DownloadAsync(Ma2aClient client, string endpoint,
+    public static Task<FabricTransferResult> DownloadAsync(FabricClient client, string endpoint,
         string remotePath, string localPath, string requestId, bool replace = false, bool resume = true,
-        IProgress<Ma2aTransferProgress>? progress = null, CancellationToken cancellationToken = default)
+        IProgress<FabricTransferProgress>? progress = null, CancellationToken cancellationToken = default)
         => DownloadCoreAsync(client, endpoint, "transfer", remotePath, localPath, requestId, replace, resume,
-            (offset, identity) => Ma2aServiceRequests.Download(remotePath, offset, identity), progress, cancellationToken);
+            (offset, identity) => FabricServiceRequests.Download(remotePath, offset, identity), progress, cancellationToken);
 
-    public static Task<Ma2aTransferResult> DownloadArtifactAsync(Ma2aClient client, string endpoint,
+    public static Task<FabricTransferResult> DownloadArtifactAsync(FabricClient client, string endpoint,
         string agent, string task, string name, string localPath, string requestId, bool replace = false, bool resume = true,
-        IProgress<Ma2aTransferProgress>? progress = null, CancellationToken cancellationToken = default)
+        IProgress<FabricTransferProgress>? progress = null, CancellationToken cancellationToken = default)
         => DownloadCoreAsync(client, endpoint, "agent", $"artifact:{agent}/{task}/{name}", localPath, requestId, replace, resume,
-            (offset, identity) => Ma2aServiceRequests.AgentArtifact(agent, task, name, offset, identity), progress, cancellationToken);
+            (offset, identity) => FabricServiceRequests.AgentArtifact(agent, task, name, offset, identity), progress, cancellationToken);
 
-    private static async Task<Ma2aTransferResult> DownloadCoreAsync(Ma2aClient client, string endpoint,
+    private static async Task<FabricTransferResult> DownloadCoreAsync(FabricClient client, string endpoint,
         string service, string sourceKey, string localPath, string requestId, bool replace, bool resume,
-        Func<ulong, JsonArray?, JsonNode> request, IProgress<Ma2aTransferProgress>? progress, CancellationToken cancellationToken)
+        Func<ulong, JsonArray?, JsonNode> request, IProgress<FabricTransferProgress>? progress, CancellationToken cancellationToken)
     {
         var destination = Path.GetFullPath(localPath);
         DemandTransferFile(destination, allowMissing: true);
@@ -92,14 +92,14 @@ public static class Ma2aFileTransfer
         await using var lease = new FileStream($"{part}.lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         var identity = await ReadIdentityAsync(metadata, endpoint, sourceKey, resume, cancellationToken);
         await using var sink = new FileStream(part, identity is null ? FileMode.OpenOrCreate : FileMode.Open,
-            FileAccess.ReadWrite, FileShare.None, Ma2aServiceSession.MaximumDataLength, FileOptions.Asynchronous);
+            FileAccess.ReadWrite, FileShare.None, FabricServiceSession.MaximumDataLength, FileOptions.Asynchronous);
         if (identity is null && sink.Length != 0) throw new IOException("Partial download has no source identity.");
         var offset = checked((ulong)sink.Length);
         if (identity is not null && offset > identity.Size) throw new InvalidDataException("Partial download exceeds its source identity.");
         using var hasher = Hasher.New();
         await HashPrefixAsync(sink, hasher, cancellationToken);
         var sourceIdentity = identity is null ? null : new JsonArray(identity.Size, identity.ModifiedNanoseconds);
-        await using var session = await Ma2aServiceSession.OpenAsync(client, endpoint, service, requestId,
+        await using var session = await FabricServiceSession.OpenAsync(client, endpoint, service, requestId,
             request(offset, sourceIdentity), cancellationToken);
         var first = await session.ReadAsync(cancellationToken);
         var acceptedIdentity = DecodeIdentity(first, endpoint, sourceKey);
@@ -166,14 +166,14 @@ public static class Ma2aFileTransfer
 
     private static async Task HashPrefixAsync(FileStream source, Hasher hasher, CancellationToken cancellationToken)
     {
-        var buffer = new byte[Ma2aServiceSession.MaximumDataLength];
+        var buffer = new byte[FabricServiceSession.MaximumDataLength];
         int read;
         while ((read = await source.ReadAsync(buffer, cancellationToken)) != 0) hasher.Update(buffer.AsSpan(0, read));
     }
 
-    private static DownloadIdentity DecodeIdentity(Ma2aServiceFrame frame, string endpoint, string path)
+    private static DownloadIdentity DecodeIdentity(FabricServiceFrame frame, string endpoint, string path)
     {
-        if (frame.Kind != Ma2aFrameKind.Accept || frame.DecodeCbor() is not JsonArray { Count: 2 } accept
+        if (frame.Kind != FabricFrameKind.Accept || frame.DecodeCbor() is not JsonArray { Count: 2 } accept
             || accept[0]!.GetValue<ulong>() != 0 || accept[1] is not JsonArray { Count: 2 } identity)
             throw new InvalidDataException("Expected download admission and content identity.");
         return new DownloadIdentity(endpoint, path, identity[0]!.GetValue<ulong>(), identity[1]!.GetValue<ulong>());
@@ -201,36 +201,36 @@ public static class Ma2aFileTransfer
         File.Move($"{path}.new", path, overwrite: true);
     }
 
-    private static async Task<Ma2aTransferResult> ReceiveDownloadAsync(Ma2aServiceSession session, FileStream sink,
-        Hasher hasher, ulong offset, ulong size, IProgress<Ma2aTransferProgress>? progress, CancellationToken cancellationToken)
+    private static async Task<FabricTransferResult> ReceiveDownloadAsync(FabricServiceSession session, FileStream sink,
+        Hasher hasher, ulong offset, ulong size, IProgress<FabricTransferProgress>? progress, CancellationToken cancellationToken)
     {
         ulong received = 0;
         while (true)
         {
             var frame = await session.ReadAsync(cancellationToken);
-            if (frame.Kind == Ma2aFrameKind.Outcome)
+            if (frame.Kind == FabricFrameKind.Outcome)
             {
                 var result = DecodeResult(frame);
                 if (result.Bytes != received || result.Size != size || offset + received != size || result.Blake3 != hasher.Finalize().ToString())
-                    throw new Ma2aServiceException(32, false, "Downloaded content failed its integrity check.");
+                    throw new FabricServiceException(32, false, "Downloaded content failed its integrity check.");
                 return result;
             }
-            if (frame.Kind != Ma2aFrameKind.Data || frame.Channel != 1 || (ulong)frame.Data.Length > size - offset - received)
+            if (frame.Kind != FabricFrameKind.Data || frame.Channel != 1 || (ulong)frame.Data.Length > size - offset - received)
                 throw new InvalidDataException("Unexpected download content frame.");
             await sink.WriteAsync(frame.Data, cancellationToken);
             hasher.Update(frame.Data.Span);
             received += (ulong)frame.Data.Length;
-            progress?.Report(new Ma2aTransferProgress(offset + received, size));
+            progress?.Report(new FabricTransferProgress(offset + received, size));
         }
     }
 
-    public static Ma2aTransferResult DecodeResult(Ma2aServiceFrame frame)
+    public static FabricTransferResult DecodeResult(FabricServiceFrame frame)
     {
-        if (frame.Kind != Ma2aFrameKind.Outcome || frame.DecodeCbor() is not JsonObject envelope
+        if (frame.Kind != FabricFrameKind.Outcome || frame.DecodeCbor() is not JsonObject envelope
             || envelope["0"]!.GetValue<ulong>() != 0 || envelope["1"] is not JsonArray { Count: 3 } result)
             throw new InvalidDataException("Expected a successful transfer outcome.");
         var hash = result[2]?["$bytes"]?.GetValue<string>() ?? throw new InvalidDataException("Missing transfer hash.");
         if (hash.Length != 64) throw new InvalidDataException("Invalid transfer hash length.");
-        return new Ma2aTransferResult(result[0]!.GetValue<ulong>(), result[1]!.GetValue<ulong>(), hash);
+        return new FabricTransferResult(result[0]!.GetValue<ulong>(), result[1]!.GetValue<ulong>(), hash);
     }
 }

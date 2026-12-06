@@ -1,10 +1,10 @@
 using System.Text;
 using System.Text.Json.Nodes;
 
-namespace Dsh.Ma2a.Services;
+namespace Dsh.Fabric.Services;
 
 /// <summary>Native wire requests shared by GUI forms and model tools.</summary>
-public static class Ma2aServiceRequests
+public static class FabricServiceRequests
 {
     public const uint DefaultLogLimit = 4_194_304;
     public const ulong MaximumLifetimeMilliseconds = 86_400_000;
@@ -32,12 +32,12 @@ public static class Ma2aServiceRequests
         var separator = path.IndexOf(":/", StringComparison.Ordinal);
         if (separator < 1) throw new ArgumentException("Expected ROOT:/relative/path.", nameof(path));
         var root = path[..separator];
-        if (root.Length > MaximumRootNameBytes || !IsRootName(root)) throw new ArgumentException("Invalid MA2A root name.", nameof(path));
+        if (root.Length > MaximumRootNameBytes || !IsRootName(root)) throw new ArgumentException("Invalid Fabric root name.", nameof(path));
         var suffix = path[(separator + 2)..];
         var components = suffix.Length == 0 ? [] : suffix.Split('/');
         if (components.Length > MaximumPathComponents || components.Any(InvalidComponent)
             || components.Sum(component => Encoding.UTF8.GetByteCount(component)) > MaximumRemotePathBytes)
-            throw new ArgumentException("Invalid MA2A root-relative path.", nameof(path));
+            throw new ArgumentException("Invalid Fabric root-relative path.", nameof(path));
         return new JsonArray(root, new JsonArray(components.Select(component => JsonValue.Create(component)).ToArray()));
     }
 
@@ -152,9 +152,9 @@ public static class Ma2aServiceRequests
 
     public static JsonArray Describe(string? after = null) => new(0, after);
     public static JsonArray ServiceCall(string name, ushort version, string operation, ReadOnlySpan<byte> body)
-        => version != 0 && body.Length <= MaximumHostedCallBodyBytes ? new(1, name, version, operation, Ma2aCbor.Bytes(body))
+        => version != 0 && body.Length <= MaximumHostedCallBodyBytes ? new(1, name, version, operation, FabricCbor.Bytes(body))
             : throw new ArgumentException("Service calls need a nonzero version and at most 8 KiB of inline bytes.");
 
-    private static JsonObject Id(string id) => Ma2aCbor.Bytes(Ma2aServiceSession.DecodeIdentifier(id, 16));
+    private static JsonObject Id(string id) => FabricCbor.Bytes(FabricServiceSession.DecodeIdentifier(id, 16));
     private static JsonObject? OptionalId(string? id) => id is null ? null : Id(id);
 }

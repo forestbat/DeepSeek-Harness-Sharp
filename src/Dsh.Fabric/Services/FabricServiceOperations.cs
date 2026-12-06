@@ -1,11 +1,11 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using static Dsh.Ma2a.Services.Ma2aServiceRequests;
+using static Dsh.Fabric.Services.FabricServiceRequests;
 
-namespace Dsh.Ma2a.Services;
+namespace Dsh.Fabric.Services;
 
-public static class Ma2aServiceOperations
+public static class FabricServiceOperations
 {
     private const string FileContentField = "content_hex";
     private const string ProcessInputField = "input";
@@ -24,8 +24,8 @@ public static class Ma2aServiceOperations
     public sealed record TerminalIntent(bool SupportsResize, bool AllowsInput) : FormIntent;
     public sealed record ProxyIntent(ushort LocalPort) : FormIntent;
     public sealed record TransferIntent(
-        Func<Ma2aClient, string, string, IProgress<Ma2aTransferProgress>, CancellationToken, Task<Ma2aTransferResult>> ExecuteAsync) : FormIntent;
-    public sealed record StreamIntent(Func<Ma2aServiceSession, CancellationToken, Task>? SendInputAsync = null,
+        Func<FabricClient, string, string, IProgress<FabricTransferProgress>, CancellationToken, Task<FabricTransferResult>> ExecuteAsync) : FormIntent;
+    public sealed record StreamIntent(Func<FabricServiceSession, CancellationToken, Task>? SendInputAsync = null,
         bool DecodeAgentEvents = false, bool UsesServiceControlFrames = false) : FormIntent;
 
     public sealed class Operation
@@ -167,8 +167,8 @@ public static class Ma2aServiceOperations
         var local = values.Text(LocalPathField);
         var replace = values.Flag(ReplaceField);
         return new(null, new TransferIntent((client, target, request, progress, signal) => upload
-            ? Ma2aFileTransfer.UploadAsync(client, target, remote, local, request, replace, progress, signal)
-            : Ma2aFileTransfer.DownloadAsync(client, target, remote, local, request, replace, progress: progress, cancellationToken: signal)));
+            ? FabricFileTransfer.UploadAsync(client, target, remote, local, request, replace, progress, signal)
+            : FabricFileTransfer.DownloadAsync(client, target, remote, local, request, replace, progress: progress, cancellationToken: signal)));
     }
 
     private static PreparedForm PrepareAgentArtifact(Arguments values)
@@ -182,7 +182,7 @@ public static class Ma2aServiceOperations
         var local = values.Text(LocalPathField);
         var replace = values.Flag(ReplaceField);
         return new(body, new TransferIntent((client, target, request, progress, signal) =>
-            Ma2aFileTransfer.DownloadArtifactAsync(client, target, agent, task, name, local, request, replace,
+            FabricFileTransfer.DownloadArtifactAsync(client, target, agent, task, name, local, request, replace,
                 progress: progress, cancellationToken: signal)));
     }
 
@@ -203,7 +203,7 @@ public static class Ma2aServiceOperations
         return new(body, new StreamIntent((session, signal) => SendAndEndAsync(session, Encoding.UTF8.GetBytes(input), signal)));
     }
 
-    private static async Task SendAndEndAsync(Ma2aServiceSession session, ReadOnlyMemory<byte> input, CancellationToken signal)
+    private static async Task SendAndEndAsync(FabricServiceSession session, ReadOnlyMemory<byte> input, CancellationToken signal)
     {
         await session.SendDataAsync(0, input, signal);
         await session.EndAsync(cancellationToken: signal);
@@ -228,7 +228,7 @@ public static class Ma2aServiceOperations
             values.Text("operation"), Convert.FromHexString(values.Text("body_hex"))), intent);
     }
 
-    private static async Task SendHostedInputAsync(Ma2aServiceSession session, string? path, string hex, bool keepOpen,
+    private static async Task SendHostedInputAsync(FabricServiceSession session, string? path, string hex, bool keepOpen,
         CancellationToken signal)
     {
         if (path is null)
@@ -240,8 +240,8 @@ public static class Ma2aServiceOperations
         else
         {
             await using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
-                Ma2aServiceSession.MaximumDataLength, FileOptions.Asynchronous | FileOptions.SequentialScan);
-            var buffer = new byte[Ma2aServiceSession.MaximumDataLength];
+                FabricServiceSession.MaximumDataLength, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            var buffer = new byte[FabricServiceSession.MaximumDataLength];
             int count;
             while ((count = await input.ReadAsync(buffer, signal)) > 0)
                 await session.SendDataAsync(0, buffer.AsMemory(0, count), signal);
