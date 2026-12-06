@@ -36,6 +36,8 @@ public static class HarnessEntrypoint
             return await WebHostLauncher.RunAsync(args[1..]);
         if (args.Length >= 2 && args[0] == "host" && args[1] == "web")
             return await WebHostLauncher.RunAsync(args[2..]);
+        if (args.Length >= 2 && args[0] == "host" && args[1] == "share")
+            return await HostShareCli.RunAsync(HarnessStorage.ResolveDefaultHome(), args[2..]);
         // machine/session/doctor have their own options (--host, --machine, ...): they are parsed as a whole, not by the loop below.
         if (FleetCli.Handles(args) && !args.Contains("--help") && !args.Contains("-h"))
             return await FleetCli.RunAsync(HarnessStorage.ResolveDefaultHome(), args, (home, sessionId) => RunEntrypointAsync(home, "tui", sessionId));
@@ -196,7 +198,7 @@ public static class HarnessEntrypoint
                         return await RunHostServeAsync(harnessHome, hostStdio, hostToken, hostListen);
                     if (subcommand is "service")
                         return await RunHostServiceAsync(harnessHome, positional.Skip(2).FirstOrDefault());
-                    await Console.Error.WriteLineAsync("dsharp: host requires a subcommand (serve | web | service)");
+                    await Console.Error.WriteLineAsync("dsharp: host requires a subcommand (serve | web | service | share)");
                     return 1;
                 }
             case "headless":
@@ -413,7 +415,8 @@ public static class HarnessEntrypoint
                    dsharp headless "task"
                    dsharp host serve [--stdio] [--token <t>] [--listen <addr:port>]   (后台工作区宿主: --stdio 通过 ssh 桥接并承载 Host 帧及已启用的 LSP 协议能力; --listen 供手机等外部客户端直连)
                    dsharp host web [--port N] [--print-token]   (同上；只监听 127.0.0.1，跨设备用 ssh -L 转发)
-                    dsharp host service [install | status | uninstall]   (Linux: 用当前用户的 systemd 单元托管宿主)
+                   dsharp host share <status|enable|disable|space-create|invite|join|spaces|peers|revoke|revoke-all>
+                   dsharp host service [install | status | uninstall]   (Linux: 用当前用户的 systemd 单元托管宿主)
                    dsharp register-terminal    (Linux: 注册为桌面环境的默认终端)
                    dsharp storage paths        (打印 storage.root 与各分区解析结果)
                    dsharp storage migrate <old> <new>   (手动搬运旧根数据)
