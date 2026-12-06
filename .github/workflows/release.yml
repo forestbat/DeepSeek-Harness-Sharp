@@ -276,6 +276,44 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld zlib1g-dev
 
+      - name: 缓存固定源码构建的 iroh-c-ffi
+        id: iroh-ffi-cache
+        uses: actions/cache@v4
+        with:
+          path: artifacts/iroh-c-ffi-component.tar
+          key: iroh-c-ffi-release-tar-${{ runner.os }}-${{ matrix.rid }}-${{ hashFiles('scripts/fetch-iroh-c-ffi.*', 'scripts/iroh-c-ffi-remote-id.patch', 'scripts/iroh-c-ffi.NOTICE.txt') }}
+
+      - name: 解包已缓存的 Iroh C FFI 组件
+        if: steps.iroh-ffi-cache.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force artifacts/iroh-c-ffi | Out-Null
+          $tar = if ($IsWindows) { Join-Path ([Environment]::GetFolderPath('System')) 'tar.exe' } else { 'tar' }
+          & $tar -xf artifacts/iroh-c-ffi-component.tar -C artifacts/iroh-c-ffi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: 准备必选的 Iroh C FFI 原生库
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            pwsh -NoProfile -File scripts/fetch-iroh-c-ffi.ps1 -Rid "${{ matrix.rid }}"
+          else
+            bash scripts/fetch-iroh-c-ffi.sh "${{ matrix.rid }}"
+          fi
+
+      - name: 打包 Iroh C FFI 组件供缓存
+        if: steps.iroh-ffi-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $rid = '${{ matrix.rid }}'
+          $files = @(Get-ChildItem -LiteralPath "artifacts/iroh-c-ffi/$rid" -File |
+            Where-Object { $_.Name -notin @('source.tar.gz', '.acquire.lock') } |
+            ForEach-Object { "$rid/$($_.Name)" })
+          $tar = if ($IsWindows) { Join-Path ([Environment]::GetFolderPath('System')) 'tar.exe' } else { 'tar' }
+          & $tar -cf artifacts/iroh-c-ffi-component.tar -C artifacts/iroh-c-ffi @files
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: 发布产物（Release，自包含 + 裁剪）
         shell: bash
         env:
@@ -287,7 +325,7 @@ jobs:
           set -euo pipefail
           # 程序集版本随 tag: 远端部署判据比较的就是它, 必须与发布的 tag 一致。
           VERSION="${TAG#v}"
-          PUBLISH_ARGS=(-p:DshNativeCompiler="$NATIVE_CC")
+          PUBLISH_ARGS=(-p:DshNativeCompiler="$NATIVE_CC" -p:DshRequireIrohCFfi=true)
           if [ "$FLAVOR" = "aot" ]; then
             # AOT 产物附带 fault probe, 供在目标机上回归 guard 的遏制。
             PUBLISH_ARGS+=(-p:PublishAot=true -p:DshShipFaultProbe=true)
@@ -330,7 +368,7 @@ jobs:
               exit 1
             fi
           done
-          NATIVES=(dsh_plugin_guard)
+          NATIVES=(dsh_plugin_guard iroh_c_ffi)
           if [ "$FLAVOR" = "aot" ]; then
             # 结构特征判别是否真的 AOT：JIT 发布同样会产出 apphost，光看文件存在拦不住。
             bash scripts/assert-aot-output.sh "$STAGE"
@@ -339,6 +377,11 @@ jobs:
           for NATIVE in "${NATIVES[@]}"; do
             printf '%s\n' "$STAGE"/* | grep -E "/(lib)?$NATIVE\.(dll|so|dylib)$" || { echo "::error::产物缺少 $NATIVE"; exit 1; }
           done
+          test -s "$STAGE/licenses/iroh-c-ffi/NOTICE.txt" || { echo "::error::产物缺少 licenses/iroh-c-ffi/NOTICE.txt"; exit 1; }
+          if [ -d "${WEB_PUB:-}" ]; then
+            printf '%s\n' "$WEB_PUB"/* | grep -E "/(lib)?iroh_c_ffi\.(dll|so|dylib)$" || { echo "::error::WebHost 产物缺少 iroh_c_ffi"; exit 1; }
+            test -s "$WEB_PUB/licenses/iroh-c-ffi/NOTICE.txt" || { echo "::error::WebHost 产物缺少 licenses/iroh-c-ffi/NOTICE.txt"; exit 1; }
+          fi
           # 调试旁文件不进产物（AOT 的 .pdb/.dbg 动辄数百 MB）。
           rm -f "$STAGE"/*.pdb "$STAGE"/*.dbg
           echo "staging 文件数: $(find "$STAGE" -type f | wc -l)"
@@ -369,6 +412,8 @@ jobs:
           Expand-Archive -LiteralPath $out -DestinationPath $verify -Force
           if (-not (Test-Path "$verify/dsharp.exe")) { throw "归档里找不到 dsharp.exe" }
           if (-not (Test-Path "$verify/dsh-gui.exe")) { throw "归档里找不到 dsh-gui.exe" }
+          if (-not (Test-Path "$verify/iroh_c_ffi.dll")) { throw "归档里找不到 iroh_c_ffi.dll" }
+          if (-not (Test-Path "$verify/licenses/iroh-c-ffi/NOTICE.txt")) { throw "归档里找不到 licenses/iroh-c-ffi/NOTICE.txt" }
           if (-not (Test-Path "$verify/plugins")) { throw "归档里找不到 plugins/" }
           $env:DSH_HOME = Join-Path $env:RUNNER_TEMP "dsh-home-$env:FLAVOR-$env:RID"
           $proc = Start-Process -FilePath "$verify/dsharp.exe" -ArgumentList @('--help') -NoNewWindow -PassThru -RedirectStandardOutput "$env:RUNNER_TEMP/smoke.out" -RedirectStandardError "$env:RUNNER_TEMP/smoke.err"
@@ -401,6 +446,11 @@ jobs:
           tar -xzf "$OUT" -C "$VERIFY"
           test -f "$VERIFY/dsharp" || { echo "::error::归档里找不到 dsharp"; exit 1; }
           test -f "$VERIFY/dsh-gui" || { echo "::error::归档里找不到 dsh-gui"; exit 1; }
+          if ! find "$VERIFY" -maxdepth 1 -type f \( -name 'libiroh_c_ffi.so' -o -name 'libiroh_c_ffi.dylib' \) | grep -q .; then
+            echo "::error::归档里找不到 libiroh_c_ffi.(so|dylib)"
+            exit 1
+          fi
+          test -s "$VERIFY/licenses/iroh-c-ffi/NOTICE.txt" || { echo "::error::归档里找不到 licenses/iroh-c-ffi/NOTICE.txt"; exit 1; }
           test -d "$VERIFY/plugins" || { echo "::error::归档里找不到 plugins/"; exit 1; }
           chmod +x "$VERIFY/dsharp"
           cd "$VERIFY"
@@ -439,6 +489,8 @@ jobs:
           try {
             tar -xf $out -C $verify
             if ($LASTEXITCODE -ne 0) { throw 'WebHost archive extraction failed' }
+            if (-not (Get-ChildItem -LiteralPath $verify -File | Where-Object { $_.Name -match '^(lib)?iroh_c_ffi\.(dll|so|dylib)$' })) { throw 'WebHost archive is missing iroh_c_ffi native library' }
+            if (-not (Test-Path "$verify/licenses/iroh-c-ffi/NOTICE.txt")) { throw 'WebHost archive is missing licenses/iroh-c-ffi/NOTICE.txt' }
             ./scripts/smoke-web-host.ps1 -WebPublishDir $verify `
               -TuiPublishDir "DeepSeek-Harness-Sharp/bin/Release/net11.0/$env:RID/publish" `
               -GuiPublishDir "Dsh.GuiHost/bin/Release/net11.0/$env:RID/publish"

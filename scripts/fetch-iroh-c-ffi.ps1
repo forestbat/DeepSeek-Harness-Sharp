@@ -1,5 +1,5 @@
 #requires -Version 7
-# Explicitly provision the optional native iroh-c-ffi shared library from one verified source revision.
+# Build and stage the required native iroh-c-ffi shared library and license notices from one verified source revision.
 # Windows builds require PowerShell 7: pwsh -NoProfile -File scripts/fetch-iroh-c-ffi.ps1 -Rid win-x64
 param(
     [Parameter(Mandatory = $true)]

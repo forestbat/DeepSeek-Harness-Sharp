@@ -6,7 +6,8 @@ name: 构建校验
 # 作业划分只有三类, 不再按"每个平台各写一份":
 #   - 测试：platform × quick 分片的一个矩阵(见 ci-tests.yml);
 #   - 发布校验：AOT(只在 PR 上跑), 以及独立的 Android APK;
-#   - 真实 Iroh 测试夹具与端到端：可选组件, 准备或执行失败只提示, 不阻塞任何测试与发布。
+#   - 原生 Iroh C FFI 依赖（iroh-c-ffi-fixture）：随产物打包的必选原生库;
+#   - 真实 SSH-over-Iroh 测试夹具与端到端（iroh-fixture / iroh-e2e）：可选组件, 准备或执行失败只提示, 不阻塞任何测试与发布。
 #
 # 哪些作业跑不跑由 GitHub 自己的机制决定: 纯文档改动靠 paths-ignore 跳过整个工作流,
 # AOT 靠 event_name 判定。不再另写一份"根据改动路径选作业"的脚本 —— 那份脚本的规则
@@ -131,8 +132,7 @@ jobs:
           retention-days: 7
 
   iroh-c-ffi-fixture:
-    name: 准备 Iroh C FFI 测试夹具（${{ matrix.rid }}）
-    continue-on-error: true
+    name: 构建 Iroh C FFI 原生库（${{ matrix.rid }}）
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
@@ -292,7 +292,7 @@ jobs:
 
   # quick 按类名切成三片并行: 整包在一个作业里会超过 25 分钟的作业上限。
   # 片名只说"跑哪些类", 不再用 remainder/rest 这类同义反复的叫法。
-  # 这里不依赖 iroh 夹具: 可选依赖的准备进度不该拖住任何必需校验。
+  # 这里仅依赖必选的 iroh-c-ffi-fixture, 不依赖可选的 iroh-ssh 测试夹具。
   test-quick:
     name: 测试（${{ matrix.platform.os }}，quick-${{ matrix.cohort }}）
     needs: [iroh-c-ffi-fixture]
@@ -319,6 +319,7 @@ jobs:
 
   aot:
     name: AOT 构建（${{ matrix.rid }}）
+    needs: [iroh-c-ffi-fixture]
     # AOT 一次要跑几十分钟, 只给 PR 与手动运行, master 推送不跑:
     # 合入之后由 master 那次的测试结果把关, 不必再花同样的时间重建发布档。
     if: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.aot) }}
@@ -362,19 +363,16 @@ jobs:
           IROH_FFI: ${{ needs.iroh-c-ffi-fixture.result }}
         run: |
           set -euo pipefail
-          # 这个列表就是"必需校验"的全部: 真实 Iroh 夹具与端到端是可选的, 单独判定, 只提示不判红。
+          # 这个列表就是"必需校验"的全部: iroh-c-ffi-fixture 已进入必需校验, 真实 SSH-over-Iroh 夹具与端到端仍是可选的。
           failed=""
-          for state in "$VALIDATE" "$QUICK" "$AOT" "$ANDROID"; do
+          for state in "$VALIDATE" "$IROH_FFI" "$QUICK" "$AOT" "$ANDROID"; do
             case "$state" in
               failure|cancelled) failed="$failed $state" ;;
             esac
           done
-          echo "必需校验: 工作流校验=$VALIDATE 测试=$QUICK AOT=$AOT APK=$ANDROID | iroh-fixture: $IROH | iroh-c-ffi-fixture: $IROH_FFI"
+          echo "必需校验: 工作流校验=$VALIDATE iroh-c-ffi=$IROH_FFI 测试=$QUICK AOT=$AOT APK=$ANDROID | 可选 iroh-fixture: $IROH"
           if [ "$IROH" = "failure" ]; then
             echo "::warning::真实 Iroh 测试夹具准备失败; 依赖它的用例已跳过, 不判红"
-          fi
-          if [ "$IROH_FFI" = "failure" ]; then
-            echo "::warning::Iroh C FFI 测试夹具准备失败; 依赖它的用例已跳过, 不判红"
           fi
           if [ -n "$failed" ]; then
             echo "::error::CI 校验失败或被取消:$failed"
