@@ -11,7 +11,7 @@ public delegate Task HostShareStreamHandler(HostShareStreamContext context, Canc
 public sealed record HostShareStartOptions(bool BindAllInterfaces = false, int Port = 0, string? ControlSocketPath = null, HostShareStreamHandler? StreamHandler = null, string? ListenScope = null);
 
 /** Coordinates encrypted P2P sessions, control frames, space sync, and PR 2 stream dispatch. */
-public sealed class HostShareRuntime(string stateDirectory, HostShareIdentity identity, HostShareStore store, HostShareLeaseTracker leases, HostShareStreamHandler? streamHandler = null) : IAsyncDisposable
+public sealed partial class HostShareRuntime(string stateDirectory, HostShareIdentity identity, HostShareStore store, HostShareLeaseTracker leases, HostShareStreamHandler? streamHandler = null) : IAsyncDisposable
 {
     private const string SpaceMetadataPrefix = "space:";
     private static readonly TimeSpan ControlTimeout = TimeSpan.FromSeconds(10);
@@ -27,6 +27,7 @@ public sealed class HostShareRuntime(string stateDirectory, HostShareIdentity id
     public string NodeId => identity.NodeId;
     public HostShareStore Store => store;
     public HostShareLeaseTracker Leases => leases;
+    public HostShareStreamHandler? StreamHandler { get => _streamHandler; set => _streamHandler = value; }
     public HostShareTransport? Transport => _transport;
     public IPEndPoint? LocalEndPoint => _transport?.LocalEndPoint;
     public Exception? LastError { get; private set; }
@@ -235,13 +236,25 @@ public sealed class HostShareRuntime(string stateDirectory, HostShareIdentity id
         if (frame.Space is { } space)
         {
             if (store.ApplySpaceSync(space, session.PeerNodeId).Accepted && store.GetAuthorizedMember(space.SpaceId, identity.NodeId) is null)
-            { leases.RevokeAll(space.SpaceId); session.MarkClosed(); }
+            {
+                leases.RevokeAll(space.SpaceId);
+                if (!StillSharesSpaceWithPeer(session.PeerNodeId, space.SpaceId)) session.MarkClosed();
+            }
             return Task.CompletedTask;
         }
         if (frame.SpaceId is { } spaceId && store.GetSpace(spaceId) is { } existing && string.Equals(session.PeerNodeId, existing.OwnerNodeId, StringComparison.Ordinal))
-        { leases.RevokeAll(spaceId); session.MarkClosed(); }
+        {
+            leases.RevokeAll(spaceId);
+            if (!StillSharesSpaceWithPeer(session.PeerNodeId, spaceId)) session.MarkClosed();
+        }
         return Task.CompletedTask;
     }
+
+    private bool StillSharesSpaceWithPeer(string peerNodeId, string? revokedSpaceId = null)
+        => store.ListSpaces().Any(s =>
+            !string.Equals(s.SpaceId, revokedSpaceId, StringComparison.Ordinal)
+            && ((string.Equals(s.OwnerNodeId, peerNodeId, StringComparison.Ordinal) && store.GetAuthorizedMember(s.SpaceId, identity.NodeId) is not null)
+                || (string.Equals(s.OwnerNodeId, identity.NodeId, StringComparison.Ordinal) && store.GetAuthorizedMember(s.SpaceId, peerNodeId) is not null)));
 
     private async Task HandleStreamOpenedAsync(HostShareSession session, HostShareMuxStream stream, ReadOnlyMemory<byte> metadata, CancellationToken cancellationToken)
     {
