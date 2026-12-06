@@ -1,3 +1,4 @@
+using Avalonia.Controls;
 using Avalonia.Controls.Templates;
 using Dsh.Gui;
 using Dsh.Plugins;
@@ -16,8 +17,7 @@ public sealed class Plugin : IDshPlugin
     public IDisposable Apply(Context ctx, object? config)
     {
         var workbench = ctx.Get<GuiWorkbench>(GuiWorkbench.ServiceName)!;
-        var templateHandle = workbench.RegisterDataTemplate(
-            new FuncDataTemplate<SoftwarePageViewModel>((_, _) => new SoftwarePageView(), supportsRecycling: true));
+        var templateHandle = workbench.RegisterDataTemplate(new SoftwarePageDataTemplate());
         var pageHandle = workbench.RegisterPage(
             "software",
             "软件管理",
@@ -29,6 +29,13 @@ public sealed class Plugin : IDshPlugin
             pageHandle.Dispose();
             templateHandle.Dispose();
         });
+    }
+
+    private sealed class SoftwarePageDataTemplate : IDataTemplate
+    {
+        public Control? Build(object? param) => param is SoftwarePageViewModel ? new SoftwarePageView() : null;
+
+        public bool Match(object? data) => data is SoftwarePageViewModel;
     }
 
     private sealed class CallbackDisposable(Action onDispose) : IDisposable
