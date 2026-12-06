@@ -48,20 +48,21 @@ public sealed class HostShareGuard
         if (member.ExposedRoots.Count == 0)
             throw new UnauthorizedAccessException($"Peer {member.NodeId} has no exposed filesystem roots in this space.");
         var canonicalRoots = member.ExposedRoots.Select(CanonicalizeRoot).ToArray();
-        var expanded = ExpandPath(path, canonicalRoots[0]);
+        var primaryRoot = ExpandPath(member.ExposedRoots[0], Environment.CurrentDirectory);
+        var expanded = ExpandPath(path, primaryRoot);
         CanonicalFilePath.DemandFilePath(expanded);
 
-        var resolved = followLastSymlink ? CanonicalFilePath.Canonicalize(expanded) : ResolveEntryPath(expanded);
-        if (!IsAllowedInRoots(resolved, canonicalRoots))
+        var canonical = followLastSymlink ? CanonicalFilePath.Canonicalize(expanded) : ResolveEntryPath(expanded);
+        if (!IsAllowedInRoots(canonical, canonicalRoots))
             throw new UnauthorizedAccessException($"Path lies outside exposed roots for peer {member.NodeId}: {path}");
 
         if (demandOrdinaryFile)
-            FilePathAccess.DemandOrdinaryFile(resolved, allowMissing: intent == "write");
-        else if (!OperatingSystem.IsWindows())
-            DemandOrdinaryAncestor(resolved);
+            FilePathAccess.DemandOrdinaryFile(canonical, allowMissing: intent == "write");
+        else if (OperatingSystem.IsLinux())
+            DemandOrdinaryAncestor(canonical);
 
-        AuthorizeFilePermission(resolved, intent, canonicalRoots[0]);
-        return resolved;
+        AuthorizeFilePermission(canonical, intent, canonicalRoots[0]);
+        return OperatingSystem.IsWindows() ? ResolvePreservingCaseOnWindows(expanded, followLastSymlink) : canonical;
     }
 
     /** Resolves and authorizes an optional working directory and command line against PermissionRules. */
@@ -70,9 +71,12 @@ public sealed class HostShareGuard
         string resolvedCwd;
         if (member.ExposedRoots.Count > 0)
         {
-            resolvedCwd = string.IsNullOrWhiteSpace(workingDirectory)
-                ? CanonicalizeRoot(member.ExposedRoots[0])
-                : ResolvePath(member, workingDirectory, "read", followLastSymlink: true, demandOrdinaryFile: false);
+            resolvedCwd = ResolvePath(
+                member,
+                string.IsNullOrWhiteSpace(workingDirectory) ? member.ExposedRoots[0] : workingDirectory,
+                "read",
+                followLastSymlink: true,
+                demandOrdinaryFile: false);
             if (!Directory.Exists(resolvedCwd))
                 throw new DirectoryNotFoundException($"Working directory does not exist: {resolvedCwd}");
         }
@@ -238,6 +242,7 @@ public sealed class HostShareGuard
     private static string TrimTrailingSeparator(string path)
         => Path.GetPathRoot(path) == path ? path : Path.TrimEndingDirectorySeparator(path);
 
+    /** Probes the nearest existing ancestor via LinuxMountTable (Linux-only; Darwin struct statfs exceeds its 256-byte buffer). */
     private static void DemandOrdinaryAncestor(string resolvedPath)
     {
         var probe = File.Exists(resolvedPath) || Directory.Exists(resolvedPath)
@@ -247,5 +252,48 @@ public sealed class HostShareGuard
             probe = Path.GetDirectoryName(probe);
         if (probe is not null)
             LinuxMountTable.DemandOrdinaryPath(probe);
+    }
+
+    private static string ResolvePreservingCaseOnWindows(string expanded, bool followLastSymlink)
+    {
+        var current = Path.GetFullPath(NormalizeWindowsNamespace(expanded));
+        for (var hops = 0; hops <= MaxLinkHops; hops++)
+        {
+            var root = Path.GetPathRoot(current) ?? "";
+            var parts = current[root.Length..].Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+            var walked = root;
+            string? redirected = null;
+            for (var index = 0; index < parts.Length; index++)
+            {
+                walked = Path.Combine(walked, parts[index]);
+                if (!followLastSymlink && index == parts.Length - 1) continue;
+                FileSystemInfo entry = Directory.Exists(walked) ? new DirectoryInfo(walked) : new FileInfo(walked);
+                if (entry.LinkTarget is not { } link) continue;
+                if (hops == MaxLinkHops) throw new IOException("The file path exceeds the symbolic-link resolution limit.");
+                var target = Path.GetFullPath(link, Path.GetDirectoryName(walked)!);
+                var remaining = index + 1 < parts.Length ? Path.Combine(parts[(index + 1)..]) : "";
+                redirected = remaining.Length > 0 ? Path.Combine(target, remaining) : target;
+                break;
+            }
+            if (redirected is null) return current;
+            current = Path.GetFullPath(NormalizeWindowsNamespace(redirected));
+        }
+        throw new IOException("The file path exceeds the symbolic-link resolution limit.");
+    }
+
+    private static string NormalizeWindowsNamespace(string path)
+    {
+        const string extendedPrefix = @"\\?\", uncPrefix = @"\\?\UNC\";
+        if (path.Length < extendedPrefix.Length
+            || path[0] is not ('\\' or '/') || path[1] is not ('\\' or '/')
+            || path[2] != '?' || path[3] is not ('\\' or '/'))
+            return path;
+        if (path.StartsWith("//?/", StringComparison.Ordinal))
+            path = path.Replace('/', '\\');
+        if (path.StartsWith(uncPrefix, StringComparison.OrdinalIgnoreCase))
+            return $@"\\{path.AsSpan(uncPrefix.Length)}";
+        if (path.Length >= extendedPrefix.Length + 3 && char.IsAsciiLetter(path[extendedPrefix.Length]) && path[extendedPrefix.Length + 1] == ':' && path[extendedPrefix.Length + 2] == '\\')
+            return path[extendedPrefix.Length..];
+        return path;
     }
 }
