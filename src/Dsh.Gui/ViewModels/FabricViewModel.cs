@@ -1,16 +1,16 @@
 using System.Collections.ObjectModel;
-using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
-using Dsh.Ma2a;
+using Dsh.Boot;
+using Dsh.Fabric;
 
 namespace Dsh.Gui.ViewModels;
 
-/** The operator console attaches to a Runtime; disposing the page only detaches its local client. */
-public sealed partial class Ma2aViewModel : ObservableObject, IDisposable
+/** The operator console attaches to a Host-embedded Fabric node; disposing the page only detaches its local client. */
+public sealed partial class FabricViewModel : ObservableObject, IDisposable
 {
     private readonly CancellationTokenSource _lifetime = new();
     private CancellationTokenSource _snapshotAttachment = new();
@@ -25,29 +25,28 @@ public sealed partial class Ma2aViewModel : ObservableObject, IDisposable
     private bool _disposed;
     private const int RefreshIntervalSeconds = 5;
 
-    public Ma2aViewModel()
+    public FabricViewModel(string? defaultStateDirectory = null)
     {
+        _stateDirectory = string.IsNullOrWhiteSpace(defaultStateDirectory) ? DefaultStateDirectory() : defaultStateDirectory;
         _selectedGroup = Groups[0];
         SelectGroup();
-        Remote = new Ma2aRemoteViewModel(() => CreateClient());
+        Remote = new FabricRemoteViewModel(() => CreateClient());
     }
 
-    public IReadOnlyList<string> Groups { get; } = Ma2aCommandCatalog.Commands.Select(command => command.Group).Distinct().ToArray();
-    public ObservableCollection<Ma2aCommandDefinition> Commands { get; } = [];
-    public ObservableCollection<Ma2aFieldViewModel> Fields { get; } = [];
-    public ObservableCollection<Ma2aResultNode> Snapshot { get; } = [];
-    public ObservableCollection<Ma2aResultNode> Result { get; } = [];
-    public Ma2aRemoteViewModel Remote { get; }
+    public IReadOnlyList<string> Groups { get; } = FabricCommandCatalog.Commands.Select(command => command.Group).Distinct().ToArray();
+    public ObservableCollection<FabricCommandDefinition> Commands { get; } = [];
+    public ObservableCollection<FabricFieldViewModel> Fields { get; } = [];
+    public ObservableCollection<FabricResultNode> Snapshot { get; } = [];
+    public ObservableCollection<FabricResultNode> Result { get; } = [];
+    public FabricRemoteViewModel Remote { get; }
 
-    [ObservableProperty] private string _stateDirectory = DefaultStateDirectory();
-    [ObservableProperty] private string _executable = "ma2a";
+    [ObservableProperty] private string _stateDirectory;
     [ObservableProperty] private string _selectedGroup;
-    [ObservableProperty] private Ma2aCommandDefinition? _selectedCommand;
-    [ObservableProperty] private string _status = "选择 MA2A 状态目录并连接。连接不会启动 Runtime。";
+    [ObservableProperty] private FabricCommandDefinition? _selectedCommand;
+    [ObservableProperty] private string _status = "连接到当前 Host 的 Fabric 节点（生命周期随 Host 管理）。";
     [ObservableProperty] private string _endpoint = "未连接";
     [ObservableProperty] private bool _connected;
     [ObservableProperty] private bool _confirmed;
-    [ObservableProperty] private bool _lifecycleConfirmed;
     [ObservableProperty] private bool _hasPending;
     [ObservableProperty] private string _requestId = "";
 
@@ -67,15 +66,14 @@ public sealed partial class Ma2aViewModel : ObservableObject, IDisposable
     {
         "space_grant" => "权限替换该成员的八项授权。授权与本机资源暴露分别管理。",
         "service_expose" or "service_unexpose" => "仅填写所选 kind 对应的字段；其余可选字段保持空值。",
-        "space_invite" => "邀请写入 Runtime 所在机器的 output path；邀请内容不会出现在普通状态列表中。",
+        "space_invite" => "邀请写入 Host 所在机器的 output path；邀请内容不会出现在普通状态列表中。",
         "process_delete" => "仅能归档已结束的进程，并删除其输出。",
-        "agent_define" => "program 必须实现 MA2A Agent stdio 协议；普通命令行程序不能直接作为 Agent。",
-        "graceful_shutdown" => "这会显式停止当前 Runtime。关闭本页面不会执行此操作。",
-        _ => "参数由 MA2A 原生协议定义。空值、授权和服务生命周期以 Runtime 的响应为准。",
+        "agent_define" => "program 必须实现 Fabric Agent stdio 协议；普通命令行程序不能直接作为 Agent。",
+        _ => "参数由 Fabric 原生协议定义。空值、授权和服务生命周期以 Host 的响应为准。",
     };
 
     partial void OnSelectedGroupChanged(string value) => SelectGroup();
-    partial void OnSelectedCommandChanged(Ma2aCommandDefinition? value)
+    partial void OnSelectedCommandChanged(FabricCommandDefinition? value)
     {
         Fields.Clear();
         foreach (var field in value?.CreateFields() ?? []) Fields.Add(field);
@@ -90,14 +88,14 @@ public sealed partial class Ma2aViewModel : ObservableObject, IDisposable
     private void SelectGroup()
     {
         Commands.Clear();
-        foreach (var command in Ma2aCommandCatalog.Commands.Where(command => command.Group == SelectedGroup)) Commands.Add(command);
+        foreach (var command in FabricCommandCatalog.Commands.Where(command => command.Group == SelectedGroup)) Commands.Add(command);
         SelectedCommand = Commands.FirstOrDefault();
     }
 
-    public Ma2aClient CreateClient()
+    public FabricClient CreateClient()
     {
         if (!Path.IsPathFullyQualified(StateDirectory)) throw new InvalidOperationException("状态目录必须为绝对路径。");
-        return new Ma2aClient(StateDirectory);
+        return new FabricClient(StateDirectory);
     }
 
     [RelayCommand]
@@ -169,7 +167,7 @@ public sealed partial class Ma2aViewModel : ObservableObject, IDisposable
         if (attachment != _snapshotAttachment || _disposed) return;
         var payload = snapshot.GetProperty("result").GetProperty("payload");
         Endpoint = payload.GetProperty("endpoint").GetProperty("endpoint_id").GetString()!;
-        UpdateSnapshot(Ma2aResultNode.ChildrenOf(payload));
+        UpdateSnapshot(FabricResultNode.ChildrenOf(payload));
         _stamp = ReadStamp(snapshot);
         Connected = true;
         Status = "已连接。连接观测与同步记录可手动刷新。";
@@ -217,7 +215,7 @@ public sealed partial class Ma2aViewModel : ObservableObject, IDisposable
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
         try
         {
-            var response = await new Ma2aClient(directory).CallAsync(request, linked.Token);
+            var response = await new FabricClient(directory).CallAsync(request, linked.Token);
             ReplaceNodes(Result, response.GetProperty("result"));
             if (mutation) ClearPending();
             Status = "操作已完成。";
@@ -246,45 +244,6 @@ public sealed partial class Ma2aViewModel : ObservableObject, IDisposable
         HasPending = false;
     }
 
-    [RelayCommand]
-    private async Task LifecycleAsync(string operation)
-    {
-        if (operation is not ("start" or "stop" or "restart")) return;
-        if (!LifecycleConfirmed) { Status = "请确认显式改变 Runtime 生命周期。"; return; }
-        try
-        {
-            _ = CreateClient();
-            var start = new ProcessStartInfo(Executable) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true };
-            start.ArgumentList.Add("--state-dir");
-            start.ArgumentList.Add(StateDirectory);
-            start.ArgumentList.Add(operation);
-            using var process = Process.Start(start) ?? throw new IOException("Unable to start MA2A lifecycle command.");
-            var output = process.StandardOutput.ReadToEndAsync();
-            var error = process.StandardError.ReadToEndAsync();
-            await WaitForLauncherAsync(process, _lifetime.Token);
-            var standardOutput = await output;
-            var standardError = await error;
-            _lifetime.Token.ThrowIfCancellationRequested();
-            LifecycleConfirmed = false;
-            if (process.ExitCode != 0) { Status = string.IsNullOrWhiteSpace(standardError) ? $"MA2A exit {process.ExitCode}: {standardOutput}" : standardError; return; }
-            if (operation == "stop") { Disconnect(); Status = "Runtime 已停止。"; }
-            else await ConnectAsync(_lifetime.Token);
-        }
-        catch (Exception error) { Status = error.Message; }
-    }
-
-    private static async Task WaitForLauncherAsync(Process process, CancellationToken cancellationToken)
-    {
-        using var cancellation = cancellationToken.Register(() => StopLauncher(process));
-        await process.WaitForExitAsync();
-    }
-
-    private static void StopLauncher(Process process)
-    {
-        try { if (!process.HasExited) process.Kill(entireProcessTree: false); }
-        catch (InvalidOperationException) when (process.HasExited) { }
-    }
-
     private void Invalidate(Exception error)
     {
         _stamp = null;
@@ -297,7 +256,7 @@ public sealed partial class Ma2aViewModel : ObservableObject, IDisposable
     private static (ulong Revision, string? Boot) ReadStamp(JsonElement stamp)
         => (stamp.GetProperty("revision").GetUInt64(), stamp.GetProperty("runtime_boot_id").GetString());
 
-    private void UpdateSnapshot(IReadOnlyList<Ma2aResultNode> nodes)
+    private void UpdateSnapshot(IReadOnlyList<FabricResultNode> nodes)
     {
         while (Snapshot.Count > nodes.Count) Snapshot.RemoveAt(Snapshot.Count - 1);
         for (var index = 0; index < nodes.Count; index++)
@@ -307,15 +266,13 @@ public sealed partial class Ma2aViewModel : ObservableObject, IDisposable
         }
     }
 
-    private static void ReplaceNodes(ObservableCollection<Ma2aResultNode> target, JsonElement value)
+    private static void ReplaceNodes(ObservableCollection<FabricResultNode> target, JsonElement value)
     {
         target.Clear();
-        foreach (var item in Ma2aResultNode.ChildrenOf(value)) target.Add(item);
+        foreach (var item in FabricResultNode.ChildrenOf(value)) target.Add(item);
     }
 
-    private static string DefaultStateDirectory() => OperatingSystem.IsWindows()
-        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ma2a")
-        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "state", "ma2a");
+    private static string DefaultStateDirectory() => HarnessHome.Resolve().FabricPath;
 
     internal void SetObservationActive(bool active)
     {
@@ -361,9 +318,9 @@ public sealed partial class Ma2aViewModel : ObservableObject, IDisposable
     }
 }
 
-public sealed record Ma2aResultNode(string Label, IReadOnlyList<Ma2aResultNode> Children)
+public sealed record FabricResultNode(string Label, IReadOnlyList<FabricResultNode> Children)
 {
-    internal bool HasSameContent(Ma2aResultNode other)
+    internal bool HasSameContent(FabricResultNode other)
     {
         if (Label != other.Label || Children.Count != other.Children.Count) return false;
         for (var index = 0; index < Children.Count; index++)
@@ -371,23 +328,23 @@ public sealed record Ma2aResultNode(string Label, IReadOnlyList<Ma2aResultNode> 
         return true;
     }
 
-    public static IReadOnlyList<Ma2aResultNode> ChildrenOf(JsonElement value) => ProjectRoot(new(value, null));
+    public static IReadOnlyList<FabricResultNode> ChildrenOf(JsonElement value) => ProjectRoot(new(value, null));
 
-    internal static IReadOnlyList<Ma2aResultNode> ChildrenOf(JsonNode? value) => ProjectRoot(new(default, value));
+    internal static IReadOnlyList<FabricResultNode> ChildrenOf(JsonNode? value) => ProjectRoot(new(default, value));
 
-    private static Ma2aResultNode[] ProjectRoot(ResultValue value) => value.ProjectChildren() ?? [Create("value", value)];
+    private static FabricResultNode[] ProjectRoot(ResultValue value) => value.ProjectChildren() ?? [Create("value", value)];
 
-    private static Ma2aResultNode Create(string name, ResultValue value)
+    private static FabricResultNode Create(string name, ResultValue value)
     {
         var label = name.Replace('_', ' ');
         return value.ProjectChildren() is { } children ? new(label, children) : new($"{label}: {value.Text}", []);
     }
 
-    private static Ma2aResultNode[] Project<T>(
+    private static FabricResultNode[] Project<T>(
         int count, IEnumerable<T> children, Func<T, (string? Name, ResultValue Value)> read)
     {
         if (count == 0) return [];
-        var result = new Ma2aResultNode[count];
+        var result = new FabricResultNode[count];
         var index = 0;
         foreach (var child in children)
         {
@@ -400,7 +357,7 @@ public sealed record Ma2aResultNode(string Label, IReadOnlyList<Ma2aResultNode> 
 
     private readonly record struct ResultValue(JsonElement Element, JsonNode? Node)
     {
-        public Ma2aResultNode[]? ProjectChildren() => Node switch
+        public FabricResultNode[]? ProjectChildren() => Node switch
         {
             JsonObject obj => Project(obj.Count, obj, static item => (item.Key, new(default, item.Value))),
             JsonArray array => Project(array.Count, array, static item => (null, new(default, item))),

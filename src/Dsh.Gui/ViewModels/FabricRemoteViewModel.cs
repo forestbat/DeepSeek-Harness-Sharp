@@ -6,35 +6,35 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Dsh.Gui.Services;
 using Dsh.Gui.Terminal;
-using Dsh.Ma2a;
-using Dsh.Ma2a.Services;
+using Dsh.Fabric;
+using Dsh.Fabric.Services;
 using Dsh.Pty;
-using static Dsh.Ma2a.Services.Ma2aServiceOperations;
+using static Dsh.Fabric.Services.FabricServiceOperations;
 
 namespace Dsh.Gui.ViewModels;
 
-public sealed partial class Ma2aRemoteViewModel(Func<Ma2aClient> client) : ObservableObject, IDisposable
+public sealed partial class FabricRemoteViewModel(Func<FabricClient> client) : ObservableObject, IDisposable
 {
     private CancellationTokenSource? _operation;
-    private Ma2aTerminalConnection? _terminalConnection;
-    private Ma2aProxyForward? _forward;
-    private Ma2aServiceSession? _activeSession;
+    private FabricTerminalConnection? _terminalConnection;
+    private FabricProxyForward? _forward;
+    private FabricServiceSession? _activeSession;
     private Action? _terminalExitHandler;
     private long _generation;
     private PreparedForm _pendingForm;
-    private Ma2aRemoteOperation? _pendingOperation;
-    private Ma2aClient? _pendingClient;
+    private FabricRemoteOperation? _pendingOperation;
+    private FabricClient? _pendingClient;
     private string? _pendingTarget;
     private UncertainRequest? _uncertain;
-    private sealed record UncertainRequest(Ma2aClient Client, string Target, Ma2aRemoteOperation Operation,
+    private sealed record UncertainRequest(FabricClient Client, string Target, FabricRemoteOperation Operation,
         PreparedForm Form, string RequestId, string OutputPath);
     private const int MaximumResultEntries = 128;
 
-    public IReadOnlyList<Ma2aRemoteOperation> Operations { get; } = Ma2aRemoteOperation.Create();
-    public ObservableCollection<Ma2aResultNode> Results { get; } = [];
-    public IReadOnlyList<Ma2aFieldViewModel> Fields => SelectedOperation?.Fields ?? [];
+    public IReadOnlyList<FabricRemoteOperation> Operations { get; } = FabricRemoteOperation.Create();
+    public ObservableCollection<FabricResultNode> Results { get; } = [];
+    public IReadOnlyList<FabricFieldViewModel> Fields => SelectedOperation?.Fields ?? [];
 
-    [ObservableProperty] private Ma2aRemoteOperation? _selectedOperation;
+    [ObservableProperty] private FabricRemoteOperation? _selectedOperation;
     [ObservableProperty] private string _targetEndpoint = "";
     [ObservableProperty] private string _status = "选择远端 Endpoint 和操作。文件路径使用 ROOT:/relative/path。";
     [ObservableProperty] private string _requestId = "";
@@ -49,7 +49,7 @@ public sealed partial class Ma2aRemoteViewModel(Func<Ma2aClient> client) : Obser
     [ObservableProperty] private string _controlHex = "";
     [ObservableProperty] private string _pendingRequestId = "";
 
-    partial void OnSelectedOperationChanged(Ma2aRemoteOperation? value)
+    partial void OnSelectedOperationChanged(FabricRemoteOperation? value)
     {
         Confirmed = false;
         OnPropertyChanged(nameof(Fields));
@@ -68,7 +68,7 @@ public sealed partial class Ma2aRemoteViewModel(Func<Ma2aClient> client) : Obser
             _pendingOperation = operation;
             _pendingForm = form;
             _pendingTarget = TargetEndpoint;
-            Ma2aServiceSession.DecodeIdentifier(TargetEndpoint, 32);
+            FabricServiceSession.DecodeIdentifier(TargetEndpoint, 32);
             RequestId = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
             await RunPreparedAsync(cancellationToken);
         }
@@ -106,10 +106,10 @@ public sealed partial class Ma2aRemoteViewModel(Func<Ma2aClient> client) : Obser
             await OpenOperationAsync(_operation.Token);
             if (_pendingOperation!.IsMutation && _pendingForm.Intent is not TerminalIntent) ClearUncertain();
         }
-        catch (Ma2aServiceException error)
+        catch (FabricServiceException error)
         {
             if (!error.Rejected && _pendingOperation!.IsMutation) PreserveUncertain();
-            Status = $"MA2A status {error.Status}: {error.Message}";
+            Status = $"Fabric status {error.Status}: {error.Message}";
         }
         catch (Exception error)
         {
@@ -122,7 +122,7 @@ public sealed partial class Ma2aRemoteViewModel(Func<Ma2aClient> client) : Obser
     private async Task TransferAsync(TransferIntent transfer, CancellationToken cancellationToken)
     {
         Transferring = true;
-        var progress = new Progress<Ma2aTransferProgress>(value =>
+        var progress = new Progress<FabricTransferProgress>(value =>
         {
             Progress = value.Total == 0 ? 0 : (double)value.Completed / value.Total * 100;
             Status = $"传输 {value.Completed} / {value.Total} 字节";
@@ -143,15 +143,15 @@ public sealed partial class Ma2aRemoteViewModel(Func<Ma2aClient> client) : Obser
         var operation = _pendingOperation!;
         if (_pendingForm.Intent is ProxyIntent proxy)
         {
-            _forward = new Ma2aProxyForward(_pendingClient!, _pendingTarget!, _pendingForm.Body!, proxy.LocalPort, Report, cancellationToken);
-            Status = $"转发监听 127.0.0.1:{_forward.LocalPort}；每个连接单独接受 MA2A 授权。";
+            _forward = new FabricProxyForward(_pendingClient!, _pendingTarget!, _pendingForm.Body!, proxy.LocalPort, Report, cancellationToken);
+            Status = $"转发监听 127.0.0.1:{_forward.LocalPort}；每个连接单独接受 Fabric 授权。";
             return;
         }
-        var session = await Ma2aServiceSession.OpenAsync(_pendingClient!, _pendingTarget!, operation.Family, RequestId, _pendingForm.Body!, cancellationToken);
+        var session = await FabricServiceSession.OpenAsync(_pendingClient!, _pendingTarget!, operation.Family, RequestId, _pendingForm.Body!, cancellationToken);
         if (_pendingForm.Intent is TerminalIntent terminal)
         {
             var generation = _generation;
-            _terminalConnection = new Ma2aTerminalConnection(session, terminal.SupportsResize, terminal.AllowsInput, node => Dispatcher.UIThread.Post(() =>
+            _terminalConnection = new FabricTerminalConnection(session, terminal.SupportsResize, terminal.AllowsInput, node => Dispatcher.UIThread.Post(() =>
             {
                 if (generation == _generation) AddResult("terminal", node);
             }), error => OnTerminalFailure(error, generation), cancellationToken);
@@ -167,31 +167,32 @@ public sealed partial class Ma2aRemoteViewModel(Func<Ma2aClient> client) : Obser
         finally { _activeSession = null; }
     }
 
-    private async Task ReadOperationAsync(Ma2aServiceSession session, StreamIntent? intent, CancellationToken cancellationToken)
+    private async Task ReadOperationAsync(FabricServiceSession session, StreamIntent? intent, CancellationToken cancellationToken)
     {
         await using var output = string.IsNullOrWhiteSpace(RawOutputPath) ? null
             : new FileStream(RawOutputPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 65_536, FileOptions.Asynchronous);
         using var exchanging = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         Task sending = Task.CompletedTask;
-        Task<Ma2aServiceFrame>? reading = null;
+        Task<FabricServiceFrame>? reading = null;
         try
         {
             while (true)
             {
                 reading = session.ReadAsync(exchanging.Token);
-                if (!sending.IsCompletedSuccessfully)
+                if (!sending.IsCompletedSuccessfully && !IsInterruptedSend(sending))
                 {
                     await Task.WhenAny(reading, sending);
-                    if (!reading.IsCompleted && !session.IsTerminal) await sending;
+                    if (!reading.IsCompleted && !session.IsTerminal && sending.IsFaulted && !IsInterruptedSend(sending))
+                        await sending;
                 }
                 var frame = await reading;
                 reading = null;
-                if (frame.Kind == Ma2aFrameKind.Data) await ReceiveDataAsync(frame, output, intent?.DecodeAgentEvents == true, exchanging.Token);
-                else if (frame.Kind == Ma2aFrameKind.Control && intent?.UsesServiceControlFrames == true) AddResult("Control bytes", Ma2aCbor.Bytes(frame.Payload.Span));
-                else if (frame.Kind is Ma2aFrameKind.Accept or Ma2aFrameKind.Control or Ma2aFrameKind.Outcome) AddResult(frame.Kind.ToString(), frame.DecodeCbor());
-                if (frame.Kind == Ma2aFrameKind.Accept && intent?.SendInputAsync is { } sendInput)
+                if (frame.Kind == FabricFrameKind.Data) await ReceiveDataAsync(frame, output, intent?.DecodeAgentEvents == true, exchanging.Token);
+                else if (frame.Kind == FabricFrameKind.Control && intent?.UsesServiceControlFrames == true) AddResult("Control bytes", FabricCbor.Bytes(frame.Payload.Span));
+                else if (frame.Kind is FabricFrameKind.Accept or FabricFrameKind.Control or FabricFrameKind.Outcome) AddResult(frame.Kind.ToString(), frame.DecodeCbor());
+                if (frame.Kind == FabricFrameKind.Accept && intent?.SendInputAsync is { } sendInput)
                     sending = sendInput(session, exchanging.Token);
-                if (frame.Kind != Ma2aFrameKind.Outcome) continue;
+                if (frame.Kind != FabricFrameKind.Outcome) continue;
                 Status = "远端操作已完成。";
                 return;
             }
@@ -206,12 +207,18 @@ public sealed partial class Ma2aRemoteViewModel(Func<Ma2aClient> client) : Obser
         }
     }
 
-    private async Task ReceiveDataAsync(Ma2aServiceFrame frame, Stream? output, bool decodeAgentEvents, CancellationToken cancellationToken)
+    private static bool IsInterruptedSend(Task sending)
+        => sending.IsFaulted
+            && sending.Exception?.GetBaseException() is System.Net.Sockets.SocketException
+                or ObjectDisposedException
+                or (IOException and not FileNotFoundException and not DirectoryNotFoundException);
+
+    private async Task ReceiveDataAsync(FabricServiceFrame frame, Stream? output, bool decodeAgentEvents, CancellationToken cancellationToken)
     {
         if (output is not null) await output.WriteAsync(frame.Data, cancellationToken);
         if (decodeAgentEvents)
         {
-            AddResult("Agent event", Ma2aCbor.Decode(frame.Data));
+            AddResult("Agent event", FabricCbor.Decode(frame.Data));
             return;
         }
         AddResult($"channel {frame.Channel}: {frame.Data.Length} bytes", new JsonObject
@@ -245,7 +252,7 @@ public sealed partial class Ma2aRemoteViewModel(Func<Ma2aClient> client) : Obser
     private void AddResult(string label, JsonNode? value)
     {
         if (Results.Count >= MaximumResultEntries) Results.RemoveAt(0);
-        Results.Add(new Ma2aResultNode(label, Ma2aResultNode.ChildrenOf(value)));
+        Results.Add(new FabricResultNode(label, FabricResultNode.ChildrenOf(value)));
     }
 
     private void Report(string message) => Dispatcher.UIThread.Post(() => Status = message);
@@ -261,7 +268,7 @@ public sealed partial class Ma2aRemoteViewModel(Func<Ma2aClient> client) : Obser
     private void OnTerminalFailure(Exception error, long generation) => Dispatcher.UIThread.Post(() =>
     {
         if (generation != _generation) return;
-        if (error is not Ma2aServiceException { Rejected: true }) PreserveUncertain();
+        if (error is not FabricServiceException { Rejected: true }) PreserveUncertain();
         Busy = false;
         Status = $"终端流已结束：{error.Message}";
     });

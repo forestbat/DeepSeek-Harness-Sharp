@@ -7,17 +7,17 @@ using CommunityToolkit.Mvvm.Input;
 
 namespace Dsh.Gui.ViewModels;
 
-public sealed partial class Ma2aFieldViewModel : ObservableObject
+public sealed partial class FabricFieldViewModel : ObservableObject
 {
     private readonly JsonElement _schema;
     private readonly JsonElement _itemSchema;
 
-    public Ma2aFieldViewModel(string name, JsonElement schema)
+    public FabricFieldViewModel(string name, JsonElement schema)
     {
         Name = name;
-        schema = Ma2aCommandCatalog.Resolve(schema);
+        schema = FabricCommandCatalog.Resolve(schema);
         IsNullable = schema.TryGetProperty("nullable", out var inner);
-        _schema = Ma2aCommandCatalog.Resolve(IsNullable ? inner : schema);
+        _schema = FabricCommandCatalog.Resolve(IsNullable ? inner : schema);
         _isNull = IsNullable;
         Kind = _schema.GetProperty("type").GetString()!;
         if (IsEnum) Choices = _schema.GetProperty("values").EnumerateArray().Select(value => value.GetString()!).ToArray();
@@ -25,7 +25,7 @@ public sealed partial class Ma2aFieldViewModel : ObservableObject
         Minimum = _schema.TryGetProperty("minimum", out var minimum) ? minimum.GetDecimal() : 0;
         Maximum = _schema.TryGetProperty("maximum", out var maximum) ? maximum.GetDecimal() : ulong.MaxValue;
         _number = Minimum;
-        if (IsObject) Children = _schema.GetProperty("fields").EnumerateObject().Select(field => new Ma2aFieldViewModel(field.Name, field.Value)).ToArray();
+        if (IsObject) Children = _schema.GetProperty("fields").EnumerateObject().Select(field => new FabricFieldViewModel(field.Name, field.Value)).ToArray();
         if (!IsArray) return;
         _itemSchema = _schema.GetProperty("items");
         var minimumItems = _schema.TryGetProperty("min_items", out var count) ? count.GetInt32() : 0;
@@ -47,8 +47,8 @@ public sealed partial class Ma2aFieldViewModel : ObservableObject
     public decimal Minimum { get; }
     public decimal Maximum { get; }
     public IReadOnlyList<string> Choices { get; } = [];
-    public IReadOnlyList<Ma2aFieldViewModel> Children { get; } = [];
-    public ObservableCollection<Ma2aFieldViewModel> Items { get; } = [];
+    public IReadOnlyList<FabricFieldViewModel> Children { get; } = [];
+    public ObservableCollection<FabricFieldViewModel> Items { get; } = [];
     public string Hint => IsNullable ? "可留空；启用后填写值" : BoundsHint();
 
     [ObservableProperty] private string _text = "";
@@ -60,11 +60,11 @@ public sealed partial class Ma2aFieldViewModel : ObservableObject
     private void AddItem()
     {
         var maximum = _schema.TryGetProperty("max_items", out var bound) ? bound.GetInt32() : 256;
-        if (Items.Count < maximum) Items.Add(new Ma2aFieldViewModel("item", _itemSchema));
+        if (Items.Count < maximum) Items.Add(new FabricFieldViewModel("item", _itemSchema));
     }
 
     [RelayCommand]
-    private void RemoveItem(Ma2aFieldViewModel? item)
+    private void RemoveItem(FabricFieldViewModel? item)
     {
         if (item is not null) Items.Remove(item);
     }
