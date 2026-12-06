@@ -6,7 +6,7 @@ namespace Dsh.Core;
 public interface IAgent
 {
     SessionId Id { get; }
-    AgentId AgentId => AgentId.FromSession(Id);
+    AgentId AgentId { get; }
     Session Session { get; }
     ScopeKey ScopeKey { get; }
     Context Ctx { get; }

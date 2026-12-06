@@ -343,7 +343,7 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
 
         public async Task<AgentExecutionSnapshot> WaitForCompletionAsync(CancellationToken cancellationToken = default)
         {
-            await agent.WhenIdle().WaitAsync(cancellationToken).ConfigureAwait(false);
+            await agent.WhenIdle().WaitAsync(AgentExecutionHandlePolling.DefaultWaitTimeout, cancellationToken).ConfigureAwait(false);
             return await GetStatusAsync(cancellationToken).ConfigureAwait(false);
         }
 
