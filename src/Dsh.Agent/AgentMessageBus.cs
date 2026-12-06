@@ -1,36 +1,74 @@
 using System.Collections.Concurrent;
 using System.Collections.Immutable;
+using System.Runtime.ExceptionServices;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Runtime;
+using Dsh.Runtime.Events;
 
 namespace Dsh.Agent;
 
 /** Routes agent-to-agent envelopes (live steer/followup, wake-on-demand, offline mailbox) and runtime event subscriptions. */
-public sealed class AgentMessageBus(Context ctx) : Service(ctx, IAgentMessageBus.ServiceName), IAgentMessageBus
+public sealed class AgentMessageBus : Service, IAgentMessageBus, IDisposable
 {
     public const string MessagePluginName = "agent-bus";
     private const int MaxSeenEntries = 10_000;
 
+    private sealed class BoundedSet<T>(int maxEntries) where T : notnull
+    {
+        private readonly HashSet<T> _set = [];
+        private readonly Queue<T> _order = new();
+
+        public bool Contains(T item) => _set.Contains(item);
+
+        public void Add(T item)
+        {
+            if (!_set.Add(item))
+                return;
+            _order.Enqueue(item);
+            while (_set.Count > maxEntries && _order.Count > 0)
+                _set.Remove(_order.Dequeue());
+        }
+
+        public void Remove(T item) => _set.Remove(item);
+    }
+
     private sealed record SubscriptionEntry(
         AgentEventSubscription Subscription,
+        HashSet<AgentRuntimeEventKind>? KindSet,
         Func<AgentRuntimeEvent, ValueTask>? Handler);
 
     private static readonly AsyncLocal<ImmutableHashSet<AgentId>?> CausalChainSlot = new();
 
     private readonly Lock _subscriptionGate = new();
     private readonly Lock _dedupGate = new();
+    private readonly Lock _attributionGate = new();
     private readonly List<SubscriptionEntry> _subscriptions = [];
     private readonly BoundedSet<(AgentId Agent, string EnvelopeId)> _seenEnvelopeIds = new(MaxSeenEntries);
     private readonly BoundedSet<(AgentId Agent, string Key)> _seenIdempotencyKeys = new(MaxSeenEntries);
-    private readonly ConcurrentDictionary<MessageId, MessageAttribution> _attributions = [];
+    private readonly Dictionary<MessageId, (SessionId SessionId, MessageAttribution Attribution)> _attributions = [];
+    private readonly Queue<MessageId> _attributionOrder = new();
     private readonly ConcurrentDictionary<AgentId, SemaphoreSlim> _flushLocks = [];
+    private readonly Func<bool> _disposeSubscription;
+
+    public AgentMessageBus(Context ctx) : base(ctx, IAgentMessageBus.ServiceName)
+    {
+        _disposeSubscription = ctx.On<AgentDisposedNotification>(OnAgentDisposed);
+    }
+
+    public void Dispose() => _disposeSubscription();
 
     internal MessageAttribution? PeekAttribution(MessageId messageId)
-        => _attributions.TryGetValue(messageId, out var attribution) ? attribution : null;
+    {
+        lock (_attributionGate)
+            return _attributions.TryGetValue(messageId, out var entry) ? entry.Attribution : null;
+    }
 
     internal MessageAttribution? TakeAttribution(MessageId messageId)
-        => _attributions.TryRemove(messageId, out var attribution) ? attribution : null;
+    {
+        lock (_attributionGate)
+            return _attributions.Remove(messageId, out var entry) ? entry.Attribution : null;
+    }
 
     public Task<AgentDeliveryResult> SendAsync(AgentEnvelope envelope, CancellationToken cancellationToken = default)
         => SendCoreAsync(envelope, publishDeliveryEvent: true, cancellationToken);
@@ -68,12 +106,8 @@ public sealed class AgentMessageBus(Context ctx) : Service(ctx, IAgentMessageBus
             var persistence = Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false);
             if (persistence?.Stat(explicitSessionId) is { } persistedStat)
             {
-                var mismatchedPersisted = persistedStat.Header.AgentId is { } ownerAgentId
-                    ? ownerAgentId != envelope.TargetAgentId
-                    : Ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, false)?.List()
-                        .Any(profile => profile.AgentId != envelope.TargetAgentId
-                            && (profile.ActiveSessionId == explicitSessionId || profile.SessionIds.Contains(explicitSessionId))) == true;
-                if (mismatchedPersisted)
+                var ownerAgentId = persistedStat.Header.AgentId ?? ResolveIndexedSessionOwner(explicitSessionId);
+                if (ownerAgentId is { } owner && owner != envelope.TargetAgentId)
                 {
                     return new AgentDeliveryResult(
                         envelope.EnvelopeId,
@@ -205,28 +239,86 @@ public sealed class AgentMessageBus(Context ctx) : Service(ctx, IAgentMessageBus
                 return 0;
 
             var offlineStore = Ctx.Get<IOfflineMailboxStore>(IOfflineMailboxStore.ServiceName, false);
+            var sessionsStore = Ctx.Get<SessionStore>(SessionStore.ServiceName, false);
+            Dictionary<SessionId, (HashSet<string> EnvelopeIds, HashSet<string> IdempotencyKeys)> sessionDeliveredCache = [];
+            Dictionary<SessionId, (Session Session, List<AgentEnvelope> Delivered)> pendingFlushes = [];
+            List<string> toRemoveIds = [];
             var delivered = 0;
-            foreach (var envelope in queued)
+
+            Exception? failure = null;
+            try
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var target = ResolveLiveTarget(agentId, envelope.TargetSessionId);
-                if (target is null)
-                    continue;
-                if (IsAlreadyInSession(target.Session, envelope))
+                foreach (var envelope in queued)
                 {
-                    MarkSeen(envelope);
-                    offlineStore?.Remove(agentId, envelope.EnvelopeId);
-                    continue;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var target = ResolveLiveTarget(agentId, envelope.TargetSessionId);
+                    if (target is null)
+                        continue;
+
+                    if (!sessionDeliveredCache.TryGetValue(target.Id, out var seenKeys))
+                    {
+                        seenKeys = CollectDeliveredKeys(target.Session);
+                        sessionDeliveredCache[target.Id] = seenKeys;
+                    }
+
+                    if (seenKeys.EnvelopeIds.Contains(envelope.EnvelopeId)
+                        || (envelope.IdempotencyKey is { Length: > 0 } idemKey && seenKeys.IdempotencyKeys.Contains(idemKey)))
+                    {
+                        MarkSeen(envelope);
+                        toRemoveIds.Add(envelope.EnvelopeId);
+                        continue;
+                    }
+
+                    DeliverToLiveAgent(target, envelope, AgentDeliveryStatus.WokeAndDelivered);
+                    seenKeys.EnvelopeIds.Add(envelope.EnvelopeId);
+                    if (envelope.IdempotencyKey is { Length: > 0 } key)
+                        seenKeys.IdempotencyKeys.Add(key);
+
+                    if (!pendingFlushes.TryGetValue(target.Id, out var flushEntry))
+                    {
+                        flushEntry = (target.Session, []);
+                        pendingFlushes[target.Id] = flushEntry;
+                    }
+                    flushEntry.Delivered.Add(envelope);
+                    delivered++;
+
+                    await PublishDeliveryEventAsync(envelope, target.Id, AgentDeliveryStatus.WokeAndDelivered, cancellationToken)
+                        .ConfigureAwait(false);
                 }
-                DeliverToLiveAgent(target, envelope, AgentDeliveryStatus.WokeAndDelivered);
-                if (Ctx.Get<SessionStore>(SessionStore.ServiceName, false) is { } sessions)
-                    await sessions.Flush(target.Session).ConfigureAwait(false);
-                MarkSeen(envelope);
-                offlineStore?.Remove(agentId, envelope.EnvelopeId);
-                delivered++;
-                await PublishDeliveryEventAsync(envelope, target.Id, AgentDeliveryStatus.WokeAndDelivered, cancellationToken)
-                    .ConfigureAwait(false);
             }
+            catch (Exception error)
+            {
+                failure = error;
+            }
+
+            foreach (var (_, (session, batch)) in pendingFlushes)
+            {
+                try
+                {
+                    if (sessionsStore is not null)
+                        await sessionsStore.Flush(session).ConfigureAwait(false);
+                    foreach (var envelope in batch)
+                    {
+                        MarkSeen(envelope);
+                        toRemoveIds.Add(envelope.EnvelopeId);
+                    }
+                }
+                catch (Exception error) when (failure is null)
+                {
+                    failure = error;
+                }
+                catch
+                {
+                    // Preserve the primary loop failure when flush cleanup also fails.
+                }
+            }
+
+            if (toRemoveIds.Count > 0)
+                offlineStore?.RemoveRange(agentId, toRemoveIds);
+
+            if (failure is not null)
+                ExceptionDispatchInfo.Throw(failure);
+
             return delivered;
         }
         finally
@@ -243,7 +335,8 @@ public sealed class AgentMessageBus(Context ctx) : Service(ctx, IAgentMessageBus
     public IDisposable Subscribe(AgentEventSubscription subscription, Func<AgentRuntimeEvent, ValueTask>? handler = null)
     {
         ArgumentNullException.ThrowIfNull(subscription);
-        var entry = new SubscriptionEntry(subscription, handler);
+        HashSet<AgentRuntimeEventKind>? kindSet = subscription.Kinds is { Count: > 0 } kinds ? [.. kinds] : null;
+        var entry = new SubscriptionEntry(subscription, kindSet, handler);
         lock (_subscriptionGate)
             _subscriptions.Add(entry);
         return new CallbackDisposable(() =>
@@ -257,9 +350,15 @@ public sealed class AgentMessageBus(Context ctx) : Service(ctx, IAgentMessageBus
     {
         lock (_subscriptionGate)
         {
-            return publisher is { } publisherId
-                ? [.. _subscriptions.Where(entry => entry.Subscription.PublisherAgentId == publisherId).Select(entry => entry.Subscription)]
-                : [.. _subscriptions.Select(entry => entry.Subscription)];
+            if (_subscriptions.Count == 0)
+                return [];
+            List<AgentEventSubscription> result = [];
+            foreach (var entry in _subscriptions)
+            {
+                if (publisher is not { } publisherId || entry.Subscription.PublisherAgentId == publisherId)
+                    result.Add(entry.Subscription);
+            }
+            return result;
         }
     }
 
@@ -268,18 +367,20 @@ public sealed class AgentMessageBus(Context ctx) : Service(ctx, IAgentMessageBus
         ArgumentNullException.ThrowIfNull(runtimeEvent);
         cancellationToken.ThrowIfCancellationRequested();
 
-        List<SubscriptionEntry> matched;
+        List<SubscriptionEntry>? matched = null;
         lock (_subscriptionGate)
         {
-            matched =
-            [
-                .. _subscriptions.Where(entry =>
-                    (entry.Subscription.PublisherAgentId == runtimeEvent.AgentId || IsWildcardObserver(entry))
-                    && (entry.Subscription.Kinds is null
-                        || entry.Subscription.Kinds.Count == 0
-                        || entry.Subscription.Kinds.Contains(runtimeEvent.Kind))),
-            ];
+            foreach (var entry in _subscriptions)
+            {
+                if ((entry.Subscription.PublisherAgentId == runtimeEvent.AgentId || IsWildcardObserver(entry))
+                    && (entry.KindSet is null || entry.KindSet.Contains(runtimeEvent.Kind)))
+                {
+                    (matched ??= []).Add(entry);
+                }
+            }
         }
+        if (matched is null)
+            return;
 
         var priorChain = CausalChainSlot.Value;
         var currentChain = (priorChain ?? ImmutableHashSet<AgentId>.Empty).Add(runtimeEvent.AgentId);
@@ -352,6 +453,18 @@ public sealed class AgentMessageBus(Context ctx) : Service(ctx, IAgentMessageBus
         return agents.GetByAgent(agentId);
     }
 
+    private AgentId? ResolveIndexedSessionOwner(SessionId sessionId)
+    {
+        if (Ctx.Get<IAgentDirectoryStore>(IAgentDirectoryStore.ServiceName, false) is { } directory)
+            return directory.FindBySession(sessionId)?.AgentId;
+        var manager = Ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, false);
+        if (manager is PersistentAgentManager concrete)
+            return concrete.FindBySession(sessionId)?.AgentId;
+        return manager?.List()
+            .FirstOrDefault(profile => profile.ActiveSessionId == sessionId || profile.SessionIds.Contains(sessionId))
+            ?.AgentId;
+    }
+
     private MessageId DeliverToLiveAgent(IAgent target, AgentEnvelope envelope, AgentDeliveryStatus status)
     {
         target.Session.Append(new AgentEnvelopePayload(envelope, status));
@@ -362,7 +475,7 @@ public sealed class AgentMessageBus(Context ctx) : Service(ctx, IAgentMessageBus
             envelope.Intent,
             envelope.EnvelopeId,
             envelope.CorrelationId);
-        _attributions[userMessage.Id] = attribution;
+        TrackAttribution(userMessage.Id, target.Id, attribution);
         if (target is AgentLoopAgent loopAgent)
             loopAgent.SetMessageAttribution(userMessage.Id, attribution);
 
@@ -375,19 +488,98 @@ public sealed class AgentMessageBus(Context ctx) : Service(ctx, IAgentMessageBus
         return userMessage.Id;
     }
 
-    private static bool IsAlreadyInSession(Session session, AgentEnvelope envelope)
+    private void TrackAttribution(MessageId messageId, SessionId sessionId, MessageAttribution attribution)
     {
+        lock (_attributionGate)
+        {
+            if (!_attributions.ContainsKey(messageId))
+                _attributionOrder.Enqueue(messageId);
+            _attributions[messageId] = (sessionId, attribution);
+            while (_attributions.Count > MaxSeenEntries && _attributionOrder.Count > 0)
+            {
+                var oldest = _attributionOrder.Dequeue();
+                if (_attributions.TryGetValue(oldest, out _))
+                    _attributions.Remove(oldest);
+            }
+        }
+    }
+
+    private void OnAgentDisposed(AgentDisposedNotification notification)
+    {
+        var agent = notification.Agent;
+        lock (_attributionGate)
+        {
+            if (_attributions.Count > 0)
+            {
+                List<MessageId>? staleIds = null;
+                foreach (var pair in _attributions)
+                {
+                    if (pair.Value.SessionId == agent.Id)
+                        (staleIds ??= []).Add(pair.Key);
+                }
+                if (staleIds is not null)
+                {
+                    foreach (var id in staleIds)
+                        _attributions.Remove(id);
+                }
+            }
+        }
+
+        var agents = Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false);
+        if (agents?.ListByAgent(agent.AgentId).Count > 0)
+            return;
+        var manager = Ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, false);
+        if (manager?.Get(agent.AgentId) is null or { State: AgentLifecycleState.Disposed })
+            _flushLocks.TryRemove(agent.AgentId, out _);
+    }
+
+    internal static bool IsAlreadyInSession(Session session, AgentEnvelope envelope)
+    {
+        foreach (var delivered in EnumerateDeliveredEnvelopes(session))
+        {
+            if (string.Equals(delivered.EnvelopeId, envelope.EnvelopeId, StringComparison.Ordinal))
+                return true;
+            if (envelope.IdempotencyKey is { Length: > 0 } key
+                && string.Equals(delivered.IdempotencyKey, key, StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
+
+    internal static (HashSet<string> EnvelopeIds, HashSet<string> IdempotencyKeys) CollectDeliveredKeys(Session session)
+    {
+        HashSet<string> envelopeIds = new(StringComparer.Ordinal);
+        HashSet<string> idempotencyKeys = new(StringComparer.Ordinal);
+        foreach (var delivered in EnumerateDeliveredEnvelopes(session))
+        {
+            envelopeIds.Add(delivered.EnvelopeId);
+            if (delivered.IdempotencyKey is { Length: > 0 } key)
+                idempotencyKeys.Add(key);
+        }
+        return (envelopeIds, idempotencyKeys);
+    }
+
+    private static IEnumerable<AgentEnvelope> EnumerateDeliveredEnvelopes(Session session)
+    {
+        var revertedRanges = session.RevertedRanges;
         var fromSeq = Math.Max(session.InheritedEventCount, session.ResidentFrom);
         foreach (var evt in session.SnapshotEvents(fromSeq))
         {
-            if (session.IsReverted(evt.Seq))
+            if (evt.Type != SessionEventTypes.AgentEnvelope)
                 continue;
-            if (evt.Data is not AgentEnvelopePayload payload)
+            if (IsRevertedSeq(revertedRanges, evt.Seq))
                 continue;
-            if (string.Equals(payload.Envelope.EnvelopeId, envelope.EnvelopeId, StringComparison.Ordinal))
-                return true;
-            if (envelope.IdempotencyKey is { Length: > 0 } key
-                && string.Equals(payload.Envelope.IdempotencyKey, key, StringComparison.Ordinal))
+            if (evt.Data is AgentEnvelopePayload payload)
+                yield return payload.Envelope;
+        }
+    }
+
+    private static bool IsRevertedSeq(IReadOnlyList<(long From, long To)> revertedRanges, long seq)
+    {
+        for (var i = 0; i < revertedRanges.Count; i++)
+        {
+            var (from, to) = revertedRanges[i];
+            if (seq >= from && seq <= to)
                 return true;
         }
         return false;

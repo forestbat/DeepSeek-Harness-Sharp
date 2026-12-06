@@ -7,7 +7,7 @@ using Dsh.Runtime.Events;
 
 namespace Dsh.Agent;
 
-/** Manages long-lived persistent agent identities, suspension, wake/resume, and multi-session attachment. */
+/** Manages persistent agent profile indexes (`<home>/agents/profiles.json`) while `SessionLogHeader.AgentId` remains the authoritative session-to-agent ownership record. */
 public sealed class PersistentAgentManager : Service, IPersistentAgentManager, IDisposable
 {
     private readonly Lock _fallbackGate = new();
@@ -54,24 +54,7 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
             }
         }
 
-        var profile = new AgentProfile(
-            agentId,
-            registration.Name,
-            registration.Description,
-            registration.BackendKind,
-            activeSessionId,
-            sessionIds,
-            state,
-            registration.TargetMachine,
-            registration.TargetUri,
-            registration.Cwd,
-            registration.Options,
-            registration.AgentPreset,
-            now,
-            now,
-            registration.Capabilities,
-            registration.Metadata);
-
+        var profile = BuildProfile(registration, agentId, activeSessionId, sessionIds, state, now);
         SaveProfile(profile);
         return Task.FromResult(profile);
     }
@@ -84,6 +67,15 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
             return _fallbackProfiles.GetValueOrDefault(id);
     }
 
+    internal AgentProfile? FindBySession(SessionId sessionId)
+    {
+        if (Ctx.Get<IAgentDirectoryStore>(IAgentDirectoryStore.ServiceName, false) is { } store)
+            return store.FindBySession(sessionId);
+        lock (_fallbackGate)
+            return _fallbackProfiles.Values.FirstOrDefault(profile =>
+                profile.ActiveSessionId == sessionId || profile.SessionIds.Contains(sessionId));
+    }
+
     public IReadOnlyList<AgentProfile> List()
     {
         if (Ctx.Get<IAgentDirectoryStore>(IAgentDirectoryStore.ServiceName, false) is { } store)
@@ -92,7 +84,56 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
             return [.. _fallbackProfiles.Values.OrderBy(profile => profile.CreatedAt)];
     }
 
-    public async Task<IAgent> WakeAsync(AgentId id, CancellationToken cancellationToken = default)
+    public Task<IAgent> WakeAsync(AgentId id, CancellationToken cancellationToken = default)
+        => WakeCoreAsync(id, targetSessionId: null, cancellationToken);
+
+    public Task<IAgent> WakeSessionAsync(AgentId id, SessionId sessionId, CancellationToken cancellationToken = default)
+        => WakeCoreAsync(id, targetSessionId: sessionId, cancellationToken);
+
+    internal async Task<IAgent> CreateAndWakeAsync(
+        AgentProfileRegistration registration,
+        int? delegationDepth = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(registration);
+        ArgumentException.ThrowIfNullOrWhiteSpace(registration.Name);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var agentId = registration.AgentId ?? AgentId.New();
+        IAgent woken;
+        AgentProfile createdProfile;
+        var gate = LockFor(agentId);
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (Get(agentId) is not null)
+                throw new InvalidOperationException($"agent profile \"{agentId}\" already exists");
+            var agents = Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false)
+                ?? throw new InvalidOperationException("persistent agent manager requires the agents service");
+            woken = await OpenSessionAgentAsync(
+                agents,
+                agentId,
+                registration.InitialSessionId,
+                registration.Cwd,
+                registration.Options,
+                registration.AgentPreset,
+                delegationDepth,
+                cancellationToken).ConfigureAwait(false);
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var state = woken.Status == AgentStatus.Running ? AgentLifecycleState.Active : AgentLifecycleState.Idle;
+            createdProfile = BuildProfile(registration, agentId, woken.Id, [woken.Id], state, now);
+            SaveProfile(createdProfile);
+        }
+        finally
+        {
+            gate.Release();
+        }
+
+        await FlushAndPublishWakeAsync(agentId, woken, createdProfile, cancellationToken).ConfigureAwait(false);
+        return woken;
+    }
+
+    private async Task<IAgent> WakeCoreAsync(AgentId id, SessionId? targetSessionId, CancellationToken cancellationToken)
     {
         IAgent result;
         AgentProfile? wokenProfile = null;
@@ -108,18 +149,58 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
             var agents = Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false)
                 ?? throw new InvalidOperationException("persistent agent manager requires the agents service");
 
-            var live = (profile.ActiveSessionId is { } activeSid ? agents.Get(activeSid) : null)
-                ?? agents.GetByAgent(id);
-            if (live is not null)
+            if (targetSessionId is { } explicitSessionId)
             {
-                UpdateProfileOnWake(profile, live);
-                result = live;
+                if (agents.Get(explicitSessionId) is { } liveSession)
+                {
+                    if (liveSession.AgentId != id)
+                        throw new InvalidOperationException($"session \"{explicitSessionId}\" belongs to agent \"{liveSession.AgentId}\", not \"{id}\"");
+                    UpdateProfileOnWake(profile, liveSession, preserveExistingActive: true, agents);
+                    result = liveSession;
+                }
+                else
+                {
+                    var persistence = Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false);
+                    var stat = persistence?.Stat(explicitSessionId)
+                        ?? throw new InvalidOperationException($"session \"{explicitSessionId}\" for agent \"{id}\" is not persisted");
+                    var ownsSession = stat.Header.AgentId is { } owner
+                        ? owner == id
+                        : (profile.SessionIds.Contains(explicitSessionId) || profile.ActiveSessionId == explicitSessionId);
+                    if (!ownsSession)
+                        throw new InvalidOperationException($"session \"{explicitSessionId}\" does not belong to agent \"{id}\"");
+
+                    var resolvedOptions = ResolveAgentOptions(profile.Options);
+                    var resumed = await agents.Resume(
+                        new ResumeAgentOptions(explicitSessionId, resolvedOptions, AgentId: profile.AgentId),
+                        cancellationToken).ConfigureAwait(false);
+                    var woken = resumed.Agent;
+                    wokenProfile = UpdateProfileOnWake(profile, woken, preserveExistingActive: true, agents);
+                    result = woken;
+                }
             }
             else
             {
-                var woken = await OpenSessionAgentAsync(agents, profile, cancellationToken).ConfigureAwait(false);
-                wokenProfile = UpdateProfileOnWake(profile, woken);
-                result = woken;
+                var live = (profile.ActiveSessionId is { } activeSid ? agents.Get(activeSid) : null)
+                    ?? agents.GetByAgent(id);
+                if (live is not null)
+                {
+                    UpdateProfileOnWake(profile, live);
+                    result = live;
+                }
+                else
+                {
+                    var woken = await OpenSessionAgentAsync(
+                        agents,
+                        profile.AgentId,
+                        profile.ActiveSessionId,
+                        profile.Cwd,
+                        profile.Options,
+                        profile.AgentPreset,
+                        delegationDepth: null,
+                        cancellationToken).ConfigureAwait(false);
+                    wokenProfile = UpdateProfileOnWake(profile, woken);
+                    result = woken;
+                }
             }
         }
         finally
@@ -127,91 +208,54 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
             gate.Release();
         }
 
-        if (Ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false) is { } bus)
-        {
-            await bus.FlushOfflineAsync(id, cancellationToken).ConfigureAwait(false);
-            if (wokenProfile is not null)
-            {
-                await bus.PublishEventAsync(
-                    new AgentRuntimeEvent(
-                        $"evt-{Guid.NewGuid():N}",
-                        id,
-                        result.Id,
-                        AgentRuntimeEventKind.AgentWoken,
-                        $"Agent '{wokenProfile.Name}' woken",
-                        DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
-                    cancellationToken).ConfigureAwait(false);
-            }
-        }
+        await FlushAndPublishWakeAsync(id, result, wokenProfile, cancellationToken).ConfigureAwait(false);
         return result;
     }
 
-    public async Task<IAgent> WakeSessionAsync(AgentId id, SessionId sessionId, CancellationToken cancellationToken = default)
+    private async Task FlushAndPublishWakeAsync(AgentId id, IAgent woken, AgentProfile? wokenProfile, CancellationToken cancellationToken)
     {
-        IAgent result;
-        AgentProfile? wokenProfile = null;
-        var gate = LockFor(id);
-        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            var profile = Get(id)
-                ?? throw new InvalidOperationException($"agent profile \"{id}\" not found");
-            if (profile.State == AgentLifecycleState.Disposed)
-                throw new InvalidOperationException($"agent profile \"{id}\" is disposed");
-
-            var agents = Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false)
-                ?? throw new InvalidOperationException("persistent agent manager requires the agents service");
-
-            if (agents.Get(sessionId) is { } live)
-            {
-                if (live.AgentId != id)
-                    throw new InvalidOperationException($"session \"{sessionId}\" belongs to agent \"{live.AgentId}\", not \"{id}\"");
-                UpdateProfileOnWake(profile, live, preserveExistingActive: true, agents);
-                result = live;
-            }
-            else
-            {
-                var persistence = Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false);
-                var stat = persistence?.Stat(sessionId)
-                    ?? throw new InvalidOperationException($"session \"{sessionId}\" for agent \"{id}\" is not persisted");
-                var ownsSession = stat.Header.AgentId is { } owner
-                    ? owner == id
-                    : (profile.SessionIds.Contains(sessionId) || profile.ActiveSessionId == sessionId);
-                if (!ownsSession)
-                    throw new InvalidOperationException($"session \"{sessionId}\" does not belong to agent \"{id}\"");
-
-                var resolvedOptions = ResolveAgentOptions(profile.Options);
-                var resumed = await agents.Resume(
-                    new ResumeAgentOptions(sessionId, resolvedOptions, AgentId: profile.AgentId),
-                    cancellationToken).ConfigureAwait(false);
-                var woken = resumed.Agent;
-                wokenProfile = UpdateProfileOnWake(profile, woken, preserveExistingActive: true, agents);
-                result = woken;
-            }
-        }
-        finally
-        {
-            gate.Release();
-        }
-
-        if (Ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false) is { } bus)
-        {
+        if (Ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false) is not { } bus)
+            return;
+        if (bus.PeekOffline(id).Count > 0)
             await bus.FlushOfflineAsync(id, cancellationToken).ConfigureAwait(false);
-            if (wokenProfile is not null)
-            {
-                await bus.PublishEventAsync(
-                    new AgentRuntimeEvent(
-                        $"evt-{Guid.NewGuid():N}",
-                        id,
-                        result.Id,
-                        AgentRuntimeEventKind.AgentWoken,
-                        $"Agent '{wokenProfile.Name}' woken",
-                        DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
-                    cancellationToken).ConfigureAwait(false);
-            }
+        if (wokenProfile is not null)
+        {
+            await bus.PublishEventAsync(
+                new AgentRuntimeEvent(
+                    $"evt-{Guid.NewGuid():N}",
+                    id,
+                    woken.Id,
+                    AgentRuntimeEventKind.AgentWoken,
+                    $"Agent '{wokenProfile.Name}' woken",
+                    DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
+                cancellationToken).ConfigureAwait(false);
         }
-        return result;
     }
+
+    private static AgentProfile BuildProfile(
+        AgentProfileRegistration registration,
+        AgentId agentId,
+        SessionId? activeSessionId,
+        List<SessionId> sessionIds,
+        AgentLifecycleState state,
+        long timestamp)
+        => new(
+            agentId,
+            registration.Name,
+            registration.Description,
+            registration.BackendKind,
+            activeSessionId,
+            sessionIds,
+            state,
+            registration.TargetMachine,
+            registration.TargetUri,
+            registration.Cwd,
+            registration.Options,
+            registration.AgentPreset,
+            timestamp,
+            timestamp,
+            registration.Capabilities,
+            registration.Metadata);
 
     public async Task SuspendAsync(AgentId id, CancellationToken cancellationToken = default)
     {
@@ -316,6 +360,7 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
         if (currentAgents?.CurrentInitiator() is { } initiator && initiator.AgentId == id)
             throw new InvalidOperationException($"agent \"{id}\" cannot delete itself from within its own running turn");
 
+        var deleted = false;
         var gate = LockFor(id);
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -345,26 +390,39 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
             }
 
             _ = Ctx.Get<IOfflineMailboxStore>(IOfflineMailboxStore.ServiceName, false)?.Drain(id);
-            return DeleteProfile(id);
+            deleted = DeleteProfile(id);
+            return deleted;
         }
         finally
         {
             gate.Release();
+            if (deleted)
+                _agentLocks.TryRemove(id, out _);
         }
     }
 
-    private async Task<IAgent> OpenSessionAgentAsync(AgentRegistry agents, AgentProfile profile, CancellationToken cancellationToken)
+    private async Task<IAgent> OpenSessionAgentAsync(
+        AgentRegistry agents,
+        AgentId agentId,
+        SessionId? activeSessionId,
+        string? cwd,
+        AgentOptions? configuredOptions,
+        string? agentPreset,
+        int? delegationDepth,
+        CancellationToken cancellationToken)
     {
         var persistence = Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false);
         var sessions = Ctx.Get<SessionStore>(SessionStore.ServiceName, false);
-        var resolvedOptions = ResolveAgentOptions(profile.Options);
+        var resolvedOptions = ResolveAgentOptions(configuredOptions);
 
-        if (profile.ActiveSessionId is { } targetSessionId)
+        if (activeSessionId is { } targetSessionId)
         {
+            if (agents.Get(targetSessionId) is { } liveSession)
+                return liveSession;
             if (persistence?.Stat(targetSessionId) is not null)
             {
                 var resumed = await agents.Resume(
-                    new ResumeAgentOptions(targetSessionId, resolvedOptions, AgentId: profile.AgentId),
+                    new ResumeAgentOptions(targetSessionId, resolvedOptions, AgentId: agentId),
                     cancellationToken).ConfigureAwait(false);
                 return resumed.Agent;
             }
@@ -373,10 +431,11 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
                 var createdWithId = await agents.Create(
                     new CreateAgentOptions(
                         SessionId: targetSessionId,
-                        Cwd: profile.Cwd,
+                        Cwd: cwd,
                         AgentOptions: resolvedOptions,
-                        AgentPreset: profile.AgentPreset,
-                        AgentId: profile.AgentId),
+                        AgentPreset: agentPreset,
+                        AgentId: agentId,
+                        DelegationDepth: delegationDepth),
                     cancellationToken).ConfigureAwait(false);
                 return createdWithId.Agent;
             }
@@ -384,10 +443,11 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
 
         var created = await agents.Create(
             new CreateAgentOptions(
-                Cwd: profile.Cwd,
+                Cwd: cwd,
                 AgentOptions: resolvedOptions,
-                AgentPreset: profile.AgentPreset,
-                AgentId: profile.AgentId),
+                AgentPreset: agentPreset,
+                AgentId: agentId,
+                DelegationDepth: delegationDepth),
             cancellationToken).ConfigureAwait(false);
         return created.Agent;
     }
@@ -417,20 +477,25 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
         bool preserveExistingActive = false,
         AgentRegistry? agents = null)
     {
-        List<SessionId> sessions = [.. profile.SessionIds];
-        if (!sessions.Contains(agent.Id))
-            sessions.Add(agent.Id);
+        var hasNewSession = !profile.SessionIds.Contains(agent.Id);
         var activeSessionId = preserveExistingActive
             ? profile.ActiveSessionId ?? agent.Id
             : agent.Id;
         var isRunning = agents is not null
             ? agents.ListByAgent(profile.AgentId).Any(live => live.Status == AgentStatus.Running)
             : agent.Status == AgentStatus.Running;
+        var nextState = isRunning ? AgentLifecycleState.Active : AgentLifecycleState.Idle;
+        if (!hasNewSession && profile.ActiveSessionId == activeSessionId && profile.State == nextState)
+            return profile;
+
+        List<SessionId> sessions = [.. profile.SessionIds];
+        if (hasNewSession)
+            sessions.Add(agent.Id);
         var updated = profile with
         {
             ActiveSessionId = activeSessionId,
             SessionIds = sessions,
-            State = isRunning ? AgentLifecycleState.Active : AgentLifecycleState.Idle,
+            State = nextState,
             UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
         };
         SaveProfile(updated);
@@ -442,12 +507,16 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
         var agent = notification.Agent;
         if (_suspending.ContainsKey(agent.AgentId))
             return;
-        if (Get(agent.AgentId) is not { } profile)
-            return;
-        if (profile.State is AgentLifecycleState.Suspended or AgentLifecycleState.Disposed)
-            return;
         var agents = Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false);
         if (agents?.ListByAgent(agent.AgentId).Count > 0)
+            return;
+        var profile = Get(agent.AgentId);
+        if (profile is null || profile.State == AgentLifecycleState.Disposed)
+        {
+            _agentLocks.TryRemove(agent.AgentId, out _);
+            return;
+        }
+        if (profile.State == AgentLifecycleState.Suspended)
             return;
         SaveProfile(profile with
         {
