@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using Dsh.Fabric.Runtime.Iroh;
 using Dsh.Fabric.Services;
 
 namespace Dsh.Fabric.Runtime;
@@ -96,7 +95,7 @@ internal static class FabricLengthPrefixedFrame
     }
 
     /** Bidirectional relay between local IPC stream (after `stream_open` ACK) and remote `fabric/service/1` bi-stream. */
-    public static async Task RelayBidirectionalAsync(Stream localStream, IrohBiStream remoteStream, CancellationToken cancellationToken)
+    public static async Task RelayBidirectionalAsync(Stream localStream, FabricPeerStream remoteStream, CancellationToken cancellationToken)
     {
         using var relayCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         using var drainCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -107,7 +106,7 @@ internal static class FabricLengthPrefixedFrame
 
     private static async Task PumpLocalToRemoteAsync(
         Stream localStream,
-        IrohBiStream remoteStream,
+        FabricPeerStream remoteStream,
         CancellationTokenSource relayCts,
         CancellationToken cancellationToken)
     {
@@ -171,7 +170,7 @@ internal static class FabricLengthPrefixedFrame
     }
 
     private static async Task PumpRemoteToLocalAsync(
-        IrohBiStream remoteStream,
+        Stream remoteStream,
         Stream localStream,
         CancellationToken cancellationToken,
         CancellationTokenSource drainCts)

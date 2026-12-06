@@ -2,7 +2,6 @@ using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Fabric.Runtime.Iroh;
 using Dsh.Fabric.Services;
 
 namespace Dsh.Fabric.Runtime.Services;
@@ -10,11 +9,11 @@ namespace Dsh.Fabric.Runtime.Services;
 internal sealed class PendingHostedCall(
     string callId,
     string serviceName,
-    IrohBiStream remoteStream)
+    FabricPeerStream remoteStream)
 {
     public string CallId => callId;
     public string ServiceName => serviceName;
-    public IrohBiStream RemoteStream => remoteStream;
+    public FabricPeerStream RemoteStream => remoteStream;
     public TaskCompletionSource<Stream> WorkerAccepted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource Completed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 }
@@ -194,7 +193,7 @@ internal sealed class FabricHostedServiceManager(FabricStateStore state) : IDisp
 
     public async Task HandleRemoteAsync(
         string peerEndpointId,
-        IrohBiStream remoteStream,
+        FabricPeerStream remoteStream,
         JsonNode body,
         FabricSessionLease lease)
     {
@@ -219,7 +218,7 @@ internal sealed class FabricHostedServiceManager(FabricStateStore state) : IDisp
         }
     }
 
-    private async Task HandleDescribeRemoteAsync(string peerEndpointId, IrohBiStream remoteStream, CancellationToken ct)
+    private async Task HandleDescribeRemoteAsync(string peerEndpointId, Stream remoteStream, CancellationToken ct)
     {
         var exposures = await state.GetAuthorizedExposuresAsync(peerEndpointId, "service", "service", ct).ConfigureAwait(false);
         if (exposures.Count == 0)
@@ -246,7 +245,7 @@ internal sealed class FabricHostedServiceManager(FabricStateStore state) : IDisp
             FabricProtocolConstants.OutcomeOkFrame(new JsonArray(descriptors, null)), ct).ConfigureAwait(false);
     }
 
-    private async Task HandleCallRemoteAsync(string peerEndpointId, IrohBiStream remoteStream, JsonArray req, FabricSessionLease lease)
+    private async Task HandleCallRemoteAsync(string peerEndpointId, FabricPeerStream remoteStream, JsonArray req, FabricSessionLease lease)
     {
         if (req.Count < 5)
         {
@@ -326,7 +325,7 @@ internal sealed class FabricHostedServiceManager(FabricStateStore state) : IDisp
         return result;
     }
 
-    private static Task SendOutcomeErrorAsync(IrohBiStream stream, byte status)
+    private static Task SendOutcomeErrorAsync(Stream stream, byte status)
         => FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream, FabricProtocolConstants.OutcomeErrorFrame(status), CancellationToken.None);
 
     public void Dispose()

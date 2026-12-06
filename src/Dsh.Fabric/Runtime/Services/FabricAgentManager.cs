@@ -3,7 +3,6 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Fabric.Runtime.Iroh;
 using Dsh.Fabric.Services;
 
 namespace Dsh.Fabric.Runtime.Services;
@@ -359,7 +358,7 @@ internal sealed class FabricAgentManager(FabricStateStore state, FabricProcessMa
 
     public async Task HandleRemoteAsync(
         string peerEndpointId,
-        IrohBiStream stream,
+        Stream stream,
         JsonNode body,
         FabricSessionLease lease)
     {
@@ -402,7 +401,7 @@ internal sealed class FabricAgentManager(FabricStateStore state, FabricProcessMa
         }
     }
 
-    private async Task HandleDiscoverRemoteAsync(string peerEndpointId, IrohBiStream stream, CancellationToken ct)
+    private async Task HandleDiscoverRemoteAsync(string peerEndpointId, Stream stream, CancellationToken ct)
     {
         var exposures = await state.GetAuthorizedExposuresAsync(peerEndpointId, "agent", "agent", ct).ConfigureAwait(false);
         if (exposures.Count == 0)
@@ -432,7 +431,7 @@ internal sealed class FabricAgentManager(FabricStateStore state, FabricProcessMa
             FabricProtocolConstants.OutcomeOkFrame(new JsonArray(0, cards)), ct).ConfigureAwait(false);
     }
 
-    private async Task HandleSubmitRemoteAsync(string peerEndpointId, IrohBiStream stream, JsonArray req, CancellationToken ct)
+    private async Task HandleSubmitRemoteAsync(string peerEndpointId, Stream stream, JsonArray req, CancellationToken ct)
     {
         if (req.Count < 2 || req[1] is not JsonArray spec || spec.Count < 2)
         {
@@ -452,7 +451,7 @@ internal sealed class FabricAgentManager(FabricStateStore state, FabricProcessMa
             FabricProtocolConstants.OutcomeOkFrame(new JsonArray(1, task.ToCborSummary())), ct).ConfigureAwait(false);
     }
 
-    private async Task HandleSendRemoteAsync(string peerEndpointId, IrohBiStream stream, JsonArray req, CancellationToken ct)
+    private async Task HandleSendRemoteAsync(string peerEndpointId, Stream stream, JsonArray req, CancellationToken ct)
     {
         if (req.Count < 4)
         {
@@ -473,7 +472,7 @@ internal sealed class FabricAgentManager(FabricStateStore state, FabricProcessMa
             FabricProtocolConstants.OutcomeOkFrame(new JsonArray(2, task.ToCborSummary())), ct).ConfigureAwait(false);
     }
 
-    private async Task HandleGetRemoteAsync(string peerEndpointId, IrohBiStream stream, JsonArray req, CancellationToken ct)
+    private async Task HandleGetRemoteAsync(string peerEndpointId, Stream stream, JsonArray req, CancellationToken ct)
     {
         if (req.Count < 3)
         {
@@ -497,7 +496,7 @@ internal sealed class FabricAgentManager(FabricStateStore state, FabricProcessMa
             FabricProtocolConstants.OutcomeOkFrame(new JsonArray(3, task.ToCborDetails())), ct).ConfigureAwait(false);
     }
 
-    private async Task HandleTasksRemoteAsync(string peerEndpointId, IrohBiStream stream, JsonArray req, CancellationToken ct)
+    private async Task HandleTasksRemoteAsync(string peerEndpointId, Stream stream, JsonArray req, CancellationToken ct)
     {
         var agent = req.Count > 1 ? req[1]?.GetValue<string>() ?? string.Empty : string.Empty;
         if (!await IsAgentExposedAsync(peerEndpointId, agent, ct).ConfigureAwait(false))
@@ -518,7 +517,7 @@ internal sealed class FabricAgentManager(FabricStateStore state, FabricProcessMa
             FabricProtocolConstants.OutcomeOkFrame(new JsonArray(4, new JsonArray([.. items.Select(t => (JsonNode)t.ToCborSummary())]), null)), ct).ConfigureAwait(false);
     }
 
-    private async Task HandleWatchRemoteAsync(string peerEndpointId, IrohBiStream stream, JsonArray req, FabricSessionLease lease)
+    private async Task HandleWatchRemoteAsync(string peerEndpointId, Stream stream, JsonArray req, FabricSessionLease lease)
     {
         if (req.Count < 4)
         {
@@ -564,7 +563,7 @@ internal sealed class FabricAgentManager(FabricStateStore state, FabricProcessMa
             FabricProtocolConstants.OutcomeOkFrame(new JsonArray(5, task.ToCborSummary())), CancellationToken.None).ConfigureAwait(false);
     }
 
-    private async Task HandleCancelRemoteAsync(string peerEndpointId, IrohBiStream stream, JsonArray req, CancellationToken ct)
+    private async Task HandleCancelRemoteAsync(string peerEndpointId, Stream stream, JsonArray req, CancellationToken ct)
     {
         if (req.Count < 3)
         {
@@ -584,7 +583,7 @@ internal sealed class FabricAgentManager(FabricStateStore state, FabricProcessMa
             FabricProtocolConstants.OutcomeOkFrame(new JsonArray(6, task.ToCborSummary())), ct).ConfigureAwait(false);
     }
 
-    private async Task HandleArtifactRemoteAsync(string peerEndpointId, IrohBiStream stream, JsonArray req, CancellationToken ct)
+    private async Task HandleArtifactRemoteAsync(string peerEndpointId, Stream stream, JsonArray req, CancellationToken ct)
     {
         if (req.Count < 5)
         {
@@ -702,7 +701,7 @@ internal sealed class FabricAgentManager(FabricStateStore state, FabricProcessMa
     private static string ExtractMessageText(JsonNode? messageNode)
         => messageNode?[1]?[0]?[1]?.GetValue<string>() ?? string.Empty;
 
-    private static Task SendOutcomeErrorAsync(IrohBiStream stream, byte status)
+    private static Task SendOutcomeErrorAsync(Stream stream, byte status)
         => FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream, FabricProtocolConstants.OutcomeErrorFrame(status), CancellationToken.None);
 
     public void Dispose() { }

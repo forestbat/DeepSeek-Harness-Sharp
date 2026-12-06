@@ -2,7 +2,6 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
-using Dsh.Fabric.Runtime.Iroh;
 using Dsh.Fabric.Services;
 
 namespace Dsh.Fabric.Runtime.Services;
@@ -295,7 +294,7 @@ internal sealed class FabricProcessManager : IDisposable
     }
 
     public async Task HandleRemoteAsync(
-        IrohBiStream stream,
+        Stream stream,
         JsonNode body,
         FabricSessionLease lease)
     {
@@ -343,7 +342,7 @@ internal sealed class FabricProcessManager : IDisposable
         }
     }
 
-    private async Task HandleStartRemoteAsync(IrohBiStream stream, JsonArray req)
+    private async Task HandleStartRemoteAsync(Stream stream, JsonArray req)
     {
         if (req.Count < 2 || req[1] is not JsonArray spec || spec.Count < 2 || spec[0] is not JsonArray prog)
         {
@@ -363,7 +362,7 @@ internal sealed class FabricProcessManager : IDisposable
             FabricProtocolConstants.OutcomeOkFrame(new JsonArray(0, entry.ToCborSummary())), CancellationToken.None).ConfigureAwait(false);
     }
 
-    private async Task HandleInspectRemoteAsync(IrohBiStream stream, JsonArray req, CancellationToken ct)
+    private async Task HandleInspectRemoteAsync(Stream stream, JsonArray req, CancellationToken ct)
     {
         var id = ExtractProcessIdHex(req.Count > 1 ? req[1] : null);
         if (id is null || !_processes.TryGetValue(id, out var entry))
@@ -376,7 +375,7 @@ internal sealed class FabricProcessManager : IDisposable
             FabricProtocolConstants.OutcomeOkFrame(new JsonArray(2, new JsonArray(entry.ToCborSummary()))), ct).ConfigureAwait(false);
     }
 
-    private async Task HandleLogsRemoteAsync(IrohBiStream stream, JsonArray req, CancellationToken ct)
+    private async Task HandleLogsRemoteAsync(Stream stream, JsonArray req, CancellationToken ct)
     {
         var id = ExtractProcessIdHex(req.Count > 1 ? req[1] : null);
         if (id is null || !_processes.TryGetValue(id, out var entry))
@@ -391,7 +390,7 @@ internal sealed class FabricProcessManager : IDisposable
             FabricProtocolConstants.OutcomeOkFrame(new JsonArray(3, entry.ToCborSummary())), ct).ConfigureAwait(false);
     }
 
-    private async Task HandleAttachRemoteAsync(IrohBiStream stream, JsonArray req, FabricSessionLease lease)
+    private async Task HandleAttachRemoteAsync(Stream stream, JsonArray req, FabricSessionLease lease)
     {
         var id = ExtractProcessIdHex(req.Count > 1 ? req[1] : null);
         if (id is null || !_processes.TryGetValue(id, out var entry))
@@ -451,7 +450,7 @@ internal sealed class FabricProcessManager : IDisposable
             FabricProtocolConstants.OutcomeOkFrame(new JsonArray(4, entry.ToCborSummary())), CancellationToken.None).ConfigureAwait(false);
     }
 
-    private async Task HandleStdinRemoteAsync(IrohBiStream stream, JsonArray req, FabricSessionLease lease)
+    private async Task HandleStdinRemoteAsync(Stream stream, JsonArray req, FabricSessionLease lease)
     {
         var id = ExtractProcessIdHex(req.Count > 1 ? req[1] : null);
         if (id is null || !_processes.TryGetValue(id, out var entry))
@@ -480,7 +479,7 @@ internal sealed class FabricProcessManager : IDisposable
             FabricProtocolConstants.OutcomeOkFrame(new JsonArray(5, entry.ToCborSummary())), CancellationToken.None).ConfigureAwait(false);
     }
 
-    private async Task HandleTerminateRemoteAsync(IrohBiStream stream, JsonArray req, ulong op, CancellationToken ct)
+    private async Task HandleTerminateRemoteAsync(Stream stream, JsonArray req, ulong op, CancellationToken ct)
     {
         var id = ExtractProcessIdHex(req.Count > 1 ? req[1] : null);
         if (id is null || !_processes.TryGetValue(id, out var entry))
@@ -494,7 +493,7 @@ internal sealed class FabricProcessManager : IDisposable
             FabricProtocolConstants.OutcomeOkFrame(new JsonArray(op, entry.ToCborSummary())), ct).ConfigureAwait(false);
     }
 
-    private async Task HandleDeleteRemoteAsync(IrohBiStream stream, JsonArray req, ulong op, CancellationToken ct)
+    private async Task HandleDeleteRemoteAsync(Stream stream, JsonArray req, ulong op, CancellationToken ct)
     {
         var id = ExtractProcessIdHex(req.Count > 1 ? req[1] : null);
         if (id is null || !_processes.TryGetValue(id, out var entry))
@@ -511,7 +510,7 @@ internal sealed class FabricProcessManager : IDisposable
     private static string? ExtractProcessIdHex(JsonNode? node)
         => node?["$bytes"]?.GetValue<string>() is { Length: 32 } hex ? hex.ToLowerInvariant() : null;
 
-    private static async Task SendChunkedDataAsync(IrohBiStream stream, byte channel, byte[] data, CancellationToken ct)
+    private static async Task SendChunkedDataAsync(Stream stream, byte channel, byte[] data, CancellationToken ct)
     {
         for (var offset = 0; offset < data.Length; offset += FabricServiceSession.MaximumDataLength)
         {
@@ -537,7 +536,7 @@ internal sealed class FabricProcessManager : IDisposable
         catch { }
     }
 
-    private static Task SendOutcomeErrorAsync(IrohBiStream stream, byte status)
+    private static Task SendOutcomeErrorAsync(Stream stream, byte status)
         => FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream, FabricProtocolConstants.OutcomeErrorFrame(status), CancellationToken.None);
 
     public void Dispose()

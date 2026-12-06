@@ -1,6 +1,5 @@
 using System.Net.Sockets;
 using System.Text.Json.Nodes;
-using Dsh.Fabric.Runtime.Iroh;
 using Dsh.Fabric.Services;
 
 namespace Dsh.Fabric.Runtime.Services;
@@ -11,7 +10,7 @@ internal static class FabricProxyService
     public static async Task HandleAsync(
         FabricStateStore state,
         string peerEndpointId,
-        IrohBiStream stream,
+        Stream stream,
         JsonNode body,
         FabricSessionLease lease)
     {
@@ -112,6 +111,6 @@ internal static class FabricProxyService
             FabricProtocolConstants.OutcomeOkFrame(new JsonArray(0UL, bytesToTcp, bytesFromTcp)), CancellationToken.None).ConfigureAwait(false);
     }
 
-    private static Task SendOutcomeErrorAsync(IrohBiStream stream, byte status)
+    private static Task SendOutcomeErrorAsync(Stream stream, byte status)
         => FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream, FabricProtocolConstants.OutcomeErrorFrame(status), CancellationToken.None);
 }

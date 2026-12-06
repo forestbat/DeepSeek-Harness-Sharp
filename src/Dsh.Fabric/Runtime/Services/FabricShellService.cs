@@ -1,5 +1,4 @@
 using System.Text.Json.Nodes;
-using Dsh.Fabric.Runtime.Iroh;
 using Dsh.Fabric.Services;
 using Dsh.Pty;
 
@@ -8,7 +7,7 @@ namespace Dsh.Fabric.Runtime.Services;
 /** Interactive remote `shell` service powered by `Dsh.Pty.PtySession` with resize and revocation handling. */
 internal static class FabricShellService
 {
-    public static async Task HandleAsync(IrohBiStream stream, JsonNode body, FabricSessionLease lease)
+    public static async Task HandleAsync(Stream stream, JsonNode body, FabricSessionLease lease)
     {
         if (body is not JsonArray req || req.Count < 4 || req[0] is not JsonArray prog)
         {
@@ -114,6 +113,6 @@ internal static class FabricShellService
             FabricProtocolConstants.OutcomeOkFrame(new JsonArray(exitCodeNode, reason)), CancellationToken.None).ConfigureAwait(false);
     }
 
-    private static Task SendOutcomeErrorAsync(IrohBiStream stream, byte status)
+    private static Task SendOutcomeErrorAsync(Stream stream, byte status)
         => FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream, FabricProtocolConstants.OutcomeErrorFrame(status), CancellationToken.None);
 }

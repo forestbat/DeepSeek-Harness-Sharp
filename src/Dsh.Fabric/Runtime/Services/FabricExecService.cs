@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Text.Json.Nodes;
-using Dsh.Fabric.Runtime.Iroh;
 using Dsh.Fabric.Services;
 
 namespace Dsh.Fabric.Runtime.Services;
@@ -10,7 +9,7 @@ internal static class FabricExecService
 {
     private const int ChunkBytes = 16_384;
 
-    public static async Task HandleAsync(IrohBiStream stream, JsonNode body, FabricSessionLease lease)
+    public static async Task HandleAsync(Stream stream, JsonNode body, FabricSessionLease lease)
     {
         if (body is not JsonArray req || req.Count < 3 || req[0] is not JsonArray prog || prog.Count < 1)
         {
@@ -105,7 +104,7 @@ internal static class FabricExecService
             FabricProtocolConstants.OutcomeOkFrame(new JsonArray(process.ExitCode, reason)), CancellationToken.None).ConfigureAwait(false);
     }
 
-    private static async Task PumpOutputAsync(Stream source, byte channel, IrohBiStream target, SemaphoreSlim gate, CancellationToken ct)
+    private static async Task PumpOutputAsync(Stream source, byte channel, Stream target, SemaphoreSlim gate, CancellationToken ct)
     {
         var buffer = new byte[ChunkBytes];
         try
@@ -128,6 +127,6 @@ internal static class FabricExecService
         catch (IOException) { }
     }
 
-    private static Task SendOutcomeErrorAsync(IrohBiStream stream, byte status)
+    private static Task SendOutcomeErrorAsync(Stream stream, byte status)
         => FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream, FabricProtocolConstants.OutcomeErrorFrame(status), CancellationToken.None);
 }

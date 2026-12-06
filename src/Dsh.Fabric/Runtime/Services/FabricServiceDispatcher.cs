@@ -1,5 +1,4 @@
 using System.Text.Json.Nodes;
-using Dsh.Fabric.Runtime.Iroh;
 using Dsh.Fabric.Services;
 
 namespace Dsh.Fabric.Runtime.Services;
@@ -13,12 +12,12 @@ internal sealed class FabricServiceDispatcher(
     FabricAgentManager agentManager,
     FabricHostedServiceManager hostedServiceManager)
 {
-    public async Task HandleConnectionAsync(IrohConnection connection, CancellationToken hostToken)
+    public async Task HandleConnectionAsync(IFabricPeerConnection connection, CancellationToken hostToken)
     {
         var peerId = connection.RemoteEndpointId;
         if (!FabricJson.IsHex(peerId, 32))
             return;
-        await state.RememberPeerAsync(peerId, addr: null, "iroh", hostToken).ConfigureAwait(false);
+        await state.RememberPeerAsync(peerId, addr: null, "peer", hostToken).ConfigureAwait(false);
 
         try
         {
@@ -34,7 +33,7 @@ internal sealed class FabricServiceDispatcher(
         catch (IOException) { }
     }
 
-    private async Task HandleStreamAsync(string peerEndpointId, IrohBiStream stream, CancellationToken hostToken)
+    private async Task HandleStreamAsync(string peerEndpointId, FabricPeerStream stream, CancellationToken hostToken)
     {
         await using (stream)
         {
@@ -165,7 +164,7 @@ internal sealed class FabricServiceDispatcher(
         }
     }
 
-    private static async Task RejectAsync(IrohBiStream stream, byte status)
+    private static async Task RejectAsync(FabricPeerStream stream, byte status)
     {
         await FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream,
             FabricProtocolConstants.RejectFrame(status), CancellationToken.None).ConfigureAwait(false);

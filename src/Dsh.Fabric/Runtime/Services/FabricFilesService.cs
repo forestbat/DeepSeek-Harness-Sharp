@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text.Json.Nodes;
 using Blake3;
-using Dsh.Fabric.Runtime.Iroh;
 using Dsh.Fabric.Services;
 using Dsh.Runtime;
 
@@ -12,7 +11,7 @@ internal sealed class FabricFilesService(FabricStateStore state)
 {
     private readonly ConcurrentDictionary<string, JsonArray> _uploadReplay = new(StringComparer.Ordinal);
 
-    public async Task HandleFilesAsync(string peerEndpointId, IrohBiStream stream, JsonNode body, FabricSessionLease lease)
+    public async Task HandleFilesAsync(string peerEndpointId, Stream stream, JsonNode body, FabricSessionLease lease)
     {
         if (body is not JsonArray req || req.Count < 2)
         {
@@ -56,7 +55,7 @@ internal sealed class FabricFilesService(FabricStateStore state)
     public async Task HandleTransferAsync(
         string peerEndpointId,
         string requestIdHex,
-        IrohBiStream stream,
+        Stream stream,
         JsonNode body,
         FabricSessionLease lease)
     {
@@ -129,7 +128,7 @@ internal sealed class FabricFilesService(FabricStateStore state)
     }
 
     public static async Task StreamDownloadFileAsync(
-        IrohBiStream stream,
+        Stream stream,
         string fullPath,
         ulong offset,
         JsonArray? expectedIdentity,
@@ -197,7 +196,7 @@ internal sealed class FabricFilesService(FabricStateStore state)
 
     private async Task HandleUploadAsync(
         string requestIdHex,
-        IrohBiStream stream,
+        Stream stream,
         string targetPath,
         ulong size,
         bool replace,
@@ -287,7 +286,7 @@ internal sealed class FabricFilesService(FabricStateStore state)
         }
     }
 
-    private async Task HandleStatAsync(string peerEndpointId, IrohBiStream stream, JsonArray req, CancellationToken ct)
+    private async Task HandleStatAsync(string peerEndpointId, Stream stream, JsonArray req, CancellationToken ct)
     {
         var path = await ResolveAuthorizedPathAsync(peerEndpointId, req[1], write: false, ct).ConfigureAwait(false);
         if (path is null)
@@ -319,7 +318,7 @@ internal sealed class FabricFilesService(FabricStateStore state)
         await FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream, FabricProtocolConstants.OutcomeOkFrame(new JsonArray(0, statTuple)), ct).ConfigureAwait(false);
     }
 
-    private async Task HandleListAsync(string peerEndpointId, IrohBiStream stream, JsonArray req, CancellationToken ct)
+    private async Task HandleListAsync(string peerEndpointId, Stream stream, JsonArray req, CancellationToken ct)
     {
         var path = await ResolveAuthorizedPathAsync(peerEndpointId, req[1], write: false, ct).ConfigureAwait(false);
         if (path is null)
@@ -345,7 +344,7 @@ internal sealed class FabricFilesService(FabricStateStore state)
         await FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream, FabricProtocolConstants.OutcomeOkFrame(new JsonArray(1, entries, null)), ct).ConfigureAwait(false);
     }
 
-    private async Task HandleMkdirAsync(string peerEndpointId, IrohBiStream stream, JsonArray req, CancellationToken ct)
+    private async Task HandleMkdirAsync(string peerEndpointId, Stream stream, JsonArray req, CancellationToken ct)
     {
         var path = await ResolveAuthorizedPathAsync(peerEndpointId, req[1], write: true, ct).ConfigureAwait(false);
         if (path is null)
@@ -359,7 +358,7 @@ internal sealed class FabricFilesService(FabricStateStore state)
         await FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream, FabricProtocolConstants.OutcomeOkFrame(new JsonArray()), ct).ConfigureAwait(false);
     }
 
-    private async Task HandleReadAsync(string peerEndpointId, IrohBiStream stream, JsonArray req, CancellationToken ct)
+    private async Task HandleReadAsync(string peerEndpointId, Stream stream, JsonArray req, CancellationToken ct)
     {
         var path = await ResolveAuthorizedPathAsync(peerEndpointId, req[1], write: false, ct).ConfigureAwait(false);
         if (path is null)
@@ -400,7 +399,7 @@ internal sealed class FabricFilesService(FabricStateStore state)
             FabricProtocolConstants.OutcomeOkFrame(new JsonArray(2, (ulong)read, eof)), ct).ConfigureAwait(false);
     }
 
-    private async Task HandleWriteAsync(string peerEndpointId, IrohBiStream stream, JsonArray req, CancellationToken ct)
+    private async Task HandleWriteAsync(string peerEndpointId, Stream stream, JsonArray req, CancellationToken ct)
     {
         var path = await ResolveAuthorizedPathAsync(peerEndpointId, req[1], write: true, ct).ConfigureAwait(false);
         if (path is null)
@@ -457,7 +456,7 @@ internal sealed class FabricFilesService(FabricStateStore state)
             FabricProtocolConstants.OutcomeOkFrame(new JsonArray(3, (ulong)buffer.Length)), ct).ConfigureAwait(false);
     }
 
-    private async Task HandleRenameAsync(string peerEndpointId, IrohBiStream stream, JsonArray req, CancellationToken ct)
+    private async Task HandleRenameAsync(string peerEndpointId, Stream stream, JsonArray req, CancellationToken ct)
     {
         if (req.Count < 4)
         {
@@ -484,7 +483,7 @@ internal sealed class FabricFilesService(FabricStateStore state)
         await FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream, FabricProtocolConstants.OutcomeOkFrame(new JsonArray()), ct).ConfigureAwait(false);
     }
 
-    private async Task HandleRemoveAsync(string peerEndpointId, IrohBiStream stream, JsonArray req, CancellationToken ct)
+    private async Task HandleRemoveAsync(string peerEndpointId, Stream stream, JsonArray req, CancellationToken ct)
     {
         var path = await ResolveAuthorizedPathAsync(peerEndpointId, req[1], write: true, ct).ConfigureAwait(false);
         if (path is null)
@@ -576,6 +575,6 @@ internal sealed class FabricFilesService(FabricStateStore state)
         _ => FabricProtocolConstants.InvalidInputStatus,
     };
 
-    private static Task SendOutcomeErrorAsync(IrohBiStream stream, byte status)
+    private static Task SendOutcomeErrorAsync(Stream stream, byte status)
         => FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream, FabricProtocolConstants.OutcomeErrorFrame(status), CancellationToken.None);
 }
