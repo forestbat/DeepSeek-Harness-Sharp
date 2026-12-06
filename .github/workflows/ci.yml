@@ -130,6 +130,72 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  iroh-c-ffi-fixture:
+    name: 准备 Iroh C FFI 测试夹具（${{ matrix.rid }}）
+    continue-on-error: true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rid: win-x64
+          - os: ubuntu-latest
+            rid: linux-x64
+          - os: macos-latest
+            rid: osx-arm64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.number) || github.sha }}
+          fetch-depth: 0
+      - name: 校验检出提交包含当前 PR head
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: git merge-base --is-ancestor "$EXPECTED_HEAD_SHA" HEAD
+      - name: 缓存固定源码构建的 iroh-c-ffi
+        id: iroh-ffi-cache
+        uses: actions/cache@v4
+        with:
+          path: artifacts/iroh-c-ffi-component.tar
+          key: iroh-c-ffi-test-tar-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-iroh-c-ffi.*', 'scripts/iroh-c-ffi-remote-id.patch', 'scripts/iroh-c-ffi.NOTICE.txt') }}
+      - name: 解包已缓存的 FFI 组件
+        if: steps.iroh-ffi-cache.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force artifacts/iroh-c-ffi | Out-Null
+          $tar = if ($IsWindows) { Join-Path ([Environment]::GetFolderPath('System')) 'tar.exe' } else { 'tar' }
+          & $tar -xf artifacts/iroh-c-ffi-component.tar -C artifacts/iroh-c-ffi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: 构建固定源码的 Iroh C FFI 组件
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            pwsh -NoProfile -File scripts/fetch-iroh-c-ffi.ps1 -Rid "${{ matrix.rid }}"
+          else
+            bash scripts/fetch-iroh-c-ffi.sh "${{ matrix.rid }}"
+          fi
+      - name: 打包 Iroh C FFI 组件
+        shell: pwsh
+        run: |
+          $rid = '${{ matrix.rid }}'
+          $files = @(Get-ChildItem -LiteralPath "artifacts/iroh-c-ffi/$rid" -File |
+            Where-Object { $_.Name -notin @('source.tar.gz', '.acquire.lock') } |
+            ForEach-Object { "$rid/$($_.Name)" })
+          $tar = if ($IsWindows) { Join-Path ([Environment]::GetFolderPath('System')) 'tar.exe' } else { 'tar' }
+          & $tar -cf artifacts/iroh-c-ffi-component.tar -C artifacts/iroh-c-ffi @files
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iroh-c-ffi-${{ matrix.os }}
+          path: artifacts/iroh-c-ffi-component.tar
+          if-no-files-found: error
+          retention-days: 7
+
   # 真实 iroh 端到端是可选校验: iroh-ssh 是可选依赖, 夹具缺失时用例自行跳过,
   # 作业失败、超时或被取消都不进入必需校验列表, 也不会拖住 quick 分片。
   # 只有 Linux: 真实 SSH 端到端依赖 POSIX sshd(/usr/sbin/sshd), Windows 上只会全数跳过;
@@ -229,6 +295,7 @@ jobs:
   # 这里不依赖 iroh 夹具: 可选依赖的准备进度不该拖住任何必需校验。
   test-quick:
     name: 测试（${{ matrix.platform.os }}，quick-${{ matrix.cohort }}）
+    needs: [iroh-c-ffi-fixture]
     strategy:
       fail-fast: false
       matrix:
@@ -279,7 +346,7 @@ jobs:
 
   result:
     name: CI 结果
-    needs: [validate, iroh-fixture, test-quick, aot, android]
+    needs: [validate, iroh-fixture, iroh-c-ffi-fixture, test-quick, aot, android]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -292,6 +359,7 @@ jobs:
           AOT: ${{ needs.aot.result }}
           ANDROID: ${{ needs.android.result }}
           IROH: ${{ needs.iroh-fixture.result }}
+          IROH_FFI: ${{ needs.iroh-c-ffi-fixture.result }}
         run: |
           set -euo pipefail
           # 这个列表就是"必需校验"的全部: 真实 Iroh 夹具与端到端是可选的, 单独判定, 只提示不判红。
@@ -301,9 +369,12 @@ jobs:
               failure|cancelled) failed="$failed $state" ;;
             esac
           done
-          echo "必需校验: 工作流校验=$VALIDATE 测试=$QUICK AOT=$AOT APK=$ANDROID | iroh-fixture: $IROH"
+          echo "必需校验: 工作流校验=$VALIDATE 测试=$QUICK AOT=$AOT APK=$ANDROID | iroh-fixture: $IROH | iroh-c-ffi-fixture: $IROH_FFI"
           if [ "$IROH" = "failure" ]; then
             echo "::warning::真实 Iroh 测试夹具准备失败; 依赖它的用例已跳过, 不判红"
+          fi
+          if [ "$IROH_FFI" = "failure" ]; then
+            echo "::warning::Iroh C FFI 测试夹具准备失败; 依赖它的用例已跳过, 不判红"
           fi
           if [ -n "$failed" ]; then
             echo "::error::CI 校验失败或被取消:$failed"

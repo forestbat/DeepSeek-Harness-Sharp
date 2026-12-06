@@ -1,0 +1,10 @@
+iroh-c-ffi 0.101.0 (pinned source revision with iroh 1.0.2)
+Upstream: https://github.com/n0-computer/iroh-c-ffi
+Source revision: 013d896ad64cb7acb712f870c59b678bc05f2f10
+Source archive SHA256: 907b9ca210c94024b6c5a5239ebb5ff6f6f982d14fdef956b6664f051bfb93e5
+Build: Rust 1.93.0, cargo build --locked --release --lib, upstream Cargo.lock.
+Local modification: exports `connection_remote_id` to query the authenticated peer public key of an established iroh connection.
+Patch: REMOTE_ID.patch, distributed next to this fixture notice.
+Patch SHA256: d7f4092a7ab0eb300eeb7b2a53a38d55a0cbc0c5cc82e5578eee9d06dfa54257
+License: MIT OR Apache-2.0, reproduced in LICENSE.txt next to this notice.
+Locked Rust dependency package versions, license expressions, and their included license files are reproduced in THIRD-PARTY-LICENSES.txt.

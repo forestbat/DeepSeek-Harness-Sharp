@@ -103,22 +103,59 @@ jobs:
           dotnet build tests/Dsh.Tests/Dsh.Tests.csproj -c Debug --nologo
           -p:DshNativeCompiler=${{ inputs.native-cc }}
 
+      - name: Download the iroh-c-ffi fixture built for this run
+        if: (inputs.quick-cohort == 'all' || inputs.quick-cohort == 'a-m') && !cancelled()
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: iroh-c-ffi-${{ inputs.os }}
+          path: artifacts
+
+      - name: Extract the iroh-c-ffi fixture
+        if: (inputs.quick-cohort == 'all' || inputs.quick-cohort == 'a-m') && !cancelled()
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          if (Test-Path artifacts/iroh-c-ffi-component.tar) {
+            New-Item -ItemType Directory -Force artifacts/iroh-c-ffi | Out-Null
+            $tar = if ($IsWindows) { Join-Path ([Environment]::GetFolderPath('System')) 'tar.exe' } else { 'tar' }
+            & $tar -xf artifacts/iroh-c-ffi-component.tar -C artifacts/iroh-c-ffi
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
       - name: Verify native multi-machine protocol and tool permissions
         if: inputs.quick-cohort == 'all' || inputs.quick-cohort == 'a-m'
         shell: bash
         run: |
           set -euo pipefail
-          dotnet build tests/Dsh.Ma2a.Tests/Dsh.Ma2a.Tests.csproj -c Debug -m:1 --nologo
-          MA2A_ARGS=(-failSkips)
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            MA2A_ARGS+=(-trait- "Platform=UnixOnly")
-          else
-            MA2A_ARGS+=(-trait- "Platform=WindowsOnly")
+          FFI_RID=""
+          case "$RUNNER_OS" in
+            Windows) FFI_RID="win-x64" ;;
+            Linux)   FFI_RID="linux-x64" ;;
+            macOS)   FFI_RID="osx-arm64" ;;
+          esac
+          HAS_FFI=false
+          if [ -f "artifacts/iroh-c-ffi/$FFI_RID/libiroh_c_ffi.so" ] || [ -f "artifacts/iroh-c-ffi/$FFI_RID/libiroh_c_ffi.dylib" ] || [ -f "artifacts/iroh-c-ffi/$FFI_RID/iroh_c_ffi.dll" ]; then
+            HAS_FFI=true
           fi
-          dotnet tests/Dsh.Ma2a.Tests/bin/Debug/net11.0/Dsh.Ma2a.Tests.dll "${MA2A_ARGS[@]}"
-          dotnet build tests/Dsh.Ma2a.ToolTests/Dsh.Ma2a.ToolTests.csproj -c Debug -m:1 --nologo
-          dotnet tests/Dsh.Ma2a.ToolTests/bin/Debug/net11.0/Dsh.Ma2a.ToolTests.dll -failSkips
-          dotnet build tests/Dsh.Ma2a.Integration/Dsh.Ma2a.Integration.csproj -c Debug -m:1 --nologo
+          dotnet build tests/Dsh.Fabric.Tests/Dsh.Fabric.Tests.csproj -c Debug -m:1 --nologo
+          FABRIC_ARGS=(-failSkips)
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            FABRIC_ARGS+=(-trait- "Platform=UnixOnly")
+          else
+            FABRIC_ARGS+=(-trait- "Platform=WindowsOnly")
+          fi
+          if [ "$HAS_FFI" = false ]; then
+            FABRIC_ARGS+=(-class- Dsh.Fabric.Tests.IrohBindingTests)
+          fi
+          dotnet tests/Dsh.Fabric.Tests/bin/Debug/net11.0/Dsh.Fabric.Tests.dll "${FABRIC_ARGS[@]}"
+          dotnet build tests/Dsh.Fabric.ToolTests/Dsh.Fabric.ToolTests.csproj -c Debug -m:1 --nologo
+          dotnet tests/Dsh.Fabric.ToolTests/bin/Debug/net11.0/Dsh.Fabric.ToolTests.dll -failSkips
+          dotnet build tests/Dsh.Fabric.Integration/Dsh.Fabric.Integration.csproj -c Debug -m:1 --nologo
+          if [ "$HAS_FFI" = true ]; then
+            trap 'rm -rf m' EXIT
+            dotnet tests/Dsh.Fabric.Integration/bin/Debug/net11.0/Dsh.Fabric.Integration.dll
+          fi
 
       - name: Start a standalone PTY daemon from the current build
         shell: bash
