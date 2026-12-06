@@ -7,7 +7,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Tomlyn" Version="2.11.1" />
+    <PackageReference Include="YamlDotNet" Version="18.1.0" />
   </ItemGroup>
 
   <ItemGroup>
@@ -18,7 +18,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <EmbeddedResource Include="Catalog\Embedded\*.toml" />
+    <EmbeddedResource Include="Catalog\Embedded\*.yaml" />
+    <EmbeddedResource Include="Catalog\Embedded\*.json" />
   </ItemGroup>
 
 </Project>

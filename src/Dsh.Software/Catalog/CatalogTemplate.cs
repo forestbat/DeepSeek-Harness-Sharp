@@ -1,7 +1,7 @@
 using System.Text;
 using System.Text.RegularExpressions;
 using Dsh.Software.Platform;
-using Dsh.Software.Toml;
+using Dsh.Software.Serialization;
 
 namespace Dsh.Software.Catalog;
 
@@ -21,10 +21,10 @@ public sealed record TemplateVariables(
     bool AsRoot,
     string Id,
     string Bin,
-    IReadOnlyDictionary<string, TomlValue>? Params = null)
+    IReadOnlyDictionary<string, CatalogValue>? Params = null)
 {
     public static TemplateVariables Identity(SoftwareFacts facts, string binDir, string id, string bin,
-        IReadOnlyDictionary<string, TomlValue>? parameters = null)
+        IReadOnlyDictionary<string, CatalogValue>? parameters = null)
         => new(facts, binDir, AsRoot: false, id, bin, parameters);
 }
 
@@ -233,9 +233,9 @@ public static class CatalogTemplate
         _ => throw new KeyNotFoundException($"Unknown builtin '{{{name}}}'.")
     };
 
-    private static TomlValue SelectPlatformVariant(TomlValue value, string paramName, SoftwareFacts facts)
+    private static CatalogValue SelectPlatformVariant(CatalogValue value, string paramName, SoftwareFacts facts)
     {
-        if (value is not TomlTableValue table)
+        if (value is not CatalogMapValue table)
             return value;
         var key = facts.VariantKey;
         if (table.Entries.TryGetValue(key, out var variant))
@@ -243,9 +243,9 @@ public static class CatalogTemplate
         throw new TemplateVariantException($"Parameter '{paramName}' has no entry for platform '{key}'.");
     }
 
-    private static List<string> ExpandParamValue(TomlValue value, TemplateVariables vars) => value switch
+    private static List<string> ExpandParamValue(CatalogValue value, TemplateVariables vars) => value switch
     {
-        TomlArrayValue arr => [.. arr.Items.Select(item => ExpandScalar(item.AsScalarString(), vars))],
+        CatalogArrayValue arr => [.. arr.Items.Select(item => ExpandScalar(item.AsScalarString(), vars))],
         _ => [ExpandScalar(value.AsScalarString(), vars)],
     };
 

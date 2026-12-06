@@ -1,5 +1,5 @@
 using System.Text.RegularExpressions;
-using Dsh.Software.Toml;
+using Dsh.Software.Serialization;
 
 namespace Dsh.Software.Catalog;
 
@@ -256,8 +256,8 @@ public static class CatalogValidator
     private static void ValidatePlaceholdersForTemplate(
         string context,
         IEnumerable<string?> templates,
-        IReadOnlyDictionary<string, TomlValue> defaults,
-        IReadOnlyDictionary<string, TomlValue> supplied,
+        IReadOnlyDictionary<string, CatalogValue> defaults,
+        IReadOnlyDictionary<string, CatalogValue> supplied,
         List<string> errors)
     {
         foreach (var template in templates)

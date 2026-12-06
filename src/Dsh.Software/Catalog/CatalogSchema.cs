@@ -1,4 +1,4 @@
-using Dsh.Software.Toml;
+using Dsh.Software.Serialization;
 
 namespace Dsh.Software.Catalog;
 
@@ -40,7 +40,7 @@ public sealed record MethodSpec(
     IReadOnlyList<string> When,
     ScopeSpec? Scope,
     IReadOnlyList<string> Expects,
-    IReadOnlyDictionary<string, TomlValue> Defaults,
+    IReadOnlyDictionary<string, CatalogValue> Defaults,
     string? Install,
     string? Update,
     QuerySpec? Installed,
@@ -48,7 +48,7 @@ public sealed record MethodSpec(
 
 public sealed record ActionSpec(
     string? Desc,
-    IReadOnlyDictionary<string, TomlValue> Defaults,
+    IReadOnlyDictionary<string, CatalogValue> Defaults,
     string? Check,
     string? Apply,
     string? Revert);
@@ -63,7 +63,7 @@ public sealed record InstallEntry(
     IReadOnlyList<string> Lanes,
     string? Update,
     QuerySpec? Latest,
-    IReadOnlyDictionary<string, TomlValue> Params);
+    IReadOnlyDictionary<string, CatalogValue> Params);
 
 public sealed record ToolSpec(
     string? Desc,
@@ -83,7 +83,7 @@ public sealed record StepSpec(
     string? Check,
     string? Run,
     string? Revert,
-    IReadOnlyDictionary<string, TomlValue> Params);
+    IReadOnlyDictionary<string, CatalogValue> Params);
 
 public sealed record ConfigSpec(
     string? Desc,
