@@ -255,6 +255,126 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         Assert.Contains("fast-path-two", piped.Stdout, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task TryParseSimpleCommand_SupportsQuotedPathsAndExecutesSpacedPaths()
+    {
+        var winSpaced = SoftwareShell.TryParseSimpleCommand("'C:\\Program Files\\Git\\cmd\\git.exe' --version", "windows");
+        Assert.NotNull(winSpaced);
+        Assert.Equal(@"C:\Program Files\Git\cmd\git.exe", winSpaced.Value.Executable);
+        Assert.Equal(["--version"], winSpaced.Value.Arguments);
+
+        var winDouble = SoftwareShell.TryParseSimpleCommand("\"C:\\Program Files\\Git\\cmd\\git.exe\" --version", "windows");
+        Assert.NotNull(winDouble);
+        Assert.Equal(@"C:\Program Files\Git\cmd\git.exe", winDouble.Value.Executable);
+        Assert.Equal(["--version"], winDouble.Value.Arguments);
+
+        var winEscapedSingle = SoftwareShell.TryParseSimpleCommand("'C:\\Users\\O''Brien\\App Data\\tool.exe' --flag \"hello world\"", "windows");
+        Assert.NotNull(winEscapedSingle);
+        Assert.Equal(@"C:\Users\O'Brien\App Data\tool.exe", winEscapedSingle.Value.Executable);
+        Assert.Equal(["--flag", "hello world"], winEscapedSingle.Value.Arguments);
+
+        var posixEscaped = SoftwareShell.TryParseSimpleCommand("'/opt/my tools/O'\\''Brien/rg' --version", "linux");
+        Assert.NotNull(posixEscaped);
+        Assert.Equal("/opt/my tools/O'Brien/rg", posixEscaped.Value.Executable);
+        Assert.Equal(["--version"], posixEscaped.Value.Arguments);
+
+        var dpkg = SoftwareShell.TryParseSimpleCommand("dpkg-query -W -f='${Version}\\n' git", "linux");
+        Assert.NotNull(dpkg);
+        Assert.Equal("dpkg-query", dpkg.Value.Executable);
+        Assert.Equal(["-W", "-f=${Version}\\n", "git"], dpkg.Value.Arguments);
+
+        Assert.Null(SoftwareShell.TryParseSimpleCommand("'C:\\Program Files\\git.exe --version", "windows"));
+        Assert.Null(SoftwareShell.TryParseSimpleCommand("'' --version", "windows"));
+        Assert.Null(SoftwareShell.TryParseSimpleCommand("'C:\\Program Files\\PowerShell\\7\\pwsh.exe' -Command echo", "windows"));
+        Assert.Null(SoftwareShell.TryParseSimpleCommand("\"%ProgramFiles%\\git.exe\" --version", "windows"));
+        Assert.Null(SoftwareShell.TryParseSimpleCommand("\"$env:ProgramFiles\\git.exe\" --version", "windows"));
+
+        var hostFacts = SoftwareFacts.Probe(_root, _root);
+        var spacedDir = Path.Combine(_root, "dir with spaces");
+        Directory.CreateDirectory(spacedDir);
+        using var runner = new ProcessCommandRunner();
+
+        if (OperatingSystem.IsWindows())
+        {
+            var batchPath = Path.Combine(spacedDir, "probe tool.cmd");
+            File.WriteAllText(batchPath, "@echo off\r\necho spaced-ok %1\r\n");
+            var cmd = $"{SoftwareShell.Quote(batchPath, hostFacts.Os)} --version";
+            var res = await runner.CaptureAsync(cmd, hostFacts, spacedDir, TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            Assert.Equal(0, res.ExitCode);
+            Assert.Contains("spaced-ok --version", res.Stdout, StringComparison.Ordinal);
+        }
+        else
+        {
+            var scriptPath = Path.Combine(spacedDir, "probe tool");
+            File.WriteAllText(scriptPath, "#!/bin/sh\necho \"spaced-ok $1\"\n");
+            File.SetUnixFileMode(scriptPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            var cmd = $"{SoftwareShell.Quote(scriptPath, hostFacts.Os)} --version";
+            var res = await runner.CaptureAsync(cmd, hostFacts, spacedDir, TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            Assert.Equal(0, res.ExitCode);
+            Assert.Contains("spaced-ok --version", res.Stdout, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact(Timeout = 30000)]
+    public async Task ProcessCommandRunner_TimeoutKillsTreeAndDoesNotHangOnLeakedPipeHandles()
+    {
+        var hostFacts = SoftwareFacts.Probe(_root, _root) with { HomeDir = Path.GetTempPath() };
+        var hostPath = Environment.GetEnvironmentVariable("PATH") ?? "";
+        var pidFile = Path.Combine(_root, "grandchild.pid");
+        using var runner = new ProcessCommandRunner();
+
+        var timeout = OperatingSystem.IsWindows() ? TimeSpan.FromMilliseconds(1500) : TimeSpan.FromMilliseconds(400);
+        var maxElapsed = OperatingSystem.IsWindows() ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(4);
+        var cmd = OperatingSystem.IsWindows()
+            ? "Write-Output before-hang; cmd /c \"start /b ping -n 10 127.0.0.1\"; Start-Sleep -Seconds 10"
+            : $"echo before-hang; ( sh -c 'echo $$ >> \"$1\"; exec sleep 10' _ {SoftwareShell.QuotePosix(pidFile)} </dev/null & ); sleep 10";
+
+        try
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var output = await runner.CaptureAsync(cmd, hostFacts, hostPath, timeout, TestContext.Current.CancellationToken);
+            sw.Stop();
+
+            Assert.True(output.TimedOut);
+            Assert.Equal(-1, output.ExitCode);
+            Assert.Contains("before-hang", output.Stdout, StringComparison.Ordinal);
+            Assert.True(sw.Elapsed < maxElapsed, $"CaptureAsync hung for {sw.Elapsed.TotalMilliseconds:0}ms after timeout");
+
+            List<string> streamed = [];
+            var streamSw = System.Diagnostics.Stopwatch.StartNew();
+            await Assert.ThrowsAsync<TimeoutException>(() => runner.StreamAsync(
+                cmd, hostFacts, hostPath, Path.GetTempPath(), timeout, line =>
+                {
+                    lock (streamed)
+                        streamed.Add(line);
+                }, TestContext.Current.CancellationToken));
+            streamSw.Stop();
+            Assert.Contains(streamed, line => line.Contains("before-hang", StringComparison.Ordinal));
+            Assert.True(streamSw.Elapsed < maxElapsed, $"StreamAsync hung for {streamSw.Elapsed.TotalMilliseconds:0}ms after timeout");
+        }
+        finally
+        {
+            if (File.Exists(pidFile))
+            {
+                foreach (var line in File.ReadAllLines(pidFile))
+                {
+                    if (int.TryParse(line.Trim(), out var pid))
+                    {
+                        try
+                        {
+                            using var proc = System.Diagnostics.Process.GetProcessById(pid);
+                            if (!proc.HasExited)
+                                proc.Kill(entireProcessTree: true);
+                        }
+                        catch (Exception)
+                        {
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private sealed class ScriptedRunner : ISoftwareCommandRunner
     {
         private readonly HashSet<string> _installed = new(StringComparer.Ordinal);

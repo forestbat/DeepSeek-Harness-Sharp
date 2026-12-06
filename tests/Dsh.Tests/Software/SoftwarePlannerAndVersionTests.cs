@@ -1,6 +1,8 @@
+using System.Collections.Concurrent;
 using Dsh.Software;
 using Dsh.Software.Catalog;
 using Dsh.Software.Engine;
+using Dsh.Software.Execution;
 using Dsh.Software.Platform;
 using Dsh.Software.Storage;
 
@@ -107,6 +109,138 @@ public sealed class SoftwarePlannerAndVersionTests : IDisposable
         Assert.Equal(2, unit.Steps.Count);
         Assert.Equal(steps[1].StepKey, unit.Steps[0].StepKey);
         Assert.Equal(steps[0].StepKey, unit.Steps[1].StepKey);
+    }
+
+    [Fact]
+    public async Task ProbeSnapshot_SkipsInstalledQueriesForMissingToolsAndDeduplicatesPresentWingetTools()
+    {
+        var catalog = CatalogLoader.Load().Document;
+        var winFacts = CreateFacts("windows", "windows", ["windows"], ["pwsh", "winget"], userMode: true);
+        var fs = new SoftwareFs(Path.Combine(_root, "backups"), _root);
+
+        // 1. Multiple uninstalled winget tools must trigger 0 winget list calls even when winget itself is present.
+        var missingRunner = new RecordingProbeRunner(cmd => cmd switch
+        {
+            "winget --version" => new CommandOutput(0, "v1.9.0", ""),
+            _ => new CommandOutput(127, "", "not found"),
+        });
+        var missingStatuses = await SoftwareStatusProbe.ProbeSnapshotAsync(
+            catalog, new SoftwareState(), winFacts, _root, missingRunner, fs,
+            LatestFetchMode.CacheOnly, stateStore: null, concurrency: 4, TestContext.Current.CancellationToken);
+
+        Assert.DoesNotContain(missingRunner.Commands, c => c.StartsWith("winget list", StringComparison.Ordinal));
+        Assert.DoesNotContain(missingRunner.Commands, c => c.StartsWith("scoop list", StringComparison.Ordinal));
+        Assert.DoesNotContain(missingRunner.Commands, c => c.StartsWith("choco list", StringComparison.Ordinal));
+        Assert.Contains(missingStatuses, s => s.Id == "winget" && s.Present);
+
+        // 2. Multiple installed winget tools must run deduplicated winget list exactly once.
+        const string wingetListStdout = """
+            Name      Id                        Version Source
+            --------------------------------------------------
+            Git       Git.Git                   2.45.2  winget
+            bat       sharkdp.bat               0.24.0  winget
+            ripgrep   BurntSushi.ripgrep.MSVC   14.1.0  winget
+            """;
+        var presentRunner = new RecordingProbeRunner(cmd => cmd switch
+        {
+            "winget --version" => new CommandOutput(0, "v1.9.0", ""),
+            "git --version" => new CommandOutput(0, "git version 2.45.2.windows.1", ""),
+            "bat --version" => new CommandOutput(0, "bat 0.24.0", ""),
+            "rg --version" => new CommandOutput(0, "ripgrep 14.1.0", ""),
+            "winget list --accept-source-agreements --disable-interactivity" => new CommandOutput(0, wingetListStdout, ""),
+            _ => new CommandOutput(127, "", "not found"),
+        });
+        var presentStatuses = await SoftwareStatusProbe.ProbeSnapshotAsync(
+            catalog, new SoftwareState(), winFacts, _root, presentRunner, fs,
+            LatestFetchMode.CacheOnly, stateStore: null, concurrency: 4, TestContext.Current.CancellationToken);
+
+        var wingetListCmd = Assert.Single(presentRunner.Commands, c => c.StartsWith("winget list", StringComparison.Ordinal));
+        Assert.Equal("winget list --accept-source-agreements --disable-interactivity", wingetListCmd);
+        Assert.DoesNotContain(presentRunner.Commands, c => c.StartsWith("scoop list", StringComparison.Ordinal));
+
+        var gitStatus = Assert.Single(presentStatuses, s => s.Id == "git");
+        Assert.True(gitStatus.Present);
+        Assert.Equal("2.45.2", gitStatus.MethodVersion);
+        Assert.Equal("adoptable", gitStatus.Ownership);
+        Assert.Equal("winget", gitStatus.Via);
+
+        var rgStatus = Assert.Single(presentStatuses, s => s.Id == "ripgrep");
+        Assert.True(rgStatus.Present);
+        Assert.Equal("14.1.0", rgStatus.MethodVersion);
+
+        // 3. Package manager query timeout must degrade cleanly and preserve detect.Version.
+        var timeoutRunner = new RecordingProbeRunner(cmd => cmd switch
+        {
+            "winget --version" => new CommandOutput(0, "v1.9.0", ""),
+            "git --version" => new CommandOutput(0, "git version 2.45.2", ""),
+            "winget list --accept-source-agreements --disable-interactivity" => new CommandOutput(-1, wingetListStdout, "", TimedOut: true),
+            _ => new CommandOutput(127, "", "not found"),
+        });
+        var timeoutStatuses = await SoftwareStatusProbe.ProbeSnapshotAsync(
+            catalog, new SoftwareState(), winFacts, _root, timeoutRunner, fs,
+            LatestFetchMode.CacheOnly, stateStore: null, concurrency: 4, TestContext.Current.CancellationToken);
+
+        var degradedGit = Assert.Single(timeoutStatuses, s => s.Id == "git");
+        Assert.True(degradedGit.Present);
+        Assert.Equal("2.45.2", degradedGit.Version);
+        Assert.Null(degradedGit.MethodVersion);
+
+        // 4. Scoop deduplication and choco regex matching behave identically.
+        const string scoopListStdout = """
+            Installed apps:
+
+            Name      Version Source Updated
+            ----      ------- ------ -------
+              git-lfs 3.5.1   main   2024-06-01
+              git     2.45.2  main   2024-06-01
+              ripgrep 14.1.0  main   2024-06-01
+            """;
+        var scoopRunner = new RecordingProbeRunner(cmd => cmd switch
+        {
+            "scoop --version" => new CommandOutput(0, "2.0.0", ""),
+            "git --version" => new CommandOutput(0, "git version 2.45.2", ""),
+            "rg --version" => new CommandOutput(0, "ripgrep 14.1.0", ""),
+            "scoop list" => new CommandOutput(0, scoopListStdout, ""),
+            _ => new CommandOutput(127, "", "not found"),
+        });
+        var scoopStatuses = await SoftwareStatusProbe.ProbeSnapshotAsync(
+            catalog, new SoftwareState(), winFacts, _root, scoopRunner, fs,
+            LatestFetchMode.CacheOnly, stateStore: null, concurrency: 4, TestContext.Current.CancellationToken);
+
+        Assert.Single(scoopRunner.Commands, c => c == "scoop list");
+        var scoopGit = Assert.Single(scoopStatuses, s => s.Id == "git");
+        Assert.Equal("2.45.2", scoopGit.MethodVersion);
+
+        var chocoQuery = CatalogTemplate.ExpandQuery(
+            catalog.Methods["choco"].Installed!,
+            new TemplateVariables(winFacts, _root, false, "git", "git", new Dictionary<string, Dsh.Software.Toml.TomlValue>
+            {
+                ["package"] = new Dsh.Software.Toml.TomlStringValue("git"),
+            }));
+        Assert.Equal("choco list --limit-output", chocoQuery.Cmd);
+        Assert.Equal("2.45.2", SoftwareStatusProbe.ExtractVersion("git-lfs|3.5.1\nGit|2.45.2\n", chocoQuery.Regex));
+    }
+
+    private sealed class RecordingProbeRunner(Func<string, CommandOutput> respond) : ISoftwareCommandRunner
+    {
+        public ConcurrentQueue<string> Commands { get; } = new();
+
+        public int RecommendedConcurrency(int requestedJobs) => requestedJobs;
+
+        public Task<CommandOutput> CaptureAsync(string command, SoftwareFacts facts, string effectivePath, TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            Commands.Enqueue(command);
+            return Task.FromResult(respond(command));
+        }
+
+        public Task<int> StreamAsync(string command, SoftwareFacts facts, string effectivePath, string workingDirectory, TimeSpan timeout, Action<string> onLine, CancellationToken cancellationToken)
+            => Task.FromResult(0);
+
+        public Task<HttpQueryResult> HttpGetAsync(string url, CancellationToken cancellationToken)
+            => Task.FromResult(new HttpQueryResult(404, ""));
+
+        public Task<HttpDownloadResult> HttpDownloadToTempAsync(string url, string targetDirectory, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
     }
 
     private SoftwareFacts CreateFacts(string os, string distroId, IReadOnlyList<string> families, IReadOnlyList<string> shells, bool userMode)
