@@ -93,4 +93,53 @@ public sealed class ScheduleActivationTests
             unsubscribe();
         }
     }
+
+    [Fact]
+    public async Task N3_ScheduleWakeIndex_CrossInstanceWrites_ReloadWithoutStaleStamp()
+    {
+        var tempDir = TempTree.CreateDirectory("schedule-wake-n3");
+        try
+        {
+            var indexPath = Path.Combine(tempDir, "wake-index.json");
+            var idxA = new ScheduleWakeIndex(indexPath);
+            var idxB = new ScheduleWakeIndex(indexPath);
+
+            const int writesPerInstance = 10;
+            using var barrier = new Barrier(2);
+            var taskA = Task.Run(() =>
+            {
+                barrier.SignalAndWait();
+                for (var i = 0; i < writesPerInstance; i++)
+                {
+                    idxA.Upsert(new ScheduleWakeEntry(
+                        AgentId.Create($"sched-a-{i}"),
+                        SessionId.Create($"sess-a-{i}"),
+                        1000 + i));
+                }
+            }, TestContext.Current.CancellationToken);
+
+            var taskB = Task.Run(() =>
+            {
+                barrier.SignalAndWait();
+                for (var i = 0; i < writesPerInstance; i++)
+                {
+                    idxB.Upsert(new ScheduleWakeEntry(
+                        AgentId.Create($"sched-b-{i}"),
+                        SessionId.Create($"sess-b-{i}"),
+                        2000 + i));
+                }
+            }, TestContext.Current.CancellationToken);
+
+            await Task.WhenAll(taskA, taskB);
+
+            Assert.Equal(writesPerInstance * 2, idxA.List().Count);
+            Assert.Equal(writesPerInstance * 2, idxB.List().Count);
+            Assert.NotNull(idxA.Get(AgentId.Create("sched-b-0"), SessionId.Create("sess-b-0")));
+            Assert.NotNull(idxB.Get(AgentId.Create("sched-a-0"), SessionId.Create("sess-a-0")));
+        }
+        finally
+        {
+            TempTree.Delete(tempDir);
+        }
+    }
 }

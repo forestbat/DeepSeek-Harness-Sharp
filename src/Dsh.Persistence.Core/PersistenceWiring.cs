@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using Dsh.Agent;
 using Dsh.Core;
 using Dsh.Interaction;
@@ -17,6 +18,12 @@ internal static class PersistenceWiring
     public static IDisposable Install(Context ctx, ISessionPersistence persistence, IDisposable owned)
     {
         ctx.Provide(ISessionPersistence.ServiceName, persistence);
+        if (DshPaths.FromContext(ctx) is { } paths)
+        {
+            var agentsRoot = paths.Path("agents");
+            _ = new JsonAgentProfileStore(ctx, agentsRoot);
+            _ = new JsonOfflineMailboxStore(ctx, agentsRoot);
+        }
         var command = SessionCommand.Register(ctx, persistence);
         var wiring = WirePersistence(ctx, persistence);
         return new DisposableBundle(owned, command, wiring);
@@ -29,6 +36,7 @@ internal static class PersistenceWiring
         // → 开两个写句柄 → ClaimWrite 抛 SessionAlreadyOwnedException"这条路径。
         var gate = new Lock();
         var handles = new Dictionary<SessionId, ISessionHandle>();
+        var sessionLocks = new Dictionary<SessionId, Lock>();
         // 终局性的落盘失败只报一次, 之后这个会话不再重试: 旧行为是每条事件都撞同一批错误,
         // 异常总线为每次失败打一份栈(2026-11-16 事故: 7 分钟、5489 条同样的栈)。原因留在 failures 里,
         // 由本轮的 flush 抛回给结束这一轮的人, 而不是静静丢事件。
@@ -38,6 +46,15 @@ internal static class PersistenceWiring
         var stalled = new Dictionary<SessionId, SessionPersistenceException>();
         // 受阻的会话只报一次, 避免每条事件刷一份同样的栈(2026-11-16 事故的教训)。
         var reportedStall = new HashSet<SessionId>();
+        Lock LockForSession(SessionId id)
+        {
+            if (!sessionLocks.TryGetValue(id, out var sessionLock))
+            {
+                sessionLock = new Lock();
+                sessionLocks[id] = sessionLock;
+            }
+            return sessionLock;
+        }
         var created = ctx.On<SessionCreatedNotification>(notification =>
         {
             var session = notification.Session;
@@ -63,12 +80,14 @@ internal static class PersistenceWiring
         var eventHandler = ctx.On<SessionEventNotification>(notification =>
         {
             ISessionHandle? handle;
+            Lock sessionLock;
             var materialized = false;
             var session = notification.Session;
             lock (gate)
             {
                 if (failures.ContainsKey(session.Id))
                     return;
+                sessionLock = LockForSession(session.Id);
                 if (!handles.TryGetValue(session.Id, out handle))
                 {
                     try
@@ -89,31 +108,62 @@ internal static class PersistenceWiring
             }
             // 新建句柄时 Materialize 已经把当时的会话事件全量写入(含本条), 再追加会重复。
             // 写租约被别人拿走时**不关句柄、不丢缓冲**: 事件留在缓冲里, 下一次落盘先把写权收回来。
-            // 写租约被别人拿走时也不关句柄: 事件留在缓冲里, 下一次落盘先试着把写权收回来。
             if (!materialized)
             {
-                try
+                SessionPersistenceException? stallError = null;
+                SessionPersistenceException? terminalError = null;
+                var appended = false;
+                lock (sessionLock)
                 {
-                    handle.Append([notification.Event]);
-
+                    try
+                    {
+                        if (handle is BufferedSessionHandle buffered)
+                        {
+                            if (!buffered.HasAccepted(notification.Event))
+                            {
+                                var cursor = buffered.ExpectedNextSeq;
+                                if (notification.Event.Seq > cursor)
+                                    handle.Append([.. session.SnapshotEvents(cursor, notification.Event.Seq + 1)]);
+                                else
+                                    handle.Append([notification.Event]);
+                            }
+                        }
+                        else
+                        {
+                            handle.Append([notification.Event]);
+                        }
+                        appended = true;
+                    }
+                    catch (SessionPersistenceException error) when (IsStall(error))
+                    {
+                        stallError = error;
+                    }
+                    catch (SessionPersistenceException error) when (IsTerminal(error))
+                    {
+                        terminalError = error;
+                    }
+                }
+                if (stallError is not null)
+                {
+                    Stall(ctx, gate, stalled, reportedStall, session.Id, stallError);
+                    return;
+                }
+                if (terminalError is not null)
+                {
+                    lock (gate)
+                        handles.Remove(session.Id);
+                    CloseFailed(handle);
+                    lock (gate)
+                        Latch(ctx, failures, session.Id, terminalError);
+                    return;
+                }
+                if (appended)
+                {
                     lock (gate)
                     {
                         stalled.Remove(session.Id);
                         reportedStall.Remove(session.Id);
                     }
-                }
-                catch (SessionPersistenceException error) when (IsStall(error))
-                {
-                    Stall(ctx, stalled, reportedStall, session.Id, error);
-                    return;
-                }
-                catch (SessionPersistenceException error) when (IsTerminal(error))
-                {
-                    lock (gate)
-                        handles.Remove(session.Id);
-                    CloseFailed(handle);
-                    Latch(ctx, failures, session.Id, error);
-                    return;
                 }
             }
 
@@ -123,10 +173,13 @@ internal static class PersistenceWiring
         {
             ISessionHandle? handle;
             SessionPersistenceException? failure;
+            Lock sessionLock;
+            var session = notification.Session;
             lock (gate)
             {
-                failures.TryGetValue(notification.Session.Id, out failure);
-                handles.TryGetValue(notification.Session.Id, out handle);
+                failures.TryGetValue(session.Id, out failure);
+                handles.TryGetValue(session.Id, out handle);
+                sessionLock = LockForSession(session.Id);
             }
             // 落盘已经报废: 把原因抛给结束这一轮的人, 不让这一轮看起来正常结束。
             if (failure is not null)
@@ -134,40 +187,68 @@ internal static class PersistenceWiring
             if (handle is null)
                 return;
             // 受阻过(写租约在别人手里): 这一次落盘就是收回写权的机会 —— 收回来了就把这一整段补上。
-            try
+            SessionPersistenceException? stallError = null;
+            lock (sessionLock)
             {
-                handle.Flush();
-
+                try
+                {
+                    if (handle is BufferedSessionHandle buffered)
+                    {
+                        var cursor = buffered.ExpectedNextSeq;
+                        if (session.Seq > cursor)
+                            handle.Append([.. session.SnapshotEvents(cursor, session.Seq)]);
+                    }
+                    handle.Flush();
+                }
+                catch (SessionPersistenceException error) when (IsStall(error))
+                {
+                    stallError = error;
+                }
             }
-            catch (SessionPersistenceException error) when (IsStall(error))
+            if (stallError is not null)
             {
                 // 记下状态(只报一次), 再把原因交给结束这一轮的人: 事件仍在缓冲里, 不会丢。
-                Stall(ctx, stalled, reportedStall, notification.Session.Id, error);
-                throw;
+                Stall(ctx, gate, stalled, reportedStall, session.Id, stallError);
+                ExceptionDispatchInfo.Capture(stallError).Throw();
             }
             lock (gate)
             {
-                stalled.Remove(notification.Session.Id);
-                reportedStall.Remove(notification.Session.Id);
+                stalled.Remove(session.Id);
+                reportedStall.Remove(session.Id);
             }
             // 折叠检查点: 折过一个读页边界才写一次(摊到 4096 条事件上是 0.2µs/条)。
-            if (notification.Session.FoldSnapshotIfDue() is { } fold)
-                persistence.SaveSurfaceFold(notification.Session.Id, fold);
+            if (session.FoldSnapshotIfDue() is { } fold)
+                persistence.SaveSurfaceFold(session.Id, fold);
         });
 
         var disposed = ctx.On<SessionDisposedNotification>(notification =>
         {
             ISessionHandle? handle;
+            Lock sessionLock;
+            var session = notification.Session;
             lock (gate)
-                handles.Remove(notification.Session.Id, out handle);
+            {
+                handles.Remove(session.Id, out handle);
+                sessionLock = LockForSession(session.Id);
+                sessionLocks.Remove(session.Id);
+            }
             if (handle is null)
                 return;
             // 先把尾部落盘再写检查点: 检查点只能描述已落盘的事件, 反过来顺序时库里那一条(恢复补的收尾事件)
             // 还在缓冲里, 库后端会整份拒收 —— 于是每次关闭都白折一遍。
-            handle.Flush();
+            lock (sessionLock)
+            {
+                if (handle is BufferedSessionHandle buffered)
+                {
+                    var cursor = buffered.ExpectedNextSeq;
+                    if (session.Seq > cursor)
+                        handle.Append([.. session.SnapshotEvents(cursor, session.Seq)]);
+                }
+                handle.Flush();
+            }
             // 收尾时补写一次检查点: 最后一个不满页也盖上, 下次打开直接从它的末尾接着折。
-            if (notification.Session.FoldSnapshotOnClose() is { } fold)
-                persistence.SaveSurfaceFold(notification.Session.Id, fold);
+            if (session.FoldSnapshotOnClose() is { } fold)
+                persistence.SaveSurfaceFold(session.Id, fold);
             // 关闭放在锁外: Close 会回调本类释放句柄登记, 持锁关闭等于把锁交给被调方。
             handle.Close();
         });
@@ -192,13 +273,15 @@ internal static class PersistenceWiring
         => error is SessionWriteBusyException or SessionNumberStaleException;
 
     /** 记下"暂时写不进去", 只报一次: 之后每次落盘都会重试, 成功就自动恢复。 */
-    private static void Stall(Context ctx, Dictionary<SessionId, SessionPersistenceException> stalled,
+    private static void Stall(Context ctx, Lock gate, Dictionary<SessionId, SessionPersistenceException> stalled,
         HashSet<SessionId> reported, SessionId id, SessionPersistenceException error)
     {
-        lock (stalled)
+        lock (gate)
+        {
             stalled[id] = error;
-        if (!reported.Add(id))
-            return;
+            if (!reported.Add(id))
+                return;
+        }
         ctx.LoggerFor("sessionPersistence").Warn(
             $"session \"{id}\": the write ticket is held by another writer right now, events are buffered and will be written once it frees up: {error.Message}");
     }
@@ -251,10 +334,10 @@ internal static class PersistenceWiring
         var handle = persistence.Create(session.Header, session.InheritedEventCount);
         handle.TailSource = from => [.. session.SnapshotEvents(from)];
         handle.RebaseSource = session.RebaseUnsaved;
-        session.AttachSequencer(handle.Sequencer);
         var seed = session.SnapshotEvents();
         if (seed.Count > 0)
             handle.Append(seed);
+        session.AttachSequencer(handle.Sequencer);
         return handle;
     }
 
@@ -268,9 +351,9 @@ internal static class PersistenceWiring
         // 落盘一旦落后, 句柄靠这句话把缺的那一段整段补回来(见 TryAlignToDiskLocked)。
         handle.TailSource = from => [.. session.SnapshotEvents(from)];
         handle.RebaseSource = session.RebaseUnsaved;
-        session.AttachSequencer(handle.Sequencer);
         if (ownCount > storedCount)
             handle.Append([.. session.SnapshotEvents(session.InheritedEventCount + storedCount)]);
+        session.AttachSequencer(handle.Sequencer);
         return handle;
     }
 

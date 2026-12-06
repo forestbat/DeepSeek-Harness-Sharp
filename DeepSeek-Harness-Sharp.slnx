@@ -21,9 +21,11 @@
     
     <Project Path="src/Dsh.Board/Dsh.Board.csproj" />
         <Project Path="src/Dsh.Agent/Dsh.Agent.csproj" />
-<Project Path="src/Dsh.Boot/Dsh.Boot.csproj" />
+    <Project Path="src/Dsh.Boot/Dsh.Boot.csproj" />
+    <Project Path="src/Dsh.Channels/Dsh.Channels.csproj" />
     <Project Path="src/Dsh.Checkpoints/Dsh.Checkpoints.csproj" />
     <Project Path="src/Dsh.Checkpoints.Contracts/Dsh.Checkpoints.Contracts.csproj" />
+    <Project Path="src/Dsh.Collab/Dsh.Collab.csproj" />
     <Project Path="src/Dsh.Compaction/Dsh.Compaction.csproj" />
     <Project Path="src/Dsh.Core/Dsh.Core.csproj" />
     <Project Path="src/Dsh.CSharpRepl/Dsh.CSharpRepl.csproj" />
@@ -47,6 +49,8 @@
     <Project Path="src/Dsh.Llm.OpenAi/Dsh.Llm.OpenAi.csproj" />
     <Project Path="src/Dsh.Llm/Dsh.Llm.csproj" />
     <Project Path="src/Dsh.Lsp/Dsh.Lsp.csproj" />
+    <Project Path="src/Dsh.Fabric/Dsh.Fabric.csproj" />
+    <Project Path="src/Dsh.Fabric.Tools/Dsh.Fabric.Tools.csproj" />
     <Project Path="src/Dsh.Lsp.CSharp/Dsh.Lsp.CSharp.csproj" />
     <Project Path="src/Dsh.Lsp.Python/Dsh.Lsp.Python.csproj" />
     <Project Path="src/Dsh.Lsp.TypeScript/Dsh.Lsp.TypeScript.csproj" />
@@ -54,9 +58,7 @@
     <Project Path="src/Dsh.Lsp.Java/Dsh.Lsp.Java.csproj" />
     <Project Path="src/Dsh.Lsp.Clang/Dsh.Lsp.Clang.csproj" />
     <Project Path="src/Dsh.Lsp.PowerShell/Dsh.Lsp.PowerShell.csproj" />
-  <Project Path="src/Dsh.Lsp.Swift/Dsh.Lsp.Swift.csproj" />
-    <Project Path="src/Dsh.Ma2a/Dsh.Ma2a.csproj" />
-    <Project Path="src/Dsh.Ma2a.Tools/Dsh.Ma2a.Tools.csproj" />
+    <Project Path="src/Dsh.Lsp.Swift/Dsh.Lsp.Swift.csproj" />
     <Project Path="src/Dsh.Mcp/Dsh.Mcp.csproj" />
     <Project Path="src/Dsh.Memory/Dsh.Memory.csproj" />
     <Project Path="src/Dsh.Notifications/Dsh.Notifications.csproj" />
@@ -102,9 +104,9 @@
     <Project Path="tests/Dsh.ManagedPluginSample/Dsh.ManagedPluginSample.csproj" />
     <Project Path="tests/Dsh.SandboxPluginSample/Dsh.SandboxPluginSample.csproj" />
     <Project Path="tests/Dsh.McpResourceServerSample/Dsh.McpResourceServerSample.csproj" />
-    <Project Path="tests/Dsh.Ma2a.Tests/Dsh.Ma2a.Tests.csproj" />
-    <Project Path="tests/Dsh.Ma2a.ToolTests/Dsh.Ma2a.ToolTests.csproj" />
-    <Project Path="tests/Dsh.Ma2a.Integration/Dsh.Ma2a.Integration.csproj" />
+    <Project Path="tests/Dsh.Fabric.Tests/Dsh.Fabric.Tests.csproj" />
+    <Project Path="tests/Dsh.Fabric.ToolTests/Dsh.Fabric.ToolTests.csproj" />
+    <Project Path="tests/Dsh.Fabric.Integration/Dsh.Fabric.Integration.csproj" />
     <Project Path="tests/Dsh.Tests/Dsh.Tests.csproj" />
   </Folder>
   <Folder Name="/templates/">

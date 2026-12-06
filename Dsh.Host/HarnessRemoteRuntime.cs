@@ -13,6 +13,7 @@ namespace Dsh.Host;
 internal sealed class HarnessRemoteRuntime(HarnessApp app, HostSessionRegistry sessions, HostPendingDecisions pending, HarnessSessionTracker tracker)
 {
     private readonly ConcurrentDictionary<string, AgentHandle> _handles = new(StringComparer.Ordinal);
+    private IDisposable? _acpExecutionRegistration;
     /** 会话级 provider 绑定: 客户端随请求带来的 endpoint/key 只作用于它自己的会话。 */
     private readonly ConcurrentDictionary<(string SessionId, string Provider), IDisposable> _sessionProviders = [];
     /** 已投递规格的摘要: 每条消息都会重新投递凭据, 规格没变时不该重建适配器。 */
@@ -92,8 +93,18 @@ internal sealed class HarnessRemoteRuntime(HarnessApp app, HostSessionRegistry s
             handle.Dispose.Dispose();
     }
 
+    internal void RegisterAcpExecutionBackend(ExternalAgentSessions agents)
+    {
+        if (_acpExecutionRegistration is not null)
+            return;
+        if (app.Ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName, strict: false) is { } router)
+            _acpExecutionRegistration = router.RegisterBackend(new AcpAgentExecutionBackend(agents, sessions));
+    }
+
     internal void DisposeHandles()
     {
+        _acpExecutionRegistration?.Dispose();
+        _acpExecutionRegistration = null;
         foreach (var handle in _handles.Values)
             handle.Dispose.Dispose();
         _handles.Clear();

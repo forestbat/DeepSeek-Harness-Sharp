@@ -97,28 +97,48 @@ jobs:
           fi
           sudo mkdir -p /run/sshd
 
+      - name: Download the required iroh-c-ffi native library built for this run
+        uses: actions/download-artifact@v4
+        with:
+          name: iroh-c-ffi-${{ inputs.os }}
+          path: artifacts
+
+      - name: Extract the required iroh-c-ffi native library
+        shell: pwsh
+        run: |
+          if (-not (Test-Path artifacts/iroh-c-ffi-component.tar)) {
+            throw 'Missing artifacts/iroh-c-ffi-component.tar'
+          }
+          New-Item -ItemType Directory -Force artifacts/iroh-c-ffi | Out-Null
+          $tar = if ($IsWindows) { Join-Path ([Environment]::GetFolderPath('System')) 'tar.exe' } else { 'tar' }
+          & $tar -xf artifacts/iroh-c-ffi-component.tar -C artifacts/iroh-c-ffi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Build tests (Debug, plugin fixtures and fault probe)
         id: build_tests
         run: >
           dotnet build tests/Dsh.Tests/Dsh.Tests.csproj -c Debug --nologo
           -p:DshNativeCompiler=${{ inputs.native-cc }}
+          -p:DshRequireIrohCFfi=true
 
       - name: Verify native multi-machine protocol and tool permissions
         if: inputs.quick-cohort == 'all' || inputs.quick-cohort == 'a-m'
         shell: bash
         run: |
           set -euo pipefail
-          dotnet build tests/Dsh.Ma2a.Tests/Dsh.Ma2a.Tests.csproj -c Debug -m:1 --nologo
-          MA2A_ARGS=(-failSkips)
+          dotnet build tests/Dsh.Fabric.Tests/Dsh.Fabric.Tests.csproj -c Debug -m:1 --nologo -p:DshRequireIrohCFfi=true
+          FABRIC_ARGS=(-failSkips)
           if [[ "$RUNNER_OS" == "Windows" ]]; then
-            MA2A_ARGS+=(-trait- "Platform=UnixOnly")
+            FABRIC_ARGS+=(-trait- "Platform=UnixOnly")
           else
-            MA2A_ARGS+=(-trait- "Platform=WindowsOnly")
+            FABRIC_ARGS+=(-trait- "Platform=WindowsOnly")
           fi
-          dotnet tests/Dsh.Ma2a.Tests/bin/Debug/net11.0/Dsh.Ma2a.Tests.dll "${MA2A_ARGS[@]}"
-          dotnet build tests/Dsh.Ma2a.ToolTests/Dsh.Ma2a.ToolTests.csproj -c Debug -m:1 --nologo
-          dotnet tests/Dsh.Ma2a.ToolTests/bin/Debug/net11.0/Dsh.Ma2a.ToolTests.dll -failSkips
-          dotnet build tests/Dsh.Ma2a.Integration/Dsh.Ma2a.Integration.csproj -c Debug -m:1 --nologo
+          dotnet tests/Dsh.Fabric.Tests/bin/Debug/net11.0/Dsh.Fabric.Tests.dll "${FABRIC_ARGS[@]}"
+          dotnet build tests/Dsh.Fabric.ToolTests/Dsh.Fabric.ToolTests.csproj -c Debug -m:1 --nologo -p:DshRequireIrohCFfi=true
+          dotnet tests/Dsh.Fabric.ToolTests/bin/Debug/net11.0/Dsh.Fabric.ToolTests.dll -failSkips
+          dotnet build tests/Dsh.Fabric.Integration/Dsh.Fabric.Integration.csproj -c Debug -m:1 --nologo -p:DshRequireIrohCFfi=true
+          trap 'rm -rf m' EXIT
+          dotnet tests/Dsh.Fabric.Integration/bin/Debug/net11.0/Dsh.Fabric.Integration.dll
 
       - name: Start a standalone PTY daemon from the current build
         shell: bash

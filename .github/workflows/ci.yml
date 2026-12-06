@@ -6,7 +6,8 @@ name: 构建校验
 # 作业划分只有三类, 不再按"每个平台各写一份":
 #   - 测试：platform × quick 分片的一个矩阵(见 ci-tests.yml);
 #   - 发布校验：AOT(只在 PR 上跑), 以及独立的 Android APK;
-#   - 真实 Iroh 测试夹具与端到端：可选组件, 准备或执行失败只提示, 不阻塞任何测试与发布。
+#   - 原生 Iroh C FFI 依赖（iroh-c-ffi-fixture）：随产物打包的必选原生库;
+#   - 真实 SSH-over-Iroh 测试夹具与端到端（iroh-fixture / iroh-e2e）：可选组件, 准备或执行失败只提示, 不阻塞任何测试与发布。
 #
 # 哪些作业跑不跑由 GitHub 自己的机制决定: 纯文档改动靠 paths-ignore 跳过整个工作流,
 # AOT 靠 event_name 判定。不再另写一份"根据改动路径选作业"的脚本 —— 那份脚本的规则
@@ -130,6 +131,71 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  iroh-c-ffi-fixture:
+    name: 构建 Iroh C FFI 原生库（${{ matrix.rid }}）
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rid: win-x64
+          - os: ubuntu-latest
+            rid: linux-x64
+          - os: macos-latest
+            rid: osx-arm64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.number) || github.sha }}
+          fetch-depth: 0
+      - name: 校验检出提交包含当前 PR head
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: git merge-base --is-ancestor "$EXPECTED_HEAD_SHA" HEAD
+      - name: 缓存固定源码构建的 iroh-c-ffi
+        id: iroh-ffi-cache
+        uses: actions/cache@v4
+        with:
+          path: artifacts/iroh-c-ffi-component.tar
+          key: iroh-c-ffi-test-tar-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-iroh-c-ffi.*', 'scripts/iroh-c-ffi-remote-id.patch', 'scripts/iroh-c-ffi.NOTICE.txt') }}
+      - name: 解包已缓存的 FFI 组件
+        if: steps.iroh-ffi-cache.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force artifacts/iroh-c-ffi | Out-Null
+          $tar = if ($IsWindows) { Join-Path ([Environment]::GetFolderPath('System')) 'tar.exe' } else { 'tar' }
+          & $tar -xf artifacts/iroh-c-ffi-component.tar -C artifacts/iroh-c-ffi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: 构建固定源码的 Iroh C FFI 组件
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            pwsh -NoProfile -File scripts/fetch-iroh-c-ffi.ps1 -Rid "${{ matrix.rid }}"
+          else
+            bash scripts/fetch-iroh-c-ffi.sh "${{ matrix.rid }}"
+          fi
+      - name: 打包 Iroh C FFI 组件
+        shell: pwsh
+        run: |
+          $rid = '${{ matrix.rid }}'
+          $files = @(Get-ChildItem -LiteralPath "artifacts/iroh-c-ffi/$rid" -File |
+            Where-Object { $_.Name -notin @('source.tar.gz', '.acquire.lock') } |
+            ForEach-Object { "$rid/$($_.Name)" })
+          $tar = if ($IsWindows) { Join-Path ([Environment]::GetFolderPath('System')) 'tar.exe' } else { 'tar' }
+          & $tar -cf artifacts/iroh-c-ffi-component.tar -C artifacts/iroh-c-ffi @files
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iroh-c-ffi-${{ matrix.os }}
+          path: artifacts/iroh-c-ffi-component.tar
+          if-no-files-found: error
+          retention-days: 7
+
   # 真实 iroh 端到端是可选校验: iroh-ssh 是可选依赖, 夹具缺失时用例自行跳过,
   # 作业失败、超时或被取消都不进入必需校验列表, 也不会拖住 quick 分片。
   # 只有 Linux: 真实 SSH 端到端依赖 POSIX sshd(/usr/sbin/sshd), Windows 上只会全数跳过;
@@ -226,9 +292,10 @@ jobs:
 
   # quick 按类名切成三片并行: 整包在一个作业里会超过 25 分钟的作业上限。
   # 片名只说"跑哪些类", 不再用 remainder/rest 这类同义反复的叫法。
-  # 这里不依赖 iroh 夹具: 可选依赖的准备进度不该拖住任何必需校验。
+  # 这里仅依赖必选的 iroh-c-ffi-fixture, 不依赖可选的 iroh-ssh 测试夹具。
   test-quick:
     name: 测试（${{ matrix.platform.os }}，quick-${{ matrix.cohort }}）
+    needs: [iroh-c-ffi-fixture]
     strategy:
       fail-fast: false
       matrix:
@@ -252,6 +319,7 @@ jobs:
 
   aot:
     name: AOT 构建（${{ matrix.rid }}）
+    needs: [iroh-c-ffi-fixture]
     # AOT 一次要跑几十分钟, 只给 PR 与手动运行, master 推送不跑:
     # 合入之后由 master 那次的测试结果把关, 不必再花同样的时间重建发布档。
     if: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.aot) }}
@@ -279,7 +347,7 @@ jobs:
 
   result:
     name: CI 结果
-    needs: [validate, iroh-fixture, test-quick, aot, android]
+    needs: [validate, iroh-fixture, iroh-c-ffi-fixture, test-quick, aot, android]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -292,16 +360,17 @@ jobs:
           AOT: ${{ needs.aot.result }}
           ANDROID: ${{ needs.android.result }}
           IROH: ${{ needs.iroh-fixture.result }}
+          IROH_FFI: ${{ needs.iroh-c-ffi-fixture.result }}
         run: |
           set -euo pipefail
-          # 这个列表就是"必需校验"的全部: 真实 Iroh 夹具与端到端是可选的, 单独判定, 只提示不判红。
+          # 这个列表就是"必需校验"的全部: iroh-c-ffi-fixture 已进入必需校验, 真实 SSH-over-Iroh 夹具与端到端仍是可选的。
           failed=""
-          for state in "$VALIDATE" "$QUICK" "$AOT" "$ANDROID"; do
+          for state in "$VALIDATE" "$IROH_FFI" "$QUICK" "$AOT" "$ANDROID"; do
             case "$state" in
               failure|cancelled) failed="$failed $state" ;;
             esac
           done
-          echo "必需校验: 工作流校验=$VALIDATE 测试=$QUICK AOT=$AOT APK=$ANDROID | iroh-fixture: $IROH"
+          echo "必需校验: 工作流校验=$VALIDATE iroh-c-ffi=$IROH_FFI 测试=$QUICK AOT=$AOT APK=$ANDROID | 可选 iroh-fixture: $IROH"
           if [ "$IROH" = "failure" ]; then
             echo "::warning::真实 Iroh 测试夹具准备失败; 依赖它的用例已跳过, 不判红"
           fi

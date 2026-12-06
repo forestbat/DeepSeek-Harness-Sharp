@@ -806,6 +806,9 @@ public sealed class A2aRemoteSettings
     [YamlMember(Alias = "url")]
     public string? Url { get; set; }
 
+    [YamlMember(Alias = "rpc_url")]
+    public string? RpcUrl { get; set; }
+
     [YamlMember(Alias = "token")]
     public string? Token { get; set; }
 
