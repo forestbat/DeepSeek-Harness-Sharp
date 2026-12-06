@@ -192,6 +192,7 @@ internal sealed class FabricLocalServer(
                     ["runtime_version"] = FabricProtocolConstants.RuntimeVersion,
                     ["online"] = true,
                     ["runtime_boot_id"] = state.RuntimeBootId,
+                    ["transport"] = state.BuildTransportJson(),
                 }, cancellationToken).ConfigureAwait(false),
 
                 "endpoint_info" => await HandleEndpointInfoAsync(cancellationToken).ConfigureAwait(false),
@@ -327,7 +328,8 @@ internal sealed class FabricLocalServer(
             }
             catch
             {
-                _serviceConnections.TryRemove(new KeyValuePair<string, IFabricPeerConnection>(targetId, conn));
+                if (_serviceConnections.TryRemove(new KeyValuePair<string, IFabricPeerConnection>(targetId, conn)))
+                    await conn.DisposeAsync().ConfigureAwait(false);
                 conn = await GetOrConnectServiceAsync(targetId, cancellationToken).ConfigureAwait(false);
                 bi = await conn.OpenBiAsync(cancellationToken).ConfigureAwait(false);
             }
@@ -399,15 +401,25 @@ internal sealed class FabricLocalServer(
 
     private async Task<IFabricPeerConnection> GetOrConnectServiceAsync(string targetEndpointId, CancellationToken cancellationToken)
     {
-        if (_serviceConnections.TryGetValue(targetEndpointId, out var cached) && cached.IsValid)
-            return cached;
+        if (_serviceConnections.TryGetValue(targetEndpointId, out var cached))
+        {
+            if (cached.IsValid)
+                return cached;
+            if (_serviceConnections.TryRemove(new KeyValuePair<string, IFabricPeerConnection>(targetEndpointId, cached)))
+                await cached.DisposeAsync().ConfigureAwait(false);
+        }
 
         var gate = _connectGates.GetOrAdd(targetEndpointId, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_serviceConnections.TryGetValue(targetEndpointId, out cached) && cached.IsValid)
-                return cached;
+            if (_serviceConnections.TryGetValue(targetEndpointId, out cached))
+            {
+                if (cached.IsValid)
+                    return cached;
+                if (_serviceConnections.TryRemove(new KeyValuePair<string, IFabricPeerConnection>(targetEndpointId, cached)))
+                    await cached.DisposeAsync().ConfigureAwait(false);
+            }
 
             var peerTarget = await state.ResolvePeerAddressAsync(targetEndpointId, cancellationToken).ConfigureAwait(false) ?? targetEndpointId;
             var conn = await endpoint.ConnectAsync(peerTarget, FabricProtocolConstants.ServiceAlpn, cancellationToken).ConfigureAwait(false);
@@ -431,6 +443,7 @@ internal sealed class FabricLocalServer(
             ["runtime_version"] = FabricProtocolConstants.RuntimeVersion,
             ["online"] = true,
             ["ticket"] = ticket,
+            ["transport"] = state.BuildTransportJson(),
         }, ct).ConfigureAwait(false);
     }
 
