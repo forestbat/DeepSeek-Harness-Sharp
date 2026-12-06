@@ -75,7 +75,15 @@ public class BoardTests
         public void Dispose() => _tools.Dispose();
     }
 
-    private static Task<JsonElement> Post(Fixture fixture, IAgent agent, string callId, string to, string type, string body, string? replyTo = null)
+    private static Task<JsonElement> Post(
+        Fixture fixture,
+        IAgent agent,
+        string callId,
+        string to,
+        string type,
+        string body,
+        string? replyTo = null,
+        string? boardId = null)
     {
         var args = new JsonObject
         {
@@ -85,6 +93,8 @@ public class BoardTests
         };
         if (replyTo is not null)
             args["reply_to"] = replyTo;
+        if (boardId is not null)
+            args["board_id"] = boardId;
         return Execute(fixture, agent, callId, BoardTools.PostToolName, args);
     }
 
@@ -252,12 +262,179 @@ public class BoardTests
         Assert.Equal(0, after.GetProperty("claims").GetArrayLength());
     }
 
-    private static Task<JsonElement> Claim(Fixture fixture, IAgent agent, string callId, string path, int start, int end, string intent)
-        => Execute(fixture, agent, callId, BoardTools.ClaimToolName, new JsonObject
+    [Fact]
+    public async Task ExplicitTeamBoardId_SharesAcrossIndependentRootAgents()
+    {
+        using var fixture = new Fixture();
+        var rootA = await fixture.CreateMain("session-team-root-a");
+        var rootB = await fixture.CreateMain("session-team-root-b");
+
+        await Post(fixture, rootA, "call-default-a", "ALL", "INFO", "private to rootA");
+        var defaultReadB = await Execute(fixture, rootB, "call-default-read-b", BoardTools.ReadToolName, new JsonObject());
+        Assert.Empty(defaultReadB.GetProperty("messages").EnumerateArray());
+
+        var teamPost = await Post(
+            fixture, rootA, "call-team-post-1", rootB.Id.Value, "ASK", "can rootB verify parser?", boardId: "team-alpha");
+        Assert.Equal(1, teamPost.GetProperty("seq").GetInt64());
+
+        var teamReadB = await Execute(fixture, rootB, "call-team-read-b1", BoardTools.ReadToolName,
+            new JsonObject { ["board_id"] = "team-alpha" });
+        var msg = Assert.Single(teamReadB.GetProperty("messages").EnumerateArray());
+        Assert.Equal(rootA.Id.Value, msg.GetProperty("from").GetString());
+        Assert.Equal(rootB.Id.Value, msg.GetProperty("to").GetString());
+        Assert.Equal("can rootB verify parser?", msg.GetProperty("body").GetString());
+        Assert.Equal(1, teamReadB.GetProperty("cursor").GetInt64());
+
+        var participants = teamReadB.GetProperty("participants").EnumerateArray().Select(row => row.GetString()).ToList();
+        Assert.Contains(rootA.Id.Value, participants);
+        Assert.Contains(rootB.Id.Value, participants);
+        Assert.DoesNotContain("main", participants);
+
+        var teamReadBIncremental = await Execute(fixture, rootB, "call-team-read-b2", BoardTools.ReadToolName,
+            new JsonObject { ["board_id"] = "team-alpha", ["since"] = 1 });
+        Assert.Empty(teamReadBIncremental.GetProperty("messages").EnumerateArray());
+
+        var otherBoardRead = await Execute(fixture, rootB, "call-other-board-read", BoardTools.ReadToolName,
+            new JsonObject { ["board_id"] = "team-beta" });
+        Assert.Empty(otherBoardRead.GetProperty("messages").EnumerateArray());
+        var betaParticipants = otherBoardRead.GetProperty("participants").EnumerateArray().Select(row => row.GetString()).ToList();
+        Assert.Equal([rootB.Id.Value], betaParticipants);
+
+        var claimA = await Claim(fixture, rootA, "call-team-claim-a", "src/shared.cs", 10, 25, "refactor", boardId: "team-alpha");
+        var claimB = await Claim(fixture, rootB, "call-team-claim-b", "src/shared.cs", 20, 30, "fix bug", boardId: "team-alpha");
+        var conflict = Assert.Single(claimB.GetProperty("conflicts").EnumerateArray());
+        Assert.Equal(rootA.Id.Value, conflict.GetProperty("owner").GetString());
+
+        var released = await Execute(fixture, rootA, "call-team-release-a", BoardTools.ReleaseToolName,
+            new JsonObject { ["claim_id"] = claimA.GetProperty("claim_id").GetString(), ["board_id"] = "team-alpha" });
+        Assert.Equal(1, released.GetProperty("released").GetInt32());
+
+        var claimBAgain = await Claim(fixture, rootB, "call-team-claim-b2", "src/shared.cs", 10, 15, "safe now", boardId: "team-alpha");
+        Assert.Empty(claimBAgain.GetProperty("conflicts").EnumerateArray());
+
+        await Post(fixture, rootA, "call-team-post-2", "ALL", "INFO", "done with lines 10-25", boardId: "team-alpha");
+        var noticed = Assert.IsType<ToolExecutionResult.Success>(
+            await ExecuteRaw(fixture, rootB, "call-team-echo-1", "echo", new JsonObject()));
+        Assert.Contains(noticed.Content.OfType<TextBlock>(), block => block.Text.Contains("shared-board-notice"));
+
+        var quiet = Assert.IsType<ToolExecutionResult.Success>(
+            await ExecuteRaw(fixture, rootB, "call-team-echo-2", "echo", new JsonObject()));
+        Assert.DoesNotContain(quiet.Content.OfType<TextBlock>(), block => block.Text.Contains("shared-board-notice"));
+    }
+
+    [Fact]
+    public async Task Notifier_ConcurrentPostsAndToolExecutions_UpdateCursorsSafely()
+    {
+        const int workerCount = 16;
+        var ct = TestContext.Current.CancellationToken;
+        using var fixture = new Fixture();
+        var main = await fixture.CreateMain("session-concurrent-main");
+        var child = fixture.CreateChild(main, "session-concurrent-child");
+        var teamPeer = await fixture.CreateMain("session-concurrent-peer");
+
+        // Join explicit board before concurrent tool executions so BoardNotifier tracks both boards.
+        await Execute(fixture, main, "call-join-team", BoardTools.ReadToolName,
+            new JsonObject { ["board_id"] = "team-concurrent" });
+        await Post(fixture, child, "call-init-default", "main", "INFO", "initial default notice");
+        await Post(fixture, teamPeer, "call-init-team", "ALL", "INFO", "initial team notice", boardId: "team-concurrent");
+
+        using var barrier = new Barrier(workerCount);
+        var tasks = Enumerable.Range(0, workerCount).Select(index => Task.Run(async () =>
+        {
+            barrier.SignalAndWait(ct);
+            if (index % 2 == 0)
+                await Post(fixture, child, $"call-conc-default-{index}", "main", "INFO", $"default-{index}");
+            if (index % 3 == 0)
+                await Post(fixture, teamPeer, $"call-conc-team-{index}", "ALL", "INFO", $"team-{index}", boardId: "team-concurrent");
+            return await ExecuteRaw(fixture, main, $"call-conc-echo-{index}", "echo", new JsonObject());
+        }, ct)).ToArray();
+
+        var results = await Task.WhenAll(tasks);
+        Assert.All(results, result => Assert.IsType<ToolExecutionResult.Success>(result));
+        var noticeCount = results
+            .OfType<ToolExecutionResult.Success>()
+            .Count(s => s.Content.Any(b => b is TextBlock tb && tb.Text.Contains("<shared-board-notice>", StringComparison.Ordinal)));
+        Assert.True(noticeCount >= 1);
+
+        // Drain any remaining pending notice, then confirm cursor stays caught up without spurious notices.
+        _ = Assert.IsType<ToolExecutionResult.Success>(await ExecuteRaw(fixture, main, "call-conc-drain", "echo", new JsonObject()));
+        var quiet = Assert.IsType<ToolExecutionResult.Success>(await ExecuteRaw(fixture, main, "call-conc-quiet", "echo", new JsonObject()));
+        Assert.DoesNotContain(quiet.Content.OfType<TextBlock>(), block => block.Text.Contains("<shared-board-notice>", StringComparison.Ordinal));
+
+        // Subsequent post must still trigger a notice, proving cursor never overshot.
+        await Post(fixture, teamPeer, "call-conc-after", "ALL", "INFO", "follow-up after concurrent batch", boardId: "team-concurrent");
+        var followUp = Assert.IsType<ToolExecutionResult.Success>(await ExecuteRaw(fixture, main, "call-conc-followup", "echo", new JsonObject()));
+        Assert.Contains(followUp.Content.OfType<TextBlock>(), block => block.Text.Contains("<shared-board-notice>", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ExplicitBoard_EdgeCases_WhitespaceFallbackTrimAndIdempotency()
+    {
+        using var fixture = new Fixture();
+        var rootA = await fixture.CreateMain("session-edge-a");
+        var rootB = await fixture.CreateMain("session-edge-b");
+
+        // Whitespace board_id falls back to the caller's default lineage board.
+        var fallbackPost = await Post(fixture, rootA, "call-ws-fallback", "ALL", "INFO", "default via whitespace", boardId: "   ");
+        var defaultReadA = await Execute(fixture, rootA, "call-ws-read-a", BoardTools.ReadToolName, new JsonObject());
+        Assert.Single(defaultReadA.GetProperty("messages").EnumerateArray());
+        var defaultReadB = await Execute(fixture, rootB, "call-ws-read-b", BoardTools.ReadToolName, new JsonObject());
+        Assert.Empty(defaultReadB.GetProperty("messages").EnumerateArray());
+
+        // Surrounding whitespace on an explicit board_id is trimmed consistently.
+        await Post(fixture, rootA, "call-trim-post", "ALL", "INFO", "trimmed team board", boardId: "  team-trim  ");
+        var trimReadB = await Execute(fixture, rootB, "call-trim-read", BoardTools.ReadToolName,
+            new JsonObject { ["board_id"] = "team-trim" });
+        Assert.Single(trimReadB.GetProperty("messages").EnumerateArray());
+
+        // Idempotency is scoped per board_id.
+        var first = await Post(fixture, rootA, "call-idem-shared", "ALL", "RESULT", "alpha", boardId: "team-idem-1");
+        var retry = await Post(fixture, rootA, "call-idem-shared", "ALL", "RESULT", "alpha", boardId: "team-idem-1");
+        Assert.Equal(first.GetProperty("id").GetString(), retry.GetProperty("id").GetString());
+
+        var sameCallDifferentBoard = await Post(fixture, rootA, "call-idem-shared", "ALL", "RESULT", "alpha", boardId: "team-idem-2");
+        Assert.NotEqual(first.GetProperty("id").GetString(), sameCallDifferentBoard.GetProperty("id").GetString());
+
+        var conflict = await ExecuteRaw(fixture, rootA, "call-idem-shared", BoardTools.PostToolName,
+            new JsonObject { ["to"] = "ALL", ["type"] = "RESULT", ["body"] = "changed", ["board_id"] = "team-idem-1" });
+        Assert.Equal(BoardErrorCodes.Conflict, Assert.IsType<ToolExecutionResult.Failure>(conflict).Error.Info?.Code);
+
+        // Cross-board reply_to and self-addressed posts are rejected.
+        var crossReply = await ExecuteRaw(fixture, rootB, "call-cross-reply", BoardTools.PostToolName,
+            new JsonObject
+            {
+                ["to"] = "ALL",
+                ["type"] = "INFO",
+                ["body"] = "bad reply",
+                ["reply_to"] = fallbackPost.GetProperty("id").GetString(),
+                ["board_id"] = "team-trim",
+            });
+        Assert.Equal(BoardErrorCodes.UnknownReference, Assert.IsType<ToolExecutionResult.Failure>(crossReply).Error.Info?.Code);
+
+        var selfPost = await ExecuteRaw(fixture, rootA, "call-self-explicit", BoardTools.PostToolName,
+            new JsonObject { ["to"] = rootA.Id.Value, ["type"] = "INFO", ["body"] = "self", ["board_id"] = "team-trim" });
+        Assert.Equal(BoardErrorCodes.InvalidMessage, Assert.IsType<ToolExecutionResult.Failure>(selfPost).Error.Info?.Code);
+    }
+
+    private static Task<JsonElement> Claim(
+        Fixture fixture,
+        IAgent agent,
+        string callId,
+        string path,
+        int start,
+        int end,
+        string intent,
+        string? boardId = null)
+    {
+        var args = new JsonObject
         {
             ["path"] = path,
             ["start_line"] = start,
             ["end_line"] = end,
             ["intent"] = intent,
-        });
+        };
+        if (boardId is not null)
+            args["board_id"] = boardId;
+        return Execute(fixture, agent, callId, BoardTools.ClaimToolName, args);
+    }
 }
