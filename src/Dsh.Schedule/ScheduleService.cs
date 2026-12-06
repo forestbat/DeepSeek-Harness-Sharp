@@ -291,10 +291,14 @@ public sealed class ScheduleService : Service, IDisposable
             }
             if (earliestAttempt is not { } nextAt)
             {
-                _indexTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+                if (WakeIndex.IsPersisted)
+                    _indexTimer.Change(ScheduleWakeIndex.MaxRescanInterval, Timeout.InfiniteTimeSpan);
+                else
+                    _indexTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
                 return;
             }
-            var delay = TimeSpan.FromTicks(Math.Clamp((nextAt - Now).Ticks, 0, MaxTimerDelay.Ticks));
+            var maxDelayTicks = Math.Min(MaxTimerDelay.Ticks, ScheduleWakeIndex.MaxRescanInterval.Ticks);
+            var delay = TimeSpan.FromTicks(Math.Clamp((nextAt - Now).Ticks, 0, maxDelayTicks));
             _indexTimer.Change(delay, Timeout.InfiniteTimeSpan);
         }
     }
