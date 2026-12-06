@@ -1,0 +1,73 @@
+{
+  "bundles": {
+    "dsh-recommended": {
+      "name": "Recommended",
+      "desc": "Recommended cross-platform .NET, search, and CLI developer essentials",
+      "items": [
+        "dotnet-sdk",
+        "nuget",
+        "git",
+        "gh",
+        "ripgrep",
+        "fd",
+        "everything",
+        "jq",
+        "curl"
+      ]
+    },
+    "dotnet": {
+      "name": ".NET & NuGet",
+      "desc": ".NET SDK, NuGet CLI, and .NET global tools",
+      "items": [
+        "dotnet-sdk",
+        "nuget",
+        "csharpier",
+        "dotnet-script",
+        "dotnet-outdated"
+      ]
+    },
+    "full": {
+      "name": "Full",
+      "desc": "All default software catalog bundles",
+      "bundles": [
+        "base",
+        "toolchains",
+        "terminal",
+        "editors",
+        "containers"
+      ]
+    },
+    "user": {
+      "name": "User only",
+      "desc": "User-scope developer tools without elevated privileges",
+      "items": [
+        "dotnet-sdk",
+        "csharpier",
+        "dotnet-script",
+        "dotnet-outdated",
+        "rust-toolchain",
+        "cargo-binstall",
+        "go",
+        "fnm",
+        "nodejs",
+        "pipx",
+        "uv",
+        "pixi",
+        "bun",
+        "bat",
+        "fzf",
+        "lazygit",
+        "lsd",
+        "delta",
+        "duf",
+        "dust",
+        "zoxide",
+        "yazi",
+        "neovim",
+        "texlab",
+        "lazydocker",
+        "dive"
+      ]
+    }
+  }
+}

@@ -7,30 +7,29 @@ public static class SoftwareCatalogRegistry
 
     public static IReadOnlyList<string> RecommendedIds { get; } =
     [
-        "codex",
-        "claude",
-        "opencode",
-        "kilo",
-        "nodejs",
-        "uv",
-        "bun",
+        "dotnet-sdk",
+        "nuget",
+        "git",
+        "gh",
         "ripgrep",
         "fd",
-        "gh",
-        "git",
-        "lazygit",
+        "everything",
+        "jq",
+        "curl",
     ];
 
     private static readonly HashSet<string> RecommendedSet = new(RecommendedIds, StringComparer.OrdinalIgnoreCase);
 
     private static readonly IReadOnlyDictionary<string, string> CapabilityMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
     {
-        ["codex"] = "codex",
-        ["claude"] = "claude",
-        ["claude-code"] = "claude",
-        ["opencode"] = "opencode",
-        ["kilo"] = "kilo",
-        ["kilo-code"] = "kilo",
+        ["dotnet"] = "dotnet-sdk",
+        ["dotnet-sdk"] = "dotnet-sdk",
+        ["nuget"] = "nuget",
+        ["csharpier"] = "csharpier",
+        ["dotnet-script"] = "dotnet-script",
+        ["dotnet-outdated"] = "dotnet-outdated",
+        ["es"] = "everything",
+        ["everything"] = "everything",
         ["npx"] = "nodejs",
         ["node"] = "nodejs",
         ["nodejs"] = "nodejs",
@@ -42,8 +41,11 @@ public static class SoftwareCatalogRegistry
         ["rg"] = "ripgrep",
         ["ripgrep"] = "ripgrep",
         ["fd"] = "fd",
+        ["fdfind"] = "fd",
         ["gh"] = "gh",
         ["git"] = "git",
+        ["jq"] = "jq",
+        ["curl"] = "curl",
         ["lazygit"] = "lazygit",
         ["texlab"] = "texlab",
     };

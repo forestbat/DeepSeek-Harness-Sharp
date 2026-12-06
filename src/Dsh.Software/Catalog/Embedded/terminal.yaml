@@ -1,0 +1,180 @@
+# Everyday terminal developer tools.
+
+tools:
+  bat:
+    desc: "cat with syntax highlighting"
+    bins: ["bat", "batcat"]
+    detect:
+      cmd: "bat --version"
+      version: 'bat (\S+)'
+    install:
+      - { method: brew, package: bat, depends: ["homebrew"] }
+      - { method: apt, package: bat }
+      - { method: dnf, package: bat }
+      - { method: pacman, package: bat }
+      - { method: zypper, package: bat }
+      - { method: winget, package: sharkdp.bat, depends: ["winget"] }
+      - { method: scoop, package: bat, depends: ["scoop"] }
+      - { method: choco, package: bat, depends: ["choco"] }
+      - method: github-release
+        repo: "sharkdp/bat"
+        bins: ["bat"]
+        asset:
+          x86_64: "bat-v*-x86_64-unknown-linux-musl.tar.gz"
+          aarch64: "bat-v*-aarch64-unknown-linux-gnu.tar.gz"
+          windows-x86_64: "bat-v*-x86_64-pc-windows-msvc.zip"
+
+  fzf:
+    desc: "Fuzzy finder"
+    detect:
+      cmd: "fzf --version"
+      version: '^(\S+)'
+    install:
+      - run: 'git clone --depth 1 https://github.com/junegunn/fzf.git "$HOME/.fzf" && "$HOME/.fzf/install" --all --no-update-rc'
+        when: ["!os:windows"]
+        depends: ["git"]
+        update: 'git -C "$HOME/.fzf" pull --ff-only && "$HOME/.fzf/install" --all --no-update-rc'
+        latest:
+          http: "https://api.github.com/repos/junegunn/fzf/releases/latest"
+          json: "tag_name"
+      - { method: winget, package: junegunn.fzf, depends: ["winget"] }
+      - { method: scoop, package: fzf, depends: ["scoop"] }
+      - { method: choco, package: fzf, depends: ["choco"] }
+      - method: github-release
+        repo: "junegunn/fzf"
+        asset:
+          windows-x86_64: "fzf-*-windows_amd64.zip"
+          windows-aarch64: "fzf-*-windows_arm64.zip"
+    shell:
+      path: ["~/.fzf/bin"]
+
+  lazygit:
+    desc: "Terminal UI for git"
+    install:
+      - { method: brew, package: lazygit, depends: ["homebrew"] }
+      - { method: winget, package: JesseDuffield.lazygit, depends: ["winget"] }
+      - { method: scoop, package: lazygit, depends: ["scoop"] }
+      - { method: choco, package: lazygit, depends: ["choco"] }
+      - method: github-release
+        repo: "jesseduffield/lazygit"
+        asset:
+          x86_64: ["lazygit_*_linux_x86_64.tar.gz", "lazygit_*_Linux_x86_64.tar.gz"]
+          aarch64: ["lazygit_*_linux_arm64.tar.gz", "lazygit_*_Linux_arm64.tar.gz"]
+          windows-x86_64: "lazygit_*_Windows_x86_64.zip"
+          windows-aarch64: "lazygit_*_Windows_arm64.zip"
+
+  lsd:
+    desc: "ls with colours and icons"
+    install:
+      - { method: brew, package: lsd, depends: ["homebrew"] }
+      - { method: winget, package: lsd-rs.lsd, depends: ["winget"] }
+      - { method: scoop, package: lsd, depends: ["scoop"] }
+      - { method: cargo, package: lsd, depends: ["cargo-binstall"], portable: true }
+
+  delta:
+    desc: "Syntax-highlighting pager for git diffs"
+    install:
+      - { method: brew, package: git-delta, depends: ["homebrew"] }
+      - { method: winget, package: dandavison.delta, depends: ["winget"] }
+      - { method: scoop, package: delta, depends: ["scoop"] }
+      - method: github-release
+        repo: "dandavison/delta"
+        asset:
+          x86_64: "delta-*-x86_64-unknown-linux-musl.tar.gz"
+          aarch64: "delta-*-aarch64-unknown-linux-gnu.tar.gz"
+          windows-x86_64: "delta-*-x86_64-pc-windows-msvc.zip"
+      - { method: cargo, package: git-delta, depends: ["cargo-binstall"], portable: true }
+
+  duf:
+    desc: "Disk usage overview (df replacement)"
+    install:
+      - { method: brew, package: duf, depends: ["homebrew"] }
+      - { method: scoop, package: duf, depends: ["scoop"] }
+      - { method: go, package: github.com/muesli/duf, depends: ["go"], portable: true }
+
+  dust:
+    desc: "Directory sizes (du replacement)"
+    install:
+      - { method: brew, package: dust, depends: ["homebrew"] }
+      - { method: winget, package: bootandy.dust, depends: ["winget"] }
+      - { method: scoop, package: dust, depends: ["scoop"] }
+      - { method: cargo, package: du-dust, depends: ["cargo-binstall"], portable: true }
+
+  zoxide:
+    desc: "Smarter cd"
+    install:
+      - { method: brew, package: zoxide, depends: ["homebrew"] }
+      - { method: winget, package: ajeetdsouza.zoxide, depends: ["winget"] }
+      - { method: scoop, package: zoxide, depends: ["scoop"] }
+      - method: github-release
+        repo: "ajeetdsouza/zoxide"
+        asset:
+          x86_64: "zoxide-*-x86_64-unknown-linux-musl.tar.gz"
+          aarch64: "zoxide-*-aarch64-unknown-linux-musl.tar.gz"
+          windows-x86_64: "zoxide-*-x86_64-pc-windows-msvc.zip"
+      - method: script
+        url: "https://raw.githubusercontent.com/ajeetdsouza/zoxide/main/install.sh"
+        shell: "bash"
+        depends: ["curl"]
+        latest:
+          http: "https://api.github.com/repos/ajeetdsouza/zoxide/releases/latest"
+          json: "tag_name"
+
+  yazi:
+    desc: "Terminal file manager"
+    bins: ["yazi", "ya"]
+    detect:
+      cmd: "yazi --version"
+      version: 'Yazi\s+(?:Version:\s*)?(\d\S*)'
+    install:
+      - { method: brew, package: yazi, depends: ["homebrew"] }
+      - { method: winget, package: sxyazi.yazi, depends: ["winget"] }
+      - { method: scoop, package: yazi, depends: ["scoop"] }
+      - method: github-release
+        repo: "sxyazi/yazi"
+        bins: ["yazi", "ya"]
+        asset:
+          x86_64: "yazi-x86_64-unknown-linux-musl.zip"
+          aarch64: "yazi-aarch64-unknown-linux-musl.zip"
+          windows-x86_64: "yazi-x86_64-pc-windows-msvc.zip"
+
+  tmux:
+    desc: "Terminal multiplexer"
+    when: ["!os:windows"]
+    detect:
+      cmd: "tmux -V"
+      version: 'tmux (\S+)'
+    install:
+      - { method: brew, package: tmux, depends: ["homebrew"] }
+      - { method: apt, package: tmux }
+      - { method: dnf, package: tmux }
+      - { method: pacman, package: tmux }
+      - { method: zypper, package: tmux }
+
+configs:
+  bat-link:
+    desc: "`bat` name for Debian's batcat"
+    scope: system
+    when: ["family:debian"]
+    depends: ["bat"]
+    steps:
+      - use: link
+        target: "/usr/bin/batcat"
+        link: "/usr/local/bin/bat"
+
+bundles:
+  terminal:
+    name: "Terminal"
+    desc: "Daily terminal developer tools"
+    items:
+      - "bat"
+      - "bat-link"
+      - "fzf"
+      - "lazygit"
+      - "lsd"
+      - "delta"
+      - "duf"
+      - "dust"
+      - "zoxide"
+      - "yazi"
+      - "tmux"
