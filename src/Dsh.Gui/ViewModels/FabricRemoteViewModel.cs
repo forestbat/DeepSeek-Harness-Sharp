@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using Avalonia.Threading;
@@ -13,13 +14,15 @@ using static Dsh.Fabric.Services.FabricServiceOperations;
 
 namespace Dsh.Gui.ViewModels;
 
-public sealed partial class FabricRemoteViewModel(Func<FabricClient> client) : ObservableObject, IDisposable
+public sealed partial class FabricRemoteViewModel : ObservableObject, IDisposable
 {
+    private readonly Func<FabricClient> _client;
     private CancellationTokenSource? _operation;
     private FabricTerminalConnection? _terminalConnection;
     private FabricProxyForward? _forward;
     private FabricServiceSession? _activeSession;
     private Action? _terminalExitHandler;
+    private FabricFieldViewModel? _watchedPathField;
     private long _generation;
     private PreparedForm _pendingForm;
     private FabricRemoteOperation? _pendingOperation;
@@ -30,10 +33,23 @@ public sealed partial class FabricRemoteViewModel(Func<FabricClient> client) : O
         PreparedForm Form, string RequestId, string OutputPath);
     private const int MaximumResultEntries = 128;
 
+    public FabricRemoteViewModel(Func<FabricClient> client)
+    {
+        _client = client;
+        SyncFilteredOperations();
+        SelectedOperation = FilteredOperations.FirstOrDefault();
+    }
+
     public IReadOnlyList<FabricRemoteOperation> Operations { get; } = FabricRemoteOperation.Create();
+    public IReadOnlyList<string> Families { get; } = ["all", "files", "transfer", "exec", "shell", "proxy", "process", "agent", "service"];
+    public ObservableCollection<FabricRemoteOperation> FilteredOperations { get; } = [];
+    public ObservableCollection<string> FileBreadcrumbs { get; } = [];
     public ObservableCollection<FabricResultNode> Results { get; } = [];
     public IReadOnlyList<FabricFieldViewModel> Fields => SelectedOperation?.Fields ?? [];
 
+    public event Action? TelemetryChanged;
+
+    [ObservableProperty] private string _selectedFamily = "all";
     [ObservableProperty] private FabricRemoteOperation? _selectedOperation;
     [ObservableProperty] private string _targetEndpoint = "";
     [ObservableProperty] private string _status = "选择远端 Endpoint 和操作。文件路径使用 ROOT:/relative/path。";
@@ -48,11 +64,52 @@ public sealed partial class FabricRemoteViewModel(Func<FabricClient> client) : O
     [ObservableProperty] private string _inputHex = "";
     [ObservableProperty] private string _controlHex = "";
     [ObservableProperty] private string _pendingRequestId = "";
+    [ObservableProperty] private bool _hasFileBreadcrumbs;
+    [ObservableProperty] private string _remotePathRoot = "";
+    [ObservableProperty] private string _remotePathTypeBadge = "PATH";
+    [ObservableProperty] private bool _isForwarding;
+    [ObservableProperty] private bool _showProxyPreview;
+    [ObservableProperty] private int _forwardLocalPort;
+    [ObservableProperty] private string _forwardTargetEndpoint = "127.0.0.1:0";
+    [ObservableProperty] private string _forwardStatusBadge = "待配置端口转发";
+
+    public bool HasTerminalAttached => Terminal is not null;
+
+    partial void OnSelectedFamilyChanged(string value)
+    {
+        SyncFilteredOperations();
+        if (SelectedOperation is null || !FilteredOperations.Contains(SelectedOperation))
+            SelectedOperation = FilteredOperations.FirstOrDefault();
+    }
 
     partial void OnSelectedOperationChanged(FabricRemoteOperation? value)
     {
         Confirmed = false;
+        WatchPathField(value);
+        UpdateProxyPreview();
         OnPropertyChanged(nameof(Fields));
+    }
+
+    partial void OnTerminalChanged(TerminalSession? value)
+        => OnPropertyChanged(nameof(HasTerminalAttached));
+
+    [RelayCommand]
+    private void SelectFamily(string? family)
+    {
+        if (!string.IsNullOrWhiteSpace(family))
+            SelectedFamily = family;
+    }
+
+    public void ConfigureQuickAction(string? endpointId, string family, string? operationName = null)
+    {
+        if (!string.IsNullOrWhiteSpace(endpointId))
+            TargetEndpoint = endpointId;
+        SelectedFamily = "all";
+        var targetOp = Operations.FirstOrDefault(op =>
+            string.Equals(op.Family, family, StringComparison.Ordinal)
+            && (operationName is null || string.Equals(op.Name, operationName, StringComparison.Ordinal)));
+        if (targetOp is not null)
+            SelectedOperation = targetOp;
     }
 
     [RelayCommand]
@@ -64,7 +121,7 @@ public sealed partial class FabricRemoteViewModel(Func<FabricClient> client) : O
         try
         {
             var form = operation.Prepare();
-            _pendingClient = client();
+            _pendingClient = _client();
             _pendingOperation = operation;
             _pendingForm = form;
             _pendingTarget = TargetEndpoint;
@@ -144,6 +201,10 @@ public sealed partial class FabricRemoteViewModel(Func<FabricClient> client) : O
         if (_pendingForm.Intent is ProxyIntent proxy)
         {
             _forward = new FabricProxyForward(_pendingClient!, _pendingTarget!, _pendingForm.Body!, proxy.LocalPort, Report, cancellationToken);
+            IsForwarding = true;
+            ForwardLocalPort = _forward.LocalPort;
+            UpdateProxyPreview();
+            TelemetryChanged?.Invoke();
             Status = $"转发监听 127.0.0.1:{_forward.LocalPort}；每个连接单独接受 Fabric 授权。";
             return;
         }
@@ -309,7 +370,105 @@ public sealed partial class FabricRemoteViewModel(Func<FabricClient> client) : O
     {
         if (Terminal is { } terminal) { terminal.Exited -= _terminalExitHandler; _terminalExitHandler = null; await terminal.DisposeAsync(); Terminal = null; }
         if (_terminalConnection is { } connection) { _terminalConnection = null; await connection.DisposeAsync(); }
-        if (_forward is { } forward) { _forward = null; await forward.DisposeAsync(); }
+        if (_forward is { } forward)
+        {
+            _forward = null;
+            IsForwarding = false;
+            await forward.DisposeAsync();
+            UpdateProxyPreview();
+            TelemetryChanged?.Invoke();
+        }
+    }
+
+    private void SyncFilteredOperations()
+    {
+        FilteredOperations.Clear();
+        foreach (var op in Operations)
+        {
+            if (SelectedFamily == "all" || string.Equals(op.Family, SelectedFamily, StringComparison.Ordinal))
+                FilteredOperations.Add(op);
+        }
+    }
+
+    private void WatchPathField(FabricRemoteOperation? operation)
+    {
+        if (_watchedPathField is not null)
+            _watchedPathField.PropertyChanged -= OnWatchedFieldPropertyChanged;
+        _watchedPathField = operation?.Fields.FirstOrDefault(f => f.Name is "path" or "from" or "host" or "port" or "local_port");
+        if (operation is not null)
+        {
+            foreach (var field in operation.Fields)
+            {
+                if (field.Name is "path" or "from")
+                {
+                    _watchedPathField = field;
+                    break;
+                }
+            }
+        }
+        if (_watchedPathField is not null)
+            _watchedPathField.PropertyChanged += OnWatchedFieldPropertyChanged;
+        UpdateFileBreadcrumbs();
+    }
+
+    private void OnWatchedFieldPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        UpdateFileBreadcrumbs();
+        UpdateProxyPreview();
+    }
+
+    private void UpdateFileBreadcrumbs()
+    {
+        FileBreadcrumbs.Clear();
+        var pathField = SelectedOperation?.Fields.FirstOrDefault(f => f.Name is "path" or "from");
+        var text = pathField?.Text?.Trim();
+        if (string.IsNullOrEmpty(text))
+        {
+            HasFileBreadcrumbs = false;
+            RemotePathRoot = "";
+            RemotePathTypeBadge = SelectedOperation?.Family is "files" or "transfer" ? "ROOT:/path" : "REMOTE";
+            return;
+        }
+
+        var colonSlash = text.IndexOf(":/", StringComparison.Ordinal);
+        if (colonSlash > 0)
+        {
+            RemotePathRoot = text[..colonSlash];
+            var rest = text[(colonSlash + 2)..];
+            foreach (var part in rest.Split('/', StringSplitOptions.RemoveEmptyEntries))
+                FileBreadcrumbs.Add(part);
+            RemotePathTypeBadge = rest.EndsWith('/') || FileBreadcrumbs.Count == 0 ? "DIR" : (SelectedOperation?.Family == "transfer" ? "BLAKE3" : "FILE");
+        }
+        else
+        {
+            RemotePathRoot = "PATH";
+            foreach (var part in text.Split('/', StringSplitOptions.RemoveEmptyEntries))
+                FileBreadcrumbs.Add(part);
+            RemotePathTypeBadge = "PATH";
+        }
+        HasFileBreadcrumbs = true;
+    }
+
+    private void UpdateProxyPreview()
+    {
+        var isProxyOp = string.Equals(SelectedOperation?.Family, "proxy", StringComparison.Ordinal);
+        ShowProxyPreview = IsForwarding || isProxyOp;
+        if (!ShowProxyPreview)
+            return;
+
+        if (!IsForwarding && SelectedOperation is { Family: "proxy" } op)
+        {
+            var host = op.Fields.FirstOrDefault(f => f.Name == "host")?.Text;
+            var port = op.Fields.FirstOrDefault(f => f.Name == "port")?.Number ?? 0;
+            var localPort = op.Fields.FirstOrDefault(f => f.Name == "local_port")?.Number ?? 0;
+            ForwardLocalPort = (int)localPort;
+            ForwardTargetEndpoint = $"{(string.IsNullOrWhiteSpace(host) ? "127.0.0.1" : host)}:{port}";
+            ForwardStatusBadge = "QUIC 隧道就绪（执行后监听）";
+        }
+        else if (IsForwarding)
+        {
+            ForwardStatusBadge = $"正在转发 127.0.0.1:{ForwardLocalPort}";
+        }
     }
 
     private void PreserveUncertain()
@@ -329,6 +488,11 @@ public sealed partial class FabricRemoteViewModel(Func<FabricClient> client) : O
 
     public void Dispose()
     {
+        if (_watchedPathField is not null)
+        {
+            _watchedPathField.PropertyChanged -= OnWatchedFieldPropertyChanged;
+            _watchedPathField = null;
+        }
         Cancel();
         _ = CloseAttachmentsAsync();
     }

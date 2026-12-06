@@ -17,6 +17,8 @@ public sealed partial class FabricViewModel : ObservableObject, IDisposable
     private CancellationTokenSource? _observation;
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
     private readonly SemaphoreSlim _commandGate = new(1, 1);
+    private readonly Dictionary<string, JsonElement> _spaceDetailsById = new(StringComparer.Ordinal);
+    private JsonElement? _lastPayload;
     private JsonObject? _pendingCommand;
     private string? _pendingDirectory;
     private (ulong Revision, string? Boot)? _stamp;
@@ -31,6 +33,8 @@ public sealed partial class FabricViewModel : ObservableObject, IDisposable
         _selectedGroup = Groups[0];
         SelectGroup();
         Remote = new FabricRemoteViewModel(() => CreateClient());
+        Remote.TelemetryChanged += OnRemoteTelemetryChanged;
+        _selectedDetail = FabricSnapshotProjector.BuildDetail(_topology, _selectedTopologyNodeId);
     }
 
     public IReadOnlyList<string> Groups { get; } = FabricCommandCatalog.Commands.Select(command => command.Group).Distinct().ToArray();
@@ -38,6 +42,7 @@ public sealed partial class FabricViewModel : ObservableObject, IDisposable
     public ObservableCollection<FabricFieldViewModel> Fields { get; } = [];
     public ObservableCollection<FabricResultNode> Snapshot { get; } = [];
     public ObservableCollection<FabricResultNode> Result { get; } = [];
+    public ObservableCollection<string> PeerEndpoints { get; } = [];
     public FabricRemoteViewModel Remote { get; }
 
     [ObservableProperty] private string _stateDirectory;
@@ -49,6 +54,25 @@ public sealed partial class FabricViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _confirmed;
     [ObservableProperty] private bool _hasPending;
     [ObservableProperty] private string _requestId = "";
+    [ObservableProperty] private int _selectedTabIndex;
+    [ObservableProperty] private FabricTopologySnapshot _topology = FabricSnapshotProjector.Empty;
+    [ObservableProperty] private string? _selectedTopologyNodeId = "hub";
+    [ObservableProperty] private FabricSelectedDetail _selectedDetail;
+    [ObservableProperty] private int _spaceCount;
+    [ObservableProperty] private int _onlinePeerCount;
+    [ObservableProperty] private int _totalPeerCount;
+    [ObservableProperty] private int _activeForwardCount;
+    [ObservableProperty] private bool _mdnsActive;
+    [ObservableProperty] private bool _publicRelayConnected;
+    [ObservableProperty] private string _publicRelayLabel = "直连模式";
+    [ObservableProperty] private string _reachabilityLabel = "离线";
+    [ObservableProperty] private bool _isInviteDrawerOpen;
+    [ObservableProperty] private string _quickInviteSpaceId = "";
+    [ObservableProperty] private decimal? _quickInviteTtlSeconds = 300m;
+    [ObservableProperty] private string _quickInviteOutputPath = "";
+    [ObservableProperty] private string _issuedInvitationCode = "";
+    [ObservableProperty] private string _redeemInvitationCode = "";
+    [ObservableProperty] private string _copyFeedback = "";
 
     partial void OnStateDirectoryChanged(string value)
     {
@@ -56,8 +80,18 @@ public sealed partial class FabricViewModel : ObservableObject, IDisposable
         _observeConnection = false;
         ResetSnapshotAttachment();
         _stamp = null;
+        _lastPayload = null;
+        _spaceDetailsById.Clear();
         Connected = false;
         Snapshot.Clear();
+        ResetTopologyProjection();
+    }
+
+    partial void OnSelectedTopologyNodeIdChanged(string? value)
+    {
+        SelectedDetail = FabricSnapshotProjector.BuildDetail(Topology, value);
+        if (!string.IsNullOrWhiteSpace(SelectedDetail.SpaceId))
+            QuickInviteSpaceId = SelectedDetail.SpaceId;
     }
 
     public bool RequiresConfirmation => SelectedCommand?.RequiresConfirmation ?? false;
@@ -121,7 +155,10 @@ public sealed partial class FabricViewModel : ObservableObject, IDisposable
         Remote.Cancel();
         Connected = false;
         _stamp = null;
+        _lastPayload = null;
+        _spaceDetailsById.Clear();
         Snapshot.Clear();
+        ResetTopologyProjection();
         Endpoint = "未连接";
         Status = "已解除附着；Runtime、持久进程和 Agent 保持运行。";
     }
@@ -168,6 +205,7 @@ public sealed partial class FabricViewModel : ObservableObject, IDisposable
         var payload = snapshot.GetProperty("result").GetProperty("payload");
         Endpoint = payload.GetProperty("endpoint").GetProperty("endpoint_id").GetString()!;
         UpdateSnapshot(FabricResultNode.ChildrenOf(payload));
+        ProjectTopology(payload);
         _stamp = ReadStamp(snapshot);
         Connected = true;
         Status = "已连接。连接观测与同步记录可手动刷新。";
@@ -216,7 +254,9 @@ public sealed partial class FabricViewModel : ObservableObject, IDisposable
         try
         {
             var response = await new FabricClient(directory).CallAsync(request, linked.Token);
-            ReplaceNodes(Result, response.GetProperty("result"));
+            var resultElement = response.GetProperty("result");
+            ReplaceNodes(Result, resultElement);
+            CaptureSpaceDetailsIfApplicable(request, resultElement);
             if (mutation) ClearPending();
             Status = "操作已完成。";
             if (Connected && mutation) await RefreshAsync(linked.Token);
@@ -247,11 +287,185 @@ public sealed partial class FabricViewModel : ObservableObject, IDisposable
     private void Invalidate(Exception error)
     {
         _stamp = null;
+        _lastPayload = null;
+        _spaceDetailsById.Clear();
         Connected = false;
         Snapshot.Clear();
+        ResetTopologyProjection();
         Endpoint = "状态不可用";
         Status = error.Message;
     }
+
+    /** Hydrates the topology canvas and detail drawer from a JSON snapshot payload (used by live sync and preview tests). */
+    public void LoadTopologyPayload(JsonElement payload, IReadOnlyDictionary<string, JsonElement>? spaceDetails = null)
+    {
+        _spaceDetailsById.Clear();
+        if (spaceDetails is not null)
+        {
+            foreach (var entry in spaceDetails)
+                _spaceDetailsById[entry.Key] = entry.Value.Clone();
+        }
+        if (payload.ValueKind == JsonValueKind.Object
+            && payload.TryGetProperty("endpoint", out var ep)
+            && ep.TryGetProperty("endpoint_id", out var idProp)
+            && idProp.GetString() is { } endpointId)
+        {
+            Endpoint = endpointId;
+            Connected = !ep.TryGetProperty("online", out var onlineProp) || onlineProp.ValueKind != JsonValueKind.False;
+        }
+        UpdateSnapshot(FabricResultNode.ChildrenOf(payload));
+        ProjectTopology(payload);
+    }
+
+    [RelayCommand]
+    private void SelectTopologyNode(string? nodeId)
+        => SelectedTopologyNodeId = string.IsNullOrWhiteSpace(nodeId) ? "hub" : nodeId;
+
+    [RelayCommand]
+    private void OpenRemoteTerminal() => LaunchRemoteFamily("shell", "shell");
+
+    [RelayCommand]
+    private void BrowseRemoteFiles() => LaunchRemoteFamily("files", "list");
+
+    [RelayCommand]
+    private void OpenPortForward() => LaunchRemoteFamily("proxy", "forward");
+
+    [RelayCommand]
+    private void OpenServiceFamily(string? family)
+    {
+        if (!string.IsNullOrWhiteSpace(family))
+            LaunchRemoteFamily(family, null);
+    }
+
+    [RelayCommand]
+    private void ToggleInviteDrawer()
+    {
+        if (string.IsNullOrWhiteSpace(QuickInviteSpaceId))
+            QuickInviteSpaceId = !string.IsNullOrWhiteSpace(SelectedDetail.SpaceId)
+                ? SelectedDetail.SpaceId
+                : Topology.Spaces.FirstOrDefault()?.SpaceId ?? "";
+        IsInviteDrawerOpen = !IsInviteDrawerOpen;
+    }
+
+    [RelayCommand]
+    private async Task IssueQuickInviteAsync(CancellationToken cancellationToken)
+    {
+        var spaceId = QuickInviteSpaceId.Trim();
+        if (spaceId.Length != 64)
+        {
+            Status = "请选择或输入 64 位十六进制 Space ID 后再签发邀请。";
+            return;
+        }
+        var outputPath = string.IsNullOrWhiteSpace(QuickInviteOutputPath)
+            ? Path.Combine(StateDirectory, $"invite-{spaceId[..8]}.txt")
+            : QuickInviteOutputPath.Trim();
+        QuickInviteOutputPath = outputPath;
+        var ttlMs = Math.Clamp((long)(QuickInviteTtlSeconds ?? 300m) * 1000L, 1_000L, 300_000L);
+        var requestId = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
+        var request = new JsonObject
+        {
+            ["operation"] = "space_invite",
+            ["request_id"] = requestId,
+            ["space_id"] = spaceId,
+            ["ttl_ms"] = ttlMs,
+            ["output_path"] = outputPath,
+        };
+        await SendAsync(request, StateDirectory, mutation: true, cancellationToken);
+        if (!HasPending && File.Exists(outputPath))
+            IssuedInvitationCode = (await File.ReadAllTextAsync(outputPath, cancellationToken)).Trim();
+    }
+
+    [RelayCommand]
+    private async Task RedeemQuickInviteAsync(CancellationToken cancellationToken)
+    {
+        var invitation = RedeemInvitationCode.Trim();
+        if (string.IsNullOrWhiteSpace(invitation))
+        {
+            Status = "请输入 fabric-inv1. 邀请码。";
+            return;
+        }
+        var requestId = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
+        var request = new JsonObject
+        {
+            ["operation"] = "space_redeem",
+            ["request_id"] = requestId,
+            ["invitation"] = invitation,
+        };
+        await SendAsync(request, StateDirectory, mutation: true, cancellationToken);
+        if (!HasPending)
+            RedeemInvitationCode = "";
+    }
+
+    private void LaunchRemoteFamily(string family, string? operationName)
+    {
+        var targetEndpoint = SelectedDetail.Kind == "peer"
+            ? SelectedDetail.EndpointId
+            : Topology.Peers.FirstOrDefault(p => p.Connected)?.EndpointId
+              ?? Topology.Peers.FirstOrDefault()?.EndpointId
+              ?? Remote.TargetEndpoint;
+        Remote.ConfigureQuickAction(targetEndpoint, family, operationName);
+        SelectedTabIndex = 2;
+    }
+
+    private void ProjectTopology(JsonElement payload)
+    {
+        _lastPayload = payload.Clone();
+        var projected = FabricSnapshotProjector.Project(_lastPayload.Value, _spaceDetailsById, Remote.IsForwarding);
+        Topology = projected;
+        SpaceCount = projected.Spaces.Count;
+        TotalPeerCount = projected.Peers.Count;
+        OnlinePeerCount = projected.Peers.Count(p => p.Connected);
+        ActiveForwardCount = Remote.IsForwarding ? 1 : 0;
+        MdnsActive = projected.MdnsActive;
+        PublicRelayConnected = projected.PublicRelayConnected;
+        PublicRelayLabel = projected.PublicRelayConnected
+            ? (projected.PublicRelayUrl ?? "公网中继已接入")
+            : "仅直连 / 无中继";
+        ReachabilityLabel = $"{projected.ReachabilityState} · {(projected.DirectReachable ? "P2P 直连" : "受限")}";
+
+        PeerEndpoints.Clear();
+        foreach (var peer in projected.Peers)
+            PeerEndpoints.Add(peer.EndpointId);
+
+        if (string.IsNullOrWhiteSpace(QuickInviteSpaceId))
+            QuickInviteSpaceId = projected.Spaces.FirstOrDefault()?.SpaceId ?? "";
+        if (string.IsNullOrWhiteSpace(Remote.TargetEndpoint) && projected.Peers.FirstOrDefault() is { } firstPeer)
+            Remote.TargetEndpoint = firstPeer.EndpointId;
+
+        SelectedDetail = FabricSnapshotProjector.BuildDetail(projected, SelectedTopologyNodeId);
+    }
+
+    private void ResetTopologyProjection()
+    {
+        Topology = FabricSnapshotProjector.Empty;
+        SpaceCount = 0;
+        OnlinePeerCount = 0;
+        TotalPeerCount = 0;
+        ActiveForwardCount = Remote.IsForwarding ? 1 : 0;
+        MdnsActive = false;
+        PublicRelayConnected = false;
+        PublicRelayLabel = "直连模式";
+        ReachabilityLabel = "离线";
+        PeerEndpoints.Clear();
+        SelectedTopologyNodeId = "hub";
+        SelectedDetail = FabricSnapshotProjector.BuildDetail(Topology, "hub");
+    }
+
+    private void CaptureSpaceDetailsIfApplicable(JsonObject request, JsonElement resultElement)
+    {
+        if (request["operation"]?.GetValue<string>() != "space_details_fetch")
+            return;
+        if (!resultElement.TryGetProperty("payload", out var payload) || payload.ValueKind != JsonValueKind.Object)
+            return;
+        if (!payload.TryGetProperty("space_id", out var idProp) || idProp.GetString() is not { } spaceId)
+            return;
+        _spaceDetailsById[spaceId] = payload.Clone();
+        if (_lastPayload is { } last)
+            ProjectTopology(last);
+    }
+
+    private void OnRemoteTelemetryChanged()
+        => ActiveForwardCount = Remote.IsForwarding ? 1 : 0;
 
     private static (ulong Revision, string? Boot) ReadStamp(JsonElement stamp)
         => (stamp.GetProperty("revision").GetUInt64(), stamp.GetProperty("runtime_boot_id").GetString());
@@ -308,6 +522,7 @@ public sealed partial class FabricViewModel : ObservableObject, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        Remote.TelemetryChanged -= OnRemoteTelemetryChanged;
         StopObservation();
         _lifetime.Cancel();
         _snapshotAttachment.Cancel();

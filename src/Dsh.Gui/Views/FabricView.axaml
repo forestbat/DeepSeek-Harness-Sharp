@@ -2,67 +2,392 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="using:Dsh.Gui.ViewModels"
              xmlns:views="using:Dsh.Gui.Views"
+             xmlns:controls="using:Dsh.Gui.Controls"
              x:Class="Dsh.Gui.Views.FabricView"
              x:DataType="vm:FabricViewModel"
-             x:CompileBindings="True">
+             x:CompileBindings="True"
+             Background="{DynamicResource Brush.Bg.Window}">
+  <UserControl.Resources>
+    <ResourceDictionary>
+      <ResourceDictionary.ThemeDictionaries>
+        <ResourceDictionary x:Key="Dark">
+          <SolidColorBrush x:Key="Brush.Obs.Panel" Color="#131822" />
+          <SolidColorBrush x:Key="Brush.Obs.Glass" Color="#E6121824" />
+          <SolidColorBrush x:Key="Brush.Obs.GlassBorder" Color="#2A364E" />
+          <SolidColorBrush x:Key="Brush.Obs.Cyan" Color="#22D3EE" />
+          <SolidColorBrush x:Key="Brush.Obs.CyanSoft" Color="#2222D3EE" />
+          <SolidColorBrush x:Key="Brush.Obs.SuccessSoft" Color="#223FB950" />
+          <SolidColorBrush x:Key="Brush.Obs.AmberSoft" Color="#22D29922" />
+        </ResourceDictionary>
+        <ResourceDictionary x:Key="Light">
+          <SolidColorBrush x:Key="Brush.Obs.Panel" Color="#F8FAFC" />
+          <SolidColorBrush x:Key="Brush.Obs.Glass" Color="#F2FFFFFF" />
+          <SolidColorBrush x:Key="Brush.Obs.GlassBorder" Color="#CBD5E1" />
+          <SolidColorBrush x:Key="Brush.Obs.Cyan" Color="#0891B2" />
+          <SolidColorBrush x:Key="Brush.Obs.CyanSoft" Color="#1A0891B2" />
+          <SolidColorBrush x:Key="Brush.Obs.SuccessSoft" Color="#1A1A7F37" />
+          <SolidColorBrush x:Key="Brush.Obs.AmberSoft" Color="#1ED97706" />
+        </ResourceDictionary>
+      </ResourceDictionary.ThemeDictionaries>
+    </ResourceDictionary>
+  </UserControl.Resources>
+
+  <UserControl.Styles>
+    <Style Selector="Ellipse.HealthDot">
+      <Setter Property="Fill" Value="{DynamicResource Brush.Text.Tertiary}" />
+    </Style>
+    <Style Selector="Ellipse.HealthDot.online">
+      <Setter Property="Fill" Value="{DynamicResource Brush.Status.Success}" />
+    </Style>
+    <Style Selector="Border.ServiceCapsule">
+      <Setter Property="Background" Value="{DynamicResource Brush.Bg.Inset}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource Brush.Border.Subtle}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="Padding" Value="8,5" />
+    </Style>
+    <Style Selector="Border.ServiceCapsule.healthy">
+      <Setter Property="BorderBrush" Value="{DynamicResource Brush.Obs.Cyan}" />
+    </Style>
+    <Style Selector="Button.SecondaryAction">
+      <Setter Property="Background" Value="{DynamicResource Brush.Bg.Inset}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource Brush.Obs.GlassBorder}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="Padding" Value="10,7" />
+      <Setter Property="FontSize" Value="{DynamicResource FontSize.List}" />
+      <Setter Property="Foreground" Value="{DynamicResource Brush.Text.Primary}" />
+    </Style>
+    <Style Selector="Button.SecondaryAction:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{DynamicResource Brush.Obs.CyanSoft}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource Brush.Obs.Cyan}" />
+      <Setter Property="TextBlock.Foreground" Value="{DynamicResource Brush.Text.Primary}" />
+    </Style>
+  </UserControl.Styles>
+
   <UserControl.DataTemplates>
     <TreeDataTemplate DataType="vm:FabricResultNode" x:DataType="vm:FabricResultNode" ItemsSource="{Binding Children}">
       <SelectableTextBlock Text="{Binding Label}" TextWrapping="Wrap" />
     </TreeDataTemplate>
   </UserControl.DataTemplates>
-  <Grid RowDefinitions="Auto,Auto,Auto,*" RowSpacing="8" Margin="16">
-    <TextBlock Text="Fabric" Classes="Title" />
-    <Grid Grid.Row="1" ColumnDefinitions="Auto,*,Auto,Auto,Auto" ColumnSpacing="8">
-      <TextBlock Text="状态目录" VerticalAlignment="Center" />
-      <TextBox Grid.Column="1" Text="{Binding StateDirectory, Mode=TwoWay}" AutomationProperties.Name="Fabric 状态目录" />
-      <Button Grid.Column="2" Content="连接" Command="{Binding ConnectCommand}" />
-      <Button Grid.Column="3" Content="刷新" Command="{Binding RefreshCommand}" />
-      <Button Grid.Column="4" Content="断开" Command="{Binding DisconnectCommand}" />
-    </Grid>
-    <StackPanel Grid.Row="2" Spacing="4">
-      <SelectableTextBlock Text="{Binding Endpoint}" Classes="Mono Secondary" TextWrapping="Wrap" />
-      <TextBlock Text="{Binding Status}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
-    </StackPanel>
-    <TabControl Grid.Row="3">
+
+  <Grid RowDefinitions="Auto,*" RowSpacing="10" Margin="14">
+    <!-- 顶部紧凑遥测状态栏 -->
+    <Border Grid.Row="0"
+            Background="{DynamicResource Brush.Obs.Panel}"
+            BorderBrush="{DynamicResource Brush.Obs.GlassBorder}"
+            BorderThickness="1"
+            CornerRadius="12"
+            Padding="14,10">
+      <Grid RowDefinitions="Auto,Auto" RowSpacing="8">
+        <!-- 第一行：连接呼吸灯、标题、节点 ID 截断+复制、状态目录、快捷操作 -->
+        <Grid ColumnDefinitions="Auto,Auto,220,*,Auto,Auto,Auto,Auto" ColumnSpacing="8">
+          <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+            <Ellipse Width="10" Height="10" Classes="HealthDot" Classes.online="{Binding Connected}" VerticalAlignment="Center" />
+            <TextBlock Text="Fabric 观测台" Classes="Title" VerticalAlignment="Center" />
+          </StackPanel>
+
+          <Border Grid.Column="1" Background="{DynamicResource Brush.Obs.SuccessSoft}" CornerRadius="999" Padding="8,2" VerticalAlignment="Center" IsVisible="{Binding Connected}">
+            <TextBlock Text="在线" Foreground="{DynamicResource Brush.Status.Success}" FontSize="11" FontWeight="SemiBold" />
+          </Border>
+          <Border Grid.Column="1" Background="{DynamicResource Brush.Bg.Inset}" CornerRadius="999" Padding="8,2" VerticalAlignment="Center" IsVisible="{Binding !Connected}">
+            <TextBlock Text="离线" Classes="Tertiary" FontSize="11" FontWeight="SemiBold" />
+          </Border>
+
+          <Border Grid.Column="2"
+                  Background="{DynamicResource Brush.Bg.Inset}"
+                  BorderBrush="{DynamicResource Brush.Border.Subtle}"
+                  BorderThickness="1"
+                  CornerRadius="6"
+                  Padding="8,4"
+                  VerticalAlignment="Center">
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+              <TextBlock Text="{Binding Endpoint}" Classes="Mono Secondary" TextWrapping="NoWrap" MaxLines="1" TextTrimming="CharacterEllipsis"
+                         VerticalAlignment="Center" ToolTip.Tip="{Binding Endpoint}" />
+              <Button Grid.Column="1" Classes="Ghost" Padding="4,2" VerticalAlignment="Center" ToolTip.Tip="复制本机 Endpoint ID" Click="OnCopyEndpointClick">
+                <Path Classes="Icon" Width="13" Height="13" Data="{StaticResource Icon.Copy}" />
+              </Button>
+            </Grid>
+          </Border>
+
+          <TextBox Grid.Column="3"
+                   Text="{Binding StateDirectory, Mode=TwoWay}"
+                   PlaceholderText="Fabric 状态目录绝对路径"
+                   Classes="Mono"
+                   VerticalAlignment="Center"
+                   AutomationProperties.Name="Fabric 状态目录" />
+
+          <Button Grid.Column="4" Classes="Primary" Content="连接" Command="{Binding ConnectCommand}" />
+          <Button Grid.Column="5" Classes="Ghost" Content="刷新" Command="{Binding RefreshCommand}" />
+          <Button Grid.Column="6" Classes="Ghost" Content="断开" Command="{Binding DisconnectCommand}" />
+          <Button Grid.Column="7" Classes="Chip" Content="邀请 / 加入" Command="{Binding ToggleInviteDrawerCommand}" />
+        </Grid>
+
+        <!-- 第二行：mDNS / 公网中继指示徽章、Space/Peer/Forward 计数与实时状态 -->
+        <Grid Grid.Row="1" ColumnDefinitions="Auto,*" ColumnSpacing="10">
+          <WrapPanel ItemSpacing="8" LineSpacing="4" VerticalAlignment="Center">
+            <Border Background="{DynamicResource Brush.Obs.SuccessSoft}" CornerRadius="999" Padding="9,2" IsVisible="{Binding MdnsActive}">
+              <TextBlock Text="mDNS 本地发现 · 就绪" Foreground="{DynamicResource Brush.Status.Success}" FontSize="11.5" FontWeight="SemiBold" />
+            </Border>
+            <Border Background="{DynamicResource Brush.Bg.Inset}" CornerRadius="999" Padding="9,2" IsVisible="{Binding !MdnsActive}">
+              <TextBlock Text="mDNS 待机" Classes="Tertiary" FontSize="11.5" />
+            </Border>
+            <Border Background="{DynamicResource Brush.Obs.AmberSoft}" CornerRadius="999" Padding="9,2" IsVisible="{Binding PublicRelayConnected}">
+              <TextBlock Text="{Binding PublicRelayLabel, StringFormat='公网中继 · {0}'}" Foreground="{DynamicResource Brush.Status.Warning}" FontSize="11.5" FontWeight="SemiBold" />
+            </Border>
+            <Border Background="{DynamicResource Brush.Bg.Inset}" CornerRadius="999" Padding="9,2" IsVisible="{Binding !PublicRelayConnected}">
+              <TextBlock Text="{Binding PublicRelayLabel}" Classes="Secondary" FontSize="11.5" />
+            </Border>
+            <Border Background="{DynamicResource Brush.Obs.CyanSoft}" CornerRadius="999" Padding="9,2">
+              <TextBlock Text="{Binding SpaceCount, StringFormat='Spaces: {0}'}" Foreground="{DynamicResource Brush.Obs.Cyan}" Classes="Mono" FontSize="11.5" FontWeight="SemiBold" />
+            </Border>
+            <Border Background="{DynamicResource Brush.Accent.Soft}" CornerRadius="999" Padding="9,2">
+              <TextBlock Text="{Binding OnlinePeerCount, StringFormat='在线 Peers: {0}'}" Foreground="{DynamicResource Brush.Accent}" Classes="Mono" FontSize="11.5" FontWeight="SemiBold" />
+            </Border>
+            <Border Background="{DynamicResource Brush.Bg.Inset}" CornerRadius="999" Padding="9,2">
+              <TextBlock Text="{Binding ActiveForwardCount, StringFormat='活跃转发流: {0}'}" Classes="Mono Secondary" FontSize="11.5" />
+            </Border>
+          </WrapPanel>
+
+          <TextBlock Grid.Column="1" Text="{Binding Status}" Classes="Secondary" TextTrimming="CharacterEllipsis"
+                     HorizontalAlignment="Right" VerticalAlignment="Center"
+                     AutomationProperties.LiveSetting="Polite" />
+        </Grid>
+      </Grid>
+    </Border>
+
+    <!-- 主分页控制（唯一 TabControl，保持 SelectedIndex 0/1/2 兼容全部自动化与测试） -->
+    <TabControl Grid.Row="1" SelectedIndex="{Binding SelectedTabIndex, Mode=TwoWay}">
       <TabItem Header="Host / 节点 / Spaces">
-        <Grid RowDefinitions="Auto,*" RowSpacing="12" Margin="0,12,0,0">
-          <TextBlock Text="Fabric 节点由当前 Host 托管，生命周期随 Host 一并启停。离开页面仅暂停后台刷新，不会影响正在进行的协作任务。"
-                     Classes="Secondary" TextWrapping="Wrap" />
-          <TreeView Grid.Row="1" ItemsSource="{Binding Snapshot}" />
-        </Grid>
-      </TabItem>
-      <TabItem Header="原生管理">
-        <Grid ColumnDefinitions="*,6,*" Margin="0,12,0,0">
-          <Grid RowDefinitions="Auto,Auto,Auto,*,Auto,Auto" RowSpacing="8">
-            <ComboBox ItemsSource="{Binding Groups}" SelectedItem="{Binding SelectedGroup, Mode=TwoWay}" HorizontalAlignment="Stretch"
-                      AutomationProperties.Name="Fabric 管理分区" />
-            <ComboBox Grid.Row="1" ItemsSource="{Binding Commands}" SelectedItem="{Binding SelectedCommand, Mode=TwoWay}"
-                      HorizontalAlignment="Stretch" AutomationProperties.Name="Fabric 原生操作">
-              <ComboBox.ItemTemplate><DataTemplate x:DataType="vm:FabricCommandDefinition"><TextBlock Text="{Binding Label}" /></DataTemplate></ComboBox.ItemTemplate>
-            </ComboBox>
-            <TextBlock Grid.Row="2" Text="{Binding OperationHint}" TextWrapping="Wrap" Classes="Secondary" />
-            <ScrollViewer Grid.Row="3">
-              <ItemsControl ItemsSource="{Binding Fields}" Margin="0,0,8,0">
-                <ItemsControl.ItemTemplate><DataTemplate x:DataType="vm:FabricFieldViewModel"><views:FabricFieldView /></DataTemplate></ItemsControl.ItemTemplate>
-              </ItemsControl>
-            </ScrollViewer>
-            <CheckBox Grid.Row="4" Content="我已核实目标、参数和操作影响" IsChecked="{Binding Confirmed, Mode=TwoWay}" />
-            <StackPanel Grid.Row="5" Spacing="8">
-              <WrapPanel ItemSpacing="8" LineSpacing="8">
-                <Button Content="执行操作" Command="{Binding ExecuteCommand}" IsEnabled="{Binding CanExecuteSelected}" />
-                <Button Content="重试相同请求" Command="{Binding RetryCommand}" IsVisible="{Binding HasPending}" />
-                <Button Content="已核实上次结果" Command="{Binding AcknowledgePendingCommand}" IsVisible="{Binding HasPending}" />
-              </WrapPanel>
-              <SelectableTextBlock Text="{Binding RequestId, StringFormat='RequestId: {0}'}" Classes="Tertiary Mono" />
-            </StackPanel>
-          </Grid>
+        <Grid ColumnDefinitions="*,8,376" Margin="0,10,0,0">
+          <!-- 中心轨道雷达拓扑画布 -->
+          <Border Grid.Column="0"
+                  BorderBrush="{DynamicResource Brush.Obs.GlassBorder}"
+                  BorderThickness="1"
+                  CornerRadius="12"
+                  ClipToBounds="True">
+            <Panel>
+              <controls:FabricTopologyCanvas x:Name="TopologyCanvas"
+                                             Graph="{Binding Topology}"
+                                             SelectedNodeId="{Binding SelectedTopologyNodeId, Mode=TwoWay}" />
+
+              <!-- 左上角画布控制悬浮胶囊 -->
+              <Border Background="{DynamicResource Brush.Obs.Glass}"
+                      BorderBrush="{DynamicResource Brush.Obs.GlassBorder}"
+                      BorderThickness="1"
+                      CornerRadius="999"
+                      Padding="6,4"
+                      Margin="12"
+                      HorizontalAlignment="Left"
+                      VerticalAlignment="Top">
+                <StackPanel Orientation="Horizontal" Spacing="4">
+                  <Button Classes="Ghost" Padding="8,3" Content="放大 +" Click="OnZoomInClick" />
+                  <Button Classes="Ghost" Padding="8,3" Content="缩小 -" Click="OnZoomOutClick" />
+                  <Button Classes="Ghost" Padding="8,3" Content="复位 1:1" Click="OnResetViewClick" />
+                  <Border Width="1" Background="{DynamicResource Brush.Border.Subtle}" Margin="4,2" />
+                  <TextBlock Text="{Binding ReachabilityLabel}" Classes="Mono Secondary" VerticalAlignment="Center" Margin="4,0,6,0" FontSize="11" />
+                </StackPanel>
+              </Border>
+
+              <!-- 一键邀请与加入浮层抽屉 -->
+              <Border IsVisible="{Binding IsInviteDrawerOpen}"
+                      Background="{DynamicResource Brush.Obs.Glass}"
+                      BorderBrush="{DynamicResource Brush.Obs.Cyan}"
+                      BorderThickness="1"
+                      CornerRadius="12"
+                      Padding="14"
+                      Margin="14"
+                      Width="360"
+                      HorizontalAlignment="Right"
+                      VerticalAlignment="Top">
+                <StackPanel Spacing="10">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Text="一键签发与兑换邀请" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    <Button Grid.Column="1" Classes="Ghost" Padding="6,2" Content="关闭" Command="{Binding ToggleInviteDrawerCommand}" />
+                  </Grid>
+                  <StackPanel Spacing="6">
+                    <TextBlock Text="签发 Space 邀请 (fabric-inv1.)" Classes="Secondary" FontWeight="SemiBold" />
+                    <TextBox Text="{Binding QuickInviteSpaceId, Mode=TwoWay}" PlaceholderText="64 位 Space ID" Classes="Mono" />
+                    <Grid ColumnDefinitions="110,*" ColumnSpacing="8">
+                      <NumericUpDown Value="{Binding QuickInviteTtlSeconds, Mode=TwoWay}" Minimum="10" Maximum="300" Increment="30" FormatString="0" />
+                      <TextBox Grid.Column="1" Text="{Binding QuickInviteOutputPath, Mode=TwoWay}" PlaceholderText="票据输出路径（默认 StateDir）" />
+                    </Grid>
+                    <WrapPanel ItemSpacing="8">
+                      <Button Classes="Primary" Content="签发邀请码" Command="{Binding IssueQuickInviteCommand}" />
+                      <Button Classes="Ghost" Content="拷贝邀请码" Click="OnCopyIssuedInviteClick"
+                              IsVisible="{Binding IssuedInvitationCode, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                    </WrapPanel>
+                    <SelectableTextBlock Text="{Binding IssuedInvitationCode}" Classes="Mono Tertiary" TextTrimming="CharacterEllipsis"
+                                         IsVisible="{Binding IssuedInvitationCode, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                  </StackPanel>
+                  <Border Height="1" Background="{DynamicResource Brush.Border.Subtle}" />
+                  <StackPanel Spacing="6">
+                    <TextBlock Text="兑换邀请加入协作 Space" Classes="Secondary" FontWeight="SemiBold" />
+                    <TextBox Text="{Binding RedeemInvitationCode, Mode=TwoWay}" PlaceholderText="粘贴 fabric-inv1. 邀请字符串…" Classes="Mono" />
+                    <Button Classes="Primary" Content="兑换并加入 Space" Command="{Binding RedeemQuickInviteCommand}" HorizontalAlignment="Left" />
+                  </StackPanel>
+                </StackPanel>
+              </Border>
+            </Panel>
+          </Border>
+
           <GridSplitter Grid.Column="1" ResizeDirection="Columns" Background="Transparent" />
-          <Grid Grid.Column="2" RowDefinitions="Auto,*" Margin="8,0,0,0" RowSpacing="8">
-            <TextBlock Text="Runtime 响应" FontWeight="SemiBold" />
-            <TreeView Grid.Row="1" ItemsSource="{Binding Result}" />
-          </Grid>
+
+          <!-- 右侧玻璃态节点详情抽屉 -->
+          <Border Grid.Column="2"
+                  Background="{DynamicResource Brush.Obs.Glass}"
+                  BorderBrush="{DynamicResource Brush.Obs.GlassBorder}"
+                  BorderThickness="1"
+                  CornerRadius="12"
+                  Padding="14">
+            <ScrollViewer>
+              <StackPanel Spacing="12">
+                <!-- 节点身份头卡 -->
+                <StackPanel Spacing="4">
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                    <TextBlock Text="{Binding SelectedDetail.Title}" FontSize="15" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                    <Border Grid.Column="1" Background="{DynamicResource Brush.Obs.CyanSoft}" CornerRadius="999" Padding="8,2" VerticalAlignment="Center">
+                      <TextBlock Text="{Binding SelectedDetail.PathBadge}" Foreground="{DynamicResource Brush.Obs.Cyan}" FontSize="11" FontWeight="SemiBold" />
+                    </Border>
+                  </Grid>
+                  <TextBlock Text="{Binding SelectedDetail.Subtitle}" Classes="Secondary" TextWrapping="Wrap" />
+                  <Border Background="{DynamicResource Brush.Bg.Inset}" CornerRadius="6" Padding="8,5" Margin="0,4,0,0">
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+                      <SelectableTextBlock Text="{Binding SelectedDetail.EndpointId}" Classes="Mono Tertiary" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                      <Button Grid.Column="1" Classes="Ghost" Padding="4,2" ToolTip.Tip="复制选中节点 Endpoint ID" Click="OnCopySelectedEndpointClick">
+                        <Path Classes="Icon" Width="12" Height="12" Data="{StaticResource Icon.Copy}" />
+                      </Button>
+                    </Grid>
+                  </Border>
+                </StackPanel>
+
+                <!-- 权限范围与双 ALPN 通道状态 -->
+                <Border Background="{DynamicResource Brush.Bg.Card}" BorderBrush="{DynamicResource Brush.Border.Subtle}" BorderThickness="1" CornerRadius="8" Padding="10">
+                  <StackPanel Spacing="6">
+                    <TextBlock Text="信任范围与 ALPN 通道" FontWeight="SemiBold" FontSize="12.5" />
+                    <TextBlock Text="{Binding SelectedDetail.TrustScope}" Classes="Secondary" TextWrapping="Wrap" />
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                      <Border Background="{DynamicResource Brush.Obs.AmberSoft}" CornerRadius="5" Padding="6,2">
+                        <TextBlock Text="CTRL" Foreground="{DynamicResource Brush.Status.Warning}" Classes="Mono" FontSize="10.5" FontWeight="Bold" />
+                      </Border>
+                      <TextBlock Text="{Binding SelectedDetail.ControlAlpnStatus}" Classes="Mono Secondary" FontSize="11.5" VerticalAlignment="Center" />
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                      <Border Background="{DynamicResource Brush.Obs.CyanSoft}" CornerRadius="5" Padding="6,2">
+                        <TextBlock Text="SVC" Foreground="{DynamicResource Brush.Obs.Cyan}" Classes="Mono" FontSize="10.5" FontWeight="Bold" />
+                      </Border>
+                      <TextBlock Text="{Binding SelectedDetail.ServiceAlpnStatus}" Classes="Mono Secondary" FontSize="11.5" VerticalAlignment="Center" />
+                    </StackPanel>
+                  </StackPanel>
+                </Border>
+
+                <!-- 8 大服务族可视化健康胶囊条 -->
+                <StackPanel Spacing="6">
+                  <TextBlock Text="8 大服务族授权与健康矩阵" FontWeight="SemiBold" FontSize="12.5" />
+                  <ItemsControl ItemsSource="{Binding SelectedDetail.Services}">
+                    <ItemsControl.ItemsPanel>
+                      <ItemsPanelTemplate>
+                        <WrapPanel ItemSpacing="6" LineSpacing="6" />
+                      </ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate x:DataType="vm:FabricServiceHealthItem">
+                        <Button Classes="Ghost" Padding="0"
+                                Command="{Binding $parent[UserControl].((vm:FabricViewModel)DataContext).OpenServiceFamilyCommand}"
+                                CommandParameter="{Binding Family}">
+                          <Border Classes="ServiceCapsule" Classes.healthy="{Binding Healthy}">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                              <Ellipse Width="7" Height="7" Classes="HealthDot" Classes.online="{Binding Authorized}" VerticalAlignment="Center" />
+                              <TextBlock Text="{Binding DisplayLabel}" Classes="Mono" FontWeight="SemiBold" FontSize="11.5" />
+                              <TextBlock Text="{Binding Detail}" Classes="Tertiary Mono" FontSize="10.5" />
+                            </StackPanel>
+                          </Border>
+                        </Button>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                </StackPanel>
+
+                <!-- 快捷远端工作台动作 -->
+                <StackPanel Spacing="6">
+                  <TextBlock Text="远端直达操作" FontWeight="SemiBold" FontSize="12.5" />
+                  <UniformGrid Columns="2" RowSpacing="6" ColumnSpacing="6">
+                    <Button Classes="Primary" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" Content="进入远端终端" Command="{Binding OpenRemoteTerminalCommand}" />
+                    <Button Classes="SecondaryAction" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" Content="浏览远端文件" Command="{Binding BrowseRemoteFilesCommand}" />
+                    <Button Classes="SecondaryAction" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" Content="新建端口转发" Command="{Binding OpenPortForwardCommand}" />
+                    <Button Classes="SecondaryAction" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" Content="签发 / 拷贝邀请" Command="{Binding ToggleInviteDrawerCommand}" />
+                  </UniformGrid>
+                </StackPanel>
+
+                <!-- 折叠的 Runtime 原始快照树 -->
+                <Expander Header="Runtime 原始快照树">
+                  <TreeView ItemsSource="{Binding Snapshot}" MaxHeight="240" Margin="0,6,0,0" />
+                </Expander>
+              </StackPanel>
+            </ScrollViewer>
+          </Border>
         </Grid>
       </TabItem>
+
+      <TabItem Header="原生管理">
+        <Grid ColumnDefinitions="*,8,*" Margin="0,10,0,0">
+          <Border Grid.Column="0"
+                  Background="{DynamicResource Brush.Obs.Panel}"
+                  BorderBrush="{DynamicResource Brush.Obs.GlassBorder}"
+                  BorderThickness="1"
+                  CornerRadius="12"
+                  Padding="12">
+            <Grid RowDefinitions="Auto,Auto,Auto,*,Auto,Auto" RowSpacing="8">
+              <ComboBox ItemsSource="{Binding Groups}" SelectedItem="{Binding SelectedGroup, Mode=TwoWay}" HorizontalAlignment="Stretch"
+                        AutomationProperties.Name="Fabric 管理分区" />
+              <ComboBox Grid.Row="1" ItemsSource="{Binding Commands}" SelectedItem="{Binding SelectedCommand, Mode=TwoWay}"
+                        HorizontalAlignment="Stretch" AutomationProperties.Name="Fabric 原生操作">
+                <ComboBox.ItemTemplate>
+                  <DataTemplate x:DataType="vm:FabricCommandDefinition">
+                    <TextBlock Text="{Binding Label}" />
+                  </DataTemplate>
+                </ComboBox.ItemTemplate>
+              </ComboBox>
+              <Border Grid.Row="2" Background="{DynamicResource Brush.Bg.Inset}" CornerRadius="6" Padding="8,6">
+                <TextBlock Text="{Binding OperationHint}" TextWrapping="Wrap" Classes="Secondary" />
+              </Border>
+              <ScrollViewer Grid.Row="3">
+                <ItemsControl ItemsSource="{Binding Fields}" Margin="0,0,8,0">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="vm:FabricFieldViewModel">
+                      <views:FabricFieldView />
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </ScrollViewer>
+              <CheckBox Grid.Row="4" Content="我已核实目标、参数和操作影响" IsChecked="{Binding Confirmed, Mode=TwoWay}" />
+              <StackPanel Grid.Row="5" Spacing="8">
+                <WrapPanel ItemSpacing="8" LineSpacing="8">
+                  <Button Classes="Primary" Content="执行操作" Command="{Binding ExecuteCommand}" IsEnabled="{Binding CanExecuteSelected}" />
+                  <Button Classes="Ghost" Content="重试相同请求" Command="{Binding RetryCommand}" IsVisible="{Binding HasPending}" />
+                  <Button Classes="Ghost" Content="已核实上次结果" Command="{Binding AcknowledgePendingCommand}" IsVisible="{Binding HasPending}" />
+                </WrapPanel>
+                <SelectableTextBlock Text="{Binding RequestId, StringFormat='RequestId: {0}'}" Classes="Tertiary Mono" />
+              </StackPanel>
+            </Grid>
+          </Border>
+
+          <GridSplitter Grid.Column="1" ResizeDirection="Columns" Background="Transparent" />
+
+          <Border Grid.Column="2"
+                  Background="{DynamicResource Brush.Obs.Panel}"
+                  BorderBrush="{DynamicResource Brush.Obs.GlassBorder}"
+                  BorderThickness="1"
+                  CornerRadius="12"
+                  Padding="12">
+            <Grid RowDefinitions="Auto,*" RowSpacing="8">
+              <TextBlock Text="Runtime 响应" FontWeight="SemiBold" />
+              <TreeView Grid.Row="1" ItemsSource="{Binding Result}" />
+            </Grid>
+          </Border>
+        </Grid>
+      </TabItem>
+
       <TabItem Header="远端文件 / 终端 / 服务">
         <views:FabricRemoteView DataContext="{Binding Remote}" />
       </TabItem>
