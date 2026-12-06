@@ -82,7 +82,7 @@ expects = ["winget"]
 scope = "user"
 install = "winget install --id {package} --exact --silent --accept-package-agreements --accept-source-agreements --scope user"
 update = "winget upgrade --id {package} --exact --silent --accept-package-agreements --accept-source-agreements"
-installed = { cmd = "winget list --id {package} --exact --accept-source-agreements", regex = '(?m)\S+\s+(\d[\w.\-+]*)\s*$' }
+installed = { cmd = "winget list --accept-source-agreements --disable-interactivity", regex = '(?mi)\s{package}\s+(\d[\w.\-+]*)' }
 
 [methods.scoop]
 desc = "Scoop user-scope Windows package"
@@ -91,7 +91,7 @@ expects = ["scoop"]
 scope = "user"
 install = "scoop install {package}"
 update = "scoop update {package}"
-installed = { cmd = "scoop list {package}", regex = '(?m)^\s*{package}\s+(\S+)' }
+installed = { cmd = "scoop list", regex = '(?m)^\s*{package}\s+(\S+)' }
 
 [methods.choco]
 desc = "Chocolatey Windows package"
@@ -100,7 +100,7 @@ expects = ["choco"]
 scope = "system"
 install = "choco install {package} -y --no-progress"
 update = "choco upgrade {package} -y --no-progress"
-installed = { cmd = "choco list --exact {package} --limit-output", regex = '(?m)^{package}\|(\S+)' }
+installed = { cmd = "choco list --limit-output", regex = '(?mi)^{package}\|(\S+)' }
 
 [methods.cargo]
 desc = "Rust crate built or fetched with cargo"

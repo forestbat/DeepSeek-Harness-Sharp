@@ -20,8 +20,8 @@ public sealed record LatestOutcome(string? Version = null, string? Error = null)
 /** Probes installed tools/configs, runs deduplicated installed/latest queries, and computes snapshot statuses. */
 public static class SoftwareStatusProbe
 {
-    private static readonly TimeSpan DetectTimeout = TimeSpan.FromSeconds(15);
-    private static readonly TimeSpan QueryTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan DetectTimeout = TimeSpan.FromSeconds(8);
+    private static readonly TimeSpan QueryTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan LatestSuccessTtl = TimeSpan.FromHours(6);
     private static readonly TimeSpan LatestErrorTtl = TimeSpan.FromMinutes(30);
     private static readonly Regex DefaultVersionRegex = new(@"(\d+\.\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.-]+)?)", RegexOptions.Compiled);
@@ -349,12 +349,23 @@ public static class SoftwareStatusProbe
         CancellationToken cancellationToken)
     {
         HashSet<string> commands = new(StringComparer.Ordinal);
-        foreach (var (id, tool) in catalog.Tools)
+        foreach (var id in presentIds)
         {
+            if (!catalog.Tools.TryGetValue(id, out var tool))
+                continue;
             var route = SoftwarePlanner.ChooseToolRoute(id, tool, catalog, facts, preferSystem: !facts.UserMode, presentIds);
-            if (route.Chosen?.InstalledQuery?.Cmd is { } cmd)
-                commands.Add(cmd);
+            if (route.Chosen?.InstalledQuery?.Cmd is not { } cmd || string.IsNullOrWhiteSpace(cmd))
+                continue;
+            if (catalog.Methods.TryGetValue(route.Chosen.Via, out var method) &&
+                method.Expects.Any(expectedId => catalog.Tools.ContainsKey(expectedId) && !presentIds.Contains(expectedId)))
+            {
+                continue;
+            }
+            commands.Add(cmd);
         }
+
+        if (commands.Count == 0)
+            return new Dictionary<string, string>(StringComparer.Ordinal);
 
         Dictionary<string, string> results = new(StringComparer.Ordinal);
         await Task.WhenAll(commands.Select(async cmd =>
@@ -363,7 +374,7 @@ public static class SoftwareStatusProbe
             try
             {
                 var res = await runner.CaptureAsync(cmd, facts, effectivePath, QueryTimeout, cancellationToken).ConfigureAwait(false);
-                if (!string.IsNullOrWhiteSpace(res.Stdout))
+                if (!res.TimedOut && !string.IsNullOrWhiteSpace(res.Stdout))
                 {
                     lock (results)
                         results[cmd] = res.Stdout;

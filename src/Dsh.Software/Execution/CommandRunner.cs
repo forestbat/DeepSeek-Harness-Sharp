@@ -30,6 +30,7 @@ public sealed class ProcessCommandRunner : ISoftwareCommandRunner, IDisposable
     public const int MaxCaptureBytes = 1024 * 1024;
     public const int MaxStreamLineChars = 65536;
     private static readonly TimeSpan RetryCap = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan PipeDrainGracePeriod = TimeSpan.FromMilliseconds(500);
     private static readonly Regex AnsiEscapeRegex = new(@"\x1B\[[0-9;?]*[A-Za-z]", RegexOptions.Compiled);
     private readonly HttpClient _http;
     private readonly bool _ownsHttp;
@@ -84,7 +85,7 @@ public sealed class ProcessCommandRunner : ISoftwareCommandRunner, IDisposable
                 (ext.Equals(".cmd", StringComparison.OrdinalIgnoreCase) || ext.Equals(".bat", StringComparison.OrdinalIgnoreCase));
             var isPowerShellScript = facts.Os == "windows" && ext.Equals(".ps1", StringComparison.OrdinalIgnoreCase);
 
-            if (!isPowerShellScript)
+            if (!isPowerShellScript && (!isCmdBatch || CanRunViaCmdBatch(resolved, simple.Arguments)))
             {
                 var fastStartInfo = CreateBaseStartInfo(facts, effectivePath, workingDir);
                 if (isCmdBatch)
@@ -115,9 +116,12 @@ public sealed class ProcessCommandRunner : ISoftwareCommandRunner, IDisposable
 
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         linked.CancelAfter(timeout);
+        using var drainCts = new CancellationTokenSource();
 
-        var stdoutTask = ReadBoundedAsync(process.StandardOutput, MaxCaptureBytes);
-        var stderrTask = ReadBoundedAsync(process.StandardError, MaxCaptureBytes);
+        StringBuilder stdoutBuffer = new();
+        StringBuilder stderrBuffer = new();
+        var stdoutTask = ReadBoundedAsync(process.StandardOutput, MaxCaptureBytes, stdoutBuffer, drainCts.Token);
+        var stderrTask = ReadBoundedAsync(process.StandardError, MaxCaptureBytes, stderrBuffer, drainCts.Token);
 
         var timedOut = false;
         try
@@ -129,11 +133,16 @@ public sealed class ProcessCommandRunner : ISoftwareCommandRunner, IDisposable
             timedOut = !cancellationToken.IsCancellationRequested;
             KillTree(process);
             if (!timedOut)
+            {
+                await CancelDrainAsync(process, stdoutTask, stderrTask, drainCts).ConfigureAwait(false);
                 throw;
+            }
         }
 
-        var stdout = CleanText(await stdoutTask.ConfigureAwait(false));
-        var stderr = CleanText(await stderrTask.ConfigureAwait(false));
+        await DrainWithTimeoutAsync(process, stdoutTask, stderrTask, drainCts).ConfigureAwait(false);
+
+        var stdout = CleanText(ReadBufferSnapshot(stdoutTask, stdoutBuffer));
+        var stderr = CleanText(ReadBufferSnapshot(stderrTask, stderrBuffer));
         return new CommandOutput(timedOut ? -1 : process.ExitCode, stdout, stderr, timedOut);
     }
 
@@ -149,9 +158,10 @@ public sealed class ProcessCommandRunner : ISoftwareCommandRunner, IDisposable
         var secrets = CollectSecrets(startInfo.Environment);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         linked.CancelAfter(timeout);
+        using var drainCts = new CancellationTokenSource();
 
-        var stdoutTask = PumpStreamAsync(process.StandardOutput, secrets, onLine);
-        var stderrTask = PumpStreamAsync(process.StandardError, secrets, onLine);
+        var stdoutTask = PumpStreamAsync(process.StandardOutput, secrets, onLine, drainCts.Token);
+        var stderrTask = PumpStreamAsync(process.StandardError, secrets, onLine, drainCts.Token);
 
         try
         {
@@ -161,11 +171,15 @@ public sealed class ProcessCommandRunner : ISoftwareCommandRunner, IDisposable
         {
             KillTree(process);
             if (!cancellationToken.IsCancellationRequested)
+            {
+                await DrainWithTimeoutAsync(process, stdoutTask, stderrTask, drainCts).ConfigureAwait(false);
                 throw new TimeoutException($"Step timed out after {timeout.TotalSeconds:0}s.");
+            }
+            await CancelDrainAsync(process, stdoutTask, stderrTask, drainCts).ConfigureAwait(false);
             throw;
         }
 
-        await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
+        await DrainWithTimeoutAsync(process, stdoutTask, stderrTask, drainCts).ConfigureAwait(false);
         return process.ExitCode;
     }
 
@@ -308,6 +322,14 @@ public sealed class ProcessCommandRunner : ISoftwareCommandRunner, IDisposable
             startInfo.ArgumentList.Add(arg);
     }
 
+    private static bool CanRunViaCmdBatch(string resolvedPath, IReadOnlyList<string> arguments)
+    {
+        static bool ContainsUnsafeCmdChar(string value)
+            => value.IndexOfAny(['"', '%', '!', '\r', '\n']) >= 0;
+
+        return !ContainsUnsafeCmdChar(resolvedPath) && !arguments.Any(ContainsUnsafeCmdChar);
+    }
+
     private static void ConfigureCmdBatchStartInfo(
         ProcessStartInfo startInfo, string resolvedPath, string effectivePath, IReadOnlyList<string> arguments)
     {
@@ -315,7 +337,13 @@ public sealed class ProcessCommandRunner : ISoftwareCommandRunner, IDisposable
         StringBuilder cmdLine = new();
         cmdLine.Append('"').Append(resolvedPath).Append('"');
         foreach (var arg in arguments)
-            cmdLine.Append(' ').Append(arg);
+        {
+            cmdLine.Append(' ');
+            if (arg.Length == 0 || arg.IndexOfAny([' ', '\t', '&', '|', '<', '>', '^', '(', ')', ';', ',', '=']) >= 0)
+                cmdLine.Append('"').Append(arg).Append('"');
+            else
+                cmdLine.Append(arg);
+        }
         startInfo.Arguments = $"/d /s /c \"{cmdLine}\"";
     }
 
@@ -340,36 +368,104 @@ public sealed class ProcessCommandRunner : ISoftwareCommandRunner, IDisposable
         return [.. values.Distinct(StringComparer.Ordinal).OrderByDescending(static v => v.Length)];
     }
 
-    private static async Task<string> ReadBoundedAsync(StreamReader reader, int maxBytes)
+    private static async Task DrainWithTimeoutAsync(
+        Process process, Task stdoutTask, Task stderrTask, CancellationTokenSource drainCts)
     {
-        StringBuilder sb = new();
-        var buffer = new char[4096];
-        var remaining = maxBytes;
-        while (true)
+        var all = Task.WhenAll(stdoutTask, stderrTask);
+        try
         {
-            var read = await reader.ReadAsync(buffer, CancellationToken.None).ConfigureAwait(false);
-            if (read == 0)
-                break;
-            if (remaining > 0)
-            {
-                var take = Math.Min(read, remaining);
-                sb.Append(buffer, 0, take);
-                remaining -= take;
-            }
+            await all.WaitAsync(PipeDrainGracePeriod).ConfigureAwait(false);
         }
-        return sb.ToString();
+        catch (TimeoutException)
+        {
+            // A detached grandchild may still hold stdout/stderr handles open after the root exits or is killed.
+            await CancelDrainAsync(process, stdoutTask, stderrTask, drainCts).ConfigureAwait(false);
+        }
     }
 
-    private static async Task PumpStreamAsync(StreamReader reader, IReadOnlyList<string> secrets, Action<string> onLine)
+    private static async Task CancelDrainAsync(
+        Process process, Task stdoutTask, Task stderrTask, CancellationTokenSource drainCts)
     {
-        while (await reader.ReadLineAsync(CancellationToken.None).ConfigureAwait(false) is { } rawLine)
+        await drainCts.CancelAsync().ConfigureAwait(false);
+        ClosePipes(process);
+        ObserveFaults(stdoutTask);
+        ObserveFaults(stderrTask);
+    }
+
+    private static void ClosePipes(Process process)
+    {
+        try { process.StandardOutput.BaseStream.Dispose(); }
+        catch (Exception) { }
+        try { process.StandardError.BaseStream.Dispose(); }
+        catch (Exception) { }
+    }
+
+    private static void ObserveFaults(Task task)
+    {
+        if (task.IsCompleted)
         {
-            var cleaned = CleanText(rawLine);
-            if (cleaned.Length > MaxStreamLineChars)
-                cleaned = cleaned[..MaxStreamLineChars];
-            if (secrets.Count > 0)
-                cleaned = Redact(cleaned, secrets);
-            onLine(cleaned);
+            _ = task.Exception;
+            return;
+        }
+        _ = task.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
+
+    private static string ReadBufferSnapshot(Task<string> task, StringBuilder buffer)
+    {
+        if (task.IsCompletedSuccessfully)
+            return task.Result;
+        lock (buffer)
+            return buffer.ToString();
+    }
+
+    private static async Task<string> ReadBoundedAsync(
+        StreamReader reader, int maxBytes, StringBuilder sb, CancellationToken cancellationToken)
+    {
+        var buffer = new char[4096];
+        var remaining = maxBytes;
+        try
+        {
+            while (true)
+            {
+                var read = await reader.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+                if (read == 0)
+                    break;
+                if (remaining > 0)
+                {
+                    var take = Math.Min(read, remaining);
+                    lock (sb)
+                        sb.Append(buffer, 0, take);
+                    remaining -= take;
+                }
+            }
+        }
+        catch (Exception error) when (cancellationToken.IsCancellationRequested &&
+            error is OperationCanceledException or ObjectDisposedException or IOException or InvalidOperationException)
+        {
+        }
+        lock (sb)
+            return sb.ToString();
+    }
+
+    private static async Task PumpStreamAsync(
+        StreamReader reader, IReadOnlyList<string> secrets, Action<string> onLine, CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } rawLine)
+            {
+                var cleaned = CleanText(rawLine);
+                if (cleaned.Length > MaxStreamLineChars)
+                    cleaned = cleaned[..MaxStreamLineChars];
+                if (secrets.Count > 0)
+                    cleaned = Redact(cleaned, secrets);
+                onLine(cleaned);
+            }
+        }
+        catch (Exception error) when (cancellationToken.IsCancellationRequested &&
+            error is OperationCanceledException or ObjectDisposedException or IOException or InvalidOperationException)
+        {
         }
     }
 

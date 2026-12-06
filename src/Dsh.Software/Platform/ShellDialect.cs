@@ -22,20 +22,123 @@ public static class SoftwareShell
         if (string.IsNullOrWhiteSpace(command))
             return null;
 
-        foreach (var ch in command)
+        List<string> tokens = [];
+        StringBuilder current = new();
+        var hasToken = false;
+        var inSingleQuote = false;
+        var inDoubleQuote = false;
+
+        for (var i = 0; i < command.Length; i++)
         {
+            var ch = command[i];
+            if (inSingleQuote)
+            {
+                if (ch == '\'')
+                {
+                    if (os == "windows")
+                    {
+                        if (i + 1 < command.Length && command[i + 1] == '\'')
+                        {
+                            current.Append('\'');
+                            i++;
+                            continue;
+                        }
+                        inSingleQuote = false;
+                        if (i + 1 < command.Length && command[i + 1] is not (' ' or '\t'))
+                            return null;
+                        continue;
+                    }
+
+                    inSingleQuote = false;
+                    if (i + 2 < command.Length && command[i + 1] == '\\' && command[i + 2] == '\'')
+                    {
+                        current.Append('\'');
+                        i += 2;
+                    }
+                    continue;
+                }
+                if (ch is '\n' or '\r')
+                    return null;
+                current.Append(ch);
+                continue;
+            }
+
+            if (inDoubleQuote)
+            {
+                if (ch == '"')
+                {
+                    inDoubleQuote = false;
+                    if (os == "windows" && i + 1 < command.Length && command[i + 1] is not (' ' or '\t'))
+                        return null;
+                    continue;
+                }
+                if (ch is '$' or '`' or '\n' or '\r')
+                    return null;
+                if (os == "windows" && ch == '%')
+                    return null;
+                if (ch == '\\')
+                {
+                    if (os != "windows")
+                        return null;
+                    if (i + 1 < command.Length && command[i + 1] == '"')
+                        return null;
+                }
+                current.Append(ch);
+                continue;
+            }
+
+            if (ch is ' ' or '\t')
+            {
+                if (hasToken)
+                {
+                    tokens.Add(current.ToString());
+                    current.Clear();
+                    hasToken = false;
+                }
+                continue;
+            }
+
+            if (ch == '\'')
+            {
+                inSingleQuote = true;
+                hasToken = true;
+                continue;
+            }
+
+            if (ch == '"')
+            {
+                inDoubleQuote = true;
+                hasToken = true;
+                continue;
+            }
+
             if (ch is '|' or '&' or ';' or '>' or '<' or '$' or '(' or ')' or '`'
-                or '\'' or '"' or '\n' or '\r' or '*' or '?' or '~' or '='
-                or '{' or '}' or '%' or '^')
+                or '\n' or '\r' or '*' or '?' or '~' or '{' or '}' or '%' or '^')
             {
                 return null;
             }
+            if (ch == '#' && !hasToken)
+                return null;
+            if (ch == '=' && tokens.Count == 0)
+                return null;
             if (os != "windows" && ch == '\\')
                 return null;
+
+            hasToken = true;
+            current.Append(ch);
         }
 
-        var tokens = command.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
-        if (tokens.Length == 0 || ShellBuiltinNames.Contains(tokens[0]))
+        if (inSingleQuote || inDoubleQuote)
+            return null;
+
+        if (hasToken)
+            tokens.Add(current.ToString());
+
+        if (tokens.Count == 0 || string.IsNullOrEmpty(tokens[0]))
+            return null;
+
+        var exeName = tokens[0].Split(['/', '\\'])[^1];
+        if (ShellBuiltinNames.Contains(tokens[0]) || ShellBuiltinNames.Contains(exeName))
             return null;
 
         return new SimpleCommand(tokens[0], tokens[1..]);
@@ -83,7 +186,12 @@ public static class SoftwareShell
             startInfo.ArgumentList.Add("-NonInteractive");
             startInfo.ArgumentList.Add("-ExecutionPolicy");
             startInfo.ArgumentList.Add("Bypass");
-            var wrapped = $"$ErrorActionPreference = 'Stop'; {command}; if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}";
+            var trimmed = command.TrimStart();
+            // Quoted paths require PowerShell's call operator (&) so they execute instead of failing syntax or echoing a literal string.
+            var effectiveCommand = trimmed.Length > 0 && trimmed[0] is '\'' or '"' && TryParseSimpleCommand(trimmed, os) is not null
+                ? $"& {trimmed}"
+                : command;
+            var wrapped = $"$ErrorActionPreference = 'Stop'; {effectiveCommand}; if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}";
             var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(wrapped));
             startInfo.ArgumentList.Add("-EncodedCommand");
             startInfo.ArgumentList.Add(encoded);
