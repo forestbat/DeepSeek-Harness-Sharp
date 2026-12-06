@@ -41,6 +41,9 @@ public sealed record HarnessHome(string Root)
     /** 远端 host 自己的持久状态(会话登记表)。 */
     public string HostPath => SubPath("host");
 
+    /** Embedded Fabric node state (identity, Spaces, exposures, local IPC socket) owned by this Host. */
+    public string FabricPath => SubPath("fabric");
+
     public string AgentPresetsPath => SubPath(".agent-presets");
 
     public string SettingsFile => Path.Combine(Root, "settings.yaml");
@@ -59,7 +62,8 @@ public sealed record HarnessHome(string Root)
         "logs",
         "cache",
         ".agent-presets",
-        "host"
+        "host",
+        "fabric"
     ];
 
     public void Ensure()
