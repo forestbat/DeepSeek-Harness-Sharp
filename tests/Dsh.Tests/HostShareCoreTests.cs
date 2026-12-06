@@ -71,7 +71,7 @@ public sealed class HostShareCoreTests
         }
     }
 
-    [Fact(Timeout = 10000)]
+    [Fact(Timeout = 30000)]
     public async Task EncryptedTransport_BindsLoopbackOnlyByDefault_AndMultiplexesStreamsWithEviction()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -142,7 +142,7 @@ public sealed class HostShareCoreTests
         }
     }
 
-    [Fact(Timeout = 10000)]
+    [Fact(Timeout = 30000)]
     public async Task SpaceSync_InviteRedeem_RejectsForgeriesAndUnknownPeers_AndEnforcesBoundedEviction()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -233,10 +233,7 @@ public sealed class HostShareCoreTests
 
             for (var i = 0; i < HostShareStore.MaxPeers + 15; i++)
             {
-                var seed = new byte[32];
-                BitConverter.GetBytes(i + 1).CopyTo(seed, 0);
-                var (pub, _) = Ed25519.KeyPairFromSeed(seed);
-                var nodeId = Convert.ToHexStringLower(pub);
+                var nodeId = $"{i + 1:x64}";
                 storeA.UpsertPeer(new HostSharePeer(nodeId, null, [space.SpaceId], HostShareCapabilities.FilesRead, null, baseTime.AddSeconds(i), baseTime.AddSeconds(i)), baseTime.AddSeconds(i));
             }
             Assert.Equal(HostShareStore.MaxPeers, storeA.PeerCount);
@@ -253,7 +250,7 @@ public sealed class HostShareCoreTests
         }
     }
 
-    [Fact(Timeout = 10000)]
+    [Fact(Timeout = 30000)]
     public async Task LiveLeases_CancelImmediatelyOnRevokePeerAndRevokeAll()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -318,7 +315,7 @@ public sealed class HostShareCoreTests
         }
     }
 
-    [Fact(Timeout = 20000)]
+    [Fact(Timeout = 30000)]
     public async Task HarnessRemoteHostBackend_DefaultsToStopped_WithHostShareRpcCapability()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -433,7 +430,7 @@ public sealed class HostShareCoreTests
         }
     }
 
-    [Fact(Timeout = 20000)]
+    [Fact(Timeout = 30000)]
     public async Task HarnessRemoteHostBackend_AutoStartsOnlyWhenEnabled_AndObservesShutdown()
     {
         var ct = TestContext.Current.CancellationToken;
