@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and stage the required native iroh-c-ffi shared library and license notices from one verified source revision.
+# Explicitly provision the optional native iroh-c-ffi shared library from one verified source revision.
 set -euo pipefail
 
 SCRIPT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/fetch-iroh-c-ffi.sh"

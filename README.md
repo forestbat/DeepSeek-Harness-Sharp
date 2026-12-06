@@ -24,14 +24,6 @@ irm https://raw.githubusercontent.com/forestbat/DeepSeek-Harness-Sharp/master/sc
 
    首次运行使用带注释的模板作为默认配置,保存设置时才写入文件,不会覆盖已有配置;插件开关与参数写在 `plugins:` 段。
 2. 测试性构建与运行:
-   从源码构建或发布前，先准备随包分发的 `iroh-c-ffi` 原生库（Release 发行包已内置，终端用户无需单独安装）：
-   ```bash
-   # Linux / macOS（按目标平台选择 linux-x64 / linux-arm64 / osx-x64 / osx-arm64）
-   bash scripts/fetch-iroh-c-ffi.sh linux-x64
-
-   # Windows (PowerShell 7)
-   pwsh -NoProfile -File scripts/fetch-iroh-c-ffi.ps1 -Rid win-x64
-   ```
    ```bash
    dotnet build # 只构建不运行
    dotnet run --project DeepSeek-Harness-Sharp/DeepSeek-Harness-Sharp.csproj  # 执行构建并启动
@@ -352,7 +344,6 @@ scripts:
 
 ## 跨机器协作
 
-发行包内置 `iroh-c-ffi` 原生库及第三方许可说明（位于安装目录的 `licenses/iroh-c-ffi/`），Host 启动时自动拉起内嵌 Fabric 节点。
 运行 `dsharp gui`，打开工作台的 **机器 → 跨机协作**。
 在页面选择兼容的运行时可执行程序，并填入对应的绝对状态目录。
 已启动的本机运行时可以直接连接，需要启动、停止或重启时使用页面上的操作。

@@ -71,40 +71,6 @@ jobs:
           # Keep the generator's cold restore covered before this runner builds a product.
           dotnet publish tests/Dsh.NativePluginSample -c Release --nologo -v m
 
-      - name: Download the iroh-c-ffi native library built for this run
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: iroh-c-ffi-${{ inputs.os }}
-          path: artifacts
-
-      - name: Prepare the required iroh-c-ffi native library
-        shell: bash
-        run: |
-          set -euo pipefail
-          RID='${{ inputs.rid }}'
-          if [ -f artifacts/iroh-c-ffi-component.tar ]; then
-            mkdir -p artifacts/iroh-c-ffi
-            TAR="tar"
-            if [ "$RUNNER_OS" = "Windows" ]; then
-              TAR="$(cygpath -u "$WINDIR")/System32/tar.exe"
-            fi
-            "$TAR" -xf artifacts/iroh-c-ffi-component.tar -C artifacts/iroh-c-ffi
-          fi
-          case "$RID" in
-            win-*) FILE="iroh_c_ffi.dll" ;;
-            osx-*) FILE="libiroh_c_ffi.dylib" ;;
-            linux-*) FILE="libiroh_c_ffi.so" ;;
-            *) echo "::error::Unsupported RID for iroh-c-ffi: $RID"; exit 1 ;;
-          esac
-          if [ ! -f "artifacts/iroh-c-ffi/$RID/$FILE" ] || [ ! -s "artifacts/iroh-c-ffi/$RID/NOTICE.txt" ]; then
-            if [ "$RUNNER_OS" = "Windows" ]; then
-              pwsh -NoProfile -File scripts/fetch-iroh-c-ffi.ps1 -Rid "$RID"
-            else
-              bash scripts/fetch-iroh-c-ffi.sh "$RID"
-            fi
-          fi
-
       - name: Publish the product NativeAOT entry
         shell: bash
         run: |
@@ -114,7 +80,6 @@ jobs:
             -c Release -r "$RID" -p:PublishAot=true --self-contained true
             -p:DebugSymbols=false -p:DebugType=none
             -p:DshNativeCompiler='${{ inputs.native-cc }}' -p:DshShipFaultProbe=true
-            -p:DshRequireIrohCFfi=true
             --nologo -v m
           )
           dotnet publish '${{ matrix.project }}' "${PUBLISH_ARGS[@]}"
@@ -230,10 +195,9 @@ jobs:
           bash scripts/assert-aot-output.sh "$PUB"
           bash scripts/assert-aot-output.sh "$GUI_PUB" dsh-gui
           for ROOT in "$PUB" "$GUI_PUB"; do
-            for NATIVE in dsh_plugin_guard dsh_fault_probe iroh_c_ffi; do
+            for NATIVE in dsh_plugin_guard dsh_fault_probe; do
               printf '%s\n' "$ROOT"/* | grep -E "/(lib)?$NATIVE\.(dll|so|dylib)$" || { echo "::error::AOT output is missing $NATIVE in $ROOT"; exit 1; }
             done
-            test -s "$ROOT/licenses/iroh-c-ffi/NOTICE.txt" || { echo "::error::AOT output is missing licenses/iroh-c-ffi/NOTICE.txt in $ROOT"; exit 1; }
           done
           mkdir -p "$PUB/plugins"
           EXE="$PUB/dsharp"
@@ -296,11 +260,6 @@ jobs:
           # Archive each complete entry root before artifact upload changes Unix modes.
           "$TAR" -cf "artifacts/aot-$RID-cli.tar" -C "$PUB" .
           "$TAR" -cf "artifacts/aot-$RID-gui.tar" -C "$GUI_PUB" .
-          for ARCHIVE in "artifacts/aot-$RID-cli.tar" "artifacts/aot-$RID-gui.tar"; do
-            ENTRIES="$("$TAR" -tf "$ARCHIVE")"
-            grep -E '(^\./)?(lib)?iroh_c_ffi\.(dll|so|dylib)$' <<<"$ENTRIES" || { echo "::error::Archive $ARCHIVE is missing iroh_c_ffi"; exit 1; }
-            grep -E '(^\./)?licenses/iroh-c-ffi/NOTICE\.txt$' <<<"$ENTRIES" || { echo "::error::Archive $ARCHIVE is missing licenses/iroh-c-ffi/NOTICE.txt"; exit 1; }
-          done
 
       - uses: actions/upload-artifact@v4
         with:
