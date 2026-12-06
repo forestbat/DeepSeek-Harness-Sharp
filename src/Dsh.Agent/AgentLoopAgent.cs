@@ -60,6 +60,8 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
     private readonly ConcurrentDictionary<MessageId, MessageAttribution> _attributions = [];
     private volatile MessageAttribution? _activeTurnAttribution;
     private readonly Action<Session, SessionEvent> _onSessionAppended;
+
+    public MessageAttribution? ActiveTurnAttribution => _activeTurnAttribution;
     private PromptAssembly? _pendingAssembly;
     private string? _pendingReminder;
     private string? _lastDynamicText;
@@ -171,7 +173,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
                 : inboxAttr ?? busAttr;
             if (found is null)
                 continue;
-            if (selected is null || found.TrustLevel >= selected.TrustLevel)
+            if (selected is null || found.TrustLevel.IsAtLeastAsRestrictiveAs(selected.TrustLevel))
                 selected = found;
         }
         return selected;
@@ -442,6 +444,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
 
     private async Task KickCore(Phase.Running running)
     {
+        using var _ = AgentTurnAttribution.Enter(null);
         try
         {
             while (await Turn(running))
@@ -546,7 +549,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
                 }
                 var enter = (PreStepDecision.Enter)decision;
                 if (TakeStepAttribution(enter.Messages) is { } stepAttribution
-                    && (activeAttribution is null || stepAttribution.TrustLevel >= activeAttribution.TrustLevel))
+                    && (activeAttribution is null || stepAttribution.TrustLevel.IsAtLeastAsRestrictiveAs(activeAttribution.TrustLevel)))
                 {
                     attributionScope?.Dispose();
                     activeAttribution = stepAttribution;
