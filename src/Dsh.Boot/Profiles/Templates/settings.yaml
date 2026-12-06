@@ -732,6 +732,12 @@ plugins:
 #         args: {}
 # 外部编辑器列表; 列表第一项是 favorite
 # external_editor: []
+# 加密点对点共享（默认关闭）
+# host_share:
+#   是否随宿主自动启用点对点共享监听
+#   enabled: false
+#   监听范围（loopback 或 lan）
+#   listen_scope: "loopback"
 # 插件开关
 # plugins:
 #   <id>:
