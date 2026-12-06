@@ -35,6 +35,9 @@ public interface ISessionSequencer
 
     /** 已经落盘的事件条数(不含还在缓冲里的): 重编号只能从它之后开始, 否则会把已写的号改掉。 */
     long DurableCount { get; }
+
+    /** Sync the minimum sequence floor before issuing new numbers so already-committed in-memory events cannot lag. */
+    void SyncMinNextSeq(long minNextSeq) { }
 }
 
 public interface ISessionHandle : IDisposable
