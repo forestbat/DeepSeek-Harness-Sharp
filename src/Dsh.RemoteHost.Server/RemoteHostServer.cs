@@ -69,6 +69,7 @@ public sealed class RemoteHostServer(
         if (backend.Network is IRemoteNetworkReloadBackend) capabilities.Add(NetworkProtocol.ReloadCapability);
         if (backend.Editor is not null) capabilities.Add(EditorProtocol.Capability);
         if (backend.Editor?.Clients is not null) capabilities.Add(EditorProtocol.ClientCapability);
+        if (backend.Share is not null) capabilities.Add(HostShareProtocol.Capability);
         if (backend.Session is IRemoteLogSliceBackend) capabilities.Add(HostProtocol.LogSliceCapability);
         return capabilities;
     }
@@ -188,6 +189,10 @@ public sealed class RemoteHostServer(
             if (backend.Editor is { } editor)
             {
                 _editor = new HostEditorMethods(editor, EnsureAuthenticated, id, lifetime);
+            }
+            if (backend.Share is { } share)
+            {
+                targets.Add(new(RpcTargetMetadata.FromShape<IHostShareRpc>(), new HostShareMethods(share, EnsureAuthenticated)));
             }
             return targets;
         }

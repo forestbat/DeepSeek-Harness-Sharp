@@ -19,6 +19,7 @@ public interface IRemoteHostBackend
     IRemotePluginsBackend? Plugins { get; }
     IRemoteNetworkBackend? Network { get; }
     IRemoteEditorBackend? Editor => null;
+    IRemoteShareBackend? Share => null;
 }
 
 /** Required session execution and event stream. Subscribe installs its live listener before returning. */
@@ -106,6 +107,20 @@ public interface IRemoteEditorBackend
     IEditorService Service { get; }
     Dsh.Ide.Bridge.EditorClientDispatcher? Clients { get; }
     HostPathPolicy? Paths => null;
+}
+
+public interface IRemoteShareBackend
+{
+    Task<HostShareStatusDto> StatusAsync(CancellationToken cancellationToken);
+    Task<HostShareStatusDto> EnableAsync(HostShareEnableRequest request, CancellationToken cancellationToken);
+    Task<HostShareStatusDto> DisableAsync(CancellationToken cancellationToken);
+    Task<HostShareSpaceDto> CreateSpaceAsync(HostShareSpaceCreateRequest request, CancellationToken cancellationToken);
+    Task<IReadOnlyList<HostShareSpaceDto>> ListSpacesAsync(CancellationToken cancellationToken);
+    Task<HostShareInviteResult> CreateInviteAsync(HostShareInviteRequest request, CancellationToken cancellationToken);
+    Task<HostShareSpaceDto> JoinAsync(HostShareJoinRequest request, CancellationToken cancellationToken);
+    Task<IReadOnlyList<HostSharePeerDto>> ListPeersAsync(CancellationToken cancellationToken);
+    Task<HostShareRevokeResult> RevokePeerAsync(HostShareRevokeRequest request, CancellationToken cancellationToken);
+    Task<HostShareRevokeResult> RevokeAllAsync(HostShareRevokeAllRequest request, CancellationToken cancellationToken);
 }
 
 
