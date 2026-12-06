@@ -10,7 +10,8 @@ internal sealed class FabricServiceDispatcher(
     FabricFilesService filesService,
     FabricProcessManager processManager,
     FabricAgentManager agentManager,
-    FabricHostedServiceManager hostedServiceManager)
+    FabricHostedServiceManager hostedServiceManager,
+    FabricSecurityGuard? security = null)
 {
     public async Task HandleConnectionAsync(IFabricPeerConnection connection, CancellationToken hostToken)
     {
@@ -92,10 +93,10 @@ internal sealed class FabricServiceDispatcher(
                         await filesService.HandleTransferAsync(peerEndpointId, requestIdHex, stream, body, lease).ConfigureAwait(false);
                         break;
                     case "exec":
-                        await FabricExecService.HandleAsync(stream, body, lease).ConfigureAwait(false);
+                        await FabricExecService.HandleAsync(stream, body, lease, security).ConfigureAwait(false);
                         break;
                     case "shell":
-                        await FabricShellService.HandleAsync(stream, body, lease).ConfigureAwait(false);
+                        await FabricShellService.HandleAsync(stream, body, lease, security).ConfigureAwait(false);
                         break;
                     case "proxy":
                         await FabricProxyService.HandleAsync(state, peerEndpointId, stream, body, lease).ConfigureAwait(false);
@@ -117,6 +118,15 @@ internal sealed class FabricServiceDispatcher(
                 {
                     await FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream,
                         FabricProtocolConstants.OutcomeErrorFrame(FabricProtocolConstants.ShutdownStatus), CancellationToken.None).ConfigureAwait(false);
+                }
+                catch { }
+            }
+            catch (UnauthorizedAccessException)
+            {
+                try
+                {
+                    await FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream,
+                        FabricProtocolConstants.OutcomeErrorFrame(FabricProtocolConstants.UnauthorizedStatus), CancellationToken.None).ConfigureAwait(false);
                 }
                 catch { }
             }

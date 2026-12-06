@@ -9,7 +9,7 @@ internal static class FabricExecService
 {
     private const int ChunkBytes = 16_384;
 
-    public static async Task HandleAsync(Stream stream, JsonNode body, FabricSessionLease lease)
+    public static async Task HandleAsync(Stream stream, JsonNode body, FabricSessionLease lease, FabricSecurityGuard? security = null)
     {
         if (body is not JsonArray req || req.Count < 3 || req[0] is not JsonArray prog || prog.Count < 1)
         {
@@ -27,6 +27,26 @@ internal static class FabricExecService
         var cwd = prog.Count > 2 ? prog[2]?.GetValue<string>() : null;
         var enableStdin = req[1]?.GetValue<bool>() ?? false;
         var timeoutMs = req[2]?.GetValue<ulong>() ?? 60_000;
+        var commandSummary = args.Count == 0 ? program : $"{program} {string.Join(' ', args)}";
+
+        string workingDirectory;
+        try
+        {
+            workingDirectory = security is not null
+                ? security.ResolveValidatedWorkingDirectory(cwd, "fabric_exec", commandSummary)
+                : (string.IsNullOrWhiteSpace(cwd) ? Environment.CurrentDirectory : cwd);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            await FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream,
+                FabricProtocolConstants.RejectFrame(FabricProtocolConstants.UnauthorizedStatus), CancellationToken.None).ConfigureAwait(false);
+            return;
+        }
+        catch (Exception ex) when (ex is DirectoryNotFoundException or ArgumentException)
+        {
+            await SendOutcomeErrorAsync(stream, FabricProtocolConstants.InvalidInputStatus).ConfigureAwait(false);
+            return;
+        }
 
         var startInfo = new ProcessStartInfo(program)
         {
@@ -34,8 +54,9 @@ internal static class FabricExecService
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
-            WorkingDirectory = string.IsNullOrWhiteSpace(cwd) ? Environment.CurrentDirectory : cwd,
+            WorkingDirectory = workingDirectory,
         };
+        FabricProcessEnvironment.Scrub(startInfo.Environment);
         foreach (var arg in args)
             startInfo.ArgumentList.Add(arg);
 

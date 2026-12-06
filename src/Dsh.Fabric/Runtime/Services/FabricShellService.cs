@@ -7,7 +7,7 @@ namespace Dsh.Fabric.Runtime.Services;
 /** Interactive remote `shell` service powered by `Dsh.Pty.PtySession` with resize and revocation handling. */
 internal static class FabricShellService
 {
-    public static async Task HandleAsync(Stream stream, JsonNode body, FabricSessionLease lease)
+    public static async Task HandleAsync(Stream stream, JsonNode body, FabricSessionLease lease, FabricSecurityGuard? security = null)
     {
         if (body is not JsonArray req || req.Count < 4 || req[0] is not JsonArray prog)
         {
@@ -25,12 +25,33 @@ internal static class FabricShellService
         var cols = dims is { Count: 2 } ? checked((ushort)FabricProtocolConstants.ReadUInt64(dims[0])) : (ushort)80;
         var rows = dims is { Count: 2 } ? checked((ushort)FabricProtocolConstants.ReadUInt64(dims[1])) : (ushort)24;
         var lifetimeMs = FabricProtocolConstants.ReadUInt64(req[3]);
+        var commandSummary = args.Count == 0 ? program : $"{program} {string.Join(' ', args)}";
+
+        string workingDirectory;
+        try
+        {
+            workingDirectory = security is not null
+                ? security.ResolveValidatedWorkingDirectory(cwd, "fabric_shell", commandSummary)
+                : (string.IsNullOrWhiteSpace(cwd) ? Environment.CurrentDirectory : cwd);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            await FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream,
+                FabricProtocolConstants.RejectFrame(FabricProtocolConstants.UnauthorizedStatus), CancellationToken.None).ConfigureAwait(false);
+            return;
+        }
+        catch (Exception ex) when (ex is DirectoryNotFoundException or ArgumentException)
+        {
+            await SendOutcomeErrorAsync(stream, FabricProtocolConstants.InvalidInputStatus).ConfigureAwait(false);
+            return;
+        }
 
         using var pty = await PtyHost.Default.StartAsync(new PtyStartInfo
         {
             FileName = program,
             Arguments = args,
-            WorkingDirectory = string.IsNullOrWhiteSpace(cwd) ? Environment.CurrentDirectory : cwd,
+            WorkingDirectory = workingDirectory,
+            Environment = FabricProcessEnvironment.BuildPtyRemovalOverrides(),
             Columns = cols,
             Rows = rows,
         }, cancellationToken: lease.Token).ConfigureAwait(false);

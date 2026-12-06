@@ -7,7 +7,7 @@ using Dsh.Runtime;
 namespace Dsh.Fabric.Runtime.Services;
 
 /** Handles remote `files` (inline file ops) and `transfer` (resumable, BLAKE3-verified streaming) services. */
-internal sealed class FabricFilesService(FabricStateStore state)
+internal sealed class FabricFilesService(FabricStateStore state, FabricSecurityGuard? security = null)
 {
     private readonly ConcurrentDictionary<string, JsonArray> _uploadReplay = new(StringComparer.Ordinal);
 
@@ -77,7 +77,7 @@ internal sealed class FabricFilesService(FabricStateStore state)
                         await SendOutcomeErrorAsync(stream, FabricProtocolConstants.InvalidInputStatus).ConfigureAwait(false);
                         return;
                     }
-                    var path = await ResolveAuthorizedPathAsync(peerEndpointId, wrapped[1], write: false, lease.Token).ConfigureAwait(false);
+                    var path = await ResolveAuthorizedPathAsync(peerEndpointId, wrapped[1], write: false, "fabric_transfer", lease.Token).ConfigureAwait(false);
                     if (path is null)
                     {
                         await FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream,
@@ -96,7 +96,7 @@ internal sealed class FabricFilesService(FabricStateStore state)
                         await SendOutcomeErrorAsync(stream, FabricProtocolConstants.InvalidInputStatus).ConfigureAwait(false);
                         return;
                     }
-                    var path = await ResolveAuthorizedPathAsync(peerEndpointId, wrapped[1], write: true, lease.Token).ConfigureAwait(false);
+                    var path = await ResolveAuthorizedPathAsync(peerEndpointId, wrapped[1], write: true, "fabric_transfer", lease.Token).ConfigureAwait(false);
                     if (path is null)
                     {
                         await FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream,
@@ -288,7 +288,7 @@ internal sealed class FabricFilesService(FabricStateStore state)
 
     private async Task HandleStatAsync(string peerEndpointId, Stream stream, JsonArray req, CancellationToken ct)
     {
-        var path = await ResolveAuthorizedPathAsync(peerEndpointId, req[1], write: false, ct).ConfigureAwait(false);
+        var path = await ResolveAuthorizedPathAsync(peerEndpointId, req[1], write: false, "fabric_files", ct).ConfigureAwait(false);
         if (path is null)
         {
             await FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream,
@@ -320,7 +320,7 @@ internal sealed class FabricFilesService(FabricStateStore state)
 
     private async Task HandleListAsync(string peerEndpointId, Stream stream, JsonArray req, CancellationToken ct)
     {
-        var path = await ResolveAuthorizedPathAsync(peerEndpointId, req[1], write: false, ct).ConfigureAwait(false);
+        var path = await ResolveAuthorizedPathAsync(peerEndpointId, req[1], write: false, "fabric_files", ct).ConfigureAwait(false);
         if (path is null)
         {
             await FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream,
@@ -346,7 +346,7 @@ internal sealed class FabricFilesService(FabricStateStore state)
 
     private async Task HandleMkdirAsync(string peerEndpointId, Stream stream, JsonArray req, CancellationToken ct)
     {
-        var path = await ResolveAuthorizedPathAsync(peerEndpointId, req[1], write: true, ct).ConfigureAwait(false);
+        var path = await ResolveAuthorizedPathAsync(peerEndpointId, req[1], write: true, "fabric_files", ct).ConfigureAwait(false);
         if (path is null)
         {
             await FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream,
@@ -360,7 +360,7 @@ internal sealed class FabricFilesService(FabricStateStore state)
 
     private async Task HandleReadAsync(string peerEndpointId, Stream stream, JsonArray req, CancellationToken ct)
     {
-        var path = await ResolveAuthorizedPathAsync(peerEndpointId, req[1], write: false, ct).ConfigureAwait(false);
+        var path = await ResolveAuthorizedPathAsync(peerEndpointId, req[1], write: false, "fabric_files", ct).ConfigureAwait(false);
         if (path is null)
         {
             await FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream,
@@ -401,7 +401,7 @@ internal sealed class FabricFilesService(FabricStateStore state)
 
     private async Task HandleWriteAsync(string peerEndpointId, Stream stream, JsonArray req, CancellationToken ct)
     {
-        var path = await ResolveAuthorizedPathAsync(peerEndpointId, req[1], write: true, ct).ConfigureAwait(false);
+        var path = await ResolveAuthorizedPathAsync(peerEndpointId, req[1], write: true, "fabric_files", ct).ConfigureAwait(false);
         if (path is null)
         {
             await FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream,
@@ -463,8 +463,8 @@ internal sealed class FabricFilesService(FabricStateStore state)
             await SendOutcomeErrorAsync(stream, FabricProtocolConstants.InvalidInputStatus).ConfigureAwait(false);
             return;
         }
-        var from = await ResolveAuthorizedPathAsync(peerEndpointId, req[1], write: true, ct).ConfigureAwait(false);
-        var to = await ResolveAuthorizedPathAsync(peerEndpointId, req[2], write: true, ct).ConfigureAwait(false);
+        var from = await ResolveAuthorizedPathAsync(peerEndpointId, req[1], write: true, "fabric_files", ct).ConfigureAwait(false);
+        var to = await ResolveAuthorizedPathAsync(peerEndpointId, req[2], write: true, "fabric_files", ct).ConfigureAwait(false);
         if (from is null || to is null)
         {
             await FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream,
@@ -485,7 +485,7 @@ internal sealed class FabricFilesService(FabricStateStore state)
 
     private async Task HandleRemoveAsync(string peerEndpointId, Stream stream, JsonArray req, CancellationToken ct)
     {
-        var path = await ResolveAuthorizedPathAsync(peerEndpointId, req[1], write: true, ct).ConfigureAwait(false);
+        var path = await ResolveAuthorizedPathAsync(peerEndpointId, req[1], write: true, "fabric_files", ct).ConfigureAwait(false);
         if (path is null)
         {
             await FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream,
@@ -507,7 +507,7 @@ internal sealed class FabricFilesService(FabricStateStore state)
         await FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream, FabricProtocolConstants.OutcomeOkFrame(new JsonArray()), ct).ConfigureAwait(false);
     }
 
-    private async Task<string?> ResolveAuthorizedPathAsync(string peerEndpointId, JsonNode? pathNode, bool write, CancellationToken ct)
+    private async Task<string?> ResolveAuthorizedPathAsync(string peerEndpointId, JsonNode? pathNode, bool write, string toolName, CancellationToken ct)
     {
         if (pathNode is not JsonArray pair || pair.Count != 2 || pair[1] is not JsonArray comps)
             throw new FabricApiException("invalid_request", "Invalid Fabric path tuple.");
@@ -534,6 +534,7 @@ internal sealed class FabricFilesService(FabricStateStore state)
             if (File.Exists(current) || Directory.Exists(current))
                 DemandNoReparseChain(current);
         }
+        security?.DemandFilePathAllowed(toolName, current, write);
         return current;
     }
 

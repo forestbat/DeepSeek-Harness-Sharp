@@ -168,7 +168,7 @@ internal sealed class ManagedProcessEntry
 }
 
 /** Supervises durable background processes and serves both local `process_*` APIs and remote `process` streams. */
-internal sealed class FabricProcessManager : IDisposable
+internal sealed class FabricProcessManager(FabricSecurityGuard? security = null) : IDisposable
 {
     private readonly ConcurrentDictionary<string, ManagedProcessEntry> _processes = new(StringComparer.Ordinal);
 
@@ -192,6 +192,7 @@ internal sealed class FabricProcessManager : IDisposable
             UseShellExecute = false,
             WorkingDirectory = string.IsNullOrWhiteSpace(workingDirectory) ? Environment.CurrentDirectory : workingDirectory,
         };
+        FabricProcessEnvironment.Scrub(startInfo.Environment);
         if (useCmdWrapper)
         {
             startInfo.ArgumentList.Add("/d");
@@ -353,8 +354,28 @@ internal sealed class FabricProcessManager : IDisposable
         var args = prog.Count > 1 && prog[1] is JsonArray argsArr ? argsArr.Select(a => a?.GetValue<string>() ?? string.Empty).ToList() : [];
         var cwd = prog.Count > 2 ? prog[2]?.GetValue<string>() : null;
         var enableStdin = spec[1]?.GetValue<bool>() ?? false;
+        var commandSummary = args.Count == 0 ? program : $"{program} {string.Join(' ', args)}";
 
-        var entry = StartManaged(program, args, cwd, null, enableStdin);
+        string? workingDirectory;
+        try
+        {
+            workingDirectory = security is not null
+                ? security.ResolveValidatedWorkingDirectory(cwd, "fabric_process", commandSummary)
+                : cwd;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            await FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream,
+                FabricProtocolConstants.RejectFrame(FabricProtocolConstants.UnauthorizedStatus), CancellationToken.None).ConfigureAwait(false);
+            return;
+        }
+        catch (Exception ex) when (ex is DirectoryNotFoundException or ArgumentException)
+        {
+            await SendOutcomeErrorAsync(stream, FabricProtocolConstants.InvalidInputStatus).ConfigureAwait(false);
+            return;
+        }
+
+        var entry = StartManaged(program, args, workingDirectory, null, enableStdin);
         await entry.RunningTask.ConfigureAwait(false);
         await FabricLengthPrefixedFrame.WriteServiceFrameAsync(stream,
             FabricProtocolConstants.AcceptFrame(), CancellationToken.None).ConfigureAwait(false);
