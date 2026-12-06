@@ -21,6 +21,7 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
     private readonly ExternalAgentSessions _agents;
     private readonly HarnessDecisionBridge _decisions;
     private readonly HarnessSessionTracker _tracker;
+    private readonly HostShareServices _shareServices;
 
     private HarnessRemoteHostBackend(HarnessApp app, AcpSessionServices services, HostPtySessions ptys, ExternalAgentSessions agents)
     {
@@ -51,6 +52,8 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
             Editor = new HarnessRemoteEditorBackend(editor, app.Ctx.Get<EditorClientDispatcher>(EditorClientDispatcher.ServiceName, false), Files.Policy);
         var shareStateDirectory = app.Ctx.GetProp("hostShareStateDirectory") as string ?? Path.Combine(app.Home.HostPath, "share");
         ShareControl = new HostShareControl(shareStateDirectory);
+        _shareServices = new HostShareServices(() => ShareControl.Store, ShareControl.Leases, () => ReadSafetyRules(app), app.Ctx);
+        ShareControl.StreamHandler = _shareServices.HandleStreamAsync;
         app.Ctx.SetOwn(HostShareControl.PropName, ShareControl);
         Share = new HarnessRemoteShareBackend(app.Home, ShareControl,
             () => ReadShareSettings(app));
@@ -79,6 +82,11 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
         return backend;
     }
 
+    private static PermissionRules ReadSafetyRules(HarnessApp app)
+        => app.Ctx.Get<SafetyPolicySource>(SafetyPolicySource.ServiceName, false)?.Read().Safety
+            ?? (File.Exists(app.Home.SettingsFile) ? HarnessSettings.Load(app.Home).Safety : null)
+            ?? new SafetySettings();
+
     private static HostShareSettings? ReadShareSettings(HarnessApp app)
         => app.Ctx.Get<SafetyPolicySource>(SafetyPolicySource.ServiceName, false)?.Read().HostShare
             ?? (File.Exists(app.Home.SettingsFile) ? HarnessSettings.Load(app.Home).HostShare : null);
@@ -104,6 +112,7 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
     public async ValueTask DisposeAsync()
     {
         await ShareControl.DisposeAsync().ConfigureAwait(false);
+        await _shareServices.DisposeAsync().ConfigureAwait(false);
         await Notifications.DisposeAsync().ConfigureAwait(false);
         _decisions.Dispose();
         Pending.Dispose();

@@ -1,6 +1,8 @@
 using System.Globalization;
+using System.Net;
 using System.Net.Sockets;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Dsh.Boot;
 using Dsh.Ide.Bridge;
 using Dsh.RemoteHost;
@@ -26,10 +28,13 @@ public static class HostShareCli
           peers [--json]
           revoke <space-id> <peer-node-id> [--json]
           revoke-all [<space-id>] [--json]
+          files <list|stat|read|write|mkdir|delete|download|upload> <endpoint> <space-id> <remote-path> [<value-or-local>] [--peer <id>] [--recursive] [--overwrite] [--json]
+          exec <endpoint> <space-id> <command> [--workdir <dir>] [--timeout <ms>] [--peer <id>] [--json]
+          proxy <endpoint> <space-id> <target-host:port> [--listen <port>] [--peer <id>] [--json]
         """;
 
-    private static readonly HashSet<string> KnownFlags = ["--lan", "--loopback", "--json", "--help", "-h"];
-    private static readonly HashSet<string> ValueOptions = ["--cap", "--root", "--ttl", "--max-uses", "--name"];
+    private static readonly HashSet<string> KnownFlags = ["--lan", "--loopback", "--json", "--help", "-h", "--recursive", "--overwrite"];
+    private static readonly HashSet<string> ValueOptions = ["--cap", "--root", "--ttl", "--max-uses", "--name", "--peer", "--workdir", "--timeout", "--listen"];
 
     public static async Task<int> RunAsync(HarnessHome home, string[] args, CancellationToken cancellationToken = default, TextWriter? stdout = null, TextWriter? stderr = null)
     {
@@ -43,6 +48,9 @@ public static class HostShareCli
         try
         {
             var json = parsed.Has("--json");
+            if (subcommand is "files" or "exec" or "proxy")
+                return await RunPeerCommandAsync(home, subcommand, parsed, json, output, error, cancellationToken).ConfigureAwait(false);
+
             await using var daemon = await TryConnectDaemonAsync(home.Root, cancellationToken).ConfigureAwait(false);
             if (daemon is not null)
                 return await ExecuteAsync(daemon.Rpc, subcommand, parsed, json, output, error, cancellationToken).ConfigureAwait(false);
@@ -56,6 +64,120 @@ public static class HostShareCli
             await error.WriteLineAsync($"dsharp: {failure.Message}").ConfigureAwait(false);
             return 1;
         }
+    }
+
+    private static async Task<int> RunPeerCommandAsync(
+        HarnessHome home, string subcommand, ParsedArgs parsed, bool json, TextWriter output, TextWriter error, CancellationToken cancellationToken)
+    {
+        await using var control = new HostShareControl(Path.Combine(home.HostPath, "share"));
+        await using var runtime = new HostShareRuntime(control.StateDirectory, control.Identity, control.Store, control.Leases);
+        return subcommand switch
+        {
+            "files" => await RunFilesCliAsync(runtime, parsed, json, output, cancellationToken).ConfigureAwait(false),
+            "exec" => await RunExecCliAsync(runtime, parsed, json, output, error, cancellationToken).ConfigureAwait(false),
+            "proxy" => await RunProxyCliAsync(runtime, parsed, json, output, cancellationToken).ConfigureAwait(false),
+            _ => 1,
+        };
+    }
+
+    private static async Task<HostShareSession> ConnectPeerAsync(HostShareRuntime runtime, string endpointText, string spaceId, string? explicitPeer, CancellationToken ct)
+    {
+        if (!IPEndPoint.TryParse(endpointText, out var ep)) throw new FormatException($"Invalid peer endpoint \"{endpointText}\" (expected host:port).");
+        var owner = runtime.Store.GetSpace(spaceId)?.OwnerNodeId;
+        var expectedPeer = explicitPeer ?? (owner is not null && !string.Equals(owner, runtime.NodeId, StringComparison.Ordinal) ? owner : null);
+        return await runtime.ConnectAsync(ep, expectedPeer, ct).ConfigureAwait(false);
+    }
+
+    private static async Task<int> RunFilesCliAsync(HostShareRuntime runtime, ParsedArgs parsed, bool json, TextWriter output, CancellationToken ct)
+    {
+        var op = parsed.Operand(1) ?? throw new ArgumentException("files requires <op>");
+        var ep = parsed.Operand(2) ?? throw new ArgumentException("files requires <endpoint>");
+        var spaceId = parsed.Operand(3) ?? throw new ArgumentException("files requires <space-id>");
+        var remotePath = parsed.Operand(4) ?? throw new ArgumentException("files requires <remote-path>");
+        await using var session = await ConnectPeerAsync(runtime, ep, spaceId, parsed.Value("--peer"), ct).ConfigureAwait(false);
+
+        switch (op)
+        {
+            case "list" or "stat" or "read" or "write" or "mkdir" or "delete":
+            {
+                var res = op switch
+                {
+                    "list" => await runtime.FilesListAsync(session, spaceId, remotePath, ct).ConfigureAwait(false),
+                    "stat" => await runtime.FilesStatAsync(session, spaceId, remotePath, ct).ConfigureAwait(false),
+                    "read" => await runtime.FilesReadAsync(session, spaceId, remotePath, cancellationToken: ct).ConfigureAwait(false),
+                    "write" => await runtime.FilesWriteAsync(session, spaceId, remotePath, parsed.Operand(5) ?? throw new ArgumentException("files write requires <text>"), cancellationToken: ct).ConfigureAwait(false),
+                    "mkdir" => await runtime.FilesMkdirAsync(session, spaceId, remotePath, ct).ConfigureAwait(false),
+                    _ => await runtime.FilesDeleteAsync(session, spaceId, remotePath, parsed.Has("--recursive"), ct).ConfigureAwait(false),
+                };
+                if (json) await output.WriteLineAsync(JsonSerializer.Serialize(res, HostShareServiceJsonContext.Default.HostShareFileResponse)).ConfigureAwait(false);
+                else if (op == "list") foreach (var e in res.Entries ?? []) await output.WriteLineAsync($"{(e.IsDirectory ? "d" : "f")}  {e.Size,10}  {e.Name}").ConfigureAwait(false);
+                else if (op == "read") await output.WriteAsync(res.TextContent ?? "").ConfigureAwait(false);
+                else if (op == "stat") await output.WriteLineAsync($"exists={res.Stat?.Exists} dir={res.Stat?.IsDirectory} link={res.Stat?.IsSymlink} size={res.Stat?.Size}").ConfigureAwait(false);
+                else await output.WriteLineAsync(res.Path ?? remotePath).ConfigureAwait(false);
+                return 0;
+            }
+            case "download":
+            {
+                var local = parsed.Operand(5) ?? throw new ArgumentException("files download requires <local-path>");
+                await using var fs = new FileStream(local, FileMode.Create, FileAccess.Write, FileShare.None, 4096, useAsync: true);
+                var transfer = await runtime.DownloadFileAsync(session, spaceId, remotePath, fs, cancellationToken: ct).ConfigureAwait(false);
+                await output.WriteLineAsync(json ? JsonSerializer.Serialize(transfer, HostShareServiceJsonContext.Default.HostShareTransferResponse) : $"downloaded={transfer.TotalBytes} to={local}").ConfigureAwait(false);
+                return 0;
+            }
+            case "upload":
+            {
+                var local = parsed.Operand(5) ?? throw new ArgumentException("files upload requires <local-path>");
+                await using var fs = new FileStream(local, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, useAsync: true);
+                var transfer = await runtime.UploadFileAsync(session, spaceId, remotePath, fs, parsed.Has("--overwrite"), cancellationToken: ct).ConfigureAwait(false);
+                await output.WriteLineAsync(json ? JsonSerializer.Serialize(transfer, HostShareServiceJsonContext.Default.HostShareTransferResponse) : $"uploaded={transfer.TotalBytes} to={transfer.Path}").ConfigureAwait(false);
+                return 0;
+            }
+            default:
+                throw new ArgumentException($"Unknown files op \"{op}\".");
+        }
+    }
+
+    private static async Task<int> RunExecCliAsync(HostShareRuntime runtime, ParsedArgs parsed, bool json, TextWriter output, TextWriter error, CancellationToken ct)
+    {
+        var ep = parsed.Operand(1) ?? throw new ArgumentException("exec requires <endpoint>");
+        var spaceId = parsed.Operand(2) ?? throw new ArgumentException("exec requires <space-id>");
+        var command = parsed.Operand(3) ?? throw new ArgumentException("exec requires <command>");
+        await using var session = await ConnectPeerAsync(runtime, ep, spaceId, parsed.Value("--peer"), ct).ConfigureAwait(false);
+        var res = await runtime.ExecAsync(session, spaceId, command, parsed.Value("--workdir"), ParseOptionalPositiveInt(parsed.Value("--timeout"), "--timeout"), cancellationToken: ct).ConfigureAwait(false);
+        if (json)
+        {
+            await output.WriteLineAsync(JsonSerializer.Serialize(res, HostShareServiceJsonContext.Default.HostShareExecResponse)).ConfigureAwait(false);
+            return 0;
+        }
+        if (res.Stdout.Length > 0) await output.WriteAsync(res.Stdout).ConfigureAwait(false);
+        if (res.Stderr.Length > 0) await error.WriteAsync(res.Stderr).ConfigureAwait(false);
+        return res.ExitCode ?? (res.TimedOut ? 124 : 1);
+    }
+
+    private static async Task<int> RunProxyCliAsync(HostShareRuntime runtime, ParsedArgs parsed, bool json, TextWriter output, CancellationToken ct)
+    {
+        var ep = parsed.Operand(1) ?? throw new ArgumentException("proxy requires <endpoint>");
+        var spaceId = parsed.Operand(2) ?? throw new ArgumentException("proxy requires <space-id>");
+        var targetRaw = parsed.Operand(3) ?? throw new ArgumentException("proxy requires <target-host:port>");
+        var (targetHost, targetPort) = ParseHostPort(targetRaw);
+        var listenPort = ParseOptionalPositiveInt(parsed.Value("--listen"), "--listen") ?? 0;
+        await using var session = await ConnectPeerAsync(runtime, ep, spaceId, parsed.Value("--peer"), ct).ConfigureAwait(false);
+        await using var forwarder = runtime.StartPortForwarder(session, spaceId, targetHost, targetPort, listenPort);
+        await output.WriteLineAsync(json
+            ? new JsonObject { ["listen"] = forwarder.LocalEndPoint.ToString(), ["target"] = $"{targetHost}:{targetPort}" }.ToJsonString()
+            : $"listening={forwarder.LocalEndPoint} target={targetHost}:{targetPort}").ConfigureAwait(false);
+        try { await Task.Delay(Timeout.InfiniteTimeSpan, ct).ConfigureAwait(false); } catch (OperationCanceledException) { }
+        return 0;
+    }
+
+    private static (string Host, int Port) ParseHostPort(string value)
+    {
+        if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var barePort) && barePort is >= 1 and <= 65535)
+            return ("127.0.0.1", barePort);
+        var colon = value.LastIndexOf(':');
+        if (colon <= 0 || !int.TryParse(value[(colon + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out var port) || port is < 1 or > 65535)
+            throw new FormatException($"Invalid target host:port \"{value}\".");
+        return (value[..colon].Trim('[', ']'), port);
     }
 
     private static async Task<int> RunOfflineAsync(

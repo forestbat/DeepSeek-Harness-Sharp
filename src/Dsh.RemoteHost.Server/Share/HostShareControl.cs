@@ -15,6 +15,7 @@ public sealed class HostShareControl(string stateDirectory, HostShareStreamHandl
     public string State { get; private set; } = "Stopped";
     public HostShareRuntime? Current { get; private set; }
     public HostShareLeaseTracker Leases { get; } = new();
+    public HostShareStreamHandler? StreamHandler { get; set; } = streamHandler;
     public HostShareDiagnostics LastDiagnostics { get; private set; } = new(true, "Stopped", "", "loopback", []);
     public HostShareIdentity Identity => _identity ??= HostShareIdentity.LoadOrCreate(StateDirectory);
     public HostShareStore Store => field ??= HostShareStore.LoadOrCreate(StateDirectory);
@@ -76,7 +77,8 @@ public sealed class HostShareControl(string stateDirectory, HostShareStreamHandl
     private async Task<HostShareDiagnostics> StartLockedAsync(HostShareStartOptions options, CancellationToken cancellationToken)
     {
         _lastScope = string.IsNullOrWhiteSpace(options.ListenScope) ? (options.BindAllInterfaces ? "lan" : "loopback") : options.ListenScope.ToLowerInvariant();
-        var effective = options.StreamHandler is null && streamHandler is not null ? options with { StreamHandler = streamHandler } : options;
+        var handler = options.StreamHandler ?? StreamHandler;
+        var effective = handler is not null && options.StreamHandler is null ? options with { StreamHandler = handler } : options;
         var runtime = new HostShareRuntime(StateDirectory, Identity, Store, Leases, effective.StreamHandler);
         var diagnostics = await runtime.TryStartWithStatusAsync(effective, cancellationToken).ConfigureAwait(false);
         if (!diagnostics.Succeeded)
