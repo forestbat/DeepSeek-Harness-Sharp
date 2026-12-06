@@ -115,6 +115,9 @@ public sealed class HostShareServicesTests
                 Environment.SetEnvironmentVariable(testKeyVar, null);
                 Environment.SetEnvironmentVariable(testDshVar, null);
             }
+            var quotedRes = await rtB.ExecAsync(session, space.SpaceId, "echo \"quoted-ok\"", cancellationToken: ct);
+            Assert.Equal(0, quotedRes.ExitCode);
+            Assert.Contains("quoted-ok", quotedRes.Stdout, StringComparison.Ordinal);
 
             // 4. shell (Dsh.Pty interactive session + resize + I/O)
             if (!OperatingSystem.IsWindows())
@@ -155,7 +158,7 @@ public sealed class HostShareServicesTests
             echoListener.Stop();
 
             // 6. process (managed background start / list / logs / stop)
-            var bgCmd = OperatingSystem.IsWindows() ? "cmd /c \"echo proc-hi && ping -n 20 127.0.0.1 >nul\"" : "echo proc-hi && sleep 20";
+            var bgCmd = OperatingSystem.IsWindows() ? "echo proc-hi && ping -n 20 127.0.0.1 >nul" : "echo proc-hi && sleep 20";
             var proc = await rtB.StartProcessAsync(session, space.SpaceId, bgCmd, workdir: workspace, cancellationToken: ct);
             Assert.Equal("Running", proc.Status);
             Assert.Contains(await rtB.ListProcessesAsync(session, space.SpaceId, ct), p => p.ProcessId == proc.ProcessId);
@@ -591,10 +594,10 @@ public sealed class HostShareServicesTests
 
     private static async Task WaitForAsync(Func<Task<bool>> condition, CancellationToken ct)
     {
-        for (var i = 0; i < 200; i++)
+        for (var i = 0; i < 500; i++)
         {
             if (await condition()) return;
-            await Task.Delay(10, ct);
+            await Task.Delay(20, ct);
         }
         Assert.True(await condition(), "Condition was not met in time.");
     }

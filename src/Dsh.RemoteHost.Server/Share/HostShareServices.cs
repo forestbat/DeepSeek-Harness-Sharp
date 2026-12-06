@@ -630,9 +630,7 @@ public sealed class HostShareServices : IAsyncDisposable
         }
         else if (OperatingSystem.IsWindows())
         {
-            psi = new("cmd.exe");
-            psi.ArgumentList.Add("/c");
-            psi.ArgumentList.Add(command);
+            psi = new("cmd.exe") { Arguments = $"/d /s /c \"{command}\"" };
         }
         else
         {
