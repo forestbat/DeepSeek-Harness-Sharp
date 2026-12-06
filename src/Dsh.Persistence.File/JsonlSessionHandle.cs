@@ -161,7 +161,7 @@ internal sealed class JsonlSessionHandle(
         storage.MarkDurable(Header, DurableCount);
     }
 
-    protected override long NextSeqLocked() => storage.NextSeq(Header, 1, Cursor);
+    protected override long NextSeqLocked() => AdvanceIssued(storage.NextSeq(Header, 1, Math.Max(Cursor, Issued)));
 
     protected override void SaveTail(IReadOnlyList<SessionEvent> events, Exception error)
         => storage.SaveUnsavedTail(Header, events, error);

@@ -29,6 +29,7 @@ internal static class SessionLogHeader
             writer.WriteNumber("version", header.Version);
             writer.WriteString("id", header.Id.Value);
             writer.WriteNumber("createdAt", header.CreatedAt);
+            if (header.AgentId is { } agentId) writer.WriteString("agentId", agentId.Value);
             if (header.Cwd is { } cwd) writer.WriteString("cwd", cwd);
             if (header.Title is { } title) writer.WriteString("title", title);
             if (header.ParentSession is { } parent) writer.WriteString("parentSession", parent.Value);
@@ -85,6 +86,11 @@ internal static class SessionLogHeader
         if (line["id"] is not JsonValue idValue || !idValue.TryGetValue<string>(out var id)) return null;
         if (!TryReadNonNegativeInt64(line["createdAt"], out var createdAt)) return null;
         if (!TryReadNonNegativeInt64(line["delegationDepth"], out var delegationDepth)) return null;
+        if (line["agentId"] is not null
+            && (line["agentId"] is not JsonValue agentValue
+                || !agentValue.TryGetValue<string>(out var agentIdText)
+                || string.IsNullOrWhiteSpace(agentIdText)))
+            return null;
         var seedLength = line["seedLength"];
         if (seedLength is not null && !TryReadNonNegativeInt64(seedLength, out _)) return null;
         if (line["origin"] is not null
@@ -127,6 +133,9 @@ internal static class SessionLogHeader
             Version = checked((int)version),
             Id = SessionId.Create(id),
             CreatedAt = createdAt,
+            AgentId = line["agentId"] is JsonValue agentNode && agentNode.TryGetValue<string>(out var agentText)
+                ? AgentId.Create(agentText)
+                : null,
             Cwd = line["cwd"] is JsonValue cwdNode && cwdNode.TryGetValue<string>(out var cwd) ? cwd : null,
             Title = line["title"] is JsonValue titleNode && titleNode.TryGetValue<string>(out var title) ? title : null,
             ParentSession = line["parentSession"] is JsonValue parentNode && parentNode.TryGetValue<string>(out var parent)
