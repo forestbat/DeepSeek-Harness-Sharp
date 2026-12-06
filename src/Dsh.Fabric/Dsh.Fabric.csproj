@@ -5,18 +5,6 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <_DshHostArch>$([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture)</_DshHostArch>
-    <DshIrohRid Condition="'$(DshIrohRid)' == '' and '$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier)</DshIrohRid>
-    <DshIrohRid Condition="'$(DshIrohRid)' == '' and $([MSBuild]::IsOSPlatform('Windows')) and '$(_DshHostArch)' == 'X64'">win-x64</DshIrohRid>
-    <DshIrohRid Condition="'$(DshIrohRid)' == '' and $([MSBuild]::IsOSPlatform('Windows')) and '$(_DshHostArch)' == 'Arm64'">win-arm64</DshIrohRid>
-    <DshIrohRid Condition="'$(DshIrohRid)' == '' and $([MSBuild]::IsOSPlatform('Linux')) and '$(_DshHostArch)' == 'X64'">linux-x64</DshIrohRid>
-    <DshIrohRid Condition="'$(DshIrohRid)' == '' and $([MSBuild]::IsOSPlatform('Linux')) and '$(_DshHostArch)' == 'Arm64'">linux-arm64</DshIrohRid>
-    <DshIrohRid Condition="'$(DshIrohRid)' == '' and $([MSBuild]::IsOSPlatform('OSX')) and '$(_DshHostArch)' == 'X64'">osx-x64</DshIrohRid>
-    <DshIrohRid Condition="'$(DshIrohRid)' == '' and $([MSBuild]::IsOSPlatform('OSX')) and '$(_DshHostArch)' == 'Arm64'">osx-arm64</DshIrohRid>
-    <DshIrohFile Condition="'$(DshIrohFile)' == '' and $([System.String]::Copy('$(DshIrohRid)').StartsWith('win-'))">iroh_c_ffi.dll</DshIrohFile>
-    <DshIrohFile Condition="'$(DshIrohFile)' == '' and $([System.String]::Copy('$(DshIrohRid)').StartsWith('osx-'))">libiroh_c_ffi.dylib</DshIrohFile>
-    <DshIrohFile Condition="'$(DshIrohFile)' == '' and $([System.String]::Copy('$(DshIrohRid)').StartsWith('linux-'))">libiroh_c_ffi.so</DshIrohFile>
-    <DshIrohCFfiDir Condition="'$(DshIrohCFfiDir)' == ''">$(MSBuildThisFileDirectory)..\..\artifacts\iroh-c-ffi\$(DshIrohRid)\</DshIrohCFfiDir>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Blake3" Version="3.0.2" />
@@ -30,45 +18,4 @@
     <InternalsVisibleTo Include="Dsh.Fabric.Integration" />
     <EmbeddedResource Include="LocalApiCatalog.json" />
   </ItemGroup>
-
-  <Target Name="IncludeIrohCFfiNative"
-          BeforeTargets="GetCopyToOutputDirectoryItems;GetCopyToPublishDirectoryItems;ComputeFilesToPublish">
-    <PropertyGroup>
-      <_DshIrohDir>$([MSBuild]::EnsureTrailingSlash('$(DshIrohCFfiDir)'))</_DshIrohDir>
-      <_DshIrohLibraryPath>$(_DshIrohDir)$(DshIrohFile)</_DshIrohLibraryPath>
-      <DshRequireIrohCFfi Condition="'$(DshRequireIrohCFfi)' == '' and ('$(IsPublishing)' == 'true' or '$(_IsPublishing)' == 'true' or '$(PublishAot)' == 'true')">true</DshRequireIrohCFfi>
-    </PropertyGroup>
-    <Error Condition="'$(DshRequireIrohCFfi)' == 'true' and !$([System.String]::Copy('$(DshIrohRid)').StartsWith('android-')) and ('$(DshIrohFile)' == '' or !Exists('$(_DshIrohLibraryPath)'))"
-           Text="Missing required native library iroh-c-ffi at '$(_DshIrohLibraryPath)' for RID '$(DshIrohRid)'. Run scripts/fetch-iroh-c-ffi.sh $(DshIrohRid) (Linux/macOS) or pwsh -NoProfile -File scripts/fetch-iroh-c-ffi.ps1 -Rid $(DshIrohRid) (Windows) before building or publishing." />
-    <ItemGroup Condition="'$(_DshIrohNativeIncluded)' != 'true' and '$(DshIrohFile)' != '' and Exists('$(_DshIrohLibraryPath)')">
-      <ContentWithTargetPath Include="$(_DshIrohLibraryPath)">
-        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
-        <TargetPath>$(DshIrohFile)</TargetPath>
-      </ContentWithTargetPath>
-      <NoneWithTargetPath Include="$(_DshIrohLibraryPath)">
-        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
-        <TargetPath>$(DshIrohFile)</TargetPath>
-      </NoneWithTargetPath>
-      <_DshIrohLicenseCandidate Include="NOTICE.txt;LICENSE.txt;THIRD-PARTY-LICENSES.txt;REMOTE_ID.patch" />
-      <_DshIrohLicenseExisting Include="@(_DshIrohLicenseCandidate->'$(_DshIrohDir)%(Identity)')"
-                               Condition="Exists('$(_DshIrohDir)%(Identity)')">
-        <TargetPath>licenses\iroh-c-ffi\%(Filename)%(Extension)</TargetPath>
-      </_DshIrohLicenseExisting>
-      <ContentWithTargetPath Include="@(_DshIrohLicenseExisting)">
-        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
-        <TargetPath>%(_DshIrohLicenseExisting.TargetPath)</TargetPath>
-      </ContentWithTargetPath>
-      <NoneWithTargetPath Include="@(_DshIrohLicenseExisting)">
-        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
-        <TargetPath>%(_DshIrohLicenseExisting.TargetPath)</TargetPath>
-      </NoneWithTargetPath>
-    </ItemGroup>
-    <PropertyGroup>
-      <_DshIrohNativeIncluded>true</_DshIrohNativeIncluded>
-    </PropertyGroup>
-  </Target>
 </Project>

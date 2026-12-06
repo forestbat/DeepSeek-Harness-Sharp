@@ -16,7 +16,7 @@ internal static class IrohNativeLibrary
         => TryResolveHandle(explicitPath, out var handle)
             ? handle
             : throw new DllNotFoundException(
-                $"The bundled native iroh-c-ffi library ({LibraryFileName()}) is missing from the application directory ({AppContext.BaseDirectory}). Reinstall the application, or when building from source run scripts/fetch-iroh-c-ffi.sh (Linux/macOS) or scripts/fetch-iroh-c-ffi.ps1 (Windows).");
+                $"The native iroh-c-ffi library ({LibraryFileName()}) was not found. Build it with scripts/fetch-iroh-c-ffi.sh or fetch-iroh-c-ffi.ps1.");
 
     internal static bool TryResolveHandle(string? explicitPath, out nint handle)
     {

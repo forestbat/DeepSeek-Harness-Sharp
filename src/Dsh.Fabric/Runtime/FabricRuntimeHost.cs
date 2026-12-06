@@ -44,10 +44,10 @@ public sealed class FabricRuntimeHost : IAsyncDisposable
     public string EndpointId => _endpoint.EndpointId;
     public Task ShutdownTask => _shutdownTcs.Task;
 
-    /** Starts an embedded Fabric node inside a Host, returning null on Android or when the Unix socket path exceeds OS bounds. */
+    /** Starts an embedded Fabric node inside a Host, returning null when the optional native transport is unavailable or the Unix socket path exceeds OS bounds. */
     public static async Task<FabricRuntimeHost?> TryStartAsync(string stateDirectory, CancellationToken cancellationToken = default)
     {
-        if (OperatingSystem.IsAndroid())
+        if (!IsNativeTransportAvailable)
             return null;
         var fullStateDir = Path.GetFullPath(stateDirectory);
         if (!OperatingSystem.IsWindows()
@@ -58,7 +58,6 @@ public sealed class FabricRuntimeHost : IAsyncDisposable
 
     public static async Task<FabricRuntimeHost> StartAsync(string stateDirectory, CancellationToken cancellationToken = default)
     {
-        _ = IrohNativeLibrary.RequireHandle();
         var fullStateDir = Path.GetFullPath(stateDirectory);
         var identity = FabricIdentity.LoadOrCreate(fullStateDir);
         var state = FabricStateStore.Load(fullStateDir, identity);
