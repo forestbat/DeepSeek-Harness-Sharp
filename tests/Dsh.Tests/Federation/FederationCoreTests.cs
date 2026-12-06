@@ -272,4 +272,31 @@ public sealed class FederationCoreTests : IDisposable
         Assert.Equal(0, rotated.SuccessfulProbes);
         Assert.False(rotated.Permissions.AllowMessaging);
     }
+
+    [Fact]
+    public void HybridCrypto_CrossBackendPrivateKeyImport_Interoperates()
+    {
+        var plaintext = Encoding.UTF8.GetBytes("cross-backend-private-key-interop");
+        var aad = Encoding.UTF8.GetBytes("interop-aad");
+
+        var bcEnc = HybridPqCrypto.GenerateEncryptionKeyPair(forceBouncyCastleFallback: true);
+        var nativeEnv = HybridPqCrypto.Encrypt(bcEnc.PublicKey, plaintext, aad, forceBouncyCastleFallback: false);
+        Assert.Equal(plaintext, HybridPqCrypto.Decrypt(bcEnc, nativeEnv, aad, forceBouncyCastleFallback: false));
+
+        var nativeEnc = HybridPqCrypto.GenerateEncryptionKeyPair(forceBouncyCastleFallback: false);
+        var bcEnv = HybridPqCrypto.Encrypt(nativeEnc.PublicKey, plaintext, aad, forceBouncyCastleFallback: true);
+        Assert.Equal(plaintext, HybridPqCrypto.Decrypt(nativeEnc, bcEnv, aad, forceBouncyCastleFallback: true));
+
+        var bcSign = HybridPqCrypto.GenerateSigningKeyPair(forceBouncyCastleFallback: true);
+        var sigFromNative = HybridPqCrypto.Sign(bcSign, plaintext, forceBouncyCastleFallback: false);
+        Assert.Equal(HybridPqCrypto.MlDsa65SignatureBytes, sigFromNative.MlDsaSignature.Length);
+        Assert.True(HybridPqCrypto.Verify(bcSign.PublicKey, plaintext, sigFromNative, forceBouncyCastleFallback: true));
+        Assert.True(HybridPqCrypto.Verify(bcSign.PublicKey, plaintext, sigFromNative, forceBouncyCastleFallback: false));
+
+        var nativeSign = HybridPqCrypto.GenerateSigningKeyPair(forceBouncyCastleFallback: false);
+        var sigFromBc = HybridPqCrypto.Sign(nativeSign, plaintext, forceBouncyCastleFallback: true);
+        Assert.Equal(HybridPqCrypto.MlDsa65SignatureBytes, sigFromBc.MlDsaSignature.Length);
+        Assert.True(HybridPqCrypto.Verify(nativeSign.PublicKey, plaintext, sigFromBc, forceBouncyCastleFallback: false));
+        Assert.True(HybridPqCrypto.Verify(nativeSign.PublicKey, plaintext, sigFromBc, forceBouncyCastleFallback: true));
+    }
 }
