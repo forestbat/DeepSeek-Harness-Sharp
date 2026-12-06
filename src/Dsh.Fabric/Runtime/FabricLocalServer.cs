@@ -5,7 +5,6 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Fabric.Runtime.Iroh;
 using Dsh.Fabric.Runtime.Services;
 using Dsh.Transport;
 
@@ -14,14 +13,14 @@ namespace Dsh.Fabric.Runtime;
 /** Hosts the Local API IPC endpoint (Unix domain socket / Windows named pipe) and routes all 49 local commands. */
 internal sealed class FabricLocalServer(
     FabricStateStore state,
-    IrohEndpoint endpoint,
+    IFabricPeerEndpoint endpoint,
     FabricControlProtocol control,
     FabricProcessManager processManager,
     FabricAgentManager agentManager,
     FabricHostedServiceManager hostedServiceManager,
     Action requestShutdown) : IAsyncDisposable
 {
-    private readonly ConcurrentDictionary<string, IrohConnection> _serviceConnections = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, IFabricPeerConnection> _serviceConnections = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _connectGates = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _cts = new();
     private Socket? _unixListener;
@@ -321,14 +320,14 @@ internal sealed class FabricLocalServer(
                 throw new FabricApiException("invalid_request", $"Unknown service family '{service}'.");
 
             var conn = await GetOrConnectServiceAsync(targetId, cancellationToken).ConfigureAwait(false);
-            IrohBiStream bi;
+            FabricPeerStream bi;
             try
             {
                 bi = await conn.OpenBiAsync(cancellationToken).ConfigureAwait(false);
             }
             catch
             {
-                _serviceConnections.TryRemove(new KeyValuePair<string, IrohConnection>(targetId, conn));
+                _serviceConnections.TryRemove(new KeyValuePair<string, IFabricPeerConnection>(targetId, conn));
                 conn = await GetOrConnectServiceAsync(targetId, cancellationToken).ConfigureAwait(false);
                 bi = await conn.OpenBiAsync(cancellationToken).ConfigureAwait(false);
             }
@@ -398,7 +397,7 @@ internal sealed class FabricLocalServer(
         }
     }
 
-    private async Task<IrohConnection> GetOrConnectServiceAsync(string targetEndpointId, CancellationToken cancellationToken)
+    private async Task<IFabricPeerConnection> GetOrConnectServiceAsync(string targetEndpointId, CancellationToken cancellationToken)
     {
         if (_serviceConnections.TryGetValue(targetEndpointId, out var cached) && cached.IsValid)
             return cached;

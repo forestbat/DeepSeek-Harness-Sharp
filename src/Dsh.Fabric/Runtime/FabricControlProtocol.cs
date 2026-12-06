@@ -1,21 +1,20 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Fabric.Runtime.Iroh;
 
 namespace Dsh.Fabric.Runtime;
 
 /** Implements authenticated `fabric/control/1` RPCs (invitation redemption, space sync, echo, leave). */
-internal sealed class FabricControlProtocol(IrohEndpoint endpoint, FabricStateStore state)
+internal sealed class FabricControlProtocol(IFabricPeerEndpoint endpoint, FabricStateStore state)
 {
-    public async Task HandleConnectionAsync(IrohConnection connection, CancellationToken cancellationToken)
+    public async Task HandleConnectionAsync(IFabricPeerConnection connection, CancellationToken cancellationToken)
     {
         try
         {
             var remoteId = connection.RemoteEndpointId;
             if (!FabricJson.IsHex(remoteId, 32))
                 return;
-            await state.RememberPeerAsync(remoteId, addr: null, "iroh", cancellationToken).ConfigureAwait(false);
+            await state.RememberPeerAsync(remoteId, addr: null, "peer", cancellationToken).ConfigureAwait(false);
 
             while (!cancellationToken.IsCancellationRequested)
             {
@@ -225,7 +224,7 @@ internal sealed class FabricControlProtocol(IrohEndpoint endpoint, FabricStateSt
         if (!string.Equals(conn.RemoteEndpointId, expectedPeerId, StringComparison.Ordinal))
             throw new FabricApiException("unauthorized", "Authenticated remote endpoint identity did not match.");
 
-        await state.RememberPeerAsync(conn.RemoteEndpointId, addr: null, "iroh", cancellationToken).ConfigureAwait(false);
+        await state.RememberPeerAsync(conn.RemoteEndpointId, addr: null, "peer", cancellationToken).ConfigureAwait(false);
         await using var stream = await conn.OpenBiAsync(cancellationToken).ConfigureAwait(false);
         await FabricLengthPrefixedFrame.WriteControlAsync(stream, Encoding.UTF8.GetBytes(payload.ToJsonString()), cancellationToken).ConfigureAwait(false);
         await stream.FinishSendAsync(cancellationToken).ConfigureAwait(false);
