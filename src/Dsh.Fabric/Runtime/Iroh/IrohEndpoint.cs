@@ -20,6 +20,7 @@ internal sealed class IrohEndpoint : IFabricPeerEndpoint
 
     public byte[] PublicKeyBytes { get; }
     public string EndpointId { get; }
+    public IReadOnlyList<string> ListenAddresses => [];
 
     public static async Task<IrohEndpoint> BindAsync(
         byte[] secretKeySeed,

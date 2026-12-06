@@ -20,6 +20,7 @@ internal interface IFabricPeerEndpoint : IAsyncDisposable
 {
     byte[] PublicKeyBytes { get; }
     string EndpointId { get; }
+    IReadOnlyList<string> ListenAddresses { get; }
     Task<string> GetTicketAsync(IReadOnlyList<string>? extraRelayUrls = null, CancellationToken cancellationToken = default);
     Task<IFabricPeerConnection> ConnectAsync(string targetEndpointIdOrTicket, string alpn, CancellationToken cancellationToken = default);
     Task<(string Alpn, IFabricPeerConnection Connection)?> AcceptAnyAsync(CancellationToken cancellationToken = default);
