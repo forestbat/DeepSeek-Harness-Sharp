@@ -27,28 +27,6 @@ public static class AgentEnvelopeFactory
         return MessageTrustLevel.DelegatedHuman;
     }
 
-    public static MessageTrustLevel ResolveChannelTrust(
-        bool signatureVerified,
-        string? configuredTrustName,
-        string? trustedOwnerPrincipalId,
-        string senderId)
-    {
-        if (!signatureVerified)
-            return MessageTrustLevel.ExternalAgent;
-        if (string.Equals(configuredTrustName, nameof(MessageTrustLevel.OwnerHuman), StringComparison.OrdinalIgnoreCase)
-            && !string.IsNullOrWhiteSpace(trustedOwnerPrincipalId)
-            && string.Equals(trustedOwnerPrincipalId, senderId, StringComparison.Ordinal))
-        {
-            return MessageTrustLevel.OwnerHuman;
-        }
-        if (string.Equals(configuredTrustName, nameof(MessageTrustLevel.DelegatedHuman), StringComparison.OrdinalIgnoreCase))
-            return MessageTrustLevel.DelegatedHuman;
-        return MessageTrustLevel.ExternalAgent;
-    }
-
-    public static MessageTrustLevel ResolveTriggerTrust(bool isExternalSource)
-        => isExternalSource ? MessageTrustLevel.ExternalAgent : MessageTrustLevel.DelegatedHuman;
-
     public static MessagePrincipal PrincipalForAgent(
         IAgent? agent,
         string fallbackId = "coordination-tools",
@@ -59,23 +37,6 @@ public static class AgentEnvelopeFactory
             return new(PrincipalKind.System, fallbackId, fallbackDisplayName);
         var displayName = useSubagentLabel ? agent.Session.Header.SubagentLabel ?? agent.Id.Value : null;
         return new(PrincipalKind.Agent, agent.AgentId.Value, displayName);
-    }
-
-    public static MessagePrincipal PrincipalForHostCaller(
-        string principalId,
-        string? clientName,
-        RoomRole role,
-        bool isInviteScoped,
-        RoomId? scopedRoomId = null)
-    {
-        if (isInviteScoped)
-            return new(PrincipalKind.RemoteUser, principalId, clientName ?? principalId, ChannelId: scopedRoomId?.Value);
-        return role switch
-        {
-            RoomRole.Owner => new(PrincipalKind.Human, principalId, clientName ?? principalId),
-            RoomRole.AgentParticipant => new(PrincipalKind.Agent, principalId, clientName ?? principalId),
-            _ => new(PrincipalKind.RemoteUser, principalId, clientName ?? principalId),
-        };
     }
 
     public static AgentEnvelope Create(

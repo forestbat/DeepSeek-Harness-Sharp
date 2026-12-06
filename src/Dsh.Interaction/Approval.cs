@@ -193,7 +193,7 @@ public sealed class ApprovalService : Service, IApprovalService
             return ApprovalOutcome.Cancelled;
         if (EffectivePolicy(session) == ApprovalPolicy.Never)
             return ApprovalOutcome.Rejected;
-        var isExternalAgent = AgentTurnAttribution.Current?.TrustLevel == MessageTrustLevel.ExternalAgent;
+        var isExternalAgent = AgentTurnAttribution.MostRestrictiveWith((request.Agent as AgentLoopAgent)?.ActiveTurnAttribution)?.TrustLevel == MessageTrustLevel.ExternalAgent;
         if (!isExternalAgent && (EffectivePolicy(session) == ApprovalPolicy.Auto || HasGrant(session, request.ToolName)))
             return ApprovalOutcome.AllowedOnce;
         var answer = DispatchAnswerers(request, signal);

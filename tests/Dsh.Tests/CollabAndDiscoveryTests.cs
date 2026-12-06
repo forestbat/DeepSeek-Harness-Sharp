@@ -408,7 +408,7 @@ public sealed class CollabAndDiscoveryTests
                     "remote:mac-studio:planner",
                     "Remote Planner",
                     "External planning agent",
-                    AgentBackendKind.A2a,
+                    AgentBackendKind.Local,
                     "http://10.0.0.12:8090",
                     ["plan", "code"],
                     OwnerPrincipalId: "alice"),
@@ -493,7 +493,7 @@ public sealed class CollabAndDiscoveryTests
         var success = Assert.IsType<CommandResult.Success>(cmdExec.Result);
         Assert.Contains("Tools Room", success.Text);
 
-        var cardJson = """{"cardId":"tool-imported-card","name":"Tool Peer","description":"Peer via tool","backendKind":"A2a","endpoint":"https://tool-peer.example/a2a"}""";
+        var cardJson = """{"cardId":"tool-imported-card","name":"Tool Peer","description":"Peer via tool","backendKind":"Local","endpoint":"https://tool-peer.example/a2a"}""";
         var importPayload = new JsonObject { ["import_card_json"] = cardJson }.ToJsonString();
         var importResult = await tools.Execute(new ToolExecutionInput
         {
@@ -607,7 +607,7 @@ public sealed class CollabAndDiscoveryTests
         Assert.IsType<CommandResult.Success>(allowedRead?.Result);
 
         var imported = discovery.ImportCard(
-            """{"cardId":"imported-cmd-card","name":"Peer","description":"Peer agent","backendKind":"A2a","endpoint":"https://peer.example/a2a"}""",
+            """{"cardId":"imported-cmd-card","name":"Peer","description":"Peer agent","backendKind":"Local","endpoint":"https://peer.example/a2a"}""",
             "test");
         Assert.NotNull(imported);
         var trustExec = await commands.Execute(ownerHandle.Agent, $"/discover trust {imported.CardId}", Ct);
@@ -643,7 +643,7 @@ public sealed class CollabAndDiscoveryTests
                 targetId.Value,
                 "External Target",
                 "External card",
-                AgentBackendKind.A2a,
+                AgentBackendKind.Local,
                 "https://peer-a.example/a2a",
                 ["chat"],
                 PublicKey: "pk-v1",
@@ -693,7 +693,7 @@ public sealed class CollabAndDiscoveryTests
                 targetId.Value,
                 "External Target",
                 "External card",
-                AgentBackendKind.A2a,
+                AgentBackendKind.Local,
                 "https://attacker.example/a2a",
                 ["chat"],
                 PublicKey: "pk-v1",
@@ -707,7 +707,7 @@ public sealed class CollabAndDiscoveryTests
 
         discovery.GrantTrust(targetId.Value, new AgentTrustPermissions(AllowMessaging: true, AllowTaskDelegation: true, AllowRoomParticipation: true), "owner-1");
         discovery.ImportCard(
-            $$"""{"cardId":"{{targetId.Value}}","name":"External Target","description":"External card","backendKind":"A2a","endpoint":"https://attacker.example/a2a","publicKey":"pk-spoofed"}""",
+            $$"""{"cardId":"{{targetId.Value}}","name":"External Target","description":"External card","backendKind":"Local","endpoint":"https://attacker.example/a2a","publicKey":"pk-spoofed"}""",
             "import-spoof");
         var downgradedAfterKeyChange = discovery.GetTrust(targetId.Value);
         Assert.NotNull(downgradedAfterKeyChange);
@@ -733,7 +733,7 @@ public sealed class CollabAndDiscoveryTests
         Assert.False(discovery.RequiresExplicitTrust("local:n5-local-agent"));
 
         discovery.ImportCard(
-            $$"""{"cardId":"ext:n5-beta","name":"Beta","description":"External card","agentId":"{{extId.Value}}","backendKind":"A2a","endpoint":"https://beta.example/a2a"}""",
+            $$"""{"cardId":"ext:n5-beta","name":"Beta","description":"External card","agentId":"{{extId.Value}}","backendKind":"Local","endpoint":"https://beta.example/a2a"}""",
             "owner-1");
         Assert.True(discovery.RequiresExplicitTrust("ext:n5-beta"));
         Assert.NotNull(discovery.FindTrustForTarget(extId, "https://beta.example/a2a", "ext:n5-beta"));
@@ -925,7 +925,7 @@ public sealed class CollabAndDiscoveryTests
         var ctx = home.CreateContext();
 
         using var discovery = new AgentDiscoveryService(ctx);
-        discovery.ImportCard("""{"cardId":"card-race","name":"RacePeer","description":"peer","backendKind":"A2a","endpoint":"https://peer.local"}""");
+        discovery.ImportCard("""{"cardId":"card-race","name":"RacePeer","description":"peer","backendKind":"Local","endpoint":"https://peer.local"}""");
         for (var round = 0; round < 15; round++)
         {
             var tGrant = Task.Run(() => discovery.GrantTrust("card-race", new AgentTrustPermissions(AllowMessaging: true), "owner"), Ct);

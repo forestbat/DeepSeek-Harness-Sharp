@@ -427,8 +427,8 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
         var targetId = AgentId.Create("shared-mailbox-agent");
         var sender = new MessagePrincipal(PrincipalKind.Agent, "peer");
 
-        Assert.True(mailbox1.Enqueue(new AgentEnvelope("env-1", targetId, null, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Task, "m1")));
-        Assert.True(mailbox2.Enqueue(new AgentEnvelope("env-2", targetId, null, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Task, "m2")));
+        Assert.Equal(OfflineMailboxEnqueueStatus.Enqueued, mailbox1.Enqueue(new AgentEnvelope("env-1", targetId, null, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Task, "m1")));
+        Assert.Equal(OfflineMailboxEnqueueStatus.Enqueued, mailbox2.Enqueue(new AgentEnvelope("env-2", targetId, null, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Task, "m2")));
 
         var peek1 = mailbox1.Peek(targetId);
         var peek2 = mailbox2.Peek(targetId);
@@ -450,7 +450,7 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
 
         for (var i = 1; i <= 3; i++)
         {
-            Assert.True(harness.MailboxStore.Enqueue(
+            Assert.Equal(OfflineMailboxEnqueueStatus.Enqueued, harness.MailboxStore.Enqueue(
                 new AgentEnvelope($"env-batch-{i}", profile.AgentId, null, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Notify, $"msg-{i}", WakeIfSuspended: false)));
         }
 
@@ -782,7 +782,7 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
         var agent = await harness.Manager.WakeAsync(profile.AgentId, ct);
         // Simulate a failed flush by enqueueing a second envelope and failing SessionFlushNotification once.
         var envelope2 = envelope with { EnvelopeId = "env-f4-2", IdempotencyKey = "idem-f4-2", Body = "needs flush" };
-        Assert.True(harness.MailboxStore.Enqueue(envelope2));
+        Assert.Equal(OfflineMailboxEnqueueStatus.Enqueued, harness.MailboxStore.Enqueue(envelope2));
 
         var failFlush = true;
         var unsubscribe = harness.Ctx.On<SessionFlushNotification>(_ =>
@@ -854,9 +854,9 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
         secondarySessionHandle.Dispose.Dispose();
 
         await harness.Manager.WakeSessionAsync(profileA.AgentId, liveA.Id, ct);
-        Assert.True(harness.MailboxStore.Enqueue(new AgentEnvelope(
+        Assert.Equal(OfflineMailboxEnqueueStatus.Enqueued, harness.MailboxStore.Enqueue(new AgentEnvelope(
             "env-f5-other-session", profileA.AgentId, secondarySessionId, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Notify, "for secondary")));
-        Assert.True(harness.MailboxStore.Enqueue(new AgentEnvelope(
+        Assert.Equal(OfflineMailboxEnqueueStatus.Enqueued, harness.MailboxStore.Enqueue(new AgentEnvelope(
             "env-f5-live-session", profileA.AgentId, liveA.Id, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Notify, "for primary")));
 
         var flushed = await harness.Bus.FlushOfflineAsync(profileA.AgentId, ct);
@@ -1300,7 +1300,7 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
             {
                 var id = AgentId.Create($"n3-a-{i}");
                 profiles1.Save(new AgentProfile(id, $"a-{i}", null, AgentBackendKind.Local, null, [], AgentLifecycleState.Suspended, CreatedAt: i + 1, UpdatedAt: i + 1));
-                Assert.True(mailbox1.Enqueue(new AgentEnvelope($"env-a-{i}", targetId, null, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Task, $"a-{i}")));
+                Assert.Equal(OfflineMailboxEnqueueStatus.Enqueued, mailbox1.Enqueue(new AgentEnvelope($"env-a-{i}", targetId, null, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Task, $"a-{i}")));
             }
         }, TestContext.Current.CancellationToken);
 
@@ -1311,7 +1311,7 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
             {
                 var id = AgentId.Create($"n3-b-{i}");
                 profiles2.Save(new AgentProfile(id, $"b-{i}", null, AgentBackendKind.Local, null, [], AgentLifecycleState.Suspended, CreatedAt: i + 1, UpdatedAt: i + 1));
-                Assert.True(mailbox2.Enqueue(new AgentEnvelope($"env-b-{i}", targetId, null, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Task, $"b-{i}")));
+                Assert.Equal(OfflineMailboxEnqueueStatus.Enqueued, mailbox2.Enqueue(new AgentEnvelope($"env-b-{i}", targetId, null, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Task, $"b-{i}")));
             }
         }, TestContext.Current.CancellationToken);
 
@@ -1323,5 +1323,104 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
         Assert.Equal(rounds * 2, allProfiles2.Count);
         Assert.Equal(rounds * 2, mailbox1.Peek(targetId).Count);
         Assert.Equal(rounds * 2, mailbox2.Peek(targetId).Count);
+    }
+
+    [Fact]
+    public async Task Q2_JsonOfflineMailboxStore_PrunesExpiredEnvelopesAndEnforcesQuotaWithoutDiskGrowth()
+    {
+        var agentsRoot = Path.Combine(_root, "q2-mailbox-quota");
+        var time = new FakeTimeProvider(BaseTime);
+        var ctx = new Context();
+        var store = new JsonOfflineMailboxStore(
+            ctx,
+            agentsRoot,
+            maxEnvelopesPerAgent: 2,
+            maxEnvelopeAge: TimeSpan.FromMinutes(30),
+            time: time);
+
+        var targetId = AgentId.Create("quota-target");
+        var sender = new MessagePrincipal(PrincipalKind.Agent, "peer");
+        var mailboxFile = Path.Combine(agentsRoot, "mailbox", $"{JsonlLayout.EncodeSegment(targetId.Value)}.json");
+
+        Assert.Equal(256, IOfflineMailboxStore.DefaultMaxEnvelopesPerAgent);
+        Assert.Equal(TimeSpan.FromDays(7), IOfflineMailboxStore.DefaultMaxEnvelopeAge);
+        Assert.Equal(OfflineMailboxEnqueueStatus.Enqueued, store.Enqueue(
+            new AgentEnvelope("env-q1", targetId, null, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Task, "first", IdempotencyKey: "k-1")));
+        Assert.Equal(OfflineMailboxEnqueueStatus.Enqueued, store.Enqueue(
+            new AgentEnvelope("env-q2", targetId, null, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Task, "second", IdempotencyKey: "k-2")));
+
+        var bytesBeforeOverflow = await File.ReadAllBytesAsync(mailboxFile, TestContext.Current.CancellationToken);
+
+        // Duplicate entries are still detected prior to quota rejection and leave disk state unchanged.
+        Assert.Equal(OfflineMailboxEnqueueStatus.Duplicate, store.Enqueue(
+            new AgentEnvelope("env-q1-dup", targetId, null, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Task, "dup", IdempotencyKey: "k-1")));
+        // Non-duplicate overflow must be rejected without growing the persisted mailbox file.
+        Assert.Equal(OfflineMailboxEnqueueStatus.QuotaExceeded, store.Enqueue(
+            new AgentEnvelope("env-q3", targetId, null, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Task, "third", IdempotencyKey: "k-3")));
+
+        var bytesAfterOverflow = await File.ReadAllBytesAsync(mailboxFile, TestContext.Current.CancellationToken);
+        Assert.Equal(bytesBeforeOverflow, bytesAfterOverflow);
+        Assert.Equal(["env-q1", "env-q2"], store.Peek(targetId).Select(e => e.EnvelopeId).ToArray());
+
+        // Advancing past maxEnvelopeAge prunes stale entries first and frees capacity.
+        time.Advance(TimeSpan.FromMinutes(30));
+        Assert.Equal(OfflineMailboxEnqueueStatus.Enqueued, store.Enqueue(
+            new AgentEnvelope("env-q3", targetId, null, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Task, "third", IdempotencyKey: "k-3")));
+        var active = Assert.Single(store.Peek(targetId));
+        Assert.Equal("env-q3", active.EnvelopeId);
+
+        // Advancing again causes Peek to prune the final expired item and clean the file on disk.
+        time.Advance(TimeSpan.FromMinutes(30));
+        Assert.Empty(store.Peek(targetId));
+        Assert.False(File.Exists(mailboxFile));
+    }
+
+    [Fact]
+    public async Task Q2_Q8_AgentMessageBus_RejectsMissingStoreAndQuotaOverflowWithoutLeakingDedup()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var fakeTime = new FakeTimeProvider(BaseTime);
+        var targetId = AgentId.Create("bus-policy-target");
+        var sender = new MessagePrincipal(PrincipalKind.Agent, "coord");
+
+        // Q8: Without an IOfflineMailboxStore registered, offline queuing rejects explicitly and flush returns 0.
+        var noStoreCtx = new Context();
+        _ = new SessionStore(noStoreCtx);
+        _ = new AgentRegistry(noStoreCtx);
+        var noStoreBus = new AgentMessageBus(noStoreCtx);
+
+        var envMissingStore = new AgentEnvelope(
+            "env-no-store-1", targetId, null, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Task, "needs disk", WakeIfSuspended: false);
+        var missingResult = await noStoreBus.SendAsync(envMissingStore, ct);
+        Assert.Equal(AgentDeliveryStatus.Rejected, missingResult.Status);
+        Assert.Equal("offline mailbox store is not configured", missingResult.Reason);
+        Assert.Empty(noStoreBus.PeekOffline(targetId));
+        Assert.Equal(0, await noStoreBus.FlushOfflineAsync(targetId, ct));
+
+        // Attaching a bounded JsonOfflineMailboxStore allows retrying the previously rejected envelope.
+        var agentsRoot = Path.Combine(_root, "q2-q8-bus");
+        var boundedStore = new JsonOfflineMailboxStore(
+            noStoreCtx,
+            agentsRoot,
+            maxEnvelopesPerAgent: 1,
+            maxEnvelopeAge: TimeSpan.FromMinutes(15),
+            time: fakeTime);
+
+        var firstStored = await noStoreBus.SendAsync(envMissingStore, ct);
+        Assert.Equal(AgentDeliveryStatus.QueuedOffline, firstStored.Status);
+
+        var envOverflow = new AgentEnvelope(
+            "env-overflow-2", targetId, null, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Task, "over limit", IdempotencyKey: "idem-over-2", WakeIfSuspended: false);
+        var overflowResult = await noStoreBus.SendAsync(envOverflow, ct);
+        Assert.Equal(AgentDeliveryStatus.Rejected, overflowResult.Status);
+        Assert.Equal("offline mailbox quota exceeded", overflowResult.Reason);
+        Assert.Single(noStoreBus.PeekOffline(targetId));
+
+        // After the first envelope expires, the rejected second envelope can be retried cleanly.
+        fakeTime.Advance(TimeSpan.FromMinutes(15));
+        var retryOverflow = await noStoreBus.SendAsync(envOverflow, ct);
+        Assert.Equal(AgentDeliveryStatus.QueuedOffline, retryOverflow.Status);
+        var queuedAfterRetry = Assert.Single(boundedStore.Peek(targetId));
+        Assert.Equal("env-overflow-2", queuedAfterRetry.EnvelopeId);
     }
 }

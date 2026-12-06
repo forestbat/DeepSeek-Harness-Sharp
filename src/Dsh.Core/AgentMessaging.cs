@@ -108,13 +108,31 @@ public sealed record AgentEventSubscription(
     IReadOnlyList<AgentRuntimeEventKind>? Kinds = null,
     bool WakeSubscriber = true);
 
+[JsonConverter(typeof(JsonStringEnumConverter<OfflineMailboxEnqueueStatus>))]
+public enum OfflineMailboxEnqueueStatus
+{
+    Enqueued,
+    Duplicate,
+    QuotaExceeded,
+}
+
+/// <summary>Persists offline agent envelopes with idempotent deduplication, retention pruning, and bounded per-agent capacity.</summary>
 public interface IOfflineMailboxStore
 {
     const string ServiceName = "offlineMailbox";
+    const int DefaultMaxEnvelopesPerAgent = 256;
+    static readonly TimeSpan DefaultMaxEnvelopeAge = TimeSpan.FromDays(7);
 
-    bool Enqueue(AgentEnvelope envelope);
+    /// <summary>Prunes expired entries and enqueues the envelope unless it is a duplicate or the mailbox reached <see cref="DefaultMaxEnvelopesPerAgent"/>.</summary>
+    OfflineMailboxEnqueueStatus Enqueue(AgentEnvelope envelope);
+
+    /// <summary>Returns non-expired queued envelopes for the target agent without draining them.</summary>
     IReadOnlyList<AgentEnvelope> Peek(AgentId agentId);
+
+    /// <summary>Prunes expired entries and drains remaining queued envelopes for the target agent.</summary>
     IReadOnlyList<AgentEnvelope> Drain(AgentId agentId);
+
+    /// <summary>Removes a specific queued envelope by identifier for the target agent.</summary>
     bool Remove(AgentId agentId, string envelopeId);
 }
 
@@ -130,7 +148,8 @@ public interface IAgentMessageBus
     Task PublishEventAsync(AgentRuntimeEvent runtimeEvent, CancellationToken cancellationToken = default);
 }
 
-/** 供当前正在执行回合的 Agent 与安全边界读取本回合消息的来源与信任等级。 */
+/// <summary>Provides async-local turn attribution so agents, tools, and safety policies enforce message origin trust across awaits and background work.</summary>
+/// <remarks>Once any step in a turn introduces an <see cref="MessageTrustLevel.ExternalAgent"/> message, the turn stays tainted at external trust until the next turn clears it.</remarks>
 public static class AgentTurnAttribution
 {
     private static readonly AsyncLocal<MessageAttribution?> CurrentSlot = new();
@@ -143,4 +162,33 @@ public static class AgentTurnAttribution
         CurrentSlot.Value = attribution;
         return new CallbackDisposable(() => CurrentSlot.Value = previous);
     }
+
+    /// <summary>Returns the more restrictive attribution between the active async-local slot and an optional fallback attribution.</summary>
+    public static MessageAttribution? MostRestrictiveWith(MessageAttribution? fallback)
+    {
+        var current = CurrentSlot.Value;
+        if (current is null)
+            return fallback;
+        if (fallback is null)
+            return current;
+        return fallback.TrustLevel.RestrictivenessRank() > current.TrustLevel.RestrictivenessRank()
+            ? fallback
+            : current;
+    }
+}
+
+/// <summary>Defines explicit restrictiveness ranks for <see cref="MessageTrustLevel"/> independent of enum declaration order.</summary>
+public static class AgentAttributionTrustLevelExtensions
+{
+    public static int RestrictivenessRank(this MessageTrustLevel trustLevel) => trustLevel switch
+    {
+        MessageTrustLevel.OwnerHuman => 0,
+        MessageTrustLevel.DelegatedHuman => 1,
+        MessageTrustLevel.TrustedPeerAgent => 2,
+        MessageTrustLevel.ExternalAgent => 3,
+        _ => 3,
+    };
+
+    public static bool IsAtLeastAsRestrictiveAs(this MessageTrustLevel candidate, MessageTrustLevel baseline)
+        => candidate.RestrictivenessRank() >= baseline.RestrictivenessRank();
 }

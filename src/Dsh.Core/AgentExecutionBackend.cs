@@ -66,12 +66,17 @@ public interface IAgentExecutionHandle : IAsyncDisposable
     Task<AgentExecutionSnapshot> GetStatusAsync(CancellationToken cancellationToken = default);
     Task CancelAsync(CancellationToken cancellationToken = default);
 
+    /// <summary>Waits until the execution completes or the default polling timeout expires.</summary>
+    /// <exception cref="TimeoutException">Thrown when execution does not complete within <see cref="AgentExecutionHandlePolling.DefaultWaitTimeout"/>.</exception>
     Task<AgentExecutionSnapshot> WaitForCompletionAsync(CancellationToken cancellationToken = default)
         => AgentExecutionHandlePolling.PollUntilCompletedAsync(this, cancellationToken: cancellationToken);
 }
 
 public static class AgentExecutionHandlePolling
 {
+    public static readonly TimeSpan DefaultWaitTimeout = TimeSpan.FromSeconds(120);
+
+    /// <summary>Polls an execution handle until completion or throws <see cref="TimeoutException"/> once the timeout expires.</summary>
     public static async Task<AgentExecutionSnapshot> PollUntilCompletedAsync(
         IAgentExecutionHandle handle,
         TimeSpan? timeout = null,
@@ -80,15 +85,31 @@ public static class AgentExecutionHandlePolling
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(handle);
-        var deadline = timeout is { } span ? DateTimeOffset.UtcNow.Add(span) : (DateTimeOffset?)null;
+        var effectiveTimeout = timeout ?? DefaultWaitTimeout;
+        if (effectiveTimeout != Timeout.InfiniteTimeSpan && effectiveTimeout < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(timeout), "Timeout must be non-negative or Timeout.InfiniteTimeSpan.");
+        var deadline = effectiveTimeout == Timeout.InfiniteTimeSpan
+            ? (DateTimeOffset?)null
+            : DateTimeOffset.UtcNow.Add(effectiveTimeout);
         var delayMs = Math.Max(1, initialDelayMs);
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var snapshot = await handle.GetStatusAsync(cancellationToken).ConfigureAwait(false);
-            if (snapshot.Completed || (deadline is { } limit && DateTimeOffset.UtcNow >= limit))
+            if (snapshot.Completed)
                 return snapshot;
-            await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
+            if (deadline is { } limit)
+            {
+                var remaining = limit - DateTimeOffset.UtcNow;
+                if (remaining <= TimeSpan.Zero)
+                    throw new TimeoutException($"Timed out waiting for agent execution {handle.AgentId.Value} (target {handle.TargetId}) after {effectiveTimeout}.");
+                var stepDelay = Math.Min(delayMs, Math.Max(1, (int)Math.Ceiling(remaining.TotalMilliseconds)));
+                await Task.Delay(stepDelay, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
+            }
             delayMs = Math.Min(delayMs * 2, maxDelayMs);
         }
     }

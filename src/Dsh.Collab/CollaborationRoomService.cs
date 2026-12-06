@@ -729,7 +729,23 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
 
     private static bool CanPerformLocked(CollaborationRoom room, string principalId, string action)
         => ResolveRoleLocked(room, principalId) is { } role
-            && MeshAuthorization.CanPerformRoomAction(role, room.Policy, action);
+            && CanPerformRoomAction(role, room.Policy, action);
+
+    private static bool CanPerformRoomAction(RoomRole role, RoomPolicy policy, string action) => role switch
+    {
+        RoomRole.Owner => action is RoomActions.Read or RoomActions.Post or RoomActions.PromptAgent or RoomActions.Approve or RoomActions.Invite or RoomActions.ManageMembers,
+        RoomRole.Approver => action is RoomActions.Read or RoomActions.Post or RoomActions.PromptAgent or RoomActions.Approve,
+        RoomRole.Collaborator => action switch
+        {
+            RoomActions.Read or RoomActions.Post => true,
+            RoomActions.PromptAgent => policy.AllowCollaboratorPrompts,
+            RoomActions.Approve => policy.AllowCollaboratorApprovals,
+            _ => false,
+        },
+        RoomRole.Observer => action == RoomActions.Read && policy.AllowObserverRead,
+        RoomRole.AgentParticipant => action is RoomActions.Read or RoomActions.Post,
+        _ => false,
+    };
 
     private static void AssertCanPerformLocked(CollaborationRoom room, string principalId, string action)
     {
