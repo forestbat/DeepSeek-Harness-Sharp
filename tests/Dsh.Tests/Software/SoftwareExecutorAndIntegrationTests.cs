@@ -171,7 +171,7 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
     }
 
     [Fact]
-    public async Task SoftwarePageViewModel_AndNewSessionViewModel_ManageRecommendedToolsAndIgnoreCompetitorAgents()
+    public async Task SoftwarePageViewModel_AndNewSessionViewModel_ManageRecommendedAndOptionalAgentTools()
     {
         var fakeHost = new FakeWorkspaceHost();
         using var vm = new SoftwarePageViewModel(
@@ -192,11 +192,15 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         Assert.Contains(vm.LogLines, line => line.Contains("ripgrep", StringComparison.Ordinal));
         Assert.True(fakeHost.SoftwareDomain.RipgrepInstalled);
 
-        // Competitor external AI agents remain absent from SoftwareCatalogRegistry, so NewSessionViewModel does not offer install actions for them.
+        // Optional external ACP/CLI coding agents resolve via SoftwareCatalogRegistry for explicit user opt-in inside NewSessionViewModel.
         await using var host = await HarnessHostFixture.CreateAsync(
             "sws",
             TestContext.Current.CancellationToken,
-            decorateBackend: backend => new CatalogSwappingBackend(backend));
+            decorateBackend: backend =>
+            {
+                var installed = false;
+                return new CatalogSwappingBackend(backend, () => installed, () => installed = true);
+            });
         var fleetOptions = new FleetOptions();
         await using var fleet = new FleetWorkspace(new FleetWorkspaceServices(
             new MachineStore(new HarnessHome(host.Root)),
@@ -206,12 +210,15 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         using var newSession = new NewSessionViewModel(fleet, fleetActions, MachineSpec.LocalName, _root);
         fleet.Start();
 
-        for (var i = 0; i < 60 && (newSession.Agent is null || !newSession.Agents.Any(a => a.Entry.AgentKind == "codex")); i++)
+        for (var i = 0; i < 60 && !newSession.HasInstallableMissingAgents; i++)
             await Task.Delay(50, TestContext.Current.CancellationToken);
 
-        Assert.Contains(newSession.Agents, a => a.Entry.AgentKind == "codex" && !a.IsAvailable);
-        Assert.False(newSession.HasInstallableMissingAgents);
+        var installAction = Assert.Single(newSession.InstallableMissingAgents);
+        Assert.Equal("codex", installAction.CatalogId);
+
+        await newSession.InstallMissingAgentCommand.ExecuteAsync(installAction);
         Assert.Empty(newSession.InstallableMissingAgents);
+        Assert.True(newSession.Agents.Single(a => a.Entry.AgentKind == "codex").IsAvailable);
     }
 
     [Fact]
@@ -497,7 +504,10 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
                 RipgrepInstalled ? "ripgrep 14.1.0" : "not found"));
     }
 
-    private sealed class CatalogSwappingBackend(IRemoteHostBackend inner) : IRemoteHostBackend, IRemoteAgentBackend, IRemoteSoftwareBackend
+    private sealed class CatalogSwappingBackend(
+        IRemoteHostBackend inner,
+        Func<bool> isInstalled,
+        Action markInstalled) : IRemoteHostBackend, IRemoteAgentBackend, IRemoteSoftwareBackend
     {
         public HostPendingDecisions Pending => inner.Pending;
         public HostSessionRegistry Sessions => inner.Sessions;
@@ -518,7 +528,7 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
             => Task.FromResult<IReadOnlyList<RemoteAgentCatalogEntry>>(
             [
                 new RemoteAgentCatalogEntry(HostAgentKinds.Dsharp, "DSH", HostSessionKinds.Harness, true, false, false, true, false),
-                new RemoteAgentCatalogEntry("codex", "Codex", "codex", false, true, true, true, false),
+                new RemoteAgentCatalogEntry("codex", "Codex", "codex", isInstalled(), true, true, true, false),
             ]);
 
         public Task<RemoteSessionSummary> StartAgentAsync(RemoteAgentStartRequest request, CancellationToken cancellationToken)
@@ -539,9 +549,13 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         public Task<RemoteSoftwarePlan> PlanAsync(string operation, IReadOnlyList<string> items, CancellationToken cancellationToken)
             => Task.FromResult(new RemoteSoftwarePlan([], [], false));
         public Task<RemoteSoftwareRunResult> RunAsync(string runId, string operation, IReadOnlyList<string> items, bool force, Action<RemoteSoftwareEvent>? onEvent, CancellationToken cancellationToken)
-            => Task.FromResult(new RemoteSoftwareRunResult(runId, true, 1, 1, 0, 0));
+        {
+            markInstalled();
+            onEvent?.Invoke(new RemoteSoftwareEvent(runId, "line", 0, "codex", Line: "codex installed"));
+            return Task.FromResult(new RemoteSoftwareRunResult(runId, true, 1, 1, 0, 0));
+        }
         public Task<bool> CancelAsync(string runId, CancellationToken cancellationToken) => Task.FromResult(true);
         public Task<RemoteSoftwareExplain> ExplainAsync(string itemId, CancellationToken cancellationToken)
-            => Task.FromResult(new RemoteSoftwareExplain(new RemoteSoftwareItem(itemId, "tool", "base", itemId, false)));
+            => Task.FromResult(new RemoteSoftwareExplain(new RemoteSoftwareItem(itemId, "tool", "ai-agents", itemId, isInstalled())));
     }
 }

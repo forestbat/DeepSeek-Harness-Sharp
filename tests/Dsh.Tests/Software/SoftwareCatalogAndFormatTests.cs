@@ -12,7 +12,7 @@ public sealed class SoftwareCatalogAndFormatTests : IDisposable
     public void Dispose() => TempTree.Delete(_root);
 
     [Fact]
-    public void EmbeddedCatalog_ValidatesCleanlyIncludesDotNetEverythingFdAndOmitsCompetitorAgents()
+    public void EmbeddedCatalog_ValidatesCleanlyIncludesDotNetEverythingFdAndOptionalAiAgents()
     {
         var load = CatalogLoader.Load();
         Assert.Empty(load.Warnings);
@@ -23,9 +23,9 @@ public sealed class SoftwareCatalogAndFormatTests : IDisposable
         Assert.Contains(load.Layers, l => l.SourceName == "templates.yaml" && l.OriginKind == "embedded");
         Assert.Contains(load.Layers, l => l.SourceName == "base.yaml" && l.OriginKind == "embedded");
         Assert.Contains(load.Layers, l => l.SourceName == "toolchains.yaml" && l.OriginKind == "embedded");
+        Assert.Contains(load.Layers, l => l.SourceName == "ai-agents.yaml" && l.OriginKind == "embedded");
         Assert.Contains(load.Layers, l => l.SourceName == "sets.json" && l.OriginKind == "embedded");
         Assert.DoesNotContain(load.Layers, l => l.SourceName.EndsWith(".toml", StringComparison.OrdinalIgnoreCase));
-        Assert.DoesNotContain(load.Layers, l => l.SourceName.Contains("ai-agents", StringComparison.OrdinalIgnoreCase));
 
         Assert.True(load.Document.Methods.ContainsKey("dotnet-tool"));
         foreach (var expectedTool in new[] { "dotnet-sdk", "nuget", "csharpier", "dotnet-script", "dotnet-outdated", "everything", "fd", "ripgrep", "git", "gh", "jq", "curl" })
@@ -34,17 +34,30 @@ public sealed class SoftwareCatalogAndFormatTests : IDisposable
         Assert.Contains("os:windows", load.Document.Tools["everything"].When);
         Assert.Equal(["fd", "fdfind"], load.Document.EffectiveBins("fd", load.Document.Tools["fd"]));
 
-        foreach (var removed in new[] { "ai-agents", "codex", "claude", "claude-code", "opencode", "kilo", "kilo-code" })
+        var optionalAgents = new[] { "codex", "claude", "opencode", "kilo" };
+        Assert.Equal(optionalAgents, load.Document.Bundles["ai-agents"].Items);
+        var recommendedExpanded = load.Document.ExpandBundle(SoftwareCatalogRegistry.RecommendedBundleId);
+        var fullExpanded = load.Document.ExpandBundle("full");
+        var userExpanded = load.Document.ExpandBundle("user");
+        foreach (var agentId in optionalAgents)
         {
-            Assert.False(load.Document.Tools.ContainsKey(removed), $"Removed '{removed}' should not exist in tools.");
-            Assert.False(load.Document.Configs.ContainsKey(removed), $"Removed '{removed}' should not exist in configs.");
-            Assert.False(load.Document.Bundles.ContainsKey(removed), $"Removed '{removed}' should not exist in bundles.");
-            Assert.Null(SoftwareCatalogRegistry.TryResolveItemId(removed));
+            Assert.True(load.Document.Tools.TryGetValue(agentId, out var agentTool), $"Expected optional agent '{agentId}'.");
+            Assert.Equal("ai-agents", agentTool.Category);
+            Assert.False(SoftwareCatalogRegistry.IsRecommended(agentId), $"Optional agent '{agentId}' must not be marked recommended.");
+            Assert.DoesNotContain(agentId, recommendedExpanded);
+            Assert.DoesNotContain(agentId, fullExpanded);
+            Assert.DoesNotContain(agentId, userExpanded);
         }
 
         Assert.Equal(SoftwareCatalogRegistry.RecommendedIds, load.Document.Bundles[SoftwareCatalogRegistry.RecommendedBundleId].Items);
         Assert.Equal(["dotnet-sdk", "nuget", "csharpier", "dotnet-script", "dotnet-outdated"], load.Document.Bundles["dotnet"].Items);
 
+        Assert.Equal("codex", SoftwareCatalogRegistry.TryResolveItemId("codex"));
+        Assert.Equal("claude", SoftwareCatalogRegistry.TryResolveItemId("claude"));
+        Assert.Equal("claude", SoftwareCatalogRegistry.TryResolveItemId("claude-code"));
+        Assert.Equal("opencode", SoftwareCatalogRegistry.TryResolveItemId("opencode"));
+        Assert.Equal("kilo", SoftwareCatalogRegistry.TryResolveItemId("kilo"));
+        Assert.Equal("kilo", SoftwareCatalogRegistry.TryResolveItemId("kilo-code"));
         Assert.Equal("dotnet-sdk", SoftwareCatalogRegistry.TryResolveItemId("dotnet"));
         Assert.Equal("nuget", SoftwareCatalogRegistry.TryResolveItemId("nuget"));
         Assert.Equal("csharpier", SoftwareCatalogRegistry.TryResolveItemId("csharpier"));
