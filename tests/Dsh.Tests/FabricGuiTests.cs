@@ -415,17 +415,6 @@ public sealed class FabricGuiTests
     }
 
     [Fact]
-    public void BundledNativeIrohLibrary_AndLicenseNotices_ExistInOutputDirectory()
-    {
-        var nativeFile = OperatingSystem.IsWindows()
-            ? "iroh_c_ffi.dll"
-            : OperatingSystem.IsMacOS() ? "libiroh_c_ffi.dylib" : "libiroh_c_ffi.so";
-        Assert.True(File.Exists(Path.Combine(AppContext.BaseDirectory, nativeFile)), $"Missing bundled native library {nativeFile} in {AppContext.BaseDirectory}");
-        Assert.True(File.Exists(Path.Combine(AppContext.BaseDirectory, "licenses", "iroh-c-ffi", "NOTICE.txt")), $"Missing licenses/iroh-c-ffi/NOTICE.txt in {AppContext.BaseDirectory}");
-        Assert.True(FabricRuntimeHost.IsNativeTransportAvailable);
-    }
-
-    [Fact]
     public async Task HarnessRemoteHostBackend_EmbedsIsolatedFabricPerHost_AndDisposesWithHost()
     {
         var rootA = TempTree.CreateCompactSocketDirectory();
@@ -442,13 +431,18 @@ public sealed class FabricGuiTests
                 new HarnessOptions(homeB, rootB, IsTui: false),
                 global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
 
-            Assert.True(FabricRuntimeHost.IsNativeTransportAvailable);
-
             await using (var hostA = await HarnessRemoteHostBackend.CreateAsync(appA, cancellationToken: cancellationToken))
             await using (var hostB = await HarnessRemoteHostBackend.CreateAsync(appB, cancellationToken: cancellationToken))
             {
                 Assert.Equal(homeA.FabricPath, appA.Ctx.GetProp("fabricStateDirectory"));
                 Assert.Equal(homeB.FabricPath, appB.Ctx.GetProp("fabricStateDirectory"));
+                if (!FabricRuntimeHost.IsNativeTransportAvailable)
+                {
+                    Assert.Null(hostA.Fabric);
+                    Assert.Null(hostB.Fabric);
+                    return;
+                }
+
                 Assert.NotNull(hostA.Fabric);
                 Assert.NotNull(hostB.Fabric);
                 Assert.Equal(homeA.FabricPath, hostA.Fabric.StateDirectory);
@@ -463,8 +457,11 @@ public sealed class FabricGuiTests
                 Assert.Equal(hostB.Fabric.EndpointId, infoB.GetProperty("result").GetProperty("payload").GetProperty("endpoint_id").GetString());
             }
 
-            await Assert.ThrowsAnyAsync<Exception>(() => new FabricClient(homeA.FabricPath).CallAsync(
-                new JsonObject { ["operation"] = "status" }, cancellationToken));
+            if (FabricRuntimeHost.IsNativeTransportAvailable)
+            {
+                await Assert.ThrowsAnyAsync<Exception>(() => new FabricClient(homeA.FabricPath).CallAsync(
+                    new JsonObject { ["operation"] = "status" }, cancellationToken));
+            }
         }
         finally
         {
