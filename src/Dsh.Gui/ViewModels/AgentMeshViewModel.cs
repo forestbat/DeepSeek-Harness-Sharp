@@ -26,6 +26,8 @@ public sealed record DiscoveredAgentRowViewModel(
     public bool IsTrusted => TrustStatus == AgentTrustStatus.Trusted;
     public string TrustBadge => IsTrusted ? "已信任 (Trusted)" : $"未信任 ({TrustStatus})";
     public string CapabilitiesText => Card.Capabilities.Count > 0 ? string.Join(", ", Card.Capabilities) : "无";
+    public int GrantedPermissionCount => MeshSnapshotProjector.CountGrantedPermissions(TrustRecord?.Permissions);
+    public string TrustProgressText => $"{GrantedPermissionCount}/6 项权限";
 }
 
 /** Workbench view model for 0.5.0 persistent agents, rooms, discovery/trust and external channels. */
@@ -65,12 +67,15 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
     private long _watchedGeneration;
     private CancellationTokenSource? _watchCancellation;
     private volatile bool _disposed;
+    private bool _syncingTopologySelection;
 
     public AgentMeshViewModel(FleetWorkspace fleet)
     {
         _fleet = fleet;
         _fleet.Changed += OnWorkspaceChanged;
+        _selectedDetail = MeshSnapshotProjector.BuildDetail(_topology, _selectedTopologyNodeId, Agents, Targets, Rooms, DiscoveredAgents, Channels, Triggers);
         RefreshMachineNames();
+        RefreshTopology();
     }
 
     public AgentMeshViewModel(IWorkspaceClient? workspace = null)
@@ -78,7 +83,9 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
         _workspace = workspace;
         if (_workspace is not null)
             _workspace.Changed += OnWorkspaceChanged;
+        _selectedDetail = MeshSnapshotProjector.BuildDetail(_topology, _selectedTopologyNodeId, Agents, Targets, Rooms, DiscoveredAgents, Channels, Triggers);
         RefreshMachineNames();
+        RefreshTopology();
     }
 
     private IWorkspaceClient? CurrentWorkspace => _fleet?.Client ?? _workspace;
@@ -139,6 +146,90 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _channelTargetAgentId = "";
     [ObservableProperty] private string _channelOutboundUrl = "";
 
+    [ObservableProperty] private MeshTopologySnapshot _topology = MeshSnapshotProjector.Empty;
+    [ObservableProperty] private string? _selectedTopologyNodeId;
+    [ObservableProperty] private MeshSelectedDetail _selectedDetail;
+    [ObservableProperty] private MeshNodeCategory _categoryFilter = MeshNodeCategory.All;
+    [ObservableProperty] private MeshWorkspaceLayout _layoutMode = MeshWorkspaceLayout.Split;
+    [ObservableProperty] private string _drawerMessageText = "";
+    [ObservableProperty] private int _activeAgentCount;
+    [ObservableProperty] private int _suspendedAgentCount;
+    [ObservableProperty] private int _trustedAgentCount;
+    [ObservableProperty] private int _pendingTrustCount;
+    [ObservableProperty] private int _backendSectorCount;
+    [ObservableProperty] private int _externalGateCount;
+
+    public bool IsAllCategory => CategoryFilter == MeshNodeCategory.All;
+    public bool IsAgentsCategory => CategoryFilter == MeshNodeCategory.Agents;
+    public bool IsBackendsCategory => CategoryFilter == MeshNodeCategory.Backends;
+    public bool IsRoomsCategory => CategoryFilter == MeshNodeCategory.Rooms;
+    public bool IsDiscoveredCategory => CategoryFilter == MeshNodeCategory.Discovered;
+    public bool IsChannelsCategory => CategoryFilter == MeshNodeCategory.Channels;
+
+    public bool IsStarMapVisible => LayoutMode != MeshWorkspaceLayout.ConsoleFocus;
+    public bool IsConsoleVisible => LayoutMode != MeshWorkspaceLayout.StarMapFocus;
+    public bool IsSplitLayout => LayoutMode == MeshWorkspaceLayout.Split;
+    public bool IsStarMapFocus => LayoutMode == MeshWorkspaceLayout.StarMapFocus;
+    public bool IsConsoleFocus => LayoutMode == MeshWorkspaceLayout.ConsoleFocus;
+
+    partial void OnCategoryFilterChanged(MeshNodeCategory value)
+    {
+        OnPropertyChanged(nameof(IsAllCategory));
+        OnPropertyChanged(nameof(IsAgentsCategory));
+        OnPropertyChanged(nameof(IsBackendsCategory));
+        OnPropertyChanged(nameof(IsRoomsCategory));
+        OnPropertyChanged(nameof(IsDiscoveredCategory));
+        OnPropertyChanged(nameof(IsChannelsCategory));
+    }
+
+    partial void OnLayoutModeChanged(MeshWorkspaceLayout value)
+    {
+        OnPropertyChanged(nameof(IsStarMapVisible));
+        OnPropertyChanged(nameof(IsConsoleVisible));
+        OnPropertyChanged(nameof(IsSplitLayout));
+        OnPropertyChanged(nameof(IsStarMapFocus));
+        OnPropertyChanged(nameof(IsConsoleFocus));
+    }
+
+    partial void OnSelectedTopologyNodeIdChanged(string? value)
+    {
+        SelectedDetail = MeshSnapshotProjector.BuildDetail(Topology, value, Agents, Targets, Rooms, DiscoveredAgents, Channels, Triggers);
+        if (_syncingTopologySelection || string.IsNullOrWhiteSpace(value))
+            return;
+        _syncingTopologySelection = true;
+        try
+        {
+            if (SelectedDetail.Agent is { } agent)
+                SelectedAgent = agent;
+            else if (SelectedDetail.Room is { } room)
+                SelectedRoom = room;
+            else if (SelectedDetail.Discovered is { } discovered)
+                SelectedDiscoveredAgent = discovered;
+        }
+        finally
+        {
+            _syncingTopologySelection = false;
+        }
+    }
+
+    partial void OnSelectedAgentChanged(AgentProfile? value)
+    {
+        if (_syncingTopologySelection || value is null)
+            return;
+        _syncingTopologySelection = true;
+        try { SelectedTopologyNodeId = $"agent:{value.AgentId.Value}"; }
+        finally { _syncingTopologySelection = false; }
+    }
+
+    partial void OnSelectedDiscoveredAgentChanged(DiscoveredAgentRowViewModel? value)
+    {
+        if (_syncingTopologySelection || value is null)
+            return;
+        _syncingTopologySelection = true;
+        try { SelectedTopologyNodeId = $"discovered:{value.CardId}"; }
+        finally { _syncingTopologySelection = false; }
+    }
+
     /** Binds directly to a connected mesh capability (useful for tests and standalone hosts). */
     public void AttachMesh(IWorkspaceMesh? mesh, string machineName = MachineSpec.LocalName, IWorkspaceHost? host = null)
     {
@@ -160,6 +251,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
         IsConnected = mesh is not null;
         if (mesh is not null)
             StartWatch(mesh, Volatile.Read(ref _machineGeneration));
+        RefreshTopology();
     }
 
     partial void OnSelectedMachineChanged(string value)
@@ -172,6 +264,12 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
 
     partial void OnSelectedRoomChanged(CollaborationRoom? value)
     {
+        if (!_disposed && !_suppressRoomSelectionLoad && !_syncingTopologySelection && value is not null)
+        {
+            _syncingTopologySelection = true;
+            try { SelectedTopologyNodeId = $"room:{value.Id.Value}"; }
+            finally { _syncingTopologySelection = false; }
+        }
         if (_disposed || _suppressRoomSelectionLoad)
             return;
         CancelRoomLoad();
@@ -181,6 +279,128 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
         if (value is null)
             return;
         _ = LoadRoomMessagesAsync(value.Id.Value, CancellationToken.None);
+    }
+
+    [RelayCommand]
+    private void SelectTopologyNode(string? nodeId)
+        => SelectedTopologyNodeId = nodeId;
+
+    [RelayCommand]
+    private void SetCategoryFilter(string? categoryName)
+    {
+        if (Enum.TryParse<MeshNodeCategory>(categoryName, ignoreCase: true, out var parsed))
+            CategoryFilter = parsed;
+    }
+
+    [RelayCommand]
+    private void FilterAndOpenTab(string? target)
+    {
+        switch (target)
+        {
+            case "Agents":
+                CategoryFilter = MeshNodeCategory.Agents;
+                SelectedTabIndex = 0;
+                break;
+            case "Backends":
+                CategoryFilter = MeshNodeCategory.Backends;
+                SelectedTabIndex = 0;
+                break;
+            case "Rooms":
+                CategoryFilter = MeshNodeCategory.Rooms;
+                SelectedTabIndex = 1;
+                break;
+            case "Discovered":
+                CategoryFilter = MeshNodeCategory.Discovered;
+                SelectedTabIndex = 2;
+                break;
+            case "Channels":
+                CategoryFilter = MeshNodeCategory.Channels;
+                SelectedTabIndex = 3;
+                break;
+            default:
+                CategoryFilter = MeshNodeCategory.All;
+                break;
+        }
+    }
+
+    [RelayCommand]
+    private void SetLayoutMode(string? modeName)
+    {
+        if (Enum.TryParse<MeshWorkspaceLayout>(modeName, ignoreCase: true, out var parsed))
+            LayoutMode = parsed;
+    }
+
+    [RelayCommand]
+    private Task SendDrawerEnvelopeAsync(CancellationToken cancellationToken)
+    {
+        if (SelectedDetail.Agent is { } agent)
+            SelectedAgent = agent;
+        if (!string.IsNullOrWhiteSpace(DrawerMessageText))
+        {
+            AgentMessageText = DrawerMessageText;
+            DrawerMessageText = "";
+        }
+        return SendToAgentAsync(cancellationToken);
+    }
+
+    [RelayCommand]
+    private void OpenSelectedInTab()
+    {
+        if (SelectedDetail.IsAgentSelected || SelectedDetail.IsBackendSelected)
+            SelectedTabIndex = 0;
+        else if (SelectedDetail.IsRoomSelected)
+            SelectedTabIndex = 1;
+        else if (SelectedDetail.IsDiscoveredSelected)
+            SelectedTabIndex = 2;
+        else if (SelectedDetail.IsChannelOrTriggerSelected)
+            SelectedTabIndex = 3;
+        if (LayoutMode == MeshWorkspaceLayout.StarMapFocus)
+            LayoutMode = MeshWorkspaceLayout.Split;
+    }
+
+    /** Hydrates collections, room messages, and star-map topology directly from a snapshot (used for offline previews). */
+    public void LoadPreviewSnapshot(RemoteMeshSnapshot snapshot, IReadOnlyList<RoomMessage>? roomMessages = null, string machineName = MachineSpec.LocalName)
+    {
+        _suppressMachineSelectionRefresh = true;
+        try
+        {
+            if (!MachineNames.Contains(machineName))
+                MachineNames.Add(machineName);
+            SelectedMachine = machineName;
+        }
+        finally
+        {
+            _suppressMachineSelectionRefresh = false;
+        }
+        IsConnected = true;
+        ApplySnapshot(snapshot);
+        if (Rooms.FirstOrDefault() is { } firstRoom)
+        {
+            _suppressRoomSelectionLoad = true;
+            try { SelectedRoom = firstRoom; }
+            finally { _suppressRoomSelectionLoad = false; }
+            if (roomMessages is not null)
+                ApplyRoomMessages(firstRoom.Id.Value, roomMessages, replace: true);
+        }
+        if (Agents.FirstOrDefault() is { } firstAgent)
+        {
+            SelectedAgent = firstAgent;
+            SelectedTopologyNodeId = $"agent:{firstAgent.AgentId.Value}";
+        }
+        Status = $"已同步 {machineName}：Agents={Agents.Count}, Rooms={Rooms.Count}, Discovered={DiscoveredAgents.Count}, Channels={Channels.Count}";
+        RefreshTopology();
+    }
+
+    public void RefreshTopology()
+    {
+        Topology = MeshSnapshotProjector.Project(SelectedMachine, IsConnected, Agents, Targets, Rooms, DiscoveredAgents, Channels, Triggers);
+        ActiveAgentCount = Agents.Count(a => a.State is AgentLifecycleState.Active or AgentLifecycleState.Idle);
+        SuspendedAgentCount = Agents.Count(a => a.State == AgentLifecycleState.Suspended);
+        TrustedAgentCount = DiscoveredAgents.Count(d => d.IsTrusted);
+        PendingTrustCount = DiscoveredAgents.Count(d => !d.IsTrusted);
+        BackendSectorCount = Targets.Select(t => t.Kind).Distinct().Count();
+        ExternalGateCount = Channels.Count + Triggers.Count;
+        SelectedDetail = MeshSnapshotProjector.BuildDetail(Topology, SelectedTopologyNodeId, Agents, Targets, Rooms, DiscoveredAgents, Channels, Triggers);
     }
 
     [RelayCommand]
@@ -326,6 +546,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
                     SyncCollection(Channels, channels);
                 if (triggers is not null)
                     SyncCollection(Triggers, triggers);
+                RefreshTopology();
                 Status = $"已同步 {machineName}：Agents={Agents.Count}, Rooms={Rooms.Count}, Discovered={DiscoveredAgents.Count}, Channels={Channels.Count}";
             });
         }
@@ -385,6 +606,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
                 NewAgentDescription = "";
                 SyncAgents(agents);
                 SyncRooms(rooms);
+                RefreshTopology();
                 SelectedAgent = Agents.FirstOrDefault(agent => agent.AgentId == created.AgentId) ?? created;
                 Status = $"已创建智能体 {created.Name} ({created.AgentId.Value})。";
             });
@@ -415,6 +637,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
                     return;
                 SyncAgents(agents);
                 SyncRooms(rooms);
+                RefreshTopology();
                 SelectedAgent = Agents.FirstOrDefault(item => item.AgentId == woken.AgentId) ?? woken;
                 Status = $"已唤醒 {woken.Name} ({woken.State})。";
             });
@@ -445,6 +668,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
                     return;
                 SyncAgents(agents);
                 SyncRooms(rooms);
+                RefreshTopology();
                 Status = $"已休眠 {agent.Name}。";
             });
         }, cancellationToken);
@@ -504,6 +728,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
                 NewRoomName = "";
                 SyncAgents(agents);
                 SyncRooms(rooms);
+                RefreshTopology();
                 SelectedRoom = Rooms.FirstOrDefault(room => room.Id == created.Id) ?? created;
                 Status = $"已创建房间 {created.Name} ({created.Id.Value})。";
             });
@@ -552,6 +777,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
                 JoinToken = "";
                 SyncAgents(agents);
                 SyncRooms(rooms);
+                RefreshTopology();
                 SelectedRoom = Rooms.FirstOrDefault(room => room.Id == joined.Id) ?? joined;
                 Status = $"已加入房间 {joined.Name}。";
             });
@@ -614,6 +840,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
                 if (!IsMutationCurrent(generation, mesh))
                     return;
                 SyncDiscovery(cards, trust);
+                RefreshTopology();
                 Status = $"已发现 {DiscoveredAgents.Count} 个智能体名片。";
             });
         }, cancellationToken);
@@ -651,6 +878,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
                 if (!IsMutationCurrent(generation, mesh))
                     return;
                 SyncDiscovery(cards, trust);
+                RefreshTopology();
                 Status = $"已授予 {record.Name} 信任权限 ({record.Status})。";
             });
         }, cancellationToken);
@@ -681,6 +909,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
                 if (!IsMutationCurrent(generation, mesh))
                     return;
                 SyncDiscovery(cards, trust);
+                RefreshTopology();
                 Status = $"已撤销 {record.Name} 的信任 ({record.Status})。";
             });
         }, cancellationToken);
@@ -738,6 +967,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
                     return;
                 ChannelKey = "";
                 SyncCollection(Channels, channels);
+                RefreshTopology();
                 Status = $"已绑定外部通道 {saved.AdapterKind}:{saved.ChannelKey} -> {saved.TargetAgentId.Value}。";
             });
         }, cancellationToken);
@@ -1034,6 +1264,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
         SyncCollection(Channels, snapshot.Channels);
         SyncCollection(Triggers, snapshot.Triggers);
         SyncChannelSecretRefs(snapshot.ChannelSecretRefs);
+        RefreshTopology();
     }
 
     private void SyncChannelSecretRefs(IReadOnlyList<string>? secretRefs)
@@ -1160,6 +1391,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
         {
             _suppressRoomSelectionLoad = false;
         }
+        RefreshTopology();
     }
 
     private (long MachineGen, long RoomGen, string MachineName, IWorkspaceMesh? BoundMesh, CancellationTokenSource? RoomLoadLinked)
