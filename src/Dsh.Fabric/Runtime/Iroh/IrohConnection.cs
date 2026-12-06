@@ -1,7 +1,7 @@
 namespace Dsh.Fabric.Runtime.Iroh;
 
 /** Managed owner of an authenticated `iroh::Connection` handle supporting bidirectional QUIC streams. */
-internal sealed class IrohConnection(IrohNativeBindings native, nint connection, string remoteEndpointId) : IAsyncDisposable
+internal sealed class IrohConnection(IrohNativeBindings native, nint connection, string remoteEndpointId) : IFabricPeerConnection
 {
     private nint _connection = connection;
     private int _disposed;
@@ -9,7 +9,7 @@ internal sealed class IrohConnection(IrohNativeBindings native, nint connection,
     public string RemoteEndpointId => remoteEndpointId;
     public bool IsValid => Volatile.Read(ref _connection) != 0;
 
-    public async Task<IrohBiStream> OpenBiAsync(CancellationToken cancellationToken = default)
+    public async Task<FabricPeerStream> OpenBiAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         var conn = Volatile.Read(ref _connection);
@@ -21,7 +21,7 @@ internal sealed class IrohConnection(IrohNativeBindings native, nint connection,
         return new IrohBiStream(native, send, recv);
     }
 
-    public async Task<IrohBiStream?> AcceptBiAsync(CancellationToken cancellationToken = default)
+    public async Task<FabricPeerStream?> AcceptBiAsync(CancellationToken cancellationToken = default)
     {
         if (Volatile.Read(ref _disposed) != 0)
             return null;

@@ -1,7 +1,7 @@
 namespace Dsh.Fabric.Runtime.Iroh;
 
-/** Bridges an `iroh` `SendStream` + `RecvStream` pair to a standard .NET asynchronous `Stream`. */
-internal sealed class IrohBiStream(IrohNativeBindings native, nint sendStream, nint recvStream) : Stream
+/** Bridges an `iroh` `SendStream` + `RecvStream` pair to a standard .NET asynchronous `FabricPeerStream`. */
+internal sealed class IrohBiStream(IrohNativeBindings native, nint sendStream, nint recvStream) : FabricPeerStream
 {
     private const ulong ReadPollTimeoutMilliseconds = 250;
     private nint _sendStream = sendStream;
@@ -71,7 +71,7 @@ internal sealed class IrohBiStream(IrohNativeBindings native, nint sendStream, n
             throw new IOException($"Iroh send stream write failed: {status}");
     }
 
-    public Task FinishSendAsync(CancellationToken cancellationToken = default)
+    public override Task FinishSendAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (Interlocked.Exchange(ref _sendFinished, 1) != 0)

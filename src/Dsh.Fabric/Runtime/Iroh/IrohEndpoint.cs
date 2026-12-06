@@ -1,7 +1,7 @@
 namespace Dsh.Fabric.Runtime.Iroh;
 
 /** Managed owner of a bound `iroh::Endpoint` handle, its ALPN listeners, and outbound peer connections. */
-internal sealed class IrohEndpoint : IAsyncDisposable
+internal sealed class IrohEndpoint : IFabricPeerEndpoint
 {
     private const ulong OnlineTimeoutMilliseconds = 10_000;
     private readonly IrohNativeBindings _native;
@@ -76,7 +76,7 @@ internal sealed class IrohEndpoint : IAsyncDisposable
         }
     }
 
-    public async Task<IrohConnection> ConnectAsync(string targetEndpointIdOrTicket, string alpn, CancellationToken cancellationToken = default)
+    public async Task<IFabricPeerConnection> ConnectAsync(string targetEndpointIdOrTicket, string alpn, CancellationToken cancellationToken = default)
     {
         var ep = TryEnterCall();
         if (ep == 0)
@@ -96,7 +96,7 @@ internal sealed class IrohEndpoint : IAsyncDisposable
         }
     }
 
-    public async Task<(string Alpn, IrohConnection Connection)?> AcceptAnyAsync(CancellationToken cancellationToken = default)
+    public async Task<(string Alpn, IFabricPeerConnection Connection)?> AcceptAnyAsync(CancellationToken cancellationToken = default)
     {
         var ep = TryEnterCall();
         if (ep == 0)
