@@ -4,6 +4,7 @@ using Dsh.Software.Catalog;
 using Dsh.Software.Engine;
 using Dsh.Software.Execution;
 using Dsh.Software.Platform;
+using Dsh.Software.Serialization;
 using Dsh.Software.Storage;
 
 namespace Dsh.Tests;
@@ -83,17 +84,18 @@ public sealed class SoftwarePlannerAndVersionTests : IDisposable
     [Fact]
     public void Planner_RevertsConfigInReverseOrderOnlyForRecordedChangedSteps()
     {
-        var catalog = CatalogLoader.LoadFromTexts(("cfg.toml", """
-            [actions.line]
-            check = "native:fs:line --check {file} --match {match} --line {line} --after {after}"
-            apply = "native:fs:line {file} --match {match} --line {line} --after {after}"
-            revert = "native:fs:restore {file} --key {match}"
+        var catalog = CatalogLoader.LoadFromTexts(("cfg.yaml", """
+            actions:
+              line:
+                check: "native:fs:line --check {file} --match {match} --line {line} --after {after}"
+                apply: "native:fs:line {file} --match {match} --line {line} --after {after}"
+                revert: "native:fs:restore {file} --key {match}"
 
-            [configs.sample]
-            steps = [
-              { use = "line", file = "~/sample.rc", match = "^A=", line = "A=1", after = "" },
-              { use = "line", file = "~/sample.rc", match = "^B=", line = "B=2", after = "" },
-            ]
+            configs:
+              sample:
+                steps:
+                  - { use: "line", file: "~/sample.rc", match: "^A=", line: "A=1", after: "" }
+                  - { use: "line", file: "~/sample.rc", match: "^B=", line: "B=2", after: "" }
             """)).Document;
 
         var facts = CreateFacts("linux", "ubuntu", ["ubuntu"], ["bash"], userMode: true);
@@ -213,12 +215,109 @@ public sealed class SoftwarePlannerAndVersionTests : IDisposable
 
         var chocoQuery = CatalogTemplate.ExpandQuery(
             catalog.Methods["choco"].Installed!,
-            new TemplateVariables(winFacts, _root, false, "git", "git", new Dictionary<string, Dsh.Software.Toml.TomlValue>
+            new TemplateVariables(winFacts, _root, false, "git", "git", new Dictionary<string, CatalogValue>
             {
-                ["package"] = new Dsh.Software.Toml.TomlStringValue("git"),
+                ["package"] = new CatalogStringValue("git"),
             }));
         Assert.Equal("choco list --limit-output", chocoQuery.Cmd);
         Assert.Equal("2.45.2", SoftwareStatusProbe.ExtractVersion("git-lfs|3.5.1\nGit|2.45.2\n", chocoQuery.Regex));
+    }
+
+    [Fact]
+    public async Task PlannerAndProbe_HandleDotNetSdkNuGetAndDotNetGlobalTools()
+    {
+        var catalog = CatalogLoader.Load().Document;
+        var winFacts = CreateFacts("windows", "windows", ["windows"], ["pwsh", "winget"], userMode: true);
+        var wingetPresent = new[]
+        {
+            new SoftwareItemStatus("winget", "tool", "base", "installed", Present: true, Version: "1.9.0"),
+        };
+
+        var winPlan = SoftwarePlanner.PlanInstall(["dotnet-sdk", "nuget", "csharpier"], wingetPresent, catalog, winFacts);
+        var winDotnet = Assert.Single(winPlan.Units, u => u.Id == "dotnet-sdk");
+        Assert.Equal("winget", winDotnet.Via);
+        Assert.Contains("Microsoft.DotNet.SDK.10", winDotnet.Steps[0].Cmd, StringComparison.Ordinal);
+
+        var winNuget = Assert.Single(winPlan.Units, u => u.Id == "nuget");
+        Assert.Equal("winget", winNuget.Via);
+        Assert.Contains("Microsoft.NuGet", winNuget.Steps[0].Cmd, StringComparison.Ordinal);
+
+        var winCsharpier = Assert.Single(winPlan.Units, u => u.Id == "csharpier");
+        Assert.Equal("dotnet-tool", winCsharpier.Via);
+        Assert.Equal(["dotnet-sdk"], winCsharpier.Deps);
+        Assert.Contains("dotnet tool install -g csharpier", winCsharpier.Steps[0].Cmd, StringComparison.Ordinal);
+
+        // When dotnet-sdk and global tools are missing, dotnet tool list -g must not run.
+        var fs = new SoftwareFs(Path.Combine(_root, "backups"), _root);
+        var emptyRunner = new RecordingProbeRunner(_ => new CommandOutput(127, "", "not found"));
+        _ = await SoftwareStatusProbe.ProbeSnapshotAsync(
+            catalog, new SoftwareState(), winFacts, _root, emptyRunner, fs,
+            LatestFetchMode.CacheOnly, stateStore: null, concurrency: 4, TestContext.Current.CancellationToken);
+        Assert.DoesNotContain(emptyRunner.Commands, c => c == "dotnet tool list -g");
+
+        // When multiple dotnet-tool packages are present, dotnet tool list -g runs once and parses all versions.
+        const string dotnetToolListOutput = """
+            Package Id           Version      Commands
+            -----------------------------------------------
+            csharpier            0.30.6       dotnet-csharpier
+            dotnet-script        1.5.0        dotnet-script
+            """;
+        var dotnetRunner = new RecordingProbeRunner(cmd => cmd switch
+        {
+            "dotnet --version" => new CommandOutput(0, "10.0.100", ""),
+            "csharpier --version" => new CommandOutput(0, "0.30.6", ""),
+            "dotnet-script --version" => new CommandOutput(0, "1.5.0", ""),
+            "dotnet tool list -g" => new CommandOutput(0, dotnetToolListOutput, ""),
+            _ => new CommandOutput(127, "", "not found"),
+        });
+        var dotnetStatuses = await SoftwareStatusProbe.ProbeSnapshotAsync(
+            catalog, new SoftwareState(), winFacts, _root, dotnetRunner, fs,
+            LatestFetchMode.CacheOnly, stateStore: null, concurrency: 4, TestContext.Current.CancellationToken);
+
+        Assert.Single(dotnetRunner.Commands, c => c == "dotnet tool list -g");
+        Assert.Equal("0.30.6", Assert.Single(dotnetStatuses, s => s.Id == "csharpier").MethodVersion);
+        Assert.Equal("1.5.0", Assert.Single(dotnetStatuses, s => s.Id == "dotnet-script").MethodVersion);
+    }
+
+    [Fact]
+    public async Task PlannerAndProbe_SupportEverythingOnWindowsOnlyAndFdAcrossPlatforms()
+    {
+        var catalog = CatalogLoader.Load().Document;
+        var winFacts = CreateFacts("windows", "windows", ["windows"], ["pwsh", "winget"], userMode: true);
+        var wingetPresent = new[]
+        {
+            new SoftwareItemStatus("winget", "tool", "base", "installed", Present: true, Version: "1.9.0"),
+        };
+
+        var winEverything = SoftwarePlanner.PlanInstall(["everything"], wingetPresent, catalog, winFacts);
+        var winEverythingUnit = Assert.Single(winEverything.Units, u => u.Id == "everything");
+        Assert.Equal("winget", winEverythingUnit.Via);
+        Assert.Contains("voidtools.Everything", winEverythingUnit.Steps[0].Cmd, StringComparison.Ordinal);
+
+        var linuxFacts = CreateFacts("linux", "ubuntu", ["ubuntu", "debian"], ["bash"], userMode: true);
+        var linuxEverything = SoftwarePlanner.PlanInstall(["everything"], [], catalog, linuxFacts);
+        Assert.Empty(linuxEverything.Units);
+        Assert.Contains(linuxEverything.Skipped, s => s.Id == "everything");
+
+        // Non-Windows platforms must not run the Everything PowerShell probe.
+        var fs = new SoftwareFs(Path.Combine(_root, "backups"), _root);
+        var linuxRunner = new RecordingProbeRunner(_ => new CommandOutput(127, "", "not found"));
+        _ = await SoftwareStatusProbe.ProbeSnapshotAsync(
+            catalog, new SoftwareState(), linuxFacts, _root, linuxRunner, fs,
+            LatestFetchMode.CacheOnly, stateStore: null, concurrency: 4, TestContext.Current.CancellationToken);
+        Assert.DoesNotContain(linuxRunner.Commands, c => c.Contains("Everything.exe", StringComparison.OrdinalIgnoreCase));
+
+        // fd supports both fd and fdfind binaries and selects native install routes on Windows and Debian.
+        Assert.Equal(["fd", "fdfind"], catalog.EffectiveBins("fd", catalog.Tools["fd"]));
+        Assert.Equal("9.0.0", SoftwareStatusProbe.ExtractVersion("fdfind 9.0.0", catalog.Tools["fd"].Detect?.Version));
+        Assert.Equal("10.2.0", SoftwareStatusProbe.ExtractVersion("fd 10.2.0", catalog.Tools["fd"].Detect?.Version));
+
+        var winFd = SoftwarePlanner.PlanInstall(["fd"], wingetPresent, catalog, winFacts);
+        Assert.Contains("sharkdp.fd", Assert.Single(winFd.Units, u => u.Id == "fd").Steps[0].Cmd, StringComparison.Ordinal);
+
+        var linuxFd = SoftwarePlanner.PlanInstall(["fd"], [], catalog, linuxFacts);
+        var linuxFdUnit = Assert.Single(linuxFd.Units, u => u.Id == "fd");
+        Assert.Equal("github-release", linuxFdUnit.Via);
     }
 
     private sealed class RecordingProbeRunner(Func<string, CommandOutput> respond) : ISoftwareCommandRunner

@@ -7,8 +7,8 @@ using Dsh.Software;
 using Dsh.Software.Engine;
 using Dsh.Software.Execution;
 using Dsh.Software.Platform;
+using Dsh.Software.Serialization;
 using Dsh.Software.Storage;
-using Dsh.Software.Toml;
 
 namespace Dsh.Tests;
 
@@ -20,7 +20,7 @@ public sealed class SoftwareFsAndFetchTests : IDisposable
     public void Dispose() => TempTree.Delete(_root);
 
     [Fact]
-    public void SoftwareFs_HandlesBlockIniTomlLineKeepAndPerKeyRestore()
+    public void SoftwareFs_HandlesBlockIniJsonYamlLineKeepAndPerKeyRestore()
     {
         var backups = Path.Combine(_root, "backups");
         var home = Path.Combine(_root, "home");
@@ -44,13 +44,23 @@ public sealed class SoftwareFsAndFetchTests : IDisposable
         Assert.False(fs.CheckIniSet(iniPath, "alias", "lsd", "log --oneline"));
         Assert.Contains("st = status", File.ReadAllText(iniPath), StringComparison.Ordinal);
 
-        // TOML set & restore
-        var tomlPath = Path.Combine(home, "config.toml");
-        File.WriteAllText(tomlPath, "# Keep comment\n[section]\nflag = false\n");
-        fs.TomlSet(tomlPath, "section.flag", new TomlBoolValue(true));
-        Assert.True(fs.CheckTomlSet(tomlPath, "section.flag", new TomlBoolValue(true)));
-        fs.Restore(tomlPath, "section.flag");
-        Assert.True(fs.CheckTomlSet(tomlPath, "section.flag", new TomlBoolValue(false)));
+        // JSON set & restore
+        var jsonPath = Path.Combine(home, "config.json");
+        File.WriteAllText(jsonPath, """{"keep":true,"section":{"flag":false}}""");
+        fs.JsonSet(jsonPath, "section.flag", new CatalogBoolValue(true));
+        Assert.True(fs.CheckJsonSet(jsonPath, "section.flag", new CatalogBoolValue(true)));
+        Assert.True(fs.CheckJsonSet(jsonPath, "keep", new CatalogBoolValue(true)));
+        fs.Restore(jsonPath, "section.flag");
+        Assert.True(fs.CheckJsonSet(jsonPath, "section.flag", new CatalogBoolValue(false)));
+
+        // YAML set & restore
+        var yamlPath = Path.Combine(home, "config.yaml");
+        File.WriteAllText(yamlPath, "section:\n  flag: false\n  keep: 42\n");
+        fs.YamlSet(yamlPath, "section.flag", new CatalogBoolValue(true));
+        Assert.True(fs.CheckYamlSet(yamlPath, "section.flag", new CatalogBoolValue(true)));
+        Assert.True(fs.CheckYamlSet(yamlPath, "section.keep", new CatalogIntValue(42)));
+        fs.Restore(yamlPath, "section.flag");
+        Assert.True(fs.CheckYamlSet(yamlPath, "section.flag", new CatalogBoolValue(false)));
 
         // Line set & keep/whole restore
         var kdlPath = Path.Combine(home, "config.kdl");

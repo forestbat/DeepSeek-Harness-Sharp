@@ -33,12 +33,16 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
     {
         var overlayDir = Path.Combine(_root, "overlays");
         Directory.CreateDirectory(overlayDir);
-        var overlayPath = Path.Combine(overlayDir, "test-tool.toml");
+        var overlayPath = Path.Combine(overlayDir, "test-tool.yaml");
         File.WriteAllText(overlayPath, """
-            [tools.demo-cli]
-            desc = "Test native CLI tool"
-            detect = { cmd = "demo-cli --version", version = 'demo-cli (\S+)' }
-            install = [{ run = "echo installing demo-cli SECRET_TOKEN=supersecret12345" }]
+            tools:
+              demo-cli:
+                desc: "Test native CLI tool"
+                detect:
+                  cmd: "demo-cli --version"
+                  version: 'demo-cli (\S+)'
+                install:
+                  - { run: "echo installing demo-cli SECRET_TOKEN=supersecret12345" }
             """);
 
         var home = new HarnessHome(Path.Combine(_root, "dsh-home"));
@@ -96,12 +100,17 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
 
         // Agent tools safety gate + read-only verification
         var home = new HarnessHome(Path.Combine(_root, "tools-home"));
-        var overlayPath = Path.Combine(_root, "tool-overlay.toml");
+        var overlayPath = Path.Combine(_root, "tool-overlay.json");
         File.WriteAllText(overlayPath, """
-            [tools.sample-pkg]
-            desc = "Sample pkg"
-            detect = { cmd = "sample-pkg --version", version = 'v(\S+)' }
-            install = [{ run = "install sample-pkg" }]
+            {
+              "tools": {
+                "sample-pkg": {
+                  "desc": "Sample pkg",
+                  "detect": { "cmd": "sample-pkg --version", "version": "v(\\S+)" },
+                  "install": [{ "run": "install sample-pkg" }]
+                }
+              }
+            }
             """);
 
         var ctx = new Context();
@@ -162,7 +171,7 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
     }
 
     [Fact]
-    public async Task SoftwarePageViewModel_AndNewSessionViewModel_ManageAndInstallMissingAgents()
+    public async Task SoftwarePageViewModel_AndNewSessionViewModel_ManageRecommendedToolsAndIgnoreCompetitorAgents()
     {
         var fakeHost = new FakeWorkspaceHost();
         using var vm = new SoftwarePageViewModel(
@@ -177,21 +186,17 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
 
         vm.OnlyMissing = true;
         var missing = Assert.Single(vm.Items);
-        Assert.Equal("codex", missing.Id);
+        Assert.Equal("ripgrep", missing.Id);
 
         await vm.InstallSelectedAsync();
-        Assert.Contains(vm.LogLines, line => line.Contains("codex", StringComparison.Ordinal));
-        Assert.True(fakeHost.SoftwareDomain.CodexInstalled);
+        Assert.Contains(vm.LogLines, line => line.Contains("ripgrep", StringComparison.Ordinal));
+        Assert.True(fakeHost.SoftwareDomain.RipgrepInstalled);
 
-        // NewSessionViewModel integration via HarnessHostFixture + custom software backend
+        // Competitor external AI agents remain absent from SoftwareCatalogRegistry, so NewSessionViewModel does not offer install actions for them.
         await using var host = await HarnessHostFixture.CreateAsync(
             "sws",
             TestContext.Current.CancellationToken,
-            decorateBackend: backend =>
-            {
-                var installed = false;
-                return new CatalogSwappingBackend(backend, () => installed, () => installed = true);
-            });
+            decorateBackend: backend => new CatalogSwappingBackend(backend));
         var fleetOptions = new FleetOptions();
         await using var fleet = new FleetWorkspace(new FleetWorkspaceServices(
             new MachineStore(new HarnessHome(host.Root)),
@@ -201,15 +206,12 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         using var newSession = new NewSessionViewModel(fleet, fleetActions, MachineSpec.LocalName, _root);
         fleet.Start();
 
-        for (var i = 0; i < 60 && !newSession.HasInstallableMissingAgents; i++)
+        for (var i = 0; i < 60 && (newSession.Agent is null || !newSession.Agents.Any(a => a.Entry.AgentKind == "codex")); i++)
             await Task.Delay(50, TestContext.Current.CancellationToken);
 
-        var installAction = Assert.Single(newSession.InstallableMissingAgents);
-        Assert.Equal("codex", installAction.CatalogId);
-
-        await newSession.InstallMissingAgentCommand.ExecuteAsync(installAction);
+        Assert.Contains(newSession.Agents, a => a.Entry.AgentKind == "codex" && !a.IsAvailable);
+        Assert.False(newSession.HasInstallableMissingAgents);
         Assert.Empty(newSession.InstallableMissingAgents);
-        Assert.True(newSession.Agents.Single(a => a.Entry.AgentKind == "codex").IsAvailable);
     }
 
     [Fact]
@@ -455,7 +457,7 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
 
     private sealed class FakeSoftwareDomain : IWorkspaceSoftware
     {
-        public bool CodexInstalled { get; private set; }
+        public bool RipgrepInstalled { get; private set; }
 
         public Task<RemoteSoftwareEnsureResult> EnsureAsync(bool installIfMissing = true, CancellationToken cancellationToken = default)
             => Task.FromResult(new RemoteSoftwareEnsureResult(true, true, "1.0.0"));
@@ -467,20 +469,20 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
                 "1.0.0",
                 [
                     new RemoteSoftwareItem("git", "tool", "base", "installed", true, "2.45.0", "managed", Description: "Git", IsRecommended: true),
-                    new RemoteSoftwareItem("codex", "tool", "ai-agents", CodexInstalled ? "installed" : "missing", CodexInstalled, CodexInstalled ? "0.2.0" : null, CodexInstalled ? "managed" : null, Description: "OpenAI Codex CLI", IsRecommended: true),
+                    new RemoteSoftwareItem("ripgrep", "tool", "base", RipgrepInstalled ? "installed" : "missing", RipgrepInstalled, RipgrepInstalled ? "14.1.0" : null, RipgrepInstalled ? "managed" : null, Description: "Fast recursive grep (with PCRE2)", IsRecommended: true),
                 ]));
 
         public Task<RemoteSoftwarePlan> PlanAsync(string operation, IReadOnlyList<string> items, CancellationToken cancellationToken = default)
             => Task.FromResult(new RemoteSoftwarePlan(
-                [new RemoteSoftwarePlanUnit("codex", "tool", operation, "npm", "user", [new RemoteSoftwarePlanStep("install", "npm install -g @openai/codex")], [], "requested")],
+                [new RemoteSoftwarePlanUnit("ripgrep", "tool", operation, "winget", "user", [new RemoteSoftwarePlanStep("install", "winget install --id BurntSushi.ripgrep.MSVC --exact --silent --accept-package-agreements --accept-source-agreements --scope user")], [], "requested")],
                 [],
                 false));
 
         public Task<RemoteSoftwareRunResult> RunAsync(string runId, string operation, IReadOnlyList<string> items, bool force = false, Action<RemoteSoftwareEvent>? onEvent = null, CancellationToken cancellationToken = default)
         {
-            CodexInstalled = true;
-            onEvent?.Invoke(new RemoteSoftwareEvent(runId, "line", 0, "codex", Line: "installed codex"));
-            onEvent?.Invoke(new RemoteSoftwareEvent(runId, "unit_done", 0, "codex", Outcome: "ok", Version: "0.2.0"));
+            RipgrepInstalled = true;
+            onEvent?.Invoke(new RemoteSoftwareEvent(runId, "line", 0, "ripgrep", Line: "installed ripgrep"));
+            onEvent?.Invoke(new RemoteSoftwareEvent(runId, "unit_done", 0, "ripgrep", Outcome: "ok", Version: "14.1.0"));
             return Task.FromResult(new RemoteSoftwareRunResult(runId, true, 1, 1, 0, 0));
         }
 
@@ -488,17 +490,14 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
 
         public Task<RemoteSoftwareExplain> ExplainAsync(string itemId, CancellationToken cancellationToken = default)
             => Task.FromResult(new RemoteSoftwareExplain(
-                new RemoteSoftwareItem(itemId, "tool", "ai-agents", "Codex CLI", CodexInstalled),
-                "OpenAI Codex CLI",
-                "codex --version",
-                CodexInstalled ? 0 : 1,
-                CodexInstalled ? "0.2.0" : "not found"));
+                new RemoteSoftwareItem(itemId, "tool", "base", "ripgrep", RipgrepInstalled),
+                "Fast recursive grep (with PCRE2)",
+                "rg --version",
+                RipgrepInstalled ? 0 : 1,
+                RipgrepInstalled ? "ripgrep 14.1.0" : "not found"));
     }
 
-    private sealed class CatalogSwappingBackend(
-        IRemoteHostBackend inner,
-        Func<bool> isInstalled,
-        Action markInstalled) : IRemoteHostBackend, IRemoteAgentBackend, IRemoteSoftwareBackend
+    private sealed class CatalogSwappingBackend(IRemoteHostBackend inner) : IRemoteHostBackend, IRemoteAgentBackend, IRemoteSoftwareBackend
     {
         public HostPendingDecisions Pending => inner.Pending;
         public HostSessionRegistry Sessions => inner.Sessions;
@@ -519,7 +518,7 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
             => Task.FromResult<IReadOnlyList<RemoteAgentCatalogEntry>>(
             [
                 new RemoteAgentCatalogEntry(HostAgentKinds.Dsharp, "DSH", HostSessionKinds.Harness, true, false, false, true, false),
-                new RemoteAgentCatalogEntry("codex", "Codex", "codex", isInstalled(), true, true, true, false),
+                new RemoteAgentCatalogEntry("codex", "Codex", "codex", false, true, true, true, false),
             ]);
 
         public Task<RemoteSessionSummary> StartAgentAsync(RemoteAgentStartRequest request, CancellationToken cancellationToken)
@@ -540,13 +539,9 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         public Task<RemoteSoftwarePlan> PlanAsync(string operation, IReadOnlyList<string> items, CancellationToken cancellationToken)
             => Task.FromResult(new RemoteSoftwarePlan([], [], false));
         public Task<RemoteSoftwareRunResult> RunAsync(string runId, string operation, IReadOnlyList<string> items, bool force, Action<RemoteSoftwareEvent>? onEvent, CancellationToken cancellationToken)
-        {
-            markInstalled();
-            onEvent?.Invoke(new RemoteSoftwareEvent(runId, "line", 0, "codex", Line: "codex installed"));
-            return Task.FromResult(new RemoteSoftwareRunResult(runId, true, 1, 1, 0, 0));
-        }
+            => Task.FromResult(new RemoteSoftwareRunResult(runId, true, 1, 1, 0, 0));
         public Task<bool> CancelAsync(string runId, CancellationToken cancellationToken) => Task.FromResult(true);
         public Task<RemoteSoftwareExplain> ExplainAsync(string itemId, CancellationToken cancellationToken)
-            => Task.FromResult(new RemoteSoftwareExplain(new RemoteSoftwareItem(itemId, "tool", "ai-agents", itemId, isInstalled())));
+            => Task.FromResult(new RemoteSoftwareExplain(new RemoteSoftwareItem(itemId, "tool", "base", itemId, false)));
     }
 }
