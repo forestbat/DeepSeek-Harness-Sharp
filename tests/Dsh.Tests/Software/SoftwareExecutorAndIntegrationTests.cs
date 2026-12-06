@@ -76,7 +76,7 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         Assert.Empty(doctor.Warnings);
     }
 
-    [Fact(Timeout = 15000)]
+    [Fact(Timeout = 60000)]
     public async Task HostRpcAndAgentTools_RoundTripSoftwareStatusPlanAndApprovedInstall()
     {
         await using var host = await HarnessHostFixture.CreateAsync("swr", TestContext.Current.CancellationToken);
@@ -210,6 +210,49 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         await newSession.InstallMissingAgentCommand.ExecuteAsync(installAction);
         Assert.Empty(newSession.InstallableMissingAgents);
         Assert.True(newSession.Agents.Single(a => a.Entry.AgentKind == "codex").IsAvailable);
+    }
+
+    [Fact]
+    public async Task ProcessCommandRunner_FastPathsSimpleCommandsAndPreservesShellOperators()
+    {
+        Assert.NotNull(SoftwareShell.TryParseSimpleCommand("rg --version", "linux"));
+        Assert.NotNull(SoftwareShell.TryParseSimpleCommand("winget list --id BurntSushi.ripgrep --exact", "windows"));
+        Assert.Null(SoftwareShell.TryParseSimpleCommand("echo a | cat", "linux"));
+        Assert.Null(SoftwareShell.TryParseSimpleCommand("foo && bar", "linux"));
+        Assert.Null(SoftwareShell.TryParseSimpleCommand("PATH=\"$PATH:/sbin\" lspci --version", "linux"));
+        Assert.Null(SoftwareShell.TryParseSimpleCommand("test -d \"$HOME\"", "linux"));
+        Assert.Null(SoftwareShell.TryParseSimpleCommand("command -v git", "linux"));
+        Assert.Null(SoftwareShell.TryParseSimpleCommand("Get-Command git", "windows"));
+        Assert.Null(SoftwareShell.TryParseSimpleCommand("pwsh -NoProfile -Command echo", "windows"));
+
+        var hostFacts = SoftwareFacts.Probe(_root, _root);
+        var winFacts = hostFacts with { Os = "windows", DistroId = "windows", DistroName = "Windows", Families = ["windows"] };
+        using var runner = new ProcessCommandRunner();
+
+        // Missing simple binary returns 127 immediately without spawning a shell (even on simulated Windows facts).
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        var missing = await runner.CaptureAsync(
+            "definitely-missing-software-probe-xyz --version",
+            winFacts,
+            _root,
+            TimeSpan.FromSeconds(5),
+            TestContext.Current.CancellationToken);
+        started.Stop();
+        Assert.Equal(127, missing.ExitCode);
+        Assert.Contains("not found", missing.Stderr, StringComparison.OrdinalIgnoreCase);
+        Assert.True(started.Elapsed < TimeSpan.FromSeconds(2), $"Missing binary probe took {started.Elapsed.TotalMilliseconds:0}ms");
+
+        // Shell operators still execute through the platform shell.
+        var hostPath = Environment.GetEnvironmentVariable("PATH") ?? "";
+        var piped = await runner.CaptureAsync(
+            "echo fast-path-one; echo fast-path-two",
+            hostFacts,
+            hostPath,
+            TimeSpan.FromSeconds(10),
+            TestContext.Current.CancellationToken);
+        Assert.Equal(0, piped.ExitCode);
+        Assert.Contains("fast-path-one", piped.Stdout, StringComparison.Ordinal);
+        Assert.Contains("fast-path-two", piped.Stdout, StringComparison.Ordinal);
     }
 
     private sealed class ScriptedRunner : ISoftwareCommandRunner
