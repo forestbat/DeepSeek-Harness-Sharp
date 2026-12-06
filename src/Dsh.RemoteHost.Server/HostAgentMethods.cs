@@ -20,7 +20,7 @@ internal sealed class HostAgentMethods(IRemoteAgentBackend backend, Action ensur
     public async Task<bool> PromptAsync(RemoteAgentPrompt request, CancellationToken cancellationToken)
     {
         ensureAuthenticated();
-        await backend.PromptAgentAsync(request.SessionId, request.Text, cancellationToken).ConfigureAwait(false);
+        await backend.PromptAgentAsync(request.SessionId, request.Text, request.MessageId, cancellationToken).ConfigureAwait(false);
         return true;
     }
 

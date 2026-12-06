@@ -24,10 +24,10 @@ public sealed class WorkspacePageEntry(string id, string label, Geometry icon, F
     public object? Create(WorkspacePageContext context) => factory(context);
 }
 
-public sealed partial class MachinesPageViewModel(MachinesViewModel machines) : ObservableObject
+public sealed partial class MachinesPageViewModel(MachinesViewModel machines, string? fabricStateDirectory = null) : ObservableObject
 {
     public MachinesViewModel Machines { get; } = machines;
-    public Ma2aViewModel NativeConsole { get; } = new();
+    public FabricViewModel NativeConsole { get; } = new(fabricStateDirectory);
 
     [ObservableProperty]
     private int _selectedTabIndex;
@@ -42,6 +42,7 @@ public sealed class WorkspacePages
     public const string Files = "files";
     public const string Git = "git";
     public const string Machines = "machines";
+    public const string Mesh = "Mesh";
 
     private readonly Dictionary<string, WorkspacePageEntry> _defaults = new(StringComparer.Ordinal);
 

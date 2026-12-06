@@ -99,6 +99,8 @@
     <ProjectReference Include="..\..\src\Dsh.Deliverables\Dsh.Deliverables.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Interaction.AskUser\Dsh.Interaction.AskUser.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Mcp\Dsh.Mcp.csproj" />
+    <ProjectReference Include="..\..\src\Dsh.Collab\Dsh.Collab.csproj" />
+    <ProjectReference Include="..\..\src\Dsh.Channels\Dsh.Channels.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Skills\Dsh.Skills.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Workflow\Dsh.Workflow.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Ptc\Dsh.Ptc.csproj" />
@@ -130,6 +132,10 @@
     <ProjectReference Include="..\..\src\Dsh.RemoteHost.Server\Dsh.RemoteHost.Server.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Fleet\Dsh.Fleet.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Fleet.Iroh\Dsh.Fleet.Iroh.csproj" />
+    <ProjectReference Include="..\..\src\Dsh.Federation.Core\Dsh.Federation.Core.csproj" />
+    <ProjectReference Include="..\..\src\Dsh.Federation\Dsh.Federation.csproj" />
+    <ProjectReference Include="..\..\src\Dsh.Decentralized\Dsh.Decentralized.csproj" />
+    <ProjectReference Include="..\..\src\Dsh.Org\Dsh.Org.csproj" />
     <ProjectReference Include="..\..\Dsh.Host\Dsh.Host.csproj" />
     <ProjectReference Include="..\..\DeepSeek-Harness-Sharp\DeepSeek-Harness-Sharp.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\..\src\Dsh.Gui\Dsh.Gui.csproj" />
