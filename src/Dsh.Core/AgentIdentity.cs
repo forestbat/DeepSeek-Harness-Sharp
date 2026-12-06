@@ -69,6 +69,7 @@ public interface IAgentDirectoryStore
     const string ServiceName = "agentDirectory";
 
     AgentProfile? Get(AgentId id);
+    AgentProfile? FindBySession(SessionId sessionId);
     IReadOnlyList<AgentProfile> List();
     void Save(AgentProfile profile);
     bool Delete(AgentId id);
