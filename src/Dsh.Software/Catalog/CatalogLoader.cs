@@ -1,16 +1,18 @@
-using Dsh.Software.Toml;
+using Dsh.Software.Serialization;
 
 namespace Dsh.Software.Catalog;
 
-/** Loads embedded, state-dir overlay, and explicit TOML catalog layers and merges them cleanly. */
+/** Loads embedded, user-directory, and explicit YAML/JSON catalog layers and merges them cleanly. */
 public static class CatalogLoader
 {
     public const int SupportedSchema = 1;
     private const string EmbeddedPrefix = "Dsh.Software.Catalog.Embedded.";
+    private static readonly string[] CatalogExtensions = [".yaml", ".yml", ".json"];
 
     public static CatalogLoadResult Load(
         string? configDir = null,
-        IReadOnlyList<string>? extraOverlayPaths = null)
+        IReadOnlyList<string>? extraOverlayPaths = null,
+        string? stateDir = null)
     {
         List<CatalogLayer> layers = [];
         List<string> warnings = [];
@@ -20,34 +22,44 @@ public static class CatalogLoader
         layers.AddRange(embedded.Select(source => new CatalogLayer(source.Name, "embedded")));
 
         List<(string Name, string Text)> overlays = [];
-        if (!string.IsNullOrWhiteSpace(configDir))
+        if (!string.IsNullOrWhiteSpace(stateDir))
         {
-            var overlayDir = Path.Combine(configDir, "catalog.d");
-            if (Directory.Exists(overlayDir))
+            foreach (var ext in CatalogExtensions)
             {
-                foreach (var file in Directory.GetFiles(overlayDir, "*.toml").OrderBy(Path.GetFileName, StringComparer.Ordinal))
-                    overlays.Add((Path.GetFileName(file), File.ReadAllText(file)));
+                var rootCatalog = Path.Combine(stateDir, $"catalog{ext}");
+                if (File.Exists(rootCatalog))
+                    overlays.Add((Path.GetFileName(rootCatalog), File.ReadAllText(rootCatalog)));
             }
+            CollectDirectoryOverlays(Path.Combine(stateDir, "catalogs"), overlays);
         }
+
+        if (!string.IsNullOrWhiteSpace(configDir))
+            CollectDirectoryOverlays(Path.Combine(configDir, "catalog.d"), overlays);
 
         if (extraOverlayPaths is not null)
         {
             foreach (var rawPath in extraOverlayPaths.Where(path => !string.IsNullOrWhiteSpace(path)))
             {
                 var path = Path.GetFullPath(rawPath);
-                if (!File.Exists(path))
+                if (Directory.Exists(path))
+                {
+                    CollectDirectoryOverlays(path, overlays);
+                }
+                else if (File.Exists(path))
+                {
+                    overlays.Add((Path.GetFileName(path), File.ReadAllText(path)));
+                }
+                else
                 {
                     warnings.Add($"Catalog overlay not found: {path}");
-                    continue;
                 }
-                overlays.Add((Path.GetFileName(path), File.ReadAllText(path)));
             }
         }
 
         if (overlays.Count > 0)
         {
-            var overlayTable = MergeLayer(overlays, "overlay", warnings, merged);
-            merged = SoftwareToml.MergeTables(merged, overlayTable);
+            var overlayMap = MergeLayer(overlays, "overlay", warnings, merged);
+            merged = SoftwareCatalogParser.MergeMaps(merged, overlayMap);
             layers.AddRange(overlays.Select(source => new CatalogLayer(source.Name, "overlay")));
         }
 
@@ -64,12 +76,28 @@ public static class CatalogLoader
         return new CatalogLoadResult(document, layers, warnings);
     }
 
+    private static void CollectDirectoryOverlays(string directory, List<(string Name, string Text)> overlays)
+    {
+        if (!Directory.Exists(directory))
+            return;
+        foreach (var file in Directory.GetFiles(directory)
+            .Where(static path => IsCatalogExtension(Path.GetExtension(path)))
+            .OrderBy(Path.GetFileName, StringComparer.Ordinal))
+        {
+            overlays.Add((Path.GetFileName(file), File.ReadAllText(file)));
+        }
+    }
+
+    private static bool IsCatalogExtension(string? ext)
+        => !string.IsNullOrEmpty(ext) && CatalogExtensions.Any(candidate => candidate.Equals(ext, StringComparison.OrdinalIgnoreCase));
+
     private static List<(string Name, string Text)> ReadEmbeddedSources()
     {
         var assembly = typeof(CatalogLoader).Assembly;
         var names = assembly.GetManifestResourceNames()
-            .Where(name => name.StartsWith(EmbeddedPrefix, StringComparison.Ordinal) && name.EndsWith(".toml", StringComparison.Ordinal))
-            .OrderBy(name => name, StringComparer.Ordinal)
+            .Where(static name => name.StartsWith(EmbeddedPrefix, StringComparison.Ordinal) &&
+                IsCatalogExtension(Path.GetExtension(name)))
+            .OrderBy(static name => name, StringComparer.Ordinal)
             .ToList();
 
         List<(string Name, string Text)> result = new(names.Count);
@@ -83,97 +111,96 @@ public static class CatalogLoader
         return result;
     }
 
-    private static TomlTableValue MergeLayer(
+    private static CatalogMapValue MergeLayer(
         IEnumerable<(string Name, string Text)> sources,
         string layerName,
         List<string> warnings,
-        TomlTableValue? baseTable = null)
+        CatalogMapValue? baseMap = null)
     {
-        Dictionary<string, TomlValue> current = [];
-        var root = new TomlTableValue(current);
+        var root = CatalogMapValue.Empty;
         HashSet<string> definedTools = new(StringComparer.Ordinal);
         HashSet<string> definedConfigs = new(StringComparer.Ordinal);
 
         foreach (var (name, text) in sources)
         {
-            var table = SoftwareToml.Parse(text, name);
-            table = InjectCategories(table, name, baseTable, root);
+            var map = SoftwareCatalogParser.Parse(text, name);
+            map = InjectCategories(map, name, baseMap, root);
 
-            CheckDuplicates(table, "tools", definedTools, name, layerName, warnings);
-            CheckDuplicates(table, "configs", definedConfigs, name, layerName, warnings);
-            root = SoftwareToml.MergeTables(root, table);
+            CheckDuplicates(map, "tools", definedTools, name, layerName, warnings);
+            CheckDuplicates(map, "configs", definedConfigs, name, layerName, warnings);
+            root = SoftwareCatalogParser.MergeMaps(root, map);
         }
 
         return root;
     }
 
-    private static TomlTableValue InjectCategories(
-        TomlTableValue table,
+    private static CatalogMapValue InjectCategories(
+        CatalogMapValue map,
         string fileName,
-        TomlTableValue? baseTable,
-        TomlTableValue? layerTable)
+        CatalogMapValue? baseMap,
+        CatalogMapValue? layerMap)
     {
         var stem = Path.GetFileNameWithoutExtension(fileName);
         if (stem is "templates" or "sets")
-            return table;
+            return map;
 
-        Dictionary<string, TomlValue> updatedRoot = new(table.Entries, StringComparer.Ordinal);
+        Dictionary<string, CatalogValue> updatedRoot = new(map.Entries, StringComparer.Ordinal);
         foreach (var section in new[] { "tools", "configs" })
         {
-            if (!updatedRoot.TryGetValue(section, out var sectionVal) || sectionVal is not TomlTableValue sectionTable)
+            if (!updatedRoot.TryGetValue(section, out var sectionVal) || sectionVal is not CatalogMapValue sectionMap)
                 continue;
-            Dictionary<string, TomlValue> updatedSection = new(sectionTable.Entries, StringComparer.Ordinal);
-            foreach (var (id, itemVal) in sectionTable.Entries)
+            Dictionary<string, CatalogValue> updatedSection = new(sectionMap.Entries, StringComparer.Ordinal);
+            foreach (var (id, itemVal) in sectionMap.Entries)
             {
-                if (itemVal is not TomlTableValue itemTable ||
-                    itemTable.Entries.ContainsKey("category") ||
-                    HasExistingCategory(baseTable, section, id) ||
-                    HasExistingCategory(layerTable, section, id))
+                if (itemVal is not CatalogMapValue itemMap ||
+                    itemMap.Entries.ContainsKey("category") ||
+                    HasExistingCategory(baseMap, section, id) ||
+                    HasExistingCategory(layerMap, section, id))
                 {
                     continue;
                 }
-                Dictionary<string, TomlValue> withCategory = new(itemTable.Entries, StringComparer.Ordinal)
+                Dictionary<string, CatalogValue> withCategory = new(itemMap.Entries, StringComparer.Ordinal)
                 {
-                    ["category"] = new TomlStringValue(stem),
+                    ["category"] = new CatalogStringValue(stem),
                 };
-                updatedSection[id] = new TomlTableValue(withCategory);
+                updatedSection[id] = new CatalogMapValue(withCategory);
             }
-            updatedRoot[section] = new TomlTableValue(updatedSection);
+            updatedRoot[section] = new CatalogMapValue(updatedSection);
         }
-        return new TomlTableValue(updatedRoot);
+        return new CatalogMapValue(updatedRoot);
     }
 
-    private static bool HasExistingCategory(TomlTableValue? table, string section, string id)
-        => table is not null &&
-           table.Entries.TryGetValue(section, out var sectionVal) &&
-           sectionVal is TomlTableValue sectionTable &&
-           sectionTable.Entries.TryGetValue(id, out var itemVal) &&
-           itemVal is TomlTableValue itemTable &&
-           itemTable.Entries.ContainsKey("category");
+    private static bool HasExistingCategory(CatalogMapValue? map, string section, string id)
+        => map is not null &&
+           map.Entries.TryGetValue(section, out var sectionVal) &&
+           sectionVal is CatalogMapValue sectionMap &&
+           sectionMap.Entries.TryGetValue(id, out var itemVal) &&
+           itemVal is CatalogMapValue itemMap &&
+           itemMap.Entries.ContainsKey("category");
 
     private static void CheckDuplicates(
-        TomlTableValue table,
+        CatalogMapValue map,
         string section,
         HashSet<string> seen,
         string fileName,
         string layerName,
         List<string> warnings)
     {
-        if (!table.Entries.TryGetValue(section, out var sectionVal) || sectionVal is not TomlTableValue sectionTable)
+        if (!map.Entries.TryGetValue(section, out var sectionVal) || sectionVal is not CatalogMapValue sectionMap)
             return;
-        foreach (var id in sectionTable.Entries.Keys)
+        foreach (var id in sectionMap.Entries.Keys)
         {
             if (!seen.Add(id))
                 warnings.Add($"Duplicate {section} entry '{id}' in {layerName} file {fileName}.");
         }
     }
 
-    public static CatalogDocument ParseDocument(TomlTableValue root)
+    public static CatalogDocument ParseDocument(CatalogMapValue root)
     {
         var schema = root.Entries.TryGetValue("schema", out var schemaVal) ? (int)(schemaVal.AsInt() ?? SupportedSchema) : SupportedSchema;
         var minVersion = root.Entries.TryGetValue("min_engine", out var minVal) ? minVal.AsString() : null;
-        var env = root.Entries.TryGetValue("env", out var envVal) && envVal is TomlTableValue envTable
-            ? ParseEnv(envTable)
+        var env = root.Entries.TryGetValue("env", out var envVal) && envVal is CatalogMapValue envMap
+            ? ParseEnv(envMap)
             : new EnvSettings([], [], new BinDirs());
 
         var methods = ParseSection(root, "methods", ParseMethod);
@@ -185,26 +212,26 @@ public static class CatalogLoader
         return new CatalogDocument(schema, minVersion, env, methods, actions, tools, configs, bundles);
     }
 
-    private static Dictionary<string, T> ParseSection<T>(TomlTableValue root, string key, Func<TomlTableValue, T> parser)
+    private static Dictionary<string, T> ParseSection<T>(CatalogMapValue root, string key, Func<CatalogMapValue, T> parser)
     {
         Dictionary<string, T> result = new(StringComparer.Ordinal);
-        if (!root.Entries.TryGetValue(key, out var val) || val is not TomlTableValue table)
+        if (!root.Entries.TryGetValue(key, out var val) || val is not CatalogMapValue map)
             return result;
-        foreach (var (id, itemVal) in table.Entries)
+        foreach (var (id, itemVal) in map.Entries)
         {
-            if (itemVal is not TomlTableValue itemTable)
-                throw new FormatException($"Expected table for {key}.{id}.");
-            result[id] = parser(itemTable);
+            if (itemVal is not CatalogMapValue itemMap)
+                throw new FormatException($"Expected mapping for {key}.{id}.");
+            result[id] = parser(itemMap);
         }
         return result;
     }
 
-    private static EnvSettings ParseEnv(TomlTableValue table)
+    private static EnvSettings ParseEnv(CatalogMapValue map)
     {
-        var path = ReadStringList(table, "path");
-        var shellPath = ReadStringList(table, "shell_path");
+        var path = ReadStringList(map, "path");
+        var shellPath = ReadStringList(map, "shell_path");
         BinDirs binDir = new();
-        if (table.Entries.TryGetValue("bin_dir", out var bdVal) && bdVal is TomlTableValue bd)
+        if (map.Entries.TryGetValue("bin_dir", out var bdVal) && bdVal is CatalogMapValue bd)
         {
             binDir = new BinDirs(
                 User: ReadOptionalString(bd, "user") ?? "~/.local/bin",
@@ -214,131 +241,131 @@ public static class CatalogLoader
         return new EnvSettings(path, shellPath, binDir);
     }
 
-    private static MethodSpec ParseMethod(TomlTableValue table) => new(
-        Desc: ReadOptionalString(table, "desc"),
-        When: ReadStringList(table, "when"),
-        Scope: ParseScope(ReadOptionalString(table, "scope")),
-        Expects: ReadStringList(table, "expects"),
-        Defaults: ReadSubTable(table, "defaults"),
-        Install: ReadOptionalString(table, "install"),
-        Update: ReadOptionalString(table, "update"),
-        Installed: ParseQuery(table, "installed"),
-        Latest: ParseQuery(table, "latest"));
+    private static MethodSpec ParseMethod(CatalogMapValue map) => new(
+        Desc: ReadOptionalString(map, "desc"),
+        When: ReadStringList(map, "when"),
+        Scope: ParseScope(ReadOptionalString(map, "scope")),
+        Expects: ReadStringList(map, "expects"),
+        Defaults: ReadSubMap(map, "defaults"),
+        Install: ReadOptionalString(map, "install"),
+        Update: ReadOptionalString(map, "update"),
+        Installed: ParseQuery(map, "installed"),
+        Latest: ParseQuery(map, "latest"));
 
-    private static ActionSpec ParseAction(TomlTableValue table) => new(
-        Desc: ReadOptionalString(table, "desc"),
-        Defaults: ReadSubTable(table, "defaults"),
-        Check: ReadOptionalString(table, "check"),
-        Apply: ReadOptionalString(table, "apply"),
-        Revert: ReadOptionalString(table, "revert"));
+    private static ActionSpec ParseAction(CatalogMapValue map) => new(
+        Desc: ReadOptionalString(map, "desc"),
+        Defaults: ReadSubMap(map, "defaults"),
+        Check: ReadOptionalString(map, "check"),
+        Apply: ReadOptionalString(map, "apply"),
+        Revert: ReadOptionalString(map, "revert"));
 
-    private static ToolSpec ParseTool(TomlTableValue table)
+    private static ToolSpec ParseTool(CatalogMapValue map)
     {
-        var explicitEmptyBins = table.Entries.TryGetValue("bins", out var binsVal) &&
-            binsVal is TomlArrayValue binsArr && binsArr.Items.Count == 0;
+        var explicitEmptyBins = map.Entries.TryGetValue("bins", out var binsVal) &&
+            binsVal is CatalogArrayValue binsArr && binsArr.Items.Count == 0;
         List<InstallEntry> entries = [];
-        if (table.Entries.TryGetValue("install", out var installVal) && installVal is TomlArrayValue arr)
+        if (map.Entries.TryGetValue("install", out var installVal) && installVal is CatalogArrayValue arr)
         {
             foreach (var item in arr.Items)
             {
-                if (item is not TomlTableValue entryTable)
-                    throw new FormatException("Tool install entry must be a table.");
-                entries.Add(ParseInstallEntry(entryTable));
+                if (item is not CatalogMapValue entryMap)
+                    throw new FormatException("Tool install entry must be a mapping.");
+                entries.Add(ParseInstallEntry(entryMap));
             }
         }
         return new ToolSpec(
-            Desc: ReadOptionalString(table, "desc"),
-            Category: ReadOptionalString(table, "category"),
-            Bin: ReadOptionalString(table, "bin"),
-            Bins: ReadStringList(table, "bins"),
+            Desc: ReadOptionalString(map, "desc"),
+            Category: ReadOptionalString(map, "category"),
+            Bin: ReadOptionalString(map, "bin"),
+            Bins: ReadStringList(map, "bins"),
             ExplicitEmptyBins: explicitEmptyBins,
-            Detect: ParseDetect(table),
+            Detect: ParseDetect(map),
             Install: entries,
-            Manual: ReadOptionalString(table, "manual"),
-            Depends: ReadStringList(table, "depends"),
-            When: ReadStringList(table, "when"),
-            Shell: ParseShell(table));
+            Manual: ReadOptionalString(map, "manual"),
+            Depends: ReadStringList(map, "depends"),
+            When: ReadStringList(map, "when"),
+            Shell: ParseShell(map));
     }
 
-    private static InstallEntry ParseInstallEntry(TomlTableValue table)
+    private static InstallEntry ParseInstallEntry(CatalogMapValue map)
     {
         HashSet<string> reserved = new(["method", "run", "depends", "when", "scope", "portable", "lanes", "update", "latest"], StringComparer.Ordinal);
-        Dictionary<string, TomlValue> parameters = new(StringComparer.Ordinal);
-        foreach (var (key, value) in table.Entries)
+        Dictionary<string, CatalogValue> parameters = new(StringComparer.Ordinal);
+        foreach (var (key, value) in map.Entries)
         {
             if (!reserved.Contains(key))
                 parameters[key] = value;
         }
         return new InstallEntry(
-            Method: ReadOptionalString(table, "method"),
-            Run: ReadOptionalString(table, "run"),
-            Depends: ReadStringList(table, "depends"),
-            When: ReadStringList(table, "when"),
-            Scope: ParseScope(ReadOptionalString(table, "scope")),
-            Portable: table.Entries.TryGetValue("portable", out var portVal) && portVal.AsBool() == true,
-            Lanes: ReadStringList(table, "lanes"),
-            Update: ReadOptionalString(table, "update"),
-            Latest: ParseQuery(table, "latest"),
+            Method: ReadOptionalString(map, "method"),
+            Run: ReadOptionalString(map, "run"),
+            Depends: ReadStringList(map, "depends"),
+            When: ReadStringList(map, "when"),
+            Scope: ParseScope(ReadOptionalString(map, "scope")),
+            Portable: map.Entries.TryGetValue("portable", out var portVal) && portVal.AsBool() == true,
+            Lanes: ReadStringList(map, "lanes"),
+            Update: ReadOptionalString(map, "update"),
+            Latest: ParseQuery(map, "latest"),
             Params: parameters);
     }
 
-    private static ConfigSpec ParseConfig(TomlTableValue table)
+    private static ConfigSpec ParseConfig(CatalogMapValue map)
     {
         List<StepSpec> steps = [];
-        if (table.Entries.TryGetValue("steps", out var stepsVal) && stepsVal is TomlArrayValue arr)
+        if (map.Entries.TryGetValue("steps", out var stepsVal) && stepsVal is CatalogArrayValue arr)
         {
             foreach (var item in arr.Items)
             {
-                if (item is not TomlTableValue stepTable)
-                    throw new FormatException("Config step entry must be a table.");
-                steps.Add(ParseStep(stepTable));
+                if (item is not CatalogMapValue stepMap)
+                    throw new FormatException("Config step entry must be a mapping.");
+                steps.Add(ParseStep(stepMap));
             }
         }
         return new ConfigSpec(
-            Desc: ReadOptionalString(table, "desc"),
-            Category: ReadOptionalString(table, "category"),
-            Depends: ReadStringList(table, "depends"),
-            When: ReadStringList(table, "when"),
-            Scope: ParseScope(ReadOptionalString(table, "scope")),
+            Desc: ReadOptionalString(map, "desc"),
+            Category: ReadOptionalString(map, "category"),
+            Depends: ReadStringList(map, "depends"),
+            When: ReadStringList(map, "when"),
+            Scope: ParseScope(ReadOptionalString(map, "scope")),
             Steps: steps,
-            Check: ReadOptionalString(table, "check"),
-            Apply: ReadOptionalString(table, "apply"),
-            Revert: ReadOptionalString(table, "revert"));
+            Check: ReadOptionalString(map, "check"),
+            Apply: ReadOptionalString(map, "apply"),
+            Revert: ReadOptionalString(map, "revert"));
     }
 
-    private static StepSpec ParseStep(TomlTableValue table)
+    private static StepSpec ParseStep(CatalogMapValue map)
     {
         HashSet<string> reserved = new(["use", "check", "run", "revert"], StringComparer.Ordinal);
-        Dictionary<string, TomlValue> parameters = new(StringComparer.Ordinal);
-        foreach (var (key, value) in table.Entries)
+        Dictionary<string, CatalogValue> parameters = new(StringComparer.Ordinal);
+        foreach (var (key, value) in map.Entries)
         {
             if (!reserved.Contains(key))
                 parameters[key] = value;
         }
         return new StepSpec(
-            Use: ReadOptionalString(table, "use"),
-            Check: ReadOptionalString(table, "check"),
-            Run: ReadOptionalString(table, "run"),
-            Revert: ReadOptionalString(table, "revert"),
+            Use: ReadOptionalString(map, "use"),
+            Check: ReadOptionalString(map, "check"),
+            Run: ReadOptionalString(map, "run"),
+            Revert: ReadOptionalString(map, "revert"),
             Params: parameters);
     }
 
-    private static BundleSpec ParseBundle(TomlTableValue table) => new(
-        Name: ReadOptionalString(table, "name"),
-        Desc: ReadOptionalString(table, "desc"),
-        Items: ReadStringList(table, "items"),
-        Bundles: ReadStringList(table, "bundles"));
+    private static BundleSpec ParseBundle(CatalogMapValue map) => new(
+        Name: ReadOptionalString(map, "name"),
+        Desc: ReadOptionalString(map, "desc"),
+        Items: ReadStringList(map, "items"),
+        Bundles: ReadStringList(map, "bundles"));
 
-    private static DetectSpec? ParseDetect(TomlTableValue table)
+    private static DetectSpec? ParseDetect(CatalogMapValue map)
     {
-        if (!table.Entries.TryGetValue("detect", out var val) || val is not TomlTableValue sub)
+        if (!map.Entries.TryGetValue("detect", out var val) || val is not CatalogMapValue sub)
             return null;
         return new DetectSpec(ReadOptionalString(sub, "cmd"), ReadOptionalString(sub, "version"));
     }
 
-    private static QuerySpec? ParseQuery(TomlTableValue table, string key)
+    private static QuerySpec? ParseQuery(CatalogMapValue map, string key)
     {
-        if (!table.Entries.TryGetValue(key, out var val) || val is not TomlTableValue sub)
+        if (!map.Entries.TryGetValue(key, out var val) || val is not CatalogMapValue sub)
             return null;
         return new QuerySpec(
             Cmd: ReadOptionalString(sub, "cmd"),
@@ -347,9 +374,9 @@ public static class CatalogLoader
             Regex: ReadOptionalString(sub, "regex"));
     }
 
-    private static ShellSpec? ParseShell(TomlTableValue table)
+    private static ShellSpec? ParseShell(CatalogMapValue map)
     {
-        if (!table.Entries.TryGetValue("shell", out var val) || val is not TomlTableValue sub)
+        if (!map.Entries.TryGetValue("shell", out var val) || val is not CatalogMapValue sub)
             return null;
         return new ShellSpec(
             Path: ReadStringList(sub, "path"),
@@ -367,36 +394,36 @@ public static class CatalogLoader
         _ => throw new FormatException($"Unknown scope '{raw}'."),
     };
 
-    private static string? ReadOptionalString(TomlTableValue table, string key)
-        => table.Entries.TryGetValue(key, out var val) ? val.AsString() ?? throw new FormatException($"Expected string for '{key}'.") : null;
+    private static string? ReadOptionalString(CatalogMapValue map, string key)
+        => map.Entries.TryGetValue(key, out var val) ? val.AsString() ?? throw new FormatException($"Expected string for '{key}'.") : null;
 
-    private static IReadOnlyList<string> ReadStringList(TomlTableValue table, string key)
+    private static IReadOnlyList<string> ReadStringList(CatalogMapValue map, string key)
     {
-        if (!table.Entries.TryGetValue(key, out var val))
+        if (!map.Entries.TryGetValue(key, out var val))
             return [];
-        if (val is not TomlArrayValue arr)
+        if (val is not CatalogArrayValue arr)
             throw new FormatException($"Expected array for '{key}'.");
         return [.. arr.Items.Select(item => item.AsString() ?? throw new FormatException($"Expected string element in '{key}'."))];
     }
 
-    private static IReadOnlyDictionary<string, string> ReadStringMap(TomlTableValue table, string key)
+    private static IReadOnlyDictionary<string, string> ReadStringMap(CatalogMapValue map, string key)
     {
-        if (!table.Entries.TryGetValue(key, out var val))
+        if (!map.Entries.TryGetValue(key, out var val))
             return new Dictionary<string, string>(StringComparer.Ordinal);
-        if (val is not TomlTableValue sub)
-            throw new FormatException($"Expected table for '{key}'.");
-        Dictionary<string, string> map = new(sub.Entries.Count, StringComparer.Ordinal);
+        if (val is not CatalogMapValue sub)
+            throw new FormatException($"Expected mapping for '{key}'.");
+        Dictionary<string, string> result = new(sub.Entries.Count, StringComparer.Ordinal);
         foreach (var (k, v) in sub.Entries)
-            map[k] = v.AsString() ?? throw new FormatException($"Expected string value for '{key}.{k}'.");
-        return map;
+            result[k] = v.AsString() ?? throw new FormatException($"Expected string value for '{key}.{k}'.");
+        return result;
     }
 
-    private static IReadOnlyDictionary<string, TomlValue> ReadSubTable(TomlTableValue table, string key)
+    private static IReadOnlyDictionary<string, CatalogValue> ReadSubMap(CatalogMapValue map, string key)
     {
-        if (!table.Entries.TryGetValue(key, out var val))
-            return new Dictionary<string, TomlValue>(StringComparer.Ordinal);
-        if (val is not TomlTableValue sub)
-            throw new FormatException($"Expected table for '{key}'.");
+        if (!map.Entries.TryGetValue(key, out var val))
+            return new Dictionary<string, CatalogValue>(StringComparer.Ordinal);
+        if (val is not CatalogMapValue sub)
+            throw new FormatException($"Expected mapping for '{key}'.");
         return sub.Entries;
     }
 }

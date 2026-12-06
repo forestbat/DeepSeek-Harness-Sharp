@@ -510,7 +510,7 @@ public static class SoftwareExecutor
             {
                 var res = await runner.CaptureAsync($"{SoftwareShell.Quote(found, facts.Os)} --version", facts, effectivePath, TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false);
                 var output = string.IsNullOrWhiteSpace(res.Stdout) ? res.Stderr : res.Stdout;
-                return (true, res.ExitCode == 0 ? SoftwareStatusProbe.ExtractVersion(output, null) : null);
+                return (true, res.ExitCode == 0 ? SoftwareStatusProbe.ExtractVersion(output, tool.Detect?.Version) : null);
             }
         }
         return (false, null);

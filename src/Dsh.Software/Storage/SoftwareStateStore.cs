@@ -1,4 +1,4 @@
-using Dsh.Software.Toml;
+using Dsh.Software.Serialization;
 
 namespace Dsh.Software.Storage;
 
@@ -53,14 +53,14 @@ public sealed record LatestCacheEntry(
     string? Version = null,
     string? Error = null);
 
-/** Persists state.toml, latest.toml, run logs, exclusive run lock, and crash journals. */
+/** Persists state.json, latest.json, run logs, exclusive run lock, and crash journals. */
 public sealed class SoftwareStateStore(string stateDir)
 {
     private const int KeepRuns = 20;
 
     public string StateDir => stateDir;
-    public string StateFilePath => Path.Combine(stateDir, "state.toml");
-    public string LatestFilePath => Path.Combine(stateDir, "latest.toml");
+    public string StateFilePath => Path.Combine(stateDir, "state.json");
+    public string LatestFilePath => Path.Combine(stateDir, "latest.json");
     public string BackupsDir => Path.Combine(stateDir, "backups");
     public string LogsDir => Path.Combine(stateDir, "logs");
     public string RunLockPath => Path.Combine(stateDir, "run.lock");
@@ -86,10 +86,10 @@ public sealed class SoftwareStateStore(string stateDir)
         if (!File.Exists(StateFilePath))
             return state;
 
-        TomlTableValue root;
+        CatalogMapValue root;
         try
         {
-            root = SoftwareToml.Parse(File.ReadAllText(StateFilePath), StateFilePath);
+            root = SoftwareCatalogParser.ParseJson(File.ReadAllText(StateFilePath), StateFilePath);
         }
         catch (Exception error) when (error is FormatException or IOException)
         {
@@ -106,20 +106,20 @@ public sealed class SoftwareStateStore(string stateDir)
         LoadStringSet(root, "exclude", state.Exclude);
         LoadStringSet(root, "seen", state.Seen);
 
-        if (root.Entries.TryGetValue("last_error", out var errVal) && errVal is TomlTableValue errTable)
+        if (root.Entries.TryGetValue("last_error", out var errVal) && errVal is CatalogMapValue errMap)
         {
-            foreach (var (id, val) in errTable.Entries)
+            foreach (var (id, val) in errMap.Entries)
             {
                 if (val.AsString() is { } msg)
                     state.LastError[id] = msg;
             }
         }
 
-        if (root.Entries.TryGetValue("tools", out var toolsVal) && toolsVal is TomlTableValue toolsTable)
+        if (root.Entries.TryGetValue("tools", out var toolsVal) && toolsVal is CatalogMapValue toolsMap)
         {
-            foreach (var (id, val) in toolsTable.Entries)
+            foreach (var (id, val) in toolsMap.Entries)
             {
-                if (val is not TomlTableValue t)
+                if (val is not CatalogMapValue t)
                     continue;
                 state.Tools[id] = new ToolRecord(
                     Version: ReadString(t, "version"),
@@ -130,11 +130,11 @@ public sealed class SoftwareStateStore(string stateDir)
             }
         }
 
-        if (root.Entries.TryGetValue("configs", out var cfgVal) && cfgVal is TomlTableValue cfgTable)
+        if (root.Entries.TryGetValue("configs", out var cfgVal) && cfgVal is CatalogMapValue cfgMap)
         {
-            foreach (var (id, val) in cfgTable.Entries)
+            foreach (var (id, val) in cfgMap.Entries)
             {
-                if (val is not TomlTableValue t)
+                if (val is not CatalogMapValue t)
                     continue;
                 state.Configs[id] = new ConfigRecord(
                     Applied: t.Entries.TryGetValue("applied", out var a) && a.AsBool() == true,
@@ -148,58 +148,58 @@ public sealed class SoftwareStateStore(string stateDir)
 
     public void SaveState(SoftwareState state)
     {
-        Dictionary<string, TomlValue> root = new(StringComparer.Ordinal);
+        Dictionary<string, CatalogValue> root = new(StringComparer.Ordinal);
         if (state.LastRunId is not null)
-            root["last_run"] = new TomlStringValue(state.LastRunId);
+            root["last_run"] = new CatalogStringValue(state.LastRunId);
         if (state.Bundles.Count > 0)
-            root["bundles"] = ToTomlArray(state.Bundles.OrderBy(static x => x, StringComparer.Ordinal));
+            root["bundles"] = ToCatalogArray(state.Bundles.OrderBy(static x => x, StringComparer.Ordinal));
         if (state.Include.Count > 0)
-            root["include"] = ToTomlArray(state.Include.OrderBy(static x => x, StringComparer.Ordinal));
+            root["include"] = ToCatalogArray(state.Include.OrderBy(static x => x, StringComparer.Ordinal));
         if (state.Exclude.Count > 0)
-            root["exclude"] = ToTomlArray(state.Exclude.OrderBy(static x => x, StringComparer.Ordinal));
+            root["exclude"] = ToCatalogArray(state.Exclude.OrderBy(static x => x, StringComparer.Ordinal));
         if (state.Seen.Count > 0)
-            root["seen"] = ToTomlArray(state.Seen.OrderBy(static x => x, StringComparer.Ordinal));
+            root["seen"] = ToCatalogArray(state.Seen.OrderBy(static x => x, StringComparer.Ordinal));
         if (state.LastError.Count > 0)
         {
-            Dictionary<string, TomlValue> errMap = new(StringComparer.Ordinal);
+            Dictionary<string, CatalogValue> errMap = new(StringComparer.Ordinal);
             foreach (var (id, msg) in state.LastError.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
-                errMap[id] = new TomlStringValue(msg);
-            root["last_error"] = new TomlTableValue(errMap);
+                errMap[id] = new CatalogStringValue(msg);
+            root["last_error"] = new CatalogMapValue(errMap);
         }
         if (state.Tools.Count > 0)
         {
-            Dictionary<string, TomlValue> toolsMap = new(StringComparer.Ordinal);
+            Dictionary<string, CatalogValue> toolsMap = new(StringComparer.Ordinal);
             foreach (var (id, rec) in state.Tools.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
             {
-                Dictionary<string, TomlValue> entry = new(StringComparer.Ordinal);
-                if (rec.Version is not null) entry["version"] = new TomlStringValue(rec.Version);
-                if (rec.Via is not null) entry["via"] = new TomlStringValue(rec.Via);
-                if (rec.Scope is not null) entry["scope"] = new TomlStringValue(rec.Scope);
-                if (rec.EntryKey is not null) entry["entry_key"] = new TomlStringValue(rec.EntryKey);
-                if (rec.InstalledAt is not null) entry["installed_at"] = new TomlIntValue(rec.InstalledAt.Value);
-                toolsMap[id] = new TomlTableValue(entry);
+                Dictionary<string, CatalogValue> entry = new(StringComparer.Ordinal);
+                if (rec.Version is not null) entry["version"] = new CatalogStringValue(rec.Version);
+                if (rec.Via is not null) entry["via"] = new CatalogStringValue(rec.Via);
+                if (rec.Scope is not null) entry["scope"] = new CatalogStringValue(rec.Scope);
+                if (rec.EntryKey is not null) entry["entry_key"] = new CatalogStringValue(rec.EntryKey);
+                if (rec.InstalledAt is not null) entry["installed_at"] = new CatalogIntValue(rec.InstalledAt.Value);
+                toolsMap[id] = new CatalogMapValue(entry);
             }
-            root["tools"] = new TomlTableValue(toolsMap);
+            root["tools"] = new CatalogMapValue(toolsMap);
         }
         if (state.Configs.Count > 0)
         {
-            Dictionary<string, TomlValue> cfgMap = new(StringComparer.Ordinal);
+            Dictionary<string, CatalogValue> cfgMap = new(StringComparer.Ordinal);
             foreach (var (id, rec) in state.Configs.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
             {
-                Dictionary<string, TomlValue> entry = new(StringComparer.Ordinal)
+                Dictionary<string, CatalogValue> entry = new(StringComparer.Ordinal)
                 {
-                    ["applied"] = new TomlBoolValue(rec.Applied),
+                    ["applied"] = new CatalogBoolValue(rec.Applied),
                 };
-                if (rec.Changed is { Count: > 0 }) entry["changed"] = ToTomlArray(rec.Changed);
-                if (rec.AppliedAt is not null) entry["applied_at"] = new TomlIntValue(rec.AppliedAt.Value);
-                cfgMap[id] = new TomlTableValue(entry);
+                if (rec.Changed is { Count: > 0 }) entry["changed"] = ToCatalogArray(rec.Changed);
+                if (rec.AppliedAt is not null) entry["applied_at"] = new CatalogIntValue(rec.AppliedAt.Value);
+                cfgMap[id] = new CatalogMapValue(entry);
             }
-            root["configs"] = new TomlTableValue(cfgMap);
+            root["configs"] = new CatalogMapValue(cfgMap);
         }
 
         SoftwareFs.AtomicWriteText(
             StateFilePath,
-            SoftwareToml.Serialize(new TomlTableValue(root)),
+            SoftwareCatalogParser.SerializeJson(new CatalogMapValue(root)),
             OperatingSystem.IsWindows() ? null : UnixFileMode.UserRead | UnixFileMode.UserWrite);
     }
 
@@ -210,12 +210,12 @@ public sealed class SoftwareStateStore(string stateDir)
             return result;
         try
         {
-            var root = SoftwareToml.Parse(File.ReadAllText(LatestFilePath), LatestFilePath);
-            if (!root.Entries.TryGetValue("items", out var itemsVal) || itemsVal is not TomlTableValue items)
+            var root = SoftwareCatalogParser.ParseJson(File.ReadAllText(LatestFilePath), LatestFilePath);
+            if (!root.Entries.TryGetValue("items", out var itemsVal) || itemsVal is not CatalogMapValue items)
                 return result;
             foreach (var (id, entryVal) in items.Entries)
             {
-                if (entryVal is not TomlTableValue t)
+                if (entryVal is not CatalogMapValue t)
                     continue;
                 var queryKey = ReadString(t, "query_key") ?? "";
                 var checkedAt = ReadLong(t, "checked_at") ?? 0;
@@ -230,21 +230,21 @@ public sealed class SoftwareStateStore(string stateDir)
 
     public void SaveLatestCache(IReadOnlyDictionary<string, LatestCacheEntry> cache)
     {
-        Dictionary<string, TomlValue> items = new(StringComparer.Ordinal);
+        Dictionary<string, CatalogValue> items = new(StringComparer.Ordinal);
         foreach (var (id, entry) in cache.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
         {
-            Dictionary<string, TomlValue> fields = new(StringComparer.Ordinal)
+            Dictionary<string, CatalogValue> fields = new(StringComparer.Ordinal)
             {
-                ["query_key"] = new TomlStringValue(entry.QueryKey),
-                ["checked_at"] = new TomlIntValue(entry.CheckedAt),
+                ["query_key"] = new CatalogStringValue(entry.QueryKey),
+                ["checked_at"] = new CatalogIntValue(entry.CheckedAt),
             };
-            if (entry.Version is not null) fields["version"] = new TomlStringValue(entry.Version);
-            if (entry.Error is not null) fields["error"] = new TomlStringValue(entry.Error);
-            items[id] = new TomlTableValue(fields);
+            if (entry.Version is not null) fields["version"] = new CatalogStringValue(entry.Version);
+            if (entry.Error is not null) fields["error"] = new CatalogStringValue(entry.Error);
+            items[id] = new CatalogMapValue(fields);
         }
         SoftwareFs.AtomicWriteText(
             LatestFilePath,
-            SoftwareToml.Serialize(new TomlTableValue(new Dictionary<string, TomlValue> { ["items"] = new TomlTableValue(items) })),
+            SoftwareCatalogParser.SerializeJson(new CatalogMapValue(new Dictionary<string, CatalogValue> { ["items"] = new CatalogMapValue(items) })),
             OperatingSystem.IsWindows() ? null : UnixFileMode.UserRead | UnixFileMode.UserWrite);
     }
 
@@ -252,19 +252,19 @@ public sealed class SoftwareStateStore(string stateDir)
     {
         if (string.IsNullOrWhiteSpace(state.LastRunId))
             return null;
-        var runPath = Path.Combine(LogsDir, state.LastRunId, "run.toml");
+        var runPath = Path.Combine(LogsDir, state.LastRunId, "run.json");
         if (!File.Exists(runPath))
             return null;
         try
         {
-            var root = SoftwareToml.Parse(File.ReadAllText(runPath), runPath);
+            var root = SoftwareCatalogParser.ParseJson(File.ReadAllText(runPath), runPath);
             var runId = ReadString(root, "run_id") ?? state.LastRunId;
             var startedAt = ReadLong(root, "started_at") ?? 0;
             var finishedAt = ReadLong(root, "finished_at");
             List<UnitRecord> units = [];
-            if (root.Entries.TryGetValue("units", out var unitsVal) && unitsVal is TomlArrayValue arr)
+            if (root.Entries.TryGetValue("units", out var unitsVal) && unitsVal is CatalogArrayValue arr)
             {
-                foreach (var item in arr.Items.OfType<TomlTableValue>())
+                foreach (var item in arr.Items.OfType<CatalogMapValue>())
                 {
                     units.Add(new UnitRecord(
                         Id: ReadString(item, "id") ?? "",
@@ -293,38 +293,38 @@ public sealed class SoftwareStateStore(string stateDir)
     {
         var dir = Path.Combine(LogsDir, run.RunId);
         Directory.CreateDirectory(dir);
-        List<TomlValue> units = [];
+        List<CatalogValue> units = [];
         foreach (var unit in run.Units)
         {
-            Dictionary<string, TomlValue> u = new(StringComparer.Ordinal)
+            Dictionary<string, CatalogValue> u = new(StringComparer.Ordinal)
             {
-                ["id"] = new TomlStringValue(unit.Id),
-                ["kind"] = new TomlStringValue(unit.Kind),
-                ["action"] = new TomlStringValue(unit.Action),
-                ["via"] = new TomlStringValue(unit.Via),
-                ["scope"] = new TomlStringValue(unit.Scope),
-                ["status"] = new TomlStringValue(unit.Status),
-                ["done_steps"] = new TomlIntValue(unit.DoneSteps),
+                ["id"] = new CatalogStringValue(unit.Id),
+                ["kind"] = new CatalogStringValue(unit.Kind),
+                ["action"] = new CatalogStringValue(unit.Action),
+                ["via"] = new CatalogStringValue(unit.Via),
+                ["scope"] = new CatalogStringValue(unit.Scope),
+                ["status"] = new CatalogStringValue(unit.Status),
+                ["done_steps"] = new CatalogIntValue(unit.DoneSteps),
             };
-            if (unit.RouteId is not null) u["route_id"] = new TomlStringValue(unit.RouteId);
-            if (unit.Version is not null) u["version"] = new TomlStringValue(unit.Version);
-            if (unit.Error is not null) u["error"] = new TomlStringValue(unit.Error);
-            if (unit.ChangedSteps is { Count: > 0 }) u["changed_steps"] = ToTomlArray(unit.ChangedSteps);
-            units.Add(new TomlTableValue(u));
+            if (unit.RouteId is not null) u["route_id"] = new CatalogStringValue(unit.RouteId);
+            if (unit.Version is not null) u["version"] = new CatalogStringValue(unit.Version);
+            if (unit.Error is not null) u["error"] = new CatalogStringValue(unit.Error);
+            if (unit.ChangedSteps is { Count: > 0 }) u["changed_steps"] = ToCatalogArray(unit.ChangedSteps);
+            units.Add(new CatalogMapValue(u));
         }
 
-        Dictionary<string, TomlValue> root = new(StringComparer.Ordinal)
+        Dictionary<string, CatalogValue> root = new(StringComparer.Ordinal)
         {
-            ["run_id"] = new TomlStringValue(run.RunId),
-            ["started_at"] = new TomlIntValue(run.StartedAt),
-            ["units"] = new TomlArrayValue(units),
+            ["run_id"] = new CatalogStringValue(run.RunId),
+            ["started_at"] = new CatalogIntValue(run.StartedAt),
+            ["units"] = new CatalogArrayValue(units),
         };
         if (run.FinishedAt is not null)
-            root["finished_at"] = new TomlIntValue(run.FinishedAt.Value);
+            root["finished_at"] = new CatalogIntValue(run.FinishedAt.Value);
 
         SoftwareFs.AtomicWriteText(
-            Path.Combine(dir, "run.toml"),
-            SoftwareToml.Serialize(new TomlTableValue(root)),
+            Path.Combine(dir, "run.json"),
+            SoftwareCatalogParser.SerializeJson(new CatalogMapValue(root)),
             OperatingSystem.IsWindows() ? null : UnixFileMode.UserRead | UnixFileMode.UserWrite);
     }
 
@@ -364,9 +364,9 @@ public sealed class SoftwareStateStore(string stateDir)
         return File.Exists(path) ? [.. File.ReadAllLines(path).Where(l => l.Length > 0)] : [];
     }
 
-    private static void LoadStringSet(TomlTableValue root, string key, HashSet<string> target)
+    private static void LoadStringSet(CatalogMapValue root, string key, HashSet<string> target)
     {
-        if (root.Entries.TryGetValue(key, out var val) && val is TomlArrayValue arr)
+        if (root.Entries.TryGetValue(key, out var val) && val is CatalogArrayValue arr)
         {
             foreach (var item in arr.Items)
             {
@@ -376,17 +376,17 @@ public sealed class SoftwareStateStore(string stateDir)
         }
     }
 
-    private static TomlArrayValue ToTomlArray(IEnumerable<string> items)
-        => new([.. items.Select(item => (TomlValue)new TomlStringValue(item))]);
+    private static CatalogArrayValue ToCatalogArray(IEnumerable<string> items)
+        => new([.. items.Select(item => (CatalogValue)new CatalogStringValue(item))]);
 
-    private static string? ReadString(TomlTableValue table, string key)
-        => table.Entries.TryGetValue(key, out var val) ? val.AsString() : null;
+    private static string? ReadString(CatalogMapValue map, string key)
+        => map.Entries.TryGetValue(key, out var val) ? val.AsString() : null;
 
-    private static long? ReadLong(TomlTableValue table, string key)
-        => table.Entries.TryGetValue(key, out var val) ? val.AsInt() : null;
+    private static long? ReadLong(CatalogMapValue map, string key)
+        => map.Entries.TryGetValue(key, out var val) ? val.AsInt() : null;
 
-    private static List<string> ReadStringList(TomlTableValue table, string key)
-        => table.Entries.TryGetValue(key, out var val) && val is TomlArrayValue arr
+    private static List<string> ReadStringList(CatalogMapValue map, string key)
+        => map.Entries.TryGetValue(key, out var val) && val is CatalogArrayValue arr
             ? [.. arr.Items.Select(i => i.AsString()).OfType<string>()]
             : [];
 

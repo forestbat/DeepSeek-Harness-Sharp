@@ -224,8 +224,9 @@ public sealed class SoftwareService : IDisposable
         if (loadResult.Document.Tools.TryGetValue(itemId, out var tool))
         {
             var bin = loadResult.Document.PrimaryBin(itemId, tool);
-            var vars = TemplateVariables.Identity(facts, SoftwareStatusProbe.ResolveBinDir(loadResult.Document, facts, ScopeSpec.User), itemId, bin);
-            var rawCmd = tool.Detect?.Cmd ?? $"{SoftwareShell.Quote(bin, facts.Os)} --version";
+            var resolvedBin = SoftwareStatusProbe.FindFirstBinary(loadResult.Document.EffectiveBins(itemId, tool), effectivePath, facts.Os) ?? bin;
+            var vars = TemplateVariables.Identity(facts, SoftwareStatusProbe.ResolveBinDir(loadResult.Document, facts, ScopeSpec.User), itemId, resolvedBin);
+            var rawCmd = tool.Detect?.Cmd ?? $"{SoftwareShell.Quote(resolvedBin, facts.Os)} --version";
             var cmd = CatalogTemplate.Expand(rawCmd, vars, ExpandContext.Shell);
             var res = await _runner.CaptureAsync(cmd, facts, effectivePath, TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false);
             var outText = string.IsNullOrWhiteSpace(res.Stdout) ? res.Stderr : res.Stdout;
@@ -265,7 +266,7 @@ public sealed class SoftwareService : IDisposable
     private (SoftwareFacts Facts, CatalogLoadResult Catalog, SoftwareStateStore Store, SoftwareFs Fs, SoftwareState State, string EffectivePath) PrepareContext()
     {
         var facts = ProbeFacts();
-        var loadResult = CatalogLoader.Load(facts.ConfigDir, _options.CatalogOverlayPaths);
+        var loadResult = CatalogLoader.Load(facts.ConfigDir, _options.CatalogOverlayPaths, facts.StateDir);
         var store = new SoftwareStateStore(facts.StateDir);
         var fs = new SoftwareFs(store.BackupsDir, facts.HomeDir);
         var state = store.LoadState();
@@ -282,7 +283,7 @@ public sealed class SoftwareService : IDisposable
     private CatalogLoadResult LoadValidatedCatalog()
     {
         var facts = ProbeFacts();
-        return CatalogLoader.Load(facts.ConfigDir, _options.CatalogOverlayPaths);
+        return CatalogLoader.Load(facts.ConfigDir, _options.CatalogOverlayPaths, facts.StateDir);
     }
 
     private static SoftwarePlan BuildPlan(

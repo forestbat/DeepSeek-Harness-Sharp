@@ -23,7 +23,7 @@ public sealed class SoftwareTools(SoftwareService service) : IDisposable
         _registrations.Add(runtime.Register(Define(
             "software_status",
             "Inspect software installation status, versions, and catalog items without modifying the machine.",
-            """{"category":{"type":"string","description":"Optional category filter, e.g. ai-agents, toolchains, terminal."},"query":{"type":"string","description":"Optional substring filter against item id, label, or description."},"missingOnly":{"type":"boolean","description":"Return only items that are currently not installed."},"refreshLatest":{"type":"boolean","description":"Fetch upstream latest versions when online."}}""",
+            """{"category":{"type":"string","description":"Optional category filter, e.g. base, toolchains, terminal."},"query":{"type":"string","description":"Optional substring filter against item id, label, or description."},"missingOnly":{"type":"boolean","description":"Return only items that are currently not installed."},"refreshLatest":{"type":"boolean","description":"Fetch upstream latest versions when online."}}""",
             [],
             StatusAsync,
             readOnly: true)));

@@ -504,7 +504,7 @@ public static class SoftwareStatusProbe
         }
     }
 
-    private static string? FindFirstBinary(IReadOnlyList<string> bins, string effectivePath, string os)
+    internal static string? FindFirstBinary(IReadOnlyList<string> bins, string effectivePath, string os)
     {
         foreach (var bin in bins)
         {

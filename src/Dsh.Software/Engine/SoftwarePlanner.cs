@@ -2,8 +2,8 @@ using System.Security.Cryptography;
 using System.Text;
 using Dsh.Software.Catalog;
 using Dsh.Software.Platform;
+using Dsh.Software.Serialization;
 using Dsh.Software.Storage;
-using Dsh.Software.Toml;
 
 namespace Dsh.Software.Engine;
 
@@ -567,8 +567,10 @@ public static class SoftwarePlanner
             return new NativeStepSpec(NativeStepKind.FsBlockRemove, RemapBlockId(p));
         if (template.StartsWith("native:fs:block", StringComparison.Ordinal))
             return new NativeStepSpec(NativeStepKind.FsBlock, RemapBlockId(p));
-        if (template.StartsWith("native:fs:toml-set", StringComparison.Ordinal))
-            return new NativeStepSpec(NativeStepKind.FsTomlSet, p);
+        if (template.StartsWith("native:fs:json-set", StringComparison.Ordinal))
+            return new NativeStepSpec(NativeStepKind.FsJsonSet, p);
+        if (template.StartsWith("native:fs:yaml-set", StringComparison.Ordinal))
+            return new NativeStepSpec(NativeStepKind.FsYamlSet, p);
         if (template.StartsWith("native:fs:ini-set", StringComparison.Ordinal))
             return new NativeStepSpec(NativeStepKind.FsIniSet, p);
         if (template.StartsWith("native:fs:line", StringComparison.Ordinal))
@@ -607,7 +609,7 @@ public static class SoftwarePlanner
     }
 
     private static IReadOnlyDictionary<string, string> ResolveRawParams(
-        IReadOnlyDictionary<string, TomlValue> parameters,
+        IReadOnlyDictionary<string, CatalogValue> parameters,
         TemplateVariables vars)
     {
         Dictionary<string, string> resolved = new(StringComparer.Ordinal);
@@ -625,12 +627,12 @@ public static class SoftwarePlanner
     {
         if (vars.Params is null || !vars.Params.TryGetValue(key, out var raw))
             return [];
-        var selected = raw is TomlTableValue table
+        var selected = raw is CatalogMapValue table
             ? table.Entries.TryGetValue(vars.Facts.VariantKey, out var variant)
                 ? variant
                 : throw new TemplateVariantException($"Parameter '{key}' has no entry for platform '{vars.Facts.VariantKey}'.")
             : raw;
-        return selected is TomlArrayValue arr
+        return selected is CatalogArrayValue arr
             ? [.. arr.Items.Select(item => CatalogTemplate.Expand(item.AsScalarString(), vars, ExpandContext.Raw))]
             : [CatalogTemplate.Expand(selected.AsScalarString(), vars, ExpandContext.Raw)];
     }
@@ -685,13 +687,13 @@ public static class SoftwarePlanner
         _ => spec,
     };
 
-    private static IReadOnlyDictionary<string, TomlValue> MergeParams(
-        IReadOnlyDictionary<string, TomlValue>? defaults,
-        IReadOnlyDictionary<string, TomlValue> overrides)
+    private static IReadOnlyDictionary<string, CatalogValue> MergeParams(
+        IReadOnlyDictionary<string, CatalogValue>? defaults,
+        IReadOnlyDictionary<string, CatalogValue> overrides)
     {
         if (defaults is null || defaults.Count == 0)
             return overrides;
-        Dictionary<string, TomlValue> merged = new(defaults, StringComparer.Ordinal);
+        Dictionary<string, CatalogValue> merged = new(defaults, StringComparer.Ordinal);
         foreach (var (key, value) in overrides)
             merged[key] = value;
         return merged;
@@ -707,7 +709,7 @@ public static class SoftwarePlanner
         }
         if (via == "pipx") lanes.Add("pipx");
         if (via == "npm") lanes.Add("npm");
-        if (via is "cargo" or "go") lanes.Add("build");
+        if (via is "cargo" or "go" or "dotnet-tool") lanes.Add("build");
         if (via == "config") lanes.Add("config");
 
         foreach (var step in steps)
@@ -719,7 +721,7 @@ public static class SoftwarePlanner
                 lanes.Add("pipx");
             if (ContainsToken(cmd, ["npm"]))
                 lanes.Add("npm");
-            if (ContainsToken(cmd, ["cargo", "go", "make"]))
+            if (ContainsToken(cmd, ["cargo", "go", "make", "dotnet"]))
                 lanes.Add("build");
         }
         return [.. lanes];

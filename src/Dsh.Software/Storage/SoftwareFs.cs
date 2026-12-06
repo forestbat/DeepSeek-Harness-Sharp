@@ -2,12 +2,12 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using Dsh.Software.Platform;
-using Dsh.Software.Toml;
+using Dsh.Software.Serialization;
 
 namespace Dsh.Software.Storage;
 
 /**
- * In-process file, block, TOML, INI, line, symlink, keep, and per-key/whole-file rollback engine.
+ * In-process file, block, JSON, YAML, INI, line, symlink, keep, and per-key/whole-file rollback engine.
  * Eliminates all child process invocations for config mutations and pre-mutation backups.
  */
 public sealed class SoftwareFs(string backupsRoot, string homeDir)
@@ -21,7 +21,8 @@ public sealed class SoftwareFs(string backupsRoot, string homeDir)
         {
             NativeStepKind.FsWrite => CheckWrite(ResolvePath(p["path"]), p["content"]),
             NativeStepKind.FsBlock => CheckBlock(ResolvePath(p["path"]), p["id"], p.GetValueOrDefault("comment", "#"), p["content"]),
-            NativeStepKind.FsTomlSet => CheckTomlSet(ResolvePath(p["file"]), p["key"], ParseTomlScalarOrRaw(p["value"])),
+            NativeStepKind.FsJsonSet => CheckStructuredSet(ResolvePath(p["file"]), "json", p["key"], SoftwareCatalogParser.ParseScalarOrRaw(p["value"])),
+            NativeStepKind.FsYamlSet => CheckStructuredSet(ResolvePath(p["file"]), "yaml", p["key"], SoftwareCatalogParser.ParseScalarOrRaw(p["value"])),
             NativeStepKind.FsIniSet => CheckIniSet(ResolvePath(p["file"]), p["section"], p["key"], p["value"]),
             NativeStepKind.FsLine => CheckLine(ResolvePath(p["file"]), p["match"], p["line"]),
             NativeStepKind.FsLink => CheckLink(ResolvePath(p["target"]), ResolvePath(p["link"])),
@@ -44,8 +45,11 @@ public sealed class SoftwareFs(string backupsRoot, string homeDir)
             case NativeStepKind.FsBlockRemove:
                 RemoveBlock(ResolvePath(p["path"]), p["id"], p.GetValueOrDefault("comment", "#"));
                 break;
-            case NativeStepKind.FsTomlSet:
-                TomlSet(ResolvePath(p["file"]), p["key"], ParseTomlScalarOrRaw(p["value"]));
+            case NativeStepKind.FsJsonSet:
+                StructuredSet(ResolvePath(p["file"]), "json", p["key"], SoftwareCatalogParser.ParseScalarOrRaw(p["value"]));
+                break;
+            case NativeStepKind.FsYamlSet:
+                StructuredSet(ResolvePath(p["file"]), "yaml", p["key"], SoftwareCatalogParser.ParseScalarOrRaw(p["value"]));
                 break;
             case NativeStepKind.FsIniSet:
                 IniSet(ResolvePath(p["file"]), p["section"], p["key"], p["value"]);
@@ -130,23 +134,43 @@ public sealed class SoftwareFs(string backupsRoot, string homeDir)
         RestoreIfEmptyOrRemoveWholeBackup(resolved, updated);
     }
 
-    public bool CheckTomlSet(string file, string dottedKey, TomlValue value)
+    public bool CheckJsonSet(string file, string dottedKey, CatalogValue value)
+        => CheckStructuredSet(file, "json", dottedKey, value);
+
+    public void JsonSet(string file, string dottedKey, CatalogValue value)
+        => StructuredSet(file, "json", dottedKey, value);
+
+    public bool CheckYamlSet(string file, string dottedKey, CatalogValue value)
+        => CheckStructuredSet(file, "yaml", dottedKey, value);
+
+    public void YamlSet(string file, string dottedKey, CatalogValue value)
+        => StructuredSet(file, "yaml", dottedKey, value);
+
+    private bool CheckStructuredSet(string file, string format, string dottedKey, CatalogValue value)
     {
         var resolved = FollowSymlinkTarget(file);
         if (!File.Exists(resolved))
             return false;
-        var parsed = SoftwareToml.Parse(File.ReadAllText(resolved), resolved);
-        return SoftwareToml.TryGetByPath(parsed, SoftwareToml.SplitDottedKey(dottedKey), out var current)
-            && SoftwareToml.ValuesEqual(current, value);
+        var text = File.ReadAllText(resolved);
+        var parsed = string.Equals(format, "json", StringComparison.OrdinalIgnoreCase)
+            ? SoftwareCatalogParser.ParseJson(text, resolved)
+            : SoftwareCatalogParser.ParseYaml(text, resolved);
+        return SoftwareCatalogParser.TryGetByPath(parsed, SoftwareCatalogParser.SplitDottedKey(dottedKey), out var current)
+            && SoftwareCatalogParser.ValuesEqual(current, value);
     }
 
-    public void TomlSet(string file, string dottedKey, TomlValue value)
+    private void StructuredSet(string file, string format, string dottedKey, CatalogValue value)
     {
         var resolved = FollowSymlinkTarget(file);
         var existed = File.Exists(resolved);
         var existing = existed ? File.ReadAllText(resolved) : "";
-        var (updated, changed, prior, keyExisted) = SoftwareToml.SetDottedKey(existing, dottedKey, value);
-        RecordKeyBackup(resolved, existed, key: dottedKey, kind: "toml", priorValue: keyExisted && prior is not null ? SoftwareToml.FormatValue(prior) : null);
+        var (updated, changed, prior, keyExisted) = SoftwareCatalogParser.SetStructuredDottedKey(existing, format, dottedKey, value);
+        RecordKeyBackup(
+            resolved,
+            existed,
+            key: dottedKey,
+            kind: format,
+            priorValue: keyExisted && prior is not null ? SoftwareCatalogParser.FormatJsonScalar(prior) : null);
         if (changed)
             AtomicWriteText(resolved, updated, unixMode: null);
     }
@@ -251,7 +275,7 @@ public sealed class SoftwareFs(string backupsRoot, string homeDir)
     public bool IsKept(string path)
     {
         var resolved = FollowSymlinkTarget(path);
-        var metaPath = Path.Combine(SlotDirectory(resolved), "meta.toml");
+        var metaPath = Path.Combine(SlotDirectory(resolved), "meta.json");
         return File.Exists(metaPath);
     }
 
@@ -265,18 +289,18 @@ public sealed class SoftwareFs(string backupsRoot, string homeDir)
     {
         var resolved = key is null ? path : FollowSymlinkTarget(path);
         var slotDir = SlotDirectory(resolved);
-        var metaPath = Path.Combine(slotDir, "meta.toml");
+        var metaPath = Path.Combine(slotDir, "meta.json");
         if (!File.Exists(metaPath))
         {
             var resolvedSlot = SlotDirectory(FollowSymlinkTarget(path));
-            if (!File.Exists(Path.Combine(resolvedSlot, "meta.toml")))
+            if (!File.Exists(Path.Combine(resolvedSlot, "meta.json")))
                 return;
             resolved = FollowSymlinkTarget(path);
             slotDir = resolvedSlot;
-            metaPath = Path.Combine(slotDir, "meta.toml");
+            metaPath = Path.Combine(slotDir, "meta.json");
         }
 
-        var meta = SoftwareToml.Parse(File.ReadAllText(metaPath), metaPath);
+        var meta = SoftwareCatalogParser.ParseJson(File.ReadAllText(metaPath), metaPath);
         if (key is null)
         {
             RestoreWhole(resolved, slotDir, meta);
@@ -306,42 +330,42 @@ public sealed class SoftwareFs(string backupsRoot, string homeDir)
     private void EnsureWholeBackup(string path)
     {
         var slotDir = SlotDirectory(path);
-        var metaPath = Path.Combine(slotDir, "meta.toml");
+        var metaPath = Path.Combine(slotDir, "meta.json");
         var origPath = Path.Combine(slotDir, "orig");
         if (File.Exists(origPath) && !File.Exists(metaPath))
-            throw new IOException($"Corrupt backup slot for '{path}': orig exists without meta.toml.");
+            throw new IOException($"Corrupt backup slot for '{path}': orig exists without meta.json.");
 
         if (File.Exists(metaPath))
         {
-            var existingMeta = SoftwareToml.Parse(File.ReadAllText(metaPath), metaPath);
+            var existingMeta = SoftwareCatalogParser.ParseJson(File.ReadAllText(metaPath), metaPath);
             if (existingMeta.Entries.TryGetValue("whole", out var wholeVal) && wholeVal.AsBool() == true)
                 return;
-            Dictionary<string, TomlValue> updated = new(existingMeta.Entries, StringComparer.Ordinal)
+            Dictionary<string, CatalogValue> updated = new(existingMeta.Entries, StringComparer.Ordinal)
             {
-                ["whole"] = new TomlBoolValue(true),
+                ["whole"] = new CatalogBoolValue(true),
             };
-            WriteMetaAndOrigIfNeeded(path, slotDir, metaPath, origPath, new TomlTableValue(updated));
+            WriteMetaAndOrigIfNeeded(path, slotDir, metaPath, origPath, new CatalogMapValue(updated));
             return;
         }
 
         var info = new FileInfo(path);
         var linkTarget = info.Attributes.HasFlag(FileAttributes.ReparsePoint) ? info.LinkTarget : null;
         var existed = info.Exists || linkTarget is not null;
-        Dictionary<string, TomlValue> metaEntries = new(StringComparer.Ordinal)
+        Dictionary<string, CatalogValue> metaEntries = new(StringComparer.Ordinal)
         {
-            ["path"] = new TomlStringValue(path),
-            ["existed"] = new TomlBoolValue(existed),
-            ["whole"] = new TomlBoolValue(true),
+            ["path"] = new CatalogStringValue(path),
+            ["existed"] = new CatalogBoolValue(existed),
+            ["whole"] = new CatalogBoolValue(true),
         };
         if (linkTarget is not null)
-            metaEntries["link"] = new TomlStringValue(linkTarget);
+            metaEntries["link"] = new CatalogStringValue(linkTarget);
         if (existed && !OperatingSystem.IsWindows())
-            metaEntries["mode"] = new TomlIntValue((long)File.GetUnixFileMode(path));
+            metaEntries["mode"] = new CatalogIntValue((long)File.GetUnixFileMode(path));
 
-        WriteMetaAndOrigIfNeeded(path, slotDir, metaPath, origPath, new TomlTableValue(metaEntries));
+        WriteMetaAndOrigIfNeeded(path, slotDir, metaPath, origPath, new CatalogMapValue(metaEntries));
     }
 
-    private void WriteMetaAndOrigIfNeeded(string path, string slotDir, string metaPath, string origPath, TomlTableValue meta)
+    private void WriteMetaAndOrigIfNeeded(string path, string slotDir, string metaPath, string origPath, CatalogMapValue meta)
     {
         Directory.CreateDirectory(slotDir);
         if (File.Exists(path) && !File.Exists(origPath))
@@ -350,22 +374,22 @@ public sealed class SoftwareFs(string backupsRoot, string homeDir)
             if (!info.Attributes.HasFlag(FileAttributes.ReparsePoint))
                 File.Copy(path, origPath, overwrite: false);
         }
-        AtomicWriteText(metaPath, SoftwareToml.Serialize(meta), OperatingSystem.IsWindows() ? null : UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        AtomicWriteText(metaPath, SoftwareCatalogParser.SerializeJson(meta), OperatingSystem.IsWindows() ? null : UnixFileMode.UserRead | UnixFileMode.UserWrite);
     }
 
     private void RecordKeyBackup(string path, bool fileExisted, string key, string kind, string? priorValue)
     {
         var slotDir = SlotDirectory(path);
-        var metaPath = Path.Combine(slotDir, "meta.toml");
+        var metaPath = Path.Combine(slotDir, "meta.json");
         Directory.CreateDirectory(slotDir);
 
-        Dictionary<string, TomlValue> root;
-        Dictionary<string, TomlValue> keys;
+        Dictionary<string, CatalogValue> root;
+        Dictionary<string, CatalogValue> keys;
         if (File.Exists(metaPath))
         {
-            var existing = SoftwareToml.Parse(File.ReadAllText(metaPath), metaPath);
+            var existing = SoftwareCatalogParser.ParseJson(File.ReadAllText(metaPath), metaPath);
             root = new(existing.Entries, StringComparer.Ordinal);
-            keys = existing.Entries.TryGetValue("keys", out var kv) && kv is TomlTableValue kt
+            keys = existing.Entries.TryGetValue("keys", out var kv) && kv is CatalogMapValue kt
                 ? new(kt.Entries, StringComparer.Ordinal)
                 : new(StringComparer.Ordinal);
         }
@@ -373,9 +397,9 @@ public sealed class SoftwareFs(string backupsRoot, string homeDir)
         {
             root = new(StringComparer.Ordinal)
             {
-                ["path"] = new TomlStringValue(path),
-                ["existed"] = new TomlBoolValue(fileExisted),
-                ["whole"] = new TomlBoolValue(false),
+                ["path"] = new CatalogStringValue(path),
+                ["existed"] = new CatalogBoolValue(fileExisted),
+                ["whole"] = new CatalogBoolValue(false),
             };
             keys = new(StringComparer.Ordinal);
         }
@@ -383,19 +407,19 @@ public sealed class SoftwareFs(string backupsRoot, string homeDir)
         if (keys.ContainsKey(key))
             return;
 
-        Dictionary<string, TomlValue> record = new(StringComparer.Ordinal)
+        Dictionary<string, CatalogValue> record = new(StringComparer.Ordinal)
         {
-            ["kind"] = new TomlStringValue(kind),
+            ["kind"] = new CatalogStringValue(kind),
         };
         if (priorValue is not null)
-            record["prior"] = new TomlStringValue(priorValue);
+            record["prior"] = new CatalogStringValue(priorValue);
 
-        keys[key] = new TomlTableValue(record);
-        root["keys"] = new TomlTableValue(keys);
-        AtomicWriteText(metaPath, SoftwareToml.Serialize(new TomlTableValue(root)), OperatingSystem.IsWindows() ? null : UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        keys[key] = new CatalogMapValue(record);
+        root["keys"] = new CatalogMapValue(keys);
+        AtomicWriteText(metaPath, SoftwareCatalogParser.SerializeJson(new CatalogMapValue(root)), OperatingSystem.IsWindows() ? null : UnixFileMode.UserRead | UnixFileMode.UserWrite);
     }
 
-    private void RestoreWhole(string path, string slotDir, TomlTableValue meta)
+    private void RestoreWhole(string path, string slotDir, CatalogMapValue meta)
     {
         var existed = meta.Entries.TryGetValue("existed", out var exVal) && exVal.AsBool() == true;
         var link = meta.Entries.TryGetValue("link", out var linkVal) ? linkVal.AsString() : null;
@@ -424,10 +448,10 @@ public sealed class SoftwareFs(string backupsRoot, string homeDir)
             Directory.Delete(slotDir, recursive: true);
     }
 
-    private void RestoreKey(string path, string slotDir, string metaPath, TomlTableValue meta, string key)
+    private void RestoreKey(string path, string slotDir, string metaPath, CatalogMapValue meta, string key)
     {
-        if (!meta.Entries.TryGetValue("keys", out var kv) || kv is not TomlTableValue keysTable ||
-            !keysTable.Entries.TryGetValue(key, out var recVal) || recVal is not TomlTableValue rec)
+        if (!meta.Entries.TryGetValue("keys", out var kv) || kv is not CatalogMapValue keysTable ||
+            !keysTable.Entries.TryGetValue(key, out var recVal) || recVal is not CatalogMapValue rec)
         {
             return;
         }
@@ -441,7 +465,7 @@ public sealed class SoftwareFs(string backupsRoot, string homeDir)
             var content = File.ReadAllText(path);
             var updated = kind switch
             {
-                "toml" => SoftwareToml.RestoreDottedKey(content, key, prior is not null, prior is null ? null : ParseTomlScalarOrRaw(prior)).NewContent,
+                "json" or "yaml" => SoftwareCatalogParser.RestoreStructuredDottedKey(content, kind, key, prior is not null, prior is null ? null : SoftwareCatalogParser.ParseScalarOrRaw(prior)).NewContent,
                 "ini" => RestoreIniKey(content, key, prior),
                 "line" => RestoreLineKey(content, key, prior),
                 _ => content,
@@ -453,7 +477,7 @@ public sealed class SoftwareFs(string backupsRoot, string homeDir)
                 AtomicWriteText(path, updated, unixMode: null);
         }
 
-        Dictionary<string, TomlValue> mutableKeys = new(keysTable.Entries, StringComparer.Ordinal);
+        Dictionary<string, CatalogValue> mutableKeys = new(keysTable.Entries, StringComparer.Ordinal);
         mutableKeys.Remove(key);
         var whole = meta.Entries.TryGetValue("whole", out var wVal) && wVal.AsBool() == true;
         if (mutableKeys.Count == 0 && !whole)
@@ -462,20 +486,20 @@ public sealed class SoftwareFs(string backupsRoot, string homeDir)
             return;
         }
 
-        Dictionary<string, TomlValue> updatedRoot = new(meta.Entries, StringComparer.Ordinal)
+        Dictionary<string, CatalogValue> updatedRoot = new(meta.Entries, StringComparer.Ordinal)
         {
-            ["keys"] = new TomlTableValue(mutableKeys),
+            ["keys"] = new CatalogMapValue(mutableKeys),
         };
-        AtomicWriteText(metaPath, SoftwareToml.Serialize(new TomlTableValue(updatedRoot)), OperatingSystem.IsWindows() ? null : UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        AtomicWriteText(metaPath, SoftwareCatalogParser.SerializeJson(new CatalogMapValue(updatedRoot)), OperatingSystem.IsWindows() ? null : UnixFileMode.UserRead | UnixFileMode.UserWrite);
     }
 
     private void RestoreIfEmptyOrRemoveWholeBackup(string resolved, string updated)
     {
         var slotDir = SlotDirectory(resolved);
-        var metaPath = Path.Combine(slotDir, "meta.toml");
+        var metaPath = Path.Combine(slotDir, "meta.json");
         if (!File.Exists(metaPath))
             return;
-        var meta = SoftwareToml.Parse(File.ReadAllText(metaPath), metaPath);
+        var meta = SoftwareCatalogParser.ParseJson(File.ReadAllText(metaPath), metaPath);
         var existed = meta.Entries.TryGetValue("existed", out var exVal) && exVal.AsBool() == true;
         if (!existed && string.IsNullOrWhiteSpace(updated))
             File.Delete(resolved);
@@ -667,24 +691,6 @@ public sealed class SoftwareFs(string backupsRoot, string homeDir)
             lines.RemoveAll(item => regex.IsMatch(item));
         }
         return lines.Count == 0 ? "" : string.Join(nl, lines) + nl;
-    }
-
-    private static TomlValue ParseTomlScalarOrRaw(string raw)
-    {
-        try
-        {
-            var parsed = SoftwareToml.Parse($"v = {raw}", "scalar");
-            if (parsed.Entries.TryGetValue("v", out var val))
-                return val;
-        }
-        catch (FormatException)
-        {
-        }
-        if (bool.TryParse(raw, out var b))
-            return new TomlBoolValue(b);
-        if (long.TryParse(raw, out var i))
-            return new TomlIntValue(i);
-        return new TomlStringValue(raw);
     }
 
     private static UnixFileMode? ParseUnixMode(string? mode)
