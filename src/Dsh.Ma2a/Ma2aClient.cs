@@ -22,8 +22,6 @@ public sealed class Ma2aClient
     public async Task<JsonElement> CallAsync(JsonObject command, CancellationToken cancellationToken = default)
     {
         var request = PrepareCommand(command);
-        if (request["operation"]!.GetValue<string>() is "stream_open" or "service_attach" or "service_accept")
-            throw new ArgumentException("Use OpenServiceStreamAsync to retain the upgraded connection.", nameof(command));
         if (request["operation"]!.GetValue<string>() != "handshake")
             await HandshakeAsync(cancellationToken);
         await using var stream = await Ma2aConnection.ConnectAsync(StateDirectory, cancellationToken);
@@ -32,25 +30,6 @@ public sealed class Ma2aClient
 
     public Task<JsonElement> GetSnapshotAsync(CancellationToken cancellationToken = default)
         => CallAsync(new JsonObject { ["operation"] = "snapshot_fetch" }, cancellationToken);
-
-    public async Task<Stream> OpenServiceStreamAsync(string targetEndpointId, string service, string requestId, CancellationToken cancellationToken = default)
-    {
-        var command = new JsonObject
-        {
-            ["version"] = ApiVersion, ["operation"] = "stream_open", ["request_id"] = requestId,
-            ["target_endpoint_id"] = targetEndpointId, ["service"] = service,
-        };
-        await HandshakeAsync(cancellationToken);
-        var stream = await Ma2aConnection.ConnectAsync(StateDirectory, cancellationToken);
-        try
-        {
-            var response = await ExchangeAsync(stream, command, cancellationToken);
-            if (response.GetProperty("result").GetProperty("type").GetString() != "stream_opened")
-                throw new Ma2aProtocolException("invalid_frame", "The Runtime did not acknowledge the stream upgrade.");
-            return stream;
-        }
-        catch { await stream.DisposeAsync(); throw; }
-    }
 
     private async Task HandshakeAsync(CancellationToken cancellationToken)
     {

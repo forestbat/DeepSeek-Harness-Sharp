@@ -7,7 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Blake3" Version="3.0.2" />
-    <PackageReference Include="System.Formats.Cbor" Version="10.0.15" />
     <ProjectReference Include="..\Dsh.Plugins.Abstractions\Dsh.Plugins.Abstractions.csproj" />
     <ProjectReference Include="..\Dsh.Runtime\Dsh.Runtime.csproj" />
     <InternalsVisibleTo Include="Dsh.Ma2a.Tests" />

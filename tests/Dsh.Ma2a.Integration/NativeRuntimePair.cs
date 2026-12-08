@@ -9,8 +9,6 @@ internal sealed class NativeRuntimePair : IAsyncDisposable
 {
     private const int RunIdLength = 8;
     private const int MaximumUnixSocketPathBytes = 104;
-    private const int MaximumSupervisorSocketPathBytes = 103;
-    private const int ProcessIdentifierHexLength = 32;
     private readonly string _binary;
     private readonly string _targetState;
     private readonly string _callerState;
@@ -57,11 +55,7 @@ internal sealed class NativeRuntimePair : IAsyncDisposable
             directory = directory.Parent;
         Check(directory is not null, "Acceptance state must stay inside a Git repository.");
         if (!OperatingSystem.IsWindows())
-        {
             Check(Encoding.UTF8.GetByteCount(Path.Combine(stateRoot, new string('a', RunIdLength), "a", "run-v1", "control.sock")) < MaximumUnixSocketPathBytes, "Use a shorter repository-local state root for Unix sockets.");
-            Check(Encoding.UTF8.GetByteCount(Path.Combine(stateRoot, new string('a', RunIdLength), "a", "run-v1", "p", $"{new string('a', ProcessIdentifierHexLength)}.sock")) <= MaximumSupervisorSocketPathBytes,
-                "Use a shorter repository-local state root: durable Process supervisor socket paths must fit within 103 UTF-8 bytes.");
-        }
     }
 
     private async Task StartRuntimesAsync(CancellationToken cancellationToken)
@@ -97,25 +91,14 @@ internal sealed class NativeRuntimePair : IAsyncDisposable
     public async Task RestartCallerAsync(CancellationToken cancellationToken)
         => await LifecycleAsync(_callerState, "restart", cancellationToken);
 
-    public async Task GrantAsync(bool enabled, CancellationToken cancellationToken = default)
+    public async Task GrantAsync(CancellationToken cancellationToken = default)
     {
         var grant = Mutation("space_grant");
         grant["space_id"] = SpaceId;
         grant["peer_endpoint_id"] = CallerId;
-        foreach (var capability in new[] { "files_read", "files_write", "exec", "shell", "proxy", "process", "agent", "service" }) grant[capability] = enabled;
+        foreach (var capability in new[] { "files_read", "files_write", "exec", "shell", "proxy", "process", "agent", "service" }) grant[capability] = true;
         var response = Payload(await Target.CallAsync(grant, cancellationToken));
-        Check(response.GetProperty("files_read").GetBoolean() == enabled, "Grant response must report the signed capability change.");
-    }
-
-    public async Task<JsonElement> ExposeAsync(string kind, JsonObject? selector = null, CancellationToken cancellationToken = default)
-    {
-        var command = Mutation("service_expose");
-        command["space_id"] = SpaceId;
-        command["kind"] = kind;
-        foreach (var name in new[] { "root", "path", "access", "host", "port_start", "port_end", "agent", "service" }) command[name] = null;
-        if (selector is not null)
-            foreach (var property in selector) command[property.Key] = property.Value?.DeepClone();
-        return await Target.CallAsync(command, cancellationToken);
+        Check(response.GetProperty("files_read").GetBoolean(), "Grant response must report the signed capability change.");
     }
 
     public async Task SyncAsync(CancellationToken cancellationToken = default)

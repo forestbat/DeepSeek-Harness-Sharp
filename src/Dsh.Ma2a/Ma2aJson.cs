@@ -30,8 +30,7 @@ internal static class Ma2aJson
 
     private static void ValidateSuccess(JsonElement response, JsonObject command)
     {
-        // Stream upgrades reserve replay identity in the subsequent service open frame.
-        var expected = command["operation"]?.GetValue<string>() == "stream_open" ? null : command["request_id"]?.GetValue<string>();
+        var expected = command["request_id"]?.GetValue<string>();
         if (!response.TryGetProperty("request_id", out var requestId) || requestId.ValueKind is not (JsonValueKind.String or JsonValueKind.Null)
             || requestId.GetString() != expected || !response.TryGetProperty("revision", out var revision) || !revision.TryGetUInt64(out _)
             || !response.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Object

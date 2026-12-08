@@ -29,7 +29,6 @@ public sealed partial class Ma2aViewModel : ObservableObject, IDisposable
     {
         _selectedGroup = Groups[0];
         SelectGroup();
-        Remote = new Ma2aRemoteViewModel(() => CreateClient());
     }
 
     public IReadOnlyList<string> Groups { get; } = Ma2aCommandCatalog.Commands.Select(command => command.Group).Distinct().ToArray();
@@ -37,7 +36,6 @@ public sealed partial class Ma2aViewModel : ObservableObject, IDisposable
     public ObservableCollection<Ma2aFieldViewModel> Fields { get; } = [];
     public ObservableCollection<Ma2aResultNode> Snapshot { get; } = [];
     public ObservableCollection<Ma2aResultNode> Result { get; } = [];
-    public Ma2aRemoteViewModel Remote { get; }
 
     [ObservableProperty] private string _stateDirectory = DefaultStateDirectory();
     [ObservableProperty] private string _executable = "ma2a";
@@ -66,10 +64,7 @@ public sealed partial class Ma2aViewModel : ObservableObject, IDisposable
     public string OperationHint => SelectedCommand?.Operation switch
     {
         "space_grant" => "权限替换该成员的八项授权。授权与本机资源暴露分别管理。",
-        "service_expose" or "service_unexpose" => "仅填写所选 kind 对应的字段；其余可选字段保持空值。",
         "space_invite" => "邀请写入 Runtime 所在机器的 output path；邀请内容不会出现在普通状态列表中。",
-        "process_delete" => "仅能归档已结束的进程，并删除其输出。",
-        "agent_define" => "program 必须实现 MA2A Agent stdio 协议；普通命令行程序不能直接作为 Agent。",
         "graceful_shutdown" => "这会显式停止当前 Runtime。关闭本页面不会执行此操作。",
         _ => "参数由 MA2A 原生协议定义。空值、授权和服务生命周期以 Runtime 的响应为准。",
     };
@@ -120,7 +115,6 @@ public sealed partial class Ma2aViewModel : ObservableObject, IDisposable
         StopObservation();
         _observeConnection = false;
         ResetSnapshotAttachment();
-        Remote.Cancel();
         Connected = false;
         _stamp = null;
         Snapshot.Clear();
@@ -355,7 +349,6 @@ public sealed partial class Ma2aViewModel : ObservableObject, IDisposable
         _lifetime.Cancel();
         _snapshotAttachment.Cancel();
         _snapshotAttachment.Dispose();
-        Remote.Dispose();
         Connected = false;
         _lifetime.Dispose();
     }

@@ -269,27 +269,58 @@ public sealed class LocalProtocolTests
     }
 
     [Fact]
-    public void StreamUpgradeAcknowledgementHasNoMutationRequestId()
-    {
-        var response = Ma2aJson.Parse("""{"version":1,"request_id":null,"revision":4,"result":{"type":"stream_opened","payload":{}}}"""u8.ToArray());
-        var command = new JsonObject { ["operation"] = "stream_open", ["request_id"] = "00000000000000000000000000000001" };
-        Ma2aJson.ValidateResponse(response, command);
-    }
-
-    [Fact]
-    public void StreamUpgradeRejectsAnUnexpectedMutationRequestId()
-    {
-        var response = Ma2aJson.Parse("""{"version":1,"request_id":"00000000000000000000000000000001","revision":4,"result":{"type":"stream_opened","payload":{}}}"""u8.ToArray());
-        var command = new JsonObject { ["operation"] = "stream_open", ["request_id"] = "00000000000000000000000000000001" };
-        Assert.Throws<Ma2aProtocolException>(() => Ma2aJson.ValidateResponse(response, command));
-    }
-
-    [Fact]
     public void OrdinaryMutationStillRequiresItsRequestId()
     {
         var response = Ma2aJson.Parse("""{"version":1,"request_id":null,"revision":4,"result":{"type":"space_created","payload":{}}}"""u8.ToArray());
         var command = new JsonObject { ["operation"] = "space_create", ["request_id"] = "00000000000000000000000000000001" };
         Assert.Throws<Ma2aProtocolException>(() => Ma2aJson.ValidateResponse(response, command));
+    }
+
+    [Fact]
+    public void LocalContractRetainsOnlyControlPlaneCommandsAndReferencedTypes()
+    {
+        string[] expectedCommands =
+        [
+            "handshake", "status", "endpoint_info", "echo_call", "graceful_shutdown", "operations_status",
+            "space_create", "space_list", "space_show", "space_details_fetch", "space_invite", "space_redeem",
+            "space_revoke", "space_leave", "space_grant", "control_sync_status", "control_sync_trigger",
+            "private_relay_configure", "private_relay_status", "private_relay_disable", "public_relay_configure",
+            "public_relay_status", "public_relay_disable", "ui_init", "ui_start", "ui_stop", "ui_status",
+            "ui_password_set", "ui_password_reset", "session_revoke_all", "snapshot_fetch", "snapshot_stamp",
+        ];
+        var commands = Ma2aLocalContract.Contract.GetProperty("commands");
+        var actualCommands = commands.EnumerateObject().Select(property => property.Name).Order().ToArray();
+        Assert.Equal(expectedCommands.Order().ToArray(), actualCommands);
+        Assert.DoesNotContain("stream_open", actualCommands);
+        Assert.DoesNotContain(actualCommands, name => name.StartsWith("service_", StringComparison.Ordinal)
+            || name.StartsWith("process_", StringComparison.Ordinal) || name.StartsWith("agent_", StringComparison.Ordinal));
+
+        var types = Ma2aLocalContract.Contract.GetProperty("types");
+        var referenced = new HashSet<string>(StringComparer.Ordinal);
+        CollectRefs(commands, referenced);
+        CollectRefs(types, referenced);
+        Assert.All(referenced, reference => Assert.True(types.TryGetProperty(reference, out _), $"Missing type '{reference}'."));
+        Assert.Equal(referenced.Order().ToArray(), types.EnumerateObject().Select(property => property.Name).Order().ToArray());
+    }
+
+    private static void CollectRefs(JsonElement element, HashSet<string> references)
+    {
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                foreach (var property in element.EnumerateObject())
+                {
+                    if (property.Name == "ref" && property.Value.ValueKind == JsonValueKind.String)
+                        references.Add(property.Value.GetString()!);
+                    else
+                        CollectRefs(property.Value, references);
+                }
+                break;
+            case JsonValueKind.Array:
+                foreach (var item in element.EnumerateArray())
+                    CollectRefs(item, references);
+                break;
+        }
     }
 
     [Fact]
