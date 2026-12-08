@@ -732,6 +732,12 @@ plugins:
 #         args: {}
 # 外部编辑器列表; 列表第一项是 favorite
 # external_editor: []
+# 宿主作用域共享授权（默认关闭；启用后允许已受邀节点经 RemoteHost 通道按空间能力位访问受限宿主能力）
+# host_share:
+#   是否随宿主自动启用作用域共享授权
+#   enabled: false
+#   作用域元数据标识（loopback 或 lan；不额外打开独立端口）
+#   listen_scope: "loopback"
 # 插件开关
 # plugins:
 #   <id>:
