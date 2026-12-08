@@ -340,6 +340,7 @@ scripts:
 ## 跨机器协作
 
 - **机器 → 机器管理**（`Dsh.Fleet` + `Dsh.RemoteHost`）是本仓库唯一的远端文件、传输、终端、命令执行与代理能力入口，底层使用 `ssh` 或 `ssh-over-iroh`；对端未运行 `sshd` 的环境不在当前支持范围内。
+- **作用域共享授权**（`host_share` / `dsharp host share`）：默认关闭（`host_share.enabled: false`），不额外打开独立传输或自定义端口监听；启用后可在已有 `RemoteHost` 连接（`JsonRpcChannel` + ssh / iroh / loopback）上按 Space 能力位、暴露目录根、`Safety` 黑白名单与即时吊销策略约束远端调用作用域，不新增第二族远端工具。
 - **机器 → 跨机协作**（`Dsh.Ma2a`）仅提供外部 MA2A 本地运行时的控制面（状态目录连接、Space 与中继管理、配置修订刷新与请求重试），不提供第二套远端文件、终端或传输服务；模型工具面仅保留 `ma2a_describe` 与 `ma2a_command`。
 
 在 `dsharp gui` 中打开工作台的 **机器 → 跨机协作**，选择兼容的 MA2A 可执行程序并填入绝对状态目录即可连接已启动的本机运行时，或显式执行启动、停止与重启。
