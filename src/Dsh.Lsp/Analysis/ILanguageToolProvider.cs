@@ -1,4 +1,5 @@
-using Dsh.Agent;
+
+using Dsh.Lsp.Tools;
 
 namespace Dsh.Lsp.Analysis;
 
@@ -96,5 +97,5 @@ public interface ILanguageToolProvider
 {
     LanguageInfoProfile Profile { get; }
 
-    IReadOnlyList<ToolDefinition> CreateTools();
+    IReadOnlyList<LspTool> CreateTools();
 }

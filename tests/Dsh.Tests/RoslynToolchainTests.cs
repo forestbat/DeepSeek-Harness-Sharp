@@ -1,20 +1,20 @@
-using Dsh.Lsp;
-using Dsh.Runtime;
+using Dsh.Lsp.CSharp;
 
 namespace Dsh.Tests;
 
-public sealed class LspProbeTests
+/** C# adapter 的 Roslyn 工具链判定: 版本合得上才算可用, 合不上要说清差在哪。 */
+public sealed class RoslynToolchainTests
 {
     [Fact]
-    public void RoslynProbe_AcceptsRealAdapterInstallation()
+    public void AcceptsRealAdapterInstallation()
     {
         var adapter = FindAdapter();
         Assert.NotNull(adapter);
-        Assert.Null(RoslynProbe.CheckCompatibility(adapter, Path.GetDirectoryName(adapter)!));
+        Assert.Null(RoslynToolchain.CheckCompatibility(adapter, Path.GetDirectoryName(adapter)!));
     }
 
     [Fact]
-    public void RoslynProbe_ReportsMissingRoslynAssemblies()
+    public void ReportsMissingRoslynAssemblies()
     {
         var adapter = FindAdapter();
         Assert.NotNull(adapter);
@@ -22,8 +22,7 @@ public sealed class LspProbeTests
         Directory.CreateDirectory(empty);
         try
         {
-            var error = RoslynProbe.CheckCompatibility(adapter, empty);
-            Assert.NotNull(error);
+            Assert.NotNull(RoslynToolchain.CheckCompatibility(adapter, empty));
         }
         finally
         {
@@ -32,13 +31,13 @@ public sealed class LspProbeTests
     }
 
     [Fact]
-    public void RoslynProbe_ReportsInvalidAdapter()
+    public void ReportsInvalidAdapter()
     {
         var path = Path.Combine(AppContext.BaseDirectory, "invalid-adapter-" + Guid.NewGuid().ToString("N") + ".dll");
         File.WriteAllText(path, "not a managed assembly");
         try
         {
-            var error = RoslynProbe.CheckCompatibility(path, AppContext.BaseDirectory);
+            var error = RoslynToolchain.CheckCompatibility(path, AppContext.BaseDirectory);
             Assert.Contains("not a", error, StringComparison.OrdinalIgnoreCase);
         }
         finally
@@ -48,7 +47,7 @@ public sealed class LspProbeTests
     }
 
     [Fact]
-    public void RoslynProbe_ReportsRoslynVersionMismatch()
+    public void ReportsRoslynVersionMismatch()
     {
         var adapter = FindAdapter();
         Assert.NotNull(adapter);
@@ -56,29 +55,9 @@ public sealed class LspProbeTests
         if (sdk is null)
             return;
 
-        var error = RoslynProbe.CheckCompatibility(adapter, sdk);
+        var error = RoslynToolchain.CheckCompatibility(adapter, sdk);
         Assert.NotNull(error);
         Assert.Contains("required", error, StringComparison.OrdinalIgnoreCase);
-    }
-
-    [Fact]
-    public void RoslynProbe_ReportsAdapterLoadFailure()
-    {
-        var directory = Path.Combine(AppContext.BaseDirectory, "probe-invalid-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(directory);
-        File.WriteAllText(Path.Combine(directory, "Dsh.Lsp.CSharp.dll"), "not a managed assembly");
-        File.WriteAllText(Path.Combine(directory, "Microsoft.CodeAnalysis.dll"), "not a managed assembly");
-        File.WriteAllText(Path.Combine(directory, "Microsoft.CodeAnalysis.CSharp.dll"), "not a managed assembly");
-        try
-        {
-            var registration = RoslynProbe.TryLoad(new Context(), out var error, [directory]);
-            Assert.Null(registration);
-            Assert.NotNull(error);
-        }
-        finally
-        {
-            Directory.Delete(directory, recursive: true);
-        }
     }
 
     private static string? FindAdapter()

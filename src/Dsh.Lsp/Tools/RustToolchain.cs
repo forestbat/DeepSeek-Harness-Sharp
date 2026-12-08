@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
 using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Client;
 using Dsh.Lsp.Protocol;
@@ -52,7 +51,7 @@ public static class RustToolchain
     /** rust-analyzer 找得到才算有编译期语义; 否则保留服务器档 profile。 */
     public static bool Available() => Install() is not null;
 
-    internal static IReadOnlyList<ToolDefinition> Create(LspToolSession session) =>
+    internal static IReadOnlyList<LspTool> Create(LspToolSession session) =>
     [
         new()
         {
@@ -65,11 +64,7 @@ public static class RustToolchain
                     ["root"] = LspToolSupport.RootParameter(),
                 },
                 "path"),
-            Output = LspToolSupport.Output(),
-            Execute = (args, exec) => TypesAsync(args, exec, session),
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-            Disclosure = new ToolDisclosure("lsp:rust", "Rust inferred types."),
+            Execute = (args, call) => TypesAsync(args, call, session),
         },
         new()
         {
@@ -84,11 +79,7 @@ public static class RustToolchain
                     ["character"] = LspToolSupport.CharacterParameter(),
                 },
                 "path"),
-            Output = LspToolSupport.Output(),
-            Execute = (args, exec) => MacroAsync(args, exec, session),
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-            Disclosure = new ToolDisclosure("lsp:rust", "Rust macro expansion."),
+            Execute = (args, call) => MacroAsync(args, call, session),
         },
         new()
         {
@@ -101,17 +92,13 @@ public static class RustToolchain
                     ["root"] = LspToolSupport.RootParameter(),
                 },
                 "path"),
-            Output = LspToolSupport.Output(),
-            Execute = (args, exec) => CratesAsync(args, exec, session),
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-            Disclosure = new ToolDisclosure("lsp:rust", "Rust crate graph."),
+            Execute = (args, call) => CratesAsync(args, call, session),
         },
     ];
 
-    private static async Task<object?> TypesAsync(JsonElement args, ToolRunContext exec, LspToolSession session)
+    private static async Task<object?> TypesAsync(JsonElement args, LspToolCall call, LspToolSession session)
     {
-        var (document, _, path) = await LocateAsync(args, exec, session).ConfigureAwait(false);
+        var (document, _, path) = await LocateAsync(args, call, session).ConfigureAwait(false);
         var parameters = new JsonObject
         {
             ["textDocument"] = LspJson.TextDocumentNode(document.Uri),
@@ -119,7 +106,7 @@ public static class RustToolchain
                 new LspPosition(0, 0),
                 new LspPosition(Math.Max(0, document.LineCount - 1), document.LineLength(document.LineCount - 1)))),
         };
-        var (result, error) = await RequestAsync(args, exec, session, path, InlayHint, parameters).ConfigureAwait(false);
+        var (result, error) = await RequestAsync(args, call, session, path, InlayHint, parameters).ConfigureAwait(false);
         if (result is not { } value)
             return Unavailable(error);
 
@@ -146,15 +133,15 @@ public static class RustToolchain
         };
     }
 
-    private static async Task<object?> MacroAsync(JsonElement args, ToolRunContext exec, LspToolSession session)
+    private static async Task<object?> MacroAsync(JsonElement args, LspToolCall call, LspToolSession session)
     {
-        var (document, _, path) = await LocateAsync(args, exec, session).ConfigureAwait(false);
+        var (document, _, path) = await LocateAsync(args, call, session).ConfigureAwait(false);
         var parameters = new JsonObject
         {
             ["textDocument"] = LspJson.TextDocumentNode(document.Uri),
             ["position"] = LspJson.PositionNode(LspToolSupport.Position(args)),
         };
-        var (result, error) = await RequestAsync(args, exec, session, path, ExpandMacro, parameters).ConfigureAwait(false);
+        var (result, error) = await RequestAsync(args, call, session, path, ExpandMacro, parameters).ConfigureAwait(false);
         if (result is not { } value || value.ValueKind == JsonValueKind.Null)
             return Unavailable(error ?? "rust-analyzer did not expand anything at this position");
 
@@ -167,13 +154,13 @@ public static class RustToolchain
         };
     }
 
-    private static async Task<object?> CratesAsync(JsonElement args, ToolRunContext exec, LspToolSession session)
+    private static async Task<object?> CratesAsync(JsonElement args, LspToolCall call, LspToolSession session)
     {
-        var (_, _, path) = await LocateAsync(args, exec, session).ConfigureAwait(false);
+        var (_, _, path) = await LocateAsync(args, call, session).ConfigureAwait(false);
         // 服务器这个请求的参数是必填的 { full: bool }: 缺了它只会回 "missing field `full`"。
         var (result, error) = await RequestAsync(
                 args,
-                exec,
+                call,
                 session,
                 path,
                 ViewCrateGraph,
@@ -203,26 +190,26 @@ public static class RustToolchain
 
     private static async Task<(LspDocument Document, LspRange Range, string Path)> LocateAsync(
         JsonElement args,
-        ToolRunContext exec,
+        LspToolCall call,
         LspToolSession session)
     {
-        var path = LspToolSession.ResolvePath(args, exec, session);
-        var (document, range) = await LspToolSupport.LocateAsync(args, exec, "rust").ConfigureAwait(false);
+        var path = call.Resolve(args, "path");
+        var (document, range) = await LspToolSupport.LocateAsync(args, call, "rust").ConfigureAwait(false);
         return (document, range, path);
     }
 
     private static async Task<(JsonElement? Result, string? Error)> RequestAsync(
         JsonElement args,
-        ToolRunContext exec,
+        LspToolCall call,
         LspToolSession session,
         string path,
         string method,
         JsonObject? parameters)
     {
-        var (workspace, _) = session.Resolve(args, exec);
+        var (workspace, _) = session.Resolve(args, call);
         try
         {
-            var result = await workspace.RequestAsync(path, method, parameters, exec.Signal).ConfigureAwait(false);
+            var result = await workspace.RequestAsync(path, method, parameters, call.Signal).ConfigureAwait(false);
             return (result, null);
         }
         catch (Exception error) when (error is LspResponseException or LspRequestTimeoutException or IOException)

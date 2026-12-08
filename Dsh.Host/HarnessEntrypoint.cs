@@ -1,5 +1,6 @@
 using Dsh.Boot;
 using Dsh.Plugins;
+
 using Dsh.ScriptHost;
 using Dsh.Tui;
 
@@ -414,8 +415,8 @@ public static class HarnessEntrypoint
                    dsharp host serve [--stdio] [--token <t>] [--listen <addr:port>]   (后台工作区宿主: --stdio 通过 ssh 桥接并承载 Host 帧及已启用的 LSP 协议能力; --listen 供手机等外部客户端直连)
                    dsharp host web [--port N] [--print-token]   (同上；只监听 127.0.0.1，跨设备用 ssh -L 转发)
                     dsharp host service [install | status | uninstall]   (Linux: 用当前用户的 systemd 单元托管宿主)
-                   dsharp register-terminal    (Linux: 注册为桌面环境的默认终端)
-                   dsharp storage paths        (打印 storage.root 与各分区解析结果)
+
+                   dsharp register-terminal    (Linux: 注册为桌面环境的默认终端)                   dsharp storage paths        (打印 storage.root 与各分区解析结果)
                    dsharp storage migrate <old> <new>   (手动搬运旧根数据)
                    dsharp config schema [--json | --markdown]   (列出所有可配置项: 顶层 settings + 各插件参数)
                    dsharp config schema --verify [--path <模板>]        (校验 settings.yaml 模板存在)

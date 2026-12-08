@@ -1035,6 +1035,14 @@ plugins:
 #     args: []                                   # stdio: 额外参数
 #     url: null                                  # streamable-http/sse: 端点
 #     enabled: true                              # 必填
+#
+# LSP 工具(outline/symbol/references/diagnostics 等)也以 MCP server 的形式接入:
+# 监听地址由 `plugins."@deepseek-ai/dsh-lsp"` 的 mcp_host / mcp_port / mcp_enabled 决定(默认 127.0.0.1:7801),
+# 这里按 URL 登记即可; 工具名形如 mcp_lsp_outline。
+#   lsp:
+#     transport: streamable-http
+#     url: "http://127.0.0.1:7801/mcp"
+#     enabled: false
 
 # 自动压缩选项
 compaction:

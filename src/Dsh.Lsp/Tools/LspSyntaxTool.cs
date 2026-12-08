@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
 using Dsh.Lsp.Model;
 using Dsh.Lsp.Protocol;
 
@@ -9,11 +8,11 @@ namespace Dsh.Lsp.Tools;
 /** T4 (I1 完整结构): parser 给出的具体语法树, 含缺省/多余/错误节点与字节范围。 */
 internal static class LspSyntaxTool
 {
-    public const string Name = "lsp_syntax";
+    public const string Name = "syntax";
 
     private const int DefaultMaxNodes = 4000;
 
-    public static ToolDefinition Definition(LspToolSession session)
+    public static LspTool Definition(LspToolSession session)
         => new()
         {
             Name = Name,
@@ -31,21 +30,15 @@ internal static class LspSyntaxTool
                     ["max_nodes"] = LspToolSupport.NumberParameter($"Node budget (default {DefaultMaxNodes})."),
                 },
                 "path"),
-            Output = LspToolSupport.Output(),
-            Execute = (args, exec) => ExecuteAsync(args, exec, session),
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-            Disclosure = new ToolDisclosure(
-                LspToolSupport.StructureGroup,
-                "Return the concrete syntax tree from the language parser."),
+            Execute = (args, call) => ExecuteAsync(args, call, session),
         };
 
-    private static async Task<object?> ExecuteAsync(JsonElement args, ToolRunContext exec, LspToolSession session)
+    private static async Task<object?> ExecuteAsync(JsonElement args, LspToolCall call, LspToolSession session)
     {
-        var path = LspToolSession.ResolvePath(args, exec, session);
-        var (workspace, _) = session.Resolve(args, exec);
-        var cst = await workspace.GetCstAsync(path, null, exec.Signal).ConfigureAwait(false);
-        var snapshot = await workspace.GetSnapshotAsync(path, null, exec.Signal).ConfigureAwait(false);
+        var path = call.Resolve(args, "path");
+        var (workspace, _) = session.Resolve(args, call);
+        var cst = await workspace.GetCstAsync(path, null, call.Signal).ConfigureAwait(false);
+        var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
         if (cst.Cst is null)
         {
             return new JsonObject
