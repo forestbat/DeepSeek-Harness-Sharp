@@ -23,9 +23,9 @@ internal static class ControlScenarios
         await NativeRuntimePair.PassedAsync("Both enrolled Space members appear in native details.");
         var echo = NativeRuntimePair.Payload(await pair.Caller.CallAsync(Echo(pair.TargetId), cancellationToken));
         NativeRuntimePair.Check(echo.GetProperty("payload").GetString() == "Native MA2A acceptance", "Echo must return the exact payload.");
-        await pair.GrantAsync(true, cancellationToken);
+        await pair.GrantAsync(cancellationToken);
         await pair.SyncAsync(cancellationToken);
-        await NativeRuntimePair.PassedAsync("Authorized Echo, signed service grants and synchronization.");
+        await NativeRuntimePair.PassedAsync("Authorized Echo, signed grants and synchronization.");
     }
 
     private static async Task InviteAsync(NativeRuntimePair pair, CancellationToken cancellationToken)
@@ -71,7 +71,7 @@ internal static class ControlScenarios
         return echo;
     }
 
-    internal static async Task ExpectApiErrorAsync(Func<Task<System.Text.Json.JsonElement>> call, string expected)
+    private static async Task ExpectApiErrorAsync(Func<Task<System.Text.Json.JsonElement>> call, string expected)
     {
         try { await call(); }
         catch (Ma2aProtocolException error) when (error.Error == expected) { return; }

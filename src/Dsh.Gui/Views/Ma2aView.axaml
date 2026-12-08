@@ -74,9 +74,6 @@
           </Grid>
         </Grid>
       </TabItem>
-      <TabItem Header="远端文件 / 终端 / 服务">
-        <views:Ma2aRemoteView DataContext="{Binding Remote}" />
-      </TabItem>
     </TabControl>
   </Grid>
 </UserControl>

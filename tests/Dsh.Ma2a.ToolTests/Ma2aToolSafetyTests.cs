@@ -4,7 +4,6 @@ using Dsh.Agent;
 using Dsh.Boot;
 using Dsh.Core;
 using Dsh.Llm;
-using Dsh.Ma2a.Services;
 using Dsh.Ma2a.Tools;
 using Dsh.Runtime;
 
@@ -27,81 +26,6 @@ public sealed class Ma2aToolSafetyTests : IDisposable
         _tools.Register(_context);
     }
 
-    [Theory]
-    [InlineData("upload", "read", "")]
-    [InlineData("download", "write", "")]
-    [InlineData("download", "write", ".dsh-ma2a-part")]
-    [InlineData("download", "write", ".dsh-ma2a-part.meta")]
-    [InlineData("download", "write", ".dsh-ma2a-part.meta.new")]
-    [InlineData("download", "write", ".dsh-ma2a-part.lock")]
-    [InlineData("download", "read", ".dsh-ma2a-part")]
-    [InlineData("download", "read", ".dsh-ma2a-part.meta")]
-    public async Task TransferHonorsActualLocalFilePolicyBeforeOpeningFilesOrConnecting(string direction, string intent, string suffix)
-    {
-        var target = Path.Combine(_directory, "payload.bin");
-        _policy.Blacklist["blocked-transfer-file"] = new PermissionMatcher { Path = $"{target}{suffix}", Intent = intent };
-
-        var result = await ExecuteAsync("ma2a_transfer", TransferArguments(direction, target));
-
-        Assert.True(result.IsError);
-        Assert.Contains("blocked-transfer-file", Text(result));
-        Assert.False(Directory.Exists(_directory));
-    }
-
-    [Fact]
-    public async Task PrepareReturnsAUsableNativeRequestWithBinaryIdentifiers()
-    {
-        var result = await ExecuteAsync("ma2a_service_prepare", new JsonObject
-        {
-            ["operation"] = "agent.cancel",
-            ["arguments"] = new JsonObject { ["agent"] = "research", ["task"] = "00000000000000000000000000000001" },
-        });
-
-        var success = Assert.IsType<ToolExecutionResult.Success>(result);
-        var prepared = JsonNode.Parse(success.Value.GetRawText())!.AsObject();
-        var encoded = Ma2aServiceSession.EncodeOpen(new string('1', 64), prepared["service"]!.GetValue<string>(), new string('2', 32), prepared["body"]!);
-        Assert.NotEmpty(encoded);
-        var open = Ma2aCbor.Decode(encoded)!.AsObject();
-        Assert.Equal(8UL, open["3"]!.GetValue<ulong>());
-        Assert.NotNull(open["4"]);
-    }
-
-    [Fact]
-    public async Task PrepareFilesReadSharesTheProtocolDefaultAndByteLimit()
-    {
-        var fields = new JsonObject { ["path"] = "data:/file" };
-        var arguments = new JsonObject { ["operation"] = "files.read", ["arguments"] = fields };
-
-        var result = await ExecuteAsync("ma2a_service_prepare", arguments);
-
-        var success = Assert.IsType<ToolExecutionResult.Success>(result);
-        Assert.Equal(Ma2aServiceRequests.MaximumInlineFileBytes, success.Value.GetProperty("body")[3].GetInt32());
-
-        fields["length"] = Ma2aServiceRequests.MaximumInlineFileBytes + 1;
-        var oversized = await ExecuteAsync("ma2a_service_prepare", arguments);
-
-        Assert.True(oversized.IsError);
-    }
-
-    [Fact]
-    public async Task PrepareKeepsThePublishedRenameFieldsAndMatchesTheDesktopRequest()
-    {
-        var definition = Ma2aServiceOperations.All.Single(operation => operation.ToolName == "files.rename");
-        var result = await ExecuteAsync("ma2a_service_prepare", new JsonObject
-        {
-            ["operation"] = "files.rename",
-            ["arguments"] = new JsonObject { ["path"] = "data:/old", ["destination"] = "data:/new", ["replace"] = true },
-        });
-        var success = Assert.IsType<ToolExecutionResult.Success>(result);
-        var form = definition.PrepareForm(new Dictionary<string, JsonNode?>
-        {
-            ["from"] = "data:/old", ["to"] = "data:/new", ["replace"] = true,
-        }).Body;
-
-        Assert.Equal("files", success.Value.GetProperty("service").GetString());
-        Assert.True(JsonNode.DeepEquals(form, JsonNode.Parse(success.Value.GetProperty("body").GetRawText())));
-    }
-
     [Fact]
     public async Task LocalCommandDescriptionPreservesReplayPolicyAndTypedFields()
     {
@@ -118,10 +42,20 @@ public sealed class Ma2aToolSafetyTests : IDisposable
     [Fact]
     public void DisposingToolsUnregistersItsPublicSurface()
     {
-        Assert.NotNull(_runtime.Get("ma2a_transfer"));
+        var ma2aTools = _runtime.All()
+            .Where(tool => tool.Name.StartsWith("ma2a_", StringComparison.Ordinal))
+            .Select(tool => tool.Name)
+            .Order()
+            .ToArray();
+        Assert.Equal(["ma2a_command", "ma2a_describe"], ma2aTools);
+        Assert.Equal("Inspect and call native MA2A Runtime local control commands.", _runtime.Get("ma2a_describe")?.Disclosure?.Summary);
+        Assert.Equal("Inspect and call native MA2A Runtime local control commands.", _runtime.Get("ma2a_command")?.Disclosure?.Summary);
+        foreach (var removed in new[] { "ma2a_service_prepare", "ma2a_stream_open", "ma2a_stream_read", "ma2a_stream_write", "ma2a_stream_close", "ma2a_transfer" })
+            Assert.Null(_runtime.Get(removed));
         _tools.Dispose();
-        Assert.Null(_runtime.Get("ma2a_transfer"));
-        Assert.Null(_runtime.Get("ma2a_stream_open"));
+        Assert.Null(_runtime.Get("ma2a_describe"));
+        Assert.Null(_runtime.Get("ma2a_command"));
+        Assert.DoesNotContain(_runtime.All(), tool => tool.Name.StartsWith("ma2a_", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -143,38 +77,28 @@ public sealed class Ma2aToolSafetyTests : IDisposable
         Assert.False(Directory.Exists(_directory));
     }
 
-    [Fact]
-    public async Task DownloadCannotReplaceTheActiveSettingsDocument()
+    [Theory]
+    [InlineData("stream_open")]
+    [InlineData("service_expose")]
+    [InlineData("agent_define")]
+    [InlineData("")]
+    public async Task CommandRejectsRemovedOrMissingOperationsBeforeConnecting(string operation)
     {
-        var home = HarnessHome.Resolve(Path.Combine(_directory, "home"));
-        _context.SetOwn("harnessOptions", new HarnessOptions(home));
-        var result = await ExecuteAsync("ma2a_transfer", TransferArguments("download", home.SettingsFile));
-        Assert.True(result.IsError);
-        Assert.Contains("settings", Text(result), StringComparison.OrdinalIgnoreCase);
-        Assert.False(Directory.Exists(_directory));
-    }
-
-    [Fact]
-    public async Task NativeServiceHandlesRequireAnActualDshSession()
-    {
-        var result = await ExecuteAsync("ma2a_stream_open", new JsonObject
-        {
-            ["state_directory"] = Path.Combine(_directory, "absent-runtime"), ["target"] = new string('1', 64),
-            ["service"] = "files", ["request_id"] = new string('2', 32), ["body"] = Ma2aServiceRequests.Stat("data:/"),
-        });
-        Assert.True(result.IsError);
-        Assert.Contains("DSH session", Text(result));
-        Assert.False(Directory.Exists(_directory));
-    }
-
-    private JsonObject TransferArguments(string direction, string target)
-        => new()
+        var command = string.IsNullOrEmpty(operation)
+            ? new JsonObject()
+            : new JsonObject { ["operation"] = operation };
+        var result = await ExecuteAsync("ma2a_command", new JsonObject
         {
             ["state_directory"] = Path.Combine(_directory, "absent-runtime"),
-            ["target"] = new string('1', 64), ["direction"] = direction,
-            ["remote_path"] = "files:/payload.bin", ["local_path"] = target,
-            ["request_id"] = new string('2', 32), ["resume"] = true,
-        };
+            ["command"] = command,
+        });
+
+        Assert.True(result.IsError);
+        var message = Text(result);
+        Assert.Contains("ma2a_describe", message);
+        Assert.Contains("machine_*", message);
+        Assert.False(Directory.Exists(_directory));
+    }
 
     private Task<ToolExecutionResult> ExecuteAsync(string name, JsonObject arguments)
         => _runtime.Execute(new ToolExecutionInput
