@@ -153,6 +153,9 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPu
     public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null)
         => _rpc.CreateSessionAsync(new RemoteSessionCreateRequest(cwd, route, provider), cancellationToken);
 
+    public Task<RemoteSessionSummary> CreateSessionAsync(RemoteSessionCreateRequest request, CancellationToken cancellationToken = default)
+        => _rpc.CreateSessionAsync(request, cancellationToken);
+
     public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null)
         => _rpc.ResumeSessionAsync(new RemoteSessionRef(sessionId, route, provider), cancellationToken);
 
@@ -318,6 +321,9 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPu
 
     public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken = default)
         => _rpc.SendMessageAsync(new RemoteMessageRequest(sessionId, text, images), cancellationToken);
+
+    public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, string? messageId, CancellationToken cancellationToken = default)
+        => _rpc.SendMessageAsync(new RemoteMessageRequest(sessionId, text, images, messageId), cancellationToken);
 
     public Task InterruptAsync(string sessionId, CancellationToken cancellationToken = default)
         => _rpc.InterruptAsync(new RemoteSessionRef(sessionId), cancellationToken);

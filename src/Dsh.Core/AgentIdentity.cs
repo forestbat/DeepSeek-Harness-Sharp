@@ -29,6 +29,9 @@ public enum AgentLifecycleState
 public enum AgentBackendKind
 {
     Local,
+    Fleet,
+    A2a,
+    Acp,
 }
 
 /** 持久化 Agent 档案：维护长期身份、当前活跃会话及所有关联会话。 */

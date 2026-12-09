@@ -9,6 +9,8 @@ public interface IWorkspaceAgents
     Task<IReadOnlyList<RemoteAgentCatalogEntry>> AgentCatalogAsync(CancellationToken cancellationToken = default);
     Task<RemoteSessionSummary> StartAgentAsync(RemoteAgentStartRequest request, CancellationToken cancellationToken = default);
     Task PromptAgentAsync(string sessionId, string text, CancellationToken cancellationToken = default);
+    Task PromptAgentAsync(string sessionId, string text, string? messageId, CancellationToken cancellationToken = default)
+        => PromptAgentAsync(sessionId, text, cancellationToken);
     Task CancelAgentAsync(string sessionId, CancellationToken cancellationToken = default);
     Task StopAgentAsync(string sessionId, CancellationToken cancellationToken = default);
     Task<RemoteSessionSummary> ResumeAgentAsync(string sessionId, CancellationToken cancellationToken = default);
@@ -111,10 +113,16 @@ public interface IWorkspaceHost
     Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken = default);
     /** Route/Provider 是可选的: 给了就按客户端的模型选择与端点建会话, 远端自己的配置只作兜底。 */
     Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null);
+    Task<RemoteSessionSummary> CreateSessionAsync(RemoteSessionCreateRequest request, CancellationToken cancellationToken = default)
+        => CreateSessionAsync(request.Cwd, cancellationToken, request.Route, request.Provider);
     Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null);
     Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, CancellationToken cancellationToken = default);
+    Task<RemoteSessionSnapshot> GetSessionSnapshotFromAsync(string sessionId, long fromEvent, CancellationToken cancellationToken = default)
+        => GetSessionSnapshotAsync(sessionId, cancellationToken);
     IAsyncEnumerable<RemoteSessionEvent> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken = default);
     Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken = default);
+    Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, string? messageId, CancellationToken cancellationToken = default)
+        => SendMessageAsync(sessionId, text, images, cancellationToken);
     Task InterruptAsync(string sessionId, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<string>> ListToolsAsync(string sessionId, CancellationToken cancellationToken = default);
     IAsyncEnumerable<RemotePendingChange> PendingChangesAsync(CancellationToken cancellationToken = default);

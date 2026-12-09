@@ -82,7 +82,7 @@ public static class AgentCoordinationTools
             ["name"] = Prop("string", "Display name for the spawned agent."),
             ["prompt"] = Prop("string", "Optional initial task prompt to dispatch."),
             ["target_id"] = Prop("string", "Target identifier from agent_targets."),
-            ["backend"] = Prop("string", "Backend kind: local."),
+            ["backend"] = Prop("string", "Backend kind: local, fleet, a2a, or acp."),
             ["cwd"] = Prop("string", "Optional working directory."),
             ["agent_id"] = Prop("string", "Optional existing AgentId to dispatch to."),
             ["agent_preset"] = Prop("string", "Optional agent preset name."),

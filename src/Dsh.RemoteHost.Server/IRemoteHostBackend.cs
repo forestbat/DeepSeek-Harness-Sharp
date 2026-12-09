@@ -1,3 +1,4 @@
+using Dsh.Core;
 using Dsh.Ide;
 
 namespace Dsh.RemoteHost;
@@ -36,6 +37,8 @@ public interface IRemoteSessionBackend
      */
     Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken);
     Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken);
+    Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, MessageAttribution? attribution, string? messageId, CancellationToken cancellationToken)
+        => SendMessageAsync(sessionId, text, images, cancellationToken);
     Task InterruptAsync(string sessionId, CancellationToken cancellationToken);
     Task<IReadOnlyList<string>> ListToolsAsync(string sessionId, CancellationToken cancellationToken);
     Task<RemoteHostStream<RemoteSessionEvent>> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken);
@@ -59,6 +62,8 @@ public interface IRemoteAgentBackend
     Task<IReadOnlyList<RemoteAgentCatalogEntry>> AgentCatalogAsync(CancellationToken cancellationToken);
     Task<RemoteSessionSummary> StartAgentAsync(RemoteAgentStartRequest request, CancellationToken cancellationToken);
     Task PromptAgentAsync(string sessionId, string text, CancellationToken cancellationToken);
+    Task PromptAgentAsync(string sessionId, string text, string? messageId, CancellationToken cancellationToken)
+        => PromptAgentAsync(sessionId, text, cancellationToken);
     Task CancelAgentAsync(string sessionId, CancellationToken cancellationToken);
     Task StopAgentAsync(string sessionId, CancellationToken cancellationToken);
     Task<RemoteSessionSummary> ResumeAgentAsync(string sessionId, CancellationToken cancellationToken);
@@ -106,6 +111,11 @@ public interface IRemoteNetworkReloadBackend
 public interface IRemoteLogSliceBackend
 {
     Task<RemoteLogSlice> GetSessionLogSliceAsync(string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken);
+}
+
+public interface IRemoteSessionOptionsBackend
+{
+    Task<RemoteSessionSummary> CreateSessionAsync(RemoteSessionCreateRequest request, CancellationToken cancellationToken);
 }
 
 public interface IRemoteEditorBackend
