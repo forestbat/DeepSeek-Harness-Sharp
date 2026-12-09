@@ -44,17 +44,22 @@ public static class SoftwareStatusProbe
         LatestFetchMode latestMode,
         SoftwareStateStore? stateStore,
         int concurrency,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlySet<string>? itemFilter = null)
     {
         using var gate = new SemaphoreSlim(Math.Max(1, concurrency));
-        var toolDetectTasks = catalog.Tools.ToDictionary(
-            pair => pair.Key,
-            pair => DetectToolAsync(pair.Key, pair.Value, catalog, facts, effectivePath, runner, gate, cancellationToken),
-            StringComparer.Ordinal);
-        var configCheckTasks = catalog.Configs.ToDictionary(
-            pair => pair.Key,
-            pair => CheckConfigAsync(pair.Key, pair.Value, catalog, facts, effectivePath, runner, fs, gate, cancellationToken),
-            StringComparer.Ordinal);
+        var toolDetectTasks = catalog.Tools
+            .Where(pair => itemFilter is null || itemFilter.Contains(pair.Key))
+            .ToDictionary(
+                pair => pair.Key,
+                pair => DetectToolAsync(pair.Key, pair.Value, catalog, facts, effectivePath, runner, gate, cancellationToken),
+                StringComparer.Ordinal);
+        var configCheckTasks = catalog.Configs
+            .Where(pair => itemFilter is null || itemFilter.Contains(pair.Key))
+            .ToDictionary(
+                pair => pair.Key,
+                pair => CheckConfigAsync(pair.Key, pair.Value, catalog, facts, effectivePath, runner, fs, gate, cancellationToken),
+                StringComparer.Ordinal);
 
         await Task.WhenAll(toolDetectTasks.Values.Cast<Task>().Concat(configCheckTasks.Values)).ConfigureAwait(false);
 
@@ -67,11 +72,12 @@ public static class SoftwareStatusProbe
 
         var installedQueryResults = await RunInstalledQueriesAsync(catalog, facts, effectivePath, runner, presentIds, gate, cancellationToken).ConfigureAwait(false);
         var latestResults = await ResolveLatestVersionsAsync(
-            catalog, facts, effectivePath, runner, presentIds, latestMode, stateStore, gate, cancellationToken).ConfigureAwait(false);
+            catalog, facts, effectivePath, runner, presentIds, latestMode, stateStore, gate, cancellationToken, itemFilter).ConfigureAwait(false);
 
         List<SoftwareItemStatus> statuses = [];
-        foreach (var (id, tool) in catalog.Tools.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
+        foreach (var (id, _) in toolDetectTasks.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
         {
+            var tool = catalog.Tools[id];
             var detect = await toolDetectTasks[id].ConfigureAwait(false);
             var route = SoftwarePlanner.ChooseToolRoute(id, tool, catalog, facts, preferSystem: !facts.UserMode, presentIds);
             string? methodVersion = null;
@@ -108,8 +114,9 @@ public static class SoftwareStatusProbe
                 LastError: state.LastError.GetValueOrDefault(id)));
         }
 
-        foreach (var (id, cfg) in catalog.Configs.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
+        foreach (var (id, _) in configCheckTasks.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
         {
+            var cfg = catalog.Configs[id];
             var present = await configCheckTasks[id].ConfigureAwait(false);
             var applies = CatalogTemplate.EvaluatePredicates(cfg.When, facts);
             var recordedApplied = state.Configs.TryGetValue(id, out var rec) && rec.Applied;
@@ -398,7 +405,8 @@ public static class SoftwareStatusProbe
         LatestFetchMode mode,
         SoftwareStateStore? stateStore,
         SemaphoreSlim gate,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlySet<string>? itemFilter = null)
     {
         var cache = stateStore?.LoadLatestCache() ?? [];
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -407,6 +415,8 @@ public static class SoftwareStatusProbe
 
         foreach (var (id, tool) in catalog.Tools)
         {
+            if (itemFilter is not null && !itemFilter.Contains(id))
+                continue;
             var route = SoftwarePlanner.ChooseToolRoute(id, tool, catalog, facts, preferSystem: !facts.UserMode, presentIds);
             if (route.Chosen?.LatestQuery is not { } query)
                 continue;

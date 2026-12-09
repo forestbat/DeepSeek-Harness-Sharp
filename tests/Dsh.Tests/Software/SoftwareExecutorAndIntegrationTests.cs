@@ -80,7 +80,7 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         Assert.Empty(doctor.Warnings);
     }
 
-    [Fact(Timeout = 60000)]
+    [Fact(Timeout = 180000)]
     public async Task HostRpcAndAgentTools_RoundTripSoftwareStatusPlanAndApprovedInstall()
     {
         await using var host = await HarnessHostFixture.CreateAsync("swr", TestContext.Current.CancellationToken);

@@ -205,6 +205,10 @@ public sealed class SoftwareService : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(itemId);
         var (facts, loadResult, store, fs, state, effectivePath) = PrepareContext();
+        if (!loadResult.Document.Tools.ContainsKey(itemId) && !loadResult.Document.Configs.ContainsKey(itemId))
+            throw new KeyNotFoundException($"Unknown software item '{itemId}'.");
+
+        var scope = CollectItemScope(loadResult.Document, itemId);
         var statuses = await SoftwareStatusProbe.ProbeSnapshotAsync(
             loadResult.Document,
             state,
@@ -215,7 +219,8 @@ public sealed class SoftwareService : IDisposable
             LatestFetchMode.CacheOnly,
             store,
             _runner.RecommendedConcurrency(_options.Jobs ?? SoftwareOptions.DefaultJobs),
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            itemFilter: scope).ConfigureAwait(false);
 
         var status = statuses.FirstOrDefault(item => string.Equals(item.Id, itemId, StringComparison.Ordinal))
             ?? throw new KeyNotFoundException($"Unknown software item '{itemId}'.");
@@ -320,6 +325,40 @@ public sealed class SoftwareService : IDisposable
             }
         }
         return map.ToDictionary(pair => pair.Key, pair => (IReadOnlyList<string>)pair.Value, StringComparer.Ordinal);
+    }
+
+    private static HashSet<string> CollectItemScope(CatalogDocument catalog, string rootId)
+    {
+        HashSet<string> scope = new(StringComparer.Ordinal);
+        Stack<string> pending = [];
+        pending.Push(rootId);
+        while (pending.Count > 0)
+        {
+            var id = pending.Pop();
+            if (!scope.Add(id))
+                continue;
+            if (catalog.Tools.TryGetValue(id, out var tool))
+            {
+                foreach (var dep in tool.Depends)
+                    pending.Push(dep);
+                foreach (var entry in tool.Install)
+                {
+                    foreach (var dep in entry.Depends)
+                        pending.Push(dep);
+                    if (entry.Method is { Length: > 0 } via && catalog.Methods.TryGetValue(via, out var method))
+                    {
+                        foreach (var expected in method.Expects)
+                            pending.Push(expected);
+                    }
+                }
+            }
+            else if (catalog.Configs.TryGetValue(id, out var cfg))
+            {
+                foreach (var dep in cfg.Depends)
+                    pending.Push(dep);
+            }
+        }
+        return scope;
     }
 
     private static string? DescribeItem(CatalogDocument catalog, SoftwareItemStatus status)
