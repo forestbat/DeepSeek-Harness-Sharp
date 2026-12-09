@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
 using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Client;
 using Dsh.Lsp.Model;
@@ -16,7 +15,7 @@ public sealed class GoLanguageTools(GoAnalyzer analyzer, GoFlowProvider flow) : 
 
     public LanguageInfoProfile Profile => GoProfiles.Go;
 
-    public IReadOnlyList<ToolDefinition> CreateTools() =>
+    public IReadOnlyList<LspTool> CreateTools() =>
     [
         Tool("type_members",
             "List the fields or methods of the Go type at one position, including embedded fields and each member's type.",
@@ -36,11 +35,11 @@ public sealed class GoLanguageTools(GoAnalyzer analyzer, GoFlowProvider flow) : 
             ProjectAsync),
     ];
 
-    private static ToolDefinition Tool(
+    private static LspTool Tool(
         string name,
         string description,
         IReadOnlyList<string> parameters,
-        Func<JsonElement, ToolRunContext, Task<object?>> execute)
+        Func<JsonElement, LspToolCall, Task<object?>> execute)
     {
         var properties = new JsonObject
         {
@@ -51,23 +50,19 @@ public sealed class GoLanguageTools(GoAnalyzer analyzer, GoFlowProvider flow) : 
             properties["line"] = LspToolSupport.LineParameter();
         if (parameters.Contains("character"))
             properties["character"] = LspToolSupport.CharacterParameter();
-        return new ToolDefinition
+        return new LspTool
         {
             Name = $"{LanguageId}_{name}",
             Description = description,
             Parameters = LspToolSupport.Parameters(properties, [.. parameters]),
-            Output = LspToolSupport.Output(),
             Execute = execute,
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = (int)GoOptions.DefaultTimeout.TotalMilliseconds,
-            Disclosure = new ToolDisclosure($"lsp:{LanguageId}", $"Go {name.Replace('_', ' ')}."),
         };
     }
 
-    private async Task<object?> MembersAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> MembersAsync(JsonElement args, LspToolCall call)
     {
-        var (document, range) = await LocateAsync(args, exec).ConfigureAwait(false);
-        var expression = await ResolveAsync(document, range, exec).ConfigureAwait(false);
+        var (document, range) = await LocateAsync(args, call).ConfigureAwait(false);
+        var expression = await ResolveAsync(document, range, call).ConfigureAwait(false);
         return new JsonObject
         {
             ["languageId"] = LanguageId,
@@ -84,10 +79,10 @@ public sealed class GoLanguageTools(GoAnalyzer analyzer, GoFlowProvider flow) : 
         };
     }
 
-    private async Task<object?> ConversionsAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> ConversionsAsync(JsonElement args, LspToolCall call)
     {
-        var (document, range) = await LocateAsync(args, exec).ConfigureAwait(false);
-        var expression = await ResolveAsync(document, range, exec).ConfigureAwait(false);
+        var (document, range) = await LocateAsync(args, call).ConfigureAwait(false);
+        var expression = await ResolveAsync(document, range, call).ConfigureAwait(false);
         return new JsonObject
         {
             ["languageId"] = LanguageId,
@@ -99,10 +94,10 @@ public sealed class GoLanguageTools(GoAnalyzer analyzer, GoFlowProvider flow) : 
         };
     }
 
-    private async Task<object?> FlowAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> FlowAsync(JsonElement args, LspToolCall call)
     {
-        var (document, range) = await LocateAsync(args, exec).ConfigureAwait(false);
-        var graph = await flow.BuildAsync(document, range, exec.Signal).ConfigureAwait(false);
+        var (document, range) = await LocateAsync(args, call).ConfigureAwait(false);
+        var graph = await flow.BuildAsync(document, range, call.Signal).ConfigureAwait(false);
         return new JsonObject
         {
             ["languageId"] = LanguageId,
@@ -139,9 +134,9 @@ public sealed class GoLanguageTools(GoAnalyzer analyzer, GoFlowProvider flow) : 
         };
     }
 
-    private async Task<object?> ProjectAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> ProjectAsync(JsonElement args, LspToolCall call)
     {
-        var (document, _) = await LocateAsync(args, exec).ConfigureAwait(false);
+        var (document, _) = await LocateAsync(args, call).ConfigureAwait(false);
         var path = GoSemantics.PathOf(document);
         if (path is null)
             return new JsonObject
@@ -149,7 +144,7 @@ public sealed class GoLanguageTools(GoAnalyzer analyzer, GoFlowProvider flow) : 
                 ["languageId"] = LanguageId,
                 ["metadata"] = LspToolSupport.Metadata(analyzer.Name, true, "the document is not on disk"),
             };
-        var result = await analyzer.InvokeAsync("project", path, 0, 0, exec.Signal).ConfigureAwait(false);
+        var result = await analyzer.InvokeAsync("project", path, 0, 0, call.Signal).ConfigureAwait(false);
         if (result is null)
             return new JsonObject
             {
@@ -179,7 +174,7 @@ public sealed class GoLanguageTools(GoAnalyzer analyzer, GoFlowProvider flow) : 
         };
     }
 
-    private async Task<TypeExpression?> ResolveAsync(LspDocument document, LspRange range, ToolRunContext exec)
+    private async Task<TypeExpression?> ResolveAsync(LspDocument document, LspRange range, LspToolCall call)
     {
         var path = GoSemantics.PathOf(document);
         if (path is null)
@@ -189,13 +184,13 @@ public sealed class GoLanguageTools(GoAnalyzer analyzer, GoFlowProvider flow) : 
             path,
             range.Start.Line,
             SourceColumns.ToBytes(document, range.Start),
-            exec.Signal).ConfigureAwait(false);
+            call.Signal).ConfigureAwait(false);
         return result is null ? null : GoSemantics.Type(result.Value);
     }
 
     private JsonObject Metadata(bool partial, string missing)
         => LspToolSupport.Metadata(analyzer.Name, partial, partial ? analyzer.LastError ?? missing : null);
 
-    private static Task<(LspDocument Document, LspRange Range)> LocateAsync(JsonElement args, ToolRunContext exec)
-        => LspToolSupport.LocateAsync(args, exec, LanguageId);
+    private static Task<(LspDocument Document, LspRange Range)> LocateAsync(JsonElement args, LspToolCall call)
+        => LspToolSupport.LocateAsync(args, call, LanguageId);
 }

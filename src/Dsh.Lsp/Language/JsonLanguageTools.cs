@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
 using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Model;
 using Dsh.Lsp.Protocol;
@@ -28,7 +27,7 @@ public sealed class JsonLanguageTools : ILanguageToolProvider
         LanguageMemberKinds.None,
         LanguageFlowFeatures.None);
 
-    public IReadOnlyList<ToolDefinition> CreateTools() =>
+    public IReadOnlyList<LspTool> CreateTools() =>
     [
         new()
         {
@@ -42,17 +41,13 @@ public sealed class JsonLanguageTools : ILanguageToolProvider
                     ["schema_path"] = LspToolSupport.StringParameter("Path to a JSON Schema to validate against instead of inferring one."),
                 },
                 "path"),
-            Output = LspToolSupport.Output(),
             Execute = ExecuteAsync,
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-            Disclosure = new ToolDisclosure("lsp:json", "JSON schema inference and validation."),
         },
     ];
 
-    private static async Task<object?> ExecuteAsync(JsonElement args, ToolRunContext exec)
+    private static async Task<object?> ExecuteAsync(JsonElement args, LspToolCall call)
     {
-        var (document, _) = await LspToolSupport.LocateAsync(args, exec, LanguageId).ConfigureAwait(false);
+        var (document, _) = await LspToolSupport.LocateAsync(args, call, LanguageId).ConfigureAwait(false);
         using var instance = JsonDocument.Parse(document.Text);
         var schemaPath = LspJson.String(args, "schema_path");
         if (schemaPath is null)
@@ -66,7 +61,7 @@ public sealed class JsonLanguageTools : ILanguageToolProvider
         }
 
         var full = Path.GetFullPath(schemaPath);
-        var schema = JsonDocument.Parse(await File.ReadAllTextAsync(full, exec.Signal).ConfigureAwait(false));
+        var schema = JsonDocument.Parse(await File.ReadAllTextAsync(full, call.Signal).ConfigureAwait(false));
         var violations = new List<string>();
         Validate(instance.RootElement, schema.RootElement, "$", violations);
         return new JsonObject

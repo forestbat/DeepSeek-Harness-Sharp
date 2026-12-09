@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
 using Dsh.Lsp.Model;
 using Dsh.Lsp.Protocol;
 using Dsh.Lsp.Workspace;
@@ -10,11 +9,11 @@ namespace Dsh.Lsp.Tools;
 /** T3 (I1 点查询): 一个位置上的节点、祖先链与所属声明。 */
 internal static class LspNodeTool
 {
-    public const string Name = "lsp_node";
+    public const string Name = "node";
 
     private const int DefaultUp = 4;
 
-    public static ToolDefinition Definition(LspToolSession session)
+    public static LspTool Definition(LspToolSession session)
         => new()
         {
             Name = Name,
@@ -28,24 +27,18 @@ internal static class LspNodeTool
                     ["up"] = LspToolSupport.NumberParameter($"Ancestor levels to return (default {DefaultUp})."),
                 },
                 "path"),
-            Output = LspToolSupport.Output(),
-            Execute = (args, exec) => ExecuteAsync(args, exec, session),
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-            Disclosure = new ToolDisclosure(
-                LspToolSupport.StructureGroup,
-                "Return the node at one position plus its ancestors."),
+            Execute = (args, call) => ExecuteAsync(args, call, session),
         };
 
-    private static async Task<object?> ExecuteAsync(JsonElement args, ToolRunContext exec, LspToolSession session)
+    private static async Task<object?> ExecuteAsync(JsonElement args, LspToolCall call, LspToolSession session)
     {
-        var path = LspToolSession.ResolvePath(args, exec, session);
-        var (workspace, _) = session.Resolve(args, exec);
+        var path = call.Resolve(args, "path");
+        var (workspace, _) = session.Resolve(args, call);
         var position = LspToolSupport.Position(args);
         var up = Math.Max(1, LspToolSupport.Int(args, "up", DefaultUp));
-        var snapshot = await workspace.GetSnapshotAsync(path, null, exec.Signal).ConfigureAwait(false);
+        var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
         var node = snapshot.Syntax.FindAt(position);
-        var scopes = await workspace.GetScopesAsync(path, null, exec.Signal).ConfigureAwait(false);
+        var scopes = await workspace.GetScopesAsync(path, null, call.Signal).ConfigureAwait(false);
         return new JsonObject
         {
             ["document"] = LspOutlineTool.Document(snapshot),
@@ -58,7 +51,7 @@ internal static class LspNodeTool
             ["ancestors"] = Ancestors(snapshot.Syntax, node, up),
             ["declaration"] = Declaration(snapshot.Syntax, node),
             ["scope"] = Scope(scopes, position),
-            ["cst"] = Cst(await workspace.GetCstAsync(path, null, exec.Signal).ConfigureAwait(false), position),
+            ["cst"] = Cst(await workspace.GetCstAsync(path, null, call.Signal).ConfigureAwait(false), position),
         };
     }
 

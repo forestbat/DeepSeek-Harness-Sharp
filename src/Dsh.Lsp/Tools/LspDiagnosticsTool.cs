@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
 using Dsh.Lsp.Protocol;
 
 namespace Dsh.Lsp.Tools;
@@ -8,9 +7,9 @@ namespace Dsh.Lsp.Tools;
 /** T9 (I11): 服务器诊断与内部校验, 按来源分开。 */
 internal static class LspDiagnosticsTool
 {
-    public const string Name = "lsp_diagnostics";
+    public const string Name = "diagnostics";
 
-    public static ToolDefinition Definition(LspToolSession session)
+    public static LspTool Definition(LspToolSession session)
         => new()
         {
             Name = Name,
@@ -32,22 +31,16 @@ internal static class LspDiagnosticsTool
                     ["codes"] = LspToolSupport.StringArrayParameter("Only return these diagnostic codes."),
                 },
                 "path"),
-            Output = LspToolSupport.Output(),
-            Execute = (args, exec) => ExecuteAsync(args, exec, session),
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-            Disclosure = new ToolDisclosure(
-                LspToolSupport.GraphGroup,
-                "Return diagnostics for one file."),
+            Execute = (args, call) => ExecuteAsync(args, call, session),
         };
 
-    private static async Task<object?> ExecuteAsync(JsonElement args, ToolRunContext exec, LspToolSession session)
+    private static async Task<object?> ExecuteAsync(JsonElement args, LspToolCall call, LspToolSession session)
     {
-        var path = LspToolSession.ResolvePath(args, exec, session);
-        var (workspace, _) = session.Resolve(args, exec);
-        var snapshot = await workspace.GetSnapshotAsync(path, null, exec.Signal).ConfigureAwait(false);
+        var path = call.Resolve(args, "path");
+        var (workspace, _) = session.Resolve(args, call);
+        var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
         var pending = workspace.PendingWork(path);
-        var server = await workspace.GetDiagnosticsAsync(path, exec.Signal).ConfigureAwait(false);
+        var server = await workspace.GetDiagnosticsAsync(path, call.Signal).ConfigureAwait(false);
         var window = Window(args);
         var maxSeverity = Severity(LspJson.String(args, "min_severity"));
         var codes = LspToolSupport.Strings(args, "codes");

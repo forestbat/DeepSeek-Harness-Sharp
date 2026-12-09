@@ -101,22 +101,9 @@ public sealed class LspStructuredTests
                   &:hover { color: blue; }
                 }
                 """, TestContext.Current.CancellationToken);
-            var ctx = new Context();
-            _ = new SystemPrompt(ctx, new SystemPromptConfig());
-            var tools = new ToolRuntime(ctx);
-            foreach (var definition in new Dsh.Lsp.Language.CssLanguageTools().CreateTools())
-                tools.Register(definition);
-
-            var result = await tools.Execute(new ToolExecutionInput
-            {
-                CallId = ToolCallId.Create($"call-{Guid.NewGuid():N}"),
-                Name = "css_rules",
-                Arguments = JsonDocument.Parse($$"""{"path":{{JsonSerializer.Serialize(path)}}}""").RootElement,
-                Signal = TestContext.Current.CancellationToken,
-            });
-            var text = string.Concat(result.Content.OfType<TextBlock>().Select(block => block.Text));
-            Assert.False(result.IsError, text);
-            Assert.Contains(".app", text, StringComparison.Ordinal);
+            using var surface = LspTestSurface.ForLanguages(new Dsh.Lsp.Language.CssLanguageTools());
+            var rules = await surface.CallAsync("css_rules", new { path });
+            Assert.Contains(".app", rules.ToJsonString(), StringComparison.Ordinal);
         }
         finally
         {

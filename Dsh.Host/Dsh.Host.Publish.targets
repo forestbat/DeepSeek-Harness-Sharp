@@ -63,6 +63,15 @@
       <PluginAndSurfaceAssemblies Include="$(MSBuildThisFileDirectory)..\src\Dsh.Workspace\bin\$(Configuration)\net11.0\*.dll" />
     </ItemGroup>
     <Copy SourceFiles="@(PluginAndSurfaceAssemblies)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+    <!--
+      上面按目录通配复制的第三方依赖来自各插件自己的引用图，同名文件互相覆盖、最后写入者获胜：
+      Dsh.Lsp.CSharp 经 ModelContextProtocol 2.4.0 解析到 Microsoft.Extensions.AI.Abstractions 10.11.0，
+      会盖掉宿主引用图按 deps.json 选出的 11.0.0，于是 OpenAI 适配器要 11.0.0 时在运行期报 FileNotFoundException。
+      插件目录里只可能多出宿主没有的依赖，所以最后按宿主引用图再复写一遍，让部署结果与 deps.json 保持一致。
+    -->
+    <Copy SourceFiles="@(ReferenceCopyLocalPaths)"
+          DestinationFiles="@(ReferenceCopyLocalPaths->'$(OutDir)%(DestinationSubDirectory)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" />
   </Target>
 
 </Project>
