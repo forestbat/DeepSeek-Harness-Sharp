@@ -31,6 +31,10 @@ public sealed class LspWorkspace : IAsyncDisposable
     private readonly ConcurrentDictionary<string, Lazy<Task<IReadOnlyList<SymbolEdge>>>> _symbolReferences = new(StringComparer.Ordinal);
     private int _disposed;
 
+    /** 等服务器把进行中的工作做完: 上限只防卡死, 轮询间隔只为早一点返回。 */
+    private static readonly TimeSpan IdleWaitBudget = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan IdlePollInterval = TimeSpan.FromMilliseconds(100);
+
     public LspWorkspace(
         string rootPath,
         LspClientOptions? options = null,
@@ -414,6 +418,7 @@ public sealed class LspWorkspace : IAsyncDisposable
         var profile = LanguageCatalog.FindByLanguageId(languageId)
             ?? throw new NotSupportedException($"no language profile for '{languageId}'");
         var session = await GetSessionAsync(profile, cancellationToken).ConfigureAwait(false);
+        await WaitWhileWorkingAsync(session, cancellationToken).ConfigureAwait(false);
         return await Operations(session)
             .WorkspaceSymbolsAsync(query, cancellationToken)
             .ConfigureAwait(false);
@@ -1043,19 +1048,48 @@ public sealed class LspWorkspace : IAsyncDisposable
     }
 
     /**
+     * 只把进程拉起来并完成 initialize: 这段是纯客户端开销, 提前付掉就能把首个请求的等待挪走。
+     * 解决方案载入留给真实请求, 它随仓库规模增长, 不属于预热范围。
+     */
+    public async Task WarmAsync(string languageId, CancellationToken cancellationToken = default)
+    {
+        var profile = LanguageCatalog.FindByLanguageId(languageId)
+            ?? throw new NotSupportedException($"no language profile for '{languageId}'");
+        await GetSessionAsync(profile, cancellationToken).ConfigureAwait(false);
+    }
+
+    /**
      * 服务器仍在加载项目或建立索引时给出原因; 此时请求照样有回答, 但可能只是部分。
      * 会话还没建好就没有「进行中的工作」可说, 一律返回 null。
      */
     public string? PendingWork(string path)
+        => LanguageCatalog.FindByPath(Path.GetFullPath(path)) is { } profile
+            ? PendingWorkOf(profile.Id)
+            : null;
+
+    /** 按语言问: 调用方用 language 作锚点、没有文件路径时用这一条。 */
+    public string? PendingWorkFor(string languageId)
+        => LanguageCatalog.FindByLanguageId(languageId) is { } profile ? PendingWorkOf(profile.Id) : null;
+
+    private string? PendingWorkOf(string profileId)
     {
-        var profile = LanguageCatalog.FindByPath(Path.GetFullPath(path));
-        if (profile is null
-            || !_sessions.TryGetValue(profile.Id, out var lazy)
+        if (!_sessions.TryGetValue(profileId, out var lazy)
             || !lazy.IsValueCreated
             || !lazy.Value.IsCompletedSuccessfully)
             return null;
         var progress = lazy.Value.Result.Progress;
         return progress.IsWorking ? progress.Detail : null;
+    }
+
+    /**
+     * 服务器还在算的时候等它, 而不是把"还在加载"当成结果返回。
+     * 上限只用于防服务器卡死, 不参与性能调参。
+     */
+    private static async Task WaitWhileWorkingAsync(LspClientSession session, CancellationToken cancellationToken)
+    {
+        var deadline = Environment.TickCount64 + (long)IdleWaitBudget.TotalMilliseconds;
+        while (session.Progress.IsWorking && Environment.TickCount64 < deadline)
+            await Task.Delay(IdlePollInterval, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task OpenFileAsync(string path, CancellationToken cancellationToken = default)

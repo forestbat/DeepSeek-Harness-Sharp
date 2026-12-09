@@ -4,7 +4,12 @@ using Dsh.Lsp.Model;
 
 namespace Dsh.Lsp.Tools;
 
-/** T2 (I1): 文件结构树。 */
+/**
+ * T2 (I1): 文件结构树。
+ *
+ * 默认给一行一条的声明清单: 646 行的文件也只需几 KB, 够回答"这个文件里有什么"。
+ * 需要范围、选择范围、标签、折叠区间时传 verbose, 拿完整的节点树。
+ */
 internal static class LspOutlineTool
 {
     public const string Name = "outline";
@@ -12,11 +17,20 @@ internal static class LspOutlineTool
     private const int DefaultDepth = 0;
     private const int UnlimitedDepth = 0;
 
+    /** 默认列出的声明形状: 类型与可调用成员; field/property/constant 属于成员细节, 由 kinds 或 verbose 取。 */
+    private static readonly HashSet<string> DeclarationKinds = new(StringComparer.Ordinal)
+    {
+        "namespace", "class", "interface", "struct", "record", "enum", "delegate",
+        "method", "constructor", "function", "module", "extension",
+    };
+
     public static LspTool Definition(LspToolSession session)
         => new()
         {
             Name = Name,
-            Description = "Return the structure tree of one file: node kinds, ranges, selection ranges, details and tags, with the source each level came from.",
+            Description = "List the declarations of one file, one line each: line range, kind and name. "
+                + "Pass verbose for the full node tree (ranges, selection ranges, details, tags, folding ranges); "
+                + "pass kinds to widen the list beyond types and methods.",
             Parameters = LspToolSupport.Parameters(
                 new JsonObject
                 {
@@ -24,6 +38,7 @@ internal static class LspOutlineTool
                     ["depth"] = LspToolSupport.NumberParameter($"Nesting levels to return; {DefaultDepth} means all."),
                     ["kinds"] = LspToolSupport.StringArrayParameter("Only return these symbol kinds, such as class, method, property."),
                     ["include_trivia"] = LspToolSupport.BooleanParameter("Include comments and other extra nodes from the parser CST."),
+                    ["verbose"] = LspToolSupport.BooleanParameter("Return the full node tree instead of the declaration list."),
                 },
                 "path"),
             Execute = (args, call) => ExecuteAsync(args, call, session),
@@ -32,24 +47,102 @@ internal static class LspOutlineTool
     private static async Task<object?> ExecuteAsync(JsonElement args, LspToolCall call, LspToolSession session)
     {
         var path = call.Resolve(args, "path");
+        // 真实调用命中某语言, 就把该语言的会话预热提到队首。
+        session.Promote(LspToolSession.LanguageOf(path));
         var (workspace, _) = session.Resolve(args, call);
         var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
-        var includeTrivia = LspToolSupport.Bool(args, "include_trivia");
         var kinds = LspToolSupport.Strings(args, "kinds");
         var depth = LspToolSupport.Int(args, "depth", DefaultDepth);
-        var cst = includeTrivia ? await workspace.GetCstAsync(path, null, call.Signal).ConfigureAwait(false) : null;
+        var metadata = LspToolSupport.Metadata(
+            snapshot.Syntax.SourceKind,
+            snapshot.Syntax.IsPartial,
+            snapshot.Syntax.IsPartial ? "the parser could not cover the whole file" : null);
+        return LspToolSupport.Bool(args, "verbose")
+            ? await FullAsync(args, workspace, snapshot, kinds, depth, call, metadata).ConfigureAwait(false)
+            : Compact(snapshot, kinds, depth, metadata);
+    }
+
+    private static async Task<object?> FullAsync(
+        JsonElement args,
+        Workspace.LspWorkspace workspace,
+        DocumentSnapshot snapshot,
+        HashSet<string> kinds,
+        int depth,
+        LspToolCall call,
+        JsonObject metadata)
+    {
+        var cst = LspToolSupport.Bool(args, "include_trivia")
+            ? await workspace.GetCstAsync(call.Resolve(args, "path"), null, call.Signal).ConfigureAwait(false)
+            : null;
         return new JsonObject
         {
             ["document"] = Document(snapshot),
-            ["metadata"] = LspToolSupport.Metadata(
-                snapshot.Syntax.SourceKind,
-                snapshot.Syntax.IsPartial,
-                snapshot.Syntax.IsPartial ? "the parser could not cover the whole file" : null),
+            ["metadata"] = metadata,
             ["roots"] = Nodes(snapshot.Syntax.Roots, kinds, depth),
             ["foldingRanges"] = FoldingRanges(snapshot.Syntax.FoldingRanges),
             ["trivia"] = cst is null ? null : Trivia(cst),
         };
     }
+
+    /** 默认视图: 每个声明一行; 被默认过滤掉的种类给出计数, 调用方据此决定用 kinds 还是 verbose。 */
+    private static JsonObject Compact(
+        DocumentSnapshot snapshot,
+        HashSet<string> kinds,
+        int depth,
+        JsonObject metadata)
+    {
+        var (declarations, hidden) = Summarize(snapshot.Syntax.Roots, kinds, depth);
+        return new JsonObject
+        {
+            ["document"] = new JsonObject
+            {
+                ["languageId"] = snapshot.Document.LanguageId,
+                ["version"] = snapshot.Document.Version,
+            },
+            ["metadata"] = metadata,
+            ["declarations"] = new JsonArray(declarations.Select(line => (JsonNode?)line).ToArray()),
+            ["hidden"] = kinds.Count > 0 || hidden.Count == 0 ? null : Counts(hidden),
+        };
+    }
+
+    /** 一行一条的声明清单: 默认只留类型与可调用成员, 其余只按种类计数。 */
+    internal static (string[] Declarations, Dictionary<string, int> Hidden) Summarize(
+        IReadOnlyList<SyntaxNode> roots,
+        HashSet<string> kinds,
+        int depth)
+    {
+        var visible = kinds.Count > 0 ? kinds : DeclarationKinds;
+        var declarations = new List<string>();
+        var hidden = new Dictionary<string, int>(StringComparer.Ordinal);
+        Walk(roots, depth, visible, declarations, hidden);
+        return ([.. declarations], hidden);
+    }
+
+    private static void Walk(
+        IReadOnlyList<SyntaxNode> nodes,
+        int depth,
+        HashSet<string> visible,
+        List<string> declarations,
+        Dictionary<string, int> hidden)
+    {
+        foreach (var node in nodes)
+        {
+            if (visible.Contains(node.Kind))
+                declarations.Add(Line(node));
+            else
+                hidden[node.Kind] = hidden.GetValueOrDefault(node.Kind) + 1;
+            if (depth == UnlimitedDepth || depth > 1)
+                Walk(node.Children, depth == UnlimitedDepth ? UnlimitedDepth : depth - 1, visible, declarations, hidden);
+        }
+    }
+
+    private static string Line(SyntaxNode node)
+        => node.Range.Start.Line == node.Range.End.Line
+            ? $"L{node.Range.Start.Line} {node.Kind} {node.Name}"
+            : $"L{node.Range.Start.Line}-{node.Range.End.Line} {node.Kind} {node.Name}";
+
+    private static JsonObject Counts(Dictionary<string, int> counts)
+        => new(counts.Select(pair => KeyValuePair.Create(pair.Key, (JsonNode?)pair.Value)));
 
     internal static JsonObject Document(DocumentSnapshot snapshot)
         => new()
