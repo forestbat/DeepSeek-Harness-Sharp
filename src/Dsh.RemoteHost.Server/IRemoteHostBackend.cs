@@ -26,6 +26,9 @@ public interface IRemoteHostBackend
 
     /** 窗格目录: UI 发布上来, 宿主据此回答 pane_* 工具; 没有窗格工具的宿主不提供。 */
     IRemotePaneBackend? Panes => null;
+
+    /** 分享范围(单点授权): 未开启 HostShare 的宿主不提供。 */
+    IRemoteShareBackend? Share => null;
 }
 
 /**
@@ -102,6 +105,12 @@ public interface IRemoteAgentBackend
 public interface IRemotePtyBackend
 {
     Task<string> StartPtyAsync(RemotePtyStartRequest request, CancellationToken cancellationToken);
+    Task<string> StartScopedPtyAsync(
+        RemotePtyStartRequest request,
+        string workingDirectory,
+        IReadOnlyDictionary<string, string?> environmentOverrides,
+        CancellationToken cancellationToken)
+        => StartPtyAsync(request with { Cwd = workingDirectory }, cancellationToken);
     Task WritePtyAsync(string ptyId, byte[] data, CancellationToken cancellationToken);
     Task ResizePtyAsync(string ptyId, int columns, int rows, CancellationToken cancellationToken);
     Task StopPtyAsync(string ptyId, CancellationToken cancellationToken);
@@ -142,6 +151,22 @@ public interface IRemoteEditorBackend
     IEditorService Service { get; }
     Dsh.Ide.Bridge.EditorClientDispatcher? Clients { get; }
     HostPathPolicy? Paths => null;
+}
+
+public interface IRemoteShareBackend
+{
+    Task<HostShareStatusDto> StatusAsync(CancellationToken cancellationToken);
+    Task<HostShareStatusDto> EnableAsync(HostShareEnableRequest request, CancellationToken cancellationToken);
+    Task<HostShareStatusDto> DisableAsync(CancellationToken cancellationToken);
+    Task<HostShareSpaceDto> CreateSpaceAsync(HostShareSpaceCreateRequest request, CancellationToken cancellationToken);
+    Task<IReadOnlyList<HostShareSpaceDto>> ListSpacesAsync(CancellationToken cancellationToken);
+    Task<HostShareInviteResult> CreateInviteAsync(HostShareInviteRequest request, CancellationToken cancellationToken);
+    Task<HostShareSpaceDto> JoinAsync(HostShareJoinRequest request, CancellationToken cancellationToken);
+    Task<IReadOnlyList<HostSharePeerDto>> ListPeersAsync(CancellationToken cancellationToken);
+    Task<HostShareRevokeResult> RevokePeerAsync(HostShareRevokeRequest request, CancellationToken cancellationToken);
+    Task<HostShareRevokeResult> RevokeAllAsync(HostShareRevokeAllRequest request, CancellationToken cancellationToken);
+    Share.HostShareControl? Control => null;
+    Dsh.Runtime.PermissionRules? ReadPermissionRules() => null;
 }
 
 

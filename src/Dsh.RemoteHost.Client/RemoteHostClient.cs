@@ -40,6 +40,7 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPu
         Plugins = new RemotePluginsClient(this, channel.AttachGenerated<IPluginsRpc>());
         Network = new RemoteNetworkClient(this, channel.AttachGenerated<INetworkRpc>());
         Editor = new RemoteEditorClient(this, channel);
+        Share = channel.AttachGenerated<IHostShareRpc>();
         _ = ObserveClosedAsync(channel.Completion);
     }
 
@@ -53,6 +54,7 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPu
     public RemotePluginsClient Plugins { get; }
     public RemoteNetworkClient Network { get; }
     public RemoteEditorClient Editor { get; }
+    public IHostShareRpc Share { get; }
     IWorkspaceAgents IWorkspaceHost.Agent => Agent;
     public T? GetCapability<T>() where T : class
     {
@@ -94,10 +96,19 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPu
         => ConnectAsync(duplex, token, clientName: null, cancellationToken);
 
     /** ClientName 是本客户端的显示名(如 "gui@laptop"), host 用它标注由谁回答了审批/问答。 */
+    public static Task<RemoteHostClient> ConnectAsync(
+        Stream duplex,
+        string? token,
+        string? clientName,
+        CancellationToken cancellationToken)
+        => ConnectAsync(duplex, token, clientName, shareAuth: null, cancellationToken);
+
+    /** Connects and optionally authenticates under a scoped HostShare peer proof instead of a full host owner token. */
     public static async Task<RemoteHostClient> ConnectAsync(
         Stream duplex,
         string? token,
         string? clientName,
+        HostShareHelloAuth? shareAuth,
         CancellationToken cancellationToken)
     {
         RemoteHostClient? client = null;
@@ -110,7 +121,7 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPu
             target.Client = client;
             // 对端只 accept 不回包时, StreamJsonRpc 的取消不一定会结束挂起的握手; 在这里显式封顶,
 // 让每个调用方传进来的 token 都真正有效(否则本地/SSH 客户端会永久卡住)。
-            var hello = await client._rpc.HelloAsync(new HostHelloRequest(token, HostProtocol.Version, clientName), cancellationToken)
+            var hello = await client._rpc.HelloAsync(new HostHelloRequest(token, HostProtocol.Version, clientName, shareAuth), cancellationToken)
                 .WaitAsync(cancellationToken).ConfigureAwait(false);
             if (!hello.Ok)
             {
@@ -142,6 +153,9 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPu
     /** 请求宿主按正常收尾退出; 宿主没通告 `host.lifecycle` 时返回 false。 */
     public Task<bool> ShutdownAsync(CancellationToken cancellationToken = default)
         => Supports(HostProtocol.LifecycleCapability) ? _rpc.ShutdownAsync(cancellationToken) : Task.FromResult(false);
+
+    public Task<IReadOnlyList<HostShareSpaceDto>> ListShareSpacesAsync(CancellationToken cancellationToken = default)
+        => Share.ListSpacesAsync(cancellationToken);
 
     public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken = default)
         => _rpc.ListSessionsAsync(cancellationToken);

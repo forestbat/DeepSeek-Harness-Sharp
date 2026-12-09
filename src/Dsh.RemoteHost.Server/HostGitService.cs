@@ -6,6 +6,8 @@ namespace Dsh.RemoteHost;
 /** Repository operations with the host's project and worktree path boundary. */
 public sealed class HostGitService(HostPathPolicy policy, IGitService git)
 {
+    internal HostGitService WithPolicy(HostPathPolicy scopedPolicy) => new(scopedPolicy, git);
+
     public Task<GitStatus> StatusAsync(RemoteGitRequest request, CancellationToken cancellationToken)
         => git.StatusAsync(policy.Resolve(request.ProjectPath), cancellationToken);
 

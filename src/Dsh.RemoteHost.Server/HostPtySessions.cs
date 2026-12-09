@@ -27,6 +27,14 @@ public sealed class HostPtySessions(HostSessionRegistry registry, string? harnes
     public Task<string> StartAsync(RemotePtyStartRequest request, string workingDirectory, CancellationToken cancellationToken)
         => LaunchAsync(request, workingDirectory, HostSessionKinds.Terminal, null, request.Environment, cancellationToken);
 
+    /** Starts a scoped PTY with pre-resolved working directory and explicit environment overrides (null removes sensitive keys). */
+    public Task<string> StartAsync(
+        RemotePtyStartRequest request,
+        string workingDirectory,
+        IReadOnlyDictionary<string, string?> environmentOverrides,
+        CancellationToken cancellationToken)
+        => LaunchAsync(request, workingDirectory, HostSessionKinds.Terminal, null, null, cancellationToken, environmentOverrides);
+
     /** Starts an external agent's TUI; status reflects the process, not guesses from screen text. */
     public Task<string> StartAgentAsync(
         RemotePtyStartRequest request,
@@ -42,10 +50,13 @@ public sealed class HostPtySessions(HostSessionRegistry registry, string? harnes
         string kind,
         string? agentKind,
         IReadOnlyDictionary<string, string>? environment,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyDictionary<string, string?>? environmentOverrides = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var variables = new Dictionary<string, string?>(TerminalEnvironment);
+        var variables = environmentOverrides is not null
+            ? new Dictionary<string, string?>(environmentOverrides, StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string?>(TerminalEnvironment);
         foreach (var (name, value) in environment ?? new Dictionary<string, string>())
             variables[name] = value;
         var session = await _ptys.StartAsync(new PtyStartInfo

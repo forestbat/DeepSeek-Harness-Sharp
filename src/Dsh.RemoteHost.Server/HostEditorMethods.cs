@@ -2,6 +2,7 @@ using Dsh.Core;
 using Dsh.Ide;
 using Dsh.Ide.Bridge;
 using Dsh.RemoteHost.Rpc;
+using Dsh.RemoteHost.Share;
 using Dsh.Transport;
 using StreamJsonRpc;
 
@@ -13,7 +14,7 @@ namespace Dsh.RemoteHost;
  */
 internal sealed class HostEditorMethods(
     IRemoteEditorBackend backend,
-    Action ensureAuthenticated,
+    Func<HostShareAccessRequest, HostShareAccessGrant> authorize,
     string clientId,
     CancellationToken lifetime) : IAsyncDisposable
 {
@@ -41,12 +42,15 @@ internal sealed class HostEditorMethods(
     private bool _disposed;
 
     public async Task<EditorRemoteList> ListAsync(RemoteEditorList? request, CancellationToken cancellationToken)
-        => new(backend.Service.Catalog.Descriptors,
+    {
+        _ = authorize(HostShareAccessRequest.OwnerRequired);
+        return new(backend.Service.Catalog.Descriptors,
             await backend.Service.Catalog.DetectAsync(request?.Refresh ?? false, cancellationToken).ConfigureAwait(false));
+    }
 
     public Task<EditorRemoteStatus> StatusAsync(RemoteEditorWorkspace request, CancellationToken cancellationToken)
     {
-        ensureAuthenticated();
+        _ = authorize(HostShareAccessRequest.OwnerRequired);
         var root = backend.Paths?.Resolve(request.WorkspaceRoot) ?? request.WorkspaceRoot;
         return Task.FromResult(new EditorRemoteStatus(
             backend.Service.InspectWorkspace(root),
@@ -57,14 +61,14 @@ internal sealed class HostEditorMethods(
 
     public async Task<IReadOnlyList<EditorDiagnostic>> DoctorAsync(RemoteEditorWorkspace request, CancellationToken cancellationToken)
     {
-        ensureAuthenticated();
+        _ = authorize(HostShareAccessRequest.OwnerRequired);
         var root = backend.Paths?.Resolve(request.WorkspaceRoot) ?? request.WorkspaceRoot;
         return await backend.Service.DoctorAsync(root, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<EditorResult> OpenAsync(RemoteEditorOpen request, CancellationToken cancellationToken)
     {
-        ensureAuthenticated();
+        _ = authorize(HostShareAccessRequest.OwnerRequired);
         using var clientScope = backend.Clients?.EnterClientScope(clientId);
         Validate(request.Request);
         // 调用方的 $/cancelRequest 直接中止这次打开; 旧实现靠帧级预登记拿到同样的语义。
@@ -77,7 +81,7 @@ internal sealed class HostEditorMethods(
 
     public async Task<bool> CancelAsync(RemoteEditorCancel request, CancellationToken cancellationToken)
     {
-        ensureAuthenticated();
+        _ = authorize(HostShareAccessRequest.OwnerRequired);
         using var clientScope = backend.Clients?.EnterClientScope(clientId);
         await _operations.CancelAsync(request.OperationId).ConfigureAwait(false);
         return true;
@@ -85,7 +89,7 @@ internal sealed class HostEditorMethods(
 
     public async Task<bool> RegisterAsync(RemoteEditorClientRegistration request, CancellationToken cancellationToken)
     {
-        ensureAuthenticated();
+        _ = authorize(HostShareAccessRequest.OwnerRequired);
         using var clientScope = backend.Clients?.EnterClientScope(clientId);
         if (request.ProtocolVersion != EditorProtocol.Version)
             throw new LocalRpcException("IDE extension protocol version mismatch.") { ErrorCode = JsonRpcException.InvalidParams };
@@ -102,7 +106,7 @@ internal sealed class HostEditorMethods(
 
     public async Task<bool> UnregisterAsync(CancellationToken cancellationToken)
     {
-        ensureAuthenticated();
+        _ = authorize(HostShareAccessRequest.OwnerRequired);
         using var clientScope = backend.Clients?.EnterClientScope(clientId);
         await RetireClientAsync().ConfigureAwait(false);
         return true;
@@ -110,7 +114,7 @@ internal sealed class HostEditorMethods(
 
     public async Task<bool> SelectAsync(RemoteEditorSelect request, CancellationToken cancellationToken)
     {
-        ensureAuthenticated();
+        _ = authorize(HostShareAccessRequest.OwnerRequired);
         using var clientScope = backend.Clients?.EnterClientScope(clientId);
         lock (_gate)
         {

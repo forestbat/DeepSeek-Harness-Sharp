@@ -4,6 +4,7 @@ using System.Text;
 using Dsh.Core;
 using Dsh.Ide.Bridge;
 using Dsh.RemoteHost.Rpc;
+using Dsh.RemoteHost.Share;
 using Dsh.Transport;
 
 namespace Dsh.RemoteHost;
@@ -33,6 +34,9 @@ public sealed class RemoteHostServer(
 {
     /** JSON-RPC server-defined error code: a method other than hello was called before a successful hello. */
     private const int NotAuthenticated = -32001;
+
+    /** JSON-RPC server-defined error code: the scoped HostShare lease rejected this operation. */
+    private const int NotAuthorized = -32050;
 
     private readonly IRemoteHostBackend? _backend = backend;
     private readonly RemoteHostServerOptions _options = options;
@@ -74,6 +78,7 @@ public sealed class RemoteHostServer(
         if (backend.Repair is not null) capabilities.Add(RepairProtocol.Capability);
         if (backend.Panes is not null) capabilities.Add(PaneProtocol.Capability);
         if (backend.Editor?.Clients is not null) capabilities.Add(EditorProtocol.ClientCapability);
+        if (backend.Share is not null) capabilities.Add(HostShareProtocol.Capability);
         if (backend.Session is IRemoteLogSliceBackend) capabilities.Add(HostProtocol.LogSliceCapability);
         if (options.RequestShutdown is not null) capabilities.Add(HostProtocol.LifecycleCapability);
         return capabilities;
@@ -81,8 +86,9 @@ public sealed class RemoteHostServer(
 
     public async Task ServeAsync(Stream duplex, CancellationToken cancellationToken = default)
     {
-        using var pumps = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var connection = new Connection(this, $"c{Interlocked.Increment(ref _connectionSequence)}", pumps.Token);
+        using var connectionCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var pumps = CancellationTokenSource.CreateLinkedTokenSource(connectionCts.Token);
+        var connection = new Connection(this, $"c{Interlocked.Increment(ref _connectionSequence)}", pumps.Token, connectionCts);
         try
         {
             using (var channel = JsonRpcChannel.Serve(duplex, HostRpcFormatter.CreateJson(EditorProtocolJsonContext.Default),
@@ -92,14 +98,11 @@ public sealed class RemoteHostServer(
                 connection.AttachEditorChannel(channel);
                 // 注册路由后立刻开始服务, 会话快照等自己的域慢慢取, 不占住读循环。
                 await connection.StartIfTrustedAsync().ConfigureAwait(false);
-                using var registration = cancellationToken.Register(() => connection.StopAll());
+                using var registration = connectionCts.Token.Register(() => connection.StopAll());
                 try
                 {
-                    // 等待这条连接自己结束, 同时让宿主的取消也能结束它。
-                    // Completion 只在传输层读到结尾时完成, 而停掉事件泵既不关闭 socket, 也不让对端不再 ping ——
-                    // 监听被取消(宿主下线)时如果只等 Completion, 这里就永远不会返回, 下面 using 里的关闭也就永远轮不到,
-                    // 客户端会一直以为自己连着旧宿主。取消即返回, 关闭交给 using。
-                    await channel.Completion.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    // 等待这条连接自己结束, 同时让宿主的取消或 HostShare 吊销也能立即结束它。
+                    await channel.Completion.WaitAsync(connectionCts.Token).ConfigureAwait(false);
                 }
                 catch (Exception error) when (error is ConnectionLostException or IOException or ObjectDisposedException or OperationCanceledException)
                 {
@@ -109,6 +112,7 @@ public sealed class RemoteHostServer(
         }
         finally
         {
+            connection.DisposeScope();
             try
             {
                 await pumps.CancelAsync().ConfigureAwait(false);
@@ -142,7 +146,7 @@ public sealed class RemoteHostServer(
         Capabilities);
 
     /** 一条连接的处理与推送状态。 */
-    private sealed class Connection(RemoteHostServer server, string id, CancellationToken lifetime) : IHostRpc
+    private sealed class Connection(RemoteHostServer server, string id, CancellationToken lifetime, CancellationTokenSource connectionCts) : IHostRpc
     {
         private readonly KeyedPumps _eventPumps = new(lifetime);
         private readonly KeyedPumps _ptyPumps = new(lifetime);
@@ -151,6 +155,8 @@ public sealed class RemoteHostServer(
 
         /** With a host token every method but hello waits for a successful hello; without one the connection is trusted from the start. */
         private volatile bool _authenticated = !server.RequiresToken;
+        private HostShareConnectionScope? _shareScope;
+        private CancellationTokenRegistration _leaseRevokeReg;
         private bool _stopped;
         private Task? _hostPushes;
         private HostNetworkMethods? _network;
@@ -179,28 +185,32 @@ public sealed class RemoteHostServer(
                 return [];
             List<JsonRpcTarget> targets = [];
             var uploads = Uploads;
-            if (backend.Agent is { } agent) targets.Add(new(RpcTargetMetadata.FromShape<IAgentRpc>(), new HostAgentMethods(agent, EnsureAuthenticated)));
+            if (backend.Agent is { } agent) targets.Add(new(RpcTargetMetadata.FromShape<IAgentRpc>(), new HostAgentMethods(agent, Authorize, SessionCwdFor)));
             if (backend.Pty is { } pty)
-                targets.Add(new(RpcTargetMetadata.FromShape<IPtyRpc>(), new HostPtyMethods(pty, EnsureAuthenticated, (subscriptionId, ptyId) => StartPtyPumpAsync(pty, subscriptionId, ptyId), _ptyPumps.Stop)));
-            if (backend.Files is { } files) targets.Add(new(RpcTargetMetadata.FromShape<IFilesRpc>(), new HostFileMethods(files, uploads, EnsureAuthenticated)));
-            if (backend.Git is { } git) targets.Add(new(RpcTargetMetadata.FromShape<IGitRpc>(), new HostGitMethods(git, EnsureAuthenticated)));
-            if (backend.Notifications is { } notifications) targets.Add(new(RpcTargetMetadata.FromShape<INotificationsRpc>(), new HostNotifyMethods(notifications, EnsureAuthenticated)));
-            if (backend.SessionEditing is { } editing) targets.Add(new(RpcTargetMetadata.FromShape<ISessionEditingRpc>(), new HostSessionEditingMethods(editing, EnsureAuthenticated)));
-            if (backend.Plugins is { } plugins) targets.Add(new(RpcTargetMetadata.FromShape<IPluginsRpc>(), new HostPluginsMethods(plugins, EnsureAuthenticated)));
-        if (backend.Repair is { } repair) targets.Add(new(RpcTargetMetadata.FromShape<IRepairRpc>(), new HostRepairMethods(repair, EnsureAuthenticated)));
+                targets.Add(new(RpcTargetMetadata.FromShape<IPtyRpc>(), new HostPtyMethods(pty, Authorize, (subscriptionId, ptyId) => StartPtyPumpAsync(pty, subscriptionId, ptyId), _ptyPumps.Stop, ptyId => _shareScope?.TrackPty(ptyId))));
+            if (backend.Files is { } files) targets.Add(new(RpcTargetMetadata.FromShape<IFilesRpc>(), new HostFileMethods(files, uploads, Authorize)));
+            if (backend.Git is { } git) targets.Add(new(RpcTargetMetadata.FromShape<IGitRpc>(), new HostGitMethods(git, Authorize)));
+            if (backend.Notifications is { } notifications) targets.Add(new(RpcTargetMetadata.FromShape<INotificationsRpc>(), new HostNotifyMethods(notifications, Authorize)));
+            if (backend.SessionEditing is { } editing) targets.Add(new(RpcTargetMetadata.FromShape<ISessionEditingRpc>(), new HostSessionEditingMethods(editing, Authorize, SessionCwdFor)));
+            if (backend.Plugins is { } plugins) targets.Add(new(RpcTargetMetadata.FromShape<IPluginsRpc>(), new HostPluginsMethods(plugins, Authorize)));
+            if (backend.Repair is { } repair) targets.Add(new(RpcTargetMetadata.FromShape<IRepairRpc>(), new HostRepairMethods(repair, Authorize)));
             if (backend.Panes is { } panes)
             {
-                _panes = new HostPaneMethods(panes, EnsureAuthenticated);
+                _panes = new HostPaneMethods(panes, Authorize);
                 targets.Add(new(RpcTargetMetadata.FromShape<IPaneRpc>(), _panes));
             }
             if (backend.Network is { } network)
             {
-                _network = new HostNetworkMethods(network, EnsureAuthenticated, network as IRemoteNetworkReloadBackend, lifetime);
+                _network = new HostNetworkMethods(network, Authorize, network as IRemoteNetworkReloadBackend, lifetime);
                 targets.Add(new(RpcTargetMetadata.FromShape<INetworkRpc>(), _network));
             }
             if (backend.Editor is { } editor)
             {
-                _editor = new HostEditorMethods(editor, EnsureAuthenticated, id, lifetime);
+                _editor = new HostEditorMethods(editor, Authorize, id, lifetime);
+            }
+            if (backend.Share is { } share)
+            {
+                targets.Add(new(RpcTargetMetadata.FromShape<IHostShareRpc>(), new HostShareMethods(share, Authorize, ScopedShareSpaceDto)));
             }
             return targets;
         }
@@ -208,7 +218,7 @@ public sealed class RemoteHostServer(
         /** 无 token 的 host 从连接建立起就推送; 有 token 的等 hello 通过后再推, 未认证的连接收不到任何请求内容。 */
         public async Task StartIfTrustedAsync()
         {
-            if (_authenticated)
+            if (_authenticated && _shareScope is null)
                 await StartHostPushesAsync().ConfigureAwait(false);
         }
 
@@ -225,6 +235,14 @@ public sealed class RemoteHostServer(
             }
         }
 
+        public void DisposeScope()
+        {
+            _leaseRevokeReg.Dispose();
+            if (_shareScope is not { } scope) return;
+            _shareScope = null;
+            scope.Lease.Dispose();
+        }
+
         public async ValueTask DisposeDomainsAsync()
         {
             // 窗格目录属于发布它的连接: 连接一结束就撤掉, 免得宿主记着一个再也不会更新的窗口。
@@ -235,28 +253,73 @@ public sealed class RemoteHostServer(
 
         private IRemoteHostBackend Backend => server._backend ?? throw new LocalRpcException("this host serves no backend") { ErrorCode = JsonRpcException.InvalidParams };
 
-        /** 除 hello 之外的方法都要先通过握手。 */
-        private void EnsureAuthenticated()
+        /** Single connection-level authorization entrypoint enforcing auth and HostShare lease/capability/path bounds. */
+        private HostShareAccessGrant Authorize(HostShareAccessRequest access)
         {
             if (!_authenticated)
                 throw new LocalRpcException($"call {HostProtocol.MethodHello} with the host token first") { ErrorCode = NotAuthenticated };
+            if (_shareScope is not { } scope)
+                return HostShareAccessGrant.Unscoped;
+            try
+            {
+                return scope.Authorize(access);
+            }
+            catch (UnauthorizedAccessException error)
+            {
+                throw new LocalRpcException(error.Message) { ErrorCode = NotAuthorized };
+            }
         }
 
         public async Task<HostHelloResponse> HelloAsync(HostHelloRequest request, CancellationToken cancellationToken)
         {
+            var versionOk = request.ProtocolVersion == HostProtocol.Version;
+            if (!versionOk)
+                return new HostHelloResponse(false, HostProtocol.Version, HostProtocol.ReleaseVersion, $"protocol version mismatch: client {request.ProtocolVersion}, host {HostProtocol.Version}", server.Capabilities, id);
+            if (request.ShareAuth is { } shareAuth)
+            {
+                var mismatch = TryAuthenticateShareScope(shareAuth, request.ClientName);
+                return new HostHelloResponse(mismatch is null, HostProtocol.Version, HostProtocol.ReleaseVersion, mismatch, server.Capabilities, id);
+            }
             var token = server.Token;
             var tokenOk = token is null
                 || (request.Token is { } presented
                     && CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(presented), Encoding.UTF8.GetBytes(token)));
-            var versionOk = request.ProtocolVersion == HostProtocol.Version;
-            var mismatch = !tokenOk
-                ? "invalid token"
-                : (!versionOk
-                    ? $"protocol version mismatch: client {request.ProtocolVersion}, host {HostProtocol.Version}"
-                    : null);
-            if (mismatch is null)
+            if (tokenOk)
                 await AuthenticateAsync(request.ClientName).ConfigureAwait(false);
-            return new HostHelloResponse(mismatch is null, HostProtocol.Version, HostProtocol.ReleaseVersion, mismatch, server.Capabilities, id);
+            return new HostHelloResponse(tokenOk, HostProtocol.Version, HostProtocol.ReleaseVersion, tokenOk ? null : "invalid token", server.Capabilities, id);
+        }
+
+        private string? TryAuthenticateShareScope(HostShareHelloAuth auth, string? clientName)
+        {
+            var share = server._backend?.Share;
+            var runtime = share?.Control?.Current;
+            if (runtime is null)
+                return "HostShare is disabled or stopped; enable with `dsharp host share enable` or set `host_share.enabled: true`.";
+            try
+            {
+                var authorized = runtime.AuthenticateHello(auth, clientName, lifetime);
+                var guard = new HostShareGuard(runtime.Store, () => share!.ReadPermissionRules() ?? new());
+                _shareScope = new(runtime, guard, authorized);
+                _leaseRevokeReg = authorized.Lease.Token.Register(OnShareLeaseRevoked);
+                _clientName = string.IsNullOrWhiteSpace(clientName) ? authorized.Member.NodeId[..12] : clientName;
+                _authenticated = true;
+                return null;
+            }
+            catch (Exception error) when (error is UnauthorizedAccessException or FormatException or ArgumentException or KeyNotFoundException or InvalidOperationException)
+            {
+                return error.Message;
+            }
+        }
+
+        private void OnShareLeaseRevoked()
+        {
+            StopAll();
+            if (_shareScope is { } scope && server._backend?.Pty is { } pty)
+            {
+                foreach (var ptyId in scope.TrackedPtyIds())
+                    _ = pty.StopPtyAsync(ptyId, CancellationToken.None);
+            }
+            try { _ = connectionCts.CancelAsync(); } catch (ObjectDisposedException) { }
         }
 
         private async Task AuthenticateAsync(string? clientName)
@@ -266,6 +329,32 @@ public sealed class RemoteHostServer(
                 return;
             await StartHostPushesAsync().ConfigureAwait(false);
             _authenticated = true;
+        }
+
+        private string? SessionCwdFor(string sessionId)
+            => server._backend?.Sessions.Get(sessionId)?.Cwd;
+
+        private HostShareSpaceDto? ScopedShareSpaceDto()
+        {
+            if (_shareScope is not { } scope) return null;
+            var space = server._backend?.Share?.Control?.Store.GetSpace(scope.Space.SpaceId) ?? scope.Space;
+            return new(
+                space.SpaceId, space.Name, space.OwnerNodeId, space.Generation, space.ChainHash,
+                [.. space.Members.Select(m => new HostShareMemberDto(m.NodeId, m.Capabilities.ToString(), m.ExposedRoots, m.ExpiresAtUtc))],
+                space.PrevChainHash, space.OwnerSignature);
+        }
+
+        private async Task<HostShareAccessGrant> AuthorizeSessionAsync(string sessionId, CancellationToken cancellationToken)
+        {
+            if (_shareScope is null)
+                return Authorize(new(HostShareCapabilities.Agent));
+            var cwd = SessionCwdFor(sessionId);
+            if (cwd is null)
+            {
+                var sessions = await Backend.Session.ListSessionsAsync(cancellationToken).ConfigureAwait(false);
+                cwd = sessions.FirstOrDefault(s => string.Equals(s.Id, sessionId, StringComparison.Ordinal))?.Cwd;
+            }
+            return Authorize(new(HostShareCapabilities.Agent, SessionCwd: cwd ?? ""));
         }
 
         public Task<long> PingAsync(CancellationToken cancellationToken)
@@ -287,25 +376,26 @@ public sealed class RemoteHostServer(
 
         public async Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken)
         {
-            EnsureAuthenticated();
-            return await Backend.Session.ListSessionsAsync(cancellationToken).ConfigureAwait(false);
+            var grant = Authorize(new(HostShareCapabilities.Agent));
+            var list = await Backend.Session.ListSessionsAsync(cancellationToken).ConfigureAwait(false);
+            return grant.IsScoped && _shareScope is { } scope ? [.. list.Where(s => scope.IsPathAllowed(s.Cwd))] : list;
         }
 
         public async Task<RemoteSessionSummary> CreateSessionAsync(RemoteSessionCreateRequest request, CancellationToken cancellationToken)
         {
-            EnsureAuthenticated();
-            return await Backend.Session.CreateSessionAsync(request.Cwd, request.Route, request.Provider, cancellationToken).ConfigureAwait(false);
+            var grant = Authorize(new(HostShareCapabilities.Agent, Path: request.Cwd, Intent: "write"));
+            return await Backend.Session.CreateSessionAsync(grant.ResolvedPath ?? request.Cwd, request.Route, request.Provider, cancellationToken).ConfigureAwait(false);
         }
 
         public async Task<RemoteSessionSummary> ResumeSessionAsync(RemoteSessionRef request, CancellationToken cancellationToken)
         {
-            EnsureAuthenticated();
+            _ = await AuthorizeSessionAsync(request.SessionId, cancellationToken).ConfigureAwait(false);
             return await Backend.Session.ResumeSessionAsync(request.SessionId, request.Route, request.Provider, cancellationToken).ConfigureAwait(false);
         }
 
         public async Task<RemoteSubscriptionRef> SubscribeAsync(RemoteSubscribeRequest request, CancellationToken cancellationToken)
         {
-            EnsureAuthenticated();
+            _ = await AuthorizeSessionAsync(request.SessionId, cancellationToken).ConfigureAwait(false);
             var backend = Backend;
             await _eventPumps.StartAsync(request.SubscriptionId,
                 token => backend.Session.SubscribeAsync(request.SessionId, request.FromSeq, token),
@@ -315,28 +405,28 @@ public sealed class RemoteHostServer(
 
         public Task<bool> UnsubscribeAsync(RemoteSubscriptionRef request, CancellationToken cancellationToken)
         {
-            EnsureAuthenticated();
+            _ = Authorize(new(HostShareCapabilities.Agent));
             _eventPumps.Stop(request.SubscriptionId);
             return Task.FromResult(true);
         }
 
         public async Task<bool> SendMessageAsync(RemoteMessageRequest request, CancellationToken cancellationToken)
         {
-            EnsureAuthenticated();
+            _ = await AuthorizeSessionAsync(request.SessionId, cancellationToken).ConfigureAwait(false);
             await Backend.Session.SendMessageAsync(request.SessionId, request.Text, request.Images ?? [], cancellationToken).ConfigureAwait(false);
             return true;
         }
 
         public async Task<bool> InterruptAsync(RemoteSessionRef request, CancellationToken cancellationToken)
         {
-            EnsureAuthenticated();
+            _ = await AuthorizeSessionAsync(request.SessionId, cancellationToken).ConfigureAwait(false);
             await Backend.Session.InterruptAsync(request.SessionId, cancellationToken).ConfigureAwait(false);
             return true;
         }
 
         public async Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(RemoteSessionSnapshotRequest request, CancellationToken cancellationToken)
         {
-            EnsureAuthenticated();
+            _ = await AuthorizeSessionAsync(request.SessionId, cancellationToken).ConfigureAwait(false);
             var backend = Backend;
             var snapshot = await backend.Session
                 .GetSessionSnapshotAsync(request.SessionId, request.FromEvent, request.MaxEvents, cancellationToken)
@@ -349,42 +439,64 @@ public sealed class RemoteHostServer(
         }
 
         /** 日志字节切片: 只是把范围交给后端按帧切字节, 不做任何物化/序列化。 */
-        public Task<RemoteLogSlice> GetSessionLogSliceAsync(RemoteLogSliceRequest request, CancellationToken cancellationToken)
+        public async Task<RemoteLogSlice> GetSessionLogSliceAsync(RemoteLogSliceRequest request, CancellationToken cancellationToken)
         {
-            EnsureAuthenticated();
+            _ = await AuthorizeSessionAsync(request.SessionId, cancellationToken).ConfigureAwait(false);
             if (Backend.Session is not IRemoteLogSliceBackend slices)
                 throw new InvalidOperationException($"session history is not served as bytes: {request.SessionId}");
-            return slices.GetSessionLogSliceAsync(request.SessionId, request.FromEvent, request.MaxEvents, cancellationToken);
+            return await slices.GetSessionLogSliceAsync(request.SessionId, request.FromEvent, request.MaxEvents, cancellationToken).ConfigureAwait(false);
         }
 
         public async Task<IReadOnlyList<string>> ListToolsAsync(RemoteSessionRef request, CancellationToken cancellationToken)
         {
-            EnsureAuthenticated();
+            _ = await AuthorizeSessionAsync(request.SessionId, cancellationToken).ConfigureAwait(false);
             return await Backend.Session.ListToolsAsync(request.SessionId, cancellationToken).ConfigureAwait(false);
         }
 
         public Task<IReadOnlyList<RemoteSessionSummary>> ListRegistryAsync(CancellationToken cancellationToken)
         {
-            EnsureAuthenticated();
-            return Task.FromResult(Backend.Sessions.List());
+            var grant = Authorize(new(HostShareCapabilities.Agent));
+            var list = Backend.Sessions.List();
+            return Task.FromResult<IReadOnlyList<RemoteSessionSummary>>(grant.IsScoped && _shareScope is { } scope ? [.. list.Where(s => scope.IsPathAllowed(s.Cwd))] : list);
         }
 
         public Task<RemotePendingList> ListPendingAsync(CancellationToken cancellationToken)
         {
-            EnsureAuthenticated();
-            return Task.FromResult(Backend.Pending.List());
+            var grant = Authorize(new(HostShareCapabilities.Agent));
+            var pending = Backend.Pending.List();
+            if (!grant.IsScoped || _shareScope is not { } scope)
+                return Task.FromResult(pending);
+            return Task.FromResult(new RemotePendingList(
+                [.. pending.Approvals.Where(a => scope.IsPathAllowed(SessionCwdFor(a.SessionId)))],
+                [.. pending.Questions.Where(q => scope.IsPathAllowed(SessionCwdFor(q.SessionId)))]));
         }
 
-        public Task<bool> RespondApprovalAsync(RemoteApprovalResponse request, CancellationToken cancellationToken)
+        public async Task<bool> RespondApprovalAsync(RemoteApprovalResponse request, CancellationToken cancellationToken)
         {
-            EnsureAuthenticated();
-            return Task.FromResult(Backend.Pending.RespondApproval(request, Resolver));
+            if (_shareScope is not null)
+            {
+                var sessionId = Backend.Pending.List().Approvals.FirstOrDefault(a => string.Equals(a.RequestId, request.RequestId, StringComparison.Ordinal))?.SessionId ?? "";
+                _ = await AuthorizeSessionAsync(sessionId, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                _ = Authorize(new(HostShareCapabilities.Agent));
+            }
+            return Backend.Pending.RespondApproval(request, Resolver);
         }
 
-        public Task<bool> RespondQuestionAsync(RemoteQuestionResponse request, CancellationToken cancellationToken)
+        public async Task<bool> RespondQuestionAsync(RemoteQuestionResponse request, CancellationToken cancellationToken)
         {
-            EnsureAuthenticated();
-            return Task.FromResult(Backend.Pending.RespondQuestion(request, Resolver));
+            if (_shareScope is not null)
+            {
+                var sessionId = Backend.Pending.List().Questions.FirstOrDefault(q => string.Equals(q.RequestId, request.RequestId, StringComparison.Ordinal))?.SessionId ?? "";
+                _ = await AuthorizeSessionAsync(sessionId, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                _ = Authorize(new(HostShareCapabilities.Agent));
+            }
+            return Backend.Pending.RespondQuestion(request, Resolver);
         }
 
         private Task StartPtyPumpAsync(IRemotePtyBackend backend, string subscriptionId, string ptyId)
