@@ -992,4 +992,22 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
     }
 
     private long NowMs() => _clock.GetUtcNow().ToUnixTimeMilliseconds();
+
+    private sealed class BoundedSet<T>(int maxEntries, IEqualityComparer<T>? comparer = null) where T : notnull
+    {
+        private readonly HashSet<T> _set = new(comparer);
+        private readonly Queue<T> _order = new();
+
+        public bool Contains(T item) => _set.Contains(item);
+
+        public bool Add(T item)
+        {
+            if (!_set.Add(item))
+                return false;
+            _order.Enqueue(item);
+            while (_set.Count > maxEntries && _order.Count > 0)
+                _set.Remove(_order.Dequeue());
+            return true;
+        }
+    }
 }

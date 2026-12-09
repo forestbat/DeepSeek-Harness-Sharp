@@ -37,6 +37,8 @@ public sealed class CollabAndDiscoveryTests
 
         public AgentProfile? Get(AgentId id) => _profiles.GetValueOrDefault(id);
 
+        public AgentProfile? FindBySession(SessionId sessionId) => _profiles.Values.FirstOrDefault(p => p.ActiveSessionId == sessionId || p.SessionIds.Contains(sessionId));
+
         public IReadOnlyList<AgentProfile> List() => _profiles.Values.ToList();
 
         public void Save(AgentProfile profile) => _profiles[profile.AgentId] = profile;

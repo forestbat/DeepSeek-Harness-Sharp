@@ -22,3 +22,85 @@ internal static class CollabStorage
         return builder.Length > 0 ? builder.ToString() : "default";
     }
 }
+
+/** Coordinates monotonically versioned snapshot flushing so stale writers never overwrite newer state. */
+internal sealed class RevisionSnapshotPersister<T> : IDisposable
+    where T : class
+{
+    private readonly Lock _revGate = new();
+    private readonly SemaphoreSlim _persistLock = new(1, 1);
+    private long _currentRevision;
+    private long _persistedRevision;
+
+    public long MarkDirty()
+    {
+        lock (_revGate)
+            return ++_currentRevision;
+    }
+
+    public void FlushSync(
+        long targetRevision,
+        string? path,
+        Func<T?> captureSnapshot,
+        Action<string, T> write)
+    {
+        if (path is null)
+            return;
+        _persistLock.Wait();
+        try
+        {
+            if (PendingRevision(targetRevision) is not { } rev || captureSnapshot() is not { } snapshot)
+                return;
+            write(path, snapshot);
+            MarkPersisted(rev);
+        }
+        finally
+        {
+            _persistLock.Release();
+        }
+    }
+
+    public async Task FlushAsync(
+        long targetRevision,
+        string? path,
+        Func<T?> captureSnapshot,
+        Func<string, T, CancellationToken, Task> writeAsync,
+        CancellationToken cancellationToken)
+    {
+        if (path is null)
+            return;
+        await _persistLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (PendingRevision(targetRevision) is not { } rev || captureSnapshot() is not { } snapshot)
+                return;
+            await writeAsync(path, snapshot, cancellationToken).ConfigureAwait(false);
+            MarkPersisted(rev);
+        }
+        finally
+        {
+            _persistLock.Release();
+        }
+    }
+
+    public void Dispose() => _persistLock.Dispose();
+
+    private long? PendingRevision(long targetRevision)
+    {
+        lock (_revGate)
+        {
+            return _persistedRevision < targetRevision && _persistedRevision < _currentRevision
+                ? _currentRevision
+                : null;
+        }
+    }
+
+    private void MarkPersisted(long revision)
+    {
+        lock (_revGate)
+        {
+            if (revision > _persistedRevision)
+                _persistedRevision = revision;
+        }
+    }
+}

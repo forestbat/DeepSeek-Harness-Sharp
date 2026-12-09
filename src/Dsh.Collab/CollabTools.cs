@@ -4,7 +4,6 @@ using Dsh.Agent;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Runtime;
-using static Dsh.Agent.ToolArgHelper;
 
 namespace Dsh.Collab;
 
@@ -351,5 +350,55 @@ public static class CollabTools
             return new MessagePrincipal(PrincipalKind.Human, agent.AgentId.Value, agent.AgentId.Value);
         return new MessagePrincipal(PrincipalKind.Human, "owner", "owner");
     }
+
+    private static string RequireString(JsonElement args, string name)
+        => OptionalString(args, name)
+            ?? throw new ArgumentException($"\"{name}\" must be a non-empty string");
+
+    private static string? OptionalString(JsonElement args, string name)
+        => args.ValueKind == JsonValueKind.Object
+            && args.TryGetProperty(name, out var prop)
+            && prop.ValueKind == JsonValueKind.String
+            && prop.GetString() is { Length: > 0 } value
+            ? value
+            : null;
+
+    private static bool BoolOr(JsonElement args, string name, bool fallback)
+        => args.ValueKind == JsonValueKind.Object
+            && args.TryGetProperty(name, out var prop)
+            && prop.ValueKind is JsonValueKind.True or JsonValueKind.False
+            ? prop.GetBoolean()
+            : fallback;
+
+    private static int? IntOr(JsonElement args, string name)
+        => args.ValueKind == JsonValueKind.Object
+            && args.TryGetProperty(name, out var prop)
+            && prop.ValueKind == JsonValueKind.Number
+            ? prop.GetInt32()
+            : null;
+
+    private static long? LongOr(JsonElement args, string name)
+        => args.ValueKind == JsonValueKind.Object
+            && args.TryGetProperty(name, out var prop)
+            && prop.ValueKind == JsonValueKind.Number
+            ? prop.GetInt64()
+            : null;
+
+    private static JsonObject ObjectSchema(string[] required, JsonObject properties)
+    {
+        var requiredArray = new JsonArray();
+        foreach (var item in required)
+            requiredArray.Add(item);
+        return new JsonObject
+        {
+            ["type"] = "object",
+            ["additionalProperties"] = false,
+            ["required"] = requiredArray,
+            ["properties"] = properties,
+        };
+    }
+
+    private static ToolOutputDefinition ObjectOutput(Func<JsonElement, string> summarize)
+        => new(new JsonObject { ["type"] = "object" }, (_, value) => [new TextBlock(summarize(value))]);
 
 }
