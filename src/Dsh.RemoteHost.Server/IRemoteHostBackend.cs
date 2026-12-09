@@ -116,7 +116,6 @@ public interface IRemoteEditorBackend
     HostPathPolicy? Paths => null;
 }
 
-<<<<<<< HEAD
 public interface IRemoteShareBackend
 {
     Task<HostShareStatusDto> StatusAsync(CancellationToken cancellationToken);
@@ -131,7 +130,8 @@ public interface IRemoteShareBackend
     Task<HostShareRevokeResult> RevokeAllAsync(HostShareRevokeAllRequest request, CancellationToken cancellationToken);
     Share.HostShareControl? Control => null;
     Dsh.Runtime.PermissionRules? ReadPermissionRules() => null;
-=======
+}
+
 public interface IRemoteSoftwareBackend
 {
     Task<RemoteSoftwareEnsureResult> EnsureAsync(bool installIfMissing, Action<string>? progress, CancellationToken cancellationToken);
@@ -140,7 +140,6 @@ public interface IRemoteSoftwareBackend
     Task<RemoteSoftwareRunResult> RunAsync(string runId, string operation, IReadOnlyList<string> items, bool force, Action<RemoteSoftwareEvent>? onEvent, CancellationToken cancellationToken);
     Task<bool> CancelAsync(string runId, CancellationToken cancellationToken);
     Task<RemoteSoftwareExplain> ExplainAsync(string itemId, CancellationToken cancellationToken);
->>>>>>> 8691589a (feat(remotehost,host): wire software domain RPC contracts, server, client, and host backend)
 }
 
 
