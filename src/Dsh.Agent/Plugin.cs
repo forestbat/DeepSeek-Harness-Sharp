@@ -36,7 +36,7 @@ public sealed class Plugin(string packageName) : IDshPlugin
         _ = new AgentMessageBus(ctx);
         _ = new AgentExecutionRouter(ctx);
         var tools = AgentCoordinationTools.Register(ctx);
-        return new DisposableBundle(tools, manager);
+        return new DisposeBag(tools, manager);
     }
 
     private static ISessionPersistence PersistenceOf(Context ctx)
@@ -74,13 +74,4 @@ public sealed class Plugin(string packageName) : IDshPlugin
             int value => value,
             _ => null,
         };
-
-    private sealed class DisposableBundle(params IDisposable[] disposables) : IDisposable
-    {
-        public void Dispose()
-        {
-            foreach (var disposable in disposables)
-                disposable.Dispose();
-        }
-    }
 }

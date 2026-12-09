@@ -134,6 +134,9 @@ public interface IOfflineMailboxStore
 
     /// <summary>Removes a specific queued envelope by identifier for the target agent.</summary>
     bool Remove(AgentId agentId, string envelopeId);
+
+    /// <summary>Removes multiple queued envelopes in one batch for the target agent.</summary>
+    int RemoveRange(AgentId agentId, IReadOnlyCollection<string> envelopeIds);
 }
 
 public interface IAgentMessageBus

@@ -1,9 +1,10 @@
+using System.Text.Json;
 using Dsh.Core;
 using Dsh.Runtime;
 
 namespace Dsh.Persistence;
 
-/** Persists queued offline envelopes per agent under `<home>/agents/mailbox/<agentId>.json` with idempotency deduplication, max-age pruning, and bounded queue capacity. */
+/** Persists offline envelopes per agent using a compacted `<id>.json` snapshot paired with an append-only `<id>.jsonl` delta log. */
 public sealed class JsonOfflineMailboxStore : Service, IOfflineMailboxStore
 {
     public const int DefaultMaxEnvelopesPerAgent = IOfflineMailboxStore.DefaultMaxEnvelopesPerAgent;
@@ -11,13 +12,21 @@ public sealed class JsonOfflineMailboxStore : Service, IOfflineMailboxStore
 
     private const string MailboxDirectoryName = "mailbox";
 
+    private sealed class AgentMailboxEntry(string snapshotPath, string deltaPath)
+    {
+        public StampedJsonFile<List<AgentEnvelope>> Snapshot { get; } =
+            new(snapshotPath, DshPersistenceJsonContext.Default.ListAgentEnvelope, static () => []);
+        public string DeltaPath { get; } = deltaPath;
+        public FileStatStamp DeltaStamp { get; set; } = FileStatStamp.Missing;
+        public List<AgentEnvelope> Queue { get; set; } = [];
+    }
+
     private readonly Lock _gate = new();
     private readonly string _mailboxDir;
     private readonly int _maxEnvelopesPerAgent;
     private readonly long _maxEnvelopeAgeMs;
     private readonly TimeProvider _time;
-    private readonly Dictionary<AgentId, List<AgentEnvelope>> _mailboxes = [];
-    private readonly Dictionary<AgentId, FileStatStamp> _lastStamps = [];
+    private readonly Dictionary<AgentId, AgentMailboxEntry> _entries = [];
 
     public JsonOfflineMailboxStore(
         Context ctx,
@@ -46,24 +55,19 @@ public sealed class JsonOfflineMailboxStore : Service, IOfflineMailboxStore
         {
             var nowMs = _time.GetUtcNow().ToUnixTimeMilliseconds();
             var normalized = envelope.CreatedAt > 0 ? envelope : envelope with { CreatedAt = nowMs };
-            var path = PathFor(normalized.TargetAgentId);
-            using var fileLock = OwnerOnlyAtomicFile.AcquireLock(path);
-            var queue = GetOrReloadForWriteLocked(normalized.TargetAgentId, path);
-            var pruned = PruneExpiredLocked(queue, nowMs);
-            if (IsDuplicate(queue, normalized))
-            {
-                if (pruned > 0)
-                    PersistLocked(normalized.TargetAgentId, path, queue);
+            var entry = EntryForLocked(normalized.TargetAgentId);
+            using var fileLock = entry.Snapshot.AcquireLock();
+            ReloadIfStaleLocked(entry);
+            var pruned = PruneExpiredLocked(entry.Queue, nowMs);
+            if (pruned > 0)
+                CompactLocked(entry);
+            if (IsDuplicate(entry.Queue, normalized))
                 return OfflineMailboxEnqueueStatus.Duplicate;
-            }
-            if (queue.Count >= _maxEnvelopesPerAgent)
-            {
-                if (pruned > 0)
-                    PersistLocked(normalized.TargetAgentId, path, queue);
+            if (entry.Queue.Count >= _maxEnvelopesPerAgent)
                 return OfflineMailboxEnqueueStatus.QuotaExceeded;
-            }
-            queue.Add(normalized);
-            PersistLocked(normalized.TargetAgentId, path, queue);
+            entry.Queue.Add(normalized);
+            OwnerOnlyAtomicFile.AppendJsonLine(entry.DeltaPath, normalized, DshPersistenceJsonContext.Default.AgentEnvelope);
+            entry.DeltaStamp = OwnerOnlyAtomicFile.ReadStatStamp(entry.DeltaPath);
             return OfflineMailboxEnqueueStatus.Enqueued;
         }
     }
@@ -73,31 +77,28 @@ public sealed class JsonOfflineMailboxStore : Service, IOfflineMailboxStore
         lock (_gate)
         {
             var nowMs = _time.GetUtcNow().ToUnixTimeMilliseconds();
-            var path = PathFor(agentId);
-            var current = OwnerOnlyAtomicFile.ReadStatStamp(path);
-            if (_lastStamps.TryGetValue(agentId, out var cachedStamp)
-                && cachedStamp == current
-                && _mailboxes.TryGetValue(agentId, out var cached))
+            var entry = EntryForLocked(agentId);
+            if (IsCacheCurrentLocked(entry))
             {
-                if (cached.Count == 0)
+                if (entry.Queue.Count == 0)
                     return [];
-                if (!HasExpired(cached, nowMs))
-                    return [.. cached];
+                if (!HasExpired(entry.Queue, nowMs))
+                    return [.. entry.Queue];
             }
 
-            if (!current.Exists)
+            if (!entry.Snapshot.ReadDiskStamp().Exists && !OwnerOnlyAtomicFile.ReadStatStamp(entry.DeltaPath).Exists)
             {
-                List<AgentEnvelope> empty = [];
-                _mailboxes[agentId] = empty;
-                _lastStamps[agentId] = FileStatStamp.Missing;
+                entry.Queue.Clear();
+                entry.Snapshot.MarkMissing();
+                entry.DeltaStamp = FileStatStamp.Missing;
                 return [];
             }
 
-            using var fileLock = OwnerOnlyAtomicFile.AcquireLock(path);
-            var loaded = ReloadLocked(agentId, path);
-            if (PruneExpiredLocked(loaded, nowMs) > 0)
-                PersistLocked(agentId, path, loaded);
-            return loaded.Count > 0 ? [.. loaded] : [];
+            using var fileLock = entry.Snapshot.AcquireLock(createDirectory: false);
+            ReloadIfStaleLocked(entry);
+            if (PruneExpiredLocked(entry.Queue, nowMs) > 0)
+                CompactLocked(entry);
+            return entry.Queue.Count > 0 ? [.. entry.Queue] : [];
         }
     }
 
@@ -106,23 +107,27 @@ public sealed class JsonOfflineMailboxStore : Service, IOfflineMailboxStore
         lock (_gate)
         {
             var nowMs = _time.GetUtcNow().ToUnixTimeMilliseconds();
-            var path = PathFor(agentId);
-            var current = OwnerOnlyAtomicFile.ReadStatStamp(path);
-            if (!current.Exists && _lastStamps.TryGetValue(agentId, out var cachedStamp) && cachedStamp == FileStatStamp.Missing)
-                return [];
-
-            using var fileLock = OwnerOnlyAtomicFile.AcquireLock(path);
-            var queue = GetOrReloadForWriteLocked(agentId, path);
-            var pruned = PruneExpiredLocked(queue, nowMs);
-            if (queue.Count == 0)
+            var entry = EntryForLocked(agentId);
+            if (!entry.Snapshot.ReadDiskStamp().Exists
+                && !OwnerOnlyAtomicFile.ReadStatStamp(entry.DeltaPath).Exists
+                && entry.Snapshot.LastStamp == FileStatStamp.Missing
+                && entry.DeltaStamp == FileStatStamp.Missing)
             {
-                if (pruned > 0)
-                    PersistLocked(agentId, path, queue);
                 return [];
             }
-            List<AgentEnvelope> drained = [.. queue];
-            queue.Clear();
-            PersistLocked(agentId, path, queue);
+
+            using var fileLock = entry.Snapshot.AcquireLock();
+            ReloadIfStaleLocked(entry);
+            var pruned = PruneExpiredLocked(entry.Queue, nowMs);
+            if (entry.Queue.Count == 0)
+            {
+                if (pruned > 0)
+                    CompactLocked(entry);
+                return [];
+            }
+            List<AgentEnvelope> drained = [.. entry.Queue];
+            entry.Queue.Clear();
+            CompactLocked(entry);
             return drained;
         }
     }
@@ -130,54 +135,87 @@ public sealed class JsonOfflineMailboxStore : Service, IOfflineMailboxStore
     public bool Remove(AgentId agentId, string envelopeId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(envelopeId);
+        return RemoveWhere(agentId, item => string.Equals(item.EnvelopeId, envelopeId, StringComparison.Ordinal)) > 0;
+    }
+
+    public int RemoveRange(AgentId agentId, IReadOnlyCollection<string> envelopeIds)
+    {
+        ArgumentNullException.ThrowIfNull(envelopeIds);
+        if (envelopeIds.Count == 0)
+            return 0;
+        var targets = envelopeIds as HashSet<string> ?? new HashSet<string>(envelopeIds, StringComparer.Ordinal);
+        return RemoveWhere(agentId, item => targets.Contains(item.EnvelopeId));
+    }
+
+    private int RemoveWhere(AgentId agentId, Predicate<AgentEnvelope> match)
+    {
         lock (_gate)
         {
-            var path = PathFor(agentId);
-            using var fileLock = OwnerOnlyAtomicFile.AcquireLock(path);
-            var queue = GetOrReloadForWriteLocked(agentId, path);
-            var removed = queue.RemoveAll(item => string.Equals(item.EnvelopeId, envelopeId, StringComparison.Ordinal));
-            if (removed == 0)
-                return false;
-            PersistLocked(agentId, path, queue);
-            return true;
+            var nowMs = _time.GetUtcNow().ToUnixTimeMilliseconds();
+            var entry = EntryForLocked(agentId);
+            using var fileLock = entry.Snapshot.AcquireLock();
+            ReloadIfStaleLocked(entry);
+            var pruned = PruneExpiredLocked(entry.Queue, nowMs);
+            var removed = entry.Queue.RemoveAll(match);
+            if (removed > 0 || pruned > 0)
+                CompactLocked(entry);
+            return removed;
         }
     }
 
-    private List<AgentEnvelope> GetOrReloadForWriteLocked(AgentId agentId, string path)
+    private AgentMailboxEntry EntryForLocked(AgentId agentId)
     {
-        var current = OwnerOnlyAtomicFile.ReadStatStamp(path);
-        if (_lastStamps.TryGetValue(agentId, out var cachedStamp)
-            && cachedStamp == current
-            && _mailboxes.TryGetValue(agentId, out var cached))
+        if (_entries.TryGetValue(agentId, out var existing))
+            return existing;
+        var stem = JsonlLayout.EncodeSegment(agentId.Value);
+        var created = new AgentMailboxEntry(
+            Path.Combine(_mailboxDir, $"{stem}.json"),
+            Path.Combine(_mailboxDir, $"{stem}.jsonl"));
+        _entries[agentId] = created;
+        return created;
+    }
+
+    private static bool IsCacheCurrentLocked(AgentMailboxEntry entry)
+        => entry.Snapshot.MatchesDiskStamp()
+            && entry.DeltaStamp == OwnerOnlyAtomicFile.ReadStatStamp(entry.DeltaPath);
+
+    private static void ReloadIfStaleLocked(AgentMailboxEntry entry)
+    {
+        if (IsCacheCurrentLocked(entry))
+            return;
+        var queue = entry.Snapshot.ReloadFromDisk();
+        var (deltaText, deltaStamp) = OwnerOnlyAtomicFile.ReadTextWithVerifiedStamp(entry.DeltaPath);
+        if (deltaText is { Length: > 0 })
         {
-            return cached;
+            foreach (var rawLine in deltaText.Split('\n'))
+            {
+                var line = rawLine.Trim();
+                if (line.Length == 0)
+                    continue;
+                if (JsonSerializer.Deserialize(line, DshPersistenceJsonContext.Default.AgentEnvelope) is { } envelope
+                    && !IsDuplicate(queue, envelope))
+                {
+                    queue.Add(envelope);
+                }
+            }
         }
-        return ReloadLocked(agentId, path);
+        entry.Queue = queue;
+        entry.DeltaStamp = deltaStamp;
     }
 
-    private List<AgentEnvelope> ReloadLocked(AgentId agentId, string path)
+    private static void CompactLocked(AgentMailboxEntry entry)
     {
-        var (loaded, stamp) = OwnerOnlyAtomicFile.ReadJsonWithVerifiedStamp(path, DshPersistenceJsonContext.Default.ListAgentEnvelope);
-        var queue = loaded ?? [];
-        _mailboxes[agentId] = queue;
-        _lastStamps[agentId] = stamp;
-        return queue;
-    }
-
-    private void PersistLocked(AgentId agentId, string path, List<AgentEnvelope> queue)
-    {
-        if (queue.Count == 0)
+        if (entry.Queue.Count == 0)
         {
-            OwnerOnlyAtomicFile.TryDelete(path);
-            _lastStamps[agentId] = FileStatStamp.Missing;
+            OwnerOnlyAtomicFile.TryDelete(entry.DeltaPath);
+            entry.DeltaStamp = FileStatStamp.Missing;
+            entry.Snapshot.Delete();
             return;
         }
-        OwnerOnlyAtomicFile.WriteJson(path, queue, DshPersistenceJsonContext.Default.ListAgentEnvelope);
-        _lastStamps[agentId] = OwnerOnlyAtomicFile.ReadStatStamp(path);
+        entry.Snapshot.Write(entry.Queue);
+        OwnerOnlyAtomicFile.TryDelete(entry.DeltaPath);
+        entry.DeltaStamp = FileStatStamp.Missing;
     }
-
-    private string PathFor(AgentId agentId)
-        => Path.Combine(_mailboxDir, $"{JsonlLayout.EncodeSegment(agentId.Value)}.json");
 
     private static bool IsDuplicate(List<AgentEnvelope> queue, AgentEnvelope incoming)
     {

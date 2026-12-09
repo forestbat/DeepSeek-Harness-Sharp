@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Globalization;
 using System.Text;
 
@@ -52,7 +51,6 @@ public static class HttpRequestReader
     public const int MaxBodyBytes = 4 * 1024;
 
     private const int MaxHeaderLines = 100;
-    private const int IncrementalReadChunkBytes = 64 * 1024;
 
     private static readonly byte[] HeadTerminator = "\r\n\r\n"u8.ToArray();
     private static readonly byte[] ContinueResponse = "HTTP/1.1 100 Continue\r\n\r\n"u8.ToArray();
@@ -142,32 +140,13 @@ public static class HttpRequestReader
         int length,
         CancellationToken cancellationToken)
     {
-        using var body = new MemoryStream(Math.Min(length, IncrementalReadChunkBytes));
+        var body = new byte[length];
         var copied = Math.Min(length, initialBody.Length);
         if (copied > 0)
-            body.Write(initialBody.Span[..copied]);
-        var remaining = length - copied;
-        if (remaining > 0)
-        {
-            var chunk = ArrayPool<byte>.Shared.Rent(Math.Min(remaining, IncrementalReadChunkBytes));
-            try
-            {
-                while (remaining > 0)
-                {
-                    var toRead = Math.Min(remaining, chunk.Length);
-                    var read = await stream.ReadAsync(chunk.AsMemory(0, toRead), cancellationToken).ConfigureAwait(false);
-                    if (read == 0)
-                        throw new EndOfStreamException("connection closed inside the request body");
-                    body.Write(chunk, 0, read);
-                    remaining -= read;
-                }
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(chunk);
-            }
-        }
-        return body.ToArray();
+            initialBody.Span[..copied].CopyTo(body);
+        if (copied < length)
+            await stream.ReadExactlyAsync(body.AsMemory(copied), cancellationToken).ConfigureAwait(false);
+        return body;
     }
 
     private static (string Method, string Path, string Query) ParseRequestLine(string line)

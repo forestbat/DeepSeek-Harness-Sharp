@@ -185,7 +185,32 @@ public sealed class AgentRegistry(Context ctx) : Service(ctx, ServiceName)
                 else
                     _byAgent[agent.AgentId] = updated;
             }
-            Volatile.Write(ref _orderedAgents, [.. _orderedAgents.Where(existing => !ReferenceEquals(existing, agent))]);
+            var current = _orderedAgents;
+            var removeIndex = -1;
+            for (var index = 0; index < current.Length; index++)
+            {
+                if (ReferenceEquals(current[index], agent))
+                {
+                    removeIndex = index;
+                    break;
+                }
+            }
+            if (removeIndex >= 0)
+            {
+                if (current.Length == 1)
+                {
+                    Volatile.Write(ref _orderedAgents, []);
+                }
+                else
+                {
+                    var next = new IAgent[current.Length - 1];
+                    if (removeIndex > 0)
+                        Array.Copy(current, 0, next, 0, removeIndex);
+                    if (removeIndex + 1 < current.Length)
+                        Array.Copy(current, removeIndex + 1, next, removeIndex, current.Length - removeIndex - 1);
+                    Volatile.Write(ref _orderedAgents, next);
+                }
+            }
         }
         Ctx.Emit(new AgentDisposedNotification(agent));
     }

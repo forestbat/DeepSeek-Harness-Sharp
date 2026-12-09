@@ -143,7 +143,7 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
             Assert.Equal(AgentDeliveryStatus.DeliveredLive, delivery.Status);
 
             var loopAgent = Assert.IsType<AgentLoopAgent>(live);
-            var queued = Assert.Single(loopAgent.Inbox.NextTurn);
+            var queued = Assert.Single(loopAgent.Inbox.SnapshotPending());
             Assert.Equal(MessageTrustLevel.ExternalAgent, loopAgent.Inbox.PeekAttribution(queued.Id)?.TrustLevel);
 
             // Cancel with keepInbox: false should still preserve retained BackgroundResultNotice attributions when Clear keeps items.
@@ -191,7 +191,7 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
 
             var resumed = await restarted.Agents.Resume(new ResumeAgentOptions(sessionId, new AgentOptions("test-provider", "test-model"), AgentId: agentId), ct);
             var loopAgent = Assert.IsType<AgentLoopAgent>(resumed.Agent);
-            var restoredMsg = Assert.Single(loopAgent.Inbox.NextTurn);
+            var restoredMsg = Assert.Single(loopAgent.Inbox.SnapshotPending());
             Assert.Equal(MessageTrustLevel.ExternalAgent, loopAgent.Inbox.PeekAttribution(restoredMsg.Id)?.TrustLevel);
 
             // Trigger driver execution on the queued NextTurn item (which runs Turn 1 before any followup).
@@ -318,8 +318,9 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
                 try
                 {
                     agent.Steer(MessageFactory.CreateUserText($"s-{i}"));
-                    _ = agent.Inbox.NextTurn;
-                    _ = agent.Inbox.NextStep;
+                    _ = agent.Inbox.SnapshotPending();
+                    _ = agent.Inbox.NextTurnCount;
+                    _ = agent.Inbox.NextStepCount;
                     _ = agent.Inbox.HasPending;
                 }
                 catch (Exception ex)
@@ -335,12 +336,13 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
 
         // Fresh Inbox replaying the same session log must succeed with identical pending state.
         using var replayed = new Inbox(agent.Session, new InboxNotifications());
-        var liveNextTurn = agent.Inbox.NextTurn.Select(m => m.Id).ToList();
-        var replayedNextTurn = replayed.NextTurn.Select(m => m.Id).ToList();
+        var livePending = agent.Inbox.SnapshotPending().Select(m => m.Id).ToList();
+        var replayedPending = replayed.SnapshotPending().Select(m => m.Id).ToList();
         Assert.True(
-            liveNextTurn.SequenceEqual(replayedNextTurn),
-            $"NextTurn mismatch: live={liveNextTurn.Count} replayed={replayedNextTurn.Count} status={agent.Status} sessionSeq={agent.Session.Seq}");
-        Assert.Equal(agent.Inbox.NextStep.Select(m => m.Id), replayed.NextStep.Select(m => m.Id));
+            livePending.SequenceEqual(replayedPending),
+            $"Pending mismatch: live={livePending.Count} replayed={replayedPending.Count} status={agent.Status} sessionSeq={agent.Session.Seq}");
+        Assert.Equal(agent.Inbox.NextTurnCount, replayed.NextTurnCount);
+        Assert.Equal(agent.Inbox.NextStepCount, replayed.NextStepCount);
         Assert.False(replayed.HasPending);
 
         // Also stress concurrent Inbox.Append / Splice / Clear without driver consumption, then verify replay.
@@ -362,9 +364,9 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
         await Task.WhenAll(splicer1, splicer2).WaitAsync(AsyncTimeout, ct);
 
         using var replayedRaw = new Inbox(rawSession, new InboxNotifications());
-        Assert.Equal(rawInbox.NextTurn.Select(m => m.Id), replayedRaw.NextTurn.Select(m => m.Id));
-        Assert.Equal(rawInbox.NextStep.Select(m => m.Id), replayedRaw.NextStep.Select(m => m.Id));
-        Assert.Equal(appendCount, replayedRaw.NextTurn.Count);
+        Assert.Equal(rawInbox.SnapshotPending().Select(m => m.Id), replayedRaw.SnapshotPending().Select(m => m.Id));
+        Assert.Equal(appendCount, replayedRaw.NextTurnCount);
+        Assert.Equal(0, replayedRaw.NextStepCount);
     }
 
     [Fact]
@@ -1259,9 +1261,10 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
         inbox.Splice(InboxTargets.NextTurn, int.MaxValue, 0, [turnMsg]);
         inbox.Splice(InboxTargets.NextStep, int.MaxValue, 0, [stepMsg]);
 
-        Assert.True(inbox.ContainsPending(turnMsg.Id));
-        Assert.True(inbox.ContainsPending(stepMsg.Id));
-        Assert.False(inbox.ContainsPending(MessageId.Create("missing-msg")));
+        var pendingIds = inbox.SnapshotPending().Select(m => m.Id).ToList();
+        Assert.Contains(turnMsg.Id, pendingIds);
+        Assert.Contains(stepMsg.Id, pendingIds);
+        Assert.DoesNotContain(MessageId.Create("missing-msg"), pendingIds);
 
         // NextStep must be inspected before NextTurn.
         var prioritized = inbox.FindFirstPending(msg =>
@@ -1269,8 +1272,9 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
         Assert.Equal(stepMsg.Id.Value, prioritized);
 
         inbox.Clear(msg => msg.Id != stepMsg.Id);
-        Assert.False(inbox.ContainsPending(stepMsg.Id));
-        Assert.True(inbox.ContainsPending(turnMsg.Id));
+        var remainingIds = inbox.SnapshotPending().Select(m => m.Id).ToList();
+        Assert.DoesNotContain(stepMsg.Id, remainingIds);
+        Assert.Contains(turnMsg.Id, remainingIds);
 
         var fallback = inbox.FindFirstPending(msg =>
             msg.Id == turnMsg.Id || msg.Id == stepMsg.Id ? msg.Id.Value : null);
@@ -1340,7 +1344,13 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
 
         var targetId = AgentId.Create("quota-target");
         var sender = new MessagePrincipal(PrincipalKind.Agent, "peer");
-        var mailboxFile = Path.Combine(agentsRoot, "mailbox", $"{JsonlLayout.EncodeSegment(targetId.Value)}.json");
+        var stem = Path.Combine(agentsRoot, "mailbox", JsonlLayout.EncodeSegment(targetId.Value));
+        var snapshotFile = $"{stem}.json";
+        var deltaFile = $"{stem}.jsonl";
+
+        static long MailboxDiskBytes(string jsonPath, string jsonlPath)
+            => (File.Exists(jsonPath) ? new FileInfo(jsonPath).Length : 0)
+               + (File.Exists(jsonlPath) ? new FileInfo(jsonlPath).Length : 0);
 
         Assert.Equal(256, IOfflineMailboxStore.DefaultMaxEnvelopesPerAgent);
         Assert.Equal(TimeSpan.FromDays(7), IOfflineMailboxStore.DefaultMaxEnvelopeAge);
@@ -1349,16 +1359,17 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
         Assert.Equal(OfflineMailboxEnqueueStatus.Enqueued, store.Enqueue(
             new AgentEnvelope("env-q2", targetId, null, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Task, "second", IdempotencyKey: "k-2")));
 
-        var bytesBeforeOverflow = await File.ReadAllBytesAsync(mailboxFile, TestContext.Current.CancellationToken);
+        var bytesBeforeOverflow = MailboxDiskBytes(snapshotFile, deltaFile);
+        Assert.True(bytesBeforeOverflow > 0);
 
         // Duplicate entries are still detected prior to quota rejection and leave disk state unchanged.
         Assert.Equal(OfflineMailboxEnqueueStatus.Duplicate, store.Enqueue(
             new AgentEnvelope("env-q1-dup", targetId, null, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Task, "dup", IdempotencyKey: "k-1")));
-        // Non-duplicate overflow must be rejected without growing the persisted mailbox file.
+        // Non-duplicate overflow must be rejected without growing mailbox files on disk.
         Assert.Equal(OfflineMailboxEnqueueStatus.QuotaExceeded, store.Enqueue(
             new AgentEnvelope("env-q3", targetId, null, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Task, "third", IdempotencyKey: "k-3")));
 
-        var bytesAfterOverflow = await File.ReadAllBytesAsync(mailboxFile, TestContext.Current.CancellationToken);
+        var bytesAfterOverflow = MailboxDiskBytes(snapshotFile, deltaFile);
         Assert.Equal(bytesBeforeOverflow, bytesAfterOverflow);
         Assert.Equal(["env-q1", "env-q2"], store.Peek(targetId).Select(e => e.EnvelopeId).ToArray());
 
@@ -1369,10 +1380,11 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
         var active = Assert.Single(store.Peek(targetId));
         Assert.Equal("env-q3", active.EnvelopeId);
 
-        // Advancing again causes Peek to prune the final expired item and clean the file on disk.
+        // Advancing again causes Peek to prune the final expired item and remove mailbox files on disk.
         time.Advance(TimeSpan.FromMinutes(30));
         Assert.Empty(store.Peek(targetId));
-        Assert.False(File.Exists(mailboxFile));
+        Assert.False(File.Exists(snapshotFile));
+        Assert.False(File.Exists(deltaFile));
     }
 
     [Fact]
@@ -1422,5 +1434,166 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
         Assert.Equal(AgentDeliveryStatus.QueuedOffline, retryOverflow.Status);
         var queuedAfterRetry = Assert.Single(boundedStore.Peek(targetId));
         Assert.Equal("env-overflow-2", queuedAfterRetry.EnvelopeId);
+    }
+
+    private sealed class ThrowingNonEnvelopeEventSource : ISessionEventSource
+    {
+        public int ReadPayloadCalls { get; private set; }
+
+        public SessionEventPayload ReadPayload(long seq)
+        {
+            ReadPayloadCalls++;
+            throw new InvalidOperationException($"Non-envelope event seq {seq} must not decode Data.");
+        }
+    }
+
+    [Fact]
+    public void B1_IsAlreadyInSession_SkipsDataDecodeForNonEnvelopeEvents()
+    {
+        var sessionId = SessionId.Create($"lazy-{Guid.NewGuid():N}");
+        var agentId = AgentId.Create("lazy-agent");
+        var header = new SessionHeader
+        {
+            Version = SessionHeader.SessionFormatVersion,
+            Id = sessionId,
+            CreatedAt = BaseTime.ToUnixTimeMilliseconds(),
+            AgentId = agentId,
+            IsSeeded = true,
+        };
+        var source = new ThrowingNonEnvelopeEventSource();
+        var delivered = new AgentEnvelope(
+            "env-b1-1",
+            agentId,
+            sessionId,
+            new MessagePrincipal(PrincipalKind.Agent, "sender"),
+            MessageTrustLevel.TrustedPeerAgent,
+            AgentMessageIntent.Task,
+            "check dedup",
+            IdempotencyKey: "idem-b1-1");
+        SessionEvent[] seed =
+        [
+            new SessionEvent(
+                SessionEventTypes.StepStart,
+                seq: 0,
+                time: BaseTime.ToUnixTimeMilliseconds(),
+                ignorable: false,
+                surfaceOp: null,
+                sourceEventSeqs: null,
+                source: source),
+            new SessionEvent
+            {
+                Type = SessionEventTypes.AgentEnvelope,
+                Seq = 1,
+                Time = BaseTime.ToUnixTimeMilliseconds(),
+                Data = new AgentEnvelopePayload(delivered, AgentDeliveryStatus.WokeAndDelivered),
+            },
+        ];
+
+        var session = Session.FromRestore(sessionId, seed, header, inheritedEventCount: 0);
+
+        Assert.True(AgentMessageBus.IsAlreadyInSession(session, delivered));
+        Assert.Equal(0, source.ReadPayloadCalls);
+
+        var (envelopeIds, idempotencyKeys) = AgentMessageBus.CollectDeliveredKeys(session);
+        Assert.Equal(0, source.ReadPayloadCalls);
+        Assert.Contains("env-b1-1", envelopeIds);
+        Assert.Contains("idem-b1-1", idempotencyKeys);
+    }
+
+    [Fact]
+    public async Task B2_FlushOfflineAndAppendOnlyMailbox_FlushesBatchOnceAndReloadsAcrossRestart()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var agentsRoot = Path.Combine(_root, "b2-append-mailbox");
+        var time = new FakeTimeProvider(BaseTime);
+        var store1 = new JsonOfflineMailboxStore(new Context(), agentsRoot, maxEnvelopesPerAgent: 8, time: time);
+        var profileId = AgentId.Create("batch-flush-agent");
+        var sender = new MessagePrincipal(PrincipalKind.Agent, "coord");
+
+        for (var i = 1; i <= 5; i++)
+        {
+            Assert.Equal(OfflineMailboxEnqueueStatus.Enqueued, store1.Enqueue(
+                new AgentEnvelope($"env-b2-{i}", profileId, null, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Notify, $"msg-{i}", IdempotencyKey: $"k-b2-{i}", WakeIfSuspended: false)));
+        }
+
+        var stem = Path.Combine(agentsRoot, "mailbox", JsonlLayout.EncodeSegment(profileId.Value));
+        Assert.True(File.Exists($"{stem}.jsonl"));
+        Assert.False(File.Exists($"{stem}.json"));
+
+        // Fresh store instance reloads all 5 append-only entries cleanly across restarts.
+        var store2 = new JsonOfflineMailboxStore(new Context(), agentsRoot, maxEnvelopesPerAgent: 8, time: time);
+        Assert.Equal(
+            ["env-b2-1", "env-b2-2", "env-b2-3", "env-b2-4", "env-b2-5"],
+            store2.Peek(profileId).Select(e => e.EnvelopeId).ToArray());
+
+        using var harness = new V050AgentRuntimeHarness(_root);
+        var createdProfile = await harness.Manager.CreateAsync(new AgentProfileRegistration("b2-live", Cwd: harness.WorkspaceDir), ct);
+        for (var i = 1; i <= 5; i++)
+        {
+            Assert.Equal(OfflineMailboxEnqueueStatus.Enqueued, harness.MailboxStore.Enqueue(
+                new AgentEnvelope($"env-live-{i}", createdProfile.AgentId, null, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Notify, $"body-{i}", WakeIfSuspended: false)));
+        }
+
+        var agent = await harness.Manager.WakeAsync(createdProfile.AgentId, ct);
+        Assert.Empty(harness.Bus.PeekOffline(createdProfile.AgentId));
+
+        // Enqueue 4 more and flush while watching SessionFlushNotification to verify single batch flush.
+        for (var i = 6; i <= 9; i++)
+        {
+            Assert.Equal(OfflineMailboxEnqueueStatus.Enqueued, harness.MailboxStore.Enqueue(
+                new AgentEnvelope($"env-live-{i}", createdProfile.AgentId, null, sender, MessageTrustLevel.TrustedPeerAgent, AgentMessageIntent.Notify, $"body-{i}", WakeIfSuspended: false)));
+        }
+
+        var flushCount = 0;
+        var unsub = harness.Ctx.On<SessionFlushNotification>(_ => Interlocked.Increment(ref flushCount));
+        try
+        {
+            var flushed = await harness.Bus.FlushOfflineAsync(createdProfile.AgentId, ct);
+            Assert.Equal(4, flushed);
+            Assert.Equal(1, flushCount);
+            Assert.Empty(harness.Bus.PeekOffline(createdProfile.AgentId));
+            var liveStem = Path.Combine(harness.Paths.Path("agents"), "mailbox", JsonlLayout.EncodeSegment(createdProfile.AgentId.Value));
+            Assert.False(File.Exists($"{liveStem}.json"));
+            Assert.False(File.Exists($"{liveStem}.jsonl"));
+            Assert.Equal(9, agent.Session.SnapshotEvents().Count(e => e.Type == SessionEventTypes.AgentEnvelope));
+        }
+        finally
+        {
+            unsub();
+        }
+    }
+
+    [Fact]
+    public void B3_JsonAgentProfileStore_FindBySession_ReturnsOwnerAcrossUpdatesAndDelete()
+    {
+        var agentsRoot = Path.Combine(_root, "b3-find-by-session");
+        var store1 = new JsonAgentProfileStore(new Context(), agentsRoot);
+        var idA = AgentId.Create("agent-a");
+        var idB = AgentId.Create("agent-b");
+        var sA1 = SessionId.Create("sess-a-1");
+        var sA2 = SessionId.Create("sess-a-2");
+        var sA3 = SessionId.Create("sess-a-3");
+        var sB1 = SessionId.Create("sess-b-1");
+
+        store1.Save(new AgentProfile(idA, "A", null, AgentBackendKind.Local, sA1, [sA1, sA2], AgentLifecycleState.Idle, CreatedAt: 1, UpdatedAt: 1));
+        store1.Save(new AgentProfile(idB, "B", null, AgentBackendKind.Local, sB1, [sB1], AgentLifecycleState.Suspended, CreatedAt: 2, UpdatedAt: 2));
+
+        Assert.Equal(idA, store1.FindBySession(sA1)?.AgentId);
+        Assert.Equal(idA, store1.FindBySession(sA2)?.AgentId);
+        Assert.Equal(idB, store1.FindBySession(sB1)?.AgentId);
+        Assert.Null(store1.FindBySession(SessionId.Create("missing")));
+
+        var store2 = new JsonAgentProfileStore(new Context(), agentsRoot);
+        Assert.Equal(idA, store2.FindBySession(sA2)?.AgentId);
+
+        // Updating profile session membership updates session index on disk and reloads cleanly.
+        store1.Save(new AgentProfile(idA, "A", null, AgentBackendKind.Local, sA3, [sA2, sA3], AgentLifecycleState.Idle, CreatedAt: 1, UpdatedAt: 3));
+        Assert.Null(store2.FindBySession(sA1));
+        Assert.Equal(idA, store2.FindBySession(sA3)?.AgentId);
+
+        Assert.True(store1.Delete(idA));
+        Assert.Null(store2.FindBySession(sA2));
+        Assert.Null(store2.FindBySession(sA3));
+        Assert.Equal(idB, store2.FindBySession(sB1)?.AgentId);
     }
 }

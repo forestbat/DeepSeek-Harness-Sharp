@@ -58,6 +58,7 @@ public sealed class Inbox : IDisposable
         // 收件箱只关心"现在还有什么没被取走"。窗口化恢复的会话里, 前缀要按页读回来(383MB 会话实测 24s),
         // 所以只重放常驻段; 那时指向窗口之前的 splice 无从校验 —— 放不进当前列表就跳过, 那不是日志损坏。
         var windowed = _session.ResidentFrom > 0;
+        var revertedRanges = _session.RevertedRanges;
         var from = Math.Max(_session.InheritedEventCount, _session.ResidentFrom);
         foreach (var sessionEvent in _session.SnapshotEvents(from))
         {
@@ -65,15 +66,26 @@ public sealed class Inbox : IDisposable
             // 就是每条解一次压+解一次码 —— 实测把每次 agent 构造(打开会话必经)拖到 21s。
             if (sessionEvent.Type != SessionEventTypes.AgentInboxSpliced)
                 continue;
-            if (sessionEvent.Data is not InboxSplicePayload splice)
-                continue;
             // 回退只追加: 被回退区间里的 splice 已经不生效, 跳过后面的清理才不会把撤回的那条又摆回来。
-            if (_session.IsReverted(sessionEvent.Seq))
+            if (IsRevertedSeq(revertedRanges, sessionEvent.Seq))
+                continue;
+            if (sessionEvent.Data is not InboxSplicePayload splice)
                 continue;
             if (windowed && !FitsLocked(splice))
                 continue;
             ApplyLocked(splice);
         }
+    }
+
+    private static bool IsRevertedSeq(IReadOnlyList<(long From, long To)> revertedRanges, long seq)
+    {
+        for (var i = 0; i < revertedRanges.Count; i++)
+        {
+            var (from, to) = revertedRanges[i];
+            if (seq >= from && seq <= to)
+                return true;
+        }
+        return false;
     }
 
     private bool FitsLocked(InboxSplicePayload splice)
@@ -146,24 +158,6 @@ public sealed class Inbox : IDisposable
         }
     }
 
-    public IReadOnlyList<UserMessage> NextTurn
-    {
-        get
-        {
-            lock (_gate)
-                return [.. _nextTurn];
-        }
-    }
-
-    public IReadOnlyList<UserMessage> NextStep
-    {
-        get
-        {
-            lock (_gate)
-                return [.. _nextStep];
-        }
-    }
-
     public bool HasPending
     {
         get
@@ -189,24 +183,6 @@ public sealed class Inbox : IDisposable
                     return selected;
             }
             return null;
-        }
-    }
-
-    public bool ContainsPending(MessageId messageId)
-    {
-        lock (_gate)
-        {
-            foreach (var message in _nextStep)
-            {
-                if (message.Id == messageId)
-                    return true;
-            }
-            foreach (var message in _nextTurn)
-            {
-                if (message.Id == messageId)
-                    return true;
-            }
-            return false;
         }
     }
 
@@ -377,10 +353,7 @@ public sealed class Inbox : IDisposable
             serializedAttributions);
         ValidateLocked(splice);
         _session.Append(splice);
-        var removed = inbox.GetRange(actualStart, actualDeleteCount);
-        inbox.RemoveRange(actualStart, actualDeleteCount);
-        inbox.InsertRange(actualStart, splice.Inserted);
-        UpdateAttributionsLocked(removed, splice.Inserted, splice.Attributions, removeRemovedAttributions: discardRemoved);
+        var removed = ApplyValidatedSpliceLocked(inbox, actualStart, actualDeleteCount, splice.Inserted, splice.Attributions, discardRemoved);
         if (events is not null)
         {
             if (discardRemoved)
@@ -408,13 +381,28 @@ public sealed class Inbox : IDisposable
     private void ApplyLocked(InboxSplicePayload splice)
     {
         ValidateLocked(splice);
-        var inbox = ListFor(splice.Target);
-        var start = (int)splice.Start;
-        var removedCount = (int)(splice.RemovedCount ?? 0);
+        _ = ApplyValidatedSpliceLocked(
+            ListFor(splice.Target),
+            (int)splice.Start,
+            (int)(splice.RemovedCount ?? 0),
+            splice.Inserted,
+            splice.Attributions,
+            removeRemovedAttributions: true);
+    }
+
+    private List<UserMessage> ApplyValidatedSpliceLocked(
+        List<UserMessage> inbox,
+        int start,
+        int removedCount,
+        IReadOnlyList<UserMessage> inserted,
+        IReadOnlyDictionary<string, MessageAttribution>? serializedAttributions,
+        bool removeRemovedAttributions)
+    {
         var removed = inbox.GetRange(start, removedCount);
         inbox.RemoveRange(start, removedCount);
-        inbox.InsertRange(start, splice.Inserted);
-        UpdateAttributionsLocked(removed, splice.Inserted, splice.Attributions, removeRemovedAttributions: true);
+        inbox.InsertRange(start, inserted);
+        UpdateAttributionsLocked(removed, inserted, serializedAttributions, removeRemovedAttributions);
+        return removed;
     }
 
     private static Dictionary<string, MessageAttribution>? BuildSerializedAttributions(
@@ -465,17 +453,73 @@ public sealed class Inbox : IDisposable
         var removedCount = splice.RemovedCount ?? 0;
         if (splice.Start < 0 || splice.Start > inbox.Count || removedCount < 0 || splice.Start + removedCount > inbox.Count)
             throw new InvalidOperationException("invalid inbox splice");
-        var candidate = inbox.ToList();
-        candidate.RemoveRange((int)splice.Start, (int)removedCount);
-        candidate.InsertRange((int)splice.Start, splice.Inserted);
-        var ids = new HashSet<MessageId>();
-        var combined = splice.Target == InboxTargets.NextTurn
-            ? candidate.Concat(_nextStep)
-            : _nextTurn.Concat(candidate);
-        foreach (var message in combined)
+        if (splice.Inserted.Count == 0)
+            return;
+        var start = (int)splice.Start;
+        var deleteEnd = start + (int)removedCount;
+        var otherInbox = ReferenceEquals(inbox, _nextTurn) ? _nextStep : _nextTurn;
+        if (splice.Inserted.Count == 1)
         {
-            if (!ids.Add(message.Id))
+            var insertedId = splice.Inserted[0].Id;
+            if (ContainsIdOutsideRange(inbox, start, deleteEnd, insertedId) || ContainsId(otherInbox, insertedId))
+                throw new InvalidOperationException($"message \"{insertedId}\" is already pending");
+            return;
+        }
+        HashSet<MessageId> insertedIds = new(splice.Inserted.Count);
+        foreach (var message in splice.Inserted)
+        {
+            if (!insertedIds.Add(message.Id))
                 throw new InvalidOperationException($"message \"{message.Id}\" is already pending");
+        }
+        EnsureDisjointOutsideRange(inbox, start, deleteEnd, insertedIds);
+        EnsureDisjoint(otherInbox, insertedIds);
+    }
+
+    private static bool ContainsIdOutsideRange(List<UserMessage> list, int excludeStart, int excludeEnd, MessageId target)
+    {
+        for (var i = 0; i < excludeStart; i++)
+        {
+            if (list[i].Id == target)
+                return true;
+        }
+        for (var i = excludeEnd; i < list.Count; i++)
+        {
+            if (list[i].Id == target)
+                return true;
+        }
+        return false;
+    }
+
+    private static bool ContainsId(List<UserMessage> list, MessageId target)
+    {
+        for (var i = 0; i < list.Count; i++)
+        {
+            if (list[i].Id == target)
+                return true;
+        }
+        return false;
+    }
+
+    private static void EnsureDisjointOutsideRange(List<UserMessage> list, int excludeStart, int excludeEnd, HashSet<MessageId> insertedIds)
+    {
+        for (var i = 0; i < excludeStart; i++)
+        {
+            if (insertedIds.Contains(list[i].Id))
+                throw new InvalidOperationException($"message \"{list[i].Id}\" is already pending");
+        }
+        for (var i = excludeEnd; i < list.Count; i++)
+        {
+            if (insertedIds.Contains(list[i].Id))
+                throw new InvalidOperationException($"message \"{list[i].Id}\" is already pending");
+        }
+    }
+
+    private static void EnsureDisjoint(List<UserMessage> list, HashSet<MessageId> insertedIds)
+    {
+        for (var i = 0; i < list.Count; i++)
+        {
+            if (insertedIds.Contains(list[i].Id))
+                throw new InvalidOperationException($"message \"{list[i].Id}\" is already pending");
         }
     }
 }

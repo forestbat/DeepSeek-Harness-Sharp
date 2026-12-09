@@ -1,17 +1,18 @@
 using Dsh.Core;
+using Dsh.Llm;
 using Dsh.Runtime;
 
 namespace Dsh.Persistence;
 
-/** Persists long-lived agent profiles under `<home>/agents/profiles.json` using atomic owner-only writes. */
+/** Persists long-lived agent profile index entries under `<home>/agents/profiles.json` using atomic owner-only writes (`SessionLogHeader.AgentId` remains authoritative for session ownership). */
 public sealed class JsonAgentProfileStore : Service, IAgentDirectoryStore
 {
     private const string ProfilesFileName = "profiles.json";
 
     private readonly Lock _gate = new();
-    private readonly string _profilesPath;
+    private readonly StampedJsonFile<List<AgentProfile>> _file;
     private readonly Dictionary<AgentId, AgentProfile> _profiles = [];
-    private FileStatStamp? _lastStamp;
+    private readonly Dictionary<SessionId, AgentId> _bySession = [];
 
     public JsonAgentProfileStore(Context ctx, string? agentsRootPath = null)
         : base(ctx, IAgentDirectoryStore.ServiceName)
@@ -19,7 +20,10 @@ public sealed class JsonAgentProfileStore : Service, IAgentDirectoryStore
         var agentsRoot = agentsRootPath
             ?? DshPaths.FromContext(ctx)?.Path("agents")
             ?? throw new InvalidOperationException("dshPaths/dshHomePath is required for JsonAgentProfileStore");
-        _profilesPath = Path.Combine(agentsRoot, ProfilesFileName);
+        _file = new StampedJsonFile<List<AgentProfile>>(
+            Path.Combine(agentsRoot, ProfilesFileName),
+            DshPersistenceJsonContext.Default.ListAgentProfile,
+            static () => []);
         Load();
     }
 
@@ -32,17 +36,23 @@ public sealed class JsonAgentProfileStore : Service, IAgentDirectoryStore
         }
     }
 
+    public AgentProfile? FindBySession(SessionId sessionId)
+    {
+        lock (_gate)
+        {
+            EnsureCurrentLocked();
+            return _bySession.TryGetValue(sessionId, out var agentId)
+                ? _profiles.GetValueOrDefault(agentId)
+                : null;
+        }
+    }
+
     public IReadOnlyList<AgentProfile> List()
     {
         lock (_gate)
         {
             EnsureCurrentLocked();
-            return
-            [
-                .. _profiles.Values
-                    .OrderBy(profile => profile.CreatedAt)
-                    .ThenBy(profile => profile.AgentId.Value, StringComparer.Ordinal),
-            ];
+            return SnapshotSortedLocked();
         }
     }
 
@@ -51,11 +61,11 @@ public sealed class JsonAgentProfileStore : Service, IAgentDirectoryStore
         ArgumentNullException.ThrowIfNull(profile);
         lock (_gate)
         {
-            using var fileLock = OwnerOnlyAtomicFile.AcquireLock(_profilesPath);
-            if (_lastStamp != OwnerOnlyAtomicFile.ReadStatStamp(_profilesPath))
+            using var fileLock = _file.AcquireLock();
+            if (!_file.MatchesDiskStamp())
                 ReloadLocked();
-            _profiles[profile.AgentId] = profile;
-            PersistLocked();
+            IndexProfileLocked(profile);
+            _file.Write(SnapshotSortedLocked());
         }
     }
 
@@ -63,67 +73,80 @@ public sealed class JsonAgentProfileStore : Service, IAgentDirectoryStore
     {
         lock (_gate)
         {
-            using var fileLock = OwnerOnlyAtomicFile.AcquireLock(_profilesPath);
-            if (_lastStamp != OwnerOnlyAtomicFile.ReadStatStamp(_profilesPath))
+            using var fileLock = _file.AcquireLock();
+            if (!_file.MatchesDiskStamp())
                 ReloadLocked();
-            if (!_profiles.Remove(id))
+            if (!_profiles.Remove(id, out var existing))
                 return false;
-            PersistLocked();
+            UnindexProfileLocked(existing);
+            _file.Write(SnapshotSortedLocked());
             return true;
         }
     }
 
     private void Load()
     {
-        if (!File.Exists(_profilesPath))
+        if (!_file.ReadDiskStamp().Exists)
         {
             lock (_gate)
-                _lastStamp = FileStatStamp.Missing;
+                _file.MarkMissing();
             return;
         }
         lock (_gate)
         {
-            using var fileLock = OwnerOnlyAtomicFile.AcquireLock(_profilesPath);
+            using var fileLock = _file.AcquireLock();
             ReloadLocked();
         }
     }
 
     private void EnsureCurrentLocked()
     {
-        var current = OwnerOnlyAtomicFile.ReadStatStamp(_profilesPath);
-        if (_lastStamp == current)
-            return;
-        if (!current.Exists)
-        {
-            _profiles.Clear();
-            _lastStamp = FileStatStamp.Missing;
-            return;
-        }
-        using var fileLock = OwnerOnlyAtomicFile.AcquireLock(_profilesPath);
-        ReloadLocked();
+        var (changed, loaded) = _file.Refresh();
+        if (changed)
+            ApplyLoadedLocked(loaded);
     }
 
-    private void ReloadLocked()
+    private void ReloadLocked() => ApplyLoadedLocked(_file.ReloadFromDisk());
+
+    private void ApplyLoadedLocked(List<AgentProfile> loaded)
     {
-        var (loaded, stamp) = OwnerOnlyAtomicFile.ReadJsonWithVerifiedStamp(_profilesPath, DshPersistenceJsonContext.Default.ListAgentProfile);
         _profiles.Clear();
-        if (loaded is not null)
-        {
-            foreach (var profile in loaded)
-                _profiles[profile.AgentId] = profile;
-        }
-        _lastStamp = stamp;
+        _bySession.Clear();
+        foreach (var profile in loaded)
+            IndexProfileLocked(profile);
     }
 
-    private void PersistLocked()
+    private void IndexProfileLocked(AgentProfile profile)
     {
-        List<AgentProfile> snapshot =
+        if (_profiles.TryGetValue(profile.AgentId, out var existing))
+            UnindexProfileLocked(existing);
+        _profiles[profile.AgentId] = profile;
+        if (profile.ActiveSessionId is { } activeSid)
+            _bySession[activeSid] = profile.AgentId;
+        foreach (var sid in profile.SessionIds)
+            _bySession[sid] = profile.AgentId;
+    }
+
+    private void UnindexProfileLocked(AgentProfile profile)
+    {
+        if (profile.ActiveSessionId is { } activeSid
+            && _bySession.TryGetValue(activeSid, out var activeOwner)
+            && activeOwner == profile.AgentId)
+        {
+            _bySession.Remove(activeSid);
+        }
+        foreach (var sid in profile.SessionIds)
+        {
+            if (_bySession.TryGetValue(sid, out var owner) && owner == profile.AgentId)
+                _bySession.Remove(sid);
+        }
+    }
+
+    private List<AgentProfile> SnapshotSortedLocked()
+        =>
         [
             .. _profiles.Values
                 .OrderBy(profile => profile.CreatedAt)
                 .ThenBy(profile => profile.AgentId.Value, StringComparer.Ordinal),
         ];
-        OwnerOnlyAtomicFile.WriteJson(_profilesPath, snapshot, DshPersistenceJsonContext.Default.ListAgentProfile);
-        _lastStamp = OwnerOnlyAtomicFile.ReadStatStamp(_profilesPath);
-    }
 }

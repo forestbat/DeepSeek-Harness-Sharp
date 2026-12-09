@@ -10,26 +10,26 @@ public sealed record ScheduleWakeEntry(
     long DueAtMs,
     string? Cwd = null);
 
-/** Persists the earliest due reminder timestamp per agent/session at `<home>/schedules/wake-index.json`. */
+/** Caches the earliest due reminder timestamp per agent/session at `<home>/schedules/wake-index.json` while each session's `ScheduleLedger` remains authoritative. */
 public sealed class ScheduleWakeIndex
 {
     public static readonly TimeSpan MaxRescanInterval = TimeSpan.FromSeconds(60);
 
     private readonly Lock _gate = new();
-    private readonly string? _indexFilePath;
-    private readonly List<ScheduleWakeEntry> _entries = [];
-    private FileStatStamp? _lastStamp;
+    private readonly StampedJsonFile<List<ScheduleWakeEntry>> _file;
+    private List<ScheduleWakeEntry> _entries = [];
 
-    public bool IsPersisted => _indexFilePath is not null;
+    public bool IsPersisted => _file.IsBacked;
 
     public ScheduleWakeIndex(string? indexFilePath = null)
     {
-        _indexFilePath = indexFilePath;
+        _file = new StampedJsonFile<List<ScheduleWakeEntry>>(
+            indexFilePath,
+            DshScheduleJsonContext.Default.ListScheduleWakeEntry,
+            static () => []);
         lock (_gate)
             ReloadIfPersistedLocked();
     }
-
-    private string? LockFilePath => _indexFilePath is null ? null : $"{_indexFilePath}.lock";
 
     public IReadOnlyList<ScheduleWakeEntry> List()
     {
@@ -54,9 +54,14 @@ public sealed class ScheduleWakeIndex
         ArgumentNullException.ThrowIfNull(entry);
         lock (_gate)
         {
-            using var fileLock = AcquireFileLock(createDirectory: true);
-            if (fileLock is not null && _lastStamp != OwnerOnlyAtomicFile.ReadStatStamp(_indexFilePath))
-                LoadLocked();
+            if ((!_file.IsBacked || _file.MatchesDiskStamp())
+                && _entries.Find(item => item.SessionId == entry.SessionId) == entry)
+            {
+                return;
+            }
+            using var fileLock = _file.AcquireLock();
+            if (fileLock is not null && !_file.MatchesDiskStamp())
+                _entries = _file.ReloadFromDisk();
 
             var index = _entries.FindIndex(item => item.SessionId == entry.SessionId);
             if (index >= 0)
@@ -77,9 +82,14 @@ public sealed class ScheduleWakeIndex
     {
         lock (_gate)
         {
-            using var fileLock = AcquireFileLock(createDirectory: true);
-            if (fileLock is not null && _lastStamp != OwnerOnlyAtomicFile.ReadStatStamp(_indexFilePath))
-                LoadLocked();
+            if ((!_file.IsBacked || _file.MatchesDiskStamp())
+                && !_entries.Exists(item => item.AgentId == agentId && item.SessionId == sessionId))
+            {
+                return false;
+            }
+            using var fileLock = _file.AcquireLock();
+            if (fileLock is not null && !_file.MatchesDiskStamp())
+                _entries = _file.ReloadFromDisk();
 
             var removed = _entries.RemoveAll(item => item.AgentId == agentId && item.SessionId == sessionId);
             if (removed == 0)
@@ -93,9 +103,14 @@ public sealed class ScheduleWakeIndex
     {
         lock (_gate)
         {
-            using var fileLock = AcquireFileLock(createDirectory: true);
-            if (fileLock is not null && _lastStamp != OwnerOnlyAtomicFile.ReadStatStamp(_indexFilePath))
-                LoadLocked();
+            if ((!_file.IsBacked || _file.MatchesDiskStamp())
+                && !_entries.Exists(item => item.SessionId == sessionId))
+            {
+                return false;
+            }
+            using var fileLock = _file.AcquireLock();
+            if (fileLock is not null && !_file.MatchesDiskStamp())
+                _entries = _file.ReloadFromDisk();
 
             var removed = _entries.RemoveAll(item => item.SessionId == sessionId);
             if (removed == 0)
@@ -130,52 +145,20 @@ public sealed class ScheduleWakeIndex
 
     private void ReloadIfPersistedLocked()
     {
-        if (_indexFilePath is null || LockFilePath is not { } lockPath)
-            return;
-        var current = OwnerOnlyAtomicFile.ReadStatStamp(_indexFilePath);
-        if (_lastStamp == current)
-            return;
-        if (!current.Exists)
-        {
-            _entries.Clear();
-            _lastStamp = FileStatStamp.Missing;
-            return;
-        }
-        using var fileLock = AcquireFileLock(createDirectory: false);
-        if (fileLock is null)
-        {
-            _entries.Clear();
-            _lastStamp = FileStatStamp.Missing;
-            return;
-        }
-        LoadLocked();
+        var (changed, loaded) = _file.Refresh();
+        if (changed)
+            _entries = loaded;
     }
-
-    private void LoadLocked()
-    {
-        if (_indexFilePath is null)
-            return;
-        var (loaded, stamp) = OwnerOnlyAtomicFile.ReadJsonWithVerifiedStamp(_indexFilePath, DshScheduleJsonContext.Default.ListScheduleWakeEntry);
-        _entries.Clear();
-        if (loaded is not null)
-            _entries.AddRange(loaded);
-        _lastStamp = stamp;
-    }
-
-    private FileStream? AcquireFileLock(bool createDirectory)
-        => OwnerOnlyAtomicFile.AcquireLockFile(LockFilePath, createDirectory);
 
     private void PersistLocked()
     {
-        if (_indexFilePath is null)
+        if (!_file.IsBacked)
             return;
         if (_entries.Count == 0)
         {
-            OwnerOnlyAtomicFile.TryDelete(_indexFilePath);
-            _lastStamp = FileStatStamp.Missing;
+            _file.Delete();
             return;
         }
-        OwnerOnlyAtomicFile.WriteJson(_indexFilePath, _entries, DshScheduleJsonContext.Default.ListScheduleWakeEntry);
-        _lastStamp = OwnerOnlyAtomicFile.ReadStatStamp(_indexFilePath);
+        _file.Write(_entries);
     }
 }
