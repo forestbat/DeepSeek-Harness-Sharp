@@ -78,11 +78,11 @@ internal sealed class AutomationTriggerEngine : IDisposable
             return false;
         if (pattern == "*")
             return true;
-        if (WildcardPattern.Matches(pattern, eventName))
+        if (MatchesWildcard(pattern, eventName))
             return true;
 
         var normalizedEvent = eventName.Replace(".", "_", StringComparison.Ordinal);
-        if (WildcardPattern.Matches(pattern, normalizedEvent))
+        if (MatchesWildcard(pattern, normalizedEvent))
             return true;
 
         var pascal = eventName switch
@@ -92,7 +92,44 @@ internal sealed class AutomationTriggerEngine : IDisposable
             "approval.requested" => nameof(AgentRuntimeEventKind.ApprovalRequested),
             _ => null,
         };
-        return pascal is not null && WildcardPattern.Matches(pattern, pascal);
+        return pascal is not null && MatchesWildcard(pattern, pascal);
+    }
+
+    private static bool MatchesWildcard(string pattern, string input)
+    {
+        var p = 0;
+        var s = 0;
+        var starIndex = -1;
+        var matchIndex = 0;
+
+        while (s < input.Length)
+        {
+            if (p < pattern.Length && (pattern[p] == '?' || char.ToUpperInvariant(pattern[p]) == char.ToUpperInvariant(input[s])))
+            {
+                p++;
+                s++;
+            }
+            else if (p < pattern.Length && pattern[p] == '*')
+            {
+                starIndex = p;
+                matchIndex = s;
+                p++;
+            }
+            else if (starIndex != -1)
+            {
+                p = starIndex + 1;
+                matchIndex++;
+                s = matchIndex;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        while (p < pattern.Length && pattern[p] == '*')
+            p++;
+        return p == pattern.Length;
     }
 
     public void Dispose()

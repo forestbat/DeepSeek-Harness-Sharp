@@ -4,7 +4,6 @@ using Dsh.Agent;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Runtime;
-using static Dsh.Agent.ToolArgHelper;
 
 namespace Dsh.Channels;
 
@@ -222,5 +221,41 @@ public static class ChannelTools
             return Task.FromResult<object?>(new JsonObject { ["triggers"] = rows });
         },
     };
+
+    private static string RequireString(JsonElement args, string name)
+        => OptionalString(args, name)
+            ?? throw new ArgumentException($"\"{name}\" must be a non-empty string");
+
+    private static string? OptionalString(JsonElement args, string name)
+        => args.ValueKind == JsonValueKind.Object
+            && args.TryGetProperty(name, out var prop)
+            && prop.ValueKind == JsonValueKind.String
+            && prop.GetString() is { Length: > 0 } value
+            ? value
+            : null;
+
+    private static bool BoolOr(JsonElement args, string name, bool fallback)
+        => args.ValueKind == JsonValueKind.Object
+            && args.TryGetProperty(name, out var prop)
+            && prop.ValueKind is JsonValueKind.True or JsonValueKind.False
+            ? prop.GetBoolean()
+            : fallback;
+
+    private static JsonObject ObjectSchema(string[] required, JsonObject properties)
+    {
+        var requiredArray = new JsonArray();
+        foreach (var item in required)
+            requiredArray.Add(item);
+        return new JsonObject
+        {
+            ["type"] = "object",
+            ["additionalProperties"] = false,
+            ["required"] = requiredArray,
+            ["properties"] = properties,
+        };
+    }
+
+    private static ToolOutputDefinition ObjectOutput(Func<JsonElement, string> summarize)
+        => new(new JsonObject { ["type"] = "object" }, (_, value) => [new TextBlock(summarize(value))]);
 
 }
