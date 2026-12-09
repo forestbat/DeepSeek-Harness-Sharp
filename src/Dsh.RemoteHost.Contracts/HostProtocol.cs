@@ -44,6 +44,21 @@ public static class HostProtocol
      */
     public const int SnapshotPageBytes = 12 * 1024 * 1024;
 
+    /**
+     * 取整段历史时一页多少条: 只决定往返单价, 不决定结果。
+     * 客户端按它并行取页、宿主按它切帧, 两个方向必须是同一个数(否则补页要按更小的那个再补一遍)。
+     */
+    public const int HistoryPageEvents = 20_000;
+
+    /**
+     * 同时在飞的取页数: 取页的瓶颈是宿主侧的帧解压(CPU 密集), 所以并发就取本机 CPU 数。
+     *
+     * 实测并发低于 CPU 数是真的亏(单路要接近两倍时间), 到 CPU 数就已饱和, 再多的那几路只在噪声里。
+     * 因此不设上限、不留系数: 待取页数本身是天然上限(`Parallel.ForEachAsync` 只按页起任务),
+     * 核多的机器也只有那么多页可并发。
+     */
+    public static int HistoryPageParallelism => Environment.ProcessorCount;
+
     public const string MethodHello = "host.hello";
     public const string MethodPing = "host.ping";
     public const string MethodInfo = "host.info";

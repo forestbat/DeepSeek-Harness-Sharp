@@ -31,6 +31,7 @@ public sealed partial class ChatWindow : IDisposable
     private readonly Queue<(ITuiPane Pane, SessionEvent Event)> _pendingEvents = [];
     private readonly Queue<Action> _pendingActions = [];
     private readonly ISessionPersistence? _persistence;
+    private readonly ITuiSessions _sessions;
     private readonly SubagentDirectory _subagents;
     private readonly HashSet<SessionId> _liveSubagents = [];
     private readonly Dictionary<int, ITuiPane> _panes = [];
@@ -79,10 +80,21 @@ public sealed partial class ChatWindow : IDisposable
     private readonly Func<bool> _subagentStartSubscription;
     private readonly Func<bool> _subagentEndSubscription;
 
-    public ChatWindow(Context ctx, IAgent agent, HarnessHome home, ISessionPersistence? persistence = null, TuiSettings? settings = null, ITuiAgents? agents = null)
+    public ChatWindow(
+        Context ctx,
+        IAgent agent,
+        HarnessHome home,
+        ISessionPersistence? persistence = null,
+        TuiSettings? settings = null,
+        ITuiAgents? agents = null,
+        ITuiSessions? sessions = null)
     {
         _ctx = ctx;
         _agents = agents ?? new LocalTuiAgents(ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!);
+        _sessions = sessions ?? new LocalTuiSessions(
+            persistence ?? ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName)!,
+            ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!,
+            ctx);
         MaintenancePresenter = ctx.Get<IContextMaintenancePresenter>(IContextMaintenancePresenter.ServiceName, false);
         _home = home;
         _persistence = persistence;
@@ -96,7 +108,7 @@ public sealed partial class ChatWindow : IDisposable
             ctx.LoggerFor("tui").Warn(warning);
         _keys = keys;
         _keySequence = new KeySequenceMatcher(keys, settings?.KeySequenceTimeoutMs ?? 0);
-        _subagents = new SubagentDirectory(ctx);
+        _subagents = new SubagentDirectory(_sessions);
         LoadSkillCandidates();
         LoadProviderCatalogCandidates();
 
@@ -176,6 +188,8 @@ public sealed partial class ChatWindow : IDisposable
         {
             lock (_gate)
                 _liveSubagents.Add(notification.Info.Id);
+            // 目录由会话持有者给: 新子代理出现时清缓存, 下次查询才看得到它。
+            _subagents.Invalidate();
             QueueAction(RefreshAgentsIfActive);
         }, new EventOptions { Global = true });
 
@@ -183,6 +197,7 @@ public sealed partial class ChatWindow : IDisposable
         {
             lock (_gate)
                 _liveSubagents.Remove(notification.Info.Id);
+            _subagents.Invalidate();
             QueueAction(RefreshAgentsIfActive);
         }, new EventOptions { Global = true });
     }
@@ -1166,56 +1181,23 @@ public sealed partial class ChatWindow : IDisposable
             pane.Id == _focusedPaneId,
             (pane as ShellPane)?.Exited ?? false);
 
-    /** 读任意会话(含无窗格的后台子代理会话)的 transcript 文本; 未知 id 返回 null。渲染在独立渲染器上进行, 不触碰任何 pane 状态。 */
-    internal IReadOnlyList<string>? SnapshotSessionLines(SessionId id)
-    {
-        var session = _subagents.FindSession(id);
-        if (session is null)
-            return null;
-        var renderer = new TranscriptRenderer(MaintenancePresenter);
-        foreach (var sessionEvent in session.SnapshotEvents())
-            renderer.AppendSessionEvent(sessionEvent, replay: true);
-        return renderer.SnapshotLines();
-    }
 
     internal IReadOnlyList<MentionSessionInfo> CurrentSessions()
     {
         if (_sessionInfos is not null)
             return _sessionInfos;
 
-        var result = new List<MentionSessionInfo>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (_persistence is not null)
+        try
         {
-            try
-            {
-                foreach (var snapshot in _persistence.List())
-                {
-                    // 子代理会话不出现在会话选择浮层里(与 GUI 侧栏一致); 没写过任何事件的空会话同样不算历史。
-                    if (snapshot.Header.IsSubagent || snapshot.EventCount == 0)
-                        continue;
-                    var info = MentionSessionInfo.FromSnapshot(snapshot);
-                    if (seen.Add(info.Id))
-                        result.Add(info);
-                }
-            }
-            catch (Exception error)
-            {
-                _ctx.LoggerFor("tui").Warn($"failed to list persistent sessions: {error.Message}");
-            }
+            // 目录由会话持有者给: 客户端问宿主(本进程没有库), 本进程就是 harness 时读本地库。
+            _sessionInfos = _sessions.ListAsync(_lifetime.Token).GetAwaiter().GetResult();
         }
-
-        foreach (var agent in _ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)?.List() ?? [])
+        catch (Exception error)
         {
-            if (agent.Session.Header.IsSubagent)
-                continue;
-            var info = new MentionSessionInfo(agent.Id.ToString(), agent.Session.Header.Title, null, agent.Session.Header.CreatedAt);
-            if (seen.Add(info.Id))
-                result.Add(info);
+            _ctx.LoggerFor("tui").Warn($"failed to list sessions: {error.Message}");
+            _sessionInfos = [];
         }
-
-        _sessionInfos = result;
-        return result;
+        return _sessionInfos;
     }
 
     internal void InvalidateSessionInfos()
@@ -1577,7 +1559,10 @@ public sealed partial class ChatWindow : IDisposable
     }
 
     /**
-     * 索引还没铺满整段时先后台按页补齐(与滚轮补页同一个入口), 补完再执行 action ——
+     * 索引还没铺满整段时先把整段时间线补上再执行 action。
+     *
+     * 会话在宿主里时一次 RPC 就拿到全部用户消息(宿主手里有整份日志, 与 GUI 的时间轴同一条路径);
+     * 本进程拥有会话时仍按页扫前缀 —— 那条路上"按页"就是本地磁盘读, 没有跨进程往返。
      * 百万条会话不该在 UI 线程上把整份日志读一遍, 也不该让用户对着不动的界面猜。
      */
     private void WhenHistoryIndexed(ChatPane pane, string busyStatus, Action action)
@@ -1588,23 +1573,12 @@ public sealed partial class ChatWindow : IDisposable
             return;
         }
         var session = pane.Agent.Session;
-        var covered = pane.HistoryCoveredFrom;
-        var known = pane.KnownRevertedRanges;
+        var sessionId = pane.Agent.Id.Value;
         pane.StatusText = busyStatus;
-        _ = Task.Run(() => TranscriptHistoryIndex.Scan(session, 0, covered, known)).ContinueWith(task =>
+        _ = Task.Run(async () =>
         {
-            if (task.IsFaulted)
-            {
-                var reason = task.Exception?.GetBaseException().Message ?? "unknown";
-                QueueAction(() =>
-                {
-                    pane.SetStatusReady();
-                    pane.AppendRaw($"  时间线读取失败: {reason}\n");
-                });
-                return;
-            }
-
-            var (messages, turnStarts, reverted, coveredFrom) = task.Result;
+            var (messages, turnStarts, reverted, coveredFrom) =
+                await TimelineScanAsync(session, sessionId, pane.HistoryCoveredFrom, pane.KnownRevertedRanges).ConfigureAwait(false);
             QueueAction(() =>
             {
                 if (!IsPaneAlive(pane))
@@ -1613,7 +1587,18 @@ public sealed partial class ChatWindow : IDisposable
                 pane.SetStatusReady();
                 action();
             });
-        }, TaskScheduler.Default);
+        });
+    }
+
+    /** 客户端问宿主一次; 本地拥有会话时按页扫前缀(与滚轮补页同一个入口)。 */
+    private async Task<(List<SessionTimeline.Entry>, List<long>, List<(long From, long To)>, long)> TimelineScanAsync(
+        Session session, string sessionId, long coveredFrom, IReadOnlyList<(long From, long To)> knownReverted)
+    {
+        if (await _sessions.TimelineAsync(sessionId, _lifetime.Token).ConfigureAwait(false) is { } timeline)
+            return ([.. timeline], [], [.. knownReverted], 0);
+        var scan = await Task.Run(
+            () => TranscriptHistoryIndex.Scan(session, 0, coveredFrom, knownReverted), _lifetime.Token).ConfigureAwait(false);
+        return (scan.Messages, scan.TurnStarts, scan.Reverted, scan.CoveredFrom);
     }
 
     /** 执行 `/timestamp <action> <target>`; 目标解析失败时只打印用法, 不动会话。 */
@@ -1676,9 +1661,10 @@ public sealed partial class ChatWindow : IDisposable
      */
     private static string TargetTextOf(ChatPane pane, long seq, SessionTimeline.Entry message)
     {
-        if (message.Text is { Length: > 0 } text)
+        // 先按 seq 从投影里取全文: 宿主给的时间线只带预览(截断到 60 字), 拿它回填输入区会把消息截掉。
+        if (pane.Agent.Session.EventAt(seq) is { } sessionEvent && SessionTimeline.UserText(sessionEvent) is { Length: > 0 } text)
             return text;
-        return pane.Agent.Session.EventAt(seq) is { } sessionEvent ? SessionTimeline.UserText(sessionEvent) : "";
+        return message.Text ?? "";
     }
 
     /** A grouped revision previews every affected file and keeps the selected IDE content authoritative over checkpoints. */
@@ -1700,7 +1686,7 @@ public sealed partial class ChatWindow : IDisposable
         if (action == "fork")
         {
             if (nearest is { } seq)
-                await ForkAtAsync(pane, seq, messages.First(entry => entry.Seq == seq).Text);
+                await ForkAtAsync(pane, seq, TargetTextOf(pane, seq, messages.First(entry => entry.Seq == seq)));
             else
                 pane.AppendRaw("  No user message exists before this history window.\n");
             return;
@@ -1813,6 +1799,20 @@ public sealed partial class ChatWindow : IDisposable
     /** 会话截断到该消息之前并把消息回填输入区; 文件侧先按检查点恢复到 <= seq。 */
     private async Task RevertToAsync(ChatPane pane, long seq, string targetText, bool restoreFiles = true)
     {
+        // 会话在宿主里: 检查点恢复与会话截断都在那边做, 客户端在自己的投影上截断只会得到一份宿主不认的日志。
+        if (await _sessions.RevertAsync(pane.Agent.Id.Value, seq, _lifetime.Token).ConfigureAwait(false) is { } hostResult)
+        {
+            QueueAction(() =>
+            {
+                if (!IsPaneAlive(pane))
+                    return;
+                pane.Input = targetText;
+                pane.Cursor = pane.Input.Length;
+                pane.StickToBottom = true;
+                pane.AppendRaw($"  {hostResult}\n");
+            });
+            return;
+        }
         var restore = _ctx.Get<CheckpointService>(CheckpointService.ServiceName, false);
         if (restoreFiles && restore is not null && pane.CurrentCwd() is { Length: > 0 } cwd)
         {
@@ -1853,26 +1853,19 @@ public sealed partial class ChatWindow : IDisposable
      */
     private async Task ForkAtAsync(ChatPane pane, long seq, string targetText)
     {
-        var session = pane.Agent.Session;
-        var persistence = _ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false);
-        if (persistence is null)
-        {
-            pane.AppendRaw("  fork 不可用: 会话持久化未启用\n");
-            return;
-        }
-
-        SessionId forked;
+        string forked;
         try
         {
-            var boundary = pane.TurnStartOf(seq);
-            forked = SessionFork.Fork(persistence, session, boundary, SessionFork.ForkTitle(session, seq), pane.CurrentCwd());
+            // 分叉要在持有会话的那一侧执行: 客户端在本进程复制前缀只会得到一份宿主不认的日志。
+            forked = await _sessions.ForkAsync(pane.Agent.Id.Value, seq, _lifetime.Token);
         }
-        catch (InvalidOperationException error)
+        catch (Exception error) when (error is InvalidOperationException or IOException)
         {
             pane.AppendRaw($"  {error.Message}\n");
             return;
         }
 
+        InvalidateSessionInfos();
         await ResumeSession(pane, $"/resume {forked}", targetText,
             notice: $"  forked -> {forked}, 消息已回填输入区\n");
     }
@@ -1995,35 +1988,25 @@ public sealed partial class ChatWindow : IDisposable
 
     private async Task ExecuteSessionDelete(ChatPane pane, string raw)
     {
-        var commands = _ctx.Get<CommandsService>(CommandsService.ServiceName);
-        if (commands is null)
+        var target = raw["delete".Length..].Trim();
+        if (target.Length == 0)
         {
-            pane.AppendRaw("  commands service unavailable\n");
+            pane.AppendRaw("  usage: /session delete <id>\n");
             return;
         }
 
         try
         {
-            var execution = await commands.Execute(pane.Agent, $"/session {raw}");
-            string? resultText = null;
-            if (execution is null)
-                resultText = $"  unknown command: /session {raw}\n";
-            else if (execution.Result is CommandResult.Success { Text: { } successText } && successText.Length > 0)
-                resultText = $"  {successText}\n";
-            else if (execution.Result is CommandResult.Error error)
-                resultText = $"  {error.Text}\n";
-            if (resultText is not null)
-                pane.AppendRaw(resultText);
-            if (execution?.Result is CommandResult.Success)
-            {
-                pane.CommandMenu?.Close();
-                pane.DeleteConfirmSessionId = null;
-                InvalidateSessionInfos();
-            }
+            // 删除落在会话持有者身上: 客户端的本地库是空的, 它删不掉任何东西。
+            await _sessions.DeleteAsync(target, _lifetime.Token);
+            pane.CommandMenu?.Close();
+            pane.DeleteConfirmSessionId = null;
+            InvalidateSessionInfos();
+            pane.AppendRaw($"  deleted session {target}\n");
         }
         catch (Exception error)
         {
-            pane.AppendRaw($"  command failed: {error.Message}\n");
+            pane.AppendRaw($"  delete failed: {error.Message}\n");
         }
     }
 
@@ -2332,17 +2315,22 @@ public sealed partial class ChatWindow : IDisposable
             return;
         }
 
-        var session = _subagents.FindSession(sessionId);
-        if (session is null)
+        // 子代理会话同样在宿主里: 打开一条只读投影给窗格渲染, 随窗格关闭释放。
+        TuiSessionView view;
+        try
         {
-            InputPane.AppendRaw($"  subagent session not found: {sessionId}\n");
+            view = _sessions.OpenSessionAsync(sessionId, _lifetime.Token).GetAwaiter().GetResult();
+        }
+        catch (Exception error)
+        {
+            InputPane.AppendRaw($"  subagent session unavailable: {sessionId} - {error.Message}\n");
             return;
         }
 
         _agentsActive = false;
         var id = _nextPaneId++;
         SplitPaneAt(null, id);
-        _panes[id] = new SubagentPane(this, id, session, _subagents);
+        _panes[id] = new SubagentPane(this, id, view.Session, _subagents, view.Lifetime);
         _focusedPaneId = id;
         _paneLayout = LayoutEngine.EvaluatePanes(_paneTree, _paneArea);
         RenderVersion++;
@@ -3080,7 +3068,25 @@ public sealed partial class ChatWindow : IDisposable
             if (_liveSubagents.Contains(id))
                 return true;
         }
-        return _subagents.IsLive(id);
+        // 存活与否由会话持有者报上来: 客户端的子代理跑在宿主里, 本地根本没有它的 agent。
+        return _subagents.Descendants(InputPane.Agent.Id).Any(node => node.Id == id && node.Live);
+    }
+
+    /**
+     * 打开某个会话的只读视图(子代理窗格的兄弟/父会话导航用); 未知或打不开时返回 null。
+     * 客户端这里是一次到宿主的投影, 所以只按需打开: 同一个会话重复导航会拿到各自独立的视图。
+     */
+    internal Session? TryOpenSession(SessionId id)
+    {
+        try
+        {
+            return _sessions.OpenSessionAsync(id, _lifetime.Token).GetAwaiter().GetResult().Session;
+        }
+        catch (Exception error)
+        {
+            InputPane.AppendRaw($"  session unavailable: {id.Value} - {error.Message}\n");
+            return null;
+        }
     }
 
     private void DrawPanes(CellGrid grid)
@@ -3281,14 +3287,3 @@ public sealed partial class ChatWindow : IDisposable
         set => _terminals = value;
     }
 }
-
-
-
-
-
-
-
-
-
-
-

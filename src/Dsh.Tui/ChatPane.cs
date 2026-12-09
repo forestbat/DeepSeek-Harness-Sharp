@@ -1272,7 +1272,8 @@ public sealed class ChatPane : ITuiPane
     private void AppendSubagentSummary(SubagentNode child, int foldStart)
     {
         var label = child.Label ?? child.Id.Value;
-        var session = _window.Subagents.FindSession(child.Id);
+        // 摘要要读子会话本身: 客户端从这里是一次到宿主的投影, 拿不到就当没有(折叠仍然成立, 只是没有内联摘要)。
+        var session = _window.TryOpenSession(child.Id);
         var summary = session is null ? "" : BuildToolCallSummary(session);
         Renderer.AppendRaw(summary.Length == 0
             ? $"\n  subagent {label}: no tool calls\n"
@@ -3128,8 +3129,3 @@ public sealed class ChatPane : ITuiPane
         PendingQuestions?.TrySetResult(AskUserQuestionAnswer.Dismissed);
     }
 }
-
-
-
-
-

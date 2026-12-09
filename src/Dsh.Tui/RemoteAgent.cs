@@ -1,5 +1,6 @@
 using Dsh.Core;
 using Dsh.Llm;
+using Dsh.RemoteHost;
 using Dsh.Runtime;
 using Dsh.Workspace;
 
@@ -13,7 +14,8 @@ namespace Dsh.Tui;
  */
 internal sealed class RemoteAgent : IAgent, IDisposable
 {
-    private readonly IWorkspaceAgents _agents;
+    private readonly IWorkspaceHost _host;
+    private readonly RemoteSessionView _view;
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Lock _gate = new();
     private volatile AgentStatus _status = AgentStatus.Idle;
@@ -21,18 +23,18 @@ internal sealed class RemoteAgent : IAgent, IDisposable
     private TaskCompletionSource? _idle;
     private bool _disposed;
 
-    private RemoteAgent(Context ctx, IWorkspaceAgents agents, Session session, AgentOptions options)
+    private RemoteAgent(Context ctx, IWorkspaceHost host, RemoteSessionView view, AgentOptions options)
     {
         Ctx = ctx;
-        _agents = agents;
-        Session = session;
+        _host = host;
+        _view = view;
         Options = options;
         ScopeKey = new ScopeKey();
     }
 
     public SessionId Id => Session.Id;
 
-    public Session Session { get; }
+    public Session Session => _view.Session;
 
     public ScopeKey ScopeKey { get; }
 
@@ -43,8 +45,8 @@ internal sealed class RemoteAgent : IAgent, IDisposable
     public AgentOptions Options { get; }
 
     /**
-     * 接管一个已在 host 里活着的会话: 先取整份快照落到本地 `Session`, 再从快照末尾订阅实时事件。
-     * `cancellationToken` 只约束这段握手, 之后的推送活到 `Dispose`。
+     * 接管一个已在 host 里的会话: 视图负责快照 + 实时订阅, 这里只包一层 `IAgent` 的发送/打断语义。
+     * `cancellationToken` 只约束握手, 之后的推送活到 `Dispose`。
      */
     public static async Task<RemoteAgent> OpenAsync(
         Context ctx,
@@ -53,39 +55,10 @@ internal sealed class RemoteAgent : IAgent, IDisposable
         AgentOptions options,
         CancellationToken cancellationToken)
     {
-        var snapshot = await host.GetSessionSnapshotAsync(sessionId, cancellationToken).ConfigureAwait(false);
-        var session = Session.FromRestore(
-            SessionId.Create(sessionId), snapshot.Events, snapshot.Header, inheritedEventCount: 0);
-        var agent = new RemoteAgent(ctx, host.Agent, session, options);
-        _ = Task.Run(() => agent.PumpAsync(host, sessionId, snapshot.Events.Count));
+        var view = await RemoteSessionView.OpenAsync(ctx, host, sessionId, cancellationToken).ConfigureAwait(false);
+        var agent = new RemoteAgent(ctx, host, view, options);
+        agent.BecomeIdle();
         return agent;
-    }
-
-    /** 实时事件: 逐条追加到本地会话。连接断了就把状态落回 Idle —— UI 不再显示"正在生成"。 */
-    private async Task PumpAsync(IWorkspaceHost host, string sessionId, long fromSeq)
-    {
-        try
-        {
-            await foreach (var frame in host.SubscribeAsync(sessionId, fromSeq, _lifetime.Token).ConfigureAwait(false))
-            {
-                if (frame.Event is not { } sessionEvent)
-                    continue;
-                lock (_gate)
-                {
-                    if (sessionEvent.Seq < Session.Seq)
-                        continue;
-                    // 序号对齐时直接追加; 出现空洞说明本地与宿主错位, 交给下一次 Resume 重建。
-                    if (sessionEvent.Seq > Session.Seq)
-                        continue;
-                    Session.Append(sessionEvent.Data, sessionEvent.SurfaceOp);
-                }
-            }
-        }
-        catch (Exception)
-        {
-            // 宿主断开/被重启: 会话来源没了, 这里只把状态收干净。
-        }
-        BecomeIdle();
     }
 
     public void Send(UserMessage message, string target, bool wakeup) => Prompt(message);
@@ -96,10 +69,12 @@ internal sealed class RemoteAgent : IAgent, IDisposable
 
     public void Inject(UserMessage message) => Prompt(message);
 
+    /** 文本与图片一起发给宿主: 附件字节在本进程按内容寻址存着, 这里只把引用换成宿主认的 base64。 */
     private void Prompt(UserMessage message)
     {
         var text = Flatten(message);
-        if (text.Length == 0)
+        var images = ImagesOf(message);
+        if (text.Length == 0 && images.Count == 0)
             return;
         lock (_gate)
         {
@@ -110,13 +85,29 @@ internal sealed class RemoteAgent : IAgent, IDisposable
         {
             try
             {
-                await _agents.PromptAgentAsync(Id.Value, text, _lifetime.Token).ConfigureAwait(false);
+                await _host.SendMessageAsync(Id.Value, text, images, _lifetime.Token).ConfigureAwait(false);
             }
             catch (Exception)
             {
                 BecomeIdle();
             }
         });
+    }
+
+    private IReadOnlyList<RemoteImageBlock> ImagesOf(UserMessage message)
+    {
+        if (Ctx.Get<IAttachmentStore>(FileAttachmentStore.ServiceName, false) is not { } store)
+            return [];
+        var images = new List<RemoteImageBlock>();
+        foreach (var image in message.Content.OfType<ImageBlock>())
+        {
+            if (!store.TryRead(image.Attachment.AttachmentId, out var bytes))
+                continue;
+            images.Add(new RemoteImageBlock(
+                image.Attachment.MediaType, image.Attachment.Width, image.Attachment.Height,
+                image.Attachment.Name, Convert.ToBase64String(bytes)));
+        }
+        return images;
     }
 
     /** 一轮结束的标志来自宿主推来的事件; UI 只关心"能不能再发"。 */
@@ -140,7 +131,7 @@ internal sealed class RemoteAgent : IAgent, IDisposable
         {
             try
             {
-                await _agents.CancelAgentAsync(Id.Value, _lifetime.Token).ConfigureAwait(false);
+                await _host.InterruptAsync(Id.Value, _lifetime.Token).ConfigureAwait(false);
             }
             catch (Exception)
             {
@@ -150,7 +141,7 @@ internal sealed class RemoteAgent : IAgent, IDisposable
         MarkIdle();
     }
 
-    /** 空闲时立即完成; 正在跑就等这一轮结束。 */
+    /** 空闲时立即完成; 正在跑就等这一轮结束 —— 轮次结束由宿主推来的 TurnEnd 事件驱动。 */
     public Task WhenIdle()
     {
         lock (_gate)
@@ -167,7 +158,6 @@ internal sealed class RemoteAgent : IAgent, IDisposable
         _disposed = true;
         _lifetime.Cancel();
         _lifetime.Dispose();
+        _view.Dispose();
     }
 }
-
-

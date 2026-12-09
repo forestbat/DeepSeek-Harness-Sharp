@@ -50,6 +50,12 @@ public static class TuiRunner
             var agents = localHost is null
                 ? (ITuiAgents)new LocalTuiAgents(app.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!)
                 : new RemoteTuiAgents(localHost, app.Ctx);
+            var sessions = localHost is null
+                ? (ITuiSessions)new LocalTuiSessions(
+                    app.Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName)!,
+                    app.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!,
+                    app.Ctx)
+                : new RemoteTuiSessions(localHost, app.Ctx);
             var (agent, resumeError) = await CreateOrResumeAgentAsync(app, agents, cwd, resumeSessionId);
             if (agent is null)
             {
@@ -59,9 +65,9 @@ public static class TuiRunner
             }
 
             if (Console.IsInputRedirected)
-                return await RunNonInteractiveAsync(app, agents, agent, localHost);
+                return await RunNonInteractiveAsync(app, agents, sessions, agent, localHost);
 
-            return await RunInteractiveAsync(app, agents, agent, shell, localHost is null ? null : new HostTerminalProvider(localHost.Pty), localHost);
+            return await RunInteractiveAsync(app, agents, sessions, agent, shell, localHost is null ? null : new HostTerminalProvider(localHost.Pty), localHost, localSessions: localHost is null);
         }
         finally
         {
@@ -128,9 +134,9 @@ public static class TuiRunner
     }
 
 
-    private static async Task<int> RunNonInteractiveAsync(HarnessApp app, ITuiAgents agents, IAgent agent, IWorkspaceHost? localHost)
+    private static async Task<int> RunNonInteractiveAsync(HarnessApp app, ITuiAgents agents, ITuiSessions sessions, IAgent agent, IWorkspaceHost? localHost)
     {
-        using var chat = new ChatWindow(app.Ctx, agent, app.Home, app.Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName), new TuiSettings(app.Home), agents);
+        using var chat = new ChatWindow(app.Ctx, agent, app.Home, app.Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false), new TuiSettings(app.Home), agents, sessions);
         chat.DrainUi();
         var size = GetConsoleSize();
         var layout = LayoutEngine.Calculate(size.Width, size.Height);
@@ -146,7 +152,7 @@ public static class TuiRunner
         return 0;
     }
 
-    private static async Task<int> RunInteractiveAsync(HarnessApp app, ITuiAgents agents, IAgent agent, bool startShell = false, ITerminalProvider? terminals = null, IWorkspaceHost? terminalHost = null)
+    private static async Task<int> RunInteractiveAsync(HarnessApp app, ITuiAgents agents, ITuiSessions sessions, IAgent agent, bool startShell = false, ITerminalProvider? terminals = null, IWorkspaceHost? terminalHost = null, bool localSessions = false)
     {
         SetConsoleInteractive(true);
         using var inputSource = CreateInputSource(app);
@@ -157,7 +163,7 @@ public static class TuiRunner
         var renderer = new AnsiRenderer();
         var grid = new CellGrid(DefaultColumns, DefaultRows);
         var forceFull = true;
-        using var chat = new ChatWindow(app.Ctx, agent, app.Home, app.Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName), new TuiSettings(app.Home), agents);
+        using var chat = new ChatWindow(app.Ctx, agent, app.Home, app.Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false), new TuiSettings(app.Home), agents, sessions);
         if (terminals is not null)
             chat.Terminals = terminals;
         if (terminalHost is { } hostForTerminals)
@@ -219,7 +225,7 @@ public static class TuiRunner
                     {
                         // 常驻会话: 只通知 proxy 离开, 自己接着跑(标记是 OSC, 不会污染画面)。
                         chat.ClearDetachRequest();
-            
+
                         await Console.Out.FlushAsync();
                     }
                     forceFull = false;
@@ -259,8 +265,9 @@ public static class TuiRunner
             SetConsoleInteractive(false);
         }
 
-        var sessions = app.Ctx.Get<SessionStore>(SessionStore.ServiceName)!;
-        await sessions.Flush(agent.Session);
+        // 会话在宿主里时由宿主落盘: 客户端这一侧既没有它的事件, 也没有写句柄。
+        if (localSessions && app.Ctx.Get<SessionStore>(SessionStore.ServiceName, false) is { } store)
+            await store.Flush(agent.Session);
         return 0;
     }
 
@@ -354,6 +361,12 @@ public static class TuiRunner
         ITuiAgents agents = localHost is null
             ? new LocalTuiAgents(app.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!)
             : new RemoteTuiAgents(localHost, app.Ctx);
+        ITuiSessions sessions = localHost is null
+            ? new LocalTuiSessions(
+                app.Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName)!,
+                app.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!,
+                app.Ctx)
+            : new RemoteTuiSessions(localHost, app.Ctx);
         var (agent, resumeError) = CreateOrResumeAgentAsync(app, agents, cwd, resumeSessionId).GetAwaiter().GetResult();
         if (agent is null)
         {
@@ -366,11 +379,11 @@ public static class TuiRunner
             var preferredCard = GpuCatalog.ApplyProcessSelection(app.Home);
             var atlas = CreateAtlasForTerminal();
             var prewarm = Task.Run(() => atlas.Prewarm());
-            using var chat = new ChatWindow(app.Ctx, agent, app.Home, settings: new TuiSettings(app.Home), agents: agents);
+            using var chat = new ChatWindow(app.Ctx, agent, app.Home, settings: new TuiSettings(app.Home), agents: agents, sessions: sessions);
             chat.RegisterPaneTools();
             // 宿主侧的 pane_* 工具要能看到这里的窗格: 目录推上去, 输入拖下来。
             using var panes = PanePublisher.Mount(localHost, chat);
-    
+
             using var renderer = new GpuRenderer(chat, atlas, gpuScreenshot, gpuCard, preferredCard, gpuCapturePlan, vsync: GpuCatalog.LoadVsync(app.Home), backend: backend);
             if (startShell)
                 chat.AddShellPane();
@@ -411,23 +424,23 @@ public static class TuiRunner
                 Console.Error.WriteLine($"字形预热失败：{error.Message}");
             }
             // 会话在宿主里时由宿主落盘: 客户端这一侧既没有它的事件, 也没有写句柄。
-            if (localHost is null && app.Ctx.Get<SessionStore>(SessionStore.ServiceName, false) is { } sessions)
-                sessions.Flush(agent.Session).GetAwaiter().GetResult();
+            if (localHost is null && app.Ctx.Get<SessionStore>(SessionStore.ServiceName, false) is { } localStore)
+                localStore.Flush(agent.Session).GetAwaiter().GetResult();
             return exitSignal != 0 ? 128 + exitSignal : 0;
         }
         catch (Exception error)
         {
-            return ReturnGpuUnavailable(app, agents, agent, error.Message);
+            return ReturnGpuUnavailable(app, agents, sessions, agent, error.Message);
         }
     }
 
-    private static int ReturnGpuUnavailable(HarnessApp app, ITuiAgents agents, IAgent agent, string reason)
+    private static int ReturnGpuUnavailable(HarnessApp app, ITuiAgents agents, ITuiSessions sessions, IAgent agent, string reason)
     {
         Console.Error.WriteLine($"GPU unavailable: {reason}");
         if (Console.IsInputRedirected)
             return 1;
         using var rawMode = TerminalRawMode.TryEnable(enableMouse: true, emitMouseReports: true);
-        return RunInteractiveAsync(app, agents, agent, terminals: null).GetAwaiter().GetResult();
+        return RunInteractiveAsync(app, agents, sessions, agent, terminals: null, localSessions: sessions is LocalTuiSessions).GetAwaiter().GetResult();
     }
 
     /**
@@ -475,30 +488,4 @@ public static class TuiRunner
             return (DefaultColumns, DefaultRows);
         }
     }
-
-
-
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

@@ -19,14 +19,18 @@ internal sealed class SubagentPane : ITuiPane
     private int _wrapWidth = -1;
     private List<string>? _wrapLines;
 
-    public SubagentPane(ChatWindow window, int id, Session session, SubagentDirectory directory)
+    public SubagentPane(ChatWindow window, int id, Session session, SubagentDirectory directory, IDisposable? lifetime = null)
     {
         _window = window;
         _directory = directory;
         _session = session;
+        _lifetime = lifetime;
         Id = id;
         ReplayEvents();
     }
+
+    /** 会话视图的生命周期(客户端的投影要在这里断开); 本地会话由 store 持有, 传 null。 */
+    private IDisposable? _lifetime;
 
     public int Id { get; }
 
@@ -211,8 +215,7 @@ internal sealed class SubagentPane : ITuiPane
     {
         if (_session.Header.ParentSession is not { } parentId)
             return;
-        var parent = _directory.FindSession(parentId);
-        if (parent is not null && SubagentDescriptorPayload.IdentityOf(parent) is not null)
+        if (_window.TryOpenSession(parentId) is { } parent && SubagentDescriptorPayload.IdentityOf(parent) is not null)
             NavigateTo(parent);
         else
             _window.CloseSubagentView(this, parentId);
@@ -237,7 +240,7 @@ internal sealed class SubagentPane : ITuiPane
         if (index < 0)
             return;
         var target = siblings[(index + step + siblings.Count) % siblings.Count];
-        if (_directory.FindSession(target.Id) is { } session)
+        if (_window.TryOpenSession(target.Id) is { } session)
             NavigateTo(session);
     }
 
@@ -254,7 +257,10 @@ internal sealed class SubagentPane : ITuiPane
         ReplayEvents();
     }
 
+    /** 关窗即断开这条投影: 远端会话的订阅与登记都在 Lifetime 里, 不释放就一直在收事件。 */
     public void Dispose()
     {
+        _lifetime?.Dispose();
+        _lifetime = null;
     }
 }

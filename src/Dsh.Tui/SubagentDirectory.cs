@@ -1,41 +1,54 @@
-using Dsh.Runtime;
 using Dsh.Llm;
-using Dsh.Core;
-using Dsh.Sdk;
 
 namespace Dsh.Tui;
 
 /** 子代理树条目: Id/Label/Mode/层级 来自持久化 descriptor, live 由通知与 GetLive 共同判定。 */
-internal sealed record SubagentNode(
+public sealed record SubagentNode(
     SessionId Id,
     SessionId? Parent,
     int Depth,
     string Mode,
     string? Label,
-    bool HasChildren);
+    bool HasChildren,
+    bool Live = false);
 
 /**
- * TUI 侧子代理查询层: 经 ISubagentService 契约消费进程内子代理的子树/活代理查询与 SessionStore,
- * 不引入新协议; 服务缺失时全部退化为空结果。
+ * TUI 侧子代理查询层: 目录由会话持有者给(客户端问宿主), 本进程只做缓存与树形重排。
+ *
+ * 子代理本来就跑在宿主进程里, 所以"有哪些子代理"必须问宿主; 本地进程读自己的注册表只会读到空表。
+ * 缓存活到下一次刷新: 事件驱动(子代理开始/结束通知)和按键刷新都走 `Invalidate`。
  */
-internal sealed class SubagentDirectory
+internal sealed class SubagentDirectory(ITuiSessions sessions)
 {
-    private readonly ISubagentService? _runtime;
-    private readonly SessionStore? _store;
+    private readonly Dictionary<SessionId, IReadOnlyList<SubagentNode>> _byRoot = [];
 
-    public SubagentDirectory(Context ctx)
-    {
-        _runtime = ctx.Get<ISubagentService>(ISubagentService.ServiceName, false);
-        _store = ctx.Get<SessionStore>(SessionStore.ServiceName, false);
-    }
+    /** 清掉缓存: 新的子代理开始/结束时调用, 下次查询重新问会话持有者。 */
+    public void Invalidate() => _byRoot.Clear();
 
     public IReadOnlyList<SubagentNode> Descendants(SessionId root)
     {
-        var nodes = QueryDescendants(root);
+        if (_byRoot.TryGetValue(root, out var cached))
+            return cached;
+        IReadOnlyList<SubagentNode> nodes;
+        try
+        {
+            nodes = sessions.SubagentsAsync(root, CancellationToken.None).GetAwaiter().GetResult();
+        }
+        catch (Exception)
+        {
+            // 宿主暂时不可达: 当作还没有子代理, 下次刷新再问。
+            return [];
+        }
+        nodes = Order(nodes, root);
+        _byRoot[root] = nodes;
+        return nodes;
+    }
+
+    /** 平铺结果按父链重排为稳定的前序树: 同层兄弟按会话创建序。 */
+    private static IReadOnlyList<SubagentNode> Order(IReadOnlyList<SubagentNode> nodes, SessionId root)
+    {
         if (nodes.Count == 0)
             return nodes;
-
-        // 后端返回的平铺顺序会把同层兄弟先全部列出再下钻; 这里按会话创建顺序重排为稳定的前序树。
         var byParent = new Dictionary<SessionId, List<SubagentNode>>();
         foreach (var node in nodes)
         {
@@ -46,7 +59,7 @@ internal sealed class SubagentDirectory
             children.Add(node);
         }
 
-        var ordered = new List<SubagentNode>();
+        var ordered = new List<SubagentNode>(nodes.Count);
         var visited = new HashSet<SessionId> { root };
         AddChildren(root, 1);
         return ordered;
@@ -55,9 +68,7 @@ internal sealed class SubagentDirectory
         {
             if (!byParent.TryGetValue(parentId, out var children))
                 return;
-            foreach (var child in children
-                         .OrderBy(node => CreationTime(node.Id))
-                         .ThenBy(node => node.Id.Value, StringComparer.Ordinal))
+            foreach (var child in children.OrderBy(node => node.Id.Value, StringComparer.Ordinal))
             {
                 if (!visited.Add(child.Id))
                     continue;
@@ -67,61 +78,12 @@ internal sealed class SubagentDirectory
         }
     }
 
-    private IReadOnlyList<SubagentNode> QueryDescendants(SessionId root)
-    {
-        if (_runtime is null)
-            return [];
-        try
-        {
-            return _runtime.ListDescendantsAsync(root).GetAwaiter().GetResult()
-                .OfType<SubagentListEntry.Child>()
-                .Select(child => new SubagentNode(
-                    child.Id,
-                    child.Parent,
-                    child.Depth ?? 0,
-                    child.Mode,
-                    child.Label,
-                    child.HasChildren))
-                .ToList();
-        }
-        catch (Exception)
-        {
-            return [];
-        }
-    }
-
+    /** 某一层的直接子节点(子代理窗格的兄弟导航用)。 */
     public IReadOnlyList<SubagentNode> Children(SessionId parent)
-    {
-        if (_runtime is null)
-            return [];
-        try
-        {
-            return _runtime.ListChildrenAsync(parent).GetAwaiter().GetResult()
-                .OfType<SubagentListEntry.Child>()
-                .Select(child => new SubagentNode(
-                    child.Id,
-                    parent,
-                    DepthOf(child.Id),
-                    child.Mode,
-                    child.Label,
-                    child.HasChildren))
-                .ToList();
-        }
-        catch (Exception)
-        {
-            return [];
-        }
-    }
+        => [.. Descendants(parent).Where(node => node.Parent == parent)];
 
     public SubagentNode? FindChildByLabel(SessionId parent, string label)
         => Children(parent).FirstOrDefault(child => string.Equals(child.Label, label, StringComparison.Ordinal));
-
-    public Session? FindSession(SessionId id)
-        => _runtime?.GetLive(id)?.Session ?? _store?.Get(id);
-
-    public bool IsLive(SessionId id) => _runtime?.GetLive(id) is not null;
-
-    private int DepthOf(SessionId id) => _store?.Get(id)?.Header.DelegationDepth ?? 0;
-
-    private long CreationTime(SessionId id) => _store?.Get(id)?.Header.CreatedAt ?? 0;
 }
+
+
