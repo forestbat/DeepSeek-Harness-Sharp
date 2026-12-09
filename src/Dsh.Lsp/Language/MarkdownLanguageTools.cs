@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
 using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Protocol;
 using Dsh.Lsp.Tools;
@@ -25,7 +24,7 @@ public sealed class MarkdownLanguageTools : ILanguageToolProvider
         LanguageMemberKinds.None,
         LanguageFlowFeatures.None);
 
-    public IReadOnlyList<ToolDefinition> CreateTools() =>
+    public IReadOnlyList<LspTool> CreateTools() =>
     [
         new()
         {
@@ -38,17 +37,13 @@ public sealed class MarkdownLanguageTools : ILanguageToolProvider
                     ["root"] = LspToolSupport.RootParameter(),
                 },
                 "path"),
-            Output = LspToolSupport.Output(),
             Execute = ExecuteAsync,
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-            Disclosure = new ToolDisclosure("lsp:markdown", "Markdown outline, links and code blocks."),
         },
     ];
 
-    private static async Task<object?> ExecuteAsync(JsonElement args, ToolRunContext exec)
+    private static async Task<object?> ExecuteAsync(JsonElement args, LspToolCall call)
     {
-        var (document, _) = await LspToolSupport.LocateAsync(args, exec, LanguageId).ConfigureAwait(false);
+        var (document, _) = await LspToolSupport.LocateAsync(args, call, LanguageId).ConfigureAwait(false);
         var markdown = Markdig.Markdown.Parse(document.Text);
         var directory = Path.GetDirectoryName(document.Uri.Replace("file:///", string.Empty, StringComparison.Ordinal));
         var headings = Headings(markdown);

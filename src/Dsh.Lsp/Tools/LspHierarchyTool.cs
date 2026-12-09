@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
 using Dsh.Lsp.Model;
 using Dsh.Lsp.Protocol;
 
@@ -9,12 +8,12 @@ namespace Dsh.Lsp.Tools;
 /** T8 (I9): 调用与类型层级, 按方向展开。 */
 internal static class LspHierarchyTool
 {
-    public const string Name = "lsp_hierarchy";
+    public const string Name = "hierarchy";
 
     private const int DefaultDepth = 1;
     private const int DefaultMaxNodes = 200;
 
-    public static ToolDefinition Definition(LspToolSession session)
+    public static LspTool Definition(LspToolSession session)
         => new()
         {
             Name = Name,
@@ -42,26 +41,20 @@ internal static class LspHierarchyTool
                     ["cursor"] = LspToolSupport.NumberParameter("Offset to continue from, as returned by next."),
                 },
                 "path"),
-            Output = LspToolSupport.Output(),
-            Execute = (args, exec) => ExecuteAsync(args, exec, session),
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-            Disclosure = new ToolDisclosure(
-                LspToolSupport.GraphGroup,
-                "Return the call or type hierarchy around one symbol."),
+            Execute = (args, call) => ExecuteAsync(args, call, session),
         };
 
-    private static async Task<object?> ExecuteAsync(JsonElement args, ToolRunContext exec, LspToolSession session)
+    private static async Task<object?> ExecuteAsync(JsonElement args, LspToolCall call, LspToolSession session)
     {
-        var path = LspToolSession.ResolvePath(args, exec, session);
-        var (workspace, _) = session.Resolve(args, exec);
-        var snapshot = await workspace.GetSnapshotAsync(path, null, exec.Signal).ConfigureAwait(false);
+        var path = call.Resolve(args, "path");
+        var (workspace, _) = session.Resolve(args, call);
+        var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
         var pending = workspace.PendingWork(path);
         var kind = LspJson.String(args, "kind") ?? "call";
         var direction = LspJson.String(args, "direction") ?? "both";
         var maxNodes = Math.Max(1, LspToolSupport.Int(args, "max_nodes", DefaultMaxNodes));
         var cursor = Math.Max(0, LspToolSupport.Int(args, "cursor", 0));
-        var hierarchy = await workspace.GetHierarchyAtAsync(path, LspToolSupport.Position(args), null, exec.Signal).ConfigureAwait(false);
+        var hierarchy = await workspace.GetHierarchyAtAsync(path, LspToolSupport.Position(args), null, call.Signal).ConfigureAwait(false);
         var edges = Filter(hierarchy, kind, direction);
         var (page, more) = LspToolSupport.Page(edges, maxNodes, cursor);
         return new JsonObject

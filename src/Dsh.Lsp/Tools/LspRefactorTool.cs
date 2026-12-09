@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
 using Dsh.Lsp.Model;
 using Dsh.Lsp.Protocol;
 using Dsh.Lsp.Workspace;
@@ -14,9 +13,9 @@ namespace Dsh.Lsp.Tools;
  */
 internal static class LspRefactorTool
 {
-    public const string Name = "lsp_refactor";
+    public const string Name = "refactor";
 
-    public static ToolDefinition Definition(LspToolSession session)
+    public static LspTool Definition(LspToolSession session)
         => new()
         {
             Name = Name,
@@ -40,21 +39,14 @@ internal static class LspRefactorTool
                     ["apply"] = LspToolSupport.BooleanParameter("Write the edit to disk; false previews only."),
                 },
                 "path"),
-            Output = LspToolSupport.Output(),
-            Execute = (args, exec) => ExecuteAsync(args, exec, session),
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-            Disclosure = new ToolDisclosure(
-                LspToolSupport.EditGroup,
-                "Preview or apply a rename or code action."),
-            WriteTargets = Writes,
+            Execute = (args, call) => ExecuteAsync(args, call, session),
         };
 
-    private static async Task<object?> ExecuteAsync(JsonElement args, ToolRunContext exec, LspToolSession session)
+    private static async Task<object?> ExecuteAsync(JsonElement args, LspToolCall call, LspToolSession session)
     {
-        var path = LspToolSession.ResolvePath(args, exec, session);
-        var (workspace, _) = session.Resolve(args, exec);
-        var snapshot = await workspace.GetSnapshotAsync(path, null, exec.Signal).ConfigureAwait(false);
+        var path = call.Resolve(args, "path");
+        var (workspace, _) = session.Resolve(args, call);
+        var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
         var action = LspJson.String(args, "action") ?? "prepare_rename";
         var position = LspToolSupport.Position(args);
         var apply = LspToolSupport.Bool(args, "apply");
@@ -80,10 +72,10 @@ internal static class LspRefactorTool
 
         var body = action switch
         {
-            "prepare_rename" => await PrepareAsync(workspace, path, position, exec).ConfigureAwait(false),
-            "rename" => await RenameAsync(args, workspace, path, position, apply, exec).ConfigureAwait(false),
-            "code_actions" => await ActionsAsync(workspace, path, args, position, exec).ConfigureAwait(false),
-            "apply_code_action" => await ApplyActionAsync(args, workspace, path, position, apply, exec).ConfigureAwait(false),
+            "prepare_rename" => await PrepareAsync(workspace, path, position, call).ConfigureAwait(false),
+            "rename" => await RenameAsync(args, workspace, path, position, apply, call).ConfigureAwait(false),
+            "code_actions" => await ActionsAsync(workspace, path, args, position, call).ConfigureAwait(false),
+            "apply_code_action" => await ApplyActionAsync(args, workspace, path, position, apply, call).ConfigureAwait(false),
             _ => throw new ArgumentException($"unknown action '{action}'"),
         };
         if (candidates is { Count: 1 })
@@ -130,9 +122,9 @@ internal static class LspRefactorTool
         LspWorkspace workspace,
         string path,
         LspPosition position,
-        ToolRunContext exec)
+        LspToolCall call)
     {
-        var target = await workspace.PrepareRenameAsync(path, position, exec.Signal).ConfigureAwait(false);
+        var target = await workspace.PrepareRenameAsync(path, position, call.Signal).ConfigureAwait(false);
         return new JsonObject
         {
             ["metadata"] = LspToolSupport.Metadata(
@@ -150,12 +142,12 @@ internal static class LspRefactorTool
         string path,
         LspPosition position,
         bool apply,
-        ToolRunContext exec)
+        LspToolCall call)
     {
         var newName = LspJson.String(args, "new_name")
             ?? throw new ArgumentException("new_name is required for rename");
-        var result = await workspace.ApplyRenameAsync(path, position, newName, apply, exec.Signal).ConfigureAwait(false);
-        return await AppliedAsync(workspace, path, result, apply, exec).ConfigureAwait(false);
+        var result = await workspace.ApplyRenameAsync(path, position, newName, apply, call.Signal).ConfigureAwait(false);
+        return await AppliedAsync(workspace, path, result, apply, call).ConfigureAwait(false);
     }
 
     private static async Task<JsonObject> ActionsAsync(
@@ -163,9 +155,9 @@ internal static class LspRefactorTool
         string path,
         JsonElement args,
         LspPosition position,
-        ToolRunContext exec)
+        LspToolCall call)
     {
-        var actions = await workspace.GetCodeActionsAsync(path, Window(args, position), exec.Signal).ConfigureAwait(false);
+        var actions = await workspace.GetCodeActionsAsync(path, Window(args, position), call.Signal).ConfigureAwait(false);
         return new JsonObject
         {
             ["metadata"] = LspToolSupport.Metadata(
@@ -190,14 +182,14 @@ internal static class LspRefactorTool
         string path,
         LspPosition position,
         bool apply,
-        ToolRunContext exec)
+        LspToolCall call)
     {
         var title = LspJson.String(args, "title")
             ?? throw new ArgumentException("title is required for apply_code_action");
         var result = await workspace
-            .ApplyCodeActionAsync(path, Window(args, position), title, apply, exec.Signal)
+            .ApplyCodeActionAsync(path, Window(args, position), title, apply, call.Signal)
             .ConfigureAwait(false);
-        return await AppliedAsync(workspace, path, result, apply, exec).ConfigureAwait(false);
+        return await AppliedAsync(workspace, path, result, apply, call).ConfigureAwait(false);
     }
 
     /**
@@ -209,14 +201,14 @@ internal static class LspRefactorTool
         string path,
         WorkspaceEditApplyResult result,
         bool apply,
-        ToolRunContext exec)
+        LspToolCall call)
     {
         var body = Applied(result, apply);
         if (!apply || !result.IsValid)
             return body;
-        await workspace.NotifyFileChangedAsync(path, LspFileEventType.Changed, exec.Signal).ConfigureAwait(false);
+        await workspace.NotifyFileChangedAsync(path, LspFileEventType.Changed, call.Signal).ConfigureAwait(false);
         var invalidated = await workspace
-            .ReanalyzeDependentsAsync(LspDocumentUri.FromPath(path), exec.Signal)
+            .ReanalyzeDependentsAsync(LspDocumentUri.FromPath(path), call.Signal)
             .ConfigureAwait(false);
         body["invalidated"] = new JsonArray(invalidated
             .SelectMany(invalidation => invalidation.AffectedUris)
@@ -288,18 +280,4 @@ internal static class LspRefactorTool
             new LspPosition(
                 Math.Max(0, (LspJson.Int32(args, "end_line") ?? position.Line + 1) - 1),
                 Math.Max(0, (LspJson.Int32(args, "end_character") ?? position.Character + 1) - 1)));
-
-    /** 只有会真正落盘的调用才申报写目标; preview 不碰磁盘。 */
-    private static IReadOnlyList<string> Writes(JsonElement args, ToolRunContext exec)
-    {
-        if (!LspToolSupport.Bool(args, "apply"))
-            return [];
-        var path = LspJson.String(args, "path");
-        if (path is null)
-            return [];
-        var root = LspJson.String(args, "root")
-            ?? exec.Agent?.Session.WorkingDirectory
-            ?? Environment.CurrentDirectory;
-        return [Path.GetFullPath(Path.IsPathRooted(path) ? path : Path.Combine(root, path))];
-    }
 }

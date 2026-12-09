@@ -45,6 +45,24 @@ public static class OwnerOnlyFiles
         stream.Write(contents);
     }
 
+    /** Atomically replaces an owner-only file via a restricted sibling temporary file. */
+    public static void WriteAtomic(string path, ReadOnlySpan<byte> contents)
+    {
+        if (Path.GetDirectoryName(path) is { Length: > 0 } directory)
+            EnsureDirectory(directory);
+        var temporary = $"{path}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            Write(temporary, contents);
+            File.Move(temporary, path, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(temporary))
+                File.Delete(temporary);
+        }
+    }
+
     /**
      * Binds a Unix domain socket that only the owner can connect to.
      * The socket is created inside an owner-only directory, so nobody else can reach it in the moment before its own mode is narrowed to 0600.

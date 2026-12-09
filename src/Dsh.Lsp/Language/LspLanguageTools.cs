@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
 using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Client;
 using Dsh.Lsp.Model;
@@ -24,9 +23,9 @@ public sealed class LspLanguageTools(
 {
     public LanguageInfoProfile Profile => profile;
 
-    public IReadOnlyList<ToolDefinition> CreateTools()
+    public IReadOnlyList<LspTool> CreateTools()
     {
-        var tools = new List<ToolDefinition>
+        var tools = new List<LspTool>
         {
             new()
             {
@@ -41,19 +40,13 @@ public sealed class LspLanguageTools(
                         ["root"] = LspToolSupport.RootParameter(),
                     },
                     "path"),
-                Output = LspToolSupport.Output(),
-                Execute = (args, exec) => TypeAsync(args, exec),
-                IsConcurrencySafe = _ => true,
-                TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-                Disclosure = new ToolDisclosure(
-                    $"lsp:{profile.LanguageId}",
-                    $"{profile.LanguageId} type system."),
+                Execute = (args, call) => TypeAsync(args, call),
             },
         };
 
         if (syntax is not null)
         {
-            tools.Add(new ToolDefinition
+            tools.Add(new LspTool
             {
                 Name = $"{profile.LanguageId}_syntax",
                 Description = $"Return the {profile.LanguageId} concrete syntax tree for one file.",
@@ -64,25 +57,19 @@ public sealed class LspLanguageTools(
                         ["root"] = LspToolSupport.RootParameter(),
                     },
                     "path"),
-                Output = LspToolSupport.Output(),
-                Execute = (args, exec) => SyntaxAsync(args, exec),
-                IsConcurrencySafe = _ => true,
-                TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-                Disclosure = new ToolDisclosure(
-                    $"lsp:{profile.LanguageId}",
-                    $"{profile.LanguageId} concrete syntax."),
+                Execute = (args, call) => SyntaxAsync(args, call),
             });
         }
 
         return tools;
     }
 
-    private async Task<object?> TypeAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> TypeAsync(JsonElement args, LspToolCall call)
     {
-        var (document, range) = await LspToolSupport.LocateAsync(args, exec, profile.LanguageId).ConfigureAwait(false);
+        var (document, range) = await LspToolSupport.LocateAsync(args, call, profile.LanguageId).ConfigureAwait(false);
         var expression = types is null
             ? null
-            : await types.ResolveAsync(document, range, exec.Signal).ConfigureAwait(false);
+            : await types.ResolveAsync(document, range, call.Signal).ConfigureAwait(false);
         return new JsonObject
         {
             ["languageId"] = profile.LanguageId,
@@ -103,12 +90,12 @@ public sealed class LspLanguageTools(
         };
     }
 
-    private async Task<object?> SyntaxAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> SyntaxAsync(JsonElement args, LspToolCall call)
     {
-        var (document, _) = await LspToolSupport.LocateAsync(args, exec, profile.LanguageId).ConfigureAwait(false);
+        var (document, _) = await LspToolSupport.LocateAsync(args, call, profile.LanguageId).ConfigureAwait(false);
         var cst = syntax is null
             ? null
-            : await syntax.TryParseAsync(document, exec.Signal).ConfigureAwait(false);
+            : await syntax.TryParseAsync(document, call.Signal).ConfigureAwait(false);
         return new JsonObject
         {
             ["languageId"] = profile.LanguageId,

@@ -1,46 +1,53 @@
 using Dsh.RemoteHost.Rpc;
+using Dsh.RemoteHost.Share;
 
 namespace Dsh.RemoteHost;
 
 /** host.agent.* requests, forwarded to the backend that owns the agent processes. */
-internal sealed class HostAgentMethods(IRemoteAgentBackend backend, Action ensureAuthenticated) : IAgentRpc
+internal sealed class HostAgentMethods(
+    IRemoteAgentBackend backend,
+    Func<HostShareAccessRequest, HostShareAccessGrant> authorize,
+    Func<string, string?> sessionCwdLookup) : IAgentRpc
 {
     public async Task<IReadOnlyList<RemoteAgentCatalogEntry>> CatalogAsync(CancellationToken cancellationToken)
     {
-        ensureAuthenticated();
+        _ = authorize(new(HostShareCapabilities.Agent));
         return await backend.AgentCatalogAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<RemoteSessionSummary> StartAsync(RemoteAgentStartRequest request, CancellationToken cancellationToken)
     {
-        ensureAuthenticated();
-        return await backend.StartAgentAsync(request, cancellationToken).ConfigureAwait(false);
+        var grant = authorize(new(HostShareCapabilities.Agent, Path: request.ProjectPath, Intent: "write"));
+        var target = grant.ResolvedPath is { } path ? request with { ProjectPath = path } : request;
+        return await backend.StartAgentAsync(target, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<bool> PromptAsync(RemoteAgentPrompt request, CancellationToken cancellationToken)
     {
-        ensureAuthenticated();
+        _ = authorize(new(HostShareCapabilities.Agent, SessionCwd: RequireCwd(request.SessionId)));
         await backend.PromptAgentAsync(request.SessionId, request.Text, cancellationToken).ConfigureAwait(false);
         return true;
     }
 
     public async Task<bool> CancelAsync(RemoteSessionRef request, CancellationToken cancellationToken)
     {
-        ensureAuthenticated();
+        _ = authorize(new(HostShareCapabilities.Agent, SessionCwd: RequireCwd(request.SessionId)));
         await backend.CancelAgentAsync(request.SessionId, cancellationToken).ConfigureAwait(false);
         return true;
     }
 
     public async Task<bool> StopAsync(RemoteSessionRef request, CancellationToken cancellationToken)
     {
-        ensureAuthenticated();
+        _ = authorize(new(HostShareCapabilities.Agent, SessionCwd: RequireCwd(request.SessionId)));
         await backend.StopAgentAsync(request.SessionId, cancellationToken).ConfigureAwait(false);
         return true;
     }
 
     public async Task<RemoteSessionSummary> ResumeAsync(RemoteSessionRef request, CancellationToken cancellationToken)
     {
-        ensureAuthenticated();
+        _ = authorize(new(HostShareCapabilities.Agent, SessionCwd: RequireCwd(request.SessionId)));
         return await backend.ResumeAgentAsync(request.SessionId, cancellationToken).ConfigureAwait(false);
     }
+
+    private string? RequireCwd(string sessionId) => sessionCwdLookup(sessionId) ?? "";
 }

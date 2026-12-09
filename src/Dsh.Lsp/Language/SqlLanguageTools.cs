@@ -1,7 +1,6 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
 using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Protocol;
 using Dsh.Lsp.Tools;
@@ -40,7 +39,7 @@ public sealed class SqlLanguageTools : ILanguageToolProvider
         LanguageMemberKinds.Field,
         LanguageFlowFeatures.None);
 
-    public IReadOnlyList<ToolDefinition> CreateTools() =>
+    public IReadOnlyList<LspTool> CreateTools() =>
     [
         new()
         {
@@ -53,17 +52,13 @@ public sealed class SqlLanguageTools : ILanguageToolProvider
                     ["root"] = LspToolSupport.RootParameter(),
                 },
                 "path"),
-            Output = LspToolSupport.Output(),
             Execute = ExecuteAsync,
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-            Disclosure = new ToolDisclosure("lsp:sql", "SQL table and column resolution."),
         },
     ];
 
-    private static async Task<object?> ExecuteAsync(JsonElement args, ToolRunContext exec)
+    private static async Task<object?> ExecuteAsync(JsonElement args, LspToolCall call)
     {
-        var (document, _) = await LspToolSupport.LocateAsync(args, exec, LanguageId).ConfigureAwait(false);
+        var (document, _) = await LspToolSupport.LocateAsync(args, call, LanguageId).ConfigureAwait(false);
         var tokens = Tokenize(document.Text);
         var catalog = Catalog(tokens);
         var statements = Statements(tokens, catalog, document);

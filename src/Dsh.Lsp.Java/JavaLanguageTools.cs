@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
 using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Client;
 using Dsh.Lsp.Model;
@@ -16,7 +15,7 @@ public sealed class JavaLanguageTools(JavaAnalyzer analyzer, JavaFlowProvider fl
 
     public LanguageInfoProfile Profile => JavaProfiles.Java;
 
-    public IReadOnlyList<ToolDefinition> CreateTools() =>
+    public IReadOnlyList<LspTool> CreateTools() =>
     [
         Tool("type_members",
             "List the members the Java type at one position declares, with accessibility, static, and each member's type.",
@@ -36,11 +35,11 @@ public sealed class JavaLanguageTools(JavaAnalyzer analyzer, JavaFlowProvider fl
             ProjectAsync),
     ];
 
-    private static ToolDefinition Tool(
+    private static LspTool Tool(
         string name,
         string description,
         IReadOnlyList<string> parameters,
-        Func<JsonElement, ToolRunContext, Task<object?>> execute)
+        Func<JsonElement, LspToolCall, Task<object?>> execute)
     {
         var properties = new JsonObject
         {
@@ -51,22 +50,18 @@ public sealed class JavaLanguageTools(JavaAnalyzer analyzer, JavaFlowProvider fl
             properties["line"] = LspToolSupport.LineParameter();
         if (parameters.Contains("character"))
             properties["character"] = LspToolSupport.CharacterParameter();
-        return new ToolDefinition
+        return new LspTool
         {
             Name = $"{LanguageId}_{name}",
             Description = description,
             Parameters = LspToolSupport.Parameters(properties, [.. parameters]),
-            Output = LspToolSupport.Output(),
             Execute = execute,
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = (int)JavaOptions.DefaultTimeout.TotalMilliseconds,
-            Disclosure = new ToolDisclosure($"lsp:{LanguageId}", $"Java {name.Replace('_', ' ')}."),
         };
     }
 
-    private async Task<object?> MembersAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> MembersAsync(JsonElement args, LspToolCall call)
     {
-        var (expression, erasure) = await ResolveAsync(args, exec).ConfigureAwait(false);
+        var (expression, erasure) = await ResolveAsync(args, call).ConfigureAwait(false);
         return new JsonObject
         {
             ["languageId"] = LanguageId,
@@ -84,9 +79,9 @@ public sealed class JavaLanguageTools(JavaAnalyzer analyzer, JavaFlowProvider fl
         };
     }
 
-    private async Task<object?> GenericsAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> GenericsAsync(JsonElement args, LspToolCall call)
     {
-        var (expression, erasure) = await ResolveAsync(args, exec).ConfigureAwait(false);
+        var (expression, erasure) = await ResolveAsync(args, call).ConfigureAwait(false);
         return new JsonObject
         {
             ["languageId"] = LanguageId,
@@ -102,10 +97,10 @@ public sealed class JavaLanguageTools(JavaAnalyzer analyzer, JavaFlowProvider fl
         };
     }
 
-    private async Task<object?> FlowAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> FlowAsync(JsonElement args, LspToolCall call)
     {
-        var (document, range) = await LocateAsync(args, exec).ConfigureAwait(false);
-        var graph = await flow.BuildAsync(document, range, exec.Signal).ConfigureAwait(false);
+        var (document, range) = await LocateAsync(args, call).ConfigureAwait(false);
+        var graph = await flow.BuildAsync(document, range, call.Signal).ConfigureAwait(false);
         return new JsonObject
         {
             ["languageId"] = LanguageId,
@@ -142,13 +137,13 @@ public sealed class JavaLanguageTools(JavaAnalyzer analyzer, JavaFlowProvider fl
         };
     }
 
-    private async Task<object?> ProjectAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> ProjectAsync(JsonElement args, LspToolCall call)
     {
-        var (document, _) = await LocateAsync(args, exec).ConfigureAwait(false);
+        var (document, _) = await LocateAsync(args, call).ConfigureAwait(false);
         var path = JavaSemantics.PathOf(document);
         if (path is null)
             return Unavailable("the document is not on disk");
-        var result = await analyzer.InvokeAsync("project", path, 0, 0, exec.Signal).ConfigureAwait(false);
+        var result = await analyzer.InvokeAsync("project", path, 0, 0, call.Signal).ConfigureAwait(false);
         if (result is null)
             return Unavailable(analyzer.LastError);
         return new JsonObject
@@ -173,9 +168,9 @@ public sealed class JavaLanguageTools(JavaAnalyzer analyzer, JavaFlowProvider fl
         };
     }
 
-    private async Task<(TypeExpression? Expression, string? Erasure)> ResolveAsync(JsonElement args, ToolRunContext exec)
+    private async Task<(TypeExpression? Expression, string? Erasure)> ResolveAsync(JsonElement args, LspToolCall call)
     {
-        var (document, range) = await LocateAsync(args, exec).ConfigureAwait(false);
+        var (document, range) = await LocateAsync(args, call).ConfigureAwait(false);
         var path = JavaSemantics.PathOf(document);
         if (path is null)
             return (null, null);
@@ -184,7 +179,7 @@ public sealed class JavaLanguageTools(JavaAnalyzer analyzer, JavaFlowProvider fl
             path,
             range.Start.Line,
             range.Start.Character,
-            exec.Signal).ConfigureAwait(false);
+            call.Signal).ConfigureAwait(false);
         if (result is null)
             return (null, null);
         return (JavaSemantics.Type(result.Value), JavaSemantics.Erasure(result.Value));
@@ -200,6 +195,6 @@ public sealed class JavaLanguageTools(JavaAnalyzer analyzer, JavaFlowProvider fl
             ["metadata"] = LspToolSupport.Metadata("javac-tree-api", true, reason),
         };
 
-    private static Task<(LspDocument Document, LspRange Range)> LocateAsync(JsonElement args, ToolRunContext exec)
-        => LspToolSupport.LocateAsync(args, exec, LanguageId);
+    private static Task<(LspDocument Document, LspRange Range)> LocateAsync(JsonElement args, LspToolCall call)
+        => LspToolSupport.LocateAsync(args, call, LanguageId);
 }

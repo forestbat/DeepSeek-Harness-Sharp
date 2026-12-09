@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
 using Dsh.Lsp.Model;
 using Dsh.Lsp.Protocol;
 using Dsh.Lsp.Workspace;
@@ -10,11 +9,11 @@ namespace Dsh.Lsp.Tools;
 /** T7 (I2/I9): 引用位置、引用种类与所属成员, 带分页。 */
 internal static class LspReferencesTool
 {
-    public const string Name = "lsp_references";
+    public const string Name = "references";
 
     private const int DefaultLimit = 100;
 
-    public static ToolDefinition Definition(LspToolSession session)
+    public static LspTool Definition(LspToolSession session)
         => new()
         {
             Name = Name,
@@ -31,21 +30,15 @@ internal static class LspReferencesTool
                     ["cursor"] = LspToolSupport.NumberParameter("Offset to continue from, as returned by next."),
                 },
                 "path"),
-            Output = LspToolSupport.Output(),
-            Execute = (args, exec) => ExecuteAsync(args, exec, session),
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-            Disclosure = new ToolDisclosure(
-                LspToolSupport.GraphGroup,
-                "Return references to the symbol at one position."),
+            Execute = (args, call) => ExecuteAsync(args, call, session),
         };
 
-    private static async Task<object?> ExecuteAsync(JsonElement args, ToolRunContext exec, LspToolSession session)
+    private static async Task<object?> ExecuteAsync(JsonElement args, LspToolCall call, LspToolSession session)
     {
-        var path = LspToolSession.ResolvePath(args, exec, session);
-        var (workspace, _) = session.Resolve(args, exec);
+        var path = call.Resolve(args, "path");
+        var (workspace, _) = session.Resolve(args, call);
         var position = LspToolSupport.Position(args);
-        var snapshot = await workspace.GetSnapshotAsync(path, null, exec.Signal).ConfigureAwait(false);
+        var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
         var includeDeclaration = LspToolSupport.Bool(args, "include_declaration", true);
         var documentOnly = string.Equals(LspJson.String(args, "scope"), "document", StringComparison.OrdinalIgnoreCase);
         // 只在本文件里找高亮时不依赖索引, 服务器加载期间也不会不完整。
@@ -55,10 +48,10 @@ internal static class LspReferencesTool
         try
         {
             locations = documentOnly
-                ? (await workspace.GetHighlightsAsync(path, position, exec.Signal).ConfigureAwait(false))
+                ? (await workspace.GetHighlightsAsync(path, position, call.Signal).ConfigureAwait(false))
                     .Select(highlight => new LspLocation(snapshot.Document.Uri, highlight.Range))
                     .ToArray()
-                : (await workspace.GetReferencesAsync(path, position, includeDeclaration, exec.Signal).ConfigureAwait(false))
+                : (await workspace.GetReferencesAsync(path, position, includeDeclaration, call.Signal).ConfigureAwait(false))
                     .ToArray();
         }
         catch (Exception error) when (error is LspResponseException or LspRequestTimeoutException or IOException)

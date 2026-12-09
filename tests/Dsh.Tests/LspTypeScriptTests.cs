@@ -63,7 +63,7 @@ public sealed class LspTypeScriptTests
     }
 
     [Fact]
-    public void LanguageTools_AreRegisteredPerLanguageUnderTheirOwnGroup()
+    public void LanguageTools_AreRegisteredPerLanguage()
     {
         var registry = new Dsh.Lsp.LspProviderRegistry(new Dsh.Runtime.Context());
         var analyzer = new TypeScriptAnalyzer(new TypeScriptOptions());
@@ -77,7 +77,6 @@ public sealed class LspTypeScriptTests
                     "typescript_flow", "typescript_narrowing", "typescript_project", "typescript_signatures", "typescript_type_members",
                 ],
                 names);
-            Assert.Equal("lsp:typescript", registry.LanguageTools.First(tool => tool.Name == "typescript_flow").Disclosure!.Group);
         }
     }
 

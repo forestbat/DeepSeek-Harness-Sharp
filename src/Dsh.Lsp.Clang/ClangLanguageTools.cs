@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
 using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Client;
 using Dsh.Lsp.Model;
@@ -18,7 +17,7 @@ public sealed class ClangLanguageTools(
 {
     public LanguageInfoProfile Profile => profile;
 
-    public IReadOnlyList<ToolDefinition> CreateTools() =>
+    public IReadOnlyList<LspTool> CreateTools() =>
     [
         Tool("type_members",
             $"List the fields and methods the {languageId} record at one position declares, with access level and each member's type.",
@@ -38,11 +37,11 @@ public sealed class ClangLanguageTools(
             DeclarationsAsync),
     ];
 
-    private ToolDefinition Tool(
+    private LspTool Tool(
         string name,
         string description,
         IReadOnlyList<string> parameters,
-        Func<JsonElement, ToolRunContext, Task<object?>> execute)
+        Func<JsonElement, LspToolCall, Task<object?>> execute)
     {
         var properties = new JsonObject
         {
@@ -53,22 +52,18 @@ public sealed class ClangLanguageTools(
             properties["line"] = LspToolSupport.LineParameter();
         if (parameters.Contains("character"))
             properties["character"] = LspToolSupport.CharacterParameter();
-        return new ToolDefinition
+        return new LspTool
         {
             Name = $"{languageId}_{name}",
             Description = description,
             Parameters = LspToolSupport.Parameters(properties, [.. parameters]),
-            Output = LspToolSupport.Output(),
             Execute = execute,
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = (int)ClangOptions.DefaultTimeout.TotalMilliseconds,
-            Disclosure = new ToolDisclosure($"lsp:{languageId}", $"{languageId} {name.Replace('_', ' ')}."),
         };
     }
 
-    private async Task<object?> MembersAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> MembersAsync(JsonElement args, LspToolCall call)
     {
-        var (expression, node) = await ResolveAsync(args, exec).ConfigureAwait(false);
+        var (expression, node) = await ResolveAsync(args, call).ConfigureAwait(false);
         var record = node is null ? null : ClangSemantics.Find(node, candidate => candidate.Children.Count > 0);
         var members = record is null ? [] : ClangSemantics.Members(record);
         return new JsonObject
@@ -87,9 +82,9 @@ public sealed class ClangLanguageTools(
         };
     }
 
-    private async Task<object?> TypesAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> TypesAsync(JsonElement args, LspToolCall call)
     {
-        var (expression, node) = await ResolveAsync(args, exec).ConfigureAwait(false);
+        var (expression, node) = await ResolveAsync(args, call).ConfigureAwait(false);
         if (node is null)
             return Unavailable("nothing at this position");
         return new JsonObject
@@ -103,10 +98,10 @@ public sealed class ClangLanguageTools(
         };
     }
 
-    private async Task<object?> FlowAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> FlowAsync(JsonElement args, LspToolCall call)
     {
-        var (document, range) = await LocateAsync(args, exec).ConfigureAwait(false);
-        var graph = await flow.BuildAsync(document, range, exec.Signal).ConfigureAwait(false);
+        var (document, range) = await LocateAsync(args, call).ConfigureAwait(false);
+        var graph = await flow.BuildAsync(document, range, call.Signal).ConfigureAwait(false);
         return new JsonObject
         {
             ["languageId"] = languageId,
@@ -143,15 +138,15 @@ public sealed class ClangLanguageTools(
         };
     }
 
-    private async Task<object?> DeclarationsAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> DeclarationsAsync(JsonElement args, LspToolCall call)
     {
-        var (document, _) = await LocateAsync(args, exec).ConfigureAwait(false);
+        var (document, _) = await LocateAsync(args, call).ConfigureAwait(false);
         var provider = new ClangDeclarationProvider(analyzer);
         var declarations = await provider.ExtractAsync(
             document,
             null,
             new SymbolGraph(document.Uri, document.Version, [], []),
-            exec.Signal).ConfigureAwait(false);
+            call.Signal).ConfigureAwait(false);
         return new JsonObject
         {
             ["languageId"] = languageId,
@@ -169,13 +164,13 @@ public sealed class ClangLanguageTools(
         };
     }
 
-    private async Task<(TypeExpression? Expression, ClangNode? Node)> ResolveAsync(JsonElement args, ToolRunContext exec)
+    private async Task<(TypeExpression? Expression, ClangNode? Node)> ResolveAsync(JsonElement args, LspToolCall call)
     {
-        var (document, range) = await LocateAsync(args, exec).ConfigureAwait(false);
+        var (document, range) = await LocateAsync(args, call).ConfigureAwait(false);
         var path = ClangPositions.PathOf(document);
         if (path is null)
             return (null, null);
-        var root = await analyzer.ParseAsync(path, exec.Signal).ConfigureAwait(false);
+        var root = await analyzer.ParseAsync(path, call.Signal).ConfigureAwait(false);
         if (root is null)
             return (null, null);
         var node = ClangSemantics.NodeAt(root, ClangPositions.Offset(document, range.Start));
@@ -194,6 +189,6 @@ public sealed class ClangLanguageTools(
             ["metadata"] = LspToolSupport.Metadata(analyzer.Name, true, reason),
         };
 
-    private static Task<(LspDocument Document, LspRange Range)> LocateAsync(JsonElement args, ToolRunContext exec)
-        => LspToolSupport.LocateAsync(args, exec, "cpp");
+    private static Task<(LspDocument Document, LspRange Range)> LocateAsync(JsonElement args, LspToolCall call)
+        => LspToolSupport.LocateAsync(args, call, "cpp");
 }

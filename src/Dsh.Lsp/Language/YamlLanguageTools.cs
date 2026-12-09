@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
 using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Protocol;
 using Dsh.Lsp.Tools;
@@ -23,7 +22,7 @@ public sealed class YamlLanguageTools : ILanguageToolProvider
         LanguageMemberKinds.None,
         LanguageFlowFeatures.None);
 
-    public IReadOnlyList<ToolDefinition> CreateTools() =>
+    public IReadOnlyList<LspTool> CreateTools() =>
     [
         new()
         {
@@ -37,17 +36,13 @@ public sealed class YamlLanguageTools : ILanguageToolProvider
                     ["depth"] = LspToolSupport.NumberParameter("Maximum nesting depth to return."),
                 },
                 "path"),
-            Output = LspToolSupport.Output(),
             Execute = ExecuteAsync,
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-            Disclosure = new ToolDisclosure("lsp:yaml", "YAML structure and anchors."),
         },
     ];
 
-    private static async Task<object?> ExecuteAsync(JsonElement args, ToolRunContext exec)
+    private static async Task<object?> ExecuteAsync(JsonElement args, LspToolCall call)
     {
-        var (document, _) = await LspToolSupport.LocateAsync(args, exec, LanguageId).ConfigureAwait(false);
+        var (document, _) = await LspToolSupport.LocateAsync(args, call, LanguageId).ConfigureAwait(false);
         var limit = LspToolSupport.Int(args, "depth", 12);
         var stream = new YamlStream();
         using var reader = new StringReader(document.Text);

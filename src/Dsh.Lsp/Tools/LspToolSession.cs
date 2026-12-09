@@ -1,9 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
 using Dsh.Lsp.Catalog;
-using Dsh.Lsp.Protocol;
 using Dsh.Lsp.Toolchain;
 using Dsh.Lsp.Workspace;
 
@@ -44,20 +42,13 @@ internal sealed class LspToolSession : IDisposable
             providers.Changed += Reset;
     }
 
-    public static string ResolvePath(JsonElement args, ToolRunContext exec, LspToolSession session)
-    {
-        var path = LspJson.String(args, "path") ?? throw new ArgumentException("path is required");
-        var root = RootFor(args, exec);
-        return Path.GetFullPath(Path.IsPathRooted(path) ? path : Path.Combine(root, path));
-    }
-
     public static string LanguageOf(string path)
         => LanguageCatalog.FindByPath(path)?.Id ?? "unknown";
 
     /** 传给 workspace 的是目录: 会话按工作区根建立, 文件路径单独进 LSP 请求。 */
-    public (LspWorkspace Workspace, string Root) Resolve(JsonElement args, ToolRunContext exec)
+    public (LspWorkspace Workspace, string Root) Resolve(JsonElement args, LspToolCall call)
     {
-        var root = RootFor(args, exec);
+        var root = call.Root(args);
         // 缓存键带 provider 版本, 但工作区根必须是纯目录: 把键当根会让服务器的工作目录带 "|0" 后缀。
         var key = $"{root}|{_providers?.Version ?? 0}";
         var entry = _workspaces.GetOrAdd(key, static (_, state) => new Entry(Create(state.Root, state.Providers)), (Root: root, Providers: _providers));
@@ -137,18 +128,19 @@ internal sealed class LspToolSession : IDisposable
         var descriptors = _providers?.ToolchainsFor(language) ?? [];
         return new JsonArray(descriptors.Select(descriptor => (JsonNode?)ToolchainReport.Json(descriptor)).ToArray());
     }
+
+    /** 语言族建工具失败的原因; 正常情况下是空数组。 */
+    public JsonArray ToolFailures()
+    {
+        var failures = _providers?.Failures ?? [];
+        return new JsonArray(failures.Select(failure => (JsonNode?)failure).ToArray());
+    }
     public void Dispose()
     {
         if (_providers is not null)
             _providers.Changed -= Reset;
         Reset();
     }
-
-    private static string RootFor(JsonElement args, ToolRunContext exec)
-        => Path.GetFullPath(
-            LspJson.String(args, "root")
-            ?? exec.Agent?.Session.WorkingDirectory
-            ?? Environment.CurrentDirectory);
 
     private void Reset()
     {

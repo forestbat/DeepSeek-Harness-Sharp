@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
 using Dsh.Lsp.Protocol;
 using Dsh.Lsp.Workspace;
 
@@ -9,11 +8,11 @@ namespace Dsh.Lsp.Tools;
 /** T10 (I3 全局): 跨文件按名字找符号, 带容器与所在索引来源。 */
 internal static class LspSearchTool
 {
-    public const string Name = "lsp_search";
+    public const string Name = "search";
 
     private const int DefaultLimit = 50;
 
-    public static ToolDefinition Definition(LspToolSession session)
+    public static LspTool Definition(LspToolSession session)
         => new()
         {
             Name = Name,
@@ -31,32 +30,26 @@ internal static class LspSearchTool
                     ["cursor"] = LspToolSupport.NumberParameter("Offset to continue from, as returned by next."),
                 },
                 "path", "query"),
-            Output = LspToolSupport.Output(),
-            Execute = (args, exec) => ExecuteAsync(args, exec, session),
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-            Disclosure = new ToolDisclosure(
-                LspToolSupport.GraphGroup,
-                "Search symbols across the workspace."),
+            Execute = (args, call) => ExecuteAsync(args, call, session),
         };
 
-    private static async Task<object?> ExecuteAsync(JsonElement args, ToolRunContext exec, LspToolSession session)
+    private static async Task<object?> ExecuteAsync(JsonElement args, LspToolCall call, LspToolSession session)
     {
-        var path = LspToolSession.ResolvePath(args, exec, session);
-        var (workspace, _) = session.Resolve(args, exec);
+        var path = call.Resolve(args, "path");
+        var (workspace, _) = session.Resolve(args, call);
         var query = LspJson.String(args, "query") ?? throw new ArgumentException("query is required");
         var kinds = LspToolSupport.Strings(args, "kinds");
         var limit = Math.Max(1, LspToolSupport.Int(args, "limit", DefaultLimit));
         var cursor = Math.Max(0, LspToolSupport.Int(args, "cursor", 0));
         var stubsOnly = string.Equals(LspJson.String(args, "scope"), "stubs", StringComparison.OrdinalIgnoreCase);
-        var snapshot = await workspace.GetSnapshotAsync(path, null, exec.Signal).ConfigureAwait(false);
+        var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
         var pending = workspace.PendingWork(path);
         var symbols = stubsOnly
             ? []
             : (await workspace.GetWorkspaceSymbolsAsync(
                     LspToolSession.LanguageOf(path),
                     query,
-                    exec.Signal).ConfigureAwait(false))
+                    call.Signal).ConfigureAwait(false))
                 .ToArray();
         var matches = stubsOnly
             ? workspace.FindStubs(query)
@@ -76,7 +69,7 @@ internal static class LspSearchTool
             .ToArray();
         var (page, more) = LspToolSupport.Page(filtered, limit, cursor);
         if (LspJson.String(args, "index_path") is { Length: > 0 } indexPath)
-            await workspace.SaveIndexAsync(indexPath, exec.Signal).ConfigureAwait(false);
+            await workspace.SaveIndexAsync(indexPath, call.Signal).ConfigureAwait(false);
         return new JsonObject
         {
             ["document"] = LspOutlineTool.Document(snapshot),
@@ -99,7 +92,7 @@ internal static class LspSearchTool
             ["total"] = filtered.Length,
             ["more"] = more,
             ["next"] = more ? cursor + page.Count : null,
-            ["expanded"] = await ExpandAsync(workspace, args, exec).ConfigureAwait(false),
+            ["expanded"] = await ExpandAsync(workspace, args, call).ConfigureAwait(false),
         };
     }
 
@@ -107,7 +100,7 @@ internal static class LspSearchTool
     private static async Task<JsonObject?> ExpandAsync(
         LspWorkspace workspace,
         JsonElement args,
-        ToolRunContext exec)
+        LspToolCall call)
     {
         var name = LspJson.String(args, "expand");
         if (string.IsNullOrWhiteSpace(name))
@@ -116,7 +109,7 @@ internal static class LspSearchTool
             .FirstOrDefault(candidate => candidate.Name.Equals(name, StringComparison.Ordinal));
         if (stub is null)
             return null;
-        var graph = await workspace.ExpandStubAsync(stub, exec.Signal).ConfigureAwait(false);
+        var graph = await workspace.ExpandStubAsync(stub, call.Signal).ConfigureAwait(false);
         return new JsonObject
         {
             ["stub"] = stub.Id,
