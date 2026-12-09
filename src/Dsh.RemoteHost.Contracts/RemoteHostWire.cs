@@ -126,11 +126,19 @@ public sealed record RemoteProviderSpec(
     string? ApiKeyEnv = null,
     string? AuthToken = null);
 
-public sealed record RemoteSessionCreateRequest(string Cwd, RemoteModelRoute? Route = null, RemoteProviderSpec? Provider = null);
+public sealed record RemoteSessionCreateRequest(
+    string Cwd,
+    RemoteModelRoute? Route = null,
+    RemoteProviderSpec? Provider = null,
+    int? DelegationDepth = null);
 
 public sealed record RemoteSessionRef(string SessionId, RemoteModelRoute? Route = null, RemoteProviderSpec? Provider = null);
 
-public sealed record RemoteMessageRequest(string SessionId, string Text, IReadOnlyList<RemoteImageBlock>? Images = null);
+public sealed record RemoteMessageRequest(
+    string SessionId,
+    string Text,
+    IReadOnlyList<RemoteImageBlock>? Images = null,
+    string? MessageId = null);
 
 /** 远端消息里的一张图片: 字节经 base64 传输, 由远端落进附件库后作为 ImageBlock 发给会话。 */
 public sealed record RemoteImageBlock(string MediaType, int Width, int Height, string? Name, string Base64);
@@ -251,10 +259,11 @@ public sealed record RemoteAgentStartRequest(
     IReadOnlyDictionary<string, string>? Environment = null,
     /** 只有 dsharp(harness) 会话用得到: 客户端的模型选择与 provider 定义, 含义与 host.session.create 一致。 */
     RemoteModelRoute? Route = null,
-    RemoteProviderSpec? Provider = null);
+    RemoteProviderSpec? Provider = null,
+    int? DelegationDepth = null);
 
 /** host.agent.prompt: one user turn for an ACP or harness session. */
-public sealed record RemoteAgentPrompt(string SessionId, string Text);
+public sealed record RemoteAgentPrompt(string SessionId, string Text, string? MessageId = null);
 
 
 /** host.fs.stat: Exists is false (and the rest empty) for a missing path; times are Unix milliseconds. */

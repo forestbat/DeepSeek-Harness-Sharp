@@ -41,6 +41,7 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPu
         Network = new RemoteNetworkClient(this, channel.AttachGenerated<INetworkRpc>());
         Editor = new RemoteEditorClient(this, channel);
         Share = channel.AttachGenerated<IHostShareRpc>();
+        Mesh = new RemoteMeshClient(this, channel.AttachGenerated<IMeshRpc>());
         _ = ObserveClosedAsync(channel.Completion);
     }
 
@@ -55,9 +56,20 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPu
     public RemoteNetworkClient Network { get; }
     public RemoteEditorClient Editor { get; }
     public IHostShareRpc Share { get; }
+    public RemoteMeshClient Mesh { get; }
     IWorkspaceAgents IWorkspaceHost.Agent => Agent;
     public T? GetCapability<T>() where T : class
-        => Supports(EditorProtocol.Capability) ? Editor as T : null;
+    {
+        if (typeof(T) == typeof(IWorkspaceMesh) || typeof(T) == typeof(RemoteMeshClient))
+        {
+            var hasMesh = Supports(MeshProtocol.CapabilityMesh)
+                || Supports(MeshProtocol.CapabilityRooms)
+                || Supports(MeshProtocol.CapabilityDiscovery)
+                || Supports(MeshProtocol.CapabilityChannels);
+            return hasMesh ? Mesh as T : null;
+        }
+        return Supports(EditorProtocol.Capability) ? Editor as T : null;
+    }
     IWorkspaceFiles IWorkspaceHost.Files => Files;
     IWorkspaceGit IWorkspaceHost.Git => Git;
     IWorkspaceNotifications IWorkspaceHost.Notifications => Notifications;
@@ -95,14 +107,34 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPu
         string? token,
         string? clientName,
         CancellationToken cancellationToken)
-        => ConnectAsync(duplex, token, clientName, shareAuth: null, cancellationToken);
+        => ConnectAsync(duplex, token, clientName, shareAuth: null, principalId: null, inviteToken: null, cancellationToken);
 
     /** Connects and optionally authenticates under a scoped HostShare peer proof instead of a full host owner token. */
-    public static async Task<RemoteHostClient> ConnectAsync(
+    public static Task<RemoteHostClient> ConnectAsync(
         Stream duplex,
         string? token,
         string? clientName,
         HostShareHelloAuth? shareAuth,
+        CancellationToken cancellationToken)
+        => ConnectAsync(duplex, token, clientName, shareAuth, principalId: null, inviteToken: null, cancellationToken);
+
+    /** Connects to a host, optionally presenting a collaborative principal identity and invite token. */
+    public static Task<RemoteHostClient> ConnectAsync(
+        Stream duplex,
+        string? token,
+        string? clientName,
+        string? principalId,
+        string? inviteToken,
+        CancellationToken cancellationToken = default)
+        => ConnectAsync(duplex, token, clientName, shareAuth: null, principalId, inviteToken, cancellationToken);
+
+    private static async Task<RemoteHostClient> ConnectAsync(
+        Stream duplex,
+        string? token,
+        string? clientName,
+        HostShareHelloAuth? shareAuth,
+        string? principalId,
+        string? inviteToken,
         CancellationToken cancellationToken)
     {
         RemoteHostClient? client = null;
@@ -115,8 +147,9 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPu
             target.Client = client;
             // 对端只 accept 不回包时, StreamJsonRpc 的取消不一定会结束挂起的握手; 在这里显式封顶,
 // 让每个调用方传进来的 token 都真正有效(否则本地/SSH 客户端会永久卡住)。
-            var hello = await client._rpc.HelloAsync(new HostHelloRequest(token, HostProtocol.Version, clientName, shareAuth), cancellationToken)
-                .WaitAsync(cancellationToken).ConfigureAwait(false);
+            var hello = await client._rpc.HelloAsync(
+                new HostHelloRequest(token, HostProtocol.Version, clientName, shareAuth, principalId, inviteToken),
+                cancellationToken).WaitAsync(cancellationToken).ConfigureAwait(false);
             if (!hello.Ok)
             {
                 if (hello.ProtocolVersion != HostProtocol.Version)
@@ -152,6 +185,9 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPu
 
     public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null)
         => _rpc.CreateSessionAsync(new RemoteSessionCreateRequest(cwd, route, provider), cancellationToken);
+
+    public Task<RemoteSessionSummary> CreateSessionAsync(RemoteSessionCreateRequest request, CancellationToken cancellationToken = default)
+        => _rpc.CreateSessionAsync(request, cancellationToken);
 
     public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null)
         => _rpc.ResumeSessionAsync(new RemoteSessionRef(sessionId, route, provider), cancellationToken);
@@ -319,6 +355,9 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPu
     public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken = default)
         => _rpc.SendMessageAsync(new RemoteMessageRequest(sessionId, text, images), cancellationToken);
 
+    public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, string? messageId, CancellationToken cancellationToken = default)
+        => _rpc.SendMessageAsync(new RemoteMessageRequest(sessionId, text, images, messageId), cancellationToken);
+
     public Task InterruptAsync(string sessionId, CancellationToken cancellationToken = default)
         => _rpc.InterruptAsync(new RemoteSessionRef(sessionId), cancellationToken);
 
@@ -411,6 +450,9 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPu
     public Task PtyOutputAsync(RemotePtyFrame frame, CancellationToken cancellationToken = default)
         => _pty.OnOutputAsync(frame);
 
+    public Task MeshChangedAsync(RemoteMeshChange change, CancellationToken cancellationToken = default)
+        => Mesh.OnChangedAsync(change);
+
     /** 反向调用: host 请本端打开/取消编辑器。 */
     public Task<EditorResult> ClientOpenAsync(RemoteEditorOpen request, CancellationToken cancellationToken = default)
         => Editor.ClientOpenAsync(request, cancellationToken);
@@ -437,6 +479,7 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPu
         var failure = error ?? new IOException("host connection closed");
         _pty.OnClosed(failure);
         _notifications.OnClosed(failure);
+        Mesh.OnClosed(failure);
         _ = Editor.DisposeAsync();
         foreach (var stream in _eventStreams.Values)
             stream.Writer.TryComplete(failure);
@@ -486,6 +529,9 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPu
 
         public async Task PtyOutputAsync(RemotePtyFrame frame, CancellationToken cancellationToken = default)
             => await (await OwnerAsync().ConfigureAwait(false)).PtyOutputAsync(frame, cancellationToken).ConfigureAwait(false);
+
+        public async Task MeshChangedAsync(RemoteMeshChange change, CancellationToken cancellationToken = default)
+            => await (await OwnerAsync().ConfigureAwait(false)).MeshChangedAsync(change, cancellationToken).ConfigureAwait(false);
 
         /** client.ide.* 两条反向方法按线协议名登记。 */
         public (string Method, Delegate Handler)[] Methods() =>

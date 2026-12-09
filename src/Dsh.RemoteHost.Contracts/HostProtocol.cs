@@ -26,6 +26,8 @@ public static class HostProtocol
 
     public const string PendingBroadcastCapability = "pending.broadcast";
     public const string SessionRegistryCapability = "sessions.registry";
+    public const string MessageCorrelationCapability = "sessions.messageId";
+    public const string SessionOptionsCapability = "sessions.createOptions";
 
     /**
      * 会话历史能否按**日志字节**取: 宿主只切压缩字节, 客户端自己解压解析。
@@ -91,7 +93,13 @@ public sealed record HostShareHelloAuth(
     string? InviteToken = null);
 
 /** 握手请求: 客户端声明的协议版本与 token; ClientName 是客户端自报的显示名(如 "gui@laptop"), 用于标注由谁回答了审批。 */
-public sealed record HostHelloRequest(string? Token, int ProtocolVersion, string? ClientName = null, HostShareHelloAuth? ShareAuth = null);
+public sealed record HostHelloRequest(
+    string? Token,
+    int ProtocolVersion,
+    string? ClientName = null,
+    HostShareHelloAuth? ShareAuth = null,
+    string? PrincipalId = null,
+    string? InviteToken = null);
 
 /** 握手响应: 服务端版本; Mismatch 非空即拒绝(附原因); ConnectionId 是本连接在 host 内的唯一标识。 */
 public sealed record HostHelloResponse(
@@ -100,7 +108,8 @@ public sealed record HostHelloResponse(
     string HostVersion,
     string? Mismatch,
     IReadOnlyList<string>? Capabilities = null,
-    string? ConnectionId = null);
+    string? ConnectionId = null,
+    string? Role = null);
 
 /** 服务端信息。 */
 public sealed record HostInfo(int ProtocolVersion, string HostVersion, string Platform, string HomeRoot, IReadOnlyList<string>? Capabilities = null);
@@ -405,6 +414,8 @@ public static class HostProtocolCatalog
             ["PendingBroadcast"] = HostProtocol.PendingBroadcastCapability,
             ["DecisionCancellation"] = DecisionProtocol.Capability,
             ["SessionRegistry"] = HostProtocol.SessionRegistryCapability,
+            ["SessionMessageCorrelation"] = HostProtocol.MessageCorrelationCapability,
+            ["SessionCreateOptions"] = HostProtocol.SessionOptionsCapability,
             ["PtyDaemon"] = PtyProtocol.Capability,
             ["PtyResize"] = PtyProtocol.ResizeCapability,
             ["AgentSessions"] = AgentProtocol.Capability,
@@ -416,5 +427,9 @@ public static class HostProtocolCatalog
             ["NetworkOutbound"] = NetworkProtocol.Capability,
             ["NetworkProbeCancellation"] = NetworkProtocol.CancellableProbeCapability,
             ["NetworkReload"] = NetworkProtocol.ReloadCapability,
+            ["AgentMesh"] = MeshProtocol.CapabilityMesh,
+            ["CollabRooms"] = MeshProtocol.CapabilityRooms,
+            ["AgentDiscovery"] = MeshProtocol.CapabilityDiscovery,
+            ["ChannelsIngress"] = MeshProtocol.CapabilityChannels,
         });
 }

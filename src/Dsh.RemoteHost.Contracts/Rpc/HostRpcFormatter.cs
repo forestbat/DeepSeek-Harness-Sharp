@@ -24,7 +24,8 @@ public static class HostRpcFormatter
             PluginsProtocolJsonContext.Default,
             PtyProtocolJsonContext.Default,
             SessionEditingProtocolJsonContext.Default,
-            HostShareProtocolJsonContext.Default);
+            HostShareProtocolJsonContext.Default,
+            MeshProtocolJsonContext.Default);
         return new SystemTextJsonFormatter
         {
             JsonSerializerOptions = new JsonSerializerOptions

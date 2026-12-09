@@ -18,6 +18,9 @@ public sealed class RemoteAgentClient : IWorkspaceAgents
     public async Task PromptAgentAsync(string sessionId, string text, CancellationToken cancellationToken = default)
         => await _rpc.PromptAsync(new RemoteAgentPrompt(sessionId, text), cancellationToken).ConfigureAwait(false);
 
+    public async Task PromptAgentAsync(string sessionId, string text, string? messageId, CancellationToken cancellationToken = default)
+        => await _rpc.PromptAsync(new RemoteAgentPrompt(sessionId, text, messageId), cancellationToken).ConfigureAwait(false);
+
     public async Task CancelAgentAsync(string sessionId, CancellationToken cancellationToken = default)
         => await _rpc.CancelAsync(new RemoteSessionRef(sessionId), cancellationToken).ConfigureAwait(false);
 
