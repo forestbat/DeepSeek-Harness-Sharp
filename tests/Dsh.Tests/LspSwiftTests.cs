@@ -146,14 +146,9 @@ public sealed class LspSwiftTests
     [Fact]
     public async Task Tools_AreRegisteredOnlyWithACompiler()
     {
-        var ctx = new Context();
-        _ = new SystemPrompt(ctx, new SystemPromptConfig());
-        var runtime = new ToolRuntime(ctx);
-        using var registration = new Dsh.Lsp.Plugin().Apply(ctx, null);
-        var names = runtime.All()
-            .Select(tool => tool.Name)
+        using var surface = LspTestSurface.ForPlugin();
+        var names = surface.Names
             .Where(name => name.StartsWith("swift_", StringComparison.Ordinal))
-            .Order(StringComparer.Ordinal)
             .ToArray();
         var analyzer = new SwiftAnalyzer(new SwiftOptions());
         if (!analyzer.IsAvailable)
@@ -161,34 +156,24 @@ public sealed class LspSwiftTests
             // 没有可用的 swiftc 就没有编译期语义: 只剩服务器档 profile 的通用工具, 报告也必须明说语义来自服务器。
             Assert.DoesNotContain("swift_types", names);
             Assert.Contains("swift_type_system", names);
-            var fallback = await CapabilitiesAsync(runtime);
+            var fallback = await CapabilitiesAsync(surface);
             Assert.Equal("server", fallback["semantics"]!["value"]!.GetValue<string>());
             return;
         }
 
         Assert.Equal(["swift_declarations", "swift_type_members", "swift_types"], names);
-        var report = await CapabilitiesAsync(runtime);
+        var report = await CapabilitiesAsync(surface);
         Assert.Equal("compiler", report["semantics"]!["value"]!.GetValue<string>());
         var toolchain = Assert.Single(report["toolchains"]!.AsArray());
         Assert.Equal("swiftc-ast", toolchain!["role"]!.GetValue<string>());
         Assert.True(toolchain["available"]!.GetValue<bool>());
     }
 
-    private static async Task<JsonNode> CapabilitiesAsync(ToolRuntime runtime)
+    private static async Task<JsonNode> CapabilitiesAsync(LspTestSurface surface)
     {
         var root = Path.Combine(AppContext.BaseDirectory, "swift-fixtures");
         Directory.CreateDirectory(root);
-        var args = System.Text.Json.JsonSerializer.Serialize(new { language = "swift", root });
-        var result = await runtime.Execute(new ToolExecutionInput
-        {
-            CallId = ToolCallId.Create($"call-{Guid.NewGuid():N}"),
-            Name = "lsp_capabilities",
-            Arguments = System.Text.Json.JsonDocument.Parse(args).RootElement,
-            Signal = TestContext.Current.CancellationToken,
-        });
-        var text = string.Concat(result.Content?.OfType<TextBlock>().Select(block => block.Text) ?? []);
-        Assert.False(string.IsNullOrWhiteSpace(text), "lsp_capabilities returned no content");
-        return JsonNode.Parse(text)!;
+        return await surface.CallAsync("capabilities", new { language = "swift", root });
     }
 
     /** 锚点所在行列: 行 0 起始, 列按 UTF-16 计, 与 LSP 一致。 */

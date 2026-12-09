@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
 using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Client;
 using Dsh.Lsp.Model;
@@ -21,7 +20,7 @@ public sealed class TypeScriptLanguageTools(
 {
     public LanguageInfoProfile Profile => profile;
 
-    public IReadOnlyList<ToolDefinition> CreateTools() =>
+    public IReadOnlyList<LspTool> CreateTools() =>
     [
         Tool("type_members",
             $"List the members of the {languageId} type at one position: property, method, getter/setter, optionality and each member's type.",
@@ -50,11 +49,11 @@ public sealed class TypeScriptLanguageTools(
             "project model"),
     ];
 
-    private ToolDefinition Tool(
+    private LspTool Tool(
         string name,
         string description,
         IReadOnlyList<string> parameters,
-        Func<JsonElement, ToolRunContext, Task<object?>> execute,
+        Func<JsonElement, LspToolCall, Task<object?>> execute,
         string disclosure)
     {
         var properties = new JsonObject
@@ -70,22 +69,18 @@ public sealed class TypeScriptLanguageTools(
             properties["end_line"] = LspToolSupport.LineParameter("1-based last line of the range.");
         if (parameters.Contains("end_character"))
             properties["end_character"] = LspToolSupport.CharacterParameter("1-based last UTF-16 column of the range.");
-        return new ToolDefinition
+        return new LspTool
         {
             Name = $"{languageId}_{name}",
             Description = description,
             Parameters = LspToolSupport.Parameters(properties, [.. parameters]),
-            Output = LspToolSupport.Output(),
             Execute = execute,
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-            Disclosure = new ToolDisclosure($"lsp:{languageId}", $"{languageId} {disclosure}."),
         };
     }
 
-    private async Task<object?> MembersAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> MembersAsync(JsonElement args, LspToolCall call)
     {
-        var (expression, metadata) = await ResolveAsync(args, exec, "type").ConfigureAwait(false);
+        var (expression, metadata) = await ResolveAsync(args, call, "type").ConfigureAwait(false);
         return new JsonObject
         {
             ["languageId"] = languageId,
@@ -102,9 +97,9 @@ public sealed class TypeScriptLanguageTools(
         };
     }
 
-    private async Task<object?> SignaturesAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> SignaturesAsync(JsonElement args, LspToolCall call)
     {
-        var (expression, metadata) = await ResolveAsync(args, exec, "type").ConfigureAwait(false);
+        var (expression, metadata) = await ResolveAsync(args, call, "type").ConfigureAwait(false);
         return new JsonObject
         {
             ["languageId"] = languageId,
@@ -116,14 +111,14 @@ public sealed class TypeScriptLanguageTools(
         };
     }
 
-    private async Task<object?> NarrowingAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> NarrowingAsync(JsonElement args, LspToolCall call)
     {
-        var (document, range) = await LocateAsync(args, exec).ConfigureAwait(false);
+        var (document, range) = await LocateAsync(args, call).ConfigureAwait(false);
         var path = TypeScriptSemantics.PathOf(document);
         if (path is null)
             return Unavailable("the document is not on disk");
         var (line, character) = (range.Start.Line, range.Start.Character);
-        var result = await analyzer.InvokeAsync("narrowing", path, line, character, exec.Signal)
+        var result = await analyzer.InvokeAsync("narrowing", path, line, character, call.Signal)
             .ConfigureAwait(false);
         return new JsonObject
         {
@@ -136,14 +131,14 @@ public sealed class TypeScriptLanguageTools(
         };
     }
 
-    private async Task<object?> FlowAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> FlowAsync(JsonElement args, LspToolCall call)
     {
-        var (document, range) = await LocateAsync(args, exec).ConfigureAwait(false);
+        var (document, range) = await LocateAsync(args, call).ConfigureAwait(false);
         var path = TypeScriptSemantics.PathOf(document);
         if (path is null)
             return Unavailable("the document is not on disk");
         var (line, character) = (range.Start.Line, range.Start.Character);
-        var result = await analyzer.InvokeAsync("flow", path, line, character, exec.Signal)
+        var result = await analyzer.InvokeAsync("flow", path, line, character, call.Signal)
             .ConfigureAwait(false);
         return new JsonObject
         {
@@ -153,13 +148,13 @@ public sealed class TypeScriptLanguageTools(
         };
     }
 
-    private async Task<object?> ProjectAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> ProjectAsync(JsonElement args, LspToolCall call)
     {
-        var (document, _) = await LocateAsync(args, exec).ConfigureAwait(false);
+        var (document, _) = await LocateAsync(args, call).ConfigureAwait(false);
         var path = TypeScriptSemantics.PathOf(document);
         if (path is null)
             return Unavailable("the document is not on disk");
-        var result = await analyzer.InvokeAsync("project", path, 0, 0, exec.Signal).ConfigureAwait(false);
+        var result = await analyzer.InvokeAsync("project", path, 0, 0, call.Signal).ConfigureAwait(false);
         if (result is null)
             return Unavailable(analyzer.LastError);
         var options = LspJson.Property(result.Value, "compilerOptions");
@@ -185,15 +180,15 @@ public sealed class TypeScriptLanguageTools(
 
     private async Task<(TypeExpression? Expression, JsonObject Metadata)> ResolveAsync(
         JsonElement args,
-        ToolRunContext exec,
+        LspToolCall call,
         string kind)
     {
-        var (document, range) = await LocateAsync(args, exec).ConfigureAwait(false);
+        var (document, range) = await LocateAsync(args, call).ConfigureAwait(false);
         var path = TypeScriptSemantics.PathOf(document);
         if (path is null)
             return (null, LspToolSupport.Metadata(analyzer.Name, true, "the document is not on disk"));
         var (line, character) = (range.Start.Line, range.Start.Character);
-        var result = await analyzer.InvokeAsync(kind, path, line, character, exec.Signal).ConfigureAwait(false);
+        var result = await analyzer.InvokeAsync(kind, path, line, character, call.Signal).ConfigureAwait(false);
         var expression = result is null ? null : TypeScriptSemantics.Type(result.Value);
         return (expression, LspToolSupport.Metadata(
             analyzer.Name,
@@ -211,8 +206,8 @@ public sealed class TypeScriptLanguageTools(
     private static JsonObject Metadata(string source, bool partial, string? error, string fallback)
         => LspToolSupport.Metadata(source, partial, error ?? (partial ? fallback : null));
 
-    private static Task<(LspDocument Document, LspRange Range)> LocateAsync(JsonElement args, ToolRunContext exec)
-        => LspToolSupport.LocateAsync(args, exec, "typescript");
+    private static Task<(LspDocument Document, LspRange Range)> LocateAsync(JsonElement args, LspToolCall call)
+        => LspToolSupport.LocateAsync(args, call, "typescript");
 
     private static JsonObject Flow(JsonElement element)
         => new()

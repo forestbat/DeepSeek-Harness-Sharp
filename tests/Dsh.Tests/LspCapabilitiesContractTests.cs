@@ -1,13 +1,8 @@
-using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
-using Dsh.Core;
-using Dsh.Llm;
-using Dsh.Runtime;
 
 namespace Dsh.Tests;
 
-/** lsp_capabilities 的对外形状: 语义来源自述为 compiler/server, 工具链逐条说明来源与缺失原因。 */
+/** capabilities 的对外形状: 语义来源自述为 compiler/server, 工具链逐条说明来源与缺失原因。 */
 public sealed class LspCapabilitiesContractTests
 {
     [Theory]
@@ -53,37 +48,37 @@ public sealed class LspCapabilitiesContractTests
         }
     }
 
+    /**
+     * C# adapter 必须自己注册成功。
+     *
+     * 历史上它靠宿主在 dsh-lsp 的 Apply 里"内联加载"别人家的 plugin(Dsh.Lsp.CSharp),
+     * 该路径一旦因为程序集已被宿主加载而提前返回, 这门语言就只剩 tree-sitter;
+     * 现在 adapter 由插件调度器按 Inject 顺序激活, 与其它语言同一条路。
+     */
+    [Fact]
+    public async Task CSharpAdapter_RegistersThroughThePluginScheduler()
+    {
+        using var graph = new PluginGraph();
+        var report = await graph.CapabilitiesAsync("csharp");
+
+        Assert.Contains("csharp-roslyn", report["adapters"]!.AsArray().Select(adapter => adapter!.GetValue<string>()));
+        var toolchain = Assert.Single(report["toolchains"]!.AsArray());
+        Assert.Equal("csharp-roslyn", toolchain!["role"]!.GetValue<string>());
+        Assert.True(toolchain["available"]!.GetValue<bool>(), toolchain["missing"]?.GetValue<string>() ?? "no missing reason");
+    }
+
     /** 一个最小插件图谱: Dsh.Lsp 本体 + 加载得到的语言 adapter。 */
     private sealed class PluginGraph : IDisposable
     {
-        private readonly ToolRuntime _runtime;
-        private readonly IDisposable _registration;
-
-        public PluginGraph()
-        {
-            var ctx = new Context();
-            _ = new SystemPrompt(ctx, new SystemPromptConfig());
-            _runtime = new ToolRuntime(ctx);
-            _registration = new Dsh.Lsp.Plugin().Apply(ctx, null);
-        }
+        private readonly LspTestSurface _surface = LspTestSurface.ForPlugin();
 
         public async Task<JsonNode> CapabilitiesAsync(string language)
         {
             var root = Path.Combine(AppContext.BaseDirectory, "capability-contract");
             Directory.CreateDirectory(root);
-            var args = JsonSerializer.Serialize(new { language, root });
-            var result = await _runtime.Execute(new ToolExecutionInput
-            {
-                CallId = ToolCallId.Create($"call-{Guid.NewGuid():N}"),
-                Name = "lsp_capabilities",
-                Arguments = JsonDocument.Parse(args).RootElement,
-                Signal = TestContext.Current.CancellationToken,
-            });
-            var text = string.Concat(result.Content?.OfType<TextBlock>().Select(block => block.Text) ?? []);
-            Assert.False(string.IsNullOrWhiteSpace(text), "lsp_capabilities returned no content");
-            return JsonNode.Parse(text)!;
+            return await _surface.CallAsync("capabilities", new { language, root });
         }
 
-        public void Dispose() => _registration.Dispose();
+        public void Dispose() => _surface.Dispose();
     }
 }

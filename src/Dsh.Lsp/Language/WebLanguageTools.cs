@@ -3,7 +3,6 @@ using System.Text.Json.Nodes;
 using AngleSharp.Css.Dom;
 using AngleSharp.Css.Parser;
 using AngleSharp.Html.Parser;
-using Dsh.Agent;
 using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Protocol;
 using Dsh.Lsp.Tools;
@@ -25,7 +24,7 @@ public sealed class HtmlLanguageTools : ILanguageToolProvider
         LanguageMemberKinds.None,
         LanguageFlowFeatures.None);
 
-    public IReadOnlyList<ToolDefinition> CreateTools() =>
+    public IReadOnlyList<LspTool> CreateTools() =>
     [
         new()
         {
@@ -39,20 +38,16 @@ public sealed class HtmlLanguageTools : ILanguageToolProvider
                     ["depth"] = LspToolSupport.NumberParameter("Maximum element depth to return."),
                 },
                 "path"),
-            Output = LspToolSupport.Output(),
             Execute = ExecuteAsync,
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-            Disclosure = new ToolDisclosure("lsp:html", "HTML DOM tree."),
         },
     ];
 
-    private static async Task<object?> ExecuteAsync(JsonElement args, ToolRunContext exec)
+    private static async Task<object?> ExecuteAsync(JsonElement args, LspToolCall call)
     {
-        var (document, _) = await LspToolSupport.LocateAsync(args, exec, LanguageId).ConfigureAwait(false);
+        var (document, _) = await LspToolSupport.LocateAsync(args, call, LanguageId).ConfigureAwait(false);
         var limit = LspToolSupport.Int(args, "depth", 10);
         var parser = new HtmlParser();
-        var dom = await parser.ParseDocumentAsync(document.Text, exec.Signal).ConfigureAwait(false);
+        var dom = await parser.ParseDocumentAsync(document.Text, call.Signal).ConfigureAwait(false);
         var ids = dom.QuerySelectorAll("[id]").Select(element => element.Id).OfType<string>().ToArray();
         return new JsonObject
         {
@@ -123,7 +118,7 @@ public sealed class CssLanguageTools : ILanguageToolProvider
         LanguageMemberKinds.None,
         LanguageFlowFeatures.None);
 
-    public IReadOnlyList<ToolDefinition> CreateTools() =>
+    public IReadOnlyList<LspTool> CreateTools() =>
     [
         new()
         {
@@ -136,17 +131,13 @@ public sealed class CssLanguageTools : ILanguageToolProvider
                     ["root"] = LspToolSupport.RootParameter(),
                 },
                 "path"),
-            Output = LspToolSupport.Output(),
             Execute = ExecuteAsync,
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-            Disclosure = new ToolDisclosure("lsp:css", "CSS rules and specificity."),
         },
     ];
 
-    private static async Task<object?> ExecuteAsync(JsonElement args, ToolRunContext exec)
+    private static async Task<object?> ExecuteAsync(JsonElement args, LspToolCall call)
     {
-        var (document, _) = await LspToolSupport.LocateAsync(args, exec, LanguageId).ConfigureAwait(false);
+        var (document, _) = await LspToolSupport.LocateAsync(args, call, LanguageId).ConfigureAwait(false);
         var parser = new CssParser();
         var sheet = parser.ParseStyleSheet(document.Text);
         var rules = new List<JsonObject>();

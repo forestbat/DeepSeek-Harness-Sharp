@@ -340,24 +340,8 @@ public sealed class LspDataLanguageTests
         string toolName,
         string argsJson)
     {
-        var ctx = new Context();
-        _ = new SystemPrompt(ctx, new SystemPromptConfig());
-        var runtime = new ToolRuntime(ctx);
-        foreach (var definition in provider.CreateTools())
-            runtime.Register(definition);
-
-        var result = await runtime.Execute(new ToolExecutionInput
-        {
-            CallId = ToolCallId.Create($"call-{Guid.NewGuid():N}"),
-            Name = toolName,
-            Arguments = JsonDocument.Parse(argsJson).RootElement,
-            Signal = TestContext.Current.CancellationToken,
-        });
-        var text = result.Content is null
-            ? string.Empty
-            : string.Concat(result.Content.OfType<TextBlock>().Select(block => block.Text));
-        Assert.False(string.IsNullOrWhiteSpace(text), $"{toolName} returned no content");
-        return System.Text.Json.Nodes.JsonNode.Parse(text)!;
+        using var surface = LspTestSurface.ForLanguages(provider);
+        return await surface.CallAsync(toolName, argsJson);
     }
 
     private static (string Path, IDisposable Cleanup) Fixture(string name, string content)

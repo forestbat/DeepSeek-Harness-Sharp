@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
 using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Client;
 using Dsh.Lsp.Model;
@@ -14,7 +13,7 @@ public sealed class SwiftLanguageTools(LanguageInfoProfile profile, SwiftAnalyze
 {
     public LanguageInfoProfile Profile => profile;
 
-    public IReadOnlyList<ToolDefinition> CreateTools() =>
+    public IReadOnlyList<LspTool> CreateTools() =>
     [
         Tool("type_members",
             "List the properties, methods and constructors the Swift type at one position declares, with each member's compiler-resolved type.",
@@ -30,11 +29,11 @@ public sealed class SwiftLanguageTools(LanguageInfoProfile profile, SwiftAnalyze
             DeclarationsAsync),
     ];
 
-    private ToolDefinition Tool(
+    private LspTool Tool(
         string name,
         string description,
         IReadOnlyList<string> parameters,
-        Func<JsonElement, ToolRunContext, Task<object?>> execute)
+        Func<JsonElement, LspToolCall, Task<object?>> execute)
     {
         var properties = new JsonObject
         {
@@ -45,26 +44,22 @@ public sealed class SwiftLanguageTools(LanguageInfoProfile profile, SwiftAnalyze
             properties["line"] = LspToolSupport.LineParameter();
         if (parameters.Contains("character"))
             properties["character"] = LspToolSupport.CharacterParameter();
-        return new ToolDefinition
+        return new LspTool
         {
             Name = $"swift_{name}",
             Description = description,
             Parameters = LspToolSupport.Parameters(properties, [.. parameters]),
-            Output = LspToolSupport.Output(),
             Execute = execute,
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = (int)SwiftOptions.DefaultTimeout.TotalMilliseconds,
-            Disclosure = new ToolDisclosure("lsp:swift", $"Swift {name.Replace('_', ' ')}."),
         };
     }
 
-    private async Task<object?> MembersAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> MembersAsync(JsonElement args, LspToolCall call)
     {
-        var (document, range) = await LocateAsync(args, exec).ConfigureAwait(false);
+        var (document, range) = await LocateAsync(args, call).ConfigureAwait(false);
         var path = SwiftPositions.PathOf(document);
         if (path is null)
             return Unavailable("the file is not on disk");
-        var root = await analyzer.ParseAsync(path, exec.Signal).ConfigureAwait(false);
+        var root = await analyzer.ParseAsync(path, call.Signal).ConfigureAwait(false);
         if (root is null)
             return Unavailable(analyzer.LastError);
 
@@ -90,9 +85,9 @@ public sealed class SwiftLanguageTools(LanguageInfoProfile profile, SwiftAnalyze
         };
     }
 
-    private async Task<object?> TypesAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> TypesAsync(JsonElement args, LspToolCall call)
     {
-        var (expression, node) = await ResolveAsync(args, exec).ConfigureAwait(false);
+        var (expression, node) = await ResolveAsync(args, call).ConfigureAwait(false);
         if (node is null)
             return Unavailable("nothing at this position");
         return new JsonObject
@@ -107,15 +102,15 @@ public sealed class SwiftLanguageTools(LanguageInfoProfile profile, SwiftAnalyze
         };
     }
 
-    private async Task<object?> DeclarationsAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> DeclarationsAsync(JsonElement args, LspToolCall call)
     {
-        var (document, _) = await LocateAsync(args, exec).ConfigureAwait(false);
+        var (document, _) = await LocateAsync(args, call).ConfigureAwait(false);
         var provider = new SwiftDeclarationProvider(analyzer);
         var declarations = await provider.ExtractAsync(
             document,
             null,
             new SymbolGraph(document.Uri, document.Version, [], []),
-            exec.Signal).ConfigureAwait(false);
+            call.Signal).ConfigureAwait(false);
         return new JsonObject
         {
             ["languageId"] = profile.LanguageId,
@@ -133,13 +128,13 @@ public sealed class SwiftLanguageTools(LanguageInfoProfile profile, SwiftAnalyze
         };
     }
 
-    private async Task<(TypeExpression? Expression, SwiftNode? Node)> ResolveAsync(JsonElement args, ToolRunContext exec)
+    private async Task<(TypeExpression? Expression, SwiftNode? Node)> ResolveAsync(JsonElement args, LspToolCall call)
     {
-        var (document, range) = await LocateAsync(args, exec).ConfigureAwait(false);
+        var (document, range) = await LocateAsync(args, call).ConfigureAwait(false);
         var path = SwiftPositions.PathOf(document);
         if (path is null)
             return (null, null);
-        var root = await analyzer.ParseAsync(path, exec.Signal).ConfigureAwait(false);
+        var root = await analyzer.ParseAsync(path, call.Signal).ConfigureAwait(false);
         if (root is null)
             return (null, null);
         var node = SwiftSemantics.Typed(root, SwiftPositions.Point(document, range.Start));
@@ -158,6 +153,6 @@ public sealed class SwiftLanguageTools(LanguageInfoProfile profile, SwiftAnalyze
             ["metadata"] = LspToolSupport.Metadata(analyzer.Name, true, reason),
         };
 
-    private static Task<(LspDocument Document, LspRange Range)> LocateAsync(JsonElement args, ToolRunContext exec)
-        => LspToolSupport.LocateAsync(args, exec, "swift");
+    private static Task<(LspDocument Document, LspRange Range)> LocateAsync(JsonElement args, LspToolCall call)
+        => LspToolSupport.LocateAsync(args, call, "swift");
 }

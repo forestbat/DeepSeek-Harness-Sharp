@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
 using Dsh.Lsp.Model;
 using Dsh.Lsp.Protocol;
 
@@ -9,9 +8,9 @@ namespace Dsh.Lsp.Tools;
 /** T6 (I4 + I6 批量): 整个文件的类型表, 含推断/声明区分、可空、成员、转换与重载。 */
 internal static class LspTypesTool
 {
-    public const string Name = "lsp_types";
+    public const string Name = "types";
 
-    public static ToolDefinition Definition(LspToolSession session)
+    public static LspTool Definition(LspToolSession session)
         => new()
         {
             Name = Name,
@@ -29,21 +28,15 @@ internal static class LspTypesTool
                     ["kinds"] = LspToolSupport.StringArrayParameter("Only return these type kinds."),
                 },
                 "path"),
-            Output = LspToolSupport.Output(),
-            Execute = (args, exec) => ExecuteAsync(args, exec, session),
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-            Disclosure = new ToolDisclosure(
-                LspToolSupport.TypesGroup,
-                "Return the type table for a file or range."),
+            Execute = (args, call) => ExecuteAsync(args, call, session),
         };
 
-    private static async Task<object?> ExecuteAsync(JsonElement args, ToolRunContext exec, LspToolSession session)
+    private static async Task<object?> ExecuteAsync(JsonElement args, LspToolCall call, LspToolSession session)
     {
-        var path = LspToolSession.ResolvePath(args, exec, session);
-        var (workspace, _) = session.Resolve(args, exec);
-        var snapshot = await workspace.GetSnapshotAsync(path, null, exec.Signal).ConfigureAwait(false);
-        var types = await workspace.GetTypesAsync(path, null, exec.Signal).ConfigureAwait(false);
+        var path = call.Resolve(args, "path");
+        var (workspace, _) = session.Resolve(args, call);
+        var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
+        var types = await workspace.GetTypesAsync(path, null, call.Signal).ConfigureAwait(false);
         var range = Window(args);
         var kinds = LspToolSupport.Strings(args, "kinds");
         var facts = types.Facts
