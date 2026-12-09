@@ -1,8 +1,8 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Runtime;
-using static Dsh.Agent.ToolArgHelper;
 
 namespace Dsh.Agent;
 
@@ -19,7 +19,7 @@ public sealed record AgentSuspendToolResult(
     AgentId AgentId,
     bool Suspended);
 
-/** Registers model-facing agent coordination tools on ToolRuntime with AOT-safe schemas and progressive disclosure. */
+/** Registers model-facing agent coordination tools on ToolRuntime with AOT-safe static schemas and progressive disclosure. */
 public static class AgentCoordinationTools
 {
     private static readonly ToolDisclosure CoordinationDisclosure = new(
@@ -50,17 +50,15 @@ public static class AgentCoordinationTools
         Name = "agent_targets",
         Description = "List available persistent agent execution targets and known persistent agent profiles (use list_agents for ephemeral in-session subagents).",
         Disclosure = CoordinationDisclosure,
-        Parameters = EmptyObjectSchema(),
-        Output = JsonOutput(ParseSchema("""
+        Parameters = ObjectSchema(new JsonObject()),
+        Output = JsonOutput(ObjectSchema(
+            new JsonObject
             {
-              "type": "object",
-              "required": ["targets", "agents"],
-              "properties": {
-                "targets": { "type": "array" },
-                "agents": { "type": "array" }
-              }
-            }
-            """)),
+                ["targets"] = new JsonObject { ["type"] = "array" },
+                ["agents"] = new JsonObject { ["type"] = "array" },
+            },
+            disallowExtra: false,
+            "targets", "agents")),
         IsConcurrencySafe = _ => true,
         Execute = async (_, exec) =>
         {
@@ -79,41 +77,34 @@ public static class AgentCoordinationTools
         Name = "agent_spawn",
         Description = "Spawn or dispatch a persistent agent across sessions and schedules (use subagent for ephemeral in-session child workers).",
         Disclosure = CoordinationDisclosure,
-        Parameters = ParseSchema("""
+        Parameters = ObjectSchema(new JsonObject
+        {
+            ["name"] = Prop("string", "Display name for the spawned agent."),
+            ["prompt"] = Prop("string", "Optional initial task prompt to dispatch."),
+            ["target_id"] = Prop("string", "Target identifier from agent_targets."),
+            ["backend"] = Prop("string", "Backend kind: local."),
+            ["cwd"] = Prop("string", "Optional working directory."),
+            ["agent_id"] = Prop("string", "Optional existing AgentId to dispatch to."),
+            ["agent_preset"] = Prop("string", "Optional agent preset name."),
+            ["wait_for_completion"] = Prop("boolean", "Wait for the initial prompt turn to finish."),
+        }),
+        Output = JsonOutput(ObjectSchema(
+            new JsonObject
             {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "name": { "type": "string", "description": "Display name for the spawned agent." },
-                "prompt": { "type": "string", "description": "Optional initial task prompt to dispatch." },
-                "target_id": { "type": "string", "description": "Target identifier from agent_targets." },
-                "backend": { "type": "string", "description": "Backend kind: local." },
-                "cwd": { "type": "string", "description": "Optional working directory." },
-                "agent_id": { "type": "string", "description": "Optional existing AgentId to dispatch to." },
-                "agent_preset": { "type": "string", "description": "Optional agent preset name." },
-                "wait_for_completion": { "type": "boolean", "description": "Wait for the initial prompt turn to finish." }
-              }
-            }
-            """),
-        Output = JsonOutput(ParseSchema("""
-            {
-              "type": "object",
-              "required": ["agentId", "backendKind", "targetId", "state", "completed"],
-              "properties": {
-                "agentId": { "type": "string" },
-                "sessionId": { "type": "string" },
-                "backendKind": { "type": "string" },
-                "targetId": { "type": "string" },
-                "state": { "type": "string" },
-                "summary": { "type": "string" },
-                "completed": { "type": "boolean" },
-                "output": { "type": "string" },
-                "error": { "type": "string" },
-                "updatedAt": { "type": "integer" },
-                "outcome": { "type": "string" }
-              }
-            }
-            """)),
+                ["agentId"] = Prop("string"),
+                ["sessionId"] = Prop("string"),
+                ["backendKind"] = Prop("string"),
+                ["targetId"] = Prop("string"),
+                ["state"] = Prop("string"),
+                ["summary"] = Prop("string"),
+                ["completed"] = Prop("boolean"),
+                ["output"] = Prop("string"),
+                ["error"] = Prop("string"),
+                ["updatedAt"] = Prop("integer"),
+                ["outcome"] = Prop("string"),
+            },
+            disallowExtra: false,
+            "agentId", "backendKind", "targetId", "state", "completed")),
         Execute = async (args, exec) =>
         {
             var router = ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName)
@@ -144,27 +135,22 @@ public static class AgentCoordinationTools
         Name = "agent_wake",
         Description = "Wake a suspended or offline persistent agent by AgentId and flush its offline mailbox.",
         Disclosure = CoordinationDisclosure,
-        Parameters = ParseSchema("""
+        Parameters = ObjectSchema(
+            new JsonObject
             {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["agent_id"],
-              "properties": {
-                "agent_id": { "type": "string", "description": "Target AgentId to wake." }
-              }
-            }
-            """),
-        Output = JsonOutput(ParseSchema("""
+                ["agent_id"] = Prop("string", "Target AgentId to wake."),
+            },
+            disallowExtra: true,
+            "agent_id"),
+        Output = JsonOutput(ObjectSchema(
+            new JsonObject
             {
-              "type": "object",
-              "required": ["agentId", "sessionId", "status"],
-              "properties": {
-                "agentId": { "type": "string" },
-                "sessionId": { "type": "string" },
-                "status": { "type": "string" }
-              }
-            }
-            """)),
+                ["agentId"] = Prop("string"),
+                ["sessionId"] = Prop("string"),
+                ["status"] = Prop("string"),
+            },
+            disallowExtra: false,
+            "agentId", "sessionId", "status")),
         Execute = async (args, exec) =>
         {
             var manager = ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName)
@@ -182,26 +168,21 @@ public static class AgentCoordinationTools
         Name = "agent_suspend",
         Description = "Suspend a live persistent agent by AgentId, releasing its runtime handle while keeping its profile and session on disk.",
         Disclosure = CoordinationDisclosure,
-        Parameters = ParseSchema("""
+        Parameters = ObjectSchema(
+            new JsonObject
             {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["agent_id"],
-              "properties": {
-                "agent_id": { "type": "string", "description": "Target AgentId to suspend." }
-              }
-            }
-            """),
-        Output = JsonOutput(ParseSchema("""
+                ["agent_id"] = Prop("string", "Target AgentId to suspend."),
+            },
+            disallowExtra: true,
+            "agent_id"),
+        Output = JsonOutput(ObjectSchema(
+            new JsonObject
             {
-              "type": "object",
-              "required": ["agentId", "suspended"],
-              "properties": {
-                "agentId": { "type": "string" },
-                "suspended": { "type": "boolean" }
-              }
-            }
-            """)),
+                ["agentId"] = Prop("string"),
+                ["suspended"] = Prop("boolean"),
+            },
+            disallowExtra: false,
+            "agentId", "suspended")),
         Execute = async (args, exec) =>
         {
             var manager = ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName)
@@ -221,36 +202,31 @@ public static class AgentCoordinationTools
         Name = "agent_message",
         Description = "Send an envelope to a persistent target AgentId across sessions or offline storage (use send_message for ephemeral in-session subagents).",
         Disclosure = CoordinationDisclosure,
-        Parameters = ParseSchema("""
+        Parameters = ObjectSchema(
+            new JsonObject
             {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["target_agent_id", "body"],
-              "properties": {
-                "target_agent_id": { "type": "string", "description": "Target AgentId." },
-                "body": { "type": "string", "description": "Message body." },
-                "intent": { "type": "string", "description": "Message intent: notify, task, steer, or control." },
-                "target_session_id": { "type": "string", "description": "Optional specific SessionId under the target agent." },
-                "correlation_id": { "type": "string", "description": "Optional correlation id." },
-                "idempotency_key": { "type": "string", "description": "Optional idempotency key for deduplication." },
-                "wake_if_suspended": { "type": "boolean", "description": "Wake suspended target agent if true (default true)." }
-              }
-            }
-            """),
-        Output = JsonOutput(ParseSchema("""
+                ["target_agent_id"] = Prop("string", "Target AgentId."),
+                ["body"] = Prop("string", "Message body."),
+                ["intent"] = Prop("string", "Message intent: notify, task, steer, or control."),
+                ["target_session_id"] = Prop("string", "Optional specific SessionId under the target agent."),
+                ["correlation_id"] = Prop("string", "Optional correlation id."),
+                ["idempotency_key"] = Prop("string", "Optional idempotency key for deduplication."),
+                ["wake_if_suspended"] = Prop("boolean", "Wake suspended target agent if true (default true)."),
+            },
+            disallowExtra: true,
+            "target_agent_id", "body"),
+        Output = JsonOutput(ObjectSchema(
+            new JsonObject
             {
-              "type": "object",
-              "required": ["envelopeId", "status", "targetAgentId"],
-              "properties": {
-                "envelopeId": { "type": "string" },
-                "status": { "type": "string" },
-                "targetAgentId": { "type": "string" },
-                "deliveredSessionId": { "type": "string" },
-                "reason": { "type": "string" },
-                "deliveredMessageId": { "type": "string" }
-              }
-            }
-            """)),
+                ["envelopeId"] = Prop("string"),
+                ["status"] = Prop("string"),
+                ["targetAgentId"] = Prop("string"),
+                ["deliveredSessionId"] = Prop("string"),
+                ["reason"] = Prop("string"),
+                ["deliveredMessageId"] = Prop("string"),
+            },
+            disallowExtra: false,
+            "envelopeId", "status", "targetAgentId")),
         Execute = async (args, exec) =>
         {
             var bus = ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName)
@@ -290,36 +266,36 @@ public static class AgentCoordinationTools
         Name = "agent_subscribe",
         Description = "Subscribe a persistent agent to runtime lifecycle events emitted by another AgentId.",
         Disclosure = CoordinationDisclosure,
-        Parameters = ParseSchema("""
+        Parameters = ObjectSchema(
+            new JsonObject
             {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["publisher_agent_id"],
-              "properties": {
-                "publisher_agent_id": { "type": "string", "description": "Publisher AgentId to observe." },
-                "subscriber_agent_id": { "type": "string", "description": "Subscriber AgentId (defaults to caller agent)." },
-                "kinds": {
-                  "type": "array",
-                  "items": { "type": "string" },
-                  "description": "Optional list of AgentRuntimeEventKind values."
+                ["publisher_agent_id"] = Prop("string", "Publisher AgentId to observe."),
+                ["subscriber_agent_id"] = Prop("string", "Subscriber AgentId (defaults to caller agent)."),
+                ["kinds"] = new JsonObject
+                {
+                    ["type"] = "array",
+                    ["items"] = new JsonObject { ["type"] = "string" },
+                    ["description"] = "Optional list of AgentRuntimeEventKind values.",
                 },
-                "wake_subscriber": { "type": "boolean", "description": "Wake subscriber if suspended when event occurs (default true)." }
-              }
-            }
-            """),
-        Output = JsonOutput(ParseSchema("""
+                ["wake_subscriber"] = Prop("boolean", "Wake subscriber if suspended when event occurs (default true)."),
+            },
+            disallowExtra: true,
+            "publisher_agent_id"),
+        Output = JsonOutput(ObjectSchema(
+            new JsonObject
             {
-              "type": "object",
-              "required": ["subscriptionId", "publisherAgentId", "wakeSubscriber"],
-              "properties": {
-                "subscriptionId": { "type": "string" },
-                "publisherAgentId": { "type": "string" },
-                "subscriberAgentId": { "type": "string" },
-                "kinds": { "type": "array", "items": { "type": "string" } },
-                "wakeSubscriber": { "type": "boolean" }
-              }
-            }
-            """)),
+                ["subscriptionId"] = Prop("string"),
+                ["publisherAgentId"] = Prop("string"),
+                ["subscriberAgentId"] = Prop("string"),
+                ["kinds"] = new JsonObject
+                {
+                    ["type"] = "array",
+                    ["items"] = new JsonObject { ["type"] = "string" },
+                },
+                ["wakeSubscriber"] = Prop("boolean"),
+            },
+            disallowExtra: false,
+            "subscriptionId", "publisherAgentId", "wakeSubscriber")),
         Execute = (args, exec) =>
         {
             var bus = ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName)
@@ -345,6 +321,52 @@ public static class AgentCoordinationTools
                 JsonSerializer.SerializeToElement(subscription, DshAgentJsonContext.Default.AgentEventSubscription));
         },
     };
+
+    private static JsonObject Prop(string type, string? description = null)
+    {
+        var obj = new JsonObject { ["type"] = type };
+        if (description is not null)
+            obj["description"] = description;
+        return obj;
+    }
+
+    private static JsonObject ObjectSchema(JsonObject properties, bool disallowExtra = true, params string[] required)
+    {
+        var schema = new JsonObject { ["type"] = "object" };
+        if (disallowExtra)
+            schema["additionalProperties"] = false;
+        if (required.Length > 0)
+        {
+            var requiredArray = new JsonArray();
+            foreach (var item in required)
+                requiredArray.Add(item);
+            schema["required"] = requiredArray;
+        }
+        schema["properties"] = properties;
+        return schema;
+    }
+
+    private static ToolOutputDefinition JsonOutput(JsonObject schema)
+        => new(schema, static (_, value) => [new TextBlock(value.GetRawText())]);
+
+    private static string RequireString(JsonElement args, string name)
+        => OptionalString(args, name)
+            ?? throw new ArgumentException($"\"{name}\" must be a non-empty string");
+
+    private static string? OptionalString(JsonElement args, string name)
+        => args.ValueKind == JsonValueKind.Object
+            && args.TryGetProperty(name, out var prop)
+            && prop.ValueKind == JsonValueKind.String
+            && prop.GetString() is { Length: > 0 } value
+            ? value
+            : null;
+
+    private static bool? BoolArg(JsonElement args, string name)
+        => args.ValueKind == JsonValueKind.Object
+            && args.TryGetProperty(name, out var prop)
+            && prop.ValueKind is JsonValueKind.True or JsonValueKind.False
+            ? prop.GetBoolean()
+            : null;
 
     private static IReadOnlyList<AgentRuntimeEventKind>? ParseKinds(JsonElement args)
     {

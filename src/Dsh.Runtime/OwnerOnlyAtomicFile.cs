@@ -193,13 +193,34 @@ public static class OwnerOnlyAtomicFile
         }
     }
 
+    public static void AppendJsonLine<T>(string path, T value, JsonTypeInfo<T> typeInfo)
+    {
+        var line = BuildJsonLineBytes(value, typeInfo);
+        using var stream = OpenAppendStream(path, async: false);
+        stream.Write(line);
+        stream.Flush(flushToDisk: true);
+    }
+
     public static async Task AppendJsonLineAsync<T>(string path, T value, JsonTypeInfo<T> typeInfo, CancellationToken cancellationToken = default)
+    {
+        var line = BuildJsonLineBytes(value, typeInfo);
+        await using var stream = OpenAppendStream(path, async: true);
+        await stream.WriteAsync(line, cancellationToken).ConfigureAwait(false);
+        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        stream.Flush(flushToDisk: true);
+    }
+
+    private static byte[] BuildJsonLineBytes<T>(T value, JsonTypeInfo<T> typeInfo)
     {
         var json = JsonSerializer.SerializeToUtf8Bytes(value, typeInfo);
         var line = new byte[json.Length + 1];
         json.CopyTo(line, 0);
         line[json.Length] = (byte)'\n';
+        return line;
+    }
 
+    private static FileStream OpenAppendStream(string path, bool async)
+    {
         var directory = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(directory))
             EnsureDirectory(directory);
@@ -209,15 +230,11 @@ public static class OwnerOnlyAtomicFile
             Mode = FileMode.Append,
             Access = FileAccess.Write,
             Share = FileShare.Read,
-            Options = FileOptions.Asynchronous,
+            Options = async ? FileOptions.Asynchronous : FileOptions.None,
         };
         if (!OperatingSystem.IsWindows())
             options.UnixCreateMode = OwnerFileMode;
-
-        await using var stream = new FileStream(path, options);
-        await stream.WriteAsync(line, cancellationToken).ConfigureAwait(false);
-        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
-        stream.Flush(flushToDisk: true);
+        return new FileStream(path, options);
     }
 
     public static void TryDelete(string path)

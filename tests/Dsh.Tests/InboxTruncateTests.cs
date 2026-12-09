@@ -64,7 +64,7 @@ public sealed class InboxTruncateTests
         inbox.Splice(InboxTargets.NextTurn, int.MaxValue, 0, [Text("next")]);
 
         var replayed = new Inbox(session, new InboxNotifications());
-        var pending = Assert.Single(replayed.NextTurn);
+        var pending = Assert.Single(replayed.SnapshotPending());
         Assert.Equal("next", ((TextBlock)pending.Content[0]).Text);
     }
 
@@ -85,7 +85,7 @@ public sealed class InboxTruncateTests
 
         // 模拟重启: 只用日志里的事件重建一个全新 Inbox。
         var restored = new Inbox(session, new InboxNotifications());
-        Assert.Null(restored.NextTurn.FirstOrDefault());
+        Assert.False(restored.HasPending);
     }
 
     /**
@@ -118,9 +118,7 @@ public sealed class InboxTruncateTests
 
         agent.Followup(Text("replacement question"));
         // 新消息已被本回合取走(agent 空闲即取), 关键是被撤回那条不能借尸还魂。
-        Assert.DoesNotContain(agent.Inbox.NextTurn,
-            message => ((TextBlock)message.Content[0]).Text == "withdrawn question");
-        Assert.DoesNotContain(agent.Inbox.NextStep,
+        Assert.DoesNotContain(agent.Inbox.SnapshotPending(),
             message => ((TextBlock)message.Content[0]).Text == "withdrawn question");
         Assert.Equal(["replacement question"],
             SessionTimeline.UserMessages(agent.Session).Select(entry => entry.Text));

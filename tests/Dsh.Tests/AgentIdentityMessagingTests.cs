@@ -182,7 +182,7 @@ public sealed class AgentIdentityMessagingTests : IDisposable
             Assert.Single(wokenEvents);
 
             var loopAgent = Assert.IsType<AgentLoopAgent>(woken);
-            Assert.Equal(2, loopAgent.Inbox.NextTurn.Count);
+            Assert.Equal(2, loopAgent.Inbox.NextTurnCount);
             Assert.Contains(woken.Session.SnapshotEvents(), e => e.Data is UserMessagePayload { Message.Content: [TextBlock { Text: "seed history" }] });
             Assert.Contains(woken.Session.SnapshotEvents(), e => e.Data is AgentEnvelopePayload { Envelope.EnvelopeId: "env-off-1", Status: AgentDeliveryStatus.WokeAndDelivered });
             Assert.Contains(woken.Session.SnapshotEvents(), e => e.Data is AgentEnvelopePayload { Envelope.EnvelopeId: "env-off-2", Status: AgentDeliveryStatus.WokeAndDelivered });

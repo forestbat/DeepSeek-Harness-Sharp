@@ -112,26 +112,13 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
             {
                 if (manager.Get(explicitId) is null)
                 {
-                    if (ShouldPrecreateWithDepth(request, agents, persistence))
-                    {
-                        return await CreateManagedWithDepthAsync(
-                            agents,
-                            manager,
-                            explicitId,
-                            request.Name ?? explicitId.Value,
-                            request,
-                            cancellationToken).ConfigureAwait(false);
-                    }
-                    await manager.CreateAsync(
-                        new AgentProfileRegistration(
-                            request.Name ?? explicitId.Value,
-                            BackendKind: AgentBackendKind.Local,
-                            AgentId: explicitId,
-                            InitialSessionId: request.SessionId,
-                            Cwd: request.Cwd,
-                            Options: request.AgentOptions,
-                            AgentPreset: request.AgentPreset,
-                            Metadata: request.Metadata),
+                    return await CreateAndWakeManagedAsync(
+                        agents,
+                        manager,
+                        persistence,
+                        explicitId,
+                        request.Name ?? explicitId.Value,
+                        request,
                         cancellationToken).ConfigureAwait(false);
                 }
                 return await manager.WakeAsync(explicitId, cancellationToken).ConfigureAwait(false);
@@ -151,27 +138,14 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
         if (manager is not null)
         {
             var generatedName = request.Name ?? $"agent-{Guid.NewGuid():N}"[..14];
-            if (ShouldPrecreateWithDepth(request, agents, persistence))
-            {
-                return await CreateManagedWithDepthAsync(
-                    agents,
-                    manager,
-                    AgentId.New(),
-                    generatedName,
-                    request,
-                    cancellationToken).ConfigureAwait(false);
-            }
-            var profile = await manager.CreateAsync(
-                new AgentProfileRegistration(
-                    generatedName,
-                    BackendKind: AgentBackendKind.Local,
-                    InitialSessionId: request.SessionId,
-                    Cwd: request.Cwd,
-                    Options: request.AgentOptions,
-                    AgentPreset: request.AgentPreset,
-                    Metadata: request.Metadata),
+            return await CreateAndWakeManagedAsync(
+                agents,
+                manager,
+                persistence,
+                AgentId.New(),
+                generatedName,
+                request,
                 cancellationToken).ConfigureAwait(false);
-            return await manager.WakeAsync(profile.AgentId, cancellationToken).ConfigureAwait(false);
         }
 
         var created = await agents.Create(
@@ -185,51 +159,60 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
         return created.Agent;
     }
 
+    private static async Task<IAgent> CreateAndWakeManagedAsync(
+        AgentRegistry agents,
+        IPersistentAgentManager manager,
+        ISessionPersistence? persistence,
+        AgentId agentId,
+        string name,
+        AgentDispatchRequest request,
+        CancellationToken cancellationToken)
+    {
+        var registration = new AgentProfileRegistration(
+            name,
+            BackendKind: AgentBackendKind.Local,
+            AgentId: agentId,
+            InitialSessionId: request.SessionId,
+            Cwd: request.Cwd,
+            Options: request.AgentOptions,
+            AgentPreset: request.AgentPreset,
+            Metadata: request.Metadata);
+        if (manager is PersistentAgentManager concrete)
+            return await concrete.CreateAndWakeAsync(registration, request.DelegationDepth, cancellationToken).ConfigureAwait(false);
+
+        if (ShouldPrecreateWithDepth(request, agents, persistence))
+        {
+            var created = await agents.Create(
+                new CreateAgentOptions(
+                    SessionId: request.SessionId,
+                    Cwd: request.Cwd,
+                    AgentOptions: request.AgentOptions,
+                    AgentPreset: request.AgentPreset,
+                    AgentId: agentId,
+                    DelegationDepth: request.DelegationDepth),
+                cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await manager.CreateAsync(registration with { InitialSessionId = created.Agent.Id }, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                created.Dispose.Dispose();
+                throw;
+            }
+            return await manager.WakeAsync(created.Agent.AgentId, cancellationToken).ConfigureAwait(false);
+        }
+
+        await manager.CreateAsync(registration, cancellationToken).ConfigureAwait(false);
+        return await manager.WakeAsync(agentId, cancellationToken).ConfigureAwait(false);
+    }
+
     private static bool ShouldPrecreateWithDepth(
         AgentDispatchRequest request,
         AgentRegistry agents,
         ISessionPersistence? persistence)
         => request.DelegationDepth is not null
             && (request.SessionId is not { } sid || (agents.Get(sid) is null && persistence?.Stat(sid) is null));
-
-    private static async Task<IAgent> CreateManagedWithDepthAsync(
-        AgentRegistry agents,
-        IPersistentAgentManager manager,
-        AgentId agentId,
-        string name,
-        AgentDispatchRequest request,
-        CancellationToken cancellationToken)
-    {
-        var created = await agents.Create(
-            new CreateAgentOptions(
-                SessionId: request.SessionId,
-                Cwd: request.Cwd,
-                AgentOptions: request.AgentOptions,
-                AgentPreset: request.AgentPreset,
-                AgentId: agentId,
-                DelegationDepth: request.DelegationDepth),
-            cancellationToken).ConfigureAwait(false);
-        try
-        {
-            await manager.CreateAsync(
-                new AgentProfileRegistration(
-                    name,
-                    BackendKind: AgentBackendKind.Local,
-                    AgentId: created.Agent.AgentId,
-                    InitialSessionId: created.Agent.Id,
-                    Cwd: request.Cwd,
-                    Options: request.AgentOptions,
-                    AgentPreset: request.AgentPreset,
-                    Metadata: request.Metadata),
-                cancellationToken).ConfigureAwait(false);
-        }
-        catch
-        {
-            created.Dispose.Dispose();
-            throw;
-        }
-        return await manager.WakeAsync(created.Agent.AgentId, cancellationToken).ConfigureAwait(false);
-    }
 
     private sealed class LocalAgentExecutionHandle(Context ctx, IAgent agent) : IAgentExecutionHandle
     {
