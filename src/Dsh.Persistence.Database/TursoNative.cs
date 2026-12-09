@@ -51,6 +51,13 @@ internal sealed class SessionDatabaseException(TursoStatus status, string messag
 
     /** 并发写者在同一行上撞车: 重试整批即可, 不是数据坏了。 */
     public bool IsWriteConflict => Message.Contains("Write-write conflict", StringComparison.OrdinalIgnoreCase);
+
+    /**
+     * 库文件被别的进程排他持有: 上一个宿主还没退干净(升级重叠、被强杀)时的开场错误。
+     * 等它退出就能接上, 属于可等而不是数据问题。
+     */
+    public bool IsFileLocked => Message.Contains("File is locked by another process", StringComparison.OrdinalIgnoreCase)
+        || Message.Contains("Failed locking file", StringComparison.OrdinalIgnoreCase);
 }
 
 /** `turso_database_config_t`: 打开库时的全部选项(顺序与 `turso.h` 一致)。 */

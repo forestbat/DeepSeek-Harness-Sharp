@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Dsh.Boot;
+using Dsh.Workspace;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Tui.Services;
@@ -28,33 +29,28 @@ public static class TuiRunner
         string? gpuScreenshot = null,
         string? gpuCard = null,
         string? gpuCapturePlan = null,
-        string? resumeSessionId = null)
+        string? resumeSessionId = null,
+        IWorkspaceHost? localHost = null)
     {
-        // 渲染前先声明控制台按 UTF-8 解释: daemon 脱离终端后创建的伪控制台默认取系统 OEM 代码页, 会把画面中文读成乱码。
+        // 渲染前先声明控制台按 UTF-8 解释: 没有控制台时新建的伪控制台默认取系统 OEM 代码页, 会把画面中文读成乱码。
         ConsoleCodePage.EnsureUtf8();
         HookCrashLog(app);
         var backend = gpu ? TuiGpuBackendParser.Parse(new TuiSettings(app.Home).GpuBackend) : TuiGpuBackend.Auto;
         // 显式指定 CPU 后端时根本不进 GPU 路径, 直接落到终端形态(与 GL 不可用时的回退一致)。
         if (gpu && backend == TuiGpuBackend.Cpu)
             gpu = false;
-        if (gpu && gpuScreenshot is null && gpuCapturePlan is null && ShouldRunAsProxy())
-            return await TuiProxy.RunAsync(app, shell, gpu: true, gpuCard: gpuCard, resumeSessionId: resumeSessionId);
         if (gpu)
-            return RunGpuSync(app, cwd, shell, gpuScreenshot, gpuCard, gpuCapturePlan, backend, resumeSessionId);
+            return RunGpuSync(app, cwd, shell, gpuScreenshot, gpuCard, gpuCapturePlan, backend, resumeSessionId, localHost);
 
-        // 终端交互形态默认走"会话常驻 daemon + 本进程当 proxy"; 常驻会话本体(DSH_PTY_CHILD)与非交互(重定向)例外。
-        if (ShouldRunAsProxy())
-            return await TuiProxy.RunAsync(app, shell, resumeSessionId: resumeSessionId);
-
-        // 接管(raw/备用屏幕/鼠标+清陈旧输入)必须先于耗时初始化: 堵住启动窗口期吃进残留鼠标跟踪字节的洞。
-        // 走到这里已不是 proxy: 本进程的终端要么是 daemon 的 ConPTY、要么被重定向, 都不是"用户终端"。
-        // 因此只做原始模式与备用屏幕接管, 不发出鼠标上报序列(否则会经 daemon 泄到用户终端, 与 proxy 重复)--
-        // 鼠标由持有用户终端的 proxy 负责开启并转发。Windows 仍保留控制台鼠标输入位, 供 InjectMouse 注入记录。
-        using var rawMode = TerminalRawMode.TryEnable(enableMouse: true, emitMouseReports: false);
+        // 会话在 host 里: 本进程只渲染与转发按键, 终端就是用户的终端。
+        using var rawMode = TerminalRawMode.TryEnable(enableMouse: true, emitMouseReports: true);
         var signalGuards = RegisterSignalRestore(rawMode);
         try
         {
-            var (agent, resumeError) = await CreateOrResumeAgentAsync(app, cwd, resumeSessionId);
+            var agents = localHost is null
+                ? (ITuiAgents)new LocalTuiAgents(app.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!)
+                : new RemoteTuiAgents(localHost, app.Ctx);
+            var (agent, resumeError) = await CreateOrResumeAgentAsync(app, agents, cwd, resumeSessionId);
             if (agent is null)
             {
                 rawMode?.Dispose();
@@ -63,9 +59,9 @@ public static class TuiRunner
             }
 
             if (Console.IsInputRedirected)
-                return await RunNonInteractiveAsync(app, agent);
+                return await RunNonInteractiveAsync(app, agents, agent, localHost);
 
-            return await RunInteractiveAsync(app, agent, shell);
+            return await RunInteractiveAsync(app, agents, agent, shell, localHost is null ? null : new HostTerminalProvider(localHost.Pty), localHost);
         }
         finally
         {
@@ -75,16 +71,14 @@ public static class TuiRunner
         }
     }
 
-    private static async Task<(AgentLoopAgent? Agent, string? Error)> CreateOrResumeAgentAsync(HarnessApp app, string cwd, string? resumeSessionId)
+    private static async Task<(IAgent? Agent, string? Error)> CreateOrResumeAgentAsync(HarnessApp app, ITuiAgents agents, string cwd, string? resumeSessionId)
     {
-        var agents = app.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
         var options = new AgentOptions(app.Provider, app.Model, app.ReasoningEffort is null ? null : ReasoningEffortId.Create(app.ReasoningEffort));
         try
         {
-            var handle = resumeSessionId is null
-                ? await agents.Create(new CreateAgentOptions(SessionId.Create($"session-{Guid.NewGuid()}"), cwd, options))
-                : await agents.Resume(new ResumeAgentOptions(SessionId.Create(resumeSessionId), options));
-            var agent = (AgentLoopAgent)handle.Agent;
+            var agent = resumeSessionId is null
+                ? await agents.CreateAsync(cwd, options, CancellationToken.None)
+                : await agents.ResumeAsync(SessionId.Create(resumeSessionId), options, CancellationToken.None);
             await agent.WhenIdle();
             return (agent, null);
         }
@@ -133,22 +127,10 @@ public static class TuiRunner
         return guards;
     }
 
-    /** 终端交互形态默认走 proxy(会话常驻 daemon); 常驻会话本体与非交互(输入/输出被重定向)留在本进程渲染。 */
-    private static bool ShouldRunAsProxy()
-        => !Console.IsInputRedirected
-            && !Console.IsOutputRedirected
-            && !IsResidentChild();
 
-    /** 常驻会话(daemon 的 pty 里那个 TUI 本体): 它的终端不是用户终端, 鼠标上报等终端能力都不适用。 */
-    private static bool IsResidentChild()
-        => string.Equals(
-            Environment.GetEnvironmentVariable(PtySessionProtocol.ChildVariable),
-            "1",
-            StringComparison.Ordinal);
-
-    private static async Task<int> RunNonInteractiveAsync(HarnessApp app, AgentLoopAgent agent)
+    private static async Task<int> RunNonInteractiveAsync(HarnessApp app, ITuiAgents agents, IAgent agent, IWorkspaceHost? localHost)
     {
-        using var chat = new ChatWindow(app.Ctx, agent, app.Home, app.Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName), new TuiSettings(app.Home));
+        using var chat = new ChatWindow(app.Ctx, agent, app.Home, app.Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName), new TuiSettings(app.Home), agents);
         chat.DrainUi();
         var size = GetConsoleSize();
         var layout = LayoutEngine.Calculate(size.Width, size.Height);
@@ -158,12 +140,13 @@ public static class TuiRunner
         await Console.Out.WriteAsync(renderer.RenderToBuffer(grid, chat.CursorScreenX, chat.CursorScreenY, forceFull: true));
         await Console.Out.FlushAsync();
 
-        var sessions = app.Ctx.Get<SessionStore>(SessionStore.ServiceName)!;
-        await sessions.Flush(agent.Session);
+        // 会话在宿主里时由宿主落盘: 客户端这一侧既没有它的事件, 也没有写句柄。
+        if (localHost is null && app.Ctx.Get<SessionStore>(SessionStore.ServiceName, false) is { } nonInteractiveSessions)
+            await nonInteractiveSessions.Flush(agent.Session);
         return 0;
     }
 
-    private static async Task<int> RunInteractiveAsync(HarnessApp app, AgentLoopAgent agent, bool startShell = false)
+    private static async Task<int> RunInteractiveAsync(HarnessApp app, ITuiAgents agents, IAgent agent, bool startShell = false, ITerminalProvider? terminals = null, IWorkspaceHost? terminalHost = null)
     {
         SetConsoleInteractive(true);
         using var inputSource = CreateInputSource(app);
@@ -174,9 +157,15 @@ public static class TuiRunner
         var renderer = new AnsiRenderer();
         var grid = new CellGrid(DefaultColumns, DefaultRows);
         var forceFull = true;
-        using var chat = new ChatWindow(app.Ctx, agent, app.Home, app.Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName), new TuiSettings(app.Home));
+        using var chat = new ChatWindow(app.Ctx, agent, app.Home, app.Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName), new TuiSettings(app.Home), agents);
+        if (terminals is not null)
+            chat.Terminals = terminals;
+        if (terminalHost is { } hostForTerminals)
+            chat.RemoteTerminals = new HostTerminals(hostForTerminals);
         chat.RegisterPaneTools();
-        using var paneBridge = PaneBridge.Mount(chat);
+        // 宿主侧的 pane_* 工具要能看到这里的窗格: 目录推上去, 输入拖下来。
+        using var panes = PanePublisher.Mount(terminalHost, chat);
+
         var draft = Environment.GetEnvironmentVariable(DetachDraftVariable);
         if (!string.IsNullOrEmpty(draft))
         {
@@ -203,7 +192,6 @@ public static class TuiRunner
 
         var seenVersion = -1;
         var nextFrameAt = 0L;
-        var seenSizeGeneration = -1L;
         try
         {
             while (!chat.ExitRequested)
@@ -217,13 +205,6 @@ public static class TuiRunner
                     forceFull = true;
                 }
 
-                // attach(以及尺寸变化)时 daemon 会重写尺寸文件并递增代次: 一律整帧重画, 覆盖旧帧残留(右栏错位残影)。
-                var generation = DaemonSizeGenerationFromDisk();
-                if (generation != seenSizeGeneration)
-                {
-                    seenSizeGeneration = generation;
-                    forceFull = true;
-                }
 
                 var layout = LayoutEngine.Calculate(size.Width, size.Height);
                 if (forceFull || chat.RenderVersion != seenVersion)
@@ -238,7 +219,7 @@ public static class TuiRunner
                     {
                         // 常驻会话: 只通知 proxy 离开, 自己接着跑(标记是 OSC, 不会污染画面)。
                         chat.ClearDetachRequest();
-                        await Console.Out.WriteAsync(PtySessionProtocol.DetachMarker);
+            
                         await Console.Out.FlushAsync();
                     }
                     forceFull = false;
@@ -339,8 +320,8 @@ public static class TuiRunner
 
     /**
      * 输入源选择:
-     *   1) Windows 优先用 daemon 的输入旁路(原始终端字节) —— 控制台记录那条路拿不到修饰键编码与括号粘贴标记(见 DaemonInputReader);
-     *   2) 拿不到旁路(老 daemon、或不是 daemon 托管的会话)时 Windows 退回控制台记录, Unix 用 fd 0 原始读;
+     *   1) Windows 优先读标准输入的原始字节 —— 控制台记录那条路拿不到修饰键编码与括号粘贴标记(见 StandardInputReader);
+     *   2) 拿不到原始字节(标准输入被重定向等)时 Windows 退回控制台记录, Unix 用 fd 0 原始读;
      *   3) 都不行时返回 null, 调用方退回 Console.ReadKey(无鼠标)。
      */
     private static ITerminalInputSource? CreateInputSource(HarnessApp app)
@@ -348,14 +329,10 @@ public static class TuiRunner
         var logger = app.Ctx.LoggerFor("tui");
         if (OperatingSystem.IsWindows())
         {
-            if (DaemonInputReader.TryOpen(out var daemon, out var reason))
-            {
-                logger.Info("terminal input: daemon byte channel");
-                return daemon;
-            }
-
-            // 退回记录路径意味着 Shift+Enter 与括号粘贴在这台机器上退化成旧行为(旧 daemon 不支持旁路), 值得留一条可查的日志。
-            logger.Warn($"terminal input: daemon byte channel unavailable ({reason}); falling back to console records");
+            if (StandardInputReader.TryOpen(out var reason) is { } raw)
+                return raw;
+            // 退回记录路径: Shift+Enter 与括号粘贴在这台机器上退化成旧行为, 值得留一条可查的日志。
+            logger.Warn($"terminal input: raw stdin unavailable ({reason}); falling back to console records");
             return WindowsConsoleInputReader.TryCreate();
         }
 
@@ -370,9 +347,14 @@ public static class TuiRunner
         string? gpuCard = null,
         string? gpuCapturePlan = null,
         TuiGpuBackend backend = TuiGpuBackend.Auto,
-        string? resumeSessionId = null)
+        string? resumeSessionId = null,
+        IWorkspaceHost? localHost = null)
     {
-        var (agent, resumeError) = CreateOrResumeAgentAsync(app, cwd, resumeSessionId).GetAwaiter().GetResult();
+        // 截图/捕获计划/压测同样是客户端: 会话在宿主里建, 本进程只出帧。
+        ITuiAgents agents = localHost is null
+            ? new LocalTuiAgents(app.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!)
+            : new RemoteTuiAgents(localHost, app.Ctx);
+        var (agent, resumeError) = CreateOrResumeAgentAsync(app, agents, cwd, resumeSessionId).GetAwaiter().GetResult();
         if (agent is null)
         {
             Console.Error.WriteLineAsync(resumeError).GetAwaiter().GetResult();
@@ -384,9 +366,11 @@ public static class TuiRunner
             var preferredCard = GpuCatalog.ApplyProcessSelection(app.Home);
             var atlas = CreateAtlasForTerminal();
             var prewarm = Task.Run(() => atlas.Prewarm());
-            using var chat = new ChatWindow(app.Ctx, agent, app.Home, settings: new TuiSettings(app.Home));
+            using var chat = new ChatWindow(app.Ctx, agent, app.Home, settings: new TuiSettings(app.Home), agents: agents);
             chat.RegisterPaneTools();
-            using var paneBridge = PaneBridge.Mount(chat);
+            // 宿主侧的 pane_* 工具要能看到这里的窗格: 目录推上去, 输入拖下来。
+            using var panes = PanePublisher.Mount(localHost, chat);
+    
             using var renderer = new GpuRenderer(chat, atlas, gpuScreenshot, gpuCard, preferredCard, gpuCapturePlan, vsync: GpuCatalog.LoadVsync(app.Home), backend: backend);
             if (startShell)
                 chat.AddShellPane();
@@ -426,23 +410,24 @@ public static class TuiRunner
             {
                 Console.Error.WriteLine($"字形预热失败：{error.Message}");
             }
-            var sessions = app.Ctx.Get<SessionStore>(SessionStore.ServiceName)!;
-            sessions.Flush(agent.Session).GetAwaiter().GetResult();
+            // 会话在宿主里时由宿主落盘: 客户端这一侧既没有它的事件, 也没有写句柄。
+            if (localHost is null && app.Ctx.Get<SessionStore>(SessionStore.ServiceName, false) is { } sessions)
+                sessions.Flush(agent.Session).GetAwaiter().GetResult();
             return exitSignal != 0 ? 128 + exitSignal : 0;
         }
         catch (Exception error)
         {
-            return ReturnGpuUnavailable(app, agent, error.Message);
+            return ReturnGpuUnavailable(app, agents, agent, error.Message);
         }
     }
 
-    private static int ReturnGpuUnavailable(HarnessApp app, AgentLoopAgent agent, string reason)
+    private static int ReturnGpuUnavailable(HarnessApp app, ITuiAgents agents, IAgent agent, string reason)
     {
         Console.Error.WriteLine($"GPU unavailable: {reason}");
         if (Console.IsInputRedirected)
             return 1;
-        using var rawMode = TerminalRawMode.TryEnable(enableMouse: true, emitMouseReports: false);
-        return RunInteractiveAsync(app, agent).GetAwaiter().GetResult();
+        using var rawMode = TerminalRawMode.TryEnable(enableMouse: true, emitMouseReports: true);
+        return RunInteractiveAsync(app, agents, agent, terminals: null).GetAwaiter().GetResult();
     }
 
     /**
@@ -474,10 +459,6 @@ public static class TuiRunner
 
     private static (int Width, int Height) GetConsoleSize()
     {
-        // 常驻会话的尺寸以 daemon 为准(它写尺寸文件, 与 tmux 的 server 同角色):
-        // ConPTY 子进程在 ResizePseudoConsole 之后读不到新的窗口尺寸, 只信 Console.WindowWidth 会导致画面按旧几何绘制、下方留白。
-        if (SessionSizeFromDaemon() is { } size)
-            return size;
 
         try
         {
@@ -495,34 +476,29 @@ public static class TuiRunner
         }
     }
 
-    private static (int Width, int Height)? SessionSizeFromDaemon()
-        => DaemonSizeFromDisk() is { } size ? (size.Columns, size.Rows) : null;
 
-    /** 尺寸文件里的代次: attach/尺寸变化时 daemon 递增, 常驻 TUI 据此整帧重画。 */
-    private static long DaemonSizeGenerationFromDisk() => DaemonSizeFromDisk()?.Generation ?? -1;
 
-    private static (int Columns, int Rows, long Generation)? DaemonSizeFromDisk()
-    {
-        var id = Environment.GetEnvironmentVariable(PtySessionProtocol.SessionVariable);
-        if (string.IsNullOrEmpty(id))
-            return null;
-        try
-        {
-            var parts = File.ReadAllText(PtyDaemonPaths.SessionSizeFile(id))
-                .Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length < 2
-                || !int.TryParse(parts[0], out var columns)
-                || !int.TryParse(parts[1], out var rows)
-                || columns <= 0
-                || rows <= 0)
-                return null;
-            var generation = parts.Length >= 3 && long.TryParse(parts[2], out var parsed) ? parsed : 0;
-            return (columns, rows, generation);
-        }
-        catch (IOException)
-        {
-            return null;
-        }
-    }
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 

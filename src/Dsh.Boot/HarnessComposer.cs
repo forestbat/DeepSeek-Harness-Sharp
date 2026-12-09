@@ -14,7 +14,12 @@ public sealed record HarnessOptions(
     string? ApiKey = null,
     string? ReasoningEffort = null,
     bool IsTui = false,
-    string? PluginsDirectory = null);
+    string? PluginsDirectory = null,
+    /**
+     * 本进程是否拥有会话库(跑 agent、写会话)。
+     * 只有 host 与单进程入口拥有; UI 与网关组合 harness 但不碰库。
+     */
+    bool OwnsSessions = true);
 
 public sealed class HarnessApp : IDisposable
 {

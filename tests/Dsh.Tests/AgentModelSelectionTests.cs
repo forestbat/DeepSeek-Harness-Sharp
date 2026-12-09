@@ -131,7 +131,7 @@ public class AgentModelSelectionTests
             var llm = app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!;
             using var defaultsRegistration = llm.RegisterAdapter(["host-provider"], defaultsAdapter);
             using var selectedRegistration = llm.RegisterAdapter(["session-provider"], selectedAdapter);
-            await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, HostPtyDaemonForTests.Unused, cancellationToken);
+            await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, cancellationToken);
             var created = await backend.Session.CreateSessionAsync(root, null, null, cancellationToken);
             var id = SessionId.Create(created.Id);
             var registry = app.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
@@ -193,3 +193,4 @@ public class AgentModelSelectionTests
         }
     }
 }
+

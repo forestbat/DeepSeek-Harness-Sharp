@@ -37,7 +37,7 @@ public sealed class GuiTestEnvironment : IAsyncDisposable
         {
             if (Backend is not null)
                 return;
-            Backend = await HarnessRemoteHostBackend.CreateAsync(app, HostPtyDaemonForTests.Unused, CancellationToken.None);
+            Backend = await HarnessRemoteHostBackend.CreateAsync(app, CancellationToken.None);
             Serving = new CancellationTokenSource();
             Listener = Task.Run(() => RemoteHostListener.ServeLoopbackAsync(
                 new RemoteHostServer(new RemoteHostServerOptions(null), Backend), app.Home.Root, Serving.Token));
@@ -301,7 +301,7 @@ public sealed class GuiTestEnvironment : IAsyncDisposable
         }
         else if (_backend is null)
         {
-            _backend = await HarnessRemoteHostBackend.CreateAsync(App, HostPtyDaemonForTests.Unused, TestContext.Current.CancellationToken);
+            _backend = await HarnessRemoteHostBackend.CreateAsync(App, TestContext.Current.CancellationToken);
             _listenerCancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
             _listener = Task.Run(() => RemoteHostListener.ServeLoopbackAsync(
                 new RemoteHostServer(new RemoteHostServerOptions(null), _backend), App.Home.Root, _listenerCancellation.Token));
@@ -453,3 +453,4 @@ public sealed class GuiTestEnvironment : IAsyncDisposable
         TempTree.Delete(_directory);
     }
 }
+

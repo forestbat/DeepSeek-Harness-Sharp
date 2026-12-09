@@ -325,9 +325,10 @@ public static class Surface
             _residentFrom = residentFrom;
             _state = new FoldState();
             _lastProcessedSeq = baseSeq == 0 ? -1 : baseSeq - 1;
-            if (adopted is not { } fold || fold.Nodes.Count == 0)
+            if (adopted is not { } fold)
                 return;
             // 派生缓存命中: 折叠结果直接用, 只需从 total 之后接着折(日志只追加)。
+            // 节点为空也是有效状态(整条历史被 rewind 撤销到起点): 关键是"折到第几条", 不记它下次就得把前缀重折一遍。
             _state.Nodes.AddRange(fold.Nodes);
             _state.ReplaceGeneration = fold.ReplaceGeneration;
             _lastProcessedSeq = fold.TotalEvents - 1;

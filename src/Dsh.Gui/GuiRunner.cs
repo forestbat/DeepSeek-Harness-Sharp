@@ -5,6 +5,7 @@ using Avalonia.Threading;
 using Dsh.Boot;
 using Dsh.Gui.Services;
 using Dsh.Gui.Views;
+using Dsh.Runtime;
 
 namespace Dsh.Gui;
 
@@ -13,12 +14,13 @@ public static class GuiRunner
     /** 启动时等本机 Host 完成握手的上限: 超过它必须给出可见的失败窗口和重试入口。 */
     private static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(90);
 
-    /** startLocalHost launches the local Host on demand; the configured workspace provider owns its connections. */
+    /** startLocalHost launches the local Host on demand; restartLocalHost restarts it from the failure window. */
     public static async Task<int> Run(
         HarnessApp app,
         string cwd,
         string? resumeSessionId = null,
-        Func<string, CancellationToken, Task>? startLocalHost = null)
+        Func<string, CancellationToken, Task>? startLocalHost = null,
+        Func<string, CancellationToken, Task>? restartLocalHost = null)
     {
         using var instance = SingleInstance.Acquire(app.Home.Root);
         if (instance is null)
@@ -27,7 +29,7 @@ public static class GuiRunner
         var settings = new GuiSettings(app.Home).Load();
         // 显式设置的工作区盖过进程启动目录: 双击桌面快捷方式启动时 cwd 会落在安装目录/System32
         var workspace = settings.DefaultWorkspace ?? cwd;
-        return await RunAvaloniaAsync(app, workspace, resumeSessionId, settings, instance, startLocalHost);
+        return await RunAvaloniaAsync(app, workspace, resumeSessionId, settings, instance, startLocalHost, restartLocalHost);
     }
 
     /**
@@ -39,7 +41,8 @@ public static class GuiRunner
         HarnessApp app,
         string cwd,
         string? resumeSessionId = null,
-        Func<string, CancellationToken, Task>? startLocalHost = null)
+        Func<string, CancellationToken, Task>? startLocalHost = null,
+        Func<string, CancellationToken, Task>? restartLocalHost = null)
     {
         using var instance = SingleInstance.Acquire(app.Home.Root);
         if (instance is null)
@@ -47,7 +50,7 @@ public static class GuiRunner
 
         var settings = new GuiSettings(app.Home).Load();
         var workspace = settings.DefaultWorkspace ?? cwd;
-        return RunAvalonia(app, workspace, resumeSessionId, settings, instance, startLocalHost);
+        return RunAvalonia(app, workspace, resumeSessionId, settings, instance, startLocalHost, restartLocalHost);
     }
 
     /** A persisted pre-Fleet session is resumed by Host under the same id; GUI never opens a writer. */
@@ -74,14 +77,15 @@ public static class GuiRunner
         string? resumeSessionId,
         GuiSettingsSnapshot settings,
         SingleInstance instance,
-        Func<string, CancellationToken, Task>? startLocalHost)
+        Func<string, CancellationToken, Task>? startLocalHost,
+        Func<string, CancellationToken, Task>? restartLocalHost)
     {
         var done = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
         {
             try
             {
-                done.TrySetResult(RunAvalonia(app, cwd, resumeSessionId, settings, instance, startLocalHost));
+                done.TrySetResult(RunAvalonia(app, cwd, resumeSessionId, settings, instance, startLocalHost, restartLocalHost));
             }
             catch (Exception error)
             {
@@ -104,7 +108,8 @@ public static class GuiRunner
         string? resumeSessionId,
         GuiSettingsSnapshot settings,
         SingleInstance instance,
-        Func<string, CancellationToken, Task>? startLocalHost)
+        Func<string, CancellationToken, Task>? startLocalHost,
+        Func<string, CancellationToken, Task>? restartLocalHost)
     {
         MainWindow? window = null;
         StartupFailureWindow? failureWindow = null;
@@ -143,7 +148,7 @@ public static class GuiRunner
                 {
                     if (await TryOpenMainWindowAsync() is not { } startupFailure)
                         return;
-                    var retry = await Dispatcher.UIThread.InvokeAsync(async () =>
+                    var action = await Dispatcher.UIThread.InvokeAsync(async () =>
                     {
                         failureWindow = new StartupFailureWindow(startupFailure);
                         try
@@ -155,7 +160,14 @@ public static class GuiRunner
                             failureWindow = null;
                         }
                     });
-                    if (retry)
+                    if (action == StartupFailureAction.Restart)
+                    {
+                        // 重启是显式动作: 宿主上的会话与终端会随之结束, 失败窗口的按钮文字已经写明。
+                        if (restartLocalHost is not null)
+                            await Task.Run(() => restartLocalHost(app.Home.Root, CancellationToken.None));
+                        continue;
+                    }
+                    if (action == StartupFailureAction.Retry)
                         continue;
                     Dispatcher.UIThread.Post(Shutdown);
                     return;
@@ -189,15 +201,17 @@ public static class GuiRunner
             {
                 return new StartupFailure(
                     "连不上本机 Host，主窗口没有打开。",
-                    $"本机 Host 在 {HandshakeTimeout.TotalSeconds:0} 秒内没有完成握手。",
-                    Connection: true);
+                    HostFailureDetail(app, $"本机 Host 在 {HandshakeTimeout.TotalSeconds:0} 秒内没有完成握手。"),
+                    Connection: true,
+                    Restartable: restartLocalHost is not null);
             }
             catch (HostConnectionUnavailableException error)
             {
                 return new StartupFailure(
                     "连不上本机 Host，主窗口没有打开。",
-                    Runtime.OutboundProxy.Redact(error.Message),
-                    Connection: true);
+                    HostFailureDetail(app, Runtime.OutboundProxy.Redact(error.Message)),
+                    Connection: true,
+                    Restartable: restartLocalHost is not null);
             }
             catch (Exception error)
             {
@@ -211,6 +225,19 @@ public static class GuiRunner
             if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
                 desktop.Shutdown();
         }
+
+        /** 失败详情后面追加宿主自己写下的原因: 库打不开、上一个宿主没退干净, 原文比"连不上"有用得多。 */
+        static string HostFailureDetail(HarnessApp app, string reason)
+        {
+            var paths = DshPaths.FromContext(app.Ctx) ?? DshPaths.Default(app.Home.Root);
+            if (HostHealth.Read(paths) is not { IsFailure: true } health)
+                return reason;
+            var detail = string.Join(" · ", new[] { health.Stage, health.ErrorType, health.Error }
+                .Where(part => !string.IsNullOrWhiteSpace(part)));
+            return string.IsNullOrWhiteSpace(detail)
+                ? reason
+                : $"{reason}{Environment.NewLine}{Environment.NewLine}宿主记录: {detail}";
+        }
     }
 
     private static AppBuilder BuildApp(GuiSettingsSnapshot settings)
@@ -221,3 +248,4 @@ public static class GuiRunner
         return builder;
     }
 }
+

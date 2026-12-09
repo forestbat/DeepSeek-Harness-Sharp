@@ -55,7 +55,13 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPu
     public RemoteEditorClient Editor { get; }
     IWorkspaceAgents IWorkspaceHost.Agent => Agent;
     public T? GetCapability<T>() where T : class
-        => Supports(EditorProtocol.Capability) ? Editor as T : null;
+    {
+        if (typeof(T) == typeof(IWorkspaceRepair))
+            return Supports(RepairProtocol.Capability) ? new RemoteRepairClient(_channel.AttachGenerated<IRepairRpc>()) as T : null;
+        if (typeof(T) == typeof(IWorkspacePanes))
+            return Supports(PaneProtocol.Capability) ? new RemotePaneClient(_channel.AttachGenerated<IPaneRpc>()) as T : null;
+        return Supports(EditorProtocol.Capability) ? Editor as T : null;
+    }
     IWorkspaceFiles IWorkspaceHost.Files => Files;
     IWorkspaceGit IWorkspaceHost.Git => Git;
     IWorkspaceNotifications IWorkspaceHost.Notifications => Notifications;
@@ -132,6 +138,10 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPu
 
     public Task<HostInfo> InfoAsync(CancellationToken cancellationToken = default)
         => _rpc.InfoAsync(cancellationToken);
+
+    /** 请求宿主按正常收尾退出; 宿主没通告 `host.lifecycle` 时返回 false。 */
+    public Task<bool> ShutdownAsync(CancellationToken cancellationToken = default)
+        => Supports(HostProtocol.LifecycleCapability) ? _rpc.ShutdownAsync(cancellationToken) : Task.FromResult(false);
 
     public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken = default)
         => _rpc.ListSessionsAsync(cancellationToken);
@@ -487,3 +497,4 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPu
             => await (await OwnerAsync().ConfigureAwait(false)).ClientCancelAsync(request, cancellationToken).ConfigureAwait(false);
     }
 }
+

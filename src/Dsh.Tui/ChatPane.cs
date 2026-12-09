@@ -76,7 +76,7 @@ public sealed class ChatPane : ITuiPane
     private int _displayTurn;
     private int _currentDisplayTurn;
 
-    public ChatPane(ChatWindow window, int id, AgentLoopAgent agent)
+    public ChatPane(ChatWindow window, int id, IAgent agent)
     {
         _window = window;
         _maintenance = window.MaintenancePresenter;
@@ -102,7 +102,7 @@ public sealed class ChatPane : ITuiPane
 
     public TuiPaneKind Kind => TuiPaneKind.Chat;
 
-    public AgentLoopAgent Agent { get; private set; }
+    public IAgent Agent { get; private set; }
 
     public Session Session => Agent.Session;
 
@@ -806,7 +806,7 @@ public sealed class ChatPane : ITuiPane
         RefreshMenus();
     }
 
-    public void SwitchAgent(AgentLoopAgent agent)
+    public void SwitchAgent(IAgent agent)
     {
         UnsubscribeSessionRenamed();
         Agent = agent;
@@ -3128,6 +3128,7 @@ public sealed class ChatPane : ITuiPane
         PendingQuestions?.TrySetResult(AskUserQuestionAnswer.Dismissed);
     }
 }
+
 
 
 

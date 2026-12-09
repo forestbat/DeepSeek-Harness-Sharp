@@ -19,7 +19,9 @@ namespace Dsh.RemoteHost;
 public sealed record RemoteHostServerOptions(
     string? Token = null,
     IReadOnlyList<string>? HiddenCapabilities = null,
-    int SnapshotPageBytes = HostProtocol.SnapshotPageBytes);
+    int SnapshotPageBytes = HostProtocol.SnapshotPageBytes,
+    /** 让客户端请求宿主退出(重启宿主用); 为 null 表示这个宿主不提供该动作。 */
+    Action? RequestShutdown = null);
 
 /**
  * 在一条双向流上服务一个客户端: 处理握手/探活/信息与全部能力方法, 并把会话事件/审批/会话变化/PTY 输出推给客户端。
@@ -33,6 +35,7 @@ public sealed class RemoteHostServer(
     private const int NotAuthenticated = -32001;
 
     private readonly IRemoteHostBackend? _backend = backend;
+    private readonly RemoteHostServerOptions _options = options;
     private long _connectionSequence;
 
     private string? Token => options.Token;
@@ -46,14 +49,14 @@ public sealed class RemoteHostServer(
     internal int PageBudget => options.SnapshotPageBytes;
 
     /** Capabilities describe the services this backend actually supplies, not protocol knowledge. */
-    private readonly IReadOnlyList<string> _capabilities = Hidden(CapabilitiesOf(backend), options.HiddenCapabilities);
+    private readonly IReadOnlyList<string> _capabilities = Hidden(CapabilitiesOf(backend, options), options.HiddenCapabilities);
 
     private static IReadOnlyList<string> Hidden(IReadOnlyList<string> capabilities, IReadOnlyList<string>? hidden)
         => hidden is not { Count: > 0 } ? capabilities : [.. capabilities.Where(capability => !hidden.Contains(capability, StringComparer.Ordinal))];
 
     private IReadOnlyList<string> Capabilities => _capabilities;
 
-    private static IReadOnlyList<string> CapabilitiesOf(IRemoteHostBackend? backend)
+    private static IReadOnlyList<string> CapabilitiesOf(IRemoteHostBackend? backend, RemoteHostServerOptions options)
     {
         if (backend is null)
             return [];
@@ -68,8 +71,11 @@ public sealed class RemoteHostServer(
         if (backend.Network is not null) capabilities.AddRange([NetworkProtocol.Capability, NetworkProtocol.CancellableProbeCapability]);
         if (backend.Network is IRemoteNetworkReloadBackend) capabilities.Add(NetworkProtocol.ReloadCapability);
         if (backend.Editor is not null) capabilities.Add(EditorProtocol.Capability);
+        if (backend.Repair is not null) capabilities.Add(RepairProtocol.Capability);
+        if (backend.Panes is not null) capabilities.Add(PaneProtocol.Capability);
         if (backend.Editor?.Clients is not null) capabilities.Add(EditorProtocol.ClientCapability);
         if (backend.Session is IRemoteLogSliceBackend) capabilities.Add(HostProtocol.LogSliceCapability);
+        if (options.RequestShutdown is not null) capabilities.Add(HostProtocol.LifecycleCapability);
         return capabilities;
     }
 
@@ -149,6 +155,7 @@ public sealed class RemoteHostServer(
         private Task? _hostPushes;
         private HostNetworkMethods? _network;
         private HostEditorMethods? _editor;
+        private HostPaneMethods? _panes;
         private IHostPush? _push;
     
         private PendingResolver Resolver => new(_clientName ?? id, id);
@@ -180,6 +187,12 @@ public sealed class RemoteHostServer(
             if (backend.Notifications is { } notifications) targets.Add(new(RpcTargetMetadata.FromShape<INotificationsRpc>(), new HostNotifyMethods(notifications, EnsureAuthenticated)));
             if (backend.SessionEditing is { } editing) targets.Add(new(RpcTargetMetadata.FromShape<ISessionEditingRpc>(), new HostSessionEditingMethods(editing, EnsureAuthenticated)));
             if (backend.Plugins is { } plugins) targets.Add(new(RpcTargetMetadata.FromShape<IPluginsRpc>(), new HostPluginsMethods(plugins, EnsureAuthenticated)));
+        if (backend.Repair is { } repair) targets.Add(new(RpcTargetMetadata.FromShape<IRepairRpc>(), new HostRepairMethods(repair, EnsureAuthenticated)));
+            if (backend.Panes is { } panes)
+            {
+                _panes = new HostPaneMethods(panes, EnsureAuthenticated);
+                targets.Add(new(RpcTargetMetadata.FromShape<IPaneRpc>(), _panes));
+            }
             if (backend.Network is { } network)
             {
                 _network = new HostNetworkMethods(network, EnsureAuthenticated, network as IRemoteNetworkReloadBackend, lifetime);
@@ -214,6 +227,8 @@ public sealed class RemoteHostServer(
 
         public async ValueTask DisposeDomainsAsync()
         {
+            // 窗格目录属于发布它的连接: 连接一结束就撤掉, 免得宿主记着一个再也不会更新的窗口。
+            _panes?.Dispose();
             try { if (_editor is not null) await _editor.DisposeAsync().ConfigureAwait(false); }
             finally { if (_network is not null) await _network.DisposeAsync().ConfigureAwait(false); }
         }
@@ -255,6 +270,15 @@ public sealed class RemoteHostServer(
 
         public Task<long> PingAsync(CancellationToken cancellationToken)
             => Task.FromResult(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+
+        /** 请求宿主退出: 真正的收尾在宿主进程里(监听循环的取消), 这里只负责把请求递过去。 */
+        public Task<bool> ShutdownAsync(CancellationToken cancellationToken)
+        {
+            if (server._options.RequestShutdown is not { } shutdown)
+                return Task.FromResult(false);
+            shutdown();
+            return Task.FromResult(true);
+        }
 
         public async Task<HostInfo> InfoAsync(CancellationToken cancellationToken)
             => server._backend is { } backend
@@ -554,3 +578,7 @@ public sealed class RemoteHostServer(
         }
     }
 }
+
+
+
+

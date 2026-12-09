@@ -48,4 +48,10 @@ internal sealed class HostSessionEditingMethods(IRemoteSessionEditingBackend bac
         ensureAuthenticated();
         return await backend.ListSubagentsAsync(request.SessionId, cancellationToken).ConfigureAwait(false);
     }
+
+    public async Task<IReadOnlyList<RemoteSessionSearchHit>> SearchSessionsAsync(RemoteSessionSearchRequest request, CancellationToken cancellationToken)
+    {
+        ensureAuthenticated();
+        return await backend.SearchSessionsAsync(request.Query, request.Limit, cancellationToken).ConfigureAwait(false);
+    }
 }

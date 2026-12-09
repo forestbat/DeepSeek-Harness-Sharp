@@ -58,7 +58,7 @@ public sealed class RemoteAccountProviderTests
                 """, cancellationToken);
             using var app = await HarnessComposer.Compose(
                 new HarnessOptions(home, Cwd: root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
-            await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, HostPtyDaemonForTests.Unused, cancellationToken);
+            await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, cancellationToken);
             var llm = app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!;
 
             var route = new RemoteModelRoute(AccountProvider, Model);
@@ -145,7 +145,7 @@ public sealed class RemoteAccountProviderTests
             await File.WriteAllTextAsync(home.SettingsFile, settings, cancellationToken);
             using var app = await HarnessComposer.Compose(
                 new HarnessOptions(home, Cwd: root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
-            await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, HostPtyDaemonForTests.Unused, cancellationToken);
+            await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, cancellationToken);
 
             var route = new RemoteModelRoute(AccountProvider, Model);
             var spec = new RemoteProviderSpec(AccountProvider, "deepseek", endpoint.BaseUrl, AuthToken: "account-token-abc");
@@ -174,5 +174,6 @@ public sealed class RemoteAccountProviderTests
         }
     }
 }
+
 
 
