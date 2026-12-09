@@ -121,6 +121,7 @@
     <ProjectReference Include="..\..\src\Dsh.Memory\Dsh.Memory.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Pty\Dsh.Pty.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Transport\Dsh.Transport.csproj" />
+    <ProjectReference Include="..\..\src\Dsh.Transport.Pqc\Dsh.Transport.Pqc.csproj" />
     <ProjectReference Include="..\..\src\Dsh.GitInspect\Dsh.GitInspect.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Notifications\Dsh.Notifications.csproj" />
     <ProjectReference Include="..\..\src\Dsh.AgentAdapters\Dsh.AgentAdapters.csproj" />

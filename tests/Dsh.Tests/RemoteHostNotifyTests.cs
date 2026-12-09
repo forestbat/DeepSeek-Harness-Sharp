@@ -170,7 +170,7 @@ public sealed class RemoteHostNotifyTests
     }
 
     private static Task<RemoteNotifyPage> QueryRpcAsync(HostNotificationCenter notifications, RemoteNotifyQuery query, CancellationToken cancellationToken)
-        => new HostNotifyMethods(notifications, static () => { }).ListAsync(query, cancellationToken);
+        => new HostNotifyMethods(notifications, static _ => Dsh.RemoteHost.Share.HostShareAccessGrant.Unscoped).ListAsync(query, cancellationToken);
 
     /** Pauses the real read operation after it owns the mutation gate, before it commits to NotificationHistory. */
     private sealed class PausedReadIds(IReadOnlyList<string> ids, CancellationToken cancellationToken) : IReadOnlyList<string>, IDisposable

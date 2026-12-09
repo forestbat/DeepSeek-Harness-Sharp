@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
 using Dsh.Lsp.Model;
 using Dsh.Lsp.Protocol;
 
@@ -9,9 +8,9 @@ namespace Dsh.Lsp.Tools;
 /** T5 (I3 + I6 + I13): 一个位置上的符号事实、签名、结构化类型与文档。 */
 internal static class LspSymbolTool
 {
-    public const string Name = "lsp_symbol";
+    public const string Name = "symbol";
 
-    public static ToolDefinition Definition(LspToolSession session)
+    public static LspTool Definition(LspToolSession session)
         => new()
         {
             Name = Name,
@@ -24,29 +23,23 @@ internal static class LspSymbolTool
                     ["character"] = LspToolSupport.CharacterParameter(),
                 },
                 "path"),
-            Output = LspToolSupport.Output(),
-            Execute = (args, exec) => ExecuteAsync(args, exec, session),
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-            Disclosure = new ToolDisclosure(
-                LspToolSupport.TypesGroup,
-                "Resolve one position into symbol facts, signature and documentation."),
+            Execute = (args, call) => ExecuteAsync(args, call, session),
         };
 
-    private static async Task<object?> ExecuteAsync(JsonElement args, ToolRunContext exec, LspToolSession session)
+    private static async Task<object?> ExecuteAsync(JsonElement args, LspToolCall call, LspToolSession session)
     {
-        var path = LspToolSession.ResolvePath(args, exec, session);
-        var (workspace, _) = session.Resolve(args, exec);
+        var path = call.Resolve(args, "path");
+        var (workspace, _) = session.Resolve(args, call);
         var position = LspToolSupport.Position(args);
-        var snapshot = await workspace.GetSnapshotAsync(path, null, exec.Signal).ConfigureAwait(false);
-        var symbols = await workspace.GetSymbolsAtAsync(path, position, null, exec.Signal).ConfigureAwait(false);
-        var types = await workspace.GetTypesAtAsync(path, position, null, exec.Signal).ConfigureAwait(false);
+        var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
+        var symbols = await workspace.GetSymbolsAtAsync(path, position, null, call.Signal).ConfigureAwait(false);
+        var types = await workspace.GetTypesAtAsync(path, position, null, call.Signal).ConfigureAwait(false);
         var failures = new List<string>();
-        var declaration = await TryAsync(() => workspace.GetDeclarationAsync(path, position, exec.Signal), "declaration", failures).ConfigureAwait(false);
-        var definition = await TryAsync(() => workspace.GetDefinitionAsync(path, position, exec.Signal), "definition", failures).ConfigureAwait(false);
-        var typeDefinition = await TryAsync(() => workspace.GetTypeDefinitionAsync(path, position, exec.Signal), "typeDefinition", failures).ConfigureAwait(false);
-        var implementation = await TryAsync(() => workspace.GetImplementationAsync(path, position, exec.Signal), "implementation", failures).ConfigureAwait(false);
-        var hover = await TryAsync(() => workspace.GetHoverAsync(path, position, exec.Signal), "hover", failures).ConfigureAwait(false);
+        var declaration = await TryAsync(() => workspace.GetDeclarationAsync(path, position, call.Signal), "declaration", failures).ConfigureAwait(false);
+        var definition = await TryAsync(() => workspace.GetDefinitionAsync(path, position, call.Signal), "definition", failures).ConfigureAwait(false);
+        var typeDefinition = await TryAsync(() => workspace.GetTypeDefinitionAsync(path, position, call.Signal), "typeDefinition", failures).ConfigureAwait(false);
+        var implementation = await TryAsync(() => workspace.GetImplementationAsync(path, position, call.Signal), "implementation", failures).ConfigureAwait(false);
+        var hover = await TryAsync(() => workspace.GetHoverAsync(path, position, call.Signal), "hover", failures).ConfigureAwait(false);
         var resolved = Resolve(symbols, position);
         var pending = workspace.PendingWork(path);
         return new JsonObject

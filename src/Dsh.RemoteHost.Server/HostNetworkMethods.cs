@@ -1,4 +1,5 @@
 using Dsh.RemoteHost.Rpc;
+using Dsh.RemoteHost.Share;
 using Dsh.Transport;
 using StreamJsonRpc;
 using StreamJsonRpc.Protocol;
@@ -10,7 +11,7 @@ namespace Dsh.RemoteHost;
  * 连接结束时先取消全部在途探测并等它们的回调跑完, 才让连接关闭。
  */
 internal sealed class HostNetworkMethods(IRemoteNetworkBackend backend,
-    Action ensureAuthenticated, IRemoteNetworkReloadBackend? reload, CancellationToken lifetime)
+    Func<HostShareAccessRequest, HostShareAccessGrant> authorize, IRemoteNetworkReloadBackend? reload, CancellationToken lifetime)
     : INetworkRpc, IAsyncDisposable
 {
     private const string SetError = "outbound.set requires expectedRevision and settings";
@@ -21,13 +22,13 @@ internal sealed class HostNetworkMethods(IRemoteNetworkBackend backend,
 
     public async Task<RemoteOutboundProxyState> GetOutboundAsync(CancellationToken cancellationToken)
     {
-        ensureAuthenticated();
+        _ = authorize(HostShareAccessRequest.OwnerRequired);
         return await backend.GetOutboundAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<RemoteOutboundProxyState> SetOutboundAsync(RemoteOutboundProxySetRequest request, CancellationToken cancellationToken)
     {
-        ensureAuthenticated();
+        _ = authorize(HostShareAccessRequest.OwnerRequired);
         if (request.Settings is null || string.IsNullOrWhiteSpace(request.ExpectedRevision))
             throw new LocalRpcException(SetError) { ErrorCode = JsonRpcException.InvalidParams };
         return await backend.SetOutboundAsync(request, cancellationToken).ConfigureAwait(false);
@@ -35,7 +36,7 @@ internal sealed class HostNetworkMethods(IRemoteNetworkBackend backend,
 
     public async Task<RemoteOutboundProxyProbeResult> ProbeAsync(RemoteOutboundProxyProbeRequest request, CancellationToken cancellationToken)
     {
-        ensureAuthenticated();
+        _ = authorize(HostShareAccessRequest.OwnerRequired);
         var operationId = request.OperationId ?? Guid.NewGuid();
         ProbeOperation operation;
         lock (_gate)
@@ -78,7 +79,7 @@ internal sealed class HostNetworkMethods(IRemoteNetworkBackend backend,
 
     public async Task<bool> CancelProbeAsync(RemoteOutboundProxyProbeCancelRequest request, CancellationToken cancellationToken)
     {
-        ensureAuthenticated();
+        _ = authorize(HostShareAccessRequest.OwnerRequired);
         ProbeOperation operation;
         lock (_gate)
         {
@@ -93,7 +94,7 @@ internal sealed class HostNetworkMethods(IRemoteNetworkBackend backend,
 
     public async Task<bool> ReloadAsync(CancellationToken cancellationToken)
     {
-        ensureAuthenticated();
+        _ = authorize(HostShareAccessRequest.OwnerRequired);
         // 声明了 network.reload 的 host 才有这个能力; 没实现的 host 对这个方法名就当它不存在。
         if (reload is null)
             throw new LocalRpcException("network.reload is not supported by this host") { ErrorCode = (int)JsonRpcErrorCode.MethodNotFound };
@@ -115,7 +116,6 @@ internal sealed class HostNetworkMethods(IRemoteNetworkBackend backend,
 
     public async ValueTask DisposeAsync()
     {
-        ensureAuthenticated();
         List<Task> pending;
         lock (_gate)
         {

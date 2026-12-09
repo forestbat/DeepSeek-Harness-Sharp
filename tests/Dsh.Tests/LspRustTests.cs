@@ -54,30 +54,25 @@ public sealed class LspRustTests
         """;
 
     [Fact]
-    public void Tools_AppearOnlyWithRustAnalyzerAndAskForAPositionWhereNeeded()
+    public async Task Tools_AppearOnlyWithRustAnalyzerAndAskForAPositionWhereNeeded()
     {
-        var ctx = new Context();
-        _ = new SystemPrompt(ctx, new SystemPromptConfig());
-        var runtime = new ToolRuntime(ctx);
-        using var registration = LspToolSet.Register(ctx);
-
-        var names = runtime.All()
-            .Select(tool => tool.Name)
+        using var surface = LspTestSurface.ForPlugin();
+        var names = surface.Names
             .Where(name => name.StartsWith("rust_", StringComparison.Ordinal))
-            .Order(StringComparer.Ordinal)
             .ToArray();
         if (!RustAnalyzerAvailable())
         {
             // 没有 rust-analyzer 时没有编译期语义, 由 Dsh.Lsp 注册该语言的 profile 工具。
             Assert.DoesNotContain("rust_types", names);
+            Assert.Contains("rust_type_system", names);
             return;
         }
 
         Assert.Equal(["rust_crates", "rust_macro", "rust_types"], names);
-        var crates = runtime.Get("rust_crates")!;
+        var crates = surface.Tool("rust_crates");
         Assert.False(crates.Parameters["properties"]!.AsObject().ContainsKey("line"));
-        Assert.True(runtime.Get("rust_macro")!.Parameters["properties"]!.AsObject().ContainsKey("line"));
-        Assert.Equal("lsp:rust", runtime.Get("rust_types")!.Disclosure!.Group);
+        Assert.True(surface.Tool("rust_macro").Parameters["properties"]!.AsObject().ContainsKey("line"));
+        await Task.CompletedTask;
     }
 
     [Fact]
@@ -152,17 +147,13 @@ public sealed class LspRustTests
     /** 一个会话跑多次请求: 每次都重开会把 rust-analyzer 反复杀掉, 它永远装不完 crate。 */
     private sealed class Harness : IDisposable
     {
-        private readonly ToolRuntime _runtime;
-        private readonly IDisposable _registration;
+        private readonly LspTestSurface _surface;
         private readonly string _root;
 
         public Harness(string root)
         {
             _root = root;
-            var ctx = new Context();
-            _ = new SystemPrompt(ctx, new SystemPromptConfig());
-            _runtime = new ToolRuntime(ctx);
-            _registration = LspToolSet.Register(ctx);
+            _surface = LspTestSurface.ForPlugin();
         }
 
         public async Task<System.Text.Json.Nodes.JsonNode> WaitForAsync(
@@ -211,34 +202,16 @@ public sealed class LspRustTests
 
         /** 调试用: 同一位置的 hover 结果, 用来区分「crate 没装好」与「HIR 请求不被支持」。 */
         public async Task<string> HoverAsync(int line, int character)
-            => (await RunAsync("lsp_types", line, character)).ToJsonString();
+            => (await RunAsync("types", line, character)).ToJsonString();
 
         private async Task<System.Text.Json.Nodes.JsonNode> RunAsync(string tool, int line, int character)
         {
-            var args = JsonSerializer.Serialize(new { path = "src/main.rs", root = _root, line, character });
-            var result = await _runtime.Execute(new ToolExecutionInput
-            {
-                CallId = ToolCallId.Create($"call-{Guid.NewGuid():N}"),
-                Name = tool,
-                Arguments = JsonDocument.Parse(args).RootElement,
-                Signal = TestContext.Current.CancellationToken,
-            });
-            var text = result.Content is null
-                ? string.Empty
-                : string.Concat(result.Content.OfType<TextBlock>().Select(block => block.Text));
-            Assert.False(string.IsNullOrWhiteSpace(text), $"{tool} returned no content");
-            try
-            {
-                return System.Text.Json.Nodes.JsonNode.Parse(text)!;
-            }
-            catch (JsonException)
-            {
-                Assert.Fail($"{tool} returned non-JSON content: {text}");
-                throw;
-            }
+            var result = await _surface.CallAsync(tool, new { path = "src/main.rs", root = _root, line, character });
+            Assert.NotNull(result);
+            return result;
         }
 
-        public void Dispose() => _registration.Dispose();
+        public void Dispose() => _surface.Dispose();
     }
 
     private static (string Root, IDisposable Cleanup) Fixture()

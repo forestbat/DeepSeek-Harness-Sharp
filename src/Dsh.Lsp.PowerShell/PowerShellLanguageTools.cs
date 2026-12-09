@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
 using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Client;
 using Dsh.Lsp.Protocol;
@@ -27,7 +26,7 @@ public sealed class PowerShellLanguageTools(PowerShellAnalyzer analyzer) : ILang
         LanguageMemberKinds.Property | LanguageMemberKinds.Method,
         LanguageFlowFeatures.None);
 
-    public IReadOnlyList<ToolDefinition> CreateTools() =>
+    public IReadOnlyList<LspTool> CreateTools() =>
     [
         Tool("scope",
             "List the PowerShell variables grouped by the function they belong to, with every assignment and every read.",
@@ -40,10 +39,10 @@ public sealed class PowerShellLanguageTools(PowerShellAnalyzer analyzer) : ILang
             ClassesAsync),
     ];
 
-    private static ToolDefinition Tool(
+    private static LspTool Tool(
         string name,
         string description,
-        Func<JsonElement, ToolRunContext, Task<object?>> execute)
+        Func<JsonElement, LspToolCall, Task<object?>> execute)
         => new()
         {
             Name = $"{LanguageId}_{name}",
@@ -55,16 +54,12 @@ public sealed class PowerShellLanguageTools(PowerShellAnalyzer analyzer) : ILang
                     ["root"] = LspToolSupport.RootParameter(),
                 },
                 "path"),
-            Output = LspToolSupport.Output(),
             Execute = execute,
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = (int)PowerShellOptions.DefaultTimeout.TotalMilliseconds,
-            Disclosure = new ToolDisclosure($"lsp:{LanguageId}", $"PowerShell {name}."),
         };
 
-    private async Task<object?> ScopeAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> ScopeAsync(JsonElement args, LspToolCall call)
     {
-        var result = await InvokeAsync(args, exec, "scope").ConfigureAwait(false);
+        var result = await InvokeAsync(args, call, "scope").ConfigureAwait(false);
         if (result is null)
             return Unavailable();
         return new JsonObject
@@ -91,9 +86,9 @@ public sealed class PowerShellLanguageTools(PowerShellAnalyzer analyzer) : ILang
         };
     }
 
-    private async Task<object?> CommandsAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> CommandsAsync(JsonElement args, LspToolCall call)
     {
-        var result = await InvokeAsync(args, exec, "commands").ConfigureAwait(false);
+        var result = await InvokeAsync(args, call, "commands").ConfigureAwait(false);
         if (result is null)
             return Unavailable();
         return new JsonObject
@@ -112,9 +107,9 @@ public sealed class PowerShellLanguageTools(PowerShellAnalyzer analyzer) : ILang
         };
     }
 
-    private async Task<object?> ClassesAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> ClassesAsync(JsonElement args, LspToolCall call)
     {
-        var result = await InvokeAsync(args, exec, "classes").ConfigureAwait(false);
+        var result = await InvokeAsync(args, call, "classes").ConfigureAwait(false);
         if (result is null)
             return Unavailable();
         return new JsonObject
@@ -136,11 +131,11 @@ public sealed class PowerShellLanguageTools(PowerShellAnalyzer analyzer) : ILang
         };
     }
 
-    private async Task<JsonElement?> InvokeAsync(JsonElement args, ToolRunContext exec, string kind)
+    private async Task<JsonElement?> InvokeAsync(JsonElement args, LspToolCall call, string kind)
     {
-        var (document, _) = await LspToolSupport.LocateAsync(args, exec, LanguageId).ConfigureAwait(false);
+        var (document, _) = await LspToolSupport.LocateAsync(args, call, LanguageId).ConfigureAwait(false);
         var path = PathOf(document);
-        return path is null ? null : await analyzer.InvokeAsync(kind, path, exec.Signal).ConfigureAwait(false);
+        return path is null ? null : await analyzer.InvokeAsync(kind, path, call.Signal).ConfigureAwait(false);
     }
 
     private static string? PathOf(LspDocument document)

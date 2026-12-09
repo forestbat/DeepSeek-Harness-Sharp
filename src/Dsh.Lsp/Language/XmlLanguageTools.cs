@@ -3,7 +3,6 @@ using System.Text.Json.Nodes;
 using System.Xml;
 using System.Xml.Linq;
 using System.Xml.Schema;
-using Dsh.Agent;
 using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Protocol;
 using Dsh.Lsp.Tools;
@@ -25,7 +24,7 @@ public sealed class XmlLanguageTools : ILanguageToolProvider
         LanguageMemberKinds.None,
         LanguageFlowFeatures.None);
 
-    public IReadOnlyList<ToolDefinition> CreateTools() =>
+    public IReadOnlyList<LspTool> CreateTools() =>
     [
         new()
         {
@@ -39,11 +38,7 @@ public sealed class XmlLanguageTools : ILanguageToolProvider
                     ["depth"] = LspToolSupport.NumberParameter("Maximum element depth to return."),
                 },
                 "path"),
-            Output = LspToolSupport.Output(),
             Execute = TreeAsync,
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-            Disclosure = new ToolDisclosure("lsp:xml", "XML element tree."),
         },
         new()
         {
@@ -58,18 +53,14 @@ public sealed class XmlLanguageTools : ILanguageToolProvider
                 },
                 "path",
                 "schema_path"),
-            Output = LspToolSupport.Output(),
             Execute = ValidateAsync,
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-            Disclosure = new ToolDisclosure("lsp:xml", "XML schema validation."),
         },
     ];
 
-    private static async Task<object?> TreeAsync(JsonElement args, ToolRunContext exec)
+    private static async Task<object?> TreeAsync(JsonElement args, LspToolCall call)
     {
-        var (_, _) = await LspToolSupport.LocateAsync(args, exec, LanguageId).ConfigureAwait(false);
-        var document = await ReadAsync(args, exec).ConfigureAwait(false);
+        var (_, _) = await LspToolSupport.LocateAsync(args, call, LanguageId).ConfigureAwait(false);
+        var document = await ReadAsync(args, call).ConfigureAwait(false);
         var limit = LspToolSupport.Int(args, "depth", 12);
         return new JsonObject
         {
@@ -79,10 +70,10 @@ public sealed class XmlLanguageTools : ILanguageToolProvider
         };
     }
 
-    private static async Task<object?> ValidateAsync(JsonElement args, ToolRunContext exec)
+    private static async Task<object?> ValidateAsync(JsonElement args, LspToolCall call)
     {
-        var document = await ReadAsync(args, exec).ConfigureAwait(false);
-        var schemaPath = LspToolSupport.ResolvePath(args, "schema_path", exec);
+        var document = await ReadAsync(args, call).ConfigureAwait(false);
+        var schemaPath = call.Resolve(args, "schema_path");
         var errors = new List<string>();
         var schemas = new XmlSchemaSet();
         await using (var stream = File.OpenRead(schemaPath))
@@ -98,12 +89,10 @@ public sealed class XmlLanguageTools : ILanguageToolProvider
         };
     }
 
-    private static async Task<XDocument> ReadAsync(JsonElement args, ToolRunContext exec)
+    private static async Task<XDocument> ReadAsync(JsonElement args, LspToolCall call)
     {
-        var path = LspJson.String(args, "path") ?? throw new ArgumentException("path is required");
-        var root = LspJson.String(args, "root") ?? exec.Agent?.Session.WorkingDirectory ?? Environment.CurrentDirectory;
-        var full = Path.GetFullPath(Path.IsPathRooted(path) ? path : Path.Combine(root, path));
-        var text = await File.ReadAllTextAsync(full, exec.Signal).ConfigureAwait(false);
+        var full = call.Resolve(args, "path");
+        var text = await File.ReadAllTextAsync(full, call.Signal).ConfigureAwait(false);
         return XDocument.Parse(text, LoadOptions.SetLineInfo);
     }
 

@@ -81,8 +81,17 @@ public static class HostProtocol
 }
 
 
+/** Peer authorization proof carried on Hello when connecting under a scoped HostShare lease. */
+public sealed record HostShareHelloAuth(
+    string PeerNodeId,
+    string SpaceId,
+    long TimestampUnixMs,
+    string Nonce,
+    string SignatureHex,
+    string? InviteToken = null);
+
 /** 握手请求: 客户端声明的协议版本与 token; ClientName 是客户端自报的显示名(如 "gui@laptop"), 用于标注由谁回答了审批。 */
-public sealed record HostHelloRequest(string? Token, int ProtocolVersion, string? ClientName = null);
+public sealed record HostHelloRequest(string? Token, int ProtocolVersion, string? ClientName = null, HostShareHelloAuth? ShareAuth = null);
 
 /** 握手响应: 服务端版本; Mismatch 非空即拒绝(附原因); ConnectionId 是本连接在 host 内的唯一标识。 */
 public sealed record HostHelloResponse(
@@ -99,6 +108,7 @@ public sealed record HostInfo(int ProtocolVersion, string HostVersion, string Pl
 /** 源生成的 JSON 上下文(AOT/裁剪安全)。 */
 [JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull, UseStringEnumConverter = true)]
 [JsonSerializable(typeof(HostHelloRequest))]
+[JsonSerializable(typeof(HostShareHelloAuth))]
 // 中继与错误数据里会直接出现原始 JSON; StreamJsonRpc 的 JSON-RPC 外壳也按这两种类型序列化。
 [JsonSerializable(typeof(System.Text.Json.JsonElement))]
 [JsonSerializable(typeof(StreamJsonRpc.Protocol.CommonErrorData))]

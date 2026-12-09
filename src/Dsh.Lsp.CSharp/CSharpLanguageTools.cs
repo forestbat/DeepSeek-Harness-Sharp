@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
 using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Client;
 using Dsh.Lsp.Model;
@@ -31,9 +30,9 @@ public sealed class CSharpLanguageTools(CSharpTypeProvider types, CSharpFlowProv
         LanguageFlowFeatures.ControlFlowGraph | LanguageFlowFeatures.DefinitionUse
             | LanguageFlowFeatures.ExceptionEdges | LanguageFlowFeatures.AsyncChain);
 
-    public IReadOnlyList<ToolDefinition> CreateTools()
+    public IReadOnlyList<LspTool> CreateTools()
     {
-        var tools = new List<ToolDefinition>
+        var tools = new List<LspTool>
         {
             new()
             {
@@ -47,11 +46,7 @@ public sealed class CSharpLanguageTools(CSharpTypeProvider types, CSharpFlowProv
                         ["character"] = LspToolSupport.CharacterParameter(),
                     },
                     "path"),
-                Output = LspToolSupport.Output(),
-                Execute = (args, exec) => MembersAsync(args, exec),
-                IsConcurrencySafe = _ => true,
-                TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-                Disclosure = new ToolDisclosure("lsp:csharp", "C# type members."),
+                Execute = (args, call) => MembersAsync(args, call),
             },
             new()
             {
@@ -65,11 +60,7 @@ public sealed class CSharpLanguageTools(CSharpTypeProvider types, CSharpFlowProv
                         ["character"] = LspToolSupport.CharacterParameter(),
                     },
                     "path"),
-                Output = LspToolSupport.Output(),
-                Execute = (args, exec) => ConversionsAsync(args, exec),
-                IsConcurrencySafe = _ => true,
-                TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-                Disclosure = new ToolDisclosure("lsp:csharp", "C# conversions."),
+                Execute = (args, call) => ConversionsAsync(args, call),
             },
             new()
             {
@@ -85,34 +76,26 @@ public sealed class CSharpLanguageTools(CSharpTypeProvider types, CSharpFlowProv
                         ["end_character"] = LspToolSupport.CharacterParameter(),
                     },
                     "path"),
-                Output = LspToolSupport.Output(),
-                Execute = (args, exec) => FlowAsync(args, exec),
-                IsConcurrencySafe = _ => true,
-                TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-                Disclosure = new ToolDisclosure("lsp:csharp", "C# control flow."),
+                Execute = (args, call) => FlowAsync(args, call),
             },
         };
-        tools.Add(new ToolDefinition
+        tools.Add(new LspTool
         {
             Name = "csharp_project",
             Description = "Report the C# compilation unit for a file: source files, referenced assemblies and language version.",
             Parameters = LspToolSupport.Parameters(
                 new JsonObject { ["path"] = LspToolSupport.PathParameter() },
                 "path"),
-            Output = LspToolSupport.Output(),
-            Execute = (args, exec) => ProjectAsync(args, exec),
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-            Disclosure = new ToolDisclosure("lsp:csharp", "C# project model."),
+            Execute = (args, call) => ProjectAsync(args, call),
         });
 
         return tools;
     }
 
-    private async Task<object?> MembersAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> MembersAsync(JsonElement args, LspToolCall call)
     {
-        var (document, range) = await LocateAsync(args, exec).ConfigureAwait(false);
-        var expression = await types.ResolveAsync(document, range, exec.Signal).ConfigureAwait(false);
+        var (document, range) = await LocateAsync(args, call).ConfigureAwait(false);
+        var expression = await types.ResolveAsync(document, range, call.Signal).ConfigureAwait(false);
         return new JsonObject
         {
             ["languageId"] = LanguageId,
@@ -132,10 +115,10 @@ public sealed class CSharpLanguageTools(CSharpTypeProvider types, CSharpFlowProv
         };
     }
 
-    private async Task<object?> ConversionsAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> ConversionsAsync(JsonElement args, LspToolCall call)
     {
-        var (document, range) = await LocateAsync(args, exec).ConfigureAwait(false);
-        var expression = await types.ResolveAsync(document, range, exec.Signal).ConfigureAwait(false);
+        var (document, range) = await LocateAsync(args, call).ConfigureAwait(false);
+        var expression = await types.ResolveAsync(document, range, call.Signal).ConfigureAwait(false);
         return new JsonObject
         {
             ["languageId"] = LanguageId,
@@ -153,10 +136,10 @@ public sealed class CSharpLanguageTools(CSharpTypeProvider types, CSharpFlowProv
         };
     }
 
-    private async Task<object?> FlowAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> FlowAsync(JsonElement args, LspToolCall call)
     {
-        var (document, range) = await LocateAsync(args, exec).ConfigureAwait(false);
-        var graph = await flow.BuildAsync(document, range, exec.Signal).ConfigureAwait(false);
+        var (document, range) = await LocateAsync(args, call).ConfigureAwait(false);
+        var graph = await flow.BuildAsync(document, range, call.Signal).ConfigureAwait(false);
         return new JsonObject
         {
             ["languageId"] = LanguageId,
@@ -201,14 +184,10 @@ public sealed class CSharpLanguageTools(CSharpTypeProvider types, CSharpFlowProv
         };
     }
 
-    private async Task<object?> ProjectAsync(JsonElement args, ToolRunContext exec)
+    private async Task<object?> ProjectAsync(JsonElement args, LspToolCall call)
     {
-        var path = LspJson.String(args, "path") ?? throw new ArgumentException("path is required");
-        var root = LspJson.String(args, "root")
-            ?? exec.Agent?.Session.WorkingDirectory
-            ?? Environment.CurrentDirectory;
-        var fullPath = Path.GetFullPath(Path.IsPathRooted(path) ? path : Path.Combine(root, path));
-        var project = await CSharpProjectContext.LoadAsync(fullPath, exec.Signal).ConfigureAwait(false);
+        var fullPath = call.Resolve(args, "path");
+        var project = await CSharpProjectContext.LoadAsync(fullPath, call.Signal).ConfigureAwait(false);
         return new JsonObject
         {
             ["languageId"] = LanguageId,
@@ -230,6 +209,6 @@ public sealed class CSharpLanguageTools(CSharpTypeProvider types, CSharpFlowProv
         };
     }
 
-    private static Task<(LspDocument Document, LspRange Range)> LocateAsync(JsonElement args, ToolRunContext exec)
-        => LspToolSupport.LocateAsync(args, exec, LanguageId);
+    private static Task<(LspDocument Document, LspRange Range)> LocateAsync(JsonElement args, LspToolCall call)
+        => LspToolSupport.LocateAsync(args, call, LanguageId);
 }
