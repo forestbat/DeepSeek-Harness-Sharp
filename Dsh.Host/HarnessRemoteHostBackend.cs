@@ -3,6 +3,7 @@ using Dsh.Core;
 using Dsh.Ide.Bridge;
 using Dsh.Plugins;
 using Dsh.RemoteHost;
+using Dsh.RemoteHost.Share;
 using Dsh.Runtime;
 using Dsh.Transport;
 using Dsh.Ide;
@@ -48,6 +49,12 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
             editorContext.IsRemoteHost = true;
         if (app.Ctx.Get<IEditorService>(IEditorService.ServiceName, false) is { } editor)
             Editor = new HarnessRemoteEditorBackend(editor, app.Ctx.Get<EditorClientDispatcher>(EditorClientDispatcher.ServiceName, false), Files.Policy);
+        var shareStateDirectory = app.Ctx.GetProp("hostShareStateDirectory") as string ?? Path.Combine(app.Home.HostPath, "share");
+        ShareControl = new HostShareControl(shareStateDirectory);
+        app.Ctx.SetOwn(HostShareControl.PropName, ShareControl);
+        Share = new HarnessRemoteShareBackend(app.Home, ShareControl,
+            () => ReadShareSettings(app),
+            () => ReadSafetyRules(app));
         var platform = OperatingSystem.IsWindows() ? "windows" : OperatingSystem.IsMacOS() ? "macos" : "linux";
         _info = new HostInfo(HostProtocol.Version, HostProtocol.ReleaseVersion, platform, app.Home.Root);
     }
@@ -62,8 +69,25 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
         var ptys = new HostPtySessions(sessions, ptyDaemon ?? HostPtyDaemon.Default(), app.Home.Root);
         await ptys.RestoreAsync(cancellationToken).ConfigureAwait(false);
         var agents = new ExternalAgentSessions(app.Ctx, services, ptys);
-        return new HarnessRemoteHostBackend(app, services, ptys, agents);
+        var backend = new HarnessRemoteHostBackend(app, services, ptys, agents);
+        var shareSettings = ReadShareSettings(app);
+        if (shareSettings?.Enabled == true)
+        {
+            await backend.ShareControl.StartAsync(new HostShareStartOptions(
+                BindAllInterfaces: string.Equals(shareSettings.ListenScope, HostShareSettings.LanScope, StringComparison.OrdinalIgnoreCase),
+                ListenScope: shareSettings.ListenScope), cancellationToken).ConfigureAwait(false);
+        }
+        return backend;
     }
+
+    private static HostShareSettings? ReadShareSettings(HarnessApp app)
+        => app.Ctx.Get<SafetyPolicySource>(SafetyPolicySource.ServiceName, false)?.Read().HostShare
+            ?? (File.Exists(app.Home.SettingsFile) ? HarnessSettings.Load(app.Home).HostShare : null);
+
+    private static PermissionRules ReadSafetyRules(HarnessApp app)
+        => app.Ctx.Get<SafetyPolicySource>(SafetyPolicySource.ServiceName, false)?.Read().Safety
+            ?? (File.Exists(app.Home.SettingsFile) ? HarnessSettings.Load(app.Home).Safety : null)
+            ?? new SafetySettings();
 
     public HostPendingDecisions Pending { get; }
     public HostSessionRegistry Sessions { get; }
@@ -77,12 +101,15 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
     public IRemotePluginsBackend? Plugins { get; }
     public IRemoteNetworkBackend? Network { get; }
     public IRemoteEditorBackend? Editor { get; }
+    public HostShareControl ShareControl { get; }
+    public IRemoteShareBackend? Share { get; }
 
     public Task<HostInfo> InfoAsync(CancellationToken cancellationToken) => Task.FromResult(_info);
 
     /** Stop notifications first; release decisions before agents; persist the registry after daemon owners detach. */
     public async ValueTask DisposeAsync()
     {
+        await ShareControl.DisposeAsync().ConfigureAwait(false);
         await Notifications.DisposeAsync().ConfigureAwait(false);
         _decisions.Dispose();
         Pending.Dispose();

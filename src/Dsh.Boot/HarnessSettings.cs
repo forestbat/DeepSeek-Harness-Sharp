@@ -68,6 +68,9 @@ public sealed class HarnessSettings
     [YamlMember(Alias = "external_editor")]
     public List<ExternalEditorDefinition> ExternalEditor { get; set; } = [];
 
+    [YamlMember(Alias = "host_share")]
+    public HostShareSettings? HostShare { get; set; }
+
     [YamlIgnore]
     public Dictionary<string, PluginSetting> Plugins { get; set; } = [];
 

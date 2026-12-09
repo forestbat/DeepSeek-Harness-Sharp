@@ -8,6 +8,13 @@ internal sealed class HarnessRemotePtyBackend(HostPtySessions sessions) : IRemot
     public Task<string> StartPtyAsync(RemotePtyStartRequest request, CancellationToken cancellationToken)
         => sessions.StartAsync(request, HostPathPolicy.Expand(request.Cwd ?? ""), cancellationToken);
 
+    public Task<string> StartScopedPtyAsync(
+        RemotePtyStartRequest request,
+        string workingDirectory,
+        IReadOnlyDictionary<string, string?> environmentOverrides,
+        CancellationToken cancellationToken)
+        => sessions.StartAsync(request, workingDirectory, environmentOverrides, cancellationToken);
+
     public Task WritePtyAsync(string ptyId, byte[] data, CancellationToken cancellationToken)
         => sessions.WriteAsync(ptyId, data, cancellationToken);
 

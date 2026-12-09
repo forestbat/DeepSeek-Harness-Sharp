@@ -32,6 +32,7 @@ namespace Dsh.Boot;
 [YamlSerializable(typeof(PermissionMatcher))]
 [YamlSerializable(typeof(ToolsSettings))]
 [YamlSerializable(typeof(ExternalEditorDefinition))]
+[YamlSerializable(typeof(HostShareSettings))]
 public partial class DshYamlStaticContext : StaticContext
 {
 }
