@@ -17,8 +17,26 @@ public static class HostService
 
     public static async Task<ServiceOutcome> RunAsync(HarnessHome home, string? action)
     {
+        if (action is not (null or "install" or "uninstall" or "status"))
+            return new ServiceOutcome(false, "用法: dsharp host service [install | status | uninstall]");
+        if (OperatingSystem.IsWindows())
+            return action switch
+            {
+                "install" => await InstallWindowsAsync(home).ConfigureAwait(false),
+                "uninstall" => await RunToolAsync("schtasks", ["/Delete", "/TN", WindowsTaskName, "/F"]).ConfigureAwait(false),
+                "status" => await RunToolAsync("schtasks", ["/Query", "/TN", WindowsTaskName]).ConfigureAwait(false),
+                _ => new ServiceOutcome(false, "用法: dsharp host service [install | status | uninstall]"),
+            };
+        if (OperatingSystem.IsMacOS())
+            return action switch
+            {
+                "install" => await InstallMacAsync(home).ConfigureAwait(false),
+                "uninstall" => await UninstallMacAsync().ConfigureAwait(false),
+                "status" => await RunToolAsync("launchctl", ["list", MacLabel]).ConfigureAwait(false),
+                _ => new ServiceOutcome(false, "用法: dsharp host service [install | status | uninstall]"),
+            };
         if (!OperatingSystem.IsLinux())
-            return new ServiceOutcome(false, "dsharp host service 只支持带 systemd 的 Linux（当前平台请用系统自带的守护方式）");
+            return new ServiceOutcome(false, "dsharp host service 支持 Linux(systemd)、Windows(登录任务) 与 macOS(LaunchAgent)");
         return action switch
         {
             "install" => await InstallAsync(home).ConfigureAwait(false),
@@ -26,6 +44,90 @@ public static class HostService
             "status" => await StatusAsync().ConfigureAwait(false),
             _ => new ServiceOutcome(false, "用法: dsharp host service [install | status | uninstall]"),
         };
+    }
+
+    private const string WindowsTaskName = "dsharp-host";
+
+    private const string MacLabel = "com.dsh.host";
+
+    /**
+     * Windows 没有用户级 systemd 的等价物: 用"登录时运行"的计划任务。
+     * 命令行经 cmd 设好 DSH_HOME 再起宿主 —— 计划任务本身没有环境变量。
+     */
+    private static async Task<ServiceOutcome> InstallWindowsAsync(HarnessHome home)
+    {
+        var (executable, arguments) = HostAutostart.ServeCommand();
+        var command = string.Join(' ', new[] { executable }.Concat(arguments));
+        var line = $"cmd.exe /c set \"{HarnessHome.HomeEnv}={home.Root}\" && \"{command}\"";
+        var created = await RunToolAsync("schtasks",
+            ["/Create", "/SC", "ONLOGON", "/TN", WindowsTaskName, "/TR", line, "/F"]).ConfigureAwait(false);
+        return created.Ok
+            ? created with { Message = $"已创建登录任务 {WindowsTaskName}: {line}" }
+            : created;
+    }
+
+    private static Task<ServiceOutcome> InstallMacAsync(HarnessHome home)
+    {
+        var (executable, arguments) = HostAutostart.ServeCommand();
+        var plist = MacPlist(executable, arguments, home.Root);
+        var path = MacPlistPath();
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, plist);
+        return RunToolAsync("launchctl", ["load", "-w", path]);
+    }
+
+    private static async Task<ServiceOutcome> UninstallMacAsync()
+    {
+        var path = MacPlistPath();
+        var unload = await RunToolAsync("launchctl", ["unload", "-w", path]).ConfigureAwait(false);
+        if (File.Exists(path))
+            File.Delete(path);
+        return unload with { Message = unload.Ok ? $"已卸载并删除 {path}" : $"已删除 {path}；卸载返回: {unload.Message}" };
+    }
+
+    /** LaunchAgent 内容; 与安装动作分开, 便于把"写什么"单独校验。 */
+    public static string MacPlist(string executable, IReadOnlyList<string> arguments, string harnessHome)
+    {
+        var items = string.Join("", new[] { executable }.Concat(arguments)
+            .Select(part => $"    <string>{System.Security.SecurityElement.Escape(part)}</string>\n"));
+        return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n" +
+            "<plist version=\"1.0\">\n<dict>\n" +
+            $"  <key>Label</key><string>{MacLabel}</string>\n" +
+            "  <key>ProgramArguments</key>\n  <array>\n" + items + "  </array>\n" +
+            $"  <key>EnvironmentVariables</key><dict><key>{HarnessHome.HomeEnv}</key><string>{System.Security.SecurityElement.Escape(harnessHome)}</string></dict>\n" +
+            "  <key>RunAtLoad</key><true/>\n" +
+            "  <key>KeepAlive</key><false/>\n" +
+            "</dict>\n</plist>\n";
+    }
+
+    private static string MacPlistPath()
+        => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Library", "LaunchAgents", $"{MacLabel}.plist");
+
+    /** 调一个外部工具并把它的话原样回报(退出码决定成败)。 */
+    private static async Task<ServiceOutcome> RunToolAsync(string fileName, IReadOnlyList<string> arguments)
+    {
+        var info = new ProcessStartInfo(fileName)
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        foreach (var argument in arguments)
+            info.ArgumentList.Add(argument);
+        try
+        {
+            using var process = Process.Start(info) ?? throw new IOException($"无法启动 {fileName}");
+            var output = await process.StandardOutput.ReadToEndAsync().ConfigureAwait(false);
+            var error = await process.StandardError.ReadToEndAsync().ConfigureAwait(false);
+            await process.WaitForExitAsync().ConfigureAwait(false);
+            var text = (output + error).Trim();
+            return new ServiceOutcome(process.ExitCode == 0, text.Length > 0 ? text : "ok");
+        }
+        catch (Exception failure) when (failure is IOException or System.ComponentModel.Win32Exception)
+        {
+            return new ServiceOutcome(false, $"无法运行 {fileName}: {failure.Message}");
+        }
     }
 
     /** 单元文件内容; 与安装动作分开, 便于把"写什么"单独校验。 */

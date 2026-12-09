@@ -162,8 +162,10 @@ public sealed record SurfaceFoldSnapshot(
      * 把检查点裁到**已落盘**的那一段: 恢复出来的会话常带着还没落盘的内存事件(合成收尾、`session/end-seed`),
      * 照原样写下去, 节点与条数就会指向日志之外。
      *
-     * 三个写入方(两个后端 + 恢复路径)都要这一步, 裁法必须一致, 否则同一份检查点在两个后端之间对不上;
-     * 裁完一个节点都不剩时返回 null —— 那种日志没有可省的折叠, 不该落一份空检查点。
+     * 三个写入方(两个后端 + 恢复路径)都要这一步, 裁法必须一致, 否则同一份检查点在两个后端之间对不上。
+     * 裁掉了东西还一个节点不剩时返回 null: 那些节点的落盘覆盖不到, 写下去等于谎报折叠结果。
+     * 什么都没裁(整段折叠都在日志里)时**允许空节点**: "折到第 N 条、表面为空"本身就是要记的状态 ——
+     * 整条历史被 `rewind` 撤销到起点的会话就是这样, 记下来下次打开才不必把前缀重折一遍。
      */
     public SurfaceFoldSnapshot? ClipTo(long durableEvents)
     {
@@ -171,7 +173,7 @@ public sealed record SurfaceFoldSnapshot(
         if (totalEvents <= 0)
             return null;
         var nodes = Nodes.Where(seq => seq < totalEvents).ToList();
-        return nodes.Count == 0 ? null : this with { Nodes = nodes, TotalEvents = totalEvents };
+        return nodes.Count == 0 && totalEvents < TotalEvents ? null : this with { Nodes = nodes, TotalEvents = totalEvents };
     }
 }
 

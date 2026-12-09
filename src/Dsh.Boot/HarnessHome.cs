@@ -5,7 +5,7 @@ public sealed record HarnessHome(string Root)
 {
     public const string HomeEnv = "DSH_HOME";
 
-    /** daemon 托管会话时注入的 harness 根; 与 DSH_HOME(daemon 的 run 根)区分, 见 Dsh.Pty.PtySessionProtocol.ChildHomeVariable。 */
+    /** 会话子进程可能被注入的 harness 根; 设了就优先于 DSH_HOME, 便于一个进程托管属于不同 home 的会话。 */
     public const string ChildHomeEnv = "DSH_HARNESS_HOME";
 
     public const string StorageRootMarker = ".storage-root";
@@ -69,3 +69,4 @@ public sealed record HarnessHome(string Root)
         Directory.CreateDirectory(LogsPath);
     }
 }
+

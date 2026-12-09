@@ -9,7 +9,6 @@ using Dsh.Interaction;
 using Dsh.Llm;
 using Dsh.Tui.Services;
 using Dsh.Checkpoints;
-using Dsh.Ide;
 using Dsh.Sdk;
 using Dsh.Agent;
 
@@ -25,6 +24,8 @@ public sealed partial class ChatWindow : IDisposable
     private const long ExitConfirmWindowMs = 2000;
 
     private readonly Context _ctx;
+    private readonly ITuiAgents _agents;
+    private ITerminalProvider _terminals = LocalTerminalProvider.Instance;
     private readonly HarnessHome _home;
     private readonly object _gate = new();
     private readonly Queue<(ITuiPane Pane, SessionEvent Event)> _pendingEvents = [];
@@ -46,7 +47,7 @@ public sealed partial class ChatWindow : IDisposable
     private readonly CancellationTokenSource _lifetime = new();
     private Task _providerCatalogRefresh = Task.CompletedTask;
     private IReadOnlyList<string>? _mcpPanelLines;
-    private IReadOnlyList<PtyDaemonSessionDto> _daemonPtys = [];
+    private IReadOnlyList<RemoteTerminal> _remoteTerminals = [];
     private PaneNode _paneTree = new PaneLeaf(0);
     private PaneLayout _paneLayout;
     /** 非空 = 当前整屏显示的是某个 pty 的"层"视图(pty 层不与 session/pane 并排显示)。 */
@@ -78,9 +79,10 @@ public sealed partial class ChatWindow : IDisposable
     private readonly Func<bool> _subagentStartSubscription;
     private readonly Func<bool> _subagentEndSubscription;
 
-    public ChatWindow(Context ctx, AgentLoopAgent agent, HarnessHome home, ISessionPersistence? persistence = null, TuiSettings? settings = null)
+    public ChatWindow(Context ctx, IAgent agent, HarnessHome home, ISessionPersistence? persistence = null, TuiSettings? settings = null, ITuiAgents? agents = null)
     {
         _ctx = ctx;
+        _agents = agents ?? new LocalTuiAgents(ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!);
         MaintenancePresenter = ctx.Get<IContextMaintenancePresenter>(IContextMaintenancePresenter.ServiceName, false);
         _home = home;
         _persistence = persistence;
@@ -999,7 +1001,7 @@ public sealed partial class ChatWindow : IDisposable
         _lifetime.Cancel();
         _providerCatalogRefresh.GetAwaiter().GetResult();
         _activityTicker?.Dispose();
-        _paneTools?.Dispose();
+
         _editorTerminalRegistration?.Dispose();
         foreach (var pane in _panes.Values)
             pane.Dispose();
@@ -1086,14 +1088,11 @@ public sealed partial class ChatWindow : IDisposable
             return (IReadOnlyList<PaneCatalogEntry>)entries;
         });
 
-    /** 读取工具挂载: 交互形态由 TuiRunner 调用一次, 随 ChatWindow.Dispose 一并注销。 */
+    /** 编辑器终端的挂载: 交互形态由 TuiRunner 调用一次, 随 ChatWindow.Dispose 一并注销。 */
     internal void RegisterPaneTools()
-    {
-        _paneTools ??= PaneReadTools.Apply(_ctx, this);
-        _editorTerminalRegistration ??= _ctx.Provide("editorTerminalHost", new EditorTerminalHost(this));
-    }
+        => _editorTerminalRegistration ??= _ctx.Provide("editorTerminalHost", new EditorTerminalHost(this));
 
-    private IDisposable? _paneTools;
+
 
     internal Task<PaneCatalogEntry?> FindPaneAsync(int paneId)
         => DispatchAsync(() => _panes.TryGetValue(paneId, out var pane) ? CatalogEntryOf(pane) : null);
@@ -1101,11 +1100,11 @@ public sealed partial class ChatWindow : IDisposable
     internal Task<IReadOnlyList<string>?> SnapshotPaneLinesAsync(int paneId)
         => DispatchAsync(() => _panes.TryGetValue(paneId, out var pane) ? pane.SnapshotLines() : null);
 
-    /** 常驻桥发布用: 一次派发内取本地窗格目录 + 每个窗格尾行, 作为发往 daemon 的快照。 */
-    internal Task<IReadOnlyList<PtyPaneSnapshotDto>> SnapshotPaneSnapshotsAsync(int maxLines)
-        => DispatchAsync<IReadOnlyList<PtyPaneSnapshotDto>>(() =>
+    /** 一次派发内取本地窗格目录 + 每个窗格尾行: 给总览与(经 PanePublisher)宿主侧的 pane_* 工具用。 */
+    internal Task<IReadOnlyList<PaneSnapshot>> SnapshotPaneSnapshotsAsync(int maxLines)
+        => DispatchAsync<IReadOnlyList<PaneSnapshot>>(() =>
         [
-            .. Catalog().Select(entry => new PtyPaneSnapshotDto
+            .. Catalog().Select(entry => new PaneSnapshot
             {
                 Id = entry.Id,
                 Kind = entry.Kind.ToString().ToLowerInvariant(),
@@ -1143,15 +1142,15 @@ public sealed partial class ChatWindow : IDisposable
         }
     }
 
-    /** 刷新并返回其他进程发布的远程窗格(pty id + 快照); 直接用返回值, 不等 UI 线程应用 _daemonPtys。 */
-    internal async Task<IReadOnlyList<(string PtyId, PtyPaneSnapshotDto Pane)>> RemotePanesAsync()
+    /** 刷新并返回宿主持有的终端(pty id + 窗格快照); 直接用返回值, 不等 UI 线程应用 _remoteTerminals。 */
+    internal async Task<IReadOnlyList<(string PtyId, PaneSnapshot Pane)>> RemotePanesAsync()
     {
-        var sessions = await RefreshDaemonPtysAsync();
+        var sessions = await RefreshRemoteTerminalsAsync();
         return [.. sessions.SelectMany(pty => (pty.Panes ?? []).Select(pane => (pty.Id, pane)))];
     }
 
-    /** daemon pty 访问入口; 默认走真实客户端, 测试可替换为假实现。 */
-    internal IDaemonPtyAccess DaemonPtyAccess { get; set; } = new RealDaemonPtyAccess();
+    /** 终端列表/进入的入口; 默认走宿主, 测试可替换为假实现。 */
+    internal IRemoteTerminals RemoteTerminals { get; set; } = UnavailableTerminals.Instance;
 
     /** 本窗格所属 agent 会话 id(常驻桥上报归属用)。 */
     internal string AgentSessionId => InputPane.Agent.Id.Value;
@@ -1428,7 +1427,7 @@ public sealed partial class ChatWindow : IDisposable
         new("new", "开始新会话(可带目录)", NewSession),
         new("resume", "恢复历史会话", (pane, text) => ResumeSession(pane, text)),
         new("session", "列出/恢复/删除会话", ListSessions),
-        new("detach", "脱离会话交给 daemon", DetachSession),
+        new("detach", "脱离会话, 交给宿主继续跑", DetachSession),
         new("gpu", "选择 GPU / 渲染后端", (pane, text) => { SelectGpu(pane, text); return Task.CompletedTask; },
             [new CommandArgumentSchema("adapter", "select", "GPU 适配器(选择并回车即写入, 重启生效)")]),
         new("exit", "退出 TUI", (_, _) => { RequestExit(); return Task.CompletedTask; }),
@@ -1885,13 +1884,9 @@ public sealed partial class ChatWindow : IDisposable
         var cwd = text["/new".Length..].Trim();
         if (cwd.Length == 0)
             cwd = Environment.CurrentDirectory;
-        var agents = _ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
         var options = pane.Agent.Options;
-        var handle = await agents.Create(new CreateAgentOptions(
-            SessionId.Create($"session-{Guid.NewGuid()}"),
-            cwd,
-            new AgentOptions(options.Provider, options.Model, options.ReasoningEffort, options.MaxTokens)));
-        var newAgent = (AgentLoopAgent)handle.Agent;
+        var newAgent = await _agents.CreateAsync(cwd,
+            new AgentOptions(options.Provider, options.Model, options.ReasoningEffort, options.MaxTokens), CancellationToken.None);
         await newAgent.WhenIdle();
         QueueAction(() =>
         {
@@ -1908,11 +1903,10 @@ public sealed partial class ChatWindow : IDisposable
      */
     private async Task ResumeSession(ChatPane pane, string text, string? prefill = null, string? notice = null)
     {
-        var agents = _ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
         var raw = text["/resume".Length..].Trim();
         if (raw.Length == 0)
         {
-            var sessions = agents.List();
+            var sessions = _agents.List();
             if (sessions.Count == 0)
             {
                 pane.AppendRaw("  no live sessions\n");
@@ -1928,15 +1922,15 @@ public sealed partial class ChatWindow : IDisposable
         }
 
         var sessionId = SessionId.Create(raw);
-        if (agents.Get(sessionId) is not AgentLoopAgent target)
+        if (_agents.Get(sessionId) is not { } target)
         {
-            AgentHandle handle;
             var options = pane.Agent.Options;
             try
             {
-                handle = await agents.Resume(new ResumeAgentOptions(
+                target = await _agents.ResumeAsync(
                     sessionId,
-                    new AgentOptions(options.Provider, options.Model, options.ReasoningEffort, options.MaxTokens)));
+                    new AgentOptions(options.Provider, options.Model, options.ReasoningEffort, options.MaxTokens),
+                    CancellationToken.None);
             }
             catch (Exception error)
             {
@@ -1944,7 +1938,6 @@ public sealed partial class ChatWindow : IDisposable
                 return;
             }
 
-            target = (AgentLoopAgent)handle.Agent;
             await target.WhenIdle();
         }
 
@@ -2193,25 +2186,12 @@ public sealed partial class ChatWindow : IDisposable
             pane.AppendRaw($"  {windowsNote}\n");
     }
 
-    /** Ctrl+X D: 常驻会话(跑在 daemon 的 pty 上)只放 proxy 走, 自己继续跑; 非常驻(进程内 TUI)沿用 /detach 交接。 */
+    /** Ctrl+X D: 会话在宿主里继续跑, 本进程退出即可 —— 再 `dsharp tui --session <id>` 就是接回来。 */
     private void RequestDetach(ChatPane pane)
     {
-        if (IsResidentChild())
-        {
-            DetachRequested = true;
-            // detach 完全静默: 不写 transcript(否则 attach 回来还留着"detached:"字样), 仅记录调试日志。
-            _ctx.LoggerFor("tui").Info("detached: 会话继续在 daemon 里运行(`dsharp tui attach` 可接回)");
-            return;
-        }
-
-        RunSlashCommand(pane, "/detach");
+        DetachRequested = true;
+        _ctx.LoggerFor("tui").Info("detached: 会话在宿主里继续运行(`dsharp tui --session <id>` 可接回)");
     }
-
-    private static bool IsResidentChild()
-        => string.Equals(
-            Environment.GetEnvironmentVariable(PtySessionProtocol.ChildVariable),
-            "1",
-            StringComparison.Ordinal);
 
     internal bool DetachRequested { get; private set; }
 
@@ -2229,40 +2209,28 @@ public sealed partial class ChatWindow : IDisposable
     private async Task DetachSession(ChatPane pane, string text)
     {
         var commandLine = text["/detach".Length..].Trim();
-        // 常驻会话: 不带参数的 /detach 与 Ctrl+X D 同义 -- 只放 proxy 走, 自己继续跑。
-        if (commandLine.Length == 0 && IsResidentChild())
+        // 不带参数: 会话在宿主里继续跑, 本进程退出即可(等价 tmux 的 detach; `dsharp tui --session <id>` 接回来)。
+        if (commandLine.Length == 0)
         {
             RequestDetach(pane);
             return;
         }
 
-        var (fileName, arguments) = DetachTarget(commandLine, pane.Agent.Id.ToString());
-        // 不带命令 = 起的还是 TUI 本体, 它要鼠标(拖动分隔线/滚轮); 带命令 = 任意命令/普通 shell, 不能打开
-        // 宿主终端上报(Unix 上代理原样透传, 报文会被当成命令敲进那个程序)。
-        var wantsMouse = commandLine.Length == 0;
-
+        // 带命令: 在宿主里起一个终端, 它不随本进程退出。
+        var (fileName, arguments) = DetachTarget(commandLine);
         try
         {
             await _ctx.Get<SessionStore>(SessionStore.ServiceName)!.Flush(pane.Agent.Session);
-            await PtyDaemonClient.EnsureRunningAsync();
-            var session = await PtyDaemonClient.StartAsync(new PtyDaemonStartParams
+            var backing = await _terminals.StartAsync(new PtyStartInfo
             {
                 FileName = fileName,
                 Arguments = [.. arguments],
                 WorkingDirectory = pane.CurrentCwd(),
+                Environment = PtyShell.ChildEnvironment(),
                 Rows = Math.Max(4, _paneArea.Height),
                 Columns = Math.Max(20, _paneArea.Width),
-                Home = _home.Root,
-                Environment = new Dictionary<string, string?>
-                {
-                    ["DSH_DETACHED_SESSION_ID"] = pane.Agent.Id.ToString(),
-                    [PtySessionProtocol.ChildVariable] = "1",
-                    [TuiRunner.DetachDraftVariable] = string.IsNullOrEmpty(pane.Input) ? null : pane.Input,
-                },
-                WantsMouse = wantsMouse,
-            });
-            // detach 完全静默: 不写 transcript, 仅记录调试日志。
-            _ctx.LoggerFor("tui").Info($"detached: {session.Id} - {session.Command} (daemon PTY)");
+            }, CancellationToken.None);
+            _ctx.LoggerFor("tui").Info($"detached: {backing.PtyId} - {backing.Command}");
             RequestExit();
         }
         catch (Exception error)
@@ -2271,25 +2239,16 @@ public sealed partial class ChatWindow : IDisposable
         }
     }
 
-    /**
-     * `/detach` 的启动目标。
-     * 缺省: 把**当前这个 TUI 会话**交给 daemon 里的一个新 TUI 继续跑(等价 tmux 的 detach/attach 语义), attach 回来看到的是完整 TUI 画面而不是一个空 shell。
-     * 显式 `/detach <cmd> [args...]` 按命令起一个普通会话。
-     */
-    internal static (string FileName, string[] Arguments) DetachTarget(string commandLine, string sessionId)
+    /** 显式 `/detach <cmd> [args...]`: 按命令在宿主里起一个终端。 */
+    internal static (string FileName, string[] Arguments) DetachTarget(string commandLine)
     {
         var parts = commandLine.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length > 0)
-            return (parts[0], parts.Length > 1 ? parts[1].Split(' ', StringSplitOptions.RemoveEmptyEntries) : []);
-        var executable = Environment.ProcessPath;
-        var isDotnetHost = executable is not null
-            && string.Equals(Path.GetFileNameWithoutExtension(executable), "dotnet", StringComparison.OrdinalIgnoreCase);
-        return (executable ?? PtyShell.Resolve(), isDotnetHost
-            ? [Environment.GetCommandLineArgs()[0], "tui", "--session", sessionId]
-            : ["tui", "--session", sessionId]);
+        return parts.Length == 0
+            ? (PtyShell.Resolve(), [])
+            : (parts[0], parts.Length > 1 ? parts[1].Split(' ', StringSplitOptions.RemoveEmptyEntries) : []);
     }
 
-    internal void AddPane(AgentLoopAgent agent, SplitOrientation? orientation)
+    internal void AddPane(IAgent agent, SplitOrientation? orientation)
     {
         var id = _nextPaneId++;
         AddPane(new ChatPane(this, id, agent), orientation);
@@ -2322,7 +2281,7 @@ public sealed partial class ChatWindow : IDisposable
         var rows = Math.Max(4, _paneArea.Height - 1);
         try
         {
-            var session = await PtyHost.Default.StartAsync(new PtyStartInfo
+            var backing = await _terminals.StartAsync(new PtyStartInfo
             {
                 FileName = shell,
                 Arguments = PtyShell.Arguments(shell),
@@ -2330,8 +2289,8 @@ public sealed partial class ChatWindow : IDisposable
                 Environment = PtyShell.ChildEnvironment(),
                 Rows = rows,
                 Columns = columns,
-            });
-            QueueAction(() => AddPane(new ShellPane(this, id, new LocalTerminalBacking(session), columns, rows), null));
+            }, CancellationToken.None);
+            QueueAction(() => AddPane(new ShellPane(this, id, backing, columns, rows), null));
         }
         catch (Exception error)
         {
@@ -2460,7 +2419,7 @@ public sealed partial class ChatWindow : IDisposable
         try
         {
             var pty = CurrentPtyId();
-            var dto = _daemonPtys.FirstOrDefault(candidate => string.Equals(candidate.Id, pty, StringComparison.Ordinal));
+            var dto = _remoteTerminals.FirstOrDefault(candidate => string.Equals(candidate.Id, pty, StringComparison.Ordinal));
             var local = SessionsInPty(pty);
             var remote = RemoteOf(dto).Where(id => local.All(session => !string.Equals(session.Value, id, StringComparison.Ordinal))).ToList();
             var order = new List<string>([.. local.Select(session => session.Value), .. remote]);
@@ -2508,7 +2467,7 @@ public sealed partial class ChatWindow : IDisposable
             return;
         }
 
-        var paneId = _daemonPtys
+        var paneId = _remoteTerminals
             .FirstOrDefault(candidate => string.Equals(candidate.Id, pty, StringComparison.Ordinal))?.Panes?
             .FirstOrDefault(pane => string.Equals(pane.SessionId, sessionId, StringComparison.Ordinal))?.Id;
         if (paneId is null || pty is null)
@@ -2518,7 +2477,7 @@ public sealed partial class ChatWindow : IDisposable
         }
 
         // 别的进程的会话: 请对面切过去, 本窗格的镜像随之显示它(留在这一层里)。
-        await DaemonPtyAccess.ControlSendAsync(pty, "focus", paneId.Value, "");
+        await RemoteTerminals.ControlSendAsync(pty, "focus", paneId.Value, "");
     }
 
     private void FocusOrSwitchSession(string? pty, string sessionId)
@@ -2534,12 +2493,12 @@ public sealed partial class ChatWindow : IDisposable
     }
 
     /** 当前"所在会话": 焦点是会话窗格就是它; 在 pty 层里取对面发布的当前窗格所属会话。 */
-    private string? CurrentSessionId(PtyDaemonSessionDto? dto)
+    private string? CurrentSessionId(RemoteTerminal? dto)
         => FocusedPane.Session?.Id.Value ?? (dto?.Panes ?? []).FirstOrDefault(pane => pane.Focused)?.SessionId;
 
     /**
      * 某 pty 下的会话列表(本进程注册的顶层会话, 创建序): 与总览共用 PtyForSession 归属推导。
-     * pty 为 null 表示这些会话都没有 pty 归属(例如 TUI 不跑在 daemon pty 里), 此时仍按"同一个 pty"分组切换。
+     * pty 为 null 表示这些会话都没有 pty 归属(本进程没有把会话放进任何终端), 此时仍按"同一个 pty"分组切换。
      */
     private List<SessionId> SessionsInPty(string? pty)
     {
@@ -2642,7 +2601,7 @@ public sealed partial class ChatWindow : IDisposable
         var focusedIndex = _overviewItems.FindIndex(item => item.Kind == OverviewTargetKind.Pane && item.PaneId == _focusedPaneId);
         _overviewIndex = focusedIndex >= 0 ? focusedIndex : FirstSelectableIndex();
         _overviewActive = true;
-        _ = RefreshDaemonPtysAsync();
+        _ = RefreshRemoteTerminalsAsync();
     }
 
     private int FirstSelectableIndex()
@@ -2711,7 +2670,7 @@ public sealed partial class ChatWindow : IDisposable
                 return;
             case OverviewTargetKind.RemotePane when item.PtyId is { } ptyId && item.PaneId is { } paneId:
                 _overviewActive = false;
-                _ = FocusRemotePaneSafeAsync(ptyId, paneId);
+                _ = RemoteTerminals.ControlSendAsync(ptyId, "focus", paneId, "");
                 return;
         }
     }
@@ -2720,7 +2679,7 @@ public sealed partial class ChatWindow : IDisposable
      * 远程 pty 的会话列表: 由它发布的窗格反推(每个窗格带 SessionId), 加上它上报的输入会话(排最前)。
      * 常驻 TUI 会发布自己全部窗格, 所以这足以列出"该 pty 当前的会话集合"(不算权威: 真权威表要它在 publish 里带上)。
      */
-    private static List<string> RemoteSessionsOf(PtyDaemonSessionDto pty)
+    private static List<string> RemoteSessionsOf(RemoteTerminal pty)
     {
         var sessions = new List<string>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -2734,18 +2693,7 @@ public sealed partial class ChatWindow : IDisposable
         return sessions;
     }
 
-    /** 激活远程窗格: 通知其所属 TUI 把焦点切到该窗格(方案 §4.4 的 focus 控制消息)。 */
-    private static async Task FocusRemotePaneSafeAsync(string ptyId, int paneId)
-    {
-        try
-        {
-            await PtyDaemonClient.ControlSendAsync(ptyId, "focus", paneId, "");
-        }
-        catch (Exception)
-        {
-            // daemon 未起/远端 pty 已消失: 忽略。
-        }
-    }
+
 
     /** 总览: 单一树 Pty > session > pane(不再分“PTY/会话”两段)。 */
     private void RefreshOverviewItems()
@@ -2754,9 +2702,9 @@ public sealed partial class ChatWindow : IDisposable
         var catalog = Catalog();
         var placedPanes = new HashSet<int>();
         var placedSessions = new HashSet<string>(StringComparer.Ordinal);
-        // 只列存活 Pty(host 与跨进程同一规则); 已退出(Exited)不出现在总览里。
-        var hostPtys = PtyHost.Default.List().Where(pty => pty.Status != PtySessionStatus.Exited).ToList();
-        var daemonPtys = _daemonPtys
+        // 只列存活 Pty(本进程与宿主同一规则); 已退出(Exited)不出现在总览里。
+        var localPtys = _terminals.List().Where(pty => pty.Status != PtySessionStatus.Exited).ToList();
+        var remoteTerminals = _remoteTerminals
             .Where(pty => !string.Equals(pty.Status, nameof(PtySessionStatus.Exited), StringComparison.OrdinalIgnoreCase))
             .ToList();
         var agents = _ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)?.List() ?? [];
@@ -2771,7 +2719,7 @@ public sealed partial class ChatWindow : IDisposable
             AddPaneRows(catalog, placedPanes, 4, entry => string.Equals(entry.SessionId, sessionId, StringComparison.Ordinal));
         }
 
-        void AddRemotePaneRow(PtyPaneSnapshotDto pane, string ptyId)
+        void AddRemotePaneRow(PaneSnapshot pane, string ptyId)
             => _overviewItems.Add(new OverviewItem(
                 $"    pane {pane.Id} - {pane.SessionId ?? pane.Title} (remote)",
                 OverviewTargetKind.RemotePane,
@@ -2779,7 +2727,7 @@ public sealed partial class ChatWindow : IDisposable
                 null,
                 ptyId));
 
-        foreach (var pty in hostPtys)
+        foreach (var pty in localPtys)
         {
             _overviewItems.Add(new OverviewItem(
                 $"> {pty.Id.Value} - {pty.Command} - {pty.Status.ToString().ToLowerInvariant()}",
@@ -2789,13 +2737,13 @@ public sealed partial class ChatWindow : IDisposable
             AddPaneRows(catalog, placedPanes, 4, entry => string.Equals(entry.PtyId, pty.Id.Value, StringComparison.Ordinal));
         }
 
-        foreach (var pty in daemonPtys)
+        foreach (var pty in remoteTerminals)
         {
             var ownership = pty.AgentSessionId is { Length: > 0 } sessionId ? $" - {sessionId}" : "";
             _overviewItems.Add(new OverviewItem(
-                $"> {pty.Id} (daemon) - {pty.Command} - {pty.Status}{ownership}",
+                $"> {pty.Id} (host) - {pty.Command} - {pty.Status}{ownership}",
                 OverviewTargetKind.Pty, null, null, pty.Id));
-            // 该 daemon pty 托管的会话(三级树的中间层)。常驻 TUI 在别的进程, 本进程只能从它发布的窗格反推:
+            // 该终端托管的会话(三级树的中间层)。另一个 TUI 在别的进程, 本进程只能从它发布的窗格反推:
             // 每个窗格带 SessionId, 加上它上报的输入会话; 属于本进程的会话在下面按本地会话行列出, 不在这里重复。
             foreach (var session in RemoteSessionsOf(pty).Where(session => !agents.Any(agent => string.Equals(agent.Id.Value, session, StringComparison.Ordinal))))
             {
@@ -2808,7 +2756,7 @@ public sealed partial class ChatWindow : IDisposable
             foreach (var pane in (pty.Panes ?? []).Where(pane => string.IsNullOrEmpty(pane.SessionId)))
                 AddRemotePaneRow(pane, pty.Id);
 
-            // 本进程归属该 daemon pty 的会话, 以及为它开的终端窗格(EnterPty 的窗格级订阅)。
+            // 本进程归属该终端的会话, 以及为它开的终端窗格(EnterPty 的窗格级订阅)。
             foreach (var agent in agents.Where(candidate => string.Equals(PtyForSession(candidate.Id.Value), pty.Id, StringComparison.Ordinal)))
                 AddSessionRow(agent.Id.Value);
             AddPaneRows(catalog, placedPanes, 4, entry => string.Equals(entry.PtyId, pty.Id, StringComparison.Ordinal));
@@ -2833,7 +2781,7 @@ public sealed partial class ChatWindow : IDisposable
      * 进入 Pty = **整屏换到"这个 pty 这一层"**(不是 detach, 也不是新增一个窗格和会话并排):
      * 树是 pty > session > pane, pty 是 session 的上一层容器; 这一层与 tmux 的空 session 同形 ——
      * 内容是一个能跑普通命令(或操作对面程序)的真终端, 同时 Ctrl+X 仍归 DSH。
-     * - 本进程 host pty, 或 daemon 里任何别的 pty → 那个 shell / 那个常驻 DSH 的画面(订阅镜像 + 按键写回);
+     * - 本进程的 pty, 或宿主里任何别的 pty → 那个 shell / 那个常驻 DSH 的画面(订阅镜像 + 按键写回);
      * - 只有"本 TUI 自己所在的 pty"例外(画面就是眼前这份 UI, 镜像会回环) → 由 DSH 为这一层托一个本地 shell;
      * - 连 shell 都起不来(受限环境 / GPU 模式等) → 内容留空, 但状态行与 Ctrl+X 照常可用。
      * 退出这一层: Ctrl+X - / 在该层里选中一个会话 / 从总览激活会话或窗格。
@@ -2853,25 +2801,43 @@ public sealed partial class ChatWindow : IDisposable
             }
         }
 
-        if (PtyHost.Default.Get(ptyId) is { } session && session.Status != PtySessionStatus.Exited)
+        if (_terminals.List().Any(pty => pty.Id.Value == ptyId && pty.Status != PtySessionStatus.Exited))
         {
-            AddPtyLayerPane(ptyId, new LocalTerminalBacking(session));
+            _ = AttachPtyLayerAsync(ptyId);
             return;
         }
 
-        if (_daemonPtys.FirstOrDefault(pty => string.Equals(pty.Id, ptyId, StringComparison.Ordinal)) is { } daemonPty)
+        if (_remoteTerminals.FirstOrDefault(pty => string.Equals(pty.Id, ptyId, StringComparison.Ordinal)) is { } hostPty)
         {
             // 这一层必须是**终端**: pty 的程序本来就是 shell → 用它(订阅 + 按键写回);
             // 否则(常驻 DSH, 含本 TUI 自己所在的、别人的) → 由 DSH 另托一个本地 shell。
             // 绝不把别人的对话界面镜像进来当"这一层的内容"(那是 session 层, 不是 pty 层)。
-            if (PtyShell.IsShellCommand(daemonPty.Command))
+            if (PtyShell.IsShellCommand(hostPty.Command))
                 _ = SubscribePtyLayerAsync(ptyId);
             else
                 _ = OpenPtyLayerWithHostedShellAsync(ptyId);
             return;
         }
 
-        InputPane.AppendRaw($"  pty {ptyId} 不在 daemon 里, 也无法在本进程进入\n");
+        InputPane.AppendRaw($"  pty {ptyId} 不在宿主里, 也无法在本进程进入\n");
+    }
+
+    /** 接管一个已存在的终端(本进程的 PtyHost 或 host 的 PTY): 订阅它的字节流, 按键写回。 */
+    private async Task AttachPtyLayerAsync(string ptyId)
+    {
+        try
+        {
+            var backing = await _terminals.AttachAsync(ptyId, CancellationToken.None);
+            QueueAction(() => AddPtyLayerPane(ptyId, backing));
+        }
+        catch (Exception error)
+        {
+            QueueAction(() =>
+            {
+                InputPane.AppendRaw($"  进入 pty {ptyId} 失败: {error.Message}\n");
+                AddPtyLayerPane(ptyId, null);
+            });
+        }
     }
 
     /** 退出 pty 层视图(关掉这一层的窗格: 托管的 shell / 订阅随之释放), 回到会话视图。 */
@@ -2895,12 +2861,12 @@ public sealed partial class ChatWindow : IDisposable
         RenderVersion++;
     }
 
-    /** daemon 里程序就是 shell 的 pty: 订阅它的字节流, 按键写回那个 shell(进这一层 = 进那个 shell)。 */
+    /** 程序就是 shell 的 pty: 订阅它的字节流, 按键写回那个 shell(进这一层 = 进那个 shell)。 */
     private async Task SubscribePtyLayerAsync(string ptyId)
     {
         try
         {
-            var backing = await DaemonPtyAccess.EnterAsync(ptyId, Math.Max(4, _paneArea.Height - 1), Math.Max(20, _paneArea.Width));
+            var backing = await RemoteTerminals.EnterAsync(ptyId, Math.Max(4, _paneArea.Height - 1), Math.Max(20, _paneArea.Width));
             QueueAction(() => AddPtyLayerPane(ptyId, backing));
         }
         catch (Exception error)
@@ -2923,7 +2889,7 @@ public sealed partial class ChatWindow : IDisposable
         {
             try
             {
-                var session = await PtyHost.Default.StartAsync(new PtyStartInfo
+                backing = await _terminals.StartAsync(new PtyStartInfo
                 {
                     FileName = shell,
                     Arguments = PtyShell.Arguments(shell),
@@ -2931,8 +2897,7 @@ public sealed partial class ChatWindow : IDisposable
                     Environment = PtyShell.ChildEnvironment(),
                     Rows = Math.Max(4, _paneArea.Height - 1),
                     Columns = Math.Max(20, _paneArea.Width),
-                });
-                backing = new LocalTerminalBacking(session);
+                }, CancellationToken.None);
             }
             catch (Exception)
             {
@@ -2946,7 +2911,7 @@ public sealed partial class ChatWindow : IDisposable
     /** pty 层状态行(底部横幅): 当前在哪一层、该 pty 的会话列表(当前会话带 `*`)、可用快捷键。 */
     private string PtyLayerStatusText(string ptyId)
     {
-        var dto = _daemonPtys.FirstOrDefault(pty => string.Equals(pty.Id, ptyId, StringComparison.Ordinal));
+        var dto = _remoteTerminals.FirstOrDefault(pty => string.Equals(pty.Id, ptyId, StringComparison.Ordinal));
         var local = SessionsInPty(ptyId);
         var remote = RemoteOf(dto).Where(id => local.All(session => !string.Equals(session.Value, id, StringComparison.Ordinal))).ToList();
         var order = new List<string>([.. local.Select(session => session.Value), .. remote]);
@@ -2958,8 +2923,8 @@ public sealed partial class ChatWindow : IDisposable
         return $"[pty {ptyId}] 层 - {list} - {_keys.Keys(TuiAction.PrevSession, TuiAction.NextSession)} 切会话 - {_keys.Keys(TuiAction.Overview)} 总览 - {_keys.Keys(TuiAction.Detach)} 离开 DSH";
     }
 
-    /** 该 daemon pty 发布上来的会话 id(没有该 pty 时为空)。 */
-    private static List<string> RemoteOf(PtyDaemonSessionDto? pty)
+    /** 该终端上报的会话 id(没有该 pty 时为空)。 */
+    private static List<string> RemoteOf(RemoteTerminal? pty)
         => pty is null ? [] : RemoteSessionsOf(pty);
 
     /** 状态行里的会话简写: `session-` 前缀加前 8 位(完整 id 在总览树里)。 */
@@ -2973,16 +2938,13 @@ public sealed partial class ChatWindow : IDisposable
         return sessionId[start..Math.Min(sessionId.Length, start + prefix)];
     }
 
-    /** 本 TUI 所在的 pty id(daemon 启动子进程时注入): 会话兜底归属与"是否是自己这层"共用同一真相。 */
-    private static string? ResidentPtyId
-        => Environment.GetEnvironmentVariable(PtySessionProtocol.SessionVariable) is { Length: > 0 } resident
-            ? resident
-            : null;
+    /** 本 TUI 没有"自己所在的 pty": 界面就在用户终端里, 终端归宿主。 */
+    private static string? ResidentPtyId => null;
 
-    /** 会话所属 pty: daemon 上报的归属优先(跨进程), 否则常驻进程自身所在的 pty; 都没有返回 null。 */
+    /** 会话所属 pty: 终端上报的归属优先, 否则本进程自身所在的 pty; 都没有返回 null。 */
     private string? PtyForSession(string sessionId)
     {
-        foreach (var pty in _daemonPtys)
+        foreach (var pty in _remoteTerminals)
         {
             if (string.Equals(pty.AgentSessionId, sessionId, StringComparison.Ordinal))
                 return pty.Id;
@@ -3024,14 +2986,14 @@ public sealed partial class ChatWindow : IDisposable
         placed.Add(entry.Id);
     }
 
-    internal async Task<IReadOnlyList<PtyDaemonSessionDto>> RefreshDaemonPtysAsync()
+    internal async Task<IReadOnlyList<RemoteTerminal>> RefreshRemoteTerminalsAsync()
     {
         try
         {
-            var sessions = await DaemonPtyAccess.ListAsync();
+            var sessions = await RemoteTerminals.ListAsync();
             QueueAction(() =>
             {
-                _daemonPtys = sessions;
+                _remoteTerminals = sessions;
                 if (_overviewActive)
                     RefreshOverviewItems();
             });
@@ -3039,7 +3001,7 @@ public sealed partial class ChatWindow : IDisposable
         }
         catch (Exception error)
         {
-            _ctx.LoggerFor("tui").Debug($"pty daemon list failed: {error.Message}");
+            _ctx.LoggerFor("tui").Debug($"host terminal list failed: {error.Message}");
             return [];
         }
     }
@@ -3311,7 +3273,22 @@ public sealed partial class ChatWindow : IDisposable
     }
 
     private sealed record OverviewItem(string Line, OverviewTargetKind Kind, int? PaneId, string? SessionId, string? PtyId = null);
+
+    /** 终端来源: host 的 PTY 或本进程的 PtyHost(由 TuiRunner 按有没有 host 决定)。 */
+    internal ITerminalProvider Terminals
+    {
+        get => _terminals;
+        set => _terminals = value;
+    }
 }
+
+
+
+
+
+
+
+
 
 
 

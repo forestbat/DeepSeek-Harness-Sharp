@@ -376,6 +376,30 @@ public sealed record RemotePtyInput(string PtyId, string Base64);
 
 public sealed record RemotePtyOutput(string PtyId, string Base64, bool Eof);
 
+/** 一个 UI 窗口的窗格全量快照: 目录字段 + 每个窗格的尾行, 宿主据此回答 pane_list/pane_read。 */
+public sealed record RemotePaneWindow(string WindowId, string? SessionId, IReadOnlyList<RemotePane> Panes);
+
+/**
+ * 一个窗格: Kind 是 chat/subagent/shell; Lines 是尾行(UI 侧已截断), 为 null 表示这次不发布内容。
+ * 同一个 window 内 Id 唯一; 跨 window 会重复, 所以工具按 (WindowId, Id) 定位。
+ */
+public sealed record RemotePane(
+    int Id,
+    string Kind,
+    string Title,
+    bool Focused,
+    string? SessionId = null,
+    string? PtyId = null,
+    string? Command = null,
+    bool Exited = false,
+    IReadOnlyList<string>? Lines = null);
+
+/** 定位一个 UI 窗口(poll 与 retract 用)。 */
+public sealed record RemotePaneRef(string WindowId);
+
+/** 宿主下发给 UI 的一条窗格输入: kind 为 text/key/focus, payload 为文本或原始按键。 */
+public sealed record RemotePaneInput(int PaneId, string Kind, string Payload);
+
 
 public sealed record RemoteCommandRequest(string SessionId, string Line);
 
@@ -390,6 +414,17 @@ public sealed record RemoteSessionPolicyRequest(string SessionId, string Policy)
 public sealed record RemoteTimelineEntry(long Seq, long Time, string Preview);
 
 public sealed record RemoteSubagentInfo(string SessionId, string? Parent, int Depth, string Mode, string? Label, bool HasChildren, bool IsLive, long CreatedAt);
+
+/** 会话全文检索的一次请求: 宿主在自己的索引上查, 客户端不必打开会话库。 */
+public sealed record RemoteSessionSearchRequest(string Query, int Limit);
+
+public sealed record RemoteSessionSearchHit(string SessionId, long Seq, string Type, string Snippet);
+
+/** 修复动作的入参: 目录缺省时用存储根下的默认位置, SessionId 只对导出有意义。 */
+public sealed record RemoteRepairRequest(string? SessionId = null, string? Directory = null);
+
+/** 修复动作的结果: Count 是导入/导出的份数, Detail 是给人看的一句话(路径、跳过原因)。 */
+public sealed record RemoteRepairResult(int Count, string Detail);
 
 
 

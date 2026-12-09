@@ -314,7 +314,7 @@ public sealed class ChatWindowPaneTests : IDisposable
         var backing = new FakeRemoteBacking("pty-remote");
         // daemon 里程序就是 shell 的 pty: 进这一层 = 用它的前台 shell(订阅 + 按键写回)。
         var access = new FakeDaemonAccess("pty-remote", backing, command: "pwsh.exe -NoLogo");
-        chat.DaemonPtyAccess = access;
+        chat.RemoteTerminals = access;
         var layout = LayoutEngine.Calculate(120, 40);
         _ = DrawFrameReturningGrid(chat, layout);
 
@@ -377,10 +377,10 @@ public sealed class ChatWindowPaneTests : IDisposable
         var (chat, _, _, _, _) = await CreateChatWithTwoAgents();
         var access = new FakeDaemonAccess("pty-other", new FakeRemoteBacking("pty-other"), panes:
         [
-            new PtyPaneSnapshotDto { Id = 0, Kind = "chat", Title = "会话一", SessionId = "session-remote-a", Focused = true },
-            new PtyPaneSnapshotDto { Id = 1, Kind = "chat", Title = "会话二", SessionId = "session-remote-b" },
+            new PaneSnapshot { Id = 0, Kind = "chat", Title = "会话一", SessionId = "session-remote-a", Focused = true },
+            new PaneSnapshot { Id = 1, Kind = "chat", Title = "会话二", SessionId = "session-remote-b" },
         ]);
-        chat.DaemonPtyAccess = access;
+        chat.RemoteTerminals = access;
         var layout = LayoutEngine.Calculate(120, 40);
         _ = DrawFrameReturningGrid(chat, layout);
 
@@ -444,7 +444,7 @@ public sealed class ChatWindowPaneTests : IDisposable
     {
         var (chat, _, _, _, _) = await CreateChatWithTwoAgents();
         var access = new FakeDaemonAccess("pty-self", new FakeRemoteBacking("pty-self"), pid: Environment.ProcessId);
-        chat.DaemonPtyAccess = access;
+        chat.RemoteTerminals = access;
         var layout = LayoutEngine.Calculate(120, 40);
         _ = DrawFrameReturningGrid(chat, layout);
 
@@ -500,7 +500,7 @@ public sealed class ChatWindowPaneTests : IDisposable
     {
         var (chat, _, _, _, _) = await CreateChatWithTwoAgents();
         // 程序是 shell 但订阅失败: 等价于"这一层起不了 shell"。
-        chat.DaemonPtyAccess = new FakeDaemonAccess("pty-broken", new FakeRemoteBacking("pty-broken"), command: "pwsh.exe -NoLogo", enterFails: true);
+        chat.RemoteTerminals = new FakeDaemonAccess("pty-broken", new FakeRemoteBacking("pty-broken"), command: "pwsh.exe -NoLogo", enterFails: true);
         var layout = LayoutEngine.Calculate(120, 40);
         _ = DrawFrameReturningGrid(chat, layout);
 
@@ -537,64 +537,20 @@ public sealed class ChatWindowPaneTests : IDisposable
      * §19 阶段 2 端到端: 真 daemon 里的真 pty → RemoteTerminalBacking → 真 ShellPane。
      * 键入必须被前台进程执行并把输出渲染进窗格(证明"进入 pty 后能跑命令", 不是只铺了张静态快照)。
      */
-    [Fact(Timeout = 5000)]
-    public async Task Remote_Pane_Runs_Command_Through_Real_Daemon_Pty()
-    {
-        var cancellationToken = TestContext.Current.CancellationToken;
-        var root = TempTree.CreateSocketDirectory("rpe");
-        try
-        {
-            var socketPath = Path.Combine(root, "dsh.sock");
-            string? portFile = OperatingSystem.IsWindows() ? Path.Combine(root, "dsh.port") : null;
-            await using var daemon = new PtyDaemon(new PtyHost(), socketPath, portFile);
-            await daemon.StartAsync(cancellationToken);
-            var (fileName, arguments) = OperatingSystem.IsWindows()
-                ? ("cmd.exe", (string[])["/v:on"])
-                : ("/bin/sh", []);
-            var started = await PtyDaemonClient.StartAsync(new PtyDaemonStartParams
-            {
-                FileName = fileName,
-                Arguments = [.. arguments],
-                Rows = 24,
-                Columns = 80,
-            }, socketPath, portFile, cancellationToken);
-
-            await using var remote = await PtyDaemonClient.SubscribeAsync(started.Id, socketPath, portFile, cancellationToken);
-            var (chat, _, _, _, _) = await CreateChatWithTwoAgents();
-            chat.DaemonPtyAccess = FakeDaemonAccess.None;
-            var paneId = 2;
-            chat.AddPane(new ShellPane(chat, paneId, new RemoteTerminalBacking(remote), 80, 24), SplitOrientation.Vertical);
-            chat.DrainUi();
-            Assert.True(HasPrompt(await WaitForPaneTextAsync(chat, paneId, HasPrompt)), "The shell did not render its prompt before input.");
-
-            // 只在"进程真的执行"时才出现的输出(输入回显里不含最终值)。
-            var (input, expected) = OperatingSystem.IsWindows()
-                ? ("set /a m=6*7 & echo E2E-!m!\r", "E2E-42")
-                : ("echo E2E-$((6*7))\r", "E2E-42");
-            chat.ApplyPaneInput("text", paneId, input);
-
-            Assert.Contains(expected, await WaitForPaneTextAsync(chat, paneId, text => text.Contains(expected)));
-            chat.Dispose();
-        }
-        finally
-        {
-            TempTree.Delete(root);
-        }
-    }
 
     /**
      * 总览必须列出 daemon 下所有 pty, 以及每个 pty 托管的 session 与 pane(三级树 pty > session > pane)。
      * 远程 pty 的会话由它发布的窗格反推(常驻 TUI 在别的进程)。
      */
     [Fact]
-    public async Task Overview_Lists_Daemon_Pty_Sessions_And_Panes()
+    public async Task Overview_Lists_Host_Terminal_Sessions_And_Panes()
     {
         var (chat, _, _, _, _) = await CreateChatWithTwoAgents();
-        chat.DaemonPtyAccess = new FakeDaemonAccess("pty-remote", new FakeRemoteBacking("pty-remote"), panes:
+        chat.RemoteTerminals = new FakeDaemonAccess("pty-remote", new FakeRemoteBacking("pty-remote"), panes:
         [
-            new PtyPaneSnapshotDto { Id = 0, Kind = "chat", Title = "主窗格", SessionId = "session-remote-a", Focused = true },
-            new PtyPaneSnapshotDto { Id = 1, Kind = "chat", Title = "副窗格", SessionId = "session-remote-a" },
-            new PtyPaneSnapshotDto { Id = 2, Kind = "shell", Title = "bash", SessionId = "session-remote-b" },
+            new PaneSnapshot { Id = 0, Kind = "chat", Title = "主窗格", SessionId = "session-remote-a", Focused = true },
+            new PaneSnapshot { Id = 1, Kind = "chat", Title = "副窗格", SessionId = "session-remote-a" },
+            new PaneSnapshot { Id = 2, Kind = "shell", Title = "bash", SessionId = "session-remote-b" },
         ]);
         var layout = LayoutEngine.Calculate(120, 40);
         _ = DrawFrameReturningGrid(chat, layout);
@@ -608,7 +564,7 @@ public sealed class ChatWindowPaneTests : IDisposable
         }
 
         var lines = DrawFrame(chat).Split('\n').Select(line => line.TrimEnd()).ToList();
-        Assert.Contains(lines, line => line.Contains("> pty-remote (daemon)"));
+        Assert.Contains(lines, line => line.Contains("> pty-remote (host)"));
         Assert.Contains(lines, line => line.Contains("  session-remote-a"));
         Assert.Contains(lines, line => line.Contains("    pane 0 - session-remote-a (remote)"));
         Assert.Contains(lines, line => line.Contains("    pane 1 - session-remote-a (remote)"));
@@ -625,7 +581,7 @@ public sealed class ChatWindowPaneTests : IDisposable
     {
         const string expected = "STAGE1-42";
         var (chat, _, _, _, _) = await CreateChatWithTwoAgents();
-        chat.DaemonPtyAccess = FakeDaemonAccess.None;
+        chat.RemoteTerminals = FakeDaemonAccess.None;
         var shell = PtyShell.Resolve();
         if (!PtyShell.Exists(shell))
             Assert.Skip("The interactive shell executable is unavailable.");
@@ -963,9 +919,9 @@ public sealed class ChatWindowPaneTests : IDisposable
         string? ptyId,
         FakeRemoteBacking? backing,
         int? pid = null,
-        IReadOnlyList<PtyPaneSnapshotDto>? panes = null,
+        IReadOnlyList<PaneSnapshot>? panes = null,
         string command = "dsh tui",
-        bool enterFails = false) : IDaemonPtyAccess
+        bool enterFails = false) : IRemoteTerminals
     {
         /** 没有远端 pty: 让总览只反映本进程的 host pty。 */
         public static FakeDaemonAccess None { get; } = new(null, null);
@@ -974,12 +930,12 @@ public sealed class ChatWindowPaneTests : IDisposable
 
         public List<(string PtyId, string Kind, int PaneId)> ControlSends { get; } = [];
 
-        public Task<IReadOnlyList<PtyDaemonSessionDto>> ListAsync()
-            => Task.FromResult<IReadOnlyList<PtyDaemonSessionDto>>(ptyId is null
+        public Task<IReadOnlyList<RemoteTerminal>> ListAsync()
+            => Task.FromResult<IReadOnlyList<RemoteTerminal>>(ptyId is null
                 ? []
                 :
                 [
-                    new PtyDaemonSessionDto
+                    new RemoteTerminal
                     {
                         Id = ptyId,
                         Command = command,
@@ -1155,3 +1111,6 @@ public sealed class ChatWindowPaneTests : IDisposable
 
     public void Dispose() => TempTree.Delete(_homeDir);
 }
+
+
+

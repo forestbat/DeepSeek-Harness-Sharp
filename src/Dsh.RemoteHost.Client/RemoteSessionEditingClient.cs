@@ -29,4 +29,7 @@ public sealed class RemoteSessionEditingClient : IWorkspaceSessionEditing
 
     public Task<IReadOnlyList<RemoteSubagentInfo>> ListSubagentsAsync(string rootSessionId, CancellationToken cancellationToken = default)
         => _rpc.ListSubagentsAsync(new RemoteSessionRef(rootSessionId), cancellationToken);
+
+    public Task<IReadOnlyList<RemoteSessionSearchHit>> SearchSessionsAsync(string query, int limit, CancellationToken cancellationToken = default)
+        => _rpc.SearchSessionsAsync(new RemoteSessionSearchRequest(query, limit), cancellationToken);
 }

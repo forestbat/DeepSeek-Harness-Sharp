@@ -27,6 +27,9 @@ public static class HostProtocol
     public const string PendingBroadcastCapability = "pending.broadcast";
     public const string SessionRegistryCapability = "sessions.registry";
 
+    /** 宿主能被客户端请求退出(重启宿主用): 客户端据此决定要不要显示"重启宿主"。 */
+    public const string LifecycleCapability = "host.lifecycle";
+
     /**
      * 会话历史能否按**日志字节**取: 宿主只切压缩字节, 客户端自己解压解析。
      *
@@ -44,7 +47,7 @@ public static class HostProtocol
     public const string MethodHello = "host.hello";
     public const string MethodPing = "host.ping";
     public const string MethodInfo = "host.info";
-
+    public const string MethodShutdown = "host.shutdown";
     public const string MethodSessionList = "host.session.list";
     public const string MethodSessionCreate = "host.session.create";
     public const string MethodSessionResume = "host.session.resume";
@@ -314,6 +317,28 @@ public static class PluginsProtocol
     public const string MethodPluginPermission = "host.plugins.permission";
 }
 
+/**
+ * 会话库修复域: 导入/导出必须由持有库的那个进程执行, 客户端只发命令。
+ * 对应 `plans/会话库与宿主拓扑-2026-12-08.md` §6.2。
+ */
+public static class RepairProtocol
+{
+    public const string Capability = "host.repair";
+    public static IReadOnlyList<string> Methods { get; } = Array.AsReadOnly<string>(
+        [MethodRepairImport, MethodRepairExport]);
+
+    /** 从 jsonl 目录补导进会话库(目录缺省 = 存储根的 sessions)。 */
+    public const string MethodRepairImport = "host.repair.import";
+
+    /** 把会话库里的一份会话导出成 jsonl(目录缺省 = 存储根的 exports)。 */
+    public const string MethodRepairExport = "host.repair.export";
+}
+
+[JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull, UseStringEnumConverter = true)]
+[JsonSerializable(typeof(RemoteRepairRequest))]
+[JsonSerializable(typeof(RemoteRepairResult))]
+public partial class RepairProtocolJsonContext : JsonSerializerContext;
+
 [JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull, UseStringEnumConverter = true)]
 [JsonSerializable(typeof(RemotePluginInfo))]
 [JsonSerializable(typeof(IReadOnlyList<RemotePluginInfo>))]
@@ -354,12 +379,38 @@ public partial class PtyProtocolJsonContext : JsonSerializerContext;
 
 
 
+/**
+ * 窗格域: 窗格只存在于 UI 进程里, 而 pane_list/pane_read/pane_send 工具跑在宿主里。
+ * 两个方向各一条: UI 把窗格目录与尾行发布上来(宿主据此回答读取), 宿主把要应用的输入排队等 UI 取走。
+ */
+public static class PaneProtocol
+{
+    public const string Capability = "pane.registry";
+    public static IReadOnlyList<string> Methods { get; } = Array.AsReadOnly<string>(
+        [MethodPanePublish, MethodPaneRetract, MethodPanePoll]);
+
+    public const string MethodPanePublish = "host.pane.publish";
+    public const string MethodPaneRetract = "host.pane.retract";
+    /** 长轮询: 有下发输入就立刻返回, 没有就等到超时或连接断开。 */
+    public const string MethodPanePoll = "host.pane.poll";
+}
+
+[JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull, UseStringEnumConverter = true)]
+[JsonSerializable(typeof(RemotePaneWindow))]
+[JsonSerializable(typeof(RemotePane))]
+[JsonSerializable(typeof(IReadOnlyList<RemotePane>))]
+[JsonSerializable(typeof(RemotePaneRef))]
+[JsonSerializable(typeof(RemotePaneInput))]
+[JsonSerializable(typeof(IReadOnlyList<RemotePaneInput>))]
+[JsonSerializable(typeof(bool))]
+public partial class PaneProtocolJsonContext : JsonSerializerContext;
+
 /** Optional SessionEditing wire contract; method and capability values are stable. */
 public static class SessionEditingProtocol
 {
     public const string Capability = "session.editing";
     public static IReadOnlyList<string> Methods { get; } = Array.AsReadOnly<string>(
-        [MethodSessionCommand, MethodSessionCommands, MethodSessionRename, MethodSessionDelete, MethodSessionApprovalPolicy, MethodSessionSubagents, MethodSessionTimeline]);
+        [MethodSessionCommand, MethodSessionCommands, MethodSessionRename, MethodSessionDelete, MethodSessionApprovalPolicy, MethodSessionSubagents, MethodSessionTimeline, MethodSessionSearch]);
 
     public const string MethodSessionCommand = "host.session.command";
     public const string MethodSessionCommands = "host.session.commands";
@@ -368,6 +419,7 @@ public static class SessionEditingProtocol
     public const string MethodSessionApprovalPolicy = "host.session.approvalPolicy";
     public const string MethodSessionSubagents = "host.session.subagents";
     public const string MethodSessionTimeline = "host.session.timeline";
+    public const string MethodSessionSearch = "host.session.search";
 }
 
 [JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull, UseStringEnumConverter = true)]
@@ -381,6 +433,9 @@ public static class SessionEditingProtocol
 [JsonSerializable(typeof(IReadOnlyList<RemoteSubagentInfo>))]
 [JsonSerializable(typeof(RemoteTimelineEntry))]
 [JsonSerializable(typeof(IReadOnlyList<RemoteTimelineEntry>))]
+[JsonSerializable(typeof(RemoteSessionSearchRequest))]
+[JsonSerializable(typeof(RemoteSessionSearchHit))]
+[JsonSerializable(typeof(IReadOnlyList<RemoteSessionSearchHit>))]
 [JsonSerializable(typeof(RemoteSessionRef))]
 [JsonSerializable(typeof(bool))]
 public partial class SessionEditingProtocolJsonContext : JsonSerializerContext;
@@ -395,7 +450,7 @@ public static class HostProtocolCatalog
             ["PendingBroadcast"] = HostProtocol.PendingBroadcastCapability,
             ["DecisionCancellation"] = DecisionProtocol.Capability,
             ["SessionRegistry"] = HostProtocol.SessionRegistryCapability,
-            ["PtyDaemon"] = PtyProtocol.Capability,
+            ["Pty"] = PtyProtocol.Capability,
             ["PtyResize"] = PtyProtocol.ResizeCapability,
             ["AgentSessions"] = AgentProtocol.Capability,
             ["GitInspect"] = GitProtocol.Capability,
@@ -408,3 +463,4 @@ public static class HostProtocolCatalog
             ["NetworkReload"] = NetworkProtocol.ReloadCapability,
         });
 }
+

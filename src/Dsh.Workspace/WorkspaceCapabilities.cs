@@ -3,6 +3,16 @@ using Dsh.RemoteHost;
 
 namespace Dsh.Workspace;
 
+/**
+ * 组合根把"已连上的本机宿主"放进 Context 的属性名。
+ *
+ * UI 进程(TUI/Web)不拥有会话: 由组合根拉起宿主并连上, 再把连接交给 UI 当会话来源。
+ */
+public static class WorkspaceHostProp
+{
+    public const string Name = "localHost";
+}
+
 /** A borrowed connection. Its lifetime ends before a replacement can be published. */
 public readonly record struct WorkspaceHostLease(IWorkspaceHost Client, CancellationToken Lifetime, Task Closed);
 
@@ -103,3 +113,4 @@ public interface IWorkspaceProvider : IDisposable
     const string ServiceName = "workspaceProvider";
     IWorkspaceServices Create(HarnessHome home, string clientName, Func<string, CancellationToken, Task>? startLocalHost = null);
 }
+

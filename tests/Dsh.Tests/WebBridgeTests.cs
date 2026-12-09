@@ -542,7 +542,7 @@ public sealed class WebBridgeTests
 
         async Task<(int Columns, int Rows)> SizeAsync()
         {
-            var pty = Assert.Single(await PtyDaemonClient.ListAsync(host.PtyEndpoint.SocketPath, host.PtyEndpoint.PortFile, Ct), session => session.Id == ptyId);
+            var pty = Assert.Single(host.Backend.Ptys.List(), session => session.Id.Value == ptyId);
             return (pty.Columns, pty.Rows);
         }
 
@@ -646,6 +646,8 @@ public sealed class WebBridgeTests
         }
     }
 }
+
+
 
 
 

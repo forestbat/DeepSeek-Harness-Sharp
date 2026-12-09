@@ -17,8 +17,31 @@ public interface IRemoteHostBackend
     HostNotificationCenter? Notifications { get; }
     IRemoteSessionEditingBackend? SessionEditing { get; }
     IRemotePluginsBackend? Plugins { get; }
+
+    /** 会话库修复(导入/导出): 只有持有库的宿主提供。 */
+    IRepairBackend? Repair => null;
+
     IRemoteNetworkBackend? Network { get; }
     IRemoteEditorBackend? Editor => null;
+
+    /** 窗格目录: UI 发布上来, 宿主据此回答 pane_* 工具; 没有窗格工具的宿主不提供。 */
+    IRemotePaneBackend? Panes => null;
+}
+
+/**
+ * 窗格目录与下发的输入: 窗格活在 UI 进程里, 这里只是它发布上来的投影与回程队列。
+ * 发布是覆盖式的(整窗快照), 输入是队列式的(UI 每轮 poll 取走当前积压)。
+ */
+public interface IRemotePaneBackend
+{
+    void PublishPanes(RemotePaneWindow window);
+    void RetractPanes(string windowId);
+
+    /** 长轮询: 有积压输入立刻返回, 没有就等到超时或取消; 窗口不存在同样返回空。 */
+    Task<IReadOnlyList<RemotePaneInput>> PollPaneInputsAsync(string windowId, CancellationToken cancellationToken);
+
+    /** 下发一条输入到拥有该窗格的 UI 窗口; 返回窗口 id, 没有窗口发布过这个窗格时返回 null。 */
+    string? QueuePaneInput(int paneId, string kind, string payload);
 }
 
 /** Required session execution and event stream. Subscribe installs its live listener before returning. */
@@ -51,11 +74,24 @@ public interface IRemoteSessionEditingBackend
 
     /** 会话的用户消息时间线(整段), 供客户端画时间轴。 */
     Task<IReadOnlyList<RemoteTimelineEntry>> ListSessionTimelineAsync(string sessionId, CancellationToken cancellationToken);
+
+    /** 会话全文检索: 查的是宿主自己的索引(活会话 + 库里的历史)。 */
+    Task<IReadOnlyList<RemoteSessionSearchHit>> SearchSessionsAsync(string query, int limit, CancellationToken cancellationToken);
+}
+
+/**
+ * 会话库修复: 只有持有库的宿主能做。
+ * 目录参数缺省时用存储根下的默认位置(sessions / exports)。
+ */
+public interface IRepairBackend
+{
+    Task<RemoteRepairResult> RepairImportAsync(string? directory, CancellationToken cancellationToken);
+
+    Task<RemoteRepairResult> RepairExportAsync(string? sessionId, string? directory, CancellationToken cancellationToken);
 }
 
 public interface IRemoteAgentBackend
-{
-    Task<IReadOnlyList<RemoteAgentCatalogEntry>> AgentCatalogAsync(CancellationToken cancellationToken);
+{    Task<IReadOnlyList<RemoteAgentCatalogEntry>> AgentCatalogAsync(CancellationToken cancellationToken);
     Task<RemoteSessionSummary> StartAgentAsync(RemoteAgentStartRequest request, CancellationToken cancellationToken);
     Task PromptAgentAsync(string sessionId, string text, CancellationToken cancellationToken);
     Task CancelAgentAsync(string sessionId, CancellationToken cancellationToken);

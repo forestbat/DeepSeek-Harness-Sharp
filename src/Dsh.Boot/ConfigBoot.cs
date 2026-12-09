@@ -28,6 +28,7 @@ public static class ConfigBoot
         ctx.SetOwn("dshHomePath", home.Root);
         ctx.SetOwn(DshPaths.PropName, paths);
         ctx.SetOwn(SessionStorageSettings.PropName, SessionStorage(settings));
+        ctx.SetOwn(SessionOwnership.PropName, options.OwnsSessions);
         ctx.SetOwn("credentials", credentials);
         ctx.SetOwn("harnessOptions", options with { Home = home });
         ctx.SetOwn(OutboundProxy.PropName, CreateOutboundProxy(ctx, settings.Network));
@@ -91,6 +92,7 @@ public static class ConfigBoot
         var context = new Context();
         context.SetOwn("dshHomePath", home.Root);
         context.SetOwn(SessionStorageSettings.PropName, SessionStorage(settings));
+        context.SetOwn(SessionOwnership.PropName, options.OwnsSessions);
         context.SetOwn("harnessOptions", options with { Home = home });
         context.SetOwn(OutboundProxy.PropName, CreateOutboundProxy(context, settings.Network));
         _ = new SafetyPolicySource(context, HarnessSettings.CreatePolicyReader(home, settings));
@@ -225,3 +227,4 @@ public static class ConfigBoot
     }
 
 }
+
