@@ -1,11 +1,10 @@
 using Dsh.Boot;
-using Dsh.Llm;
 using Dsh.RemoteHost;
 
-namespace Dsh.Gui.Services;
+namespace Dsh.Workspace;
 
 /**
- * 本地 GUI 当前的模型选择, 以及该 provider 在本地 settings.yaml 里的定义。
+ * 客户端当前的模型选择, 以及该 provider 在本地 settings.yaml 里的定义。
  *
  * 远端会话一律按它执行: 客户端带着 provider/model 与端点(key)过去, 远端缺这条配置也能用,
  * 而宿主自己的 provider 列表只作兜底 —— 同一个宿主可能同时服务多个用不同 key 的客户端。

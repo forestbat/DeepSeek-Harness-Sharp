@@ -3,6 +3,7 @@ using Dsh.Fleet;
 using Dsh.Fleet.Iroh;
 using Dsh.Gui.ViewModels;
 using Dsh.RemoteHost;
+using Dsh.RemoteHost.Share;
 
 namespace Dsh.Tests;
 
@@ -81,6 +82,53 @@ public sealed class MachinesViewModelTests : IDisposable
         Assert.Equal(["local", "builder"], viewModel.Machines.Select(row => row.Name));
         Assert.Equal("builder", Assert.Single(store.Load().Machines).Name);
         Assert.Equal(4, changes);
+    }
+
+    [Fact]
+    public async Task ShareWizard_TakesTheSpaceFromThePastedInviteAndSavesTheLeaseMachine()
+    {
+        var token = HostShareInviteTokens.Encode(new HostShareInviteTokenPayload(
+            "sp-2024c26736f24c97", "invite1", "secret", new string('a', 64), "100.69.183.49:49777"));
+        var store = new MachineStore(new HarnessHome(_home));
+        var viewModel = new MachinesViewModel(new FleetWorkspaceServices(store, new FleetOptions()));
+        viewModel.Load();
+
+        viewModel.NewShareCommand.Execute(null);
+        Assert.True(viewModel.IsDraftingShare);
+        Assert.Contains(MachineKinds.Share, viewModel.Editor!.Kinds);
+        var beforePasting = (viewModel.Editor.IsShare, viewModel.Editor.ShareSpaceId, viewModel.Editor.ShareHint);
+
+        viewModel.Editor.ShareInviteToken = $"  {token}\n";
+        var afterPasting = (viewModel.Editor.ShareSpaceId, viewModel.Editor.ShareHint);
+        Fill(viewModel.Editor, "share-demo", SshAuth.Password);
+        await viewModel.SaveCommand.ExecuteAsync(null);
+
+        var saved = Assert.Single(store.Load().Machines);
+        var row = Assert.Single(viewModel.Machines, machine => machine.Name == "share-demo");
+        Assert.Equal((true, "", MachineEditorViewModel.EmptyShareHint), beforePasting);
+        Assert.Equal("sp-2024c26736f24c97", afterPasting.Item1);
+        Assert.Contains("100.69.183.49:49777", afterPasting.Item2);
+        Assert.Equal((MachineKinds.Share, "sp-2024c26736f24c97", token), (saved.Kind, saved.ShareSpaceId, saved.ShareInviteToken));
+        Assert.Equal(("share@share-demo.internal:2222/sp-2024c26736f24c97", "共享空间"), (saved.Target, row.KindText));
+        Assert.Equal("share-demo", row.Name);
+    }
+
+    [Fact]
+    public async Task ShareWizard_ReportsAnUnreadableInviteAndRefusesToSaveWithoutASpace()
+    {
+        var store = new MachineStore(new HarnessHome(_home));
+        var viewModel = new MachinesViewModel(new FleetWorkspaceServices(store, new FleetOptions()));
+        viewModel.Load();
+
+        viewModel.NewShareCommand.Execute(null);
+        viewModel.Editor!.ShareInviteToken = "dshshare1:not-a-token";
+        var hint = viewModel.Editor.ShareHint;
+        Fill(viewModel.Editor, "share-broken", SshAuth.Key);
+        await viewModel.SaveCommand.ExecuteAsync(null);
+
+        Assert.Equal("邀请码读不出来：它应该以 dshshare1: 开头，粘贴时不能带多余的空格或换行。", hint);
+        Assert.True(viewModel.StatusIsError);
+        Assert.Empty(store.Load().Machines);
     }
 
     [Fact]
@@ -429,7 +477,7 @@ public sealed class MachinesViewModelTests : IDisposable
         viewModel.NewSshCommand.Execute(null);
         Assert.True(viewModel.Editor!.IsSsh);
         Assert.True(viewModel.Editor.ShowWslDistroPicker);
-        Assert.Equal([MachineKinds.Ssh, MachineKinds.Local], viewModel.Editor.Kinds);
+        Assert.Equal([MachineKinds.Ssh, MachineKinds.Share, MachineKinds.Local], viewModel.Editor.Kinds);
 
         await viewModel.RefreshWslDistrosCommand.ExecuteAsync(null);
         Assert.Equal(["Ubuntu-24.04", "Arch", "local"], viewModel.Editor.WslDistros);

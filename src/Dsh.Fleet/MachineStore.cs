@@ -94,7 +94,9 @@ public sealed class MachineStore(HarnessHome home) : IMachineCatalog
             machine.RelayUrls,
             machine.OutboundTunnel is { } tunnel ? new OutboundTunnelSpec(tunnel.Mode ?? "", tunnel.ProxyUrl ?? "", tunnel.LocalPort) : null,
             machine.IrohExecutablePath,
-            machine.IrohArguments);
+            machine.IrohArguments,
+            machine.Space,
+            machine.Invite);
 
     private static DeploySettings FromSettings(FleetDeploySettings? deploy)
     {
@@ -147,13 +149,13 @@ public sealed class MachineStore(HarnessHome home) : IMachineCatalog
 
     private static MachineSettings ToSettings(MachineSpec machine)
     {
-        var ssh = !machine.IsLocal;
+        var ssh = machine.UsesSshTransport;
         return new MachineSettings
         {
             Name = machine.Name,
             Kind = machine.Kind,
-            Host = ssh ? machine.Host : null,
-            Port = ssh && machine.Port != MachineSpec.DefaultSshPort ? machine.Port : null,
+            Host = machine.IsLocal ? null : machine.Host,
+            Port = machine.IsLocal || machine.Port == MachineSpec.DefaultSshPort ? null : machine.Port,
             User = ssh && machine.User.Length > 0 ? machine.User : null,
             Auth = ssh ? machine.Auth : null,
             KeyPath = machine.KeyPath,
@@ -166,6 +168,8 @@ public sealed class MachineStore(HarnessHome home) : IMachineCatalog
             RelayUrls = machine.RelayUrls is { Count: > 0 } relays ? [.. relays] : null,
             IrohExecutablePath = machine.IrohExecutablePath,
             IrohArguments = machine.IrohArguments,
+            Space = machine.ShareSpaceId,
+            Invite = machine.ShareInviteToken,
             OutboundTunnel = machine.OutboundTunnel is { } tunnel
                 ? new OutboundTunnelSettings { Mode = tunnel.Mode, ProxyUrl = tunnel.ProxyUrl, LocalPort = tunnel.LocalPort }
                 : null,
@@ -198,18 +202,22 @@ public sealed class MachineStore(HarnessHome home) : IMachineCatalog
         var incomplete = machines.FirstOrDefault(machine => machine.Kind == MachineKinds.Ssh && string.IsNullOrWhiteSpace(machine.Host));
         if (incomplete is not null)
             throw new InvalidOperationException($"SSH machine \"{incomplete.Name}\" has no host");
-        var noUser = machines.FirstOrDefault(machine => !machine.IsLocal && string.IsNullOrWhiteSpace(machine.User));
+        var noUser = machines.FirstOrDefault(machine => machine.UsesSshTransport && string.IsNullOrWhiteSpace(machine.User));
         if (noUser is not null)
             throw new InvalidOperationException($"remote machine \"{noUser.Name}\" has no SSH user");
-        var badAuth = machines.FirstOrDefault(machine => !machine.IsLocal && machine.Auth is not (SshAuth.Agent or SshAuth.Key or SshAuth.Password));
+        var badAuth = machines.FirstOrDefault(machine => machine.UsesSshTransport && machine.Auth is not (SshAuth.Agent or SshAuth.Key or SshAuth.Password));
         if (badAuth is not null)
             throw new InvalidOperationException($"remote machine \"{badAuth.Name}\" has an invalid auth mode");
-        var noKey = machines.FirstOrDefault(machine => !machine.IsLocal && machine.Auth == SshAuth.Key && string.IsNullOrWhiteSpace(machine.KeyPath));
+        var noKey = machines.FirstOrDefault(machine => machine.UsesSshTransport && machine.Auth == SshAuth.Key && string.IsNullOrWhiteSpace(machine.KeyPath));
         if (noKey is not null)
             throw new InvalidOperationException($"SSH machine \"{noKey.Name}\" uses key auth without a key path");
-        var noPassword = machines.FirstOrDefault(machine => !machine.IsLocal && machine.Auth == SshAuth.Password && string.IsNullOrEmpty(machine.Password));
+        var noPassword = machines.FirstOrDefault(machine => machine.UsesSshTransport && machine.Auth == SshAuth.Password && string.IsNullOrEmpty(machine.Password));
         if (noPassword is not null)
             throw new InvalidOperationException($"SSH machine \"{noPassword.Name}\" uses password auth without a password");
+        var shareIncomplete = machines.FirstOrDefault(machine => machine.IsShare
+            && (string.IsNullOrWhiteSpace(machine.Host) || machine.Port is < 1 or > 65535 || string.IsNullOrWhiteSpace(machine.ShareSpaceId)));
+        if (shareIncomplete is not null)
+            throw new InvalidOperationException($"share machine \"{shareIncomplete.Name}\" requires host, port and space");
         foreach (var machine in machines)
         {
             machine.ValidateTransportSettings();

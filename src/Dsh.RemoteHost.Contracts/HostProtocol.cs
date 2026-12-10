@@ -118,7 +118,12 @@ public sealed record HostHelloResponse(
     string HostVersion,
     string? Mismatch,
     IReadOnlyList<string>? Capabilities = null,
-    string? ConnectionId = null);
+    string? ConnectionId = null,
+    /**
+     * 本连接是否以 share 租约身份接入: 只有对端真的按空间作用域授权时才为 true。
+     * 客户端带 ShareAuth 而这里为 false, 说明对端忽略了该字段(旧版本), 此时绝不能按租约继续用。
+     */
+    bool ShareScoped = false);
 
 /** 服务端信息。 */
 public sealed record HostInfo(int ProtocolVersion, string HostVersion, string Platform, string HomeRoot, IReadOnlyList<string>? Capabilities = null);

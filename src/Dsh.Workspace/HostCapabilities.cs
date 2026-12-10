@@ -113,6 +113,16 @@ public interface IWorkspacePanes
     Task<IReadOnlyList<RemotePaneInput>> PollPaneInputsAsync(string windowId, CancellationToken cancellationToken = default);
 }
 
+/**
+ * 历史回读: 末尾 N 条或从某条起的一段, 由宿主按字节预算裁剪后再返回。
+ * 老宿主没有这个能力时 GetCapability 返回 null, 调用方自己给一句可执行的提示。
+ */
+public interface IWorkspaceSessionHistory
+{
+    Task<RemoteSessionSnapshot> GetTailAsync(string sessionId, int tailCount, int maxBytes, CancellationToken cancellationToken = default);
+    Task<long> TotalEventCountAsync(string sessionId, CancellationToken cancellationToken = default);
+}
+
 /** Host-owned sessions and decisions, independent of the transport used to reach them. */
 public interface IWorkspaceHost
 {

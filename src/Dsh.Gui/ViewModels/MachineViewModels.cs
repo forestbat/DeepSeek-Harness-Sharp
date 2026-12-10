@@ -1,6 +1,8 @@
 using System.Collections.ObjectModel;
+using System.Text.Json;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using Dsh.RemoteHost.Share;
 using Dsh.Runtime;
 using Dsh.Workspace;
 using Dsh.RemoteHost;
@@ -14,7 +16,10 @@ public sealed partial class MachineRowViewModel(MachineSpec spec, bool isImplici
 
     public string Name => spec.Name;
 
-    public string KindText => spec.IsLocal ? "本机" : spec.IsIroh ? "SSH-over-iroh" : "SSH";
+    public string KindText => spec.IsLocal ? "本机"
+        : spec.IsShare ? "共享空间"
+        : spec.IsIroh ? "SSH-over-iroh"
+        : "SSH";
 
     public string Target => spec.Target;
 
@@ -94,6 +99,7 @@ public sealed partial class MachineEditorViewModel(bool allowIroh = false, bool 
     private OutboundTunnelSpec? _savedOutboundTunnel;
     private string? _savedSshProxy;
     private string? _autoFilledWslName;
+    private string? _autoFilledSpaceId;
     private bool _updatingIrohTarget;
 
     public static IReadOnlyList<string> OutboundTunnelModes { get; } = ["proxyCommand", "localForward"];
@@ -129,8 +135,8 @@ public sealed partial class MachineEditorViewModel(bool allowIroh = false, bool 
 
     public static IReadOnlyList<string> AuthModes { get; } = [SshAuth.Agent, SshAuth.Key, SshAuth.Password];
 
-    private static readonly string[] AllKinds = [MachineKinds.Ssh, MachineKinds.Iroh, MachineKinds.Local];
-    private static readonly string[] BasicKinds = [MachineKinds.Ssh, MachineKinds.Local];
+    private static readonly string[] AllKinds = [MachineKinds.Ssh, MachineKinds.Share, MachineKinds.Iroh, MachineKinds.Local];
+    private static readonly string[] BasicKinds = [MachineKinds.Ssh, MachineKinds.Share, MachineKinds.Local];
 
     public IReadOnlyList<string> Kinds => allowIroh ? AllKinds : BasicKinds;
 
@@ -145,7 +151,7 @@ public sealed partial class MachineEditorViewModel(bool allowIroh = false, bool 
     private string _name = "";
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(IsSsh), nameof(IsIroh), nameof(IsLocal), nameof(IsRemote), nameof(ShowWslDistroPicker))]
+    [NotifyPropertyChangedFor(nameof(IsSsh), nameof(IsShare), nameof(IsIroh), nameof(IsLocal), nameof(IsRemote), nameof(ShowWslDistroPicker))]
     private string _kind = MachineKinds.Ssh;
 
     [ObservableProperty]
@@ -199,13 +205,34 @@ public sealed partial class MachineEditorViewModel(bool allowIroh = false, bool 
     [ObservableProperty]
     private string _sshOptions = "";
 
+    /** 受控进入的空间 id; 粘贴邀请码会自动填好。 */
+    [ObservableProperty]
+    private string _shareSpaceId = "";
+
+    /** 邀请码: 一次性凭据, 首次握手时交给宿主兑现成成员资格, 加入之后就可以清空。 */
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShareHint))]
+    private string _shareInviteToken = "";
+
+    /** 邀请码栏没粘贴时的说明: 它说清粘贴之后会发生什么，以及邀请码是一次性的。 */
+    public const string EmptyShareHint = "粘贴别人给你的邀请码（dshshare1: 开头），空间 id 会自动填好；邀请码是一次性的，加入之后就可以清空。";
+
+    /** 邀请码解出来的空间与宿主声明端点, 或者解不开的原因; 只作提示, 不参与保存。 */
+    public string ShareHint => DescribeInvite(ShareInviteToken);
+
+    /** share 与 ssh 用同一套主机、账号、认证与远端设置, 只是握手多带一份按空间签的 hello。 */
+    public bool IsSshLike => IsSsh || IsShare;
+
     public bool IsSsh => Kind == MachineKinds.Ssh;
+
+    public bool IsShare => Kind == MachineKinds.Share;
 
     public bool IsIroh => Kind == MachineKinds.Iroh;
 
     public bool IsLocal => Kind == MachineKinds.Local;
 
-    public bool IsRemote => IsSsh || IsIroh;
+    /** share 也走 ssh 传输, 因此它就是"远端"的一种: 主机、端口、账号与认证照旧必填。 */
+    public bool IsRemote => Kind is MachineKinds.Ssh or MachineKinds.Share or MachineKinds.Iroh;
 
     public bool ShowWslDistroPicker => IsSsh && allowWsl;
 
@@ -249,6 +276,9 @@ public sealed partial class MachineEditorViewModel(bool allowIroh = false, bool 
             SshOptions = string.Join(Environment.NewLine, spec.SshOptions ?? []),
             IrohExecutablePath = spec.IrohExecutablePath ?? (spec.IsIroh ? irohExecutable ?? "" : ""),
             IrohArguments = spec.IrohArguments ?? "",
+            ShareSpaceId = spec.ShareSpaceId ?? "",
+            ShareInviteToken = spec.ShareInviteToken ?? "",
+            _autoFilledSpaceId = spec.ShareSpaceId,
             _savedOutboundTunnel = spec.OutboundTunnel,
             OutboundTunnelEnabled = spec.OutboundTunnel is not null,
             OutboundTunnelMode = spec.OutboundTunnel?.Mode ?? "proxyCommand",
@@ -269,6 +299,13 @@ public sealed partial class MachineEditorViewModel(bool allowIroh = false, bool 
             throw new ArgumentException("远端机器需要填写 SSH 用户");
         if (Kind == MachineKinds.Ssh && string.IsNullOrWhiteSpace(Host))
             throw new ArgumentException("SSH 机器需要填写主机");
+        if (Kind == MachineKinds.Share)
+        {
+            if (string.IsNullOrWhiteSpace(Host))
+                throw new ArgumentException("共享空间同样走 SSH：请填写那台机器的 SSH 主机");
+            if (Optional(ShareSpaceId) is null)
+                throw new ArgumentException("加入共享空间需要空间 id，可以直接粘贴邀请码让它自动填好");
+        }
         if (Auth is not (SshAuth.Agent or SshAuth.Key or SshAuth.Password))
             throw new ArgumentException("请选择有效的认证方式");
         if (Auth == SshAuth.Key && string.IsNullOrWhiteSpace(KeyPath))
@@ -288,13 +325,15 @@ public sealed partial class MachineEditorViewModel(bool allowIroh = false, bool 
             RelayUrls = relays.Length == 0 ? null : relays,
             KeyPath = IsKey ? Optional(KeyPath) : null,
             Password = IsPassword ? Password : null,
-            Proxy = IsSsh ? OutboundProxy.ResolveEdited(Proxy, _savedSshProxy) : null,
+            Proxy = IsSshLike ? OutboundProxy.ResolveEdited(Proxy, _savedSshProxy) : null,
             RemotePath = Optional(RemotePath),
             HarnessHome = Optional(HarnessHome),
             SshOptions = options.Length == 0 ? null : options,
             OutboundTunnel = BuildOutboundTunnel(),
             IrohExecutablePath = IsIroh ? Optional(IrohExecutablePath) : null,
             IrohArguments = IsIroh ? Optional(IrohArguments) : null,
+            ShareSpaceId = IsShare ? Optional(ShareSpaceId) : null,
+            ShareInviteToken = IsShare ? Optional(ShareInviteToken) : null,
         };
     }
 
@@ -335,6 +374,41 @@ public sealed partial class MachineEditorViewModel(bool allowIroh = false, bool 
     partial void OnEndpointIdChanged(string value) => UpdateIrohTargetFromParts();
 
     partial void OnKindChanged(string value) => UpdateIrohTargetFromParts();
+
+    /** 粘贴邀请码就把空间 id 填好: 用户只要额外知道那台机器的 SSH 账号, 不必再抄一遍空间 id。 */
+    partial void OnShareInviteTokenChanged(string value)
+    {
+        if (InviteOf(value) is not { } payload)
+            return;
+        if (ShareSpaceId.Trim().Length == 0 || ShareSpaceId == _autoFilledSpaceId)
+        {
+            ShareSpaceId = payload.SpaceId;
+            _autoFilledSpaceId = payload.SpaceId;
+        }
+    }
+
+    private static HostShareInviteTokenPayload? InviteOf(string token)
+    {
+        try
+        {
+            return string.IsNullOrWhiteSpace(token) ? null : HostShareInviteTokens.Decode(token.Trim());
+        }
+        catch (Exception error) when (error is FormatException or JsonException or ArgumentException)
+        {
+            return null;
+        }
+    }
+
+    private static string DescribeInvite(string token)
+    {
+        if (string.IsNullOrWhiteSpace(token))
+            return EmptyShareHint;
+        if (InviteOf(token) is not { } payload)
+            return "邀请码读不出来：它应该以 dshshare1: 开头，粘贴时不能带多余的空格或换行。";
+        return payload.Endpoint.Length > 0
+            ? $"邀请码属于空间 {payload.SpaceId}，宿主声明端点 {payload.Endpoint}（那是它自己的共享端，不是 SSH 端口）。"
+            : $"邀请码属于空间 {payload.SpaceId}。";
+    }
 
     partial void OnSelectedWslDistroChanged(string? value)
     {

@@ -1,4 +1,4 @@
-﻿using System.Collections.ObjectModel;
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Net;
 using System.Text;
@@ -246,7 +246,8 @@ public sealed class SshTransport(MachineSpec machine, ISshTransportAdapter? adap
     private static void AddCommonOptions(Collection<string> arguments, MachineSpec workspace, ISshTransportAdapter? adapter)
     {
         workspace.ValidateTransportSettings();
-        if (workspace.Kind is not (MachineKinds.Local or MachineKinds.Ssh))
+        // share 走的还是普通 ssh 通道: 租约身份在握手时体现, 传输层不需要额外 adapter。
+        if (workspace.Kind is not (MachineKinds.Local or MachineKinds.Ssh or MachineKinds.Share))
             AddAdapterOptions(arguments, workspace, adapter);
         foreach (var option in workspace.SshOptions ?? [])
         {

@@ -278,7 +278,8 @@ public sealed class RemoteHostServer(
             if (request.ShareAuth is { } shareAuth)
             {
                 var mismatch = TryAuthenticateShareScope(shareAuth, request.ClientName);
-                return new HostHelloResponse(mismatch is null, HostProtocol.Version, HostProtocol.ReleaseVersion, mismatch, server.Capabilities, id);
+                return new HostHelloResponse(mismatch is null, HostProtocol.Version, HostProtocol.ReleaseVersion, mismatch, server.Capabilities, id,
+                    ShareScoped: mismatch is null);
             }
             var token = server.Token;
             var tokenOk = token is null
@@ -473,31 +474,43 @@ public sealed class RemoteHostServer(
 
         public async Task<bool> RespondApprovalAsync(RemoteApprovalResponse request, CancellationToken cancellationToken)
         {
+            string sessionId;
             if (_shareScope is not null)
             {
-                var sessionId = Backend.Pending.List().Approvals.FirstOrDefault(a => string.Equals(a.RequestId, request.RequestId, StringComparison.Ordinal))?.SessionId ?? "";
+                sessionId = Backend.Pending.List().Approvals.FirstOrDefault(a => string.Equals(a.RequestId, request.RequestId, StringComparison.Ordinal))?.SessionId ?? "";
                 _ = await AuthorizeSessionAsync(sessionId, cancellationToken).ConfigureAwait(false);
             }
             else
             {
                 _ = Authorize(new(HostShareCapabilities.Agent));
+                sessionId = Backend.Pending.List().Approvals.FirstOrDefault(a => string.Equals(a.RequestId, request.RequestId, StringComparison.Ordinal))?.SessionId ?? "";
             }
-            return Backend.Pending.RespondApproval(request, Resolver);
+            return Backend.Pending.RespondApproval(request, ResolverFor(request.ActorSessionId, sessionId));
         }
 
         public async Task<bool> RespondQuestionAsync(RemoteQuestionResponse request, CancellationToken cancellationToken)
         {
+            string sessionId;
             if (_shareScope is not null)
             {
-                var sessionId = Backend.Pending.List().Questions.FirstOrDefault(q => string.Equals(q.RequestId, request.RequestId, StringComparison.Ordinal))?.SessionId ?? "";
+                sessionId = Backend.Pending.List().Questions.FirstOrDefault(q => string.Equals(q.RequestId, request.RequestId, StringComparison.Ordinal))?.SessionId ?? "";
                 _ = await AuthorizeSessionAsync(sessionId, cancellationToken).ConfigureAwait(false);
             }
             else
             {
                 _ = Authorize(new(HostShareCapabilities.Agent));
+                sessionId = Backend.Pending.List().Questions.FirstOrDefault(q => string.Equals(q.RequestId, request.RequestId, StringComparison.Ordinal))?.SessionId ?? "";
             }
-            return Backend.Pending.RespondQuestion(request, Resolver);
+            return Backend.Pending.RespondQuestion(request, ResolverFor(null, sessionId));
         }
+
+        /** 答复者: 连接是谁(owner/peer)记在 Kind, 代答的 agent 会话记在 SessionId; 二者都进 pending 的结局投影。 */
+        private PendingResolver ResolverFor(string? actorSessionId, string targetSessionId)
+            => Resolver with
+            {
+                Kind = _shareScope is null ? PendingActorKinds.Owner : PendingActorKinds.Peer,
+                SessionId = actorSessionId is { Length: > 0 } ? actorSessionId : targetSessionId,
+            };
 
         private Task StartPtyPumpAsync(IRemotePtyBackend backend, string subscriptionId, string ptyId)
             => _ptyPumps.StartAsync(subscriptionId, token => backend.AttachPtyAsync(ptyId, token),

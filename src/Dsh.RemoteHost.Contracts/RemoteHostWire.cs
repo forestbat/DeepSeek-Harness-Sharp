@@ -135,7 +135,14 @@ public sealed record RemoteMessageRequest(string SessionId, string Text, IReadOn
 /** 远端消息里的一张图片: 字节经 base64 传输, 由远端落进附件库后作为 ImageBlock 发给会话。 */
 public sealed record RemoteImageBlock(string MediaType, int Width, int Height, string? Name, string Base64);
 
-public sealed record RemoteApprovalResponse(string RequestId, bool Allow, string? Reason, bool RememberForSession = false, bool Cancelled = false);
+public sealed record RemoteApprovalResponse(
+    string RequestId,
+    bool Allow,
+    string? Reason,
+    bool RememberForSession = false,
+    bool Cancelled = false,
+    /** 答复者自己所在的会话(agent 代答时带上, 事后能追到是谁): 可选, 旧宿主忽略。 */
+    string? ActorSessionId = null);
 
 
 /** 全部未决的审批与问答(host.pending.list), 也是新连接补发的内容。 */
@@ -151,7 +158,17 @@ public sealed record RemotePendingResolved(
     string SessionId,
     string Resolution,
     string ResolvedBy,
-    string? ResolvedByConnection);
+    string? ResolvedByConnection,
+    /** 答复者是谁(见 PendingActorKinds); 旧宿主不给, 客户端按 owner 处理。 */
+    string? ResolvedByKind = null,
+    /** 代答的 agent 所在的会话; 人直接点的时候为空。 */
+    string? ResolvedBySession = null);
+
+public static class PendingActorKinds
+{
+    public const string Owner = "owner";
+    public const string Peer = "peer";
+}
 
 public static class PendingKinds
 {
@@ -447,12 +464,19 @@ public sealed record RemoteSessionSummary
     public bool Deleted { get; init; }
     public string? Summary { get; init; }
 
+    [System.Text.Json.Serialization.JsonIgnore]
     public string Id => Header.Id.Value;
+    [System.Text.Json.Serialization.JsonIgnore]
     public string SessionId => Header.Id.Value;
+    [System.Text.Json.Serialization.JsonIgnore]
     public string Cwd => Header.Cwd ?? "";
+    [System.Text.Json.Serialization.JsonIgnore]
     public string? ProjectPath => Header.Cwd;
+    [System.Text.Json.Serialization.JsonIgnore]
     public string? Title => Header.Title;
+    [System.Text.Json.Serialization.JsonIgnore]
     public long StartedAt => Header.CreatedAt;
+    [System.Text.Json.Serialization.JsonIgnore]
     public long CreatedAt => Header.CreatedAt;
 
     public RemoteSessionSummary(
