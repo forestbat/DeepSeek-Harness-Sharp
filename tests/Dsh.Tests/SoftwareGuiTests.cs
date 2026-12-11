@@ -1,6 +1,7 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
+using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
@@ -61,7 +62,7 @@ public sealed class SoftwareGuiTests
             var fdItem = Assert.Single(seededVm.Items, item => item.Id == "fd");
             await seededVm.InstallItemAsync(fdItem);
 
-            seededVm.SelectedItem = Assert.Single(seededVm.Items, item => item.Id == "nuget");
+            seededVm.SelectedItem = Assert.Single(seededVm.Items, item => item.Id == "csharpier");
             await seededVm.ExplainSelectedAsync();
 
             Assert.True(seededVm.HasSelectedExplain);
@@ -72,7 +73,7 @@ public sealed class SoftwareGuiTests
                 "software",
                 "软件管理",
                 _ => seededVm,
-                "M12,3 L20,7.5 L20,16.5 L12,21 L4,16.5 L4,7.5 Z M12,12 L20,7.5 M12,12 L4,7.5 M12,12 L12,21");
+                () => StreamGeometry.Parse("M12,3 L20,7.5 L20,16.5 L12,21 L4,16.5 L4,7.5 Z M12,12 L20,7.5 M12,12 L4,7.5 M12,12 L12,21"));
             Dispatcher.UIThread.RunJobs();
 
             var softwareEntry = Assert.Single(viewModel.Workspace.Pages.Available, page => page.Id == "software");
@@ -91,7 +92,7 @@ public sealed class SoftwareGuiTests
                 .Select(block => block.Text)
                 .Where(static text => !string.IsNullOrWhiteSpace(text))
                 .ToList();
-            Assert.Contains(texts, text => text!.Contains("nuget", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(texts, text => text!.Contains("csharpier", StringComparison.OrdinalIgnoreCase));
             Assert.Contains(texts, text => text == "检测命令与输出");
             Assert.Contains(texts, text => text == "待执行步骤预览");
 
@@ -199,20 +200,17 @@ public sealed class SoftwareGuiTests
                 "0.1.0",
                 [
                     new RemoteSoftwareItem("dotnet-sdk", "tool", "toolchains", "dotnet-sdk", true, "10.0.100", "managed", "~/.dotnet/dotnet", "winget", "user", "10.0.100", Description: ".NET SDK (dotnet CLI, MSBuild, NuGet)", IsRecommended: true),
-                    new RemoteSoftwareItem("nuget", "tool", "toolchains", "nuget", true, "6.14.0", "managed", "nuget.exe", "winget", "user", "6.14.0", Description: "NuGet package manager CLI (.NET & NuGet)", IsRecommended: true),
                     new RemoteSoftwareItem("csharpier", "tool", "toolchains", "csharpier", true, "0.30.6", "managed", "~/.dotnet/tools/csharpier", "dotnet-tool", "user", "0.31.0", Description: "Opinionated C# code formatter (.NET global tool via NuGet)"),
                     new RemoteSoftwareItem("fd", "tool", "base", "fd", _fdInstalled, _fdInstalled ? "10.2.0" : null, _fdInstalled ? "managed" : null, _fdInstalled ? "fd" : null, "winget", "user", "10.2.0", Description: "Fast, user-friendly find alternative (fd / fdfind)", IsRecommended: true),
                     new RemoteSoftwareItem("everything", "tool", "base", "everything", false, null, null, null, "winget", "user", Description: "Voidtools Everything instant file search and es CLI (Windows)", IsRecommended: true),
                     new RemoteSoftwareItem("ripgrep", "tool", "base", "ripgrep", true, "14.1.1", "managed", "rg", "winget", "user", "14.1.1", Description: "Fast recursive grep (with PCRE2)", IsRecommended: true),
-                    new RemoteSoftwareItem("git", "tool", "base", "git", true, "2.48.1", "external", "git", "winget", "user", Description: "Distributed version control", IsRecommended: true),
                     new RemoteSoftwareItem("gh", "tool", "base", "gh", true, "2.67.0", "managed", "gh", "winget", "user", Description: "GitHub CLI", IsRecommended: true),
                     new RemoteSoftwareItem("jq", "tool", "base", "jq", true, "1.7.1", "managed", "jq", "winget", "user", Description: "Lightweight command-line JSON processor", IsRecommended: true),
-                    new RemoteSoftwareItem("curl", "tool", "base", "curl", true, "8.11.1", "external", "curl", "winget", "user", Description: "HTTP client", IsRecommended: true),
                 ]));
 
         public Task<RemoteSoftwarePlan> PlanAsync(string operation, IReadOnlyList<string> items, CancellationToken cancellationToken = default)
         {
-            var id = items.FirstOrDefault() ?? "nuget";
+            var id = items.FirstOrDefault() ?? "csharpier";
             return Task.FromResult(new RemoteSoftwarePlan(
                 [
                     new RemoteSoftwarePlanUnit(
@@ -223,13 +221,16 @@ public sealed class SoftwareGuiTests
                         "user",
                         [new RemoteSoftwarePlanStep("install", $"winget install --id sharkdp.fd --exact --silent --accept-package-agreements --accept-source-agreements --scope user")],
                         [],
-                        "requested"),
+                        "requested",
+                        EntryKey: $"{id}@winget:user",
+                        RouteId: "winget"),
                 ],
                 [],
-                false));
+                false,
+                PlanId: "gui-plan-id"));
         }
 
-        public Task<RemoteSoftwareRunResult> RunAsync(string runId, string operation, IReadOnlyList<string> items, bool force = false, Action<RemoteSoftwareEvent>? onEvent = null, CancellationToken cancellationToken = default)
+        public Task<RemoteSoftwareRunResult> RunAsync(string runId, string operation, IReadOnlyList<string> items, bool force = false, Action<RemoteSoftwareEvent>? onEvent = null, string? planId = null, CancellationToken cancellationToken = default)
         {
             var target = items.FirstOrDefault() ?? "fd";
             if (target == "fd")
@@ -249,15 +250,6 @@ public sealed class SoftwareGuiTests
             var plan = new RemoteSoftwarePlan(
                 [
                     new RemoteSoftwarePlanUnit(
-                        "nuget",
-                        "tool",
-                        "update",
-                        "winget",
-                        "user",
-                        [new RemoteSoftwarePlanStep("update", "winget upgrade --id Microsoft.NuGet --exact --silent --accept-package-agreements --accept-source-agreements")],
-                        ["dotnet-sdk"],
-                        "requested"),
-                    new RemoteSoftwarePlanUnit(
                         "csharpier",
                         "tool",
                         "update",
@@ -271,11 +263,11 @@ public sealed class SoftwareGuiTests
                 false);
 
             return Task.FromResult(new RemoteSoftwareExplain(
-                new RemoteSoftwareItem(itemId, "tool", "toolchains", itemId, true, "6.14.0", "managed", "nuget.exe", "winget", "user", "6.14.0", Description: "NuGet package manager CLI (.NET & NuGet)", IsRecommended: true),
-                "NuGet package manager CLI (.NET & NuGet)",
-                "nuget help",
+                new RemoteSoftwareItem(itemId, "tool", "toolchains", itemId, true, "0.30.6", "managed", "~/.dotnet/tools/csharpier", "dotnet-tool", "user", "0.31.0", Description: "Opinionated C# code formatter (.NET global tool via NuGet)"),
+                "Opinionated C# code formatter (.NET global tool via NuGet)",
+                "csharpier --version",
                 0,
-                "NuGet Version: 6.14.0.3",
+                "0.30.6",
                 plan));
         }
     }

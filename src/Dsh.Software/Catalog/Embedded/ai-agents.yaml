@@ -19,7 +19,6 @@ tools:
         url: "https://claude.ai/install.sh"
         shell: "bash"
         update: "claude update"
-        depends: ["curl"]
         latest:
           http: "https://registry.npmjs.org/@anthropic-ai/claude-code/latest"
           json: "version"
@@ -28,7 +27,7 @@ tools:
         latest:
           http: "https://registry.npmjs.org/@anthropic-ai/claude-code/latest"
           json: "version"
-      - { method: winget, package: "Anthropic.ClaudeCode", depends: ["winget"] }
+      - { method: winget, package: "Anthropic.ClaudeCode" }
       - { method: npm, package: "@anthropic-ai/claude-code", depends: ["nodejs"] }
 
   opencode:
@@ -41,13 +40,11 @@ tools:
         url: "https://opencode.ai/install"
         shell: "bash"
         update: "opencode upgrade"
-        depends: ["curl"]
         latest:
           http: "https://registry.npmjs.org/opencode-ai/latest"
           json: "version"
-      - { method: scoop, package: opencode, depends: ["scoop"] }
-      - { method: winget, package: SST.opencode, depends: ["winget"] }
-      - { method: choco, package: opencode, depends: ["choco"] }
+      - { method: scoop, package: opencode }
+      - { method: winget, package: SST.opencode }
       - { method: npm, package: opencode-ai, depends: ["nodejs"] }
     shell:
       path: ["~/.opencode/bin"]
@@ -58,13 +55,3 @@ tools:
       cmd: "kilo --version"
     install:
       - { method: npm, package: "@kilocode/cli", depends: ["nodejs"] }
-
-bundles:
-  ai-agents:
-    name: "AI agents"
-    desc: "Optional external coding agent CLIs for ACP/CLI interoperability"
-    items:
-      - "codex"
-      - "claude"
-      - "opencode"
-      - "kilo"

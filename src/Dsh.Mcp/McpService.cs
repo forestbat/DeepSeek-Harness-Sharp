@@ -1,7 +1,6 @@
 using System.ComponentModel;
 using Dsh.Boot;
 using Dsh.Runtime;
-using Dsh.Software.Catalog;
 using ModelContextProtocol.Client;
 using Dsh.Subprocess;
 using Dsh.Agent;
@@ -61,6 +60,8 @@ public sealed class McpService(
     HarnessHome? home = null) : Service(ctx, ServiceName), IAsyncDisposable
 {
     public const string ServiceName = "mcp";
+
+    public const string SoftwareCatalogResolverPropName = "dsh.software.resolveCatalogItemId";
 
     private readonly HarnessHome? _home = home ?? (ctx.GetProp("dshHomePath") is string root ? new HarnessHome(root) : null);
     private readonly McpResolutionStore _store = new(home ?? (ctx.GetProp("dshHomePath") is string root2 ? new HarnessHome(root2) : null));
@@ -301,13 +302,17 @@ public sealed class McpService(
         return new Uri(endpoints[0]);
     }
 
-    private static string FormatConnectionError(McpServerConfig server, Exception error)
+    private string FormatConnectionError(McpServerConfig server, Exception error)
     {
         if (server.Transport == "stdio" && IsMissingExecutable(error))
         {
             var command = Path.GetFileNameWithoutExtension(server.Command);
-            if (SoftwareCatalogRegistry.TryResolveItemId(command) is { } itemId)
+            if (!string.IsNullOrWhiteSpace(command) &&
+                Ctx.GetProp(SoftwareCatalogResolverPropName) is Func<string, string?> resolveItemId &&
+                resolveItemId(command) is { } itemId)
+            {
                 return $"{error.Message} (missing runtime '{itemId}'; install it via the Software page or software_install)";
+            }
         }
         return error.Message;
     }

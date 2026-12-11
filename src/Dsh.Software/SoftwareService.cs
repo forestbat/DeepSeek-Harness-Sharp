@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Reflection;
+using Dsh.Agent;
 using Dsh.Boot;
 using Dsh.Runtime;
 using Dsh.Software.Catalog;
@@ -7,6 +8,7 @@ using Dsh.Software.Engine;
 using Dsh.Software.Execution;
 using Dsh.Software.Platform;
 using Dsh.Software.Storage;
+using Dsh.Subprocess;
 
 namespace Dsh.Software;
 
@@ -14,27 +16,34 @@ namespace Dsh.Software;
 public sealed class SoftwareService : IDisposable
 {
     public const string ServiceName = "software";
+    private const int MaxPlannedPlans = 16;
+    private static readonly TimeSpan ProbeCacheTtl = TimeSpan.FromSeconds(30);
 
     private readonly HarnessHome _home;
     private readonly SoftwareOptions _options;
-    private readonly OutboundProxy? _proxy;
+    private readonly DshPaths? _paths;
     private readonly string? _homeDirOverride;
     private readonly ISoftwareCommandRunner _runner;
     private readonly bool _ownsRunner;
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeRuns = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, PlannedExecution> _plannedPlans = new(StringComparer.Ordinal);
+    private readonly object _probeCacheLock = new();
+    private CachedSnapshotProbe? _probeCache;
     private bool _disposed;
 
     public SoftwareService(
         HarnessHome home,
         SoftwareOptions options,
+        Context? ctx = null,
         OutboundProxy? proxy = null,
         string? homeDirOverride = null,
         ISoftwareCommandRunner? runnerOverride = null)
     {
         _home = home;
         _options = options;
-        _proxy = proxy;
+        _paths = ctx is not null ? DshPaths.FromContext(ctx) : null;
         _homeDirOverride = homeDirOverride;
+        var effectiveProxy = proxy ?? ctx?.GetProp(OutboundProxy.PropName) as OutboundProxy;
         if (runnerOverride is not null)
         {
             _runner = runnerOverride;
@@ -42,7 +51,10 @@ public sealed class SoftwareService : IDisposable
         }
         else
         {
-            _runner = new ProcessCommandRunner(proxy);
+            var subprocess = ctx?.Get<SubprocessService>(SubprocessService.ServiceName, false);
+            _runner = subprocess is not null
+                ? new ProcessCommandRunner(subprocess, effectiveProxy)
+                : new ProcessCommandRunner(effectiveProxy);
             _ownsRunner = true;
         }
     }
@@ -56,14 +68,25 @@ public sealed class SoftwareService : IDisposable
 
     public SoftwareFacts ProbeFacts()
     {
-        var stateDir = !string.IsNullOrWhiteSpace(_options.StateDirectory)
-            ? Path.GetFullPath(_options.StateDirectory)
-            : _home.SubPath("software");
-        var configDir = Path.Combine(stateDir, "config");
-        var facts = SoftwareFacts.Probe(stateDir, configDir, userMode: _options.UserMode);
-        return string.IsNullOrWhiteSpace(_homeDirOverride)
-            ? facts
-            : facts with { HomeDir = _homeDirOverride };
+        var resolvedPaths = _paths ?? DshPaths.Default(_home.Root);
+        return SoftwareFacts.Probe(resolvedPaths, userMode: _options.UserMode, homeDirOverride: _homeDirOverride);
+    }
+
+    public string BuildEffectivePath(CatalogDocument catalog, SoftwareFacts facts)
+    {
+        List<string> extraDirs = [.. catalog.Env.Path];
+        foreach (var (_, tool) in catalog.Tools)
+        {
+            if (tool.Shell?.Path is { Count: > 0 } p)
+                extraDirs.AddRange(p);
+        }
+        return SoftwareShell.BuildEffectivePath(extraDirs, facts.HomeDir, os: facts.Os);
+    }
+
+    public void InvalidateCache()
+    {
+        lock (_probeCacheLock)
+            _probeCache = null;
     }
 
     public Task<string> EnsureReadyAsync(CancellationToken cancellationToken = default)
@@ -79,19 +102,13 @@ public sealed class SoftwareService : IDisposable
     public async Task<SoftwareSnapshot> QuerySnapshotAsync(bool refreshLatest = false, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        var (facts, loadResult, store, fs, state, effectivePath) = PrepareContext();
+        if (refreshLatest)
+            InvalidateCache();
+
+        var (facts, loadResult, store, state, effectivePath) = PrepareContext();
         var mode = refreshLatest ? LatestFetchMode.Force : LatestFetchMode.CacheOnly;
-        var statuses = await SoftwareStatusProbe.ProbeSnapshotAsync(
-            loadResult.Document,
-            state,
-            facts,
-            effectivePath,
-            _runner,
-            fs,
-            mode,
-            store,
-            _runner.RecommendedConcurrency(_options.Jobs ?? SoftwareOptions.DefaultJobs),
-            cancellationToken).ConfigureAwait(false);
+        var statuses = await GetOrProbeStatusesAsync(
+            loadResult.Document, state, facts, effectivePath, store, mode, forceProbe: refreshLatest, cancellationToken).ConfigureAwait(false);
 
         var bundlesByItem = IndexBundles(loadResult.Document);
         var items = statuses.Select(status => new SoftwareSnapshotItem(
@@ -114,20 +131,14 @@ public sealed class SoftwareService : IDisposable
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        var (facts, loadResult, store, fs, state, effectivePath) = PrepareContext();
-        var statuses = await SoftwareStatusProbe.ProbeSnapshotAsync(
-            loadResult.Document,
-            state,
-            facts,
-            effectivePath,
-            _runner,
-            fs,
-            LatestFetchMode.CacheOnly,
-            store,
-            _runner.RecommendedConcurrency(_options.Jobs ?? SoftwareOptions.DefaultJobs),
-            cancellationToken).ConfigureAwait(false);
+        var (facts, loadResult, store, state, effectivePath) = PrepareContext();
+        var statuses = await GetOrProbeStatusesAsync(
+            loadResult.Document, state, facts, effectivePath, store, LatestFetchMode.CacheOnly, forceProbe: false, cancellationToken).ConfigureAwait(false);
 
-        return BuildPlan(operation, items, force, statuses, loadResult.Document, state, store, facts);
+        var plan = BuildPlan(operation, items, force, statuses, loadResult.Document, state, store, facts);
+        if (plan.PlanId is { } planId)
+            StorePlannedExecution(planId, new PlannedExecution(plan, operation, items, facts, loadResult, store, state, effectivePath));
+        return plan;
     }
 
     public async Task<SoftwareRunSummary> RunAsync(
@@ -136,58 +147,48 @@ public sealed class SoftwareService : IDisposable
         IReadOnlyList<string> items,
         bool force = false,
         Action<SoftwareRunEvent>? onEvent = null,
-        CancellationToken cancellationToken = default)
+        string? planId = null,
+        CancellationToken cancellationToken = default,
+        ToolRunContext? runContext = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(runId);
 
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        if (!_activeRuns.TryAdd(runId, linked))
-            throw new InvalidOperationException($"Software run '{runId}' is already active.");
-
-        try
+        if (!string.IsNullOrWhiteSpace(planId))
         {
-            var (facts, loadResult, store, fs, state, effectivePath) = PrepareContext();
-            var statuses = await SoftwareStatusProbe.ProbeSnapshotAsync(
-                loadResult.Document,
-                state,
-                facts,
-                effectivePath,
-                _runner,
-                fs,
-                LatestFetchMode.CacheOnly,
-                store,
-                _runner.RecommendedConcurrency(_options.Jobs ?? SoftwareOptions.DefaultJobs),
-                linked.Token).ConfigureAwait(false);
-
-            var plan = BuildPlan(operation, items, force, statuses, loadResult.Document, state, store, facts);
-            if (string.Equals(operation, "install", StringComparison.OrdinalIgnoreCase))
-            {
-                foreach (var target in items)
-                {
-                    if (loadResult.Document.Bundles.ContainsKey(target))
-                        state.Bundles.Add(target);
-                }
-            }
-
-            return await SoftwareExecutor.ExecuteAsync(
-                runId,
-                plan,
-                loadResult.Document,
-                state,
-                facts,
-                effectivePath,
-                _runner,
-                store,
-                fs,
-                _options,
-                onEvent,
-                linked.Token).ConfigureAwait(false);
+            if (!_plannedPlans.TryRemove(planId, out var planned))
+                throw new InvalidOperationException($"Software plan '{planId}' is missing or expired; re-plan before running.");
+            SoftwarePlanner.ValidateApprovedPlan(planned.Plan, planned.LoadResult.Document, planned.Facts);
+            return await ExecutePlannedAsync(runId, planned, onEvent, cancellationToken, runContext).ConfigureAwait(false);
         }
-        finally
+
+        var (facts, loadResult, store, state, effectivePath) = PrepareContext();
+        var statuses = await GetOrProbeStatusesAsync(
+            loadResult.Document, state, facts, effectivePath, store, LatestFetchMode.CacheOnly, forceProbe: false, cancellationToken).ConfigureAwait(false);
+        var plan = BuildPlan(operation, items, force, statuses, loadResult.Document, state, store, facts);
+        return await ExecutePlannedAsync(runId, new PlannedExecution(plan, operation, items, facts, loadResult, store, state, effectivePath), onEvent, cancellationToken, runContext).ConfigureAwait(false);
+    }
+
+    public async Task<SoftwareRunSummary> RunPlanAsync(
+        string runId,
+        SoftwarePlan plan,
+        Action<SoftwareRunEvent>? onEvent = null,
+        CancellationToken cancellationToken = default,
+        ToolRunContext? runContext = null)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(runId);
+        ArgumentNullException.ThrowIfNull(plan);
+
+        if (plan.PlanId is { } id && _plannedPlans.TryRemove(id, out var cached))
         {
-            _activeRuns.TryRemove(runId, out _);
+            SoftwarePlanner.ValidateApprovedPlan(cached.Plan, cached.LoadResult.Document, cached.Facts);
+            return await ExecutePlannedAsync(runId, cached, onEvent, cancellationToken, runContext).ConfigureAwait(false);
         }
+
+        var (facts, loadResult, store, state, effectivePath) = PrepareContext();
+        SoftwarePlanner.ValidateApprovedPlan(plan, loadResult.Document, facts);
+        return await ExecutePlannedAsync(runId, new PlannedExecution(plan, "install", [], facts, loadResult, store, state, effectivePath), onEvent, cancellationToken, runContext).ConfigureAwait(false);
     }
 
     public bool CancelRun(string runId)
@@ -204,10 +205,11 @@ public sealed class SoftwareService : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(itemId);
-        var (facts, loadResult, store, fs, state, effectivePath) = PrepareContext();
-        if (!loadResult.Document.Tools.ContainsKey(itemId) && !loadResult.Document.Configs.ContainsKey(itemId))
+        var (facts, loadResult, store, state, effectivePath) = PrepareContext();
+        if (!loadResult.Document.Tools.TryGetValue(itemId, out var tool))
             throw new KeyNotFoundException($"Unknown software item '{itemId}'.");
 
+        var probe = await SoftwareStatusProbe.ProbeToolAsync(itemId, tool, loadResult.Document, facts, effectivePath, _runner, gate: null, cancellationToken).ConfigureAwait(false);
         var scope = CollectItemScope(loadResult.Document, itemId);
         var statuses = await SoftwareStatusProbe.ProbeSnapshotAsync(
             loadResult.Document,
@@ -215,37 +217,28 @@ public sealed class SoftwareService : IDisposable
             facts,
             effectivePath,
             _runner,
-            fs,
             LatestFetchMode.CacheOnly,
             store,
             _runner.RecommendedConcurrency(_options.Jobs ?? SoftwareOptions.DefaultJobs),
             cancellationToken,
-            itemFilter: scope).ConfigureAwait(false);
+            itemFilter: scope,
+            cachedProbes: new Dictionary<string, ToolProbeResult>(StringComparer.Ordinal) { [itemId] = probe }).ConfigureAwait(false);
 
         var status = statuses.FirstOrDefault(item => string.Equals(item.Id, itemId, StringComparison.Ordinal))
             ?? throw new KeyNotFoundException($"Unknown software item '{itemId}'.");
 
-        SoftwareProbeOut? probe = null;
-        if (loadResult.Document.Tools.TryGetValue(itemId, out var tool))
-        {
-            var bin = loadResult.Document.PrimaryBin(itemId, tool);
-            var resolvedBin = SoftwareStatusProbe.FindFirstBinary(loadResult.Document.EffectiveBins(itemId, tool), effectivePath, facts.Os) ?? bin;
-            var vars = TemplateVariables.Identity(facts, SoftwareStatusProbe.ResolveBinDir(loadResult.Document, facts, ScopeSpec.User), itemId, resolvedBin);
-            var rawCmd = tool.Detect?.Cmd ?? $"{SoftwareShell.Quote(resolvedBin, facts.Os)} --version";
-            var cmd = CatalogTemplate.Expand(rawCmd, vars, ExpandContext.Shell);
-            var res = await _runner.CaptureAsync(cmd, facts, effectivePath, TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false);
-            var outText = string.IsNullOrWhiteSpace(res.Stdout) ? res.Stderr : res.Stdout;
-            probe = new SoftwareProbeOut(cmd, res.ExitCode, outText.Trim());
-        }
+        SoftwareProbeOut? probeOut = probe.ProbeCommand is not null
+            ? new SoftwareProbeOut(probe.ProbeCommand, probe.ProbeExitCode, probe.ProbeOutput ?? "")
+            : null;
 
         var plan = SoftwarePlanner.PlanInstall([itemId], statuses, loadResult.Document, facts, force: true);
-        return new SoftwareExplain(status, DescribeItem(loadResult.Document, status), probe, plan);
+        return new SoftwareExplain(status, DescribeItem(loadResult.Document, status), probeOut, plan);
     }
 
     public SoftwareDoctor Doctor()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        var (facts, loadResult, _, _, _, effectivePath) = PrepareContext();
+        var (facts, loadResult, _, _, effectivePath) = PrepareContext();
         var sep = facts.Os == "windows" ? ';' : ':';
         var pathDirs = effectivePath.Split(sep, StringSplitOptions.RemoveEmptyEntries)
             .Distinct(facts.Os == "windows" ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
@@ -261,28 +254,109 @@ public sealed class SoftwareService : IDisposable
         var loadResult = LoadValidatedCatalog();
         Dictionary<string, SoftwareCatalogItem> tools = loadResult.Document.Tools.ToDictionary(
             p => p.Key, p => new SoftwareCatalogItem(p.Value.Desc, p.Value.Category), StringComparer.Ordinal);
-        Dictionary<string, SoftwareCatalogItem> configs = loadResult.Document.Configs.ToDictionary(
-            p => p.Key, p => new SoftwareCatalogItem(p.Value.Desc, p.Value.Category), StringComparer.Ordinal);
         Dictionary<string, SoftwareCatalogBundle> bundles = loadResult.Document.Bundles.ToDictionary(
             p => p.Key, p => new SoftwareCatalogBundle(p.Value.Name, p.Value.Desc, p.Value.Items, p.Value.Bundles), StringComparer.Ordinal);
-        return new SoftwareCatalogSummary(tools, configs, bundles);
+        return new SoftwareCatalogSummary(tools, bundles);
     }
 
-    private (SoftwareFacts Facts, CatalogLoadResult Catalog, SoftwareStateStore Store, SoftwareFs Fs, SoftwareState State, string EffectivePath) PrepareContext()
+    private async Task<SoftwareRunSummary> ExecutePlannedAsync(
+        string runId,
+        PlannedExecution planned,
+        Action<SoftwareRunEvent>? onEvent,
+        CancellationToken cancellationToken,
+        ToolRunContext? runContext)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (!_activeRuns.TryAdd(runId, linked))
+            throw new InvalidOperationException($"Software run '{runId}' is already active.");
+
+        try
+        {
+            if (string.Equals(planned.Operation, "install", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (var target in planned.RequestedItems)
+                {
+                    if (planned.LoadResult.Document.Bundles.ContainsKey(target))
+                        planned.State.Bundles.Add(target);
+                }
+            }
+
+            return await SoftwareExecutor.ExecuteAsync(
+                runId,
+                planned.Plan,
+                planned.LoadResult.Document,
+                planned.State,
+                planned.Facts,
+                planned.EffectivePath,
+                _runner,
+                planned.Store,
+                _options,
+                onEvent,
+                linked.Token,
+                runContext).ConfigureAwait(false);
+        }
+        finally
+        {
+            InvalidateCache();
+            _activeRuns.TryRemove(runId, out _);
+        }
+    }
+
+    private async Task<IReadOnlyList<SoftwareItemStatus>> GetOrProbeStatusesAsync(
+        CatalogDocument catalog,
+        SoftwareState state,
+        SoftwareFacts facts,
+        string effectivePath,
+        SoftwareStateStore store,
+        LatestFetchMode latestMode,
+        bool forceProbe,
+        CancellationToken cancellationToken)
+    {
+        if (!forceProbe && latestMode == LatestFetchMode.CacheOnly)
+        {
+            lock (_probeCacheLock)
+            {
+                if (_probeCache is { } cached &&
+                    DateTimeOffset.UtcNow - cached.ProbedAt < ProbeCacheTtl &&
+                    string.Equals(cached.EffectivePath, effectivePath, StringComparison.Ordinal) &&
+                    cached.Facts.UserMode == facts.UserMode)
+                {
+                    return cached.Statuses;
+                }
+            }
+        }
+
+        var statuses = await SoftwareStatusProbe.ProbeSnapshotAsync(
+            catalog,
+            state,
+            facts,
+            effectivePath,
+            _runner,
+            latestMode,
+            store,
+            _runner.RecommendedConcurrency(_options.Jobs ?? SoftwareOptions.DefaultJobs),
+            cancellationToken).ConfigureAwait(false);
+
+        lock (_probeCacheLock)
+            _probeCache = new CachedSnapshotProbe(statuses, facts, effectivePath, DateTimeOffset.UtcNow);
+        return statuses;
+    }
+
+    private void StorePlannedExecution(string planId, PlannedExecution planned)
+    {
+        if (_plannedPlans.Count >= MaxPlannedPlans)
+            _plannedPlans.Clear();
+        _plannedPlans[planId] = planned;
+    }
+
+    private (SoftwareFacts Facts, CatalogLoadResult Catalog, SoftwareStateStore Store, SoftwareState State, string EffectivePath) PrepareContext()
     {
         var facts = ProbeFacts();
         var loadResult = CatalogLoader.Load(facts.ConfigDir, _options.CatalogOverlayPaths, facts.StateDir);
         var store = new SoftwareStateStore(facts.StateDir);
-        var fs = new SoftwareFs(store.BackupsDir, facts.HomeDir);
         var state = store.LoadState();
-        List<string> extraDirs = [.. loadResult.Document.Env.Path];
-        foreach (var (_, tool) in loadResult.Document.Tools)
-        {
-            if (tool.Shell?.Path is { Count: > 0 } p)
-                extraDirs.AddRange(p);
-        }
-        var effectivePath = SoftwareShell.BuildEffectivePath(extraDirs, facts.HomeDir, os: facts.Os);
-        return (facts, loadResult, store, fs, state, effectivePath);
+        var effectivePath = BuildEffectivePath(loadResult.Document, facts);
+        return (facts, loadResult, store, state, effectivePath);
     }
 
     private CatalogLoadResult LoadValidatedCatalog()
@@ -303,25 +377,23 @@ public sealed class SoftwareService : IDisposable
     {
         "install" => SoftwarePlanner.PlanInstall(items, statuses, catalog, facts, force),
         "update" => SoftwarePlanner.PlanUpdate(items, statuses, catalog, facts),
-        "revert" => SoftwarePlanner.PlanRevert(items, state, catalog, facts),
-        "retry" => SoftwarePlanner.PlanRetry(store.LoadLastRun(state), statuses, catalog, state, facts),
+        "retry" => SoftwarePlanner.PlanRetry(store.LoadLastRun(state), statuses, catalog, facts),
         _ => throw new ArgumentException($"Unsupported software operation '{operation}'.", nameof(operation)),
     };
 
     private static Dictionary<string, IReadOnlyList<string>> IndexBundles(CatalogDocument catalog)
     {
         Dictionary<string, List<string>> map = new(StringComparer.Ordinal);
-        foreach (var bundleId in catalog.Bundles.Keys.OrderBy(static k => k, StringComparer.Ordinal))
+        foreach (var bundleId in catalog.Bundles.Keys.OrderBy(static id => id, StringComparer.Ordinal))
         {
-            foreach (var item in catalog.ExpandBundle(bundleId))
+            foreach (var itemId in catalog.ExpandBundle(bundleId))
             {
-                if (!map.TryGetValue(item, out var list))
+                if (!map.TryGetValue(itemId, out var list))
                 {
                     list = [];
-                    map[item] = list;
+                    map[itemId] = list;
                 }
-                if (!list.Contains(bundleId, StringComparer.Ordinal))
-                    list.Add(bundleId);
+                list.Add(bundleId);
             }
         }
         return map.ToDictionary(pair => pair.Key, pair => (IReadOnlyList<string>)pair.Value, StringComparer.Ordinal);
@@ -352,19 +424,12 @@ public sealed class SoftwareService : IDisposable
                     }
                 }
             }
-            else if (catalog.Configs.TryGetValue(id, out var cfg))
-            {
-                foreach (var dep in cfg.Depends)
-                    pending.Push(dep);
-            }
         }
         return scope;
     }
 
     private static string? DescribeItem(CatalogDocument catalog, SoftwareItemStatus status)
-        => catalog.Tools.TryGetValue(status.Id, out var tool) ? tool.Desc
-         : catalog.Configs.TryGetValue(status.Id, out var cfg) ? cfg.Desc
-         : null;
+        => catalog.Tools.TryGetValue(status.Id, out var tool) ? tool.Desc : null;
 
     public void Dispose()
     {
@@ -377,7 +442,24 @@ public sealed class SoftwareService : IDisposable
             cts.Dispose();
         }
         _activeRuns.Clear();
+        _plannedPlans.Clear();
         if (_ownsRunner && _runner is IDisposable disposable)
             disposable.Dispose();
     }
+
+    private sealed record CachedSnapshotProbe(
+        IReadOnlyList<SoftwareItemStatus> Statuses,
+        SoftwareFacts Facts,
+        string EffectivePath,
+        DateTimeOffset ProbedAt);
+
+    private sealed record PlannedExecution(
+        SoftwarePlan Plan,
+        string Operation,
+        IReadOnlyList<string> RequestedItems,
+        SoftwareFacts Facts,
+        CatalogLoadResult LoadResult,
+        SoftwareStateStore Store,
+        SoftwareState State,
+        string EffectivePath);
 }

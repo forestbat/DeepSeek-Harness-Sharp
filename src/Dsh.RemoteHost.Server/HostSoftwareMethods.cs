@@ -61,6 +61,7 @@ internal sealed class HostSoftwareMethods(
                 request.Items,
                 request.Force,
                 PushEvent,
+                request.PlanId,
                 operation.Token).ConfigureAwait(false);
         }
         finally

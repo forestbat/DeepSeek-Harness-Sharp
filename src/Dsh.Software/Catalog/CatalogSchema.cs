@@ -46,13 +46,6 @@ public sealed record MethodSpec(
     QuerySpec? Installed,
     QuerySpec? Latest);
 
-public sealed record ActionSpec(
-    string? Desc,
-    IReadOnlyDictionary<string, CatalogValue> Defaults,
-    string? Check,
-    string? Apply,
-    string? Revert);
-
 public sealed record InstallEntry(
     string? Method,
     string? Run,
@@ -78,24 +71,6 @@ public sealed record ToolSpec(
     IReadOnlyList<string> When,
     ShellSpec? Shell);
 
-public sealed record StepSpec(
-    string? Use,
-    string? Check,
-    string? Run,
-    string? Revert,
-    IReadOnlyDictionary<string, CatalogValue> Params);
-
-public sealed record ConfigSpec(
-    string? Desc,
-    string? Category,
-    IReadOnlyList<string> Depends,
-    IReadOnlyList<string> When,
-    ScopeSpec? Scope,
-    IReadOnlyList<StepSpec> Steps,
-    string? Check,
-    string? Apply,
-    string? Revert);
-
 public sealed record BundleSpec(
     string? Name,
     string? Desc,
@@ -107,9 +82,7 @@ public sealed record CatalogDocument(
     string? MinEngineVersion,
     EnvSettings Env,
     IReadOnlyDictionary<string, MethodSpec> Methods,
-    IReadOnlyDictionary<string, ActionSpec> Actions,
     IReadOnlyDictionary<string, ToolSpec> Tools,
-    IReadOnlyDictionary<string, ConfigSpec> Configs,
     IReadOnlyDictionary<string, BundleSpec> Bundles)
 {
     public IReadOnlyList<string> ExpandBundle(string bundleId)
@@ -163,11 +136,6 @@ public sealed record CatalogDocument(
                     foreach (var dep in entry.Depends)
                         Walk(dep);
                 }
-            }
-            else if (Configs.TryGetValue(current, out var cfg))
-            {
-                foreach (var dep in cfg.Depends)
-                    Walk(dep);
             }
         }
         Walk(id);

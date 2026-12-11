@@ -2,55 +2,10 @@ using System.Text.Json.Serialization;
 
 namespace Dsh.Software;
 
-public enum SoftwareLabel
-{
-    Installed,
-    Outdated,
-    Applied,
-    Missing,
-    New,
-    Available,
-    Failed,
-    Drifted,
-    NotApplicable,
-}
-
-public enum SoftwareOwnership
-{
-    Managed,
-    Adoptable,
-    External,
-}
-
-public enum SoftwareItemKind
-{
-    Tool,
-    Config,
-}
-
-public enum SoftwarePlanAction
-{
-    Install,
-    Update,
-    Apply,
-    Revert,
-}
-
 public enum NativeStepKind
 {
     None,
     FetchRelease,
-    FsWrite,
-    FsBlock,
-    FsBlockRemove,
-    FsJsonSet,
-    FsYamlSet,
-    FsIniSet,
-    FsLine,
-    FsLink,
-    FsKeep,
-    FsRestore,
-    AptRefresh,
 }
 
 public sealed record NativeStepSpec(
@@ -89,12 +44,8 @@ public sealed record SoftwarePlanStep(
     string Label,
     string? Cmd = null,
     string? CheckCmd = null,
-    string? OnlyIfCmd = null,
     string? StepKey = null,
-    bool AsRoot = false,
-    NativeStepSpec? NativeCheck = null,
-    NativeStepSpec? NativeApply = null,
-    NativeStepSpec? NativeRevert = null);
+    NativeStepSpec? NativeApply = null);
 
 public sealed record SoftwarePlanUnit(
     string Id,
@@ -122,7 +73,8 @@ public sealed record SoftwarePlan(
     IReadOnlyList<SoftwarePlanUnit> Units,
     IReadOnlyList<SoftwareSkippedItem> Skipped,
     [property: JsonPropertyName("needs_sudo")] bool NeedsSudo,
-    [property: JsonPropertyName("low_space")] IReadOnlyList<SoftwareLowSpace>? LowSpace = null);
+    [property: JsonPropertyName("low_space")] IReadOnlyList<SoftwareLowSpace>? LowSpace = null,
+    [property: JsonPropertyName("plan_id")] string? PlanId = null);
 
 public sealed record SoftwareFactsSnapshot(
     string Os,
@@ -156,7 +108,6 @@ public sealed record SoftwareCatalogBundle(
 
 public sealed record SoftwareCatalogSummary(
     IReadOnlyDictionary<string, SoftwareCatalogItem>? Tools = null,
-    IReadOnlyDictionary<string, SoftwareCatalogItem>? Configs = null,
     IReadOnlyDictionary<string, SoftwareCatalogBundle>? Bundles = null);
 
 public sealed record SoftwareProbeOut(
@@ -204,15 +155,10 @@ public sealed record SoftwareSnapshotItem(
     SoftwareItemStatus Status,
     string? Description,
     IReadOnlyList<string> Bundles,
-    bool IsRecommended);
+    [property: JsonPropertyName("recommended")] bool IsRecommended);
 
 public sealed record SoftwareSnapshot(
     bool Available,
     bool PlatformSupported,
     string EngineVersion,
     IReadOnlyList<SoftwareSnapshotItem> Items);
-
-public sealed class SoftwareCommandException(string code, string message) : Exception(message)
-{
-    public string Code { get; } = code;
-}

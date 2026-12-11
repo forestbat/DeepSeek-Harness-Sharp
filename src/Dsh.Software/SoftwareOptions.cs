@@ -22,9 +22,6 @@ public sealed record SoftwareOptions
     [DshPluginSettings(Name = "jobs")]
     public int? Jobs { get; init; }
 
-    [DshPluginSettings(Name = "stateDirectory")]
-    public string? StateDirectory { get; init; }
-
     [DshPluginSettings(Name = "userMode")]
     public bool UserMode { get; init; } = true;
 }

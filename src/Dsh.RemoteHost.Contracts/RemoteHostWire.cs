@@ -221,7 +221,8 @@ public sealed record RemoteAgentCatalogEntry(
     bool RequiresCommand,
     string? InteractivePath = null,
     string? AcpPath = null,
-    string? Version = null);
+    string? Version = null,
+    string? SoftwareItemId = null);
 
 /** Executable plus arguments for a user-defined agent; an argument equal to "{prompt}" is replaced by the initial prompt. */
 public sealed record RemoteAgentCommand(string Executable, IReadOnlyList<string> Arguments);
@@ -577,16 +578,19 @@ public sealed record RemoteSoftwarePlanUnit(
     string Scope,
     IReadOnlyList<RemoteSoftwarePlanStep> Steps,
     IReadOnlyList<string> Dependencies,
-    string Reason);
+    string Reason,
+    string? EntryKey = null,
+    string? RouteId = null);
 
 public sealed record RemoteSoftwareSkippedItem(string Id, string Reason);
 
 public sealed record RemoteSoftwarePlan(
     IReadOnlyList<RemoteSoftwarePlanUnit> Units,
     IReadOnlyList<RemoteSoftwareSkippedItem> Skipped,
-    bool NeedsSudo);
+    bool NeedsSudo,
+    string? PlanId = null);
 
-public sealed record RemoteSoftwareRunRequest(string RunId, string Operation, IReadOnlyList<string> Items, bool Force = false);
+public sealed record RemoteSoftwareRunRequest(string RunId, string Operation, IReadOnlyList<string> Items, bool Force = false, string? PlanId = null);
 
 public sealed record RemoteSoftwareRunResult(string RunId, bool Succeeded, int Ok, int Total, int Failed, int SkippedCount);
 

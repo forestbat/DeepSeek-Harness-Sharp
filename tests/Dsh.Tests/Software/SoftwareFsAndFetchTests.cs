@@ -3,16 +3,15 @@ using System.IO.Compression;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
-using Dsh.Software;
+using Dsh.Agent;
 using Dsh.Software.Engine;
 using Dsh.Software.Execution;
 using Dsh.Software.Platform;
-using Dsh.Software.Serialization;
 using Dsh.Software.Storage;
 
 namespace Dsh.Tests;
 
-/** Tests native SoftwareFs mutations/rollbacks and ReleaseFetcher checksum/extraction verification. */
+/** Tests streaming archive extraction, checksum verification, and permission-preserving file writes. */
 public sealed class SoftwareFsAndFetchTests : IDisposable
 {
     private readonly string _root = TempTree.CreateDirectory("software-fs-fetch");
@@ -20,61 +19,36 @@ public sealed class SoftwareFsAndFetchTests : IDisposable
     public void Dispose() => TempTree.Delete(_root);
 
     [Fact]
-    public void SoftwareFs_HandlesBlockIniJsonYamlLineKeepAndPerKeyRestore()
+    public void SoftwareFileWriter_PreservesExistingPermissionsOnAtomicUpdate()
     {
-        var backups = Path.Combine(_root, "backups");
-        var home = Path.Combine(_root, "home");
-        Directory.CreateDirectory(home);
-        var fs = new SoftwareFs(backups, home);
+        var target = Path.Combine(_root, "sample.conf");
+        SoftwareFileWriter.AtomicWriteText(
+            target,
+            "first=1\n",
+            OperatingSystem.IsWindows() ? null : UnixFileMode.UserRead | UnixFileMode.UserWrite);
 
-        // Block add & remove
-        var rcPath = Path.Combine(home, ".zshrc");
-        File.WriteAllText(rcPath, "export EXISTING=1\n");
-        fs.Block(rcPath, "demo", "#", "alias ll='ls -la'");
-        Assert.True(fs.CheckBlock(rcPath, "demo", "#", "alias ll='ls -la'"));
-        fs.RemoveBlock(rcPath, "demo", "#");
-        Assert.Equal("export EXISTING=1\n", File.ReadAllText(rcPath));
+        if (!OperatingSystem.IsWindows())
+        {
+            var initialMode = File.GetUnixFileMode(target);
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, initialMode);
+        }
 
-        // INI set & per-key restore
-        var iniPath = Path.Combine(home, ".gitconfig");
-        File.WriteAllText(iniPath, "[alias]\n\tst = status\n");
-        fs.IniSet(iniPath, "alias", "lsd", "log --oneline");
-        Assert.True(fs.CheckIniSet(iniPath, "alias", "lsd", "log --oneline"));
-        fs.Restore(iniPath, "alias.lsd");
-        Assert.False(fs.CheckIniSet(iniPath, "alias", "lsd", "log --oneline"));
-        Assert.Contains("st = status", File.ReadAllText(iniPath), StringComparison.Ordinal);
+        SoftwareFileWriter.AtomicWriteText(target, "second=2\n");
+        Assert.Equal("second=2\n", File.ReadAllText(target));
 
-        // JSON set & restore
-        var jsonPath = Path.Combine(home, "config.json");
-        File.WriteAllText(jsonPath, """{"keep":true,"section":{"flag":false}}""");
-        fs.JsonSet(jsonPath, "section.flag", new CatalogBoolValue(true));
-        Assert.True(fs.CheckJsonSet(jsonPath, "section.flag", new CatalogBoolValue(true)));
-        Assert.True(fs.CheckJsonSet(jsonPath, "keep", new CatalogBoolValue(true)));
-        fs.Restore(jsonPath, "section.flag");
-        Assert.True(fs.CheckJsonSet(jsonPath, "section.flag", new CatalogBoolValue(false)));
-
-        // YAML set & restore
-        var yamlPath = Path.Combine(home, "config.yaml");
-        File.WriteAllText(yamlPath, "section:\n  flag: false\n  keep: 42\n");
-        fs.YamlSet(yamlPath, "section.flag", new CatalogBoolValue(true));
-        Assert.True(fs.CheckYamlSet(yamlPath, "section.flag", new CatalogBoolValue(true)));
-        Assert.True(fs.CheckYamlSet(yamlPath, "section.keep", new CatalogIntValue(42)));
-        fs.Restore(yamlPath, "section.flag");
-        Assert.True(fs.CheckYamlSet(yamlPath, "section.flag", new CatalogBoolValue(false)));
-
-        // Line set & keep/whole restore
-        var kdlPath = Path.Combine(home, "config.kdl");
-        File.WriteAllText(kdlPath, "theme \"light\"\n");
-        fs.Keep(kdlPath);
-        File.WriteAllText(kdlPath, "theme \"dark\"\n");
-        fs.Restore(kdlPath);
-        Assert.Equal("theme \"light\"\n", File.ReadAllText(kdlPath));
+        if (!OperatingSystem.IsWindows())
+        {
+            var updatedMode = File.GetUnixFileMode(target);
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, updatedMode);
+        }
     }
 
     [Fact]
-    public async Task ReleaseFetcher_VerifiesSha256AndExtractsShallowestTarGzAndZip()
+    public async Task ReleaseFetcher_VerifiesSha256AndStreamsShallowestTarGzAndZip()
     {
-        var tarPayload = CreateTarGz("nested/deep/demo", "ignore-me"u8.ToArray(), "demo-v1/demo", "real-binary-content"u8.ToArray());
+        var largePayload = new byte[128 * 1024];
+        Random.Shared.NextBytes(largePayload);
+        var tarPayload = CreateTarGz("nested/deep/demo", "ignore-me"u8.ToArray(), "demo-v1/demo", largePayload);
         var tarHash = Convert.ToHexStringLower(SHA256.HashData(tarPayload));
         var zipPayload = CreateZip("win/demo.exe", "windows-binary"u8.ToArray());
         var zipHash = Convert.ToHexStringLower(SHA256.HashData(zipPayload));
@@ -115,7 +89,8 @@ public sealed class SoftwareFsAndFetchTests : IDisposable
         var installedLinux = await ReleaseFetcher.FetchAndInstallAsync(
             "org/demo", ["demo-linux-*.tar.gz"], ["demo"], linuxBinDir, Path.Combine(_root, "tmp"), linuxFacts, runner, null, TestContext.Current.CancellationToken);
         var placedLinux = Assert.Single(installedLinux);
-        Assert.Equal("real-binary-content", File.ReadAllText(placedLinux));
+        Assert.Equal(largePayload, File.ReadAllBytes(placedLinux));
+        Assert.Empty(Directory.GetFiles(linuxBinDir, ".extract-*"));
 
         var winFacts = linuxFacts with { Os = "windows", DistroId = "windows", DistroName = "Windows", Families = ["windows"] };
         var winBinDir = Path.Combine(_root, "win-bin");
@@ -167,7 +142,7 @@ public sealed class SoftwareFsAndFetchTests : IDisposable
         public int RecommendedConcurrency(int requestedJobs) => requestedJobs;
         public Task<CommandOutput> CaptureAsync(string command, SoftwareFacts facts, string effectivePath, TimeSpan timeout, CancellationToken cancellationToken)
             => Task.FromResult(new CommandOutput(0, "", ""));
-        public Task<int> StreamAsync(string command, SoftwareFacts facts, string effectivePath, string workingDirectory, TimeSpan timeout, Action<string> onLine, CancellationToken cancellationToken)
+        public Task<int> StreamAsync(string command, SoftwareFacts facts, string effectivePath, string workingDirectory, TimeSpan timeout, Action<string> onLine, CancellationToken cancellationToken, ToolRunContext? runContext = null)
             => Task.FromResult(0);
         public Task<HttpQueryResult> HttpGetAsync(string url, CancellationToken cancellationToken)
         {

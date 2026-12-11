@@ -132,26 +132,14 @@ public sealed class GuiWorkbench : INotifyPropertyChanged, IDisposable
      * The Machines page ID is reserved for the host.
      * Dispose the returned handle to remove the registration.
      */
-    public IDisposable RegisterPage(string id, string label, Func<WorkspacePageContext, object> factory, Geometry? icon = null)
+    public IDisposable RegisterPage(string id, string label, Func<WorkspacePageContext, object> factory, Func<Geometry?>? iconFactory = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
         if (id == WorkspacePages.Machines)
             throw new ArgumentException($"The workspace page ID '{id}' is reserved for the built-in Machines page.", nameof(id));
         ArgumentException.ThrowIfNullOrWhiteSpace(label);
         ArgumentNullException.ThrowIfNull(factory);
-        return Register(_pages, id, new PageRegistration(id, label, icon, null, factory));
-    }
-
-    /** Registers or replaces a navigation page with a SVG path icon parsed on the UI thread when applied. */
-    public IDisposable RegisterPage(string id, string label, Func<WorkspacePageContext, object> factory, string iconPathData)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(id);
-        if (id == WorkspacePages.Machines)
-            throw new ArgumentException($"The workspace page ID '{id}' is reserved for the built-in Machines page.", nameof(id));
-        ArgumentException.ThrowIfNullOrWhiteSpace(label);
-        ArgumentNullException.ThrowIfNull(factory);
-        ArgumentException.ThrowIfNullOrWhiteSpace(iconPathData);
-        return Register(_pages, id, new PageRegistration(id, label, null, iconPathData, factory));
+        return Register(_pages, id, new PageRegistration(id, label, iconFactory, factory));
     }
 
     /** Registers or replaces a control in the top workspace bar; disposing detaches and scrubs it. */
@@ -440,9 +428,7 @@ public sealed class GuiWorkbench : INotifyPropertyChanged, IDisposable
             var previous = _appliedPages.GetValueOrDefault(registration.Id);
             if (ReferenceEquals(previous.Registration, registration))
                 continue;
-            var icon = registration.Icon
-                ?? (registration.IconPathData is { } path ? StreamGeometry.Parse(path) : DefaultIcon());
-            var entry = new WorkspacePageEntry(registration.Id, registration.Label, icon, registration.Invoke)
+            var entry = new WorkspacePageEntry(registration.Id, registration.Label, registration.CreateIcon() ?? DefaultIcon(), registration.Invoke)
             {
                 DetachContent = DetachPageContent,
             };
@@ -697,18 +683,22 @@ public sealed class GuiWorkbench : INotifyPropertyChanged, IDisposable
         public abstract void Detach();
     }
 
-    private sealed class PageRegistration(string id, string label, Geometry? icon, string? iconPathData, Func<WorkspacePageContext, object> factory)
+    private sealed class PageRegistration(string id, string label, Func<Geometry?>? iconFactory, Func<WorkspacePageContext, object> factory)
         : Registration
     {
+        private Func<Geometry?>? _iconFactory = iconFactory;
         private Func<WorkspacePageContext, object>? _factory = factory;
 
         public string Id { get; } = id;
         public string Label { get; } = label;
-        public Geometry? Icon { get; } = icon;
-        public string? IconPathData { get; } = iconPathData;
 
+        public Geometry? CreateIcon() => Volatile.Read(ref _iconFactory)?.Invoke();
         public object? Invoke(WorkspacePageContext context) => Volatile.Read(ref _factory)?.Invoke(context);
-        public override void Detach() => Volatile.Write(ref _factory, null);
+        public override void Detach()
+        {
+            Volatile.Write(ref _iconFactory, null);
+            Volatile.Write(ref _factory, null);
+        }
     }
 
     private sealed class SlotRegistration<TContext>(string id, string? title, Func<TContext, Control> factory) : Registration

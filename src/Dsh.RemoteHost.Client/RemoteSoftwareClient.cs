@@ -30,13 +30,14 @@ public sealed class RemoteSoftwareClient : IWorkspaceSoftware
         IReadOnlyList<string> items,
         bool force = false,
         Action<RemoteSoftwareEvent>? onEvent = null,
+        string? planId = null,
         CancellationToken cancellationToken = default)
     {
         if (onEvent is not null)
             _listeners[runId] = onEvent;
         try
         {
-            return await _rpc.RunAsync(new RemoteSoftwareRunRequest(runId, operation, items, force), cancellationToken).ConfigureAwait(false);
+            return await _rpc.RunAsync(new RemoteSoftwareRunRequest(runId, operation, items, force, planId), cancellationToken).ConfigureAwait(false);
         }
         finally
         {

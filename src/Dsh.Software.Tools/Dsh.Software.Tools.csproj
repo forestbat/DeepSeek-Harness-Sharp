@@ -16,6 +16,7 @@
     <ProjectReference Include="..\Dsh.Plugins.Abstractions\Dsh.Plugins.Abstractions.csproj" />
     <ProjectReference Include="..\Dsh.Runtime\Dsh.Runtime.csproj" />
     <ProjectReference Include="..\Dsh.Software\Dsh.Software.csproj" />
+    <ProjectReference Include="..\Dsh.Subprocess\Dsh.Subprocess.csproj" />
     <InternalsVisibleTo Include="Dsh.Tests" />
   </ItemGroup>
 

@@ -4,7 +4,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Dsh.Agent\Dsh.Agent.csproj" />
-    <ProjectReference Include="..\Dsh.Software\Dsh.Software.csproj" />
     <ProjectReference Include="..\Dsh.Sdk\Dsh.Sdk.csproj" />
     <ProjectReference Include="..\Dsh.SessionQuery\Dsh.SessionQuery.csproj" />
     <ProjectReference Include="..\Dsh.RemoteHost.Contracts\Dsh.RemoteHost.Contracts.csproj" />

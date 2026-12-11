@@ -1,4 +1,4 @@
-# Language toolchains, .NET/NuGet ecosystem, and runtime package managers.
+# User-scope language toolchains, .NET global tools, and runtime package managers.
 
 tools:
   dotnet-sdk:
@@ -8,14 +8,10 @@ tools:
       cmd: "dotnet --version"
       version: '(\S+)'
     install:
-      - { method: winget, package: Microsoft.DotNet.SDK.10, depends: ["winget"] }
-      - { method: scoop, package: dotnet-sdk, depends: ["scoop"] }
-      - { method: choco, package: dotnet-sdk, depends: ["choco"] }
-      - { method: brew, package: dotnet-sdk, depends: ["homebrew"] }
-      - { method: pacman, package: dotnet-sdk }
+      - { method: scoop, package: dotnet-sdk }
+      - { method: brew, package: dotnet-sdk }
       - run: "curl -fsSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel LTS"
-        when: ["!os:windows"]
-        depends: ["curl"]
+        when: ["!os:windows", "has:curl"]
         latest:
           http: "https://builds.dotnet.microsoft.com/dotnet/Sdk/LTS/latest.version"
           regex: '(\S+)'
@@ -28,18 +24,6 @@ tools:
       path: ["~/.dotnet", "~/.dotnet/tools"]
       env:
         DOTNET_ROOT: "~/.dotnet"
-
-  nuget:
-    desc: "NuGet package manager CLI (.NET & NuGet)"
-    detect:
-      cmd: "nuget help"
-      version: 'NuGet Version:\s*(\S+)'
-    install:
-      - { method: brew, package: nuget, depends: ["homebrew"] }
-      - { method: winget, package: Microsoft.NuGet, depends: ["winget"] }
-      - { method: scoop, package: nuget, depends: ["scoop"] }
-      - { method: choco, package: nuget.commandline, depends: ["choco"] }
-      - { method: apt, package: nuget }
 
   csharpier:
     desc: "Opinionated C# code formatter (.NET global tool via NuGet)"
@@ -78,14 +62,12 @@ tools:
       - method: script
         url: "https://sh.rustup.rs"
         args: ["-y", "--no-modify-path"]
-        depends: ["curl"]
         update: "rustup update"
         latest:
           cmd: "rustup check || [ $? -eq 100 ]"
           regex: '(?m)^stable-\S+ - (?:update available: \S+ \([^)]*\) -> |up to date: )(\S+)'
-      - { method: winget, package: Rustlang.Rustup, depends: ["winget"], update: "rustup update" }
-      - { method: scoop, package: rustup, depends: ["scoop"], update: "rustup update" }
-      - { method: choco, package: rustup.install, depends: ["choco"], update: "rustup update" }
+      - { method: winget, package: Rustlang.Rustup, update: "rustup update" }
+      - { method: scoop, package: rustup, update: "rustup update" }
     shell:
       path: ["~/.cargo/bin"]
 
@@ -95,15 +77,14 @@ tools:
     detect:
       cmd: "cargo-binstall -V"
     install:
-      - { method: brew, package: cargo-binstall, depends: ["homebrew"] }
+      - { method: brew, package: cargo-binstall }
       - run: "curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash"
-        when: ["!os:windows"]
-        depends: ["curl"]
+        when: ["!os:windows", "has:curl"]
         update: "cargo binstall -y --force cargo-binstall"
         latest:
           http: "https://crates.io/api/v1/crates/cargo-binstall"
           json: "crate.max_stable_version"
-      - { method: scoop, package: cargo-binstall, depends: ["scoop"] }
+      - { method: scoop, package: cargo-binstall }
       - method: github-release
         repo: "cargo-bins/cargo-binstall"
         when: ["os:windows"]
@@ -123,14 +104,12 @@ tools:
       version: 'go(\d\S*)'
     install:
       - run: 'v=$(curl -fsSL ''https://go.dev/VERSION?m=text'' | sed -n 1p) && o=$(uname -s | tr ''[:upper:]'' ''[:lower:]'') && a=$(uname -m | sed ''s/x86_64/amd64/;s/aarch64/arm64/'') && curl -fsSL "https://go.dev/dl/$v.$o-$a.tar.gz" -o go.tar.gz && rm -rf "$HOME/.go.tmp" "$HOME/.go.prev" && mkdir -p "$HOME/.go.tmp" && tar -C "$HOME/.go.tmp" --strip-components=1 -xzf go.tar.gz && GOROOT="$HOME/.go.tmp" "$HOME/.go.tmp/bin/go" version && { [ ! -e "$HOME/.go" ] || mv "$HOME/.go" "$HOME/.go.prev"; } && { mv "$HOME/.go.tmp" "$HOME/.go" || { mv "$HOME/.go.prev" "$HOME/.go"; false; }; } && rm -rf "$HOME/.go.prev"'
-        when: ["!os:windows"]
-        depends: ["curl"]
+        when: ["!os:windows", "has:curl"]
         latest:
           http: "https://go.dev/VERSION?m=text"
           regex: 'go(\d\S*)'
-      - { method: winget, package: GoLang.Go, depends: ["winget"] }
-      - { method: scoop, package: go, depends: ["scoop"] }
-      - { method: choco, package: golang, depends: ["choco"] }
+      - { method: winget, package: GoLang.Go }
+      - { method: scoop, package: go }
     shell:
       path: ["~/.go/bin", "~/go/bin"]
 
@@ -140,40 +119,26 @@ tools:
       cmd: "fnm --version"
       version: 'fnm (\S+)'
     install:
-      - { method: brew, package: fnm, depends: ["homebrew"] }
+      - { method: brew, package: fnm }
       - method: script
         url: "https://fnm.vercel.app/install"
+        when: ["has:unzip"]
         shell: "bash"
         args: ["--skip-shell"]
-        depends: ["unzip", "curl"]
         latest:
           http: "https://api.github.com/repos/Schniz/fnm/releases/latest"
           json: "tag_name"
-      - { method: winget, package: Schniz.fnm, depends: ["winget"] }
-      - { method: scoop, package: fnm, depends: ["scoop"] }
-      - { method: choco, package: fnm, depends: ["choco"] }
+      - { method: winget, package: Schniz.fnm }
+      - { method: scoop, package: fnm }
     shell:
       path: ["~/.local/share/fnm"]
       env:
         FNM_PATH: "~/.local/share/fnm"
 
-  libatomic:
-    when: ["os:linux"]
-    desc: "GNU atomic operations library (Node.js 25+ links against it)"
-    bins: []
-    detect:
-      cmd: 'PATH="$PATH:/sbin:/usr/sbin" ldconfig -p | grep -F libatomic.so.1 >/dev/null'
-    install:
-      - { method: apt, package: libatomic1 }
-      - { method: dnf, package: libatomic }
-      - { method: pacman, package: gcc-libs }
-      - { method: zypper, package: libatomic1 }
-
   nodejs:
     desc: "Node.js LTS"
     bin: node
     bins: ["node", "npm"]
-    depends: ["libatomic"]
     detect:
       cmd: "node --version"
       version: 'v(\S+)'
@@ -184,9 +149,8 @@ tools:
         latest:
           cmd: "fnm ls-remote --lts | tail -n 1"
           regex: 'v(\d\S*)'
-      - { method: winget, package: OpenJS.NodeJS.LTS, depends: ["winget"] }
-      - { method: scoop, package: nodejs-lts, depends: ["scoop"] }
-      - { method: choco, package: nodejs-lts, depends: ["choco"] }
+      - { method: winget, package: OpenJS.NodeJS.LTS }
+      - { method: scoop, package: nodejs-lts }
 
   pipx:
     desc: "Install Python applications in isolated environments"
@@ -194,29 +158,24 @@ tools:
       cmd: "pipx --version"
       version: '(\S+)'
     install:
-      - { method: brew, package: pipx, depends: ["homebrew"] }
-      - { method: apt, package: pipx }
-      - { method: dnf, package: pipx }
-      - { method: pacman, package: python-pipx }
+      - { method: brew, package: pipx }
       - run: "python3 -m pip install --user pipx || python3 -m pip install --user --break-system-packages pipx"
-        when: ["!os:windows"]
+        when: ["!os:windows", "has:python3"]
         update: "python3 -m pip install --user --upgrade pipx || python3 -m pip install --user --upgrade --break-system-packages pipx"
-        depends: ["python3"]
         latest:
           http: "https://pypi.org/pypi/pipx/json"
           json: "info.version"
-      - { method: scoop, package: pipx, depends: ["scoop"] }
-      - { method: winget, package: pypa.pipx, depends: ["winget"] }
+      - { method: scoop, package: pipx }
+      - { method: winget, package: pypa.pipx }
 
   uv:
     desc: "Fast Python package and project manager"
     bins: ["uv", "uvx"]
     install:
-      - { method: brew, package: uv, depends: ["homebrew"] }
+      - { method: brew, package: uv }
       - { method: pipx, package: uv, depends: ["pipx"], when: ["!os:windows"] }
-      - { method: winget, package: astral-sh.uv, depends: ["winget"] }
-      - { method: scoop, package: uv, depends: ["scoop"] }
-      - { method: choco, package: uv, depends: ["choco"] }
+      - { method: winget, package: astral-sh.uv }
+      - { method: scoop, package: uv }
       - method: github-release
         repo: "astral-sh/uv"
         bins: ["uv", "uvx"]
@@ -233,14 +192,13 @@ tools:
       version: 'pixi (\S+)'
     install:
       - run: "curl -fsSL https://pixi.sh/install.sh | PIXI_NO_PATH_UPDATE=1 bash"
-        when: ["!os:windows"]
-        depends: ["curl"]
+        when: ["!os:windows", "has:curl"]
         update: "pixi self-update"
         latest:
           http: "https://api.github.com/repos/prefix-dev/pixi/releases/latest"
           json: "tag_name"
-      - { method: winget, package: prefix-dev.pixi, depends: ["winget"], update: "pixi self-update" }
-      - { method: scoop, package: pixi, depends: ["scoop"], update: "pixi self-update" }
+      - { method: winget, package: prefix-dev.pixi, update: "pixi self-update" }
+      - { method: scoop, package: pixi, update: "pixi self-update" }
     shell:
       path: ["~/.pixi/bin"]
 
@@ -252,15 +210,13 @@ tools:
       version: '(\S+)'
     install:
       - run: "curl -fsSL https://bun.sh/install | SHELL=/bin/sh bash"
-        when: ["!os:windows"]
-        depends: ["unzip", "curl"]
+        when: ["!os:windows", "has:curl", "has:unzip"]
         update: "bun upgrade"
         latest:
           http: "https://api.github.com/repos/oven-sh/bun/releases/latest"
           json: "tag_name"
-      - { method: winget, package: Oven-sh.Bun, depends: ["winget"], update: "bun upgrade" }
-      - { method: scoop, package: bun, depends: ["scoop"], update: "bun upgrade" }
-      - { method: choco, package: bun, depends: ["choco"], update: "bun upgrade" }
+      - { method: winget, package: Oven-sh.Bun, update: "bun upgrade" }
+      - { method: scoop, package: bun, update: "bun upgrade" }
       - method: github-release
         repo: "oven-sh/bun"
         bins: ["bun"]
@@ -271,24 +227,3 @@ tools:
       path: ["~/.bun/bin"]
       env:
         BUN_INSTALL: "~/.bun"
-
-bundles:
-  toolchains:
-    name: "Toolchains"
-    desc: ".NET, NuGet, Rust, Go, Node.js, Python and JavaScript toolchains"
-    items:
-      - "dotnet-sdk"
-      - "nuget"
-      - "csharpier"
-      - "dotnet-script"
-      - "dotnet-outdated"
-      - "rust-toolchain"
-      - "cargo-binstall"
-      - "go"
-      - "fnm"
-      - "libatomic"
-      - "nodejs"
-      - "pipx"
-      - "uv"
-      - "pixi"
-      - "bun"

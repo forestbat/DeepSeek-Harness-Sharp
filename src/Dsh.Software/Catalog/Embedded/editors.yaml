@@ -8,13 +8,11 @@ tools:
       cmd: "nvim --version"
       version: 'NVIM v(\S+)'
     install:
-      - { method: brew, package: neovim, depends: ["homebrew"] }
-      - { method: winget, package: Neovim.Neovim, depends: ["winget"] }
-      - { method: scoop, package: neovim, depends: ["scoop"] }
-      - { method: choco, package: neovim, depends: ["choco"] }
+      - { method: brew, package: neovim }
+      - { method: winget, package: Neovim.Neovim }
+      - { method: scoop, package: neovim }
       - run: 'a=$(uname -m | sed s/aarch64/arm64/) && curl -fsSL "https://github.com/neovim/neovim/releases/latest/download/nvim-linux-$a.tar.gz" | tar -xz && rm -rf "$HOME/.nvim" && mv "nvim-linux-$a" "$HOME/.nvim" && mkdir -p {bin_dir} && ln -sf "$HOME/.nvim/bin/nvim" {bin_dir}/nvim'
-        when: ["os:linux"]
-        depends: ["curl"]
+        when: ["os:linux", "has:curl"]
         latest:
           http: "https://api.github.com/repos/neovim/neovim/releases/latest"
           json: "tag_name"
@@ -27,19 +25,11 @@ tools:
       cmd: "texlab --version"
       version: 'texlab (\S+)'
     install:
-      - { method: brew, package: texlab, depends: ["homebrew"] }
-      - { method: scoop, package: texlab, depends: ["scoop"] }
+      - { method: brew, package: texlab }
+      - { method: scoop, package: texlab }
       - method: github-release
         repo: "latex-lsp/texlab"
         asset:
           x86_64: "texlab-x86_64-linux.tar.gz"
           windows-x86_64: "texlab-x86_64-windows.zip"
       - { method: cargo, package: texlab, depends: ["cargo-binstall"], portable: true }
-
-bundles:
-  editors:
-    name: "Editors"
-    desc: "Neovim and language servers"
-    items:
-      - "neovim"
-      - "texlab"

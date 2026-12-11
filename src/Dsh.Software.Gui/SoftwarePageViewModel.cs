@@ -337,13 +337,16 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
             }
 
             Dispatch(() => StatusMessage = $"正在执行 {operation}（共 {plan.Units.Count} 项）…");
-            var result = await host.Software.RunAsync(
+            var result = await RemoteSoftwareOperations.RunWithProgressAsync(
+                host.Software,
                 runId,
                 operation,
                 items,
-                force,
-                ev => AppendLog(FormatEventLine(ev)),
-                linked.Token);
+                postStatus: text => Dispatch(() => StatusMessage = text),
+                appendLog: AppendLog,
+                force: force,
+                planId: plan.PlanId,
+                cancellationToken: linked.Token);
 
             Dispatch(() => StatusMessage = result.Succeeded
                 ? $"{operation} 完成：成功 {result.Ok}/{result.Total}。"
@@ -381,16 +384,6 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
             OnPropertyChanged(nameof(LogText));
         });
     }
-
-    private static string? FormatEventLine(RemoteSoftwareEvent ev) => ev.Event switch
-    {
-        "unit_start" => $"==> {ev.Action ?? "run"} {ev.Id} ({ev.Via ?? "-"}, {ev.Scope ?? "-"})",
-        "line" => ev.Line,
-        "unit_done" => $"<== {ev.Id}: {ev.Outcome} ({ev.Version ?? ev.Error ?? "done"})",
-        "error" => $"ERROR [{ev.Code}]: {ev.Message}",
-        "summary" => $"Finished: {ev.Ok}/{ev.Total} ok",
-        _ => ev.Message ?? ev.Line,
-    };
 
     private void SetUnsupportedHost(string machine)
         => Dispatch(() =>

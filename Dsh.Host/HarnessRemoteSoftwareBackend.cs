@@ -31,7 +31,8 @@ internal sealed class HarnessRemoteSoftwareBackend(SoftwareService service) : IR
         IReadOnlyList<string> items,
         bool force,
         Action<RemoteSoftwareEvent>? onEvent,
-        CancellationToken cancellationToken)
+        string? planId = null,
+        CancellationToken cancellationToken = default)
     {
         var summary = await service.RunAsync(
             runId,
@@ -39,6 +40,7 @@ internal sealed class HarnessRemoteSoftwareBackend(SoftwareService service) : IR
             items,
             force,
             onEvent is null ? null : ev => onEvent(MapEvent(runId, ev)),
+            planId,
             cancellationToken).ConfigureAwait(false);
         return new RemoteSoftwareRunResult(runId, summary.Succeeded, summary.Ok, summary.Total, summary.Failed, 0);
     }
@@ -90,9 +92,12 @@ internal sealed class HarnessRemoteSoftwareBackend(SoftwareService service) : IR
                 unit.Scope,
                 [.. unit.Steps.Select(step => new RemoteSoftwarePlanStep(step.Label, step.Cmd))],
                 unit.Deps,
-                unit.Reason))],
+                unit.Reason,
+                unit.EntryKey,
+                unit.RouteId))],
             [.. plan.Skipped.Select(skip => new RemoteSoftwareSkippedItem(skip.Id, skip.Reason))],
-            plan.NeedsSudo);
+            plan.NeedsSudo,
+            plan.PlanId);
 
     private static RemoteSoftwareEvent MapEvent(string runId, SoftwareRunEvent ev)
         => new(

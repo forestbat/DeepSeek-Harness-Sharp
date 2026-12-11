@@ -50,7 +50,7 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
         var softwareService = app.Ctx.Get<SoftwareService>(SoftwareService.ServiceName, false);
         if (softwareService is null)
         {
-            _ownedSoftware = new SoftwareService(app.Home, new SoftwareOptions(), app.Ctx.GetProp(OutboundProxy.PropName) as OutboundProxy);
+            _ownedSoftware = new SoftwareService(app.Home, new SoftwareOptions(), app.Ctx);
             softwareService = _ownedSoftware;
         }
         Software = new HarnessRemoteSoftwareBackend(softwareService);

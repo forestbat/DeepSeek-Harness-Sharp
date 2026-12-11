@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -17,14 +18,26 @@ public enum LatestFetchMode
 
 public sealed record LatestOutcome(string? Version = null, string? Error = null);
 
-/** Probes installed tools/configs, runs deduplicated installed/latest queries, and computes snapshot statuses. */
-public static class SoftwareStatusProbe
+public sealed record ToolProbeResult(
+    bool Present,
+    string? Version,
+    string? Path,
+    string? ProbeCommand = null,
+    int ProbeExitCode = 0,
+    string? ProbeOutput = null);
+
+/** Probes installed tools cleanly, caches compiled regex patterns, and resolves latest versions. */
+public static partial class SoftwareStatusProbe
 {
+    private const int MaxCompiledRegexCache = 256;
     private static readonly TimeSpan DetectTimeout = TimeSpan.FromSeconds(8);
     private static readonly TimeSpan QueryTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan LatestSuccessTtl = TimeSpan.FromHours(6);
     private static readonly TimeSpan LatestErrorTtl = TimeSpan.FromMinutes(30);
-    private static readonly Regex DefaultVersionRegex = new(@"(\d+\.\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.-]+)?)", RegexOptions.Compiled);
+    private static readonly ConcurrentDictionary<string, Regex> RegexCache = new(StringComparer.Ordinal);
+
+    [GeneratedRegex(@"(\d+\.\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.-]+)?)")]
+    private static partial Regex DefaultVersionRegex();
 
     public static readonly IReadOnlySet<string> PackageMethods = new HashSet<string>(StringComparer.Ordinal)
     {
@@ -40,28 +53,24 @@ public static class SoftwareStatusProbe
         SoftwareFacts facts,
         string effectivePath,
         ISoftwareCommandRunner runner,
-        SoftwareFs fs,
         LatestFetchMode latestMode,
         SoftwareStateStore? stateStore,
         int concurrency,
         CancellationToken cancellationToken,
-        IReadOnlySet<string>? itemFilter = null)
+        IReadOnlySet<string>? itemFilter = null,
+        IReadOnlyDictionary<string, ToolProbeResult>? cachedProbes = null)
     {
         using var gate = new SemaphoreSlim(Math.Max(1, concurrency));
         var toolDetectTasks = catalog.Tools
             .Where(pair => itemFilter is null || itemFilter.Contains(pair.Key))
             .ToDictionary(
                 pair => pair.Key,
-                pair => DetectToolAsync(pair.Key, pair.Value, catalog, facts, effectivePath, runner, gate, cancellationToken),
-                StringComparer.Ordinal);
-        var configCheckTasks = catalog.Configs
-            .Where(pair => itemFilter is null || itemFilter.Contains(pair.Key))
-            .ToDictionary(
-                pair => pair.Key,
-                pair => CheckConfigAsync(pair.Key, pair.Value, catalog, facts, effectivePath, runner, fs, gate, cancellationToken),
+                pair => cachedProbes is not null && cachedProbes.TryGetValue(pair.Key, out var hit)
+                    ? Task.FromResult(hit)
+                    : ProbeToolAsync(pair.Key, pair.Value, catalog, facts, effectivePath, runner, gate, cancellationToken),
                 StringComparer.Ordinal);
 
-        await Task.WhenAll(toolDetectTasks.Values.Cast<Task>().Concat(configCheckTasks.Values)).ConfigureAwait(false);
+        await Task.WhenAll(toolDetectTasks.Values).ConfigureAwait(false);
 
         HashSet<string> presentIds = new(StringComparer.Ordinal);
         foreach (var (id, task) in toolDetectTasks)
@@ -74,11 +83,11 @@ public static class SoftwareStatusProbe
         var latestResults = await ResolveLatestVersionsAsync(
             catalog, facts, effectivePath, runner, presentIds, latestMode, stateStore, gate, cancellationToken, itemFilter).ConfigureAwait(false);
 
-        List<SoftwareItemStatus> statuses = [];
-        foreach (var (id, _) in toolDetectTasks.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
+        List<SoftwareItemStatus> statuses = new(toolDetectTasks.Count);
+        foreach (var (id, task) in toolDetectTasks.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
         {
             var tool = catalog.Tools[id];
-            var detect = await toolDetectTasks[id].ConfigureAwait(false);
+            var detect = task.Result;
             var route = SoftwarePlanner.ChooseToolRoute(id, tool, catalog, facts, preferSystem: !facts.UserMode, presentIds);
             string? methodVersion = null;
             if (route.Chosen is { InstalledQuery: { } iq } &&
@@ -89,7 +98,7 @@ public static class SoftwareStatusProbe
 
             var effectiveVersion = methodVersion ?? detect.Version;
             var latest = latestResults.GetValueOrDefault(id);
-            var (ownership, ownershipRoute) = ClassifyOwnership(id, tool, state, detect.Present, detect.Path, methodVersion is not null, route.Chosen, facts);
+            var (ownership, ownershipRoute) = ClassifyOwnership(id, state, detect.Present, detect.Path, methodVersion is not null, route.Chosen, facts);
             var isOutdated = detect.Present && IsVersionOutdated(effectiveVersion, latest?.Version, route.Chosen?.Via, route.Chosen?.HasLatestOverride == true);
             var label = ClassifyToolLabel(id, tool, state, facts, detect.Present, isOutdated, route);
 
@@ -114,34 +123,44 @@ public static class SoftwareStatusProbe
                 LastError: state.LastError.GetValueOrDefault(id)));
         }
 
-        foreach (var (id, _) in configCheckTasks.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
-        {
-            var cfg = catalog.Configs[id];
-            var present = await configCheckTasks[id].ConfigureAwait(false);
-            var applies = CatalogTemplate.EvaluatePredicates(cfg.When, facts);
-            var recordedApplied = state.Configs.TryGetValue(id, out var rec) && rec.Applied;
-            var label = !applies ? "n/a"
-                : state.LastError.ContainsKey(id) ? "failed"
-                : present ? "applied"
-                : recordedApplied ? "drifted"
-                : !state.Seen.Contains(id) ? "new"
-                : "missing";
+        return statuses;
+    }
 
-            statuses.Add(new SoftwareItemStatus(
-                Id: id,
-                Kind: "config",
-                Category: cfg.Category ?? "",
-                Label: label,
-                Present: present,
-                Ownership: recordedApplied ? "managed" : (present ? "external" : null),
-                Desired: state.Include.Contains(id),
-                Seen: state.Seen.Contains(id),
-                Scope: (cfg.Scope ?? ScopeSpec.User).ToString().ToLowerInvariant(),
-                Reason: applies ? null : "not applicable on this host",
-                LastError: state.LastError.GetValueOrDefault(id)));
+    public static async Task<ToolProbeResult> ProbeToolAsync(
+        string id,
+        ToolSpec tool,
+        CatalogDocument catalog,
+        SoftwareFacts facts,
+        string effectivePath,
+        ISoftwareCommandRunner runner,
+        SemaphoreSlim? gate = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (!CatalogTemplate.EvaluatePredicates(tool.When, facts))
+            return new ToolProbeResult(false, null, null);
+
+        var primaryBin = catalog.PrimaryBin(id, tool);
+        var resolvedPath = FindFirstBinary(catalog.EffectiveBins(id, tool), effectivePath, facts.Os);
+        var binDir = ResolveBinDir(catalog, facts, ScopeSpec.User);
+        var vars = TemplateVariables.Identity(facts, binDir, id, primaryBin);
+
+        if (tool.Detect?.Cmd is { } rawCmd)
+        {
+            var cmd = CatalogTemplate.Expand(rawCmd, vars, ExpandContext.Shell);
+            var res = await CaptureGatedAsync(runner, cmd, facts, effectivePath, DetectTimeout, gate, cancellationToken).ConfigureAwait(false);
+            var combined = (string.IsNullOrWhiteSpace(res.Stdout) ? res.Stderr : res.Stdout).Trim();
+            var version = res.ExitCode == 0 ? ExtractVersion(combined, tool.Detect.Version) : null;
+            return new ToolProbeResult(res.ExitCode == 0, version, resolvedPath, cmd, res.ExitCode, combined);
         }
 
-        return statuses;
+        if (resolvedPath is null)
+            return new ToolProbeResult(false, null, null);
+
+        var defaultCmd = $"{SoftwareShell.Quote(resolvedPath, facts.Os)} --version";
+        var defaultRes = await CaptureGatedAsync(runner, defaultCmd, facts, effectivePath, DetectTimeout, gate, cancellationToken).ConfigureAwait(false);
+        var defaultOut = (string.IsNullOrWhiteSpace(defaultRes.Stdout) ? defaultRes.Stderr : defaultRes.Stdout).Trim();
+        var defaultVersion = defaultRes.ExitCode == 0 ? ExtractVersion(defaultOut, tool.Detect?.Version) : null;
+        return new ToolProbeResult(true, defaultVersion, resolvedPath, defaultCmd, defaultRes.ExitCode, defaultOut);
     }
 
     public static string? ExtractVersion(string output, string? pattern)
@@ -149,14 +168,47 @@ public static class SoftwareStatusProbe
         if (string.IsNullOrWhiteSpace(output))
             return null;
         var regex = string.IsNullOrWhiteSpace(pattern)
-            ? DefaultVersionRegex
-            : new Regex(pattern, RegexOptions.None, TimeSpan.FromSeconds(2));
+            ? DefaultVersionRegex()
+            : GetCompiledRegex(pattern);
         var match = regex.Match(output);
         if (!match.Success)
             return null;
         return match.Groups.Count > 1 && match.Groups[1].Success
             ? match.Groups[1].Value.Trim()
             : match.Groups[0].Value.Trim();
+    }
+
+    private static Regex GetCompiledRegex(string pattern)
+    {
+        if (RegexCache.TryGetValue(pattern, out var existing))
+            return existing;
+        var compiled = new Regex(pattern, RegexOptions.Compiled, TimeSpan.FromSeconds(2));
+        if (RegexCache.Count >= MaxCompiledRegexCache)
+            RegexCache.Clear();
+        RegexCache.TryAdd(pattern, compiled);
+        return compiled;
+    }
+
+    private static async Task<CommandOutput> CaptureGatedAsync(
+        ISoftwareCommandRunner runner,
+        string cmd,
+        SoftwareFacts facts,
+        string effectivePath,
+        TimeSpan timeout,
+        SemaphoreSlim? gate,
+        CancellationToken cancellationToken)
+    {
+        if (gate is null)
+            return await runner.CaptureAsync(cmd, facts, effectivePath, timeout, cancellationToken).ConfigureAwait(false);
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await runner.CaptureAsync(cmd, facts, effectivePath, timeout, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            gate.Release();
+        }
     }
 
     public static string? ExtractJsonPath(string json, string dottedPath)
@@ -220,18 +272,20 @@ public static class SoftwareStatusProbe
                             _ => null,
                         };
                     }
-                    // Step directly into child value at next depth.
-                    if (reader.TokenType == JsonTokenType.StartObject)
+                    if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
                     {
-                        var childTarget = segments[depth + 1];
-                        while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+                        var nextTarget = segments[depth + 1];
+                        if (reader.TokenType == JsonTokenType.StartObject)
                         {
-                            var prop = reader.GetString();
-                            if (string.Equals(prop, childTarget, StringComparison.Ordinal))
-                                return WalkJsonPath(ref reader, segments, depth + 2);
-                            if (!reader.Read())
-                                return null;
-                            reader.Skip();
+                            while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+                            {
+                                var prop = reader.GetString();
+                                if (string.Equals(prop, nextTarget, StringComparison.Ordinal))
+                                    return WalkJsonPath(ref reader, segments, depth + 2);
+                                if (!reader.Read())
+                                    return null;
+                                reader.Skip();
+                            }
                         }
                         return null;
                     }
@@ -243,107 +297,6 @@ public static class SoftwareStatusProbe
         }
 
         return null;
-    }
-
-    private static async Task<(bool Present, string? Version, string? Path)> DetectToolAsync(
-        string id,
-        ToolSpec tool,
-        CatalogDocument catalog,
-        SoftwareFacts facts,
-        string effectivePath,
-        ISoftwareCommandRunner runner,
-        SemaphoreSlim gate,
-        CancellationToken cancellationToken)
-    {
-        if (!CatalogTemplate.EvaluatePredicates(tool.When, facts))
-            return (false, null, null);
-
-        var primaryBin = catalog.PrimaryBin(id, tool);
-        var resolvedPath = FindFirstBinary(catalog.EffectiveBins(id, tool), effectivePath, facts.Os);
-        var binDir = ResolveBinDir(catalog, facts, ScopeSpec.User);
-        var vars = TemplateVariables.Identity(facts, binDir, id, primaryBin);
-
-        if (tool.Detect?.Cmd is { } rawCmd)
-        {
-            var cmd = CatalogTemplate.Expand(rawCmd, vars, ExpandContext.Shell);
-            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
-                var res = await runner.CaptureAsync(cmd, facts, effectivePath, DetectTimeout, cancellationToken).ConfigureAwait(false);
-                if (res.ExitCode == 0)
-                {
-                    var combined = string.IsNullOrWhiteSpace(res.Stdout) ? res.Stderr : res.Stdout;
-                    var version = ExtractVersion(combined, tool.Detect.Version);
-                    return (true, version, resolvedPath);
-                }
-                return (false, null, resolvedPath);
-            }
-            finally
-            {
-                gate.Release();
-            }
-        }
-
-        if (resolvedPath is null)
-            return (false, null, null);
-
-        var defaultCmd = $"{SoftwareShell.Quote(resolvedPath, facts.Os)} --version";
-        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            var res = await runner.CaptureAsync(defaultCmd, facts, effectivePath, DetectTimeout, cancellationToken).ConfigureAwait(false);
-            var combined = string.IsNullOrWhiteSpace(res.Stdout) ? res.Stderr : res.Stdout;
-            var version = res.ExitCode == 0 ? ExtractVersion(combined, tool.Detect?.Version) : null;
-            return (true, version, resolvedPath);
-        }
-        finally
-        {
-            gate.Release();
-        }
-    }
-
-    private static async Task<bool> CheckConfigAsync(
-        string id,
-        ConfigSpec config,
-        CatalogDocument catalog,
-        SoftwareFacts facts,
-        string effectivePath,
-        ISoftwareCommandRunner runner,
-        SoftwareFs fs,
-        SemaphoreSlim gate,
-        CancellationToken cancellationToken)
-    {
-        if (!CatalogTemplate.EvaluatePredicates(config.When, facts))
-            return false;
-
-        var steps = SoftwarePlanner.ExpandConfigSteps(id, config, catalog, facts);
-        if (steps.Count == 0)
-            return false;
-
-        foreach (var step in steps)
-        {
-            if (step.NativeCheck is { } nativeCheck)
-            {
-                if (!fs.CheckNativeStep(nativeCheck))
-                    return false;
-                continue;
-            }
-            if (step.CheckCmd is not { } checkCmd)
-                return false;
-
-            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
-                var res = await runner.CaptureAsync(checkCmd, facts, effectivePath, DetectTimeout, cancellationToken).ConfigureAwait(false);
-                if (res.ExitCode != 0)
-                    return false;
-            }
-            finally
-            {
-                gate.Release();
-            }
-        }
-        return true;
     }
 
     private static async Task<Dictionary<string, string>> RunInstalledQueriesAsync(
@@ -377,19 +330,11 @@ public static class SoftwareStatusProbe
         Dictionary<string, string> results = new(StringComparer.Ordinal);
         await Task.WhenAll(commands.Select(async cmd =>
         {
-            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
+            var res = await CaptureGatedAsync(runner, cmd, facts, effectivePath, QueryTimeout, gate, cancellationToken).ConfigureAwait(false);
+            if (!res.TimedOut && !string.IsNullOrWhiteSpace(res.Stdout))
             {
-                var res = await runner.CaptureAsync(cmd, facts, effectivePath, QueryTimeout, cancellationToken).ConfigureAwait(false);
-                if (!res.TimedOut && !string.IsNullOrWhiteSpace(res.Stdout))
-                {
-                    lock (results)
-                        results[cmd] = res.Stdout;
-                }
-            }
-            finally
-            {
-                gate.Release();
+                lock (results)
+                    results[cmd] = res.Stdout;
             }
         })).ConfigureAwait(false);
 
@@ -483,18 +428,10 @@ public static class SoftwareStatusProbe
             }
             else if (!string.IsNullOrWhiteSpace(query.Cmd))
             {
-                await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-                try
-                {
-                    var res = await runner.CaptureAsync(query.Cmd, facts, effectivePath, TimeSpan.FromSeconds(20), cancellationToken).ConfigureAwait(false);
-                    if (res.ExitCode != 0)
-                        return new LatestOutcome(Error: $"exit {res.ExitCode}");
-                    rawText = res.Stdout;
-                }
-                finally
-                {
-                    gate.Release();
-                }
+                var res = await CaptureGatedAsync(runner, query.Cmd, facts, effectivePath, TimeSpan.FromSeconds(20), gate, cancellationToken).ConfigureAwait(false);
+                if (res.ExitCode != 0)
+                    return new LatestOutcome(Error: $"exit {res.ExitCode}");
+                rawText = res.Stdout;
             }
             else
             {
@@ -536,7 +473,6 @@ public static class SoftwareStatusProbe
 
     private static (string? Ownership, SoftwareRoute? Route) ClassifyOwnership(
         string id,
-        ToolSpec tool,
         SoftwareState state,
         bool present,
         string? binPath,
@@ -548,16 +484,12 @@ public static class SoftwareStatusProbe
             return (null, chosen is not null ? new SoftwareRoute(chosen.EntryIndex, chosen.Via, chosen.Scope, chosen.EntryKey) : null);
 
         if (state.Tools.TryGetValue(id, out var rec) && rec.InstalledAt is not null)
-        {
             return ("managed", new SoftwareRoute(chosen?.EntryIndex ?? 0, rec.Via ?? chosen?.Via ?? "manual", rec.Scope ?? chosen?.Scope ?? "user", rec.EntryKey ?? chosen?.EntryKey ?? ""));
-        }
 
         var inUserHome = binPath is not null &&
             Path.GetFullPath(binPath).StartsWith(Path.GetFullPath(facts.HomeDir), facts.Os == "windows" ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
         if (chosen is not null && (matchedByMethodQuery || inUserHome))
-        {
             return ("adoptable", new SoftwareRoute(chosen.EntryIndex, chosen.Via, chosen.Scope, chosen.EntryKey));
-        }
         return ("external", null);
     }
 

@@ -1,10 +1,12 @@
-using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.RegularExpressions;
+using Dsh.Agent;
 using Dsh.Runtime;
+using Dsh.Runtime.Logging;
 using Dsh.Software.Platform;
+using Dsh.Subprocess;
 
 namespace Dsh.Software.Execution;
 
@@ -19,25 +21,42 @@ public interface ISoftwareCommandRunner
     int RecommendedConcurrency(int requestedJobs);
     Task<CommandOutput> CaptureAsync(string command, SoftwareFacts facts, string effectivePath, TimeSpan timeout, CancellationToken cancellationToken);
     Task<int> StreamAsync(string command, SoftwareFacts facts, string effectivePath, string workingDirectory, TimeSpan timeout,
-        Action<string> onLine, CancellationToken cancellationToken);
+        Action<string> onLine, CancellationToken cancellationToken, ToolRunContext? runContext = null);
     Task<HttpQueryResult> HttpGetAsync(string url, CancellationToken cancellationToken);
     Task<HttpDownloadResult> HttpDownloadToTempAsync(string url, string targetDirectory, CancellationToken cancellationToken);
 }
 
-/** Real subprocess + HTTP runner wired to OutboundProxy, process-tree cancellation, and secret redaction. */
-public sealed class ProcessCommandRunner : ISoftwareCommandRunner, IDisposable
+/** Subprocess + HTTP runner delegating process execution, scrubbed env, drain, and authorization to SubprocessService. */
+public sealed partial class ProcessCommandRunner : ISoftwareCommandRunner, IDisposable
 {
     public const int MaxCaptureBytes = 1024 * 1024;
     public const int MaxStreamLineChars = 65536;
     private static readonly TimeSpan RetryCap = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan PipeDrainGracePeriod = TimeSpan.FromMilliseconds(500);
-    private static readonly Regex AnsiEscapeRegex = new(@"\x1B\[[0-9;?]*[A-Za-z]", RegexOptions.Compiled);
+    private static readonly TimeSpan StreamPollInterval = TimeSpan.FromMilliseconds(25);
+
+    [GeneratedRegex(@"\x1B\[[0-9;?]*[A-Za-z]")]
+    private static partial Regex AnsiEscapeRegex();
+
+    private readonly SubprocessService _subprocess;
+    private readonly bool _ownsSubprocess;
     private readonly HttpClient _http;
     private readonly bool _ownsHttp;
     private bool _disposed;
 
     public ProcessCommandRunner(OutboundProxy? proxy = null, HttpMessageHandler? handlerOverride = null)
+        : this(new SubprocessService(new Context()), ownsSubprocess: true, proxy, handlerOverride)
     {
+    }
+
+    public ProcessCommandRunner(SubprocessService subprocess, OutboundProxy? proxy = null, HttpMessageHandler? handlerOverride = null)
+        : this(subprocess, ownsSubprocess: false, proxy, handlerOverride)
+    {
+    }
+
+    private ProcessCommandRunner(SubprocessService subprocess, bool ownsSubprocess, OutboundProxy? proxy, HttpMessageHandler? handlerOverride)
+    {
+        _subprocess = subprocess;
+        _ownsSubprocess = ownsSubprocess;
         if (handlerOverride is not null)
         {
             _http = new HttpClient(handlerOverride, disposeHandler: false);
@@ -70,117 +89,80 @@ public sealed class ProcessCommandRunner : ISoftwareCommandRunner, IDisposable
         return Math.Clamp(requestedJobs, 1, cap);
     }
 
+    public static IReadOnlyList<string> ResolveExecutionArgv(string command, SoftwareFacts facts, string effectivePath)
+    {
+        if (SoftwareShell.TryParseSimpleCommand(command, facts.Os) is { } simple)
+        {
+            var resolved = SoftwareShell.Which(simple.Executable, effectivePath, facts.Os);
+            if (resolved is not null)
+            {
+                var ext = Path.GetExtension(resolved);
+                var isScript = facts.Os == "windows" &&
+                    (ext.Equals(".cmd", StringComparison.OrdinalIgnoreCase) ||
+                     ext.Equals(".bat", StringComparison.OrdinalIgnoreCase) ||
+                     ext.Equals(".ps1", StringComparison.OrdinalIgnoreCase));
+                if (!isScript)
+                    return [resolved, .. simple.Arguments];
+            }
+        }
+        return SoftwareShell.BuildShellArgv(command, facts.Os, effectivePath);
+    }
+
     public async Task<CommandOutput> CaptureAsync(string command, SoftwareFacts facts, string effectivePath,
         TimeSpan timeout, CancellationToken cancellationToken)
     {
         var workingDir = Directory.Exists(facts.HomeDir) ? facts.HomeDir : Path.GetTempPath();
-        if (SoftwareShell.TryParseSimpleCommand(command, facts.Os) is { } simple)
+        if (SoftwareShell.TryParseSimpleCommand(command, facts.Os) is { } simple &&
+            SoftwareShell.Which(simple.Executable, effectivePath, facts.Os) is null)
         {
-            var resolved = SoftwareShell.Which(simple.Executable, effectivePath, facts.Os);
-            if (resolved is null)
-                return new CommandOutput(127, "", $"{simple.Executable}: not found");
-
-            var ext = Path.GetExtension(resolved);
-            var isCmdBatch = facts.Os == "windows" &&
-                (ext.Equals(".cmd", StringComparison.OrdinalIgnoreCase) || ext.Equals(".bat", StringComparison.OrdinalIgnoreCase));
-            var isPowerShellScript = facts.Os == "windows" && ext.Equals(".ps1", StringComparison.OrdinalIgnoreCase);
-
-            if (!isPowerShellScript && (!isCmdBatch || CanRunViaCmdBatch(resolved, simple.Arguments)))
-            {
-                var fastStartInfo = CreateBaseStartInfo(facts, effectivePath, workingDir);
-                if (isCmdBatch)
-                    ConfigureCmdBatchStartInfo(fastStartInfo, resolved, effectivePath, simple.Arguments);
-                else
-                    ConfigureDirectStartInfo(fastStartInfo, resolved, simple.Arguments);
-
-                try
-                {
-                    return await RunCaptureStartInfoAsync(fastStartInfo, timeout, cancellationToken).ConfigureAwait(false);
-                }
-                catch (System.ComponentModel.Win32Exception) when (!isCmdBatch)
-                {
-                }
-            }
+            return new CommandOutput(127, "", $"{simple.Executable}: not found");
         }
 
-        var startInfo = CreateStartInfo(command, facts, effectivePath, workingDir);
-        return await RunCaptureStartInfoAsync(startInfo, timeout, cancellationToken).ConfigureAwait(false);
-    }
-
-    private static async Task<CommandOutput> RunCaptureStartInfoAsync(
-        ProcessStartInfo startInfo, TimeSpan timeout, CancellationToken cancellationToken)
-    {
-        using var process = Process.Start(startInfo)
-            ?? throw new InvalidOperationException("Failed to start shell process.");
-        process.StandardInput.Close();
-
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        linked.CancelAfter(timeout);
-        using var drainCts = new CancellationTokenSource();
-
-        StringBuilder stdoutBuffer = new();
-        StringBuilder stderrBuffer = new();
-        var stdoutTask = ReadBoundedAsync(process.StandardOutput, MaxCaptureBytes, stdoutBuffer, drainCts.Token);
-        var stderrTask = ReadBoundedAsync(process.StandardError, MaxCaptureBytes, stderrBuffer, drainCts.Token);
-
-        var timedOut = false;
+        var argv = ResolveExecutionArgv(command, facts, effectivePath);
         try
         {
-            await process.WaitForExitAsync(linked.Token).ConfigureAwait(false);
+            return await RunCaptureArgvAsync(argv, facts, effectivePath, workingDir, timeout, cancellationToken).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (System.ComponentModel.Win32Exception) when (argv[0] != SoftwareShell.BuildShellArgv(command, facts.Os, effectivePath)[0])
         {
-            timedOut = !cancellationToken.IsCancellationRequested;
-            KillTree(process);
-            if (!timedOut)
-            {
-                await CancelDrainAsync(process, stdoutTask, stderrTask, drainCts).ConfigureAwait(false);
-                throw;
-            }
+            var shellArgv = SoftwareShell.BuildShellArgv(command, facts.Os, effectivePath);
+            return await RunCaptureArgvAsync(shellArgv, facts, effectivePath, workingDir, timeout, cancellationToken).ConfigureAwait(false);
         }
-
-        await DrainWithTimeoutAsync(process, stdoutTask, stderrTask, drainCts).ConfigureAwait(false);
-
-        var stdout = CleanText(ReadBufferSnapshot(stdoutTask, stdoutBuffer));
-        var stderr = CleanText(ReadBufferSnapshot(stderrTask, stderrBuffer));
-        return new CommandOutput(timedOut ? -1 : process.ExitCode, stdout, stderr, timedOut);
     }
 
     public async Task<int> StreamAsync(string command, SoftwareFacts facts, string effectivePath,
-        string workingDirectory, TimeSpan timeout, Action<string> onLine, CancellationToken cancellationToken)
+        string workingDirectory, TimeSpan timeout, Action<string> onLine, CancellationToken cancellationToken, ToolRunContext? runContext = null)
     {
         Directory.CreateDirectory(workingDirectory);
-        var startInfo = CreateStartInfo(command, facts, effectivePath, workingDirectory);
-        using var process = Process.Start(startInfo)
-            ?? throw new InvalidOperationException("Failed to start shell process.");
-        process.StandardInput.Close();
+        var argv = SoftwareShell.BuildShellArgv(command, facts.Os, effectivePath);
+        using var timeoutCts = new CancellationTokenSource(timeout);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
 
-        var secrets = CollectSecrets(startInfo.Environment);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        linked.CancelAfter(timeout);
-        using var drainCts = new CancellationTokenSource();
+        var spec = CreateSpawnSpec(argv, facts, effectivePath, workingDirectory, linked.Token);
+        using var handle = runContext is not null
+            ? await _subprocess.SpawnAsync(spec, runContext).ConfigureAwait(false)
+            : _subprocess.Spawn(spec);
 
-        var stdoutTask = PumpStreamAsync(process.StandardOutput, secrets, onLine, drainCts.Token);
-        var stderrTask = PumpStreamAsync(process.StandardError, secrets, onLine, drainCts.Token);
+        var stdoutPump = new LinePump(handle.StdoutReader, onLine);
+        var stderrPump = new LinePump(handle.StderrReader, onLine);
 
-        try
+        while (!handle.Done.IsCompleted)
         {
-            await process.WaitForExitAsync(linked.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            KillTree(process);
-            if (!cancellationToken.IsCancellationRequested)
-            {
-                await DrainWithTimeoutAsync(process, stdoutTask, stderrTask, drainCts).ConfigureAwait(false);
-                throw new TimeoutException($"Step timed out after {timeout.TotalSeconds:0}s.");
-            }
-            await CancelDrainAsync(process, stdoutTask, stderrTask, drainCts).ConfigureAwait(false);
-            throw;
+            stdoutPump.Drain();
+            stderrPump.Drain();
+            await Task.WhenAny(handle.Done, Task.Delay(StreamPollInterval, CancellationToken.None)).ConfigureAwait(false);
         }
 
-        await DrainWithTimeoutAsync(process, stdoutTask, stderrTask, drainCts).ConfigureAwait(false);
-        return process.ExitCode;
+        var outcome = await handle.Done.ConfigureAwait(false);
+        stdoutPump.Flush();
+        stderrPump.Flush();
+
+        if (cancellationToken.IsCancellationRequested)
+            throw new OperationCanceledException(cancellationToken);
+        if (timeoutCts.IsCancellationRequested)
+            throw new TimeoutException($"Step timed out after {timeout.TotalSeconds:0}s.");
+
+        return outcome.ExitCode ?? -1;
     }
 
     public async Task<HttpQueryResult> HttpGetAsync(string url, CancellationToken cancellationToken)
@@ -252,12 +234,105 @@ public sealed class ProcessCommandRunner : ISoftwareCommandRunner, IDisposable
         }
     }
 
-    public static string Redact(string text, IReadOnlyList<string> secrets)
+    private async Task<CommandOutput> RunCaptureArgvAsync(
+        IReadOnlyList<string> argv,
+        SoftwareFacts facts,
+        string effectivePath,
+        string workingDirectory,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
     {
-        var result = text;
-        foreach (var secret in secrets)
-            result = result.Replace(secret, "***", StringComparison.Ordinal);
-        return result;
+        using var timeoutCts = new CancellationTokenSource(timeout);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
+
+        using var handle = _subprocess.Spawn(CreateSpawnSpec(argv, facts, effectivePath, workingDirectory, linked.Token));
+        var outcome = await handle.Done.ConfigureAwait(false);
+
+        if (cancellationToken.IsCancellationRequested)
+            throw new OperationCanceledException(cancellationToken);
+
+        var stdout = CleanText(Redaction.Apply(handle.StdoutReader.ReadFrom(0).Text));
+        var stderr = CleanText(Redaction.Apply(handle.StderrReader.ReadFrom(0).Text));
+        var timedOut = timeoutCts.IsCancellationRequested;
+        return new CommandOutput(timedOut ? -1 : outcome.ExitCode ?? -1, stdout, stderr, timedOut);
+    }
+
+    private static SubprocessSpawnSpec CreateSpawnSpec(
+        IReadOnlyList<string> argv,
+        SoftwareFacts facts,
+        string effectivePath,
+        string workingDirectory,
+        CancellationToken signal)
+    {
+        Dictionary<string, string?> env = new(StringComparer.Ordinal)
+        {
+            ["PATH"] = effectivePath,
+            ["NO_COLOR"] = "1",
+            ["DEBIAN_FRONTEND"] = "noninteractive",
+            ["RUSTUP_IO_THREADS"] = "1",
+        };
+        if (!string.IsNullOrWhiteSpace(facts.HomeDir))
+            env["HOME"] = facts.HomeDir;
+
+        return new SubprocessSpawnSpec
+        {
+            Argv = argv,
+            Cwd = workingDirectory,
+            Env = env,
+            Stdout = new SubprocessCollect(MaxCaptureBytes, null),
+            Stderr = new SubprocessCollect(MaxCaptureBytes, null),
+            Signal = signal,
+        };
+    }
+
+    private sealed class LinePump(SubprocessOutputReader reader, Action<string> onLine)
+    {
+        private readonly StringBuilder _pending = new();
+        private long _offset;
+
+        public void Drain()
+        {
+            var chunk = reader.ReadFrom(_offset);
+            _offset = chunk.NextOffset;
+            if (string.IsNullOrEmpty(chunk.Text))
+                return;
+
+            _pending.Append(chunk.Text);
+            EmitCompleteLines();
+        }
+
+        public void Flush()
+        {
+            Drain();
+            if (_pending.Length == 0)
+                return;
+            EmitLine(_pending.ToString());
+            _pending.Clear();
+        }
+
+        private void EmitCompleteLines()
+        {
+            var current = _pending.ToString();
+            var start = 0;
+            while (start < current.Length)
+            {
+                var nl = current.IndexOf('\n', start);
+                if (nl < 0)
+                    break;
+                EmitLine(current[start..nl]);
+                start = nl + 1;
+            }
+            if (start > 0)
+                _pending.Remove(0, start);
+        }
+
+        private void EmitLine(string rawLine)
+        {
+            var cleaned = CleanText(Redaction.Apply(rawLine));
+            if (cleaned.Length > MaxStreamLineChars)
+                cleaned = cleaned[..MaxStreamLineChars];
+            onLine(cleaned);
+        }
     }
 
     private static HttpRequestMessage CreateRequest(string url)
@@ -285,193 +360,9 @@ public sealed class ProcessCommandRunner : ISoftwareCommandRunner, IDisposable
         await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
     }
 
-    private static ProcessStartInfo CreateStartInfo(string command, SoftwareFacts facts, string effectivePath, string workingDirectory)
-    {
-        var startInfo = CreateBaseStartInfo(facts, effectivePath, workingDirectory);
-        SoftwareShell.ConfigureShellCommand(startInfo, command, facts.Os);
-        return startInfo;
-    }
-
-    private static ProcessStartInfo CreateBaseStartInfo(SoftwareFacts facts, string effectivePath, string workingDirectory)
-    {
-        var startInfo = new ProcessStartInfo
-        {
-            UseShellExecute = false,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
-            WorkingDirectory = workingDirectory,
-            StandardOutputEncoding = Encoding.UTF8,
-            StandardErrorEncoding = Encoding.UTF8,
-        };
-        startInfo.Environment["PATH"] = effectivePath;
-        startInfo.Environment["NO_COLOR"] = "1";
-        startInfo.Environment["DEBIAN_FRONTEND"] = "noninteractive";
-        startInfo.Environment["RUSTUP_IO_THREADS"] = "1";
-        startInfo.Environment["DSH_SOFTWARE_STATE_DIR"] = facts.StateDir;
-        if (!string.IsNullOrWhiteSpace(facts.HomeDir))
-            startInfo.Environment["HOME"] = facts.HomeDir;
-        return startInfo;
-    }
-
-    private static void ConfigureDirectStartInfo(ProcessStartInfo startInfo, string resolvedPath, IReadOnlyList<string> arguments)
-    {
-        startInfo.FileName = resolvedPath;
-        foreach (var arg in arguments)
-            startInfo.ArgumentList.Add(arg);
-    }
-
-    private static bool CanRunViaCmdBatch(string resolvedPath, IReadOnlyList<string> arguments)
-    {
-        static bool ContainsUnsafeCmdChar(string value)
-            => value.IndexOfAny(['"', '%', '!', '\r', '\n']) >= 0;
-
-        return !ContainsUnsafeCmdChar(resolvedPath) && !arguments.Any(ContainsUnsafeCmdChar);
-    }
-
-    private static void ConfigureCmdBatchStartInfo(
-        ProcessStartInfo startInfo, string resolvedPath, string effectivePath, IReadOnlyList<string> arguments)
-    {
-        startInfo.FileName = SoftwareShell.Which("cmd.exe", effectivePath, "windows") ?? "cmd.exe";
-        StringBuilder cmdLine = new();
-        cmdLine.Append('"').Append(resolvedPath).Append('"');
-        foreach (var arg in arguments)
-        {
-            cmdLine.Append(' ');
-            if (arg.Length == 0 || arg.IndexOfAny([' ', '\t', '&', '|', '<', '>', '^', '(', ')', ';', ',', '=']) >= 0)
-                cmdLine.Append('"').Append(arg).Append('"');
-            else
-                cmdLine.Append(arg);
-        }
-        startInfo.Arguments = $"/d /s /c \"{cmdLine}\"";
-    }
-
-    private static IReadOnlyList<string> CollectSecrets(IDictionary<string, string?> environment)
-    {
-        List<string> values = [];
-        foreach (var (key, value) in environment)
-        {
-            if (string.IsNullOrEmpty(value) || value.Length < 8)
-                continue;
-            var upper = key.ToUpperInvariant();
-            if (upper.Contains("TOKEN", StringComparison.Ordinal) ||
-                upper.Contains("SECRET", StringComparison.Ordinal) ||
-                upper.Contains("PASSWORD", StringComparison.Ordinal) ||
-                upper.Contains("PASSWD", StringComparison.Ordinal) ||
-                upper.Contains("API_KEY", StringComparison.Ordinal) ||
-                upper.Contains("PRIVATE_KEY", StringComparison.Ordinal))
-            {
-                values.Add(value);
-            }
-        }
-        return [.. values.Distinct(StringComparer.Ordinal).OrderByDescending(static v => v.Length)];
-    }
-
-    private static async Task DrainWithTimeoutAsync(
-        Process process, Task stdoutTask, Task stderrTask, CancellationTokenSource drainCts)
-    {
-        var all = Task.WhenAll(stdoutTask, stderrTask);
-        try
-        {
-            await all.WaitAsync(PipeDrainGracePeriod).ConfigureAwait(false);
-        }
-        catch (TimeoutException)
-        {
-            // A detached grandchild may still hold stdout/stderr handles open after the root exits or is killed.
-            await CancelDrainAsync(process, stdoutTask, stderrTask, drainCts).ConfigureAwait(false);
-        }
-    }
-
-    private static async Task CancelDrainAsync(
-        Process process, Task stdoutTask, Task stderrTask, CancellationTokenSource drainCts)
-    {
-        await drainCts.CancelAsync().ConfigureAwait(false);
-        ClosePipes(process);
-        ObserveFaults(stdoutTask);
-        ObserveFaults(stderrTask);
-    }
-
-    private static void ClosePipes(Process process)
-    {
-        try { process.StandardOutput.BaseStream.Dispose(); }
-        catch (Exception) { }
-        try { process.StandardError.BaseStream.Dispose(); }
-        catch (Exception) { }
-    }
-
-    private static void ObserveFaults(Task task)
-    {
-        if (task.IsCompleted)
-        {
-            _ = task.Exception;
-            return;
-        }
-        _ = task.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
-            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-    }
-
-    private static string ReadBufferSnapshot(Task<string> task, StringBuilder buffer)
-    {
-        if (task.IsCompletedSuccessfully)
-            return task.Result;
-        lock (buffer)
-            return buffer.ToString();
-    }
-
-    private static async Task<string> ReadBoundedAsync(
-        StreamReader reader, int maxBytes, StringBuilder sb, CancellationToken cancellationToken)
-    {
-        var buffer = new char[4096];
-        var remaining = maxBytes;
-        try
-        {
-            while (true)
-            {
-                var read = await reader.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
-                if (read == 0)
-                    break;
-                if (remaining > 0)
-                {
-                    var take = Math.Min(read, remaining);
-                    lock (sb)
-                        sb.Append(buffer, 0, take);
-                    remaining -= take;
-                }
-            }
-        }
-        catch (Exception error) when (cancellationToken.IsCancellationRequested &&
-            error is OperationCanceledException or ObjectDisposedException or IOException or InvalidOperationException)
-        {
-        }
-        lock (sb)
-            return sb.ToString();
-    }
-
-    private static async Task PumpStreamAsync(
-        StreamReader reader, IReadOnlyList<string> secrets, Action<string> onLine, CancellationToken cancellationToken)
-    {
-        try
-        {
-            while (await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } rawLine)
-            {
-                var cleaned = CleanText(rawLine);
-                if (cleaned.Length > MaxStreamLineChars)
-                    cleaned = cleaned[..MaxStreamLineChars];
-                if (secrets.Count > 0)
-                    cleaned = Redact(cleaned, secrets);
-                onLine(cleaned);
-            }
-        }
-        catch (Exception error) when (cancellationToken.IsCancellationRequested &&
-            error is OperationCanceledException or ObjectDisposedException or IOException or InvalidOperationException)
-        {
-        }
-    }
-
     private static string CleanText(string text)
     {
-        var withoutAnsi = AnsiEscapeRegex.Replace(text, "");
+        var withoutAnsi = AnsiEscapeRegex().Replace(text, "");
         if (!withoutAnsi.Contains('\r', StringComparison.Ordinal))
             return withoutAnsi;
         var lines = withoutAnsi.Split('\n');
@@ -484,18 +375,6 @@ public sealed class ProcessCommandRunner : ISoftwareCommandRunner, IDisposable
                 lines[i] = lines[i].TrimEnd('\r');
         }
         return string.Join('\n', lines);
-    }
-
-    private static void KillTree(Process process)
-    {
-        try
-        {
-            if (!process.HasExited)
-                process.Kill(entireProcessTree: true);
-        }
-        catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception)
-        {
-        }
     }
 
     private static void TryDeleteFile(string path)
@@ -517,5 +396,7 @@ public sealed class ProcessCommandRunner : ISoftwareCommandRunner, IDisposable
         _disposed = true;
         if (_ownsHttp)
             _http.Dispose();
+        if (_ownsSubprocess)
+            _subprocess.Dispose();
     }
 }

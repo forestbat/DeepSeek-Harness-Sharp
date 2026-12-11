@@ -1,8 +1,9 @@
 using System.Text.Json.Serialization;
+using Dsh.Software.Storage;
 
 namespace Dsh.Software;
 
-[JsonSourceGenerationOptions(PropertyNameCaseInsensitive = true, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
+[JsonSourceGenerationOptions(PropertyNameCaseInsensitive = true, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull, WriteIndented = true)]
 [JsonSerializable(typeof(SoftwareItemStatus))]
 [JsonSerializable(typeof(IReadOnlyList<SoftwareItemStatus>))]
 [JsonSerializable(typeof(SoftwarePlan))]
@@ -17,4 +18,7 @@ namespace Dsh.Software;
 [JsonSerializable(typeof(SoftwareRunSummary))]
 [JsonSerializable(typeof(SoftwareSnapshotItem))]
 [JsonSerializable(typeof(SoftwareSnapshot))]
-public partial class SoftwareJsonContext : JsonSerializerContext;
+[JsonSerializable(typeof(SoftwareStateData))]
+[JsonSerializable(typeof(LatestCacheData))]
+[JsonSerializable(typeof(RunRecordData))]
+internal partial class SoftwareJsonContext : JsonSerializerContext;

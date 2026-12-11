@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using YamlDotNet.Core;
@@ -36,11 +35,14 @@ public sealed record CatalogMapValue(IReadOnlyDictionary<string, CatalogValue> E
     public static CatalogMapValue Empty { get; } = new(new Dictionary<string, CatalogValue>(StringComparer.Ordinal));
 }
 
-/** Reflection-free YAML (YamlStream) and JSON (JsonDocument/Utf8JsonWriter) parser and serializer. */
-public static class SoftwareCatalogParser
+/** Reflection-free YAML (YamlStream) and JSON (JsonDocument) parser for catalog layers. */
+public static partial class SoftwareCatalogParser
 {
-    private static readonly Regex IntPattern = new("^[-+]?[0-9]+$", RegexOptions.Compiled);
-    private static readonly Regex FloatPattern = new(@"^[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?$", RegexOptions.Compiled);
+    [GeneratedRegex("^[-+]?[0-9]+$")]
+    private static partial Regex IntPattern();
+
+    [GeneratedRegex(@"^[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?$")]
+    private static partial Regex FloatPattern();
 
     public static CatalogMapValue Parse(string text, string sourceName = "<yaml>")
     {
@@ -53,8 +55,9 @@ public static class SoftwareCatalogParser
             return ParseYaml(text, sourceName);
         }
 
-        var trimmed = text.TrimStart();
-        return trimmed.StartsWith('{') ? ParseJson(text, sourceName) : ParseYaml(text, sourceName);
+        return text.AsSpan().TrimStart().StartsWith('{')
+            ? ParseJson(text, sourceName)
+            : ParseYaml(text, sourceName);
     }
 
     public static CatalogMapValue ParseYaml(string text, string sourceName = "<yaml>")
@@ -136,189 +139,6 @@ public static class SoftwareCatalogParser
         return new CatalogMapValue(merged);
     }
 
-    public static string SerializeJson(CatalogMapValue map)
-    {
-        using MemoryStream ms = new();
-        using (var writer = new Utf8JsonWriter(ms, new JsonWriterOptions { Indented = true }))
-            WriteJsonValue(writer, map);
-        return Encoding.UTF8.GetString(ms.ToArray()) + Environment.NewLine;
-    }
-
-    public static string FormatJsonScalar(CatalogValue value)
-    {
-        using MemoryStream ms = new();
-        using (var writer = new Utf8JsonWriter(ms))
-            WriteJsonValue(writer, value);
-        return Encoding.UTF8.GetString(ms.ToArray());
-    }
-
-    public static string SerializeYaml(CatalogMapValue map)
-    {
-        if (map.Entries.Count == 0)
-            return "{}" + Environment.NewLine;
-        StringBuilder sb = new();
-        WriteYamlMapping(sb, map, indent: 0);
-        return sb.ToString();
-    }
-
-    public static (string NewContent, bool Changed, CatalogValue? PriorValue, bool KeyExisted) SetStructuredDottedKey(
-        string? existingContent, string format, string dottedKey, CatalogValue value)
-    {
-        var parts = SplitDottedKey(dottedKey);
-        var text = existingContent ?? "";
-        var parsed = string.IsNullOrWhiteSpace(text)
-            ? CatalogMapValue.Empty
-            : ParseStructured(text, format, $"{format}-set");
-        var keyExisted = TryGetByPath(parsed, parts, out var prior);
-        if (keyExisted && ValuesEqual(prior, value))
-            return (text, false, prior, true);
-
-        var updatedMap = SetInMap(parsed, parts, 0, value);
-        var rendered = SerializeStructured(updatedMap, format);
-        return (rendered, true, prior, keyExisted);
-    }
-
-    public static (string NewContent, bool Changed) RestoreStructuredDottedKey(
-        string? existingContent, string format, string dottedKey, bool keyExisted, CatalogValue? priorValue)
-    {
-        var parts = SplitDottedKey(dottedKey);
-        var text = existingContent ?? "";
-        var parsed = string.IsNullOrWhiteSpace(text)
-            ? CatalogMapValue.Empty
-            : ParseStructured(text, format, $"{format}-restore");
-        var currentlyExists = TryGetByPath(parsed, parts, out var current);
-
-        if (keyExisted && priorValue is not null)
-        {
-            if (currentlyExists && ValuesEqual(current, priorValue))
-                return (text, false);
-            var restoredMap = SetInMap(parsed, parts, 0, priorValue);
-            return (SerializeStructured(restoredMap, format), true);
-        }
-
-        if (!currentlyExists)
-            return (text, false);
-        var prunedMap = RemoveInMap(parsed, parts, 0);
-        return (SerializeStructured(prunedMap, format), true);
-    }
-
-    public static string[] SplitDottedKey(string dottedKey)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(dottedKey);
-        var parts = dottedKey.Split('.');
-        if (parts.Length == 0 || parts.Any(string.IsNullOrWhiteSpace))
-            throw new FormatException($"Invalid dotted key '{dottedKey}'.");
-        return parts;
-    }
-
-    public static bool TryGetByPath(CatalogMapValue map, IReadOnlyList<string> path, out CatalogValue? value)
-    {
-        CatalogValue current = map;
-        foreach (var part in path)
-        {
-            if (current is not CatalogMapValue sub || !sub.Entries.TryGetValue(part, out var next))
-            {
-                value = null;
-                return false;
-            }
-            current = next;
-        }
-        value = current;
-        return true;
-    }
-
-    public static bool ValuesEqual(CatalogValue? left, CatalogValue? right)
-    {
-        if (ReferenceEquals(left, right))
-            return true;
-        if (left is null || right is null || left.GetType() != right.GetType())
-            return false;
-        return (left, right) switch
-        {
-            (CatalogStringValue a, CatalogStringValue b) => string.Equals(a.Value, b.Value, StringComparison.Ordinal),
-            (CatalogBoolValue a, CatalogBoolValue b) => a.Value == b.Value,
-            (CatalogIntValue a, CatalogIntValue b) => a.Value == b.Value,
-            (CatalogDoubleValue a, CatalogDoubleValue b) => BitConverter.DoubleToInt64Bits(a.Value) == BitConverter.DoubleToInt64Bits(b.Value),
-            (CatalogArrayValue a, CatalogArrayValue b) => a.Items.Count == b.Items.Count && a.Items.Zip(b.Items).All(pair => ValuesEqual(pair.First, pair.Second)),
-            (CatalogMapValue a, CatalogMapValue b) => a.Entries.Count == b.Entries.Count && a.Entries.All(pair => b.Entries.TryGetValue(pair.Key, out var bv) && ValuesEqual(pair.Value, bv)),
-            _ => false,
-        };
-    }
-
-    public static CatalogValue ParseScalarOrRaw(string raw)
-    {
-        var trimmed = raw.Trim();
-        if (trimmed.Length > 0 && trimmed[0] is '"' or '[' or '{')
-        {
-            try
-            {
-                using var doc = JsonDocument.Parse(trimmed);
-                if (ConvertJsonElement(doc.RootElement, "scalar") is { } jsonVal)
-                    return jsonVal;
-            }
-            catch (JsonException)
-            {
-            }
-        }
-        if (string.Equals(trimmed, "true", StringComparison.OrdinalIgnoreCase))
-            return new CatalogBoolValue(true);
-        if (string.Equals(trimmed, "false", StringComparison.OrdinalIgnoreCase))
-            return new CatalogBoolValue(false);
-        if (IntPattern.IsMatch(trimmed) && long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out var i))
-            return new CatalogIntValue(i);
-        if (FloatPattern.IsMatch(trimmed) && double.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, out var d))
-            return new CatalogDoubleValue(d);
-        return new CatalogStringValue(raw);
-    }
-
-    private static CatalogMapValue ParseStructured(string text, string format, string sourceName)
-        => string.Equals(format, "json", StringComparison.OrdinalIgnoreCase)
-            ? ParseJson(text, sourceName)
-            : ParseYaml(text, sourceName);
-
-    private static string SerializeStructured(CatalogMapValue map, string format)
-        => string.Equals(format, "json", StringComparison.OrdinalIgnoreCase)
-            ? SerializeJson(map)
-            : SerializeYaml(map);
-
-    private static CatalogMapValue SetInMap(CatalogMapValue map, string[] parts, int depth, CatalogValue value)
-    {
-        Dictionary<string, CatalogValue> copy = new(map.Entries, StringComparer.Ordinal);
-        var key = parts[depth];
-        if (depth == parts.Length - 1)
-        {
-            copy[key] = value;
-            return new CatalogMapValue(copy);
-        }
-
-        var child = copy.TryGetValue(key, out var existing) && existing is CatalogMapValue sub
-            ? sub
-            : CatalogMapValue.Empty;
-        copy[key] = SetInMap(child, parts, depth + 1, value);
-        return new CatalogMapValue(copy);
-    }
-
-    private static CatalogMapValue RemoveInMap(CatalogMapValue map, string[] parts, int depth)
-    {
-        var key = parts[depth];
-        if (!map.Entries.TryGetValue(key, out var existing))
-            return map;
-        Dictionary<string, CatalogValue> copy = new(map.Entries, StringComparer.Ordinal);
-        if (depth == parts.Length - 1)
-        {
-            copy.Remove(key);
-            return new CatalogMapValue(copy);
-        }
-        if (existing is not CatalogMapValue sub)
-            return map;
-        var updatedSub = RemoveInMap(sub, parts, depth + 1);
-        if (updatedSub.Entries.Count == 0)
-            copy.Remove(key);
-        else
-            copy[key] = updatedSub;
-        return new CatalogMapValue(copy);
-    }
-
     private static CatalogMapValue ConvertYamlMapping(YamlMappingNode mapping, string sourceName, HashSet<YamlNode> visiting)
     {
         if (!visiting.Add(mapping))
@@ -330,12 +150,11 @@ public static class SoftwareCatalogParser
             {
                 if (keyNode is not YamlScalarNode keyScalar || string.IsNullOrEmpty(keyScalar.Value))
                     throw new FormatException($"YAML mapping keys must be non-empty strings in {sourceName}.");
-                var key = keyScalar.Value;
                 var converted = ConvertYamlNode(valueNode, sourceName, visiting);
                 if (converted is null)
                     continue;
-                if (!entries.TryAdd(key, converted))
-                    throw new FormatException($"Duplicate YAML key '{key}' in {sourceName}.");
+                if (!entries.TryAdd(keyScalar.Value, converted))
+                    throw new FormatException($"Duplicate YAML key '{keyScalar.Value}' in {sourceName}.");
             }
             return new CatalogMapValue(entries);
         }
@@ -386,9 +205,9 @@ public static class SoftwareCatalogParser
             return new CatalogBoolValue(true);
         if (string.Equals(raw, "false", StringComparison.OrdinalIgnoreCase))
             return new CatalogBoolValue(false);
-        if (IntPattern.IsMatch(raw) && long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var i))
+        if (IntPattern().IsMatch(raw) && long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var i))
             return new CatalogIntValue(i);
-        if (FloatPattern.IsMatch(raw) && double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var d))
+        if (FloatPattern().IsMatch(raw) && double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var d))
             return new CatalogDoubleValue(d);
         return new CatalogStringValue(raw);
     }
@@ -437,146 +256,5 @@ public static class SoftwareCatalogParser
             items.Add(converted);
         }
         return items;
-    }
-
-    private static void WriteJsonValue(Utf8JsonWriter writer, CatalogValue value)
-    {
-        switch (value)
-        {
-            case CatalogStringValue s:
-                writer.WriteStringValue(s.Value);
-                break;
-            case CatalogBoolValue b:
-                writer.WriteBooleanValue(b.Value);
-                break;
-            case CatalogIntValue i:
-                writer.WriteNumberValue(i.Value);
-                break;
-            case CatalogDoubleValue d:
-                writer.WriteNumberValue(d.Value);
-                break;
-            case CatalogArrayValue a:
-                writer.WriteStartArray();
-                foreach (var item in a.Items)
-                    WriteJsonValue(writer, item);
-                writer.WriteEndArray();
-                break;
-            case CatalogMapValue m:
-                writer.WriteStartObject();
-                foreach (var (key, val) in m.Entries)
-                {
-                    writer.WritePropertyName(key);
-                    WriteJsonValue(writer, val);
-                }
-                writer.WriteEndObject();
-                break;
-        }
-    }
-
-    private static void WriteYamlMapping(StringBuilder sb, CatalogMapValue map, int indent)
-    {
-        var pad = new string(' ', indent);
-        foreach (var (key, val) in map.Entries)
-        {
-            var formattedKey = FormatYamlKey(key);
-            switch (val)
-            {
-                case CatalogMapValue sub when sub.Entries.Count > 0:
-                    sb.Append(pad).Append(formattedKey).AppendLine(":");
-                    WriteYamlMapping(sb, sub, indent + 2);
-                    break;
-                case CatalogMapValue:
-                    sb.Append(pad).Append(formattedKey).AppendLine(": {}");
-                    break;
-                case CatalogArrayValue arr when arr.Items.Count > 0:
-                    sb.Append(pad).Append(formattedKey).AppendLine(":");
-                    WriteYamlSequence(sb, arr, indent + 2);
-                    break;
-                case CatalogArrayValue:
-                    sb.Append(pad).Append(formattedKey).AppendLine(": []");
-                    break;
-                default:
-                    sb.Append(pad).Append(formattedKey).Append(": ").AppendLine(FormatYamlScalar(val));
-                    break;
-            }
-        }
-    }
-
-    private static void WriteYamlSequence(StringBuilder sb, CatalogArrayValue array, int indent)
-    {
-        var pad = new string(' ', indent);
-        foreach (var item in array.Items)
-        {
-            switch (item)
-            {
-                case CatalogMapValue sub when sub.Entries.Count > 0:
-                    sb.Append(pad).AppendLine("-");
-                    WriteYamlMapping(sb, sub, indent + 2);
-                    break;
-                case CatalogMapValue:
-                    sb.Append(pad).AppendLine("- {}");
-                    break;
-                case CatalogArrayValue nested when nested.Items.Count > 0:
-                    sb.Append(pad).AppendLine("-");
-                    WriteYamlSequence(sb, nested, indent + 2);
-                    break;
-                case CatalogArrayValue:
-                    sb.Append(pad).AppendLine("- []");
-                    break;
-                default:
-                    sb.Append(pad).Append("- ").AppendLine(FormatYamlScalar(item));
-                    break;
-            }
-        }
-    }
-
-    private static string FormatYamlKey(string key)
-        => IsSafeYamlPlainKey(key) ? key : QuoteYamlDouble(key);
-
-    private static string FormatYamlScalar(CatalogValue value) => value switch
-    {
-        CatalogStringValue s => QuoteYamlDouble(s.Value),
-        CatalogBoolValue b => b.Value ? "true" : "false",
-        CatalogIntValue i => i.Value.ToString(CultureInfo.InvariantCulture),
-        CatalogDoubleValue d => d.Value.ToString("R", CultureInfo.InvariantCulture),
-        _ => throw new NotSupportedException($"Unsupported YAML scalar {value.GetType().Name}."),
-    };
-
-    private static bool IsSafeYamlPlainKey(string key)
-    {
-        if (key.Length == 0 || key is "null" or "Null" or "NULL" or "~" or "true" or "false" or "True" or "False")
-            return false;
-        foreach (var ch in key)
-        {
-            if (!(char.IsAsciiLetterOrDigit(ch) || ch is '_' or '-'))
-                return false;
-        }
-        return true;
-    }
-
-    private static string QuoteYamlDouble(string value)
-    {
-        StringBuilder sb = new(value.Length + 2);
-        sb.Append('"');
-        foreach (var ch in value)
-        {
-            switch (ch)
-            {
-                case '\\': sb.Append("\\\\"); break;
-                case '"': sb.Append("\\\""); break;
-                case '\b': sb.Append("\\b"); break;
-                case '\t': sb.Append("\\t"); break;
-                case '\n': sb.Append("\\n"); break;
-                case '\r': sb.Append("\\r"); break;
-                default:
-                    if (ch < ' ')
-                        sb.Append($"\\u{(int)ch:X4}");
-                    else
-                        sb.Append(ch);
-                    break;
-            }
-        }
-        sb.Append('"');
-        return sb.ToString();
     }
 }

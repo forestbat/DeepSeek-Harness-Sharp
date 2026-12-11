@@ -4,7 +4,6 @@ using Avalonia;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
-using Dsh.Software.Catalog;
 using Dsh.Workspace;
 using Dsh.GitInspect;
 using Dsh.Gui.Services;
@@ -261,11 +260,7 @@ public sealed partial class NewSessionViewModel : ObservableObject, IDisposable
                 HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
                 foreach (var entry in entries)
                 {
-                    if (entry.Available)
-                        continue;
-                    var catalogId = SoftwareCatalogRegistry.TryResolveItemId(entry.AgentKind)
-                        ?? SoftwareCatalogRegistry.TryResolveItemId(entry.DisplayName);
-                    if (catalogId is not null && seen.Add(catalogId))
+                    if (!entry.Available && entry.SoftwareItemId is { Length: > 0 } catalogId && seen.Add(catalogId))
                         InstallableMissingAgents.Add(new AgentInstallActionViewModel(entry.AgentKind, entry.DisplayName, catalogId));
                 }
                 OnPropertyChanged(nameof(HasInstallableMissingAgents));
@@ -297,18 +292,13 @@ public sealed partial class NewSessionViewModel : ObservableObject, IDisposable
                 Status = $"{machine} 不支持自动安装软件。";
                 return;
             }
-            var result = await lease.Client.Software.RunAsync(
+            var result = await RemoteSoftwareOperations.RunWithProgressAsync(
+                lease.Client.Software,
                 Guid.NewGuid().ToString("N"),
                 "install",
                 [target.CatalogId],
-                force: false,
-                onEvent: ev =>
-                {
-                    var text = !string.IsNullOrWhiteSpace(ev.Line) ? ev.Line : ev.Message;
-                    if (!string.IsNullOrWhiteSpace(text))
-                        PostStatus($"{target.DisplayName}: {text}");
-                },
-                CancellationToken.None);
+                postStatus: text => PostStatus($"{target.DisplayName}: {text}"),
+                cancellationToken: CancellationToken.None);
             if (result.Succeeded)
             {
                 await LoadCatalogAsync(CancellationToken.None);

@@ -8,14 +8,11 @@ public static class SoftwareCatalogRegistry
     public static IReadOnlyList<string> RecommendedIds { get; } =
     [
         "dotnet-sdk",
-        "nuget",
-        "git",
         "gh",
         "ripgrep",
         "fd",
         "everything",
         "jq",
-        "curl",
     ];
 
     private static readonly HashSet<string> RecommendedSet = new(RecommendedIds, StringComparer.OrdinalIgnoreCase);
@@ -24,7 +21,6 @@ public static class SoftwareCatalogRegistry
     {
         ["dotnet"] = "dotnet-sdk",
         ["dotnet-sdk"] = "dotnet-sdk",
-        ["nuget"] = "nuget",
         ["csharpier"] = "csharpier",
         ["dotnet-script"] = "dotnet-script",
         ["dotnet-outdated"] = "dotnet-outdated",
@@ -49,9 +45,7 @@ public static class SoftwareCatalogRegistry
         ["fd"] = "fd",
         ["fdfind"] = "fd",
         ["gh"] = "gh",
-        ["git"] = "git",
         ["jq"] = "jq",
-        ["curl"] = "curl",
         ["lazygit"] = "lazygit",
         ["texlab"] = "texlab",
         ["officecli"] = "officecli",

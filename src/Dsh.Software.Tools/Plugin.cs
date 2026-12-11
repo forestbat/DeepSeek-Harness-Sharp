@@ -3,6 +3,8 @@ using Dsh.Boot;
 using Dsh.Plugins;
 using Dsh.Runtime;
 using Dsh.Software;
+using Dsh.Software.Catalog;
+using Dsh.Subprocess;
 
 [assembly: DshPlugin("@deepseek-ai/dsh-software")]
 
@@ -10,9 +12,11 @@ namespace Dsh.Software.Tools;
 
 public sealed class Plugin : IDshPlugin
 {
+    private const string SoftwareCatalogResolverPropName = "dsh.software.resolveCatalogItemId";
+
     public Type ConfigType => typeof(SoftwareOptions);
 
-    public string[] Inject => [ToolRuntime.ServiceName];
+    public string[] Inject => [ToolRuntime.ServiceName, SubprocessService.ServiceName];
 
     public IDisposable Apply(Context ctx, object? config)
     {
@@ -21,13 +25,14 @@ public sealed class Plugin : IDshPlugin
                 ? new HarnessHome(root)
                 : throw new InvalidOperationException("dshHomePath is required for the @deepseek-ai/dsh-software plugin."));
         var options = config as SoftwareOptions ?? new SoftwareOptions();
-        var proxy = ctx.GetProp(OutboundProxy.PropName) as OutboundProxy;
-        var service = new SoftwareService(home, options, proxy);
+        var service = new SoftwareService(home, options, ctx);
         var provided = ctx.Provide(SoftwareService.ServiceName, service);
+        ctx.SetOwn(SoftwareCatalogResolverPropName, (Func<string, string?>)SoftwareCatalogRegistry.TryResolveItemId);
         var tools = new SoftwareTools(service).Register(ctx);
         return new CallbackDisposable(() =>
         {
             tools.Dispose();
+            ctx.SetOwn(SoftwareCatalogResolverPropName, null);
             provided.Dispose();
             service.Dispose();
         });

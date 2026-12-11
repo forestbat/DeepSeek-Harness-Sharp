@@ -82,9 +82,7 @@ public static class VersionComparer
         if (cmp != 0)
             return cmp;
         cmp = segmentCmp(v1, v2);
-        if (cmp != 0)
-            return cmp;
-        return segmentCmp(r1 ?? "", r2 ?? "");
+        return cmp != 0 ? cmp : segmentCmp(r1 ?? "", r2 ?? "");
     }
 
     private static int ComparePacman(string left, string right)
@@ -97,9 +95,7 @@ public static class VersionComparer
         cmp = ComparePacmanSegment(v1, v2);
         if (cmp != 0)
             return cmp;
-        if (r1 is not null && r2 is not null)
-            return ComparePacmanSegment(r1, r2);
-        return 0;
+        return r1 is not null && r2 is not null ? ComparePacmanSegment(r1, r2) : 0;
     }
 
     private static (long Epoch, string Version, string? Revision) SplitEpochVersionRev(string raw)
@@ -113,9 +109,7 @@ public static class VersionComparer
             rest = rest[(colon + 1)..];
         }
         var dash = rest.LastIndexOf('-');
-        if (dash >= 0)
-            return (epoch, rest[..dash], rest[(dash + 1)..]);
-        return (epoch, rest, null);
+        return dash >= 0 ? (epoch, rest[..dash], rest[(dash + 1)..]) : (epoch, rest, null);
     }
 
     private static int CompareDpkgSegment(string a, string b)
@@ -181,28 +175,10 @@ public static class VersionComparer
             }
             if (i >= a.Length || j >= b.Length) break;
 
-            var isNum = char.IsAsciiDigit(a[i]);
-            var startA = i;
-            var startB = j;
-            if (isNum)
-            {
-                while (i < a.Length && char.IsAsciiDigit(a[i])) i++;
-                while (j < b.Length && char.IsAsciiDigit(b[j])) j++;
-                if (j == startB) return 1;
-                var segA = a[startA..i].TrimStart('0');
-                var segB = b[startB..j].TrimStart('0');
-                if (segA.Length != segB.Length) return segA.Length.CompareTo(segB.Length);
-                var cmp = string.CompareOrdinal(segA, segB);
-                if (cmp != 0) return cmp;
-            }
-            else
-            {
-                while (i < a.Length && char.IsAsciiLetter(a[i])) i++;
-                while (j < b.Length && char.IsAsciiLetter(b[j])) j++;
-                if (j == startB) return -1;
-                var cmp = string.CompareOrdinal(a[startA..i], b[startB..j]);
-                if (cmp != 0) return cmp;
-            }
+            var (cmp, nextI, nextJ) = CompareAlphanumericRun(a, b, i, j);
+            i = nextI;
+            j = nextJ;
+            if (cmp != 0) return cmp;
         }
         if (i >= a.Length && j >= b.Length) return 0;
         return i < a.Length ? 1 : -1;
@@ -217,38 +193,41 @@ public static class VersionComparer
                 return char.IsAsciiLetterOrDigit(a[i]) ? 1 : -1;
             if (!char.IsAsciiLetterOrDigit(a[i]))
             {
-                var sa = i;
-                var sb = j;
+                int sa = i, sb = j;
                 while (i < a.Length && !char.IsAsciiLetterOrDigit(a[i])) i++;
                 while (j < b.Length && !char.IsAsciiLetterOrDigit(b[j])) j++;
                 if (i - sa != j - sb) return (i - sa).CompareTo(j - sb);
                 continue;
             }
-            var isNum = char.IsAsciiDigit(a[i]);
-            var startA = i;
-            var startB = j;
-            if (isNum)
-            {
-                while (i < a.Length && char.IsAsciiDigit(a[i])) i++;
-                while (j < b.Length && char.IsAsciiDigit(b[j])) j++;
-                if (j == startB) return 1;
-                var segA = a[startA..i].TrimStart('0');
-                var segB = b[startB..j].TrimStart('0');
-                if (segA.Length != segB.Length) return segA.Length.CompareTo(segB.Length);
-                var cmp = string.CompareOrdinal(segA, segB);
-                if (cmp != 0) return cmp;
-            }
-            else
-            {
-                while (i < a.Length && char.IsAsciiLetter(a[i])) i++;
-                while (j < b.Length && char.IsAsciiLetter(b[j])) j++;
-                if (j == startB) return -1;
-                var cmp = string.CompareOrdinal(a[startA..i], b[startB..j]);
-                if (cmp != 0) return cmp;
-            }
+
+            var (cmp, nextI, nextJ) = CompareAlphanumericRun(a, b, i, j);
+            i = nextI;
+            j = nextJ;
+            if (cmp != 0) return cmp;
         }
         if (i >= a.Length && j >= b.Length) return 0;
         if (i < a.Length) return char.IsAsciiDigit(a[i]) ? 1 : -1;
         return char.IsAsciiDigit(b[j]) ? -1 : 1;
+    }
+
+    private static (int Cmp, int NextI, int NextJ) CompareAlphanumericRun(string a, string b, int i, int j)
+    {
+        var isNum = char.IsAsciiDigit(a[i]);
+        int startA = i, startB = j;
+        if (isNum)
+        {
+            while (i < a.Length && char.IsAsciiDigit(a[i])) i++;
+            while (j < b.Length && char.IsAsciiDigit(b[j])) j++;
+            if (j == startB) return (1, i, j);
+            var segA = a.AsSpan(startA, i - startA).TrimStart('0');
+            var segB = b.AsSpan(startB, j - startB).TrimStart('0');
+            if (segA.Length != segB.Length) return (segA.Length.CompareTo(segB.Length), i, j);
+            return (segA.SequenceCompareTo(segB), i, j);
+        }
+
+        while (i < a.Length && char.IsAsciiLetter(a[i])) i++;
+        while (j < b.Length && char.IsAsciiLetter(b[j])) j++;
+        if (j == startB) return (-1, i, j);
+        return (a.AsSpan(startA, i - startA).SequenceCompareTo(b.AsSpan(startB, j - startB)), i, j);
     }
 }

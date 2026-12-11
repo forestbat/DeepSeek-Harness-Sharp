@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Text;
 
 namespace Dsh.Software.Platform;
@@ -174,18 +173,13 @@ public static class SoftwareShell
         return $"'{value.Replace("'", "''", StringComparison.Ordinal)}'";
     }
 
-    public static void ConfigureShellCommand(ProcessStartInfo startInfo, string command, string os)
+    public static IReadOnlyList<string> BuildShellArgv(string command, string os, string? effectivePath = null)
     {
         if (os == "windows")
         {
-            var shellExe = Which("pwsh", startInfo.Environment.TryGetValue("PATH", out var pathVal) ? pathVal : null, os)
-                ?? Which("powershell.exe", pathVal, os)
+            var shellExe = Which("pwsh", effectivePath, os)
+                ?? Which("powershell.exe", effectivePath, os)
                 ?? "powershell.exe";
-            startInfo.FileName = shellExe;
-            startInfo.ArgumentList.Add("-NoProfile");
-            startInfo.ArgumentList.Add("-NonInteractive");
-            startInfo.ArgumentList.Add("-ExecutionPolicy");
-            startInfo.ArgumentList.Add("Bypass");
             var trimmed = command.TrimStart();
             // Quoted paths require PowerShell's call operator (&) so they execute instead of failing syntax or echoing a literal string.
             var effectiveCommand = trimmed.Length > 0 && trimmed[0] is '\'' or '"' && TryParseSimpleCommand(trimmed, os) is not null
@@ -193,19 +187,11 @@ public static class SoftwareShell
                 : command;
             var wrapped = $"$ErrorActionPreference = 'Stop'; {effectiveCommand}; if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}";
             var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(wrapped));
-            startInfo.ArgumentList.Add("-EncodedCommand");
-            startInfo.ArgumentList.Add(encoded);
+            return [shellExe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded];
         }
-        else
-        {
-            startInfo.FileName = "/bin/bash";
-            if (!File.Exists("/bin/bash"))
-                startInfo.FileName = "bash";
-            startInfo.ArgumentList.Add("-eo");
-            startInfo.ArgumentList.Add("pipefail");
-            startInfo.ArgumentList.Add("-c");
-            startInfo.ArgumentList.Add(command);
-        }
+
+        var bashExe = File.Exists("/bin/bash") ? "/bin/bash" : (Which("bash", effectivePath, os) ?? "bash");
+        return [bashExe, "-eo", "pipefail", "-c", command];
     }
 
     public static string BuildEffectivePath(IEnumerable<string> extraDirs, string homeDir, string? basePath = null, string? os = null)

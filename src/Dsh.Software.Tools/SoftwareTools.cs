@@ -1,24 +1,55 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
-using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using Dsh.Agent;
 using Dsh.Llm;
 using Dsh.Runtime;
 using Dsh.Safety;
 using Dsh.Software.Catalog;
+using Dsh.Software.Engine;
+using Dsh.Software.Platform;
 
 namespace Dsh.Software.Tools;
+
+internal sealed record SoftwareToolStatusResponse(
+    [property: JsonPropertyName("available")] bool Available,
+    [property: JsonPropertyName("platformSupported")] bool PlatformSupported,
+    [property: JsonPropertyName("version")] string? Version,
+    [property: JsonPropertyName("total")] int Total,
+    [property: JsonPropertyName("matched")] int Matched,
+    [property: JsonPropertyName("items")] IReadOnlyList<SoftwareSnapshotItem> Items);
+
+internal sealed record SoftwareToolRunResponse(
+    [property: JsonPropertyName("ran")] bool Ran,
+    [property: JsonPropertyName("runId")] string? RunId,
+    [property: JsonPropertyName("succeeded")] bool Succeeded,
+    [property: JsonPropertyName("ok")] int Ok,
+    [property: JsonPropertyName("total")] int Total,
+    [property: JsonPropertyName("failed")] int Failed,
+    [property: JsonPropertyName("skipped")] IReadOnlyList<SoftwareSkippedItem> Skipped,
+    [property: JsonPropertyName("logs")] IReadOnlyList<string>? Logs = null);
+
+[JsonSourceGenerationOptions(PropertyNameCaseInsensitive = true, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull, WriteIndented = false)]
+[JsonSerializable(typeof(SoftwareToolStatusResponse))]
+[JsonSerializable(typeof(SoftwareToolRunResponse))]
+[JsonSerializable(typeof(SoftwarePlan))]
+[JsonSerializable(typeof(SoftwareExplain))]
+[JsonSerializable(typeof(SoftwareDoctor))]
+internal partial class SoftwareToolJsonContext : JsonSerializerContext;
 
 /** Exposes user-scope software discovery, planning, diagnostics, and safety-approved install/update/retry tools. */
 public sealed class SoftwareTools(SoftwareService service) : IDisposable
 {
     private const string ToolGroup = "software";
-    private const string ToolGroupSummary = "Inspect and manage user-scope developer tools, runtimes, and packages cleanly without external binaries.";
+    private const string ToolGroupSummary = "Inspect and manage user-scope developer tools, runtimes, and packages cleanly.";
 
     private readonly List<IDisposable> _registrations = [];
+    private Context? _registeredContext;
     private int _disposed;
 
     public IDisposable Register(Context context)
     {
+        _registeredContext = context;
         var runtime = context.Get<ToolRuntime>(ToolRuntime.ServiceName)!;
         _registrations.Add(runtime.Register(Define(
             "software_status",
@@ -50,7 +81,7 @@ public sealed class SoftwareTools(SoftwareService service) : IDisposable
             readOnly: true)));
         _registrations.Add(runtime.Register(Define(
             "software_install",
-            "Install requested catalog tools, configs, or bundles into user scope after user approval.",
+            "Install requested catalog tools or bundles into user scope after user approval.",
             """{"items":{"type":"array","items":{"type":"string"},"description":"Catalog item or bundle ids to install."},"force":{"type":"boolean","description":"Reinstall even if already present."}}""",
             ["items"],
             (args, exec) => RunWithApprovalAsync("install", ReadItems(args), args.TryGetProperty("force", out var f) && f.ValueKind == JsonValueKind.True, exec),
@@ -96,15 +127,9 @@ public sealed class SoftwareTools(SoftwareService service) : IDisposable
             return true;
         }).ToList();
 
-        return new JsonObject
-        {
-            ["available"] = snapshot.Available,
-            ["platformSupported"] = snapshot.PlatformSupported,
-            ["version"] = snapshot.EngineVersion,
-            ["total"] = snapshot.Items.Count,
-            ["matched"] = filtered.Count,
-            ["items"] = new JsonArray(filtered.Select(SerializeSnapshotItem).ToArray()),
-        };
+        return JsonSerializer.SerializeToElement(
+            new SoftwareToolStatusResponse(snapshot.Available, snapshot.PlatformSupported, snapshot.EngineVersion, snapshot.Items.Count, filtered.Count, filtered),
+            SoftwareToolJsonContext.Default.SoftwareToolStatusResponse);
     }
 
     private async Task<object?> PlanAsync(JsonElement arguments, ToolRunContext execution)
@@ -112,29 +137,14 @@ public sealed class SoftwareTools(SoftwareService service) : IDisposable
         var operation = ReadOptionalString(arguments, "operation") ?? "install";
         var items = ReadItems(arguments);
         var plan = await service.PlanAsync(operation, items, cancellationToken: execution.Signal).ConfigureAwait(false);
-        return SerializePlan(plan);
+        return JsonSerializer.SerializeToElement(plan, SoftwareToolJsonContext.Default.SoftwarePlan);
     }
 
     private async Task<object?> ExplainAsync(JsonElement arguments, ToolRunContext execution)
     {
         var itemId = arguments.GetProperty("item").GetString()!;
         var explain = await service.ExplainAsync(itemId, execution.Signal).ConfigureAwait(false);
-        var result = new JsonObject
-        {
-            ["item"] = SerializeStatus(explain.Item),
-            ["description"] = explain.Desc,
-            ["plan"] = explain.Plan is not null ? SerializePlan(explain.Plan) : null,
-        };
-        if (explain.Detect is { } detect)
-        {
-            result["detect"] = new JsonObject
-            {
-                ["command"] = detect.Cmd,
-                ["exit"] = detect.Exit,
-                ["output"] = detect.Output,
-            };
-        }
-        return result;
+        return JsonSerializer.SerializeToElement(explain, SoftwareToolJsonContext.Default.SoftwareExplain);
     }
 
     private Task<object?> DoctorAsync(JsonElement arguments, ToolRunContext execution)
@@ -142,24 +152,7 @@ public sealed class SoftwareTools(SoftwareService service) : IDisposable
         _ = arguments;
         execution.Signal.ThrowIfCancellationRequested();
         var doctor = service.Doctor();
-        var result = new JsonObject
-        {
-            ["engineVersion"] = doctor.EngineVersion,
-            ["os"] = doctor.Facts.Os,
-            ["arch"] = doctor.Facts.Arch,
-            ["distroId"] = doctor.Facts.DistroId,
-            ["wsl"] = doctor.Facts.Wsl,
-            ["userMode"] = doctor.Facts.UserMode,
-            ["stateDir"] = doctor.StateDir,
-            ["configDir"] = doctor.ConfigDir,
-            ["warnings"] = new JsonArray(doctor.Warnings.Select(w => (JsonNode?)JsonValue.Create(w)).ToArray()),
-            ["pathDirs"] = new JsonArray(doctor.Path.Select(p => (JsonNode?)new JsonObject
-            {
-                ["dir"] = p.Dir,
-                ["exists"] = p.Exists,
-            }).ToArray()),
-        };
-        return Task.FromResult<object?>(result);
+        return Task.FromResult<object?>(JsonSerializer.SerializeToElement(doctor, SoftwareToolJsonContext.Default.SoftwareDoctor));
     }
 
     private async Task<object?> RunWithApprovalAsync(
@@ -174,62 +167,78 @@ public sealed class SoftwareTools(SoftwareService service) : IDisposable
 
         if (plan.Units.Count == 0)
         {
-            return new JsonObject
-            {
-                ["ran"] = false,
-                ["succeeded"] = true,
-                ["ok"] = 0,
-                ["total"] = 0,
-                ["failed"] = 0,
-                ["skipped"] = SerializeSkipped(plan.Skipped),
-            };
+            return JsonSerializer.SerializeToElement(
+                new SoftwareToolRunResponse(false, null, true, 0, 0, 0, plan.Skipped),
+                SoftwareToolJsonContext.Default.SoftwareToolRunResponse);
         }
-
-        var facts = service.ProbeFacts();
-        var summary = BuildApprovalSummary(operation, plan);
-        var approval = execution.Agent is { } agent
-            ? new SettingsApproval(new ApprovalRequest(agent, execution.Name, execution.CallId, summary, execution.Arguments.GetRawText()))
-            : (SettingsApproval?)null;
-        await SafetyFileAccess.AuthorizeAsync(facts.StateDir, "write", execution, execution.Signal, approval).ConfigureAwait(false);
 
         var runId = Guid.NewGuid().ToString("N");
-        List<string> logs = [];
-        var outcome = await service.RunAsync(runId, operation, items, force, ev =>
-        {
-            if (ev.Event == "line" && !string.IsNullOrWhiteSpace(ev.Line))
-                logs.Add(ev.Line);
-        }, execution.Signal).ConfigureAwait(false);
+        await AuthorizePlannedStepsAsync(plan, runId, execution).ConfigureAwait(false);
 
-        return new JsonObject
-        {
-            ["ran"] = true,
-            ["runId"] = runId,
-            ["succeeded"] = outcome.Succeeded,
-            ["ok"] = outcome.Ok,
-            ["total"] = outcome.Total,
-            ["failed"] = outcome.Failed,
-            ["skipped"] = SerializeSkipped(plan.Skipped),
-            ["logs"] = new JsonArray(logs.TakeLast(40).Select(line => (JsonNode?)JsonValue.Create(line)).ToArray()),
-        };
+        ConcurrentQueue<string> logs = new();
+        var outcome = await service.RunPlanAsync(
+            runId,
+            plan,
+            ev =>
+            {
+                if (ev.Event == "line" && !string.IsNullOrWhiteSpace(ev.Line))
+                    logs.Enqueue(ev.Line);
+            },
+            execution.Signal,
+            execution).ConfigureAwait(false);
+
+        return JsonSerializer.SerializeToElement(
+            new SoftwareToolRunResponse(true, runId, outcome.Succeeded, outcome.Ok, outcome.Total, outcome.Failed, plan.Skipped, [.. logs.TakeLast(40)]),
+            SoftwareToolJsonContext.Default.SoftwareToolRunResponse);
     }
 
-    private static string BuildApprovalSummary(string operation, SoftwarePlan plan)
+    private async Task AuthorizePlannedStepsAsync(SoftwarePlan plan, string runId, ToolRunContext execution)
     {
-        List<string> lines = new(plan.Units.Count + 1)
-        {
-            $"Approve user-scope software {operation} ({plan.Units.Count} unit(s)):",
-        };
+        var safety = SafetyBoundary.Resolve(execution.Agent?.Ctx ?? _registeredContext);
+        if (safety is null)
+            return;
+
+        var facts = service.ProbeFacts();
+        var catalog = CatalogLoader.Load(facts.ConfigDir, service.Options.CatalogOverlayPaths, facts.StateDir).Document;
+        var effectivePath = service.BuildEffectivePath(catalog, facts);
+        var workDir = SoftwareExecutor.RunWorkingDirectory(facts, runId);
+
+        HashSet<string> authorizedBinDirs = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> authorizedExes = new(StringComparer.OrdinalIgnoreCase);
+
         foreach (var unit in plan.Units)
         {
-            var commands = unit.Steps
-                .Where(step => !string.IsNullOrWhiteSpace(step.Cmd))
-                .Select(step => step.Cmd!.Trim());
-            var preview = string.Join(" && ", commands);
-            lines.Add(preview.Length > 0
-                ? $"- {unit.Id} ({unit.Action} via {unit.Via}, {unit.Scope}): {preview}"
-                : $"- {unit.Id} ({unit.Action} via {unit.Via}, {unit.Scope})");
+            foreach (var step in unit.Steps)
+            {
+                if (step.NativeApply is { Kind: NativeStepKind.FetchRelease } fetch)
+                {
+                    if (fetch.Params.TryGetValue("to", out var binDir) && authorizedBinDirs.Add(binDir))
+                    {
+                        await safety.AuthorizeFileAsync(
+                            execution.PermissionNamespace,
+                            execution,
+                            binDir,
+                            "write",
+                            execution.Signal).ConfigureAwait(false);
+                    }
+                    continue;
+                }
+
+                if (!string.IsNullOrWhiteSpace(step.Cmd))
+                {
+                    var exe = SoftwareShell.BuildShellArgv(step.Cmd, facts.Os, effectivePath)[0];
+                    if (authorizedExes.Add(exe))
+                    {
+                        await safety.AuthorizeProcessAsync(
+                            execution.PermissionNamespace,
+                            execution,
+                            exe,
+                            workDir,
+                            execution.Signal).ConfigureAwait(false);
+                    }
+                }
+            }
         }
-        return string.Join(Environment.NewLine, lines);
     }
 
     private static ToolDefinition Define(
@@ -242,14 +251,14 @@ public sealed class SoftwareTools(SoftwareService service) : IDisposable
     {
         Name = name,
         Description = description,
-        Parameters = new JsonObject
+        Parameters = new System.Text.Json.Nodes.JsonObject
         {
             ["type"] = "object",
             ["additionalProperties"] = false,
-            ["properties"] = JsonNode.Parse(properties),
-            ["required"] = new JsonArray(required.Select(value => (JsonNode?)JsonValue.Create(value)).ToArray()),
+            ["properties"] = System.Text.Json.Nodes.JsonNode.Parse(properties),
+            ["required"] = new System.Text.Json.Nodes.JsonArray(required.Select(value => (System.Text.Json.Nodes.JsonNode?)System.Text.Json.Nodes.JsonValue.Create(value)).ToArray()),
         },
-        Output = new ToolOutputDefinition(new JsonObject { ["type"] = "object" }, (_, value) => [new TextBlock(value.GetRawText())]),
+        Output = new ToolOutputDefinition(new System.Text.Json.Nodes.JsonObject { ["type"] = "object" }, (_, value) => [new TextBlock(value.GetRawText())]),
         Disclosure = new ToolDisclosure(ToolGroup, ToolGroupSummary),
         IsConcurrencySafe = readOnly ? _ => true : null,
         MediatesFileAccess = !readOnly,
@@ -271,80 +280,6 @@ public sealed class SoftwareTools(SoftwareService service) : IDisposable
         => arguments.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String
             ? value.GetString()
             : null;
-
-    private static JsonObject SerializeSnapshotItem(SoftwareSnapshotItem item)
-    {
-        var obj = SerializeStatus(item.Status);
-        obj["description"] = item.Description;
-        obj["bundles"] = new JsonArray(item.Bundles.Select(b => (JsonNode?)JsonValue.Create(b)).ToArray());
-        obj["recommended"] = item.IsRecommended;
-        return obj;
-    }
-
-    private static JsonObject SerializeStatus(SoftwareItemStatus status) => new()
-    {
-        ["id"] = status.Id,
-        ["kind"] = status.Kind,
-        ["category"] = status.Category,
-        ["label"] = status.Label,
-        ["present"] = status.Present,
-        ["version"] = status.Version,
-        ["ownership"] = status.Ownership,
-        ["path"] = status.Path,
-        ["via"] = status.Via,
-        ["scope"] = status.Scope,
-        ["latest"] = status.Latest,
-        ["reason"] = status.Reason,
-        ["lastError"] = status.LastError,
-    };
-
-    private static JsonObject SerializePlan(SoftwarePlan plan)
-    {
-        var units = new JsonArray();
-        foreach (var unit in plan.Units)
-        {
-            var steps = new JsonArray();
-            foreach (var step in unit.Steps)
-            {
-                steps.Add((JsonNode?)new JsonObject
-                {
-                    ["label"] = step.Label,
-                    ["command"] = step.Cmd,
-                });
-            }
-            units.Add((JsonNode?)new JsonObject
-            {
-                ["id"] = unit.Id,
-                ["kind"] = unit.Kind,
-                ["action"] = unit.Action,
-                ["via"] = unit.Via,
-                ["scope"] = unit.Scope,
-                ["steps"] = steps,
-                ["dependencies"] = new JsonArray(unit.Deps.Select(d => (JsonNode?)JsonValue.Create(d)).ToArray()),
-                ["reason"] = unit.Reason,
-            });
-        }
-        return new JsonObject
-        {
-            ["needsSudo"] = plan.NeedsSudo,
-            ["units"] = units,
-            ["skipped"] = SerializeSkipped(plan.Skipped),
-        };
-    }
-
-    private static JsonArray SerializeSkipped(IReadOnlyList<SoftwareSkippedItem> skipped)
-    {
-        var arr = new JsonArray();
-        foreach (var item in skipped)
-        {
-            arr.Add((JsonNode?)new JsonObject
-            {
-                ["id"] = item.Id,
-                ["reason"] = item.Reason,
-            });
-        }
-        return arr;
-    }
 
     public void Dispose()
     {

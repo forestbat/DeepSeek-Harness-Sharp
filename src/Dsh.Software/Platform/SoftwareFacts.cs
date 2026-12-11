@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using Dsh.Runtime;
 
 namespace Dsh.Software.Platform;
 
@@ -8,11 +9,9 @@ public enum PrivilegeKind
     None,
     Admin,
     Root,
-    PasswordlessSudo,
-    Sudo,
 }
 
-/** Probed host OS, architecture, shell, and privilege environment facts. */
+/** Probed host OS, architecture, shell, helper command availability, and storage environment facts. */
 public sealed record SoftwareFacts(
     string Os,
     string DistroId,
@@ -29,17 +28,26 @@ public sealed record SoftwareFacts(
     string HomeDir,
     bool UserMode,
     string StateDir,
-    string ConfigDir)
+    string ConfigDir,
+    IReadOnlyList<string>? Commands = null)
 {
-    public bool CanElevate => !UserMode && Privilege is PrivilegeKind.Root or PrivilegeKind.PasswordlessSudo or PrivilegeKind.Admin;
+    private static readonly string[] HelperCommands = ["brew", "winget", "scoop", "curl", "git", "unzip", "python3"];
+
+    public bool CanElevate => !UserMode && Privilege is PrivilegeKind.Root or PrivilegeKind.Admin;
 
     public bool IsRoot => Privilege == PrivilegeKind.Root;
 
     public string VariantKey => Os == "linux" ? Arch : $"{Os}-{Arch}";
 
+    public bool HasCommand(string command)
+        => (Commands ?? Shells).Any(entry => string.Equals(entry, command, StringComparison.OrdinalIgnoreCase));
+
     public SoftwareFactsSnapshot ToSnapshot() => new(Os, DistroId, DistroName, Arch, Wsl, UserMode);
 
-    public static SoftwareFacts Probe(string? stateDirOverride = null, string? configDirOverride = null, bool userMode = true)
+    public static SoftwareFacts Probe(
+        DshPaths? paths = null,
+        bool userMode = true,
+        string? homeDirOverride = null)
     {
         var os = OperatingSystem.IsWindows() ? "windows"
             : OperatingSystem.IsMacOS() ? "macos"
@@ -52,20 +60,20 @@ public sealed record SoftwareFacts(
         };
 
         var (distroId, distroName, families) = ProbeDistro(os);
-        var homeDir = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var homeDir = !string.IsNullOrWhiteSpace(homeDirOverride)
+            ? Path.GetFullPath(homeDirOverride)
+            : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         if (string.IsNullOrWhiteSpace(homeDir))
             homeDir = Path.GetTempPath();
         var user = Environment.UserName;
         var hostname = Environment.MachineName;
 
-        var stateDir = !string.IsNullOrWhiteSpace(stateDirOverride)
-            ? Path.GetFullPath(stateDirOverride)
-            : DefaultStateDir(homeDir);
-        var configDir = !string.IsNullOrWhiteSpace(configDirOverride)
-            ? Path.GetFullPath(configDirOverride)
-            : DefaultConfigDir(homeDir);
+        var resolvedPaths = paths ?? DshPaths.Default(Path.Combine(homeDir, ".dsh"));
+        var stateDir = Path.Combine(resolvedPaths.CachePath, "software");
+        var configDir = Path.Combine(resolvedPaths.Root, "software");
 
         var shells = ProbeShells(os);
+        var commands = ProbeAvailableCommands(shells, os);
         var privilege = ProbePrivilege(os);
         var wsl = os == "linux" && ProbeWsl();
         var container = os == "linux" && (File.Exists("/.dockerenv") || File.Exists("/run/.containerenv"));
@@ -87,29 +95,8 @@ public sealed record SoftwareFacts(
             homeDir,
             userMode,
             stateDir,
-            configDir);
-    }
-
-    public static string DefaultStateDir(string homeDir)
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            var localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            var root = string.IsNullOrWhiteSpace(localApp) ? Path.Combine(homeDir, "AppData", "Local") : localApp;
-            return Path.Combine(root, "dsh-software", "state");
-        }
-        return Path.Combine(homeDir, ".local", "state", "dsh-software");
-    }
-
-    public static string DefaultConfigDir(string homeDir)
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-            var root = string.IsNullOrWhiteSpace(appData) ? Path.Combine(homeDir, "AppData", "Roaming") : appData;
-            return Path.Combine(root, "dsh-software");
-        }
-        return Path.Combine(homeDir, ".config", "dsh-software");
+            configDir,
+            commands);
     }
 
     private static (string Id, string Name, IReadOnlyList<string> Families) ProbeDistro(string os)
@@ -174,6 +161,17 @@ public sealed record SoftwareFacts(
             ? ["pwsh", "powershell", "bash"]
             : ["bash", "zsh", "pwsh"];
         return [.. candidates.Where(shell => SoftwareShell.Which(shell, os: os) is not null)];
+    }
+
+    private static IReadOnlyList<string> ProbeAvailableCommands(IReadOnlyList<string> shells, string os)
+    {
+        List<string> found = [.. shells];
+        foreach (var cmd in HelperCommands)
+        {
+            if (!found.Contains(cmd, StringComparer.OrdinalIgnoreCase) && SoftwareShell.Which(cmd, os: os) is not null)
+                found.Add(cmd);
+        }
+        return found;
     }
 
     private static PrivilegeKind ProbePrivilege(string os)

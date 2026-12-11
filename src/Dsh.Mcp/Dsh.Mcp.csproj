@@ -12,7 +12,6 @@
     <ProjectReference Include="..\Dsh.Llm\Dsh.Llm.csproj" />
     <ProjectReference Include="..\Dsh.Runtime\Dsh.Runtime.csproj" />
     <ProjectReference Include="..\Dsh.Sandbox\Dsh.Sandbox.csproj" />
-    <ProjectReference Include="..\Dsh.Software\Dsh.Software.csproj" />
   </ItemGroup>
 
   <ItemGroup>

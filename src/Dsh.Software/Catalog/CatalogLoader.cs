@@ -1,70 +1,38 @@
+using System.Collections.Concurrent;
+using System.Text;
 using Dsh.Software.Serialization;
 
 namespace Dsh.Software.Catalog;
 
-/** Loads embedded, user-directory, and explicit YAML/JSON catalog layers and merges them cleanly. */
+/** Loads embedded, user-directory, and explicit YAML/JSON catalog layers with mtime-keyed process caching. */
 public static class CatalogLoader
 {
     public const int SupportedSchema = 1;
     private const string EmbeddedPrefix = "Dsh.Software.Catalog.Embedded.";
+    private const int MaxCacheEntries = 32;
     private static readonly string[] CatalogExtensions = [".yaml", ".yml", ".json"];
+    private static readonly ConcurrentDictionary<string, CatalogLoadResult> Cache = new(StringComparer.Ordinal);
+    private static readonly Lazy<CatalogLoadResult> EmbeddedOnlyResult = new(LoadEmbeddedOnly, LazyThreadSafetyMode.ExecutionAndPublication);
 
     public static CatalogLoadResult Load(
         string? configDir = null,
         IReadOnlyList<string>? extraOverlayPaths = null,
         string? stateDir = null)
     {
-        List<CatalogLayer> layers = [];
         List<string> warnings = [];
+        var overlayFiles = DiscoverOverlayFiles(configDir, extraOverlayPaths, stateDir, warnings);
+        if (overlayFiles.Count == 0 && warnings.Count == 0)
+            return EmbeddedOnlyResult.Value;
 
-        var embedded = ReadEmbeddedSources();
-        var merged = MergeLayer(embedded, "embedded", warnings);
-        layers.AddRange(embedded.Select(source => new CatalogLayer(source.Name, "embedded")));
+        var cacheKey = BuildCacheKey(overlayFiles, warnings);
+        if (Cache.TryGetValue(cacheKey, out var cached))
+            return cached;
 
-        List<(string Name, string Text)> overlays = [];
-        if (!string.IsNullOrWhiteSpace(stateDir))
-        {
-            foreach (var ext in CatalogExtensions)
-            {
-                var rootCatalog = Path.Combine(stateDir, $"catalog{ext}");
-                if (File.Exists(rootCatalog))
-                    overlays.Add((Path.GetFileName(rootCatalog), File.ReadAllText(rootCatalog)));
-            }
-            CollectDirectoryOverlays(Path.Combine(stateDir, "catalogs"), overlays);
-        }
-
-        if (!string.IsNullOrWhiteSpace(configDir))
-            CollectDirectoryOverlays(Path.Combine(configDir, "catalog.d"), overlays);
-
-        if (extraOverlayPaths is not null)
-        {
-            foreach (var rawPath in extraOverlayPaths.Where(path => !string.IsNullOrWhiteSpace(path)))
-            {
-                var path = Path.GetFullPath(rawPath);
-                if (Directory.Exists(path))
-                {
-                    CollectDirectoryOverlays(path, overlays);
-                }
-                else if (File.Exists(path))
-                {
-                    overlays.Add((Path.GetFileName(path), File.ReadAllText(path)));
-                }
-                else
-                {
-                    warnings.Add($"Catalog overlay not found: {path}");
-                }
-            }
-        }
-
-        if (overlays.Count > 0)
-        {
-            var overlayMap = MergeLayer(overlays, "overlay", warnings, merged);
-            merged = SoftwareCatalogParser.MergeMaps(merged, overlayMap);
-            layers.AddRange(overlays.Select(source => new CatalogLayer(source.Name, "overlay")));
-        }
-
-        var document = ParseDocument(merged);
-        return new CatalogLoadResult(document, layers, warnings);
+        var result = LoadUncached(overlayFiles, warnings);
+        if (Cache.Count >= MaxCacheEntries)
+            Cache.Clear();
+        Cache.TryAdd(cacheKey, result);
+        return result;
     }
 
     public static CatalogLoadResult LoadFromTexts(params (string Name, string Text)[] sources)
@@ -76,7 +44,82 @@ public static class CatalogLoader
         return new CatalogLoadResult(document, layers, warnings);
     }
 
-    private static void CollectDirectoryOverlays(string directory, List<(string Name, string Text)> overlays)
+    private static CatalogLoadResult LoadEmbeddedOnly() => LoadUncached([], []);
+
+    private static CatalogLoadResult LoadUncached(List<string> overlayFiles, List<string> warnings)
+    {
+        List<CatalogLayer> layers = [];
+        var embedded = ReadEmbeddedSources();
+        var merged = MergeLayer(embedded, "embedded", warnings);
+        layers.AddRange(embedded.Select(source => new CatalogLayer(source.Name, "embedded")));
+
+        if (overlayFiles.Count > 0)
+        {
+            List<(string Name, string Text)> overlays = new(overlayFiles.Count);
+            foreach (var file in overlayFiles)
+                overlays.Add((Path.GetFileName(file), File.ReadAllText(file)));
+
+            var overlayMap = MergeLayer(overlays, "overlay", warnings, merged);
+            merged = SoftwareCatalogParser.MergeMaps(merged, overlayMap);
+            layers.AddRange(overlays.Select(source => new CatalogLayer(source.Name, "overlay")));
+        }
+
+        return new CatalogLoadResult(ParseDocument(merged), layers, warnings);
+    }
+
+    private static List<string> DiscoverOverlayFiles(
+        string? configDir,
+        IReadOnlyList<string>? extraOverlayPaths,
+        string? stateDir,
+        List<string> warnings)
+    {
+        List<string> files = [];
+        if (!string.IsNullOrWhiteSpace(stateDir))
+        {
+            foreach (var ext in CatalogExtensions)
+            {
+                var rootCatalog = Path.Combine(stateDir, $"catalog{ext}");
+                if (File.Exists(rootCatalog))
+                    files.Add(Path.GetFullPath(rootCatalog));
+            }
+            CollectDirectoryFiles(Path.Combine(stateDir, "catalogs"), files);
+        }
+
+        if (!string.IsNullOrWhiteSpace(configDir))
+            CollectDirectoryFiles(Path.Combine(configDir, "catalog.d"), files);
+
+        if (extraOverlayPaths is not null)
+        {
+            foreach (var rawPath in extraOverlayPaths.Where(path => !string.IsNullOrWhiteSpace(path)))
+            {
+                var path = Path.GetFullPath(rawPath);
+                if (Directory.Exists(path))
+                    CollectDirectoryFiles(path, files);
+                else if (File.Exists(path))
+                    files.Add(path);
+                else
+                    warnings.Add($"Catalog overlay not found: {path}");
+            }
+        }
+        return files;
+    }
+
+    private static string BuildCacheKey(IReadOnlyList<string> files, IReadOnlyList<string> warnings)
+    {
+        StringBuilder sb = new();
+        foreach (var file in files)
+        {
+            var info = new FileInfo(file);
+            sb.Append(file).Append('|')
+              .Append(info.Exists ? info.LastWriteTimeUtc.Ticks : -1).Append('|')
+              .Append(info.Exists ? info.Length : -1).Append('\n');
+        }
+        foreach (var warning in warnings)
+            sb.Append("W:").Append(warning).Append('\n');
+        return sb.ToString();
+    }
+
+    private static void CollectDirectoryFiles(string directory, List<string> files)
     {
         if (!Directory.Exists(directory))
             return;
@@ -84,7 +127,7 @@ public static class CatalogLoader
             .Where(static path => IsCatalogExtension(Path.GetExtension(path)))
             .OrderBy(Path.GetFileName, StringComparer.Ordinal))
         {
-            overlays.Add((Path.GetFileName(file), File.ReadAllText(file)));
+            files.Add(Path.GetFullPath(file));
         }
     }
 
@@ -119,7 +162,6 @@ public static class CatalogLoader
     {
         var root = CatalogMapValue.Empty;
         HashSet<string> definedTools = new(StringComparer.Ordinal);
-        HashSet<string> definedConfigs = new(StringComparer.Ordinal);
 
         foreach (var (name, text) in sources)
         {
@@ -127,7 +169,6 @@ public static class CatalogLoader
             map = InjectCategories(map, name, baseMap, root);
 
             CheckDuplicates(map, "tools", definedTools, name, layerName, warnings);
-            CheckDuplicates(map, "configs", definedConfigs, name, layerName, warnings);
             root = SoftwareCatalogParser.MergeMaps(root, map);
         }
 
@@ -144,35 +185,33 @@ public static class CatalogLoader
         if (stem is "templates" or "sets")
             return map;
 
+        if (!map.Entries.TryGetValue("tools", out var sectionVal) || sectionVal is not CatalogMapValue sectionMap)
+            return map;
+
         Dictionary<string, CatalogValue> updatedRoot = new(map.Entries, StringComparer.Ordinal);
-        foreach (var section in new[] { "tools", "configs" })
+        Dictionary<string, CatalogValue> updatedTools = new(sectionMap.Entries, StringComparer.Ordinal);
+        foreach (var (id, itemVal) in sectionMap.Entries)
         {
-            if (!updatedRoot.TryGetValue(section, out var sectionVal) || sectionVal is not CatalogMapValue sectionMap)
-                continue;
-            Dictionary<string, CatalogValue> updatedSection = new(sectionMap.Entries, StringComparer.Ordinal);
-            foreach (var (id, itemVal) in sectionMap.Entries)
+            if (itemVal is not CatalogMapValue itemMap ||
+                itemMap.Entries.ContainsKey("category") ||
+                HasExistingCategory(baseMap, id) ||
+                HasExistingCategory(layerMap, id))
             {
-                if (itemVal is not CatalogMapValue itemMap ||
-                    itemMap.Entries.ContainsKey("category") ||
-                    HasExistingCategory(baseMap, section, id) ||
-                    HasExistingCategory(layerMap, section, id))
-                {
-                    continue;
-                }
-                Dictionary<string, CatalogValue> withCategory = new(itemMap.Entries, StringComparer.Ordinal)
-                {
-                    ["category"] = new CatalogStringValue(stem),
-                };
-                updatedSection[id] = new CatalogMapValue(withCategory);
+                continue;
             }
-            updatedRoot[section] = new CatalogMapValue(updatedSection);
+            Dictionary<string, CatalogValue> withCategory = new(itemMap.Entries, StringComparer.Ordinal)
+            {
+                ["category"] = new CatalogStringValue(stem),
+            };
+            updatedTools[id] = new CatalogMapValue(withCategory);
         }
+        updatedRoot["tools"] = new CatalogMapValue(updatedTools);
         return new CatalogMapValue(updatedRoot);
     }
 
-    private static bool HasExistingCategory(CatalogMapValue? map, string section, string id)
+    private static bool HasExistingCategory(CatalogMapValue? map, string id)
         => map is not null &&
-           map.Entries.TryGetValue(section, out var sectionVal) &&
+           map.Entries.TryGetValue("tools", out var sectionVal) &&
            sectionVal is CatalogMapValue sectionMap &&
            sectionMap.Entries.TryGetValue(id, out var itemVal) &&
            itemVal is CatalogMapValue itemMap &&
@@ -204,12 +243,10 @@ public static class CatalogLoader
             : new EnvSettings([], [], new BinDirs());
 
         var methods = ParseSection(root, "methods", ParseMethod);
-        var actions = ParseSection(root, "actions", ParseAction);
         var tools = ParseSection(root, "tools", ParseTool);
-        var configs = ParseSection(root, "configs", ParseConfig);
         var bundles = ParseSection(root, "bundles", ParseBundle);
 
-        return new CatalogDocument(schema, minVersion, env, methods, actions, tools, configs, bundles);
+        return new CatalogDocument(schema, minVersion, env, methods, tools, bundles);
     }
 
     private static Dictionary<string, T> ParseSection<T>(CatalogMapValue root, string key, Func<CatalogMapValue, T> parser)
@@ -251,13 +288,6 @@ public static class CatalogLoader
         Update: ReadOptionalString(map, "update"),
         Installed: ParseQuery(map, "installed"),
         Latest: ParseQuery(map, "latest"));
-
-    private static ActionSpec ParseAction(CatalogMapValue map) => new(
-        Desc: ReadOptionalString(map, "desc"),
-        Defaults: ReadSubMap(map, "defaults"),
-        Check: ReadOptionalString(map, "check"),
-        Apply: ReadOptionalString(map, "apply"),
-        Revert: ReadOptionalString(map, "revert"));
 
     private static ToolSpec ParseTool(CatalogMapValue map)
     {
@@ -306,47 +336,6 @@ public static class CatalogLoader
             Lanes: ReadStringList(map, "lanes"),
             Update: ReadOptionalString(map, "update"),
             Latest: ParseQuery(map, "latest"),
-            Params: parameters);
-    }
-
-    private static ConfigSpec ParseConfig(CatalogMapValue map)
-    {
-        List<StepSpec> steps = [];
-        if (map.Entries.TryGetValue("steps", out var stepsVal) && stepsVal is CatalogArrayValue arr)
-        {
-            foreach (var item in arr.Items)
-            {
-                if (item is not CatalogMapValue stepMap)
-                    throw new FormatException("Config step entry must be a mapping.");
-                steps.Add(ParseStep(stepMap));
-            }
-        }
-        return new ConfigSpec(
-            Desc: ReadOptionalString(map, "desc"),
-            Category: ReadOptionalString(map, "category"),
-            Depends: ReadStringList(map, "depends"),
-            When: ReadStringList(map, "when"),
-            Scope: ParseScope(ReadOptionalString(map, "scope")),
-            Steps: steps,
-            Check: ReadOptionalString(map, "check"),
-            Apply: ReadOptionalString(map, "apply"),
-            Revert: ReadOptionalString(map, "revert"));
-    }
-
-    private static StepSpec ParseStep(CatalogMapValue map)
-    {
-        HashSet<string> reserved = new(["use", "check", "run", "revert"], StringComparer.Ordinal);
-        Dictionary<string, CatalogValue> parameters = new(StringComparer.Ordinal);
-        foreach (var (key, value) in map.Entries)
-        {
-            if (!reserved.Contains(key))
-                parameters[key] = value;
-        }
-        return new StepSpec(
-            Use: ReadOptionalString(map, "use"),
-            Check: ReadOptionalString(map, "check"),
-            Run: ReadOptionalString(map, "run"),
-            Revert: ReadOptionalString(map, "revert"),
             Params: parameters);
     }
 

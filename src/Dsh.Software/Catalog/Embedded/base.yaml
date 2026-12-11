@@ -1,79 +1,15 @@
-# Core package manager foundations, search tools, VCS, and everyday CLI utilities.
+# User-installable search, VCS, and CLI developer essentials not bundled by the OS.
 
 tools:
-  homebrew:
-    desc: "Homebrew, the package manager used by macOS routes"
-    when: ["os:macos"]
-    bin: brew
-    detect:
-      cmd: "brew --version"
-      version: 'Homebrew (\S+)'
-    manual: "https://brew.sh (then open a new terminal)"
-    shell:
-      path: ["/opt/homebrew/bin", "/opt/homebrew/sbin"]
-
-  winget:
-    desc: "Windows Package Manager CLI"
-    when: ["os:windows"]
-    bin: winget
-    detect:
-      cmd: "winget --version"
-      version: 'v?(\S+)'
-    manual: "Install App Installer from Microsoft Store (https://aka.ms/getwinget)"
-
-  scoop:
-    desc: "Scoop user-scope installer for Windows"
-    when: ["os:windows"]
-    bin: scoop
-    detect:
-      cmd: "scoop --version"
-      version: '(\d[\w.\-]+)'
-    install:
-      - method: ps-script
-        url: "https://get.scoop.sh"
-    shell:
-      path: ["~/scoop/shims"]
-
-  choco:
-    desc: "Chocolatey package manager for Windows"
-    when: ["os:windows"]
-    bin: choco
-    detect:
-      cmd: "choco --version"
-      version: '(\S+)'
-    install:
-      - run: "Set-ExecutionPolicy Bypass -Scope Process -Force; irm https://community.chocolatey.org/install.ps1 | iex"
-        scope: system
-
-  git:
-    desc: "Version control"
-    detect:
-      cmd: "git --version"
-      version: 'git version (\S+)'
-    install:
-      - { method: brew, package: git, depends: ["homebrew"] }
-      - { method: apt, package: git }
-      - { method: dnf, package: git }
-      - { method: pacman, package: git }
-      - { method: zypper, package: git }
-      - { method: winget, package: Git.Git, depends: ["winget"] }
-      - { method: scoop, package: git, depends: ["scoop"] }
-      - { method: choco, package: git, depends: ["choco"] }
-
   git-lfs:
     desc: "Large file support for git"
     detect:
       cmd: "git-lfs --version"
       version: 'git-lfs/(\S+)'
     install:
-      - { method: brew, package: git-lfs, depends: ["homebrew"] }
-      - { method: apt, package: git-lfs }
-      - { method: dnf, package: git-lfs }
-      - { method: pacman, package: git-lfs }
-      - { method: zypper, package: git-lfs }
-      - { method: winget, package: GitHub.GitLFS, depends: ["winget"] }
-      - { method: scoop, package: git-lfs, depends: ["scoop"] }
-      - { method: choco, package: git-lfs, depends: ["choco"] }
+      - { method: brew, package: git-lfs }
+      - { method: winget, package: GitHub.GitLFS }
+      - { method: scoop, package: git-lfs }
 
   gh:
     desc: "GitHub CLI"
@@ -81,10 +17,9 @@ tools:
       cmd: "gh --version"
       version: 'gh version (\S+)'
     install:
-      - { method: brew, package: gh, depends: ["homebrew"] }
-      - { method: winget, package: GitHub.cli, depends: ["winget"] }
-      - { method: scoop, package: gh, depends: ["scoop"] }
-      - { method: choco, package: gh, depends: ["choco"] }
+      - { method: brew, package: gh }
+      - { method: winget, package: GitHub.cli }
+      - { method: scoop, package: gh }
       - method: github-release
         repo: "cli/cli"
         asset:
@@ -93,42 +28,15 @@ tools:
           windows-x86_64: "gh_*_windows_amd64.zip"
           windows-aarch64: "gh_*_windows_arm64.zip"
 
-  curl:
-    desc: "HTTP client"
-    install:
-      - { method: apt, package: curl }
-      - { method: dnf, package: curl }
-      - { method: pacman, package: curl }
-      - { method: zypper, package: curl }
-      - { method: scoop, package: curl, depends: ["scoop"] }
-      - { method: choco, package: curl, depends: ["choco"] }
-
-  wget:
-    desc: "HTTP/FTP downloader"
-    install:
-      - { method: brew, package: wget, depends: ["homebrew"] }
-      - { method: apt, package: wget }
-      - { method: dnf, package: wget }
-      - { method: pacman, package: wget }
-      - { method: zypper, package: wget }
-      - { method: winget, package: JernejSimoncic.Wget, depends: ["winget"] }
-      - { method: scoop, package: wget, depends: ["scoop"] }
-      - { method: choco, package: wget, depends: ["choco"] }
-
   jq:
     desc: "Lightweight command-line JSON processor"
     detect:
       cmd: "jq --version"
       version: 'jq-(\S+)'
     install:
-      - { method: brew, package: jq, depends: ["homebrew"] }
-      - { method: apt, package: jq }
-      - { method: dnf, package: jq }
-      - { method: pacman, package: jq }
-      - { method: zypper, package: jq }
-      - { method: winget, package: jqlang.jq, depends: ["winget"] }
-      - { method: scoop, package: jq, depends: ["scoop"] }
-      - { method: choco, package: jq, depends: ["choco"] }
+      - { method: brew, package: jq }
+      - { method: winget, package: jqlang.jq }
+      - { method: scoop, package: jq }
       - method: github-release
         repo: "jqlang/jq"
         asset:
@@ -143,24 +51,15 @@ tools:
       cmd: "rg --version"
       version: 'ripgrep (\S+)'
     install:
-      - { method: brew, package: ripgrep, depends: ["homebrew"] }
-      - { method: winget, package: BurntSushi.ripgrep.MSVC, depends: ["winget"] }
-      - { method: scoop, package: ripgrep, depends: ["scoop"] }
-      - { method: choco, package: ripgrep, depends: ["choco"] }
+      - { method: brew, package: ripgrep }
+      - { method: winget, package: BurntSushi.ripgrep.MSVC }
+      - { method: scoop, package: ripgrep }
       - method: github-release
         repo: "BurntSushi/ripgrep"
         asset:
           x86_64: "ripgrep-*-x86_64-unknown-linux-musl.tar.gz"
           aarch64: "ripgrep-*-aarch64-unknown-linux-musl.tar.gz"
           windows-x86_64: "ripgrep-*-x86_64-pc-windows-msvc.zip"
-      - method: apt
-        package: ripgrep
-      - method: dnf
-        package: ripgrep
-      - method: pacman
-        package: ripgrep
-      - method: zypper
-        package: ripgrep
 
   fd:
     desc: "Fast, user-friendly find alternative (fd / fdfind)"
@@ -168,20 +67,15 @@ tools:
     detect:
       version: '(?:fd|fdfind)\s+(\S+)'
     install:
-      - { method: brew, package: fd, depends: ["homebrew"] }
-      - { method: winget, package: sharkdp.fd, depends: ["winget"] }
-      - { method: scoop, package: fd, depends: ["scoop"] }
-      - { method: choco, package: fd, depends: ["choco"] }
+      - { method: brew, package: fd }
+      - { method: winget, package: sharkdp.fd }
+      - { method: scoop, package: fd }
       - method: github-release
         repo: "sharkdp/fd"
         asset:
           x86_64: "fd-v*-x86_64-unknown-linux-musl.tar.gz"
           aarch64: "fd-v*-aarch64-unknown-linux-gnu.tar.gz"
           windows-x86_64: "fd-v*-x86_64-pc-windows-msvc.zip"
-      - { method: apt, package: fd-find }
-      - { method: dnf, package: fd-find }
-      - { method: pacman, package: fd }
-      - { method: zypper, package: fd }
       - { method: cargo, package: fd-find, depends: ["cargo-binstall"], portable: true }
 
   everything:
@@ -192,89 +86,7 @@ tools:
       cmd: "if (Get-Command es -ErrorAction SilentlyContinue) { es -v } elseif ($p = Get-Command Everything -ErrorAction SilentlyContinue) { $p.Version.ToString() } elseif (Test-Path 'C:\\Program Files\\Everything\\Everything.exe') { (Get-Item 'C:\\Program Files\\Everything\\Everything.exe').VersionInfo.ProductVersion } elseif (Test-Path 'C:\\Program Files (x86)\\Everything\\Everything.exe') { (Get-Item 'C:\\Program Files (x86)\\Everything\\Everything.exe').VersionInfo.ProductVersion } else { exit 1 }"
       version: '(\d[\d.]+)'
     install:
-      - { method: winget, package: voidtools.Everything, depends: ["winget"] }
-      - { method: scoop, package: everything, depends: ["scoop"] }
-      - { method: choco, package: everything, depends: ["choco"] }
+      - { method: winget, package: voidtools.Everything }
+      - { method: scoop, package: everything }
     shell:
       path: ["C:/Program Files/Everything", "C:/Program Files (x86)/Everything"]
-
-  unzip:
-    desc: "Extract zip archives"
-    when: ["!os:windows"]
-    detect:
-      cmd: "unzip -v"
-      version: 'UnZip (\S+)'
-    install:
-      - { method: apt, package: unzip }
-      - { method: dnf, package: unzip }
-      - { method: pacman, package: unzip }
-      - { method: zypper, package: unzip }
-
-  p7zip:
-    desc: "7-Zip archiver"
-    bin: 7z
-    detect:
-      cmd: "7z i"
-      version: '7-Zip[^\d]*(\d+\.\d+)'
-    install:
-      - { method: brew, package: p7zip, depends: ["homebrew"] }
-      - { method: apt, package: p7zip-full }
-      - { method: dnf, package: 7zip }
-      - { method: pacman, package: 7zip }
-      - { method: zypper, package: 7zip }
-      - { method: winget, package: 7zip.7zip, depends: ["winget"] }
-      - { method: scoop, package: 7zip, depends: ["scoop"] }
-      - { method: choco, package: 7zip, depends: ["choco"] }
-
-  python3:
-    desc: "Python 3 with pip and venv"
-    bin: python3
-    bins: ["python3", "python"]
-    detect:
-      cmd: "python3 --version"
-      version: 'Python (\S+)'
-    install:
-      - { method: apt, package: ["python3", "python3-venv", "python3-pip"] }
-      - { method: dnf, package: ["python3", "python3-pip", "python3-devel"] }
-      - { method: pacman, package: python-pip }
-      - { method: zypper, package: ["python3", "python3-pip", "python3-devel", "python3-curses"] }
-      - { method: winget, package: Python.Python.3.12, depends: ["winget"] }
-      - { method: scoop, package: python, depends: ["scoop"] }
-      - { method: choco, package: python, depends: ["choco"] }
-
-  vim:
-    desc: "Vi IMproved"
-    detect:
-      cmd: "vim --version"
-      version: 'Vi IMproved (\d+\.\d+)'
-    install:
-      - { method: apt, package: vim }
-      - { method: dnf, package: vim }
-      - { method: pacman, package: vim }
-      - { method: zypper, package: vim }
-      - { method: winget, package: vim.vim, depends: ["winget"] }
-      - { method: scoop, package: vim, depends: ["scoop"] }
-      - { method: choco, package: vim, depends: ["choco"] }
-
-bundles:
-  base:
-    name: "Base"
-    desc: "Package manager foundations, search tools, VCS, and core CLI utilities"
-    items:
-      - "homebrew"
-      - "winget"
-      - "scoop"
-      - "choco"
-      - "git"
-      - "git-lfs"
-      - "gh"
-      - "curl"
-      - "wget"
-      - "jq"
-      - "ripgrep"
-      - "fd"
-      - "everything"
-      - "unzip"
-      - "p7zip"
-      - "python3"
-      - "vim"

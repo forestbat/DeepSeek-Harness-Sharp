@@ -1,27 +1,12 @@
-# Containers.
+# User-scope container developer tools.
 
 tools:
-  docker:
-    when: ["os:linux"]
-    desc: "Docker engine and CLI"
-    depends: ["curl"]
-    detect:
-      cmd: "docker --version"
-      version: 'Docker version ([^,\s]+)'
-    install:
-      - { method: pacman, package: docker }
-      - { method: zypper, package: docker }
-      - method: script
-        url: "https://get.docker.com"
-        scope: system
-        when: ["!family:arch", "!family:suse"]
-
   lazydocker:
     desc: "Terminal UI for docker"
     install:
-      - { method: brew, package: lazydocker, depends: ["homebrew"] }
-      - { method: winget, package: JesseDuffield.Lazydocker, depends: ["winget"] }
-      - { method: scoop, package: lazydocker, depends: ["scoop"] }
+      - { method: brew, package: lazydocker }
+      - { method: winget, package: JesseDuffield.Lazydocker }
+      - { method: scoop, package: lazydocker }
       - method: github-release
         repo: "jesseduffield/lazydocker"
         asset:
@@ -32,7 +17,6 @@ tools:
         url: "https://raw.githubusercontent.com/jesseduffield/lazydocker/master/scripts/install_update_linux.sh"
         when: ["os:linux"]
         shell: "bash"
-        depends: ["curl"]
         latest:
           http: "https://api.github.com/repos/jesseduffield/lazydocker/releases/latest"
           json: "tag_name"
@@ -40,8 +24,8 @@ tools:
   dive:
     desc: "Explore docker image layers"
     install:
-      - { method: brew, package: dive, depends: ["homebrew"] }
-      - { method: scoop, package: dive, depends: ["scoop"] }
+      - { method: brew, package: dive }
+      - { method: scoop, package: dive }
       - method: github-release
         repo: "wagoodman/dive"
         asset:
@@ -49,33 +33,3 @@ tools:
           aarch64: "dive_*_linux_arm64.tar.gz"
           windows-x86_64: "dive_*_windows_amd64.zip"
       - { method: go, package: github.com/wagoodman/dive, depends: ["go"], portable: true }
-
-configs:
-  docker-service:
-    desc: "Start the docker daemon at boot (Arch, openSUSE)"
-    scope: system
-    when: ["os:linux", "!family:debian", "!family:fedora", "!container"]
-    depends: ["docker"]
-    check: "systemctl is-enabled --quiet docker"
-    apply: "{sudo} systemctl enable --now docker"
-    revert: "{sudo} systemctl disable --now docker"
-
-  docker-group:
-    when: ["os:linux"]
-    desc: "Run docker without sudo (takes effect at next login)"
-    scope: system
-    depends: ["docker"]
-    steps:
-      - use: user-group
-        group: docker
-
-bundles:
-  containers:
-    name: "Containers"
-    desc: "Docker, its setup and container tools"
-    items:
-      - "docker"
-      - "docker-service"
-      - "docker-group"
-      - "lazydocker"
-      - "dive"

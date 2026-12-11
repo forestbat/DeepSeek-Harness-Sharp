@@ -10,7 +10,7 @@ namespace Dsh.Software.Engine;
 
 public sealed record ReleaseAssetInfo(string Name, string DownloadUrl, string? Digest = null);
 
-/** Fetches GitHub release archives/binaries, verifies SHA-256 digests, extracts binaries, and places them atomically. */
+/** Downloads GitHub release assets, verifies SHA-256 checksums, and streams matching binaries directly to temp files. */
 public static class ReleaseFetcher
 {
     public static async Task<IReadOnlyList<string>> FetchAndInstallAsync(
@@ -18,83 +18,84 @@ public static class ReleaseFetcher
         IReadOnlyList<string> assetGlobs,
         IReadOnlyList<string> binNames,
         string destinationDir,
-        string workingTempDir,
+        string tempDir,
         SoftwareFacts facts,
         ISoftwareCommandRunner runner,
-        Action<string>? log,
+        Action<string>? onLine,
         CancellationToken cancellationToken)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(repo);
-        if (assetGlobs.Count == 0)
-            throw new InvalidOperationException($"github-release for '{repo}' has no matching asset glob for {facts.VariantKey}.");
-
         var apiUrl = $"https://api.github.com/repos/{repo}/releases/latest";
-        var response = await runner.HttpGetAsync(apiUrl, cancellationToken).ConfigureAwait(false);
-        if (response.StatusCode is < 200 or >= 300)
-            throw new HttpRequestException($"GitHub release lookup for '{repo}' returned HTTP {response.StatusCode}.");
+        onLine?.Invoke($"[github-release] fetching metadata from {apiUrl}");
+        var releaseResponse = await runner.HttpGetAsync(apiUrl, cancellationToken).ConfigureAwait(false);
+        if (releaseResponse.StatusCode is < 200 or >= 300)
+            throw new IOException($"GitHub release API returned HTTP {releaseResponse.StatusCode} for {repo}.");
 
-        var assets = ParseAssets(response.Body);
-        var selected = SelectAsset(assets, assetGlobs)
-            ?? throw new InvalidOperationException($"No asset matching [{string.Join(", ", assetGlobs)}] in latest release of '{repo}'.");
+        var (tagName, assets) = ParseReleaseResponse(releaseResponse.Body);
+        var selected = SelectMatchingAsset(assets, assetGlobs)
+            ?? throw new FileNotFoundException($"No release asset in '{repo}' ({tagName ?? "latest"}) matched: {string.Join(", ", assetGlobs)}.");
 
-        log?.Invoke($"fetching {selected.Name} from {repo}");
-        var download = await runner.HttpDownloadToTempAsync(selected.DownloadUrl, workingTempDir, cancellationToken).ConfigureAwait(false);
+        var expectedSha = await ResolveExpectedSha256Async(selected, assets, runner, cancellationToken).ConfigureAwait(false);
+        onLine?.Invoke($"[github-release] downloading {selected.Name} ({tagName ?? "latest"})");
+        var download = await runner.HttpDownloadToTempAsync(selected.DownloadUrl, tempDir, cancellationToken).ConfigureAwait(false);
+
         try
         {
-            var actualHash = ComputeSha256Hex(download.TempFilePath);
-            var expectedHash = await ResolveExpectedSha256Async(selected, assets, runner, cancellationToken).ConfigureAwait(false);
-            if (expectedHash is not null)
+            if (expectedSha is not null)
             {
-                if (!string.Equals(actualHash, expectedHash, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException($"SHA-256 mismatch for {selected.Name}: expected {expectedHash}, got {actualHash}.");
-                log?.Invoke($"verified sha256 {actualHash[..12]}...");
+                var actualSha = ComputeSha256Hex(download.TempFilePath);
+                if (!string.Equals(actualSha, expectedSha, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException($"SHA-256 verification failed for '{selected.Name}': expected {expectedSha}, got {actualSha}.");
+                onLine?.Invoke($"[github-release] sha256 verified ({expectedSha[..12]}...)");
             }
             else
             {
-                log?.Invoke($"notice: no checksum published for {selected.Name}");
+                onLine?.Invoke($"[github-release] no checksum published for '{selected.Name}'; relying on HTTPS transport integrity.");
             }
 
             return InstallFromDownloadedFile(download.TempFilePath, selected.Name, binNames, destinationDir, facts.Os);
         }
         finally
         {
-            if (File.Exists(download.TempFilePath))
-                File.Delete(download.TempFilePath);
+            SoftwareFileWriter.TryDelete(download.TempFilePath);
         }
     }
 
-    public static IReadOnlyList<ReleaseAssetInfo> ParseAssets(string releaseJson)
+    public static (string? TagName, IReadOnlyList<ReleaseAssetInfo> Assets) ParseReleaseResponse(string jsonBody)
     {
-        using var doc = JsonDocument.Parse(releaseJson);
-        if (!doc.RootElement.TryGetProperty("assets", out var array) || array.ValueKind != JsonValueKind.Array)
-            return [];
-
+        using var doc = JsonDocument.Parse(jsonBody);
+        var root = doc.RootElement;
+        var tag = root.TryGetProperty("tag_name", out var tagEl) && tagEl.ValueKind == JsonValueKind.String
+            ? tagEl.GetString()
+            : null;
         List<ReleaseAssetInfo> assets = [];
-        foreach (var element in array.EnumerateArray())
+        if (root.TryGetProperty("assets", out var assetsEl) && assetsEl.ValueKind == JsonValueKind.Array)
         {
-            var name = element.TryGetProperty("name", out var n) ? n.GetString() : null;
-            var url = element.TryGetProperty("browser_download_url", out var u) ? u.GetString() : null;
-            var digest = element.TryGetProperty("digest", out var d) ? d.GetString() : null;
-            if (!string.IsNullOrWhiteSpace(name) && !string.IsNullOrWhiteSpace(url))
-                assets.Add(new ReleaseAssetInfo(name, url, digest));
+            foreach (var asset in assetsEl.EnumerateArray())
+            {
+                var name = asset.TryGetProperty("name", out var nameEl) ? nameEl.GetString() : null;
+                var url = asset.TryGetProperty("browser_download_url", out var urlEl) ? urlEl.GetString() : null;
+                var digest = asset.TryGetProperty("digest", out var digEl) ? digEl.GetString() : null;
+                if (!string.IsNullOrWhiteSpace(name) && !string.IsNullOrWhiteSpace(url))
+                    assets.Add(new ReleaseAssetInfo(name, url, digest));
+            }
         }
-        return assets;
+        return (tag, assets);
     }
 
-    public static ReleaseAssetInfo? SelectAsset(IReadOnlyList<ReleaseAssetInfo> assets, IReadOnlyList<string> globs)
+    public static ReleaseAssetInfo? SelectMatchingAsset(IReadOnlyList<ReleaseAssetInfo> assets, IReadOnlyList<string> globs)
     {
         foreach (var glob in globs)
         {
-            var match = assets.FirstOrDefault(asset => GlobMatches(glob, asset.Name));
-            if (match is not null)
-                return match;
+            var hit = assets.FirstOrDefault(a => GlobMatch(glob, a.Name));
+            if (hit is not null)
+                return hit;
         }
         return null;
     }
 
-    public static bool GlobMatches(string pattern, string text)
+    public static bool GlobMatch(string pattern, string text)
     {
-        int pi = 0, ti = 0, star = -1, match = 0;
+        int pi = 0, ti = 0, starIdx = -1, matchIdx = 0;
         while (ti < text.Length)
         {
             if (pi < pattern.Length && (pattern[pi] == '?' || pattern[pi] == text[ti]))
@@ -104,13 +105,13 @@ public static class ReleaseFetcher
             }
             else if (pi < pattern.Length && pattern[pi] == '*')
             {
-                star = pi++;
-                match = ti;
+                starIdx = pi++;
+                matchIdx = ti;
             }
-            else if (star >= 0)
+            else if (starIdx >= 0)
             {
-                pi = star + 1;
-                ti = ++match;
+                pi = starIdx + 1;
+                ti = ++matchIdx;
             }
             else
             {
@@ -142,48 +143,54 @@ public static class ReleaseFetcher
             throw new NotSupportedException($"Unsupported archive format for '{assetName}'.");
         }
 
-        List<string> installed = [];
-        if (lower.EndsWith(".tar.gz", StringComparison.Ordinal) || lower.EndsWith(".tgz", StringComparison.Ordinal))
+        Dictionary<string, (int Depth, string TempPath)> best = new(StringComparer.OrdinalIgnoreCase);
+        try
         {
-            Dictionary<string, (int Depth, byte[] Data)> best = new(StringComparer.OrdinalIgnoreCase);
-            using var file = File.OpenRead(archivePath);
-            using var gzip = new GZipStream(file, CompressionMode.Decompress);
-            using var tar = new TarReader(gzip);
-            while (tar.GetNextEntry() is { } entry)
+            if (lower.EndsWith(".tar.gz", StringComparison.Ordinal) || lower.EndsWith(".tgz", StringComparison.Ordinal))
             {
-                if (entry.EntryType is not (TarEntryType.RegularFile or TarEntryType.V7RegularFile))
-                    continue;
-                TryRecordMatchingEntry(entry.Name, binNames, os, () => ReadAllBytes(entry.DataStream), best);
-            }
-            WriteMatchedBinaries(best, binNames, os, expandedDest, installed);
-            return installed;
-        }
-
-        if (lower.EndsWith(".zip", StringComparison.Ordinal))
-        {
-            Dictionary<string, (int Depth, byte[] Data)> best = new(StringComparer.OrdinalIgnoreCase);
-            using var archive = ZipFile.OpenRead(archivePath);
-            foreach (var entry in archive.Entries)
-            {
-                if (entry.Length == 0 && entry.FullName.EndsWith('/'))
-                    continue;
-                TryRecordMatchingEntry(entry.FullName, binNames, os, () =>
+                using var file = File.OpenRead(archivePath);
+                using var gzip = new GZipStream(file, CompressionMode.Decompress);
+                using var tar = new TarReader(gzip);
+                while (tar.GetNextEntry() is { } entry)
                 {
-                    using var stream = entry.Open();
-                    return ReadAllBytes(stream);
-                }, best);
+                    if (entry.EntryType is not (TarEntryType.RegularFile or TarEntryType.V7RegularFile) || entry.DataStream is null)
+                        continue;
+                    TryStageMatchingEntry(entry.Name, binNames, os, expandedDest, temp => CopyStreamToTempFile(entry.DataStream, temp), best);
+                }
+                return CommitMatchedBinaries(best, binNames, os, expandedDest);
             }
-            WriteMatchedBinaries(best, binNames, os, expandedDest, installed);
-            return installed;
-        }
 
-        // Bare binary asset
-        var primary = binNames.Count > 0 ? binNames[0] : Path.GetFileNameWithoutExtension(assetName);
-        var fileName = NormalizeTargetBinaryName(primary, os);
-        var targetPath = Path.Combine(expandedDest, fileName);
-        PlaceBinary(targetPath, File.ReadAllBytes(archivePath), os);
-        installed.Add(targetPath);
-        return installed;
+            if (lower.EndsWith(".zip", StringComparison.Ordinal))
+            {
+                using var archive = ZipFile.OpenRead(archivePath);
+                foreach (var entry in archive.Entries)
+                {
+                    if (entry.Length == 0 && entry.FullName.EndsWith('/'))
+                        continue;
+                    TryStageMatchingEntry(entry.FullName, binNames, os, expandedDest, temp =>
+                    {
+                        using var stream = entry.Open();
+                        CopyStreamToTempFile(stream, temp);
+                    }, best);
+                }
+                return CommitMatchedBinaries(best, binNames, os, expandedDest);
+            }
+
+            var primary = binNames.Count > 0 ? binNames[0] : Path.GetFileNameWithoutExtension(assetName);
+            var targetPath = Path.Combine(expandedDest, NormalizeTargetBinaryName(primary, os));
+            var staged = Path.Combine(expandedDest, $".extract-{Guid.NewGuid():N}.tmp");
+            best[primary] = (0, staged);
+            using (var source = File.OpenRead(archivePath))
+                CopyStreamToTempFile(source, staged);
+            SoftwareFileWriter.CommitTempFile(staged, targetPath, ExecutableMode(os));
+            best.Remove(primary);
+            return [targetPath];
+        }
+        finally
+        {
+            foreach (var (_, item) in best)
+                SoftwareFileWriter.TryDelete(item.TempPath);
+        }
     }
 
     private static async Task<string?> ResolveExpectedSha256Async(
@@ -243,12 +250,13 @@ public static class ReleaseFetcher
                    a.Name.Contains("sha256sums", StringComparison.OrdinalIgnoreCase));
     }
 
-    private static void TryRecordMatchingEntry(
+    private static void TryStageMatchingEntry(
         string entryPath,
         IReadOnlyList<string> binNames,
         string os,
-        Func<byte[]> readData,
-        Dictionary<string, (int Depth, byte[] Data)> best)
+        string destinationDir,
+        Action<string> copyEntry,
+        Dictionary<string, (int Depth, string TempPath)> best)
     {
         var normalized = entryPath.Replace('\\', '/').TrimStart('.', '/');
         var segments = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries);
@@ -263,38 +271,51 @@ public static class ReleaseFetcher
                 : string.Equals(fileName, bin, StringComparison.Ordinal);
             if (!matches)
                 continue;
+
             var depth = segments.Length;
-            if (!best.TryGetValue(bin, out var existing) || depth < existing.Depth)
-                best[bin] = (depth, readData());
+            if (best.TryGetValue(bin, out var existing) && depth >= existing.Depth)
+                continue;
+
+            var stagedPath = Path.Combine(destinationDir, $".extract-{bin}-{Guid.NewGuid():N}.tmp");
+            copyEntry(stagedPath);
+            if (existing.TempPath is not null)
+                SoftwareFileWriter.TryDelete(existing.TempPath);
+            best[bin] = (depth, stagedPath);
         }
     }
 
-    private static void WriteMatchedBinaries(
-        Dictionary<string, (int Depth, byte[] Data)> best,
+    private static List<string> CommitMatchedBinaries(
+        Dictionary<string, (int Depth, string TempPath)> best,
         IReadOnlyList<string> binNames,
         string os,
-        string destinationDir,
-        List<string> installed)
+        string destinationDir)
     {
+        List<string> installed = new(binNames.Count);
+        var mode = ExecutableMode(os);
         foreach (var bin in binNames)
         {
-            if (!best.TryGetValue(bin, out var entry))
+            if (!best.TryGetValue(bin, out var staged))
                 throw new FileNotFoundException($"Binary '{bin}' was not found inside the downloaded archive.");
             var targetPath = Path.Combine(destinationDir, NormalizeTargetBinaryName(bin, os));
-            PlaceBinary(targetPath, entry.Data, os);
+            SoftwareFileWriter.CommitTempFile(staged.TempPath, targetPath, mode);
+            best.Remove(bin);
             installed.Add(targetPath);
         }
+        return installed;
     }
 
-    private static void PlaceBinary(string targetPath, byte[] bytes, string os)
+    private static void CopyStreamToTempFile(Stream source, string tempPath)
     {
-        var mode = os == "windows"
-            ? (UnixFileMode?)null
-            : UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
-              UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
-              UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
-        SoftwareFs.AtomicWriteBytes(targetPath, bytes, mode);
+        using var target = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        source.CopyTo(target);
+        target.Flush(flushToDisk: true);
     }
+
+    private static UnixFileMode? ExecutableMode(string os) => os == "windows"
+        ? null
+        : UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+          UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+          UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
 
     private static string NormalizeTargetBinaryName(string bin, string os)
         => os == "windows" && !bin.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? $"{bin}.exe" : bin;
@@ -303,15 +324,6 @@ public static class ReleaseFetcher
     {
         using var stream = File.OpenRead(filePath);
         return Convert.ToHexStringLower(SHA256.HashData(stream));
-    }
-
-    private static byte[] ReadAllBytes(Stream? stream)
-    {
-        if (stream is null)
-            return [];
-        using MemoryStream ms = new();
-        stream.CopyTo(ms);
-        return ms.ToArray();
     }
 
     private static bool IsSha256Hex(string value)

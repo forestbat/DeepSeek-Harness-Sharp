@@ -8,10 +8,6 @@ namespace Dsh.Boot;
 
 public sealed class HarnessPluginManager : IDisposable
 {
-    private const int CollectionVerifyBatches = 12;
-    private const int CollectionRoundsPerBatch = 5;
-    private const int CollectionBatchDelayMs = 15;
-
     private readonly PluginHost _host;
     private readonly Composition _composition;
     private readonly HarnessHome _home;
@@ -825,23 +821,15 @@ public sealed class HarnessPluginManager : IDisposable
     [MethodImpl(MethodImplOptions.NoInlining)]
     private async Task<bool> VerifyCollectionAsync(string package, WeakReference weak)
     {
-        var collected = false;
-        string? report = null;
-        for (var batch = 0; batch < CollectionVerifyBatches; batch++)
+        var (collected, report) = await Task.Run(() =>
         {
-            (collected, report) = await Task.Run(() =>
-            {
-                var success = PluginUnloader.WaitForCollection(weak, out var detail, maxRounds: CollectionRoundsPerBatch);
-                return (success, detail);
-            }).ConfigureAwait(false);
-            if (collected)
-            {
-                _leaked.TryRemove(package, out _);
-                return true;
-            }
-            // Yield between short GC batches so async UI detach callbacks can settle before retrying.
-            if (batch + 1 < CollectionVerifyBatches)
-                await Task.Delay(CollectionBatchDelayMs).ConfigureAwait(false);
+            var success = PluginUnloader.WaitForCollection(weak, out var detail);
+            return (success, detail);
+        });
+        if (collected)
+        {
+            _leaked.TryRemove(package, out _);
+            return true;
         }
         _leaked[package] = weak;
         _composition.Root.Logger.Error("%s", $"plugin {package} load context could not be collected: {report}");

@@ -1,31 +1,27 @@
-using Dsh.Software.Serialization;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Dsh.Transport;
 
 namespace Dsh.Software.Storage;
 
 public sealed record ToolRecord(
-    string? Version = null,
-    string? Via = null,
-    string? Scope = null,
-    string? EntryKey = null,
-    long? InstalledAt = null);
-
-public sealed record ConfigRecord(
-    bool Applied = false,
-    IReadOnlyList<string>? Changed = null,
-    long? AppliedAt = null);
+    [property: JsonPropertyName("version")] string? Version = null,
+    [property: JsonPropertyName("via")] string? Via = null,
+    [property: JsonPropertyName("scope")] string? Scope = null,
+    [property: JsonPropertyName("entry_key")] string? EntryKey = null,
+    [property: JsonPropertyName("installed_at")] long? InstalledAt = null);
 
 public sealed record UnitRecord(
-    string Id,
-    string Kind,
-    string Action,
-    string Via,
-    string Scope,
-    string Status,
-    int DoneSteps = 0,
-    string? RouteId = null,
-    string? Version = null,
-    string? Error = null,
-    IReadOnlyList<string>? ChangedSteps = null);
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("kind")] string Kind,
+    [property: JsonPropertyName("action")] string Action,
+    [property: JsonPropertyName("via")] string Via,
+    [property: JsonPropertyName("scope")] string Scope,
+    [property: JsonPropertyName("status")] string Status,
+    [property: JsonPropertyName("done_steps")] int DoneSteps = 0,
+    [property: JsonPropertyName("route_id")] string? RouteId = null,
+    [property: JsonPropertyName("version")] string? Version = null,
+    [property: JsonPropertyName("error")] string? Error = null);
 
 public sealed record RunRecord(
     string RunId,
@@ -38,7 +34,6 @@ public sealed record RunRecord(
 public sealed class SoftwareState
 {
     public Dictionary<string, ToolRecord> Tools { get; } = new(StringComparer.Ordinal);
-    public Dictionary<string, ConfigRecord> Configs { get; } = new(StringComparer.Ordinal);
     public HashSet<string> Bundles { get; } = new(StringComparer.Ordinal);
     public HashSet<string> Include { get; } = new(StringComparer.Ordinal);
     public HashSet<string> Exclude { get; } = new(StringComparer.Ordinal);
@@ -48,12 +43,30 @@ public sealed class SoftwareState
 }
 
 public sealed record LatestCacheEntry(
-    string QueryKey,
-    long CheckedAt,
-    string? Version = null,
-    string? Error = null);
+    [property: JsonPropertyName("query_key")] string QueryKey,
+    [property: JsonPropertyName("checked_at")] long CheckedAt,
+    [property: JsonPropertyName("version")] string? Version = null,
+    [property: JsonPropertyName("error")] string? Error = null);
 
-/** Persists state.json, latest.json, run logs, exclusive run lock, and crash journals. */
+internal sealed record SoftwareStateData(
+    [property: JsonPropertyName("last_run")] string? LastRun,
+    [property: JsonPropertyName("bundles")] List<string>? Bundles,
+    [property: JsonPropertyName("include")] List<string>? Include,
+    [property: JsonPropertyName("exclude")] List<string>? Exclude,
+    [property: JsonPropertyName("seen")] List<string>? Seen,
+    [property: JsonPropertyName("last_error")] Dictionary<string, string>? LastError,
+    [property: JsonPropertyName("tools")] Dictionary<string, ToolRecord>? Tools);
+
+internal sealed record LatestCacheData(
+    [property: JsonPropertyName("items")] Dictionary<string, LatestCacheEntry>? Items);
+
+internal sealed record RunRecordData(
+    [property: JsonPropertyName("run_id")] string RunId,
+    [property: JsonPropertyName("started_at")] long StartedAt,
+    [property: JsonPropertyName("finished_at")] long? FinishedAt,
+    [property: JsonPropertyName("units")] List<UnitRecord>? Units);
+
+/** Persists state.json, latest.json, run logs, and exclusive run lock via owner-only atomic writes. */
 public sealed class SoftwareStateStore(string stateDir)
 {
     private const int KeepRuns = 20;
@@ -61,14 +74,13 @@ public sealed class SoftwareStateStore(string stateDir)
     public string StateDir => stateDir;
     public string StateFilePath => Path.Combine(stateDir, "state.json");
     public string LatestFilePath => Path.Combine(stateDir, "latest.json");
-    public string BackupsDir => Path.Combine(stateDir, "backups");
     public string LogsDir => Path.Combine(stateDir, "logs");
     public string RunLockPath => Path.Combine(stateDir, "run.lock");
 
     public IDisposable AcquireRunLock(string runId)
     {
-        Directory.CreateDirectory(stateDir);
-        FileStream? lockStream = null;
+        OwnerOnlyFiles.EnsureDirectory(stateDir);
+        FileStream lockStream;
         try
         {
             lockStream = new FileStream(RunLockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
@@ -86,121 +98,51 @@ public sealed class SoftwareStateStore(string stateDir)
         if (!File.Exists(StateFilePath))
             return state;
 
-        CatalogMapValue root;
+        SoftwareStateData? data;
         try
         {
-            root = SoftwareCatalogParser.ParseJson(File.ReadAllText(StateFilePath), StateFilePath);
+            data = JsonSerializer.Deserialize(File.ReadAllBytes(StateFilePath), SoftwareJsonContext.Default.SoftwareStateData);
         }
-        catch (Exception error) when (error is FormatException or IOException)
+        catch (Exception error) when (error is JsonException or IOException)
         {
             var broken = $"{StateFilePath}.broken-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}";
             File.Move(StateFilePath, broken, overwrite: true);
             return state;
         }
 
-        if (root.Entries.TryGetValue("last_run", out var lastRunVal))
-            state.LastRunId = lastRunVal.AsString();
+        if (data is null)
+            return state;
 
-        LoadStringSet(root, "bundles", state.Bundles);
-        LoadStringSet(root, "include", state.Include);
-        LoadStringSet(root, "exclude", state.Exclude);
-        LoadStringSet(root, "seen", state.Seen);
-
-        if (root.Entries.TryGetValue("last_error", out var errVal) && errVal is CatalogMapValue errMap)
+        state.LastRunId = data.LastRun;
+        AddRange(state.Bundles, data.Bundles);
+        AddRange(state.Include, data.Include);
+        AddRange(state.Exclude, data.Exclude);
+        AddRange(state.Seen, data.Seen);
+        if (data.LastError is not null)
         {
-            foreach (var (id, val) in errMap.Entries)
-            {
-                if (val.AsString() is { } msg)
-                    state.LastError[id] = msg;
-            }
+            foreach (var (id, msg) in data.LastError)
+                state.LastError[id] = msg;
         }
-
-        if (root.Entries.TryGetValue("tools", out var toolsVal) && toolsVal is CatalogMapValue toolsMap)
+        if (data.Tools is not null)
         {
-            foreach (var (id, val) in toolsMap.Entries)
-            {
-                if (val is not CatalogMapValue t)
-                    continue;
-                state.Tools[id] = new ToolRecord(
-                    Version: ReadString(t, "version"),
-                    Via: ReadString(t, "via"),
-                    Scope: ReadString(t, "scope"),
-                    EntryKey: ReadString(t, "entry_key"),
-                    InstalledAt: ReadLong(t, "installed_at"));
-            }
+            foreach (var (id, rec) in data.Tools)
+                state.Tools[id] = rec;
         }
-
-        if (root.Entries.TryGetValue("configs", out var cfgVal) && cfgVal is CatalogMapValue cfgMap)
-        {
-            foreach (var (id, val) in cfgMap.Entries)
-            {
-                if (val is not CatalogMapValue t)
-                    continue;
-                state.Configs[id] = new ConfigRecord(
-                    Applied: t.Entries.TryGetValue("applied", out var a) && a.AsBool() == true,
-                    Changed: ReadStringList(t, "changed"),
-                    AppliedAt: ReadLong(t, "applied_at"));
-            }
-        }
-
         return state;
     }
 
     public void SaveState(SoftwareState state)
     {
-        Dictionary<string, CatalogValue> root = new(StringComparer.Ordinal);
-        if (state.LastRunId is not null)
-            root["last_run"] = new CatalogStringValue(state.LastRunId);
-        if (state.Bundles.Count > 0)
-            root["bundles"] = ToCatalogArray(state.Bundles.OrderBy(static x => x, StringComparer.Ordinal));
-        if (state.Include.Count > 0)
-            root["include"] = ToCatalogArray(state.Include.OrderBy(static x => x, StringComparer.Ordinal));
-        if (state.Exclude.Count > 0)
-            root["exclude"] = ToCatalogArray(state.Exclude.OrderBy(static x => x, StringComparer.Ordinal));
-        if (state.Seen.Count > 0)
-            root["seen"] = ToCatalogArray(state.Seen.OrderBy(static x => x, StringComparer.Ordinal));
-        if (state.LastError.Count > 0)
-        {
-            Dictionary<string, CatalogValue> errMap = new(StringComparer.Ordinal);
-            foreach (var (id, msg) in state.LastError.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
-                errMap[id] = new CatalogStringValue(msg);
-            root["last_error"] = new CatalogMapValue(errMap);
-        }
-        if (state.Tools.Count > 0)
-        {
-            Dictionary<string, CatalogValue> toolsMap = new(StringComparer.Ordinal);
-            foreach (var (id, rec) in state.Tools.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
-            {
-                Dictionary<string, CatalogValue> entry = new(StringComparer.Ordinal);
-                if (rec.Version is not null) entry["version"] = new CatalogStringValue(rec.Version);
-                if (rec.Via is not null) entry["via"] = new CatalogStringValue(rec.Via);
-                if (rec.Scope is not null) entry["scope"] = new CatalogStringValue(rec.Scope);
-                if (rec.EntryKey is not null) entry["entry_key"] = new CatalogStringValue(rec.EntryKey);
-                if (rec.InstalledAt is not null) entry["installed_at"] = new CatalogIntValue(rec.InstalledAt.Value);
-                toolsMap[id] = new CatalogMapValue(entry);
-            }
-            root["tools"] = new CatalogMapValue(toolsMap);
-        }
-        if (state.Configs.Count > 0)
-        {
-            Dictionary<string, CatalogValue> cfgMap = new(StringComparer.Ordinal);
-            foreach (var (id, rec) in state.Configs.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
-            {
-                Dictionary<string, CatalogValue> entry = new(StringComparer.Ordinal)
-                {
-                    ["applied"] = new CatalogBoolValue(rec.Applied),
-                };
-                if (rec.Changed is { Count: > 0 }) entry["changed"] = ToCatalogArray(rec.Changed);
-                if (rec.AppliedAt is not null) entry["applied_at"] = new CatalogIntValue(rec.AppliedAt.Value);
-                cfgMap[id] = new CatalogMapValue(entry);
-            }
-            root["configs"] = new CatalogMapValue(cfgMap);
-        }
+        var data = new SoftwareStateData(
+            LastRun: state.LastRunId,
+            Bundles: state.Bundles.Count > 0 ? [.. state.Bundles.OrderBy(static x => x, StringComparer.Ordinal)] : null,
+            Include: state.Include.Count > 0 ? [.. state.Include.OrderBy(static x => x, StringComparer.Ordinal)] : null,
+            Exclude: state.Exclude.Count > 0 ? [.. state.Exclude.OrderBy(static x => x, StringComparer.Ordinal)] : null,
+            Seen: state.Seen.Count > 0 ? [.. state.Seen.OrderBy(static x => x, StringComparer.Ordinal)] : null,
+            LastError: state.LastError.Count > 0 ? state.LastError : null,
+            Tools: state.Tools.Count > 0 ? state.Tools : null);
 
-        SoftwareFs.AtomicWriteText(
-            StateFilePath,
-            SoftwareCatalogParser.SerializeJson(new CatalogMapValue(root)),
-            OperatingSystem.IsWindows() ? null : UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        OwnerOnlyFiles.WriteAtomic(StateFilePath, JsonSerializer.SerializeToUtf8Bytes(data, SoftwareJsonContext.Default.SoftwareStateData));
     }
 
     public Dictionary<string, LatestCacheEntry> LoadLatestCache()
@@ -210,19 +152,14 @@ public sealed class SoftwareStateStore(string stateDir)
             return result;
         try
         {
-            var root = SoftwareCatalogParser.ParseJson(File.ReadAllText(LatestFilePath), LatestFilePath);
-            if (!root.Entries.TryGetValue("items", out var itemsVal) || itemsVal is not CatalogMapValue items)
-                return result;
-            foreach (var (id, entryVal) in items.Entries)
+            var data = JsonSerializer.Deserialize(File.ReadAllBytes(LatestFilePath), SoftwareJsonContext.Default.LatestCacheData);
+            if (data?.Items is not null)
             {
-                if (entryVal is not CatalogMapValue t)
-                    continue;
-                var queryKey = ReadString(t, "query_key") ?? "";
-                var checkedAt = ReadLong(t, "checked_at") ?? 0;
-                result[id] = new LatestCacheEntry(queryKey, checkedAt, ReadString(t, "version"), ReadString(t, "error"));
+                foreach (var (id, entry) in data.Items)
+                    result[id] = entry;
             }
         }
-        catch (Exception error) when (error is FormatException or IOException)
+        catch (Exception error) when (error is JsonException or IOException)
         {
         }
         return result;
@@ -230,22 +167,8 @@ public sealed class SoftwareStateStore(string stateDir)
 
     public void SaveLatestCache(IReadOnlyDictionary<string, LatestCacheEntry> cache)
     {
-        Dictionary<string, CatalogValue> items = new(StringComparer.Ordinal);
-        foreach (var (id, entry) in cache.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
-        {
-            Dictionary<string, CatalogValue> fields = new(StringComparer.Ordinal)
-            {
-                ["query_key"] = new CatalogStringValue(entry.QueryKey),
-                ["checked_at"] = new CatalogIntValue(entry.CheckedAt),
-            };
-            if (entry.Version is not null) fields["version"] = new CatalogStringValue(entry.Version);
-            if (entry.Error is not null) fields["error"] = new CatalogStringValue(entry.Error);
-            items[id] = new CatalogMapValue(fields);
-        }
-        SoftwareFs.AtomicWriteText(
-            LatestFilePath,
-            SoftwareCatalogParser.SerializeJson(new CatalogMapValue(new Dictionary<string, CatalogValue> { ["items"] = new CatalogMapValue(items) })),
-            OperatingSystem.IsWindows() ? null : UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        var data = new LatestCacheData(new Dictionary<string, LatestCacheEntry>(cache, StringComparer.Ordinal));
+        OwnerOnlyFiles.WriteAtomic(LatestFilePath, JsonSerializer.SerializeToUtf8Bytes(data, SoftwareJsonContext.Default.LatestCacheData));
     }
 
     public RunRecord? LoadLastRun(SoftwareState state)
@@ -257,33 +180,14 @@ public sealed class SoftwareStateStore(string stateDir)
             return null;
         try
         {
-            var root = SoftwareCatalogParser.ParseJson(File.ReadAllText(runPath), runPath);
-            var runId = ReadString(root, "run_id") ?? state.LastRunId;
-            var startedAt = ReadLong(root, "started_at") ?? 0;
-            var finishedAt = ReadLong(root, "finished_at");
-            List<UnitRecord> units = [];
-            if (root.Entries.TryGetValue("units", out var unitsVal) && unitsVal is CatalogArrayValue arr)
-            {
-                foreach (var item in arr.Items.OfType<CatalogMapValue>())
-                {
-                    units.Add(new UnitRecord(
-                        Id: ReadString(item, "id") ?? "",
-                        Kind: ReadString(item, "kind") ?? "",
-                        Action: ReadString(item, "action") ?? "",
-                        Via: ReadString(item, "via") ?? "",
-                        Scope: ReadString(item, "scope") ?? "",
-                        Status: ReadString(item, "status") ?? "pending",
-                        DoneSteps: (int)(ReadLong(item, "done_steps") ?? 0),
-                        RouteId: ReadString(item, "route_id"),
-                        Version: ReadString(item, "version"),
-                        Error: ReadString(item, "error"),
-                        ChangedSteps: ReadStringList(item, "changed_steps")));
-                }
-            }
-            Dictionary<string, UnitRecord> byId = units.ToDictionary(u => u.Id, StringComparer.Ordinal);
-            return new RunRecord(runId, startedAt, finishedAt, units, byId);
+            var data = JsonSerializer.Deserialize(File.ReadAllBytes(runPath), SoftwareJsonContext.Default.RunRecordData);
+            if (data is null)
+                return null;
+            var units = (IReadOnlyList<UnitRecord>)(data.Units ?? []);
+            var byId = units.ToDictionary(u => u.Id, StringComparer.Ordinal);
+            return new RunRecord(data.RunId, data.StartedAt, data.FinishedAt, units, byId);
         }
-        catch (Exception error) when (error is FormatException or IOException)
+        catch (Exception error) when (error is JsonException or IOException)
         {
             return null;
         }
@@ -291,114 +195,51 @@ public sealed class SoftwareStateStore(string stateDir)
 
     public void SaveRun(RunRecord run)
     {
-        var dir = Path.Combine(LogsDir, run.RunId);
-        Directory.CreateDirectory(dir);
-        List<CatalogValue> units = [];
-        foreach (var unit in run.Units)
-        {
-            Dictionary<string, CatalogValue> u = new(StringComparer.Ordinal)
-            {
-                ["id"] = new CatalogStringValue(unit.Id),
-                ["kind"] = new CatalogStringValue(unit.Kind),
-                ["action"] = new CatalogStringValue(unit.Action),
-                ["via"] = new CatalogStringValue(unit.Via),
-                ["scope"] = new CatalogStringValue(unit.Scope),
-                ["status"] = new CatalogStringValue(unit.Status),
-                ["done_steps"] = new CatalogIntValue(unit.DoneSteps),
-            };
-            if (unit.RouteId is not null) u["route_id"] = new CatalogStringValue(unit.RouteId);
-            if (unit.Version is not null) u["version"] = new CatalogStringValue(unit.Version);
-            if (unit.Error is not null) u["error"] = new CatalogStringValue(unit.Error);
-            if (unit.ChangedSteps is { Count: > 0 }) u["changed_steps"] = ToCatalogArray(unit.ChangedSteps);
-            units.Add(new CatalogMapValue(u));
-        }
-
-        Dictionary<string, CatalogValue> root = new(StringComparer.Ordinal)
-        {
-            ["run_id"] = new CatalogStringValue(run.RunId),
-            ["started_at"] = new CatalogIntValue(run.StartedAt),
-            ["units"] = new CatalogArrayValue(units),
-        };
-        if (run.FinishedAt is not null)
-            root["finished_at"] = new CatalogIntValue(run.FinishedAt.Value);
-
-        SoftwareFs.AtomicWriteText(
-            Path.Combine(dir, "run.json"),
-            SoftwareCatalogParser.SerializeJson(new CatalogMapValue(root)),
-            OperatingSystem.IsWindows() ? null : UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        var runPath = Path.Combine(LogsDir, run.RunId, "run.json");
+        var data = new RunRecordData(run.RunId, run.StartedAt, run.FinishedAt, [.. run.Units]);
+        OwnerOnlyFiles.WriteAtomic(runPath, JsonSerializer.SerializeToUtf8Bytes(data, SoftwareJsonContext.Default.RunRecordData));
     }
 
     public void PruneRuns()
     {
         if (!Directory.Exists(LogsDir))
             return;
-        var dirs = Directory.GetDirectories(LogsDir)
+        foreach (var dir in Directory.GetDirectories(LogsDir)
             .OrderByDescending(Path.GetFileName, StringComparer.Ordinal)
-            .Skip(KeepRuns)
-            .ToList();
-        foreach (var dir in dirs)
+            .Skip(KeepRuns))
         {
-            try
-            {
-                Directory.Delete(dir, recursive: true);
-            }
-            catch (IOException)
-            {
-            }
+            try { Directory.Delete(dir, recursive: true); }
+            catch (IOException) { }
         }
     }
 
     public string UnitLogPath(string runId, string unitId)
         => Path.Combine(LogsDir, runId, $"{unitId}.log");
 
-    public void AppendJournalLine(string runId, string unitId, string kind, string entry)
+    private static void AddRange(HashSet<string> target, List<string>? values)
     {
-        var dir = Path.Combine(LogsDir, runId);
-        Directory.CreateDirectory(dir);
-        File.AppendAllText(Path.Combine(dir, $"{unitId}.{kind}"), entry + Environment.NewLine);
+        if (values is null)
+            return;
+        foreach (var value in values)
+            target.Add(value);
     }
-
-    public IReadOnlyList<string> ReadJournalLines(string runId, string unitId, string kind)
-    {
-        var path = Path.Combine(LogsDir, runId, $"{unitId}.{kind}");
-        return File.Exists(path) ? [.. File.ReadAllLines(path).Where(l => l.Length > 0)] : [];
-    }
-
-    private static void LoadStringSet(CatalogMapValue root, string key, HashSet<string> target)
-    {
-        if (root.Entries.TryGetValue(key, out var val) && val is CatalogArrayValue arr)
-        {
-            foreach (var item in arr.Items)
-            {
-                if (item.AsString() is { } str)
-                    target.Add(str);
-            }
-        }
-    }
-
-    private static CatalogArrayValue ToCatalogArray(IEnumerable<string> items)
-        => new([.. items.Select(item => (CatalogValue)new CatalogStringValue(item))]);
-
-    private static string? ReadString(CatalogMapValue map, string key)
-        => map.Entries.TryGetValue(key, out var val) ? val.AsString() : null;
-
-    private static long? ReadLong(CatalogMapValue map, string key)
-        => map.Entries.TryGetValue(key, out var val) ? val.AsInt() : null;
-
-    private static List<string> ReadStringList(CatalogMapValue map, string key)
-        => map.Entries.TryGetValue(key, out var val) && val is CatalogArrayValue arr
-            ? [.. arr.Items.Select(i => i.AsString()).OfType<string>()]
-            : [];
 
     private sealed class RunLockHandle(FileStream stream, string runId) : IDisposable
     {
         private int _disposed;
-        public string RunId { get; } = runId;
 
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+            try
+            {
                 stream.Dispose();
+                _ = runId;
+            }
+            catch (IOException)
+            {
+            }
         }
     }
 }

@@ -12,7 +12,6 @@ public static class CatalogValidator
         "pipx",
         "npm",
         "build",
-        "config",
     };
 
     public static IReadOnlyList<string> Validate(CatalogDocument catalog)
@@ -22,23 +21,11 @@ public static class CatalogValidator
         if (catalog.Schema > CatalogLoader.SupportedSchema)
             errors.Add($"Catalog schema version {catalog.Schema} exceeds supported version {CatalogLoader.SupportedSchema}.");
 
-        foreach (var id in catalog.Tools.Keys)
-        {
-            if (catalog.Configs.ContainsKey(id))
-                errors.Add($"ID '{id}' cannot exist in both [tools] and [configs].");
-        }
-
         foreach (var (id, method) in catalog.Methods)
             ValidateMethod(id, method, errors);
 
-        foreach (var (id, action) in catalog.Actions)
-            ValidateAction(id, action, errors);
-
         foreach (var (id, tool) in catalog.Tools)
             ValidateTool(id, tool, catalog, errors);
-
-        foreach (var (id, config) in catalog.Configs)
-            ValidateConfig(id, config, catalog, errors);
 
         foreach (var (id, bundle) in catalog.Bundles)
             ValidateBundle(id, bundle, catalog, errors);
@@ -58,14 +45,6 @@ public static class CatalogValidator
             ValidateQuery($"method '{id}'.installed", method.Installed, errors);
         if (method.Latest is not null)
             ValidateQuery($"method '{id}'.latest", method.Latest, errors);
-    }
-
-    private static void ValidateAction(string id, ActionSpec action, List<string> errors)
-    {
-        if (string.IsNullOrWhiteSpace(action.Check))
-            errors.Add($"Action '{id}' must specify 'check'.");
-        if (string.IsNullOrWhiteSpace(action.Apply))
-            errors.Add($"Action '{id}' must specify 'apply'.");
     }
 
     private static void ValidateTool(string id, ToolSpec tool, CatalogDocument catalog, List<string> errors)
@@ -123,70 +102,6 @@ public static class CatalogValidator
                     method.Defaults,
                     entry.Params,
                     errors);
-            }
-        }
-    }
-
-    private static void ValidateConfig(string id, ConfigSpec config, CatalogDocument catalog, List<string> errors)
-    {
-        ValidatePredicates($"config '{id}'", config.When, errors);
-        foreach (var dep in config.Depends)
-            CheckItemExists($"config '{id}' depends", dep, catalog, errors);
-
-        var hasSteps = config.Steps.Count > 0;
-        var hasRaw = config.Check is not null || config.Apply is not null || config.Revert is not null;
-        if (hasSteps == hasRaw)
-        {
-            errors.Add($"Config '{id}' must specify either 'steps' or raw 'check'/'apply'.");
-            return;
-        }
-
-        if (hasRaw)
-        {
-            if (string.IsNullOrWhiteSpace(config.Check) || string.IsNullOrWhiteSpace(config.Apply))
-                errors.Add($"Config '{id}' raw form must define both 'check' and 'apply'.");
-            if (config.Check is not null)
-                CheckBuiltinsOnly($"config '{id}' check", config.Check, errors);
-            if (config.Apply is not null)
-                CheckBuiltinsOnly($"config '{id}' apply", config.Apply, errors);
-            if (config.Revert is not null)
-                CheckBuiltinsOnly($"config '{id}' revert", config.Revert, errors);
-            return;
-        }
-
-        for (var i = 0; i < config.Steps.Count; i++)
-        {
-            var step = config.Steps[i];
-            var hasUse = !string.IsNullOrWhiteSpace(step.Use);
-            var hasRun = !string.IsNullOrWhiteSpace(step.Run);
-            if (hasUse == hasRun)
-            {
-                errors.Add($"Config '{id}' step {i} must specify exactly one of 'use' or 'run'.");
-                continue;
-            }
-            if (hasUse)
-            {
-                if (step.Check is not null || step.Revert is not null)
-                    errors.Add($"Config '{id}' step {i} with 'use' cannot specify inline 'check' or 'revert'.");
-                if (!catalog.Actions.TryGetValue(step.Use!, out var action))
-                    errors.Add($"Config '{id}' step {i} references unknown action '{step.Use}'.");
-                else
-                    ValidatePlaceholdersForTemplate(
-                        $"config '{id}' step {i} ({step.Use})",
-                        [action.Check, action.Apply, action.Revert],
-                        action.Defaults,
-                        step.Params,
-                        errors);
-            }
-            else
-            {
-                if (string.IsNullOrWhiteSpace(step.Check))
-                    errors.Add($"Config '{id}' step {i} with 'run' must specify 'check'.");
-                else
-                    CheckBuiltinsOnly($"config '{id}' step {i} check", step.Check, errors);
-                CheckBuiltinsOnly($"config '{id}' step {i} run", step.Run!, errors);
-                if (step.Revert is not null)
-                    CheckBuiltinsOnly($"config '{id}' step {i} revert", step.Revert, errors);
             }
         }
     }
@@ -278,7 +193,7 @@ public static class CatalogValidator
 
     private static void CheckItemExists(string context, string id, CatalogDocument catalog, List<string> errors)
     {
-        if (!catalog.Tools.ContainsKey(id) && !catalog.Configs.ContainsKey(id))
+        if (!catalog.Tools.ContainsKey(id))
             errors.Add($"{context} references unknown item '{id}'.");
     }
 
@@ -311,7 +226,7 @@ public static class CatalogValidator
     private static void DetectDependencyCycles(CatalogDocument catalog, List<string> errors)
     {
         Dictionary<string, int> state = new(StringComparer.Ordinal);
-        foreach (var id in catalog.Tools.Keys.Concat(catalog.Configs.Keys))
+        foreach (var id in catalog.Tools.Keys)
             VisitItem(id);
 
         void VisitItem(string current)
@@ -325,18 +240,12 @@ public static class CatalogValidator
                 return;
             }
             state[current] = 1;
-            foreach (var dep in DirectDeps(current, catalog))
-                VisitItem(dep);
+            if (catalog.Tools.TryGetValue(current, out var tool))
+            {
+                foreach (var dep in tool.Depends.Concat(tool.Install.SelectMany(entry => entry.Depends)))
+                    VisitItem(dep);
+            }
             state[current] = 2;
         }
-    }
-
-    private static IEnumerable<string> DirectDeps(string id, CatalogDocument catalog)
-    {
-        if (catalog.Tools.TryGetValue(id, out var tool))
-            return tool.Depends.Concat(tool.Install.SelectMany(entry => entry.Depends));
-        if (catalog.Configs.TryGetValue(id, out var cfg))
-            return cfg.Depends;
-        return [];
     }
 }

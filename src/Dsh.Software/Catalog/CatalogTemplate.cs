@@ -18,14 +18,13 @@ public sealed class TemplateVariantException(string message) : InvalidOperationE
 public sealed record TemplateVariables(
     SoftwareFacts Facts,
     string BinDir,
-    bool AsRoot,
     string Id,
     string Bin,
     IReadOnlyDictionary<string, CatalogValue>? Params = null)
 {
     public static TemplateVariables Identity(SoftwareFacts facts, string binDir, string id, string bin,
         IReadOnlyDictionary<string, CatalogValue>? parameters = null)
-        => new(facts, binDir, AsRoot: false, id, bin, parameters);
+        => new(facts, binDir, id, bin, parameters);
 }
 
 /** Parses and evaluates `when` predicates and renders `{placeholder}` templates. */
@@ -37,7 +36,6 @@ public static class CatalogTemplate
         "home",
         "user",
         "bin_dir",
-        "sudo",
         "id",
         "bin",
     };
@@ -49,7 +47,7 @@ public static class CatalogTemplate
         if (core.Length == 0)
             throw new FormatException($"Empty predicate '{predicate}'.");
 
-        if (core is "gpu" or "container" or "wsl" or "sudo" or "root" or "admin")
+        if (core is "gpu" or "container" or "wsl" or "root" or "admin")
             return;
 
         var colon = core.IndexOf(':');
@@ -57,7 +55,7 @@ public static class CatalogTemplate
             throw new FormatException($"Unknown predicate '{predicate}'.");
 
         var prefix = core[..colon];
-        if (prefix is not ("distro" or "family" or "arch" or "shell" or "os"))
+        if (prefix is not ("distro" or "family" or "arch" or "shell" or "os" or "has"))
             throw new FormatException($"Unknown predicate '{predicate}'.");
     }
 
@@ -73,7 +71,6 @@ public static class CatalogTemplate
             "gpu" => facts.Gpu,
             "container" => facts.Container,
             "wsl" => facts.Wsl,
-            "sudo" => facts.CanElevate && !facts.IsRoot,
             "root" => facts.IsRoot,
             "admin" => facts.Privilege is PrivilegeKind.Admin or PrivilegeKind.Root,
             _ => EvaluateTaggedPredicate(core, facts),
@@ -95,6 +92,7 @@ public static class CatalogTemplate
             "arch" => string.Equals(facts.Arch, value, StringComparison.OrdinalIgnoreCase),
             "shell" => facts.Shells.Any(shell => string.Equals(shell, value, StringComparison.OrdinalIgnoreCase)),
             "os" => string.Equals(facts.Os, value, StringComparison.OrdinalIgnoreCase),
+            "has" => facts.HasCommand(value),
             _ => false,
         };
     }
@@ -103,98 +101,19 @@ public static class CatalogTemplate
     {
         List<string> names = [];
         HashSet<string> seen = new(StringComparer.Ordinal);
-        var i = 0;
-        while (i < template.Length)
+        ScanTokens(template, null, token =>
         {
-            var ch = template[i];
-            if (ch == '$' && i + 1 < template.Length && template[i + 1] == '{')
-            {
-                var end = template.IndexOf('}', i + 2);
-                i = end >= 0 ? end + 1 : i + 2;
-                continue;
-            }
-            if (ch == '{' && i + 1 < template.Length && template[i + 1] == '{')
-            {
-                i += 2;
-                continue;
-            }
-            if (ch == '}' && i + 1 < template.Length && template[i + 1] == '}')
-            {
-                i += 2;
-                continue;
-            }
-            if (ch == '{')
-            {
-                var end = template.IndexOf('}', i + 1);
-                if (end > i + 1)
-                {
-                    var token = template[(i + 1)..end];
-                    if (IsIdentifier(token) && seen.Add(token))
-                        names.Add(token);
-                    i = end + 1;
-                    continue;
-                }
-            }
-            i++;
-        }
+            if (IsIdentifier(token) && seen.Add(token))
+                names.Add(token);
+            return null;
+        });
         return names;
     }
 
     public static string Expand(string template, TemplateVariables vars, ExpandContext context)
     {
         StringBuilder sb = new(template.Length);
-        var i = 0;
-        while (i < template.Length)
-        {
-            var ch = template[i];
-            if (ch == '$' && i + 1 < template.Length && template[i + 1] == '{')
-            {
-                var end = template.IndexOf('}', i + 2);
-                if (end >= 0)
-                {
-                    sb.Append(template, i, end - i + 1);
-                    i = end + 1;
-                    continue;
-                }
-            }
-            if (ch == '{' && i + 1 < template.Length && template[i + 1] == '{')
-            {
-                sb.Append('{');
-                i += 2;
-                continue;
-            }
-            if (ch == '}' && i + 1 < template.Length && template[i + 1] == '}')
-            {
-                sb.Append('}');
-                i += 2;
-                continue;
-            }
-            if (ch == '{')
-            {
-                var end = template.IndexOf('}', i + 1);
-                if (end > i + 1)
-                {
-                    var name = template[(i + 1)..end];
-                    if (IsIdentifier(name))
-                    {
-                        var rendered = ResolvePlaceholder(name, vars, context);
-                        if (name == "sudo" && rendered.Length == 0)
-                        {
-                            // Collapse an adjacent separating space when {sudo} is empty.
-                            if (end + 1 < template.Length && template[end + 1] == ' ')
-                                end++;
-                            else if (sb.Length > 0 && sb[^1] == ' ')
-                                sb.Length--;
-                        }
-                        sb.Append(rendered);
-                        i = end + 1;
-                        continue;
-                    }
-                }
-            }
-            sb.Append(ch);
-            i++;
-        }
+        ScanTokens(template, sb, token => IsIdentifier(token) ? ResolvePlaceholder(token, vars, context) : null);
         return sb.ToString();
     }
 
@@ -204,11 +123,68 @@ public static class CatalogTemplate
         Json: query.Json,
         Regex: query.Regex is null ? null : Expand(query.Regex, vars, ExpandContext.Regex));
 
+    private static string ExpandBuiltinsOnly(string raw, TemplateVariables vars)
+    {
+        StringBuilder sb = new(raw.Length);
+        ScanTokens(raw, sb, token => Builtins.Contains(token) ? ResolveBuiltin(token, vars) : null);
+        return sb.ToString();
+    }
+
+    private static void ScanTokens(string template, StringBuilder? output, Func<string, string?> onToken)
+    {
+        var i = 0;
+        while (i < template.Length)
+        {
+            var ch = template[i];
+            if (ch == '$' && i + 1 < template.Length && template[i + 1] == '{')
+            {
+                var end = template.IndexOf('}', i + 2);
+                if (end >= 0)
+                {
+                    output?.Append(template, i, end - i + 1);
+                    i = end + 1;
+                    continue;
+                }
+            }
+            if (ch == '{' && i + 1 < template.Length && template[i + 1] == '{')
+            {
+                output?.Append('{');
+                i += 2;
+                continue;
+            }
+            if (ch == '}' && i + 1 < template.Length && template[i + 1] == '}')
+            {
+                output?.Append('}');
+                i += 2;
+                continue;
+            }
+            if (ch == '{')
+            {
+                var end = template.IndexOf('}', i + 1);
+                if (end > i + 1)
+                {
+                    var token = template[(i + 1)..end];
+                    var replacement = onToken(token);
+                    if (replacement is not null)
+                    {
+                        output?.Append(replacement);
+                        i = end + 1;
+                        continue;
+                    }
+                    if (output is null && IsIdentifier(token))
+                    {
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+            output?.Append(ch);
+            i++;
+        }
+    }
+
     private static string ResolvePlaceholder(string name, TemplateVariables vars, ExpandContext context)
     {
-        if (name == "sudo")
-            return "";
-
         if (vars.Params is null || !vars.Params.TryGetValue(name, out var raw))
         {
             if (Builtins.Contains(name))
@@ -229,7 +205,6 @@ public static class CatalogTemplate
         "bin_dir" => vars.BinDir,
         "id" => vars.Id,
         "bin" => vars.Bin,
-        "sudo" => "",
         _ => throw new KeyNotFoundException($"Unknown builtin '{{{name}}}'.")
     };
 
@@ -250,36 +225,7 @@ public static class CatalogTemplate
     };
 
     private static string ExpandScalar(string raw, TemplateVariables vars)
-    {
-        var withBuiltins = ExpandBuiltinsOnly(raw, vars);
-        return SoftwareShell.ExpandHome(withBuiltins, vars.Facts.HomeDir);
-    }
-
-    private static string ExpandBuiltinsOnly(string raw, TemplateVariables vars)
-    {
-        StringBuilder sb = new(raw.Length);
-        var i = 0;
-        while (i < raw.Length)
-        {
-            if (raw[i] == '{' && i + 1 < raw.Length && raw[i + 1] != '{')
-            {
-                var end = raw.IndexOf('}', i + 1);
-                if (end > i + 1)
-                {
-                    var name = raw[(i + 1)..end];
-                    if (Builtins.Contains(name))
-                    {
-                        sb.Append(ResolveBuiltin(name, vars));
-                        i = end + 1;
-                        continue;
-                    }
-                }
-            }
-            sb.Append(raw[i]);
-            i++;
-        }
-        return sb.ToString();
-    }
+        => SoftwareShell.ExpandHome(ExpandBuiltinsOnly(raw, vars), vars.Facts.HomeDir);
 
     private static string FormatWords(IReadOnlyList<string> words, string os, ExpandContext context)
     {

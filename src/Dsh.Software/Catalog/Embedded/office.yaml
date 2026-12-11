@@ -7,7 +7,7 @@ tools:
       cmd: "officecli --version"
       version: '(\d[\d.]*\d)'
     install:
-      - { method: brew, package: officecli, depends: ["homebrew"] }
+      - { method: brew, package: officecli }
       - method: ps-script
         url: "https://raw.githubusercontent.com/iOfficeAI/OfficeCLI/main/install.ps1"
         latest:
@@ -16,7 +16,6 @@ tools:
       - method: script
         url: "https://raw.githubusercontent.com/iOfficeAI/OfficeCLI/main/install.sh"
         shell: "bash"
-        depends: ["curl"]
         latest:
           http: "https://api.github.com/repos/iOfficeAI/OfficeCLI/releases/latest"
           json: "tag_name"
@@ -32,10 +31,3 @@ tools:
           windows-aarch64: "officecli-win-arm64.exe"
     shell:
       path: ["~/.local/bin", "~/AppData/Local/OfficeCLI"]
-
-bundles:
-  office:
-    name: "Office"
-    desc: "Word, Excel, and PowerPoint CLI utilities"
-    items:
-      - "officecli"
