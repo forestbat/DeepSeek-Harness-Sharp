@@ -2,12 +2,12 @@ using Dsh.Core;
 using Dsh.Persistence;
 using Dsh.RemoteHost;
 
-namespace Dsh.Gui.Services;
+namespace Dsh.RemoteHost.Client;
 
 /**
  * 整段历史的列表视图: **信封索引常驻, 负载按需解那一条**。
  *
- * 为什么要它: 百万条事件的会话在打开时会被整段物化(实测 887k 条: 解析 4.6s、常驻 900MB),
+ * 为什么要它: 百万条事件的会话在打开时整段物化, 解析与常驻内存都与历史长度成正比,
  * 而用户真正"看"到的只有视口里那几十条。日志切片自带 `FromSeq/EventCount`, 索引不必解压任何事件;
  * 段内每一条的序号/时刻/类型由**只读信封扫描**得到(打包行只读 seq0/time0/dt, 跳过 texts/args),
  * 一条负载都不建。于是:
@@ -33,6 +33,14 @@ public sealed class SessionEventLog : IReadOnlyList<SessionEvent>
         public List<SessionEvent>? Owned { get; set; } = owned;
         /** 这一段的只读信封(按序号递增); 第一次访问时扫一次, 之后就是查表。 */
         public List<SessionLogFrameCodec.Envelope>? Envelopes { get; set; }
+
+        /** 每帧的首序号与条数(数组顺序 = 帧号): 只解压不建事件, 用来 O(log n) 定位"这条在那一帧"。 */
+        public List<(long FirstSeq, int Count)>? FrameIndex { get; set; }
+        /** 解过的帧(帧号 -> 事件): 一帧解一次, 同一帧里的后续读取直接命中。 */
+        public Dictionary<int, List<SessionEvent>>? Frames { get; set; }
+
+        /** 帧内 序号 → 事件: 一帧解出来几千上万条, 按序号取必须 O(1)(帧内序号未必连续, 不能靠下标算)。 */
+        public Dictionary<int, Dictionary<long, SessionEvent>>? FrameSeqs { get; set; }
         /** 信封位置上解出来的事件(弱引用): 渲染过的那些留着, 没人用就回收。 */
         public Dictionary<long, WeakReference<SessionEvent>>? Loaded { get; set; }
     }
@@ -40,6 +48,9 @@ public sealed class SessionEventLog : IReadOnlyList<SessionEvent>
     private readonly Lock _gate = new();
     private readonly List<Part> _parts;
     private bool _materializedAll;
+
+    /** 后台预热帧索引的任务: 只为了让"第一次跳转"不必现解整段的帧。 */
+    private Task? _prewarm;
     /** 每一段的绝对起始下标(前缀和): 下标定位走二分, 不走线性 —— 段有几百个时线性查找会把"扫一遍"拖成秒级。 */
     private long[]? _offsets;
     private long _total;
@@ -79,7 +90,13 @@ public sealed class SessionEventLog : IReadOnlyList<SessionEvent>
             if (total > 0 && LastEnd(parts) >= total)
                 break;
         }
-        return parts.Count > 0 ? new SessionEventLog(parts) : null;
+        if (parts.Count == 0)
+            return null;
+        var log = new SessionEventLog(parts);
+        // 帧索引在后台预热: 每帧解压一次(不建事件), 之后跳转只解它落的那一帧。
+        // 放在打开完成之后跑, 所以"打开"不等它; 用户真正跳的时候通常已经就绪。
+        log._prewarm = Task.Run(() => Parallel.ForEach(parts, part => FrameIndexOf(part)));
+        return log;
 
         static long LastEnd(List<Part> parts)
             => parts.Count == 0 ? 0 : parts[^1].Start + parts[^1].Count;
@@ -235,9 +252,19 @@ public sealed class SessionEventLog : IReadOnlyList<SessionEvent>
                 var (part, offset) = Locate(index);
                 if (part.Owned is { } owned)
                     return owned[offset];
-                var envelopes = EnvelopesOf(part);
+                List<SessionLogFrameCodec.Envelope> envelopes;
+                try
+                {
+                    envelopes = EnvelopesOf(part);
+                }
+                catch (SessionEventUnavailableException) when (part.Owned is { } materialized)
+                {
+                    // 信封扫不出来但整段物化成功了(日志里带着重复序号的重放段: 索引按"收下的条数"记,
+                    // 字节里的记录比它多): 按事件直接给, 不再走信封。
+                    return materialized[offset];
+                }
                 if (offset >= envelopes.Count)
-                    throw new SessionPageUnavailableException(
+                    throw new SessionEventUnavailableException(
                         $"段 #{part.Start} 只有 {envelopes.Count} 条信封, 取不到第 {offset} 条");
                 return EnvelopeEvent(part, envelopes[offset]);
             }
@@ -258,11 +285,199 @@ public sealed class SessionEventLog : IReadOnlyList<SessionEvent>
                 var events = part.Owned ?? DecodePart(part);
                 var take = Math.Min(wanted - batch.Count, events.Count - offset);
                 if (take <= 0)
-                    throw new SessionPageUnavailableException(
+                    throw new SessionEventUnavailableException(
                         $"段 #{part.Start}({part.Count} 条) 解出来只有 {events.Count} 条, 取不到第 {index + batch.Count} 条");
                 batch.AddRange(events.GetRange(offset, take));
             }
             return batch;
+        }
+    }
+
+    /**
+     * 从某条序号起, 把**它所在的那一帧**交回(带负载)。
+     *
+     * 帧是日志里最小的可解单位: 跳转/补页只该付这一帧的成本, 而不是整个切片的成本。
+     */
+    public IReadOnlyList<SessionEvent> ReadFrom(long fromSeq)
+    {
+        lock (_gate)
+        {
+            if (FindPart(fromSeq) is not { } part)
+                return [];
+            if (part.Owned is { } owned)
+                return [.. owned.Skip((int)(fromSeq - part.Start))];
+            // 先按"帧索引"直接找到这一条落在那一帧, 只解那一帧(帧内一次解压, 事件与信封共用同一份缓存)。
+            if (FrameOf(part, fromSeq) is var frame and >= 0)
+            {
+                var events = new List<SessionEvent>();
+                foreach (var sessionEvent in FrameEvents(part, frame))
+                {
+                    if (sessionEvent.Seq >= fromSeq)
+                        events.Add(sessionEvent);
+                }
+                if (events.Count > 0)
+                    return events;
+            }
+            List<SessionLogFrameCodec.Envelope> envelopes;
+            try
+            {
+                envelopes = EnvelopesOf(part);
+            }
+            catch (SessionEventUnavailableException)
+            {
+                return [];
+            }
+            var start = EnvelopeIndex(envelopes, fromSeq);
+            if (start < 0)
+            {
+                // 信封里没有这一条(相邻切片的重叠区被裁掉时会发生): 退回整段解码, 一条都不能少。
+                var partIndex = _parts.IndexOf(part);
+                var absolute = (int)((_offsets ??= BuildOffsets())[partIndex] + (fromSeq - part.Start));
+                return Slice(absolute, part.Count - (int)(fromSeq - part.Start));
+            }
+            var fallbackFrame = envelopes[start].Frame;
+            var fallbackEvents = new List<SessionEvent>();
+            for (var index = start; index < envelopes.Count && envelopes[index].Frame == fallbackFrame; index += 1)
+                fallbackEvents.Add(Load(part, envelopes[index]));
+            return fallbackEvents;
+        }
+    }
+
+    /** 这一段里每帧的首序号与条数(第一次访问时解压一次, 之后就是查表)。索引建不出来时返回 null。 */
+    private static List<(long FirstSeq, int Count)>? FrameIndexOf(Part part)
+    {
+        if (part.FrameIndex is { } cached)
+            return cached;
+        if (part.Slice is not { } slice)
+            return null;
+        try
+        {
+            var frames = SessionLogFrameCodec.EventFrames(slice.Bytes);
+            var index = new (long, int)[frames.Count];
+            Parallel.For(0, frames.Count, slot => index[slot] = SessionLogFrameCodec.Measure(slice.Bytes, frames[slot]));
+            var built = new List<(long, int)>(index);
+            part.FrameIndex = built;
+            return built;
+        }
+        catch (Exception error) when (error is FormatException or InvalidOperationException or IOException)
+        {
+            return null;
+        }
+    }
+
+    /** `seq` 落在第几帧; 找不到(段里没有这一条)时返回 -1。 */
+    private static int FrameOf(Part part, long seq)
+    {
+        if (FrameIndexOf(part) is not { Count: > 0 } index)
+            return -1;
+        var low = 0;
+        var high = index.Count - 1;
+        var found = -1;
+        while (low <= high)
+        {
+            var middle = (low + high) / 2;
+            if (index[middle].FirstSeq <= seq)
+            {
+                found = middle;
+                low = middle + 1;
+            }
+            else
+            {
+                high = middle - 1;
+            }
+        }
+        if (found < 0)
+            return -1;
+        var (firstSeq, count) = index[found];
+        return seq < firstSeq + count ? found : -1;
+    }
+
+    /** 序号在该段信封里的位置(二分): 信封按序号严格递增。 */
+    private static int EnvelopeIndex(List<SessionLogFrameCodec.Envelope> envelopes, long seq)
+    {
+        var low = 0;
+        var high = envelopes.Count - 1;
+        while (low <= high)
+        {
+            var middle = (low + high) / 2;
+            if (envelopes[middle].Seq < seq)
+            {
+                low = middle + 1;
+                continue;
+            }
+            if (envelopes[middle].Seq > seq)
+            {
+                high = middle - 1;
+                continue;
+            }
+            return middle;
+        }
+        return -1;
+    }
+
+    /**
+     * 从 index 起交出**剩下的这一段**(段 = 一次取回来的字节区间)。
+     *
+     * 批的单位由数据自己的分段决定: 投影边折边释放, 一次解一段正合适 —— 不设"一批多少条"这种策略数。
+     */
+    public IReadOnlyList<SessionEvent> SlicePart(int index)
+    {
+        lock (_gate)
+        {
+            if (index < 0 || index >= TotalLocked())
+                return [];
+            var (part, offset) = Locate(index);
+            return Slice(index, part.Count - offset);
+        }
+    }
+    /** 某条序号所在那一段的起点: 窗口化打开时,"常驻"就从这里开始(一段 = 一次取回来的字节区间)。 */
+    public long StartOfSegment(long seq)
+    {
+        lock (_gate)
+        {
+            foreach (var part in _parts)
+            {
+                if (seq >= part.Start && seq < part.Start + part.Count)
+                    return part.Start;
+            }
+            return 0;
+        }
+    }
+
+    /**
+     * 最后一帧的起点: 窗口化打开的常驻部分取这一帧。
+     *
+     * 帧是日志里最小的"可解、可校验、可重取"单位, 常驻一帧就够铺满一屏; 再多就是白解压。
+     * 帧号来自只在信封扫描里读到的 `Frame`(一行一条记录), 不解任何负载。
+     */
+    public long StartOfLastFrame()
+    {
+        lock (_gate)
+        {
+            if (_parts.Count == 0)
+                return 0;
+            var part = _parts[^1];
+            // 最后一帧的起点直接来自帧索引(只解压不建信封), 不必为"最后一帧"扫整段。
+            if (FrameIndexOf(part) is { Count: > 0 } frameIndex)
+                return frameIndex[^1].FirstSeq;
+            List<SessionLogFrameCodec.Envelope> envelopes;
+            try
+            {
+                envelopes = EnvelopesOf(part);
+            }
+            catch (SessionEventUnavailableException)
+            {
+                return part.Start;
+            }
+            if (envelopes.Count == 0)
+                return part.Start;
+            var frame = envelopes[^1].Frame;
+            for (var index = envelopes.Count - 2; index >= 0; index -= 1)
+            {
+                if (envelopes[index].Frame != frame)
+                    return envelopes[index + 1].Seq;
+            }
+            return envelopes[0].Seq;
         }
     }
 
@@ -361,9 +576,9 @@ public sealed class SessionEventLog : IReadOnlyList<SessionEvent>
         }
         catch (Exception error) when (IsUnreadable(error))
         {
-            // 索引与字节对不上: 先整体退回物化(与改动前同一条路径), 再按事件取。
-            MaterializeAll();
-            throw new SessionPageUnavailableException(
+            // 索引与字节对不上: 退回物化**这一段**(不是整份日志), 再按事件取。
+            DecodePart(part);
+            throw new SessionEventUnavailableException(
                 $"段 #{part.Start}({part.Count} 条)的信封扫不出来, 已退回整段物化: {error.Message}", error);
         }
     }
@@ -379,12 +594,22 @@ public sealed class SessionEventLog : IReadOnlyList<SessionEvent>
         return sessionEvent;
     }
 
-    /** 解出信封指向的那一条记录(打包行会带出整块成员), 找出这一条。 */
+    /**
+     * 解出信封指向的那一条记录(打包行会带出整块成员), 找出这一条。
+     *
+     * 一帧解出来是一段**按序号连续**的事件(打包行还会一次带出几个成员), 所以先按"序号 → 事件"查,
+     * 不再从帧头线性扫一遍: 一帧里可能只有一条 chunk 打包行, 它展开后是成百上千条事件, 逐条扫就是
+     * O(帧内条数²), 取最后一帧时会从毫秒级退化到分钟级。
+     * 帧内不连续(损坏或压缩块跨帧)时退回线性查找, 保证行为不变。
+     */
     private SessionEvent Load(Part part, SessionLogFrameCodec.Envelope envelope)
     {
         try
         {
-            foreach (var sessionEvent in SessionLogFrameCodec.DecodeRecord(part.Slice!.Bytes, envelope))
+            var frameEvents = FrameEvents(part, envelope.Frame);
+            if (FromFrameIndex(part, envelope.Frame, envelope.Seq) is { } indexed)
+                return indexed;
+            foreach (var sessionEvent in frameEvents)
             {
                 if (sessionEvent.Seq == envelope.Seq)
                     return sessionEvent;
@@ -393,13 +618,42 @@ public sealed class SessionEventLog : IReadOnlyList<SessionEvent>
         }
         catch (Exception error) when (IsUnreadable(error))
         {
-            MaterializeAll();
+            // 只物化**这一段**: 整份日志物化会把一次跳转变成"把整段历史解压一遍"。
+            DecodePart(part);
             var offset = (int)(envelope.Seq - part.Start);
-            var owned = part.Owned ?? throw new SessionPageUnavailableException(
+            var owned = part.Owned ?? throw new SessionEventUnavailableException(
                 $"段 #{part.Start} 的第 #{envelope.Seq} 条解不出来, 整段物化也没能修好: {error.Message}", error);
             return owned[offset];
         }
     }
+
+    /**
+     * 这一帧解出来的事件(按帧缓存)。
+     *
+     * 一条事件的负载要读出来时, 解的是**它所在的那一帧**; 同一帧里的下一次读直接命中缓存。
+     * 逐条 `DecodeRecord` 会对同一帧反复解压(一帧几百条 = 几百次解压), 渲染一屏就变成几秒。
+     */
+    private List<SessionEvent> FrameEvents(Part part, int frame)
+    {
+        part.Frames ??= [];
+        if (part.Frames.TryGetValue(frame, out var cached))
+            return cached;
+        var decoded = new List<SessionEvent>(SessionLogFrameCodec.DecodeFrame(part.Slice!.Bytes, frame, part.Start));
+        part.Frames[frame] = decoded;
+        // 序号索引也一起建好: 一帧几千条时逐条线性找是 O(帧内条数²)。
+        part.FrameSeqs ??= [];
+        var seqs = new Dictionary<long, SessionEvent>(decoded.Count);
+        foreach (var sessionEvent in decoded)
+            seqs[sessionEvent.Seq] = sessionEvent;
+        part.FrameSeqs[frame] = seqs;
+        return decoded;
+    }
+
+    /** 帧内按序号取(建过的索引): 取不到就返回 null, 由调用方决定退回哪条老路。 */
+    private static SessionEvent? FromFrameIndex(Part part, int frame, long seq)
+        => part.FrameSeqs is { } frames && frames.TryGetValue(frame, out var seqs) && seqs.TryGetValue(seq, out var hit)
+            ? hit
+            : null;
 
     /** 整段解码(折叠要读负载): 每段解一次, 结果留着供 `Slice` 与按需负载共用。 */
     private List<SessionEvent> DecodePart(Part part)
@@ -431,7 +685,7 @@ public sealed class SessionEventLog : IReadOnlyList<SessionEvent>
             }
             catch (Exception fatal) when (IsUnreadable(fatal))
             {
-                throw new SessionPageUnavailableException(
+                throw new SessionEventUnavailableException(
                     $"段 #{part.Start}({part.Count} 条)解不出来, 整段物化也没能修好: {fatal.Message}", fatal);
             }
             return part.Owned!;
@@ -464,7 +718,7 @@ public sealed class SessionEventLog : IReadOnlyList<SessionEvent>
                 }
             }
             if (decoded.Count != part.Count)
-                throw new SessionPageUnavailableException(
+                throw new SessionEventUnavailableException(
                     $"段 #{part.Start} 应有 {part.Count} 条, 整段物化得到 {decoded.Count} 条");
             part.Owned = decoded;
             part.Slice = null;
@@ -534,4 +788,4 @@ public sealed class SessionEventLog : IReadOnlyList<SessionEvent>
 }
 
 /** 一段历史解不出来(日志本身不可读): 调用方据此报给用户, 而不是显示半段历史。 */
-public sealed class SessionPageUnavailableException(string message, Exception? inner = null) : Exception(message, inner);
+public sealed class SessionEventUnavailableException(string message, Exception? inner = null) : Exception(message, inner);

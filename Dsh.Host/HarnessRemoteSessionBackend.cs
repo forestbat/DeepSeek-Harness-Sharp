@@ -3,6 +3,7 @@ using System.Threading.Channels;
 using Dsh.Core;
 using Dsh.Interaction;
 using Dsh.Llm;
+using Dsh.Persistence;
 using Dsh.RemoteHost;
 using Dsh.Runtime.Events;
 using Dsh.Agent;
@@ -10,12 +11,14 @@ using Dsh.Agent;
 namespace Dsh.Host;
 
 /** Core harness sessions and their ordered history/live event stream. */
-internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, ExternalAgentSessions agents) : IRemoteSessionBackend, IRemoteLogSliceBackend
+internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, ExternalAgentSessions agents)
+    : IRemoteSessionBackend, IRemoteLogSliceBackend, IRemoteLogChunkBackend
 {
     public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken)
     {
         var byId = new Dictionary<string, RemoteSessionSummary>(StringComparer.Ordinal);
-        foreach (var snapshot in runtime.Persistence?.List() ?? [])
+        var snapshots = runtime.Persistence?.List() ?? [];
+        foreach (var snapshot in snapshots)
         {
             // 空会话(还没有事件)不落盘, 但内存里可能存在: 只有写过事件的会话才出现在列表里。
             // EventCount 为 null 表示磁盘上的日志(实现不为此数事件), 不能当作空会话丢掉。
@@ -114,10 +117,21 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
                 logLength,
                 revision));
         }
+        // 会话不在内存里时也要窗口化: 只为一个策略值和一页历史把大批量日志整段解析成事件不划算。
+        // 有帧索引时连读句柄都不开(打开读句柄会为了知道条数把整份日志解析一遍), 按帧切一段自己解。
+        if (runtime.Persistence is { } stored && stored.TryReadLogSlice(id, fromEvent, maxEvents) is { } slice)
+        {
+            var (storedFrom, storedTo) = SnapshotRange(slice.TotalEventCount, fromEvent, maxEvents);
+            var sliced = SessionLogSliceParser.Parse(slice.Bytes, slice.FromSeq)
+                .Where(sessionEvent => sessionEvent.Seq >= storedFrom && sessionEvent.Seq < storedTo)
+                .ToList();
+            return Task.FromResult(new RemoteSessionSnapshot(
+                slice.Header, sliced, slice.TotalEventCount, approvals?.EffectivePolicy(sliced).ToString(),
+                logLength, revision));
+        }
         using var handle = runtime.Persistence?.Open(id, SessionAccess.Read)
             ?? throw new InvalidOperationException($"unknown session: {sessionId}");
-        // 会话不在内存里时也要窗口化: 只为一个策略值和一页历史把 383MB 日志整段解析成事件不划算。
-        var window = runtime.Persistence?.TryOpenWindow(id, SnapshotTailEvents);
+        var window = runtime.Persistence?.TryOpenWindow(id);
         var known = window?.TotalEvents ?? handle.Count;
         var (start, end) = SnapshotRange(known, fromEvent, maxEvents);
         var events = handle.Read(start, end - start);
@@ -139,13 +153,13 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
 
     /**
      * 这一段事件的绝对序号区间 [from, to): 起点夹在历史范围内, 长度受 maxEvents 约束。
-     * maxEvents 为 0(调用方只要"一页")时按 SnapshotTailEvents 取, 免得一次请求就把百万条事件拉进内存。
+     * maxEvents 为 0(调用方只要"一页")时按窗口的尾窗大小取, 免得一次请求就把百万条事件拉进内存。
      */
     private static (long From, long To) SnapshotRange(long total, long fromEvent, int maxEvents)
     {
         var from = Math.Clamp(fromEvent, 0, total);
-        var length = maxEvents > 0 ? maxEvents : SnapshotTailEvents;
-        return (from, Math.Min(total, from + length));
+        // maxEvents 为 0 就是"到这里到末尾": 客户端按已到的序号续取, 不在这里切页。
+        return (from, maxEvents > 0 ? Math.Min(total, from + maxEvents) : total);
     }
 
     /**
@@ -177,8 +191,31 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
             slice.ContentHash);
     }
 
-    /** 窗口化打开的尾窗: 服务一页历史足够, 剩下的按页取。 */
-    private const int SnapshotTailEvents = 20_000;
+    /**
+     * 一段历史, 按**字节区间**交付: 只按帧索引切一段连续字节, 不解压、不物化、不序列化。
+     *
+     * 与切片同一个理由交给线程池: 切一段是同步的磁盘活(一条事件一帧的日志上要连续读上百万个小帧),
+     * 留在 JSON-RPC 的读循环上会把客户端并发的 K 段排成一串。
+     */
+    public Task<RemoteLogChunk> GetSessionLogChunkAsync(
+        string sessionId, long fromByte, int maxBytes, CancellationToken cancellationToken)
+        => Task.Run(() => ReadLogChunk(sessionId, fromByte, maxBytes), cancellationToken);
+
+    private RemoteLogChunk ReadLogChunk(string sessionId, long fromByte, int maxBytes)
+    {
+        var id = SessionId.Create(sessionId);
+        var persistence = runtime.Persistence
+            ?? throw new InvalidOperationException($"session storage is unavailable: {sessionId}");
+        var chunk = persistence.TryReadLogChunk(id, fromByte, maxBytes)
+            ?? throw new InvalidOperationException($"session history is not readable as byte ranges: {sessionId}");
+        var approvals = runtime.App.Ctx.Get<ApprovalService>(ApprovalService.ServiceName, false);
+        var policy = runtime.Store.Get(id) is { } session
+            ? approvals?.EffectivePolicy(session).ToString()
+            : null;
+        return new RemoteLogChunk(
+            chunk.Bytes, chunk.Header, chunk.FromByte, chunk.NextByte, chunk.TotalBytes,
+            chunk.FromSeq, chunk.EventCount, chunk.TotalEventCount, chunk.ContentHash, policy);
+    }
 
     public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken)
     {
@@ -342,3 +379,4 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
         return totalEvents is { } total ? handle.Read(fromSeq, total - fromSeq) : handle.Read(fromSeq);
     }
 }
+

@@ -16,9 +16,6 @@ public readonly record struct JsonRpcTarget(RpcTargetMetadata Metadata, object I
  */
 public sealed class JsonRpcChannel : IDisposable
 {
-    /** 单帧上限: 供需要自己判断载荷大小的调用方(浏览器 WebSocket)使用。 */
-    public const int MaxFrameBytes = 16 * 1024 * 1024;
-
     /** 长度前缀占 4 字节(大端)。 */
     public const int HeaderLength = 4;
 

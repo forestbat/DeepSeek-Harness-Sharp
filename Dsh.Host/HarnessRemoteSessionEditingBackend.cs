@@ -1,6 +1,7 @@
 using Dsh.Core;
 using Dsh.Interaction;
 using Dsh.Llm;
+using Dsh.Persistence;
 using Dsh.RemoteHost;
 using Dsh.Runtime;
 using Dsh.Sdk;
@@ -73,28 +74,95 @@ internal sealed class HarnessRemoteSessionEditingBackend(HarnessRemoteRuntime ru
     }
 
     /**
-     * 会话整段的用户消息时间线: 活会话扫内存, 非活会话读日志。
+     * 会话整段的用户消息时间线: 活会话扫内存, 非活会话按帧扫日志。
+     *
      * 客户端要用它在"还没渲染多少历史"的时候就把时间轴画满, 因此这里不能依赖客户端已拿到多少事件。
+     * 也不能整份物化: 百万条的会话物化一次就是几秒到几十秒, 而这里只要用户消息
+     * —— 逐帧解压、解完就放, 峰值内存只与一帧有关。按日志修订缓存, 同一份日志只扫一遍。
      */
     public Task<IReadOnlyList<RemoteTimelineEntry>> ListSessionTimelineAsync(string sessionId, CancellationToken cancellationToken)
     {
         var id = SessionId.Create(sessionId);
         IReadOnlyList<SessionTimeline.Entry> entries;
         if (runtime.Store.Get(id) is { } live)
+            return Task.FromResult(Describe(LiveEntries(live, cancellationToken)));
+        var persistence = runtime.Persistence
+            ?? throw new InvalidOperationException("session persistence is unavailable");
+        var revision = persistence.Stat(id)?.Revision ?? string.Empty;
+        lock (_timelineGate)
         {
-            entries = SessionTimeline.UserMessages(live);
+            if (_timelines.TryGetValue(id.Value, out var cached) && cached.Revision == revision)
+                return Task.FromResult(cached.Entries);
         }
-        else
-        {
-            var persistence = runtime.Persistence
-                ?? throw new InvalidOperationException("session persistence is unavailable");
-            using var handle = persistence.Open(id, SessionAccess.Read);
-            entries = SessionTimeline.FromEvents(handle.Read());
-        }
-        cancellationToken.ThrowIfCancellationRequested();
-        return Task.FromResult<IReadOnlyList<RemoteTimelineEntry>>(
-            [.. entries.Select(entry => new RemoteTimelineEntry(entry.Seq, entry.Time, SessionTimeline.Preview(entry.Text)))]);
+        entries = FromStoredLog(persistence, id, long.MaxValue, cancellationToken);
+        var described = Describe(entries);
+        lock (_timelineGate)
+            _timelines[id.Value] = (revision, described);
+        return Task.FromResult(described);
     }
+
+    /**
+     * 活会话的时间线: 常驻窗口之前的部分来自日志, 窗口之内直接读内存。
+     *
+     * 不能对活会话直接走 `SessionTimeline.UserMessages(live)`: 那是"整份历史都物化"的老路,
+     * 恢复一份百万条事件的会话之后, 一次 `/timestamp` 就等于把整份日志重新读一遍再逐条解码。
+     */
+    private IReadOnlyList<SessionTimeline.Entry> LiveEntries(Session live, CancellationToken cancellationToken)
+    {
+        var resident = live.ResidentFrom;
+        var persistence = runtime.Persistence
+            ?? throw new InvalidOperationException("session persistence is unavailable");
+        List<SessionTimeline.Entry> entries = resident > 0
+            ? [.. FromStoredLog(persistence, live.Header.Id, resident, cancellationToken),
+               .. SessionTimeline.FromEvents(live.SnapshotEvents(resident, live.Seq))]
+            : [.. SessionTimeline.FromEvents(live.SnapshotEvents())];
+        var ranges = live.RevertedRanges;
+        return [.. entries.Where(entry => !SessionTimeline.Contains(ranges, entry.Seq))];
+    }
+
+    /**
+     * 日志里的用户消息, 只扫到 `toSeqExclusive`(活会话只扫常驻窗口之前的那半份)。
+     *
+     * 走读句柄而不是按字节段自己解: 后端的读句柄拿着**按日志版本缓存的那份解析结果**,
+     * 同一份文件被打开/跳转/取时间线反复问到时不必每次都把几百 MB 重新解压一遍。
+     *
+     * 回退只追加, 被收掉的用户消息仍在日志里但已经不是"我说过的话": 区间与内存会话的
+     * `Session.RevertedRanges` 同一套算法(回退事件自己也算区间的上界), 扫完再统一滤掉。
+     */
+    private static IReadOnlyList<SessionTimeline.Entry> FromStoredLog(
+        ISessionPersistence persistence, SessionId id, long toSeqExclusive, CancellationToken cancellationToken)
+    {
+        using var handle = persistence.Open(id, SessionAccess.Read);
+        var entries = new List<SessionTimeline.Entry>();
+        var reverted = new List<(long From, long To)>();
+        foreach (var sessionEvent in handle.Read())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (sessionEvent.Seq >= toSeqExclusive)
+                break;
+            if (sessionEvent.Type == SessionEventTypes.SessionRevert)
+            {
+                if (sessionEvent.Data is SessionRevertPayload revert)
+                    reverted.Add((revert.TargetSeq, sessionEvent.Seq));
+                continue;
+            }
+            if (sessionEvent.Type != SessionEventTypes.UserMessage)
+                continue;
+            var text = SessionTimeline.UserText(sessionEvent);
+            if (text.Length > 0)
+                entries.Add(new SessionTimeline.Entry(sessionEvent.Seq, sessionEvent.Time, text));
+        }
+        return reverted.Count == 0
+            ? entries
+            : [.. entries.Where(entry => !SessionTimeline.Contains(reverted, entry.Seq))];
+    }
+
+    private static IReadOnlyList<RemoteTimelineEntry> Describe(IReadOnlyList<SessionTimeline.Entry> entries)
+        => [.. entries.Select(entry => new RemoteTimelineEntry(entry.Seq, entry.Time, SessionTimeline.Preview(entry.Text)))];
+
+    private readonly Lock _timelineGate = new();
+
+    private readonly Dictionary<string, (string Revision, IReadOnlyList<RemoteTimelineEntry> Entries)> _timelines = [];
 
     public async Task<IReadOnlyList<RemoteSubagentInfo>> ListSubagentsAsync(string rootSessionId, CancellationToken cancellationToken)
     {        var subagents = runtime.App.Ctx.Get<ISubagentService>(ISubagentService.ServiceName, false);

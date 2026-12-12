@@ -18,7 +18,7 @@ public sealed class RemoteSnapshotPageTests
     {
         var snapshot = Windowed();
 
-        var page = RemoteSnapshotPage.Slice(snapshot, WindowFrom + 100, HostProtocol.SnapshotPageBytes);
+        var page = RemoteSnapshotPage.Slice(snapshot, WindowFrom + 100, 0);
 
         Assert.NotEmpty(page.Events);
         Assert.Equal(WindowFrom + 100, page.Events[0].Seq);
@@ -30,7 +30,7 @@ public sealed class RemoteSnapshotPageTests
     {
         var snapshot = Windowed();
 
-        var page = RemoteSnapshotPage.Slice(snapshot, 0, HostProtocol.SnapshotPageBytes);
+        var page = RemoteSnapshotPage.Slice(snapshot, 0, 0);
 
         Assert.NotEmpty(page.Events);
         Assert.Equal(WindowFrom, page.Events[0].Seq);

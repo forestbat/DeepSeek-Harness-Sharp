@@ -19,7 +19,7 @@ public static class HostProtocol
      * 线协议版本: 只在帧格式/握手/既有方法的语义发生不兼容变化时递增, 不匹配时握手显式拒绝。
      * 新增的方法、推送与可选字段不改版本, 由握手响应与 host.info 里的 capabilities 声明(见 HostProtocolCatalog)。
      */
-    public const int Version = 2;
+    public const int Version = 3;
 
     /** Release identity shared by the host, client, Fleet and GUI; the build appends "+commit". */
     public static string ReleaseVersion { get; } = ReleaseVersionOf(typeof(HostProtocol).Assembly);
@@ -39,25 +39,27 @@ public static class HostProtocol
     public const string LogSliceCapability = "sessions.logslice";
 
     /**
-     * 一页会话历史的字节预算: 必须明显低于传输层单帧上限(FrameCodec, 16 MB), 才能给 JSON-RPC 外壳与头部字段留余量。
-     * 超长会话的历史按它切页, 客户端凭 TotalEventCount 取完整段历史。
-     */
-    public const int SnapshotPageBytes = 12 * 1024 * 1024;
-
-    /**
-     * 取整段历史时一页多少条: 只决定往返单价, 不决定结果。
-     * 客户端按它并行取页、宿主按它切帧, 两个方向必须是同一个数(否则补页要按更小的那个再补一遍)。
-     */
-    public const int HistoryPageEvents = 20_000;
-
-    /**
-     * 同时在飞的取页数: 取页的瓶颈是宿主侧的帧解压(CPU 密集), 所以并发就取本机 CPU 数。
+     * 会话历史能否按**日志字节区间**取: 宿主按帧索引切一段连续字节, 客户端按字节偏移并发取 K 段。
      *
-     * 实测并发低于 CPU 数是真的亏(单路要接近两倍时间), 到 CPU 数就已饱和, 再多的那几路只在噪声里。
-     * 因此不设上限、不留系数: 待取页数本身是天然上限(`Parallel.ForEachAsync` 只按页起任务),
-     * 核多的机器也只有那么多页可并发。
+     * 与 LogSliceCapability 的区别只在"谁来定一段有多大": 前者按事件条数分页(客户端得先知道一页多少条),
+     * 这里由字节偏移定界, 段数由客户端按本机核数与日志总字节算出, 协议里不再有页大小。
      */
-    public static int HistoryPageParallelism => Environment.ProcessorCount;
+    public const string LogChunkCapability = "sessions.logchunk";
+
+    /**
+     * 日志字节能不能走**二进制通道**而不是 JSON 文本: 只有两端都立在多路复用流上(见 MultiplexedRpcLink)才有。
+     *
+     * 走过浏览器中继的连接不宣告这个能力 —— 中继转的是 JSON-RPC 文本帧, 没有通道可言, 那里继续走 base64。
+     */
+    public const string LogChunkChannelCapability = "sessions.logchunk.channel";
+
+    /*
+     * 历史一段多大, 由**日志总字节数**与**客户端并行度**算出: 客户端取整段时用 ceil(总字节 / 核数) 当一段,
+     * 段边界再吸附到帧起点(帧边界只落在行边界上)。协议与宿主都不再有页条数、页字节数这类常量:
+     * 一页该多大是"这次搬运有多少字节、能开几路"的函数, 不是常量。
+     * 事件快照那条老路(不支持按字节取的老宿主)同理: 客户端一次请求 [fromEvent, 末尾), 靠宿主自己的字节预算截断,
+     * 客户端再按已到的序号续取。
+     */
 
     public const string MethodHello = "host.hello";
     public const string MethodPing = "host.ping";
@@ -74,6 +76,9 @@ public static class HostProtocol
 
     /** 日志字节切片: 与快照同形, 但载荷是压缩后的日志字节而不是事件对象。 */
     public const string MethodSessionLogSlice = "host.session.logslice";
+
+    /** 日志字节**区间**: 按字节偏移取一段从帧边界开始的连续字节(见 LogChunkCapability)。 */
+    public const string MethodSessionLogChunk = "host.session.logchunk";
 
     public const string MethodToolsList = "host.tools.list";
     public const string MethodApprovalRespond = "host.approval.respond";
@@ -142,6 +147,8 @@ public sealed record HostInfo(int ProtocolVersion, string HostVersion, string Pl
 [JsonSerializable(typeof(RemoteSessionSnapshotRequest))]
 [JsonSerializable(typeof(RemoteLogSlice))]
 [JsonSerializable(typeof(RemoteLogSliceRequest))]
+[JsonSerializable(typeof(RemoteLogChunk))]
+[JsonSerializable(typeof(RemoteLogChunkRequest))]
 [JsonSerializable(typeof(string))]
 [JsonSerializable(typeof(RemoteApprovalRequest))]
 [JsonSerializable(typeof(RemoteApprovalResponse))]
@@ -486,6 +493,8 @@ public static class HostProtocolCatalog
             ["NetworkOutbound"] = NetworkProtocol.Capability,
             ["NetworkProbeCancellation"] = NetworkProtocol.CancellableProbeCapability,
             ["NetworkReload"] = NetworkProtocol.ReloadCapability,
+            ["LogSlice"] = HostProtocol.LogSliceCapability,
+            ["LogChunk"] = HostProtocol.LogChunkCapability,
         });
 }
 
