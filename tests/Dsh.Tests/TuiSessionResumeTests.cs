@@ -20,10 +20,10 @@ public sealed class TuiSessionResumeTests
     [InlineData("tui", "attach", "{id}")]
     public async Task OpensRequestedHistoryWithoutCreatingAnotherSession(params string[] arguments)
     {
-        var directory = TempTree.CreateDirectory("tui-resume");
+        var directory = TempTree.CreateCompactSocketDirectory();
         try
         {
-            var home = new HarnessHome(Path.Combine(directory, "home"));
+            var home = new HarnessHome(directory);
             var sessionId = await SaveSessionAsync(home, directory);
             var result = await RunAsync(home, arguments.Select(argument => argument == "{id}" ? sessionId.ToString() : argument).ToArray());
             Assert.True(result.ExitCode == 0, result.Error);
@@ -44,10 +44,10 @@ public sealed class TuiSessionResumeTests
     [InlineData(true, true)]
     public async Task FailedResumeReportsErrorWithoutCreatingReplacement(bool corruptLog, bool gpu)
     {
-        var directory = TempTree.CreateDirectory("tui-resume-failure");
+        var directory = TempTree.CreateCompactSocketDirectory();
         try
         {
-            var home = new HarnessHome(Path.Combine(directory, "home"));
+            var home = new HarnessHome(directory);
             var sessionId = await SaveSessionAsync(home, directory);
             // 日志旁边还有 .frames 物理索引(缺页重读用), 不是日志本身。
             var log = Assert.Single(
