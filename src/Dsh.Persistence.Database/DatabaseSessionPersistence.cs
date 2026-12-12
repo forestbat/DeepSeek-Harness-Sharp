@@ -61,6 +61,30 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
     /** 引擎版本(原生库自带): 只用于启动日志与自检。 */
     public string EngineVersion => Store.EngineVersion;
 
+    /**
+     * 打开库并返回引擎版本; 库文件被别的进程持有时按退避重试到 deadline。
+     *
+     * 归属进程在启动时调用, 让"库被别人占着"在启动阶段就有结论 —— 否则第一个暴露它的
+     * 是用户点开会话那一刻的 resume 失败, 报出来的是无关的"没有会话后端"。
+     */
+    internal string OpenWithRetry(DateTimeOffset deadline, Action<TimeSpan, SessionDatabaseException>? onRetry = null)
+    {
+        var delay = TimeSpan.FromMilliseconds(200);
+        while (true)
+        {
+            try
+            {
+                return EngineVersion;
+            }
+            catch (SessionDatabaseException error) when (error.IsFileLocked && DateTimeOffset.UtcNow + delay <= deadline)
+            {
+                onRetry?.Invoke(delay, error);
+                Thread.Sleep(delay);
+                delay = TimeSpan.FromMilliseconds(Math.Min(2000, delay.TotalMilliseconds * 2));
+            }
+        }
+    }
+
     private EventStore Store
     {
         get
@@ -428,7 +452,7 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
     public void SaveSurfaceFold(SessionId id, SurfaceFoldSnapshot fold)
     {
         var row = ReadRow(id);
-        if (row is null || fold.Nodes.Count == 0)
+        if (row is null)
             return;
         // 检查点只能描述**已落盘**的事件: 恢复出来的会话常带着尚未落盘的内存事件(合成收尾、end-seed 标记),
         // 折进去的节点会指向日志之外。按已落盘条数裁掉那一截(与 JSONL 后端同一个 `ClipTo`) ——

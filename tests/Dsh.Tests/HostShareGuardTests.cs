@@ -59,7 +59,7 @@ public sealed class HostShareGuardTests
                 new HarnessOptions(home, root, IsTui: false),
                 global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
             app.Ctx.SetOwn("hostShareStateDirectory", Path.Combine(root, "share-state"));
-            await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, HostPtyDaemonForTests.Unused, ct);
+            await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, ct);
 
             using var idB = HostShareIdentity.LoadOrCreate(dirB);
             using var idC = HostShareIdentity.LoadOrCreate(dirC);
@@ -315,3 +315,4 @@ public sealed class HostShareGuardTests
         public Task<HostShareRevokeResult> RevokeAllAsync(HostShareRevokeAllRequest r, CancellationToken ct) => throw new NotSupportedException();
     }
 }
+

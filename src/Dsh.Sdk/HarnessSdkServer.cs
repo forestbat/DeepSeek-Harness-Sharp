@@ -289,6 +289,10 @@ public sealed class HarnessSdkServer
 
     private async Task<SessionRecord> CreateSessionAsync(string sessionId)
     {
+        // 会话只能建在拥有它的进程里: UI/网关组合到本服务端时, 要么这个进程就是宿主, 要么先接上宿主。
+        if (!SessionOwnership.Owns(_ctx))
+            throw new InvalidOperationException(
+                "the SDK server creates sessions, so it must run in the session owner (the host); this process composes without owning sessions");
         var agents = _ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)
             ?? throw new InvalidOperationException("SDK server requires the agents service");
         var handle = await agents.Create(new CreateAgentOptions(

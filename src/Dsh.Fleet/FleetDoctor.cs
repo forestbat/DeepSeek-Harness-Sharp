@@ -39,7 +39,7 @@ public static class FleetDoctor
         var status = await StatusAsync(machine, transport, cancellationToken).ConfigureAwait(false);
         checks.Add(HostCheck(machine, transport, commandPath, status));
         checks.Add(PermissionCheck(machine, transport, status));
-        checks.Add(PtyDaemonCheck(status));
+        
         checks.Add(await ConnectionAsync(machine, transport, options, commandPath, cancellationToken).ConfigureAwait(false));
         return checks;
     }
@@ -141,10 +141,6 @@ public static class FleetDoctor
         return new DoctorCheck("permissions", DoctorOutcome.Failed, $"{run} is {runMode}; open to others: {(loose.Count == 0 ? "-" : string.Join(", ", loose))}", Fix(machine, transport, fix));
     }
 
-    private static DoctorCheck PtyDaemonCheck(Dictionary<string, string> status)
-        => status.ContainsKey(ModePrefix + PtySocket)
-            ? new DoctorCheck("pty daemon", DoctorOutcome.Ok, $"listening on {status.GetValueOrDefault("home")}/run/{PtySocket}")
-            : new DoctorCheck("pty daemon", DoctorOutcome.Skipped, "not running; it starts with the first terminal session");
 
     /** A live round trip: info and ping through the same path a client uses, and the host's release against this client's. */
     private static async Task<DoctorCheck> ConnectionAsync(MachineSpec machine, IRemoteMachineTransport transport, FleetOptions options, string? commandPath, CancellationToken cancellationToken)
@@ -185,3 +181,5 @@ public static class FleetDoctor
     private static string DsharpCommand(MachineSpec machine, string? commandPath)
         => machine.IsLocal || commandPath is null ? LocalCommand : RemoteShell.Quote(commandPath);
 }
+
+

@@ -13,6 +13,7 @@ using Dsh.Gui.Services;
 using Dsh.Gui.ViewModels;
 using Dsh.Gui.Views;
 using Dsh.RemoteHost;
+using Dsh.RemoteHost.Share;
 using Dsh.Llm;
 
 namespace Dsh.Tests;
@@ -133,6 +134,42 @@ public sealed class GuiViewsHeadlessTests
             viewModel.NewIrohCommand.Execute(null);
             Dispatcher.UIThread.RunJobs();
             Assert.True(irohHelp.IsVisible);
+            window.Close();
+        }
+        finally
+        {
+            TempTree.Delete(home);
+        }
+    });
+
+    [Fact]
+    public async Task MachinesView_JoinShareWizard_TakesTheSpaceFromThePastedInviteAndShowsTheHint() => await HeadlessGui.RunAsync(async () =>
+    {
+        var home = TempTree.CreateDirectory("machines-share-view");
+        try
+        {
+            var token = HostShareInviteTokens.Encode(new HostShareInviteTokenPayload(
+                "sp-2024c26736f24c97", "invite1", "secret", new string('a', 64), "100.69.183.49:49777"));
+            var viewModel = new MachinesViewModel(new FleetWorkspaceServices(new MachineStore(new HarnessHome(home)), new FleetOptions()));
+            viewModel.Load();
+            var window = Show(new MachinesView { DataContext = viewModel });
+            await Task.Yield();
+
+            viewModel.NewShareCommand.Execute(null);
+            Dispatcher.UIThread.RunJobs();
+            var spaceBox = window.GetVisualDescendants().OfType<TextBox>().Single(box => box.Name == "ShareSpace");
+            var inviteBox = window.GetVisualDescendants().OfType<TextBox>().Single(box => box.Name == "ShareInvite");
+            var hint = window.GetVisualDescendants().OfType<Avalonia.Controls.TextBlock>().Single(block => block.Name == "ShareInviteHint");
+            var (inviteVisible, spaceBeforePasting, hintBeforePasting) = (spaceBox.IsEffectivelyVisible, spaceBox.Text, hint.Text);
+
+            inviteBox.Text = token;
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.True(inviteVisible);
+            Assert.Equal("", spaceBeforePasting);
+            Assert.Equal(MachineEditorViewModel.EmptyShareHint, hintBeforePasting);
+            Assert.Equal("sp-2024c26736f24c97", spaceBox.Text);
+            Assert.Contains("100.69.183.49:49777", hint.Text!);
             window.Close();
         }
         finally

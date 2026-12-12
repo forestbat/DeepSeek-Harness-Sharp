@@ -884,7 +884,7 @@ public sealed class PluginGuiExtensibilityTests
         var store = app.Ctx.Get<SessionStore>(SessionStore.ServiceName)!;
         foreach (var session in store.List())
             await store.Flush(session);
-        var backend = await HarnessRemoteHostBackend.CreateAsync(app, HostPtyDaemonForTests.Unused, TestContext.Current.CancellationToken);
+        var backend = await HarnessRemoteHostBackend.CreateAsync(app, TestContext.Current.CancellationToken);
         var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         var listener = Task.Run(() => RemoteHostListener.ServeLoopbackAsync(
             new RemoteHostServer(new RemoteHostServerOptions(null), backend), app.Home.Root, cts.Token));
@@ -911,7 +911,7 @@ public sealed class PluginGuiExtensibilityTests
         var store = hostApp.Ctx.Get<SessionStore>(SessionStore.ServiceName)!;
         foreach (var session in store.List())
             await store.Flush(session);
-        var backend = await HarnessRemoteHostBackend.CreateAsync(hostApp, HostPtyDaemonForTests.Unused, TestContext.Current.CancellationToken);
+        var backend = await HarnessRemoteHostBackend.CreateAsync(hostApp, TestContext.Current.CancellationToken);
         var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         var listener = Task.Run(() => RemoteHostListener.ServeLoopbackAsync(
             new RemoteHostServer(new RemoteHostServerOptions(null), backend), hostApp.Home.Root, cts.Token));
@@ -989,3 +989,4 @@ public sealed class PluginGuiExtensibilityTests
         public void Dispose() => TempTree.Delete(Root);
     }
 }
+

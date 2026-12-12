@@ -1,0 +1,239 @@
+using Dsh.Agent;
+using Dsh.Core;
+using Dsh.Interaction;
+using Dsh.Llm;
+using Dsh.RemoteHost;
+using Dsh.Runtime;
+using Dsh.Sdk;
+using Dsh.Workspace;
+
+namespace Dsh.Tui;
+
+/**
+ * 会话目录与跨会话动作从哪来: 本进程拥有会话时直接读本地库, 客户端时全部走宿主。
+ *
+ * TUI 只剩两种形态, 这个接口就是它们的分界: 会话列表、删除、改名、分叉与"删掉某个会话"都要
+ * 落到真正的持有者身上 —— 客户端在本进程读库只会读到空目录, 因为它根本没有库。
+ */
+public interface ITuiSessions
+{
+    /** `/session`、`@` 引用与总览用的会话目录(不含子代理会话)。 */
+    Task<IReadOnlyList<MentionSessionInfo>> ListAsync(CancellationToken cancellationToken);
+
+    Task DeleteAsync(string sessionId, CancellationToken cancellationToken);
+
+    Task RenameAsync(string sessionId, string title, CancellationToken cancellationToken);
+
+    /** 从某条用户消息所属回合之前分叉; 返回新会话 id。 */
+    Task<string> ForkAsync(string sessionId, long seq, CancellationToken cancellationToken);
+
+    /** 子代理树: 客户端要从宿主拿, 本地进程只认自己的注册表。 */
+    Task<IReadOnlyList<SubagentNode>> SubagentsAsync(SessionId rootSessionId, CancellationToken cancellationToken);
+
+    /**
+     * 整段用户消息时间线。客户端问宿主一次拿全(它不必按页把日志读一遍, 与 GUI 的时间轴同一条路径);
+     * 本进程拥有会话时返回 null —— 窗格自己的增量索引比它更细, 也已经是同一份数据。
+     */
+    Task<IReadOnlyList<SessionTimeline.Entry>?> TimelineAsync(string sessionId, CancellationToken cancellationToken);
+
+    /**
+     * 回退到该消息所属回合之前。客户端交给宿主执行(它才是会话持有者: 检查点恢复与会话截断都在那边);
+     * 本进程拥有会话时返回 null, 由调用方就地做。
+     */
+    Task<string?> RevertAsync(string sessionId, long seq, CancellationToken cancellationToken);
+
+    /**
+     * 打开一个会话的只读视图(子代理窗格渲染用): 视图持续跟随该会话的事件, 释放即停止跟随。
+     * 本地进程直接交出已注册的会话, 客户端则建一条到宿主的投影。
+     */
+    Task<TuiSessionView> OpenSessionAsync(SessionId sessionId, CancellationToken cancellationToken);
+}
+
+/** 一个会话视图: `Lifetime` 释放后不再跟随事件(会话本身不受影响)。 */
+public readonly record struct TuiSessionView(Session Session, IDisposable Lifetime);
+
+/** 本进程就是 harness: 会话目录与动作都在本地库上。 */
+public sealed class LocalTuiSessions(ISessionPersistence persistence, AgentRegistry registry, Context ctx) : ITuiSessions
+{
+    public Task<IReadOnlyList<MentionSessionInfo>> ListAsync(CancellationToken cancellationToken)
+    {
+        var result = new List<MentionSessionInfo>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var snapshot in persistence.List())
+        {
+            // 子代理会话不出现在会话选择浮层里(与 GUI 侧栏一致); 没写过任何事件的空会话同样不算历史。
+            if (snapshot.Header.IsSubagent || snapshot.EventCount == 0)
+                continue;
+            var info = MentionSessionInfo.FromSnapshot(snapshot);
+            if (seen.Add(info.Id))
+                result.Add(info);
+        }
+        foreach (var agent in registry.List())
+        {
+            if (agent.Session.Header.IsSubagent)
+                continue;
+            var info = new MentionSessionInfo(agent.Id.ToString(), agent.Session.Header.Title, null, agent.Session.Header.CreatedAt);
+            if (seen.Add(info.Id))
+                result.Add(info);
+        }
+        return Task.FromResult<IReadOnlyList<MentionSessionInfo>>(result);
+    }
+
+    public Task DeleteAsync(string sessionId, CancellationToken cancellationToken)
+    {
+        var id = SessionId.Create(sessionId);
+        registry.Get(id)?.Cancel(new AgentCancelCause.Disposed());
+        registry.Remove(id);
+        persistence.Delete(id);
+        return Task.CompletedTask;
+    }
+
+    public Task RenameAsync(string sessionId, string title, CancellationToken cancellationToken)
+    {
+        var id = SessionId.Create(sessionId);
+        persistence.Rename(id, title);
+        registry.Get(id)?.Session.Rename(title);
+        return Task.CompletedTask;
+    }
+
+    public Task<string> ForkAsync(string sessionId, long seq, CancellationToken cancellationToken)
+    {
+        var agent = registry.Get(SessionId.Create(sessionId))
+            ?? throw new InvalidOperationException($"session is not live here: {sessionId}");
+        var session = agent.Session;
+        var boundary = SessionTimeline.TurnStartOf(session.SnapshotEvents(), seq);
+        var forked = SessionFork.Fork(persistence, session, boundary, SessionFork.ForkTitle(session, seq), session.Header.Cwd);
+        return Task.FromResult(forked.Value);
+    }
+
+    public Task<IReadOnlyList<SubagentNode>> SubagentsAsync(SessionId rootSessionId, CancellationToken cancellationToken)
+    {
+        var directory = ctx.Get<ISubagentService>(ISubagentService.ServiceName, false);
+        if (directory is null)
+            return Task.FromResult<IReadOnlyList<SubagentNode>>([]);
+        var entries = directory.ListDescendantsAsync(rootSessionId, signal: cancellationToken).GetAwaiter().GetResult();
+        return Task.FromResult<IReadOnlyList<SubagentNode>>([.. entries.OfType<SubagentListEntry.Child>()
+            .Select(child => new SubagentNode(child.Id, child.Parent, child.Depth ?? 0, child.Mode, child.Label, child.HasChildren, directory.GetLive(child.Id) is not null))]);
+    }
+
+    /** 本进程就有这些会话: 已注册的交已注册的, 没注册的从库里只读打开一份。 */
+    public Task<TuiSessionView> OpenSessionAsync(SessionId sessionId, CancellationToken cancellationToken)
+    {
+        if (registry.Get(sessionId) is { } live)
+            return Task.FromResult(new TuiSessionView(live.Session, NoopDisposable.Instance));
+        if (ctx.Get<SessionStore>(SessionStore.ServiceName, false)?.Get(sessionId) is { } stored)
+            return Task.FromResult(new TuiSessionView(stored, NoopDisposable.Instance));
+        using var handle = persistence.Open(sessionId, SessionAccess.Read);
+        var session = Session.FromRestore(sessionId, handle.Read(0, handle.Count), handle.Header, handle.InheritedEventCount);
+        return Task.FromResult(new TuiSessionView(session, NoopDisposable.Instance));
+    }
+
+    /** 本进程自己就是会话持有者: 窗格自己的增量索引已经是最细的那份, 不必再算一遍整段。 */
+    public Task<IReadOnlyList<SessionTimeline.Entry>?> TimelineAsync(string sessionId, CancellationToken cancellationToken)
+        => Task.FromResult<IReadOnlyList<SessionTimeline.Entry>?>(null);
+
+    /** 会话与检查点都在本进程: 回退就地做, 由调用方执行。 */
+    public Task<string?> RevertAsync(string sessionId, long seq, CancellationToken cancellationToken)
+        => Task.FromResult<string?>(null);
+}
+
+/** 会话在 host 里: 目录与动作全部走 RPC, 本进程不碰库。 */
+public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSessions
+{
+    public async Task<IReadOnlyList<MentionSessionInfo>> ListAsync(CancellationToken cancellationToken)
+    {
+        var sessions = await host.ListSessionsAsync(cancellationToken).ConfigureAwait(false);
+        return
+        [
+            .. sessions
+                .Where(session => !session.Header.IsSubagent)
+                .Select(session => new MentionSessionInfo(
+                    session.SessionId, session.Title, session.Summary, session.CreatedAt)),
+        ];
+    }
+
+    public Task DeleteAsync(string sessionId, CancellationToken cancellationToken)
+        => host.SessionEditing.DeleteSessionAsync(sessionId, cancellationToken);
+
+    public Task RenameAsync(string sessionId, string title, CancellationToken cancellationToken)
+        => host.SessionEditing.RenameSessionAsync(sessionId, title, cancellationToken);
+
+    /** 分叉在宿主侧执行(`/timestamp fork` 认的是真正持有会话的那个进程); 结果里带回新会话 id。 */
+    public async Task<string> ForkAsync(string sessionId, long seq, CancellationToken cancellationToken)
+    {
+        var result = await host.SessionEditing
+            .ExecuteSessionCommandAsync(sessionId, $"/timestamp fork #{seq}", cancellationToken)
+            .ConfigureAwait(false);
+        if (!result.Known || result.Success != true)
+            throw new InvalidOperationException(result.Text ?? "the host refused to fork this session");
+        return ForkedId(result.Text ?? "")
+            ?? throw new InvalidOperationException($"the host did not report the forked session: {result.Text}");
+    }
+
+    /** 宿主回答形如 `forked -> <会话 id>: ...`; 与 GUI 取同一个标记。 */
+    private static string? ForkedId(string output)
+    {
+        const string marker = "forked -> ";
+        var start = output.IndexOf(marker, StringComparison.Ordinal);
+        if (start < 0)
+            return null;
+        var rest = output[(start + marker.Length)..];
+        var end = rest.IndexOfAny([':', ' ', '\n']);
+        var id = end < 0 ? rest : rest[..end];
+        return id.Length > 0 ? id : null;
+    }
+
+    public async Task<IReadOnlyList<SubagentNode>> SubagentsAsync(SessionId rootSessionId, CancellationToken cancellationToken)
+    {
+        var entries = await host.SessionEditing.ListSubagentsAsync(rootSessionId.Value, cancellationToken).ConfigureAwait(false);
+        return
+        [
+            .. entries.Select(entry => new SubagentNode(
+                SessionId.Create(entry.SessionId),
+                entry.Parent is { Length: > 0 } parent ? SessionId.Create(parent) : null,
+                entry.Depth, entry.Mode, entry.Label, entry.HasChildren, entry.IsLive)),
+        ];
+    }
+
+    /** 子代理会话同样在宿主里: 建一条只读投影(快照 + 实时订阅), 窗格照常按事件渲染。 */
+    public async Task<TuiSessionView> OpenSessionAsync(SessionId sessionId, CancellationToken cancellationToken)
+    {
+        var view = await RemoteSessionView.OpenAsync(ctx, host, sessionId.Value, cancellationToken).ConfigureAwait(false);
+        return new TuiSessionView(view.Session, view);
+    }
+
+    /**
+     * 时间线问宿主要一次: 它手里有整份日志, 算一遍就是全部用户消息; 客户端自己按页扫要几百个来回。
+     * 只带预览(与 GUI 的时间轴同一份载荷); 回退/分叉要回填的全文由调用方按 seq 取回本地投影。
+     */
+    public async Task<IReadOnlyList<SessionTimeline.Entry>?> TimelineAsync(string sessionId, CancellationToken cancellationToken)
+    {
+        var entries = await host.SessionEditing.SessionTimelineAsync(sessionId, cancellationToken).ConfigureAwait(false);
+        return [.. entries.Select(entry => new SessionTimeline.Entry(entry.Seq, entry.Time, entry.Preview))];
+    }
+
+    /**
+     * 回退交给宿主执行: 检查点恢复与"只追加一条回退事件"都在持有会话的那一侧做,
+     * 客户端在自己的投影上截断只会得到一份宿主不认的日志。宿主回的话直接当作结果给用户看。
+     */
+    public async Task<string?> RevertAsync(string sessionId, long seq, CancellationToken cancellationToken)
+    {
+        var result = await host.SessionEditing
+            .ExecuteSessionCommandAsync(sessionId, $"/timestamp revert #{seq}", cancellationToken)
+            .ConfigureAwait(false);
+        return result.Text ?? (result.Success == true ? "reverted" : "the host refused to revert this session");
+    }
+}
+
+
+
+
+
+/** 不需要释放的视图(会话本身由别处持有)。 */
+public sealed class NoopDisposable : IDisposable
+{
+    public static readonly NoopDisposable Instance = new();
+    public void Dispose()
+    {
+    }
+}

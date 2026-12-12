@@ -143,7 +143,14 @@ public sealed record RemoteMessageRequest(
 /** 远端消息里的一张图片: 字节经 base64 传输, 由远端落进附件库后作为 ImageBlock 发给会话。 */
 public sealed record RemoteImageBlock(string MediaType, int Width, int Height, string? Name, string Base64);
 
-public sealed record RemoteApprovalResponse(string RequestId, bool Allow, string? Reason, bool RememberForSession = false, bool Cancelled = false);
+public sealed record RemoteApprovalResponse(
+    string RequestId,
+    bool Allow,
+    string? Reason,
+    bool RememberForSession = false,
+    bool Cancelled = false,
+    /** 答复者自己所在的会话(agent 代答时带上, 事后能追到是谁): 可选, 旧宿主忽略。 */
+    string? ActorSessionId = null);
 
 
 /** 全部未决的审批与问答(host.pending.list), 也是新连接补发的内容。 */
@@ -159,7 +166,17 @@ public sealed record RemotePendingResolved(
     string SessionId,
     string Resolution,
     string ResolvedBy,
-    string? ResolvedByConnection);
+    string? ResolvedByConnection,
+    /** 答复者是谁(见 PendingActorKinds); 旧宿主不给, 客户端按 owner 处理。 */
+    string? ResolvedByKind = null,
+    /** 代答的 agent 所在的会话; 人直接点的时候为空。 */
+    string? ResolvedBySession = null);
+
+public static class PendingActorKinds
+{
+    public const string Owner = "owner";
+    public const string Peer = "peer";
+}
 
 public static class PendingKinds
 {
@@ -385,6 +402,30 @@ public sealed record RemotePtyInput(string PtyId, string Base64);
 
 public sealed record RemotePtyOutput(string PtyId, string Base64, bool Eof);
 
+/** 一个 UI 窗口的窗格全量快照: 目录字段 + 每个窗格的尾行, 宿主据此回答 pane_list/pane_read。 */
+public sealed record RemotePaneWindow(string WindowId, string? SessionId, IReadOnlyList<RemotePane> Panes);
+
+/**
+ * 一个窗格: Kind 是 chat/subagent/shell; Lines 是尾行(UI 侧已截断), 为 null 表示这次不发布内容。
+ * 同一个 window 内 Id 唯一; 跨 window 会重复, 所以工具按 (WindowId, Id) 定位。
+ */
+public sealed record RemotePane(
+    int Id,
+    string Kind,
+    string Title,
+    bool Focused,
+    string? SessionId = null,
+    string? PtyId = null,
+    string? Command = null,
+    bool Exited = false,
+    IReadOnlyList<string>? Lines = null);
+
+/** 定位一个 UI 窗口(poll 与 retract 用)。 */
+public sealed record RemotePaneRef(string WindowId);
+
+/** 宿主下发给 UI 的一条窗格输入: kind 为 text/key/focus, payload 为文本或原始按键。 */
+public sealed record RemotePaneInput(int PaneId, string Kind, string Payload);
+
 
 public sealed record RemoteCommandRequest(string SessionId, string Line);
 
@@ -399,6 +440,17 @@ public sealed record RemoteSessionPolicyRequest(string SessionId, string Policy)
 public sealed record RemoteTimelineEntry(long Seq, long Time, string Preview);
 
 public sealed record RemoteSubagentInfo(string SessionId, string? Parent, int Depth, string Mode, string? Label, bool HasChildren, bool IsLive, long CreatedAt);
+
+/** 会话全文检索的一次请求: 宿主在自己的索引上查, 客户端不必打开会话库。 */
+public sealed record RemoteSessionSearchRequest(string Query, int Limit);
+
+public sealed record RemoteSessionSearchHit(string SessionId, long Seq, string Type, string Snippet);
+
+/** 修复动作的入参: 目录缺省时用存储根下的默认位置, SessionId 只对导出有意义。 */
+public sealed record RemoteRepairRequest(string? SessionId = null, string? Directory = null);
+
+/** 修复动作的结果: Count 是导入/导出的份数, Detail 是给人看的一句话(路径、跳过原因)。 */
+public sealed record RemoteRepairResult(int Count, string Detail);
 
 
 
@@ -421,12 +473,19 @@ public sealed record RemoteSessionSummary
     public bool Deleted { get; init; }
     public string? Summary { get; init; }
 
+    [System.Text.Json.Serialization.JsonIgnore]
     public string Id => Header.Id.Value;
+    [System.Text.Json.Serialization.JsonIgnore]
     public string SessionId => Header.Id.Value;
+    [System.Text.Json.Serialization.JsonIgnore]
     public string Cwd => Header.Cwd ?? "";
+    [System.Text.Json.Serialization.JsonIgnore]
     public string? ProjectPath => Header.Cwd;
+    [System.Text.Json.Serialization.JsonIgnore]
     public string? Title => Header.Title;
+    [System.Text.Json.Serialization.JsonIgnore]
     public long StartedAt => Header.CreatedAt;
+    [System.Text.Json.Serialization.JsonIgnore]
     public long CreatedAt => Header.CreatedAt;
 
     public RemoteSessionSummary(

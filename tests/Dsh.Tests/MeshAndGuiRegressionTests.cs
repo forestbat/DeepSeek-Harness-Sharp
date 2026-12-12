@@ -855,6 +855,7 @@ public sealed class MeshAndGuiRegressionTests
         public T? GetCapability<T>() where T : class => mesh as T;
         public Task<long> PingAsync(CancellationToken cancellationToken = default) => Task.FromResult(0L);
         public Task<HostInfo> InfoAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<bool> ShutdownAsync(CancellationToken cancellationToken = default) => Task.FromResult(false);
         public IWorkspaceAgents Agent => throw new NotSupportedException();
         public IWorkspaceFiles Files => throw new NotSupportedException();
         public IWorkspaceGit Git => throw new NotSupportedException();

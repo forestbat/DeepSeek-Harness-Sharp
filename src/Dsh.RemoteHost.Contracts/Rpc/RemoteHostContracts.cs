@@ -29,6 +29,10 @@ public partial interface IHostRpc
     [JsonRpcMethod(HostProtocol.MethodInfo)]
     Task<HostInfo> InfoAsync(CancellationToken cancellationToken = default);
 
+    /** 让宿主按正常收尾退出(登记表落盘、删 socket); 客户端据此重启宿主。不支持时返回 false。 */
+    [JsonRpcMethod(HostProtocol.MethodShutdown)]
+    Task<bool> ShutdownAsync(CancellationToken cancellationToken = default);
+
     [JsonRpcMethod(HostProtocol.MethodSessionList)]
     Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken = default);
 
@@ -249,10 +253,39 @@ public partial interface ISessionEditingRpc
 
     [JsonRpcMethod(SessionEditingProtocol.MethodSessionSubagents)]
     Task<IReadOnlyList<RemoteSubagentInfo>> ListSubagentsAsync(RemoteSessionRef request, CancellationToken cancellationToken = default);
+
+    /** 会话全文检索: 索引在宿主那边, 客户端只拿命中。
+     *  内容检索原本由客户端在本进程建索引, 切到本地库后端之后那等于客户端打开会话库。 */
+    [JsonRpcMethod(SessionEditingProtocol.MethodSessionSearch)]
+    Task<IReadOnlyList<RemoteSessionSearchHit>> SearchSessionsAsync(RemoteSessionSearchRequest request, CancellationToken cancellationToken = default);
 }
 
-/** 服务端对客户端发起的推送: 实现方在 host 端, 由客户端对象订阅。 */[JsonRpcContract, GenerateShape(IncludeMethods = MethodShapeFlags.PublicInstance)]
-public partial interface IHostPush
+/** 会话库修复域: 动作在宿主里执行(它天然持有库), 客户端只是触发器。 */
+[JsonRpcContract, GenerateShape(IncludeMethods = MethodShapeFlags.PublicInstance)]
+public partial interface IRepairRpc
+{
+    [JsonRpcMethod(RepairProtocol.MethodRepairImport)]
+    Task<RemoteRepairResult> ImportAsync(RemoteRepairRequest request, CancellationToken cancellationToken = default);
+
+    [JsonRpcMethod(RepairProtocol.MethodRepairExport)]
+    Task<RemoteRepairResult> ExportAsync(RemoteRepairRequest request, CancellationToken cancellationToken = default);
+}
+
+/** 窗格域: 目录方向由客户端(rpc 调用方)推上去, 输入方向由宿主排队等客户端轮询取走。 */
+[JsonRpcContract, GenerateShape(IncludeMethods = MethodShapeFlags.PublicInstance)]
+public partial interface IPaneRpc
+{
+    [JsonRpcMethod(PaneProtocol.MethodPanePublish)]
+    Task<bool> PublishAsync(RemotePaneWindow request, CancellationToken cancellationToken = default);
+
+    [JsonRpcMethod(PaneProtocol.MethodPaneRetract)]
+    Task<bool> RetractAsync(RemotePaneRef request, CancellationToken cancellationToken = default);
+
+    [JsonRpcMethod(PaneProtocol.MethodPanePoll)]
+    Task<IReadOnlyList<RemotePaneInput>> PollAsync(RemotePaneRef request, CancellationToken cancellationToken = default);
+}
+
+/** 服务端对客户端发起的推送: 实现方在 host 端, 由客户端对象订阅。 */[JsonRpcContract, GenerateShape(IncludeMethods = MethodShapeFlags.PublicInstance)]public partial interface IHostPush
 {
     [JsonRpcMethod(HostProtocol.NotificationEvent)]
     Task EventAsync(RemoteEventFrame frame, CancellationToken cancellationToken = default);

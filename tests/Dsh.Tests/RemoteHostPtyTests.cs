@@ -43,8 +43,8 @@ public sealed class RemoteHostPtyTests
         var (afterDisconnect, afterMarker) = MarkerCommand("C", 60, 6);
         await bobView.SendAsync(afterDisconnect);
         await bobView.WaitForAsync(afterMarker, Arrival);
-        var pty = Assert.Single(await PtyDaemonClient.ListAsync(host.PtyEndpoint.SocketPath, host.PtyEndpoint.PortFile, Ct), candidate => candidate.Id == ptyId);
-        Assert.Equal(nameof(PtySessionStatus.Running), pty.Status);
+        var pty = Assert.Single(host.Backend.Ptys.List(), candidate => candidate.Id.Value == ptyId);
+        Assert.Equal(PtySessionStatus.Running, pty.Status);
         Assert.Equal(HostSessionStatuses.Running, Assert.Single(await bob.ListHostSessionsAsync(Ct), session => session.SessionId == ptyId).Status);
     }
 
@@ -68,7 +68,7 @@ public sealed class RemoteHostPtyTests
         await lateView.WaitForAsync("S-33", Arrival);
 
         await late.Pty.ResizePtyAsync(ptyId, 120, 40, Ct);
-        var resized = Assert.Single(await PtyDaemonClient.ListAsync(host.PtyEndpoint.SocketPath, host.PtyEndpoint.PortFile, Ct), candidate => candidate.Id == ptyId);
+        var resized = Assert.Single(host.Backend.Ptys.List(), candidate => candidate.Id.Value == ptyId);
         Assert.Equal((120, 40), (resized.Columns, resized.Rows));
         if (!OperatingSystem.IsWindows())
         {
@@ -116,10 +116,10 @@ public sealed class RemoteHostPtyTests
         terminal.Send("stty size; echo after-$((50+5))\n"u8);
         await WaitForScreenLineAsync(terminal, "35 110");
         await WaitForScreenLineAsync(terminal, "after-55");
-        var pty = Assert.Single(await PtyDaemonClient.ListAsync(host.PtyEndpoint.SocketPath, host.PtyEndpoint.PortFile, Ct),
-            session => session.Id == connection.PtyId);
+        var pty = Assert.Single(host.Backend.Ptys.List(),
+            session => session.Id.Value == connection.PtyId);
         Assert.Equal((110, 35), (pty.Columns, pty.Rows));
-        Assert.Equal(nameof(PtySessionStatus.Running), pty.Status);
+        Assert.Equal(PtySessionStatus.Running, pty.Status);
     }
 
     private static async Task WaitForScreenLineAsync(TerminalSession terminal, string expected)
@@ -234,5 +234,8 @@ public sealed class RemoteHostPtyTests
         }
     }
 }
+
+
+
 
 

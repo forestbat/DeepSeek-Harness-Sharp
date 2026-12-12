@@ -67,12 +67,21 @@ public interface IWorkspaceSessionEditing
 
     /** 会话的用户消息时间线: GUI 的时间轴据此覆盖整段会话, 不依赖已渲染多少。 */
     Task<IReadOnlyList<RemoteTimelineEntry>> SessionTimelineAsync(string sessionId, CancellationToken cancellationToken = default);
+
+    /** 会话全文检索: 索引与库都在宿主那边, 客户端只拿命中。 */
+    Task<IReadOnlyList<RemoteSessionSearchHit>> SearchSessionsAsync(string query, int limit, CancellationToken cancellationToken = default);
+}
+
+/** 会话库修复: 导入/导出由宿主执行(它持有库), 客户端只是触发器。 */
+public interface IWorkspaceRepair
+{
+    Task<RemoteRepairResult> ImportAsync(string? directory = null, CancellationToken cancellationToken = default);
+    Task<RemoteRepairResult> ExportAsync(string sessionId, string? directory = null, CancellationToken cancellationToken = default);
 }
 
 /** Typed plugins capability; the connection owner controls its lifetime. */
 public interface IWorkspacePlugins
-{
-    Task<IReadOnlyList<RemotePluginInfo>> ListPluginsAsync(CancellationToken cancellationToken = default);
+{    Task<IReadOnlyList<RemotePluginInfo>> ListPluginsAsync(CancellationToken cancellationToken = default);
     Task<string> SetPluginPermissionAsync(string package, string permission, bool allowed, CancellationToken cancellationToken = default);
 }
 
@@ -94,6 +103,29 @@ public interface IWorkspaceTerminals
     Task ResizePtyAsync(string ptyId, int columns, int rows, CancellationToken cancellationToken = default);
 }
 
+/**
+ * 窗格目录: 窗格只在 UI 进程里, 而 pane_* 工具跑在宿主里, 于是 UI 把目录发布上去、宿主把输入排队回来。
+ * 宿主不支持该能力时(错误窗格工具的老宿主)调用方按"无人认领"处理。
+ */
+public interface IWorkspacePanes
+{
+    Task PublishPanesAsync(RemotePaneWindow window, CancellationToken cancellationToken = default);
+    Task RetractPanesAsync(string windowId, CancellationToken cancellationToken = default);
+
+    /** 取走宿主排队的窗格输入; 没有就阻塞到有、超时或取消(取消按空结果处理)。 */
+    Task<IReadOnlyList<RemotePaneInput>> PollPaneInputsAsync(string windowId, CancellationToken cancellationToken = default);
+}
+
+/**
+ * 历史回读: 末尾 N 条或从某条起的一段, 由宿主按字节预算裁剪后再返回。
+ * 老宿主没有这个能力时 GetCapability 返回 null, 调用方自己给一句可执行的提示。
+ */
+public interface IWorkspaceSessionHistory
+{
+    Task<RemoteSessionSnapshot> GetTailAsync(string sessionId, int tailCount, int maxBytes, CancellationToken cancellationToken = default);
+    Task<long> TotalEventCountAsync(string sessionId, CancellationToken cancellationToken = default);
+}
+
 /** Host-owned sessions and decisions, independent of the transport used to reach them. */
 public interface IWorkspaceHost
 {
@@ -101,6 +133,9 @@ public interface IWorkspaceHost
     bool Supports(string capability);
     Task<long> PingAsync(CancellationToken cancellationToken = default);
     Task<HostInfo> InfoAsync(CancellationToken cancellationToken = default);
+
+    /** 请求宿主按正常收尾退出(重启宿主的第一步); 宿主不支持该动作时返回 false。 */
+    Task<bool> ShutdownAsync(CancellationToken cancellationToken = default);
     IWorkspaceAgents Agent { get; }
     /** Optional typed extensions are owned by their domain module and advertised by the connected Host. */
     T? GetCapability<T>() where T : class;

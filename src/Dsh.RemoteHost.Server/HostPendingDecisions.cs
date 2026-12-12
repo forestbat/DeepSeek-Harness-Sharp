@@ -2,8 +2,14 @@ using Dsh.Core;
 
 namespace Dsh.RemoteHost;
 
-/** 谁给出了结局: 客户端自报名(或连接 id)、连接 id 以及可选的协作身份与角色; host 自己取消时没有连接。 */
-public readonly record struct PendingResolver(string Name, string? ConnectionId, string? PrincipalId = null, RoomRole? Role = null)
+/** 谁给出了结局: 客户端自报名(或连接 id)、连接 id 以及可选的协作身份与角色、actor 类型与会话; host 自己取消时没有连接。 */
+public readonly record struct PendingResolver(
+    string Name,
+    string? ConnectionId,
+    string? PrincipalId = null,
+    RoomRole? Role = null,
+    string? Kind = null,
+    string? SessionId = null)
 {
     public static readonly PendingResolver Host = new("host", null);
 }
@@ -221,6 +227,6 @@ public sealed class HostPendingDecisions : IDisposable
                     ? $"{resolver.Name} ({principal}, {role})"
                     : $"{resolver.Name} ({role})"
                 : $"{resolver.Name} ({resolver.PrincipalId})";
-        return new(requestId, entry.Kind, entry.SessionId, resolution, resolvedBy, resolver.ConnectionId);
+        return new(requestId, entry.Kind, entry.SessionId, resolution, resolvedBy, resolver.ConnectionId, resolver.Kind, resolver.SessionId);
     }
 }

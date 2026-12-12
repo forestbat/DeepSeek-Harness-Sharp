@@ -162,13 +162,13 @@ public sealed class TerminalControlHeadlessTests
         Dispatcher.UIThread.RunJobs();
 
         Assert.Matches(@"· \d+x\d+$", viewModel.Status);
-        var started = Assert.Single(await PtyDaemonClient.ListAsync(host.PtyEndpoint.SocketPath, host.PtyEndpoint.PortFile, TestContext.Current.CancellationToken));
-        await FleetConnectionTests.WaitForAsync(() => machine.Sessions.Any(session => session.SessionId == started.Id));
-        Assert.Contains(machine.Sessions, session => session.SessionId == started.Id && session.Kind == HostSessionKinds.Terminal);
+        var started = Assert.Single(host.Backend.Ptys.List());
+        await FleetConnectionTests.WaitForAsync(() => machine.Sessions.Any(session => session.SessionId == started.Id.Value));
+        Assert.Contains(machine.Sessions, session => session.SessionId == started.Id.Value && session.Kind == HostSessionKinds.Terminal);
         window.Close();
         await viewModel.DisposeAsync();
 
-        await FleetConnectionTests.WaitForAsync(() => host.Backend.Sessions.Get(started.Id)?.Status == HostSessionStatuses.Exited);
+        await FleetConnectionTests.WaitForAsync(() => host.Backend.Sessions.Get(started.Id.Value)?.Status == HostSessionStatuses.Exited);
         Assert.True(await ExitsAsync(started.Pid!.Value), $"shell pid {started.Pid} still running");
     });
 
@@ -236,4 +236,7 @@ public sealed class TerminalControlHeadlessTests
         frame?.Save(Path.Combine(ScreenshotDirectory, $"{name}.png"), PngBitmapEncoderOptions.Default);
     }
 }
+
+
+
 

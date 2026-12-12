@@ -130,14 +130,14 @@ public sealed class RemoteDsharpInstallerTests
         public Task<RemoteProcessResult> CaptureAsync(string command, CancellationToken cancellationToken)
             => Task.FromResult(command.Contains("home=", StringComparison.Ordinal)
                 ? new RemoteProcessResult(0,
-                    $"home=/home/dev\npath=/home/dev/.dsharp/linux-x64/dsharp\nversion={release}\nprotocol={protocol}\n", "")
+                    $"os=Linux\narch=x86_64\nhome=/home/dev\npath0=/home/dev/.dsharp/linux-x64/dsharp\nversion0={release}\nprotocol0={protocol}\n", "")
                 : new RemoteProcessResult(0, "Linux\nx86_64\n", ""));
 
         public Task<string> RunAsync(string command, CancellationToken cancellationToken)
         {
             Commands.Add(command);
             if (command.Contains("home=", StringComparison.Ordinal))
-                return Task.FromResult($"home=/home/dev\npath=/home/dev/.dsharp/linux-x64/dsharp\nversion={release}\nprotocol={protocol}\n");
+                return Task.FromResult($"os=Linux\narch=x86_64\nhome=/home/dev\npath0=/home/dev/.dsharp/linux-x64/dsharp\nversion0={release}\nprotocol0={protocol}\n");
             return Task.FromResult(command.Contains("tar -xf", StringComparison.Ordinal) ? "/home/dev/.dsharp/linux-x64" : "");
         }
 

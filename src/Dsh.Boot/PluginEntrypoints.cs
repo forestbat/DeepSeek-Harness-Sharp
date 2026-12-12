@@ -17,6 +17,8 @@ public sealed record PluginEntrypointOptions(
     string? GpuCard = null,
     // 在本机按给定 harness home 拉起 `host serve` 常驻进程; 只有组合根知道可执行文件如何启动自己。
     Func<string, CancellationToken, Task>? StartLocalHost = null,
+    // 重启本机宿主(收尾旧宿主 + 拉起新宿主); UI 的失败窗口据此提供"重启宿主"。
+    Func<string, CancellationToken, Task>? RestartLocalHost = null,
     IReadOnlyList<string>? Arguments = null);
 
 /** 入口插件契约:插件类实现它,并在类上声明 DshEntrypoint("tui") 之类的入口名。 */
@@ -24,4 +26,5 @@ public interface IDshEntrypoint
 {
     Task<int> RunAsync(HarnessApp app, PluginEntrypointOptions options, CancellationToken cancellationToken);
 }
+
 

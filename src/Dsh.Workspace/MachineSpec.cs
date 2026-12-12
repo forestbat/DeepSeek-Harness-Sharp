@@ -13,6 +13,14 @@ public static class MachineKinds
 
     /** A remote SSH service reached by its persistent iroh endpoint identity. */
     public const string Iroh = "iroh";
+
+    /**
+     * A host reached through a HostShare lease: the transport is the same ssh/iroh path, and the handshake carries a
+     * signed peer hello for the space, so the host applies capability bits, exposed roots and revocation per connection.
+     * The target account is expected to restrict the shell (for example an authorized_keys forced command) — otherwise
+     * a share lease adds nothing over the login it already gave you.
+     */
+    public const string Share = "share";
 }
 
 /** SSH authentication modes. */
@@ -47,7 +55,9 @@ public sealed record MachineSpec(
     IReadOnlyList<string>? RelayUrls = null,
     OutboundTunnelSpec? OutboundTunnel = null,
     string? IrohExecutablePath = null,
-    string? IrohArguments = null)
+    string? IrohArguments = null,
+    string? ShareSpaceId = null,
+    string? ShareInviteToken = null)
 {
     public const int DefaultSshPort = 22;
     public const int IrohEndpointIdLength = 64;
@@ -105,11 +115,20 @@ public sealed record MachineSpec(
     public bool IsIroh => Kind == MachineKinds.Iroh;
 
     [JsonIgnore]
+    public bool IsShare => Kind == MachineKinds.Share;
+
+    /** share 机器走 ssh 传输, 因此用户/认证字段与 ssh 机器一样必填。 */
+    [JsonIgnore]
+    public bool UsesSshTransport => Kind is MachineKinds.Ssh or MachineKinds.Iroh or MachineKinds.Share;
+
+    [JsonIgnore]
     public string ConnectionHost => IsIroh ? EndpointId ?? "" : Host;
 
     /** user@host:port for SSH machines, the harness home (or "this computer") for local ones. */
     [JsonIgnore]
-    public string Target => IsLocal ? HarnessHome ?? "this computer" : $"{User}@{ConnectionHost}:{Port}";
+    public string Target => IsLocal ? HarnessHome ?? "this computer"
+        : IsShare ? $"share@{Host}:{Port}/{ShareSpaceId}"
+        : $"{User}@{ConnectionHost}:{Port}";
 }
 
 /** A logical proxy endpoint borrowed through the machine's SSH connection. */

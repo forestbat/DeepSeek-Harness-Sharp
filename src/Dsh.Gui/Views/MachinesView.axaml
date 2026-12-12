@@ -27,6 +27,7 @@
     <Grid Name="MachineListPane" RowDefinitions="Auto,Auto,*,Auto" RowSpacing="8">
       <WrapPanel Orientation="Horizontal" ItemSpacing="6" LineSpacing="6" IsEnabled="{Binding !Busy}">
         <Button Classes="Ghost" Classes.Primary="{Binding IsDraftingSsh}" Content="新增 SSH 机器" Command="{Binding NewSshCommand}" />
+        <Button Classes="Ghost" Classes.Primary="{Binding IsDraftingShare}" Content="加入共享空间" Command="{Binding NewShareCommand}" />
         <Button Classes="Ghost" Classes.Primary="{Binding IsDraftingIroh}" Content="新增 Iroh 机器" Command="{Binding NewIrohCommand}" IsVisible="{Binding IrohAvailable}" />
         <Button Classes="Ghost" Classes.Primary="{Binding IsDraftingLocal}" Content="新增本地 Harness Host" Command="{Binding NewLocalCommand}" />
         <Button Classes="Ghost" Content="删除" Command="{Binding DeleteCommand}" />
@@ -80,7 +81,21 @@
             <TextBlock Grid.Row="1" Classes="Label" Text="类型" />
             <ComboBox Grid.Row="1" Grid.Column="1" ItemsSource="{Binding Kinds}" SelectedItem="{Binding Kind, Mode=TwoWay}" />
           </Grid>
-          <TextBlock Classes="Tertiary" TextWrapping="Wrap" Text="ssh：普通 SSH；iroh：SSH-over-iroh；local：本机 home。前两者共用 SSH 认证。" />
+          <TextBlock Classes="Tertiary" TextWrapping="Wrap" Text="ssh：普通 SSH；share：用别人的邀请码进入他的空间（传输仍是 SSH，权限与可见目录由对端按空间执行）；iroh：SSH-over-iroh；local：本机 home。前三者共用 SSH 认证。" />
+
+          <StackPanel Spacing="6" IsVisible="{Binding IsShare}">
+            <Grid ColumnDefinitions="140,*">
+              <TextBlock Classes="Label" Text="共享空间" />
+              <TextBox Name="ShareSpace" Grid.Column="1" Text="{Binding ShareSpaceId, Mode=TwoWay}"
+                       PlaceholderText="粘贴邀请码会自动填好；也可以直接抄 sp- 开头的空间 id" FontFamily="{DynamicResource Font.Mono}" />
+            </Grid>
+            <Grid ColumnDefinitions="140,*">
+              <TextBlock Classes="Label" Text="邀请码" VerticalAlignment="Top" />
+              <TextBox Name="ShareInvite" Grid.Column="1" Text="{Binding ShareInviteToken, Mode=TwoWay}" AcceptsReturn="True" MinHeight="60"
+                       PlaceholderText="dshshare1:…（一次性；加入成功后可以清空）" FontFamily="{DynamicResource Font.Mono}" />
+            </Grid>
+            <TextBlock Name="ShareInviteHint" Classes="Tertiary" TextWrapping="Wrap" Text="{Binding ShareHint}" />
+          </StackPanel>
 
           <Grid ColumnDefinitions="140,*" RowDefinitions="Auto,Auto" RowSpacing="4" IsVisible="{Binding ShowWslDistroPicker}">
             <TextBlock Classes="Label" Text="WSL 发行版" />
@@ -94,7 +109,7 @@
                        Text="WSL 作为普通 SSH 机器接入：选择后自动预填名称与 127.0.0.1，请在对应 WSL 内启动 sshd（多发行版请配置不同端口）。" />
           </Grid>
 
-          <Grid ColumnDefinitions="140,*,Auto,80" IsVisible="{Binding IsSsh}">
+          <Grid ColumnDefinitions="140,*,Auto,80" IsVisible="{Binding IsSshLike}">
             <TextBlock Classes="Label" Text="SSH 主机" />
             <TextBox Grid.Column="1" Text="{Binding Host, Mode=TwoWay}" PlaceholderText="主机名、IP 或 ~/.ssh/config 里的 Host" />
             <TextBlock Grid.Column="2" Classes="Label" Text="端口" Margin="8,0,0,0" />
@@ -118,7 +133,7 @@
                      PlaceholderText="-i ~/.ssh/id_rsa_my_cert" FontFamily="{DynamicResource Font.Mono}" />
           </Grid>
 
-          <Grid ColumnDefinitions="140,*" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="8" IsVisible="{Binding IsSsh}">
+          <Grid ColumnDefinitions="140,*" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="8" IsVisible="{Binding IsSshLike}">
             <TextBlock Classes="Label" Text="用户" />
             <TextBox Grid.Column="1" Text="{Binding User, Mode=TwoWay}" PlaceholderText="SSH 用户，必填" />
             <TextBlock Grid.Row="1" Classes="Label" Text="认证方式" />
@@ -147,7 +162,7 @@
 
           <Expander Header="高级选项" IsExpanded="{Binding IsLocal, Mode=OneWay}">
             <StackPanel Spacing="8">
-              <Grid ColumnDefinitions="140,*" IsVisible="{Binding IsSsh}">
+              <Grid ColumnDefinitions="140,*" IsVisible="{Binding IsSshLike}">
                 <TextBlock Classes="Label" Text="ProxyCommand" />
                 <StackPanel Grid.Column="1" Spacing="6">
                   <TextBox Name="SshProxy" Text="{Binding Proxy, Mode=TwoWay}"

@@ -43,6 +43,9 @@ public sealed class HostSessionRegistry : IAsyncDisposable
         return new HostSessionRegistry(storePath, pending, records.Select(record => record with { Status = HostSessionStatuses.Exited }));
     }
 
+    /** 登记表文件路径(诊断用: 宿主到底在服务哪一份状态)。 */
+    public string DiagnosticsPath => _storePath;
+
     public IReadOnlyList<RemoteSessionSummary> List()
     {
         lock (_gate)
@@ -242,3 +245,4 @@ internal sealed record HostSessionRegistration(
 
 [JsonSerializable(typeof(IReadOnlyList<HostSessionRegistration>))]
 internal partial class HostSessionRegistryJsonContext : JsonSerializerContext;
+

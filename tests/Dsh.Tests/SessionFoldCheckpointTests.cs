@@ -208,6 +208,47 @@ public sealed class SessionFoldCheckpointTests : IDisposable
         Assert.Null(fold.ClipTo(0));
     }
 
+    /**
+     * 折成空表面照样要落检查点: 整条历史被 `rewind` 撤销到起点之后, 表面一个节点都不剩,
+     * 但"折到第 N 条"这件事仍然值钱 —— 不记下来, 每次打开都要把整条前缀重折一遍(近百万事件就是十几秒)。
+     */
+    [Fact]
+    public void EmptyFold_IsStillCheckpointedAndAdopted()
+    {
+        var header = NewHeader();
+        var session = Session.Create(header.Id, header: header);
+        for (var turn = 1; turn <= 3; turn += 1)
+        {
+            session.Append(new TurnStartPayload(turn));
+            session.Append(new UserMessagePayload(MessageFactory.CreateUserText($"问题 {turn}")), new SurfaceOp.Append());
+        }
+        _ = session.DeriveMessages();
+        Assert.NotEmpty(session.SurfaceManager.Nodes);
+        // 撤销到起点: 表面上一条都不剩。
+        session.Revert(0);
+        _ = session.DeriveMessages();
+        Assert.Empty(session.SurfaceManager.Nodes);
+        Assert.Empty(session.DeriveMessages());
+
+        var empty = session.FoldSnapshot();
+        Assert.NotNull(empty);
+        Assert.Empty(empty!.Nodes);
+        var durable = empty.ClipTo(session.Seq);
+        Assert.NotNull(durable);
+        Assert.Empty(durable!.Nodes);
+        Assert.Equal(session.Seq, durable.TotalEvents);
+
+        // 读回来的空检查点必须被采纳: 折叠进度直接停在日志末尾, 不必重折前缀。
+        var adopted = Session.FromWindow(
+            header.Id,
+            new SessionWindow(durable.TotalEvents, durable.TotalEvents, [], null),
+            header,
+            0,
+            durable);
+        Assert.Equal(durable.TotalEvents - 1, adopted.SurfaceManager.FoldedThrough);
+        Assert.Empty(adopted.DeriveMessages());
+    }
+
     /** 检查点里的页号: 同一个页内不重复写, 跨页才写一次。 */    [Fact]
     public void FoldSnapshotIfDue_WritesOncePerReadPage()
     {
@@ -234,3 +275,4 @@ public sealed class SessionFoldCheckpointTests : IDisposable
         };
     }
 }
+
