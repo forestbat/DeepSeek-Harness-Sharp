@@ -145,7 +145,7 @@ public sealed class RealSessionValidationTests
     {
         var id = SessionId.Create(sessionId);
         using var store = new JsonlSessionPersistence(home.SessionsPath);
-        if (store.TryOpenWindow(id, SessionRestore.ResumeTailEvents) is null)
+        if (store.TryOpenWindow(id) is null)
             return false;
         using var firstHandle = store.Open(id, SessionAccess.Read);
         var full = SessionRestore.Restore(id, store, firstHandle);
@@ -176,7 +176,7 @@ public sealed class RealSessionValidationTests
                 $"{project}/{sessionId}: 序号 {seq} 窗口化取到 {left?.Type ?? "(取不到)"}, 整份恢复是 {right?.Type ?? "(取不到)"}");
         }
         Console.WriteLine($"#   {project}/{sessionId} messages={secondMessages.Count} 逐条一致 "
-            + $"(常驻起点 {second.ResidentFrom}/{last}, 页读 {second.PageFaults} 次)");
+            + $"(常驻起点 {second.ResidentFrom}/{last}, 页读 {second.BlockReads} 次)");
         return true;
     }
 

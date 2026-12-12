@@ -144,7 +144,7 @@ internal static class Program
             // 热态之前先探一次: 检查点读得回来吗? 尾窗能给出来吗? (两者任一不成立, 热态就会退回整份读)
             probeFold = database.TryLoadSurfaceFold(id)?.Nodes.Count ?? -1;
 
-            probeWindow = database.TryOpenWindow(id, SessionRestore.ResumeTailEvents)?.ResidentFrom ?? -1;
+            probeWindow = database.TryOpenWindow(id)?.ResidentFrom ?? -1;
             if (dbCold is not null || options.WarmOnly)
                 dbWarm = Attempt(() => Restore(database, id), ref verdict);
         }
@@ -241,7 +241,7 @@ internal static class Program
     private sealed record Measurement(
         Session Session, long OpenMs, long TotalMs, long Events, bool Windowed, long AllocatedBytes, int Messages)
     {
-        public long PageFaults => Session.PageFaults;
+        public long BlockReads => Session.BlockReads;
     }
 
     private sealed record Row(
@@ -274,8 +274,8 @@ internal static class Program
             Number(DbWarm?.TotalMs),
             Megabytes(JsonlCold?.AllocatedBytes),
             Megabytes(DbCold?.AllocatedBytes),
-            Number(JsonlWarm?.PageFaults),
-            Number(DbWarm?.PageFaults),
+            Number(JsonlWarm?.BlockReads),
+            Number(DbWarm?.BlockReads),
             Number(JsonlWarm?.Session.ResidentFrom),
             Number(DbWarm?.Session.ResidentFrom),
             Number(DbWarm?.Session.FoldSnapshot()?.Nodes.Count ?? 0),

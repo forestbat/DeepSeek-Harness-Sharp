@@ -74,7 +74,7 @@ public sealed class SessionReadBackShapeTests : IDisposable
         var root = NewRoot();
         var header = NewHeader();
         var events = BuildEvents(count);
-        var coarse = new JsonlWriteBatch(JsonlWriteBatch.DefaultMaxEvents, TimeSpan.FromMilliseconds(10))
+        var coarse = new JsonlWriteBatch(int.MaxValue, TimeSpan.FromMilliseconds(10))
         {
             MaxPlaintextBytes = 256 * 1024 * 1024,
         };

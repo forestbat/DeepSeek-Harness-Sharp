@@ -206,6 +206,18 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
 
     public long StoredEventCount(SessionId id) => ReadRow(id)?.DurabilitySeq ?? 0;
 
+    /** 从 fromSeq 起交出**一帧**的事件: 会话的前缀页按帧取, 帧是解压与校验的最小单位。 */
+    private IReadOnlyList<SessionEvent> ReadFramesFrom(SessionId id, long fromSeq)
+    {
+        if (TryReadLogFrames(id) is not { } frames)
+            return [];
+        foreach (var frame in frames.ReadFrames(fromSeq, 1))
+        {
+            if (fromSeq >= frame.FirstSeq && fromSeq < frame.FirstSeq + frame.EventCount)
+                return ReadEvents(id, fromSeq, frame.EventCount);
+        }
+        return [];
+    }
     internal IReadOnlyList<SessionEvent> ReadEvents(SessionId id, long offset, long? length)
     {
         var row = ReadRow(id);
@@ -307,56 +319,45 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
         });
     }
 
-    public SessionWindow? TryOpenWindow(SessionId id, int tailEvents)
+    /**
+     * 窗口化打开: 常驻的就是**最后一帧**。
+     *
+     * 帧是这里最小的可解/可校验单位, 也是"读不出来"的最小单位 —— 所以常驻多少不由"几千条"这种策略数决定,
+     * 而由日志自己的分段决定。前缀的其余部分走 `ReadFramesFrom`, 一次一帧。
+     */
+    public SessionWindow? TryOpenWindow(SessionId id)
     {
-        if (tailEvents <= 0)
-            return null;
         var row = ReadRow(id);
-        if (row is null || row.DurabilitySeq <= tailEvents)
+        if (row is null)
             return null;
         var total = row.DurabilitySeq;
-        var boundary = total - tailEvents;
-        // 先用索引定位"尾窗之外的最后一帧"(一条 SQL 的定位, 与帧数无关),
-        // 再从那一帧往后取 —— 现场有一份会话是 104 万帧, 按帧数递减扫描是扫不过来的。
-        long? residentFrom = null;
-        using (var lease = Store.RentReader())
-        {
-            var connection = lease.Connection;
-            connection.Query(
-                "SELECT first_seq FROM frame WHERE session_id = ?1 AND first_seq <= ?2 ORDER BY first_seq DESC LIMIT 1",
-                statement =>
-                {
-                    statement.BindText(1, id.Value);
-                    statement.BindInt(2, boundary);
-                },
-                statement => residentFrom = statement.Int(0));
-            residentFrom ??= 0;
-        }
-        // 尾窗起点就是日志开头: 没有可省的部分, 交给调用方走整份打开。
-        if (residentFrom == 0)
+        if (total <= 0)
             return null;
-        var start = residentFrom.Value;
-        var frames = new List<(long FirstSeq, int EventCount, byte[] Bytes)>();
-        using (var lease = Store.RentReader())
-        {
-            lease.Connection.Query(
-                "SELECT first_seq, event_count, bytes FROM frame WHERE session_id = ?1 AND first_seq >= ?2 ORDER BY first_seq",
-                statement =>
-                {
-                    statement.BindText(1, id.Value);
-                    statement.BindInt(2, start);
-                },
-                statement => frames.Add((statement.Int(0), checked((int)statement.Int(1)), statement.Bytes(2) ?? [])));
-        }
+        var frames = LastRowFrames(id, total);
         if (frames.Count == 0)
             return null;
         var resident = SessionRowCodec.DecodeFrames(frames, frames[0].FirstSeq, total);
-        if (resident.Count == 0 || resident[0].Seq != frames[0].FirstSeq || resident.Count < tailEvents)
+        if (resident.Count == 0)
             return null;
-        return new SessionWindow(frames[0].FirstSeq, total, resident,
-            (offset, count) => ReadEvents(id, offset, count));
+        return new SessionWindow(frames[0].FirstSeq, total, resident, fromSeq => ReadFramesFrom(id, fromSeq));
     }
 
+    /** 最后那一帧(按 first_seq 取最大的一条): 一条 SQL 定位, 与帧数无关。 */
+    private List<(long FirstSeq, int EventCount, byte[] Bytes)> LastRowFrames(SessionId id, long total)
+    {
+        var frames = new List<(long FirstSeq, int EventCount, byte[] Bytes)>();
+        using var lease = Store.RentReader();
+        lease.Connection.Query(
+            "SELECT first_seq, event_count, bytes FROM frame WHERE session_id = ?1 AND first_seq > ?2 ORDER BY first_seq DESC LIMIT 1",
+            statement =>
+            {
+                statement.BindText(1, id.Value);
+                statement.BindInt(2, 0);
+            },
+            statement => frames.Add((statement.Int(0), checked((int)statement.Int(1)), statement.Bytes(2) ?? [])));
+        frames.RemoveAll(frame => frame.FirstSeq >= total);
+        return frames;
+    }
     /** 按区间交出帧视图: 切片、导出、导入、交接全部建立在它上面(与 JSONL 后端同一份契约)。 */
     public SessionLogFrames? TryReadLogFrames(SessionId id)
     {
@@ -367,11 +368,152 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
         if (headerFrame is null)
             return null;
         return new SessionLogFrames(row.Header, row.InheritedEventCount, headerFrame, row.DurabilitySeq,
-            (fromEvent, maxEvents) => Covering(id, fromEvent, maxEvents));
+            (fromEvent, maxEvents) => Covering(id, fromEvent, maxEvents))
+        {
+            TotalBytes = row.FrameBytes,
+            ReadByteRange = (fromByte, maxBytes) => CoveringBytes(id, fromByte, maxBytes),
+        };
     }
 
     public SessionLogSlice? TryReadLogSlice(SessionId id, long fromEvent, int maxEvents)
         => TryReadLogFrames(id)?.ToSlice(fromEvent, maxEvents);
+
+    /** 按字节区间取一段日志(起点吸附到帧边界); 与切片同一条帧表、同一份字节。 */
+    public SessionLogChunk? TryReadLogChunk(SessionId id, long fromByte, int maxBytes)
+        => TryReadLogFrames(id)?.ToChunk(fromByte, maxBytes);
+
+    /**
+     * 帧表是不是还按写盘预算装着(不是"一条事件一行")。
+     *
+     * 判据与写路径同一条规则: 写入时按明文预算并帧, 因此正常会话的帧数必然少于事件条数;
+     * 帧数不少于事件数就说明这批行是旧规则一行一条写进来的, 每次打开都要遍历整张帧表。
+     */
+    public bool NeedsReframe(SessionId id)
+    {
+        if (ReadRow(id) is not { DurabilitySeq: > 0 } row)
+            return false;
+        var frames = 0L;
+        var events = 0L;
+        using var lease = Store.RentReader();
+        lease.Connection.Query(
+            "SELECT COUNT(*), COALESCE(SUM(event_count), 0) FROM frame WHERE session_id = ?1",
+            statement => statement.BindText(1, id.Value),
+            statement =>
+            {
+                frames = statement.Int(0);
+                events = statement.Int(1);
+            });
+        return frames > 0 && frames >= events;
+    }
+
+    /**
+     * 把旧规则写下的帧行按写盘预算重新并一次(只重压缩, 不解析事件、不改序号)。
+     *
+     * 与文件后端那条维护动作等价: 整段在**一个事务**里替换 —— 读者要么看到旧行、要么看到新行,
+     * 不会撞上"半套帧"。合并本身复用写路径的 `InsertFrameRows`, 保证结果与新建的日志同一种形状。
+     */
+    public bool TryReframeStoredLog(SessionId id)
+    {
+        // 与文件后端同一个语义: 只在"确实需要重切"时动手, 否则说"没做事"(调用方据此判断是否发生了变化)。
+        if (!NeedsReframe(id))
+            return false;
+        if (ReadRow(id) is not { DurabilitySeq: > 0 } row || TryReadLogFrames(id) is not { } frames)
+            return false;
+        // 先按帧把字节取全, 再在事务里删旧行写新行: 同一个连接上"边删边枚举"会读到自己刚删掉的行。
+        var existing = frames.All.ToList();
+        if (existing.Count == 0)
+            return false;
+        Store.Admin(connection =>
+        {
+            connection.Execute("BEGIN");
+            try
+            {
+                connection.Execute("DELETE FROM frame WHERE session_id = ?1",
+                    statement => statement.BindText(1, id.Value));
+                var byteCount = InsertFrameRows(connection, id.Value, row.Generation, existing);
+                connection.Execute(
+                    "UPDATE log SET frame_bytes = ?1, revision = revision + 1 WHERE session_id = ?2",
+                    statement =>
+                    {
+                        statement.BindInt(1, byteCount);
+                        statement.BindText(2, id.Value);
+                    });
+                connection.Execute("COMMIT");
+            }
+            catch
+            {
+                connection.Execute("ROLLBACK");
+                throw;
+            }
+        });
+        return true;
+    }
+
+    /**
+     * 库里按**字节区间**取帧: 库不存帧的字节偏移, 所以先用帧长算出各帧的起点, 再只把命中的那几帧读出来。
+     *
+     * 帧表按写盘批一行一帧(粗帧), 行数与条目都是"少而大", 算一遍偏移是几百到几万行的事;
+     * 命中的帧只取一次 blob, 不解压、不整体搬库。
+     */
+    private IEnumerable<SessionLogFrames.ByteFrame> CoveringBytes(SessionId id, long fromByte, int maxBytes)
+    {
+        var offsets = new List<(long FirstSeq, int EventCount, long Start, long End)>();
+        using (var lease = Store.RentReader())
+        {
+            lease.Connection.Query(
+                "SELECT first_seq, event_count, length(bytes) FROM frame WHERE session_id = ?1 ORDER BY first_seq",
+                statement => statement.BindText(1, id.Value),
+                statement =>
+                {
+                    var start = offsets.Count == 0 ? 0 : offsets[^1].End;
+                    var length = statement.Int(2);
+                    offsets.Add((statement.Int(0), checked((int)statement.Int(1)), start, start + length));
+                });
+        }
+        if (offsets.Count == 0)
+            yield break;
+        // 起点回流到覆盖 fromByte 的那一帧: 帧边界只落在行边界上, 从帧中间开始的一段解不出完整记录。
+        var first = 0;
+        for (var slot = 0; slot < offsets.Count; slot += 1)
+        {
+            if (offsets[slot].Start > fromByte)
+                break;
+            first = slot;
+        }
+        var wanted = new List<(long FirstSeq, int EventCount)>();
+        // 与文件后端同一条判据: 要覆盖到 fromByte + maxBytes, 而不是"读够 maxBytes 字节"(起点会回流到帧起点)。
+        var until = maxBytes > 0 ? fromByte + maxBytes : long.MaxValue;
+        for (var slot = first; slot < offsets.Count; slot += 1)
+        {
+            wanted.Add((offsets[slot].FirstSeq, offsets[slot].EventCount));
+            if (offsets[slot].End >= until)
+                break;
+        }
+        var start = offsets[first].Start;
+        foreach (var (firstSeq, bytes) in ReadFramesBySeq(id, wanted))
+        {
+            yield return new SessionLogFrames.ByteFrame(start, start + bytes.Length, firstSeq,
+                wanted.First(frame => frame.FirstSeq == firstSeq).EventCount, bytes);
+            start += bytes.Length;
+        }
+    }
+
+    /** 按首序号把这几帧的字节读出来(保持给定顺序)。 */
+    private List<(long FirstSeq, byte[] Bytes)> ReadFramesBySeq(SessionId id, IReadOnlyList<(long FirstSeq, int EventCount)> frames)
+    {
+        var found = new Dictionary<long, byte[]>();
+        using var lease = Store.RentReader();
+        lease.Connection.Query(
+            "SELECT first_seq, bytes FROM frame WHERE session_id = ?1 AND first_seq >= ?2 AND first_seq <= ?3 ORDER BY first_seq",
+            statement =>
+            {
+                statement.BindText(1, id.Value);
+                statement.BindInt(2, frames[0].FirstSeq);
+                statement.BindInt(3, frames[^1].FirstSeq);
+            },
+            statement => found[statement.Int(0)] = statement.Bytes(1) ?? []);
+        return [.. frames.Where(frame => found.ContainsKey(frame.FirstSeq)).Select(frame => (frame.FirstSeq, found[frame.FirstSeq]))];
+    }
 
     /** 库里按事件区间取帧: 帧边界只落在行边界上, 所以交出的是"覆盖该区间的整帧"。 */
     private IEnumerable<SessionLogFrames.Frame> Covering(SessionId id, long fromEvent, int maxEvents)

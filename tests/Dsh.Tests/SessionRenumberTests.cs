@@ -34,7 +34,7 @@ public sealed class SessionRenumberTests : IDisposable
      * 那是测试的时序假设, 不是产品行为。间隔取一个在一次测试生命周期内不会触发的值即可。
      * 仓库里其它需要控制落盘时机的用例(SessionPersistenceTests / SessionLogStaleReplayTests 等)也是这么做的。
      */
-    private static JsonlWriteBatch ManualFlush => new(JsonlWriteBatch.DefaultMaxEvents, TimeSpan.FromHours(1));
+    private static JsonlWriteBatch ManualFlush => new(int.MaxValue, TimeSpan.FromHours(1));
 
     [Fact]
     public void NumbersTakenOver_RenumberTheBufferedTailAndWriteIt()

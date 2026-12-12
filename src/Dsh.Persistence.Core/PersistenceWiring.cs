@@ -41,6 +41,9 @@ internal static class PersistenceWiring
         var created = ctx.On<SessionCreatedNotification>(notification =>
         {
             var session = notification.Session;
+            // 镜像(远端宿主里那份会话在本进程的投影)不落盘、不接管写权: 写权只属于日志真正的主人。
+            if (session.IsMirror)
+                return;
             lock (gate)
             {
                 if (handles.ContainsKey(session.Id) || failures.ContainsKey(session.Id))

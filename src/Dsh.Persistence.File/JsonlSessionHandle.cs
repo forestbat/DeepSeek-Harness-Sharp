@@ -30,6 +30,8 @@ internal sealed class JsonlSessionHandle(
     /** 上一次落盘之后观测到的日志长度: 与文件对账用。 */
     private long _observedLength;
 
+    protected override int MaxBufferedBytes => storage.WriteBatch.MaxPlaintextBytes;
+
     protected override int MaxBufferedEvents => storage.WriteBatch.MaxEvents;
 
     protected override TimeSpan DrainInterval => storage.WriteBatch.Interval;

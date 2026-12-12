@@ -39,7 +39,7 @@ public sealed class RealSessionWindowBenchTests
             $"frame scan: {scanClock.ElapsedMilliseconds}ms frames={boundaries?.Length - 1 ?? -1}");
         using var store2 = new JsonlSessionPersistence(root, warn: warnings.Add);
         var clock = Stopwatch.StartNew();
-        var window = store2.TryOpenWindow(largest.Header.Id, WindowEvents);
+        var window = store2.TryOpenWindow(largest.Header.Id);
         var openMs = clock.ElapsedMilliseconds;
         if (window is not { } paged)
         {
@@ -58,7 +58,7 @@ public sealed class RealSessionWindowBenchTests
         TestContext.Current.SendDiagnosticMessage(
             $"real session {sizeMb:N1}MB windowed: total={paged.TotalEvents} resident={paged.Resident.Count} " +
             $"from={paged.ResidentFrom} open={openMs}ms fold={foldMs}ms middlePage={pageMs}ms ({middle?.Type ?? "missing"}) " +
-            $"heap=+{(heap - baseline) / 1024d / 1024d:N1}MB faults={session.PageFaults} indexed={indexed}");
+            $"heap=+{(heap - baseline) / 1024d / 1024d:N1}MB faults={session.BlockReads} indexed={indexed}");
         Assert.Equal(paged.ResidentFrom, session.ResidentFrom);
     }
 }

@@ -32,7 +32,7 @@ public sealed class CompactionWindowedTests
         var windowed = Session.FromWindow(
             full.Id,
             new SessionWindow(residentFrom, events.Count, [.. events.Skip((int)residentFrom)],
-                (offset, count) => [.. events.Skip((int)offset).Take(count)]),
+                fromSeq => [.. events.Skip((int)fromSeq)]),
             full.Header,
             0);
 

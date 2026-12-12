@@ -67,7 +67,7 @@ public sealed class SessionFoldCheckpointTests : IDisposable
         Assert.NotNull(adopted!.RequestHeader);
         Assert.Equal("deepseek-chat", adopted.RequestContext?.Model);
 
-        var paged = persistence.TryOpenWindow(session.Id, tailEvents: 4);
+        var paged = persistence.TryOpenWindow(session.Id);
         Assert.NotNull(paged);
         var windowed = Session.FromWindow(session.Id, paged!.Value, header, 0, adopted);
         windowed.AssertFullyFolded();
@@ -114,7 +114,7 @@ public sealed class SessionFoldCheckpointTests : IDisposable
 
         var adopted = persistence.TryLoadSurfaceFold(session.Id)!;
         Assert.Null(adopted.RequestHeader);
-        var paged = persistence.TryOpenWindow(session.Id, tailEvents: 4)!.Value;
+        var paged = persistence.TryOpenWindow(session.Id)!.Value;
         var windowed = Session.FromWindow(session.Id, paged, header, 0, adopted);
         Assert.Null(windowed.RequestHeader());
 
@@ -168,7 +168,7 @@ public sealed class SessionFoldCheckpointTests : IDisposable
         Assert.NotNull(persistence.TryLoadSurfaceFold(header.Id));
 
         // 尾窗覆盖到那条回退事件(窗口重放会再次经过它), 检查点也已折过它: 以前在这里抛。
-        var paged = persistence.TryOpenWindow(header.Id, tailEvents: (int)(session.Seq - reverted.Seq + 2))!.Value;
+        var paged = persistence.TryOpenWindow(header.Id)!.Value;
         var adopted = persistence.TryLoadSurfaceFold(header.Id);
         using var reopened = persistence.Open(header.Id, SessionAccess.Read);
         var windowed = Session.FromWindow(header.Id, paged, reopened.Header, 0, adopted);
@@ -249,17 +249,22 @@ public sealed class SessionFoldCheckpointTests : IDisposable
         Assert.Empty(adopted.DeriveMessages());
     }
 
-    /** 检查点里的页号: 同一个页内不重复写, 跨页才写一次。 */    [Fact]
-    public void FoldSnapshotIfDue_WritesOncePerReadPage()
+    /** 检查点落在回合结束: 同一个回合内不重复写, 折过下一个回合结束才再写一次。 */
+    [Fact]
+    public void FoldSnapshotIfDue_WritesOncePerTurnEnd()
     {
         var header = NewHeader();
         var session = Session.Create(header.Id, header: header);
         session.Append(new TurnStartPayload(1));
+        session.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
         _ = session.DeriveMessages();
         Assert.NotNull(session.FoldSnapshotIfDue());
-        session.Append(new StepStartPayload(1, 1));
+        session.Append(new StepStartPayload(2, 1));
         _ = session.DeriveMessages();
         Assert.Null(session.FoldSnapshotIfDue());
+        session.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
+        _ = session.DeriveMessages();
+        Assert.NotNull(session.FoldSnapshotIfDue());
     }
 
     private static SessionHeader NewHeader()

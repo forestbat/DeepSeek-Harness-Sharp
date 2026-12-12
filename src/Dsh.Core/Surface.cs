@@ -445,7 +445,7 @@ public static class Surface
                 {
                     return log[(int)seq];
                 }
-                catch (SessionPageUnavailableException)
+                catch (SessionEventUnavailableException)
                 {
                     return _outsideWindow?.Invoke(seq);
                 }

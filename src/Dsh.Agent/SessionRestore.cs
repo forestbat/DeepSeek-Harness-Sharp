@@ -11,13 +11,10 @@ namespace Dsh.Agent;
  */
 public static class SessionRestore
 {
-    /** 窗口化恢复的尾窗大小: 几十个回合的量, 渲染与压缩都在这段里工作。 */
-    public const int ResumeTailEvents = 20_000;
-
     public static Session Restore(SessionId id, ISessionPersistence persistence, ISessionHandle handle)
     {
         var adopted = persistence.TryLoadSurfaceFold(id);
-        if (adopted is not null && persistence.TryOpenWindow(id, ResumeTailEvents) is { } paged)
+        if (adopted is not null && persistence.TryOpenWindow(id) is { } paged)
         {
             // 中断收尾只看尾部: 未闭合的 turn / 悬空工具调用只可能出现在最后。
             // 第二个参数是"传入列表内的偏移": 窗口会话里自有的起点是 ResidentFrom, 所以 fork 种子前缀

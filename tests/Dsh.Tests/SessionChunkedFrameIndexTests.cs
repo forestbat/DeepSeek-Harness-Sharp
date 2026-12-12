@@ -30,7 +30,7 @@ public sealed class SessionChunkedFrameIndexTests : IDisposable
         var events = BuildEvents(header, EventCount);
         // 造出"一帧装下整段历史"的老形状: 写批次给一个巨大的明文字节预算。默认开启打包,
         // 于是 chunk 会合成一条多行记录 —— 重切时它正好被切在两个帧之间。
-        var coarse = new JsonlWriteBatch(JsonlWriteBatch.DefaultMaxEvents, TimeSpan.FromMilliseconds(10))
+        var coarse = new JsonlWriteBatch(int.MaxValue, TimeSpan.FromMilliseconds(10))
         {
             MaxPlaintextBytes = 256 * 1024 * 1024,
         };
@@ -90,7 +90,7 @@ public sealed class SessionChunkedFrameIndexTests : IDisposable
             Assert.Equal(middleEvents[position - 1].Seq + 1, middleEvents[position].Seq);
 
         // 4. 尾窗走的也是同一份帧边界: 常驻事件必须从 ResidentFrom 连续到日志末尾。
-        var window = Assert.IsType<SessionWindow>(reopened.TryOpenWindow(header.Id, 20_000));
+        var window = Assert.IsType<SessionWindow>(reopened.TryOpenWindow(header.Id));
         Assert.Equal(events.Count, window.TotalEvents);
         Assert.Equal(window.ResidentFrom, window.Resident[0].Seq);
         Assert.Equal(events.Count - 1, window.Resident[^1].Seq);
