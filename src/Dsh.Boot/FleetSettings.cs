@@ -90,6 +90,14 @@ public sealed class MachineSettings
     /** Optional application egress borrowed through SSH, independent of the machine's SSH proxy. */
     [YamlMember(Alias = "outboundTunnel")]
     public OutboundTunnelSettings? OutboundTunnel { get; set; }
+
+    /** kind 为 share 时: 对端空间 id(与 target 一样写进机器记录, 便于一眼看清共享范围)。 */
+    [YamlMember(Alias = "space")]
+    public string? Space { get; set; }
+
+    /** kind 为 share 时: 一次性邀请 token; 加入后即可删除, 之后的成员资格由空间签名链维持。 */
+    [YamlMember(Alias = "invite")]
+    public string? Invite { get; set; }
 }
 
 /** Omitted fields do not enable an outbound tunnel. */

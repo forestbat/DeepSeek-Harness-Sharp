@@ -76,7 +76,7 @@ public sealed class ChatPane : ITuiPane
     private int _displayTurn;
     private int _currentDisplayTurn;
 
-    public ChatPane(ChatWindow window, int id, AgentLoopAgent agent)
+    public ChatPane(ChatWindow window, int id, IAgent agent)
     {
         _window = window;
         _maintenance = window.MaintenancePresenter;
@@ -102,7 +102,7 @@ public sealed class ChatPane : ITuiPane
 
     public TuiPaneKind Kind => TuiPaneKind.Chat;
 
-    public AgentLoopAgent Agent { get; private set; }
+    public IAgent Agent { get; private set; }
 
     public Session Session => Agent.Session;
 
@@ -806,7 +806,7 @@ public sealed class ChatPane : ITuiPane
         RefreshMenus();
     }
 
-    public void SwitchAgent(AgentLoopAgent agent)
+    public void SwitchAgent(IAgent agent)
     {
         UnsubscribeSessionRenamed();
         Agent = agent;
@@ -1272,7 +1272,8 @@ public sealed class ChatPane : ITuiPane
     private void AppendSubagentSummary(SubagentNode child, int foldStart)
     {
         var label = child.Label ?? child.Id.Value;
-        var session = _window.Subagents.FindSession(child.Id);
+        // 摘要要读子会话本身: 客户端从这里是一次到宿主的投影, 拿不到就当没有(折叠仍然成立, 只是没有内联摘要)。
+        var session = _window.TryOpenSession(child.Id);
         var summary = session is null ? "" : BuildToolCallSummary(session);
         Renderer.AppendRaw(summary.Length == 0
             ? $"\n  subagent {label}: no tool calls\n"
@@ -3128,7 +3129,3 @@ public sealed class ChatPane : ITuiPane
         PendingQuestions?.TrySetResult(AskUserQuestionAnswer.Dismissed);
     }
 }
-
-
-
-

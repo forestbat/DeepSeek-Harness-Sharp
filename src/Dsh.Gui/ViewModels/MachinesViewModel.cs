@@ -104,6 +104,8 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
             or nameof(MachineEditorViewModel.RemotePath)
             or nameof(MachineEditorViewModel.HarnessHome)
             or nameof(MachineEditorViewModel.SshOptions)
+            or nameof(MachineEditorViewModel.ShareSpaceId)
+            or nameof(MachineEditorViewModel.ShareInviteToken)
             or nameof(MachineEditorViewModel.OutboundTunnelEnabled)
             or nameof(MachineEditorViewModel.OutboundTunnelMode)
             or nameof(MachineEditorViewModel.OutboundTunnelProxyUrl)
@@ -339,6 +341,8 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
 
     public bool IsDraftingSsh => IsDrafting && DraftKind == MachineKinds.Ssh;
 
+    public bool IsDraftingShare => IsDrafting && DraftKind == MachineKinds.Share;
+
     public bool IsDraftingIroh => IsDrafting && DraftKind == MachineKinds.Iroh;
 
     public bool IsDraftingLocal => IsDrafting && DraftKind == MachineKinds.Local;
@@ -424,6 +428,9 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
 
     [RelayCommand]
     private void NewSsh() => StartNew(MachineKinds.Ssh);
+
+    [RelayCommand]
+    private void NewShare() => StartNew(MachineKinds.Share);
 
     [RelayCommand(CanExecute = nameof(IrohAvailable))]
     private void NewIroh() => StartNew(MachineKinds.Iroh);
@@ -576,7 +583,12 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
         Selected = null;
         IsDrafting = true;
         DraftKind = kind;
-        DraftLabel = kind == MachineKinds.Local ? "正在新增本地 Harness Host" : "正在新增机器";
+        DraftLabel = kind switch
+        {
+            MachineKinds.Local => "正在新增本地 Harness Host",
+            MachineKinds.Share => "正在加入别人的共享空间",
+            _ => "正在新增机器",
+        };
         Editor = new MachineEditorViewModel(IrohAvailable, WslAvailable)
         {
             Kind = kind,
@@ -603,6 +615,7 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
     private void NotifyDraftKind()
     {
         OnPropertyChanged(nameof(IsDraftingSsh));
+        OnPropertyChanged(nameof(IsDraftingShare));
         OnPropertyChanged(nameof(IsDraftingIroh));
         OnPropertyChanged(nameof(IsDraftingLocal));
     }

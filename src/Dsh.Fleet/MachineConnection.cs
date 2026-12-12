@@ -245,6 +245,11 @@ public sealed class MachineConnection : IWorkspaceMachine
         {
             if (Machine.IsLocal)
                 return await HostLink.OpenLocalAsync(Machine, _options, cancellationToken).ConfigureAwait(false);
+            if (Machine.IsShare)
+            {
+                var shareCommandPath = await ResolveCommandPathAsync(cancellationToken).ConfigureAwait(false);
+                return await HostLink.OpenShareAsync(Machine, shareCommandPath, _options, cancellationToken).ConfigureAwait(false);
+            }
             var commandPath = await ResolveCommandPathAsync(cancellationToken).ConfigureAwait(false);
             return await HostLink.OpenSshAsync(Machine, commandPath, _options, cancellationToken).ConfigureAwait(false);
         }

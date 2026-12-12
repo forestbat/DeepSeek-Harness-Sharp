@@ -89,7 +89,7 @@ public sealed class HostClientModelSelectionTests
             await File.WriteAllTextAsync(home.SettingsFile, GuiTestEnvironment.HomeSettings, cancellationToken);
             using var app = await HarnessComposer.Compose(
                 new HarnessOptions(home, Cwd: root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
-            await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, HostPtyDaemonForTests.Unused, cancellationToken);
+            await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, cancellationToken);
 
             var created = await CreateAndAskAsync(app, backend, root, endpoint.BaseUrl, "key-one", "hello-one", cancellationToken);
             // 切模型: 客户端没有新方法可用, 用恢复会话这一个既有方法承载新选择与端点。
@@ -131,7 +131,7 @@ public sealed class HostClientModelSelectionTests
             await File.WriteAllTextAsync(home.SettingsFile, GuiTestEnvironment.HomeSettings, cancellationToken);
             using var app = await HarnessComposer.Compose(
                 new HarnessOptions(home, Cwd: root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
-            await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, HostPtyDaemonForTests.Unused, cancellationToken);
+            await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, cancellationToken);
             var llm = app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!;
 
             var first = await CreateAndAskAsync(app, backend, root, endpoint.BaseUrl, "key-one", "hello-one", cancellationToken);
@@ -251,7 +251,7 @@ public sealed class HostClientModelSelectionTests
             await File.WriteAllTextAsync(home.SettingsFile, GuiTestEnvironment.HomeSettings, cancellationToken);
             using var app = await HarnessComposer.Compose(
                 new HarnessOptions(home, Cwd: root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
-            await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, HostPtyDaemonForTests.Unused, cancellationToken);
+            await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, cancellationToken);
 
             var sessionId = await CreateAndAskAsync(app, backend, root, endpoint.BaseUrl, "key-one", "hello-one", cancellationToken);
             var agent = app.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!.Get(SessionId.Create(sessionId))!;
@@ -316,7 +316,7 @@ public sealed class HostClientModelSelectionTests
             await File.WriteAllTextAsync(home.SettingsFile, GuiTestEnvironment.HomeSettings, cancellationToken);
             using var app = await HarnessComposer.Compose(
                 new HarnessOptions(home, Cwd: root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
-            await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, HostPtyDaemonForTests.Unused, cancellationToken);
+            await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, cancellationToken);
 
             await CreateAndAskAsync(app, backend, root, endpoint.BaseUrl, "key-one", "hello-one", cancellationToken);
             Assert.Null(HarnessSettings.Load(home).ResolveProvider(ProviderId));
@@ -355,14 +355,14 @@ public sealed class HostClientModelSelectionTests
             using (var app = await HarnessComposer.Compose(
                 new HarnessOptions(home, Cwd: root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime))
             {
-                await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, HostPtyDaemonForTests.Unused, cancellationToken);
+                await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, cancellationToken);
                 sessionId = await CreateAndAskAsync(app, backend, root, endpoint.BaseUrl, "key-after-restart", "hello-before", cancellationToken);
             }
 
             // 宿主进程重来: 会话级的 provider 绑定与已投递规格摘要都不在了。
             using var restarted = await HarnessComposer.Compose(
                 new HarnessOptions(home, Cwd: root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
-            await using var restartedBackend = await HarnessRemoteHostBackend.CreateAsync(restarted, HostPtyDaemonForTests.Unused, cancellationToken);
+            await using var restartedBackend = await HarnessRemoteHostBackend.CreateAsync(restarted, cancellationToken);
             var spec = new RemoteProviderSpec(ProviderId, "openai-compatible", endpoint.BaseUrl, "key-after-restart");
             await restartedBackend.Session.ResumeSessionAsync(sessionId, null, spec, cancellationToken);
             await restartedBackend.Session.SendMessageAsync(sessionId, "hello-after", [], cancellationToken);

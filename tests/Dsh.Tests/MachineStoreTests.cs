@@ -12,6 +12,29 @@ public sealed class MachineStoreTests : IDisposable
 
     public void Dispose() => TempTree.Delete(_root);
 
+    /** share 这一档: 传输与 ssh 相同, 多出来的是 space 与一次性邀请 token。 */
+    [Fact]
+    public void Share_Machines_ReadSpaceAndInviteAndTravelOverTheSshTransport()
+    {
+        File.WriteAllText(Path.Combine(_root, "settings.yaml"), """
+            fleet:
+              machines:
+                - name: peer
+                  kind: share
+                  host: 100.100.10.10
+                  user: guest
+                  auth: key
+                  keyPath: /keys/guest
+                  space: 4f2a9c
+                  invite: dshshare1:abc
+            """);
+        var machine = Assert.Single(new MachineStore(new HarnessHome(_root)).Load().Machines);
+
+        Assert.True(machine.IsShare);
+        Assert.Equal("4f2a9c", machine.ShareSpaceId);
+        Assert.Equal("dshshare1:abc", machine.ShareInviteToken);
+        Assert.Equal("share@100.100.10.10:22/4f2a9c", machine.Target);
+    }
     [Fact(Explicit = true)]
     public void Machines_RoundTrip_With_All_Fields_In_The_OwnerOnly_Settings_File()
     {

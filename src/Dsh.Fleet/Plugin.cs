@@ -28,7 +28,7 @@ public string[] Inject => [WorkspaceService.ServiceName, ToolRuntime.ServiceName
             ctx.Provide(FleetService.ServiceName, service);
             ctx.Provide(IOutboundRouteController.ServiceName, service.OutboundRoute);
             var settings = service.Store.Load().SessionTools ?? new SessionToolSettings();
-            tools = new FleetSessionTools(ctx, settings, () => service.CreateClient(new FleetOptions { ClientName = "dsh-fleet-tools" }));
+            tools = new FleetSessionTools(ctx, settings, service.Home, service.Store, () => service.CreateClient(new FleetOptions { ClientName = "dsh-fleet-tools" }));
             var registration = ctx.Get<WorkspaceService>(WorkspaceService.ServiceName)!.Register(ctx, service);
             return new Activation(tools, registration);
         }

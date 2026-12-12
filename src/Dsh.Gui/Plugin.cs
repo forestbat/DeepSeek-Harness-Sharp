@@ -20,7 +20,7 @@ public sealed class Plugin : IDshPlugin, IDshEntrypoint
     }
 
     public Task<int> RunAsync(HarnessApp app, PluginEntrypointOptions options, CancellationToken cancellationToken)
-        => GuiRunner.Run(app, options.Cwd, options.ResumeSessionId, options.StartLocalHost);
+        => GuiRunner.Run(app, options.Cwd, options.ResumeSessionId, options.StartLocalHost, options.RestartLocalHost);
 
     private sealed class PluginScope(GuiWorkbench workbench, EffectHandle provided) : IDisposable
     {

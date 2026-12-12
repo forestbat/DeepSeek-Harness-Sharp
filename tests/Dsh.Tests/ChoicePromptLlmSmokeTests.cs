@@ -223,7 +223,6 @@ public sealed class ChoicePromptLlmSmokeTests
             Assert.True(!Path.IsPathRooted(relative) && relative != ".." && !relative.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal),
                 "The QA configuration template must be inside this worktree, never the personal home.");
             Assert.Equal(Path.GetFullPath(qa!), template.Root);
-            Assert.Equal(template.Root, PtyDaemonPaths.DefaultRoot());
             Assert.True(File.Exists(Path.Combine(template.Root, "settings.yaml")), "The isolated QA template requires real settings.yaml.");
             var settings = HarnessSettings.Load(template);
             var route = settings.ResolveDefaultModel()
@@ -236,10 +235,8 @@ public sealed class ChoicePromptLlmSmokeTests
             {
                 await tui.WaitForScreenAsync(screen => screen.IsAlternateScreen && Input(screen) == ">",
                     "The real default dsharp TUI did not reach its empty input.", TimeSpan.FromSeconds(150));
-                var resident = Assert.Single(await PtyDaemonClient.ListAsync(TestContext.Current.CancellationToken), tui.Owns);
-                Assert.True(resident.WantsMouse, "The real default TUI must be a mouse-enabled daemon session, not a direct TUI.");
-                Assert.Equal("Running", resident.Status);
-                Assert.True(tui.Screen.SgrMouse, "The proxy did not enable real SGR mouse reporting.");
+                // TUI 就在这个 pty 里直接跑: 它自己打开 SGR 鼠标上报, 不再有 proxy/daemon 中转。
+                Assert.True(tui.Screen.SgrMouse, "The TUI did not enable real SGR mouse reporting.");
                 var instruction = $$"""
                     Call the actual ask_user_question tool exactly once with the following question data.
                     Preserve the supplied ids, headings, option labels, values, flags and descriptions.
@@ -353,8 +350,7 @@ public sealed class ChoicePromptLlmSmokeTests
             Assert.Equal(0, terminal.Session.ExitCode);
             await WaitAsync(() => !terminal.ReadTerminalScreen().IsAlternateScreen, TimeSpan.FromSeconds(10),
                 "Normal exit did not restore the outer PTY's main screen.");
-            var owned = (await PtyDaemonClient.ListAsync(TestContext.Current.CancellationToken)).Where(Owns);
-            Assert.DoesNotContain(owned, session => session.Status == "Running");
+            Assert.NotEqual(PtySessionStatus.Running, terminal.Session.Status);
             _exited = true;
         }
 
@@ -373,8 +369,6 @@ public sealed class ChoicePromptLlmSmokeTests
             Assert.Fail(failure); // Do not dump private configuration, model traffic or raw terminal output.
         }
 
-        private bool Owns(PtyDaemonSessionDto session)
-            => string.Equals(session.Home, terminal.Home, StringComparison.OrdinalIgnoreCase);
 
         public async ValueTask DisposeAsync()
         {
@@ -382,14 +376,7 @@ public sealed class ChoicePromptLlmSmokeTests
             _persistence.Dispose();
             try
             {
-                // Never kill the shared QA daemon or another terminal; match the structured Home field.
-                // Use an independent budget so failed/cancelled tests still reap their resident TUI.
-                using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-                var sessions = (await PtyDaemonClient.ListAsync(cleanup.Token)).Where(Owns).ToArray();
-                foreach (var session in sessions.Where(session => session.Status == "Running"))
-                    await PtyDaemonClient.KillAsync(session.Id, cleanup.Token);
-                var remaining = (await PtyDaemonClient.ListAsync(cleanup.Token)).Where(Owns);
-                Assert.DoesNotContain(remaining, session => session.Status == "Running");
+                // 终端就在本进程的 PtyHost 里: 收尾只针对这一份, 不会碰到别人正在跑的会话。
                 if (_exited) Assert.NotEqual(PtySessionStatus.Running, terminal.Session.Status);
             }
             finally
@@ -400,3 +387,7 @@ public sealed class ChoicePromptLlmSmokeTests
         }
     }
 }
+
+
+
+

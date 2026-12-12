@@ -53,6 +53,14 @@ internal sealed class HostSessionEditingMethods(
         return await backend.ListSubagentsAsync(request.SessionId, cancellationToken).ConfigureAwait(false);
     }
 
+    /** 会话检索查的是整库: 没有单会话的 cwd 可判, 按 Agent 能力授权即可。 */
+    public async Task<IReadOnlyList<RemoteSessionSearchHit>> SearchSessionsAsync(RemoteSessionSearchRequest request, CancellationToken cancellationToken)
+    {
+        _ = authorize(new(HostShareCapabilities.Agent));
+        return await backend.SearchSessionsAsync(request.Query, request.Limit, cancellationToken).ConfigureAwait(false);
+    }
+
     private void AuthorizeSession(string sessionId)
         => _ = authorize(new(HostShareCapabilities.Agent, SessionCwd: sessionCwdLookup(sessionId) ?? ""));
 }
+

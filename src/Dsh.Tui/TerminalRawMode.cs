@@ -128,8 +128,8 @@ public sealed class TerminalRawMode : IDisposable
     }
 
     /**
-     * 鼠标上报开关序列: 只有拥有用户终端的进程才应发出。常驻会话的终端是 daemon 的 ConPTY,
-     * 发出会经 daemon 泄到用户终端、与 proxy 重复, 因此由 emitMouseReports 单独控制。
+     * 鼠标上报开关序列: TUI 拥有用户终端, 所以由它发出; 被别处订阅的终端不应重复发出,
+     * 因此由 emitMouseReports 单独控制。
      */
     internal static string MouseReportEnableSequenceFor(bool enableMouse, bool emitMouseReports)
         => enableMouse && emitMouseReports ? MouseEnableSequence : "";
@@ -214,11 +214,11 @@ public sealed class TerminalRawMode : IDisposable
                 WriteSequence(BracketedPasteEnableSequence + ScreenEnterSequence);
                 return Track(new TerminalRawMode(true, restoreTreatControlCAsInput: restoreTreatControlCAsInput));
             }
+            // 打开 VTI: 鼠标、修饰键、括号粘贴都以 VT 序列进到本进程的字节流, 由 StandardInputReader 统一解析。
+            // 不开 VTI 时 ConPTY 会把鼠标报文学成 MOUSE_EVENT 记录并只把负载字节漏进字节流(实测会当成文本打进输入行)。
             var mode = (original
-                & ~(EnableProcessedInput | EnableLineInput | EnableEchoInput | EnableQuickEditMode | EnableVirtualTerminalInput))
-                | EnableExtendedFlags;
-            if (enableMouse)
-                mode |= EnableMouseInput;
+                & ~(EnableProcessedInput | EnableLineInput | EnableEchoInput | EnableQuickEditMode | EnableMouseInput))
+                | EnableExtendedFlags | EnableVirtualTerminalInput;
             if (!SetConsoleMode(handle, mode))
             {
                 WriteSequence(BracketedPasteEnableSequence + ScreenEnterSequence);
@@ -349,3 +349,5 @@ public sealed class TerminalRawMode : IDisposable
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool FlushConsoleInputBuffer(nint hConsoleInput);
 }
+
+

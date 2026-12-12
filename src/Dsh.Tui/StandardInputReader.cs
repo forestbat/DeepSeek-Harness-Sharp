@@ -1,17 +1,18 @@
 using System.Net.Sockets;
+using Dsh.Pty;
 using System.Threading.Channels;
 
 namespace Dsh.Tui;
 
 /**
- * 常驻 TUI 的输入旁路读取器: 键盘/粘贴字节来自 daemon(代理或窗口送进来的终端原始字节), 与 Unix 的 fd 0 走同一个
+ * 标准输入的原始字节读取器: 键盘/粘贴字节直接来自本进程的终端, 与 Unix 的 fd 0 走同一个
  * TerminalInputParser, 因此 ESC[200~ 粘贴、CSI-u / modifyOtherKeys 修饰键、中文标点都是同一条解码路径。
  *
  * 为什么不读控制台记录: 记录是从终端字节翻译出来的二手形态, 实测这条路上中文引号/省略号这类东亚歧义标点、
  * 带修饰键的按键编码与括号粘贴标记都无法完整到达(表现就是"标点打不进去""Shift+Enter 没反应""多行粘贴变多条消息")。
  * 鼠标仍由代理注入控制台记录, 所以记录这一路只取鼠标事件。
  */
-internal sealed class DaemonInputReader : ITerminalInputSource
+internal sealed class StandardInputReader : ITerminalInputSource
 {
     /** 挂起的孤立 ESC 等这么久没有后续字节就当用户按了 Esc。 */
     private const int EscapeFlushMilliseconds = 30;
@@ -24,13 +25,15 @@ internal sealed class DaemonInputReader : ITerminalInputSource
     private readonly Stream _bytes;
     private readonly WindowsConsoleInputReader? _records;
     private readonly TerminalInputParser _parser = new();
+    private readonly MouseReportParser _mouse = new();
+    private readonly List<PtyMouseEvent> _mouseEvents = [];
     private readonly Channel<TerminalInputEvent> _ready = Channel.CreateUnbounded<TerminalInputEvent>();
     private readonly ManualResetEvent _signal = new(false);
     private readonly CancellationTokenSource _stop = new();
     private bool _wakePending;
     private bool _disposed;
 
-    internal DaemonInputReader(Stream bytes, WindowsConsoleInputReader? records)
+    internal StandardInputReader(Stream bytes, WindowsConsoleInputReader? records)
     {
         _bytes = bytes;
         _records = records;
@@ -45,47 +48,23 @@ internal sealed class DaemonInputReader : ITerminalInputSource
     public bool DecodesEscapeSequences => true;
 
     /**
-     * 给常驻 TUI 挂上输入旁路; 拿不到(不是 daemon 托管的会话, 或 daemon 版本不认识这条路)时返回 false,
-     * 调用方退回平台默认输入源。鼠标那一路尽力而为: 建不出来只影响鼠标, 键盘与粘贴照常。
+     * 从本进程的标准输入取终端原始字节。
+     * 这条路上 ESC[200~ 粘贴、CSI-u / modifyOtherKeys 修饰键、中文标点与鼠标报文都走同一个 TerminalInputParser,
+     * 与 Unix 的 fd 0 完全一致; 控制台记录只补鼠标(Win32 记录里的键无法完整表达修饰键与括号粘贴)。
      */
-    internal static bool TryOpen(out DaemonInputReader? reader, out string reason)
+    internal static StandardInputReader? TryOpen(out string reason)
     {
-        reader = null;
-        var sessionId = Environment.GetEnvironmentVariable(PtySessionProtocol.SessionVariable);
-        if (string.IsNullOrEmpty(sessionId))
-        {
-            reason = $"{PtySessionProtocol.SessionVariable} is not set (not a daemon-hosted session)";
-            return false;
-        }
-
-        Stream channel;
         try
         {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-            channel = PtyDaemonClient.OpenInputChannelAsync(sessionId, timeout.Token).GetAwaiter().GetResult();
+            // 只用终端原始字节: 控制台记录里的键无法完整表达修饰键与括号粘贴, 鼠标也由 MouseReportParser 从字节里还原。
+            reason = "";
+            return new StandardInputReader(Console.OpenStandardInput(), records: null);
         }
         catch (Exception error)
         {
             reason = $"{error.GetType().Name}: {error.Message}";
-            return false;
+            return null;
         }
-
-        WindowsConsoleInputReader? records = null;
-        if (OperatingSystem.IsWindows())
-        {
-            try
-            {
-                records = WindowsConsoleInputReader.TryCreate();
-            }
-            catch (Exception)
-            {
-                records = null;
-            }
-        }
-
-        reader = new DaemonInputReader(channel, records);
-        reason = "";
-        return true;
     }
 
     public TerminalInputEvent? Read(int timeoutMs)
@@ -172,11 +151,27 @@ internal sealed class DaemonInputReader : ITerminalInputSource
                 return;
             }
 
-            _parser.Append(buffer.AsSpan(0, read));
+            // 先整条识别鼠标报文: 报文里的字节一个都不许落成"键入文本", 认出来的还原成鼠标事件。
+            var rest = _mouse.Push(buffer.AsSpan(0, read), _mouseEvents);
+            foreach (var mouse in _mouseEvents)
+                Publish(TerminalInputEvent.FromMouse(FromPtyMouse(mouse)));
+            _mouseEvents.Clear();
+            if (rest.Length > 0)
+                _parser.Append(rest);
             while (_parser.TryParse(out var input))
                 Publish(input);
         }
     }
+
+    /** Win32 位域 → 界面事件: 低 16 位是按键状态(bit0 左键), MOUSE_MOVED 表示拖动。 */
+    private static TerminalMouseEvent FromPtyMouse(PtyMouseEvent mouse)
+    {
+        var button = (int)(mouse.ButtonState & 0xFFFF);
+        return new TerminalMouseEvent(mouse.X, mouse.Y, button & 0x0F, Pressed: button != 0, IsMove: (mouse.EventFlags & MouseMovedFlag) != 0);
+    }
+
+    /** Win32 MOUSE_EVENT_FLAGS 里的 MOUSE_MOVED。 */
+    private const uint MouseMovedFlag = 0x0001;
 
     /** 孤立 ESC 在读超时后当按键交出: 那说明后续字节没有跟上, 用户按的就是 Esc。 */
     private void FlushPendingEscape()
@@ -219,4 +214,8 @@ internal sealed class DaemonInputReader : ITerminalInputSource
         _signal.Set();
     }
 }
+
+
+
+
 

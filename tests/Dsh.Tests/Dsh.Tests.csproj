@@ -140,6 +140,10 @@
     <ProjectReference Update="..\..\src\Dsh.Plugins.Generator\Dsh.Plugins.Generator.csproj" ReferenceOutputAssembly="true" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Remove="HistoryLaneProbe.cs" />
+  </ItemGroup>
+
   <!-- Keep the child executable's complete runtime closure separate from the test host's shared-framework dependencies. -->
   <Target Name="CopyMcpResourceServerRuntime" AfterTargets="Build">
     <ItemGroup>
