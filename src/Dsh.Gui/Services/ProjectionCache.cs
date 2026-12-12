@@ -21,6 +21,9 @@ public sealed class ProjectionCache(string root)
     public const string DirectoryName = "projection-cache";
 
     private static readonly SemaphoreSlim Gate = new(1, 1);
+    private static readonly Lock TicketSync = new();
+    private static readonly Dictionary<string, long> LatestTickets = new(StringComparer.Ordinal);
+    private static long _nextTicket;
 
     public string Root { get; } = root;
 
@@ -85,6 +88,13 @@ public sealed class ProjectionCache(string root)
         if (!snapshot.Contiguous || snapshot.NextSeq > snapshot.TotalEvents)
             return;
         var path = PathFor(machine, sessionId);
+        var key = TicketKey(path);
+        long ticket;
+        lock (TicketSync)
+        {
+            ticket = ++_nextTicket;
+            LatestTickets[key] = ticket;
+        }
         byte[] bytes;
         try
         {
@@ -96,11 +106,15 @@ public sealed class ProjectionCache(string root)
         {
             return;
         }
+        if (IsSuperseded(key, ticket))
+            return;
         await Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var temp = $"{path}.{Guid.NewGuid():N}.tmp";
         try
         {
+            if (IsSuperseded(key, ticket))
+                return;
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            var temp = $"{path}.{Guid.NewGuid():N}.tmp";
             await File.WriteAllBytesAsync(temp, bytes, cancellationToken).ConfigureAwait(false);
             File.Move(temp, path, overwrite: true);
         }
@@ -110,6 +124,8 @@ public sealed class ProjectionCache(string root)
         }
         finally
         {
+            if (File.Exists(temp))
+                File.Delete(temp);
             Gate.Release();
         }
     }
@@ -120,12 +136,24 @@ public sealed class ProjectionCache(string root)
         try
         {
             var path = PathFor(machine, sessionId);
+            var key = TicketKey(path);
+            lock (TicketSync)
+                LatestTickets[key] = ++_nextTicket;
             if (File.Exists(path))
                 File.Delete(path);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
         }
+    }
+
+    private static string TicketKey(string path)
+        => OperatingSystem.IsWindows() ? Path.GetFullPath(path).ToUpperInvariant() : Path.GetFullPath(path);
+
+    private static bool IsSuperseded(string key, long ticket)
+    {
+        lock (TicketSync)
+            return LatestTickets.TryGetValue(key, out var latest) && latest != ticket;
     }
 
     public string PathFor(string machine, string sessionId)
