@@ -164,6 +164,8 @@ public sealed class SessionQueryTests
 
         public SessionId Id => Session.Id;
 
+        public AgentId AgentId => Session.Header.AgentId ?? AgentId.FromSession(Id);
+
         public Session Session { get; }
 
         public ScopeKey ScopeKey { get; } = new();

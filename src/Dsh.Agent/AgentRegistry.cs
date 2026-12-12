@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Collections.Immutable;
 using System.Diagnostics;
 using Dsh.Runtime;
 using Dsh.Llm;
@@ -12,12 +14,33 @@ public sealed record CreateAgentOptions(
     string? AgentPreset = null,
     IReadOnlyList<SessionEvent>? Seed = null,
     long? InheritedEventCount = null,
-    Action<Context>? Setup = null);
+    Action<Context>? Setup = null,
+    AgentId? AgentId = null,
+    int? DelegationDepth = null)
+{
+    public CreateAgentOptions(
+        SessionId? SessionId,
+        string? Cwd,
+        AgentOptions? AgentOptions,
+        string? AgentPreset,
+        IReadOnlyList<SessionEvent>? Seed,
+        long? InheritedEventCount,
+        Action<Context>? Setup)
+        : this(SessionId, Cwd, AgentOptions, AgentPreset, Seed, InheritedEventCount, Setup, null, null) { }
+}
 
 public sealed record ResumeAgentOptions(
     SessionId SessionId,
     AgentOptions? AgentOptions = null,
-    Action<Context>? Setup = null);
+    Action<Context>? Setup = null,
+    AgentId? AgentId = null)
+{
+    public ResumeAgentOptions(
+        SessionId SessionId,
+        AgentOptions? AgentOptions,
+        Action<Context>? Setup)
+        : this(SessionId, AgentOptions, Setup, null) { }
+}
 
 public sealed record AgentHandle(IAgent Agent, IDisposable Dispose);
 
@@ -30,8 +53,11 @@ public sealed class AgentRegistry(Context ctx) : Service(ctx, ServiceName)
 
     private static readonly AsyncLocal<IAgent?> InitiatorSlot = new();
 
-    private readonly Dictionary<SessionId, IAgent> _agents = [];
-    private readonly Dictionary<SessionId, IAgent> _owners = [];
+    private readonly Lock _gate = new();
+    private readonly ConcurrentDictionary<SessionId, IAgent> _agents = [];
+    private readonly ConcurrentDictionary<SessionId, IAgent> _owners = [];
+    private readonly ConcurrentDictionary<AgentId, ImmutableArray<IAgent>> _byAgent = [];
+    private IAgent[] _orderedAgents = [];
     private AgentLoop? _factory;
 
     public IAgent? CurrentInitiator() => InitiatorSlot.Value;
@@ -107,31 +133,86 @@ public sealed class AgentRegistry(Context ctx) : Service(ctx, ServiceName)
 
     public void Enter(IAgent agent, IAgent? owner)
     {
-        if (_agents.ContainsKey(agent.Id))
-            throw new InvalidOperationException($"agent \"{agent.Id}\" is already registered");
-        _agents[agent.Id] = agent;
-        if (owner is not null)
-            _owners[agent.Id] = owner;
+        lock (_gate)
+        {
+            if (!_agents.TryAdd(agent.Id, agent))
+                throw new InvalidOperationException($"agent \"{agent.Id}\" is already registered");
+            if (owner is not null)
+                _owners[agent.Id] = owner;
+            _byAgent.AddOrUpdate(
+                agent.AgentId,
+                static (_, added) => [added],
+                static (_, existing, added) => existing.Add(added),
+                agent);
+            Volatile.Write(ref _orderedAgents, [.. _orderedAgents, agent]);
+        }
         Ctx.Emit(new AgentCreatedNotification(agent));
     }
 
-    public IAgent? Get(SessionId id) => _agents.TryGetValue(id, out var agent) ? agent : null;
+    public IAgent? Get(SessionId id)
+        => _agents.GetValueOrDefault(id);
 
-    public IReadOnlyList<IAgent> List() => _agents.Values.ToList();
+    public IAgent? GetByAgent(AgentId agentId)
+        => _byAgent.TryGetValue(agentId, out var list) && list.Length > 0 ? list[^1] : null;
+
+    public IReadOnlyList<IAgent> ListByAgent(AgentId agentId)
+        => _byAgent.TryGetValue(agentId, out var list) ? list : [];
+
+    public IReadOnlyList<IAgent> List()
+        => Volatile.Read(ref _orderedAgents);
 
     public void Remove(SessionId id) => Unregister(id);
 
-    public bool IsOwnedBy(SessionId id, IAgent owner) => _owners.TryGetValue(id, out var existing) && ReferenceEquals(existing, owner);
+    public bool IsOwnedBy(SessionId id, IAgent owner)
+        => _owners.TryGetValue(id, out var existing) && ReferenceEquals(existing, owner);
 
-    public IReadOnlyList<IAgent> Roots() => _agents.Values.Where(agent => !_owners.ContainsKey(agent.Id)).ToList();
+    public IReadOnlyList<IAgent> Roots()
+        => [.. Volatile.Read(ref _orderedAgents).Where(agent => !_owners.ContainsKey(agent.Id))];
 
     private void Unregister(SessionId id)
     {
-        if (_agents.Remove(id, out var agent))
+        IAgent? agent;
+        lock (_gate)
         {
-            _owners.Remove(id);
-            Ctx.Emit(new AgentDisposedNotification(agent));
+            if (!_agents.TryRemove(id, out agent))
+                return;
+            _owners.TryRemove(id, out _);
+            if (_byAgent.TryGetValue(agent.AgentId, out var list))
+            {
+                var updated = list.Remove(agent);
+                if (updated.IsEmpty)
+                    _byAgent.TryRemove(agent.AgentId, out _);
+                else
+                    _byAgent[agent.AgentId] = updated;
+            }
+            var current = _orderedAgents;
+            var removeIndex = -1;
+            for (var index = 0; index < current.Length; index++)
+            {
+                if (ReferenceEquals(current[index], agent))
+                {
+                    removeIndex = index;
+                    break;
+                }
+            }
+            if (removeIndex >= 0)
+            {
+                if (current.Length == 1)
+                {
+                    Volatile.Write(ref _orderedAgents, []);
+                }
+                else
+                {
+                    var next = new IAgent[current.Length - 1];
+                    if (removeIndex > 0)
+                        Array.Copy(current, 0, next, 0, removeIndex);
+                    if (removeIndex + 1 < current.Length)
+                        Array.Copy(current, removeIndex + 1, next, removeIndex, current.Length - removeIndex - 1);
+                    Volatile.Write(ref _orderedAgents, next);
+                }
+            }
         }
+        Ctx.Emit(new AgentDisposedNotification(agent));
     }
 
     private sealed class FactoryRegistration(Action dispose) : IDisposable

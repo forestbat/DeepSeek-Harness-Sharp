@@ -26,6 +26,8 @@ public static class HostProtocol
 
     public const string PendingBroadcastCapability = "pending.broadcast";
     public const string SessionRegistryCapability = "sessions.registry";
+    public const string MessageCorrelationCapability = "sessions.messageId";
+    public const string SessionOptionsCapability = "sessions.createOptions";
 
     /** 宿主能被客户端请求退出(重启宿主用): 客户端据此决定要不要显示"重启宿主"。 */
     public const string LifecycleCapability = "host.lifecycle";
@@ -480,6 +482,8 @@ public static class HostProtocolCatalog
             ["PendingBroadcast"] = HostProtocol.PendingBroadcastCapability,
             ["DecisionCancellation"] = DecisionProtocol.Capability,
             ["SessionRegistry"] = HostProtocol.SessionRegistryCapability,
+            ["SessionMessageCorrelation"] = HostProtocol.MessageCorrelationCapability,
+            ["SessionCreateOptions"] = HostProtocol.SessionOptionsCapability,
             ["Pty"] = PtyProtocol.Capability,
             ["PtyResize"] = PtyProtocol.ResizeCapability,
             ["AgentSessions"] = AgentProtocol.Capability,

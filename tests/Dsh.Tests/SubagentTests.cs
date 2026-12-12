@@ -961,7 +961,8 @@ public class SubagentTests
 
         inbox.Clear(BackgroundResultNotice.IsNotice);
 
-        var kept = Assert.Single(inbox.NextTurn);
+        var kept = Assert.Single(inbox.SnapshotPending());
+        Assert.Equal(1, inbox.NextTurnCount);
         Assert.True(BackgroundResultNotice.IsNotice(kept));
     }
 
@@ -971,7 +972,7 @@ public class SubagentTests
         var deadline = DateTimeOffset.UtcNow + RunCompletionTimeout;
         while (DateTimeOffset.UtcNow < deadline)
         {
-            if (agent.Inbox.NextTurn.Concat(agent.Inbox.NextStep).FirstOrDefault(BackgroundResultNotice.IsNotice) is { } queued)
+            if (agent.Inbox.FindFirstPending(static message => BackgroundResultNotice.IsNotice(message) ? message : null) is { } queued)
                 return queued;
             if (agent.Session.SnapshotEvents()
                     .Select(sessionEvent => sessionEvent.Data)
