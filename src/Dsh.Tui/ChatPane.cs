@@ -1049,9 +1049,9 @@ public sealed class ChatPane : ITuiPane
             ProcessSessionEvent(sessionEvent, replay: true);
         // 还在 inbox 里排队、尚未被回合取用的消息不是事件, 回放不会画出来; 这里按当前排队状态补上,
         // 否则切走会话再切回来, 用户会以为自己那条提示丢了。
-        if (Agent is AgentLoopAgent loop)
+        if (Agent is AgentLoopAgent loop && loop.Inbox.HasPending)
         {
-            foreach (var queued in loop.Inbox.NextTurn.Concat(loop.Inbox.NextStep))
+            foreach (var queued in loop.Inbox.SnapshotPending())
                 Renderer.AppendQueuedUserMessage(queued);
         }
         if (keepAnchor)

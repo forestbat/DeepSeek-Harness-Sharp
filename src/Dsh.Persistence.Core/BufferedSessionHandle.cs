@@ -48,6 +48,29 @@ internal abstract class BufferedSessionHandle : ISessionHandle, ISessionSequence
     public Func<long, IReadOnlyList<SessionEvent>>? RebaseSource { get; set; }
     public ISessionSequencer? Sequencer => Access == SessionAccess.Write ? this : null;
     public long DurableCount => _durableCursor;
+    internal long ExpectedNextSeq
+    {
+        get
+        {
+            lock (_gate)
+                return _cursor;
+        }
+    }
+
+    internal bool HasAccepted(SessionEvent evt)
+    {
+        lock (_gate)
+        {
+            if (evt.Seq < _durableCursor)
+                return true;
+            foreach (var buffered in _buffered)
+            {
+                if (ReferenceEquals(buffered, evt))
+                    return true;
+            }
+            return false;
+        }
+    }
 
     /** 缓冲里攒到这么多条就先落盘(字节预算由各后端的帧切分自己管)。 */
     protected abstract int MaxBufferedEvents { get; }
@@ -271,6 +294,22 @@ internal abstract class BufferedSessionHandle : ISessionHandle, ISessionSequence
             AssertOpen("number events");
             return NextSeqLocked();
         }
+    }
+
+    public void SyncMinNextSeq(long minNextSeq)
+    {
+        if (Access != SessionAccess.Write)
+            return;
+        lock (_gate)
+            _issued = Math.Max(_issued, minNextSeq);
+    }
+
+    protected long Issued => _issued;
+
+    protected long AdvanceIssued(long nextSeq)
+    {
+        _issued = Math.Max(_issued, nextSeq + 1);
+        return nextSeq;
     }
 
     /** 发号实现: 默认按内存计数器; 需要写票的后端覆盖它。 */
