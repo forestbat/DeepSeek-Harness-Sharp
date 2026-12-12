@@ -36,7 +36,7 @@ public sealed class GuiHistoryPagingTests
     {
         await using var host = await HarnessHostFixture.CreateAsync(
             "pg", TestContext.Current.CancellationToken,
-            hiddenCapabilities: [HostProtocol.LogSliceCapability],
+            hiddenCapabilities: [HostProtocol.LogSliceCapability, HostProtocol.LogChunkCapability],
             snapshotPageBytes: pageBytes);
         var session = host.Environment.Agent.Session;
         var id = session.Id.Value;

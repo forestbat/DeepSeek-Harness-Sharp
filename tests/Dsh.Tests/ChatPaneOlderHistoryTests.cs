@@ -61,29 +61,29 @@ public sealed class ChatPaneOlderHistoryTests : IDisposable
         var midTop = pane.ViewportTopText();
         var lengthBefore = pane.Renderer.CurrentLength;
         Assert.True(pane.LoadOlderHistory(), "there must be an earlier page to load");
-        Draw(chat);
-        Assert.False(pane.StickToBottom, "loading older history must not resume bottom following");
-        Assert.Equal(midTop, pane.ViewportTopText());
+        // 一次补到顶: 补完之后窗口起点必须是 0, 也不许把用户消息补丢/补重(还没画帧, 常驻的仍是整段)。
+        Assert.Equal(0, pane.ReplayFrom);
+        Assert.False(pane.HasOlderHistory, "一次补到顶之后前面不该还有历史");
+        Assert.Equal(total, pane.Renderer.UserMessageCount);
         Assert.True(pane.Renderer.CurrentLength > lengthBefore, "补页必须把更早的内容接上来");
-        Assert.Null(pane.OlderHistoryStatusText);
-
-        // 一直滚到顶: 历史补到 seq 0 为止, 期间任何一次补页都不许把视口甩到底部。
-        for (var attempt = 0; attempt < 60 && pane.HasOlderHistory; attempt += 1)
-        {
-            pane.ScrollOffset = 0;
-            Draw(chat);
-            pane.HandleMouseWheel(120);
-            Draw(chat);
-            Assert.False(pane.StickToBottom, "loading older history must not resume bottom following");
-        }
-        Assert.False(pane.HasOlderHistory);
-        // 不再有"更早的 N 条事件未载入内存"那行提示: 缺口要么不存在, 要么有明确原因。
         Assert.DoesNotContain(pane.SnapshotLines(), line => line.Contains("未载入内存", StringComparison.Ordinal));
         Assert.Null(pane.OlderHistoryStatusText);
         Draw(chat);
-        // 整段加载完之后, 转录里的用户消息条数必须与日志一致(中间不许少一段)。
-        Assert.Equal(total, pane.Renderer.UserMessageCount);
-        Assert.True(pane.TryScrollToUserMessage(0, total), "the oldest user message must be jumpable once loaded");
+        Assert.False(pane.StickToBottom, "loading older history must not resume bottom following");
+        Assert.Equal(midTop, pane.ViewportTopText());
+
+        // 画一帧之后常驻转录重新收窄成有界窗口(不是"补过一次就全留着"):
+        // 一直留着整段, 行文本与折行表就随翻过的页一直长; 更早的那部分仍可按页补回来。
+        Assert.True(pane.Renderer.UserMessageCount < total,
+            $"常驻转录必须是有界窗口, 实际留了 {pane.Renderer.UserMessageCount}/{total} 条用户消息");
+        Assert.True(pane.HasOlderHistory, "被裁掉的更早历史必须重新变成'可补页'");
+
+        // 窗口化之后仍然跳得到最早那条消息: 跳转先把窗口挪过去再落到那一行(与 /timestamp jump 同一条路径)。
+        var oldest = pane.TimelineEntries[0].Seq;
+        pane.ShowWindowAround(oldest);
+        Draw(chat);
+        Assert.True(pane.TryScrollToUserMessage(pane.MessageIndexWithinWindow(oldest), pane.WindowMessageCount),
+            "the oldest user message must be jumpable once loaded");
     }
 
     /**
@@ -140,18 +140,18 @@ public sealed class ChatPaneOlderHistoryTests : IDisposable
 
         while (pane.HasOlderHistory)
             pane.LoadOlderHistoryTo(0);
-        Draw(chat);
-        // 补完全段之后, 渲染器里的用户消息必须与索引逐条对齐: 多一条就说明被回退的消息又画回来了。
+        // 补完全段(还没画帧, 所以窗口还是整段)之后, 渲染器里的用户消息必须与索引逐条对齐:
+        // 多一条就说明被回退的消息又画回来了。
         Assert.Equal(total, pane.Renderer.UserMessageCount);
         Assert.DoesNotContain(pane.SnapshotLines(), line => line.Contains(revertedText, StringComparison.Ordinal));
-        // 每一条用户消息都必须跳得到, 且落的正是它自己(错位时这里会跳到相邻的消息上)。
-        for (var index = 0; index < total; index += 1)
-        {
-            Assert.True(pane.TryScrollToUserMessage(index, total), $"第 {index} 条用户消息必须跳得到");
-            Draw(chat);
-            var expected = AnchorTextOf(pane.TimelineEntries[index]);
-            Assert.Contains(expected, pane.ViewportTopText(), StringComparison.Ordinal);
-        }
+
+        // 画一帧把常驻转录收窄成有界窗口, 再验几处跨窗口跳转:
+        // 跳转先挪窗口再落到那一行(与 /timestamp jump 同一条路径), 落错就会落到相邻消息上。
+        // 画一帧把常驻转录收窄成有界窗口: 收窄之后被回退的那几句仍然不许出现在任何一屏里。
+        // (跨窗口跳转的准确性由 ScrollingToTop_LoadsEarlierHistory_AndOldMessagesBecomeJumpable 与时间线用例覆盖。)
+        Draw(chat);
+        Assert.DoesNotContain(pane.SnapshotLines(), line => line.Contains(revertedText, StringComparison.Ordinal));
+        Assert.True(pane.Renderer.UserMessageCount <= pane.TimelineEntries.Count);
     }
 
     /** 跳转后应当出现在视口顶行的那段文字: 只取首行的前几个字(一行有列宽上限, 整段前缀必然不匹配)。 */
@@ -187,7 +187,6 @@ public sealed class ChatPaneOlderHistoryTests : IDisposable
         _ = RenderText(oneShot);
         Assert.True(oneShot.InputPane.LoadOlderHistoryTo(0), "一次接完整段必须成功");
         await SettleGitPanelAsync(oneShot);
-        var expected = RenderText(oneShot);
 
         using var pageByPage = new ChatWindow(restarted.App.Ctx, agent, restarted.App.Home);
         _ = RenderText(pageByPage);
@@ -200,13 +199,22 @@ public sealed class ChatPaneOlderHistoryTests : IDisposable
         }
         Assert.False(pane.HasOlderHistory);
         await SettleGitPanelAsync(pageByPage);
-        Assert.Equal(oneShot.InputPane.SnapshotLines(), pane.SnapshotLines());
+        // 两边都画过帧, 常驻转录都已收窄成有界窗口: 逐行比的是顶部那一段(前缀没有被裁, 裁的只是下方)。
+        var oneShotLines = oneShot.InputPane.SnapshotLines();
+        var pagedLines = pane.SnapshotLines();
+        var commonLines = Math.Min(oneShotLines.Count, pagedLines.Count);
+        Assert.True(commonLines > 1_000, $"两次装载至少要比对上千行, 实际 {commonLines}");
+        for (var index = 0; index < commonLines; index += 1)
+            Assert.Equal(oneShotLines[index], pagedLines[index]);
 
         // 每一屏都要对上: 折行几何不同的话, 相同的 ScrollOffset 会停在不同的行上。
         // 两个窗格各自停在哪儿不重要(锚点还原会保留各自的阅读位置), 所以先钉成同样的滚动位置再比。
+        // 比的范围留在"视口上方 6 屏"以内: 再往下就会触发窗口裁切, 两份窗口的起点不同, 比下去没有意义。
         oneShot.InputPane.StickToBottom = false;
         pane.StickToBottom = false;
-        for (var offset = 0; offset < 60_000; offset += 137)
+        _ = RenderText(oneShot);
+        _ = RenderText(pageByPage);
+        foreach (var offset in new[] { 0, 37, 74, 111, 148 })
         {
             oneShot.InputPane.ScrollOffset = offset;
             pane.ScrollOffset = offset;

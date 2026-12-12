@@ -79,6 +79,9 @@ public sealed class TuiHistoryAcceptanceTests
         {
             try
             {
+                await Console.Out.WriteLineAsync(
+                    $"pick {pick.Id} ({pick.Megabytes}MB) turns={pick.Turns}",
+                    TestContext.Current.CancellationToken);
                 var row = await ValidateAsync(root, pick, random);
                 if (row is null)
                 {
@@ -142,22 +145,26 @@ public sealed class TuiHistoryAcceptanceTests
             Assert.True(agent.Session.ResidentFrom > 0,
                 $"{pick.Id}: {eventsTotal} 条事件必须窗口化恢复, 实际 residentFrom={agent.Session.ResidentFrom}");
 
-        // ---- 1) 打开后一直滚到顶: 必须真的到顶, 且视口不被甩到底部 ----
+        // ---- 1) 一直补页到顶: 必须真的到顶, 且视口不被甩到底部 ----
         using var chat = new ChatWindow(windowed.App.Ctx, agent, windowed.App.Home);
         var pane = chat.InputPane;
         Draw(chat);
         var topCheck = Stopwatch.StartNew();
+        // 这里压的是"整段补到顶"( /timestamp 跳转与"补到日志开头"用的同一个原语)之后视口还在原处;
+        // 逐屏按键走到顶由 `TuiHistoryScrollToEndsTests` 覆盖(那是用户真按 PageUp 的路径, 成本随数据线性增长)。
         var steps = 0;
-        while (pane.HasOlderHistory && steps < 400)
+        while (pane.HasOlderHistory)
         {
             var before = pane.ScrollOffset;
             pane.ScrollOffset = 0;
             Draw(chat);
-            pane.HandleMouseWheel(120);
+            Assert.True(pane.LoadOlderHistoryTo(0), $"{pick.Id}: 第 {steps + 1} 次补页没有接上更早的历史");
             Draw(chat);
             steps += 1;
             Assert.False(pane.StickToBottom, $"{pick.Id}: 第 {steps} 次补页把视口甩回了底部(之前 {before})");
             Assert.Null(pane.OlderHistoryStatusText);
+            if (steps > 1)
+                Assert.Fail($"{pick.Id}: 一次的整段补页之后不该还有更早的历史");
         }
         topCheck.Stop();
         Assert.False(pane.HasOlderHistory, $"{pick.Id}: 补了 {steps} 次仍未到顶");
@@ -169,10 +176,10 @@ public sealed class TuiHistoryAcceptanceTests
         Assert.True(pane.HistoryIndexComplete, $"{pick.Id}: 到了顶部, 时间线索引却没覆盖整段");
 
         // ---- 2) 从顶滚回底: 必须恢复贴底 ----
-        // PageDown 一次滚 10 行, 所以次数要按当前转录的实际行数算(折行后有几万行),
+        // PageDown 一次翻一屏(转录视口的高度), 所以次数按"行数 / 一屏"算(折行后有几万行),
         // 固定次数会把"还没滚到底"误判成"回不到末尾"。
         var linesToCover = pane.Renderer.LineCount + 1;
-        for (var attempt = 0; attempt < (linesToCover / 10) + 100 && !pane.StickToBottom; attempt += 1)
+        for (var attempt = 0; attempt < (linesToCover / pane.PageRows) + 100 && !pane.StickToBottom; attempt += 1)
         {
             pane.HandleKey(new ConsoleKeyInfo('\0', ConsoleKey.PageDown, false, false, false));
             Draw(chat);
@@ -245,13 +252,20 @@ public sealed class TuiHistoryAcceptanceTests
             pane.Renderer.Folds.Count,
             steps,
             topCheck.ElapsedMilliseconds,
-            agent.Session.PageFaults,
+            agent.Session.BlockReads,
             freshMessages.Count,
             jumpFailures,
             jumpTotalMs,
             1,
             20261125);
     }
+
+    /**
+     * 一次按键/滚轮最多还要按几次: 每一次要么滚动一屏、要么接上一段(一条用户消息),
+     * 所以"行数 / 一屏 + 用户消息数"就是上界 —— 用它兜住"按键没生效"的死循环, 而不是写死一个次数。
+     */
+    internal static int PressBudget(ChatPane pane)
+        => (pane.Renderer.LineCount / pane.PageRows) + pane.TimelineEntries.Count + 2;
 
     /**
      * 把窗格的时间线索引补齐到整段: 与 `/timestamp` 打开前那条后台补扫同一条路径
@@ -399,7 +413,7 @@ public sealed class TuiHistoryAcceptanceTests
     }
 
     /** 按磁盘上的原布局复制进隔离 home(目录名即项目键与会话 id, 生产代码自己解析)。 */
-    private static void Seed(HarnessHome home, string root, Pick pick)
+    internal static void Seed(HarnessHome home, string root, Pick pick)
     {
         var source = Path.Combine(root, pick.Project, pick.Id);
         var target = Path.Combine(home.SessionsPath, Path.GetFileName(pick.Project), pick.Id);
