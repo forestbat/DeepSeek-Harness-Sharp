@@ -430,14 +430,15 @@ public sealed class PluginGuiExtensibilityTests
                 var reloadResult = await hostFixture.Chat.RunAsync($"/plugins reload @test/gui-reload {v2Path}");
                 Assert.Contains("reloaded", reloadResult, StringComparison.Ordinal);
                 Assert.Contains("plugin @test/gui-reload activated", reloadResult, StringComparison.Ordinal);
-                Render(window);
+                var v2PageText = $"page:v2:{MachineSpec.LocalName}";
+                await WaitForWorkspacePageTextAsync(window, v2PageText);
 
                 Assert.Equal(AppPage.WorkspacePage, viewModel.Page);
                 Assert.Equal("plugin-inspector", viewModel.Workspace.ActivePage?.Id);
-                Assert.True(FindControlByText<TextBlock>(window.FindControl<ContentControl>("WorkspacePageHost")!, $"page:v2:{MachineSpec.LocalName}").IsEffectivelyVisible);
+                Assert.True(FindControlByText<TextBlock>(window.FindControl<ContentControl>("WorkspacePageHost")!, v2PageText).IsEffectivelyVisible);
 
                 viewModel.ShowChatCommand.Execute(null);
-                Render(window);
+                await WaitForChatBannerAsync(window, "banner:v2:kept-greeting");
                 var chatView = window.GetVisualDescendants().OfType<ChatView>().Single();
                 Assert.True(FindControlByText<TextBlock>(chatView.FindControl<ItemsControl>("PluginChatBannerHost")!, "banner:v2:kept-greeting").IsEffectivelyVisible);
 
@@ -455,6 +456,8 @@ public sealed class PluginGuiExtensibilityTests
                 await viewModel.Preferences.PluginActionCommand.ExecutionTask!;
                 Render(window);
 
+                Assert.Contains("reloaded", viewModel.Preferences.Status, StringComparison.Ordinal);
+                Assert.Contains("plugin @test/gui-reload activated", viewModel.Preferences.Status, StringComparison.Ordinal);
                 Assert.Equal("", viewModel.Preferences.PluginInput);
                 viewModel.ShowChatCommand.Execute(null);
                 // 上面去过市场页再切回来, 聊天视图可能已被重建, 而且插件重载后的横幅是异步刷新的:
@@ -718,20 +721,31 @@ public sealed class PluginGuiExtensibilityTests
         Dispatcher.UIThread.RunJobs();
     }
 
+    private static Task WaitForWorkspacePageTextAsync(Window window, string text)
+        => WaitForRenderedTextAsync(window, () => WorkspacePageTexts(window), text, "workspace page text");
+
     /** 等聊天横幅出现: 每轮都泵一下界面线程, 超时把当时看到的横幅文字一起报出来。 */
-    private static async Task WaitForChatBannerAsync(Window window, string text)
+    private static Task WaitForChatBannerAsync(Window window, string text)
+        => WaitForRenderedTextAsync(window, () => ChatBanners(window), text, "chat banner");
+
+    private static async Task WaitForRenderedTextAsync(Window window, Func<IReadOnlyList<string>> readTexts, string text, string kind)
     {
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(20);
         while (DateTime.UtcNow < deadline)
         {
             Render(window);
-            if (ChatBanners(window).Contains(text, StringComparer.Ordinal))
+            if (readTexts().Contains(text, StringComparer.Ordinal))
                 return;
             await GuiTestEnvironment.PumpAsync(Task.Delay(25));
         }
 
-        Assert.Fail($"chat banner '{text}' never appeared; banners: [{string.Join(", ", ChatBanners(window))}]");
+        Assert.Fail($"{kind} '{text}' never appeared; visible: [{string.Join(", ", readTexts())}]");
     }
+
+    private static IReadOnlyList<string> WorkspacePageTexts(Window window)
+        => [.. (window.FindControl<ContentControl>("WorkspacePageHost")?.GetVisualDescendants().OfType<TextBlock>() ?? [])
+            .Select(block => block.Text ?? string.Empty)
+            .Where(text => text.Length > 0)];
 
     private static IReadOnlyList<string> ChatBanners(Window window)
         => [.. window.GetVisualDescendants().OfType<ChatView>()

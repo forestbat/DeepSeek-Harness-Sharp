@@ -178,6 +178,18 @@ public sealed class HostPtySessions(HostSessionRegistry registry, string? harnes
         Forget(id);
         if (_lifetime.IsCancellationRequested)
             return;
+        // Wait for process reaping so ExitCode is populated before publishing Exited to clients.
+        try
+        {
+            await session.WaitForExitAsync(_lifetime.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (InvalidOperationException)
+        {
+        }
         registry.MarkExited(id, session.ExitCode);
     }
 

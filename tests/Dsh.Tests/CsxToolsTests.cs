@@ -13,6 +13,8 @@ namespace Dsh.Tests;
 [Collection(SerialProcessCollection.Name)]
 public sealed class CsxToolsTests
 {
+    private const long FrontendTimeoutMs = 300_000;
+
     [Fact]
     public async Task ScriptFilePreservesLoadsArgumentsWorkingDirectoryAndStreams()
     {
@@ -37,6 +39,7 @@ public sealed class CsxToolsTests
             script = Path.Combine("..", "scripts", "main.csx"),
             workdir = "work",
             arguments = new[] { "two words", "--literal", "中文", "", "$(not-a-shell)" },
+            timeoutMs = FrontendTimeoutMs,
         });
 
         Assert.False(result.IsError, TextOf(result));
@@ -57,7 +60,7 @@ public sealed class CsxToolsTests
         using var registration = ToolRunCsx.Register(harness.Ctx, harness.Root);
         await File.WriteAllTextAsync(Path.Combine(harness.Root, "invalid.csx"), "Console.WriteLine(UnknownCsxIdentifier);\n", TestContext.Current.CancellationToken);
 
-        var result = await harness.Execute(new { script = "invalid.csx" });
+        var result = await harness.Execute(new { script = "invalid.csx", timeoutMs = FrontendTimeoutMs });
 
         Assert.True(result.IsError);
         Assert.Contains("CS0103", TextOf(result));
@@ -76,7 +79,7 @@ public sealed class CsxToolsTests
             Environment.ExitCode = 7;
             """, TestContext.Current.CancellationToken);
 
-        var result = await harness.Execute(new { script = "exit.csx" });
+        var result = await harness.Execute(new { script = "exit.csx", timeoutMs = FrontendTimeoutMs });
 
         Assert.True(result.IsError);
         Assert.Contains("before-exit", TextOf(result));

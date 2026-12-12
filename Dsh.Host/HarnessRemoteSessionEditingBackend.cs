@@ -14,12 +14,33 @@ internal sealed class HarnessRemoteSessionEditingBackend(HarnessRemoteRuntime ru
     {
         var commands = runtime.App.Ctx.Get<CommandsService>(CommandsService.ServiceName, false);
         var execution = commands is null ? null : await commands.Execute(runtime.Require(sessionId), line).ConfigureAwait(false);
+        if (execution?.Result is CommandResult.Success result)
+        {
+            RegisterForkedSession(result.Text);
+            return new(true, result.Text, result.FollowupPrompt, true);
+        }
         return execution?.Result switch
         {
-            CommandResult.Success result => new(true, result.Text, result.FollowupPrompt, true),
-            CommandResult.Error result => new(true, result.Text, result.FollowupPrompt, false),
+            CommandResult.Error error => new(true, error.Text, error.FollowupPrompt, false),
             _ => new(false, null, null, false),
         };
+    }
+
+    private void RegisterForkedSession(string? output)
+    {
+        if (output is not { Length: > 0 })
+            return;
+        const string marker = "forked -> ";
+        var start = output.IndexOf(marker, StringComparison.Ordinal);
+        if (start < 0)
+            return;
+        var rest = output[(start + marker.Length)..];
+        var end = rest.IndexOfAny([':', ' ', '\n']);
+        var forkedId = end < 0 ? rest : rest[..end];
+        if (forkedId.Length == 0 || runtime.Persistence?.Stat(SessionId.Create(forkedId))?.Header is not { } header)
+            return;
+        runtime.Sessions.Register(new RemoteSessionSummary(
+            header.Id.Value, header.Cwd ?? "", HostSessionStatuses.Exited, header.CreatedAt, header.Title, null, header.CreatedAt));
     }
 
     public Task<IReadOnlyList<RemoteCommandDescriptor>> ListSessionCommandsAsync(string sessionId, CancellationToken cancellationToken)

@@ -16,16 +16,18 @@ public sealed class Plugin : IDshPlugin, IDshEntrypoint
     {
         var workbench = new GuiWorkbench();
         var provided = ctx.Provide(GuiWorkbench.ServiceName, workbench);
-        return new PluginScope(workbench, provided);
+        var flush = ctx.Provide(Dsh.Boot.HarnessPluginManager.UiFlushServiceName, (Func<CancellationToken, Task>)workbench.FlushAsync);
+        return new PluginScope(workbench, provided, flush);
     }
 
     public Task<int> RunAsync(HarnessApp app, PluginEntrypointOptions options, CancellationToken cancellationToken)
         => GuiRunner.Run(app, options.Cwd, options.ResumeSessionId, options.StartLocalHost, options.RestartLocalHost);
 
-    private sealed class PluginScope(GuiWorkbench workbench, EffectHandle provided) : IDisposable
+    private sealed class PluginScope(GuiWorkbench workbench, EffectHandle provided, EffectHandle flush) : IDisposable
     {
         public void Dispose()
         {
+            flush.Dispose();
             provided.Dispose();
             workbench.Dispose();
         }

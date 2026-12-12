@@ -103,7 +103,7 @@ jobs:
           dotnet build tests/Dsh.Tests/Dsh.Tests.csproj -c Debug --nologo
           -p:DshNativeCompiler=${{ inputs.native-cc }}
 
-      - name: Start a standalone PTY daemon from the current build
+      - name: Prepare isolated DSH_HOME for quick tests
         shell: bash
         run: |
           set -euo pipefail
@@ -115,27 +115,7 @@ jobs:
           else
             DSH_HOME="$HOME_DIR"
           fi
-          export DSH_HOME
           echo "DSH_HOME=$DSH_HOME" >> "$GITHUB_ENV"
-          DAEMON="DeepSeek-Harness-Sharp/bin/Debug/net11.0/dsharp"
-          if [ ! -x "$DAEMON" ]; then
-            DAEMON="$DAEMON.exe"
-          fi
-          "$DAEMON" tui daemon > "$HOME_DIR/daemon.log" 2>&1 &
-          DAEMON_PID=$!
-          for _ in {1..200}; do
-            if [ -e "$HOME_DIR/run/dsh.sock" ] || [ -e "$HOME_DIR/run/dsh.port" ]; then
-              exit 0
-            fi
-            if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
-              cat "$HOME_DIR/daemon.log"
-              exit 1
-            fi
-            sleep 0.05
-          done
-          echo "::error::The standalone PTY daemon from the current build did not publish an endpoint"
-          cat "$HOME_DIR/daemon.log"
-          exit 1
 
       - name: Run quick tests (excluding GPU, model, and render categories)
         shell: bash

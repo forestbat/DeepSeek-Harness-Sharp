@@ -93,14 +93,27 @@ public static class PluginInstall
         var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         if (string.Equals(Path.GetFullPath(source), Path.GetFullPath(destination), comparison))
             return;
-        if (File.Exists(destination))
+        if (!File.Exists(destination))
         {
-            if (ContentEquals(source, destination))
-                return;
-            if (!overwrite)
-                throw new InvalidOperationException($"conflicting file already installed: {destination}");
+            File.Copy(source, destination, overwrite: false);
+            return;
         }
-        File.Copy(source, destination, overwrite: overwrite);
+        if (ContentEquals(source, destination))
+            return;
+        if (!overwrite)
+            throw new InvalidOperationException($"conflicting file already installed: {destination}");
+        var staged = Path.Combine(Path.GetDirectoryName(destination)!, $"{Path.GetFileName(destination)}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            File.Copy(source, staged, overwrite: true);
+            // Replace by rename so hot-reloaded images receive a new inode instead of mutating a previously mapped file in place.
+            File.Move(staged, destination, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(staged))
+                File.Delete(staged);
+        }
     }
 
     private static bool ContentEquals(string a, string b)

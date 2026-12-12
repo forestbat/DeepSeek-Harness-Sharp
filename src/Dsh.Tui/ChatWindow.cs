@@ -1857,7 +1857,7 @@ public sealed partial class ChatWindow : IDisposable
         try
         {
             // 分叉要在持有会话的那一侧执行: 客户端在本进程复制前缀只会得到一份宿主不认的日志。
-            forked = await _sessions.ForkAsync(pane.Agent.Id.Value, seq, _lifetime.Token);
+            forked = await _sessions.ForkAsync(pane.Agent.Id.Value, seq, _lifetime.Token, pane.CurrentCwd());
         }
         catch (Exception error) when (error is InvalidOperationException or IOException)
         {

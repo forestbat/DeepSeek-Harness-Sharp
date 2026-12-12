@@ -8,6 +8,8 @@ namespace Dsh.Boot;
 
 public sealed class HarnessPluginManager : IDisposable
 {
+    public const string UiFlushServiceName = "guiWorkbench.flush";
+    private const int CollectionRounds = 30;
     private readonly PluginHost _host;
     private readonly Composition _composition;
     private readonly HarnessHome _home;
@@ -447,6 +449,7 @@ public sealed class HarnessPluginManager : IDisposable
         }
         if (!reclaimArtifact)
             return null;
+        await FlushUiAsync(signal).ConfigureAwait(false);
         var collected = true;
         foreach (var member in domain)
         {
@@ -509,6 +512,7 @@ public sealed class HarnessPluginManager : IDisposable
             ClearSettledLeak(package);
             if (!missing || HasLeakedPackage(package))
                 continue;
+            await FlushUiAsync(signal).ConfigureAwait(false);
             var weak = ReleaseRegistration(package, reclaim: true, removeRegistration: true);
             _artifactPaths.Remove(package);
             _installedDirectories.Remove(package);
@@ -687,6 +691,7 @@ public sealed class HarnessPluginManager : IDisposable
         }
         if (leaked)
             return Removed(package, leaked: true) + "; domain was not restarted because old activations did not settle";
+        await FlushUiAsync().ConfigureAwait(false);
         foreach (var member in domain)
         {
             var weak = ReleaseRegistration(member, reclaim: true, removeRegistration: true);
@@ -746,8 +751,14 @@ public sealed class HarnessPluginManager : IDisposable
     private async Task<(WeakReference? Weak, bool Leaked)> UnloadAsync(string package, bool force, bool reclaim, bool removeRegistration)
     {
         var leaked = await StopActivationAsync(package, force);
+        if (!leaked)
+            await FlushUiAsync().ConfigureAwait(false);
         return (leaked ? null : ReleaseRegistration(package, reclaim, removeRegistration), leaked);
     }
+
+    private Task FlushUiAsync(CancellationToken cancellationToken = default)
+        => _composition.Root.Get<Func<CancellationToken, Task>>(UiFlushServiceName, strict: false)?.Invoke(cancellationToken)
+            ?? Task.CompletedTask;
 
     private async Task<bool> StopActivationAsync(string package, bool force)
     {
@@ -823,7 +834,7 @@ public sealed class HarnessPluginManager : IDisposable
     {
         var (collected, report) = await Task.Run(() =>
         {
-            var success = PluginUnloader.WaitForCollection(weak, out var detail);
+            var success = PluginUnloader.WaitForCollection(weak, out var detail, maxRounds: CollectionRounds);
             return (success, detail);
         });
         if (collected)
