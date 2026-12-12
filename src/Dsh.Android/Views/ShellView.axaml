@@ -530,19 +530,43 @@
         </Grid>
       </Border>
 
-      <Grid Grid.Row="5" ColumnDefinitions="Auto,*,Auto" Margin="12,6,12,16">
-        <Button Grid.Column="0" Content="＋" FontSize="18" Margin="0,0,6,0"
-                VerticalAlignment="Bottom" Click="OnPickAttachment" />
-        <TextBox Grid.Column="1"
-                 Text="{Binding Input}"
-                 PlaceholderText="发送消息…"
-                 AcceptsReturn="True"
-                 MaxHeight="120"
-                 TextWrapping="Wrap"
-                 VerticalContentAlignment="Center"
-                 Margin="0,0,8,0" />
-        <Button Grid.Column="2" Content="发送" Command="{Binding SendCommand}" VerticalAlignment="Bottom" />
-      </Grid>
+      <StackPanel Grid.Row="5" Margin="12,2,12,16" Spacing="4">
+        <StackPanel Orientation="Horizontal" Spacing="8">
+          <!-- 会话内切模型: 列出本机模型配置, 选中就对当前会话下发 /model(先把 provider 规格带给宿主)。 -->
+          <Button Classes="small" MinHeight="30" Content="{Binding SessionModelLabel}">
+            <Button.Flyout>
+              <Flyout Placement="Top">
+                <ItemsControl ItemsSource="{Binding LocalProfiles}" MinWidth="240">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="vm:LocalModelRowViewModel">
+                      <Button Classes="small" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
+                              Margin="0,0,0,4"
+                              Content="{Binding Route}"
+                              Command="{Binding $parent[UserControl].((vm:MobileShellViewModel)DataContext).SwitchSessionModelCommand}"
+                              CommandParameter="{Binding}" />
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </Flyout>
+            </Button.Flyout>
+          </Button>
+          <TextBlock Classes="hint" Text="{Binding LocalProfilesHint}" VerticalAlignment="Center"
+                     TextTrimming="CharacterEllipsis" MaxWidth="260" />
+        </StackPanel>
+        <Grid ColumnDefinitions="Auto,*,Auto">
+          <Button Grid.Column="0" Content="＋" FontSize="18" Margin="0,0,6,0"
+                  VerticalAlignment="Bottom" Click="OnPickAttachment" />
+          <TextBox Grid.Column="1"
+                   Text="{Binding Input}"
+                   PlaceholderText="发送消息…"
+                   AcceptsReturn="True"
+                   MaxHeight="120"
+                   TextWrapping="Wrap"
+                   VerticalContentAlignment="Center"
+                   Margin="0,0,8,0" />
+          <Button Grid.Column="2" Content="发送" Command="{Binding SendCommand}" VerticalAlignment="Bottom" />
+        </Grid>
+      </StackPanel>
     </Grid>
 
   </Grid>

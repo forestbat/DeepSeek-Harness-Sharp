@@ -33,6 +33,7 @@ public sealed class MobileHostConnection : IMachineLink, IAgentMachineLink
     private readonly HostProfile _profile;
     private readonly string? _privateKeyPem;
     private readonly Action<string> _trustFingerprint;
+    private readonly Func<(RemoteModelRoute? Route, RemoteProviderSpec? Provider)>? _model;
     private string _fingerprint;
     private readonly Lock _gate = new();
     private readonly Dictionary<string, RemoteSessionSummary> _sessions = new(StringComparer.Ordinal);
@@ -42,11 +43,13 @@ public sealed class MobileHostConnection : IMachineLink, IAgentMachineLink
     private RemotePendingList _pending = new([], []);
     private Task? _loop;
 
-    public MobileHostConnection(HostProfile profile, string? privateKeyPem, Action<string> trustFingerprint)
+    public MobileHostConnection(HostProfile profile, string? privateKeyPem, Action<string> trustFingerprint,
+        Func<(RemoteModelRoute? Route, RemoteProviderSpec? Provider)>? model = null)
     {
         _profile = profile;
         _privateKeyPem = privateKeyPem;
         _trustFingerprint = trustFingerprint;
+        _model = model;
         _fingerprint = profile.SshFingerprint;
         _subscriptions = new RemoteHostSubscriptions(WaitConnectedAsync, _lifetime.Token);
     }
@@ -102,14 +105,16 @@ public sealed class MobileHostConnection : IMachineLink, IAgentMachineLink
     {
         var lease = await WaitConnectedAsync(cancellationToken).ConfigureAwait(false);
         var directory = cwd.Length > 0 ? cwd : Info?.HomeRoot ?? "";
-        return await lease.Client.CreateSessionAsync(directory, cancellationToken).ConfigureAwait(false);
+        var (route, provider) = _model?.Invoke() ?? (null, null);
+        return await lease.Client.CreateSessionAsync(directory, cancellationToken, route, provider).ConfigureAwait(false);
     }
 
     public async Task SendMessageAsync(string sessionId, string text, CancellationToken cancellationToken)
     {
         var lease = await WaitConnectedAsync(cancellationToken).ConfigureAwait(false);
-        // 与界面一致: 先恢复会话, agent 已退出时消息才不会丢。
-        await lease.Client.ResumeSessionAsync(sessionId, cancellationToken).ConfigureAwait(false);
+        // 与界面一致: 先恢复会话, agent 已退出时消息才不会丢; 顺带把本机的模型与凭据绑上。
+        var (route, provider) = _model?.Invoke() ?? (null, null);
+        await lease.Client.ResumeSessionAsync(sessionId, cancellationToken, route, provider).ConfigureAwait(false);
         await lease.Client.SendMessageAsync(sessionId, text, [], cancellationToken).ConfigureAwait(false);
     }
 

@@ -25,8 +25,7 @@ internal static class TestProcessEntryPoint
         global::Dsh.Plugins.Generated.DshPluginCatalog.RegisterAll();
         if (global::Dsh.Plugins.Generated.DshPluginCatalog.TryRunWorkerAsync(args) is { } worker)
             return worker.GetAwaiter().GetResult();
-        if (args.Any(argument => argument == PtyConsoleResizeTests.ProbeArgument))
-            return PtyConsoleResizeTests.RunProbe(Environment.GetCommandLineArgs());
+
         if (args.Any(argument => argument == UnixPtyDescriptorOwnershipTests.SpawnFailureProbeArgument))
             return UnixPtyDescriptorOwnershipTests.RunSpawnFailureProbe();
         if (args.Any(argument => argument == PtcScriptHost.HostArgument))
@@ -455,3 +454,4 @@ public sealed class PtcRuntimeTests
         Assert.False(File.Exists(blockedPath));
     }
 }
+

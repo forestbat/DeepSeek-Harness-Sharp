@@ -12,10 +12,14 @@ namespace Dsh.Persistence.Database;
  *
  * 引擎(`turso_sdk_kit`)与 `turso.h` 随本模块打包, 装这个插件包就自带, 不必另装 turso。
  * 只有 `storage.session_store.backend: database` 时才接手; 否则什么都不注册, 由文件后端提供会话库。
+ * 库的排他写句柄只归会话归属进程: 其余组合根连打开都不会发生。
  */
 public sealed class Plugin(string packageName) : IDshPlugin
 {
     internal const string DatabaseBackend = "@deepseek-ai/dsh-persistence-database";
+
+    /** 打开库时等前一个宿主退出的总预算: 升级重叠、被强杀后残留的句柄都在这个窗口里放开。 */
+    private static readonly TimeSpan LockWait = TimeSpan.FromSeconds(10);
 
     public string[] Inject => packageName switch
     {
@@ -33,6 +37,9 @@ public sealed class Plugin(string packageName) : IDshPlugin
     {
         var paths = DshPaths.FromContext(ctx)
             ?? throw new InvalidOperationException("dshPaths/dshHomePath is required for the database persistence plugin");
+        // 本进程不拥有会话库(UI、网关): 会话由 host 独占, 这里不注册任何东西。
+        if (!SessionOwnership.Owns(ctx))
+            return new DisposableBundle();
         var settings = SessionStorageSettings.FromContext(ctx);
         // 文件后端被选中: 由那个插件提供会话库, 这里不注册任何东西。
         if (!settings.UsesDatabase)
@@ -42,7 +49,12 @@ public sealed class Plugin(string packageName) : IDshPlugin
         return PersistenceWiring.Install(ctx, persistence, persistence);
     }
 
-    /** 按设置打开本地库; 库文件第一次出现时把现成的 jsonl 日志原样导进来(头帧与帧字节都不重编码)。 */
+    /**
+     * 按设置打开本地库; 库文件第一次出现时把现成的 jsonl 日志原样导进来(头帧与帧字节都不重编码)。
+     *
+     * 打开发生在归属进程的启动阶段: 拿不到库就把原始错误写进 `run/host.health` 再抛出去,
+     * 由入口决定退出 —— 带着"没有会话后端"继续跑只会把故障推迟到用户点开会话那一刻。
+     */
     internal static DatabaseSessionPersistence Create(DshPaths paths, SessionStorageSettings settings, Logger logger)
     {
         var databasePath = settings.ResolveDatabasePath(paths);
@@ -57,9 +69,34 @@ public sealed class Plugin(string packageName) : IDshPlugin
                 : CommitLaneOptions.Default,
         };
         var persistence = new DatabaseSessionPersistence(databasePath, options, warn: message => logger.Warn(message));
+        string engineVersion;
+        try
+        {
+            engineVersion = persistence.OpenWithRetry(DateTimeOffset.UtcNow + LockWait, (delay, error) =>
+                logger.Warn($"session database: {databasePath} is held by another process, retrying in {delay.TotalMilliseconds:0} ms: {error.Message}"));
+        }
+        catch (SessionDatabaseException error)
+        {
+            HostHealth.Write(paths, new HostHealthEntry(
+                Stage: "session-database",
+                Status: HostHealthStatus.Failure,
+                At: DateTimeOffset.UtcNow,
+                DatabasePath: databasePath,
+                ErrorType: error.GetType().Name,
+                Error: error.Message));
+            logger.Error($"session database: cannot open {databasePath}: {error.Message}");
+            throw;
+        }
+        HostHealth.Write(paths, new HostHealthEntry(
+            Stage: "session-database",
+            Status: HostHealthStatus.Success,
+            At: DateTimeOffset.UtcNow,
+            Version: engineVersion,
+            DatabasePath: databasePath));
         if (fresh && Directory.Exists(paths.SessionsPath))
             logger.Info($"session database: import {persistence.ImportFrom(paths.SessionsPath)} session(s) from {paths.SessionsPath}");
-        logger.Info($"session database: {databasePath} (engine {persistence.EngineVersion}, node {persistence.NodeId})");
+        logger.Info($"session database: {databasePath} (engine {engineVersion}, node {persistence.NodeId})");
         return persistence;
     }
 }
+

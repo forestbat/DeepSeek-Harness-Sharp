@@ -97,8 +97,7 @@ internal sealed class HarnessRemoteSessionEditingBackend(HarnessRemoteRuntime ru
     }
 
     public async Task<IReadOnlyList<RemoteSubagentInfo>> ListSubagentsAsync(string rootSessionId, CancellationToken cancellationToken)
-    {
-        var subagents = runtime.App.Ctx.Get<ISubagentService>(ISubagentService.ServiceName, false);
+    {        var subagents = runtime.App.Ctx.Get<ISubagentService>(ISubagentService.ServiceName, false);
         if (subagents is null)
             return [];
         var entries = await subagents.ListDescendantsAsync(SessionId.Create(rootSessionId), signal: cancellationToken).ConfigureAwait(false);
@@ -109,5 +108,20 @@ internal sealed class HarnessRemoteSessionEditingBackend(HarnessRemoteRuntime ru
             return new RemoteSubagentInfo(child.Id.Value, child.Parent?.Value, child.Depth ?? 1, child.Mode, child.Label,
                 child.HasChildren, live is not null, header?.CreatedAt ?? 0);
         })];
+    }
+
+    /**
+     * 会话全文检索: 索引与库都在宿主这边, 客户端不必为了侧栏搜索打开会话库。
+     * 检索会读历史日志(首次建索引), 放到线程池上跑, 免得占住 JSON-RPC 的读循环。
+     */
+    public Task<IReadOnlyList<RemoteSessionSearchHit>> SearchSessionsAsync(string query, int limit, CancellationToken cancellationToken)
+    {
+        var service = runtime.App.Ctx.Get<Dsh.SessionQuery.SessionQueryService>(Dsh.SessionQuery.SessionQueryService.ServiceName, false);
+        if (service is null || string.IsNullOrWhiteSpace(query))
+            return Task.FromResult<IReadOnlyList<RemoteSessionSearchHit>>([]);
+        var take = Math.Max(1, limit);
+        return Task.Run<IReadOnlyList<RemoteSessionSearchHit>>(() =>
+            [.. service.Search(query, take).Select(hit => new RemoteSessionSearchHit(hit.SessionId, hit.Seq, hit.Type, hit.Snippet))],
+            cancellationToken);
     }
 }

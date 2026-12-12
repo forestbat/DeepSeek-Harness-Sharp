@@ -97,7 +97,8 @@ public sealed class Session
         SessionHeader? header,
         long? suppliedInheritedEventCount,
         SessionWindow? window = null,
-        SurfaceFoldSnapshot? adoptedSurface = null)
+        SurfaceFoldSnapshot? adoptedSurface = null,
+        bool sealSeed = true)
     {
         _residentFrom = window?.ResidentFrom ?? 0;
         // 表面**必须覆盖整条日志**: 它就是发给模型的那份消息序列(Session.DeriveMessages),
@@ -181,7 +182,10 @@ public sealed class Session
         if (inheritedEventCount > TotalCount)
             throw new ArgumentException("session inherited event count exceeds its event log");
         InheritedEventCount = inheritedEventCount;
-        if ((seed is not null || window is not null)
+        // 镜像(远端会话的本地投影)不补这条收尾事件: 它会在宿主下一个序号上凭空多占一条,
+        // 之后再收到宿主那条同号事件就被序号守卫当成错位丢掉。
+        if (sealSeed
+            && (seed is not null || window is not null)
             && (_count == 0 || _buffer[_count - 1].Type != SessionEventTypes.SessionEndSeed))
         {
             Append(new SessionEndSeedPayload());
@@ -191,8 +195,9 @@ public sealed class Session
     public static Session Create(SessionId id, IReadOnlyList<SessionEvent>? seed = null, SessionHeader? header = null, long? inheritedEventCount = null)
         => new(id, seed, header, inheritedEventCount);
 
-    public static Session FromRestore(SessionId id, IReadOnlyList<SessionEvent> seed, SessionHeader header, long inheritedEventCount)
-        => new(id, seed, header, inheritedEventCount);
+    public static Session FromRestore(
+        SessionId id, IReadOnlyList<SessionEvent> seed, SessionHeader header, long inheritedEventCount, bool sealSeed = true)
+        => new(id, seed, header, inheritedEventCount, sealSeed: sealSeed);
 
     /** 窗口化恢复: 前缀按页读, 尾窗常驻。折叠范围是整条日志(见 ctor); 命中派生缓存时直接采用折叠结果。 */
     public static Session FromWindow(
@@ -200,8 +205,9 @@ public sealed class Session
         SessionWindow window,
         SessionHeader header,
         long inheritedEventCount,
-        SurfaceFoldSnapshot? adoptedSurface = null)
-        => new(id, null, header, inheritedEventCount, window, adoptedSurface);
+        SurfaceFoldSnapshot? adoptedSurface = null,
+        bool sealSeed = true)
+        => new(id, null, header, inheritedEventCount, window, adoptedSurface, sealSeed);
 
     /**
      * 表面折叠的派生缓存快照: 折叠已经跟上日志末尾时才有意义(否则存下来的是半截状态)。
@@ -941,6 +947,3 @@ public sealed class Session
         IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
     }
 }
-
-
-
