@@ -71,6 +71,7 @@ public sealed class GuiSlotItem(string id, string? title = null) : INotifyProper
 public sealed class GuiWorkbench : INotifyPropertyChanged, IDisposable
 {
     public const string ServiceName = "guiWorkbench";
+    private static readonly TimeSpan FlushTimeout = TimeSpan.FromSeconds(2);
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -289,6 +290,41 @@ public sealed class GuiWorkbench : INotifyPropertyChanged, IDisposable
                 Interlocked.Exchange(ref _refreshScheduled, 0);
                 ApplyChangesAndReportFailure();
             });
+    }
+
+    /** Waits for pending UI detachments so load-context collection checks do not race the dispatcher queue. */
+    internal async Task FlushAsync(CancellationToken cancellationToken = default)
+    {
+        bool hasUi;
+        lock (_gate)
+            hasUi = !_disposed && (_viewModel is not null || _window is not null || _appliedViewModel is not null || _appliedWindow is not null);
+        if (!hasUi || Application.Current is null)
+            return;
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            ApplyChangesAndReportFailure();
+            return;
+        }
+        try
+        {
+            await FlushOnUiThreadAsync(cancellationToken).WaitAsync(FlushTimeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (TimeoutException)
+        {
+        }
+    }
+
+    private async Task FlushOnUiThreadAsync(CancellationToken cancellationToken)
+    {
+        await Dispatcher.UIThread.InvokeAsync(() =>
+        {
+            Interlocked.Exchange(ref _refreshScheduled, 0);
+            ApplyChangesAndReportFailure();
+        }, DispatcherPriority.Normal, cancellationToken);
+        await Dispatcher.UIThread.InvokeAsync(static () => { }, DispatcherPriority.Background, cancellationToken);
     }
 
     private void ApplyChangesAndReportFailure()

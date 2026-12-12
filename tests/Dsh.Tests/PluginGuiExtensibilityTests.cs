@@ -456,6 +456,8 @@ public sealed class PluginGuiExtensibilityTests
                 await viewModel.Preferences.PluginActionCommand.ExecutionTask!;
                 Render(window);
 
+                Assert.Contains("reloaded", viewModel.Preferences.Status, StringComparison.Ordinal);
+                Assert.Contains("plugin @test/gui-reload activated", viewModel.Preferences.Status, StringComparison.Ordinal);
                 Assert.Equal("", viewModel.Preferences.PluginInput);
                 viewModel.ShowChatCommand.Execute(null);
                 // 上面去过市场页再切回来, 聊天视图可能已被重建, 而且插件重载后的横幅是异步刷新的:
