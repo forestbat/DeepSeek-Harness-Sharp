@@ -460,6 +460,7 @@ public sealed class AgentExecutionOrchestrationTests
         public Task<long> PingAsync(CancellationToken cancellationToken = default) => Task.FromResult(1L);
         public Task<HostInfo> InfoAsync(CancellationToken cancellationToken = default)
             => Task.FromResult(new HostInfo(HostProtocol.Version, "1.0.0", "linux", "/tmp/remote-home"));
+        public Task<bool> ShutdownAsync(CancellationToken cancellationToken = default) => Task.FromResult(false);
         public IWorkspaceAgents Agent => throw new NotSupportedException();
         public T? GetCapability<T>() where T : class => null;
         public IWorkspaceFiles Files => throw new NotSupportedException();

@@ -264,7 +264,7 @@ public sealed partial class MobileShellViewModel : ObservableObject, IAsyncDispo
         _store = store;
         _phoneToolStore = phoneToolStore;
         _localStore = localStore;
-        _fleet = new MobileFleet(store);
+        _fleet = new MobileFleet(store, localStore);
         _fleet.Changed += OnFleetChanged;
         ShareInbox.Changed += DrainShares;
         DrainShares();
@@ -453,6 +453,10 @@ public sealed partial class MobileShellViewModel : ObservableObject, IAsyncDispo
 
     [ObservableProperty]
     private string _localProfilesHint = "";
+
+    /** 会话状态条上显示的模型名: 点它就能在本会话里换模型。 */
+    [ObservableProperty]
+    private string _sessionModelLabel = "";
 
     [ObservableProperty]
     private string _localProfileName = "";
@@ -944,21 +948,50 @@ public sealed partial class MobileShellViewModel : ObservableObject, IAsyncDispo
     /** 已开会话里能直接换模型; 换不到就退回"下次新会话生效", 不打断正在跑的会话。 */
     private async Task SwitchModelAsync(LocalModelProfile profile)
     {
-        if (_local is null || _openSessionId.Length == 0 || _openMachine != LocalHarness.MachineName)
+        if (_openSessionId.Length == 0 || Find(_openMachine) is not { } link)
         {
             LocalProfilesHint = $"{profile.Route} 将在下次新会话生效";
             return;
         }
         try
         {
-            var lease = await _local.WaitConnectedAsync(_lifetime.Token);
+            var lease = await link.WaitConnectedAsync(_lifetime.Token);
+            // 先把本机这条 provider 的定义(地址/密钥)带给宿主, 再让会话切过去:
+            // 远端可能没有同名 provider, 只发 /model 会撞上 no adapter。
+            if (profile.IsComplete)
+            {
+                var selection = profile.ToRemoteSelection();
+                await lease.Client.ResumeSessionAsync(_openSessionId, _lifetime.Token, selection.Item1, selection.Item2);
+            }
             var result = await lease.Client.SessionEditing.ExecuteSessionCommandAsync(_openSessionId, $"/model {profile.Route}", _lifetime.Token);
             LocalProfilesHint = result.Text is { Length: > 0 } text ? text : $"已切到 {profile.Route}";
+            SessionModelLabel = profile.Route;
         }
         catch (Exception error) when (error is not OperationCanceledException)
         {
             LocalProfilesHint = $"切换失败：{error.Message}（新会话仍会用 {profile.Route}）";
         }
+    }
+
+    /**
+     * 会话内切模型: 用同一份本机模型配置, 对当前打开的会话(任何机器)下发 /model。
+     * 打开着会话时切模型不再要求"下次新会话生效"。
+     */
+    [RelayCommand]
+    private async Task SwitchSessionModelAsync(LocalModelRowViewModel? row)
+    {
+        if (row is null)
+            return;
+        _localStore.Save(_localStore.Load() with { ActiveName = row.Name });
+        ReloadLocalProfiles();
+        await SwitchModelAsync(row.Profile);
+    }
+
+    /** 重新打开会话时同步一次状态条上的模型名。 */
+    private void RefreshSessionModelLabel()
+    {
+        var active = _localStore.Load().Active;
+        SessionModelLabel = active?.Route ?? "未配置模型";
     }
 
     // ---- 会话 ----
@@ -1014,7 +1047,8 @@ public sealed partial class MobileShellViewModel : ObservableObject, IAsyncDispo
         try
         {
             var lease = await link.WaitConnectedAsync(_lifetime.Token);
-            var created = await lease.Client.CreateSessionAsync(cwd, _lifetime.Token);
+            var selection = _localStore.Load().Active is { IsComplete: true } active ? active.ToRemoteSelection() : (null, null);
+            var created = await lease.Client.CreateSessionAsync(cwd, _lifetime.Token, selection.Item1, selection.Item2);
             Error = "";
             RefreshFromFleet();
             var createdRow = Sessions.FirstOrDefault(session => session.Id == created.SessionId)
@@ -1116,7 +1150,10 @@ public sealed partial class MobileShellViewModel : ObservableObject, IAsyncDispo
             var lease = await link.WaitConnectedAsync(_lifetime.Token);
             // 与桌面端一致: 先恢复 harness 会话(agent 还活着时是空操作), 否则发给已退出会话的消息会丢。
             if (SelectedSession?.Kind == HostSessionKinds.Harness)
-                await lease.Client.ResumeSessionAsync(_openSessionId, _lifetime.Token);
+            {
+                var selection = _localStore.Load().Active is { IsComplete: true } active ? active.ToRemoteSelection() : (null, null);
+                await lease.Client.ResumeSessionAsync(_openSessionId, _lifetime.Token, selection.Item1, selection.Item2);
+            }
             await lease.Client.SendMessageAsync(_openSessionId, text, images, _lifetime.Token);
             ClearAttachment();
             Error = "";
@@ -1570,6 +1607,7 @@ public sealed partial class MobileShellViewModel : ObservableObject, IAsyncDispo
         _openSessionId = row.Id;
         _openMachine = row.Machine;
         Page = MobilePage.Chat;
+        RefreshSessionModelLabel();
         OnPropertyChanged(nameof(ChatTitle));
         OnPropertyChanged(nameof(ChatSubtitle));
         if (row.Kind == HostSessionKinds.Terminal)

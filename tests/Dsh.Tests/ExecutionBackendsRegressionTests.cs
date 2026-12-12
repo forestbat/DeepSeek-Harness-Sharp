@@ -534,7 +534,7 @@ public sealed class ExecutionBackendsRegressionTests
             Assert.Skip("uses a POSIX shell script as the ACP peer");
 
         await using var env = await GuiTestEnvironment.CreateIsolatedAsync();
-        await using var hostBackend = await HarnessRemoteHostBackend.CreateAsync(env.App, HostPtyDaemonForTests.Unused, Ct);
+        await using var hostBackend = await HarnessRemoteHostBackend.CreateAsync(env.App, Ct);
         var router = env.App.Ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName)!;
 
         var scriptDir = Path.Combine(TempTree.RepositoryRoot, "tests/.scratch/test-tmp", $"f20-acp-{Guid.NewGuid():N}");
@@ -692,7 +692,7 @@ public sealed class ExecutionBackendsRegressionTests
         if (!OperatingSystem.IsWindows())
         {
             await using var env = await GuiTestEnvironment.CreateIsolatedAsync();
-            await using var hostBackend = await HarnessRemoteHostBackend.CreateAsync(env.App, HostPtyDaemonForTests.Unused, Ct);
+            await using var hostBackend = await HarnessRemoteHostBackend.CreateAsync(env.App, Ct);
             var router = env.App.Ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName)!;
             var scriptDir = Path.Combine(TempTree.RepositoryRoot, "tests/.scratch/test-tmp", $"n2-acp-{Guid.NewGuid():N}");
             Directory.CreateDirectory(scriptDir);
@@ -1736,6 +1736,7 @@ public sealed class ExecutionBackendsRegressionTests
         public Task<long> PingAsync(CancellationToken cancellationToken = default) => Task.FromResult(1L);
         public Task<HostInfo> InfoAsync(CancellationToken cancellationToken = default)
             => Task.FromResult(new HostInfo(HostProtocol.Version, "1.0.0", "linux", "/tmp"));
+        public Task<bool> ShutdownAsync(CancellationToken cancellationToken = default) => Task.FromResult(false);
         public IWorkspaceAgents Agent => this;
         public T? GetCapability<T>() where T : class => null;
         public IWorkspaceFiles Files => throw new NotSupportedException();
@@ -2176,6 +2177,7 @@ public sealed class ExecutionBackendsRegressionTests
         public bool Supports(string capability) => false;
         public Task<long> PingAsync(CancellationToken cancellationToken = default) => Task.FromResult(1L);
         public Task<HostInfo> InfoAsync(CancellationToken cancellationToken = default) => Task.FromResult(new HostInfo(HostProtocol.Version, "1.0.0", "linux", "/tmp"));
+        public Task<bool> ShutdownAsync(CancellationToken cancellationToken = default) => Task.FromResult(false);
         public IWorkspaceAgents Agent => throw new NotSupportedException();
         public T? GetCapability<T>() where T : class => null;
         public IWorkspaceFiles Files => throw new NotSupportedException();
@@ -2296,6 +2298,7 @@ public sealed class ExecutionBackendsRegressionTests
         public T? GetCapability<T>() where T : class => this as T;
         public Task<long> PingAsync(CancellationToken cancellationToken = default) => Task.FromResult(1L);
         public Task<HostInfo> InfoAsync(CancellationToken cancellationToken = default) => Task.FromResult(new HostInfo(HostProtocol.Version, "1.0.0", "linux", "/tmp"));
+        public Task<bool> ShutdownAsync(CancellationToken cancellationToken = default) => Task.FromResult(false);
         public IWorkspaceFiles Files => throw new NotSupportedException();
         public IWorkspaceGit Git => throw new NotSupportedException();
         public IWorkspaceNotifications Notifications => throw new NotSupportedException();

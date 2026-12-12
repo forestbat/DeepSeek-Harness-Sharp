@@ -1,7 +1,6 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace Dsh.RemoteHost.Share;
@@ -31,7 +30,6 @@ public sealed record HostShareInvitation(
     string InviteId, string SpaceId, string SecretHash, HostShareCapabilities Capabilities, IReadOnlyList<string> ExposedRoots,
     DateTimeOffset CreatedAtUtc, DateTimeOffset ExpiresAtUtc, int MaxUses, int UsedCount, DateTimeOffset? MemberExpiresAtUtc = null);
 
-public sealed record HostShareInviteTokenPayload(string SpaceId, string InviteId, string Secret, string OwnerNodeId, string Endpoint);
 public sealed record HostSharePeer(string NodeId, string? DisplayName, IReadOnlyList<string> SpaceIds, HostShareCapabilities Capabilities, DateTimeOffset? ExpiresAtUtc, DateTimeOffset AddedAtUtc, DateTimeOffset LastSeenUtc);
 public sealed record HostShareStateSnapshot(IReadOnlyList<HostShareSpace> Spaces, IReadOnlyList<HostShareInvitation> Invitations, IReadOnlyList<HostSharePeer> Peers);
 
@@ -130,34 +128,12 @@ public static class HostShareSpaceSigner
     private static void WriteLengthPrefixed(Stream s, string v) { var b = Encoding.UTF8.GetBytes(v); Span<byte> l = stackalloc byte[4]; BinaryPrimitives.WriteInt32BigEndian(l, b.Length); s.Write(l); s.Write(b); }
 }
 
-public static class HostShareInviteTokens
-{
-    private const string Prefix = "dshshare1:";
-
-    public static string Encode(HostShareInviteTokenPayload payload)
-    {
-        var json = JsonSerializer.SerializeToUtf8Bytes(payload, HostShareJsonContext.Default.HostShareInviteTokenPayload);
-        return $"{Prefix}{Convert.ToBase64String(json).TrimEnd('=').Replace('+', '-').Replace('/', '_')}";
-    }
-
-    public static HostShareInviteTokenPayload Decode(string token)
-    {
-        if (string.IsNullOrWhiteSpace(token) || !token.StartsWith(Prefix, StringComparison.Ordinal))
-            throw new FormatException("Invalid host share invite token prefix.");
-        var encoded = token[Prefix.Length..].Replace('-', '+').Replace('_', '/');
-        var padded = (encoded.Length % 4) switch { 2 => $"{encoded}==", 3 => $"{encoded}=", 0 => encoded, _ => throw new FormatException("Invalid invite token encoding.") };
-        return JsonSerializer.Deserialize(Convert.FromBase64String(padded), HostShareJsonContext.Default.HostShareInviteTokenPayload)
-            ?? throw new FormatException("Invite token payload is empty.");
-    }
-}
-
 [JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull, UseStringEnumConverter = true)]
 [JsonSerializable(typeof(HostShareStateSnapshot))]
 [JsonSerializable(typeof(HostShareSpace))]
 [JsonSerializable(typeof(HostShareMember))]
 [JsonSerializable(typeof(HostShareInvitation))]
 [JsonSerializable(typeof(HostSharePeer))]
-[JsonSerializable(typeof(HostShareInviteTokenPayload))]
 [JsonSerializable(typeof(HostShareCommandPermissionArgs))]
 [JsonSerializable(typeof(HostSharePathPermissionArgs))]
 [JsonSerializable(typeof(IReadOnlyList<HostShareSpace>))]

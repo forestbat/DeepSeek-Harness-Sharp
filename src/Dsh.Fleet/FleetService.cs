@@ -15,6 +15,8 @@ public sealed class FleetService : IDisposable, IWorkspaceProvider
     private readonly ISshTransportAdapter? _adapter;
     private readonly Task<IAsyncDisposable>? _runtimeLease;
     private readonly bool _ownsProxy;
+    /** 组合根给的本机宿主拉起函数; 工具那条客户端也用它, 否则本机在没有宿主进程时报"不可用"。 */
+    private Func<string, CancellationToken, Task>? _startLocalHost;
     private bool _disposed;
 
     public FleetService(HarnessHome home, Context? context = null, ISshTransportAdapter? adapter = null)
@@ -42,6 +44,7 @@ public sealed class FleetService : IDisposable, IWorkspaceProvider
 
     public IWorkspaceServices Create(HarnessHome home, string clientName, Func<string, CancellationToken, Task>? startLocalHost = null)
     {
+        _startLocalHost ??= startLocalHost;
         var options = new FleetOptions
         {
             ClientName = clientName,
@@ -68,6 +71,9 @@ public sealed class FleetService : IDisposable, IWorkspaceProvider
                 LocalProxy = OutboundRoute.Proxy,
                 AcquireOutboundRoute = OutboundRoute.AcquireAsync,
                 SshTransportAdapter = options.SshTransportAdapter ?? this.SshTransportAdapter,
+                StartLocalHost = options.StartLocalHost ?? (_startLocalHost is { } start
+                    ? (machine, token) => start(machine.HarnessHome ?? Home.Root, token)
+                    : null),
             });
             client.Disposed += RemoveClient;
             _clients.Add(client);

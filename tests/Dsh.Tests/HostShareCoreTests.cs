@@ -296,7 +296,7 @@ public sealed class HostShareCoreTests
                 global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
             app.Ctx.SetOwn("hostShareStateDirectory", customStateDir);
 
-            await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, HostPtyDaemonForTests.Unused, ct);
+            await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, ct);
             Assert.Equal("Stopped", backend.ShareControl.State);
             Assert.Null(backend.ShareControl.Current);
             Assert.Same(backend.ShareControl, app.Ctx.GetProp(HostShareControl.PropName));
@@ -451,7 +451,7 @@ public sealed class HostShareCoreTests
                 global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
             app.Ctx.SetOwn("hostShareStateDirectory", customStateDir);
 
-            await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, HostPtyDaemonForTests.Unused, ct);
+            await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, ct);
             Assert.Equal("Running", backend.ShareControl.State);
             Assert.NotNull(backend.ShareControl.Current);
             Assert.Empty(backend.ShareControl.LastDiagnostics.ListenAddresses);
@@ -585,3 +585,4 @@ public sealed class HostShareCoreTests
         public Task<HostShareRevokeResult> RevokeAllAsync(HostShareRevokeAllRequest r, CancellationToken ct) => throw new NotSupportedException();
     }
 }
+

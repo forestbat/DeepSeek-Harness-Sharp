@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Dsh.Agent;
 using Dsh.Boot;
+using Dsh.Core;
 using Dsh.Fleet;
 using Dsh.Llm;
 using Dsh.RemoteHost;
@@ -78,6 +79,98 @@ public sealed class FleetSessionToolsTests
         Assert.DoesNotContain('\n', line);
     }
 
+    /** 读尾部: machine 可以写 local/self, session 可以写列表序号; 输出压平成对话而不是原始事件。 */
+    [Fact]
+    public async Task SessionRead_TakesTheTailOfTheLocalMachineByAliasAndListIndex()
+    {
+        await using var host = await HarnessHostFixture.CreateAsync("fleet-read", Ct);
+        var creator = await host.ConnectAsync("seed", Ct);
+        var created = await creator.CreateSessionAsync(host.Environment.App.Home.Root, Ct);
+        var agent = RemoteHostMultiClientTests.Agent(host, created.Id);
+        agent.Session.Append(new UserMessagePayload(MessageFactory.CreateUserText("把测试跑一遍")), new SurfaceOp.Append());
+
+        await using var fleet = new FleetClient([MachineSpec.Local(host.Root)], FleetConnectionTests.TestOptions);
+        fleet.Start();
+        using var harness = new Harness();
+        harness.RegisterClient(fleet);
+
+        var (succeeded, text) = await harness.ExecuteWithStatus(
+            FleetSessionTools.SessionReadTool,
+            new { machine = "self", session = "1", tail = 5 });
+
+        Assert.True(succeeded, text);
+        Assert.Contains($"local/{created.Id}", text, StringComparison.Ordinal);
+        Assert.Contains("用户: 把测试跑一遍", text, StringComparison.Ordinal);
+    }
+
+    /** 序号指不到会话时给候选而不是猜: 多义与零命中都要能一眼看懂下一步做什么。 */
+    [Fact]
+    public async Task SessionRead_AsksForAnExactSessionWhenTheSpecIsAmbiguous()
+    {
+        await using var host = await HarnessHostFixture.CreateAsync("fleet-read-ambiguous", Ct);
+        var creator = await host.ConnectAsync("seed", Ct);
+        var first = await creator.CreateSessionAsync(host.Environment.App.Home.Root, Ct);
+        var second = await creator.CreateSessionAsync(Directory.CreateDirectory(Path.Combine(host.Root, "project")).FullName, Ct);
+        foreach (var id in new[] { first.Id, second.Id })
+            RemoteHostMultiClientTests.Agent(host, id).Session.Append(new UserMessagePayload(MessageFactory.CreateUserText("hi")), new SurfaceOp.Append());
+
+        await using var fleet = new FleetClient([MachineSpec.Local(host.Root)], FleetConnectionTests.TestOptions);
+        fleet.Start();
+        using var harness = new Harness();
+        harness.RegisterClient(fleet);
+
+        var (succeeded, text) = await harness.ExecuteWithStatus(
+            FleetSessionTools.SessionReadTool,
+            new { machine = "local", session = "zz-nope" });
+
+        Assert.False(succeeded);
+        Assert.Contains("没有匹配 \"zz-nope\" 的会话", text, StringComparison.Ordinal);
+    }
+
+    /** 待处理与答复走真实宿主: 列出来的是投影里的那一份, 答复后审批方拿到结局。 */
+    [Fact]
+    public async Task Pending_ListsAndAnswersAnApprovalThroughTheFleet()
+    {
+        await using var host = await HarnessHostFixture.CreateAsync("fleet-pending", Ct);
+        var creator = await host.ConnectAsync("seed", Ct);
+        var created = await creator.CreateSessionAsync(host.Environment.App.Home.Root, Ct);
+        var agent = RemoteHostMultiClientTests.Agent(host, created.Id);
+        var approval = RemoteHostMultiClientTests.RaiseApprovalAsync(host, agent, "bash");
+
+        await using var fleet = new FleetClient([MachineSpec.Local(host.Root)], FleetConnectionTests.TestOptions);
+        fleet.Start();
+        using var harness = new Harness();
+        harness.RegisterClient(fleet);
+        var machine = fleet.Find(MachineSpec.LocalName)!;
+        await WaitForAsync(() => machine.Pending.Approvals.Count == 1);
+
+        var listed = await harness.Execute(FleetSessionTools.PendingTool, new { machine = "local" });
+        Assert.Contains(listed, line => line.Contains("approval ", StringComparison.Ordinal) && line.Contains("工具 bash", StringComparison.Ordinal));
+        var requestId = Assert.Single(machine.Pending.Approvals).RequestId;
+
+        var (succeeded, text) = await harness.ExecuteWithStatus(
+            FleetSessionTools.RespondTool,
+            new { machine = "local", request_id = requestId, action = "reject", reason = "不要跑这条命令" });
+
+        Assert.True(succeeded, text);
+        Assert.Contains("已拒绝", text, StringComparison.Ordinal);
+        Assert.Equal(ApprovalOutcome.Rejected, await approval.WaitAsync(TimeSpan.FromSeconds(5), Ct));
+    }
+
+    [Fact]
+    public async Task Respond_ReportsAnUnknownRequestInsteadOfGuessing()
+    {
+        using var harness = new Harness();
+        _ = await harness.OfflineMachineAsync("offline-host");
+
+        var (succeeded, text) = await harness.ExecuteWithStatus(
+            FleetSessionTools.RespondTool,
+            new { machine = "offline-host", request_id = "req-nope", action = "allow" });
+
+        Assert.False(succeeded);
+        Assert.Contains("offline-host 未连接", text, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void Settings_ReadTheSessionToolThresholds()
     {
@@ -118,6 +211,17 @@ public sealed class FleetSessionToolsTests
         }
     }
 
+    private static async Task WaitForAsync(Func<bool> condition)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        while (!condition())
+        {
+            if (DateTime.UtcNow > deadline)
+                Assert.Fail("condition never became true");
+            await Task.Delay(20, Ct);
+        }
+    }
+
     private sealed class Harness : IDisposable
     {
         private readonly Context _ctx;
@@ -143,7 +247,13 @@ public sealed class FleetSessionToolsTests
             => _registration ??= new FleetSessionTools(
                 _ctx,
                 _settings,
+                new HarnessHome(_home),
+                new MachineStore(new HarnessHome(_home)),
                 () => new FakeClient(machines) { BlockSettle = BlockSettle });
+
+        /** 真实客户端(连着一台真宿主)时用它: 读会话尾部这条路径要整条链路。 */
+        public void RegisterClient(IWorkspaceClient client)
+            => _registration ??= new FleetSessionTools(_ctx, _settings, new HarnessHome(_home), new MachineStore(new HarnessHome(_home)), () => client);
 
         /** 一台连不到宿主的机器: 空 home 没有宿主进程, 连一次就报错并停在离线。 */
         public async Task<IWorkspaceMachine> OfflineMachineAsync(string name)

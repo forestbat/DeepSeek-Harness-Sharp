@@ -21,6 +21,7 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
     private readonly ExternalAgentSessions _agents;
     private readonly HarnessDecisionBridge _decisions;
     private readonly HarnessSessionTracker _tracker;
+    private readonly IDisposable _paneTools;
 
     private HarnessRemoteHostBackend(HarnessApp app, AcpSessionServices services, HostPtySessions ptys, ExternalAgentSessions agents)
     {
@@ -42,6 +43,10 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
         Agent = new HarnessRemoteAgentBackend(_runtime, Session, ptys, agents);
         Pty = new HarnessRemotePtyBackend(ptys);
         SessionEditing = new HarnessRemoteSessionEditingBackend(_runtime, Agent, ptys);
+        Repair = new HarnessRemoteRepairBackend(app);
+        // 窗格工具跑在宿主里(会话在这一侧), 数据来自连上来的 UI 窗口发布上来的窗格快照。
+        Panes = new HostPaneWindows();
+        _paneTools = HostPaneTools.Register(_runtime, Panes);
         if (app.Ctx.Get<HarnessPluginManager>("pluginManager", false) is { } plugins)
             Plugins = new HarnessRemotePluginsBackend(app, plugins);
         if (app.Ctx.GetProp(OutboundProxy.PropName) is OutboundProxy proxy)
@@ -60,14 +65,14 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
         _info = new HostInfo(HostProtocol.Version, HostProtocol.ReleaseVersion, platform, app.Home.Root);
     }
 
-    /** Restore the registry and reconcile the daemon before exposing any domain. */
-    public static async Task<HarnessRemoteHostBackend> CreateAsync(HarnessApp app, HostPtyDaemon? ptyDaemon = null, CancellationToken cancellationToken = default)
+    /** Restore the registry and reconcile the terminals before exposing any domain. */
+    public static async Task<HarnessRemoteHostBackend> CreateAsync(HarnessApp app, CancellationToken cancellationToken = default)
     {
         var pending = new HostPendingDecisions();
         var sessions = await HostSessionRegistry.OpenAsync(Path.Combine(app.Home.HostPath, RegistryFileName), pending, cancellationToken).ConfigureAwait(false);
         var notifications = await HostNotificationCenter.OpenAsync(Path.Combine(app.Home.HostPath, HostNotificationCenter.FileName), sessions, pending, cancellationToken).ConfigureAwait(false);
         var services = new AcpSessionServices(sessions, pending, notifications);
-        var ptys = new HostPtySessions(sessions, ptyDaemon ?? HostPtyDaemon.Default(), app.Home.Root);
+        var ptys = new HostPtySessions(sessions, app.Home.Root);
         await ptys.RestoreAsync(cancellationToken).ConfigureAwait(false);
         var agents = new ExternalAgentSessions(app.Ctx, services, ptys);
         var backend = new HarnessRemoteHostBackend(app, services, ptys, agents);
@@ -95,11 +100,21 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
     public IRemoteSessionBackend Session { get; }
     public IRemoteAgentBackend Agent { get; }
     public IRemotePtyBackend Pty { get; }
+
+    /** 本 host 持有的 PTY 会话(测试用它核对尺寸/存活, 生产路径只经 host.pty.* 暴露)。 */
+    public HostPtySessions Ptys => _ptys;
     public HostFileSystem Files { get; }
     public HostGitService? Git { get; }
     public HostNotificationCenter Notifications { get; }
     public IRemoteSessionEditingBackend SessionEditing { get; }
     public IRemotePluginsBackend? Plugins { get; }
+
+    /** 会话库修复: 这个进程持有库, 所以导入/导出在这里执行。 */
+    public IRepairBackend? Repair { get; }
+
+    /** UI 发布上来的窗格目录: 宿主据此回答 pane_list/pane_read, 并把 pane_send 的输入排队回 UI。 */
+    internal HostPaneWindows Panes { get; }
+    IRemotePaneBackend? IRemoteHostBackend.Panes => Panes;
     public IRemoteNetworkBackend? Network { get; }
     public IRemoteEditorBackend? Editor { get; }
     public HostShareControl ShareControl { get; }
@@ -116,8 +131,12 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
         Pending.Dispose();
         _tracker.Dispose();
         _runtime.DisposeHandles();
+        _paneTools.Dispose();
         await _agents.DisposeAsync().ConfigureAwait(false);
         await _ptys.DisposeAsync().ConfigureAwait(false);
         await Sessions.DisposeAsync().ConfigureAwait(false);
     }
 }
+
+
+

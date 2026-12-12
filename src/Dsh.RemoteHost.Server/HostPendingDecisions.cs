@@ -1,7 +1,7 @@
 namespace Dsh.RemoteHost;
 
 /** 谁给出了结局: 客户端自报名(或连接 id)与连接 id; host 自己取消时没有连接。 */
-public readonly record struct PendingResolver(string Name, string? ConnectionId)
+public readonly record struct PendingResolver(string Name, string? ConnectionId, string? Kind = null, string? SessionId = null)
 {
     public static readonly PendingResolver Host = new("host", null);
 }
@@ -203,5 +203,5 @@ public sealed class HostPendingDecisions : IDisposable
         => HostNotification.Create(HostProtocol.NotificationPendingChanged, new RemotePendingChange(Snapshot(), resolution), HostProtocolJsonContext.Default.RemotePendingChange);
 
     private static RemotePendingResolved Resolved(string requestId, PendingEntry entry, string resolution, PendingResolver resolver)
-        => new(requestId, entry.Kind, entry.SessionId, resolution, resolver.Name, resolver.ConnectionId);
+        => new(requestId, entry.Kind, entry.SessionId, resolution, resolver.Name, resolver.ConnectionId, resolver.Kind, resolver.SessionId);
 }

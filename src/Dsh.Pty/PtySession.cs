@@ -152,12 +152,7 @@ public sealed class PtySession : IDisposable, ITerminalConnection
         }
     }
 
-    /** 独占 CLI attach 使用备用屏投影, GUI/host 订阅使用保留主/备用屏状态的 Snapshot。 */
-    internal byte[] ConsoleSnapshot()
-    {
-        lock (_gate)
-            return Encoding.UTF8.GetBytes(_screen.ConsoleSnapshot(_startInfo.WantsMouse));
-    }
+
 
 
     private void PumpAsync() => Task.Factory.StartNew(
@@ -516,3 +511,5 @@ public sealed class PtySession : IDisposable, ITerminalConnection
         return process;
     }
 }
+
+
