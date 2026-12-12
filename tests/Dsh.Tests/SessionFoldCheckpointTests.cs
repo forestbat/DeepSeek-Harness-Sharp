@@ -81,7 +81,7 @@ public sealed class SessionFoldCheckpointTests : IDisposable
     /**
      * 旧检查点(请求头/上下文还没进快照时写的)仍然走窗口化恢复: 这两个字段从日志里补回来。
      *
-     * 反过来做(缺头就整份恢复)会把 2 秒的冷启动拖成 5 秒 —— 实测过, 教训记在验收报告里。
+     * 反过来做(缺头就整份恢复)会把 2 秒的冷启动拖成 5 秒 —— 教训记在验收报告里。
      */
     [Fact]
     public void LegacyCheckpointWithoutHeader_StillRestoresWindowed_AndBackfillsFromTheLog()

@@ -100,7 +100,7 @@ public sealed class SessionCoarseFrameReframeTests : IDisposable
      * 反过来的一半: 旧日志"一条事件一帧", 帧数远多于按写盘预算应有的数量 —— 写打开时要把它们合成粗帧。
      *
      * 这不是为了随机访问(那些帧本来就小), 而是为了体积: 帧与帧之间的键名/常量冗余只有合成一帧才压得掉
-     * (现场实测 383MB → 17MB, 见 plans/会话历史传输-分页与分块流-2026-12-10.md §6)。
+     * (现场日志被压小过, 见 plans/会话历史传输-分页与分块流-2026-12-10.md §6)。
      * 判据是相对的("平均一帧的明文不到预算的 1/4"), 所以这里不写死帧数, 只断言"帧数少了一个数量级"。
      */
     [Fact]
@@ -160,7 +160,7 @@ public sealed class SessionCoarseFrameReframeTests : IDisposable
      *
      * 旁车(`*.surface`)按"日志长度不许变短"验真, 而重切会把日志压小(383MB → 17MB 那种),
      * 不把旁车按新长度重写一遍, 这份会话以后每次打开都判定检查点失效、整份恢复 ——
-     * 实测 79 万/98 万条的两份真实会话都掉回全量打开(residentFrom=0), 而它们本来是窗口化打开的。
+     * 现场那几份大会话都掉回全量打开(residentFrom=0), 而它们本来是窗口化打开的。
      */
     [Fact]
     public void Reframe_KeepsTheSurfaceCheckpointUsable()

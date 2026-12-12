@@ -11,7 +11,7 @@ namespace Dsh.Persistence;
  * 所以 `Default` 不设条数上限。`MaxEvents` 只留给用例把帧切成它想要的形状(一帧一条、一帧两条)。
  *
  * 消息、工具调用、回合边界与流式 chunk 一样攒批 —— 它们不再单独触发落盘,
- * 否则每条消息、每次工具调用、每个回合边界都会是一个只有一条事件的帧(现场日志实测 99.7%~100% 的帧就是这样)。
+ * 否则每条消息、每次工具调用、每个回合边界都会是一个只有一条事件的帧(现场日志里几乎每一帧都是这样)。
  * 首次落盘仍然立即发生: 日志文件的存在与可见性(会话目录、侧栏)依赖它, 见 JsonlSessionHandle.Append。
  */
 public readonly record struct JsonlWriteBatch(int MaxEvents, TimeSpan Interval)

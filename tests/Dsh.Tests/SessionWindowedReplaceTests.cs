@@ -87,7 +87,7 @@ public sealed class SessionWindowedReplaceTests
      * tool/result 的跨边界替换: 被替换的那**一个** tool/result 节点在窗口之前。
      *
      * 本地表上没有它, 但"恰好替换一个节点"这件事仍然成立(目标就是一个节点), 内容核对走按页取回的原文。
-     * 以前这里直接判"must rewrite exactly one current node", 于是整份会话打不开(实测现场:
+     * 以前这里直接判"must rewrite exactly one current node", 于是整份会话打不开(现场:
      * 会话无法加载: invalid window event at seq 775158)。
      */
     [Fact]

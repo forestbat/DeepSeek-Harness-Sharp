@@ -3086,7 +3086,7 @@ public sealed class ChatPane : ITuiPane
 
     /**
      * 折叠头行点击 = 切换折叠(展开↔收起), 展开的分页折叠正文行点击 = 翻下一页。
-     * 分开的理由: 头行点击若也参与翻页, 用户必须翻完所有页才能收起(实测很难受)。
+     * 分开的理由: 头行点击若也参与翻页, 用户必须翻完所有页才能收起(很折磨人)。
      */
     public bool TryToggleFoldAt(int cellY, ConsoleRect rect)
     {

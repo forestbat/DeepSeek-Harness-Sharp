@@ -978,12 +978,12 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     /**
      * 全量打开时的负载回读来源: 事件只留信封, 访问 `Data` 时才按序号去日志里取。
      *
-     * 为什么不让事件直接持有记录切片: 一份 104 万事件的日志, 解压后的明文是 546MB(实测占常驻的 75%),
+     * 为什么不让事件直接持有记录切片: 长日志解压后的明文能占到常驻内存的大头,
      * 每条事件的切片都指向同一个大数组, 于是只要有一条事件活着, 整份明文就活着。
-     * 走回读则常驻只剩事件对象本身(实测 119MB)。
+     * 走回读则常驻只剩事件对象本身(常驻只剩事件对象本身)。
      *
      * **按页取、留一页**: 逐条扫负载的调用方(全文搜索、时间线、事件图、收件箱)是按序号顺序访问的,
-     * 一条一次回读等于每条都重新开文件 + 解压一帧(实测 129µs/条, 百万条就是两分钟)。
+     * 一条一次回读等于每条都重新开文件 + 解压一帧(每条都重新开文件 + 解压一帧, 百万条就是分钟级)。
      * 按页取则把这份开销摊到整页上, 顺序扫描与全量读同一个量级; 只留最近几页(按字节预算), 换页时自然淘汰。
      *
      * **走 `ReadWindowPage` 而不是直接读帧视图**: 那一条自带"索引与日志对不上就丢掉重切、
@@ -1256,7 +1256,7 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         var location = Locate(parsed.Meta);
         AssertVersion(parsed.Meta, location);
         // 本 harness 不认识的负载**不再丢弃**: 它们解成不透明记录原样保留, 序号也不重排 ——
-// 一旦重排, sourceEventSeqs 与 surfaceOp.start 指向的序号就全部错位(实测让尾窗一路退到文件开头)。
+// 一旦重排, sourceEventSeqs 与 surfaceOp.start 指向的序号就全部错位(会让尾窗一路退到文件开头)。
 // 只有退役的目录内格式(request/header reason="fallback")仍然拒绝。
         var rejected = DropRetiredFormat(parsed.Events);
         if (rejected > 0)
@@ -1472,7 +1472,7 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     /**
      * 派生缓存: 读上次存下的表面折叠结果, 并用"日志没变短、事件没变少"验真。
      *
-     * 表面是派生状态, 折一遍要读整条日志(0.8–1.0M 事件实测 5–21s), 而它只有几百到几千个序号。
+     * 表面是派生状态, 折一遍要读整条日志(百万条事件就是几十秒), 而它只有几百到几千个序号。
      * 缓存按 seq 列表存(zstd 帧, 差值 varint), 与日志并排放在 `*.surface` 里。
      */
     public SurfaceFoldSnapshot? TryLoadSurfaceFold(SessionId id)

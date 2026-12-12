@@ -55,7 +55,7 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
      * 接上一个会话: 读整份日志并折叠(`AgentLoop.Resume` 是同步的, 见下)。
      *
      * 这段是同步的磁盘+CPU 活(百万条会话几秒)。留在 JSON-RPC 的读循环上做完, 客户端同时发出的
-     * "取表头 / 取切片"就全被排在它后面 —— 实测那一次打开里表头请求等了 17s 才开始。
+     * "取表头 / 取切片"就全被排在它后面 —— 表头请求会被排在那些页后面。
      * 交给线程池之后两者真正并行, 打开时间从"和"降到"较大者"。
      */
     public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken)
@@ -97,7 +97,7 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
      * 返回历史的一段; 分页由 RemoteHostServer 按帧预算切, 所以这里的 TotalEventCount 是整段条数。
      *
      * fromEvent/maxEvents 是**范围**而不是"整段历史再切": 会话有一百多万条事件时, 每次翻页都整份物化一遍
-     * 等于把峰值内存与耗时都乘以页数(实测把宿主顶到 OOM)。窗口会话按页读前缀, 这里只取被请求的那一段。
+     * 等于把峰值内存与耗时都乘以页数(能把宿主顶到 OOM)。窗口会话按页读前缀, 这里只取被请求的那一段。
      */
     public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(
         string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken)
@@ -168,7 +168,7 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
      * 会话在内存里也只切磁盘: 内存里的尾巴可能在落盘批量里还没写出, 那几条由实时事件流补, 与切片按序号接上。
      *
      * 切一片是同步的磁盘活(这份日志一条事件一帧, 2000 条就是 2000 次 seek+read, 30ms 量级)。
-     * 留在 JSON-RPC 的读循环上做完, 客户端并发的 4 片就被排成一串(实测每片从 66ms 涨到 280ms, 整份打开 60s);
+     * 留在 JSON-RPC 的读循环上做完, 客户端并发的 4 片就被排成一串(每片都被前一片拖长, 整份打开要几十秒);
      * 交给线程池之后 4 片真正并行。
      */
     public Task<RemoteLogSlice> GetSessionLogSliceAsync(

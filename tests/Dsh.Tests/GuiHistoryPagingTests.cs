@@ -137,7 +137,7 @@ public sealed class GuiHistoryPagingTests
         {
             chat.Dispose();
         }
-        // 重试有界: 补齐失败就停, 不会把宿主刷爆(实测曾经一直重试把界面卡死几分钟)。
+        // 重试有界: 补齐失败就停, 不会把宿主刷爆(一直重试能把界面卡死)。
         Assert.True(probe.SnapshotRequests < 40, $"the client made {probe.SnapshotRequests} snapshot requests for one open");
     });
 

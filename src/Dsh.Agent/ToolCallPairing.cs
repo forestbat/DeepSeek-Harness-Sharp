@@ -7,7 +7,7 @@ namespace Dsh.Agent;
  * 请求投影上的工具调用配对不变量: assistant 的每个 tool_calls 后面必须跟齐对应 call id 的 tool 结果。
  *
  * 会话历史可能缺一段(停写的尾巴、取不回的页、回退或压缩切在配对中间), 而供应商对
- * "assistant 带 tool_calls 却没有 tool 消息"是直接拒绝请求的(实测 deepseek-ly: INVALID_REQUEST)。
+ * "assistant 带 tool_calls 却没有 tool 消息"是直接拒绝请求的(供应商会以 INVALID_REQUEST 直接拒掉)。
  * 所以这里在**发请求之前**把投影补齐: 缺的补一条"结果未知"、孤立的 tool 结果丢掉。
  *
  * 只改这一次请求的消息列表, 不改会话日志, 也不改 surface: 日志里那条悬空调用该怎么记还是怎么记。

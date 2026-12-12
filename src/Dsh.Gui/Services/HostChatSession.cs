@@ -251,7 +251,7 @@ public sealed class HostChatSession : IDisposable
 
     /**
      * 日志字节只覆盖**已经落盘**的前缀: 刚追加、还留在落盘批量里的事件磁盘上还没有。
-     * 只按切片交付就会把最近的几条吞掉(实测: 压缩检查点消息整条消失), 所以缺的尾部按序号从活会话补上。
+     * 只按切片交付就会把最近的几条吞掉(压缩检查点消息会整条消失), 所以缺的尾部按序号从活会话补上。
      */
     private static async Task<HistoryLoad> CompleteWithUnflushedTailAsync(
         RemoteHostClient client,
@@ -354,7 +354,7 @@ public sealed class HostChatSession : IDisposable
      *
      * 续页只看"已经拿到哪一条", 不看页号: 宿主一页有字节预算, 被截断的一页给的是**更短的一段**,
      * 而不是"下一段从这里开始"。按页号(页 × 固定条数)续页会静默跳过被截掉的那几条 ——
-     * 实测 887,072 条的会话因此丢了 477,300..479,999, 客户端随后把它当成跳号, 整个界面停在 53.8%。
+     * 客户端因此把它当成跳号, 整个界面卡在补缺上。
      *
      * 一段装多少条不由客户端定: 请求说的是"从这里到末尾"(maxEvents = 0), 切在哪儿由宿主的字节预算决定。
      * 补不上时**不抛异常**(会话打不开比少一段严重), 而是带着"从哪一条开始缺"的说明返回已拿到的连续前缀。
@@ -794,7 +794,7 @@ public sealed class HostChatSession : IDisposable
     {
         var next = 0;
         // 保留的起点就在**这一遍折叠里**认: 每个事件都会被走一次, 回头再扫一遍只会在惰性历史上
-        // 反复解码同一批段(实测 131MB 的会话因此把投影从 7s 拖到 48s)。
+        // 反复解码同一批段(反复解码同一批段会把投影拖慢一个数量级)。
         var turnStart = -1;
         while (next < _events.Count)
         {

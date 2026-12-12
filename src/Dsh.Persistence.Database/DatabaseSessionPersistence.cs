@@ -242,7 +242,7 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
             // 早先按 64 帧一条 SQL 分批, 百万帧的日志就是一万六千次解析/执行; 而"一次性把全部帧读进 List"
             // 又会把整份日志再拷一遍。行回调里解码两头都避开: 查询一次, 内存里只留解出来的事件。
             // 范围谓词必须是 `first_seq` 上的纯区间: 写成 `first_seq + event_count > ?` 时索引用不上,
-            // 每读一页都退化成扫完整张 frame 表(百万行级, 实测占热开 CPU 的 66%)。
+            // 每读一页都退化成扫完整张 frame 表(百万行级, 是热开的 CPU 大头)。
             // "覆盖起点的那一帧"由子查询按主键倒着取一条, 同样走索引。
             lease.Connection.Query(
                 "SELECT first_seq, event_count, bytes FROM frame WHERE session_id = ?1 AND first_seq >= " +
