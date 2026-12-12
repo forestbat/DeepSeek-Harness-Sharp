@@ -39,6 +39,7 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
         SessionEditing = new RemoteSessionEditingClient(this, channel.AttachGenerated<ISessionEditingRpc>());
         Plugins = new RemotePluginsClient(this, channel.AttachGenerated<IPluginsRpc>());
         Network = new RemoteNetworkClient(this, channel.AttachGenerated<INetworkRpc>());
+        Software = new RemoteSoftwareClient(this, channel.AttachGenerated<ISoftwareRpc>());
         Editor = new RemoteEditorClient(this, channel);
         Share = channel.AttachGenerated<IHostShareRpc>();
         _ = ObserveClosedAsync(channel.Completion);
@@ -53,6 +54,7 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
     public RemoteSessionEditingClient SessionEditing { get; }
     public RemotePluginsClient Plugins { get; }
     public RemoteNetworkClient Network { get; }
+    public RemoteSoftwareClient Software { get; }
     public RemoteEditorClient Editor { get; }
     public IHostShareRpc Share { get; }
     IWorkspaceAgents IWorkspaceHost.Agent => Agent;
@@ -74,6 +76,7 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
     IWorkspaceSessionEditing IWorkspaceHost.SessionEditing => SessionEditing;
     IWorkspacePlugins IWorkspaceHost.Plugins => Plugins;
     IWorkspaceNetwork IWorkspaceHost.Network => Network;
+    IWorkspaceSoftware IWorkspaceHost.Software => Software;
     IWorkspaceTerminals IWorkspaceHost.Pty => Pty;
 
     internal bool IsClosed => _closed.Task.IsCompleted;
@@ -428,6 +431,9 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
     public Task PtyOutputAsync(RemotePtyFrame frame, CancellationToken cancellationToken = default)
         => _pty.OnOutputAsync(frame);
 
+    public Task SoftwareEventAsync(RemoteSoftwareEvent frame, CancellationToken cancellationToken = default)
+        => Software.OnEventAsync(frame);
+
     /** 反向调用: host 请本端打开/取消编辑器。 */
     public Task<EditorResult> ClientOpenAsync(RemoteEditorOpen request, CancellationToken cancellationToken = default)
         => Editor.ClientOpenAsync(request, cancellationToken);
@@ -503,6 +509,9 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
 
         public async Task PtyOutputAsync(RemotePtyFrame frame, CancellationToken cancellationToken = default)
             => await (await OwnerAsync().ConfigureAwait(false)).PtyOutputAsync(frame, cancellationToken).ConfigureAwait(false);
+
+        public async Task SoftwareEventAsync(RemoteSoftwareEvent frame, CancellationToken cancellationToken = default)
+            => await (await OwnerAsync().ConfigureAwait(false)).SoftwareEventAsync(frame, cancellationToken).ConfigureAwait(false);
 
         /** client.ide.* 两条反向方法按线协议名登记。 */
         public (string Method, Delegate Handler)[] Methods() =>

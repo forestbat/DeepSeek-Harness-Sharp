@@ -1,0 +1,655 @@
+using System.Text.Json;
+using Dsh.Agent;
+using Dsh.Boot;
+using Dsh.Core;
+using Dsh.Fleet;
+using Dsh.Gui.Services;
+using Dsh.Gui.ViewModels;
+using Dsh.Interaction;
+using Dsh.Llm;
+using Dsh.Plugins;
+using Dsh.RemoteHost;
+using Dsh.Runtime;
+using Dsh.Safety;
+using Dsh.Software;
+using Dsh.Software.Execution;
+using Dsh.Software.Gui;
+using Dsh.Software.Platform;
+using Dsh.Software.Tools;
+using Dsh.Subprocess;
+using Dsh.Workspace;
+
+namespace Dsh.Tests;
+
+/** End-to-end tests for real ProcessCommandRunner/SubprocessService, SoftwareExecutor, SafetyBoundary spawn gates, RPC, and GUI view models. */
+public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
+{
+    private readonly string _root = TempTree.CreateDirectory("software-int");
+
+    public void Dispose() => TempTree.Delete(_root);
+
+    [Fact]
+    public async Task SoftwareService_RealSubprocessExecutesOverlayInstallVerifiesBinaryAndScrubsAndRedactsSecrets()
+    {
+        var binDir = Path.Combine(_root, "bin");
+        Directory.CreateDirectory(binDir);
+        var markerScript = OperatingSystem.IsWindows()
+            ? Path.Combine(binDir, "demo-real.cmd")
+            : Path.Combine(binDir, "demo-real");
+
+        var overlayPath = Path.Combine(_root, "real-overlay.yaml");
+        var redactedToken = string.Concat("ghp_", "0123456789abcdefghijklmnopqrstuvwxyz");
+        var installCmd = OperatingSystem.IsWindows()
+            ? $"echo SECRET={redactedToken}; Set-Content -Path '{markerScript}' -Value '@echo off`r`necho demo-real 3.1.4'"
+            : $"echo SECRET={redactedToken}; printf '#!/bin/sh\\necho demo-real 3.1.4\\n' > '{markerScript}' && chmod +x '{markerScript}'";
+        File.WriteAllText(overlayPath, $$"""
+            env:
+              path:
+                - "{{binDir.Replace("\\", "/", StringComparison.Ordinal)}}"
+            tools:
+              demo-real:
+                desc: "Real subprocess test CLI"
+                detect:
+                  cmd: "demo-real --version"
+                  version: 'demo-real (\S+)'
+                install:
+                  - { run: {{JsonSerializer.Serialize(installCmd)}} }
+            """);
+
+        var home = new HarnessHome(Path.Combine(_root, "dsh-home"));
+        using var service = new SoftwareService(
+            home,
+            new SoftwareOptions { CatalogOverlayPaths = [overlayPath] },
+            homeDirOverride: _root);
+
+        var before = await service.QuerySnapshotAsync(cancellationToken: TestContext.Current.CancellationToken);
+        var item = Assert.Single(before.Items, i => i.Status.Id == "demo-real");
+        Assert.False(item.Status.Present);
+
+        List<SoftwareRunEvent> events = [];
+        var plan = await service.PlanAsync("install", ["demo-real"], cancellationToken: TestContext.Current.CancellationToken);
+        Assert.NotNull(plan.PlanId);
+        var run = await service.RunAsync(
+            "run-real-1",
+            "install",
+            ["demo-real"],
+            planId: plan.PlanId,
+            onEvent: ev => events.Add(ev),
+            cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.True(run.Succeeded);
+        Assert.Equal((1, 1, 0), (run.Ok, run.Total, run.Failed));
+        Assert.Contains(events, e => e.Event == "unit_done" && e.Outcome == "ok" && e.Version == "3.1.4");
+        Assert.DoesNotContain(events, e => e.Line is not null && e.Line.Contains("0123456789", StringComparison.Ordinal));
+
+        var after = await service.QuerySnapshotAsync(cancellationToken: TestContext.Current.CancellationToken);
+        var installed = Assert.Single(after.Items, i => i.Status.Id == "demo-real");
+        Assert.True(installed.Status.Present);
+        Assert.Equal("3.1.4", installed.Status.Version);
+        Assert.Equal("managed", installed.Status.Ownership);
+
+        // Consuming the same single-use planId a second time must fail fast rather than silently re-planning.
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.RunAsync("run-real-2", "install", ["demo-real"], planId: plan.PlanId, cancellationToken: TestContext.Current.CancellationToken));
+
+        var doctor = service.Doctor();
+        Assert.Equal(SoftwareService.EngineVersion, doctor.EngineVersion);
+        Assert.Empty(doctor.Warnings);
+    }
+
+    [Fact]
+    public async Task AgentTools_PlanOnceRunOnceAndEnforceProcessSpawnSafetyBoundary()
+    {
+        var home = new HarnessHome(Path.Combine(_root, "tools-home"));
+        var overlayPath = Path.Combine(_root, "tool-overlay.json");
+        File.WriteAllText(overlayPath, """
+            {
+              "tools": {
+                "sample-pkg": {
+                  "desc": "Sample pkg",
+                  "detect": { "cmd": "sample-pkg --version", "version": "v(\\S+)" },
+                  "install": [{ "run": "install sample-pkg" }]
+                },
+                "fresh-pkg": {
+                  "desc": "Fresh pkg",
+                  "detect": { "cmd": "fresh-pkg --version", "version": "v(\\S+)" },
+                  "install": [{ "run": "install fresh-pkg" }]
+                }
+              }
+            }
+            """);
+
+        var currentSafety = new SafetySettings { AutoApprove = false };
+        var ctx = new Context();
+        _ = new SystemPrompt(ctx, new SystemPromptConfig());
+        var runtime = new ToolRuntime(ctx);
+        _ = new LlmRuntime(ctx);
+        _ = new SafetyPolicySource(ctx, () => new HarnessSettings { Safety = currentSafety });
+        _ = ApprovalService.Register(ctx);
+        var sessionId = SessionId.Create(Guid.NewGuid().ToString("N"));
+        var session = Session.Create(sessionId, null, new SessionHeader
+        {
+            Version = SessionHeader.SessionFormatVersion,
+            Id = sessionId,
+            Cwd = _root,
+            CreatedAt = 0,
+            IsSeeded = false,
+        });
+        session.Append(new TurnStartPayload(1));
+        using var agent = new AgentLoopAgent(ctx, sessionId, new AgentOptions(), session, _ => 0);
+
+        var countingRunner = new CountingScriptedRunner();
+        using var service = new SoftwareService(home, new SoftwareOptions { CatalogOverlayPaths = [overlayPath] }, ctx, homeDirOverride: _root, runnerOverride: countingRunner);
+        using var tools = new SoftwareTools(service).Register(ctx);
+
+        var statusTool = runtime.Get("software_status")!;
+        var installTool = runtime.Get("software_install")!;
+        Assert.True(statusTool.IsConcurrencySafe?.Invoke(JsonDocument.Parse("{}").RootElement));
+        Assert.True(installTool.MediatesFileAccess);
+
+        // 1. User denial rejects software_install before running.
+        using (ApprovalAnswerers.DenyAll(ctx))
+        {
+            var denied = await runtime.Execute(new ToolExecutionInput
+            {
+                CallId = ToolCallId.Create(Guid.NewGuid().ToString("N")),
+                Name = "software_install",
+                Arguments = JsonDocument.Parse("""{"items":["sample-pkg"]}""").RootElement,
+                Agent = agent,
+                Signal = TestContext.Current.CancellationToken,
+            });
+            Assert.True(denied.IsError);
+        }
+
+        // 2. A blacklist rule matching intent "spawn" must block software_install even with AutoApprove = true.
+        currentSafety = new SafetySettings
+        {
+            AutoApprove = true,
+            Blacklist = new Dictionary<string, PermissionMatcher>(StringComparer.Ordinal)
+            {
+                ["deny-software-spawn"] = new PermissionMatcher { Tool = ["software_install"], Intent = "spawn" },
+            },
+        };
+        var blacklisted = await runtime.Execute(new ToolExecutionInput
+        {
+            CallId = ToolCallId.Create(Guid.NewGuid().ToString("N")),
+            Name = "software_install",
+            Arguments = JsonDocument.Parse("""{"items":["sample-pkg"]}""").RootElement,
+            Agent = agent,
+            Signal = TestContext.Current.CancellationToken,
+        });
+        Assert.True(blacklisted.IsError);
+
+        // Both failed runs share the 30s probe cache so each tool in the catalog was probed only once.
+        Assert.Equal(1, countingRunner.ProbeCount("sample-pkg"));
+        Assert.Equal(1, countingRunner.ProbeCount("fresh-pkg"));
+
+        // 3. Approved install reuses cached Plan probes and verifies post-install once (1 + 1 = 2 total).
+        currentSafety = new SafetySettings { AutoApprove = false };
+        using (ApprovalAnswerers.AutoApprove(ctx))
+        {
+            var approved = await runtime.Execute(new ToolExecutionInput
+            {
+                CallId = ToolCallId.Create(Guid.NewGuid().ToString("N")),
+                Name = "software_install",
+                Arguments = JsonDocument.Parse("""{"items":["fresh-pkg"]}""").RootElement,
+                Agent = agent,
+                Signal = TestContext.Current.CancellationToken,
+            });
+            var success = Assert.IsType<ToolExecutionResult.Success>(approved);
+            Assert.False(success.IsError);
+            Assert.True(success.Value.GetProperty("succeeded").GetBoolean());
+            Assert.Equal(2, countingRunner.ProbeCount("fresh-pkg"));
+        }
+
+        // 4. Starting from a cold cache, Plan -> Run probes an item once during Plan and once during post-install verify (never double-planning).
+        var coldHome = new HarnessHome(Path.Combine(_root, "tools-cold-home"));
+        var coldRunner = new CountingScriptedRunner();
+        var coldCtx = new Context();
+        _ = new SystemPrompt(coldCtx, new SystemPromptConfig());
+        var coldRuntime = new ToolRuntime(coldCtx);
+        _ = new LlmRuntime(coldCtx);
+        _ = new SafetyPolicySource(coldCtx, () => new HarnessSettings { Safety = new SafetySettings { AutoApprove = true } });
+        _ = ApprovalService.Register(coldCtx);
+        using var coldAgent = new AgentLoopAgent(coldCtx, sessionId, new AgentOptions(), session, _ => 0);
+        using var coldService = new SoftwareService(coldHome, new SoftwareOptions { CatalogOverlayPaths = [overlayPath] }, coldCtx, homeDirOverride: _root, runnerOverride: coldRunner);
+        using var coldTools = new SoftwareTools(coldService).Register(coldCtx);
+        var coldExec = await coldRuntime.Execute(new ToolExecutionInput
+        {
+            CallId = ToolCallId.Create(Guid.NewGuid().ToString("N")),
+            Name = "software_install",
+            Arguments = JsonDocument.Parse("""{"items":["sample-pkg"]}""").RootElement,
+            Agent = coldAgent,
+            Signal = TestContext.Current.CancellationToken,
+        });
+        var coldSuccess = Assert.IsType<ToolExecutionResult.Success>(coldExec);
+        Assert.False(coldSuccess.IsError);
+        Assert.True(coldSuccess.Value.GetProperty("succeeded").GetBoolean());
+        Assert.Equal(2, coldRunner.ProbeCount("sample-pkg"));
+    }
+
+    [Fact(Timeout = 180000)]
+    public async Task HostRpc_RoundTripsSoftwareStatusAndExplain()
+    {
+        await using var host = await HarnessHostFixture.CreateAsync("swr", TestContext.Current.CancellationToken);
+        await using var client = await host.ConnectAsync("software-client", TestContext.Current.CancellationToken);
+
+        Assert.True(client.Supports(SoftwareProtocol.Capability));
+        var ensured = await client.Software.EnsureAsync(cancellationToken: TestContext.Current.CancellationToken);
+        Assert.True(ensured.Available);
+        Assert.True(ensured.PlatformSupported);
+
+        var snapshot = await client.Software.StatusAsync(cancellationToken: TestContext.Current.CancellationToken);
+        Assert.True(snapshot.Available);
+        Assert.NotEmpty(snapshot.Items);
+
+        var explain = await client.Software.ExplainAsync("ripgrep", TestContext.Current.CancellationToken);
+        Assert.Equal("ripgrep", explain.Item.Id);
+    }
+
+    [Fact]
+    public async Task SoftwarePageViewModel_AndNewSessionViewModel_ManageRecommendedAndOptionalAgentTools()
+    {
+        var fakeHost = new FakeWorkspaceHost();
+        using var vm = new SoftwarePageViewModel(
+            (_, _) => Task.FromResult<IWorkspaceHost>(fakeHost),
+            ["local"],
+            "local",
+            autoLoad: false);
+
+        await vm.RefreshAsync();
+        Assert.Equal(2, vm.Items.Count);
+        Assert.True(vm.IsCapabilityAvailable);
+
+        vm.OnlyMissing = true;
+        var missing = Assert.Single(vm.Items);
+        Assert.Equal("ripgrep", missing.Id);
+
+        await vm.InstallSelectedAsync();
+        Assert.Contains(vm.LogLines, line => line.Contains("ripgrep", StringComparison.Ordinal));
+        Assert.True(fakeHost.SoftwareDomain.RipgrepInstalled);
+        Assert.NotNull(fakeHost.SoftwareDomain.LastRunPlanId);
+
+        // Optional external ACP/CLI coding agents resolve via RemoteAgentCatalogEntry.SoftwareItemId inside NewSessionViewModel.
+        await using var host = await HarnessHostFixture.CreateAsync(
+            "sws",
+            TestContext.Current.CancellationToken,
+            decorateBackend: backend =>
+            {
+                var installed = false;
+                return new CatalogSwappingBackend(backend, () => installed, () => installed = true);
+            });
+        var fleetOptions = new FleetOptions();
+        await using var fleet = new FleetWorkspace(new FleetWorkspaceServices(
+            new MachineStore(new HarnessHome(host.Root)),
+            fleetOptions,
+            () => new FleetClient([MachineSpec.Local(host.Root, MachineSpec.LocalName)], fleetOptions)));
+        var fleetActions = new FleetSessionActions(fleet);
+        using var newSession = new NewSessionViewModel(fleet, fleetActions, MachineSpec.LocalName, _root);
+        fleet.Start();
+
+        for (var i = 0; i < 60 && !newSession.HasInstallableMissingAgents; i++)
+            await Task.Delay(50, TestContext.Current.CancellationToken);
+
+        var installAction = Assert.Single(newSession.InstallableMissingAgents);
+        Assert.Equal("codex", installAction.CatalogId);
+
+        await newSession.InstallMissingAgentCommand.ExecuteAsync(installAction);
+        Assert.Empty(newSession.InstallableMissingAgents);
+        Assert.True(newSession.Agents.Single(a => a.Entry.AgentKind == "codex").IsAvailable);
+    }
+
+    [Fact]
+    public async Task ProcessCommandRunner_FastPathsSimpleCommandsPreservesShellOperatorsAndScrubsSecrets()
+    {
+        Assert.NotNull(SoftwareShell.TryParseSimpleCommand("rg --version", "linux"));
+        Assert.NotNull(SoftwareShell.TryParseSimpleCommand("winget list --id BurntSushi.ripgrep --exact", "windows"));
+        Assert.Null(SoftwareShell.TryParseSimpleCommand("echo a | cat", "linux"));
+        Assert.Null(SoftwareShell.TryParseSimpleCommand("foo && bar", "linux"));
+        Assert.Null(SoftwareShell.TryParseSimpleCommand("PATH=\"$PATH:/sbin\" lspci --version", "linux"));
+        Assert.Null(SoftwareShell.TryParseSimpleCommand("test -d \"$HOME\"", "linux"));
+        Assert.Null(SoftwareShell.TryParseSimpleCommand("command -v git", "linux"));
+        Assert.Null(SoftwareShell.TryParseSimpleCommand("Get-Command git", "windows"));
+        Assert.Null(SoftwareShell.TryParseSimpleCommand("pwsh -NoProfile -Command echo", "windows"));
+
+        var hostFacts = SoftwareFacts.Probe(userMode: true, homeDirOverride: _root);
+        var winFacts = hostFacts with { Os = "windows", DistroId = "windows", DistroName = "Windows", Families = ["windows"] };
+        using var runner = new ProcessCommandRunner();
+
+        // Missing simple binary returns 127 immediately without spawning a shell.
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        var missing = await runner.CaptureAsync(
+            "definitely-missing-software-probe-xyz --version",
+            winFacts,
+            _root,
+            TimeSpan.FromSeconds(5),
+            TestContext.Current.CancellationToken);
+        started.Stop();
+        Assert.Equal(127, missing.ExitCode);
+        Assert.Contains("not found", missing.Stderr, StringComparison.OrdinalIgnoreCase);
+        Assert.True(started.Elapsed < TimeSpan.FromSeconds(2), $"Missing binary probe took {started.Elapsed.TotalMilliseconds:0}ms");
+
+        // Shell operators execute via SubprocessService and redact emitted credentials.
+        var hostPath = Environment.GetEnvironmentVariable("PATH") ?? "";
+        var piped = await runner.CaptureAsync(
+            "echo fast-path-one; echo sk-0123456789abcdefghij",
+            hostFacts,
+            hostPath,
+            TimeSpan.FromSeconds(10),
+            TestContext.Current.CancellationToken);
+        Assert.Equal(0, piped.ExitCode);
+        Assert.Contains("fast-path-one", piped.Stdout, StringComparison.Ordinal);
+        Assert.DoesNotContain("sk-0123456789abcdefghij", piped.Stdout, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task TryParseSimpleCommand_SupportsQuotedPathsAndExecutesSpacedPaths()
+    {
+        var winSpaced = SoftwareShell.TryParseSimpleCommand("'C:\\Program Files\\Git\\cmd\\git.exe' --version", "windows");
+        Assert.NotNull(winSpaced);
+        Assert.Equal(@"C:\Program Files\Git\cmd\git.exe", winSpaced.Value.Executable);
+        Assert.Equal(["--version"], winSpaced.Value.Arguments);
+
+        var winDouble = SoftwareShell.TryParseSimpleCommand("\"C:\\Program Files\\Git\\cmd\\git.exe\" --version", "windows");
+        Assert.NotNull(winDouble);
+        Assert.Equal(@"C:\Program Files\Git\cmd\git.exe", winDouble.Value.Executable);
+        Assert.Equal(["--version"], winDouble.Value.Arguments);
+
+        var winEscapedSingle = SoftwareShell.TryParseSimpleCommand("'C:\\Users\\O''Brien\\App Data\\tool.exe' --flag \"hello world\"", "windows");
+        Assert.NotNull(winEscapedSingle);
+        Assert.Equal(@"C:\Users\O'Brien\App Data\tool.exe", winEscapedSingle.Value.Executable);
+        Assert.Equal(["--flag", "hello world"], winEscapedSingle.Value.Arguments);
+
+        var posixEscaped = SoftwareShell.TryParseSimpleCommand("'/opt/my tools/O'\\''Brien/rg' --version", "linux");
+        Assert.NotNull(posixEscaped);
+        Assert.Equal("/opt/my tools/O'Brien/rg", posixEscaped.Value.Executable);
+        Assert.Equal(["--version"], posixEscaped.Value.Arguments);
+
+        var dpkg = SoftwareShell.TryParseSimpleCommand("dpkg-query -W -f='${Version}\\n' git", "linux");
+        Assert.NotNull(dpkg);
+        Assert.Equal("dpkg-query", dpkg.Value.Executable);
+        Assert.Equal(["-W", "-f=${Version}\\n", "git"], dpkg.Value.Arguments);
+
+        Assert.Null(SoftwareShell.TryParseSimpleCommand("'C:\\Program Files\\git.exe --version", "windows"));
+        Assert.Null(SoftwareShell.TryParseSimpleCommand("'' --version", "windows"));
+        Assert.Null(SoftwareShell.TryParseSimpleCommand("'C:\\Program Files\\PowerShell\\7\\pwsh.exe' -Command echo", "windows"));
+        Assert.Null(SoftwareShell.TryParseSimpleCommand("\"%ProgramFiles%\\git.exe\" --version", "windows"));
+        Assert.Null(SoftwareShell.TryParseSimpleCommand("\"$env:ProgramFiles\\git.exe\" --version", "windows"));
+
+        var hostFacts = SoftwareFacts.Probe(userMode: true, homeDirOverride: _root);
+        var spacedDir = Path.Combine(_root, "dir with spaces");
+        Directory.CreateDirectory(spacedDir);
+        using var runner = new ProcessCommandRunner();
+
+        if (OperatingSystem.IsWindows())
+        {
+            var batchPath = Path.Combine(spacedDir, "probe tool.cmd");
+            File.WriteAllText(batchPath, "@echo off\r\necho spaced-ok %1\r\n");
+            var cmd = $"{SoftwareShell.Quote(batchPath, hostFacts.Os)} --version";
+            var res = await runner.CaptureAsync(cmd, hostFacts, spacedDir, TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            Assert.Equal(0, res.ExitCode);
+            Assert.Contains("spaced-ok --version", res.Stdout, StringComparison.Ordinal);
+        }
+        else
+        {
+            var scriptPath = Path.Combine(spacedDir, "probe tool");
+            File.WriteAllText(scriptPath, "#!/bin/sh\necho \"spaced-ok $1\"\n");
+            File.SetUnixFileMode(scriptPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            var cmd = $"{SoftwareShell.Quote(scriptPath, hostFacts.Os)} --version";
+            var res = await runner.CaptureAsync(cmd, hostFacts, spacedDir, TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            Assert.Equal(0, res.ExitCode);
+            Assert.Contains("spaced-ok --version", res.Stdout, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact(Timeout = 30000)]
+    public async Task ProcessCommandRunner_TimeoutKillsTreeAndDoesNotHangOnLeakedPipeHandles()
+    {
+        var hostFacts = SoftwareFacts.Probe(userMode: true, homeDirOverride: Path.GetTempPath());
+        var hostPath = Environment.GetEnvironmentVariable("PATH") ?? "";
+        var pidFile = Path.Combine(_root, "grandchild.pid");
+        using var runner = new ProcessCommandRunner();
+
+        var timeout = OperatingSystem.IsWindows() ? TimeSpan.FromMilliseconds(1500) : TimeSpan.FromMilliseconds(400);
+        var maxElapsed = OperatingSystem.IsWindows() ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(4);
+        var cmd = OperatingSystem.IsWindows()
+            ? "Write-Output before-hang; cmd /c \"start /b ping -n 10 127.0.0.1\"; Start-Sleep -Seconds 10"
+            : $"echo before-hang; ( sh -c 'echo $$ >> \"$1\"; exec sleep 10' _ {SoftwareShell.QuotePosix(pidFile)} </dev/null & ); sleep 10";
+
+        try
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var output = await runner.CaptureAsync(cmd, hostFacts, hostPath, timeout, TestContext.Current.CancellationToken);
+            sw.Stop();
+
+            Assert.True(output.TimedOut);
+            Assert.Equal(-1, output.ExitCode);
+            Assert.Contains("before-hang", output.Stdout, StringComparison.Ordinal);
+            Assert.True(sw.Elapsed < maxElapsed, $"CaptureAsync hung for {sw.Elapsed.TotalMilliseconds:0}ms after timeout");
+
+            List<string> streamed = [];
+            var streamSw = System.Diagnostics.Stopwatch.StartNew();
+            await Assert.ThrowsAsync<TimeoutException>(() => runner.StreamAsync(
+                cmd, hostFacts, hostPath, Path.GetTempPath(), timeout, line =>
+                {
+                    lock (streamed)
+                        streamed.Add(line);
+                }, TestContext.Current.CancellationToken));
+            streamSw.Stop();
+            Assert.Contains(streamed, line => line.Contains("before-hang", StringComparison.Ordinal));
+            Assert.True(streamSw.Elapsed < maxElapsed, $"StreamAsync hung for {streamSw.Elapsed.TotalMilliseconds:0}ms after timeout");
+        }
+        finally
+        {
+            if (File.Exists(pidFile))
+            {
+                foreach (var line in File.ReadAllLines(pidFile))
+                {
+                    if (int.TryParse(line.Trim(), out var pid))
+                    {
+                        try
+                        {
+                            using var proc = System.Diagnostics.Process.GetProcessById(pid);
+                            if (!proc.HasExited)
+                                proc.Kill(entireProcessTree: true);
+                        }
+                        catch (Exception)
+                        {
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private sealed class CountingScriptedRunner : ISoftwareCommandRunner
+    {
+        private readonly HashSet<string> _installed = new(StringComparer.Ordinal);
+        private int _sampleProbeCount;
+        private int _freshProbeCount;
+
+        public int ProbeCount(string toolId) => toolId switch
+        {
+            "sample-pkg" => Volatile.Read(ref _sampleProbeCount),
+            "fresh-pkg" => Volatile.Read(ref _freshProbeCount),
+            _ => 0,
+        };
+
+        public void Reset()
+        {
+            Interlocked.Exchange(ref _sampleProbeCount, 0);
+            Interlocked.Exchange(ref _freshProbeCount, 0);
+        }
+
+        public int RecommendedConcurrency(int requestedJobs) => requestedJobs;
+
+        public Task<CommandOutput> CaptureAsync(string command, SoftwareFacts facts, string effectivePath, TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            foreach (var toolId in new[] { "sample-pkg", "fresh-pkg" })
+            {
+                if (!command.Contains($"{toolId} --version", StringComparison.Ordinal))
+                    continue;
+                if (toolId == "sample-pkg")
+                    Interlocked.Increment(ref _sampleProbeCount);
+                else
+                    Interlocked.Increment(ref _freshProbeCount);
+                return Task.FromResult(_installed.Contains(toolId)
+                    ? new CommandOutput(0, "v1.0.0", "")
+                    : new CommandOutput(127, "", "not found"));
+            }
+            return Task.FromResult(new CommandOutput(1, "", ""));
+        }
+
+        public Task<int> StreamAsync(string command, SoftwareFacts facts, string effectivePath, string workingDirectory, TimeSpan timeout, Action<string> onLine, CancellationToken cancellationToken, ToolRunContext? runContext = null)
+        {
+            foreach (var toolId in new[] { "sample-pkg", "fresh-pkg" })
+            {
+                if (!command.Contains(toolId, StringComparison.Ordinal))
+                    continue;
+                _installed.Add(toolId);
+                onLine($"installing {toolId}...");
+            }
+            return Task.FromResult(0);
+        }
+
+        public Task<HttpQueryResult> HttpGetAsync(string url, CancellationToken cancellationToken)
+            => Task.FromResult(new HttpQueryResult(404, ""));
+
+        public Task<HttpDownloadResult> HttpDownloadToTempAsync(string url, string targetDirectory, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+    }
+
+    private sealed class FakeWorkspaceHost : IWorkspaceHost
+    {
+        public HostHelloResponse Hello => new(true, HostProtocol.Version, HostProtocol.ReleaseVersion, null, [SoftwareProtocol.Capability]);
+        public bool Supports(string capability) => capability == SoftwareProtocol.Capability;
+        public Task<long> PingAsync(CancellationToken cancellationToken = default) => Task.FromResult(1L);
+        public Task<HostInfo> InfoAsync(CancellationToken cancellationToken = default) => Task.FromResult(new HostInfo(HostProtocol.Version, HostProtocol.ReleaseVersion, "linux", "/tmp"));
+        public Task<bool> ShutdownAsync(CancellationToken cancellationToken = default) => Task.FromResult(false);
+        public IWorkspaceAgents Agent => throw new NotSupportedException();
+        public T? GetCapability<T>() where T : class => null;
+        public IWorkspaceFiles Files => throw new NotSupportedException();
+        public IWorkspaceGit Git => throw new NotSupportedException();
+        public IWorkspaceNotifications Notifications => throw new NotSupportedException();
+        public IWorkspaceSessionEditing SessionEditing => throw new NotSupportedException();
+        public IWorkspacePlugins Plugins => throw new NotSupportedException();
+        public IWorkspaceNetwork Network => throw new NotSupportedException();
+        public IWorkspaceTerminals Pty => throw new NotSupportedException();
+        public FakeSoftwareDomain SoftwareDomain { get; } = new();
+        public IWorkspaceSoftware Software => SoftwareDomain;
+        public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([]);
+        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null) => throw new NotSupportedException();
+        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null) => throw new NotSupportedException();
+        public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public IAsyncEnumerable<RemoteSessionEvent> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task InterruptAsync(string sessionId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<string>> ListToolsAsync(string sessionId, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<string>>([]);
+        public IAsyncEnumerable<RemotePendingChange> PendingChangesAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<bool> RespondApprovalAsync(string requestId, bool allow, string? reason = null, CancellationToken cancellationToken = default, bool rememberForSession = false, bool cancelled = false) => throw new NotSupportedException();
+        public Task<bool> RespondQuestionAsync(string requestId, IReadOnlyList<RemoteQuestionAnswerItem> answers, CancellationToken cancellationToken = default, string status = "answered", string? reason = null) => throw new NotSupportedException();
+        public Task<RemotePendingList> ListPendingAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<RemoteSessionSummary>> ListHostSessionsAsync(CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([]);
+        public IAsyncEnumerable<RemoteSessionChange> HostSessionChangesAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
+    }
+
+    private sealed class FakeSoftwareDomain : IWorkspaceSoftware
+    {
+        public bool RipgrepInstalled { get; private set; }
+        public string? LastRunPlanId { get; private set; }
+
+        public Task<RemoteSoftwareEnsureResult> EnsureAsync(bool installIfMissing = true, CancellationToken cancellationToken = default)
+            => Task.FromResult(new RemoteSoftwareEnsureResult(true, true, "1.0.0"));
+
+        public Task<RemoteSoftwareSnapshot> StatusAsync(bool refreshLatest = false, CancellationToken cancellationToken = default)
+            => Task.FromResult(new RemoteSoftwareSnapshot(
+                true,
+                true,
+                "1.0.0",
+                [
+                    new RemoteSoftwareItem("gh", "tool", "base", "installed", true, "2.67.0", "managed", Description: "GitHub CLI", IsRecommended: true),
+                    new RemoteSoftwareItem("ripgrep", "tool", "base", RipgrepInstalled ? "installed" : "missing", RipgrepInstalled, RipgrepInstalled ? "14.1.0" : null, RipgrepInstalled ? "managed" : null, Description: "Fast recursive grep (with PCRE2)", IsRecommended: true),
+                ]));
+
+        public Task<RemoteSoftwarePlan> PlanAsync(string operation, IReadOnlyList<string> items, CancellationToken cancellationToken = default)
+            => Task.FromResult(new RemoteSoftwarePlan(
+                [new RemoteSoftwarePlanUnit("ripgrep", "tool", operation, "winget", "user", [new RemoteSoftwarePlanStep("install", "winget install --id BurntSushi.ripgrep.MSVC --exact --silent --accept-package-agreements --accept-source-agreements --scope user")], [], "requested")],
+                [],
+                false,
+                PlanId: "fake-plan-id"));
+
+        public Task<RemoteSoftwareRunResult> RunAsync(string runId, string operation, IReadOnlyList<string> items, bool force = false, Action<RemoteSoftwareEvent>? onEvent = null, string? planId = null, CancellationToken cancellationToken = default)
+        {
+            LastRunPlanId = planId;
+            RipgrepInstalled = true;
+            onEvent?.Invoke(new RemoteSoftwareEvent(runId, "line", 0, "ripgrep", Line: "installed ripgrep"));
+            onEvent?.Invoke(new RemoteSoftwareEvent(runId, "unit_done", 0, "ripgrep", Outcome: "ok", Version: "14.1.0"));
+            return Task.FromResult(new RemoteSoftwareRunResult(runId, true, 1, 1, 0, 0));
+        }
+
+        public Task<bool> CancelAsync(string runId, CancellationToken cancellationToken = default) => Task.FromResult(true);
+
+        public Task<RemoteSoftwareExplain> ExplainAsync(string itemId, CancellationToken cancellationToken = default)
+            => Task.FromResult(new RemoteSoftwareExplain(
+                new RemoteSoftwareItem(itemId, "tool", "base", "ripgrep", RipgrepInstalled),
+                "Fast recursive grep (with PCRE2)",
+                "rg --version",
+                RipgrepInstalled ? 0 : 1,
+                RipgrepInstalled ? "ripgrep 14.1.0" : "not found"));
+    }
+
+    private sealed class CatalogSwappingBackend(
+        IRemoteHostBackend inner,
+        Func<bool> isInstalled,
+        Action markInstalled) : IRemoteHostBackend, IRemoteAgentBackend, IRemoteSoftwareBackend
+    {
+        public HostPendingDecisions Pending => inner.Pending;
+        public HostSessionRegistry Sessions => inner.Sessions;
+        public Task<HostInfo> InfoAsync(CancellationToken cancellationToken) => inner.InfoAsync(cancellationToken);
+        public IRemoteSessionBackend Session => inner.Session;
+        public IRemoteAgentBackend Agent => this;
+        public IRemotePtyBackend? Pty => inner.Pty;
+        public HostFileSystem? Files => inner.Files;
+        public HostGitService? Git => inner.Git;
+        public HostNotificationCenter? Notifications => inner.Notifications;
+        public IRemoteSessionEditingBackend? SessionEditing => inner.SessionEditing;
+        public IRemotePluginsBackend? Plugins => inner.Plugins;
+        public IRemoteNetworkBackend? Network => inner.Network;
+        public IRemoteSoftwareBackend Software => this;
+        public IRemoteEditorBackend? Editor => inner.Editor;
+
+        public Task<IReadOnlyList<RemoteAgentCatalogEntry>> AgentCatalogAsync(CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<RemoteAgentCatalogEntry>>(
+            [
+                new RemoteAgentCatalogEntry(HostAgentKinds.Dsharp, "DSH", HostSessionKinds.Harness, true, false, false, true, false),
+                new RemoteAgentCatalogEntry("codex", "Codex", "codex", isInstalled(), true, true, true, false, SoftwareItemId: "codex"),
+            ]);
+
+        public Task<RemoteSessionSummary> StartAgentAsync(RemoteAgentStartRequest request, CancellationToken cancellationToken)
+            => inner.Agent!.StartAgentAsync(request, cancellationToken);
+        public Task PromptAgentAsync(string sessionId, string text, CancellationToken cancellationToken)
+            => inner.Agent!.PromptAgentAsync(sessionId, text, cancellationToken);
+        public Task CancelAgentAsync(string sessionId, CancellationToken cancellationToken)
+            => inner.Agent!.CancelAgentAsync(sessionId, cancellationToken);
+        public Task StopAgentAsync(string sessionId, CancellationToken cancellationToken)
+            => inner.Agent!.StopAgentAsync(sessionId, cancellationToken);
+        public Task<RemoteSessionSummary> ResumeAgentAsync(string sessionId, CancellationToken cancellationToken)
+            => inner.Agent!.ResumeAgentAsync(sessionId, cancellationToken);
+
+        public Task<RemoteSoftwareEnsureResult> EnsureAsync(bool installIfMissing, Action<string>? progress, CancellationToken cancellationToken)
+            => Task.FromResult(new RemoteSoftwareEnsureResult(true, true, "1.0.0"));
+        public Task<RemoteSoftwareSnapshot> StatusAsync(bool refreshLatest, CancellationToken cancellationToken)
+            => Task.FromResult(new RemoteSoftwareSnapshot(true, true, "1.0.0", []));
+        public Task<RemoteSoftwarePlan> PlanAsync(string operation, IReadOnlyList<string> items, CancellationToken cancellationToken)
+            => Task.FromResult(new RemoteSoftwarePlan([], [], false));
+        public Task<RemoteSoftwareRunResult> RunAsync(string runId, string operation, IReadOnlyList<string> items, bool force, Action<RemoteSoftwareEvent>? onEvent, string? planId = null, CancellationToken cancellationToken = default)
+        {
+            markInstalled();
+            onEvent?.Invoke(new RemoteSoftwareEvent(runId, "line", 0, "codex", Line: "codex installed"));
+            return Task.FromResult(new RemoteSoftwareRunResult(runId, true, 1, 1, 0, 0));
+        }
+        public Task<bool> CancelAsync(string runId, CancellationToken cancellationToken) => Task.FromResult(true);
+        public Task<RemoteSoftwareExplain> ExplainAsync(string itemId, CancellationToken cancellationToken)
+            => Task.FromResult(new RemoteSoftwareExplain(new RemoteSoftwareItem(itemId, "tool", "ai-agents", itemId, isInstalled())));
+    }
+}

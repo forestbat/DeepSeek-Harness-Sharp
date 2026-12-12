@@ -1,0 +1,35 @@
+# User-scope container developer tools.
+
+tools:
+  lazydocker:
+    desc: "Terminal UI for docker"
+    install:
+      - { method: brew, package: lazydocker }
+      - { method: winget, package: JesseDuffield.Lazydocker }
+      - { method: scoop, package: lazydocker }
+      - method: github-release
+        repo: "jesseduffield/lazydocker"
+        asset:
+          x86_64: ["lazydocker_*_Linux_x86_64.tar.gz", "lazydocker_*_linux_x86_64.tar.gz"]
+          aarch64: ["lazydocker_*_Linux_arm64.tar.gz", "lazydocker_*_linux_arm64.tar.gz"]
+          windows-x86_64: "lazydocker_*_Windows_x86_64.zip"
+      - method: script
+        url: "https://raw.githubusercontent.com/jesseduffield/lazydocker/master/scripts/install_update_linux.sh"
+        when: ["os:linux"]
+        shell: "bash"
+        latest:
+          http: "https://api.github.com/repos/jesseduffield/lazydocker/releases/latest"
+          json: "tag_name"
+
+  dive:
+    desc: "Explore docker image layers"
+    install:
+      - { method: brew, package: dive }
+      - { method: scoop, package: dive }
+      - method: github-release
+        repo: "wagoodman/dive"
+        asset:
+          x86_64: "dive_*_linux_amd64.tar.gz"
+          aarch64: "dive_*_linux_arm64.tar.gz"
+          windows-x86_64: "dive_*_windows_amd64.zip"
+      - { method: go, package: github.com/wagoodman/dive, depends: ["go"], portable: true }

@@ -1,0 +1,130 @@
+# Everyday user-scope terminal developer tools.
+
+tools:
+  bat:
+    desc: "cat with syntax highlighting"
+    bins: ["bat", "batcat"]
+    detect:
+      cmd: "bat --version"
+      version: 'bat (\S+)'
+    install:
+      - { method: brew, package: bat }
+      - { method: winget, package: sharkdp.bat }
+      - { method: scoop, package: bat }
+      - method: github-release
+        repo: "sharkdp/bat"
+        bins: ["bat"]
+        asset:
+          x86_64: "bat-v*-x86_64-unknown-linux-musl.tar.gz"
+          aarch64: "bat-v*-aarch64-unknown-linux-gnu.tar.gz"
+          windows-x86_64: "bat-v*-x86_64-pc-windows-msvc.zip"
+
+  fzf:
+    desc: "Fuzzy finder"
+    detect:
+      cmd: "fzf --version"
+      version: '^(\S+)'
+    install:
+      - run: 'git clone --depth 1 https://github.com/junegunn/fzf.git "$HOME/.fzf" && "$HOME/.fzf/install" --all --no-update-rc'
+        when: ["!os:windows", "has:git"]
+        update: 'git -C "$HOME/.fzf" pull --ff-only && "$HOME/.fzf/install" --all --no-update-rc'
+        latest:
+          http: "https://api.github.com/repos/junegunn/fzf/releases/latest"
+          json: "tag_name"
+      - { method: winget, package: junegunn.fzf }
+      - { method: scoop, package: fzf }
+      - method: github-release
+        repo: "junegunn/fzf"
+        asset:
+          windows-x86_64: "fzf-*-windows_amd64.zip"
+          windows-aarch64: "fzf-*-windows_arm64.zip"
+    shell:
+      path: ["~/.fzf/bin"]
+
+  lazygit:
+    desc: "Terminal UI for git"
+    install:
+      - { method: brew, package: lazygit }
+      - { method: winget, package: JesseDuffield.lazygit }
+      - { method: scoop, package: lazygit }
+      - method: github-release
+        repo: "jesseduffield/lazygit"
+        asset:
+          x86_64: ["lazygit_*_linux_x86_64.tar.gz", "lazygit_*_Linux_x86_64.tar.gz"]
+          aarch64: ["lazygit_*_linux_arm64.tar.gz", "lazygit_*_Linux_arm64.tar.gz"]
+          windows-x86_64: "lazygit_*_Windows_x86_64.zip"
+          windows-aarch64: "lazygit_*_Windows_arm64.zip"
+
+  lsd:
+    desc: "ls with colours and icons"
+    install:
+      - { method: brew, package: lsd }
+      - { method: winget, package: lsd-rs.lsd }
+      - { method: scoop, package: lsd }
+      - { method: cargo, package: lsd, depends: ["cargo-binstall"], portable: true }
+
+  delta:
+    desc: "Syntax-highlighting pager for git diffs"
+    install:
+      - { method: brew, package: git-delta }
+      - { method: winget, package: dandavison.delta }
+      - { method: scoop, package: delta }
+      - method: github-release
+        repo: "dandavison/delta"
+        asset:
+          x86_64: "delta-*-x86_64-unknown-linux-musl.tar.gz"
+          aarch64: "delta-*-aarch64-unknown-linux-gnu.tar.gz"
+          windows-x86_64: "delta-*-x86_64-pc-windows-msvc.zip"
+      - { method: cargo, package: git-delta, depends: ["cargo-binstall"], portable: true }
+
+  duf:
+    desc: "Disk usage overview (df replacement)"
+    install:
+      - { method: brew, package: duf }
+      - { method: scoop, package: duf }
+      - { method: go, package: github.com/muesli/duf, depends: ["go"], portable: true }
+
+  dust:
+    desc: "Directory sizes (du replacement)"
+    install:
+      - { method: brew, package: dust }
+      - { method: winget, package: bootandy.dust }
+      - { method: scoop, package: dust }
+      - { method: cargo, package: du-dust, depends: ["cargo-binstall"], portable: true }
+
+  zoxide:
+    desc: "Smarter cd"
+    install:
+      - { method: brew, package: zoxide }
+      - { method: winget, package: ajeetdsouza.zoxide }
+      - { method: scoop, package: zoxide }
+      - method: github-release
+        repo: "ajeetdsouza/zoxide"
+        asset:
+          x86_64: "zoxide-*-x86_64-unknown-linux-musl.tar.gz"
+          aarch64: "zoxide-*-aarch64-unknown-linux-musl.tar.gz"
+          windows-x86_64: "zoxide-*-x86_64-pc-windows-msvc.zip"
+      - method: script
+        url: "https://raw.githubusercontent.com/ajeetdsouza/zoxide/main/install.sh"
+        shell: "bash"
+        latest:
+          http: "https://api.github.com/repos/ajeetdsouza/zoxide/releases/latest"
+          json: "tag_name"
+
+  yazi:
+    desc: "Terminal file manager"
+    bins: ["yazi", "ya"]
+    detect:
+      cmd: "yazi --version"
+      version: 'Yazi\s+(?:Version:\s*)?(\d\S*)'
+    install:
+      - { method: brew, package: yazi }
+      - { method: winget, package: sxyazi.yazi }
+      - { method: scoop, package: yazi }
+      - method: github-release
+        repo: "sxyazi/yazi"
+        bins: ["yazi", "ya"]
+        asset:
+          x86_64: "yazi-x86_64-unknown-linux-musl.zip"
+          aarch64: "yazi-aarch64-unknown-linux-musl.zip"
+          windows-x86_64: "yazi-x86_64-pc-windows-msvc.zip"

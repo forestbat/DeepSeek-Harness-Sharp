@@ -238,7 +238,8 @@ public sealed record RemoteAgentCatalogEntry(
     bool RequiresCommand,
     string? InteractivePath = null,
     string? AcpPath = null,
-    string? Version = null);
+    string? Version = null,
+    string? SoftwareItemId = null);
 
 /** Executable plus arguments for a user-defined agent; an argument equal to "{prompt}" is replaced by the initial prompt. */
 public sealed record RemoteAgentCommand(string Executable, IReadOnlyList<string> Arguments);
@@ -593,4 +594,93 @@ public sealed class RemoteHostStream<T>(IAsyncEnumerable<T> stream, Func<ValueTa
     public ValueTask DisposeAsync()
         => Interlocked.Exchange(ref _release, null)?.Invoke() ?? ValueTask.CompletedTask;
 }
+
+public sealed record RemoteSoftwareEnsureRequest(bool InstallIfMissing = true);
+
+public sealed record RemoteSoftwareEnsureResult(bool Available, bool PlatformSupported, string? Version = null, string? Message = null);
+
+public sealed record RemoteSoftwareStatusRequest(bool RefreshLatest = false);
+
+public sealed record RemoteSoftwareItem(
+    string Id,
+    string Kind,
+    string Category,
+    string Label,
+    bool Present,
+    string? Version = null,
+    string? Ownership = null,
+    string? Path = null,
+    string? Via = null,
+    string? Scope = null,
+    string? Latest = null,
+    string? Reason = null,
+    string? LastError = null,
+    string? Description = null,
+    IReadOnlyList<string>? Bundles = null,
+    bool IsRecommended = false);
+
+public sealed record RemoteSoftwareSnapshot(
+    bool Available,
+    bool PlatformSupported,
+    string? Version,
+    IReadOnlyList<RemoteSoftwareItem> Items);
+
+public sealed record RemoteSoftwarePlanRequest(string Operation, IReadOnlyList<string> Items);
+
+public sealed record RemoteSoftwarePlanStep(string Label, string? Command = null);
+
+public sealed record RemoteSoftwarePlanUnit(
+    string Id,
+    string Kind,
+    string Action,
+    string Via,
+    string Scope,
+    IReadOnlyList<RemoteSoftwarePlanStep> Steps,
+    IReadOnlyList<string> Dependencies,
+    string Reason,
+    string? EntryKey = null,
+    string? RouteId = null);
+
+public sealed record RemoteSoftwareSkippedItem(string Id, string Reason);
+
+public sealed record RemoteSoftwarePlan(
+    IReadOnlyList<RemoteSoftwarePlanUnit> Units,
+    IReadOnlyList<RemoteSoftwareSkippedItem> Skipped,
+    bool NeedsSudo,
+    string? PlanId = null);
+
+public sealed record RemoteSoftwareRunRequest(string RunId, string Operation, IReadOnlyList<string> Items, bool Force = false, string? PlanId = null);
+
+public sealed record RemoteSoftwareRunResult(string RunId, bool Succeeded, int Ok, int Total, int Failed, int SkippedCount);
+
+public sealed record RemoteSoftwareEvent(
+    string RunId,
+    string Event,
+    int? Index = null,
+    string? Id = null,
+    string? Action = null,
+    string? Via = null,
+    string? Scope = null,
+    string? Line = null,
+    string? Outcome = null,
+    string? Version = null,
+    string? Error = null,
+    string? Needs = null,
+    double? Seconds = null,
+    string? Message = null,
+    string? Code = null,
+    int? Ok = null,
+    int? Total = null);
+
+public sealed record RemoteSoftwareCancelRequest(string RunId);
+
+public sealed record RemoteSoftwareExplainRequest(string ItemId);
+
+public sealed record RemoteSoftwareExplain(
+    RemoteSoftwareItem Item,
+    string? Description = null,
+    string? DetectCommand = null,
+    int? DetectExitCode = null,
+    string? DetectOutput = null,
+    RemoteSoftwarePlan? Plan = null);
 

@@ -1,0 +1,57 @@
+# Optional external coding agent CLIs for ACP/CLI interoperability (opt-in; excluded from recommended sets).
+
+tools:
+  codex:
+    desc: "OpenAI Codex CLI"
+    detect:
+      cmd: "codex --version"
+      version: 'codex-cli (\S+)'
+    install:
+      - { method: npm, package: "@openai/codex", depends: ["nodejs"] }
+
+  claude:
+    desc: "Claude Code"
+    detect:
+      cmd: "claude --version"
+      version: '(\d[\d.]*\d)'
+    install:
+      - method: script
+        url: "https://claude.ai/install.sh"
+        shell: "bash"
+        update: "claude update"
+        latest:
+          http: "https://registry.npmjs.org/@anthropic-ai/claude-code/latest"
+          json: "version"
+      - method: ps-script
+        url: "https://claude.ai/install.ps1"
+        latest:
+          http: "https://registry.npmjs.org/@anthropic-ai/claude-code/latest"
+          json: "version"
+      - { method: winget, package: "Anthropic.ClaudeCode" }
+      - { method: npm, package: "@anthropic-ai/claude-code", depends: ["nodejs"] }
+
+  opencode:
+    desc: "opencode agent"
+    detect:
+      cmd: "opencode --version"
+      version: '(\d[\d.]*\d)'
+    install:
+      - method: script
+        url: "https://opencode.ai/install"
+        shell: "bash"
+        update: "opencode upgrade"
+        latest:
+          http: "https://registry.npmjs.org/opencode-ai/latest"
+          json: "version"
+      - { method: scoop, package: opencode }
+      - { method: winget, package: SST.opencode }
+      - { method: npm, package: opencode-ai, depends: ["nodejs"] }
+    shell:
+      path: ["~/.opencode/bin"]
+
+  kilo:
+    desc: "Kilo Code CLI"
+    detect:
+      cmd: "kilo --version"
+    install:
+      - { method: npm, package: "@kilocode/cli", depends: ["nodejs"] }

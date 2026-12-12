@@ -1,0 +1,402 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.RegularExpressions;
+using Dsh.Agent;
+using Dsh.Runtime;
+using Dsh.Runtime.Logging;
+using Dsh.Software.Platform;
+using Dsh.Subprocess;
+
+namespace Dsh.Software.Execution;
+
+public sealed record CommandOutput(int ExitCode, string Stdout, string Stderr, bool TimedOut = false);
+
+public sealed record HttpQueryResult(int StatusCode, string Body);
+
+public sealed record HttpDownloadResult(string TempFilePath, long ContentLength);
+
+public interface ISoftwareCommandRunner
+{
+    int RecommendedConcurrency(int requestedJobs);
+    Task<CommandOutput> CaptureAsync(string command, SoftwareFacts facts, string effectivePath, TimeSpan timeout, CancellationToken cancellationToken);
+    Task<int> StreamAsync(string command, SoftwareFacts facts, string effectivePath, string workingDirectory, TimeSpan timeout,
+        Action<string> onLine, CancellationToken cancellationToken, ToolRunContext? runContext = null);
+    Task<HttpQueryResult> HttpGetAsync(string url, CancellationToken cancellationToken);
+    Task<HttpDownloadResult> HttpDownloadToTempAsync(string url, string targetDirectory, CancellationToken cancellationToken);
+}
+
+/** Subprocess + HTTP runner delegating process execution, scrubbed env, drain, and authorization to SubprocessService. */
+public sealed partial class ProcessCommandRunner : ISoftwareCommandRunner, IDisposable
+{
+    public const int MaxCaptureBytes = 1024 * 1024;
+    public const int MaxStreamLineChars = 65536;
+    private static readonly TimeSpan RetryCap = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan StreamPollInterval = TimeSpan.FromMilliseconds(25);
+
+    [GeneratedRegex(@"\x1B\[[0-9;?]*[A-Za-z]")]
+    private static partial Regex AnsiEscapeRegex();
+
+    private readonly SubprocessService _subprocess;
+    private readonly bool _ownsSubprocess;
+    private readonly HttpClient _http;
+    private readonly bool _ownsHttp;
+    private bool _disposed;
+
+    public ProcessCommandRunner(OutboundProxy? proxy = null, HttpMessageHandler? handlerOverride = null)
+        : this(new SubprocessService(new Context()), ownsSubprocess: true, proxy, handlerOverride)
+    {
+    }
+
+    public ProcessCommandRunner(SubprocessService subprocess, OutboundProxy? proxy = null, HttpMessageHandler? handlerOverride = null)
+        : this(subprocess, ownsSubprocess: false, proxy, handlerOverride)
+    {
+    }
+
+    private ProcessCommandRunner(SubprocessService subprocess, bool ownsSubprocess, OutboundProxy? proxy, HttpMessageHandler? handlerOverride)
+    {
+        _subprocess = subprocess;
+        _ownsSubprocess = ownsSubprocess;
+        if (handlerOverride is not null)
+        {
+            _http = new HttpClient(handlerOverride, disposeHandler: false);
+            _ownsHttp = false;
+        }
+        else if (proxy is not null)
+        {
+            var handler = proxy.CreateHandler(
+                allowAutoRedirect: true,
+                automaticDecompression: DecompressionMethods.GZip | DecompressionMethods.Deflate,
+                useCookies: false);
+            _http = new HttpClient(handler, disposeHandler: true);
+            _ownsHttp = true;
+        }
+        else
+        {
+            _http = new HttpClient();
+            _ownsHttp = true;
+        }
+        _http.DefaultRequestHeaders.UserAgent.ParseAdd("dsh-software/1.0");
+    }
+
+    public int RecommendedConcurrency(int requestedJobs)
+    {
+        var memory = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+        if (memory <= 0)
+            return Math.Clamp(requestedJobs, 1, 8);
+        var gib = memory / (1024.0 * 1024.0 * 1024.0);
+        var cap = gib < 1.0 ? 2 : Math.Max(2, (int)Math.Floor(gib * 2));
+        return Math.Clamp(requestedJobs, 1, cap);
+    }
+
+    public static IReadOnlyList<string> ResolveExecutionArgv(string command, SoftwareFacts facts, string effectivePath)
+    {
+        if (SoftwareShell.TryParseSimpleCommand(command, facts.Os) is { } simple)
+        {
+            var resolved = SoftwareShell.Which(simple.Executable, effectivePath, facts.Os);
+            if (resolved is not null)
+            {
+                var ext = Path.GetExtension(resolved);
+                var isScript = facts.Os == "windows" &&
+                    (ext.Equals(".cmd", StringComparison.OrdinalIgnoreCase) ||
+                     ext.Equals(".bat", StringComparison.OrdinalIgnoreCase) ||
+                     ext.Equals(".ps1", StringComparison.OrdinalIgnoreCase));
+                if (!isScript)
+                    return [resolved, .. simple.Arguments];
+            }
+        }
+        return SoftwareShell.BuildShellArgv(command, facts.Os, effectivePath);
+    }
+
+    public async Task<CommandOutput> CaptureAsync(string command, SoftwareFacts facts, string effectivePath,
+        TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        var workingDir = Directory.Exists(facts.HomeDir) ? facts.HomeDir : Path.GetTempPath();
+        if (SoftwareShell.TryParseSimpleCommand(command, facts.Os) is { } simple &&
+            SoftwareShell.Which(simple.Executable, effectivePath, facts.Os) is null)
+        {
+            return new CommandOutput(127, "", $"{simple.Executable}: not found");
+        }
+
+        var argv = ResolveExecutionArgv(command, facts, effectivePath);
+        try
+        {
+            return await RunCaptureArgvAsync(argv, facts, effectivePath, workingDir, timeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (System.ComponentModel.Win32Exception) when (argv[0] != SoftwareShell.BuildShellArgv(command, facts.Os, effectivePath)[0])
+        {
+            var shellArgv = SoftwareShell.BuildShellArgv(command, facts.Os, effectivePath);
+            return await RunCaptureArgvAsync(shellArgv, facts, effectivePath, workingDir, timeout, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    public async Task<int> StreamAsync(string command, SoftwareFacts facts, string effectivePath,
+        string workingDirectory, TimeSpan timeout, Action<string> onLine, CancellationToken cancellationToken, ToolRunContext? runContext = null)
+    {
+        Directory.CreateDirectory(workingDirectory);
+        var argv = SoftwareShell.BuildShellArgv(command, facts.Os, effectivePath);
+        using var timeoutCts = new CancellationTokenSource(timeout);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
+
+        var spec = CreateSpawnSpec(argv, facts, effectivePath, workingDirectory, linked.Token);
+        using var handle = runContext is not null
+            ? await _subprocess.SpawnAsync(spec, runContext).ConfigureAwait(false)
+            : _subprocess.Spawn(spec);
+
+        var stdoutPump = new LinePump(handle.StdoutReader, onLine);
+        var stderrPump = new LinePump(handle.StderrReader, onLine);
+
+        while (!handle.Done.IsCompleted)
+        {
+            stdoutPump.Drain();
+            stderrPump.Drain();
+            await Task.WhenAny(handle.Done, Task.Delay(StreamPollInterval, CancellationToken.None)).ConfigureAwait(false);
+        }
+
+        var outcome = await handle.Done.ConfigureAwait(false);
+        stdoutPump.Flush();
+        stderrPump.Flush();
+
+        if (cancellationToken.IsCancellationRequested)
+            throw new OperationCanceledException(cancellationToken);
+        if (timeoutCts.IsCancellationRequested)
+            throw new TimeoutException($"Step timed out after {timeout.TotalSeconds:0}s.");
+
+        return outcome.ExitCode ?? -1;
+    }
+
+    public async Task<HttpQueryResult> HttpGetAsync(string url, CancellationToken cancellationToken)
+    {
+        const int maxAttempts = 2;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                using var request = CreateRequest(url);
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeout.CancelAfter(TimeSpan.FromSeconds(20));
+                using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
+                var status = (int)response.StatusCode;
+                if (ShouldRetryStatus(status) && attempt < maxAttempts)
+                {
+                    await DelayForRetryAsync(response, attempt, TimeSpan.FromSeconds(1), cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+                var body = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
+                return new HttpQueryResult(status, body);
+            }
+            catch (HttpRequestException) when (attempt < maxAttempts && !cancellationToken.IsCancellationRequested)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(attempt), cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (attempt < maxAttempts && !cancellationToken.IsCancellationRequested)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(attempt), cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    public async Task<HttpDownloadResult> HttpDownloadToTempAsync(string url, string targetDirectory, CancellationToken cancellationToken)
+    {
+        Directory.CreateDirectory(targetDirectory);
+        const int maxAttempts = 3;
+        for (var attempt = 1; ; attempt++)
+        {
+            var tempPath = Path.Combine(targetDirectory, $".dl-{Guid.NewGuid():N}.tmp");
+            try
+            {
+                using var request = CreateRequest(url);
+                using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+                var status = (int)response.StatusCode;
+                if (ShouldRetryStatus(status) && attempt < maxAttempts)
+                {
+                    await DelayForRetryAsync(response, attempt, TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+                response.EnsureSuccessStatusCode();
+                await using (var remote = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false))
+                await using (var local = File.Create(tempPath))
+                    await remote.CopyToAsync(local, cancellationToken).ConfigureAwait(false);
+                var length = new FileInfo(tempPath).Length;
+                return new HttpDownloadResult(tempPath, length);
+            }
+            catch (Exception error) when (attempt < maxAttempts && !cancellationToken.IsCancellationRequested &&
+                error is HttpRequestException or IOException or TaskCanceledException)
+            {
+                TryDeleteFile(tempPath);
+                await Task.Delay(TimeSpan.FromSeconds(2 * attempt), cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                TryDeleteFile(tempPath);
+                throw;
+            }
+        }
+    }
+
+    private async Task<CommandOutput> RunCaptureArgvAsync(
+        IReadOnlyList<string> argv,
+        SoftwareFacts facts,
+        string effectivePath,
+        string workingDirectory,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        using var timeoutCts = new CancellationTokenSource(timeout);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
+
+        using var handle = _subprocess.Spawn(CreateSpawnSpec(argv, facts, effectivePath, workingDirectory, linked.Token));
+        var outcome = await handle.Done.ConfigureAwait(false);
+
+        if (cancellationToken.IsCancellationRequested)
+            throw new OperationCanceledException(cancellationToken);
+
+        var stdout = CleanText(Redaction.Apply(handle.StdoutReader.ReadFrom(0).Text));
+        var stderr = CleanText(Redaction.Apply(handle.StderrReader.ReadFrom(0).Text));
+        var timedOut = timeoutCts.IsCancellationRequested;
+        return new CommandOutput(timedOut ? -1 : outcome.ExitCode ?? -1, stdout, stderr, timedOut);
+    }
+
+    private static SubprocessSpawnSpec CreateSpawnSpec(
+        IReadOnlyList<string> argv,
+        SoftwareFacts facts,
+        string effectivePath,
+        string workingDirectory,
+        CancellationToken signal)
+    {
+        Dictionary<string, string?> env = new(StringComparer.Ordinal)
+        {
+            ["PATH"] = effectivePath,
+            ["NO_COLOR"] = "1",
+            ["DEBIAN_FRONTEND"] = "noninteractive",
+            ["RUSTUP_IO_THREADS"] = "1",
+        };
+        if (!string.IsNullOrWhiteSpace(facts.HomeDir))
+            env["HOME"] = facts.HomeDir;
+
+        return new SubprocessSpawnSpec
+        {
+            Argv = argv,
+            Cwd = workingDirectory,
+            Env = env,
+            Stdout = new SubprocessCollect(MaxCaptureBytes, null),
+            Stderr = new SubprocessCollect(MaxCaptureBytes, null),
+            Signal = signal,
+        };
+    }
+
+    private sealed class LinePump(SubprocessOutputReader reader, Action<string> onLine)
+    {
+        private readonly StringBuilder _pending = new();
+        private long _offset;
+
+        public void Drain()
+        {
+            var chunk = reader.ReadFrom(_offset);
+            _offset = chunk.NextOffset;
+            if (string.IsNullOrEmpty(chunk.Text))
+                return;
+
+            _pending.Append(chunk.Text);
+            EmitCompleteLines();
+        }
+
+        public void Flush()
+        {
+            Drain();
+            if (_pending.Length == 0)
+                return;
+            EmitLine(_pending.ToString());
+            _pending.Clear();
+        }
+
+        private void EmitCompleteLines()
+        {
+            var current = _pending.ToString();
+            var start = 0;
+            while (start < current.Length)
+            {
+                var nl = current.IndexOf('\n', start);
+                if (nl < 0)
+                    break;
+                EmitLine(current[start..nl]);
+                start = nl + 1;
+            }
+            if (start > 0)
+                _pending.Remove(0, start);
+        }
+
+        private void EmitLine(string rawLine)
+        {
+            var cleaned = CleanText(Redaction.Apply(rawLine));
+            if (cleaned.Length > MaxStreamLineChars)
+                cleaned = cleaned[..MaxStreamLineChars];
+            onLine(cleaned);
+        }
+    }
+
+    private static HttpRequestMessage CreateRequest(string url)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Get, url);
+        if (Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
+            string.Equals(uri.Host, "api.github.com", StringComparison.OrdinalIgnoreCase))
+        {
+            var token = Environment.GetEnvironmentVariable("GITHUB_TOKEN") ?? Environment.GetEnvironmentVariable("GH_TOKEN");
+            if (!string.IsNullOrWhiteSpace(token))
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token.Trim());
+            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
+        }
+        return request;
+    }
+
+    private static bool ShouldRetryStatus(int statusCode)
+        => statusCode == 429 || statusCode >= 500;
+
+    private static async Task DelayForRetryAsync(HttpResponseMessage response, int attempt, TimeSpan baseDelay, CancellationToken cancellationToken)
+    {
+        var delay = TimeSpan.FromTicks(baseDelay.Ticks * (1L << Math.Min(attempt - 1, 4)));
+        if (response.Headers.RetryAfter?.Delta is { } delta && delta > TimeSpan.Zero)
+            delay = delta <= RetryCap ? delta : RetryCap;
+        await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static string CleanText(string text)
+    {
+        var withoutAnsi = AnsiEscapeRegex().Replace(text, "");
+        if (!withoutAnsi.Contains('\r', StringComparison.Ordinal))
+            return withoutAnsi;
+        var lines = withoutAnsi.Split('\n');
+        for (var i = 0; i < lines.Length; i++)
+        {
+            var cr = lines[i].LastIndexOf('\r');
+            if (cr >= 0 && cr < lines[i].Length - 1)
+                lines[i] = lines[i][(cr + 1)..];
+            else
+                lines[i] = lines[i].TrimEnd('\r');
+        }
+        return string.Join('\n', lines);
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch (IOException)
+        {
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+        if (_ownsHttp)
+            _http.Dispose();
+        if (_ownsSubprocess)
+            _subprocess.Dispose();
+    }
+}

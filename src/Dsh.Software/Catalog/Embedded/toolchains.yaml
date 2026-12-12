@@ -1,0 +1,229 @@
+# User-scope language toolchains, .NET global tools, and runtime package managers.
+
+tools:
+  dotnet-sdk:
+    desc: ".NET SDK (dotnet CLI, MSBuild, NuGet)"
+    bin: dotnet
+    detect:
+      cmd: "dotnet --version"
+      version: '(\S+)'
+    install:
+      - { method: scoop, package: dotnet-sdk }
+      - { method: brew, package: dotnet-sdk }
+      - run: "curl -fsSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel LTS"
+        when: ["!os:windows", "has:curl"]
+        latest:
+          http: "https://builds.dotnet.microsoft.com/dotnet/Sdk/LTS/latest.version"
+          regex: '(\S+)'
+      - run: "& ([scriptblock]::Create((irm https://dot.net/v1/dotnet-install.ps1))) -Channel LTS"
+        when: ["os:windows"]
+        latest:
+          http: "https://builds.dotnet.microsoft.com/dotnet/Sdk/LTS/latest.version"
+          regex: '(\S+)'
+    shell:
+      path: ["~/.dotnet", "~/.dotnet/tools"]
+      env:
+        DOTNET_ROOT: "~/.dotnet"
+
+  csharpier:
+    desc: "Opinionated C# code formatter (.NET global tool via NuGet)"
+    depends: ["dotnet-sdk"]
+    detect:
+      cmd: "csharpier --version"
+      version: '(\d[\w.\-+]*)'
+    install:
+      - { method: dotnet-tool, package: csharpier, depends: ["dotnet-sdk"] }
+
+  dotnet-script:
+    desc: "Run C# scripts (.csx) via NuGet .NET global tool"
+    depends: ["dotnet-sdk"]
+    detect:
+      cmd: "dotnet-script --version"
+      version: '(\d[\w.\-+]*)'
+    install:
+      - { method: dotnet-tool, package: dotnet-script, depends: ["dotnet-sdk"] }
+
+  dotnet-outdated:
+    desc: "Inspect outdated NuGet dependencies in .NET solutions"
+    depends: ["dotnet-sdk"]
+    detect:
+      cmd: "dotnet-outdated --version"
+      version: '(\d[\w.\-+]*)'
+    install:
+      - { method: dotnet-tool, package: dotnet-outdated-tool, depends: ["dotnet-sdk"] }
+
+  rust-toolchain:
+    desc: "Rust toolchain via rustup (rustc, cargo)"
+    bins: ["rustup", "rustc", "cargo"]
+    detect:
+      cmd: "rustc --version"
+      version: 'rustc (\S+)'
+    install:
+      - method: script
+        url: "https://sh.rustup.rs"
+        args: ["-y", "--no-modify-path"]
+        update: "rustup update"
+        latest:
+          cmd: "rustup check || [ $? -eq 100 ]"
+          regex: '(?m)^stable-\S+ - (?:update available: \S+ \([^)]*\) -> |up to date: )(\S+)'
+      - { method: winget, package: Rustlang.Rustup, update: "rustup update" }
+      - { method: scoop, package: rustup, update: "rustup update" }
+    shell:
+      path: ["~/.cargo/bin"]
+
+  cargo-binstall:
+    desc: "Install prebuilt Rust binaries (used by the cargo method)"
+    depends: ["rust-toolchain"]
+    detect:
+      cmd: "cargo-binstall -V"
+    install:
+      - { method: brew, package: cargo-binstall }
+      - run: "curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash"
+        when: ["!os:windows", "has:curl"]
+        update: "cargo binstall -y --force cargo-binstall"
+        latest:
+          http: "https://crates.io/api/v1/crates/cargo-binstall"
+          json: "crate.max_stable_version"
+      - { method: scoop, package: cargo-binstall }
+      - method: github-release
+        repo: "cargo-bins/cargo-binstall"
+        when: ["os:windows"]
+        asset:
+          windows-x86_64: "cargo-binstall-x86_64-pc-windows-msvc.zip"
+          windows-aarch64: "cargo-binstall-aarch64-pc-windows-msvc.zip"
+    shell:
+      env:
+        BINSTALL_DISABLE_TELEMETRY: "true"
+        BINSTALL_NO_CONFIRM: "true"
+
+  go:
+    desc: "Go toolchain"
+    bins: ["go", "gofmt"]
+    detect:
+      cmd: "go version"
+      version: 'go(\d\S*)'
+    install:
+      - run: 'v=$(curl -fsSL ''https://go.dev/VERSION?m=text'' | sed -n 1p) && o=$(uname -s | tr ''[:upper:]'' ''[:lower:]'') && a=$(uname -m | sed ''s/x86_64/amd64/;s/aarch64/arm64/'') && curl -fsSL "https://go.dev/dl/$v.$o-$a.tar.gz" -o go.tar.gz && rm -rf "$HOME/.go.tmp" "$HOME/.go.prev" && mkdir -p "$HOME/.go.tmp" && tar -C "$HOME/.go.tmp" --strip-components=1 -xzf go.tar.gz && GOROOT="$HOME/.go.tmp" "$HOME/.go.tmp/bin/go" version && { [ ! -e "$HOME/.go" ] || mv "$HOME/.go" "$HOME/.go.prev"; } && { mv "$HOME/.go.tmp" "$HOME/.go" || { mv "$HOME/.go.prev" "$HOME/.go"; false; }; } && rm -rf "$HOME/.go.prev"'
+        when: ["!os:windows", "has:curl"]
+        latest:
+          http: "https://go.dev/VERSION?m=text"
+          regex: 'go(\d\S*)'
+      - { method: winget, package: GoLang.Go }
+      - { method: scoop, package: go }
+    shell:
+      path: ["~/.go/bin", "~/go/bin"]
+
+  fnm:
+    desc: "Fast Node.js version manager"
+    detect:
+      cmd: "fnm --version"
+      version: 'fnm (\S+)'
+    install:
+      - { method: brew, package: fnm }
+      - method: script
+        url: "https://fnm.vercel.app/install"
+        when: ["has:unzip"]
+        shell: "bash"
+        args: ["--skip-shell"]
+        latest:
+          http: "https://api.github.com/repos/Schniz/fnm/releases/latest"
+          json: "tag_name"
+      - { method: winget, package: Schniz.fnm }
+      - { method: scoop, package: fnm }
+    shell:
+      path: ["~/.local/share/fnm"]
+      env:
+        FNM_PATH: "~/.local/share/fnm"
+
+  nodejs:
+    desc: "Node.js LTS"
+    bin: node
+    bins: ["node", "npm"]
+    detect:
+      cmd: "node --version"
+      version: 'v(\S+)'
+    install:
+      - run: "fnm install --lts && fnm default lts-latest"
+        when: ["!os:windows"]
+        depends: ["fnm"]
+        latest:
+          cmd: "fnm ls-remote --lts | tail -n 1"
+          regex: 'v(\d\S*)'
+      - { method: winget, package: OpenJS.NodeJS.LTS }
+      - { method: scoop, package: nodejs-lts }
+
+  pipx:
+    desc: "Install Python applications in isolated environments"
+    detect:
+      cmd: "pipx --version"
+      version: '(\S+)'
+    install:
+      - { method: brew, package: pipx }
+      - run: "python3 -m pip install --user pipx || python3 -m pip install --user --break-system-packages pipx"
+        when: ["!os:windows", "has:python3"]
+        update: "python3 -m pip install --user --upgrade pipx || python3 -m pip install --user --upgrade --break-system-packages pipx"
+        latest:
+          http: "https://pypi.org/pypi/pipx/json"
+          json: "info.version"
+      - { method: scoop, package: pipx }
+      - { method: winget, package: pypa.pipx }
+
+  uv:
+    desc: "Fast Python package and project manager"
+    bins: ["uv", "uvx"]
+    install:
+      - { method: brew, package: uv }
+      - { method: pipx, package: uv, depends: ["pipx"], when: ["!os:windows"] }
+      - { method: winget, package: astral-sh.uv }
+      - { method: scoop, package: uv }
+      - method: github-release
+        repo: "astral-sh/uv"
+        bins: ["uv", "uvx"]
+        asset:
+          x86_64: "uv-x86_64-unknown-linux-gnu.tar.gz"
+          aarch64: "uv-aarch64-unknown-linux-gnu.tar.gz"
+          windows-x86_64: "uv-x86_64-pc-windows-msvc.zip"
+          windows-aarch64: "uv-aarch64-pc-windows-msvc.zip"
+
+  pixi:
+    desc: "Conda-based package and project manager"
+    detect:
+      cmd: "pixi --version"
+      version: 'pixi (\S+)'
+    install:
+      - run: "curl -fsSL https://pixi.sh/install.sh | PIXI_NO_PATH_UPDATE=1 bash"
+        when: ["!os:windows", "has:curl"]
+        update: "pixi self-update"
+        latest:
+          http: "https://api.github.com/repos/prefix-dev/pixi/releases/latest"
+          json: "tag_name"
+      - { method: winget, package: prefix-dev.pixi, update: "pixi self-update" }
+      - { method: scoop, package: pixi, update: "pixi self-update" }
+    shell:
+      path: ["~/.pixi/bin"]
+
+  bun:
+    desc: "JavaScript runtime, bundler and package manager"
+    bins: ["bun", "bunx"]
+    detect:
+      cmd: "bun --version"
+      version: '(\S+)'
+    install:
+      - run: "curl -fsSL https://bun.sh/install | SHELL=/bin/sh bash"
+        when: ["!os:windows", "has:curl", "has:unzip"]
+        update: "bun upgrade"
+        latest:
+          http: "https://api.github.com/repos/oven-sh/bun/releases/latest"
+          json: "tag_name"
+      - { method: winget, package: Oven-sh.Bun, update: "bun upgrade" }
+      - { method: scoop, package: bun, update: "bun upgrade" }
+      - method: github-release
+        repo: "oven-sh/bun"
+        bins: ["bun"]
+        asset:
+          windows-x86_64: "bun-windows-x64.zip"
+          windows-aarch64: "bun-windows-aarch64.zip"
+    shell:
+      path: ["~/.bun/bin"]
+      env:
+        BUN_INSTALL: "~/.bun"

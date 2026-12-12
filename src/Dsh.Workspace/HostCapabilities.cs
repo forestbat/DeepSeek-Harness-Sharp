@@ -100,6 +100,17 @@ public interface IWorkspaceTerminals
     Task ResizePtyAsync(string ptyId, int columns, int rows, CancellationToken cancellationToken = default);
 }
 
+/** Typed software capability; the connection owner controls its lifetime. */
+public interface IWorkspaceSoftware
+{
+    Task<RemoteSoftwareEnsureResult> EnsureAsync(bool installIfMissing = true, CancellationToken cancellationToken = default);
+    Task<RemoteSoftwareSnapshot> StatusAsync(bool refreshLatest = false, CancellationToken cancellationToken = default);
+    Task<RemoteSoftwarePlan> PlanAsync(string operation, IReadOnlyList<string> items, CancellationToken cancellationToken = default);
+    Task<RemoteSoftwareRunResult> RunAsync(string runId, string operation, IReadOnlyList<string> items, bool force = false, Action<RemoteSoftwareEvent>? onEvent = null, string? planId = null, CancellationToken cancellationToken = default);
+    Task<bool> CancelAsync(string runId, CancellationToken cancellationToken = default);
+    Task<RemoteSoftwareExplain> ExplainAsync(string itemId, CancellationToken cancellationToken = default);
+}
+
 /**
  * 窗格目录: 窗格只在 UI 进程里, 而 pane_* 工具跑在宿主里, 于是 UI 把目录发布上去、宿主把输入排队回来。
  * 宿主不支持该能力时(错误窗格工具的老宿主)调用方按"无人认领"处理。
@@ -143,6 +154,7 @@ public interface IWorkspaceHost
     IWorkspacePlugins Plugins { get; }
     IWorkspaceNetwork Network { get; }
     IWorkspaceTerminals Pty { get; }
+    IWorkspaceSoftware Software { get; }
     Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken = default);
     /** Route/Provider 是可选的: 给了就按客户端的模型选择与端点建会话, 远端自己的配置只作兜底。 */
     Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null);

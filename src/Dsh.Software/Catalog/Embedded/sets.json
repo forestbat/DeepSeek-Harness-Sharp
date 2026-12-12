@@ -1,0 +1,129 @@
+{
+  "bundles": {
+    "base": {
+      "name": "Base",
+      "desc": "User-installable search, VCS, and core CLI developer utilities",
+      "items": [
+        "git-lfs",
+        "gh",
+        "jq",
+        "ripgrep",
+        "fd",
+        "everything"
+      ]
+    },
+    "toolchains": {
+      "name": "Toolchains",
+      "desc": ".NET, Rust, Go, Node.js, Python and JavaScript user toolchains",
+      "items": [
+        "dotnet-sdk",
+        "csharpier",
+        "dotnet-script",
+        "dotnet-outdated",
+        "rust-toolchain",
+        "cargo-binstall",
+        "go",
+        "fnm",
+        "nodejs",
+        "pipx",
+        "uv",
+        "pixi",
+        "bun"
+      ]
+    },
+    "terminal": {
+      "name": "Terminal",
+      "desc": "Daily user-scope terminal developer tools",
+      "items": [
+        "bat",
+        "fzf",
+        "lazygit",
+        "lsd",
+        "delta",
+        "duf",
+        "dust",
+        "zoxide",
+        "yazi"
+      ]
+    },
+    "editors": {
+      "name": "Editors",
+      "desc": "Neovim and language servers",
+      "items": [
+        "neovim",
+        "texlab"
+      ]
+    },
+    "containers": {
+      "name": "Containers",
+      "desc": "Container TUI and image analysis tools",
+      "items": [
+        "lazydocker",
+        "dive"
+      ]
+    },
+    "office": {
+      "name": "Office",
+      "desc": "Word, Excel, and PowerPoint CLI utilities",
+      "items": [
+        "officecli"
+      ]
+    },
+    "ai-agents": {
+      "name": "AI agents",
+      "desc": "Optional external coding agent CLIs for ACP/CLI interoperability",
+      "items": [
+        "codex",
+        "claude",
+        "opencode",
+        "kilo"
+      ]
+    },
+    "dsh-recommended": {
+      "name": "Recommended",
+      "desc": "Recommended cross-platform .NET, search, and CLI developer essentials",
+      "items": [
+        "dotnet-sdk",
+        "gh",
+        "ripgrep",
+        "fd",
+        "everything",
+        "jq"
+      ]
+    },
+    "dotnet": {
+      "name": ".NET",
+      "desc": ".NET SDK and .NET global tools",
+      "items": [
+        "dotnet-sdk",
+        "csharpier",
+        "dotnet-script",
+        "dotnet-outdated"
+      ]
+    },
+    "full": {
+      "name": "Full",
+      "desc": "All default software catalog bundles",
+      "bundles": [
+        "base",
+        "toolchains",
+        "terminal",
+        "editors",
+        "containers",
+        "office"
+      ]
+    },
+    "user": {
+      "name": "User only",
+      "desc": "User-scope developer tools without elevated privileges",
+      "bundles": [
+        "base",
+        "toolchains",
+        "terminal",
+        "editors",
+        "containers",
+        "office"
+      ]
+    }
+  }
+}

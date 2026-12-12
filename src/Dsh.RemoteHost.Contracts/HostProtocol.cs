@@ -471,6 +471,47 @@ public static class SessionEditingProtocol
 public partial class SessionEditingProtocolJsonContext : JsonSerializerContext;
 
 
+/** Optional Software management wire contract; method and capability values are stable. */
+public static class SoftwareProtocol
+{
+    public const string Capability = "software.manage";
+    public static IReadOnlyList<string> Methods { get; } = Array.AsReadOnly<string>(
+        [MethodEnsure, MethodStatus, MethodPlan, MethodRun, MethodCancel, MethodExplain]);
+
+    public const string MethodEnsure = "host.software.ensure";
+    public const string MethodStatus = "host.software.status";
+    public const string MethodPlan = "host.software.plan";
+    public const string MethodRun = "host.software.run";
+    public const string MethodCancel = "host.software.cancel";
+    public const string MethodExplain = "host.software.explain";
+    public const string NotificationEvent = "host.software.event";
+}
+
+[JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull, UseStringEnumConverter = true)]
+[JsonSerializable(typeof(RemoteSoftwareEnsureRequest))]
+[JsonSerializable(typeof(RemoteSoftwareEnsureResult))]
+[JsonSerializable(typeof(RemoteSoftwareStatusRequest))]
+[JsonSerializable(typeof(RemoteSoftwareItem))]
+[JsonSerializable(typeof(IReadOnlyList<RemoteSoftwareItem>))]
+[JsonSerializable(typeof(RemoteSoftwareSnapshot))]
+[JsonSerializable(typeof(RemoteSoftwarePlanRequest))]
+[JsonSerializable(typeof(RemoteSoftwarePlanStep))]
+[JsonSerializable(typeof(IReadOnlyList<RemoteSoftwarePlanStep>))]
+[JsonSerializable(typeof(RemoteSoftwarePlanUnit))]
+[JsonSerializable(typeof(IReadOnlyList<RemoteSoftwarePlanUnit>))]
+[JsonSerializable(typeof(RemoteSoftwareSkippedItem))]
+[JsonSerializable(typeof(IReadOnlyList<RemoteSoftwareSkippedItem>))]
+[JsonSerializable(typeof(RemoteSoftwarePlan))]
+[JsonSerializable(typeof(RemoteSoftwareRunRequest))]
+[JsonSerializable(typeof(RemoteSoftwareRunResult))]
+[JsonSerializable(typeof(RemoteSoftwareEvent))]
+[JsonSerializable(typeof(RemoteSoftwareCancelRequest))]
+[JsonSerializable(typeof(RemoteSoftwareExplainRequest))]
+[JsonSerializable(typeof(RemoteSoftwareExplain))]
+[JsonSerializable(typeof(bool))]
+public partial class SoftwareProtocolJsonContext : JsonSerializerContext;
+
+
 /** Semantic names for all known wire capabilities; a host advertises only its installed domains. */
 public static class HostProtocolCatalog
 {
@@ -491,6 +532,7 @@ public static class HostProtocolCatalog
             ["NetworkOutbound"] = NetworkProtocol.Capability,
             ["NetworkProbeCancellation"] = NetworkProtocol.CancellableProbeCapability,
             ["NetworkReload"] = NetworkProtocol.ReloadCapability,
+            ["SoftwareManage"] = SoftwareProtocol.Capability,
         });
 }
 

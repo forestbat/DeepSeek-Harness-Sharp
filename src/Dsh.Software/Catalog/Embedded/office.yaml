@@ -1,0 +1,33 @@
+# Office document creation, inspection, and automation tools.
+
+tools:
+  officecli:
+    desc: "OfficeCLI - Word, Excel, and PowerPoint CLI for AI agents"
+    detect:
+      cmd: "officecli --version"
+      version: '(\d[\d.]*\d)'
+    install:
+      - { method: brew, package: officecli }
+      - method: ps-script
+        url: "https://raw.githubusercontent.com/iOfficeAI/OfficeCLI/main/install.ps1"
+        latest:
+          http: "https://api.github.com/repos/iOfficeAI/OfficeCLI/releases/latest"
+          json: "tag_name"
+      - method: script
+        url: "https://raw.githubusercontent.com/iOfficeAI/OfficeCLI/main/install.sh"
+        shell: "bash"
+        latest:
+          http: "https://api.github.com/repos/iOfficeAI/OfficeCLI/releases/latest"
+          json: "tag_name"
+      - { method: npm, package: "@officecli/officecli", depends: ["nodejs"] }
+      - method: github-release
+        repo: "iOfficeAI/OfficeCLI"
+        asset:
+          x86_64: "officecli-linux-x64"
+          aarch64: "officecli-linux-arm64"
+          macos-x86_64: "officecli-mac-x64"
+          macos-aarch64: "officecli-mac-arm64"
+          windows-x86_64: "officecli-win-x64.exe"
+          windows-aarch64: "officecli-win-arm64.exe"
+    shell:
+      path: ["~/.local/bin", "~/AppData/Local/OfficeCLI"]

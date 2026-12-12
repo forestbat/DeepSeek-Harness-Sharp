@@ -37,7 +37,8 @@ internal sealed class ExternalAgentSessions : IAsyncDisposable
         var probes = await Task.WhenAll(AgentAdapterCatalog.BuiltIn.Select(adapter => AgentExecutableLocator.ProbeAsync(adapter, cancellationToken))).ConfigureAwait(false);
         var builtIn = AgentAdapterCatalog.BuiltIn.Zip(probes, (adapter, probe) => new RemoteAgentCatalogEntry(
             adapter.Kind, adapter.DisplayName, HostSessionKinds.External, probe.CanRunInteractive || probe.CanRunAcp, probe.CanRunInteractive, probe.CanRunAcp,
-            adapter.Syntax.ResumeLatest is not null || probe.CanRunAcp, false, probe.InteractivePath, probe.AcpPath, probe.Version));
+            adapter.Syntax.ResumeLatest is not null || probe.CanRunAcp, false, probe.InteractivePath, probe.AcpPath, probe.Version,
+            Software.Catalog.SoftwareCatalogRegistry.TryResolveItemId(adapter.Kind)));
         return
         [
             new RemoteAgentCatalogEntry(HostAgentKinds.Dsharp, "DeepSeek Harness", HostSessionKinds.Harness, true, false, false, true, false),

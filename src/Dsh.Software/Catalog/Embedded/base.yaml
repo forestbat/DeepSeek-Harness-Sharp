@@ -1,0 +1,92 @@
+# User-installable search, VCS, and CLI developer essentials not bundled by the OS.
+
+tools:
+  git-lfs:
+    desc: "Large file support for git"
+    detect:
+      cmd: "git-lfs --version"
+      version: 'git-lfs/(\S+)'
+    install:
+      - { method: brew, package: git-lfs }
+      - { method: winget, package: GitHub.GitLFS }
+      - { method: scoop, package: git-lfs }
+
+  gh:
+    desc: "GitHub CLI"
+    detect:
+      cmd: "gh --version"
+      version: 'gh version (\S+)'
+    install:
+      - { method: brew, package: gh }
+      - { method: winget, package: GitHub.cli }
+      - { method: scoop, package: gh }
+      - method: github-release
+        repo: "cli/cli"
+        asset:
+          x86_64: "gh_*_linux_amd64.tar.gz"
+          aarch64: "gh_*_linux_arm64.tar.gz"
+          windows-x86_64: "gh_*_windows_amd64.zip"
+          windows-aarch64: "gh_*_windows_arm64.zip"
+
+  jq:
+    desc: "Lightweight command-line JSON processor"
+    detect:
+      cmd: "jq --version"
+      version: 'jq-(\S+)'
+    install:
+      - { method: brew, package: jq }
+      - { method: winget, package: jqlang.jq }
+      - { method: scoop, package: jq }
+      - method: github-release
+        repo: "jqlang/jq"
+        asset:
+          x86_64: "jq-linux-amd64"
+          aarch64: "jq-linux-arm64"
+          windows-x86_64: "jq-windows-amd64.exe"
+
+  ripgrep:
+    desc: "Fast recursive grep (with PCRE2)"
+    bin: rg
+    detect:
+      cmd: "rg --version"
+      version: 'ripgrep (\S+)'
+    install:
+      - { method: brew, package: ripgrep }
+      - { method: winget, package: BurntSushi.ripgrep.MSVC }
+      - { method: scoop, package: ripgrep }
+      - method: github-release
+        repo: "BurntSushi/ripgrep"
+        asset:
+          x86_64: "ripgrep-*-x86_64-unknown-linux-musl.tar.gz"
+          aarch64: "ripgrep-*-aarch64-unknown-linux-musl.tar.gz"
+          windows-x86_64: "ripgrep-*-x86_64-pc-windows-msvc.zip"
+
+  fd:
+    desc: "Fast, user-friendly find alternative (fd / fdfind)"
+    bins: ["fd", "fdfind"]
+    detect:
+      version: '(?:fd|fdfind)\s+(\S+)'
+    install:
+      - { method: brew, package: fd }
+      - { method: winget, package: sharkdp.fd }
+      - { method: scoop, package: fd }
+      - method: github-release
+        repo: "sharkdp/fd"
+        asset:
+          x86_64: "fd-v*-x86_64-unknown-linux-musl.tar.gz"
+          aarch64: "fd-v*-aarch64-unknown-linux-gnu.tar.gz"
+          windows-x86_64: "fd-v*-x86_64-pc-windows-msvc.zip"
+      - { method: cargo, package: fd-find, depends: ["cargo-binstall"], portable: true }
+
+  everything:
+    desc: "Voidtools Everything instant file search and es CLI (Windows)"
+    when: ["os:windows"]
+    bins: ["es", "Everything"]
+    detect:
+      cmd: "if (Get-Command es -ErrorAction SilentlyContinue) { es -v } elseif ($p = Get-Command Everything -ErrorAction SilentlyContinue) { $p.Version.ToString() } elseif (Test-Path 'C:\\Program Files\\Everything\\Everything.exe') { (Get-Item 'C:\\Program Files\\Everything\\Everything.exe').VersionInfo.ProductVersion } elseif (Test-Path 'C:\\Program Files (x86)\\Everything\\Everything.exe') { (Get-Item 'C:\\Program Files (x86)\\Everything\\Everything.exe').VersionInfo.ProductVersion } else { exit 1 }"
+      version: '(\d[\d.]+)'
+    install:
+      - { method: winget, package: voidtools.Everything }
+      - { method: scoop, package: everything }
+    shell:
+      path: ["C:/Program Files/Everything", "C:/Program Files (x86)/Everything"]

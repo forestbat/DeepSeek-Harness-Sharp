@@ -1,0 +1,157 @@
+# User-scope install methods and PATH conventions used by the software catalog.
+
+schema: 1
+min_engine: "0.1.0"
+
+env:
+  path:
+    - "~/.local/bin"
+    - "~/.dotnet"
+    - "~/.dotnet/tools"
+    - "~/.cargo/bin"
+    - "~/go/bin"
+    - "~/.go/bin"
+    - "~/.fzf/bin"
+    - "~/.local/share/fnm"
+    - "~/.local/share/fnm/aliases/default/bin"
+    - "~/.pixi/bin"
+    - "~/.bun/bin"
+    - "~/.nvim/bin"
+    - "~/AppData/Local/dsh-software/bin"
+    - "~/scoop/shims"
+    - "C:/Program Files/Everything"
+    - "C:/Program Files (x86)/Everything"
+    - "/opt/homebrew/bin"
+    - "/opt/homebrew/sbin"
+    - "~/Library/Application Support/fnm/aliases/default/bin"
+  shell_path:
+    - "~/.local/bin"
+    - "~/.dotnet/tools"
+  bin_dir:
+    user: "~/.local/bin"
+    windows_user: "~/AppData/Local/dsh-software/bin"
+
+methods:
+  brew:
+    desc: "Homebrew package"
+    when: ["os:macos", "has:brew"]
+    scope: user
+    install: "HOMEBREW_NO_ENV_HINTS=1 brew install {package}"
+    update: "HOMEBREW_NO_ENV_HINTS=1 brew upgrade {package}"
+    installed:
+      cmd: 'ls "$(brew --prefix)/Cellar/{package}" 2>/dev/null | head -n 1'
+      regex: '(\S+)'
+    latest:
+      http: "https://formulae.brew.sh/api/formula/{package}.json"
+      json: "versions.stable"
+
+  winget:
+    desc: "Windows Package Manager (winget)"
+    when: ["os:windows", "has:winget"]
+    scope: user
+    install: "winget install --id {package} --exact --silent --accept-package-agreements --accept-source-agreements --scope user"
+    update: "winget upgrade --id {package} --exact --silent --accept-package-agreements --accept-source-agreements"
+    installed:
+      cmd: "winget list --accept-source-agreements --disable-interactivity"
+      regex: '(?mi)\s{package}\s+(\d[\w.\-+]*)'
+
+  scoop:
+    desc: "Scoop user-scope Windows package"
+    when: ["os:windows", "has:scoop"]
+    scope: user
+    install: "scoop install {package}"
+    update: "scoop update {package}"
+    installed:
+      cmd: "scoop list"
+      regex: '(?m)^\s*{package}\s+(\S+)'
+
+  dotnet-tool:
+    desc: ".NET global tool via NuGet (dotnet tool)"
+    expects: ["dotnet-sdk"]
+    scope: user
+    install: "dotnet tool install -g {package}"
+    update: "dotnet tool update -g {package}"
+    installed:
+      cmd: "dotnet tool list -g"
+      regex: '(?mi)^\s*{package}\s+(\d\S*)'
+    latest:
+      http: "https://azuresearch-usnc.nuget.org/query?q=packageid:{package}&prerelease=false&take=1"
+      json: "data.0.version"
+
+  cargo:
+    desc: "Rust crate built or fetched with cargo"
+    expects: ["rust-toolchain"]
+    scope: user
+    install: "native:cargo-install {package}"
+    installed:
+      cmd: "cargo install --list"
+      regex: '(?m)^{package} v(\S+):'
+    latest:
+      http: "https://crates.io/api/v1/crates/{package}"
+      json: "crate.max_stable_version"
+
+  pipx:
+    desc: "Python application in an isolated venv"
+    expects: ["pipx"]
+    scope: user
+    install: "pipx install --force {package}"
+    update: "pipx upgrade {package}"
+    installed:
+      cmd: "pipx list --short"
+      regex: '(?m)^{package} (\S+)'
+    latest:
+      http: "https://pypi.org/pypi/{package}/json"
+      json: "info.version"
+
+  npm:
+    desc: "Global npm package"
+    expects: ["nodejs"]
+    scope: user
+    install: "npm install -g {package}"
+    update: "npm install -g {package}@latest"
+    installed:
+      cmd: "npm ls -g --depth=0"
+      regex: '(?m)(?:^|\s){package}@(\S+)'
+    latest:
+      http: "https://registry.npmjs.org/{package}/latest"
+      json: "version"
+
+  go:
+    desc: "Go module built with go install"
+    expects: ["go"]
+    scope: user
+    install: "go install {package}@latest"
+    latest:
+      http: "https://proxy.golang.org/{package}/@latest"
+      json: "Version"
+
+  github-release:
+    desc: "Prebuilt binary from a GitHub release"
+    scope: user
+    defaults:
+      bins: ["{bin}"]
+    install: "native:fetch-release --repo {repo} --asset {asset} --bin {bins} --to {bin_dir}"
+    latest:
+      http: "https://api.github.com/repos/{repo}/releases/latest"
+      json: "tag_name"
+
+  script:
+    desc: "Vendor install script fetched over HTTPS"
+    when: ["!os:windows", "has:curl"]
+    scope: user
+    defaults:
+      shell: "sh"
+      args: []
+    install: "curl -fsSL {url} | {shell} -s -- {args}"
+
+  ps-script:
+    desc: "PowerShell vendor install script"
+    when: ["os:windows"]
+    scope: user
+    install: "irm {url} | iex"
+
+  file:
+    desc: "Copy a local binary (self-built tools in a local overlay)"
+    scope: any
+    when: ["!os:windows"]
+    install: "install -D -m 755 {source} {bin_dir}/{bin}"

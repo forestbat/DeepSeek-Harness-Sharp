@@ -5,6 +5,7 @@ using Dsh.Plugins;
 using Dsh.RemoteHost;
 using Dsh.RemoteHost.Share;
 using Dsh.Runtime;
+using Dsh.Software;
 using Dsh.Transport;
 using Dsh.Ide;
 
@@ -21,6 +22,7 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
     private readonly ExternalAgentSessions _agents;
     private readonly HarnessDecisionBridge _decisions;
     private readonly HarnessSessionTracker _tracker;
+    private readonly SoftwareService? _ownedSoftware;
     private readonly IDisposable _paneTools;
 
     private HarnessRemoteHostBackend(HarnessApp app, AcpSessionServices services, HostPtySessions ptys, ExternalAgentSessions agents)
@@ -50,6 +52,13 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
             Plugins = new HarnessRemotePluginsBackend(app, plugins);
         if (app.Ctx.GetProp(OutboundProxy.PropName) is OutboundProxy proxy)
             Network = new HarnessRemoteNetworkBackend(app.Home, proxy, app.Ctx.Get<IOutboundRouteController>(IOutboundRouteController.ServiceName, false));
+        var softwareService = app.Ctx.Get<SoftwareService>(SoftwareService.ServiceName, false);
+        if (softwareService is null)
+        {
+            _ownedSoftware = new SoftwareService(app.Home, new SoftwareOptions(), app.Ctx);
+            softwareService = _ownedSoftware;
+        }
+        Software = new HarnessRemoteSoftwareBackend(softwareService);
         if (app.Ctx.Get<EditorExecutionContext>(EditorExecutionContext.ServiceName, false) is { } editorContext)
             editorContext.IsRemoteHost = true;
         if (app.Ctx.Get<IEditorService>(IEditorService.ServiceName, false) is { } editor)
@@ -115,6 +124,7 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
     internal HostPaneWindows Panes { get; }
     IRemotePaneBackend? IRemoteHostBackend.Panes => Panes;
     public IRemoteNetworkBackend? Network { get; }
+    public IRemoteSoftwareBackend? Software { get; }
     public IRemoteEditorBackend? Editor { get; }
     public HostShareControl ShareControl { get; }
     public IRemoteShareBackend? Share { get; }
@@ -134,6 +144,7 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
         await _agents.DisposeAsync().ConfigureAwait(false);
         await _ptys.DisposeAsync().ConfigureAwait(false);
         await Sessions.DisposeAsync().ConfigureAwait(false);
+        _ownedSoftware?.Dispose();
     }
 }
 
