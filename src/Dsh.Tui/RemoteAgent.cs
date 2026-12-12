@@ -34,6 +34,8 @@ internal sealed class RemoteAgent : IAgent, IDisposable
 
     public SessionId Id => Session.Id;
 
+    public AgentId AgentId => Session.Header.AgentId ?? AgentId.FromSession(Id);
+
     public Session Session => _view.Session;
 
     public ScopeKey ScopeKey { get; }

@@ -329,12 +329,12 @@ public sealed class PluginGuiExtensibilityTests
                 Assert.False(viewModel.Workbench.HasChatBanners);
                 Assert.False(viewModel.Workbench.HasStatusItems);
                 Assert.False(viewModel.Workbench.HasSettingsPanels);
-                Assert.Equal([WorkspacePages.Files, WorkspacePages.Git, WorkspacePages.Machines], viewModel.Workspace.Pages.Available.Select(page => page.Id));
+                Assert.Equal([WorkspacePages.Files, WorkspacePages.Git, WorkspacePages.Machines, WorkspacePages.Mesh], viewModel.Workspace.Pages.Available.Select(page => page.Id));
 
                 await InstallViaMarketAsync(window, dllPath, "@test/gui-partial");
                 Render(window);
 
-                Assert.Equal([WorkspacePages.Files, WorkspacePages.Git, WorkspacePages.Machines, "plugin-inspector"], viewModel.Workspace.Pages.Available.Select(page => page.Id));
+                Assert.Equal([WorkspacePages.Files, WorkspacePages.Git, WorkspacePages.Machines, WorkspacePages.Mesh, "plugin-inspector"], viewModel.Workspace.Pages.Available.Select(page => page.Id));
                 Assert.True(viewModel.Workbench.HasToolbarItems);
 
                 var toolbarButton = FindControlByText<Button>(window.FindControl<ItemsControl>("PluginToolbarHost")!, "toolbar:v1-banner");
@@ -454,6 +454,8 @@ public sealed class PluginGuiExtensibilityTests
                 ExecuteButton(reloadButton);
                 await viewModel.Preferences.PluginActionCommand.ExecutionTask!;
                 Render(window);
+                Assert.Contains("reloaded", viewModel.Preferences.Status, StringComparison.Ordinal);
+                Assert.Contains("plugin @test/gui-reload activated", viewModel.Preferences.Status, StringComparison.Ordinal);
 
                 Assert.Equal("", viewModel.Preferences.PluginInput);
                 viewModel.ShowChatCommand.Execute(null);
@@ -582,6 +584,9 @@ public sealed class PluginGuiExtensibilityTests
                 await viewModel.SubmitCommand.ExecuteAsync(null);
                 Render(window);
 
+                Assert.Equal(ActivationState.Active, hostApp.Composition.Find("@test/gui-dual")?.State);
+                Assert.Equal(ActivationState.Active, guiApp.Composition.Find("@test/gui-dual")?.State);
+                Assert.True(viewModel.Workbench.HasToolbarItems);
                 Assert.NotNull(FindControlByText<Button>(window.FindControl<ItemsControl>("PluginToolbarHost")!, "toolbar:dual-v2"));
 
                 viewModel.Composer.Input = "/plugins remove @test/gui-dual";
@@ -684,6 +689,7 @@ public sealed class PluginGuiExtensibilityTests
         // 界面贡献在插件行"已启用"之后才由激活流程挂上: 页面列表的更新晚一步, 不能立即断言。
         await GuiTestEnvironment.WaitForAsync(viewModel.Workspace.Pages.Available,
             () => viewModel.Workspace.Pages.Available.Count > pagesBefore);
+        Render(window);
     }
 
     private static IReadOnlyList<Button> MarketRowButtons(Window window, string package)
@@ -716,6 +722,7 @@ public sealed class PluginGuiExtensibilityTests
         window.UpdateLayout();
         window.CaptureRenderedFrame()?.Dispose();
         Dispatcher.UIThread.RunJobs();
+        window.UpdateLayout();
     }
 
     /** 等聊天横幅出现: 每轮都泵一下界面线程, 超时把当时看到的横幅文字一起报出来。 */
