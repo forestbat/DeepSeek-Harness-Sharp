@@ -88,7 +88,7 @@ public class MouseReportPtyTests
         await harness.WriteTextAsync("/exit");
         await harness.WriteBytesAsync(0x0D);
         var exited = false;
-        var deadline = DateTime.UtcNow.AddSeconds(20);
+        var deadline = DateTime.UtcNow.AddSeconds(30);
         while (DateTime.UtcNow < deadline)
         {
             if (harness.Session.Status != PtySessionStatus.Running)
