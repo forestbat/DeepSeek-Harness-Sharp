@@ -7,6 +7,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Dsh.Boot;
 using Dsh.Core;
+using Dsh.RemoteHost.Client;
 using Dsh.Workspace;
 using Dsh.Gui.Services;
 using Dsh.Ide.Bridge;

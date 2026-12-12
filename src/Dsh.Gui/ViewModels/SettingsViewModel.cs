@@ -313,9 +313,36 @@ public sealed partial class SettingsViewModel : ObservableObject
     public void RefreshReasoningEfforts(string? provider = null, string? model = null)
         => _ = LoadReasoningEffortsAsync(provider, model);
 
-    public void Reload()
+    /**
+     * 读 models.dev 目录缓存并填候选。
+     *
+     * 目录是磁盘上的缓存文件, 设置页不为它先等一次读盘: 界面立刻可用, 候选读完再回到 UI 线程赋值。
+     * 用代数挡住"旧的那次读覆盖新的那次" —— `Reload` 可能被连按, 先发的读回来时结果已经过期。
+     */
+    private async Task LoadProviderChoicesAsync()
     {
-        var snapshot = _gui.Load();
+        var generation = Interlocked.Increment(ref _providerChoicesGeneration);
+        IReadOnlyList<ProviderChoiceViewModel> choices;
+        try
+        {
+            choices = await Task.Run(() => ProviderChoiceViewModel.Build(ProviderCatalog.LoadCached(_home)));
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            _ctx.LoggerFor("gui").Warn($"provider catalog: {error.Message}");
+            return;
+        }
+        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        {
+            if (Volatile.Read(ref _providerChoicesGeneration) == generation)
+                ProviderChoices = choices;
+        });
+    }
+
+    private int _providerChoicesGeneration;
+
+    public void Reload()
+    {        var snapshot = _gui.Load();
         Theme = snapshot.Theme;
         FontSize = snapshot.FontSize;
         WorkspaceView = snapshot.WorkspaceView;
@@ -1070,7 +1097,8 @@ public sealed partial class SettingsViewModel : ObservableObject
             var effective = ProviderCatalog.EffectiveModels(Runtime(), providerName, providerEntry);
             Providers.Add(new ProviderRowViewModel(providerName, ProviderTypes.Canonical(providerEntry.Type), providerEntry.Options?.BaseUrl ?? "", effective.Count));
         }
-        ProviderChoices = ProviderChoiceViewModel.Build(ProviderCatalog.LoadCached(_home));
+        ProviderChoices = [];
+        _ = LoadProviderChoicesAsync();
         SelectedProvider = Providers.FirstOrDefault();
         AutoApprove = settings.Safety?.AutoApprove ?? false;
         BlacklistText = RuleMapYaml.Format(settings.Safety?.Blacklist ?? []);
