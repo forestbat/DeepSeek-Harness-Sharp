@@ -1,4 +1,3 @@
-using Dsh.Core;
 using Dsh.Gui.ViewModels;
 using Dsh.Workspace;
 using Dsh.Llm;
@@ -7,84 +6,38 @@ using Dsh.Runtime;
 
 namespace Dsh.Gui.Services;
 
-/** Sidebar history merges persisted pre-Fleet sessions with the local Host registry; only Host writes sessions. */
-public sealed class SessionCatalog(Context ctx, FleetWorkspace fleet)
+/**
+ * 侧栏会话目录: 只认 host 报上来的会话。
+ *
+ * 侧栏曾自己扫一遍本地库来补齐 host 列表里没有的历史会话 —— 切到本地库后端之后, 那次扫描就是
+ * GUI 抢排他锁的源头, 而它补的东西 host 的 `ListSessionsAsync` 已经列全(库里的历史 + 内存里的活会话)。
+ */
+public sealed class SessionCatalog(FleetWorkspace fleet)
 {
     /** 空 cwd 会话的占位分组名。 */
     public const string UnspecifiedWorkspace = "未指定目录";
 
-    /** 磁盘扫描结果; null 表示尚未扫描。见 DiskSnapshots 的说明。 */
-    private IReadOnlyList<SessionPersistenceSnapshot>? _disk;
-
     public IReadOnlyList<SessionNodeViewModel> Load()
+        => [.. (fleet.Find(MachineSpec.LocalName)?.Sessions ?? [])
+            .Where(session => session.Kind == HostSessionKinds.Harness)
+            .Select(Create)
+            .OrderByDescending(node => node.CreatedAt)];
+
+    private static SessionNodeViewModel Create(RemoteSessionSummary session)
     {
-        var nodes = new Dictionary<string, SessionNodeViewModel>(StringComparer.Ordinal);
-        foreach (var snapshot in DiskSnapshots())
+        var path = WorkspacePath(session.ProjectPath);
+        return new SessionNodeViewModel
         {
-            if (snapshot.Header.IsSubagent)
-                continue;
-            nodes[snapshot.Header.Id.Value] = Create(snapshot.Header);
-        }
-
-        foreach (var session in fleet.Find(MachineSpec.LocalName)?.Sessions ?? [])
-        {
-            if (session.Kind != HostSessionKinds.Harness)
-                continue;
-            var path = WorkspacePath(session.ProjectPath);
-            nodes[session.SessionId] = new SessionNodeViewModel
-            {
-                SessionId = SessionId.Create(session.SessionId),
-                Workspace = WorkspaceDisplayName(path),
-                WorkspacePath = path,
-                Cwd = session.ProjectPath ?? "",
-                CreatedAt = DateTimeOffset.FromUnixTimeMilliseconds(session.CreatedAt),
-                Title = session.Title ?? session.SessionId,
-                IsLive = session.Status != HostSessionStatuses.Exited,
-                IsRunning = session.Status == HostSessionStatuses.Running,
-                RelativeTime = RelativeTimeText.Format(DateTimeOffset.FromUnixTimeMilliseconds(session.LastActivityAt)),
-            };
-        }
-
-        return [.. nodes.Values.OrderByDescending(node => node.CreatedAt)];
-    }
-
-    /**
-     * 磁盘上的历史会话, 扫描一次后缓存。
-     *
-     * 它只用来补齐 Fleet 里没有的会话 —— Fleet 是 Host 写会话的权威来源, 同一个 id 会被 Load 里的循环覆盖。
-     * 而一次全量扫描要读每个日志的 zstd 首行(实测侧栏每刷新一次 ~95ms, 全部落在 UI 线程上),
-     * 所以不能每轮刷新都重扫。会话被删除时由调用方 InvalidateDiskCache 丢弃缓存。
-     */
-    private IReadOnlyList<SessionPersistenceSnapshot> DiskSnapshots()
-    {
-        if (_disk is { } cached)
-            return cached;
-        var persistence = ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, strict: false);
-        // 服务尚未注册时不缓存: 空结果一旦缓存, 之后即使服务就绪也永远看不到历史会话。
-        // EventCount == 0 是还没写过事件的内存会话, 不该出现在历史里; null 表示磁盘日志(未知条数), 要保留。
-        return persistence is null
-            ? []
-            : _disk = [.. persistence.List().Where(snapshot => snapshot.EventCount != 0)];
-    }
-
-    /** 丢弃磁盘缓存, 下次 Load 重新扫描。会话被删除时调用。 */
-    public void InvalidateDiskCache() => _disk = null;
-
-
-    private static SessionNodeViewModel Create(SessionHeader header)
-    {
-        var workspacePath = WorkspacePath(header.Cwd);
-        var node = new SessionNodeViewModel
-        {
-            SessionId = header.Id,
-            Workspace = WorkspaceDisplayName(workspacePath),
-            WorkspacePath = workspacePath,
-            Cwd = header.Cwd ?? "",
-            CreatedAt = DateTimeOffset.FromUnixTimeMilliseconds(header.CreatedAt),
-            Title = header.Title ?? header.Id.Value,
-            RelativeTime = RelativeTimeText.Format(DateTimeOffset.FromUnixTimeMilliseconds(header.CreatedAt)),
+            SessionId = SessionId.Create(session.SessionId),
+            Workspace = WorkspaceDisplayName(path),
+            WorkspacePath = path,
+            Cwd = session.ProjectPath ?? "",
+            CreatedAt = DateTimeOffset.FromUnixTimeMilliseconds(session.CreatedAt),
+            Title = session.Title ?? session.SessionId,
+            IsLive = session.Status != HostSessionStatuses.Exited,
+            IsRunning = session.Status == HostSessionStatuses.Running,
+            RelativeTime = RelativeTimeText.Format(DateTimeOffset.FromUnixTimeMilliseconds(session.LastActivityAt)),
         };
-        return node;
     }
 
     /**

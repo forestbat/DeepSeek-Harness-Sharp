@@ -50,6 +50,53 @@ public static class HostAutostart
         await WaitForHostAsync(home, token, startupLifetime, cancellationToken).ConfigureAwait(false);
     }
 
+    /**
+     * 重启本机宿主: 先请它正常收尾(登记表落盘、删端点文件), 等它让出 `host.lock`, 再按需拉起新的。
+     *
+     * 重启会带走宿主里跑着的会话与它持有的终端 —— 这是显式动作, 调用方(UI 按钮、`dsharp host restart`)
+     * 要在界面上把这件事说清楚, 并在收尾后写入的 `run/host.health` 里留下记录。
+     */
+    public static async Task RestartAsync(HarnessHome home, string? token, CancellationToken cancellationToken = default)
+    {
+        await using (var existing = await RemoteHostConnector.TryConnectClientAsync(home.Root, token, clientName: null, cancellationToken).ConfigureAwait(false))
+        {
+            if (existing is not null)
+            {
+                try
+                {
+                    await existing.ShutdownAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    // 宿主正是在这条连接上退出的, 所以"请求没收到回执"是正常现象:
+                    // 真正要确认的是它让出 host.lock(见下面 WaitForLockReleaseAsync)。
+                }
+            }
+        }
+        await WaitForLockReleaseAsync(home, cancellationToken).ConfigureAwait(false);
+        await EnsureRunningAsync(home, token, cancellationToken).ConfigureAwait(false);
+    }
+
+    /** 等上一个宿主放开 `host.lock`; 超时就把锁状态原样报出去(而不是假装重启成功)。 */
+    private static async Task WaitForLockReleaseAsync(HarnessHome home, CancellationToken cancellationToken)
+    {
+        var watch = Stopwatch.StartNew();
+        while (watch.Elapsed < RestartDeadline)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            using (var probe = TryAcquireInstance(home))
+            {
+                if (probe is not null)
+                    return;
+            }
+            await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+        }
+        throw new IOException($"the previous host did not release {Path.Combine(home.RunPath, "host.lock")} in time");
+    }
+
+    /** 等上一个宿主退出的上限: 正常收尾要落盘登记表, 大登记表也只是几秒。 */
+    private static readonly TimeSpan RestartDeadline = TimeSpan.FromSeconds(30);
+
     /** 启动后最多等这么久(含握手失败的探针)。 */
     private static readonly TimeSpan StartupDeadline = TimeSpan.FromSeconds(60);
 
@@ -87,3 +134,4 @@ public static class HostAutostart
         }
     }
 }
+

@@ -31,7 +31,6 @@ public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposa
     private readonly Dictionary<(string Machine, string Session), FleetSessionViewModel> _windows = [];
     private readonly Dictionary<FleetSessionViewModel, Task> _retirements = [];
     private readonly SemaphoreSlim _connectionGate = new(1, 1);
-    private MachinesPageViewModel? _machinesPage;
     private Task? _disposal;
     private bool _closingSessions;
     private readonly Action<string, string, bool> _toast;
@@ -278,7 +277,7 @@ public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposa
                 return git;
             },
             folderPicker: PickFolderAsync)));
-        Pages.RegisterDefault(2, new WorkspacePageEntry(WorkspacePages.Machines, "机器", machinesIcon, _ => _machinesPage ??= new(Machines)));
+        Pages.RegisterDefault(2, new WorkspacePageEntry(WorkspacePages.Machines, "机器", machinesIcon, _ => Machines));
     }
 
     /** Opens the new-session form, preset to a machine and project when started from one. */
@@ -319,7 +318,6 @@ public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposa
 
     private async Task DisposeCoreAsync()
     {
-        _machinesPage?.NativeConsole.Dispose();
         Machines.BeginNetworkShutdown();
         await Machines.WaitForNetworkOperationsAsync();
         // 退出时不能让"重新加载机器列表"占着闸门把我们卡死: 拿不到就放弃收尾, 由上层超时兜底。

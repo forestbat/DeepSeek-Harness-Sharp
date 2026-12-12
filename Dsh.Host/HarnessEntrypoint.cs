@@ -1,5 +1,7 @@
 using Dsh.Boot;
 using Dsh.Plugins;
+
+using Dsh.Runtime;
 using Dsh.ScriptHost;
 using Dsh.Tui;
 
@@ -36,6 +38,8 @@ public static class HarnessEntrypoint
             return await WebHostLauncher.RunAsync(args[1..]);
         if (args.Length >= 2 && args[0] == "host" && args[1] == "web")
             return await WebHostLauncher.RunAsync(args[2..]);
+        if (args.Length >= 2 && args[0] == "host" && args[1] == "share")
+            return await HostShareCli.RunAsync(HarnessStorage.ResolveDefaultHome(), args[2..]);
         // machine/session/doctor have their own options (--host, --machine, ...): they are parsed as a whole, not by the loop below.
         if (FleetCli.Handles(args) && !args.Contains("--help") && !args.Contains("-h"))
             return await FleetCli.RunAsync(HarnessStorage.ResolveDefaultHome(), args, (home, sessionId) => RunEntrypointAsync(home, "tui", sessionId));
@@ -139,17 +143,12 @@ public static class HarnessEntrypoint
         }
 
         var command = positional.FirstOrDefault();
-        // 裸 `dsharp attach <pty-id>` 等价 `dsharp tui attach <pty-id>`(tmux 习惯)。
-        // 仅当第二个参数确实是 daemon 里的 PTY 会话时生效; 否则仍按任务提示词走 headless, 不吞掉 "attach ..." 开头的指令。
-        if (command == "attach" && positional.Count >= 2 && await BootCli.IsDaemonPtyAsync(positional[1]))
-            return await AttachDaemonPtyAsync(positional[1], gpu, harnessHome);
         switch (command)
         {
             case "tui":
                 {
+                    // `dsharp tui attach <id>` 与 `dsharp tui --session <id>` 都是"恢复进本终端": 会话在 host 里。
                     var subcommand = positional.Skip(1).FirstOrDefault();
-                    if (subcommand == "list")
-                        return await BootCli.RunTuiListAsync();
                     if (subcommand == "attach")
                     {
                         if (positional.Count < 3)
@@ -158,27 +157,8 @@ public static class HarnessEntrypoint
                             return 1;
                         }
 
-                        // tmux 式语义: id 先当 daemon 的 PTY 会话接管; 不是的话按 harness 会话恢复进窗口。
-                        var target = positional[2];
-                        if (await BootCli.IsDaemonPtyAsync(target))
-                            return await AttachDaemonPtyAsync(target, gpu, harnessHome);
-                        await Console.Out.WriteLineAsync($"dsharp: {target} 不是 daemon 里的 PTY 会话, 按 harness 会话恢复"
-                            + (gpu ? "到独立 GPU 窗口" : "进本终端 TUI")
-                            + "(要独立窗口加 --gpu)");
-                        return await RunEntrypointAsync(harnessHome, "tui", target, gpu, shell, gpuScreenshot, gpuCard, gpuCapturePlan);
+                        return await RunEntrypointAsync(harnessHome, "tui", positional[2], gpu, shell, gpuScreenshot, gpuCard, gpuCapturePlan);
                     }
-                    if (subcommand == "kill-pty")
-                    {
-                        if (positional.Count < 3)
-                        {
-                            await Console.Error.WriteLineAsync("dsharp: tui kill-pty requires a pty id (see `dsharp tui list`)");
-                            return 1;
-                        }
-
-                        return await BootCli.RunTuiKillPtyAsync(positional[2]);
-                    }
-                    if (subcommand == "daemon")
-                        return await BootCli.RunTuiDaemonAsync();
                     return await RunEntrypointAsync(harnessHome, "tui", resumeSessionId, gpu, shell, gpuScreenshot, gpuCard, gpuCapturePlan);
                 }
             case "gui":
@@ -196,7 +176,15 @@ public static class HarnessEntrypoint
                         return await RunHostServeAsync(harnessHome, hostStdio, hostToken, hostListen);
                     if (subcommand is "service")
                         return await RunHostServiceAsync(harnessHome, positional.Skip(2).FirstOrDefault());
-                    await Console.Error.WriteLineAsync("dsharp: host requires a subcommand (serve | web | service)");
+                    if (subcommand is "restart")
+                        return await RunHostRestartAsync(harnessHome, hostToken);
+                    if (subcommand is "status")
+                        return await RunHostStatusAsync(harnessHome);
+                    if (subcommand is "repair")
+                        return await RunHostRepairAsync(harnessHome, positional.Skip(2).ToList(), hostToken);
+                    if (subcommand is "pty")
+                        return await RunHostPtyAsync(harnessHome, positional.Skip(2).ToList(), hostToken);
+                    await Console.Error.WriteLineAsync("dsharp: host requires a subcommand (serve | web | service | share | restart | status | repair | pty)");
                     return 1;
                 }
             case "headless":
@@ -214,6 +202,188 @@ public static class HarnessEntrypoint
                 return await BootCli.RunHeadlessAsync(harnessHome, string.Join(' ', positional), runtimeFactory:
                     global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
         }
+    }
+
+    /**
+     * 宿主没有会话后端时立刻退出: 带着"没有会话后端"继续服务, 用户点开会话只会拿到
+     * `no session persistence backend configured for resume` —— 真正的原因(库被占、插件没加载)被它盖住。
+     * 原因已经由 `run/host.health` 与日志记下, 这里把它原样复述到 stderr。
+     */
+    private static async Task<int?> RefuseToServeWithoutSessionStoreAsync(HarnessApp app, HarnessHome home)
+    {
+        if (app.Ctx.Get<Dsh.Core.ISessionPersistence>(Dsh.Core.ISessionPersistence.ServiceName, false) is not null)
+            return null;
+        var paths = DshPaths.FromContext(app.Ctx) ?? DshPaths.Default(home.Root);
+        var detail = HostHealth.Read(paths) is { IsFailure: true } health
+            ? $"{health.Stage}: {health.Error ?? health.ErrorType ?? "unknown"}"
+            : "the session backend did not register (see the sessionPersistence log lines)";
+        await Console.Error.WriteLineAsync($"dsharp: host cannot start: {detail}").ConfigureAwait(false);
+        return 1;
+    }
+
+    /**
+     * `dsharp host restart`: 显式重启本机宿主。
+     * 宿主里跑着的会话与它持有的终端会随之结束 —— 所以这条命令把"结束了什么"打印出来, 而不是静默重启。
+     */
+    private static async Task<int> RunHostRestartAsync(HarnessHome home, string? token)
+    {
+        var running = 0;
+        if (await Dsh.RemoteHost.RemoteHostConnector.TryConnectClientAsync(home.Root, token, clientName: "host-restart", CancellationToken.None).ConfigureAwait(false) is { } client)
+        {
+            await using (client)
+            {
+                var sessions = await client.ListHostSessionsAsync(CancellationToken.None).ConfigureAwait(false);
+                running = sessions.Count(session => session.Status != Dsh.RemoteHost.HostSessionStatuses.Exited);
+            }
+        }
+        await Console.Out.WriteLineAsync($"dsharp: restarting the host for {home.Root} (ending {running} live session(s) and its terminals)").ConfigureAwait(false);
+        try
+        {
+            await HostAutostart.RestartAsync(home, token, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is IOException or InvalidOperationException or OperationCanceledException)
+        {
+            await Console.Error.WriteLineAsync($"dsharp: host restart failed: {error.Message}").ConfigureAwait(false);
+            return 1;
+        }
+        await Console.Out.WriteLineAsync("dsharp: host restarted").ConfigureAwait(false);
+        return 0;
+    }
+
+    /**
+     * `dsharp host repair import [--from <dir>]` / `export --session <id> [--to <dir>]`:
+     * 动作由宿主执行(它持有库), 这里只把命令递过去并把结果打出来。
+     */
+    private static async Task<int> RunHostRepairAsync(HarnessHome home, List<string> arguments, string? token)
+    {
+        var action = arguments.FirstOrDefault();
+        if (action is not ("import" or "export"))
+        {
+            await Console.Error.WriteLineAsync("dsharp: host repair requires 'import' or 'export'").ConfigureAwait(false);
+            return 2;
+        }
+        string? directory = null;
+        string? sessionId = null;
+        for (var index = 1; index < arguments.Count; index++)
+        {
+            switch (arguments[index])
+            {
+                case "--from" or "--to" when index + 1 < arguments.Count:
+                    directory = arguments[++index];
+                    break;
+                case "--session" when index + 1 < arguments.Count:
+                    sessionId = arguments[++index];
+                    break;
+                default:
+                    await Console.Error.WriteLineAsync($"dsharp: unknown option \"{arguments[index]}\"").ConfigureAwait(false);
+                    return 2;
+            }
+        }
+        await HostAutostart.EnsureRunningAsync(home, token, CancellationToken.None).ConfigureAwait(false);
+        if (await Dsh.RemoteHost.RemoteHostConnector.TryConnectClientAsync(home.Root, token, clientName: "host-repair", CancellationToken.None).ConfigureAwait(false) is not { } client)
+        {
+            await Console.Error.WriteLineAsync("dsharp: host is not reachable").ConfigureAwait(false);
+            return 1;
+        }
+        await using (client)
+        {
+            var repair = client.GetCapability<Dsh.Workspace.IWorkspaceRepair>();
+            if (repair is null)
+            {
+                await Console.Error.WriteLineAsync("dsharp: this host does not support session repair (host.repair)").ConfigureAwait(false);
+                return 1;
+            }
+            try
+            {
+                var result = action == "import"
+                    ? await repair.ImportAsync(directory, CancellationToken.None).ConfigureAwait(false)
+                    : await repair.ExportAsync(sessionId ?? throw new InvalidOperationException("export requires --session <id>"), directory, CancellationToken.None).ConfigureAwait(false);
+                await Console.Out.WriteLineAsync(result.Detail).ConfigureAwait(false);
+                return 0;
+            }
+            catch (Exception error) when (error is IOException or InvalidOperationException or ArgumentException or Dsh.Transport.JsonRpcException or StreamJsonRpc.RemoteRpcException)
+            {
+                await Console.Error.WriteLineAsync($"dsharp: host repair failed: {error.Message}").ConfigureAwait(false);
+                return 1;
+            }
+        }
+    }
+
+    /**
+     * `dsharp host pty list|attach <id>|kill <id>`: 终端归宿主之后, 这三件事仍然要能在命令行里做。
+     * attach 把当前终端接到宿主里的那个 PTY 上(Ctrl+] 或终止进程即断开, 终端本体继续活着)。
+     */
+    private static async Task<int> RunHostPtyAsync(HarnessHome home, List<string> arguments, string? token)
+    {
+        var action = arguments.FirstOrDefault() ?? "list";
+        if (action is not ("list" or "attach" or "kill"))
+        {
+            await Console.Error.WriteLineAsync("dsharp: host pty requires 'list', 'attach <id>' or 'kill <id>'").ConfigureAwait(false);
+            return 2;
+        }
+        await HostAutostart.EnsureRunningAsync(home, token, CancellationToken.None).ConfigureAwait(false);
+        if (await Dsh.RemoteHost.RemoteHostConnector.TryConnectClientAsync(home.Root, token, clientName: "host-pty", CancellationToken.None).ConfigureAwait(false) is not { } client)
+        {
+            await Console.Error.WriteLineAsync("dsharp: host is not reachable").ConfigureAwait(false);
+            return 1;
+        }
+        await using (client)
+        {
+            if (action == "list")
+            {
+                var terminals = (await client.ListHostSessionsAsync(CancellationToken.None).ConfigureAwait(false))
+                    .Where(session => session.Kind is Dsh.RemoteHost.HostSessionKinds.Terminal or Dsh.RemoteHost.HostSessionKinds.External)
+                    .ToList();
+                if (terminals.Count == 0)
+                {
+                    await Console.Out.WriteLineAsync("no terminal sessions").ConfigureAwait(false);
+                    return 0;
+                }
+                foreach (var terminal in terminals)
+                    await Console.Out.WriteLineAsync($"{terminal.SessionId}  {terminal.Kind,-8} {terminal.Status,-8} {terminal.Title}").ConfigureAwait(false);
+                return 0;
+            }
+            if (arguments.Count < 2)
+            {
+                await Console.Error.WriteLineAsync($"dsharp: host pty {action} requires a pty id (see `dsharp host pty list`)").ConfigureAwait(false);
+                return 2;
+            }
+            var id = arguments[1];
+            if (action == "kill")
+            {
+                await client.Pty.StopPtyAsync(id, CancellationToken.None).ConfigureAwait(false);
+                await Console.Out.WriteLineAsync($"stopped {id}").ConfigureAwait(false);
+                return 0;
+            }
+            using var rawMode = Dsh.Tui.TerminalRawMode.TryEnable(enableMouse: true, emitMouseReports: true);
+            try
+            {
+                await client.Pty.AttachPtyAsync(id, Console.OpenStandardInput(), Console.OpenStandardOutput(), CancellationToken.None).ConfigureAwait(false);
+                return 0;
+            }
+            catch (Exception error) when (error is IOException or InvalidOperationException or Dsh.Transport.JsonRpcException)
+            {
+                await Console.Error.WriteLineAsync($"dsharp: cannot attach to {id}: {error.Message}").ConfigureAwait(false);
+                return 1;
+            }
+        }
+    }
+
+    /** `dsharp host status`: 直接把 `run/host.health` 与端点状态讲清楚, 不打开会话库。 */
+    private static async Task<int> RunHostStatusAsync(HarnessHome home)
+    {
+        var settings = HarnessSettings.Load(home);
+        var paths = HarnessStorage.Paths(HarnessStorage.ApplyStorageRoot(home, settings), settings);
+        var health = HostHealth.Read(paths);
+        var endpoint = Dsh.RemoteHost.RemoteHostEndpoint.EndpointFile(home.Root);
+        var up = File.Exists(endpoint);
+        await Console.Out.WriteLineAsync($"endpoint: {(up ? endpoint : $"{endpoint} (absent)")}").ConfigureAwait(false);
+        await Console.Out.WriteLineAsync(health is null
+            ? "health: no record (the host has not started since this record was introduced)"
+            : $"health: {health.Status} at {health.At:O} stage={health.Stage}"
+              + (health.IsFailure ? $" error={health.ErrorType}: {health.Error}" : $" version={health.Version}")
+              + (health.DatabasePath is { Length: > 0 } path ? $" db={path}" : "")).ConfigureAwait(false);
+        return up ? 0 : 1;
     }
 
     /** 把宿主的守护交给用户级 systemd: 不需要 root, 也不需要 write 系统单元目录。 */
@@ -243,12 +413,16 @@ public static class HarnessEntrypoint
 
         using var app = await ConfigBoot.Compose(new HarnessOptions(home, Directory.GetCurrentDirectory(), IsTui: false),
             global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+        if (await RefuseToServeWithoutSessionStoreAsync(app, home).ConfigureAwait(false) is { } refusal)
+            return refusal;
         await using var backend = await HarnessRemoteHostBackend.CreateAsync(app);
         var factory = app.Ctx.Get<Dsh.RemoteHost.RemoteHostServerFactory>(Dsh.RemoteHost.RemoteHostServerFactory.ServiceName, false)
             ?? throw new InvalidOperationException("remote-host-server 插件未加载，无法启动 host");
-        var server = factory.Create(new Dsh.RemoteHost.RemoteHostServerOptions(token), backend);
-        await Console.Out.WriteLineAsync($"dsharp host serving on {Dsh.RemoteHost.RemoteHostEndpoint.SocketPath(home.Root)}");
         using var cancellation = new CancellationTokenSource();
+        var server = factory.Create(
+            new Dsh.RemoteHost.RemoteHostServerOptions(token, RequestShutdown: () => cancellation.Cancel()),
+            backend);
+        await Console.Out.WriteLineAsync($"dsharp host serving on {Dsh.RemoteHost.RemoteHostEndpoint.SocketPath(home.Root)}");
         Console.CancelKeyPress += (_, eventArgs) =>
         {
             eventArgs.Cancel = true;
@@ -277,6 +451,8 @@ public static class HarnessEntrypoint
         }
         token = Dsh.RemoteHost.RemoteHostListener.ResolveExposedToken(endpoint, token);
         using var app = await ConfigBoot.Compose(new HarnessOptions(home, Directory.GetCurrentDirectory(), IsTui: false));
+        if (await RefuseToServeWithoutSessionStoreAsync(app, home).ConfigureAwait(false) is { } lanRefusal)
+            return lanRefusal;
         await using var backend = await HarnessRemoteHostBackend.CreateAsync(app);
         var server = new Dsh.RemoteHost.RemoteHostServer(new Dsh.RemoteHost.RemoteHostServerOptions(token), backend);
         using var cancellation = new CancellationTokenSource();
@@ -390,17 +566,6 @@ public static class HarnessEntrypoint
         return 0;
     }
 
-    /**
-     * 接管 daemon 里的 PTY 会话: `--gpu` 时优先用独立窗口接回(与 `--gpu` 启动同一条渲染路径),
-     * 窗口宿主不可用(无显示服务器/无 DRM/终端不支持图像协议)再回退到本终端接管。
-     */
-    private static async Task<int> AttachDaemonPtyAsync(string ptyId, bool gpu, HarnessHome home)
-    {
-        if (gpu && TuiProxy.TryRunWindow(home, ptyId))
-            return 0;
-        return await BootCli.RunTuiAttachAsync(ptyId);
-    }
-
     private static void PrintUsage()
     {
         Console.WriteLine("""
@@ -413,9 +578,12 @@ public static class HarnessEntrypoint
                    dsharp headless "task"
                    dsharp host serve [--stdio] [--token <t>] [--listen <addr:port>]   (后台工作区宿主: --stdio 通过 ssh 桥接并承载 Host 帧及已启用的 LSP 协议能力; --listen 供手机等外部客户端直连)
                    dsharp host web [--port N] [--print-token]   (同上；只监听 127.0.0.1，跨设备用 ssh -L 转发)
+                   dsharp host restart   (显式重启本机宿主: 其上正在跑的会话与终端会随之结束)
+                   dsharp host status    (打印 run/host.health 与端点状态, 不打开会话库)
+                   dsharp host share <status|enable|disable|space-create|invite|join|spaces|peers|revoke|revoke-all>
                     dsharp host service [install | status | uninstall]   (Linux: 用当前用户的 systemd 单元托管宿主)
-                   dsharp register-terminal    (Linux: 注册为桌面环境的默认终端)
-                   dsharp storage paths        (打印 storage.root 与各分区解析结果)
+
+                   dsharp register-terminal    (Linux: 注册为桌面环境的默认终端)                   dsharp storage paths        (打印 storage.root 与各分区解析结果)
                    dsharp storage migrate <old> <new>   (手动搬运旧根数据)
                    dsharp config schema [--json | --markdown]   (列出所有可配置项: 顶层 settings + 各插件参数)
                    dsharp config schema --verify [--path <模板>]        (校验 settings.yaml 模板存在)
@@ -453,8 +621,25 @@ public static class HarnessEntrypoint
         string? gpuCard = null,
         string? gpuCapturePlan = null)
     {
-        var options = new HarnessOptions(home, Directory.GetCurrentDirectory(), IsTui: entrypoint == "tui");
+        var options = new HarnessOptions(
+            home,
+            Directory.GetCurrentDirectory(),
+            IsTui: entrypoint == "tui",
+            OwnsSessions: entrypoint switch
+            {
+                // GUI 组合本地能力(编辑器、插件管理), 会话在 host 里。
+                "gui" => false,
+                // TUI 是纯客户端: 交互、截图、捕获计划、压测都只出界面/帧, 会话由 host 建与持有。
+                "tui" => false,
+                _ => true,
+            });
         using var app = await ConfigBoot.Compose(options, global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+        // TUI 只做 UI: 组合根负责把本机宿主拉起来并连上, 会话来源交给它。
+        await using var localHost = entrypoint == "tui"
+            ? await ConnectLocalHostAsync(app.Home, default)
+            : null;
+        if (localHost is not null)
+            app.Ctx.SetOwn(Dsh.Workspace.WorkspaceHostProp.Name, localHost.Client);
         return await app.RunEntrypointAsync(entrypoint, new PluginEntrypointOptions(
             app.Home,
             Directory.GetCurrentDirectory(),
@@ -464,19 +649,48 @@ public static class HarnessEntrypoint
             gpuScreenshot,
             gpuCapturePlan,
             gpuCard,
-            StartLocalHostAsync));
+            StartLocalHostAsync,
+            RestartLocalHostAsync));
+    }
+
+    /** 拉起本机宿主并连上; 返回的连接由调用方持有到 UI 结束。 */
+    private static async Task<ConnectedLocalHost> ConnectLocalHostAsync(HarnessHome home, CancellationToken cancellationToken)
+    {
+        await HostAutostart.EnsureRunningAsync(home, token: null, cancellationToken).ConfigureAwait(false);
+        var stream = await Dsh.RemoteHost.RemoteHostConnector.ConnectAsync(home.Root, cancellationToken).ConfigureAwait(false);
+        var client = await Dsh.RemoteHost.RemoteHostClient
+            .ConnectAsync(stream, token: null, clientName: null, cancellationToken).ConfigureAwait(false);
+        return new ConnectedLocalHost(client);
+    }
+
+    /** 本机宿主连接的所有权包装: UI 跑完就断开, 宿主进程按设计继续活着。 */
+    private sealed class ConnectedLocalHost(Dsh.RemoteHost.RemoteHostClient client) : IAsyncDisposable
+    {
+        public Dsh.RemoteHost.RemoteHostClient Client { get; } = client;
+
+        public ValueTask DisposeAsync() => Client.DisposeAsync();
     }
 
     /** macOS 专用: 由进程主线程同步组合 harness 并运行 GUI(Avalonia.Native 要求主线程初始化 UI)。 */
     private static int RunGuiOnMainThread(HarnessHome home, string? resumeSessionId)
     {
         var cwd = Directory.GetCurrentDirectory();
-        using var app = ConfigBoot.Compose(new HarnessOptions(home, cwd, IsTui: false),
+        using var app = ConfigBoot.Compose(new HarnessOptions(home, cwd, IsTui: false, OwnsSessions: false),
             global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime).GetAwaiter().GetResult();
-        return Dsh.Gui.GuiRunner.RunOnMainThread(app, cwd, resumeSessionId, StartLocalHostAsync);
+        return Dsh.Gui.GuiRunner.RunOnMainThread(app, cwd, resumeSessionId, StartLocalHostAsync, RestartLocalHostAsync);
     }
 
     /** GUI 连接本机 host 时按需拉起: 以脱离会话的方式起 `host serve`, 与 CLI 的 `session *` 一致。 */
     private static Task StartLocalHostAsync(string harnessHome, CancellationToken cancellationToken)
         => HostAutostart.EnsureRunningAsync(HarnessHome.Resolve(harnessHome), token: null, cancellationToken);
+
+    /** GUI 失败窗口的"重启宿主": 请旧宿主收尾、等它让出 host.lock, 再拉起一个新的。 */
+    private static Task RestartLocalHostAsync(string harnessHome, CancellationToken cancellationToken)
+        => HostAutostart.RestartAsync(HarnessHome.Resolve(harnessHome), token: null, cancellationToken);
 }
+
+
+
+
+
+

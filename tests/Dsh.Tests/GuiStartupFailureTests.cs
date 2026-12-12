@@ -26,7 +26,7 @@ public sealed class GuiStartupFailureTests
             .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         Dispatcher.UIThread.RunJobs();
 
-        Assert.True(await decision);
+        Assert.Equal(StartupFailureAction.Retry, await decision);
     });
 
     /** 连接没问题、只是会话打不开时不许把用户引去杀宿主进程: 那条建议只对"连不上"成立。 */
@@ -56,6 +56,6 @@ public sealed class GuiStartupFailureTests
         window.Close();
         Dispatcher.UIThread.RunJobs();
 
-        Assert.False(await decision);
+        Assert.Equal(StartupFailureAction.Quit, await decision);
     });
 }

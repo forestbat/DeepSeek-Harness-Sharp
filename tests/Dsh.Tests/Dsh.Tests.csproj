@@ -121,6 +121,7 @@
     <ProjectReference Include="..\..\src\Dsh.Memory\Dsh.Memory.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Pty\Dsh.Pty.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Transport\Dsh.Transport.csproj" />
+    <ProjectReference Include="..\..\src\Dsh.Transport.Pqc\Dsh.Transport.Pqc.csproj" />
     <ProjectReference Include="..\..\src\Dsh.GitInspect\Dsh.GitInspect.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Notifications\Dsh.Notifications.csproj" />
     <ProjectReference Include="..\..\src\Dsh.AgentAdapters\Dsh.AgentAdapters.csproj" />
@@ -134,6 +135,10 @@
     <ProjectReference Include="..\..\DeepSeek-Harness-Sharp\DeepSeek-Harness-Sharp.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\..\src\Dsh.Gui\Dsh.Gui.csproj" />
     <ProjectReference Update="..\..\src\Dsh.Plugins.Generator\Dsh.Plugins.Generator.csproj" ReferenceOutputAssembly="true" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Remove="HistoryLaneProbe.cs" />
   </ItemGroup>
 
   <!-- Keep the child executable's complete runtime closure separate from the test host's shared-framework dependencies. -->

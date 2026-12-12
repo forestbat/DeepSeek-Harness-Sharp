@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
 using Dsh.Lsp.Model;
 
 namespace Dsh.Lsp.Tools;
@@ -8,12 +7,12 @@ namespace Dsh.Lsp.Tools;
 /** T2 (I1): 文件结构树。 */
 internal static class LspOutlineTool
 {
-    public const string Name = "lsp_outline";
+    public const string Name = "outline";
 
     private const int DefaultDepth = 0;
     private const int UnlimitedDepth = 0;
 
-    public static ToolDefinition Definition(LspToolSession session)
+    public static LspTool Definition(LspToolSession session)
         => new()
         {
             Name = Name,
@@ -27,24 +26,18 @@ internal static class LspOutlineTool
                     ["include_trivia"] = LspToolSupport.BooleanParameter("Include comments and other extra nodes from the parser CST."),
                 },
                 "path"),
-            Output = LspToolSupport.Output(),
-            Execute = (args, exec) => ExecuteAsync(args, exec, session),
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-            Disclosure = new ToolDisclosure(
-                LspToolSupport.StructureGroup,
-                "Return the structure tree of one file."),
+            Execute = (args, call) => ExecuteAsync(args, call, session),
         };
 
-    private static async Task<object?> ExecuteAsync(JsonElement args, ToolRunContext exec, LspToolSession session)
+    private static async Task<object?> ExecuteAsync(JsonElement args, LspToolCall call, LspToolSession session)
     {
-        var path = LspToolSession.ResolvePath(args, exec, session);
-        var (workspace, _) = session.Resolve(args, exec);
-        var snapshot = await workspace.GetSnapshotAsync(path, null, exec.Signal).ConfigureAwait(false);
+        var path = call.Resolve(args, "path");
+        var (workspace, _) = session.Resolve(args, call);
+        var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
         var includeTrivia = LspToolSupport.Bool(args, "include_trivia");
         var kinds = LspToolSupport.Strings(args, "kinds");
         var depth = LspToolSupport.Int(args, "depth", DefaultDepth);
-        var cst = includeTrivia ? await workspace.GetCstAsync(path, null, exec.Signal).ConfigureAwait(false) : null;
+        var cst = includeTrivia ? await workspace.GetCstAsync(path, null, call.Signal).ConfigureAwait(false) : null;
         return new JsonObject
         {
             ["document"] = Document(snapshot),

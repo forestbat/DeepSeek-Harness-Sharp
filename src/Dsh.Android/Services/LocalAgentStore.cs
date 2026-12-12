@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Android.Content;
+using Dsh.RemoteHost;
 
 namespace Dsh.Android.Services;
 
@@ -9,6 +10,19 @@ public sealed record LocalModelProfile(string Name, string Provider, string Mode
     public string Route => $"{Provider}/{Model}";
 
     public bool IsComplete => Provider.Trim().Length > 0 && Model.Trim().Length > 0;
+
+    /**
+     * 跨机建会话/恢复会话时要带给宿主的模型选择与凭据。
+     * 宿主自己的 provider 配置只作兜底: 同一台宿主可能同时服务多个用不同 key 的客户端。
+     */
+    public (RemoteModelRoute? Route, RemoteProviderSpec? Provider) ToRemoteSelection()
+        => (
+            new RemoteModelRoute(Provider, Model),
+            new RemoteProviderSpec(
+                Provider,
+                Type: null,
+                BaseUrl: BaseUrl.Trim().Length > 0 ? BaseUrl.Trim() : null,
+                ApiKey: ApiKey.Trim().Length > 0 ? ApiKey.Trim() : null));
 }
 
 /** 本机 agent 的模型配置集合: 多条 profile 加一个"当前"选择。 */

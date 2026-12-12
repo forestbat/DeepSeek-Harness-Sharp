@@ -1,98 +1,50 @@
 using Dsh.Plugins;
 using Dsh.Runtime;
-using Dsh.Lsp.Analysis;
-using Dsh.Lsp.Language;
-using Dsh.Lsp.Tools;
-using Dsh.Lsp.TreeSitter;
-using Dsh.Lsp.Toolchain;
 
-[assembly: DshPlugin("@deepseek-ai/dsh-lsp")]
+[assembly: DshPlugin(Dsh.Lsp.LspCapability.PackageName)]
 
 namespace Dsh.Lsp;
 
 /**
- * LSP 是能力, 不是入口: 提供 stdio 服务, 有工具运行时时再注册 lsp_* 工具。
+ * LSP 是能力, 不是入口: 提供 LSP 服务与工具面。
+ *
+ * 工具面不再注册进 agent 的工具运行时, 而是以 MCP 的 streamable-http 端点对外提供
+ * (`plugins."@deepseek-ai/dsh-lsp"` 的 mcp_host / mcp_port / mcp_enabled 决定地址与开关),
+ * 用户按 settings.yaml 的 mcp 段接入, 与其它 MCP server 地位相同。
  */
 public sealed class Plugin : IDshPlugin
 {
-    /** 本地分析器 adapter 的加载顺序; 先注册的同语言 profile 被后加载的 adapter 替换。 */
-    private static readonly string[] CompilerAdapters =
-    [
-        "Dsh.Lsp.Python.dll",
-        "Dsh.Lsp.TypeScript.dll",
-        "Dsh.Lsp.Go.dll",
-        "Dsh.Lsp.Java.dll",
-        "Dsh.Lsp.Clang.dll",
-        "Dsh.Lsp.PowerShell.dll",
-        "Dsh.Lsp.Swift.dll",
-    ];
-
     public string[] Inject => [];
 
     public IDisposable Apply(Context ctx, object? config)
     {
-        var registry = ctx.Get<LspProviderRegistry>(LspProviderRegistry.ServiceName, false)
-            ?? new LspProviderRegistry(ctx);
-        var treeSitter = TreeSitterConfig.CreateProvider(config);
-        var providerRegistration = registry.Register(
-            "tree-sitter",
-            syntaxTree: treeSitter,
-            zone: new LanguageZoneProvider());
-        var rust = RustToolchain.Install();
-        var rustProfile = rust is not null
-            ? registry.Describe(ToolchainDescriptor.For("rust-analyzer", ["rust"], rust, null))
-            : registry.RegisterLanguage(new LspLanguageTools(LspLanguageProfiles.Rust, null, treeSitter));
-        var languageRegistrations = new List<IDisposable>
+        var capability = LspCapability.Create(ctx, config);
+        if (!LspMcpServer.EnabledOf(config))
+            return capability;
+
+        // 端点建在装配给出的注册表上: 各 adapter 插件稍后注册的也是这一个实例。
+        var host = LspMcpServer.HostOf(config);
+        var port = LspMcpServer.PortOf(config);
+        try
         {
-            // 没有本地分析器时, 这些 profile 负责出该语言专属的工具。
-            registry.RegisterLanguage(new LspLanguageTools(LspLanguageProfiles.Java, null, treeSitter)),
-            registry.RegisterLanguage(new LspLanguageTools(LspLanguageProfiles.TypeScript, null, treeSitter)),
-            rustProfile,
-            registry.RegisterLanguage(new LspLanguageTools(LspLanguageProfiles.Kotlin, null, treeSitter)),
-            registry.RegisterLanguage(new LspLanguageTools(LspLanguageProfiles.Swift, null, treeSitter)),
-            // 数据语言没有类型系统: 它们要的是该语言真实成立的结构视图。
-            registry.RegisterLanguage(new JsonLanguageTools()),
-            registry.RegisterLanguage(new XmlLanguageTools()),
-            registry.RegisterLanguage(new YamlLanguageTools()),
-            registry.RegisterLanguage(new HtmlLanguageTools()),
-            registry.RegisterLanguage(new CssLanguageTools()),
-            registry.RegisterLanguage(new MarkdownLanguageTools()),
-            registry.RegisterLanguage(new SqlLanguageTools()),
-            registry.RegisterLanguage(new ShellLanguageTools()),
-        };
-        var roslynRegistration = RoslynProbe.TryLoad(ctx, out _);
-        var adapterRegistrations = CompilerAdapters
-            .Select(adapter => CompilerAdapterProbe.TryLoad(ctx, adapter, out _))
-            .Where(registration => registration is not null)
-            .Select(registration => registration!)
-            .ToArray();
-        return new Registration(
-            ctx.Provide(LspServer.ServiceName, new LspServer()),
-            LspToolSet.Register(ctx, registry),
-            providerRegistration,
-            languageRegistrations,
-            roslynRegistration,
-            adapterRegistrations);
+            return new Registration(
+                capability,
+                LspMcpServer.Start(capability.Providers, host, port, Environment.CurrentDirectory));
+        }
+        catch (Exception error) when (error is System.Net.HttpListenerException or System.Net.Sockets.SocketException)
+        {
+            // 端口已被占用通常是"本机已有一个 harness 在提供服务": 能力照常装配, 只是本进程不再监听。
+            ctx.LoggerFor().Warn($"LSP MCP endpoint {LspMcpServer.Url(host, port)} is unavailable: {error.Message}");
+            return capability;
+        }
     }
 
-    private sealed class Registration(
-        EffectHandle server,
-        IDisposable tools,
-        IDisposable? providers,
-        IReadOnlyList<IDisposable> languages,
-        IDisposable? roslyn,
-        IReadOnlyList<IDisposable> adapters) : IDisposable
+    private sealed class Registration(IDisposable capability, IDisposable endpoint) : IDisposable
     {
         public void Dispose()
         {
-            foreach (var adapter in adapters)
-                adapter.Dispose();
-            roslyn?.Dispose();
-            foreach (var language in languages)
-                language.Dispose();
-            providers?.Dispose();
-            tools.Dispose();
-            server.Dispose();
+            endpoint.Dispose();
+            capability.Dispose();
         }
     }
 }

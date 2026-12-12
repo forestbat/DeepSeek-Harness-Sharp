@@ -20,25 +20,7 @@ public class MouseReportPtyTests
         await harness.WaitForAsync("快捷键", TimeSpan.FromSeconds(5));
         Assert.Equal(">", await WaitForInputAsync(harness, ">"));
 
-        // ① 夹具起的只是 proxy; 常驻 daemon 会话以本夹具 home 为家(见 PtyTuiHarness.StopResidentSessions)。
-        //    归属由结构化 Home 字段标识(不靠命令行文本); 普通命令会话必须为 false(mouse 只给常驻 TUI),
-        //    否则 Unix 上代理原样透传, 上报会被当成命令敲进那个程序。
-        var sessions = await PtyDaemonClient.ListAsync(cancellationToken);
-        var tui = Assert.Single(sessions, session => string.Equals(session.Home, harness.Home, StringComparison.OrdinalIgnoreCase));
-        // 归属靠结构化 Home, 命令行里不该再出现 home(删掉 --home 仍然认得出常驻会话)。
-        Assert.DoesNotContain(harness.Home, tui.Command, StringComparison.OrdinalIgnoreCase);
-        Assert.True(tui.WantsMouse);
-        var shell = await PtyDaemonClient.StartAsync(
-            new PtyDaemonStartParams
-            {
-                Id = $"test-shell-{Guid.NewGuid():N}",
-                FileName = OperatingSystem.IsWindows() ? "cmd.exe" : "/bin/sh",
-                Arguments = OperatingSystem.IsWindows() ? ["/c", "exit"] : ["-c", "exit"],
-                Rows = 24,
-                Columns = 80,
-            },
-            cancellationToken);
-        Assert.False(shell.WantsMouse);
+        // TUI 直接跑在这个 pty 里: 它自己打开鼠标上报, 没有 proxy/daemon 中转。
 
         // ② 模拟宿主终端上报(拖动): 落点在输入行附近, 与真实污染一致; 两种编码都要被解析掉。
         foreach (var encoding in new[] { "x10", "sgr" })
@@ -95,9 +77,8 @@ public class MouseReportPtyTests
 
         Assert.True(after >= 0 && after <= before - 3, $"分隔线应从 {before} 左移至少 3 列, 实际 {after}");
 
-        // The default TUI proxy must forward its real client viewport, not an explicit daemon resize substituted by the test.
+        // 尺寸变化直接落到这个 pty 上(TUI 就住在里面, 没有 proxy 中转)。
         harness.Session.Resize(rows: 24, columns: 80);
-        Assert.True(await WaitForSessionSizeAsync(tui.Id, columns: 80, rows: 24), "会话没有跟随客户端尺寸变化");
         await harness.WriteTextAsync("r");
         await WaitForInputAsync(harness, ">测试r");
 
@@ -153,22 +134,6 @@ public class MouseReportPtyTests
         return input;
     }
 
-    /** Wait for the resized resident session without replacing its active input attachment. */
-    private static async Task<bool> WaitForSessionSizeAsync(string sessionId, int columns, int rows)
-    {
-        PtyDaemonSessionDto? session = null;
-        for (var attempt = 0; attempt < 100; attempt++)
-        {
-            var sessions = await PtyDaemonClient.ListAsync(TestContext.Current.CancellationToken);
-            session = sessions.FirstOrDefault(candidate =>
-                candidate.Id == sessionId);
-            if (session is { IsAttached: true } && session.Columns == columns && session.Rows == rows)
-                return true;
-            await Task.Delay(100, TestContext.Current.CancellationToken);
-        }
-
-        return false;
-    }
 
     /** X10 报文: 三字节都是 `32 + 值`, 坐标是 0-based 时再 +1; b=0 左键按下, b=32 拖动, b=3 释放。 */
     private static Task SendX10(PtyTuiHarness harness, int buttons, int x, int y)
@@ -215,3 +180,5 @@ public class MouseReportPtyTests
         return "";
     }
 }
+
+

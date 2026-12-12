@@ -290,24 +290,6 @@ public sealed class VtScreenRenderStateTests
         Assert.False(restored.SgrMouse);
     }
 
-    [Theory]
-    [InlineData("")]
-    [InlineData("\e[?9h")]
-    [InlineData("\e[?1002h\e[?1006l")]
-    public void ConsoleSnapshot_PreservesAttachingOwnersSgrMouseNegotiation(string nativeModes)
-    {
-        var source = Fed($"native{nativeModes}");
-        var nativeTracking = source.MouseTracking;
-        var nativeSgr = source.SgrMouse;
-        var owner = Fed("\e[?1003h\e[?1006h");
-        owner.Feed(source.ConsoleSnapshot(wantsMouse: true));
-        Assert.Equal(TerminalMouseTracking.AnyEvent, owner.MouseTracking);
-        Assert.True(owner.SgrMouse);
-        Assert.Equal("native", RowText(owner, 0));
-        Assert.Equal(nativeTracking, source.MouseTracking);
-        Assert.Equal(nativeSgr, source.SgrMouse);
-    }
-
     private static void AssertScreensEqual(VtScreen expected, VtScreen actual)
     {
         Assert.Equal((expected.CursorX, expected.CursorY, expected.ScrollTop, expected.ScrollBottom),
@@ -530,3 +512,4 @@ public sealed class VtScreenRenderStateTests
         Assert.Equal("old", Text(screen.LineAt(-1)));
     }
 }
+

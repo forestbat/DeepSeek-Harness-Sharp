@@ -201,8 +201,7 @@ public sealed class HostChatSession : IDisposable
         if (paged.Supports(HostProtocol.LogSliceCapability)
             && await TryOpenPagedAsync(paged, id, total, cancellationToken).ConfigureAwait(false) is { } opened)
             return opened with { Snapshot = opened.Snapshot with { LogLength = head.LogLength, LogRevision = head.LogRevision } };
-        var load = paged.Supports(HostProtocol.LogSliceCapability)
-            && await TryLoadHistoricBytesAsync(paged, id, total, cancellationToken).ConfigureAwait(false) is { } sliced
+        var load = await RemoteHistoryLoader.LoadWholeAsync(paged, id, total, cancellationToken).ConfigureAwait(false) is { } sliced
             ? await CompleteWithUnflushedTailAsync(paged, id, sliced, total, cancellationToken).ConfigureAwait(false)
             : await LoadWholeHistoryAsync(paged, head, total, cancellationToken).ConfigureAwait(false);
         // 整段取回来的那份没有修订(切片只带事件): 从表头那一页补上, 供下次写缓存用。
@@ -276,8 +275,8 @@ public sealed class HostChatSession : IDisposable
             incomplete ?? (events.Count == total ? null : $"会话历史只取到 {events.Count} 条(应有 {total} 条)"));
     }
 
-    /** 一页历史的条数: 只决定一次往返带多少条, 不决定"取多少"。 */
-    public const int HistoryPageEvents = 20_000;
+    /** 一页历史的条数: 只决定一次往返带多少条, 不决定"取多少"。与 TUI 侧共用同一个单价。 */
+    public const int HistoryPageEvents = HostProtocol.HistoryPageEvents;
 
     /** 投影一次吃多少条: 只决定"边投影边释放"的粒度, 不决定投影结果。 */
     private const int HistoryBatchEvents = 20_000;
@@ -285,51 +284,9 @@ public sealed class HostChatSession : IDisposable
     /** 惰性打开的切片粒度: 一次跳转只需解一页, 所以这一页就是"跳转成本"的单位 —— 页越小跳转越轻, 往返越多。 */
     private const int LazyPageEvents = 2_000;
 
-    /** 同时在飞的取页请求数: 再多只是把线路与宿主的解压线程压满, 不会更快。 */
-    private const int PageFetchParallelism = 4;
+    /** 同时在飞的取页请求数: 按本机 CPU 数给(见 `HostProtocol.HistoryPageParallelism`)。 */
+    private static readonly int PageFetchParallelism = HostProtocol.HistoryPageParallelism;
 
-    /**
-     * 取整段历史的**日志字节**并本地解析: 按序取页、逐帧解析、按序号拼接。
-     *
-     * 取页与解析交替进行: 一页到手就解出来接进结果, 之后没人再引用它的字节 —— 在飞与已到未解析的页
-     * 永远不超过 PageFetchParallelism 页, 同一时刻已解析的事件也只有一帧那么多, 峰值与"整段同时压在内存里"无关。
-     *
-     * 任何一段取不回来或解析失败都返回 null: 让调用方退回事件快照这条老路 —— 宁可慢一次,
-     * 也不给半段历史(半段历史正是滚动条与时间轴残缺的来源)。
-     */
-    private static async Task<RemoteSessionSnapshot?> TryLoadHistoricBytesAsync(
-        RemoteHostClient client,
-        string id,
-        long total,
-        CancellationToken cancellationToken)
-    {
-        if (total <= 0)
-            return null;
-        var pages = (int)((total + HistoryPageEvents - 1) / HistoryPageEvents);
-        try
-        {
-            var accumulated = new SliceAccumulator((int)Math.Min(total, Array.MaxLength));
-            var pending = new Queue<Task<RemoteLogSlice>>();
-            var started = 0;
-            while (started < pages || pending.Count > 0)
-            {
-                while (started < pages && pending.Count < PageFetchParallelism)
-                {
-                    var from = (long)started * HistoryPageEvents;
-                    pending.Enqueue(client.GetSessionLogSliceAsync(id, from, (int)Math.Min(HistoryPageEvents, total - from), cancellationToken));
-                    started += 1;
-                }
-                if (!accumulated.Append(await pending.Dequeue().ConfigureAwait(false)))
-                    return null;
-            }
-            var first = accumulated.First ?? throw new InvalidOperationException("会话历史的第一段没有取回来");
-            return new RemoteSessionSnapshot(first.Header, accumulated.Events, total, first.ApprovalPolicy);
-        }
-        catch (Exception error) when (error is IOException or StreamJsonRpc.RemoteInvocationException or FormatException or InvalidOperationException)
-        {
-            return null;
-        }
-    }
 
     /**
      * 惰性打开: 只把日志切片搬到本地, **不解析**。
@@ -437,43 +394,6 @@ public sealed class HostChatSession : IDisposable
             => slice.ContentHash.Length == 0 || SessionLogSlice.HashOf(slice.Bytes) == slice.ContentHash;
     }
 
-    /**
-     * 按序号把一页页切片接成整段事件。
-     *
-     * 帧边界只落在行边界上, 相邻片段可能多带几条: 只收还没收到的那部分, 并按序号保证连续。
-     * 一页解完就不再持有它的字节(切片不可变, 不复用), 于是常驻的中间量只有一页的事件。
-     */
-    private sealed class SliceAccumulator(int capacity)
-    {
-        private long _expected;
-
-        public List<SessionEvent> Events { get; } = new(capacity);
-        public RemoteLogSlice? First { get; private set; }
-
-        /** 接上一页; false 表示这一页不能收(取不回/哈希不符/序号不连续), 调用方退回事件快照。 */
-        public bool Append(RemoteLogSlice? slice)
-        {
-            if (slice is null)
-                return false;
-            // 切片不可变, 内容哈希能当场验明: 传输/宿主出了问题就退回事件快照, 不拿坏字节去投影。
-            if (slice.ContentHash.Length > 0 && SessionLogSlice.HashOf(slice.Bytes) != slice.ContentHash)
-                return false;
-            First ??= slice;
-            foreach (var batch in SessionLogSliceParser.ParseBatches(slice.Bytes, slice.FromSeq))
-            {
-                foreach (var sessionEvent in batch)
-                {
-                    if (sessionEvent.Seq < _expected)
-                        continue;
-                    if (sessionEvent.Seq > _expected)
-                        return false;
-                    Events.Add(sessionEvent);
-                    _expected = sessionEvent.Seq + 1;
-                }
-            }
-            return true;
-        }
-    }
 
     /**
      * 取齐整段历史: 从 #0 起按序号续页, 表头/策略取自表头那一页。

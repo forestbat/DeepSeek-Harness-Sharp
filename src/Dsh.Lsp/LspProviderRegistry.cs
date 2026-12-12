@@ -1,6 +1,6 @@
-using Dsh.Agent;
 using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Toolchain;
+using Dsh.Lsp.Tools;
 using Dsh.Lsp.TreeSitter;
 using Dsh.Runtime;
 
@@ -32,11 +32,19 @@ public sealed class LspProviderRegistry(Context ctx) : Service(ctx, ServiceName)
     private readonly List<Entry> _entries = [];
     private readonly List<ILanguageToolProvider> _languages = [];
     private readonly List<ToolchainDescriptor> _toolchains = [];
+    private readonly List<(string Language, string Error)> _failures = [];
+
+    /** adapter 插件并行激活, 而端点会在请求线程上枚举这些集合: 读写都在这把锁下取快照。 */
+    private readonly Lock _sync = new();
     private long _version;
 
     public event Action? Changed;
 
     public long Version => Volatile.Read(ref _version);
+
+    /** 语言族里建工具失败的原因(每个 adapter 一条): 一个坏 adapter 只让自己的工具缺席, 不该拖垮整份清单。 */
+    public IReadOnlyList<string> Failures
+        => Copy(_failures).Select(failure => $"{failure.Language}: {failure.Error}").ToArray();
 
     public IDisposable Register(
         string source,
@@ -59,22 +67,28 @@ public sealed class LspProviderRegistry(Context ctx) : Service(ctx, ServiceName)
             zone,
             languageIds ?? [],
             priority);
-        _entries.Add(entry);
+        lock (_sync)
+            _entries.Add(entry);
         Interlocked.Increment(ref _version);
         Changed?.Invoke();
         return new Subscription(() =>
         {
-            if (_entries.Remove(entry))
+            lock (_sync)
             {
-                Interlocked.Increment(ref _version);
-                Changed?.Invoke();
+                if (!_entries.Remove(entry))
+                    return;
             }
+
+            Interlocked.Increment(ref _version);
+            Changed?.Invoke();
         });
     }
 
     public LspProviderSnapshot Snapshot()
     {
-        var ordered = _entries.OrderByDescending(entry => entry.Priority).ToArray();
+        Entry[] ordered;
+        lock (_sync)
+            ordered = _entries.OrderByDescending(entry => entry.Priority).ToArray();
         var syntax = ordered
             .Select(entry => entry.SyntaxTree is null
                 ? null
@@ -147,32 +161,40 @@ public sealed class LspProviderRegistry(Context ctx) : Service(ctx, ServiceName)
     /** 登记某个分析器用的工具链: 找到的是哪一份、从哪一层找到的; 不可用时给缺失原因。 */
     public IDisposable Describe(ToolchainDescriptor descriptor)
     {
-        _toolchains.RemoveAll(existing => string.Equals(existing.Role, descriptor.Role, StringComparison.Ordinal));
-        _toolchains.Add(descriptor);
+        lock (_sync)
+        {
+            _toolchains.RemoveAll(existing => string.Equals(existing.Role, descriptor.Role, StringComparison.Ordinal));
+            _toolchains.Add(descriptor);
+        }
+
         Interlocked.Increment(ref _version);
         Changed?.Invoke();
         return new Subscription(() =>
         {
-            if (_toolchains.Remove(descriptor))
+            lock (_sync)
             {
-                Interlocked.Increment(ref _version);
-                Changed?.Invoke();
+                if (!_toolchains.Remove(descriptor))
+                    return;
             }
+
+            Interlocked.Increment(ref _version);
+            Changed?.Invoke();
         });
     }
 
     /** 该语言的分析器用了哪些工具链; 未注册分析器的语言返回空。 */
     public IReadOnlyList<ToolchainDescriptor> ToolchainsFor(string language)
-        => _toolchains
+        => Copy(_toolchains)
             .Where(descriptor => descriptor.LanguageIds.Count == 0
                 || descriptor.LanguageIds.Contains(language, StringComparer.OrdinalIgnoreCase))
             .ToArray();
 
-    private IEnumerable<Entry> EntriesFor(string language)
-        => _entries
+    private Entry[] EntriesFor(string language)
+        => Copy(_entries)
             .Where(entry => entry.LanguageIds.Count == 0
                 || entry.LanguageIds.Contains(language, StringComparer.OrdinalIgnoreCase))
-            .OrderByDescending(entry => entry.Priority);
+            .OrderByDescending(entry => entry.Priority)
+            .ToArray();
 
     /**
      * 语言专属工具族: 由 adapter 连同 provider 一起注册。
@@ -182,32 +204,72 @@ public sealed class LspProviderRegistry(Context ctx) : Service(ctx, ServiceName)
      */
     public IDisposable RegisterLanguage(ILanguageToolProvider provider)
     {
-        var displaced = _languages
-            .Where(registered => registered.Profile.LanguageId.Equals(
-                provider.Profile.LanguageId, StringComparison.OrdinalIgnoreCase))
-            .ToArray();
-        foreach (var registered in displaced)
-            _languages.Remove(registered);
-        _languages.Add(provider);
+        ILanguageToolProvider[] displaced;
+        lock (_sync)
+        {
+            displaced = _languages
+                .Where(registered => registered.Profile.LanguageId.Equals(
+                    provider.Profile.LanguageId, StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+            foreach (var registered in displaced)
+                _languages.Remove(registered);
+            _languages.Add(provider);
+        }
+
         Interlocked.Increment(ref _version);
         Changed?.Invoke();
         return new Subscription(() =>
         {
-            if (_languages.Remove(provider))
+            lock (_sync)
             {
+                if (!_languages.Remove(provider))
+                    return;
                 _languages.AddRange(displaced);
-                Interlocked.Increment(ref _version);
-                Changed?.Invoke();
             }
+
+            Interlocked.Increment(ref _version);
+            Changed?.Invoke();
         });
     }
 
     public IReadOnlyList<LanguageInfoProfile> LanguageProfiles
-        => _languages.Select(provider => provider.Profile).ToArray();
+        => Copy(_languages).Select(provider => provider.Profile).ToArray();
 
     /** 已注册语言专属工具族的工具定义; 每个 adapter 只按自己的 profile 出工具。 */
-    public IReadOnlyList<ToolDefinition> LanguageTools
-        => _languages.SelectMany(provider => provider.CreateTools()).ToArray();
+    public IReadOnlyList<LspTool> LanguageTools
+    {
+        get
+        {
+            var tools = new List<LspTool>();
+            var failures = new List<(string Language, string Error)>();
+            foreach (var provider in Copy(_languages))
+            {
+                try
+                {
+                    tools.AddRange(provider.CreateTools());
+                }
+                catch (Exception error)
+                {
+                    failures.Add((provider.Profile.LanguageId, error.Message));
+                }
+            }
+
+            lock (_sync)
+            {
+                _failures.Clear();
+                _failures.AddRange(failures);
+            }
+
+            return tools;
+        }
+    }
+
+    /** 先取快照再枚举: 调用方与并行注册的 adapter 插件不能直接共享同一份列表。 */
+    private T[] Copy<T>(List<T> items)
+    {
+        lock (_sync)
+            return [.. items];
+    }
 
     private sealed class Subscription(Action dispose) : IDisposable
     {

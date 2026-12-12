@@ -79,6 +79,8 @@ public sealed class FleetBootstrapTests
         public Task<HostInfo> InfoAsync(CancellationToken cancellationToken = default)
             => Task.FromResult(new HostInfo(HostProtocol.Version, HostProtocol.ReleaseVersion, "linux", root, Capabilities));
 
+        public Task<bool> ShutdownAsync(CancellationToken cancellationToken = default) => Task.FromResult(false);
+
         public Task<long> PingAsync(CancellationToken cancellationToken = default)
             => throw new LocalRpcException("The fault endpoint never answers ping.") { ErrorCode = JsonRpcException.MethodNotFound };
 
@@ -101,4 +103,5 @@ public sealed class FleetBootstrapTests
             => new("The fault endpoint only provides metadata.") { ErrorCode = JsonRpcException.MethodNotFound };
     }
 }
+
 

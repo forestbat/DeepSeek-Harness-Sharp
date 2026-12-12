@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Dsh.Agent;
 using Dsh.Lsp.Protocol;
 
 namespace Dsh.Lsp.Tools;
@@ -8,9 +7,9 @@ namespace Dsh.Lsp.Tools;
 /** T1: 这个文件身上实际可用的层, 以及每一层缺在哪。 */
 internal static class LspCapabilitiesTool
 {
-    public const string Name = "lsp_capabilities";
+    public const string Name = "capabilities";
 
-    public static ToolDefinition Definition(LspToolSession session)
+    public static LspTool Definition(LspToolSession session)
         => new()
         {
             Name = Name,
@@ -21,33 +20,27 @@ internal static class LspCapabilitiesTool
                     ["path"] = LspToolSupport.PathParameter(),
                     ["language"] = LspToolSupport.StringParameter("Language id to inspect when no path is given."),
                 }),
-            Output = LspToolSupport.Output(),
-            Execute = (args, exec) => ExecuteAsync(args, exec, session),
-            IsConcurrencySafe = _ => true,
-            TimeoutMs = LspToolSupport.DefaultTimeoutMs,
-            Disclosure = new ToolDisclosure(
-                LspToolSupport.StructureGroup,
-                "Report the analysis layers available for a file."),
+            Execute = (args, call) => ExecuteAsync(args, call, session),
         };
 
-    private static async Task<object?> ExecuteAsync(JsonElement args, ToolRunContext exec, LspToolSession session)
+    private static async Task<object?> ExecuteAsync(JsonElement args, LspToolCall call, LspToolSession session)
     {
         var language = LspJson.String(args, "language");
         var path = LspJson.String(args, "path");
         if (path is null && language is null)
             throw new ArgumentException("path or language is required");
-        var resolvedPath = path is null ? null : LspToolSession.ResolvePath(args, exec, session);
+        var resolvedPath = path is null ? null : call.Resolve(args, "path");
         language ??= LspToolSession.LanguageOf(resolvedPath!);
-        var (workspace, _) = session.Resolve(args, exec);
+        var (workspace, _) = session.Resolve(args, call);
         var capabilities = resolvedPath is null
             ? null
-            : await workspace.GetCapabilitiesAsync(resolvedPath, exec.Signal).ConfigureAwait(false);
+            : await workspace.GetCapabilitiesAsync(resolvedPath, call.Signal).ConfigureAwait(false);
         bool? supports = resolvedPath is null
             ? null
-            : await workspace.SupportsAsync(resolvedPath, "textDocument/rename", exec.Signal).ConfigureAwait(false);
+            : await workspace.SupportsAsync(resolvedPath, "textDocument/rename", call.Signal).ConfigureAwait(false);
         var raw = resolvedPath is null
             ? null
-            : await workspace.GetServerCapabilitiesAsync(resolvedPath, exec.Signal).ConfigureAwait(false);
+            : await workspace.GetServerCapabilitiesAsync(resolvedPath, call.Signal).ConfigureAwait(false);
         return new JsonObject
         {
             ["languageId"] = language,
@@ -65,6 +58,7 @@ internal static class LspCapabilitiesTool
             ["adapters"] = session.Adapters(language),
             ["semantics"] = Semantics(language, session.HasCompilerSemantics(language)),
             ["toolchains"] = session.Toolchains(language),
+            ["toolFailures"] = session.ToolFailures() is { Count: > 0 } failures ? failures : null,
             ["layers"] = Layers(capabilities, session.HasCompilerSemantics(language)),
             ["raw"] = raw is { } value ? JsonNode.Parse(value.GetRawText()) : null,
         };

@@ -70,9 +70,19 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
             runtime.Track(live);
             return Describe(live);
         }
-        var handle = runtime.Registry.Resume(
-            new ResumeAgentOptions(id, runtime.DefaultAgentOptions), CancellationToken.None)
-            .GetAwaiter().GetResult();
+        AgentHandle handle;
+        try
+        {
+            handle = runtime.Registry.Resume(new ResumeAgentOptions(id, runtime.DefaultAgentOptions), CancellationToken.None)
+                .GetAwaiter().GetResult();
+        }
+        catch (Exception error)
+        {
+            // 续不上会话时必须留下"宿主这一侧看到了什么": 客户端只拿到一句话, 真正的判据(存储里有没有这条)在这里。
+            runtime.App.Ctx.LoggerFor("host").Warn(
+                $"resume {sessionId} failed from {runtime.Persistence?.GetType().Name ?? "(no persistence)"}: {error.Message}");
+            throw;
+        }
         runtime.Own(handle);
         runtime.Track(handle.Agent);
         HostModelSelection.BindProvider(runtime, sessionId, provider);

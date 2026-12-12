@@ -76,7 +76,7 @@ public class ChatWindowMenuTests : IDisposable
         Assert.Contains("exit", frame);
         Assert.Contains("退出 TUI", frame);
         Assert.Contains("detach", frame);
-        Assert.Contains("脱离会话交给 daemon", frame);
+        Assert.Contains("脱离会话, 交给宿主继续跑", frame);
     }
 
     /** 正文区滚轮在命令浮层打开时滚动候选(与 ^/v 等价)。 */
@@ -1163,20 +1163,17 @@ public class ChatWindowMenuTests : IDisposable
         Assert.Contains("command failed", WideFrame(chat), StringComparison.Ordinal);
     }
 
-    /** `/detach <cmd>` 不带参数时按命令本身起会话, 带参数时其余部分是参数, 空命令行交接当前 TUI 会话。 */
+    /** `/detach <cmd> [args...]`: 第一段是命令, 其余是参数。 */
     [Fact]
     public void Detach_Target_Splits_Command_And_Arguments()
     {
-        var (bareFile, bareArguments) = ChatWindow.DetachTarget("htop", "session-1");
+        var (bareFile, bareArguments) = ChatWindow.DetachTarget("htop");
         Assert.Equal("htop", bareFile);
         Assert.Empty(bareArguments);
 
-        var (file, arguments) = ChatWindow.DetachTarget("sh  -c true", "session-1");
+        var (file, arguments) = ChatWindow.DetachTarget("sh  -c true");
         Assert.Equal("sh", file);
         Assert.Equal(["-c", "true"], arguments);
-
-        var (_, handoff) = ChatWindow.DetachTarget("", "session-1");
-        Assert.Equal(["tui", "--session", "session-1"], handoff[^3..]);
     }
 
     /**
@@ -1504,6 +1501,8 @@ public class ChatWindowMenuTests : IDisposable
 
     public void Dispose() => TempTree.Delete(_homeDir);
 }
+
+
 
 
 
