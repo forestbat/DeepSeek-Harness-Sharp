@@ -1791,6 +1791,17 @@ public sealed class ChatPane : ITuiPane
             _wrapCacheVersion = transcriptVersion;
         }
         var wrapped = _wrapRows!;
+        // 常驻窗口可能只有一帧(重切过的日志尾巴上就是几条, 甚至只有收尾事件一条): 那样屏幕上什么都没有。
+        // "该显示多少"由视口自己回答 —— 一直往上补到能填满这一屏, 或者补到日志头为止。
+        // 只对停在末尾的窗口这么做: 跳进历史时窗口本来就只装目标那一段, 补满一屏会把跳转语义改掉。
+        while (wrapped.Count < rect.Height && !HasNewerHistory && _replayFrom > 0 && LoadOlderPage())
+        {
+            transcriptVersion = Renderer.Version;
+            RebuildWrapCache(rect.Width);
+            _wrapCacheVersion = transcriptVersion;
+            _wrapCacheWidth = rect.Width;
+            wrapped = _wrapRows!;
+        }
         if (wrapped.Count == 0)
             wrapped.Add(new WrapRow(0, 0, ""));
 

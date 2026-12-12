@@ -222,6 +222,51 @@ public sealed class ChatPaneOlderHistoryTests : IDisposable
         }
     }
 
+    /**
+     * 常驻窗口只有最后一帧时, 打开会话必须还能看到内容。
+     *
+     * 重切过的日志每追加一次就在尾巴上多一个"只有一条事件的帧" —— 现场恢复会话时窗口就是这么小的,
+     * 而"窗口里有多少条"决定不了"屏幕该显示多少": 后者由视口自己回答(填满这一屏为止)。
+     */
+    [Fact]
+    public async Task AWindowThatIsOnlyTheLastFrame_StillFillsTheScreen()
+    {
+        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
+        var options = new AgentOptions("test", "test-model");
+        SeedEvents(environment.Agent.Session, EventCount);
+        var session = environment.Agent.Session;
+        session.AssertFullyFolded();
+        var store = environment.App.Ctx.Get<SessionStore>(SessionStore.ServiceName)!;
+        await store.Flush(session);
+
+        // 再追加一个回合: 落盘时它独占一帧, 于是重开之后常驻窗口就只有这一帧。
+        var turn = EventCount / 4 + 1;
+        session.Append(new TurnStartPayload(turn));
+        session.Append(new UserMessagePayload(MessageFactory.CreateUserText("最后一句用户消息")), new SurfaceOp.Append());
+        session.Append(new TurnEndPayload(turn, new TurnEndReason.Completed()));
+        session.AssertFullyFolded();
+        await store.Flush(session);
+
+        await using var restarted = await environment.RestartAsync();
+        var agents = restarted.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
+        var handle = await agents.Resume(new ResumeAgentOptions(session.Id, options), TestContext.Current.CancellationToken);
+        var agent = (AgentLoopAgent)handle.Agent;
+        Assert.True(agent.Session.ResidentFrom > 0,
+            $"precondition: the session must resume windowed, residentFrom={agent.Session.ResidentFrom}");
+        Assert.True(agent.Session.ResidentEvents().Count < 10,
+            $"precondition: 常驻窗口应当只有最后那一帧, 实际 {agent.Session.ResidentEvents().Count} 条");
+
+        using var chat = new ChatWindow(restarted.App.Ctx, agent, restarted.App.Home);
+        var pane = chat.InputPane;
+        Draw(chat);
+        Assert.True(
+            pane.Renderer.LineCount >= pane.PageRows,
+            $"打开后转录没有填满视口: 行数={pane.Renderer.LineCount}, 视口={pane.PageRows}, "
+            + $"窗口=[{pane.ReplayFrom},{pane.BlockTo}), 更早的页=[{pane.OlderHistoryStatusText}]");
+        Assert.Contains(pane.SnapshotLines(), line => line.Contains("最后一句用户消息", StringComparison.Ordinal));
+        Assert.True(pane.HasOlderHistory, "填满一屏之后前面仍然应当还有历史可翻");
+    }
+
     /** 会话里塞满"回合 + 助手输出 + 用户消息", 供窗口化恢复用; prefix 用来让两段种子的文本可区分。 */
     private static void SeedEvents(Session session, int eventCount, string prefix = "q")
     {

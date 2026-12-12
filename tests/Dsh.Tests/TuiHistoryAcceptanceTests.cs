@@ -145,29 +145,28 @@ public sealed class TuiHistoryAcceptanceTests
             Assert.True(agent.Session.ResidentFrom > 0,
                 $"{pick.Id}: {eventsTotal} 条事件必须窗口化恢复, 实际 residentFrom={agent.Session.ResidentFrom}");
 
-        // ---- 1) 一直补页到顶: 必须真的到顶, 且视口不被甩到底部 ----
+        // ---- 1) 一次补页到顶: 补完必须真的到顶(#0), 且视口不被甩到底部 ----
         using var chat = new ChatWindow(windowed.App.Ctx, agent, windowed.App.Home);
         var pane = chat.InputPane;
         Draw(chat);
         var topCheck = Stopwatch.StartNew();
-        // 这里压的是"整段补到顶"( /timestamp 跳转与"补到日志开头"用的同一个原语)之后视口还在原处;
+        // 这里压的是"整段补到顶"( /timestamp 跳转与"补到日志开头"用的同一个原语);
         // 逐屏按键走到顶由 `TuiHistoryScrollToEndsTests` 覆盖(那是用户真按 PageUp 的路径, 成本随数据线性增长)。
         var steps = 0;
-        while (pane.HasOlderHistory)
+        if (pane.HasOlderHistory)
         {
-            var before = pane.ScrollOffset;
             pane.ScrollOffset = 0;
             Draw(chat);
-            Assert.True(pane.LoadOlderHistoryTo(0), $"{pick.Id}: 第 {steps + 1} 次补页没有接上更早的历史");
-            Draw(chat);
-            steps += 1;
-            Assert.False(pane.StickToBottom, $"{pick.Id}: 第 {steps} 次补页把视口甩回了底部(之前 {before})");
+            Assert.True(pane.LoadOlderHistoryTo(0), $"{pick.Id}: 一次的整段补页没有接上更早的历史");
+            steps = 1;
+            // 补完当场就是到顶: 再画一帧会把这个只增的行缓冲重新收窄成"视口所在的那一页"
+            // (见 ChatPaneOlderHistoryTests), 那时"前面还有历史"重新成立 —— 那是窗口语义, 不是没补到。
+            Assert.Equal(0, pane.ReplayFrom);
+            Assert.False(pane.StickToBottom, $"{pick.Id}: 补页把视口甩回了底部");
             Assert.Null(pane.OlderHistoryStatusText);
-            if (steps > 1)
-                Assert.Fail($"{pick.Id}: 一次的整段补页之后不该还有更早的历史");
+            Draw(chat);
         }
         topCheck.Stop();
-        Assert.False(pane.HasOlderHistory, $"{pick.Id}: 补了 {steps} 次仍未到顶");
         Assert.NotEmpty(pane.SnapshotLines());
 
         var events = agent.Session.Seq;
@@ -229,6 +228,10 @@ public sealed class TuiHistoryAcceptanceTests
                 + $" stick={freshPane.StickToBottom}"
                 + $" status=\"{freshPane.OlderHistoryStatusText}\""
                 + (said is null ? "" : $" said=\"{Truncate(said.Trim(), 160)}\""));
+            // 逐条打出来: 一次会话几十次跳转, 等到最后才看失败原因就没法定位是哪一种。
+            await Console.Out.WriteLineAsync($"  miss #{seq}: {failureDetails.ToString().TrimEnd().Split('\n')[^1]}"
+                + $" lines=[{Truncate(string.Join(" ⏎ ", lines.Take(4)), 300)}]"
+                + $" window=[{freshPane.ReplayFrom},{freshPane.BlockTo}) offset={freshPane.ScrollOffset}/{freshPane.Renderer.LineCount}");
         }
         Assert.True(jumpFailures == 0, $"{pick.Id}: {jumpFailures}/{targets.Count} 次跳转未落到目标\n{failureDetails}");
         // 用户不会为跳一条消息等一分钟: 整批跳转(第一次整段重放 + 其余瞬时)必须在一分钟内跑完。
@@ -316,9 +319,11 @@ public sealed class TuiHistoryAcceptanceTests
         return ready();
     }
 
-    /** 语料根: 优先用仓库里的只读副本, 其次本机真实会话。 */
+    /** 语料根: 优先用仓库里的只读副本, 其次本机真实会话; `DSH_TUI_CORPUS` 可把它收窄到几份。 */
     internal static string? CorpusRoot()
     {
+        if (Environment.GetEnvironmentVariable("DSH_TUI_CORPUS") is { Length: > 0 } narrowed && Directory.Exists(narrowed))
+            return narrowed;
         var copy = Path.Combine(TempTree.RepositoryRoot, "artifacts/real-sessions-copy/sessions");
         if (Directory.Exists(copy))
             return copy;

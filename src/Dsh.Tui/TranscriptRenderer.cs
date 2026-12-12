@@ -234,8 +234,11 @@ public sealed class TranscriptRenderer
         CloseCodeFence();
         // 锚点必须是 "❯" 那一行的起点: 记成前导换行的位置会让跳转把一条空行顶到视口最上方,
         // 目标消息被挤到第二行 —— 看上去就是"跳过去了但没跳准"。
-        var start = CurrentLength + 1;
-        Append($"\n❯ {text}{suffix}\n");
+        // 转录还是空的时候(跳转后的窗口就从这一条开始)连前导换行都不要: 那一行会占住视口首行,
+        // 而窗口常常比一屏短、滚不动, 于是"跳到这条消息"永远顶不上第一行。
+        var separator = CurrentLength > 0 ? "\n" : "";
+        var start = CurrentLength + separator.Length;
+        Append($"{separator}❯ {text}{suffix}\n");
         _userMessageStarts.Add((start, message));
     }
 
@@ -250,7 +253,7 @@ public sealed class TranscriptRenderer
             return;
         var imageNames = message.Content.OfType<ImageBlock>().Select(block => ImageName(block.Attachment)).ToList();
         var suffix = imageNames.Count == 0 ? "" : $" [图片: {string.Join(", ", imageNames)}]";
-        Append($"\n⏸ 已排队: {text}{suffix}\n");
+        Append(CurrentLength > 0 ? $"\n⏸ 已排队: {text}{suffix}\n" : $"⏸ 已排队: {text}{suffix}\n");
     }
 
     /**

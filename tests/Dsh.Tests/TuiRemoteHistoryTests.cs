@@ -175,7 +175,9 @@ public sealed class TuiRemoteHistoryTests
                 + $" lines={pane.Renderer.LineCount}",
                 cancellationToken);
             Assert.True(openCost < 1_000, $"{id}: 打开 {openCost}ms(GC 暂停 {openPauseMs}ms 已扣除), 超过 1s");
-            Assert.Equal(0, session.BlockReads);
+            // 打开只该读"填满这一屏"的那几页: 读回来的段数必须等于段的不同数(同一帧不许解第二遍)。
+            Assert.Equal(session.BlockDistinct, session.BlockReads);
+            Assert.True(pane.Renderer.LineCount > 0, $"{id}: 打开之后转录是空的(窗口=[{session.ResidentFrom},{session.Seq}), resident={session.ResidentEvents().Count} 条)");
             Assert.Equal(total, session.Seq);
             if (total > session.ResidentEvents().Count)
                 Assert.True(session.ResidentFrom > 0, $"{id}: 常驻的不是最后一帧(ResidentFrom={session.ResidentFrom})");
@@ -188,6 +190,12 @@ public sealed class TuiRemoteHistoryTests
                 verified += 1;
                 continue;
             }
+            // 最近一条用户消息必须已经画在打开后的转录里: 恢复会话"什么都不显示"就是这个断言的反面。
+            var newest = messages[^1].Seq;
+            Assert.True(
+                LineIndexesOf(pane, newest).Count > 0 || newest < pane.ReplayFrom,
+                $"{id}: 打开后转录里没有最近一条用户消息 #{newest}, 行数={pane.Renderer.LineCount}, "
+                + $"窗口=[{pane.ReplayFrom},{pane.BlockTo}), 前3行=[{string.Join(" ⏎ ", pane.Renderer.SnapshotLines().Take(3))}]");
             chat.RunSlashCommand(pane, $"/timestamp jump {messages[0].Seq}");
             await SettleAsync(chat, () => pane.HistoryIndexComplete);
             var candidates = chat.TimestampCandidates(pane);
@@ -260,9 +268,11 @@ public sealed class TuiRemoteHistoryTests
         return persistence.NeedsReframe(SessionId.Create(sessionId));
     }
 
-    /** 与 `TuiHistoryAcceptanceTests` 同一份语料: 真实会话的只读副本。 */
+    /** 与 `TuiHistoryAcceptanceTests` 同一份语料: 真实会话的只读副本。`DSH_TUI_CORPUS` 可把它收窄到几份。 */
     private static string? CorpusRoot()
     {
+        if (Environment.GetEnvironmentVariable("DSH_TUI_CORPUS") is { Length: > 0 } narrowed && Directory.Exists(narrowed))
+            return narrowed;
         var copy = Path.Combine(TempTree.RepositoryRoot, "artifacts", "real-sessions-copy", "sessions");
         if (Directory.Exists(copy))
             return copy;

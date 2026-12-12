@@ -78,6 +78,42 @@ public sealed class CompactionWindowedTests
     }
 
     /**
+     * 压缩前的预检(还开着的回合、未闭合的压缩标记)只看常驻尾窗。
+     *
+     * 现场故障: 每一步之前这一步都会从日志末尾往回扫到 #0 —— 窗口化会话里那就是把整份日志逐帧解压一遍,
+     * 百万条事件的会话上量到 46~209 秒, 用户看到的是"消息发不出去, 按了停止也要等它扫完"。
+     * 三个值要的都是**最近的那一条**, 窗口之前的更早事件属于上一个日志段, 那里的未闭合标记不是"正在压"。
+     */
+    [Fact]
+    public void CompactionPrecheck_ReadsTheResidentWindow_NotTheWholePrefix()
+    {
+        var compactionId = CompactionId.Create(Guid.NewGuid().ToString());
+        var clean = BuildWindowed("compaction-precheck", turns: 6, residentTurn: 4);
+        // 尾窗里没有未闭合的压缩标记: 预检通过, 而且一条前缀事件都不读。
+        CompactionRegion.AssertNoActiveCompaction(clean.Session, "test");
+        Assert.Equal(0, clean.Pages);
+        Assert.Equal(0, clean.Session.BlockReads);
+
+        // 尾窗里有一条没配对的压缩开始标记(在开卷之后追加的, 比收尾事件新): 预检必须照旧拦住它。
+        var blocked = BuildWindowed("compaction-precheck-blocked", turns: 6, residentTurn: 4);
+        blocked.Session.Append(new CompactionStartPayload(compactionId, null, 6));
+        var error = Assert.Throws<ManualCompactionError>(() => CompactionRegion.AssertNoActiveCompaction(blocked.Session, "test"));
+        Assert.Equal(ManualCompactionErrorCode.Busy, error.ErrorCode);
+        Assert.Equal(0, blocked.Pages);
+
+        // 标记落在窗口之前(上一个日志段): 那不是"正在压", 也不该为了看它把前缀读回来。
+        var inherited = BuildWindowed("compaction-precheck-inherited", turns: 6, residentTurn: 4,
+            afterTurn: (session, turn) =>
+            {
+                if (turn == 1)
+                    session.Append(new CompactionStartPayload(compactionId, null, 1));
+            });
+        Assert.Null(CompactionRegion.CloseInheritedCompactionMarker(inherited.Session));
+        CompactionRegion.AssertNoActiveCompaction(inherited.Session, "test");
+        Assert.Equal(0, inherited.Pages);
+    }
+
+    /**
      * 反复压缩不会让上下文膨胀: 每一次压缩都把它覆盖范围内的节点(包括上一次的摘要)替换成一个新摘要节点。
      */
     [Fact]
@@ -125,7 +161,7 @@ public sealed class CompactionWindowedTests
         => string.Join("\n", message.Content.OfType<TextBlock>().Select(block => block.Text));
 
     /** 造一个带回合结构的会话: 每回合 1 个用户消息 + 1 条助手消息。 */
-    private static Session BuildSession(string id, int turns)
+    private static Session BuildSession(string id, int turns, Action<Session, int>? afterTurn = null)
     {
         var session = NewSession(id);
         for (var turn = 1; turn <= turns; turn += 1)
@@ -137,8 +173,30 @@ public sealed class CompactionWindowedTests
             session.Append(new AssistantMessagePayload(turn, 1, assistant), new SurfaceOp.Append());
             session.Append(new StepEndPayload(turn, 1));
             session.Append(new TurnEndPayload(turn, new TurnEndReason.Completed()));
+            afterTurn?.Invoke(session, turn);
         }
         return session;
+    }
+
+    /** 同一段历史, 但只常驻"第 residentTurn 回合起"的尾窗: 前缀要按页读。`Pages` 记读了几页。 */
+    private static (Session Session, int Pages) BuildWindowed(
+        string id, int turns, int residentTurn, Action<Session, int>? afterTurn = null)
+    {
+        var full = BuildSession(id, turns, afterTurn);
+        var events = full.SnapshotEvents();
+        var residentFrom = events.First(sessionEvent => sessionEvent.Data is TurnStartPayload turnStart && turnStart.Turn == residentTurn).Seq;
+        var pages = 0;
+        var windowed = Session.FromWindow(
+            full.Id,
+            new SessionWindow(residentFrom, events.Count, [.. events.Skip((int)residentFrom)],
+                fromSeq =>
+                {
+                    pages += 1;
+                    return [.. events.Skip((int)fromSeq)];
+                }),
+            full.Header,
+            0);
+        return (windowed, pages);
     }
 
     private static Session NewSession(string id)
