@@ -1,0 +1,85 @@
+using Dsh.Llm;
+
+namespace Dsh.Core;
+
+/** Centralizes envelope construction and canonical principal/trust derivation across coordination entry points. */
+public static class AgentEnvelopeFactory
+{
+    public static MessageTrustLevel ResolveAgentTrust(MessageAttribution? currentTurn)
+        => currentTurn?.TrustLevel == MessageTrustLevel.ExternalAgent
+            ? MessageTrustLevel.ExternalAgent
+            : MessageTrustLevel.TrustedPeerAgent;
+
+    public static MessageTrustLevel ResolveChannelTrust(
+        bool signatureVerified,
+        string? configuredTrustName,
+        string? trustedOwnerPrincipalId,
+        string senderId)
+    {
+        if (!signatureVerified)
+            return MessageTrustLevel.ExternalAgent;
+        if (string.Equals(configuredTrustName, nameof(MessageTrustLevel.OwnerHuman), StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(trustedOwnerPrincipalId)
+            && string.Equals(trustedOwnerPrincipalId, senderId, StringComparison.Ordinal))
+        {
+            return MessageTrustLevel.OwnerHuman;
+        }
+        if (string.Equals(configuredTrustName, nameof(MessageTrustLevel.DelegatedHuman), StringComparison.OrdinalIgnoreCase))
+            return MessageTrustLevel.DelegatedHuman;
+        return MessageTrustLevel.ExternalAgent;
+    }
+
+    public static MessageTrustLevel ResolveTriggerTrust(bool isExternalSource)
+        => isExternalSource ? MessageTrustLevel.ExternalAgent : MessageTrustLevel.DelegatedHuman;
+
+    public static MessagePrincipal PrincipalForAgent(
+        IAgent? agent,
+        string fallbackId = "coordination-tools",
+        string fallbackDisplayName = "AgentCoordinationTools",
+        bool useSubagentLabel = false)
+    {
+        if (agent is null)
+            return new(PrincipalKind.System, fallbackId, fallbackDisplayName);
+        var displayName = useSubagentLabel ? agent.Session.Header.SubagentLabel ?? agent.Id.Value : null;
+        return new(PrincipalKind.Agent, agent.AgentId.Value, displayName);
+    }
+
+    public static AgentEnvelope Create(
+        AgentId targetAgentId,
+        MessagePrincipal sender,
+        MessageTrustLevel trustLevel,
+        AgentMessageIntent intent,
+        string body,
+        SessionId? targetSessionId = null,
+        string? correlationId = null,
+        string? idempotencyKey = null,
+        long? createdAt = null,
+        bool wakeIfSuspended = true,
+        IReadOnlyDictionary<string, string>? metadata = null,
+        string envelopePrefix = "env",
+        bool downgradeControl = false,
+        string? envelopeId = null)
+    {
+        var resolvedId = string.IsNullOrWhiteSpace(envelopeId)
+            ? $"{envelopePrefix}-{Guid.NewGuid():N}"
+            : envelopeId;
+        var resolvedIntent = downgradeControl && intent == AgentMessageIntent.Control
+            ? AgentMessageIntent.Task
+            : intent;
+        var timestamp = createdAt is > 0 ? createdAt.Value : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var normalizedIdempotency = string.IsNullOrWhiteSpace(idempotencyKey) ? null : idempotencyKey;
+        return new AgentEnvelope(
+            resolvedId,
+            targetAgentId,
+            targetSessionId,
+            sender,
+            trustLevel,
+            resolvedIntent,
+            body,
+            correlationId,
+            normalizedIdempotency,
+            timestamp,
+            wakeIfSuspended,
+            metadata);
+    }
+}

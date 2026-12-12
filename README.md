@@ -222,6 +222,7 @@ network:
 
 - SubAgent 支持 `spawn` 独立上下文/`fork` 继承当前上下文两种派生方法，支持后台运行、模型选择、工具过滤与委派深度等功能或配置。
 - 工具：`subagent`、`list_subagent_models`、`send_message`、`interrupt_agent`、`list_agents`。
+- 持久 Agent 协作（按需开启：`tools.progressive_disclosure` 下的 `agent_coordination` 组）：提供 `agent_targets`、`agent_spawn`、`agent_wake`、`agent_suspend`、`agent_message`、`agent_subscribe`，用于跨会话、定时唤醒与重启恢复的持久 `AgentId`；配置与离线邮箱存储在 `$DSH_HOME/agents/`（默认 `~/.dsh/agents/`）。
 - 共享看板：`board_post`、`board_read`、`board_claim`、`board_release`。
 - 看板软行锁：按路径和行区间声明编辑意图，以防其他 SubAgent 乱改，`ttl` 到期自动失效；重叠声明返回冲突，只作 advisory。
 - 大规模编排：使用 `workflow`(Dsh.Workflow) 管理持久工作流，或用 `run_code`(Dsh.Ptc) 通过 C# 批量启动子 Agent；代码调用与原生工具可以在同一会话中组合，无需切换模式。

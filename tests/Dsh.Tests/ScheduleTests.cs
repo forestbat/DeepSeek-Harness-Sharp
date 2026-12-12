@@ -142,6 +142,7 @@ public static class ScheduleTests
     private sealed class RecordingAgent(Context ctx, Session session) : IAgent
     {
         public SessionId Id => Session.Id;
+        public AgentId AgentId => Session.Header.AgentId ?? AgentId.FromSession(Id);
         public Session Session { get; } = session;
         public ScopeKey ScopeKey { get; } = new();
         public Context Ctx { get; } = ctx;
