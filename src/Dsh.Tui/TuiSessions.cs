@@ -25,7 +25,7 @@ public interface ITuiSessions
     Task RenameAsync(string sessionId, string title, CancellationToken cancellationToken);
 
     /** 从某条用户消息所属回合之前分叉; 返回新会话 id。 */
-    Task<string> ForkAsync(string sessionId, long seq, CancellationToken cancellationToken);
+    Task<string> ForkAsync(string sessionId, long seq, CancellationToken cancellationToken, string? cwd = null);
 
     /** 子代理树: 客户端要从宿主拿, 本地进程只认自己的注册表。 */
     Task<IReadOnlyList<SubagentNode>> SubagentsAsync(SessionId rootSessionId, CancellationToken cancellationToken);
@@ -53,13 +53,13 @@ public interface ITuiSessions
 public readonly record struct TuiSessionView(Session Session, IDisposable Lifetime);
 
 /** 本进程就是 harness: 会话目录与动作都在本地库上。 */
-public sealed class LocalTuiSessions(ISessionPersistence persistence, AgentRegistry registry, Context ctx) : ITuiSessions
+public sealed class LocalTuiSessions(ISessionPersistence? persistence, AgentRegistry registry, Context ctx) : ITuiSessions
 {
     public Task<IReadOnlyList<MentionSessionInfo>> ListAsync(CancellationToken cancellationToken)
     {
         var result = new List<MentionSessionInfo>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var snapshot in persistence.List())
+        foreach (var snapshot in persistence?.List() ?? [])
         {
             // 子代理会话不出现在会话选择浮层里(与 GUI 侧栏一致); 没写过任何事件的空会话同样不算历史。
             if (snapshot.Header.IsSubagent || snapshot.EventCount == 0)
@@ -84,25 +84,26 @@ public sealed class LocalTuiSessions(ISessionPersistence persistence, AgentRegis
         var id = SessionId.Create(sessionId);
         registry.Get(id)?.Cancel(new AgentCancelCause.Disposed());
         registry.Remove(id);
-        persistence.Delete(id);
+        persistence?.Delete(id);
         return Task.CompletedTask;
     }
 
     public Task RenameAsync(string sessionId, string title, CancellationToken cancellationToken)
     {
         var id = SessionId.Create(sessionId);
-        persistence.Rename(id, title);
+        persistence?.Rename(id, title);
         registry.Get(id)?.Session.Rename(title);
         return Task.CompletedTask;
     }
 
-    public Task<string> ForkAsync(string sessionId, long seq, CancellationToken cancellationToken)
+    public Task<string> ForkAsync(string sessionId, long seq, CancellationToken cancellationToken, string? cwd = null)
     {
+        var store = persistence ?? throw new InvalidOperationException("session persistence is unavailable");
         var agent = registry.Get(SessionId.Create(sessionId))
             ?? throw new InvalidOperationException($"session is not live here: {sessionId}");
         var session = agent.Session;
         var boundary = SessionTimeline.TurnStartOf(session.SnapshotEvents(), seq);
-        var forked = SessionFork.Fork(persistence, session, boundary, SessionFork.ForkTitle(session, seq), session.Header.Cwd);
+        var forked = SessionFork.Fork(store, session, boundary, SessionFork.ForkTitle(session, seq), cwd ?? session.Header.Cwd);
         return Task.FromResult(forked.Value);
     }
 
@@ -113,7 +114,7 @@ public sealed class LocalTuiSessions(ISessionPersistence persistence, AgentRegis
             return Task.FromResult<IReadOnlyList<SubagentNode>>([]);
         var entries = directory.ListDescendantsAsync(rootSessionId, signal: cancellationToken).GetAwaiter().GetResult();
         return Task.FromResult<IReadOnlyList<SubagentNode>>([.. entries.OfType<SubagentListEntry.Child>()
-            .Select(child => new SubagentNode(child.Id, child.Parent, child.Depth ?? 0, child.Mode, child.Label, child.HasChildren, directory.GetLive(child.Id) is not null))]);
+            .Select(child => new SubagentNode(child.Id, child.Parent, child.Depth ?? 0, child.Mode, child.Label, child.HasChildren, directory.GetLive(child.Id) is not null, child.CreatedAt))]);
     }
 
     /** 本进程就有这些会话: 已注册的交已注册的, 没注册的从库里只读打开一份。 */
@@ -123,7 +124,8 @@ public sealed class LocalTuiSessions(ISessionPersistence persistence, AgentRegis
             return Task.FromResult(new TuiSessionView(live.Session, NoopDisposable.Instance));
         if (ctx.Get<SessionStore>(SessionStore.ServiceName, false)?.Get(sessionId) is { } stored)
             return Task.FromResult(new TuiSessionView(stored, NoopDisposable.Instance));
-        using var handle = persistence.Open(sessionId, SessionAccess.Read);
+        var store = persistence ?? throw new InvalidOperationException($"subagent session unavailable: {sessionId}");
+        using var handle = store.Open(sessionId, SessionAccess.Read);
         var session = Session.FromRestore(sessionId, handle.Read(0, handle.Count), handle.Header, handle.InheritedEventCount);
         return Task.FromResult(new TuiSessionView(session, NoopDisposable.Instance));
     }
@@ -159,7 +161,7 @@ public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSe
         => host.SessionEditing.RenameSessionAsync(sessionId, title, cancellationToken);
 
     /** 分叉在宿主侧执行(`/timestamp fork` 认的是真正持有会话的那个进程); 结果里带回新会话 id。 */
-    public async Task<string> ForkAsync(string sessionId, long seq, CancellationToken cancellationToken)
+    public async Task<string> ForkAsync(string sessionId, long seq, CancellationToken cancellationToken, string? cwd = null)
     {
         var result = await host.SessionEditing
             .ExecuteSessionCommandAsync(sessionId, $"/timestamp fork #{seq}", cancellationToken)
@@ -191,7 +193,7 @@ public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSe
             .. entries.Select(entry => new SubagentNode(
                 SessionId.Create(entry.SessionId),
                 entry.Parent is { Length: > 0 } parent ? SessionId.Create(parent) : null,
-                entry.Depth, entry.Mode, entry.Label, entry.HasChildren, entry.IsLive)),
+                entry.Depth, entry.Mode, entry.Label, entry.HasChildren, entry.IsLive, entry.CreatedAt)),
         ];
     }
 

@@ -464,19 +464,12 @@ public sealed record RemoteSessionSummary
     public bool Deleted { get; init; }
     public string? Summary { get; init; }
 
-    [System.Text.Json.Serialization.JsonIgnore]
     public string Id => Header.Id.Value;
-    [System.Text.Json.Serialization.JsonIgnore]
     public string SessionId => Header.Id.Value;
-    [System.Text.Json.Serialization.JsonIgnore]
     public string Cwd => Header.Cwd ?? "";
-    [System.Text.Json.Serialization.JsonIgnore]
     public string? ProjectPath => Header.Cwd;
-    [System.Text.Json.Serialization.JsonIgnore]
     public string? Title => Header.Title;
-    [System.Text.Json.Serialization.JsonIgnore]
     public long StartedAt => Header.CreatedAt;
-    [System.Text.Json.Serialization.JsonIgnore]
     public long CreatedAt => Header.CreatedAt;
 
     public RemoteSessionSummary(

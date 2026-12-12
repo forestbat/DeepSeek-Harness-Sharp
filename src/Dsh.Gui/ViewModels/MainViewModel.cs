@@ -1134,13 +1134,13 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             FillComposer(text);
             return;
         }
-        // 分叉写在新会话里, host 的会话表重新拉一遍就带上它了; 看见之后直接打开,
-        // 否则用户分叉完还得自己去侧栏找。
-        RefreshSessions();
-        if (ForkedSessionId(output) is not { } forked || FindSession(SessionId.Create(forked)) is not { } node)
+        // Open the forked session on the host before selecting it so newly persisted forks enter the live session catalog.
+        if (ForkedSessionId(output) is not { } forked)
             return;
         await OpenChatAsync(MachineSpec.LocalName, forked);
-        SelectedSession = node;
+        RefreshSessions();
+        if (FindSession(SessionId.Create(forked)) is { } node)
+            SelectedSession = node;
         FillComposer(text);
     }
 
