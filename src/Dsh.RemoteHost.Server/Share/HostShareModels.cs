@@ -36,8 +36,8 @@ public sealed record HostShareStateSnapshot(IReadOnlyList<HostShareSpace> Spaces
 public sealed record HostShareDiagnostics(
     bool Succeeded, string State, string NodeId, string ListenScope, IReadOnlyList<string> ListenAddresses, string? Error = null, string? Remediation = null);
 
-public sealed record HostShareCommandPermissionArgs(string Command);
-public sealed record HostSharePathPermissionArgs(string Path);
+public sealed record HostShareCommandPermissionArgs([property: JsonPropertyName("command")] string Command);
+public sealed record HostSharePathPermissionArgs([property: JsonPropertyName("path")] string Path);
 
 public static class HostShareCapabilityParser
 {
