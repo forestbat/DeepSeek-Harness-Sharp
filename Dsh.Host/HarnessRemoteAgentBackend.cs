@@ -60,11 +60,16 @@ internal sealed class HarnessRemoteAgentBackend(
 
     public async Task<RemoteSessionSummary> ResumeAgentAsync(string sessionId, CancellationToken cancellationToken)
     {
-        if (KindOf(sessionId) != HostSessionKinds.Harness)
+        // 登记表里只有宿主自己开过的会话: 没登记过的按 harness 会话从存储里续 —— 它可能是别的进程
+        // 或上一个宿主留下的, 而"续一个已落盘的会话"正是客户端要的能力。
+        if (RegisteredKind(sessionId) is { } kind && kind != HostSessionKinds.Harness)
             return await agents.ResumeAsync(sessionId, cancellationToken).ConfigureAwait(false);
         await session.ResumeSessionAsync(sessionId, null, null, cancellationToken).ConfigureAwait(false);
         return runtime.Sessions.Get(sessionId) ?? throw new InvalidOperationException($"session {sessionId} was not registered");
     }
+
+    /** 登记表里的类型; 没登记过返回 null(调用方据此决定"当作 harness 会话续"还是"报错")。 */
+    private string? RegisteredKind(string sessionId) => runtime.Sessions.Get(sessionId)?.Kind;
 
     private string KindOf(string sessionId)
         => runtime.Sessions.Get(sessionId)?.Kind ?? throw new InvalidOperationException($"unknown session: {sessionId}");

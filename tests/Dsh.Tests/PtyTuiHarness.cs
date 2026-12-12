@@ -205,8 +205,9 @@ internal sealed class PtyTuiHarness : IDisposable
         _pump.GetAwaiter().GetResult();
         _signal.Dispose();
         _host.Dispose();
-        // 本夹具起的 TUI 只是 proxy: 真正的会话常驻 daemon 且以本夹具的 home 为家, 不结束它会占住日志目录导致删除失败。
-        StopResidentSessions();
+        // TUI 是纯客户端, 宿主由它拉起并以本夹具的 home 为家: 不结束这个宿主, 它会占住日志目录让删除失败,
+        // 也会留在后台继续监听上一个用例的端点。
+        RealHostProcesses.KillAll(Home);
         for (var attempt = 0; attempt < 20 && Directory.Exists(Home); attempt++)
         {
             try
@@ -221,45 +222,6 @@ internal sealed class PtyTuiHarness : IDisposable
         }
     }
 
-    /** 结束本夹具 home 下的常驻会话(daemon 里 Home 归属为本 home 的那些)。 */
-    private void StopResidentSessions()
-    {
-        try
-        {
-            foreach (var session in PtyDaemonClient.ListAsync().GetAwaiter().GetResult()
-                         .Where(candidate => string.Equals(candidate.Home, Home, StringComparison.OrdinalIgnoreCase)))
-            {
-                for (var press = 0; press < 2; press++)
-                {
-                    try
-                    {
-                        using var keys = new MemoryStream([0x03]);
-                        PtyDaemonClient.AttachAsync(session.Id, keys, Stream.Null).GetAwaiter().GetResult();
-                    }
-                    catch (Exception)
-                    {
-                        break;
-                    }
-
-                    Thread.Sleep(50);
-                }
-
-                for (var attempt = 0; attempt < 40; attempt++)
-                {
-                    var status = PtyDaemonClient.ListAsync().GetAwaiter().GetResult()
-                        .FirstOrDefault(candidate => candidate.Id == session.Id)
-                        ?.Status;
-                    if (status is null || !string.Equals(status, "Running", StringComparison.Ordinal))
-                        break;
-                    Thread.Sleep(25);
-                }
-            }
-        }
-        catch (Exception)
-        {
-            // daemon 未运行: 没有常驻会话需要收尾
-        }
-    }
 
     private async Task PumpAsync()
     {
@@ -337,3 +299,4 @@ internal sealed class PtyTuiHarness : IDisposable
     }
 
 }
+

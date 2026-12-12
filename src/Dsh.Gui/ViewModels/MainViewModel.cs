@@ -141,7 +141,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         Subagents.Changed += PopulateSubagentCards;
         Subagents.Failed += SetStatus;
         _settings = new SettingsFacade(_ctx, app.Home, chat.Fleet);
-        _catalog = new SessionCatalog(_ctx, chat.Fleet);
+        _catalog = new SessionCatalog(chat.Fleet);
         Gui = new GuiSettings(app.Home);
         var snapshot = Gui.Load();
         _workspaceView = snapshot.WorkspaceView;
@@ -493,10 +493,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         try
         {
             await Task.Delay(ContentSearchDebounceMs, signal);
-            var service = _ctx.Get<SessionQueryService>(SessionQueryService.ServiceName, false);
-            if (service is null)
-                return;
-            foreach (var hit in service.Search(query, ContentSearchLimit))
+            // 索引与库都在 host: 客户端只发查询、收命中。
+            var hits = await (await _chat.ClientAsync()).SessionEditing
+                .SearchSessionsAsync(query, ContentSearchLimit, signal);
+            foreach (var hit in hits)
                 _contentMatches.TryAdd(hit.SessionId, hit.Snippet);
             if (!signal.IsCancellationRequested)
                 RefreshSessions();
@@ -1025,8 +1025,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             StatusText = $"删除失败: {error.Message}";
             return;
         }
-        // 磁盘上已经没有这条会话, 缓存的目录快照必须失效, 否则它会在侧栏里留下幽灵条目。
-        _catalog.InvalidateDiskCache();
+        // 目录只认 host 的会话表: 删掉之后重拉一次就不会再出现幽灵条目。
         StatusText = "会话已删除";
         RefreshSessions();
     }
@@ -1135,9 +1134,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             FillComposer(text);
             return;
         }
-        // 分叉出的会话只写在磁盘上, host 的会话表里还没有它: 丢掉磁盘快照缓存才看得见,
-        // 看见之后直接打开它, 否则用户分叉完还得自己去侧栏找。
-        _catalog.InvalidateDiskCache();
+        // 分叉写在新会话里, host 的会话表重新拉一遍就带上它了; 看见之后直接打开,
+        // 否则用户分叉完还得自己去侧栏找。
         RefreshSessions();
         if (ForkedSessionId(output) is not { } forked || FindSession(SessionId.Create(forked)) is not { } node)
             return;

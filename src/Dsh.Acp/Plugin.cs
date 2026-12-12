@@ -15,8 +15,13 @@ public sealed class Plugin : IDshPlugin
 
     public IDisposable Apply(Context ctx, object? config)
     {
-        if (Console.IsInputRedirected)
+        // ACP 的每个 newSession 都在本进程建会话: 只有会话归属进程(宿主)能服务它。
+        // 归属判据取代了原先的 Console.IsInputRedirected —— 常驻宿主通常没有控制台, 但正该由它监听。
+        if (!SessionOwnership.Owns(ctx))
+        {
+            ctx.LoggerFor("acp").Info("acp endpoint stays on the host: this process composes without owning sessions");
             return new CallbackDisposable();
+        }
         var (provider, model) = ResolveDefaults(ctx);
         var home = (ctx.GetProp("harnessOptions") as HarnessOptions)?.Home ?? HarnessHome.Resolve();
         var listener = new AcpSocketServer(ctx, home, provider, model, ApprovalAnswerers.AutoApproveScoped);
@@ -39,3 +44,5 @@ public sealed class Plugin : IDshPlugin
         public void Dispose() => dispose?.Invoke();
     }
 }
+
+

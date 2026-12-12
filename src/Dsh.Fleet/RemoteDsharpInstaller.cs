@@ -89,12 +89,40 @@ public sealed class RemoteDsharpInstaller(IRemoteMachineTransport transport, ISs
     /** 只探测不部署: 识别平台(Windows 抛 NotSupportedException), 解析 harness home, 找出 dsharp 与其部署版本。 */
     public async Task<Installation> InspectAsync(CancellationToken cancellationToken)
     {
-        var rid = await DetectRidAsync(cancellationToken).ConfigureAwait(false);
+        // 一次 ssh 拿齐"平台 + home + 候选二进制 + 各自的版本/协议": 冷连接少一次完整认证。
+        var values = await TryRunAsync(ProbeScript(transport.Machine), cancellationToken).ConfigureAwait(false) is { } probe
+            ? KeyValues(probe)
+            : [];
+        var rid = RidFor(values.GetValueOrDefault("os") ?? "", values.GetValueOrDefault("arch") ?? "")
+            ?? await DetectRidAsync(cancellationToken).ConfigureAwait(false);
         if (rid.StartsWith("win-", StringComparison.Ordinal))
             throw new NotSupportedException(WindowsUnsupported);
-        var values = KeyValues(await transport.RunAsync(ProbeScript(transport.Machine, rid), cancellationToken).ConfigureAwait(false));
-        var protocol = int.TryParse(values.GetValueOrDefault("protocol"), out var parsed) ? parsed : (int?)null;
-        return new Installation(rid, values.GetValueOrDefault("home") ?? "", NonEmpty(values, "path"), NonEmpty(values, "version"), protocol);
+        var chosen = PickCandidate(values, rid);
+        return new Installation(rid, values.GetValueOrDefault("home") ?? "", chosen.Path, chosen.Version,
+            int.TryParse(chosen.Protocol, out var parsed) ? parsed : null);
+    }
+
+    /** 优先用部署到 ~/.dsharp/<rid>/ 的那一份, 其次是 PATH 上的, 最后是 ~/.local/bin; 都没有就为空。 */
+    private static (string? Path, string? Version, string? Protocol) PickCandidate(Dictionary<string, string> values, string rid)
+    {
+        string? fallback = null;
+        var fallbackIndex = -1;
+        for (var index = 0; values.ContainsKey($"path{index}"); index++)
+        {
+            if (NonEmpty(values, $"path{index}") is not { } path)
+                continue;
+            var directory = Path.GetFileName(Path.GetDirectoryName(path) ?? "");
+            if (string.Equals(directory, rid, StringComparison.Ordinal))
+                return (path, NonEmpty(values, $"version{index}"), NonEmpty(values, $"protocol{index}"));
+            if (fallback is null)
+            {
+                fallback = path;
+                fallbackIndex = index;
+            }
+        }
+        return fallback is null
+            ? (null, null, null)
+            : (fallback, NonEmpty(values, $"version{fallbackIndex}"), NonEmpty(values, $"protocol{fallbackIndex}"));
     }
 
     /** 远端平台 → .NET RID(可按需扩展; 目前覆盖 glibc Linux / macOS / Windows)。 */
@@ -164,17 +192,31 @@ public sealed class RemoteDsharpInstaller(IRemoteMachineTransport transport, ISs
 
     private static string InstallDirectory(string rid) => $"\"$HOME/.dsharp/{rid}\"";
 
-    /** 探测脚本: 依次找本工具的部署目录、PATH、~/.local/bin; 输出 home/path/version/protocol(找不到 dsharp 时只有 home)。 */
-    private static string ProbeScript(MachineSpec machine, string rid)
+    /**
+     * 一次 ssh 完成平台识别与候选二进制探测: 依次看各 ~/.dsharp/<rid>/、PATH、~/.local/bin,
+     * 每个候选连同它自己的版本/协议标记一起输出(客户端按 rid 选一份)。
+     */
+    private static string ProbeScript(MachineSpec machine)
         => RemoteShell.Prelude(machine)
             + RemoteShell.ResolveHome
-            + "p=\"\"; "
-            + $"if [ -x \"$HOME/.dsharp/{rid}/dsharp\" ]; then p=\"$HOME/.dsharp/{rid}/dsharp\"; "
-            + "elif command -v dsharp >/dev/null 2>&1; then p=$(command -v dsharp); "
-            + "elif [ -x \"$HOME/.local/bin/dsharp\" ]; then p=\"$HOME/.local/bin/dsharp\"; fi; "
+            + "echo \"os=$(uname -s)\"; "
+            + "echo \"arch=$(uname -m)\"; "
             + "echo \"home=$h\"; "
-            + $"if [ -n \"$p\" ]; then echo \"path=$p\"; echo \"version=$(cat \"$(dirname \"$p\")/{VersionFileName}\" 2>/dev/null)\"; "
-            + $"echo \"protocol=$(cat \"$(dirname \"$p\")/{ProtocolFileName}\" 2>/dev/null)\"; fi";
+            + "i=0; "
+            + "for c in \"$HOME/.dsharp\"/*/dsharp; do "
+            + "if [ -x \"$c\" ]; then echo \"path$i=$c\"; "
+            + $"echo \"version$i=$(cat \"$(dirname \"$c\")/{VersionFileName}\" 2>/dev/null)\"; "
+            + $"echo \"protocol$i=$(cat \"$(dirname \"$c\")/{ProtocolFileName}\" 2>/dev/null)\"; "
+            + "i=$((i+1)); fi; done; "
+            + "if command -v dsharp >/dev/null 2>&1; then c=$(command -v dsharp); "
+            + "echo \"path$i=$c\"; "
+            + $"echo \"version$i=$(cat \"$(dirname \"$c\")/{VersionFileName}\" 2>/dev/null)\"; "
+            + $"echo \"protocol$i=$(cat \"$(dirname \"$c\")/{ProtocolFileName}\" 2>/dev/null)\"; "
+            + "i=$((i+1)); fi; "
+            + "if [ -x \"$HOME/.local/bin/dsharp\" ]; then c=\"$HOME/.local/bin/dsharp\"; "
+            + "echo \"path$i=$c\"; "
+            + $"echo \"version$i=$(cat \"$(dirname \"$c\")/{VersionFileName}\" 2>/dev/null)\"; "
+            + $"echo \"protocol$i=$(cat \"$(dirname \"$c\")/{ProtocolFileName}\" 2>/dev/null)\"; fi";
 
     private async Task<string> DeployAsync(
         DeploySettings settings,

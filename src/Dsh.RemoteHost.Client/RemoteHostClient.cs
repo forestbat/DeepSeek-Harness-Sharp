@@ -15,7 +15,7 @@ namespace Dsh.RemoteHost;
  * 本地侧连接远端 host: 先握手(版本/token), 然后实现 RemoteHost 客户端。
  * 契约方法由 StreamJsonRpc 生成代理直接调用; 服务端推送落到本类实现的 IHostPush 上, 再转成本端的异步流。
  */
-public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPush
+public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorkspaceSessionHistory, IHostPush
 {
     private readonly JsonRpcChannel _channel;
     private readonly IHostRpc _rpc;
@@ -57,7 +57,17 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPu
     public IHostShareRpc Share { get; }
     IWorkspaceAgents IWorkspaceHost.Agent => Agent;
     public T? GetCapability<T>() where T : class
-        => Supports(EditorProtocol.Capability) ? Editor as T : null;
+    {
+        if (typeof(T) == typeof(IWorkspaceRepair))
+            return Supports(RepairProtocol.Capability) ? new RemoteRepairClient(_channel.AttachGenerated<IRepairRpc>()) as T : null;
+        if (typeof(T) == typeof(IWorkspacePanes))
+            return Supports(PaneProtocol.Capability) ? new RemotePaneClient(_channel.AttachGenerated<IPaneRpc>()) as T : null;
+        if (typeof(T) == typeof(IWorkspaceSessionHistory))
+            return this as T;
+        return Supports(EditorProtocol.Capability) ? Editor as T : null;
+    }
+    Task<RemoteSessionSnapshot> IWorkspaceSessionHistory.GetTailAsync(string sessionId, int tailCount, int maxBytes, CancellationToken cancellationToken)
+        => GetSessionSnapshotAsync(sessionId, tailCount, maxBytes, cancellationToken);
     IWorkspaceFiles IWorkspaceHost.Files => Files;
     IWorkspaceGit IWorkspaceHost.Git => Git;
     IWorkspaceNotifications IWorkspaceHost.Notifications => Notifications;
@@ -125,6 +135,9 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPu
             }
             if (hello.ProtocolVersion != HostProtocol.Version)
                 throw new HostProtocolMismatchException(HostProtocol.Version, hello.ProtocolVersion);
+            // 带租约却被告知"不是 scoped": 对端忽略了 ShareAuth(旧版本), 这条连接其实是全权的, 不能当租约用。
+            if (shareAuth is not null && !hello.ShareScoped)
+                throw new UnauthorizedAccessException("the peer host did not accept the share lease (its version ignores share authentication); upgrade the host before sharing");
             client.Hello = hello;
             return client;
         }
@@ -143,6 +156,10 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPu
 
     public Task<HostInfo> InfoAsync(CancellationToken cancellationToken = default)
         => _rpc.InfoAsync(cancellationToken);
+
+    /** 请求宿主按正常收尾退出; 宿主没通告 `host.lifecycle` 时返回 false。 */
+    public Task<bool> ShutdownAsync(CancellationToken cancellationToken = default)
+        => Supports(HostProtocol.LifecycleCapability) ? _rpc.ShutdownAsync(cancellationToken) : Task.FromResult(false);
 
     public Task<IReadOnlyList<HostShareSpaceDto>> ListShareSpacesAsync(CancellationToken cancellationToken = default)
         => Share.ListSpacesAsync(cancellationToken);
@@ -501,3 +518,4 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IHostPu
             => await (await OwnerAsync().ConfigureAwait(false)).ClientCancelAsync(request, cancellationToken).ConfigureAwait(false);
     }
 }
+

@@ -40,6 +40,7 @@ public sealed class RemoteHostMultiClientTests
 
         public Task<long> PingAsync(CancellationToken cancellationToken = default) => upstream.PingAsync(cancellationToken);
         public Task<HostInfo> InfoAsync(CancellationToken cancellationToken = default) => upstream.InfoAsync(cancellationToken);
+        public Task<bool> ShutdownAsync(CancellationToken cancellationToken = default) => Task.FromResult(false);
         public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken = default) => upstream.ListSessionsAsync(cancellationToken);
         public Task<RemoteSessionSummary> CreateSessionAsync(RemoteSessionCreateRequest request, CancellationToken cancellationToken = default) => upstream.CreateSessionAsync(request.Cwd, cancellationToken);
         public Task<RemoteSessionSummary> ResumeSessionAsync(RemoteSessionRef request, CancellationToken cancellationToken = default) => upstream.ResumeSessionAsync(request.SessionId, cancellationToken);
@@ -683,6 +684,7 @@ public sealed class RemoteHostMultiClientTests
         throw new InvalidOperationException("stream ended before the expected item arrived");
     }
 }
+
 
 
 

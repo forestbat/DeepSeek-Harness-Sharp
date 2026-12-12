@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Dsh.RemoteHost;
+using Dsh.RemoteHost.Share;
 using Dsh.Transport;
 
 namespace Dsh.Fleet;
@@ -63,6 +64,23 @@ internal sealed class HostLink(RemoteHostClient client, SshHostLauncher.Connecti
         var connection = await SshHostLauncher.ConnectAsync(machine, commandPath, options.ClientName, cancellationToken, options.SshTransportAdapter).ConfigureAwait(false);
         return new HostLink(connection.Client, connection);
     }
+
+    /**
+     * 以受控身份进入: 传输仍是 ssh/iroh, 握手时带上按 space 签的 hello(首次带邀请 token)。
+     * 之后调用的还是同一批 host.* 方法, 作用域(能力位/exposed roots/吊销)由对端的连接作用域执行。
+     */
+    public static async Task<HostLink> OpenShareAsync(MachineSpec machine, string? commandPath, FleetOptions options, CancellationToken cancellationToken)
+    {
+        var identity = HostShareIdentity.LoadOrCreate(ShareIdentityDirectory(options.LocalHome?.Root ?? LocalEndpointRoot.Resolve()));
+        var auth = HostShareIdentity.SignHelloAuth(identity, machine.ShareSpaceId ?? "", machine.ShareInviteToken);
+        var connection = await SshHostLauncher
+            .ConnectAsync(machine, commandPath, options.ClientName, cancellationToken, options.SshTransportAdapter, auth)
+            .ConfigureAwait(false);
+        return new HostLink(connection.Client, connection);
+    }
+
+    /** 本机对外身份所在的目录: 每家 harness home 一份, 与宿主自己的 share 状态分开。 */
+    public static string ShareIdentityDirectory(string harnessHomeRoot) => Path.Combine(harnessHomeRoot, "share-guest");
 
     /** The endpoint root of a local machine: its configured harness home, or the default one (DSH_HOME or ~/.dsh, following .storage-root). */
     public static string LocalRoot(MachineSpec machine)

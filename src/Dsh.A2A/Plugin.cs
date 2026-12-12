@@ -25,6 +25,12 @@ public sealed class Plugin : IDshPlugin
             disposables.Add(new A2aClientTools(a2a.Remotes, OutboundProxy.FromContext(ctx)).Register(ctx));
         if (a2a.Enabled)
         {
+            // A2A 服务端每来一个任务就建一个会话: 只有会话归属进程(宿主)才能做这件事, UI 进程组合进来也不该监听端口。
+            if (!SessionOwnership.Owns(ctx))
+            {
+                ctx.LoggerFor("a2a").Info("a2a endpoint stays on the host: this process composes without owning sessions");
+                return new DisposableBundle([.. disposables]);
+            }
             var (provider, model) = ResolveDefaults(ctx, settings);
             var handler = new DshAgentHandler(ctx, provider, model);
             var options = new A2aHostOptions(a2a.Host ?? "127.0.0.1", a2a.Port, a2a.PublicUrl, a2a.AuthToken)

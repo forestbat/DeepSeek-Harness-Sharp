@@ -5,7 +5,7 @@ namespace Dsh.Tui;
 
 /**
  * 终端窗格: 把 Dsh.Pty 的会话渲染成窗格内容, 键盘输入原样写给 PTY。
- * 底层既可以是本进程的 shell 会话, 也可以是 daemon pty 的窗格级订阅(跨进程远程), 见 ITerminalBacking。
+ * 底层既可以是本进程的 shell 会话, 也可以是宿主里某个终端的窗格级订阅(跨进程远程), 见 ITerminalBacking。
  * 与 ChatPane(agent 会话)并列放进分割树: 有终端焦点时按键不再进 AI 输入行, 行为对齐 tmux 的 "焦点在终端里"。
  *
  * 另外它还承载"某个 pty 这一层"的视图(layerPtyId 非空): 树是 pty > session > pane, pty 是 session 的上一层,
@@ -312,3 +312,4 @@ internal sealed class ShellPane : ITuiPane
         });
     }
 }
+

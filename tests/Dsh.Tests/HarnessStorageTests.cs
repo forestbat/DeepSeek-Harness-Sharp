@@ -89,7 +89,7 @@ public sealed class HarnessStorageTests
             Assert.Equal(Path.GetFullPath(target), LocalEndpointRoot.FollowMarker(home));
             Assert.Equal(Path.GetFullPath(target), LocalEndpointRoot.FollowMarker(Path.Combine(home, ".")));
             Assert.Equal(Path.GetFullPath(target + "-unmarked"), LocalEndpointRoot.FollowMarker(target + "-unmarked"));
-            Assert.Equal(PtyDaemonPaths.DefaultRoot(), RemoteHostEndpoint.DefaultRoot());
+            Assert.Equal(LocalEndpointRoot.Resolve(), RemoteHostEndpoint.DefaultRoot());
         }
         finally
         {
@@ -170,3 +170,4 @@ public sealed class HarnessStorageTests
         }
     }
 }
+

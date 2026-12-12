@@ -35,6 +35,9 @@ public sealed class Plugin(string packageName) : IDshPlugin
     {
         var paths = DshPaths.FromContext(ctx)
             ?? throw new InvalidOperationException("dshPaths/dshHomePath is required for the persistence plugin");
+        // 本进程不拥有会话库(UI、网关): 会话由 host 独占, 这里不注册任何东西。
+        if (!SessionOwnership.Owns(ctx))
+            return new DisposableBundle();
         // 另一个后端被选中: 由那个插件提供会话库, 这里不注册任何东西。
         if (SessionStorageSettings.FromContext(ctx).UsesDatabase)
             return new DisposableBundle();
@@ -43,3 +46,4 @@ public sealed class Plugin(string packageName) : IDshPlugin
         return PersistenceWiring.Install(ctx, jsonl, jsonl);
     }
 }
+
