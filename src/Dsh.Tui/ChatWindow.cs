@@ -1794,8 +1794,8 @@ public sealed partial class ChatWindow : IDisposable
             pane.AppendRaw($"  jump 失败: 消息 #{seq} 不在时间线里(可能已被回退)\n");
             return;
         }
-        // 目标在窗口之外: 把窗口挪到目标那一段(边界是下一条用户消息), 再把视口放到窗口顶部。
-        // 窗口起点就是目标那一句, 于是"跳转"= 只解这一段 + 视口归位; 这与 GUI 的窗口语义一致。
+        // 目标在窗口之外: 把窗口挪到目标那一条附近(前后各一段上下文), 再把视口放到目标上。
+        // 只解这一小段, 不是把整份历史读进来; 还要看的更多上下文由绘制期与滚动按需补。
         pane.ShowWindowAround(seq);
         if (pane.MessageIndexWithinWindow(seq) is var local and >= 0
             && pane.TryScrollToUserMessage(local, pane.WindowMessageCount))

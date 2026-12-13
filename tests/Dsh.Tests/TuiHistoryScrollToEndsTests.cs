@@ -75,7 +75,7 @@ public sealed class TuiHistoryScrollToEndsTests
             }
             catch (Exception error)
             {
-                failures.AppendLine($"{pick.Id} ({pick.Megabytes}MB): {error.Message}");
+                failures.AppendLine($"{pick.Id} ({pick.Megabytes}MB): {error.Message}\n{error.StackTrace}");
             }
         }
 
@@ -185,7 +185,8 @@ public sealed class TuiHistoryScrollToEndsTests
                 $"{name} 第 {times.Count} 次按键没有生效: offset={offsetBefore}->{pane.ScrollOffset}"
                 + $" window=[{windowBefore},{blockBefore}) -> [{pane.ReplayFrom},{pane.BlockTo})"
                 + $" lines={pane.Renderer.LineCount} page={pane.PageRows} stick={pane.StickToBottom}"
-                + $" older={pane.HasOlderHistory} status={pane.OlderHistoryStatusText}");
+                + $" older={pane.HasOlderHistory} status={pane.OlderHistoryStatusText}"
+                + $" lastRead={pane.LastReadMs}ms prepend={pane.LastPrependMs}ms");
             var elapsed = press.ElapsedMilliseconds;
             // 慢的那几次要能说清"慢在哪": GC 停顿时长、分配量、这一段补了多少事件/多少行。
             if (elapsed >= SlowPressMilliseconds)

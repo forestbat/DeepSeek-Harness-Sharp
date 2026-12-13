@@ -753,6 +753,11 @@ public sealed class Session
             var block = Load(seq);
             lock (_gate)
             {
+                // 两个计数与入缓存同一步: 一次读要么算"读回了一段", 要么算"读不出来", 不会停在中间态。
+                // 后台预取正在读的时候, 这里读到的比值必须是"上一次读完为止"的那个, 而不是差一次。
+                Interlocked.Increment(ref _reads);
+                if (block.Events is not null)
+                    Interlocked.Increment(ref _distinct);
                 StoreLocked(block);
             }
             return At(block, seq);
@@ -771,7 +776,6 @@ public sealed class Session
 
         private Block Load(long seq)
         {
-            Interlocked.Increment(ref _reads);
             try
             {
                 var events = reader(seq);
@@ -780,7 +784,6 @@ public sealed class Session
                 var stored = new SessionEvent[events.Count];
                 for (var index = 0; index < events.Count; index += 1)
                     stored[index] = events[index];
-                Interlocked.Increment(ref _distinct);
                 return new Block(stored[0].Seq, stored);
             }
             catch (Exception error) when (error is IOException or FormatException or InvalidOperationException)

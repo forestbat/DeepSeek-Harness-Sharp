@@ -403,27 +403,26 @@ public sealed class ChatPane : ITuiPane
         return Math.Max(0, _wrapRows!.Count - _viewportRows);
     }
 
-    /** 上一次补页往转录里接进来的行数: 裁切不许把它裁掉 —— 那一页用户还没翻到, 裁了就要重读同一段。 */
-    private int _lastLoadedRows;
-
-    /** 往上接一页并把视口带上去一屏: 新补进来的内容在视口上方, 不挪过去就等于"按了没反应"。 */
+    /** 往上接一屏并把视口停在这一屏的开头: 新补进来的内容就是用户要看的那一屏。 */
     private void ScrollUpToLoadedPage()
     {
-        var rows = Renderer.LineCount;
         if (!LoadOlderPage())
             return;
-        _lastLoadedRows = Renderer.LineCount - rows;
         StickToBottom = false;
-        ScrollOffset = Math.Max(0, (Renderer.LineCount - rows) - PageRows);
+        // 停在刚补进来那一屏的**开头**: 补多少看多少, 按一下确实往前走了一屏;
+        // 若停在那一屏的末尾, 紧接着的裁切还会把它上面的大半截再裁掉, 窗口于是原地打转。
+        ScrollOffset = 0;
     }
 
     /** 往下接一页并把视口带下去一屏: 新内容接在原来末尾之后, 停着不动就还在看旧的那一屏。 */
     private void ScrollDownToLoadedPage()
     {
-        var rows = Renderer.LineCount;
         if (!LoadNewerPage())
             return;
-        ScrollOffset = Math.Min(MaxScrollOffset(), rows);
+        // 落到新内容的末尾, 而不是"旧偏移 + 一屏": 窗口两端都会裁, 行号不是绝对坐标。
+        // 停在旧偏移上时, 裁切会把刚接上来那一页的大半截当成"视口下面太远的东西"收掉, 连窗口终点
+        // 一起退回去 —— 下一次按键于是又读同一页, 死循环; 那一页比一屏长时尤其明显。
+        ScrollOffset = MaxScrollOffset();
     }
 
     /**
@@ -1027,48 +1026,79 @@ public sealed class ChatPane : ITuiPane
     public bool LoadOlderHistory() => LoadOlderHistoryTo(0);
 
     /**
-     * 用户往上翻一屏时要接的那一页: 上一条用户消息为止; 边界还不知道(前缀没进过索引)时只补一屏内容。
+     * 往上翻一屏要接的那一页: **一屏**的事件。
      *
-     * 边界未知时"一次补到日志开头"是最坏的选择: 那会把"按一下"变成"读完整份历史"。
-     * 一屏读多少条由当前窗口的密度换算(见 {@link EstimateEvents}), 不写死条数。
+     * 不按"上一条用户消息"切页: 一个回合可能是十几万条事件(流式分片 + 工具轨迹), 按回合切就把"翻一屏"
+     * 变成"一次加载一整段", 用户按一下要等肉眼可见的时间。一屏读多少条由当前窗口的密度换算
+     * (见 {@link EstimateEvents}), 不写死条数。
      */
     internal bool LoadOlderPage()
     {
-        var next = PreviousBoundaryBefore(_replayFrom);
-        return next > 0 ? LoadOlderHistoryTo(next) : LoadOlderScreen();
+        if (LoadOlderScreen())
+            return true;
+        // 一屏一屏读不出任何文字(整段静默事件、或者那一页取不回来): 退回按消息边界整段读,
+        // 至少让上一条消息出现在窗口里 —— 屏幕上空着不算"补页成功"。
+        var boundary = PreviousBoundaryBefore(_replayFrom);
+        return boundary > 0 && LoadOlderHistoryTo(boundary);
     }
 
-    /** 往后翻一屏要接的那一页: 下一条用户消息为止; 边界未知时同样只补一屏。 */
+    /** 往后翻一屏要接的那一页: 与 {@link LoadOlderPage} 对称。 */
     internal bool LoadNewerPage()
     {
+        if (LoadNewerScreen())
+            return true;
         var boundary = NextBoundaryAfter(_blockTo);
-        return boundary < Session.Seq ? LoadNewerHistoryTo(boundary) : LoadNewerScreen();
+        return boundary > _blockTo && LoadNewerHistoryTo(boundary);
     }
 
-    /** 边界未知: 按当前密度往回读, 直到这一页真的读出一屏行(读不出行的那一段也不留在转录上)。 */
+    /**
+     * 往回读, 直到真的读出一屏行(读不出行的那一段也不留在转录上)。
+     *
+     * 一整段都不产字时(长会话里大部分事件只记账)下一次按倍往前退: 不然"翻一屏"会变成
+     * "一屏一屏地爬过十几万条静默事件", 而且每一屏都是一次读。
+     */
     private bool LoadOlderScreen()
     {
         var rowsBefore = Renderer.LineCount;
+        var lengthBefore = Renderer.CurrentLength;
+        var span = EstimateEvents(PageRows);
         while (Renderer.LineCount - rowsBefore < PageRows && _replayFrom > 0)
         {
-            var from = Math.Max(0, _replayFrom - EstimateEvents(PageRows - (Renderer.LineCount - rowsBefore)));
-            if (!LoadOlderHistoryTo(from) || _replayFrom >= from)
+            var lengthMid = Renderer.CurrentLength;
+            var from = Math.Max(0, _replayFrom - span);
+            var previous = _replayFrom;
+            if (!LoadOlderHistoryTo(from) || _replayFrom >= previous)
                 break;
+            // 这一页出现了正文就算补到东西: 一长段没有换行的流式正文会一直挂在未完成的那一行上, 行数不动,
+            // 而屏幕上已经有内容了 —— 再为"凑够一屏行"往下读就是白读整份日志。
+            if (Renderer.CurrentLength > lengthMid)
+                break;
+            // 什么都没出来才把下一页放大: 越过一整段已回退的日志是白捡的, 不该连带放大。
+            if (previous - _replayFrom <= span)
+                span *= 2;
         }
-        return Renderer.LineCount > rowsBefore;
+        return Renderer.LineCount > rowsBefore || Renderer.CurrentLength > lengthBefore;
     }
 
-    /** 边界未知的下翻: 与 {@link LoadOlderScreen} 对称, 只是往末尾方向。 */
+    /** 下翻: 与 {@link LoadOlderScreen} 对称, 只是往末尾方向。 */
     private bool LoadNewerScreen()
     {
         var rowsBefore = Renderer.LineCount;
+        var lengthBefore = Renderer.CurrentLength;
+        var span = EstimateEvents(PageRows);
         while (Renderer.LineCount - rowsBefore < PageRows && _blockTo < Session.Seq)
         {
-            var to = Math.Min(Session.Seq, _blockTo + EstimateEvents(PageRows - (Renderer.LineCount - rowsBefore)));
-            if (!LoadNewerHistoryTo(to) || _blockTo <= to)
+            var lengthMid = Renderer.CurrentLength;
+            var to = Math.Min(Session.Seq, _blockTo + span);
+            var previous = _blockTo;
+            if (!LoadNewerHistoryTo(to) || _blockTo <= previous)
                 break;
+            // 与 {@link LoadOlderScreen} 同一条判据: 出现正文就够了(流式正文可能几百条事件都不换行)。
+            if (Renderer.CurrentLength > lengthMid)
+                break;
+            span *= 2;
         }
-        return Renderer.LineCount > rowsBefore;
+        return Renderer.LineCount > rowsBefore || Renderer.CurrentLength > lengthBefore;
     }
 
     /**
@@ -1147,54 +1177,78 @@ public sealed class ChatPane : ITuiPane
         // 只是没有文字要前置。
         var delta = Renderer.PrependFrom(staged);
         ShiftHistoryOffsets(delta, staged);
-        _replayFrom = from;
         _timeline.MergeEarlier(scanned.Messages, scanned.TurnStarts, scanned.Reverted, scanned.CoveredFrom);
+        // 这一页整段都落在回退区间里: 比它更早的那一段(直到区间起点)同样不属于会话。
+        // 继续一页一页往回爬只是把几十万条已回退的日志重读一遍(它们一条也不会画在转录上),
+        // 所以直接落到区间起点, 下一步就落在真正有内容的日志上。
+        _replayFrom = RevertedStartAtOrBelow(from);
         RestoreAnchor(anchor is { } offset ? offset + delta : null, anchorSeq);
     }
 
     /**
-     * 转录是有界窗口: 只常驻"视口所在的这一页"(一条用户消息到它的下一条), 滚过去的那一端立刻裁掉, 需要时按页重读。
+     * 视口没被窗口覆盖时补那一端的一页; 补不动了返回 null。
+     *
+     * 返回非 null 表示"折行表变了, 调用方要重折再画"。先补末尾: 用户往下看时缺的是下面;
+     * 后面没有历史了再往前补, 这样"窗口只有一帧"与"刚跳到某条消息"都不会在屏幕上留白。
+     * 补的是**一屏左右的事件**而不是"一条用户消息的整段": 一段可能是巨型回合, 按段补会把一次绘制变成几十秒。
+     */
+    private List<WrapRow>? FillViewportOnce(ConsoleRect rect)
+    {
+        if (_wrapRows is not { } rows || rect.Height <= 0)
+            return null;
+        var top = Math.Clamp(ScrollOffset, 0, Math.Max(0, rows.Count - 1));
+        if (top + rect.Height <= rows.Count)
+            return null;
+        if (HasNewerHistory && LoadNewerPage())
+            return _wrapRows;
+        if (HasOlderHistory && LoadOlderPage())
+            return _wrapRows;
+        return null;
+    }
+
+    /**
+     * 转录是有界窗口: 只常驻视口这一段(前后各留一点余量), 滚出去的那一端立刻裁掉, 需要时按行重读。
      *
      * 与 GUI 的 `HostChatSession` 同一条语义(消费完的前缀释放掉, 要更早的事件时重取), 只是 TUI 要裁的
-     * 还有它独有的那份东西: 渲染出来的行文本与折行表 —— 那两份随翻过的页线性增长, 翻得越多堆越大,
-     * 而会话本身的常驻窗口并不大。
+     * 还有它独有的那份东西: 渲染出来的行文本与折行表 —— 那两份随翻过的内容线性增长。
      *
-     * 裁切只落在用户消息的开头, 所以不会有消息或折叠卡片被切成两半; 裁完立刻把 `_replayFrom`/`_blockTo`
-     * 挪到剩下的那一段上, 于是"上面/下面还有历史"重新成立, 翻到那里按页读回来。
-     * 视口已经在那一端时不动它: 走到顶就仍然是"前面没有历史", 走到尾就仍然是"后面没有历史"。
+     * 裁切落在**行边界**上而不是用户消息边界上: 一个回合可能是十几万条事件, 按消息裁等于"窗口永远比
+     * 一个回合大"。裁掉的行对应的序号记进窗口起止, 于是"上面/下面还有历史"重新成立, 翻到那里按行读回来。
      */
     private void TrimTranscriptWindow()
     {
-        if (_wrapRows is not { Count: > 0 } || _visualRows.Count == 0 || _viewportRows <= 0)
+        if (_wrapRows is not { Count: > 0 } rows || _visualRows.Count == 0 || _viewportRows <= 0)
             return;
-        var top = Math.Clamp(ScrollOffset, 0, _wrapRows.Count - 1);
-        var bottom = Math.Clamp(top + _viewportRows, 0, _wrapRows.Count - 1);
-        TrimPrefixUpTo(top);
-        TrimSuffixAfter(bottom);
+        var top = Math.Clamp(ScrollOffset, 0, rows.Count - 1);
+        var bottom = Math.Clamp(top + _viewportRows, 0, rows.Count - 1);
+        // 视口上方/下方各留一屏: 往回翻一屏、以及"往下翻正是往下看"都不必再读。
+        TrimPrefixUpTo(top - _viewportRows);
+        TrimSuffixAfter(bottom + _viewportRows);
         _maxScrollOffset = Math.Max(0, _wrapRows.Count - _viewportRows);
         _wrapCacheVersion = Renderer.Version;
     }
 
-    /** 裁掉视口顶行之前的正文: 落在它所在的这一页的用户消息开头; 刚补进来的那一页不裁。 */
-    private void TrimPrefixUpTo(int topRow)
+    /** 裁掉 `keepRow` 之前的正文; 刚补进来的那一页(用户还没翻到)不裁。 */
+    private void TrimPrefixUpTo(int keepRow)
     {
-        if (topRow <= _lastLoadedRows || SourceOffsetAt(topRow) is not { } offset)
+        if (keepRow <= 0 || SourceOffsetAt(keepRow) is not { } offset)
             return;
-        if (MessageStartAtOrBefore(offset) is not { } boundary || boundary <= 0)
+        if (RowStartBoundary(offset, forward: true) is not { } boundary)
             return;
-        if (VisualIndexOf(boundary) is not { } visualIndex || visualIndex <= 0)
-            return;
-        var droppedRows = FlatIndex(_visualRows[visualIndex]);
+        var visualIndex = VisualIndexOf(boundary);
+        var droppedRows = visualIndex is { } index ? FlatIndex(_visualRows[index]) : 0;
         if (droppedRows <= 0)
             return;
+        // 折行进度记的是**逻辑行**: 裁掉的视觉行数不等于裁掉的逻辑行数(一行可能折成好几行),
+        // 拿视觉行去减会把它算成一个越界的行号, 下一次增量折行就从那里取行并直接抛异常。
+        var linesBefore = Renderer.LineCount;
         Renderer.DropPrefix(boundary);
+        _wrapProcessedLine -= linesBefore - Renderer.LineCount;
         _sourceBase -= boundary;
         _flatBase -= droppedRows;
         _wrapRows!.RemoveRange(0, droppedRows);
-        _visualRows.RemoveRange(0, visualIndex);
-        _wrapProcessedLine -= visualIndex;
+        _visualRows.RemoveRange(0, visualIndex!.Value);
         SnapshotFolds(Renderer.Folds);
-        // 剩下的第一行所属的事件序号就是新的窗口起点: 更早的历史按它重读。
         if (Renderer.LineCount > 0)
             _replayFrom = Renderer.SeqAt(0);
         ScrollOffset = Math.Max(0, ScrollOffset - droppedRows);
@@ -1214,55 +1268,60 @@ public sealed class ChatPane : ITuiPane
         }
     }
 
-    /** 裁掉 `keepRow` 之后的正文: 落在它之后最近的一条用户消息开头。 */
+    /** 裁掉 `keepRow` 之后的正文。 */
     private void TrimSuffixAfter(int keepRow)
     {
         if (_wrapRows is not { } rows || keepRow <= 0 || keepRow >= rows.Count)
             return;
         if (SourceOffsetAt(keepRow) is not { } offset)
             return;
-        if (MessageStartAfter(offset) is not { } boundary)
+        // 往后裁: 边界挪到卡片之前, 卡片要么整张留下、要么整张裁掉。
+        if (RowStartBoundary(offset, forward: false) is not { } boundary)
             return;
         if (VisualIndexOf(boundary) is not { } visualIndex || visualIndex <= 0)
             return;
         var flatIndex = FlatIndex(_visualRows[visualIndex]);
         if (flatIndex <= 0 || flatIndex >= rows.Count)
             return;
-        // 被裁掉那一段的第一条事件: 窗口终点挪到它, 于是"后面还有历史"重新成立。
         var droppedSeq = Renderer.SeqAt(boundary);
-        var droppedLines = _visualRows.Count - visualIndex;
+        var droppedRows = rows.Count - flatIndex;
+        var linesBefore = Renderer.LineCount;
         Renderer.DropSuffix(boundary);
-        rows.RemoveRange(flatIndex, rows.Count - flatIndex);
-        _visualRows.RemoveRange(visualIndex, droppedLines);
-        _wrapProcessedLine -= droppedLines;
+        _wrapProcessedLine -= linesBefore - Renderer.LineCount;
+        rows.RemoveRange(flatIndex, droppedRows);
+        _visualRows.RemoveRange(visualIndex, _visualRows.Count - visualIndex);
         SnapshotFolds(Renderer.Folds);
         _blockTo = Math.Clamp(droppedSeq, _replayFrom, Session.Seq);
+        // 裁掉的这一段以后要当作"还没渲染过": 重放游标必须一起退回来, 否则再往下一翻,
+        // 读回来的事件全被判成"已经在转录里", 一行都不画 —— 补页于是永远补不出东西, 一路倍增读到日志末尾。
+        RenderedSeq = Math.Min(RenderedSeq, _blockTo);
     }
 
-    /** offset 之前(含)最近的一条用户消息开头: 裁切只能落在这种边界上。 */
-    private int? MessageStartAtOrBefore(int offset)
+    /**
+     * 裁切边界: 行首, 且不落在任何折叠卡片内部 —— 卡片要么整张留着, 要么整张裁掉。
+     *
+     * 只按行切会把一张工具卡片/代码折叠切成两半(屏幕上一头有折叠头没内容, 另一头有内容没头)。
+     * forward=false 表示"裁掉这一行之前的"(向前挪是安全的); forward=true 表示"裁掉这一行之后的"
+     * (只能往后挪, 否则会把屏幕上还看得到的卡片裁掉)。
+     */
+    private int? RowStartBoundary(int offset, bool forward)
     {
-        int? found = null;
-        for (var index = 0; index < Renderer.UserMessageCount; index += 1)
+        var index = LineIndexOf(offset);
+        if (index <= 0)
+            return index == 0 ? 0 : null;
+        var line = Renderer.LineCount > index - 1 ? Renderer.LineAt(index - 1) : default;
+        if (line.Start <= 0)
+            return null;
+        foreach (var fold in Renderer.Folds)
         {
-            if (Renderer.UserMessageStartAt(index) is { } start && start <= offset)
-                found = start;
+            if (fold.Start >= line.Start || fold.End <= line.Start)
+                continue;
+            var boundary = forward ? fold.End : fold.Start;
+            return boundary > 0 ? boundary : null;
         }
-        return found;
+        return line.Start;
     }
-
-    /** offset 之后最近的一条用户消息开头; 后面没有消息了就不裁。 */
-    private int? MessageStartAfter(int offset)
-    {
-        for (var index = 0; index < Renderer.UserMessageCount; index += 1)
-        {
-            if (Renderer.UserMessageStartAt(index) is { } start && start > offset)
-                return start;
-        }
-        return null;
-    }
-
-    /** 源偏移恰好落在某条视觉行起点上时返回它的下标(用户消息开头必然如此)。 */
+    /** 起点不早于 offset 的第一条视觉行; 没有就返回 null(说明 offset 已在末尾之后)。 */
     private int? VisualIndexOf(int offset)
     {
         var low = 0;
@@ -1270,15 +1329,12 @@ public sealed class ChatPane : ITuiPane
         while (low < high)
         {
             var middle = (low + high) / 2;
-            var start = VisualStart(_visualRows[middle]);
-            if (start < offset)
+            if (VisualStart(_visualRows[middle]) < offset)
                 low = middle + 1;
-            else if (start > offset)
-                high = middle;
             else
-                return middle;
+                high = middle;
         }
-        return null;
+        return low < _visualRows.Count ? low : null;
     }
 
     /**
@@ -1459,20 +1515,76 @@ public sealed class ChatPane : ITuiPane
     }
 
     /**
-     * 把窗口挪到 seq 那一条: 转录只装这一条, 后面的内容等用户往下滚再补。
+     * 把窗口挪到 seq 那一条附近, 并把视口停在它上面: 转录里装的是"这一条 + 它前后各一段",
+     * 不是孤零零一条 —— 用户跳过去就是为了看这条消息的上下文(它之前问了什么、之后模型答了什么)。
      *
-     * 与 GUI 同一条语义(点一条消息就落在那条上, 不是"从那条重放到尾"): 目标后面可能是一个巨型回合,
-     * 跳转时把它整段物化就等于让一次跳转付一份整段物化的代价。窗口从这里开始, 往下是 `LoadNewerHistoryTo` 的事。
+     * 两端仍然按页取: 需要的更多上下文由绘制期与用户滚动按需补(见 FillViewportOnce)。
+     * 与 GUI 同一条语义(点一条消息就落在那条上, 不是"从那条重放到尾")。
      */
-    public void ShowWindowAround(long seq) => ShowHistoryWindow(seq, seq + 1);
+    public void ShowWindowAround(long seq)
+    {
+        // 窗口只装目标两侧各一屏: 一个回合可能是几万条事件(流式分片 + 工具轨迹), 按回合取窗口
+        // 就把"跳到这条消息"变成"把整个回合读完" —— 用户按下去要等肉眼可见的时间。
+        // 更远的两侧由绘制期与滚动按屏补(见 FillViewportOnce), 用户继续翻就是了。
+        var span = EstimateEvents(PageRows);
+        var from = Math.Max(PreviousBoundaryBefore(seq), seq - span);
+        var to = Math.Min(NextBoundaryAfter(seq), seq + span);
+        ShowHistoryWindow(from, to);
+        if (MessageIndexWithinWindow(seq) is var local and >= 0)
+            TryScrollToUserMessage(local, WindowMessageCount);
+    }
 
-    /** 下一个窗口边界: 下一条用户消息的序号; 后面没有消息了就是日志末尾。 */
+    /**
+     * 从 fromSeq 往回, 这些事件属于会话的起点: 落在回退区间里就落到区间起点。
+     *
+     * 一页落进已回退的那一段时, 内容一条都不会画到转录上, 而它下面连着几十万条同样被回退的事件 ——
+     * 一页一页往回爬等于把整份日志重读一遍, 所以直接越过整个区间。
+     */
+    private long RevertedStartAtOrBelow(long fromSeq)
+    {
+        foreach (var (from, to) in _timeline.Reverted)
+        {
+            if (fromSeq >= from && fromSeq <= to)
+                return from;
+        }
+        return fromSeq;
+    }
+
+    /** 往后接时的同一件事: toSeq 落在回退区间里就跳到区间之后。 */
+    private long RevertedEndAtOrAbove(long toSeq)
+    {
+        foreach (var (from, to) in _timeline.Reverted)
+        {
+            if (toSeq >= from && toSeq <= to)
+                return to + 1;
+        }
+        return toSeq;
+    }
+
+    /**
+     * 下一个窗口边界: 下一条用户消息的序号; 后面没有消息了就是会话内容的末尾。
+     *
+     * "末尾"不等于日志末尾: 回退只追加, 被收掉的那几十万条事件仍然在日志里。
+     * 窗口伸进那一段等于把已经不属于会话的内容整段读回来(它们一条也画不到转录上)。
+     */
     private long NextBoundaryAfter(long seq)
     {
+        var boundary = NextRevertedStartAfter(seq);
         foreach (var entry in _timeline.Messages)
         {
             if (entry.Seq > seq)
-                return entry.Seq;
+                return Math.Min(entry.Seq, boundary);
+        }
+        return boundary;
+    }
+
+    /** seq 之后第一条已被回退的事件; 后面没有回退就是日志末尾。 */
+    private long NextRevertedStartAfter(long seq)
+    {
+        foreach (var (from, _) in _timeline.Reverted)
+        {
+            if (from > seq)
+                return from;
         }
         return Session.Seq;
     }
@@ -1512,17 +1624,26 @@ public sealed class ChatPane : ITuiPane
     public bool LoadNewerHistoryTo(long to)
     {
         var target = Math.Clamp(to, _blockTo, Session.Seq);
-        if (target <= _blockTo)
+        // 起点落在已回退的区间里: 那一段一条也不会画在转录上, 直接越过整个区间, 一段都不读。
+        // 回退只追加, 一个会话可能把几十万条事件整段收掉 —— 按页一页一页读它们就是白读整份日志。
+        var from = Math.Min(RevertedEndAtOrAbove(_blockTo), target);
+        if (from >= target)
         {
             _olderHistoryError = null;
-            return false;
+            if (from <= _blockTo)
+                return false;
+            _blockTo = from;
+            SchedulePrefetch();
+            return true;
         }
-        IReadOnlyList<SessionEvent>? page = _prefetch.Take(_blockTo, target);
+        // 只读到下一段回退区间之前: 区间里的内容同样不属于会话。
+        target = Math.Min(target, NextRevertedStartAfter(from));
+        IReadOnlyList<SessionEvent>? page = _prefetch.Take(from, target);
         if (page is null)
         {
             try
             {
-                page = Session.SnapshotEvents(_blockTo, target);
+                page = Session.SnapshotEvents(from, target);
             }
             catch (SessionEventUnavailableException error)
             {
@@ -1558,10 +1679,15 @@ public sealed class ChatPane : ITuiPane
     private void SchedulePrefetch()
     {
         var session = Session;
-        // 边界未知(前缀还没进过索引)时不预取: 那时"一页"只有一屏, 预取与前台会不停把对方刚解出的块挤出缓存。
-        if (PreviousBoundaryBefore(_replayFrom) is var older and > 0)
+        // 预取的段与滚动时真正要读的那一段一致: 都是"当前密度下的一屏", 所以命中就不会白解。
+        _prefetch.Follow(_replayFrom, _blockTo);
+        // 那一侧紧挨着的就是已回退的日志时不必预取: 那一段一条也不会画在转录上,
+        // 而它可能有几十万条事件(回退只追加, 不缩短日志) —— 预取它就是把整份日志解一遍再丢掉。
+        var older = Math.Max(0, _replayFrom - EstimateEvents(PageRows));
+        if (older < _replayFrom && RevertedStartAtOrBelow(_replayFrom - 1) >= _replayFrom)
             _prefetch.Request(session, older, _replayFrom);
-        if (NextBoundaryAfter(_blockTo) is var newer && newer < session.Seq)
+        var newer = Math.Min(session.Seq, _blockTo + EstimateEvents(PageRows));
+        if (newer > _blockTo && RevertedEndAtOrAbove(_blockTo) <= _blockTo)
             _prefetch.Request(session, _blockTo, newer);
     }
 
@@ -1791,16 +1917,15 @@ public sealed class ChatPane : ITuiPane
             _wrapCacheVersion = transcriptVersion;
         }
         var wrapped = _wrapRows!;
-        // 常驻窗口可能只有一帧(重切过的日志尾巴上就是几条, 甚至只有收尾事件一条): 那样屏幕上什么都没有。
-        // "该显示多少"由视口自己回答 —— 一直往上补到能填满这一屏, 或者补到日志头为止。
-        // 只对停在末尾的窗口这么做: 跳进历史时窗口本来就只装目标那一段, 补满一屏会把跳转语义改掉。
-        while (wrapped.Count < rect.Height && !HasNewerHistory && _replayFrom > 0 && LoadOlderPage())
+        // 视口里露出来的每一行都必须真的渲染过: 窗口只有一帧(重切过的日志尾巴)、刚跳进历史、
+        // 或者某一段完全不产字时, 屏幕上都会缺一块。缺哪边就补哪边, 补到"视口被覆盖"或"那一端没有历史"为止。
+        while (FillViewportOnce(rect) is { } refreshed)
         {
             transcriptVersion = Renderer.Version;
             RebuildWrapCache(rect.Width);
             _wrapCacheVersion = transcriptVersion;
             _wrapCacheWidth = rect.Width;
-            wrapped = _wrapRows!;
+            wrapped = refreshed;
         }
         if (wrapped.Count == 0)
             wrapped.Add(new WrapRow(0, 0, ""));
@@ -2382,12 +2507,24 @@ public sealed class ChatPane : ITuiPane
         => agent.Session.RequestHeader()?.Config.ReasoningEffort ?? agent.Options.ReasoningEffort;
 
 
-    /** 输入行为空时 Home/End 直达记录头/尾(有内容时留给输入光标)。 */
+    /**
+     * 输入行为空时 Home/End 直达记录头/尾(有内容时留给输入光标)。
+     *
+     * Home 去的是**这个会话的第一条消息**, 不是"已经加载出来的那一截的顶": 窗口化恢复的会话常驻的只有尾巴,
+     * 停在窗口头就是一份半截会话(往上还能翻到真正的开头)。所以这里把窗口直接挪到开头那一段 ——
+     * 只解这一段, 不是把整份历史都读进来; 视口要的上下文由绘制期按需补。
+     */
     private void JumpToTranscriptHead()
     {
         StickToBottom = false;
-        ScrollOffset = 0;
+        // 窗口从 #0 起: 会话的第一条消息必须真的在转录里(窗口化恢复的常驻段只有尾巴)。
+        // 视口停在第一条消息那一行, 而不是那一行之前的回合标记上 —— 用户按 Home 是要看会话从哪开始。
+        ShowHistoryWindow(0, FirstTurnEnd());
+        ScrollToWindowMessage(0);
     }
+
+    /** 开头那一段的终点: 第一条消息之后的下一条用户消息(没有就取会话内容末尾)。 */
+    private long FirstTurnEnd() => NextBoundaryAfter(0);
 
     private void JumpToTranscriptTail()
     {

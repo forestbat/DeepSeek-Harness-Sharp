@@ -27,6 +27,9 @@ internal sealed class TranscriptHistoryIndex
 
     public bool Contains(long seq) => SessionTimeline.Contains(_reverted, seq);
 
+    /** 已被回退的日志区间(闭区间, 按起点升序): 这些事件还在日志里, 但不再属于会话。 */
+    public IReadOnlyList<(long From, long To)> Reverted => _reverted;
+
     /** 丢弃 fromSeq 及之后的条目(重放前调用): 更早的区间仍然有效。 */
     public void KeepBelow(long fromSeq)
     {
@@ -67,6 +70,8 @@ internal sealed class TranscriptHistoryIndex
         if (_reverted.Any(range => range.From == from && range.To == to))
             return;
         _reverted.Add((from, to));
+        // 补页是按方向读的, 区间到达顺序不保证: 保持升序, "下一段区间"才能按顺序问。
+        _reverted.Sort((left, right) => left.From.CompareTo(right.From));
         _messages.RemoveAll(entry => entry.Seq >= from && entry.Seq <= to);
     }
 

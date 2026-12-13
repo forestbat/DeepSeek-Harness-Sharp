@@ -172,7 +172,7 @@ public sealed class TuiRemoteHistoryTests
                 $"open {id}: {openMs}ms (session={sessionMs} pane={paneMs} draw={drawMs} gc={openPauseMs})"
                 + $" residentFrom={session.ResidentFrom}/{session.Seq}"
                 + $" resident={session.ResidentEvents().Count} block_reads={session.BlockReads}/{session.BlockDistinct}"
-                + $" lines={pane.Renderer.LineCount}",
+                + $" lines={pane.Renderer.LineCount} status={pane.OlderHistoryStatusText} replay={pane.ReplayFrom} block={pane.BlockTo}",
                 cancellationToken);
             Assert.True(openCost < 1_000, $"{id}: 打开 {openCost}ms(GC 暂停 {openPauseMs}ms 已扣除), 超过 1s");
             // 打开只该读"填满这一屏"的那几页: 读回来的段数必须等于段的不同数(同一帧不许解第二遍)。

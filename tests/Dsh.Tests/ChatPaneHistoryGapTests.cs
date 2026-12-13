@@ -139,8 +139,9 @@ public sealed class ChatPaneHistoryGapTests : IDisposable
         pane.ShowWindowAround(target);
         Draw(chat);
 
-        Assert.Equal(target, pane.ReplayFrom);
-        Assert.True(pane.BlockTo < pane.Agent.Session.Seq, "窗口必须只装目标那一段, 不是一直装到日志末尾");
+        // 窗口退到目标之前那一条消息: 跳过去是为了看上下文, 不是只看孤零零一条。
+        Assert.True(pane.ReplayFrom <= target, $"窗口起点必须不晚于目标({pane.ReplayFrom} > {target})");
+        Assert.True(pane.BlockTo < pane.Agent.Session.Seq, "窗口必须只装目标附近, 不是一直装到日志末尾");
         var text = string.Join("\n", pane.Renderer.SnapshotLines());
         Assert.Contains("问题 1", text, StringComparison.Ordinal);
     }
@@ -157,7 +158,7 @@ public sealed class ChatPaneHistoryGapTests : IDisposable
         var target = events.First(item => item.Data is UserMessagePayload).Seq;
         pane.ShowWindowAround(target);
         Draw(chat);
-        Assert.Equal(target, pane.ReplayFrom);
+        Assert.True(pane.ReplayFrom <= target, $"窗口起点必须不晚于目标({pane.ReplayFrom} > {target})");
         Assert.True(pane.HasNewerHistory);
 
         var previous = pane.BlockTo;
@@ -228,7 +229,7 @@ public sealed class ChatPaneHistoryGapTests : IDisposable
 
         pane.ShowWindowAround(target);
         Draw(chat);
-        Assert.Equal(target, pane.ReplayFrom);
+        // 再跳一次必须幂等: 窗口与行数都不变(不因为"已经在这一段"而清空或重复)。
         Assert.Equal(lines, pane.Renderer.LineCount);
         Assert.Equal(top, pane.ViewportTopText());
     }
