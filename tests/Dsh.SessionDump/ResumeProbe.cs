@@ -190,7 +190,7 @@ internal static class ResumeProbe
         Console.WriteLine($"  checkpoint: foldedThrough {snapshot.TotalEvents}, generation {snapshot.ReplaceGeneration}, {snapshot.Nodes.Count} nodes");
         var adopted = Session.FromWindow(
             id,
-            new SessionWindow(0, events.Count, events, (offset, count) => [.. events.Skip((int)offset).Take(count)]),
+            new SessionWindow(0, events.Count, events, fromSeq => [.. events.Skip((int)fromSeq)]),
             handle.Header,
             handle.InheritedEventCount,
             snapshot);
@@ -219,7 +219,7 @@ public static int Run(string root, string sessionId, int tailEvents)
             return 2;
         }
         using var handle = persistence.Open(id, SessionAccess.Read);
-        if (persistence.TryOpenWindow(id, tailEvents) is not { } paged)
+        if (persistence.TryOpenWindow(id) is not { } paged)
         {
             Console.WriteLine($"{sessionId}: 窗口化被拒绝(整份恢复), 不适用本探针");
             return 1;
@@ -235,8 +235,8 @@ public static int Run(string root, string sessionId, int tailEvents)
         Console.WriteLine($"closers: {closers.Count} [{string.Join(", ", closers.Select(e => $"{e.Seq}:{e.Type}"))}]");
         var messages = session.DeriveMessages();
         // 折前缀的页读效率: reads 与 distinct 相等说明同一页没有被反复解析(方案 §5.1 的 1.47x)。
-        var ratio = session.PageFaultDistinct == 0 ? 0 : (double)session.PageFaults / session.PageFaultDistinct;
-        Console.WriteLine($"page reads: {session.PageFaults}, distinct: {session.PageFaultDistinct}, ratio: {ratio:F2}");
+        var ratio = session.BlockDistinct == 0 ? 0 : (double)session.BlockReads / session.BlockDistinct;
+        Console.WriteLine($"page reads: {session.BlockReads}, distinct: {session.BlockDistinct}, ratio: {ratio:F2}");
         var problems = Pairing(messages);
         Console.WriteLine($"messages: {messages.Count}, pairing problems: {problems.Count}");
         foreach (var problem in problems.Take(10))

@@ -136,14 +136,23 @@ public sealed class DatabaseSessionPersistenceTests : IDisposable
             handle.Flush();
         }
         using var reader = persistence.Open(session.Header.Id, SessionAccess.Read);
-        var window = persistence.TryOpenWindow(session.Header.Id, 20);
+        var window = persistence.TryOpenWindow(session.Header.Id);
         Assert.NotNull(window);
         var tail = window.Value;
         Assert.Equal(events.Count, tail.TotalEvents);
         Assert.True(tail.ResidentFrom > 0);
         AssertEventsEqual([.. events.Skip((int)tail.ResidentFrom)], tail.Resident);
-        var paged = tail.ReadPage is null ? [] : tail.ReadPage(0, (int)tail.ResidentFrom);
-        AssertEventsEqual([.. events.Take((int)tail.ResidentFrom)], paged);
+        // 前缀按帧读回来: 一段一段往上接, 拼起来必须与整份读一致。
+        var prefix = new List<SessionEvent>();
+        var from = tail.ResidentFrom;
+        while (from > 0)
+        {
+            var block = tail.ReadPage!(from - 1);
+            Assert.NotEmpty(block);
+            prefix.InsertRange(0, block.Where(item => item.Seq < from));
+            from = block[0].Seq;
+        }
+        AssertEventsEqual([.. events.Take((int)tail.ResidentFrom)], prefix);
         _ = reader;
     }
 
@@ -610,6 +619,32 @@ public sealed class DatabaseSessionPersistenceTests : IDisposable
         for (var index = 0; index < chunkCount; index += 1)
             session.Append(new AssistantChunkPayload(1, 1, new StreamChunk.TextDelta(0, $"tok{index}")));
         return session;
+    }
+
+    /**
+     * 帧表收拾的判据不能误伤正常会话: 写进去的库本来就是按预算并过帧的, 所以永远答"不需要",
+     * 强行收拾也应当是 no-op, 读回来的事件一条不少。
+     */
+    [Fact]
+    public void ReframeStoredLog_LeavesPackedRowsAlone()
+    {
+        var root = NewRoot();
+        var session = BuildSourceSession();
+        var events = session.SnapshotEvents();
+        using (var persistence = Open(root))
+        {
+            using var handle = persistence.Create(session.Header);
+            handle.Append(events);
+            handle.Flush();
+            handle.Close();
+            Assert.False(persistence.NeedsReframe(session.Header.Id), "正常写入的库不该被判为需要收拾");
+            Assert.False(persistence.TryReframeStoredLog(session.Header.Id), "没有碎帧时收拾应当是 no-op");
+        }
+        using (var reopened = Open(root))
+        {
+            using var reader = reopened.Open(session.Header.Id, SessionAccess.Read);
+            AssertEventsEqual(events, reader.Read());
+        }
     }
 }
 

@@ -50,7 +50,7 @@ public sealed class TuiHistoryAcceptanceTests
      * 语料下限: 至少这么多份会话的跳转数 ≥ {@link MultiJumpThreshold}。
      *
      * 为什么要这条: 跳转数等于"该会话里仍在时间线上的用户消息数", 它由数据决定 ——
-     * 只有一个回合的会话(实测 1043711 条事件的那种, turn/start=1)只有 1 条真实用户消息;
+     * 只有一个回合的会话(事件极多但 turn/start=1 的那种)只有 1 条真实用户消息;
      * 被回退到开头的会话(revert 目标 5087、回退事件在 887079)也只有 1 条。
      * 那样的会话"1 次跳转"是对的, 但如果整个语料都退化成这种, 验收就什么都没压到。
      */
@@ -79,6 +79,9 @@ public sealed class TuiHistoryAcceptanceTests
         {
             try
             {
+                await Console.Out.WriteLineAsync(
+                    $"pick {pick.Id} ({pick.Megabytes}MB) turns={pick.Turns}",
+                    TestContext.Current.CancellationToken);
                 var row = await ValidateAsync(root, pick, random);
                 if (row is null)
                 {
@@ -142,25 +145,28 @@ public sealed class TuiHistoryAcceptanceTests
             Assert.True(agent.Session.ResidentFrom > 0,
                 $"{pick.Id}: {eventsTotal} 条事件必须窗口化恢复, 实际 residentFrom={agent.Session.ResidentFrom}");
 
-        // ---- 1) 打开后一直滚到顶: 必须真的到顶, 且视口不被甩到底部 ----
+        // ---- 1) 一次补页到顶: 补完必须真的到顶(#0), 且视口不被甩到底部 ----
         using var chat = new ChatWindow(windowed.App.Ctx, agent, windowed.App.Home);
         var pane = chat.InputPane;
         Draw(chat);
         var topCheck = Stopwatch.StartNew();
+        // 这里压的是"整段补到顶"( /timestamp 跳转与"补到日志开头"用的同一个原语);
+        // 逐屏按键走到顶由 `TuiHistoryScrollToEndsTests` 覆盖(那是用户真按 PageUp 的路径, 成本随数据线性增长)。
         var steps = 0;
-        while (pane.HasOlderHistory && steps < 400)
+        if (pane.HasOlderHistory)
         {
-            var before = pane.ScrollOffset;
             pane.ScrollOffset = 0;
             Draw(chat);
-            pane.HandleMouseWheel(120);
-            Draw(chat);
-            steps += 1;
-            Assert.False(pane.StickToBottom, $"{pick.Id}: 第 {steps} 次补页把视口甩回了底部(之前 {before})");
+            Assert.True(pane.LoadOlderHistoryTo(0), $"{pick.Id}: 一次的整段补页没有接上更早的历史");
+            steps = 1;
+            // 补完当场就是到顶: 再画一帧会把这个只增的行缓冲重新收窄成"视口所在的那一页"
+            // (见 ChatPaneOlderHistoryTests), 那时"前面还有历史"重新成立 —— 那是窗口语义, 不是没补到。
+            Assert.Equal(0, pane.ReplayFrom);
+            Assert.False(pane.StickToBottom, $"{pick.Id}: 补页把视口甩回了底部");
             Assert.Null(pane.OlderHistoryStatusText);
+            Draw(chat);
         }
         topCheck.Stop();
-        Assert.False(pane.HasOlderHistory, $"{pick.Id}: 补了 {steps} 次仍未到顶");
         Assert.NotEmpty(pane.SnapshotLines());
 
         var events = agent.Session.Seq;
@@ -169,10 +175,10 @@ public sealed class TuiHistoryAcceptanceTests
         Assert.True(pane.HistoryIndexComplete, $"{pick.Id}: 到了顶部, 时间线索引却没覆盖整段");
 
         // ---- 2) 从顶滚回底: 必须恢复贴底 ----
-        // PageDown 一次滚 10 行, 所以次数要按当前转录的实际行数算(折行后有几万行),
+        // PageDown 一次翻一屏(转录视口的高度), 所以次数按"行数 / 一屏"算(折行后有几万行),
         // 固定次数会把"还没滚到底"误判成"回不到末尾"。
         var linesToCover = pane.Renderer.LineCount + 1;
-        for (var attempt = 0; attempt < (linesToCover / 10) + 100 && !pane.StickToBottom; attempt += 1)
+        for (var attempt = 0; attempt < (linesToCover / pane.PageRows) + 100 && !pane.StickToBottom; attempt += 1)
         {
             pane.HandleKey(new ConsoleKeyInfo('\0', ConsoleKey.PageDown, false, false, false));
             Draw(chat);
@@ -222,6 +228,10 @@ public sealed class TuiHistoryAcceptanceTests
                 + $" stick={freshPane.StickToBottom}"
                 + $" status=\"{freshPane.OlderHistoryStatusText}\""
                 + (said is null ? "" : $" said=\"{Truncate(said.Trim(), 160)}\""));
+            // 逐条打出来: 一次会话几十次跳转, 等到最后才看失败原因就没法定位是哪一种。
+            await Console.Out.WriteLineAsync($"  miss #{seq}: {failureDetails.ToString().TrimEnd().Split('\n')[^1]}"
+                + $" lines=[{Truncate(string.Join(" ⏎ ", lines.Take(4)), 300)}]"
+                + $" window=[{freshPane.ReplayFrom},{freshPane.BlockTo}) offset={freshPane.ScrollOffset}/{freshPane.Renderer.LineCount}");
         }
         Assert.True(jumpFailures == 0, $"{pick.Id}: {jumpFailures}/{targets.Count} 次跳转未落到目标\n{failureDetails}");
         // 用户不会为跳一条消息等一分钟: 整批跳转(第一次整段重放 + 其余瞬时)必须在一分钟内跑完。
@@ -245,13 +255,20 @@ public sealed class TuiHistoryAcceptanceTests
             pane.Renderer.Folds.Count,
             steps,
             topCheck.ElapsedMilliseconds,
-            agent.Session.PageFaults,
+            agent.Session.BlockReads,
             freshMessages.Count,
             jumpFailures,
             jumpTotalMs,
             1,
             20261125);
     }
+
+    /**
+     * 一次按键/滚轮最多还要按几次: 每一次要么滚动一屏、要么接上一段(一条用户消息),
+     * 所以"行数 / 一屏 + 用户消息数"就是上界 —— 用它兜住"按键没生效"的死循环, 而不是写死一个次数。
+     */
+    internal static int PressBudget(ChatPane pane)
+        => (pane.Renderer.LineCount / pane.PageRows) + pane.TimelineEntries.Count + 2;
 
     /**
      * 把窗格的时间线索引补齐到整段: 与 `/timestamp` 打开前那条后台补扫同一条路径
@@ -302,9 +319,11 @@ public sealed class TuiHistoryAcceptanceTests
         return ready();
     }
 
-    /** 语料根: 优先用仓库里的只读副本, 其次本机真实会话。 */
+    /** 语料根: 优先用仓库里的只读副本, 其次本机真实会话; `DSH_TUI_CORPUS` 可把它收窄到几份。 */
     internal static string? CorpusRoot()
     {
+        if (Environment.GetEnvironmentVariable("DSH_TUI_CORPUS") is { Length: > 0 } narrowed && Directory.Exists(narrowed))
+            return narrowed;
         var copy = Path.Combine(TempTree.RepositoryRoot, "artifacts/real-sessions-copy/sessions");
         if (Directory.Exists(copy))
             return copy;
@@ -324,7 +343,7 @@ public sealed class TuiHistoryAcceptanceTests
      * 按**回合数**分层挑, 不是按文件大小。
      *
      * 为什么: 跳转数等于"该会话里仍在时间线上的用户消息数", 而用户消息数由回合数决定。
-     * 实测最会让人误判的情形恰恰是那些"事件极多但只有一个回合"的会话
+     * 最容易让人误判的恰恰是那些"事件极多但只有一个回合"的会话
      * (383MB / 1,043,711 事件 / turn/start=1): 它们体量最大, 按大小挑必然选中, 却只有 1 次跳转。
      * 所以先排出回合数序列, 取最大、次大、中位、以及有内容里最小的一份(短会话不该有补页入口),
      * 其余按回合数从高到低补齐 —— 多回合会话因此总是占多数。
@@ -399,7 +418,7 @@ public sealed class TuiHistoryAcceptanceTests
     }
 
     /** 按磁盘上的原布局复制进隔离 home(目录名即项目键与会话 id, 生产代码自己解析)。 */
-    private static void Seed(HarnessHome home, string root, Pick pick)
+    internal static void Seed(HarnessHome home, string root, Pick pick)
     {
         var source = Path.Combine(root, pick.Project, pick.Id);
         var target = Path.Combine(home.SessionsPath, Path.GetFileName(pick.Project), pick.Id);

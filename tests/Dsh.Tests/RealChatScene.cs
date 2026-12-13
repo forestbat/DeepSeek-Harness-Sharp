@@ -58,9 +58,12 @@ internal sealed class RealChatScene : IAsyncDisposable
     public int MessageCount => ViewModel.Messages.Count;
 
     public static async Task<RealChatScene> CreateAsync(string? sessionId = null, double width = 1280, double height = 800)
+        => await CreateAsync(RealSessionProbe.Locate(sessionId), width, height);
+
+    /** 用指定的真实会话(例如语料副本)搭场景。 */
+    public static async Task<RealChatScene> CreateAsync(RealSessionProbe probe, double width = 1280, double height = 800)
     {
         var ct = TestContext.Current.CancellationToken;
-        var probe = RealSessionProbe.Locate(sessionId);
         var host = await HarnessHostFixture.CreateAsync("rs", ct);
         try
         {

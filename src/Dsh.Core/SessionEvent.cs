@@ -62,7 +62,7 @@ public sealed record SessionEvent
     /**
      * **不持有明文**的信封: 序号/类型/时刻现成, 负载等真正访问时由 `source` 按序号取回。
      *
-     * 全量打开走这条: 一百万条事件因此不把整份解压后的明文一起留在内存里(实测那占常驻的 75%),
+     * 全量打开走这条: 一百万条事件因此不把整份解压后的明文一起留在内存里(明文占常驻内存的大头),
      * 代价是访问一条老事件的负载要解压它所在的那一帧 —— 而打开会话时会被访问的只有视口里几十条。
      */
     [SetsRequiredMembers]
@@ -177,7 +177,7 @@ public sealed record SessionEvent
      * 这条事件的负载是不是 `T`: **先比 `Type` 再取 `Data`**。
      *
      * 负载惰性回读时, `sessionEvent.Data is TPayload` 会为每条事件解一次压+解一次码;
-     * 真实语料里九成以上是 `safety/decision`, 沿百万条扫一遍就是几十秒(实测打开会话因此慢 20s+)。
+     * 真实语料里九成以上是 `safety/decision`, 沿百万条扫一遍就是几十秒(打开会话因此慢几十秒)。
      * 用这个判据的调用方不必自己记住"先看类型"这件事。
      */
     public bool Is<T>(out T payload) where T : SessionEventPayload
@@ -391,7 +391,7 @@ public static class SessionEventCodec
             return registration.Reader(data, options);
         // 本 harness 不认识的类型一律按**不透明记录**保留, 不再按 ignorable 标记决定读不读得下来:
         // 丢掉它们会逼着读侧重排序号, 而序号一重排, sourceEventSeqs 与 surfaceOp.start 指向的节点就全错位
-        // (实测让尾窗一路退到文件开头, resume 从 0.3 s 变 3 s)。原样保留则序号与指向关系都成立。
+        // (会让尾窗一路退到文件开头, resume 慢一个数量级)。原样保留则序号与指向关系都成立。
         _ = ignorable;
         return new UnknownSessionEventPayload(type, data.Clone());
     }

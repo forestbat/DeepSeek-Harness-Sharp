@@ -137,6 +137,7 @@ public abstract record SubagentListEntry
         public required string Mode { get; init; }
         public string? Label { get; init; }
         public bool HasChildren { get; init; }
+        public long CreatedAt { get; init; }
     }
 
     public sealed record Diagnostic : SubagentListEntry

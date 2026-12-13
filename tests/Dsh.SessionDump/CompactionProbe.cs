@@ -52,7 +52,7 @@ internal static class CompactionProbe
     {
         using var persistence = new JsonlSessionPersistence(root);
         var snapshot = persistence.Stat(id) ?? throw new InvalidOperationException("no header");
-        var window = persistence.TryOpenWindow(id, tailEvents);
+        var window = persistence.TryOpenWindow(id);
         var cached = persistence.TryLoadSurfaceFold(id);
         var session = window is { } opened
             ? Session.FromWindow(id, opened, snapshot.Header, snapshot.InheritedEventCount, cached)
@@ -122,7 +122,7 @@ internal static class CompactionProbe
     private static void Diagnose(string root, SessionId id, int tailEvents)
     {
         using var persistence = new JsonlSessionPersistence(root, warn: message => Console.WriteLine($"  warn: {message}"));
-        var window = persistence.TryOpenWindow(id, tailEvents);
+        var window = persistence.TryOpenWindow(id);
         if (window is not { } opened)
         {
             Console.WriteLine("  window: declined (whole log)");

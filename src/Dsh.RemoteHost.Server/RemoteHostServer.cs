@@ -13,14 +13,15 @@ namespace Dsh.RemoteHost;
  * 服务端选项。
  * HiddenCapabilities 用于"能力已实现但暂不通告"的场景(滚动升级期间的老客户端兼容), 方法本身照常可用。
  *
- * SnapshotPageBytes 是**服务端**一页历史的字节预算(客户端请求里的 MaxBytes 只能更小): 一页装不下就截断,
- * 由客户端按序号续页。它不是协议常量而是宿主策略, 因此可以按部署/传输方式调小(例如走浏览器的中继),
- * 也便于用例在很小的数据上复现"一页被截断"。
+ * SnapshotPageBytes 是**宿主**给事件快照页设的字节上限(为 null 表示不按字节切, 由请求自己声明):
+ * 一页装不下就截断, 由客户端按序号续页。它不是协议常量而是宿主策略, 因此可以按部署/传输方式调小
+ * (例如走浏览器的中继), 也便于用例在很小的数据上复现"一页被截断"。按字节取日志的那条路
+ * (`LogChunkCapability`)不受它约束: 段的大小由客户端当场算。
  */
 public sealed record RemoteHostServerOptions(
     string? Token = null,
     IReadOnlyList<string>? HiddenCapabilities = null,
-    int SnapshotPageBytes = HostProtocol.SnapshotPageBytes,
+    int? SnapshotPageBytes = null,
     /** 让客户端请求宿主退出(重启宿主用); 为 null 表示这个宿主不提供该动作。 */
     Action? RequestShutdown = null);
 
@@ -49,8 +50,17 @@ public sealed class RemoteHostServer(
     /** 非回环监听必须先有 token; 监听器用它拒绝"裸端口直接暴露全部能力"。 */
     public bool HasToken => Token is { Length: > 0 };
 
-    /** 一页历史的服务端字节预算(客户端请求里的 MaxBytes 只能更小)。 */
-    internal int PageBudget => options.SnapshotPageBytes;
+    /**
+     * 一页事件快照的字节预算: 请求声明的优先, 宿主选项只是部署侧的兜底上限; 两者都没有就不按字节切。
+     * 只有事件快照这条路需要它 —— 按字节取日志时"一段多大"由客户端按总字节与并行度算, 不经过宿主。
+     */
+    private int PageBudget(int requested)
+    {
+        var host = options.SnapshotPageBytes is > 0 and var limit ? limit : 0;
+        if (requested <= 0)
+            return host;
+        return host > 0 ? Math.Min(requested, host) : requested;
+    }
 
     /** Capabilities describe the services this backend actually supplies, not protocol knowledge. */
     private readonly IReadOnlyList<string> _capabilities = Hidden(CapabilitiesOf(backend, options), options.HiddenCapabilities);
@@ -81,6 +91,7 @@ public sealed class RemoteHostServer(
         if (backend.Share is not null) capabilities.Add(HostShareProtocol.Capability);
         if (backend.Software is not null) capabilities.Add(SoftwareProtocol.Capability);
         if (backend.Session is IRemoteLogSliceBackend) capabilities.Add(HostProtocol.LogSliceCapability);
+        if (backend.Session is IRemoteLogChunkBackend) capabilities.Add(HostProtocol.LogChunkCapability);
         if (options.RequestShutdown is not null) capabilities.Add(HostProtocol.LifecycleCapability);
         return capabilities;
     }
@@ -92,9 +103,12 @@ public sealed class RemoteHostServer(
         var connection = new Connection(this, $"c{Interlocked.Increment(ref _connectionSequence)}", pumps.Token, connectionCts);
         try
         {
-            using (var channel = JsonRpcChannel.Serve(duplex, HostRpcFormatter.CreateJson(EditorProtocolJsonContext.Default),
-                contracts: [new(RpcTargetMetadata.FromShape<IHostRpc>(), connection), ..connection.CreateTargets()], methods: connection.EditorMethods()))
+            await using (var link = await MultiplexedRpcLink.AcceptAsync(duplex, HostRpcFormatter.CreateJson(EditorProtocolJsonContext.Default),
+                contracts: [new(RpcTargetMetadata.FromShape<IHostRpc>(), connection), ..connection.CreateTargets()], methods: connection.EditorMethods(), cancellationToken)
+                .ConfigureAwait(false))
             {
+                var channel = link.Channel;
+                connection.AttachLink(link);
                 connection.AttachPush(channel.AttachGenerated<IHostPush>());
                 connection.AttachEditorChannel(channel);
                 // 注册路由后立刻开始服务, 会话快照等自己的域慢慢取, 不占住读循环。
@@ -165,6 +179,8 @@ public sealed class RemoteHostServer(
         private HostEditorMethods? _editor;
         private HostPaneMethods? _panes;
         private IHostPush? _push;
+        private MultiplexedRpcLink? _link;
+        private IReadOnlyList<string> _capabilities = server.Capabilities;
     
         private PendingResolver Resolver => new(_clientName ?? id, id);
 
@@ -172,6 +188,15 @@ public sealed class RemoteHostServer(
         public HostUploads Uploads { get; } = new();
 
         public void AttachPush(IHostPush push) => _push = push;
+
+        /**
+         * 这条连接立在多路复用流上时, 才通告"字节走通道"的能力 —— 走过浏览器中继的连接转的是 JSON-RPC 文本帧, 没有通道。
+         */
+        public void AttachLink(MultiplexedRpcLink link)
+        {
+            _link = link;
+            _capabilities = [.. server.Capabilities, HostProtocol.LogChunkChannelCapability];
+        }
 
         /** 反向调用的代理要等连接建好才能取, 所以域在第一次真正用到时才去读它。 */
         public void AttachEditorChannel(JsonRpcChannel channel) => _editor?.AttachChannel(channel);
@@ -297,11 +322,11 @@ public sealed class RemoteHostServer(
         {
             var versionOk = request.ProtocolVersion == HostProtocol.Version;
             if (!versionOk)
-                return new HostHelloResponse(false, HostProtocol.Version, HostProtocol.ReleaseVersion, $"protocol version mismatch: client {request.ProtocolVersion}, host {HostProtocol.Version}", server.Capabilities, id);
+                return new HostHelloResponse(false, HostProtocol.Version, HostProtocol.ReleaseVersion, $"protocol version mismatch: client {request.ProtocolVersion}, host {HostProtocol.Version}", _capabilities, id);
             if (request.ShareAuth is { } shareAuth)
             {
                 var mismatch = TryAuthenticateShareScope(shareAuth, request.ClientName);
-                return new HostHelloResponse(mismatch is null, HostProtocol.Version, HostProtocol.ReleaseVersion, mismatch, server.Capabilities, id,
+                return new HostHelloResponse(mismatch is null, HostProtocol.Version, HostProtocol.ReleaseVersion, mismatch, _capabilities, id,
                     ShareScoped: mismatch is null);
             }
             var token = server.Token;
@@ -310,7 +335,7 @@ public sealed class RemoteHostServer(
                     && CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(presented), Encoding.UTF8.GetBytes(token)));
             if (tokenOk)
                 await AuthenticateAsync(request.ClientName).ConfigureAwait(false);
-            return new HostHelloResponse(tokenOk, HostProtocol.Version, HostProtocol.ReleaseVersion, tokenOk ? null : "invalid token", server.Capabilities, id);
+            return new HostHelloResponse(tokenOk, HostProtocol.Version, HostProtocol.ReleaseVersion, tokenOk ? null : "invalid token", _capabilities, id);
         }
 
         private string? TryAuthenticateShareScope(HostShareHelloAuth auth, string? clientName)
@@ -458,8 +483,44 @@ public sealed class RemoteHostServer(
             return RemoteSnapshotPage.Slice(
                 snapshot,
                 request.FromEvent,
-                Math.Min(request.MaxBytes, server.PageBudget),
+                server.PageBudget(request.MaxBytes),
                 request.MaxEvents);
+        }
+
+        /** 日志字节区间: 只是把字节偏移交给后端按帧切, 不做任何物化/序列化。 */
+        public async Task<RemoteLogChunk> GetSessionLogChunkAsync(RemoteLogChunkRequest request, CancellationToken cancellationToken)
+        {
+            _ = await AuthorizeSessionAsync(request.SessionId, cancellationToken).ConfigureAwait(false);
+            if (Backend.Session is not IRemoteLogChunkBackend chunks)
+                throw new InvalidOperationException($"session history is not served as byte ranges: {request.SessionId}");
+            var chunk = await chunks.GetSessionLogChunkAsync(request.SessionId, request.FromByte, request.MaxBytes, cancellationToken).ConfigureAwait(false);
+            return _link is { } link && request.ChannelName is { Length: > 0 } name
+                ? HandoffToChannel(link, name, chunk)
+                : chunk;
+        }
+
+        /**
+         * 把字节改道到二进制通道: 应答里只留元数据, 字节由后台任务写进同名通道。
+         * 写不能在应答之前完成 —— 客户端要等应答拿到通道名才去接受通道, 同步写会把双方一起卡住。
+         */
+        private RemoteLogChunk HandoffToChannel(MultiplexedRpcLink link, string name, RemoteLogChunk chunk)
+        {
+            var bytes = chunk.Bytes;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var channel = await link.OfferDataChannelAsync(name, lifetime).ConfigureAwait(false);
+                    await channel.Output.WriteAsync(bytes, lifetime).ConfigureAwait(false);
+                    await channel.Output.CompleteAsync().ConfigureAwait(false);
+                }
+                catch (Exception error) when (error is not OperationCanceledException)
+                {
+                    // 对端不再读这条通道(会话关了/请求被取消): 字节没人要, 不是错误。
+                    _ = error;
+                }
+            }, lifetime);
+            return chunk with { Bytes = [], ChannelName = name };
         }
 
         /** 日志字节切片: 只是把范围交给后端按帧切字节, 不做任何物化/序列化。 */

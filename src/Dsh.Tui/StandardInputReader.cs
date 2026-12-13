@@ -154,7 +154,7 @@ internal sealed class StandardInputReader : ITerminalInputSource
             // 先整条识别鼠标报文: 报文里的字节一个都不许落成"键入文本", 认出来的还原成鼠标事件。
             var rest = _mouse.Push(buffer.AsSpan(0, read), _mouseEvents);
             foreach (var mouse in _mouseEvents)
-                Publish(TerminalInputEvent.FromMouse(FromPtyMouse(mouse)));
+                Publish(TerminalInputEvent.FromMouse(MapMouse(mouse)));
             _mouseEvents.Clear();
             if (rest.Length > 0)
                 _parser.Append(rest);
@@ -163,15 +163,33 @@ internal sealed class StandardInputReader : ITerminalInputSource
         }
     }
 
-    /** Win32 位域 → 界面事件: 低 16 位是按键状态(bit0 左键), MOUSE_MOVED 表示拖动。 */
-    private static TerminalMouseEvent FromPtyMouse(PtyMouseEvent mouse)
+    /**
+     * Win32 位域 → 界面事件: 低 16 位是按键状态(bit0 左键), MOUSE_MOVED 表示拖动。
+     *
+     * 滚轮单独走一条: 报文里"滚了"放在高 16 位(带符号增量), 低 16 位是 0 —— 直接按按键状态翻译就成了
+     * "左键按下", 滚一下等于在指针处点一下(正文里表现为完全没滚动)。
+     */
+    internal static TerminalMouseEvent MapMouse(PtyMouseEvent mouse)
     {
+        if ((mouse.EventFlags & MouseWheeledFlag) != 0)
+        {
+            var delta = (short)(mouse.ButtonState >> 16);
+            return new TerminalMouseEvent(mouse.X, mouse.Y, delta >= 0 ? WheelUpButton : WheelDownButton, true);
+        }
+
         var button = (int)(mouse.ButtonState & 0xFFFF);
         return new TerminalMouseEvent(mouse.X, mouse.Y, button & 0x0F, Pressed: button != 0, IsMove: (mouse.EventFlags & MouseMovedFlag) != 0);
     }
 
-    /** Win32 MOUSE_EVENT_FLAGS 里的 MOUSE_MOVED。 */
+    /** Win32 MOUSE_EVENT_FLAGS 里的 MOUSE_MOVED / MOUSE_WHEELED。 */
     private const uint MouseMovedFlag = 0x0001;
+
+    private const uint MouseWheeledFlag = 0x0004;
+
+    /** SGR 报文里滚轮的按钮号(与终端编码一致: 64 上 / 65 下)。 */
+    private const int WheelUpButton = 64;
+
+    private const int WheelDownButton = 65;
 
     /** 孤立 ESC 在读超时后当按键交出: 那说明后续字节没有跟上, 用户按的就是 Esc。 */
     private void FlushPendingEscape()

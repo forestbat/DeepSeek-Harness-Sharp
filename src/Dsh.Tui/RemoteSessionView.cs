@@ -1,21 +1,27 @@
+using Dsh.Agent;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Persistence;
 using Dsh.RemoteHost;
+using Dsh.RemoteHost.Client;
 using Dsh.Runtime;
 using Dsh.Workspace;
 
 namespace Dsh.Tui;
 
 /**
- * 远端会话在本进程的投影: 打开时把整段历史**并行**取齐, 之后跳转/滚动全在本地。
+ * 远端会话在本进程的投影: 打开时只搬**压缩字节**与索引, 事件按需解。
  *
- * 与 GUI 的 `HostChatSession` 是同一条路径、同一套判据: 历史按页并发取(4 路、一页 2 万条),
- * 事件常驻内存而消息不物化 —— 窗格要渲染多少行由它自己回放多少, 与"历史取了几页"无关。
+ * 与 GUI 的 `HostChatSession` 是同一条路径、同一套判据: 整段历史由 `RemoteHistoryLoader` 按字节区间并发取回
+ * (段数 = 本机核数, 段大小 = 总字节 / 段数), 交给 `SessionEventLog` 建索引 —— 条数、序号、时刻来自帧信封,
+ * 一条负载都不建。`Session` 以**窗口化**方式打开(常驻尾窗 + 前缀按页读), 于是打开百万条会话的成本
+ * 不再随历史长度线性增长: 视口要渲染哪几十条, 就解哪几十条。
+ *
+ * 为什么不再整段物化: 整段物化的解析与常驻内存都与历史长度成正比, 而用户真正看到的是视口里那几十条。
  *
  * 为什么不按需取页: `/timestamp jump` 到一条很早的消息时, 按需分页要把中间整段搬回来(百万条会话
- * 是几百个往返, 实测几十秒), 而"跳转要立刻到位"是用户最基本的期待。整段取齐是一次性的代价
- * (与 GUI 打开同一个量级), 换来之后任何一条消息的跳转都是本地滚动。
+ * 是几百个往返)。这里取的是**整段字节**(压缩后只有十几 MB)与索引, 之后的跳转/滚动全在本地解压,
+ * 不再有往返。
  *
  * 视图把 `Session` 登记进本进程的 `SessionStore`, 于是宿主推来的事件会照常变成 `SessionEventNotification`,
  * 窗格按"看见过的事件"渲染的那条路不用为远端单独写一遍(与本地会话同一条链路)。
@@ -23,12 +29,6 @@ namespace Dsh.Tui;
  */
 internal sealed class RemoteSessionView : IDisposable
 {
-    /** 一次取多少条: 与 GUI 的 `HistoryPageEvents` 同一个单价。 */
-    private const int PageEvents = HostProtocol.HistoryPageEvents;
-
-    /** 同时在飞的取页请求数: 按本机 CPU 数给(见 `HostProtocol.HistoryPageParallelism`)。 */
-    private static readonly int PageFetchParallelism = HostProtocol.HistoryPageParallelism;
-
     private readonly IWorkspaceHost _host;
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Lock _gate = new();
@@ -54,20 +54,72 @@ internal sealed class RemoteSessionView : IDisposable
         string sessionId,
         CancellationToken cancellationToken)
     {
-        var snapshot = await LoadWholeHistoryAsync(host, sessionId, cancellationToken).ConfigureAwait(false);
+        var (window, header) = await LoadWindowAsync(host, sessionId, cancellationToken).ConfigureAwait(false);
         // 镜像不补 `session/end-seed`: 那一条会在宿主的号段上凭空多占一个, 之后同号事件全被序号守卫丢掉。
-        var session = Session.FromRestore(
-            SessionId.Create(sessionId), snapshot.Events, snapshot.Header, inheritedEventCount: 0, sealSeed: false);
+        var session = Session.FromWindow(
+            SessionId.Create(sessionId), window, header, inheritedEventCount: 0, sealSeed: false, isMirror: true);
         var store = ctx.Get<SessionStore>(SessionStore.ServiceName, false);
         var view = new RemoteSessionView(host, session, store?.TryEnter(session));
-        _ = Task.Run(() => view.PumpAsync(snapshot.TotalEventCount));
+        _ = Task.Run(() => view.PumpAsync(window.TotalEvents));
         return view;
     }
 
     /**
-     * 整段历史, 一次取齐: 优先日志字节切片(与 GUI 同一个 `RemoteHistoryLoader`), 取不到才退回事件快照。
+     * 打开窗口: 优先"压缩字节 + 按页读", 走不通才退回整段物化。
      *
-     * 任何一页取不回来都让异常逃出去 —— 半段历史会让"滚动条/时间轴只覆盖一段"且用户不知道少的是哪一段,
+     * 退回的条件都是"这条路给不出整段历史"(老宿主没有按字节取的能力、段不从 #0 起、索引与字节对不上):
+     * 半段历史会让滚动条/时间轴只覆盖一段, 用户还不知道少的是哪一段, 比慢更糟。
+     */
+    private static async Task<(SessionWindow Window, SessionHeader Header)> LoadWindowAsync(
+        IWorkspaceHost host,
+        string sessionId,
+        CancellationToken cancellationToken)
+    {
+        if (host is not RemoteHostClient paged)
+        {
+            var plain = await host.GetSessionSnapshotAsync(sessionId, cancellationToken).ConfigureAwait(false);
+            return (new SessionWindow(0, plain.Events.Count, plain.Events, null), plain.Header);
+        }
+
+        // 表头 + 总条数 + 日志字节数: 只取一条事件的代价, 与历史长度无关。
+        var head = await paged.GetSessionSnapshotRangeAsync(sessionId, 0, 1, cancellationToken).ConfigureAwait(false);
+        if (head.TotalEventCount <= 0)
+            return (new SessionWindow(0, 0, [], null), head.Header);
+        if (await TryOpenPagedAsync(paged, sessionId, head, cancellationToken).ConfigureAwait(false) is { } window)
+            return (window, head.Header);
+        var whole = await LoadWholeHistoryAsync(host, sessionId, cancellationToken).ConfigureAwait(false);
+        return (new SessionWindow(0, whole.Events.Count, whole.Events, null), whole.Header);
+    }
+
+    /** 惰性打开: 索引进 `SessionEventLog`, 常驻尾窗取最近 `SessionRestore.ResumeTailEvents` 条(与本地恢复同一口径)。 */
+    private static async Task<SessionWindow?> TryOpenPagedAsync(
+        RemoteHostClient client,
+        string sessionId,
+        RemoteSessionSnapshot head,
+        CancellationToken cancellationToken)
+    {
+        if (await RemoteHistoryLoader.LoadChunksAsync(client, sessionId, head.LogLength, cancellationToken).ConfigureAwait(false) is not { Count: > 0 } chunks)
+            return null;
+        var slices = chunks
+            .Select(chunk => new RemoteLogSlice(chunk.Bytes, chunk.Header, chunk.FromSeq, chunk.EventCount,
+                chunk.TotalEventCount, chunk.ApprovalPolicy, chunk.ContentHash))
+            .ToList();
+        if (slices[0].FromSeq != 0)
+            return null;
+        var covered = slices[^1].FromSeq + slices[^1].EventCount;
+        if (SessionEventLog.TryFromSlices(slices, covered) is not { } log)
+            return null;
+        var total = head.TotalEventCount;
+        // 常驻 = 最后一帧: 帧是日志里可解/可校验/可重取的最小单位, 一帧就够铺满一屏; 更早的按段翻页。
+        // 不设"常驻多少条"这种策略数 —— 帧有多大由宿主写盘时定, 客户端照单接。
+        var residentFrom = log.StartOfLastFrame();
+        return new SessionWindow(residentFrom, total, log.ReadFrom(residentFrom), log.ReadFrom);
+    }
+
+    /**
+     * 整段历史, 一次取齐: 走 `RemoteHistoryLoader`(按字节区间并发取, 与 GUI 同一条), 取不到才退回事件快照。
+     *
+     * 任何一段取不回来都让异常逃出去 —— 半段历史会让"滚动条/时间轴只覆盖一段"且用户不知道少的是哪一段,
      * 比打不开更难查。
      */
     private static async Task<RemoteSessionSnapshot> LoadWholeHistoryAsync(
@@ -78,31 +130,19 @@ internal sealed class RemoteSessionView : IDisposable
         if (host is not RemoteHostClient paged)
             return await host.GetSessionSnapshotAsync(sessionId, cancellationToken).ConfigureAwait(false);
 
-        var total = await paged.TotalEventCountAsync(sessionId, cancellationToken).ConfigureAwait(false);
+        // 表头 + 总条数 + 日志字节数: 只取一条事件的代价, 与历史长度无关。
+        var head = await paged.GetSessionSnapshotRangeAsync(sessionId, 0, 1, cancellationToken).ConfigureAwait(false);
+        var total = head.TotalEventCount;
         if (total <= 0)
-            return await paged.GetSessionSnapshotRangeAsync(sessionId, 0, 1, cancellationToken).ConfigureAwait(false);
-
-        if (await RemoteHistoryLoader.LoadWholeAsync(paged, sessionId, total, cancellationToken).ConfigureAwait(false) is { } sliced)
+            return head;
+        if (await RemoteHistoryLoader.LoadWholeAsync(paged, sessionId, total, head.LogLength, cancellationToken).ConfigureAwait(false) is { } sliced)
             return sliced;
 
-        var pages = (int)((total + PageEvents - 1) / PageEvents);
-        var fetched = new IReadOnlyList<SessionEvent>?[pages];
-        await Parallel.ForEachAsync(
-            Enumerable.Range(0, pages),
-            new ParallelOptions { MaxDegreeOfParallelism = PageFetchParallelism, CancellationToken = cancellationToken },
-            async (page, token) =>
-            {
-                var from = (long)page * PageEvents;
-                var count = (int)Math.Min(PageEvents, total - from);
-                fetched[page] = (await paged.GetSessionHistoryRangeAsync(sessionId, from, count, token)
-                    .ConfigureAwait(false)).Events;
-            }).ConfigureAwait(false);
-
-        var events = new List<SessionEvent>((int)Math.Min(total, Array.MaxLength));
-        foreach (var page in fetched)
-            events.AddRange(page ?? throw new InvalidDataException("会话历史有一页没有取回来"));
-        var head = await paged.GetSessionSnapshotRangeAsync(sessionId, 0, 1, cancellationToken).ConfigureAwait(false);
-        return head with { Events = events };
+        // 不支持按字节取的老宿主: 一次要 [0, 末尾), 切在哪儿由它的字节预算决定。
+        var whole = await paged.GetSessionHistoryRangeAsync(sessionId, 0, 0, cancellationToken).ConfigureAwait(false);
+        if (whole.Events.Count != total)
+            throw new InvalidDataException($"会话历史只取到 {whole.Events.Count} 条(应有 {total} 条)");
+        return whole with { LogLength = head.LogLength, LogRevision = head.LogRevision };
     }
 
     /** 实时事件: 逐条追加到本地投影; 序号出现空洞说明与宿主错位, 丢掉那几条等下次重开。 */

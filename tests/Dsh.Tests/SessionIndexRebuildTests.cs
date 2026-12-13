@@ -42,7 +42,7 @@ public sealed class SessionIndexRebuildTests : IDisposable
         // 换一个进程内的新实例(与"下一次打开"等价): 有了索引就走窗口化。
         var warnings = new List<string>();
         using var reopened = new JsonlSessionPersistence(root, warn: warnings.Add);
-        var window = reopened.TryOpenWindow(header.Id, TailEvents);
+        var window = reopened.TryOpenWindow(header.Id);
         Assert.True(window is not null, $"索引重建之后仍然打不开窗口: {string.Join("; ", warnings)}");
         var paged = window.GetValueOrDefault();
         Assert.True(paged.ResidentFrom > 0);
@@ -124,7 +124,7 @@ public sealed class SessionIndexRebuildTests : IDisposable
     private const int FrameBytes = 64 * 1024;
 
     private static readonly JsonlWriteBatch SmallFrames =
-        new(JsonlWriteBatch.DefaultMaxEvents, JsonlWriteBatch.DefaultInterval) { MaxPlaintextBytes = FrameBytes };
+        new(int.MaxValue, JsonlWriteBatch.DefaultInterval) { MaxPlaintextBytes = FrameBytes };
 
     private static SessionEvent NewEvent(int seq) => new()
     {

@@ -110,7 +110,7 @@ public sealed class SessionOpenCorpusBenchTests
     private static (Session Session, bool CheckpointHit) RestoreSession(ISessionPersistence persistence, SessionId id, ISessionHandle handle)
     {
         var adopted = persistence.TryLoadSurfaceFold(id);
-        if (adopted is not null && persistence.TryOpenWindow(id, ResumeTailEvents) is { } paged)
+        if (adopted is not null && persistence.TryOpenWindow(id) is { } paged)
         {
             // 中断收尾只看尾部; 第二个参数是"传入列表内的偏移", 窗口会话要按 (inherited - ResidentFrom) 跳过 fork 冻结前缀。
             var closers = SessionRepair.InterruptedTurnClosers(

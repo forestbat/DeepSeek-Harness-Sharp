@@ -23,6 +23,10 @@ internal sealed class LspToolSession : IDisposable
 
     private readonly ConcurrentDictionary<string, Entry> _workspaces = new(StringComparer.OrdinalIgnoreCase);
     private readonly LspProviderRegistry? _providers;
+    private readonly ConcurrentQueue<string> _promotedBeforeWarmup = new();
+    private readonly Lock _warmupGate = new();
+    private LspWarmup? _warmup;
+    private int _disposed;
 
     private sealed class Entry(LspWorkspace workspace)
     {
@@ -49,12 +53,54 @@ internal sealed class LspToolSession : IDisposable
     public (LspWorkspace Workspace, string Root) Resolve(JsonElement args, LspToolCall call)
     {
         var root = call.Root(args);
+        return (WorkspaceFor(root), root);
+    }
+
+    /** 按工作区根取缓存的容器: 预热与工具调用必须落在同一个实例上, 否则会起第二份服务器进程。 */
+    public LspWorkspace WorkspaceFor(string root)
+    {
         // 缓存键带 provider 版本, 但工作区根必须是纯目录: 把键当根会让服务器的工作目录带 "|0" 后缀。
         var key = $"{root}|{_providers?.Version ?? 0}";
         var entry = _workspaces.GetOrAdd(key, static (_, state) => new Entry(Create(state.Root, state.Providers)), (Root: root, Providers: _providers));
         entry.Touch();
         EvictIdle(key);
-        return (entry.Workspace, root);
+        // 真实请求给出真正的项目根: 到这里才可能知道该预热谁。
+        StartWarmup(root);
+        return entry.Workspace;
+    }
+
+    /** 真实调用命中的语言插到预热队首; 预热还没起来时先记着, 起来后立刻补上。 */
+    public void Promote(string language)
+    {
+        if (string.Equals(language, "unknown", StringComparison.OrdinalIgnoreCase))
+            return;
+        if (Volatile.Read(ref _warmup) is { } warmup)
+            warmup.Promote(language);
+        else
+            _promotedBeforeWarmup.Enqueue(language);
+    }
+
+    /** 端点起来或首个请求给出根时开始预热: 首个请求要付的会话冷启动成本在这里提前付掉。 */
+    public void StartWarmup(string root)
+    {
+        if (Volatile.Read(ref _warmup) is not null)
+            return;
+        lock (_warmupGate)
+        {
+            if (_warmup is not null || Volatile.Read(ref _disposed) != 0)
+                return;
+            _warmup = LspWarmup.Start(this, root);
+            if (_warmup is null)
+                return;
+            while (_promotedBeforeWarmup.TryDequeue(out var language))
+                _warmup.Promote(language);
+        }
+    }
+
+    public async Task WarmAsync(string root, string languageId, CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        await WorkspaceFor(root).WarmAsync(languageId, cancellationToken).ConfigureAwait(false);
     }
 
     private static LspWorkspace Create(string root, LspProviderRegistry? providers)
@@ -137,6 +183,9 @@ internal sealed class LspToolSession : IDisposable
     }
     public void Dispose()
     {
+        Interlocked.Exchange(ref _disposed, 1);
+        _warmup?.Dispose();
+        _warmup = null;
         if (_providers is not null)
             _providers.Changed -= Reset;
         Reset();

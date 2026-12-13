@@ -53,7 +53,7 @@ public sealed class RuntimeContextProjection : IDisposable
         // 只看常驻尾窗: 窗口化恢复的会话往前扫到 seq 0 等于把整份日志按页读回来。尾窗里没有就等于"这次进程没有留过快照"。
         for (var index = session.Seq - 1; index >= session.ResidentFrom; index--)
         {
-            // 先按类型筛: 全驻留的百万条会话上"每条取一次 Data"就是把整份日志解压一遍(实测 36s)。
+            // 先按类型筛: 全驻留的百万条会话上"每条取一次 Data"就是把整份日志解压一遍(一次几十秒)。
             if (session.EventAt(index) is not { } candidate || !candidate.Is<UserMessagePayload>(out var userMessage))
                 continue;
             if (!IsOwned(userMessage.Message))

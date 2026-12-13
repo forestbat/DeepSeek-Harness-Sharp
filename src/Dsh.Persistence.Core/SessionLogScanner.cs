@@ -165,7 +165,7 @@ internal sealed class SessionLogScanner
      *
      * 条数按帧返回: 重建帧索引要的就是它, 从前是"喂一帧、问一次 Checkpoint"。
      * 逐帧的结果缓冲按**字节预算**分块, 不按帧: 一条事件一帧的日志有上百万帧,
-     * 每帧一个 List 就是上百万个对象(实测让 383MB 那份多出 30% 的分配)。
+     * 每帧一个 List 就是上百万个对象(分配量会明显抬高)。
      */
     public int[] WriteFrames(IReadOnlyList<ReadOnlyMemory<byte>> frames)
     {
