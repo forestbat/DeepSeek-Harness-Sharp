@@ -79,6 +79,7 @@ public static class LspMcpServer
             throw;
         }
 
+        surface.StartWarmup(workingDirectory);
         return new Endpoint(listener, surface, workingDirectory);
     }
 

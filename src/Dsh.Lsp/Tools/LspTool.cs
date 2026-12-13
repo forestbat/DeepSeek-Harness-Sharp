@@ -28,8 +28,11 @@ public readonly record struct LspToolCall(string WorkingDirectory, CancellationT
         => Path.GetFullPath(LspJson.String(args, "root") ?? WorkingDirectory);
 
     public string Resolve(JsonElement args, string name)
-    {
-        var value = LspJson.String(args, name) ?? throw new ArgumentException($"{name} is required");
-        return Path.GetFullPath(Path.IsPathRooted(value) ? value : Path.Combine(Root(args), value));
-    }
+        => ResolveOptional(args, name) ?? throw new ArgumentException($"{name} is required");
+
+    /** 可选锚点: 没给就返回 null; 相对路径按 root 展开。 */
+    public string? ResolveOptional(JsonElement args, string name)
+        => LspJson.String(args, name) is { Length: > 0 } value
+            ? Path.GetFullPath(Path.IsPathRooted(value) ? value : Path.Combine(Root(args), value))
+            : null;
 }
