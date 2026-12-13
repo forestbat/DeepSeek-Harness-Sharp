@@ -55,7 +55,7 @@ public sealed class Inbox : IDisposable
         _nextTurn.Clear();
         _nextStep.Clear();
         _attributions.Clear();
-        // 收件箱只关心"现在还有什么没被取走"。窗口化恢复的会话里, 前缀要按页读回来(383MB 会话实测 24s),
+        // 收件箱只关心"现在还有什么没被取走"。窗口化恢复的会话里, 前缀要按页读回来(大会话要几十秒),
         // 所以只重放常驻段; 那时指向窗口之前的 splice 无从校验 —— 放不进当前列表就跳过, 那不是日志损坏。
         var windowed = _session.ResidentFrom > 0;
         var revertedRanges = _session.RevertedRanges;
@@ -63,7 +63,7 @@ public sealed class Inbox : IDisposable
         foreach (var sessionEvent in _session.SnapshotEvents(from))
         {
             // 先看类型再取负载: 负载是惰性回读的, 全驻留的百万条会话上"每条取一次 Data"
-            // 就是每条解一次压+解一次码 —— 实测把每次 agent 构造(打开会话必经)拖到 21s。
+            // 就是每条解一次压+解一次码 —— 每条都要解一次压+解一次码, 而那是构造 agent(打开会话必经)的一部分。
             if (sessionEvent.Type != SessionEventTypes.AgentInboxSpliced)
                 continue;
             // 回退只追加: 被回退区间里的 splice 已经不生效, 跳过后面的清理才不会把撤回的那条又摆回来。

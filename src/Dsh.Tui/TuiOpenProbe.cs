@@ -52,8 +52,8 @@ internal sealed class TuiOpenProbe(string sessionId)
     {
         Reported = $"tui open: id={sessionId} viewport_ms={_viewportMs} firstPaint_ms={_firstPaintMs}"
             + $" interactive_ms={_interactiveMs} stall_ms={_maxStallMs} events={session.Seq}"
-            + $" residentFrom={session.ResidentFrom} page_faults={session.PageFaults}"
-            + $" page_distinct={session.PageFaultDistinct}";
+            + $" residentFrom={session.ResidentFrom} page_faults={session.BlockReads}"
+            + $" page_distinct={session.BlockDistinct}";
         return Reported;
     }
 

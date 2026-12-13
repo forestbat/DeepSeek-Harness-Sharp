@@ -1,8 +1,8 @@
 using Avalonia.Threading;
 using Dsh.Core;
+using Dsh.RemoteHost.Client;
 using Dsh.Interaction;
 using Dsh.Llm;
-using Dsh.Persistence;
 using Dsh.RemoteHost;
 
 namespace Dsh.Gui.Services;
@@ -197,11 +197,10 @@ public sealed class HostChatSession : IDisposable
         var total = head.TotalEventCount;
         if (await TryRestoreAsync(paged, machine, id, head, projections, cancellationToken).ConfigureAwait(false) is { } restored)
             return restored;
-        // 大日志: 只要字节, 不解析。索引来自切片自带的条数, 负载留给折叠按段取。
-        if (paged.Supports(HostProtocol.LogSliceCapability)
-            && await TryOpenPagedAsync(paged, id, total, cancellationToken).ConfigureAwait(false) is { } opened)
+        // 大日志: 只要字节, 不解析。索引来自每段字节自带的条数, 负载留给折叠按段取。
+        if (await TryOpenPagedAsync(paged, id, total, head.LogLength, cancellationToken).ConfigureAwait(false) is { } opened)
             return opened with { Snapshot = opened.Snapshot with { LogLength = head.LogLength, LogRevision = head.LogRevision } };
-        var load = await RemoteHistoryLoader.LoadWholeAsync(paged, id, total, cancellationToken).ConfigureAwait(false) is { } sliced
+        var load = await RemoteHistoryLoader.LoadWholeAsync(paged, id, total, head.LogLength, cancellationToken).ConfigureAwait(false) is { } sliced
             ? await CompleteWithUnflushedTailAsync(paged, id, sliced, total, cancellationToken).ConfigureAwait(false)
             : await LoadWholeHistoryAsync(paged, head, total, cancellationToken).ConfigureAwait(false);
         // 整段取回来的那份没有修订(切片只带事件): 从表头那一页补上, 供下次写缓存用。
@@ -252,7 +251,7 @@ public sealed class HostChatSession : IDisposable
 
     /**
      * 日志字节只覆盖**已经落盘**的前缀: 刚追加、还留在落盘批量里的事件磁盘上还没有。
-     * 只按切片交付就会把最近的几条吞掉(实测: 压缩检查点消息整条消失), 所以缺的尾部按序号从活会话补上。
+     * 只按切片交付就会把最近的几条吞掉(压缩检查点消息会整条消失), 所以缺的尾部按序号从活会话补上。
      */
     private static async Task<HistoryLoad> CompleteWithUnflushedTailAsync(
         RemoteHostClient client,
@@ -275,39 +274,34 @@ public sealed class HostChatSession : IDisposable
             incomplete ?? (events.Count == total ? null : $"会话历史只取到 {events.Count} 条(应有 {total} 条)"));
     }
 
-    /** 一页历史的条数: 只决定一次往返带多少条, 不决定"取多少"。与 TUI 侧共用同一个单价。 */
-    public const int HistoryPageEvents = HostProtocol.HistoryPageEvents;
-
-    /** 投影一次吃多少条: 只决定"边投影边释放"的粒度, 不决定投影结果。 */
-    private const int HistoryBatchEvents = 20_000;
-
-    /** 惰性打开的切片粒度: 一次跳转只需解一页, 所以这一页就是"跳转成本"的单位 —— 页越小跳转越轻, 往返越多。 */
-    private const int LazyPageEvents = 2_000;
-
-    /** 同时在飞的取页请求数: 按本机 CPU 数给(见 `HostProtocol.HistoryPageParallelism`)。 */
-    private static readonly int PageFetchParallelism = HostProtocol.HistoryPageParallelism;
 
 
     /**
-     * 惰性打开: 只把日志切片搬到本地, **不解析**。
+     * 惰性打开: 只把日志字节搬到本地, **不解析**。
      *
-     * 索引由切片自带的 `FromSeq` / `EventCount`(宿主切帧时算出来的)直接拼出来, 于是打开的成本是
+     * 字节按"总字节 ÷ 本机核数"分成几段并行取(见 `RemoteHistoryLoader.LoadChunksAsync`),
+     * 索引由每段自带的 `FromSeq` / `EventCount`(宿主切帧时算出来的)直接拼出来, 于是打开的成本是
      * "搬运压缩字节", 与事件条数无关; 折叠推进到哪一段才解哪一段, 解完的段随 LRU 释放。
      * 落盘批量里还没写下去的尾巴照旧按序号从活会话补上。
      *
-     * 任何一个前提不成立(切片不连续、哈希不符、索引没铺满)都返回 null: 退回整段事件快照这条老路。
+     * 任何一个前提不成立(段不连续、哈希不符、索引没铺满)都返回 null: 退回整段事件快照这条老路。
      */
     private static async Task<LoadedHistory?> TryOpenPagedAsync(
         RemoteHostClient client,
         string id,
         long total,
+        long totalBytes,
         CancellationToken cancellationToken)
     {
-        // 一页以内的会话本来就只有一段, 拆开没有意义; 超过一页才有"索引 + 按需"可谈。
-        if (total <= LazyPageEvents)
+        var chunks = await RemoteHistoryLoader.LoadChunksAsync(client, id, totalBytes, cancellationToken).ConfigureAwait(false);
+        if (chunks is not { Count: > 0 })
             return null;
-        var slices = await FetchSlicesAsync(client, id, total, cancellationToken).ConfigureAwait(false);
-        if (slices is not { Count: > 0 } || slices[0].FromSeq != 0)
+        // 整份日志只够一段时"索引 + 按需"没有可谈的: 直接走整段, 省掉一层惰性。
+        var slices = chunks
+            .Select(chunk => new RemoteLogSlice(chunk.Bytes, chunk.Header, chunk.FromSeq, chunk.EventCount,
+                chunk.TotalEventCount, chunk.ApprovalPolicy, chunk.ContentHash))
+            .ToList();
+        if (slices.Count <= 1 || slices[0].FromSeq != 0)
             return null;
         var covered = slices[^1].FromSeq + slices[^1].EventCount;
         // 索引以"真正到手多少条"为准, 不以宿主的 TotalEventCount 为准: 后者陈旧时会把多出来的那几条悄悄截掉,
@@ -333,69 +327,6 @@ public sealed class HostChatSession : IDisposable
     }
 
     /**
-     * 取整段切片: 先按固定步长并行把请求发出去(往返是主要成本), 再按序号拼起来。
-     *
-     * 宿主一页有字节预算, 被截短的一页只覆盖到一半: 于是下一页的起点会落在已覆盖区间之后,
-     * 中间那几条要**从缺口起点补取**, 否则索引里就有一个洞(而索引有洞只能用整段快照)。
-     * 相邻页还会重叠(帧边界只落在行边界上), 重叠由 SessionEventLog 按段起点裁掉。
-     */
-    private static async Task<List<RemoteLogSlice>?> FetchSlicesAsync(
-        RemoteHostClient client,
-        string id,
-        long total,
-        CancellationToken cancellationToken)
-    {
-        var pages = (int)((total + LazyPageEvents - 1) / LazyPageEvents);
-        var fetched = new RemoteLogSlice?[pages];
-        try
-        {
-            await Parallel.ForAsync(0, pages,
-                new ParallelOptions { MaxDegreeOfParallelism = PageFetchParallelism, CancellationToken = cancellationToken },
-                async (page, token) =>
-                {
-                    var from = (long)page * LazyPageEvents;
-                    fetched[page] = await client
-                        .GetSessionLogSliceAsync(id, from, (int)Math.Min(LazyPageEvents, total - from), token)
-                        .ConfigureAwait(false);
-                }).ConfigureAwait(false);
-            var slices = new List<RemoteLogSlice>(pages);
-            long covered = 0;
-            foreach (var page in fetched)
-            {
-                if (page is null || !Verified(page))
-                    return null;
-                while (covered < page.FromSeq)
-                {
-                    var gap = await client
-                        .GetSessionLogSliceAsync(id, covered, (int)Math.Min(LazyPageEvents, page.FromSeq - covered), cancellationToken)
-                        .ConfigureAwait(false);
-                    if (!Verified(gap) || gap.EventCount <= 0)
-                        return null;
-                    slices.Add(gap);
-                    var advanced = gap.FromSeq + gap.EventCount;
-                    if (advanced <= covered)
-                        return null;
-                    covered = advanced;
-                }
-                if (page.FromSeq + page.EventCount <= covered)
-                    continue;
-                slices.Add(page);
-                covered = page.FromSeq + page.EventCount;
-            }
-            return slices.Count > 0 ? slices : null;
-        }
-        catch (Exception error) when (error is IOException or StreamJsonRpc.RemoteInvocationException or FormatException or InvalidOperationException)
-        {
-            return null;
-        }
-
-        // 切片不可变, 内容哈希能当场验明: 传输/宿主出了问题就退回整段快照, 不拿坏字节去投影。
-        static bool Verified(RemoteLogSlice slice)
-            => slice.ContentHash.Length == 0 || SessionLogSlice.HashOf(slice.Bytes) == slice.ContentHash;
-    }
-
-
-    /**
      * 取齐整段历史: 从 #0 起按序号续页, 表头/策略取自表头那一页。
      *
      * 首页也走同一个续页器 —— 一页被字节预算截断时它同样只给前半段, 直接当"整段历史"就是少一段。
@@ -418,25 +349,14 @@ public sealed class HostChatSession : IDisposable
         return new HistoryLoad(head with { Events = events }, reason);
     }
 
-    /** 从 fromEvent 起取 count 条事件, **按已到事件的序号**续页, 直到恰好取满。 */
-        /**
-         * 续页只看"已经拿到哪一条", 不看页号。
-         *
-         * 宿主一页还有 12MB 字节预算(RemoteSnapshotPage): 一页中途被截断时它给的是**更短的一页**,
-         * 而不是"下一段从这里开始"。按页号(页 × 固定条数)续页就会静默跳过被截掉的那几条 ——
-         * 实测 887,072 条的会话因此丢了 477,300..479,999, 客户端随后把它当成跳号, 整个界面停在 53.8%。
-         *
-         * 所以: 每页必须从 expected 起; 拿到之后 expected = 末条序号 + 1; 空页或起点靠后都当场补取,
-         * 补不上就报错(宁可失败, 不给半段历史)。
-         */
-        /**
-     * 续页只看"已经拿到哪一条", 不看页号。
+    /**
+     * 从 fromEvent 起取 count 条事件, **按已到事件的序号**续页, 直到恰好取满。
      *
-     * 宿主一页还有 12MB 字节预算(RemoteSnapshotPage): 一页中途被截断时它给的是**更短的一页**,
-     * 而不是"下一段从这里开始"。按页号(页 × 固定条数)续页就会静默跳过被截掉的那几条 ——
-     * 实测 887,072 条的会话因此丢了 477,300..479,999, 客户端随后把它当成跳号, 整个界面停在 53.8%。
+     * 续页只看"已经拿到哪一条", 不看页号: 宿主一页有字节预算, 被截断的一页给的是**更短的一段**,
+     * 而不是"下一段从这里开始"。按页号(页 × 固定条数)续页会静默跳过被截掉的那几条 ——
+     * 客户端因此把它当成跳号, 整个界面卡在补缺上。
      *
-     * 所以: 每页必须从 expected 起; 拿到之后 expected = 末条序号 + 1; 起点靠后就当场补取。
+     * 一段装多少条不由客户端定: 请求说的是"从这里到末尾"(maxEvents = 0), 切在哪儿由宿主的字节预算决定。
      * 补不上时**不抛异常**(会话打不开比少一段严重), 而是带着"从哪一条开始缺"的说明返回已拿到的连续前缀。
      */
     private static async Task<(IReadOnlyList<SessionEvent> Events, string? Incomplete)> FetchRangeAsync(
@@ -450,81 +370,41 @@ public sealed class HostChatSession : IDisposable
         if (count <= 0)
             return (events, null);
         var end = fromEvent + count;
-        var pages = (int)((count + HistoryPageEvents - 1) / HistoryPageEvents);
-        var fetched = new RemoteSessionSnapshot?[pages];
-        // 先按固定步长并行把请求发出去(往返是主要成本), 拼接阶段再按序号补齐截断造成的缺口。
-        await Parallel.ForAsync(0, pages,
-            new ParallelOptions { MaxDegreeOfParallelism = PageFetchParallelism, CancellationToken = cancellationToken },
-            async (page, token) =>
-            {
-                var offset = (long)page * HistoryPageEvents;
-                fetched[page] = await client.GetSessionSnapshotRangeAsync(
-                    id, fromEvent + offset, (int)Math.Min(HistoryPageEvents, count - offset), token).ConfigureAwait(false);
-            }).ConfigureAwait(false);
-
-        long expected = fromEvent;
+        var expected = fromEvent;
         string? incomplete = null;
-        foreach (var page in fetched)
+        while (expected < end)
         {
-            if (page is null)
+            var page = await client.GetSessionSnapshotRangeAsync(id, expected, 0, cancellationToken).ConfigureAwait(false);
+            // 空页意味着"这一段再也取不回来了": 立刻收工, 否则外层会一直重试同一段(能把界面卡死)。
+            if (page.Events.Count == 0)
             {
-                incomplete = $"#{expected} 起的一页没有取回来";
+                incomplete = $"会话历史从 #{expected} 起的一页是空的";
                 break;
             }
-            if (await AppendFromAsync(page.Events).ConfigureAwait(false) is { } gap)
+            foreach (var sessionEvent in page.Events)
             {
-                incomplete = gap;
+                if (sessionEvent.Seq < expected)
+                    continue;
+                if (sessionEvent.Seq > expected)
+                {
+                    incomplete = $"会话历史从 #{expected} 起取不回来(宿主给的是 #{sessionEvent.Seq})";
+                    break;
+                }
+                events.Add(sessionEvent);
+                expected += 1;
+                if (expected >= end)
+                    break;
+            }
+            if (incomplete is not null)
+                break;
+            // 宿主报的总数已经到这儿了, 剩下的序号根本不存在: 如实说明, 不无限重试。
+            if (expected < end && page.TotalEventCount <= expected)
+            {
+                incomplete = $"会话历史只取到 {events.Count} 条(应有 {count} 条)";
                 break;
             }
-        }
-        while (incomplete is null && expected < end)
-        {
-            var page = await ReadPageAsync(expected, (int)Math.Min(HistoryPageEvents, end - expected)).ConfigureAwait(false);
-            incomplete = await AppendFromAsync(page).ConfigureAwait(false);
         }
         return (events, incomplete);
-
-        // 把一页里"还没收到的那部分"接上; 起点比 expected 靠后说明前一段被截断了, 先补齐缺口。
-        async Task<string?> AppendFromAsync(IReadOnlyList<SessionEvent> received)
-        {
-            // 空页意味着"这一段再也取不回来了": 立刻收工, 否则外层会一直重试同一页(实测能把界面卡死几分钟)。
-            if (received.Count == 0)
-                return $"会话历史从 #{expected} 起的一页是空的";
-            var index = 0;
-            while (index < received.Count)
-            {
-                var next = received[index];
-                if (next.Seq < expected)
-                {
-                    index += 1;
-                    continue;
-                }
-                if (next.Seq > expected)
-                {
-                    var want = (int)Math.Min(HistoryPageEvents, next.Seq - expected);
-                    var filled = await ReadPageAsync(expected, want).ConfigureAwait(false);
-                    if (filled.Count == 0 || filled[0].Seq != expected)
-                    {
-                        return $"会话历史从 #{expected} 起取不回来(宿主给的是 #{(filled.Count == 0 ? "空页" : filled[0].Seq.ToString())})";
-                    }
-                    events.AddRange(filled);
-                    expected += filled.Count;
-                    continue;
-                }
-                events.Add(next);
-                expected += 1;
-                index += 1;
-            }
-            return null;
-        }
-
-        async Task<IReadOnlyList<SessionEvent>> ReadPageAsync(long offset, int want)
-        {
-            if (want <= 0)
-                return [];
-            var page = await client.GetSessionSnapshotRangeAsync(id, offset, want, cancellationToken).ConfigureAwait(false);
-            return page.Events;
-        }
     }
 
     /** 打开后本地的事件覆盖整段会话: 首条序号是 0 (或空会话)。界面据此判断"历史是否完整"。 */
@@ -914,12 +794,11 @@ public sealed class HostChatSession : IDisposable
     {
         var next = 0;
         // 保留的起点就在**这一遍折叠里**认: 每个事件都会被走一次, 回头再扫一遍只会在惰性历史上
-        // 反复解码同一批段(实测 131MB 的会话因此把投影从 7s 拖到 48s)。
+        // 反复解码同一批段(反复解码同一批段会把投影拖慢一个数量级)。
         var turnStart = -1;
         while (next < _events.Count)
         {
-            var count = Math.Min(HistoryBatchEvents, _events.Count - next);
-            var batch = _events.Slice(next, count);
+            var batch = _events.SlicePart(next);
             // 惰性历史里交付物是这一批批认出来的, 所以扫描放在这里, 打开时不扫整段。
             if (_observeBatches)
                 ObserveDeliverables(batch);
@@ -929,7 +808,7 @@ public sealed class HostChatSession : IDisposable
                 if (batch[offset].Type == SessionEventTypes.TurnStart)
                     turnStart = next + offset;
             }
-            next += count;
+            next += batch.Count;
             yield return batch;
             // 0 表示"还没有回合起点"(没有可放的前缀), 与逐条回收之前的判据一致。
             if (turnStart <= 0)

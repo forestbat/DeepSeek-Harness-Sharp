@@ -3,8 +3,13 @@ using Dsh.Llm;
 
 namespace Dsh.Core;
 
-/** 前缀页的读取回调: 返回 [offset, offset + count) 的事件; 读不到返回空列表。 */
-public delegate IReadOnlyList<SessionEvent> SessionEventPageReader(long offset, int count);
+/**
+ * 前缀页的读取回调: 从 fromSeq 起把**能一次交出的连续事件**交回来。
+ *
+ * 交多少由读的一方决定 —— 日志交一帧(解压与校验的最小单位), 远端交段里的一批。
+ * 会话不设"一页多少条": 页边界本来就该由存储的结构给出, 不是策略。
+ */
+public delegate IReadOnlyList<SessionEvent> SessionEventBlockReader(long fromSeq);
 
 /**
  * 窗口化恢复的输入: 常驻尾窗 + 前缀页读取回调。
@@ -16,15 +21,13 @@ public readonly record struct SessionWindow(
     long ResidentFrom,
     long TotalEvents,
     IReadOnlyList<SessionEvent> Resident,
-    SessionEventPageReader? ReadPage);
+    SessionEventBlockReader? ReadPage);
 
 /** 前缀页读不出来时的失败: 数据还在盘上, 只是这次没取到。 */
-public sealed class SessionPageUnavailableException(long seq, long page)
-    : InvalidOperationException($"session event {seq} is not resident and page {page} could not be read back")
+public sealed class SessionEventUnavailableException(long seq)
+    : InvalidOperationException($"session event {seq} is not resident and could not be read back")
 {
     public long Seq { get; } = seq;
-
-    public long Page { get; } = page;
 }
 
 public sealed class Session
@@ -34,7 +37,7 @@ public sealed class Session
     private int _count;
     /** 常驻尾窗的起点 seq: 非窗口会话恒为 0。 */
     private long _residentFrom;
-    private PageCache? _pages;
+    private BlockCache? _pages;
     private SessionLog _snapshot = SessionLog.Empty;
     private readonly Lock _writeGate = new();
     private readonly Queue<SessionEvent> _pendingAppended = new();
@@ -52,8 +55,8 @@ public sealed class Session
     private ISessionSequencer? _sequencer;
     /** 已知落盘的条数; 之后的都是已发号但还没落盘的自有事件, 必要时可整段重编号。 */
     private long _durableCount;
-    /** 上次写下折叠检查点的页号(-1 = 还没写过: 历史会话恢复后的第一次页边界就写一份)。 */
-    private long _checkpointPage = -1;
+    /** 上次写下折叠检查点时折到的序号(-1 = 还没写过: 开卷后折过第一个回合结束就写一份)。 */
+    private long _checkpointSeq = -1;
 
     public event Action<Session, SessionEvent>? Appended;
 
@@ -81,15 +84,22 @@ public sealed class Session
     public long ResidentFrom => _residentFrom;
 
     /** 累计的页读取次数(打点用)。 */
-    public long PageFaults => _pages?.Reads ?? 0;
+    public long BlockReads => _pages?.Reads ?? 0;
 
-    /** 读过多少不同的页: 与 PageFaults 的比值就是重复解析的倍数(折前缀时应当接近 1)。 */
-    public long PageFaultDistinct => _pages?.DistinctPages ?? 0;
+    /** 读过多少不同的页: 与 BlockReads 的比值就是重复解析的倍数(折前缀时应当接近 1)。 */
+    public long BlockDistinct => _pages?.DistinctBlocks ?? 0;
 
     public Surface.Manager SurfaceManager => _surfaceManager;
 
-    /** 前缀页的事件条数: 页边界就是 seq / PageSize。 */
-    internal const int PageSize = 4096;
+    /**
+     * 这份会话只是**别人日志的镜像**(远端宿主里的会话在本进程的投影)。
+     *
+     * 镜像不能落盘、不能被本地持久化接管写权, 也不能补 `session/end-seed`: 那些动作都会在宿主的日志上
+     * 多写一份, 把"谁是写入者"搅乱。持久化接线据此跳过它。
+     */
+    public bool IsMirror { get; private init; }
+
+    /** 折叠检查点写到的序号: 折过下一个"回合结束"就该再写一次。 */
 
     private Session(
         SessionId id,
@@ -112,7 +122,7 @@ public sealed class Session
         _contextFold = adoptedSurface?.RequestContext;
         if (window is { } loaded)
         {
-            _pages = loaded.ReadPage is null ? null : new PageCache(loaded.ReadPage);
+            _pages = loaded.ReadPage is null ? null : new BlockCache(loaded.ReadPage);
             // 先发布一个"只有前缀、尾窗为空"的全范围视图: 折叠状态机据此知道下一条事件该是 ResidentFrom。
             Volatile.Write(ref _snapshot, new SessionLog(_buffer, 0, _residentFrom, _pages));
             if (loaded.Resident.Count > 0 && loaded.Resident[0].Seq != _residentFrom)
@@ -206,8 +216,9 @@ public sealed class Session
         SessionHeader header,
         long inheritedEventCount,
         SurfaceFoldSnapshot? adoptedSurface = null,
-        bool sealSeed = true)
-        => new(id, null, header, inheritedEventCount, window, adoptedSurface, sealSeed);
+        bool sealSeed = true,
+        bool isMirror = false)
+        => new(id, null, header, inheritedEventCount, window, adoptedSurface, sealSeed) { IsMirror = isMirror };
 
     /**
      * 表面折叠的派生缓存快照: 折叠已经跟上日志末尾时才有意义(否则存下来的是半截状态)。
@@ -227,23 +238,25 @@ public sealed class Session
     }
 
     /**
-     * 折叠进度跨过一个读页边界之后才值得写一次检查点。
+     * 折叠进度跨过一个**回合结束**之后才值得写一次检查点。
      *
-     * 代价按页摊: 一页 4096 条事件, 写一次检查点约一次 fsync; 崩溃时最多重读一页。
-     * 折到哪儿就写到哪儿: 快照自带"折到第几条", 读回来从那里接着折。
+     * 检查点的单位是"完整的回合", 不是"多少条事件": 回合结束是一个一致的投影点, 从这里接着折不会折出半个工具调用;
+     * 代价按回合摊, 崩溃时最多重折当前回合。折到哪儿就写到哪儿: 快照自带"折到第几条", 读回来从那里接着折。
      */
     public SurfaceFoldSnapshot? FoldSnapshotIfDue()
     {
-        var page = _surfaceManager.FoldedThrough / PageSize;
-        if (page <= _checkpointPage)
+        if (_surfaceManager.FoldedThrough <= _checkpointSeq)
+            return null;
+        if (LastResidentEventWhere(static sessionEvent => sessionEvent.Data is TurnEndPayload) is not { } turnEnd
+            || turnEnd.Seq <= _checkpointSeq)
             return null;
         if (FoldSnapshot() is not { } snapshot)
             return null;
-        _checkpointPage = page;
+        _checkpointSeq = turnEnd.Seq;
         return snapshot;
     }
 
-    /** 收尾时补写一次: 把最后一个不满页也盖上。 */
+    /** 收尾时补写一次: 把最后一个不满回合的尾巴也盖上。 */
     public SurfaceFoldSnapshot? FoldSnapshotOnClose() => FoldSnapshot();
 
     /**
@@ -753,140 +766,130 @@ public sealed class Session
     }
 
     /**
-     * 前缀页的 LRU: 固定 4096 事件一页, 最多 8 页常驻。
-     * 读失败的页记成"不可得"(null), 取它的事件得到 null(缺页), 不重试也不伪造。
+     * 前缀段的缓存: 一段有多长由**读的一方**决定 —— 它交回多少条就是多少条(日志的一帧、远端的一段)。
+     *
+     * 这里不设"一页多少条", 也不设"最多留几段": 顺序往前折的那一段用强引用钉住(否则同一段会被反复解压),
+     * 其余用弱引用 —— 没人再要了就被回收, 下次再解一遍。缓存大小因此由真实使用决定。
+     * 读不出来的那一段记成"不可得": 取它的事件得到 null(缺页), 不重试也不伪造。
      */
-    internal sealed class PageCache(SessionEventPageReader reader)
+    internal sealed class BlockCache(SessionEventBlockReader reader)
     {
-        private const int MaxPages = 8;
-
         private readonly Lock _gate = new();
-        private readonly Dictionary<long, Page> _pages = [];
-        private readonly List<long> _order = [];
         private long _reads;
         private long _distinct;
-        /** 已经读过的页: 只用来区分"重复解析"与"第一次读"。 */
-        private readonly HashSet<long> _seen = [];
-        /**
-         * 折叠从前往后读前缀, 而 replace 的 SourceEventSeqs 会随机回看更早的事件 ——
-         * 那些回看如果和顺序页共用同一个 LRU, 就会把"下一章要读的页"挤出去, 同一页被反复解压(实测 1.47×)。
-         * 于是把顺序读到的最后一页单独钉住: 它不参与淘汰, 换页时才把它并入 LRU。
-         */
-        private long _pinnedPage = -1;
-        private Page _pinned = Page.Unavailable(0);
+        /** 正向读到的最后一段(折叠从前往后走)与反向读到的最后一段: 各留一份, 其余读完即弃。 */
+        private Entry? _forward;
+        private Entry? _backward;
 
         public long Reads => Interlocked.Read(ref _reads);
 
-        /** 真正读过多少不同的页(reads 与它的比值就是重复解析的倍数)。 */
-        public long DistinctPages => Interlocked.Read(ref _distinct);
+        /** 真正读回来过多少段(reads 与它的比值就是重复解析的倍数)。 */
+        public long DistinctBlocks => Interlocked.Read(ref _distinct);
 
         public SessionEvent? Get(long seq)
         {
-            var page = seq / Session.PageSize;
+            if (Cached(seq) is { } cached)
+                return cached;
+            var block = Load(seq);
             lock (_gate)
             {
-                if (page == _pinnedPage)
-                    return At(_pinned, seq);
-                if (_pages.TryGetValue(page, out var cached))
-                {
-                    TouchLocked(page);
-                    return At(cached, seq);
-                }
-            }
-            var loaded = Load(page);
-            lock (_gate)
-            {
-                // 顺序前进(或第一次读): 钉住这一页, 上一页并进 LRU。
-                if (_seen.Add(page))
+                // 两个计数与入缓存同一步: 一次读要么算"读回了一段", 要么算"读不出来", 不会停在中间态。
+                // 后台预取正在读的时候, 这里读到的比值必须是"上一次读完为止"的那个, 而不是差一次。
+                Interlocked.Increment(ref _reads);
+                if (block.Events is not null)
                     Interlocked.Increment(ref _distinct);
-                if (page >= _pinnedPage)
-                {
-                    if (_pinnedPage >= 0)
-                        AddLocked(_pinnedPage, _pinned);
-                    _pinnedPage = page;
-                    _pinned = loaded;
-                    return At(loaded, seq);
-                }
-                AddLocked(page, loaded);
-                return At(loaded, seq);
+                StoreLocked(block);
             }
+            return At(block, seq);
         }
 
-        /** 放进 LRU 并淘汰最旧的一页。 */
-        private void AddLocked(long page, Page loaded)
+        /** 命中缓存才算命中: 被回收的、读不出来的都不算。 */
+        private SessionEvent? Cached(long seq)
         {
-            _pages[page] = loaded;
-            _order.Add(page);
-            while (_order.Count > MaxPages)
-            {
-                var evicted = _order[0];
-                _order.RemoveAt(0);
-                _pages.Remove(evicted);
-            }
-        }
-
-        public void InvalidateFrom(long seq)
-        {
-            var page = seq / Session.PageSize;
             lock (_gate)
             {
-                foreach (var key in _pages.Keys.Where(key => key >= page).ToList())
-                {
-                    _pages.Remove(key);
-                    _order.Remove(key);
-                }
-                if (_pinnedPage >= page)
-                {
-                    _pinnedPage = -1;
-                    _pinned = Page.Unavailable(page * Session.PageSize);
-                }
+                if (LocateLocked(seq) is not { } entry)
+                    return null;
+                return entry.Live is { } events ? At(new Block(entry.From, events), seq) : null;
+            }
+        }
+
+        private Block Load(long seq)
+        {
+            try
+            {
+                var events = reader(seq);
+                if (events.Count == 0)
+                    return new Block(seq, null);
+                var stored = new SessionEvent[events.Count];
+                for (var index = 0; index < events.Count; index += 1)
+                    stored[index] = events[index];
+                return new Block(stored[0].Seq, stored);
+            }
+            catch (Exception error) when (error is IOException or FormatException or InvalidOperationException)
+            {
+                return new Block(seq, null);
             }
         }
 
         /**
-         * 页就是"从 From 起的连续事件": 页读回来的第一条未必是请求的那一条(记录缺失/被跳过的回退块都会让页从更晚的号开始),
-         * 因此下标基准必须是页自己的 From, 不能是 page * PageSize —— 用后者会把整页事件错位一格, 界面上就是"只剩前半截"。
+         * 按方向只留最近读过的那一段: 缓存是读加速, 不是事实来源, 缺了就按帧重读。
+         *
+         * 两个方向各留一份是因为折叠从前往后走、翻页两头都能走: 正向那块给折叠续读, 反向那块给刚翻过的那一页。
+         * 多留就等于把翻过的日志整段常驻在内存里 —— 那样翻一遍历史就把整份日志的解码结果留在了堆上。
          */
-        private readonly record struct Page(long From, SessionEvent[]? Events)
+        private void StoreLocked(Block block)
         {
-            public static Page Unavailable(long from) => new(from, null);
+            var entry = block.Events is { } events
+                ? new Entry(block.From, events.Length, events, false)
+                : new Entry(block.From, 0, null, true);
+            if (_forward is not { } forward || entry.From >= forward.From)
+            {
+                _backward = _forward;
+                _forward = entry;
+                return;
+            }
+            _backward = entry;
         }
 
-        private static SessionEvent? At(Page page, long seq)
+        private Entry? LocateLocked(long seq)
         {
-            if (page.Events is not { } events)
+            if (_forward is { } forward && Covers(forward, seq))
+                return forward;
+            if (_backward is { } backward && Covers(backward, seq))
+                return backward;
+            return null;
+        }
+
+        private static bool Covers(Entry entry, long seq)
+            => entry.Unavailable ? entry.From == seq : seq >= entry.From && seq < entry.From + entry.Count;
+
+        public void InvalidateFrom(long seq)
+        {
+            lock (_gate)
+            {
+                if (_forward is { } forward && forward.From + forward.Count > seq)
+                    _forward = null;
+                if (_backward is { } backward && backward.From + backward.Count > seq)
+                    _backward = null;
+            }
+        }
+
+        private readonly record struct Block(long From, SessionEvent[]? Events);
+
+        private sealed record Entry(long From, int Count, SessionEvent[]? Events, bool Unavailable)
+        {
+            public SessionEvent[]? Live => Events;
+        }
+
+        private static SessionEvent? At(Block block, long seq)
+        {
+            if (block.Events is not { } events)
                 return null;
-            var offset = seq - page.From;
+            var offset = seq - block.From;
             return offset >= 0 && offset < events.Length ? events[offset] : null;
         }
-
-        private Page Load(long page)
-        {
-            var start = page * Session.PageSize;
-            Interlocked.Increment(ref _reads);
-            try
-            {
-                var events = reader(start, Session.PageSize);
-                if (events.Count == 0)
-                    return Page.Unavailable(start);
-                var stored = new SessionEvent[events.Count];
-                for (var index = 0; index < events.Count; index += 1)
-                    stored[index] = events[index];
-                return new Page(stored[0].Seq, stored);
-            }
-            catch (Exception error) when (error is IOException or FormatException or InvalidOperationException)
-            {
-                return Page.Unavailable(start);
-            }
-        }
-
-        private void TouchLocked(long page)
-        {
-            _order.Remove(page);
-            _order.Add(page);
-        }
     }
-
     // 单写者追加、发布不可变 (数组, 长度, 页) 视图: 读者取一次引用后无锁遍历, 元素先写、长度后发布, 故不会读到未写入的槽。
     internal sealed class SessionLog : IReadOnlyList<SessionEvent>
     {
@@ -895,16 +898,16 @@ public sealed class Session
         private readonly SessionEvent[] _tail;
         private readonly int _tailCount;
         private readonly long _residentFrom;
-        private readonly PageCache? _pages;
+        private readonly BlockCache? _pages;
         private readonly long _from;
         private readonly long _to;
 
-        public SessionLog(SessionEvent[] tail, int tailCount, long residentFrom, PageCache? pages)
+        public SessionLog(SessionEvent[] tail, int tailCount, long residentFrom, BlockCache? pages)
             : this(tail, tailCount, residentFrom, pages, 0, residentFrom + tailCount)
         {
         }
 
-        private SessionLog(SessionEvent[] tail, int tailCount, long residentFrom, PageCache? pages, long from, long to)
+        private SessionLog(SessionEvent[] tail, int tailCount, long residentFrom, BlockCache? pages, long from, long to)
         {
             _tail = tail;
             _tailCount = tailCount;
@@ -924,7 +927,7 @@ public sealed class Session
             get
             {
                 var seq = _from + index;
-                return EventAt(seq) ?? throw new SessionPageUnavailableException(seq, seq / Session.PageSize);
+                return EventAt(seq) ?? throw new SessionEventUnavailableException(seq);
             }
         }
 

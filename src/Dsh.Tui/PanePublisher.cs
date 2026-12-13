@@ -20,6 +20,8 @@ internal sealed class PanePublisher : IDisposable
     /** 一次长轮询的等待上限: 到点重开一轮, 让发布循环与连接状态都能正常收尾。 */
     private static readonly TimeSpan PollTimeout = TimeSpan.FromSeconds(30);
 
+    private static readonly TimeSpan DisposeTimeout = TimeSpan.FromSeconds(2);
+
     private readonly IWorkspacePanes _panes;
     private readonly ChatWindow _window;
     private readonly CancellationTokenSource _stop = new();
@@ -152,24 +154,22 @@ internal sealed class PanePublisher : IDisposable
         if (_stop.IsCancellationRequested)
             return;
         _stop.Cancel();
+        using var retractTimeout = new CancellationTokenSource(DisposeTimeout);
         try
         {
-            _panes.RetractPanesAsync(WindowId, CancellationToken.None).GetAwaiter().GetResult();
+            _panes.RetractPanesAsync(WindowId, retractTimeout.Token).GetAwaiter().GetResult();
         }
         catch (Exception)
         {
-            // 宿主已断开: 它那边的窗口表会随连接一并清掉。
+            // 宿主已断开或超时: 它那边的窗口表会随连接一并清掉。
         }
-        foreach (var loop in new[] { _publishLoop, _pollLoop })
+        try
         {
-            try
-            {
-                loop.GetAwaiter().GetResult();
-            }
-            catch (Exception)
-            {
-                // 循环内部的取消/断连都已处理, 这里只等它退出。
-            }
+            Task.WhenAll(_publishLoop, _pollLoop).WaitAsync(DisposeTimeout).GetAwaiter().GetResult();
+        }
+        catch (Exception)
+        {
+            // 循环内部的取消与收尾超限均不阻断 TUI 退出。
         }
         _stop.Dispose();
     }

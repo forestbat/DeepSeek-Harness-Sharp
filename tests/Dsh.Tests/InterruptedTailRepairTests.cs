@@ -43,7 +43,7 @@ public sealed class InterruptedTailRepairTests
             full.Id,
             // 收尾事件是恢复时补上的, 所以总数也要把它们算进去。
             new SessionWindow(residentFrom, events.Count + closers.Count, [.. resident, .. closers],
-                (offset, count) => [.. events.Skip((int)offset).Take(count)]),
+                fromSeq => [.. events.Skip((int)fromSeq)]),
             full.Header,
             0);
         var messages = windowed.DeriveMessages();

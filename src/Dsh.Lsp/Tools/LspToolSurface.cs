@@ -46,5 +46,8 @@ public sealed class LspToolSurface : IDisposable
     public LspTool? Find(string name)
         => Tools.FirstOrDefault(tool => string.Equals(tool.Name, name, StringComparison.Ordinal));
 
+    /** 端点起来后预热工作区里出现的语言: 首个请求的会话冷启动成本在这里提前付掉。 */
+    public void StartWarmup(string root) => _session.StartWarmup(root);
+
     public void Dispose() => _session.Dispose();
 }

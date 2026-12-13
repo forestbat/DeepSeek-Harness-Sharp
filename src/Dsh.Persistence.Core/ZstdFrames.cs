@@ -457,7 +457,7 @@ public static class ZstdFrames
      * 按帧头声明的总长度开一块目标数组, 逐帧解压进去: 明文只落一份, 也不为每帧再开一个数组。
      *
      * 一条事件一帧的日志有上百万帧, 逐帧走流式解压就是上百万次"新建解压上下文 + 帧间状态切换"
-     * (实测占全量读的三分之一)。这里每帧直接调一次一次性解压, 解到同一块缓冲的对应位置上。
+     * (占全量读的很大一块)。这里每帧直接调一次一次性解压, 解到同一块缓冲的对应位置上。
      *
      * **帧之间没有依赖**(zstd 每一帧都是一个独立解压单元, 我们不使用字典帧), 所以按 CPU 核数并行解:
      * 383MB 的那份会话解压占全量读的一半以上, 而单核只能用一个核。
@@ -485,7 +485,7 @@ public static class ZstdFrames
         else
         {
             // **按明文字节数分组, 不按帧数**: 帧的大小差两个数量级(chunk 帧几百字节、工具输出帧上兆),
-            // 按帧数均分会让某个核分到几帧超大帧而其它核早早就空了(实测 13.9MB 的粗帧日志因此慢 3 倍)。
+            // 按帧数均分会让某个核分到几帧超大帧而其它核早早就空了(粗帧日志因此慢上数倍)。
             var bounds = SplitByPlaintext(frames, skip, plaintextSizes, workers);
             var blocks = new Task[workers];
             for (var worker = 0; worker < workers; worker += 1)
@@ -559,7 +559,7 @@ public static class ZstdFrames
     private static byte[] DecompressBytes(byte[] source, int offset, int length, int capacity)
     {
         // 一条事件一帧的日志有上百万帧: 每次 new ZstandardStream 都带着输入/输出两个 MemoryStream、
-        // 一次 ToArray 拷贝和一个解压上下文(实测上下文创建占冷开 CPU 的 0.9%)。
+        // 一次 ToArray 拷贝和一个解压上下文(上下文创建本身也是冷开的固定开销)。
         // 这里先按帧头声明的明文长度一次解到位; 声明不可信再退回流式(截断帧、外部写入方的坏 content size)。
         if (ZstandardDecoder.TryGetMaxDecompressedLength(source.AsSpan(offset, length), out var max)
             && max is > 0 and <= int.MaxValue)

@@ -10,7 +10,8 @@ public sealed record SubagentNode(
     string Mode,
     string? Label,
     bool HasChildren,
-    bool Live = false);
+    bool Live = false,
+    long CreatedAt = 0);
 
 /**
  * TUI 侧子代理查询层: 目录由会话持有者给(客户端问宿主), 本进程只做缓存与树形重排。
@@ -68,7 +69,9 @@ internal sealed class SubagentDirectory(ITuiSessions sessions)
         {
             if (!byParent.TryGetValue(parentId, out var children))
                 return;
-            foreach (var child in children.OrderBy(node => node.Id.Value, StringComparer.Ordinal))
+            foreach (var child in children
+                         .OrderBy(node => node.CreatedAt)
+                         .ThenBy(node => node.Id.Value, StringComparer.Ordinal))
             {
                 if (!visited.Add(child.Id))
                     continue;

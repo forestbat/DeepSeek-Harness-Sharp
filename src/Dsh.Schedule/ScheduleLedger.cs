@@ -12,7 +12,7 @@ public sealed class ScheduleLedger
 
     /**
      * 本会话自己的 schedule/change 事件描述的提醒。
-     * 只看常驻段: 窗口化恢复的会话里往前扫到第一条事件等于把整份日志按页读回来(383MB 会话实测 24s);
+     * 只看常驻段: 窗口化恢复的会话里往前扫到第一条事件等于把整份日志按页读回来(大会话要几十秒);
      * 仍然有效的提醒每次派发都会再写一条 change, 所以尾部一段就足以还原"现在还有哪些"。
      */
     public static ScheduleLedger Of(Session session, bool includePrefix = false)

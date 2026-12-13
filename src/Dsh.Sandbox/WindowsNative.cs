@@ -57,7 +57,7 @@ internal static class WindowsNative
     internal struct JobAccounting
     {
         public long TotalUserTime, TotalKernelTime, PeriodUserTime, PeriodKernelTime;
-        public uint TotalPageFaults, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses;
+        public uint TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses;
     }
 
     [DllImport("userenv.dll", CharSet = CharSet.Unicode)]

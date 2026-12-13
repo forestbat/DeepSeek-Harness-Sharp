@@ -29,14 +29,14 @@ public sealed class SessionLogStaleReplayTests : IDisposable
     {
         var (root, header) = WriteAndCorrupt();
         using var store = new JsonlSessionPersistence(root);
-        var window = store.TryOpenWindow(header.Id, TailEvents);
+        var window = store.TryOpenWindow(header.Id);
         Assert.True(window is not null, "precondition: the log must stay windowed after the corruption");
         var paged = window.Value;
         Assert.True(paged.TotalEvents >= EventCount, $"the window must still be able to count the log (got {paged.TotalEvents})");
 
         var session = Session.FromWindow(header.Id, paged, header, 0);
         // 逐页取整段: 重放块那一页以前整页读不回来, 现在应当原样给出 100..149 之后的事件。
-        var page = paged.ReadPage!.Invoke(ReplayFrom, 60);
+        var page = paged.ReadPage!.Invoke(ReplayFrom);
         Assert.NotEmpty(page);
         Assert.Equal(ReplayFrom, page[0].Seq);
         for (var index = 0; index < page.Count; index += 1)
@@ -69,12 +69,12 @@ public sealed class SessionLogStaleReplayTests : IDisposable
         IReadOnlyList<long> expected;
         using (var store = new JsonlSessionPersistence(root))
         {
-            var window = store.TryOpenWindow(header.Id, TailEvents);
+            var window = store.TryOpenWindow(header.Id);
             Assert.True(window is not null, "precondition: the log must be windowed");
             var session = Session.FromWindow(header.Id, window.Value, header, 0);
             expected = session.SurfaceManager.Nodes;
             Assert.NotEmpty(expected);
-            Assert.True(session.PageFaults > 0, $"precondition: folding must read the prefix (residentFrom={window.Value.ResidentFrom}, total={window.Value.TotalEvents}, nodes={session.SurfaceManager.Nodes.Count}, faults={session.PageFaults})");
+            Assert.True(session.BlockReads > 0, $"precondition: folding must read the prefix (residentFrom={window.Value.ResidentFrom}, total={window.Value.TotalEvents}, nodes={session.SurfaceManager.Nodes.Count}, faults={session.BlockReads})");
 
             var fold = session.FoldSnapshot();
             Assert.NotNull(fold);
@@ -86,10 +86,10 @@ public sealed class SessionLogStaleReplayTests : IDisposable
         var logPath = JsonlLayout.LogPath(root, header.Cwd, header.Id, JsonlCompression.Zstd);
         Assert.True(File.Exists($"{logPath}.surface"), $"sidecar missing next to {logPath}: " + string.Join(",", Directory.GetFiles(Path.GetDirectoryName(logPath)!, "*")));
         Assert.NotNull(cached);
-        var rewritten = Session.FromWindow(header.Id, reopened.TryOpenWindow(header.Id, TailEvents)!.Value, header, 0, cached);
+        var rewritten = Session.FromWindow(header.Id, reopened.TryOpenWindow(header.Id)!.Value, header, 0, cached);
         // 缓存命中: 表面立刻就是完整的那份, 一条前缀页都不用读。
         Assert.Equal(expected.Count, rewritten.SurfaceManager.Nodes.Count);
-        Assert.Equal(0, rewritten.PageFaults);
+        Assert.Equal(0, rewritten.BlockReads);
         Assert.True(rewritten.Seq >= full.Count, $"restored {rewritten.Seq} event(s) < stored {full.Count}");
     }
 
@@ -104,7 +104,7 @@ public sealed class SessionLogStaleReplayTests : IDisposable
 
         using (var store = new JsonlSessionPersistence(root))
         {
-            var window = store.TryOpenWindow(header.Id, TailEvents)!.Value;
+            var window = store.TryOpenWindow(header.Id)!.Value;
             var session = Session.FromWindow(header.Id, window, header, 0);
             _ = session.SurfaceManager.Nodes;
             store.SaveSurfaceFold(header.Id, session.FoldSnapshot()!);

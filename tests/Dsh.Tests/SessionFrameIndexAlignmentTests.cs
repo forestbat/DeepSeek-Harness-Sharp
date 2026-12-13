@@ -39,7 +39,7 @@ public sealed class SessionFrameIndexAlignmentTests : IDisposable
 
         var warnings = new List<string>();
         using var reopened = new JsonlSessionPersistence(root, warn: warnings.Add);
-        var window = reopened.TryOpenWindow(header.Id, TailEvents);
+        var window = reopened.TryOpenWindow(header.Id);
         Assert.True(window is not null, $"改名之后窗口化打开被拒: {string.Join("; ", warnings)}");
         var paged = window.Value;
         Assert.True(paged.ResidentFrom > 0);
@@ -48,21 +48,27 @@ public sealed class SessionFrameIndexAlignmentTests : IDisposable
         // 前缀(首页)必须还读得回来, 且与全量读一致: 这正是索引错位时失去的能力。
         using var handle = reopened.Open(header.Id, SessionAccess.Read);
         var full = handle.Read();
-        var page = paged.ReadPage!(0, PageEvents);
+        var page = paged.ReadPage!(0);
         Assert.True(page.Count > 0, $"首页读不回来: {string.Join("; ", warnings)}");
         for (var index = 0; index < page.Count; index += 1)
             Assert.Equal(full[index].Seq, page[index].Seq);
     }
 
-    /** 结构校验(首帧 0 起、末帧到文件尾、seq 连续)过得去、但帧边界错位的索引: 不许被当成权威。 */
+    /**
+     * 结构校验(首帧 0 起、末帧到文件尾、seq 连续)过得去、但帧边界错位的索引: 不许被当成权威。
+     *
+     * 判据是"索引不再被采信", 而不是"窗口化打开被拒": 错位的索引丢掉之后按帧头重扫一遍即可继续按帧读,
+     * 每帧装多少事件读到时才算 —— 把整份日志解压成事件(百万条要 5~11 秒)只为了重新知道帧边界, 是白付的。
+     */
     [Fact]
-    public void MisalignedIndexThatStillMatchesTheLength_IsRejectedAndRebuilt()
+    public void MisalignedIndexThatStillMatchesTheLength_IsDroppedAndRescanned()
     {
         var root = NewRoot();
         var header = NewHeader(root);
         var logPath = WriteLog(root, header, EventCount);
         var index = SessionLogIndex.TryLoad(logPath);
         Assert.NotNull(index);
+        Assert.Equal(EventCount, index.EventCount);
 
         // 整份平移 3 字节的等价物: 除首帧外每个起点都往前挪 3 字节。末帧终点不动, 于是长度校验照样通过。
         var misaligned = index.Frames
@@ -78,21 +84,23 @@ public sealed class SessionFrameIndexAlignmentTests : IDisposable
         Assert.NotNull(SessionLogIndex.TryLoad(logPath));
 
         var warnings = new List<string>();
-        using (var store = new JsonlSessionPersistence(root, warn: warnings.Add))
-        {
-            Assert.Null(store.TryOpenWindow(header.Id, TailEvents));
-            // 窗口化被拒之后必须照旧读得到整份历史(退回全量解析), 而不是报错或读少了。
-            using var handle = store.Open(header.Id, SessionAccess.Read);
-            Assert.Equal(EventCount, handle.Read().Count);
-        }
-
-        // 全量打开顺手重建了索引: 下一次打开重新走窗口化, 首页也读得回来。
-        using var reopened = new JsonlSessionPersistence(root);
-        var window = reopened.TryOpenWindow(header.Id, TailEvents);
-        Assert.True(window is not null, string.Join("; ", warnings));
-        var page = window.Value.ReadPage!(0, PageEvents);
-        Assert.Equal(PageEvents, page.Count);
+        using var store = new JsonlSessionPersistence(root, warn: warnings.Add);
+        var window = store.TryOpenWindow(header.Id);
+        Assert.True(window is not null, $"错位的索引应当重扫帧头后继续按帧读, 而不是退成整份解析: {string.Join("; ", warnings)}");
+        var paged = window.Value;
+        // 仍然是窗口化打开(前缀不常驻): 退化成整份解析会让 ResidentFrom 变成 0。
+        Assert.True(paged.ResidentFrom > 0);
+        Assert.Equal(EventCount, paged.TotalEvents);
+        var page = paged.ReadPage!(0);
+        Assert.True(page.Count > 0, $"重扫帧头之后首页仍然读不回来: {string.Join("; ", warnings)}");
         Assert.Equal(0, page[0].Seq);
+        // 错位的索引被作废, 不再留在盘上冒充权威。
+        Assert.Null(SessionLogIndex.TryLoad(logPath));
+
+        // 全量读仍然照旧读得到整份历史, 并顺手把索引按真实帧边界重建。
+        using var handle = store.Open(header.Id, SessionAccess.Read);
+        Assert.Equal(EventCount, handle.Read().Count);
+        Assert.Equal(EventCount, SessionLogIndex.TryLoad(logPath)?.EventCount);
     }
 
     /**
@@ -108,12 +116,12 @@ public sealed class SessionFrameIndexAlignmentTests : IDisposable
         using var store = new JsonlSessionPersistence(root, warn: warnings.Add);
 
         Assert.Null(store.Stat(header.Id));
-        Assert.Null(store.TryOpenWindow(header.Id, TailEvents));
+        Assert.Null(store.TryOpenWindow(header.Id));
 
         // 空会话改名: 先落成只有头行的日志, 再改写头帧。索引是这一版才落盘的, 平移照常发生。
         store.RenameSession(header, "第一次启动的会话");
         Assert.NotNull(store.Stat(header.Id));
-        Assert.Null(store.TryOpenWindow(header.Id, TailEvents));
+        Assert.Null(store.TryOpenWindow(header.Id));
 
         using var handle = store.Open(header.Id, SessionAccess.Read);
         Assert.Empty(handle.Read());

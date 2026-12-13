@@ -88,10 +88,10 @@ public sealed class ApprovalService : Service, IApprovalService
 
     /**
      * 会话里最后一次显式设置过的策略; 只看常驻尾窗。
-     * 窗口化恢复的会话往前扫到 seq 0 等于把整份日志按页读回来(实测 26s), 而策略是会话级设置, 最近的就在尾巴上。
+     * 窗口化恢复的会话往前扫到 seq 0 等于把整份日志按页读回来(几十秒), 而策略是会话级设置, 最近的就在尾巴上。
      *
      * 先按 `Type` 筛再取 `Data`: 负载是惰性回读的, 对尾窗里每条事件都取一次 `Data` 就是每条一次解压+解码
-     * (实测 10 万条尾窗上单次 `EffectivePolicy` 要 107ms, host 给每片日志配策略时乘上片数就是几十秒)。
+     * (单次 `EffectivePolicy` 就要遍历一整段尾窗, host 给每片日志配策略时乘上片数就是几十秒)。
      */
     public static ApprovalPolicy? OverrideOf(Session session)
         => session.LastResidentEventWhere(sessionEvent => sessionEvent.Type == ApprovalEvents.Policy)?.Data

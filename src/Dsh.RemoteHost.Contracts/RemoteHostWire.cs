@@ -30,8 +30,10 @@ public readonly record struct RemoteEventFrame(string SubscriptionId, RemoteSess
  * 会话历史分页请求: 从 FromEvent 起返回装得进 MaxBytes 的一段; 响应里的 TotalEventCount 让客户端接着取下一页。
  * MaxEvents 是可选条数上限(0 表示只按字节切): 手机只要一屏十几条,
  * 只靠字节预算的话一页能装上千条, 传回来的绝大部分立刻被丢掉。
+ * MaxBytes 为 0 表示**不按字节限**: 客户端要的就是 [FromEvent, 末尾), 由宿主的字节预算自然切片。
+ * 协议里因此没有"一页多大"这个数 —— 它是这次搬运的参数, 不是协议常量。
  */
-public sealed record RemoteSessionSnapshotRequest(string SessionId, long FromEvent = 0, int MaxBytes = HostProtocol.SnapshotPageBytes, int MaxEvents = 0);
+public sealed record RemoteSessionSnapshotRequest(string SessionId, long FromEvent = 0, int MaxBytes = 0, int MaxEvents = 0);
 
 /**
  * 会话历史的一页; TotalEventCount 是整段历史的条数, 客户端据此取完剩余各页。
@@ -70,6 +72,34 @@ public sealed record RemoteLogSlice(
     long TotalEventCount,
     string? ApprovalPolicy = null,
     string ContentHash = "");
+
+/**
+ * 日志字节**区间**请求: 从 FromByte 起最多 MaxBytes 字节。MaxBytes 为 0 表示到日志末尾。
+ *
+ * 段的大小由调用方按"日志总字节 / 并行度"算出(见 HostProtocol.LogChunkCapability), 协议里没有页大小常量。
+ */
+public sealed record RemoteLogChunkRequest(string SessionId, long FromByte, int MaxBytes, string? ChannelName = null);
+
+/**
+ * 一段日志字节区间: 起点**吸附到帧边界**, 于是相邻两段可能重叠几个字节。
+ *
+ * Bytes 是头帧 + 从覆盖 FromByte 的那一帧起、装到 MaxBytes 为止的连续帧字节(原样, 不解压)。
+ * FromByte 是这段字节在日志里的真实起点(请求落在帧中间时它会小于请求值); NextByte 是它的结束偏移,
+ * 下一段从这里开始。客户端按 FromSeq 与 EventCount 去重拼接(不按字节偏移), 用 ContentHash 校验整段。
+ */
+public sealed record RemoteLogChunk(
+    byte[] Bytes,
+    SessionHeader Header,
+    long FromByte,
+    long NextByte,
+    long TotalBytes,
+    long FromSeq,
+    int EventCount,
+    long TotalEventCount,
+    string ContentHash,
+    string? ApprovalPolicy = null,
+    /** 走二进制通道时字节不在这条消息里: 客户端按这个名字接受通道并读到流末。 */
+    string? ChannelName = null);
 
 
 /** 远端发起的审批/问答: 需本地决策, 用 RequestId 回填。 */
@@ -464,19 +494,12 @@ public sealed record RemoteSessionSummary
     public bool Deleted { get; init; }
     public string? Summary { get; init; }
 
-    [System.Text.Json.Serialization.JsonIgnore]
     public string Id => Header.Id.Value;
-    [System.Text.Json.Serialization.JsonIgnore]
     public string SessionId => Header.Id.Value;
-    [System.Text.Json.Serialization.JsonIgnore]
     public string Cwd => Header.Cwd ?? "";
-    [System.Text.Json.Serialization.JsonIgnore]
     public string? ProjectPath => Header.Cwd;
-    [System.Text.Json.Serialization.JsonIgnore]
     public string? Title => Header.Title;
-    [System.Text.Json.Serialization.JsonIgnore]
     public long StartedAt => Header.CreatedAt;
-    [System.Text.Json.Serialization.JsonIgnore]
     public long CreatedAt => Header.CreatedAt;
 
     public RemoteSessionSummary(

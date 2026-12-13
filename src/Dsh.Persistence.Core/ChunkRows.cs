@@ -66,7 +66,7 @@ internal static class ChunkRows
      * 一帧明文里有多少条事件、首条序号是多少 —— **只扫描, 不物化 payload**。
      *
      * 窗口化要先知道每帧覆盖多少条事件才能决定尾窗起点, 而那一步如果走完整解码,
-     * 就会把整份日志的事件对象全部物化一遍, 之后正式取窗口再物化一遍(实测 327,855 条解了两遍)。
+     * 就会把整份日志的事件对象全部物化一遍, 之后正式取窗口再物化一遍(同一批事件被解了两遍)。
      * 这里只读 type/seq/seq0 与打包行的成员数组长度, 不建 SessionEvent。
      */
     internal static (long FirstSeq, int EventCount) MeasureStorageRecords(ReadOnlySpan<byte> plain)
@@ -444,7 +444,7 @@ internal static class ChunkRows
             // 打开期间**一定会被问负载**的那几种事件当场物化, 其余走回读。
             // 依据是打开路径的固定访问模式: 折叠要 request/header、request/context、working-directory/change、
             // session/revert, 派生消息要那五种 surface-eligible 类型。它们总共只有几百条, 留着不占什么;
-            // 而如果也让它们回读, 取 400 条散落的负载就等于把整份日志重解压一遍(粗帧日志上实测 3 倍慢)。
+            // 而如果也让它们回读, 取 400 条散落的负载就等于把整份日志重解压一遍(粗帧日志上慢上数倍)。
             if (NeedsPayloadWhileOpening(type) && TryReadPayload(type, record, out var eager))
                 return new SessionEvent(type, seq, time, ignorable, surfaceOp, null, source)
                     { SourceEventSeqs = sourceEventSeqs, Data = eager };

@@ -1,11 +1,18 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Dsh.Lsp.Catalog;
+using Dsh.Lsp.Model;
 using Dsh.Lsp.Protocol;
 using Dsh.Lsp.Workspace;
 
 namespace Dsh.Lsp.Tools;
 
-/** T10 (I3 全局): 跨文件按名字找符号, 带容器与所在索引来源。 */
+/**
+ * T10 (I3 全局): 跨文件按名字找符号, 带容器与所在索引来源。
+ *
+ * 锚点是语言, 不是文件: workspace/symbol 只需要一个已初始化的会话。
+ * path 用于确定语言与回报文档信息, 传目录时按工作区根处理。
+ */
 internal static class LspSearchTool
 {
     public const string Name = "search";
@@ -16,11 +23,14 @@ internal static class LspSearchTool
         => new()
         {
             Name = Name,
-            Description = "Search symbols across the workspace by name: returns name, kind, container, location and which index answered.",
+            Description = "Search symbols across the workspace by name: returns name, kind, container, location and which index answered. "
+                + "Pass language to search a whole language without anchoring on a file.",
             Parameters = LspToolSupport.Parameters(
                 new JsonObject
                 {
-                    ["path"] = LspToolSupport.PathParameter(),
+                    ["path"] = LspToolSupport.StringParameter(
+                        "Anchor file, or a directory to treat as workspace root. Omit when passing language."),
+                    ["language"] = LspToolSupport.StringParameter("Language id to search, such as csharp or typescript."),
                     ["query"] = LspToolSupport.StringParameter("Name fragment to search for."),
                     ["kinds"] = LspToolSupport.StringArrayParameter("Only return these symbol kinds."),
                     ["scope"] = LspToolSupport.StringParameter("workspace or stubs; defaults to workspace."),
@@ -29,54 +39,39 @@ internal static class LspSearchTool
                     ["limit"] = LspToolSupport.NumberParameter($"Page size (default {DefaultLimit})."),
                     ["cursor"] = LspToolSupport.NumberParameter("Offset to continue from, as returned by next."),
                 },
-                "path", "query"),
+                "query"),
             Execute = (args, call) => ExecuteAsync(args, call, session),
         };
 
     private static async Task<object?> ExecuteAsync(JsonElement args, LspToolCall call, LspToolSession session)
     {
-        var path = call.Resolve(args, "path");
-        var (workspace, _) = session.Resolve(args, call);
         var query = LspJson.String(args, "query") ?? throw new ArgumentException("query is required");
+        var (path, language) = Anchor(args, call);
+        session.Promote(language);
+        var (workspace, root) = session.Resolve(args, call);
         var kinds = LspToolSupport.Strings(args, "kinds");
         var limit = Math.Max(1, LspToolSupport.Int(args, "limit", DefaultLimit));
         var cursor = Math.Max(0, LspToolSupport.Int(args, "cursor", 0));
         var stubsOnly = string.Equals(LspJson.String(args, "scope"), "stubs", StringComparison.OrdinalIgnoreCase);
-        var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
-        var pending = workspace.PendingWork(path);
-        var symbols = stubsOnly
-            ? []
-            : (await workspace.GetWorkspaceSymbolsAsync(
-                    LspToolSession.LanguageOf(path),
-                    query,
-                    call.Signal).ConfigureAwait(false))
-                .ToArray();
-        var matches = stubsOnly
-            ? workspace.FindStubs(query)
-                .Select(stub => new SearchHit(stub.Name, stub.Kind, null, stub.Uri, stub.Range, "stubIndex"))
-                .ToArray()
-            : symbols
-                .Select(symbol => new SearchHit(
-                    symbol.Name,
-                    symbol.Kind,
-                    symbol.ContainerName,
-                    symbol.Uri,
-                    symbol.Range,
-                    "workspace/symbol"))
-                .ToArray();
+        DocumentSnapshot? snapshot = path is null
+            ? null
+            : await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
+        // 只给 language 时也打开一份该语言的源文件: 服务器要先看见工作区, workspace/symbol 才有东西可答。
+        if (path is null && !stubsOnly && LspLanguageDiscovery.FirstSourceFile(root, language) is { } anchor)
+            await workspace.GetSnapshotAsync(anchor, null, call.Signal).ConfigureAwait(false);
+        var matches = await MatchesAsync(workspace, args, call, language, query, stubsOnly).ConfigureAwait(false);
         var filtered = matches
             .Where(hit => kinds.Count == 0 || kinds.Contains(hit.Kind))
             .ToArray();
         var (page, more) = LspToolSupport.Page(filtered, limit, cursor);
         if (LspJson.String(args, "index_path") is { Length: > 0 } indexPath)
             await workspace.SaveIndexAsync(indexPath, call.Signal).ConfigureAwait(false);
+        var pending = workspace.PendingWork(language);
         return new JsonObject
         {
-            ["document"] = LspOutlineTool.Document(snapshot),
-            ["metadata"] = LspToolSupport.Metadata(
-                stubsOnly ? "stubIndex" : "workspace/symbol",
-                pending is not null || more,
-                pending ?? (more ? "result paginated by limit" : null)),
+            ["document"] = snapshot is null ? null : LspOutlineTool.Document(snapshot),
+            ["languageId"] = language,
+            ["metadata"] = LspToolSupport.Metadata(stubsOnly ? "stubIndex" : "workspace/symbol", pending, more),
             ["scope"] = stubsOnly ? "stubs" : "workspace",
             ["derived"] = stubsOnly ? LspToolSupport.Derived("heuristic") : null,
             ["symbols"] = new JsonArray(page.Select((hit, index) => (JsonNode?)new JsonObject
@@ -95,6 +90,47 @@ internal static class LspSearchTool
             ["expanded"] = await ExpandAsync(workspace, args, call).ConfigureAwait(false),
         };
     }
+
+    /**
+     * 锚点: 显式 language 优先, 其次由 path 的扩展名推断。
+     *
+     * 传目录时把它当工作区根, 要求同时给 language: 目录本身没有语言。
+     */
+    private static (string? Path, string Language) Anchor(JsonElement args, LspToolCall call)
+    {
+        var requested = LspJson.String(args, "language");
+        if (call.ResolveOptional(args, "path") is not { } fullPath)
+            return (null, requested ?? throw new ArgumentException("pass path or language to pick the language to search"));
+
+        if (Directory.Exists(fullPath))
+            return (null, requested ?? throw new ArgumentException(
+                $"'{fullPath}' is a directory; pass language to search it as a workspace root"));
+
+        return (fullPath, LanguageCatalog.FindByPath(fullPath)?.Id
+            ?? requested
+            ?? throw new NotSupportedException($"no language profile for '{fullPath}'; pass language to pick one"));
+    }
+
+    private static async Task<SearchHit[]> MatchesAsync(
+        LspWorkspace workspace,
+        JsonElement args,
+        LspToolCall call,
+        string language,
+        string query,
+        bool stubsOnly)
+        => stubsOnly
+            ? workspace.FindStubs(query)
+                .Select(stub => new SearchHit(stub.Name, stub.Kind, null, stub.Uri, stub.Range, "stubIndex"))
+                .ToArray()
+            : (await workspace.GetWorkspaceSymbolsAsync(language, query, call.Signal).ConfigureAwait(false))
+                .Select(symbol => new SearchHit(
+                    symbol.Name,
+                    symbol.Kind,
+                    symbol.ContainerName,
+                    symbol.Uri,
+                    symbol.Range,
+                    "workspace/symbol"))
+                .ToArray();
 
     /** expand 给出 stub 名称时, 把那一条桩展开成完整的符号图。 */
     private static async Task<JsonObject?> ExpandAsync(

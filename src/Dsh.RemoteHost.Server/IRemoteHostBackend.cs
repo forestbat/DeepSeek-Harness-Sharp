@@ -146,6 +146,17 @@ public interface IRemoteLogSliceBackend
     Task<RemoteLogSlice> GetSessionLogSliceAsync(string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken);
 }
 
+/**
+ * 会话历史能以**字节区间**交付的后端: 一次给一段从帧边界开始的连续日志字节。
+ *
+ * 支持就通告 `HostProtocol.LogChunkCapability`, 客户端于是按"总字节 ÷ 并行度"自己切段并发取 ——
+ * 线协议里因此没有"一页多少条/多少字节"这类常量。不支持则退回按事件序号切片(IRemoteLogSliceBackend)。
+ */
+public interface IRemoteLogChunkBackend
+{
+    Task<RemoteLogChunk> GetSessionLogChunkAsync(string sessionId, long fromByte, int maxBytes, CancellationToken cancellationToken);
+}
+
 public interface IRemoteEditorBackend
 {
     IEditorService Service { get; }

@@ -89,10 +89,10 @@ public interface ISessionPersistence
     void Delete(SessionId id);
 
     /**
- * 窗口化打开: 只把尾部一段事件读进内存, 更早的留给按页重读。
- * 不支持的实现(以及日志太小、结构不可信的后端判断)返回 null, 调用方退回 Open + Read。
+ * 窗口化打开: 常驻最后一帧, 更早的按帧重读。
+ * 不支持的实现(以及结构不可信的后端判断)返回 null, 调用方退回 Open + Read。
  */
-    SessionWindow? TryOpenWindow(SessionId id, int tailEvents) => null;
+    SessionWindow? TryOpenWindow(SessionId id) => null;
 
     /**
      * 按帧索引取一段**日志字节**: 头帧 + 覆盖 [fromEvent, fromEvent + maxEvents) 的帧, 不解压。
@@ -101,6 +101,30 @@ public interface ISessionPersistence
      * 不支持的后端返回 null, 调用方退回事件快照。
      */
     SessionLogSlice? TryReadLogSlice(SessionId id, long fromEvent, int maxEvents) => null;
+
+    /**
+     * 按**字节区间**取一段日志: 起点吸附到覆盖 fromByte 的那一帧起点, 装到 maxBytes 为止; maxBytes <= 0 表示到末尾。
+     *
+     * 与 TryReadLogSlice 是同一批帧的两个坐标: 那边按事件序号找, 这边按日志字节偏移找。按字节找的好处是
+     * 定界的量(总字节数 / 并行度)由客户端当场算, 不需要预先知道"多少条算一页"。
+     * 不支持的后端返回 null, 调用方退回按事件取。
+     */
+    SessionLogChunk? TryReadLogChunk(SessionId id, long fromByte, int maxBytes) => null;
+
+    /**
+     * 这份会话的日志帧是不是还按写盘预算切着(不是"一事件一帧"的老写法)。
+     *
+     * 只看帧索引与帧头, 不解压: 后台据此决定要不要重写, 于是"要不要合并"由文件自己回答 —
+     * 合并过的会话下次打开直接就是 false, 不会每开一次就重写一遍。
+     */
+    bool NeedsReframe(SessionId id) => false;
+
+    /**
+     * 按写盘预算把日志重写一次(只重组帧边界, 事件与头行不变), 返回是否真的重写了。
+     *
+     * 与 NeedsReframe 成对使用: 老日志合并之后文件本身就换了布局, 不再需要第二次。
+     */
+    bool TryReframeStoredLog(SessionId id) => false;
 
     /**
      * 派生缓存: 上次算出来的表面折叠结果, 只要日志没变短、事件没变少就能接着用。
@@ -138,6 +162,24 @@ public sealed record SessionLogSlice(
     /** 这段字节的内容标识(SHA-256 十六进制)。 */
     public static string HashOf(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
 }
+
+/**
+ * 一段**按字节区间**取的日志: 头帧 + 从覆盖 FromByte 的那一帧起的连续帧, 原样字节。
+ *
+ * FromByte 是这段字节在日志里的真实起点(请求落在帧中间时它小于请求值), NextByte 是它的结束偏移;
+ * 相邻两段因此可能重叠几个字节, 接收方按 FromSeq 去重, 不按字节偏移去重。
+ * TotalBytes 是整份日志的字节数, 客户端据此把整段切成若干段并发取。
+ */
+public sealed record SessionLogChunk(
+    byte[] Bytes,
+    SessionHeader Header,
+    long FromByte,
+    long NextByte,
+    long TotalBytes,
+    long FromSeq,
+    int EventCount,
+    long TotalEventCount,
+    string ContentHash);
 
 /**
  * 表面折叠结果的快照(折叠检查点): 表面是**派生状态**, 折一遍要读整条日志,

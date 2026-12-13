@@ -17,7 +17,7 @@ internal sealed class HarnessHostFixture : IAsyncDisposable
     /** 已实现但暂不通告的能力: 用它把客户端逼到"事件快照"那条老路上(滚动升级期间的真实形态)。 */
     private readonly string[]? _hiddenCapabilities;
 
-    /** 服务端一页历史的字节预算(默认取协议默认值): 用例用它把"一页被截断"做在很小的数据上。 */
+    /** 宿主给事件快照页设的字节上限(为 null 表示不按字节切): 用例用它把"一页被截断"做在很小的数据上。 */
     private readonly int? _snapshotPageBytes;
     private CancellationTokenSource? _serving;
     private Task? _listener;
@@ -94,7 +94,7 @@ internal sealed class HarnessHostFixture : IAsyncDisposable
         var server = new RemoteHostServer(
             new RemoteHostServerOptions(
                 HiddenCapabilities: _hiddenCapabilities,
-                SnapshotPageBytes: _snapshotPageBytes ?? HostProtocol.SnapshotPageBytes),
+                SnapshotPageBytes: _snapshotPageBytes),
             _decorateBackend?.Invoke(_backend) ?? _backend);
         _serving = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var serving = _serving.Token;

@@ -66,6 +66,23 @@ public static class LspToolSupport
         };
 
     /**
+     * 两种"结果不完整"分开报: pending 是服务器还在算, truncated 是被 limit 截断。
+     *
+     * partial 表示二者之一, 供只看布尔值的调用方; 调用方要区分原因时读 pending 与 truncated。
+     */
+    public static JsonObject Metadata(string source, string? pending, bool truncated)
+        => new()
+        {
+            ["source"] = source,
+            ["partial"] = pending is not null || truncated,
+            ["pending"] = pending,
+            ["truncated"] = truncated,
+            ["missing"] = pending ?? (truncated ? TruncatedReason : null),
+        };
+
+    public const string TruncatedReason = "result paginated by limit";
+
+    /**
      * 走降级路径时标注证据强度:
      * evidence = 原文照搬的服务器文本(例如把 hover 当类型);
      * heuristic = 按名字或位置推断(例如把同名符号当引用)。

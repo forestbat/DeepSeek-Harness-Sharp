@@ -29,6 +29,10 @@ internal sealed class RealSessionProbe
         Id = SessionId.Create(Path.GetFileName(sessionDirectory));
     }
 
+    /** 直接指向某一对已经落盘的目录(语料副本用这个: 它不必在本机会话根下)。 */
+    public static RealSessionProbe At(string projectDirectory, string sessionDirectory)
+        => new(projectDirectory, sessionDirectory);
+
     public string ProjectDirectory { get; }
 
     private string SessionDirectory { get; }

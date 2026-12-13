@@ -35,7 +35,7 @@ internal sealed class HarnessSessionTracker : IDisposable
     {
         var header = agent.Session.Header;
         // 种子(fork)里的最后一条用户消息带的是父会话的旧时间: 活动时间不能早于本会话的创建时间。
-        // 只看常驻尾窗: 恢复一个窗口化会话时, 往前扫到 seq 0 就是把 383MB 日志按页读一遍(实测 140s)。
+        // 只看常驻尾窗: 恢复一个窗口化会话时, 往前扫到 seq 0 就是把整份日志按页读一遍(几十秒到分钟级)。
         var lastActivity = agent.Session.LastResidentEventWhere(IsUserActivity)?.Time ?? header.CreatedAt;
         _tracked[agent.Id.Value] = 0;
         _registry.Register(new RemoteSessionSummary(

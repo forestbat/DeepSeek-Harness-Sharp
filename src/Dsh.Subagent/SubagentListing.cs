@@ -24,6 +24,7 @@ public sealed partial class SubagentRuntime
                 Mode = identity.Mode,
                 Label = identity.Label,
                 HasChildren = subagentParents.Contains(candidate.Id),
+                CreatedAt = candidate.Header.CreatedAt,
             });
         }
         return Task.FromResult<IReadOnlyList<SubagentListEntry>>(rows);
@@ -151,6 +152,7 @@ public sealed partial class SubagentRuntime
             HasChildren = subagentParents.Contains(session.Id),
             Parent = parent,
             Depth = depth,
+            CreatedAt = session.Header.CreatedAt,
         };
     }
 

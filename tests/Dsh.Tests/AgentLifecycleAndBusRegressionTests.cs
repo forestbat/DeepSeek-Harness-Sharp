@@ -1067,7 +1067,7 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
             ResidentFrom: 3,
             TotalEvents: allEvents.Length,
             Resident: [allEvents[3], allEvents[4]],
-            ReadPage: (offset, count) => [.. allEvents.Skip((int)offset).Take(count)]);
+            ReadPage: fromSeq => [.. allEvents.Skip((int)fromSeq)]);
 
         var header = new SessionHeader
         {
@@ -1097,17 +1097,17 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
             ResidentFrom: 2,
             TotalEvents: 3,
             Resident: [new() { Type = SessionEventTypes.TurnStart, Seq = 2, Time = BaseTime.ToUnixTimeMilliseconds(), Data = new TurnStartPayload(1) }],
-            ReadPage: (offset, count) => [new() { Type = SessionEventTypes.TurnStart, Seq = offset, Time = BaseTime.ToUnixTimeMilliseconds(), Data = new TurnStartPayload(1) }]);
+            ReadPage: fromSeq => [new() { Type = SessionEventTypes.TurnStart, Seq = fromSeq, Time = BaseTime.ToUnixTimeMilliseconds(), Data = new TurnStartPayload(1) }]);
         var unscheduledId = SessionId.Create($"s-unsched-{Guid.NewGuid():N}");
         var unscheduledSession = Session.FromWindow(unscheduledId, unscheduledWindow, header with { Id = unscheduledId }, inheritedEventCount: 0);
         var stubAgent = new AgentLoopAgent(ctx, unscheduledId, new AgentOptions("p", "m"), unscheduledSession, _ => 0);
-        var faultsBefore = unscheduledSession.PageFaults;
-        // Directly test ScheduleLedger.Of(unscheduledSession) + Create/List incurs 0 page faults.
+        var readsBefore = unscheduledSession.BlockReads;
+        // Directly test ScheduleLedger.Of(unscheduledSession) + Create/List incurs 0 block reads.
         Assert.Empty(ScheduleLedger.Of(unscheduledSession).Active);
-        Assert.Equal(faultsBefore, unscheduledSession.PageFaults);
+        Assert.Equal(readsBefore, unscheduledSession.BlockReads);
         _ = schedules.Create(stubAgent, "new", "new prompt", new ScheduleTiming.After(30));
         Assert.Single(schedules.List(stubAgent));
-        Assert.Equal(faultsBefore, unscheduledSession.PageFaults);
+        Assert.Equal(readsBefore, unscheduledSession.BlockReads);
 
         // Reverting an active schedule updates WakeIndex via session.Reverted subscription.
         var liveHandle = await agents.Create(new CreateAgentOptions(Cwd: _root), TestContext.Current.CancellationToken);

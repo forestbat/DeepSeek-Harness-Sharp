@@ -107,11 +107,13 @@ internal sealed class SessionLogWindowReader
             {
                 var indexed = StartsOf(index);
                 // 结构校验(首帧 0 起、末帧到文件尾、seq 连续)挡不住"整份日志平移过"的索引:
-                // 帧边界要落在真正的帧头上才算数, 否则窗口读会按错位的边界解压(实测首页读不回来)。
+                // 帧边界要落在真正的帧头上才算数, 否则窗口读会按错位的边界解压(首页永远读不回来)。
                 if (SampledStartsAreFrames(stream, indexed))
                     return new SessionLogWindowReader(path, indexed, index);
+                // 索引对不上日志: 只作废索引、按帧头重扫一遍。重扫不解压, 比"退回全量解析"(把整份日志解成
+                // 事件)便宜两个数量级, 而且重扫出来的边界对窗口读完全够用 ——
+                // 每帧装多少事件本来就能在读到时按帧解出来(见 LearnLocked)。
                 SessionLogIndex.Delete(path);
-                return null;
             }
             var scanClock = Stopwatch.StartNew();
             var scanned = ZstdFrames.ScanFrameBoundaries(stream);
@@ -223,7 +225,7 @@ internal sealed class SessionLogWindowReader
      * 尾部窗口: 从末帧按**索引里的事件条数**往回数, 攒够 count 条就解压这一段。
      *
      * 不按字节预估: 一帧装多少事件只由索引的 EventCount 说了算, 而"多少个事件对应多少字节"
-     * 取决于帧内密度 —— 大工具输出与小 chunk 混排时两者相差两个数量级(实测尾窗因此退化成整份解压)。
+     * 取决于帧内密度 —— 大工具输出与小 chunk 混排时两者相差两个数量级(按字节预估会让尾窗退化成整份解压)。
      * 按条数往回数是精确的: 索引命中时零解压(直接读 EventCount), 未建索引时每帧解压一次并缓存。
      */
     public (long From, IReadOnlyList<SessionEvent> Events)? ReadTail(int count)
@@ -281,6 +283,43 @@ internal sealed class SessionLogWindowReader
         }
     }
 
+    /**
+     * 只解 offset 所在的那一帧: 会话的前缀页按帧取。
+     *
+     * 帧就是解压与校验的最小单位, 也是"读不出来"的最小单位 —— 一帧解不开只影响这一帧,
+     * 不像"一页多少条"那样把一个策略数带进存储层。
+     */
+    public (long From, IReadOnlyList<SessionEvent> Events)? ReadFrameAt(long offset)
+    {
+        if (offset < 0)
+            return null;
+        lock (_gate)
+        {
+            var frame = FrameContainingLocked(offset);
+            if (frame < 0)
+                return null;
+            using var stream = new FileStream(_path, FileMode.Open, FileAccess.Read, ReadShare);
+            var events = DecodeFrameRange(_starts[frame], _starts[frame + 1], stream)
+                .Where(sessionEvent => sessionEvent.Seq >= offset)
+                .ToList();
+            return events.Count == 0 ? null : (events[0].Seq, events);
+        }
+    }
+    /**
+     * 最后一帧的整帧内容: 窗口化打开的常驻部分就是它(帧是最小的可解/可校验单位)。
+     */
+    public (long From, IReadOnlyList<SessionEvent> Events)? ReadLastFrame()
+    {
+        lock (_gate)
+        {
+            if (FrameCount == 0)
+                return null;
+            using var stream = new FileStream(_path, FileMode.Open, FileAccess.Read, ReadShare);
+            var last = FrameCount - 1;
+            var events = DecodeFrameRange(_starts[last], _starts[last + 1], stream);
+            return events.Count == 0 ? null : (events[0].Seq, events);
+        }
+    }
     private long TotalEventsLocked()
     {
         if (_total is { } known)
@@ -327,15 +366,15 @@ internal sealed class SessionLogWindowReader
      * 把 [start, end) 这段字节读进来并解压成明文, 不解码成事件。
      *
      * 区间里通常是**很多帧**(一条事件一帧的日志上, 一页 4096 条就是 4096 帧):
-     * 那些帧必须逐帧并行解, 不能交给"解一帧"的入口 —— 后者会整段退回流式解压,
-     * 实测慢 8 倍(23MB/s vs 182MB/s)。帧头只落在行边界上, 所以解出来的明文拼接起来仍然自洽。
+     * 那些帧必须逐帧并行解, 不能交给"解一帧"的入口 —— 后者会整段退回流式解压, 慢上数倍。
+     * 帧头只落在行边界上, 所以解出来的明文拼接起来仍然自洽。
      */
     private byte[] ReadFramePlain(long start, long end, FileStream? shared)
     {
         var buffer = new byte[end - start];
         var readClock = Stopwatch.StartNew();
         // 同一次公开读里复用同一个句柄: 逐帧 new FileStream 在"没有索引 + 细帧"的日志上就是几万次文件打开,
-        // 实测 69,608 次打开要 5.4 s, 而裸读全部字节只要 21 ms —— 打开本身才是 I/O 侧的真开销。
+        // 而打开本身才是 I/O 侧的真开销。
         if (shared is null)
         {
             using var own = new FileStream(_path, FileMode.Open, FileAccess.Read, ReadShare);
@@ -375,7 +414,7 @@ internal sealed class SessionLogWindowReader
      * 用索引把"尾窗要退到哪"一次算准: 攒够 count 条事件即可。
      *
      * **不看 replace 指向哪里** —— 那是 B5 的关键: 跨边界的 replace 不再要求把远端节点塞进窗口,
-     * 折叠到它时按页取(Session 把 PageCache 交给 Surface.Manager)。原来按 replace 目标退窗口,
+     * 折叠到它时按页取(Session 把 BlockCache 交给 Surface.Manager)。原来按 replace 目标退窗口,
      * 对 d 档这类"replace 指向 seq≈0"的日志等于整份解压。
      */
     public long? ResolveTailStart(int count)
@@ -416,7 +455,7 @@ internal sealed class SessionLogWindowReader
         else
         {
             // 学"这帧有几条事件"只解压 + 扫描, 不物化 payload:
-            // 走完整解码会把整份日志的事件对象建一遍, 之后取窗口再建一遍(实测 327,855 条解了两遍)。
+            // 走完整解码会把整份日志的事件对象建一遍, 之后取窗口再建一遍。
             var plain = ReadFramePlain(start, end, shared);
             var (measuredSeq, measuredCount) = ChunkRows.MeasureStorageRecords(plain);
             if (measuredCount == 0)

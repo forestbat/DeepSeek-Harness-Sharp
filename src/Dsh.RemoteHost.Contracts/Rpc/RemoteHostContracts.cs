@@ -60,6 +60,10 @@ public partial interface IHostRpc
     [JsonRpcMethod(HostProtocol.MethodSessionLogSlice)]
     Task<RemoteLogSlice> GetSessionLogSliceAsync(RemoteLogSliceRequest request, CancellationToken cancellationToken = default);
 
+    /** 日志字节区间: 按字节偏移切一段从帧边界开始的字节, 段的大小由调用的客户端算。 */
+    [JsonRpcMethod(HostProtocol.MethodSessionLogChunk)]
+    Task<RemoteLogChunk> GetSessionLogChunkAsync(RemoteLogChunkRequest request, CancellationToken cancellationToken = default);
+
     [JsonRpcMethod(HostProtocol.MethodToolsList)]
     Task<IReadOnlyList<string>> ListToolsAsync(RemoteSessionRef request, CancellationToken cancellationToken = default);
 

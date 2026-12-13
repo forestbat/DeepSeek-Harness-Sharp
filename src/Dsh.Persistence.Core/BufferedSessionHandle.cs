@@ -14,6 +14,8 @@ internal abstract class BufferedSessionHandle : ISessionHandle, ISessionSequence
 {
     private readonly Lock _gate = new();
     private readonly List<SessionEvent> _buffered = [];
+    /** 缓冲里这些事件合起来的明文字节数(落盘判据); 每加一条累加一次, 清空时归零。 */
+    private long _bufferedBytes;
     private Timer? _timer;
     private bool _closed;
     /** 上一次落盘没成功: 之后每条事件都先重试一次落盘。 */
@@ -72,8 +74,14 @@ internal abstract class BufferedSessionHandle : ISessionHandle, ISessionSequence
         }
     }
 
-    /** 缓冲里攒到这么多条就先落盘(字节预算由各后端的帧切分自己管)。 */
-    protected abstract int MaxBufferedEvents { get; }
+    /**
+     * 缓冲里的**明文字节**攒到这么多就先落盘(条数不是判据: 一条工具输出顶几百条 chunk)。
+     * 帧预算与这里同一个数, 于是"落盘的一批"正好接近"一帧"。
+     */
+    protected abstract int MaxBufferedBytes { get; }
+
+    /** 缓冲里的事件条数上限; 默认不设(返回 int.MaxValue), 只有用例会把它压小来把帧切成想要的形状。 */
+    protected virtual int MaxBufferedEvents => int.MaxValue;
 
     /** 缓冲里的事件等这么久就落盘(崩溃窗口的上界)。 */
     protected abstract TimeSpan DrainInterval { get; }
@@ -189,15 +197,16 @@ internal abstract class BufferedSessionHandle : ISessionHandle, ISessionSequence
             var wasEmpty = _buffered.Count == 0;
             foreach (var sessionEvent in events)
             {
-                if (_buffered.Count >= MaxBufferedEvents)
+                if (_bufferedBytes >= MaxBufferedBytes || _buffered.Count >= MaxBufferedEvents)
                     DrainLocked();
                 _buffered.Add(sessionEvent);
+                _bufferedBytes += sessionEvent.RecordLength;
                 _cursor += 1;
             }
             _issued = Math.Max(_issued, _cursor);
             OnBufferedChanged();
-            // 首次落盘、上次卡住、缓冲吃满: 立刻写。其余按时间窗攒批(消息与 chunk 一视同仁)。
-            if (!_materialized || _stalled || _buffered.Count >= MaxBufferedEvents)
+            // 首次落盘、上次卡住、缓冲吃满一个帧预算: 立刻写。其余按时间窗攒批(消息与 chunk 一视同仁)。
+            if (!_materialized || _stalled || _bufferedBytes >= MaxBufferedBytes || _buffered.Count >= MaxBufferedEvents)
                 DrainLocked();
             else if (wasEmpty)
                 ScheduleDrain();
@@ -271,6 +280,7 @@ internal abstract class BufferedSessionHandle : ISessionHandle, ISessionSequence
                 // 这批事件不能丢: 先另存一份, 再决定要不要把失败交出去。
                 SaveTail(_buffered, error);
                 _buffered.Clear();
+                _bufferedBytes = 0;
                 // 写权不在自己手里是"停写"的正常结局; 存储被改坏之类必须让调用方知道。
                 if (error is not SessionWriteBusyException)
                     throw;
@@ -357,6 +367,7 @@ internal abstract class BufferedSessionHandle : ISessionHandle, ISessionSequence
             CommitEvents([.. _buffered]);
             _materialized = true;
             _buffered.Clear();
+            _bufferedBytes = 0;
             _durableCursor = _cursor;
             _stalled = false;
             AfterCommit();
@@ -382,6 +393,7 @@ internal abstract class BufferedSessionHandle : ISessionHandle, ISessionSequence
             return false;
         _buffered.Clear();
         _buffered.AddRange(missing);
+        _bufferedBytes = missing.Sum(sessionEvent => (long)sessionEvent.RecordLength);
         _cursor = stored + missing.Count;
         _issued = _cursor;
         _durableCursor = stored;
@@ -409,6 +421,7 @@ internal abstract class BufferedSessionHandle : ISessionHandle, ISessionSequence
             return false;
         _buffered.Clear();
         _buffered.AddRange(rebased);
+        _bufferedBytes = rebased.Sum(sessionEvent => (long)sessionEvent.RecordLength);
         _cursor = rebased[0].Seq + rebased.Count;
         _issued = _cursor;
         _durableCursor = rebased[0].Seq;

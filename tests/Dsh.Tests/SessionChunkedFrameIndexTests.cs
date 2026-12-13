@@ -9,7 +9,7 @@ namespace Dsh.Tests;
  *
  * 现场形状: 一条 text-chunks 记录是多**行** JSON, 而帧预算按**字节**切, 于是一条记录会被切在两个帧之间 ——
  * 前半帧结束时那条记录还没闭合成一条事件, 差分计数是 0。索引校验原先要求"头帧之后每一帧都必须含事件",
- * 于是这种日志的索引被整份判失效: 每次打开都全量解析(18MB 的会话实测 4.4 秒), 字节切片路径永远返回 null
+ * 于是这种日志的索引被整份判失效: 每次打开都全量解析(每次打开都要付一遍全量解析), 字节切片路径永远返回 null
  * (客户端只能按事件快照取 ~500MB JSON), 而"翻一页"也不再走索引。三条后果都只在大会话上显形。
  */
 public sealed class SessionChunkedFrameIndexTests : IDisposable
@@ -30,7 +30,7 @@ public sealed class SessionChunkedFrameIndexTests : IDisposable
         var events = BuildEvents(header, EventCount);
         // 造出"一帧装下整段历史"的老形状: 写批次给一个巨大的明文字节预算。默认开启打包,
         // 于是 chunk 会合成一条多行记录 —— 重切时它正好被切在两个帧之间。
-        var coarse = new JsonlWriteBatch(JsonlWriteBatch.DefaultMaxEvents, TimeSpan.FromMilliseconds(10))
+        var coarse = new JsonlWriteBatch(int.MaxValue, TimeSpan.FromMilliseconds(10))
         {
             MaxPlaintextBytes = 256 * 1024 * 1024,
         };
@@ -90,7 +90,7 @@ public sealed class SessionChunkedFrameIndexTests : IDisposable
             Assert.Equal(middleEvents[position - 1].Seq + 1, middleEvents[position].Seq);
 
         // 4. 尾窗走的也是同一份帧边界: 常驻事件必须从 ResidentFrom 连续到日志末尾。
-        var window = Assert.IsType<SessionWindow>(reopened.TryOpenWindow(header.Id, 20_000));
+        var window = Assert.IsType<SessionWindow>(reopened.TryOpenWindow(header.Id));
         Assert.Equal(events.Count, window.TotalEvents);
         Assert.Equal(window.ResidentFrom, window.Resident[0].Seq);
         Assert.Equal(events.Count - 1, window.Resident[^1].Seq);

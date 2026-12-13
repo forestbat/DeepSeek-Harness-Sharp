@@ -319,7 +319,7 @@ public class BasicCompactionEngine : CompactionEngine, IDisposable
                     operationSignal.ThrowIfCancellationRequested();
                     // 手动压缩的失败原先只以 CommandResult 的形式回到界面, 日志里什么都不留,
                     // 事后无法判断是选区问题、摘要问题还是持久化问题。原因(内层异常)也要记:
-                    // 外层消息对"落盘为什么失败"一个字都没有(实测: 真正的原因是写租约被别的进程接管)。
+                    // 外层消息对"落盘为什么失败"一个字都没有(真正的原因可能是写租约被别的进程接管)。
                     Ctx.LoggerFor(ServiceName).Warn($"compaction (manual) failed: {error.GetType().Name}: {LlmFailureClassifiers.ErrorChain(error)}");
                     throw;
                 }

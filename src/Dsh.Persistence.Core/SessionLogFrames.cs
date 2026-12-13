@@ -22,6 +22,18 @@ public sealed record SessionLogFrames(
         public long MinReplaceStart { get; init; } = long.MaxValue;
     }
 
+    /** 一帧在日志里的**字节区间**: 按字节取区间时用它定位(后端各自给出自己的偏移)。 */
+    public readonly record struct ByteFrame(long Start, long End, long FirstSeq, int EventCount, byte[] Bytes);
+
+    /** 整份日志的字节数; 0 表示这个后端不按字节交日志(那时整段历史只能按事件取)。 */
+    public long TotalBytes { get; init; }
+
+    /**
+     * 覆盖 [fromByte, fromByte + maxBytes) 的那些帧(不解压), maxBytes <= 0 表示到末尾; null 表示后端不支持按字节取。
+     * 起点必须回流到覆盖 fromByte 的那一帧: 帧边界只落在行边界上, 从帧中间开始的一段解不出完整记录。
+     */
+    public Func<long, int, IEnumerable<ByteFrame>>? ReadByteRange { get; init; }
+
     /** `maxEvents <= 0` 表示"从这里到末尾"。 */
     public IEnumerable<Frame> All => ReadFrames(0, 0);
 
@@ -56,6 +68,38 @@ public sealed record SessionLogFrames(
         }
         return new SessionLogSlice(bytes, Header, frames[0].FirstSeq, frames.Sum(frame => frame.EventCount),
             TotalEventCount, SessionLogSlice.HashOf(bytes));
+    }
+
+    /**
+     * 覆盖 `[fromByte, fromByte + maxBytes)` 的那一段日志字节: 头帧 + 命中帧, 一个字节都不解压。
+     *
+     * 从字节偏移切而不是从事件序号切, 是为了让"一段多大"由总字节数当场算出(见 `HostProtocol.LogChunkCapability`):
+     * 宿主不必知道客户端打算分几段, 客户端也不必知道"多少条算一页"。
+     * `FromByte` 是这段字节的真实起点: 请求落在帧中间时它回流到那一帧的起点, 并如实回报。
+     */
+    public SessionLogChunk? ToChunk(long fromByte, int maxBytes)
+    {
+        if (ReadByteRange is null || TotalBytes <= 0 || TotalEventCount <= 0)
+            return null;
+        var frames = ReadByteRange(Math.Clamp(fromByte, 0, TotalBytes), maxBytes).ToList();
+        if (frames.Count == 0)
+            return null;
+        var total = HeaderFrame.Length + frames.Sum(frame => frame.Bytes.Length);
+        if (total > int.MaxValue)
+            throw new IOException($"session log window is larger than addressable memory: {total} bytes");
+        var bytes = new byte[total];
+        HeaderFrame.CopyTo(bytes, 0);
+        var offset = HeaderFrame.Length;
+        foreach (var frame in frames)
+        {
+            frame.Bytes.CopyTo(bytes, offset);
+            offset += frame.Bytes.Length;
+        }
+        var eventCount = frames.Sum(frame => frame.EventCount);
+        if (eventCount > int.MaxValue)
+            throw new IOException($"session log window holds more than addressable events: {eventCount}");
+        return new SessionLogChunk(bytes, Header, frames[0].Start, frames[^1].End, TotalBytes,
+            frames[0].FirstSeq, (int)eventCount, TotalEventCount, SessionLogSlice.HashOf(bytes));
     }
 
     /** 整份日志按原样写出(导出成 `session.jsonl.zstd` / 交给别的中心): 头帧 + 全部帧。 */

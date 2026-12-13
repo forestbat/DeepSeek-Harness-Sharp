@@ -72,7 +72,9 @@ public sealed class SessionStore : Service
             session.Renumbered += renumbered;
         }
         // 公告在锁外: 持久化收到它就会回查本 store, 持锁发事件等于把锁交给订阅者。
-        Ctx.Emit(new SessionCreatedNotification(session));
+        // 镜像不公告: 它不是本进程拥有的会话, 订阅者(持久化接管/落盘/检查点)对它的动作都是对着别人日志的多余写入。
+        if (!session.IsMirror)
+            Ctx.Emit(new SessionCreatedNotification(session));
         return detach;
     }
 

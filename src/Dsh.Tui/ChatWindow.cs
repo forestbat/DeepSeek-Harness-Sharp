@@ -44,6 +44,7 @@ public sealed partial class ChatWindow : IDisposable
     private SessionId? _ideTimelineSession;
     private IReadOnlyList<string> _providerCatalogCandidates = [];
     private ProviderCatalogSnapshot? _providerCatalog;
+    private bool _providerCatalogLoaded;
     /** Cancelled by Dispose: background work started by this window must not outlive it. */
     private readonly CancellationTokenSource _lifetime = new();
     private Task _providerCatalogRefresh = Task.CompletedTask;
@@ -223,7 +224,14 @@ public sealed partial class ChatWindow : IDisposable
     internal IReadOnlyList<string> SkillCandidates => _skillCandidates;
 
     /** models.dev 目录里当前有适配器可服务的 provider 名(`/provider add` 的候选)。 */
-    internal IReadOnlyList<string> ProviderCatalogCandidates => _providerCatalogCandidates;
+    internal IReadOnlyList<string> ProviderCatalogCandidates
+    {
+        get
+        {
+            EnsureProviderCatalog();
+            return _providerCatalogCandidates;
+        }
+    }
 
     internal SubagentDirectory Subagents => _subagents;
 
@@ -1786,11 +1794,11 @@ public sealed partial class ChatWindow : IDisposable
             pane.AppendRaw($"  jump 失败: 消息 #{seq} 不在时间线里(可能已被回退)\n");
             return;
         }
-        // 目标比当前转录更早时先把更早的历史接上。一次补到目标所在页, 不逐页爬:
-        // 每次补页都要重放 [_replayFrom, ResidentFrom) 整段, 逐页补是 O(页数²)(百万条会话要几分钟),
-        // 一次到位只付一次整段重放; 起点取 min(下一页, 目标), 所以目标必定落在重放区间里。
-        if (pane.TryScrollToUserMessage(index, messages.Count)
-            || (pane.LoadOlderHistoryTo(seq) && pane.TryScrollToUserMessage(index, messages.Count)))
+        // 目标在窗口之外: 把窗口挪到目标那一条附近(前后各一段上下文), 再把视口放到目标上。
+        // 只解这一小段, 不是把整份历史读进来; 还要看的更多上下文由绘制期与滚动按需补。
+        pane.ShowWindowAround(seq);
+        if (pane.MessageIndexWithinWindow(seq) is var local and >= 0
+            && pane.TryScrollToUserMessage(local, pane.WindowMessageCount))
             return;
         var reason = pane.OlderHistoryStatusText ?? $"消息 #{seq} 已不在会话日志里";
         pane.AppendRaw($"  jump 失败: #{seq} 跳不过去 · {reason}\n");
@@ -1857,7 +1865,7 @@ public sealed partial class ChatWindow : IDisposable
         try
         {
             // 分叉要在持有会话的那一侧执行: 客户端在本进程复制前缀只会得到一份宿主不认的日志。
-            forked = await _sessions.ForkAsync(pane.Agent.Id.Value, seq, _lifetime.Token);
+            forked = await _sessions.ForkAsync(pane.Agent.Id.Value, seq, _lifetime.Token, pane.CurrentCwd());
         }
         catch (Exception error) when (error is InvalidOperationException or IOException)
         {
@@ -3221,12 +3229,25 @@ public sealed partial class ChatWindow : IDisposable
         _ = LoadSkillCandidatesAsync(catalog);
     }
 
-    /** 先读缓存(菜单立即可用), 过期再后台刷新; 失败只记日志, 候选退回缓存内容。 */
+    /**
+     * 先读缓存(菜单立即可用), 过期再后台刷新; 失败只记日志, 候选退回缓存内容。
+     *
+     * 读缓存本身是磁盘活, 不再放在构造路径上: 这里只起后台刷新, 真正需要候选时(补全菜单/`/provider add`)
+     * 由 `EnsureProviderCatalog` 现场读一次 —— 打开会话不该为"用户可能按 Tab"先等一次磁盘。
+     */
     private void LoadProviderCatalogCandidates()
+        // 整段丢到线程池: `LoadAsync` 在第一次 await 之前会同步读缓存(必要时还会问网络),
+        // 留在构造线程上就是"打开会话时多等几秒"。结果回来后再经 `QueueAction` 落到 UI 线程。
+        => _providerCatalogRefresh = Task.Run(() => RefreshProviderCatalogCandidatesAsync(_lifetime.Token));
+
+    /** 需要候选/按 id 查 provider 时补读缓存: 构造时没读, 这里读一次并记住。 */
+    private void EnsureProviderCatalog()
     {
+        if (_providerCatalogLoaded)
+            return;
+        _providerCatalogLoaded = true;
         _providerCatalog = ProviderCatalog.LoadCached(_home);
         _providerCatalogCandidates = CatalogCandidates(_providerCatalog);
-        _providerCatalogRefresh = RefreshProviderCatalogCandidatesAsync(_lifetime.Token);
     }
 
     private async Task RefreshProviderCatalogCandidatesAsync(CancellationToken cancellationToken)
@@ -3236,8 +3257,13 @@ public sealed partial class ChatWindow : IDisposable
             var snapshot = await ProviderCatalog.LoadAsync(_home, OutboundProxy.FromContext(_ctx), refresh: false, cancellationToken).ConfigureAwait(false);
             if (cancellationToken.IsCancellationRequested)
                 return;
-            _providerCatalog = snapshot;
-            _providerCatalogCandidates = CatalogCandidates(snapshot);
+            // 字段在 UI 线程上赋值: 候选会被补全菜单/`/provider add` 在读, 写到一半的引用对它们就是数据丢失。
+            QueueAction(() =>
+            {
+                _providerCatalog = snapshot;
+                _providerCatalogCandidates = CatalogCandidates(snapshot);
+                _providerCatalogLoaded = true;
+            });
             if (snapshot.Error is { Length: > 0 } error)
                 _ctx.LoggerFor("tui").Warn($"provider catalog: {error}");
         }
@@ -3252,7 +3278,10 @@ public sealed partial class ChatWindow : IDisposable
 
     /** 目录里的一条 provider(按 id 查): `/provider add` 选中它后自动带出 baseUrl/type/models。 */
     internal ProviderCatalogEntry? FindCatalogProvider(string id)
-        => _providerCatalog?.Providers.FirstOrDefault(entry => string.Equals(entry.Id, id, StringComparison.OrdinalIgnoreCase));
+    {
+        EnsureProviderCatalog();
+        return _providerCatalog?.Providers.FirstOrDefault(entry => string.Equals(entry.Id, id, StringComparison.OrdinalIgnoreCase));
+    }
 
     private static IReadOnlyList<string> CatalogCandidates(ProviderCatalogSnapshot snapshot)
         => [.. snapshot.Providers.Where(provider => provider.Type is not null).Select(provider => provider.Id)];

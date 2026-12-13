@@ -48,9 +48,11 @@ internal sealed class HostRelay(WebSocket socket, MachineConnection machine, Fun
                 var received = await socket.ReceiveAsync(chunk.AsMemory(), _lifetime.Token).ConfigureAwait(false);
                 if (received.MessageType == WebSocketMessageType.Close)
                     break;
-                if (received.MessageType != WebSocketMessageType.Text || message.Length + received.Count > JsonRpcChannel.MaxFrameBytes)
+                // 浏览器发过来的都是小请求(上传块的字节上限由宿主在 UploadRef.ChunkBytes 里声明, 中继不重复它);
+                // 这里只拒绝"这条消息大到一个数组都装不下"的输入 —— 限制来自地址空间, 不是某个帧上限常量。
+                if (received.MessageType != WebSocketMessageType.Text || message.Length + received.Count > Array.MaxLength)
                 {
-                    await socket.CloseOutputAsync(WebSocketCloseStatus.InvalidMessageType, "expected a JSON-RPC text message within the host frame limit", _lifetime.Token).ConfigureAwait(false);
+                    await socket.CloseOutputAsync(WebSocketCloseStatus.InvalidMessageType, "expected a JSON-RPC text message that fits one buffer", _lifetime.Token).ConfigureAwait(false);
                     break;
                 }
                 message.Write(chunk, 0, received.Count);

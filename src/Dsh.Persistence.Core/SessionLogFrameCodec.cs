@@ -22,14 +22,15 @@ public static class SessionLogFrameCodec
     {
         ArgumentNullException.ThrowIfNull(sliceBytes);
         var frames = EventFrames(sliceBytes);
-        var envelopes = new List<Envelope>();
-        var raw = new List<ChunkRows.StoredEnvelope>();
-        for (var index = 0; index < frames.Count; index += 1)
+        // 帧之间互不依赖: 逐帧解压可以并行, 拼回时仍按帧序(序号因此天然递增)。
+        var perFrame = new List<Envelope>?[frames.Count];
+        Parallel.For(0, frames.Count, index =>
         {
-            raw.Clear();
             var frame = frames[index];
             var plain = ZstdFrames.DecompressFrame(sliceBytes, frame.Start, frame.End - frame.Start, frame.Start);
+            var raw = new List<ChunkRows.StoredEnvelope>();
             ChunkRows.ReadEnvelopes(plain, raw);
+            var envelopes = new List<Envelope>(raw.Count);
             foreach (var envelope in raw)
             {
                 if (envelope.Seq < fromSeq || envelope.Seq >= toSeqExclusive)
@@ -37,9 +38,44 @@ public static class SessionLogFrameCodec
                 envelopes.Add(new Envelope(envelope.Seq, envelope.Time, envelope.Type, index,
                     envelope.LineStart, envelope.LineLength));
             }
+            perFrame[index] = envelopes;
+        });
+        var all = new List<Envelope>();
+        foreach (var frameEnvelopes in perFrame)
+        {
+            if (frameEnvelopes is not null)
+                all.AddRange(frameEnvelopes);
         }
-        envelopes.Sort((left, right) => left.Seq.CompareTo(right.Seq));
-        return envelopes;
+        // 交错写过的日志可能出现"序号落后整块重放"的行: 排序让二分查找的前提成立。
+        all.Sort((left, right) => left.Seq.CompareTo(right.Seq));
+        return all;
+    }
+
+    /**
+     * 只解**这一帧**, 交回它从 fromSeq 起的事件。
+     *
+     * 帧是解压/校验的最小单位: 补页、跳转、渲染一条都只该付这一帧的成本, 而不是整个切片(一段 = 几十帧)。
+     * 一次解压交出整帧, 调用方按需挑, 不为同一帧反复解压。
+     */
+    public static IReadOnlyList<SessionEvent> DecodeFrame(byte[] sliceBytes, int frameIndex, long fromSeq)
+    {
+        var frames = EventFrames(sliceBytes);
+        if (frameIndex < 0 || frameIndex >= frames.Count)
+            throw new FormatException($"frame {frameIndex} does not exist in a {frames.Count}-frame slice");
+        var frame = frames[frameIndex];
+        var plain = ZstdFrames.DecompressFrame(sliceBytes, frame.Start, frame.End - frame.Start, frame.Start);
+        // 一趟解完整帧, 再按序号裁: 一帧里可能只有**一条** chunk 打包行, 而它展开后是成百上千条事件。
+        // 按信封逐条解会把同一行展开 N 次, 补页/跳转因此从毫秒级退化到分钟级。
+        var decoded = DecodePlain(plain, 0);
+        if (fromSeq <= 0)
+            return decoded;
+        var events = new List<SessionEvent>(decoded.Count);
+        foreach (var sessionEvent in decoded)
+        {
+            if (sessionEvent.Seq >= fromSeq)
+                events.Add(sessionEvent);
+        }
+        return events;
     }
 
     /** 按信封的位置解出**那一条**记录的事件(打包行会一次给出它的整块成员)。 */

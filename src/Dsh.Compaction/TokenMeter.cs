@@ -195,7 +195,7 @@ public sealed class TokenMeter : Service, IDisposable
      * 起点: 直接从**会话表面**播种, 只解压表面上的那些事件, 而不是把整条日志重放一遍。
      *
      * 表面就是这次请求要发的内容(见 Measure), 它上面的节点数比事件数小两三个数量级
-     * (实测百万条事件的会话只有 88 个节点), 重放整条日志等于为了几万个序号去解析上百万条事件。
+     * (百万条事件的会话也只有几十个节点), 重放整条日志等于为了几万个序号去解析上百万条事件。
      * 代价是"上一个 step 是否开着"无从得知(那要 step/start, 而它不在表面上), 所以置 SeededFromSurface:
      * 之后的助手消息只更新表面与令牌, 不再要求配对的 step/start。
      */
@@ -231,7 +231,7 @@ public sealed class TokenMeter : Service, IDisposable
             if (sessionEvent.SurfaceOp is null)
                 continue;
             // 锚点之后一旦发生过 replace(压缩/剪枝), 表面就不是"那次请求时的那份"了:
-            // 用量基线配新表面会把差额算错(实测压缩后仍显示压缩前的占用)。这种情况宁可不给锚点。
+            // 用量基线配新表面会把差额算错(压缩之后仍显示压缩前的占用)。这种情况宁可不给锚点。
             if (SurfaceChangedAfter(session, seq))
                 return;
             var index = state.Surface.FindIndex(node => node.Seq == seq);
@@ -342,7 +342,7 @@ public sealed class TokenMeter : Service, IDisposable
             /*
              * 锚点记录"这次请求实际发出去的表面": 用当前表面而不是 step/start 时的快照。
              * 系统消息与本步的用户消息都在 step/start 之后才写入表面, 却已经在这次请求里发出去了;
-             * 若按开始时的快照算, 它们会被当成"请求之后新增的内容"再计一次(实测多算 193 token)。
+             * 若按开始时的快照算, 它们会被当成"请求之后新增的内容"再计一次(会把同一段内容多算一遍)。
              */
             IReadOnlyList<TokenSurfaceNode> anchorNodes = [.. state.Surface];
             nextAnchor = assistant.Usage is not null && nextHeader is not null
