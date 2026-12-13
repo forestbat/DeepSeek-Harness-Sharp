@@ -48,21 +48,49 @@ internal sealed class TranscriptHistoryIndex
     /** 标记 [fromSeq, 末尾) 已经完整收录。 */
     public void CoverFrom(long fromSeq) => CoveredFrom = Math.Min(CoveredFrom, fromSeq);
 
+    /**
+     * 有序插入一条消息: 事件**不按 seq 到达**。
+     *
+     * 回放尾窗、Home 回到开头、补页往前接, 三条路径的先后顺序由用户按键决定 —— 先到的是哪一段都有可能。
+     * "只接在末尾"会把反向到达的那一批整批丢掉(用户在这个会话里按过一次 Home, 索引就只剩开头那三条)。
+     */
     public void AddMessage(long seq, long time, string text)
     {
         if (text.Length == 0 || Contains(seq))
             return;
-        // 已载入区间内的追加天然递增(按 seq 回放); 补页则整段插到前面, 由 Merge 处理。
-        if (_messages.Count > 0 && _messages[^1].Seq >= seq)
-            return;
-        _messages.Add(new SessionTimeline.Entry(seq, time, text));
+        var low = 0;
+        var high = _messages.Count;
+        while (low < high)
+        {
+            var middle = (low + high) >>> 1;
+            var current = _messages[middle].Seq;
+            if (current == seq)
+                return;
+            if (current < seq)
+                low = middle + 1;
+            else
+                high = middle;
+        }
+        _messages.Insert(low, new SessionTimeline.Entry(seq, time, text));
     }
 
+    /** 有序插入一个回合起点(理由同 {@link AddMessage}): 回合起点同样可能反向到达。 */
     public void AddTurnStart(long seq)
     {
-        if (_turnStarts.Count > 0 && _turnStarts[^1] >= seq)
-            return;
-        _turnStarts.Add(seq);
+        var low = 0;
+        var high = _turnStarts.Count;
+        while (low < high)
+        {
+            var middle = (low + high) >>> 1;
+            var current = _turnStarts[middle];
+            if (current == seq)
+                return;
+            if (current < seq)
+                low = middle + 1;
+            else
+                high = middle;
+        }
+        _turnStarts.Insert(low, seq);
     }
 
     public void AddReverted(long from, long to)
@@ -92,15 +120,12 @@ internal sealed class TranscriptHistoryIndex
     {
         foreach (var (from, to) in reverted)
             AddReverted(from, to);
-        // 只收比现有第一条更早的: 两批都按 seq 递增, 所以这就是"差集"。
-        var firstSeq = _messages.Count > 0 ? _messages[0].Seq : long.MaxValue;
-        var earlier = messages.Where(entry => entry.Seq < firstSeq && !Contains(entry.Seq)).ToList();
-        if (earlier.Count > 0)
-            _messages.InsertRange(0, earlier);
-        var firstTurn = _turnStarts.Count > 0 ? _turnStarts[0] : long.MaxValue;
-        var earlierTurns = turnStarts.Where(seq => seq < firstTurn).ToList();
-        if (earlierTurns.Count > 0)
-            _turnStarts.InsertRange(0, earlierTurns);
+        // 按 seq 逐条并进来, 不假设这一批一定比现有的更早: 用户先按 Home 再开 /timestamp 时,
+        // 索引里已经有了开头那几条, 而这一批是它**后面**的两百多条 —— 只收"更早的"会把它们全丢掉。
+        foreach (var entry in messages)
+            AddMessage(entry.Seq, entry.Time, entry.Text);
+        foreach (var seq in turnStarts)
+            AddTurnStart(seq);
         CoverFrom(coveredFrom);
     }
 

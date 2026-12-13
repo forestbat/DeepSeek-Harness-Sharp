@@ -1199,10 +1199,27 @@ public sealed class ChatPane : ITuiPane
         var top = Math.Clamp(ScrollOffset, 0, Math.Max(0, rows.Count - 1));
         if (top + rect.Height <= rows.Count)
             return null;
+        // 缺的是**下面**还是**上面**, 必须按视口的位置分开判: 往前补的行落在视口上方, 一点也补不到
+        // 视口下面的空白里。两者混着来就会原地打转 —— 尾部窗口只有一行时, 每轮都往前补, 判据始终成立,
+        // 于是一次按键把整份日志从尾读到 #0。
+        // 补页会把跟随关掉(用户主动往上翻就是这个意思), 但这里是**绘制期**在补: 视口本来就贴在末尾,
+        // 补进来的旧内容在它上面, 末尾还是末尾 —— 跟随必须留着, 否则补两轮之后就开始把视口往上锚,
+        // 判据永远不成立, 一路补到 #0(一次 Home/End 读完整份日志)。
+        var following = StickToBottom;
         if (HasNewerHistory && LoadNewerPage())
+        {
+            StickToBottom |= following;
             return _wrapRows;
+        }
+        // 视口不在窗口顶部就说明缺的只是下面; 后面已经没有历史时, 到此为止。
+        if (top > 0)
+            return null;
+        // 视口贴在窗口顶部、整屏还没被填满: 往前补, 直到这一屏有内容。
         if (HasOlderHistory && LoadOlderPage())
+        {
+            StickToBottom |= following;
             return _wrapRows;
+        }
         return null;
     }
 
@@ -1523,6 +1540,13 @@ public sealed class ChatPane : ITuiPane
      */
     public void ShowWindowAround(long seq)
     {
+        // 目标已经在窗口里就只滚动, 不重放: 窗口宽度由**当前**窗口的密度换算(见 EstimateEvents),
+        // 重放一次密度就变一次, 同一条消息连跳两次会得到两段宽窄不同的窗口 —— 用户看到的是画面自己缩了一下。
+        if (_replayFrom <= seq && seq < _blockTo && MessageIndexWithinWindow(seq) is var inside and >= 0)
+        {
+            TryScrollToUserMessage(inside, WindowMessageCount);
+            return;
+        }
         // 窗口只装目标两侧各一屏: 一个回合可能是几万条事件(流式分片 + 工具轨迹), 按回合取窗口
         // 就把"跳到这条消息"变成"把整个回合读完" —— 用户按下去要等肉眼可见的时间。
         // 更远的两侧由绘制期与滚动按屏补(见 FillViewportOnce), 用户继续翻就是了。
@@ -2517,19 +2541,26 @@ public sealed class ChatPane : ITuiPane
     private void JumpToTranscriptHead()
     {
         StickToBottom = false;
-        // 窗口从 #0 起: 会话的第一条消息必须真的在转录里(窗口化恢复的常驻段只有尾巴)。
-        // 视口停在第一条消息那一行, 而不是那一行之前的回合标记上 —— 用户按 Home 是要看会话从哪开始。
-        ShowHistoryWindow(0, FirstTurnEnd());
+        // 窗口从 #0 起, 只要一屏: 会话的第一条消息就在开头这几条事件里。
+        // **不能**拿"下一条用户消息"当终点 —— 索引还没覆盖前缀时它就是日志末尾(见 NextBoundaryAfter),
+        // 那样按一次 Home 就是把几十万条事件整段读进来再渲染一遍, 整个 TUI 卡在那里。
+        // 视口需要的更多上下文由绘制期按屏补(FillViewportOnce), 一次按键只付一屏的钱。
+        ShowHistoryWindow(0, Math.Max(1, EstimateEvents(PageRows)));
         ScrollToWindowMessage(0);
     }
 
-    /** 开头那一段的终点: 第一条消息之后的下一条用户消息(没有就取会话内容末尾)。 */
-    private long FirstTurnEnd() => NextBoundaryAfter(0);
-
+    /**
+     * 回到会话末尾: 窗口挪回**常驻尾窗**, 再贴底。
+     *
+     * 只把 StickToBottom 置 true 是不够的: 窗口停在中段时,"贴底"贴的是那一段的底部, 用户按了 End 还在原地。
+     * 常驻尾窗本来就在内存里(打开会话时读的就是它), 所以这一次按键一次盘都不读;
+     * 视口比尾窗高时由绘制期往上补(见 FillViewportOnce)。
+     */
     private void JumpToTranscriptTail()
     {
-        ScrollOffset = 0;
+        ShowHistoryWindow(Session.ResidentFrom, Session.Seq);
         StickToBottom = true;
+        ScrollOffset = 0;
     }
 
     private void MoveMenuSelection(int direction)
