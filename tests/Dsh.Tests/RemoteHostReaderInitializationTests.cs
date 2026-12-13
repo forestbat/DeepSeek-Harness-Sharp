@@ -235,6 +235,8 @@ public sealed class RemoteHostReaderInitializationTests
 
         public Task SessionsChangedAsync(RemoteSessionChange change, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
+        public Task SubagentsChangedAsync(RemoteSubagentChange change, CancellationToken cancellationToken = default) => Task.CompletedTask;
+
         public Task NotifyChangedAsync(RemoteNotificationChange change, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
         /** client.ide.* 两条反向方法按线协议名登记。 */

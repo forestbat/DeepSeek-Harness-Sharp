@@ -104,7 +104,7 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
     {
         var id = SessionId.Create(sessionId);
         var approvals = runtime.App.Ctx.Get<ApprovalService>(ApprovalService.ServiceName, false);
-        var (logLength, revision) = LogStamp(id);
+        var (logLength, revision, inherited) = LogStamp(id);
         if (runtime.Store.Get(id) is { } session)
         {
             var total = session.Seq;
@@ -115,7 +115,8 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
                 total,
                 approvals?.EffectivePolicy(session).ToString(),
                 logLength,
-                revision));
+                revision,
+                session.InheritedEventCount));
         }
         // 会话不在内存里时也要窗口化: 只为一个策略值和一页历史把大批量日志整段解析成事件不划算。
         // 有帧索引时连读句柄都不开(打开读句柄会为了知道条数把整份日志解析一遍), 按帧切一段自己解。
@@ -127,7 +128,7 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
                 .ToList();
             return Task.FromResult(new RemoteSessionSnapshot(
                 slice.Header, sliced, slice.TotalEventCount, approvals?.EffectivePolicy(sliced).ToString(),
-                logLength, revision));
+                logLength, revision, inherited));
         }
         using var handle = runtime.Persistence?.Open(id, SessionAccess.Read)
             ?? throw new InvalidOperationException($"unknown session: {sessionId}");
@@ -137,18 +138,22 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
         var events = handle.Read(start, end - start);
         // 只为一个策略值重建整篇派生状态(surface 折叠等)不划算: 策略就藏在事件流里。
         return Task.FromResult(new RemoteSessionSnapshot(
-            handle.Header, events, known, approvals?.EffectivePolicy(events).ToString(), logLength, revision));
+            handle.Header, events, known, approvals?.EffectivePolicy(events).ToString(), logLength, revision,
+            handle.InheritedEventCount));
     }
 
     /**
      * 日志的修订标识: 已落盘字节数 + 文件戳记(长度/修改时间/创建时间), 每次 stat 就够, 不解压日志。
      * 客户端用它判断投影缓存是否还对得上: 追加只会让长度变大, 回退会让长度变小或戳记变化。
+     *
+     * 顺带回报继承前缀条数(fork/续接的子会话前若干条来自父会话): 客户端据此只显示会话自有区间,
+     * 否则子会话转录里会混进父会话的历史。
      */
-    private (long Length, string Revision) LogStamp(SessionId id)
+    private (long Length, string Revision, long InheritedEventCount) LogStamp(SessionId id)
     {
         if (runtime.Persistence?.Stat(id) is not { } stat)
-            return (0, "");
-        return (stat.SizeBytes ?? 0, stat.Revision);
+            return (0, "", 0);
+        return (stat.SizeBytes ?? 0, stat.Revision, stat.InheritedEventCount);
     }
 
     /**

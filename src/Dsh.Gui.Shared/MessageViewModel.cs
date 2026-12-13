@@ -200,6 +200,9 @@ public sealed partial class MessageViewModel : ObservableObject
 
     public SessionId? SubagentSessionId { get; set; }
 
+    /** 摘要渲染到子会话历史的哪一条之后: 历史没长就不用再渲染一遍整段。 */
+    public long SubagentStreamSeq { get; set; }
+
     public IReadOnlyList<MessageViewModel> SubagentStream { get; private set; } = [];
 
     public bool ShowSubagentStream => IsSubagentTool && IsExpanded && SubagentStream.Count > 0;

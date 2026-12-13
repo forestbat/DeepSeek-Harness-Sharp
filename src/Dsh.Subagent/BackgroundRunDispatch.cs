@@ -113,6 +113,10 @@ internal sealed class BackgroundRunDispatch
         {
             // Followup 会在父会话空闲时直接唤醒它跑下一回合 —— 这正是"跑完叫醒已停止的父会话"。
             _parent.Followup(BackgroundResultNotice.Create(_lastOutput));
+            // 结果已经原样投回父会话了, 再让 job 的完成通知说一句"用 job_output 去读"就是同一个结果投两遍,
+            // 白跑一个回合。所以这里先把它标成已上报, 结算时那条通知就会被跳过。
+            if (JobId is { } id && _ctx.Get<JobsService>(JobsService.ServiceName, false) is { } jobs)
+                jobs.MarkReported(id, _parent);
         }
         catch (Exception error)
         {

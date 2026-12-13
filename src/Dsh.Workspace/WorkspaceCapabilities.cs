@@ -30,6 +30,9 @@ public interface IWorkspaceMachine : IAsyncDisposable
     IWorkspaceMachineNetwork Network { get; }
     event Action<IWorkspaceMachine>? StateChanged;
     event Action<IWorkspaceMachine>? SessionsChanged;
+
+    /** 子代理树变了(某个子会话开跑/收尾): 与 SessionsChanged 同一类事件, 只是换了一棵子树。 */
+    event Action<IWorkspaceMachine>? SubagentsChanged;
     event Action<IWorkspaceMachine>? PendingChanged;
     event Action<IWorkspaceMachine, RemoteNotificationChange?>? NotificationsChanged;
     void Start();

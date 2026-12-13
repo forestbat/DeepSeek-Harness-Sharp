@@ -32,10 +32,12 @@ public sealed class ProjectionCache(string root)
      *
      * `logLength`/`totalEvents` 是宿主报的当前修订: 两者都不小于缓存写下的值才算前缀兼容(日志只追加);
      * 末事件锚点用来兜住"回退之后又追加到同样长度"这种长度看不出来的改写。
+     *
+     * `variant` 给同一条会话的另一种投影留位置(子代理只读视图与主会话的投影字段集不同, 存一起会互相顶掉)。
      */
-    public ProjectionSnapshot? TryLoad(string machine, string sessionId, long logLength, long totalEvents)
+    public ProjectionSnapshot? TryLoad(string machine, string sessionId, long logLength, long totalEvents, string variant = "")
     {
-        var path = PathFor(machine, sessionId);
+        var path = PathFor(machine, sessionId, variant);
         ProjectionSnapshot? snapshot;
         try
         {
@@ -80,11 +82,12 @@ public sealed class ProjectionCache(string root)
      * 它不必是"最终状态" —— 恢复后本来就要重放 [NextSeq, 末尾), 忙闲、压缩进度这类当下状态
      * 由那段尾部重新算出来, 所以运行中的会话照样可以存(以前"忙就不存"正是大会话永远没有缓存的原因)。
      */
-    public async Task SaveAsync(string machine, string sessionId, ProjectionSnapshot snapshot, CancellationToken cancellationToken = default)
+    public async Task SaveAsync(
+        string machine, string sessionId, ProjectionSnapshot snapshot, CancellationToken cancellationToken = default, string variant = "")
     {
         if (!snapshot.Contiguous || snapshot.NextSeq > snapshot.TotalEvents)
             return;
-        var path = PathFor(machine, sessionId);
+        var path = PathFor(machine, sessionId, variant);
         byte[] bytes;
         try
         {
@@ -115,11 +118,11 @@ public sealed class ProjectionCache(string root)
     }
 
     /** 日志被回退/重写(长度变小)时直接删掉: 留着只会在下次读的时候被判失效, 白占磁盘。 */
-    public void Drop(string machine, string sessionId)
+    public void Drop(string machine, string sessionId, string variant = "")
     {
         try
         {
-            var path = PathFor(machine, sessionId);
+            var path = PathFor(machine, sessionId, variant);
             if (File.Exists(path))
                 File.Delete(path);
         }
@@ -128,8 +131,11 @@ public sealed class ProjectionCache(string root)
         }
     }
 
-    public string PathFor(string machine, string sessionId)
-        => Path.Combine(Root, SafeSegment(machine), $"{SafeSegment(sessionId)}.projection");
+    public string PathFor(string machine, string sessionId, string variant = "")
+        => Path.Combine(
+            Root,
+            SafeSegment(machine),
+            $"{SafeSegment(variant.Length == 0 ? sessionId : $"{sessionId}.{variant}")}.projection");
 
     private static string SafeSegment(string value)
     {

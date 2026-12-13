@@ -17,7 +17,15 @@ internal sealed class SubagentPane : ITuiPane
     private Session _session;
     private int _wrapVersion = -1;
     private int _wrapWidth = -1;
-    private List<string>? _wrapLines;
+
+    /** 折行后的显示行: 每行若是折叠头就带上那条折叠, 供点击/回车展开收起。 */
+    private List<VisualRow>? _visual;
+
+    /** Tab 选中的折叠(与主窗格同一套交互: Tab 选下一个, 回车展开/收起, Esc 取消选中)。 */
+    private TranscriptFold? _selectedFold;
+
+    /** 显示行: 正文取自源行; 折叠头那行自带文案, 因此带上它对应的折叠以便点击/回车切换。 */
+    private readonly record struct VisualRow(string Text, TranscriptFold? Fold);
 
     public SubagentPane(ChatWindow window, int id, Session session, SubagentDirectory directory, IDisposable? lifetime = null)
     {
@@ -68,7 +76,12 @@ internal sealed class SubagentPane : ITuiPane
         if (sessionEvent.Seq < RenderedSeq)
             return;
         RenderedSeq = sessionEvent.Seq + 1;
+        var before = Renderer.Folds.Count;
         Renderer.AppendSessionEvent(sessionEvent, replay);
+        // 新出现的折叠先摊开: 这个窗格以前就是整段平铺的, 收起必须由用户自己点,
+        // 否则工具参数与结果会一进来就看不见。
+        for (var index = before; index < Renderer.Folds.Count; index++)
+            Renderer.Folds[index].Collapsed = false;
     }
 
     /** 按日志整段重画(与回退同一入口): 事件被收掉或整体换号之后, 界面必须与日志重新对齐。 */
@@ -90,6 +103,17 @@ internal sealed class SubagentPane : ITuiPane
     {
         switch (key.Key)
         {
+            case ConsoleKey.Tab:
+                SelectNextFold();
+                return true;
+            case ConsoleKey.Enter when _selectedFold is { } selected:
+                ToggleFold(selected);
+                _selectedFold = null;
+                return true;
+            case ConsoleKey.Escape when _selectedFold is not null:
+                _selectedFold = null;
+                Renderer.BumpVersion();
+                return true;
             case ConsoleKey.LeftArrow:
                 GoSibling(-1);
                 return true;
@@ -115,8 +139,37 @@ internal sealed class SubagentPane : ITuiPane
         }
     }
 
-    /** 只读子会话窗格不参与折叠交互。 */
-    public bool TryToggleFoldAt(int cellY, ConsoleRect rect) => false;
+    /** 点折叠头行 = 展开/收起, 与主窗格同一个操作(只读窗格也能把工具参数/结果摊开)。 */
+    public bool TryToggleFoldAt(int cellY, ConsoleRect rect)
+    {
+        var width = rect.Width;
+        var visual = Visual(width);
+        var index = ScrollOffset + (cellY - rect.Y);
+        if (index < 0 || index >= visual.Count)
+            return false;
+        if (visual[index].Fold is not { } fold)
+            return false;
+        ToggleFold(fold);
+        return true;
+    }
+
+    /** Tab: 选中第一条折叠, 之后逐条向后(循环), 选中的那条在画面上反显。 */
+    private void SelectNextFold()
+    {
+        var folds = Renderer.Folds;
+        if (folds.Count == 0)
+            return;
+        var next = _selectedFold is null ? 0 : folds.ToList().IndexOf(_selectedFold) + 1;
+        _selectedFold = folds[next % folds.Count];
+        Renderer.BumpVersion();
+    }
+
+    private void ToggleFold(TranscriptFold fold)
+    {
+        fold.Collapsed = !fold.Collapsed;
+        fold.Scroll = 0;
+        Renderer.BumpVersion();
+    }
 
     public void HandleMouseWheel(float delta)
     {
@@ -145,17 +198,21 @@ internal sealed class SubagentPane : ITuiPane
 
     private void DrawBody(CellGrid grid, ConsoleRect rect)
     {
-        var wrapped = Wrapped(rect.Width);
-        var maxOffset = Math.Max(0, wrapped.Count - rect.Height);
+        var visual = Visual(rect.Width);
+        var maxOffset = Math.Max(0, visual.Count - rect.Height);
         if (StickToBottom)
             ScrollOffset = maxOffset;
         ScrollOffset = Math.Clamp(ScrollOffset, 0, maxOffset);
         for (var row = 0; row < rect.Height; row++)
         {
             var index = ScrollOffset + row;
-            if (index >= wrapped.Count)
+            if (index >= visual.Count)
                 break;
-            CellText.Draw(grid, rect.X, rect.Y + row, wrapped[index]);
+            var line = visual[index];
+            CellText.Draw(
+                grid, rect.X, rect.Y + row, line.Text,
+                AnsiColor.Default, AnsiColor.Default,
+                ReferenceEquals(line.Fold, _selectedFold) ? CellStyle.Reverse : CellStyle.None);
         }
     }
 
@@ -168,7 +225,7 @@ internal sealed class SubagentPane : ITuiPane
             grid,
             rect.X,
             rect.Y,
-            $"子代理 {Label} [{state}]{SiblingPosition()} - ◀/> 兄弟 - ^ 父会话 - Esc 关闭",
+            $"子代理 {Label} [{state}]{SiblingPosition()} - Tab 折叠 · Enter 展开/收起 - ◀/> 兄弟 - ^ 父会话 - Esc 关闭",
             AnsiColor.Default,
             AnsiColor.Default,
             CellStyle.Dim);
@@ -190,25 +247,73 @@ internal sealed class SubagentPane : ITuiPane
         return "";
     }
 
-    private IReadOnlyList<string> Wrapped(int width)
+    /**
+     * 折行 + 折叠之后的显示行。
+     *
+     * 与主窗格的区别只在"不逐页展开": 折叠展开就整段铺开(只读窗格内容量本来有限),
+     * 收起时只留头行 —— 于是用户能在这里把子代理的工具参数与结果摊开看。
+     */
+    private IReadOnlyList<VisualRow> Visual(int width)
     {
         var version = Renderer.Version;
-        if (_wrapLines is not null && _wrapVersion == version && _wrapWidth == width)
-            return _wrapLines;
+        if (_visual is not null && _wrapVersion == version && _wrapWidth == width)
+            return _visual;
 
-        var lines = new List<string>();
-        for (var index = 0; index < Renderer.LineCount; index += 1)
-            ChatPane.WrapSingleLine(new string(Renderer.LineSpan(index)), width, lines);
+        var folds = Renderer.Folds;
+        var starts = LineStarts();
+        var visual = new List<VisualRow>(Renderer.LineCount);
+        var wrapped = new List<string>();
+        for (var index = 0; index < Renderer.LineCount; index++)
+        {
+            var offset = starts[index];
+            var header = folds.FirstOrDefault(fold => fold.Start == offset && fold.End > fold.Start);
+            if (header is not null)
+            {
+                visual.Add(new VisualRow(
+                    $"{(header.Collapsed ? "▸" : "▾")} {header.Label} {header.Preview}".TrimEnd(), header));
+                if (header.Collapsed)
+                {
+                    // 收起: 折叠内部的源行整段跳过, 直到跑出这条折叠的区间。
+                    while (index + 1 < Renderer.LineCount && starts[index + 1] < header.End)
+                        index++;
+                }
+                continue;
+            }
+            wrapped.Clear();
+            ChatPane.WrapSingleLine(new string(Renderer.LineSpan(index)), width, wrapped);
+            if (wrapped.Count == 0)
+                wrapped.Add("");
+            foreach (var text in wrapped)
+                visual.Add(new VisualRow(text, null));
+        }
         var tail = Renderer.TailSpan;
         if (tail.Length > 0)
-            ChatPane.WrapSingleLine(new string(tail), width, lines);
-        if (lines.Count == 0)
-            lines.Add("");
+        {
+            wrapped.Clear();
+            ChatPane.WrapSingleLine(new string(tail), width, wrapped);
+            foreach (var text in wrapped)
+                visual.Add(new VisualRow(text, null));
+        }
+        if (visual.Count == 0)
+            visual.Add(new VisualRow("", null));
 
-        _wrapLines = lines;
+        _visual = visual;
         _wrapVersion = version;
         _wrapWidth = width;
-        return lines;
+        return visual;
+    }
+
+    /** 每条源行的起始字符偏移: 折叠区间是按字符偏移记的, 行索引要换算过去才能判断"这行在哪条折叠里"。 */
+    private List<int> LineStarts()
+    {
+        var starts = new List<int>(Renderer.LineCount);
+        var offset = 0;
+        for (var index = 0; index < Renderer.LineCount; index++)
+        {
+            starts.Add(offset);
+            offset += Renderer.LineSpan(index).Length + 1;
+        }
+        return starts;
     }
 
     private void GoParent()
@@ -251,7 +356,8 @@ internal sealed class SubagentPane : ITuiPane
         RenderedSeq = 0;
         ScrollOffset = 0;
         StickToBottom = true;
-        _wrapLines = null;
+        _visual = null;
+        _selectedFold = null;
         _wrapVersion = -1;
         _wrapWidth = -1;
         ReplayEvents();

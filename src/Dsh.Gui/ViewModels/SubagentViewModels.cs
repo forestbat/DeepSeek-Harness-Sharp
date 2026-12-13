@@ -178,12 +178,13 @@ public sealed partial class SubagentPanelViewModel : ObservableObject, IDisposab
             }
             ordered.Add(node);
         }
-        // 历史是彼此独立的 RPC: 串行等 N 次往返纯属浪费, 并发取完再统一发布。
-        await Task.WhenAll(ordered.Select(node => _directory.LoadEventsAsync(node.Id)));
+        // 刷新只补新事件: 目录每变一次就整段重下所有兄弟的历史, 会让"有子代理在跑"的会话一直卡在下载上。
+        await Task.WhenAll(ordered.Select(node => _directory.RefreshAsync(node.Id)));
         if (_disposed || root != _root || generation != _refreshGeneration)
             return;
         foreach (var stale in _byId.Keys.Where(id => !seen.Contains(id)).ToList())
             _byId.Remove(stale);
+        _directory.Retain(seen);
         Nodes.Clear();
         foreach (var node in ordered)
             Nodes.Add(node);
@@ -210,14 +211,18 @@ public sealed partial class SubagentPanelViewModel : ObservableObject, IDisposab
         if (node is null)
             return;
         var root = _root;
-        var events = await _directory.LoadEventsAsync(node.Id);
+        // 先让本机副本追平(通常只是空页), 再交给会话视图: 打开长会话的代价因此是一次而不是每次刷新。
+        var history = await _directory.RefreshAsync(node.Id);
         if (_disposed || root != _root)
             return;
         Viewing?.Dispose();
         Current = node;
-        Viewing = new SubagentConversationViewModel(_chat, node.Id, events);
+        // 会话视图先挂上、再分片投影: 首屏在第一批之后就能出现, 不必等整段历史铺完。
+        var viewing = new SubagentConversationViewModel(_chat, _directory, node.Id);
+        Viewing = viewing;
         IsViewing = true;
         RefreshNavigation();
+        await viewing.ProjectAsync(history);
     }
 
     [RelayCommand]
@@ -239,6 +244,9 @@ public sealed partial class SubagentPanelViewModel : ObservableObject, IDisposab
     private void Next() => Step(1);
 
     public IReadOnlyList<SessionEvent>? FindEvents(SessionId id) => _directory.FindEvents(id);
+
+    /** 已经载入到哪一条之后, 供卡片判断"这段摘要要不要重算"。 */
+    public long NextSeqOf(SessionId id) => _directory.NextSeqOf(id);
 
     private void Step(int delta)
     {
@@ -296,38 +304,165 @@ public sealed partial class SubagentPanelViewModel : ObservableObject, IDisposab
 /** Read-only child transcript: subscribe to the Host without resuming or writing the child session. */
 public sealed class SubagentConversationViewModel : ObservableObject, IDisposable
 {
-    private SubagentTranscript _transcript = new();
+    /** 一片投影最多占 UI 线程这么久就让一帧: 与主会话重放同一口径, 长历史不会把窗口卡到全部投影完。 */
+    private const int ProjectionSliceMs = 120;
+
+    /** 一片至多少条事件: 事件本身很便宜时(全是头部 chunk)也不必逐条让帧。 */
+    private const int ProjectionBatchSize = 256;
+
+    /** 还没拿到请求头的助手气泡用这个泛称, 缓存里不必把它当模型名存下来。 */
+    private const string DefaultAssistantLabel = "助手";
+
+    private readonly HostChatSession _chat;
+    private readonly SubagentDirectory _directory;
     private readonly CancellationTokenSource _lifetime = new();
+    private SubagentTranscript _transcript = new();
     private long _renderedSeq;
 
-    public SubagentConversationViewModel(HostChatSession chat, SessionId id, IReadOnlyList<SessionEvent> events)
+    public SubagentConversationViewModel(HostChatSession chat, SubagentDirectory directory, SessionId id)
     {
+        _chat = chat;
+        _directory = directory;
         SessionId = id;
-        ApplyBatch(events);
-        _ = FollowAsync(chat, events.Count);
     }
 
     public SessionId SessionId { get; }
     public ObservableCollection<MessageViewModel> Messages { get; } = [];
 
-    private async Task FollowAsync(HostChatSession chat, long fromSeq)
+    /**
+     * 分片投影历史, 投影完再订阅实时流(两者交错会让渲染游标一会儿跳到新事件、一会儿回到旧批次)。
+     *
+     * 历史已经在手上(载入那一步完成): 命中投影缓存时 `Events` 只是增量, 前面的气泡直接按缓存还原,
+     * 于是"重开一个长对话"的代价只剩这段时间新增的事件。
+     */
+    public async Task ProjectAsync(SubagentHistory history)
+    {
+        if (history.Cached is { } cached)
+            RestoreProjection(cached);
+        var batch = new List<SessionEvent>(ProjectionBatchSize);
+        var sliceStart = Environment.TickCount64;
+        var projected = 0;
+        foreach (var sessionEvent in history.Events)
+        {
+            if (_lifetime.IsCancellationRequested)
+                return;
+            batch.Add(sessionEvent);
+            if (batch.Count < ProjectionBatchSize || Environment.TickCount64 - sliceStart < ProjectionSliceMs)
+                continue;
+            ApplyBatch(batch);
+            projected += batch.Count;
+            batch.Clear();
+            sliceStart = Environment.TickCount64;
+            await Dispatcher.UIThread.InvokeAsync(static () => { }, DispatcherPriority.Background);
+        }
+        if (batch.Count > 0)
+        {
+            ApplyBatch(batch);
+            projected += batch.Count;
+        }
+        _ = FollowAsync(history.NextSeq);
+        // 这一份投影覆盖到哪儿已经定了: 存下来, 下次重开(含 GUI 重启)只剩增量。
+        if (projected > 0 || history.Cached is null)
+            await SaveProjectionAsync();
+    }
+
+    /** 投影抓成快照: 只读视图只存消息与渲染游标, 轨迹/统计/交付物它本来就没有。 */
+    private async Task SaveProjectionAsync()
+    {
+        if (_renderedSeq <= 0 || _lifetime.IsCancellationRequested)
+            return;
+        var messages = new List<MessageSnapshot>(Messages.Count);
+        foreach (var message in Messages)
+        {
+            messages.Add(new MessageSnapshot
+            {
+                Role = message.Role,
+                Kind = (int)message.Kind,
+                Text = message.Text,
+                Seq = message.Seq,
+                RenderSeq = message.RenderSeq,
+                Time = message.Time,
+                Detail = message.Detail,
+                IsExpanded = message.IsExpanded,
+                IsStreaming = message.IsStreaming,
+                Feedback = (int)message.Feedback,
+                ToolName = message.ToolName,
+                ArgumentText = message.ArgumentText,
+                ResultText = message.ResultText,
+                HasResult = message.HasResult,
+                IsToolError = message.IsToolError,
+                IsDiffExpanded = false,
+                IsSubagentTool = false,
+            });
+        }
+        var snapshot = new ProjectionSnapshot
+        {
+            FormatVersion = ProjectionSnapshot.CurrentFormatVersion,
+            NextSeq = _renderedSeq,
+            Contiguous = true,
+            TotalEvents = _renderedSeq,
+            LogLength = 0,
+            RenderedAny = messages.Count > 0,
+            IsBusy = false,
+            CompactionBusy = false,
+            RequestHeader = _transcript.Model is { Length: > 0 } model && model != DefaultAssistantLabel
+                ? new LlmHeaderSnapshot("", model, null, null, null, null)
+                : null,
+            Messages = messages,
+            Trace = [],
+            LastUserMessageSeqs = [],
+            PendingToolCalls = [],
+            Tokens = new TokenStatsSnapshot(0, 0, 0, null, 0, ""),
+            Deliverables = [],
+            Diffs = [],
+        };
+        try
+        {
+            await _directory.SaveProjectionAsync(SessionId, snapshot, _lifetime.Token);
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
+        catch (Exception error) when (error is IOException or InvalidOperationException) { }
+    }
+
+    /** 按缓存还原气泡与渲染游标; 还在流的那条接回打开游标, 后续增量继续往里追加。 */
+    private void RestoreProjection(ProjectionSnapshot snapshot)
+    {
+        foreach (var item in snapshot.Messages)
+        {
+            var kind = (MessageKind)item.Kind;
+            var message = new MessageViewModel(item.Role, item.Text, kind, item.IsStreaming)
+            {
+                Seq = item.Seq,
+                Time = item.Time,
+                ToolName = item.ToolName,
+                ArgumentText = item.ArgumentText,
+                RenderSeq = item.RenderSeq,
+            };
+            message.Detail = item.Detail;
+            message.ResultText = item.ResultText;
+            message.HasResult = item.HasResult;
+            message.IsToolError = item.IsToolError;
+            message.IsExpanded = item.IsExpanded;
+            Messages.Add(message);
+            if (item.IsStreaming)
+                _transcript.Adopt(message, kind);
+        }
+        _renderedSeq = snapshot.NextSeq;
+        if (snapshot.RequestHeader is { Model.Length: > 0 } header)
+            _transcript.Model = header.Model;
+    }
+
+    private async Task FollowAsync(long fromSeq)
     {
         try
         {
-            await foreach (var item in chat.Fleet.Find(chat.Machine)!.SubscribeAsync(SessionId.Value, fromSeq, _lifetime.Token))
+            await foreach (var item in _chat.Fleet.Find(_chat.Machine)!.SubscribeAsync(SessionId.Value, fromSeq, _lifetime.Token))
             {
                 if (item.Reset)
                 {
-                    var snapshot = await (await chat.ClientAsync(_lifetime.Token)).GetSessionSnapshotAsync(SessionId.Value, _lifetime.Token);
-                    await Dispatcher.UIThread.InvokeAsync(() =>
-                    {
-                        if (_lifetime.IsCancellationRequested)
-                            return;
-                        Messages.Clear();
-                        _transcript = new SubagentTranscript();
-                        _renderedSeq = 0;
-                        ApplyBatch([.. snapshot.Events]);
-                    });
+                    // 序号被重排过: 本机副本作废, 走同一条历史载入重建, 而不是在这里裸拉一份事件快照。
+                    var history = await _directory.ReloadAsync(SessionId, _lifetime.Token);
+                    await Dispatcher.UIThread.InvokeAsync(() => RebuildProjectionAsync(history));
                 }
                 else if (item.Event is { } sessionEvent)
                     Dispatcher.UIThread.Post(() => ApplyBatch([sessionEvent]));
@@ -342,6 +477,16 @@ public sealed class SubagentConversationViewModel : ObservableObject, IDisposabl
                     Messages.Add(new MessageViewModel("错误", error.Message, MessageKind.System, false));
             });
         }
+    }
+
+    private async Task RebuildProjectionAsync(SubagentHistory history)
+    {
+        if (_lifetime.IsCancellationRequested)
+            return;
+        Messages.Clear();
+        _transcript = new SubagentTranscript();
+        _renderedSeq = 0;
+        await ProjectAsync(history);
     }
 
     private void ApplyBatch(IReadOnlyList<SessionEvent> batch)

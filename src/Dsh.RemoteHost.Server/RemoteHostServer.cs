@@ -397,8 +397,10 @@ public sealed class RemoteHostServer(
 
         public async Task<HostInfo> InfoAsync(CancellationToken cancellationToken)
             => server._backend is { } backend
-                ? (await backend.InfoAsync(cancellationToken).ConfigureAwait(false)) with { Capabilities = server.Capabilities }
-                : server.StaticInfo();
+                // 用**本连接**的能力: 有的能力只在特定传输上有(字节走多路复用通道), Hello 报的就是它;
+                // 这里若回服务端的通用能力, 同一连接问两次会得到两个答案。
+                ? (await backend.InfoAsync(cancellationToken).ConfigureAwait(false)) with { Capabilities = _capabilities }
+                : server.StaticInfo() with { Capabilities = _capabilities };
 
         public async Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken)
         {
@@ -629,6 +631,7 @@ public sealed class RemoteHostServer(
             {
                 (HostProtocol.NotificationPendingChanged, { } push) => push.PendingChangedAsync(Deserialize(notification, HostProtocolJsonContext.Default.RemotePendingChange)),
                 (HostProtocol.NotificationSessionsChanged, { } push) => push.SessionsChangedAsync(Deserialize(notification, HostProtocolJsonContext.Default.RemoteSessionChange)),
+                (HostProtocol.NotificationSubagentsChanged, { } push) => push.SubagentsChangedAsync(Deserialize(notification, HostProtocolJsonContext.Default.RemoteSubagentChange)),
                 (NotificationsProtocol.NotificationNotifyChanged, { } push) => push.NotifyChangedAsync(Deserialize(notification, NotificationsProtocolJsonContext.Default.RemoteNotificationChange)),
                 _ => Task.CompletedTask,
             };

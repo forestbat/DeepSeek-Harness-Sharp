@@ -248,6 +248,64 @@ public sealed class ChatWindowSubagentTests : IDisposable
         Assert.Contains("echo live", DrawFrame(chat));
     }
 
+    /**
+     * 只读子代理窗格里也能展开/收起: Tab 选中折叠、Enter 切换。
+     *
+     * 这个窗格以前把折叠交互显式关掉了(`TryToggleFoldAt` 恒返回 false), 于是子代理的工具参数
+     * 与结果在 TUI 里根本展不开。
+     */
+    [Fact]
+    public async Task Subagent_Pane_FoldsToolResult_WithTabAndEnter()
+    {
+        var fixture = await CreateFixtureAsync();
+        using var chat = fixture.Chat;
+        AddChild(fixture.Store, fixture.Parent.Id, "alpha", 1000, withToolCall: true);
+
+        PressCtrl(chat, ConsoleKey.X);
+        Press(chat, ConsoleKey.A);
+        Press(chat, ConsoleKey.Enter);
+        chat.DrainUi();
+
+        // 展开态: 结果正文可见。
+        Assert.Contains("child-out", DrawFrame(chat));
+
+        Press(chat, ConsoleKey.Tab);
+        chat.DrainUi();
+        Press(chat, ConsoleKey.Enter);
+        chat.DrainUi();
+        var collapsed = DrawFrame(chat);
+        Assert.DoesNotContain("child-out", collapsed);
+        // 收起之后头行给出折叠名(工具名), 用户知道这里有条被收起来的内容。
+        Assert.Contains("▸ tool bash", collapsed);
+
+        // 再选一次并展开, 内容回来。
+        Press(chat, ConsoleKey.Tab);
+        chat.DrainUi();
+        Press(chat, ConsoleKey.Enter);
+        chat.DrainUi();
+        Assert.Contains("child-out", DrawFrame(chat));
+    }
+
+    /**
+     * 宿主推来的"子代理树变了"要能刷新 TUI 的子代理列表: 否则别人开的子代理、跑完收尾的子代理
+     * 都要等用户按一次键才看得到。
+     */
+    [Fact]
+    public async Task SessionSource_SubagentChanges_RefreshTheAgentList()
+    {
+        var fixture = await CreateFixtureAsync();
+        using var chat = fixture.Chat;
+        PressCtrl(chat, ConsoleKey.X);
+        Press(chat, ConsoleKey.A);
+        Assert.DoesNotContain("alpha", DrawFrame(chat));
+
+        // 列表已经打开着: 树变了之后应当自己多出这一条(不等任何按键)。
+        var child = AddChild(fixture.Store, fixture.Parent.Id, "alpha", 1000);
+        fixture.Ctx.Events.Emit(new SubagentTreeChangedNotification(fixture.Parent.Id, child.Id, Live: true));
+        chat.DrainUi();
+        Assert.Contains("alpha", DrawFrame(chat));
+    }
+
     private async Task<Fixture> CreateFixtureAsync(bool createChat = true)
     {
         var ctx = new Context();

@@ -93,6 +93,9 @@ public sealed class HostChatSession : IDisposable
      */
     public ProjectionSnapshot? CachedProjection { get; private set; }
 
+    /** 投影缓存(子代理只读视图也用它, 只是换成自己的变体文件)。 */
+    internal ProjectionCache? Projections => _projections;
+
     /**
      * 本次没能取全历史时的说明(null 表示整段都在手上)。
      *
@@ -188,14 +191,15 @@ public sealed class HostChatSession : IDisposable
         string machine,
         string id,
         ProjectionCache? projections,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string variant = "")
     {
         if (client is not RemoteHostClient paged)
             return new LoadedHistory(await client.GetSessionSnapshotAsync(id, cancellationToken).ConfigureAwait(false), null, null, null);
         // 只取一条事件: 表头 + 日志修订 + 总条数, 代价与历史长度无关, 命中判定靠它。
         var head = await paged.GetSessionSnapshotRangeAsync(id, 0, 1, cancellationToken).ConfigureAwait(false);
         var total = head.TotalEventCount;
-        if (await TryRestoreAsync(paged, machine, id, head, projections, cancellationToken).ConfigureAwait(false) is { } restored)
+        if (await TryRestoreAsync(paged, machine, id, head, projections, cancellationToken, variant).ConfigureAwait(false) is { } restored)
             return restored;
         // 大日志: 只要字节, 不解析。索引来自每段字节自带的条数, 负载留给折叠按段取。
         if (await TryOpenPagedAsync(paged, id, total, head.LogLength, cancellationToken).ConfigureAwait(false) is { } opened)
@@ -220,11 +224,12 @@ public sealed class HostChatSession : IDisposable
         string id,
         RemoteSessionSnapshot head,
         ProjectionCache? projections,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string variant = "")
     {
         if (projections is null || head.LogLength <= 0)
             return null;
-        if (projections.TryLoad(machine, id, head.LogLength, head.TotalEventCount) is not { } cached)
+        if (projections.TryLoad(machine, id, head.LogLength, head.TotalEventCount, variant) is not { } cached)
             return null;
         if (cached.NextSeq > 0)
         {
@@ -248,6 +253,67 @@ public sealed class HostChatSession : IDisposable
 
     /** 一次历史载入的结果: 连续前缀 + "为什么没取全"(null 表示整段都在手上)。 */
     private sealed record HistoryLoad(RemoteSessionSnapshot Snapshot, string? Incomplete);
+
+    /** 只读会话(子代理)的一次历史载入: 物化后的事件列表(命中缓存时只有尾部增量) + 下一个要取的序号 + 继承前缀条数 + 命中的投影。 */
+    internal sealed record ReadOnlyHistory(
+        IReadOnlyList<SessionEvent> Events,
+        long NextSeq,
+        long InheritedEventCount,
+        ProjectionSnapshot? Cached);
+
+    /** 只读视图的投影缓存变体: 它只存消息, 与主会话那份字段集不同, 不能互相顶掉。 */
+    internal const string ReadOnlyProjectionVariant = "subagent";
+
+    /**
+     * 只读会话(子代理)的历史载入: 与主会话走同一条路 —— 表头探针、投影缓存、压缩字节分块、落盘尾巴按序号补齐。
+     *
+     * 差别只在最后一跳: 子代理视图按事件重放, 所以这里把日志物化成事件列表(命中缓存时只剩增量)。
+     */
+    internal static async Task<ReadOnlyHistory> LoadReadOnlyHistoryAsync(
+        IWorkspaceHost client,
+        string machine,
+        SessionId id,
+        ProjectionCache? projections,
+        CancellationToken cancellationToken)
+    {
+        var loaded = await LoadSnapshotAsync(
+                client, machine, id.Value, projections, cancellationToken, ReadOnlyProjectionVariant)
+            .ConfigureAwait(false);
+        IReadOnlyList<SessionEvent> events = loaded.Log is { } log ? [.. log] : loaded.Snapshot.Events;
+        // 命中缓存时这一批只是 NextSeq 之后的增量, 序号起点必须从缓存那一段接上(空增量时尤其不能算成 0)。
+        var nextSeq = Math.Max(NextSeqOf(events), loaded.Cached?.NextSeq ?? 0);
+        return new ReadOnlyHistory(events, nextSeq, loaded.Snapshot.InheritedEventCount, loaded.Cached);
+    }
+
+    /**
+     * 存一份只读视图的投影(子代理会话)。
+     *
+     * 锚点按当前日志重新取一次(单条探针): 只读视图没有"回合结束"这种天然保存点, 抓快照的时刻就是打开之后。
+     */
+    internal async Task SaveReadOnlyProjectionAsync(
+        SessionId id, ProjectionSnapshot snapshot, CancellationToken cancellationToken)
+    {
+        if (_projections is not { } projections || snapshot.NextSeq <= 0 || !IsHarness)
+            return;
+        if (await ClientAsync(cancellationToken).ConfigureAwait(false) is not RemoteHostClient paged)
+            return;
+        var anchorPage = await paged.GetSessionSnapshotRangeAsync(id.Value, snapshot.NextSeq - 1, 1, cancellationToken)
+            .ConfigureAwait(false);
+        var anchor = anchorPage.Events.FirstOrDefault();
+        if (!ProjectionCache.AnchorMatches(snapshot, anchor))
+            return;
+        await projections.SaveAsync(
+                _machine, id.Value,
+                snapshot with
+                {
+                    TotalEvents = anchorPage.TotalEventCount,
+                    LogLength = anchorPage.LogLength,
+                    LastEventTime = anchor?.Time,
+                    LastEventType = anchor?.Type,
+                },
+                cancellationToken, ReadOnlyProjectionVariant)
+            .ConfigureAwait(false);
+    }
 
     /**
      * 日志字节只覆盖**已经落盘**的前缀: 刚追加、还留在落盘批量里的事件磁盘上还没有。

@@ -201,6 +201,16 @@ public sealed partial class ChatWindow : IDisposable
             _subagents.Invalidate();
             QueueAction(RefreshAgentsIfActive);
         }, new EventOptions { Global = true });
+
+        // 会话持有者(本地运行时或宿主)报"子代理树变了": 清目录缓存并重画列表,
+        // 于是别人开的子代理、跑完收尾的子代理都不必等用户按一次键才看得到。
+        _sessions.SubagentsChanged += OnSubagentsChanged;
+    }
+
+    private void OnSubagentsChanged()
+    {
+        _subagents.Invalidate();
+        QueueAction(RefreshAgentsIfActive);
     }
 
     public bool ExitRequested => _exitRequested;
@@ -1035,6 +1045,7 @@ public sealed partial class ChatWindow : IDisposable
         _skillChangeSubscription.Invoke();
         _subagentStartSubscription.Invoke();
         _subagentEndSubscription.Invoke();
+        _sessions.SubagentsChanged -= OnSubagentsChanged;
     }
 
     internal void QueueAction(Action action)

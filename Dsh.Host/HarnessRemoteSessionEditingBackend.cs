@@ -164,18 +164,40 @@ internal sealed class HarnessRemoteSessionEditingBackend(HarnessRemoteRuntime ru
 
     private readonly Dictionary<string, (string Revision, IReadOnlyList<RemoteTimelineEntry> Entries)> _timelines = [];
 
+    /** 子会话的创建时刻: 它永不改变, 记住就不会在每秒一次的目录刷新里给每个子代理 stat 一次磁盘。 */
+    private readonly Dictionary<SessionId, long> _createdAt = [];
+
     public async Task<IReadOnlyList<RemoteSubagentInfo>> ListSubagentsAsync(string rootSessionId, CancellationToken cancellationToken)
-    {        var subagents = runtime.App.Ctx.Get<ISubagentService>(ISubagentService.ServiceName, false);
+    {
+        var subagents = runtime.App.Ctx.Get<ISubagentService>(ISubagentService.ServiceName, false);
         if (subagents is null)
             return [];
         var entries = await subagents.ListDescendantsAsync(SessionId.Create(rootSessionId), signal: cancellationToken).ConfigureAwait(false);
         return [.. entries.OfType<SubagentListEntry.Child>().Select(child =>
         {
             var live = subagents.GetLive(child.Id);
-            var header = live?.Session.Header ?? runtime.Persistence?.Stat(child.Id)?.Header;
+            var createdAt = live?.Session.Header.CreatedAt ?? CreatedAtOf(child.Id);
             return new RemoteSubagentInfo(child.Id.Value, child.Parent?.Value, child.Depth ?? 1, child.Mode, child.Label,
-                child.HasChildren, live is not null, header?.CreatedAt ?? 0);
+                child.HasChildren, live is not null, createdAt);
         })];
+    }
+
+    private long CreatedAtOf(SessionId id)
+    {
+        long known;
+        lock (_createdAt)
+        {
+            if (_createdAt.TryGetValue(id, out known))
+                return known;
+        }
+        // 还没落盘的子会话此刻 stat 不到: 那就先给 0, 不写进缓存, 下次再问(写进去就永远停在 0 了)。
+        known = runtime.Persistence?.Stat(id)?.Header.CreatedAt ?? 0;
+        if (known > 0)
+        {
+            lock (_createdAt)
+                _createdAt[id] = known;
+        }
+        return known;
     }
 
     /**

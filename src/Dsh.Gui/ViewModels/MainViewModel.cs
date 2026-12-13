@@ -181,8 +181,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             _ctx.Get<Func<string, EditorRequest, EditorRequest>>("editorClientRequestMapper", false),
             _ctx.Get<Func<string, string, bool>>("editorClientHasMapping", false));
         chat.Fleet.Changed += OnFleetChanged;
-        _activityTimer = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, (_, _) => RefreshActivity());
-        _activityTimer.Stop();
+        _activityTimer = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, (_, _) => RefreshActivity());        _activityTimer.Stop();
         _subagentWatch = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, (_, _) => TickSubagentWatch());
         _subagentWatch.Stop();
         Subagents.Changed += SyncSubagentWatch;
@@ -392,6 +391,13 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         else
             _activityTimer.Stop();
         RefreshActivity();
+        // 忙闲变了就要重画排队气泡: 队列里剩没剩东西与"这一回合还发不发它"是两件事,
+        // 只在收队时刷新会让停在队列里的消息一直顶着"⏸ 已排队"留在转录末尾。
+        RefreshQueuedMessages();
+        // 回合开始/结束时子代理树也会变(工具调用建子会话、收尾释放): 借这两个时刻各问一次,
+        // 不必等看护表的下一次 tick。
+        Subagents.Refresh();
+        SyncSubagentWatch();
     }
 
     /** 最近一次收到事件(实时流)的时刻: 与 IsBusy 一起用来判断"还在跑"还是"已经没声了"。 */
@@ -408,8 +414,19 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     /** 忙的时候每秒重算一次活性: "已 N 秒没有事件"只靠事件驱动永远显示不出来(那时正好没有事件)。 */
     private readonly DispatcherTimer _activityTimer;
 
-    /** 子代理徽标的看护表: 有 subagent 工具在飞、或还有子代理活着时每秒问一次宿主, 两种情况都收敛就停表。 */
+    /**
+     * 子代理徽标的看护表: 有 subagent 工具在飞、或还有子代理活着时定期问一次宿主, 两种情况都收敛就停表。
+     *
+     * 宿主会推"子代理树变了"(见 `OnFleetChanged`), 这条表是**旧宿主的兜底**:
+     * 推送没到的年代, 只能靠它发现新的子代理与收尾。
+     */
     private readonly DispatcherTimer _subagentWatch;
+
+    /** 已经订阅过"子代理树变了"的那台机器连接: 换连接时把旧的退订, 新的挂上。 */
+    private IWorkspaceMachine? _pushedMachine;
+
+    /** 只剩后台子代理在跑时的看护间隔(秒): 宿主有推送时它只是兜底, 所以可以慢。 */
+    private const int BackgroundWatchSeconds = 3;
 
     /** 还没返回的 subagent 工具调用数(工具执行里才会建出子会话, 调用开始的那一刻列表里往往还没有它)。 */
     private int _subagentCallsInFlight;
@@ -1371,6 +1388,9 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             Workbench.Dispose();
         _activityTimer.Stop();
         _subagentWatch.Stop();
+        if (_pushedMachine is { } pushed)
+            pushed.SubagentsChanged -= OnSubagentsPushed;
+        _pushedMachine = null;
         Subagents.Changed -= SyncSubagentWatch;
         _suggestionCancellation?.Cancel();
         _suggestionCancellation?.Dispose();
@@ -1593,6 +1613,12 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         if (_disposed)
             return;
         var active = _subagentCallsInFlight > 0 || Subagents.LiveCount > 0;
+        if (active)
+        {
+            // 有 subagent 工具调用在飞时, 子树随时会多出一层: 1 秒一次;
+            // 只剩后台运行的孩子时, 只有"还在跑/跑完了"会变: 慢一点问不会丢事, 却少掉大半轮询。
+            _subagentWatch.Interval = TimeSpan.FromSeconds(_subagentCallsInFlight > 0 ? 1 : BackgroundWatchSeconds);
+        }
         if (active == _subagentWatch.IsEnabled)
             return;
         if (active)
@@ -1613,15 +1639,40 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     {
         if (_disposed)
             return;
-        var current = _chat.Fleet.Find(_chat.Machine)?.Sessions.FirstOrDefault(item => item.SessionId == _chat.Id.Value);
+        var machine = _chat.Fleet.Find(_chat.Machine);
+        var current = machine?.Sessions.FirstOrDefault(item => item.SessionId == _chat.Id.Value);
         if (current is not null)
             SessionTitle = current.Title ?? _chat.Id.Value;
         RefreshSessions();
         Subagents.Refresh();
         SyncSubagentWatch();
+        ObserveSubagentPushes(machine);
         _chat.RefreshConnection();
         _ = _editorClientBinding.UpdateAsync(_chat.Fleet.Find(_chat.Machine), _chat.Id.Value, _chat.Header.Cwd ?? Home.Root);
         RefreshPendingDialogs();
+    }
+
+    /**
+     * 订阅宿主推来的"子代理树变了": 有推送就不再靠每秒轮询发现新子代理/收尾。
+     *
+     * 每个连接只挂一次(按实例记): 换机器或重连会给出新的 machine 实例, 旧的那份自然失效。
+     */
+    private void ObserveSubagentPushes(IWorkspaceMachine? machine)
+    {
+        if (machine is null || ReferenceEquals(machine, _pushedMachine))
+            return;
+        if (_pushedMachine is { } previous)
+            previous.SubagentsChanged -= OnSubagentsPushed;
+        _pushedMachine = machine;
+        machine.SubagentsChanged += OnSubagentsPushed;
+    }
+
+    private void OnSubagentsPushed(IWorkspaceMachine machine)
+    {
+        if (_disposed)
+            return;
+        Subagents.Refresh();
+        SyncSubagentWatch();
     }
 
     /** Host broadcasts are authoritative: another client's answer closes this client's outstanding dialog. */
@@ -2744,8 +2795,15 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 continue;
             claimed.Add(node.Id);
             message.SubagentSessionId = node.Id;
+            // 摘要要遍历整段历史: 只有历史真的长了才重算, 否则目录每刷一次都在主线程重渲染一遍。
+            var nextSeq = Subagents.NextSeqOf(node.Id);
+            if (nextSeq == message.SubagentStreamSeq)
+                continue;
             if (Subagents.FindEvents(node.Id) is { } events)
+            {
                 message.SetSubagentStream(SubagentTranscript.Summarize(events));
+                message.SubagentStreamSeq = nextSeq;
+            }
         }
     }
 

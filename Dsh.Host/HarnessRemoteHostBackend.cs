@@ -5,6 +5,8 @@ using Dsh.Plugins;
 using Dsh.RemoteHost;
 using Dsh.RemoteHost.Share;
 using Dsh.Runtime;
+using Dsh.Runtime.Events;
+using Dsh.Sdk;
 using Dsh.Transport;
 using Dsh.Ide;
 
@@ -75,7 +77,13 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
         await ptys.RestoreAsync(cancellationToken).ConfigureAwait(false);
         var agents = new ExternalAgentSessions(app.Ctx, services, ptys);
         var backend = new HarnessRemoteHostBackend(app, services, ptys, agents);
-        var shareSettings = ReadShareSettings(app);
+        // 子代理树的变化推给客户端: 界面不必每秒问一次"有没有新的子代理 / 还在跑吗"。
+        // 订阅登记在宿主 ctx 上, 退出时随 ctx 一起释放。
+        app.Ctx.On<SubagentTreeChangedNotification>(notification =>
+        {
+            sessions.PublishSubagentsChanged(new RemoteSubagentChange(
+                notification.ParentSession.Value, notification.ChildSession.Value, notification.Live));
+        }, new EventOptions { Global = true });        var shareSettings = ReadShareSettings(app);
         if (shareSettings?.Enabled == true)
         {
             await backend.ShareControl.StartAsync(new HostShareStartOptions(

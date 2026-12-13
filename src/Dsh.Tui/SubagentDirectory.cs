@@ -44,7 +44,12 @@ internal sealed class SubagentDirectory(ITuiSessions sessions)
         return nodes;
     }
 
-    /** 平铺结果按父链重排为稳定的前序树: 同层兄弟按会话创建序。 */
+    /**
+     * 平铺结果按父链重排为稳定的前序树: 同层兄弟保持宿主给的顺序。
+     *
+     * 不能按 id 排: 子会话 id 是随机 guid, 按它排等于随机换序 —— 兄弟导航("第 2/3 个")会跟着乱跳。
+     * 宿主返回的就是创建序, 这里只负责把它摊成树。
+     */
     private static IReadOnlyList<SubagentNode> Order(IReadOnlyList<SubagentNode> nodes, SessionId root)
     {
         if (nodes.Count == 0)
@@ -68,7 +73,7 @@ internal sealed class SubagentDirectory(ITuiSessions sessions)
         {
             if (!byParent.TryGetValue(parentId, out var children))
                 return;
-            foreach (var child in children.OrderBy(node => node.Id.Value, StringComparer.Ordinal))
+            foreach (var child in children)
             {
                 if (!visited.Add(child.Id))
                     continue;

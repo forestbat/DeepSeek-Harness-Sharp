@@ -347,6 +347,7 @@ public sealed class FleetSessionToolsTests
         public IWorkspaceMachineNetwork Network => throw new NotSupportedException();
         public event Action<IWorkspaceMachine>? StateChanged { add { } remove { } }
         public event Action<IWorkspaceMachine>? SessionsChanged { add { } remove { } }
+        public event Action<IWorkspaceMachine>? SubagentsChanged { add { } remove { } }
         public event Action<IWorkspaceMachine>? PendingChanged { add { } remove { } }
         public event Action<IWorkspaceMachine, RemoteNotificationChange?>? NotificationsChanged { add { } remove { } }
         public void Start() { }

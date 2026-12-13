@@ -26,6 +26,7 @@ public sealed class FleetClient : IWorkspaceClient
             machine.StateChanged += OnMachineChanged;
             machine.SessionsChanged += OnMachineChanged;
             machine.PendingChanged += OnMachineChanged;
+            machine.SubagentsChanged += OnMachineChanged;
         }
     }
 
@@ -129,6 +130,7 @@ public sealed class FleetClient : IWorkspaceClient
             machine.StateChanged -= OnMachineChanged;
             machine.SessionsChanged -= OnMachineChanged;
             machine.PendingChanged -= OnMachineChanged;
+            machine.SubagentsChanged -= OnMachineChanged;
             try
             {
                 await machine.DisposeAsync().ConfigureAwait(false);

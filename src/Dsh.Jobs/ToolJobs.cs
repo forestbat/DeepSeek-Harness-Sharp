@@ -145,12 +145,22 @@ public static class ToolJobs
             var message = MessageFactory.CreateUserMessage(
                 [new TextBlock(FitCompletionNotice(snapshot))],
                 new PluginMessageSource(PluginName, ContextForms.Notice, Summary: CompletionSummary(snapshot)));
-            var spent = spentWakes.TryGetValue(owner, out var counter) ? counter.Value : 0;
-            if (delivery == CompletionDelivery.Wakeup && owner.Status == AgentStatus.Idle && spent < wakeBudget)
+            if (delivery == CompletionDelivery.Wakeup)
             {
-                spentWakes.AddOrUpdate(owner, new StrongBox<int>(spent + 1));
-                owner.Followup(message);
-                return;
+                if (owner.Status != AgentStatus.Idle)
+                {
+                    // 回合在跑: 排进本回合的下一次请求, 不再多开一回合; 若这一回合刚好收尾, 唤醒请求会补上。
+                    owner.Steer(message);
+                    return;
+                }
+                // 只有"把停住的会话叫起来"才计入连续唤醒预算, 否则一串后台任务能把会话无限次唤醒。
+                var spent = spentWakes.TryGetValue(owner, out var counter) ? counter.Value : 0;
+                if (spent < wakeBudget)
+                {
+                    spentWakes.AddOrUpdate(owner, new StrongBox<int>(spent + 1));
+                    owner.Followup(message);
+                    return;
+                }
             }
             owner.Inject(message);
         }));

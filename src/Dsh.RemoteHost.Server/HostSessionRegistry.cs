@@ -114,12 +114,24 @@ public sealed class HostSessionRegistry : IAsyncDisposable
         }
     }
 
+    /**
+     * 订阅"宿主侧状态变化": 会话列表(带初始快照)与子代理树(只在变化时推)。
+     *
+     * 子代理树没有初始快照: 它的当前内容按整份子树去问宿主, 这里只负责"变了"这件事。
+     */
     public HostSubscription Subscribe()
     {
         lock (_gate)
             return _broadcast.Subscribe([HostNotification.Create(
-                HostProtocol.NotificationSessionsChanged, new RemoteSessionChange(Snapshot: List()), HostProtocolJsonContext.Default.RemoteSessionChange)]);
+                HostProtocol.NotificationSessionsChanged,
+                new RemoteSessionChange(Snapshot: List()),
+                HostProtocolJsonContext.Default.RemoteSessionChange)]);
     }
+
+    /** 子代理树变了: 推给所有在线客户端(界面据此刷新子树, 不必轮询)。 */
+    public void PublishSubagentsChanged(RemoteSubagentChange change)
+        => _broadcast.Publish(HostNotification.Create(
+            HostProtocol.NotificationSubagentsChanged, change, HostProtocolJsonContext.Default.RemoteSubagentChange));
 
     public async ValueTask DisposeAsync()
     {

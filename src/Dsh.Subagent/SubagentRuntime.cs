@@ -176,10 +176,12 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
     private ISubagentRun ObserveRun(string providerName, IAgent parent, ISubagentRun run)
     {
         var info = new SubagentRunInfo(Guid.NewGuid().ToString(), providerName, run.Id, run.LocalAgent is not null);
-        var observed = new ObservedRun(run, this);
+        var observed = new ObservedRun(run, this, parent.Id);
         if (run.LocalAgent is { } local)
             Track(local.Id, observed);
         Ctx.Events.Emit(DshScope.ScopeTarget(Ctx, parent.ScopeKey), new SubagentStartNotification(info));
+        // 全局广播"树变了": 宿主据此推给客户端, 界面不用轮询就能看到新子代理。
+        Ctx.Events.Emit(new SubagentTreeChangedNotification(parent.Id, run.Id, Live: true));
         // Callers await the observed result, so the end notification is out before the delegating tool returns.
         // CI: the parent finished its turn while the end notification was still queued behind the same result.
         observed.Result = ObserveEndAsync(info, run, parent.ScopeKey);
@@ -245,7 +247,7 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
             return _childScopes.Contains(scope);
     }
 
-    private sealed class ObservedRun(ISubagentRun inner, SubagentRuntime owner) : ISubagentRun
+    private sealed class ObservedRun(ISubagentRun inner, SubagentRuntime owner, SessionId parentId) : ISubagentRun
     {
         public SessionId Id => inner.Id;
 
@@ -266,6 +268,8 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
                 {
                     owner.Untrack(agent.Id);
                     owner.ForgetChildScope(agent.ScopeKey);
+                    // 收尾也要广播: 不推的话界面上的绿点要等到下一次轮询才会灭。
+                    owner.Ctx.Events.Emit(new SubagentTreeChangedNotification(parentId, agent.Id, Live: false));
                 }
             }
         }

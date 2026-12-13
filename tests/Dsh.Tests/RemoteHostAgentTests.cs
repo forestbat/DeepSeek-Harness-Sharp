@@ -77,6 +77,8 @@ public sealed class RemoteHostAgentTests : IDisposable
             return Task.CompletedTask;
         }
 
+        public Task SubagentsChangedAsync(RemoteSubagentChange change, CancellationToken cancellationToken = default) => Task.CompletedTask;
+
         public Task NotifyChangedAsync(RemoteNotificationChange change, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
         public Task PtyOutputAsync(RemotePtyFrame frame, CancellationToken cancellationToken = default) => Task.CompletedTask;
