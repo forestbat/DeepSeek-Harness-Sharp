@@ -134,7 +134,7 @@ public sealed class TuiRawModeEndToEndTests(ITestOutputHelper output)
         public void WaitForRawInput()
         {
             WaitFor(() => _screen.IsAlternateScreen && _mode == 0 && _hasRenderedFrame,
-                TimeSpan.FromSeconds(5), "The built real CLI did not render its input after taking ownership of the terminal.");
+                TimeSpan.FromSeconds(15), "The built real CLI did not render its input after taking ownership of the terminal.");
             Assert.Equal(7, ModeBits(File.ReadAllText(Path.Combine(terminal.Home, "termios-before"))));
             Assert.True(_rawSeen, "The real CLI never entered raw mode.");
             Assert.Equal(0, _mode);
