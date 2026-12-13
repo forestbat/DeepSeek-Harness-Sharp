@@ -504,7 +504,7 @@ public class SessionPersistenceTests : IDisposable
             var session = BuildSourceSession(TestCwd);
             var logPath = LogPathOf(root, session.Header, JsonlCompression.Zstd);
             using (var persistence = new JsonlSessionPersistence(root,
-                       writeBatch: new JsonlWriteBatch(JsonlWriteBatch.DefaultMaxEvents, TimeSpan.FromHours(1))
+                       writeBatch: new JsonlWriteBatch(int.MaxValue, TimeSpan.FromHours(1))
                        {
                            MaxPlaintextBytes = budget,
                        }))
@@ -944,7 +944,7 @@ public class SessionPersistenceTests : IDisposable
         _roots.Add(root);
         var session = BuildSourceSession(TestCwd);
         var events = session.SnapshotEvents();
-        var batch = new JsonlWriteBatch(JsonlWriteBatch.DefaultMaxEvents, TimeSpan.FromHours(1));
+        var batch = new JsonlWriteBatch(int.MaxValue, TimeSpan.FromHours(1));
         using var first = new JsonlSessionPersistence(root, compression: compression, writeBatch: batch);
         var writer = first.Create(session.Header);
         writer.Append(events.Take(2).ToArray());

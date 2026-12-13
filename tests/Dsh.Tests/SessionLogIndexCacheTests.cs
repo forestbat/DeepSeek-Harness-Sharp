@@ -41,7 +41,7 @@ public sealed class SessionLogIndexCacheTests : IDisposable
         SessionLogIndex? loaded;
         using (var store = new JsonlSessionPersistence(root))
         {
-            var window = store.TryOpenWindow(header.Id, TailEvents);
+            var window = store.TryOpenWindow(header.Id);
             Assert.NotNull(window);
             loaded = SessionLogIndex.TryLoad(logPath);
             Assert.NotNull(loaded);
@@ -51,7 +51,7 @@ public sealed class SessionLogIndexCacheTests : IDisposable
         // 第二个进程内实例(等价于"再打开一次")拿到的还是同一份索引。
         using (var reopened = new JsonlSessionPersistence(root))
         {
-            var window = reopened.TryOpenWindow(header.Id, TailEvents);
+            var window = reopened.TryOpenWindow(header.Id);
             Assert.NotNull(window);
         }
         Assert.Same(loaded, SessionLogIndex.TryLoad(logPath));
@@ -186,7 +186,7 @@ public sealed class SessionLogIndexCacheTests : IDisposable
         Assert.NotNull(rebuilt);
         Assert.Equal(events, rebuilt.EventCount);
         using (var reopened = new JsonlSessionPersistence(root, warn: _ => { }))
-            Assert.NotNull(reopened.TryOpenWindow(header.Id, TailEvents));
+            Assert.NotNull(reopened.TryOpenWindow(header.Id));
     }
 
     /** 老版本的 JSON 行索引: 头行 + 每帧一行。 */

@@ -14,7 +14,6 @@ public sealed class SessionPagingTests
     private const int TotalEvents = 10_000;
     private const int ResidentFrom = 8_000;
     /** Session 的页大小: 页边界就是 seq / 4096。 */
-    private const int PageSize = 4096;
 
     [Fact]
     public void ResidentWindowIsServedWithoutTouchingPages()
@@ -29,40 +28,23 @@ public sealed class SessionPagingTests
         for (var seq = ResidentFrom; seq < TotalEvents; seq += 7)
             Assert.Equal(seq, session.EventAt(seq)!.Seq);
         Assert.Equal(0, reads);
-        Assert.Equal(0, session.PageFaults);
+        Assert.Equal(0, session.BlockReads);
     }
 
     [Fact]
-    public void PrefixSeqFaultsOnePageAndCachesIt()
+    public void PrefixSeqFaultsOneBlockAndCachesIt()
     {
         var (source, events) = BuildSource(TotalEvents);
         var reads = 0;
         var session = Window(source, events, ResidentFrom, () => reads += 1);
 
-        // 前缀 seq 随机读: 首次缺页, 同页后续命中。
+        // 前缀随机读: 第一次缺块(交回的是从这一条往后的一整段), 之后同段命中。
         Assert.Equal(11, session.EventAt(11)!.Seq);
         Assert.Equal(5000, session.EventAt(5000)!.Seq);
         Assert.Equal(12, session.EventAt(12)!.Seq);
         Assert.Equal(5001, session.EventAt(5001)!.Seq);
-        Assert.Equal(2, reads);
-        Assert.Equal(2, session.PageFaults);
-    }
-
-    [Fact]
-    public void PageBoundariesAreExactlyAtPageSize()
-    {
-        var (source, events) = BuildSource(TotalEvents);
-        var session = Window(source, events, ResidentFrom, () => { });
-
-        for (var boundary = PageSize; boundary + 1 < ResidentFrom; boundary += PageSize)
-        {
-            Assert.Equal(boundary - 1, session.EventAt(boundary - 1)!.Seq);
-            Assert.Equal(boundary, session.EventAt(boundary)!.Seq);
-            Assert.Equal(boundary + 1, session.EventAt(boundary + 1)!.Seq);
-        }
-        // 尾窗起点的前一条要先缺页读回来, 起点本身就在内存里。
-        Assert.Equal(ResidentFrom - 1, session.EventAt(ResidentFrom - 1)!.Seq);
-        Assert.Equal(ResidentFrom, session.EventAt(ResidentFrom)!.Seq);
+        Assert.Equal(1, reads);
+        Assert.Equal(1, session.BlockReads);
     }
 
     [Fact]
@@ -79,7 +61,7 @@ public sealed class SessionPagingTests
 
     /**
      * 页读回来的第一条未必是请求的那一条: 真实日志里记录会缺失、回退块会被跳过, 于是这一页从更晚的号开始。
-     * 下标基准必须是页自己的起点(第一条事件的号), 拿 page * PageSize 当基准会把整页错位一格 ——
+     * 下标基准必须是页自己的起点(第一条事件的号), 拿 请求的号 当基准会把整页错位一格 ——
      * 界面上就是"打开只剩前半截 / 看到的段落和日志对不上"。
      */
     [Fact]
@@ -89,34 +71,31 @@ public sealed class SessionPagingTests
         var (source, events) = BuildSource(TotalEvents);
         var session = Session.FromWindow(source.Id,
             new SessionWindow(ResidentFrom, TotalEvents, [.. events.Skip(ResidentFrom)],
-                (offset, count) =>
+                fromSeq =>
                 {
-                    // 模拟"请求 offset 起的那几条读不回来": 返回的页面从 offset + shift 开始。
-                    var from = offset + shift;
-                    var take = (int)Math.Max(0, Math.Min(count - shift, events.Count - from));
-                    return [.. events.Skip((int)from).Take(take)];
+                    // 模拟"请求那一条起读不回来": 交回的那段从 fromSeq + shift 开始。
+                    var from = (int)(fromSeq + shift);
+                    return from >= events.Count ? [] : [.. events.Skip(from)];
                 }),
             source.Header,
             0);
 
-        for (var seq = shift; seq < ResidentFrom; seq += 511)
-            Assert.Equal(seq, session.EventAt(seq)!.Seq);
-        // 页里没有的那几个号是"缺", 不是"下一条事件顶上来"。
+        // 交回的那段可能从请求的号之后开始(记录缺失/回退块被跳过): 那段之下的号是「缺」, 不是「下一条顶上来」。
         Assert.Null(session.EventAt(0));
-        Assert.Null(session.EventAt(1));
+        Assert.Null(session.EventAt(shift - 1));
+        Assert.Equal(shift, session.EventAt(shift)!.Seq);
         Assert.Equal(2 + shift, session.EventAt(2 + shift)!.Seq);
     }
-
     [Fact]
     public void UnreadablePageDegradesToNullInsteadOfFabricatingEvents()
     {
         var (source, events) = BuildSource(TotalEvents);
         var session = Session.FromWindow(source.Id,
-            new SessionWindow(ResidentFrom, TotalEvents, [.. events.Skip(ResidentFrom)], (_, _) => []),
+            new SessionWindow(ResidentFrom, TotalEvents, [.. events.Skip(ResidentFrom)], _ => []),
             source.Header, 0);
 
         Assert.Null(session.EventAt(123));
-        var error = Assert.Throws<SessionPageUnavailableException>(() => session.SnapshotEvents(0, 10)[5]);
+        var error = Assert.Throws<SessionEventUnavailableException>(() => session.SnapshotEvents(0, 10)[5]);
         Assert.Equal(5, error.Seq);
         // 尾窗不受影响。
         Assert.Equal(ResidentFrom + 3, session.EventAt(ResidentFrom + 3)!.Seq);
@@ -142,14 +121,11 @@ public sealed class SessionPagingTests
         => Session.FromWindow(
             source.Id,
             new SessionWindow(residentFrom, events.Count, [.. events.Skip((int)residentFrom)],
-                (offset, count) =>
+                fromSeq =>
                 {
                     onRead();
-                    var from = (int)offset;
-                    if (from >= events.Count)
-                        return [];
-                    var take = (int)Math.Min(count, events.Count - offset);
-                    return [.. events.Skip(from).Take(take)];
+                    var from = (int)fromSeq;
+                    return from >= events.Count ? [] : [.. events.Skip(from)];
                 }),
             source.Header,
             0);

@@ -239,7 +239,7 @@ public sealed class SessionLogIndex
             return null;
         // 结构自洽校验: 事件帧的序号区间必须首尾相接、逐帧递增。
         // 校验不过就判失效(交给全量读重建) —— 一份"帧边界对、条数错"的索引比没有索引更糟:
-        // 尾窗会按错的条数往回数, 一路退到文件开头(实测 d 档 2 万条的窗口变成 32.7 万条)。
+        // 尾窗会按错的条数往回数, 一路退到文件开头(窗口会被撑大一个数量级)。
         var nextSeq = frames[0].FirstSeq;
         for (var position = 0; position < frames.Count; position += 1)
         {
@@ -274,7 +274,7 @@ public sealed class SessionLogIndex
      *
      * 不平移的后果: 早先那些帧记录的偏移停在旧位置, 之后追加的记录用的是新位置, 两边在接缝处相差 delta 字节;
      * 而结构校验(首帧从 0 起、末帧到文件尾、seq 连续)照样通过 —— 于是"日志变长了"这件事被后续追加掩盖,
-     * 窗口读再按错位的边界解压, 首页永远读不回来(实测 GUI 因此整个打不开会话)。
+     * 窗口读再按错位的边界解压, 首页永远读不回来(GUI 因此整个打不开会话)。
      * 读不出索引就删掉: 下次全量打开会按日志重建一份。
      */
     public static void Shift(string logPath, long delta)

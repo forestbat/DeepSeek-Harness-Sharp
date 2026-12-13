@@ -23,7 +23,11 @@ public static class SessionLogFile
             return null;
         var metadata = SessionLogHeader.ParseHeaderRecord(ZstdFrames.DecompressFrame(headerFrame, 0));
         return new SessionLogFrames(metadata.Meta, metadata.InheritedEventCount, headerFrame, index.EventCount,
-            (fromEvent, maxEvents) => Covering(logPath, index.Frames, fromEvent, maxEvents));
+            (fromEvent, maxEvents) => Covering(logPath, index.Frames, fromEvent, maxEvents))
+        {
+            TotalBytes = index.Length,
+            ReadByteRange = (fromByte, maxBytes) => CoveringBytes(logPath, index.Frames, fromByte, maxBytes),
+        };
     }
 
     /**
@@ -59,6 +63,57 @@ public static class SessionLogFile
                 MinReplaceStart = entry.MinReplaceStart,
             };
         }
+    }
+
+    /**
+     * 按**字节区间**从文件读帧: 起点回流到覆盖 fromByte 的那一帧(头帧除外 —— 它由帧视图单独带着), 装到 maxBytes 为止。
+     *
+     * 帧尾由索引给出, 所以这里不解压、不扫文件: 一次 seek 读一段连续字节即可。
+     * 句柄只开一次, 段从前往后连续读 —— 与 `Covering` 同一个理由(逐帧开关文件就是上百万次 open)。
+     */
+    public static IEnumerable<SessionLogFrames.ByteFrame> CoveringBytes(
+        string path, IReadOnlyList<FrameEntry> entries, long fromByte, int maxBytes)
+    {
+        // 头帧永远单独给: 事件帧从下标 1 起, 于是"从字节 0 开始"也落在第一帧事件帧上。
+        var first = Math.Max(1, FirstFrameCovering(entries, fromByte));
+        if (first >= entries.Count)
+            yield break;
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, LiveReadShare);
+        // 判据是"这段字节**覆盖到** fromByte + maxBytes", 不是"读够了 maxBytes 字节":
+        // 起点会回流到帧起点(可能比 fromByte 早很多), 按读到的字节数停就会在末尾欠一截,
+        // 而下一段的起点接在 fromByte + maxBytes 上 —— 中间那几帧于是谁都不读(事件会静默缺失)。
+        var until = maxBytes > 0 ? fromByte + maxBytes : long.MaxValue;
+        for (var slot = first; slot < entries.Count; slot += 1)
+        {
+            var entry = entries[slot];
+            var length = (int)(entry.End - entry.Start);
+            var bytes = new byte[length];
+            stream.Position = entry.Start;
+            stream.ReadExactly(bytes, 0, length);
+            yield return new SessionLogFrames.ByteFrame(entry.Start, entry.End, entry.FirstSeq, entry.EventCount, bytes);
+            if (entry.End >= until)
+                yield break;
+        }
+    }
+
+    /** 覆盖这一字节的那一帧的下标: 最后一个 Start <= fromByte 的帧(二分); 早于任何事件帧时给 1(第一帧事件帧)。 */
+    private static int FirstFrameCovering(IReadOnlyList<FrameEntry> entries, long fromByte)
+    {
+        var low = 1;
+        var high = entries.Count - 1;
+        var found = 1;
+        while (low <= high)
+        {
+            var middle = (low + high) / 2;
+            if (entries[middle].Start > fromByte)
+            {
+                high = middle - 1;
+                continue;
+            }
+            found = middle;
+            low = middle + 1;
+        }
+        return found;
     }
 
     /**

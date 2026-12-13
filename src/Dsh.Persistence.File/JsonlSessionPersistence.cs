@@ -87,9 +87,9 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     {
         _warn = warn;
         WriteBatch = writeBatch ?? JsonlWriteBatch.Default;
-        if (WriteBatch.MaxEvents < 1 || WriteBatch.Interval <= TimeSpan.Zero || WriteBatch.MaxPlaintextBytes < 1)
+        if (WriteBatch.Interval <= TimeSpan.Zero || WriteBatch.MaxPlaintextBytes < 1)
             throw new ArgumentOutOfRangeException(nameof(writeBatch),
-                "write batch needs a positive event limit, a positive plaintext byte budget and a positive interval");
+                "write batch needs a positive plaintext byte budget and a positive interval");
         _root = Path.GetFullPath(root);
         _packChunks = packChunks;
         _compression = compression;
@@ -148,6 +148,10 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         ClaimWrite(id);
         try
         {
+            // 老日志是"一事件一帧"写的: 接着写之前先按写盘预算重切一次。做在这里是因为此刻独占写权、
+            // 没有别的读者在拿这份日志, 而且重切之后文件**本身就是**紧凑的 —— 只此一次, 不会每次打开都重写。
+            if (NeedsReframe(id))
+                ReframeClaimed(id);
             // 大日志且索引可信时直接按索引开写: 打开一份 1M 事件的会话不必先把它整份解压一遍。
             if (TryOpenAppend(id) is { } windowed)
             {
@@ -296,6 +300,13 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
             handle.UpdateHeader(renamed);
     }
 
+    /** 有人正拿着这份会话的句柄(读或写)。 */
+    public bool IsOpen(SessionId id)
+    {
+        lock (_trackerGate)
+            return _openHandles.Any(handle => handle.Id == id) || _pending.ContainsKey(id);
+    }
+
     public void Delete(SessionId id)
     {
         EnsureRootEncoding();
@@ -380,10 +391,10 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
      * 返回 null 只在无法分页时发生: 没有可用的帧视图、索引损坏、尾部读不出来，调用方退回全量打开(能读出来就好), 不做半吊子的降级。
      * 尾窗需要往前让位时, 只让到被替换的那个节点为止。
      */
-    public SessionWindow? TryOpenWindow(SessionId id, int tailEvents)
+    public SessionWindow? TryOpenWindow(SessionId id)
     {
         EnsureRootEncoding();
-        if (_compression != JsonlCompression.Zstd || tailEvents <= 0)
+        if (_compression != JsonlCompression.Zstd)
             return null;
         var path = FindLog(id);
         if (path is null)
@@ -407,15 +418,13 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
             _warn?.Invoke($"session \"{id}\": frame view of the log is unusable ({error.Message}); opening it in full");
             return null;
         }
-        if (total <= tailEvents)
+        if (total <= 0)
             return null;
         (long From, IReadOnlyList<SessionEvent> Events) window;
         try
         {
             // 索引里有 replace 信息时一次算准起点, 只解压一遍; 否则先取尾窗, 再由下面的循环按需往前扩。
-            var located = reader.ResolveTailStart(tailEvents) is { } resolved
-                ? reader.Read(resolved, (int)Math.Min(Math.Max(1, total - resolved), int.MaxValue))
-                : reader.ReadTail(tailEvents);
+            var located = reader.ReadLastFrame();
             if (located is not { } tail)
             {
                 _warn?.Invoke($"session \"{id}\": the tail of the log could not be located; opening it in full");
@@ -434,7 +443,7 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         // 尾窗里有没有 request/header 不在这里告警: 恢复路径由 AgentLoop.UsesWindowedRestore 把关(缺头就整份恢复),
         // 其余调用方(宿主快照预览)只要条数与事件, 拿不到请求头是正常的 —— 从这条路径喊"少一截"只会误导。
         return new SessionWindow(window.From, total, window.Events,
-            (offset, count) => ReadWindowPage(path, offset, count));
+            fromSeq => ReadWindowPage(path, fromSeq));
     }
 
     /**
@@ -443,7 +452,7 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
      * 一页读不出来通常是帧视图与日志内容不符(日志被改写过/别处重建过索引): 先丢掉索引与帧视图、
      * 按日志本身的帧头重切一次再试。"这一页永远读不回来"会把整份会话变成打不开(GUI 因此连主窗口都出不来)。
      */
-    private IReadOnlyList<SessionEvent> ReadWindowPage(string path, long offset, int count)
+    private IReadOnlyList<SessionEvent> ReadWindowPage(string path, long fromSeq)
     {
         for (var attempt = 0; attempt < 3; attempt += 1)
         {
@@ -452,11 +461,11 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
                 return [];
             try
             {
-                return reader.Read(offset, count)?.Events ?? [];
+                return reader.ReadFrameAt(fromSeq)?.Events ?? [];
             }
             catch (Exception error) when (error is IOException or FormatException)
             {
-                _warn?.Invoke($"session log page [{offset}, {offset + count}) could not be read back: {error.Message}");
+                _warn?.Invoke($"session log frame at #{fromSeq} could not be read back: {error.Message}");
                 if (attempt == 0)
                 {
                     // 第一次: 多半是索引与日志对不上, 丢掉索引重切一次。
@@ -507,11 +516,11 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     }
 
     /**
-     * 日志的帧边界是否还是"现在这套写入规则"的: 一帧大于写盘批次的明文字节预算就算不是。
+     * 日志的帧边界是否还是"现在这套写入规则"的: 一帧大于写盘批次的明文字节预算就算不是;
+     * 帧数远多于按预算应有的数量(旧日志一条事件一帧)也算不是 —— 后者是体积与打开耗时的大头。
      *
-     * 这里不用"超过预算几倍"这种门槛: 写入方本来就用同一个预算切帧, 比它大就说明这份日志是旧规则写的,
-     * 而旧规则的大帧正是"翻一页要解压几十 MB"的唯一来源。判据因此是"与写入规则一致", 不是某个经验数值。
-     *
+     * 这里不用"超过预算几倍"或"超过多少帧"这种绝对门槛, 两个判据都是相对的:
+     * 一帧比写盘预算大 = 与写入规则不一致; 帧数多于"总明文 ÷ 预算" = 帧被切得太碎。
      * 重写只在持有写句柄时进行(此时没有别的写入者); 失败就保持原样并留一条告警, 绝不因此丢掉会话。
      */
     private bool TryReframeToWriteBudget(string path, StoredLog stored)
@@ -524,11 +533,16 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         if (FrameLayout(path, stored) is not { } layout)
             return false;
         var budget = (long)WriteBatch.MaxPlaintextBytes;
+        var merge = NeedsMerging(layout, budget);
+        if (!merge && !layout.Skip(1).Any(slot => slot.PlaintextBytes > budget && slot.EventCount > 1))
+            return false;
         var temp = $"{path}.{Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant()}.tmp";
-        (long Length, List<FrameEntry> Entries)? written;
+        // 检查点在重切之后仍然成立(只换了帧边界), 但旁车记的日志长度会变: 先读出来, 重切成功后按新长度重写。
+        var fold = ReadSurfaceFold(path, stored.Meta.Id);
+        (long Length, List<FrameEntry> Entries, bool Merged)? written;
         try
         {
-            written = WriteReframedLog(path, temp, layout, budget);
+            written = WriteReframedLog(path, temp, layout, budget, merge);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or FormatException)
         {
@@ -556,19 +570,91 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         // 新布局的索引当场写出来: 否则下一次打开又得整份解析一遍才知道帧边界在哪。
         // 重切是按行切的, 打包记录可能被切在两个帧之间, 那里的差分计数是 0 —— 写进索引前先合并。
         SessionLogIndex.Append(path, SessionLogIndex.Coalesce(result.Entries), stored.Events.Count, stored.Events[0].Seq);
-        _warn?.Invoke(
-            $"session \"{stored.Meta.Id}\": the log was re-framed to the write budget "
-            + $"({result.Length / 1024}KB, {stored.Events.Count} events kept), "
-            + "so a history page now decompresses one frame instead of tens of megabytes");
+        // 旁车的日志长度换成新的: 不换就等于让这份会话以后每次都整份恢复(读侧按"日志不许变短"验真)。
+        if (fold is not null)
+            SaveSurfaceFold(stored.Meta.Id, fold);
+        _warn?.Invoke(result.Merged
+            ? $"session \"{stored.Meta.Id}\": the log was re-framed and its small frames were merged up to the write budget "
+                + $"({result.Length / 1024}KB, {result.Entries.Count} frames, {stored.Events.Count} events kept)"
+            : $"session \"{stored.Meta.Id}\": the log was re-framed to the write budget "
+                + $"({result.Length / 1024}KB, {stored.Events.Count} events kept), "
+                + "so a history page now decompresses one frame instead of tens of megabytes");
         return true;
+    }
+
+    /**
+     * 帧是不是被切得太碎: 帧数多于**按写入方的打包规则**能得到的帧数。
+     *
+     * 判据不是经验倍数, 而是把同一批明文按写盘预算重算一遍(累加到"再加就超预算"就封帧):
+     * 比它多就说明当初是按别的规则切的(一条事件一帧的旧日志帧数等于事件条数)。
+     */
+    private static bool NeedsMerging(IReadOnlyList<FrameSlot> layout, long budget)
+    {
+        var sizes = new long[Math.Max(0, layout.Count - 1)];
+        for (var slot = 1; slot < layout.Count; slot += 1)
+            sizes[slot - 1] = layout[slot].PlaintextBytes;
+        return sizes.Length > 0 && sizes.Length > PackedFrameCount(sizes, budget);
+    }
+
+    /**
+     * 按写入方的打包规则数一遍: 预算内的帧累加, 再加一帧就超预算时封帧; 单帧超预算的原样单独成帧。
+     */
+    private static long PackedFrameCount(IReadOnlyList<long> sizes, long budget)
+    {
+        var frames = 0L;
+        var pending = 0L;
+        foreach (var size in sizes)
+        {
+            if (size > budget)
+            {
+                if (pending > 0)
+                {
+                    frames += 1;
+                    pending = 0;
+                }
+                frames += 1;
+                continue;
+            }
+            if (pending > 0 && pending + size > budget)
+            {
+                frames += 1;
+                pending = 0;
+            }
+            pending += size;
+        }
+        return pending > 0 ? frames + 1 : frames;
     }
 
     private void WarnReframeFailed(StoredLog stored, Exception error)
         => _warn?.Invoke(
             $"session \"{stored.Meta.Id}\": the log could not be re-framed to the write budget ({error.Message}); reading its history stays slow");
 
-    /** 一帧在文件里的位置, 以及它装的事件段(来自索引)。 */
-    private readonly record struct FrameSlot(ZstdFrames.FrameRange Range, long FirstSeq, int EventCount, long MinReplaceStart);
+    /** 一帧在文件里的位置, 它装的事件段(来自索引), 以及它解压后的明文字节数(来自帧头, 不解压)。 */
+    private readonly record struct FrameSlot(ZstdFrames.FrameRange Range, long FirstSeq, int EventCount,
+        long MinReplaceStart)
+    {
+        public long PlaintextBytes { get; init; }
+    }
+
+    /** 每帧解压后的字节数(只读帧头, 不解压); 有一帧读不出来就返回 null。 */
+    private static long[]? FramePlaintextSizes(string path, IReadOnlyList<FrameEntry> frames)
+    {
+        var sizes = new long[frames.Count];
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, LiveLogReadShare);
+        var prefix = new byte[ZstdFrameHeaderBytes];
+        for (var slot = 0; slot < frames.Count; slot += 1)
+        {
+            stream.Position = frames[slot].Start;
+            var read = stream.ReadAtLeast(prefix, prefix.Length, throwOnEndOfStream: false);
+            if (!ZstdFrames.TryReadPlaintextSize(prefix.AsSpan(0, read), out var size))
+                return null;
+            sizes[slot] = size;
+        }
+        return sizes;
+    }
+
+    /** 判前缀够不够解析帧头用的字节数: zstd 的帧头最长(含跳表/窗口/字典/长度)也就几十字节。 */
+    private const int ZstdFrameHeaderBytes = 64;
 
     /**
      * 索引与日志、事件列表三方对上的帧布局; 任一方对不上就返回 null(调用方退回整体重切)。只读帧头, 不解压。
@@ -584,6 +670,8 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
             return null;
         var slots = new List<FrameSlot>(index.Frames.Count);
         var nextSeq = stored.Events[0].Seq;
+        // 每帧解压后的字节数只读帧头: 为判"要不要重切"把整份日志读进内存不值得。
+        var plaintext = FramePlaintextSizes(path, index.Frames);
         for (var slot = 0; slot < index.Frames.Count; slot += 1)
         {
             var entry = index.Frames[slot];
@@ -596,7 +684,11 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
                 nextSeq += entry.EventCount;
             }
             slots.Add(new FrameSlot(new ZstdFrames.FrameRange((int)entry.Start, (int)entry.End), entry.FirstSeq,
-                entry.EventCount, entry.MinReplaceStart));
+                entry.EventCount, entry.MinReplaceStart)
+            {
+                // 帧头没声明长度时按压缩字节数估: 只影响"要不要重切"的判断, 不影响重切结果。
+                PlaintextBytes = plaintext is null ? entry.End - entry.Start : plaintext[slot],
+            });
         }
         return nextSeq == stored.Events[0].Seq + stored.Events.Count ? slots : null;
     }
@@ -610,10 +702,14 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     public SessionLogSlice? TryReadLogSlice(SessionId id, long fromEvent, int maxEvents)
         => TryReadLogFrames(id)?.ToSlice(fromEvent, maxEvents);
 
+    /** 按字节区间取一段日志(起点吸附到帧边界); 与切片同一条索引、同一个帧视图。 */
+    public SessionLogChunk? TryReadLogChunk(SessionId id, long fromByte, int maxBytes)
+        => TryReadLogFrames(id)?.ToChunk(fromByte, maxBytes);
+
     /**
      * 逐帧交出整份日志(头帧 + 按区间读帧): 切片、导入、导出、交接都走这一个视图。
      *
-     * `TryReadLogSlice` 会把一段日志拼成一个数组; 帧视图是惰性的, 383MB 的会话搬运时只在内存里留一帧。
+     * `TryReadLogSlice` 会把一段日志拼成一个数组; 帧视图是惰性的, 搬运整份会话时只在内存里留一帧。
      */
     internal SessionLogFrames? TryReadLogFrames(SessionId id)
     {
@@ -631,26 +727,56 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     }
 
     /**
-     * 逐帧重写: **没超预算的帧原样搬运压缩字节**, 只有超预算的帧才解压、按行重新切帧。
+     * 逐帧重写: **合规的帧原样搬运压缩字节**, 只有超预算的帧才解压、按行重新切帧;
+     * `merge` 为 true 时把相邻的小帧合成一帧(合到写盘预算为止)。
      *
-     * 一份日志因此只有出问题的那几帧付解压/压缩的代价, 也不会为了一份副本把整份日志物化进内存:
-     * 每次读进内存的只有一帧。返回 null 表示没有需要重切的帧(日志本来合规)。
+     * 一份日志因此只付它自己该付的那部分代价, 也不会为了一份副本把整份日志物化进内存: 每次读进内存的只有一帧。
+     * 返回 null 表示没有需要改动的帧(日志本来合规)。
+     *
+     * **合并只重组帧边界, 不碰事件编码**: 帧边界只落在行边界上, 于是把几帧的明文按顺序拼起来仍是一份合法的记录流 ——
+     * 逐事件顺序、序号、事件条数都不变, 只是这几条记录从此共用一个 zstd 帧(键名与常量的跨事件冗余才压得掉)。
+     * 这也避开了"重切要重编号"的风险: 这里一条事件都不解码。
      */
-    private (long Length, List<FrameEntry> Entries)? WriteReframedLog(
-        string path, string temp, IReadOnlyList<FrameSlot> layout, long budget)
+    private (long Length, List<FrameEntry> Entries, bool Merged)? WriteReframedLog(
+        string path, string temp, IReadOnlyList<FrameSlot> layout, long budget, bool merge)
     {
         using var source = new FileStream(path, FileMode.Open, FileAccess.Read, LiveLogReadShare);
         using var target = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None);
         // 头帧的明文是解压任何一帧的前提(扫描器要靠它认出会话头), 只在这里解一次。
         var headerPlaintext = ZstdFrames.DecompressFrame(ReadFrame(source, layout[0].Range), 0);
         var entries = new List<FrameEntry>(layout.Count);
+        var pending = new MemoryStream();
+        var pendingFirstSeq = 0L;
+        var pendingEvents = 0;
+        var pendingReplace = long.MaxValue;
         var reframed = false;
         for (var slot = 0; slot < layout.Count; slot += 1)
         {
             var current = layout[slot];
             var frame = ReadFrame(source, current.Range);
-            var plaintextBytes = ZstdFrames.TryReadPlaintextSize(frame, out var declared) ? declared : frame.LongLength;
-            if (slot == 0 || plaintextBytes <= budget)
+            // slot 0 是头帧: 原样搬运, 不参与合并。
+            if (slot == 0)
+            {
+                WriteFrame(target, entries, frame, current);
+                continue;
+            }
+            if (current.PlaintextBytes <= budget && merge)
+            {
+                // 攒到再加这一帧就要超预算为止: 一帧因此接近写盘预算, 又不至于超过它。
+                if (pending.Length > 0 && pending.Length + current.PlaintextBytes > budget)
+                    Flush();
+                if (pending.Length == 0)
+                {
+                    pendingFirstSeq = current.FirstSeq;
+                    pendingReplace = long.MaxValue;
+                }
+                pending.Write(ZstdFrames.DecompressFrame(frame, 0));
+                pendingEvents += current.EventCount;
+                pendingReplace = Math.Min(pendingReplace, current.MinReplaceStart);
+                continue;
+            }
+            Flush();
+            if (current.PlaintextBytes <= budget)
             {
                 WriteFrame(target, entries, frame, current);
                 continue;
@@ -666,10 +792,29 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
                 });
             }
         }
+        Flush();
         if (!reframed)
             return null;
         target.Flush(true);
-        return (target.Length, entries);
+        return (target.Length, entries, merge);
+
+        /** 把攒下的几帧明文压成一帧写出去: 它们本来就是一串连续的记录, 拼起来仍是同一份日志。 */
+        void Flush()
+        {
+            if (pending.Length == 0)
+                return;
+            reframed = true;
+            var content = ZstdFrames.CompressFrame(pending.GetBuffer().AsSpan(0, (int)pending.Length));
+            pending.SetLength(0);
+            var offset = target.Position;
+            target.Write(content);
+            entries.Add(new FrameEntry(offset, offset + content.Length, pendingFirstSeq, pendingEvents)
+            {
+                MinReplaceStart = pendingReplace,
+            });
+            pendingEvents = 0;
+            pendingReplace = long.MaxValue;
+        }
     }
 
     private static void WriteFrame(Stream target, List<FrameEntry> entries, byte[] frame, FrameSlot slot)
@@ -722,6 +867,36 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         }
     }
 
+    /**
+     * 帧布局是否**不是**当前写盘规则会切出来的样子。
+     *
+     * 规则本身是"按预算贪心装帧", 所以标准答案是唯一的: 用帧头声明的明文长度模拟一遍贪心打包,
+     * 算出来的帧数严格少于现状, 就说明这份日志的帧边界不是现在这套规则切的(典型是一事件一帧的旧日志),
+     * 该交给重切。判据不含任何比例系数 —— 比的是"是否与规则一致", 不是"差多少才算差"。
+     * 严格少于(而不是不等于)是方向性的: 现状更碎才值得合并, 现状更粗只由上面那条"超预算"判据管。
+     */
+    private bool LayoutDiffersFromWriteRule(string path, SessionLogIndex index)
+    {
+        var sizes = FramePlaintextSizes(path, index.Frames);
+        if (sizes is null)
+            return false;
+        var budget = Math.Max(1, WriteBatch.MaxPlaintextBytes);
+        var packed = 0L;
+        var frames = 0;
+        for (var slot = 1; slot < sizes.Length; slot += 1)
+        {
+            if (packed > 0 && packed + sizes[slot] > budget)
+            {
+                frames += 1;
+                packed = 0;
+            }
+            packed += sizes[slot];
+        }
+        if (packed > 0)
+            frames += 1;
+        return frames < index.Frames.Count - 1;
+    }
+
     /** 只有足够大的日志才值得走"按索引开写"这条路。 */
     private const long WindowedAppendThreshold = 50_000;
 
@@ -742,8 +917,10 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
             || index.EventCount < WindowedAppendThreshold)
             return null;
         // 帧边界不是"现在这套写入规则"切出来的日志不走"按索引开写": 那条路不解压, 也就没机会重新分帧。
-        // 退回全量解析, 由 TryReframeToWriteBudget 按写盘预算重写一遍 —— 一次性代价, 换来之后翻页从秒级降到毫秒级。
+        // 超预算(太粗)与远低于预算(太碎)都不合规 —— 一事件一帧的历史日志就靠这里重切成按预算的粗帧。
         if (index.Frames.Skip(1).Any(frame => frame.End - frame.Start > WriteBatch.MaxPlaintextBytes))
+            return null;
+        if (LayoutDiffersFromWriteRule(logPath, index))
             return null;
         var snapshot = ReadLogSnapshot(logPath, id);
         if (snapshot is null)
@@ -801,12 +978,12 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     /**
      * 全量打开时的负载回读来源: 事件只留信封, 访问 `Data` 时才按序号去日志里取。
      *
-     * 为什么不让事件直接持有记录切片: 一份 104 万事件的日志, 解压后的明文是 546MB(实测占常驻的 75%),
+     * 为什么不让事件直接持有记录切片: 长日志解压后的明文能占到常驻内存的大头,
      * 每条事件的切片都指向同一个大数组, 于是只要有一条事件活着, 整份明文就活着。
-     * 走回读则常驻只剩事件对象本身(实测 119MB)。
+     * 走回读则常驻只剩事件对象本身(常驻只剩事件对象本身)。
      *
      * **按页取、留一页**: 逐条扫负载的调用方(全文搜索、时间线、事件图、收件箱)是按序号顺序访问的,
-     * 一条一次回读等于每条都重新开文件 + 解压一帧(实测 129µs/条, 百万条就是两分钟)。
+     * 一条一次回读等于每条都重新开文件 + 解压一帧(每条都重新开文件 + 解压一帧, 百万条就是分钟级)。
      * 按页取则把这份开销摊到整页上, 顺序扫描与全量读同一个量级; 只留最近几页(按字节预算), 换页时自然淘汰。
      *
      * **走 `ReadWindowPage` 而不是直接读帧视图**: 那一条自带"索引与日志对不上就丢掉重切、
@@ -815,51 +992,39 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
      */
     private sealed class FramePayloadSource(string path, JsonlSessionPersistence owner) : ISessionEventSource
     {
-        /** 一页的条数: 与 `Session.PageSize` 同量级, 让"扫一遍"的换页次数与折叠时的页数相当。 */
-        private const int PageEvents = 4096;
-
         /**
-         * 页缓存的字节预算。
+         * 已经读出来的那几块(一块 = 日志里的一帧), 按起点序号排序。
          *
-         * 顺序扫负载时相邻页会连着被访问, 只留一页等于每页重解压一次。
-         * 上限按字节算而不是按页数: 一页的明文大小取决于帧的密度, 用条数当闸门会让"大工具输出"那种页吃掉几十 MB。
+         * 回读的天然单位是**帧**: 它由 `ReadFrameAt` 给出, 起点与条数都是帧自己的, 不在这里另定页大小。
+         * 其余块只留弱引用 —— 留多久由真实使用与 GC 决定, 不设"最多缓存多少字节/多少块"这类闸门。
          */
-        private const long PageCacheBudgetBytes = 48L * 1024 * 1024;
-
         private readonly Lock _gate = new();
-        private readonly Dictionary<long, List<SessionEvent>> _pages = [];
-        private readonly Queue<long> _order = [];
-        private long _cachedBytes;
+        private readonly List<BlockRef> _blocks = [];
+        private List<SessionEvent>? _pinned;
 
         public SessionEventPayload ReadPayload(long seq)
         {
             lock (_gate)
             {
-                var key = PageKey(seq);
-                if (_pages.TryGetValue(key, out var cached) && At(cached, seq) is { } hit)
-                    return hit.Data;
-                // 页边界对齐到页号: 同一页永远从同一处取, 页键才稳定(从"当前这一条"起取会让缓存永不命中)。
-                var page = ReadPage(key * PageEvents);
-                if (page.Count > 0 && At(page, seq) is { } payload)
+                if (Cached(seq) is { } cached)
+                    return cached.Data;
+                var frame = ReadFrame(seq);
+                if (frame.Count > 0 && At(frame, seq) is { } payload)
                 {
-                    Store(key, page);
+                    Store(frame);
                     return payload.Data;
                 }
-                // 整页取不到这一条时退回单条读: 页边界落在帧中间(粗帧日志)时, 一页可能不含这条。
-                var single = ReadPage(seq);
-                if (At(single, seq) is { } exact)
-                    return exact.Data;
                 // 这一条确实不在日志里(被截断/被修复裁掉): 如实报错, 不伪造内容。
                 throw new FormatException($"session event #{seq} could not be read back from the log");
             }
         }
 
-        /** 从 [from] 起读一页; 读不出来(截断、坏帧、索引失效)由 `ReadWindowPage` 负责重试, 这里只兜底成空。 */
-        private List<SessionEvent> ReadPage(long from)
+        /** 读 `seq` 所在的那一帧; 读不出来(截断、坏帧、索引失效)由 `ReadWindowPage` 负责重试, 这里只兜底成空。 */
+        private List<SessionEvent> ReadFrame(long seq)
         {
             try
             {
-                return [.. owner.ReadWindowPage(path, from, PageEvents)];
+                return [.. owner.ReadWindowPage(path, seq)];
             }
             catch (Exception error) when (error is FormatException or IOException or InvalidOperationException)
             {
@@ -867,36 +1032,67 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
             }
         }
 
-        /** 页内序号连续, 所以定位是减法加一次核对, 不在这几千条里线性找。 */
-        private static SessionEvent? At(List<SessionEvent> page, long seq)
+        /** 帧内序号连续, 所以定位是减法加一次核对, 不在这几千条里线性找。 */
+        private static SessionEvent? At(List<SessionEvent> frame, long seq)
         {
-            if (page.Count == 0)
+            if (frame.Count == 0)
                 return null;
-            var offset = seq - page[0].Seq;
-            if (offset < 0 || offset >= page.Count)
+            var offset = seq - frame[0].Seq;
+            if (offset < 0 || offset >= frame.Count)
                 return null;
-            var candidate = page[(int)offset];
+            var candidate = frame[(int)offset];
             return candidate.Seq == seq ? candidate : null;
         }
 
-        private static long PageKey(long seq) => seq / PageEvents;
-
-        /** 记下这一页并淘汰超出预算的旧页(按条数估字节: 每条事件对象加它指向的记录)。 */
-        private void Store(long key, List<SessionEvent> events)
+        /** 命中缓存(含被钉住的那一块); 已被回收的块按未命中处理。 */
+        private SessionEvent? Cached(long seq)
         {
-            if (_pages.ContainsKey(key))
-                return;
-            var bytes = events.Sum(sessionEvent => 120L + sessionEvent.RecordLength);
-            _pages[key] = events;
-            _order.Enqueue(key);
-            _cachedBytes += bytes;
-            while (_cachedBytes > PageCacheBudgetBytes && _order.Count > 1)
-            {
-                var evicted = _order.Dequeue();
-                if (_pages.Remove(evicted, out var stale))
-                    _cachedBytes -= stale.Sum(sessionEvent => 120L + sessionEvent.RecordLength);
-            }
+            if (_pinned is { } pinned && At(pinned, seq) is { } hit)
+                return hit;
+            var index = BlockAt(seq);
+            if (index < 0)
+                return null;
+            var entry = _blocks[index];
+            return entry.Events.TryGetTarget(out var frame) ? At(frame, seq) : null;
         }
+
+        /** 起点不大于 seq 的最近一块(块按起点升序); 它也可能不含这一条, 由调用方核对。 */
+        private int BlockAt(long seq)
+        {
+            var low = 0;
+            var high = _blocks.Count - 1;
+            var found = -1;
+            while (low <= high)
+            {
+                var middle = (low + high) / 2;
+                if (_blocks[middle].From <= seq)
+                {
+                    found = middle;
+                    low = middle + 1;
+                }
+                else
+                {
+                    high = middle - 1;
+                }
+            }
+            return found;
+        }
+
+        /** 记下这一块, 并把它钉成"最近用过的那一块": 只钉一块, 其余交给弱引用。 */
+        private void Store(List<SessionEvent> frame)
+        {
+            var from = frame[0].Seq;
+            var index = BlockAt(from);
+            var entry = new BlockRef(from, new WeakReference<List<SessionEvent>>(frame));
+            if (index >= 0 && _blocks[index].From == from)
+                _blocks[index] = entry;
+            else
+                _blocks.Insert(index + 1, entry);
+            _pinned = frame;
+        }
+
+        /** 一块的起点与它的弱引用(条数由事件列表自己给出)。 */
+        private readonly record struct BlockRef(long From, WeakReference<List<SessionEvent>> Events);
     }
 
     /**
@@ -1060,7 +1256,7 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         var location = Locate(parsed.Meta);
         AssertVersion(parsed.Meta, location);
         // 本 harness 不认识的负载**不再丢弃**: 它们解成不透明记录原样保留, 序号也不重排 ——
-// 一旦重排, sourceEventSeqs 与 surfaceOp.start 指向的序号就全部错位(实测让尾窗一路退到文件开头)。
+// 一旦重排, sourceEventSeqs 与 surfaceOp.start 指向的序号就全部错位(会让尾窗一路退到文件开头)。
 // 只有退役的目录内格式(request/header reason="fallback")仍然拒绝。
         var rejected = DropRetiredFormat(parsed.Events);
         if (rejected > 0)
@@ -1276,13 +1472,29 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     /**
      * 派生缓存: 读上次存下的表面折叠结果, 并用"日志没变短、事件没变少"验真。
      *
-     * 表面是派生状态, 折一遍要读整条日志(0.8–1.0M 事件实测 5–21s), 而它只有几百到几千个序号。
+     * 表面是派生状态, 折一遍要读整条日志(百万条事件就是几十秒), 而它只有几百到几千个序号。
      * 缓存按 seq 列表存(zstd 帧, 差值 varint), 与日志并排放在 `*.surface` 里。
      */
     public SurfaceFoldSnapshot? TryLoadSurfaceFold(SessionId id)
     {
         if (_compression != JsonlCompression.Zstd || FindLog(id) is not { } path)
             return null;
+        if (ReadSurfaceFold(path, id) is not { } snapshot)
+            return null;
+        var currentLength = new FileInfo(path).Length;
+        var currentTotal = WindowReader(path)?.TotalEvents ?? snapshot.TotalEvents;
+        return snapshot.Fits(currentLength, currentTotal) ? snapshot : null;
+    }
+
+    /**
+     * 只读旁车本身, 不校验"还配不配得上这份日志"。
+     *
+     * 需要它的地方是**重写日志之后**: 重切帧只改帧边界, 检查点里的序号与折叠结果仍然成立,
+     * 但旁车记的日志长度变了 —— 读侧按"日志不许变短"验真, 于是重切过的会话以后永远整份恢复。
+     * 所以重切前把旁车读出来, 重切后按新长度重写一份。
+     */
+    private SurfaceFoldSnapshot? ReadSurfaceFold(string path, SessionId id)
+    {
         var sidecar = SurfaceFoldPath(path);
         try
         {
@@ -1316,10 +1528,7 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
                 ? DecodeSurfaceMeta(ZstdFrames.DecompressFrame(bytes,
                     scan.Frames[2].Start, scan.Frames[2].End - scan.Frames[2].Start, scan.Frames[2].Start))
                 : (null, null);
-            var snapshot = new SurfaceFoldSnapshot(nodes, length, total, generation, snapshotHeader, snapshotContext);
-            var currentLength = new FileInfo(path).Length;
-            var currentTotal = WindowReader(path)?.TotalEvents ?? total;
-            return snapshot.Fits(currentLength, currentTotal) ? snapshot : null;
+            return new SurfaceFoldSnapshot(nodes, length, total, generation, snapshotHeader, snapshotContext);
         }
         catch (Exception error) when (error is IOException or FormatException or UnauthorizedAccessException)
         {
@@ -2141,6 +2350,87 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
             + $"the live log was rewritten from the {stored.Events.Count} readable event(s) and the original bytes are preserved at {sidecar}");
     }
 
+    /**
+     * 日志帧还是不是按写盘预算切的。
+     *
+     * 判据分两级, 都不读整份日志:
+     * 1. 帧索引里**单事件帧占多数** = 旧规则"一条事件一帧"写的(写入方按预算装帧, 一帧装不下一条的情况不会占多数);
+     * 2. 否则才读每帧的明文长度(只读帧头, 不解压), 按写入方的打包规则复核一遍。
+     *
+     * 判据都来自文件本身, 因此合并过的日志下一次就直接答"不需要"。索引没写出来时答"需要"(重写会顺手写出索引)。
+     */
+    public bool NeedsReframe(SessionId id)
+    {
+        if (_compression != JsonlCompression.Zstd)
+            return false;
+        var path = FindLog(id);
+        if (path is null || SessionLogIndex.TryLoad(path) is not { } index || index.Frames.Count < 2)
+            return true;
+        // 只查索引: 单事件帧比多事件帧还多, 说明这份日志的主体是"一条事件一帧"。
+        var single = 0;
+        var multi = 0;
+        foreach (var frame in index.Frames.Skip(1))
+        {
+            if (frame.EventCount > 1)
+                multi += 1;
+            else
+                single += 1;
+        }
+        if (single > multi)
+            return true;
+        var plaintextSizes = FramePlaintextSizes(path, index.Frames);
+        if (plaintextSizes is null)
+            return true;
+        var budget = (long)WriteBatch.MaxPlaintextBytes;
+        var sizes = new long[plaintextSizes.Length - 1];  // 头帧不参与打包
+        Array.Copy(plaintextSizes, 1, sizes, 0, sizes.Length);
+        if (sizes.Length > 0 && sizes.Length > PackedFrameCount(sizes, budget))
+            return true;
+        for (var slot = 1; slot < plaintextSizes.Length; slot += 1)
+        {
+            // 只有一条记录的帧切不动: 单条事件本身就超预算时, 重写也只能原样留着它。
+            if (plaintextSizes[slot] > budget && index.Frames[slot].EventCount > 1)
+                return true;
+        }
+        return false;
+    }
+
+    public bool TryReframeStoredLog(SessionId id)
+    {
+        lock (_trackerGate)
+        {
+            if (_writers.ContainsKey(id) || _pending.ContainsKey(id))
+                return false;
+        }
+        ClaimWrite(id);
+        try
+        {
+            return ReframeClaimed(id);
+        }
+        finally
+        {
+            ReleaseClaim(id);
+        }
+    }
+
+    /** 按写盘预算重切一次; 调用方必须已持有写权(ClaimWrite)。 */
+    private bool ReframeClaimed(SessionId id)
+    {
+        try
+        {
+            var stored = RequireStoredLog(id);
+            if (stored.Damage.Any || stored.TornTruncateTo is not null)
+                return false;
+            var logPath = JsonlLayout.LogPath(_root, stored.Meta.Cwd, id, _compression);
+            return TryReframeToWriteBudget(logPath, stored);
+        }
+        catch (Exception error) when (error is SessionPersistenceNotFoundException or IOException
+            or UnauthorizedAccessException or FormatException or InvalidDataException)
+        {
+            return false;
+        }
+    }
+
     private void ClaimWrite(SessionId id)
     {
         lock (_trackerGate)
@@ -2167,6 +2457,7 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         return handle;
     }
 }
+
 
 
 

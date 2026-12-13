@@ -31,13 +31,13 @@ public sealed class SessionWindowedReplaceTests
 
             var warnings = new List<string>();
             using var store = new JsonlSessionPersistence(root, warn: warnings.Add);
-            var window = store.TryOpenWindow(header.Id, TailEvents);
+            var window = store.TryOpenWindow(header.Id);
             Assert.True(window is not null, $"the tail window was declined: {string.Join("; ", warnings)}");
-            // 窗口只按条数取: 被替换的节点在窗口之前, 不会被拉进来。
+            // 常驻只到最后一帧: 被替换的节点在常驻区之前, 不会被拉进来(它的内容靠按帧翻页取回)。
             Assert.True(
                 window.Value.ResidentFrom > log.ShadowStart,
                 $"the window was pulled back to {window.Value.ResidentFrom} for the replaced node {log.ShadowStart}");
-            Assert.True(window.Value.Resident.Count >= TailEvents, "the window must still hold the requested tail");
+            Assert.True(window.Value.ReadPage is not null, "the prefix must stay readable frame by frame");
         }
         finally
         {
@@ -60,7 +60,7 @@ public sealed class SessionWindowedReplaceTests
             WriteLog(root, header, log.Events);
 
             using var store = new JsonlSessionPersistence(root, warn: _ => { });
-            var window = store.TryOpenWindow(header.Id, TailEvents);
+            var window = store.TryOpenWindow(header.Id);
             Assert.True(window is not null);
             Assert.True(window.Value.ResidentFrom > log.ShadowStart,
                 $"precondition: the window starts at {window.Value.ResidentFrom}, the shadow at {log.ShadowStart}");
@@ -87,7 +87,7 @@ public sealed class SessionWindowedReplaceTests
      * tool/result 的跨边界替换: 被替换的那**一个** tool/result 节点在窗口之前。
      *
      * 本地表上没有它, 但"恰好替换一个节点"这件事仍然成立(目标就是一个节点), 内容核对走按页取回的原文。
-     * 以前这里直接判"must rewrite exactly one current node", 于是整份会话打不开(实测现场:
+     * 以前这里直接判"must rewrite exactly one current node", 于是整份会话打不开(现场:
      * 会话无法加载: invalid window event at seq 775158)。
      */
     [Fact]
@@ -102,7 +102,7 @@ public sealed class SessionWindowedReplaceTests
 
             var warnings = new List<string>();
             using var store = new JsonlSessionPersistence(root, warn: warnings.Add);
-            var window = store.TryOpenWindow(header.Id, TailEvents);
+            var window = store.TryOpenWindow(header.Id);
             Assert.True(window is not null, $"the tail window was declined: {string.Join("; ", warnings)}");
             Assert.True(
                 window.Value.ResidentFrom > log.Target,
@@ -135,7 +135,7 @@ public sealed class SessionWindowedReplaceTests
 
             var warnings = new List<string>();
             using var store = new JsonlSessionPersistence(root, warn: warnings.Add);
-            Assert.Null(store.TryOpenWindow(header.Id, TailEvents));
+            Assert.Null(store.TryOpenWindow(header.Id));
             Assert.NotEmpty(warnings);
         }
         finally

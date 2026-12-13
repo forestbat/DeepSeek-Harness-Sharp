@@ -601,45 +601,23 @@ public static class CompactionRegion
         return new SummarizationInput(system, header?.Tools, flattened, focus);
     }
 
+    /**
+     * 进压缩之前要先知道的三个状态: 还开着的回合、没配对的压缩开始标记、最近的日志段起点。
+     *
+     * 三个值要的都是**最近的那一条**, 所以只看常驻尾窗: 窗口化会话里"从末尾扫到 #0"等于把整份日志
+     * 逐帧解压一遍(百万条事件几十秒到几分钟), 而它发生在每一步之前 —— 用户看到的只是"消息发不出去"。
+     * 窗口之前的事件属于上一个日志段: 那里的未闭合压缩标记不是"现在正在压", 那里的回合边界
+     * 也不决定"当前回合开着没有"。
+     */
     private static (int? OpenTurn, SessionEvent? UnmatchedCompactionStart, long? LatestEndSeedSeq) InspectCompactionEntryState(Session session)
     {
-        int? openTurn = null;
-        var openTurnStateKnown = false;
-        SessionEvent? unmatchedCompactionStart = null;
-        var compactionEntryStateKnown = false;
-        long? latestEndSeedSeq = null;
-        for (var seq = session.Seq - 1; seq >= 0; seq--)
-        {
-            var sessionEvent = session.EventAt(seq)!;
-            if (latestEndSeedSeq is null && sessionEvent.Type == SessionEventTypes.SessionEndSeed)
-                latestEndSeedSeq = sessionEvent.Seq;
-            if (!compactionEntryStateKnown)
-            {
-                if (sessionEvent.Type == CompactionEventTypes.Start)
-                {
-                    unmatchedCompactionStart = sessionEvent;
-                    compactionEntryStateKnown = true;
-                }
-                else if (sessionEvent.Type == CompactionEventTypes.End)
-                {
-                    compactionEntryStateKnown = true;
-                }
-            }
-            if (!openTurnStateKnown)
-            {
-                if (sessionEvent.Data is TurnStartPayload turnStart)
-                {
-                    openTurn = turnStart.Turn;
-                    openTurnStateKnown = true;
-                }
-                else if (sessionEvent.Type == SessionEventTypes.TurnEnd)
-                {
-                    openTurnStateKnown = true;
-                }
-            }
-            if (openTurnStateKnown && compactionEntryStateKnown && latestEndSeedSeq is not null)
-                break;
-        }
-        return (openTurn, unmatchedCompactionStart, latestEndSeedSeq);
+        var endSeed = session.LastResidentEventWhere(static sessionEvent => sessionEvent.Type == SessionEventTypes.SessionEndSeed);
+        var compaction = session.LastResidentEventWhere(
+            static sessionEvent => sessionEvent.Type is CompactionEventTypes.Start or CompactionEventTypes.End);
+        var boundary = session.LastResidentEventWhere(static sessionEvent =>
+            sessionEvent.Type is SessionEventTypes.TurnStart or SessionEventTypes.TurnEnd);
+        var openTurn = boundary?.Data is TurnStartPayload turnStart ? turnStart.Turn : (int?)null;
+        var unmatched = compaction?.Type == CompactionEventTypes.Start ? compaction : null;
+        return (openTurn, unmatched, endSeed?.Seq);
     }
 }

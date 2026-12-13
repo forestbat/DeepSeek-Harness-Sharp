@@ -1,4 +1,5 @@
 using Dsh.Core;
+using Dsh.Llm;
 using Dsh.Persistence;
 
 namespace Dsh.RemoteHost;
@@ -9,8 +10,11 @@ namespace Dsh.RemoteHost;
  * 取的是日志**字节**而不是事件: 宿主只按帧切盘上已有的压缩字节, 不解压、不序列化、不物化事件,
  * 客户端用读本地日志的同一套解析还原 —— 同一份历史的搬运成本大约只有事件快照的一半, 宿主的 CPU 也省下来。
  *
- * 取页与解析交替进行: 一页到手就解出来接进结果, 之后没人再引用它的字节, 于是在飞与已到未解析的页
- * 永远不超过 `HistoryPageParallelism` 页, 峰值与"整段同时压在内存里"无关。
+ * 一段取多大由**这批要搬多少字节**与**本机能开几路**算出: 总字节数由宿主在响应里给出, 路数是本机核数,
+ * 于是 `ceil(总字节 / 核数)` 就是一段。段边界还会吸附到帧起点(帧只落在行边界上), 所以相邻两段会重叠几个字节 ——
+ * 拼接按 `FromSeq` 与序号连续性去重, 不按字节偏移。
+ *
+ * 每段到手就按**帧级并行**解析(与全量读日志同一个扫描器、同一份并行切分), 于是解析不再逐帧串行。
  *
  * 任何一段取不回来、哈希不符或序号不连续都返回 null, 由调用方决定是退回事件快照还是直接报错 ——
  * 这里不给半段历史: 半段历史正是滚动条与时间轴残缺的来源, 且用户看不出少的是哪一段。
@@ -18,37 +22,42 @@ namespace Dsh.RemoteHost;
 public static class RemoteHistoryLoader
 {
     /**
+     * 并行取段数 = 本机核数。
+     *
+     * 这是机器属性而不是页大小策略: 每段一个往返, 宿主侧按帧切字节是磁盘活(一条事件一帧的日志要连续读上百万个小帧),
+     * 开到核数就饱和。段有多大由总字节数除出来, 没有第二个数要定。
+     */
+    private static int Lanes => Math.Max(1, Environment.ProcessorCount);
+
+    /**
      * @param total 会话的事件总数(调用方从 TotalEventCount 取); <= 0 表示没有可取的历史。
+     * @param totalBytes 日志的字节数(宿主的总字节数或表头快照的 LogLength); <= 0 表示宿主不按字节交日志。
      * @return 从 #0 起的连续整段; null 表示这条路走不通(不支持/取不回/校验不过)。
      */
     public static async Task<RemoteSessionSnapshot?> LoadWholeAsync(
         RemoteHostClient client,
         string sessionId,
         long total,
+        long totalBytes,
         CancellationToken cancellationToken)
     {
-        if (total <= 0 || !client.Supports(HostProtocol.LogSliceCapability))
+        if (total <= 0 || totalBytes <= 0)
             return null;
-        var pages = (int)((total + HostProtocol.HistoryPageEvents - 1) / HostProtocol.HistoryPageEvents);
         try
         {
-            var accumulated = new SliceAccumulator((int)Math.Min(total, Array.MaxLength));
-            var pending = new Queue<Task<RemoteLogSlice>>();
-            var started = 0;
-            while (started < pages || pending.Count > 0)
+            var chunks = await LoadChunksAsync(client, sessionId, totalBytes, cancellationToken).ConfigureAwait(false);
+            if (chunks is not { Count: > 0 })
+                return null;
+            var events = new List<SessionEvent>((int)Math.Min(total, Array.MaxLength));
+            foreach (var chunk in chunks)
             {
-                while (started < pages && pending.Count < HostProtocol.HistoryPageParallelism)
-                {
-                    var from = (long)started * HostProtocol.HistoryPageEvents;
-                    pending.Enqueue(client.GetSessionLogSliceAsync(
-                        sessionId, from, (int)Math.Min(HostProtocol.HistoryPageEvents, total - from), cancellationToken));
-                    started += 1;
-                }
-                if (!accumulated.Append(await pending.Dequeue().ConfigureAwait(false)))
+                if (!Append(chunk, events))
                     return null;
             }
-            var first = accumulated.First ?? throw new InvalidOperationException("会话历史的第一段没有取回来");
-            return new RemoteSessionSnapshot(first.Header, accumulated.Events, total, first.ApprovalPolicy);
+            var first = chunks[0];
+            return events.Count == total
+                ? new RemoteSessionSnapshot(first.Header, events, total, first.ApprovalPolicy) { LogLength = totalBytes }
+                : null;
         }
         catch (Exception error) when (error is IOException or StreamJsonRpc.RemoteInvocationException
             or FormatException or InvalidOperationException)
@@ -58,41 +67,79 @@ public static class RemoteHistoryLoader
     }
 
     /**
-     * 按序号把一页页切片接成整段事件。
+     * 把整份日志按"总字节 ÷ 核数"切成若干段**并行**取回来(按字节偏移升序返回)。
      *
-     * 帧边界只落在行边界上, 相邻片段可能多带几条: 只收还没收到的那部分, 并按序号保证连续。
-     * 一页解完就不再持有它的字节(切片不可变, 不复用), 于是常驻的中间量只有一页的事件。
+     * 返回的是原样压缩字节而不是事件: GUI 的惰性打开只搬字节、不解析, 索引来自每段的 `FromSeq` / `EventCount`。
+     * 任何一段取不回来、哈希不符或哈希缺失都返回 null。
      */
-    private sealed class SliceAccumulator(int capacity)
+    public static async Task<IReadOnlyList<RemoteLogChunk>?> LoadChunksAsync(
+        RemoteHostClient client,
+        string sessionId,
+        long totalBytes,
+        CancellationToken cancellationToken)
     {
-        private long _expected;
-
-        public List<SessionEvent> Events { get; } = new(capacity);
-
-        public RemoteLogSlice? First { get; private set; }
-
-        /** 接上一页; false 表示这一页不能收(取不回/哈希不符/序号不连续), 调用方退回事件快照。 */
-        public bool Append(RemoteLogSlice? slice)
+        if (totalBytes <= 0 || !client.Supports(HostProtocol.LogChunkCapability))
+            return null;
+        try
         {
-            if (slice is null)
-                return false;
-            // 切片不可变, 内容哈希能当场验明: 传输/宿主出了问题就退回整段快照, 不拿坏字节去投影。
-            if (slice.ContentHash.Length > 0 && SessionLogSlice.HashOf(slice.Bytes) != slice.ContentHash)
-                return false;
-            First ??= slice;
-            foreach (var batch in SessionLogSliceParser.ParseBatches(slice.Bytes, slice.FromSeq))
-            {
-                foreach (var sessionEvent in batch)
-                {
-                    if (sessionEvent.Seq < _expected)
-                        continue;
-                    if (sessionEvent.Seq > _expected)
-                        return false;
-                    Events.Add(sessionEvent);
-                    _expected = sessionEvent.Seq + 1;
-                }
-            }
-            return true;
+            return await FetchChunksAsync(client, sessionId, totalBytes, cancellationToken).ConfigureAwait(false);
         }
+        catch (Exception error) when (error is IOException or StreamJsonRpc.RemoteInvocationException
+            or FormatException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    private static async Task<IReadOnlyList<RemoteLogChunk>?> FetchChunksAsync(
+        RemoteHostClient client,
+        string sessionId,
+        long totalBytes,
+        CancellationToken cancellationToken)
+    {
+        var lanes = (int)Math.Min(Lanes, totalBytes);
+        var chunkBytes = (int)Math.Min(int.MaxValue, (totalBytes + lanes - 1) / lanes);
+        var fetched = new RemoteLogChunk?[lanes];
+        await Parallel.ForAsync(0, lanes,
+            new ParallelOptions { MaxDegreeOfParallelism = lanes, CancellationToken = cancellationToken },
+            async (lane, token) =>
+            {
+                var from = (long)lane * chunkBytes;
+                if (from >= totalBytes)
+                    return;
+                var want = (int)Math.Min(chunkBytes, totalBytes - from);
+                fetched[lane] = await client
+                    .GetSessionLogChunkAsync(sessionId, from, want, token)
+                    .ConfigureAwait(false);
+            }).ConfigureAwait(false);
+        var chunks = new List<RemoteLogChunk>(lanes);
+        foreach (var chunk in fetched)
+        {
+            if (chunk is null)
+                return null;
+            if (chunk.ContentHash.Length > 0 && !string.Equals(chunk.ContentHash, SessionLogSlice.HashOf(chunk.Bytes), StringComparison.Ordinal))
+                return null;
+            chunks.Add(chunk);
+        }
+        return chunks.Count > 0 ? chunks : null;
+    }
+
+    /**
+     * 把一段的事件接进结果: 段内按帧级并行解析, 段间按序号去重(相邻两段重叠的那几条丢掉)。
+     * 序号出现空洞就整段作废 —— 半段历史比打不开更难查。
+     */
+    private static bool Append(RemoteLogChunk chunk, List<SessionEvent> events)
+    {
+        var expected = events.Count == 0 ? 0L : events[^1].Seq + 1;
+        foreach (var sessionEvent in SessionLogSliceParser.ParseParallel(chunk.Bytes, chunk.FromSeq))
+        {
+            if (sessionEvent.Seq < expected)
+                continue;
+            if (sessionEvent.Seq > expected)
+                return false;
+            events.Add(sessionEvent);
+            expected = sessionEvent.Seq + 1;
+        }
+        return true;
     }
 }

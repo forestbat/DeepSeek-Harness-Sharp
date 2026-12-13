@@ -354,7 +354,7 @@ public static class Surface
                 return;
             EnsureProcessed(log);
             // 来源清单不全**不再拒绝写入**: 那是一次"哪些事件构成了这条消息"的记账问题, 不是"日志要坏掉了"。
-            // 拒绝写入的代价是把整条会话冻住(读得了、写不了) —— 实测一条 2026 年早期的日志就是这样被彻底放弃的。
+            // 拒绝写入的代价是把整条会话冻住(读得了、写不了) —— 一条早期格式的日志就是这样被彻底放弃的。
             // 结构性问题(序号不连续、replace 的终点不在表面上)仍然是致命的, 那些真的没法安全折叠。
             _pendingPlan = (sessionEvent, expectedSeq,
                 PlanSurfaceEvent(_state, sessionEvent, expectedSeq, Accessor(log), strict: false));
@@ -445,7 +445,7 @@ public static class Surface
                 {
                     return log[(int)seq];
                 }
-                catch (SessionPageUnavailableException)
+                catch (SessionEventUnavailableException)
                 {
                     return _outsideWindow?.Invoke(seq);
                 }

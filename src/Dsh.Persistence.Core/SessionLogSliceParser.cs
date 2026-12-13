@@ -57,9 +57,43 @@ public static class SessionLogSliceParser
             yield return parsed.Events;
     }
 
-    /** 切片头帧里的会话头: 只解头帧, 不碰事件帧。 */
-    public static SessionHeader ReadHeader(byte[] bytes)
+    /**
+     * **帧级并行**解析: 事件、顺序、抛错条件与 Parse 完全一致, 只是把两段重活从串行换成并行。
+     *
+     * 两段都复用已有实现, 不在这里另写一份并行切分:
+     * 1. 解压: `ZstdFrames.PlaintextSizes` + `DecompressFramesParallel`(按核数分块, 帧之间没有依赖);
+     * 2. 行解析: `SessionLogScanner.WriteFrames`(内部按明文预算分组成块, 块内逐行解码)。
+     *
+     * 一条事件一帧的日志上, 逐帧串行解压+喂就是"打开会话"里最贵的一段; 换成并行之后只剩一次顺序校验。
+     * 整段要一次拿全时用它(取整段历史); 边收边消费、要逐批释放内存时仍走 ParseBatches。
+     */
+    public static IReadOnlyList<SessionEvent> ParseParallel(byte[] bytes, long seqBase)
     {
+        ArgumentNullException.ThrowIfNull(bytes);
+        var scan = ZstdFrames.Scan(bytes);
+        if (scan.Frames.Count == 0 || scan.Damaged.Count > 0 || scan.TornStart is not null)
+            throw new FormatException("session log slice is corrupt");
+        var headerPlaintext = ZstdFrames.DecompressFrame(bytes,
+            scan.Frames[0].Start, scan.Frames[0].End - scan.Frames[0].Start, scan.Frames[0].Start);
+        if (headerPlaintext.Length == 0 || Array.IndexOf(headerPlaintext, (byte)'\n') != headerPlaintext.Length - 1)
+            throw new FormatException("session log slice does not start with exactly one header frame");
+        var scanner = new SessionLogScanner(headerPlaintext, seqBase);
+        var frames = scan.Frames.GetRange(1, scan.Frames.Count - 1);
+        if (frames.Count > 0)
+        {
+            var sizes = ZstdFrames.PlaintextSizes(bytes, frames)
+                ?? throw new FormatException("session log slice frames do not declare their plaintext length");
+            var plains = ZstdFrames.DecompressFramesParallel(frames, bytes, sizes);
+            scanner.WriteFrames([.. plains.Select(plain => (ReadOnlyMemory<byte>)plain)]);
+        }
+        var parsed = scanner.Finish();
+        if (parsed.Damage.Any)
+            throw new FormatException($"{parsed.Damage.Records} unreadable record(s) in session log slice");
+        return parsed.Events;
+    }
+
+    /** 切片头帧里的会话头: 只解头帧, 不碰事件帧。 */
+    public static SessionHeader ReadHeader(byte[] bytes)    {
         ArgumentNullException.ThrowIfNull(bytes);
         var scan = ZstdFrames.Scan(bytes, maxFrames: 1);
         if (scan.Frames.Count == 0)

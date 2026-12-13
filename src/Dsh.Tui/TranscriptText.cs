@@ -52,6 +52,33 @@ internal sealed class TranscriptText
         _length += text.Length;
     }
 
+    /**
+     * 丢掉最前面 count 个字符: 已有内容的偏移整体左移。
+     * 与 Prepend 对称 —— 转录是有界窗口, 滚出窗口那一端的内容不该继续占内存;
+     * 代价同样是"已发布的偏移由调用方平移"(见 ChatPane.TrimTranscriptWindow)。
+     */
+    public void RemoveFront(int count)
+    {
+        if (count <= 0)
+            return;
+        if (count >= _length)
+        {
+            _length = 0;
+            return;
+        }
+        _buffer.AsSpan(count, _length - count).CopyTo(_buffer);
+        _length -= count;
+    }
+
+    /** 只保留最前面 keep 个字符(裁掉窗口尾部滚出去的内容)。 */
+    public void RemoveTail(int keep)
+    {
+        if (keep < 0)
+            keep = 0;
+        if (keep < _length)
+            _length = keep;
+    }
+
     public void Clear() => _length = 0;
 
     /** 单个字符: 折行/宽度计算要逐字符走, 逐段取切片太碎。 */

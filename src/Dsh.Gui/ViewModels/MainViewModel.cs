@@ -7,6 +7,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Dsh.Boot;
 using Dsh.Core;
+using Dsh.RemoteHost.Client;
 using Dsh.Workspace;
 using Dsh.Gui.Services;
 using Dsh.Ide.Bridge;
@@ -1928,7 +1929,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         TranscriptRestoreRequested?.Invoke(TranscriptRestoreAnchor);
         Workbench.NotifySessionChanged();
         // 存的是"连续前缀": 只要没有缺口就值得存, 不必等投影到末尾 —— 否则一直跑着的会话
-        // 永远等不到那一刻, 每次切换都得从 0 重放(实测 526k 条的会话因此每次 3–8 秒)。
+        // 永远等不到那一刻, 每次切换都得从 0 重放(长会话每次切换都要从 0 重放)。
         // 缺口/半截载入的那一份仍然不存: 存了就是给下次重开准备一个"少一段"的界面。
         if (_gaps.Count == 0)
             _ = SaveProjectionAsync();
@@ -2210,7 +2211,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
      * 事件流里出现跳号: 把缺的区间登记下来并说出来, 而不是整批丢掉重新取整段历史。
      *
      * 整段重取是"把已经渲染好的东西全部作废", 代价随会话长度增长; 而且取不回来的原因通常在宿主一侧,
-     * 重取会稳定断在同一处(实测每秒一次、界面停在 53.8%)。所以: 只登记缺口, 尾巴继续流, 补缺按区间来。
+     * 重取会稳定断在同一处(会稳定断在同一处, 界面停在补缺上)。所以: 只登记缺口, 尾巴继续流, 补缺按区间来。
      */
     private void RecordGap(long start, long end)
     {

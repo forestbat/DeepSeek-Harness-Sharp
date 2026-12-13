@@ -1,4 +1,4 @@
-namespace Dsh.Gui.Services;
+namespace Dsh.RemoteHost.Client;
 
 /**
  * 左闭右开的序号区间。

@@ -19,7 +19,6 @@ public static class EditorIntegrationConfiguration
             writer.WriteString("endpoint", endpoint);
             if (tokenFile is not null) writer.WriteString("tokenFile", tokenFile);
             writer.WriteString("framing", "uint32-big-endian-length-prefixed-utf8-jsonrpc-2.0");
-            writer.WriteNumber("maxFrameBytes", 16 * 1024 * 1024);
             writer.WriteString("helloMethod", HostProtocol.MethodHello);
             writer.WriteNumber("hostProtocolVersion", HostProtocol.Version);
             writer.WriteString("capability", EditorProtocol.Capability);

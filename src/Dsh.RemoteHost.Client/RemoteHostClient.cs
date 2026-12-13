@@ -18,6 +18,7 @@ namespace Dsh.RemoteHost;
 public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorkspaceSessionHistory, IHostPush
 {
     private readonly JsonRpcChannel _channel;
+    private readonly MultiplexedRpcLink? _link;
     private readonly IHostRpc _rpc;
     private readonly RemotePtyClient _pty;
     private readonly RemoteNotificationsClient _notifications;
@@ -27,21 +28,22 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
     private readonly Channel<RemoteSessionChange> _sessionChanges = Channel.CreateUnbounded<RemoteSessionChange>(new UnboundedChannelOptions { SingleReader = true });
 
     /** 推送目标在握手之前就挂上: host 在 hello 应答之后立即补发未决请求, 晚挂会漏掉它们。 */
-    private RemoteHostClient(JsonRpcChannel channel)
+    private RemoteHostClient(MultiplexedRpcLink link)
     {
-        _channel = channel;
-        _rpc = channel.AttachGenerated<IHostRpc>();
-        Agent = new RemoteAgentClient(this, channel.AttachGenerated<IAgentRpc>());
-        _pty = new RemotePtyClient(this, channel.AttachGenerated<IPtyRpc>());
-        Files = new RemoteFilesClient(this, channel.AttachGenerated<IFilesRpc>());
-        Git = new RemoteGitClient(this, channel.AttachGenerated<IGitRpc>());
-        _notifications = new RemoteNotificationsClient(this, channel.AttachGenerated<INotificationsRpc>());
-        SessionEditing = new RemoteSessionEditingClient(this, channel.AttachGenerated<ISessionEditingRpc>());
-        Plugins = new RemotePluginsClient(this, channel.AttachGenerated<IPluginsRpc>());
-        Network = new RemoteNetworkClient(this, channel.AttachGenerated<INetworkRpc>());
-        Editor = new RemoteEditorClient(this, channel);
-        Share = channel.AttachGenerated<IHostShareRpc>();
-        _ = ObserveClosedAsync(channel.Completion);
+        _link = link;
+        _channel = link.Channel;
+        _rpc = _channel.AttachGenerated<IHostRpc>();
+        Agent = new RemoteAgentClient(this, _channel.AttachGenerated<IAgentRpc>());
+        _pty = new RemotePtyClient(this, _channel.AttachGenerated<IPtyRpc>());
+        Files = new RemoteFilesClient(this, _channel.AttachGenerated<IFilesRpc>());
+        Git = new RemoteGitClient(this, _channel.AttachGenerated<IGitRpc>());
+        _notifications = new RemoteNotificationsClient(this, _channel.AttachGenerated<INotificationsRpc>());
+        SessionEditing = new RemoteSessionEditingClient(this, _channel.AttachGenerated<ISessionEditingRpc>());
+        Plugins = new RemotePluginsClient(this, _channel.AttachGenerated<IPluginsRpc>());
+        Network = new RemoteNetworkClient(this, _channel.AttachGenerated<INetworkRpc>());
+        Editor = new RemoteEditorClient(this, _channel);
+        Share = _channel.AttachGenerated<IHostShareRpc>();
+        _ = ObserveClosedAsync(_channel.Completion);
     }
 
     public HostHelloResponse Hello { get; private set; } = new(false, HostProtocol.Version, "", null);
@@ -117,11 +119,12 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
     {
         RemoteHostClient? client = null;
         var target = new ClientTarget();
-        var channel = JsonRpcChannel.Connect(duplex, HostRpcFormatter.CreateJson(EditorProtocolJsonContext.Default),
-            contracts: [new(RpcTargetMetadata.FromShape<IHostPush>(), target)], methods: target.Methods());
+        var link = await MultiplexedRpcLink.DialAsync(duplex, HostRpcFormatter.CreateJson(EditorProtocolJsonContext.Default),
+            contracts: [new(RpcTargetMetadata.FromShape<IHostPush>(), target)], methods: target.Methods(), cancellationToken)
+            .ConfigureAwait(false);
         try
         {
-            client = new RemoteHostClient(channel);
+            client = new RemoteHostClient(link);
             target.Client = client;
             // 对端只 accept 不回包时, StreamJsonRpc 的取消不一定会结束挂起的握手; 在这里显式封顶,
 // 让每个调用方传进来的 token 都真正有效(否则本地/SSH 客户端会永久卡住)。
@@ -144,7 +147,7 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
         catch
         {
             if (client is null)
-                channel.Dispose();
+                await link.DisposeAsync().ConfigureAwait(false);
             else
                 await client.DisposeAsync().ConfigureAwait(false);
             throw;
@@ -214,22 +217,21 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
      * 手机按消息序号定位时用这个: 想看的消息在哪儿就从哪儿开始, 不必把前面的历史也拖下来。
      */
     public Task<RemoteSessionSnapshot> GetSessionSnapshotFromAsync(string sessionId, long fromEvent, CancellationToken cancellationToken = default)
-        => FetchSnapshotPageAsync(sessionId, fromEvent, HostProtocol.SnapshotPageBytes, cancellationToken);
+        => FetchSnapshotPageAsync(sessionId, fromEvent, 0, cancellationToken);
 
     /**
-     * 从 fromEvent 起最多取 maxBytes 字节。
-     * 服务端默认一页是 12 MB, 一页就能装下几千条事件; 手机只要一屏,
-     * 拿满一页再在本地裁掉, 等于白下载白渲染 —— 这也是"上滑取更早"要等很久却看不出变化的原因。
+     * 从 fromEvent 起最多取 maxBytes 字节; 0 表示不按字节限, 由宿主的预算切片。
+     * 手机只要一屏: 拿满一页再在本地裁掉, 等于白下载白渲染 —— 这也是"上滑取更早"要等很久却看不出变化的原因。
      */
     public Task<RemoteSessionSnapshot> GetSessionSnapshotFromAsync(string sessionId, long fromEvent, int maxBytes, CancellationToken cancellationToken = default)
         => FetchSnapshotPageAsync(sessionId, fromEvent, maxBytes, cancellationToken);
 
     /**
-     * 从 fromEvent 起最多取 maxEvents 条(同时受单页字节预算约束)。
+     * 从 fromEvent 起最多取 maxEvents 条(同时受宿主字节预算约束); maxEvents <= 0 表示"到这里到末尾"。
      * 按条数要, 而不是按字节: 手机只要一屏, 字节预算会塞进上千条, 传回来立刻被丢掉。
      */
     public Task<RemoteSessionSnapshot> GetSessionSnapshotRangeAsync(string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken = default)
-        => _rpc.GetSessionSnapshotAsync(new RemoteSessionSnapshotRequest(sessionId, fromEvent, HostProtocol.SnapshotPageBytes, maxEvents), cancellationToken);
+        => _rpc.GetSessionSnapshotAsync(new RemoteSessionSnapshotRequest(sessionId, fromEvent, 0, Math.Max(0, maxEvents)), cancellationToken);
 
     /**
      * 一段**日志字节**: 宿主只按帧切磁盘上的字节, 不解压不序列化。
@@ -240,17 +242,51 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
     public Task<RemoteLogSlice> GetSessionLogSliceAsync(string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken = default)
         => _rpc.GetSessionLogSliceAsync(new RemoteLogSliceRequest(sessionId, fromEvent, maxEvents), cancellationToken);
 
+    /**
+     * 一段**日志字节区间**: 起点吸附到帧边界, maxBytes <= 0 表示到末尾。
+     *
+     * 段的大小由调用方按总字节与并行度算(见 `RemoteHistoryLoader`), 协议里没有页大小常量。
+     */
+    public async Task<RemoteLogChunk> GetSessionLogChunkAsync(string sessionId, long fromByte, int maxBytes, CancellationToken cancellationToken = default)
+    {
+        if (_link is null || !Supports(HostProtocol.LogChunkChannelCapability))
+            return await _rpc.GetSessionLogChunkAsync(new RemoteLogChunkRequest(sessionId, fromByte, maxBytes), cancellationToken).ConfigureAwait(false);
+        // 字节不走 JSON 文本: 请求只带通道名, 宿主在同名通道上把字节推过来。
+        var name = $"chunk-{Guid.NewGuid():N}";
+        var chunk = await _rpc.GetSessionLogChunkAsync(new RemoteLogChunkRequest(sessionId, fromByte, maxBytes, name), cancellationToken).ConfigureAwait(false);
+        var bytes = await ReadChannelAsync(name, cancellationToken).ConfigureAwait(false);
+        return chunk with { Bytes = bytes };
+    }
+
+    /** 读到通道写端结束为止: 走 PipeReader 的读循环, 不拿 AsStream() 包一层(它会把"暂时没数据"读成流末)。 */
+    private async Task<byte[]> ReadChannelAsync(string name, CancellationToken cancellationToken)
+    {
+        using var channel = await _link!.AcceptDataChannelAsync(name, cancellationToken).ConfigureAwait(false);
+        using var buffer = new MemoryStream();
+        while (true)
+        {
+            var result = await channel.Input.ReadAsync(cancellationToken).ConfigureAwait(false);
+            foreach (var segment in result.Buffer)
+                buffer.Write(segment.Span);
+            channel.Input.AdvanceTo(result.Buffer.End);
+            if (result.IsCompleted)
+                return buffer.ToArray();
+        }
+    }
+
     /// <summary>Reads a bounded history window, preferring the host's existing compressed log slices.</summary>
     public async Task<RemoteSessionSnapshot> GetSessionHistoryRangeAsync(
         string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(fromEvent);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxEvents);
+        ArgumentOutOfRangeException.ThrowIfNegative(maxEvents);
+        // maxEvents == 0 表示"到这里到末尾": 一段装多少由宿主的字节预算自然切, 客户端按已到的序号续取。
+        var wanted = maxEvents > 0 ? maxEvents : int.MaxValue;
         if (Supports(HostProtocol.LogSliceCapability)
             && await TryReadHistorySliceAsync(sessionId, fromEvent, maxEvents, cancellationToken).ConfigureAwait(false) is { } slice)
             return slice;
 
-        var page = await GetSessionSnapshotRangeAsync(sessionId, fromEvent, maxEvents, cancellationToken).ConfigureAwait(false);
+        var page = await GetSessionSnapshotRangeAsync(sessionId, fromEvent, wanted == int.MaxValue ? 0 : wanted, cancellationToken).ConfigureAwait(false);
         var events = new List<SessionEvent>();
         while (page.Events.Count > 0)
         {
@@ -259,43 +295,52 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
                 if (sessionEvent.Seq != fromEvent + events.Count)
                     throw new InvalidDataException($"Session history is missing event #{fromEvent + events.Count}.");
                 events.Add(sessionEvent);
-                if (events.Count == maxEvents)
+                if (events.Count == wanted)
                     break;
             }
             var next = fromEvent + events.Count;
-            if (events.Count >= maxEvents || next >= page.TotalEventCount)
+            if (events.Count >= wanted || next >= page.TotalEventCount)
                 break;
-            page = await GetSessionSnapshotRangeAsync(sessionId, next, maxEvents - events.Count, cancellationToken).ConfigureAwait(false);
+            var left = wanted == int.MaxValue ? 0 : wanted - events.Count;
+            page = await GetSessionSnapshotRangeAsync(sessionId, next, left, cancellationToken).ConfigureAwait(false);
         }
-        if (events.Count < maxEvents && fromEvent + events.Count < page.TotalEventCount)
+        if (events.Count < wanted && fromEvent + events.Count < page.TotalEventCount)
             throw new InvalidDataException($"Session history is missing event #{fromEvent + events.Count}.");
         return page with { Events = events };
     }
 
+    /**
+     * 按日志字节取 [fromEvent, fromEvent + maxEvents) 这一段(0 = 到末尾)。
+     * 只要有一段不满足"起点不打折、条数够、哈希对"就返回 null, 调用方退回事件快照。
+     */
     private async Task<RemoteSessionSnapshot?> TryReadHistorySliceAsync(
         string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken)
     {
         try
         {
             var slice = await GetSessionLogSliceAsync(sessionId, fromEvent, maxEvents, cancellationToken).ConfigureAwait(false);
-            if (slice.FromSeq > fromEvent || slice.FromSeq + slice.EventCount - fromEvent < maxEvents
+            if (slice.FromSeq > fromEvent
+                || (maxEvents > 0 && slice.FromSeq + slice.EventCount - fromEvent < maxEvents)
                 || (slice.ContentHash.Length > 0 && SessionLogSlice.HashOf(slice.Bytes) != slice.ContentHash))
                 return null;
 
-            var events = new List<SessionEvent>(maxEvents);
+            var events = new List<SessionEvent>((int)Math.Min(Math.Max(slice.EventCount, 1), Array.MaxLength));
             foreach (var batch in SessionLogSliceParser.ParseBatches(slice.Bytes, slice.FromSeq))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 foreach (var sessionEvent in batch)
                 {
-                    if (sessionEvent.Seq < fromEvent || sessionEvent.Seq - fromEvent >= maxEvents)
+                    if (sessionEvent.Seq < fromEvent || (maxEvents > 0 && sessionEvent.Seq - fromEvent >= maxEvents))
                         continue;
                     if (sessionEvent.Seq != fromEvent + events.Count)
                         return null;
                     events.Add(sessionEvent);
                 }
             }
-            return events.Count == maxEvents
+            var complete = maxEvents > 0
+                ? events.Count == maxEvents
+                : fromEvent + events.Count >= slice.TotalEventCount;
+            return complete
                 ? new RemoteSessionSnapshot(slice.Header, events, slice.TotalEventCount, slice.ApprovalPolicy)
                 : null;
         }
@@ -308,7 +353,7 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
     /** 整段历史有多少条; 用一个越界请求问, 服务端只回总数不回事件。 */
     public async Task<long> TotalEventCountAsync(string sessionId, CancellationToken cancellationToken = default)
     {
-        var probe = await FetchSnapshotPageAsync(sessionId, long.MaxValue, HostProtocol.SnapshotPageBytes, cancellationToken).ConfigureAwait(false);
+        var probe = await FetchSnapshotPageAsync(sessionId, long.MaxValue, 0, cancellationToken).ConfigureAwait(false);
         return probe.TotalEventCount;
     }
 
@@ -467,7 +512,10 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
 
     public async ValueTask DisposeAsync()
     {
-        _channel.Dispose();
+        if (_link is { } link)
+            await link.DisposeAsync().ConfigureAwait(false);
+        else
+            _channel.Dispose();
         await Editor.DisposeAsync().ConfigureAwait(false);
         await Task.CompletedTask.ConfigureAwait(false);
     }

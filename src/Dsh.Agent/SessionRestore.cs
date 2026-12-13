@@ -11,13 +11,10 @@ namespace Dsh.Agent;
  */
 public static class SessionRestore
 {
-    /** 窗口化恢复的尾窗大小: 几十个回合的量, 渲染与压缩都在这段里工作。 */
-    public const int ResumeTailEvents = 20_000;
-
     public static Session Restore(SessionId id, ISessionPersistence persistence, ISessionHandle handle)
     {
         var adopted = persistence.TryLoadSurfaceFold(id);
-        if (adopted is not null && persistence.TryOpenWindow(id, ResumeTailEvents) is { } paged)
+        if (adopted is not null && persistence.TryOpenWindow(id) is { } paged)
         {
             // 中断收尾只看尾部: 未闭合的 turn / 悬空工具调用只可能出现在最后。
             // 第二个参数是"传入列表内的偏移": 窗口会话里自有的起点是 ResidentFrom, 所以 fork 种子前缀
@@ -50,7 +47,7 @@ public static class SessionRestore
 
     /**
      * 整份恢复刚把整条日志折完: 趁现在写一次检查点, 下次冷启动就能走窗口化(读尾窗 + 用检查点),
-     * 不必再把整份日志解析一遍。383MB 那份实测: 无检查点 1,305–1,800ms, 有检查点 54–65ms。
+     * 不必再把整份日志解析一遍。没有检查点就得把整份日志解析一遍, 那是冷启动里最贵的一段。
      *
      * 只在**折叠确实跟到日志末尾**时写(`FoldToEnd`), 其余情形宁可不写: 半截的检查点会让下次
      * 窗口化打开少一截历史, 而界面上看不出来。至于"恢复时补的收尾事件还没落盘"那一层, 在这里按已落盘条数

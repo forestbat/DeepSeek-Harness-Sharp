@@ -3,11 +3,14 @@ using Dsh.Llm;
 
 namespace Dsh.Persistence.Database;
 
-/** 写盘窗口: 条数、明文字节与时间三个上限, 先到者提交。 */
+/**
+ * 写盘窗口: 明文字节、时间与(可选的)条数上限, 先到者提交。
+ * 默认只按明文字节与时间攒批(条数不是判据, 见 `JsonlWriteBatch`); `MaxEvents` 留给用例把帧切成想要的形状。
+ */
 public sealed record DatabaseWriteBatch(int MaxEvents, int MaxPlaintextBytes, TimeSpan Interval)
 {
     public static DatabaseWriteBatch Default { get; } = new(
-        MaxEvents: SessionFrameWriter.DefaultMaxEvents,
+        MaxEvents: int.MaxValue,
         MaxPlaintextBytes: SessionFrameWriter.DefaultMaxPlaintextBytes,
         Interval: TimeSpan.FromMilliseconds(5));
 }
@@ -26,6 +29,8 @@ internal sealed class DatabaseSessionHandle(
     bool materialized,
     long inheritedEventCount) : BufferedSessionHandle(id, header, access, cursor, materialized, inheritedEventCount)
 {
+    protected override int MaxBufferedBytes => storage.WriteBatch.MaxPlaintextBytes;
+
     protected override int MaxBufferedEvents => storage.WriteBatch.MaxEvents;
 
     protected override TimeSpan DrainInterval => storage.WriteBatch.Interval;

@@ -60,6 +60,8 @@ public sealed class RemoteHostMultiClientTests
             => upstream.GetSessionSnapshotRangeAsync(request.SessionId, request.FromEvent, int.MaxValue, cancellationToken);
         public Task<RemoteLogSlice> GetSessionLogSliceAsync(RemoteLogSliceRequest request, CancellationToken cancellationToken = default)
             => upstream.GetSessionLogSliceAsync(request.SessionId, request.FromEvent, request.MaxEvents, cancellationToken);
+        public Task<RemoteLogChunk> GetSessionLogChunkAsync(RemoteLogChunkRequest request, CancellationToken cancellationToken = default)
+            => upstream.GetSessionLogChunkAsync(request.SessionId, request.FromByte, request.MaxBytes, cancellationToken);
         public Task<IReadOnlyList<string>> ListToolsAsync(RemoteSessionRef request, CancellationToken cancellationToken = default) => upstream.ListToolsAsync(request.SessionId, cancellationToken);
         public Task<IReadOnlyList<RemoteSessionSummary>> ListRegistryAsync(CancellationToken cancellationToken = default) => upstream.ListHostSessionsAsync(cancellationToken);
         public Task<RemotePendingList> ListPendingAsync(CancellationToken cancellationToken = default) => upstream.ListPendingAsync(cancellationToken);
@@ -315,8 +317,10 @@ public sealed class RemoteHostMultiClientTests
         var accept = listener.AcceptTcpClientAsync(Ct);
         await socket.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port, Ct);
         using var accepted = await accept;
-        using var peer = JsonRpcChannel.Serve(accepted.GetStream(), HostRpcFormatter.CreateJson(), new JsonRpcTarget(RpcTargetMetadata.FromShape<IHostRpc>(), new HiddenCapabilityRelay(upstream)));
+        var peerTask = MultiplexedRpcLink.AcceptAsync(accepted.GetStream(), HostRpcFormatter.CreateJson(),
+            [new JsonRpcTarget(RpcTargetMetadata.FromShape<IHostRpc>(), new HiddenCapabilityRelay(upstream))], [], Ct);
         await using var client = await RemoteHostClient.ConnectAsync(socket.GetStream(), cancellationToken: Ct);
+        await using var peer = await peerTask;
         var approval = RaiseApprovalAsync(host, host.Environment.Agent, "write");
         var question = AskQuestionAsync(host, host.Environment.Agent);
         var waiting = (await NextAsync(upstream.PendingChangesAsync(Ct),

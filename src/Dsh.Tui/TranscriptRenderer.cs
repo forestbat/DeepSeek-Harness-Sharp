@@ -234,8 +234,11 @@ public sealed class TranscriptRenderer
         CloseCodeFence();
         // 锚点必须是 "❯" 那一行的起点: 记成前导换行的位置会让跳转把一条空行顶到视口最上方,
         // 目标消息被挤到第二行 —— 看上去就是"跳过去了但没跳准"。
-        var start = CurrentLength + 1;
-        Append($"\n❯ {text}{suffix}\n");
+        // 转录还是空的时候(跳转后的窗口就从这一条开始)连前导换行都不要: 那一行会占住视口首行,
+        // 而窗口常常比一屏短、滚不动, 于是"跳到这条消息"永远顶不上第一行。
+        var separator = CurrentLength > 0 ? "\n" : "";
+        var start = CurrentLength + separator.Length;
+        Append($"{separator}❯ {text}{suffix}\n");
         _userMessageStarts.Add((start, message));
     }
 
@@ -250,7 +253,7 @@ public sealed class TranscriptRenderer
             return;
         var imageNames = message.Content.OfType<ImageBlock>().Select(block => ImageName(block.Attachment)).ToList();
         var suffix = imageNames.Count == 0 ? "" : $" [图片: {string.Join(", ", imageNames)}]";
-        Append($"\n⏸ 已排队: {text}{suffix}\n");
+        Append(CurrentLength > 0 ? $"\n⏸ 已排队: {text}{suffix}\n" : $"⏸ 已排队: {text}{suffix}\n");
     }
 
     /**
@@ -321,7 +324,7 @@ public sealed class TranscriptRenderer
      *
      * 为什么需要它: 页是按事件数硬切的, 页尾可能停在 thinking/代码块/工具调用中间。
      * 这时若为了"连续"而退回整段重放, 每遇到一次就要重放全部已载入前缀
-     * (百万条会话实测 15 秒一步)。收口只关掉本页自己的构造, 内容一字不少,
+     * (一次重放就是一次 O(已载入前缀))。收口只关掉本页自己的构造, 内容一字不少,
      * 代价仅仅是折叠在页边界处多一个边界 —— 页边界本来就是人为的, 不该让内容跨越它。
      */
     public void SealBoundary()
@@ -418,6 +421,122 @@ public sealed class TranscriptRenderer
         }
     }
 
+    /**
+     * 丢掉 [0, offset) 这段正文, 已有内容的偏移整体左移。
+     *
+     * 转录是有界窗口: 滚出窗口那一端的内容不该继续占内存 —— 常驻的行文本与折行表随翻过的页线性增长,
+     * 翻得越多堆越大, 而会话本身的常驻窗口并不大。丢掉的内容要再看到只能按页重读 —— 调用方据此把窗口起点(_replayFrom)
+     * 前移, 于是"上面还有历史"重新成立(见 ChatPane.TrimTranscriptWindow)。
+     *
+     * 调用方保证 offset 落在用户消息的开头(行首, 且不在任何折叠内部): 否则一条消息或一张卡片会被切成两半。
+     */
+    public void DropPrefix(int offset)
+    {
+        if (offset <= 0)
+            return;
+        if (offset >= CurrentLength)
+        {
+            Clear();
+            return;
+        }
+        lock (_gate)
+        {
+            var droppedLines = FirstLineAtOrAfter(offset);
+            _text.RemoveFront(offset);
+            _lines.RemoveRange(0, droppedLines);
+            _tints.RemoveRange(0, droppedLines);
+            _lineSeqs.RemoveRange(0, droppedLines);
+            for (var index = 0; index < _lines.Count; index += 1)
+                _lines[index] = new Line(_lines[index].Start - offset, _lines[index].Length);
+            for (var index = _folds.Count - 1; index >= 0; index -= 1)
+            {
+                var fold = _folds[index];
+                if (fold.End <= offset)
+                {
+                    _folds.RemoveAt(index);
+                    continue;
+                }
+                fold.Start = Math.Max(0, fold.Start - offset);
+                fold.End -= offset;
+            }
+            _userMessageStarts.RemoveAll(entry => entry.Start < offset);
+            for (var index = 0; index < _userMessageStarts.Count; index += 1)
+                _userMessageStarts[index] = (_userMessageStarts[index].Start - offset, _userMessageStarts[index].Message);
+            _tailStart = Math.Max(0, _tailStart - offset);
+            _reasoningFoldStart = Math.Max(0, _reasoningFoldStart - offset);
+            if (_codeFenceStart is { } fence)
+                _codeFenceStart = Math.Max(0, fence - offset);
+            foreach (var (callId, pending) in _pendingToolCalls.ToArray())
+            {
+                if (pending.Fold.Start < offset)
+                    _pendingToolCalls.Remove(callId);
+            }
+        }
+        Version++;
+    }
+
+    /** 只保留 [0, keep) 这段正文: 窗口尾部滚出去的内容不再常驻, 需要时由补页重新读进来。 */
+    public void DropSuffix(int keep)
+    {
+        if (keep < 0)
+            keep = 0;
+        if (keep >= CurrentLength)
+            return;
+        lock (_gate)
+        {
+            _text.RemoveTail(keep);
+            var keptLines = FirstLineAtOrAfter(keep);
+            if (keptLines < _lines.Count)
+            {
+                var extra = _lines.Count - keptLines;
+                _lines.RemoveRange(keptLines, extra);
+                _tints.RemoveRange(keptLines, extra);
+                _lineSeqs.RemoveRange(keptLines, extra);
+            }
+            for (var index = _folds.Count - 1; index >= 0; index -= 1)
+            {
+                var fold = _folds[index];
+                if (fold.Start >= keep)
+                {
+                    _folds.RemoveAt(index);
+                    continue;
+                }
+                fold.End = Math.Min(fold.End, keep);
+            }
+            _userMessageStarts.RemoveAll(entry => entry.Start >= keep);
+            _tailStart = Math.Min(_tailStart, keep);
+            // 尾巴被裁掉说明这一段是以"用户消息开头"为界裁的: 之前那些未闭合的构造(流式正文、代码块、工具调用)
+            // 都落在被裁掉的那一段里, 不 reset 就会把下一段内容接到一个早已不存在的构造上。
+            _pendingToolCalls.Clear();
+            _reasoningOpen = false;
+            _assistantOpen = false;
+            _assistantStreamed = false;
+            _reasoningFoldStart = Math.Min(_reasoningFoldStart, keep);
+            if (_codeFenceStart is { } fence && fence >= keep)
+            {
+                _codeFenceStart = null;
+                _codeFenceKind = null;
+            }
+        }
+        Version++;
+    }
+
+    /** 第一条起点不早于 offset 的行: 裁切按行边界记账, 半行不能单独留下。 */
+    private int FirstLineAtOrAfter(int offset)
+    {
+        var low = 0;
+        var high = _lines.Count;
+        while (low < high)
+        {
+            var middle = (low + high) >>> 1;
+            if (_lines[middle].Start < offset)
+                low = middle + 1;
+            else
+                high = middle;
+        }
+        return low;
+    }
+
     /** 渲染器按事件追加时记下序号: 行->序号映射是锚点"还是同一行"的判据。 */
     public void MarkEvent(long seq)
     {
@@ -431,7 +550,7 @@ public sealed class TranscriptRenderer
      *
      * 这张表等于"AppendSessionEvent 的 switch 没处理到的类型": 它们一个字符都不画, 但它们的
      * `Data` 是延迟解析的, 逐条解析要付 JSON 解析成本。会话越长这类事件占比越高
-     * (实测百万条会话里 99.7% 是安全决策审计), 补页时逐条解析它们会占掉绝大部分时间。
+     * (回合/步骤边界、审计、回执之类只记账不画字的类型), 补页时逐条解析它们会占掉绝大部分时间。
      *
      * 信封上的 `Type` 不需要解析, 用它提前挡掉; 表与 switch 的一致性由 TranscriptLinesTests 钉住
      * (表里每个类型都必须"画不出字符"), 所以它不是针对某个会话的特判。

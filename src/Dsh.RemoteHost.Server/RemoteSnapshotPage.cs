@@ -4,9 +4,9 @@ using Dsh.Core;
 namespace Dsh.RemoteHost;
 
 /**
- * 会话历史按帧上限切页: 历史整段塞进一帧会超过 FrameCodec 的上限, 而一帧写不出去会把整条连接带走。
- * 所以一页受字节预算约束, 客户端凭 TotalEventCount 继续取下一页 —— **续页按序号, 不能按页号**:
- * 被截断的一页给的是更短的一段, 按页号续页会静默跳过它剩下的那几条。
+ * 会话历史按字节预算切页: 一整段历史塞进一帧会把连接压垮, 而一帧写不出去会把整条连接带走。
+ * 所以一页受**调用方声明的**字节预算约束(0 表示不按字节切), 客户端凭 TotalEventCount 继续取下一页 ——
+ * **续页按序号, 不能按页号**: 被截断的一页给的是更短的一段, 按页号续页会静默跳过它剩下的那几条。
  */
 internal static class RemoteSnapshotPage
 {
@@ -24,7 +24,7 @@ internal static class RemoteSnapshotPage
         // 取末条的序号反推而不是首条的: 窗口化视图的 [0] 会触发一次前缀缺页读(一整页帧), 而末尾永远常驻。
         var baseSeq = events.Count > 0 ? events[events.Count - 1].Seq + 1 - events.Count : 0L;
         var start = (int)Math.Clamp(fromEvent - baseSeq, 0L, events.Count);
-        var budget = Math.Clamp(maxBytes, 1, HostProtocol.SnapshotPageBytes);
+        var budget = maxBytes > 0 ? maxBytes : int.MaxValue;
         var limit = maxEvents > 0 ? maxEvents : int.MaxValue;
         var page = new List<SessionEvent>();
         var bytes = 0;

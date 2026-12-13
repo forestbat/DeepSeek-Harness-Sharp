@@ -1,4 +1,5 @@
 using Dsh.Core;
+using Dsh.RemoteHost.Client;
 using Dsh.Gui.Services;
 using Dsh.Llm;
 using Dsh.Persistence;
@@ -16,6 +17,9 @@ namespace Dsh.Tests;
 public sealed class SessionEventLogTests : IDisposable
 {
     private const int EventCount = 45_000;
+
+    /** 用例自己取的页大小: 比一帧小得多, 于是每一页都独立成段(与帧怎么切无关)。 */
+    private const int PageEvents = 1_000;
     private readonly List<string> _roots = [];
 
     [Fact]
@@ -105,11 +109,11 @@ public sealed class SessionEventLogTests : IDisposable
     {
         var (root, header, total) = Store();
         using var store = new JsonlSessionPersistence(root);
-        var slices = ReadSlices(store, header.Id, total, 20_000);
+        var slices = ReadSlices(store, header.Id, total, PageEvents);
         Assert.True(slices.Count >= 3);
 
         // 中间那一段缺失: 索引仍然建起来, 只是分成两段覆盖区间。
-        var log = SessionEventLog.TryFromSlices([slices[0], slices[2]], total);
+        var log = SessionEventLog.TryFromSlices([slices[0], slices[^1]], total);
         Assert.NotNull(log);
         Assert.Equal(2, log.Coverage.Count);
         Assert.Equal(new SeqRange(0, slices[0].EventCount), log.Coverage[0]);
@@ -124,8 +128,8 @@ public sealed class SessionEventLogTests : IDisposable
     {
         var (root, header, total) = Store();
         using var store = new JsonlSessionPersistence(root);
-        var slices = ReadSlices(store, header.Id, total, 20_000);
-        var log = SessionEventLog.TryFromSlices([slices[0], slices[2]], total);
+        var slices = ReadSlices(store, header.Id, total, PageEvents);
+        var log = SessionEventLog.TryFromSlices([slices[0], slices[^1]], total);
         Assert.NotNull(log);
         var hole = new SeqRange(log.Coverage[0].End, log.Coverage[1].Start);
         Assert.True(hole.Count > 0);
