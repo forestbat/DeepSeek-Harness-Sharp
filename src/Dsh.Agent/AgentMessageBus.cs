@@ -234,26 +234,35 @@ public sealed class AgentMessageBus : Service, IAgentMessageBus, IDisposable
         await flushLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var queued = PeekOffline(agentId);
-            if (queued.Count == 0)
+            var offlineStore = Ctx.Get<IOfflineMailboxStore>(IOfflineMailboxStore.ServiceName, false);
+            if (offlineStore is null)
+                return 0;
+            var drained = offlineStore.Drain(agentId);
+            if (drained.Count == 0)
                 return 0;
 
-            var offlineStore = Ctx.Get<IOfflineMailboxStore>(IOfflineMailboxStore.ServiceName, false);
             var sessionsStore = Ctx.Get<SessionStore>(SessionStore.ServiceName, false);
             Dictionary<SessionId, (HashSet<string> EnvelopeIds, HashSet<string> IdempotencyKeys)> sessionDeliveredCache = [];
             Dictionary<SessionId, (Session Session, List<AgentEnvelope> Delivered)> pendingFlushes = [];
-            List<string> toRemoveIds = [];
+            List<AgentEnvelope> requeue = [];
             var delivered = 0;
 
             Exception? failure = null;
+            var nextUnprocessed = 0;
             try
             {
-                foreach (var envelope in queued)
+                for (var index = 0; index < drained.Count; index++)
                 {
+                    nextUnprocessed = index;
                     cancellationToken.ThrowIfCancellationRequested();
+                    var envelope = drained[index];
                     var target = ResolveLiveTarget(agentId, envelope.TargetSessionId);
                     if (target is null)
+                    {
+                        requeue.Add(envelope);
+                        nextUnprocessed = index + 1;
                         continue;
+                    }
 
                     if (!sessionDeliveredCache.TryGetValue(target.Id, out var seenKeys))
                     {
@@ -265,7 +274,7 @@ public sealed class AgentMessageBus : Service, IAgentMessageBus, IDisposable
                         || (envelope.IdempotencyKey is { Length: > 0 } idemKey && seenKeys.IdempotencyKeys.Contains(idemKey)))
                     {
                         MarkSeen(envelope);
-                        toRemoveIds.Add(envelope.EnvelopeId);
+                        nextUnprocessed = index + 1;
                         continue;
                     }
 
@@ -281,6 +290,7 @@ public sealed class AgentMessageBus : Service, IAgentMessageBus, IDisposable
                     }
                     flushEntry.Delivered.Add(envelope);
                     delivered++;
+                    nextUnprocessed = index + 1;
 
                     await PublishDeliveryEventAsync(envelope, target.Id, AgentDeliveryStatus.WokeAndDelivered, cancellationToken)
                         .ConfigureAwait(false);
@@ -289,6 +299,8 @@ public sealed class AgentMessageBus : Service, IAgentMessageBus, IDisposable
             catch (Exception error)
             {
                 failure = error;
+                for (var remaining = nextUnprocessed; remaining < drained.Count; remaining++)
+                    requeue.Add(drained[remaining]);
             }
 
             foreach (var (_, (session, batch)) in pendingFlushes)
@@ -298,23 +310,17 @@ public sealed class AgentMessageBus : Service, IAgentMessageBus, IDisposable
                     if (sessionsStore is not null)
                         await sessionsStore.Flush(session).ConfigureAwait(false);
                     foreach (var envelope in batch)
-                    {
                         MarkSeen(envelope);
-                        toRemoveIds.Add(envelope.EnvelopeId);
-                    }
                 }
-                catch (Exception error) when (failure is null)
+                catch (Exception error)
                 {
-                    failure = error;
-                }
-                catch
-                {
-                    // Preserve the primary loop failure when flush cleanup also fails.
+                    requeue.AddRange(batch);
+                    failure ??= error;
                 }
             }
 
-            if (toRemoveIds.Count > 0)
-                offlineStore?.RemoveRange(agentId, toRemoveIds);
+            foreach (var envelope in requeue)
+                offlineStore.Enqueue(envelope);
 
             if (failure is not null)
                 ExceptionDispatchInfo.Throw(failure);
