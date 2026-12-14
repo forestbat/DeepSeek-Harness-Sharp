@@ -24,7 +24,7 @@ public static class AgentCoordinationTools
 {
     private static readonly ToolDisclosure CoordinationDisclosure = new(
         "agent_coordination",
-        "长期持久 Agent 协作（创建、唤醒、挂起、跨会话消息与事件订阅）；与当前会话临时 child worker 工具(subagent/send_message/interrupt_agent/list_agents)不同，agent_* 面向跨会话/调度/重启的持久 AgentId。",
+        "纯本地长期持久 Agent 协作（创建、唤醒、挂起、跨会话消息与事件订阅）；`agent_*` 仅管理本机持久 `AgentId`（跨会话/调度/重启），跨机执行请用 `machine_*`，当前会话内一次性子代理请用 `subagent`/`send_message`/`interrupt_agent`/`list_agents`。",
         DefaultVisible: false);
 
     public static IDisposable Register(Context ctx)
@@ -48,7 +48,7 @@ public static class AgentCoordinationTools
     private static ToolDefinition TargetsTool(Context ctx) => new()
     {
         Name = "agent_targets",
-        Description = "List available persistent agent execution targets and known persistent agent profiles (use list_agents for ephemeral in-session subagents).",
+        Description = "List known local persistent agent profiles (local-only across sessions and schedules; use list_agents for ephemeral in-session subagents, or machine_* for remote hosts).",
         Disclosure = CoordinationDisclosure,
         Parameters = ObjectSchema(new JsonObject()),
         Output = JsonOutput(ObjectSchema(
@@ -75,7 +75,7 @@ public static class AgentCoordinationTools
     private static ToolDefinition SpawnTool(Context ctx) => new()
     {
         Name = "agent_spawn",
-        Description = "Spawn or dispatch a persistent agent across sessions and schedules (use subagent for ephemeral in-session child workers).",
+        Description = "Spawn or run a local persistent agent across sessions and schedules (use subagent for ephemeral in-session child workers, or machine_* for remote hosts).",
         Disclosure = CoordinationDisclosure,
         Parameters = ObjectSchema(new JsonObject
         {

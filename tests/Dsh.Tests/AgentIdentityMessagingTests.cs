@@ -555,8 +555,10 @@ public sealed class AgentIdentityMessagingTests : IDisposable
         }
 
         Assert.Contains("subagent", tools.Get("agent_spawn")!.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("machine_*", tools.Get("agent_spawn")!.Description, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("send_message", tools.Get("agent_message")!.Description, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("list_agents", tools.Get("agent_targets")!.Description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("machine_*", tools.Get("agent_targets")!.Description, StringComparison.OrdinalIgnoreCase);
 
         var before = (await prompt.Assemble(new AssembleContext { Agent = handle.Agent })).Tools.Select(t => t.Name).ToList();
         Assert.Contains(ToolRuntime.RouterToolName, before);
