@@ -1365,13 +1365,17 @@ public sealed partial class ChatWindow : IDisposable
             return;
         }
 
+        // 命令属于发起它的那条会话: /compact 这类要跑几分钟, 期间同一个窗格 /new、/resume 切走之后,
+        // 结果与"压缩后继续"的提示词都不能落进新会话。
+        var agent = pane.Agent;
         try
         {
-            var execution = await commands.Execute(pane.Agent, text);
+            var execution = await commands.Execute(agent, text);
             if (execution is null)
             {
                 // 首 token 不是已知命令: 用户为自己的输入负责, 整行当普通消息发给模型。
-                pane.SendUserText(text);
+                if (ReferenceEquals(pane.Agent, agent))
+                    pane.SendUserText(text);
                 return;
             }
 
@@ -1391,6 +1395,8 @@ public sealed partial class ChatWindow : IDisposable
                     var commandName = text.Split(' ', 2)[0].TrimStart('/');
                     QueueAction(() =>
                     {
+                        if (!ReferenceEquals(pane.Agent, agent))
+                            return;
                         if (silent)
                             pane.StatusText = resultBody;
                         else
@@ -1406,13 +1412,17 @@ public sealed partial class ChatWindow : IDisposable
                 CommandResult.Error error => error.FollowupPrompt,
                 _ => null,
             };
-            if (followup is { Length: > 0 } prompt)
+            if (followup is { Length: > 0 } prompt && ReferenceEquals(pane.Agent, agent))
                 pane.SendUserText(prompt);
         }
         catch (Exception error)
         {
             var message = error.Message;
-            QueueAction(() => pane.AppendRaw($"  command failed: {message}\n"));
+            QueueAction(() =>
+            {
+                if (ReferenceEquals(pane.Agent, agent))
+                    pane.AppendRaw($"  command failed: {message}\n");
+            });
         }
     }
 

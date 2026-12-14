@@ -943,7 +943,9 @@ public sealed class HostChatSession : IDisposable
     {
         if (!IsHarness)
             return new RemoteCommandResult(false, null, null);
-        var result = await (await ClientAsync(_lifetime.Token)).SessionEditing.ExecuteSessionCommandAsync(Info.Id, line, _lifetime.Token);
+        // 会话号先取下来: 客户端可能在等连接时切走(Info 被改写成另一条会话), 命令仍要落在发起它的那条上。
+        var id = Info.Id;
+        var result = await (await ClientAsync(_lifetime.Token)).SessionEditing.ExecuteSessionCommandAsync(id, line, _lifetime.Token);
 
         return result;
     }
@@ -962,11 +964,13 @@ public sealed class HostChatSession : IDisposable
     {
         if (!IsHarness || profile.Route is not { } route)
             return new RemoteCommandResult(false, null, null);
+        // 切模型要走两次往返: 中途切走了会话, 两次都必须仍落在这条会话上。
+        var id = Info.Id;
         var client = await ClientAsync(_lifetime.Token);
         _profile = profile;
-        await client.ResumeSessionAsync(Info.Id, _lifetime.Token, route, profile.Provider);
+        await client.ResumeSessionAsync(id, _lifetime.Token, route, profile.Provider);
         return await client.SessionEditing.ExecuteSessionCommandAsync(
-            Info.Id, $"/model {route.Provider}/{route.Model}", _lifetime.Token);
+            id, $"/model {route.Provider}/{route.Model}", _lifetime.Token);
     }
 
     /**
@@ -977,23 +981,31 @@ public sealed class HostChatSession : IDisposable
     {
         if (!IsHarness || profile.Route is not { } route)
             return;
+        var id = Info.Id;
         _profile = profile;
         var client = await ClientAsync(_lifetime.Token);
-        await client.ResumeSessionAsync(Info.Id, _lifetime.Token, route, profile.Provider);
+        await client.ResumeSessionAsync(id, _lifetime.Token, route, profile.Provider);
     }
 
-    public async Task SendAsync(string text, IReadOnlyList<RemoteImageBlock>? images = null)
+    public Task SendAsync(string text, IReadOnlyList<RemoteImageBlock>? images = null)
+        => SendToAsync(SessionId.Create(Info.Id), text, images);
+
+    /**
+     * 把一条用户消息投递给指定会话。
+     * 命令带来的"压缩后继续"提示词属于发起命令的那条会话: 用户中途切走, 它也不能跟着当前会话走。
+     */
+    public async Task SendToAsync(SessionId id, string text, IReadOnlyList<RemoteImageBlock>? images = null)
     {
         var client = await ClientAsync(_lifetime.Token);
         if (!IsHarness)
         {
-            await client.Agent.PromptAgentAsync(Info.Id, text, _lifetime.Token);
+            await client.Agent.PromptAgentAsync(id.Value, text, _lifetime.Token);
             return;
         }
         // 带上当前 provider 规格(不带 route: 会话用什么模型只由用户在该会话里的选择决定):
         // 宿主重启后会话适配器已经没了, 只靠这条投递才能继续发消息, 而不是报 no adapter。
-        await client.ResumeSessionAsync(Info.Id, _lifetime.Token, route: null, _profile?.Provider);
-        await client.SendMessageAsync(Info.Id, text, images ?? [], _lifetime.Token);
+        await client.ResumeSessionAsync(id.Value, _lifetime.Token, route: null, _profile?.Provider);
+        await client.SendMessageAsync(id.Value, text, images ?? [], _lifetime.Token);
     }
 
     private static async Task<RemoteSessionSummary> ResumeAgentAsync(
