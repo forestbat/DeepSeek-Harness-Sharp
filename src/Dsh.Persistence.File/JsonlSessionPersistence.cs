@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using Dsh.Core;
 using Dsh.Llm;
+using Dsh.Runtime;
 
 namespace Dsh.Persistence;
 
@@ -317,19 +318,30 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
             handles = [.. _openHandles.Where(handle => handle.Id == id)];
         foreach (var handle in handles)
             handle.Close();
+        if (path is not null)
+            DropWindowReader(path);
         lock (_trackerGate)
         {
             _pending.Remove(id);
             _writers.Remove(id);
         }
         if (sessionDir is not null && Directory.Exists(sessionDir))
+            DeleteSessionDirectory(sessionDir, id);
+    }
+
+    private void DeleteSessionDirectory(string sessionDir, SessionId id)
+    {
+        var trash = Path.Combine(_root, ".trash");
+        Directory.CreateDirectory(trash);
+        var trashPath = Path.Combine(trash, $"{JsonlLayout.EncodeSegment(id.Value)}-{Guid.NewGuid():N}");
+        // Windows can reject moving or deleting a session directory while a closing handle finishes unwinding.
+        FilePathAccess.RetryTransientIo(() =>
         {
-            var trash = Path.Combine(_root, ".trash");
-            Directory.CreateDirectory(trash);
-            var trashPath = Path.Combine(trash, $"{JsonlLayout.EncodeSegment(id.Value)}-{Guid.NewGuid():N}");
-            Directory.Move(sessionDir, trashPath);
-            Directory.Delete(trashPath, recursive: true);
-        }
+            if (Directory.Exists(sessionDir))
+                Directory.Move(sessionDir, trashPath);
+            if (Directory.Exists(trashPath))
+                Directory.Delete(trashPath, recursive: true);
+        });
     }
 
     public void Dispose()
