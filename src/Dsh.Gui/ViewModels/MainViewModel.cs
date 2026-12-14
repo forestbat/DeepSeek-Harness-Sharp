@@ -604,8 +604,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         var sessionId = Workspace.ActiveSession is { } active && active.Machine == machine
             ? active.SessionId : machine == _chat.Machine ? _chat.Id.Value : null;
         var turn = machine == _chat.Machine && sessionId == _chat.Id.Value
-            ? (_chat.Events.LastOrDefault(item => item.Data is TurnStartPayload)?.Data as TurnStartPayload)?.Turn
-                .ToString(System.Globalization.CultureInfo.InvariantCulture)
+            ? _chat.LastTurnNumber
             : null;
         return new(_editors, async cancellationToken =>
         {

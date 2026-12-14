@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Dsh.Core;
 using Dsh.RemoteHost.Client;
 using Dsh.Gui.Services;
@@ -187,6 +188,61 @@ public sealed class SessionEventLogTests : IDisposable
         log.TrimFrom(30_000);
         Assert.Equal(30_000, log.Count);
         Assert.Equal(29_999, log[^1].Seq);
+    }
+
+    /** 投影消费完一批之后放掉段缓存: 事件对象可以被回收, 按需取仍给出同一份内容(按帧重解)。 */
+    [Fact]
+    public void ReleaseDecoded_LetsTheDecodedEventsBeCollectedAndKeepsLazyAccess()
+    {
+        var (root, header, total) = Store();
+        using var store = new JsonlSessionPersistence(root);
+        var log = SessionEventLog.TryFromSlices(ReadSlices(store, header.Id, total, 20_000), total)!;
+        var eager = EagerBySeq(store, header.Id, total);
+
+        var weak = WeakFirstSlicedEvent(log);
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        Assert.False(weak.IsAlive, "a consumed part must not keep its decoded events alive");
+        Assert.Equal(eager[0].Seq, log[0].Seq);
+        Assert.Equal(eager[0].Time, log[0].Time);
+        Assert.Equal(eager[0].Type, log[0].Type);
+        Assert.Equal(eager[0].Data, log[0].Data);
+    }
+
+    /** 按序号取一条与全文一致: 只解它所在那一帧, 不会为它把整段信封摊出来。 */
+    [Fact]
+    public void FindAndFindLastType_MatchTheMaterializedHistory()
+    {
+        var (root, header, total) = Store();
+        using var store = new JsonlSessionPersistence(root);
+        var log = SessionEventLog.TryFromSlices(ReadSlices(store, header.Id, total, 20_000), total)!;
+        var eager = EagerBySeq(store, header.Id, total);
+        log.ReleaseDecoded();
+
+        const long probe = 12_345L;
+        var found = log.Find(probe);
+        Assert.NotNull(found);
+        var expected = eager[(int)probe];
+        Assert.Equal(expected.Seq, found.Seq);
+        Assert.Equal(expected.Time, found.Time);
+        Assert.Equal(expected.Type, found.Type);
+        Assert.Equal(expected.Data, found.Data);
+
+        var lastTurn = log.FindLastType(SessionEventTypes.TurnStart);
+        Assert.NotNull(lastTurn);
+        Assert.Equal(eager.Last(item => item.Type == SessionEventTypes.TurnStart).Seq, lastTurn.Seq);
+        Assert.Null(log.Find(total + 100));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference WeakFirstSlicedEvent(SessionEventLog log)
+    {
+        var batch = log.SlicePart(0);
+        var weak = new WeakReference(batch[0]);
+        log.ReleaseDecoded();
+        return weak;
     }
 
     /** 一片都没有时没有索引可谈; 少几段则由 Coverage 如实报缺口(见上面的用例)。 */

@@ -589,9 +589,91 @@ public sealed class SessionEventLog : IReadOnlyList<SessionEvent>
         part.Loaded ??= [];
         if (part.Loaded.TryGetValue(envelope.Seq, out var cached) && cached.TryGetTarget(out var alive))
             return alive;
-        var sessionEvent = SessionEvent.Deferred(envelope.Seq, () => Load(part, envelope));
+        var sessionEvent = SessionEvent.Deferred(envelope.Seq, envelope.Type, envelope.Time, () => Load(part, envelope));
         part.Loaded[envelope.Seq] = new WeakReference<SessionEvent>(sessionEvent);
         return sessionEvent;
+    }
+
+    /**
+     * 按序号取一条事件; 不在索引里(前缀已释放/缺口)时返回 null。
+     *
+     * 只解它所在的那一帧, 不扫整段信封: 打开后给投影缓存取锚点、给编辑器视图取回合号都只需要这一条,
+     * 而整段信封要把这一段所有帧都解压一遍。
+     */
+    public SessionEvent? Find(long seq)
+    {
+        lock (_gate)
+        {
+            if (FindPart(seq) is not { } part)
+                return null;
+            if (part.Owned is { } owned)
+            {
+                var offset = (int)(seq - part.Start);
+                return offset >= 0 && offset < owned.Count ? owned[offset] : null;
+            }
+            if (FrameOf(part, seq) is var frame and >= 0)
+            {
+                foreach (var sessionEvent in FrameEvents(part, frame))
+                    if (sessionEvent.Seq == seq)
+                        return sessionEvent;
+            }
+            return null;
+        }
+    }
+
+    /** 从尾部找最后一条该类型的事件: 类型就在信封里, 不为它把每条事件的负载都解出来。 */
+    public SessionEvent? FindLastType(string type)
+    {
+        lock (_gate)
+        {
+            for (var partIndex = _parts.Count - 1; partIndex >= 0; partIndex -= 1)
+            {
+                var part = _parts[partIndex];
+                if (part.Owned is { } owned)
+                {
+                    for (var index = owned.Count - 1; index >= 0; index -= 1)
+                        if (owned[index].Type == type)
+                            return owned[index];
+                    continue;
+                }
+                List<SessionLogFrameCodec.Envelope> envelopes;
+                try
+                {
+                    envelopes = EnvelopesOf(part);
+                }
+                catch (SessionEventUnavailableException)
+                {
+                    continue;
+                }
+                for (var index = envelopes.Count - 1; index >= 0; index -= 1)
+                    if (envelopes[index].Type == type)
+                        return EnvelopeEvent(part, envelopes[index]);
+            }
+            return null;
+        }
+    }
+
+    /**
+     * 放掉各段已解码的缓存(索引与压缩字节都还在, 之后要哪条再按帧解)。
+     *
+     * 投影每消费完一批就调它: 常驻的已解析事件于是只与"当前这一批"有关, 而不是整份日志那么多。
+     * 没有切片支撑的段(实时追加/补洞/整段快照)不清 —— 那里的事件就是唯一副本。
+     */
+    public void ReleaseDecoded()
+    {
+        lock (_gate)
+        {
+            foreach (var part in _parts)
+            {
+                if (part.Slice is null)
+                    continue;
+                part.Owned = null;
+                part.Envelopes = null;
+                part.Frames = null;
+                part.FrameSeqs = null;
+                part.Loaded = null;
+            }
+        }
     }
 
     /**

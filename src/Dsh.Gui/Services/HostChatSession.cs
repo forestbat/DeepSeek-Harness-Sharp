@@ -279,7 +279,8 @@ public sealed class HostChatSession : IDisposable
         var loaded = await LoadSnapshotAsync(
                 client, machine, id.Value, projections, cancellationToken, ReadOnlyProjectionVariant)
             .ConfigureAwait(false);
-        IReadOnlyList<SessionEvent> events = loaded.Log is { } log ? [.. log] : loaded.Snapshot.Events;
+        // 惰性日志直接当列表用: `[.. log]` 会把整段信封一次摊成一整个列表。
+        IReadOnlyList<SessionEvent> events = loaded.Log ?? loaded.Snapshot.Events;
         // 命中缓存时这一批只是 NextSeq 之后的增量, 序号起点必须从缓存那一段接上(空增量时尤其不能算成 0)。
         var nextSeq = Math.Max(NextSeqOf(events), loaded.Cached?.NextSeq ?? 0);
         return new ReadOnlyHistory(events, nextSeq, loaded.Snapshot.InheritedEventCount, loaded.Cached);
@@ -876,6 +877,9 @@ public sealed class HostChatSession : IDisposable
             }
             next += batch.Count;
             yield return batch;
+            // 投影已经消费完这一批: 放掉刚解出来的那一段(压缩字节留着, 之后要哪条再按帧解)。
+            // 常驻的已解析事件因此只与当前这一批有关, 单回合会话也不会把整份日志一直挂在这一遍折叠上。
+            _events.ReleaseDecoded();
             // 0 表示"还没有回合起点"(没有可放的前缀), 与逐条回收之前的判据一致。
             if (turnStart <= 0)
                 continue;
@@ -893,22 +897,15 @@ public sealed class HostChatSession : IDisposable
      * 当前投影覆盖到的日志修订: 视图把投影抓成快照之后由它标注"这份快照覆盖到哪条事件"。
      * 末事件的时刻与类型是缓存命中时的锚点(见 ProjectionCache.AnchorMatches)。
      */
-    public ProjectionAnchor AnchorFor(long nextSeq)
-    {
-        if (LastEventBefore(nextSeq) is { } last)
-            return new ProjectionAnchor(nextSeq, _totalEvents, _logLength, last.Time, last.Type);
-        return new ProjectionAnchor(nextSeq, _totalEvents, _logLength, CachedProjection?.LastEventTime, CachedProjection?.LastEventType);
-    }
+    /** 最后一个回合号(打开编辑器时带给宿主): 按类型从尾部找, 不为它把整段历史的负载都解一遍。 */
+    public string? LastTurnNumber
+        => (_events.FindLastType(SessionEventTypes.TurnStart)?.Data as TurnStartPayload)?.Turn
+            .ToString(System.Globalization.CultureInfo.InvariantCulture);
 
-    private SessionEvent? LastEventBefore(long nextSeq)
-    {
-        for (var index = _events.Count - 1; index >= 0; index -= 1)
-        {
-            if (_events[index].Seq == nextSeq - 1)
-                return _events[index];
-        }
-        return null;
-    }
+    public ProjectionAnchor AnchorFor(long nextSeq)
+        => _events.Find(nextSeq - 1) is { } last
+            ? new ProjectionAnchor(nextSeq, _totalEvents, _logLength, last.Time, last.Type)
+            : new ProjectionAnchor(nextSeq, _totalEvents, _logLength, CachedProjection?.LastEventTime, CachedProjection?.LastEventType);
 
     /** 存下投影快照。缓存是派生数据: 写不进去只是下次慢一次, 不影响会话本身。 */
     public Task SaveProjectionAsync(ProjectionSnapshot snapshot)
