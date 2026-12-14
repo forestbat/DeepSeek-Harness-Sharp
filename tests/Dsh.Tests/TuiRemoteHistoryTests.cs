@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using Dsh.Boot;
 using Dsh.Agent;
 using Dsh.Core;
@@ -250,6 +251,105 @@ public sealed class TuiRemoteHistoryTests
         Assert.True(verified > 0, "语料里没有量得下去的会话");
         Assert.Equal(picks.Count, verified);
     }
+
+    /**
+     * 活会话在宿主里还有未落盘的尾部: 打开时不能只拿到磁盘上的前缀, 也不能因此打不开。
+     * 落盘批量之外的尾巴与实时流一样属于会话, 缺了它界面就停在旧内容。
+     */
+    [Fact(Timeout = 120_000)]
+    public async Task OpeningALiveSessionWithUnflushedTail_LoadsTheWholeHistory()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await using var fixture = await HarnessHostFixture.CreateAsync("tui-live-tail", cancellationToken);
+        var session = fixture.Environment.Agent.Session;
+        var id = session.Id.Value;
+        AppendTurns(session, 1, 4);
+        await FlushAsync(fixture);
+        var flushed = session.Seq;
+        AppendTurns(session, 5, 6);
+        var total = session.Seq;
+        Assert.True(total > flushed, "precondition: the tail must still be unflushed");
+
+        var client = await fixture.ConnectAsync("tui", cancellationToken);
+        var agent = await RemoteAgent.OpenAsync(
+            fixture.Environment.App.Ctx, client, id, new AgentOptions("test", "test-model"), cancellationToken);
+        try
+        {
+            Assert.Equal(total, agent.Session.Seq);
+            var events = agent.Session.SnapshotEvents();
+            Assert.Equal(total, events.Count);
+            Assert.Equal(
+                Enumerable.Range(0, (int)total).Select(value => (long)value),
+                events.Select(sessionEvent => sessionEvent.Seq));
+        }
+        finally
+        {
+            agent.Dispose();
+        }
+    }
+
+    /**
+     * 翻过/跳过多段前缀之后, TUI 的惰性历史不能把解出来的事件整段留在内存里:
+     * Session 的页缓存只留最近两段, 被挤掉的那一段必须能被回收(与 GUI 的 ReleaseDecoded 同口径)。
+     */
+    [Fact(Timeout = 120_000)]
+    public async Task ReadingPrefixPages_DoesNotRetainDecodedEventsInTheLazyLog()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        await using var fixture = await HarnessHostFixture.CreateAsync("tui-lazy-release", cancellationToken);
+        var session = fixture.Environment.Agent.Session;
+        var id = session.Id.Value;
+        var starts = new List<long>();
+        // 每组写一段就落一次盘: 每组自成一帧, 打开后前缀就有多段可翻。
+        for (var group = 0; group < 4; group += 1)
+        {
+            starts.Add(session.Seq);
+            session.Append(
+                new UserMessagePayload(MessageFactory.CreateUserText($"第 {group} 组")), new SurfaceOp.Append());
+            session.Append(new TurnEndPayload(group + 1, new TurnEndReason.Completed()));
+            await FlushAsync(fixture);
+        }
+
+        var client = await fixture.ConnectAsync("tui", cancellationToken);
+        var agent = await RemoteAgent.OpenAsync(
+            fixture.Environment.App.Ctx, client, id, new AgentOptions("test", "test-model"), cancellationToken);
+        try
+        {
+            var mirror = agent.Session;
+            Assert.True(mirror.ResidentFrom > 0, "precondition: the session must open as a window over the last frame");
+            Assert.True(mirror.ResidentFrom > starts[2], "precondition: the prefix must hold at least three frames");
+            var weak = EventAtAndForget(mirror, starts[0]);
+            _ = mirror.EventAt(starts[1]);
+            _ = mirror.EventAt(starts[2]);
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+
+            Assert.False(weak.IsAlive, "a prefix page evicted from Session must not stay alive in the lazy log");
+        }
+        finally
+        {
+            agent.Dispose();
+        }
+    }
+
+    private static void AppendTurns(Session session, int start, int count)
+    {
+        for (var turn = start; turn < start + count; turn += 1)
+            session.Append(
+                new UserMessagePayload(MessageFactory.CreateUserText($"第 {turn} 轮")), new SurfaceOp.Append());
+    }
+
+    private static async Task FlushAsync(HarnessHostFixture fixture)
+    {
+        var store = fixture.Environment.App.Ctx.Get<SessionStore>(SessionStore.ServiceName)!;
+        foreach (var live in store.List())
+            await store.Flush(live);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference EventAtAndForget(Session session, long seq)
+        => new(session.EventAt(seq) ?? throw new InvalidOperationException($"event #{seq} is not readable"));
 
     /** 会话在宿主里, 本进程只有投影: 与 `TuiRunner` 在客户端形态下搭的是同一套东西。 */
     private static async Task<ChatWindow> OpenChatAsync(

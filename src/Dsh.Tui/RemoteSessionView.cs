@@ -110,10 +110,68 @@ internal sealed class RemoteSessionView : IDisposable
         if (SessionEventLog.TryFromSlices(slices, covered) is not { } log)
             return null;
         var total = head.TotalEventCount;
+        if (covered > total)
+            return null;
+        IReadOnlyList<SessionEvent> ReadPage(long fromSeq)
+        {
+            var events = log.ReadFrom(fromSeq);
+            // Session 的页缓存已经留下刚读的这一段(只留最近两段): 惰性日志不为翻过的每一帧常驻解出来的事件。
+            log.ReleaseDecoded();
+            return events;
+        }
         // 常驻 = 最后一帧: 帧是日志里可解/可校验/可重取的最小单位, 一帧就够铺满一屏; 更早的按段翻页。
         // 不设"常驻多少条"这种策略数 —— 帧有多大由宿主写盘时定, 客户端照单接。
         var residentFrom = log.StartOfLastFrame();
-        return new SessionWindow(residentFrom, total, log.ReadFrom(residentFrom), log.ReadFrom);
+        IReadOnlyList<SessionEvent> resident = ReadPage(residentFrom);
+        if (covered < total)
+        {
+            // 日志字节只覆盖已经落盘的前缀: 还留在落盘批量里的尾巴按序号从活会话补齐, 与实时流接得上。
+            var tail = await FetchRangeAsync(client, sessionId, covered, total - covered, cancellationToken).ConfigureAwait(false);
+            if (tail is null)
+                return null;
+            var joined = new List<SessionEvent>(resident.Count + tail.Count);
+            joined.AddRange(resident);
+            joined.AddRange(tail);
+            resident = joined;
+        }
+        return new SessionWindow(residentFrom, total, resident, ReadPage);
+    }
+
+    /**
+     * 按序号取齐一段事件: 一页可能被宿主的字节预算截断, 按已经拿到哪一条续页。
+     * 取不全返回 null(调用方退回整段事件路径), 不把半段历史当成完整窗口打开。
+     */
+    private static async Task<IReadOnlyList<SessionEvent>?> FetchRangeAsync(
+        RemoteHostClient client,
+        string sessionId,
+        long fromEvent,
+        long count,
+        CancellationToken cancellationToken)
+    {
+        var events = new List<SessionEvent>((int)Math.Min(Math.Max(count, 0), Array.MaxLength));
+        var expected = fromEvent;
+        var end = fromEvent + count;
+        while (expected < end)
+        {
+            var page = await client.GetSessionSnapshotRangeAsync(sessionId, expected, 0, cancellationToken).ConfigureAwait(false);
+            if (page.Events.Count == 0)
+                return null;
+            var before = expected;
+            foreach (var sessionEvent in page.Events)
+            {
+                if (sessionEvent.Seq < expected)
+                    continue;
+                if (sessionEvent.Seq > expected)
+                    return null;
+                events.Add(sessionEvent);
+                expected += 1;
+                if (expected >= end)
+                    break;
+            }
+            if (expected == before || (page.TotalEventCount <= expected && expected < end))
+                return null;
+        }
+        return events;
     }
 
     /**
