@@ -70,7 +70,7 @@ public sealed class MainViewModelTests
         viewModel.Composer.Input = "look at this";
         await viewModel.SubmitCommand.ExecuteAsync(null);
         await GuiTestEnvironment.WaitForAsync(viewModel.Messages,
-            () => viewModel.Messages.Any(message => message.Kind == MessageKind.User),
+            () => viewModel.Messages.Any(message => message.Kind == MessageKind.User && !message.IsQueued),
             () => GuiTestEnvironment.DescribeChatState(viewModel));
 
         Assert.Empty(viewModel.Attachments);
@@ -105,7 +105,7 @@ public sealed class MainViewModelTests
         viewModel.Composer.Input = prompt;
         await viewModel.SubmitCommand.ExecuteAsync(null);
         await GuiTestEnvironment.WaitForAsync(viewModel.Messages,
-            () => viewModel.Messages.Any(message => message.Kind == MessageKind.User),
+            () => viewModel.Messages.Any(message => message.Kind == MessageKind.User && !message.IsQueued),
             () => GuiTestEnvironment.DescribeChatState(viewModel));
         await GuiTestEnvironment.PumpAsync(environment.Agent.WhenIdle());
 
@@ -767,7 +767,7 @@ public sealed class MainViewModelTests
 
             // Host events may arrive before the RPC reply; verify the eventual single rendered user message.
             await GuiTestEnvironment.WaitForAsync(viewModel.Messages,
-                () => viewModel.Messages.Any(message => message.Kind == MessageKind.User),
+                () => viewModel.Messages.Any(message => message.Kind == MessageKind.User && !message.IsQueued),
                 () => GuiTestEnvironment.DescribeChatState(viewModel));
             var rendered = Assert.Single(viewModel.Messages, message => message.Kind == MessageKind.User);
             Assert.Contains("你好", rendered.Text, StringComparison.Ordinal);
