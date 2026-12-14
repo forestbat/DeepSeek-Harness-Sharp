@@ -1,21 +1,19 @@
 namespace Dsh.Software.Catalog;
 
-/** Curated recommended bundle IDs and runtime-command-to-catalog-item resolution. */
+/** Curated recommended bundle IDs (sourced from embedded sets.json) and runtime-command-to-catalog-item resolution. */
 public static class SoftwareCatalogRegistry
 {
     public const string RecommendedBundleId = "dsh-recommended";
 
-    public static IReadOnlyList<string> RecommendedIds { get; } =
-    [
-        "dotnet-sdk",
-        "gh",
-        "ripgrep",
-        "fd",
-        "everything",
-        "jq",
-    ];
+    private static readonly Lazy<IReadOnlyList<string>> RecommendedIdsLazy = new(
+        static () => CatalogLoader.Load().Document.ExpandBundle(RecommendedBundleId),
+        LazyThreadSafetyMode.ExecutionAndPublication);
 
-    private static readonly HashSet<string> RecommendedSet = new(RecommendedIds, StringComparer.OrdinalIgnoreCase);
+    private static readonly Lazy<HashSet<string>> RecommendedSetLazy = new(
+        static () => new HashSet<string>(RecommendedIdsLazy.Value, StringComparer.OrdinalIgnoreCase),
+        LazyThreadSafetyMode.ExecutionAndPublication);
+
+    public static IReadOnlyList<string> RecommendedIds => RecommendedIdsLazy.Value;
 
     private static readonly IReadOnlyDictionary<string, string> CapabilityMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
     {
@@ -51,7 +49,7 @@ public static class SoftwareCatalogRegistry
         ["officecli"] = "officecli",
     };
 
-    public static bool IsRecommended(string id) => RecommendedSet.Contains(id);
+    public static bool IsRecommended(string id) => RecommendedSetLazy.Value.Contains(id);
 
     public static string? TryResolveItemId(string? capabilityOrCommand)
     {

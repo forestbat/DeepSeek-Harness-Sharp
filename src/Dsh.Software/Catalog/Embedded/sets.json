@@ -112,18 +112,6 @@
         "containers",
         "office"
       ]
-    },
-    "user": {
-      "name": "User only",
-      "desc": "User-scope developer tools without elevated privileges",
-      "bundles": [
-        "base",
-        "toolchains",
-        "terminal",
-        "editors",
-        "containers",
-        "office"
-      ]
     }
   }
 }

@@ -42,7 +42,6 @@ public sealed class SoftwareCatalogAndFormatTests : IDisposable
         Assert.Equal(optionalAgents, load.Document.Bundles["ai-agents"].Items);
         var recommendedExpanded = load.Document.ExpandBundle(SoftwareCatalogRegistry.RecommendedBundleId);
         var fullExpanded = load.Document.ExpandBundle("full");
-        var userExpanded = load.Document.ExpandBundle("user");
         foreach (var agentId in optionalAgents)
         {
             Assert.True(load.Document.Tools.TryGetValue(agentId, out var agentTool), $"Expected optional agent '{agentId}'.");
@@ -50,7 +49,6 @@ public sealed class SoftwareCatalogAndFormatTests : IDisposable
             Assert.False(SoftwareCatalogRegistry.IsRecommended(agentId), $"Optional agent '{agentId}' must not be marked recommended.");
             Assert.DoesNotContain(agentId, recommendedExpanded);
             Assert.DoesNotContain(agentId, fullExpanded);
-            Assert.DoesNotContain(agentId, userExpanded);
         }
 
         var officeCli = load.Document.Tools["officecli"];
@@ -59,8 +57,9 @@ public sealed class SoftwareCatalogAndFormatTests : IDisposable
         Assert.False(SoftwareCatalogRegistry.IsRecommended("officecli"));
         Assert.Equal(["officecli"], load.Document.Bundles["office"].Items);
         Assert.Contains("officecli", fullExpanded);
-        Assert.Contains("officecli", userExpanded);
         Assert.DoesNotContain("officecli", recommendedExpanded);
+        Assert.True(load.Document.Bundles.ContainsKey("full"));
+        Assert.False(load.Document.Bundles.ContainsKey("user"));
 
         var brewEntry = Assert.Single(officeCli.Install, e => e.Method == "brew");
         Assert.Equal("officecli", brewEntry.Params["package"].AsString());
