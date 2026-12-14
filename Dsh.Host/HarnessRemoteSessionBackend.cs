@@ -187,12 +187,9 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
             ?? throw new InvalidOperationException($"session storage is unavailable: {sessionId}");
         var slice = persistence.TryReadLogSlice(id, fromEvent, maxEvents)
             ?? throw new InvalidOperationException($"session history is not readable as bytes: {sessionId}");
-        var approvals = runtime.App.Ctx.Get<ApprovalService>(ApprovalService.ServiceName, false);
-        var policy = runtime.Store.Get(id) is { } session
-            ? approvals?.EffectivePolicy(session).ToString()
-            : null;
+        var (policy, total) = ActiveSessionMeta(id, slice.TotalEventCount);
         return new RemoteLogSlice(
-            slice.Bytes, slice.Header, slice.FromSeq, slice.EventCount, slice.TotalEventCount, policy,
+            slice.Bytes, slice.Header, slice.FromSeq, slice.EventCount, total, policy,
             slice.ContentHash);
     }
 
@@ -213,13 +210,18 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
             ?? throw new InvalidOperationException($"session storage is unavailable: {sessionId}");
         var chunk = persistence.TryReadLogChunk(id, fromByte, maxBytes)
             ?? throw new InvalidOperationException($"session history is not readable as byte ranges: {sessionId}");
-        var approvals = runtime.App.Ctx.Get<ApprovalService>(ApprovalService.ServiceName, false);
-        var policy = runtime.Store.Get(id) is { } session
-            ? approvals?.EffectivePolicy(session).ToString()
-            : null;
+        var (policy, total) = ActiveSessionMeta(id, chunk.TotalEventCount);
         return new RemoteLogChunk(
             chunk.Bytes, chunk.Header, chunk.FromByte, chunk.NextByte, chunk.TotalBytes,
-            chunk.FromSeq, chunk.EventCount, chunk.TotalEventCount, chunk.ContentHash, policy);
+            chunk.FromSeq, chunk.EventCount, total, chunk.ContentHash, policy);
+    }
+
+    private (string? Policy, long Total) ActiveSessionMeta(SessionId id, long diskTotal)
+    {
+        var approvals = runtime.App.Ctx.Get<ApprovalService>(ApprovalService.ServiceName, false);
+        return runtime.Store.Get(id) is { } active
+            ? (approvals?.EffectivePolicy(active).ToString(), Math.Max(diskTotal, active.Seq))
+            : (null, diskTotal);
     }
 
     public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken)
