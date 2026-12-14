@@ -737,6 +737,71 @@ public sealed class DatabaseSessionPersistenceTests : IDisposable
         AssertEventsEqual(events, ReadAll(database, session.Header.Id));
     }
 
+    /** 库尾落在 jsonl 帧中间(jsonl 是粗帧): 接缝那一帧要重切成从库尾开始的一段, 不能因为帧起点不等于库尾就同步失败。 */
+    [Fact]
+    public void SyncFromJsonl_AppendsATailWhoseFirstFrameStraddlesTheSeam()
+    {
+        var root = NewRoot();
+        var jsonlRoot = Path.Combine(root, "sessions");
+        var session = BuildSourceSession();
+        var events = session.SnapshotEvents();
+        using var database = Open(root);
+        using (var handle = database.Create(session.Header))
+        {
+            handle.Append([.. events.Take(3)]);
+            handle.Flush();
+        }
+        using (var jsonl = new JsonlSessionPersistence(jsonlRoot))
+        using (var handle = jsonl.Create(session.Header))
+        {
+            // 一次追加写成同一帧: 库尾(3)正好落在这一帧中间, 帧边界接不上库尾
+            handle.Append(events);
+            handle.Flush();
+        }
+        var logPath = JsonlLayout.LogPath(jsonlRoot, session.Header.Cwd, session.Header.Id, JsonlCompression.Zstd);
+        var index = SessionLogIndex.TryLoad(logPath);
+        Assert.NotNull(index);
+        Assert.Contains(index.Frames, frame => frame.FirstSeq < 3 && frame.FirstSeq + frame.EventCount > 3);
+        Assert.Equal(1, database.SyncFrom(jsonlRoot));
+        AssertEventsEqual(events, ReadAll(database, session.Header.Id));
+    }
+
+    /** 恢复时补的 session/end-seed 两侧时刻不同, 但它仍是同一条历史: 接缝算接得上, 尾巴照常接。 */
+    [Fact]
+    public void SyncFromJsonl_AppendsTailAfterAnEndSeedMarkerWhoseTimeDiffers()
+    {
+        var root = NewRoot();
+        var jsonlRoot = Path.Combine(root, "sessions");
+        var header = NewHeader();
+        var turnStart = MakeEvent(new TurnStartPayload(1), 0);
+        var chunk = MakeEvent(new AssistantChunkPayload(1, 1, new StreamChunk.TextDelta(0, "a")), 1);
+        var inDatabase = new[]
+        {
+            turnStart, chunk,
+            MakeEvent(new SessionEndSeedPayload(), 2, time: 1700000000900),
+        };
+        var inJsonl = new[]
+        {
+            turnStart, chunk,
+            MakeEvent(new SessionEndSeedPayload(), 2, time: 1700000000100),
+            MakeEvent(new AssistantChunkPayload(1, 1, new StreamChunk.TextDelta(0, "b")), 3),
+        };
+        using var database = Open(root);
+        using (var handle = database.Create(header))
+        {
+            handle.Append(inDatabase);
+            handle.Flush();
+        }
+        using (var jsonl = new JsonlSessionPersistence(jsonlRoot))
+        using (var handle = jsonl.Create(header))
+        {
+            handle.Append(inJsonl);
+            handle.Flush();
+        }
+        Assert.Equal(1, database.SyncFrom(jsonlRoot));
+        AssertEventsEqual([turnStart, chunk, inDatabase[2], inJsonl[3]], ReadAll(database, header.Id));
+    }
+
     /** 明文 jsonl(没有帧索引)走"读事件 + 同一套切帧规则"这条路, 头部读取也只读开头那一段。 */
     [Fact]
     public void SyncFromJsonl_ImportsAPlainTextLog()
@@ -790,6 +855,15 @@ public sealed class DatabaseSessionPersistenceTests : IDisposable
         using var handle = persistence.Open(id, SessionAccess.Read);
         return handle.Read();
     }
+
+    private static SessionEvent MakeEvent(SessionEventPayload payload, long seq, long? time = null)
+        => new()
+        {
+            Type = payload.Type,
+            Seq = seq,
+            Time = time ?? 1700000000000 + seq,
+            Data = payload,
+        };
 }
 
 

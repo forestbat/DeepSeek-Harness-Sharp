@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Dsh.Core;
 using Dsh.Llm;
 
@@ -116,24 +117,35 @@ public sealed partial class DatabaseSessionPersistence
         return false;
     }
 
+    /**
+     * 同一位置的两条事件是不是同一件事: 时刻可以不同 —— 恢复时补的合成标记(如 `session/end-seed`)
+     * 记的是各自恢复那一刻, 两边本来就不会相等; 其余字段必须一致。
+     */
     private static bool SameEvent(SessionEvent left, SessionEvent right)
-        => JsonSerializer.Serialize(left, DshJson.Options) == JsonSerializer.Serialize(right, DshJson.Options);
+    {
+        var expected = JsonSerializer.SerializeToNode(left, DshJson.Options) as JsonObject;
+        var actual = JsonSerializer.SerializeToNode(right, DshJson.Options) as JsonObject;
+        expected?.Remove("time");
+        actual?.Remove("time");
+        return expected is not null && expected.ToJsonString() == actual?.ToJsonString();
+    }
 
-    /** 尾部帧: 帧边界正好落在库尾就原样搬运, 跨过了接缝就把它解出来重切成从库尾开始的一段。 */
+    /** 尾部帧: 帧边界正好落在库尾就原样搬运; 跨过接缝的那一帧解出来从库尾重切, 之后的帧原样搬。 */
     private List<SessionLogFrames.Frame> JsonlTailFrames(SessionLogFrames frames, long from)
     {
         var count = checked((int)(frames.TotalEventCount - from));
         var tail = frames.ReadFrames(from, count).ToList();
-        if (tail.Count > 0 && tail[0].FirstSeq == from)
+        if (tail.Count == 0 || tail[0].FirstSeq == from)
             return tail;
-        var events = new List<SessionEvent>(count);
-        foreach (var frame in tail)
-            events.AddRange(SessionLogFrameCodec.DecodeFrame(frame.Bytes, from, count));
-        return [.. SessionFrameWriter.Encode(events, PackChunks, WriteBatch.MaxPlaintextBytes, compress: true)
+        var first = tail[0];
+        var reseamed = SessionFrameWriter.Encode(
+                SessionLogFrameCodec.DecodeFrame(first.Bytes, from, checked((int)(first.FirstSeq + first.EventCount - from))),
+                PackChunks, WriteBatch.MaxPlaintextBytes, compress: true)
             .Select(frame => new SessionLogFrames.Frame(frame.FirstSeq, frame.EventCount, frame.Content)
             {
                 MinReplaceStart = frame.MinReplaceStart,
-            })];
+            });
+        return [.. reseamed, .. tail.Skip(1)];
     }
 
     /** 条数没变也要把 jsonl 的头帧同步过来: 改名只重写头帧, 条数一条都不加。 */
