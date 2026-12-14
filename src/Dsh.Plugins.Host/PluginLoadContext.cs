@@ -1,4 +1,6 @@
 using System.Reflection;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Runtime.Loader;
 
 namespace Dsh.Plugins;
@@ -8,6 +10,7 @@ namespace Dsh.Plugins;
 public sealed class PluginLoadContext : AssemblyLoadContext
 {
     private readonly AssemblyDependencyResolver _resolver;
+    private readonly string _pluginPath;
     private readonly bool _mapManagedFiles;
     private SharedAssemblyPool? _pool;
     private HashSet<string> _sharedNames = new(StringComparer.OrdinalIgnoreCase);
@@ -18,6 +21,7 @@ public sealed class PluginLoadContext : AssemblyLoadContext
     internal PluginLoadContext(string pluginPath, string? name, bool mapManagedFiles)
         : base(name ?? $"dsh-plugin:{Path.GetFileNameWithoutExtension(pluginPath)}", isCollectible: true)
     {
+        _pluginPath = Path.GetFullPath(pluginPath);
         _resolver = new AssemblyDependencyResolver(pluginPath);
         _mapManagedFiles = mapManagedFiles;
     }
@@ -25,10 +29,32 @@ public sealed class PluginLoadContext : AssemblyLoadContext
     internal Assembly LoadManagedAssembly(string path)
     {
         if (_mapManagedFiles)
-            return LoadFromAssemblyPath(path);
+        {
+            var assembly = LoadFromAssemblyPath(path);
+            // Verify only the primary plugin artifact so multi-dependency loads do not open every dependency PE file.
+            if (string.Equals(Path.GetFullPath(path), _pluginPath, StringComparison.OrdinalIgnoreCase)
+                && InspectPe(path, readMvid: true).Mvid is { } expected
+                && assembly.ManifestModule.ModuleVersionId != expected)
+                throw new StaleMappedAssemblyException();
+            return assembly;
+        }
         using var source = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         return LoadFromStream(source);
     }
+
+    internal static (bool HasMetadata, Guid? Mvid) InspectPe(string path, bool readMvid = false)
+    {
+        using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        using var image = new PEReader(stream);
+        if (!image.HasMetadata)
+            return (false, null);
+        if (!readMvid)
+            return (true, null);
+        var metadata = image.GetMetadataReader();
+        return (true, metadata.GetGuid(metadata.GetModuleDefinition().Mvid));
+    }
+
+    internal sealed class StaleMappedAssemblyException : Exception;
 
     /** 清单读出后调用:声明共享的依赖名进共享池解析,其余维持目录私有。 */
     internal void ConfigureShared(SharedAssemblyPool? pool, IEnumerable<string> sharedNames)
