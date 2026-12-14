@@ -13,6 +13,7 @@ namespace Dsh.RemoteHost;
  */
 public static class RemoteHostListener
 {
+    private static readonly TimeSpan ConnectionDrainTimeout = TimeSpan.FromSeconds(5);
 
 
     public static async Task ServeLoopbackAsync(
@@ -51,6 +52,8 @@ public static class RemoteHostListener
     {
         var listener = new TcpListener(endpoint);
         listener.Start();
+        HashSet<Task> connections = [];
+        Lock gate = new();
         try
         {
             if (ready is not null)
@@ -67,12 +70,13 @@ public static class RemoteHostListener
                 {
                     break;
                 }
-                _ = ServeExposedConnectionAsync(server, new NetworkStream(client.Client, ownsSocket: true), client, cancellationToken);
+                TrackConnection(connections, gate, ServeExposedConnectionAsync(server, new NetworkStream(client.Client, ownsSocket: true), client, cancellationToken));
             }
         }
         finally
         {
             listener.Stop();
+            await DrainConnectionsAsync(connections, gate).ConfigureAwait(false);
         }
     }
 
@@ -85,7 +89,7 @@ public static class RemoteHostListener
             {
                 await server.ServeAsync(stream, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception error) when (error is IOException or OperationCanceledException or SocketException)
+            catch (Exception error) when (error is IOException or OperationCanceledException or SocketException or ObjectDisposedException)
             {
             }
         }
@@ -97,6 +101,8 @@ public static class RemoteHostListener
         listener.Start();
         var portFile = RemoteHostEndpoint.PortFile(root);
         var temporary = $"{portFile}.{Guid.NewGuid():N}.tmp";
+        HashSet<Task> connections = [];
+        Lock gate = new();
         try
         {
             await File.WriteAllTextAsync(temporary, ((IPEndPoint)listener.LocalEndpoint).Port.ToString(), cancellationToken).ConfigureAwait(false);
@@ -119,7 +125,7 @@ public static class RemoteHostListener
                 }
 
                 // 每条连接独立服务: 一个半开/卡住的连接不能阻塞后续连接。
-                _ = ServeConnectionAsync(server, new NetworkStream(client.Client, ownsSocket: true), client, token, cancellationToken);
+                TrackConnection(connections, gate, ServeConnectionAsync(server, new NetworkStream(client.Client, ownsSocket: true), client, token, cancellationToken));
             }
         }
         finally
@@ -127,6 +133,7 @@ public static class RemoteHostListener
             listener.Stop();
             TryDelete(temporary);
             TryDelete(portFile);
+            await DrainConnectionsAsync(connections, gate).ConfigureAwait(false);
         }
     }
 
@@ -135,6 +142,8 @@ public static class RemoteHostListener
     {
         var socketPath = RemoteHostEndpoint.SocketPath(root);
         using var listener = OwnerOnlyFiles.ListenUnixSocket(socketPath, 8);
+        HashSet<Task> connections = [];
+        Lock gate = new();
         try
         {
             while (!cancellationToken.IsCancellationRequested)
@@ -152,12 +161,49 @@ public static class RemoteHostListener
                 }
 
                 // 每条连接独立服务: 一个半开/卡住的连接不能阻塞后续连接。
-                _ = ServeConnectionAsync(server, new NetworkStream(socket, ownsSocket: true), socket, token, cancellationToken);
+                TrackConnection(connections, gate, ServeConnectionAsync(server, new NetworkStream(socket, ownsSocket: true), socket, token, cancellationToken));
             }
         }
         finally
         {
             TryDelete(socketPath);
+            await DrainConnectionsAsync(connections, gate).ConfigureAwait(false);
+        }
+    }
+
+    private static void TrackConnection(HashSet<Task> active, Lock gate, Task connection)
+    {
+        if (connection.IsCompleted)
+            return;
+        lock (gate)
+            active.Add(connection);
+        _ = connection.ContinueWith(
+            static (completed, state) =>
+            {
+                var (set, sync) = ((HashSet<Task>, Lock))state!;
+                lock (sync)
+                    set.Remove(completed);
+            },
+            (active, gate),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    private static async Task DrainConnectionsAsync(HashSet<Task> active, Lock gate)
+    {
+        Task[] pending;
+        lock (gate)
+            pending = [.. active];
+        if (pending.Length == 0)
+            return;
+        try
+        {
+            await Task.WhenAll(pending).WaitAsync(ConnectionDrainTimeout).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // Connection failures and shutdown timeouts must not mask the listener's cancellation unwind.
         }
     }
 
@@ -175,7 +221,7 @@ public static class RemoteHostListener
                 if (await PresentsTokenAsync(stream, token, cancellationToken).ConfigureAwait(false))
                     await server.ServeAsync(stream, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception error) when (error is IOException or OperationCanceledException or SocketException)
+            catch (Exception error) when (error is IOException or OperationCanceledException or SocketException or ObjectDisposedException)
             {
             }
         }
