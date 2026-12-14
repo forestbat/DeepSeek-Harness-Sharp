@@ -132,6 +132,8 @@ public sealed class ScheduleActivationTests
             }, TestContext.Current.CancellationToken);
 
             await Task.WhenAll(taskA, taskB);
+            idxA.Flush();
+            idxB.Flush();
 
             Assert.Equal(writesPerInstance * 2, idxA.List().Count);
             Assert.Equal(writesPerInstance * 2, idxB.List().Count);
@@ -185,9 +187,9 @@ public sealed class ScheduleActivationTests
             Assert.True(schedules.WakeIndex.IsPersisted);
             Assert.Empty(schedules.WakeIndex.List());
 
-            // Simulate a sibling process writing a due wake entry externally.
-            var externalWriter = new ScheduleWakeIndex(indexPath);
-            externalWriter.Upsert(new ScheduleWakeEntry(agentId, sessionId, dueAt.ToUnixTimeMilliseconds()));
+            // Simulate a sibling process writing a due wake entry externally and coalescing to disk on dispose.
+            using (var externalWriter = new ScheduleWakeIndex(indexPath))
+                externalWriter.Upsert(new ScheduleWakeEntry(agentId, sessionId, dueAt.ToUnixTimeMilliseconds()));
 
             time.Advance(ScheduleWakeIndex.MaxRescanInterval);
 
@@ -207,6 +209,32 @@ public sealed class ScheduleActivationTests
                 woken.Session.SnapshotEvents().Select(e => e.Data).OfType<UserMessagePayload>(),
                 payload => payload.Message.Source is PluginMessageSource { Plugin: ScheduleService.MessagePlugin });
             Assert.Contains("cross process reminder", string.Concat(reminder.Message.Content.OfType<TextBlock>().Select(b => b.Text)));
+        }
+        finally
+        {
+            TempTree.Delete(tempDir);
+        }
+    }
+
+    [Fact]
+    public void ScheduleWakeIndex_CoalescesDirtyMutationsIntoSingleFlush()
+    {
+        var tempDir = TempTree.CreateDirectory("schedule-wake-coalesce");
+        try
+        {
+            var indexPath = Path.Combine(tempDir, "wake-index.json");
+            var time = new FakeTimeProvider(Start);
+            using var index = new ScheduleWakeIndex(indexPath, time);
+
+            index.Upsert(new ScheduleWakeEntry(AgentId.Create("a1"), SessionId.Create("s1"), 1000));
+            index.Upsert(new ScheduleWakeEntry(AgentId.Create("a2"), SessionId.Create("s2"), 2000));
+            Assert.False(File.Exists(indexPath));
+            Assert.Equal(2, index.List().Count);
+
+            time.Advance(TimeSpan.FromMilliseconds(50));
+            Assert.True(File.Exists(indexPath));
+            var reloaded = new ScheduleWakeIndex(indexPath);
+            Assert.Equal(2, reloaded.List().Count);
         }
         finally
         {

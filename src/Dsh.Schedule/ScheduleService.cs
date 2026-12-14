@@ -52,7 +52,7 @@ public sealed class ScheduleService : Service, IDisposable
         _time = time ?? TimeProvider.System;
         var resolvedIndexPath = wakeIndexPath
             ?? (DshPaths.FromContext(ctx) is { } paths ? Path.Combine(paths.Path("schedules"), "wake-index.json") : null);
-        WakeIndex = new ScheduleWakeIndex(resolvedIndexPath);
+        WakeIndex = new ScheduleWakeIndex(resolvedIndexPath, _time);
         _indexTimer = _time.CreateTimer(_ => _ = FireDueIndexAsync(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         var global = new EventOptions { Global = true };
         _subscriptions =
@@ -135,6 +135,7 @@ public sealed class ScheduleService : Service, IDisposable
             _armed.Clear();
         }
         _wakeGate.Dispose();
+        WakeIndex.Dispose();
     }
 
     private static string ValidTitle(string title)
@@ -204,6 +205,7 @@ public sealed class ScheduleService : Service, IDisposable
                 _wakeBackoffs.Remove(agent.Id);
             }
         }
+        WakeIndex.Flush();
         if (keepWakeEntry)
             RearmIndex();
     }
@@ -389,6 +391,7 @@ public sealed class ScheduleService : Service, IDisposable
         }
         finally
         {
+            WakeIndex.Flush();
             RearmIndex();
             try
             {

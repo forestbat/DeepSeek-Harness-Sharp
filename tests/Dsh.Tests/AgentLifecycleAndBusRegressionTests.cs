@@ -1027,6 +1027,8 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
         await Task.WhenAll(
             Task.Run(() => { barrier.SignalAndWait(TestContext.Current.CancellationToken); indexA.Upsert(entryA); }, TestContext.Current.CancellationToken),
             Task.Run(() => { barrier.SignalAndWait(TestContext.Current.CancellationToken); indexB.Upsert(entryB); }, TestContext.Current.CancellationToken));
+        indexA.Flush();
+        indexB.Flush();
 
         var merged = indexA.List();
         Assert.Equal(2, merged.Count);
@@ -1034,6 +1036,7 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
         Assert.Contains(merged, e => e.SessionId == entryB.SessionId);
 
         Assert.True(indexB.Remove(entryA.AgentId, entryA.SessionId));
+        indexB.Flush();
         var afterRemove = indexA.List();
         var remaining = Assert.Single(afterRemove);
         Assert.Equal(entryB.SessionId, remaining.SessionId);
@@ -1141,7 +1144,8 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
             return Task.FromException<IAgent>(new IOException("transient storage lock"));
         }, profileA));
 
-        new ScheduleWakeIndex(wakeIndexPath).Upsert(new ScheduleWakeEntry(transientAgentId, transientSessionId, BaseTime.AddSeconds(10).ToUnixTimeMilliseconds()));
+        using (var initWake = new ScheduleWakeIndex(wakeIndexPath))
+            initWake.Upsert(new ScheduleWakeEntry(transientAgentId, transientSessionId, BaseTime.AddSeconds(10).ToUnixTimeMilliseconds()));
 
         using (var schedulesA = new ScheduleService(ctxA, time, wakeIndexPath))
         {
@@ -1179,7 +1183,8 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
             return Task.FromException<IAgent>(new SessionPersistenceNotFoundException(permSessionId));
         }, profileB));
 
-        new ScheduleWakeIndex(permIndexPath).Upsert(new ScheduleWakeEntry(permAgentId, permSessionId, BaseTime.AddSeconds(5).ToUnixTimeMilliseconds()));
+        using (var permWake = new ScheduleWakeIndex(permIndexPath))
+            permWake.Upsert(new ScheduleWakeEntry(permAgentId, permSessionId, BaseTime.AddSeconds(5).ToUnixTimeMilliseconds()));
         using var schedulesB = new ScheduleService(ctxB, time, permIndexPath);
         time.Advance(TimeSpan.FromSeconds(5));
         var permDeadline = DateTimeOffset.UtcNow + AsyncTimeout;

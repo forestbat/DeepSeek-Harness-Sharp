@@ -10,23 +10,36 @@ public sealed record ScheduleWakeEntry(
     long DueAtMs,
     string? Cwd = null);
 
-/** Caches the earliest due reminder timestamp per agent/session at `<home>/schedules/wake-index.json` while each session's `ScheduleLedger` remains authoritative. */
-public sealed class ScheduleWakeIndex
+/**
+ * Caches the earliest due reminder timestamp per agent/session at `<home>/schedules/wake-index.json` while each session's `ScheduleLedger` remains authoritative.
+ * Mutations mark the index dirty and coalesce disk persistence; callers can flush immediately via `Flush` or `Dispose`.
+ */
+public sealed class ScheduleWakeIndex : IDisposable
 {
     public static readonly TimeSpan MaxRescanInterval = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan CoalesceFlushDelay = TimeSpan.FromMilliseconds(50);
 
     private readonly Lock _gate = new();
     private readonly StampedJsonFile<List<ScheduleWakeEntry>> _file;
+    private readonly ITimer? _flushTimer;
+    private readonly Dictionary<SessionId, ScheduleWakeEntry?> _pending = [];
     private List<ScheduleWakeEntry> _entries = [];
+    private bool _dirty;
+    private bool _disposed;
 
     public bool IsPersisted => _file.IsBacked;
 
-    public ScheduleWakeIndex(string? indexFilePath = null)
+    public ScheduleWakeIndex(string? indexFilePath = null, TimeProvider? time = null)
     {
         _file = new StampedJsonFile<List<ScheduleWakeEntry>>(
             indexFilePath,
             DshScheduleJsonContext.Default.ListScheduleWakeEntry,
             static () => []);
+        if (_file.IsBacked)
+        {
+            var resolvedTime = time ?? TimeProvider.System;
+            _flushTimer = resolvedTime.CreateTimer(_ => Flush(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
         lock (_gate)
             ReloadIfPersistedLocked();
     }
@@ -54,15 +67,7 @@ public sealed class ScheduleWakeIndex
         ArgumentNullException.ThrowIfNull(entry);
         lock (_gate)
         {
-            if ((!_file.IsBacked || _file.MatchesDiskStamp())
-                && _entries.Find(item => item.SessionId == entry.SessionId) == entry)
-            {
-                return;
-            }
-            using var fileLock = _file.AcquireLock();
-            if (fileLock is not null && !_file.MatchesDiskStamp())
-                _entries = _file.ReloadFromDisk();
-
+            ReloadIfPersistedLocked();
             var index = _entries.FindIndex(item => item.SessionId == entry.SessionId);
             if (index >= 0)
             {
@@ -74,7 +79,7 @@ public sealed class ScheduleWakeIndex
             {
                 _entries.Add(entry);
             }
-            PersistLocked();
+            MarkDirtyLocked(entry.SessionId, entry);
         }
     }
 
@@ -82,19 +87,11 @@ public sealed class ScheduleWakeIndex
     {
         lock (_gate)
         {
-            if ((!_file.IsBacked || _file.MatchesDiskStamp())
-                && !_entries.Exists(item => item.AgentId == agentId && item.SessionId == sessionId))
-            {
-                return false;
-            }
-            using var fileLock = _file.AcquireLock();
-            if (fileLock is not null && !_file.MatchesDiskStamp())
-                _entries = _file.ReloadFromDisk();
-
+            ReloadIfPersistedLocked();
             var removed = _entries.RemoveAll(item => item.AgentId == agentId && item.SessionId == sessionId);
             if (removed == 0)
                 return false;
-            PersistLocked();
+            MarkDirtyLocked(sessionId, null);
             return true;
         }
     }
@@ -103,19 +100,11 @@ public sealed class ScheduleWakeIndex
     {
         lock (_gate)
         {
-            if ((!_file.IsBacked || _file.MatchesDiskStamp())
-                && !_entries.Exists(item => item.SessionId == sessionId))
-            {
-                return false;
-            }
-            using var fileLock = _file.AcquireLock();
-            if (fileLock is not null && !_file.MatchesDiskStamp())
-                _entries = _file.ReloadFromDisk();
-
+            ReloadIfPersistedLocked();
             var removed = _entries.RemoveAll(item => item.SessionId == sessionId);
             if (removed == 0)
                 return false;
-            PersistLocked();
+            MarkDirtyLocked(sessionId, null);
             return true;
         }
     }
@@ -143,11 +132,77 @@ public sealed class ScheduleWakeIndex
         }
     }
 
+    /** Flushes any coalesced dirty mutations to disk in one atomic write. */
+    public void Flush()
+    {
+        lock (_gate)
+        {
+            if (!_dirty || !_file.IsBacked)
+                return;
+            var snapshot = new Dictionary<SessionId, ScheduleWakeEntry?>(_pending);
+            _pending.Clear();
+            _dirty = false;
+            try
+            {
+                using var fileLock = _file.AcquireLock();
+                if (fileLock is not null && !_file.MatchesDiskStamp())
+                {
+                    _entries = _file.ReloadFromDisk();
+                    ApplyPendingLocked(snapshot);
+                }
+                PersistLocked();
+            }
+            catch
+            {
+                foreach (var (sessionId, pendingEntry) in snapshot)
+                    _pending.TryAdd(sessionId, pendingEntry);
+                _dirty = true;
+                throw;
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        ITimer? timer;
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            timer = _flushTimer;
+        }
+        timer?.Dispose();
+        Flush();
+    }
+
     private void ReloadIfPersistedLocked()
     {
         var (changed, loaded) = _file.Refresh();
-        if (changed)
-            _entries = loaded;
+        if (!changed)
+            return;
+        _entries = loaded;
+        if (_pending.Count > 0)
+            ApplyPendingLocked(_pending);
+    }
+
+    private void MarkDirtyLocked(SessionId sessionId, ScheduleWakeEntry? entry)
+    {
+        _pending[sessionId] = entry;
+        _dirty = true;
+        if (_disposed || _flushTimer is null)
+            return;
+        _flushTimer.Change(CoalesceFlushDelay, Timeout.InfiniteTimeSpan);
+    }
+
+    private void ApplyPendingLocked(Dictionary<SessionId, ScheduleWakeEntry?> changes)
+    {
+        foreach (var (sessionId, pendingEntry) in changes)
+        {
+            _entries.RemoveAll(item => item.SessionId == sessionId);
+            if (pendingEntry is not null)
+                _entries.Add(pendingEntry);
+        }
     }
 
     private void PersistLocked()
