@@ -23,8 +23,8 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
      * `tool-pairing balance: tool/result ... has no matching tool-call (corrupt surface)`。
      * 折叠本身已经修好(见 `Surface.Plan.None`), 而 v1 写下的那些检查点只能作废重折。
      */
-    private const string SurfaceFoldMagic = "surface-fold";
-    private const int SurfaceFoldVersion = 2;
+    private const string SurfaceFoldMagic = SessionLogFile.SurfaceFoldMagic;
+    private const int SurfaceFoldVersion = SessionLogFile.SurfaceFoldVersion;
     /** 超过这么多节点的表面就不缓存了: 没压过的百万级会话本来就要折一遍, 5MB 的缓存只会拖慢每次落盘。 */
     private const int MaxCachedSurfaceNodes = 32_768;
     private const string ArtifactKind = "jsonl";
@@ -1494,48 +1494,7 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
      * 所以重切前把旁车读出来, 重切后按新长度重写一份。
      */
     private SurfaceFoldSnapshot? ReadSurfaceFold(string path, SessionId id)
-    {
-        var sidecar = SurfaceFoldPath(path);
-        try
-        {
-            if (!File.Exists(sidecar))
-                return null;
-            var bytes = File.ReadAllBytes(sidecar);
-            var scan = ZstdFrames.Scan(bytes);
-            if (scan.Frames.Count < 2 || scan.Damaged.Count > 0 || scan.TornStart is not null)
-                return null;
-            var headerText = Encoding.UTF8.GetString(
-                ZstdFrames.DecompressFrame(bytes, scan.Frames[0].Start,
-                    scan.Frames[0].End - scan.Frames[0].Start, scan.Frames[0].Start)).Trim();
-            var parts = headerText.Split(' ');
-            if (parts.Length != 6 || parts[0] != SurfaceFoldMagic
-                || !long.TryParse(parts[1], CultureInfo.InvariantCulture, out var length)
-                || !long.TryParse(parts[2], CultureInfo.InvariantCulture, out var total)
-                || !int.TryParse(parts[3], CultureInfo.InvariantCulture, out var generation)
-                || !int.TryParse(parts[4], CultureInfo.InvariantCulture, out var count)
-                || !int.TryParse(parts[5], CultureInfo.InvariantCulture, out var version)
-                || version != SurfaceFoldVersion)
-                return null;
-            var plain = new List<byte>();
-            for (var slot = 1; slot < Math.Min(scan.Frames.Count, 2); slot += 1)
-            {
-                var frame = scan.Frames[slot];
-                plain.AddRange(ZstdFrames.DecompressFrame(bytes, frame.Start, frame.End - frame.Start, frame.Start));
-            }
-            var nodes = DecodeSurfaceNodes([.. plain], count);
-            // 第三帧(如果有)是 request/header 与 request/context 的折叠值: 老检查点没有这一帧, 读到就是没有。
-            var (snapshotHeader, snapshotContext) = scan.Frames.Count > 2
-                ? DecodeSurfaceMeta(ZstdFrames.DecompressFrame(bytes,
-                    scan.Frames[2].Start, scan.Frames[2].End - scan.Frames[2].Start, scan.Frames[2].Start))
-                : (null, null);
-            return new SurfaceFoldSnapshot(nodes, length, total, generation, snapshotHeader, snapshotContext);
-        }
-        catch (Exception error) when (error is IOException or FormatException or UnauthorizedAccessException)
-        {
-            _warn?.Invoke($"session \"{id}\": the surface fold cache could not be read ({error.GetType().Name}: {error.Message}); folding the log instead");
-            return null;
-        }
-    }
+        => SessionLogFile.TryReadSurfaceFold(path, message => _warn?.Invoke($"session \"{id}\": {message}"));
 
     /** 存下表面折叠结果: 先写临时文件再原子替换, 写不成就不写(缓存永远只是加速, 不是真相)。 */
     public void SaveSurfaceFold(SessionId id, SurfaceFoldSnapshot fold)
@@ -1560,7 +1519,7 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
             var payloadFrame = ZstdFrames.CompressFrame(EncodeSurfaceNodes(nodes));
             // 尾部那条尾部信息(request/header 与 request/context 的折叠值)自带一帧: 老版本没有这一帧, 读到就是没有。
             var metaFrame = ZstdFrames.CompressFrame(EncodeSurfaceMeta(durable));
-            var sidecar = SurfaceFoldPath(path);
+            var sidecar = SessionLogFile.SurfaceFoldPath(path);
             var temp = $"{sidecar}.{Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant()}.tmp";
             using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
@@ -1576,25 +1535,18 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         }
     }
 
-    private static string SurfaceFoldPath(string logPath) => $"{logPath}.surface";
-
     /** 日志变短(回退/修复)时作废派生缓存: 旧快照描述的是更长的日志。 */
     public void DropSurfaceFold(SessionId id)
     {
         if (FindLog(id) is { } path)
-            File.Delete(SurfaceFoldPath(path));
+            File.Delete(SessionLogFile.SurfaceFoldPath(path));
     }
 
     /** 检查点尾部信息: request/header 与 request/context 的折叠值(没有就是 null)。 */
     private static byte[] EncodeSurfaceMeta(SurfaceFoldSnapshot fold) => SurfaceFoldCodec.EncodeMeta(fold);
 
-    private static (EpochHeader? Header, RequestContextPayload? Context) DecodeSurfaceMeta(byte[] payload)
-        => SurfaceFoldCodec.DecodeMeta(payload);
-
     /** 表面节点序号按差值 varint 存: 相邻序号通常只差几个到几百个(编码与数据库后端共用)。 */
     private static byte[] EncodeSurfaceNodes(IReadOnlyList<long> nodes) => SurfaceFoldCodec.EncodeNodes(nodes);
-
-    private static List<long> DecodeSurfaceNodes(byte[] payload, int count) => SurfaceFoldCodec.DecodeNodes(payload, count);
 
     /**
      * 就地修掉"末尾不属于任何事件"的字节, 返回修完之后的事件条数。

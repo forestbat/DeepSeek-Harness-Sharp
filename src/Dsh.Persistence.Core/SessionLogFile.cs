@@ -1,9 +1,11 @@
+using System.Globalization;
+using System.Text;
 using Dsh.Core;
 
 namespace Dsh.Persistence;
 
 /**
- * 按**路径**读一份会话日志: 帧视图、全量事件、目录枚举。
+ * 按**路径**读一份会话日志: 帧视图、全量事件、目录枚举、折叠检查点旁车。
  *
  * 两个后端都要读 jsonl 日志字节 —— 文件后端就是它自己那份, 数据库后端把现成的日志同步进库(首次全量, 之后每次启动只补变化)。
  * 这些动作只依赖磁盘格式, 不依赖"谁在写", 所以放在格式层: 库插件因此不必引用文件插件。
@@ -16,6 +18,10 @@ public static class SessionLogFile
     /** 读头部时的起始块与上限: 一行头(frames/明文一样)很小, 不为它把整份日志读进内存。 */
     private const int HeaderBlockBytes = 4096;
     private const int MaxHeaderBytes = 1 << 20;
+
+    /** 折叠检查点旁车(`<日志>.surface`)的头标记与版本: 与库的 `surface_fold` 行共用同一种节点编码。 */
+    public const string SurfaceFoldMagic = "surface-fold";
+    public const int SurfaceFoldVersion = 2;
 
     /** 目录里的一份 jsonl 日志文件(只看文件系统, 不读内容)。 */
     public readonly record struct LogFile(string Path, long Length, DateTime WriteTimeUtc);
@@ -266,6 +272,56 @@ public static class SessionLogFile
             if (!ZstdFrames.TryReadFrameLength(buffer.AsSpan(0, filled), out var length))
                 continue;
             return ZstdFrames.DecompressFrame(buffer.AsSpan(0, length), 0);
+        }
+    }
+
+    /** 折叠检查点旁车的路径(`*.surface`): 与日志并排, 记的是"表面折到哪儿"。 */
+    public static string SurfaceFoldPath(string logPath) => $"{logPath}.surface";
+
+    /**
+     * 只读折叠检查点旁车本身, 不校验"还配不配得上这份日志"。
+     *
+     * 文件后端读它当缓存; 数据库后端在同步 jsonl 会话时把它一并搬进 `surface_fold` —— 同一份检查点在两个后端之间
+     * 可以互换(节点编码相同), 于是刚切过去的会话打开时不必把整条历史重折一遍。
+     */
+    public static SurfaceFoldSnapshot? TryReadSurfaceFold(string logPath, Action<string>? warn = null)
+    {
+        var sidecar = SurfaceFoldPath(logPath);
+        try
+        {
+            if (!File.Exists(sidecar))
+                return null;
+            var bytes = File.ReadAllBytes(sidecar);
+            var scan = ZstdFrames.Scan(bytes);
+            if (scan.Frames.Count < 2 || scan.Damaged.Count > 0 || scan.TornStart is not null)
+                return null;
+            var headerText = Encoding.UTF8.GetString(
+                ZstdFrames.DecompressFrame(bytes, scan.Frames[0].Start,
+                    scan.Frames[0].End - scan.Frames[0].Start, scan.Frames[0].Start)).Trim();
+            var parts = headerText.Split(' ');
+            if (parts.Length != 6 || parts[0] != SurfaceFoldMagic
+                || !long.TryParse(parts[1], CultureInfo.InvariantCulture, out var length)
+                || !long.TryParse(parts[2], CultureInfo.InvariantCulture, out var total)
+                || !int.TryParse(parts[3], CultureInfo.InvariantCulture, out var generation)
+                || !int.TryParse(parts[4], CultureInfo.InvariantCulture, out var count)
+                || !int.TryParse(parts[5], CultureInfo.InvariantCulture, out var version)
+                || version != SurfaceFoldVersion)
+                return null;
+            var plain = new List<byte>();
+            var payload = scan.Frames[1];
+            plain.AddRange(ZstdFrames.DecompressFrame(bytes, payload.Start, payload.End - payload.Start, payload.Start));
+            var nodes = SurfaceFoldCodec.DecodeNodes([.. plain], count);
+            // 第三帧(如果有)是 request/header 与 request/context 的折叠值: 老检查点没有这一帧, 读到就是没有。
+            var (snapshotHeader, snapshotContext) = scan.Frames.Count > 2
+                ? SurfaceFoldCodec.DecodeMeta(ZstdFrames.DecompressFrame(bytes,
+                    scan.Frames[2].Start, scan.Frames[2].End - scan.Frames[2].Start, scan.Frames[2].Start))
+                : (null, null);
+            return new SurfaceFoldSnapshot(nodes, length, total, generation, snapshotHeader, snapshotContext);
+        }
+        catch (Exception error) when (error is IOException or FormatException or UnauthorizedAccessException)
+        {
+            warn?.Invoke($"the surface fold cache could not be read ({error.GetType().Name}: {error.Message}); folding the log instead");
+            return null;
         }
     }
 

@@ -206,18 +206,15 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
 
     public long StoredEventCount(SessionId id) => ReadRow(id)?.DurabilitySeq ?? 0;
 
-    /** 从 fromSeq 起交出**一帧**的事件: 会话的前缀页按帧取, 帧是解压与校验的最小单位。 */
+    /**
+     * 窗口前缀的一页条数: 按事件条数分页, 不按帧 —— 库里的帧可能很小(逐次落盘各一帧),
+     * 一帧一页会把折叠变成几千次 SQL 往返, 十几万条的会话打开就要几十秒。
+     */
+    private const int WindowPageEvents = 4096;
+
+    /** 从 fromSeq 起交出一页(至多 WindowPageEvents 条)事件: 会话的前缀页按事件区间取。 */
     private IReadOnlyList<SessionEvent> ReadFramesFrom(SessionId id, long fromSeq)
-    {
-        if (TryReadLogFrames(id) is not { } frames)
-            return [];
-        foreach (var frame in frames.ReadFrames(fromSeq, 1))
-        {
-            if (fromSeq >= frame.FirstSeq && fromSeq < frame.FirstSeq + frame.EventCount)
-                return ReadEvents(id, fromSeq, frame.EventCount);
-        }
-        return [];
-    }
+        => ReadEvents(id, fromSeq, WindowPageEvents);
     internal IReadOnlyList<SessionEvent> ReadEvents(SessionId id, long offset, long? length)
     {
         var row = ReadRow(id);
@@ -323,7 +320,7 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
      * 窗口化打开: 常驻的就是**最后一帧**。
      *
      * 帧是这里最小的可解/可校验单位, 也是"读不出来"的最小单位 —— 所以常驻多少不由"几千条"这种策略数决定,
-     * 而由日志自己的分段决定。前缀的其余部分走 `ReadFramesFrom`, 一次一帧。
+     * 而由日志自己的分段决定。前缀的其余部分走 `ReadFramesFrom`, 一次一页(按事件条数, 不按帧)。
      */
     public SessionWindow? TryOpenWindow(SessionId id)
     {

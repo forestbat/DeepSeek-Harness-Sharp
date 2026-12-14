@@ -15,11 +15,14 @@ namespace Dsh.Persistence.Database;
  */
 public sealed partial class DatabaseSessionPersistence
 {
-    /** 同步记账的键前缀; 值形如 `<长度>:<修改时间 ticks>`。 */
+    /** 同步记账的键前缀; 值形如 `v2:<长度>:<修改时间 ticks>`(版本号一变就整目录重查一遍, 新加的同步动作因此能补到老会话上)。 */
     private const string SyncStatePrefix = "jsonl_sync:";
 
     /** 前缀区间查询的上界: 冒号的下一个字符(`key >= 前缀 AND key < 上界` 正好圈住这一族键)。 */
     private const string SyncStateLimit = "jsonl_sync;";
+
+    /** 记账格式的版本: v2 起把 jsonl 旁的折叠检查点也搬进库(旧的记录因此会重查一次)。 */
+    private const string SyncStampVersion = "v2";
 
     /**
      * 把 jsonl 目录同步进库, 返回有变化的会话数(整份导入 / 接尾巴 / 换头帧)。
@@ -62,12 +65,14 @@ public sealed partial class DatabaseSessionPersistence
             if (row is null)
             {
                 InsertJsonlLog(path, stored, progress);
+                CarrySurfaceFold(stored.Meta.Id, path);
                 SaveSyncState(key, stamp);
                 return true;
             }
             if (IsOpen(stored.Meta.Id))
                 return false;
             var changed = SyncExistingSession(row, ReadJsonlFrames(path, stored), progress);
+            CarrySurfaceFold(stored.Meta.Id, path);
             SaveSyncState(key, stamp);
             return changed;
         }
@@ -216,6 +221,21 @@ public sealed partial class DatabaseSessionPersistence
                 statement => statement.BindText(1, SyncStatePrefix + key)));
     }
 
+    /**
+     * 把 jsonl 日志旁的折叠检查点一并搬进库(两个后端同一份编码): 会话打开时折过的前缀不必重折。
+     *
+     * 只在它比库里那份折得更远时才用; 越界的部分由 `SaveSurfaceFold` 按已落盘条数裁掉。
+     */
+    private void CarrySurfaceFold(SessionId id, string logPath)
+    {
+        if (SessionLogFile.TryReadSurfaceFold(logPath, Warn) is not { } fold)
+            return;
+        if (TryLoadSurfaceFold(id) is { } stored && stored.TotalEvents >= fold.TotalEvents)
+            return;
+        // 旁车记的日志长度是字节数; 库的检查点两格都按事件条数记。
+        SaveSurfaceFold(id, fold with { LogLength = fold.TotalEvents });
+    }
+
     private static string SyncStamp(long length, DateTime writeTimeUtc)
-        => string.Create(CultureInfo.InvariantCulture, $"{length}:{writeTimeUtc.Ticks}");
+        => string.Create(CultureInfo.InvariantCulture, $"{SyncStampVersion}:{length}:{writeTimeUtc.Ticks}");
 }

@@ -802,6 +802,44 @@ public sealed class DatabaseSessionPersistenceTests : IDisposable
         AssertEventsEqual([turnStart, chunk, inDatabase[2], inJsonl[3]], ReadAll(database, header.Id));
     }
 
+    /** 同步时把 jsonl 旁的折叠检查点一并搬进库: 刚切到库后打开大会话不必把整条历史重折一遍。 */
+    [Fact]
+    public void SyncFromJsonl_CarriesTheFoldCheckpointIntoTheDatabase()
+    {
+        var root = NewRoot();
+        var jsonlRoot = Path.Combine(root, "sessions");
+        var imported = BuildSourceSession();
+        var appended = BuildSourceSession();
+        using var database = Open(root);
+        using (var handle = database.Create(appended.Header))
+        {
+            handle.Append([.. appended.SnapshotEvents().Take(3)]);
+            handle.Flush();
+        }
+        using (var jsonl = new JsonlSessionPersistence(jsonlRoot))
+        {
+            using (var handle = jsonl.Create(imported.Header))
+            {
+                handle.Append(imported.SnapshotEvents());
+                handle.Flush();
+            }
+            using (var handle = jsonl.Create(appended.Header))
+            {
+                handle.Append(appended.SnapshotEvents());
+                handle.Flush();
+            }
+            jsonl.SaveSurfaceFold(imported.Header.Id, new SurfaceFoldSnapshot([0L, 2L], 0, 5, 0));
+            jsonl.SaveSurfaceFold(appended.Header.Id, new SurfaceFoldSnapshot([0L, 2L, 4L], 0, 7, 0));
+        }
+        Assert.Equal(2, database.SyncFrom(jsonlRoot));
+        var importedFold = database.TryLoadSurfaceFold(imported.Header.Id);
+        Assert.NotNull(importedFold);
+        Assert.Equal(5, importedFold!.TotalEvents);
+        Assert.Equal([0L, 2L], importedFold.Nodes);
+        Assert.Equal(7, database.TryLoadSurfaceFold(appended.Header.Id)?.TotalEvents);
+        AssertEventsEqual(appended.SnapshotEvents(), ReadAll(database, appended.Header.Id));
+    }
+
     /** 明文 jsonl(没有帧索引)走"读事件 + 同一套切帧规则"这条路, 头部读取也只读开头那一段。 */
     [Fact]
     public void SyncFromJsonl_ImportsAPlainTextLog()

@@ -46,6 +46,19 @@ public static class SessionRestore
     }
 
     /**
+     * 表面已经折到日志末尾时把检查点落一份: 下一次打开只补新事件, 不必把整条历史再折一遍。
+     *
+     * 库后端 15 万条事件的会话在这里折过一次却不落盘, 每次启动都要重折(几十秒);
+     * 两个后端的 `SaveSurfaceFold` 都会把快照按已落盘条数裁一遍(`ClipTo`), 恢复时补的合成事件不会写进检查点。
+     */
+    internal static void SaveFoldCheckpoint(ISessionPersistence persistence, SessionId id, Session session)
+    {
+        if (!session.FoldToEnd() || session.FoldSnapshot() is not { } fold)
+            return;
+        persistence.SaveSurfaceFold(id, fold);
+    }
+
+    /**
      * 整份恢复刚把整条日志折完: 趁现在写一次检查点, 下次冷启动就能走窗口化(读尾窗 + 用检查点),
      * 不必再把整份日志解析一遍。没有检查点就得把整份日志解析一遍, 那是冷启动里最贵的一段。
      *
