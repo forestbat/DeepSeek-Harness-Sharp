@@ -4,7 +4,7 @@ using Dsh.Runtime;
 
 namespace Dsh.Agent;
 
-/** Resolves live or persisted agent identities across execution backends. */
+/** Resolves live agents and persisted agent identities from `SessionLogHeader.AgentId` ownership. */
 public static class AgentTargetResolver
 {
     public static IAgent? ResolveLiveAgent(Context ctx, AgentId? agentId = null, SessionId? sessionId = null)
@@ -33,10 +33,11 @@ public static class AgentTargetResolver
             return byId;
         if (sessionId is not { } sid)
             return null;
-        if (ctx.Get<IAgentDirectoryStore>(IAgentDirectoryStore.ServiceName, false) is { } store)
-            return store.FindBySession(sid);
-        return manager.List().FirstOrDefault(profile =>
-            profile.ActiveSessionId == sid || profile.SessionIds.Contains(sid));
+        var owner = ctx.Get<SessionStore>(SessionStore.ServiceName, false)?.Get(sid)?.Header.AgentId
+            ?? ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false)?.Stat(sid)?.Header.AgentId;
+        if (owner is { } ownerId)
+            return manager.Get(ownerId);
+        return ctx.Get<IAgentDirectoryStore>(IAgentDirectoryStore.ServiceName, false)?.FindBySession(sid);
     }
 }
 

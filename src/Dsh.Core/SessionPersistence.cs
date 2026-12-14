@@ -86,6 +86,7 @@ public interface ISessionPersistence
     long StoredEventCount(SessionId id);
 
     void Rename(SessionId id, string title);
+    void AssignAgent(SessionId id, AgentId agentId) { }
     void Delete(SessionId id);
 
     /**

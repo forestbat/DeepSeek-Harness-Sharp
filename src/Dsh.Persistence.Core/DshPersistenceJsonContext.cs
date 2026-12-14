@@ -9,6 +9,8 @@ namespace Dsh.Persistence;
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(AgentProfile))]
 [JsonSerializable(typeof(List<AgentProfile>))]
+[JsonSerializable(typeof(PersistedAgentProfile))]
+[JsonSerializable(typeof(List<PersistedAgentProfile>))]
 [JsonSerializable(typeof(AgentEnvelope))]
 [JsonSerializable(typeof(List<AgentEnvelope>))]
 [JsonSerializable(typeof(AgentId))]

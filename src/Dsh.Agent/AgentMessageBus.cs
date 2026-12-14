@@ -455,14 +455,14 @@ public sealed class AgentMessageBus : Service, IAgentMessageBus, IDisposable
 
     private AgentId? ResolveIndexedSessionOwner(SessionId sessionId)
     {
+        if (Ctx.Get<SessionStore>(SessionStore.ServiceName, false)?.Get(sessionId)?.Header.AgentId is { } liveOwner)
+            return liveOwner;
+        if (Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false)?.Stat(sessionId)?.Header.AgentId is { } persistedOwner)
+            return persistedOwner;
         if (Ctx.Get<IAgentDirectoryStore>(IAgentDirectoryStore.ServiceName, false) is { } directory)
             return directory.FindBySession(sessionId)?.AgentId;
         var manager = Ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, false);
-        if (manager is PersistentAgentManager concrete)
-            return concrete.FindBySession(sessionId)?.AgentId;
-        return manager?.List()
-            .FirstOrDefault(profile => profile.ActiveSessionId == sessionId || profile.SessionIds.Contains(sessionId))
-            ?.AgentId;
+        return manager is PersistentAgentManager concrete ? concrete.FindBySession(sessionId)?.AgentId : null;
     }
 
     private MessageId DeliverToLiveAgent(IAgent target, AgentEnvelope envelope, AgentDeliveryStatus status)

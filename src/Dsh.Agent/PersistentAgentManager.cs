@@ -13,6 +13,7 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
     private readonly Lock _fallbackGate = new();
     private readonly Dictionary<AgentId, AgentProfile> _fallbackProfiles = [];
     private readonly ConcurrentDictionary<AgentId, SemaphoreSlim> _agentLocks = [];
+    private readonly ConcurrentDictionary<AgentId, SessionId> _activeSessions = [];
     private readonly ConcurrentDictionary<AgentId, byte> _suspending = [];
     private readonly Func<bool> _disposeSubscription;
 
@@ -39,13 +40,11 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var agents = Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false);
         var state = AgentLifecycleState.Suspended;
-        List<SessionId> sessionIds = [];
-        SessionId? activeSessionId = null;
 
         if (registration.InitialSessionId is { } initialSessionId)
         {
-            activeSessionId = initialSessionId;
-            sessionIds.Add(initialSessionId);
+            AssignSessionOwner(agentId, initialSessionId);
+            _activeSessions[agentId] = initialSessionId;
             if (agents?.Get(initialSessionId) is { } live)
             {
                 state = live.Status == AgentStatus.Running
@@ -54,34 +53,40 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
             }
         }
 
-        var profile = BuildProfile(registration, agentId, activeSessionId, sessionIds, state, now);
+        var profile = BuildProfile(registration, agentId, state, now);
         SaveProfile(profile);
-        return Task.FromResult(profile);
+        return Task.FromResult(Get(agentId) ?? EnrichProfile(profile));
     }
 
     public AgentProfile? Get(AgentId id)
     {
         if (Ctx.Get<IAgentDirectoryStore>(IAgentDirectoryStore.ServiceName, false) is { } store)
-            return store.Get(id);
+            return store.Get(id) is { } stored ? ApplyActiveOverride(stored) : null;
+        AgentProfile? fallback;
         lock (_fallbackGate)
-            return _fallbackProfiles.GetValueOrDefault(id);
+            fallback = _fallbackProfiles.GetValueOrDefault(id);
+        return fallback is null ? null : EnrichProfile(fallback);
     }
 
     internal AgentProfile? FindBySession(SessionId sessionId)
     {
+        var owner = Ctx.Get<SessionStore>(SessionStore.ServiceName, false)?.Get(sessionId)?.Header.AgentId
+            ?? Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false)?.Stat(sessionId)?.Header.AgentId;
+        if (owner is { } agentId)
+            return Get(agentId);
         if (Ctx.Get<IAgentDirectoryStore>(IAgentDirectoryStore.ServiceName, false) is { } store)
-            return store.FindBySession(sessionId);
-        lock (_fallbackGate)
-            return _fallbackProfiles.Values.FirstOrDefault(profile =>
-                profile.ActiveSessionId == sessionId || profile.SessionIds.Contains(sessionId));
+            return store.FindBySession(sessionId) is { } found ? ApplyActiveOverride(found) : null;
+        return null;
     }
 
     public IReadOnlyList<AgentProfile> List()
     {
         if (Ctx.Get<IAgentDirectoryStore>(IAgentDirectoryStore.ServiceName, false) is { } store)
-            return store.List();
+            return [.. store.List().Select(ApplyActiveOverride)];
+        List<AgentProfile> snapshots;
         lock (_fallbackGate)
-            return [.. _fallbackProfiles.Values.OrderBy(profile => profile.CreatedAt)];
+            snapshots = [.. _fallbackProfiles.Values.OrderBy(profile => profile.CreatedAt)];
+        return [.. snapshots.Select(EnrichProfile)];
     }
 
     public async Task<AgentExecutionSnapshot> SpawnAsync(
@@ -227,7 +232,8 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
                 cancellationToken).ConfigureAwait(false);
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             var state = woken.Status == AgentStatus.Running ? AgentLifecycleState.Active : AgentLifecycleState.Idle;
-            createdProfile = BuildProfile(registration, agentId, woken.Id, [woken.Id], state, now);
+            _activeSessions[agentId] = woken.Id;
+            createdProfile = BuildProfile(registration, agentId, state, now);
             SaveProfile(createdProfile);
         }
         finally
@@ -341,8 +347,6 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
     private static AgentProfile BuildProfile(
         AgentProfileRegistration registration,
         AgentId agentId,
-        SessionId? activeSessionId,
-        List<SessionId> sessionIds,
         AgentLifecycleState state,
         long timestamp)
         => new(
@@ -350,8 +354,8 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
             registration.Name,
             registration.Description,
             registration.BackendKind,
-            activeSessionId,
-            sessionIds,
+            ActiveSessionId: null,
+            SessionIds: [],
             state,
             registration.TargetMachine,
             registration.TargetUri,
@@ -434,9 +438,8 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
         {
             var profile = Get(id)
                 ?? throw new InvalidOperationException($"agent profile \"{id}\" not found");
-            List<SessionId> sessions = [.. profile.SessionIds];
-            if (!sessions.Contains(sessionId))
-                sessions.Add(sessionId);
+            AssignSessionOwner(id, sessionId);
+            _activeSessions[id] = sessionId;
 
             var agents = Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false);
             var live = agents?.Get(sessionId);
@@ -444,15 +447,15 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
                 ? (live.Status == AgentStatus.Running ? AgentLifecycleState.Active : AgentLifecycleState.Idle)
                 : profile.State;
 
-            var updated = profile with
+            if (profile.State != nextState)
             {
-                ActiveSessionId = sessionId,
-                SessionIds = sessions,
-                State = nextState,
-                UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-            };
-            SaveProfile(updated);
-            return updated;
+                SaveProfile(profile with
+                {
+                    State = nextState,
+                    UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                });
+            }
+            return Get(id)!;
         }
         finally
         {
@@ -503,7 +506,10 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
         {
             gate.Release();
             if (deleted)
+            {
+                _activeSessions.TryRemove(id, out _);
                 _agentLocks.TryRemove(id, out _);
+            }
         }
     }
 
@@ -583,29 +589,74 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
         bool preserveExistingActive = false,
         AgentRegistry? agents = null)
     {
-        var hasNewSession = !profile.SessionIds.Contains(agent.Id);
-        var activeSessionId = preserveExistingActive
-            ? profile.ActiveSessionId ?? agent.Id
-            : agent.Id;
+        if (!preserveExistingActive || !_activeSessions.ContainsKey(profile.AgentId))
+            _activeSessions[profile.AgentId] = agent.Id;
         var isRunning = agents is not null
             ? agents.ListByAgent(profile.AgentId).Any(live => live.Status == AgentStatus.Running)
             : agent.Status == AgentStatus.Running;
         var nextState = isRunning ? AgentLifecycleState.Active : AgentLifecycleState.Idle;
-        if (!hasNewSession && profile.ActiveSessionId == activeSessionId && profile.State == nextState)
-            return profile;
+        if (profile.State == nextState)
+            return ApplyActiveOverride(profile);
 
-        List<SessionId> sessions = [.. profile.SessionIds];
-        if (hasNewSession)
-            sessions.Add(agent.Id);
         var updated = profile with
         {
-            ActiveSessionId = activeSessionId,
-            SessionIds = sessions,
             State = nextState,
             UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
         };
         SaveProfile(updated);
-        return updated;
+        return Get(profile.AgentId) ?? ApplyActiveOverride(updated);
+    }
+
+    private void AssignSessionOwner(AgentId id, SessionId sessionId)
+    {
+        Ctx.Get<SessionStore>(SessionStore.ServiceName, false)?.Get(sessionId)?.AssignAgent(id);
+        Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false)?.AssignAgent(sessionId, id);
+    }
+
+    private AgentProfile EnrichProfile(AgentProfile profile)
+    {
+        var headers = new Dictionary<SessionId, long>();
+        if (Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false) is { } persistence)
+        {
+            foreach (var snapshot in persistence.List())
+            {
+                if (snapshot.Header.AgentId == profile.AgentId)
+                    headers[snapshot.Header.Id] = snapshot.Header.CreatedAt;
+            }
+        }
+        if (Ctx.Get<SessionStore>(SessionStore.ServiceName, false) is { } sessions)
+        {
+            foreach (var session in sessions.List())
+            {
+                if (session.Header.AgentId == profile.AgentId)
+                    headers[session.Id] = session.Header.CreatedAt;
+            }
+        }
+        var sessionIds = headers
+            .OrderBy(pair => pair.Value)
+            .ThenBy(pair => pair.Key.Value, StringComparer.Ordinal)
+            .Select(pair => pair.Key)
+            .ToList();
+        var enriched = profile with
+        {
+            SessionIds = sessionIds,
+            ActiveSessionId = sessionIds.Count > 0 ? sessionIds[^1] : null,
+        };
+        return ApplyActiveOverride(enriched);
+    }
+
+    private AgentProfile ApplyActiveOverride(AgentProfile profile)
+    {
+        if (!_activeSessions.TryGetValue(profile.AgentId, out var activeSessionId))
+            return profile;
+        if (profile.SessionIds.Contains(activeSessionId)
+            || Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false)?.Get(activeSessionId)?.AgentId == profile.AgentId
+            || Ctx.Get<SessionStore>(SessionStore.ServiceName, false)?.Get(activeSessionId)?.Header.AgentId == profile.AgentId
+            || Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false)?.Stat(activeSessionId)?.Header.AgentId == profile.AgentId)
+        {
+            return profile with { ActiveSessionId = activeSessionId };
+        }
+        return profile;
     }
 
     private void OnAgentDisposed(AgentDisposedNotification notification)

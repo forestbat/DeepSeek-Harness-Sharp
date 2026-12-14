@@ -1600,36 +1600,33 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
     }
 
     [Fact]
-    public void B3_JsonAgentProfileStore_FindBySession_ReturnsOwnerAcrossUpdatesAndDelete()
+    public async Task B3_JsonAgentProfileStore_FindBySession_DerivesOwnershipFromSessionHeader()
     {
-        var agentsRoot = Path.Combine(_root, "b3-find-by-session");
-        var store1 = new JsonAgentProfileStore(new Context(), agentsRoot);
-        var idA = AgentId.Create("agent-a");
-        var idB = AgentId.Create("agent-b");
-        var sA1 = SessionId.Create("sess-a-1");
-        var sA2 = SessionId.Create("sess-a-2");
-        var sA3 = SessionId.Create("sess-a-3");
-        var sB1 = SessionId.Create("sess-b-1");
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = new V050AgentRuntimeHarness(_root);
+        var profileA = await harness.Manager.CreateAsync(new AgentProfileRegistration("A", Cwd: harness.WorkspaceDir), ct);
+        var profileB = await harness.Manager.CreateAsync(new AgentProfileRegistration("B", Cwd: harness.WorkspaceDir), ct);
+        var sA1 = (await harness.Agents.Create(new CreateAgentOptions(Cwd: harness.WorkspaceDir, AgentId: profileA.AgentId), ct)).Agent.Id;
+        var sA2 = (await harness.Agents.Create(new CreateAgentOptions(Cwd: harness.WorkspaceDir, AgentId: profileA.AgentId), ct)).Agent.Id;
+        var sB1 = (await harness.Agents.Create(new CreateAgentOptions(Cwd: harness.WorkspaceDir, AgentId: profileB.AgentId), ct)).Agent.Id;
 
-        store1.Save(new AgentProfile(idA, "A", null, AgentBackendKind.Local, sA1, [sA1, sA2], AgentLifecycleState.Idle, CreatedAt: 1, UpdatedAt: 1));
-        store1.Save(new AgentProfile(idB, "B", null, AgentBackendKind.Local, sB1, [sB1], AgentLifecycleState.Suspended, CreatedAt: 2, UpdatedAt: 2));
+        Assert.Equal(profileA.AgentId, harness.ProfileStore.FindBySession(sA1)?.AgentId);
+        Assert.Equal(profileA.AgentId, harness.ProfileStore.FindBySession(sA2)?.AgentId);
+        Assert.Equal(profileB.AgentId, harness.ProfileStore.FindBySession(sB1)?.AgentId);
+        Assert.Null(harness.ProfileStore.FindBySession(SessionId.Create("missing")));
 
-        Assert.Equal(idA, store1.FindBySession(sA1)?.AgentId);
-        Assert.Equal(idA, store1.FindBySession(sA2)?.AgentId);
-        Assert.Equal(idB, store1.FindBySession(sB1)?.AgentId);
-        Assert.Null(store1.FindBySession(SessionId.Create("missing")));
+        // profiles.json must never persist dual-written sessionIds or activeSessionId.
+        var profilesJson = await File.ReadAllTextAsync(Path.Combine(harness.Paths.Path("agents"), "profiles.json"), ct);
+        Assert.DoesNotContain("sessionIds", profilesJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("activeSessionId", profilesJson, StringComparison.Ordinal);
 
-        var store2 = new JsonAgentProfileStore(new Context(), agentsRoot);
-        Assert.Equal(idA, store2.FindBySession(sA2)?.AgentId);
+        // Reassigning session ownership updates SessionLogHeader.AgentId and derived queries reflect it.
+        await harness.Manager.AttachSessionAsync(profileB.AgentId, sA1, ct);
+        Assert.Equal(profileB.AgentId, harness.ProfileStore.FindBySession(sA1)?.AgentId);
+        Assert.Equal([sA2], harness.ProfileStore.Get(profileA.AgentId)!.SessionIds);
 
-        // Updating profile session membership updates session index on disk and reloads cleanly.
-        store1.Save(new AgentProfile(idA, "A", null, AgentBackendKind.Local, sA3, [sA2, sA3], AgentLifecycleState.Idle, CreatedAt: 1, UpdatedAt: 3));
-        Assert.Null(store2.FindBySession(sA1));
-        Assert.Equal(idA, store2.FindBySession(sA3)?.AgentId);
-
-        Assert.True(store1.Delete(idA));
-        Assert.Null(store2.FindBySession(sA2));
-        Assert.Null(store2.FindBySession(sA3));
-        Assert.Equal(idB, store2.FindBySession(sB1)?.AgentId);
+        Assert.True(harness.ProfileStore.Delete(profileA.AgentId));
+        Assert.Null(harness.ProfileStore.FindBySession(sA2));
+        Assert.Equal(profileB.AgentId, harness.ProfileStore.FindBySession(sB1)?.AgentId);
     }
 }

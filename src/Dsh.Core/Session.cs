@@ -654,6 +654,13 @@ public sealed class Session
             return new SurfaceSnapshot([.. _surfaceManager.Nodes], _surfaceManager.ReplaceGeneration);
     }
 
+    public void AssignAgent(AgentId agentId)
+    {
+        if (Header.AgentId == agentId)
+            return;
+        Header = Header with { AgentId = agentId };
+    }
+
     public void Rename(string title)
     {
         Header = Header with { Title = title };
