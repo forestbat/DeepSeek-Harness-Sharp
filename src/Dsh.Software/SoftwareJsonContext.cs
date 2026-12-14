@@ -12,7 +12,6 @@ namespace Dsh.Software;
 [JsonSerializable(typeof(SoftwareSkippedItem))]
 [JsonSerializable(typeof(SoftwareLowSpace))]
 [JsonSerializable(typeof(SoftwareDoctor))]
-[JsonSerializable(typeof(SoftwareCatalogSummary))]
 [JsonSerializable(typeof(SoftwareExplain))]
 [JsonSerializable(typeof(SoftwareRunEvent))]
 [JsonSerializable(typeof(SoftwareRunSummary))]

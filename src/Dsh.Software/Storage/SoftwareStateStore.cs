@@ -28,8 +28,7 @@ public sealed record RunRecord(
     long StartedAt,
     long? FinishedAt,
     IReadOnlyList<UnitRecord> Units,
-    IReadOnlyDictionary<string, UnitRecord> ById,
-    bool Unrecorded = false);
+    IReadOnlyDictionary<string, UnitRecord> ById);
 
 public sealed class SoftwareState
 {
@@ -77,7 +76,7 @@ public sealed class SoftwareStateStore(string stateDir)
     public string LogsDir => Path.Combine(stateDir, "logs");
     public string RunLockPath => Path.Combine(stateDir, "run.lock");
 
-    public IDisposable AcquireRunLock(string runId)
+    public IDisposable AcquireRunLock()
     {
         OwnerOnlyFiles.EnsureDirectory(stateDir);
         FileStream lockStream;
@@ -89,7 +88,7 @@ public sealed class SoftwareStateStore(string stateDir)
         {
             throw new InvalidOperationException("Another software operation is already running for this host.", error);
         }
-        return new RunLockHandle(lockStream, runId);
+        return new RunLockHandle(lockStream);
     }
 
     public SoftwareState LoadState()
@@ -213,9 +212,6 @@ public sealed class SoftwareStateStore(string stateDir)
         }
     }
 
-    public string UnitLogPath(string runId, string unitId)
-        => Path.Combine(LogsDir, runId, $"{unitId}.log");
-
     private static void AddRange(HashSet<string> target, List<string>? values)
     {
         if (values is null)
@@ -224,7 +220,7 @@ public sealed class SoftwareStateStore(string stateDir)
             target.Add(value);
     }
 
-    private sealed class RunLockHandle(FileStream stream, string runId) : IDisposable
+    private sealed class RunLockHandle(FileStream stream) : IDisposable
     {
         private int _disposed;
 
@@ -235,7 +231,6 @@ public sealed class SoftwareStateStore(string stateDir)
             try
             {
                 stream.Dispose();
-                _ = runId;
             }
             catch (IOException)
             {

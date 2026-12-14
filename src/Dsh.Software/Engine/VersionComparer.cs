@@ -44,14 +44,6 @@ public static class VersionComparer
         };
     }
 
-    public static PackageVersionScheme SchemeForMethod(string? via) => via switch
-    {
-        "apt" => PackageVersionScheme.Dpkg,
-        "dnf" or "zypper" => PackageVersionScheme.Rpm,
-        "pacman" => PackageVersionScheme.Pacman,
-        _ => PackageVersionScheme.Generic,
-    };
-
     private static bool TryParseNumericParts(string? raw, out List<long> parts)
     {
         parts = [];

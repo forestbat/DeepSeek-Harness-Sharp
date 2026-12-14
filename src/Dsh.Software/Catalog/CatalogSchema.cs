@@ -31,9 +31,7 @@ public sealed record DetectSpec(
 
 public sealed record ShellSpec(
     IReadOnlyList<string> Path,
-    IReadOnlyDictionary<string, string> Env,
-    IReadOnlyDictionary<string, string> Alias,
-    IReadOnlyDictionary<string, string> Init);
+    IReadOnlyDictionary<string, string> Env);
 
 public sealed record MethodSpec(
     string? Desc,
@@ -78,7 +76,6 @@ public sealed record BundleSpec(
 
 public sealed record CatalogDocument(
     int Schema,
-    string? MinEngineVersion,
     EnvSettings Env,
     IReadOnlyDictionary<string, MethodSpec> Methods,
     IReadOnlyDictionary<string, ToolSpec> Tools,
@@ -118,34 +115,8 @@ public sealed record CatalogDocument(
 
     public string PrimaryBin(string id, ToolSpec tool)
         => tool.Bin ?? (tool.Bins.Count > 0 ? tool.Bins[0] : id);
-
-    public IReadOnlyList<string> Reaches(string id)
-    {
-        HashSet<string> visited = new(StringComparer.Ordinal);
-        void Walk(string current)
-        {
-            if (!visited.Add(current))
-                return;
-            if (Tools.TryGetValue(current, out var tool))
-            {
-                foreach (var dep in tool.Depends)
-                    Walk(dep);
-                foreach (var entry in tool.Install)
-                {
-                    foreach (var dep in entry.Depends)
-                        Walk(dep);
-                }
-            }
-        }
-        Walk(id);
-        visited.Remove(id);
-        return [.. visited];
-    }
 }
-
-public sealed record CatalogLayer(string SourceName, string OriginKind);
 
 public sealed record CatalogLoadResult(
     CatalogDocument Document,
-    IReadOnlyList<CatalogLayer> Layers,
     IReadOnlyList<string> Warnings);

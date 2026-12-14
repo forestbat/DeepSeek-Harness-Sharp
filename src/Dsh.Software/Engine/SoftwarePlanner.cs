@@ -18,7 +18,6 @@ public sealed record ChosenToolRoute(
     IReadOnlyList<SoftwarePlanStep> UpdateSteps,
     QuerySpec? InstalledQuery,
     QuerySpec? LatestQuery,
-    bool HasLatestOverride,
     string RouteId);
 
 public sealed record RouteSelectionResult(ChosenToolRoute? Chosen, string? Reason);
@@ -335,7 +334,7 @@ public static class SoftwarePlanner
                         new ChosenToolRoute(
                             index, via, scopeStr, entryKey, mergedDeps, lanes,
                             installSteps, updateSteps, installedQuery, latestQuery,
-                            entry.Latest is not null, routeId),
+                            routeId),
                         null);
                 }
                 catch (TemplateVariantException error)

@@ -39,14 +39,6 @@ public static partial class SoftwareStatusProbe
     [GeneratedRegex(@"(\d+\.\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.-]+)?)")]
     private static partial Regex DefaultVersionRegex();
 
-    public static readonly IReadOnlySet<string> PackageMethods = new HashSet<string>(StringComparer.Ordinal)
-    {
-        "apt",
-        "dnf",
-        "pacman",
-        "zypper",
-    };
-
     public static async Task<IReadOnlyList<SoftwareItemStatus>> ProbeSnapshotAsync(
         CatalogDocument catalog,
         SoftwareState state,
@@ -99,7 +91,7 @@ public static partial class SoftwareStatusProbe
             var effectiveVersion = methodVersion ?? detect.Version;
             var latest = latestResults.GetValueOrDefault(id);
             var (ownership, ownershipRoute) = ClassifyOwnership(id, state, detect.Present, detect.Path, methodVersion is not null, route.Chosen, facts);
-            var isOutdated = detect.Present && IsVersionOutdated(effectiveVersion, latest?.Version, route.Chosen?.Via, route.Chosen?.HasLatestOverride == true);
+            var isOutdated = detect.Present && IsVersionOutdated(effectiveVersion, latest?.Version);
             var label = ClassifyToolLabel(id, tool, state, facts, detect.Present, isOutdated, route);
 
             statuses.Add(new SoftwareItemStatus(
@@ -493,14 +485,10 @@ public static partial class SoftwareStatusProbe
         return ("external", null);
     }
 
-    private static bool IsVersionOutdated(string? installed, string? latest, string? via, bool hasLatestOverride)
-    {
-        if (string.IsNullOrWhiteSpace(installed) || string.IsNullOrWhiteSpace(latest))
-            return false;
-        if (!hasLatestOverride && via is not null && PackageMethods.Contains(via))
-            return VersionComparer.IsNewerPackage(installed, latest, VersionComparer.SchemeForMethod(via));
-        return VersionComparer.IsNewer(installed, latest);
-    }
+    private static bool IsVersionOutdated(string? installed, string? latest)
+        => !string.IsNullOrWhiteSpace(installed) &&
+           !string.IsNullOrWhiteSpace(latest) &&
+           VersionComparer.IsNewer(installed, latest);
 
     private static string ClassifyToolLabel(
         string id,

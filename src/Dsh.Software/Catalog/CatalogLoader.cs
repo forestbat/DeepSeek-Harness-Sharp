@@ -40,18 +40,15 @@ public static class CatalogLoader
         List<string> warnings = [];
         var merged = MergeLayer(sources, "custom", warnings);
         var document = ParseDocument(merged);
-        List<CatalogLayer> layers = [.. sources.Select(source => new CatalogLayer(source.Name, "custom"))];
-        return new CatalogLoadResult(document, layers, warnings);
+        return new CatalogLoadResult(document, warnings);
     }
 
     private static CatalogLoadResult LoadEmbeddedOnly() => LoadUncached([], []);
 
     private static CatalogLoadResult LoadUncached(List<string> overlayFiles, List<string> warnings)
     {
-        List<CatalogLayer> layers = [];
         var embedded = ReadEmbeddedSources();
         var merged = MergeLayer(embedded, "embedded", warnings);
-        layers.AddRange(embedded.Select(source => new CatalogLayer(source.Name, "embedded")));
 
         if (overlayFiles.Count > 0)
         {
@@ -61,10 +58,9 @@ public static class CatalogLoader
 
             var overlayMap = MergeLayer(overlays, "overlay", warnings, merged);
             merged = SoftwareCatalogParser.MergeMaps(merged, overlayMap);
-            layers.AddRange(overlays.Select(source => new CatalogLayer(source.Name, "overlay")));
         }
 
-        return new CatalogLoadResult(ParseDocument(merged), layers, warnings);
+        return new CatalogLoadResult(ParseDocument(merged), warnings);
     }
 
     private static List<string> DiscoverOverlayFiles(
@@ -237,7 +233,6 @@ public static class CatalogLoader
     public static CatalogDocument ParseDocument(CatalogMapValue root)
     {
         var schema = root.Entries.TryGetValue("schema", out var schemaVal) ? (int)(schemaVal.AsInt() ?? SupportedSchema) : SupportedSchema;
-        var minVersion = root.Entries.TryGetValue("min_engine", out var minVal) ? minVal.AsString() : null;
         var env = root.Entries.TryGetValue("env", out var envVal) && envVal is CatalogMapValue envMap
             ? ParseEnv(envMap)
             : new EnvSettings([], [], new BinDirs());
@@ -246,7 +241,7 @@ public static class CatalogLoader
         var tools = ParseSection(root, "tools", ParseTool);
         var bundles = ParseSection(root, "bundles", ParseBundle);
 
-        return new CatalogDocument(schema, minVersion, env, methods, tools, bundles);
+        return new CatalogDocument(schema, env, methods, tools, bundles);
     }
 
     private static Dictionary<string, T> ParseSection<T>(CatalogMapValue root, string key, Func<CatalogMapValue, T> parser)
@@ -368,9 +363,7 @@ public static class CatalogLoader
             return null;
         return new ShellSpec(
             Path: ReadStringList(sub, "path"),
-            Env: ReadStringMap(sub, "env"),
-            Alias: ReadStringMap(sub, "alias"),
-            Init: ReadStringMap(sub, "init"));
+            Env: ReadStringMap(sub, "env"));
     }
 
     private static ScopeSpec? ParseScope(string? raw) => raw switch

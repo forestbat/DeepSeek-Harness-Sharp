@@ -42,8 +42,6 @@ public sealed record SoftwareItemStatus(
 public sealed record SoftwarePlanStep(
     string Label,
     string? Cmd = null,
-    string? CheckCmd = null,
-    string? StepKey = null,
     NativeStepSpec? NativeApply = null);
 
 public sealed record SoftwarePlanUnit(
@@ -94,20 +92,6 @@ public sealed record SoftwareDoctor(
     IReadOnlyList<string> Warnings,
     string StateDir,
     string ConfigDir);
-
-public sealed record SoftwareCatalogItem(
-    string? Desc = null,
-    string? Category = null);
-
-public sealed record SoftwareCatalogBundle(
-    string? Name = null,
-    string? Desc = null,
-    IReadOnlyList<string>? Items = null,
-    IReadOnlyList<string>? Bundles = null);
-
-public sealed record SoftwareCatalogSummary(
-    IReadOnlyDictionary<string, SoftwareCatalogItem>? Tools = null,
-    IReadOnlyDictionary<string, SoftwareCatalogBundle>? Bundles = null);
 
 public sealed record SoftwareProbeOut(
     string Cmd,

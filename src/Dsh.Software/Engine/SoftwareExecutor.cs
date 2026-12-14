@@ -50,7 +50,7 @@ public static partial class SoftwareDiagnoser
     }
 }
 
-/** Generates shell PATH/env/alias/init files without mutating user rc files automatically. */
+/** Generates shell PATH and env files without mutating user rc files automatically. */
 public static class ShellEnvRenderer
 {
     public static void Render(CatalogDocument catalog, SoftwareFacts facts)
@@ -154,7 +154,7 @@ public static class SoftwareExecutor
         var startedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var runWorkDir = RunWorkingDirectory(facts, runId);
 
-        using var runLock = stateStore.AcquireRunLock(runId);
+        using var runLock = stateStore.AcquireRunLock();
         Directory.CreateDirectory(runWorkDir);
 
         List<SoftwareRunEvent> recordedEvents = [];
@@ -339,12 +339,6 @@ public static class SoftwareExecutor
         {
             foreach (var step in unit.Steps)
             {
-                if (await IsAlreadySatisfiedAsync(step, facts, effectivePath, runner, cancellationToken).ConfigureAwait(false))
-                {
-                    RecordLine($"[software] {step.Label}: already satisfied");
-                    continue;
-                }
-
                 await ExecuteStepWithRetryAsync(step, runWorkDir, facts, effectivePath, runner, stepTimeout, retries, tailLines, RecordLine, cancellationToken, runContext)
                     .ConfigureAwait(false);
             }
@@ -370,19 +364,6 @@ public static class SoftwareExecutor
             var msg = diag is not null ? $"{error.Message} ({diag.Advice})" : error.Message;
             return new UnitExecutionResult(index, unit, false, null, msg, sw.Elapsed);
         }
-    }
-
-    private static async Task<bool> IsAlreadySatisfiedAsync(
-        SoftwarePlanStep step,
-        SoftwareFacts facts,
-        string effectivePath,
-        ISoftwareCommandRunner runner,
-        CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(step.CheckCmd))
-            return false;
-        var res = await runner.CaptureAsync(step.CheckCmd, facts, effectivePath, TimeSpan.FromSeconds(30), cancellationToken).ConfigureAwait(false);
-        return res.ExitCode == 0;
     }
 
     private static async Task ExecuteStepWithRetryAsync(

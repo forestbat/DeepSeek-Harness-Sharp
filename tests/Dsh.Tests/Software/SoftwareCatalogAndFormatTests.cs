@@ -20,13 +20,10 @@ public sealed class SoftwareCatalogAndFormatTests : IDisposable
         var errors = CatalogValidator.Validate(load.Document);
         Assert.Empty(errors);
 
-        Assert.Contains(load.Layers, l => l.SourceName == "templates.yaml" && l.OriginKind == "embedded");
-        Assert.Contains(load.Layers, l => l.SourceName == "base.yaml" && l.OriginKind == "embedded");
-        Assert.Contains(load.Layers, l => l.SourceName == "toolchains.yaml" && l.OriginKind == "embedded");
-        Assert.Contains(load.Layers, l => l.SourceName == "ai-agents.yaml" && l.OriginKind == "embedded");
-        Assert.Contains(load.Layers, l => l.SourceName == "office.yaml" && l.OriginKind == "embedded");
-        Assert.Contains(load.Layers, l => l.SourceName == "sets.json" && l.OriginKind == "embedded");
-        Assert.DoesNotContain(load.Layers, l => l.SourceName.EndsWith(".toml", StringComparison.OrdinalIgnoreCase));
+        Assert.True(load.Document.Methods.ContainsKey("brew"));
+        Assert.False(load.Document.Methods.ContainsKey("file"));
+        Assert.True(load.Document.Tools.ContainsKey("bat"));
+        Assert.True(load.Document.Tools.ContainsKey("neovim"));
 
         Assert.True(load.Document.Methods.ContainsKey("dotnet-tool"));
         foreach (var expectedTool in new[] { "dotnet-sdk", "csharpier", "dotnet-script", "dotnet-outdated", "everything", "fd", "officecli", "ripgrep", "gh", "jq", "lazydocker", "dive" })

@@ -1,7 +1,6 @@
 # User-scope install methods and PATH conventions used by the software catalog.
 
 schema: 1
-min_engine: "0.1.0"
 
 env:
   path:
@@ -149,9 +148,3 @@ methods:
     when: ["os:windows"]
     scope: user
     install: "irm {url} | iex"
-
-  file:
-    desc: "Copy a local binary (self-built tools in a local overlay)"
-    scope: any
-    when: ["!os:windows"]
-    install: "install -D -m 755 {source} {bin_dir}/{bin}"

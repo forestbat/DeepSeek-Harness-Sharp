@@ -249,16 +249,6 @@ public sealed class SoftwareService : IDisposable
         return new SoftwareDoctor(EngineVersion, facts.ToSnapshot(), pathDirs, warnings, facts.StateDir, facts.ConfigDir);
     }
 
-    public SoftwareCatalogSummary GetCatalogSummary()
-    {
-        var loadResult = LoadValidatedCatalog();
-        Dictionary<string, SoftwareCatalogItem> tools = loadResult.Document.Tools.ToDictionary(
-            p => p.Key, p => new SoftwareCatalogItem(p.Value.Desc, p.Value.Category), StringComparer.Ordinal);
-        Dictionary<string, SoftwareCatalogBundle> bundles = loadResult.Document.Bundles.ToDictionary(
-            p => p.Key, p => new SoftwareCatalogBundle(p.Value.Name, p.Value.Desc, p.Value.Items, p.Value.Bundles), StringComparer.Ordinal);
-        return new SoftwareCatalogSummary(tools, bundles);
-    }
-
     private async Task<SoftwareRunSummary> ExecutePlannedAsync(
         string runId,
         PlannedExecution planned,
@@ -357,12 +347,6 @@ public sealed class SoftwareService : IDisposable
         var state = store.LoadState();
         var effectivePath = BuildEffectivePath(loadResult.Document, facts);
         return (facts, loadResult, store, state, effectivePath);
-    }
-
-    private CatalogLoadResult LoadValidatedCatalog()
-    {
-        var facts = ProbeFacts();
-        return CatalogLoader.Load(facts.ConfigDir, _options.CatalogOverlayPaths, facts.StateDir);
     }
 
     private static SoftwarePlan BuildPlan(
