@@ -73,6 +73,15 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
             => Task.FromResult(profile);
 
         public Task<bool> DeleteAsync(AgentId id, CancellationToken cancellationToken = default) => Task.FromResult(false);
+
+        public Task<AgentExecutionSnapshot> SpawnAsync(
+            AgentProfileRegistration registration,
+            string? prompt = null,
+            bool waitForCompletion = false,
+            MessagePrincipal? sender = null,
+            int? delegationDepth = null,
+            CancellationToken cancellationToken = default)
+            => Task.FromException<AgentExecutionSnapshot>(new NotSupportedException());
     }
 
     private sealed class ScriptedWakeManager(
@@ -98,6 +107,15 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
             => Task.FromResult(profile);
 
         public Task<bool> DeleteAsync(AgentId id, CancellationToken cancellationToken = default) => Task.FromResult(false);
+
+        public Task<AgentExecutionSnapshot> SpawnAsync(
+            AgentProfileRegistration registration,
+            string? prompt = null,
+            bool waitForCompletion = false,
+            MessagePrincipal? sender = null,
+            int? delegationDepth = null,
+            CancellationToken cancellationToken = default)
+            => Task.FromException<AgentExecutionSnapshot>(new NotSupportedException());
     }
 
     [Fact]
@@ -764,7 +782,7 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
     [Fact]
     public async Task R2_F4_FlushOfflineAsync_FlushesBeforeRetiringAndDeduplicatesExistingSessionEnvelope()
     {
-        using var harness = new V050AgentRuntimeHarness(_root, registerLocalBackend: true);
+        using var harness = new V050AgentRuntimeHarness(_root);
         var ct = TestContext.Current.CancellationToken;
         var profile = await harness.Manager.CreateAsync(new AgentProfileRegistration("f4-agent", Cwd: harness.WorkspaceDir), ct);
         var envelope = new AgentEnvelope(
@@ -820,7 +838,7 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
     [Fact]
     public async Task R2_F5_SendAsyncAndWakeSession_RejectMismatchedSessionAndScopeOfflineFlush()
     {
-        using var harness = new V050AgentRuntimeHarness(_root, registerLocalBackend: true);
+        using var harness = new V050AgentRuntimeHarness(_root);
         var ct = TestContext.Current.CancellationToken;
         var profileA = await harness.Manager.CreateAsync(new AgentProfileRegistration("agent-a", Cwd: harness.WorkspaceDir), ct);
         var profileB = await harness.Manager.CreateAsync(new AgentProfileRegistration("agent-b", Cwd: harness.WorkspaceDir), ct);
@@ -870,7 +888,7 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
     [Fact]
     public async Task R2_F8_SendAsync_PopulatesDeliveredMessageId_OnLiveAndWokenDelivery()
     {
-        using var harness = new V050AgentRuntimeHarness(_root, registerLocalBackend: true);
+        using var harness = new V050AgentRuntimeHarness(_root);
         var ct = TestContext.Current.CancellationToken;
         var profile = await harness.Manager.CreateAsync(new AgentProfileRegistration("f8-agent", Cwd: harness.WorkspaceDir), ct);
         var live = await harness.Manager.WakeAsync(profile.AgentId, ct);
@@ -896,17 +914,17 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
     [Fact]
     public async Task R2_F11_F12_LocalDelegationDepth_And_ReciprocalSuspend_WorkWithoutDeadlock()
     {
-        using var harness = new V050AgentRuntimeHarness(_root, registerLocalBackend: true);
+        using var harness = new V050AgentRuntimeHarness(_root);
         var ct = TestContext.Current.CancellationToken;
 
-        var spawned = await harness.LocalBackend!.DispatchAsync(
-            new AgentDispatchRequest(
+        var spawned = await harness.Manager.SpawnAsync(
+            new AgentProfileRegistration(
                 Name: "depth-worker",
                 Cwd: harness.WorkspaceDir,
-                WaitForCompletion: false,
-                DelegationDepth: 2,
-                AgentOptions: new AgentOptions("test-provider", "test-model")),
-            ct);
+                Options: new AgentOptions("test-provider", "test-model")),
+            waitForCompletion: false,
+            delegationDepth: 2,
+            cancellationToken: ct);
         var spawnedAgent = harness.Agents.Get(spawned.SessionId!.Value)!;
         Assert.Equal(2, spawnedAgent.Session.Header.DelegationDepth);
         Assert.Equal("test-model", spawnedAgent.Options.Model);
@@ -942,7 +960,7 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
     [Fact]
     public async Task R2_F21_WildcardNonWakeObserver_ReceivesEventsFromAllPublishers()
     {
-        using var harness = new V050AgentRuntimeHarness(_root, registerLocalBackend: true);
+        using var harness = new V050AgentRuntimeHarness(_root);
         var ct = TestContext.Current.CancellationToken;
         var observed = new ConcurrentBag<AgentId>();
         var ignoredWakeCount = 0;
@@ -978,7 +996,7 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
     [Fact]
     public async Task R2_F23_ConcurrentDuplicateEnvelopes_ReserveAtomicallyAndDeliverOnce()
     {
-        using var harness = new V050AgentRuntimeHarness(_root, registerLocalBackend: true);
+        using var harness = new V050AgentRuntimeHarness(_root);
         var ct = TestContext.Current.CancellationToken;
         var profile = await harness.Manager.CreateAsync(new AgentProfileRegistration("f23-agent", Cwd: harness.WorkspaceDir), ct);
         var live = await harness.Manager.WakeAsync(profile.AgentId, ct);
@@ -1195,7 +1213,7 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
     }
 
     [Fact]
-    public async Task R2_F39_LocalExecutionHandle_ScopesOutcomeAndErrorsAcrossReusedTurns()
+    public async Task R2_F39_PersistentSpawn_ScopesOutcomeAndErrorsAcrossReusedTurns()
     {
         var ct = TestContext.Current.CancellationToken;
         var turn = 0;
@@ -1210,33 +1228,46 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
             };
         }, ct);
 
-        using var harness = new V050AgentRuntimeHarness(_root, llmBaseUrl: server.BaseUrl, registerLocalBackend: true);
-        var handle = await harness.LocalBackend!.DispatchAsync(
-            new AgentDispatchRequest(
-                Prompt: "first",
+        using var harness = new V050AgentRuntimeHarness(_root, llmBaseUrl: server.BaseUrl);
+        var snap1 = await harness.Manager.SpawnAsync(
+            new AgentProfileRegistration(
+                Name: "reused-worker",
                 Cwd: harness.WorkspaceDir,
-                WaitForCompletion: true,
-                AgentOptions: new AgentOptions("test-provider", "test-model")),
-            ct);
-
-        var snap1 = await handle.GetStatusAsync(ct);
+                Options: new AgentOptions("test-provider", "test-model")),
+            prompt: "first",
+            waitForCompletion: true,
+            cancellationToken: ct);
         Assert.True(snap1.Completed);
         Assert.Equal(AgentExecutionOutcome.Failed, snap1.Outcome);
         Assert.NotNull(snap1.Error);
         Assert.Null(snap1.Output);
 
-        await handle.SendAsync("second", AgentMessageIntent.Task, cancellationToken: ct);
-        await harness.Agents.Get(handle.SessionId!.Value)!.WhenIdle().WaitAsync(AsyncTimeout, ct);
-        var snap2 = await handle.GetStatusAsync(ct);
+        var snap2 = await harness.Manager.SpawnAsync(
+            new AgentProfileRegistration(
+                Name: "reused-worker",
+                AgentId: snap1.AgentId,
+                Cwd: harness.WorkspaceDir,
+                Options: new AgentOptions("test-provider", "test-model")),
+            prompt: "second",
+            waitForCompletion: true,
+            cancellationToken: ct);
         Assert.True(snap2.Completed);
+        Assert.Equal(snap1.SessionId, snap2.SessionId);
         Assert.Equal(AgentExecutionOutcome.Completed, snap2.Outcome);
         Assert.Null(snap2.Error);
         Assert.Equal("turn-2-ok", snap2.Output);
 
-        await handle.SendAsync("third", AgentMessageIntent.Task, cancellationToken: ct);
-        await harness.Agents.Get(handle.SessionId!.Value)!.WhenIdle().WaitAsync(AsyncTimeout, ct);
-        var snap3 = await handle.GetStatusAsync(ct);
+        var snap3 = await harness.Manager.SpawnAsync(
+            new AgentProfileRegistration(
+                Name: "reused-worker",
+                AgentId: snap1.AgentId,
+                Cwd: harness.WorkspaceDir,
+                Options: new AgentOptions("test-provider", "test-model")),
+            prompt: "third",
+            waitForCompletion: true,
+            cancellationToken: ct);
         Assert.True(snap3.Completed);
+        Assert.Equal(snap1.SessionId, snap3.SessionId);
         Assert.Equal(AgentExecutionOutcome.Failed, snap3.Outcome);
         Assert.NotNull(snap3.Error);
         Assert.Null(snap3.Output);

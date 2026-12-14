@@ -84,6 +84,112 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
             return [.. _fallbackProfiles.Values.OrderBy(profile => profile.CreatedAt)];
     }
 
+    public async Task<AgentExecutionSnapshot> SpawnAsync(
+        AgentProfileRegistration registration,
+        string? prompt = null,
+        bool waitForCompletion = false,
+        MessagePrincipal? sender = null,
+        int? delegationDepth = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(registration);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var agents = Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false)
+            ?? throw new InvalidOperationException("persistent agent spawn requires the agents service");
+        var resolvedName = string.IsNullOrWhiteSpace(registration.Name)
+            ? (registration.AgentId?.Value ?? $"agent-{Guid.NewGuid():N}"[..14])
+            : registration.Name;
+
+        IAgent agent;
+        if (registration.AgentId is { } explicitId)
+        {
+            if (agents.GetByAgent(explicitId) is { } live)
+            {
+                agent = live;
+            }
+            else if (Get(explicitId) is not null)
+            {
+                agent = await WakeAsync(explicitId, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                agent = await CreateAndWakeAsync(
+                    registration with { Name = resolvedName },
+                    delegationDepth,
+                    cancellationToken).ConfigureAwait(false);
+            }
+        }
+        else
+        {
+            agent = await CreateAndWakeAsync(
+                registration with { AgentId = AgentId.New(), Name = resolvedName },
+                delegationDepth,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        long? sinceSeq = null;
+        if (prompt is { Length: > 0 })
+        {
+            sinceSeq = agent.Session.Seq;
+            var bus = Ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false);
+            if (bus is not null)
+            {
+                var trust = AgentEnvelopeFactory.ResolveAgentTrust(AgentTurnAttribution.Current);
+                var envelope = AgentEnvelopeFactory.Create(
+                    agent.AgentId,
+                    sender ?? new MessagePrincipal(PrincipalKind.System, "persistent-agents", "PersistentAgentManager"),
+                    trust,
+                    AgentMessageIntent.Task,
+                    prompt,
+                    targetSessionId: agent.Id);
+                await bus.SendAsync(envelope, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                agent.Followup(MessageFactory.CreateUserText(prompt));
+            }
+
+            if (waitForCompletion)
+            {
+                try
+                {
+                    await agent.WhenIdle().WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    agent.Cancel(new AgentCancelCause.User(), keepInbox: false);
+                    try
+                    {
+                        await agent.WhenIdle().WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // Best-effort cancellation when the caller cancels waiting.
+                    }
+                    throw;
+                }
+            }
+        }
+
+        var state = agent.Status == AgentStatus.Running ? AgentLifecycleState.Active : AgentLifecycleState.Idle;
+        var turn = AgentTurnOutcomeReader.ReadTurnOutcome(agent.Session, sinceSeq);
+        var completed = sinceSeq is not null
+            ? agent.Status == AgentStatus.Idle && turn.TurnEnded
+            : agent.Status == AgentStatus.Idle;
+        var (outcome, _) = completed && turn.TurnEnded
+            ? AgentTurnOutcomeReader.ClassifyTurnEnd(turn.Reason, includeStatusErrorText: false)
+            : (null, null);
+        return AgentExecutionSnapshotFactory.Create(
+            agent.AgentId,
+            agent.Id,
+            state,
+            completed: completed,
+            output: turn.Output,
+            error: turn.Error,
+            outcome: outcome);
+    }
+
     public Task<IAgent> WakeAsync(AgentId id, CancellationToken cancellationToken = default)
         => WakeCoreAsync(id, targetSessionId: null, cancellationToken);
 

@@ -7,7 +7,6 @@ using Dsh.Runtime;
 namespace Dsh.Agent;
 
 public sealed record AgentTargetsToolResult(
-    IReadOnlyList<RemoteExecutionTarget> Targets,
     IReadOnlyList<AgentProfile> Agents);
 
 public sealed record AgentWakeToolResult(
@@ -54,21 +53,18 @@ public static class AgentCoordinationTools
         Output = JsonOutput(ObjectSchema(
             new JsonObject
             {
-                ["targets"] = new JsonObject { ["type"] = "array" },
                 ["agents"] = new JsonObject { ["type"] = "array" },
             },
             disallowExtra: false,
-            "targets", "agents")),
+            "agents")),
         IsConcurrencySafe = _ => true,
-        Execute = async (_, exec) =>
+        Execute = (_, _) =>
         {
-            var router = ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName, false);
-            var targets = router is null ? [] : await router.ListTargetsAsync(exec.Signal).ConfigureAwait(false);
             var manager = ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, false);
             var profiles = manager?.List() ?? [];
-            return JsonSerializer.SerializeToElement(
-                new AgentTargetsToolResult(targets, profiles),
-                DshAgentJsonContext.Default.AgentTargetsToolResult);
+            return Task.FromResult<object?>(JsonSerializer.SerializeToElement(
+                new AgentTargetsToolResult(profiles),
+                DshAgentJsonContext.Default.AgentTargetsToolResult));
         },
     };
 
@@ -80,11 +76,9 @@ public static class AgentCoordinationTools
         Parameters = ObjectSchema(new JsonObject
         {
             ["name"] = Prop("string", "Display name for the spawned agent."),
-            ["prompt"] = Prop("string", "Optional initial task prompt to dispatch."),
-            ["target_id"] = Prop("string", "Target identifier from agent_targets."),
-            ["backend"] = Prop("string", "Backend kind: local."),
+            ["prompt"] = Prop("string", "Optional initial task prompt to send."),
             ["cwd"] = Prop("string", "Optional working directory."),
-            ["agent_id"] = Prop("string", "Optional existing AgentId to dispatch to."),
+            ["agent_id"] = Prop("string", "Optional existing AgentId to resume or run."),
             ["agent_preset"] = Prop("string", "Optional agent preset name."),
             ["wait_for_completion"] = Prop("boolean", "Wait for the initial prompt turn to finish."),
         }),
@@ -93,8 +87,6 @@ public static class AgentCoordinationTools
             {
                 ["agentId"] = Prop("string"),
                 ["sessionId"] = Prop("string"),
-                ["backendKind"] = Prop("string"),
-                ["targetId"] = Prop("string"),
                 ["state"] = Prop("string"),
                 ["summary"] = Prop("string"),
                 ["completed"] = Prop("boolean"),
@@ -104,28 +96,25 @@ public static class AgentCoordinationTools
                 ["outcome"] = Prop("string"),
             },
             disallowExtra: false,
-            "agentId", "backendKind", "targetId", "state", "completed")),
+            "agentId", "state", "completed")),
         Execute = async (args, exec) =>
         {
-            var router = ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName)
-                ?? throw new InvalidOperationException("agent_spawn requires the agentExecutionRouter service");
-            var backendText = OptionalString(args, "backend");
-            AgentBackendKind? preferredBackend = backendText is not null && Enum.TryParse<AgentBackendKind>(backendText, ignoreCase: true, out var parsedBackend)
-                ? parsedBackend
-                : null;
+            var manager = ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName)
+                ?? throw new InvalidOperationException("agent_spawn requires the persistentAgents service");
             var rawAgentId = OptionalString(args, "agent_id");
-            var request = new AgentDispatchRequest(
-                TargetId: OptionalString(args, "target_id"),
-                PreferredBackend: preferredBackend,
-                Prompt: OptionalString(args, "prompt"),
+            var agentId = rawAgentId is { Length: > 0 } ? AgentId.Create(rawAgentId) : (AgentId?)null;
+            var name = OptionalString(args, "name") ?? rawAgentId ?? $"agent-{Guid.NewGuid():N}"[..14];
+            var registration = new AgentProfileRegistration(
+                name,
+                AgentId: agentId,
                 Cwd: OptionalString(args, "cwd"),
-                Name: OptionalString(args, "name"),
-                AgentId: rawAgentId is { Length: > 0 } ? AgentId.Create(rawAgentId) : null,
-                WaitForCompletion: BoolArg(args, "wait_for_completion") ?? false,
-                Sender: SenderFrom(exec.Agent),
                 AgentPreset: OptionalString(args, "agent_preset"));
-            var handle = await router.DispatchAsync(request, exec.Signal).ConfigureAwait(false);
-            var snapshot = await handle.GetStatusAsync(exec.Signal).ConfigureAwait(false);
+            var snapshot = await manager.SpawnAsync(
+                registration,
+                prompt: OptionalString(args, "prompt"),
+                waitForCompletion: BoolArg(args, "wait_for_completion") ?? false,
+                sender: SenderFrom(exec.Agent),
+                cancellationToken: exec.Signal).ConfigureAwait(false);
             return JsonSerializer.SerializeToElement(snapshot, DshAgentJsonContext.Default.AgentExecutionSnapshot);
         },
     };

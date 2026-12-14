@@ -118,14 +118,12 @@ public static class AgentTurnOutcomeReader
     };
 }
 
-/** Constructs consistent AgentExecutionSnapshot instances across local execution backends. */
+/** Constructs consistent local AgentExecutionSnapshot instances. */
 public static class AgentExecutionSnapshotFactory
 {
     public static AgentExecutionSnapshot Create(
         AgentId agentId,
         SessionId? sessionId,
-        AgentBackendKind backendKind,
-        string targetId,
         AgentLifecycleState state,
         string? summary = null,
         bool completed = false,
@@ -136,8 +134,6 @@ public static class AgentExecutionSnapshotFactory
         => new(
             agentId,
             sessionId,
-            backendKind,
-            targetId,
             state,
             Summary: summary,
             Completed: completed,

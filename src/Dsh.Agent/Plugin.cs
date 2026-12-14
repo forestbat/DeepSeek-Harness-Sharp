@@ -34,7 +34,6 @@ public sealed class Plugin(string packageName) : IDshPlugin
         _ = new AgentLoop(ctx, AgentLoopConfigFrom(config), _ => PersistenceOf(ctx));
         var manager = new PersistentAgentManager(ctx);
         _ = new AgentMessageBus(ctx);
-        _ = new AgentExecutionRouter(ctx);
         var tools = AgentCoordinationTools.Register(ctx);
         return new DisposeBag(tools, manager);
     }

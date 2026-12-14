@@ -166,15 +166,12 @@ internal sealed class V050AgentRuntimeHarness : IDisposable
     public JsonOfflineMailboxStore MailboxStore { get; }
     public PersistentAgentManager Manager { get; }
     public AgentMessageBus Bus { get; }
-    public AgentExecutionRouter Router { get; }
-    public LocalAgentExecutionBackend? LocalBackend { get; }
     public string WorkspaceDir { get; }
 
     public V050AgentRuntimeHarness(
         string root,
         string? llmBaseUrl = null,
-        bool useDatabase = false,
-        bool registerLocalBackend = false)
+        bool useDatabase = false)
     {
         Home = HarnessHome.Resolve(Path.Combine(root, "home"));
         WorkspaceDir = Path.Combine(root, "workspace");
@@ -210,16 +207,10 @@ internal sealed class V050AgentRuntimeHarness : IDisposable
         ProfileStore = new JsonAgentProfileStore(Ctx, agentsRoot);
         MailboxStore = new JsonOfflineMailboxStore(Ctx, agentsRoot);
 
-        _ = new AgentLoop(Ctx, persistenceFor: _ => SessionPersistence);
+        _ = new AgentLoop(ctx: Ctx, persistenceFor: _ => SessionPersistence);
         Manager = new PersistentAgentManager(Ctx);
         _disposables.Add(Manager);
         Bus = new AgentMessageBus(Ctx);
-        Router = new AgentExecutionRouter(Ctx);
-        if (registerLocalBackend)
-        {
-            LocalBackend = new LocalAgentExecutionBackend(Ctx);
-            _disposables.Add(Router.RegisterBackend(LocalBackend));
-        }
         _disposables.Add(AgentCoordinationTools.Register(Ctx));
 
         if (llmBaseUrl is not null)

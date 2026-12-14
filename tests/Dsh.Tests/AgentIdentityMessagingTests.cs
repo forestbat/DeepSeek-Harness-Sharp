@@ -490,18 +490,22 @@ public sealed class AgentIdentityMessagingTests : IDisposable
     }
 
     [Fact]
-    public async Task ExecutionRouterAndCoordinationTools_DispatchAndValidateSchemas()
+    public async Task AgentCoordinationTools_SpawnWakeSuspendMessageSubscribe_ValidateSchemas()
     {
         using var harness = new V050AgentRuntimeHarness(_root);
         var ct = TestContext.Current.CancellationToken;
 
         var targetsResult = await V050TestHelpers.ExecuteToolAsync(harness.Tools, "agent_targets", "{}");
-        var targets = targetsResult.GetProperty("targets").EnumerateArray().ToList();
-        Assert.Contains(targets, target => target.GetProperty("targetId").GetString() == LocalAgentExecutionBackend.LocalTargetId);
+        Assert.False(targetsResult.TryGetProperty("targets", out _));
+        Assert.Empty(targetsResult.GetProperty("agents").EnumerateArray());
 
         var spawned = await V050TestHelpers.ExecuteToolAsync(harness.Tools, "agent_spawn", """{"name":"tool-worker","wait_for_completion":false}""");
+        Assert.False(spawned.TryGetProperty("targetId", out _));
         var spawnedId = spawned.GetProperty("agentId").GetString()!;
         Assert.NotEmpty(spawnedId);
+
+        var afterSpawnTargets = await V050TestHelpers.ExecuteToolAsync(harness.Tools, "agent_targets", "{}");
+        Assert.Contains(afterSpawnTargets.GetProperty("agents").EnumerateArray(), item => item.GetProperty("agentId").GetString() == spawnedId);
 
         var suspended = await V050TestHelpers.ExecuteToolAsync(harness.Tools, "agent_suspend", $$"""{"agent_id":{{JsonSerializer.Serialize(spawnedId)}}}""");
         Assert.True(suspended.GetProperty("suspended").GetBoolean());
@@ -578,47 +582,6 @@ public sealed class AgentIdentityMessagingTests : IDisposable
         var after = (await prompt.Assemble(new AssembleContext { Agent = handle.Agent })).Tools.Select(t => t.Name).ToList();
         foreach (var toolName in coordinationTools)
             Assert.Contains(toolName, after);
-    }
-
-    private sealed class NeverCompletingExecutionHandle(AgentId agentId) : IAgentExecutionHandle
-    {
-        public AgentId AgentId { get; } = agentId;
-        public SessionId? SessionId => null;
-        public AgentBackendKind BackendKind => AgentBackendKind.Local;
-        public string TargetId => LocalAgentExecutionBackend.LocalTargetId;
-
-        public Task<AgentExecutionSnapshot> SendAsync(
-            string message,
-            AgentMessageIntent intent = AgentMessageIntent.Task,
-            MessagePrincipal? sender = null,
-            CancellationToken cancellationToken = default)
-            => GetStatusAsync(cancellationToken);
-
-        public Task<AgentExecutionSnapshot> GetStatusAsync(CancellationToken cancellationToken = default)
-            => Task.FromResult(new AgentExecutionSnapshot(
-                AgentId,
-                SessionId,
-                BackendKind,
-                TargetId,
-                AgentLifecycleState.Active,
-                "still running",
-                Completed: false));
-
-        public Task CancelAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
-    }
-
-    [Fact]
-    public async Task ExecutionHandlePolling_DefaultTimeoutAndExplicitTimeout_ThrowTimeoutException()
-    {
-        Assert.Equal(TimeSpan.FromSeconds(120), AgentExecutionHandlePolling.DefaultWaitTimeout);
-        var handle = new NeverCompletingExecutionHandle(AgentId.Create("timeout-agent"));
-        await Assert.ThrowsAsync<TimeoutException>(() => AgentExecutionHandlePolling.PollUntilCompletedAsync(
-            handle,
-            timeout: TimeSpan.FromMilliseconds(35),
-            initialDelayMs: 10,
-            maxDelayMs: 15,
-            cancellationToken: TestContext.Current.CancellationToken));
     }
 
     [Fact]
