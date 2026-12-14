@@ -522,6 +522,28 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task ProcessCommandRunner_StreamAsyncDrainsAndFlushesTrailingOutputWithoutNewline()
+    {
+        var hostFacts = SoftwareFacts.Probe(homeDirOverride: _root);
+        var hostPath = Environment.GetEnvironmentVariable("PATH") ?? "";
+        using var runner = new ProcessCommandRunner();
+        var cmd = OperatingSystem.IsWindows()
+            ? "[Console]::Out.Write(\"first-line`ntrailing-no-newline\")"
+            : "printf 'first-line\\ntrailing-no-newline'";
+
+        List<string> lines = [];
+        var code = await runner.StreamAsync(cmd, hostFacts, hostPath, _root, TimeSpan.FromSeconds(10), line =>
+        {
+            lock (lines)
+                lines.Add(line);
+        }, TestContext.Current.CancellationToken);
+
+        Assert.Equal(0, code);
+        Assert.Contains("first-line", lines);
+        Assert.Contains("trailing-no-newline", lines);
+    }
+
     private sealed class CountingScriptedRunner : ISoftwareCommandRunner
     {
         private readonly HashSet<string> _installed = new(StringComparer.Ordinal);

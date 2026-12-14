@@ -154,6 +154,9 @@ public sealed partial class ProcessCommandRunner : ISoftwareCommandRunner, IDisp
         }
 
         var outcome = await handle.Done.ConfigureAwait(false);
+        while (stdoutPump.Drain() || stderrPump.Drain())
+        {
+        }
         stdoutPump.Flush();
         stderrPump.Flush();
 
@@ -290,20 +293,25 @@ public sealed partial class ProcessCommandRunner : ISoftwareCommandRunner, IDisp
         private readonly StringBuilder _pending = new();
         private long _offset;
 
-        public void Drain()
+        public bool Drain()
         {
             var chunk = reader.ReadFrom(_offset);
+            if (chunk.NextOffset == _offset)
+                return false;
             _offset = chunk.NextOffset;
-            if (string.IsNullOrEmpty(chunk.Text))
-                return;
-
-            _pending.Append(chunk.Text);
-            EmitCompleteLines();
+            if (!string.IsNullOrEmpty(chunk.Text))
+            {
+                _pending.Append(chunk.Text);
+                EmitCompleteLines();
+            }
+            return true;
         }
 
         public void Flush()
         {
-            Drain();
+            while (Drain())
+            {
+            }
             if (_pending.Length == 0)
                 return;
             EmitLine(_pending.ToString());
