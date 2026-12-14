@@ -74,6 +74,34 @@ public sealed class SoftwarePlannerAndVersionTests : IDisposable
     }
 
     [Fact]
+    public void ValidateApprovedPlan_AcceptsAlreadyInstalledDependencyWithoutInstallRoute()
+    {
+        var catalog = CatalogLoader.LoadFromTexts(("dep-manual.yaml", """
+            tools:
+              manual-dep:
+                desc: "Externally installed dependency"
+                manual: "Install manually"
+              my-app:
+                desc: "Depends on manual-dep"
+                depends: ["manual-dep"]
+                install:
+                  - { run: "echo install my-app" }
+            """)).Document;
+        var facts = CreateFacts("linux", ["bash"]);
+        SoftwareItemStatus[] statuses =
+        [
+            new("manual-dep", "tool", "custom", "installed", Present: true, Version: "1.0.0"),
+            new("my-app", "tool", "custom", "missing", Present: false),
+        ];
+
+        var plan = SoftwarePlanner.PlanInstall(["my-app"], statuses, catalog, facts);
+        Assert.Single(plan.Units, u => u.Id == "my-app");
+
+        SoftwarePlanner.ValidateApprovedPlan(plan, catalog, facts, new HashSet<string>(["manual-dep"], StringComparer.Ordinal));
+        Assert.Throws<InvalidOperationException>(() => SoftwarePlanner.ValidateApprovedPlan(plan, catalog, facts));
+    }
+
+    [Fact]
     public async Task ProbeSnapshot_SkipsInstalledQueriesForMissingToolsAndDeduplicatesPresentWingetAndScoop()
     {
         var catalog = CatalogLoader.Load().Document;

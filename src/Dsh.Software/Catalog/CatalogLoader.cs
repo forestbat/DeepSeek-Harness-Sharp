@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using System.Text;
 using Dsh.Software.Serialization;
 
@@ -28,7 +29,7 @@ public static class CatalogLoader
         if (Cache.TryGetValue(cacheKey, out var cached))
             return cached;
 
-        var result = LoadUncached(overlayFiles, warnings);
+        var result = LoadUncached(overlayFiles, warnings, cacheKey);
         if (Cache.Count >= MaxCacheEntries)
             Cache.Clear();
         Cache.TryAdd(cacheKey, result);
@@ -43,9 +44,9 @@ public static class CatalogLoader
         return new CatalogLoadResult(document, warnings);
     }
 
-    private static CatalogLoadResult LoadEmbeddedOnly() => LoadUncached([], []);
+    private static CatalogLoadResult LoadEmbeddedOnly() => LoadUncached([], [], "");
 
-    private static CatalogLoadResult LoadUncached(List<string> overlayFiles, List<string> warnings)
+    private static CatalogLoadResult LoadUncached(List<string> overlayFiles, List<string> warnings, string overlayKey)
     {
         var embedded = ReadEmbeddedSources();
         var merged = MergeLayer(embedded, "embedded", warnings);
@@ -60,7 +61,7 @@ public static class CatalogLoader
             merged = SoftwareCatalogParser.MergeMaps(merged, overlayMap);
         }
 
-        return new CatalogLoadResult(ParseDocument(merged), warnings);
+        return new CatalogLoadResult(ParseDocument(merged), warnings, overlayKey);
     }
 
     private static List<string> DiscoverOverlayFiles(
@@ -108,7 +109,13 @@ public static class CatalogLoader
             var info = new FileInfo(file);
             sb.Append(file).Append('|')
               .Append(info.Exists ? info.LastWriteTimeUtc.Ticks : -1).Append('|')
-              .Append(info.Exists ? info.Length : -1).Append('\n');
+              .Append(info.Exists ? info.Length : -1).Append('|');
+            if (info.Exists)
+            {
+                using var stream = File.OpenRead(file);
+                sb.Append(Convert.ToHexStringLower(SHA256.HashData(stream)));
+            }
+            sb.Append('\n');
         }
         foreach (var warning in warnings)
             sb.Append("W:").Append(warning).Append('\n');

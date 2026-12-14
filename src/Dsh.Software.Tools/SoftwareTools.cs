@@ -136,7 +136,7 @@ public sealed class SoftwareTools(SoftwareService service) : IDisposable
     {
         var operation = ReadOptionalString(arguments, "operation") ?? "install";
         var items = ReadItems(arguments);
-        var plan = await service.PlanAsync(operation, items, cancellationToken: execution.Signal).ConfigureAwait(false);
+        var plan = await service.PlanAsync(operation, items, cancellationToken: execution.Signal, issuePlanId: false).ConfigureAwait(false);
         return JsonSerializer.SerializeToElement(plan, SoftwareToolJsonContext.Default.SoftwarePlan);
     }
 
@@ -162,31 +162,38 @@ public sealed class SoftwareTools(SoftwareService service) : IDisposable
         ToolRunContext execution)
     {
         var plan = await service.PlanAsync(operation, items, force, execution.Signal).ConfigureAwait(false);
-        if (plan.Units.Count == 0)
+        try
         {
+            if (plan.Units.Count == 0)
+            {
+                return JsonSerializer.SerializeToElement(
+                    new SoftwareToolRunResponse(false, null, true, 0, 0, 0, plan.Skipped),
+                    SoftwareToolJsonContext.Default.SoftwareToolRunResponse);
+            }
+
+            var runId = Guid.NewGuid().ToString("N");
+            await AuthorizePlannedStepsAsync(plan, runId, execution).ConfigureAwait(false);
+
+            ConcurrentQueue<string> logs = new();
+            var outcome = await service.RunPlanAsync(
+                runId,
+                plan,
+                ev =>
+                {
+                    if (ev.Event == "line" && !string.IsNullOrWhiteSpace(ev.Line))
+                        logs.Enqueue(ev.Line);
+                },
+                execution.Signal,
+                execution).ConfigureAwait(false);
+
             return JsonSerializer.SerializeToElement(
-                new SoftwareToolRunResponse(false, null, true, 0, 0, 0, plan.Skipped),
+                new SoftwareToolRunResponse(true, runId, outcome.Succeeded, outcome.Ok, outcome.Total, outcome.Failed, plan.Skipped, [.. logs.TakeLast(40)]),
                 SoftwareToolJsonContext.Default.SoftwareToolRunResponse);
         }
-
-        var runId = Guid.NewGuid().ToString("N");
-        await AuthorizePlannedStepsAsync(plan, runId, execution).ConfigureAwait(false);
-
-        ConcurrentQueue<string> logs = new();
-        var outcome = await service.RunPlanAsync(
-            runId,
-            plan,
-            ev =>
-            {
-                if (ev.Event == "line" && !string.IsNullOrWhiteSpace(ev.Line))
-                    logs.Enqueue(ev.Line);
-            },
-            execution.Signal,
-            execution).ConfigureAwait(false);
-
-        return JsonSerializer.SerializeToElement(
-            new SoftwareToolRunResponse(true, runId, outcome.Succeeded, outcome.Ok, outcome.Total, outcome.Failed, plan.Skipped, [.. logs.TakeLast(40)]),
-            SoftwareToolJsonContext.Default.SoftwareToolRunResponse);
+        finally
+        {
+            service.DiscardPlan(plan.PlanId);
+        }
     }
 
     private async Task AuthorizePlannedStepsAsync(SoftwarePlan plan, string runId, ToolRunContext execution)

@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Reflection;
 using Dsh.Agent;
 using Dsh.Boot;
@@ -25,9 +24,12 @@ public sealed class SoftwareService : IDisposable
     private readonly string? _homeDirOverride;
     private readonly ISoftwareCommandRunner _runner;
     private readonly bool _ownsRunner;
-    private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeRuns = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, PlannedExecution> _plannedPlans = new(StringComparer.Ordinal);
-    private readonly object _probeCacheLock = new();
+    private readonly Lock _activeRunsLock = new();
+    private readonly Dictionary<string, CancellationTokenSource> _activeRuns = new(StringComparer.Ordinal);
+    private readonly Lock _plannedLock = new();
+    private readonly Dictionary<string, PlannedExecution> _plannedPlans = new(StringComparer.Ordinal);
+    private readonly Queue<string> _plannedOrder = new();
+    private readonly Lock _probeCacheLock = new();
     private CachedSnapshotProbe? _probeCache;
     private bool _disposed;
 
@@ -108,7 +110,7 @@ public sealed class SoftwareService : IDisposable
         var (facts, loadResult, store, state, effectivePath) = PrepareContext();
         var mode = refreshLatest ? LatestFetchMode.Force : LatestFetchMode.CacheOnly;
         var statuses = await GetOrProbeStatusesAsync(
-            loadResult.Document, state, facts, effectivePath, store, mode, forceProbe: refreshLatest, cancellationToken).ConfigureAwait(false);
+            loadResult, state, facts, effectivePath, store, mode, forceProbe: refreshLatest, cancellationToken).ConfigureAwait(false);
 
         var bundlesByItem = IndexBundles(loadResult.Document);
         var items = statuses.Select(status => new SoftwareSnapshotItem(
@@ -128,17 +130,31 @@ public sealed class SoftwareService : IDisposable
         string operation,
         IReadOnlyList<string> items,
         bool force = false,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool issuePlanId = true)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var (facts, loadResult, store, state, effectivePath) = PrepareContext();
         var statuses = await GetOrProbeStatusesAsync(
-            loadResult.Document, state, facts, effectivePath, store, LatestFetchMode.CacheOnly, forceProbe: false, cancellationToken).ConfigureAwait(false);
+            loadResult, state, facts, effectivePath, store, LatestFetchMode.CacheOnly, forceProbe: false, cancellationToken).ConfigureAwait(false);
 
         var plan = BuildPlan(operation, items, force, statuses, loadResult.Document, state, store, facts);
-        if (plan.PlanId is { } planId)
-            StorePlannedExecution(planId, new PlannedExecution(plan, operation, items, facts, loadResult, store, state, effectivePath));
+        if (issuePlanId)
+        {
+            var planId = Guid.NewGuid().ToString("N");
+            plan = plan with { PlanId = planId };
+            var presentIds = new HashSet<string>(statuses.Where(s => s.Present).Select(s => s.Id), StringComparer.Ordinal);
+            StorePlannedExecution(planId, new PlannedExecution(plan, operation, items, facts, loadResult, store, state, effectivePath, presentIds));
+        }
         return plan;
+    }
+
+    public void DiscardPlan(string? planId)
+    {
+        if (string.IsNullOrWhiteSpace(planId))
+            return;
+        lock (_plannedLock)
+            _plannedPlans.Remove(planId);
     }
 
     public async Task<SoftwareRunSummary> RunAsync(
@@ -156,17 +172,18 @@ public sealed class SoftwareService : IDisposable
 
         if (!string.IsNullOrWhiteSpace(planId))
         {
-            if (!_plannedPlans.TryRemove(planId, out var planned))
-                throw new InvalidOperationException($"Software plan '{planId}' is missing or expired; re-plan before running.");
-            SoftwarePlanner.ValidateApprovedPlan(planned.Plan, planned.LoadResult.Document, planned.Facts);
+            var planned = TakePlannedExecution(planId)
+                ?? throw new InvalidOperationException($"Software plan '{planId}' is missing or expired; re-plan before running.");
+            SoftwarePlanner.ValidateApprovedPlan(planned.Plan, planned.LoadResult.Document, planned.Facts, planned.PresentIds);
             return await ExecutePlannedAsync(runId, planned, onEvent, cancellationToken, runContext).ConfigureAwait(false);
         }
 
         var (facts, loadResult, store, state, effectivePath) = PrepareContext();
         var statuses = await GetOrProbeStatusesAsync(
-            loadResult.Document, state, facts, effectivePath, store, LatestFetchMode.CacheOnly, forceProbe: false, cancellationToken).ConfigureAwait(false);
+            loadResult, state, facts, effectivePath, store, LatestFetchMode.CacheOnly, forceProbe: false, cancellationToken).ConfigureAwait(false);
+        var presentIds = new HashSet<string>(statuses.Where(s => s.Present).Select(s => s.Id), StringComparer.Ordinal);
         var plan = BuildPlan(operation, items, force, statuses, loadResult.Document, state, store, facts);
-        return await ExecutePlannedAsync(runId, new PlannedExecution(plan, operation, items, facts, loadResult, store, state, effectivePath), onEvent, cancellationToken, runContext).ConfigureAwait(false);
+        return await ExecutePlannedAsync(runId, new PlannedExecution(plan, operation, items, facts, loadResult, store, state, effectivePath, presentIds), onEvent, cancellationToken, runContext).ConfigureAwait(false);
     }
 
     public async Task<SoftwareRunSummary> RunPlanAsync(
@@ -180,23 +197,29 @@ public sealed class SoftwareService : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(runId);
         ArgumentNullException.ThrowIfNull(plan);
 
-        if (plan.PlanId is { } id && _plannedPlans.TryRemove(id, out var cached))
+        if (plan.PlanId is { } id && TakePlannedExecution(id) is { } cached)
         {
-            SoftwarePlanner.ValidateApprovedPlan(cached.Plan, cached.LoadResult.Document, cached.Facts);
+            SoftwarePlanner.ValidateApprovedPlan(cached.Plan, cached.LoadResult.Document, cached.Facts, cached.PresentIds);
             return await ExecutePlannedAsync(runId, cached, onEvent, cancellationToken, runContext).ConfigureAwait(false);
         }
 
         var (facts, loadResult, store, state, effectivePath) = PrepareContext();
-        SoftwarePlanner.ValidateApprovedPlan(plan, loadResult.Document, facts);
-        return await ExecutePlannedAsync(runId, new PlannedExecution(plan, "install", [], facts, loadResult, store, state, effectivePath), onEvent, cancellationToken, runContext).ConfigureAwait(false);
+        var statuses = await GetOrProbeStatusesAsync(
+            loadResult, state, facts, effectivePath, store, LatestFetchMode.CacheOnly, forceProbe: false, cancellationToken).ConfigureAwait(false);
+        var presentIds = new HashSet<string>(statuses.Where(s => s.Present).Select(s => s.Id), StringComparer.Ordinal);
+        SoftwarePlanner.ValidateApprovedPlan(plan, loadResult.Document, facts, presentIds);
+        return await ExecutePlannedAsync(runId, new PlannedExecution(plan, "install", [], facts, loadResult, store, state, effectivePath, presentIds), onEvent, cancellationToken, runContext).ConfigureAwait(false);
     }
 
     public bool CancelRun(string runId)
     {
-        if (_activeRuns.TryGetValue(runId, out var cts))
+        lock (_activeRunsLock)
         {
-            cts.Cancel();
-            return true;
+            if (_activeRuns.TryGetValue(runId, out var cts))
+            {
+                cts.Cancel();
+                return true;
+            }
         }
         return false;
     }
@@ -206,11 +229,25 @@ public sealed class SoftwareService : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(itemId);
         var (facts, loadResult, store, state, effectivePath) = PrepareContext();
-        if (!loadResult.Document.Tools.TryGetValue(itemId, out var tool))
+        if (!loadResult.Document.Tools.ContainsKey(itemId))
             throw new KeyNotFoundException($"Unknown software item '{itemId}'.");
 
-        var probe = await SoftwareStatusProbe.ProbeToolAsync(itemId, tool, loadResult.Document, facts, effectivePath, _runner, gate: null, cancellationToken).ConfigureAwait(false);
         var scope = CollectItemScope(loadResult.Document, itemId);
+        var cached = TryGetValidCache(loadResult, effectivePath);
+        if (cached is not null &&
+            cached.StatusesById.TryGetValue(itemId, out var cachedStatus) &&
+            cached.ProbesById.TryGetValue(itemId, out var cachedProbe) &&
+            scope.All(id => !loadResult.Document.Tools.ContainsKey(id) || cached.StatusesById.ContainsKey(id)))
+        {
+            List<SoftwareItemStatus> cachedScopeStatuses = [.. scope.Where(cached.StatusesById.ContainsKey).Select(id => cached.StatusesById[id])];
+            SoftwareProbeOut? cachedProbeOut = cachedProbe.ProbeCommand is not null
+                ? new SoftwareProbeOut(cachedProbe.ProbeCommand, cachedProbe.ProbeExitCode, cachedProbe.ProbeOutput ?? "")
+                : null;
+            var cachedPlan = SoftwarePlanner.PlanInstall([itemId], cachedScopeStatuses, loadResult.Document, facts, force: true);
+            return new SoftwareExplain(cachedStatus, DescribeItem(loadResult.Document, cachedStatus), cachedProbeOut, cachedPlan);
+        }
+
+        Dictionary<string, ToolProbeResult> collectedProbes = new(StringComparer.Ordinal);
         var statuses = await SoftwareStatusProbe.ProbeSnapshotAsync(
             loadResult.Document,
             state,
@@ -222,11 +259,14 @@ public sealed class SoftwareService : IDisposable
             _runner.RecommendedConcurrency(_options.Jobs ?? SoftwareOptions.DefaultJobs),
             cancellationToken,
             itemFilter: scope,
-            cachedProbes: new Dictionary<string, ToolProbeResult>(StringComparer.Ordinal) { [itemId] = probe }).ConfigureAwait(false);
+            cachedProbes: cached?.ProbesById,
+            collectedProbes: collectedProbes).ConfigureAwait(false);
+
+        MergeProbeCache(loadResult, effectivePath, statuses, collectedProbes, isFullSnapshot: false);
 
         var status = statuses.FirstOrDefault(item => string.Equals(item.Id, itemId, StringComparison.Ordinal))
             ?? throw new KeyNotFoundException($"Unknown software item '{itemId}'.");
-
+        var probe = collectedProbes[itemId];
         SoftwareProbeOut? probeOut = probe.ProbeCommand is not null
             ? new SoftwareProbeOut(probe.ProbeCommand, probe.ProbeExitCode, probe.ProbeOutput ?? "")
             : null;
@@ -257,8 +297,11 @@ public sealed class SoftwareService : IDisposable
         ToolRunContext? runContext)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        if (!_activeRuns.TryAdd(runId, linked))
-            throw new InvalidOperationException($"Software run '{runId}' is already active.");
+        lock (_activeRunsLock)
+        {
+            if (!_activeRuns.TryAdd(runId, linked))
+                throw new InvalidOperationException($"Software run '{runId}' is already active.");
+        }
 
         try
         {
@@ -288,12 +331,13 @@ public sealed class SoftwareService : IDisposable
         finally
         {
             InvalidateCache();
-            _activeRuns.TryRemove(runId, out _);
+            lock (_activeRunsLock)
+                _activeRuns.Remove(runId);
         }
     }
 
     private async Task<IReadOnlyList<SoftwareItemStatus>> GetOrProbeStatusesAsync(
-        CatalogDocument catalog,
+        CatalogLoadResult loadResult,
         SoftwareState state,
         SoftwareFacts facts,
         string effectivePath,
@@ -302,21 +346,17 @@ public sealed class SoftwareService : IDisposable
         bool forceProbe,
         CancellationToken cancellationToken)
     {
+        CachedSnapshotProbe? cached = null;
         if (!forceProbe && latestMode == LatestFetchMode.CacheOnly)
         {
-            lock (_probeCacheLock)
-            {
-                if (_probeCache is { } cached &&
-                    DateTimeOffset.UtcNow - cached.ProbedAt < ProbeCacheTtl &&
-                    string.Equals(cached.EffectivePath, effectivePath, StringComparison.Ordinal))
-                {
-                    return cached.Statuses;
-                }
-            }
+            cached = TryGetValidCache(loadResult, effectivePath);
+            if (cached is { IsFullSnapshot: true })
+                return [.. cached.StatusesById.OrderBy(static pair => pair.Key, StringComparer.Ordinal).Select(static pair => pair.Value)];
         }
 
+        Dictionary<string, ToolProbeResult> collectedProbes = new(StringComparer.Ordinal);
         var statuses = await SoftwareStatusProbe.ProbeSnapshotAsync(
-            catalog,
+            loadResult.Document,
             state,
             facts,
             effectivePath,
@@ -324,18 +364,78 @@ public sealed class SoftwareService : IDisposable
             latestMode,
             store,
             _runner.RecommendedConcurrency(_options.Jobs ?? SoftwareOptions.DefaultJobs),
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            cachedProbes: cached?.ProbesById,
+            collectedProbes: collectedProbes).ConfigureAwait(false);
 
-        lock (_probeCacheLock)
-            _probeCache = new CachedSnapshotProbe(statuses, facts, effectivePath, DateTimeOffset.UtcNow);
+        MergeProbeCache(loadResult, effectivePath, statuses, collectedProbes, isFullSnapshot: true);
         return statuses;
+    }
+
+    private CachedSnapshotProbe? TryGetValidCache(CatalogLoadResult loadResult, string effectivePath)
+    {
+        lock (_probeCacheLock)
+        {
+            if (_probeCache is { } cached &&
+                DateTimeOffset.UtcNow - cached.ProbedAt < ProbeCacheTtl &&
+                ReferenceEquals(cached.Catalog, loadResult.Document) &&
+                string.Equals(cached.OverlayKey, loadResult.OverlayKey, StringComparison.Ordinal) &&
+                string.Equals(cached.EffectivePath, effectivePath, StringComparison.Ordinal))
+            {
+                return cached;
+            }
+            return null;
+        }
+    }
+
+    private void MergeProbeCache(
+        CatalogLoadResult loadResult,
+        string effectivePath,
+        IReadOnlyList<SoftwareItemStatus> statuses,
+        IReadOnlyDictionary<string, ToolProbeResult> probes,
+        bool isFullSnapshot)
+    {
+        lock (_probeCacheLock)
+        {
+            var canMerge = _probeCache is { } existing &&
+                DateTimeOffset.UtcNow - existing.ProbedAt < ProbeCacheTtl &&
+                ReferenceEquals(existing.Catalog, loadResult.Document) &&
+                string.Equals(existing.OverlayKey, loadResult.OverlayKey, StringComparison.Ordinal) &&
+                string.Equals(existing.EffectivePath, effectivePath, StringComparison.Ordinal);
+
+            Dictionary<string, SoftwareItemStatus> mergedStatuses = canMerge
+                ? new Dictionary<string, SoftwareItemStatus>(_probeCache!.StatusesById, StringComparer.Ordinal)
+                : new Dictionary<string, SoftwareItemStatus>(StringComparer.Ordinal);
+            foreach (var status in statuses)
+                mergedStatuses[status.Id] = status;
+
+            Dictionary<string, ToolProbeResult> mergedProbes = canMerge
+                ? new Dictionary<string, ToolProbeResult>(_probeCache!.ProbesById, StringComparer.Ordinal)
+                : new Dictionary<string, ToolProbeResult>(StringComparer.Ordinal);
+            foreach (var (id, probe) in probes)
+                mergedProbes[id] = probe;
+
+            var probedAt = canMerge ? _probeCache!.ProbedAt : DateTimeOffset.UtcNow;
+            var full = isFullSnapshot || (canMerge && _probeCache!.IsFullSnapshot);
+            _probeCache = new CachedSnapshotProbe(mergedStatuses, mergedProbes, loadResult.Document, loadResult.OverlayKey, effectivePath, probedAt, full);
+        }
     }
 
     private void StorePlannedExecution(string planId, PlannedExecution planned)
     {
-        if (_plannedPlans.Count >= MaxPlannedPlans)
-            _plannedPlans.Clear();
-        _plannedPlans[planId] = planned;
+        lock (_plannedLock)
+        {
+            while (_plannedPlans.Count >= MaxPlannedPlans && _plannedOrder.TryDequeue(out var oldest))
+                _plannedPlans.Remove(oldest);
+            _plannedPlans[planId] = planned;
+            _plannedOrder.Enqueue(planId);
+        }
+    }
+
+    private PlannedExecution? TakePlannedExecution(string planId)
+    {
+        lock (_plannedLock)
+            return _plannedPlans.Remove(planId, out var planned) ? planned : null;
     }
 
     private (SoftwareFacts Facts, CatalogLoadResult Catalog, SoftwareStateStore Store, SoftwareState State, string EffectivePath) PrepareContext()
@@ -425,22 +525,32 @@ public sealed class SoftwareService : IDisposable
         if (_disposed)
             return;
         _disposed = true;
-        foreach (var (_, cts) in _activeRuns)
+        lock (_activeRunsLock)
         {
-            cts.Cancel();
-            cts.Dispose();
+            foreach (var (_, cts) in _activeRuns)
+            {
+                cts.Cancel();
+                cts.Dispose();
+            }
+            _activeRuns.Clear();
         }
-        _activeRuns.Clear();
-        _plannedPlans.Clear();
+        lock (_plannedLock)
+        {
+            _plannedPlans.Clear();
+            _plannedOrder.Clear();
+        }
         if (_ownsRunner && _runner is IDisposable disposable)
             disposable.Dispose();
     }
 
     private sealed record CachedSnapshotProbe(
-        IReadOnlyList<SoftwareItemStatus> Statuses,
-        SoftwareFacts Facts,
+        IReadOnlyDictionary<string, SoftwareItemStatus> StatusesById,
+        IReadOnlyDictionary<string, ToolProbeResult> ProbesById,
+        CatalogDocument Catalog,
+        string OverlayKey,
         string EffectivePath,
-        DateTimeOffset ProbedAt);
+        DateTimeOffset ProbedAt,
+        bool IsFullSnapshot);
 
     private sealed record PlannedExecution(
         SoftwarePlan Plan,
@@ -450,5 +560,6 @@ public sealed class SoftwareService : IDisposable
         CatalogLoadResult LoadResult,
         SoftwareStateStore Store,
         SoftwareState State,
-        string EffectivePath);
+        string EffectivePath,
+        IReadOnlySet<string> PresentIds);
 }

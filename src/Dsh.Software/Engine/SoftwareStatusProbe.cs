@@ -50,7 +50,8 @@ public static partial class SoftwareStatusProbe
         int concurrency,
         CancellationToken cancellationToken,
         IReadOnlySet<string>? itemFilter = null,
-        IReadOnlyDictionary<string, ToolProbeResult>? cachedProbes = null)
+        IReadOnlyDictionary<string, ToolProbeResult>? cachedProbes = null,
+        IDictionary<string, ToolProbeResult>? collectedProbes = null)
     {
         using var gate = new SemaphoreSlim(Math.Max(1, concurrency));
         var toolDetectTasks = catalog.Tools
@@ -67,7 +68,10 @@ public static partial class SoftwareStatusProbe
         HashSet<string> presentIds = new(StringComparer.Ordinal);
         foreach (var (id, task) in toolDetectTasks)
         {
-            if (task.Result.Present)
+            var probeResult = task.Result;
+            if (collectedProbes is not null)
+                collectedProbes[id] = probeResult;
+            if (probeResult.Present)
                 presentIds.Add(id);
         }
 

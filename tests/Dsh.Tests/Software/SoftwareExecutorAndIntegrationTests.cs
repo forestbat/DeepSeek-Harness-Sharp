@@ -159,6 +159,50 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         Assert.True(statusTool.IsConcurrencySafe?.Invoke(JsonDocument.Parse("{}").RootElement));
         Assert.True(installTool.MediatesFileAccess);
 
+        // 0. software_plan omits plan_id, and ExplainAsync reuses cached snapshot probes.
+        using (ApprovalAnswerers.AutoApprove(ctx))
+        {
+            var planResult = await runtime.Execute(new ToolExecutionInput
+            {
+                CallId = ToolCallId.Create(Guid.NewGuid().ToString("N")),
+                Name = "software_plan",
+                Arguments = JsonDocument.Parse("""{"items":["sample-pkg"]}""").RootElement,
+                Agent = agent,
+                Signal = TestContext.Current.CancellationToken,
+            });
+            var planSuccess = Assert.IsType<ToolExecutionResult.Success>(planResult);
+            Assert.False(planSuccess.Value.TryGetProperty("plan_id", out _));
+        }
+        Assert.Equal(1, countingRunner.ProbeCount("sample-pkg"));
+        Assert.Equal(1, countingRunner.ProbeCount("fresh-pkg"));
+
+        _ = await service.ExplainAsync("sample-pkg", TestContext.Current.CancellationToken);
+        Assert.Equal(1, countingRunner.ProbeCount("sample-pkg"));
+
+        // Editing an overlay file must invalidate SoftwareService's probe cache immediately without waiting for TTL expiry.
+        File.WriteAllText(overlayPath, """
+            {
+              "tools": {
+                "sample-pkg": {
+                  "desc": "Sample pkg",
+                  "detect": { "cmd": "sample-pkg --version", "version": "v(\\S+)" },
+                  "install": [{ "run": "install sample-pkg" }]
+                },
+                "fresh-pkg": {
+                  "desc": "Fresh pkg",
+                  "detect": { "cmd": "fresh-pkg --version", "version": "v(\\S+)" },
+                  "install": [{ "run": "install fresh-pkg" }]
+                },
+                "overlay-added-pkg": {
+                  "desc": "Added after edit",
+                  "install": [{ "run": "install overlay-added-pkg" }]
+                }
+              }
+            }
+            """);
+        var afterOverlayEdit = await service.QuerySnapshotAsync(cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Contains(afterOverlayEdit.Items, item => item.Status.Id == "overlay-added-pkg");
+
         // 1. User denial rejects software_install before running.
         using (ApprovalAnswerers.DenyAll(ctx))
         {
@@ -192,11 +236,11 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         });
         Assert.True(blacklisted.IsError);
 
-        // Both failed runs share the 30s probe cache so each tool in the catalog was probed only once.
-        Assert.Equal(1, countingRunner.ProbeCount("sample-pkg"));
-        Assert.Equal(1, countingRunner.ProbeCount("fresh-pkg"));
+        // Both failed runs share the 30s probe cache so each tool in the catalog was probed only once after overlay edit.
+        Assert.Equal(2, countingRunner.ProbeCount("sample-pkg"));
+        Assert.Equal(2, countingRunner.ProbeCount("fresh-pkg"));
 
-        // 3. Approved install reuses cached Plan probes and verifies post-install once (1 + 1 = 2 total).
+        // 3. Approved install reuses cached Plan probes and verifies post-install once (2 + 1 = 3 total).
         currentSafety = new SafetySettings { AutoApprove = false };
         using (ApprovalAnswerers.AutoApprove(ctx))
         {
@@ -211,10 +255,10 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
             var success = Assert.IsType<ToolExecutionResult.Success>(approved);
             Assert.False(success.IsError);
             Assert.True(success.Value.GetProperty("succeeded").GetBoolean());
-            Assert.Equal(2, countingRunner.ProbeCount("fresh-pkg"));
+            Assert.Equal(3, countingRunner.ProbeCount("fresh-pkg"));
         }
 
-        // 4. Starting from a cold cache, Plan -> Run probes an item once during Plan and once during post-install verify (never double-planning).
+        // 4. Cold cache ExplainAsync probes once and caches for repeat ExplainAsync calls; Plan -> Run reuses it and verifies once.
         var coldHome = new HarnessHome(Path.Combine(_root, "tools-cold-home"));
         var coldRunner = new CountingScriptedRunner();
         var coldCtx = new Context();
@@ -226,6 +270,10 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         using var coldAgent = new AgentLoopAgent(coldCtx, sessionId, new AgentOptions(), session, _ => 0);
         using var coldService = new SoftwareService(coldHome, new SoftwareOptions { CatalogOverlayPaths = [overlayPath] }, coldCtx, homeDirOverride: _root, runnerOverride: coldRunner);
         using var coldTools = new SoftwareTools(coldService).Register(coldCtx);
+        _ = await coldService.ExplainAsync("sample-pkg", TestContext.Current.CancellationToken);
+        _ = await coldService.ExplainAsync("sample-pkg", TestContext.Current.CancellationToken);
+        Assert.Equal(1, coldRunner.ProbeCount("sample-pkg"));
+        Assert.Equal(0, coldRunner.ProbeCount("fresh-pkg"));
         var coldExec = await coldRuntime.Execute(new ToolExecutionInput
         {
             CallId = ToolCallId.Create(Guid.NewGuid().ToString("N")),

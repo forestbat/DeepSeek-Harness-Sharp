@@ -109,4 +109,5 @@ public sealed record CatalogDocument(
 
 public sealed record CatalogLoadResult(
     CatalogDocument Document,
-    IReadOnlyList<string> Warnings);
+    IReadOnlyList<string> Warnings,
+    string OverlayKey = "");

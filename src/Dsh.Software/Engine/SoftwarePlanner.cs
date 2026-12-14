@@ -216,14 +216,18 @@ public static class SoftwarePlanner
         return BuildPlanResult(combined, skipped, facts);
     }
 
-    public static void ValidateApprovedPlan(SoftwarePlan plan, CatalogDocument catalog, SoftwareFacts facts)
+    public static void ValidateApprovedPlan(
+        SoftwarePlan plan,
+        CatalogDocument catalog,
+        SoftwareFacts facts,
+        IReadOnlySet<string>? presentIds = null)
     {
         foreach (var unit in plan.Units)
         {
             if (!catalog.Tools.TryGetValue(unit.Id, out var tool))
                 throw new InvalidOperationException($"Approved plan references unknown catalog tool '{unit.Id}'.");
 
-            var selection = ChooseToolRoute(unit.Id, tool, catalog, facts);
+            var selection = ChooseToolRoute(unit.Id, tool, catalog, facts, presentIds);
             if (selection.Chosen is not { } chosen)
                 throw new InvalidOperationException($"Approved route for '{unit.Id}' is no longer applicable ({selection.Reason ?? "unavailable"}).");
 
@@ -460,7 +464,7 @@ public static class SoftwarePlanner
     {
         var ordered = TopoSort(units);
         var lowSpace = ProbeLowDiskSpace(facts.HomeDir, facts.StateDir);
-        return new SoftwarePlan(ordered, skipped, lowSpace, Guid.NewGuid().ToString("N"));
+        return new SoftwarePlan(ordered, skipped, lowSpace);
     }
 
     private static List<SoftwarePlanUnit> TopoSort(List<SoftwarePlanUnit> units)
