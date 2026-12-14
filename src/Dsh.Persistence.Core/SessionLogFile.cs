@@ -5,13 +5,20 @@ namespace Dsh.Persistence;
 /**
  * 按**路径**读一份会话日志: 帧视图、全量事件、目录枚举。
  *
- * 两个后端都要读 jsonl 日志字节 —— 文件后端就是它自己那份, 数据库后端在"第一次切到库里"时把现成的日志导进来。
+ * 两个后端都要读 jsonl 日志字节 —— 文件后端就是它自己那份, 数据库后端把现成的日志同步进库(首次全量, 之后每次启动只补变化)。
  * 这些动作只依赖磁盘格式, 不依赖"谁在写", 所以放在格式层: 库插件因此不必引用文件插件。
  */
 public static class SessionLogFile
 {
     /** 日志 与 其帧索引并排读时的共享方式: 宿主可能正开着同一个会话在写。 */
     private const FileShare LiveReadShare = FileShare.ReadWrite | FileShare.Delete;
+
+    /** 读头部时的起始块与上限: 一行头(frames/明文一样)很小, 不为它把整份日志读进内存。 */
+    private const int HeaderBlockBytes = 4096;
+    private const int MaxHeaderBytes = 1 << 20;
+
+    /** 目录里的一份 jsonl 日志文件(只看文件系统, 不读内容)。 */
+    public readonly record struct LogFile(string Path, long Length, DateTime WriteTimeUtc);
 
     /** 帧视图(头帧 + 按区间读帧); 索引缺失或只有头帧时返回 null(调用方决定退回事件读取还是重建索引)。 */
     public static SessionLogFrames? ReadFrames(string logPath)
@@ -148,6 +155,28 @@ public static class SessionLogFile
     /** 目录里的全部会话(按日志头行读出): 导入时用它枚举, 与文件后端的 List 同一套磁盘布局。 */
     public static IEnumerable<SessionPersistenceSnapshot> List(string root)
     {
+        foreach (var file in EnumerateLogFiles(root))
+        {
+            if (TryReadHeader(file.Path) is not { } metadata)
+                continue;
+            yield return new SessionPersistenceSnapshot
+            {
+                Header = metadata.Meta,
+                InheritedEventCount = metadata.InheritedEventCount,
+                EventCount = SessionLogIndex.TryLoad(file.Path)?.EventCount,
+                SizeBytes = file.Length,
+                Revision = file.Path,
+            };
+        }
+    }
+
+    /**
+     * 目录里的全部日志文件(按项目/会话目录排序), 只看路径、大小与修改时间, 不读任何内容。
+     *
+     * 增量同步按(长度, 修改时间)判断一份日志动过没有: 没动过的文件连头都不用开。
+     */
+    public static IEnumerable<LogFile> EnumerateLogFiles(string root)
+    {
         if (!Directory.Exists(root))
             yield break;
         foreach (var project in Directory.EnumerateDirectories(root).OrderBy(path => path, StringComparer.Ordinal))
@@ -157,18 +186,10 @@ public static class SessionLogFile
                 foreach (var compression in new[] { JsonlCompression.Zstd, JsonlCompression.None })
                 {
                     var path = Path.Combine(session, $"session{JsonlLayout.LogSuffix(compression)}");
-                    if (!File.Exists(path))
+                    var info = new FileInfo(path);
+                    if (!info.Exists)
                         continue;
-                    if (TryReadHeader(path) is not { } metadata)
-                        continue;
-                    yield return new SessionPersistenceSnapshot
-                    {
-                        Header = metadata.Meta,
-                        InheritedEventCount = metadata.InheritedEventCount,
-                        EventCount = SessionLogIndex.TryLoad(path)?.EventCount,
-                        SizeBytes = new FileInfo(path).Length,
-                        Revision = path,
-                    };
+                    yield return new LogFile(path, info.Length, info.LastWriteTimeUtc);
                     break;
                 }
             }
@@ -180,23 +201,71 @@ public static class SessionLogFile
     {
         try
         {
-            var bytes = File.ReadAllBytes(logPath);
-            if (bytes.Length == 0)
-                return null;
-            if (bytes[0] != 0x28 || bytes[1] != 0xB5 || bytes[2] != 0x2F || bytes[3] != 0xFD)
-            {
-                var headerEnd = Array.IndexOf(bytes, (byte)'\n');
-                return headerEnd < 0 ? null : SessionLogHeader.ParseHeaderRecord(bytes.AsSpan(0, headerEnd + 1).ToArray());
-            }
-            var scan = ZstdFrames.Scan(bytes, maxFrames: 1);
-            return scan.Frames.Count == 0
-                ? null
-                : SessionLogHeader.ParseHeaderRecord(
-                    ZstdFrames.DecompressFrame(bytes, scan.Frames[0].Start, scan.Frames[0].End - scan.Frames[0].Start, scan.Frames[0].Start));
+            var record = ReadHeaderRecord(logPath);
+            return record is null ? null : SessionLogHeader.ParseHeaderRecord(record);
         }
         catch (Exception error) when (error is IOException or FormatException or UnauthorizedAccessException)
         {
             return null;
+        }
+    }
+
+    /** 头帧/头行解出来的那一条记录(带结尾换行); 只读文件开头, 不为一行头把整份日志读进内存。 */
+    private static byte[]? ReadHeaderRecord(string logPath)
+    {
+        using var stream = new FileStream(logPath, FileMode.Open, FileAccess.Read, LiveReadShare);
+        Span<byte> magic = stackalloc byte[4];
+        if (stream.ReadAtLeast(magic, magic.Length, throwOnEndOfStream: false) < magic.Length)
+            return null;
+        stream.Position = 0;
+        return magic[0] == 0x28 && magic[1] == 0xB5 && magic[2] == 0x2F && magic[3] == 0xFD
+            ? ReadFirstFramePlain(stream)
+            : ReadFirstLine(stream);
+    }
+
+    /** 明文日志的头行: 读到第一个换行为止。 */
+    private static byte[]? ReadFirstLine(Stream stream)
+    {
+        var buffer = new byte[HeaderBlockBytes];
+        var filled = 0;
+        while (true)
+        {
+            if (filled == buffer.Length)
+            {
+                if (filled >= MaxHeaderBytes)
+                    return null;
+                Array.Resize(ref buffer, Math.Min(buffer.Length * 2, MaxHeaderBytes));
+            }
+            var read = stream.Read(buffer, filled, buffer.Length - filled);
+            if (read == 0)
+                return null;
+            filled += read;
+            var end = buffer.AsSpan(0, filled).IndexOf((byte)'\n');
+            if (end >= 0)
+                return buffer[..(end + 1)];
+        }
+    }
+
+    /** zstd 日志的头帧(第一帧): 按帧头声明的长度把这一个帧读全再解压。 */
+    private static byte[]? ReadFirstFramePlain(Stream stream)
+    {
+        var buffer = new byte[HeaderBlockBytes];
+        var filled = 0;
+        while (true)
+        {
+            if (filled == buffer.Length)
+            {
+                if (filled >= MaxHeaderBytes)
+                    return null;
+                Array.Resize(ref buffer, Math.Min(buffer.Length * 2, MaxHeaderBytes));
+            }
+            var read = stream.Read(buffer, filled, buffer.Length - filled);
+            if (read == 0)
+                return null;
+            filled += read;
+            if (!ZstdFrames.TryReadFrameLength(buffer.AsSpan(0, filled), out var length))
+                continue;
+            return ZstdFrames.DecompressFrame(buffer.AsSpan(0, length), 0);
         }
     }
 

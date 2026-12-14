@@ -25,8 +25,8 @@ internal sealed class HarnessRemoteRepairBackend(HarnessApp app) : IRepairBacken
             var source = string.IsNullOrWhiteSpace(directory) ? paths.SessionsPath : Path.GetFullPath(directory);
             if (!System.IO.Directory.Exists(source))
                 return new RemoteRepairResult(0, $"目录不存在: {source}");
-            var imported = database.ImportFrom(source);
-            return new RemoteRepairResult(imported, $"从 {source} 补导了 {imported} 份会话");
+            var imported = database.SyncFrom(source);
+            return new RemoteRepairResult(imported, $"从 {source} 同步了 {imported} 份会话");
         }, cancellationToken);
 
     public Task<RemoteRepairResult> RepairExportAsync(string? sessionId, string? directory, CancellationToken cancellationToken)

@@ -50,10 +50,10 @@ public sealed class Plugin(string packageName) : IDshPlugin
     }
 
     /**
-     * 按设置打开本地库; 库文件第一次出现时把现成的 jsonl 日志原样导进来(头帧与帧字节都不重编码)。
+     * 按设置打开本地库, 并把 jsonl 目录的会话同步进来(库里没有的导入, 库里少一段的接上尾巴; 头帧与帧字节都不重编码)。
+     * 库文件早就存在时同样做 —— 切换后不会只有新建库那一次才导。
      *
-     * 打开发生在归属进程的启动阶段: 拿不到库就把原始错误写进 `run/host.health` 再抛出去,
-     * 由入口决定退出 —— 带着"没有会话后端"继续跑只会把故障推迟到用户点开会话那一刻。
+     * 打开发生在归属进程的启动阶段: 拿不到库就把原始错误写进 `run/host.health` 再抛出去, 由入口决定退出 —— 带着"没有会话后端"继续跑只会把故障推迟到用户点开会话那一刻。
      */
     internal static DatabaseSessionPersistence Create(DshPaths paths, SessionStorageSettings settings, Logger logger)
     {
@@ -93,8 +93,14 @@ public sealed class Plugin(string packageName) : IDshPlugin
             At: DateTimeOffset.UtcNow,
             Version: engineVersion,
             DatabasePath: databasePath));
-        if (fresh && Directory.Exists(paths.SessionsPath))
-            logger.Info($"session database: import {persistence.ImportFrom(paths.SessionsPath)} session(s) from {paths.SessionsPath}");
+        if (Directory.Exists(paths.SessionsPath))
+        {
+            // 库可能是上一轮实验留下的(里面有旧会话), 而日常用的 jsonl 目录还在长: 每次都同步,
+            // 没动过的日志由库里的记账跳过, 所以"什么都没变"的启动只花一次目录枚举。
+            var synced = persistence.SyncFrom(paths.SessionsPath);
+            if (fresh || synced > 0)
+                logger.Info($"session database: synced {synced} session(s) from {paths.SessionsPath}");
+        }
         logger.Info($"session database: {databasePath} (engine {engineVersion}, node {persistence.NodeId})");
         return persistence;
     }

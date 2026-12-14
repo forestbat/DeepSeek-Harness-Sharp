@@ -646,6 +646,150 @@ public sealed class DatabaseSessionPersistenceTests : IDisposable
             AssertEventsEqual(events, reader.Read());
         }
     }
+
+    /** 库早就存在(里面有旧会话)时, jsonl 目录里的会话同样要同步进来。 */
+    [Fact]
+    public void SyncFromJsonl_ImportsMissingSessionsIntoAnExistingDatabase()
+    {
+        var root = NewRoot();
+        var jsonlRoot = Path.Combine(root, "sessions");
+        var inDatabase = BuildSourceSession();
+        var inJsonl = BuildSourceSession();
+        using var database = Open(root);
+        using (var handle = database.Create(inDatabase.Header))
+        {
+            handle.Append(inDatabase.SnapshotEvents());
+            handle.Flush();
+        }
+        using (var jsonl = new JsonlSessionPersistence(jsonlRoot))
+        {
+            using (var handle = jsonl.Create(inJsonl.Header))
+            {
+                handle.Append(inJsonl.SnapshotEvents());
+                handle.Flush();
+            }
+            jsonl.Rename(inJsonl.Header.Id, "renamed in jsonl");
+        }
+        Assert.Equal(1, database.SyncFrom(jsonlRoot));
+        AssertEventsEqual(inJsonl.SnapshotEvents(), ReadAll(database, inJsonl.Header.Id));
+        Assert.Equal("renamed in jsonl", database.Stat(inJsonl.Header.Id)?.Header.Title);
+        AssertEventsEqual(inDatabase.SnapshotEvents(), ReadAll(database, inDatabase.Header.Id));
+        // 记账之后没有变化的第二次同步什么都不做
+        Assert.Equal(0, database.SyncFrom(jsonlRoot));
+    }
+
+    /** 库里有这份会话的旧版本(条数更少): jsonl 后来多写出来的那段要接进库。 */
+    [Fact]
+    public void SyncFromJsonl_AppendsTheJsonlTailToASessionAlreadyInTheDatabase()
+    {
+        var root = NewRoot();
+        var jsonlRoot = Path.Combine(root, "sessions");
+        var session = BuildSourceSession();
+        var events = session.SnapshotEvents();
+        using var database = Open(root);
+        using (var jsonl = new JsonlSessionPersistence(jsonlRoot))
+        {
+            using (var handle = jsonl.Create(session.Header))
+            {
+                handle.Append([.. events.Take(3)]);
+                handle.Flush();
+            }
+            Assert.Equal(1, database.ImportFrom(jsonlRoot));
+            Assert.Equal(3, database.StoredEventCount(session.Header.Id));
+            using (var handle = jsonl.Open(session.Header.Id, SessionAccess.Write))
+            {
+                handle.Append([.. events.Skip(3)]);
+                handle.Flush();
+            }
+        }
+        Assert.Equal(1, database.SyncFrom(jsonlRoot));
+        AssertEventsEqual(events, ReadAll(database, session.Header.Id));
+    }
+
+    /** 库比 jsonl 新(库里写到后面, jsonl 那边动过但条数更少): 不能拿 jsonl 的旧历史盖回来。 */
+    [Fact]
+    public void SyncFromJsonl_LeavesASessionTheDatabaseIsAheadOfAlone()
+    {
+        var root = NewRoot();
+        var jsonlRoot = Path.Combine(root, "sessions");
+        var session = BuildSourceSession();
+        var events = session.SnapshotEvents();
+        using (var jsonl = new JsonlSessionPersistence(jsonlRoot))
+        using (var handle = jsonl.Create(session.Header))
+        {
+            handle.Append([.. events.Take(3)]);
+            handle.Flush();
+        }
+        using var database = Open(root);
+        Assert.Equal(1, database.SyncFrom(jsonlRoot));
+        using (var handle = database.Open(session.Header.Id, SessionAccess.Write))
+        {
+            handle.Append([.. events.Skip(3)]);
+            handle.Flush();
+        }
+        using (var jsonl = new JsonlSessionPersistence(jsonlRoot))
+        using (var handle = jsonl.Open(session.Header.Id, SessionAccess.Write))
+        {
+            handle.Append([.. events.Skip(3).Take(1)]);
+            handle.Flush();
+        }
+        Assert.Equal(0, database.SyncFrom(jsonlRoot));
+        AssertEventsEqual(events, ReadAll(database, session.Header.Id));
+    }
+
+    /** 明文 jsonl(没有帧索引)走"读事件 + 同一套切帧规则"这条路, 头部读取也只读开头那一段。 */
+    [Fact]
+    public void SyncFromJsonl_ImportsAPlainTextLog()
+    {
+        var root = NewRoot();
+        var jsonlRoot = Path.Combine(root, "sessions");
+        var session = BuildSourceSession();
+        var events = session.SnapshotEvents();
+        using (var jsonl = new JsonlSessionPersistence(jsonlRoot, compression: JsonlCompression.None))
+        using (var handle = jsonl.Create(session.Header))
+        {
+            handle.Append(events);
+            handle.Flush();
+        }
+        using var database = Open(root);
+        Assert.Equal(1, database.SyncFrom(jsonlRoot));
+        AssertEventsEqual(events, ReadAll(database, session.Header.Id));
+    }
+
+    /** 用户从 jsonl 切到 database: 库文件早就存在(上一次 database 时期留下的), jsonl 里的会话照样要进来。 */
+    [Fact]
+    public void PluginCreate_SyncsJsonlSessionsIntoAnExistingDatabase()
+    {
+        var root = NewRoot();
+        var paths = DshPaths.Resolve(root);
+        var settings = new SessionStorageSettings { Backend = SessionStorageSettings.DatabaseBackend };
+        var context = new Context();
+        var logger = context.LoggerFor("test");
+        var inDatabase = BuildSourceSession();
+        using (var first = Dsh.Persistence.Database.Plugin.Create(paths, settings, logger))
+        {
+            using var handle = first.Create(inDatabase.Header);
+            handle.Append(inDatabase.SnapshotEvents());
+            handle.Flush();
+        }
+        // 库建好之后, 用户还在日常的 jsonl 后端里写了一份新会话
+        var inJsonl = BuildSourceSession();
+        using (var jsonl = new JsonlSessionPersistence(paths.SessionsPath))
+        using (var handle = jsonl.Create(inJsonl.Header))
+        {
+            handle.Append(inJsonl.SnapshotEvents());
+            handle.Flush();
+        }
+        using var reopened = Dsh.Persistence.Database.Plugin.Create(paths, settings, logger);
+        AssertEventsEqual(inJsonl.SnapshotEvents(), ReadAll(reopened, inJsonl.Header.Id));
+        AssertEventsEqual(inDatabase.SnapshotEvents(), ReadAll(reopened, inDatabase.Header.Id));
+    }
+
+    private static IReadOnlyList<SessionEvent> ReadAll(DatabaseSessionPersistence persistence, SessionId id)
+    {
+        using var handle = persistence.Open(id, SessionAccess.Read);
+        return handle.Read();
+    }
 }
 
 
