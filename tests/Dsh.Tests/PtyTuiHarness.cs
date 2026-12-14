@@ -275,13 +275,12 @@ internal sealed class PtyTuiHarness : IDisposable
     }
 
     /**
-     * 隔离 home(项目内 tests/.scratch 下, 不污染用户目录): 复制真实 home 的配置与凭据, 保证插件能解析。
-     * Linux 上域套接字路径上限 108 字符, home 必须短: 用 tests/.scratch 下的 8 位目录名而非 GUID 全称。
+     * 隔离 home(项目内 .uds 下, 不污染用户目录): 复制真实 home 的配置与凭据, 保证插件能解析。
+     * macOS/Linux 域套接字路径上限很小(104/108 字符), 改用 .uds 短根目录确保套接字不超长。
      */
     private static string PrepareIsolatedHome()
     {
-        var home = Path.GetFullPath(Path.Combine(
-            TempTree.RepositoryRoot, "tests/.scratch", $"h{Guid.NewGuid():N}"[..9]));
+        var home = TempTree.CreateCompactSocketDirectory();
         RealHostProcesses.CopyRealConfiguration(home);
 
         // 用例断言的是默认布局几何: 去掉上一层会话里拖出来的 TUI 布局参数(侧栏宽度/输入栏高度),

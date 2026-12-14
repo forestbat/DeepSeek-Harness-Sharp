@@ -131,6 +131,49 @@ public sealed class ProjectionCacheTests
         Directory.Delete(root, recursive: true);
     }
 
+    [Fact]
+    public async Task NewerSaveSupersedesConcurrentOlderSave_AndDropCancelsInFlightSave()
+    {
+        var root = TempTree.CreateDirectory("projection-order");
+        try
+        {
+            var cache = new ProjectionCache(root);
+            var stale = Snapshot(nextSeq: 8, totalEvents: 8) with
+            {
+                Trace = [.. Enumerable.Range(0, 5000).Select(i => new TraceSnapshot
+                {
+                    Seq = i,
+                    Kind = 0,
+                    Title = $"item-{i}",
+                    Detail = "detail",
+                    Time = "00:00:00",
+                    Message = 0,
+                })],
+            };
+            var newer = Snapshot(nextSeq: 8, totalEvents: 8) with
+            {
+                Messages = [Snapshot(8, 8).Messages[0] with { Feedback = (int)MessageFeedback.Disliked }],
+            };
+
+            var firstSave = cache.SaveAsync("local", "race", stale, TestContext.Current.CancellationToken);
+            var secondSave = cache.SaveAsync("local", "race", newer, TestContext.Current.CancellationToken);
+            await Task.WhenAll(firstSave, secondSave);
+
+            var loaded = cache.TryLoad("local", "race", 4096, 8);
+            Assert.NotNull(loaded);
+            Assert.Equal((int)MessageFeedback.Disliked, Assert.Single(loaded.Messages).Feedback);
+
+            var droppedSave = cache.SaveAsync("local", "drop-race", stale, TestContext.Current.CancellationToken);
+            cache.Drop("local", "drop-race");
+            await droppedSave;
+            Assert.Null(cache.TryLoad("local", "drop-race", 4096, 8));
+        }
+        finally
+        {
+            TempTree.Delete(root);
+        }
+    }
+
     private static SessionEvent Anchor(long seq, long time, string type)
         => new SessionEvent { Type = type, Seq = seq, Time = time, Data = new TurnStartPayload(1) };
     [Fact]

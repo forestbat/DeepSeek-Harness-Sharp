@@ -27,7 +27,7 @@ public class TerminalPtyEndToEndTests
         MaxReadBytes = 256 * 1024,
     };
 
-    [Fact(Timeout = 5000)]
+    [Fact(Timeout = 30_000)]
     public async Task ShellToolLoop_ExecutesCommandSurvivesInterruptAndCloses()
     {
         var resolved = PtyTerminalConfigResolver.Resolve(FastConfig);

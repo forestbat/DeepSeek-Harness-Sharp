@@ -10,7 +10,8 @@ public sealed record SubagentNode(
     string Mode,
     string? Label,
     bool HasChildren,
-    bool Live = false);
+    bool Live = false,
+    long CreatedAt = 0);
 
 /**
  * TUI 侧子代理查询层: 目录由会话持有者给(客户端问宿主), 本进程只做缓存与树形重排。
@@ -73,7 +74,10 @@ internal sealed class SubagentDirectory(ITuiSessions sessions)
         {
             if (!byParent.TryGetValue(parentId, out var children))
                 return;
-            foreach (var child in children)
+            // 按创建时刻排: 宿主给的本就是创建序, 这一趟只在跨层级重排后把顺序重新确认一遍。
+            // 同一毫秒创建的两个兄弟会并列, OrderBy 是稳定排序, 并列时保留下来的正是宿主给的先后;
+            // 不能拿 id 兜底 —— 子会话 id 是随机 guid, 那样并列就成了随机换序。
+            foreach (var child in children.OrderBy(node => node.CreatedAt))
             {
                 if (!visited.Add(child.Id))
                     continue;

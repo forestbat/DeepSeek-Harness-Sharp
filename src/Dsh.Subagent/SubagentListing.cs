@@ -19,11 +19,6 @@ public sealed partial class SubagentRuntime
         public bool IsLive => Live is not null;
     }
 
-    /** 磁盘上子会话头部的缓存有效期: 目录每秒被刷新, 不该每秒把整份会话目录读一遍。 */
-    private const int PersistedListingTtlMs = 3000;
-
-    private (DateTimeOffset At, IReadOnlyList<SessionHeader> Headers)? _persistedListing;
-
     public Task<IReadOnlyList<SubagentListEntry>> ListChildrenAsync(SessionId parentSessionId, CancellationToken signal = default)
     {
         var sessions = SessionsOrThrow();
@@ -42,6 +37,7 @@ public sealed partial class SubagentRuntime
                 Mode = identity.Mode,
                 Label = identity.Label,
                 HasChildren = subagentParents.Contains(candidate.Id),
+                CreatedAt = candidate.Header.CreatedAt,
             });
         }
         return Task.FromResult<IReadOnlyList<SubagentListEntry>>(rows);
@@ -119,24 +115,17 @@ public sealed partial class SubagentRuntime
         return [.. byId.Values];
     }
 
+    /**
+     * 磁盘上登记过的子会话头部。
+     *
+     * 每次都现读, 不做时间窗缓存: 子会话是"刚写盘就该出现在树里"的东西, 缓存过期窗口里它既不在磁盘快照
+     * 也不在内存登记(子代理跑完只留头部), 树就少一截 —— 少一段比慢难查得多。读的是与侧栏会话列表同一份
+     * `List()`, 本来就按刷新节奏付这个代价。
+     */
     private IReadOnlyList<SessionHeader> PersistedHeaders()
-    {
-        var now = DateTimeOffset.UtcNow;
-        lock (_sync)
-        {
-            if (_persistedListing is { } cached
-                && (now - cached.At).TotalMilliseconds < PersistedListingTtlMs)
-            {
-                return cached.Headers;
-            }
-        }
-        var headers = Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false) is { } persistence
-            ? persistence.List().Select(snapshot => snapshot.Header).Where(header => header.IsSubagent).ToList()
+        => Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false) is { } persistence
+            ? [.. persistence.List().Select(snapshot => snapshot.Header).Where(header => header.IsSubagent)]
             : [];
-        lock (_sync)
-            _persistedListing = (now, headers);
-        return headers;
-    }
 
     private static HashSet<SessionId> SubagentParents(IReadOnlyList<Candidate> candidates)
     {
@@ -196,6 +185,7 @@ public sealed partial class SubagentRuntime
             HasChildren = subagentParents.Contains(candidate.Id),
             Parent = parent,
             Depth = depth,
+            CreatedAt = candidate.Header.CreatedAt,
         };
     }
 
