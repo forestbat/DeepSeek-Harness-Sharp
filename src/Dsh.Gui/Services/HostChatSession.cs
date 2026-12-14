@@ -361,14 +361,8 @@ public sealed class HostChatSession : IDisposable
         CancellationToken cancellationToken)
     {
         var chunks = await RemoteHistoryLoader.LoadChunksAsync(client, id, totalBytes, cancellationToken).ConfigureAwait(false);
-        if (chunks is not { Count: > 0 })
-            return null;
         // 整份日志只够一段时"索引 + 按需"没有可谈的: 直接走整段, 省掉一层惰性。
-        var slices = chunks
-            .Select(chunk => new RemoteLogSlice(chunk.Bytes, chunk.Header, chunk.FromSeq, chunk.EventCount,
-                chunk.TotalEventCount, chunk.ApprovalPolicy, chunk.ContentHash))
-            .ToList();
-        if (slices.Count <= 1 || slices[0].FromSeq != 0)
+        if (chunks is null || RemoteHistoryLoader.ToPagedSlices(chunks, requireMultipleChunks: true) is not { } slices)
             return null;
         var covered = slices[^1].FromSeq + slices[^1].EventCount;
         // 索引以"真正到手多少条"为准, 不以宿主的 TotalEventCount 为准: 后者陈旧时会把多出来的那几条悄悄截掉,

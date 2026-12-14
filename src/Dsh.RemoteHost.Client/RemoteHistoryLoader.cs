@@ -67,6 +67,24 @@ public static class RemoteHistoryLoader
     }
 
     /**
+     * 把按字节取回的切片转为惰性索引输入, 并剔除多切片仍停在同一个起点的退化单帧日志。
+     */
+    public static IReadOnlyList<RemoteLogSlice>? ToPagedSlices(
+        IReadOnlyList<RemoteLogChunk> chunks,
+        bool requireMultipleChunks = false)
+    {
+        if (chunks.Count == 0 || (requireMultipleChunks && chunks.Count <= 1))
+            return null;
+        if (chunks[0].FromSeq != 0)
+            return null;
+        if (chunks.Count > 1 && chunks.All(chunk => chunk.FromSeq == chunks[0].FromSeq))
+            return null;
+        return [.. chunks.Select(chunk => new RemoteLogSlice(
+            chunk.Bytes, chunk.Header, chunk.FromSeq, chunk.EventCount,
+            chunk.TotalEventCount, chunk.ApprovalPolicy, chunk.ContentHash))];
+    }
+
+    /**
      * 把整份日志按"总字节 ÷ 核数"切成若干段**并行**取回来(按字节偏移升序返回)。
      *
      * 返回的是原样压缩字节而不是事件: GUI 的惰性打开只搬字节、不解析, 索引来自每段的 `FromSeq` / `EventCount`。

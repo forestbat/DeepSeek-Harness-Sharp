@@ -98,13 +98,8 @@ internal sealed class RemoteSessionView : IDisposable
         RemoteSessionSnapshot head,
         CancellationToken cancellationToken)
     {
-        if (await RemoteHistoryLoader.LoadChunksAsync(client, sessionId, head.LogLength, cancellationToken).ConfigureAwait(false) is not { Count: > 0 } chunks)
-            return null;
-        var slices = chunks
-            .Select(chunk => new RemoteLogSlice(chunk.Bytes, chunk.Header, chunk.FromSeq, chunk.EventCount,
-                chunk.TotalEventCount, chunk.ApprovalPolicy, chunk.ContentHash))
-            .ToList();
-        if (slices[0].FromSeq != 0)
+        if (await RemoteHistoryLoader.LoadChunksAsync(client, sessionId, head.LogLength, cancellationToken).ConfigureAwait(false) is not { Count: > 0 } chunks
+            || RemoteHistoryLoader.ToPagedSlices(chunks) is not { } slices)
             return null;
         var covered = slices[^1].FromSeq + slices[^1].EventCount;
         if (SessionEventLog.TryFromSlices(slices, covered) is not { } log)
@@ -129,12 +124,17 @@ internal sealed class RemoteSessionView : IDisposable
             var tail = await FetchRangeAsync(client, sessionId, covered, total - covered, cancellationToken).ConfigureAwait(false);
             if (tail is null)
                 return null;
-            var joined = new List<SessionEvent>(resident.Count + tail.Count);
-            joined.AddRange(resident);
-            joined.AddRange(tail);
-            resident = joined;
+            resident = AppendTail(resident, tail);
         }
         return new SessionWindow(residentFrom, total, resident, ReadPage);
+    }
+
+    private static List<SessionEvent> AppendTail(IReadOnlyList<SessionEvent> head, IReadOnlyList<SessionEvent> tail)
+    {
+        var joined = new List<SessionEvent>(head.Count + tail.Count);
+        joined.AddRange(head);
+        joined.AddRange(tail);
+        return joined;
     }
 
     /**
@@ -196,11 +196,17 @@ internal sealed class RemoteSessionView : IDisposable
         if (await RemoteHistoryLoader.LoadWholeAsync(paged, sessionId, total, head.LogLength, cancellationToken).ConfigureAwait(false) is { } sliced)
             return sliced;
 
-        // 不支持按字节取的老宿主: 一次要 [0, 末尾), 切在哪儿由它的字节预算决定。
+        // 不支持按字节取的老宿主: 一次要 [0, 末尾), 切在哪儿由它的字节预算决定, 缺的尾巴继续按序号补齐。
         var whole = await paged.GetSessionHistoryRangeAsync(sessionId, 0, 0, cancellationToken).ConfigureAwait(false);
-        if (whole.Events.Count != total)
-            throw new InvalidDataException($"会话历史只取到 {whole.Events.Count} 条(应有 {total} 条)");
-        return whole with { LogLength = head.LogLength, LogRevision = head.LogRevision };
+        var events = whole.Events;
+        if (events.Count < total
+            && await FetchRangeAsync(paged, sessionId, events.Count, total - events.Count, cancellationToken).ConfigureAwait(false) is { } tail)
+        {
+            events = AppendTail(events, tail);
+        }
+        if (events.Count < total)
+            throw new InvalidDataException($"会话历史只取到 {events.Count} 条(应有 {total} 条)");
+        return whole with { Events = events, LogLength = head.LogLength, LogRevision = head.LogRevision };
     }
 
     /** 实时事件: 逐条追加到本地投影; 序号出现空洞说明与宿主错位, 丢掉那几条等下次重开。 */
