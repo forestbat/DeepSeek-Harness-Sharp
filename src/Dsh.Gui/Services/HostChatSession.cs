@@ -688,9 +688,9 @@ public sealed class HostChatSession : IDisposable
                 Received?.Invoke(tail);
                 return;
             }
-            // 命令通常只在尾部追加事件(例如 /model、/reasoning、/preset)。全量 ReplaceEvents + Reset 会清空并重建
-            // 整个消息/视觉树, 长会话每次选择都要付一遍 O(历史) 的布局与样式分配。
-            if (forceReset || titleChanged || !TryAppend(replacement, out var appended))
+            // 仅新增尾部事件时(例如 /model、/reasoning、/preset)直接增量追加, 避免重建整个消息与视觉树;
+            // 显式重设、标题改变、空索引收到非空惰性日志(snapshot.Events 为空)、或前缀不再匹配时才整段替换。
+            if (forceReset || titleChanged || (loaded.Log is { Count: > 0 } && _events.Count == 0) || !TryAppend(replacement, out var appended))
             {
                 // 整段重取了: 之前由缓存还原的投影不再有意义。
                 CachedProjection = null;
