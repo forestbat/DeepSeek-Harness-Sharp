@@ -27,9 +27,6 @@ public sealed class ChatTranscriptPanel : VirtualizingPanel
         AvaloniaProperty.Register<ChatTranscriptPanel, double>(
             nameof(CacheLength), 0.0, validate: value => value is >= 0 and <= 2);
 
-    /** 一次排版里最多重算几轮窗口: 量到新项后它的实测高度会挪动窗口, 通常第二轮就稳定。 */
-    private const int MaxRealizePasses = 8;
-
     private readonly Dictionary<int, Control> _realized = [];
     private readonly List<double> _heights = [];
     private readonly List<double> _positions = [];
@@ -122,12 +119,16 @@ public sealed class ChatTranscriptPanel : VirtualizingPanel
             _availableWidth = double.IsInfinity(availableSize.Width) ? Bounds.Width : availableSize.Width;
             SyncHeights(items.Count);
             var measuredWidth = 0.0;
-            for (var pass = 0; pass < MaxRealizePasses; pass += 1)
+            var visited = new HashSet<(int First, int Last)>();
+            while (true)
             {
-                var extent = FillPositions(items.Count);
-                var window = WindowFor(items.Count, extent);
+                var window = WindowFor(items.Count, FillPositions(items.Count));
                 if (window.First < 0)
                     break;
+                // 同一次排版里窗口重复出现 = 估算高度没有唯一固定点: 把出现过的窗口并成一段量完就收工, 下一趟窗口落在哪边都有实体化项。
+                var cycled = !visited.Add(window);
+                if (cycled)
+                    window = (visited.Min(entry => entry.First), visited.Max(entry => entry.Last));
                 var anchorIndex = _first;
                 var anchorStart = _startU;
                 var placedAt = _positions[window.First];
@@ -146,8 +147,7 @@ public sealed class ChatTranscriptPanel : VirtualizingPanel
                     ? anchorStart - SpanHeight(window.First, anchorIndex)
                     : placedAt;
                 UpdateEstimate();
-                var settledExtent = FillPositions(items.Count);
-                if (WindowFor(items.Count, settledExtent) == window)
+                if (cycled || WindowFor(items.Count, FillPositions(items.Count)) == window)
                     break;
             }
             return new Size(measuredWidth, FillPositions(items.Count));

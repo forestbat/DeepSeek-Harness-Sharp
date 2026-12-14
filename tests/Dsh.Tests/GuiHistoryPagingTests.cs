@@ -6,6 +6,7 @@ using Dsh.Gui.ViewModels;
 using Dsh.Interaction;
 using Dsh.Llm;
 using Dsh.RemoteHost;
+using Dsh.RemoteHost.Client;
 
 namespace Dsh.Tests;
 
@@ -211,6 +212,47 @@ public sealed class GuiHistoryPagingTests
             var anchor = chat.AnchorFor(total);
             Assert.Equal(SessionEventTypes.AssistantChunk, anchor.LastEventType);
             Assert.NotNull(anchor.LastEventTime);
+        }
+        finally
+        {
+            chat.Dispose();
+        }
+    });
+
+    /**
+     * 惰性多段历史整段投影不能只投前几段: 每批消费后释放解码缓存、按回合释放前缀,
+     * 所有回合的用户消息都必须进界面, 之后按需查锚点/回合号仍给出尾部的真实值。
+     */
+    [Fact(Timeout = 180000)]
+    public async Task LazySlices_WholeHistoryIsProjected_EvenAfterReleasingConsumedBatches() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var host = await HarnessHostFixture.CreateAsync("pgl", TestContext.Current.CancellationToken);
+        var session = host.Environment.Agent.Session;
+        var id = session.Id.Value;
+        const int turns = 200;
+        for (var turn = 1; turn <= turns; turn += 1)
+            AppendTurn(session, turn, $"第{turn}轮{new string('·', 40)}");
+        await FlushAsync(host);
+        var total = session.Seq;
+        var chat = await HostChatSession.OpenAsync(Fleet(host), session.Header.Cwd!, id, Ct, NewCache());
+        try
+        {
+            Assert.Null(chat.HistoryIncomplete);
+            var log = Assert.IsAssignableFrom<SessionEventLog>(chat.Events);
+            Assert.True(log.IsPaged, "precondition: the history must be loaded as lazy slices");
+            Assert.Equal(total, log.Count);
+
+            await using (var viewModel = new MainViewModel(host.Environment.App, chat))
+            {
+                await GuiTestEnvironment.WaitForAsync(viewModel.Messages,
+                    () => viewModel.Messages.Count(message => message.Kind == MessageKind.User) == turns,
+                    () => GuiTestEnvironment.DescribeChatState(viewModel));
+                Assert.DoesNotContain("不完整", viewModel.StatusText ?? "", StringComparison.Ordinal);
+                Assert.True(chat.HistoryReleased, "precondition: consumed prefixes must have been released");
+                Assert.Equal(turns.ToString(System.Globalization.CultureInfo.InvariantCulture), chat.LastTurnNumber);
+                var anchor = chat.AnchorFor(total);
+                Assert.Equal(SessionEventTypes.TurnEnd, anchor.LastEventType);
+            }
         }
         finally
         {

@@ -596,6 +596,61 @@ public sealed class GuiViewsHeadlessTests
         }
     });
 
+    /** Home/End 不只把偏移量设到 0/max: 首条与末条消息必须真的实体化并出现在视口里。 */
+    [Fact]
+    public async Task ChatView_HomeEndShowTheFirstAndLastMessages() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateAsync();
+        var session = environment.Agent.Session;
+        for (var index = 0; index < 24; index++)
+            session.Append(new UserMessagePayload(MessageFactory.CreateUserText($"History {index}\nSecond line\nThird line")), new SurfaceOp.Append());
+        await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
+        var chat = new ChatView { DataContext = viewModel };
+        var window = Show(chat);
+        try
+        {
+            Render();
+            var list = chat.FindControl<ListBox>("MessageList")!;
+            var scroll = Assert.IsType<ScrollViewer>(list.Scroll);
+            list.Focus();
+            Render();
+
+            window.KeyPress(Key.Home, RawInputModifiers.None, PhysicalKey.Home, null);
+            Render();
+            AssertMessageVisible(list, scroll, viewModel.Messages[0], 0, "Home");
+
+            window.KeyPress(Key.End, RawInputModifiers.None, PhysicalKey.End, null);
+            Render();
+            AssertMessageVisible(list, scroll, viewModel.Messages[^1], viewModel.Messages.Count - 1, "End");
+        }
+        finally
+        {
+            window.Close();
+            Dispatcher.UIThread.RunJobs();
+        }
+
+        void Render()
+        {
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+            window.CaptureRenderedFrame()?.Dispose();
+            Dispatcher.UIThread.RunJobs();
+        }
+    });
+
+    private static void AssertMessageVisible(
+        ListBox list, ScrollViewer scroll, MessageViewModel message, int index, string label)
+    {
+        var container = list.ContainerFromIndex(index);
+        Assert.NotNull(container);
+        Assert.Same(message, container.DataContext);
+        Assert.True(container.TranslatePoint(default, scroll) is { } position
+            && position.Y + container.Bounds.Height > -1
+            && position.Y < scroll.Viewport.Height + 1,
+            $"{label}: message {index} must be visible (offset {scroll.Offset.Y:0}, extent {scroll.Extent.Height:0}, "
+            + $"viewport {scroll.Viewport.Height:0}, top {container.TranslatePoint(default, scroll)?.Y:0})");
+    }
+
     private static void AssertInsideViewport(Control control, Control viewport)
     {
         var origin = control.TranslatePoint(default, viewport)!.Value;

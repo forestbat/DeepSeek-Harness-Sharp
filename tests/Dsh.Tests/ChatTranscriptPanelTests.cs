@@ -126,6 +126,47 @@ public sealed class ChatTranscriptPanelTests
         }
     });
 
+    /** 滚动条拖到最顶/最底: 第一条与最后一条必须真的实体化并出现在视口里, 不能停在空白或中间项。 */
+    [Fact]
+    public async Task ScrollingToBothEnds_RevealsTheFirstAndLastItems() => await HeadlessGui.RunAsync(() =>
+    {
+        var items = Messages(300);
+        var (window, list, scroll) = Show(items);
+        try
+        {
+            for (var pass = 0; pass < 3; pass++)
+            {
+                scroll.Offset = new Vector(0, Math.Max(0, scroll.Extent.Height - scroll.Viewport.Height));
+                Pump(window);
+            }
+            AssertVisible(list, scroll, items, items.Count - 1);
+
+            for (var pass = 0; pass < 3; pass++)
+            {
+                scroll.Offset = new Vector(0, 0);
+                Pump(window);
+            }
+            AssertVisible(list, scroll, items, 0);
+        }
+        finally
+        {
+            window.Close();
+            Dispatcher.UIThread.RunJobs();
+        }
+    });
+
+    private static void AssertVisible(ListBox list, ScrollViewer scroll, ObservableCollection<MessageViewModel> items, int index)
+    {
+        var container = list.ContainerFromIndex(index);
+        Assert.NotNull(container);
+        Assert.Same(items[index], container.DataContext);
+        Assert.True(container.TranslatePoint(default, scroll) is { } position
+            && position.Y + container.Bounds.Height > -1
+            && position.Y < scroll.Viewport.Height + 1,
+            $"item {index} must be visible (offset {scroll.Offset.Y:0}, extent {scroll.Extent.Height:0}, "
+            + $"viewport {scroll.Viewport.Height:0}, top {container.TranslatePoint(default, scroll)?.Y:0})");
+    }
+
     private static ObservableCollection<MessageViewModel> Messages(int count)
     {
         var items = new ObservableCollection<MessageViewModel>();
