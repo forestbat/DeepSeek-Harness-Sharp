@@ -9,6 +9,16 @@ public sealed class TranscriptRenderer
     public const int ToolResultPreviewChars = 300;
     public const int SystemMessageFoldChars = 140;
     public const string DeliverablesHint = "/deliverables 列出本会话交付物, /deliverables open <编号> 用默认程序打开";
+    public const char UserPromptMarker = '❯';
+    public const char ToolCallMarker = '⚙';
+    public const char ToolResultMarker = '↳';
+    public const char CompactionMarker = '✔';
+    public const char CollapsedFoldMarker = '▸';
+    public const char ExpandedFoldMarker = '▾';
+
+    public static bool IsLeadingMarker(char glyph)
+        => glyph is UserPromptMarker or CollapsedFoldMarker or ExpandedFoldMarker
+            or ToolCallMarker or ToolResultMarker or CompactionMarker;
 
     /** 已完成行: 正文里的 (起点, 长度) 切片, 文本本身只在 TranscriptText 里存一份。 */
     public readonly record struct Line(int Start, int Length);
@@ -238,7 +248,7 @@ public sealed class TranscriptRenderer
         // 而窗口常常比一屏短、滚不动, 于是"跳到这条消息"永远顶不上第一行。
         var separator = CurrentLength > 0 ? "\n" : "";
         var start = CurrentLength + separator.Length;
-        Append($"{separator}❯ {text}{suffix}\n");
+        Append($"{separator}{UserPromptMarker} {text}{suffix}\n");
         _userMessageStarts.Add((start, message));
     }
 
@@ -605,7 +615,7 @@ public sealed class TranscriptRenderer
                 CloseAssistant();
                 _assistantStreamed = false;
                 var toolStart = CurrentLength;
-                Append($"⚙ {call.Name}\n");
+                Append($"{ToolCallMarker} {call.Name}\n");
                 AppendIndented(ToolPresentation.FormatArguments(call.Arguments));
                 var toolFold = new TranscriptFold
                 {
@@ -640,7 +650,7 @@ public sealed class TranscriptRenderer
                         }
                         break;
                     }
-                    var label = result.Error is not null ? $"x {result.Error.Code} " : "↳ ";
+                    var label = result.Error is not null ? $"x {result.Error.Code} " : $"{ToolResultMarker} ";
                     var resultStart = CurrentLength;
                     // 失败的工具结果整行按错误色着色(颜色由 TuiTheme.Error 决定, 设 Default 即不着色)。
                     _pendingTint = result.Error is not null ? TranscriptTint.Error : TranscriptTint.None;
@@ -723,7 +733,7 @@ public sealed class TranscriptRenderer
      */
     private void AppendSummarized(ContextMaintenanceEvent.Summarized summarized)
     {
-        var headline = $"✔ 上下文已压缩: 收起 {summarized.Items} 条历史 (~{summarized.Tokens} tokens)";
+        var headline = $"{CompactionMarker} 上下文已压缩: 收起 {summarized.Items} 条历史 (~{summarized.Tokens} tokens)";
         var start = CurrentLength;
         Append(headline + "\n");
         _folds.Add(new TranscriptFold

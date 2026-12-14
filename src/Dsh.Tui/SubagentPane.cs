@@ -270,7 +270,7 @@ internal sealed class SubagentPane : ITuiPane
             if (header is not null)
             {
                 visual.Add(new VisualRow(
-                    $"{(header.Collapsed ? "▸" : "▾")} {header.Label} {header.Preview}".TrimEnd(), header));
+                    $"{(header.Collapsed ? TranscriptRenderer.CollapsedFoldMarker : TranscriptRenderer.ExpandedFoldMarker)} {header.Label} {header.Preview}".TrimEnd(), header));
                 if (header.Collapsed)
                 {
                     // 收起: 折叠内部的源行整段跳过, 直到跑出这条折叠的区间。
