@@ -526,7 +526,8 @@ public sealed class PluginGuiExtensibilityTests
                 await viewModel.Preferences.PluginActionCommand.ExecutionTask!;
                 Render(window);
 
-                Assert.False(Directory.Exists(Path.Combine(pluginsDir, "LifecycleGuiSample")));
+                Assert.False(Directory.Exists(Path.Combine(pluginsDir, "LifecycleGuiSample")),
+                    $"Remove retained plugin directory; status={viewModel.Preferences.Status}");
                 Assert.DoesNotContain(viewModel.Workspace.Pages.Available, entry => entry.Id == "plugin-inspector");
                 await Task.Yield();
                 Assert.True(PluginUnloader.WaitForCollection(weak, out var report, maxRounds: CollectionRounds), report);
