@@ -43,6 +43,7 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
     private readonly Action<Action> _dispatch;
     private readonly List<SoftwareItemViewModel> _allItems = [];
     private readonly CancellationTokenSource _lifetime = new();
+    private readonly Lock _runGate = new();
     private CancellationTokenSource? _activeRun;
     private string? _activeRunId;
     private string? _activeRunMachine;
@@ -184,9 +185,24 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
     [RelayCommand(CanExecute = nameof(IsRunning))]
     public async Task CancelRunAsync()
     {
-        if (_activeRun is { } cts)
-            await cts.CancelAsync();
-        if (_activeRunId is { } runId && _activeRunMachine is { } machine)
+        string? runId;
+        string? machine;
+        lock (_runGate)
+        {
+            if (_activeRun is { } cts)
+            {
+                try
+                {
+                    cts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+            runId = _activeRunId;
+            machine = _activeRunMachine;
+        }
+        if (runId is not null && machine is not null)
         {
             try
             {
@@ -300,12 +316,20 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
     {
         if (SelectedMachine is not { } machine || IsRunning)
             return;
-        using var cts = new CancellationTokenSource();
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cts.Token, _lifetime.Token);
+        var cts = new CancellationTokenSource();
         var runId = Guid.NewGuid().ToString("N");
-        _activeRun = cts;
-        _activeRunId = runId;
-        _activeRunMachine = machine;
+        lock (_runGate)
+        {
+            if (_disposed || _activeRun is not null)
+            {
+                cts.Dispose();
+                return;
+            }
+            _activeRun = cts;
+            _activeRunId = runId;
+            _activeRunMachine = machine;
+        }
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cts.Token, _lifetime.Token);
 
         Dispatch(() =>
         {
@@ -360,9 +384,15 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
         }
         finally
         {
-            _activeRun = null;
-            _activeRunId = null;
-            _activeRunMachine = null;
+            CancellationTokenSource? toDispose;
+            lock (_runGate)
+            {
+                toDispose = _activeRun;
+                _activeRun = null;
+                _activeRunId = null;
+                _activeRunMachine = null;
+            }
+            toDispose?.Dispose();
             Dispatch(() => IsRunning = false);
         }
     }
@@ -423,9 +453,22 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
 
     public void Dispose()
     {
-        if (_disposed)
-            return;
-        _disposed = true;
+        lock (_runGate)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            if (_activeRun is { } cts)
+            {
+                try
+                {
+                    cts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }
         _lifetime.Cancel();
         _lifetime.Dispose();
     }

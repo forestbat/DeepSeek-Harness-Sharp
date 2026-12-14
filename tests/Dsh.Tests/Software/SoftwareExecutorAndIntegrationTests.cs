@@ -544,6 +544,30 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         Assert.Contains("trailing-no-newline", lines);
     }
 
+    [Fact]
+    public async Task SoftwarePageViewModel_CancelRunAsyncCancelsInFlightRunWithoutDisposalRace()
+    {
+        var fakeHost = new FakeWorkspaceHost();
+        fakeHost.SoftwareDomain.RunStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fakeHost.SoftwareDomain.BlockRunUntilCancelled = true;
+        using var vm = new SoftwarePageViewModel(
+            (_, _) => Task.FromResult<IWorkspaceHost>(fakeHost),
+            ["local"],
+            "local",
+            autoLoad: false);
+
+        await vm.RefreshAsync();
+        vm.OnlyMissing = true;
+        var runTask = vm.InstallSelectedAsync();
+        await fakeHost.SoftwareDomain.RunStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        await vm.CancelRunAsync();
+        await runTask;
+
+        Assert.True(fakeHost.SoftwareDomain.CancelCalled);
+        Assert.False(vm.IsRunning);
+    }
+
     private sealed class CountingScriptedRunner : ISoftwareCommandRunner
     {
         private readonly HashSet<string> _installed = new(StringComparer.Ordinal);
@@ -639,6 +663,9 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
     {
         public bool RipgrepInstalled { get; private set; }
         public string? LastRunPlanId { get; private set; }
+        public bool BlockRunUntilCancelled { get; set; }
+        public TaskCompletionSource? RunStarted { get; set; }
+        public bool CancelCalled { get; private set; }
 
         public Task<RemoteSoftwareEnsureResult> EnsureAsync(bool installIfMissing = true, CancellationToken cancellationToken = default)
             => Task.FromResult(new RemoteSoftwareEnsureResult(true, true, "1.0.0"));
@@ -659,16 +686,25 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
                 [],
                 PlanId: "fake-plan-id"));
 
-        public Task<RemoteSoftwareRunResult> RunAsync(string runId, string operation, IReadOnlyList<string> items, bool force = false, Action<RemoteSoftwareEvent>? onEvent = null, string? planId = null, CancellationToken cancellationToken = default)
+        public async Task<RemoteSoftwareRunResult> RunAsync(string runId, string operation, IReadOnlyList<string> items, bool force = false, Action<RemoteSoftwareEvent>? onEvent = null, string? planId = null, CancellationToken cancellationToken = default)
         {
             LastRunPlanId = planId;
+            if (BlockRunUntilCancelled)
+            {
+                RunStarted?.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            }
             RipgrepInstalled = true;
             onEvent?.Invoke(new RemoteSoftwareEvent(runId, "line", 0, "ripgrep", Line: "installed ripgrep"));
             onEvent?.Invoke(new RemoteSoftwareEvent(runId, "unit_done", 0, "ripgrep", Outcome: "ok", Version: "14.1.0"));
-            return Task.FromResult(new RemoteSoftwareRunResult(runId, true, 1, 1, 0, 0));
+            return new RemoteSoftwareRunResult(runId, true, 1, 1, 0, 0);
         }
 
-        public Task<bool> CancelAsync(string runId, CancellationToken cancellationToken = default) => Task.FromResult(true);
+        public Task<bool> CancelAsync(string runId, CancellationToken cancellationToken = default)
+        {
+            CancelCalled = true;
+            return Task.FromResult(true);
+        }
 
         public Task<RemoteSoftwareExplain> ExplainAsync(string itemId, CancellationToken cancellationToken = default)
             => Task.FromResult(new RemoteSoftwareExplain(
