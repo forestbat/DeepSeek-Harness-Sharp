@@ -395,9 +395,9 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         else
             _activityTimer.Stop();
         RefreshActivity();
-        // 忙闲变了就要重画排队气泡: 队列里剩没剩东西与"这一回合还发不发它"是两件事,
-        // 只在收队时刷新会让停在队列里的消息一直顶着"⏸ 已排队"留在转录末尾。
-        RefreshQueuedMessages();
+        // 只在回合结束(不再忙碌)时收掉没被取走的"⏸ 已排队", 避免空闲投递在 turn/start 瞬间闪出排队气泡。
+        if (!value)
+            RefreshQueuedMessages();
         // 回合开始/结束时子代理树也会变(工具调用建子会话、收尾释放): 借这两个时刻各问一次,
         // 不必等看护表的下一次 tick。
         Subagents.Refresh();
