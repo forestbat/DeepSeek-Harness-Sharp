@@ -11,8 +11,7 @@ public enum NativeStepKind
 public sealed record NativeStepSpec(
     NativeStepKind Kind,
     IReadOnlyDictionary<string, string> Params,
-    IReadOnlyList<string>? Bins = null,
-    bool Portable = false);
+    IReadOnlyList<string>? Bins = null);
 
 public sealed record SoftwareRoute(
     int Entry,

@@ -12,7 +12,10 @@ tools:
         asset:
           x86_64: ["lazydocker_*_Linux_x86_64.tar.gz", "lazydocker_*_linux_x86_64.tar.gz"]
           aarch64: ["lazydocker_*_Linux_arm64.tar.gz", "lazydocker_*_linux_arm64.tar.gz"]
+          macos-x86_64: "lazydocker_*_Darwin_x86_64.tar.gz"
+          macos-aarch64: "lazydocker_*_Darwin_arm64.tar.gz"
           windows-x86_64: "lazydocker_*_Windows_x86_64.zip"
+          windows-aarch64: "lazydocker_*_Windows_arm64.zip"
       - method: script
         url: "https://raw.githubusercontent.com/jesseduffield/lazydocker/master/scripts/install_update_linux.sh"
         when: ["os:linux"]
@@ -31,5 +34,8 @@ tools:
         asset:
           x86_64: "dive_*_linux_amd64.tar.gz"
           aarch64: "dive_*_linux_arm64.tar.gz"
+          macos-x86_64: "dive_*_darwin_amd64.tar.gz"
+          macos-aarch64: "dive_*_darwin_arm64.tar.gz"
           windows-x86_64: "dive_*_windows_amd64.zip"
-      - { method: go, package: github.com/wagoodman/dive, depends: ["go"], portable: true }
+          windows-aarch64: "dive_*_windows_arm64.zip"
+      - { method: go, package: github.com/wagoodman/dive, depends: ["go"] }

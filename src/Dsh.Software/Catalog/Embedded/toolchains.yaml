@@ -182,6 +182,8 @@ tools:
         asset:
           x86_64: "uv-x86_64-unknown-linux-gnu.tar.gz"
           aarch64: "uv-aarch64-unknown-linux-gnu.tar.gz"
+          macos-x86_64: "uv-x86_64-apple-darwin.tar.gz"
+          macos-aarch64: "uv-aarch64-apple-darwin.tar.gz"
           windows-x86_64: "uv-x86_64-pc-windows-msvc.zip"
           windows-aarch64: "uv-aarch64-pc-windows-msvc.zip"
 
@@ -199,6 +201,15 @@ tools:
           json: "tag_name"
       - { method: winget, package: prefix-dev.pixi, update: "pixi self-update" }
       - { method: scoop, package: pixi, update: "pixi self-update" }
+      - method: github-release
+        repo: "prefix-dev/pixi"
+        asset:
+          x86_64: "pixi-x86_64-unknown-linux-musl.tar.gz"
+          aarch64: "pixi-aarch64-unknown-linux-musl.tar.gz"
+          macos-x86_64: "pixi-x86_64-apple-darwin.tar.gz"
+          macos-aarch64: "pixi-aarch64-apple-darwin.tar.gz"
+          windows-x86_64: "pixi-x86_64-pc-windows-msvc.zip"
+          windows-aarch64: "pixi-aarch64-pc-windows-msvc.zip"
     shell:
       path: ["~/.pixi/bin"]
 
@@ -221,6 +232,10 @@ tools:
         repo: "oven-sh/bun"
         bins: ["bun"]
         asset:
+          x86_64: "bun-linux-x64.zip"
+          aarch64: "bun-linux-aarch64.zip"
+          macos-x86_64: "bun-darwin-x64.zip"
+          macos-aarch64: "bun-darwin-aarch64.zip"
           windows-x86_64: "bun-windows-x64.zip"
           windows-aarch64: "bun-windows-aarch64.zip"
     shell:

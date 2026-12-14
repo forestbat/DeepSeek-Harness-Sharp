@@ -52,7 +52,6 @@ public sealed record InstallEntry(
     IReadOnlyList<string> Depends,
     IReadOnlyList<string> When,
     ScopeSpec? Scope,
-    bool Portable,
     IReadOnlyList<string> Lanes,
     string? Update,
     QuerySpec? Latest,

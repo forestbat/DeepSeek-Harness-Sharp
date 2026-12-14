@@ -31,5 +31,9 @@ tools:
         repo: "latex-lsp/texlab"
         asset:
           x86_64: "texlab-x86_64-linux.tar.gz"
+          aarch64: "texlab-aarch64-linux.tar.gz"
+          macos-x86_64: "texlab-x86_64-macos.tar.gz"
+          macos-aarch64: "texlab-aarch64-macos.tar.gz"
           windows-x86_64: "texlab-x86_64-windows.zip"
-      - { method: cargo, package: texlab, depends: ["cargo-binstall"], portable: true }
+          windows-aarch64: "texlab-aarch64-windows.zip"
+      - { method: cargo, package: texlab, depends: ["cargo-binstall"] }

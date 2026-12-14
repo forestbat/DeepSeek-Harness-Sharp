@@ -319,7 +319,7 @@ public static class CatalogLoader
 
     private static InstallEntry ParseInstallEntry(CatalogMapValue map)
     {
-        HashSet<string> reserved = new(["method", "run", "depends", "when", "scope", "portable", "lanes", "update", "latest"], StringComparer.Ordinal);
+        HashSet<string> reserved = new(["method", "run", "depends", "when", "scope", "lanes", "update", "latest"], StringComparer.Ordinal);
         Dictionary<string, CatalogValue> parameters = new(StringComparer.Ordinal);
         foreach (var (key, value) in map.Entries)
         {
@@ -332,7 +332,6 @@ public static class CatalogLoader
             Depends: ReadStringList(map, "depends"),
             When: ReadStringList(map, "when"),
             Scope: ParseScope(ReadOptionalString(map, "scope")),
-            Portable: map.Entries.TryGetValue("portable", out var portVal) && portVal.AsBool() == true,
             Lanes: ReadStringList(map, "lanes"),
             Update: ReadOptionalString(map, "update"),
             Latest: ParseQuery(map, "latest"),
