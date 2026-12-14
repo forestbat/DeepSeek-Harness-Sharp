@@ -2,16 +2,8 @@ using Dsh.Software.Serialization;
 
 namespace Dsh.Software.Catalog;
 
-public enum ScopeSpec
-{
-    User,
-    System,
-    Any,
-}
-
 public sealed record BinDirs(
     string User = "~/.local/bin",
-    string System = "/usr/local/bin",
     string WindowsUser = "~/AppData/Local/dsh-software/bin");
 
 public sealed record EnvSettings(
@@ -36,7 +28,6 @@ public sealed record ShellSpec(
 public sealed record MethodSpec(
     string? Desc,
     IReadOnlyList<string> When,
-    ScopeSpec? Scope,
     IReadOnlyList<string> Expects,
     IReadOnlyDictionary<string, CatalogValue> Defaults,
     string? Install,
@@ -49,7 +40,6 @@ public sealed record InstallEntry(
     string? Run,
     IReadOnlyList<string> Depends,
     IReadOnlyList<string> When,
-    ScopeSpec? Scope,
     IReadOnlyList<string> Lanes,
     string? Update,
     QuerySpec? Latest,

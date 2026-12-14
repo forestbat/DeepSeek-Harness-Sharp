@@ -165,7 +165,7 @@ public static class SoftwareExecutor
             onEvent?.Invoke(ev);
         }
 
-        Emit(new SoftwareRunEvent("plan", Units: plan.Units, Skipped: plan.Skipped, NeedsSudo: plan.NeedsSudo));
+        Emit(new SoftwareRunEvent("plan", Units: plan.Units, Skipped: plan.Skipped));
 
         Dictionary<string, UnitRecord> unitRecords = plan.Units.ToDictionary(
             u => u.Id,

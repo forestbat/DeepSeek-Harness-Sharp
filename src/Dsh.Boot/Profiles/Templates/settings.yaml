@@ -912,7 +912,6 @@ plugins:
 #   stepTimeoutSeconds:
 #   retries:
 #   jobs:
-#   userMode:
 # 子代理
 # @deepseek-ai/dsh-subagent:
 #   子代理提供方

@@ -162,9 +162,6 @@ public sealed class SoftwareTools(SoftwareService service) : IDisposable
         ToolRunContext execution)
     {
         var plan = await service.PlanAsync(operation, items, force, execution.Signal).ConfigureAwait(false);
-        if (plan.NeedsSudo)
-            throw new InvalidOperationException("Refused plan requiring elevated privileges; only user-scope installs are permitted.");
-
         if (plan.Units.Count == 0)
         {
             return JsonSerializer.SerializeToElement(

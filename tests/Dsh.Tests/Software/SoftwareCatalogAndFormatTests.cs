@@ -1,4 +1,5 @@
 using Dsh.Software.Catalog;
+using Dsh.Software.Engine;
 using Dsh.Software.Platform;
 using Dsh.Software.Serialization;
 
@@ -24,6 +25,8 @@ public sealed class SoftwareCatalogAndFormatTests : IDisposable
         Assert.False(load.Document.Methods.ContainsKey("file"));
         Assert.True(load.Document.Tools.ContainsKey("bat"));
         Assert.True(load.Document.Tools.ContainsKey("neovim"));
+        Assert.True(load.Document.Bundles.ContainsKey("full"));
+        Assert.False(load.Document.Bundles.ContainsKey("user"));
 
         Assert.True(load.Document.Methods.ContainsKey("dotnet-tool"));
         foreach (var expectedTool in new[] { "dotnet-sdk", "csharpier", "dotnet-script", "dotnet-outdated", "everything", "fd", "officecli", "ripgrep", "gh", "jq", "lazydocker", "dive" })
@@ -55,8 +58,6 @@ public sealed class SoftwareCatalogAndFormatTests : IDisposable
         Assert.Equal(["officecli"], load.Document.Bundles["office"].Items);
         Assert.Contains("officecli", fullExpanded);
         Assert.DoesNotContain("officecli", recommendedExpanded);
-        Assert.True(load.Document.Bundles.ContainsKey("full"));
-        Assert.False(load.Document.Bundles.ContainsKey("user"));
 
         var brewEntry = Assert.Single(officeCli.Install, e => e.Method == "brew");
         Assert.Equal("officecli", brewEntry.Params["package"].AsString());
@@ -254,7 +255,7 @@ public sealed class SoftwareCatalogAndFormatTests : IDisposable
         Assert.Contains(errors, e => e.Contains("Dependency cycle", StringComparison.OrdinalIgnoreCase));
         Assert.Contains(errors, e => e.Contains("Cycle detected in bundles", StringComparison.OrdinalIgnoreCase));
 
-        var facts = SoftwareFacts.Probe(userMode: true, homeDirOverride: _root) with { Os = "linux", Arch = "x86_64" };
+        var facts = SoftwareFacts.Probe(homeDirOverride: _root) with { Os = "linux", Arch = "x86_64" };
         var vars = TemplateVariables.Identity(facts, Path.Combine(_root, "bin"), "demo", "demo", new Dictionary<string, CatalogValue>
         {
             ["asset"] = new CatalogMapValue(new Dictionary<string, CatalogValue>
@@ -263,5 +264,58 @@ public sealed class SoftwareCatalogAndFormatTests : IDisposable
             }),
         });
         Assert.Throws<TemplateVariantException>(() => CatalogTemplate.Expand("{asset}", vars, ExpandContext.Raw));
+    }
+
+    [Fact]
+    public void CatalogSchema_RejectsSystemOrAnyScopeAndUnusedPredicates()
+    {
+        Assert.Throws<FormatException>(() => CatalogLoader.LoadFromTexts(("sys.yaml", """
+            tools:
+              sys-tool:
+                install:
+                  - { run: "echo sys", scope: system }
+            """)));
+        Assert.Throws<FormatException>(() => CatalogLoader.LoadFromTexts(("any.yaml", """
+            tools:
+              any-tool:
+                install:
+                  - { run: "echo any", scope: any }
+            """)));
+
+        foreach (var removed in new[] { "root", "admin", "gpu", "container", "wsl", "distro:ubuntu", "family:debian", "arch:x86_64", "shell:bash" })
+            Assert.Throws<FormatException>(() => CatalogTemplate.ValidatePredicate(removed));
+    }
+
+    [Fact]
+    public void EmbeddedCatalog_RoutesAllCrossPlatformToolsAcrossLinuxMacosAndWindows()
+    {
+        var catalog = CatalogLoader.Load().Document;
+        var targets = new[]
+        {
+            new SoftwareFacts("linux", "x86_64", "u", _root, _root, _root, ["bash", "curl", "unzip", "python3"]),
+            new SoftwareFacts("linux", "aarch64", "u", _root, _root, _root, ["bash", "curl", "unzip", "python3"]),
+            new SoftwareFacts("macos", "x86_64", "u", _root, _root, _root, ["zsh", "bash", "brew", "curl"]),
+            new SoftwareFacts("macos", "aarch64", "u", _root, _root, _root, ["zsh", "bash", "brew", "curl"]),
+            new SoftwareFacts("windows", "x86_64", "u", _root, _root, _root, ["pwsh", "winget", "scoop"]),
+        };
+
+        foreach (var facts in targets)
+        {
+            foreach (var (id, tool) in catalog.Tools)
+            {
+                if (id == "everything" && facts.Os != "windows")
+                    continue;
+                var route = SoftwarePlanner.ChooseToolRoute(id, tool, catalog, facts);
+                Assert.True(route.Chosen is not null, $"Tool '{id}' has no route on {facts.Os}/{facts.Arch}: {route.Reason}");
+            }
+        }
+
+        var minimalLinux = new SoftwareFacts("linux", "x86_64", "u", _root, _root, _root, ["bash"]);
+        foreach (var releaseTool in new[] { "git-lfs", "gh", "jq", "ripgrep", "fd", "bat", "fzf", "lazygit", "lsd", "delta", "duf", "dust", "zoxide", "yazi", "texlab", "lazydocker", "dive", "officecli", "uv", "pixi", "bun" })
+        {
+            var route = SoftwarePlanner.ChooseToolRoute(releaseTool, catalog.Tools[releaseTool], catalog, minimalLinux);
+            Assert.NotNull(route.Chosen);
+            Assert.Equal("github-release", route.Chosen.Via);
+        }
     }
 }

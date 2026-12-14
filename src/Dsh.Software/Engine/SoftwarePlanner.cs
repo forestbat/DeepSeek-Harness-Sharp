@@ -81,7 +81,7 @@ public static class SoftwarePlanner
 
             if (catalog.Tools.TryGetValue(id, out var tool))
             {
-                var route = ChooseToolRoute(id, tool, catalog, facts, preferSystem: !facts.UserMode, presentIds);
+                var route = ChooseToolRoute(id, tool, catalog, facts, presentIds);
                 if (route.Chosen is null)
                 {
                     skipped.Add(new SoftwareSkippedItem(id, route.Reason ?? "not applicable"));
@@ -159,25 +159,22 @@ public static class SoftwarePlanner
                 continue;
             }
 
-            var route = ChooseToolRoute(id, tool, catalog, facts, preferSystem: !facts.UserMode, presentIds);
+            var route = ChooseToolRoute(id, tool, catalog, facts, presentIds);
             if (route.Chosen is null)
             {
                 skipped.Add(new SoftwareSkippedItem(id, route.Reason ?? "no applicable update route"));
                 continue;
             }
 
-            var useInstallForScopeFallback = route.Chosen.Scope == "user" && status.Scope == "system" && facts.UserMode;
-            var steps = useInstallForScopeFallback ? route.Chosen.InstallSteps : route.Chosen.UpdateSteps;
-            var action = useInstallForScopeFallback ? "install" : "update";
             var depIds = route.Chosen.Deps.Where(candidates.Contains).ToList();
 
             units.Add(new SoftwarePlanUnit(
                 Id: id,
                 Kind: "tool",
-                Action: action,
+                Action: "update",
                 Via: route.Chosen.Via,
                 Scope: route.Chosen.Scope,
-                Steps: steps,
+                Steps: route.Chosen.UpdateSteps,
                 Deps: depIds,
                 Reason: status.Label == "outdated" ? "outdated" : "requested",
                 Lanes: route.Chosen.Lanes,
@@ -196,7 +193,7 @@ public static class SoftwarePlanner
         SoftwareFacts facts)
     {
         if (lastRun is null)
-            return new SoftwarePlan([], [new SoftwareSkippedItem("retry", "no previous run recorded")], false);
+            return new SoftwarePlan([], [new SoftwareSkippedItem("retry", "no previous run recorded")]);
 
         List<string> retryInstallIds = [];
         List<string> retryUpdateIds = [];
@@ -211,8 +208,8 @@ public static class SoftwarePlanner
                 retryInstallIds.Add(unit.Id);
         }
 
-        var updates = retryUpdateIds.Count > 0 ? PlanUpdate(retryUpdateIds, statuses, catalog, facts) : new SoftwarePlan([], [], false);
-        var installs = retryInstallIds.Count > 0 ? PlanInstall(retryInstallIds, statuses, catalog, facts) : new SoftwarePlan([], [], false);
+        var updates = retryUpdateIds.Count > 0 ? PlanUpdate(retryUpdateIds, statuses, catalog, facts) : new SoftwarePlan([], []);
+        var installs = retryInstallIds.Count > 0 ? PlanInstall(retryInstallIds, statuses, catalog, facts) : new SoftwarePlan([], []);
 
         List<SoftwarePlanUnit> combined = [.. updates.Units, .. installs.Units];
         List<SoftwareSkippedItem> skipped = [.. updates.Skipped, .. installs.Skipped];
@@ -221,15 +218,12 @@ public static class SoftwarePlanner
 
     public static void ValidateApprovedPlan(SoftwarePlan plan, CatalogDocument catalog, SoftwareFacts facts)
     {
-        if (plan.NeedsSudo)
-            throw new InvalidOperationException("Refused plan requiring elevated privileges; only user-scope installs are permitted.");
-
         foreach (var unit in plan.Units)
         {
             if (!catalog.Tools.TryGetValue(unit.Id, out var tool))
                 throw new InvalidOperationException($"Approved plan references unknown catalog tool '{unit.Id}'.");
 
-            var selection = ChooseToolRoute(unit.Id, tool, catalog, facts, preferSystem: !facts.UserMode);
+            var selection = ChooseToolRoute(unit.Id, tool, catalog, facts);
             if (selection.Chosen is not { } chosen)
                 throw new InvalidOperationException($"Approved route for '{unit.Id}' is no longer applicable ({selection.Reason ?? "unavailable"}).");
 
@@ -246,7 +240,6 @@ public static class SoftwarePlanner
         ToolSpec tool,
         CatalogDocument catalog,
         SoftwareFacts facts,
-        bool preferSystem,
         IReadOnlySet<string>? presentIds = null,
         HashSet<string>? visiting = null)
     {
@@ -280,16 +273,9 @@ public static class SoftwarePlanner
                     }
                     if (!CatalogTemplate.EvaluatePredicates(method.When, facts))
                     {
-                        rejections.Add($"{entry.Method}: not available on this OS/distro");
+                        rejections.Add($"{entry.Method}: not available on this OS");
                         continue;
                     }
-                }
-
-                var resolvedScope = ResolveScope(entry.Scope ?? method?.Scope ?? ScopeSpec.User, preferSystem);
-                if (resolvedScope == ScopeSpec.System && !facts.CanElevate)
-                {
-                    rejections.Add($"{entry.Method ?? "run"}: requires elevated privileges (user mode)");
-                    continue;
                 }
 
                 List<string> mergedDeps = [];
@@ -299,22 +285,22 @@ public static class SoftwarePlanner
                         mergedDeps.Add(dep);
                 }
 
-                var depBlocked = CheckDependenciesFeasible(mergedDeps, catalog, facts, preferSystem, presentIds, visiting);
+                var depBlocked = CheckDependenciesFeasible(mergedDeps, catalog, facts, presentIds, visiting);
                 if (depBlocked is not null)
                 {
                     rejections.Add(depBlocked);
                     continue;
                 }
 
-                var binDir = SoftwareStatusProbe.ResolveBinDir(catalog, facts, resolvedScope);
+                var binDir = SoftwareStatusProbe.ResolveBinDir(catalog, facts);
                 var primaryBin = catalog.PrimaryBin(id, tool);
                 var mergedParams = MergeParams(method?.Defaults, entry.Params);
                 var vars = new TemplateVariables(facts, binDir, id, primaryBin, mergedParams);
 
                 try
                 {
+                    const string scopeStr = "user";
                     var via = entry.Method ?? "run";
-                    var scopeStr = resolvedScope.ToString().ToLowerInvariant();
                     var installTemplate = entry.Run ?? method!.Install!;
                     var updateTemplate = entry.Update ?? method?.Update ?? installTemplate;
                     var installSteps = BuildToolSteps(id, tool, installTemplate, vars, catalog);
@@ -328,7 +314,7 @@ public static class SoftwarePlanner
                     var routeId = ComputeShortHexHash(
                         $"{via}|{scopeStr}|{string.Join(";;", installSteps.Select(s => s.Cmd ?? s.Label))}",
                         32);
-                    var lanes = entry.Lanes.Count > 0 ? entry.Lanes : DetectLanes(via, scopeStr, installSteps);
+                    var lanes = entry.Lanes.Count > 0 ? entry.Lanes : DetectLanes(via, installSteps);
 
                     return new RouteSelectionResult(
                         new ChosenToolRoute(
@@ -405,7 +391,6 @@ public static class SoftwarePlanner
         IReadOnlyList<string> deps,
         CatalogDocument catalog,
         SoftwareFacts facts,
-        bool preferSystem,
         IReadOnlySet<string>? presentIds,
         HashSet<string> visiting)
     {
@@ -417,7 +402,7 @@ public static class SoftwarePlanner
             {
                 if (!CatalogTemplate.EvaluatePredicates(depTool.When, facts))
                     continue;
-                var sub = ChooseToolRoute(dep, depTool, catalog, facts, preferSystem, presentIds, visiting);
+                var sub = ChooseToolRoute(dep, depTool, catalog, facts, presentIds, visiting);
                 if (sub.Chosen is null)
                     return $"dependency '{dep}' unavailable: {sub.Reason}";
             }
@@ -428,12 +413,6 @@ public static class SoftwarePlanner
         }
         return null;
     }
-
-    private static ScopeSpec ResolveScope(ScopeSpec spec, bool preferSystem) => spec switch
-    {
-        ScopeSpec.Any => preferSystem ? ScopeSpec.System : ScopeSpec.User,
-        _ => spec,
-    };
 
     private static IReadOnlyDictionary<string, CatalogValue> MergeParams(
         IReadOnlyDictionary<string, CatalogValue>? defaults,
@@ -447,10 +426,10 @@ public static class SoftwarePlanner
         return merged;
     }
 
-    public static IReadOnlyList<string> DetectLanes(string via, string scope, IReadOnlyList<SoftwarePlanStep> steps)
+    public static IReadOnlyList<string> DetectLanes(string via, IReadOnlyList<SoftwarePlanStep> steps)
     {
         HashSet<string> lanes = new(StringComparer.Ordinal);
-        if (via is "brew" or "winget" or "scoop" || (via == "script" && scope == "system"))
+        if (via is "brew" or "winget" or "scoop")
             lanes.Add("packages");
         if (via == "pipx") lanes.Add("pipx");
         if (via == "npm") lanes.Add("npm");
@@ -480,9 +459,8 @@ public static class SoftwarePlanner
     private static SoftwarePlan BuildPlanResult(List<SoftwarePlanUnit> units, List<SoftwareSkippedItem> skipped, SoftwareFacts facts)
     {
         var ordered = TopoSort(units);
-        var needsSudo = ordered.Any(u => u.Scope == "system" && !facts.IsRoot);
         var lowSpace = ProbeLowDiskSpace(facts.HomeDir, facts.StateDir);
-        return new SoftwarePlan(ordered, skipped, needsSudo, lowSpace, Guid.NewGuid().ToString("N"));
+        return new SoftwarePlan(ordered, skipped, lowSpace, Guid.NewGuid().ToString("N"));
     }
 
     private static List<SoftwarePlanUnit> TopoSort(List<SoftwarePlanUnit> units)

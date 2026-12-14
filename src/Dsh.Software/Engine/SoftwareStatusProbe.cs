@@ -80,7 +80,7 @@ public static partial class SoftwareStatusProbe
         {
             var tool = catalog.Tools[id];
             var detect = task.Result;
-            var route = SoftwarePlanner.ChooseToolRoute(id, tool, catalog, facts, preferSystem: !facts.UserMode, presentIds);
+            var route = SoftwarePlanner.ChooseToolRoute(id, tool, catalog, facts, presentIds);
             string? methodVersion = null;
             if (route.Chosen is { InstalledQuery: { } iq } &&
                 installedQueryResults.TryGetValue(iq.Cmd!, out var queryStdout))
@@ -133,7 +133,7 @@ public static partial class SoftwareStatusProbe
 
         var primaryBin = catalog.PrimaryBin(id, tool);
         var resolvedPath = FindFirstBinary(catalog.EffectiveBins(id, tool), effectivePath, facts.Os);
-        var binDir = ResolveBinDir(catalog, facts, ScopeSpec.User);
+        var binDir = ResolveBinDir(catalog, facts);
         var vars = TemplateVariables.Identity(facts, binDir, id, primaryBin);
 
         if (tool.Detect?.Cmd is { } rawCmd)
@@ -305,7 +305,7 @@ public static partial class SoftwareStatusProbe
         {
             if (!catalog.Tools.TryGetValue(id, out var tool))
                 continue;
-            var route = SoftwarePlanner.ChooseToolRoute(id, tool, catalog, facts, preferSystem: !facts.UserMode, presentIds);
+            var route = SoftwarePlanner.ChooseToolRoute(id, tool, catalog, facts, presentIds);
             if (route.Chosen?.InstalledQuery?.Cmd is not { } cmd || string.IsNullOrWhiteSpace(cmd))
                 continue;
             if (catalog.Methods.TryGetValue(route.Chosen.Via, out var method) &&
@@ -354,7 +354,7 @@ public static partial class SoftwareStatusProbe
         {
             if (itemFilter is not null && !itemFilter.Contains(id))
                 continue;
-            var route = SoftwarePlanner.ChooseToolRoute(id, tool, catalog, facts, preferSystem: !facts.UserMode, presentIds);
+            var route = SoftwarePlanner.ChooseToolRoute(id, tool, catalog, facts, presentIds);
             if (route.Chosen?.LatestQuery is not { } query)
                 continue;
             var key = $"{query.Cmd}|{query.Http}|{query.Json}|{query.Regex}";
@@ -453,13 +453,11 @@ public static partial class SoftwareStatusProbe
         return null;
     }
 
-    internal static string ResolveBinDir(CatalogDocument catalog, SoftwareFacts facts, ScopeSpec scope)
+    internal static string ResolveBinDir(CatalogDocument catalog, SoftwareFacts facts)
     {
-        var raw = scope == ScopeSpec.System && !facts.UserMode
-            ? catalog.Env.BinDir.System
-            : facts.Os == "windows"
-                ? catalog.Env.BinDir.WindowsUser
-                : catalog.Env.BinDir.User;
+        var raw = facts.Os == "windows"
+            ? catalog.Env.BinDir.WindowsUser
+            : catalog.Env.BinDir.User;
         return SoftwareShell.ExpandHome(raw, facts.HomeDir);
     }
 

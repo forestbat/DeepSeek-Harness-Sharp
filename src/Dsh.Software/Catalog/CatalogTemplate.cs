@@ -47,15 +47,12 @@ public static class CatalogTemplate
         if (core.Length == 0)
             throw new FormatException($"Empty predicate '{predicate}'.");
 
-        if (core is "gpu" or "container" or "wsl" or "root" or "admin")
-            return;
-
         var colon = core.IndexOf(':');
         if (colon <= 0 || colon == core.Length - 1)
             throw new FormatException($"Unknown predicate '{predicate}'.");
 
         var prefix = core[..colon];
-        if (prefix is not ("distro" or "family" or "arch" or "shell" or "os" or "has"))
+        if (prefix is not ("os" or "has"))
             throw new FormatException($"Unknown predicate '{predicate}'.");
     }
 
@@ -66,15 +63,7 @@ public static class CatalogTemplate
     {
         var negated = predicate.StartsWith('!');
         var core = negated ? predicate[1..] : predicate;
-        var matched = core switch
-        {
-            "gpu" => facts.Gpu,
-            "container" => facts.Container,
-            "wsl" => facts.Wsl,
-            "root" => facts.IsRoot,
-            "admin" => facts.Privilege is PrivilegeKind.Admin or PrivilegeKind.Root,
-            _ => EvaluateTaggedPredicate(core, facts),
-        };
+        var matched = EvaluateTaggedPredicate(core, facts);
         return negated ? !matched : matched;
     }
 
@@ -87,10 +76,6 @@ public static class CatalogTemplate
         var value = core[(colon + 1)..];
         return prefix switch
         {
-            "distro" => string.Equals(facts.DistroId, value, StringComparison.OrdinalIgnoreCase),
-            "family" => facts.Families.Any(family => string.Equals(family, value, StringComparison.OrdinalIgnoreCase)),
-            "arch" => string.Equals(facts.Arch, value, StringComparison.OrdinalIgnoreCase),
-            "shell" => facts.Shells.Any(shell => string.Equals(shell, value, StringComparison.OrdinalIgnoreCase)),
             "os" => string.Equals(facts.Os, value, StringComparison.OrdinalIgnoreCase),
             "has" => facts.HasCommand(value),
             _ => false,

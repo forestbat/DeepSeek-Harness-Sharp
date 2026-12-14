@@ -69,17 +69,12 @@ public sealed record SoftwareLowSpace(
 public sealed record SoftwarePlan(
     IReadOnlyList<SoftwarePlanUnit> Units,
     IReadOnlyList<SoftwareSkippedItem> Skipped,
-    [property: JsonPropertyName("needs_sudo")] bool NeedsSudo,
     [property: JsonPropertyName("low_space")] IReadOnlyList<SoftwareLowSpace>? LowSpace = null,
     [property: JsonPropertyName("plan_id")] string? PlanId = null);
 
 public sealed record SoftwareFactsSnapshot(
     string Os,
-    [property: JsonPropertyName("distro_id")] string DistroId,
-    [property: JsonPropertyName("distro_name")] string DistroName,
-    string Arch,
-    bool Wsl,
-    [property: JsonPropertyName("user_mode")] bool UserMode);
+    string Arch);
 
 public sealed record SoftwarePathDir(
     string Dir,
@@ -122,8 +117,7 @@ public sealed record SoftwareRunEvent(
     int? Ok = null,
     int? Total = null,
     IReadOnlyList<SoftwarePlanUnit>? Units = null,
-    IReadOnlyList<SoftwareSkippedItem>? Skipped = null,
-    [property: JsonPropertyName("needs_sudo")] bool? NeedsSudo = null);
+    IReadOnlyList<SoftwareSkippedItem>? Skipped = null);
 
 public sealed record SoftwareRunSummary(
     string RunId,

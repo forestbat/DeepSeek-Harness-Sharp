@@ -312,8 +312,8 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         Assert.Null(SoftwareShell.TryParseSimpleCommand("Get-Command git", "windows"));
         Assert.Null(SoftwareShell.TryParseSimpleCommand("pwsh -NoProfile -Command echo", "windows"));
 
-        var hostFacts = SoftwareFacts.Probe(userMode: true, homeDirOverride: _root);
-        var winFacts = hostFacts with { Os = "windows", DistroId = "windows", DistroName = "Windows", Families = ["windows"] };
+        var hostFacts = SoftwareFacts.Probe(homeDirOverride: _root);
+        var winFacts = hostFacts with { Os = "windows" };
         using var runner = new ProcessCommandRunner();
 
         // Missing simple binary returns 127 immediately without spawning a shell.
@@ -376,7 +376,7 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         Assert.Null(SoftwareShell.TryParseSimpleCommand("\"%ProgramFiles%\\git.exe\" --version", "windows"));
         Assert.Null(SoftwareShell.TryParseSimpleCommand("\"$env:ProgramFiles\\git.exe\" --version", "windows"));
 
-        var hostFacts = SoftwareFacts.Probe(userMode: true, homeDirOverride: _root);
+        var hostFacts = SoftwareFacts.Probe(homeDirOverride: _root);
         var spacedDir = Path.Combine(_root, "dir with spaces");
         Directory.CreateDirectory(spacedDir);
         using var runner = new ProcessCommandRunner();
@@ -405,7 +405,7 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
     [Fact(Timeout = 30000)]
     public async Task ProcessCommandRunner_TimeoutKillsTreeAndDoesNotHangOnLeakedPipeHandles()
     {
-        var hostFacts = SoftwareFacts.Probe(userMode: true, homeDirOverride: Path.GetTempPath());
+        var hostFacts = SoftwareFacts.Probe(homeDirOverride: Path.GetTempPath());
         var hostPath = Environment.GetEnvironmentVariable("PATH") ?? "";
         var pidFile = Path.Combine(_root, "grandchild.pid");
         using var runner = new ProcessCommandRunner();
@@ -575,7 +575,6 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
             => Task.FromResult(new RemoteSoftwarePlan(
                 [new RemoteSoftwarePlanUnit("ripgrep", "tool", operation, "winget", "user", [new RemoteSoftwarePlanStep("install", "winget install --id BurntSushi.ripgrep.MSVC --exact --silent --accept-package-agreements --accept-source-agreements --scope user")], [], "requested")],
                 [],
-                false,
                 PlanId: "fake-plan-id"));
 
         public Task<RemoteSoftwareRunResult> RunAsync(string runId, string operation, IReadOnlyList<string> items, bool force = false, Action<RemoteSoftwareEvent>? onEvent = null, string? planId = null, CancellationToken cancellationToken = default)
@@ -641,7 +640,7 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         public Task<RemoteSoftwareSnapshot> StatusAsync(bool refreshLatest, CancellationToken cancellationToken)
             => Task.FromResult(new RemoteSoftwareSnapshot(true, true, "1.0.0", []));
         public Task<RemoteSoftwarePlan> PlanAsync(string operation, IReadOnlyList<string> items, CancellationToken cancellationToken)
-            => Task.FromResult(new RemoteSoftwarePlan([], [], false));
+            => Task.FromResult(new RemoteSoftwarePlan([], []));
         public Task<RemoteSoftwareRunResult> RunAsync(string runId, string operation, IReadOnlyList<string> items, bool force, Action<RemoteSoftwareEvent>? onEvent, string? planId = null, CancellationToken cancellationToken = default)
         {
             markInstalled();

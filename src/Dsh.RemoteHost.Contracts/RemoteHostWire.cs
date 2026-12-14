@@ -669,7 +669,6 @@ public sealed record RemoteSoftwareSkippedItem(string Id, string Reason);
 public sealed record RemoteSoftwarePlan(
     IReadOnlyList<RemoteSoftwarePlanUnit> Units,
     IReadOnlyList<RemoteSoftwareSkippedItem> Skipped,
-    bool NeedsSudo,
     string? PlanId = null);
 
 public sealed record RemoteSoftwareRunRequest(string RunId, string Operation, IReadOnlyList<string> Items, bool Force = false, string? PlanId = null);

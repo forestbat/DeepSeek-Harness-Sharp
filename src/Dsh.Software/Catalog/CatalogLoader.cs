@@ -267,22 +267,24 @@ public static class CatalogLoader
         {
             binDir = new BinDirs(
                 User: ReadOptionalString(bd, "user") ?? "~/.local/bin",
-                System: ReadOptionalString(bd, "system") ?? "/usr/local/bin",
                 WindowsUser: ReadOptionalString(bd, "windows_user") ?? "~/AppData/Local/dsh-software/bin");
         }
         return new EnvSettings(path, shellPath, binDir);
     }
 
-    private static MethodSpec ParseMethod(CatalogMapValue map) => new(
-        Desc: ReadOptionalString(map, "desc"),
-        When: ReadStringList(map, "when"),
-        Scope: ParseScope(ReadOptionalString(map, "scope")),
-        Expects: ReadStringList(map, "expects"),
-        Defaults: ReadSubMap(map, "defaults"),
-        Install: ReadOptionalString(map, "install"),
-        Update: ReadOptionalString(map, "update"),
-        Installed: ParseQuery(map, "installed"),
-        Latest: ParseQuery(map, "latest"));
+    private static MethodSpec ParseMethod(CatalogMapValue map)
+    {
+        ValidateScope(ReadOptionalString(map, "scope"));
+        return new MethodSpec(
+            Desc: ReadOptionalString(map, "desc"),
+            When: ReadStringList(map, "when"),
+            Expects: ReadStringList(map, "expects"),
+            Defaults: ReadSubMap(map, "defaults"),
+            Install: ReadOptionalString(map, "install"),
+            Update: ReadOptionalString(map, "update"),
+            Installed: ParseQuery(map, "installed"),
+            Latest: ParseQuery(map, "latest"));
+    }
 
     private static ToolSpec ParseTool(CatalogMapValue map)
     {
@@ -314,6 +316,7 @@ public static class CatalogLoader
 
     private static InstallEntry ParseInstallEntry(CatalogMapValue map)
     {
+        ValidateScope(ReadOptionalString(map, "scope"));
         HashSet<string> reserved = new(["method", "run", "depends", "when", "scope", "lanes", "update", "latest"], StringComparer.Ordinal);
         Dictionary<string, CatalogValue> parameters = new(StringComparer.Ordinal);
         foreach (var (key, value) in map.Entries)
@@ -326,7 +329,6 @@ public static class CatalogLoader
             Run: ReadOptionalString(map, "run"),
             Depends: ReadStringList(map, "depends"),
             When: ReadStringList(map, "when"),
-            Scope: ParseScope(ReadOptionalString(map, "scope")),
             Lanes: ReadStringList(map, "lanes"),
             Update: ReadOptionalString(map, "update"),
             Latest: ParseQuery(map, "latest"),
@@ -366,14 +368,11 @@ public static class CatalogLoader
             Env: ReadStringMap(sub, "env"));
     }
 
-    private static ScopeSpec? ParseScope(string? raw) => raw switch
+    private static void ValidateScope(string? raw)
     {
-        null => null,
-        "user" => ScopeSpec.User,
-        "system" => ScopeSpec.System,
-        "any" => ScopeSpec.Any,
-        _ => throw new FormatException($"Unknown scope '{raw}'."),
-    };
+        if (raw is not (null or "user"))
+            throw new FormatException($"Unsupported scope '{raw}'; only 'user' is supported.");
+    }
 
     private static string? ReadOptionalString(CatalogMapValue map, string key)
         => map.Entries.TryGetValue(key, out var val) ? val.AsString() ?? throw new FormatException($"Expected string for '{key}'.") : null;

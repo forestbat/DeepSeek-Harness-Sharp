@@ -84,7 +84,7 @@ public sealed class SoftwareFsAndFetchTests : IDisposable
             ["https://example.invalid/demo-bad-x86_64.tar.gz"] = (200, tarPayload),
         });
 
-        var linuxFacts = new SoftwareFacts("linux", "ubuntu", "Ubuntu", ["ubuntu"], "x86_64", PrivilegeKind.None, false, false, false, ["bash"], "h", "u", _root, true, _root, _root);
+        var linuxFacts = new SoftwareFacts("linux", "x86_64", "u", _root, _root, _root, ["bash"]);
         var linuxBinDir = Path.Combine(_root, "linux-bin");
         var installedLinux = await ReleaseFetcher.FetchAndInstallAsync(
             "org/demo", ["demo-linux-*.tar.gz"], ["demo"], linuxBinDir, Path.Combine(_root, "tmp"), linuxFacts, runner, null, TestContext.Current.CancellationToken);
@@ -92,7 +92,7 @@ public sealed class SoftwareFsAndFetchTests : IDisposable
         Assert.Equal(largePayload, File.ReadAllBytes(placedLinux));
         Assert.Empty(Directory.GetFiles(linuxBinDir, ".extract-*"));
 
-        var winFacts = linuxFacts with { Os = "windows", DistroId = "windows", DistroName = "Windows", Families = ["windows"] };
+        var winFacts = linuxFacts with { Os = "windows" };
         var winBinDir = Path.Combine(_root, "win-bin");
         var installedWin = await ReleaseFetcher.FetchAndInstallAsync(
             "org/demo", ["demo-windows-*.zip"], ["demo"], winBinDir, Path.Combine(_root, "tmp"), winFacts, runner, null, TestContext.Current.CancellationToken);

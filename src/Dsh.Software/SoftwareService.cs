@@ -69,7 +69,7 @@ public sealed class SoftwareService : IDisposable
     public SoftwareFacts ProbeFacts()
     {
         var resolvedPaths = _paths ?? DshPaths.Default(_home.Root);
-        return SoftwareFacts.Probe(resolvedPaths, userMode: _options.UserMode, homeDirOverride: _homeDirOverride);
+        return SoftwareFacts.Probe(resolvedPaths, homeDirOverride: _homeDirOverride);
     }
 
     public string BuildEffectivePath(CatalogDocument catalog, SoftwareFacts facts)
@@ -308,8 +308,7 @@ public sealed class SoftwareService : IDisposable
             {
                 if (_probeCache is { } cached &&
                     DateTimeOffset.UtcNow - cached.ProbedAt < ProbeCacheTtl &&
-                    string.Equals(cached.EffectivePath, effectivePath, StringComparison.Ordinal) &&
-                    cached.Facts.UserMode == facts.UserMode)
+                    string.Equals(cached.EffectivePath, effectivePath, StringComparison.Ordinal))
                 {
                     return cached.Statuses;
                 }

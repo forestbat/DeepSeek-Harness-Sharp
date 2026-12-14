@@ -30,44 +30,33 @@ public sealed class SoftwarePlannerAndVersionTests : IDisposable
     }
 
     [Fact]
-    public void Planner_SelectsWindowsWingetScoopOrReleaseAndSkipsSystemOverlayInUserMode()
+    public void Planner_SelectsWindowsWingetScoopOrRelease()
     {
-        var catalog = CatalogLoader.LoadFromTexts(("system-overlay.yaml", """
-            tools:
-              system-only-tool:
-                desc: "Elevated tool"
-                install:
-                  - { run: "echo system", scope: system }
-            """)).Document;
         var mergedCatalog = CatalogLoader.Load().Document;
 
-        var winWingetFacts = CreateFacts("windows", "windows", ["windows"], ["pwsh", "winget", "scoop"], userMode: true);
+        var winWingetFacts = CreateFacts("windows", ["pwsh", "winget", "scoop"]);
         var ripgrepPlan = SoftwarePlanner.PlanInstall(["ripgrep"], [], mergedCatalog, winWingetFacts);
         var rgUnit = Assert.Single(ripgrepPlan.Units, u => u.Id == "ripgrep");
         Assert.Equal("winget", rgUnit.Via);
         Assert.Equal("user", rgUnit.Scope);
         Assert.Contains("BurntSushi.ripgrep.MSVC", rgUnit.Steps[0].Cmd, StringComparison.Ordinal);
 
-        var winScoopFacts = CreateFacts("windows", "windows", ["windows"], ["pwsh", "scoop"], userMode: true);
+        var winScoopFacts = CreateFacts("windows", ["pwsh", "scoop"]);
         var ripgrepScoopPlan = SoftwarePlanner.PlanInstall(["ripgrep"], [], mergedCatalog, winScoopFacts);
         var rgScoopUnit = Assert.Single(ripgrepScoopPlan.Units, u => u.Id == "ripgrep");
         Assert.Equal("scoop", rgScoopUnit.Via);
 
-        var winReleaseFacts = CreateFacts("windows", "windows", ["windows"], ["pwsh"], userMode: true);
+        var winReleaseFacts = CreateFacts("windows", ["pwsh"]);
         var rgFallbackPlan = SoftwarePlanner.PlanInstall(["ripgrep"], [], mergedCatalog, winReleaseFacts);
         var rgFallbackUnit = Assert.Single(rgFallbackPlan.Units, u => u.Id == "ripgrep");
         Assert.Equal("github-release", rgFallbackUnit.Via);
-
-        var systemPlan = SoftwarePlanner.PlanInstall(["system-only-tool"], [], catalog, winWingetFacts);
-        Assert.Empty(systemPlan.Units);
-        Assert.Contains(systemPlan.Skipped, s => s.Id == "system-only-tool" && s.Reason.Contains("elevated", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]
     public void Planner_SelectsLinuxUserScopeRoutesMacOsBrewAndValidatesApprovedRoutes()
     {
         var catalog = CatalogLoader.Load().Document;
-        var linuxFacts = CreateFacts("linux", "ubuntu", ["ubuntu", "debian"], ["bash", "zsh"], userMode: true);
+        var linuxFacts = CreateFacts("linux", ["bash", "zsh"]);
         var linuxPlan = SoftwarePlanner.PlanInstall(["ripgrep"], [], catalog, linuxFacts);
         var linuxRg = Assert.Single(linuxPlan.Units, u => u.Id == "ripgrep");
         Assert.Equal("github-release", linuxRg.Via);
@@ -77,7 +66,7 @@ public sealed class SoftwarePlannerAndVersionTests : IDisposable
         var driftedPlan = linuxPlan with { Units = [linuxRg with { RouteId = "wrong-route-id" }] };
         Assert.Throws<InvalidOperationException>(() => SoftwarePlanner.ValidateApprovedPlan(driftedPlan, catalog, linuxFacts));
 
-        var macFacts = CreateFacts("macos", "macos", ["macos", "darwin"], ["zsh", "bash", "brew"], userMode: true);
+        var macFacts = CreateFacts("macos", ["zsh", "bash", "brew"]);
         var macPlan = SoftwarePlanner.PlanInstall(["ripgrep"], [], catalog, macFacts);
         var macRg = Assert.Single(macPlan.Units, u => u.Id == "ripgrep");
         Assert.Equal("brew", macRg.Via);
@@ -88,7 +77,7 @@ public sealed class SoftwarePlannerAndVersionTests : IDisposable
     public async Task ProbeSnapshot_SkipsInstalledQueriesForMissingToolsAndDeduplicatesPresentWingetAndScoop()
     {
         var catalog = CatalogLoader.Load().Document;
-        var winWingetFacts = CreateFacts("windows", "windows", ["windows"], ["pwsh", "winget"], userMode: true);
+        var winWingetFacts = CreateFacts("windows", ["pwsh", "winget"]);
 
         // 1. Missing tools trigger 0 winget list calls even when winget is available.
         var missingRunner = new RecordingProbeRunner(_ => new CommandOutput(127, "", "not found"));
@@ -147,7 +136,7 @@ public sealed class SoftwarePlannerAndVersionTests : IDisposable
         Assert.Null(degradedBat.MethodVersion);
 
         // 4. Scoop deduplication runs scoop list once across multiple installed tools.
-        var winScoopFacts = CreateFacts("windows", "windows", ["windows"], ["pwsh", "scoop"], userMode: true);
+        var winScoopFacts = CreateFacts("windows", ["pwsh", "scoop"]);
         const string scoopListStdout = """
             Installed apps:
 
@@ -175,7 +164,7 @@ public sealed class SoftwarePlannerAndVersionTests : IDisposable
     public async Task PlannerAndProbe_HandleDotNetSdkLtsAndDotNetGlobalTools()
     {
         var catalog = CatalogLoader.Load().Document;
-        var winFacts = CreateFacts("windows", "windows", ["windows"], ["pwsh"], userMode: true);
+        var winFacts = CreateFacts("windows", ["pwsh"]);
 
         var winPlan = SoftwarePlanner.PlanInstall(["dotnet-sdk", "csharpier"], [], catalog, winFacts);
         var winDotnet = Assert.Single(winPlan.Units, u => u.Id == "dotnet-sdk");
@@ -221,14 +210,14 @@ public sealed class SoftwarePlannerAndVersionTests : IDisposable
     public async Task PlannerAndProbe_SupportEverythingOnWindowsOnlyAndFdAcrossPlatforms()
     {
         var catalog = CatalogLoader.Load().Document;
-        var winFacts = CreateFacts("windows", "windows", ["windows"], ["pwsh", "winget"], userMode: true);
+        var winFacts = CreateFacts("windows", ["pwsh", "winget"]);
 
         var winEverything = SoftwarePlanner.PlanInstall(["everything"], [], catalog, winFacts);
         var winEverythingUnit = Assert.Single(winEverything.Units, u => u.Id == "everything");
         Assert.Equal("winget", winEverythingUnit.Via);
         Assert.Contains("voidtools.Everything", winEverythingUnit.Steps[0].Cmd, StringComparison.Ordinal);
 
-        var linuxFacts = CreateFacts("linux", "ubuntu", ["ubuntu", "debian"], ["bash"], userMode: true);
+        var linuxFacts = CreateFacts("linux", ["bash"]);
         var linuxEverything = SoftwarePlanner.PlanInstall(["everything"], [], catalog, linuxFacts);
         Assert.Empty(linuxEverything.Units);
         Assert.Contains(linuxEverything.Skipped, s => s.Id == "everything");
@@ -257,25 +246,25 @@ public sealed class SoftwarePlannerAndVersionTests : IDisposable
         var catalog = CatalogLoader.Load().Document;
         Assert.Equal("1.0.163", SoftwareStatusProbe.ExtractVersion("officecli 1.0.163", catalog.Tools["officecli"].Detect?.Version));
 
-        var macBrewFacts = CreateFacts("macos", "macos", ["macos", "darwin"], ["zsh", "bash", "brew"], userMode: true);
+        var macBrewFacts = CreateFacts("macos", ["zsh", "bash", "brew"]);
         var macBrewPlan = SoftwarePlanner.PlanInstall(["officecli"], [], catalog, macBrewFacts);
         var macBrewUnit = Assert.Single(macBrewPlan.Units, u => u.Id == "officecli");
         Assert.Equal("brew", macBrewUnit.Via);
         Assert.Contains("brew install officecli", macBrewUnit.Steps[0].Cmd, StringComparison.Ordinal);
 
-        var macScriptFacts = CreateFacts("macos", "macos", ["macos", "darwin"], ["zsh", "bash", "curl"], userMode: true);
+        var macScriptFacts = CreateFacts("macos", ["zsh", "bash", "curl"]);
         var macScriptPlan = SoftwarePlanner.PlanInstall(["officecli"], [], catalog, macScriptFacts);
         var macScriptUnit = Assert.Single(macScriptPlan.Units, u => u.Id == "officecli");
         Assert.Equal("script", macScriptUnit.Via);
         Assert.Contains("https://raw.githubusercontent.com/iOfficeAI/OfficeCLI/main/install.sh", macScriptUnit.Steps[0].Cmd, StringComparison.Ordinal);
 
-        var winFacts = CreateFacts("windows", "windows", ["windows"], ["pwsh"], userMode: true);
+        var winFacts = CreateFacts("windows", ["pwsh"]);
         var winPlan = SoftwarePlanner.PlanInstall(["officecli"], [], catalog, winFacts);
         var winUnit = Assert.Single(winPlan.Units, u => u.Id == "officecli");
         Assert.Equal("ps-script", winUnit.Via);
         Assert.Contains("https://raw.githubusercontent.com/iOfficeAI/OfficeCLI/main/install.ps1", winUnit.Steps[0].Cmd, StringComparison.Ordinal);
 
-        var linuxFacts = CreateFacts("linux", "ubuntu", ["ubuntu", "debian"], ["bash"], userMode: true);
+        var linuxFacts = CreateFacts("linux", ["bash"]);
         var nodePresent = new[]
         {
             new SoftwareItemStatus("nodejs", "tool", "toolchains", "installed", Present: true, Version: "22.14.0"),
@@ -315,23 +304,13 @@ public sealed class SoftwarePlannerAndVersionTests : IDisposable
             => throw new NotSupportedException();
     }
 
-    private SoftwareFacts CreateFacts(string os, string distroId, IReadOnlyList<string> families, IReadOnlyList<string> commands, bool userMode)
+    private SoftwareFacts CreateFacts(string os, IReadOnlyList<string> commands)
         => new(
             os,
-            distroId,
-            distroId,
-            families,
             "x86_64",
-            PrivilegeKind.None,
-            Gpu: false,
-            Container: false,
-            Wsl: false,
-            Shells: commands,
-            Hostname: "test-host",
-            User: "tester",
-            HomeDir: _root,
-            UserMode: userMode,
-            StateDir: Path.Combine(_root, "state"),
-            ConfigDir: Path.Combine(_root, "config"),
-            Commands: commands);
+            "tester",
+            _root,
+            Path.Combine(_root, "state"),
+            Path.Combine(_root, "config"),
+            commands);
 }

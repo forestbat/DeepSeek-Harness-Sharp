@@ -96,7 +96,6 @@ internal sealed class HarnessRemoteSoftwareBackend(SoftwareService service) : IR
                 unit.EntryKey,
                 unit.RouteId))],
             [.. plan.Skipped.Select(skip => new RemoteSoftwareSkippedItem(skip.Id, skip.Reason))],
-            plan.NeedsSudo,
             plan.PlanId);
 
     private static RemoteSoftwareEvent MapEvent(string runId, SoftwareRunEvent ev)

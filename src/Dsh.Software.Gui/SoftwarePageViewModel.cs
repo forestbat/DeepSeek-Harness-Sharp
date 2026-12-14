@@ -325,11 +325,6 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
             }
             var plan = await host.Software.PlanAsync(operation, items, linked.Token);
             Dispatch(() => ActivePlan = plan);
-            if (plan.NeedsSudo)
-            {
-                Dispatch(() => StatusMessage = "计划需要管理员权限，用户级管理已拒绝执行。");
-                return;
-            }
             if (plan.Units.Count == 0)
             {
                 Dispatch(() => StatusMessage = "无需更改（所选项目已满足或被跳过）。");
@@ -389,7 +384,7 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
         => Dispatch(() =>
         {
             IsCapabilityAvailable = false;
-            StatusMessage = $"{machine} 未启用软件管理能力（software.manage）。";
+            StatusMessage = $"{machine} 未启用软件管理能力（{SoftwareProtocol.Capability}）。";
         });
 
     private void NotifyCommandStates()

@@ -227,7 +227,6 @@ public sealed class SoftwareGuiTests
                         RouteId: "winget"),
                 ],
                 [],
-                false,
                 PlanId: "gui-plan-id"));
         }
 
@@ -260,8 +259,7 @@ public sealed class SoftwareGuiTests
                         ["dotnet-sdk"],
                         "available update"),
                 ],
-                [],
-                false);
+                []);
 
             return Task.FromResult(new RemoteSoftwareExplain(
                 new RemoteSoftwareItem(itemId, "tool", "toolchains", itemId, true, "0.30.6", "managed", "~/.dotnet/tools/csharpier", "dotnet-tool", "user", "0.31.0", Description: "Opinionated C# code formatter (.NET global tool via NuGet)"),
