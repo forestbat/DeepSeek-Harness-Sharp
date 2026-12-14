@@ -27,18 +27,18 @@ public sealed class StampedJsonFile<T>
 
     public void MarkMissing() => _lastStamp = FileStatStamp.Missing;
 
-    public FileStatStamp ReadDiskStamp() => OwnerOnlyAtomicFile.ReadStatStamp(_path);
+    public FileStatStamp ReadDiskStamp() => OwnerOnlyStorage.ReadStatStamp(_path);
 
-    public bool MatchesDiskStamp() => _lastStamp == OwnerOnlyAtomicFile.ReadStatStamp(_path);
+    public bool MatchesDiskStamp() => _lastStamp == OwnerOnlyStorage.ReadStatStamp(_path);
 
     public FileStream? AcquireLock(bool createDirectory = true)
-        => _path is null ? null : OwnerOnlyAtomicFile.AcquireLock(_path, createDirectory);
+        => _path is null ? null : OwnerOnlyStorage.AcquireLock(_path, createDirectory);
 
     public (bool Changed, T Value) Refresh()
     {
         if (_path is null)
             return (false, _createEmpty());
-        var current = OwnerOnlyAtomicFile.ReadStatStamp(_path);
+        var current = OwnerOnlyStorage.ReadStatStamp(_path);
         if (_lastStamp == current)
             return (false, default!);
         if (!current.Exists)
@@ -46,7 +46,7 @@ public sealed class StampedJsonFile<T>
             _lastStamp = FileStatStamp.Missing;
             return (true, _createEmpty());
         }
-        using var fileLock = OwnerOnlyAtomicFile.AcquireLock(_path, createDirectory: false);
+        using var fileLock = OwnerOnlyStorage.AcquireLock(_path, createDirectory: false);
         if (fileLock is null)
         {
             _lastStamp = FileStatStamp.Missing;
@@ -59,7 +59,7 @@ public sealed class StampedJsonFile<T>
     {
         if (_path is null)
             return _createEmpty();
-        var (loaded, stamp) = OwnerOnlyAtomicFile.ReadJsonWithVerifiedStamp(_path, _typeInfo);
+        var (loaded, stamp) = OwnerOnlyStorage.ReadJsonWithVerifiedStamp(_path, _typeInfo);
         _lastStamp = stamp;
         return loaded ?? _createEmpty();
     }
@@ -68,15 +68,15 @@ public sealed class StampedJsonFile<T>
     {
         if (_path is null)
             return;
-        OwnerOnlyAtomicFile.WriteJson(_path, value, _typeInfo);
-        _lastStamp = OwnerOnlyAtomicFile.ReadStatStamp(_path);
+        OwnerOnlyStorage.WriteJson(_path, value, _typeInfo);
+        _lastStamp = OwnerOnlyStorage.ReadStatStamp(_path);
     }
 
     public void Delete()
     {
         if (_path is null)
             return;
-        OwnerOnlyAtomicFile.TryDelete(_path);
+        OwnerOnlyStorage.TryDelete(_path);
         _lastStamp = FileStatStamp.Missing;
     }
 }

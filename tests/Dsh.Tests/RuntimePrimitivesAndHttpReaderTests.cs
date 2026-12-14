@@ -4,6 +4,8 @@ using System.Text.Json.Serialization.Metadata;
 using Dsh.Runtime;
 using Dsh.Transport;
 using Nerdbank.Streams;
+using RuntimeOwnerOnlyFiles = Dsh.Runtime.OwnerOnlyStorage;
+using TransportOwnerOnlyFiles = Dsh.Transport.OwnerOnlyFiles;
 
 namespace Dsh.Tests;
 
@@ -35,18 +37,18 @@ public sealed class RuntimePrimitivesAndHttpReaderTests : IDisposable
     }
 
     [Fact]
-    public async Task OwnerOnlyAtomicFile_WritesOverwritesAndAppliesOwnerOnlyPermissions()
+    public void OwnerOnlyFiles_WritesOverwritesAndAppliesOwnerOnlyPermissions()
     {
         var nestedDir = Path.Combine(_tempRoot, "nested", "state");
         var filePath = Path.Combine(nestedDir, "snapshot.json");
 
-        OwnerOnlyAtomicFile.WriteJson(filePath, new TestSnapshot("first", 1), SnapshotTypeInfo);
-        var first = OwnerOnlyAtomicFile.ReadJson(filePath, SnapshotTypeInfo);
+        RuntimeOwnerOnlyFiles.WriteJson(filePath, new TestSnapshot("first", 1), SnapshotTypeInfo);
+        var (first, _) = RuntimeOwnerOnlyFiles.ReadJsonWithVerifiedStamp(filePath, SnapshotTypeInfo);
         Assert.Equal(new TestSnapshot("first", 1), first);
         Assert.Empty(Directory.GetFiles(nestedDir, "*.tmp"));
 
-        await OwnerOnlyAtomicFile.WriteJsonAsync(filePath, new TestSnapshot("second", 2), SnapshotTypeInfo, Ct);
-        var second = OwnerOnlyAtomicFile.ReadJson(filePath, SnapshotTypeInfo);
+        TransportOwnerOnlyFiles.WriteAtomic(filePath, JsonSerializer.SerializeToUtf8Bytes(new TestSnapshot("second", 2), SnapshotTypeInfo));
+        var (second, _) = RuntimeOwnerOnlyFiles.ReadJsonWithVerifiedStamp(filePath, SnapshotTypeInfo);
         Assert.Equal(new TestSnapshot("second", 2), second);
         Assert.Empty(Directory.GetFiles(nestedDir, "*.tmp"));
 
@@ -58,41 +60,41 @@ public sealed class RuntimePrimitivesAndHttpReaderTests : IDisposable
     }
 
     [Fact]
-    public async Task OwnerOnlyAtomicFile_HandlesMissingEmptyCorruptedVerifiedStampsAndNdjson()
+    public async Task OwnerOnlyFiles_HandlesMissingEmptyCorruptedVerifiedStampsAndNdjson()
     {
         var missingPath = Path.Combine(_tempRoot, "missing.json");
-        Assert.Null(OwnerOnlyAtomicFile.ReadJson(missingPath, SnapshotTypeInfo));
-        Assert.Equal(FileStatStamp.Missing, OwnerOnlyAtomicFile.ReadStatStamp(null));
-        Assert.Equal(FileStatStamp.Missing, OwnerOnlyAtomicFile.ReadStatStamp(missingPath));
+        Assert.Null(RuntimeOwnerOnlyFiles.ReadJsonWithVerifiedStamp(missingPath, SnapshotTypeInfo).Value);
+        Assert.Equal(FileStatStamp.Missing, RuntimeOwnerOnlyFiles.ReadStatStamp(null));
+        Assert.Equal(FileStatStamp.Missing, RuntimeOwnerOnlyFiles.ReadStatStamp(missingPath));
 
-        var (missingText, missingStamp) = OwnerOnlyAtomicFile.ReadTextWithVerifiedStamp(missingPath);
+        var (missingText, missingStamp) = RuntimeOwnerOnlyFiles.ReadTextWithVerifiedStamp(missingPath);
         Assert.Null(missingText);
         Assert.Equal(FileStatStamp.Missing, missingStamp);
 
         Directory.CreateDirectory(_tempRoot);
         var emptyPath = Path.Combine(_tempRoot, "empty.json");
         await File.WriteAllBytesAsync(emptyPath, [], Ct);
-        Assert.Null(OwnerOnlyAtomicFile.ReadJson(emptyPath, SnapshotTypeInfo));
+        Assert.Null(RuntimeOwnerOnlyFiles.ReadJsonWithVerifiedStamp(emptyPath, SnapshotTypeInfo).Value);
 
-        var (emptyText, emptyStamp) = OwnerOnlyAtomicFile.ReadTextWithVerifiedStamp(emptyPath);
+        var (emptyText, emptyStamp) = RuntimeOwnerOnlyFiles.ReadTextWithVerifiedStamp(emptyPath);
         Assert.Equal(string.Empty, emptyText);
         Assert.True(emptyStamp.Exists);
         Assert.Equal(0, emptyStamp.Length);
 
         var corruptPath = Path.Combine(_tempRoot, "corrupt.json");
         await File.WriteAllTextAsync(corruptPath, "{not valid json", Ct);
-        Assert.ThrowsAny<JsonException>(() => OwnerOnlyAtomicFile.ReadJson(corruptPath, SnapshotTypeInfo));
+        Assert.ThrowsAny<JsonException>(() => RuntimeOwnerOnlyFiles.ReadJsonWithVerifiedStamp(corruptPath, SnapshotTypeInfo));
 
         var validPath = Path.Combine(_tempRoot, "verified.json");
-        OwnerOnlyAtomicFile.WriteJson(validPath, new TestSnapshot("verified", 7), SnapshotTypeInfo);
-        var (verifiedValue, verifiedStamp) = OwnerOnlyAtomicFile.ReadJsonWithVerifiedStamp(validPath, SnapshotTypeInfo);
+        RuntimeOwnerOnlyFiles.WriteJson(validPath, new TestSnapshot("verified", 7), SnapshotTypeInfo);
+        var (verifiedValue, verifiedStamp) = RuntimeOwnerOnlyFiles.ReadJsonWithVerifiedStamp(validPath, SnapshotTypeInfo);
         Assert.Equal(new TestSnapshot("verified", 7), verifiedValue);
         Assert.True(verifiedStamp.Exists);
         Assert.Equal(new FileInfo(validPath).Length, verifiedStamp.Length);
 
         var logPath = Path.Combine(_tempRoot, "events", "log.jsonl");
-        await OwnerOnlyAtomicFile.AppendJsonLineAsync(logPath, new TestSnapshot("a", 1), SnapshotTypeInfo, Ct);
-        await OwnerOnlyAtomicFile.AppendJsonLineAsync(logPath, new TestSnapshot("b", 2), SnapshotTypeInfo, Ct);
+        RuntimeOwnerOnlyFiles.AppendJsonLine(logPath, new TestSnapshot("a", 1), SnapshotTypeInfo);
+        RuntimeOwnerOnlyFiles.AppendJsonLine(logPath, new TestSnapshot("b", 2), SnapshotTypeInfo);
         var lines = await File.ReadAllLinesAsync(logPath, Ct);
         Assert.Equal(2, lines.Length);
         Assert.Equal(new TestSnapshot("a", 1), JsonSerializer.Deserialize(lines[0], SnapshotTypeInfo));
@@ -102,17 +104,17 @@ public sealed class RuntimePrimitivesAndHttpReaderTests : IDisposable
     }
 
     [Fact]
-    public async Task OwnerOnlyAtomicFile_AcquireLock_BlocksConcurrentHolderUntilReleased()
+    public void OwnerOnlyFiles_AcquireLock_BlocksConcurrentHolderUntilReleased()
     {
         var targetPath = Path.Combine(_tempRoot, "locks", "data.json");
-        using (var held = OwnerOnlyAtomicFile.AcquireLock(targetPath, createDirectory: true, timeout: TimeSpan.FromSeconds(1)))
+        using (var held = RuntimeOwnerOnlyFiles.AcquireLock(targetPath, createDirectory: true, timeout: TimeSpan.FromSeconds(1)))
         {
             Assert.NotNull(held);
             Assert.Throws<IOException>(() =>
-                OwnerOnlyAtomicFile.AcquireLock(targetPath, createDirectory: false, timeout: TimeSpan.FromMilliseconds(30)));
+                RuntimeOwnerOnlyFiles.AcquireLock(targetPath, createDirectory: false, timeout: TimeSpan.FromMilliseconds(30)));
         }
 
-        await using var reacquired = await OwnerOnlyAtomicFile.AcquireLockAsync(targetPath, Ct, createDirectory: false, timeout: TimeSpan.FromSeconds(1));
+        using var reacquired = RuntimeOwnerOnlyFiles.AcquireLock(targetPath, createDirectory: false, timeout: TimeSpan.FromSeconds(1));
         Assert.NotNull(reacquired);
     }
 
@@ -370,8 +372,8 @@ public sealed class RuntimePrimitivesAndHttpReaderTests : IDisposable
         Assert.Equal(new TestSnapshot("empty", 0), deletedValue);
 
         var logPath = Path.Combine(_tempRoot, "stamped", "append.jsonl");
-        OwnerOnlyAtomicFile.AppendJsonLine(logPath, new TestSnapshot("line1", 10), SnapshotTypeInfo);
-        OwnerOnlyAtomicFile.AppendJsonLine(logPath, new TestSnapshot("line2", 20), SnapshotTypeInfo);
+        RuntimeOwnerOnlyFiles.AppendJsonLine(logPath, new TestSnapshot("line1", 10), SnapshotTypeInfo);
+        RuntimeOwnerOnlyFiles.AppendJsonLine(logPath, new TestSnapshot("line2", 20), SnapshotTypeInfo);
         var lines = File.ReadAllLines(logPath);
         Assert.Equal(2, lines.Length);
         Assert.Equal(new TestSnapshot("line2", 20), JsonSerializer.Deserialize(lines[1], SnapshotTypeInfo));

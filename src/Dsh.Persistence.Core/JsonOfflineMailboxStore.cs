@@ -66,8 +66,8 @@ public sealed class JsonOfflineMailboxStore : Service, IOfflineMailboxStore
             if (entry.Queue.Count >= _maxEnvelopesPerAgent)
                 return OfflineMailboxEnqueueStatus.QuotaExceeded;
             entry.Queue.Add(normalized);
-            OwnerOnlyAtomicFile.AppendJsonLine(entry.DeltaPath, normalized, DshPersistenceJsonContext.Default.AgentEnvelope);
-            entry.DeltaStamp = OwnerOnlyAtomicFile.ReadStatStamp(entry.DeltaPath);
+            OwnerOnlyStorage.AppendJsonLine(entry.DeltaPath, normalized, DshPersistenceJsonContext.Default.AgentEnvelope);
+            entry.DeltaStamp = OwnerOnlyStorage.ReadStatStamp(entry.DeltaPath);
             return OfflineMailboxEnqueueStatus.Enqueued;
         }
     }
@@ -86,7 +86,7 @@ public sealed class JsonOfflineMailboxStore : Service, IOfflineMailboxStore
                     return [.. entry.Queue];
             }
 
-            if (!entry.Snapshot.ReadDiskStamp().Exists && !OwnerOnlyAtomicFile.ReadStatStamp(entry.DeltaPath).Exists)
+            if (!entry.Snapshot.ReadDiskStamp().Exists && !OwnerOnlyStorage.ReadStatStamp(entry.DeltaPath).Exists)
             {
                 entry.Queue.Clear();
                 entry.Snapshot.MarkMissing();
@@ -109,7 +109,7 @@ public sealed class JsonOfflineMailboxStore : Service, IOfflineMailboxStore
             var nowMs = _time.GetUtcNow().ToUnixTimeMilliseconds();
             var entry = EntryForLocked(agentId);
             if (!entry.Snapshot.ReadDiskStamp().Exists
-                && !OwnerOnlyAtomicFile.ReadStatStamp(entry.DeltaPath).Exists
+                && !OwnerOnlyStorage.ReadStatStamp(entry.DeltaPath).Exists
                 && entry.Snapshot.LastStamp == FileStatStamp.Missing
                 && entry.DeltaStamp == FileStatStamp.Missing)
             {
@@ -177,14 +177,14 @@ public sealed class JsonOfflineMailboxStore : Service, IOfflineMailboxStore
 
     private static bool IsCacheCurrentLocked(AgentMailboxEntry entry)
         => entry.Snapshot.MatchesDiskStamp()
-            && entry.DeltaStamp == OwnerOnlyAtomicFile.ReadStatStamp(entry.DeltaPath);
+            && entry.DeltaStamp == OwnerOnlyStorage.ReadStatStamp(entry.DeltaPath);
 
     private static void ReloadIfStaleLocked(AgentMailboxEntry entry)
     {
         if (IsCacheCurrentLocked(entry))
             return;
         var queue = entry.Snapshot.ReloadFromDisk();
-        var (deltaText, deltaStamp) = OwnerOnlyAtomicFile.ReadTextWithVerifiedStamp(entry.DeltaPath);
+        var (deltaText, deltaStamp) = OwnerOnlyStorage.ReadTextWithVerifiedStamp(entry.DeltaPath);
         if (deltaText is { Length: > 0 })
         {
             foreach (var rawLine in deltaText.Split('\n'))
@@ -207,13 +207,13 @@ public sealed class JsonOfflineMailboxStore : Service, IOfflineMailboxStore
     {
         if (entry.Queue.Count == 0)
         {
-            OwnerOnlyAtomicFile.TryDelete(entry.DeltaPath);
+            OwnerOnlyStorage.TryDelete(entry.DeltaPath);
             entry.DeltaStamp = FileStatStamp.Missing;
             entry.Snapshot.Delete();
             return;
         }
         entry.Snapshot.Write(entry.Queue);
-        OwnerOnlyAtomicFile.TryDelete(entry.DeltaPath);
+        OwnerOnlyStorage.TryDelete(entry.DeltaPath);
         entry.DeltaStamp = FileStatStamp.Missing;
     }
 
