@@ -95,6 +95,18 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         var doctor = service.Doctor();
         Assert.Equal(SoftwareService.EngineVersion, doctor.EngineVersion);
         Assert.Empty(doctor.Warnings);
+        Assert.False(doctor.StateDir.StartsWith(home.CachePath, StringComparison.OrdinalIgnoreCase));
+
+        // Durable state.json (managed ownership + Seen) must survive clearing the cache directory.
+        Assert.True(installed.Status.Seen);
+        Assert.False(after.Items.Single(i => i.Status.Id == "ripgrep").Status.Seen);
+        if (Directory.Exists(home.CachePath))
+            Directory.Delete(home.CachePath, recursive: true);
+        service.InvalidateCache();
+        var afterCacheClear = await service.QuerySnapshotAsync(cancellationToken: TestContext.Current.CancellationToken);
+        var retained = Assert.Single(afterCacheClear.Items, i => i.Status.Id == "demo-real");
+        Assert.Equal("managed", retained.Status.Ownership);
+        Assert.True(retained.Status.Seen);
     }
 
     [Fact]

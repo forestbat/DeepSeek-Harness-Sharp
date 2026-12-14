@@ -342,10 +342,16 @@ public sealed class SoftwareService : IDisposable
     {
         var facts = ProbeFacts();
         var loadResult = CatalogLoader.Load(facts.ConfigDir, _options.CatalogOverlayPaths, facts.StateDir);
-        var store = new SoftwareStateStore(facts.StateDir);
+        var store = CreateStateStore(facts);
         var state = store.LoadState();
         var effectivePath = BuildEffectivePath(loadResult.Document, facts);
         return (facts, loadResult, store, state, effectivePath);
+    }
+
+    private SoftwareStateStore CreateStateStore(SoftwareFacts facts)
+    {
+        var resolvedPaths = _paths ?? DshPaths.Default(_home.Root);
+        return new SoftwareStateStore(facts.StateDir, Path.Combine(resolvedPaths.CachePath, "software"));
     }
 
     private static SoftwarePlan BuildPlan(

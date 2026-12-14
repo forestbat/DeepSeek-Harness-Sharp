@@ -44,8 +44,7 @@ public sealed record SoftwareFacts(
         var user = Environment.UserName;
 
         var resolvedPaths = paths ?? DshPaths.Default(Path.Combine(homeDir, ".dsh"));
-        var stateDir = Path.Combine(resolvedPaths.CachePath, "software");
-        var configDir = Path.Combine(resolvedPaths.Root, "software");
+        var softwareDir = Path.Combine(resolvedPaths.Root, "software");
         var commands = ProbeAvailableCommands(os);
 
         return new SoftwareFacts(
@@ -53,8 +52,8 @@ public sealed record SoftwareFacts(
             arch,
             user,
             homeDir,
-            stateDir,
-            configDir,
+            softwareDir,
+            softwareDir,
             commands);
     }
 

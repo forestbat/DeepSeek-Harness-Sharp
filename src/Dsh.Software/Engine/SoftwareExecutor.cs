@@ -167,6 +167,12 @@ public static class SoftwareExecutor
 
         Emit(new SoftwareRunEvent("plan", Units: plan.Units, Skipped: plan.Skipped));
 
+        foreach (var skipped in plan.Skipped)
+        {
+            if (string.Equals(skipped.Reason, "already present", StringComparison.Ordinal))
+                state.Seen.Add(skipped.Id);
+        }
+
         Dictionary<string, UnitRecord> unitRecords = plan.Units.ToDictionary(
             u => u.Id,
             u => new UnitRecord(u.Id, u.Kind, u.Action, u.Via, u.Scope, "pending", RouteId: u.RouteId),
@@ -284,9 +290,6 @@ public static class SoftwareExecutor
             {
             }
         }
-
-        foreach (var id in catalog.Tools.Keys)
-            state.Seen.Add(id);
 
         ShellEnvRenderer.Render(catalog, facts);
         var endTs = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -434,6 +437,7 @@ public static class SoftwareExecutor
         if (result.Succeeded)
         {
             state.LastError.Remove(unit.Id);
+            state.Seen.Add(unit.Id);
             if (unit.Kind == "tool")
             {
                 state.Tools[unit.Id] = new ToolRecord(

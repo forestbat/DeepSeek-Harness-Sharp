@@ -66,13 +66,13 @@ internal sealed record RunRecordData(
     [property: JsonPropertyName("units")] List<UnitRecord>? Units);
 
 /** Persists state.json, latest.json, run logs, and exclusive run lock via owner-only atomic writes. */
-public sealed class SoftwareStateStore(string stateDir)
+public sealed class SoftwareStateStore(string stateDir, string? cacheDir = null)
 {
     private const int KeepRuns = 20;
 
     public string StateDir => stateDir;
     public string StateFilePath => Path.Combine(stateDir, "state.json");
-    public string LatestFilePath => Path.Combine(stateDir, "latest.json");
+    public string LatestFilePath => Path.Combine(cacheDir ?? stateDir, "latest.json");
     public string LogsDir => Path.Combine(stateDir, "logs");
     public string RunLockPath => Path.Combine(stateDir, "run.lock");
 
@@ -104,8 +104,9 @@ public sealed class SoftwareStateStore(string stateDir)
         }
         catch (Exception error) when (error is JsonException or IOException)
         {
-            var broken = $"{StateFilePath}.broken-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}";
+            var broken = $"{StateFilePath}.broken";
             File.Move(StateFilePath, broken, overwrite: true);
+            PruneLegacyBrokenBackups();
             return state;
         }
 
@@ -209,6 +210,18 @@ public sealed class SoftwareStateStore(string stateDir)
         {
             try { Directory.Delete(dir, recursive: true); }
             catch (IOException) { }
+        }
+    }
+
+    private void PruneLegacyBrokenBackups()
+    {
+        var dir = Path.GetDirectoryName(StateFilePath);
+        if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
+            return;
+        var prefix = $"{Path.GetFileName(StateFilePath)}.broken-";
+        foreach (var path in Directory.EnumerateFiles(dir, $"{prefix}*"))
+        {
+            SoftwareFileWriter.TryDelete(path);
         }
     }
 
