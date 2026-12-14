@@ -11,10 +11,10 @@ using Dsh.Software.Storage;
 
 namespace Dsh.Tests;
 
-/** Tests streaming archive extraction, checksum verification, and permission-preserving file writes. */
-public sealed class SoftwareFsAndFetchTests : IDisposable
+/** Tests streaming archive extraction, checksum verification, state store recovery, and permission-preserving file writes. */
+public sealed class SoftwareFetchTests : IDisposable
 {
-    private readonly string _root = TempTree.CreateDirectory("software-fs-fetch");
+    private readonly string _root = TempTree.CreateDirectory("software-fetch");
 
     public void Dispose() => TempTree.Delete(_root);
 
@@ -41,6 +41,28 @@ public sealed class SoftwareFsAndFetchTests : IDisposable
             var updatedMode = File.GetUnixFileMode(target);
             Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, updatedMode);
         }
+    }
+
+    [Fact]
+    public void SoftwareStateStore_BoundsCorruptStateBackupsAndSeparatesCacheDir()
+    {
+        var stateDir = Path.Combine(_root, "state");
+        var cacheDir = Path.Combine(_root, "cache");
+        Directory.CreateDirectory(stateDir);
+        File.WriteAllText(Path.Combine(stateDir, "state.json.broken-20260101000000"), "{legacy");
+
+        var store = new SoftwareStateStore(stateDir, cacheDir);
+        Assert.Equal(Path.Combine(cacheDir, "latest.json"), store.LatestFilePath);
+
+        File.WriteAllText(store.StateFilePath, "{corrupt-1");
+        _ = store.LoadState();
+        File.WriteAllText(store.StateFilePath, "{corrupt-2");
+        _ = store.LoadState();
+
+        var backups = Directory.GetFiles(stateDir, "state.json.broken*");
+        var single = Assert.Single(backups);
+        Assert.Equal(Path.Combine(stateDir, "state.json.broken"), single);
+        Assert.Equal("{corrupt-2", File.ReadAllText(single));
     }
 
     [Fact]
