@@ -12,8 +12,6 @@ namespace Dsh.Software.Tools;
 
 public sealed class Plugin : IDshPlugin
 {
-    private const string SoftwareCatalogResolverPropName = "dsh.software.resolveCatalogItemId";
-
     public Type ConfigType => typeof(SoftwareOptions);
 
     public string[] Inject => [ToolRuntime.ServiceName, SubprocessService.ServiceName];
@@ -27,12 +25,12 @@ public sealed class Plugin : IDshPlugin
         var options = config as SoftwareOptions ?? new SoftwareOptions();
         var service = new SoftwareService(home, options, ctx);
         var provided = ctx.Provide(SoftwareService.ServiceName, service);
-        ctx.SetOwn(SoftwareCatalogResolverPropName, (Func<string, string?>)SoftwareCatalogRegistry.TryResolveItemId);
+        ctx.SetOwn(ToolRuntime.SoftwareCatalogResolverPropName, (Func<string, string?>)SoftwareCatalogRegistry.TryResolveItemId);
         var tools = new SoftwareTools(service).Register(ctx);
         return new CallbackDisposable(() =>
         {
             tools.Dispose();
-            ctx.SetOwn(SoftwareCatalogResolverPropName, null);
+            ctx.SetOwn(ToolRuntime.SoftwareCatalogResolverPropName, null);
             provided.Dispose();
             service.Dispose();
         });

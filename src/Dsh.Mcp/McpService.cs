@@ -61,8 +61,6 @@ public sealed class McpService(
 {
     public const string ServiceName = "mcp";
 
-    public const string SoftwareCatalogResolverPropName = "dsh.software.resolveCatalogItemId";
-
     private readonly HarnessHome? _home = home ?? (ctx.GetProp("dshHomePath") is string root ? new HarnessHome(root) : null);
     private readonly McpResolutionStore _store = new(home ?? (ctx.GetProp("dshHomePath") is string root2 ? new HarnessHome(root2) : null));
     private readonly List<Connection> _connections = [];
@@ -308,7 +306,7 @@ public sealed class McpService(
         {
             var command = Path.GetFileNameWithoutExtension(server.Command);
             if (!string.IsNullOrWhiteSpace(command) &&
-                Ctx.GetProp(SoftwareCatalogResolverPropName) is Func<string, string?> resolveItemId &&
+                Ctx.GetProp(ToolRuntime.SoftwareCatalogResolverPropName) is Func<string, string?> resolveItemId &&
                 resolveItemId(command) is { } itemId)
             {
                 return $"{error.Message} (missing runtime '{itemId}'; install it via the Software page or software_install)";
