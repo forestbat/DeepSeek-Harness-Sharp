@@ -266,8 +266,6 @@ public sealed class LlmRuntime : Service
         // 看门狗统一包在所有适配器外层: 用可自我取消的令牌驱动适配器, 超时/用户取消都能中止底层请求。
         using var watchdog = _streamLimits.Enabled ? new StreamWatchdog(_streamLimits, options.Cancellation) : null;
         var effective = watchdog is null ? options : options.WithCancellation(watchdog.Token);
-        if (watchdog is not null && AgentLoopRequestMarker.IsMarked(options))
-            AgentLoopRequestMarker.Mark(effective);
         var guarded = watchdog is null
             ? AdapterStream(effective, prepared)
             : watchdog.Guard(AdapterStream(effective, prepared));

@@ -65,23 +65,27 @@ public class GenerateOptions
     public GenerateOptions WithProjection(IReadOnlyList<Message> messages, IReadOnlyList<ToolSchema>? tools)
         => Copy(messages, tools, Cancellation);
 
-    private GenerateOptions Copy(IReadOnlyList<Message> messages, IReadOnlyList<ToolSchema>? tools, CancellationToken cancellationToken) => new()
+    private GenerateOptions Copy(IReadOnlyList<Message> messages, IReadOnlyList<ToolSchema>? tools, CancellationToken cancellationToken)
     {
-        Provider = Provider,
-        Model = Model,
-        ReasoningEffort = ReasoningEffort,
-        Messages = messages,
-        System = System,
-        Tools = tools,
-        Temperature = Temperature,
-        MaxTokens = MaxTokens,
-        Stop = Stop,
-        SessionId = SessionId,
-        Purpose = Purpose,
-        Cancellation = cancellationToken,
-        Attachments = Attachments,
-        ToolHistory = ToolHistory,
-    };
+        var copy = new GenerateOptions
+        {
+            Provider = Provider,
+            Model = Model,
+            ReasoningEffort = ReasoningEffort,
+            Messages = messages,
+            System = System,
+            Tools = tools,
+            Temperature = Temperature,
+            MaxTokens = MaxTokens,
+            Stop = Stop,
+            SessionId = SessionId,
+            Purpose = Purpose,
+            Cancellation = cancellationToken,
+            Attachments = Attachments,
+            ToolHistory = ToolHistory,
+        };
+        return AgentLoopRequestMarker.IsMarked(this) ? AgentLoopRequestMarker.Mark(copy) : copy;
+    }
 }
 
 public enum GeneratePurpose
