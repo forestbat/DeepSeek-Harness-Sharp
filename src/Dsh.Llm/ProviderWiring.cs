@@ -58,11 +58,17 @@ public enum LlmCredentialScheme
     /** `Authorization: Bearer <token>`: 开放平台 API Key 与绝大多数第三方端点。 */
     Bearer,
 
+    /** `x-api-key: <token>`: Anthropic / DeepSeek Messages 协议 API Key。 */
+    ApiKey,
+
     /** `x-dsh-auth-token: <token>`: DeepSeek 账号登录换来的平台授权, 与 API Key 互不通用。 */
     DshAuthToken,
 }
 
-public sealed record LlmCredential(string Token, LlmCredentialScheme Scheme)
+public sealed record LlmCredential(
+    string Token,
+    LlmCredentialScheme Scheme,
+    IReadOnlyDictionary<string, string>? ExtraHeaders = null)
 {
     /** 账号授权所在的请求头名; 平台侧同时存在该头时 Authorization 会被忽略。 */
     public const string DshAuthTokenHeader = "x-dsh-auth-token";
@@ -72,13 +78,19 @@ public sealed record LlmCredential(string Token, LlmCredentialScheme Scheme)
     {
         var (name, value) = Header();
         request.Headers.TryAddWithoutValidation(name, value);
+        if (ExtraHeaders is null)
+            return;
+        foreach (var (headerName, headerValue) in ExtraHeaders)
+            request.Headers.TryAddWithoutValidation(headerName, headerValue);
     }
 
-    /** 通用 HTTP 表达: 账号令牌走 x-dsh-auth-token, API Key 走 Authorization: Bearer。 */
-    public (string Name, string Value) Header()
-        => Scheme == LlmCredentialScheme.DshAuthToken
-            ? (DshAuthTokenHeader, Token)
-            : ("Authorization", $"Bearer {Token}");
+    /** 通用 HTTP 表达: 账号令牌走 x-dsh-auth-token, Messages API Key 走 x-api-key, 其余走 Authorization: Bearer。 */
+    public (string Name, string Value) Header() => Scheme switch
+    {
+        LlmCredentialScheme.DshAuthToken => (DshAuthTokenHeader, Token),
+        LlmCredentialScheme.ApiKey => ("x-api-key", Token),
+        _ => ("Authorization", $"Bearer {Token}"),
+    };
 }
 
 /**
@@ -94,6 +106,9 @@ public interface IInferenceCredentials
 
     /** 该来源会供令牌的推理 origin; 未启用账号功能时为 null。 */
     Uri? InferenceOrigin { get; }
+
+    /** 随账号推理与模型清单请求附带的客户端身份头(如 x-client-platform 与 x-client-version)。 */
+    IReadOnlyDictionary<string, string>? ClientHeaders => null;
 
     /** 注册阶段: 该目标是否属于账号会供令牌的 origin(不读取令牌)。 */
     bool Covers(Uri destination);
@@ -121,7 +136,7 @@ public static class InferenceCredentials
         if (credentials is null)
             return (null, false);
         var token = credentials.TryGetToken(destination);
-        return (token is { Length: > 0 } ? new LlmCredential(token, LlmCredentialScheme.DshAuthToken) : null,
+        return (token is { Length: > 0 } ? new LlmCredential(token, LlmCredentialScheme.DshAuthToken, credentials.ClientHeaders) : null,
             credentials.Covers(destination));
     }
 
