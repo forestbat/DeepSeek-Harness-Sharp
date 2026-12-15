@@ -46,6 +46,7 @@ public sealed class Session
     private EpochHeader? _headerFold;
     private RequestContextPayload? _contextFold;
     private string? _workingDirectoryFold;
+    private readonly ToolHistoryFold _toolHistoryFold = new();
     private List<Message> _derived = [];
     private int _derivedNodes;
     private int _derivedGeneration;
@@ -502,6 +503,7 @@ public sealed class Session
         _headerFold = null;
         _contextFold = null;
         _workingDirectoryFold = null;
+        _toolHistoryFold.Reset();
         _reverted.Clear();
         for (var index = 0; index < _count; index += 1)
             FoldAggregates(_buffer[index]);
@@ -677,6 +679,12 @@ public sealed class Session
 
     public RequestContextPayload? RequestContext() => Volatile.Read(ref _contextFold);
 
+    public ToolHistory ToolHistory()
+    {
+        lock (_writeGate)
+            return _toolHistoryFold.Snapshot();
+    }
+
     public IReadOnlyList<Message> DeriveMessages()
     {
         var nodes = _surfaceManager.Nodes;
@@ -722,7 +730,13 @@ public sealed class Session
         {
             case SessionEventTypes.RequestHeader:
                 if (sessionEvent.Data is RequestHeaderPayload header)
+                {
                     Volatile.Write(ref _headerFold, Core.RequestHeader.Canonicalize(header.Header));
+                    _toolHistoryFold.Apply(sessionEvent);
+                }
+                break;
+            case SessionEventTypes.DeveloperMessage:
+                _toolHistoryFold.Apply(sessionEvent);
                 break;
             case SessionEventTypes.RequestContext:
                 if (sessionEvent.Data is RequestContextPayload context)
