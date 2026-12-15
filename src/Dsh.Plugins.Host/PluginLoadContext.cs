@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
@@ -9,6 +10,11 @@ namespace Dsh.Plugins;
  *  解析顺序按事实而非前缀:宿主镜像(Default 可解析) → 声明共享的进共享池 → 插件目录私有副本。 */
 public sealed class PluginLoadContext : AssemblyLoadContext
 {
+    private static readonly StringComparer PathComparer = OperatingSystem.IsWindows()
+        ? StringComparer.OrdinalIgnoreCase
+        : StringComparer.Ordinal;
+
+    private static readonly ConcurrentDictionary<string, Guid> LoadedPathMvids = new(PathComparer);
     private readonly AssemblyDependencyResolver _resolver;
     private readonly string _pluginPath;
     private readonly bool _mapManagedFiles;
@@ -28,17 +34,27 @@ public sealed class PluginLoadContext : AssemblyLoadContext
 
     internal Assembly LoadManagedAssembly(string path)
     {
-        if (_mapManagedFiles)
-        {
-            var assembly = LoadFromAssemblyPath(path);
-            // Verify only the primary plugin artifact so multi-dependency loads do not open every dependency PE file.
-            if (string.Equals(Path.GetFullPath(path), _pluginPath, StringComparison.OrdinalIgnoreCase)
-                && InspectPe(path, readMvid: true).Mvid is { } expected
-                && assembly.ManifestModule.ModuleVersionId != expected)
-                throw new StaleMappedAssemblyException();
-            return assembly;
-        }
-        using var source = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        var fullPath = Path.GetFullPath(path);
+        if (!_mapManagedFiles)
+            return LoadFromStreamPath(fullPath);
+        // CoreCLR's path-keyed PE cache retains the first mapped MVID, so load replaced plugins and dependencies from stream instead.
+        if (LoadedPathMvids.TryGetValue(fullPath, out var mappedMvid)
+            && InspectPe(fullPath, readMvid: true).Mvid is { } currentMvid
+            && currentMvid != mappedMvid)
+            return LoadFromStreamPath(fullPath);
+        var assembly = LoadFromAssemblyPath(fullPath);
+        var loadedMvid = assembly.ManifestModule.ModuleVersionId;
+        LoadedPathMvids.TryAdd(fullPath, loadedMvid);
+        if (PathComparer.Equals(fullPath, _pluginPath)
+            && InspectPe(fullPath, readMvid: true).Mvid is { } expected
+            && expected != loadedMvid)
+            throw new StaleMappedAssemblyException();
+        return assembly;
+    }
+
+    private Assembly LoadFromStreamPath(string fullPath)
+    {
+        using var source = File.Open(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         return LoadFromStream(source);
     }
 
