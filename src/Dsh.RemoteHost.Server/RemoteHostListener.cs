@@ -14,6 +14,7 @@ namespace Dsh.RemoteHost;
 public static class RemoteHostListener
 {
     private static readonly TimeSpan ConnectionDrainTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan PostAbortDrainTimeout = TimeSpan.FromMilliseconds(500);
 
 
     public static async Task ServeLoopbackAsync(
@@ -52,7 +53,7 @@ public static class RemoteHostListener
     {
         var listener = new TcpListener(endpoint);
         listener.Start();
-        HashSet<Task> connections = [];
+        Dictionary<Task, (Stream Stream, IDisposable Owner)> connections = [];
         Lock gate = new();
         try
         {
@@ -70,7 +71,8 @@ public static class RemoteHostListener
                 {
                     break;
                 }
-                TrackConnection(connections, gate, ServeExposedConnectionAsync(server, new NetworkStream(client.Client, ownsSocket: true), client, cancellationToken));
+                var stream = new NetworkStream(client.Client, ownsSocket: true);
+                TrackConnection(connections, gate, stream, client, ServeExposedConnectionAsync(server, stream, client, cancellationToken));
             }
         }
         finally
@@ -101,7 +103,7 @@ public static class RemoteHostListener
         listener.Start();
         var portFile = RemoteHostEndpoint.PortFile(root);
         var temporary = $"{portFile}.{Guid.NewGuid():N}.tmp";
-        HashSet<Task> connections = [];
+        Dictionary<Task, (Stream Stream, IDisposable Owner)> connections = [];
         Lock gate = new();
         try
         {
@@ -125,7 +127,8 @@ public static class RemoteHostListener
                 }
 
                 // 每条连接独立服务: 一个半开/卡住的连接不能阻塞后续连接。
-                TrackConnection(connections, gate, ServeConnectionAsync(server, new NetworkStream(client.Client, ownsSocket: true), client, token, cancellationToken));
+                var stream = new NetworkStream(client.Client, ownsSocket: true);
+                TrackConnection(connections, gate, stream, client, ServeConnectionAsync(server, stream, client, token, cancellationToken));
             }
         }
         finally
@@ -142,7 +145,7 @@ public static class RemoteHostListener
     {
         var socketPath = RemoteHostEndpoint.SocketPath(root);
         using var listener = OwnerOnlyFiles.ListenUnixSocket(socketPath, 8);
-        HashSet<Task> connections = [];
+        Dictionary<Task, (Stream Stream, IDisposable Owner)> connections = [];
         Lock gate = new();
         try
         {
@@ -161,7 +164,8 @@ public static class RemoteHostListener
                 }
 
                 // 每条连接独立服务: 一个半开/卡住的连接不能阻塞后续连接。
-                TrackConnection(connections, gate, ServeConnectionAsync(server, new NetworkStream(socket, ownsSocket: true), socket, token, cancellationToken));
+                var stream = new NetworkStream(socket, ownsSocket: true);
+                TrackConnection(connections, gate, stream, socket, ServeConnectionAsync(server, stream, socket, token, cancellationToken));
             }
         }
         finally
@@ -171,18 +175,23 @@ public static class RemoteHostListener
         }
     }
 
-    private static void TrackConnection(HashSet<Task> active, Lock gate, Task connection)
+    private static void TrackConnection(
+        Dictionary<Task, (Stream Stream, IDisposable Owner)> active,
+        Lock gate,
+        Stream stream,
+        IDisposable owner,
+        Task connection)
     {
         if (connection.IsCompleted)
             return;
         lock (gate)
-            active.Add(connection);
+            active[connection] = (stream, owner);
         _ = connection.ContinueWith(
             static (completed, state) =>
             {
-                var (set, sync) = ((HashSet<Task>, Lock))state!;
+                var (map, sync) = ((Dictionary<Task, (Stream Stream, IDisposable Owner)>, Lock))state!;
                 lock (sync)
-                    set.Remove(completed);
+                    map.Remove(completed);
             },
             (active, gate),
             CancellationToken.None,
@@ -190,20 +199,48 @@ public static class RemoteHostListener
             TaskScheduler.Default);
     }
 
-    private static async Task DrainConnectionsAsync(HashSet<Task> active, Lock gate)
+    /**
+     * 尽力等待活跃连接收尾; 超时后主动关闭仍未结束的连接流以解除阻塞的读写。
+     * Non-cancellable backend work that ignores cancellation and stream abort cannot be forcibly killed, so post-abort wait stays bounded.
+     */
+    private static async Task DrainConnectionsAsync(Dictionary<Task, (Stream Stream, IDisposable Owner)> active, Lock gate)
     {
-        Task[] pending;
+        KeyValuePair<Task, (Stream Stream, IDisposable Owner)>[] pending;
         lock (gate)
             pending = [.. active];
         if (pending.Length == 0)
             return;
+        var all = Task.WhenAll(pending.Select(static entry => entry.Key));
+        // Observe Task.WhenAll faults even when WaitAsync times out and stops awaiting it.
+        _ = all.ContinueWith(
+            static faulted => _ = faulted.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
         try
         {
-            await Task.WhenAll(pending).WaitAsync(ConnectionDrainTimeout).ConfigureAwait(false);
+            await all.WaitAsync(ConnectionDrainTimeout).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            foreach (var (task, (stream, owner)) in pending)
+            {
+                if (task.IsCompleted)
+                    continue;
+                try { stream.Dispose(); } catch (Exception) { }
+                try { owner.Dispose(); } catch (Exception) { }
+            }
+            try
+            {
+                await all.WaitAsync(PostAbortDrainTimeout).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+            }
         }
         catch (Exception)
         {
-            // Connection failures and shutdown timeouts must not mask the listener's cancellation unwind.
+            // Connection-level faults are observed above and must not mask listener shutdown.
         }
     }
 
