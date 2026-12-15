@@ -62,9 +62,9 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
             new SoftwareOptions { CatalogOverlayPaths = [overlayPath] },
             homeDirOverride: _root);
 
-        var before = await service.QuerySnapshotAsync(cancellationToken: TestContext.Current.CancellationToken);
-        var item = Assert.Single(before.Items, i => i.Status.Id == "demo-real");
-        Assert.False(item.Status.Present);
+        var before = await service.ExplainAsync("demo-real", TestContext.Current.CancellationToken);
+        Assert.Equal("demo-real", before.Item.Id);
+        Assert.False(before.Item.Present);
 
         List<SoftwareRunEvent> events = [];
         var plan = await service.PlanAsync("install", ["demo-real"], cancellationToken: TestContext.Current.CancellationToken);
@@ -82,11 +82,10 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         Assert.Contains(events, e => e.Event == "unit_done" && e.Outcome == "ok" && e.Version == "3.1.4");
         Assert.DoesNotContain(events, e => e.Line is not null && e.Line.Contains("0123456789", StringComparison.Ordinal));
 
-        var after = await service.QuerySnapshotAsync(cancellationToken: TestContext.Current.CancellationToken);
-        var installed = Assert.Single(after.Items, i => i.Status.Id == "demo-real");
-        Assert.True(installed.Status.Present);
-        Assert.Equal("3.1.4", installed.Status.Version);
-        Assert.Equal("managed", installed.Status.Ownership);
+        var after = await service.ExplainAsync("demo-real", TestContext.Current.CancellationToken);
+        Assert.True(after.Item.Present);
+        Assert.Equal("3.1.4", after.Item.Version);
+        Assert.Equal("managed", after.Item.Ownership);
 
         // Consuming the same single-use planId a second time must fail fast rather than silently re-planning.
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
@@ -98,12 +97,12 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         Assert.False(doctor.StateDir.StartsWith(home.CachePath, StringComparison.OrdinalIgnoreCase));
 
         // Durable state.json (managed ownership + Seen) must survive clearing the cache directory.
-        Assert.True(installed.Status.Seen);
-        Assert.False(after.Items.Single(i => i.Status.Id == "ripgrep").Status.Seen);
+        Assert.True(after.Item.Seen);
         if (Directory.Exists(home.CachePath))
             Directory.Delete(home.CachePath, recursive: true);
         service.InvalidateCache();
         var afterCacheClear = await service.QuerySnapshotAsync(cancellationToken: TestContext.Current.CancellationToken);
+        Assert.False(afterCacheClear.Items.Single(i => i.Status.Id == "ripgrep").Status.Seen);
         var retained = Assert.Single(afterCacheClear.Items, i => i.Status.Id == "demo-real");
         Assert.Equal("managed", retained.Status.Ownership);
         Assert.True(retained.Status.Seen);
