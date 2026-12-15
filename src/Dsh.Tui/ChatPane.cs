@@ -843,6 +843,7 @@ public sealed class ChatPane : ITuiPane
         if (_choicePrompt is not null)
         {
             _choicePrompt.InsertText(text);
+            SaveCurrentQuestionDraft();
             return;
         }
         var sanitized = text.Replace('\r', ' ').Replace('\n', ' ');
@@ -860,6 +861,7 @@ public sealed class ChatPane : ITuiPane
         if (_choicePrompt is not null)
         {
             _choicePrompt.InsertText(text);
+            SaveCurrentQuestionDraft();
             return;
         }
         if (text.Length == 0)
@@ -982,7 +984,7 @@ public sealed class ChatPane : ITuiPane
         if (PendingApproval is not null)
             AnswerApproval(ApprovalOutcome.Cancelled);
         if (PendingQuestions is not null)
-            CompleteQuestions(AskUserQuestionAnswer.Dismissed);
+            CompleteQuestions(AskUserQuestionAnswer.Dismissed, preserveUnfinishedDraft: true);
         if (_editingQueuedMessageId is not null)
             CancelQueuedEdit();
         if (Input.Length == 0 && _attachments.Count == 0)
@@ -2464,7 +2466,7 @@ public sealed class ChatPane : ITuiPane
         if (PendingApproval is not null)
             AnswerApproval(ApprovalOutcome.Cancelled);
         if (PendingQuestions is not null)
-            CompleteQuestions(AskUserQuestionAnswer.Dismissed);
+            CompleteQuestions(AskUserQuestionAnswer.Dismissed, preserveUnfinishedDraft: true);
         StashDraft();
         PendingApproval = answer;
         _choicePrompt = new ChoicePromptControl(ChoicePrompt.ForApproval(request.ToolName, request.Arguments, request.Reason));
@@ -2497,7 +2499,7 @@ public sealed class ChatPane : ITuiPane
         if (PendingApproval is not null)
             AnswerApproval(ApprovalOutcome.Cancelled);
         if (PendingQuestions is not null)
-            CompleteQuestions(AskUserQuestionAnswer.Dismissed);
+            CompleteQuestions(AskUserQuestionAnswer.Dismissed, preserveUnfinishedDraft: true);
         StashDraft();
         PendingQuestions = answer;
         _questionRequest = request;
@@ -2517,7 +2519,7 @@ public sealed class ChatPane : ITuiPane
             SaveCurrentQuestionDraft();
             if (dismissed)
             {
-                CompleteQuestions(AskUserQuestionAnswer.Dismissed);
+                CompleteQuestions(AskUserQuestionAnswer.Dismissed, preserveUnfinishedDraft: false);
                 return;
             }
             _questionAnswers.Add(_choicePrompt!.State.BuildAnswer(question.Id));
@@ -2525,15 +2527,16 @@ public sealed class ChatPane : ITuiPane
             if (_questionIndex < _questionRequest!.Questions.Count)
                 ShowCurrentQuestion();
             else
-                CompleteQuestions(new AskUserQuestionAnswer([.. _questionAnswers]));
+                CompleteQuestions(new AskUserQuestionAnswer([.. _questionAnswers]), preserveUnfinishedDraft: false);
         };
         StatusText = $"question {_questionIndex + 1}/{_questionRequest.Questions.Count} - Tab custom - Enter submit - Esc dismiss all";
     }
 
-    private void CompleteQuestions(AskUserQuestionAnswer result)
+    private void CompleteQuestions(AskUserQuestionAnswer result, bool preserveUnfinishedDraft)
     {
         var request = _questionRequest;
-        var summary = result.IsDismissed && request is not null
+        // Flush partial AskUser answers only when interrupted externally or switching sessions.
+        var summary = preserveUnfinishedDraft && result.IsDismissed && request is not null
             ? FormatQuestionDraftSummary(request, _questionAnswers, Agent.Session.Id.Value)
             : null;
         if (request is not null)

@@ -180,6 +180,103 @@ public sealed class SessionDraftAndQueuePolishTests : IDisposable
     }
 
     [Fact]
+    public async Task Tui_AskUser_Escape_DiscardsSingleAndMultiQuestionEdits_AndRestoresDraftCursorAndAttachments()
+    {
+        var (ctx, _, agent, home) = await CreateTuiEnvironmentAsync();
+        var questions = UserQuestionService.Register(ctx);
+        var imagePath = Path.Combine(_homeDir, "shot.png");
+        Directory.CreateDirectory(_homeDir);
+        await File.WriteAllBytesAsync(imagePath, OnePixelPng, Ct);
+
+        using var chat = new ChatWindow(ctx, agent, home);
+        chat.DrainUi();
+
+        Type(chat, $"/attach {imagePath}");
+        Press(chat, ConsoleKey.Enter);
+        chat.DrainUi();
+        chat.InputPane.Input = "keep existing text";
+        chat.InputPane.Cursor = 4;
+
+        var singleTask = questions.Ask(
+            new AskUserQuestionRequest([new AskUserQuestionItem("q1", "Notes")], agent),
+            Ct);
+        chat.DrainUi();
+        chat.HandlePaste("discarded custom");
+        Press(chat, ConsoleKey.Escape);
+
+        var singleAnswer = await singleTask;
+        Assert.True(singleAnswer.IsDismissed);
+        Assert.Empty(singleAnswer.Answers);
+        Assert.Equal("keep existing text", chat.InputPane.Input);
+        Assert.Equal(4, chat.InputPane.Cursor);
+        Assert.Single(chat.InputPane.PendingAttachments);
+
+        var multiTask = questions.Ask(
+            new AskUserQuestionRequest(
+            [
+                new AskUserQuestionItem("q1", "Choose mode", Options: [new AskUserQuestionOption("Fast"), new AskUserQuestionOption("Safe")]),
+                new AskUserQuestionItem("q2", "Additional notes"),
+            ], agent),
+            Ct);
+        chat.DrainUi();
+        Type(chat, "2");
+        Press(chat, ConsoleKey.Enter);
+        Type(chat, "discarded second");
+        Press(chat, ConsoleKey.Escape);
+
+        var multiAnswer = await multiTask;
+        Assert.True(multiAnswer.IsDismissed);
+        Assert.Empty(multiAnswer.Answers);
+        Assert.Equal("keep existing text", chat.InputPane.Input);
+        Assert.Equal(4, chat.InputPane.Cursor);
+        Assert.Single(chat.InputPane.PendingAttachments);
+    }
+
+    [Fact]
+    public async Task Tui_AskUser_SwitchAgent_FlushesUnfinishedAnswersIntoOutgoingSessionDraft()
+    {
+        var (ctx, agents, agentA, home) = await CreateTuiEnvironmentAsync();
+        var agentB = await CreateAgentAsync(agents);
+        var questions = UserQuestionService.Register(ctx);
+        var imagePath = Path.Combine(_homeDir, "shot.png");
+        Directory.CreateDirectory(_homeDir);
+        await File.WriteAllBytesAsync(imagePath, OnePixelPng, Ct);
+
+        using var chat = new ChatWindow(ctx, agentA, home);
+        chat.DrainUi();
+
+        Type(chat, $"/attach {imagePath}");
+        Press(chat, ConsoleKey.Enter);
+        chat.DrainUi();
+        Type(chat, "draft alpha");
+
+        var askTask = questions.Ask(
+            new AskUserQuestionRequest(
+            [
+                new AskUserQuestionItem("q1", "Choose mode", Options: [new AskUserQuestionOption("Fast"), new AskUserQuestionOption("Safe")]),
+                new AskUserQuestionItem("q2", "Additional notes"),
+            ], agentA),
+            Ct);
+        chat.DrainUi();
+
+        Type(chat, "2");
+        Press(chat, ConsoleKey.Enter);
+        chat.HandlePaste("pasted unfinished note");
+
+        chat.InputPane.SwitchAgent(agentB);
+        var answer = await askTask;
+        Assert.True(answer.IsDismissed);
+        Assert.Equal("", chat.InputPane.Input);
+        Assert.Empty(chat.InputPane.PendingAttachments);
+
+        chat.InputPane.SwitchAgent(agentA);
+        Assert.Single(chat.InputPane.PendingAttachments);
+        Assert.Contains("draft alpha", chat.InputPane.Input, StringComparison.Ordinal);
+        Assert.Contains("Safe", chat.InputPane.Input, StringComparison.Ordinal);
+        Assert.Contains("pasted unfinished note", chat.InputPane.Input, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Tui_QueuedMessage_InlineEdit_And_ConsumptionReclaim_PreservesDraft()
     {
         var (ctx, _, agent, home) = await CreateTuiEnvironmentAsync();
