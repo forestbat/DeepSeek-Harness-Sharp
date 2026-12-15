@@ -28,7 +28,7 @@ public static class SafetyFileAccess
     }
 
     public static async Task<IReadOnlyList<(string Path, bool IsDirectory)>> ReadDirectoryAsync(string path, ToolRunContext run,
-        CancellationToken? signal = null, bool followLinks = false)
+        CancellationToken? signal = null, bool followLinks = false, Action<string, Exception>? onEntryError = null)
     {
         using var fused = FusedSignal.Fuse(run.Signal, signal ?? default);
         var token = fused.Token;
@@ -37,9 +37,23 @@ public static class SafetyFileAccess
         foreach (var entry in Directory.EnumerateFileSystemEntries(path))
         {
             token.ThrowIfCancellationRequested();
-            if (!followLinks && (File.GetAttributes(entry) & FileAttributes.ReparsePoint) != 0) continue;
-            await AuthorizeAsync(entry, "read", run, token).ConfigureAwait(false);
-            entries.Add((entry, Directory.Exists(entry)));
+            if (onEntryError is null)
+            {
+                if (!followLinks && (File.GetAttributes(entry) & FileAttributes.ReparsePoint) != 0) continue;
+                await AuthorizeAsync(entry, "read", run, token).ConfigureAwait(false);
+                entries.Add((entry, Directory.Exists(entry)));
+                continue;
+            }
+            try
+            {
+                if (!followLinks && (File.GetAttributes(entry) & FileAttributes.ReparsePoint) != 0) continue;
+                await AuthorizeAsync(entry, "read", run, token).ConfigureAwait(false);
+                entries.Add((entry, Directory.Exists(entry)));
+            }
+            catch (Exception error) when (error is UnauthorizedAccessException or IOException)
+            {
+                onEntryError(entry, error);
+            }
         }
         return entries;
     }

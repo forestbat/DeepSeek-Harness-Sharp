@@ -94,7 +94,7 @@ internal static class SearchFiles
         => matcher.Match(relativePath.Replace('\\', '/')).HasMatches;
 
     internal static async IAsyncEnumerable<string> EnumerateFiles(string root, bool includeHidden, ToolRunContext exec,
-        DirectoryPruner? pruner = null)
+        DirectoryPruner? pruner = null, SearchDiagnostics? diagnostics = null)
     {
         var pending = new Stack<string>();
         pending.Push(root);
@@ -102,7 +102,27 @@ internal static class SearchFiles
         {
             exec.Signal.ThrowIfCancellationRequested();
             var directory = pending.Pop();
-            var entries = await SafetyFileAccess.ReadDirectoryAsync(directory, exec).ConfigureAwait(false);
+            var isRoot = string.Equals(directory, root, LinkedWorktreeGit.PathComparison);
+            if (isRoot)
+                await SafetyFileAccess.AuthorizeAsync(directory, "read", exec, exec.Signal).ConfigureAwait(false);
+            IReadOnlyList<(string Path, bool IsDirectory)> entries;
+            try
+            {
+                entries = await SafetyFileAccess.ReadDirectoryAsync(
+                    directory,
+                    exec,
+                    onEntryError: (entry, error) => diagnostics?.Record(entry, error)).ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is UnauthorizedAccessException or IOException)
+            {
+                if (isRoot)
+                {
+                    diagnostics?.RecordRoot(directory, error);
+                    yield break;
+                }
+                diagnostics?.Record(directory, error);
+                continue;
+            }
             foreach (var entry in entries)
             {
                 var name = Path.GetFileName(entry.Path);
@@ -123,28 +143,72 @@ internal static class SearchFiles
         return relative.Replace('\\', '/');
     }
 
-    internal static async Task<bool> LooksBinary(string path, ToolRunContext exec)
+    internal static async Task<bool?> TryLooksBinary(string path, ToolRunContext exec, SearchDiagnostics? diagnostics = null)
     {
-        await using var file = await SafetyFileAccess.OpenReadAsync(path, exec).ConfigureAwait(false);
-        var buffer = new byte[8192];
-        var read = await file.ReadAsync(buffer, exec.Signal).ConfigureAwait(false);
-        return buffer.AsSpan(0, read).IndexOf((byte)0) >= 0;
+        try
+        {
+            await using var file = await SafetyFileAccess.OpenReadAsync(path, exec).ConfigureAwait(false);
+            var buffer = new byte[8192];
+            var read = await file.ReadAsync(buffer, exec.Signal).ConfigureAwait(false);
+            return buffer.AsSpan(0, read).IndexOf((byte)0) >= 0;
+        }
+        catch (Exception error) when (error is UnauthorizedAccessException or IOException)
+        {
+            diagnostics?.Record(path, error);
+            return null;
+        }
     }
 
-    internal static long LengthOf(string path)
+    internal static long? TryLengthOf(string path, SearchDiagnostics? diagnostics = null)
     {
         try
         {
             return new FileInfo(path).Length;
         }
-        catch (IOException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            return long.MaxValue;
+            diagnostics?.Record(path, error);
+            return null;
         }
-        catch (UnauthorizedAccessException)
-        {
-            return long.MaxValue;
-        }
+    }
+}
+
+internal sealed class SearchDiagnostics(string workdir)
+{
+    private const int MaxPreviewEntries = 3;
+    private const int MaxEntryChars = 120;
+    private readonly List<string> _entries = [];
+    private readonly HashSet<string> _seenPaths = new(StringComparer.Ordinal);
+
+    public Exception? RootError { get; private set; }
+
+    public void RecordRoot(string path, Exception error)
+    {
+        RootError ??= error;
+        Record(path, error);
+    }
+
+    public void Record(string path, Exception error)
+    {
+        var display = SearchFiles.DisplayPath(workdir, path);
+        if (!_seenPaths.Add(display))
+            return;
+        var reason = string.IsNullOrWhiteSpace(error.Message)
+            ? error.GetType().Name
+            : error.Message.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        var summary = $"{display} ({reason})";
+        _entries.Add(summary.Length <= MaxEntryChars ? summary : $"{summary[..(MaxEntryChars - 3)]}...");
+    }
+
+    public string? FormatIncomplete()
+    {
+        if (_entries.Count == 0)
+            return null;
+        var preview = string.Join("; ", _entries.Take(MaxPreviewEntries));
+        var remaining = _entries.Count - Math.Min(_entries.Count, MaxPreviewEntries);
+        var suffix = remaining > 0 ? $" (+{remaining} more)" : "";
+        var noun = _entries.Count == 1 ? "path" : "paths";
+        return $"Incomplete result: skipped {_entries.Count} unreadable or denied {noun}: {preview}{suffix}";
     }
 }
 
@@ -177,7 +241,7 @@ public sealed record GlobToolCaps
     public int MaxScannedFiles { get; init; } = 50_000;
 }
 
-public sealed record GlobResultValue(string Root, IReadOnlyList<string> Paths, int ScannedFiles = 0, bool StoppedEarly = false);
+public sealed record GlobResultValue(string Root, IReadOnlyList<string> Paths, int ScannedFiles = 0, bool StoppedEarly = false, string? Incomplete = null);
 
 public static class GlobTool
 {
@@ -219,7 +283,8 @@ public static class GlobTool
                         "root": { "type": "string" },
                         "paths": { "type": "array", "items": { "type": "string" } },
                         "scannedFiles": { "type": "integer" },
-                        "stoppedEarly": { "type": "boolean" }
+                        "stoppedEarly": { "type": "boolean" },
+                        "incomplete": { "type": "string" }
                       }
                     }
                     """),
@@ -257,11 +322,12 @@ public static class GlobTool
         if (!Directory.Exists(root))
             throw new HarnessException($"glob search failed (exit 2): the directory does not exist: \"{root}\"", "SEARCH_FAILED");
         var matcher = SearchFiles.CreateMatcher(pattern);
+        var diagnostics = new SearchDiagnostics(workdir);
         var matches = new List<string>();
         var scanned = 0;
         var stoppedEarly = false;
         var deadline = Stopwatch.GetTimestamp();
-        await foreach (var file in SearchFiles.EnumerateFiles(root, includeHidden: true, exec))
+        await foreach (var file in SearchFiles.EnumerateFiles(root, includeHidden: true, exec, diagnostics: diagnostics))
         {
             if (scanned >= caps.MaxScannedFiles || GrepTool.ElapsedMilliseconds(deadline) >= caps.TimeoutMs)
             {
@@ -272,27 +338,52 @@ public static class GlobTool
             if (SearchFiles.Matches(matcher, Path.GetRelativePath(root, file)))
                 matches.Add(file);
         }
+        if (matches.Count == 0 && diagnostics.RootError is { } rootError)
+            throw new HarnessException($"glob search failed: the directory could not be read: \"{root}\" ({rootError.Message})", "SEARCH_FAILED", rootError);
         var ordered = matches
-            .OrderByDescending(path => File.GetLastWriteTimeUtc(path), Comparer<DateTime>.Default)
-            .Select(path => SearchFiles.DisplayPath(workdir, path))
+            .Select(path => (Path: path, ModifiedUtc: SafeLastWriteTimeUtc(path, diagnostics)))
+            .OrderByDescending(entry => entry.ModifiedUtc, Comparer<DateTime>.Default)
+            .Select(entry => SearchFiles.DisplayPath(workdir, entry.Path))
             .ToList();
         var displayRoot = pathArg is null ? "." : SearchFiles.DisplayPath(workdir, root);
-        return new GlobResultValue(displayRoot, ordered, scanned, stoppedEarly);
+        return new GlobResultValue(displayRoot, ordered, scanned, stoppedEarly, diagnostics.FormatIncomplete());
+    }
+
+    private static DateTime SafeLastWriteTimeUtc(string path, SearchDiagnostics diagnostics)
+    {
+        try
+        {
+            return File.GetLastWriteTimeUtc(path);
+        }
+        catch (Exception error) when (error is UnauthorizedAccessException or IOException)
+        {
+            diagnostics.Record(path, error);
+            return DateTime.MinValue;
+        }
     }
 
     internal static string RenderGlobPaths(GlobResultValue result, GlobToolCaps caps)
     {
         var paths = result.Paths;
+        string rendered;
         if (paths.Count == 0)
-            return result.StoppedEarly
+        {
+            rendered = result.StoppedEarly
                 ? $"No files found (stopped after scanning {result.ScannedFiles} files; narrow path or pattern)"
                 : "No files found";
-        if (paths.Count <= caps.MaxResults && !result.StoppedEarly)
-            return string.Join('\n', paths);
-        var reason = result.StoppedEarly
-            ? $"search stopped after scanning {result.ScannedFiles} files"
-            : "the result list was longer than the display cap";
-        return $"{string.Join('\n', paths.Take(caps.MaxResults))}\n\n(Showing {Math.Min(paths.Count, caps.MaxResults)} of {paths.Count} paths; {reason} — narrow pattern or path to see more.)";
+        }
+        else if (paths.Count <= caps.MaxResults && !result.StoppedEarly)
+        {
+            rendered = string.Join('\n', paths);
+        }
+        else
+        {
+            var reason = result.StoppedEarly
+                ? $"search stopped after scanning {result.ScannedFiles} files"
+                : "the result list was longer than the display cap";
+            rendered = $"{string.Join('\n', paths.Take(caps.MaxResults))}\n\n(Showing {Math.Min(paths.Count, caps.MaxResults)} of {paths.Count} paths; {reason} — narrow pattern or path to see more.)";
+        }
+        return result.Incomplete is { Length: > 0 } incomplete ? $"{rendered}\n\n{incomplete}" : rendered;
     }
 }
 
@@ -313,7 +404,8 @@ public sealed record GrepResultValue(
     int SkippedFiles = 0,
     bool StoppedEarly = false,
     int SkippedDirectories = 0,
-    bool TimedOut = false);
+    bool TimedOut = false,
+    string? Incomplete = null);
 
 public static class GrepTool
 {
@@ -368,7 +460,8 @@ public static class GrepTool
                         "skippedFiles": { "type": "integer" },
                         "skippedDirectories": { "type": "integer" },
                         "stoppedEarly": { "type": "boolean" },
-                        "timedOut": { "type": "boolean" }
+                        "timedOut": { "type": "boolean" },
+                        "incomplete": { "type": "string" }
                       }
                     }
                     """),
@@ -436,14 +529,18 @@ public static class GrepTool
         workdir = root == workdir ? canonicalRoot : CanonicalFilePath.Canonicalize(workdir);
         root = canonicalRoot;
         var includeMatcher = include is null ? null : SearchFiles.CreateMatcher(include);
+        var diagnostics = new SearchDiagnostics(workdir);
         var matches = new List<GrepMatchValue>();
         if (File.Exists(root))
         {
+            await SafetyFileAccess.AuthorizeAsync(root, "read", exec, exec.Signal).ConfigureAwait(false);
             // 显式指定的单个文件: 跳过大小与二进制预判, 用户点名要搜它。
             if (includeMatcher is null || SearchFiles.Matches(includeMatcher, requestedFileName))
-                await ScanFile(root, regex, matches, workdir, exec, caps.MaxMatches)
+                await ScanFile(root, regex, matches, workdir, exec, caps.MaxMatches, diagnostics, isRootFile: true)
                     .ConfigureAwait(false);
-            return new GrepResultValue(matches, ScannedFiles: 1);
+            if (matches.Count == 0 && diagnostics.RootError is { } fileError)
+                throw new HarnessException($"grep search failed: the path could not be read: \"{root}\" ({fileError.Message})", "SEARCH_FAILED", fileError);
+            return new GrepResultValue(matches, ScannedFiles: diagnostics.RootError is null ? 1 : 0, Incomplete: diagnostics.FormatIncomplete());
         }
         if (!Directory.Exists(root))
             throw new HarnessException($"grep search failed (exit 2): the path does not exist: \"{root}\"", "SEARCH_FAILED");
@@ -455,7 +552,7 @@ public static class GrepTool
         // 没点名目录时整棵剪掉构建产物: 仓库根下的 artifacts* 有几十 GB, 逐个文件读一遍就是几十秒的卡死。
         var pruner = pathArg is null ? DirectoryPruner.BuildOutputs() : null;
         // 边枚举边搜: 命中上限后立刻收场, 不再为了"排好序"先收集几十万个路径。
-        await foreach (var file in SearchFiles.EnumerateFiles(root, includeHidden: false, exec, pruner).ConfigureAwait(false))
+        await foreach (var file in SearchFiles.EnumerateFiles(root, includeHidden: false, exec, pruner, diagnostics).ConfigureAwait(false))
         {
             exec.Signal.ThrowIfCancellationRequested();
             // 墙钟预算: 剪枝只是让常见情形快, 这个才是"无论多大的树都不会卡住调用方"的保证。
@@ -467,43 +564,70 @@ public static class GrepTool
             }
             if (includeMatcher is not null && !SearchFiles.Matches(includeMatcher, Path.GetRelativePath(root, file)))
                 continue;
-            if (SearchFiles.LooksBinaryExtension(file) || SearchFiles.LengthOf(file) > caps.MaxFileBytes
-                || await SearchFiles.LooksBinary(file, exec).ConfigureAwait(false))
+            if (SearchFiles.LooksBinaryExtension(file))
+            {
+                skipped += 1;
+                continue;
+            }
+            var length = SearchFiles.TryLengthOf(file, diagnostics);
+            if (length is null)
+                continue;
+            if (length > caps.MaxFileBytes)
+            {
+                skipped += 1;
+                continue;
+            }
+            var binary = await SearchFiles.TryLooksBinary(file, exec, diagnostics).ConfigureAwait(false);
+            if (binary is null)
+                continue;
+            if (binary.Value)
             {
                 skipped += 1;
                 continue;
             }
             scanned += 1;
-            await ScanFile(file, regex, matches, workdir, exec, caps.MaxMatches).ConfigureAwait(false);
+            await ScanFile(file, regex, matches, workdir, exec, caps.MaxMatches, diagnostics, isRootFile: false).ConfigureAwait(false);
             if (matches.Count >= caps.MaxMatches)
             {
                 stoppedEarly = true;
                 break;
             }
         }
-        return new GrepResultValue(matches, scanned, skipped, stoppedEarly, pruner?.PrunedCount ?? 0, timedOut);
+        if (matches.Count == 0 && diagnostics.RootError is { } rootError)
+            throw new HarnessException($"grep search failed: the path could not be read: \"{root}\" ({rootError.Message})", "SEARCH_FAILED", rootError);
+        return new GrepResultValue(matches, scanned, skipped, stoppedEarly, pruner?.PrunedCount ?? 0, timedOut, diagnostics.FormatIncomplete());
     }
 
     /** 自开始起的毫秒数(单调时钟, 不受系统时间跳变影响)。 */
     internal static long ElapsedMilliseconds(long startedAt) => (long)Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
 
     private static async Task ScanFile(string file, Regex regex, List<GrepMatchValue> matches,
-        string workdir, ToolRunContext exec, int limit)
+        string workdir, ToolRunContext exec, int limit, SearchDiagnostics diagnostics, bool isRootFile)
     {
         var signal = exec.Signal;
-        await using var access = await SafetyFileAccess.OpenReadAsync(file, exec).ConfigureAwait(false);
-        using var reader = new StreamReader(access, new UTF8Encoding(false, false), detectEncodingFromByteOrderMarks: true);
-        var lineNumber = 0;
-        while (reader.ReadLine() is { } line)
+        try
         {
-            lineNumber += 1;
-            if ((lineNumber & 0x3FF) == 0)
-                signal.ThrowIfCancellationRequested();
-            if (!regex.IsMatch(line))
-                continue;
-            matches.Add(new GrepMatchValue(SearchFiles.DisplayPath(workdir, file), lineNumber, line));
-            if (matches.Count >= limit)
-                return;
+            await using var access = await SafetyFileAccess.OpenReadAsync(file, exec).ConfigureAwait(false);
+            using var reader = new StreamReader(access, new UTF8Encoding(false, false), detectEncodingFromByteOrderMarks: true);
+            var lineNumber = 0;
+            while (reader.ReadLine() is { } line)
+            {
+                lineNumber += 1;
+                if ((lineNumber & 0x3FF) == 0)
+                    signal.ThrowIfCancellationRequested();
+                if (!regex.IsMatch(line))
+                    continue;
+                matches.Add(new GrepMatchValue(SearchFiles.DisplayPath(workdir, file), lineNumber, line));
+                if (matches.Count >= limit)
+                    return;
+            }
+        }
+        catch (Exception error) when (error is UnauthorizedAccessException or IOException)
+        {
+            if (isRootFile)
+                diagnostics.RecordRoot(file, error);
+            else
+                diagnostics.Record(file, error);
         }
     }
 
@@ -524,12 +648,12 @@ public static class GrepTool
         return $"{line[..cut]} (line truncated)";
     }
 
-    private sealed record RetainedMatches(IReadOnlyList<GrepMatchValue> Items, int Kept, int Seen)
+    internal sealed record RetainedMatches(IReadOnlyList<GrepMatchValue> Items, int Kept, int Seen)
     {
         public bool Truncated => Kept < Seen;
     }
 
-    private static RetainedMatches RetainGrepMatches(IReadOnlyList<GrepMatchValue> matches, int maxMatches, int maxLineBytes)
+    internal static RetainedMatches RetainGrepMatches(IReadOnlyList<GrepMatchValue> matches, int maxMatches, int maxLineBytes)
     {
         var kept = matches.Take(maxMatches)
             .Select(match => match with { Line = PreviewLine(match.Line, maxLineBytes) })
@@ -562,11 +686,13 @@ public static class GrepTool
         return $"{header}\n\n{body}\n\n(The complete result could not be saved; narrow pattern, path, or include to see more.)";
     }
 
-    private static string FormatRetainedGrep(RetainedMatches retained, GrepResultValue result)
+    internal static string FormatRetainedGrep(RetainedMatches retained, GrepResultValue result)
     {
         var scan = ScanSummary(result);
-        if (retained.Seen == 0) return scan is null ? "No matches found" : $"No matches found\n\n{scan}";
-        return scan is null ? FormatGrepOutput(retained) : $"{FormatGrepOutput(retained)}\n\n{scan}";
+        var core = retained.Seen == 0
+            ? (scan is null ? "No matches found" : $"No matches found\n\n{scan}")
+            : (scan is null ? FormatGrepOutput(retained) : $"{FormatGrepOutput(retained)}\n\n{scan}");
+        return result.Incomplete is { Length: > 0 } incomplete ? $"{core}\n\n{incomplete}" : core;
     }
 
     /** 只在"这次搜索被裁剪过"时说明裁剪理由, 否则纯属噪声。 */
