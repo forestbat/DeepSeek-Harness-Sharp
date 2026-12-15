@@ -8,6 +8,7 @@ using Dsh.Agent;
 
 [assembly: DshPlugin(Dsh.Compaction.Plugin.TokenMeter)]
 [assembly: DshPlugin(Dsh.Compaction.Plugin.CompactionToolResultPruner)]
+[assembly: DshPlugin(Dsh.Compaction.Plugin.CompactionImageOffload)]
 [assembly: DshPlugin(Dsh.Compaction.Plugin.CompactionBasic)]
 [assembly: DshPlugin(Dsh.Compaction.Plugin.CommandCompact)]
 [assembly: DshPlugin(Dsh.Compaction.Plugin.ToolCompact)]
@@ -18,6 +19,7 @@ public sealed class Plugin(string packageName) : IDshPlugin
 {
     internal const string TokenMeter = "@deepseek-ai/dsh-token-meter";
     internal const string CompactionToolResultPruner = "@deepseek-ai/dsh-compaction-tool-result-pruner";
+    internal const string CompactionImageOffload = "@deepseek-ai/dsh-compaction-image-offload";
     internal const string CompactionBasic = "@deepseek-ai/dsh-compaction-basic";
     internal const string CommandCompact = "@deepseek-ai/dsh-command-compact";
     internal const string ToolCompact = "@deepseek-ai/dsh-compaction-tool";
@@ -26,6 +28,7 @@ public sealed class Plugin(string packageName) : IDshPlugin
     {
         TokenMeter => [],
         CompactionToolResultPruner => [Dsh.Compaction.TokenMeter.ServiceName],
+        CompactionImageOffload => [SessionStore.ServiceName],
         CompactionBasic => [LlmRuntime.ServiceName, Dsh.Compaction.TokenMeter.ServiceName, SessionStore.ServiceName],
         CommandCompact => [CommandsService.ServiceName, CompactionEngine.ServiceName],
         ToolCompact => [ToolRuntime.ServiceName, SystemPrompt.ServiceName, CompactionEngine.ServiceName],
@@ -36,6 +39,7 @@ public sealed class Plugin(string packageName) : IDshPlugin
     {
         TokenMeter => Dsh.Compaction.TokenMeter.Register(ctx),
         CompactionToolResultPruner => ToolResultPruner.Register(ctx, PruneConfigFrom(config)),
+        CompactionImageOffload => Dsh.Compaction.CompactionImageOffload.Register(ctx),
         CompactionBasic => RegisterBasicCompaction(ctx, config),
         CommandCompact => CompactCommand.Register(ctx),
         ToolCompact => CompactTool.Register(ctx),
