@@ -16,6 +16,8 @@ public sealed partial class SidebarView : UserControl
     private bool _locatePending;
     private MenuFlyout? _recentMenu;
     private MenuItem? _recentOpenItem;
+    private MenuItem? _recentMarkReadItem;
+    private MenuItem? _recentMarkUnreadItem;
     private MenuItem? _recentRenameItem;
     private MenuItem? _recentExportItem;
     private MenuItem? _recentDeleteItem;
@@ -39,6 +41,8 @@ public sealed partial class SidebarView : UserControl
         _viewModel = DataContext as MainViewModel;
         _recentMenu = null;
         _recentOpenItem = null;
+        _recentMarkReadItem = null;
+        _recentMarkUnreadItem = null;
         _recentRenameItem = null;
         _recentExportItem = null;
         _recentDeleteItem = null;
@@ -105,18 +109,52 @@ public sealed partial class SidebarView : UserControl
 
     private void OnRecentSessionMenuClick(object? sender, RoutedEventArgs e)
     {
-        if (sender is not Button { DataContext: SessionCardViewModel card } button || _viewModel is not { } viewModel)
+        if (sender is not Button { DataContext: SessionCardViewModel card } button)
+            return;
+        ShowRecentSessionMenu(button, card, showAtPointer: false);
+    }
+
+    private void OnRecentSessionContextRequested(object? sender, ContextRequestedEventArgs e)
+    {
+        if (sender is not Button { DataContext: SessionCardViewModel card } button)
+            return;
+        e.Handled = true;
+        ShowRecentSessionMenu(button, card, showAtPointer: true);
+    }
+
+    private void ShowRecentSessionMenu(Control anchor, SessionCardViewModel card, bool showAtPointer)
+    {
+        if (_viewModel is not { } viewModel)
             return;
         var dashboard = viewModel.Workspace.Dashboard;
         EnsureRecentMenu(dashboard);
         _recentOpenItem!.CommandParameter = card;
+        _recentMarkReadItem!.CommandParameter = card;
+        _recentMarkReadItem.IsVisible = card.CanMarkRead;
+        _recentMarkUnreadItem!.CommandParameter = card;
+        _recentMarkUnreadItem.IsVisible = card.CanMarkUnread;
         _recentRenameItem!.CommandParameter = card;
         _recentExportItem!.CommandParameter = card;
         _recentDeleteItem!.CommandParameter = card;
         _recentStopItem!.CommandParameter = card;
         _recentResumeItem!.CommandParameter = card;
         _recentWindowItem!.CommandParameter = card;
-        _recentMenu!.ShowAt(button);
+        _recentMenu!.ShowAt(anchor, showAtPointer);
+    }
+
+    private void OnNodeSessionContextRequested(object? sender, ContextRequestedEventArgs e)
+    {
+        if (sender is not Button { DataContext: SessionNodeViewModel node } button || _viewModel is not { } viewModel)
+            return;
+        e.Handled = true;
+        MenuFlyout menu = new();
+        if (node.CanMarkRead)
+            menu.Items.Add(new MenuItem { Header = "标记为已读", Command = viewModel.MarkSessionReadCommand, CommandParameter = node });
+        if (node.CanMarkUnread)
+            menu.Items.Add(new MenuItem { Header = "标记为未读", Command = viewModel.MarkSessionUnreadCommand, CommandParameter = node });
+        menu.Items.Add(new MenuItem { Header = "重命名", Command = viewModel.BeginRenameCommand, CommandParameter = node });
+        menu.Items.Add(new MenuItem { Header = "删除", Command = viewModel.DeleteSessionCommand, CommandParameter = node });
+        menu.ShowAt(button, showAtPointer: true);
     }
 
     private void EnsureRecentMenu(DashboardViewModel dashboard)
@@ -124,6 +162,8 @@ public sealed partial class SidebarView : UserControl
         if (_recentMenu is not null)
             return;
         _recentOpenItem = new MenuItem { Header = "打开", Command = dashboard.OpenCommand };
+        _recentMarkReadItem = new MenuItem { Header = "标记为已读", Command = dashboard.MarkReadCommand };
+        _recentMarkUnreadItem = new MenuItem { Header = "标记为未读", Command = dashboard.MarkUnreadCommand };
         _recentRenameItem = new MenuItem { Header = "重命名", Command = dashboard.BeginRenameCommand };
         _recentExportItem = new MenuItem { Header = "导出日志", Command = dashboard.ExportLogCommand };
         _recentDeleteItem = new MenuItem { Header = "删除", Command = dashboard.DeleteCommand };
@@ -132,6 +172,8 @@ public sealed partial class SidebarView : UserControl
         _recentWindowItem = new MenuItem { Header = "在新窗口中打开", Command = dashboard.OpenInWindowCommand };
         _recentMenu = new MenuFlyout { Placement = PlacementMode.BottomEdgeAlignedRight };
         _recentMenu.Items.Add(_recentOpenItem);
+        _recentMenu.Items.Add(_recentMarkReadItem);
+        _recentMenu.Items.Add(_recentMarkUnreadItem);
         _recentMenu.Items.Add(_recentRenameItem);
         _recentMenu.Items.Add(_recentExportItem);
         _recentMenu.Items.Add(_recentDeleteItem);

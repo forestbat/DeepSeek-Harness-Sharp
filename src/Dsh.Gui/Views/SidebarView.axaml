@@ -160,11 +160,21 @@
                 <Button Classes="SessionItem" Classes.selected="{Binding IsCurrent}"
                         HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Padding="8,5"
                         IsVisible="{Binding !IsRenaming}"
+                        ContextRequested="OnRecentSessionContextRequested"
                         Command="{Binding $parent[UserControl].((vm:MainViewModel)DataContext).Workspace.Dashboard.OpenCommand}"
                         CommandParameter="{Binding}">
                   <StackPanel VerticalAlignment="Center">
-                    <TextBlock Text="{Binding Title}" Classes="Body" FontSize="{DynamicResource FontSize.List}"
-                               TextTrimming="CharacterEllipsis" />
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                      <Ellipse Width="7" Height="7" Fill="{DynamicResource Brush.Accent}" VerticalAlignment="Center"
+                               IsVisible="{Binding HasUnreadSuccess}" ToolTip.Tip="有未读完成" />
+                      <Ellipse Width="7" Height="7" Fill="{DynamicResource Brush.Status.Error}" VerticalAlignment="Center"
+                               IsVisible="{Binding IsUnreadFailure}" ToolTip.Tip="未读失败" />
+                      <TextBlock Text="●" FontSize="{DynamicResource FontSize.Status}"
+                                 Foreground="{DynamicResource Brush.Status.Success}" VerticalAlignment="Center"
+                                 IsVisible="{Binding IsRunning}" />
+                      <TextBlock Text="{Binding Title}" Classes="Body" FontSize="{DynamicResource FontSize.List}"
+                                 TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
                     <TextBlock Classes="Tertiary" FontSize="{DynamicResource FontSize.Status}"
                                TextTrimming="CharacterEllipsis">
                       <Run Text="{Binding Machine}" />
@@ -212,10 +222,15 @@
                   <DataTemplate x:DataType="vm:SessionNodeViewModel">
                     <Button Classes="SessionItem" Classes.selected="{Binding IsSelected}"
                             HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Padding="8,5"
+                            ContextRequested="OnNodeSessionContextRequested"
                             Command="{Binding $parent[UserControl].((vm:MainViewModel)DataContext).OpenSessionCommand}"
                             CommandParameter="{Binding}">
                       <StackPanel>
                         <StackPanel Orientation="Horizontal" Spacing="6">
+                          <Ellipse Width="7" Height="7" Fill="{DynamicResource Brush.Accent}" VerticalAlignment="Center"
+                                   IsVisible="{Binding HasUnreadSuccess}" ToolTip.Tip="有未读完成" />
+                          <Ellipse Width="7" Height="7" Fill="{DynamicResource Brush.Status.Error}" VerticalAlignment="Center"
+                                   IsVisible="{Binding IsUnreadFailure}" ToolTip.Tip="未读失败" />
                           <TextBlock Text="●" FontSize="{DynamicResource FontSize.Status}"
                                      Foreground="{DynamicResource Brush.Status.Success}" VerticalAlignment="Center"
                                      IsVisible="{Binding IsRunning}" />

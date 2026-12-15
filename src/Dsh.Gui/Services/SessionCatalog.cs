@@ -17,13 +17,13 @@ public sealed class SessionCatalog(FleetWorkspace fleet)
     /** 空 cwd 会话的占位分组名。 */
     public const string UnspecifiedWorkspace = "未指定目录";
 
-    public IReadOnlyList<SessionNodeViewModel> Load()
+    public IReadOnlyList<SessionNodeViewModel> Load(Func<SessionId, bool>? isFocused = null)
         => [.. (fleet.Find(MachineSpec.LocalName)?.Sessions ?? [])
             .Where(session => session.Kind == HostSessionKinds.Harness)
-            .Select(Create)
+            .Select(session => Create(session, isFocused?.Invoke(SessionId.Create(session.SessionId)) == true))
             .OrderByDescending(node => node.CreatedAt)];
 
-    private static SessionNodeViewModel Create(RemoteSessionSummary session)
+    private static SessionNodeViewModel Create(RemoteSessionSummary session, bool isFocused)
     {
         var path = WorkspacePath(session.ProjectPath);
         return new SessionNodeViewModel
@@ -36,6 +36,9 @@ public sealed class SessionCatalog(FleetWorkspace fleet)
             Title = session.Title ?? session.SessionId,
             IsLive = session.Status != HostSessionStatuses.Exited,
             IsRunning = session.Status == HostSessionStatuses.Running,
+            HasUnreadCompletion = session.IsUnread(isFocused),
+            LastCompletionFailed = session.LastCompletionFailed,
+            IsManualUnread = session.ManualUnread,
             RelativeTime = RelativeTimeText.Format(DateTimeOffset.FromUnixTimeMilliseconds(session.LastActivityAt)),
         };
     }

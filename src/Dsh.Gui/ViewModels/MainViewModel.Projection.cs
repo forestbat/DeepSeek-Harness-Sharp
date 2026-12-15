@@ -135,8 +135,8 @@ public sealed partial class MainViewModel
             CurrentDisplayTurn = _currentDisplayTurn,
             Queued =
             [
-                .. _queuedNextTurn.Select(text => new QueuedUserSnapshot(InboxTargets.NextTurn, text)),
-                .. _queuedNextStep.Select(text => new QueuedUserSnapshot(InboxTargets.NextStep, text)),
+                .. _queuedNextTurn.Select(entry => new QueuedUserSnapshot(InboxTargets.NextTurn, entry.Text, entry.MessageId)),
+                .. _queuedNextStep.Select(entry => new QueuedUserSnapshot(InboxTargets.NextStep, entry.Text, entry.MessageId)),
             ],
         };
     }
@@ -235,7 +235,8 @@ public sealed partial class MainViewModel
         _queuedNextTurn.Clear();
         _queuedNextStep.Clear();
         foreach (var queued in snapshot.Queued)
-            (queued.Target == InboxTargets.NextStep ? _queuedNextStep : _queuedNextTurn).Add(queued.Text);
+            (queued.Target == InboxTargets.NextStep ? _queuedNextStep : _queuedNextTurn)
+                .Add(new QueuedEntry(queued.MessageId ?? "", queued.Text));
         RefreshQueuedMessages();
         MessagesChanged?.Invoke();
     }

@@ -151,7 +151,8 @@
                           <ItemsControl.ItemTemplate>
                             <DataTemplate x:DataType="vm:SessionCardViewModel">
                               <Border Classes="SessionCard" Classes.attention="{Binding NeedsAttention}"
-                                      Classes.offline="{Binding !IsMachineOnline}">
+                                      Classes.offline="{Binding !IsMachineOnline}"
+                                      ContextRequested="OnSessionContextRequested">
                                 <Grid RowDefinitions="Auto,Auto,Auto" RowSpacing="6">
                                   <Button Grid.Row="0" Classes="Ghost" Padding="0" HorizontalAlignment="Stretch"
                                           HorizontalContentAlignment="Stretch" ToolTip.Tip="打开会话"
@@ -163,9 +164,14 @@
                                         <TextBlock Text="{Binding BadgeGlyph}" />
                                       </Border>
                                       <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                        <TextBlock Text="{Binding Title}" Classes="Body" FontWeight="SemiBold"
-                                                   TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
-                                                   IsVisible="{Binding !IsRenaming}" />
+                                        <StackPanel Orientation="Horizontal" Spacing="6" IsVisible="{Binding !IsRenaming}">
+                                          <Ellipse Width="7" Height="7" Fill="{DynamicResource Brush.Accent}" VerticalAlignment="Center"
+                                                   IsVisible="{Binding HasUnreadSuccess}" ToolTip.Tip="有未读完成" />
+                                          <Ellipse Width="7" Height="7" Fill="{DynamicResource Brush.Status.Error}" VerticalAlignment="Center"
+                                                   IsVisible="{Binding IsUnreadFailure}" ToolTip.Tip="未读失败" />
+                                          <TextBlock Text="{Binding Title}" Classes="Body" FontWeight="SemiBold"
+                                                     TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" />
+                                        </StackPanel>
                                         <TextBox Text="{Binding RenameDraft, Mode=TwoWay}" IsVisible="{Binding IsRenaming}"
                                                  AttachedToVisualTree="OnRenameAttached"
                                                  KeyDown="OnRenameKeyDown"
@@ -226,10 +232,17 @@
                           <ItemsControl.ItemTemplate>
                             <DataTemplate x:DataType="vm:SessionCardViewModel">
                               <Border Classes="SessionCard" Classes.attention="{Binding NeedsAttention}"
-                                      Classes.offline="{Binding !IsMachineOnline}" Margin="0,0,0,4" Padding="10,6">
+                                      Classes.offline="{Binding !IsMachineOnline}" Margin="0,0,0,4" Padding="10,6"
+                                      ContextRequested="OnSessionContextRequested">
                                 <Grid ColumnDefinitions="2*,*,*,Auto,Auto,Auto,Auto" ColumnSpacing="10">
                                   <StackPanel Grid.Column="0" VerticalAlignment="Center">
-                                    <TextBlock Text="{Binding Title}" IsVisible="{Binding !IsRenaming}" TextTrimming="CharacterEllipsis" />
+                                    <StackPanel Orientation="Horizontal" Spacing="6" IsVisible="{Binding !IsRenaming}">
+                                      <Ellipse Width="7" Height="7" Fill="{DynamicResource Brush.Accent}" VerticalAlignment="Center"
+                                               IsVisible="{Binding HasUnreadSuccess}" ToolTip.Tip="有未读完成" />
+                                      <Ellipse Width="7" Height="7" Fill="{DynamicResource Brush.Status.Error}" VerticalAlignment="Center"
+                                               IsVisible="{Binding IsUnreadFailure}" ToolTip.Tip="未读失败" />
+                                      <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
+                                    </StackPanel>
                                     <TextBox Text="{Binding RenameDraft, Mode=TwoWay}" IsVisible="{Binding IsRenaming}"
                                              AttachedToVisualTree="OnRenameAttached"
                                              KeyDown="OnRenameKeyDown"

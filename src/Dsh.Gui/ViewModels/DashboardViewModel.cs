@@ -51,6 +51,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
     private readonly GuiSettings? _gui;
     private readonly SessionActions? _actions;
     private readonly Func<(string Machine, string SessionId)>? _current;
+    private readonly Func<string, string, bool>? _isFocused;
     private readonly Dictionary<(string Machine, string Session), SessionCardViewModel> _cards = [];
     private readonly Dictionary<string, DashboardMachineViewModel> _machines = new(StringComparer.Ordinal);
     private readonly Dictionary<(string Machine, string? Project), DashboardProjectViewModel> _projects = [];
@@ -62,12 +63,14 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         FleetWorkspace fleet,
         GuiSettings? gui = null,
         SessionActions? actions = null,
-        Func<(string Machine, string SessionId)>? current = null)
+        Func<(string Machine, string SessionId)>? current = null,
+        Func<string, string, bool>? isFocused = null)
     {
         _fleet = fleet;
         _gui = gui;
         _actions = actions;
         _current = current;
+        _isFocused = isFocused;
         _suppressLayoutSave = true;
         IsDetailsLayout = gui?.Load().DashboardLayout == GuiSettings.LayoutDetails;
         _suppressLayoutSave = false;
@@ -340,6 +343,34 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void ShowAttention() => Filter = DashboardFilter.Attention;
 
+    public event Action? SessionReadStateChanged;
+
+    [RelayCommand]
+    private Task MarkReadAsync(SessionCardViewModel? card)
+        => SetReadStateAsync(card, acknowledgeThroughTurn: int.MaxValue, manualUnread: false);
+
+    [RelayCommand]
+    private Task MarkUnreadAsync(SessionCardViewModel? card)
+        => SetReadStateAsync(card, acknowledgeThroughTurn: null, manualUnread: true);
+
+    private async Task SetReadStateAsync(SessionCardViewModel? card, int? acknowledgeThroughTurn, bool? manualUnread)
+    {
+        if (card is null || _actions is null)
+            return;
+        try
+        {
+            var updated = await _actions.SetReadStateAsync(ToRef(card), acknowledgeThroughTurn, manualUnread, CancellationToken.None);
+            if (updated is not null)
+                card.Update(updated, card.MachineState);
+            Refresh();
+            SessionReadStateChanged?.Invoke();
+        }
+        catch (Exception error) when (error is IOException or JsonRpcException or StreamJsonRpc.RemoteRpcException or InvalidOperationException or OperationCanceledException)
+        {
+            ActionReported?.Invoke("更新已读状态失败", error.Message, true);
+        }
+    }
+
     private SessionRef ToRef(SessionCardViewModel card)
         => new(
             card.Machine,
@@ -363,6 +394,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
             else
                 _cards[key] = card = new SessionCardViewModel(machine, session) { MachineState = state };
             card.IsCurrent = _current?.Invoke() is { } current && current.Machine == machine && current.SessionId == session.SessionId;
+            card.IsFocusedView = _isFocused?.Invoke(machine, session.SessionId) ?? false;
             seen.Add(key);
             cards.Add(card);
         }
