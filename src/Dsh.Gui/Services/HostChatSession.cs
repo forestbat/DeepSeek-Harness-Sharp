@@ -93,6 +93,9 @@ public sealed class HostChatSession : IDisposable
      */
     public ProjectionSnapshot? CachedProjection { get; private set; }
 
+    /** 投影缓存(子代理只读视图也用它, 只是换成自己的变体文件)。 */
+    internal ProjectionCache? Projections => _projections;
+
     /**
      * 本次没能取全历史时的说明(null 表示整段都在手上)。
      *
@@ -188,14 +191,15 @@ public sealed class HostChatSession : IDisposable
         string machine,
         string id,
         ProjectionCache? projections,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string variant = "")
     {
         if (client is not RemoteHostClient paged)
             return new LoadedHistory(await client.GetSessionSnapshotAsync(id, cancellationToken).ConfigureAwait(false), null, null, null);
         // 只取一条事件: 表头 + 日志修订 + 总条数, 代价与历史长度无关, 命中判定靠它。
         var head = await paged.GetSessionSnapshotRangeAsync(id, 0, 1, cancellationToken).ConfigureAwait(false);
         var total = head.TotalEventCount;
-        if (await TryRestoreAsync(paged, machine, id, head, projections, cancellationToken).ConfigureAwait(false) is { } restored)
+        if (await TryRestoreAsync(paged, machine, id, head, projections, cancellationToken, variant).ConfigureAwait(false) is { } restored)
             return restored;
         // 大日志: 只要字节, 不解析。索引来自每段字节自带的条数, 负载留给折叠按段取。
         if (await TryOpenPagedAsync(paged, id, total, head.LogLength, cancellationToken).ConfigureAwait(false) is { } opened)
@@ -220,11 +224,12 @@ public sealed class HostChatSession : IDisposable
         string id,
         RemoteSessionSnapshot head,
         ProjectionCache? projections,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string variant = "")
     {
         if (projections is null || head.LogLength <= 0)
             return null;
-        if (projections.TryLoad(machine, id, head.LogLength, head.TotalEventCount) is not { } cached)
+        if (projections.TryLoad(machine, id, head.LogLength, head.TotalEventCount, variant) is not { } cached)
             return null;
         if (cached.NextSeq > 0)
         {
@@ -248,6 +253,68 @@ public sealed class HostChatSession : IDisposable
 
     /** 一次历史载入的结果: 连续前缀 + "为什么没取全"(null 表示整段都在手上)。 */
     private sealed record HistoryLoad(RemoteSessionSnapshot Snapshot, string? Incomplete);
+
+    /** 只读会话(子代理)的一次历史载入: 物化后的事件列表(命中缓存时只有尾部增量) + 下一个要取的序号 + 继承前缀条数 + 命中的投影。 */
+    internal sealed record ReadOnlyHistory(
+        IReadOnlyList<SessionEvent> Events,
+        long NextSeq,
+        long InheritedEventCount,
+        ProjectionSnapshot? Cached);
+
+    /** 只读视图的投影缓存变体: 它只存消息, 与主会话那份字段集不同, 不能互相顶掉。 */
+    internal const string ReadOnlyProjectionVariant = "subagent";
+
+    /**
+     * 只读会话(子代理)的历史载入: 与主会话走同一条路 —— 表头探针、投影缓存、压缩字节分块、落盘尾巴按序号补齐。
+     *
+     * 差别只在最后一跳: 子代理视图按事件重放, 所以这里把日志物化成事件列表(命中缓存时只剩增量)。
+     */
+    internal static async Task<ReadOnlyHistory> LoadReadOnlyHistoryAsync(
+        IWorkspaceHost client,
+        string machine,
+        SessionId id,
+        ProjectionCache? projections,
+        CancellationToken cancellationToken)
+    {
+        var loaded = await LoadSnapshotAsync(
+                client, machine, id.Value, projections, cancellationToken, ReadOnlyProjectionVariant)
+            .ConfigureAwait(false);
+        // 惰性日志直接当列表用: `[.. log]` 会把整段信封一次摊成一整个列表。
+        IReadOnlyList<SessionEvent> events = loaded.Log ?? loaded.Snapshot.Events;
+        // 命中缓存时这一批只是 NextSeq 之后的增量, 序号起点必须从缓存那一段接上(空增量时尤其不能算成 0)。
+        var nextSeq = Math.Max(NextSeqOf(events), loaded.Cached?.NextSeq ?? 0);
+        return new ReadOnlyHistory(events, nextSeq, loaded.Snapshot.InheritedEventCount, loaded.Cached);
+    }
+
+    /**
+     * 存一份只读视图的投影(子代理会话)。
+     *
+     * 锚点按当前日志重新取一次(单条探针): 只读视图没有"回合结束"这种天然保存点, 抓快照的时刻就是打开之后。
+     */
+    internal async Task SaveReadOnlyProjectionAsync(
+        SessionId id, ProjectionSnapshot snapshot, CancellationToken cancellationToken)
+    {
+        if (_projections is not { } projections || snapshot.NextSeq <= 0 || !IsHarness)
+            return;
+        if (await ClientAsync(cancellationToken).ConfigureAwait(false) is not RemoteHostClient paged)
+            return;
+        var anchorPage = await paged.GetSessionSnapshotRangeAsync(id.Value, snapshot.NextSeq - 1, 1, cancellationToken)
+            .ConfigureAwait(false);
+        var anchor = anchorPage.Events.FirstOrDefault();
+        if (!ProjectionCache.AnchorMatches(snapshot, anchor))
+            return;
+        await projections.SaveAsync(
+                _machine, id.Value,
+                snapshot with
+                {
+                    TotalEvents = anchorPage.TotalEventCount,
+                    LogLength = anchorPage.LogLength,
+                    LastEventTime = anchor?.Time,
+                    LastEventType = anchor?.Type,
+                },
+                cancellationToken, ReadOnlyProjectionVariant)
+            .ConfigureAwait(false);
+    }
 
     /**
      * 日志字节只覆盖**已经落盘**的前缀: 刚追加、还留在落盘批量里的事件磁盘上还没有。
@@ -294,14 +361,8 @@ public sealed class HostChatSession : IDisposable
         CancellationToken cancellationToken)
     {
         var chunks = await RemoteHistoryLoader.LoadChunksAsync(client, id, totalBytes, cancellationToken).ConfigureAwait(false);
-        if (chunks is not { Count: > 0 })
-            return null;
         // 整份日志只够一段时"索引 + 按需"没有可谈的: 直接走整段, 省掉一层惰性。
-        var slices = chunks
-            .Select(chunk => new RemoteLogSlice(chunk.Bytes, chunk.Header, chunk.FromSeq, chunk.EventCount,
-                chunk.TotalEventCount, chunk.ApprovalPolicy, chunk.ContentHash))
-            .ToList();
-        if (slices.Count <= 1 || slices[0].FromSeq != 0)
+        if (chunks is null || RemoteHistoryLoader.ToPagedSlices(chunks, requireMultipleChunks: true) is not { } slices)
             return null;
         var covered = slices[^1].FromSeq + slices[^1].EventCount;
         // 索引以"真正到手多少条"为准, 不以宿主的 TotalEventCount 为准: 后者陈旧时会把多出来的那几条悄悄截掉,
@@ -627,9 +688,9 @@ public sealed class HostChatSession : IDisposable
                 Received?.Invoke(tail);
                 return;
             }
-            // 命令通常只在尾部追加事件(例如 /model、/reasoning、/preset)。全量 ReplaceEvents + Reset 会清空并重建
-            // 整个消息/视觉树, 长会话每次选择都要付一遍 O(历史) 的布局与样式分配。
-            if (forceReset || titleChanged || !TryAppend(replacement, out var appended))
+            // 仅新增尾部事件时(例如 /model、/reasoning、/preset)直接增量追加, 避免重建整个消息与视觉树;
+            // 显式重设、标题改变、空索引收到非空惰性日志(snapshot.Events 为空)、或前缀不再匹配时才整段替换。
+            if (forceReset || titleChanged || (loaded.Log is { Count: > 0 } && _events.Count == 0) || !TryAppend(replacement, out var appended))
             {
                 // 整段重取了: 之前由缓存还原的投影不再有意义。
                 CachedProjection = null;
@@ -810,6 +871,9 @@ public sealed class HostChatSession : IDisposable
             }
             next += batch.Count;
             yield return batch;
+            // 投影已经消费完这一批: 放掉刚解出来的那一段(压缩字节留着, 之后要哪条再按帧解)。
+            // 常驻的已解析事件因此只与当前这一批有关, 单回合会话也不会把整份日志一直挂在这一遍折叠上。
+            _events.ReleaseDecoded();
             // 0 表示"还没有回合起点"(没有可放的前缀), 与逐条回收之前的判据一致。
             if (turnStart <= 0)
                 continue;
@@ -827,22 +891,15 @@ public sealed class HostChatSession : IDisposable
      * 当前投影覆盖到的日志修订: 视图把投影抓成快照之后由它标注"这份快照覆盖到哪条事件"。
      * 末事件的时刻与类型是缓存命中时的锚点(见 ProjectionCache.AnchorMatches)。
      */
-    public ProjectionAnchor AnchorFor(long nextSeq)
-    {
-        if (LastEventBefore(nextSeq) is { } last)
-            return new ProjectionAnchor(nextSeq, _totalEvents, _logLength, last.Time, last.Type);
-        return new ProjectionAnchor(nextSeq, _totalEvents, _logLength, CachedProjection?.LastEventTime, CachedProjection?.LastEventType);
-    }
+    /** 最后一个回合号(打开编辑器时带给宿主): 按类型从尾部找, 不为它把整段历史的负载都解一遍。 */
+    public string? LastTurnNumber
+        => (_events.FindLastType(SessionEventTypes.TurnStart)?.Data as TurnStartPayload)?.Turn
+            .ToString(System.Globalization.CultureInfo.InvariantCulture);
 
-    private SessionEvent? LastEventBefore(long nextSeq)
-    {
-        for (var index = _events.Count - 1; index >= 0; index -= 1)
-        {
-            if (_events[index].Seq == nextSeq - 1)
-                return _events[index];
-        }
-        return null;
-    }
+    public ProjectionAnchor AnchorFor(long nextSeq)
+        => _events.Find(nextSeq - 1) is { } last
+            ? new ProjectionAnchor(nextSeq, _totalEvents, _logLength, last.Time, last.Type)
+            : new ProjectionAnchor(nextSeq, _totalEvents, _logLength, CachedProjection?.LastEventTime, CachedProjection?.LastEventType);
 
     /** 存下投影快照。缓存是派生数据: 写不进去只是下次慢一次, 不影响会话本身。 */
     public Task SaveProjectionAsync(ProjectionSnapshot snapshot)
@@ -880,7 +937,9 @@ public sealed class HostChatSession : IDisposable
     {
         if (!IsHarness)
             return new RemoteCommandResult(false, null, null);
-        var result = await (await ClientAsync(_lifetime.Token)).SessionEditing.ExecuteSessionCommandAsync(Info.Id, line, _lifetime.Token);
+        // 会话号先取下来: 客户端可能在等连接时切走(Info 被改写成另一条会话), 命令仍要落在发起它的那条上。
+        var id = Info.Id;
+        var result = await (await ClientAsync(_lifetime.Token)).SessionEditing.ExecuteSessionCommandAsync(id, line, _lifetime.Token);
 
         return result;
     }
@@ -899,11 +958,13 @@ public sealed class HostChatSession : IDisposable
     {
         if (!IsHarness || profile.Route is not { } route)
             return new RemoteCommandResult(false, null, null);
+        // 切模型要走两次往返: 中途切走了会话, 两次都必须仍落在这条会话上。
+        var id = Info.Id;
         var client = await ClientAsync(_lifetime.Token);
         _profile = profile;
-        await client.ResumeSessionAsync(Info.Id, _lifetime.Token, route, profile.Provider);
+        await client.ResumeSessionAsync(id, _lifetime.Token, route, profile.Provider);
         return await client.SessionEditing.ExecuteSessionCommandAsync(
-            Info.Id, $"/model {route.Provider}/{route.Model}", _lifetime.Token);
+            id, $"/model {route.Provider}/{route.Model}", _lifetime.Token);
     }
 
     /**
@@ -914,23 +975,31 @@ public sealed class HostChatSession : IDisposable
     {
         if (!IsHarness || profile.Route is not { } route)
             return;
+        var id = Info.Id;
         _profile = profile;
         var client = await ClientAsync(_lifetime.Token);
-        await client.ResumeSessionAsync(Info.Id, _lifetime.Token, route, profile.Provider);
+        await client.ResumeSessionAsync(id, _lifetime.Token, route, profile.Provider);
     }
 
-    public async Task SendAsync(string text, IReadOnlyList<RemoteImageBlock>? images = null)
+    public Task SendAsync(string text, IReadOnlyList<RemoteImageBlock>? images = null)
+        => SendToAsync(SessionId.Create(Info.Id), text, images);
+
+    /**
+     * 把一条用户消息投递给指定会话。
+     * 命令带来的"压缩后继续"提示词属于发起命令的那条会话: 用户中途切走, 它也不能跟着当前会话走。
+     */
+    public async Task SendToAsync(SessionId id, string text, IReadOnlyList<RemoteImageBlock>? images = null)
     {
         var client = await ClientAsync(_lifetime.Token);
         if (!IsHarness)
         {
-            await client.Agent.PromptAgentAsync(Info.Id, text, _lifetime.Token);
+            await client.Agent.PromptAgentAsync(id.Value, text, _lifetime.Token);
             return;
         }
         // 带上当前 provider 规格(不带 route: 会话用什么模型只由用户在该会话里的选择决定):
         // 宿主重启后会话适配器已经没了, 只靠这条投递才能继续发消息, 而不是报 no adapter。
-        await client.ResumeSessionAsync(Info.Id, _lifetime.Token, route: null, _profile?.Provider);
-        await client.SendMessageAsync(Info.Id, text, images ?? [], _lifetime.Token);
+        await client.ResumeSessionAsync(id.Value, _lifetime.Token, route: null, _profile?.Provider);
+        await client.SendMessageAsync(id.Value, text, images ?? [], _lifetime.Token);
     }
 
     private static async Task<RemoteSessionSummary> ResumeAgentAsync(

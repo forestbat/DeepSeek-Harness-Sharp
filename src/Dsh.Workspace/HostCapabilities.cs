@@ -158,4 +158,7 @@ public interface IWorkspaceHost
     Task<RemotePendingList> ListPendingAsync(CancellationToken cancellationToken = default);
     Task<IReadOnlyList<RemoteSessionSummary>> ListHostSessionsAsync(CancellationToken cancellationToken = default);
     IAsyncEnumerable<RemoteSessionChange> HostSessionChangesAsync(CancellationToken cancellationToken = default);
+
+    /** 子代理树的变化; 老宿主没有这条推送时该流一直空着, 调用方自己退化到定时看护。 */
+    IAsyncEnumerable<RemoteSubagentChange> SubagentChangesAsync(CancellationToken cancellationToken = default);
 }

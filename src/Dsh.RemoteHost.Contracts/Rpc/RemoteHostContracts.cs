@@ -299,6 +299,9 @@ public partial interface IPaneRpc
     [JsonRpcMethod(HostProtocol.NotificationSessionsChanged)]
     Task SessionsChangedAsync(RemoteSessionChange change, CancellationToken cancellationToken = default);
 
+    [JsonRpcMethod(HostProtocol.NotificationSubagentsChanged)]
+    Task SubagentsChangedAsync(RemoteSubagentChange change, CancellationToken cancellationToken = default);
+
     [JsonRpcMethod(NotificationsProtocol.NotificationNotifyChanged)]
     Task NotifyChangedAsync(RemoteNotificationChange change, CancellationToken cancellationToken = default);
 

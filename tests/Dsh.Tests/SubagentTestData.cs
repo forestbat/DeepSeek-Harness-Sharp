@@ -18,6 +18,8 @@ internal static class SubagentTestData
         bool withToolCall = false)
     {
         var id = SessionId.Create($"session-sub-{Guid.NewGuid():N}");
+        // 头部带身份(与 ChildComposition.ChildSessionHeader 一致): 宿主重启后只剩磁盘上的头部,
+        // 树要能靠它认出"这是个什么子代理"。descriptor 事件照旧追加, 与真实子会话形态一致。
         var header = new SessionHeader
         {
             Version = SessionHeader.SessionFormatVersion,
@@ -27,6 +29,10 @@ internal static class SubagentTestData
             IsSeeded = false,
             Origin = "subagent",
             DelegationDepth = depth,
+            RootSession = parent,
+            SubagentProvider = "spawn",
+            SubagentMode = mode,
+            SubagentLabel = label,
         };
         var session = store.Create(id, header: header);
         session.Append(new SubagentDescriptorPayload(SubagentDescriptorPayload.CurrentVersion, mode, "spawn", label));

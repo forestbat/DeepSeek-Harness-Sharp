@@ -188,7 +188,7 @@
              Focusable="True" ItemsSource="{Binding Messages}">
       <ListBox.ItemsPanel>
         <ItemsPanelTemplate>
-          <VirtualizingStackPanel CacheLength="2" />
+          <views:ChatTranscriptPanel CacheLength="2" />
         </ItemsPanelTemplate>
       </ListBox.ItemsPanel>
       <ListBox.ItemTemplate>

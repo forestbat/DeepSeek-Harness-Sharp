@@ -1892,7 +1892,7 @@ public sealed class ChatPane : ITuiPane
         Renderer.AppendRaw(summary.Length == 0
             ? $"\n  subagent {label}: no tool calls\n"
             : $"\n  subagent {label} tool calls:\n{summary}\n");
-        Renderer.AddFold(foldStart, Renderer.CurrentLength, "subagent", $"⚙ subagent: {label}");
+        Renderer.AddFold(foldStart, Renderer.CurrentLength, "subagent", $"{TranscriptRenderer.ToolCallMarker} subagent: {label}");
     }
 
     private static string BuildToolCallSummary(Session session)
@@ -1976,13 +1976,24 @@ public sealed class ChatPane : ITuiPane
             var lineIndex = start + row;
             if (lineIndex >= wrapped.Count)
                 break;
-            CellText.Draw(grid, rect.X, rect.Y + row, RowSpan(wrapped[lineIndex]), literal: true);
+            DrawTranscriptLine(grid, rect.X, rect.Y + row, RowSpan(wrapped[lineIndex]));
             ApplyTintHighlight(grid, rect, row, lineIndex);
             ApplySelectionHighlight(grid, rect, row, lineIndex);
         }
         Probe?.MarkFirstPaint();
         // 画完再裁: 这一帧看着的东西一律不动, 只把离视口已远的正文放掉。
         TrimTranscriptWindow();
+    }
+
+    private static void DrawTranscriptLine(CellGrid grid, int x, int y, ReadOnlySpan<char> line)
+    {
+        if (line.Length >= 2 && line[1] == ' ' && TranscriptRenderer.IsLeadingMarker(line[0]))
+        {
+            CellText.Draw(grid, x, y, line[..1]);
+            CellText.Draw(grid, x + 1, y, line[1..], literal: true);
+            return;
+        }
+        CellText.Draw(grid, x, y, line, literal: true);
     }
 
     /** 时间线浮层: 一级列消息(含 IDE 历史项), 二级列动作; revert 的确认走同一浮层的提示行。 */
@@ -2540,6 +2551,11 @@ public sealed class ChatPane : ITuiPane
      */
     private void JumpToTranscriptHead()
     {
+        if (_replayFrom <= 0)
+        {
+            ScrollToTop();
+            return;
+        }
         StickToBottom = false;
         // 窗口从 #0 起, 只要一屏: 会话的第一条消息就在开头这几条事件里。
         // **不能**拿"下一条用户消息"当终点 —— 索引还没覆盖前缀时它就是日志末尾(见 NextBoundaryAfter),
@@ -2558,6 +2574,12 @@ public sealed class ChatPane : ITuiPane
      */
     private void JumpToTranscriptTail()
     {
+        if (_blockTo >= Session.Seq)
+        {
+            StickToBottom = true;
+            ScrollOffset = _maxScrollOffset;
+            return;
+        }
         ShowHistoryWindow(Session.ResidentFrom, Session.Seq);
         StickToBottom = true;
         ScrollOffset = 0;
@@ -3579,7 +3601,7 @@ public sealed class ChatPane : ITuiPane
 
     /** 折叠头: ▸ 已折叠 / ▾ 展开中 —— 三角是"可展开"的通行写法, 点它或标题文字都切换折叠。 */
     private static string FoldHeader(TranscriptFold fold)
-        => $"{(fold.Collapsed ? "▸" : "▾")} {fold.Preview.TrimStart()}";
+        => $"{(fold.Collapsed ? TranscriptRenderer.CollapsedFoldMarker : TranscriptRenderer.ExpandedFoldMarker)} {fold.Preview.TrimStart()}";
 
     /**
      * 折叠态折叠按起点排好的数组: 折行时每行都要问"这行落在哪个折叠里", 线性扫全部折叠是 O(行数×折叠数)。

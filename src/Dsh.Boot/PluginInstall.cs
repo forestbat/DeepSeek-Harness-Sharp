@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using Dsh.Runtime;
 
 namespace Dsh.Boot;
 
@@ -46,7 +47,14 @@ public static class PluginInstall
             || string.Equals(target, root, StringComparison.OrdinalIgnoreCase)
             || !target.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException($"拒绝删除 plugins 根或根外目录: {target}");
-        Directory.Delete(target, recursive: true);
+        if (!Directory.Exists(target))
+            return;
+        // Native PE unmapping after AssemblyLoadContext unload can lag briefly on Windows.
+        FilePathAccess.RetryTransientIo(() =>
+        {
+            if (Directory.Exists(target))
+                Directory.Delete(target, recursive: true);
+        });
     }
 
     /** 宿主镜像(可执行文件旁)的程序集不随插件落盘:它们由宿主解析,拷贝只会制造第二份类型身份。 */

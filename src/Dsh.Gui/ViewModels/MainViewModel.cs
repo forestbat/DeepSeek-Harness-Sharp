@@ -108,6 +108,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     /** 忙碌位是否由上下文整理置上: 自动压缩在回合内, 结束后不能替回合清掉 IsBusy。 */
     private bool _compactionBusy;
 
+    /** 状态栏的空闲文案与"正在压缩"文案: 压缩结束与换会话都要把那句压缩提示收回去, 因此共用常量。 */
+    private const string ReadyStatus = "准备就绪";
+    private const string CompactingStatus = "正在压缩上下文…";
+
     /** 由插件提供的中立呈现接缝; 未安装该插件时为 null, 只是不显示整理进度。 */
     private readonly IContextMaintenancePresenter? _maintenance;
     private bool _disposed;
@@ -181,8 +185,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             _ctx.Get<Func<string, EditorRequest, EditorRequest>>("editorClientRequestMapper", false),
             _ctx.Get<Func<string, string, bool>>("editorClientHasMapping", false));
         chat.Fleet.Changed += OnFleetChanged;
-        _activityTimer = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, (_, _) => RefreshActivity());
-        _activityTimer.Stop();
+        _activityTimer = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, (_, _) => RefreshActivity());        _activityTimer.Stop();
         _subagentWatch = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, (_, _) => TickSubagentWatch());
         _subagentWatch.Stop();
         Subagents.Changed += SyncSubagentWatch;
@@ -300,7 +303,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private bool _isBusy;
 
     [ObservableProperty]
-    private string _statusText = "准备就绪";
+    private string _statusText = ReadyStatus;
 
     [ObservableProperty]
     private string _sessionTitle = "";
@@ -392,6 +395,13 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         else
             _activityTimer.Stop();
         RefreshActivity();
+        // 只在回合结束(不再忙碌)时收掉没被取走的"⏸ 已排队", 避免空闲投递在 turn/start 瞬间闪出排队气泡。
+        if (!value)
+            RefreshQueuedMessages();
+        // 回合开始/结束时子代理树也会变(工具调用建子会话、收尾释放): 借这两个时刻各问一次,
+        // 不必等看护表的下一次 tick。
+        Subagents.Refresh();
+        SyncSubagentWatch();
     }
 
     /** 最近一次收到事件(实时流)的时刻: 与 IsBusy 一起用来判断"还在跑"还是"已经没声了"。 */
@@ -408,8 +418,19 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     /** 忙的时候每秒重算一次活性: "已 N 秒没有事件"只靠事件驱动永远显示不出来(那时正好没有事件)。 */
     private readonly DispatcherTimer _activityTimer;
 
-    /** 子代理徽标的看护表: 有 subagent 工具在飞、或还有子代理活着时每秒问一次宿主, 两种情况都收敛就停表。 */
+    /**
+     * 子代理徽标的看护表: 有 subagent 工具在飞、或还有子代理活着时定期问一次宿主, 两种情况都收敛就停表。
+     *
+     * 宿主会推"子代理树变了"(见 `OnFleetChanged`), 这条表是**旧宿主的兜底**:
+     * 推送没到的年代, 只能靠它发现新的子代理与收尾。
+     */
     private readonly DispatcherTimer _subagentWatch;
+
+    /** 已经订阅过"子代理树变了"的那台机器连接: 换连接时把旧的退订, 新的挂上。 */
+    private IWorkspaceMachine? _pushedMachine;
+
+    /** 只剩后台子代理在跑时的看护间隔(秒): 宿主有推送时它只是兜底, 所以可以慢。 */
+    private const int BackgroundWatchSeconds = 3;
 
     /** 还没返回的 subagent 工具调用数(工具执行里才会建出子会话, 调用开始的那一刻列表里往往还没有它)。 */
     private int _subagentCallsInFlight;
@@ -587,8 +608,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         var sessionId = Workspace.ActiveSession is { } active && active.Machine == machine
             ? active.SessionId : machine == _chat.Machine ? _chat.Id.Value : null;
         var turn = machine == _chat.Machine && sessionId == _chat.Id.Value
-            ? (_chat.Events.LastOrDefault(item => item.Data is TurnStartPayload)?.Data as TurnStartPayload)?.Turn
-                .ToString(System.Globalization.CultureInfo.InvariantCulture)
+            ? _chat.LastTurnNumber
             : null;
         return new(_editors, async cancellationToken =>
         {
@@ -776,20 +796,34 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     [RelayCommand]
     private void NewSession() => _ = NewSessionAsync();
 
-    [RelayCommand]
+    /**
+     * 提交输入区的内容。
+     *
+     * 允许并发执行: 提交里既可能是发消息, 也可能是跑 `/compact` 这种要几分钟的命令;
+     * 不许并发的话, 一条会话在压缩时 `CanExecute` 就是 false, 另一条会话连回车都按不出去。
+     * 并发带来的"同一条输入被提交两次"由这里**一次性取走输入区**挡住: 文字与光标在第一个 await 之前就清空。
+     */
+    [RelayCommand(AllowConcurrentExecutions = true)]
     private async Task SubmitAsync()
     {
         var text = Composer.Input.Trim();
-        // 先抽出消息里的本地图片路径转成附件(粘贴图片后常紧跟指令, 不能只看整段是否是路径)。
-        if (text.Length > 0)
+        // 输入区在这里就一次性取走: 第二条提交只能拿到空输入, 不会把同一条消息发两遍。
+        Composer.Input = "";
+        CloseSuggestions();
+        try
         {
-            text = await ExtractImagePathsAsync(text);
-            Composer.Input = text;
+            // 先抽出消息里的本地图片路径转成附件(粘贴图片后常紧跟指令, 不能只看整段是否是路径)。
+            if (text.Length > 0)
+                text = await ExtractImagePathsAsync(text);
+        }
+        catch (Exception error)
+        {
+            RestoreComposer(text);
+            StatusText = $"发送失败: {error.Message}";
+            return;
         }
         if (text.StartsWith('/'))
         {
-            Composer.Input = "";
-            CloseSuggestions();
             await RunCommandAsync(text);
             return;
         }
@@ -802,15 +836,21 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             // 用户消息只由宿主的事件流画: 回合在跑时投递先进 inbox, 界面按那条 splice 事件标成"⏸ 已排队"。
             await _chat.SendAsync(ExpandMentions(text), images);
-            Composer.Input = "";
-            CloseSuggestions();
             Attachments.Clear();
             HasAttachments = false;
         }
         catch (Exception error)
         {
+            RestoreComposer(text);
             StatusText = $"发送失败: {error.Message}";
         }
+    }
+
+    /** 没发出去的文字放回输入区: 但别顶掉用户在这期间新敲的内容。 */
+    private void RestoreComposer(string text)
+    {
+        if (Composer.Input.Length == 0)
+            Composer.Input = text;
     }
 
     /** 抽出文本里可读的本地图片路径挂为附件、从文本移除, 返回剩余文本(通常是用户指令)。 */
@@ -1125,10 +1165,14 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     {
         if (message?.Seq is not { } seq)
             return;
+        var session = _chat.Id;
         var text = message.Text;
         var output = await _chat.RunAsync($"/timestamp {action} #{seq}");
         if (output.Length > 0)
-            AppendMessage(new MessageViewModel("系统", output, MessageKind.System, false));
+            ShowCommandResult(session, output);
+        // 已经切走会话: 回退/分叉的结果只属于原会话, 不能再把原文塞进当前会话的输入区。
+        if (_chat.Id != session)
+            return;
         if (revert)
         {
             // 撤回事件到达时界面会按序号删掉尾部消息(见 DropTranscriptTail), 这里只把原文放回输入区。
@@ -1267,10 +1311,18 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     }
 
     [RelayCommand]
-    private async Task CompactAsync() => StatusText = await _chat.RunAsync("/compact");
+    private async Task CompactAsync()
+    {
+        var session = _chat.Id;
+        SetSessionStatus(session, await _chat.RunAsync("/compact"));
+    }
 
     [RelayCommand]
-    private async Task ReloadMcpAsync() => StatusText = await _chat.RunAsync("/mcp");
+    private async Task ReloadMcpAsync()
+    {
+        var session = _chat.Id;
+        SetSessionStatus(session, await _chat.RunAsync("/mcp"));
+    }
 
     [RelayCommand]
     private async Task RefreshModelsAsync()
@@ -1286,6 +1338,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     {
         if (string.IsNullOrWhiteSpace(model))
             return;
+        var session = _chat.Id;
         var previousModel = Composer.ModelLabel;
         var previousSubtitle = SessionSubtitle;
         // 先改标签再等 Host: 点击到界面反馈之间没有网络往返, 失败时回滚。
@@ -1295,7 +1348,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             // 带上本地 GUI 的 provider 定义: 远端会话按本地选择执行, 宿主自己的配置只作兜底。
             var result = await _chat.SelectModelAsync(LocalModelProfile.For(Home, model, Composer.ReasoningLabel, ModelMetadata, AccountToken));
-            StatusText = result.Text ?? "";
+            SetSessionStatus(session, result.Text ?? "");
+            // 切走了会话: 输入区/副标题显示的是另一条会话的模型, 不能拿这次的结果去改它。
+            if (_chat.Id != session)
+                return;
             if (result.Success)
                 RefreshReasoningEfforts();
             else
@@ -1306,8 +1362,11 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         }
         catch
         {
-            Composer.ModelLabel = previousModel;
-            SessionSubtitle = previousSubtitle;
+            if (_chat.Id == session)
+            {
+                Composer.ModelLabel = previousModel;
+                SessionSubtitle = previousSubtitle;
+            }
             throw;
         }
     }
@@ -1317,18 +1376,20 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     {
         if (string.IsNullOrWhiteSpace(effort))
             return;
+        var session = _chat.Id;
         var previous = Composer.ReasoningLabel;
         Composer.ReasoningLabel = effort;
         try
         {
             var result = await _chat.ExecuteAsync($"/reasoning {effort}");
-            StatusText = result.Text ?? "";
-            if (!result.Success)
+            SetSessionStatus(session, result.Text ?? "");
+            if (!result.Success && _chat.Id == session)
                 Composer.ReasoningLabel = previous;
         }
         catch
         {
-            Composer.ReasoningLabel = previous;
+            if (_chat.Id == session)
+                Composer.ReasoningLabel = previous;
             throw;
         }
     }
@@ -1371,6 +1432,9 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             Workbench.Dispose();
         _activityTimer.Stop();
         _subagentWatch.Stop();
+        if (_pushedMachine is { } pushed)
+            pushed.SubagentsChanged -= OnSubagentsPushed;
+        _pushedMachine = null;
         Subagents.Changed -= SyncSubagentWatch;
         _suggestionCancellation?.Cancel();
         _suggestionCancellation?.Dispose();
@@ -1593,6 +1657,12 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         if (_disposed)
             return;
         var active = _subagentCallsInFlight > 0 || Subagents.LiveCount > 0;
+        if (active)
+        {
+            // 有 subagent 工具调用在飞时, 子树随时会多出一层: 1 秒一次;
+            // 只剩后台运行的孩子时, 只有"还在跑/跑完了"会变: 慢一点问不会丢事, 却少掉大半轮询。
+            _subagentWatch.Interval = TimeSpan.FromSeconds(_subagentCallsInFlight > 0 ? 1 : BackgroundWatchSeconds);
+        }
         if (active == _subagentWatch.IsEnabled)
             return;
         if (active)
@@ -1613,15 +1683,40 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     {
         if (_disposed)
             return;
-        var current = _chat.Fleet.Find(_chat.Machine)?.Sessions.FirstOrDefault(item => item.SessionId == _chat.Id.Value);
+        var machine = _chat.Fleet.Find(_chat.Machine);
+        var current = machine?.Sessions.FirstOrDefault(item => item.SessionId == _chat.Id.Value);
         if (current is not null)
             SessionTitle = current.Title ?? _chat.Id.Value;
         RefreshSessions();
         Subagents.Refresh();
         SyncSubagentWatch();
+        ObserveSubagentPushes(machine);
         _chat.RefreshConnection();
         _ = _editorClientBinding.UpdateAsync(_chat.Fleet.Find(_chat.Machine), _chat.Id.Value, _chat.Header.Cwd ?? Home.Root);
         RefreshPendingDialogs();
+    }
+
+    /**
+     * 订阅宿主推来的"子代理树变了": 有推送就不再靠每秒轮询发现新子代理/收尾。
+     *
+     * 每个连接只挂一次(按实例记): 换机器或重连会给出新的 machine 实例, 旧的那份自然失效。
+     */
+    private void ObserveSubagentPushes(IWorkspaceMachine? machine)
+    {
+        if (machine is null || ReferenceEquals(machine, _pushedMachine))
+            return;
+        if (_pushedMachine is { } previous)
+            previous.SubagentsChanged -= OnSubagentsPushed;
+        _pushedMachine = machine;
+        machine.SubagentsChanged += OnSubagentsPushed;
+    }
+
+    private void OnSubagentsPushed(IWorkspaceMachine machine)
+    {
+        if (_disposed)
+            return;
+        Subagents.Refresh();
+        SyncSubagentWatch();
     }
 
     /** Host broadcasts are authoritative: another client's answer closes this client's outstanding dialog. */
@@ -1742,25 +1837,48 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
+    /**
+     * 跑一条斜杠命令。
+     *
+     * 命令属于**发起它的那条会话**: `/compact` 这类要跑几分钟, 期间用户切到别的会话时,
+     * 结果与"压缩后继续"的提示词都必须仍落回原会话, 不能画进当前会话的转录。
+     */
     private async Task RunCommandAsync(string text)
     {
+        var session = _chat.Id;
         // 手输的 /model 也按本地 GUI 的 provider 定义走, 否则远端会话只能切宿主自己配过的 provider。
         if (ModelCommandArgument(text) is { } model)
         {
             var result = await _chat.SelectModelAsync(LocalModelProfile.For(Home, model, Composer.ReasoningLabel, ModelMetadata, AccountToken));
-            AppendMessage(new MessageViewModel("系统", result.Text ?? "", MessageKind.System, false));
+            ShowCommandResult(session, result.Text ?? "");
             return;
         }
         var execution = await _pluginCoordinator.ExecuteAsync(text);
         if (!execution.Known)
         {
-            await _chat.SendAsync(ExpandMentions(text));
+            await _chat.SendToAsync(session, ExpandMentions(text));
             return;
         }
         if (execution.Text is { Length: > 0 } output)
-            AppendMessage(new MessageViewModel("系统", output, MessageKind.System, false));
+            ShowCommandResult(session, output);
         if (execution.FollowupPrompt is { Length: > 0 } prompt)
-            await _chat.SendAsync(ExpandMentions(prompt));
+            await _chat.SendToAsync(session, ExpandMentions(prompt));
+    }
+
+    /** 命令结果只画回发起它的那条会话: 用户已经切走时它留在原会话里, 不打扰当前会话。 */
+    private void ShowCommandResult(SessionId session, string output)
+    {
+        if (_disposed || _chat.Id != session)
+            return;
+        AppendMessage(new MessageViewModel("系统", output, MessageKind.System, false));
+    }
+
+    /** 同理: 命令的状态栏结果只在它还指着发起命令的那条会话时才写。 */
+    private void SetSessionStatus(SessionId session, string text)
+    {
+        if (_disposed || _chat.Id != session)
+            return;
+        StatusText = text;
     }
 
     /** 把本会话实际的模型元数据登记到宿主(只补元数据, 不改会话的模型选择)。 */
@@ -1881,8 +1999,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _displayTurn = 0;
         _currentDisplayTurn = 0;
         // 上一个进程可能留下未闭合的 compaction/start: 重放它会把界面卡在"正在压缩",
-        // 而那次压缩早已随进程退出。
+        // 而那次压缩早已随进程退出。状态栏的压缩提示同样属于上一条会话, 不能跟着带过来。
         _compactionBusy = false;
+        if (StatusText == CompactingStatus)
+            StatusText = ReadyStatus;
         _openAssistant = null;
         _openReasoning = null;
         Messages.Clear();
@@ -1972,6 +2092,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     /** 点到还没进转录的刻度: 让宿主把它取回来并落到位(与 /timestamp jump 同一条路径)。 */
     public async Task JumpToTimelineAsync(long seq)
     {
+        var session = _chat.Id;
         try
         {
             await _chat.RunAsync($"/timestamp jump #{seq}").ConfigureAwait(true);
@@ -1981,7 +2102,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         }
         catch (Exception error)
         {
-            SetStatus($"跳转失败: {error.Message}");
+            SetSessionStatus(session, $"跳转失败: {error.Message}");
         }
     }
 
@@ -2297,7 +2418,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         foreach (var sessionEvent in events)
             ShrinkGap(sessionEvent.Seq);
         FinishReplay();
-        StatusText = _gaps.Count == 0 ? "准备就绪" : $"会话历史缺 {_gaps.Sum(gap => gap.Count)} 条";
+        StatusText = _gaps.Count == 0 ? ReadyStatus : $"会话历史缺 {_gaps.Sum(gap => gap.Count)} 条";
         // 缺口补回来了就再试一次落检查点: 打开那一刻若正好有一条事件还没到(宿主在打开途中追加),
         // 当次不会存投影, 而缺口随即就被补齐 —— 不给这一次机会的话, 这个会话往后每次都整段重放。
         if (_gaps.Count == 0)
@@ -2611,7 +2732,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         // 自动压缩发生在回合内部: 那种情况忙碌位已经由 turn/start 置上, 结束后不能替回合清掉。
         _compactionBusy = !IsBusy;
         IsBusy = true;
-        StatusText = "正在压缩上下文…";
+        StatusText = CompactingStatus;
         AppendMessage(new MessageViewModel("压缩", "正在压缩上下文，摘要生成可能需要几分钟…", MessageKind.Context, false));
         AddTrace(seq, TraceKind.Context, "压缩开始");
     }
@@ -2625,6 +2746,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     private void EndMaintenance()
     {
+        // 状态栏那句"正在压缩上下文…"必须收回去 —— 自动压缩发生在回合里时忙碌位归回合(_compactionBusy 为 false),
+        // 但它同样已经把状态栏改成了压缩提示, 不收就一直挂到下一次改状态为止。
+        if (StatusText == CompactingStatus)
+            StatusText = ReadyStatus;
         if (!_compactionBusy)
             return;
         _compactionBusy = false;
@@ -2744,8 +2869,15 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 continue;
             claimed.Add(node.Id);
             message.SubagentSessionId = node.Id;
+            // 摘要要遍历整段历史: 只有历史真的长了才重算, 否则目录每刷一次都在主线程重渲染一遍。
+            var nextSeq = Subagents.NextSeqOf(node.Id);
+            if (nextSeq == message.SubagentStreamSeq)
+                continue;
             if (Subagents.FindEvents(node.Id) is { } events)
+            {
                 message.SetSubagentStream(SubagentTranscript.Summarize(events));
+                message.SubagentStreamSeq = nextSeq;
+            }
         }
     }
 

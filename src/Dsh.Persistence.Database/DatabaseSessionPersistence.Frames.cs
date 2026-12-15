@@ -27,16 +27,28 @@ public sealed partial class DatabaseSessionPersistence
             var path = JsonlLayout.LogPath(jsonlRoot, snapshot.Header.Cwd, snapshot.Header.Id, JsonlCompression.Zstd);
             if (!File.Exists(path))
                 path = JsonlLayout.LogPath(jsonlRoot, snapshot.Header.Cwd, snapshot.Header.Id, JsonlCompression.None);
-            // Zstd 日志走帧视图(原样字节); 明文日志没有帧, 退回"读事件 + 同一套切帧规则"。
-            var frames = SessionLogFile.ReadFrames(path)
-                ?? SessionLogFrames.FromEvents(snapshot.Header, snapshot.InheritedEventCount,
-                    SessionLogFile.ReadAllEvents(path, Warn), WriteBatch.MaxPlaintextBytes, PackChunks);
-            InsertLog(frames, generation: 0);
+            InsertJsonlLog(path, new SessionStorageMetadata(snapshot.Header, snapshot.InheritedEventCount), progress);
             imported += 1;
-            progress?.Invoke($"imported \"{snapshot.Header.Id}\": {frames.TotalEventCount} event(s)");
         }
         Warn?.Invoke($"session database: imported {imported} session(s) from {jsonlRoot}");
         return imported;
+    }
+
+    /**
+     * 一份 jsonl 日志的帧视图: Zstd 日志走索引里的原样字节; 明文/没有帧索引的日志没有帧,
+     * 退回"读事件 + 同一套切帧规则"。
+     */
+    private SessionLogFrames ReadJsonlFrames(string path, SessionStorageMetadata stored)
+        => SessionLogFile.ReadFrames(path)
+            ?? SessionLogFrames.FromEvents(stored.Meta, stored.InheritedEventCount,
+                SessionLogFile.ReadAllEvents(path, Warn), WriteBatch.MaxPlaintextBytes, PackChunks);
+
+    /** 把一份 jsonl 日志整份写进库(库里还没有这个会话时用)。 */
+    private void InsertJsonlLog(string path, SessionStorageMetadata stored, Action<string>? progress)
+    {
+        var frames = ReadJsonlFrames(path, stored);
+        InsertLog(frames, generation: 0);
+        progress?.Invoke($"imported \"{stored.Meta.Id}\": {frames.TotalEventCount} event(s)");
     }
 
     /** 把一个会话导出成今天的日志字节(`session.jsonl.zstd`): 头帧 + 全部帧按序写出, 与 JSONL 后端同构。 */

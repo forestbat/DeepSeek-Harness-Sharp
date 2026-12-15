@@ -3,7 +3,7 @@ namespace Dsh.Runtime;
 /**
  * 会话后端的选择: `jsonl`(默认, 现状) 或 `database`(一个中心一个本地库)。
  *
- * 两个后端长期并存、由用户选: 选中 `database` 时由持久化插件在库不存在的那一次从 jsonl 目录自动导入。
+ * 两个后端长期并存、由用户选: 选中 `database` 时, 持久化插件每次启动都把 jsonl 目录同步进库(库里没有的会话导进来, 库里少一段的接上尾巴; 没动过的日志按库里记的账跳过)。
  */
 public sealed record SessionStorageSettings
 {

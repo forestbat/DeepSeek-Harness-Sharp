@@ -42,7 +42,8 @@ public sealed class RemoteHostReaderInitializationTests
 
         await using var transport = await RemoteHostConnector.ConnectAsync(host.Root, Ct);
         var tap = new PushTap();
-        using var peer = JsonRpcChannel.Connect(transport, HostRpcFormatter.CreateJson(EditorProtocolJsonContext.Default), contracts: [new(RpcTargetMetadata.FromShape<IHostPush>(), tap)], methods: tap.Methods());
+        await using var link = await MultiplexedRpcLink.DialAsync(transport, HostRpcFormatter.CreateJson(EditorProtocolJsonContext.Default), contracts: [new(RpcTargetMetadata.FromShape<IHostPush>(), tap)], methods: tap.Methods(), Ct);
+        var peer = link.Channel;
         var gate = delayed!;
         var pending = peer.InvokeAsync(pty ? PtyProtocol.MethodPtyAttach : HostProtocol.MethodSessionSubscribe,
             Parameters(pty, resource, "cancelled-view"), Ct);
@@ -104,7 +105,8 @@ public sealed class RemoteHostReaderInitializationTests
     {
         await using var host = await HarnessHostFixture.CreateAsync("rm", TestContext.Current.CancellationToken);
         await using var transport = await RemoteHostConnector.ConnectAsync(host.Root, Ct);
-        using var peer = JsonRpcChannel.Connect(transport, HostRpcFormatter.CreateJson(EditorProtocolJsonContext.Default));
+        await using var link = await MultiplexedRpcLink.DialAsync(transport, HostRpcFormatter.CreateJson(EditorProtocolJsonContext.Default), [], [], Ct);
+        var peer = link.Channel;
         await Assert.ThrowsAsync<RemoteInvocationException>(() => peer.InvokeAsync(
             pty ? PtyProtocol.MethodPtyAttach : HostProtocol.MethodSessionSubscribe,
             Parameters(pty, "missing-resource", "missing-view"), Ct));
@@ -129,7 +131,8 @@ public sealed class RemoteHostReaderInitializationTests
             resource = (await client.CreateSessionAsync(host.Environment.App.Home.Root, cancellationToken: Ct)).Id;
         await using var transport = await RemoteHostConnector.ConnectAsync(host.Root, Ct);
         var tap = new PushTap();
-        using var peer = JsonRpcChannel.Connect(transport, HostRpcFormatter.CreateJson(EditorProtocolJsonContext.Default), contracts: [new(RpcTargetMetadata.FromShape<IHostPush>(), tap)], methods: tap.Methods());
+        await using var link = await MultiplexedRpcLink.DialAsync(transport, HostRpcFormatter.CreateJson(EditorProtocolJsonContext.Default), contracts: [new(RpcTargetMetadata.FromShape<IHostPush>(), tap)], methods: tap.Methods(), Ct);
+        var peer = link.Channel;
         var subscribe = pty ? PtyProtocol.MethodPtyAttach : HostProtocol.MethodSessionSubscribe;
         var stop = pty ? PtyProtocol.MethodPtyDetach : HostProtocol.MethodSessionUnsubscribe;
         List<Task<JsonElement>> starts = [];
@@ -197,7 +200,8 @@ public sealed class RemoteHostReaderInitializationTests
     {
         await using var host = await HarnessHostFixture.CreateAsync("rv", TestContext.Current.CancellationToken);
         await using var transport = await RemoteHostConnector.ConnectAsync(host.Root, Ct);
-        using var peer = JsonRpcChannel.Connect(transport, HostRpcFormatter.CreateJson(EditorProtocolJsonContext.Default));
+        await using var link = await MultiplexedRpcLink.DialAsync(transport, HostRpcFormatter.CreateJson(EditorProtocolJsonContext.Default), [], [], Ct);
+        var peer = link.Channel;
         var error = await Assert.ThrowsAsync<RemoteMethodNotFoundException>(() => peer.InvokeAsync(
             pty ? PtyProtocol.MethodPtyAttach : HostProtocol.MethodSessionSubscribe, null, Ct));
         Assert.Equal(JsonRpcErrorCode.InvalidParams, (JsonRpcErrorCode)error.ErrorCode);
@@ -234,6 +238,8 @@ public sealed class RemoteHostReaderInitializationTests
         public Task PendingChangedAsync(RemotePendingChange change, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
         public Task SessionsChangedAsync(RemoteSessionChange change, CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public Task SubagentsChangedAsync(RemoteSubagentChange change, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
         public Task NotifyChangedAsync(RemoteNotificationChange change, CancellationToken cancellationToken = default) => Task.CompletedTask;
 

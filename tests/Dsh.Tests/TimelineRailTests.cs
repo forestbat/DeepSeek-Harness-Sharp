@@ -119,6 +119,26 @@ public sealed class TimelineRailTests
         Assert.InRange(top!.Value, -1, 12);
     });
 
+    /** 最下面那个刻度 = 最后一条用户消息: 从开头点它必须真的跳到末尾(与"跳不到第一条"对称)。 */
+    [Fact]
+    public async Task ClickingTheLastTickReachesTheLastUserMessage() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var scene = await ChatScene.CreateAsync();
+        var rail = Rail(scene);
+        scene.Scroll.Offset = new Vector(0, 0);
+        scene.Settle();
+        var last = Assert.IsType<MessageViewModel>(rail.Marks[^1].Message);
+        Assert.False(IsVisible(scene, last), "precondition: 在顶部时最后一条用户消息不在视口里");
+
+        ClickRail(scene, rail, rail.Marks.Count - 1);
+
+        scene.Settle();
+        Assert.True(IsVisible(scene, last),
+            $"点最下面的刻度必须能看到最后一条用户消息 (offset {scene.Scroll.Offset.Y:0}/{scene.Scroll.Extent.Height:0}, "
+            + $"viewport {scene.Scroll.Viewport.Height:0})");
+        Assert.True(scene.Scroll.Offset.Y > 0, "precondition: jumping to the last tick must scroll down");
+    });
+
     /** 刻度之间的空白不是刻度: 点在那里什么都不做, 不能"就近跳到别的消息"。 */
     [Fact]
     public async Task ClickingTheEmptyRailDoesNotJump() => await HeadlessGui.RunAsync(async () =>

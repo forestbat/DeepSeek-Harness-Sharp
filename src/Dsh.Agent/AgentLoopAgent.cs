@@ -227,7 +227,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
             : null;
         Inbox.Splice(resolvedTarget, int.MaxValue, 0, [message], attributions);
         if (wakeup)
-            WakeDriver(wakingAfterAbort);
+            WakeDriver();
     }
 
     public void Followup(UserMessage message) => Send(message, InboxTargets.NextTurn, true);
@@ -381,7 +381,13 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
         }
     }
 
-    private void WakeDriver(bool wakeAfterAbort = false)
+    /**
+     * 叫醒驱动。回合在跑时只记下唤醒请求, 由回合收尾时决定要不要再开一回合。
+     *
+     * 必须记: 一条消息可能落在"本回合最后一次看待办的检查"之后, 回合随即收尾进 idle;
+     * 不记这个请求, 那条消息就永远停在队列里, 界面只能一直显示"已排队"。
+     */
+    private void WakeDriver()
     {
         Phase.Running running;
         TaskCompletionSource done;
@@ -395,7 +401,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
                     case Phase.Maintenance maintenancePhase:
                         maintenancePhase.WakeRequested = true;
                         break;
-                    case Phase.Running runningPhase when wakeAfterAbort && runningPhase.Abort.IsCancellationRequested:
+                    case Phase.Running runningPhase:
                         runningPhase.WakeRequested = true;
                         break;
                 }

@@ -58,9 +58,9 @@ public sealed class GuiHostChatIntegrationTests
             viewModel.Composer.Input = "ordinary local chat";
             await GuiTestEnvironment.PumpAsync(viewModel.SubmitCommand.ExecuteAsync(null));
             await GuiTestEnvironment.WaitForAsync(viewModel.Messages,
-                () => viewModel.Messages.Any(message => message.Kind == MessageKind.User && message.Text.Contains("ordinary local chat", StringComparison.Ordinal)),
+                () => viewModel.Messages.Any(message => message.Kind == MessageKind.User && !message.IsQueued && message.Text.Contains("ordinary local chat", StringComparison.Ordinal)),
                 () => GuiTestEnvironment.DescribeChatState(viewModel));
-            Assert.Single(viewModel.Messages, message => message.Kind == MessageKind.User && message.Text.Contains("ordinary local chat", StringComparison.Ordinal));
+            Assert.Single(viewModel.Messages, message => message.Kind == MessageKind.User && !message.IsQueued && message.Text.Contains("ordinary local chat", StringComparison.Ordinal));
             Assert.Empty(viewModel.Attachments);
             snapshot = await observer.GetSessionSnapshotAsync(id, Ct);
             var user = Assert.Single(snapshot.Events.Select(item => item.Data)
@@ -389,10 +389,12 @@ public sealed class GuiHostChatIntegrationTests
                     await GuiTestEnvironment.PumpAsync(submission);
                 await GuiTestEnvironment.WaitForAsync(viewModel.Messages,
                     () => viewModel.Messages.Any(message => message.Kind == MessageKind.User
+                        && !message.IsQueued
                         && message.Text.Contains("typed through the ordinary composer", StringComparison.Ordinal)),
                     () => GuiTestEnvironment.DescribeChatState(viewModel));
                 var snapshot = await observer.GetSessionSnapshotAsync(viewModel.CurrentSessionId.Value, Ct);
                 Assert.Single(viewModel.Messages, message => message.Kind == MessageKind.User
+                    && !message.IsQueued
                     && message.Text.Contains("typed through the ordinary composer", StringComparison.Ordinal));
                 Assert.Single(snapshot.Events.Select(item => item.Data).OfType<UserMessagePayload>(),
                     user => user.Message.Content.OfType<Dsh.Llm.TextBlock>().Any(block => block.Text == "typed through the ordinary composer"));

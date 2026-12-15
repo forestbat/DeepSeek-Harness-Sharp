@@ -77,6 +77,8 @@ public sealed class RemoteHostAgentTests : IDisposable
             return Task.CompletedTask;
         }
 
+        public Task SubagentsChangedAsync(RemoteSubagentChange change, CancellationToken cancellationToken = default) => Task.CompletedTask;
+
         public Task NotifyChangedAsync(RemoteNotificationChange change, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
         public Task PtyOutputAsync(RemotePtyFrame frame, CancellationToken cancellationToken = default) => Task.CompletedTask;
@@ -138,7 +140,8 @@ public sealed class RemoteHostAgentTests : IDisposable
         await using (var transport = await RemoteHostConnector.ConnectAsync(host.Root, Ct))
         {
             var pushed = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-            using var peer = JsonRpcChannel.Connect(transport, HostRpcFormatter.CreateJson(), new JsonRpcTarget(RpcTargetMetadata.FromShape<IHostPush>(), new SessionsChangedTap(pushed)));
+            await using var link = await MultiplexedRpcLink.DialAsync(transport, HostRpcFormatter.CreateJson(), [new JsonRpcTarget(RpcTargetMetadata.FromShape<IHostPush>(), new SessionsChangedTap(pushed))], [], Ct);
+            var peer = link.Channel;
             var rpc = peer.AttachGenerated<IHostRpc>();
             var agents = peer.AttachGenerated<IAgentRpc>();
             session = await agents.StartAsync(request, Ct);

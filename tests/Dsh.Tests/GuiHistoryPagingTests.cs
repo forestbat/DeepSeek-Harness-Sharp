@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Dsh.Core;
 using Dsh.Fleet;
 using Dsh.Gui.Services;
@@ -5,6 +6,7 @@ using Dsh.Gui.ViewModels;
 using Dsh.Interaction;
 using Dsh.Llm;
 using Dsh.RemoteHost;
+using Dsh.RemoteHost.Client;
 
 namespace Dsh.Tests;
 
@@ -177,6 +179,99 @@ public sealed class GuiHistoryPagingTests
         {
             Directory.Delete(root, recursive: true);
         }
+    }
+
+    /**
+     * 整段历史一批批交给投影之后, 消费完的事件对象不许继续挂在惰性段缓存上。
+     *
+     * 单回合会话专门抓这个: 旧实现按"最后一个 turn/start"切前缀来放回收, 单回合只有一个 turn/start(下标 0),
+     * 于是整份日志一条都放不掉(104 万事件全留着, 每条还挂着解压出来的明文切片)。
+     */
+    [Fact(Timeout = 180000)]
+    public async Task HistoryBatches_ReleasesConsumedEvents_EvenInASingleTurn() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var host = await HarnessHostFixture.CreateAsync("pgh", TestContext.Current.CancellationToken);
+        var session = host.Environment.Agent.Session;
+        var id = session.Id.Value;
+        session.Append(new TurnStartPayload(1));
+        for (var index = 0; index < 400; index += 1)
+            session.Append(new AssistantChunkPayload(1, 1, new StreamChunk.TextDelta(0, $"块 {index}\n")));
+        await FlushAsync(host);
+        var total = session.Seq;
+        var chat = await HostChatSession.OpenAsync(Fleet(host), session.Header.Cwd!, id, Ct, NewCache());
+        try
+        {
+            var weak = ConsumeAllHistoryBatches(chat);
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+
+            Assert.False(weak.IsAlive, "consumed history events must not stay alive in the lazy log");
+            Assert.Equal(total, chat.Events.Count);
+            Assert.Equal("1", chat.LastTurnNumber);
+            var anchor = chat.AnchorFor(total);
+            Assert.Equal(SessionEventTypes.AssistantChunk, anchor.LastEventType);
+            Assert.NotNull(anchor.LastEventTime);
+        }
+        finally
+        {
+            chat.Dispose();
+        }
+    });
+
+    /**
+     * 惰性多段历史整段投影不能只投前几段: 每批消费后释放解码缓存、按回合释放前缀,
+     * 所有回合的用户消息都必须进界面, 之后按需查锚点/回合号仍给出尾部的真实值。
+     */
+    [Fact(Timeout = 180000)]
+    public async Task LazySlices_WholeHistoryIsProjected_EvenAfterReleasingConsumedBatches() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var host = await HarnessHostFixture.CreateAsync("pgl", TestContext.Current.CancellationToken);
+        var session = host.Environment.Agent.Session;
+        var id = session.Id.Value;
+        const int turns = 200;
+        for (var turn = 1; turn <= turns; turn += 1)
+            AppendTurn(session, turn, $"第{turn}轮{new string('·', 40)}");
+        await FlushAsync(host);
+        var total = session.Seq;
+        var chat = await HostChatSession.OpenAsync(Fleet(host), session.Header.Cwd!, id, Ct, NewCache());
+        try
+        {
+            Assert.Null(chat.HistoryIncomplete);
+            var log = Assert.IsAssignableFrom<SessionEventLog>(chat.Events);
+            Assert.True(log.IsPaged, "precondition: the history must be loaded as lazy slices");
+            Assert.Equal(total, log.Count);
+
+            await using (var viewModel = new MainViewModel(host.Environment.App, chat))
+            {
+                await GuiTestEnvironment.WaitForAsync(viewModel.Messages,
+                    () => viewModel.Messages.Count(message => message.Kind == MessageKind.User) == turns,
+                    () => GuiTestEnvironment.DescribeChatState(viewModel));
+                Assert.DoesNotContain("不完整", viewModel.StatusText ?? "", StringComparison.Ordinal);
+                Assert.True(chat.HistoryReleased, "precondition: consumed prefixes must have been released");
+                Assert.Equal(turns.ToString(System.Globalization.CultureInfo.InvariantCulture), chat.LastTurnNumber);
+                var anchor = chat.AnchorFor(total);
+                Assert.Equal(SessionEventTypes.TurnEnd, anchor.LastEventType);
+            }
+        }
+        finally
+        {
+            chat.Dispose();
+        }
+    });
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference ConsumeAllHistoryBatches(HostChatSession chat)
+    {
+        WeakReference? weak = null;
+        var consumed = 0;
+        foreach (var batch in chat.HistoryBatches())
+        {
+            weak ??= new WeakReference(batch[0]);
+            consumed += batch.Count;
+        }
+        Assert.True(consumed > 0, "precondition: the history must yield at least one batch");
+        return weak!;
     }
 
     private static ProjectionSnapshot Snapshot(long nextSeq, long totalEvents) => new()

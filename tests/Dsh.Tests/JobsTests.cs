@@ -109,13 +109,14 @@ public partial class JobsTests : IDisposable
         public AgentOptions Options { get; } = new();
         public List<UserMessage> Injected { get; } = [];
         public List<UserMessage> Followups { get; } = [];
+        public List<UserMessage> Steers { get; } = [];
 
         public void Register() => _agents.Register(this);
         public void Cancel(AgentCancelCause cause, bool keepInbox = false) { }
         public Task WhenIdle() => Task.CompletedTask;
         public void Send(UserMessage message, string target, bool wakeup) { }
         public void Followup(UserMessage message) => Followups.Add(message);
-        public void Steer(UserMessage message) { }
+        public void Steer(UserMessage message) => Steers.Add(message);
         public void Inject(UserMessage message) => Injected.Add(message);
     }
 
@@ -150,8 +151,36 @@ public partial class JobsTests : IDisposable
         });
     }
 
-    private static async Task<JobOutcome> AwaitDone(SubprocessHandle handle)
+    /**
+     * 不依赖外部 shell 的 job: 由测试决定什么时候结束。
+     *
+     * 完成通知的投递路径与"这个 job 干什么活"无关, 所以验证它不该被 bash 能不能跑绑住 ——
+     * 依赖 shell 的用例在没装 WSL/Git Bash 的机器上会整片跳过, 通知路径就永远没有本机证据。
+     */
+    private sealed class DeferredJob(string id, TaskCompletionSource<JobOutcome> done)
     {
+        public string Id => id;
+
+        public void Complete() => done.TrySetResult(new JobOutcome(JobStatus.Completed, "exit code: 0", "deferred output"));
+    }
+
+    private DeferredJob StartDeferredJob(IAgent? owner)
+    {
+        var done = new TaskCompletionSource<JobOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var id = _jobs.Start(new JobStart
+        {
+            Kind = "deferred",
+            Label = "deferred job",
+            Owner = owner,
+            Run = () => new JobHooks(
+                Cancel: _ => done.TrySetResult(new JobOutcome(JobStatus.Killed, "cancelled")),
+                Done: done.Task,
+                ReadOutput: () => "deferred output"),
+        });
+        return new DeferredJob(id, done);
+    }
+
+    private static async Task<JobOutcome> AwaitDone(SubprocessHandle handle)    {
         var outcome = await handle.Done;
         if (outcome.Signal is not null)
             return new JobOutcome(JobStatus.Killed, Detail: $"signal: {outcome.Signal}");
@@ -296,38 +325,68 @@ public partial class JobsTests : IDisposable
             Assert.Contains("unknown job bash-99", TextOf(result));
         }
 
+        /**
+         * 回合在跑时通知排进本回合的下一次请求(Steer): 既不多开一回合, 也不会因为回合刚好收尾而烂在队列里。
+         */
         [Fact(Explicit = true)]
-        public async Task CompletionNotice_InjectsIntoBusyOwner()
+        public async Task CompletionNotice_SteersIntoBusyOwner()
         {
             var agent = _outer.NewAgent(AgentStatus.Running);
-            var id = _outer.StartBashJob(agent, "sleep 0.3; echo done");
-            await _outer._jobs.WaitAsync(id, 5000, agent, TestContext.Current.CancellationToken);
-            WaitFor(() => agent.Injected.Count == 0 && agent.Followups.Count == 0);
+            var job = _outer.StartDeferredJob(agent);
+            job.Complete();
+            WaitFor(() => agent.Steers.Count > 0);
 
-            var unread = _outer.StartBashJob(agent, "echo later");
-            WaitFor(() => agent.Injected.Count > 0);
-            await _outer._jobs.WaitAsync(unread, 5000, agent, TestContext.Current.CancellationToken);
-            var notice = Assert.Single(agent.Injected);
+            var notice = Assert.Single(agent.Steers);
             var text = notice.Content.OfType<TextBlock>().Single().Text;
-            Assert.Contains($"background job {unread}", text);
+            Assert.Contains($"background job {job.Id}", text);
             Assert.Contains("finished [status: completed, exit code: 0]", text);
             var source = Assert.IsType<PluginMessageSource>(notice.Source);
             Assert.Equal("tool-jobs", source.Plugin);
             Assert.Equal(ContextForms.Notice, source.Form);
+            Assert.Empty(agent.Injected);
+            Assert.Empty(agent.Followups);
         }
 
         [Fact(Explicit = true)]
         public async Task CompletionNotice_WakesIdleOwner()
         {
             var agent = _outer.NewAgent();
-            var id = _outer.StartBashJob(agent, "sleep 0.3; echo done");
-            await _outer._jobs.WaitAsync(id, 5000, agent, TestContext.Current.CancellationToken);
-            WaitFor(() => agent.Injected.Count == 0 && agent.Followups.Count == 0);
-
-            var unread = _outer.StartBashJob(agent, "echo later");
+            var job = _outer.StartDeferredJob(agent);
+            job.Complete();
             WaitFor(() => agent.Followups.Count > 0);
-            await _outer._jobs.WaitAsync(unread, 5000, agent, TestContext.Current.CancellationToken);
             Assert.Single(agent.Followups);
+        }
+
+        /** 连续唤醒预算: 停住的会话被叫起若干次之后, 其余通知只入队等下一轮用户消息, 不再自己开回合。 */
+        [Fact(Explicit = true)]
+        public void IdleOwner_StopsWakingAfterTheBudget()
+        {
+            var agent = _outer.NewAgent();
+            for (var index = 0; index < 4; index++)
+            {
+                _outer.StartDeferredJob(agent).Complete();
+                var seen = index;
+                WaitFor(() => agent.Followups.Count + agent.Injected.Count > seen);
+            }
+            Assert.Equal(3, agent.Followups.Count);
+            Assert.Single(agent.Injected);
+        }
+
+        /** 产出方自己把结果交给 owner 时先标已上报: 结算时那条"用 job_output 去读"的通知就不再发。 */
+        [Fact(Explicit = true)]
+        public void MarkReported_SuppressesTheCompletionNotice()
+        {
+            var agent = _outer.NewAgent();
+            var job = _outer.StartDeferredJob(agent);
+            _outer._jobs.MarkReported(job.Id, agent);
+            job.Complete();
+
+            WaitFor(() => _outer._jobs.Get(job.Id, agent).Status == JobStatus.Completed);
+            // 监听器在结算的同一段路径上、状态提交之后才跑: 等它跑完再看有没有发通知。
+            Thread.Sleep(200);
+            Assert.Empty(agent.Followups);
+            Assert.Empty(agent.Steers);
+            Assert.Empty(agent.Injected);
         }
     }
 

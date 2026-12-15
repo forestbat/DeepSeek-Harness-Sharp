@@ -1,5 +1,4 @@
 using System.Reflection;
-using System.Reflection.PortableExecutable;
 using System.Runtime.CompilerServices;
 
 namespace Dsh.Plugins;
@@ -58,9 +57,9 @@ public class PluginHost
             return PluginForm.NativeLibrary;
         try
         {
-            using var input = File.OpenRead(artifactPath);
-            using var image = new PEReader(input);
-            return image.HasMetadata ? PluginForm.ManagedAssembly : PluginForm.NativeLibrary;
+            return PluginLoadContext.InspectPe(artifactPath).HasMetadata
+                ? PluginForm.ManagedAssembly
+                : PluginForm.NativeLibrary;
         }
         catch (BadImageFormatException)
         {
@@ -122,8 +121,20 @@ public class PluginHost
     }
 
     /** 从文件装载托管插件:按类型名读取插件自带的生成清单,不反射遍历插件类型。 */
-    public PluginLoadResult TryLoad(string path) => TryLoad(path, mapManagedFiles: true);
+    public PluginLoadResult TryLoad(string path)
+    {
+        try
+        {
+            return TryLoad(path, mapManagedFiles: true);
+        }
+        catch (PluginLoadContext.StaleMappedAssemblyException)
+        {
+            // CoreCLR's path-keyed PEImage cache can return a prior image after an in-place hot reload; fall back to stream bytes.
+            return TryLoad(path, mapManagedFiles: false);
+        }
+    }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private PluginLoadResult TryLoad(string path, bool mapManagedFiles)
     {
         var fullPath = Path.GetFullPath(path);

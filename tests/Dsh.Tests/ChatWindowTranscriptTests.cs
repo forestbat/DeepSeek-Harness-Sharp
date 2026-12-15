@@ -168,6 +168,44 @@ public sealed class ChatWindowTranscriptTests : IDisposable
         Assert.DoesNotContain("compacting context", frame, StringComparison.Ordinal);
     }
 
+    /**
+     * 命令结果属于发起它的那条会话: /compact 这类要跑几分钟, 期间同一个窗格 `/new` 切走之后,
+     * 结果不能再落进新会话的界面(与 GUI 的"压缩结果串到别的会话"是同一个问题)。
+     */
+    [Fact]
+    public async Task CommandResult_StaysOutOfThePaneSessionTheUserSwitchedAwayFrom()
+    {
+        var (ctx, agent, home) = await CreateAgent();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ctx.Get<CommandsService>(CommandsService.ServiceName)!.Register(new CommandDefinition
+        {
+            Name = "slowcommand",
+            Description = "测试用的慢命令",
+            Handler = async _ =>
+            {
+                started.TrySetResult();
+                await release.Task;
+                return new CommandResult.Success("慢命令结果乙");
+            },
+        });
+        using var chat = new ChatWindow(ctx, agent, home);
+        Type(chat, "/slowcommand");
+        Press(chat, ConsoleKey.Enter);
+        await PumpUntilAsync(chat, _ => started.Task.IsCompleted);
+
+        Type(chat, "/new");
+        Press(chat, ConsoleKey.Enter);
+        var frame = await PumpUntilAsync(chat, text => text.Contains("new session:", StringComparison.Ordinal));
+        Assert.Contains("new session:", frame, StringComparison.Ordinal);
+
+        release.SetResult();
+        await Task.Delay(50, TestContext.Current.CancellationToken);
+        chat.DrainUi();
+
+        Assert.DoesNotContain("慢命令结果乙", DrawFrame(chat), StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task Streamed_Chunks_Then_Final_Message_Not_Duplicated()
     {

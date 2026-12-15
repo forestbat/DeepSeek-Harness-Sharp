@@ -137,6 +137,16 @@ public sealed class LocalJobsService : JobsService
         }
     }
 
+    public override void MarkReported(string id, IAgent? caller = null)
+    {
+        lock (_gate)
+        {
+            var job = Expect(id);
+            AssertAccess(job, caller);
+            job.Reported = true;
+        }
+    }
+
     public override JobKillOutcome Kill(string id, IAgent? caller = null, string? reason = null)
     {
         IAgent? owner;

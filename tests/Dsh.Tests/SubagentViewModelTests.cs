@@ -1,4 +1,5 @@
 using Dsh.Core;
+using Dsh.Gui.Services;
 using Dsh.Gui.ViewModels;
 using Dsh.Llm;
 using Dsh.RemoteHost;
@@ -137,6 +138,140 @@ public sealed class SubagentViewModelTests
         Assert.False(panel.Nodes.Single(node => node.Id == run.Id).IsLive);
         Assert.Equal(0, panel.LiveCount);
         Assert.Equal("0", panel.Badge);
+    });
+
+    /**
+     * 只读子代理视图里的消息必须能展开/收起: 否则工具参数与结果在界面上根本看不到。
+     *
+     * 它以前只画正文/预览, 连折叠按钮都没有 —— 这不是"没刷新", 是模板里根本没给这条交互。
+     */
+    [Fact]
+    public async Task SubagentTranscriptMessages_CanBeFoldedAndExpanded() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateAsync();
+        var store = environment.App.Ctx.Get<SessionStore>(SessionStore.ServiceName)!;
+        var parent = environment.Agent.Id;
+        SubagentTestData.AddChild(store, parent, "foldable", createdAt: 1, withToolCall: true);
+
+        using var panel = new SubagentPanelViewModel(await environment.OpenChatAsync());
+        panel.SetRoot(parent);
+        await panel.RefreshAsync();
+        await panel.OpenCommand.ExecuteAsync(panel.Nodes[0]);
+
+        var tool = Assert.Single(panel.Viewing!.Messages, message => message.Kind == MessageKind.Tool);
+        Assert.True(tool.IsFoldable);
+        // 工具卡片默认收起, 只显示一行预览; 展开之后命令与结果才出现。
+        Assert.False(tool.IsExpanded);
+        Assert.True(tool.ShowPreview);
+        Assert.False(tool.ShowToolArguments);
+
+        tool.ToggleFoldCommand.Execute(null);
+        Assert.True(tool.IsExpanded);
+        Assert.True(tool.ShowToolArguments);
+        Assert.False(tool.ShowPreview);
+
+        // 结果在只读转录里是独立一条(与主会话的"结果挂到工具卡片"不同), 它自己也要能展开。
+        var result = Assert.Single(panel.Viewing.Messages, message => message.Kind == MessageKind.Result);
+        Assert.True(result.IsFoldable);
+        Assert.False(result.IsExpanded);
+        result.ToggleFoldCommand.Execute(null);
+        Assert.True(result.IsExpanded);
+        Assert.Contains("child-out", result.Text);
+
+        tool.ToggleFoldCommand.Execute(null);
+        Assert.False(tool.IsExpanded);
+        Assert.True(tool.ShowPreview);
+    });
+
+    /**
+     * 子代理转录的投影缓存: 第一次打开时写、之后从缓存还原, 且还原出来的内容与新鲜重放一致。
+     *
+     * 这条缓存与主会话那份是两个文件(只读视图只存消息): 混用会把主会话的轨迹/统计顶掉。
+     */
+    [Fact]
+    public async Task SubagentTranscript_UsesItsOwnProjectionCache_AndRestoresTheSameMessages()
+        => await HeadlessGui.RunAsync(async () =>
+        {
+            await using var environment = await GuiTestEnvironment.CreateAsync();
+            var store = environment.App.Ctx.Get<SessionStore>(SessionStore.ServiceName)!;
+            var parent = environment.Agent.Id;
+            var child = SubagentTestData.AddChild(store, parent, "cached", createdAt: 1, withToolCall: true);
+
+            var texts = new List<IReadOnlyList<string>>();
+            var cache = ProjectionCache.ForHome(environment.App.Home.Root);
+            for (var round = 0; round < 3; round++)
+            {
+                using var panel = new SubagentPanelViewModel(await environment.OpenChatAsync(parent, cache));
+                panel.SetRoot(parent);
+                await panel.RefreshAsync();
+                await panel.OpenCommand.ExecuteAsync(panel.Nodes[0]);
+                texts.Add([.. panel.Viewing!.Messages.Select(message => $"{message.Kind}:{message.Text}")]);
+                panel.CloseCommand.Execute(null);
+            }
+
+            Assert.True(File.Exists(cache.PathFor(MachineSpec.LocalName, child.Id.Value, "subagent")));
+            Assert.False(File.Exists(cache.PathFor(MachineSpec.LocalName, child.Id.Value)));
+            // 新鲜重放(第一轮) 与 缓存还原(第二/三轮) 必须一致。
+            Assert.Equal(texts[0], texts[1]);
+            Assert.Equal(texts[0], texts[2]);
+            Assert.Contains(texts[0], text => text.Contains("child-out"));
+        });
+
+    /**
+     * 只落过盘、内存里已经没有的子会话(宿主重启之后就是这个状态)仍要出现在树里。
+     *
+     * 树是用户唯一能回答"这个会话以前跑过哪些子代理"的地方: 重启就整棵消失, 等于把那段工作记录抹掉。
+     */
+    /**
+     * 宿主把子代理树的变化推给客户端(整条线协议): 界面据此刷新, 不必每秒问一次。
+     *
+     * 用真实宿主 + 独立连接的客户端: 这条路径的关键正是"推送能穿过线协议", 在进程内直接发通知测不出来。
+     */
+    [Fact]
+    public async Task Host_PushesSubagentTreeChanges()
+    {
+        await using var host = await HarnessHostFixture.CreateAsync("sub", TestContext.Current.CancellationToken);
+        var client = await host.ConnectAsync("subagent-push", TestContext.Current.CancellationToken);
+        var changes = client.SubagentChangesAsync(TestContext.Current.CancellationToken);
+        var runtime = host.Environment.App.Ctx.Get<SubagentRuntime>(SubagentRuntime.ServiceName)!;
+        var parent = (AgentLoopAgent)host.Environment.Agent;
+
+        var run = await runtime.StartAsync("spawn", new SubagentStartRequest
+        {
+            Parent = parent,
+            Label = "pushes",
+            Prompt = [new TextBlock("payload")],
+            Signal = TestContext.Current.CancellationToken,
+        });
+        var started = await RemoteHostMultiClientTests.NextAsync(changes, change => change.ChildSession == run.Id.Value);
+        Assert.True(started.Live);
+        Assert.Equal(parent.Id.Value, started.ParentSession);
+
+        await run.DisposeAsync();
+        var ended = await RemoteHostMultiClientTests.NextAsync(changes, change => change.ChildSession == run.Id.Value);
+        Assert.False(ended.Live);
+    }
+
+    [Fact]
+    public async Task Tree_ListsSubagentsThatOnlyLiveOnDisk() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateAsync();
+        var store = environment.App.Ctx.Get<SessionStore>(SessionStore.ServiceName)!;
+        var parent = environment.Agent.Id;
+        var child = SubagentTestData.AddChild(store, parent, "archived", createdAt: 1, withToolCall: true);
+        await store.Flush(child);
+        store.Release(child.Id);
+        var persistence = environment.App.Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName)!;
+        Assert.Contains(persistence.List(), snapshot => snapshot.Header.Id == child.Id);
+
+        using var panel = new SubagentPanelViewModel(await environment.OpenChatAsync());
+        panel.SetRoot(parent);
+        await panel.RefreshAsync();
+
+        var node = Assert.Single(panel.Nodes, candidate => candidate.Id == child.Id);
+        Assert.Equal("archived", node.DisplayName);
+        Assert.False(node.IsLive);
+        Assert.Equal(0, panel.LiveCount);
     });
 
     [Fact]

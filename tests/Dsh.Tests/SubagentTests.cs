@@ -949,6 +949,73 @@ public class SubagentTests
     }
 
 
+    /**
+     * 后台子代理接上 job 控制器时, 结果只投一次: 子代理自己把正文投回父会话, job 的完成通知就不该再来一遍,
+     * 否则父会话要为一个已经拿到的结果多跑一个回合。
+     */
+    [Fact]
+    public async Task BackgroundSubagent_PostsItsResultOnceEvenWithJobsAttached()
+    {
+        using var fixture = new SubagentFixture(
+        [
+            _ => ToolCallAnswer("call-bg-3", "subagent", """{"description":"report task","prompt":"produce a report","run_in_background":true}"""),
+            _ => TextAnswer("the background report"),
+            _ => TextAnswer("parent continued after the notice"),
+            _ => TextAnswer("parent should not have been woken twice"),
+        ]);
+        _ = new Dsh.Jobs.LocalJobsService(fixture.Ctx);
+        using var toolJobs = Dsh.Jobs.ToolJobs.Register(fixture.Ctx, new Dsh.Jobs.ToolJobsConfig());
+        var parent = await fixture.CreateParent("session-parent-single-notice");
+
+        parent.Followup(MessageFactory.CreateUserText("start"));
+        await parent.WhenIdle();
+        await WaitForBackgroundNotice(parent);
+        await parent.WhenIdle().WaitAsync(RunCompletionTimeout, TestContext.Current.CancellationToken);
+
+        var notices = parent.Session.SnapshotEvents()
+            .Select(sessionEvent => sessionEvent.Data)
+            .OfType<UserMessagePayload>()
+            .Where(payload => BackgroundResultNotice.IsNotice(payload.Message))
+            .ToList();
+        var notice = Assert.Single(notices);
+        Assert.Contains("the background report", string.Concat(notice.Message.Content.OfType<TextBlock>().Select(block => block.Text)));
+        // job 已经有了自己的可见性/停止入口, 通知里不需要再教父会话去 job_output。
+        Assert.DoesNotContain(
+            parent.Session.SnapshotEvents().Select(sessionEvent => sessionEvent.Data).OfType<UserMessagePayload>(),
+            payload => string.Concat(payload.Message.Content.OfType<TextBlock>().Select(block => block.Text)).Contains("job_output"));
+        // 父会话的两次请求(工具调用那一步 + 结果那一步)、子代理一次、通知带来的一回合: 再多一次就是重复投递。
+        Assert.Equal(4, fixture.Adapter.Requests.Count);
+    }
+
+    /**
+     * "树变了"要按**全局**通知发出来: 宿主在它上面挂推送, 界面据此刷新, 不必每秒轮询。
+     *
+     * 与 Start/End 通知的区别就在这里 —— 那两个只发父会话的 scope, 站在宿主那边的观察者收不到。
+     */
+    [Fact]
+    public async Task TreeChanges_AreAnnouncedGlobally()
+    {
+        using var fixture = new SubagentFixture([_ => TextAnswer("done")]);
+        var changes = CollectEvents<SubagentTreeChangedNotification, (string Parent, string Child, bool Live)>(
+            fixture.Ctx, notification =>
+                (notification.ParentSession.Value, notification.ChildSession.Value, notification.Live));
+
+        var run = await fixture.Subagents.StartAsync("spawn", new SubagentStartRequest
+        {
+            Parent = await fixture.CreateParent("session-parent-tree-changes"),
+            Label = "announced",
+            Prompt = [new TextBlock("work")],
+            Signal = TestContext.Current.CancellationToken,
+        });
+        var result = await run.Result.WaitAsync(RunCompletionTimeout, TestContext.Current.CancellationToken);
+        Assert.Equal(SubagentStopReason.Completed, result.StopReason);
+        await run.DisposeAsync();
+
+        Assert.Equal(2, changes.Count);
+        Assert.Equal(("session-parent-tree-changes", run.Id.Value, true), changes[0]);
+        Assert.Equal((run.Id.Value, false), (changes[1].Child, changes[1].Live));
+    }
+
     /** 清箱时后台结果通知必须留下: 它往往在按停之后才到, 或在按停之前刚排进队列。 */
     [Fact]
     public void Cancel_KeepsBackgroundResultNoticesButDropsPendingPrompts()

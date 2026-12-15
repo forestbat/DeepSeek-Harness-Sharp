@@ -1,7 +1,6 @@
 using StreamJsonRpc;
 using System.Security.Cryptography;
 using System.Text;
-using Dsh.Core;
 using Dsh.Ide.Bridge;
 using Dsh.RemoteHost.Rpc;
 using Dsh.RemoteHost.Share;
@@ -22,7 +21,7 @@ public sealed record RemoteHostServerOptions(
     string? Token = null,
     IReadOnlyList<string>? HiddenCapabilities = null,
     int? SnapshotPageBytes = null,
-    /** 让客户端请求宿主退出(重启宿主用); 为 null 表示这个宿主不提供该动作。 */
+    // 让客户端请求宿主退出(重启宿主用); 为 null 表示这个宿主不提供该动作。
     Action? RequestShutdown = null);
 
 /**
@@ -43,7 +42,7 @@ public sealed class RemoteHostServer(
     private readonly RemoteHostServerOptions _options = options;
     private long _connectionSequence;
 
-    private string? Token => options.Token;
+    private string? Token => _options.Token;
 
     private bool RequiresToken => Token is not null;
 
@@ -56,19 +55,16 @@ public sealed class RemoteHostServer(
      */
     private int PageBudget(int requested)
     {
-        var host = options.SnapshotPageBytes is > 0 and var limit ? limit : 0;
+        var host = _options.SnapshotPageBytes is > 0 and var limit ? limit : 0;
         if (requested <= 0)
             return host;
         return host > 0 ? Math.Min(requested, host) : requested;
     }
 
-    /** Capabilities describe the services this backend actually supplies, not protocol knowledge. */
-    private readonly IReadOnlyList<string> _capabilities = Hidden(CapabilitiesOf(backend, options), options.HiddenCapabilities);
-
     private static IReadOnlyList<string> Hidden(IReadOnlyList<string> capabilities, IReadOnlyList<string>? hidden)
         => hidden is not { Count: > 0 } ? capabilities : [.. capabilities.Where(capability => !hidden.Contains(capability, StringComparer.Ordinal))];
 
-    private IReadOnlyList<string> Capabilities => _capabilities;
+    private IReadOnlyList<string> Capabilities => field ??= Hidden(CapabilitiesOf(_backend, _options), _options.HiddenCapabilities);
 
     private static IReadOnlyList<string> CapabilitiesOf(IRemoteHostBackend? backend, RemoteHostServerOptions options)
     {
@@ -179,7 +175,7 @@ public sealed class RemoteHostServer(
         private IHostPush? _push;
         private MultiplexedRpcLink? _link;
         private IReadOnlyList<string> _capabilities = server.Capabilities;
-    
+
         private PendingResolver Resolver => new(_clientName ?? id, id);
 
         /** Chunked uploads started on this connection; discarded when it ends. */
@@ -397,8 +393,10 @@ public sealed class RemoteHostServer(
 
         public async Task<HostInfo> InfoAsync(CancellationToken cancellationToken)
             => server._backend is { } backend
-                ? (await backend.InfoAsync(cancellationToken).ConfigureAwait(false)) with { Capabilities = server.Capabilities }
-                : server.StaticInfo();
+                // 用**本连接**的能力: 有的能力只在特定传输上有(字节走多路复用通道), Hello 报的就是它;
+                // 这里若回服务端的通用能力, 同一连接问两次会得到两个答案。
+                ? (await backend.InfoAsync(cancellationToken).ConfigureAwait(false)) with { Capabilities = _capabilities }
+                : server.StaticInfo() with { Capabilities = _capabilities };
 
         public async Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken)
         {
@@ -629,6 +627,7 @@ public sealed class RemoteHostServer(
             {
                 (HostProtocol.NotificationPendingChanged, { } push) => push.PendingChangedAsync(Deserialize(notification, HostProtocolJsonContext.Default.RemotePendingChange)),
                 (HostProtocol.NotificationSessionsChanged, { } push) => push.SessionsChangedAsync(Deserialize(notification, HostProtocolJsonContext.Default.RemoteSessionChange)),
+                (HostProtocol.NotificationSubagentsChanged, { } push) => push.SubagentsChangedAsync(Deserialize(notification, HostProtocolJsonContext.Default.RemoteSubagentChange)),
                 (NotificationsProtocol.NotificationNotifyChanged, { } push) => push.NotifyChangedAsync(Deserialize(notification, NotificationsProtocolJsonContext.Default.RemoteNotificationChange)),
                 _ => Task.CompletedTask,
             };

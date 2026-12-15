@@ -599,9 +599,9 @@ public sealed class EditorBridgeTests
         public ValueTask DisposeAsync() => new(_dispose ??= DisposeCoreAsync());
         private async Task DisposeCoreAsync() { await Client.DisposeAsync(); await transport.DisposeAsync(); }
     }
-    private sealed class RawConnection(TcpClient client, TcpClient serverClient, Task serve, JsonRpcChannel? peer) : IAsyncDisposable
+    private sealed class RawConnection(TcpClient client, TcpClient serverClient, Task serve, MultiplexedRpcLink? link) : IAsyncDisposable
     {
-        public JsonRpcChannel Peer => peer ?? throw new InvalidOperationException();
+        public JsonRpcChannel Peer => link?.Channel ?? throw new InvalidOperationException();
         public Stream Stream => client.GetStream();
         public static async Task<RawConnection> CreateAsync(RemoteHostServer server, CancellationToken cancellationToken, bool createPeer = true)
         {
@@ -612,12 +612,14 @@ public sealed class EditorBridgeTests
             await client.ConnectAsync((IPEndPoint)listener.LocalEndpoint, cancellationToken);
             var serverClient = await accept;
             var serve = server.ServeAsync(serverClient.GetStream(), cancellationToken);
-            var peer = createPeer ? JsonRpcChannel.Connect(client.GetStream(), HostRpcFormatter.CreateJson(EditorProtocolJsonContext.Default)) : null;
-            return new RawConnection(client, serverClient, serve, peer);
+            var link = createPeer
+                ? await MultiplexedRpcLink.DialAsync(client.GetStream(), HostRpcFormatter.CreateJson(EditorProtocolJsonContext.Default), [], [], cancellationToken)
+                : null;
+            return new RawConnection(client, serverClient, serve, link);
         }
         public async ValueTask DisposeAsync()
         {
-            if (peer is not null) peer.Dispose();
+            if (link is not null) await link.DisposeAsync();
             client.Dispose();
             await serve.WaitAsync(Ct);
             serverClient.Dispose();

@@ -41,6 +41,9 @@ public sealed record RemoteSessionSnapshotRequest(string SessionId, long FromEve
  * LogLength / LogRevision 是这份日志的**修订标识**(已落盘字节数 + 文件的长度/时间戳戳记),
  * 客户端据此判定自己手里的投影缓存还对不对得上: 日志只追加, 长度不会变小; 回退会把日志截短,
  * 于是长度变小或戳记变化都让缓存自然失效。旧宿主不给这两个字段(0 / 空), 客户端就永远不命中。
+ *
+ * InheritedEventCount 是日志开头那段**继承自父会话**的事件条数(fork / 续接出来的子会话):
+ * 只读的子会话视图据此跳过父会话历史, 不然子会话转录里会混进父会话的内容。旧宿主给 0, 即"整段都是自有"。
  */
 public sealed record RemoteSessionSnapshot(
     SessionHeader Header,
@@ -48,7 +51,8 @@ public sealed record RemoteSessionSnapshot(
     long TotalEventCount,
     string? ApprovalPolicy = null,
     long LogLength = 0,
-    string LogRevision = "");
+    string LogRevision = "",
+    long InheritedEventCount = 0);
 
 /**
  * 日志字节切片请求: 从 FromEvent 起最多 MaxEvents 条事件的**压缩字节**。
@@ -461,6 +465,13 @@ public sealed record RemoteSessionPolicyRequest(string SessionId, string Policy)
 public sealed record RemoteTimelineEntry(long Seq, long Time, string Preview);
 
 public sealed record RemoteSubagentInfo(string SessionId, string? Parent, int Depth, string Mode, string? Label, bool HasChildren, bool IsLive, long CreatedAt);
+
+/**
+ * 子代理树的一次变化: 哪个父会话下面的哪个子会话开跑/收尾。
+ *
+ * 只带身份不带内容 —— 客户端要的是"该刷新了", 具体列表仍按整份子树去问宿主。
+ */
+public sealed record RemoteSubagentChange(string ParentSession, string ChildSession, bool Live);
 
 /** 会话全文检索的一次请求: 宿主在自己的索引上查, 客户端不必打开会话库。 */
 public sealed record RemoteSessionSearchRequest(string Query, int Limit);
