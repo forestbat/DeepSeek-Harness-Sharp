@@ -3,7 +3,6 @@ using System.Text.Json;
 
 namespace Dsh.Llm.DeepSeek;
 
-/** 端点 `GET /models` 声明的一个模型: 能力全部以服务端为准, 不在本地抄一份。 */
 public sealed record DeepSeekListedModel(
     string Id,
     string? Name = null,
@@ -11,11 +10,12 @@ public sealed record DeepSeekListedModel(
     int? MaxOutputTokens = null,
     IReadOnlyList<string>? InputModalities = null,
     IReadOnlyList<string>? Efforts = null,
-    string? DefaultEffort = null);
+    string? DefaultEffort = null,
+    string? SystemPromptUpdate = null,
+    string? ToolUpdate = null);
 
 /**
- * DeepSeek 端点模型清单: 账号令牌与 API Key 都要向 `/models` 问, 服务端下发的才是这个凭据当前能用的模型。
- * 拉取在后台进行, 失败保留上一份清单(还没拿到过就是空), 冷却窗口内合并重复请求。
+ * Queries GET /models for the active credential and decodes endpoint-declared model capabilities.
  */
 public sealed class DeepSeekModelListing
 {
@@ -24,35 +24,40 @@ public sealed class DeepSeekModelListing
     private readonly Func<CancellationToken, Task<LlmCredential>> _resolveCredential;
     private readonly string _listingUrl;
     private readonly HttpClient _http;
+    private readonly string _userAgent;
     private readonly BackgroundRefreshGate _gate = new(RefreshCooldown);
     private readonly ConcurrentDictionary<string, DeepSeekListedModel> _byId = new(StringComparer.Ordinal);
     private volatile IReadOnlyList<DeepSeekListedModel> _entries = [];
 
-    public DeepSeekModelListing(string baseUrl, Func<CancellationToken, Task<LlmCredential>> resolveCredential, HttpClient http)
+    public DeepSeekModelListing(
+        string baseUrl,
+        Func<CancellationToken, Task<LlmCredential>> resolveCredential,
+        HttpClient http,
+        string? userAgent = null)
     {
-        _listingUrl = $"{new Uri(baseUrl).GetLeftPart(UriPartial.Authority)}/models";
+        _listingUrl = MessagesApi.ListingUrl(baseUrl);
         _resolveCredential = resolveCredential;
         _http = http;
+        _userAgent = userAgent ?? AppIdentity.Default.UserAgent;
     }
 
-    /** 已知清单(无网络): 清单已到位, 因此不会再向端点拉取。 */
+    /** Preset listing for deterministic unit tests and fixed configurations without network discovery. */
     public DeepSeekModelListing(IReadOnlyList<DeepSeekListedModel> entries)
     {
         _listingUrl = "";
         _resolveCredential = _ => throw new InvalidOperationException("a preset model listing has no endpoint to query");
         _http = new HttpClient();
+        _userAgent = AppIdentity.Default.UserAgent;
         foreach (var entry in entries)
             _byId[entry.Id] = entry;
         _entries = entries;
     }
 
-    /** 端点声明的完整条目; 还没拉到时为空。 */
     public IReadOnlyList<DeepSeekListedModel> Entries => _entries;
 
     public DeepSeekListedModel? Find(string model)
         => _byId.TryGetValue(model, out var listed) ? listed : null;
 
-    /** 清单没拿到时补一次后台拉取(冷却窗口内合并): 端点抖动过之后不必重启进程就能恢复。 */
     public void RequestRefresh()
     {
         if (_entries.Count > 0 || !_gate.TryBegin())
@@ -78,7 +83,7 @@ public sealed class DeepSeekModelListing
         var credential = await _resolveCredential(cancellationToken).ConfigureAwait(false);
         using var request = new HttpRequestMessage(HttpMethod.Get, _listingUrl);
         credential.Apply(request);
-        request.Headers.TryAddWithoutValidation("user-agent", AppIdentity.Default.UserAgent);
+        request.Headers.TryAddWithoutValidation("user-agent", _userAgent);
         using var response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
@@ -89,23 +94,33 @@ public sealed class DeepSeekModelListing
             _entries = entries;
     }
 
-    /** 逐条目解码: 缺 id 或重复的跳过, 其余字段缺省即未知(不猜)。 */
     public static IReadOnlyList<DeepSeekListedModel> Parse(string json)
     {
         using var document = JsonDocument.Parse(json);
         if (document.RootElement.ValueKind != JsonValueKind.Object
             || !document.RootElement.TryGetProperty("data", out var data)
             || data.ValueKind != JsonValueKind.Array)
+        {
             return [];
+        }
+
         var entries = new List<DeepSeekListedModel>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var entry in data.EnumerateArray())
         {
             if (entry.ValueKind != JsonValueKind.Object || String(entry, "id") is not { Length: > 0 } id || !seen.Add(id))
                 continue;
+
             var effort = entry.TryGetProperty("effort", out var effortElement) && effortElement.ValueKind == JsonValueKind.Object
                 ? effortElement
                 : default;
+            var messagesCap = entry.TryGetProperty("api_capabilities", out var caps)
+                && caps.ValueKind == JsonValueKind.Object
+                && caps.TryGetProperty("anthropic_messages", out var messages)
+                && messages.ValueKind == JsonValueKind.Object
+                    ? messages
+                    : default;
+
             entries.Add(new DeepSeekListedModel(
                 id,
                 String(entry, "name"),
@@ -113,7 +128,9 @@ public sealed class DeepSeekModelListing
                 Int(entry, "max_output_tokens"),
                 Strings(entry, "input_modalities"),
                 effort.ValueKind == JsonValueKind.Object ? Strings(effort, "supported_levels") : null,
-                effort.ValueKind == JsonValueKind.Object ? String(effort, "default_level") : null));
+                effort.ValueKind == JsonValueKind.Object ? String(effort, "default_level") : null,
+                messagesCap.ValueKind == JsonValueKind.Object ? String(messagesCap, "system_prompt_update") : null,
+                messagesCap.ValueKind == JsonValueKind.Object ? String(messagesCap, "tool_update") : null));
         }
         return entries;
     }
