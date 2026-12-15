@@ -11,9 +11,6 @@ namespace Dsh.RemoteHost;
  */
 public sealed class HostSessionRegistry : IAsyncDisposable
 {
-    private const int AtomicFileRetries = 3;
-    private static readonly TimeSpan AtomicFileRetryDelay = TimeSpan.FromMilliseconds(10);
-
     private readonly Lock _gate = new();
     private readonly HostBroadcast _broadcast = new();
     private readonly OrderedDictionary<string, HostSessionRegistration> _entries = new(StringComparer.Ordinal);
@@ -65,7 +62,7 @@ public sealed class HostSessionRegistry : IAsyncDisposable
             return _entries.TryGetValue(sessionId, out var record) ? record.AgentLaunch : null;
     }
 
-    /** Re-registration preserves the original creation time and identity fields from the new registration. */
+    /** Re-registration preserves the original creation time, identity fields, and completion/read state. */
     public void Register(RemoteSessionSummary record, HostAgentLaunch? agentLaunch = null)
     {
         lock (_gate)
@@ -73,12 +70,26 @@ public sealed class HostSessionRegistry : IAsyncDisposable
             var registration = HostSessionRegistration.From(record);
             if (_entries.TryGetValue(record.SessionId, out var existing))
             {
-                registration = registration with { CreatedAt = existing.CreatedAt, AgentLaunch = agentLaunch ?? existing.AgentLaunch };
+                var completedTurn = Math.Max(registration.CompletedTurn, existing.CompletedTurn);
+                var lastFailed = registration.CompletedTurn > existing.CompletedTurn
+                    ? registration.LastCompletionFailed
+                    : existing.LastCompletionFailed;
+                registration = registration with
+                {
+                    CreatedAt = existing.CreatedAt,
+                    AgentLaunch = agentLaunch ?? existing.AgentLaunch,
+                    CompletedTurn = completedTurn,
+                    LastCompletionFailed = lastFailed,
+                    ReadTurn = Math.Max(registration.ReadTurn, existing.ReadTurn),
+                    ManualUnread = existing.ManualUnread,
+                };
                 if (registration == existing)
                     return;
             }
             else
+            {
                 registration = registration with { AgentLaunch = agentLaunch };
+            }
             _entries[record.SessionId] = registration;
             Publish(registration, existing?.Status);
             _saveRequests.Writer.TryWrite(true);
@@ -96,6 +107,34 @@ public sealed class HostSessionRegistry : IAsyncDisposable
 
     public void Touch(string sessionId, long time)
         => Update(sessionId, record => time > record.LastActivityAt ? record with { LastActivityAt = time } : record);
+
+    public void RecordTurnCompleted(string sessionId, bool failed)
+        => Update(sessionId, record => record with
+        {
+            CompletedTurn = record.CompletedTurn + 1,
+            LastCompletionFailed = failed,
+        });
+
+    public RemoteSessionSummary SetReadState(string sessionId, int? acknowledgeThroughTurn, bool? manualUnread)
+    {
+        lock (_gate)
+        {
+            if (!_entries.TryGetValue(sessionId, out var before))
+                throw new InvalidOperationException($"unknown session: {sessionId}");
+            var readTurn = acknowledgeThroughTurn is { } through
+                ? Math.Max(before.ReadTurn, Math.Min(through, before.CompletedTurn))
+                : before.ReadTurn;
+            var unread = manualUnread ?? (acknowledgeThroughTurn is not null ? false : before.ManualUnread);
+            var after = before with { ReadTurn = readTurn, ManualUnread = unread };
+            if (after != before)
+            {
+                _entries[sessionId] = after;
+                Publish(after, before.Status);
+                _saveRequests.Writer.TryWrite(true);
+            }
+            return Project(after);
+        }
+    }
 
     public void MarkExited(string sessionId, int? exitCode)
     {
@@ -185,7 +224,13 @@ public sealed class HostSessionRegistry : IAsyncDisposable
         var pending = _pending.CountFor(record.SessionId);
         var status = record.Status != HostSessionStatuses.Exited && pending > 0 ? HostSessionStatuses.WaitingForUser : record.Status;
         return new RemoteSessionSummary(record.SessionId, record.Kind, record.AgentKind, record.ProjectPath, record.Title,
-            status, record.CreatedAt, record.LastActivityAt, pending, record.ExitCode);
+            status, record.CreatedAt, record.LastActivityAt, pending, record.ExitCode)
+        {
+            CompletedTurn = record.CompletedTurn,
+            LastCompletionFailed = record.LastCompletionFailed,
+            ReadTurn = record.ReadTurn,
+            ManualUnread = record.ManualUnread,
+        };
     }
 
     private async Task SaveLoopAsync()
@@ -203,25 +248,8 @@ public sealed class HostSessionRegistry : IAsyncDisposable
             IReadOnlyList<HostSessionRegistration> records;
             lock (_gate)
                 records = [.. _entries.Values];
-            var json = JsonSerializer.Serialize(records, HostSessionRegistryJsonContext.Default.IReadOnlyListHostSessionRegistration);
-            OwnerOnlyFiles.EnsureDirectory(Path.GetDirectoryName(_storePath)!);
-            var temporary = $"{_storePath}.{Guid.NewGuid():N}.tmp";
-            OwnerOnlyFiles.Write(temporary, json);
-            for (var attempt = 1; ; attempt++)
-            {
-                try
-                {
-                    if (File.Exists(_storePath))
-                        File.Replace(temporary, _storePath, null);
-                    else
-                        File.Move(temporary, _storePath);
-                    break;
-                }
-                catch (IOException) when (attempt < AtomicFileRetries)
-                {
-                    await Task.Delay(AtomicFileRetryDelay).ConfigureAwait(false);
-                }
-            }
+            var json = JsonSerializer.SerializeToUtf8Bytes(records, HostSessionRegistryJsonContext.Default.IReadOnlyListHostSessionRegistration);
+            OwnerOnlyFiles.WriteAtomic(_storePath, json);
         }
         finally
         {
@@ -246,15 +274,38 @@ public sealed record HostAgentLaunch(
 
 /** Persisted facts only: no pending count, waiting projection, or client deletion marker. */
 internal sealed record HostSessionRegistration(
-    string SessionId, string Kind, string? AgentKind, string? ProjectPath, string? Title,
-    string Status, long CreatedAt, long LastActivityAt, int? ExitCode, HostAgentLaunch? AgentLaunch = null)
+    string SessionId,
+    string Kind,
+    string? AgentKind,
+    string? ProjectPath,
+    string? Title,
+    string Status,
+    long CreatedAt,
+    long LastActivityAt,
+    int? ExitCode,
+    HostAgentLaunch? AgentLaunch = null,
+    int CompletedTurn = 0,
+    bool LastCompletionFailed = false,
+    int ReadTurn = 0,
+    bool ManualUnread = false)
 {
     public static HostSessionRegistration From(RemoteSessionSummary record)
-        => new(record.SessionId, record.Kind ?? HostSessionKinds.Harness, record.AgentKind, record.ProjectPath, record.Title,
+        => new(
+            record.SessionId,
+            record.Kind ?? HostSessionKinds.Harness,
+            record.AgentKind,
+            record.ProjectPath,
+            record.Title,
             record.Status == HostSessionStatuses.WaitingForUser ? HostSessionStatuses.Running : record.Status,
-            record.CreatedAt, record.LastActivityAt, record.ExitCode);
+            record.CreatedAt,
+            record.LastActivityAt,
+            record.ExitCode,
+            null,
+            record.CompletedTurn,
+            record.LastCompletionFailed,
+            record.ReadTurn,
+            record.ManualUnread);
 }
 
 [JsonSerializable(typeof(IReadOnlyList<HostSessionRegistration>))]
 internal partial class HostSessionRegistryJsonContext : JsonSerializerContext;
-

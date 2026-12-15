@@ -110,18 +110,26 @@ internal sealed class AcpAgentSession : IAsyncDisposable
 
     private async Task RunTurnAsync(string text)
     {
+        var failed = false;
         try
         {
-            _transcript.EndTurn(await _process.Client.PromptAsync(AcpSessionId, text, _lifetime.Token).ConfigureAwait(false));
+            var stopReason = await _process.Client.PromptAsync(AcpSessionId, text, _lifetime.Token).ConfigureAwait(false);
+            _transcript.EndTurn(stopReason);
+            failed = string.Equals(stopReason, AcpMethods.StopRefusal, StringComparison.Ordinal)
+                || (!string.Equals(stopReason, AcpMethods.StopEndTurn, StringComparison.Ordinal)
+                    && !string.Equals(stopReason, AcpMethods.StopCancelled, StringComparison.Ordinal)
+                    && !string.Equals(stopReason, AcpMethods.StopMaxTokens, StringComparison.Ordinal));
         }
         catch (Exception error)
         {
             if (_lifetime.IsCancellationRequested)
                 return;
+            failed = true;
             _transcript.FailTurn(error.Message, PromptFailedCode);
             _services.Notifications.Report(NotificationKind.Error, SessionId, $"{_services.Notifications.Label(SessionId)} failed", error.Message);
         }
         _services.Registry.SetLiveStatus(SessionId, HostSessionStatuses.Idle);
+        _services.Registry.RecordTurnCompleted(SessionId, failed);
     }
 
     private void OnUpdate(AcpSessionUpdate update)

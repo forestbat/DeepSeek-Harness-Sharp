@@ -261,6 +261,15 @@ public partial interface ISessionEditingRpc
      *  内容检索原本由客户端在本进程建索引, 切到本地库后端之后那等于客户端打开会话库。 */
     [JsonRpcMethod(SessionEditingProtocol.MethodSessionSearch)]
     Task<IReadOnlyList<RemoteSessionSearchHit>> SearchSessionsAsync(RemoteSessionSearchRequest request, CancellationToken cancellationToken = default);
+
+    [JsonRpcMethod(SessionEditingProtocol.MethodSessionInboxEdit)]
+    Task<RemoteInboxMutationResult> EditQueuedMessageAsync(RemoteInboxEditRequest request, CancellationToken cancellationToken = default);
+
+    [JsonRpcMethod(SessionEditingProtocol.MethodSessionInboxCancel)]
+    Task<RemoteInboxMutationResult> CancelQueuedMessageAsync(RemoteInboxCancelRequest request, CancellationToken cancellationToken = default);
+
+    [JsonRpcMethod(SessionEditingProtocol.MethodSessionReadState)]
+    Task<RemoteSessionSummary> SetSessionReadStateAsync(RemoteSessionReadStateRequest request, CancellationToken cancellationToken = default);
 }
 
 /** 会话库修复域: 动作在宿主里执行(它天然持有库), 客户端只是触发器。 */

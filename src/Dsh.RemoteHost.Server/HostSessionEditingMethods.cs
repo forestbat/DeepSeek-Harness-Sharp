@@ -60,6 +60,24 @@ internal sealed class HostSessionEditingMethods(
         return await backend.SearchSessionsAsync(request.Query, request.Limit, cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<RemoteInboxMutationResult> EditQueuedMessageAsync(RemoteInboxEditRequest request, CancellationToken cancellationToken)
+    {
+        AuthorizeSession(request.SessionId);
+        return await backend.EditQueuedMessageAsync(request.SessionId, request.MessageId, request.Text, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<RemoteInboxMutationResult> CancelQueuedMessageAsync(RemoteInboxCancelRequest request, CancellationToken cancellationToken)
+    {
+        AuthorizeSession(request.SessionId);
+        return await backend.CancelQueuedMessageAsync(request.SessionId, request.MessageId, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<RemoteSessionSummary> SetSessionReadStateAsync(RemoteSessionReadStateRequest request, CancellationToken cancellationToken)
+    {
+        AuthorizeSession(request.SessionId);
+        return await backend.SetSessionReadStateAsync(request.SessionId, request.AcknowledgeThroughTurn, request.ManualUnread, cancellationToken).ConfigureAwait(false);
+    }
+
     private void AuthorizeSession(string sessionId)
         => _ = authorize(new(HostShareCapabilities.Agent, SessionCwd: sessionCwdLookup(sessionId) ?? ""));
 }

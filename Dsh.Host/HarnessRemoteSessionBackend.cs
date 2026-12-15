@@ -24,14 +24,14 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
             // EventCount 为 null 表示磁盘上的日志(实现不为此数事件), 不能当作空会话丢掉。
             if (snapshot.Header.IsSubagent || snapshot.EventCount == 0)
                 continue;
-            byId[snapshot.Header.Id.Value] = Describe(snapshot.Header);
+            byId[snapshot.Header.Id.Value] = MergeReadState(snapshot.Header.Id.Value, Describe(snapshot.Header));
         }
         foreach (var agent in runtime.Registry.List())
         {
             // 空会话判定只看序号: SnapshotEvents() 在窗口会话里会把整份日志按页读回来, 而这里只想知道有没有事件。
             if (agent.Session.Header.IsSubagent || agent.Session.Seq == 0)
                 continue;
-            byId[agent.Id.Value] = Describe(agent);
+            byId[agent.Id.Value] = MergeReadState(agent.Id.Value, Describe(agent));
         }
         return Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([.. byId.Values.OrderByDescending(info => info.UpdatedAt)]);
     }
@@ -339,15 +339,29 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
         }
     }
 
-    private static RemoteSessionSummary Describe(IAgent agent)
+    private RemoteSessionSummary Describe(IAgent agent)
     {
         var header = agent.Session.Header;
-        return new RemoteSessionSummary(header.Id.Value, header.Cwd ?? "", agent.Status.ToString(), header.CreatedAt,
-            header.Title, Summarize(agent.Session), LastEventTime(agent.Session));
+        return MergeReadState(header.Id.Value, new RemoteSessionSummary(
+            header.Id.Value, header.Cwd ?? "", agent.Status.ToString(), header.CreatedAt,
+            header.Title, Summarize(agent.Session), LastEventTime(agent.Session)));
     }
 
     private static RemoteSessionSummary Describe(SessionHeader header)
         => new(header.Id.Value, header.Cwd ?? "", "Idle", header.CreatedAt, header.Title, null, header.CreatedAt);
+
+    private RemoteSessionSummary MergeReadState(string sessionId, RemoteSessionSummary summary)
+    {
+        if (runtime.Sessions.Get(sessionId) is not { } registered)
+            return summary;
+        return summary with
+        {
+            CompletedTurn = registered.CompletedTurn,
+            LastCompletionFailed = registered.LastCompletionFailed,
+            ReadTurn = registered.ReadTurn,
+            ManualUnread = registered.ManualUnread,
+        };
+    }
 
     /** 最近一条非空的用户消息; 只看常驻尾窗, 否则窗口化恢复的会话会为一句摘要把整份日志按页读回来。 */
     private static string? Summarize(Session session)
