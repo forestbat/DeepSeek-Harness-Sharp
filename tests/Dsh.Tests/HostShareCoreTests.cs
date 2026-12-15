@@ -327,7 +327,9 @@ public sealed class HostShareCoreTests
             var server = new RemoteHostServer(new RemoteHostServerOptions(null), backend);
             using var serveCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             var serveTask = Task.Run(() => server.ServeAsync(serverTcp.GetStream(), serveCts.Token), ct);
-            using var channel = JsonRpcChannel.Connect(clientTcp.GetStream(), HostRpcFormatter.CreateJson());
+            await using var link = await MultiplexedRpcLink.DialAsync(
+                clientTcp.GetStream(), HostRpcFormatter.CreateJson(), contracts: [], methods: [], ct);
+            var channel = link.Channel;
             var hostRpc = channel.AttachGenerated<IHostRpc>();
             var hello = await hostRpc.HelloAsync(new HostHelloRequest(null, HostProtocol.Version, "share-test"), ct);
             Assert.True(hello.Ok);

@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using Dsh.Core;
 using Dsh.Llm;
+using Dsh.Runtime;
 
 namespace Dsh.Persistence;
 
@@ -317,19 +318,30 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
             handles = [.. _openHandles.Where(handle => handle.Id == id)];
         foreach (var handle in handles)
             handle.Close();
+        if (path is not null)
+            DropWindowReader(path);
         lock (_trackerGate)
         {
             _pending.Remove(id);
             _writers.Remove(id);
         }
         if (sessionDir is not null && Directory.Exists(sessionDir))
+            DeleteSessionDirectory(sessionDir, id);
+    }
+
+    private void DeleteSessionDirectory(string sessionDir, SessionId id)
+    {
+        var trash = Path.Combine(_root, ".trash");
+        Directory.CreateDirectory(trash);
+        var trashPath = Path.Combine(trash, $"{JsonlLayout.EncodeSegment(id.Value)}-{Guid.NewGuid():N}");
+        // Windows can reject moving or deleting a session directory while a closing handle finishes unwinding.
+        FilePathAccess.RetryTransientIo(() =>
         {
-            var trash = Path.Combine(_root, ".trash");
-            Directory.CreateDirectory(trash);
-            var trashPath = Path.Combine(trash, $"{JsonlLayout.EncodeSegment(id.Value)}-{Guid.NewGuid():N}");
-            Directory.Move(sessionDir, trashPath);
-            Directory.Delete(trashPath, recursive: true);
-        }
+            if (Directory.Exists(sessionDir))
+                Directory.Move(sessionDir, trashPath);
+            if (Directory.Exists(trashPath))
+                Directory.Delete(trashPath, recursive: true);
+        });
     }
 
     public void Dispose()
@@ -583,23 +595,45 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     }
 
     /**
-     * 帧是不是被切得太碎: 帧数多于**按写入方的打包规则**能得到的帧数。
-     *
-     * 判据不是经验倍数, 而是把同一批明文按写盘预算重算一遍(累加到"再加就超预算"就封帧):
-     * 比它多就说明当初是按别的规则切的(一条事件一帧的旧日志帧数等于事件条数)。
+     * 帧是不是"一条事件一帧"的老规则写的, 而且合帧后真能少出几帧:
+     * 正常写入按 `WriteBatch` 落盘(每次 flush 产生一个或多个多事件帧), 多帧本身不等于需要重切;
+     * 只有单事件帧占多数且按预算贪心打包能严格减少帧数时, 才算碎片化老日志。
      */
     private static bool NeedsMerging(IReadOnlyList<FrameSlot> layout, long budget)
     {
-        var sizes = new long[Math.Max(0, layout.Count - 1)];
+        if (!HasSingleEventMajority(layout, static slot => slot.EventCount))
+            return false;
+        var sizes = new long[layout.Count - 1];
         for (var slot = 1; slot < layout.Count; slot += 1)
             sizes[slot - 1] = layout[slot].PlaintextBytes;
-        return sizes.Length > 0 && sizes.Length > PackedFrameCount(sizes, budget);
+        return sizes.Length > PackedFrameCount(sizes, budget);
+    }
+
+    private static bool NeedsMerging(IReadOnlyList<FrameEntry> frames, ReadOnlySpan<long> sizes, long budget)
+        => sizes.Length > 1
+            && HasSingleEventMajority(frames, static frame => frame.EventCount)
+            && sizes.Length > PackedFrameCount(sizes, budget);
+
+    private static bool HasSingleEventMajority<T>(IReadOnlyList<T> frames, Func<T, int> eventCount)
+    {
+        if (frames.Count <= 2)
+            return false;
+        var single = 0;
+        var multi = 0;
+        for (var slot = 1; slot < frames.Count; slot += 1)
+        {
+            if (eventCount(frames[slot]) > 1)
+                multi += 1;
+            else
+                single += 1;
+        }
+        return single > multi;
     }
 
     /**
      * 按写入方的打包规则数一遍: 预算内的帧累加, 再加一帧就超预算时封帧; 单帧超预算的原样单独成帧。
      */
-    private static long PackedFrameCount(IReadOnlyList<long> sizes, long budget)
+    private static long PackedFrameCount(ReadOnlySpan<long> sizes, long budget)
     {
         var frames = 0L;
         var pending = 0L;
@@ -868,33 +902,14 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     }
 
     /**
-     * 帧布局是否**不是**当前写盘规则会切出来的样子。
-     *
-     * 规则本身是"按预算贪心装帧", 所以标准答案是唯一的: 用帧头声明的明文长度模拟一遍贪心打包,
-     * 算出来的帧数严格少于现状, 就说明这份日志的帧边界不是现在这套规则切的(典型是一事件一帧的旧日志),
-     * 该交给重切。判据不含任何比例系数 —— 比的是"是否与规则一致", 不是"差多少才算差"。
-     * 严格少于(而不是不等于)是方向性的: 现状更碎才值得合并, 现状更粗只由上面那条"超预算"判据管。
+     * 帧布局是否需要合并: 只针对"单事件帧占多数"的旧格式碎片日志, 不把正常按回合/间隔 flush 出的多帧误判为待合并。
      */
     private bool LayoutDiffersFromWriteRule(string path, SessionLogIndex index)
     {
         var sizes = FramePlaintextSizes(path, index.Frames);
         if (sizes is null)
             return false;
-        var budget = Math.Max(1, WriteBatch.MaxPlaintextBytes);
-        var packed = 0L;
-        var frames = 0;
-        for (var slot = 1; slot < sizes.Length; slot += 1)
-        {
-            if (packed > 0 && packed + sizes[slot] > budget)
-            {
-                frames += 1;
-                packed = 0;
-            }
-            packed += sizes[slot];
-        }
-        if (packed > 0)
-            frames += 1;
-        return frames < index.Frames.Count - 1;
+        return NeedsMerging(index.Frames, sizes.AsSpan(1), Math.Max(1, WriteBatch.MaxPlaintextBytes));
     }
 
     /** 只有足够大的日志才值得走"按索引开写"这条路。 */
@@ -2304,12 +2319,10 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
 
     /**
      * 日志帧还是不是按写盘预算切的。
-     *
      * 判据分两级, 都不读整份日志:
-     * 1. 帧索引里**单事件帧占多数** = 旧规则"一条事件一帧"写的(写入方按预算装帧, 一帧装不下一条的情况不会占多数);
-     * 2. 否则才读每帧的明文长度(只读帧头, 不解压), 按写入方的打包规则复核一遍。
-     *
-     * 判据都来自文件本身, 因此合并过的日志下一次就直接答"不需要"。索引没写出来时答"需要"(重写会顺手写出索引)。
+     * 1. 帧索引里单事件帧占多数(= 旧规则"一条事件一帧")时直接判"需要", 不必再读帧头。
+     * 2. 否则才只读每帧帧头的明文长度(不解压), 检查是否存在"多事件且明文超过写盘预算"的粗帧。
+     * 判据都来自文件本身, 合并过的日志下一次就直接答"不需要"; 索引缺失时答"需要"(重写会顺手写出索引)。
      */
     public bool NeedsReframe(SessionId id)
     {
@@ -2318,26 +2331,12 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         var path = FindLog(id);
         if (path is null || SessionLogIndex.TryLoad(path) is not { } index || index.Frames.Count < 2)
             return true;
-        // 只查索引: 单事件帧比多事件帧还多, 说明这份日志的主体是"一条事件一帧"。
-        var single = 0;
-        var multi = 0;
-        foreach (var frame in index.Frames.Skip(1))
-        {
-            if (frame.EventCount > 1)
-                multi += 1;
-            else
-                single += 1;
-        }
-        if (single > multi)
+        if (HasSingleEventMajority(index.Frames, static frame => frame.EventCount))
             return true;
         var plaintextSizes = FramePlaintextSizes(path, index.Frames);
         if (plaintextSizes is null)
             return true;
         var budget = (long)WriteBatch.MaxPlaintextBytes;
-        var sizes = new long[plaintextSizes.Length - 1];  // 头帧不参与打包
-        Array.Copy(plaintextSizes, 1, sizes, 0, sizes.Length);
-        if (sizes.Length > 0 && sizes.Length > PackedFrameCount(sizes, budget))
-            return true;
         for (var slot = 1; slot < plaintextSizes.Length; slot += 1)
         {
             // 只有一条记录的帧切不动: 单条事件本身就超预算时, 重写也只能原样留着它。

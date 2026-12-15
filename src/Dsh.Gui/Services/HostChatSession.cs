@@ -361,14 +361,8 @@ public sealed class HostChatSession : IDisposable
         CancellationToken cancellationToken)
     {
         var chunks = await RemoteHistoryLoader.LoadChunksAsync(client, id, totalBytes, cancellationToken).ConfigureAwait(false);
-        if (chunks is not { Count: > 0 })
-            return null;
         // 整份日志只够一段时"索引 + 按需"没有可谈的: 直接走整段, 省掉一层惰性。
-        var slices = chunks
-            .Select(chunk => new RemoteLogSlice(chunk.Bytes, chunk.Header, chunk.FromSeq, chunk.EventCount,
-                chunk.TotalEventCount, chunk.ApprovalPolicy, chunk.ContentHash))
-            .ToList();
-        if (slices.Count <= 1 || slices[0].FromSeq != 0)
+        if (chunks is null || RemoteHistoryLoader.ToPagedSlices(chunks, requireMultipleChunks: true) is not { } slices)
             return null;
         var covered = slices[^1].FromSeq + slices[^1].EventCount;
         // 索引以"真正到手多少条"为准, 不以宿主的 TotalEventCount 为准: 后者陈旧时会把多出来的那几条悄悄截掉,
@@ -694,9 +688,9 @@ public sealed class HostChatSession : IDisposable
                 Received?.Invoke(tail);
                 return;
             }
-            // 命令通常只在尾部追加事件(例如 /model、/reasoning、/preset)。全量 ReplaceEvents + Reset 会清空并重建
-            // 整个消息/视觉树, 长会话每次选择都要付一遍 O(历史) 的布局与样式分配。
-            if (forceReset || titleChanged || !TryAppend(replacement, out var appended))
+            // 仅新增尾部事件时(例如 /model、/reasoning、/preset)直接增量追加, 避免重建整个消息与视觉树;
+            // 显式重设、标题改变、空索引收到非空惰性日志(snapshot.Events 为空)、或前缀不再匹配时才整段替换。
+            if (forceReset || titleChanged || (loaded.Log is { Count: > 0 } && _events.Count == 0) || !TryAppend(replacement, out var appended))
             {
                 // 整段重取了: 之前由缓存还原的投影不再有意义。
                 CachedProjection = null;

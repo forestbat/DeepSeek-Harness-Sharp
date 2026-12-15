@@ -457,6 +457,8 @@ public sealed class SessionEventLog : IReadOnlyList<SessionEvent>
             if (_parts.Count == 0)
                 return 0;
             var part = _parts[^1];
+            if (part.Slice is null)
+                return part.Start;
             // 最后一帧的起点直接来自帧索引(只解压不建信封), 不必为"最后一帧"扫整段。
             if (FrameIndexOf(part) is { Count: > 0 } frameIndex)
                 return frameIndex[^1].FirstSeq;
