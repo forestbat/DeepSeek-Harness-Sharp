@@ -101,7 +101,7 @@ public static class LinkedWorktreeGit
             return null;
         var worktreesDir = Path.GetDirectoryName(gitDir);
         if (worktreesDir is null
-            || !string.Equals(Path.GetFileName(worktreesDir), WorktreesSegment, StringComparison.Ordinal)
+            || !string.Equals(Path.GetFileName(worktreesDir), WorktreesSegment, PathComparison)
             || IsReparsePoint(worktreesDir))
             return null;
         var common = Path.GetDirectoryName(worktreesDir);

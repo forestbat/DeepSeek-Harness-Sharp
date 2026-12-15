@@ -203,15 +203,16 @@ public sealed class LinkedWorktreeGitTests : IDisposable
         var (commonGitDir, worktreeRoot) = CreateValidLinkedWorktree("repo-sandbox", "wt-sandbox");
         var scratch = Path.Combine(_tempDir, "scratch");
         Directory.CreateDirectory(scratch);
+        var executable = OperatingSystem.IsWindows() ? Environment.ProcessPath! : "/bin/sh";
         var spec = new SubprocessSpawnSpec
         {
-            Argv = ["/bin/sh", "-c", "true"],
+            Argv = [executable, "-c", "true"],
             Cwd = worktreeRoot,
         };
 
         var canonicalCommon = CanonicalFilePath.Canonicalize(commonGitDir);
 
-        var writable = SubprocessSandboxOptions.Create(spec, "/bin/sh", scratch, allowRead: true, allowWrite: true, allowNetwork: false);
+        var writable = SubprocessSandboxOptions.Create(spec, executable, scratch, allowRead: true, allowWrite: true, allowNetwork: false);
         if (OperatingSystem.IsWindows())
         {
             Assert.DoesNotContain(canonicalCommon, writable.WritablePaths, StringComparer.OrdinalIgnoreCase);
@@ -221,17 +222,17 @@ public sealed class LinkedWorktreeGitTests : IDisposable
             Assert.Contains(canonicalCommon, writable.WritablePaths, StringComparer.Ordinal);
         }
 
-        var readOnly = SubprocessSandboxOptions.Create(spec, "/bin/sh", scratch, allowRead: true, allowWrite: false, allowNetwork: false);
+        var readOnly = SubprocessSandboxOptions.Create(spec, executable, scratch, allowRead: true, allowWrite: false, allowNetwork: false);
         Assert.DoesNotContain(canonicalCommon, readOnly.WritablePaths);
 
         // If commondir lies inside an AdditionalWritablePath or temporaryDirectory, it is not escalated outside it.
         var forgedSpec = new SubprocessSpawnSpec
         {
-            Argv = ["/bin/sh", "-c", "true"],
+            Argv = [executable, "-c", "true"],
             Cwd = worktreeRoot,
             AdditionalWritablePaths = [Path.Combine(commonGitDir, "worktrees", "wt-sandbox")],
         };
-        var forgedOptions = SubprocessSandboxOptions.Create(forgedSpec, "/bin/sh", scratch, allowRead: true, allowWrite: true, allowNetwork: false);
+        var forgedOptions = SubprocessSandboxOptions.Create(forgedSpec, executable, scratch, allowRead: true, allowWrite: true, allowNetwork: false);
         Assert.DoesNotContain(canonicalCommon, forgedOptions.WritablePaths);
     }
 
