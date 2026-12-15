@@ -443,6 +443,104 @@ public class AgentLoopIntegrationTests
         Assert.Equal("cancel-reason-probe", cause.Reason);
     }
 
+    /**
+     * 回合里入队的消息必须真的进下一次请求。
+     *
+     * 用户与后台通知都可能落在"模型正在思考/工具正在跑"的窗口里: 入队只是第一步,
+     * 回合要继续下去(而不是收尾)才谈得上把它发给供应商。
+     */
+    [Fact]
+    public async Task MessageQueuedWhileAToolRuns_IsSentInTheNextRequest()
+    {
+        var requests = new List<string>();
+        var firstRequest = 0;
+        await using var server = await MockDeepSeekServer.StartAsync(body =>
+        {
+            lock (requests)
+                requests.Add(body);
+            if (Interlocked.Increment(ref firstRequest) == 1)
+            {
+                return
+                [
+                    """data: {"choices":[{"delta":{"role":"assistant","content":null,"tool_calls":[{"index":0,"id":"call_block","type":"function","function":{"name":"block","arguments":"{}"}}]}}]}""",
+                    "",
+                    """data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}""",
+                    "",
+                    "data: [DONE]",
+                    "",
+                ];
+            }
+            return SseTextOnly;
+        });
+        using var fixture = new HarnessFixture(server.BaseUrl);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Tools.Register(new ToolDefinition
+        {
+            Name = "block",
+            Description = "blocks until the test releases it",
+            Parameters = new System.Text.Json.Nodes.JsonObject(),
+            Output = new ToolOutputDefinition(new System.Text.Json.Nodes.JsonObject(), (_, _) => [new TextBlock("ok")]),
+            Execute = async (_, runContext) =>
+            {
+                started.TrySetResult();
+                await release.Task.WaitAsync(runContext.Signal);
+                return new { };
+            },
+            IsConcurrencySafe = _ => true,
+        });
+        var handle = await fixture.Agents.Create(new CreateAgentOptions(
+            SessionId.Create("session-queued-during-tool"),
+            null,
+            new AgentOptions("test-provider", "test-model")), TestContext.Current.CancellationToken);
+        var agent = (AgentLoopAgent)handle.Agent;
+
+        agent.Followup(MessageFactory.CreateUserText("run the blocking tool"));
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        // 工具还在跑的时候落进 inbox: 目标 next-step, 与后台任务完成通知同一条路径。
+        agent.Inject(MessageFactory.CreateUserText("queued during the tool call"));
+        release.TrySetResult();
+        await agent.WhenIdle();
+
+        Assert.Equal(2, requests.Count);
+        Assert.Contains("queued during the tool call", requests[^1], StringComparison.Ordinal);
+        Assert.Contains(
+            agent.Session.SnapshotEvents().Select(sessionEvent => sessionEvent.Data).OfType<UserMessagePayload>(),
+            payload => string.Concat(payload.Message.Content.OfType<TextBlock>().Select(block => block.Text))
+                == "queued during the tool call");
+    }
+
+    /** 用户在模型思考(请求进行中)时发的消息: 本回合收尾后必须开新回合把它发出去, 而不是留在队列里。 */
+    [Fact]
+    public async Task MessageQueuedWhileTheModelStreams_StartsTheNextTurn()
+    {
+        var requests = new List<string>();
+        var firstRequest = 0;
+        AgentLoopAgent? agent = null;
+        await using var server = await MockDeepSeekServer.StartAsync(body =>
+        {
+            lock (requests)
+                requests.Add(body);
+            if (Interlocked.Increment(ref firstRequest) == 1)
+                agent!.Followup(MessageFactory.CreateUserText("typed while the model was thinking"));
+            return SseTextOnly;
+        });
+        using var fixture = new HarnessFixture(server.BaseUrl);
+        var handle = await fixture.Agents.Create(new CreateAgentOptions(
+            SessionId.Create("session-queued-during-stream"),
+            null,
+            new AgentOptions("test-provider", "test-model")), TestContext.Current.CancellationToken);
+        agent = (AgentLoopAgent)handle.Agent;
+
+        agent.Followup(MessageFactory.CreateUserText("hi"));
+        await agent.WhenIdle();
+
+        Assert.Equal(2, requests.Count);
+        Assert.Contains("typed while the model was thinking", requests[^1], StringComparison.Ordinal);
+        Assert.Empty(agent.Inbox.NextTurn);
+        Assert.Empty(agent.Inbox.NextStep);
+    }
+
     private static void InterlockedMax(ref int target, int value)
     {
         var current = Volatile.Read(ref target);

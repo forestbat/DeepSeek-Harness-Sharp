@@ -94,6 +94,9 @@ public static class HostProtocol
     public const string NotificationPendingChanged = "host.pending.changed";
     public const string NotificationSessionsChanged = "host.sessions.changed";
 
+    /** 子代理树变了(某个子会话开跑或收尾): 客户端据此刷新子树, 不必轮询。旧宿主不发这条, 客户端退回定时看护。 */
+    public const string NotificationSubagentsChanged = "host.subagents.changed";
+
     private static string ReleaseVersionOf(Assembly assembly)
     {
         var informational = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "";
@@ -182,7 +185,7 @@ public sealed record HostInfo(int ProtocolVersion, string HostVersion, string Pl
 [JsonSerializable(typeof(RemotePendingChange))]
 [JsonSerializable(typeof(RemoteSessionSummary))]
 [JsonSerializable(typeof(RemoteSessionChange))]
-[JsonSerializable(typeof(IReadOnlyList<RemoteSessionSummary>))]
+[JsonSerializable(typeof(RemoteSubagentChange))][JsonSerializable(typeof(IReadOnlyList<RemoteSessionSummary>))]
 [JsonSerializable(typeof(IReadOnlyList<RemoteApprovalRequest>))]
 [JsonSerializable(typeof(IReadOnlyList<RemoteQuestionRequest>))]
 public partial class HostProtocolJsonContext : JsonSerializerContext;

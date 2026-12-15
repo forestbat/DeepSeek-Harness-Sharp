@@ -53,6 +53,7 @@ public sealed class MarkdownView : UserControl
 
     private readonly StackPanel _root = new() { Orientation = Orientation.Vertical, Spacing = BlockSpacing };
     private readonly Dictionary<int, bool> _expandedCodeBlocks = [];
+    private readonly List<Block> _blocks = [];
     private string _renderedText = "";
     private string _themeSignature = "";
     private bool _rebuildPosted;
@@ -174,140 +175,199 @@ public sealed class MarkdownView : UserControl
         }, DispatcherPriority.Background);
     }
 
+    /**
+     * 重建正文: 先把文本解析成块, 再只重建**内容变了**的那些块的控件。
+     *
+     * 流式追加只动最后一个块, 于是每次刷新从"清空整棵树 + 重建上百个控件 + 全量布局"
+     * 降到"重建尾部那一个块"; 已经建好的块留在原地, 控件与布局缓存都还在。
+     * force(主题/字号变化、代码块展开折叠)时整棵重建: 那里每个控件都要换画刷或字号。
+     */
     private void Rebuild(bool force)
     {
         var text = Text;
         if (!force && string.Equals(text, _renderedText, StringComparison.Ordinal))
             return;
         _renderedText = text;
-        _root.Children.Clear();
-        if (!string.IsNullOrWhiteSpace(text))
-            Render(text);
+        var blocks = string.IsNullOrWhiteSpace(text) ? [] : ParseBlocks(text);
+        var common = 0;
+        if (!force)
+        {
+            while (common < blocks.Count && common < _blocks.Count && common < _root.Children.Count
+                && _blocks[common].SameAs(blocks[common]))
+                common += 1;
+        }
+        while (_root.Children.Count > common)
+            _root.Children.RemoveAt(_root.Children.Count - 1);
+        for (var index = common; index < blocks.Count; index += 1)
+            _root.Children.Add(CreateBlock(blocks[index]));
+        _blocks.Clear();
+        _blocks.AddRange(blocks);
     }
 
-    private void Render(string text)
+    /** 把整份正文解析成块列表; 一次顺序扫过全文, 代价只与文本长度有关(与控件数量无关)。 */
+    private static List<Block> ParseBlocks(string text)
     {
         var lines = text.ReplaceLineEndings("\n").Split('\n');
+        var blocks = new List<Block>();
         var index = 0;
         while (index < lines.Length)
-            index = RenderNext(lines, index);
+            index = ParseBlock(lines, index, blocks);
+        return blocks;
     }
 
-    private int RenderNext(string[] lines, int index)
+    private static int ParseBlock(string[] lines, int index, List<Block> blocks)
     {
         var line = lines[index];
         if (string.IsNullOrWhiteSpace(line))
             return index + 1;
         if (IsFence(line))
-            return RenderCodeBlock(lines, index);
+            return ParseCodeBlock(lines, index, blocks);
         if (ReadHeading(line) is { } heading)
         {
-            AddHeading(heading);
+            blocks.Add(new Block { Kind = BlockKind.Heading, StartLine = index, Level = heading.Level, Text = heading.Content });
             return index + 1;
         }
         if (ReadListMarker(line) is not null)
-            return RenderList(lines, index);
+            return ParseList(lines, index, blocks);
         if (ReadQuoteContent(line) is not null)
-            return RenderQuote(lines, index);
-        return RenderParagraph(lines, index);
+            return ParseQuote(lines, index, blocks);
+        return ParseParagraph(lines, index, blocks);
     }
 
-    private void AddHeading(Heading heading)
+    private static int ParseParagraph(string[] lines, int index, List<Block> blocks)
     {
-        var block = CreateSelectableText(heading.Content);
-        block.FontSize = heading.Level switch
-        {
-            1 => Scaled(Heading1FontSize),
-            2 => Scaled(Heading2FontSize),
-            _ => Scaled(Heading3FontSize),
-        };
-        block.FontWeight = FontWeight.SemiBold;
-        _root.Children.Add(block);
-    }
-
-    private int RenderParagraph(string[] lines, int index)
-    {
+        var start = index;
         var content = new List<string>();
         while (index < lines.Length && IsParagraphLine(lines[index]))
         {
             content.Add(lines[index].Trim());
             index++;
         }
-        _root.Children.Add(CreateSelectableText(string.Join('\n', content)));
+        blocks.Add(new Block { Kind = BlockKind.Paragraph, StartLine = start, Text = string.Join('\n', content) });
         return index;
     }
 
-    private int RenderList(string[] lines, int index)
+    private static int ParseList(string[] lines, int index, List<Block> blocks)
     {
-        var items = new StackPanel { Orientation = Orientation.Vertical, Spacing = InnerSpacing };
+        var start = index;
+        var items = new List<ListItemBlock>();
         while (index < lines.Length && ReadListMarker(lines[index]) is { } marker)
         {
-            items.Children.Add(CreateListItem(lines[index][marker.ContentStart..], marker));
+            items.Add(new ListItemBlock(marker.Marker, lines[index][marker.ContentStart..], marker.Level));
             index++;
         }
-        _root.Children.Add(items);
+        blocks.Add(new Block { Kind = BlockKind.List, StartLine = start, Items = items });
         return index;
     }
 
-    private Control CreateListItem(string content, ListMarker marker)
+    private static int ParseQuote(string[] lines, int index, List<Block> blocks)
+    {
+        var start = index;
+        var content = new List<string>();
+        while (index < lines.Length && ReadQuoteContent(lines[index]) is { } quoted)
+        {
+            content.Add(quoted);
+            index++;
+        }
+        blocks.Add(new Block { Kind = BlockKind.Quote, StartLine = start, Lines = content });
+        return index;
+    }
+
+    private static int ParseCodeBlock(string[] lines, int index, List<Block> blocks)
+    {
+        var start = index;
+        var end = start + 1;
+        while (end < lines.Length && !IsFence(lines[end]))
+            end++;
+        blocks.Add(new Block
+        {
+            Kind = BlockKind.Code,
+            StartLine = start,
+            Text = ReadLanguage(lines[start]),
+            Lines = lines[(start + 1)..end],
+        });
+        return end < lines.Length ? end + 1 : end;
+    }
+
+    private Control CreateBlock(Block block) => block.Kind switch
+    {
+        BlockKind.Heading => CreateHeading(block),
+        BlockKind.Paragraph => CreateSelectableText(block.Text),
+        BlockKind.List => CreateList(block),
+        BlockKind.Quote => CreateQuote(block),
+        BlockKind.Code => CreateCodeBlock(block),
+        _ => throw new InvalidOperationException($"unknown markdown block: {block.Kind}"),
+    };
+
+    private Control CreateHeading(Block block)
+    {
+        var control = CreateSelectableText(block.Text);
+        control.FontSize = block.Level switch
+        {
+            1 => Scaled(Heading1FontSize),
+            2 => Scaled(Heading2FontSize),
+            _ => Scaled(Heading3FontSize),
+        };
+        control.FontWeight = FontWeight.SemiBold;
+        return control;
+    }
+
+    private Control CreateList(Block block)
+    {
+        var items = new StackPanel { Orientation = Orientation.Vertical, Spacing = InnerSpacing };
+        foreach (var item in block.Items)
+            items.Children.Add(CreateListItem(item));
+        return items;
+    }
+
+    private Control CreateListItem(ListItemBlock item)
     {
         var grid = new Grid
         {
             ColumnDefinitions = new ColumnDefinitions("Auto,*"),
-            Margin = new Thickness(marker.Level * ListIndentPerLevel, 0, 0, 0),
+            Margin = new Thickness(item.Level * ListIndentPerLevel, 0, 0, 0),
         };
         grid.Children.Add(new TextBlock
         {
-            Text = marker.Marker,
+            Text = item.Marker,
             Foreground = _secondaryBrush,
             FontSize = BodySize,
             Margin = new Thickness(0, 0, ListGap, 0),
         });
-        var text = CreateSelectableText(content);
+        var text = CreateSelectableText(item.Content);
         Grid.SetColumn(text, 1);
         grid.Children.Add(text);
         return grid;
     }
 
-    private int RenderQuote(string[] lines, int index)
+    private Control CreateQuote(Block block)
     {
         var content = new StackPanel { Orientation = Orientation.Vertical, Spacing = InnerSpacing };
-        while (index < lines.Length && ReadQuoteContent(lines[index]) is { } quoted)
+        foreach (var quoted in block.Lines)
         {
-            var block = CreateSelectableText(quoted);
-            block.Foreground = _secondaryBrush;
-            content.Children.Add(block);
-            index++;
+            var text = CreateSelectableText(quoted);
+            text.Foreground = _secondaryBrush;
+            content.Children.Add(text);
         }
-        _root.Children.Add(new Border
+        return new Border
         {
             BorderBrush = _secondaryBrush,
             BorderThickness = new Thickness(QuoteBarWidth, 0, 0, 0),
             Padding = new Thickness(QuotePadding, 0, 0, 0),
             Child = content,
-        });
-        return index;
+        };
     }
 
-    private int RenderCodeBlock(string[] lines, int start)
+    private Control CreateCodeBlock(Block block)
     {
-        var end = start + 1;
-        while (end < lines.Length && !IsFence(lines[end]))
-            end++;
-        AddCodeBlock(lines, start, end);
-        return end < lines.Length ? end + 1 : end;
-    }
-
-    private void AddCodeBlock(string[] lines, int start, int end)
-    {
-        var codeLines = lines[(start + 1)..end];
-        var canToggle = codeLines.Length > CollapseThresholdLines;
-        var isExpanded = !canToggle || (_expandedCodeBlocks.TryGetValue(start, out var stored) && stored);
-        var visible = isExpanded ? codeLines : codeLines[..CollapsedLineCount];
+        var codeLines = block.Lines;
+        var canToggle = codeLines.Count > CollapseThresholdLines;
+        var isExpanded = !canToggle || (_expandedCodeBlocks.TryGetValue(block.StartLine, out var stored) && stored);
+        IReadOnlyList<string> visible = isExpanded ? codeLines : [.. codeLines.Take(CollapsedLineCount)];
         var panel = new StackPanel { Orientation = Orientation.Vertical, Spacing = InnerSpacing };
         panel.Children.Add(new TextBlock
         {
-            Text = ReadLanguage(lines[start]),
+            Text = block.Text,
             FontSize = CaptionSize,
             Foreground = _secondaryBrush,
         });
@@ -320,14 +380,14 @@ public sealed class MarkdownView : UserControl
             TextWrapping = TextWrapping.Wrap,
         });
         if (canToggle)
-            panel.Children.Add(CreateCodeToggle(start, codeLines.Length, isExpanded));
-        _root.Children.Add(new Border
+            panel.Children.Add(CreateCodeToggle(block.StartLine, codeLines.Count, isExpanded));
+        return new Border
         {
             Background = _codeBackground,
             CornerRadius = new CornerRadius(CodeCornerRadius),
             Padding = new Thickness(CodePadding),
             Child = panel,
-        });
+        };
     }
 
     private Button CreateCodeToggle(int blockStart, int totalLines, bool isExpanded)
@@ -388,7 +448,9 @@ public sealed class MarkdownView : UserControl
     {
         foreach (var delimiter in InlineDelimiters)
         {
-            if (text.IndexOf(delimiter.Token, index, StringComparison.Ordinal) != index)
+            // 每个字符都会问一次: 先比定界符本身(常数个字符), 再整段找收尾。
+            // 反过来(每次都在全文里找下一个定界符)会让整段扫描退化成 O(n²), 长段落能卡上秒级。
+            if (!text.AsSpan(index).StartsWith(delimiter.Token, StringComparison.Ordinal))
                 continue;
             var end = text.IndexOf(delimiter.Token, index + delimiter.Token.Length, StringComparison.Ordinal);
             if (end < 0)
@@ -475,6 +537,61 @@ public sealed class MarkdownView : UserControl
            && ReadHeading(line) is null
            && ReadListMarker(line) is null
            && ReadQuoteContent(line) is null;
+
+    private enum BlockKind
+    {
+        Heading,
+        Paragraph,
+        List,
+        Quote,
+        Code,
+    }
+
+    /**
+     * 一个块的全部渲染输入(外加它起始的行号: 代码块的展开状态按它记)。
+     *
+     * 内容没变就复用已经建好的控件: 流式追加只改尾部那个块, 前面的块因此一帧都不用重建。
+     */
+    private sealed record Block
+    {
+        public required BlockKind Kind { get; init; }
+        public required int StartLine { get; init; }
+        /** 标题/段落正文, 代码块的语言名。 */
+        public string Text { get; init; } = "";
+        /** 标题级别。 */
+        public int Level { get; init; }
+        public IReadOnlyList<ListItemBlock> Items { get; init; } = [];
+        /** 引用的一行行内容, 或代码块里的代码行。 */
+        public IReadOnlyList<string> Lines { get; init; } = [];
+
+        public bool SameAs(Block other)
+        {
+            if (Kind != other.Kind || StartLine != other.StartLine)
+                return false;
+            return Kind switch
+            {
+                BlockKind.Heading => Level == other.Level && string.Equals(Text, other.Text, StringComparison.Ordinal),
+                BlockKind.Paragraph => string.Equals(Text, other.Text, StringComparison.Ordinal),
+                BlockKind.List => SameItems(other),
+                BlockKind.Quote => Lines.SequenceEqual(other.Lines, StringComparer.Ordinal),
+                BlockKind.Code => string.Equals(Text, other.Text, StringComparison.Ordinal)
+                    && Lines.SequenceEqual(other.Lines, StringComparer.Ordinal),
+                _ => false,
+            };
+        }
+
+        private bool SameItems(Block other)
+        {
+            if (Items.Count != other.Items.Count)
+                return false;
+            for (var index = 0; index < Items.Count; index += 1)
+                if (Items[index] != other.Items[index])
+                    return false;
+            return true;
+        }
+    }
+
+    private readonly record struct ListItemBlock(string Marker, string Content, int Level);
 
     private readonly record struct Heading(int Level, string Content);
 

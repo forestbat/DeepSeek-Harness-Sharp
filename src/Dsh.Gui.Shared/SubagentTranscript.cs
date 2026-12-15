@@ -43,6 +43,27 @@ public sealed class SubagentTranscript
         return null;
     }
 
+    /** 助手气泡当前用的模型名: 从缓存还原时把它接回去, 后续增量不会退回泛称。 */
+    public string Model
+    {
+        get => _model;
+        set => _model = value.Length > 0 ? value : "助手";
+    }
+
+    /** 把一条还在流的气泡接回打开游标(从缓存还原之后继续追加到同一条)。 */
+    public void Adopt(MessageViewModel message, MessageKind kind)
+    {
+        switch (kind)
+        {
+            case MessageKind.Assistant:
+                _openAssistant = message;
+                break;
+            case MessageKind.Reasoning:
+                _openReasoning = message;
+                break;
+        }
+    }
+
     /** 消息被窗口裁掉时同步丢弃它的流式引用, 免得增量文本继续堆进一条不在列表里的消息。 */
     public void Forget(MessageViewModel message)
     {
@@ -66,20 +87,26 @@ public sealed class SubagentTranscript
         => [.. new SubagentTranscript().Render(events)
             .Where(message => message.Kind is MessageKind.Tool or MessageKind.Result)];
 
+    /**
+     * 套用一条事件。
+     *
+     * 先按信封里的 `Type` 过滤再取载荷: `Data` 在惰性历史(压缩字节分段)上要解一次压、解一次码,
+     * 而子会话日志里绝大多数是 chunk 与审计/插件事件 —— 按载荷类型分派等于为回答"关不关心"先把每条都解出来。
+     */
     public void Apply(SessionEvent sessionEvent, IList<MessageViewModel> messages)
     {
-        switch (sessionEvent.Data)
+        switch (sessionEvent.Type)
         {
-            case TurnEndPayload turn:
+            case SessionEventTypes.TurnEnd when sessionEvent.Data is TurnEndPayload turn:
                 _openAssistant = null;
                 _openReasoning = null;
                 if (turn.Reason is TurnEndReason.Error error)
                     Add(New(sessionEvent, "错误", $"{error.Failure.Code}: {error.Failure.Message}", MessageKind.System), messages);
                 break;
-            case UserMessagePayload user:
+            case SessionEventTypes.UserMessage when sessionEvent.Data is UserMessagePayload user:
                 ApplyUserMessage(sessionEvent, user, messages);
                 break;
-            case SystemMessagePayload system:
+            case SessionEventTypes.SystemMessage when sessionEvent.Data is SystemMessagePayload system:
                 _openAssistant = null;
                 _openReasoning = null;
                 Add(New(sessionEvent,
@@ -87,23 +114,23 @@ public sealed class SubagentTranscript
                     UserFacingText.StripSystemReminders(SessionText.ContentText(system.Message.Content)),
                     MessageKind.System), messages);
                 break;
-            case RequestHeaderPayload header when header.Header.Config.Model is { Length: > 0 } model:
+            case SessionEventTypes.RequestHeader when sessionEvent.Data is RequestHeaderPayload { Header.Config.Model: { Length: > 0 } model }:
                 _model = model;
                 break;
-            case AssistantChunkPayload chunk:
+            case SessionEventTypes.AssistantChunk when sessionEvent.Data is AssistantChunkPayload chunk:
                 ApplyChunk(sessionEvent, chunk.Chunk, messages);
                 break;
-            case AssistantMessagePayload assistant:
+            case SessionEventTypes.AssistantMessage when sessionEvent.Data is AssistantMessagePayload assistant:
                 ApplyAssistant(sessionEvent, SessionText.AssistantText(assistant.Message.Content), messages);
                 break;
-            case ToolCallPayload call:
+            case SessionEventTypes.ToolCall when sessionEvent.Data is ToolCallPayload call:
                 _openAssistant = null;
                 _openReasoning = null;
                 var arguments = ToolPresentation.FormatArguments(call.Arguments);
                 var callMessage = Add(New(sessionEvent, "工具", call.Name, MessageKind.Tool, toolName: call.Name, argumentText: arguments), messages);
                 callMessage.Detail = arguments;
                 break;
-            case ToolResultPayload result:
+            case SessionEventTypes.ToolResult when sessionEvent.Data is ToolResultPayload result:
                 var resultText = ToolPresentation.FormatResult(SessionText.ContentText(result.Message.Content));
                 var resultMessage = Add(
                     New(sessionEvent, result.Error is null ? "结果" : $"错误 {result.Error.Code}", resultText, MessageKind.Result),

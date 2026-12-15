@@ -4,6 +4,7 @@ using Dsh.Interaction;
 using Dsh.Llm;
 using Dsh.RemoteHost;
 using Dsh.Runtime;
+using Dsh.Runtime.Events;
 using Dsh.Sdk;
 using Dsh.Workspace;
 
@@ -47,6 +48,14 @@ public interface ITuiSessions
      * 本地进程直接交出已注册的会话, 客户端则建一条到宿主的投影。
      */
     Task<TuiSessionView> OpenSessionAsync(SessionId sessionId, CancellationToken cancellationToken);
+
+    /**
+     * 子代理树变了(某个子会话开跑/收尾)。
+     *
+     * 本地进程听运行时的全局通知, 客户端听宿主推来的那条流 —— 两者都只负责"该重新问一次了",
+     * 具体子树仍按 `SubagentsAsync` 去问。
+     */
+    event Action? SubagentsChanged;
 }
 
 /** 一个会话视图: `Lifetime` 释放后不再跟随事件(会话本身不受影响)。 */
@@ -55,6 +64,22 @@ public readonly record struct TuiSessionView(Session Session, IDisposable Lifeti
 /** 本进程就是 harness: 会话目录与动作都在本地库上。 */
 public sealed class LocalTuiSessions(ISessionPersistence? persistence, AgentRegistry registry, Context ctx) : ITuiSessions
 {
+    private Action? _changed;
+
+    /** 本地进程自己跑着这些子代理: 第一次有人订阅时挂上运行时的全局"树变了"通知(登记随组合释放)。 */
+    private Func<bool>? _treeChanges;
+
+    public event Action? SubagentsChanged
+    {
+        add
+        {
+            _treeChanges ??= ctx.On<SubagentTreeChangedNotification>(
+                _ => _changed?.Invoke(), new EventOptions { Global = true });
+            _changed += value;
+        }
+        remove => _changed -= value;
+    }
+
     public Task<IReadOnlyList<MentionSessionInfo>> ListAsync(CancellationToken cancellationToken)
     {
         var result = new List<MentionSessionInfo>();
@@ -142,6 +167,37 @@ public sealed class LocalTuiSessions(ISessionPersistence? persistence, AgentRegi
 /** 会话在 host 里: 目录与动作全部走 RPC, 本进程不碰库。 */
 public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSessions
 {
+    private Action? _changed;
+
+    /** 宿主主动推"子代理树变了"的订阅任务; 由友好的启动点 `Start` 拉起(字段初始化器读不到 _changed)。 */
+    private Task? _pushes;
+
+    /**
+     * 开始跟随宿主推来的"子代理树变了": 子代理跑在宿主里, 本地收不到它的开始/结束 ——
+     * 只靠按键或切会话触发刷新的话, 别人开的子代理要很久之后才看得到。
+     */
+    public void Start() => _pushes ??= Task.Run(async () =>
+    {
+        try
+        {
+            await foreach (var _ in host.SubagentChangesAsync())
+                _changed?.Invoke();
+        }
+        catch (Exception error) when (error is OperationCanceledException or IOException or ObjectDisposedException)
+        {
+        }
+    });
+
+    public event Action? SubagentsChanged
+    {
+        add
+        {
+            _changed += value;
+            Start();
+        }
+        remove => _changed -= value;
+    }
+
     public async Task<IReadOnlyList<MentionSessionInfo>> ListAsync(CancellationToken cancellationToken)
     {
         var sessions = await host.ListSessionsAsync(cancellationToken).ConfigureAwait(false);

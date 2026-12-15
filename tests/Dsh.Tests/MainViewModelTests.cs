@@ -70,7 +70,7 @@ public sealed class MainViewModelTests
         viewModel.Composer.Input = "look at this";
         await viewModel.SubmitCommand.ExecuteAsync(null);
         await GuiTestEnvironment.WaitForAsync(viewModel.Messages,
-            () => viewModel.Messages.Any(message => message.Kind == MessageKind.User),
+            () => viewModel.Messages.Any(message => message.Kind == MessageKind.User && !message.IsQueued),
             () => GuiTestEnvironment.DescribeChatState(viewModel));
 
         Assert.Empty(viewModel.Attachments);
@@ -105,7 +105,7 @@ public sealed class MainViewModelTests
         viewModel.Composer.Input = prompt;
         await viewModel.SubmitCommand.ExecuteAsync(null);
         await GuiTestEnvironment.WaitForAsync(viewModel.Messages,
-            () => viewModel.Messages.Any(message => message.Kind == MessageKind.User),
+            () => viewModel.Messages.Any(message => message.Kind == MessageKind.User && !message.IsQueued),
             () => GuiTestEnvironment.DescribeChatState(viewModel));
         await GuiTestEnvironment.PumpAsync(environment.Agent.WhenIdle());
 
@@ -596,6 +596,165 @@ public sealed class MainViewModelTests
             message.Text.Contains("唯一摘要戊", StringComparison.Ordinal)
             || message.Detail.Contains("唯一摘要戊", StringComparison.Ordinal));
     });
+
+    /**
+     * 命令结果属于发起它的那条会话。
+     * 现场(图 2): 会话 A 里跑 /compact(要几分钟), 期间切到 B, 结束时 "Compacted ... tokens" 被追加进了 B 的转录。
+     */
+    [Fact]
+    public async Task CommandResult_StaysOutOfTheSessionTheUserSwitchedTo() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
+        var chat = await environment.OpenChatAsync();
+        var second = await CreateSecondSessionAsync(environment, chat);
+        var (started, release, sessions) = RegisterSlowCommand(environment, "slowcommand");
+        await using var viewModel = new MainViewModel(environment.App, chat);
+        var origin = viewModel.CurrentSessionId;
+
+        viewModel.Composer.Input = "/slowcommand";
+        var running = viewModel.SubmitCommand.ExecuteAsync(null);
+        await GuiTestEnvironment.PumpAsync(started);
+        Assert.Equal([origin], sessions);
+
+        await SwitchToSessionAsync(viewModel, second);
+        release.SetResult();
+        await GuiTestEnvironment.PumpAsync(running);
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.Equal(second, viewModel.CurrentSessionId);
+        Assert.DoesNotContain(viewModel.Messages, message =>
+            message.Text.Contains("慢命令结果乙", StringComparison.Ordinal));
+    });
+
+    /**
+     * 长命令(压缩可以跑几分钟)在一条会话里跑着时, 提交不能被它挡死:
+     * 否则 SubmitCommand 的 CanExecute 为 false, 另一条会话连回车都按不出去, 两条会话就不可能同时压缩。
+     */
+    [Fact]
+    public async Task Submit_RunsTheCommandsOfTwoSessionsConcurrently() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
+        var chat = await environment.OpenChatAsync();
+        var second = await CreateSecondSessionAsync(environment, chat);
+        var (started, release, sessions) = RegisterSlowCommand(environment, "slowcommand");
+        await using var viewModel = new MainViewModel(environment.App, chat);
+        var origin = viewModel.CurrentSessionId;
+
+        viewModel.Composer.Input = "/slowcommand";
+        var first = viewModel.SubmitCommand.ExecuteAsync(null);
+        await GuiTestEnvironment.PumpAsync(started);
+        Assert.True(viewModel.SubmitCommand.CanExecute(null), "命令还在跑时提交必须仍然按得下去");
+
+        await SwitchToSessionAsync(viewModel, second);
+        viewModel.Composer.Input = "/slowcommand";
+        var other = viewModel.SubmitCommand.ExecuteAsync(null);
+        await WaitUntilAsync(() =>
+        {
+            lock (sessions)
+                return sessions.Count == 2;
+        });
+        Assert.Contains(origin, sessions);
+        Assert.Contains(second, sessions);
+
+        release.SetResult();
+        await GuiTestEnvironment.PumpAsync(Task.WhenAll(first, other));
+    });
+
+    /** 状态栏那句"正在压缩上下文…"必须随压缩结束收回去: 原先没人清, 它会一直挂到下一次改状态为止。 */
+    [Fact]
+    public async Task CompactionProgress_LeavesTheStatusBarWhenCompactionEnds() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
+        var chat = await environment.OpenChatAsync();
+        await using var viewModel = new MainViewModel(environment.App, chat);
+        var compactionId = CompactionId.Create("cmp-status");
+        environment.Agent.Session.Append(new CompactionStartPayload(compactionId, null, null));
+        await GuiTestEnvironment.WaitForAsync(
+            (INotifyPropertyChanged)viewModel,
+            () => viewModel.StatusText == "正在压缩上下文…");
+
+        environment.Agent.Session.Append(new CompactionEndPayload(compactionId, null, null));
+        await GuiTestEnvironment.WaitForAsync(
+            (INotifyPropertyChanged)viewModel,
+            () => viewModel.StatusText != "正在压缩上下文…");
+
+        Assert.Equal("准备就绪", viewModel.StatusText);
+        Assert.False(viewModel.IsBusy);
+    });
+
+    /** 上一条会话在压, 不代表切过去的那条也在压: 压缩提示不能跟着用户跑到别的会话的状态栏里。 */
+    [Fact]
+    public async Task CompactionProgress_DoesNotFollowTheUserToAnotherSession() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
+        var chat = await environment.OpenChatAsync();
+        var second = await CreateSecondSessionAsync(environment, chat);
+        await using var viewModel = new MainViewModel(environment.App, chat);
+        environment.Agent.Session.Append(new CompactionStartPayload(CompactionId.Create("cmp-other"), null, null));
+        await GuiTestEnvironment.WaitForAsync(
+            (INotifyPropertyChanged)viewModel,
+            () => viewModel.StatusText == "正在压缩上下文…");
+
+        await SwitchToSessionAsync(viewModel, second);
+
+        Assert.NotEqual("正在压缩上下文…", viewModel.StatusText);
+        Assert.False(viewModel.IsBusy);
+    });
+
+    /** 第二个会话: 走宿主真实的建会话通道, 它才会进侧栏目录。 */
+    private static async Task<SessionId> CreateSecondSessionAsync(GuiTestEnvironment environment, HostChatSession chat)
+    {
+        var cwd = chat.Header.Cwd ?? environment.Agent.Session.Header.Cwd ?? Environment.CurrentDirectory;
+        var created = await (await chat.ClientAsync()).CreateSessionAsync(cwd, cancellationToken: TestContext.Current.CancellationToken);
+        return SessionId.Create(created.Id);
+    }
+
+    /** 像用户点侧栏那样切会话: 选中节点触发切换, 等界面确实跟上了那条会话。 */
+    private static async Task SwitchToSessionAsync(MainViewModel viewModel, SessionId id)
+    {
+        await WaitUntilAsync(() =>
+        {
+            viewModel.RefreshSessionsCommand.Execute(null);
+            return FindNode(viewModel, id) is not null;
+        });
+        viewModel.SelectedSession = FindNode(viewModel, id);
+        await GuiTestEnvironment.WaitForAsync((INotifyPropertyChanged)viewModel, () => viewModel.CurrentSessionId == id);
+    }
+
+    /** 宿主上注册一条慢命令: 模拟跑几分钟的 /compact, 期间用户可以切会话。 */
+    private static (Task Started, TaskCompletionSource Release, List<SessionId> Sessions) RegisterSlowCommand(
+        GuiTestEnvironment environment, string name)
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sessions = new List<SessionId>();
+        environment.App.Ctx.Get<CommandsService>(CommandsService.ServiceName)!.Register(new CommandDefinition
+        {
+            Name = name,
+            Description = "测试用的慢命令",
+            Handler = async invocation =>
+            {
+                lock (sessions)
+                    sessions.Add(invocation.Agent.Session.Id);
+                started.TrySetResult();
+                await release.Task;
+                return new CommandResult.Success("慢命令结果乙");
+            },
+        });
+        return (started.Task, release, sessions);
+    }
+
+    /** 等一个普通条件成立(这条链条上没有集合/属性通知可挂)。 */
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        for (var attempt = 0; attempt < 1000; attempt++)
+        {
+            if (condition())
+                return;
+            await Task.Delay(5, TestContext.Current.CancellationToken);
+        }
+        Assert.Fail("condition was not reached");
+    }
     [Fact]
     public async Task Submit_TextMessage_IsRenderedOnceFromSessionEvent() => await HeadlessGui.RunAsync(async () =>
         {
@@ -608,7 +767,7 @@ public sealed class MainViewModelTests
 
             // Host events may arrive before the RPC reply; verify the eventual single rendered user message.
             await GuiTestEnvironment.WaitForAsync(viewModel.Messages,
-                () => viewModel.Messages.Any(message => message.Kind == MessageKind.User),
+                () => viewModel.Messages.Any(message => message.Kind == MessageKind.User && !message.IsQueued),
                 () => GuiTestEnvironment.DescribeChatState(viewModel));
             var rendered = Assert.Single(viewModel.Messages, message => message.Kind == MessageKind.User);
             Assert.Contains("你好", rendered.Text, StringComparison.Ordinal);

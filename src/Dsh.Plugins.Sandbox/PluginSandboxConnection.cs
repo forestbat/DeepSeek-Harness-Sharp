@@ -63,7 +63,7 @@ internal sealed class PluginSandboxConnection : IAsyncDisposable
             var launching = connection._launching = Task.Run(() => SandboxedProcess.StartAsync(options, connection._lifetime.Token), CancellationToken.None);
             connection._process = await launching.WaitAsync(startup.Token).ConfigureAwait(false);
             var stream = new StandardIoDuplexStream(connection._process.StandardOutput,
-                connection._process.StandardInput, ownsStreams: true);
+                connection._process.StandardInput, ownsStreams: false);
             var channel = JsonRpcChannel.ServeMethods(stream, PluginSandboxWire.Formatter(), connection.Methods());
             connection._peer = channel;
             _ = connection.ObserveClosedAsync(channel);

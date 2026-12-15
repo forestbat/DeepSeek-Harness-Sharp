@@ -125,4 +125,30 @@ public sealed class GuiQueuedUserMessageTests
             Assert.Equal(MessageViewModel.QueuedRoleLabel, queued.RoleLabel);
             Assert.Equal(QueuedText, queued.Text);
         });
+
+    /**
+     * 回合收尾时队列里还留着东西(按停保住的"后台完成"通知、或预算用尽后只入队的通知):
+     * 那些气泡不能再顶着"⏸ 已排队"留在转录末尾 —— 这一回合不会再取走它, 界面只能显示现状。
+     */
+    [Fact]
+    public async Task QueuedBubble_GoesAwayWhenTheTurnEnds()
+        => await HeadlessGui.RunAsync(async () =>
+        {
+            await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
+            environment.Agent.Session.Append(new TurnStartPayload(1));
+            var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
+            environment.Agent.Inbox.Append(InboxTargets.NextTurn, MessageFactory.CreateUserText(QueuedText));
+            await GuiTestEnvironment.WaitForAsync(
+                viewModel.Messages,
+                () => viewModel.Messages.Any(message => message.IsQueued),
+                () => GuiTestEnvironment.DescribeChatState(viewModel));
+
+            environment.Agent.Session.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
+
+            await GuiTestEnvironment.WaitForAsync(
+                viewModel.Messages,
+                () => !viewModel.Messages.Any(message => message.IsQueued),
+                () => GuiTestEnvironment.DescribeChatState(viewModel));
+            Assert.False(viewModel.IsBusy);
+        });
 }

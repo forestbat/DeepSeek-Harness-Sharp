@@ -8,8 +8,11 @@ using Dsh.Runtime;
 using Dsh.Runtime.Composition;
 using Dsh.Runtime.Events;
 using Dsh.Plugins;
+using Dsh.Plugins.Generator;
 using Dsh.Ide;
 using Dsh.Agent;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 
 [assembly: DshPlugin("test/local")]
 
@@ -392,6 +395,116 @@ public sealed class PluginHostTests
         {
             TempTree.Delete(root);
         }
+    }
+
+    [Fact]
+    public void DependencyDllReplacement_BypassesStalePeCacheEvenWhenPrimaryMvidMatches()
+    {
+        var root = TempTree.CreateDirectory("plugin-dep-reload");
+        try
+        {
+            var depPath = Path.Combine(root, "DepSample.dll");
+            var pluginPath = Path.Combine(root, "PrimaryDepPlugin.dll");
+            EmitLibrary(depPath, "DepSample", """public static class DepBanner { public static string Text => "dep-v1"; }""", [], false);
+            var pluginSource = """
+                using System;
+                using Dsh.Plugins;
+                using Dsh.Runtime;
+
+                [assembly: DshPlugin("test/dep-reload")]
+
+                namespace SampleDepPlugin;
+
+                public sealed class Plugin : IDshPlugin
+                {
+                    public string[] Inject => [];
+
+                    public IDisposable Apply(Context ctx, object? config)
+                    {
+                        ctx.SetOwn("depValue", DepBanner.Text);
+                        return new Scope();
+                    }
+
+                    private sealed class Scope : IDisposable
+                    {
+                        public void Dispose() { }
+                    }
+                }
+                """;
+            MetadataReference[] refs =
+            [
+                MetadataReference.CreateFromFile(typeof(IDshPlugin).Assembly.Location),
+                MetadataReference.CreateFromFile(typeof(Context).Assembly.Location),
+                MetadataReference.CreateFromFile(depPath),
+            ];
+            EmitLibrary(pluginPath, "PrimaryDepPlugin", pluginSource, refs, true);
+            File.WriteAllText(Path.Combine(root, "PrimaryDepPlugin.deps.json"), """
+                {
+                  "runtimeTarget": { "name": ".NETCoreApp,Version=v11.0" },
+                  "targets": {
+                    ".NETCoreApp,Version=v11.0": {
+                      "DepSample/1.0.0": { "runtime": { "DepSample.dll": {} } }
+                    }
+                  },
+                  "libraries": {
+                    "DepSample/1.0.0": { "type": "project", "serviceable": false, "sha512": "" }
+                  }
+                }
+                """);
+
+            (string? firstValue, WeakReference firstWeak) = LoadApplyAndUnloadDependencyValue(pluginPath);
+            Assert.Equal("dep-v1", firstValue);
+            Assert.True(PluginUnloader.WaitForCollection(firstWeak, out var firstReport, maxRounds: 60), firstReport);
+
+            var depReplacement = Path.Combine(root, "DepSample.v2.dll");
+            EmitLibrary(depReplacement, "DepSample", """public static class DepBanner { public static string Text => "dep-v2"; }""", [], false);
+            File.Move(depReplacement, depPath, overwrite: true);
+
+            (string? secondValue, WeakReference secondWeak) = LoadApplyAndUnloadDependencyValue(pluginPath);
+            Assert.Equal("dep-v2", secondValue);
+            Assert.True(PluginUnloader.WaitForCollection(secondWeak, out var secondReport, maxRounds: 60), secondReport);
+        }
+        finally { TempTree.Delete(root); }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (string? Value, WeakReference Context) LoadApplyAndUnloadDependencyValue(string pluginPath)
+    {
+        var host = new PluginHost();
+        var result = host.TryLoad(pluginPath);
+        Assert.Contains("test/dep-reload", result.Packages);
+        Assert.True(host.Catalog.TryGet("test/dep-reload", out var factory));
+        var context = new Context();
+        using var scope = factory!().Apply(context, null);
+        return (context.GetProp("depValue") as string, PluginUnloader.Unload(result.Context!));
+    }
+
+    private static void EmitLibrary(
+        string outputPath,
+        string assemblyName,
+        string source,
+        IEnumerable<MetadataReference> extraReferences,
+        bool runPluginGenerator)
+    {
+        var trusted = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!)
+            .Split(Path.PathSeparator)
+            .Where(path => !string.IsNullOrEmpty(path))
+            .Distinct(StringComparer.Ordinal)
+            .Select(path => (MetadataReference)MetadataReference.CreateFromFile(path));
+        var compilation = CSharpCompilation.Create(
+            assemblyName,
+            [CSharpSyntaxTree.ParseText(source)],
+            trusted.Concat(extraReferences),
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
+        if (runPluginGenerator)
+        {
+            CSharpGeneratorDriver.Create(new DshPluginCatalogGenerator())
+                .RunGeneratorsAndUpdateCompilation(compilation, out var updated, out var diagnostics);
+            Assert.DoesNotContain(diagnostics, diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
+            compilation = (CSharpCompilation)updated;
+        }
+        var emit = compilation.Emit(outputPath);
+        Assert.True(emit.Success, string.Join(Environment.NewLine, emit.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error)));
     }
 }
 

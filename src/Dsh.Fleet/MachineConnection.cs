@@ -59,6 +59,8 @@ public sealed class MachineConnection : IWorkspaceMachine
 
     public event Action<IWorkspaceMachine>? SessionsChanged;
 
+    public event Action<IWorkspaceMachine>? SubagentsChanged;
+
     public event Action<IWorkspaceMachine>? PendingChanged;
 
     public event Action<IWorkspaceMachine, RemoteNotificationChange?>? NotificationsChanged;
@@ -370,13 +372,16 @@ public sealed class MachineConnection : IWorkspaceMachine
             throw new NotSupportedException("the Host does not provide core session and pending projections");
         var hasNotifications = client.Supports(NotificationsProtocol.Capability);
         var ready = new Task[hasNotifications ? 3 : 2];
-        var pumps = new Task[ready.Length + 1];
+        var pumps = new Task[ready.Length + 2];
         (pumps[0], ready[0]) = StartPump(client.PendingChangesAsync(cancellationToken), change => ReplacePending(change.Pending));
         (pumps[1], ready[1]) = StartPump(client.HostSessionChangesAsync(cancellationToken), ApplySession);
         if (hasNotifications)
             (pumps[2], ready[2]) = StartPump(client.Notifications.NotificationChangesAsync(cancellationToken), ApplyNotifications);
         else
             ApplyNotifications(null);
+        // 子代理推送没有"初始快照"这一步: 它的第一条可能永远不来(没有子代理就什么都不发),
+        // 所以它只当数据来源, 不参与"连接已就绪"的判定 —— 否则老宿主上会永远等在就绪上。
+        (pumps[^2], _) = StartPump(client.SubagentChangesAsync(cancellationToken), ApplySubagent);
         var watch = WatchAsync(link, cancellationToken);
         pumps[^1] = watch;
         return (pumps, Task.WhenAll(ready), watch);
@@ -502,6 +507,9 @@ public sealed class MachineConnection : IWorkspaceMachine
         }
         SessionsChanged?.Invoke(this);
     }
+
+    /** 子代理树变了: 与 SessionsChanged 分开报, 只有真正关心子树的地方(会话页的子代理面板)会重建。 */
+    private void ApplySubagent(RemoteSubagentChange change) => SubagentsChanged?.Invoke(this);
 
     private void ApplyNotifications(RemoteNotificationChange? change)
     {

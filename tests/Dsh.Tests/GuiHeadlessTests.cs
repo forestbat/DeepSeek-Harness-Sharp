@@ -679,7 +679,7 @@ public sealed class GuiHeadlessTests(ITestOutputHelper output)
             Assert.Equal("", viewModel.Composer.Input);
             // 文件引用按原样留在提示词里(正文由模型自己 read), 菜单选中后继续输入的提示词必须一起提交。
             await GuiTestEnvironment.WaitForAsync(viewModel.Messages,
-                () => viewModel.Messages.Any(message => message.Kind == MessageKind.User && message.Text == prompt),
+                () => viewModel.Messages.Any(message => message.Kind == MessageKind.User && !message.IsQueued && message.Text == prompt),
                 () => GuiTestEnvironment.DescribeChatState(viewModel));
             await GuiTestEnvironment.PumpAsync(environment.Agent.WhenIdle());
             Assert.Contains(environment.Agent.Session.SnapshotEvents(),

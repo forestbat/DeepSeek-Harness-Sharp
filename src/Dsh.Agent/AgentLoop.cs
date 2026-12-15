@@ -91,6 +91,9 @@ public sealed class AgentLoop : Service
         var agent = new AgentLoopAgent(owner, session.Id, options.AgentOptions ?? new AgentOptions(), session, SessionRepair.LastTurnOf);
         options.Setup?.Invoke(agent.Ctx);
         Ctx.Emit(new AgentSessionStartNotification(agent, "resume"));
+        // 运行时上下文投影一构造就把整份表面折到了末尾(见 `RuntimeContextProjection.Rebuild`):
+        // 既然这次恢复已经付过折叠, 就把检查点落下来, 下一次打开只补新事件、不再重折整条历史。
+        SessionRestore.SaveFoldCheckpoint(persistence, session.Id, session);
         return Task.FromResult<IAgent>(agent);
     }
 

@@ -24,8 +24,28 @@ public static class FilePathAccess
     private const uint WindowsFileIdInfoSize = 24;
     private const int WindowsInitialPathChars = 260;
     private const uint WindowsVolumeNameDos = 0;
+    private const int TransientIoRetryAttempts = 10;
+    private static readonly TimeSpan TransientIoRetryDelay = TimeSpan.FromMilliseconds(50);
 
     private readonly record struct FileIdentity(ulong Volume, ulong IdLow, ulong IdHigh);
+
+    /** Retries directory moves or deletes when Windows briefly holds handles during close unwind. */
+    public static void RetryTransientIo(Action action)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                action();
+                return;
+            }
+            catch (Exception error) when (attempt < TransientIoRetryAttempts && error is IOException or UnauthorizedAccessException)
+            {
+                Thread.Sleep(TransientIoRetryDelay);
+            }
+        }
+    }
 
     /** Compares existing directories by filesystem object identity, independently of path casing. */
     public static bool SameDirectory(string left, string right)

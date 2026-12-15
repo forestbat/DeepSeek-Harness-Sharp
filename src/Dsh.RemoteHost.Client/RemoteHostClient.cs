@@ -27,6 +27,9 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
     private readonly TaskCompletionSource _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Channel<RemoteSessionChange> _sessionChanges = Channel.CreateUnbounded<RemoteSessionChange>(new UnboundedChannelOptions { SingleReader = true });
 
+    /** 子代理树的变化: 与会话列表分开成流, 消费方只关心自己要刷新的那一类。 */
+    private readonly Channel<RemoteSubagentChange> _subagentChanges = Channel.CreateUnbounded<RemoteSubagentChange>(new UnboundedChannelOptions { SingleReader = true });
+
     /** 推送目标在握手之前就挂上: host 在 hello 应答之后立即补发未决请求, 晚挂会漏掉它们。 */
     private RemoteHostClient(MultiplexedRpcLink link)
     {
@@ -437,6 +440,9 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
     public IAsyncEnumerable<RemoteSessionChange> HostSessionChangesAsync(CancellationToken cancellationToken = default)
         => _sessionChanges.Reader.ReadAllAsync(cancellationToken);
 
+    public IAsyncEnumerable<RemoteSubagentChange> SubagentChangesAsync(CancellationToken cancellationToken = default)
+        => _subagentChanges.Reader.ReadAllAsync(cancellationToken);
+
     private async Task StopStreamAsync(string subscriptionId)
     {
         if (IsClosed)
@@ -467,6 +473,12 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
     public Task SessionsChangedAsync(RemoteSessionChange change, CancellationToken cancellationToken = default)
     {
         _sessionChanges.Writer.TryWrite(change);
+        return Task.CompletedTask;
+    }
+
+    public Task SubagentsChangedAsync(RemoteSubagentChange change, CancellationToken cancellationToken = default)
+    {
+        _subagentChanges.Writer.TryWrite(change);
         return Task.CompletedTask;
     }
 
@@ -510,6 +522,7 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
             stream.Writer.TryComplete(failure);
         _pendingChanges.Writer.TryComplete(failure);
         _sessionChanges.Writer.TryComplete(failure);
+        _subagentChanges.Writer.TryComplete(failure);
         _closed.TrySetResult();
     }
 
@@ -551,6 +564,9 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
 
         public async Task SessionsChangedAsync(RemoteSessionChange change, CancellationToken cancellationToken = default)
             => await (await OwnerAsync().ConfigureAwait(false)).SessionsChangedAsync(change, cancellationToken).ConfigureAwait(false);
+
+        public async Task SubagentsChangedAsync(RemoteSubagentChange change, CancellationToken cancellationToken = default)
+            => await (await OwnerAsync().ConfigureAwait(false)).SubagentsChangedAsync(change, cancellationToken).ConfigureAwait(false);
 
         public async Task NotifyChangedAsync(RemoteNotificationChange change, CancellationToken cancellationToken = default)
             => await (await OwnerAsync().ConfigureAwait(false)).NotifyChangedAsync(change, cancellationToken).ConfigureAwait(false);

@@ -167,6 +167,17 @@ public sealed record SubagentEndNotification(SubagentRunEndInfo Info) : INotific
     public static string EventName => "subagent/end";
 }
 
+/**
+ * 子代理树变了: 某个子会话开跑(Live=true)或收尾(Live=false)。
+ *
+ * 与 Start/End 通知的区别是它**广播到全局**: 那两个只发给父会话的 scope, 而"树变了"要能被
+ * 宿主/界面这类不站在那个 scope 里的观察者看到 —— 界面据此刷新子树, 不必每秒轮询。
+ */
+public sealed record SubagentTreeChangedNotification(SessionId ParentSession, SessionId ChildSession, bool Live) : INotification
+{
+    public static string EventName => "subagent/tree-changed";
+}
+
 /** 子会话身份事件:由 subagent 插件写入并注册编解码,界面只读地据此识别子代理会话。 */
 public sealed record SubagentDescriptorPayload(int Version, string Mode, string Provider, string? Label = null)
     : SessionEventPayload

@@ -95,10 +95,31 @@ public sealed record SessionEvent
         _lazy = resolve;
     }
 
+    /**
+     * **只读信封**的构造入口: 序号/类型/时刻马上可用(它们就在索引里), 负载仍等真正访问时才解。
+     *
+     * 类型与时刻也从信封填进来, 于是"按类型筛一遍历史"这种动作不必为每条事件解一帧 ——
+     * 否则每问一次 `Type` 都是解压 + 解码那一帧。
+     */
+    [SetsRequiredMembers]
+#pragma warning disable CS8618 // Data 由延迟来源提供
+    internal SessionEvent(long seq, string type, long time, Func<SessionEvent> resolve)
+#pragma warning restore CS8618
+    {
+        Seq = seq;
+        _type = type;
+        _time = time;
+        _lazy = resolve;
+    }
+
     private SessionEvent Resolved => _resolved ??= ((Func<SessionEvent>)_lazy!)();
 
     /** 只读信封事件的构造入口: 序号立刻可用, 类型/时刻/负载第一次用到时才由 `resolve` 解出。 */
     public static SessionEvent Deferred(long seq, Func<SessionEvent> resolve) => new(seq, resolve);
+
+    /** 带信封信息的只读事件: 序号/类型/时刻立即可用, 只有负载要等 `resolve`。 */
+    public static SessionEvent Deferred(long seq, string type, long time, Func<SessionEvent> resolve)
+        => new(seq, type, time, resolve);
 
     /** 事件类型。只读信封时由延迟来源解出(第一次访问才解)。 */
     public required string Type
