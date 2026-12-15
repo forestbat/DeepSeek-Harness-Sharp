@@ -37,6 +37,7 @@ public static class SubprocessSandboxOptions
             foreach (var path in new[] { "/etc/ssl/certs", "/usr/share/ca-certificates", "/etc/ld.so.cache", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf" })
                 if (Directory.Exists(path) || File.Exists(path))
                     runtimePaths.Add(path);
+        var writablePaths = BuildWritablePaths(spec, temporaryDirectory, allowWrite, deniedWritePath);
         return new SandboxProcessOptions
         {
             Executable = executable,
@@ -45,12 +46,38 @@ public static class SubprocessSandboxOptions
             GuestOnlyWorkingDirectory = !allowRead && !allowWrite,
             RuntimePaths = runtimePaths.ToArray(),
             ReadOnlyPaths = [.. (allowRead && !allowWrite ? new[] { spec.Cwd } : []), .. spec.AdditionalReadOnlyPaths],
-            WritablePaths = [.. (allowWrite ? new[] { spec.Cwd } : []), temporaryDirectory, .. spec.AdditionalWritablePaths],
+            WritablePaths = writablePaths,
             DeniedWritePaths = deniedWritePath is null ? [] : [deniedWritePath],
             AllowNetwork = allowNetwork,
             AllowChildProcesses = true,
             Environment = environment,
         };
+    }
+
+    private static string[] BuildWritablePaths(
+        SubprocessSpawnSpec spec,
+        string temporaryDirectory,
+        bool allowWrite,
+        string? deniedWritePath)
+    {
+        var paths = new List<string>();
+        if (allowWrite)
+            paths.Add(spec.Cwd);
+        paths.Add(temporaryDirectory);
+        paths.AddRange(spec.AdditionalWritablePaths);
+        if (allowWrite && !OperatingSystem.IsWindows())
+        {
+            var resolved = LinkedWorktreeGit.Resolve(spec.Cwd, paths);
+            if (resolved is { CommonDir: var commonDir }
+                && (deniedWritePath is null
+                    || !LinkedWorktreeGit.IsWithin(CanonicalFilePath.Canonicalize(deniedWritePath), commonDir)))
+            {
+                paths.Add(commonDir);
+            }
+        }
+        return [.. paths.Distinct(LinkedWorktreeGit.PathComparison == StringComparison.OrdinalIgnoreCase
+            ? StringComparer.OrdinalIgnoreCase
+            : StringComparer.Ordinal)];
     }
 
 }

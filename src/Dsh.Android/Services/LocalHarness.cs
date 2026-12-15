@@ -90,7 +90,8 @@ public sealed class LocalHarness(MachineStore machines, LocalAgentStore store, F
                 active?.Model,
                 active?.BaseUrl is { Length: > 0 } activeBaseUrl ? activeBaseUrl : null,
                 ApiKey: active?.ApiKey,
-                IsTui: false));
+                IsTui: false,
+                Client: "Android"));
             _tools = PhoneAgentTools.Register(_app.Ctx, new AndroidPhoneDevice(), new PhoneUiAutomation());
             _machineTools = MachineSessionTools.Register(_app.Ctx, links);
             var (serverSide, clientSide) = LocalDuplex.Create();

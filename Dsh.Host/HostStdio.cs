@@ -35,7 +35,7 @@ internal static class HostStdio
             return 0;
         }
 
-        using var app = await ConfigBoot.Compose(new HarnessOptions(home, Directory.GetCurrentDirectory(), IsTui: false),
+        using var app = await ConfigBoot.Compose(new HarnessOptions(home, Directory.GetCurrentDirectory(), IsTui: false, Client: "Host"),
             Plugins.Generated.DshPluginCatalog.CreatePluginRuntime).ConfigureAwait(false);
         if (app.Ctx.Get<LspServer>(LspServer.ServiceName, false) is not { } server)
         {
