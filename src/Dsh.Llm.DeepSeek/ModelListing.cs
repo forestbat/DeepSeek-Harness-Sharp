@@ -11,7 +11,8 @@ public sealed record DeepSeekListedModel(
     IReadOnlyList<string>? InputModalities = null,
     IReadOnlyList<string>? Efforts = null,
     string? DefaultEffort = null,
-    string? SystemPromptUpdate = null);
+    string? SystemPromptUpdate = null,
+    string? ToolUpdate = null);
 
 /**
  * Queries GET /models for the active credential and decodes endpoint-declared model capabilities.
@@ -128,7 +129,8 @@ public sealed class DeepSeekModelListing
                 Strings(entry, "input_modalities"),
                 effort.ValueKind == JsonValueKind.Object ? Strings(effort, "supported_levels") : null,
                 effort.ValueKind == JsonValueKind.Object ? String(effort, "default_level") : null,
-                messagesCap.ValueKind == JsonValueKind.Object ? String(messagesCap, "system_prompt_update") : null));
+                messagesCap.ValueKind == JsonValueKind.Object ? String(messagesCap, "system_prompt_update") : null,
+                messagesCap.ValueKind == JsonValueKind.Object ? String(messagesCap, "tool_update") : null));
         }
         return entries;
     }

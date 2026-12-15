@@ -78,7 +78,7 @@ internal static class AnthropicWire
 
     private static JsonArray SerializeMessages(GenerateOptions options)
         => new([.. options.Messages
-            .Where(message => message.Role != MessageRole.System)
+            .Where(message => message.Role is not (MessageRole.System or MessageRole.Developer))
             .Select(message => (JsonNode)SerializeMessage(options, message))]);
 
     private static JsonObject SerializeMessage(GenerateOptions options, Message message)
