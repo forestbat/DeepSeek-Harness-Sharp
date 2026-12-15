@@ -11,7 +11,8 @@ public sealed record PreparedLlmCall(
     LlmCallConfigAdapterDefaults AdapterDefaults,
     int? ContextWindow,
     Func<GenerateOptions, CancellationToken, IAsyncEnumerable<StreamChunk>> Stream,
-    string? SystemPromptUpdate = null);
+    string? SystemPromptUpdate = null,
+    string? ToolUpdate = null);
 
 public sealed class AdapterRegistrationHandle : IDisposable
 {
@@ -224,7 +225,8 @@ public sealed class LlmRuntime : Service
                 dispatched = true;
                 return StreamViaWaterfall(options, new PreparedDispatch(registration, adapterCall, modelInfo));
             },
-            modelInfo.SystemPromptUpdate));
+            modelInfo.SystemPromptUpdate,
+            modelInfo.ToolUpdate));
     }
 
     private LlmCallConfig ResolveCallWithInfo(LlmCallConfig config, LlmResolvedModelInfo info)
@@ -282,9 +284,13 @@ public sealed class LlmRuntime : Service
             var registration = prepared?.Registration ?? RegistrationFor(options.Provider, options.SessionId?.Value);
             var dispatch = prepared?.AdapterCall.Stream ?? registration.Adapter.Stream;
             var modelInfo = prepared?.ModelInfo ?? registration.Adapter.ResolveModel(options.Model);
+            var toolProjected = ToolUpdates.Project(options.Messages, options.Tools, modelInfo?.ToolUpdate, options.ToolHistory);
+            var withTools = ReferenceEquals(toolProjected.Messages, options.Messages) && ReferenceEquals(toolProjected.Tools, options.Tools)
+                ? options
+                : options.WithProjection(toolProjected.Messages, toolProjected.Tools);
             // 先补缺字节的图(会话里引用了、盘上已没有), 再按模型能力决定要不要把图换成纯文本提示。
             var request = TextOnlyImages.Project(
-                MissingImages.Project(options, message => Ctx.LoggerFor("llm").Warn(message)),
+                MissingImages.Project(withTools, message => Ctx.LoggerFor("llm").Warn(message)),
                 modelInfo?.InputModalities);
             iterator = dispatch(request, options.Cancellation).GetAsyncEnumerator(options.Cancellation);
         }

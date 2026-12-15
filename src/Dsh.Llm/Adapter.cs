@@ -3,7 +3,11 @@ using System.Text.Json.Nodes;
 
 namespace Dsh.Llm;
 
-public sealed record ToolSchema(string Name, string Description, JsonObject Parameters);
+public sealed record ToolSchema(string Name, string Description, JsonObject Parameters, bool? DeferLoading = null);
+
+public sealed record ToolHistoryUpdate(MessageId MessageId, IReadOnlyList<ToolSchema> Additions);
+
+public sealed record ToolHistory(IReadOnlyList<ToolSchema> Tools, IReadOnlyList<ToolHistoryUpdate> Updates);
 
 public sealed record LlmCallConfig(
     string Provider,
@@ -49,20 +53,26 @@ public class GenerateOptions
     /** 请求期注入的附件字节: ImageAttachmentRef.AttachmentId -> 字节。适配器据此把 ImageBlock 序列化为真实图片。 */
     public IReadOnlyDictionary<string, byte[]>? Attachments { get; init; }
 
+    /** Capability-independent baseline tools and developer-message addition definitions for this series. */
+    public ToolHistory? ToolHistory { get; init; }
+
     /** 复制请求并替换取消令牌(看门狗需要用一个可自己取消的令牌驱动适配器)。 */
-    public GenerateOptions WithCancellation(CancellationToken cancellationToken) => Copy(Messages, cancellationToken);
+    public GenerateOptions WithCancellation(CancellationToken cancellationToken) => Copy(Messages, Tools, cancellationToken);
 
     /** Copies the request with request-time messages, such as a projection for the target model. */
-    public GenerateOptions WithMessages(IReadOnlyList<Message> messages) => Copy(messages, Cancellation);
+    public GenerateOptions WithMessages(IReadOnlyList<Message> messages) => Copy(messages, Tools, Cancellation);
 
-    private GenerateOptions Copy(IReadOnlyList<Message> messages, CancellationToken cancellationToken) => new()
+    public GenerateOptions WithProjection(IReadOnlyList<Message> messages, IReadOnlyList<ToolSchema>? tools)
+        => Copy(messages, tools, Cancellation);
+
+    private GenerateOptions Copy(IReadOnlyList<Message> messages, IReadOnlyList<ToolSchema>? tools, CancellationToken cancellationToken) => new()
     {
         Provider = Provider,
         Model = Model,
         ReasoningEffort = ReasoningEffort,
         Messages = messages,
         System = System,
-        Tools = Tools,
+        Tools = tools,
         Temperature = Temperature,
         MaxTokens = MaxTokens,
         Stop = Stop,
@@ -70,6 +80,7 @@ public class GenerateOptions
         Purpose = Purpose,
         Cancellation = cancellationToken,
         Attachments = Attachments,
+        ToolHistory = ToolHistory,
     };
 }
 
@@ -98,11 +109,18 @@ public sealed record LlmResolvedModelInfo(
     int? ContextWindow = null,
     int? DefaultMaxTokens = null,
     LlmModelReasoningInfo? Reasoning = null,
-    string? SystemPromptUpdate = null);
+    string? SystemPromptUpdate = null,
+    string? ToolUpdate = null);
 
 public static class SystemPromptUpdateModes
 {
     /** 变化后的系统提示叠在历史尾部(供应商接受对话中途的 system 消息), 前缀逐字节不变, 缓存可延续; 未声明时为原地改写。 */
+    public const string InHistory = "in-history";
+}
+
+public static class ToolUpdateModes
+{
+    public const string AdditionOnly = "addition-only";
     public const string InHistory = "in-history";
 }
 
