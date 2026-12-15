@@ -3003,6 +3003,35 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private IReadOnlyList<MentionSessionInfo> CurrentMentionSessions()
         => [.. _catalog.Load().Select(node => new MentionSessionInfo(node.SessionId.Value, node.Title, null))];
 
+    private async Task<IReadOnlyList<MentionPluginInfo>> CurrentMentionPluginsAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            var client = await _chat.ClientAsync(cancellationToken);
+            var plugins = await client.Plugins.ListPluginsAsync(cancellationToken);
+            return [.. plugins.Select(plugin => new MentionPluginInfo(plugin.Package, null, plugin.Description, plugin.Enabled))];
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            return CurrentMentionPluginsFallback();
+        }
+    }
+
+    private IReadOnlyList<MentionPluginInfo> CurrentMentionPluginsFallback()
+    {
+        var manager = _ctx.Get<HarnessPluginManager>("pluginManager", strict: false);
+        if (manager is not null)
+            return [.. manager.GetInstalledPlugins().Select(MentionPluginInfo.FromMetadata)];
+        var plugins = _settings.Load().Plugins;
+        return [.. plugins
+            .OrderBy(entry => entry.Key, StringComparer.Ordinal)
+            .Select(entry => new MentionPluginInfo(entry.Key, null, null, entry.Value.Enabled))];
+    }
+
     private void RefreshSuggestions()
     {
         if (_updatingSuggestions || _disposed)
@@ -3033,14 +3062,15 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             await Task.Delay(60, cancellationToken);
             var sessions = CurrentMentionSessions();
+            var plugins = await CurrentMentionPluginsAsync(cancellationToken);
             var cwd = _chat.Header.Cwd ?? Environment.CurrentDirectory;
-            var candidates = await MentionResolver.ResolveCandidatesAsync(
-                input[(start + 1)..end], cwd, sessions, cancellationToken);
+            var candidates = await MentionResolver.ResolveCandidateItemsAsync(
+                input[(start + 1)..end], cwd, sessions, plugins, cancellationToken);
             if (cancellationToken.IsCancellationRequested || _disposed
                 || !string.Equals(Composer.Input, input, StringComparison.Ordinal)
                 || Composer.CaretIndex != caret)
                 return;
-            ApplySuggestions([.. candidates.Select(candidate => new SuggestionViewModel("mention", $"@{candidate}", "", candidate))]);
+            ApplySuggestions([.. candidates.Select(ToMentionSuggestion)]);
         }
         catch (OperationCanceledException)
         {
@@ -3195,9 +3225,12 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     {
         var token = input[(start + 1)..end];
         var cwd = _chat.Header.Cwd ?? Environment.CurrentDirectory;
-        return [.. MentionResolver.ResolveCandidates(token, cwd, CurrentMentionSessions())
-            .Select(candidate => new SuggestionViewModel("mention", $"@{candidate}", "", candidate))];
+        return [.. MentionResolver.ResolveCandidateItems(token, cwd, CurrentMentionSessions(), CurrentMentionPluginsFallback())
+            .Select(ToMentionSuggestion)];
     }
+
+    private static SuggestionViewModel ToMentionSuggestion(MentionCandidate candidate)
+        => new("mention", candidate.Label, candidate.Description, candidate.InsertText);
 
     private void ApplySuggestion(SuggestionViewModel suggestion)
     {

@@ -37,7 +37,10 @@ public sealed partial class ChatWindow : IDisposable
     private readonly Dictionary<int, ITuiPane> _panes = [];
     private readonly List<OverviewItem> _overviewItems = [];
     private readonly List<SubagentNode> _agentItems = [];
+    private const long PluginRefreshMinIntervalMs = 2000;
     private IReadOnlyList<MentionSessionInfo>? _sessionInfos;
+    private IReadOnlyList<MentionPluginInfo>? _pluginInfos;
+    private long _pluginInfosRefreshedAt;
     private IReadOnlyList<string> _skillCandidates = [];
     private readonly Dictionary<string, IdeHistoryMoment> _ideTimelineMoments = new(StringComparer.Ordinal);
     private (SessionId Session, string Target, IReadOnlyList<IdeRestorePreview> Previews)? _ideRestorePreview;
@@ -1222,6 +1225,48 @@ public sealed partial class ChatWindow : IDisposable
     internal void InvalidateSessionInfos()
         => _sessionInfos = null;
 
+    internal IReadOnlyList<MentionPluginInfo> CurrentPlugins()
+    {
+        var manager = _ctx.Get<HarnessPluginManager>("pluginManager", false);
+        if (manager is not null)
+            return [.. manager.GetInstalledPlugins().Select(MentionPluginInfo.FromMetadata)];
+
+        var stale = Environment.TickCount64 - _pluginInfosRefreshedAt >= PluginRefreshMinIntervalMs;
+        if (_pluginInfos is not null && !stale)
+            return _pluginInfos;
+
+        try
+        {
+            if (_ctx.GetProp(Dsh.Workspace.WorkspaceHostProp.Name) is Dsh.Workspace.IWorkspaceHost host)
+            {
+                var remote = host.Plugins.ListPluginsAsync(_lifetime.Token).GetAwaiter().GetResult();
+                _pluginInfos = [.. remote.Select(plugin => new MentionPluginInfo(plugin.Package, null, plugin.Description, plugin.Enabled))];
+                _pluginInfosRefreshedAt = Environment.TickCount64;
+                return _pluginInfos;
+            }
+            if (File.Exists(_home.SettingsFile))
+            {
+                _pluginInfos = [.. HarnessSettings.Load(_home).Plugins
+                    .OrderBy(entry => entry.Key, StringComparer.Ordinal)
+                    .Select(entry => new MentionPluginInfo(entry.Key, null, null, entry.Value.Enabled))];
+                _pluginInfosRefreshedAt = Environment.TickCount64;
+                return _pluginInfos;
+            }
+        }
+        catch (Exception error)
+        {
+            _ctx.LoggerFor("tui").Warn($"failed to list plugins: {error.Message}");
+        }
+        _pluginInfos ??= [];
+        return _pluginInfos;
+    }
+
+    internal void InvalidatePluginInfos()
+    {
+        _pluginInfos = null;
+        _pluginInfosRefreshedAt = 0;
+    }
+
     private const int GitRefreshMinIntervalMs = 1500;
 
     private IReadOnlyList<string>? _gitLines;
@@ -1378,6 +1423,7 @@ public sealed partial class ChatWindow : IDisposable
                     pane.SendUserText(text);
                 return;
             }
+            QueueAction(InvalidatePluginInfos);
 
             // 命令结果按展示意图落地: Info 进结果浮层(单行进状态行), Silent 最多在状态行留一句。
             // 绝不写转录 —— 命令输出与对话消息混在一起, 用户分不清哪句是自己说过的。

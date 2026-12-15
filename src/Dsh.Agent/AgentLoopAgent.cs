@@ -60,6 +60,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
     private readonly ConcurrentDictionary<MessageId, MessageAttribution> _attributions = [];
     private volatile MessageAttribution? _activeTurnAttribution;
     private readonly Action<Session, SessionEvent> _onSessionAppended;
+    private readonly ReferencedPluginsProjection _referencedPlugins;
 
     public MessageAttribution? ActiveTurnAttribution => _activeTurnAttribution;
     private PromptAssembly? _pendingAssembly;
@@ -97,6 +98,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
         _systemPrompt = new SystemPromptProjection(session);
         _onSessionAppended = OnSessionAppended;
         session.Appended += _onSessionAppended;
+        _referencedPlugins = new ReferencedPluginsProjection(Ctx);
     }
 
     internal static readonly object AgentContextKey = new();
@@ -106,6 +108,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
     {
         Session.Appended -= _onSessionAppended;
         Inbox.Dispose();
+        _referencedPlugins.Dispose();
         _runtimeContext.Dispose();
     }
 
