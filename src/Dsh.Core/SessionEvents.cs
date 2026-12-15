@@ -214,11 +214,19 @@ public static class SessionEventTypes
     public const string WorkingDirectoryChange = "working-directory/change";
     /** 回退: 只追加的事件, 表面上把 TargetSeq 之后的内容收掉(见 SessionRevertPayload)。 */
     public const string SessionRevert = SessionRevertPayload.EventType;
+    public const string ImageOffload = "image/offload";
 
     public static readonly IReadOnlySet<string> SurfaceEligible = new HashSet<string>
     {
         UserMessage, SystemMessage, AssistantMessage, ToolResult, SessionRevertPayload.EventType,
     };
+}
+
+public sealed record ImageOffloadTarget(long Seq, IReadOnlyList<int> ImageIndexes);
+
+public sealed record ImageOffloadPayload(IReadOnlyList<ImageOffloadTarget> Targets) : SessionEventPayload
+{
+    public override string Type => SessionEventTypes.ImageOffload;
 }
 
 /** Producer markers carried by system messages, available to every client renderer. */

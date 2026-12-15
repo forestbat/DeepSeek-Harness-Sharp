@@ -38,6 +38,63 @@ public static class Surface
         _ => null,
     };
 
+    public static Message? DeriveEventMessage(SessionEvent sessionEvent, IReadOnlyList<int>? offloadedImageIndexes)
+    {
+        var message = DeriveEventMessage(sessionEvent);
+        if (message is null || offloadedImageIndexes is null || offloadedImageIndexes.Count == 0)
+            return message;
+        return OffloadMessageImages(message, offloadedImageIndexes);
+    }
+
+    public static Message OffloadMessageImages(Message message, IReadOnlyList<int> imageIndexes)
+    {
+        if (imageIndexes.Count == 0)
+            throw new InvalidOperationException("image/offload: imageIndexes must not be empty");
+        var previous = -1;
+        foreach (var index in imageIndexes)
+        {
+            if (index <= previous)
+                throw new InvalidOperationException("image/offload: imageIndexes must be strictly increasing non-negative integers");
+            previous = index;
+        }
+        var imageIndex = 0;
+        var selected = 0;
+        IReadOnlyList<ContentBlock> RewriteBlocks(IReadOnlyList<ContentBlock> blocks)
+        {
+            List<ContentBlock>? next = null;
+            for (var index = 0; index < blocks.Count; index++)
+            {
+                var block = blocks[index];
+                var projected = block;
+                if (block is ImageBlock image)
+                {
+                    if (selected < imageIndexes.Count && imageIndex == imageIndexes[selected])
+                    {
+                        if (image.Offloaded)
+                            throw new InvalidOperationException($"image/offload: image index {imageIndex} is already offloaded");
+                        projected = image with { Offloaded = true };
+                        selected += 1;
+                    }
+                    imageIndex += 1;
+                }
+                else if (block is ToolResultBlock result && OffloadedImages.HasAnyImage(result.Content))
+                {
+                    var updatedInner = RewriteBlocks(result.Content);
+                    if (!ReferenceEquals(updatedInner, result.Content))
+                        projected = result with { Content = updatedInner };
+                }
+                if (!ReferenceEquals(projected, block))
+                    next ??= [.. blocks.Take(index)];
+                next?.Add(projected);
+            }
+            return next ?? blocks;
+        }
+        var content = RewriteBlocks(message.Content);
+        if (selected != imageIndexes.Count)
+            throw new InvalidOperationException($"image/offload: image index {imageIndexes[selected]} does not exist");
+        return message with { Content = content };
+    }
+
     private static void AssertSystemMessage(SessionEvent sessionEvent)
     {
         if (sessionEvent.Type != SessionEventTypes.SystemMessage || sessionEvent.Data is not SystemMessagePayload payload)
@@ -143,6 +200,8 @@ public static class Surface
         /** 回退: 收掉的区间**不留节点**(与摘要不同, 回退要的结果是那一段不存在)。 */
         public sealed record Revert(long Seq, long Start, long End, int StartIdx, int EndIdx, IReadOnlyList<long> ShadowedSeqs) : Plan;
 
+        public sealed record ImageOffload(IReadOnlyList<ImageOffloadTarget> Targets) : Plan;
+
         /**
          * 要替换的区间整个不在本地表面上(已经被更早的一次替换收掉): 表面上什么都不用改。
          *
@@ -161,6 +220,8 @@ public static class Surface
         /** 折叠时降级处理过的问题(读路径): 不阻断加载, 但要留痕。 */
         public List<string> Damage = [];
 
+        public Dictionary<long, List<int>> OffloadedImages = [];
+
         public int ReplaceGeneration;
     }
 
@@ -178,6 +239,16 @@ public static class Surface
         var surfaceOp = sessionEvent.SurfaceOp;
         if (sessionEvent.Type == SessionEventTypes.SessionRevert && sessionEvent.Data is SessionRevertPayload revert)
             return PlanRevert(state, sessionEvent, revert, surfaceOp, strict);
+        if (sessionEvent.Type == SessionEventTypes.ImageOffload)
+        {
+            if (surfaceOp is not null)
+                throw new InvalidOperationException("session event \"image/offload\" is not surface-eligible and cannot carry surfaceOp");
+            if (sessionEvent.SourceEventSeqs is not null)
+                throw new InvalidOperationException("session event \"image/offload\" is not surface-eligible and cannot carry sourceEventSeqs");
+            if (sessionEvent.Data is not ImageOffloadPayload offload)
+                throw new InvalidOperationException("image/offload event missing targets payload");
+            return PlanImageOffload(state, offload, eventAt);
+        }
         if (!IsSurfaceEligibleType(sessionEvent.Type))
         {
             if (surfaceOp is not null)
@@ -235,12 +306,29 @@ public static class Surface
             case Plan.Replace replace:
                 state.Nodes.RemoveRange(replace.StartIdx, replace.EndIdx - replace.StartIdx + 1);
                 state.Nodes.Insert(replace.StartIdx, replace.Seq);
+                foreach (var seq in replace.ShadowedSeqs)
+                    state.OffloadedImages.Remove(seq);
                 state.ReplaceGeneration += 1;
                 return new SurfaceFoldReplacement(replace.Seq, replace.Start, replace.End, replace.ShadowedSeqs);
             case Plan.Revert revert:
                 state.Nodes.RemoveRange(revert.StartIdx, revert.EndIdx - revert.StartIdx + 1);
+                foreach (var seq in revert.ShadowedSeqs)
+                    state.OffloadedImages.Remove(seq);
                 state.ReplaceGeneration += 1;
                 return new SurfaceFoldReplacement(revert.Seq, revert.Start, revert.End, revert.ShadowedSeqs);
+            case Plan.ImageOffload offload:
+                foreach (var target in offload.Targets)
+                {
+                    if (!state.OffloadedImages.TryGetValue(target.Seq, out var list))
+                    {
+                        list = [];
+                        state.OffloadedImages[target.Seq] = list;
+                    }
+                    list.AddRange(target.ImageIndexes);
+                    list.Sort();
+                }
+                state.ReplaceGeneration += 1;
+                return null;
             case Plan.None none:
                 // 表面上没有它要改的东西, 但这次替换确实发生过: 记下来供诊断, 不动节点表。
                 state.ReplaceGeneration += 1;
@@ -283,6 +371,55 @@ public static class Surface
                 $"session/revert at seq {sessionEvent.Seq} must cover [{replace.Start}, {replace.End}] back from seq {revert.TargetSeq}, local surface ends at {shadowed[^1]}");
         AssertProvenance(state, sessionEvent, shadowed, strict);
         return new Plan.Revert(sessionEvent.Seq, replace.Start, replace.End, firstIdx, state.Nodes.Count - 1, shadowed);
+    }
+
+    private static Plan.ImageOffload PlanImageOffload(
+        FoldState state,
+        ImageOffloadPayload payload,
+        Func<long, SessionEvent?> eventAt)
+    {
+        if (payload.Targets is not { Count: > 0 })
+            throw new InvalidOperationException("image/offload: data must contain a nonempty targets array");
+
+        var seenSeqs = new HashSet<long>();
+        var nodes = new HashSet<long>(state.Nodes);
+        foreach (var target in payload.Targets)
+        {
+            if (target.Seq < 0)
+                throw new InvalidOperationException("image/offload: target seq must be non-negative");
+            if (!seenSeqs.Add(target.Seq))
+                throw new InvalidOperationException($"image/offload: duplicate target seq {target.Seq}");
+            if (!nodes.Contains(target.Seq))
+                throw new InvalidOperationException($"image/offload: target seq {target.Seq} is not a current surface node");
+            if (target.ImageIndexes is not { Count: > 0 })
+                throw new InvalidOperationException("image/offload: each target must contain nonempty imageIndexes");
+            var previous = -1;
+            foreach (var index in target.ImageIndexes)
+            {
+                if (index <= previous)
+                    throw new InvalidOperationException("image/offload: imageIndexes must be strictly increasing non-negative integers");
+                previous = index;
+            }
+            var existing = state.OffloadedImages.GetValueOrDefault(target.Seq);
+            if (existing is not null)
+            {
+                foreach (var index in target.ImageIndexes)
+                {
+                    if (existing.Contains(index))
+                        throw new InvalidOperationException($"image/offload: image index {index} at seq {target.Seq} is already offloaded");
+                }
+            }
+            if (eventAt(target.Seq) is { } source)
+            {
+                if (source.Type is not (SessionEventTypes.UserMessage or SessionEventTypes.ToolResult))
+                    throw new InvalidOperationException($"image/offload: target seq {target.Seq} must be user/message or tool/result");
+                var baseMessage = DeriveEventMessage(source)
+                    ?? throw new InvalidOperationException($"image/offload: target seq {target.Seq} produced no message");
+                var projected = existing is { Count: > 0 } ? OffloadMessageImages(baseMessage, existing) : baseMessage;
+                _ = OffloadMessageImages(projected, target.ImageIndexes);
+            }
+        }
+        return new Plan.ImageOffload(payload.Targets);
     }
 
     public static SurfaceFoldResult Fold(IReadOnlyList<SessionEvent> events)
@@ -331,7 +468,41 @@ public static class Surface
             // 节点为空也是有效状态(整条历史被 rewind 撤销到起点): 关键是"折到第几条", 不记它下次就得把前缀重折一遍。
             _state.Nodes.AddRange(fold.Nodes);
             _state.ReplaceGeneration = fold.ReplaceGeneration;
+            if (fold.OffloadedImages is { Count: > 0 } offloaded)
+            {
+                foreach (var target in offloaded)
+                {
+                    if (target.ImageIndexes.Count > 0)
+                        _state.OffloadedImages[target.Seq] = [.. target.ImageIndexes];
+                }
+            }
             _lastProcessedSeq = fold.TotalEvents - 1;
+        }
+
+        public IReadOnlyList<int>? OffloadedIndexesFor(long seq)
+        {
+            lock (_gate)
+            {
+                EnsureProcessedLocked(_logProvider());
+                return _state.OffloadedImages.TryGetValue(seq, out var indexes) ? [.. indexes] : null;
+            }
+        }
+
+        public IReadOnlyList<ImageOffloadTarget>? OffloadedImageTargets()
+        {
+            lock (_gate)
+            {
+                EnsureProcessedLocked(_logProvider());
+                if (_state.OffloadedImages.Count == 0)
+                    return null;
+                return
+                [
+                    .. _state.OffloadedImages
+                        .Where(pair => pair.Value.Count > 0)
+                        .OrderBy(pair => pair.Key)
+                        .Select(pair => new ImageOffloadTarget(pair.Key, [.. pair.Value])),
+                ];
+            }
         }
 
         /** 已经折到的事件序号(含): -1 表示还没有折过。派生缓存据此判断"要不要先折一遍"。 */
@@ -462,6 +633,7 @@ public static class Surface
             {
                 _state.Nodes.Clear();
                 _state.ReplaceGeneration = 0;
+                _state.OffloadedImages.Clear();
                 _state.Damage.Clear();
                 _replacements.Clear();
                 _pendingPlan = null;

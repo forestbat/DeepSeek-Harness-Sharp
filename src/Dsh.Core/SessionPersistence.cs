@@ -207,7 +207,8 @@ public sealed record SurfaceFoldSnapshot(
     long TotalEvents,
     int ReplaceGeneration,
     EpochHeader? RequestHeader = null,
-    RequestContextPayload? RequestContext = null)
+    RequestContextPayload? RequestContext = null,
+    IReadOnlyList<ImageOffloadTarget>? OffloadedImages = null)
 {
     /** 快照只对"日志没变短、事件没变少"的日志有效。 */
     public bool Fits(long logLength, long totalEvents)
@@ -228,12 +229,23 @@ public sealed record SurfaceFoldSnapshot(
         if (totalEvents <= 0)
             return null;
         var nodes = Nodes.Where(seq => seq < totalEvents).ToList();
-        return nodes.Count == 0 && totalEvents < TotalEvents ? null : this with { Nodes = nodes, TotalEvents = totalEvents };
+        var offloaded = OffloadedImages?.Where(target => target.Seq < totalEvents).ToList();
+        return nodes.Count == 0 && totalEvents < TotalEvents
+            ? null
+            : this with
+            {
+                Nodes = nodes,
+                TotalEvents = totalEvents,
+                OffloadedImages = offloaded is { Count: > 0 } ? offloaded : null,
+            };
     }
 }
 
 /** 折叠检查点的尾部信息: 尾窗里常常没有这两条事件, 带上它们才能少扫一遍前缀。 */
-public sealed record SurfaceFoldMeta(EpochHeader? RequestHeader, RequestContextPayload? RequestContext);
+public sealed record SurfaceFoldMeta(
+    EpochHeader? RequestHeader,
+    RequestContextPayload? RequestContext,
+    IReadOnlyList<ImageOffloadTarget>? OffloadedImages = null);
 
 public static class SessionPersistenceMetadata
 {

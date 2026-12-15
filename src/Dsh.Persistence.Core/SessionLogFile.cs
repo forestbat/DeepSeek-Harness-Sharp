@@ -312,11 +312,11 @@ public static class SessionLogFile
             plain.AddRange(ZstdFrames.DecompressFrame(bytes, payload.Start, payload.End - payload.Start, payload.Start));
             var nodes = SurfaceFoldCodec.DecodeNodes([.. plain], count);
             // 第三帧(如果有)是 request/header 与 request/context 的折叠值: 老检查点没有这一帧, 读到就是没有。
-            var (snapshotHeader, snapshotContext) = scan.Frames.Count > 2
-                ? SurfaceFoldCodec.DecodeMeta(ZstdFrames.DecompressFrame(bytes,
+            var (snapshotHeader, snapshotContext, offloadedImages) = scan.Frames.Count > 2
+                ? SurfaceFoldCodec.DecodeMetaState(ZstdFrames.DecompressFrame(bytes,
                     scan.Frames[2].Start, scan.Frames[2].End - scan.Frames[2].Start, scan.Frames[2].Start))
-                : (null, null);
-            return new SurfaceFoldSnapshot(nodes, length, total, generation, snapshotHeader, snapshotContext);
+                : (null, null, null);
+            return new SurfaceFoldSnapshot(nodes, length, total, generation, snapshotHeader, snapshotContext, offloadedImages);
         }
         catch (Exception error) when (error is IOException or FormatException or UnauthorizedAccessException)
         {

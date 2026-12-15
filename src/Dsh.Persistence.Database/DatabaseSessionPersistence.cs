@@ -606,12 +606,12 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
                     var nodes = SurfaceFoldCodec.DecodeAll(statement.Bytes(2) ?? []);
                     // 尾部信息(request/header 与 request/context 的折叠值)随检查点一起存: 尾窗里常常没有这两条,
                     // 没有它们就得从日志尾部往前扫一遍(单页 3~5s), 窗口化的收益会被吃掉。
-                    var (header, context) = statement.Bytes(3) is { Length: > 0 } meta
-                        ? SurfaceFoldCodec.DecodeMeta(meta)
-                        : (null, null);
+                    var (header, context, offloadedImages) = statement.Bytes(3) is { Length: > 0 } meta
+                        ? SurfaceFoldCodec.DecodeMetaState(meta)
+                        : (null, null, null);
                     var written = statement.Int(0);
                     snapshot = new SurfaceFoldSnapshot(nodes, written, written,
-                        checked((int)statement.Int(1)), header, context);
+                        checked((int)statement.Int(1)), header, context, offloadedImages);
                 }
                 catch (FormatException)
                 {
