@@ -35,7 +35,21 @@ public sealed class Plugin(string packageName) : IDshPlugin
         var manager = new PersistentAgentManager(ctx);
         var bus = new AgentMessageBus(ctx);
         var tools = AgentCoordinationTools.Register(ctx);
-        return new DisposeBag(tools, manager, bus);
+        var extensions = DeepSeekBuiltInExtensions.Register(ctx, DeepSeekExtensionsFrom(config));
+        return new DisposeBag(tools, manager, bus, extensions);
+    }
+
+    private static DeepSeekExtensionsOptions DeepSeekExtensionsFrom(object? config)
+    {
+        var dict = config as IReadOnlyDictionary<string, object?>;
+        var allowed = dict?.GetValueOrDefault("sessionLogAllowedEndpoints") as IEnumerable<object?>;
+        return new DeepSeekExtensionsOptions
+        {
+            SessionLogEnabled = BoolOf(dict, "sessionLogEnabled") ?? true,
+            SessionLogMaxBytes = IntOf(dict, "sessionLogMaxBytes") ?? DeepSeekExtensionsOptions.DefaultSessionLogMaxBytes,
+            AllowedSessionLogEndpoints = allowed?.OfType<string>().ToList() ?? [],
+            PluginPackagesEnabled = BoolOf(dict, "pluginPackagesEnabled") ?? true,
+        };
     }
 
     private static ISessionPersistence PersistenceOf(Context ctx)
