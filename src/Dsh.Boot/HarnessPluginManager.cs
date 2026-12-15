@@ -60,6 +60,48 @@ public sealed class HarnessPluginManager : IDisposable
         .OrderBy(name => name, StringComparer.Ordinal)
         .ToList();
 
+    /** Returns active plugin package identities (name and optional version) sorted deterministically. */
+    public IReadOnlyList<(string Name, string? Version)> ActivePackageIdentities()
+    {
+        var seen = new HashSet<(string Name, string? Version)>();
+        var list = new List<(string Name, string? Version)>();
+        foreach (var activation in _composition.Activations)
+        {
+            if (activation.State != ActivationState.Active || string.IsNullOrWhiteSpace(activation.Name))
+                continue;
+            var version = ResolvePackageVersion(activation.Name);
+            if (seen.Add((activation.Name, version)))
+                list.Add((activation.Name, version));
+        }
+        list.Sort(static (left, right) =>
+        {
+            var byName = string.CompareOrdinal(left.Name, right.Name);
+            return byName != 0 ? byName : string.CompareOrdinal(left.Version ?? "", right.Version ?? "");
+        });
+        return list;
+    }
+
+    private string? ResolvePackageVersion(string package)
+    {
+        if (!_host.Catalog.TryGet(package, out var create))
+            return null;
+        try
+        {
+            var assembly = create().GetType().Assembly;
+            var raw = assembly.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+                .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
+                .FirstOrDefault()?.InformationalVersion;
+            if (string.IsNullOrWhiteSpace(raw))
+                return assembly.GetName().Version?.ToString();
+            var plus = raw.IndexOf('+');
+            return (plus >= 0 ? raw[..plus] : raw).Trim() is { Length: > 0 } clean ? clean : null;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
     public string Describe(string package)
     {
         if (_sandbox?.IsFaulted(package) == true)
