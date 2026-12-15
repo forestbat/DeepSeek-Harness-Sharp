@@ -54,7 +54,9 @@ public static class WireSerialize
     public static (IReadOnlyList<WireMessage> Messages, string? HistorySystem) SerializeMessagesWithSystem(
         GenerateOptions options,
         bool inHistory = true,
-        Action<string>? onReplayDegrade = null)
+        Action<string>? onReplayDegrade = null,
+        IReadOnlyDictionary<string, string>? fileIds = null,
+        Action<ImageAttachmentRef, string, ImageWireLocation>? onFileImage = null)
     {
         var messages = new List<WireMessage>();
         var systemParts = new List<string>();
@@ -110,7 +112,16 @@ public static class WireSerialize
                 continue;
             }
 
-            var userContent = SerializeUserTurnBlocks(options, message.Content);
+            var messageNumber = messages.Count + 1;
+            var imageCounter = 0;
+            Action<ImageAttachmentRef, string>? trackImage = onFileImage is null
+                ? null
+                : (attachment, fileId) =>
+                {
+                    imageCounter += 1;
+                    onFileImage(attachment, fileId, new ImageWireLocation(messageNumber, imageCounter));
+                };
+            var userContent = SerializeUserTurnBlocks(options, message.Content, fileIds, trackImage);
             if (userContent.Count == 0)
                 continue;
             AppendMerged(messages, "user", userContent);
@@ -130,9 +141,11 @@ public static class WireSerialize
         RequestDefaults defaults,
         int defaultMaxTokens = DeepSeekConnectionOptions.DefaultMaxTokens,
         bool inHistory = true,
-        Action<string>? onReplayDegrade = null)
+        Action<string>? onReplayDegrade = null,
+        IReadOnlyDictionary<string, string>? fileIds = null,
+        Action<ImageAttachmentRef, string, ImageWireLocation>? onFileImage = null)
     {
-        var (messages, historySystem) = SerializeMessagesWithSystem(options, inHistory, onReplayDegrade);
+        var (messages, historySystem) = SerializeMessagesWithSystem(options, inHistory, onReplayDegrade, fileIds, onFileImage);
         ValidateToolTurns(messages);
         var effort = ResolveEffort(options, defaults);
 
@@ -199,7 +212,11 @@ public static class WireSerialize
         return content;
     }
 
-    private static JsonArray SerializeUserTurnBlocks(GenerateOptions options, IReadOnlyList<ContentBlock> blocks)
+    private static JsonArray SerializeUserTurnBlocks(
+        GenerateOptions options,
+        IReadOnlyList<ContentBlock> blocks,
+        IReadOnlyDictionary<string, string>? fileIds,
+        Action<ImageAttachmentRef, string>? trackImage)
     {
         var content = new JsonArray();
         foreach (var block in blocks)
@@ -207,7 +224,7 @@ public static class WireSerialize
             if (block is ToolResultBlock result)
             {
                 var inner = new JsonArray();
-                AppendUserBlocks(inner, options, result.Content);
+                AppendUserBlocks(inner, options, result.Content, fileIds, trackImage);
                 var obj = new JsonObject
                 {
                     ["type"] = "tool_result",
@@ -219,18 +236,28 @@ public static class WireSerialize
                 content.Add(obj);
                 continue;
             }
-            AppendUserBlock(content, options, block);
+            AppendUserBlock(content, options, block, fileIds, trackImage);
         }
         return content;
     }
 
-    private static void AppendUserBlocks(JsonArray target, GenerateOptions options, IReadOnlyList<ContentBlock> blocks)
+    private static void AppendUserBlocks(
+        JsonArray target,
+        GenerateOptions options,
+        IReadOnlyList<ContentBlock> blocks,
+        IReadOnlyDictionary<string, string>? fileIds,
+        Action<ImageAttachmentRef, string>? trackImage)
     {
         foreach (var block in blocks)
-            AppendUserBlock(target, options, block);
+            AppendUserBlock(target, options, block, fileIds, trackImage);
     }
 
-    private static void AppendUserBlock(JsonArray target, GenerateOptions options, ContentBlock block)
+    private static void AppendUserBlock(
+        JsonArray target,
+        GenerateOptions options,
+        ContentBlock block,
+        IReadOnlyDictionary<string, string>? fileIds,
+        Action<ImageAttachmentRef, string>? trackImage)
     {
         switch (block)
         {
@@ -240,6 +267,21 @@ public static class WireSerialize
             case TextBlock:
             case ReasoningBlock:
             case ToolCallBlock:
+                break;
+            case ImageBlock { Offloaded: true } offloaded:
+                target.Add(new JsonObject { ["type"] = "text", ["text"] = OffloadedImages.OmittedText(offloaded.Attachment) });
+                break;
+            case ImageBlock image when fileIds is not null && fileIds.TryGetValue(image.Attachment.AttachmentId, out var fileId):
+                trackImage?.Invoke(image.Attachment, fileId);
+                target.Add(new JsonObject
+                {
+                    ["type"] = "image",
+                    ["source"] = new JsonObject
+                    {
+                        ["type"] = "file",
+                        ["file_id"] = fileId,
+                    },
+                });
                 break;
             case ImageBlock image:
                 var data = Convert.ToBase64String(AttachmentResolution.Resolve(options, image.Attachment).Span);

@@ -7,6 +7,7 @@ public static class MessagesApi
 {
     public const string PublicBaseUrl = "https://api.deepseek.com/anthropic";
     public const string AnthropicVersion = "2023-06-01";
+    public const string FilesBeta = "files-api-2025-04-14";
 
     private const string OfficialHost = "api.deepseek.com";
 
