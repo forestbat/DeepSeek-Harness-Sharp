@@ -69,6 +69,7 @@ public static class PromptSpine
         "tool:read",
         "tool:write",
         "tool:edit",
+        "tool:apply_patch",
         "tool:glob",
         "tool:grep",
         "tool:working_directory",

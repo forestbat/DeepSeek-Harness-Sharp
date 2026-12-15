@@ -272,6 +272,20 @@ public static class DiffCardExtractor
         {
             if (raw.StartsWith("*** End Patch", StringComparison.Ordinal))
                 break;
+            if (raw.StartsWith("*** End of File", StringComparison.Ordinal))
+                continue;
+            if (inFile && raw.StartsWith("*** Move to: ", StringComparison.Ordinal))
+            {
+                var destination = raw["*** Move to: ".Length..].Trim();
+                if (destination.Length > 0)
+                {
+                    if (fileCount == 1 && title is not null)
+                        title = $"{title} -> {destination}";
+                    else
+                        lines.Add(new DiffLine(DiffLineKind.Context, null, null, $"-> {destination}"));
+                }
+                continue;
+            }
             if (raw.StartsWith("*** ", StringComparison.Ordinal))
             {
                 inFile = TryPatchFileMarker(raw, lines, ref title, ref fileCount);

@@ -175,6 +175,37 @@ public sealed class DiffCardExtractorTests
     }
 
     [Fact]
+    public void PatchLayer_ParsesApplyPatchWithMoveToAndEndOfFile()
+    {
+        const string patch = """
+            *** Begin Patch
+            *** Update File: src/old.cs
+            *** Move to: src/renamed.cs
+            @@
+             keep
+            -oldLine
+            +newLine
+            *** End of File
+            *** Update File: src/second.cs
+            @@
+            -before
+            +after
+            *** End Patch
+            """;
+
+        var card = DiffCardExtractor.TryExtract("apply_patch", JsonSerializer.Serialize(new { input = patch }), null);
+
+        Assert.NotNull(card);
+        Assert.Equal("patch", card.Source);
+        Assert.Equal("src/old.cs -> src/renamed.cs", card.Title);
+        Assert.Contains(card.Lines, line => line.Kind == DiffLineKind.Delete && line.Text == "oldLine");
+        Assert.Contains(card.Lines, line => line.Kind == DiffLineKind.Add && line.Text == "newLine");
+        Assert.Contains(card.Lines, line => line.Kind == DiffLineKind.Context && line.Text == "*** src/second.cs");
+        Assert.Contains(card.Lines, line => line.Kind == DiffLineKind.Add && line.Text == "after");
+        Assert.DoesNotContain(card.Lines, line => line.Text.Contains("End of File", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void NothingMatches_ReturnsNull()
     {
         Assert.Null(DiffCardExtractor.TryExtract("bash", """{"command":"ls -la"}""", null, "total 0"));
