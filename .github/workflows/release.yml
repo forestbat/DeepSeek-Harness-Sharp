@@ -332,9 +332,12 @@ jobs:
           fi
           WEB_PUB="Dsh.WebHost/bin/Release/net11.0/$RID/publish"
           if [ -d "$WEB_PUB" ]; then
-            # Web 那份单独成包: 同样在冒烟之前压, 让冒烟跑的就是压过的产物。
+            # Web 那份单独成包: Windows 同样在冒烟之前压, 让冒烟跑的就是压过的产物。
+            # Linux 上 UPX 压缩 ELF 运行时会让 .NET 主机启动即退出; macOS 的 UPX 不压 Mach-O 镜像, 不产生收益。
             rm -f "$WEB_PUB"/*.pdb "$WEB_PUB"/*.dbg
-            pwsh -NoProfile -File scripts/compress-with-upx.ps1 -Directory "$WEB_PUB" -Force
+            if [ "$RUNNER_OS" = "Windows" ]; then
+              pwsh -NoProfile -File scripts/compress-with-upx.ps1 -Directory "$WEB_PUB" -Force
+            fi
             pwsh -NoProfile -File scripts/smoke-web-host.ps1 \
               -WebPublishDir "$WEB_PUB" \
               -TuiPublishDir "DeepSeek-Harness-Sharp/bin/Release/net11.0/$RID/publish" \
@@ -370,7 +373,10 @@ jobs:
           # 包体压缩: 只压可执行文件与原生库(托管程序集没有解包桩, 压了 CLR 就加载不了);
           # --force 也压开了 Control Flow Guard 的原生库 —— 那几个正是包里最大的几个, 它们的 CFG 元数据随打包一起失效。
           # 这一步在冒烟之前: 后面各平台的验证跑的就是压过的产物。
-          pwsh -NoProfile -File scripts/compress-with-upx.ps1 -Directory "$STAGE" -Force
+          # Linux 的 UPX 会破坏自包含 .NET ELF 运行时启动, macOS 的 UPX 不压 Mach-O 镜像; 仅 Windows 压缩。
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            pwsh -NoProfile -File scripts/compress-with-upx.ps1 -Directory "$STAGE" -Force
+          fi
           echo "staging 文件数: $(find "$STAGE" -type f | wc -l)"
           echo "staging 体积: $(du -sh "$STAGE" | cut -f1)"
 
