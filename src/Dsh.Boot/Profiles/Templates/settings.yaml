@@ -534,6 +534,7 @@ plugins:
 #         tool_call:
 #         系统提示覆盖
 #         system_prompt_update:
+#         tool_update:
 #         模型的最大输入上下文(整数 token); 中转站/自建端点不在 /models 里声明时由这里补上
 #         context_window:
 #         模型单次最大输出(整数 token)
