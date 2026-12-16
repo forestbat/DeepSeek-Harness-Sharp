@@ -10,6 +10,23 @@ public static class AgentEnvelopeFactory
             ? MessageTrustLevel.ExternalAgent
             : MessageTrustLevel.TrustedPeerAgent;
 
+    public static MessageTrustLevel ResolveRoomTrust(
+        RoomRole role,
+        bool isInviteScoped,
+        PrincipalKind senderKind,
+        bool isRoomOwnerPrincipal = true)
+    {
+        if (senderKind == PrincipalKind.ExternalChannel)
+            return MessageTrustLevel.ExternalAgent;
+        if (isInviteScoped)
+            return MessageTrustLevel.DelegatedHuman;
+        if (role == RoomRole.Owner && isRoomOwnerPrincipal && senderKind == PrincipalKind.Human)
+            return MessageTrustLevel.OwnerHuman;
+        if (role == RoomRole.AgentParticipant || senderKind == PrincipalKind.Agent)
+            return MessageTrustLevel.TrustedPeerAgent;
+        return MessageTrustLevel.DelegatedHuman;
+    }
+
     public static MessagePrincipal PrincipalForAgent(
         IAgent? agent,
         string fallbackId = "coordination-tools",
