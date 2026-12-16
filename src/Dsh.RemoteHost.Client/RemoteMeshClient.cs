@@ -34,38 +34,26 @@ public sealed class RemoteMeshClient : IWorkspaceMesh
     public Task<AgentDeliveryResult> SendToAgentAsync(RemoteMeshSendRequest request, CancellationToken cancellationToken = default)
         => _rpc.SendToAgentAsync(request, cancellationToken);
 
-    public Task<IReadOnlyList<RemoteExecutionTarget>> ListTargetsAsync(CancellationToken cancellationToken = default)
-        => _rpc.ListTargetsAsync(cancellationToken);
-
     public Task<IReadOnlyList<CollaborationRoom>> ListRoomsAsync(CancellationToken cancellationToken = default)
         => _rpc.ListRoomsAsync(cancellationToken);
 
-    public Task<CollaborationRoom> CreateRoomAsync(string name, RoomPolicy? policy = null, CancellationToken cancellationToken = default)
-        => _rpc.CreateRoomAsync(new RemoteRoomCreateRequest(name, policy), cancellationToken);
+    public Task<CollaborationRoom> CreateRoomAsync(string name, RoomPolicy? policy = null, string? spaceId = null, CancellationToken cancellationToken = default)
+        => _rpc.CreateRoomAsync(new RemoteRoomCreateRequest(name, policy, spaceId), cancellationToken);
 
-    public Task<RoomInvite> CreateInviteAsync(string roomId, RoomRole role, int? ttlSeconds = null, int maxUses = 1, CancellationToken cancellationToken = default)
-        => _rpc.CreateInviteAsync(new RemoteRoomInviteRequest(roomId, role, ttlSeconds, maxUses), cancellationToken);
+    public Task<CollaborationRoom> AddAgentToRoomAsync(string roomId, string agentId, string? displayName = null, CancellationToken cancellationToken = default)
+        => _rpc.AddAgentToRoomAsync(new RemoteRoomAddAgentRequest(roomId, agentId, displayName), cancellationToken);
 
-    public Task<CollaborationRoom> JoinRoomAsync(string token, string? agentId = null, CancellationToken cancellationToken = default)
-        => _rpc.JoinRoomAsync(new RemoteRoomJoinRequest(token, agentId), cancellationToken);
+    public Task<CollaborationRoom> SetRoomParticipantRoleAsync(string roomId, string principalId, RoomRole role, string? displayName = null, CancellationToken cancellationToken = default)
+        => _rpc.SetRoomParticipantRoleAsync(new RemoteRoomSetRoleRequest(roomId, principalId, role, displayName), cancellationToken);
+
+    public Task<CollaborationRoom> RemoveRoomParticipantAsync(string roomId, string principalId, CancellationToken cancellationToken = default)
+        => _rpc.RemoveRoomParticipantAsync(new RemoteRoomRemoveParticipantRequest(roomId, principalId), cancellationToken);
 
     public Task<RoomMessage> PostRoomMessageAsync(string roomId, string body, string? targetAgentId = null, string? replyToMessageId = null, CancellationToken cancellationToken = default)
         => _rpc.PostRoomMessageAsync(new RemoteRoomPostRequest(roomId, body, targetAgentId, replyToMessageId), cancellationToken);
 
     public Task<IReadOnlyList<RoomMessage>> ReadRoomMessagesAsync(string roomId, long afterSeq = 0, int limit = 100, CancellationToken cancellationToken = default)
         => _rpc.ReadRoomMessagesAsync(new RemoteRoomMessagesRequest(roomId, afterSeq, limit), cancellationToken);
-
-    public Task<IReadOnlyList<DiscoveredAgentCard>> DiscoverAgentsAsync(string? query = null, CancellationToken cancellationToken = default)
-        => _rpc.DiscoverAgentsAsync(new RemoteDiscoveryQuery(query), cancellationToken);
-
-    public Task<AgentTrustRecord> GrantTrustAsync(string cardId, AgentTrustPermissions permissions, string? note = null, CancellationToken cancellationToken = default)
-        => _rpc.GrantTrustAsync(new RemoteTrustGrantRequest(cardId, permissions, note), cancellationToken);
-
-    public Task<AgentTrustRecord> RevokeTrustAsync(string cardId, string? reason = null, CancellationToken cancellationToken = default)
-        => _rpc.RevokeTrustAsync(new RemoteTrustRevokeRequest(cardId, reason), cancellationToken);
-
-    public Task<IReadOnlyList<AgentTrustRecord>> ListTrustAsync(CancellationToken cancellationToken = default)
-        => _rpc.ListTrustAsync(cancellationToken);
 
     public Task<IReadOnlyList<ChannelBinding>> ListChannelsAsync(CancellationToken cancellationToken = default)
         => _rpc.ListChannelsAsync(cancellationToken);

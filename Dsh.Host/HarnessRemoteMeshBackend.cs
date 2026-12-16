@@ -3,13 +3,14 @@ using Dsh.Agent;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.RemoteHost;
+using Dsh.RemoteHost.Share;
 using Dsh.Runtime;
 using Dsh.Transport;
 using StreamJsonRpc;
 
 namespace Dsh.Host;
 
-/** Serves 0.5.0 mesh, collaboration rooms, discovery/trust and external channel ingress over RemoteHost. */
+/** Serves 0.5.0 mesh, HostShare-bound collaboration rooms, and external channel ingress over RemoteHost. */
 public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
 {
     private sealed class MeshSubscriber(HostMeshCaller caller, Channel<HostNotification> channel)
@@ -26,21 +27,27 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
     private readonly Lock _cacheGate = new();
     private readonly IDisposable? _busSubscription;
     private ICollaborationRoomService? _subscribedRooms;
+    private HostShareStore? _subscribedShareStore;
     private bool _disposed;
-    private IReadOnlyList<DiscoveredAgentCard> _cachedDiscovered = [];
-    private IReadOnlyList<RemoteExecutionTarget> _cachedTargets = [];
+    private bool _hasAgentCache;
+    private IReadOnlyList<AgentProfile> _cachedAgents = [];
 
     public HarnessRemoteMeshBackend(Context ctx)
     {
         _ctx = ctx;
-        EnsureRoomSubscription();
+        EnsureSubscriptions();
         if (Bus is { } bus)
         {
             _busSubscription = bus.Subscribe(
-                new AgentEventSubscription($"mesh-host-{Guid.NewGuid():N}", default, null, WakeSubscriber: false),
+                new AgentEventSubscription(
+                    $"mesh-host-{Guid.NewGuid():N}",
+                    default,
+                    null,
+                    [AgentRuntimeEventKind.AgentWoken, AgentRuntimeEventKind.AgentSuspended],
+                    WakeSubscriber: false),
                 runtimeEvent =>
                 {
-                    _ = PublishChangeAsync("agents", runtimeEvent.AgentId.Value);
+                    _ = PublishChangeSafeAsync(MeshChangeArea.Agents, runtimeEvent.AgentId.Value);
                     return ValueTask.CompletedTask;
                 });
         }
@@ -48,52 +55,18 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
 
     private IPersistentAgentManager? Agents => _ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, strict: false);
     private IAgentMessageBus? Bus => _ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, strict: false);
-    private IAgentExecutionRouter? Router => _ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName, strict: false);
     private ICollaborationRoomService? Rooms => _ctx.Get<ICollaborationRoomService>(ICollaborationRoomService.ServiceName, strict: false);
-    private IAgentDiscoveryService? Discovery => _ctx.Get<IAgentDiscoveryService>(IAgentDiscoveryService.ServiceName, strict: false);
     private IExternalChannelRouter? Channels => _ctx.Get<IExternalChannelRouter>(IExternalChannelRouter.ServiceName, strict: false);
+    private HostShareControl? ShareControl => _ctx.GetProp(HostShareControl.PropName) as HostShareControl;
 
-    public bool SupportsMesh => Agents is not null || Bus is not null || Router is not null;
+    public bool SupportsMesh => Agents is not null || Bus is not null;
     public bool SupportsRooms => Rooms is not null;
-    public bool SupportsDiscovery => Discovery is not null;
     public bool SupportsChannels => Channels is not null;
-
-    public async Task<HostConnectionIdentity?> ResolveInviteAsync(
-        string inviteToken,
-        string? principalId,
-        string? displayName,
-        CancellationToken cancellationToken)
-    {
-        if (Rooms is not { } rooms || string.IsNullOrWhiteSpace(inviteToken))
-            return null;
-        var label = string.IsNullOrWhiteSpace(principalId) ? null : principalId.Trim();
-        var effectiveId = label is null
-            ? $"guest:{Guid.NewGuid():N}"
-            : $"guest:{Guid.NewGuid():N}:{label}";
-        var effectiveDisplayName = !string.IsNullOrWhiteSpace(displayName)
-            ? displayName
-            : label ?? effectiveId;
-        var joiner = new MessagePrincipal(
-            PrincipalKind.RemoteUser,
-            effectiveId,
-            effectiveDisplayName);
-        try
-        {
-            var room = await rooms.RedeemInviteAsync(inviteToken, joiner, cancellationToken: cancellationToken).ConfigureAwait(false);
-            var participant = room.Participants.FirstOrDefault(item => string.Equals(item.PrincipalId, effectiveId, StringComparison.Ordinal));
-            var role = participant?.Role ?? RoomRole.Observer;
-            return new HostConnectionIdentity(effectiveId, role, room.Id, room.Policy.AllowCollaboratorApprovals);
-        }
-        catch (Exception error) when (error is InvalidOperationException or ArgumentException or KeyNotFoundException or UnauthorizedAccessException)
-        {
-            return null;
-        }
-    }
 
     public async Task<HostSubscription> SubscribeAsync(HostMeshCaller caller, CancellationToken cancellationToken)
     {
-        EnsureRoomSubscription();
-        var snapshot = await BuildSnapshotAsync(caller, cancellationToken).ConfigureAwait(false);
+        EnsureSubscriptions();
+        var snapshot = await BuildSnapshotAsync(caller, MeshChangeArea.Snapshot, cancellationToken).ConfigureAwait(false);
         var channel = Channel.CreateBounded<HostNotification>(new BoundedChannelOptions(SubscriberQueueCapacity)
         {
             FullMode = BoundedChannelFullMode.DropOldest,
@@ -101,7 +74,7 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         });
         channel.Writer.TryWrite(HostNotification.Create(
             MeshProtocol.NotificationMeshChanged,
-            new RemoteMeshChange("snapshot", snapshot),
+            new RemoteMeshChange(MeshChangeArea.Snapshot, snapshot),
             MeshProtocolJsonContext.Default.RemoteMeshChange));
         var subscriber = new MeshSubscriber(caller, channel);
         lock (_subscribersGate)
@@ -111,30 +84,35 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
 
     public Task<bool> CanAccessSessionAsync(HostMeshCaller caller, string sessionId, string requiredRoomAction, CancellationToken cancellationToken)
     {
-        if (!caller.IsInviteScoped)
+        if (!caller.IsScoped)
             return Task.FromResult(true);
-        if (caller.ScopedRoomId is not { } roomId || Rooms is not { } rooms)
-            return Task.FromResult(false);
-        if (!rooms.CanPerform(roomId, caller.PrincipalId, requiredRoomAction))
-            return Task.FromResult(false);
         var agentId = ResolveSessionAgentId(sessionId);
-        return Task.FromResult(agentId is { } resolved && IsActiveAgentParticipant(rooms.GetRoom(roomId), resolved));
+        return Task.FromResult(agentId is { } resolved && FindAuthorizingRooms(caller, resolved, requiredRoomAction).Count > 0);
+    }
+
+    public Task<RoomRole?> ResolveSessionRoleAsync(HostMeshCaller caller, string sessionId, string requiredRoomAction, CancellationToken cancellationToken)
+    {
+        if (!caller.IsScoped)
+            return Task.FromResult<RoomRole?>(RoomRole.Owner);
+        var agentId = ResolveSessionAgentId(sessionId);
+        if (agentId is null)
+            return Task.FromResult<RoomRole?>(null);
+        return Task.FromResult(ResolveBestRole(FindAuthorizingRooms(caller, agentId.Value, requiredRoomAction), caller.PrincipalId));
     }
 
     public Task<IReadOnlyList<AgentProfile>> ListAgentsAsync(HostMeshCaller caller, CancellationToken cancellationToken)
     {
-        var all = RequireAgents().List();
-        if (!caller.IsInviteScoped && caller.Role == RoomRole.Owner)
-            return Task.FromResult(all);
+        var agents = RequireAgents();
+        if (!caller.IsScoped)
+            return Task.FromResult(agents.List());
         var visibleAgentIds = VisibleAgentIdsFor(VisibleRoomsFor(caller));
-        IReadOnlyList<AgentProfile> filtered = [.. all.Where(profile => visibleAgentIds.Contains(profile.AgentId))];
-        return Task.FromResult(filtered);
+        return Task.FromResult(ResolveAgentProfiles(agents, visibleAgentIds));
     }
 
     public async Task<AgentProfile> CreateAgentAsync(AgentProfileRegistration request, HostMeshCaller caller, CancellationToken cancellationToken)
     {
         var profile = await RequireAgents().CreateAsync(request, cancellationToken).ConfigureAwait(false);
-        await PublishChangeAsync("agents", profile.AgentId.Value, cancellationToken).ConfigureAwait(false);
+        await PublishChangeSafeAsync(MeshChangeArea.Agents, profile.AgentId.Value, cancellationToken).ConfigureAwait(false);
         return profile;
     }
 
@@ -143,64 +121,65 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         var agents = RequireAgents();
         var id = AgentId.Create(agentId);
         await agents.WakeAsync(id, cancellationToken).ConfigureAwait(false);
-        var profile = agents.Get(id) ?? throw new LocalRpcException($"unknown agent: {agentId}") { ErrorCode = JsonRpcException.InvalidParams };
-        await PublishChangeAsync("agents", profile.AgentId.Value, cancellationToken).ConfigureAwait(false);
+        var profile = agents.GetWithSessions(id) ?? agents.Get(id)
+            ?? throw new LocalRpcException($"unknown agent: {agentId}") { ErrorCode = JsonRpcException.InvalidParams };
+        await PublishChangeSafeAsync(MeshChangeArea.Agents, profile.AgentId.Value, cancellationToken).ConfigureAwait(false);
         return profile;
     }
 
     public async Task<bool> SuspendAgentAsync(string agentId, HostMeshCaller caller, CancellationToken cancellationToken)
     {
         await RequireAgents().SuspendAsync(AgentId.Create(agentId), cancellationToken).ConfigureAwait(false);
-        await PublishChangeAsync("agents", agentId, cancellationToken).ConfigureAwait(false);
+        await PublishChangeSafeAsync(MeshChangeArea.Agents, agentId, cancellationToken).ConfigureAwait(false);
         return true;
     }
 
     public async Task<AgentDeliveryResult> SendToAgentAsync(RemoteMeshSendRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
     {
-        if (request.Intent == AgentMessageIntent.Control)
-        {
-            var controlDecision = MeshAuthorization.CanSendControlIntent(caller.Role, caller.IsInviteScoped);
-            if (!controlDecision.Allowed)
-                throw new LocalRpcException(controlDecision.Reason ?? "not authorized to send Control messages") { ErrorCode = RemoteHostServer.Unauthorized };
-        }
-        if (caller.IsInviteScoped)
-        {
-            var targetAgentId = AgentId.Create(request.AgentId);
-            if (!CanAccessAgent(caller, targetAgentId, RoomActions.PromptAgent))
-                throw new LocalRpcException($"invite-scoped role {caller.Role} is not authorized to prompt agent '{request.AgentId}'") { ErrorCode = RemoteHostServer.Unauthorized };
-            if (!string.IsNullOrWhiteSpace(request.TargetSessionId)
-                && (!await CanAccessSessionAsync(caller, request.TargetSessionId, RoomActions.PromptAgent, cancellationToken).ConfigureAwait(false)
-                    || ResolveSessionAgentId(request.TargetSessionId) != targetAgentId))
-            {
-                throw new LocalRpcException($"invite-scoped role {caller.Role} is not authorized to prompt session '{request.TargetSessionId}'") { ErrorCode = RemoteHostServer.Unauthorized };
-            }
-        }
-
+        var targetAgentId = AgentId.Create(request.AgentId);
+        var effectiveRole = await ValidateAgentSendAccessAsync(request, caller, targetAgentId, cancellationToken).ConfigureAwait(false);
         var bus = RequireBus();
         SessionId? sessionId = string.IsNullOrWhiteSpace(request.TargetSessionId) ? null : SessionId.Create(request.TargetSessionId);
         var envelope = AgentEnvelopeFactory.Create(
-            AgentId.Create(request.AgentId),
+            targetAgentId,
             PrincipalOf(caller),
-            TrustLevelOf(caller),
+            AgentEnvelopeFactory.ResolveRoomTrust(effectiveRole, caller.IsScoped, caller.IsScoped ? PrincipalKind.RemoteUser : PrincipalKind.Human),
             request.Intent,
             request.Body,
-            targetSessionId: sessionId,
+            sessionId,
             correlationId: request.CorrelationId,
             idempotencyKey: request.IdempotencyKey,
             wakeIfSuspended: request.WakeIfSuspended);
         var result = await bus.SendAsync(envelope, cancellationToken).ConfigureAwait(false);
-        await PublishChangeAsync("agents", request.AgentId, cancellationToken).ConfigureAwait(false);
+        await PublishChangeSafeAsync(MeshChangeArea.Agents, request.AgentId, cancellationToken).ConfigureAwait(false);
         return result;
     }
 
-    public async Task<IReadOnlyList<RemoteExecutionTarget>> ListTargetsAsync(CancellationToken cancellationToken)
+    private async Task<RoomRole> ValidateAgentSendAccessAsync(
+        RemoteMeshSendRequest request,
+        HostMeshCaller caller,
+        AgentId targetAgentId,
+        CancellationToken cancellationToken)
     {
-        if (Router is not { } router)
-            return [];
-        var targets = await router.ListTargetsAsync(cancellationToken).ConfigureAwait(false);
-        lock (_cacheGate)
-            _cachedTargets = targets;
-        return targets;
+        if (request.Intent == AgentMessageIntent.Control)
+        {
+            var controlDecision = MeshAuthorization.CanSendControlIntent(caller.Role, caller.IsScoped);
+            if (!controlDecision.Allowed)
+                throw new LocalRpcException(controlDecision.Reason ?? "not authorized to send Control messages") { ErrorCode = RemoteHostServer.Unauthorized };
+        }
+        if (!caller.IsScoped)
+            return RoomRole.Owner;
+        var matchingRooms = FindAuthorizingRooms(caller, targetAgentId, RoomActions.PromptAgent);
+        var resolvedRole = ResolveBestRole(matchingRooms, caller.PrincipalId);
+        if (resolvedRole is null)
+            throw new LocalRpcException($"peer {caller.PrincipalId} is not authorized to prompt agent '{request.AgentId}'") { ErrorCode = RemoteHostServer.Unauthorized };
+        if (!string.IsNullOrWhiteSpace(request.TargetSessionId)
+            && (!await CanAccessSessionAsync(caller, request.TargetSessionId, RoomActions.PromptAgent, cancellationToken).ConfigureAwait(false)
+                || ResolveSessionAgentId(request.TargetSessionId) != targetAgentId))
+        {
+            throw new LocalRpcException($"peer {caller.PrincipalId} is not authorized to prompt session '{request.TargetSessionId}'") { ErrorCode = RemoteHostServer.Unauthorized };
+        }
+        return resolvedRole.Value;
     }
 
     public Task<IReadOnlyList<CollaborationRoom>> ListRoomsAsync(HostMeshCaller caller, CancellationToken cancellationToken)
@@ -209,78 +188,68 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         return Task.FromResult(VisibleRoomsFor(caller));
     }
 
-    public Task<CollaborationRoom> CreateRoomAsync(RemoteRoomCreateRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
-        => RequireRooms().CreateRoomAsync(request.Name, PrincipalOf(caller), request.Policy, cancellationToken);
-
-    public async Task<RoomInvite> CreateInviteAsync(RemoteRoomInviteRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
+    public async Task<CollaborationRoom> CreateRoomAsync(RemoteRoomCreateRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
     {
-        var ttl = request.TtlSeconds is { } seconds ? TimeSpan.FromSeconds(seconds) : (TimeSpan?)null;
-        return await RequireRooms().CreateInviteAsync(RoomId.Create(request.RoomId), PrincipalOf(caller), request.Role, ttl, request.MaxUses, cancellationToken).ConfigureAwait(false);
+        var room = await RequireRooms().CreateRoomAsync(request.Name, PrincipalOf(caller), request.Policy, request.SpaceId, cancellationToken).ConfigureAwait(false);
+        await PublishChangeSafeAsync(MeshChangeArea.Rooms, room.Id.Value, cancellationToken).ConfigureAwait(false);
+        return room;
     }
 
-    public Task<CollaborationRoom> JoinRoomAsync(RemoteRoomJoinRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
+    public async Task<CollaborationRoom> AddAgentToRoomAsync(RemoteRoomAddAgentRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
     {
-        if (caller.IsInviteScoped)
-            throw new LocalRpcException("invite-scoped callers cannot join additional rooms") { ErrorCode = RemoteHostServer.Unauthorized };
-        AgentId? agentId = string.IsNullOrWhiteSpace(request.AgentId) ? null : AgentId.Create(request.AgentId);
-        return RequireRooms().RedeemInviteAsync(request.Token, PrincipalOf(caller), agentId, cancellationToken);
+        var room = await RequireRooms().AddAgentAsync(RoomId.Create(request.RoomId), PrincipalOf(caller), AgentId.Create(request.AgentId), request.DisplayName, cancellationToken).ConfigureAwait(false);
+        await PublishChangeSafeAsync(MeshChangeArea.Rooms, room.Id.Value, cancellationToken).ConfigureAwait(false);
+        return room;
     }
 
-    public Task<RoomMessage> PostRoomMessageAsync(RemoteRoomPostRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
+    public async Task<CollaborationRoom> SetRoomParticipantRoleAsync(RemoteRoomSetRoleRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
+    {
+        var member = new MessagePrincipal(PrincipalKind.RemoteUser, request.PrincipalId, request.DisplayName);
+        var room = await RequireRooms().SetParticipantRoleAsync(RoomId.Create(request.RoomId), PrincipalOf(caller), member, request.Role, cancellationToken).ConfigureAwait(false);
+        await PublishChangeSafeAsync(MeshChangeArea.Rooms, room.Id.Value, cancellationToken).ConfigureAwait(false);
+        return room;
+    }
+
+    public async Task<CollaborationRoom> RemoveRoomParticipantAsync(RemoteRoomRemoveParticipantRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
     {
         var roomId = RoomId.Create(request.RoomId);
-        var scopeDecision = MeshAuthorization.CanAccessScopedRoom(caller.ScopedRoomId, roomId, caller.IsInviteScoped);
-        if (!scopeDecision.Allowed)
-            throw new LocalRpcException(scopeDecision.Reason ?? "unauthorized room access") { ErrorCode = RemoteHostServer.Unauthorized };
+        var rooms = RequireRooms();
+        await rooms.RemoveParticipantAsync(roomId, PrincipalOf(caller), request.PrincipalId, cancellationToken).ConfigureAwait(false);
+        var room = rooms.GetRoom(roomId) ?? throw new InvalidOperationException($"Room not found: {request.RoomId}");
+        await PublishChangeSafeAsync(MeshChangeArea.Rooms, room.Id.Value, cancellationToken).ConfigureAwait(false);
+        return room;
+    }
+
+    public async Task<RoomMessage> PostRoomMessageAsync(RemoteRoomPostRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
+    {
+        var rooms = RequireRooms();
+        var roomId = RoomId.Create(request.RoomId);
+        EnsureScopedRoomAccess(rooms, roomId, caller, RoomActions.Post);
         AgentId? targetAgentId = string.IsNullOrWhiteSpace(request.TargetAgentId) ? null : AgentId.Create(request.TargetAgentId);
-        return RequireRooms().PostMessageAsync(
-            roomId,
-            PrincipalOf(caller),
-            request.Body,
-            targetAgentId,
-            request.ReplyToMessageId,
-            cancellationToken);
+        var message = await rooms.PostMessageAsync(roomId, PrincipalOf(caller), request.Body, targetAgentId, request.ReplyToMessageId, cancellationToken).ConfigureAwait(false);
+        await PublishChangeSafeAsync(MeshChangeArea.Rooms, request.RoomId, cancellationToken).ConfigureAwait(false);
+        return message;
     }
 
     public Task<IReadOnlyList<RoomMessage>> ReadRoomMessagesAsync(RemoteRoomMessagesRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
     {
         var rooms = RequireRooms();
         var roomId = RoomId.Create(request.RoomId);
-        var scopeDecision = MeshAuthorization.CanAccessScopedRoom(caller.ScopedRoomId, roomId, caller.IsInviteScoped);
-        if (!scopeDecision.Allowed)
-            throw new LocalRpcException(scopeDecision.Reason ?? "unauthorized room access") { ErrorCode = RemoteHostServer.Unauthorized };
-        if ((caller.IsInviteScoped || caller.Role != RoomRole.Owner) && !rooms.CanPerform(roomId, caller.PrincipalId, RoomActions.Read))
-            throw new LocalRpcException($"role {caller.Role} is not authorized to read room '{request.RoomId}'") { ErrorCode = RemoteHostServer.Unauthorized };
-        return Task.FromResult(rooms.ReadMessages(roomId, request.AfterSeq, request.Limit));
+        EnsureScopedRoomAccess(rooms, roomId, caller, RoomActions.Read);
+        return Task.FromResult(rooms.ReadMessagesFor(roomId, caller.PrincipalId, request.AfterSeq, request.Limit));
     }
 
-    public async Task<IReadOnlyList<DiscoveredAgentCard>> DiscoverAgentsAsync(RemoteDiscoveryQuery? request, CancellationToken cancellationToken)
+    private static void EnsureScopedRoomAccess(ICollaborationRoomService rooms, RoomId roomId, HostMeshCaller caller, string requiredRoomAction)
     {
-        var cards = await RequireDiscovery().DiscoverAsync(request?.Query, cancellationToken).ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(request?.Query))
+        if (!caller.IsScoped)
+            return;
+        var room = rooms.GetRoom(roomId);
+        if (!MeshAuthorization.IsRoomInSpace(room, caller.SpaceId, caller.IsScoped)
+            || !rooms.CanPerform(roomId, caller.PrincipalId, requiredRoomAction))
         {
-            lock (_cacheGate)
-                _cachedDiscovered = cards;
+            throw new LocalRpcException($"peer {caller.PrincipalId} is not authorized to perform {requiredRoomAction} on room '{roomId.Value}'") { ErrorCode = RemoteHostServer.Unauthorized };
         }
-        return cards;
     }
-
-    public async Task<AgentTrustRecord> GrantTrustAsync(RemoteTrustGrantRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
-    {
-        var record = RequireDiscovery().GrantTrust(request.CardId, request.Permissions, caller.PrincipalId, request.Note);
-        await PublishChangeAsync("discovery", record.CardId, cancellationToken).ConfigureAwait(false);
-        return record;
-    }
-
-    public async Task<AgentTrustRecord> RevokeTrustAsync(RemoteTrustRevokeRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
-    {
-        var record = RequireDiscovery().RevokeTrust(request.CardId, caller.PrincipalId, request.Reason);
-        await PublishChangeAsync("discovery", record.CardId, cancellationToken).ConfigureAwait(false);
-        return record;
-    }
-
-    public Task<IReadOnlyList<AgentTrustRecord>> ListTrustAsync(CancellationToken cancellationToken)
-        => Task.FromResult(RequireDiscovery().ListTrust());
 
     public Task<IReadOnlyList<ChannelBinding>> ListChannelsAsync(CancellationToken cancellationToken)
         => Task.FromResult(RequireChannels().ListBindings());
@@ -291,55 +260,45 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         if (!string.IsNullOrWhiteSpace(request.SecretRef) && !channels.HasSecret(request))
             throw new LocalRpcException($"channel signing secret ref '{request.SecretRef}' is not configured") { ErrorCode = JsonRpcException.InvalidParams };
         var binding = channels.Bind(request);
-        await PublishChangeAsync("channels", binding.BindingId, cancellationToken).ConfigureAwait(false);
+        await PublishChangeSafeAsync(MeshChangeArea.Channels, binding.BindingId, cancellationToken).ConfigureAwait(false);
         return binding;
     }
 
     public Task<IReadOnlyList<AutomationTriggerRule>> ListTriggersAsync(CancellationToken cancellationToken)
         => Task.FromResult(RequireChannels().ListTriggers());
 
-    private async Task PublishChangeAsync(string area, string? entityId = null, CancellationToken cancellationToken = default)
+    private async Task PublishChangeSafeAsync(MeshChangeArea area, string? entityId = null, CancellationToken cancellationToken = default)
     {
-        MeshSubscriber[] subscribers;
-        lock (_subscribersGate)
+        try
         {
-            if (_subscribers.Count == 0)
-                return;
-            subscribers = [.. _subscribers];
+            await PublishChangeAsync(area, entityId, cancellationToken).ConfigureAwait(false);
         }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            _ctx.LoggerFor("mesh").Warn("%s", $"Mesh change broadcast failed ({area}): {error.Message}");
+        }
+    }
 
-        RemoteMeshSnapshot? fullSnapshot = null;
+    private async Task PublishChangeAsync(MeshChangeArea area, string? entityId = null, CancellationToken cancellationToken = default)
+    {
+        var subscribers = SnapshotSubscribers();
+        if (subscribers.Length == 0)
+            return;
+        RemoteMeshSnapshot? ownerSnapshot = null;
         foreach (var subscriber in subscribers)
         {
-            if (subscriber.Caller.IsInviteScoped)
-            {
-                if (!string.Equals(area, "rooms", StringComparison.Ordinal)
-                    && !string.Equals(area, "agents", StringComparison.Ordinal))
-                {
-                    continue;
-                }
-                if (string.Equals(area, "rooms", StringComparison.Ordinal)
-                    && entityId is not null
-                    && !string.Equals(entityId, subscriber.Caller.ScopedRoomId?.Value, StringComparison.Ordinal))
-                {
-                    continue;
-                }
-            }
-
-            RemoteMeshSnapshot snapshot;
-            if (!subscriber.Caller.IsInviteScoped && subscriber.Caller.Role == RoomRole.Owner)
-                snapshot = fullSnapshot ??= await BuildSnapshotAsync(subscriber.Caller, cancellationToken).ConfigureAwait(false);
-            else
-                snapshot = await BuildSnapshotAsync(subscriber.Caller, cancellationToken).ConfigureAwait(false);
-
-            if (subscriber.Caller.IsInviteScoped
-                && string.Equals(area, "agents", StringComparison.Ordinal)
+            if (!ShouldDeliverToSubscriber(subscriber.Caller, area, entityId))
+                continue;
+            var snapshot = !subscriber.Caller.IsScoped
+                ? ownerSnapshot ??= await BuildSnapshotAsync(subscriber.Caller, area, cancellationToken).ConfigureAwait(false)
+                : await BuildSnapshotAsync(subscriber.Caller, area, cancellationToken).ConfigureAwait(false);
+            if (subscriber.Caller.IsScoped
+                && area == MeshChangeArea.Agents
                 && entityId is not null
                 && !snapshot.Agents.Any(a => string.Equals(a.AgentId.Value, entityId, StringComparison.Ordinal)))
             {
                 continue;
             }
-
             subscriber.Channel.Writer.TryWrite(HostNotification.Create(
                 MeshProtocol.NotificationMeshChanged,
                 new RemoteMeshChange(area, snapshot, entityId),
@@ -347,56 +306,131 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         }
     }
 
-    private Task<RemoteMeshSnapshot> BuildSnapshotAsync(HostMeshCaller caller, CancellationToken cancellationToken)
+    private MeshSubscriber[] SnapshotSubscribers()
+    {
+        lock (_subscribersGate)
+            return _subscribers.Count == 0 ? [] : [.. _subscribers];
+    }
+
+    private bool ShouldDeliverToSubscriber(HostMeshCaller caller, MeshChangeArea area, string? entityId)
+    {
+        if (!caller.IsScoped)
+            return true;
+        if (area == MeshChangeArea.Channels)
+            return false;
+        if (area == MeshChangeArea.Snapshot && entityId is not null)
+            return string.Equals(caller.SpaceId, entityId, StringComparison.Ordinal);
+        if (area == MeshChangeArea.Rooms && entityId is not null && Rooms is { } rooms)
+        {
+            var room = rooms.GetRoom(RoomId.Create(entityId));
+            return MeshAuthorization.IsRoomInSpace(room, caller.SpaceId, caller.IsScoped)
+                && rooms.CanPerform(room!.Id, caller.PrincipalId, RoomActions.Read);
+        }
+        return true;
+    }
+
+    private Task<RemoteMeshSnapshot> BuildSnapshotAsync(HostMeshCaller caller, MeshChangeArea area, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (!caller.IsInviteScoped && caller.Role == RoomRole.Owner)
+        if (!caller.IsScoped)
         {
-            IReadOnlyList<DiscoveredAgentCard> discovered;
-            IReadOnlyList<RemoteExecutionTarget> targets;
-            lock (_cacheGate)
-            {
-                discovered = _cachedDiscovered;
-                targets = _cachedTargets;
-            }
+            var allAgents = ResolveOwnerAgentsForSnapshot(area);
             return Task.FromResult(new RemoteMeshSnapshot(
-                Agents?.List() ?? [],
-                targets,
+                allAgents,
                 Rooms?.ListRooms() ?? [],
-                discovered,
-                Discovery?.ListTrust() ?? [],
                 Channels?.ListBindings() ?? [],
                 Channels?.ListTriggers() ?? [],
-                Channels?.ListSecretRefs() ?? []));
+                Channels?.ListSecretRefs() ?? [],
+                Channels?.ListAdapterKinds() ?? [],
+                ListShareSpaceIds()));
         }
-
         var visibleRooms = VisibleRoomsFor(caller);
-        var visibleAgentIds = VisibleAgentIdsFor(visibleRooms);
-        IReadOnlyList<AgentProfile> visibleAgents = Agents is { } agents
-            ? [.. agents.List().Where(profile => visibleAgentIds.Contains(profile.AgentId))]
-            : [];
-        return Task.FromResult(new RemoteMeshSnapshot(
-            visibleAgents,
-            [],
-            visibleRooms,
-            [],
-            [],
-            [],
-            [],
-            caller.IsInviteScoped ? [] : Channels?.ListSecretRefs() ?? []));
+        var visibleAgents = Agents is { } manager ? ResolveAgentProfiles(manager, VisibleAgentIdsFor(visibleRooms)) : [];
+        return Task.FromResult(new RemoteMeshSnapshot(visibleAgents, visibleRooms, [], [], [], [], []));
     }
+
+    private IReadOnlyList<AgentProfile> ResolveOwnerAgentsForSnapshot(MeshChangeArea area)
+    {
+        if (Agents is not { } agents)
+            return [];
+        lock (_cacheGate)
+        {
+            if (!_hasAgentCache || area is MeshChangeArea.Snapshot or MeshChangeArea.Agents)
+            {
+                _cachedAgents = agents.List();
+                _hasAgentCache = true;
+            }
+            return _cachedAgents;
+        }
+    }
+
+    private static IReadOnlyList<AgentProfile> ResolveAgentProfiles(IPersistentAgentManager agents, HashSet<AgentId> ids)
+    {
+        if (ids.Count == 0)
+            return [];
+        List<AgentProfile> result = new(ids.Count);
+        foreach (var id in ids)
+        {
+            if ((agents.GetWithSessions(id) ?? agents.Get(id)) is { } profile)
+                result.Add(profile);
+        }
+        return result;
+    }
+
+    private IReadOnlyList<string> ListShareSpaceIds()
+        => ShareControl?.Store.ListSpaces().Select(space => space.SpaceId).ToArray() ?? [];
 
     private IReadOnlyList<CollaborationRoom> VisibleRoomsFor(HostMeshCaller caller)
     {
         if (Rooms is not { } rooms)
             return [];
         var all = rooms.ListRooms();
-        if (!caller.IsInviteScoped && caller.Role == RoomRole.Owner)
+        if (!caller.IsScoped)
             return all;
         return [.. all.Where(room =>
-            (caller.ScopedRoomId is null || room.Id == caller.ScopedRoomId.Value)
+            MeshAuthorization.IsRoomInSpace(room, caller.SpaceId, caller.IsScoped)
             && rooms.CanPerform(room.Id, caller.PrincipalId, RoomActions.Read))];
     }
+
+    private List<CollaborationRoom> FindAuthorizingRooms(HostMeshCaller caller, AgentId agentId, string requiredRoomAction)
+    {
+        if (Rooms is not { } rooms || !caller.IsScoped)
+            return [];
+        List<CollaborationRoom> matches = [];
+        foreach (var room in rooms.ListRooms())
+        {
+            if (MeshAuthorization.IsRoomInSpace(room, caller.SpaceId, caller.IsScoped)
+                && MeshAuthorization.IsAgentParticipant(room, agentId)
+                && rooms.CanPerform(room.Id, caller.PrincipalId, requiredRoomAction))
+            {
+                matches.Add(room);
+            }
+        }
+        return matches;
+    }
+
+    private static RoomRole? ResolveBestRole(IReadOnlyList<CollaborationRoom> rooms, string principalId)
+    {
+        RoomRole? best = null;
+        foreach (var room in rooms)
+        {
+            var participant = room.Participants.FirstOrDefault(p => string.Equals(p.PrincipalId, principalId, StringComparison.Ordinal));
+            if (participant is null)
+                continue;
+            if (best is null || RoleRank(participant.Role) > RoleRank(best.Value))
+                best = participant.Role;
+        }
+        return best;
+    }
+
+    private static int RoleRank(RoomRole role) => role switch
+    {
+        RoomRole.Owner => 4,
+        RoomRole.Approver => 3,
+        RoomRole.Collaborator => 2,
+        RoomRole.Observer => 1,
+        _ => 0,
+    };
 
     private static HashSet<AgentId> VisibleAgentIdsFor(IReadOnlyList<CollaborationRoom> visibleRooms)
     {
@@ -412,16 +446,6 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         return result;
     }
 
-    private bool CanAccessAgent(HostMeshCaller caller, AgentId agentId, string requiredRoomAction)
-    {
-        if (!caller.IsInviteScoped)
-            return true;
-        if (caller.ScopedRoomId is not { } roomId || Rooms is not { } rooms)
-            return false;
-        return rooms.CanPerform(roomId, caller.PrincipalId, requiredRoomAction)
-            && IsActiveAgentParticipant(rooms.GetRoom(roomId), agentId);
-    }
-
     private AgentId? ResolveSessionAgentId(string sessionId)
     {
         if (string.IsNullOrWhiteSpace(sessionId))
@@ -429,12 +453,8 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         var sid = SessionId.Create(sessionId);
         return _ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false)?.Get(sid)?.AgentId
             ?? _ctx.Get<SessionStore>(SessionStore.ServiceName, false)?.Get(sid)?.Header.AgentId
-            ?? _ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false)?.Stat(sid)?.Header.AgentId
-            ?? Agents?.List().FirstOrDefault(profile => profile.ActiveSessionId == sid || profile.SessionIds.Contains(sid))?.AgentId;
+            ?? SessionOwnershipIndex.ResolveShared(_ctx)?.TryGetOwner(sid);
     }
-
-    private static bool IsActiveAgentParticipant(CollaborationRoom? room, AgentId agentId)
-        => MeshAuthorization.IsAgentParticipant(room, agentId);
 
     private void Unsubscribe(MeshSubscriber subscriber)
     {
@@ -444,18 +464,7 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
     }
 
     private static MessagePrincipal PrincipalOf(HostMeshCaller caller)
-        => AgentEnvelopeFactory.PrincipalForHostCaller(
-            caller.PrincipalId,
-            caller.ClientName,
-            caller.Role,
-            caller.IsInviteScoped,
-            caller.ScopedRoomId);
-
-    private static MessageTrustLevel TrustLevelOf(HostMeshCaller caller)
-        => AgentEnvelopeFactory.ResolveRoomTrust(
-            caller.Role,
-            caller.IsInviteScoped,
-            caller.Role == RoomRole.AgentParticipant ? PrincipalKind.Agent : PrincipalKind.Human);
+        => AgentEnvelopeFactory.PrincipalForHostCaller(caller.PrincipalId, caller.ClientName, caller.Role, caller.IsScoped, caller.SpaceId);
 
     private IPersistentAgentManager RequireAgents()
         => Agents ?? throw new LocalRpcException("persistent agent manager is unavailable") { ErrorCode = JsonRpcException.MethodNotFound };
@@ -466,45 +475,58 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
     private ICollaborationRoomService RequireRooms()
         => Rooms ?? throw new LocalRpcException("collaboration rooms service is unavailable") { ErrorCode = JsonRpcException.MethodNotFound };
 
-    private IAgentDiscoveryService RequireDiscovery()
-        => Discovery ?? throw new LocalRpcException("agent discovery service is unavailable") { ErrorCode = JsonRpcException.MethodNotFound };
-
     private IExternalChannelRouter RequireChannels()
         => Channels ?? throw new LocalRpcException("external channel router is unavailable") { ErrorCode = JsonRpcException.MethodNotFound };
 
-    private void EnsureRoomSubscription()
+    private void EnsureSubscriptions()
     {
-        if (Rooms is not { } rooms)
-            return;
         lock (_subscribersGate)
         {
-            if (_disposed || ReferenceEquals(_subscribedRooms, rooms))
+            if (_disposed)
                 return;
-            if (_subscribedRooms is not null)
-                _subscribedRooms.RoomChanged -= OnRoomChanged;
-            _subscribedRooms = rooms;
-            rooms.RoomChanged += OnRoomChanged;
+            if (Rooms is { } rooms && !ReferenceEquals(_subscribedRooms, rooms))
+            {
+                if (_subscribedRooms is not null)
+                    _subscribedRooms.RoomChanged -= OnRoomChanged;
+                _subscribedRooms = rooms;
+                rooms.RoomChanged += OnRoomChanged;
+            }
+            if (ShareControl?.Store is { } store && !ReferenceEquals(_subscribedShareStore, store))
+            {
+                if (_subscribedShareStore is not null)
+                    _subscribedShareStore.SpaceChanged -= OnSpaceChanged;
+                _subscribedShareStore = store;
+                store.SpaceChanged += OnSpaceChanged;
+            }
         }
     }
 
     private void OnRoomChanged(RoomId roomId)
-        => _ = PublishChangeAsync("rooms", roomId.Value);
+        => _ = PublishChangeSafeAsync(MeshChangeArea.Rooms, roomId.Value);
+
+    private void OnSpaceChanged(string spaceId)
+        => _ = PublishChangeSafeAsync(MeshChangeArea.Snapshot, spaceId);
 
     public void Dispose()
     {
         _busSubscription?.Dispose();
         ICollaborationRoomService? subscribedRooms;
+        HostShareStore? subscribedShareStore;
         MeshSubscriber[] subscribers;
         lock (_subscribersGate)
         {
             _disposed = true;
             subscribedRooms = _subscribedRooms;
             _subscribedRooms = null;
+            subscribedShareStore = _subscribedShareStore;
+            _subscribedShareStore = null;
             subscribers = [.. _subscribers];
             _subscribers.Clear();
         }
         if (subscribedRooms is not null)
             subscribedRooms.RoomChanged -= OnRoomChanged;
+        if (subscribedShareStore is not null)
+            subscribedShareStore.SpaceChanged -= OnSpaceChanged;
         foreach (var subscriber in subscribers)
             subscriber.Channel.Writer.TryComplete();
     }

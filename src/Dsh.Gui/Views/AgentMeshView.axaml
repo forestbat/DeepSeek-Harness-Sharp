@@ -7,16 +7,6 @@
              x:CompileBindings="True"
              FontFamily="{DynamicResource Font.Ui}"
              FontSize="{DynamicResource FontSize.Body}">
-  <UserControl.Styles>
-    <Style Selector="TextBlock.TrustBadge">
-      <Setter Property="Foreground" Value="{DynamicResource Brush.Status.Warning}" />
-      <Setter Property="FontWeight" Value="SemiBold" />
-    </Style>
-    <Style Selector="TextBlock.TrustBadge.trusted">
-      <Setter Property="Foreground" Value="{DynamicResource Brush.Status.Success}" />
-    </Style>
-  </UserControl.Styles>
-
   <Grid RowDefinitions="Auto,Auto,*" RowSpacing="10" Margin="16">
     <Grid ColumnDefinitions="Auto,Auto,*,Auto" ColumnSpacing="8">
       <TextBlock Classes="Title" Text="智能体网络" VerticalAlignment="Center" />
@@ -29,20 +19,18 @@
 
     <Border Grid.Row="1" Background="{DynamicResource Brush.Bg.Inset}" CornerRadius="{DynamicResource CornerRadius.Control}" Padding="8,6">
       <StackPanel Orientation="Horizontal" Spacing="16">
-        <TextBlock Classes="Tertiary" Text="{Binding Agents.Count, StringFormat='Agents: {0}'}" />
-        <TextBlock Classes="Tertiary" Text="{Binding Targets.Count, StringFormat='Targets: {0}'}" />
-        <TextBlock Classes="Tertiary" Text="{Binding Rooms.Count, StringFormat='Rooms: {0}'}" />
-        <TextBlock Classes="Tertiary" Text="{Binding DiscoveredAgents.Count, StringFormat='Discovered: {0}'}" />
-        <TextBlock Classes="Tertiary" Text="{Binding Channels.Count, StringFormat='Channels: {0}'}" />
+        <TextBlock Classes="Tertiary" Text="{Binding Agents.Items.Count, StringFormat='Agents: {0}'}" />
+        <TextBlock Classes="Tertiary" Text="{Binding Rooms.Items.Count, StringFormat='Rooms: {0}'}" />
+        <TextBlock Classes="Tertiary" Text="{Binding Channels.Items.Count, StringFormat='Channels: {0}'}" />
       </StackPanel>
     </Border>
 
     <TabControl Grid.Row="2" SelectedIndex="{Binding SelectedTabIndex, Mode=TwoWay}">
       <TabItem Header="Agents">
-        <Grid ColumnDefinitions="320,8,*" Margin="0,12,0,0">
+        <Grid DataContext="{Binding Agents}" x:DataType="vm:MeshAgentsViewModel" ColumnDefinitions="320,8,*" Margin="0,12,0,0">
           <Grid RowDefinitions="Auto,*,Auto" RowSpacing="8">
             <TextBlock Text="持久化智能体" FontWeight="SemiBold" />
-            <ListBox Grid.Row="1" ItemsSource="{Binding Agents}" SelectedItem="{Binding SelectedAgent, Mode=TwoWay}"
+            <ListBox Grid.Row="1" ItemsSource="{Binding Items}" SelectedItem="{Binding SelectedAgent, Mode=TwoWay}"
                      Background="{DynamicResource Brush.Bg.Inset}">
               <ListBox.ItemTemplate>
                 <DataTemplate x:DataType="core:AgentProfile">
@@ -55,10 +43,10 @@
                     <TextBlock Classes="Tertiary Mono" Text="{Binding AgentId.Value}" TextTrimming="CharacterEllipsis" />
                     <WrapPanel ItemSpacing="6" LineSpacing="4" Margin="0,4,0,0">
                       <Button Classes="Ghost" Content="唤醒"
-                              Command="{Binding $parent[UserControl].((vm:AgentMeshViewModel)DataContext).WakeAgentCommand}"
+                              Command="{Binding $parent[UserControl].((vm:AgentMeshViewModel)DataContext).Agents.WakeAgentCommand}"
                               CommandParameter="{Binding}" />
                       <Button Classes="Ghost" Content="休眠"
-                              Command="{Binding $parent[UserControl].((vm:AgentMeshViewModel)DataContext).SuspendAgentCommand}"
+                              Command="{Binding $parent[UserControl].((vm:AgentMeshViewModel)DataContext).Agents.SuspendAgentCommand}"
                               CommandParameter="{Binding}" />
                     </WrapPanel>
                   </StackPanel>
@@ -93,33 +81,16 @@
                              IsVisible="{Binding LastDeliverySummary, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
                 </StackPanel>
               </Border>
-
-              <Border Background="{DynamicResource Brush.Bg.Inset}" CornerRadius="{DynamicResource CornerRadius.Control}" Padding="12">
-                <StackPanel Spacing="6">
-                  <TextBlock Text="可用执行目标 (Execution Targets)" FontWeight="SemiBold" />
-                  <ItemsControl ItemsSource="{Binding Targets}">
-                    <ItemsControl.ItemTemplate>
-                      <DataTemplate x:DataType="core:RemoteExecutionTarget">
-                        <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,2">
-                          <TextBlock FontWeight="SemiBold" Text="{Binding DisplayName}" />
-                          <TextBlock Classes="Tertiary" Text="{Binding Kind}" />
-                          <TextBlock Classes="Tertiary Mono" Text="{Binding TargetId}" />
-                        </StackPanel>
-                      </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                  </ItemsControl>
-                </StackPanel>
-              </Border>
             </StackPanel>
           </ScrollViewer>
         </Grid>
       </TabItem>
 
       <TabItem Header="Rooms">
-        <Grid ColumnDefinitions="320,8,*" Margin="0,12,0,0">
-          <Grid RowDefinitions="Auto,*,Auto,Auto" RowSpacing="8">
+        <Grid DataContext="{Binding Rooms}" x:DataType="vm:MeshRoomsViewModel" ColumnDefinitions="320,8,*" Margin="0,12,0,0">
+          <Grid RowDefinitions="Auto,*,Auto" RowSpacing="8">
             <TextBlock Text="多人协作房间" FontWeight="SemiBold" />
-            <ListBox Grid.Row="1" ItemsSource="{Binding Rooms}" SelectedItem="{Binding SelectedRoom, Mode=TwoWay}"
+            <ListBox Grid.Row="1" ItemsSource="{Binding Items}" SelectedItem="{Binding SelectedRoom, Mode=TwoWay}"
                      Background="{DynamicResource Brush.Bg.Inset}">
               <ListBox.ItemTemplate>
                 <DataTemplate x:DataType="core:CollaborationRoom">
@@ -128,18 +99,19 @@
                       <TextBlock FontWeight="SemiBold" Text="{Binding Name}" />
                       <TextBlock Classes="Tertiary" Text="{Binding Participants.Count, StringFormat='成员 {0}'}" />
                     </StackPanel>
+                    <TextBlock Classes="Tertiary Mono" Text="{Binding SpaceId, StringFormat='Space: {0}'}"
+                               IsVisible="{Binding SpaceId, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
                     <TextBlock Classes="Tertiary Mono" Text="{Binding Id.Value}" TextTrimming="CharacterEllipsis" />
                   </StackPanel>
                 </DataTemplate>
               </ListBox.ItemTemplate>
             </ListBox>
             <StackPanel Grid.Row="2" Spacing="6">
+              <ComboBox ItemsSource="{Binding AvailableSpaceIds}" SelectedItem="{Binding SelectedSpaceId, Mode=TwoWay}"
+                        PlaceholderText="HostShare Space（可选）" HorizontalAlignment="Stretch"
+                        AutomationProperties.Name="所属 HostShare 空间" />
               <TextBox Text="{Binding NewRoomName, Mode=TwoWay}" PlaceholderText="新房间名称" AutomationProperties.Name="新房间名称" />
               <Button Classes="Primary" Content="创建房间" Command="{Binding CreateRoomCommand}" IsEnabled="{Binding !IsBusy}" />
-            </StackPanel>
-            <StackPanel Grid.Row="3" Spacing="6">
-              <TextBox Text="{Binding JoinToken, Mode=TwoWay}" PlaceholderText="输入邀请令牌加入房间" />
-              <Button Classes="Ghost" Content="加入房间" Command="{Binding JoinRoomCommand}" IsEnabled="{Binding !IsBusy}" />
             </StackPanel>
           </Grid>
 
@@ -147,18 +119,37 @@
 
           <Grid Grid.Column="2" RowDefinitions="Auto,*,Auto" RowSpacing="8" Margin="4,0,0,0">
             <Border Background="{DynamicResource Brush.Bg.Inset}" CornerRadius="{DynamicResource CornerRadius.Control}" Padding="10">
-              <StackPanel Spacing="6">
-                <TextBlock Text="邀请协作成员" FontWeight="SemiBold" />
+              <StackPanel Spacing="8">
+                <TextBlock Text="房间成员与权限" FontWeight="SemiBold" />
+                <ItemsControl ItemsSource="{Binding SelectedRoom.Participants}">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="core:RoomParticipant">
+                      <WrapPanel ItemSpacing="8" LineSpacing="4" Margin="0,2">
+                        <TextBlock FontWeight="SemiBold" Text="{Binding DisplayName}" />
+                        <TextBlock Classes="Secondary" Text="{Binding Role}" />
+                        <TextBlock Classes="Tertiary Mono" Text="{Binding PrincipalId}" />
+                        <Button Classes="Ghost" Content="移除"
+                                Command="{Binding $parent[UserControl].((vm:AgentMeshViewModel)DataContext).Rooms.RemoveParticipantCommand}"
+                                CommandParameter="{Binding}" />
+                      </WrapPanel>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
                 <WrapPanel ItemSpacing="8" LineSpacing="6">
-                  <ComboBox ItemsSource="{Binding InviteRoles}" SelectedItem="{Binding InviteRole, Mode=TwoWay}" />
-                  <Button Classes="Ghost" Content="生成邀请" Command="{Binding CreateInviteCommand}" IsEnabled="{Binding !IsBusy}" />
+                  <TextBox Width="160" Text="{Binding AddAgentIdText, Mode=TwoWay}" PlaceholderText="AgentId" />
+                  <TextBox Width="140" Text="{Binding AddAgentDisplayName, Mode=TwoWay}" PlaceholderText="显示名（可选）" />
+                  <Button Classes="Ghost" Content="添加智能体" Command="{Binding AddAgentCommand}" IsEnabled="{Binding !IsBusy}" />
                 </WrapPanel>
-                <SelectableTextBlock Text="{Binding LatestInviteToken, StringFormat='最新邀请令牌: {0}'}" Classes="Tertiary Mono"
-                                     IsVisible="{Binding LatestInviteToken, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                <WrapPanel ItemSpacing="8" LineSpacing="6">
+                  <TextBox Width="180" Text="{Binding MemberPrincipalId, Mode=TwoWay}" PlaceholderText="成员 NodeId / PrincipalId" />
+                  <ComboBox ItemsSource="{Binding AssignableRoles}" SelectedItem="{Binding MemberRole, Mode=TwoWay}" />
+                  <TextBox Width="120" Text="{Binding MemberDisplayName, Mode=TwoWay}" PlaceholderText="备注名（可选）" />
+                  <Button Classes="Ghost" Content="设置角色" Command="{Binding SetMemberRoleCommand}" IsEnabled="{Binding !IsBusy}" />
+                </WrapPanel>
               </StackPanel>
             </Border>
 
-            <ListBox Grid.Row="1" ItemsSource="{Binding RoomMessages}" Background="{DynamicResource Brush.Bg.Inset}">
+            <ListBox Grid.Row="1" ItemsSource="{Binding Messages}" Background="{DynamicResource Brush.Bg.Inset}">
               <ListBox.ItemTemplate>
                 <DataTemplate x:DataType="core:RoomMessage">
                   <StackPanel Spacing="2" Margin="0,2">
@@ -182,89 +173,11 @@
         </Grid>
       </TabItem>
 
-      <TabItem Header="Discovery &amp; Trust">
-        <Grid ColumnDefinitions="*,8,320" Margin="0,12,0,0">
-          <Grid RowDefinitions="Auto,*" RowSpacing="8">
-            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
-              <TextBox Text="{Binding DiscoveryQuery, Mode=TwoWay}" PlaceholderText="按名称、能力或端点检索智能体名片…" />
-              <Button Grid.Column="1" Classes="Primary" Content="发现智能体" Command="{Binding DiscoverCommand}" IsEnabled="{Binding !IsBusy}" />
-            </Grid>
-
-            <ListBox Grid.Row="1" ItemsSource="{Binding DiscoveredAgents}" SelectedItem="{Binding SelectedDiscoveredAgent, Mode=TwoWay}"
-                     Background="{DynamicResource Brush.Bg.Inset}">
-              <ListBox.ItemTemplate>
-                <DataTemplate x:DataType="vm:DiscoveredAgentRowViewModel">
-                  <StackPanel Spacing="4">
-                    <StackPanel Orientation="Horizontal" Spacing="8">
-                      <TextBlock FontWeight="SemiBold" Text="{Binding Name}" />
-                      <TextBlock Classes="TrustBadge" Classes.trusted="{Binding IsTrusted}" Text="{Binding TrustBadge}" />
-                      <TextBlock Classes="Tertiary" Text="{Binding BackendKind}" />
-                    </StackPanel>
-                    <TextBlock Classes="Secondary" Text="{Binding Description}" TextWrapping="Wrap" />
-                    <TextBlock Classes="Tertiary Mono" Text="{Binding Endpoint}" TextTrimming="CharacterEllipsis" />
-                    <TextBlock Classes="Tertiary" Text="{Binding CapabilitiesText, StringFormat='能力: {0}'}" TextWrapping="Wrap" />
-                    <WrapPanel ItemSpacing="8">
-                      <Button Classes="Primary" Content="授予信任"
-                              Command="{Binding $parent[UserControl].((vm:AgentMeshViewModel)DataContext).GrantTrustCommand}"
-                              CommandParameter="{Binding}" />
-                      <Button Classes="Ghost" Content="撤销信任"
-                              Command="{Binding $parent[UserControl].((vm:AgentMeshViewModel)DataContext).RevokeTrustCommand}"
-                              CommandParameter="{Binding}" />
-                    </WrapPanel>
-                  </StackPanel>
-                </DataTemplate>
-              </ListBox.ItemTemplate>
-            </ListBox>
-          </Grid>
-
-          <GridSplitter Grid.Column="1" ResizeDirection="Columns" Background="Transparent" />
-
-          <ScrollViewer Grid.Column="2">
-            <StackPanel Spacing="10" Margin="4,0,0,0">
-              <Border Background="{DynamicResource Brush.Bg.Inset}" CornerRadius="{DynamicResource CornerRadius.Control}" Padding="10">
-                <StackPanel Spacing="6">
-                  <TextBlock Text="信任权限边界" FontWeight="SemiBold" />
-                  <CheckBox Content="允许消息通信 (Messaging)" IsChecked="{Binding AllowMessaging, Mode=TwoWay}" />
-                  <CheckBox Content="允许任务委派 (TaskDelegation)" IsChecked="{Binding AllowTaskDelegation, Mode=TwoWay}" />
-                  <CheckBox Content="允许事件订阅 (EventSubscription)" IsChecked="{Binding AllowEventSubscription, Mode=TwoWay}" />
-                  <CheckBox Content="允许加入房间 (RoomParticipation)" IsChecked="{Binding AllowRoomParticipation, Mode=TwoWay}" />
-                  <CheckBox Content="允许文件访问 (FileAccess)" IsChecked="{Binding AllowFileAccess, Mode=TwoWay}" />
-                  <CheckBox Content="允许工具控制 (ToolControl)" IsChecked="{Binding AllowToolControl, Mode=TwoWay}" />
-                  <WrapPanel ItemSpacing="8">
-                    <Button Classes="Primary" Content="授予选中" Command="{Binding GrantTrustCommand}" IsEnabled="{Binding !IsBusy}" />
-                    <Button Classes="Ghost" Content="撤销选中" Command="{Binding RevokeTrustCommand}" IsEnabled="{Binding !IsBusy}" />
-                  </WrapPanel>
-                </StackPanel>
-              </Border>
-
-              <Border Background="{DynamicResource Brush.Bg.Inset}" CornerRadius="{DynamicResource CornerRadius.Control}" Padding="10">
-                <StackPanel Spacing="6">
-                  <TextBlock Text="信任审计记录" FontWeight="SemiBold" />
-                  <ItemsControl ItemsSource="{Binding TrustRecords}">
-                    <ItemsControl.ItemTemplate>
-                      <DataTemplate x:DataType="core:AgentTrustRecord">
-                        <StackPanel Spacing="2" Margin="0,2">
-                          <StackPanel Orientation="Horizontal" Spacing="8">
-                            <TextBlock FontWeight="SemiBold" Text="{Binding Name}" />
-                            <TextBlock Classes="Secondary" Text="{Binding Status}" />
-                          </StackPanel>
-                          <TextBlock Classes="Tertiary Mono" Text="{Binding UpdatedByPrincipalId, StringFormat='操作人: {0}'}" />
-                        </StackPanel>
-                      </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                  </ItemsControl>
-                </StackPanel>
-              </Border>
-            </StackPanel>
-          </ScrollViewer>
-        </Grid>
-      </TabItem>
-
       <TabItem Header="Channels &amp; Triggers">
-        <Grid ColumnDefinitions="*,8,*" Margin="0,12,0,0">
+        <Grid DataContext="{Binding Channels}" x:DataType="vm:MeshChannelsViewModel" ColumnDefinitions="*,8,*" Margin="0,12,0,0">
           <Grid RowDefinitions="Auto,*,Auto" RowSpacing="8">
             <TextBlock Text="外部通道绑定" FontWeight="SemiBold" />
-            <ListBox Grid.Row="1" ItemsSource="{Binding Channels}" Background="{DynamicResource Brush.Bg.Inset}">
+            <ListBox Grid.Row="1" ItemsSource="{Binding Items}" Background="{DynamicResource Brush.Bg.Inset}">
               <ListBox.ItemTemplate>
                 <DataTemplate x:DataType="core:ChannelBinding">
                   <StackPanel Spacing="2">
@@ -282,16 +195,16 @@
             </ListBox>
             <StackPanel Grid.Row="2" Spacing="6">
               <TextBlock Text="绑定新外部通道" Classes="Secondary" />
-              <ComboBox ItemsSource="{Binding ChannelAdapterKinds}" SelectedItem="{Binding ChannelAdapterKind, Mode=TwoWay}"
+              <ComboBox ItemsSource="{Binding AdapterKinds}" SelectedItem="{Binding AdapterKind, Mode=TwoWay}"
                         HorizontalAlignment="Stretch" AutomationProperties.Name="外部通道适配器" />
               <TextBox Text="{Binding ChannelKey, Mode=TwoWay}" PlaceholderText="通道标识 (channel key)" />
-              <ComboBox ItemsSource="{Binding ChannelSecretRefs}" SelectedItem="{Binding ChannelSecretRef, Mode=TwoWay}"
-                        IsVisible="{Binding HasConfiguredChannelSecrets}" HorizontalAlignment="Stretch"
+              <ComboBox ItemsSource="{Binding SecretRefs}" SelectedItem="{Binding SecretRef, Mode=TwoWay}"
+                        IsVisible="{Binding HasConfiguredSecrets}" HorizontalAlignment="Stretch"
                         AutomationProperties.Name="已配置密钥引用" />
-              <TextBox Text="{Binding ChannelSecretRef, Mode=TwoWay}" PlaceholderText="签名密钥引用 (SecretRef，禁止 inline:)"
+              <TextBox Text="{Binding SecretRef, Mode=TwoWay}" PlaceholderText="签名密钥引用 (SecretRef，禁止 inline:)"
                        AutomationProperties.Name="签名密钥引用" />
-              <TextBox Text="{Binding ChannelTargetAgentId, Mode=TwoWay}" PlaceholderText="目标 AgentId" />
-              <TextBox Text="{Binding ChannelOutboundUrl, Mode=TwoWay}" PlaceholderText="回传 Webhook URL (可选)" />
+              <TextBox Text="{Binding TargetAgentId, Mode=TwoWay}" PlaceholderText="目标 AgentId" />
+              <TextBox Text="{Binding OutboundUrl, Mode=TwoWay}" PlaceholderText="回传 Webhook URL (可选)" />
               <Button Classes="Primary" Content="绑定通道" Command="{Binding BindChannelCommand}" IsEnabled="{Binding !IsBusy}" />
             </StackPanel>
           </Grid>

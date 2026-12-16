@@ -96,29 +96,25 @@ internal static class BrowserProtocol
         {
             [nameof(MeshProtocol.CapabilityMesh)] = MeshProtocol.CapabilityMesh,
             [nameof(MeshProtocol.CapabilityRooms)] = MeshProtocol.CapabilityRooms,
-            [nameof(MeshProtocol.CapabilityDiscovery)] = MeshProtocol.CapabilityDiscovery,
             [nameof(MeshProtocol.CapabilityChannels)] = MeshProtocol.CapabilityChannels,
             [nameof(MeshProtocol.MethodAgentsList)] = MeshProtocol.MethodAgentsList,
             [nameof(MeshProtocol.MethodAgentsCreate)] = MeshProtocol.MethodAgentsCreate,
             [nameof(MeshProtocol.MethodAgentsWake)] = MeshProtocol.MethodAgentsWake,
             [nameof(MeshProtocol.MethodAgentsSuspend)] = MeshProtocol.MethodAgentsSuspend,
             [nameof(MeshProtocol.MethodAgentsSend)] = MeshProtocol.MethodAgentsSend,
-            [nameof(MeshProtocol.MethodTargetsList)] = MeshProtocol.MethodTargetsList,
             [nameof(MeshProtocol.MethodRoomsList)] = MeshProtocol.MethodRoomsList,
             [nameof(MeshProtocol.MethodRoomsCreate)] = MeshProtocol.MethodRoomsCreate,
-            [nameof(MeshProtocol.MethodRoomsInvite)] = MeshProtocol.MethodRoomsInvite,
-            [nameof(MeshProtocol.MethodRoomsJoin)] = MeshProtocol.MethodRoomsJoin,
+            [nameof(MeshProtocol.MethodRoomsAddAgent)] = MeshProtocol.MethodRoomsAddAgent,
+            [nameof(MeshProtocol.MethodRoomsSetRole)] = MeshProtocol.MethodRoomsSetRole,
+            [nameof(MeshProtocol.MethodRoomsRemoveParticipant)] = MeshProtocol.MethodRoomsRemoveParticipant,
             [nameof(MeshProtocol.MethodRoomsPost)] = MeshProtocol.MethodRoomsPost,
             [nameof(MeshProtocol.MethodRoomsMessages)] = MeshProtocol.MethodRoomsMessages,
-            [nameof(MeshProtocol.MethodDiscoveryList)] = MeshProtocol.MethodDiscoveryList,
-            [nameof(MeshProtocol.MethodDiscoveryTrust)] = MeshProtocol.MethodDiscoveryTrust,
-            [nameof(MeshProtocol.MethodDiscoveryRevoke)] = MeshProtocol.MethodDiscoveryRevoke,
-            [nameof(MeshProtocol.MethodDiscoveryTrustList)] = MeshProtocol.MethodDiscoveryTrustList,
             [nameof(MeshProtocol.MethodChannelsList)] = MeshProtocol.MethodChannelsList,
             [nameof(MeshProtocol.MethodChannelsBind)] = MeshProtocol.MethodChannelsBind,
             [nameof(MeshProtocol.MethodChannelsTriggers)] = MeshProtocol.MethodChannelsTriggers,
             [nameof(MeshProtocol.NotificationMeshChanged)] = MeshProtocol.NotificationMeshChanged,
         });
+        ExportEnumNames<MeshChangeArea>(script, "MeshChangeArea");
         ExportEnumNames<AgentLifecycleState>(script, "AgentLifecycleState");
         ExportEnumNames<AgentBackendKind>(script, "AgentBackendKind");
         ExportEnumNames<PrincipalKind>(script, "PrincipalKind");
@@ -126,7 +122,6 @@ internal static class BrowserProtocol
         ExportEnumNames<AgentMessageIntent>(script, "AgentMessageIntent");
         ExportEnumNames<AgentDeliveryStatus>(script, "AgentDeliveryStatus");
         ExportEnumNames<RoomRole>(script, "RoomRole");
-        ExportEnumNames<AgentTrustStatus>(script, "AgentTrustStatus");
         Export(script, "BridgeProtocol", new Dictionary<string, string>
         {
             [nameof(BridgeProtocol.NotificationView)] = BridgeProtocol.NotificationView,

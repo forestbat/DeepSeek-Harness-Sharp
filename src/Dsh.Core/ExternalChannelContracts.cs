@@ -5,7 +5,6 @@ public sealed record ChannelBinding(
     string AdapterKind,
     string ChannelKey,
     AgentId TargetAgentId,
-    RoomId? TargetRoomId = null,
     string? SecretRef = null,
     string? OutboundUrl = null,
     bool Enabled = true,
@@ -64,6 +63,7 @@ public interface IExternalChannelRouter
     bool RemoveTrigger(string ruleId);
     IReadOnlyList<AutomationTriggerRule> ListTriggers();
     Task<int> FireTriggerAsync(string sourceKind, string eventName, string payloadSummary, CancellationToken cancellationToken = default);
-    IReadOnlyList<string> ListSecretRefs() => [];
-    bool HasSecret(ChannelBinding binding) => true;
+    IReadOnlyList<string> ListAdapterKinds();
+    IReadOnlyList<string> ListSecretRefs();
+    bool HasSecret(ChannelBinding binding);
 }

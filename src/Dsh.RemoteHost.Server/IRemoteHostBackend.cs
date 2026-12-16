@@ -38,48 +38,38 @@ public sealed record HostMeshCaller(
     string PrincipalId,
     string? ClientName,
     RoomRole Role,
-    RoomId? ScopedRoomId = null)
+    string? SpaceId = null)
 {
-    public bool IsInviteScoped => ScopedRoomId is not null;
+    public bool IsScoped => SpaceId is not null;
 }
-
-public sealed record HostConnectionIdentity(
-    string PrincipalId,
-    RoomRole Role,
-    RoomId? RoomId = null,
-    bool AllowCollaboratorApprovals = false);
 
 public interface IRemoteMeshBackend
 {
     bool SupportsMesh { get; }
     bool SupportsRooms { get; }
-    bool SupportsDiscovery { get; }
     bool SupportsChannels { get; }
 
-    Task<HostConnectionIdentity?> ResolveInviteAsync(string inviteToken, string? principalId, string? displayName, CancellationToken cancellationToken);
     Task<HostSubscription> SubscribeAsync(HostMeshCaller caller, CancellationToken cancellationToken);
 
     Task<bool> CanAccessSessionAsync(HostMeshCaller caller, string sessionId, string requiredRoomAction, CancellationToken cancellationToken)
-        => Task.FromResult(!caller.IsInviteScoped);
+        => Task.FromResult(!caller.IsScoped);
+
+    Task<RoomRole?> ResolveSessionRoleAsync(HostMeshCaller caller, string sessionId, string requiredRoomAction, CancellationToken cancellationToken)
+        => Task.FromResult<RoomRole?>(caller.IsScoped ? null : RoomRole.Owner);
 
     Task<IReadOnlyList<AgentProfile>> ListAgentsAsync(HostMeshCaller caller, CancellationToken cancellationToken);
     Task<AgentProfile> CreateAgentAsync(AgentProfileRegistration request, HostMeshCaller caller, CancellationToken cancellationToken);
     Task<AgentProfile> WakeAgentAsync(string agentId, HostMeshCaller caller, CancellationToken cancellationToken);
     Task<bool> SuspendAgentAsync(string agentId, HostMeshCaller caller, CancellationToken cancellationToken);
     Task<AgentDeliveryResult> SendToAgentAsync(RemoteMeshSendRequest request, HostMeshCaller caller, CancellationToken cancellationToken);
-    Task<IReadOnlyList<RemoteExecutionTarget>> ListTargetsAsync(CancellationToken cancellationToken);
 
     Task<IReadOnlyList<CollaborationRoom>> ListRoomsAsync(HostMeshCaller caller, CancellationToken cancellationToken);
     Task<CollaborationRoom> CreateRoomAsync(RemoteRoomCreateRequest request, HostMeshCaller caller, CancellationToken cancellationToken);
-    Task<RoomInvite> CreateInviteAsync(RemoteRoomInviteRequest request, HostMeshCaller caller, CancellationToken cancellationToken);
-    Task<CollaborationRoom> JoinRoomAsync(RemoteRoomJoinRequest request, HostMeshCaller caller, CancellationToken cancellationToken);
+    Task<CollaborationRoom> AddAgentToRoomAsync(RemoteRoomAddAgentRequest request, HostMeshCaller caller, CancellationToken cancellationToken);
+    Task<CollaborationRoom> SetRoomParticipantRoleAsync(RemoteRoomSetRoleRequest request, HostMeshCaller caller, CancellationToken cancellationToken);
+    Task<CollaborationRoom> RemoveRoomParticipantAsync(RemoteRoomRemoveParticipantRequest request, HostMeshCaller caller, CancellationToken cancellationToken);
     Task<RoomMessage> PostRoomMessageAsync(RemoteRoomPostRequest request, HostMeshCaller caller, CancellationToken cancellationToken);
     Task<IReadOnlyList<RoomMessage>> ReadRoomMessagesAsync(RemoteRoomMessagesRequest request, HostMeshCaller caller, CancellationToken cancellationToken);
-
-    Task<IReadOnlyList<DiscoveredAgentCard>> DiscoverAgentsAsync(RemoteDiscoveryQuery? request, CancellationToken cancellationToken);
-    Task<AgentTrustRecord> GrantTrustAsync(RemoteTrustGrantRequest request, HostMeshCaller caller, CancellationToken cancellationToken);
-    Task<AgentTrustRecord> RevokeTrustAsync(RemoteTrustRevokeRequest request, HostMeshCaller caller, CancellationToken cancellationToken);
-    Task<IReadOnlyList<AgentTrustRecord>> ListTrustAsync(CancellationToken cancellationToken);
 
     Task<IReadOnlyList<ChannelBinding>> ListChannelsAsync(CancellationToken cancellationToken);
     Task<ChannelBinding> BindChannelAsync(ChannelBinding request, HostMeshCaller caller, CancellationToken cancellationToken);
@@ -116,7 +106,7 @@ public interface IRemoteSessionBackend
      */
     Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken);
     Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken);
-    Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, MessageAttribution? attribution, string? messageId, CancellationToken cancellationToken)
+    Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, MessageAttribution? attribution, CancellationToken cancellationToken)
         => SendMessageAsync(sessionId, text, images, cancellationToken);
     Task InterruptAsync(string sessionId, CancellationToken cancellationToken);
     Task<IReadOnlyList<string>> ListToolsAsync(string sessionId, CancellationToken cancellationToken);
@@ -154,8 +144,6 @@ public interface IRemoteAgentBackend
 {    Task<IReadOnlyList<RemoteAgentCatalogEntry>> AgentCatalogAsync(CancellationToken cancellationToken);
     Task<RemoteSessionSummary> StartAgentAsync(RemoteAgentStartRequest request, CancellationToken cancellationToken);
     Task PromptAgentAsync(string sessionId, string text, CancellationToken cancellationToken);
-    Task PromptAgentAsync(string sessionId, string text, string? messageId, CancellationToken cancellationToken)
-        => PromptAgentAsync(sessionId, text, cancellationToken);
     Task CancelAgentAsync(string sessionId, CancellationToken cancellationToken);
     Task StopAgentAsync(string sessionId, CancellationToken cancellationToken);
     Task<RemoteSessionSummary> ResumeAgentAsync(string sessionId, CancellationToken cancellationToken);
@@ -203,11 +191,6 @@ public interface IRemoteNetworkReloadBackend
 public interface IRemoteLogSliceBackend
 {
     Task<RemoteLogSlice> GetSessionLogSliceAsync(string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken);
-}
-
-public interface IRemoteSessionOptionsBackend
-{
-    Task<RemoteSessionSummary> CreateSessionAsync(RemoteSessionCreateRequest request, CancellationToken cancellationToken);
 }
 
 /**

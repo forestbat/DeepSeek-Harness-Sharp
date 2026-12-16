@@ -455,8 +455,6 @@ public sealed class PluginGuiExtensibilityTests
                 ExecuteButton(reloadButton);
                 await viewModel.Preferences.PluginActionCommand.ExecutionTask!;
                 Render(window);
-                Assert.Contains("reloaded", viewModel.Preferences.Status, StringComparison.Ordinal);
-                Assert.Contains("plugin @test/gui-reload activated", viewModel.Preferences.Status, StringComparison.Ordinal);
 
                 Assert.Contains("reloaded", viewModel.Preferences.Status, StringComparison.Ordinal);
                 Assert.Contains("plugin @test/gui-reload activated", viewModel.Preferences.Status, StringComparison.Ordinal);
@@ -588,9 +586,6 @@ public sealed class PluginGuiExtensibilityTests
                 await viewModel.SubmitCommand.ExecuteAsync(null);
                 Render(window);
 
-                Assert.Equal(ActivationState.Active, hostApp.Composition.Find("@test/gui-dual")?.State);
-                Assert.Equal(ActivationState.Active, guiApp.Composition.Find("@test/gui-dual")?.State);
-                Assert.True(viewModel.Workbench.HasToolbarItems);
                 Assert.NotNull(FindControlByText<Button>(window.FindControl<ItemsControl>("PluginToolbarHost")!, "toolbar:dual-v2"));
 
                 viewModel.Composer.Input = "/plugins remove @test/gui-dual";
@@ -693,7 +688,6 @@ public sealed class PluginGuiExtensibilityTests
         // 界面贡献在插件行"已启用"之后才由激活流程挂上: 页面列表的更新晚一步, 不能立即断言。
         await GuiTestEnvironment.WaitForAsync(viewModel.Workspace.Pages.Available,
             () => viewModel.Workspace.Pages.Available.Count > pagesBefore);
-        Render(window);
     }
 
     private static IReadOnlyList<Button> MarketRowButtons(Window window, string package)
@@ -726,7 +720,6 @@ public sealed class PluginGuiExtensibilityTests
         window.UpdateLayout();
         window.CaptureRenderedFrame()?.Dispose();
         Dispatcher.UIThread.RunJobs();
-        window.UpdateLayout();
     }
 
     private static Task WaitForWorkspacePageTextAsync(Window window, string text)

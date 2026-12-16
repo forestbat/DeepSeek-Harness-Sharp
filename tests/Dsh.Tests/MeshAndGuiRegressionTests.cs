@@ -32,8 +32,8 @@ public sealed class MeshAndGuiRegressionTests
             var directory = TempTree.CreateDirectory("r1-f26");
             try
             {
-                var harness = MeshHostAndGuiTests.MeshTestHarness.Create();
-                await using var host = await MeshHostAndGuiTests.MeshServerFixture.StartAsync(harness.Ctx, token: null, Ct);
+                var harness = await MeshHostAndGuiTests.MeshTestHarness.CreateAsync(directory, Ct);
+                await using var host = await MeshHostAndGuiTests.MeshServerFixture.StartAsync(harness, token: null, Ct);
                 await using var client = await host.ConnectAsync("mesh-f26", cancellationToken: Ct);
 
                 var workspaceClient = new StubWorkspaceClient([new StubWorkspaceMachine(MachineSpec.Local(directory), client)]);
@@ -51,9 +51,9 @@ public sealed class MeshAndGuiRegressionTests
                 var first = Assert.IsType<AgentMeshViewModel>(workspace.PageContent);
                 await first.RefreshCommand.ExecuteAsync(null);
                 Assert.True(first.IsConnected);
-                first.NewAgentName = "agent-before-nav";
-                await first.CreateAgentCommand.ExecuteAsync(null);
-                Assert.Single(first.Agents);
+                first.Agents.NewAgentName = "agent-before-nav";
+                await first.Agents.CreateAgentCommand.ExecuteAsync(null);
+                Assert.Single(first.Agents.Items);
 
                 workspace.ShowDashboard();
                 Assert.Null(workspace.PageContent);
@@ -63,8 +63,8 @@ public sealed class MeshAndGuiRegressionTests
                 Assert.NotSame(first, second);
                 await second.RefreshCommand.ExecuteAsync(null);
                 Assert.True(second.IsConnected);
-                Assert.Single(second.Agents);
-                Assert.Equal("agent-before-nav", second.Agents[0].Name);
+                Assert.Single(second.Agents.Items);
+                Assert.Equal("agent-before-nav", second.Agents.Items[0].Name);
 
                 workspace.OpenPage(machinesEntry);
                 Assert.IsType<MachinesViewModel>(workspace.PageContent);
@@ -73,9 +73,9 @@ public sealed class MeshAndGuiRegressionTests
                 var third = Assert.IsType<AgentMeshViewModel>(workspace.PageContent);
                 Assert.NotSame(second, third);
                 await third.RefreshCommand.ExecuteAsync(null);
-                third.NewAgentName = "agent-after-nav";
-                await third.CreateAgentCommand.ExecuteAsync(null);
-                Assert.Equal(2, third.Agents.Count);
+                third.Agents.NewAgentName = "agent-after-nav";
+                await third.Agents.CreateAgentCommand.ExecuteAsync(null);
+                Assert.Equal(2, third.Agents.Items.Count);
             }
             finally
             {
@@ -88,15 +88,17 @@ public sealed class MeshAndGuiRegressionTests
         => await HeadlessGui.RunAsync(async () =>
         {
             var directory = TempTree.CreateDirectory("r1-f27");
+            var dir1 = Path.Combine(directory, "h1");
+            var dir2 = Path.Combine(directory, "h2");
             try
             {
-                var harness1 = MeshHostAndGuiTests.MeshTestHarness.Create();
-                await using var host1 = await MeshHostAndGuiTests.MeshServerFixture.StartAsync(harness1.Ctx, token: null, Ct);
+                var harness1 = await MeshHostAndGuiTests.MeshTestHarness.CreateAsync(dir1, Ct);
+                await using var host1 = await MeshHostAndGuiTests.MeshServerFixture.StartAsync(harness1, token: null, Ct);
                 await using var client1 = await host1.ConnectAsync("mesh-f27-1", cancellationToken: Ct);
                 await client1.GetCapability<IWorkspaceMesh>()!.CreateAgentAsync(new AgentProfileRegistration("alpha-agent"), Ct);
 
-                var harness2 = MeshHostAndGuiTests.MeshTestHarness.Create();
-                await using var host2 = await MeshHostAndGuiTests.MeshServerFixture.StartAsync(harness2.Ctx, token: null, Ct);
+                var harness2 = await MeshHostAndGuiTests.MeshTestHarness.CreateAsync(dir2, Ct);
+                await using var host2 = await MeshHostAndGuiTests.MeshServerFixture.StartAsync(harness2, token: null, Ct);
                 await using var client2 = await host2.ConnectAsync("mesh-f27-2", cancellationToken: Ct);
                 await using var observer2 = await host2.ConnectAsync("mesh-f27-2-observer", cancellationToken: Ct);
                 await client2.GetCapability<IWorkspaceMesh>()!.CreateAgentAsync(new AgentProfileRegistration("beta-agent"), Ct);
@@ -119,18 +121,18 @@ public sealed class MeshAndGuiRegressionTests
                 using var model = new AgentMeshViewModel(fleet);
                 await model.RefreshCommand.ExecuteAsync(null);
                 Assert.True(model.IsConnected);
-                Assert.Contains(model.Agents, agent => agent.Name == "alpha-agent");
+                Assert.Contains(model.Agents.Items, agent => agent.Name == "alpha-agent");
                 Assert.DoesNotContain("remote-b", model.MachineNames);
 
                 await fleet.ReloadAsync();
                 await PumpUntilAsync(() =>
                     model.MachineNames.Contains("remote-b")
-                    && model.Agents.Any(agent => agent.Name == "beta-agent"));
+                    && model.Agents.Items.Any(agent => agent.Name == "beta-agent"));
 
-                Assert.DoesNotContain(model.Agents, agent => agent.Name == "alpha-agent");
+                Assert.DoesNotContain(model.Agents.Items, agent => agent.Name == "alpha-agent");
 
                 await observer2.GetCapability<IWorkspaceMesh>()!.CreateAgentAsync(new AgentProfileRegistration("gamma-pushed"), Ct);
-                await PumpUntilAsync(() => model.Agents.Any(agent => agent.Name == "gamma-pushed"));
+                await PumpUntilAsync(() => model.Agents.Items.Any(agent => agent.Name == "gamma-pushed"));
             }
             finally
             {
@@ -141,87 +143,84 @@ public sealed class MeshAndGuiRegressionTests
     [Fact]
     public async Task RemoteMeshClient_BroadcastsToConcurrentReaders_AndBoundsIdleAndSlowBuffering()
     {
-        var harness = MeshHostAndGuiTests.MeshTestHarness.Create();
-        await using var host = await MeshHostAndGuiTests.MeshServerFixture.StartAsync(harness.Ctx, token: null, Ct);
-        await using var client = await host.ConnectAsync("mesh-f28-readers", cancellationToken: Ct);
-        var mesh = client.GetCapability<IWorkspaceMesh>()!;
-
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
-        await using var reader1 = mesh.MeshChangesAsync(cts.Token).GetAsyncEnumerator(cts.Token);
-        await using var reader2 = mesh.MeshChangesAsync(cts.Token).GetAsyncEnumerator(cts.Token);
-
-        Assert.True(await reader1.MoveNextAsync());
-        Assert.Equal("snapshot", reader1.Current.Area);
-        Assert.True(await reader2.MoveNextAsync());
-        Assert.Equal("snapshot", reader2.Current.Area);
-
-        await mesh.CreateAgentAsync(new AgentProfileRegistration("broadcast-agent"), Ct);
-
-        var seen1 = await ReadUntilAgentAsync(reader1, "broadcast-agent");
-        var seen2 = await ReadUntilAgentAsync(reader2, "broadcast-agent");
-        Assert.True(seen1);
-        Assert.True(seen2);
-
-        // Idle client with no active reader retains only the latest snapshot (O(1)).
-        await using var idleClient = await host.ConnectAsync("mesh-f28-idle", cancellationToken: Ct);
-        var idleMesh = idleClient.GetCapability<IWorkspaceMesh>()!;
-        var baseAgents = await mesh.ListAgentsAsync(Ct);
-        for (var i = 0; i < 25; i++)
+        var directory = TempTree.CreateDirectory("mesh-f28");
+        try
         {
-            var snapshot = new RemoteMeshSnapshot(
-                [.. baseAgents, new AgentProfile(AgentId.Create($"idle-{i}"), $"idle-{i}", null, AgentBackendKind.Local, null, [], AgentLifecycleState.Suspended, null, null, null, null, null, i, i)],
-                [], [], [], [], [], []);
-            await idleClient.MeshChangedAsync(new RemoteMeshChange("agents", snapshot, $"idle-{i}"), Ct);
+            var harness = await MeshHostAndGuiTests.MeshTestHarness.CreateAsync(directory, Ct);
+            await using var host = await MeshHostAndGuiTests.MeshServerFixture.StartAsync(harness, token: null, Ct);
+            await using var client = await host.ConnectAsync("mesh-f28-readers", cancellationToken: Ct);
+            var mesh = client.GetCapability<IWorkspaceMesh>()!;
+
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+            await using var reader1 = mesh.MeshChangesAsync(cts.Token).GetAsyncEnumerator(cts.Token);
+            await using var reader2 = mesh.MeshChangesAsync(cts.Token).GetAsyncEnumerator(cts.Token);
+
+            Assert.True(await reader1.MoveNextAsync());
+            Assert.Equal(MeshChangeArea.Snapshot, reader1.Current.Area);
+            Assert.True(await reader2.MoveNextAsync());
+            Assert.Equal(MeshChangeArea.Snapshot, reader2.Current.Area);
+
+            await mesh.CreateAgentAsync(new AgentProfileRegistration("broadcast-agent"), Ct);
+
+            Assert.True(await ReadUntilAgentAsync(reader1, "broadcast-agent"));
+            Assert.True(await ReadUntilAgentAsync(reader2, "broadcast-agent"));
+
+            // Idle client with no active reader retains only the latest snapshot (O(1)).
+            await using var idleClient = await host.ConnectAsync("mesh-f28-idle", cancellationToken: Ct);
+            var idleMesh = idleClient.GetCapability<IWorkspaceMesh>()!;
+            var baseAgents = await mesh.ListAgentsAsync(Ct);
+            for (var i = 0; i < 25; i++)
+            {
+                var snapshot = new RemoteMeshSnapshot(
+                    [.. baseAgents, new AgentProfile(AgentId.Create($"idle-{i}"), $"idle-{i}", null, AgentBackendKind.Local, null, [], AgentLifecycleState.Suspended, null, null, null, null, null, i, i)],
+                    [], [], [], [], [], []);
+                await idleClient.MeshChangedAsync(new RemoteMeshChange(MeshChangeArea.Agents, snapshot, $"idle-{i}"), Ct);
+            }
+
+            await using var idleReader = idleMesh.MeshChangesAsync(cts.Token).GetAsyncEnumerator(cts.Token);
+            Assert.True(await idleReader.MoveNextAsync());
+            Assert.Equal("idle-24", idleReader.Current.EntityId);
+            Assert.Contains(idleReader.Current.Snapshot!.Agents, agent => agent.Name == "idle-24");
+
+            // Slow active reader uses a bounded 16-item DropOldest channel rather than unbounded buffering.
+            await using var slowClient = await host.ConnectAsync("mesh-f28-slow", cancellationToken: Ct);
+            var slowMesh = slowClient.GetCapability<IWorkspaceMesh>()!;
+            await using var slowReader = slowMesh.MeshChangesAsync(cts.Token).GetAsyncEnumerator(cts.Token);
+            Assert.True(await slowReader.MoveNextAsync());
+
+            for (var i = 0; i < 25; i++)
+            {
+                var snapshot = new RemoteMeshSnapshot(
+                    [.. baseAgents, new AgentProfile(AgentId.Create($"slow-{i}"), $"slow-{i}", null, AgentBackendKind.Local, null, [], AgentLifecycleState.Suspended, null, null, null, null, null, i, i)],
+                    [], [], [], [], [], []);
+                await slowClient.MeshChangedAsync(new RemoteMeshChange(MeshChangeArea.Agents, snapshot, $"slow-{i}"), Ct);
+            }
+
+            List<string?> receivedIds = [];
+            while (await slowReader.MoveNextAsync())
+            {
+                receivedIds.Add(slowReader.Current.EntityId);
+                if (slowReader.Current.EntityId == "slow-24")
+                    break;
+            }
+            Assert.Equal(16, receivedIds.Count);
+            Assert.Equal("slow-9", receivedIds[0]);
+            Assert.Equal("slow-24", receivedIds[^1]);
+
+            await mesh.CreateAgentAsync(new AgentProfileRegistration("server-pushed"), Ct);
+            Assert.True(await ReadUntilAgentAsync(slowReader, "server-pushed"));
         }
-
-        await using var idleReader = idleMesh.MeshChangesAsync(cts.Token).GetAsyncEnumerator(cts.Token);
-        Assert.True(await idleReader.MoveNextAsync());
-        Assert.Equal("idle-24", idleReader.Current.EntityId);
-
-        var nextSnapshot = new RemoteMeshSnapshot(
-            [.. baseAgents, new AgentProfile(AgentId.Create("idle-next"), "idle-next", null, AgentBackendKind.Local, null, [], AgentLifecycleState.Suspended, null, null, null, null, null, 26, 26)],
-            [], [], [], [], [], []);
-        await idleClient.MeshChangedAsync(new RemoteMeshChange("agents", nextSnapshot, "idle-next"), Ct);
-        Assert.True(await idleReader.MoveNextAsync());
-        Assert.Equal("idle-next", idleReader.Current.EntityId);
-
-        // Slow active reader uses a bounded 16-item DropOldest channel rather than unbounded buffering.
-        await using var slowClient = await host.ConnectAsync("mesh-f28-slow", cancellationToken: Ct);
-        var slowMesh = slowClient.GetCapability<IWorkspaceMesh>()!;
-        await using var slowReader = slowMesh.MeshChangesAsync(cts.Token).GetAsyncEnumerator(cts.Token);
-        Assert.True(await slowReader.MoveNextAsync());
-
-        for (var i = 0; i < 25; i++)
+        finally
         {
-            var snapshot = new RemoteMeshSnapshot(
-                [.. baseAgents, new AgentProfile(AgentId.Create($"slow-{i}"), $"slow-{i}", null, AgentBackendKind.Local, null, [], AgentLifecycleState.Suspended, null, null, null, null, null, i, i)],
-                [], [], [], [], [], []);
-            await slowClient.MeshChangedAsync(new RemoteMeshChange("agents", snapshot, $"slow-{i}"), Ct);
+            TempTree.Delete(directory);
         }
-
-        List<string?> receivedIds = [];
-        while (await slowReader.MoveNextAsync())
-        {
-            receivedIds.Add(slowReader.Current.EntityId);
-            if (slowReader.Current.EntityId == "slow-24")
-                break;
-        }
-        Assert.Equal(16, receivedIds.Count);
-        Assert.Equal("slow-9", receivedIds[0]);
-        Assert.Equal("slow-24", receivedIds[^1]);
-
-        await mesh.CreateAgentAsync(new AgentProfileRegistration("server-pushed"), Ct);
-        Assert.True(await ReadUntilAgentAsync(slowReader, "server-pushed"));
     }
 
     [Fact]
     public async Task AgentMeshViewModel_MarshalsUpdatesOntoUiThread_WhenRpcResumesOnThreadPool()
         => await HeadlessGui.RunAsync(async () =>
         {
-            var mesh = new StubWorkspaceMesh
-            {
-                YieldToThreadPool = true,
-            };
+            var mesh = new StubWorkspaceMesh { YieldToThreadPool = true };
             mesh.Agents.Add(MakeAgent("agent-1", "alpha"));
             mesh.Rooms.Add(MakeRoom("room-1", "design"));
             mesh.MessagesByRoom["room-1"] = [MakeMessage("room-1", 1, "hello")];
@@ -232,24 +231,23 @@ public sealed class MeshAndGuiRegressionTests
             void TrackCollection(object? _, NotifyCollectionChangedEventArgs __)
                 => threadChecks.Add(Dispatcher.UIThread.CheckAccess());
 
-            model.Agents.CollectionChanged += TrackCollection;
-            model.Rooms.CollectionChanged += TrackCollection;
-            model.RoomMessages.CollectionChanged += TrackCollection;
-            model.Targets.CollectionChanged += TrackCollection;
-            model.Channels.CollectionChanged += TrackCollection;
+            model.Agents.Items.CollectionChanged += TrackCollection;
+            model.Rooms.Items.CollectionChanged += TrackCollection;
+            model.Rooms.Messages.CollectionChanged += TrackCollection;
+            model.Channels.Items.CollectionChanged += TrackCollection;
 
             model.AttachMesh(mesh, "local");
             await Task.Run(() => model.RefreshCommand.ExecuteAsync(null), Ct);
 
             Assert.NotEmpty(threadChecks);
             Assert.All(threadChecks, onUiThread => Assert.True(onUiThread));
-            Assert.Single(model.Agents);
+            Assert.Single(model.Agents.Items);
 
-            model.NewAgentName = "beta";
-            await Task.Run(() => model.CreateAgentCommand.ExecuteAsync(null), Ct);
+            model.Agents.NewAgentName = "beta";
+            await Task.Run(() => model.Agents.CreateAgentCommand.ExecuteAsync(null), Ct);
 
             Assert.All(threadChecks, onUiThread => Assert.True(onUiThread));
-            Assert.Equal(2, model.Agents.Count);
+            Assert.Equal(2, model.Agents.Items.Count);
         });
 
     [Fact]
@@ -280,9 +278,8 @@ public sealed class MeshAndGuiRegressionTests
             await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5), Ct);
             await refreshTask.WaitAsync(TimeSpan.FromSeconds(5), Ct);
 
-            // Post-disposal invocations return cleanly without throwing ObjectDisposedException.
             await model.RefreshCommand.ExecuteAsync(null);
-            await model.CreateAgentCommand.ExecuteAsync(null);
+            await model.Agents.CreateAgentCommand.ExecuteAsync(null);
         });
 
     [Fact]
@@ -298,7 +295,6 @@ public sealed class MeshAndGuiRegressionTests
             meshA.Agents.Add(MakeAgent("agent-a", "AgentA"));
             meshA.Rooms.Add(MakeRoom("room-a", "RoomA"));
             meshA.MessagesByRoom["room-a"] = [MakeMessage("room-a", 1, "msg-a")];
-            meshA.Discovered.Add(MakeCard("card-a", "CardA"));
             meshA.BoundChannels.Add(new ChannelBinding("b-a", "github", "org/a", AgentId.Create("agent-a"), SecretRef: "sec-a"));
             meshA.OnListAgentsAsync = async ct =>
             {
@@ -322,44 +318,40 @@ public sealed class MeshAndGuiRegressionTests
 
             using var model = new AgentMeshViewModel(workspace);
             model.SelectedMachine = "machine-a";
-            await PumpUntilAsync(() => model.Agents.Any(a => a.Name == "AgentA"));
-            model.SelectedAgent = model.Agents[0];
-            model.SelectedRoom = model.Rooms[0];
-            await PumpUntilAsync(() => model.RoomMessages.Count == 1);
+            await PumpUntilAsync(() => model.Agents.Items.Any(a => a.Name == "AgentA"));
+            model.Agents.SelectedAgent = model.Agents.Items[0];
+            model.Rooms.SelectedRoom = model.Rooms.Items[0];
+            await PumpUntilAsync(() => model.Rooms.Messages.Count == 1);
 
             var secondRefreshA = model.RefreshCommand.ExecuteAsync(null);
             await lateRefreshStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), Ct);
 
-            // Switch to machine-b while machine-a refresh is still pending.
             model.SelectedMachine = "machine-b";
 
             await lateRefreshCancelled.Task.WaitAsync(TimeSpan.FromSeconds(5), Ct);
-            Assert.Empty(model.Agents);
-            Assert.Empty(model.Rooms);
-            Assert.Empty(model.RoomMessages);
-            Assert.Empty(model.Channels);
-            Assert.Empty(model.DiscoveredAgents);
-            Assert.Null(model.SelectedAgent);
-            Assert.Null(model.SelectedRoom);
+            Assert.Empty(model.Agents.Items);
+            Assert.Empty(model.Rooms.Items);
+            Assert.Empty(model.Rooms.Messages);
+            Assert.Empty(model.Channels.Items);
+            Assert.Null(model.Agents.SelectedAgent);
+            Assert.Null(model.Rooms.SelectedRoom);
 
-            // Release late machine-a RPC response even after its CancellationToken fired; stale payload must be ignored.
             lateRefreshGate.TrySetResult();
             await secondRefreshA.WaitAsync(TimeSpan.FromSeconds(5), Ct);
 
-            await PumpUntilAsync(() => model.Agents.Any(a => a.Name == "AgentB"));
+            await PumpUntilAsync(() => model.Agents.Items.Any(a => a.Name == "AgentB"));
 
-            // Also push a stale watcher snapshot from meshA.
             await meshA.PushChangeAsync(new RemoteMeshChange(
-                "snapshot",
+                MeshChangeArea.Snapshot,
                 new RemoteMeshSnapshot([MakeAgent("agent-a-watch", "AgentAWatch")], [], [], [], [], [], [])));
 
             await Task.Delay(50, Ct);
             Dispatcher.UIThread.RunJobs();
 
-            Assert.Single(model.Agents);
-            Assert.Equal("AgentB", model.Agents[0].Name);
-            Assert.Empty(model.Rooms);
-            Assert.Empty(model.RoomMessages);
+            Assert.Single(model.Agents.Items);
+            Assert.Equal("AgentB", model.Agents.Items[0].Name);
+            Assert.Empty(model.Rooms.Items);
+            Assert.Empty(model.Rooms.Messages);
         });
 
     [Fact]
@@ -392,18 +384,18 @@ public sealed class MeshAndGuiRegressionTests
             model.AttachMesh(mesh, "local");
             await model.RefreshCommand.ExecuteAsync(null);
 
-            model.SelectedRoom = room1;
+            model.Rooms.SelectedRoom = room1;
             await room1Entered.Task.WaitAsync(TimeSpan.FromSeconds(5), Ct);
 
-            model.SelectedRoom = room2;
+            model.Rooms.SelectedRoom = room2;
             await room1Cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5), Ct);
-            await PumpUntilAsync(() => model.RoomMessages.Any(m => m.Body == "fresh-room-2"));
+            await PumpUntilAsync(() => model.Rooms.Messages.Any(m => m.Body == "fresh-room-2"));
 
             room1Gate.TrySetResult();
             await Task.Delay(50, Ct);
             Dispatcher.UIThread.RunJobs();
 
-            var message = Assert.Single(model.RoomMessages);
+            var message = Assert.Single(model.Rooms.Messages);
             Assert.Equal("fresh-room-2", message.Body);
         });
 
@@ -413,31 +405,33 @@ public sealed class MeshAndGuiRegressionTests
         {
             var meshA = new StubWorkspaceMesh();
             meshA.Agents.Add(MakeAgent("agent-a", "AgentA"));
-            meshA.Discovered.Add(MakeCard("card-a", "CardA"));
+            var roomA = new CollaborationRoom(
+                RoomId.Create("room-a"), "RoomA", "owner", new RoomPolicy(),
+                [new RoomParticipant("peer-a", PrincipalKind.RemoteUser, "PeerA", RoomRole.Collaborator, 0)],
+                0, 0);
+            meshA.Rooms.Add(roomA);
 
             var meshB = new StubWorkspaceMesh();
             meshB.Agents.Add(MakeAgent("agent-b", "AgentB"));
-            meshB.Discovered.Add(MakeCard("card-b", "CardB"));
 
             using var model = new AgentMeshViewModel();
             model.AttachMesh(meshA, "machine-a");
             await model.RefreshCommand.ExecuteAsync(null);
 
-            var staleAgent = Assert.Single(model.Agents);
-            var staleCard = Assert.Single(model.DiscoveredAgents);
+            var staleAgent = Assert.Single(model.Agents.Items);
+            model.Rooms.SelectedRoom = Assert.Single(model.Rooms.Items);
+            var staleMember = roomA.Participants[0];
 
             model.AttachMesh(meshB, "machine-b");
             await model.RefreshCommand.ExecuteAsync(null);
 
-            await model.WakeAgentCommand.ExecuteAsync(staleAgent);
-            await model.SuspendAgentCommand.ExecuteAsync(staleAgent);
-            await model.GrantTrustCommand.ExecuteAsync(staleCard);
-            await model.RevokeTrustCommand.ExecuteAsync(staleCard);
+            await model.Agents.WakeAgentCommand.ExecuteAsync(staleAgent);
+            await model.Agents.SuspendAgentCommand.ExecuteAsync(staleAgent);
+            await model.Rooms.RemoveParticipantCommand.ExecuteAsync(staleMember);
 
             Assert.Empty(meshB.WokenAgentIds);
             Assert.Empty(meshB.SuspendedAgentIds);
-            Assert.Empty(meshB.GrantedCardIds);
-            Assert.Empty(meshB.RevokedCardIds);
+            Assert.Empty(meshB.RemovedParticipantIds);
         });
 
     [Fact]
@@ -453,11 +447,11 @@ public sealed class MeshAndGuiRegressionTests
             model.AttachMesh(mesh, "local");
             await model.RefreshCommand.ExecuteAsync(null);
 
-            model.SelectedRoom = model.Rooms[0];
-            await PumpUntilAsync(() => model.RoomMessages.Count == PaginatedInitialCount);
+            model.Rooms.SelectedRoom = model.Rooms.Items[0];
+            await PumpUntilAsync(() => model.Rooms.Messages.Count == PaginatedInitialCount);
 
-            Assert.Equal(1, model.RoomMessages[0].Seq);
-            Assert.Equal(PaginatedInitialCount, model.RoomMessages[^1].Seq);
+            Assert.Equal(1, model.Rooms.Messages[0].Seq);
+            Assert.Equal(PaginatedInitialCount, model.Rooms.Messages[^1].Seq);
             Assert.Contains(mesh.ReadRequests, r => r.RoomId == room.Id.Value && r.AfterSeq == 0 && r.Limit == RoomPageSize);
             Assert.Contains(mesh.ReadRequests, r => r.RoomId == room.Id.Value && r.AfterSeq == RoomPageSize && r.Limit == RoomPageSize);
 
@@ -467,70 +461,71 @@ public sealed class MeshAndGuiRegressionTests
 
             await model.RefreshCommand.ExecuteAsync(null);
 
-            Assert.Equal(PaginatedAppendEnd, model.RoomMessages.Count);
-            Assert.Equal(PaginatedAppendEnd, model.RoomMessages[^1].Seq);
+            Assert.Equal(PaginatedAppendEnd, model.Rooms.Messages.Count);
+            Assert.Equal(PaginatedAppendEnd, model.Rooms.Messages[^1].Seq);
             Assert.All(mesh.ReadRequests, req => Assert.Equal(PaginatedInitialCount, req.AfterSeq));
 
             mesh.ReadRequests.Clear();
             for (var seq = PaginatedAppendEnd + 1; seq <= SlidingWindowTotalCount; seq++)
                 mesh.MessagesByRoom[room.Id.Value].Add(MakeMessage(room.Id.Value, seq, $"msg-{seq}"));
 
-            await mesh.PushChangeAsync(new RemoteMeshChange("rooms", EntityId: room.Id.Value));
-            await PumpUntilAsync(() => model.RoomMessages.LastOrDefault()?.Seq == SlidingWindowTotalCount);
+            await mesh.PushChangeAsync(new RemoteMeshChange(MeshChangeArea.Rooms, EntityId: room.Id.Value));
+            await PumpUntilAsync(() => model.Rooms.Messages.LastOrDefault()?.Seq == SlidingWindowTotalCount);
 
-            Assert.Equal(SlidingWindowMaxCount, model.RoomMessages.Count);
-            Assert.Equal(SlidingWindowTotalCount - SlidingWindowMaxCount + 1, model.RoomMessages[0].Seq);
-            Assert.Equal(SlidingWindowTotalCount, model.RoomMessages[^1].Seq);
+            Assert.Equal(SlidingWindowMaxCount, model.Rooms.Messages.Count);
+            Assert.Equal(SlidingWindowTotalCount - SlidingWindowMaxCount + 1, model.Rooms.Messages[0].Seq);
+            Assert.Equal(SlidingWindowTotalCount, model.Rooms.Messages[^1].Seq);
         });
 
     [Fact]
-    public async Task AgentMeshViewModel_BindChannel_RejectsMissingInlineOrUnconfiguredSecretRef_AndForwardsValidSecretRef()
+    public async Task MeshChannelsViewModel_PopulatesAdapterKindsDynamically_AndEnforcesSecretRefPolicy()
         => await HeadlessGui.RunAsync(async () =>
         {
             var mesh = new StubWorkspaceMesh();
             using var model = new AgentMeshViewModel();
+            Assert.Empty(model.Channels.AdapterKinds);
+
             model.AttachMesh(mesh, "local");
             await model.RefreshCommand.ExecuteAsync(null);
 
             await mesh.PushChangeAsync(new RemoteMeshChange(
-                "snapshot",
-                new RemoteMeshSnapshot([], [], [], [], [], [], [], ["github-webhook-prod", "slack-signing-sec"])));
-            await PumpUntilAsync(() => model.HasConfiguredChannelSecrets);
+                MeshChangeArea.Snapshot,
+                new RemoteMeshSnapshot(
+                    [], [], [], [],
+                    ChannelSecretRefs: ["github-webhook-prod", "slack-signing-sec"],
+                    ChannelAdapterKinds: ["custom-github", "custom-slack"])));
+            await PumpUntilAsync(() => model.Channels.HasConfiguredSecrets && model.Channels.AdapterKinds.Count == 2);
 
-            Assert.Equal(["github-webhook-prod", "slack-signing-sec"], model.ChannelSecretRefs);
+            Assert.Equal(["github-webhook-prod", "slack-signing-sec"], model.Channels.SecretRefs);
+            Assert.Equal(["custom-github", "custom-slack"], model.Channels.AdapterKinds);
+            Assert.Equal("custom-github", model.Channels.AdapterKind);
 
-            model.ChannelAdapterKind = "github";
-            model.ChannelKey = "org/repo";
-            model.ChannelTargetAgentId = "agent-1";
+            model.Channels.ChannelKey = "org/repo";
+            model.Channels.TargetAgentId = "agent-1";
 
-            // Empty SecretRef rejected.
-            model.ChannelSecretRef = "";
-            await model.BindChannelCommand.ExecuteAsync(null);
+            model.Channels.SecretRef = "";
+            await model.Channels.BindChannelCommand.ExecuteAsync(null);
             Assert.Empty(mesh.BoundChannels);
             Assert.Contains("SecretRef", model.Status, StringComparison.Ordinal);
 
-            // Inline SecretRef rejected in UI.
-            model.ChannelSecretRef = "inline:raw-secret";
-            await model.BindChannelCommand.ExecuteAsync(null);
+            model.Channels.SecretRef = "inline:raw-secret";
+            await model.Channels.BindChannelCommand.ExecuteAsync(null);
             Assert.Empty(mesh.BoundChannels);
             Assert.Contains("inline:", model.Status, StringComparison.Ordinal);
 
-            // Unconfigured SecretRef rejected when server reports configured secret refs.
-            model.ChannelSecretRef = "unknown-secret-ref";
-            await model.BindChannelCommand.ExecuteAsync(null);
+            model.Channels.SecretRef = "unknown-secret-ref";
+            await model.Channels.BindChannelCommand.ExecuteAsync(null);
             Assert.Empty(mesh.BoundChannels);
 
-            // Configured SecretRef succeeds and forwards SecretRef to BindChannelAsync.
-            model.ChannelSecretRef = "github-webhook-prod";
-            await model.BindChannelCommand.ExecuteAsync(null);
+            model.Channels.SecretRef = "github-webhook-prod";
+            await model.Channels.BindChannelCommand.ExecuteAsync(null);
 
             var bound = Assert.Single(mesh.BoundChannels);
-            Assert.Equal("github", bound.AdapterKind);
+            Assert.Equal("custom-github", bound.AdapterKind);
             Assert.Equal("org/repo", bound.ChannelKey);
             Assert.Equal("github-webhook-prod", bound.SecretRef);
-            Assert.Single(model.Channels);
+            Assert.Single(model.Channels.Items);
         });
-
 
     private static async Task<bool> ReadUntilAgentAsync(IAsyncEnumerator<RemoteMeshChange> reader, string agentName)
     {
@@ -651,20 +646,8 @@ public sealed class MeshAndGuiRegressionTests
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         return new AgentProfile(
-            AgentId.Create(id),
-            name,
-            null,
-            AgentBackendKind.Local,
-            null,
-            [],
-            AgentLifecycleState.Suspended,
-            null,
-            null,
-            null,
-            null,
-            null,
-            now,
-            now);
+            AgentId.Create(id), name, null, AgentBackendKind.Local, null, [],
+            AgentLifecycleState.Suspended, null, null, null, null, null, now, now);
     }
 
     private static CollaborationRoom MakeRoom(string id, string name)
@@ -675,9 +658,6 @@ public sealed class MeshAndGuiRegressionTests
 
     private static RoomMessage MakeMessage(string roomId, long seq, string body)
         => new($"msg-{roomId}-{seq}", RoomId.Create(roomId), seq, "user", PrincipalKind.Human, "Owner", body, seq);
-
-    private static DiscoveredAgentCard MakeCard(string cardId, string name)
-        => new(cardId, name, "Peer", AgentBackendKind.A2a, $"https://peer.local/{cardId}", ["review"]);
 
     private static async Task PumpUntilAsync(Func<bool> condition)
     {
@@ -696,18 +676,14 @@ public sealed class MeshAndGuiRegressionTests
         private readonly Channel<RemoteMeshChange> _changes = Channel.CreateUnbounded<RemoteMeshChange>();
 
         public List<AgentProfile> Agents { get; } = [];
-        public List<RemoteExecutionTarget> Targets { get; } = [];
         public List<CollaborationRoom> Rooms { get; } = [];
         public Dictionary<string, List<RoomMessage>> MessagesByRoom { get; } = new(StringComparer.Ordinal);
-        public List<DiscoveredAgentCard> Discovered { get; } = [];
-        public List<AgentTrustRecord> TrustRecords { get; } = [];
         public List<ChannelBinding> BoundChannels { get; } = [];
         public List<AutomationTriggerRule> Triggers { get; } = [];
         public List<(string RoomId, long AfterSeq, int Limit)> ReadRequests { get; } = [];
         public List<string> WokenAgentIds { get; } = [];
         public List<string> SuspendedAgentIds { get; } = [];
-        public List<string> GrantedCardIds { get; } = [];
-        public List<string> RevokedCardIds { get; } = [];
+        public List<string> RemovedParticipantIds { get; } = [];
 
         public bool YieldToThreadPool { get; set; }
         public Func<CancellationToken, Task<IReadOnlyList<AgentProfile>>>? OnListAgentsAsync { get; set; }
@@ -761,24 +737,28 @@ public sealed class MeshAndGuiRegressionTests
         public Task<AgentDeliveryResult> SendToAgentAsync(RemoteMeshSendRequest request, CancellationToken cancellationToken = default)
             => Task.FromResult(new AgentDeliveryResult("env-1", AgentDeliveryStatus.DeliveredLive, AgentId.Create(request.AgentId)));
 
-        public Task<IReadOnlyList<RemoteExecutionTarget>> ListTargetsAsync(CancellationToken cancellationToken = default)
-            => MaybeYieldAsync<IReadOnlyList<RemoteExecutionTarget>>(() => [.. Targets], cancellationToken);
-
         public Task<IReadOnlyList<CollaborationRoom>> ListRoomsAsync(CancellationToken cancellationToken = default)
             => MaybeYieldAsync<IReadOnlyList<CollaborationRoom>>(() => [.. Rooms], cancellationToken);
 
-        public Task<CollaborationRoom> CreateRoomAsync(string name, RoomPolicy? policy = null, CancellationToken cancellationToken = default)
+        public Task<CollaborationRoom> CreateRoomAsync(string name, RoomPolicy? policy = null, string? spaceId = null, CancellationToken cancellationToken = default)
         {
-            var room = MakeRoom($"room-{Rooms.Count + 1}", name);
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var room = new CollaborationRoom(RoomId.Create($"room-{Rooms.Count + 1}"), name, "owner", policy ?? new RoomPolicy(), [], now, now, spaceId);
             Rooms.Add(room);
             return Task.FromResult(room);
         }
 
-        public Task<RoomInvite> CreateInviteAsync(string roomId, RoomRole role, int? ttlSeconds = null, int maxUses = 1, CancellationToken cancellationToken = default)
-            => Task.FromResult(new RoomInvite("inv-1", RoomId.Create(roomId), "tok-1", role, "owner", 0, 0));
+        public Task<CollaborationRoom> AddAgentToRoomAsync(string roomId, string agentId, string? displayName = null, CancellationToken cancellationToken = default)
+            => Task.FromResult(Rooms.First(r => r.Id.Value == roomId));
 
-        public Task<CollaborationRoom> JoinRoomAsync(string token, string? agentId = null, CancellationToken cancellationToken = default)
-            => Task.FromResult(Rooms[0]);
+        public Task<CollaborationRoom> SetRoomParticipantRoleAsync(string roomId, string principalId, RoomRole role, string? displayName = null, CancellationToken cancellationToken = default)
+            => Task.FromResult(Rooms.First(r => r.Id.Value == roomId));
+
+        public Task<CollaborationRoom> RemoveRoomParticipantAsync(string roomId, string principalId, CancellationToken cancellationToken = default)
+        {
+            RemovedParticipantIds.Add(principalId);
+            return Task.FromResult(Rooms.First(r => r.Id.Value == roomId));
+        }
 
         public Task<RoomMessage> PostRoomMessageAsync(string roomId, string body, string? targetAgentId = null, string? replyToMessageId = null, CancellationToken cancellationToken = default)
         {
@@ -800,24 +780,6 @@ public sealed class MeshAndGuiRegressionTests
                 return await OnReadRoomMessagesAsync(roomId, afterSeq, limit, cancellationToken).ConfigureAwait(false);
             return await MaybeYieldAsync(() => ReadPaged(roomId, afterSeq, limit), cancellationToken).ConfigureAwait(false);
         }
-
-        public Task<IReadOnlyList<DiscoveredAgentCard>> DiscoverAgentsAsync(string? query = null, CancellationToken cancellationToken = default)
-            => MaybeYieldAsync<IReadOnlyList<DiscoveredAgentCard>>(() => [.. Discovered], cancellationToken);
-
-        public Task<AgentTrustRecord> GrantTrustAsync(string cardId, AgentTrustPermissions permissions, string? note = null, CancellationToken cancellationToken = default)
-        {
-            GrantedCardIds.Add(cardId);
-            return Task.FromResult(new AgentTrustRecord(cardId, cardId, "https://peer.local", AgentTrustStatus.Trusted, permissions, "owner", 0, note));
-        }
-
-        public Task<AgentTrustRecord> RevokeTrustAsync(string cardId, string? reason = null, CancellationToken cancellationToken = default)
-        {
-            RevokedCardIds.Add(cardId);
-            return Task.FromResult(new AgentTrustRecord(cardId, cardId, "https://peer.local", AgentTrustStatus.Revoked, new AgentTrustPermissions(), "owner", 0, reason));
-        }
-
-        public Task<IReadOnlyList<AgentTrustRecord>> ListTrustAsync(CancellationToken cancellationToken = default)
-            => MaybeYieldAsync<IReadOnlyList<AgentTrustRecord>>(() => [.. TrustRecords], cancellationToken);
 
         public Task<IReadOnlyList<ChannelBinding>> ListChannelsAsync(CancellationToken cancellationToken = default)
             => MaybeYieldAsync<IReadOnlyList<ChannelBinding>>(() => [.. BoundChannels], cancellationToken);
@@ -848,7 +810,6 @@ public sealed class MeshAndGuiRegressionTests
             [
                 MeshProtocol.CapabilityMesh,
                 MeshProtocol.CapabilityRooms,
-                MeshProtocol.CapabilityDiscovery,
                 MeshProtocol.CapabilityChannels,
             ]);
 

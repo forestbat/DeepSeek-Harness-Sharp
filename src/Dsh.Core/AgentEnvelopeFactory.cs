@@ -12,13 +12,13 @@ public static class AgentEnvelopeFactory
 
     public static MessageTrustLevel ResolveRoomTrust(
         RoomRole role,
-        bool isInviteScoped,
+        bool isScoped,
         PrincipalKind senderKind,
         bool isRoomOwnerPrincipal = true)
     {
         if (senderKind == PrincipalKind.ExternalChannel)
             return MessageTrustLevel.ExternalAgent;
-        if (isInviteScoped)
+        if (isScoped)
             return MessageTrustLevel.DelegatedHuman;
         if (role == RoomRole.Owner && isRoomOwnerPrincipal && senderKind == PrincipalKind.Human)
             return MessageTrustLevel.OwnerHuman;
@@ -43,11 +43,11 @@ public static class AgentEnvelopeFactory
         string principalId,
         string? clientName,
         RoomRole role,
-        bool isInviteScoped,
-        RoomId? scopedRoomId = null)
+        bool isScoped,
+        string? spaceId = null)
     {
-        if (isInviteScoped)
-            return new(PrincipalKind.RemoteUser, principalId, clientName ?? principalId, ChannelId: scopedRoomId?.Value);
+        if (isScoped)
+            return new(PrincipalKind.RemoteUser, principalId, clientName ?? principalId, ChannelId: spaceId);
         return role switch
         {
             RoomRole.Owner => new(PrincipalKind.Human, principalId, clientName ?? principalId),
