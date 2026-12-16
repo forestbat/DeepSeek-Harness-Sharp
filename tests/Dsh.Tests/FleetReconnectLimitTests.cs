@@ -46,10 +46,13 @@ public sealed class FleetReconnectLimitTests
             };
             await using var connection = new MachineConnection(MachineSpec.Local(home, "dead"), options);
             var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var resumed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             connection.StateChanged += _ =>
             {
                 if (connection.Detail?.Contains("已停止重试", StringComparison.Ordinal) == true)
                     stopped.TrySetResult();
+                else if (stopped.Task.IsCompleted)
+                    resumed.TrySetResult();
             };
             connection.Start();
             await stopped.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
@@ -57,11 +60,7 @@ public sealed class FleetReconnectLimitTests
             // 用户发起的等待会放行一轮重连: 状态表离开"已停止重试", 由用户自己取消等待。
             using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             var waiting = connection.WaitConnectedAsync(cancel.Token);
-            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
-            while (DateTime.UtcNow < deadline
-                && connection.Detail?.Contains("已停止重试", StringComparison.Ordinal) == true)
-                await Task.Delay(20, Ct);
-            Assert.DoesNotContain("已停止重试", connection.Detail ?? "", StringComparison.Ordinal);
+            await resumed.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
 
             await cancel.CancelAsync();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await waiting);
