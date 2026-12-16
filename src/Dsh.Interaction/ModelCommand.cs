@@ -30,15 +30,8 @@ public static class ModelCommand
                     if (settings.GlobalDefaultModel is { } defaultModel)
                         builder.AppendLine($"default: {defaultModel}");
                     var runtime = ctx.Get<LlmRuntime>(LlmRuntime.ServiceName, false);
-                    foreach (var (providerName, providerEntry) in settings.Providers.OrderBy(entry => entry.Key, StringComparer.Ordinal))
-                    {
-                        // 目录已收录与端点自报的模型都不落盘, 列表要按运行时的有效模型算, 否则会漏掉整段。
-                        foreach (var modelId in ProviderCatalog.EffectiveModels(runtime, providerName, providerEntry)
-                            .OrderBy(id => id, StringComparer.Ordinal))
-                        {
-                            builder.AppendLine($"{providerName}/{modelId}");
-                        }
-                    }
+                    foreach (var route in ProviderCatalog.AllModelRoutes(runtime, settings))
+                        builder.AppendLine(route);
                     return Task.FromResult<CommandResult>(new CommandResult.Success(builder.ToString().TrimEnd()));
                 }
 

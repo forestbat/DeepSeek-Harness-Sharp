@@ -2501,15 +2501,9 @@ public sealed class ChatPane : ITuiPane
                 PluginCommand.PackageArgument => Candidates([.. _window.Ctx.Get<HarnessPluginManager>("pluginManager", false)?.PackageNames ?? []]),
                 _ => descriptor.Name switch
                 {
-                    "model" => Candidates([.. settings.Providers
-                        .OrderBy(entry => entry.Key, StringComparer.Ordinal)
-                        .SelectMany(entry => ProviderCatalog
-                            .EffectiveModels(
-                                _window.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName, false),
-                                entry.Key,
-                                entry.Value)
-                            .OrderBy(model => model, StringComparer.Ordinal)
-                            .Select(model => $"{entry.Key}/{model}"))]),
+                    "model" => Candidates(ProviderCatalog.AllModelRoutes(
+                        _window.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName, false),
+                        settings)),
                     "remove" => Candidates([.. settings.Providers.Keys.OrderBy(name => name, StringComparer.Ordinal)]),
                     // 显示"会话标题 + 带时区的时间戳", 但写入的是会话 id(标题可能为空或重复, 不能当值用)。
                     "session" => _window.SessionCandidates(),

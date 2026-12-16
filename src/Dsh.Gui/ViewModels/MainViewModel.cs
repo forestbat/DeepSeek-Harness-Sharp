@@ -3168,6 +3168,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             "provider" => ProviderCandidates(argument),
             "plugins" => PluginCandidates(argument),
             "timestamp" => TimestampCandidates(argument),
+            "login" => [.. Preferences.Account.SubscriptionProviders.Select(provider => provider.ProviderId).Prepend("list")],
             _ => [],
         };
 

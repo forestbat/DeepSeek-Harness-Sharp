@@ -123,6 +123,33 @@ public static class ProviderCatalog
         return EffectiveModels(providerName, provider.Options?.BaseUrl, provider.Models.Keys);
     }
 
+    /** Enumerates sorted `provider/model` routes across configured providers and dynamic runtime adapters. */
+    public static IReadOnlyList<string> AllModelRoutes(LlmRuntime? runtime, HarnessSettings settings)
+    {
+        List<string> routes = [];
+        foreach (var (providerName, providerEntry) in settings.Providers.OrderBy(entry => entry.Key, StringComparer.Ordinal))
+        {
+            foreach (var modelId in EffectiveModels(runtime, providerName, providerEntry).OrderBy(id => id, StringComparer.Ordinal))
+                routes.Add($"{providerName}/{modelId}");
+        }
+        if (runtime is null)
+            return routes;
+        foreach (var dynamicProvider in runtime.ListProviders()
+            .Where(provider => !settings.Providers.ContainsKey(provider.Id))
+            .OrderBy(provider => provider.Id, StringComparer.Ordinal))
+        {
+            try
+            {
+                foreach (var model in runtime.ListModels(dynamicProvider.Id).OrderBy(entry => entry.Id, StringComparer.Ordinal))
+                    routes.Add($"{dynamicProvider.Id}/{model.Id}");
+            }
+            catch (LlmException)
+            {
+            }
+        }
+        return routes;
+    }
+
     /** 内置映射(优先于 npm 方言): DeepSeek 有专有协议族。 */
     private static readonly Dictionary<string, string> BuiltInTypes = new(StringComparer.OrdinalIgnoreCase)
     {

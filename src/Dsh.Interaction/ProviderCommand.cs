@@ -164,21 +164,37 @@ public static class ProviderCommand
 
     private static async Task<CommandResult> AddProvider(Context ctx, HarnessHome home, string[] args)
     {
-        if (args.Length < 2)
+        if (args.Length < 1)
             return new CommandResult.Error(Usage);
         var name = args[0];
-        var baseUrl = NextValue(args, "--base-url");
+        var preset = ctx.Get<ILlmProviderPresetCatalog>(ILlmProviderPresetCatalog.ServiceName, false)?.Find(name);
+        var baseUrl = NextValue(args, "--base-url")
+            ?? (string.IsNullOrWhiteSpace(preset?.BaseUrl) ? null : preset.BaseUrl);
         var apiKey = NextValue(args, "--api-key");
-        var type = ProviderTypes.Canonical(NextValue(args, "--type"));
+        var explicitType = NextValue(args, "--type");
+        var type = ProviderTypes.Canonical(explicitType ?? preset?.Wire);
         var modelIds = NextValue(args, "--model-ids") ?? NextValue(args, "--model_ids") ?? NextValue(args, "--models");
-        if (baseUrl is null || apiKey is null)
+        var hasSignedInOAuth = ctx.Get<IAuthFlowService>(IAuthFlowService.ServiceName, false)?.GetSnapshot(name).Accounts.Count > 0;
+        if (baseUrl is null || (apiKey is null && !hasSignedInOAuth))
             return new CommandResult.Error("provider add requires --base-url and --api-key");
         var settings = HarnessSettings.Load(home);
         if (settings.Providers.ContainsKey(name))
             return new CommandResult.Error($"provider \"{name}\" already exists");
-        var (models, error) = await DeclareModelsAsync(home, OutboundProxy.FromContext(ctx), name, baseUrl, apiKey, modelIds);
-        if (error is { Length: > 0 })
-            return new CommandResult.Error(error);
+        Dictionary<string, ProviderModelSettings> models;
+        if (modelIds is null && preset is { Models.Count: > 0 })
+        {
+            models = preset.Models.ToDictionary(
+                model => model.Id,
+                model => new ProviderModelSettings { Name = model.Name },
+                StringComparer.Ordinal);
+        }
+        else
+        {
+            var (declared, error) = await DeclareModelsAsync(home, OutboundProxy.FromContext(ctx), name, baseUrl, apiKey ?? "", modelIds);
+            if (error is { Length: > 0 })
+                return new CommandResult.Error(error);
+            models = declared;
+        }
         var effective = ProviderCatalog.EffectiveModels(name, baseUrl, models.Keys);
         var provider = new ProviderSettings
         {

@@ -1453,16 +1453,21 @@ public sealed partial class ChatWindow : IDisposable
         new("timestamp", "定位/回退/派生到某条用户消息", TimestampCommand,
             [new CommandArgumentSchema("action", "select", "jump(查看) / revert(截断到该消息之前) / fork(派生新会话)"),
              new CommandArgumentSchema("seq", "select", "用户消息 seq(见 /timestamp 无参数列出)")]),
-        new("login", "登录 DeepSeek 账号(在服务端拉起浏览器)", LoginCommand),
+        new("login", "登录 DeepSeek 或 OAuth 订阅账号", LoginCommand),
     ];
 
     /** 账号服务由 `@deepseek-ai/dsh-account` 插件注册; 插件不在时为 null, 相关入口随之消失。 */
     private IAccountService? AccountService => _ctx.Get<IAccountService>(IAccountService.ServiceName, false);
 
+    /** 多提供商 OAuth 订阅登录服务由 Dsh.Core 注册; 任意账号服务存在时显示 `/login`。 */
+    private IAuthFlowService? AuthFlows => _ctx.Get<IAuthFlowService>(IAuthFlowService.ServiceName, false);
+
     /** 供 ChatPane 追加进命令浮层(按名字去重)。依赖账号插件的命令在插件缺席时不进候选。 */
     internal IReadOnlyList<CommandDescriptor> LocalCommandDescriptors
         => [.. LocalCommands
-            .Where(command => AccountService is not null || !string.Equals(command.Name, "login", StringComparison.Ordinal))
+            .Where(command => AccountService is not null
+                || AuthFlows is not null
+                || !string.Equals(command.Name, "login", StringComparison.Ordinal))
             .Select(command => new CommandDescriptor(
                 command.Name,
                 command.Description,
@@ -2039,18 +2044,82 @@ public sealed partial class ChatWindow : IDisposable
         }
     }
 
-    /**
-     * /login: 与 GUI 的"登录到 DeepSeek"等同 —— 账号服务在**本进程所在机器**上起回环回调并拉起浏览器。
-     * 远程服务器上浏览器通常打不开, 所以另外把授权地址与回调地址打印出来, 用户可以在能上网的机器上完成登录后再回来。
-     * 命令本身不等登录结束(否则整个 TUI 会卡在一条命令上): 登录结果由账号服务自己写盘, 下次请求即生效。
-     */
-    private async Task LoginCommand(ChatPane pane, string text)
+    /** /login: 无参数时沿用 DeepSeek 账号登录或列出 OAuth 订阅状态; 带子命令时管理各订阅提供商。 */
+    private Task LoginCommand(ChatPane pane, string text)
     {
-        if (AccountService is not { } account)
+        var raw = text.Length > "/login".Length ? text["/login".Length..].Trim() : "";
+        if (raw.Length == 0)
+            return LoginDefaultAsync(pane);
+
+        var parts = raw.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var verb = parts[0].ToLowerInvariant();
+        var rest = parts.Length > 1 ? parts[1] : "";
+        return verb switch
         {
-            QueueAction(() => pane.AppendRaw("  login unavailable: @deepseek-ai/dsh-account plugin is not loaded\n"));
-            return;
+            "deepseek" => LoginDeepSeekAsync(pane),
+            "list" => ShowAllLoginStatusAsync(pane),
+            "use" => SwitchOAuthAccountAsync(pane, rest),
+            "code" or "submit" => SubmitOAuthCodeAsync(pane, rest),
+            "cancel" => CancelOAuthAsync(pane, rest),
+            "logout" => LogoutLoginAsync(pane, rest),
+            _ => RunOAuthProviderLoginAsync(pane, raw),
+        };
+    }
+
+    private Task LoginDefaultAsync(ChatPane pane)
+    {
+        if (AccountService is { } account)
+            return RunDeepSeekSignInAsync(pane, account);
+        if (AuthFlows is { } flows)
+        {
+            ShowOAuthProviders(pane, flows);
+            return Task.CompletedTask;
         }
+        QueueAction(() => pane.AppendRaw("  login unavailable: @deepseek-ai/dsh-account plugin is not loaded\n"));
+        return Task.CompletedTask;
+    }
+
+    private Task LoginDeepSeekAsync(ChatPane pane)
+    {
+        if (AccountService is { } account)
+            return RunDeepSeekSignInAsync(pane, account);
+        QueueAction(() => pane.AppendRaw("  login unavailable: @deepseek-ai/dsh-account plugin is not loaded\n"));
+        return Task.CompletedTask;
+    }
+
+    private Task ShowAllLoginStatusAsync(ChatPane pane)
+    {
+        if (AccountService is { } account)
+        {
+            var title = account.Snapshot.Phase == AccountPhase.SignedIn
+                ? $"已登录 ({AccountTitle(account.Snapshot)})"
+                : account.Snapshot.Phase.ToString();
+            QueueAction(() => pane.AppendRaw($"  deepseek-account: {title}\n"));
+        }
+        if (AuthFlows is { } flows)
+            ShowOAuthProviders(pane, flows);
+        else if (AccountService is null)
+            QueueAction(() => pane.AppendRaw("  login unavailable: no account or OAuth service loaded\n"));
+        return Task.CompletedTask;
+    }
+
+    private void ShowOAuthProviders(ChatPane pane, IAuthFlowService flows)
+    {
+        var lines = new List<string> { "  OAuth 订阅提供商:" };
+        foreach (var snapshot in flows.GetAllSnapshots())
+        {
+            var active = snapshot.Accounts.FirstOrDefault(account => account.IsActive)?.AccountKey
+                ?? snapshot.ActiveAccountKey
+                ?? "-";
+            lines.Add($"    {snapshot.ProviderId} ({snapshot.DisplayName}) [{snapshot.Kind}] state={snapshot.Phase} accounts={snapshot.Accounts.Count} active={active}");
+        }
+        lines.Add("  用法: /login <provider> [--client-id <id> --client-secret <secret> --project <id> --label <name>]");
+        lines.Add("        /login code <provider> <授权码/URL> | /login use <provider> <account> | /login logout <provider> [account]");
+        AppendRawLines(pane, lines);
+    }
+
+    private async Task RunDeepSeekSignInAsync(ChatPane pane, IAccountService account)
+    {
         if (account.Snapshot.Phase == AccountPhase.SignedIn)
         {
             await ShowAccountAsync(pane, account);
@@ -2096,6 +2165,228 @@ public sealed partial class ChatWindow : IDisposable
             var redirect = current.RedirectUri is { Length: > 0 } uri ? uri : "";
             authorizeUrl.TrySetResult($"{url}\n{redirect}");
         }
+    }
+
+    private async Task RunOAuthProviderLoginAsync(ChatPane pane, string rawArgs)
+    {
+        if (AuthFlows is not { } flows)
+        {
+            QueueAction(() => pane.AppendRaw("  login unavailable: OAuth auth flow service is not loaded\n"));
+            return;
+        }
+        var (providerId, request, parseError) = ParseOAuthLoginArgs(rawArgs);
+        if (parseError is not null)
+        {
+            QueueAction(() => pane.AppendRaw($"  {parseError}\n"));
+            return;
+        }
+        var descriptor = flows.ListProviders()
+            .FirstOrDefault(item => string.Equals(item.ProviderId, providerId, StringComparison.OrdinalIgnoreCase));
+        if (descriptor is null)
+        {
+            QueueAction(() => pane.AppendRaw($"  unknown OAuth provider: {providerId} (run /login list to inspect available providers)\n"));
+            return;
+        }
+
+        QueueAction(() =>
+        {
+            pane.AppendRaw($"  正在启动 {descriptor.DisplayName} ({descriptor.ProviderId}) OAuth 登录…\n");
+            if (descriptor.RiskNotice is { Length: > 0 } notice)
+                pane.AppendRaw($"  [注意] {notice}\n");
+        });
+
+        var gate = new Lock();
+        string? seenAuthUrl = null;
+        string? seenUserCode = null;
+        string? seenPrompt = null;
+        string? seenProgress = null;
+        flows.Changed += OnFlowChanged;
+        try
+        {
+            var snapshot = await flows.LoginAsync(descriptor.ProviderId, request, cancellationToken: _lifetime.Token);
+            var active = snapshot.Accounts.FirstOrDefault(item => item.IsActive) ?? snapshot.Accounts.FirstOrDefault();
+            var label = active?.Label ?? active?.Email ?? active?.AccountKey ?? snapshot.ProviderId;
+            QueueAction(() => pane.AppendRaw($"  登录成功 ({descriptor.ProviderId}): {label} (共 {snapshot.Accounts.Count} 个账号)\n"));
+        }
+        catch (OperationCanceledException)
+        {
+            QueueAction(() => pane.AppendRaw($"  登录已取消 ({descriptor.ProviderId})\n"));
+        }
+        catch (OAuthException error)
+        {
+            QueueAction(() => pane.AppendRaw($"  登录失败 ({descriptor.ProviderId}): {error.Detail}\n"));
+        }
+        catch (Exception error)
+        {
+            QueueAction(() => pane.AppendRaw($"  登录失败 ({descriptor.ProviderId}): {error.Message}\n"));
+        }
+        finally
+        {
+            flows.Changed -= OnFlowChanged;
+        }
+
+        void OnFlowChanged(string changedId)
+        {
+            if (!string.Equals(changedId, descriptor.ProviderId, StringComparison.OrdinalIgnoreCase))
+                return;
+            var current = flows.GetSnapshot(descriptor.ProviderId);
+            var lines = new List<string>();
+            lock (gate)
+            {
+                if (current.UserCode is { Length: > 0 } code && !string.Equals(code, seenUserCode, StringComparison.Ordinal))
+                {
+                    seenUserCode = code;
+                    lines.Add($"  请打开验证页面: {current.VerificationUriComplete ?? current.VerificationUri}");
+                    lines.Add($"  输入设备码: {code}");
+                }
+                else if (current.AuthorizeUrl is { Length: > 0 } url && !string.Equals(url, seenAuthUrl, StringComparison.Ordinal))
+                {
+                    seenAuthUrl = url;
+                    lines.Add("  若浏览器未自动打开, 请手动打开以下授权链接:");
+                    lines.Add($"  {url}");
+                    if (current.RedirectUri is { Length: > 0 } redirect)
+                        lines.Add($"  回调地址: {redirect}");
+                }
+                if (current.PromptMessage is { Length: > 0 } prompt && !string.Equals(prompt, seenPrompt, StringComparison.Ordinal))
+                {
+                    seenPrompt = prompt;
+                    lines.Add($"  需要输入: {prompt}");
+                    lines.Add($"  请执行: /login code {descriptor.ProviderId} <内容> (取消: /login cancel {descriptor.ProviderId})");
+                }
+                if (current.ProgressMessage is { Length: > 0 } progress && !string.Equals(progress, seenProgress, StringComparison.Ordinal))
+                {
+                    seenProgress = progress;
+                    lines.Add($"  {progress}");
+                }
+            }
+            if (lines.Count == 0)
+                return;
+            AppendRawLines(pane, lines);
+        }
+    }
+
+    private void AppendRawLines(ChatPane pane, IReadOnlyList<string> lines)
+        => QueueAction(() =>
+        {
+            foreach (var line in lines)
+                pane.AppendRaw($"{line}\n");
+        });
+
+    private async Task SubmitOAuthCodeAsync(ChatPane pane, string rest)
+    {
+        if (AuthFlows is not { } flows)
+        {
+            QueueAction(() => pane.AppendRaw("  login unavailable: OAuth auth flow service is not loaded\n"));
+            return;
+        }
+        var parts = rest.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Length < 2)
+        {
+            QueueAction(() => pane.AppendRaw("  usage: /login code <provider> <value>\n"));
+            return;
+        }
+        await flows.SubmitInputAsync(parts[0], parts[1]);
+        QueueAction(() => pane.AppendRaw($"  已提交输入至 {parts[0]}\n"));
+    }
+
+    private async Task SwitchOAuthAccountAsync(ChatPane pane, string rest)
+    {
+        if (AuthFlows is not { } flows)
+        {
+            QueueAction(() => pane.AppendRaw("  login unavailable: OAuth auth flow service is not loaded\n"));
+            return;
+        }
+        var parts = rest.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Length < 2)
+        {
+            QueueAction(() => pane.AppendRaw("  usage: /login use <provider> <accountKey>\n"));
+            return;
+        }
+        try
+        {
+            await flows.SetActiveAccountAsync(parts[0], parts[1], _lifetime.Token);
+            QueueAction(() => pane.AppendRaw($"  已切换 {parts[0]} 当前账号为 {parts[1]}\n"));
+        }
+        catch (Exception error)
+        {
+            QueueAction(() => pane.AppendRaw($"  切换账号失败: {error.Message}\n"));
+        }
+    }
+
+    private async Task CancelOAuthAsync(ChatPane pane, string rest)
+    {
+        if (AuthFlows is not { } flows)
+            return;
+        var providerId = rest.Trim();
+        if (providerId.Length == 0)
+        {
+            QueueAction(() => pane.AppendRaw("  usage: /login cancel <provider>\n"));
+            return;
+        }
+        await flows.CancelAsync(providerId);
+        QueueAction(() => pane.AppendRaw($"  已发送取消请求: {providerId}\n"));
+    }
+
+    private async Task LogoutLoginAsync(ChatPane pane, string rest)
+    {
+        var parts = rest.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Length == 0)
+        {
+            QueueAction(() => pane.AppendRaw("  usage: /login logout <provider|deepseek> [accountKey]\n"));
+            return;
+        }
+        if (string.Equals(parts[0], "deepseek", StringComparison.OrdinalIgnoreCase))
+        {
+            if (AccountService is { } account)
+            {
+                await account.SignOutAsync();
+                QueueAction(() => pane.AppendRaw("  已退出 DeepSeek 账号登录\n"));
+            }
+            return;
+        }
+        if (AuthFlows is not { } flows)
+            return;
+        var accountKey = parts.Length > 1 ? parts[1] : null;
+        await flows.LogoutAsync(parts[0], accountKey, _lifetime.Token);
+        QueueAction(() => pane.AppendRaw($"  已退出登录: {parts[0]}{(accountKey is null ? "" : $" ({accountKey})")}\n"));
+    }
+
+    private static (string ProviderId, OAuthFlowLoginRequest Request, string? Error) ParseOAuthLoginArgs(string raw)
+    {
+        var tokens = raw.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (tokens.Length == 0)
+            return ("", new OAuthFlowLoginRequest(), "usage: /login <provider>");
+        var providerId = tokens[0];
+        string? clientId = null;
+        string? clientSecret = null;
+        string? projectId = null;
+        string? label = null;
+        for (var i = 1; i < tokens.Length; i++)
+        {
+            var flag = tokens[i];
+            if (i + 1 >= tokens.Length)
+                return (providerId, new OAuthFlowLoginRequest(), $"missing value after {flag}");
+            var value = tokens[++i];
+            switch (flag)
+            {
+                case "--client-id":
+                    clientId = value;
+                    break;
+                case "--client-secret":
+                    clientSecret = value;
+                    break;
+                case "--project":
+                case "--project-id":
+                    projectId = value;
+                    break;
+                case "--label":
+                    label = value;
+                    break;
+                default:
+                    return (providerId, new OAuthFlowLoginRequest(), $"unknown option: {flag}");
+            }
+        }
+        return (providerId, new OAuthFlowLoginRequest(Label: label, ClientId: clientId, ClientSecret: clientSecret, ProjectId: projectId), null);
     }
 
     /** 失败的登录也要让等待授权地址的分支结束, 否则命令会一直挂着等一个不会出现的地址。 */
