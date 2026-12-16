@@ -122,9 +122,7 @@ public static class ApplyPatchTool
         {
             var hunks = PatchParser.Parse(input);
             var targets = new List<string>(hunks.Count);
-            var seen = new HashSet<string>(LinkedWorktreeGit.PathComparison == StringComparison.OrdinalIgnoreCase
-                ? StringComparer.OrdinalIgnoreCase
-                : StringComparer.Ordinal);
+            var seen = new HashSet<string>(CanonicalFilePath.PathComparer);
             foreach (var hunk in hunks)
             {
                 var path = WorkspacePath.Resolve(exec, hunk.Path);

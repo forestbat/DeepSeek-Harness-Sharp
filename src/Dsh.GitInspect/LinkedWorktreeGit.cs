@@ -1,6 +1,7 @@
 using System.Text;
+using Dsh.Runtime;
 
-namespace Dsh.Runtime;
+namespace Dsh.GitInspect;
 
 /** Verified paths of a Git linked worktree checkout and its shared repository git directory. */
 public readonly record struct LinkedWorktreePaths(string CheckoutRoot, string GitDir, string CommonDir);
@@ -12,22 +13,6 @@ public static class LinkedWorktreeGit
     private const string GitDirectoryName = ".git";
     private const string GitDirPrefix = "gitdir:";
     private const string WorktreesSegment = "worktrees";
-
-    public static StringComparison PathComparison
-        => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-
-    public static bool IsWithin(string root, string path)
-    {
-        var normalizedRoot = NormalizePath(root);
-        var normalizedPath = NormalizePath(path);
-        if (normalizedRoot is null || normalizedPath is null)
-            return false;
-        var relative = Path.GetRelativePath(normalizedRoot, normalizedPath);
-        return relative == "."
-            || !(Path.IsPathRooted(relative)
-                || relative == ".."
-                || relative.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal));
-    }
 
     /** Resolves verified linked worktree paths for directory (or an ancestor checkout), returning null on invalid or forgeable links. */
     public static LinkedWorktreePaths? Resolve(string? directory, IReadOnlyList<string>? writableGrants = null)
@@ -68,7 +53,7 @@ public static class LinkedWorktreeGit
             return null;
 
         var canonicalCheckout = CanonicalFilePath.Canonicalize(checkout);
-        if (IsWithin(commonDir, canonicalCheckout) || IsWithin(canonicalCheckout, commonDir))
+        if (CanonicalFilePath.IsWithin(commonDir, canonicalCheckout) || CanonicalFilePath.IsWithin(canonicalCheckout, commonDir))
             return null;
         if (!HasRegularRepositoryLayout(commonDir))
             return null;
@@ -79,8 +64,18 @@ public static class LinkedWorktreeGit
 
     private static string? FindCheckoutRoot(string? directory)
     {
-        var current = NormalizePath(directory);
-        if (current is null || !Directory.Exists(current))
+        if (string.IsNullOrWhiteSpace(directory))
+            return null;
+        string? current;
+        try
+        {
+            current = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+        }
+        catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+        if (!Directory.Exists(current))
             return null;
         while (current is not null)
         {
@@ -101,7 +96,7 @@ public static class LinkedWorktreeGit
             return null;
         var worktreesDir = Path.GetDirectoryName(gitDir);
         if (worktreesDir is null
-            || !string.Equals(Path.GetFileName(worktreesDir), WorktreesSegment, PathComparison)
+            || !string.Equals(Path.GetFileName(worktreesDir), WorktreesSegment, CanonicalFilePath.PathComparison)
             || IsReparsePoint(worktreesDir))
             return null;
         var common = Path.GetDirectoryName(worktreesDir);
@@ -117,7 +112,7 @@ public static class LinkedWorktreeGit
         if (resolved is null || !Directory.Exists(resolved) || IsReparsePoint(resolved))
             return null;
         var canonicalCommon = CanonicalFilePath.Canonicalize(resolved);
-        return string.Equals(canonicalCommon, expectedCommon, PathComparison) ? canonicalCommon : null;
+        return string.Equals(canonicalCommon, expectedCommon, CanonicalFilePath.PathComparison) ? canonicalCommon : null;
     }
 
     private static bool HasValidBacklink(string gitDir, string backlinkFile, string dotGit)
@@ -129,7 +124,7 @@ public static class LinkedWorktreeGit
         return string.Equals(
             CanonicalFilePath.Canonicalize(resolved),
             CanonicalFilePath.Canonicalize(dotGit),
-            PathComparison);
+            CanonicalFilePath.PathComparison);
     }
 
     private static bool HasRegularRepositoryLayout(string commonDir)
@@ -158,8 +153,9 @@ public static class LinkedWorktreeGit
             {
             }
         }
-        var commondirWritable = canonicalGrants.Any(grant => IsWithin(grant, commondirFile) || IsWithin(grant, gitDir));
-        return commondirWritable && !canonicalGrants.Any(grant => IsWithin(grant, commonDir));
+        var commondirWritable = canonicalGrants.Any(grant =>
+            CanonicalFilePath.IsWithin(grant, commondirFile) || CanonicalFilePath.IsWithin(grant, gitDir));
+        return commondirWritable && !canonicalGrants.Any(grant => CanonicalFilePath.IsWithin(grant, commonDir));
     }
 
     private static string? ReadGitDirPointer(string dotGitPath)
@@ -215,20 +211,6 @@ public static class LinkedWorktreeGit
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
             return true;
-        }
-    }
-
-    private static string? NormalizePath(string? path)
-    {
-        if (string.IsNullOrWhiteSpace(path))
-            return null;
-        try
-        {
-            return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
-        }
-        catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException)
-        {
-            return null;
         }
     }
 

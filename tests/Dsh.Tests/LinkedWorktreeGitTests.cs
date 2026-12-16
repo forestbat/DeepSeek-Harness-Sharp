@@ -1,5 +1,6 @@
 using Dsh.Agent;
 using Dsh.Core;
+using Dsh.GitInspect;
 using Dsh.Llm;
 using Dsh.Runtime;
 using Dsh.Sandbox;

@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using Dsh.GitInspect;
 using Dsh.Runtime;
 
 namespace Dsh.Core;
@@ -52,7 +53,7 @@ public static class SessionWorkingDirectory
     }
 
     public static bool IsWithin(string root, string path)
-        => LinkedWorktreeGit.IsWithin(root, path);
+        => CanonicalFilePath.IsWithin(root, path);
 
     /** Tracks linked-worktree git common dir grants for the lifetime of an agent or scope on session. */
     public static void TrackLinkedWorktree(Session session, object scopeKey)
@@ -113,7 +114,7 @@ public static class SessionWorkingDirectory
             return true;
         if (commonDir is null)
             return false;
-        return LinkedWorktreeGit.IsWithin(commonDir, CanonicalFilePath.Canonicalize(target));
+        return CanonicalFilePath.IsWithin(commonDir, CanonicalFilePath.Canonicalize(target));
     }
 
     private static string? ActiveCommonDir(Session session)
@@ -127,7 +128,7 @@ public static class SessionWorkingDirectory
                 return null;
             EnsureHookedLocked(session, state);
             var currentCwd = session.WorkingDirectory;
-            if (!string.Equals(state.ResolvedForCwd, currentCwd, LinkedWorktreeGit.PathComparison))
+            if (!string.Equals(state.ResolvedForCwd, currentCwd, CanonicalFilePath.PathComparison))
                 RefreshLocked(session, state, currentCwd);
             return state.CommonDir;
         }

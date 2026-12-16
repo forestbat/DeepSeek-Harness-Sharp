@@ -3,11 +3,27 @@ namespace Dsh.Runtime;
 /// <summary>Canonical filesystem path identity, including symbolic links and Windows namespace validation.</summary>
 public static class CanonicalFilePath
 {
-    public static bool SameFile(string left, string right)
+    public static StringComparison PathComparison
+        => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+    public static StringComparer PathComparer
+        => OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+    public static bool IsWithin(string root, string path)
     {
-        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-        return comparer.Equals(Canonicalize(left), Canonicalize(right));
+        var normalizedRoot = NormalizeFullPath(root);
+        var normalizedPath = NormalizeFullPath(path);
+        if (normalizedRoot is null || normalizedPath is null)
+            return false;
+        var relative = Path.GetRelativePath(normalizedRoot, normalizedPath);
+        return relative == "."
+            || !(Path.IsPathRooted(relative)
+                || relative == ".."
+                || relative.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal));
     }
+
+    public static bool SameFile(string left, string right)
+        => PathComparer.Equals(Canonicalize(left), Canonicalize(right));
 
     public static string Canonicalize(string path, bool allowNetwork = true)
     {
@@ -100,6 +116,20 @@ public static class CanonicalFilePath
                 || name.Length == 4 && (name[..3].Equals("COM", StringComparison.OrdinalIgnoreCase)
                     || name[..3].Equals("LPT", StringComparison.OrdinalIgnoreCase)) && name[3] is >= '1' and <= '9')
                 throw new NotSupportedException("Plugin file capabilities do not expose DOS device names.");
+        }
+    }
+
+    private static string? NormalizeFullPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return null;
+        try
+        {
+            return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        }
+        catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
         }
     }
 }

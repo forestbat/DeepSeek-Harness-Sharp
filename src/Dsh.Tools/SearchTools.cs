@@ -102,7 +102,7 @@ internal static class SearchFiles
         {
             exec.Signal.ThrowIfCancellationRequested();
             var directory = pending.Pop();
-            var isRoot = string.Equals(directory, root, LinkedWorktreeGit.PathComparison);
+            var isRoot = string.Equals(directory, root, CanonicalFilePath.PathComparison);
             if (isRoot)
                 await SafetyFileAccess.AuthorizeAsync(directory, "read", exec, exec.Signal).ConfigureAwait(false);
             IReadOnlyList<(string Path, bool IsDirectory)> entries;

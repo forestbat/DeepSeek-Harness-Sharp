@@ -1,3 +1,4 @@
+using Dsh.GitInspect;
 using Dsh.Runtime;
 using Dsh.Transport;
 
@@ -70,14 +71,12 @@ public static class SubprocessSandboxOptions
             var resolved = LinkedWorktreeGit.Resolve(spec.Cwd, paths);
             if (resolved is { CommonDir: var commonDir }
                 && (deniedWritePath is null
-                    || !LinkedWorktreeGit.IsWithin(CanonicalFilePath.Canonicalize(deniedWritePath), commonDir)))
+                    || !CanonicalFilePath.IsWithin(CanonicalFilePath.Canonicalize(deniedWritePath), commonDir)))
             {
                 paths.Add(commonDir);
             }
         }
-        return [.. paths.Distinct(LinkedWorktreeGit.PathComparison == StringComparison.OrdinalIgnoreCase
-            ? StringComparer.OrdinalIgnoreCase
-            : StringComparer.Ordinal)];
+        return [.. paths.Distinct(CanonicalFilePath.PathComparer)];
     }
 
 }
