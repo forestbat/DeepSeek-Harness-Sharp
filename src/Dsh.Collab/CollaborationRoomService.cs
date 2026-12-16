@@ -18,7 +18,6 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
     public const int MaxMessageBytes = 4 * 1024;
     public const int MaxMessagesPerRoom = 1000;
     public const int MaxBytesPerRoom = 2 * 1024 * 1024;
-    private const int MaxProjectedCorrelations = 4096;
     private const long PendingPromptTtlMs = 3_600_000;
     private static readonly TimeSpan LockTimeout = TimeSpan.FromSeconds(15);
 
@@ -49,7 +48,6 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
     private readonly Dictionary<RoomId, RoomState> _rooms = [];
     private FileStatStamp? _roomsFileStamp;
     private readonly Dictionary<string, PendingAgentPrompt> _pendingPrompts = new(StringComparer.Ordinal);
-    private readonly BoundedSet<string> _projectedCorrelations = new(MaxProjectedCorrelations, StringComparer.Ordinal);
     private readonly List<IDisposable> _busSubscriptions = [];
     private IAgentMessageBus? _subscribedBus;
     private int _disposedFlag;
@@ -590,11 +588,8 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         lock (_stateLock)
         {
             SweepExpiredPromptsLocked(now);
-            if (!_pendingPrompts.TryGetValue(runtimeEvent.CorrelationId, out pending))
+            if (!_pendingPrompts.Remove(runtimeEvent.CorrelationId, out pending))
                 return;
-            if (!_projectedCorrelations.Add(runtimeEvent.CorrelationId))
-                return;
-            _pendingPrompts.Remove(runtimeEvent.CorrelationId);
         }
 
         var extracted = ExtractReplyText(runtimeEvent);

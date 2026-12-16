@@ -14,6 +14,25 @@ public sealed class AgentMessageBus : Service, IAgentMessageBus, IDisposable
     public const string MessagePluginName = "agent-bus";
     private const int MaxSeenEntries = 10_000;
 
+    private sealed class BoundedSet<T>(int maxEntries) where T : notnull
+    {
+        private readonly HashSet<T> _set = [];
+        private readonly Queue<T> _order = new();
+
+        public bool Contains(T item) => _set.Contains(item);
+
+        public void Add(T item)
+        {
+            if (!_set.Add(item))
+                return;
+            _order.Enqueue(item);
+            while (_set.Count > maxEntries && _order.Count > 0)
+                _set.Remove(_order.Dequeue());
+        }
+
+        public void Remove(T item) => _set.Remove(item);
+    }
+
     private sealed record SubscriptionEntry(
         AgentEventSubscription Subscription,
         HashSet<AgentRuntimeEventKind>? KindSet,
