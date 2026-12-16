@@ -19,10 +19,12 @@ public sealed class ChannelWebhookListener(
     WeComChannelAdapter? wecom = null) : IAsyncDisposable, IDisposable
 {
     private const int MaxBodyBytes = 2 * 1024 * 1024;
+    private const int MaxEarlyCloseDrainBytes = 16 * 1024;
     private static readonly TimeSpan GateAcquireTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan DispatchTimeout = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan ShutdownDrainTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan EarlyCloseLingerTimeout = TimeSpan.FromMilliseconds(250);
 
     private readonly Lock _gate = new();
     private readonly SemaphoreSlim _concurrencyGate = new(
@@ -222,11 +224,11 @@ public sealed class ChannelWebhookListener(
         using (client)
         await using (var stream = client.GetStream())
         {
-            if (!await TryEnterConcurrencyGateAsync(stream, cancellationToken).ConfigureAwait(false))
+            if (!await TryEnterConcurrencyGateAsync(client.Client, stream, cancellationToken).ConfigureAwait(false))
                 return;
             try
             {
-                await ProcessConnectionStreamAsync(stream, cancellationToken).ConfigureAwait(false);
+                await ProcessConnectionStreamAsync(client.Client, stream, cancellationToken).ConfigureAwait(false);
             }
             finally
             {
@@ -235,7 +237,7 @@ public sealed class ChannelWebhookListener(
         }
     }
 
-    private async Task<bool> TryEnterConcurrencyGateAsync(NetworkStream stream, CancellationToken cancellationToken)
+    private async Task<bool> TryEnterConcurrencyGateAsync(Socket socket, NetworkStream stream, CancellationToken cancellationToken)
     {
         bool acquired;
         try
@@ -259,6 +261,7 @@ public sealed class ChannelWebhookListener(
                     JsonError("Too many concurrent webhook requests."),
                     ChannelAdapterSupport.JsonContentType,
                     cancellationToken).ConfigureAwait(false);
+                await HalfCloseAndDrainAsync(socket, stream, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception error) when (error is IOException or SocketException or OperationCanceledException)
             {
@@ -268,7 +271,7 @@ public sealed class ChannelWebhookListener(
         return false;
     }
 
-    private async Task ProcessConnectionStreamAsync(NetworkStream stream, CancellationToken cancellationToken)
+    private async Task ProcessConnectionStreamAsync(Socket socket, NetworkStream stream, CancellationToken cancellationToken)
     {
         try
         {
@@ -280,10 +283,11 @@ public sealed class ChannelWebhookListener(
             if (!string.IsNullOrWhiteSpace(authToken) && !IsAuthorized(head.Headers, authToken))
             {
                 await WriteResponseAsync(stream, 401, JsonError("Unauthorized."), ChannelAdapterSupport.JsonContentType, cancellationToken).ConfigureAwait(false);
+                await HalfCloseAndDrainAsync(socket, stream, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
-            var body = await TryReadBodyAsync(stream, head, readCts.Token, cancellationToken).ConfigureAwait(false);
+            var body = await TryReadBodyAsync(socket, stream, head, readCts.Token, cancellationToken).ConfigureAwait(false);
             if (body is null)
                 return;
 
@@ -308,6 +312,7 @@ public sealed class ChannelWebhookListener(
     }
 
     private static async Task<byte[]?> TryReadBodyAsync(
+        Socket socket,
         NetworkStream stream,
         HttpRequestHead head,
         CancellationToken readToken,
@@ -326,12 +331,40 @@ public sealed class ChannelWebhookListener(
         catch (HttpBodyTooLargeException)
         {
             await WriteResponseAsync(stream, 413, JsonError("Payload too large."), ChannelAdapterSupport.JsonContentType, shutdownToken).ConfigureAwait(false);
+            await HalfCloseAndDrainAsync(socket, stream, shutdownToken).ConfigureAwait(false);
             return null;
         }
         catch (InvalidDataException error)
         {
             await WriteResponseAsync(stream, 400, JsonError(error.Message), ChannelAdapterSupport.JsonContentType, shutdownToken).ConfigureAwait(false);
+            await HalfCloseAndDrainAsync(socket, stream, shutdownToken).ConfigureAwait(false);
             return null;
+        }
+    }
+
+    // Half-close write first and drain unread request bytes so Windows Winsock does not emit RST while the client reads the response.
+    private static async Task HalfCloseAndDrainAsync(Socket socket, NetworkStream stream, CancellationToken cancellationToken)
+    {
+        try { socket.Shutdown(SocketShutdown.Send); }
+        catch (SocketException) { return; }
+        catch (ObjectDisposedException) { return; }
+
+        using var lingerCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        lingerCts.CancelAfter(EarlyCloseLingerTimeout);
+        var buffer = new byte[1024];
+        var drained = 0;
+        try
+        {
+            while (drained < MaxEarlyCloseDrainBytes)
+            {
+                var read = await stream.ReadAsync(buffer, lingerCts.Token).ConfigureAwait(false);
+                if (read == 0)
+                    break;
+                drained += read;
+            }
+        }
+        catch (Exception error) when (error is IOException or SocketException or OperationCanceledException or ObjectDisposedException)
+        {
         }
     }
 
