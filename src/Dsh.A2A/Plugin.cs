@@ -21,42 +21,51 @@ public sealed class Plugin : IDshPlugin
         if (settings?.A2a is not { } a2a)
             return new CallbackDisposable();
         var disposables = new List<IDisposable>();
-        if (a2a.Enabled || a2a.Remotes.Count > 0)
+        try
         {
-            var clientTools = new A2aClientTools(a2a.Remotes, OutboundProxy.FromContext(ctx));
-            disposables.Add(clientTools.Register(ctx));
-            if (ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName, false) is { } router)
-                disposables.Add(router.RegisterBackend(new A2aAgentExecutionBackend(a2a.Remotes, clientTools.Client)));
-        }
-        if (a2a.Enabled)
-        {
-            // A2A 服务端每来一个任务就建一个会话: 只有会话归属进程(宿主)才能做这件事, UI 进程组合进来也不该监听端口。
-            if (!SessionOwnership.Owns(ctx))
+            if (a2a.Enabled || a2a.Remotes.Count > 0)
             {
-                ctx.LoggerFor("a2a").Info("a2a endpoint stays on the host: this process composes without owning sessions");
-                return new DisposableBundle([.. disposables]);
+                var clientTools = new A2aClientTools(a2a.Remotes, OutboundProxy.FromContext(ctx));
+                disposables.Add(clientTools.Client);
+                disposables.Add(clientTools.Register(ctx));
+                if (ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName, false) is { } router)
+                    disposables.Add(router.RegisterBackend(new A2aAgentExecutionBackend(a2a.Remotes, clientTools.Client)));
             }
-            var (provider, model) = ResolveDefaults(ctx, settings);
-            var handler = new DshAgentHandler(ctx, provider, model);
-            var options = new A2aHostOptions(a2a.Host ?? "127.0.0.1", a2a.Port, a2a.PublicUrl, a2a.AuthToken)
+            if (a2a.Enabled)
             {
-                Skill = new A2aSkillOptions(
-                    a2a.SkillId ?? "coding",
-                    a2a.SkillName ?? "Coding",
-                    a2a.SkillDescription ?? "General software engineering assistance",
-                    a2a.SkillTags.Count > 0 ? a2a.SkillTags : null),
-            };
-            var host = new A2aHost(handler, options);
-            host.Start();
-            ctx.Root.SetOwn(EndpointKey, host.Endpoint);
-            ctx.LoggerFor("a2a").Info($"a2a server listening on {host.Endpoint}");
-            disposables.Add(new CallbackDisposable(() =>
-            {
-                host.Dispose();
-                handler.Dispose();
-            }));
+                // A2A 服务端每来一个任务就建一个会话: 只有会话归属进程(宿主)才能做这件事, UI 进程组合进来也不该监听端口。
+                if (!SessionOwnership.Owns(ctx))
+                {
+                    ctx.LoggerFor("a2a").Info("a2a endpoint stays on the host: this process composes without owning sessions");
+                    return new DisposableBundle([.. disposables]);
+                }
+                var (provider, model) = ResolveDefaults(ctx, settings);
+                var handler = new DshAgentHandler(ctx, provider, model);
+                var options = new A2aHostOptions(a2a.Host ?? "127.0.0.1", a2a.Port, a2a.PublicUrl, a2a.AuthToken)
+                {
+                    Skill = new A2aSkillOptions(
+                        a2a.SkillId ?? "coding",
+                        a2a.SkillName ?? "Coding",
+                        a2a.SkillDescription ?? "General software engineering assistance",
+                        a2a.SkillTags.Count > 0 ? a2a.SkillTags : null),
+                };
+                var host = new A2aHost(handler, options);
+                disposables.Add(new CallbackDisposable(() =>
+                {
+                    host.Dispose();
+                    handler.Dispose();
+                }));
+                host.Start();
+                ctx.Root.SetOwn(EndpointKey, host.Endpoint);
+                ctx.LoggerFor("a2a").Info($"a2a server listening on {host.Endpoint}");
+            }
+            return new DisposableBundle([.. disposables]);
         }
-        return new DisposableBundle([.. disposables]);
+        catch
+        {
+            new DisposableBundle([.. disposables]).Dispose();
+            throw;
+        }
     }
 
     private static HarnessSettings? TryLoadSettings(Context ctx, HarnessHome home)
@@ -89,8 +98,8 @@ public sealed class Plugin : IDshPlugin
     {
         public void Dispose()
         {
-            foreach (var disposable in disposables)
-                disposable.Dispose();
+            for (var index = disposables.Length - 1; index >= 0; index--)
+                disposables[index].Dispose();
         }
     }
 }

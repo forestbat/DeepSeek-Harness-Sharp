@@ -7,7 +7,6 @@ using Dsh.Runtime;
 namespace Dsh.Agent;
 
 public sealed record AgentTargetsToolResult(
-    IReadOnlyList<RemoteExecutionTarget> Targets,
     IReadOnlyList<AgentProfile> Agents);
 
 public sealed record AgentWakeToolResult(
@@ -48,43 +47,38 @@ public static class AgentCoordinationTools
     private static ToolDefinition TargetsTool(Context ctx) => new()
     {
         Name = "agent_targets",
-        Description = "List available persistent agent execution targets and known persistent agent profiles (use list_agents for ephemeral in-session subagents, or machine_* for remote hosts).",
+        Description = "List known local persistent agent profiles (local-only across sessions and schedules; use list_agents for ephemeral in-session subagents, or machine_* for remote hosts).",
         Disclosure = CoordinationDisclosure,
         Parameters = ObjectSchema(new JsonObject()),
         Output = JsonOutput(ObjectSchema(
             new JsonObject
             {
-                ["targets"] = new JsonObject { ["type"] = "array" },
                 ["agents"] = new JsonObject { ["type"] = "array" },
             },
             disallowExtra: false,
-            "targets", "agents")),
+            "agents")),
         IsConcurrencySafe = _ => true,
-        Execute = async (_, exec) =>
+        Execute = (_, _) =>
         {
-            var router = ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName, false);
-            var targets = router is null ? [] : await router.ListTargetsAsync(exec.Signal).ConfigureAwait(false);
             var manager = ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, false);
             var profiles = manager?.List() ?? [];
-            return JsonSerializer.SerializeToElement(
-                new AgentTargetsToolResult(targets, profiles),
-                DshAgentJsonContext.Default.AgentTargetsToolResult);
+            return Task.FromResult<object?>(JsonSerializer.SerializeToElement(
+                new AgentTargetsToolResult(profiles),
+                DshAgentJsonContext.Default.AgentTargetsToolResult));
         },
     };
 
     private static ToolDefinition SpawnTool(Context ctx) => new()
     {
         Name = "agent_spawn",
-        Description = "Spawn or dispatch a persistent agent across sessions and schedules (use subagent for ephemeral in-session child workers, or machine_* for remote hosts).",
+        Description = "Spawn or run a local persistent agent across sessions and schedules (use subagent for ephemeral in-session child workers, or machine_* for remote hosts).",
         Disclosure = CoordinationDisclosure,
         Parameters = ObjectSchema(new JsonObject
         {
             ["name"] = Prop("string", "Display name for the spawned agent."),
-            ["prompt"] = Prop("string", "Optional initial task prompt to dispatch."),
-            ["target_id"] = Prop("string", "Target identifier from agent_targets."),
-            ["backend"] = Prop("string", "Backend kind: local, fleet, a2a, or acp."),
+            ["prompt"] = Prop("string", "Optional initial task prompt to send."),
             ["cwd"] = Prop("string", "Optional working directory."),
-            ["agent_id"] = Prop("string", "Optional existing AgentId to dispatch to."),
+            ["agent_id"] = Prop("string", "Optional existing AgentId to resume or run."),
             ["agent_preset"] = Prop("string", "Optional agent preset name."),
             ["wait_for_completion"] = Prop("boolean", "Wait for the initial prompt turn to finish."),
         }),
@@ -104,19 +98,17 @@ public static class AgentCoordinationTools
                 ["outcome"] = Prop("string"),
             },
             disallowExtra: false,
-            "agentId", "backendKind", "targetId", "state", "completed")),
+            "agentId", "state", "completed")),
         Execute = async (args, exec) =>
         {
-            var router = ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName)
-                ?? throw new InvalidOperationException("agent_spawn requires the agentExecutionRouter service");
-            var backendText = OptionalString(args, "backend");
-            AgentBackendKind? preferredBackend = backendText is not null && Enum.TryParse<AgentBackendKind>(backendText, ignoreCase: true, out var parsedBackend)
-                ? parsedBackend
-                : null;
+            if (args.ValueKind == JsonValueKind.Object && (args.TryGetProperty("target_id", out _) || args.TryGetProperty("backend", out _)))
+                throw new ArgumentException("agent_spawn only supports local persistent agents; use machine_* for remote hosts or subagent for remote targets.");
+            _ = ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName)
+                ?? throw new InvalidOperationException("agent_spawn requires the persistentAgents service");
             var rawAgentId = OptionalString(args, "agent_id");
             var request = new AgentDispatchRequest(
-                TargetId: OptionalString(args, "target_id"),
-                PreferredBackend: preferredBackend,
+                TargetId: LocalAgentExecutionBackend.LocalTargetId,
+                PreferredBackend: AgentBackendKind.Local,
                 Prompt: OptionalString(args, "prompt"),
                 Cwd: OptionalString(args, "cwd"),
                 Name: OptionalString(args, "name"),
@@ -124,9 +116,15 @@ public static class AgentCoordinationTools
                 WaitForCompletion: BoolArg(args, "wait_for_completion") ?? false,
                 Sender: SenderFrom(exec.Agent),
                 AgentPreset: OptionalString(args, "agent_preset"));
-            var handle = await router.DispatchAsync(request, exec.Signal).ConfigureAwait(false);
-            var snapshot = await handle.GetStatusAsync(exec.Signal).ConfigureAwait(false);
-            return JsonSerializer.SerializeToElement(snapshot, DshAgentJsonContext.Default.AgentExecutionSnapshot);
+            var router = ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName, false);
+            var handle = router is not null
+                ? await router.DispatchAsync(request, exec.Signal).ConfigureAwait(false)
+                : await new LocalAgentExecutionBackend(ctx).DispatchAsync(request, exec.Signal).ConfigureAwait(false);
+            await using (handle.ConfigureAwait(false))
+            {
+                var snapshot = await handle.GetStatusAsync(exec.Signal).ConfigureAwait(false);
+                return JsonSerializer.SerializeToElement(snapshot, DshAgentJsonContext.Default.AgentExecutionSnapshot);
+            }
         },
     };
 

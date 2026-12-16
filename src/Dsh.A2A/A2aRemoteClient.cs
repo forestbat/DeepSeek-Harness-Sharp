@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using A2A;
 using Dsh.Boot;
+using Dsh.Core;
 using Dsh.Runtime;
 using A2AMessage = A2A.Message;
 using A2APart = A2A.Part;
@@ -71,13 +72,22 @@ public sealed class A2aRemoteClient(
     }
 
     public Task<A2aTaskResult> SendAsync(string target, string message, bool wait, int timeoutSeconds, CancellationToken cancellationToken)
-        => SendAsync(target, message, wait, timeoutSeconds, contextId: null, cancellationToken);
+        => SendAsync(target, message, wait, TimeSpan.FromSeconds(timeoutSeconds), contextId: null, cancellationToken);
+
+    public Task<A2aTaskResult> SendAsync(
+        string target,
+        string message,
+        bool wait,
+        int timeoutSeconds,
+        string? contextId,
+        CancellationToken cancellationToken = default)
+        => SendAsync(target, message, wait, TimeSpan.FromSeconds(timeoutSeconds), contextId, cancellationToken);
 
     public async Task<A2aTaskResult> SendAsync(
         string target,
         string message,
         bool wait,
-        int timeoutSeconds,
+        TimeSpan timeout,
         string? contextId,
         CancellationToken cancellationToken = default)
     {
@@ -90,7 +100,7 @@ public sealed class A2aRemoteClient(
                 Message = new A2AMessage
                 {
                     MessageId = Guid.NewGuid().ToString("N"),
-                    ContextId = string.IsNullOrWhiteSpace(contextId) ? null : contextId,
+                    ContextId = A2aContextMapping.NormalizeContextId(contextId),
                     Role = A2ARole.User,
                     Parts = [A2APart.FromText(message)],
                 },
@@ -100,12 +110,47 @@ public sealed class A2aRemoteClient(
             if (response.Task is not { } task)
                 return new A2aTaskResult(true, null, response.Message is { } direct ? Join(direct.Parts) : null, null);
             if (wait)
-                task = await PollAsync(client, task, timeoutSeconds, cancellationToken).ConfigureAwait(false);
+                task = await PollAsync(client, task, timeout, cancellationToken).ConfigureAwait(false);
             return new A2aTaskResult(true, View(task), null, null);
         }
     }
 
-    public async Task<A2aTaskResult> GetAsync(string target, string taskId, CancellationToken cancellationToken)
+    public Task<A2aTaskResult> GetAsync(string target, string taskId, CancellationToken cancellationToken)
+        => RunRpcAsync(
+            target,
+            async (client, ct) =>
+            {
+                var task = await client.GetTaskAsync(new GetTaskRequest { Id = taskId }, ct).ConfigureAwait(false);
+                return new A2aTaskResult(true, View(task), null, null);
+            },
+            cancellationToken);
+
+    public Task<A2aTasksResult> ListAsync(string target, string? contextId, int pageSize, CancellationToken cancellationToken)
+        => RunRpcAsync(
+            target,
+            async (client, ct) =>
+            {
+                var response = await client.ListTasksAsync(
+                    new ListTasksRequest { ContextId = A2aContextMapping.NormalizeContextId(contextId), PageSize = pageSize },
+                    ct).ConfigureAwait(false);
+                return new A2aTasksResult(true, [.. response.Tasks.Select(View)], null);
+            },
+            cancellationToken);
+
+    public Task<A2aTaskResult> CancelAsync(string target, string taskId, CancellationToken cancellationToken)
+        => RunRpcAsync(
+            target,
+            async (client, ct) =>
+            {
+                var task = await client.CancelTaskAsync(new CancelTaskRequest { Id = taskId }, ct).ConfigureAwait(false);
+                return new A2aTaskResult(true, View(task), null, null);
+            },
+            cancellationToken);
+
+    private async Task<T> RunRpcAsync<T>(
+        string target,
+        Func<A2AClient, CancellationToken, Task<T>> operation,
+        CancellationToken cancellationToken)
     {
         using var rpcCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         rpcCts.CancelAfter(DefaultRpcTimeout);
@@ -113,36 +158,7 @@ public sealed class A2aRemoteClient(
         using (http)
         using (client)
         {
-            var task = await client.GetTaskAsync(new GetTaskRequest { Id = taskId }, rpcCts.Token).ConfigureAwait(false);
-            return new A2aTaskResult(true, View(task), null, null);
-        }
-    }
-
-    public async Task<A2aTasksResult> ListAsync(string target, string? contextId, int pageSize, CancellationToken cancellationToken)
-    {
-        using var rpcCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        rpcCts.CancelAfter(DefaultRpcTimeout);
-        var (_, client, http) = await ConnectAsync(target, rpcCts.Token).ConfigureAwait(false);
-        using (http)
-        using (client)
-        {
-            var response = await client.ListTasksAsync(
-                new ListTasksRequest { ContextId = contextId, PageSize = pageSize },
-                rpcCts.Token).ConfigureAwait(false);
-            return new A2aTasksResult(true, [.. response.Tasks.Select(task => View(task))], null);
-        }
-    }
-
-    public async Task<A2aTaskResult> CancelAsync(string target, string taskId, CancellationToken cancellationToken)
-    {
-        using var rpcCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        rpcCts.CancelAfter(DefaultRpcTimeout);
-        var (_, client, http) = await ConnectAsync(target, rpcCts.Token).ConfigureAwait(false);
-        using (http)
-        using (client)
-        {
-            var task = await client.CancelTaskAsync(new CancelTaskRequest { Id = taskId }, rpcCts.Token).ConfigureAwait(false);
-            return new A2aTaskResult(true, View(task), null, null);
+            return await operation(client, rpcCts.Token).ConfigureAwait(false);
         }
     }
 
@@ -380,17 +396,19 @@ public sealed class A2aRemoteClient(
         return (baseUri, headers);
     }
 
-    private static async Task<AgentTask> PollAsync(A2AClient client, AgentTask task, int timeoutSeconds, CancellationToken cancellationToken)
+    private static async Task<AgentTask> PollAsync(A2AClient client, AgentTask task, TimeSpan timeout, CancellationToken cancellationToken)
     {
-        var deadline = DateTimeOffset.UtcNow.AddSeconds(timeoutSeconds);
-        var delayMs = 150;
+        var deadline = timeout == Timeout.InfiniteTimeSpan
+            ? (DateTimeOffset?)null
+            : DateTimeOffset.UtcNow.Add(timeout);
+        var delayMs = AgentExecutionHandlePolling.DefaultPollInitialDelayMs;
         try
         {
-            while (!IsTerminal(task.Status.State) && DateTimeOffset.UtcNow < deadline)
+            while (!IsTerminal(task.Status.State) && (deadline is null || DateTimeOffset.UtcNow < deadline.Value))
             {
                 await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
                 task = await client.GetTaskAsync(new GetTaskRequest { Id = task.Id }, cancellationToken).ConfigureAwait(false);
-                delayMs = Math.Min(delayMs * 2, 500);
+                delayMs = Math.Min(delayMs * 2, AgentExecutionHandlePolling.DefaultPollMaxDelayMs);
             }
             return task;
         }

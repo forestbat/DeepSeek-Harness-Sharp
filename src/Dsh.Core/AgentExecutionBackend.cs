@@ -27,7 +27,8 @@ public sealed record AgentDispatchRequest(
     IReadOnlyDictionary<string, string>? Metadata = null,
     int? DelegationDepth = null,
     bool EnforceDelegationDepth = false,
-    AgentOptions? AgentOptions = null);
+    AgentOptions? AgentOptions = null,
+    TimeSpan? WaitTimeout = null);
 
 public sealed record AgentExecutionSnapshot(
     AgentId AgentId,
@@ -66,14 +67,16 @@ public interface IAgentExecutionHandle : IAsyncDisposable
 
 public static class AgentExecutionHandlePolling
 {
-    public static readonly TimeSpan DefaultWaitTimeout = TimeSpan.FromSeconds(120);
+    public const int DefaultPollInitialDelayMs = 100;
+    public const int DefaultPollMaxDelayMs = 1000;
+    public static readonly TimeSpan DefaultWaitTimeout = TimeSpan.FromMinutes(30);
 
     /// <summary>Polls an execution handle until completion or throws <see cref="TimeoutException"/> once the timeout expires.</summary>
     public static async Task<AgentExecutionSnapshot> PollUntilCompletedAsync(
         IAgentExecutionHandle handle,
         TimeSpan? timeout = null,
-        int initialDelayMs = 100,
-        int maxDelayMs = 1000,
+        int initialDelayMs = DefaultPollInitialDelayMs,
+        int maxDelayMs = DefaultPollMaxDelayMs,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(handle);

@@ -496,8 +496,7 @@ public sealed class AgentIdentityMessagingTests : IDisposable
         var ct = TestContext.Current.CancellationToken;
 
         var targetsResult = await V050TestHelpers.ExecuteToolAsync(harness.Tools, "agent_targets", "{}");
-        var targets = targetsResult.GetProperty("targets").EnumerateArray().ToList();
-        Assert.Contains(targets, target => target.GetProperty("targetId").GetString() == LocalAgentExecutionBackend.LocalTargetId);
+        Assert.False(targetsResult.TryGetProperty("targets", out _));
         Assert.Empty(targetsResult.GetProperty("agents").EnumerateArray());
 
         var spawned = await V050TestHelpers.ExecuteToolAsync(harness.Tools, "agent_spawn", """{"name":"tool-worker","wait_for_completion":false}""");
@@ -505,6 +504,15 @@ public sealed class AgentIdentityMessagingTests : IDisposable
         Assert.Equal("Local", spawned.GetProperty("backendKind").GetString());
         var spawnedId = spawned.GetProperty("agentId").GetString()!;
         Assert.NotEmpty(spawnedId);
+
+        var remoteRejected = await harness.Tools.Execute(new ToolExecutionInput
+        {
+            CallId = ToolCallId.Create($"call-{Guid.NewGuid():N}"),
+            Name = "agent_spawn",
+            Arguments = JsonDocument.Parse("""{"name":"remote-denied","target_id":"fleet:box","backend":"Fleet"}""").RootElement,
+            Signal = ct,
+        });
+        Assert.True(remoteRejected.IsError);
 
         var afterSpawnTargets = await V050TestHelpers.ExecuteToolAsync(harness.Tools, "agent_targets", "{}");
         Assert.Contains(afterSpawnTargets.GetProperty("agents").EnumerateArray(), item => item.GetProperty("agentId").GetString() == spawnedId);

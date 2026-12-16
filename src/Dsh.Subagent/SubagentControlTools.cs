@@ -15,7 +15,8 @@ public static class SubagentControlTools
     public const string ListAgentsToolName = "list_agents";
 
     private const string SendMessageDescription =
-        "Send a message to a live direct child subagent, the direct parent of this session, or a peer AgentId/SessionId.";
+        "Send a message to a live direct child subagent; the target treats it as a user message injected at the "
+        + "next step boundary. Also usable toward the direct parent of this session while running as a subagent.";
 
     private const string InterruptDescription =
         "Interrupt a live direct child subagent (cancels its current work). Unknown or already-finished ids are accepted as a no-op.";
@@ -52,7 +53,8 @@ public static class SubagentControlTools
                 ["target"] = new JsonObject
                 {
                     ["type"] = "string",
-                    ["description"] = "Address \"child\", \"parent\", or a peer AgentId / SessionId.",
+                    ["enum"] = new JsonArray("child", "parent"),
+                    ["description"] = "Address a direct child subagent, or the direct parent while running as a subagent.",
                 },
                 ["childId"] = new JsonObject
                 {
@@ -63,7 +65,7 @@ public static class SubagentControlTools
                 {
                     ["type"] = "string",
                     ["enum"] = new JsonArray("notify", "task", "steer"),
-                    ["description"] = "Optional delivery intent for parent or peer messaging (default: task).",
+                    ["description"] = "Optional delivery intent for parent messaging (default: task).",
                 },
             },
         },

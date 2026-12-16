@@ -13,27 +13,37 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
 {
     public const string TargetPrefix = "fleet:";
     private const string LocalMachineName = MachineSpec.LocalName;
-    private const string TerminalPresetKind = "terminal";
     private const int MaxTrackedHandles = 256;
 
     private readonly IMachineCatalog _catalog;
     private readonly FleetClientLease _clientLease;
+    private readonly HarnessHome? _home;
     private readonly string? _defaultCwd;
+    private readonly TimeSpan _connectWait;
     private readonly BoundedCache<AgentId, FleetExecutionHandle> _handles = new(MaxTrackedHandles);
 
-    public FleetAgentExecutionBackend(FleetService fleet)
+    public FleetAgentExecutionBackend(FleetService fleet, SessionToolSettings? settings = null)
         : this(
             fleet.Store,
             () => fleet.CreateClient(new FleetOptions { ClientName = "dsh-fleet-backend" }),
-            fleet.Home.Root)
+            fleet.Home.Root,
+            settings?.ConnectWait,
+            fleet.Home)
     {
     }
 
-    public FleetAgentExecutionBackend(IMachineCatalog catalog, Func<IWorkspaceClient> connect, string? defaultCwd = null)
+    public FleetAgentExecutionBackend(
+        IMachineCatalog catalog,
+        Func<IWorkspaceClient> connect,
+        string? defaultCwd = null,
+        TimeSpan? connectWait = null,
+        HarnessHome? home = null)
     {
         _catalog = catalog;
-        _clientLease = new FleetClientLease(connect);
+        _connectWait = connectWait ?? SessionToolSettings.DefaultConnectWait;
+        _clientLease = new FleetClientLease(connect, _connectWait);
         _defaultCwd = defaultCwd;
+        _home = home;
     }
 
     public AgentBackendKind Kind => AgentBackendKind.Fleet;
@@ -76,10 +86,10 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
         _clientLease.ThrowIfDisposed(this);
         var machineName = ResolveMachineName(request);
         var targetId = $"{TargetPrefix}{machineName}";
-        var client = await _clientLease.GetOrStartAsync(cancellationToken).ConfigureAwait(false);
+        var client = await _clientLease.GetOrStartAsync(cancellationToken, _connectWait).ConfigureAwait(false);
         var machine = client.Find(machineName)
             ?? throw new InvalidOperationException($"Fleet machine \"{machineName}\" is not configured.");
-        var lease = await machine.WaitConnectedAsync(cancellationToken).ConfigureAwait(false);
+        var lease = await FleetSessionDriver.RequireLeaseAsync(machine, _connectWait, cancellationToken).ConfigureAwait(false);
         var supportsMessageCorrelation = lease.Client.Supports(HostProtocol.MessageCorrelationCapability);
         var (sessionId, fromSeq, isExternalAgent, initialSent, isSessionRunning) = await StartOrResumeSessionAsync(
             machine, lease.Client, request, cancellationToken).ConfigureAwait(false);
@@ -87,6 +97,7 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
         var hasPrompt = request.Prompt is { Length: > 0 };
         var messageId = !initialSent && hasPrompt ? Guid.NewGuid().ToString("N") : null;
         var requiresTurnStart = !supportsMessageCorrelation && fromSeq > 0 && isSessionRunning;
+        var waitTimeout = request.WaitTimeout ?? AgentExecutionHandlePolling.DefaultWaitTimeout;
         var handle = new FleetExecutionHandle(
             machine,
             agentId,
@@ -94,6 +105,8 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
             targetId,
             isExternalAgent,
             supportsMessageCorrelation,
+            _connectWait,
+            waitTimeout,
             fromSeq,
             hasPrompt,
             messageId,
@@ -123,7 +136,7 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
         if (_handles.TryGet(agentId) is { } existing)
             return existing;
 
-        var client = await _clientLease.GetOrStartAsync(cancellationToken).ConfigureAwait(false);
+        var client = await _clientLease.GetOrStartAsync(cancellationToken, _connectWait).ConfigureAwait(false);
         var candidates = SelectCandidateMachines(client, targetId);
         foreach (var machine in candidates)
         {
@@ -166,7 +179,7 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
         if (hasPreset)
         {
             var preset = request.AgentPreset!;
-            if (string.Equals(preset, TerminalPresetKind, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(preset, AgentKinds.Terminal, StringComparison.OrdinalIgnoreCase))
                 throw new NotSupportedException($"Fleet execution does not support terminal-only preset \"{preset}\".");
             if (!isDsharpPreset)
             {
@@ -179,6 +192,7 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
             }
         }
 
+        var (route, provider) = FleetSessionDriver.ResolveModelSpecs(_home, request.AgentOptions);
         if (request.SessionId is { } existingSession)
         {
             if (request.EnforceDelegationDepth || HasExplicitModelOptions(request.AgentOptions))
@@ -190,7 +204,7 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
             RemoteSessionSummary? summary = null;
             try
             {
-                summary = await host.ResumeSessionAsync(sessionId, cancellationToken).ConfigureAwait(false);
+                summary = await FleetSessionDriver.ResumeOrThrowAsync(host, sessionId, route, provider, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception error) when (error is not OperationCanceledException)
             {
@@ -214,9 +228,6 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
                 throw new NotSupportedException("Fleet host does not support overriding max_tokens.");
         }
 
-        var route = HasExplicitModelOptions(opt)
-            ? new RemoteModelRoute(opt?.Provider ?? "", opt?.Model ?? "", opt?.ReasoningEffort?.Value)
-            : null;
         var cwd = request.Cwd ?? machine.Info?.HomeRoot ?? _defaultCwd ?? "";
         if (request.AgentPreset is { Length: > 0 } agentPreset && host.Supports(AgentProtocol.Capability))
         {
@@ -249,14 +260,13 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
             return (started.SessionId, 0, isExternal, !isDsharpPreset && request.Prompt is { Length: > 0 }, false);
         }
 
-        var created = host.Supports(HostProtocol.SessionOptionsCapability)
-            ? await host.CreateSessionAsync(
-                new RemoteSessionCreateRequest(
-                    cwd,
-                    Route: route,
-                    DelegationDepth: request.DelegationDepth),
-                cancellationToken).ConfigureAwait(false)
-            : await host.CreateSessionAsync(cwd, cancellationToken).ConfigureAwait(false);
+        var created = await FleetSessionDriver.CreateSessionAsync(
+            host,
+            cwd,
+            route,
+            provider,
+            request.DelegationDepth,
+            cancellationToken).ConfigureAwait(false);
         return (created.SessionId, 0, false, false, false);
     }
 
@@ -280,7 +290,8 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
     {
         try
         {
-            var lease = await machine.WaitConnectedAsync(cancellationToken).ConfigureAwait(false);
+            if (await FleetSessionDriver.TryLeaseAsync(machine, _connectWait, cancellationToken).ConfigureAwait(false) is not { } lease)
+                return null;
             var sessions = await lease.Client.ListSessionsAsync(cancellationToken).ConfigureAwait(false);
             var match = sessions.FirstOrDefault(summary =>
                 (string.Equals(summary.SessionId, agentId.Value, StringComparison.Ordinal)
@@ -299,6 +310,8 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
                 $"{TargetPrefix}{machine.Machine.Name}",
                 isExternal,
                 lease.Client.Supports(HostProtocol.MessageCorrelationCapability),
+                _connectWait,
+                AgentExecutionHandlePolling.DefaultWaitTimeout,
                 snapshot.TotalEventCount,
                 awaitingTurn: false,
                 expectedMessageId: null,
@@ -317,6 +330,8 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
         string targetId,
         bool isExternalAgent,
         bool supportsMessageCorrelation,
+        TimeSpan connectWait,
+        TimeSpan waitTimeout,
         long initialSeq,
         bool awaitingTurn,
         string? expectedMessageId,
@@ -353,7 +368,7 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
             MessagePrincipal? sender = null,
             CancellationToken cancellationToken = default)
         {
-            var lease = await machine.WaitConnectedAsync(cancellationToken).ConfigureAwait(false);
+            var lease = await FleetSessionDriver.RequireLeaseAsync(machine, connectWait, cancellationToken).ConfigureAwait(false);
             var (fromSeq, isRunning) = await ResolveFromSeqAsync(lease.Client, cancellationToken).ConfigureAwait(false);
             var messageId = Guid.NewGuid().ToString("N");
             var turnRequiresStart = !supportsMessageCorrelation && fromSeq > 0 && isRunning;
@@ -367,7 +382,7 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
 
         public async Task<AgentExecutionSnapshot> GetStatusAsync(CancellationToken cancellationToken = default)
         {
-            var lease = await machine.WaitConnectedAsync(cancellationToken).ConfigureAwait(false);
+            var lease = await FleetSessionDriver.RequireLeaseAsync(machine, connectWait, cancellationToken).ConfigureAwait(false);
             var sessions = await lease.Client.ListSessionsAsync(cancellationToken).ConfigureAwait(false);
             var summary = sessions.FirstOrDefault(item => string.Equals(item.SessionId, sessionId.Value, StringComparison.Ordinal));
             await SyncEventsFromSnapshotAsync(lease.Client, cancellationToken).ConfigureAwait(false);
@@ -431,7 +446,7 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
 
         public async Task CancelAsync(CancellationToken cancellationToken = default)
         {
-            var lease = await machine.WaitConnectedAsync(cancellationToken).ConfigureAwait(false);
+            var lease = await FleetSessionDriver.RequireLeaseAsync(machine, connectWait, cancellationToken).ConfigureAwait(false);
             if (isExternalAgent && lease.Client.Supports(AgentProtocol.Capability))
                 await lease.Client.Agent.CancelAgentAsync(sessionId.Value, cancellationToken).ConfigureAwait(false);
             else
@@ -461,9 +476,12 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
             long fromSeq,
             CancellationToken cancellationToken)
         {
+            using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            if (waitTimeout != Timeout.InfiniteTimeSpan)
+                deadlineCts.CancelAfter(waitTimeout);
             try
             {
-                await foreach (var item in machine.SubscribeAsync(sessionId.Value, fromSeq, cancellationToken).ConfigureAwait(false))
+                await foreach (var item in machine.SubscribeAsync(sessionId.Value, fromSeq, deadlineCts.Token).ConfigureAwait(false))
                 {
                     if (item.Reset)
                     {
@@ -480,7 +498,11 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
                 }
                 return _latest;
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && waitTimeout != Timeout.InfiniteTimeSpan)
+            {
+                throw new TimeoutException($"Timed out waiting for Fleet execution {AgentId.Value} (target {TargetId}) after {waitTimeout}.");
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 try
                 {
@@ -497,22 +519,18 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
         {
             try
             {
-                while (!_turnSettled)
-                {
-                    var previousSeq = _lastSeq;
-                    var snapshot = await host.GetSessionSnapshotFromAsync(sessionId.Value, previousSeq, cancellationToken)
-                        .ConfigureAwait(false);
-                    foreach (var sessionEvent in snapshot.Events)
+                if (_turnSettled)
+                    return;
+                await FleetSessionDriver.ReadIncrementalEventsAsync(
+                    host,
+                    sessionId.Value,
+                    _lastSeq,
+                    sessionEvent =>
                     {
-                        if (sessionEvent.Seq < _lastSeq)
-                            continue;
                         ConsumeTurnEvent(sessionEvent);
-                        if (_turnSettled)
-                            break;
-                    }
-                    if (_turnSettled || _lastSeq == previousSeq || _lastSeq >= snapshot.TotalEventCount)
-                        break;
-                }
+                        return !_turnSettled;
+                    },
+                    cancellationToken).ConfigureAwait(false);
             }
             catch (Exception error) when (error is not OperationCanceledException)
             {
@@ -538,10 +556,7 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
                     break;
                 case AssistantMessagePayload assistant:
                     if (ShouldConsumeTurn(assistant.Turn))
-                    {
-                        foreach (var block in assistant.Message.Content.OfType<TextBlock>())
-                            _turnOutput.Append(block.Text);
-                    }
+                        AgentTurnOutcomeReader.AppendAssistantText(assistant.Message, _turnOutput);
                     break;
                 case TurnEndPayload turnEnd:
                     if (_activeTurn == turnEnd.Turn)
@@ -609,55 +624,9 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
             }
             catch (Exception error) when (error is not OperationCanceledException)
             {
+                // Preserved turn cursor updated via _lastSeq below on completion/poll.
             }
             return (fromSeq, isRunning);
-        }
-    }
-
-    private sealed class BoundedCache<TKey, TValue>(int maxEntries)
-        where TKey : notnull
-        where TValue : class
-    {
-        private readonly int _maxEntries = maxEntries >= 1 ? maxEntries : throw new ArgumentOutOfRangeException(nameof(maxEntries));
-        private readonly Lock _gate = new();
-        private readonly Dictionary<TKey, TValue> _map = [];
-        private readonly Queue<TKey> _order = [];
-
-        public TValue? TryGet(TKey key)
-        {
-            lock (_gate)
-                return _map.GetValueOrDefault(key);
-        }
-
-        public void Set(TKey key, TValue value, Func<TValue, bool>? isEvictableFirst = null)
-        {
-            lock (_gate)
-            {
-                if (!_map.ContainsKey(key))
-                {
-                    if (_map.Count >= _maxEntries && isEvictableFirst is not null)
-                    {
-                        foreach (var (k, v) in _map.ToList())
-                        {
-                            if (isEvictableFirst(v))
-                                _map.Remove(k);
-                        }
-                    }
-                    while (_map.Count >= _maxEntries && _order.Count > 0)
-                        _map.Remove(_order.Dequeue());
-                    _order.Enqueue(key);
-                }
-                _map[key] = value;
-            }
-        }
-
-        public void Clear()
-        {
-            lock (_gate)
-            {
-                _map.Clear();
-                _order.Clear();
-            }
         }
     }
 }

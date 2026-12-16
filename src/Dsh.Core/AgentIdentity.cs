@@ -59,7 +59,8 @@ public sealed record AgentProfile(
     long CreatedAt = 0,
     long UpdatedAt = 0,
     IReadOnlyList<string>? Capabilities = null,
-    IReadOnlyDictionary<string, string>? Metadata = null);
+    IReadOnlyDictionary<string, string>? Metadata = null,
+    int? DelegationDepth = null);
 
 public sealed record AgentProfileRegistration(
     string Name,
@@ -73,7 +74,8 @@ public sealed record AgentProfileRegistration(
     AgentOptions? Options = null,
     string? AgentPreset = null,
     IReadOnlyList<string>? Capabilities = null,
-    IReadOnlyDictionary<string, string>? Metadata = null);
+    IReadOnlyDictionary<string, string>? Metadata = null,
+    int? DelegationDepth = null);
 
 public interface IAgentDirectoryStore
 {
@@ -102,11 +104,4 @@ public interface IPersistentAgentManager
     Task SuspendAsync(AgentId id, CancellationToken cancellationToken = default);
     Task<AgentProfile> AttachSessionAsync(AgentId id, SessionId sessionId, CancellationToken cancellationToken = default);
     Task<bool> DeleteAsync(AgentId id, CancellationToken cancellationToken = default);
-    Task<AgentExecutionSnapshot> SpawnAsync(
-        AgentProfileRegistration registration,
-        string? prompt = null,
-        bool waitForCompletion = false,
-        MessagePrincipal? sender = null,
-        int? delegationDepth = null,
-        CancellationToken cancellationToken = default);
 }

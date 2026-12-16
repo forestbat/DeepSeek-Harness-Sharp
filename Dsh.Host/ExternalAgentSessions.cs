@@ -33,11 +33,20 @@ internal sealed class ExternalAgentSessions : IAsyncDisposable
 
     private HostSessionRegistry Registry => _services.Registry;
 
+    /** The harness entry, every built-in adapter resolved on PATH without process probing, and the two user-defined kinds. */
+    public static IReadOnlyList<RemoteAgentCatalogEntry> CatalogMetadata()
+        => BuildCatalogEntries(AgentAdapterCatalog.BuiltIn.Select(AgentExecutableLocator.ResolveAvailability));
+
     /** The harness entry, every built-in adapter with its probed executables, and the two user-defined kinds. */
     public static async Task<IReadOnlyList<RemoteAgentCatalogEntry>> CatalogAsync(CancellationToken cancellationToken)
     {
         var probes = await Task.WhenAll(AgentAdapterCatalog.BuiltIn.Select(adapter => AgentExecutableLocator.ProbeAsync(adapter, cancellationToken))).ConfigureAwait(false);
-        var builtIn = AgentAdapterCatalog.BuiltIn.Zip(probes, (adapter, probe) => new RemoteAgentCatalogEntry(
+        return BuildCatalogEntries(probes);
+    }
+
+    private static IReadOnlyList<RemoteAgentCatalogEntry> BuildCatalogEntries(IEnumerable<AgentAvailability> availabilities)
+    {
+        var builtIn = AgentAdapterCatalog.BuiltIn.Zip(availabilities, (adapter, probe) => new RemoteAgentCatalogEntry(
             adapter.Kind, adapter.DisplayName, HostSessionKinds.External, probe.CanRunInteractive || probe.CanRunAcp, probe.CanRunInteractive, probe.CanRunAcp,
             adapter.Syntax.ResumeLatest is not null || probe.CanRunAcp, false, probe.InteractivePath, probe.AcpPath, probe.Version));
         return

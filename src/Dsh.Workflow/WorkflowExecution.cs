@@ -268,8 +268,7 @@ public sealed class WorkflowExecution
             try
             {
                 var startRequest = new ChildStartRequest(prompt, opts.Schema, opts.Provider, opts.Model);
-                var isRemote = (!string.IsNullOrWhiteSpace(opts.Target) && !string.Equals(opts.Target, "local", StringComparison.OrdinalIgnoreCase))
-                    || (opts.Backend is not null && opts.Backend != AgentBackendKind.Local);
+                var isRemote = !AgentTargetResolver.IsLocalTarget(opts.Target, opts.Backend);
                 if (isRemote)
                 {
                     if (_children is IRoutedChildPort routed)
@@ -342,6 +341,8 @@ public sealed class WorkflowExecution
                     throw CancelledError();
                 }
 
+                if (result.Error is { Length: > 0 } childError)
+                    Log($"child agent {info.Label} failed: {childError}");
                 _observer.AgentEnd(End(info, WorkflowAgentOutcome.Failed));
                 return null;
             }

@@ -120,7 +120,7 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         return true;
     }
 
-    /** 跨 agent 投递消息：支持直系子代、直接父会话、或同级/独立 peer AgentId/SessionId。 */
+    /** 跨 agent 投递消息：仅支持直系子代或直接父会话。 */
     public async Task<bool> SendMessageAsync(
         IAgent sender,
         string target,
@@ -145,10 +145,9 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         if (string.Equals(target, "parent", StringComparison.Ordinal))
             return await SendToParentAsync(sender, content, intent, cancellationToken).ConfigureAwait(false);
 
-        var peerId = string.Equals(target, "peer", StringComparison.Ordinal) ? childId : target;
-        if (string.IsNullOrWhiteSpace(peerId))
-            throw new SubagentException("send_message requires a target agent or session id", SubagentErrorCodes.NoProvider);
-        return await SendToPeerAsync(sender, peerId, content, intent, cancellationToken).ConfigureAwait(false);
+        throw new SubagentException(
+            $"send_message supports only \"child\" or \"parent\" targets (got \"{target}\"; use agent_message for persistent agents)",
+            SubagentErrorCodes.NoProvider);
     }
 
     /** 升档：把纯内存的无头子会话接入 SessionStore（Announce 触发持久化全量回填）。已在店内的子代为 no-op。 */
@@ -181,11 +180,15 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         string? targetId,
         AgentBackendKind? backend = null)
     {
-        var isLocalTarget = (string.IsNullOrWhiteSpace(targetId) || string.Equals(targetId, "local", StringComparison.OrdinalIgnoreCase))
-            && (backend is null || backend == AgentBackendKind.Local);
-        if (isLocalTarget)
+        if (AgentTargetResolver.IsLocalTarget(targetId, backend))
             return StartAsync(name, request);
 
+        if (TryGetProvider(name) is { InheritsParentContext: true })
+        {
+            throw new SubagentException(
+                "remote subagent execution does not support forked parent context",
+                SubagentErrorCodes.UnsupportedCapability);
+        }
         DelegationDepth.AssertSubagentMaxDepth(request.MaxDepth);
         var childDepth = DelegationDepth.ResolveChildDepth(request.Parent, request.MaxDepth);
         if (request.ToolFilter is not null)
@@ -200,12 +203,57 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
                 "remote subagent execution does not support structured output (outputSchema)",
                 SubagentErrorCodes.UnsupportedCapability);
         }
+        ValidateRemoteAgentOptions(targetId, backend, request.AgentOptions, request.Persona);
         var router = Ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName, false)
             ?? throw new SubagentException(
                 "remote subagent execution requires the agentExecutionRouter service",
                 SubagentErrorCodes.NoProvider);
         var remote = new RemoteSubagentRun(router, request, targetId, backend, childDepth);
         return Task.FromResult(ObserveRun(name, request.Parent, remote));
+    }
+
+    private ISubagentProvider? TryGetProvider(string name)
+        => GetProvider(name);
+
+    private static void ValidateRemoteAgentOptions(
+        string? targetId,
+        AgentBackendKind? backend,
+        AgentOptions? options,
+        string? persona)
+    {
+        var effectiveBackend = AgentTargetResolver.InferBackendKind(targetId, backend);
+        if (effectiveBackend is AgentBackendKind.A2a or AgentBackendKind.Acp)
+        {
+            if (AgentTargetResolver.HasExplicitModelOptions(options))
+            {
+                throw new SubagentException(
+                    $"{effectiveBackend} subagent execution does not support explicit provider, model, or reasoning options",
+                    SubagentErrorCodes.UnsupportedCapability);
+            }
+            if (effectiveBackend == AgentBackendKind.A2a && persona is { Length: > 0 })
+            {
+                throw new SubagentException(
+                    "A2A subagent execution does not support agent presets (persona)",
+                    SubagentErrorCodes.UnsupportedCapability);
+            }
+        }
+        else if (effectiveBackend == AgentBackendKind.Fleet && options is not null)
+        {
+            if (options.MaxTokens is not null)
+            {
+                throw new SubagentException(
+                    "Fleet subagent execution does not support overriding maxTokens",
+                    SubagentErrorCodes.UnsupportedCapability);
+            }
+            if (persona is { Length: > 0 }
+                && !string.Equals(persona, "dsharp", StringComparison.Ordinal)
+                && AgentTargetResolver.HasExplicitModelOptions(options))
+            {
+                throw new SubagentException(
+                    $"Fleet external preset \"{persona}\" does not support explicit model options",
+                    SubagentErrorCodes.UnsupportedCapability);
+            }
+        }
     }
 
     private async Task<bool> SendToParentAsync(
@@ -251,67 +299,6 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
                 SubagentErrorCodes.ContinuationUnavailable);
         }
         DeliverDirect(parentAgent, content, intent);
-        return true;
-    }
-
-    private async Task<bool> SendToPeerAsync(
-        IAgent sender,
-        string peerKey,
-        IReadOnlyList<ContentBlock> content,
-        AgentMessageIntent intent,
-        CancellationToken cancellationToken)
-    {
-        var bus = Ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false);
-        var peerSessionId = SessionId.Create(peerKey);
-        var peerAgentId = AgentId.Create(peerKey);
-
-        var liveInRegistry = AgentTargetResolver.ResolveLiveAgent(Ctx, peerAgentId, peerSessionId);
-        var headlessPeer = liveInRegistry is null ? GetLive(peerSessionId) : null;
-
-        if (headlessPeer is not null)
-        {
-            DeliverDirect(headlessPeer, content, intent);
-            return true;
-        }
-
-        if (bus is not null)
-        {
-            var profile = AgentTargetResolver.ResolveProfile(Ctx, peerAgentId, peerSessionId);
-            if (liveInRegistry is null && profile is null)
-            {
-                throw new SubagentException(
-                    $"target agent \"{peerKey}\" is unknown or not reachable",
-                    SubagentErrorCodes.ContinuationUnavailable);
-            }
-            var trust = AgentEnvelopeFactory.ResolveAgentTrust(AgentTurnAttribution.Current);
-            var targetAgentId = liveInRegistry?.AgentId ?? profile?.AgentId ?? peerAgentId;
-            var targetSessionId = liveInRegistry?.Id ?? profile?.ActiveSessionId;
-            var envelope = AgentEnvelopeFactory.Create(
-                targetAgentId,
-                AgentEnvelopeFactory.PrincipalForAgent(sender, useSubagentLabel: true),
-                trust,
-                intent,
-                PlainText(content),
-                targetSessionId: targetSessionId,
-                envelopePrefix: "subagent-peer",
-                downgradeControl: true);
-            var delivery = await bus.SendAsync(envelope, cancellationToken).ConfigureAwait(false);
-            if (delivery.Status == AgentDeliveryStatus.Rejected)
-            {
-                throw new SubagentException(
-                    delivery.Reason ?? $"message to peer \"{peerKey}\" was rejected",
-                    SubagentErrorCodes.ContinuationUnavailable);
-            }
-            return true;
-        }
-
-        if (liveInRegistry is null)
-        {
-            throw new SubagentException(
-                $"peer agent \"{peerKey}\" is not live",
-                SubagentErrorCodes.ContinuationUnavailable);
-        }
-        DeliverDirect(liveInRegistry, content, intent);
         return true;
     }
 
@@ -446,13 +433,7 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
 
     private sealed class RemoteSubagentRun : ISubagentRun
     {
-        private readonly IAgentExecutionRouter _router;
-        private readonly CancellationTokenSource _ownAbort;
-        private readonly CancellationTokenRegistration _parentRegistration;
-        private readonly TaskCompletionSource<IAgentExecutionHandle> _handleReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private readonly int _childDepth;
-        private IAgentExecutionHandle? _handle;
-        private volatile bool _cancelled;
+        private readonly RemoteAgentExecutionSession _session;
 
         public RemoteSubagentRun(
             IAgentExecutionRouter router,
@@ -461,22 +442,14 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
             AgentBackendKind? backend,
             int childDepth)
         {
-            _router = router;
-            _childDepth = childDepth;
             ParentId = request.Parent.Id;
             Id = SessionId.Create($"remote-{Guid.NewGuid():N}");
-            _ownAbort = new CancellationTokenSource();
-            if (!request.Background)
-            {
-                _parentRegistration = request.Signal.Register(() =>
-                {
-                    _cancelled = true;
-                    _ownAbort.Cancel();
-                    if (_handle is { } handle)
-                        _ = BestEffortCancelAsync(handle);
-                });
-            }
-            Result = DriveAsync(request, targetId, backend);
+            _session = new RemoteAgentExecutionSession(
+                router,
+                request.Signal,
+                bindParentSignal: !request.Background,
+                cancelOnDispose: false);
+            Result = DriveAsync(request, targetId, backend, childDepth);
         }
 
         public SessionId ParentId { get; }
@@ -484,30 +457,17 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         public IAgent? LocalAgent => null;
         public Task<SubagentResult> Result { get; }
 
-        public void Cancel()
-        {
-            _cancelled = true;
-            _ownAbort.Cancel();
-            if (_handle is { } handle)
-                _ = BestEffortCancelAsync(handle);
-        }
+        public void Cancel() => _session.Cancel();
 
-        public async Task SendSteerAsync(string message)
-        {
-            try
-            {
-                var handle = await _handleReady.Task.WaitAsync(_ownAbort.Token).ConfigureAwait(false);
-                await handle.SendAsync(message, AgentMessageIntent.Steer, cancellationToken: _ownAbort.Token).ConfigureAwait(false);
-            }
-            catch (Exception)
-            {
-            }
-        }
+        public Task SendSteerAsync(string message) => _session.SendSteerAsync(message);
+
+        public Task DisposeAsync() => _session.DisposeAsync().AsTask();
 
         private async Task<SubagentResult> DriveAsync(
             SubagentStartRequest request,
             string? targetId,
-            AgentBackendKind? backend)
+            AgentBackendKind? backend,
+            int childDepth)
         {
             try
             {
@@ -523,71 +483,22 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
                         request.Parent.AgentId.Value,
                         request.Parent.Id.Value),
                     AgentPreset: request.Persona,
-                    DelegationDepth: _childDepth,
+                    DelegationDepth: childDepth,
                     EnforceDelegationDepth: request.MaxDepth is not null,
                     AgentOptions: request.AgentOptions);
-                var handle = await _router.DispatchAsync(dispatch, _ownAbort.Token).ConfigureAwait(false);
-                _handle = handle;
-                _handleReady.TrySetResult(handle);
-                if (_cancelled || _ownAbort.IsCancellationRequested)
-                {
-                    await BestEffortCancelAsync(handle).ConfigureAwait(false);
-                    return AbortedResult();
-                }
-
-                using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(_ownAbort.Token);
-                waitCts.CancelAfter(TimeSpan.FromMinutes(30));
-                var snapshot = await handle.WaitForCompletionAsync(waitCts.Token).ConfigureAwait(false);
-
-                if (_cancelled)
-                {
-                    await BestEffortCancelAsync(handle).ConfigureAwait(false);
-                    return AbortedResult();
-                }
-                if (!snapshot.Completed)
-                {
-                    return new SubagentResult
-                    {
-                        Output = [],
-                        StopReason = SubagentStopReason.Error,
-                        Diagnostic = "remote agent did not complete",
-                    };
-                }
-                if (snapshot.Outcome == AgentExecutionOutcome.Cancelled)
-                {
-                    return new SubagentResult
-                    {
-                        Output = [],
-                        StopReason = SubagentStopReason.Aborted,
-                        Diagnostic = snapshot.Error,
-                    };
-                }
-                if (snapshot.Outcome == AgentExecutionOutcome.Failed || snapshot.Error is { Length: > 0 })
-                {
-                    return new SubagentResult
-                    {
-                        Output = snapshot.Output is { Length: > 0 } partial ? [new TextBlock(partial)] : [],
-                        StopReason = SubagentStopReason.Error,
-                        Diagnostic = snapshot.Error ?? "remote agent failed",
-                    };
-                }
-                var text = snapshot.Output ?? "";
+                var snapshot = await _session.DispatchAndWaitAsync(dispatch).ConfigureAwait(false);
+                return ToSubagentResult(snapshot);
+            }
+            catch (OperationCanceledException) when (_session.IsCancellationRequested)
+            {
                 return new SubagentResult
                 {
-                    Output = text.Length > 0 ? [new TextBlock(text)] : [],
-                    StopReason = SubagentStopReason.Completed,
+                    Output = [],
+                    StopReason = SubagentStopReason.Aborted,
                 };
-            }
-            catch (OperationCanceledException) when (_cancelled || _ownAbort.IsCancellationRequested)
-            {
-                _handleReady.TrySetCanceled();
-                if (_handle is { } handle)
-                    await BestEffortCancelAsync(handle).ConfigureAwait(false);
-                return AbortedResult();
             }
             catch (Exception error)
             {
-                _handleReady.TrySetCanceled();
                 return new SubagentResult
                 {
                     Output = [],
@@ -597,31 +508,41 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
             }
         }
 
-        private static SubagentResult AbortedResult() => new()
+        private static SubagentResult ToSubagentResult(AgentExecutionSnapshot snapshot)
         {
-            Output = [],
-            StopReason = SubagentStopReason.Aborted,
-        };
-
-        private static async Task BestEffortCancelAsync(IAgentExecutionHandle handle)
-        {
-            try
+            if (!snapshot.Completed)
             {
-                await handle.CancelAsync(CancellationToken.None).ConfigureAwait(false);
+                return new SubagentResult
+                {
+                    Output = [],
+                    StopReason = SubagentStopReason.Error,
+                    Diagnostic = "remote agent did not complete",
+                };
             }
-            catch (Exception)
+            if (snapshot.Outcome == AgentExecutionOutcome.Cancelled)
             {
+                return new SubagentResult
+                {
+                    Output = [],
+                    StopReason = SubagentStopReason.Aborted,
+                    Diagnostic = snapshot.Error,
+                };
             }
-        }
-
-        public async Task DisposeAsync()
-        {
-            _cancelled = true;
-            await _ownAbort.CancelAsync().ConfigureAwait(false);
-            await _parentRegistration.DisposeAsync().ConfigureAwait(false);
-            if (_handle is { } handle)
-                await handle.DisposeAsync().ConfigureAwait(false);
-            _ownAbort.Dispose();
+            if (snapshot.Outcome == AgentExecutionOutcome.Failed || snapshot.Error is { Length: > 0 })
+            {
+                return new SubagentResult
+                {
+                    Output = snapshot.Output is { Length: > 0 } partial ? [new TextBlock(partial)] : [],
+                    StopReason = SubagentStopReason.Error,
+                    Diagnostic = snapshot.Error ?? "remote agent failed",
+                };
+            }
+            var text = snapshot.Output ?? "";
+            return new SubagentResult
+            {
+                Output = text.Length > 0 ? [new TextBlock(text)] : [],
+                StopReason = SubagentStopReason.Completed,
+            };
         }
     }
 

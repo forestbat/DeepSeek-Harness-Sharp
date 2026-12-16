@@ -42,7 +42,8 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
         cancellationToken.ThrowIfCancellationRequested();
 
         var agent = await ResolveOrCreateAgentAsync(request, cancellationToken).ConfigureAwait(false);
-        var handle = new LocalAgentExecutionHandle(ctx, agent);
+        var waitTimeout = request.WaitTimeout ?? AgentExecutionHandlePolling.DefaultWaitTimeout;
+        var handle = new LocalAgentExecutionHandle(ctx, agent, waitTimeout);
 
         if (request.Prompt is { Length: > 0 } prompt)
         {
@@ -51,9 +52,9 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
             {
                 try
                 {
-                    await agent.WhenIdle().WaitAsync(cancellationToken).ConfigureAwait(false);
+                    await agent.WhenIdle().WaitAsync(waitTimeout, cancellationToken).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
                     try
                     {
@@ -86,12 +87,12 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
 
         var manager = ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, false);
         if (AgentTargetResolver.ResolveLiveAgent(ctx, agentId) is { } live)
-            return new LocalAgentExecutionHandle(ctx, live);
+            return new LocalAgentExecutionHandle(ctx, live, AgentExecutionHandlePolling.DefaultWaitTimeout);
 
         if (manager?.Get(agentId) is { BackendKind: AgentBackendKind.Local, State: not AgentLifecycleState.Disposed })
         {
             var woken = await manager.WakeAsync(agentId, cancellationToken).ConfigureAwait(false);
-            return new LocalAgentExecutionHandle(ctx, woken);
+            return new LocalAgentExecutionHandle(ctx, woken, AgentExecutionHandlePolling.DefaultWaitTimeout);
         }
 
         return null;
@@ -102,7 +103,6 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
         var agents = ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false)
             ?? throw new InvalidOperationException("local execution backend requires the agents service");
         var manager = ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, false);
-        var persistence = ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false);
 
         if (request.AgentId is { } explicitId)
         {
@@ -113,9 +113,7 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
                 if (manager.Get(explicitId) is null)
                 {
                     return await CreateAndWakeManagedAsync(
-                        agents,
                         manager,
-                        persistence,
                         explicitId,
                         request.Name ?? explicitId.Value,
                         request,
@@ -139,9 +137,7 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
         {
             var generatedName = request.Name ?? $"agent-{Guid.NewGuid():N}"[..14];
             return await CreateAndWakeManagedAsync(
-                agents,
                 manager,
-                persistence,
                 AgentId.New(),
                 generatedName,
                 request,
@@ -160,9 +156,7 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
     }
 
     private static async Task<IAgent> CreateAndWakeManagedAsync(
-        AgentRegistry agents,
         IPersistentAgentManager manager,
-        ISessionPersistence? persistence,
         AgentId agentId,
         string name,
         AgentDispatchRequest request,
@@ -176,45 +170,13 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
             Cwd: request.Cwd,
             Options: request.AgentOptions,
             AgentPreset: request.AgentPreset,
-            Metadata: request.Metadata);
-        if (manager is PersistentAgentManager concrete)
-            return await concrete.CreateAndWakeAsync(registration, request.DelegationDepth, cancellationToken).ConfigureAwait(false);
-
-        if (ShouldPrecreateWithDepth(request, agents, persistence))
-        {
-            var created = await agents.Create(
-                new CreateAgentOptions(
-                    SessionId: request.SessionId,
-                    Cwd: request.Cwd,
-                    AgentOptions: request.AgentOptions,
-                    AgentPreset: request.AgentPreset,
-                    AgentId: agentId,
-                    DelegationDepth: request.DelegationDepth),
-                cancellationToken).ConfigureAwait(false);
-            try
-            {
-                await manager.CreateAsync(registration with { InitialSessionId = created.Agent.Id }, cancellationToken).ConfigureAwait(false);
-            }
-            catch
-            {
-                created.Dispose.Dispose();
-                throw;
-            }
-            return await manager.WakeAsync(created.Agent.AgentId, cancellationToken).ConfigureAwait(false);
-        }
-
+            Metadata: request.Metadata,
+            DelegationDepth: request.DelegationDepth);
         await manager.CreateAsync(registration, cancellationToken).ConfigureAwait(false);
         return await manager.WakeAsync(agentId, cancellationToken).ConfigureAwait(false);
     }
 
-    private static bool ShouldPrecreateWithDepth(
-        AgentDispatchRequest request,
-        AgentRegistry agents,
-        ISessionPersistence? persistence)
-        => request.DelegationDepth is not null
-            && (request.SessionId is not { } sid || (agents.Get(sid) is null && persistence?.Stat(sid) is null));
-
-    private sealed class LocalAgentExecutionHandle(Context ctx, IAgent agent) : IAgentExecutionHandle
+    private sealed class LocalAgentExecutionHandle(Context ctx, IAgent agent, TimeSpan waitTimeout) : IAgentExecutionHandle
     {
         private readonly Lock _turnGate = new();
         private long? _submittedSinceSeq;
@@ -266,7 +228,9 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
                         intent,
                         message,
                         targetSessionId: agent.Id);
-                    await bus.SendAsync(envelope, cancellationToken).ConfigureAwait(false);
+                    var delivery = await bus.SendAsync(envelope, cancellationToken).ConfigureAwait(false);
+                    if (delivery.Status == AgentDeliveryStatus.Rejected)
+                        throw new InvalidOperationException(delivery.Reason ?? "agent message delivery was rejected");
                 }
                 else
                 {
@@ -326,7 +290,7 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
 
         public async Task<AgentExecutionSnapshot> WaitForCompletionAsync(CancellationToken cancellationToken = default)
         {
-            await agent.WhenIdle().WaitAsync(AgentExecutionHandlePolling.DefaultWaitTimeout, cancellationToken).ConfigureAwait(false);
+            await agent.WhenIdle().WaitAsync(waitTimeout, cancellationToken).ConfigureAwait(false);
             return await GetStatusAsync(cancellationToken).ConfigureAwait(false);
         }
 

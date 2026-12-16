@@ -48,6 +48,7 @@ public sealed record SessionToolSettings
 {
     public const int DefaultConnectWaitSeconds = 20;
     public const int DefaultListLimit = 40;
+    public static readonly TimeSpan DefaultConnectWait = TimeSpan.FromSeconds(DefaultConnectWaitSeconds);
 
     public int ConnectWaitSeconds { get; init; } = DefaultConnectWaitSeconds;
 

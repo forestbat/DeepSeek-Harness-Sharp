@@ -18,7 +18,11 @@ public sealed class AgentExecutionRouter : Service, IAgentExecutionRouter
     {
         ArgumentNullException.ThrowIfNull(backend);
         lock (_gate)
+        {
+            if (_backends.Any(existing => existing.Kind == backend.Kind))
+                throw new InvalidOperationException($"execution backend for kind \"{backend.Kind}\" is already registered");
             _backends.Add(backend);
+        }
         return new CallbackDisposable(() =>
         {
             lock (_gate)
@@ -42,9 +46,8 @@ public sealed class AgentExecutionRouter : Service, IAgentExecutionRouter
     {
         ArgumentNullException.ThrowIfNull(request);
         var backends = SnapshotBackends();
-        for (var index = backends.Count - 1; index >= 0; index--)
+        foreach (var backend in backends)
         {
-            var backend = backends[index];
             if (request.PreferredBackend is { } preferred && backend.Kind != preferred)
                 continue;
             if (backend.CanHandle(request))
@@ -60,9 +63,8 @@ public sealed class AgentExecutionRouter : Service, IAgentExecutionRouter
         CancellationToken cancellationToken = default)
     {
         var backends = SnapshotBackends();
-        for (var index = backends.Count - 1; index >= 0; index--)
+        foreach (var backend in backends)
         {
-            var backend = backends[index];
             if (preferredBackend is { } preferred && backend.Kind != preferred)
                 continue;
             if (await backend.AttachAsync(agentId, targetId, cancellationToken).ConfigureAwait(false) is { } handle)

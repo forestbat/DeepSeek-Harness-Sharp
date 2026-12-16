@@ -35,69 +35,6 @@ namespace Dsh.Tests;
 
 public sealed class AgentExecutionOrchestrationTests
 {
-    private sealed class TestRouter : IAgentExecutionRouter
-    {
-        private readonly List<IAgentExecutionBackend> _backends = [];
-        private readonly Lock _sync = new();
-
-        public IDisposable RegisterBackend(IAgentExecutionBackend backend)
-        {
-            lock (_sync)
-                _backends.Add(backend);
-            return new RemoveAction(() =>
-            {
-                lock (_sync)
-                    _backends.Remove(backend);
-            });
-        }
-
-        public async Task<IReadOnlyList<RemoteExecutionTarget>> ListTargetsAsync(CancellationToken cancellationToken = default)
-        {
-            IAgentExecutionBackend[] snapshot;
-            lock (_sync)
-                snapshot = [.. _backends];
-            var all = new List<RemoteExecutionTarget>();
-            foreach (var backend in snapshot)
-                all.AddRange(await backend.ListTargetsAsync(cancellationToken));
-            return all;
-        }
-
-        public Task<IAgentExecutionHandle> DispatchAsync(AgentDispatchRequest request, CancellationToken cancellationToken = default)
-        {
-            IAgentExecutionBackend? match;
-            lock (_sync)
-                match = _backends.FirstOrDefault(backend => backend.CanHandle(request));
-            return match is null
-                ? throw new InvalidOperationException($"No execution backend matched target={request.TargetId} backend={request.PreferredBackend}.")
-                : match.DispatchAsync(request, cancellationToken);
-        }
-
-        public async Task<IAgentExecutionHandle?> AttachAsync(
-            AgentId agentId,
-            AgentBackendKind? preferredBackend = null,
-            string? targetId = null,
-            CancellationToken cancellationToken = default)
-        {
-            IAgentExecutionBackend[] snapshot;
-            lock (_sync)
-                snapshot = [.. _backends];
-            foreach (var backend in snapshot)
-            {
-                if (preferredBackend is { } kind && backend.Kind != kind)
-                    continue;
-                var handle = await backend.AttachAsync(agentId, targetId, cancellationToken);
-                if (handle is not null)
-                    return handle;
-            }
-            return null;
-        }
-
-        private sealed class RemoveAction(Action remove) : IDisposable
-        {
-            public void Dispose() => remove();
-        }
-    }
-
     private sealed class TestMessageBus(Context ctx, IPersistentAgentManager? persistent = null) : IAgentMessageBus
     {
         private readonly ConcurrentDictionary<AgentId, List<AgentEnvelope>> _offline = new();
@@ -214,6 +151,7 @@ public sealed class AgentExecutionOrchestrationTests
                 Version = SessionHeader.SessionFormatVersion,
                 Id = sessionId,
                 AgentId = agentId,
+                DelegationDepth = registration.DelegationDepth ?? 0,
                 CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                 Cwd = registration.Cwd,
                 IsSeeded = false,
@@ -284,18 +222,6 @@ public sealed class AgentExecutionOrchestrationTests
             => throw new NotSupportedException();
 
         public Task<bool> DeleteAsync(AgentId id, CancellationToken cancellationToken = default) => Task.FromResult(false);
-
-        public async Task<AgentExecutionSnapshot> SpawnAsync(
-            AgentProfileRegistration registration,
-            string? prompt = null,
-            bool waitForCompletion = false,
-            MessagePrincipal? sender = null,
-            int? delegationDepth = null,
-            CancellationToken cancellationToken = default)
-        {
-            var created = await CreateAsync(registration, cancellationToken);
-            return new AgentExecutionSnapshot(created.AgentId, created.ActiveSessionId, created.BackendKind, LocalAgentExecutionBackend.LocalTargetId, created.State, Completed: true);
-        }
     }
 
     private sealed class ScriptedAdapter : LlmAdapter
@@ -509,6 +435,16 @@ public sealed class AgentExecutionOrchestrationTests
                 list.Count));
         }
 
+        public Task<RemoteSessionSnapshot> GetSessionSnapshotFromAsync(string sessionId, long fromEvent, CancellationToken cancellationToken = default)
+        {
+            var list = _events[sessionId];
+            var sliced = list.Where(ev => ev.Seq >= fromEvent).ToList();
+            return Task.FromResult(new RemoteSessionSnapshot(
+                new SessionHeader { Version = 0, Id = SessionId.Create(sessionId), CreatedAt = 0, IsSeeded = false },
+                sliced,
+                list.Count));
+        }
+
         public async IAsyncEnumerable<RemoteSessionEvent> SubscribeAsync(
             string sessionId,
             long fromSeq,
@@ -635,17 +571,18 @@ public sealed class AgentExecutionOrchestrationTests
         {
             ["reviewer"] = new() { Url = a2aHost.Endpoint },
         };
-        var a2aBackend = new A2aAgentExecutionBackend(remotes);
+        using var a2aBackend = new A2aAgentExecutionBackend(remotes);
         var acpBackend = new MockExecutionBackend(
             AgentBackendKind.Acp,
             new RemoteExecutionTarget("acp:codex", AgentBackendKind.Acp, "Codex"));
 
-        var router = new TestRouter();
+        var router = new AgentExecutionRouter(new Context());
         using var r1 = router.RegisterBackend(fleetBackend);
         using var r2 = router.RegisterBackend(a2aBackend);
         using var r3 = router.RegisterBackend(acpBackend);
 
         var targets = await router.ListTargetsAsync(ct);
+        Assert.Contains(targets, t => t.TargetId == LocalAgentExecutionBackend.LocalTargetId && t.Kind == AgentBackendKind.Local);
         Assert.Contains(targets, t => t.TargetId == "fleet:gpu-box" && t.Kind == AgentBackendKind.Fleet);
         Assert.Contains(targets, t => t.TargetId == "a2a:reviewer" && t.Kind == AgentBackendKind.A2a);
         Assert.Contains(targets, t => t.TargetId == "acp:codex" && t.Kind == AgentBackendKind.Acp);
@@ -760,10 +697,10 @@ public sealed class AgentExecutionOrchestrationTests
     }
 
     [Fact]
-    public async Task DshAgentHandler_InjectsIntoExistingLiveAndSuspendedSessions_WithExternalAgentTrust()
+    public async Task DshAgentHandler_SupportsContinuationOnServerAssignedContext_WithExternalAgentTrust()
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var llmServer = await MockLlmServer.StartAsync("live-reply", "woken-reply", "fresh-reply");
+        await using var llmServer = await MockLlmServer.StartAsync("first-reply", "continued-reply");
         var ctx = CreateLlmContext(llmServer.BaseUrl);
         var agents = ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
         var persistent = new TestPersistentManager(ctx);
@@ -771,57 +708,13 @@ public sealed class AgentExecutionOrchestrationTests
         var bus = new TestMessageBus(ctx, persistent);
         ctx.Provide(IAgentMessageBus.ServiceName, bus);
 
-        var liveHandle = await agents.Create(new CreateAgentOptions(
-            SessionId.Create("existing-live-session"),
-            null,
-            new AgentOptions("test-provider", "test-model")), ct);
-        var suspendedProfile = await persistent.CreateAsync(new AgentProfileRegistration(
-            "sleeper",
-            AgentId: AgentId.Create("agent-suspended-1"),
-            Options: new AgentOptions("test-provider", "test-model")), ct);
-
         using var handler = new DshAgentHandler(ctx, "test-provider", "test-model");
-        using var exposedLive = handler.ExposeSession(liveHandle.Agent.Id);
-        using var exposedSuspended = handler.ExposeAgent(suspendedProfile.AgentId);
         using var host = new A2aHost(handler, new A2aHostOptions());
         host.Start();
         using var client = new A2AClient(new Uri(host.Endpoint));
 
-        // 1. Inject into existing live session without stopping or recreating it.
+        // 1. Omitted contextId creates a new server-assigned A2A session with ExternalAgent trust.
         var r1 = await client.SendMessageAsync(new SendMessageRequest
-        {
-            Message = new A2AMessage
-            {
-                MessageId = Guid.NewGuid().ToString("N"),
-                ContextId = liveHandle.Agent.Id.Value,
-                Role = A2ARole.User,
-                Parts = [A2APart.FromText("ping existing")],
-            },
-        }, ct);
-        Assert.Equal(TaskState.Completed, r1.Task!.Status.State);
-        Assert.Equal("live-reply", r1.Task.Status.Message!.Parts[0].Text);
-        Assert.Same(liveHandle.Agent, agents.Get(liveHandle.Agent.Id));
-        var firstEnvelope = bus.DeliveredEnvelopes[0];
-        Assert.Equal(PrincipalKind.Agent, firstEnvelope.Sender.Kind);
-        Assert.Equal(MessageTrustLevel.ExternalAgent, firstEnvelope.TrustLevel);
-        Assert.Equal(AgentMessageIntent.Task, firstEnvelope.Intent);
-
-        // 2. Inject into suspended persistent agent via AgentId contextId -> wakes and delivers.
-        var r2 = await client.SendMessageAsync(new SendMessageRequest
-        {
-            Message = new A2AMessage
-            {
-                MessageId = Guid.NewGuid().ToString("N"),
-                ContextId = suspendedProfile.AgentId.Value,
-                Role = A2ARole.User,
-                Parts = [A2APart.FromText("wake sleeper")],
-            },
-        }, ct);
-        Assert.Equal(TaskState.Completed, r2.Task!.Status.State);
-        Assert.Equal("woken-reply", r2.Task.Status.Message!.Parts[0].Text);
-
-        // 3. Omitted contextId creates a new server-assigned A2A session.
-        var r3 = await client.SendMessageAsync(new SendMessageRequest
         {
             Message = new A2AMessage
             {
@@ -830,17 +723,37 @@ public sealed class AgentExecutionOrchestrationTests
                 Parts = [A2APart.FromText("hello new")],
             },
         }, ct);
-        Assert.Equal(TaskState.Completed, r3.Task!.Status.State);
-        Assert.Equal("fresh-reply", r3.Task.Status.Message!.Parts[0].Text);
-        Assert.False(string.IsNullOrWhiteSpace(r3.Task.ContextId));
-        Assert.NotNull(agents.Get(SessionId.Create(r3.Task.ContextId)));
+        Assert.Equal(TaskState.Completed, r1.Task!.Status.State);
+        Assert.Equal("first-reply", r1.Task.Status.Message!.Parts[0].Text);
+        Assert.False(string.IsNullOrWhiteSpace(r1.Task.ContextId));
+        var createdAgent = agents.Get(SessionId.Create(r1.Task.ContextId));
+        Assert.NotNull(createdAgent);
+        var firstEnvelope = bus.DeliveredEnvelopes[0];
+        Assert.Equal(PrincipalKind.Agent, firstEnvelope.Sender.Kind);
+        Assert.Equal(MessageTrustLevel.ExternalAgent, firstEnvelope.TrustLevel);
+        Assert.Equal(AgentMessageIntent.Task, firstEnvelope.Intent);
+
+        // 2. Subsequent message with server-assigned contextId continues on the same live agent.
+        var r2 = await client.SendMessageAsync(new SendMessageRequest
+        {
+            Message = new A2AMessage
+            {
+                MessageId = Guid.NewGuid().ToString("N"),
+                ContextId = r1.Task.ContextId,
+                Role = A2ARole.User,
+                Parts = [A2APart.FromText("follow up")],
+            },
+        }, ct);
+        Assert.Equal(TaskState.Completed, r2.Task!.Status.State);
+        Assert.Equal("continued-reply", r2.Task.Status.Message!.Parts[0].Text);
+        Assert.Same(createdAgent, agents.Get(SessionId.Create(r1.Task.ContextId)));
     }
 
     [Fact]
-    public async Task DshAgentHandler_RejectsUnknownOrUnexposedContextIdAndCrossClientOwnership()
+    public async Task DshAgentHandler_RejectsUnknownAndProactiveContinuationContextId()
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var llmServer = await MockLlmServer.StartAsync("alice-ok", "created-ok");
+        await using var llmServer = await MockLlmServer.StartAsync("unused");
         var ctx = CreateLlmContext(llmServer.BaseUrl);
         var agents = ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
         var persistent = new TestPersistentManager(ctx);
@@ -848,17 +761,16 @@ public sealed class AgentExecutionOrchestrationTests
         var bus = new TestMessageBus(ctx, persistent);
         ctx.Provide(IAgentMessageBus.ServiceName, bus);
 
-        var unexposedHandle = await agents.Create(new CreateAgentOptions(
-            SessionId.Create("unexposed-live-session"),
+        var internalLive = await agents.Create(new CreateAgentOptions(
+            SessionId.Create("internal-live-session"),
             null,
             new AgentOptions("test-provider", "test-model")), ct);
-        var aliceHandle = await agents.Create(new CreateAgentOptions(
-            SessionId.Create("alice-owned-session"),
-            null,
-            new AgentOptions("test-provider", "test-model")), ct);
+        var internalProfile = await persistent.CreateAsync(new AgentProfileRegistration(
+            "internal-sleeper",
+            AgentId: AgentId.Create("agent-internal-1"),
+            Options: new AgentOptions("test-provider", "test-model")), ct);
 
         using var handler = new DshAgentHandler(ctx, "test-provider", "test-model");
-        using var aliceExposure = handler.ExposeSession(aliceHandle.Agent.Id, ownerClientId: "alice");
         using var host = new A2aHost(handler, new A2aHostOptions());
         host.Start();
         using var client = new A2AClient(new Uri(host.Endpoint));
@@ -875,84 +787,52 @@ public sealed class AgentExecutionOrchestrationTests
         }, ct));
         Assert.Equal(A2AErrorCode.InvalidParams, unknownErr.ErrorCode);
 
-        var unexposedErr = await Assert.ThrowsAsync<A2AException>(() => client.SendMessageAsync(new SendMessageRequest
+        // Internal AgentRegistry sessions and PersistentAgentManager profiles cannot be hijacked by client-supplied contextId.
+        var hijackLiveErr = await Assert.ThrowsAsync<A2AException>(() => client.SendMessageAsync(new SendMessageRequest
         {
             Message = new A2AMessage
             {
                 MessageId = Guid.NewGuid().ToString("N"),
-                ContextId = unexposedHandle.Agent.Id.Value,
+                ContextId = internalLive.Agent.Id.Value,
                 Role = A2ARole.User,
                 Parts = [A2APart.FromText("hi")],
             },
         }, ct));
-        Assert.Equal(A2AErrorCode.InvalidParams, unexposedErr.ErrorCode);
+        Assert.Equal(A2AErrorCode.InvalidParams, hijackLiveErr.ErrorCode);
 
-        var bobErr = await Assert.ThrowsAsync<A2AException>(() => client.SendMessageAsync(new SendMessageRequest
+        var hijackProfileErr = await Assert.ThrowsAsync<A2AException>(() => client.SendMessageAsync(new SendMessageRequest
         {
             Message = new A2AMessage
             {
                 MessageId = Guid.NewGuid().ToString("N"),
-                ContextId = aliceHandle.Agent.Id.Value,
+                ContextId = internalProfile.AgentId.Value,
                 Role = A2ARole.User,
                 Parts = [A2APart.FromText("hi")],
-                Metadata = new Dictionary<string, JsonElement>
-                {
-                    ["clientId"] = JsonSerializer.SerializeToElement("bob"),
-                },
             },
         }, ct));
-        Assert.Equal(A2AErrorCode.InvalidParams, bobErr.ErrorCode);
+        Assert.Equal(A2AErrorCode.InvalidParams, hijackProfileErr.ErrorCode);
 
-        var aliceOk = await client.SendMessageAsync(new SendMessageRequest
+        // Proactive continuation without IncomingMessage must reject unknown contextId with InvalidParams, not throw on RequestContext.Message.
+        var proactiveContext = new global::A2A.RequestContext
         {
-            Message = new A2AMessage
+            Message = null!,
+            StreamingResponse = false,
+            TaskId = "task-proactive-unknown",
+            ContextId = "unknown-proactive-ctx",
+            Task = new global::A2A.AgentTask
             {
-                MessageId = Guid.NewGuid().ToString("N"),
-                ContextId = aliceHandle.Agent.Id.Value,
-                Role = A2ARole.User,
-                Parts = [A2APart.FromText("hi")],
-                Metadata = new Dictionary<string, JsonElement>
-                {
-                    ["clientId"] = JsonSerializer.SerializeToElement("alice"),
-                },
+                Id = "task-proactive-unknown",
+                ContextId = "unknown-proactive-ctx",
             },
-        }, ct);
-        Assert.Equal(TaskState.Completed, aliceOk.Task!.Status.State);
-
-        var createdByAlice = await client.SendMessageAsync(new SendMessageRequest
-        {
-            Message = new A2AMessage
-            {
-                MessageId = Guid.NewGuid().ToString("N"),
-                Role = A2ARole.User,
-                Parts = [A2APart.FromText("start owned")],
-                Metadata = new Dictionary<string, JsonElement>
-                {
-                    ["clientId"] = JsonSerializer.SerializeToElement("alice"),
-                },
-            },
-        }, ct);
-        Assert.Equal(TaskState.Completed, createdByAlice.Task!.Status.State);
-
-        var hijackErr = await Assert.ThrowsAsync<A2AException>(() => client.SendMessageAsync(new SendMessageRequest
-        {
-            Message = new A2AMessage
-            {
-                MessageId = Guid.NewGuid().ToString("N"),
-                ContextId = createdByAlice.Task.ContextId,
-                Role = A2ARole.User,
-                Parts = [A2APart.FromText("hijack")],
-                Metadata = new Dictionary<string, JsonElement>
-                {
-                    ["clientId"] = JsonSerializer.SerializeToElement("bob"),
-                },
-            },
-        }, ct));
-        Assert.Equal(A2AErrorCode.InvalidParams, hijackErr.ErrorCode);
+            ClientProvidedContextId = true,
+        };
+        var proactiveErr = await Assert.ThrowsAsync<A2AException>(() =>
+            handler.ExecuteAsync(proactiveContext, new global::A2A.AgentEventQueue(), ct));
+        Assert.Equal(A2AErrorCode.InvalidParams, proactiveErr.ErrorCode);
     }
 
     [Fact]
-    public async Task Subagent_SupportsParentMessaging_PeerMessaging_AndRemoteTargetDispatch()
+    public async Task Subagent_SupportsParentMessaging_RejectsPeerSendMessage_AndRoutesRemoteTargetDispatch()
     {
         var ct = TestContext.Current.CancellationToken;
         var ctx = new Context();
@@ -964,21 +844,22 @@ public sealed class AgentExecutionOrchestrationTests
         _ = new AgentLoop(ctx);
         var subagents = new SubagentRuntime(ctx);
         using var spawnReg = SubagentInProcessProviders.RegisterSpawn(ctx);
+        using var forkReg = SubagentInProcessProviders.RegisterFork(ctx);
         using var controlReg = SubagentControlTools.Apply(ctx);
         using var subagentToolReg = SubagentTool.Apply(ctx, new SubagentToolConfig { Provider = "spawn" });
+        using var forkToolReg = SubagentTool.Apply(ctx, new SubagentToolConfig { Provider = "fork", ToolName = "fork_subagent" });
 
         llm.RegisterAdapter(["test-provider"], new ScriptedAdapter("test-provider",
         [
             _ => TextAnswer("parent-got-msg"),
-            _ => TextAnswer("peer-got-msg"),
+            _ => TextAnswer("parent-got-bus-msg"),
         ]));
 
-        var router = new TestRouter();
+        var router = new AgentExecutionRouter(ctx);
         var remoteMock = new MockExecutionBackend(
             AgentBackendKind.Fleet,
             new RemoteExecutionTarget("fleet:worker-1", AgentBackendKind.Fleet, "worker-1"));
         using var routerBackend = router.RegisterBackend(remoteMock);
-        ctx.Provide(IAgentExecutionRouter.ServiceName, router);
 
         var parentHandle = await agents.Create(new CreateAgentOptions(
             SessionId.Create("subagent-parent-1"),
@@ -1017,23 +898,26 @@ public sealed class AgentExecutionOrchestrationTests
         Assert.True(directSuccess.Value.GetProperty("delivered").GetBoolean());
         await parentHandle.Agent.WhenIdle();
 
-        // Now attach IAgentMessageBus and test both target:"parent" and peer-to-peer messaging.
+        // Now attach IAgentMessageBus and test target:"parent" plus rejection of peer routing via send_message.
         var bus = new TestMessageBus(ctx);
         ctx.Provide(IAgentMessageBus.ServiceName, bus);
 
         var busParentResult = await ExecuteTool(tools, childAgent, SubagentControlTools.SendMessageToolName,
             new JsonObject { ["target"] = "parent", ["content"] = "bus hello parent" }, ct);
         Assert.True(Assert.IsType<ToolExecutionResult.Success>(busParentResult).Value.GetProperty("delivered").GetBoolean());
-
-        var peerResult = await ExecuteTool(tools, childAgent, SubagentControlTools.SendMessageToolName,
-            new JsonObject { ["target"] = peerHandle.Agent.Id.Value, ["content"] = "hello peer" }, ct);
-        Assert.True(Assert.IsType<ToolExecutionResult.Success>(peerResult).Value.GetProperty("delivered").GetBoolean());
-        await peerHandle.Agent.WhenIdle();
-
-        Assert.Equal(2, bus.DeliveredEnvelopes.Count);
+        Assert.Single(bus.DeliveredEnvelopes);
         Assert.Equal(parentHandle.Agent.AgentId, bus.DeliveredEnvelopes[0].TargetAgentId);
-        Assert.Equal(peerHandle.Agent.AgentId, bus.DeliveredEnvelopes[1].TargetAgentId);
-        Assert.Equal(MessageTrustLevel.TrustedPeerAgent, bus.DeliveredEnvelopes[1].TrustLevel);
+
+        var peerRejectedTool = await ExecuteTool(tools, childAgent, SubagentControlTools.SendMessageToolName,
+            new JsonObject { ["target"] = peerHandle.Agent.Id.Value, ["content"] = "hello peer" }, ct);
+        Assert.True(peerRejectedTool.IsError);
+        await Assert.ThrowsAsync<SubagentException>(() => subagents.SendMessageAsync(
+            childAgent,
+            peerHandle.Agent.Id.Value,
+            null,
+            [new TextBlock("hello peer")],
+            AgentMessageIntent.Task,
+            ct));
 
         // Remote target via SubagentTool routes through IAgentExecutionRouter.
         var remoteDelegation = await ExecuteTool(tools, parentHandle.Agent, SubagentTool.DefaultToolName,
@@ -1047,6 +931,124 @@ public sealed class AgentExecutionOrchestrationTests
         Assert.Equal("foreground", remoteSuccess.Value.GetProperty("kind").GetString());
         Assert.Contains("mock:analyze remote logs", remoteSuccess.Value.GetProperty("output")[0].GetProperty("text").GetString());
         Assert.Single(remoteMock.Dispatches);
+
+        // Fork provider on remote target and model overrides on A2A/ACP fail preflight cleanly.
+        var forkRemoteError = await ExecuteTool(tools, parentHandle.Agent, "fork_subagent",
+            new JsonObject
+            {
+                ["description"] = "invalid remote fork",
+                ["prompt"] = "cannot run remotely",
+                ["target"] = "fleet:worker-1",
+            }, ct);
+        Assert.True(forkRemoteError.IsError);
+
+        var a2aOverrideError = await ExecuteTool(tools, parentHandle.Agent, SubagentTool.DefaultToolName,
+            new JsonObject
+            {
+                ["description"] = "invalid model override",
+                ["prompt"] = "fail",
+                ["target"] = "a2a:peer",
+                ["provider"] = "test-provider",
+                ["model"] = "test-model",
+            }, ct);
+        Assert.True(a2aOverrideError.IsError);
+    }
+
+    [Fact]
+    public void BoundedCache_AndBoundedSet_EarlyEvictionMaintainsAccurateFifoOrder()
+    {
+        var cache = new BoundedCache<string, object>(2);
+        var settled = new object();
+        var active = new object();
+        cache.Set("A", settled);
+        cache.Set("B", active);
+
+        // Early eviction via isEvictableFirst removes "A" from both dictionary and order queue.
+        cache.Set("C", settled, v => ReferenceEquals(v, settled));
+        Assert.Null(cache.TryGet("A"));
+        Assert.Same(active, cache.TryGet("B"));
+        Assert.Same(settled, cache.TryGet("C"));
+
+        // Re-inserting "A" later evicts "C" (evictable) instead of creating duplicate queue entries.
+        cache.Set("A", active, v => ReferenceEquals(v, settled));
+        Assert.Same(active, cache.TryGet("B"));
+        Assert.Same(active, cache.TryGet("A"));
+        Assert.Null(cache.TryGet("C"));
+
+        // Filling again evicts oldest ("B"), keeping re-inserted "A".
+        cache.Set("D", active);
+        Assert.Null(cache.TryGet("B"));
+        Assert.Same(active, cache.TryGet("A"));
+        Assert.Same(active, cache.TryGet("D"));
+
+        var set = new BoundedSet<string>(2);
+        Assert.True(set.Add("X"));
+        Assert.True(set.Add("Y"));
+        Assert.True(set.Remove("X"));
+        Assert.True(set.Add("X"));
+        Assert.True(set.Add("Z"));
+        Assert.False(set.Contains("Y"));
+        Assert.True(set.Contains("X"));
+        Assert.True(set.Contains("Z"));
+    }
+
+    [Fact]
+    public async Task AgentExecutionRouter_EnforcesKindUniqueness_AndDispatchesInFifoOrder()
+    {
+        var router = new AgentExecutionRouter(new Context());
+        var duplicateLocal = new MockExecutionBackend(
+            AgentBackendKind.Local,
+            new RemoteExecutionTarget("local:dup", AgentBackendKind.Local, "Duplicate Local"));
+        Assert.Throws<InvalidOperationException>(() => router.RegisterBackend(duplicateLocal));
+
+        var fleetFirst = new MockExecutionBackend(
+            AgentBackendKind.Fleet,
+            new RemoteExecutionTarget("fleet:one", AgentBackendKind.Fleet, "Fleet One"));
+        var a2aSecond = new MockExecutionBackend(
+            AgentBackendKind.A2a,
+            new RemoteExecutionTarget("a2a:two", AgentBackendKind.A2a, "A2A Two"));
+        using var rFleet = router.RegisterBackend(fleetFirst);
+        using var rA2a = router.RegisterBackend(a2aSecond);
+        Assert.Throws<InvalidOperationException>(() => router.RegisterBackend(new MockExecutionBackend(
+            AgentBackendKind.Fleet,
+            new RemoteExecutionTarget("fleet:dup", AgentBackendKind.Fleet, "Fleet Dup"))));
+
+        var targets = await router.ListTargetsAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(["local", "fleet:one", "a2a:two"], targets.Select(t => t.TargetId));
+
+        await using var handle = await router.DispatchAsync(
+            new AgentDispatchRequest(TargetId: "fleet:one", Prompt: "fifo"),
+            TestContext.Current.CancellationToken);
+        Assert.Single(fleetFirst.Dispatches);
+        Assert.Empty(a2aSecond.Dispatches);
+    }
+
+    [Fact]
+    public async Task FleetAgentExecutionBackend_BoundsUnreachableConnectAndStalledSettle()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var spec = new MachineSpec("unreachable-ssh", MachineKinds.Ssh, "198.51.100.1", 22, "dev", SshAuth.Agent);
+
+        // 1. Stalled WaitSettledAsync + hanging WaitConnectedAsync fail within short connectWait.
+        var hangingMachine = new UnreachableFleetMachine(spec, MachineConnectionState.Connecting, hangWaitConnected: true);
+        using var hangingBackend = new FleetAgentExecutionBackend(
+            new FakeMachineCatalog(spec),
+            () => new HangingSettleFleetClient(hangingMachine),
+            connectWait: TimeSpan.FromMilliseconds(150));
+
+        await Assert.ThrowsAsync<TimeoutException>(() => hangingBackend.DispatchAsync(
+            new AgentDispatchRequest(TargetId: "fleet:unreachable-ssh", Prompt: "hi"), ct));
+        Assert.Null(await hangingBackend.AttachAsync(AgentId.Create("missing"), "fleet:unreachable-ssh", ct));
+
+        // 2. Offline machine fails immediately without blocking on reconnect.
+        var offlineMachine = new UnreachableFleetMachine(spec, MachineConnectionState.Offline, hangWaitConnected: false);
+        using var offlineBackend = new FleetAgentExecutionBackend(
+            new FakeMachineCatalog(spec),
+            () => new HangingSettleFleetClient(offlineMachine),
+            connectWait: TimeSpan.FromSeconds(10));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => offlineBackend.DispatchAsync(
+            new AgentDispatchRequest(TargetId: "fleet:unreachable-ssh", Prompt: "hi"), ct));
     }
 
     [Fact]
@@ -1069,14 +1071,13 @@ public sealed class AgentExecutionOrchestrationTests
             _ => TextAnswer("local-result"),
         ]));
 
-        var router = new TestRouter();
+        var router = new AgentExecutionRouter(ctx);
         using var fleetBackendReg = router.RegisterBackend(new MockExecutionBackend(
             AgentBackendKind.Fleet,
             new RemoteExecutionTarget("fleet:gpu-node", AgentBackendKind.Fleet, "gpu-node")));
         using var a2aBackendReg = router.RegisterBackend(new MockExecutionBackend(
             AgentBackendKind.A2a,
             new RemoteExecutionTarget("a2a:reviewer", AgentBackendKind.A2a, "reviewer")));
-        ctx.Provide(IAgentExecutionRouter.ServiceName, router);
 
         var workflow = new WorkerThreadWorkflowEngine(ctx, null);
         var parentHandle = await ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!.Create(new CreateAgentOptions(
@@ -1159,4 +1160,49 @@ public sealed class AgentExecutionOrchestrationTests
             Agent = agent,
             Signal = ct,
         });
+
+    private sealed class HangingSettleFleetClient(IWorkspaceMachine machine) : IWorkspaceClient
+    {
+        public Task WhenDisposed => Task.CompletedTask;
+        public event Action? Changed { add { } remove { } }
+        public IReadOnlyList<IWorkspaceMachine> Machines { get; } = [machine];
+        public IWorkspaceMachine? Find(string name) => string.Equals(machine.Machine.Name, name, StringComparison.Ordinal) ? machine : null;
+        public void Start() { }
+        public Task WaitSettledAsync(CancellationToken cancellationToken) => Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        public IReadOnlyList<FleetMachineStatus> Statuses() => [];
+        public IReadOnlyList<FleetSession> Sessions() => [];
+        public IReadOnlyList<FleetMachineGroup> Groups() => [];
+        public IReadOnlyList<FleetPendingItem> Pending() => [];
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class UnreachableFleetMachine(MachineSpec spec, MachineConnectionState state, bool hangWaitConnected) : IWorkspaceMachine
+    {
+        public MachineSpec Machine { get; } = spec;
+        public MachineConnectionState State { get; } = state;
+        public string? Detail => "unreachable";
+        public HostInfo? Info => null;
+        public HostHelloResponse? Hello => null;
+        public IReadOnlyList<RemoteSessionSummary> Sessions => [];
+        public RemotePendingList Pending => new([], []);
+        public RemoteNotifyPage? Notifications => null;
+        public int UnreadNotifications => 0;
+        public IWorkspaceMachineNetwork Network => throw new NotSupportedException();
+        public event Action<IWorkspaceMachine>? StateChanged { add { } remove { } }
+        public event Action<IWorkspaceMachine>? SessionsChanged { add { } remove { } }
+        public event Action<IWorkspaceMachine>? SubagentsChanged { add { } remove { } }
+        public event Action<IWorkspaceMachine>? PendingChanged { add { } remove { } }
+        public event Action<IWorkspaceMachine, RemoteNotificationChange?>? NotificationsChanged { add { } remove { } }
+        public void Start() { }
+        public Task WaitSettledAsync(CancellationToken cancellationToken) => Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        public Task<WorkspaceHostLease> WaitConnectedAsync(CancellationToken cancellationToken)
+            => hangWaitConnected
+                ? Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ContinueWith<WorkspaceHostLease>(_ => throw new OperationCanceledException(cancellationToken), cancellationToken)
+                : throw new InvalidOperationException("offline");
+        public IAsyncEnumerable<RemoteSessionEvent> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+        public Task AttachPtyAsync(string ptyId, Stream input, Stream output, CancellationToken cancellationToken,
+            Func<IWorkspaceHost, CancellationToken, Task>? prepare = null) => throw new NotSupportedException();
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
 }

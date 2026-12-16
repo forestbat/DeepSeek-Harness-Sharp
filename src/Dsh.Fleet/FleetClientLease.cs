@@ -2,14 +2,18 @@ using Dsh.Workspace;
 
 namespace Dsh.Fleet;
 
-/** Shares lazy workspace client startup, settled waits, active lookups, and disposal across Fleet callers. */
-internal sealed class FleetClientLease(Func<IWorkspaceClient> connect) : IDisposable
+/// <summary>Shares lazy workspace client startup, bounded settle waits, active lookups, and disposal across Fleet callers.</summary>
+internal sealed class FleetClientLease(
+    Func<IWorkspaceClient> connect,
+    TimeSpan? defaultSettleTimeout = null) : IDisposable
 {
     private readonly Lock _gate = new();
     private readonly SemaphoreSlim _startGate = new(1, 1);
+    private readonly TimeSpan _defaultSettleTimeout = defaultSettleTimeout ?? SessionToolSettings.DefaultConnectWait;
     private IWorkspaceClient? _client;
     private bool _disposed;
 
+    /// <summary>Gets the already-started client without waiting, or <see langword="null"/> if not started.</summary>
     public IWorkspaceClient? Current
     {
         get
@@ -19,81 +23,115 @@ internal sealed class FleetClientLease(Func<IWorkspaceClient> connect) : IDispos
         }
     }
 
+    /// <summary>Throws <see cref="ObjectDisposedException"/> if this lease has been disposed.</summary>
     public void ThrowIfDisposed(object owner)
     {
         lock (_gate)
             ObjectDisposedException.ThrowIf(_disposed, owner);
     }
 
+    /// <summary>Returns the shared workspace client, starting it on first use and settling within the bounded timeout.</summary>
     public async Task<IWorkspaceClient> GetOrStartAsync(CancellationToken cancellationToken, TimeSpan? settleTimeout = null)
     {
-        IWorkspaceClient? existing;
-        lock (_gate)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            existing = _client;
-        }
+        var effectiveSettleTimeout = settleTimeout ?? _defaultSettleTimeout;
+        var existing = TryGetActiveOrThrow();
         if (existing is not null)
         {
-            await SettleAsync(existing, settleTimeout, cancellationToken).ConfigureAwait(false);
+            await SettleAsync(existing, effectiveSettleTimeout, cancellationToken).ConfigureAwait(false);
             return existing;
         }
 
-        IWorkspaceClient client;
-        await _startGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var client = await StartOrGetUnderGateAsync(cancellationToken).ConfigureAwait(false);
+        await SettleAsync(client, effectiveSettleTimeout, cancellationToken).ConfigureAwait(false);
+        return client;
+    }
+
+    private IWorkspaceClient? TryGetActiveOrThrow()
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return _client;
+        }
+    }
+
+    private async Task<IWorkspaceClient> StartOrGetUnderGateAsync(CancellationToken cancellationToken)
+    {
         try
         {
+            await _startGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            throw new ObjectDisposedException(nameof(FleetClientLease));
+        }
+
+        IWorkspaceClient? abortedStart = null;
+        try
+        {
+            if (TryGetActiveOrThrow() is { } existing)
+                return existing;
+
+            var started = connect();
+            try
+            {
+                started.Start();
+            }
+            catch
+            {
+                await started.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
+
             lock (_gate)
             {
-                ObjectDisposedException.ThrowIf(_disposed, this);
-                existing = _client;
-            }
-            if (existing is not null)
-            {
-                client = existing;
-            }
-            else
-            {
-                var started = connect();
-                started.Start();
-                lock (_gate)
+                if (_disposed)
                 {
-                    if (_disposed)
-                    {
-                        started.DisposeAsync().AsTask().GetAwaiter().GetResult();
-                        throw new ObjectDisposedException(nameof(FleetClientLease));
-                    }
+                    abortedStart = started;
+                }
+                else
+                {
                     _client = started;
-                    client = started;
+                    return started;
                 }
             }
         }
         finally
         {
-            _startGate.Release();
+            try
+            {
+                _startGate.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Dispose may tear down _startGate concurrently with cancellation.
+            }
         }
-        await SettleAsync(client, settleTimeout, cancellationToken).ConfigureAwait(false);
-        return client;
+
+        await abortedStart.DisposeAsync().ConfigureAwait(false);
+        throw new ObjectDisposedException(nameof(FleetClientLease));
     }
 
-    private static async Task SettleAsync(IWorkspaceClient client, TimeSpan? settleTimeout, CancellationToken cancellationToken)
+    private static async Task SettleAsync(IWorkspaceClient client, TimeSpan settleTimeout, CancellationToken cancellationToken)
     {
-        if (settleTimeout is not { } limit)
+        if (settleTimeout == Timeout.InfiniteTimeSpan)
         {
             await client.WaitSettledAsync(cancellationToken).ConfigureAwait(false);
             return;
         }
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(limit);
+        deadline.CancelAfter(settleTimeout);
         try
         {
             await client.WaitSettledAsync(deadline.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
+            // One slow machine must not stall other connected machines indefinitely.
         }
     }
 
+    /// <summary>Disposes the underlying workspace client and startup synchronization gate.</summary>
     public void Dispose()
     {
         IWorkspaceClient? client;
@@ -105,7 +143,7 @@ internal sealed class FleetClientLease(Func<IWorkspaceClient> connect) : IDispos
             client = _client;
             _client = null;
         }
-        if (client is not null)
-            client.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        client?.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        _startGate.Dispose();
     }
 }

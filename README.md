@@ -220,13 +220,13 @@ network:
 
 目前采取 Agent（主会话）-SubAgent 模式进行多 Agent 协作，支持多个 Agent 构成的森林；SubAgent 之间通过共享看板协调，也可接入 A2A 与外部 Agent。
 
-- SubAgent 支持 `spawn` 独立上下文/`fork` 继承当前上下文两种派生方法，支持后台运行、模型选择、工具过滤与委派深度等功能或配置。
-- 工具：`subagent`、`list_subagent_models`、`send_message`、`interrupt_agent`、`list_agents`。
+- SubAgent 支持 `spawn` 独立上下文/`fork` 继承当前上下文两种派生方法，支持后台运行、模型选择、工具过滤与委派深度等功能或配置。其中 `spawn` 支持通过 `target`（`local`、`fleet:<machine>`、`a2a:<remote>`、`acp:<agent>`）或 `backend`（`Local`、`Fleet`、`A2a`、`Acp`）将任务调度到远端目标；`fork`、`toolFilter` 与结构化输出仅限本机执行，`a2a:` 与 `acp:` 目标不接收模型覆盖参数。
+- 工具：`subagent`、`list_subagent_models`、`send_message`（向直系子代或直系父会话发送消息）、`interrupt_agent`、`list_agents`。
 - 持久 Agent 协作（按需开启：`tools.progressive_disclosure` 下的 `agent_coordination` 组）：提供 `agent_targets`、`agent_spawn`、`agent_wake`、`agent_suspend`、`agent_message`、`agent_subscribe`，用于本机跨会话、定时唤醒与重启恢复的持久 `AgentId`；配置与离线邮箱存储在 `$DSH_HOME/agents/`（默认 `~/.dsh/agents/`）。三者边界明确：`agent_*` 仅负责本机持久 Agent，跨机执行走 `machine_*`，当前会话一次性子代理走 `subagent`。
 - 共享看板：`board_post`、`board_read`、`board_claim`、`board_release`。
 - 看板软行锁：按路径和行区间声明编辑意图，以防其他 SubAgent 乱改，`ttl` 到期自动失效；重叠声明返回冲突，只作 advisory。
-- 大规模编排：使用 `workflow`(Dsh.Workflow) 管理持久工作流，或用 `run_code`(Dsh.Ptc) 通过 C# 批量启动子 Agent；代码调用与原生工具可以在同一会话中组合，无需切换模式。
-- A2A支持：带有`a2a_card`、`a2a_send`、`a2a_get`、`a2a_list`、`a2a_cancel`工具，可作 A2A server 或连接远端 Agent。
+- 大规模编排：使用 `workflow`(Dsh.Workflow) 管理持久工作流，或用 `run_code`(Dsh.Ptc) 通过 C# 批量启动子 Agent；代码调用与原生工具可以在同一会话中组合，无需切换模式。`workflow` 中的 `agent()` 同样支持通过 `target`/`backend` 将子任务分派到 Fleet、A2A 或 ACP 目标。
+- A2A支持：带有 `a2a_card`、`a2a_send`、`a2a_get`、`a2a_list`、`a2a_cancel` 工具，可作 A2A server 或连接远端 Agent；当远端 agent card 未提供 RPC 地址或需要指定入口时，可在 `a2a.remotes.<id>.rpc_url` 显式配置 JSON-RPC 端点。作为 A2A server 接入时，首次请求由服务端分配 `contextId`，后续请求可凭该 `contextId` 续接同一会话；未知或未建立过的 `contextId` 续接会被拒绝。
 - 外部 Agent：目前支持 Codex、Claude Code、OpenCode、Kilo Code 或任意 ACP Agent。
 
 <details>
@@ -261,6 +261,7 @@ a2a:
   remotes:
     peer:
       url: https://peer.example.com
+      rpc_url: https://peer.example.com/rpc # 可选，显式 JSON-RPC 端点
       token: <token>
 ```
 </details>

@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using Dsh.Agent;
 using Dsh.Boot;
 using Dsh.Core;
@@ -7,29 +6,45 @@ using Dsh.Runtime;
 
 namespace Dsh.A2A;
 
-public sealed class A2aAgentExecutionBackend : IAgentExecutionBackend
+public sealed class A2aAgentExecutionBackend : IAgentExecutionBackend, IDisposable
 {
     public const string TargetPrefix = "a2a:";
-    private const int DefaultTimeoutSeconds = 120;
     private const int MaxTrackedHandles = 256;
 
     private readonly IReadOnlyDictionary<string, A2aRemoteSettings> _remotes;
     private readonly A2aRemoteClient _client;
+    private readonly bool _ownsClient;
     private readonly BoundedCache<AgentId, A2aExecutionHandle> _handles = new(MaxTrackedHandles);
 
     public A2aAgentExecutionBackend(
         IReadOnlyDictionary<string, A2aRemoteSettings> remotes,
         OutboundProxy? proxy = null)
-        : this(remotes, new A2aRemoteClient(remotes, proxy))
+        : this(remotes, new A2aRemoteClient(remotes, proxy), ownsClient: true)
     {
     }
 
     public A2aAgentExecutionBackend(
         IReadOnlyDictionary<string, A2aRemoteSettings> remotes,
         A2aRemoteClient client)
+        : this(remotes, client, ownsClient: false)
+    {
+    }
+
+    private A2aAgentExecutionBackend(
+        IReadOnlyDictionary<string, A2aRemoteSettings> remotes,
+        A2aRemoteClient client,
+        bool ownsClient)
     {
         _remotes = remotes;
         _client = client;
+        _ownsClient = ownsClient;
+    }
+
+    public void Dispose()
+    {
+        _handles.Clear();
+        if (_ownsClient)
+            _client.Dispose();
     }
 
     public AgentBackendKind Kind => AgentBackendKind.A2a;
@@ -57,20 +72,23 @@ public sealed class A2aAgentExecutionBackend : IAgentExecutionBackend
         ValidateDispatchRequest(request);
         var (remoteTarget, safeTargetId) = ResolveRemoteTarget(request);
         var contextId = A2aContextMapping.ResolveDispatchContextId(request);
+        var waitTimeout = request.WaitTimeout ?? AgentExecutionHandlePolling.DefaultWaitTimeout;
         var prompt = request.Prompt ?? "";
         var result = await _client.SendAsync(
             remoteTarget,
             prompt,
-            request.WaitForCompletion,
-            DefaultTimeoutSeconds,
+            wait: false,
+            waitTimeout,
             contextId,
             cancellationToken).ConfigureAwait(false);
 
         var resolvedContextId = A2aContextMapping.PreferReturnedContextId(result.Task?.ContextId, contextId);
         var agentId = request.AgentId ?? AgentId.Create(resolvedContextId ?? result.Task?.Id ?? Guid.NewGuid().ToString("N"));
         var sessionId = resolvedContextId is { Length: > 0 } ? SessionId.Create(resolvedContextId) : (SessionId?)null;
-        var handle = new A2aExecutionHandle(_client, remoteTarget, safeTargetId, agentId, sessionId, resolvedContextId, result);
+        var handle = new A2aExecutionHandle(_client, remoteTarget, safeTargetId, agentId, sessionId, resolvedContextId, result, waitTimeout);
         _handles.Set(agentId, handle, static h => h.IsCompleted);
+        if (request.WaitForCompletion && !handle.IsCompleted)
+            await handle.WaitForCompletionAsync(cancellationToken).ConfigureAwait(false);
         return handle;
     }
 
@@ -98,7 +116,8 @@ public sealed class A2aAgentExecutionBackend : IAgentExecutionBackend
                 agentId,
                 SessionId.Create(agentId.Value),
                 agentId.Value,
-                seedResult);
+                seedResult,
+                AgentExecutionHandlePolling.DefaultWaitTimeout);
             _handles.Set(agentId, handle, static h => h.IsCompleted);
             return handle;
         }
@@ -150,7 +169,8 @@ public sealed class A2aAgentExecutionBackend : IAgentExecutionBackend
         AgentId agentId,
         SessionId? sessionId,
         string? contextId,
-        A2aTaskResult? initialResult) : IAgentExecutionHandle
+        A2aTaskResult? initialResult,
+        TimeSpan waitTimeout) : IAgentExecutionHandle
     {
         private string? _contextId = contextId;
         private string? _lastTaskId = initialResult?.Task?.Id;
@@ -162,21 +182,51 @@ public sealed class A2aAgentExecutionBackend : IAgentExecutionBackend
         public string TargetId { get; } = targetId;
         internal bool IsCompleted => _latest.Completed;
 
+        /// <summary>Sends a message over A2A; steering dispatches non-blocking, control intents are rejected, and caller identity follows transport auth.</summary>
         public async Task<AgentExecutionSnapshot> SendAsync(
             string message,
             AgentMessageIntent intent = AgentMessageIntent.Task,
             MessagePrincipal? sender = null,
             CancellationToken cancellationToken = default)
         {
+            if (intent == AgentMessageIntent.Control)
+                throw new NotSupportedException("A2A execution handles do not support Control messages.");
             var result = await client.SendAsync(
                 remoteTarget,
                 message,
-                wait: true,
-                DefaultTimeoutSeconds,
+                wait: false,
+                waitTimeout,
                 _contextId,
                 cancellationToken).ConfigureAwait(false);
             UpdateFromResult(result);
-            return _latest;
+            if (intent == AgentMessageIntent.Steer || _latest.Completed)
+                return _latest;
+            return await WaitForCompletionAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        public async Task<AgentExecutionSnapshot> WaitForCompletionAsync(CancellationToken cancellationToken = default)
+        {
+            if (_latest.Completed)
+                return _latest;
+            try
+            {
+                return await AgentExecutionHandlePolling.PollUntilCompletedAsync(
+                    this,
+                    timeout: waitTimeout,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                try
+                {
+                    await CancelAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    // Best-effort remote cancellation when caller aborts waiting.
+                }
+                throw;
+            }
         }
 
         public async Task<AgentExecutionSnapshot> GetStatusAsync(CancellationToken cancellationToken = default)
@@ -252,44 +302,6 @@ public sealed class A2aAgentExecutionBackend : IAgentExecutionBackend
                 task.Error ?? result.Error,
                 result.Ok,
                 "A2A");
-        }
-    }
-
-    private sealed class BoundedCache<TKey, TValue>(int maxEntries)
-        where TKey : notnull
-        where TValue : class
-    {
-        private readonly int _maxEntries = maxEntries >= 1 ? maxEntries : throw new ArgumentOutOfRangeException(nameof(maxEntries));
-        private readonly Lock _gate = new();
-        private readonly Dictionary<TKey, TValue> _map = [];
-        private readonly Queue<TKey> _order = [];
-
-        public TValue? TryGet(TKey key)
-        {
-            lock (_gate)
-                return _map.GetValueOrDefault(key);
-        }
-
-        public void Set(TKey key, TValue value, Func<TValue, bool>? isEvictableFirst = null)
-        {
-            lock (_gate)
-            {
-                if (!_map.ContainsKey(key))
-                {
-                    if (_map.Count >= _maxEntries && isEvictableFirst is not null)
-                    {
-                        foreach (var (k, v) in _map.ToList())
-                        {
-                            if (isEvictableFirst(v))
-                                _map.Remove(k);
-                        }
-                    }
-                    while (_map.Count >= _maxEntries && _order.Count > 0)
-                        _map.Remove(_order.Dequeue());
-                    _order.Enqueue(key);
-                }
-                _map[key] = value;
-            }
         }
     }
 }

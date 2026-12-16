@@ -62,6 +62,27 @@ public static class AgentTargetResolver
                 || options.Model is { Length: > 0 }
                 || options.ReasoningEffort is not null
                 || options.MaxTokens is not null);
+
+    public static bool IsLocalTarget(string? targetId, AgentBackendKind? preferredBackend)
+        => (string.IsNullOrWhiteSpace(targetId) || string.Equals(targetId, LocalAgentExecutionBackend.LocalTargetId, StringComparison.OrdinalIgnoreCase))
+            && (preferredBackend is null || preferredBackend == AgentBackendKind.Local);
+
+    public static AgentBackendKind? InferBackendKind(string? targetId, AgentBackendKind? preferredBackend)
+    {
+        if (preferredBackend is { } explicitBackend)
+            return explicitBackend;
+        if (string.IsNullOrWhiteSpace(targetId))
+            return null;
+        if (string.Equals(targetId, LocalAgentExecutionBackend.LocalTargetId, StringComparison.OrdinalIgnoreCase))
+            return AgentBackendKind.Local;
+        if (targetId.StartsWith("fleet:", StringComparison.OrdinalIgnoreCase))
+            return AgentBackendKind.Fleet;
+        if (targetId.StartsWith("a2a:", StringComparison.OrdinalIgnoreCase))
+            return AgentBackendKind.A2a;
+        if (targetId.StartsWith("acp:", StringComparison.OrdinalIgnoreCase))
+            return AgentBackendKind.Acp;
+        return null;
+    }
 }
 
 /** Shared summary of the latest or targeted turn extracted from session events. */
@@ -115,7 +136,7 @@ public static class AgentTurnOutcomeReader
                     reason = null;
                     break;
                 case AssistantMessagePayload assistant when hasTurn:
-                    output = string.Concat(assistant.Message.Content.OfType<TextBlock>().Select(block => block.Text));
+                    output = ExtractAssistantText(assistant.Message);
                     break;
                 case TurnEndPayload end when hasTurn:
                     turnEnded = true;
@@ -154,8 +175,7 @@ public static class AgentTurnOutcomeReader
             switch (events[index].Data)
             {
                 case AssistantMessagePayload assistant when assistant.Turn == resolvedTurn:
-                    foreach (var block in assistant.Message.Content.OfType<TextBlock>())
-                        text.Append(block.Text);
+                    AppendAssistantText(assistant.Message, text);
                     break;
                 case TurnEndPayload turnEnd when turnEnd.Turn == resolvedTurn:
                     endReason = turnEnd.Reason;
@@ -176,6 +196,60 @@ public static class AgentTurnOutcomeReader
         null => (null, null),
         _ => (AgentExecutionOutcome.Failed, includeStatusErrorText ? $"turn ended abnormally ({reason.Kind})" : null),
     };
+
+    /// <summary>Appends all text blocks of an assistant message to the target buffer.</summary>
+    public static void AppendAssistantText(Dsh.Llm.Message message, StringBuilder destination)
+    {
+        foreach (var block in message.Content.OfType<TextBlock>())
+            destination.Append(block.Text);
+    }
+
+    /// <summary>Extracts plain text from all text blocks of an assistant message.</summary>
+    public static string ExtractAssistantText(Dsh.Llm.Message message)
+    {
+        var text = new StringBuilder();
+        AppendAssistantText(message, text);
+        return text.ToString();
+    }
+
+    /// <summary>Reads completion state, output text, and failure details from transcript events and process exit metadata.</summary>
+    public static (bool Completed, string? Output, string? Error, AgentExecutionOutcome? Outcome) ReadTranscriptTurnOutcome(
+        IReadOnlyList<SessionEvent>? events,
+        bool exited,
+        int? exitCode,
+        bool isTurnRunning,
+        int targetTurn,
+        string runtimeLabel = "agent")
+    {
+        if (events is null || events.Count == 0)
+        {
+            if (!exited)
+                return (false, null, null, null);
+            return exitCode is { } code && code != 0
+                ? (true, null, $"{runtimeLabel} exited with code {code}", AgentExecutionOutcome.Failed)
+                : (true, null, null, AgentExecutionOutcome.Completed);
+        }
+
+        var turn = ReadEventsTurnOutcome(events, targetTurn);
+        if (turn.ClaimedTurn is null || !turn.TurnEnded)
+        {
+            if (!exited)
+                return (false, null, null, null);
+            var exitError = exitCode is { } code && code != 0
+                ? $"{runtimeLabel} exited with code {code}"
+                : $"{runtimeLabel} session ended before completing turn";
+            return (true, turn.Output, exitError, AgentExecutionOutcome.Failed);
+        }
+
+        if (isTurnRunning && !exited)
+            return (false, null, null, null);
+
+        var (outcome, error) = ClassifyTurnEnd(turn.Reason);
+        var output = turn.Output is not null
+            ? turn.Output
+            : turn.Reason is TurnEndReason.Completed or TurnEndReason.MaxTokens ? "" : null;
+        return (true, output, error, outcome);
+    }
 }
 
 /** Constructs consistent AgentExecutionSnapshot instances across local and remote execution backends. */

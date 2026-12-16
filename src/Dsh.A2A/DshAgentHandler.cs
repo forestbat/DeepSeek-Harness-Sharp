@@ -1,5 +1,3 @@
-using System.Text;
-using System.Text.Json;
 using A2A;
 using Dsh.Agent;
 using Dsh.Boot;
@@ -15,15 +13,13 @@ namespace Dsh.A2A;
 
 /**
  * DSH 侧 A2A agent 处理器: 把 SDK 的 IAgentHandler 桥到 AgentRegistry/IPersistentAgentManager/IAgentMessageBus。
- * 优先解析既有 live/suspended AgentId 或 SessionId 并向其注入消息, 仅在 contextId 全新时创建新会话。
+ * 仅允许续接由本处理器建立的 contextId 会话, 拒绝未知或客户端伪造的 contextId。
  */
 public sealed class DshAgentHandler(Context ctx, string? provider = null, string? model = null)
     : IAgentHandler, IDisposable
 {
     private const int MaxPreCanceledTasks = 1024;
     private const int MaxTrackedSessions = 512;
-
-    private sealed record ExposedTarget(AgentId? AgentId, SessionId? SessionId, string? OwnerClientId);
 
     private sealed class SessionRecord
     {
@@ -32,8 +28,8 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
         public AgentHandle? Handle { get; init; }
         public IAgent? Agent { get; set; }
         public bool Owned { get; init; }
-        public string? OwnerClientId { get; init; }
         public long LastUsedTicks { get; set; } = Environment.TickCount64;
+        public int ActiveCalls { get; set; }
         public SemaphoreSlim Gate { get; } = new(1, 1);
     }
 
@@ -51,53 +47,16 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
     private readonly string? _provider = provider;
     private readonly string? _model = model;
     private readonly Dictionary<string, SessionRecord> _sessions = [];
-    private readonly Dictionary<string, ExposedTarget> _exposedTargets = [];
     /** task id -> 任务执行隔离状态: 取消只停本任务, 等待与结果采集只认本任务认领的 turn。 */
     private readonly Dictionary<string, TaskExecution> _byTask = [];
     private readonly BoundedSet<string> _preCanceledTasks = new(MaxPreCanceledTasks);
     private readonly Lock _gate = new();
-
-    public IDisposable ExposeSession(SessionId sessionId, string? ownerClientId = null)
-        => ExposeTarget(sessionId.Value, sessionId: sessionId, ownerClientId: ownerClientId);
-
-    public IDisposable ExposeAgent(AgentId agentId, string? ownerClientId = null)
-        => ExposeTarget(agentId.Value, agentId: agentId, ownerClientId: ownerClientId);
-
-    public IDisposable ExposeTarget(
-        string contextId,
-        AgentId? agentId = null,
-        SessionId? sessionId = null,
-        string? ownerClientId = null)
-    {
-        var normalizedId = A2aContextMapping.NormalizeContextId(contextId)
-            ?? throw new ArgumentException("Exposed A2A contextId cannot be empty.", nameof(contextId));
-        if (agentId is null && sessionId is null)
-            throw new ArgumentException("Exposed A2A target must specify AgentId or SessionId.");
-
-        var normalizedOwner = A2aContextMapping.NormalizeContextId(ownerClientId);
-        var entry = new ExposedTarget(agentId, sessionId, normalizedOwner);
-        lock (_gate)
-            _exposedTargets[normalizedId] = entry;
-
-        return new CallbackDisposable(() =>
-        {
-            lock (_gate)
-            {
-                if (_exposedTargets.TryGetValue(normalizedId, out var current) && ReferenceEquals(current, entry))
-                    _exposedTargets.Remove(normalizedId);
-            }
-        });
-    }
 
     public async Task ExecuteAsync(RequestContext context, AgentEventQueue eventQueue, CancellationToken cancellationToken)
     {
         var updater = new TaskUpdater(eventQueue, context.TaskId, context.ContextId);
         try
         {
-            var text = context.UserText;
-            if (string.IsNullOrEmpty(text))
-                throw new A2AException("message has no text parts", A2AErrorCode.ContentTypeNotSupported);
-
             var taskState = new TaskExecution();
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, taskState.Cts.Token);
             var linkedToken = linkedCts.Token;
@@ -117,60 +76,70 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
                 if (preCanceled || linkedToken.IsCancellationRequested)
                     throw new OperationCanceledException(linkedToken);
 
-                var record = await ResolveSessionAsync(context, linkedToken).ConfigureAwait(false);
-                await updater.SubmitAsync(cancellationToken: linkedToken).ConfigureAwait(false);
-                await updater.StartWorkAsync(cancellationToken: linkedToken).ConfigureAwait(false);
-                await record.Gate.WaitAsync(linkedToken).ConfigureAwait(false);
+                var (record, text) = await ResolveSessionAndTextAsync(context, linkedToken).ConfigureAwait(false);
                 try
                 {
-                    var agents = _ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false);
-                    var preLive = ResolveLiveAgent(record, agents);
-                    if (preLive is not null)
-                        await preLive.WhenIdle().WaitAsync(linkedToken).ConfigureAwait(false);
-                    long? startSeq = preLive?.Session.Seq;
+                    await updater.SubmitAsync(cancellationToken: linkedToken).ConfigureAwait(false);
+                    await updater.StartWorkAsync(cancellationToken: linkedToken).ConfigureAwait(false);
+                    await record.Gate.WaitAsync(linkedToken).ConfigureAwait(false);
+                    try
+                    {
+                        var agents = _ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false);
+                        var preLive = ResolveLiveAgent(record, agents);
+                        if (preLive is not null)
+                            await preLive.WhenIdle().WaitAsync(linkedToken).ConfigureAwait(false);
+                        long? startSeq = preLive?.Session.Seq;
 
-                    var (agent, effectiveStartSeq, queuedMessageId, rejectedReason) = await InjectMessageAsync(
-                        record, context, text, preLive, startSeq, linkedToken).ConfigureAwait(false);
-                    if (rejectedReason is not null)
-                    {
-                        await updater.FailAsync(AgentMessage(rejectedReason), cancellationToken: linkedToken).ConfigureAwait(false);
-                        return;
-                    }
+                        var (agent, effectiveStartSeq, queuedMessageId, rejectedReason) = await InjectMessageAsync(
+                            record, context, text, preLive, startSeq, linkedToken).ConfigureAwait(false);
+                        if (rejectedReason is not null)
+                        {
+                            await updater.FailAsync(AgentMessage(rejectedReason), cancellationToken: linkedToken).ConfigureAwait(false);
+                            return;
+                        }
 
-                    bool cancelRequested;
-                    lock (_gate)
-                    {
-                        taskState.Agent = agent;
-                        taskState.QueuedMessageId = queuedMessageId;
-                        cancelRequested = taskState.CancelRequested || linkedToken.IsCancellationRequested;
-                    }
+                        bool cancelRequested;
+                        lock (_gate)
+                        {
+                            taskState.Agent = agent;
+                            taskState.QueuedMessageId = queuedMessageId;
+                            cancelRequested = taskState.CancelRequested || linkedToken.IsCancellationRequested;
+                        }
 
-                    if (cancelRequested)
-                    {
-                        CancelTaskMessage(taskState);
-                        throw new OperationCanceledException(linkedToken);
-                    }
+                        if (cancelRequested)
+                        {
+                            CancelTaskMessage(taskState);
+                            throw new OperationCanceledException(linkedToken);
+                        }
 
-                    var claimedTurn = await TrackAndWaitTurnAsync(
-                        agent!, taskState, effectiveStartSeq, queuedMessageId, linkedToken).ConfigureAwait(false);
-                    var outcome = CollectOutcome(agent!, effectiveStartSeq, claimedTurn);
-                    if (outcome.Canceled)
-                    {
-                        await updater.CancelAsync(cancellationToken: CancellationToken.None).ConfigureAwait(false);
-                        return;
+                        var claimedTurn = await TrackAndWaitTurnAsync(
+                            agent!, taskState, effectiveStartSeq, queuedMessageId, linkedToken).ConfigureAwait(false);
+                        var turn = AgentTurnOutcomeReader.ReadEventsTurnOutcome(agent!.Session.SnapshotEvents(effectiveStartSeq), claimedTurn);
+                        var (outcomeKind, _) = AgentTurnOutcomeReader.ClassifyTurnEnd(turn.Reason, includeStatusErrorText: false);
+                        if (outcomeKind == AgentExecutionOutcome.Cancelled)
+                        {
+                            await updater.CancelAsync(cancellationToken: CancellationToken.None).ConfigureAwait(false);
+                            return;
+                        }
+                        if (outcomeKind != AgentExecutionOutcome.Completed)
+                        {
+                            await updater.FailAsync(
+                                AgentMessage($"turn ended without completion ({turn.Reason?.ToString() ?? "no turn end"})"),
+                                cancellationToken: linkedToken).ConfigureAwait(false);
+                            return;
+                        }
+                        await updater.CompleteAsync(
+                            turn.Output is { Length: > 0 } final ? AgentMessage(final) : null,
+                            cancellationToken: linkedToken).ConfigureAwait(false);
                     }
-                    if (outcome.Error is { } error)
+                    finally
                     {
-                        await updater.FailAsync(AgentMessage(error), cancellationToken: linkedToken).ConfigureAwait(false);
-                        return;
+                        record.Gate.Release();
                     }
-                    await updater.CompleteAsync(
-                        outcome.Text is { Length: > 0 } final ? AgentMessage(final) : null,
-                        cancellationToken: linkedToken).ConfigureAwait(false);
                 }
                 finally
                 {
-                    record.Gate.Release();
+                    ReleaseSessionCall(record);
                 }
             }
             catch (OperationCanceledException)
@@ -241,15 +210,25 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
 
     public void Dispose()
     {
-        List<SessionRecord> records;
+        List<SessionRecord> recordsToDispose;
         lock (_gate)
         {
-            records = [.. _sessions.Values];
+            recordsToDispose = [];
+            foreach (var record in _sessions.Values)
+            {
+                if (record.ActiveCalls == 0)
+                    recordsToDispose.Add(record);
+                else if (record.Owned && record.Handle is not null)
+                {
+                    record.Agent?.Cancel(new AgentCancelCause.Disposed());
+                    record.Handle.Dispose.Dispose();
+                }
+            }
             _sessions.Clear();
             _byTask.Clear();
             _preCanceledTasks.Clear();
         }
-        foreach (var record in records)
+        foreach (var record in recordsToDispose)
         {
             if (record.Owned && record.Handle is not null)
             {
@@ -260,57 +239,28 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
         }
     }
 
-    private async Task<SessionRecord> ResolveSessionAsync(RequestContext context, CancellationToken cancellationToken)
+    private async Task<(SessionRecord Record, string Text)> ResolveSessionAndTextAsync(
+        RequestContext context,
+        CancellationToken cancellationToken)
     {
-        var callerClientId = ExtractCallerClientId(context);
-        var requestedContextId = A2aContextMapping.NormalizeContextId(context.Message?.ContextId);
-        if (requestedContextId is not null)
-        {
-            ExposedTarget? exposed;
-            lock (_gate)
-            {
-                if (_sessions.TryGetValue(requestedContextId, out var existing))
-                {
-                    EnsureClientOwnership(existing.OwnerClientId, callerClientId, requestedContextId);
-                    existing.LastUsedTicks = Environment.TickCount64;
-                    return existing;
-                }
-                _exposedTargets.TryGetValue(requestedContextId, out exposed);
-            }
-
-            if (exposed is null)
-                throw new A2AException($"Unknown or unexposed A2A contextId '{requestedContextId}'.", A2AErrorCode.InvalidParams);
-
-            EnsureClientOwnership(exposed.OwnerClientId, callerClientId, requestedContextId);
-            var matched = TryResolveExistingTarget(exposed.AgentId, exposed.SessionId, exposed.OwnerClientId ?? callerClientId)
-                ?? throw new A2AException($"Exposed A2A target '{requestedContextId}' does not exist.", A2AErrorCode.InvalidParams);
-
-            SessionRecord? evictedMatched = null;
-            lock (_gate)
-            {
-                if (_sessions.TryGetValue(requestedContextId, out var existing))
-                {
-                    EnsureClientOwnership(existing.OwnerClientId, callerClientId, requestedContextId);
-                    existing.LastUsedTicks = Environment.TickCount64;
-                    return existing;
-                }
-                evictedMatched = EvictIdleSessionIfFullLocked();
-                _sessions[requestedContextId] = matched;
-            }
-            DisposeEvictedRecord(evictedMatched);
-            return matched;
-        }
+        var requestedContextId = A2aContextMapping.NormalizeContextId(context.IncomingMessage?.ContextId);
+        var lookupContextId = requestedContextId ?? context.ContextId;
 
         lock (_gate)
         {
-            if (_sessions.TryGetValue(context.ContextId, out var existing))
+            if (_sessions.TryGetValue(lookupContextId, out var existing))
             {
-                EnsureClientOwnership(existing.OwnerClientId, callerClientId, context.ContextId);
+                var existingText = ExtractIncomingTextOrThrow(context);
                 existing.LastUsedTicks = Environment.TickCount64;
-                return existing;
+                existing.ActiveCalls++;
+                return (existing, existingText);
             }
         }
 
+        if (context.IsContinuation || context.ClientProvidedContextId || requestedContextId is not null)
+            throw new A2AException($"unknown contextId: {lookupContextId}", A2AErrorCode.InvalidParams);
+
+        var text = ExtractIncomingTextOrThrow(context);
         var agents = _ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false)
             ?? throw new A2AException("the A2A handler requires the agents service", A2AErrorCode.InternalError);
         var handle = await agents.Create(new CreateAgentOptions(
@@ -324,7 +274,7 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
             Handle = handle,
             Agent = handle.Agent,
             Owned = true,
-            OwnerClientId = callerClientId,
+            ActiveCalls = 1,
         };
         SessionRecord? evictedCreated = null;
         lock (_gate)
@@ -332,15 +282,32 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
             if (_sessions.TryGetValue(context.ContextId, out var raced))
             {
                 handle.Dispose.Dispose();
-                EnsureClientOwnership(raced.OwnerClientId, callerClientId, context.ContextId);
                 raced.LastUsedTicks = Environment.TickCount64;
-                return raced;
+                raced.ActiveCalls++;
+                return (raced, text);
             }
             evictedCreated = EvictIdleSessionIfFullLocked();
             _sessions[context.ContextId] = created;
         }
         DisposeEvictedRecord(evictedCreated);
-        return created;
+        return (created, text);
+    }
+
+    private static string ExtractIncomingTextOrThrow(RequestContext context)
+    {
+        var text = context.IncomingMessage is null ? null : context.UserText;
+        if (string.IsNullOrEmpty(text))
+            throw new A2AException("message has no text parts", A2AErrorCode.ContentTypeNotSupported);
+        return text;
+    }
+
+    private void ReleaseSessionCall(SessionRecord record)
+    {
+        lock (_gate)
+        {
+            if (record.ActiveCalls > 0)
+                record.ActiveCalls--;
+        }
     }
 
     private SessionRecord? EvictIdleSessionIfFullLocked()
@@ -351,9 +318,9 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
         SessionRecord? oldestRecord = null;
         foreach (var (key, record) in _sessions)
         {
-            if (record.Gate.CurrentCount == 0)
+            if (record.ActiveCalls > 0 || record.Gate.CurrentCount == 0)
                 continue;
-            if (record.Agent is { Status: AgentStatus.Running })
+            if (record.Agent is { Status: AgentStatus.Running } || HasActiveTaskLocked(record.Agent))
                 continue;
             if (oldestRecord is null || record.LastUsedTicks < oldestRecord.LastUsedTicks)
             {
@@ -366,64 +333,17 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
         return oldestRecord;
     }
 
+    private bool HasActiveTaskLocked(IAgent? agent)
+        => agent is not null && _byTask.Values.Any(task => ReferenceEquals(task.Agent, agent));
+
     private static void DisposeEvictedRecord(SessionRecord? record)
     {
         if (record is null)
             return;
-        if (record.Owned && record.Handle is not null)
+        if (record.Owned && record.Handle is not null && record.Agent is not { Status: AgentStatus.Running })
             record.Handle.Dispose.Dispose();
-        record.Gate.Dispose();
-    }
-
-    private SessionRecord? TryResolveExistingTarget(AgentId? targetAgentId, SessionId? targetSessionId, string? ownerClientId)
-    {
-        if (AgentTargetResolver.ResolveLiveAgent(_ctx, targetAgentId, targetSessionId) is { } liveTarget)
-        {
-            return new SessionRecord
-            {
-                AgentId = liveTarget.AgentId,
-                TargetSessionId = liveTarget.Id,
-                Agent = liveTarget,
-                Owned = false,
-                OwnerClientId = ownerClientId,
-            };
-        }
-
-        if (AgentTargetResolver.ResolveProfile(_ctx, targetAgentId, targetSessionId) is not { } profile)
-            return null;
-
-        var live = AgentTargetResolver.ResolveLiveAgent(_ctx, profile.AgentId, profile.ActiveSessionId);
-        return new SessionRecord
-        {
-            AgentId = profile.AgentId,
-            TargetSessionId = live?.Id ?? profile.ActiveSessionId,
-            Agent = live,
-            Owned = false,
-            OwnerClientId = ownerClientId,
-        };
-    }
-
-    private static void EnsureClientOwnership(string? ownerClientId, string? callerClientId, string contextId)
-    {
-        if (string.IsNullOrEmpty(ownerClientId))
-            return;
-        if (!string.Equals(ownerClientId, callerClientId, StringComparison.Ordinal))
-            throw new A2AException($"Client is not authorized to access A2A contextId '{contextId}'.", A2AErrorCode.InvalidParams);
-    }
-
-    private static string? ExtractCallerClientId(RequestContext context)
-        => TryMetadataString(context.Message?.Metadata, "clientId")
-            ?? TryMetadataString(context.Message?.Metadata, "callerId")
-            ?? TryMetadataString(context.Metadata, "clientId")
-            ?? TryMetadataString(context.Metadata, "callerId");
-
-    private static string? TryMetadataString(IReadOnlyDictionary<string, JsonElement>? metadata, string key)
-    {
-        if (metadata is null || !metadata.TryGetValue(key, out var element))
-            return null;
-        return element.ValueKind == JsonValueKind.String
-            ? A2aContextMapping.NormalizeContextId(element.GetString())
-            : null;
+        if (record.ActiveCalls == 0)
+            record.Gate.Dispose();
     }
 
     private async Task<(IAgent? Agent, long StartSeq, MessageId? QueuedMessageId, string? RejectedReason)> InjectMessageAsync(
@@ -479,9 +399,11 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
                 startSeq = null;
             record.Agent = deliveredAgent;
             record.TargetSessionId = deliveredAgent.Id;
-            var effectiveStartSeq = startSeq ?? ResolveInjectedStartSeq(deliveredAgent.Session, context.TaskId, preLive?.Session.Seq);
-            var queuedMessageId = delivery.DeliveredMessageId
-                ?? ResolveQueuedMessageId(deliveredAgent.Session, effectiveStartSeq, context.TaskId);
+            var (effectiveStartSeq, queuedMessageId) = ResolveInjectedTurnInfo(
+                deliveredAgent.Session,
+                context.TaskId,
+                startSeq,
+                delivery.DeliveredMessageId);
             return (deliveredAgent, effectiveStartSeq, queuedMessageId, null);
         }
 
@@ -639,41 +561,76 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
     private static bool IsMessagePendingInInbox(Inbox inbox, MessageId messageId)
         => inbox.SnapshotPending().Any(message => message.Id == messageId);
 
-    private static MessageId? ResolveQueuedMessageId(Session session, long startSeq, string taskId)
+    private static (long StartSeq, MessageId? QueuedMessageId) ResolveInjectedTurnInfo(
+        Session session,
+        string taskId,
+        long? knownStartSeq,
+        MessageId? deliveredMessageId)
     {
         var envelopeId = $"a2a-{taskId}";
-        var events = session.SnapshotEvents(startSeq);
-        foreach (var sessionEvent in events)
+        var floor = knownStartSeq ?? session.ResidentFrom;
+        var events = session.ResidentEvents();
+
+        long? envelopeSeq = null;
+        long? attributedSpliceSeq = null;
+        long? lastTurnStartSeq = null;
+        for (var i = events.Count - 1; i >= 0; i--)
         {
-            if (sessionEvent.Data is InboxSplicePayload { Inserted.Count: > 0, Attributions: { Count: > 0 } attributions } splice)
+            var evt = events[i];
+            if (evt.Seq < floor)
+                break;
+            switch (evt.Data)
             {
-                foreach (var message in splice.Inserted)
-                {
-                    if (attributions.TryGetValue(message.Id.Value, out var attr)
-                        && string.Equals(attr.EnvelopeId, envelopeId, StringComparison.Ordinal))
-                    {
-                        return message.Id;
-                    }
-                }
+                case AgentEnvelopePayload payload when envelopeSeq is null
+                    && string.Equals(payload.Envelope.EnvelopeId, envelopeId, StringComparison.Ordinal):
+                    envelopeSeq = evt.Seq;
+                    break;
+                case InboxSplicePayload { Attributions: { Count: > 0 } attrs } when attributedSpliceSeq is null
+                    && attrs.Values.Any(attr => string.Equals(attr.EnvelopeId, envelopeId, StringComparison.Ordinal)):
+                    attributedSpliceSeq = evt.Seq;
+                    break;
+                case TurnStartPayload when lastTurnStartSeq is null:
+                    lastTurnStartSeq = evt.Seq;
+                    break;
             }
         }
+
+        var effectiveStartSeq = knownStartSeq ?? envelopeSeq ?? attributedSpliceSeq ?? lastTurnStartSeq ?? floor;
+        if (deliveredMessageId is not null)
+            return (effectiveStartSeq, deliveredMessageId);
+
         var seenEnvelope = false;
-        foreach (var sessionEvent in events)
+        MessageId? afterEnvelopeId = null;
+        MessageId? firstSpliceId = null;
+        foreach (var evt in events)
         {
-            if (sessionEvent.Data is AgentEnvelopePayload payload && payload.Envelope.EnvelopeId == envelopeId)
-            {
-                seenEnvelope = true;
+            if (evt.Seq < effectiveStartSeq)
                 continue;
+            switch (evt.Data)
+            {
+                case AgentEnvelopePayload payload
+                    when string.Equals(payload.Envelope.EnvelopeId, envelopeId, StringComparison.Ordinal):
+                    seenEnvelope = true;
+                    break;
+                case InboxSplicePayload { Inserted.Count: > 0 } splice:
+                    firstSpliceId ??= splice.Inserted[0].Id;
+                    if (seenEnvelope)
+                        afterEnvelopeId ??= splice.Inserted[0].Id;
+                    if (splice.Attributions is { Count: > 0 } attributions)
+                    {
+                        foreach (var message in splice.Inserted)
+                        {
+                            if (attributions.TryGetValue(message.Id.Value, out var attr)
+                                && string.Equals(attr.EnvelopeId, envelopeId, StringComparison.Ordinal))
+                            {
+                                return (effectiveStartSeq, message.Id);
+                            }
+                        }
+                    }
+                    break;
             }
-            if (seenEnvelope && sessionEvent.Data is InboxSplicePayload { Inserted.Count: > 0 } splice)
-                return splice.Inserted[0].Id;
         }
-        foreach (var sessionEvent in events)
-        {
-            if (sessionEvent.Data is InboxSplicePayload { Inserted.Count: > 0 } splice)
-                return splice.Inserted[0].Id;
-        }
-        return null;
+        return (effectiveStartSeq, afterEnvelopeId ?? firstSpliceId);
     }
 
     private IAgent? ResolveLiveAgent(SessionRecord record, AgentRegistry? agents)
@@ -685,57 +642,8 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
         return AgentTargetResolver.ResolveLiveAgent(_ctx, record.AgentId, record.TargetSessionId);
     }
 
-    private static long ResolveInjectedStartSeq(Session session, string taskId, long? minSeq = null)
-    {
-        var envelopeId = $"a2a-{taskId}";
-        var events = minSeq is { } floor ? session.SnapshotEvents(floor) : session.ResidentEvents();
-        for (var i = events.Count - 1; i >= 0; i--)
-        {
-            if (events[i].Data is AgentEnvelopePayload payload && payload.Envelope.EnvelopeId == envelopeId)
-                return events[i].Seq;
-        }
-        for (var i = events.Count - 1; i >= 0; i--)
-        {
-            if (events[i].Data is InboxSplicePayload { Attributions: { Count: > 0 } attributions }
-                && attributions.Values.Any(attr => string.Equals(attr.EnvelopeId, envelopeId, StringComparison.Ordinal)))
-                return events[i].Seq;
-        }
-        for (var i = events.Count - 1; i >= 0; i--)
-        {
-            if (events[i].Data is TurnStartPayload)
-                return events[i].Seq;
-        }
-        return minSeq ?? session.ResidentFrom;
-    }
-
     private string Cwd()
         => (_ctx.GetProp("harnessOptions") as HarnessOptions)?.Cwd ?? Directory.GetCurrentDirectory();
-
-    private static (string? Text, string? Error, bool Canceled) CollectOutcome(IAgent agent, long startSeq, int claimedTurn)
-    {
-        var events = agent.Session.SnapshotEvents(startSeq);
-        TurnEndReason? reason = null;
-        var text = new StringBuilder();
-        foreach (var sessionEvent in events)
-        {
-            switch (sessionEvent.Data)
-            {
-                case TurnEndPayload turnEnd when turnEnd.Turn == claimedTurn:
-                    reason = turnEnd.Reason;
-                    break;
-                case AssistantMessagePayload assistant when assistant.Turn == claimedTurn:
-                    foreach (var block in assistant.Message.Content.OfType<TextBlock>())
-                        text.Append(block.Text);
-                    break;
-            }
-        }
-        var (outcome, _) = AgentTurnOutcomeReader.ClassifyTurnEnd(reason, includeStatusErrorText: false);
-        if (outcome == AgentExecutionOutcome.Cancelled)
-            return (null, null, true);
-        if (outcome != AgentExecutionOutcome.Completed)
-            return (null, $"turn ended without completion ({reason?.ToString() ?? "no turn end"})", false);
-        return (text.ToString(), null, false);
-    }
 
     private static A2AMessage AgentMessage(string text)
         => new()
@@ -744,36 +652,4 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
             MessageId = Guid.NewGuid().ToString("N"),
             Parts = [A2APart.FromText(text)],
         };
-
-    private sealed class BoundedSet<T>(int maxEntries) where T : notnull
-    {
-        private readonly Dictionary<T, LinkedListNode<T>> _nodes = [];
-        private readonly LinkedList<T> _order = [];
-
-        public void Add(T item)
-        {
-            if (_nodes.ContainsKey(item))
-                return;
-            if (_order.Count >= maxEntries && _order.First is { } oldest)
-            {
-                _order.RemoveFirst();
-                _nodes.Remove(oldest.Value);
-            }
-            _nodes[item] = _order.AddLast(item);
-        }
-
-        public bool Remove(T item)
-        {
-            if (!_nodes.Remove(item, out var node))
-                return false;
-            _order.Remove(node);
-            return true;
-        }
-
-        public void Clear()
-        {
-            _nodes.Clear();
-            _order.Clear();
-        }
-    }
 }

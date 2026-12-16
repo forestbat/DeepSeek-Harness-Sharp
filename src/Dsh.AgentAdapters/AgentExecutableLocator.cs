@@ -29,13 +29,23 @@ public static class AgentExecutableLocator
             .FirstOrDefault(IsExecutableFile);
     }
 
+    /** Resolves both commands of Adapter on PATH without spawning a `--version` probe process. */
+    public static AgentAvailability ResolveAvailability(AgentAdapter adapter)
+    {
+        ArgumentNullException.ThrowIfNull(adapter);
+        var interactive = adapter.Interactive is { } command ? Resolve(command.Executable) : null;
+        var acp = adapter.Acp is { } acpCommand ? Resolve(acpCommand.Executable) : null;
+        return new AgentAvailability(adapter.Kind, interactive, acp, Version: null);
+    }
+
     /** Resolves both commands of Adapter and reads the interactive executable's version (null when it fails or times out). */
     public static async Task<AgentAvailability> ProbeAsync(AgentAdapter adapter, CancellationToken cancellationToken = default)
     {
-        var interactive = adapter.Interactive is { } command ? Resolve(command.Executable) : null;
-        var acp = adapter.Acp is { } acpCommand ? Resolve(acpCommand.Executable) : null;
-        var version = interactive is null ? null : await ReadVersionAsync(interactive, cancellationToken);
-        return new AgentAvailability(adapter.Kind, interactive, acp, version);
+        var availability = ResolveAvailability(adapter);
+        var version = availability.InteractivePath is null
+            ? null
+            : await ReadVersionAsync(availability.InteractivePath, cancellationToken);
+        return availability with { Version = version };
     }
 
     private static async Task<string?> ReadVersionAsync(string executable, CancellationToken cancellationToken)

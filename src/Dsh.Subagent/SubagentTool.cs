@@ -56,7 +56,15 @@ public static class SubagentTool
     private const string ModelParameter = "model";
     private const string ReasoningEffortParameter = "reasoning_effort";
 
+    private const string RoutingSuffix =
+        " Optionally pass `target` (for example `fleet:<machine>`, `a2a:<remote>`, `acp:<agent>`, or `local`) "
+        + "and/or `backend` (`Local`, `Fleet`, `A2a`, or `Acp`) to route a non-forked one-shot child remotely; "
+        + "`a2a:`/`acp:` targets do not accept explicit model overrides or `toolFilter`.";
+
     public static IDisposable Apply(Context ctx, SubagentToolConfig config)
+        => ApplyCore(ctx, config, usesDefaultModelSetting: false);
+
+    private static IDisposable ApplyCore(Context ctx, SubagentToolConfig config, bool usesDefaultModelSetting)
     {
         if (config.MaxDepth is < 0)
             throw new ArgumentException("subagent maxDepth must be a non-negative safe integer");
@@ -73,7 +81,7 @@ public static class SubagentTool
         void Mount(ISubagentProvider provider)
         {
             AssertProviderConfiguration(config, provider, continuable);
-            mount.Set(provider, tools.Register(BuildDefinition(ctx, config, provider)));
+            mount.Set(provider, tools.Register(BuildDefinition(ctx, config, provider, usesDefaultModelSetting)));
         }
         var removeAdded = ctx.On<SubagentProviderAddedNotification>(notification =>
         {
@@ -118,11 +126,16 @@ public static class SubagentTool
         }
     }
 
-    private static ToolDefinition BuildDefinition(Context ctx, SubagentToolConfig config, ISubagentProvider provider)
+    private static ToolDefinition BuildDefinition(
+        Context ctx,
+        SubagentToolConfig config,
+        ISubagentProvider provider,
+        bool usesDefaultModelSetting)
     {
         var description = (provider.InheritsParentContext ? ForkDescription : SpawnDescription)
             + (config.EnableRunInBackground ? BackgroundSuffix : "")
-            + (provider.Capabilities.AgentOptions ? ModelSelectionSuffix : "");
+            + (provider.Capabilities.AgentOptions ? ModelSelectionSuffix : "")
+            + (!provider.InheritsParentContext ? RoutingSuffix : "");
         var properties = new JsonObject
         {
             ["description"] = new JsonObject
@@ -136,17 +149,20 @@ public static class SubagentTool
                 ["description"] = "The prompt for the subagent. The subagent does not have any of your conversation history, "
                     + "so include all necessary information and context in the prompt.",
             },
-            ["target"] = new JsonObject
-            {
-                ["type"] = "string",
-                ["description"] = "Optional execution target id (e.g. \"fleet:machine\", \"a2a:remote\", \"acp:agent\", or \"local\").",
-            },
-            ["backend"] = new JsonObject
-            {
-                ["type"] = "string",
-                ["description"] = "Optional execution backend kind (Local, Fleet, A2a, or Acp).",
-            },
         };
+        if (!provider.InheritsParentContext)
+        {
+            properties["target"] = new JsonObject
+            {
+                ["type"] = "string",
+                ["description"] = "Optional execution target id (for example `fleet:<machine>`, `a2a:<remote>`, `acp:<agent>`, or `local`).",
+            };
+            properties["backend"] = new JsonObject
+            {
+                ["type"] = "string",
+                ["description"] = "Optional execution backend kind (`Local`, `Fleet`, `A2a`, or `Acp`).",
+            };
+        }
         if (config.EnableRunInBackground)
         {
             properties["run_in_background"] = new JsonObject
@@ -188,7 +204,7 @@ public static class SubagentTool
             },
             Output = new ToolOutputDefinition(OutputSchema, (_, value) => [new TextBlock(RenderResult(value))]),
             IsConcurrencySafe = _ => true,
-            Execute = (args, runContext) => Execute(ctx, config, provider, args, runContext),
+            Execute = (args, runContext) => Execute(ctx, config, provider, usesDefaultModelSetting, args, runContext),
         };
     }
 
@@ -230,20 +246,42 @@ public static class SubagentTool
     };
 
     private static async Task<object?> Execute(
-        Context ctx, SubagentToolConfig config, ISubagentProvider provider, JsonElement args, ToolRunContext exec)
+        Context ctx,
+        SubagentToolConfig config,
+        ISubagentProvider provider,
+        bool usesDefaultModelSetting,
+        JsonElement args,
+        ToolRunContext exec)
     {
         var parent = exec.Agent
             ?? throw new InvalidOperationException("subagent tool requires a calling agent (exec.agent was undefined)");
         var target = OptionalStringField(args, "target");
         var backend = ParseBackend(OptionalStringField(args, "backend"));
-        var isRemote = (!string.IsNullOrWhiteSpace(target) && !string.Equals(target, "local", StringComparison.OrdinalIgnoreCase))
-            || (backend is not null && backend != AgentBackendKind.Local);
+        var isRemote = !AgentTargetResolver.IsLocalTarget(target, backend);
+
+        if (isRemote && provider.InheritsParentContext)
+        {
+            throw new SubagentException(
+                "remote subagent execution does not support forked parent context",
+                SubagentErrorCodes.UnsupportedCapability);
+        }
+        if (isRemote && config.ToolFilter is not null)
+        {
+            throw new SubagentException(
+                "remote subagent execution does not support toolFilter",
+                SubagentErrorCodes.UnsupportedCapability);
+        }
 
         var parentOptions = ChildCompositionSupport.ParentAgentOptionsForDelegation(parent);
-        var agentOptions = RequestedAgentOptions(parentOptions, config.AgentOptions, args);
-        if (!isRemote && !ReferenceEquals(agentOptions, config.AgentOptions) && !provider.Capabilities.AgentOptions)
+        var hasExplicitCallModelArgs = HasExplicitCallModelArgs(args);
+        var effectiveConfigured = ShouldOmitDefaultModelSettingForRemote(
+            isRemote, usesDefaultModelSetting, hasExplicitCallModelArgs, target, backend, config.Persona)
+            ? null
+            : config.AgentOptions;
+        var agentOptions = RequestedAgentOptions(parentOptions, effectiveConfigured, args);
+        if (!isRemote && !ReferenceEquals(agentOptions, effectiveConfigured) && !provider.Capabilities.AgentOptions)
             throw new InvalidOperationException($"subagent provider \"{config.Provider}\" does not support child model selection");
-        var configuredRoute = config.AgentOptions is { Provider: not null } configured
+        var configuredRoute = effectiveConfigured is { Provider: not null } configured
             && agentOptions?.Provider == configured.Provider && agentOptions.Model == configured.Model;
         if (!isRemote && HasConfiguredLlmSelection(agentOptions))
             await PreflightChildLlmRoute(ctx, parentOptions, agentOptions, configuredRoute, exec.Signal);
@@ -274,6 +312,29 @@ public static class SubagentTool
             return await SettleForegroundRun(run);
         }
         return await StartBackgroundRun(ctx, parent, subagents, config.Provider, request with { Background = true }, target, backend, isRemote);
+    }
+
+    private static bool HasExplicitCallModelArgs(JsonElement args)
+        => OptionalRouteField(args, ProviderParameter) is not null
+            || OptionalRouteField(args, ModelParameter) is not null
+            || OptionalRouteField(args, ReasoningEffortParameter) is not null;
+
+    private static bool ShouldOmitDefaultModelSettingForRemote(
+        bool isRemote,
+        bool usesDefaultModelSetting,
+        bool hasExplicitCallModelArgs,
+        string? target,
+        AgentBackendKind? backend,
+        string? persona)
+    {
+        if (!isRemote || !usesDefaultModelSetting || hasExplicitCallModelArgs)
+            return false;
+        var effectiveBackend = AgentTargetResolver.InferBackendKind(target, backend);
+        if (effectiveBackend is AgentBackendKind.A2a or AgentBackendKind.Acp)
+            return true;
+        return effectiveBackend == AgentBackendKind.Fleet
+            && persona is { Length: > 0 }
+            && !string.Equals(persona, "dsharp", StringComparison.Ordinal);
     }
 
     private static string? OptionalStringField(JsonElement args, string name)
@@ -532,26 +593,32 @@ public static class SubagentTool
         };
     }
 
-    public static IDisposable Apply(Context ctx, object? config) => Apply(ctx, WithSettingsDefaultModel(ctx, ParseConfig(config)));
+    public static IDisposable Apply(Context ctx, object? config)
+    {
+        var (resolved, usesDefaultModel) = WithSettingsDefaultModel(ctx, ParseConfig(config));
+        return ApplyCore(ctx, resolved, usesDefaultModel);
+    }
 
     /** Plugin `agentOptions` naming no route fall back to settings.yaml `subagent.default_model`. */
-    private static SubagentToolConfig WithSettingsDefaultModel(Context ctx, SubagentToolConfig config)
+    private static (SubagentToolConfig Config, bool UsesDefaultModelSetting) WithSettingsDefaultModel(Context ctx, SubagentToolConfig config)
     {
         if (config.AgentOptions is { Provider: not null } or { Model: not null })
-            return config;
+            return (config, false);
         if (ctx.GetProp("harnessOptions") is not HarnessOptions options)
-            return config;
+            return (config, false);
         var setting = HarnessSettings.Load(options.Home).Subagent?.DefaultModel;
         if (HarnessSettings.ParseModelRoute(setting) is not { } route)
         {
             if (!string.IsNullOrWhiteSpace(setting))
                 ctx.Logger.Warn("%s", $"tool-subagent: ignoring settings.yaml `subagent.default_model: {setting}`; expected provider/model");
-            return config;
+            return (config, false);
         }
-        return config with
-        {
-            AgentOptions = (config.AgentOptions ?? new AgentOptions()) with { Provider = route.Provider, Model = route.Model },
-        };
+        return (
+            config with
+            {
+                AgentOptions = (config.AgentOptions ?? new AgentOptions()) with { Provider = route.Provider, Model = route.Model },
+            },
+            true);
     }
 
     private static AgentOptions? ParseAgentOptions(object? value)

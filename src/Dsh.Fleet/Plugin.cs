@@ -35,7 +35,7 @@ public string[] Inject => [WorkspaceService.ServiceName, ToolRuntime.ServiceName
             var registration = ctx.Get<WorkspaceService>(WorkspaceService.ServiceName)!.Register(ctx, service);
             if (ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName, false) is { } router)
             {
-                backend = new FleetAgentExecutionBackend(service);
+                backend = new FleetAgentExecutionBackend(service, settings);
                 backendRegistration = router.RegisterBackend(backend);
             }
             return new Activation(tools, registration, backendRegistration, backend);
