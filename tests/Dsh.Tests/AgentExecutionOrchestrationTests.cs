@@ -291,17 +291,7 @@ public sealed class AgentExecutionOrchestrationTests
             lock (_replies)
                 reply = _replies.Count > 0 ? _replies.Dequeue() : "default-reply";
 
-            string[] lines =
-            [
-                """data: {"choices":[{"delta":{"role":"assistant","content":null}}]}""",
-                "",
-                $"data: {{\"choices\":[{{\"delta\":{{\"content\":{JsonSerializer.Serialize(reply)}}}}}]}}",
-                "",
-                """data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}""",
-                "",
-                "data: [DONE]",
-                "",
-            ];
+            var lines = V050TestHelpers.TextSse(reply);
             context.Response.ContentType = "text/event-stream";
             foreach (var line in lines)
             {
