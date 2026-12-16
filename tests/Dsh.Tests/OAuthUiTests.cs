@@ -201,7 +201,7 @@ public sealed class OAuthUiTests : IDisposable
         var handle = await agents.Create(new CreateAgentOptions(
             SessionId.Create($"session-{Guid.NewGuid():N}"),
             null,
-            new AgentOptions("deepseek-official", "deepseek-v4-flash")));
+            new AgentOptions("deepseek-official", "deepseek-v4-flash")), TestContext.Current.CancellationToken);
         var agent = (AgentLoopAgent)handle.Agent;
         await agent.WhenIdle();
         using var chat = new ChatWindow(app.Ctx, agent, HarnessHome.Resolve(root));
@@ -306,7 +306,7 @@ public sealed class OAuthUiTests : IDisposable
         var handle = await agents.Create(new CreateAgentOptions(
             SessionId.Create($"session-{Guid.NewGuid():N}"),
             null,
-            new AgentOptions("deepseek-official", "deepseek-v4-flash")));
+            new AgentOptions("deepseek-official", "deepseek-v4-flash")), TestContext.Current.CancellationToken);
         var agent = (AgentLoopAgent)handle.Agent;
         await agent.WhenIdle();
         using var chat = new ChatWindow(ctx, agent, HarnessHome.Resolve(root));
