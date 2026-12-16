@@ -70,6 +70,7 @@
     <ProjectReference Include="..\..\src\Dsh.Llm\Dsh.Llm.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Llm.Anthropic\Dsh.Llm.Anthropic.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Llm.OpenAi\Dsh.Llm.OpenAi.csproj" />
+    <ProjectReference Include="..\..\src\Dsh.Llm.PiAi\Dsh.Llm.PiAi.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Llm.DeepSeek\Dsh.Llm.DeepSeek.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Core\Dsh.Core.csproj" />
     <ProjectReference Include="..\..\src\Dsh.CSharpRepl\Dsh.CSharpRepl.csproj" />
