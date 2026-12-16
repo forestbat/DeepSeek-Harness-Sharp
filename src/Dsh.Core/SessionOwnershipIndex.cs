@@ -10,7 +10,7 @@ namespace Dsh.Core;
  */
 public sealed class SessionOwnershipIndex : IDisposable
 {
-    public const string ServiceName = "sessionOwnership";
+    public const string ServiceName = "sessionOwnershipIndex";
 
     private readonly Context _ctx;
     private readonly Lock _gate = new();
@@ -21,15 +21,16 @@ public sealed class SessionOwnershipIndex : IDisposable
     private readonly Func<bool> _unsubAssigned;
     private readonly Func<bool> _unsubDisposed;
     private readonly Func<bool> _unsubDeleted;
+    private readonly EffectHandle? _serviceHandle;
     private bool _seeded;
     private bool _disposed;
 
-    public SessionOwnershipIndex(Context ctx, bool registerOnContext = false)
+    public SessionOwnershipIndex(Context ctx, bool provideService = false)
     {
         ArgumentNullException.ThrowIfNull(ctx);
         _ctx = ctx;
-        if (registerOnContext && ctx.GetProp(ServiceName) is null)
-            ctx.SetOwn(ServiceName, this);
+        if (provideService && ctx.Get<SessionOwnershipIndex>(ServiceName, false) is null)
+            _serviceHandle = ctx.Provide(ServiceName, this);
         _unsubCreated = ctx.On<SessionCreatedNotification>(OnSessionCreated);
         _unsubAssigned = ctx.On<SessionAgentAssignedNotification>(OnSessionAssigned);
         _unsubDisposed = ctx.On<SessionDisposedNotification>(OnSessionDisposed);
@@ -37,7 +38,7 @@ public sealed class SessionOwnershipIndex : IDisposable
     }
 
     public static SessionOwnershipIndex? ResolveShared(Context ctx)
-        => ctx.GetProp(ServiceName) as SessionOwnershipIndex;
+        => ctx.Get<SessionOwnershipIndex>(ServiceName, false);
 
     public void Dispose()
     {
@@ -48,6 +49,7 @@ public sealed class SessionOwnershipIndex : IDisposable
         _unsubAssigned();
         _unsubDisposed();
         _unsubDeleted();
+        _serviceHandle?.Dispose();
     }
 
     public void Track(AgentId agentId, SessionId sessionId, long createdAt)

@@ -45,7 +45,7 @@ public sealed class JsonAgentProfileStore : Service, IAgentDirectoryStore, IDisp
             Path.Combine(agentsRoot, ProfilesFileName),
             DshPersistenceJsonContext.Default.ListPersistedAgentProfile,
             static () => []);
-        _ownership = new SessionOwnershipIndex(ctx, registerOnContext: true);
+        _ownership = new SessionOwnershipIndex(ctx, provideService: true);
         Load();
     }
 

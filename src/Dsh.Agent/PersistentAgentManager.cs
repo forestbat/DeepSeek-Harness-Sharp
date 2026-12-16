@@ -273,7 +273,7 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var profile = Get(id)
+            var profile = GetWithSessions(id)
                 ?? throw new InvalidOperationException($"agent profile \"{id}\" not found");
             if (profile.State == AgentLifecycleState.Disposed)
                 throw new InvalidOperationException($"agent profile \"{id}\" is disposed");
@@ -297,8 +297,7 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
                         ?? throw new InvalidOperationException($"session \"{explicitSessionId}\" for agent \"{id}\" is not persisted");
                     var ownsSession = stat.Header.AgentId is { } owner
                         ? owner == id
-                        : GetWithSessions(id) is { } legacyProfile
-                          && (legacyProfile.SessionIds.Contains(explicitSessionId) || legacyProfile.ActiveSessionId == explicitSessionId);
+                        : (profile.SessionIds.Contains(explicitSessionId) || profile.ActiveSessionId == explicitSessionId);
                     if (!ownsSession)
                         throw new InvalidOperationException($"session \"{explicitSessionId}\" does not belong to agent \"{id}\"");
 
@@ -313,8 +312,7 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
             }
             else
             {
-                var activeSid = TryGetActiveSession(id);
-                var live = (activeSid is not null ? agents.Get(activeSid.Value) : null)
+                var live = (profile.ActiveSessionId is { } activeSid ? agents.Get(activeSid) : null)
                     ?? agents.GetByAgent(id);
                 if (live is not null)
                 {
@@ -323,11 +321,10 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
                 }
                 else
                 {
-                    var targetId = activeSid ?? GetWithSessions(id)?.ActiveSessionId;
                     var woken = await OpenSessionAgentAsync(
                         agents,
                         profile.AgentId,
-                        targetId,
+                        profile.ActiveSessionId,
                         profile.Cwd,
                         profile.Options,
                         profile.AgentPreset,
@@ -442,11 +439,12 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
 
         if (Ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false) is { } bus)
         {
+            var suspendedSessionId = TryGetActiveSession(id) ?? GetWithSessions(id)?.ActiveSessionId;
             await bus.PublishEventAsync(
                 new AgentRuntimeEvent(
                     $"evt-{Guid.NewGuid():N}",
                     id,
-                    TryGetActiveSession(id) ?? updated.ActiveSessionId,
+                    suspendedSessionId,
                     AgentRuntimeEventKind.AgentSuspended,
                     $"Agent '{updated.Name}' suspended",
                     now),
