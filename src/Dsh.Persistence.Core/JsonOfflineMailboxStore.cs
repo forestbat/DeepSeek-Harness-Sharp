@@ -132,37 +132,6 @@ public sealed class JsonOfflineMailboxStore : Service, IOfflineMailboxStore
         }
     }
 
-    public bool Remove(AgentId agentId, string envelopeId)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(envelopeId);
-        return RemoveWhere(agentId, item => string.Equals(item.EnvelopeId, envelopeId, StringComparison.Ordinal)) > 0;
-    }
-
-    public int RemoveRange(AgentId agentId, IReadOnlyCollection<string> envelopeIds)
-    {
-        ArgumentNullException.ThrowIfNull(envelopeIds);
-        if (envelopeIds.Count == 0)
-            return 0;
-        var targets = envelopeIds as HashSet<string> ?? new HashSet<string>(envelopeIds, StringComparer.Ordinal);
-        return RemoveWhere(agentId, item => targets.Contains(item.EnvelopeId));
-    }
-
-    private int RemoveWhere(AgentId agentId, Predicate<AgentEnvelope> match)
-    {
-        lock (_gate)
-        {
-            var nowMs = _time.GetUtcNow().ToUnixTimeMilliseconds();
-            var entry = EntryForLocked(agentId);
-            using var fileLock = entry.Snapshot.AcquireLock();
-            ReloadIfStaleLocked(entry);
-            var pruned = PruneExpiredLocked(entry.Queue, nowMs);
-            var removed = entry.Queue.RemoveAll(match);
-            if (removed > 0 || pruned > 0)
-                CompactLocked(entry);
-            return removed;
-        }
-    }
-
     private AgentMailboxEntry EntryForLocked(AgentId agentId)
     {
         if (_entries.TryGetValue(agentId, out var existing))

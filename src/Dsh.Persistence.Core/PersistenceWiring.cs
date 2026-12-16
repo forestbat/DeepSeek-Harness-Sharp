@@ -18,15 +18,18 @@ internal static class PersistenceWiring
     public static IDisposable Install(Context ctx, ISessionPersistence persistence, IDisposable owned)
     {
         ctx.Provide(ISessionPersistence.ServiceName, persistence);
+        IDisposable? profileStore = null;
         if (DshPaths.FromContext(ctx) is { } paths)
         {
             var agentsRoot = paths.Path("agents");
-            _ = new JsonAgentProfileStore(ctx, agentsRoot);
+            profileStore = new JsonAgentProfileStore(ctx, agentsRoot);
             _ = new JsonOfflineMailboxStore(ctx, agentsRoot);
         }
         var command = SessionCommand.Register(ctx, persistence);
         var wiring = WirePersistence(ctx, persistence);
-        return new DisposableBundle(owned, command, wiring);
+        return profileStore is null
+            ? new DisposableBundle(owned, command, wiring)
+            : new DisposableBundle(owned, command, wiring, profileStore);
     }
 
     internal static IDisposable WirePersistence(Context ctx, ISessionPersistence persistence)

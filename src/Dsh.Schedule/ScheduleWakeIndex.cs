@@ -12,7 +12,7 @@ public sealed record ScheduleWakeEntry(
 
 /**
  * Caches the earliest due reminder timestamp per agent/session at `<home>/schedules/wake-index.json` while each session's `ScheduleLedger` remains authoritative.
- * Mutations mark the index dirty and coalesce disk persistence; callers can flush immediately via `Flush` or `Dispose`.
+ * Mutations mark the index dirty and coalesce disk persistence over the 50 ms batch window, so an abnormal process termination before `Flush` or `Dispose` can lose the last un-flushed registration.
  */
 public sealed class ScheduleWakeIndex : IDisposable
 {

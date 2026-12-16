@@ -7,6 +7,11 @@ public sealed record SessionCreatedNotification(Session Session) : INotification
     public static string EventName => "session/created";
 }
 
+public sealed record SessionAgentAssignedNotification(Session Session, AgentId AgentId) : INotification
+{
+    public static string EventName => "session/agentAssigned";
+}
+
 public sealed record SessionDisposedNotification(Session Session) : INotification
 {
     public static string EventName => "session/disposed";

@@ -4,43 +4,6 @@ using Dsh.Runtime;
 
 namespace Dsh.Agent;
 
-/** Resolves live agents and persisted agent identities from `SessionLogHeader.AgentId` ownership. */
-public static class AgentTargetResolver
-{
-    public static IAgent? ResolveLiveAgent(Context ctx, AgentId? agentId = null, SessionId? sessionId = null)
-    {
-        var agents = ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false);
-        if (agents is null)
-            return null;
-        if (sessionId is { } sid && agents.Get(sid) is { } bySession)
-            return bySession;
-        if (agentId is not { } aid)
-            return null;
-        var manager = ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, false);
-        if (manager?.Get(aid)?.ActiveSessionId is { } activeSid && agents.Get(activeSid) is { } byActive)
-            return byActive;
-        return agents.GetByAgent(aid)
-            ?? agents.List().FirstOrDefault(candidate =>
-                candidate.AgentId == aid || candidate.Session.Header.AgentId == aid);
-    }
-
-    public static AgentProfile? ResolveProfile(Context ctx, AgentId? agentId = null, SessionId? sessionId = null)
-    {
-        var manager = ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, false);
-        if (manager is null)
-            return null;
-        if (agentId is { } aid && manager.Get(aid) is { } byId)
-            return byId;
-        if (sessionId is not { } sid)
-            return null;
-        var owner = ctx.Get<SessionStore>(SessionStore.ServiceName, false)?.Get(sid)?.Header.AgentId
-            ?? ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false)?.Stat(sid)?.Header.AgentId;
-        if (owner is { } ownerId)
-            return manager.Get(ownerId);
-        return ctx.Get<IAgentDirectoryStore>(IAgentDirectoryStore.ServiceName, false)?.FindBySession(sid);
-    }
-}
-
 /** Shared summary of the latest or targeted turn extracted from session events. */
 public readonly record struct AgentTurnOutcomeInfo(
     string? Output,
@@ -52,22 +15,6 @@ public readonly record struct AgentTurnOutcomeInfo(
 /** Extracts turn boundaries, assistant text output, and normalized execution outcomes from session events. */
 public static class AgentTurnOutcomeReader
 {
-    public static long? FindOpenTurnStartSeq(Session session)
-    {
-        var events = session.ResidentEvents();
-        for (var index = events.Count - 1; index >= 0; index--)
-        {
-            var evt = events[index];
-            if (session.IsReverted(evt.Seq))
-                continue;
-            if (evt.Data is TurnEndPayload)
-                return null;
-            if (evt.Data is TurnStartPayload)
-                return evt.Seq;
-        }
-        return null;
-    }
-
     public static AgentTurnOutcomeInfo ReadTurnOutcome(Session session, long? sinceSeq)
     {
         var fromSeq = sinceSeq is { } minSeq ? Math.Max(session.ResidentFrom, minSeq) : session.ResidentFrom;

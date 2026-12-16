@@ -654,30 +654,37 @@ public sealed class Session
             return new SurfaceSnapshot([.. _surfaceManager.Nodes], _surfaceManager.ReplaceGeneration);
     }
 
+    public event Action<Session, AgentId>? AgentAssigned;
+
     public void AssignAgent(AgentId agentId)
     {
         if (Header.AgentId == agentId)
             return;
         Header = Header with { AgentId = agentId };
+        NotifySafe(AgentAssigned, agentId);
     }
 
     public void Rename(string title)
     {
         Header = Header with { Title = title };
-        var subscribers = Renamed;
+        NotifySafe(Renamed, Header);
+    }
+
+    private void NotifySafe<T>(Action<Session, T>? subscribers, T payload)
+    {
         if (subscribers is null)
             return;
         foreach (var subscriber in subscribers.GetInvocationList())
         {
-            if (subscriber is not Action<Session, SessionHeader> action)
+            if (subscriber is not Action<Session, T> action)
                 continue;
             try
             {
-                action(this, Header);
+                action(this, payload);
             }
             catch
             {
-                // Observer failures are contained and never unmake a rename.
+                // Observer failures are contained and never unmake a session header mutation.
             }
         }
     }

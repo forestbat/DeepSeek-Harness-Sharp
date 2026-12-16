@@ -88,10 +88,12 @@ public interface IAgentDirectoryStore
     const string ServiceName = "agentDirectory";
 
     AgentProfile? Get(AgentId id);
+    AgentProfile? GetWithSessions(AgentId id) => Get(id);
     AgentProfile? FindBySession(SessionId sessionId);
     IReadOnlyList<AgentProfile> List();
     void Save(AgentProfile profile);
     bool Delete(AgentId id);
+    void TrackSessionOwnership(AgentId agentId, SessionId sessionId, long createdAt) { }
 }
 
 public interface IPersistentAgentManager
@@ -100,6 +102,8 @@ public interface IPersistentAgentManager
 
     Task<AgentProfile> CreateAsync(AgentProfileRegistration registration, CancellationToken cancellationToken = default);
     AgentProfile? Get(AgentId id);
+    AgentProfile? GetWithSessions(AgentId id) => Get(id);
+    SessionId? TryGetActiveSession(AgentId id) => null;
     IReadOnlyList<AgentProfile> List();
     Task<IAgent> WakeAsync(AgentId id, CancellationToken cancellationToken = default);
     Task<IAgent> WakeSessionAsync(AgentId id, SessionId sessionId, CancellationToken cancellationToken = default)

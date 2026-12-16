@@ -453,7 +453,7 @@ public sealed class AgentMessageBus : Service, IAgentMessageBus, IDisposable
         if (targetSessionId is { } explicitSessionId)
             return agents.Get(explicitSessionId) is { } live && live.AgentId == agentId ? live : null;
         var manager = Ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, false);
-        if (manager?.Get(agentId)?.ActiveSessionId is { } activeSessionId
+        if (manager?.TryGetActiveSession(agentId) is { } activeSessionId
             && agents.Get(activeSessionId) is { } activeAgent)
             return activeAgent;
         return agents.GetByAgent(agentId);

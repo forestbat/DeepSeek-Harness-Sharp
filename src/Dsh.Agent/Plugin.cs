@@ -33,9 +33,9 @@ public sealed class Plugin(string packageName) : IDshPlugin
         // 持久化插件声明依赖 core 的服务, 因此它总是晚于 core 加载; 这里必须按需解析而不是取值快照。
         _ = new AgentLoop(ctx, AgentLoopConfigFrom(config), _ => PersistenceOf(ctx));
         var manager = new PersistentAgentManager(ctx);
-        _ = new AgentMessageBus(ctx);
+        var bus = new AgentMessageBus(ctx);
         var tools = AgentCoordinationTools.Register(ctx);
-        return new DisposeBag(tools, manager);
+        return new DisposeBag(tools, manager, bus);
     }
 
     private static ISessionPersistence PersistenceOf(Context ctx)

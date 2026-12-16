@@ -131,12 +131,6 @@ public interface IOfflineMailboxStore
 
     /// <summary>Prunes expired entries and drains remaining queued envelopes for the target agent.</summary>
     IReadOnlyList<AgentEnvelope> Drain(AgentId agentId);
-
-    /// <summary>Removes a specific queued envelope by identifier for the target agent.</summary>
-    bool Remove(AgentId agentId, string envelopeId);
-
-    /// <summary>Removes multiple queued envelopes in one batch for the target agent.</summary>
-    int RemoveRange(AgentId agentId, IReadOnlyCollection<string> envelopeIds);
 }
 
 public interface IAgentMessageBus
