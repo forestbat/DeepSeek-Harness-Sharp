@@ -537,8 +537,8 @@ public class AgentLoopIntegrationTests
 
         Assert.Equal(2, requests.Count);
         Assert.Contains("typed while the model was thinking", requests[^1], StringComparison.Ordinal);
-        Assert.Empty(agent.Inbox.NextTurn);
-        Assert.Empty(agent.Inbox.NextStep);
+        Assert.Equal(0, agent.Inbox.NextTurnCount);
+        Assert.Equal(0, agent.Inbox.NextStepCount);
     }
 
     private static void InterlockedMax(ref int target, int value)

@@ -40,6 +40,8 @@ public sealed class Session
     private BlockCache? _pages;
     private SessionLog _snapshot = SessionLog.Empty;
     private readonly Lock _writeGate = new();
+    private readonly Queue<SessionEvent> _pendingAppended = new();
+    private bool _drainingAppended;
     private Surface.Manager _surfaceManager;
     private EpochHeader? _headerFold;
     private RequestContextPayload? _contextFold;
@@ -365,22 +367,7 @@ public sealed class Session
         var appended = shadowed.Count == 0
             ? Append(payload)
             : Append(payload, new SurfaceOp.Replace(shadowed[0], shadowed[^1]), shadowed);
-        var subscribers = Reverted;
-        if (subscribers is null)
-            return appended;
-        foreach (var subscriber in subscribers.GetInvocationList())
-        {
-            if (subscriber is not Action<Session, long> action)
-                continue;
-            try
-            {
-                action(this, targetSeq);
-            }
-            catch
-            {
-                // Observer failures are contained and never unmake a committed revert.
-            }
-        }
+        NotifySafe(Reverted, targetSeq);
         return appended;
     }
 
@@ -422,6 +409,7 @@ public sealed class Session
     {
         lock (_writeGate)
         {
+            sequencer?.SyncMinNextSeq(TotalCount);
             _sequencer = sequencer;
             _durableCount = TotalCount;
         }
@@ -487,8 +475,8 @@ public sealed class Session
                     Commit(sessionEvent);
                 }
             }
-            delta = newStart - fromSeq;
-            // 我们这一段整体平移到 newStart 之后, 一条都不丢。
+            delta = TotalCount - fromSeq;
+            // 我们这一段整体平移到 TotalCount 之后, 一条都不丢。
             foreach (var stale in unsaved)
             {
                 var shifted = ShiftEvent(stale, delta, fromSeq);
@@ -537,7 +525,7 @@ public sealed class Session
             }
             catch
             {
-                // 观察者失败不能回滚已经重编号的状态。
+                // Observer failures are contained and never unmake a renumbered session.
             }
         }
     }
@@ -563,7 +551,7 @@ public sealed class Session
     public SessionEvent Append(SessionEventPayload payload, SurfaceOp? surfaceOp = null, IReadOnlyList<long>? sourceEventSeqs = null)
     {
         SessionEvent sessionEvent;
-        Action<Session, SessionEvent>? subscribers;
+        var shouldDrain = false;
         lock (_writeGate)
         {
             // 号必须在创建事件之前定下来: 广播早于落盘, 而广播出去的号不能事后改。
@@ -581,25 +569,48 @@ public sealed class Session
             };
             _surfaceManager.ValidateNext(sessionEvent);
             Commit(sessionEvent);
-            subscribers = Appended;
-        }
-        if (subscribers is not null)
-        {
-            foreach (var subscriber in subscribers.GetInvocationList())
+            _pendingAppended.Enqueue(sessionEvent);
+            if (!_drainingAppended)
             {
-                if (subscriber is not Action<Session, SessionEvent> action)
-                    continue;
-                try
-                {
-                    action(this, sessionEvent);
-                }
-                catch
-                {
-                    // Observer failures are contained and never unmake a committed append.
-                }
+                _drainingAppended = true;
+                shouldDrain = true;
             }
         }
+        if (shouldDrain)
+            DrainAppended();
         return sessionEvent;
+    }
+
+    private void DrainAppended()
+    {
+        var completed = false;
+        try
+        {
+            while (true)
+            {
+                SessionEvent next;
+                Action<Session, SessionEvent>? subscribers;
+                lock (_writeGate)
+                {
+                    if (!_pendingAppended.TryDequeue(out next!))
+                    {
+                        _drainingAppended = false;
+                        completed = true;
+                        break;
+                    }
+                    subscribers = Appended;
+                }
+                NotifySafe(subscribers, next);
+            }
+        }
+        finally
+        {
+            if (!completed)
+            {
+                lock (_writeGate)
+                    _drainingAppended = false;
+            }
+        }
     }
 
     /**
@@ -614,23 +625,37 @@ public sealed class Session
             return new SurfaceSnapshot([.. _surfaceManager.Nodes], _surfaceManager.ReplaceGeneration);
     }
 
+    public event Action<Session, AgentId>? AgentAssigned;
+
+    public void AssignAgent(AgentId agentId)
+    {
+        if (Header.AgentId == agentId)
+            return;
+        Header = Header with { AgentId = agentId };
+        NotifySafe(AgentAssigned, agentId);
+    }
+
     public void Rename(string title)
     {
         Header = Header with { Title = title };
-        var subscribers = Renamed;
+        NotifySafe(Renamed, Header);
+    }
+
+    private void NotifySafe<T>(Action<Session, T>? subscribers, T payload)
+    {
         if (subscribers is null)
             return;
         foreach (var subscriber in subscribers.GetInvocationList())
         {
-            if (subscriber is not Action<Session, SessionHeader> action)
+            if (subscriber is not Action<Session, T> action)
                 continue;
             try
             {
-                action(this, Header);
+                action(this, payload);
             }
             catch
             {
-                // Observer failures are contained and never unmake a rename.
+                // Observer failures are contained and never unmake a committed session mutation.
             }
         }
     }

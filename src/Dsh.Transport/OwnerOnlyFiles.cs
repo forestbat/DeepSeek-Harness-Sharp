@@ -1,8 +1,5 @@
 using System.Net.Sockets;
 using System.Runtime.Versioning;
-using System.Security.AccessControl;
-using System.Security.Principal;
-using System.Text;
 
 namespace Dsh.Transport;
 
@@ -13,55 +10,20 @@ namespace Dsh.Transport;
 public static class OwnerOnlyFiles
 {
     private const UnixFileMode OwnerReadWrite = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-    private const UnixFileMode OwnerAll = OwnerReadWrite | UnixFileMode.UserExecute;
-    private const int WriteBufferSize = 4096;
 
     /** Creates the directory, or tightens an existing one, so that only the owner can list or enter it. */
-    public static void EnsureDirectory(string path)
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            // Windows profile directories already inherit an owner/SYSTEM/Administrators-only ACL.
-            Directory.CreateDirectory(path);
-            return;
-        }
-        Directory.CreateDirectory(path, OwnerAll);
-        File.SetUnixFileMode(path, OwnerAll);
-    }
+    public static void EnsureDirectory(string path) => Dsh.Runtime.OwnerOnlyStorage.EnsureDirectory(path);
 
     /** Atomically creates an owner-only file; an existing path is never replaced. */
-    public static FileStream Create(string path)
-        => OperatingSystem.IsWindows() ? CreateWindows(path) : CreateUnix(path);
-
+    public static FileStream Create(string path) => Dsh.Runtime.OwnerOnlyStorage.Create(path);
 
     /** Writes a new owner-only file, replacing whatever was at the path. */
-    public static void Write(string path, string contents)
-        => Write(path, Encoding.UTF8.GetBytes(contents));
+    public static void Write(string path, string contents) => Dsh.Runtime.OwnerOnlyStorage.Write(path, contents);
 
-    public static void Write(string path, ReadOnlySpan<byte> contents)
-    {
-        File.Delete(path);
-        using var stream = Create(path);
-        stream.Write(contents);
-    }
+    public static void Write(string path, ReadOnlySpan<byte> contents) => Dsh.Runtime.OwnerOnlyStorage.Write(path, contents);
 
     /** Atomically replaces an owner-only file via a restricted sibling temporary file. */
-    public static void WriteAtomic(string path, ReadOnlySpan<byte> contents)
-    {
-        if (Path.GetDirectoryName(path) is { Length: > 0 } directory)
-            EnsureDirectory(directory);
-        var temporary = $"{path}.{Guid.NewGuid():N}.tmp";
-        try
-        {
-            Write(temporary, contents);
-            File.Move(temporary, path, overwrite: true);
-        }
-        finally
-        {
-            if (File.Exists(temporary))
-                File.Delete(temporary);
-        }
-    }
+    public static void WriteAtomic(string path, ReadOnlySpan<byte> contents) => Dsh.Runtime.OwnerOnlyStorage.WriteAtomic(path, contents);
 
     /**
      * Binds a Unix domain socket that only the owner can connect to.
@@ -86,25 +48,4 @@ public static class OwnerOnlyFiles
             throw;
         }
     }
-
-    [UnsupportedOSPlatform("windows")]
-    private static FileStream CreateUnix(string path)
-        => new(path, new FileStreamOptions
-        {
-            Mode = FileMode.CreateNew,
-            Access = FileAccess.Write,
-            UnixCreateMode = OwnerReadWrite,
-        });
-
-    [SupportedOSPlatform("windows")]
-    private static FileStream CreateWindows(string path)
-    {
-        var security = new FileSecurity();
-        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-        var owner = WindowsIdentity.GetCurrent().User
-            ?? throw new InvalidOperationException("cannot resolve the current Windows user");
-        security.AddAccessRule(new FileSystemAccessRule(owner, FileSystemRights.FullControl, AccessControlType.Allow));
-        return new FileInfo(path).Create(FileMode.CreateNew, FileSystemRights.FullControl, FileShare.None, WriteBufferSize, FileOptions.None, security);
-    }
-
 }

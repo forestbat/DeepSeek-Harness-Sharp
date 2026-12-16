@@ -1,3 +1,4 @@
+using Dsh.Llm;
 using Dsh.Runtime.Events;
 
 namespace Dsh.Core;
@@ -7,9 +8,19 @@ public sealed record SessionCreatedNotification(Session Session) : INotification
     public static string EventName => "session/created";
 }
 
+public sealed record SessionAgentAssignedNotification(Session Session, AgentId AgentId) : INotification
+{
+    public static string EventName => "session/agentAssigned";
+}
+
 public sealed record SessionDisposedNotification(Session Session) : INotification
 {
     public static string EventName => "session/disposed";
+}
+
+public sealed record SessionDeletedNotification(SessionId SessionId) : INotification
+{
+    public static string EventName => "session/deleted";
 }
 
 public sealed record SessionEventNotification(Session Session, SessionEvent Event) : INotification
