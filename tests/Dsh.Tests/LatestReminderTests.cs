@@ -211,6 +211,7 @@ public sealed class LatestReminderTests : IDisposable
     private sealed class FakeAgent(Context ctx, string directory) : IAgent
     {
         public SessionId Id => Session.Id;
+        public AgentId AgentId => AgentId.Create(Id.Value);
 
         public Session Session { get; } = CreateTestSession(directory);
 

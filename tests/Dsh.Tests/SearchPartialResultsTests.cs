@@ -272,6 +272,7 @@ public sealed class SearchPartialResultsTests : IDisposable
     private sealed class FakeAgent(Context ctx, string cwd) : IAgent
     {
         public SessionId Id => Session.Id;
+        public AgentId AgentId => AgentId.Create(Id.Value);
 
         public Session Session { get; } = CreateTestSession(cwd);
 
