@@ -101,7 +101,7 @@ public static class AgentCoordinationTools
             "agentId", "state", "completed")),
         Execute = async (args, exec) =>
         {
-            if (args.ValueKind == JsonValueKind.Object && (args.TryGetProperty("target_id", out _) || args.TryGetProperty("backend", out _)))
+            if (HasNonEmptyArg(args, "target_id") || HasNonEmptyArg(args, "backend"))
                 throw new ArgumentException("agent_spawn only supports local persistent agents; use machine_* for remote hosts or subagent for remote targets.");
             _ = ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName)
                 ?? throw new InvalidOperationException("agent_spawn requires the persistentAgents service");
@@ -358,6 +358,12 @@ public static class AgentCoordinationTools
             && prop.GetString() is { Length: > 0 } value
             ? value
             : null;
+
+    private static bool HasNonEmptyArg(JsonElement args, string name)
+        => args.ValueKind == JsonValueKind.Object
+            && args.TryGetProperty(name, out var prop)
+            && prop.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined)
+            && (prop.ValueKind != JsonValueKind.String || !string.IsNullOrWhiteSpace(prop.GetString()));
 
     private static bool? BoolArg(JsonElement args, string name)
         => args.ValueKind == JsonValueKind.Object

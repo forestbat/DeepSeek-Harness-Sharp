@@ -137,6 +137,26 @@ public sealed class A2aRemoteClient(
             },
             cancellationToken);
 
+    internal async Task<A2aTaskResult> PollTaskAsync(
+        string target,
+        string taskId,
+        TimeSpan timeout,
+        AgentId agentId,
+        string safeTargetId,
+        CancellationToken cancellationToken = default)
+    {
+        var (_, client, http) = await ConnectAsync(target, cancellationToken).ConfigureAwait(false);
+        using (http)
+        using (client)
+        {
+            var task = await client.GetTaskAsync(new GetTaskRequest { Id = taskId }, cancellationToken).ConfigureAwait(false);
+            task = await PollAsync(client, task, timeout, cancellationToken).ConfigureAwait(false);
+            if (!IsTerminal(task.Status.State))
+                throw new TimeoutException($"Timed out waiting for agent execution {agentId.Value} (target {safeTargetId}) after {timeout}.");
+            return new A2aTaskResult(true, View(task), null, null);
+        }
+    }
+
     public Task<A2aTaskResult> CancelAsync(string target, string taskId, CancellationToken cancellationToken)
         => RunRpcAsync(
             target,
@@ -404,15 +424,26 @@ public sealed class A2aRemoteClient(
         var delayMs = AgentExecutionHandlePolling.DefaultPollInitialDelayMs;
         try
         {
-            while (!IsTerminal(task.Status.State) && (deadline is null || DateTimeOffset.UtcNow < deadline.Value))
+            while (!IsTerminal(task.Status.State))
             {
-                await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
+                if (deadline is { } limit)
+                {
+                    var remaining = limit - DateTimeOffset.UtcNow;
+                    if (remaining <= TimeSpan.Zero)
+                        break;
+                    var stepDelay = Math.Min(delayMs, Math.Max(1, (int)Math.Ceiling(remaining.TotalMilliseconds)));
+                    await Task.Delay(stepDelay, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
+                }
                 task = await client.GetTaskAsync(new GetTaskRequest { Id = task.Id }, cancellationToken).ConfigureAwait(false);
                 delayMs = Math.Min(delayMs * 2, AgentExecutionHandlePolling.DefaultPollMaxDelayMs);
             }
             return task;
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             try
             {

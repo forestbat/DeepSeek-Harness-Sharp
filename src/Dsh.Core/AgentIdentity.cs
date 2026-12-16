@@ -59,8 +59,7 @@ public sealed record AgentProfile(
     long CreatedAt = 0,
     long UpdatedAt = 0,
     IReadOnlyList<string>? Capabilities = null,
-    IReadOnlyDictionary<string, string>? Metadata = null,
-    int? DelegationDepth = null);
+    IReadOnlyDictionary<string, string>? Metadata = null);
 
 public sealed record AgentProfileRegistration(
     string Name,

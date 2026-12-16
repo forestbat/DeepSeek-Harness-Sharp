@@ -12,6 +12,7 @@ public sealed class RemoteAgentExecutionSession : IAsyncDisposable
     private readonly bool _cancelOnDispose;
     private IAgentExecutionHandle? _handle;
     private volatile bool _cancelled;
+    private int _disposed;
 
     /// <summary>Initializes a remote execution session bound optionally to an external cancellation signal.</summary>
     public RemoteAgentExecutionSession(
@@ -35,8 +36,17 @@ public sealed class RemoteAgentExecutionSession : IAsyncDisposable
     /// <summary>Requests cooperative cancellation of dispatch and the active remote handle.</summary>
     public void Cancel()
     {
+        if (Volatile.Read(ref _disposed) != 0)
+            return;
         _cancelled = true;
-        _ownAbort.Cancel();
+        try
+        {
+            _ownAbort.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
         if (Volatile.Read(ref _handle) is { } handle)
             _ = BestEffortCancelAsync(handle);
     }
@@ -97,9 +107,11 @@ public sealed class RemoteAgentExecutionSession : IAsyncDisposable
     /// <summary>Cancels and disposes owned execution resources.</summary>
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
         _cancelled = true;
-        await _ownAbort.CancelAsync().ConfigureAwait(false);
         await _parentRegistration.DisposeAsync().ConfigureAwait(false);
+        await _ownAbort.CancelAsync().ConfigureAwait(false);
         if (Volatile.Read(ref _handle) is { } handle)
         {
             if (_cancelOnDispose)

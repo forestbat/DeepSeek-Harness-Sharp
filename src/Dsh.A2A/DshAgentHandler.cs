@@ -5,6 +5,7 @@ using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Runtime;
 using Dsh.Runtime.Events;
+using Microsoft.Extensions.Caching.Memory;
 using A2AMessage = A2A.Message;
 using A2APart = A2A.Part;
 using A2ARole = A2A.Role;
@@ -30,6 +31,7 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
         public bool Owned { get; init; }
         public long LastUsedTicks { get; set; } = Environment.TickCount64;
         public int ActiveCalls { get; set; }
+        public bool Disposed { get; set; }
         public SemaphoreSlim Gate { get; } = new(1, 1);
     }
 
@@ -46,11 +48,13 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
     private readonly Context _ctx = ctx;
     private readonly string? _provider = provider;
     private readonly string? _model = model;
+    private static readonly MemoryCacheEntryOptions PreCanceledEntryOptions = new() { Size = 1 };
     private readonly Dictionary<string, SessionRecord> _sessions = [];
     /** task id -> 任务执行隔离状态: 取消只停本任务, 等待与结果采集只认本任务认领的 turn。 */
     private readonly Dictionary<string, TaskExecution> _byTask = [];
-    private readonly OrderedDictionary<string, byte> _preCanceledTasks = new();
+    private readonly MemoryCache _preCanceledTasks = new(new MemoryCacheOptions { SizeLimit = MaxPreCanceledTasks });
     private readonly Lock _gate = new();
+    private bool _disposed;
 
     public async Task ExecuteAsync(RequestContext context, AgentEventQueue eventQueue, CancellationToken cancellationToken)
     {
@@ -63,9 +67,11 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
             bool preCanceled;
             lock (_gate)
             {
-                preCanceled = _preCanceledTasks.Remove(context.TaskId);
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                preCanceled = _preCanceledTasks.TryGetValue(context.TaskId, out _);
                 if (preCanceled)
                 {
+                    _preCanceledTasks.Remove(context.TaskId);
                     taskState.CancelRequested = true;
                     taskState.Cts.Cancel();
                 }
@@ -203,8 +209,8 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
         {
             lock (_gate)
             {
-                if (_preCanceledTasks.TryAdd(context.TaskId, 0) && _preCanceledTasks.Count > MaxPreCanceledTasks)
-                    _preCanceledTasks.RemoveAt(0);
+                if (!_disposed)
+                    _preCanceledTasks.Set(context.TaskId, (byte)0, PreCanceledEntryOptions);
             }
         }
         var updater = new TaskUpdater(eventQueue, context.TaskId, context.ContextId);
@@ -216,21 +222,28 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
         List<SessionRecord> recordsToDispose;
         lock (_gate)
         {
+            if (_disposed)
+                return;
+            _disposed = true;
             recordsToDispose = [];
             foreach (var record in _sessions.Values)
             {
                 if (record.ActiveCalls == 0)
                     recordsToDispose.Add(record);
-                else if (record.Owned && record.Handle is not null)
+                else
                 {
-                    record.Agent?.Cancel(new AgentCancelCause.Disposed());
-                    record.Handle.Dispose.Dispose();
+                    record.Disposed = true;
+                    if (record.Owned && record.Handle is not null)
+                    {
+                        record.Agent?.Cancel(new AgentCancelCause.Disposed());
+                        record.Handle.Dispose.Dispose();
+                    }
                 }
             }
             _sessions.Clear();
             _byTask.Clear();
-            _preCanceledTasks.Clear();
         }
+        _preCanceledTasks.Dispose();
         foreach (var record in recordsToDispose)
         {
             if (record.Owned && record.Handle is not null)
@@ -306,11 +319,15 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
 
     private void ReleaseSessionCall(SessionRecord record)
     {
+        bool disposeGate;
         lock (_gate)
         {
             if (record.ActiveCalls > 0)
                 record.ActiveCalls--;
+            disposeGate = record.Disposed && record.ActiveCalls == 0;
         }
+        if (disposeGate)
+            record.Gate.Dispose();
     }
 
     private SessionRecord? EvictIdleSessionIfFullLocked()

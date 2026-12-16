@@ -76,8 +76,6 @@ namespace Dsh.Core;
 [JsonSerializable(typeof(AgentDeliveryResult))]
 [JsonSerializable(typeof(AgentRuntimeEvent))]
 [JsonSerializable(typeof(AgentEventSubscription))]
-[JsonSerializable(typeof(RemoteExecutionTarget))]
-[JsonSerializable(typeof(IReadOnlyList<RemoteExecutionTarget>))]
 [JsonSerializable(typeof(AgentDispatchRequest))]
 [JsonSerializable(typeof(AgentExecutionSnapshot))]
 [JsonSerializable(typeof(IReadOnlyList<SessionId>))]

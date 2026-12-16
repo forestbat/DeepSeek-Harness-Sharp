@@ -6,61 +6,13 @@ using Dsh.Runtime;
 
 namespace Dsh.A2A;
 
-public sealed class A2aAgentExecutionBackend : IAgentExecutionBackend, IDisposable
+public sealed class A2aAgentExecutionBackend(
+    IReadOnlyDictionary<string, A2aRemoteSettings> remotes,
+    A2aRemoteClient client) : IAgentExecutionBackend
 {
     public const string TargetPrefix = "a2a:";
-    private const int MaxTrackedHandles = 256;
-
-    private readonly IReadOnlyDictionary<string, A2aRemoteSettings> _remotes;
-    private readonly A2aRemoteClient _client;
-    private readonly bool _ownsClient;
-    private readonly BoundedCache<AgentId, A2aExecutionHandle> _handles = new(MaxTrackedHandles);
-
-    public A2aAgentExecutionBackend(
-        IReadOnlyDictionary<string, A2aRemoteSettings> remotes,
-        OutboundProxy? proxy = null)
-        : this(remotes, new A2aRemoteClient(remotes, proxy), ownsClient: true)
-    {
-    }
-
-    public A2aAgentExecutionBackend(
-        IReadOnlyDictionary<string, A2aRemoteSettings> remotes,
-        A2aRemoteClient client)
-        : this(remotes, client, ownsClient: false)
-    {
-    }
-
-    private A2aAgentExecutionBackend(
-        IReadOnlyDictionary<string, A2aRemoteSettings> remotes,
-        A2aRemoteClient client,
-        bool ownsClient)
-    {
-        _remotes = remotes;
-        _client = client;
-        _ownsClient = ownsClient;
-    }
-
-    public void Dispose()
-    {
-        _handles.Clear();
-        if (_ownsClient)
-            _client.Dispose();
-    }
 
     public AgentBackendKind Kind => AgentBackendKind.A2a;
-
-    public Task<IReadOnlyList<RemoteExecutionTarget>> ListTargetsAsync(CancellationToken cancellationToken = default)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        var targets = _remotes.Select(entry => new RemoteExecutionTarget(
-            TargetId: $"{TargetPrefix}{entry.Key}",
-            Kind: AgentBackendKind.A2a,
-            DisplayName: entry.Key,
-            Endpoint: A2aRemoteClient.SanitizeEndpoint(entry.Value.Url),
-            Available: !string.IsNullOrWhiteSpace(entry.Value.Url),
-            Capabilities: ["a2a"])).ToList();
-        return Task.FromResult<IReadOnlyList<RemoteExecutionTarget>>(targets);
-    }
 
     public bool CanHandle(AgentDispatchRequest request)
         => AgentTargetResolver.MatchesBackend(request, AgentBackendKind.A2a, TargetPrefix);
@@ -74,7 +26,7 @@ public sealed class A2aAgentExecutionBackend : IAgentExecutionBackend, IDisposab
         var contextId = A2aContextMapping.ResolveDispatchContextId(request);
         var waitTimeout = request.WaitTimeout ?? AgentExecutionHandlePolling.DefaultWaitTimeout;
         var prompt = request.Prompt ?? "";
-        var result = await _client.SendAsync(
+        var result = await client.SendAsync(
             remoteTarget,
             prompt,
             wait: false,
@@ -85,46 +37,10 @@ public sealed class A2aAgentExecutionBackend : IAgentExecutionBackend, IDisposab
         var resolvedContextId = A2aContextMapping.PreferReturnedContextId(result.Task?.ContextId, contextId);
         var agentId = request.AgentId ?? AgentId.Create(resolvedContextId ?? result.Task?.Id ?? Guid.NewGuid().ToString("N"));
         var sessionId = resolvedContextId is { Length: > 0 } ? SessionId.Create(resolvedContextId) : (SessionId?)null;
-        var handle = new A2aExecutionHandle(_client, remoteTarget, safeTargetId, agentId, sessionId, resolvedContextId, result, waitTimeout);
-        _handles.Set(agentId, handle, static h => h.IsCompleted);
+        var handle = new A2aExecutionHandle(client, remoteTarget, safeTargetId, agentId, sessionId, resolvedContextId, result, waitTimeout);
         if (request.WaitForCompletion && !handle.IsCompleted)
             await handle.WaitForCompletionAsync(cancellationToken).ConfigureAwait(false);
         return handle;
-    }
-
-    public async Task<IAgentExecutionHandle?> AttachAsync(
-        AgentId agentId,
-        string? targetId = null,
-        CancellationToken cancellationToken = default)
-    {
-        if (_handles.TryGet(agentId) is { } existing)
-            return existing;
-        if (AgentTargetResolver.ParsePrefixedTarget(targetId, TargetPrefix) is not { } remoteTarget)
-            return null;
-        var safeTargetId = SanitizeTargetId(targetId!);
-        try
-        {
-            var tasks = await _client.ListAsync(remoteTarget, agentId.Value, 10, cancellationToken).ConfigureAwait(false);
-            if (tasks.Tasks is not { Count: > 0 })
-                return null;
-            var latest = tasks.Tasks[^1];
-            var seedResult = new A2aTaskResult(true, latest, latest.Answer, latest.Error);
-            var handle = new A2aExecutionHandle(
-                _client,
-                remoteTarget,
-                safeTargetId,
-                agentId,
-                SessionId.Create(agentId.Value),
-                agentId.Value,
-                seedResult,
-                AgentExecutionHandlePolling.DefaultWaitTimeout);
-            _handles.Set(agentId, handle, static h => h.IsCompleted);
-            return handle;
-        }
-        catch (Exception error) when (error is not OperationCanceledException)
-        {
-            return null;
-        }
     }
 
     internal static string SanitizeTargetId(string targetId)
@@ -157,7 +73,7 @@ public sealed class A2aAgentExecutionBackend : IAgentExecutionBackend, IDisposab
                 throw new ArgumentException("A2A target id must specify a remote name or URL.", nameof(request));
             return (remote, SanitizeTargetId(targetId));
         }
-        var first = _remotes.Keys.FirstOrDefault()
+        var first = remotes.Keys.FirstOrDefault()
             ?? throw new InvalidOperationException("No A2A remotes are configured.");
         return (first, $"{TargetPrefix}{first}");
     }
@@ -206,27 +122,17 @@ public sealed class A2aAgentExecutionBackend : IAgentExecutionBackend, IDisposab
 
         public async Task<AgentExecutionSnapshot> WaitForCompletionAsync(CancellationToken cancellationToken = default)
         {
-            if (_latest.Completed)
+            if (_latest.Completed || string.IsNullOrEmpty(_lastTaskId))
                 return _latest;
-            try
-            {
-                return await AgentExecutionHandlePolling.PollUntilCompletedAsync(
-                    this,
-                    timeout: waitTimeout,
-                    cancellationToken: cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                try
-                {
-                    await CancelAsync(CancellationToken.None).ConfigureAwait(false);
-                }
-                catch (Exception)
-                {
-                    // Best-effort remote cancellation when caller aborts waiting.
-                }
-                throw;
-            }
+            var result = await client.PollTaskAsync(
+                remoteTarget,
+                _lastTaskId,
+                waitTimeout,
+                AgentId,
+                TargetId,
+                cancellationToken).ConfigureAwait(false);
+            UpdateFromResult(result);
+            return _latest;
         }
 
         public async Task<AgentExecutionSnapshot> GetStatusAsync(CancellationToken cancellationToken = default)

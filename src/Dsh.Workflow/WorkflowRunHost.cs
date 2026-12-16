@@ -154,7 +154,7 @@ public sealed class WorkflowRunHost : IWorkflowRun
                 return StartAsync(request);
 
             var effectiveBackend = AgentTargetResolver.InferBackendKind(target, backend);
-            if (effectiveBackend is AgentBackendKind.A2a or AgentBackendKind.Acp
+            if (!AgentTargetResolver.AllowsModelOverride(target, backend)
                 && (request.Provider is not null || request.Model is not null))
             {
                 throw new WorkflowError(
@@ -193,6 +193,7 @@ public sealed class WorkflowRunHost : IWorkflowRun
 
     private sealed class RemoteChildHandle : IChildHandle
     {
+        private static readonly TimeSpan RemoteExecutionWaitTimeout = TimeSpan.FromMinutes(30);
         private readonly RemoteAgentExecutionSession _session;
 
         public RemoteChildHandle(
@@ -234,7 +235,7 @@ public sealed class WorkflowRunHost : IWorkflowRun
                 AgentOptions: request.Provider is not null || request.Model is not null
                     ? new AgentOptions(request.Provider, request.Model)
                     : null);
-            var snapshot = await _session.DispatchAndWaitAsync(dispatch).ConfigureAwait(false);
+            var snapshot = await _session.DispatchAndWaitAsync(dispatch, RemoteExecutionWaitTimeout).ConfigureAwait(false);
             if (!snapshot.Completed)
                 throw new WorkflowError("remote agent did not complete", WorkflowErrorCodes.AgentResult);
             if (snapshot.Outcome == AgentExecutionOutcome.Cancelled)

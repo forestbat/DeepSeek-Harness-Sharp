@@ -202,33 +202,65 @@ public sealed class ExecutionBackendsRegressionTests
     }
 
     [Fact]
-    public async Task F6_A2aListTargets_RedactsQueryFragmentAndUserInfoCredentials()
+    public async Task F6_A2aTargetAndEndpointSanitization_RedactsQueryFragmentAndUserInfoCredentials()
     {
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
+        await using var app = builder.Build();
+        string? baseUrl = null;
+        app.Run(async http =>
+        {
+            if (http.Request.Path.Value?.EndsWith("/.well-known/agent-card.json", StringComparison.Ordinal) == true)
+            {
+                http.Response.ContentType = "application/json";
+                await http.Response.WriteAsync($$"""
+                    {
+                      "name": "f6",
+                      "description": "test",
+                      "version": "1.0",
+                      "supportedInterfaces": [{"url":"{{baseUrl}}/rpc?secret=card-secret#card-frag","protocolBinding":"JSONRPC","protocolVersion":"1.0"}],
+                      "capabilities": {"streaming": false},
+                      "defaultInputModes": ["text/plain"],
+                      "defaultOutputModes": ["text/plain"],
+                      "skills": []
+                    }
+                    """, Ct);
+                return;
+            }
+            if (http.Request.Path.StartsWithSegments("/rpc", out _))
+            {
+                using var reader = new StreamReader(http.Request.Body);
+                var body = await reader.ReadToEndAsync(Ct);
+                var id = JsonNode.Parse(body)!["id"]!.DeepClone();
+                await WriteTaskRpcAsync(http, id, "task-f6", "ctx-f6", "TASK_STATE_COMPLETED", "ok", Ct);
+            }
+        });
+        await app.StartAsync(Ct);
+        baseUrl = app.Urls.Single();
+
+        var uri = new Uri(baseUrl);
         var remotes = new Dictionary<string, A2aRemoteSettings>
         {
-            ["query-auth"] = new() { Url = "http://127.0.0.1:9001/rpc?token=super-secret-token&x-api-key=secret-key#frag-secret" },
-            ["userinfo-auth"] = new() { Url = "https://alice:hunter2@agent.example:8443/a2a?x-custom=val#anchor" },
-            ["empty"] = new() { Url = "" },
+            ["query-auth"] = new() { Url = $"{baseUrl}/rpc?token=super-secret-token&x-api-key=secret-key#frag-secret" },
         };
-        var backend = new A2aAgentExecutionBackend(remotes);
+        using var client = new A2aRemoteClient(remotes);
+        var card = await client.CardAsync("query-auth", Ct);
+        Assert.DoesNotContain(card.Interfaces, i => i.Contains("card-secret", StringComparison.Ordinal) || i.Contains("card-frag", StringComparison.Ordinal));
 
-        var targets = await backend.ListTargetsAsync(Ct);
+        var backend = new A2aAgentExecutionBackend(new Dictionary<string, A2aRemoteSettings>(), client);
+        var secretUrl = $"a2a:{uri.Scheme}://alice:hunter2@{uri.Host}:{uri.Port}/rpc?x-custom=val&token=super-secret-token#anchor";
+        await using var handle = await backend.DispatchAsync(new AgentDispatchRequest(
+            TargetId: secretUrl,
+            Prompt: "hi",
+            WaitForCompletion: false), Ct);
 
-        var queryTarget = Assert.Single(targets, t => t.TargetId == "a2a:query-auth");
-        Assert.Equal("http://127.0.0.1:9001/rpc", queryTarget.Endpoint);
-        Assert.DoesNotContain("super-secret-token", queryTarget.Endpoint, StringComparison.Ordinal);
-        Assert.DoesNotContain("secret-key", queryTarget.Endpoint, StringComparison.Ordinal);
-        Assert.DoesNotContain("?", queryTarget.Endpoint, StringComparison.Ordinal);
-        Assert.DoesNotContain("#", queryTarget.Endpoint, StringComparison.Ordinal);
-
-        var userInfoTarget = Assert.Single(targets, t => t.TargetId == "a2a:userinfo-auth");
-        Assert.Equal("https://agent.example:8443/a2a", userInfoTarget.Endpoint);
-        Assert.DoesNotContain("alice", userInfoTarget.Endpoint, StringComparison.Ordinal);
-        Assert.DoesNotContain("hunter2", userInfoTarget.Endpoint, StringComparison.Ordinal);
-
-        var emptyTarget = Assert.Single(targets, t => t.TargetId == "a2a:empty");
-        Assert.Null(emptyTarget.Endpoint);
-        Assert.False(emptyTarget.Available);
+        Assert.Equal($"a2a:{baseUrl}/rpc", handle.TargetId);
+        Assert.DoesNotContain("alice", handle.TargetId, StringComparison.Ordinal);
+        Assert.DoesNotContain("hunter2", handle.TargetId, StringComparison.Ordinal);
+        Assert.DoesNotContain("super-secret-token", handle.TargetId, StringComparison.Ordinal);
+        Assert.DoesNotContain("?", handle.TargetId, StringComparison.Ordinal);
+        Assert.DoesNotContain("#", handle.TargetId, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -793,21 +825,6 @@ public sealed class ExecutionBackendsRegressionTests
             AgentPreset: "custom-external"), Ct));
         Assert.NotEmpty(agentHost.StoppedSessions);
         agentHost.ForceReturnedKind = null;
-
-        // 4. AttachAsync skips HostSessionKinds.External PTY sessions.
-        var ptyOnlyAgentId = AgentId.Create("pty-only-agent");
-        agentHost.AddSummary(new RemoteSessionSummary(
-            ptyOnlyAgentId.Value,
-            HostSessionKinds.External,
-            "codex",
-            "/tmp",
-            "PTY codex",
-            HostSessionStatuses.Running,
-            0,
-            0,
-            0,
-            null));
-        Assert.Null(await fleet.AttachAsync(ptyOnlyAgentId, "fleet:remote-box", Ct));
     }
 
 
@@ -1347,7 +1364,9 @@ public sealed class ExecutionBackendsRegressionTests
         Assert.Equal(2, createReq.DelegationDepth);
 
         // 2. A2A rejects unsupported depth, preset, and options.
-        var a2aBackend = new A2aAgentExecutionBackend(new Dictionary<string, A2aRemoteSettings>());
+        var a2aRemotes = new Dictionary<string, A2aRemoteSettings>();
+        using var a2aClient = new A2aRemoteClient(a2aRemotes);
+        var a2aBackend = new A2aAgentExecutionBackend(a2aRemotes, a2aClient);
         await Assert.ThrowsAsync<NotSupportedException>(() => a2aBackend.DispatchAsync(new AgentDispatchRequest(
             TargetId: "a2a:http://127.0.0.1:9999",
             Prompt: "hi",
@@ -1403,6 +1422,7 @@ public sealed class ExecutionBackendsRegressionTests
         Assert.True(subDispatch.EnforceDelegationDepth);
         Assert.Equal("openai", subDispatch.AgentOptions?.Provider);
         Assert.Equal("gpt-5", subDispatch.AgentOptions?.Model);
+        Assert.Equal(TimeSpan.FromMinutes(30), subDispatch.WaitTimeout);
 
         using var wfCts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
         var wfPort = new WorkflowRunHost.SubagentChildPort(subagents, "spawn", parentAgent, null, wfCts);
@@ -1415,6 +1435,7 @@ public sealed class ExecutionBackendsRegressionTests
         Assert.False(wfDispatch.WaitForCompletion);
         Assert.Equal("anthropic", wfDispatch.AgentOptions?.Provider);
         Assert.Equal("claude-sonnet", wfDispatch.AgentOptions?.Model);
+        Assert.Equal(TimeSpan.FromMinutes(30), wfDispatch.WaitTimeout);
     }
 
     [Fact]
@@ -1553,20 +1574,14 @@ public sealed class ExecutionBackendsRegressionTests
     }
 
     [Fact]
-    public async Task R3_AcpTimeoutDoesNotCancelRunningSession_AndListTargetsAvoidsVersionProbe()
+    public async Task R3_AcpTimeoutDoesNotCancelRunningSession()
     {
-        var builtin = AgentAdapterCatalog.BuiltIn[0];
-        var availability = AgentExecutableLocator.ResolveAvailability(builtin);
-        Assert.Null(availability.Version);
-
         if (OperatingSystem.IsWindows())
             return;
 
         await using var env = await GuiTestEnvironment.CreateIsolatedAsync();
         await using var hostBackend = await HarnessRemoteHostBackend.CreateAsync(env.App, Ct);
         var router = env.App.Ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName)!;
-        var targets = await router.ListTargetsAsync(Ct);
-        Assert.Contains(targets, t => t.Kind == AgentBackendKind.Acp);
 
         var scriptDir = Path.Combine(TempTree.RepositoryRoot, "tests/.scratch/test-tmp", $"r3-acp-{Guid.NewGuid():N}");
         Directory.CreateDirectory(scriptDir);
@@ -1670,7 +1685,7 @@ public sealed class ExecutionBackendsRegressionTests
         baseUrl = app.Urls.Single();
 
         using var client = new A2aRemoteClient(new Dictionary<string, A2aRemoteSettings>(), cardCacheTtl: TimeSpan.Zero);
-        using var backend = new A2aAgentExecutionBackend(new Dictionary<string, A2aRemoteSettings>(), client);
+        var backend = new A2aAgentExecutionBackend(new Dictionary<string, A2aRemoteSettings>(), client);
         await using var handle = await backend.DispatchAsync(new AgentDispatchRequest(
             TargetId: $"a2a:{baseUrl}",
             Prompt: "start",
@@ -1706,11 +1721,14 @@ public sealed class ExecutionBackendsRegressionTests
 
             var plugin = new Dsh.A2A.Plugin();
             var reg = plugin.Apply(ctx, null);
-            var targets = await router.ListTargetsAsync(Ct);
-            Assert.Contains(targets, t => t.TargetId == "a2a:peer");
+            await using (var routed = await router.DispatchAsync(
+                new AgentDispatchRequest(TargetId: "a2a:peer", Prompt: "hello", WaitForCompletion: false), Ct))
+            {
+                Assert.Equal("a2a:peer", routed.TargetId);
+            }
             reg.Dispose();
-            var afterDisposeTargets = await router.ListTargetsAsync(Ct);
-            Assert.DoesNotContain(afterDisposeTargets, t => t.TargetId == "a2a:peer");
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                router.DispatchAsync(new AgentDispatchRequest(TargetId: "a2a:peer", Prompt: "hello"), Ct));
         }
         finally
         {
@@ -2089,9 +2107,6 @@ public sealed class ExecutionBackendsRegressionTests
         public CapturingHandle? LastHandle { get; private set; }
         public TaskCompletionSource FirstHandleCancelledOrDispatched { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public Task<IReadOnlyList<RemoteExecutionTarget>> ListTargetsAsync(CancellationToken cancellationToken = default)
-            => Task.FromResult<IReadOnlyList<RemoteExecutionTarget>>([new RemoteExecutionTarget(targetId, Kind, targetId)]);
-
         public bool CanHandle(AgentDispatchRequest request)
             => string.Equals(request.TargetId, targetId, StringComparison.OrdinalIgnoreCase);
 
@@ -2108,9 +2123,6 @@ public sealed class ExecutionBackendsRegressionTests
             FirstHandleCancelledOrDispatched.TrySetResult();
             return Task.FromResult<IAgentExecutionHandle>(LastHandle);
         }
-
-        public Task<IAgentExecutionHandle?> AttachAsync(AgentId agentId, string? tid = null, CancellationToken cancellationToken = default)
-            => Task.FromResult<IAgentExecutionHandle?>(null);
 
         public sealed class CapturingHandle(
             AgentId agentId,
@@ -2157,9 +2169,6 @@ public sealed class ExecutionBackendsRegressionTests
         public AgentDispatchRequest? LastRequest { get; private set; }
         public TaskCompletionSource<ControlledHandle> DispatchedHandle { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public Task<IReadOnlyList<RemoteExecutionTarget>> ListTargetsAsync(CancellationToken cancellationToken = default)
-            => Task.FromResult<IReadOnlyList<RemoteExecutionTarget>>([new RemoteExecutionTarget(targetId, Kind, targetId)]);
-
         public bool CanHandle(AgentDispatchRequest request)
             => string.Equals(request.TargetId, targetId, StringComparison.OrdinalIgnoreCase);
 
@@ -2174,9 +2183,6 @@ public sealed class ExecutionBackendsRegressionTests
             DispatchedHandle.TrySetResult(handle);
             return Task.FromResult<IAgentExecutionHandle>(handle);
         }
-
-        public Task<IAgentExecutionHandle?> AttachAsync(AgentId agentId, string? targetIdOverride = null, CancellationToken cancellationToken = default)
-            => Task.FromResult<IAgentExecutionHandle?>(null);
 
         public sealed class ControlledHandle(AgentId agentId, SessionId sessionId, AgentBackendKind kind, string targetId) : IAgentExecutionHandle
         {
@@ -2219,9 +2225,6 @@ public sealed class ExecutionBackendsRegressionTests
 
         public AgentBackendKind Kind => AgentBackendKind.Acp;
 
-        public Task<IReadOnlyList<RemoteExecutionTarget>> ListTargetsAsync(CancellationToken cancellationToken = default)
-            => Task.FromResult<IReadOnlyList<RemoteExecutionTarget>>([new RemoteExecutionTarget(_targetId, Kind, "Poller")]);
-
         public bool CanHandle(AgentDispatchRequest request)
             => string.Equals(request.TargetId, _targetId, StringComparison.OrdinalIgnoreCase);
 
@@ -2232,9 +2235,6 @@ public sealed class ExecutionBackendsRegressionTests
                 _targetId,
                 pollsBeforeComplete,
                 finalOutput));
-
-        public Task<IAgentExecutionHandle?> AttachAsync(AgentId agentId, string? targetId = null, CancellationToken cancellationToken = default)
-            => Task.FromResult<IAgentExecutionHandle?>(null);
 
         private sealed class PollingHandle(
             AgentId agentId,
@@ -2523,5 +2523,94 @@ public sealed class ExecutionBackendsRegressionTests
         public Task<IReadOnlyList<RemoteSessionSummary>> ListHostSessionsAsync(CancellationToken cancellationToken = default) => ListSessionsAsync(cancellationToken);
         public IAsyncEnumerable<RemoteSessionChange> HostSessionChangesAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public IAsyncEnumerable<RemoteSubagentChange> SubagentChangesAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public async Task A2aPolling_ReusesSingleConnection_AndDisposeCleansActiveCallGate()
+    {
+        var cardFetches = 0;
+        var getTaskCalls = 0;
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
+        await using var app = builder.Build();
+        string? baseUrl = null;
+        app.Run(async http =>
+        {
+            if (http.Request.Path == "/.well-known/agent-card.json")
+            {
+                Interlocked.Increment(ref cardFetches);
+                http.Response.ContentType = "application/json";
+                await http.Response.WriteAsync($$"""
+                    {
+                      "name": "poll-a2a",
+                      "description": "test",
+                      "version": "1.0",
+                      "supportedInterfaces": [{"url":"{{baseUrl}}","protocolBinding":"JSONRPC","protocolVersion":"1.0"}],
+                      "capabilities": {"streaming": false},
+                      "defaultInputModes": ["text/plain"],
+                      "defaultOutputModes": ["text/plain"],
+                      "skills": []
+                    }
+                    """, Ct);
+                return;
+            }
+            using var reader = new StreamReader(http.Request.Body);
+            var body = await reader.ReadToEndAsync(Ct);
+            var doc = JsonNode.Parse(body)!.AsObject();
+            var id = doc["id"]!.DeepClone();
+            var method = doc["method"]!.GetValue<string>();
+            if (method == "SendMessage")
+            {
+                await WriteTaskRpcAsync(http, id, "task-poll-1", "ctx-poll", "TASK_STATE_WORKING", null, Ct);
+                return;
+            }
+            if (method == "GetTask")
+            {
+                var n = Interlocked.Increment(ref getTaskCalls);
+                var state = n >= 3 ? "TASK_STATE_COMPLETED" : "TASK_STATE_WORKING";
+                var text = n >= 3 ? "done-single-conn" : null;
+                await WriteTaskRpcAsync(http, id, "task-poll-1", "ctx-poll", state, text, Ct, wrapInTask: false);
+            }
+        });
+        await app.StartAsync(Ct);
+        baseUrl = app.Urls.Single();
+
+        using var client = new A2aRemoteClient(new Dictionary<string, A2aRemoteSettings>(), cardCacheTtl: TimeSpan.Zero);
+        var backend = new A2aAgentExecutionBackend(new Dictionary<string, A2aRemoteSettings>(), client);
+        await using var handle = await backend.DispatchAsync(new AgentDispatchRequest(
+            TargetId: $"a2a:{baseUrl}",
+            Prompt: "poll-me",
+            WaitForCompletion: false), Ct);
+        Assert.Equal(1, Volatile.Read(ref cardFetches));
+        var completed = await handle.WaitForCompletionAsync(Ct);
+        Assert.Equal("done-single-conn", completed.Output);
+        Assert.True(Volatile.Read(ref getTaskCalls) >= 3);
+        // PollTaskAsync connected once for all GetTask iterations despite cardCacheTtl=0.
+        Assert.Equal(2, Volatile.Read(ref cardFetches));
+
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ctx = CreateScriptedLlmContext(async (_, token) =>
+        {
+            entered.TrySetResult();
+            try
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                return "unreachable";
+            }
+            finally
+            {
+                finished.TrySetResult();
+            }
+        });
+        using var handler = new DshAgentHandler(ctx, "test-provider", "test-model");
+        using var host = new A2aHost(handler, new A2aHostOptions());
+        host.Start();
+        using var hostClient = new A2aRemoteClient(new Dictionary<string, A2aRemoteSettings> { ["self"] = new() { Url = host.Endpoint } });
+        _ = await hostClient.SendAsync("self", "wait", wait: false, 30, null, Ct);
+        await entered.Task.WaitAsync(Ct);
+        handler.Dispose();
+        await finished.Task.WaitAsync(Ct);
     }
 }

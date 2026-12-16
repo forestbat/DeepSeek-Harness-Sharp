@@ -13,51 +13,6 @@ internal sealed class AcpAgentExecutionBackend(ExternalAgentSessions agents, Hos
 
     public AgentBackendKind Kind => AgentBackendKind.Acp;
 
-    public Task<IReadOnlyList<RemoteExecutionTarget>> ListTargetsAsync(CancellationToken cancellationToken = default)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        var catalog = ExternalAgentSessions.CatalogMetadata();
-        List<RemoteExecutionTarget> targets = [];
-        foreach (var entry in catalog)
-        {
-            if (!entry.SupportsAcp)
-                continue;
-            targets.Add(new RemoteExecutionTarget(
-                $"{TargetPrefix}{entry.AgentKind}",
-                AgentBackendKind.Acp,
-                entry.DisplayName,
-                Environment.MachineName,
-                entry.AcpPath,
-                entry.Available && entry.SupportsAcp,
-                entry.SupportsResume ? [AgentKinds.Acp, "resume"] : [AgentKinds.Acp],
-                new Dictionary<string, string>(StringComparer.Ordinal)
-                {
-                    ["agentKind"] = entry.AgentKind,
-                    ["requiresCommand"] = entry.RequiresCommand ? "true" : "false",
-                }));
-        }
-        foreach (var session in sessions.List())
-        {
-            if (session.Kind != HostSessionKinds.Acp)
-                continue;
-            targets.Add(new RemoteExecutionTarget(
-                $"{SessionTargetPrefix}{session.SessionId}",
-                AgentBackendKind.Acp,
-                session.Title ?? session.AgentKind ?? session.SessionId,
-                Environment.MachineName,
-                session.ProjectPath,
-                session.Status != HostSessionStatuses.Exited,
-                [AgentKinds.Acp, "resume"],
-                new Dictionary<string, string>(StringComparer.Ordinal)
-                {
-                    ["sessionId"] = session.SessionId,
-                    ["agentKind"] = session.AgentKind ?? AgentKinds.Acp,
-                    ["status"] = session.Status,
-                }));
-        }
-        return Task.FromResult<IReadOnlyList<RemoteExecutionTarget>>(targets);
-    }
-
     public bool CanHandle(AgentDispatchRequest request)
         => AgentTargetResolver.MatchesBackend(request, AgentBackendKind.Acp, TargetPrefix)
             || (request.SessionId is { } sessionId && agents.IsAcp(sessionId.Value));
@@ -101,23 +56,6 @@ internal sealed class AcpAgentExecutionBackend(ExternalAgentSessions agents, Hos
             throw new NotSupportedException("ACP execution backend does not support enforcing delegation depth.");
         if (AgentTargetResolver.HasExplicitModelOptions(request.AgentOptions))
             throw new NotSupportedException("ACP execution backend does not support explicit AgentOptions overrides.");
-    }
-
-    public Task<IAgentExecutionHandle?> AttachAsync(AgentId agentId, string? targetId = null, CancellationToken cancellationToken = default)
-    {
-        var candidateSessionId = AgentTargetResolver.ParsePrefixedTarget(targetId, SessionTargetPrefix) ?? agentId.Value;
-        var summary = sessions.Get(candidateSessionId);
-        if (summary is null || summary.Kind != HostSessionKinds.Acp)
-            return Task.FromResult<IAgentExecutionHandle?>(null);
-
-        IAgentExecutionHandle handle = new AcpExecutionHandle(
-            agents,
-            sessions,
-            agentId,
-            SessionId.Create(summary.SessionId),
-            targetId ?? $"{SessionTargetPrefix}{summary.SessionId}",
-            AgentExecutionHandlePolling.DefaultWaitTimeout);
-        return Task.FromResult<IAgentExecutionHandle?>(handle);
     }
 
     private async Task<IAgentExecutionHandle> DispatchExistingAsync(

@@ -3,7 +3,7 @@ using Dsh.Runtime;
 
 namespace Dsh.Agent;
 
-/** Dispatches and attaches agents across local and registered remote execution backends. */
+/** Dispatches agents across local and registered remote execution backends. */
 public sealed class AgentExecutionRouter : Service, IAgentExecutionRouter
 {
     private readonly Lock _gate = new();
@@ -30,18 +30,6 @@ public sealed class AgentExecutionRouter : Service, IAgentExecutionRouter
         });
     }
 
-    public async Task<IReadOnlyList<RemoteExecutionTarget>> ListTargetsAsync(CancellationToken cancellationToken = default)
-    {
-        var backends = SnapshotBackends();
-        var targets = new List<RemoteExecutionTarget>();
-        foreach (var backend in backends)
-        {
-            var batch = await backend.ListTargetsAsync(cancellationToken).ConfigureAwait(false);
-            targets.AddRange(batch);
-        }
-        return targets;
-    }
-
     public async Task<IAgentExecutionHandle> DispatchAsync(AgentDispatchRequest request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -54,23 +42,6 @@ public sealed class AgentExecutionRouter : Service, IAgentExecutionRouter
                 return await backend.DispatchAsync(request, cancellationToken).ConfigureAwait(false);
         }
         throw new InvalidOperationException("no registered execution backend can handle the agent dispatch request");
-    }
-
-    public async Task<IAgentExecutionHandle?> AttachAsync(
-        AgentId agentId,
-        AgentBackendKind? preferredBackend = null,
-        string? targetId = null,
-        CancellationToken cancellationToken = default)
-    {
-        var backends = SnapshotBackends();
-        foreach (var backend in backends)
-        {
-            if (preferredBackend is { } preferred && backend.Kind != preferred)
-                continue;
-            if (await backend.AttachAsync(agentId, targetId, cancellationToken).ConfigureAwait(false) is { } handle)
-                return handle;
-        }
-        return null;
     }
 
     private List<IAgentExecutionBackend> SnapshotBackends()

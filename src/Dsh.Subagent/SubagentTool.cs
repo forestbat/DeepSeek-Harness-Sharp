@@ -326,16 +326,10 @@ public static class SubagentTool
         string? target,
         AgentBackendKind? backend,
         string? persona)
-    {
-        if (!isRemote || !usesDefaultModelSetting || hasExplicitCallModelArgs)
-            return false;
-        var effectiveBackend = AgentTargetResolver.InferBackendKind(target, backend);
-        if (effectiveBackend is AgentBackendKind.A2a or AgentBackendKind.Acp)
-            return true;
-        return effectiveBackend == AgentBackendKind.Fleet
-            && persona is { Length: > 0 }
-            && !string.Equals(persona, "dsharp", StringComparison.Ordinal);
-    }
+        => isRemote
+            && usesDefaultModelSetting
+            && !hasExplicitCallModelArgs
+            && !AgentTargetResolver.AllowsModelOverride(target, backend, persona);
 
     private static string? OptionalStringField(JsonElement args, string name)
         => args.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String

@@ -3,16 +3,6 @@ using Dsh.Llm;
 
 namespace Dsh.Core;
 
-public sealed record RemoteExecutionTarget(
-    string TargetId,
-    AgentBackendKind Kind,
-    string DisplayName,
-    string? MachineName = null,
-    string? Endpoint = null,
-    bool Available = true,
-    IReadOnlyList<string>? Capabilities = null,
-    IReadOnlyDictionary<string, string>? Metadata = null);
-
 public sealed record AgentDispatchRequest(
     string? TargetId = null,
     AgentBackendKind? PreferredBackend = null,
@@ -69,7 +59,7 @@ public static class AgentExecutionHandlePolling
 {
     public const int DefaultPollInitialDelayMs = 100;
     public const int DefaultPollMaxDelayMs = 1000;
-    public static readonly TimeSpan DefaultWaitTimeout = TimeSpan.FromMinutes(30);
+    public static readonly TimeSpan DefaultWaitTimeout = TimeSpan.FromSeconds(120);
 
     /// <summary>Polls an execution handle until completion or throws <see cref="TimeoutException"/> once the timeout expires.</summary>
     public static async Task<AgentExecutionSnapshot> PollUntilCompletedAsync(
@@ -114,10 +104,8 @@ public interface IAgentExecutionBackend
 {
     AgentBackendKind Kind { get; }
 
-    Task<IReadOnlyList<RemoteExecutionTarget>> ListTargetsAsync(CancellationToken cancellationToken = default);
     bool CanHandle(AgentDispatchRequest request);
     Task<IAgentExecutionHandle> DispatchAsync(AgentDispatchRequest request, CancellationToken cancellationToken = default);
-    Task<IAgentExecutionHandle?> AttachAsync(AgentId agentId, string? targetId = null, CancellationToken cancellationToken = default);
 }
 
 public interface IAgentExecutionRouter
@@ -125,7 +113,5 @@ public interface IAgentExecutionRouter
     const string ServiceName = "agentExecutionRouter";
 
     IDisposable RegisterBackend(IAgentExecutionBackend backend);
-    Task<IReadOnlyList<RemoteExecutionTarget>> ListTargetsAsync(CancellationToken cancellationToken = default);
     Task<IAgentExecutionHandle> DispatchAsync(AgentDispatchRequest request, CancellationToken cancellationToken = default);
-    Task<IAgentExecutionHandle?> AttachAsync(AgentId agentId, AgentBackendKind? preferredBackend = null, string? targetId = null, CancellationToken cancellationToken = default);
 }

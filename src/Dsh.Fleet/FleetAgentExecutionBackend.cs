@@ -12,15 +12,12 @@ namespace Dsh.Fleet;
 public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDisposable
 {
     public const string TargetPrefix = "fleet:";
-    private const string LocalMachineName = MachineSpec.LocalName;
-    private const int MaxTrackedHandles = 256;
 
     private readonly IMachineCatalog _catalog;
     private readonly FleetClientLease _clientLease;
     private readonly HarnessHome? _home;
     private readonly string? _defaultCwd;
     private readonly TimeSpan _connectWait;
-    private readonly BoundedCache<AgentId, FleetExecutionHandle> _handles = new(MaxTrackedHandles);
 
     public FleetAgentExecutionBackend(FleetService fleet, SessionToolSettings? settings = null)
         : this(
@@ -47,34 +44,6 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
     }
 
     public AgentBackendKind Kind => AgentBackendKind.Fleet;
-
-    public Task<IReadOnlyList<RemoteExecutionTarget>> ListTargetsAsync(CancellationToken cancellationToken = default)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        var config = _catalog.Load();
-        var activeClient = _clientLease.Current;
-
-        var targets = new List<RemoteExecutionTarget>(config.Machines.Count);
-        foreach (var machine in config.Machines)
-        {
-            var connection = activeClient?.Find(machine.Name);
-            var available = connection is null || connection.State != MachineConnectionState.Offline;
-            targets.Add(new RemoteExecutionTarget(
-                TargetId: $"{TargetPrefix}{machine.Name}",
-                Kind: AgentBackendKind.Fleet,
-                DisplayName: machine.Name,
-                MachineName: machine.Name,
-                Endpoint: machine.Target,
-                Available: available,
-                Capabilities: ["fleet", machine.Kind],
-                Metadata: new Dictionary<string, string>
-                {
-                    ["kind"] = machine.Kind,
-                    ["target"] = machine.Target,
-                }));
-        }
-        return Task.FromResult<IReadOnlyList<RemoteExecutionTarget>>(targets);
-    }
 
     public bool CanHandle(AgentDispatchRequest request)
         => AgentTargetResolver.MatchesBackend(request, AgentBackendKind.Fleet, TargetPrefix);
@@ -111,7 +80,6 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
             hasPrompt,
             messageId,
             requiresTurnStart);
-        _handles.Set(agentId, handle, static h => h.IsCompleted);
 
         if (!initialSent && request.Prompt is { Length: > 0 } prompt)
         {
@@ -127,34 +95,7 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
         return handle;
     }
 
-    public async Task<IAgentExecutionHandle?> AttachAsync(
-        AgentId agentId,
-        string? targetId = null,
-        CancellationToken cancellationToken = default)
-    {
-        _clientLease.ThrowIfDisposed(this);
-        if (_handles.TryGet(agentId) is { } existing)
-            return existing;
-
-        var client = await _clientLease.GetOrStartAsync(cancellationToken, _connectWait).ConfigureAwait(false);
-        var candidates = SelectCandidateMachines(client, targetId);
-        foreach (var machine in candidates)
-        {
-            var matched = await TryAttachOnMachineAsync(machine, agentId, cancellationToken).ConfigureAwait(false);
-            if (matched is not null)
-            {
-                _handles.Set(agentId, matched, static h => h.IsCompleted);
-                return matched;
-            }
-        }
-        return null;
-    }
-
-    public void Dispose()
-    {
-        _handles.Clear();
-        _clientLease.Dispose();
-    }
+    public void Dispose() => _clientLease.Dispose();
 
     private string ResolveMachineName(AgentDispatchRequest request)
     {
@@ -276,53 +217,6 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
     private static bool IsActiveStatus(string? status)
         => status is HostSessionStatuses.Running or HostSessionStatuses.WaitingForUser;
 
-    private IReadOnlyList<IWorkspaceMachine> SelectCandidateMachines(IWorkspaceClient client, string? targetId)
-    {
-        if (AgentTargetResolver.ParsePrefixedTarget(targetId, TargetPrefix) is { } name)
-            return client.Find(name) is { } found ? [found] : [];
-        return [.. client.Machines.Where(machine => !string.Equals(machine.Machine.Name, LocalMachineName, StringComparison.Ordinal))];
-    }
-
-    private async Task<FleetExecutionHandle?> TryAttachOnMachineAsync(
-        IWorkspaceMachine machine,
-        AgentId agentId,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            if (await FleetSessionDriver.TryLeaseAsync(machine, _connectWait, cancellationToken).ConfigureAwait(false) is not { } lease)
-                return null;
-            var sessions = await lease.Client.ListSessionsAsync(cancellationToken).ConfigureAwait(false);
-            var match = sessions.FirstOrDefault(summary =>
-                (string.Equals(summary.SessionId, agentId.Value, StringComparison.Ordinal)
-                    || summary.Header.AgentId == agentId)
-                && summary.Kind != HostSessionKinds.External
-                && summary.Kind != HostSessionKinds.Terminal);
-            if (match is null)
-                return null;
-            var isExternal = match.AgentKind is { Length: > 0 } kind
-                && !string.Equals(kind, HostAgentKinds.Dsharp, StringComparison.Ordinal);
-            var snapshot = await lease.Client.GetSessionSnapshotAsync(match.SessionId, cancellationToken).ConfigureAwait(false);
-            return new FleetExecutionHandle(
-                machine,
-                agentId,
-                SessionId.Create(match.SessionId),
-                $"{TargetPrefix}{machine.Machine.Name}",
-                isExternal,
-                lease.Client.Supports(HostProtocol.MessageCorrelationCapability),
-                _connectWait,
-                AgentExecutionHandlePolling.DefaultWaitTimeout,
-                snapshot.TotalEventCount,
-                awaitingTurn: false,
-                expectedMessageId: null,
-                requiresTurnStart: false);
-        }
-        catch (Exception error) when (error is not OperationCanceledException)
-        {
-            return null;
-        }
-    }
-
     private sealed class FleetExecutionHandle(
         IWorkspaceMachine machine,
         AgentId agentId,
@@ -360,7 +254,6 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
         public SessionId? SessionId { get; } = sessionId;
         public AgentBackendKind BackendKind => AgentBackendKind.Fleet;
         public string TargetId { get; } = targetId;
-        internal bool IsCompleted => _latest.Completed;
 
         public async Task<AgentExecutionSnapshot> SendAsync(
             string message,

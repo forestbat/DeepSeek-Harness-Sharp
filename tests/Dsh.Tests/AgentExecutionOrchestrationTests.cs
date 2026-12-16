@@ -492,30 +492,24 @@ public sealed class AgentExecutionOrchestrationTests
             => throw new NotSupportedException();
     }
 
-    private sealed class MockExecutionBackend(AgentBackendKind kind, params RemoteExecutionTarget[] targets) : IAgentExecutionBackend
+    private sealed class MockExecutionBackend(AgentBackendKind kind, params string[] targetIds) : IAgentExecutionBackend
     {
         public AgentBackendKind Kind { get; } = kind;
         public List<AgentDispatchRequest> Dispatches { get; } = [];
 
-        public Task<IReadOnlyList<RemoteExecutionTarget>> ListTargetsAsync(CancellationToken cancellationToken = default)
-            => Task.FromResult<IReadOnlyList<RemoteExecutionTarget>>(targets);
-
         public bool CanHandle(AgentDispatchRequest request)
             => request.TargetId is { Length: > 0 } tid
-                ? targets.Any(t => string.Equals(t.TargetId, tid, StringComparison.OrdinalIgnoreCase))
+                ? targetIds.Any(t => string.Equals(t, tid, StringComparison.OrdinalIgnoreCase))
                 : request.PreferredBackend == Kind;
 
         public Task<IAgentExecutionHandle> DispatchAsync(AgentDispatchRequest request, CancellationToken cancellationToken = default)
         {
             Dispatches.Add(request);
-            var targetId = request.TargetId ?? targets[0].TargetId;
+            var targetId = request.TargetId ?? targetIds[0];
             var agentId = request.AgentId ?? AgentId.New();
             var sessionId = request.SessionId ?? SessionId.Create($"mock-{Guid.NewGuid():N}");
             return Task.FromResult<IAgentExecutionHandle>(new MockHandle(agentId, sessionId, Kind, targetId, $"mock:{request.Prompt}"));
         }
-
-        public Task<IAgentExecutionHandle?> AttachAsync(AgentId agentId, string? targetId = null, CancellationToken cancellationToken = default)
-            => Task.FromResult<IAgentExecutionHandle?>(null);
 
         private sealed class MockHandle(
             AgentId agentId,
@@ -571,32 +565,23 @@ public sealed class AgentExecutionOrchestrationTests
         {
             ["reviewer"] = new() { Url = a2aHost.Endpoint },
         };
-        using var a2aBackend = new A2aAgentExecutionBackend(remotes);
-        var acpBackend = new MockExecutionBackend(
-            AgentBackendKind.Acp,
-            new RemoteExecutionTarget("acp:codex", AgentBackendKind.Acp, "Codex"));
+        using var a2aClient = new A2aRemoteClient(remotes);
+        var a2aBackend = new A2aAgentExecutionBackend(remotes, a2aClient);
+        var acpBackend = new MockExecutionBackend(AgentBackendKind.Acp, "acp:codex");
 
         var router = new AgentExecutionRouter(new Context());
         using var r1 = router.RegisterBackend(fleetBackend);
         using var r2 = router.RegisterBackend(a2aBackend);
         using var r3 = router.RegisterBackend(acpBackend);
 
-        var targets = await router.ListTargetsAsync(ct);
-        Assert.Contains(targets, t => t.TargetId == LocalAgentExecutionBackend.LocalTargetId && t.Kind == AgentBackendKind.Local);
-        Assert.Contains(targets, t => t.TargetId == "fleet:gpu-box" && t.Kind == AgentBackendKind.Fleet);
-        Assert.Contains(targets, t => t.TargetId == "a2a:reviewer" && t.Kind == AgentBackendKind.A2a);
-        Assert.Contains(targets, t => t.TargetId == "acp:codex" && t.Kind == AgentBackendKind.Acp);
-
         await using var fleetHandle = await router.DispatchAsync(
             new AgentDispatchRequest(TargetId: "fleet:gpu-box", Prompt: "run tests"), ct);
         var fleetStatus = await fleetHandle.GetStatusAsync(ct);
         Assert.Equal("fleet-reply:run tests", fleetStatus.Output);
 
-        var attachedFleet = await router.AttachAsync(fleetHandle.AgentId, AgentBackendKind.Fleet, "fleet:gpu-box", ct);
-        Assert.NotNull(attachedFleet);
-        var followFleet = await attachedFleet!.SendAsync("follow-up", cancellationToken: ct);
+        var followFleet = await fleetHandle.SendAsync("follow-up", cancellationToken: ct);
         Assert.Equal("fleet-reply:follow-up", followFleet.Output);
-        await attachedFleet.CancelAsync(ct);
+        await fleetHandle.CancelAsync(ct);
         Assert.Single(fleetHost.InterruptedSessions);
 
         await using var a2aHandle = await router.DispatchAsync(
@@ -856,9 +841,7 @@ public sealed class AgentExecutionOrchestrationTests
         ]));
 
         var router = new AgentExecutionRouter(ctx);
-        var remoteMock = new MockExecutionBackend(
-            AgentBackendKind.Fleet,
-            new RemoteExecutionTarget("fleet:worker-1", AgentBackendKind.Fleet, "worker-1"));
+        var remoteMock = new MockExecutionBackend(AgentBackendKind.Fleet, "fleet:worker-1");
         using var routerBackend = router.RegisterBackend(remoteMock);
 
         var parentHandle = await agents.Create(new CreateAgentOptions(
@@ -955,62 +938,61 @@ public sealed class AgentExecutionOrchestrationTests
     }
 
     [Fact]
-    public void BoundedCache_EarlyEvictionMaintainsAccurateFifoOrder()
-    {
-        var cache = new BoundedCache<string, object>(2);
-        var settled = new object();
-        var active = new object();
-        cache.Set("A", settled);
-        cache.Set("B", active);
-
-        // Early eviction via isEvictableFirst removes "A" from both dictionary and order queue.
-        cache.Set("C", settled, v => ReferenceEquals(v, settled));
-        Assert.Null(cache.TryGet("A"));
-        Assert.Same(active, cache.TryGet("B"));
-        Assert.Same(settled, cache.TryGet("C"));
-
-        // Re-inserting "A" later evicts "C" (evictable) instead of creating duplicate queue entries.
-        cache.Set("A", active, v => ReferenceEquals(v, settled));
-        Assert.Same(active, cache.TryGet("B"));
-        Assert.Same(active, cache.TryGet("A"));
-        Assert.Null(cache.TryGet("C"));
-
-        // Filling again evicts oldest ("B"), keeping re-inserted "A".
-        cache.Set("D", active);
-        Assert.Null(cache.TryGet("B"));
-        Assert.Same(active, cache.TryGet("A"));
-        Assert.Same(active, cache.TryGet("D"));
-    }
-
-    [Fact]
-    public async Task AgentExecutionRouter_EnforcesKindUniqueness_AndDispatchesInFifoOrder()
+    public async Task AgentExecutionRouter_EnforcesKindUniqueness_AndDispatchesToMatchingBackend()
     {
         var router = new AgentExecutionRouter(new Context());
-        var duplicateLocal = new MockExecutionBackend(
-            AgentBackendKind.Local,
-            new RemoteExecutionTarget("local:dup", AgentBackendKind.Local, "Duplicate Local"));
+        var duplicateLocal = new MockExecutionBackend(AgentBackendKind.Local, "local:dup");
         Assert.Throws<InvalidOperationException>(() => router.RegisterBackend(duplicateLocal));
 
-        var fleetFirst = new MockExecutionBackend(
-            AgentBackendKind.Fleet,
-            new RemoteExecutionTarget("fleet:one", AgentBackendKind.Fleet, "Fleet One"));
-        var a2aSecond = new MockExecutionBackend(
-            AgentBackendKind.A2a,
-            new RemoteExecutionTarget("a2a:two", AgentBackendKind.A2a, "A2A Two"));
+        var fleetFirst = new MockExecutionBackend(AgentBackendKind.Fleet, "fleet:one");
+        var a2aSecond = new MockExecutionBackend(AgentBackendKind.A2a, "a2a:two");
         using var rFleet = router.RegisterBackend(fleetFirst);
         using var rA2a = router.RegisterBackend(a2aSecond);
-        Assert.Throws<InvalidOperationException>(() => router.RegisterBackend(new MockExecutionBackend(
-            AgentBackendKind.Fleet,
-            new RemoteExecutionTarget("fleet:dup", AgentBackendKind.Fleet, "Fleet Dup"))));
-
-        var targets = await router.ListTargetsAsync(TestContext.Current.CancellationToken);
-        Assert.Equal(["local", "fleet:one", "a2a:two"], targets.Select(t => t.TargetId));
+        Assert.Throws<InvalidOperationException>(() => router.RegisterBackend(new MockExecutionBackend(AgentBackendKind.Fleet, "fleet:dup")));
 
         await using var handle = await router.DispatchAsync(
             new AgentDispatchRequest(TargetId: "fleet:one", Prompt: "fifo"),
             TestContext.Current.CancellationToken);
         Assert.Single(fleetFirst.Dispatches);
         Assert.Empty(a2aSecond.Dispatches);
+    }
+
+    [Fact]
+    public async Task ExecutionDefaults_ModelOverridePolicy_NullSpawnArgs_AndDisposeRaceHold()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        Assert.Equal(TimeSpan.FromSeconds(120), AgentExecutionHandlePolling.DefaultWaitTimeout);
+        Assert.False(AgentTargetResolver.AllowsModelOverride("a2a:peer", null));
+        Assert.False(AgentTargetResolver.AllowsModelOverride("acp:codex", null));
+        Assert.False(AgentTargetResolver.AllowsModelOverride("fleet:box", null, "codex"));
+        Assert.True(AgentTargetResolver.AllowsModelOverride("fleet:box", null, "dsharp"));
+        Assert.True(AgentTargetResolver.AllowsModelOverride("fleet:box", null));
+
+        using var parentCts = new CancellationTokenSource();
+        var session = new RemoteAgentExecutionSession(new AgentExecutionRouter(new Context()), parentCts.Token);
+        await session.DisposeAsync();
+        parentCts.Cancel();
+        session.Cancel();
+
+        var ctx = new Context();
+        _ = new SessionStore(ctx);
+        _ = new SystemPrompt(ctx, new SystemPromptConfig());
+        var tools = new ToolRuntime(ctx);
+        _ = new LlmRuntime(ctx);
+        var agents = new AgentRegistry(ctx);
+        _ = new AgentLoop(ctx);
+        using var persistent = new PersistentAgentManager(ctx);
+        using var coordReg = AgentCoordinationTools.Register(ctx);
+        var caller = await agents.Create(new CreateAgentOptions(SessionId.Create("spawn-caller")), ct);
+        using var callerDispose = caller.Dispose;
+
+        var emptyNullResult = await ExecuteTool(tools, caller.Agent, "agent_spawn",
+            new JsonObject { ["name"] = "NullTarget", ["target_id"] = null, ["backend"] = "" }, ct);
+        Assert.IsType<ToolExecutionResult.Success>(emptyNullResult);
+
+        var remoteArgResult = await ExecuteTool(tools, caller.Agent, "agent_spawn",
+            new JsonObject { ["name"] = "RemoteTarget", ["target_id"] = "fleet:box" }, ct);
+        Assert.True(remoteArgResult.IsError);
     }
 
     [Fact]
@@ -1028,7 +1010,6 @@ public sealed class AgentExecutionOrchestrationTests
 
         await Assert.ThrowsAsync<TimeoutException>(() => hangingBackend.DispatchAsync(
             new AgentDispatchRequest(TargetId: "fleet:unreachable-ssh", Prompt: "hi"), ct));
-        Assert.Null(await hangingBackend.AttachAsync(AgentId.Create("missing"), "fleet:unreachable-ssh", ct));
 
         // 2. Offline machine fails immediately without blocking on reconnect.
         var offlineMachine = new UnreachableFleetMachine(spec, MachineConnectionState.Offline, hangWaitConnected: false);
@@ -1062,12 +1043,8 @@ public sealed class AgentExecutionOrchestrationTests
         ]));
 
         var router = new AgentExecutionRouter(ctx);
-        using var fleetBackendReg = router.RegisterBackend(new MockExecutionBackend(
-            AgentBackendKind.Fleet,
-            new RemoteExecutionTarget("fleet:gpu-node", AgentBackendKind.Fleet, "gpu-node")));
-        using var a2aBackendReg = router.RegisterBackend(new MockExecutionBackend(
-            AgentBackendKind.A2a,
-            new RemoteExecutionTarget("a2a:reviewer", AgentBackendKind.A2a, "reviewer")));
+        using var fleetBackendReg = router.RegisterBackend(new MockExecutionBackend(AgentBackendKind.Fleet, "fleet:gpu-node"));
+        using var a2aBackendReg = router.RegisterBackend(new MockExecutionBackend(AgentBackendKind.A2a, "a2a:reviewer"));
 
         var workflow = new WorkerThreadWorkflowEngine(ctx, null);
         var parentHandle = await ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!.Create(new CreateAgentOptions(

@@ -83,6 +83,20 @@ public static class AgentTargetResolver
             return AgentBackendKind.Acp;
         return null;
     }
+
+    public static bool AllowsModelOverride(string? targetId, AgentBackendKind? preferredBackend, string? persona = null)
+    {
+        var effectiveBackend = InferBackendKind(targetId, preferredBackend);
+        if (effectiveBackend is AgentBackendKind.A2a or AgentBackendKind.Acp)
+            return false;
+        if (effectiveBackend == AgentBackendKind.Fleet
+            && persona is { Length: > 0 }
+            && !string.Equals(persona, "dsharp", StringComparison.Ordinal))
+        {
+            return false;
+        }
+        return true;
+    }
 }
 
 /** Shared summary of the latest or targeted turn extracted from session events. */

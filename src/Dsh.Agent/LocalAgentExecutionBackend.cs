@@ -11,21 +11,6 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
 
     public AgentBackendKind Kind => AgentBackendKind.Local;
 
-    public Task<IReadOnlyList<RemoteExecutionTarget>> ListTargetsAsync(CancellationToken cancellationToken = default)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        IReadOnlyList<RemoteExecutionTarget> targets =
-        [
-            new RemoteExecutionTarget(
-                LocalTargetId,
-                AgentBackendKind.Local,
-                "Local Runtime",
-                Environment.MachineName,
-                Available: true),
-        ];
-        return Task.FromResult(targets);
-    }
-
     public bool CanHandle(AgentDispatchRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -70,32 +55,6 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
         }
 
         return handle;
-    }
-
-    public async Task<IAgentExecutionHandle?> AttachAsync(
-        AgentId agentId,
-        string? targetId = null,
-        CancellationToken cancellationToken = default)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        if (targetId is not null
-            && !string.Equals(targetId, LocalTargetId, StringComparison.OrdinalIgnoreCase)
-            && !string.Equals(targetId, Environment.MachineName, StringComparison.OrdinalIgnoreCase))
-        {
-            return null;
-        }
-
-        var manager = ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, false);
-        if (AgentTargetResolver.ResolveLiveAgent(ctx, agentId) is { } live)
-            return new LocalAgentExecutionHandle(ctx, live, AgentExecutionHandlePolling.DefaultWaitTimeout);
-
-        if (manager?.Get(agentId) is { BackendKind: AgentBackendKind.Local, State: not AgentLifecycleState.Disposed })
-        {
-            var woken = await manager.WakeAsync(agentId, cancellationToken).ConfigureAwait(false);
-            return new LocalAgentExecutionHandle(ctx, woken, AgentExecutionHandlePolling.DefaultWaitTimeout);
-        }
-
-        return null;
     }
 
     private async Task<IAgent> ResolveOrCreateAgentAsync(AgentDispatchRequest request, CancellationToken cancellationToken)

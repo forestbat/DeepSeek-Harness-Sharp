@@ -183,7 +183,7 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         if (AgentTargetResolver.IsLocalTarget(targetId, backend))
             return StartAsync(name, request);
 
-        if (TryGetProvider(name) is { InheritsParentContext: true })
+        if (GetProvider(name) is { InheritsParentContext: true })
         {
             throw new SubagentException(
                 "remote subagent execution does not support forked parent context",
@@ -212,9 +212,6 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         return Task.FromResult(ObserveRun(name, request.Parent, remote));
     }
 
-    private ISubagentProvider? TryGetProvider(string name)
-        => GetProvider(name);
-
     private static void ValidateRemoteAgentOptions(
         string? targetId,
         AgentBackendKind? backend,
@@ -222,37 +219,26 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         string? persona)
     {
         var effectiveBackend = AgentTargetResolver.InferBackendKind(targetId, backend);
-        if (effectiveBackend is AgentBackendKind.A2a or AgentBackendKind.Acp)
+        if (!AgentTargetResolver.AllowsModelOverride(targetId, backend, persona) && AgentTargetResolver.HasExplicitModelOptions(options))
         {
-            if (AgentTargetResolver.HasExplicitModelOptions(options))
-            {
-                throw new SubagentException(
-                    $"{effectiveBackend} subagent execution does not support explicit provider, model, or reasoning options",
-                    SubagentErrorCodes.UnsupportedCapability);
-            }
-            if (effectiveBackend == AgentBackendKind.A2a && persona is { Length: > 0 })
-            {
-                throw new SubagentException(
-                    "A2A subagent execution does not support agent presets (persona)",
-                    SubagentErrorCodes.UnsupportedCapability);
-            }
+            var scope = effectiveBackend == AgentBackendKind.Fleet
+                ? $"Fleet external preset \"{persona}\""
+                : $"{effectiveBackend} subagent execution";
+            throw new SubagentException(
+                $"{scope} does not support explicit model options",
+                SubagentErrorCodes.UnsupportedCapability);
         }
-        else if (effectiveBackend == AgentBackendKind.Fleet && options is not null)
+        if (effectiveBackend == AgentBackendKind.A2a && persona is { Length: > 0 })
         {
-            if (options.MaxTokens is not null)
-            {
-                throw new SubagentException(
-                    "Fleet subagent execution does not support overriding maxTokens",
-                    SubagentErrorCodes.UnsupportedCapability);
-            }
-            if (persona is { Length: > 0 }
-                && !string.Equals(persona, "dsharp", StringComparison.Ordinal)
-                && AgentTargetResolver.HasExplicitModelOptions(options))
-            {
-                throw new SubagentException(
-                    $"Fleet external preset \"{persona}\" does not support explicit model options",
-                    SubagentErrorCodes.UnsupportedCapability);
-            }
+            throw new SubagentException(
+                "A2A subagent execution does not support agent presets (persona)",
+                SubagentErrorCodes.UnsupportedCapability);
+        }
+        if (effectiveBackend == AgentBackendKind.Fleet && options?.MaxTokens is not null)
+        {
+            throw new SubagentException(
+                "Fleet subagent execution does not support overriding maxTokens",
+                SubagentErrorCodes.UnsupportedCapability);
         }
     }
 
@@ -433,6 +419,7 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
 
     private sealed class RemoteSubagentRun : ISubagentRun
     {
+        private static readonly TimeSpan RemoteExecutionWaitTimeout = TimeSpan.FromMinutes(30);
         private readonly RemoteAgentExecutionSession _session;
 
         public RemoteSubagentRun(
@@ -486,7 +473,7 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
                     DelegationDepth: childDepth,
                     EnforceDelegationDepth: request.MaxDepth is not null,
                     AgentOptions: request.AgentOptions);
-                var snapshot = await _session.DispatchAndWaitAsync(dispatch).ConfigureAwait(false);
+                var snapshot = await _session.DispatchAndWaitAsync(dispatch, RemoteExecutionWaitTimeout).ConfigureAwait(false);
                 return ToSubagentResult(snapshot);
             }
             catch (OperationCanceledException) when (_session.IsCancellationRequested)
