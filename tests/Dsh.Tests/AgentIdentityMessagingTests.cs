@@ -97,7 +97,7 @@ public sealed class AgentIdentityMessagingTests : IDisposable
 
             Assert.Null(harness.Agents.Get(initialSessionId));
             Assert.Null(harness.Agents.GetByAgent(agentId));
-            var suspended = harness.Manager.Get(agentId)!;
+            var suspended = harness.Manager.GetWithSessions(agentId)!;
             Assert.Equal(AgentLifecycleState.Suspended, suspended.State);
             Assert.Equal(initialSessionId, suspended.ActiveSessionId);
             Assert.True(File.Exists(Path.Combine(harness.Paths.Path("agents"), "profiles.json")));

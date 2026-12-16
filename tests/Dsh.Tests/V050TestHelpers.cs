@@ -205,12 +205,14 @@ internal sealed class V050AgentRuntimeHarness : IDisposable
 
         var agentsRoot = Paths.Path("agents");
         ProfileStore = new JsonAgentProfileStore(Ctx, agentsRoot);
+        _disposables.Add(ProfileStore);
         MailboxStore = new JsonOfflineMailboxStore(Ctx, agentsRoot);
 
         _ = new AgentLoop(ctx: Ctx, persistenceFor: _ => SessionPersistence);
         Manager = new PersistentAgentManager(Ctx);
         _disposables.Add(Manager);
         Bus = new AgentMessageBus(Ctx);
+        _disposables.Add(Bus);
         _disposables.Add(AgentCoordinationTools.Register(Ctx));
 
         if (llmBaseUrl is not null)

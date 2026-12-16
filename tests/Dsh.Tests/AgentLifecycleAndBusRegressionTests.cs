@@ -429,8 +429,8 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
         var agentsRoot = Path.Combine(_root, "shared-agents");
         var ctx1 = new Context();
         var ctx2 = new Context();
-        var profiles1 = new JsonAgentProfileStore(ctx1, agentsRoot);
-        var profiles2 = new JsonAgentProfileStore(ctx2, agentsRoot);
+        using var profiles1 = new JsonAgentProfileStore(ctx1, agentsRoot);
+        using var profiles2 = new JsonAgentProfileStore(ctx2, agentsRoot);
 
         var id1 = AgentId.Create("shared-agent-1");
         var id2 = AgentId.Create("shared-agent-2");
@@ -454,8 +454,8 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
         var peek2 = mailbox2.Peek(targetId);
         Assert.Equal(["env-1", "env-2"], peek1.Select(e => e.EnvelopeId).ToArray());
         Assert.Equal(["env-1", "env-2"], peek2.Select(e => e.EnvelopeId).ToArray());
-        Assert.True(mailbox1.Remove(targetId, "env-1"));
-        Assert.Equal(["env-2"], mailbox2.Peek(targetId).Select(e => e.EnvelopeId).ToArray());
+        Assert.Equal(["env-1", "env-2"], mailbox2.Drain(targetId).Select(e => e.EnvelopeId).ToArray());
+        Assert.Empty(mailbox1.Peek(targetId));
     }
 
     [Fact]
@@ -555,7 +555,7 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
         var sessionBHandle = await harness.Agents.Create(new CreateAgentOptions(Cwd: harness.WorkspaceDir, AgentId: profile.AgentId), ct);
         var sessionB = sessionBHandle.Agent;
         await harness.Manager.AttachSessionAsync(profile.AgentId, sessionB.Id, ct);
-        Assert.Equal(sessionB.Id, harness.Manager.Get(profile.AgentId)!.ActiveSessionId);
+        Assert.Equal(sessionB.Id, harness.Manager.GetWithSessions(profile.AgentId)!.ActiveSessionId);
 
         time.Advance(TimeSpan.FromSeconds(60));
 
@@ -577,7 +577,7 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
             payload => payload.Message.Source is PluginMessageSource { Plugin: ScheduleService.MessagePlugin });
         Assert.Contains(reminder.Id, string.Concat(reminderPayload.Message.Content.OfType<TextBlock>().Select(b => b.Text)));
         Assert.DoesNotContain(sessionB.Session.SnapshotEvents(), e => e.Data is UserMessagePayload);
-        Assert.Equal(sessionB.Id, harness.Manager.Get(profile.AgentId)!.ActiveSessionId);
+        Assert.Equal(sessionB.Id, harness.Manager.GetWithSessions(profile.AgentId)!.ActiveSessionId);
         Assert.Empty(schedules.WakeIndex.List());
     }
 
@@ -1323,8 +1323,8 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
         var agentsRoot = Path.Combine(_root, "n3-concurrent-stores");
         var ctx1 = new Context();
         var ctx2 = new Context();
-        var profiles1 = new JsonAgentProfileStore(ctx1, agentsRoot);
-        var profiles2 = new JsonAgentProfileStore(ctx2, agentsRoot);
+        using var profiles1 = new JsonAgentProfileStore(ctx1, agentsRoot);
+        using var profiles2 = new JsonAgentProfileStore(ctx2, agentsRoot);
         var mailbox1 = new JsonOfflineMailboxStore(ctx1, agentsRoot);
         var mailbox2 = new JsonOfflineMailboxStore(ctx2, agentsRoot);
 
@@ -1623,10 +1623,93 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
         // Reassigning session ownership updates SessionLogHeader.AgentId and derived queries reflect it.
         await harness.Manager.AttachSessionAsync(profileB.AgentId, sA1, ct);
         Assert.Equal(profileB.AgentId, harness.ProfileStore.FindBySession(sA1)?.AgentId);
-        Assert.Equal([sA2], harness.ProfileStore.Get(profileA.AgentId)!.SessionIds);
+        Assert.Equal([sA2], harness.ProfileStore.GetWithSessions(profileA.AgentId)!.SessionIds);
 
         Assert.True(harness.ProfileStore.Delete(profileA.AgentId));
         Assert.Null(harness.ProfileStore.FindBySession(sA2));
         Assert.Equal(profileB.AgentId, harness.ProfileStore.FindBySession(sB1)?.AgentId);
+    }
+
+    [Fact]
+    public void B4_ProfileGetAndMessageSend_NeverRescanSessionPersistenceDirectory()
+    {
+        var dir = Path.Combine(_root, "b4-zero-rescan");
+        Directory.CreateDirectory(dir);
+        var paths = DshPaths.Default(dir);
+        var ctx = new Context();
+        ctx.SetOwn(DshPaths.PropName, paths);
+        var sessions = new SessionStore(ctx);
+        using var inner = new JsonlSessionPersistence(paths.SessionsPath);
+        var counting = new CountingPersistence(inner);
+        ctx.Provide(ISessionPersistence.ServiceName, counting);
+        using var profiles = new JsonAgentProfileStore(ctx, paths.Path("agents"));
+
+        var agentA = AgentId.Create("agent-a");
+        var agentB = AgentId.Create("agent-b");
+        profiles.Save(new AgentProfile(agentA, "A", null, AgentBackendKind.Local, null, [], AgentLifecycleState.Suspended, CreatedAt: 1, UpdatedAt: 1));
+        profiles.Save(new AgentProfile(agentB, "B", null, AgentBackendKind.Local, null, [], AgentLifecycleState.Suspended, CreatedAt: 2, UpdatedAt: 2));
+
+        var s1Id = SessionId.Create("s-1");
+        var s2Id = SessionId.Create("s-2");
+        var s3Id = SessionId.Create("s-3");
+        var s4Id = SessionId.Create("s-4");
+        var s1 = sessions.Create(id: s1Id, header: new SessionHeader { Version = SessionHeader.SessionFormatVersion, Id = s1Id, CreatedAt = 10, IsSeeded = false, AgentId = agentA });
+        var s2 = sessions.Create(id: s2Id, header: new SessionHeader { Version = SessionHeader.SessionFormatVersion, Id = s2Id, CreatedAt = 20, IsSeeded = false, AgentId = agentA });
+        var s3 = sessions.Create(id: s3Id, header: new SessionHeader { Version = SessionHeader.SessionFormatVersion, Id = s3Id, CreatedAt = 30, IsSeeded = false, AgentId = agentB });
+
+        // Metadata-only Get must never call persistence.List().
+        for (var i = 0; i < 5; i++)
+        {
+            var meta = profiles.Get(agentA)!;
+            Assert.Empty(meta.SessionIds);
+            Assert.Null(meta.ActiveSessionId);
+        }
+        Assert.Equal(0, counting.ListCalls);
+
+        // GetWithSessions / List seeds ownership at most once and serves live creates, assignments, and disposals incrementally.
+        Assert.Equal([s1.Id, s2.Id], profiles.GetWithSessions(agentA)!.SessionIds);
+        Assert.Equal(1, counting.ListCalls);
+
+        s2.AssignAgent(agentB);
+        var s4 = sessions.Create(id: s4Id, header: new SessionHeader { Version = SessionHeader.SessionFormatVersion, Id = s4Id, CreatedAt = 40, IsSeeded = false, AgentId = agentA });
+        Assert.Equal([s1.Id, s4.Id], profiles.GetWithSessions(agentA)!.SessionIds);
+        Assert.Equal([s2.Id, s3.Id], profiles.GetWithSessions(agentB)!.SessionIds);
+
+        sessions.Release(s4.Id);
+        Assert.Equal([s1.Id], profiles.GetWithSessions(agentA)!.SessionIds);
+        Assert.Equal(2, profiles.List().Count);
+        Assert.Equal(1, counting.ListCalls);
+    }
+
+    private sealed class CountingPersistence(ISessionPersistence inner) : ISessionPersistence
+    {
+        public int ListCalls { get; private set; }
+
+        public ISessionHandle Create(SessionHeader header, long? inheritedEventCount = null)
+            => inner.Create(header, inheritedEventCount);
+
+        public ISessionHandle Open(SessionId id, SessionAccess access)
+            => inner.Open(id, access);
+
+        public SessionPersistenceSnapshot? Stat(SessionId id)
+            => inner.Stat(id);
+
+        public IReadOnlyList<SessionPersistenceSnapshot> List()
+        {
+            ListCalls++;
+            return inner.List();
+        }
+
+        public long StoredEventCount(SessionId id)
+            => inner.StoredEventCount(id);
+
+        public void Rename(SessionId id, string title)
+            => inner.Rename(id, title);
+
+        public void AssignAgent(SessionId id, AgentId agentId)
+            => inner.AssignAgent(id, agentId);
+
+        public void Delete(SessionId id)
+            => inner.Delete(id);
     }
 }
