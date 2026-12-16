@@ -1,16 +1,18 @@
 using System.Threading.Channels;
-using Dsh.Agent;
 using Dsh.Core;
 using Dsh.Runtime;
 using Dsh.Runtime.Events;
 
 namespace Dsh.Channels;
 
-internal sealed class AutomationTriggerEngine : IDisposable
+internal sealed class AutomationTriggerEngine : IAsyncDisposable, IDisposable
 {
     private const int MaxSeenEvents = 4096;
     private const int MaxQueuedEvents = 512;
     private const int DropWarningInterval = 64;
+    private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(5);
+
+    private readonly record struct PendingReplyWork(AgentRuntimeEvent RuntimeEvent, string? CapturedReplyText);
 
     private readonly Context _ctx;
     private readonly ExternalChannelRouter _router;
@@ -19,13 +21,17 @@ internal sealed class AutomationTriggerEngine : IDisposable
     private readonly Queue<string> _seenOrder = new();
     private readonly HashSet<string> _seenEventIds = new(StringComparer.Ordinal);
     private readonly Channel<AgentRuntimeEvent> _eventQueue;
+    private readonly Channel<PendingReplyWork> _replyQueue;
     private readonly CancellationTokenSource _workerCts = new();
     private readonly Task _workerTask;
+    private readonly Task _replyWorkerTask;
     private long _droppedEventCount;
+    private long _droppedReplyCount;
     private IAgentMessageBus? _subscribedBus;
-    private bool _disposed;
+    private int _disposed;
 
     internal long DroppedEventCount => Volatile.Read(ref _droppedEventCount);
+    internal long DroppedReplyCount => Volatile.Read(ref _droppedReplyCount);
 
     public AutomationTriggerEngine(Context ctx, ExternalChannelRouter router)
     {
@@ -39,15 +45,24 @@ internal sealed class AutomationTriggerEngine : IDisposable
                 SingleWriter = false,
             },
             OnEventDropped);
+        _replyQueue = Channel.CreateBounded<PendingReplyWork>(
+            new BoundedChannelOptions(MaxQueuedEvents)
+            {
+                FullMode = BoundedChannelFullMode.DropOldest,
+                SingleReader = true,
+                SingleWriter = false,
+            },
+            OnReplyDropped);
         _workerTask = ProcessEventsAsync(_workerCts.Token);
+        _replyWorkerTask = ProcessRepliesAsync(_workerCts.Token);
 
         if (ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false) is { } bus)
             AttachBus(bus);
     }
 
-    public void EnsureSubscribed(AgentId _, IAgentMessageBus? resolvedBus = null)
+    public void EnsureSubscribed(IAgentMessageBus? resolvedBus = null)
     {
-        if (_disposed)
+        if (Volatile.Read(ref _disposed) != 0)
             return;
         var bus = resolvedBus ?? _ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false);
         if (bus is not null)
@@ -66,19 +81,15 @@ internal sealed class AutomationTriggerEngine : IDisposable
             return eventName is "workflow_run" or "check_run" or "check_suite" or "status" or "ci"
                 || eventName.StartsWith("ci.", StringComparison.OrdinalIgnoreCase);
         }
-        if (string.Equals(actualSourceKind, "agent", StringComparison.OrdinalIgnoreCase)
-            && ruleSourceKind is "agent.runtime" or "runtime")
-            return true;
-        return false;
+        return string.Equals(actualSourceKind, "agent", StringComparison.OrdinalIgnoreCase)
+            && ruleSourceKind is "agent.runtime" or "runtime";
     }
 
     public static bool MatchesEventPattern(string pattern, string eventName)
     {
         if (string.IsNullOrWhiteSpace(pattern))
             return false;
-        if (pattern == "*")
-            return true;
-        if (MatchesWildcard(pattern, eventName))
+        if (pattern == "*" || MatchesWildcard(pattern, eventName))
             return true;
 
         var normalizedEvent = eventName.Replace(".", "_", StringComparison.Ordinal);
@@ -95,62 +106,36 @@ internal sealed class AutomationTriggerEngine : IDisposable
         return pascal is not null && MatchesWildcard(pattern, pascal);
     }
 
-    private static bool MatchesWildcard(string pattern, string input)
+    public async ValueTask DisposeAsync()
     {
-        var p = 0;
-        var s = 0;
-        var starIndex = -1;
-        var matchIndex = 0;
-
-        while (s < input.Length)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+        _eventQueue.Writer.TryComplete();
+        _replyQueue.Writer.TryComplete();
+        await _workerCts.CancelAsync().ConfigureAwait(false);
+        DetachSubscriptions();
+        try
         {
-            if (p < pattern.Length && (pattern[p] == '?' || char.ToUpperInvariant(pattern[p]) == char.ToUpperInvariant(input[s])))
-            {
-                p++;
-                s++;
-            }
-            else if (p < pattern.Length && pattern[p] == '*')
-            {
-                starIndex = p;
-                matchIndex = s;
-                p++;
-            }
-            else if (starIndex != -1)
-            {
-                p = starIndex + 1;
-                matchIndex++;
-                s = matchIndex;
-            }
-            else
-            {
-                return false;
-            }
+            await Task.WhenAll(_workerTask, _replyWorkerTask).WaitAsync(ShutdownTimeout).ConfigureAwait(false);
         }
-
-        while (p < pattern.Length && pattern[p] == '*')
-            p++;
-        return p == pattern.Length;
+        catch (Exception error) when (error is OperationCanceledException or TimeoutException)
+        {
+            // Expected on cancellation or bounded shutdown.
+        }
+        _workerCts.Dispose();
     }
 
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
-        _disposed = true;
         _eventQueue.Writer.TryComplete();
+        _replyQueue.Writer.TryComplete();
         _workerCts.Cancel();
-        List<IDisposable> handles;
-        lock (_gate)
-        {
-            handles = [.. _busSubscriptions];
-            _busSubscriptions.Clear();
-            _subscribedBus = null;
-        }
-        foreach (var handle in handles)
-            handle.Dispose();
+        DetachSubscriptions();
         try
         {
-            _workerTask.Wait(TimeSpan.FromSeconds(5));
+            Task.WhenAll(_workerTask, _replyWorkerTask).Wait(ShutdownTimeout);
         }
         catch (Exception)
         {
@@ -173,16 +158,21 @@ internal sealed class AutomationTriggerEngine : IDisposable
                 subscribeWildcard = true;
             }
         }
-
         if (stale is not null)
         {
             foreach (var handle in stale)
                 handle.Dispose();
         }
-
         if (!subscribeWildcard)
             return;
 
+        var wildcardHandle = SubscribeWildcard(bus);
+        lock (_gate)
+            _busSubscriptions.Add(wildcardHandle);
+    }
+
+    private IDisposable SubscribeWildcard(IAgentMessageBus bus)
+    {
         var wildcard = new AgentEventSubscription(
             $"channels-wildcard-{Guid.NewGuid():N}",
             default,
@@ -193,18 +183,38 @@ internal sealed class AutomationTriggerEngine : IDisposable
                 AgentRuntimeEventKind.ApprovalRequested,
             ],
             WakeSubscriber: false);
-        var wildcardHandle = bus.Subscribe(wildcard, OnRuntimeEventAsync);
+        return bus.Subscribe(wildcard, OnRuntimeEventAsync);
+    }
+
+    private void DetachSubscriptions()
+    {
+        List<IDisposable> handles;
         lock (_gate)
-            _busSubscriptions.Add(wildcardHandle);
+        {
+            handles = [.. _busSubscriptions];
+            _busSubscriptions.Clear();
+            _subscribedBus = null;
+        }
+        foreach (var handle in handles)
+            handle.Dispose();
     }
 
     private ValueTask OnRuntimeEventAsync(AgentRuntimeEvent runtimeEvent)
     {
-        if (_disposed || !MarkSeen(runtimeEvent.EventId))
+        if (Volatile.Read(ref _disposed) != 0 || !MarkSeen(runtimeEvent.EventId))
             return ValueTask.CompletedTask;
 
         if (runtimeEvent.Kind == AgentRuntimeEventKind.TurnFailed)
+        {
             _router.ClearPendingReply(runtimeEvent.CorrelationId);
+        }
+        else if (runtimeEvent.Kind == AgentRuntimeEventKind.TurnCompleted
+            && _router.HasPendingReply(runtimeEvent.CorrelationId))
+        {
+            // Capture reply text immediately before later turns can advance the session tail.
+            var capturedReply = _router.ExtractReplyText(runtimeEvent);
+            _replyQueue.Writer.TryWrite(new PendingReplyWork(runtimeEvent, capturedReply));
+        }
 
         _eventQueue.Writer.TryWrite(runtimeEvent);
         return ValueTask.CompletedTask;
@@ -220,13 +230,23 @@ internal sealed class AutomationTriggerEngine : IDisposable
         }
     }
 
+    private void OnReplyDropped(PendingReplyWork dropped)
+    {
+        var totalDropped = Interlocked.Increment(ref _droppedReplyCount);
+        if (totalDropped == 1 || totalDropped % DropWarningInterval == 0)
+        {
+            _ctx.LoggerFor(IExternalChannelRouter.ServiceName).Warn(
+                $"Outbound channel reply queue overflow: capacity={MaxQueuedEvents}, dropped={totalDropped}, droppedEventId={dropped.RuntimeEvent.EventId}");
+        }
+    }
+
     private async Task ProcessEventsAsync(CancellationToken cancellationToken)
     {
         try
         {
             await foreach (var runtimeEvent in _eventQueue.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
             {
-                if (_disposed)
+                if (Volatile.Read(ref _disposed) != 0)
                     break;
                 await HandleQueuedEventAsync(runtimeEvent, cancellationToken).ConfigureAwait(false);
             }
@@ -237,20 +257,37 @@ internal sealed class AutomationTriggerEngine : IDisposable
         }
     }
 
-    private async Task HandleQueuedEventAsync(AgentRuntimeEvent runtimeEvent, CancellationToken cancellationToken)
+    private async Task ProcessRepliesAsync(CancellationToken cancellationToken)
     {
-        if (runtimeEvent.Kind == AgentRuntimeEventKind.TurnCompleted)
+        try
         {
-            try
+            await foreach (var work in _replyQueue.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
             {
-                await _router.TryForwardAgentReplyAsync(runtimeEvent, cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception error) when (error is not OperationCanceledException)
-            {
-                _ctx.LoggerFor(IExternalChannelRouter.ServiceName).Warn($"Outbound channel reply failed: {error.Message}");
+                if (Volatile.Read(ref _disposed) != 0)
+                    break;
+                await ForwardReplySafeAsync(work, cancellationToken).ConfigureAwait(false);
             }
         }
+        catch (OperationCanceledException)
+        {
+            // Expected on shutdown.
+        }
+    }
 
+    private async Task ForwardReplySafeAsync(PendingReplyWork work, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _router.TryForwardAgentReplyAsync(work.RuntimeEvent, work.CapturedReplyText, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            _ctx.LoggerFor(IExternalChannelRouter.ServiceName).Warn($"Outbound channel reply failed: {error.Message}");
+        }
+    }
+
+    private async Task HandleQueuedEventAsync(AgentRuntimeEvent runtimeEvent, CancellationToken cancellationToken)
+    {
         var eventName = runtimeEvent.Kind switch
         {
             AgentRuntimeEventKind.TurnCompleted => "turn.completed",
@@ -260,7 +297,6 @@ internal sealed class AutomationTriggerEngine : IDisposable
         };
         if (eventName is null)
             return;
-
         if (!string.IsNullOrWhiteSpace(runtimeEvent.CorrelationId)
             && runtimeEvent.CorrelationId.StartsWith("trigger:", StringComparison.Ordinal))
         {
@@ -274,7 +310,7 @@ internal sealed class AutomationTriggerEngine : IDisposable
         {
             await _router.FireTriggerAsync("agent", eventName, summary, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception error) when (error is not OperationCanceledException)
+        catch (Exception error) when (error is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             _ctx.LoggerFor(IExternalChannelRouter.ServiceName).Warn($"Automation trigger dispatch failed: {error.Message}");
         }
@@ -293,5 +329,38 @@ internal sealed class AutomationTriggerEngine : IDisposable
                 _seenEventIds.Remove(_seenOrder.Dequeue());
             return true;
         }
+    }
+
+    private static bool MatchesWildcard(string pattern, string input)
+    {
+        var p = 0;
+        var s = 0;
+        var starIndex = -1;
+        var matchIndex = 0;
+        while (s < input.Length)
+        {
+            if (p < pattern.Length && (pattern[p] == '?' || char.ToUpperInvariant(pattern[p]) == char.ToUpperInvariant(input[s])))
+            {
+                p++;
+                s++;
+            }
+            else if (p < pattern.Length && pattern[p] == '*')
+            {
+                starIndex = p++;
+                matchIndex = s;
+            }
+            else if (starIndex != -1)
+            {
+                p = starIndex + 1;
+                s = ++matchIndex;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        while (p < pattern.Length && pattern[p] == '*')
+            p++;
+        return p == pattern.Length;
     }
 }

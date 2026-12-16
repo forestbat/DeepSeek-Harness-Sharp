@@ -21,7 +21,7 @@ public sealed class EffectHandle
         var dispose = _dispose;
         _dispose = null;
         if (dispose is not null)
-            await dispose();
+            await dispose().ConfigureAwait(false);
     }
 
     public void Dispose() => _ = Observe(DisposeAsync());
@@ -30,7 +30,7 @@ public sealed class EffectHandle
     {
         try
         {
-            await task;
+            await task.ConfigureAwait(false);
         }
         catch
         {
@@ -63,7 +63,7 @@ internal sealed class EffectScope
         {
             try
             {
-                await item.DisposeAsync();
+                await item.DisposeAsync().ConfigureAwait(false);
             }
             catch (Exception error)
             {
@@ -84,10 +84,24 @@ internal sealed class EffectScope
                 return Task.CompletedTask;
             }),
             Func<Task> asyncDispose => new EffectHandle(label, asyncDispose),
+            IAsyncDisposable asyncDisposable => new EffectHandle(label, new RawAsyncDisposable(asyncDisposable).DisposeAsync),
             IDisposable disposable => new EffectHandle(label, new RawDisposable(disposable).DisposeAsync),
             IEnumerable<object?> items => new EffectHandle(label, () => DisposeMany(items, label)),
             _ => throw new RuntimeException("INVALID_EFFECT", $"invalid effect result from {label}: {result.GetType().Name}"),
         };
+    }
+
+    /** 包一层宿主类型:Dispose 时立即丢弃对插件对象的引用,避免协作式卸载时插件程序集被滞后引用。 */
+    private sealed class RawAsyncDisposable(IAsyncDisposable target)
+    {
+        private IAsyncDisposable? _target = target;
+
+        public Task DisposeAsync()
+        {
+            var current = _target;
+            _target = null;
+            return current is null ? Task.CompletedTask : current.DisposeAsync().AsTask();
+        }
     }
 
     /** 包一层宿主类型:Dispose 时立即丢弃对插件对象的引用,避免协作式卸载时插件程序集被滞后引用。 */
@@ -113,7 +127,7 @@ internal sealed class EffectScope
     {
         foreach (var item in items)
         {
-            await Normalize(item, label).DisposeAsync();
+            await Normalize(item, label).DisposeAsync().ConfigureAwait(false);
         }
     }
 }

@@ -332,6 +332,15 @@ scripts:
 ```
 </details>
 
+### 外部渠道与自动化触发
+
+`@deepseek-ai/dsh-channels` 将外部消息与事件路由到本地持久 Agent，支持 GitHub、Slack、Discord、飞书 / Lark、钉钉与企业微信。
+
+- 默认不打开网络监听；仅当 `settings.yaml` 的 `plugins."@deepseek-ai/dsh-channels"` 配置了 `listenPort` 或 `listenPrefix`（非回环地址须同时配置 `authToken`）时才启动本地 webhook HTTP 监听，或在会话中通过 `/channel listener start` 手动启停。
+- 入站消息经平台签名或加密校验并按外部消息 ID 去重后，通过 `IAgentMessageBus` 以受限外部信任级别投递并唤醒目标持久 Agent，回合结束后将文本回复回发到原会话或线程。
+- 签名密钥、加密密钥与机器人令牌配置在 `settings.yaml` 的 `plugins."@deepseek-ai/dsh-channels".secrets` 与对应平台 token 字段中，仅驻留内存，不作为模型工具参数暴露。
+- 工具 `channel_bind`、`channel_send`、`trigger_add`、`trigger_list` 归入渐进式披露分组 `channels`（默认隐藏，由 `tool_router` 按需展开），并配套 `/channel` 命令族与支持外部 webhook 及 Agent 运行时事件（`turn.completed`、`turn.failed`、`approval.requested`）的自动化触发规则。
+
 ### 其他功能
 
 支持 DeepSeek 账号登陆；

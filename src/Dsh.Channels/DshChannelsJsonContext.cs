@@ -23,6 +23,20 @@ internal sealed record GitHubOutboundPayload(string Body);
 
 internal sealed record DiscordPongResponse(int Type);
 
+internal sealed record FeishuChallengeResponse(string Challenge);
+
+internal sealed record FeishuTextContent(string Text);
+
+internal sealed record FeishuOutboundPayload(
+    [property: JsonPropertyName("msg_type")] string MsgType,
+    FeishuTextContent Content,
+    string? Timestamp = null,
+    string? Sign = null);
+
+internal sealed record BotTextContent(string Content);
+
+internal sealed record BotTextOutboundPayload(string Msgtype, BotTextContent Text);
+
 internal sealed record WebhookAckResponse(
     bool Ok,
     string? Status = null,
@@ -42,6 +56,11 @@ internal sealed record WebhookAckResponse(
 [JsonSerializable(typeof(DiscordOutboundPayload))]
 [JsonSerializable(typeof(GitHubOutboundPayload))]
 [JsonSerializable(typeof(DiscordPongResponse))]
+[JsonSerializable(typeof(FeishuChallengeResponse))]
+[JsonSerializable(typeof(FeishuTextContent))]
+[JsonSerializable(typeof(FeishuOutboundPayload))]
+[JsonSerializable(typeof(BotTextContent))]
+[JsonSerializable(typeof(BotTextOutboundPayload))]
 [JsonSerializable(typeof(WebhookAckResponse))]
 [JsonSerializable(typeof(ChannelBinding))]
 [JsonSerializable(typeof(IReadOnlyList<ChannelBinding>))]

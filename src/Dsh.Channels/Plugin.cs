@@ -17,6 +17,8 @@ public sealed class Plugin(string packageName) : IDshPlugin
         _ => throw new InvalidOperationException($"Unknown DSH package '{packageName}'."),
     };
 
+    public Type ConfigType => typeof(ChannelsPluginConfig);
+
     public async Task<IDisposable?> ApplyAsync(Context ctx, object? config, CancellationToken cancellationToken = default)
         => packageName switch
         {
@@ -29,70 +31,75 @@ public sealed class Plugin(string packageName) : IDshPlugin
 
     private static async Task<IDisposable> ApplyChannelsAsync(Context ctx, object? config, CancellationToken cancellationToken)
     {
-        var dict = config as IReadOnlyDictionary<string, object?>;
-        var channelsDir = dict?.GetValueOrDefault("channelsDir") as string;
-        var router = new ExternalChannelRouter(ctx, channelsDirectory: channelsDir);
-        ApplyConfigSecrets(router, dict);
+        var resolved = ChannelsPluginConfig.Resolve(config);
+        var router = new ExternalChannelRouter(ctx, channelsDirectory: resolved.ChannelsDir);
+        ApplyConfigSecrets(router, resolved);
 
         var sharedHandler = OutboundProxy.FromContext(ctx).CreateHandler();
         HttpClient CreateHttpClient() => new(sharedHandler, disposeHandler: false);
         var github = new WebhookChannelAdapter(router, CreateHttpClient);
         var slack = new SlackChannelAdapter(router, CreateHttpClient);
         var discord = new DiscordChannelAdapter(router, CreateHttpClient);
+        var feishu = new FeishuChannelAdapter(router, CreateHttpClient);
+        var dingtalk = new DingTalkChannelAdapter(router, CreateHttpClient);
+        var wecom = new WeComChannelAdapter(router, CreateHttpClient);
 
-        var adapterRegistrations = new List<IDisposable>
-        {
+        List<IDisposable> adapterRegistrations =
+        [
             router.RegisterAdapter(github),
             router.RegisterAdapter(slack),
             router.RegisterAdapter(discord),
-        };
+            router.RegisterAdapter(feishu),
+            router.RegisterAdapter(dingtalk),
+            router.RegisterAdapter(wecom),
+        ];
 
-        var authToken = dict?.GetValueOrDefault("authToken") as string;
-        var listener = new ChannelWebhookListener(github, slack, discord, authToken);
+        var listener = new ChannelWebhookListener(
+            github,
+            slack,
+            discord,
+            resolved.AuthToken,
+            feishu: feishu,
+            dingtalk: dingtalk,
+            wecom: wecom);
         ctx.Provide("channelWebhookListener", listener);
 
-        var endpoint = ResolveListenerEndpoint(dict);
-        if (endpoint is { } target)
+        if (ResolveListenerEndpoint(resolved) is { } target)
             await listener.StartListenerAsync(target.Port, target.Host, cancellationToken).ConfigureAwait(false);
 
         var tools = ChannelTools.Apply(ctx, router);
         var commands = ChannelCommands.Apply(ctx, router, listener);
-
         return new DisposeBag([listener, commands, tools, ..adapterRegistrations, router, sharedHandler]);
     }
 
-    private static void ApplyConfigSecrets(ExternalChannelRouter router, IReadOnlyDictionary<string, object?>? dict)
+    private static void ApplyConfigSecrets(ExternalChannelRouter router, ChannelsPluginConfig config)
     {
-        if (dict is null)
-            return;
-        if (dict.GetValueOrDefault("secrets") is IReadOnlyDictionary<string, object?> secretsMap)
+        foreach (var (key, value) in config.Secrets)
         {
-            foreach (var (key, value) in secretsMap)
-            {
-                if (value is string secretValue)
-                    router.SetSecret(key, secretValue);
-            }
+            if (value is string secretValue)
+                router.SetSecret(key, secretValue);
         }
-        if (dict.GetValueOrDefault("slackBotToken") is string slackBotToken)
-            router.SetSecret("slack:botToken", slackBotToken);
-        if (dict.GetValueOrDefault("discordBotToken") is string discordBotToken)
-            router.SetSecret("discord:botToken", discordBotToken);
+        SetIfPresent(router, "slack:botToken", config.SlackBotToken);
+        SetIfPresent(router, "discord:botToken", config.DiscordBotToken);
+        SetIfPresent(router, "feishu:botToken", config.FeishuBotToken);
+        SetIfPresent(router, "dingtalk:botToken", config.DingTalkBotToken);
+        SetIfPresent(router, "wecom:webhookKey", config.WeComWebhookKey);
     }
 
-    private static (string Host, int Port)? ResolveListenerEndpoint(IReadOnlyDictionary<string, object?>? dict)
+    private static void SetIfPresent(ExternalChannelRouter router, string key, string? value)
     {
-        if (dict is null)
-            return null;
-        if (dict.GetValueOrDefault("listenPrefix") is string prefix && Uri.TryCreate(prefix, UriKind.Absolute, out var uri))
-            return (uri.Host, uri.Port);
-        var host = dict.GetValueOrDefault("listenHost") as string ?? "127.0.0.1";
-        var port = dict.GetValueOrDefault("listenPort") switch
-        {
-            long longPort => (int)longPort,
-            int intPort => intPort,
-            _ => 0,
-        };
-        return port > 0 ? (host, port) : null;
+        if (!string.IsNullOrEmpty(value))
+            router.SetSecret(key, value);
     }
 
+    private static (string Host, int Port)? ResolveListenerEndpoint(ChannelsPluginConfig config)
+    {
+        if (!string.IsNullOrWhiteSpace(config.ListenPrefix)
+            && Uri.TryCreate(config.ListenPrefix, UriKind.Absolute, out var uri))
+        {
+            return (uri.Host, uri.Port);
+        }
+        var host = string.IsNullOrWhiteSpace(config.ListenHost) ? "127.0.0.1" : config.ListenHost;
+        return config.ListenPort > 0 ? (host, config.ListenPort) : null;
+    }
 }

@@ -776,6 +776,30 @@ plugins:
 #   locale: "zh_CN"
 #   客户端平台
 #   clientPlatform: "web"
+# 外部渠道
+# @deepseek-ai/dsh-channels:
+#   外部渠道绑定、触发器与去重日志目录
+#   channelsDir:
+#   本地 webhook 监听地址
+#   listenHost: "127.0.0.1"
+#   本地 webhook 监听端口
+#   listenPort:
+#   完整 webhook 监听前缀 URL
+#   listenPrefix:
+#   非回环监听时要求携带的访问令牌
+#   authToken:
+#   渠道签名密钥与绑定级密钥字典
+#   secrets: {}
+#   Slack 机器人发送令牌
+#   slackBotToken:
+#   Discord 机器人发送令牌
+#   discordBotToken:
+#   飞书机器人发送令牌
+#   feishuBotToken:
+#   钉钉机器人发送令牌
+#   dingTalkBotToken:
+#   企业微信机器人发送密钥
+#   weComWebhookKey:
 # 快照恢复点
 # @deepseek-ai/dsh-checkpoints:
 #   快照数量上限

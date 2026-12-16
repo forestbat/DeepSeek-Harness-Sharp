@@ -2,7 +2,6 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dsh.Agent;
 using Dsh.Core;
-using Dsh.Llm;
 using Dsh.Runtime;
 
 namespace Dsh.Channels;
@@ -13,6 +12,11 @@ public static class ChannelTools
     public const string ChannelSendTool = "channel_send";
     public const string TriggerAddTool = "trigger_add";
     public const string TriggerListTool = "trigger_list";
+
+    private static readonly ToolDisclosure ChannelsDisclosure = new(
+        "channels",
+        "External messaging channel bindings (github, slack, discord, feishu, dingtalk, wecom) and automation triggers.",
+        DefaultVisible: false);
 
     public static IDisposable Apply(Context ctx, ExternalChannelRouter router)
     {
@@ -32,112 +36,109 @@ public static class ChannelTools
     private static ToolDefinition BindTool(ExternalChannelRouter router) => new()
     {
         Name = ChannelBindTool,
-        Description = "Bind, unbind, or list external channel bindings (github, slack, discord) routed to persistent agents.",
-        Parameters = ObjectSchema(
+        Description = "Bind, unbind, or list external channel bindings (github, slack, discord, feishu, dingtalk, wecom) routed to persistent agents; signing secrets and bot tokens are configured in settings.yaml under plugins.\"@deepseek-ai/dsh-channels\".secrets and kept only in memory.",
+        Disclosure = ChannelsDisclosure,
+        Parameters = AgentToolSchema.ObjectSchema(
             ["action"],
             new JsonObject
             {
-                ["action"] = new JsonObject
-                {
-                    ["type"] = "string",
-                    ["enum"] = new JsonArray("bind", "unbind", "list"),
-                },
-                ["binding_id"] = new JsonObject { ["type"] = "string" },
-                ["adapter_kind"] = new JsonObject { ["type"] = "string" },
-                ["channel_key"] = new JsonObject { ["type"] = "string" },
-                ["target_agent_id"] = new JsonObject { ["type"] = "string" },
-                ["outbound_url"] = new JsonObject { ["type"] = "string" },
-                ["secret_ref"] = new JsonObject { ["type"] = "string" },
-                ["secret"] = new JsonObject { ["type"] = "string" },
-                ["enabled"] = new JsonObject { ["type"] = "boolean" },
+                ["action"] = AgentToolSchema.Prop("string", "Action to perform: bind, unbind, or list.", ["bind", "unbind", "list"]),
+                ["binding_id"] = AgentToolSchema.Prop("string", "Unique channel binding identifier."),
+                ["adapter_kind"] = AgentToolSchema.Prop("string", "Channel adapter kind: github, slack, discord, feishu, dingtalk, or wecom."),
+                ["channel_key"] = AgentToolSchema.Prop("string", "External channel, chat, or repository key, or * for wildcard."),
+                ["target_agent_id"] = AgentToolSchema.Prop("string", "Target persistent AgentId."),
+                ["outbound_url"] = AgentToolSchema.Prop("string", "Optional outbound webhook or API URL."),
+                ["secret_ref"] = AgentToolSchema.Prop("string", "Key name in plugins.\"@deepseek-ai/dsh-channels\".secrets in settings.yaml (kept in memory only)."),
+                ["enabled"] = AgentToolSchema.Prop("boolean", "Whether the binding is active (default true)."),
             }),
-        Output = ObjectOutput(value =>
+        Output = AgentToolSchema.ObjectOutput(value =>
             value.TryGetProperty("bindings", out var bindings)
                 ? $"Listed {bindings.GetArrayLength()} channel binding(s)."
                 : value.TryGetProperty("unbound", out var unbound)
                     ? $"Unbind {value.GetProperty("bindingId").GetString()}: {unbound.GetBoolean()}."
                     : $"Bound channel {value.GetProperty("bindingId").GetString()} -> {value.GetProperty("targetAgentId").GetString()}."),
-        Execute = (args, _) =>
-        {
-            var action = RequireString(args, "action").ToLowerInvariant();
-            if (action == "list")
-            {
-                var rows = new JsonArray();
-                foreach (var binding in router.ListBindings())
-                {
-                    rows.Add(new JsonObject
-                    {
-                        ["bindingId"] = binding.BindingId,
-                        ["adapterKind"] = binding.AdapterKind,
-                        ["channelKey"] = binding.ChannelKey,
-                        ["targetAgentId"] = binding.TargetAgentId.Value,
-                        ["outboundUrl"] = binding.OutboundUrl,
-                        ["enabled"] = binding.Enabled,
-                    });
-                }
-                return Task.FromResult<object?>(new JsonObject { ["bindings"] = rows });
-            }
-
-            var bindingId = RequireString(args, "binding_id");
-            if (action == "unbind")
-            {
-                return Task.FromResult<object?>(new JsonObject
-                {
-                    ["bindingId"] = bindingId,
-                    ["unbound"] = router.Unbind(bindingId),
-                });
-            }
-
-            if (action != "bind")
-                throw new ArgumentException($"Unsupported channel_bind action '{action}'.");
-
-            var secretRef = OptionalString(args, "secret_ref");
-            if (OptionalString(args, "secret") is { } secretValue)
-            {
-                secretRef ??= $"binding:{bindingId}";
-                router.SetSecret(secretRef, secretValue);
-            }
-
-            var bound = router.Bind(new ChannelBinding(
-                bindingId,
-                RequireString(args, "adapter_kind"),
-                RequireString(args, "channel_key"),
-                AgentId.Create(RequireString(args, "target_agent_id")),
-                secretRef,
-                OptionalString(args, "outbound_url"),
-                BoolOr(args, "enabled", true)));
-
-            return Task.FromResult<object?>(new JsonObject
-            {
-                ["bindingId"] = bound.BindingId,
-                ["adapterKind"] = bound.AdapterKind,
-                ["channelKey"] = bound.ChannelKey,
-                ["targetAgentId"] = bound.TargetAgentId.Value,
-                ["enabled"] = bound.Enabled,
-            });
-        },
+        Execute = (args, _) => Task.FromResult<object?>(ExecuteBindAction(router, args)),
     };
+
+    private static JsonObject ExecuteBindAction(ExternalChannelRouter router, JsonElement args)
+    {
+        var action = AgentToolSchema.RequireString(args, "action").ToLowerInvariant();
+        if (action == "list")
+            return BuildBindingListResponse(router);
+
+        var bindingId = AgentToolSchema.RequireString(args, "binding_id");
+        if (action == "unbind")
+        {
+            return new JsonObject
+            {
+                ["bindingId"] = bindingId,
+                ["unbound"] = router.Unbind(bindingId),
+            };
+        }
+        if (action != "bind")
+            throw new ArgumentException($"Unsupported channel_bind action '{action}'.");
+
+        var bound = router.Bind(new ChannelBinding(
+            bindingId,
+            AgentToolSchema.RequireString(args, "adapter_kind"),
+            AgentToolSchema.RequireString(args, "channel_key"),
+            AgentId.Create(AgentToolSchema.RequireString(args, "target_agent_id")),
+            AgentToolSchema.OptionalString(args, "secret_ref"),
+            AgentToolSchema.OptionalString(args, "outbound_url"),
+            AgentToolSchema.BoolOr(args, "enabled", true)));
+        return new JsonObject
+        {
+            ["bindingId"] = bound.BindingId,
+            ["adapterKind"] = bound.AdapterKind,
+            ["channelKey"] = bound.ChannelKey,
+            ["targetAgentId"] = bound.TargetAgentId.Value,
+            ["enabled"] = bound.Enabled,
+        };
+    }
+
+    private static JsonObject BuildBindingListResponse(ExternalChannelRouter router)
+    {
+        var rows = new JsonArray();
+        foreach (var binding in router.ListBindings())
+        {
+            rows.Add(new JsonObject
+            {
+                ["bindingId"] = binding.BindingId,
+                ["adapterKind"] = binding.AdapterKind,
+                ["channelKey"] = binding.ChannelKey,
+                ["targetAgentId"] = binding.TargetAgentId.Value,
+                ["outboundUrl"] = binding.OutboundUrl,
+                ["enabled"] = binding.Enabled,
+            });
+        }
+        return new JsonObject { ["bindings"] = rows };
+    }
 
     private static ToolDefinition SendTool(ExternalChannelRouter router) => new()
     {
         Name = ChannelSendTool,
         Description = "Send an outbound message through a bound external channel adapter.",
-        Parameters = ObjectSchema(
+        Disclosure = ChannelsDisclosure,
+        Parameters = AgentToolSchema.ObjectSchema(
             ["binding_id", "body"],
             new JsonObject
             {
-                ["binding_id"] = new JsonObject { ["type"] = "string" },
-                ["body"] = new JsonObject { ["type"] = "string" },
-                ["thread_id"] = new JsonObject { ["type"] = "string" },
-                ["reply_to_message_id"] = new JsonObject { ["type"] = "string" },
+                ["binding_id"] = AgentToolSchema.Prop("string", "Target channel binding identifier."),
+                ["body"] = AgentToolSchema.Prop("string", "Message text to send."),
+                ["thread_id"] = AgentToolSchema.Prop("string", "Optional thread or root message identifier."),
+                ["reply_to_message_id"] = AgentToolSchema.Prop("string", "Optional message identifier to reply to."),
             }),
-        Output = ObjectOutput(value => $"Sent outbound message on binding {value.GetProperty("bindingId").GetString()}."),
+        Output = AgentToolSchema.ObjectOutput(value => $"Sent outbound message on binding {value.GetProperty("bindingId").GetString()}."),
         Execute = async (args, exec) =>
         {
-            var bindingId = RequireString(args, "binding_id");
-            var body = RequireString(args, "body");
+            var bindingId = AgentToolSchema.RequireString(args, "binding_id");
+            var body = AgentToolSchema.RequireString(args, "body");
             await router.SendOutboundAsync(
-                new ChannelOutboundMessage(bindingId, body, OptionalString(args, "thread_id"), OptionalString(args, "reply_to_message_id")),
+                new ChannelOutboundMessage(
+                    bindingId,
+                    body,
+                    AgentToolSchema.OptionalString(args, "thread_id"),
+                    AgentToolSchema.OptionalString(args, "reply_to_message_id")),
                 exec.Signal).ConfigureAwait(false);
             return new JsonObject
             {
@@ -151,32 +152,33 @@ public static class ChannelTools
     {
         Name = TriggerAddTool,
         Description = "Register an automation trigger rule matching external or agent runtime events to wake or message a target agent.",
-        Parameters = ObjectSchema(
+        Disclosure = ChannelsDisclosure,
+        Parameters = AgentToolSchema.ObjectSchema(
             ["name", "source_kind", "event_pattern", "target_agent_id", "prompt_template"],
             new JsonObject
             {
-                ["rule_id"] = new JsonObject { ["type"] = "string" },
-                ["name"] = new JsonObject { ["type"] = "string" },
-                ["source_kind"] = new JsonObject { ["type"] = "string" },
-                ["event_pattern"] = new JsonObject { ["type"] = "string" },
-                ["target_agent_id"] = new JsonObject { ["type"] = "string" },
-                ["prompt_template"] = new JsonObject { ["type"] = "string" },
-                ["wake_agent"] = new JsonObject { ["type"] = "boolean" },
-                ["enabled"] = new JsonObject { ["type"] = "boolean" },
+                ["rule_id"] = AgentToolSchema.Prop("string", "Optional rule identifier."),
+                ["name"] = AgentToolSchema.Prop("string", "Human-readable trigger name."),
+                ["source_kind"] = AgentToolSchema.Prop("string", "Event source kind (github, slack, discord, feishu, dingtalk, wecom, agent, or *)."),
+                ["event_pattern"] = AgentToolSchema.Prop("string", "Wildcard event pattern to match."),
+                ["target_agent_id"] = AgentToolSchema.Prop("string", "Target persistent AgentId."),
+                ["prompt_template"] = AgentToolSchema.Prop("string", "Prompt template supporting {source}, {event}, {summary}, and {payload}."),
+                ["wake_agent"] = AgentToolSchema.Prop("boolean", "Wake suspended target agent when triggered (default true)."),
+                ["enabled"] = AgentToolSchema.Prop("boolean", "Whether the trigger rule is active (default true)."),
             }),
-        Output = ObjectOutput(value => $"Added trigger {value.GetProperty("ruleId").GetString()} ({value.GetProperty("sourceKind").GetString()}:{value.GetProperty("eventPattern").GetString()})."),
+        Output = AgentToolSchema.ObjectOutput(value => $"Added trigger {value.GetProperty("ruleId").GetString()} ({value.GetProperty("sourceKind").GetString()}:{value.GetProperty("eventPattern").GetString()})."),
         Execute = (args, _) =>
         {
-            var ruleId = OptionalString(args, "rule_id") ?? $"trg-{Guid.NewGuid():N}";
+            var ruleId = AgentToolSchema.OptionalString(args, "rule_id") ?? $"trg-{Guid.NewGuid():N}";
             var rule = router.AddTrigger(new AutomationTriggerRule(
                 ruleId,
-                RequireString(args, "name"),
-                RequireString(args, "source_kind"),
-                RequireString(args, "event_pattern"),
-                AgentId.Create(RequireString(args, "target_agent_id")),
-                RequireString(args, "prompt_template"),
-                BoolOr(args, "enabled", true),
-                BoolOr(args, "wake_agent", true)));
+                AgentToolSchema.RequireString(args, "name"),
+                AgentToolSchema.RequireString(args, "source_kind"),
+                AgentToolSchema.RequireString(args, "event_pattern"),
+                AgentId.Create(AgentToolSchema.RequireString(args, "target_agent_id")),
+                AgentToolSchema.RequireString(args, "prompt_template"),
+                AgentToolSchema.BoolOr(args, "enabled", true),
+                AgentToolSchema.BoolOr(args, "wake_agent", true)));
             return Task.FromResult<object?>(new JsonObject
             {
                 ["ruleId"] = rule.RuleId,
@@ -192,16 +194,17 @@ public static class ChannelTools
     {
         Name = TriggerListTool,
         Description = "List configured automation trigger rules, optionally filtered by source kind.",
-        Parameters = ObjectSchema(
+        Disclosure = ChannelsDisclosure,
+        Parameters = AgentToolSchema.ObjectSchema(
             [],
             new JsonObject
             {
-                ["source_kind"] = new JsonObject { ["type"] = "string" },
+                ["source_kind"] = AgentToolSchema.Prop("string", "Optional source kind filter."),
             }),
-        Output = ObjectOutput(value => $"Listed {value.GetProperty("triggers").GetArrayLength()} trigger rule(s)."),
+        Output = AgentToolSchema.ObjectOutput(value => $"Listed {value.GetProperty("triggers").GetArrayLength()} trigger rule(s)."),
         Execute = (args, _) =>
         {
-            var sourceFilter = OptionalString(args, "source_kind");
+            var sourceFilter = AgentToolSchema.OptionalString(args, "source_kind");
             var rows = new JsonArray();
             foreach (var rule in router.ListTriggers())
             {
@@ -221,41 +224,4 @@ public static class ChannelTools
             return Task.FromResult<object?>(new JsonObject { ["triggers"] = rows });
         },
     };
-
-    private static string RequireString(JsonElement args, string name)
-        => OptionalString(args, name)
-            ?? throw new ArgumentException($"\"{name}\" must be a non-empty string");
-
-    private static string? OptionalString(JsonElement args, string name)
-        => args.ValueKind == JsonValueKind.Object
-            && args.TryGetProperty(name, out var prop)
-            && prop.ValueKind == JsonValueKind.String
-            && prop.GetString() is { Length: > 0 } value
-            ? value
-            : null;
-
-    private static bool BoolOr(JsonElement args, string name, bool fallback)
-        => args.ValueKind == JsonValueKind.Object
-            && args.TryGetProperty(name, out var prop)
-            && prop.ValueKind is JsonValueKind.True or JsonValueKind.False
-            ? prop.GetBoolean()
-            : fallback;
-
-    private static JsonObject ObjectSchema(string[] required, JsonObject properties)
-    {
-        var requiredArray = new JsonArray();
-        foreach (var item in required)
-            requiredArray.Add(item);
-        return new JsonObject
-        {
-            ["type"] = "object",
-            ["additionalProperties"] = false,
-            ["required"] = requiredArray,
-            ["properties"] = properties,
-        };
-    }
-
-    private static ToolOutputDefinition ObjectOutput(Func<JsonElement, string> summarize)
-        => new(new JsonObject { ["type"] = "object" }, (_, value) => [new TextBlock(summarize(value))]);
-
 }

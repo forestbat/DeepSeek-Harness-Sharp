@@ -13,9 +13,13 @@ public sealed class ChannelWebhookListener(
     SlackChannelAdapter slack,
     DiscordChannelAdapter discord,
     string? authToken = null,
-    int maxConcurrentRequests = 32) : IAsyncDisposable, IDisposable
+    int maxConcurrentRequests = 32,
+    FeishuChannelAdapter? feishu = null,
+    DingTalkChannelAdapter? dingtalk = null,
+    WeComChannelAdapter? wecom = null) : IAsyncDisposable, IDisposable
 {
     private const int MaxBodyBytes = 2 * 1024 * 1024;
+    private static readonly TimeSpan GateAcquireTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan DispatchTimeout = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan ShutdownDrainTimeout = TimeSpan.FromSeconds(5);
@@ -54,74 +58,18 @@ public sealed class ChannelWebhookListener(
             if (!IPAddress.IsLoopback(address) && string.IsNullOrWhiteSpace(authToken))
                 throw new InvalidOperationException("Non-loopback webhook listener requires an authToken.");
 
-            var listener = new TcpListener(address, port);
-            CancellationTokenSource? cts = null;
-            try
-            {
-                listener.Start();
-                var boundPort = ((IPEndPoint)listener.LocalEndpoint).Port;
-                var hostLiteral = address.AddressFamily == AddressFamily.InterNetworkV6 ? $"[{address}]" : address.ToString();
-                var baseUri = new Uri($"http://{hostLiteral}:{boundPort}");
-                cts = new CancellationTokenSource();
-                _listener = listener;
-                _lifetime = cts;
-                Port = boundPort;
-                BaseUri = baseUri;
-                _acceptLoop = AcceptLoopAsync(listener, cts.Token);
-                return Task.FromResult(boundPort);
-            }
-            catch
-            {
-                cts?.Dispose();
-                listener.Stop();
-                throw;
-            }
+            return StartBoundListenerLocked(address, port);
         }
     }
 
     public async Task StopAsync()
     {
-        TcpListener? listener;
-        CancellationTokenSource? cts;
-        Task? loop;
-        lock (_gate)
-        {
-            listener = _listener;
-            cts = _lifetime;
-            loop = _acceptLoop;
-            _listener = null;
-            _lifetime = null;
-            _acceptLoop = null;
-            Port = 0;
-            BaseUri = null;
-        }
-
+        var (listener, cts, loop) = DetachListenerState();
         if (cts is not null)
             await cts.CancelAsync().ConfigureAwait(false);
         listener?.Stop();
-        if (loop is not null)
-        {
-            try
-            {
-                await loop.ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                // Expected on shutdown.
-            }
-        }
-        var pending = _inFlight.Keys.ToArray();
-        if (pending.Length > 0)
-        {
-            try
-            {
-                await Task.WhenAll(pending).WaitAsync(ShutdownDrainTimeout).ConfigureAwait(false);
-            }
-            catch (Exception error) when (error is TimeoutException or OperationCanceledException)
-            {
-                // Best-effort bounded drain on shutdown.
-            }
-        }
+        await AwaitAcceptLoopAsync(loop).ConfigureAwait(false);
+        await DrainInFlightAsync().ConfigureAwait(false);
         cts?.Dispose();
     }
 
@@ -129,41 +77,84 @@ public sealed class ChannelWebhookListener(
 
     public async ValueTask DisposeAsync() => await StopAsync().ConfigureAwait(false);
 
+    private Task<int> StartBoundListenerLocked(IPAddress address, int port)
+    {
+        var listener = new TcpListener(address, port);
+        CancellationTokenSource? cts = null;
+        try
+        {
+            listener.Start();
+            var boundPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var hostLiteral = address.AddressFamily == AddressFamily.InterNetworkV6 ? $"[{address}]" : address.ToString();
+            cts = new CancellationTokenSource();
+            _listener = listener;
+            _lifetime = cts;
+            Port = boundPort;
+            BaseUri = new Uri($"http://{hostLiteral}:{boundPort}");
+            _acceptLoop = AcceptLoopAsync(listener, cts.Token);
+            return Task.FromResult(boundPort);
+        }
+        catch
+        {
+            cts?.Dispose();
+            listener.Stop();
+            throw;
+        }
+    }
+
+    private (TcpListener? Listener, CancellationTokenSource? Cts, Task? Loop) DetachListenerState()
+    {
+        lock (_gate)
+        {
+            var state = (_listener, _lifetime, _acceptLoop);
+            _listener = null;
+            _lifetime = null;
+            _acceptLoop = null;
+            Port = 0;
+            BaseUri = null;
+            return state;
+        }
+    }
+
+    private static async Task AwaitAcceptLoopAsync(Task? loop)
+    {
+        if (loop is null)
+            return;
+        try
+        {
+            await loop.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected on shutdown.
+        }
+    }
+
+    private async Task DrainInFlightAsync()
+    {
+        var pending = _inFlight.Keys.ToArray();
+        if (pending.Length == 0)
+            return;
+        try
+        {
+            await Task.WhenAll(pending).WaitAsync(ShutdownDrainTimeout).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is TimeoutException or OperationCanceledException)
+        {
+            // Best-effort bounded drain on shutdown.
+        }
+    }
+
     private async Task AcceptLoopAsync(TcpListener listener, CancellationToken cancellationToken)
     {
         try
         {
             while (!cancellationToken.IsCancellationRequested)
             {
-                TcpClient client;
-                try
-                {
-                    client = await listener.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
+                var client = await AcceptNextClientAsync(listener, cancellationToken).ConfigureAwait(false);
+                if (client is null)
                     break;
-                }
-                catch (ObjectDisposedException)
-                {
-                    break;
-                }
-                catch (SocketException)
-                {
-                    if (cancellationToken.IsCancellationRequested)
-                        break;
-                    await Task.Delay(50, cancellationToken).ConfigureAwait(false);
-                    continue;
-                }
-
-                var task = HandleConnectionAsync(client, cancellationToken);
-                _inFlight[task] = 0;
-                _ = task.ContinueWith(
-                    static (completed, state) => ((ConcurrentDictionary<Task, byte>)state!).TryRemove(completed, out _),
-                    _inFlight,
-                    CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
+                TrackConnection(HandleConnectionAsync(client, cancellationToken));
             }
         }
         catch (OperationCanceledException)
@@ -172,14 +163,56 @@ public sealed class ChannelWebhookListener(
         }
         finally
         {
-            lock (_gate)
+            ClearListenerIfCurrent(listener);
+        }
+    }
+
+    private static async Task<TcpClient?> AcceptNextClientAsync(TcpListener listener, CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
             {
-                if (ReferenceEquals(_listener, listener))
-                {
-                    _listener = null;
-                    Port = 0;
-                    BaseUri = null;
-                }
+                return await listener.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
+            }
+            catch (ObjectDisposedException)
+            {
+                return null;
+            }
+            catch (SocketException)
+            {
+                if (cancellationToken.IsCancellationRequested)
+                    return null;
+                await Task.Delay(50, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        return null;
+    }
+
+    private void TrackConnection(Task task)
+    {
+        _inFlight[task] = 0;
+        _ = task.ContinueWith(
+            static (completed, state) => ((ConcurrentDictionary<Task, byte>)state!).TryRemove(completed, out _),
+            _inFlight,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    private void ClearListenerIfCurrent(TcpListener listener)
+    {
+        lock (_gate)
+        {
+            if (ReferenceEquals(_listener, listener))
+            {
+                _listener = null;
+                Port = 0;
+                BaseUri = null;
             }
         }
     }
@@ -189,70 +222,11 @@ public sealed class ChannelWebhookListener(
         using (client)
         await using (var stream = client.GetStream())
         {
-            try
-            {
-                await _concurrencyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
+            if (!await TryEnterConcurrencyGateAsync(stream, cancellationToken).ConfigureAwait(false))
                 return;
-            }
-
             try
             {
-                using var readCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                readCts.CancelAfter(ReadTimeout);
-
-                var head = await HttpRequestReader.ReadHeadAsync(stream, readCts.Token).ConfigureAwait(false);
-                if (head is null)
-                    return;
-
-                if (!string.IsNullOrWhiteSpace(authToken) && !IsAuthorized(head.Headers, authToken))
-                {
-                    await WriteResponseAsync(stream, 401, JsonError("Unauthorized."), cancellationToken).ConfigureAwait(false);
-                    return;
-                }
-
-                byte[] body;
-                try
-                {
-                    body = await HttpRequestReader.ReadBodyAsync(
-                        stream,
-                        head,
-                        MaxBodyBytes,
-                        allowChunked: true,
-                        allowExpectContinue: false,
-                        readCts.Token).ConfigureAwait(false);
-                }
-                catch (HttpBodyTooLargeException)
-                {
-                    await WriteResponseAsync(stream, 413, JsonError("Payload too large."), cancellationToken).ConfigureAwait(false);
-                    return;
-                }
-                catch (InvalidDataException error)
-                {
-                    await WriteResponseAsync(stream, 400, JsonError(error.Message), cancellationToken).ConfigureAwait(false);
-                    return;
-                }
-
-                using var dispatchCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                dispatchCts.CancelAfter(DispatchTimeout);
-
-                var result = await RouteRequestAsync(head.Method, head.Path, head.Headers, body, dispatchCts.Token)
-                    .ConfigureAwait(false);
-                await WriteResponseAsync(stream, result.StatusCode, result.JsonBody, dispatchCts.Token).ConfigureAwait(false);
-            }
-            catch (Exception error) when (error is IOException or SocketException or OperationCanceledException)
-            {
-                // Connection closed or cancelled during shutdown.
-            }
-            catch (FormatException)
-            {
-                await WriteResponseAsync(stream, 400, JsonError("Malformed HTTP request."), CancellationToken.None).ConfigureAwait(false);
-            }
-            catch (Exception error)
-            {
-                await WriteResponseAsync(stream, 500, JsonError(error.Message), CancellationToken.None).ConfigureAwait(false);
+                await ProcessConnectionStreamAsync(stream, cancellationToken).ConfigureAwait(false);
             }
             finally
             {
@@ -261,29 +235,156 @@ public sealed class ChannelWebhookListener(
         }
     }
 
+    private async Task<bool> TryEnterConcurrencyGateAsync(NetworkStream stream, CancellationToken cancellationToken)
+    {
+        bool acquired;
+        try
+        {
+            acquired = await _concurrencyGate.WaitAsync(GateAcquireTimeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        if (acquired)
+            return true;
+
+        if (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                await WriteResponseAsync(
+                    stream,
+                    503,
+                    JsonError("Too many concurrent webhook requests."),
+                    ChannelAdapterSupport.JsonContentType,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is IOException or SocketException or OperationCanceledException)
+            {
+                // Client disconnected before reading 503 response.
+            }
+        }
+        return false;
+    }
+
+    private async Task ProcessConnectionStreamAsync(NetworkStream stream, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var readCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            readCts.CancelAfter(ReadTimeout);
+            var head = await HttpRequestReader.ReadHeadAsync(stream, readCts.Token).ConfigureAwait(false);
+            if (head is null)
+                return;
+            if (!string.IsNullOrWhiteSpace(authToken) && !IsAuthorized(head.Headers, authToken))
+            {
+                await WriteResponseAsync(stream, 401, JsonError("Unauthorized."), ChannelAdapterSupport.JsonContentType, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            var body = await TryReadBodyAsync(stream, head, readCts.Token, cancellationToken).ConfigureAwait(false);
+            if (body is null)
+                return;
+
+            using var dispatchCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            dispatchCts.CancelAfter(DispatchTimeout);
+            var queryParams = ParseQueryParams(head.Query);
+            var result = await RouteRequestAsync(head.Method, head.Path, queryParams, head.Headers, body, dispatchCts.Token).ConfigureAwait(false);
+            await WriteResponseAsync(stream, result.StatusCode, result.JsonBody, result.ContentType, dispatchCts.Token).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is IOException or SocketException or OperationCanceledException)
+        {
+            // Connection closed or cancelled during shutdown.
+        }
+        catch (FormatException)
+        {
+            await WriteResponseAsync(stream, 400, JsonError("Malformed HTTP request."), ChannelAdapterSupport.JsonContentType, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            await WriteResponseAsync(stream, 500, JsonError(error.Message), ChannelAdapterSupport.JsonContentType, CancellationToken.None).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<byte[]?> TryReadBodyAsync(
+        NetworkStream stream,
+        HttpRequestHead head,
+        CancellationToken readToken,
+        CancellationToken shutdownToken)
+    {
+        try
+        {
+            return await HttpRequestReader.ReadBodyAsync(
+                stream,
+                head,
+                MaxBodyBytes,
+                allowChunked: true,
+                allowExpectContinue: false,
+                readToken).ConfigureAwait(false);
+        }
+        catch (HttpBodyTooLargeException)
+        {
+            await WriteResponseAsync(stream, 413, JsonError("Payload too large."), ChannelAdapterSupport.JsonContentType, shutdownToken).ConfigureAwait(false);
+            return null;
+        }
+        catch (InvalidDataException error)
+        {
+            await WriteResponseAsync(stream, 400, JsonError(error.Message), ChannelAdapterSupport.JsonContentType, shutdownToken).ConfigureAwait(false);
+            return null;
+        }
+    }
+
     private async Task<WebhookHandleResult> RouteRequestAsync(
         string method,
         string path,
+        IReadOnlyDictionary<string, string> queryParams,
         IReadOnlyDictionary<string, string> headers,
         byte[] body,
         CancellationToken cancellationToken)
     {
-        if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase)
-            && string.Equals(path, "/health", StringComparison.OrdinalIgnoreCase))
+        var routePath = path.ToLowerInvariant();
+        if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase))
         {
-            return new WebhookHandleResult(200, JsonSerializer.Serialize(new WebhookAckResponse(true, "healthy"), DshChannelsJsonContext.Default.WebhookAckResponse));
+            if (routePath == "/health")
+                return new WebhookHandleResult(200, JsonSerializer.Serialize(new WebhookAckResponse(true, "healthy"), DshChannelsJsonContext.Default.WebhookAckResponse));
+            if (routePath == "/webhooks/wecom" && wecom is not null)
+                return await wecom.HandleVerificationAsync(headers, queryParams).ConfigureAwait(false);
+            if (routePath == "/webhooks/wecom")
+                return new WebhookHandleResult(404, JsonError($"Route '{path}' not found."));
+            return new WebhookHandleResult(405, JsonError("Method not allowed."));
         }
 
         if (!string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase))
             return new WebhookHandleResult(405, JsonError("Method not allowed."));
 
-        return path.ToLowerInvariant() switch
+        return routePath switch
         {
             "/webhooks/github" => await github.HandleInboundAsync(headers, body, cancellationToken).ConfigureAwait(false),
             "/webhooks/slack" => await slack.HandleInboundAsync(headers, body, cancellationToken).ConfigureAwait(false),
             "/webhooks/discord" => await discord.HandleInboundAsync(headers, body, cancellationToken).ConfigureAwait(false),
+            "/webhooks/feishu" or "/webhooks/lark" when feishu is not null => await feishu.HandleInboundAsync(headers, body, cancellationToken).ConfigureAwait(false),
+            "/webhooks/dingtalk" when dingtalk is not null => await dingtalk.HandleInboundAsync(headers, body, cancellationToken).ConfigureAwait(false),
+            "/webhooks/wecom" when wecom is not null => await wecom.HandleInboundAsync(headers, queryParams, body, cancellationToken).ConfigureAwait(false),
             _ => new WebhookHandleResult(404, JsonError($"Route '{path}' not found.")),
         };
+    }
+
+    private static Dictionary<string, string> ParseQueryParams(string rawQuery)
+    {
+        var queryParams = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrEmpty(rawQuery))
+            return queryParams;
+        foreach (var pair in rawQuery.Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var equals = pair.IndexOf('=');
+            if (equals <= 0)
+                continue;
+            var key = Uri.UnescapeDataString(pair[..equals].Replace('+', ' '));
+            var value = Uri.UnescapeDataString(pair[(equals + 1)..].Replace('+', ' '));
+            queryParams[key] = value;
+        }
+        return queryParams;
     }
 
     private static bool IsAuthorized(IReadOnlyDictionary<string, string> headers, string expectedToken)
@@ -298,7 +399,6 @@ public sealed class ChannelWebhookListener(
         {
             supplied = customHeader.Trim();
         }
-
         if (string.IsNullOrEmpty(supplied))
             return false;
 
@@ -307,9 +407,14 @@ public sealed class ChannelWebhookListener(
         return CryptographicOperations.FixedTimeEquals(expectedBytes, suppliedBytes);
     }
 
-    private static async Task WriteResponseAsync(NetworkStream stream, int statusCode, string jsonBody, CancellationToken cancellationToken)
+    private static async Task WriteResponseAsync(
+        NetworkStream stream,
+        int statusCode,
+        string body,
+        string contentType,
+        CancellationToken cancellationToken)
     {
-        var bodyBytes = Encoding.UTF8.GetBytes(jsonBody);
+        var bodyBytes = Encoding.UTF8.GetBytes(body);
         var reason = statusCode switch
         {
             200 => "OK",
@@ -318,9 +423,10 @@ public sealed class ChannelWebhookListener(
             404 => "Not Found",
             405 => "Method Not Allowed",
             413 => "Payload Too Large",
+            503 => "Service Unavailable",
             _ => "Internal Server Error",
         };
-        var headers = $"HTTP/1.1 {statusCode} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n";
+        var headers = $"HTTP/1.1 {statusCode} {reason}\r\nContent-Type: {contentType}\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n";
         var headerBytes = Encoding.ASCII.GetBytes(headers);
         await stream.WriteAsync(headerBytes, cancellationToken).ConfigureAwait(false);
         await stream.WriteAsync(bodyBytes, cancellationToken).ConfigureAwait(false);
