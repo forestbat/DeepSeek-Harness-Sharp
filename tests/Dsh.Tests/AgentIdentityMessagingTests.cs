@@ -496,11 +496,13 @@ public sealed class AgentIdentityMessagingTests : IDisposable
         var ct = TestContext.Current.CancellationToken;
 
         var targetsResult = await V050TestHelpers.ExecuteToolAsync(harness.Tools, "agent_targets", "{}");
-        Assert.False(targetsResult.TryGetProperty("targets", out _));
+        var targets = targetsResult.GetProperty("targets").EnumerateArray().ToList();
+        Assert.Contains(targets, target => target.GetProperty("targetId").GetString() == LocalAgentExecutionBackend.LocalTargetId);
         Assert.Empty(targetsResult.GetProperty("agents").EnumerateArray());
 
         var spawned = await V050TestHelpers.ExecuteToolAsync(harness.Tools, "agent_spawn", """{"name":"tool-worker","wait_for_completion":false}""");
-        Assert.False(spawned.TryGetProperty("targetId", out _));
+        Assert.Equal(LocalAgentExecutionBackend.LocalTargetId, spawned.GetProperty("targetId").GetString());
+        Assert.Equal("Local", spawned.GetProperty("backendKind").GetString());
         var spawnedId = spawned.GetProperty("agentId").GetString()!;
         Assert.NotEmpty(spawnedId);
 

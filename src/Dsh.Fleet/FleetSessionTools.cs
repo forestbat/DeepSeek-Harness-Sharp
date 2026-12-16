@@ -38,18 +38,15 @@ public sealed class FleetSessionTools : IDisposable
     /** 输出尾部留这么长: 出错信息都在尾部, 头部多为进度噪音。 */
     private const int CommandTailChars = 6_000;
 
-    private readonly Func<IWorkspaceClient> _connect;
+    private readonly FleetClientLease _clientLease;
     private readonly SessionToolSettings _settings;
     private readonly HarnessHome _home;
     private readonly IReadOnlyList<string> _configured;
     private readonly IReadOnlyList<IDisposable> _registrations;
-    private readonly Lock _gate = new();
-    private IWorkspaceClient? _client;
-    private bool _disposed;
 
     public FleetSessionTools(Context ctx, SessionToolSettings settings, HarnessHome home, MachineStore store, Func<IWorkspaceClient> connect)
     {
-        _connect = connect;
+        _clientLease = new FleetClientLease(connect);
         _settings = settings;
         _home = home;
         _configured = [MachineSpec.LocalName, .. store.Load().Machines.Select(machine => machine.Name)];
@@ -202,7 +199,7 @@ public sealed class FleetSessionTools : IDisposable
 
     private string Roster()
     {
-        var client = _client;
+        var client = _clientLease.Current;
         if (client is null)
             return $"Fleet machines (the `machine` argument of machine_*): {string.Join(", ", _configured)}";
         return "Fleet machines (the `machine` argument of machine_*): " + string.Join(", ", client.Machines.Select(machine =>
@@ -825,38 +822,8 @@ public sealed class FleetSessionTools : IDisposable
             : state;
     }
 
-    private async Task<IWorkspaceClient> ClientAsync(CancellationToken cancellationToken)
-    {
-        IWorkspaceClient client;
-        lock (_gate)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            client = _client ??= Start();
-        }
-        await SettleAsync(client, cancellationToken).ConfigureAwait(false);
-        return client;
-    }
-
-    /** 首轮建连只等一个上限: 一台连不上的机器不该让所有机器陪它一起等; 到点就按各机当前状态报告。 */
-    private async Task SettleAsync(IWorkspaceClient client, CancellationToken cancellationToken)
-    {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(_settings.ConnectWait);
-        try
-        {
-            await client.WaitSettledAsync(deadline.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-        }
-    }
-
-    private IWorkspaceClient Start()
-    {
-        var client = _connect();
-        client.Start();
-        return client;
-    }
+    private Task<IWorkspaceClient> ClientAsync(CancellationToken cancellationToken)
+        => _clientLease.GetOrStartAsync(cancellationToken, _settings.ConnectWait);
 
     private static ToolDefinition Tool(string name, string description, JsonObject parameters, Func<JsonElement, ToolRunContext, Task<ToolAnswer>> run)
         => new()
@@ -911,19 +878,9 @@ public sealed class FleetSessionTools : IDisposable
 
     public void Dispose()
     {
-        IWorkspaceClient? client;
-        lock (_gate)
-        {
-            if (_disposed)
-                return;
-            _disposed = true;
-            client = _client;
-            _client = null;
-        }
         foreach (var registration in _registrations)
             registration.Dispose();
-        if (client is not null)
-            client.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        _clientLease.Dispose();
     }
 
     private sealed record ToolAnswer(bool Succeeded, string Text)

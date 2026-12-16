@@ -29,6 +29,9 @@ public enum AgentLifecycleState
 public enum AgentBackendKind
 {
     Local,
+    Fleet,
+    A2a,
+    Acp,
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter<AgentExecutionOutcome>))]
@@ -38,17 +41,6 @@ public enum AgentExecutionOutcome
     Failed,
     Cancelled,
 }
-
-public sealed record AgentExecutionSnapshot(
-    AgentId AgentId,
-    SessionId? SessionId,
-    AgentLifecycleState State,
-    string? Summary = null,
-    bool Completed = false,
-    string? Output = null,
-    string? Error = null,
-    long UpdatedAt = 0,
-    AgentExecutionOutcome? Outcome = null);
 
 /** 持久化 Agent 档案：维护长期身份、当前活跃会话及所有关联会话。 */
 public sealed record AgentProfile(

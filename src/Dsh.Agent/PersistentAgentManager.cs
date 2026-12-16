@@ -207,6 +207,8 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
         return AgentExecutionSnapshotFactory.Create(
             agent.AgentId,
             agent.Id,
+            AgentBackendKind.Local,
+            LocalAgentExecutionBackend.LocalTargetId,
             state,
             completed: completed,
             output: turn.Output,

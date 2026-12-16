@@ -230,6 +230,7 @@ internal sealed class V050AgentRuntimeHarness : IDisposable
         _disposables.Add(Manager);
         Bus = new AgentMessageBus(Ctx);
         _disposables.Add(Bus);
+        _ = new AgentExecutionRouter(Ctx);
         _disposables.Add(AgentCoordinationTools.Register(Ctx));
 
         if (llmBaseUrl is not null)
