@@ -955,7 +955,7 @@ public sealed class AgentExecutionOrchestrationTests
     }
 
     [Fact]
-    public void BoundedCache_AndBoundedSet_EarlyEvictionMaintainsAccurateFifoOrder()
+    public void BoundedCache_EarlyEvictionMaintainsAccurateFifoOrder()
     {
         var cache = new BoundedCache<string, object>(2);
         var settled = new object();
@@ -980,16 +980,6 @@ public sealed class AgentExecutionOrchestrationTests
         Assert.Null(cache.TryGet("B"));
         Assert.Same(active, cache.TryGet("A"));
         Assert.Same(active, cache.TryGet("D"));
-
-        var set = new BoundedSet<string>(2);
-        Assert.True(set.Add("X"));
-        Assert.True(set.Add("Y"));
-        Assert.True(set.Remove("X"));
-        Assert.True(set.Add("X"));
-        Assert.True(set.Add("Z"));
-        Assert.False(set.Contains("Y"));
-        Assert.True(set.Contains("X"));
-        Assert.True(set.Contains("Z"));
     }
 
     [Fact]

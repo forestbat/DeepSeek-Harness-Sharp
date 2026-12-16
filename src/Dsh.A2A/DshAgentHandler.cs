@@ -49,7 +49,7 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
     private readonly Dictionary<string, SessionRecord> _sessions = [];
     /** task id -> 任务执行隔离状态: 取消只停本任务, 等待与结果采集只认本任务认领的 turn。 */
     private readonly Dictionary<string, TaskExecution> _byTask = [];
-    private readonly BoundedSet<string> _preCanceledTasks = new(MaxPreCanceledTasks);
+    private readonly OrderedDictionary<string, byte> _preCanceledTasks = new();
     private readonly Lock _gate = new();
 
     public async Task ExecuteAsync(RequestContext context, AgentEventQueue eventQueue, CancellationToken cancellationToken)
@@ -202,7 +202,10 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
             && context.Task?.Status.State is not (TaskState.Completed or TaskState.Failed or TaskState.Canceled or TaskState.Rejected))
         {
             lock (_gate)
-                _preCanceledTasks.Add(context.TaskId);
+            {
+                if (_preCanceledTasks.TryAdd(context.TaskId, 0) && _preCanceledTasks.Count > MaxPreCanceledTasks)
+                    _preCanceledTasks.RemoveAt(0);
+            }
         }
         var updater = new TaskUpdater(eventQueue, context.TaskId, context.ContextId);
         await updater.CancelAsync(cancellationToken: cancellationToken).ConfigureAwait(false);

@@ -12,6 +12,10 @@
     <ProjectReference Include="..\Dsh.Transport\Dsh.Transport.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Caching.Memory" Version="11.0.0" />
+  </ItemGroup>
+
   <!-- 请求投影的配对不变量(恢复把常驻尾窗截在回合内部的情形)直接在进程内用例里验。 -->
   <ItemGroup>
     <InternalsVisibleTo Include="Dsh.Tests" />

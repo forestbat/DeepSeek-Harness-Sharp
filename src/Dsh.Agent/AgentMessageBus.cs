@@ -5,6 +5,7 @@ using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Runtime;
 using Dsh.Runtime.Events;
+using Microsoft.Extensions.Caching.Memory;
 
 namespace Dsh.Agent;
 
@@ -13,6 +14,7 @@ public sealed class AgentMessageBus : Service, IAgentMessageBus, IDisposable
 {
     public const string MessagePluginName = "agent-bus";
     private const int MaxSeenEntries = 10_000;
+    private static readonly MemoryCacheEntryOptions SeenEntryOptions = new() { Size = 1 };
 
     private sealed record SubscriptionEntry(
         AgentEventSubscription Subscription,
@@ -25,8 +27,8 @@ public sealed class AgentMessageBus : Service, IAgentMessageBus, IDisposable
     private readonly Lock _dedupGate = new();
     private readonly Lock _attributionGate = new();
     private readonly List<SubscriptionEntry> _subscriptions = [];
-    private readonly BoundedSet<(AgentId Agent, string EnvelopeId)> _seenEnvelopeIds = new(MaxSeenEntries);
-    private readonly BoundedSet<(AgentId Agent, string Key)> _seenIdempotencyKeys = new(MaxSeenEntries);
+    private readonly MemoryCache _seenEnvelopeIds = new(new MemoryCacheOptions { SizeLimit = MaxSeenEntries });
+    private readonly MemoryCache _seenIdempotencyKeys = new(new MemoryCacheOptions { SizeLimit = MaxSeenEntries });
     private readonly Dictionary<MessageId, (SessionId SessionId, MessageAttribution Attribution)> _attributions = [];
     private readonly Queue<MessageId> _attributionOrder = new();
     private readonly ConcurrentDictionary<AgentId, SemaphoreSlim> _flushLocks = [];
@@ -37,7 +39,12 @@ public sealed class AgentMessageBus : Service, IAgentMessageBus, IDisposable
         _disposeSubscription = ctx.On<AgentDisposedNotification>(OnAgentDisposed);
     }
 
-    public void Dispose() => _disposeSubscription();
+    public void Dispose()
+    {
+        _disposeSubscription();
+        _seenEnvelopeIds.Dispose();
+        _seenIdempotencyKeys.Dispose();
+    }
 
     internal MessageAttribution? PeekAttribution(MessageId messageId)
     {
@@ -593,15 +600,18 @@ public sealed class AgentMessageBus : Service, IAgentMessageBus, IDisposable
     {
         lock (_dedupGate)
         {
-            if (_seenEnvelopeIds.Contains((envelope.TargetAgentId, envelope.EnvelopeId)))
+            var envelopeKey = (envelope.TargetAgentId, envelope.EnvelopeId);
+            if (_seenEnvelopeIds.TryGetValue(envelopeKey, out _))
                 return false;
             if (envelope.IdempotencyKey is { Length: > 0 } key
-                && _seenIdempotencyKeys.Contains((envelope.TargetAgentId, key)))
+                && _seenIdempotencyKeys.TryGetValue((envelope.TargetAgentId, key), out _))
+            {
                 return false;
+            }
 
-            _seenEnvelopeIds.Add((envelope.TargetAgentId, envelope.EnvelopeId));
+            _seenEnvelopeIds.Set(envelopeKey, (byte)0, SeenEntryOptions);
             if (envelope.IdempotencyKey is { Length: > 0 } reservedKey)
-                _seenIdempotencyKeys.Add((envelope.TargetAgentId, reservedKey));
+                _seenIdempotencyKeys.Set((envelope.TargetAgentId, reservedKey), (byte)0, SeenEntryOptions);
             return true;
         }
     }
@@ -620,9 +630,9 @@ public sealed class AgentMessageBus : Service, IAgentMessageBus, IDisposable
     {
         lock (_dedupGate)
         {
-            _seenEnvelopeIds.Add((envelope.TargetAgentId, envelope.EnvelopeId));
+            _seenEnvelopeIds.Set((envelope.TargetAgentId, envelope.EnvelopeId), (byte)0, SeenEntryOptions);
             if (envelope.IdempotencyKey is { Length: > 0 } key)
-                _seenIdempotencyKeys.Add((envelope.TargetAgentId, key));
+                _seenIdempotencyKeys.Set((envelope.TargetAgentId, key), (byte)0, SeenEntryOptions);
         }
     }
 }
