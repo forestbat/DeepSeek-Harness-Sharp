@@ -1813,4 +1813,121 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
             Assert.Null(harness.SessionPersistence.Stat(thirdId));
         }
     }
+
+    [Fact]
+    public async Task B6_SessionOwnershipIndex_SharesAcrossSiblingPlugins_WithoutCollidingWithOwnershipFlag()
+    {
+        var dir = Path.Combine(_root, "b6-sibling-ctx");
+        Directory.CreateDirectory(dir);
+        var paths = DshPaths.Default(dir);
+
+        var nonOwnerRoot = new Context();
+        nonOwnerRoot.SetOwn(SessionOwnership.PropName, false);
+        using (var nonOwnerIndex = new SessionOwnershipIndex(nonOwnerRoot, provideService: true))
+        {
+            Assert.False(SessionOwnership.Owns(nonOwnerRoot));
+            Assert.Same(nonOwnerIndex, SessionOwnershipIndex.ResolveShared(nonOwnerRoot));
+        }
+        Assert.Null(SessionOwnershipIndex.ResolveShared(nonOwnerRoot));
+
+        var root = new Context();
+        root.SetOwn(SessionOwnership.PropName, true);
+        root.SetOwn(DshPaths.PropName, paths);
+
+        Context? persistenceCtx = null;
+        Context? agentCtx = null;
+        JsonAgentProfileStore? profileStore = null;
+        PersistentAgentManager? manager = null;
+
+        var persistencePlugin = root.Plugin(PluginDefinition.From((ctx, _) =>
+        {
+            persistenceCtx = ctx;
+            var sessions = new SessionStore(ctx);
+            var jsonl = new JsonlSessionPersistence(paths.SessionsPath);
+            ctx.Provide(ISessionPersistence.ServiceName, jsonl);
+            var wiring = Dsh.Persistence.PersistenceWiring.WirePersistence(ctx, jsonl);
+            profileStore = new JsonAgentProfileStore(ctx, paths.Path("agents"));
+            return new IDisposable[] { jsonl, wiring, profileStore };
+        }, "b6-persistence"));
+
+        var agentPlugin = root.Plugin(PluginDefinition.From((ctx, _) =>
+        {
+            agentCtx = ctx;
+            _ = new SessionProjectionRegistry(ctx);
+            _ = new SystemPrompt(ctx, new SystemPromptConfig());
+            var tools = new ToolRuntime(ctx);
+            var llm = new LlmRuntime(ctx);
+            var agents = new AgentRegistry(ctx);
+            _ = new AgentLoop(ctx, persistenceFor: _ => ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false)!);
+            manager = new PersistentAgentManager(ctx);
+            var bus = new AgentMessageBus(ctx);
+            return new IDisposable[] { manager, bus };
+        }, "b6-agent", [SessionStore.ServiceName, ISessionPersistence.ServiceName, IAgentDirectoryStore.ServiceName]));
+
+        try
+        {
+            await root.Scheduler.SettleAsync().WaitAsync(TestContext.Current.CancellationToken);
+
+            Assert.Null(persistencePlugin.Error);
+            Assert.Null(agentPlugin.Error);
+            Assert.NotNull(persistenceCtx);
+            Assert.NotNull(agentCtx);
+            Assert.NotNull(profileStore);
+            Assert.NotNull(manager);
+            Assert.NotSame(persistenceCtx, agentCtx);
+
+            Assert.True(SessionOwnership.Owns(root));
+            Assert.True(SessionOwnership.Owns(persistenceCtx));
+            Assert.True(SessionOwnership.Owns(agentCtx));
+
+            var sharedFromPersistence = SessionOwnershipIndex.ResolveShared(persistenceCtx);
+            var sharedFromAgent = SessionOwnershipIndex.ResolveShared(agentCtx);
+            var sharedFromRoot = SessionOwnershipIndex.ResolveShared(root);
+            Assert.NotNull(sharedFromPersistence);
+            Assert.Same(sharedFromPersistence, sharedFromAgent);
+            Assert.Same(sharedFromPersistence, sharedFromRoot);
+
+            var created = await manager.CreateAsync(new AgentProfileRegistration("cross-plugin-agent", Cwd: dir), TestContext.Current.CancellationToken);
+            var woken = await manager.WakeAsync(created.AgentId, TestContext.Current.CancellationToken);
+            Assert.Equal([woken.Id], manager.GetWithSessions(created.AgentId)!.SessionIds);
+            Assert.Equal([woken.Id], profileStore.GetWithSessions(created.AgentId)!.SessionIds);
+        }
+        finally
+        {
+            await agentPlugin.DeactivateAsync();
+            await persistencePlugin.DeactivateAsync();
+        }
+
+        Assert.Null(SessionOwnershipIndex.ResolveShared(root));
+    }
+
+    [Fact]
+    public async Task B7_SuspendAfterRestart_RetainsActiveSessionIdInEvent()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var agentId = AgentId.Create("agent-b7-suspend-after-reload");
+        SessionId initialSessionId;
+        {
+            using var harness = new V050AgentRuntimeHarness(_root);
+            await harness.Manager.CreateAsync(new AgentProfileRegistration("b7-worker", AgentId: agentId, Cwd: harness.WorkspaceDir), ct);
+            var woken = await harness.Manager.WakeAsync(agentId, ct);
+            initialSessionId = woken.Id;
+            woken.Session.Append(new UserMessagePayload(MessageFactory.CreateUserText("seed b7")), new SurfaceOp.Append());
+            await harness.Sessions.Flush(woken.Session);
+        }
+
+        using var reloaded = new V050AgentRuntimeHarness(_root);
+        var suspendedEvents = new List<AgentRuntimeEvent>();
+        using var sub = reloaded.Bus.Subscribe(
+            new AgentEventSubscription("sub-b7", agentId, null, [AgentRuntimeEventKind.AgentSuspended], WakeSubscriber: false),
+            evt =>
+            {
+                suspendedEvents.Add(evt);
+                return ValueTask.CompletedTask;
+            });
+
+        await reloaded.Manager.SuspendAsync(agentId, ct);
+        var evt = Assert.Single(suspendedEvents);
+        Assert.Equal(initialSessionId, evt.SessionId);
+    }
 }
