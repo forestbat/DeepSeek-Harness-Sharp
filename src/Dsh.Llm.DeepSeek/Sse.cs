@@ -6,15 +6,13 @@ namespace Dsh.Llm.DeepSeek;
 public sealed record SseFrame(string Event, string Data);
 
 /**
- * Parses Server-Sent Events into named frames and detects truncated Messages streams.
+ * Parses Server-Sent Events into named frames and pulses activity on incoming lines.
  */
 public static class SseParser
 {
-    public const string MessageStopEvent = "message_stop";
-
     public static async IAsyncEnumerable<SseFrame> Parse(
         Stream stream,
-        Action<string>? onComment = null,
+        Action? onActivity = null,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
@@ -24,11 +22,8 @@ public static class SseParser
         {
             var line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
             if (line is null)
-            {
-                throw new LlmException(new LlmFailure(
-                    $"DeepSeek Messages SSE stream ended before {MessageStopEvent}",
-                    LlmFailureCodes.StreamClosed));
-            }
+                yield break;
+            onActivity?.Invoke();
             if (line.Length == 0)
             {
                 if (dataLines.Length == 0 && eventName.Length == 0)
@@ -40,10 +35,7 @@ public static class SseParser
                 continue;
             }
             if (line[0] == ':')
-            {
-                onComment?.Invoke(line[1..].TrimStart());
                 continue;
-            }
             if (line.StartsWith("event:", StringComparison.Ordinal))
             {
                 eventName = StripFieldValue(line, "event:");

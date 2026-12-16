@@ -25,6 +25,9 @@ public sealed class HarnessPluginManager : IDisposable
     private readonly Dictionary<string, INativePlugin> _nativePlugins = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, WeakReference?> _leaked = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _mutation = new(1, 1);
+    private readonly Lock _identitiesGate = new();
+    private IReadOnlyList<(string Name, string? Version)>? _cachedActivePackageIdentities;
+    private long _identitiesStateVersion;
 
     public HarnessPluginManager(
         PluginHost host,
@@ -46,6 +49,8 @@ public sealed class HarnessPluginManager : IDisposable
         _nativeBridge = nativeBridge;
         _loadFailures = loadFailures;
         _sandbox = sandbox;
+        _composition.Root.Scheduler.ActivationStateChanged += InvalidatePackageIdentitiesCache;
+        _host.Catalog.Changed += InvalidatePackageIdentitiesCache;
         Track(new PluginScanResult(loadedOnStart, nativeOnStart, []));
     }
 
@@ -60,8 +65,37 @@ public sealed class HarnessPluginManager : IDisposable
         .OrderBy(name => name, StringComparer.Ordinal)
         .ToList();
 
-    /** Returns active plugin package identities (name and optional version) sorted deterministically. */
+    /** Returns cached active plugin package identities (name and optional version) sorted deterministically. */
     public IReadOnlyList<(string Name, string? Version)> ActivePackageIdentities()
+    {
+        const int maxCacheAttempts = 3;
+        for (var attempt = 0; attempt < maxCacheAttempts; attempt++)
+        {
+            long versionBefore;
+            lock (_identitiesGate)
+            {
+                if (_cachedActivePackageIdentities is { } cached)
+                    return cached;
+                versionBefore = _identitiesStateVersion;
+            }
+
+            var computed = BuildActivePackageIdentities();
+
+            lock (_identitiesGate)
+            {
+                if (_cachedActivePackageIdentities is { } cached)
+                    return cached;
+                if (_identitiesStateVersion == versionBefore)
+                {
+                    _cachedActivePackageIdentities = computed;
+                    return computed;
+                }
+            }
+        }
+        return BuildActivePackageIdentities();
+    }
+
+    private IReadOnlyList<(string Name, string? Version)> BuildActivePackageIdentities()
     {
         var seen = new HashSet<(string Name, string? Version)>();
         var list = new List<(string Name, string? Version)>();
@@ -78,7 +112,16 @@ public sealed class HarnessPluginManager : IDisposable
             var byName = string.CompareOrdinal(left.Name, right.Name);
             return byName != 0 ? byName : string.CompareOrdinal(left.Version ?? "", right.Version ?? "");
         });
-        return list;
+        return list.AsReadOnly();
+    }
+
+    private void InvalidatePackageIdentitiesCache()
+    {
+        lock (_identitiesGate)
+        {
+            _identitiesStateVersion++;
+            _cachedActivePackageIdentities = null;
+        }
     }
 
     private string? ResolvePackageVersion(string package)
@@ -917,6 +960,9 @@ public sealed class HarnessPluginManager : IDisposable
 
     public void Dispose()
     {
+        _composition.Root.Scheduler.ActivationStateChanged -= InvalidatePackageIdentitiesCache;
+        _host.Catalog.Changed -= InvalidatePackageIdentitiesCache;
+        InvalidatePackageIdentitiesCache();
         if (_sandbox is not null)
             foreach (var package in _host.Catalog.PackageNames.ToArray())
                 if (!IsHostRole(package))

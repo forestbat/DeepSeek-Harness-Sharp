@@ -7,27 +7,50 @@ namespace Dsh.Plugins;
 public sealed class PluginCatalog
 {
     private readonly Dictionary<string, PluginHolder> _plugins = new(StringComparer.Ordinal);
+    private readonly Lock _sync = new();
 
-    public IReadOnlyCollection<string> PackageNames => _plugins.Keys;
+    public event Action? Changed;
+
+    public IReadOnlyCollection<string> PackageNames
+    {
+        get
+        {
+            lock (_sync)
+                return [.. _plugins.Keys];
+        }
+    }
 
     public IReadOnlyList<PluginDescriptor> Descriptors
-        => _plugins.Values.Select(holder => holder.Descriptor).ToList();
+    {
+        get
+        {
+            lock (_sync)
+                return [.. _plugins.Values.Select(holder => holder.Descriptor)];
+        }
+    }
 
     /** 包名全局唯一:后登记者拒绝,先登记者优先;重复登记是打包/组合错误,必须显式抛错而非静默覆盖。 */
     public void Register(PluginDescriptor descriptor, Func<IDshPlugin> create)
     {
-        if (_plugins.TryGetValue(descriptor.Package, out var existing))
-            throw new InvalidOperationException(
-                $"duplicate plugin package: {descriptor.Package} (already registered as {existing.Descriptor.Form}, refused {descriptor.Form})");
-        _plugins[descriptor.Package] = new PluginHolder(descriptor, create);
+        lock (_sync)
+        {
+            if (_plugins.TryGetValue(descriptor.Package, out var existing))
+                throw new InvalidOperationException(
+                    $"duplicate plugin package: {descriptor.Package} (already registered as {existing.Descriptor.Form}, refused {descriptor.Form})");
+            _plugins[descriptor.Package] = new PluginHolder(descriptor, create);
+        }
+        Changed?.Invoke();
     }
 
     public bool TryDescribe(string packageName, [NotNullWhen(true)] out PluginDescriptor? descriptor)
     {
-        if (_plugins.TryGetValue(packageName, out var holder))
+        lock (_sync)
         {
-            descriptor = holder.Descriptor;
-            return true;
+            if (_plugins.TryGetValue(packageName, out var holder))
+            {
+                descriptor = holder.Descriptor;
+                return true;
+            }
         }
         descriptor = null;
         return false;
@@ -35,10 +58,13 @@ public sealed class PluginCatalog
 
     public bool TryGet(string packageName, [NotNullWhen(true)] out Func<IDshPlugin>? create)
     {
-        if (_plugins.TryGetValue(packageName, out var holder))
+        lock (_sync)
         {
-            create = holder.Create;
-            return true;
+            if (_plugins.TryGetValue(packageName, out var holder))
+            {
+                create = holder.Create;
+                return true;
+            }
         }
         create = null;
         return false;
@@ -46,8 +72,12 @@ public sealed class PluginCatalog
 
     public PluginDefinition CreateDefinition(string packageName)
     {
-        if (!_plugins.TryGetValue(packageName, out var holder))
-            throw new KeyNotFoundException($"Plugin package '{packageName}' is not registered.");
+        PluginHolder? holder;
+        lock (_sync)
+        {
+            if (!_plugins.TryGetValue(packageName, out holder))
+                throw new KeyNotFoundException($"Plugin package '{packageName}' is not registered.");
+        }
         return CreateDefinition(holder.Descriptor, holder.Create);
     }
 
@@ -69,16 +99,27 @@ public sealed class PluginCatalog
 
     public bool TryCreateDefinition(string packageName, out PluginDefinition? definition)
     {
-        if (!_plugins.TryGetValue(packageName, out var holder))
+        PluginHolder? holder;
+        lock (_sync)
         {
-            definition = null;
-            return false;
+            if (!_plugins.TryGetValue(packageName, out holder))
+            {
+                definition = null;
+                return false;
+            }
         }
         definition = CreateDefinition(holder.Descriptor, holder.Create);
         return true;
     }
 
-    public void Remove(string packageName) => _plugins.Remove(packageName);
+    public void Remove(string packageName)
+    {
+        bool removed;
+        lock (_sync)
+            removed = _plugins.Remove(packageName);
+        if (removed)
+            Changed?.Invoke();
+    }
 
     private sealed record PluginHolder(PluginDescriptor Descriptor, Func<IDshPlugin> Create);
 }

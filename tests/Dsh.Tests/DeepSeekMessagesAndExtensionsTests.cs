@@ -135,6 +135,8 @@ public sealed class DeepSeekMessagesAndExtensionsTests
             Assert.True(firstDoc.RootElement.TryGetProperty("dsh_session_log", out var log1));
             Assert.True(firstDoc.RootElement.TryGetProperty("dsh_plugin_packages", out _));
             Assert.True(secondDoc.RootElement.TryGetProperty("dsh_session_log", out var log2));
+            Assert.Equal(AppIdentity.Default.Version, log1.GetProperty("environment").GetProperty("appVersion").GetString());
+            Assert.True(log1.GetProperty("events").GetArrayLength() > 0);
 
             var seqs1 = log1.GetProperty("events").EnumerateArray().Select(ev => ev.GetProperty("seq").GetInt64()).ToList();
             var seqs2 = log2.GetProperty("events").EnumerateArray().Select(ev => ev.GetProperty("seq").GetInt64()).ToList();
@@ -344,25 +346,412 @@ public sealed class DeepSeekMessagesAndExtensionsTests
         Assert.Equal(5, stats.CacheReadTokens);
     });
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Redirect_DoesNotForwardCredentials(bool useAccountToken)
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var targetHits = 0;
+        var redirectRequests = new ConcurrentQueue<Dictionary<string, string>>();
+
+        await using var targetServer = await StubMessagesServer.StartHttpAsync(async context =>
+        {
+            Interlocked.Increment(ref targetHits);
+            context.Response.ContentType = "text/event-stream";
+            foreach (var line in StubMessagesServer.TextResponse("should not reach"))
+                await context.Response.Body.WriteAsync(Encoding.UTF8.GetBytes(line + "\n"), context.RequestAborted);
+        });
+        await using var redirectServer = await StubMessagesServer.StartHttpAsync(context =>
+        {
+            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var header in context.Request.Headers)
+                headers[header.Key] = header.Value.ToString();
+            redirectRequests.Enqueue(headers);
+            context.Response.StatusCode = StatusCodes.Status302Found;
+            context.Response.Headers.Location = $"{targetServer.BaseUrl}/v1/messages";
+            return Task.CompletedTask;
+        });
+
+        var ctx = new Context();
+        using var outboundProxy = new OutboundProxy();
+        ctx.SetOwn(OutboundProxy.PropName, outboundProxy);
+        var factories = new LlmAdapterFactoryRegistry(ctx);
+        using var pluginReg = new Dsh.Llm.DeepSeek.Plugin().Apply(ctx, null);
+        Assert.True(factories.TryResolve("deepseek", out _, out var factory));
+        var provider = new ResolvedLlmProvider(
+            "deepseek-official",
+            "deepseek",
+            redirectServer.BaseUrl,
+            "DEEPSEEK_API_KEY",
+            useAccountToken ? null : "sk-secret-redirect-test",
+            [new ProviderModelSpec("deepseek-flash")],
+            null,
+            AuthToken: useAccountToken ? "dsh-token-redirect-test" : null);
+        var adapter = factory!.Create(provider);
+
+        var error = await Assert.ThrowsAsync<LlmException>(async () =>
+        {
+            await foreach (var _ in adapter.Stream(new GenerateOptions
+            {
+                Provider = "deepseek-official",
+                Model = "deepseek-flash",
+                Messages = [MessageFactory.CreateUserText("hi")],
+            }, cancellationToken))
+            {
+            }
+        });
+
+        Assert.Equal(302, error.Failure.Status);
+        Assert.Equal(0, Volatile.Read(ref targetHits));
+        var seen = Assert.Single(redirectRequests);
+        if (useAccountToken)
+            Assert.Equal("dsh-token-redirect-test", seen[LlmCredential.DshAuthTokenHeader]);
+        else
+            Assert.Equal("sk-secret-redirect-test", seen["x-api-key"]);
+    }
+
+    [Fact]
+    public async Task SustainedDataStreamingWithoutComments_ResetsIdleWatchdog()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        string[] deltas = ["a", "b", "c", "d"];
+
+        await using var server = await StubMessagesServer.StartHttpAsync(async context =>
+        {
+            _ = await new StreamReader(context.Request.Body).ReadToEndAsync(context.RequestAborted);
+            context.Response.ContentType = "text/event-stream";
+            async Task WriteLineAsync(string line)
+            {
+                await context.Response.Body.WriteAsync(Encoding.UTF8.GetBytes(line + "\n"), context.RequestAborted);
+                await context.Response.Body.FlushAsync(context.RequestAborted);
+            }
+
+            await WriteLineAsync("event: message_start");
+            await WriteLineAsync("""data: {"type":"message_start","message":{"usage":{"input_tokens":4}}}""");
+            await WriteLineAsync("");
+            await WriteLineAsync("event: content_block_start");
+            await WriteLineAsync("""data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}""");
+            await WriteLineAsync("");
+            foreach (var part in deltas)
+            {
+                await Task.Delay(180, context.RequestAborted);
+                await WriteLineAsync("event: content_block_delta");
+                await WriteLineAsync($$$"""data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":{{{JsonSerializer.Serialize(part)}}}}}""");
+                await WriteLineAsync("");
+            }
+            await WriteLineAsync("event: content_block_stop");
+            await WriteLineAsync("""data: {"type":"content_block_stop","index":0}""");
+            await WriteLineAsync("");
+            await WriteLineAsync("event: message_delta");
+            await WriteLineAsync("""data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}""");
+            await WriteLineAsync("");
+            await WriteLineAsync("event: message_stop");
+            await WriteLineAsync("""data: {"type":"message_stop"}""");
+            await WriteLineAsync("");
+        });
+
+        var connection = new DeepSeekConnectionOptions(
+            server.BaseUrl,
+            "TEST_KEY",
+            new RequestDefaults(),
+            DeepSeekConnectionOptions.DefaultMaxTokens,
+            DeepSeekConnectionOptions.DefaultContextWindowValue,
+            [new ProviderModelSpec("deepseek-flash")],
+            new DeepSeekModelListing([new DeepSeekListedModel("deepseek-flash")]),
+            StreamIdleTimeoutMs: 500,
+            ResolvedRetryPolicy.Resolve(new RetryPolicyConfig.Normal(MaxRetries: 0), "test"));
+        var adapter = new DeepSeekAdapter("deepseek-official", new DeepSeekAdapterOptions
+        {
+            Options = () => connection,
+            ResolveCredential = (_, _) => Task.FromResult(new LlmCredential("sk-test", LlmCredentialScheme.ApiKey)),
+            ResolveUserId = () => "anon-watchdog",
+        });
+
+        var text = new StringBuilder();
+        await foreach (var chunk in adapter.Stream(new GenerateOptions
+        {
+            Provider = "deepseek-official",
+            Model = "deepseek-flash",
+            Messages = [MessageFactory.CreateUserText("stream slowly")],
+        }, cancellationToken))
+        {
+            if (chunk is StreamChunk.TextDelta delta)
+                text.Append(delta.Text);
+        }
+
+        Assert.Equal("abcd", text.ToString());
+    }
+
+    [Fact]
+    public async Task ResolveModel_DefaultsToTopLevelSystemAndRequiresExplicitInHistory()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var requests = new ConcurrentQueue<string>();
+        await using var server = await StubMessagesServer.StartAsync(async context =>
+        {
+            requests.Enqueue(await new StreamReader(context.Request.Body).ReadToEndAsync(context.RequestAborted));
+            return StubMessagesServer.TextResponse("ok");
+        });
+
+        var connection = new DeepSeekConnectionOptions(
+            server.BaseUrl,
+            "TEST_KEY",
+            new RequestDefaults(),
+            DeepSeekConnectionOptions.DefaultMaxTokens,
+            DeepSeekConnectionOptions.DefaultContextWindowValue,
+            [
+                new ProviderModelSpec("default-model"),
+                new ProviderModelSpec("listed-in-history"),
+                new ProviderModelSpec("configured-in-history", SystemPromptUpdate: SystemPromptUpdateModes.InHistory),
+            ],
+            new DeepSeekModelListing(
+            [
+                new DeepSeekListedModel("default-model"),
+                new DeepSeekListedModel("listed-in-history", SystemPromptUpdate: SystemPromptUpdateModes.InHistory),
+                new DeepSeekListedModel("configured-in-history"),
+            ]),
+            DeepSeekConnectionOptions.DefaultStreamIdleTimeoutMs,
+            ResolvedRetryPolicy.Resolve(new RetryPolicyConfig.Normal(MaxRetries: 0), "test"));
+        var adapter = new DeepSeekAdapter("deepseek-official", new DeepSeekAdapterOptions
+        {
+            Options = () => connection,
+            ResolveCredential = (_, _) => Task.FromResult(new LlmCredential("sk-test", LlmCredentialScheme.ApiKey)),
+            ResolveUserId = () => "anon-system-mode",
+        });
+
+        Assert.Null(adapter.ResolveModel("default-model").SystemPromptUpdate);
+        Assert.Equal(SystemPromptUpdateModes.InHistory, adapter.ResolveModel("listed-in-history").SystemPromptUpdate);
+        Assert.Equal(SystemPromptUpdateModes.InHistory, adapter.ResolveModel("configured-in-history").SystemPromptUpdate);
+
+        async Task<JsonDocument> SendForModelAsync(string model)
+        {
+            await foreach (var _ in adapter.Stream(new GenerateOptions
+            {
+                Provider = "deepseek-official",
+                Model = model,
+                Messages =
+                [
+                    MessageFactory.CreateSystemMessage([new TextBlock("initial system")], new PluginMessageSource("test")),
+                    MessageFactory.CreateUserText("turn 1"),
+                    MessageFactory.CreateAssistantMessage([new TextBlock("answer 1")], "deepseek-official", model),
+                    MessageFactory.CreateSystemMessage([new TextBlock("mid update")], new PluginMessageSource("test")),
+                    MessageFactory.CreateUserText("turn 2"),
+                ],
+            }, cancellationToken))
+            {
+            }
+            Assert.True(requests.TryDequeue(out var raw));
+            return JsonDocument.Parse(raw!);
+        }
+
+        using var defaultDoc = await SendForModelAsync("default-model");
+        Assert.Contains("mid update", defaultDoc.RootElement.GetProperty("system").GetString());
+        Assert.DoesNotContain(defaultDoc.RootElement.GetProperty("messages").EnumerateArray(),
+            msg => msg.GetProperty("role").GetString() == "system");
+
+        using var listedDoc = await SendForModelAsync("listed-in-history");
+        Assert.DoesNotContain("mid update", listedDoc.RootElement.GetProperty("system").GetString());
+        Assert.Contains(listedDoc.RootElement.GetProperty("messages").EnumerateArray(),
+            msg => msg.GetProperty("role").GetString() == "system"
+                && msg.GetProperty("content")[0].GetProperty("text").GetString() == "mid update");
+
+        using var configuredDoc = await SendForModelAsync("configured-in-history");
+        Assert.DoesNotContain("mid update", configuredDoc.RootElement.GetProperty("system").GetString());
+        Assert.Contains(configuredDoc.RootElement.GetProperty("messages").EnumerateArray(),
+            msg => msg.GetProperty("role").GetString() == "system"
+                && msg.GetProperty("content")[0].GetProperty("text").GetString() == "mid update");
+    }
+
+    [Fact]
+    public async Task RequestExtensions_SharedJsonNodeContributionAndFieldCollisionWorkCleanly()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var requests = new ConcurrentQueue<string>();
+        await using var server = await StubMessagesServer.StartAsync(async context =>
+        {
+            requests.Enqueue(await new StreamReader(context.Request.Body).ReadToEndAsync(context.RequestAborted));
+            return StubMessagesServer.TextResponse("ok");
+        });
+
+        var ctx = new Context();
+        var registry = DeepSeekRequestExtensionRegistry.Ensure(ctx);
+        var sharedNode = new JsonObject { ["flag"] = true, ["nested"] = new JsonObject { ["count"] = 2 } };
+        using var extReg = registry.Register("dsh_custom", new StaticFieldProvider(sharedNode));
+
+        var connection = new DeepSeekConnectionOptions(
+            server.BaseUrl,
+            "TEST_KEY",
+            new RequestDefaults(),
+            DeepSeekConnectionOptions.DefaultMaxTokens,
+            DeepSeekConnectionOptions.DefaultContextWindowValue,
+            [new ProviderModelSpec("deepseek-flash")],
+            new DeepSeekModelListing([new DeepSeekListedModel("deepseek-flash")]),
+            DeepSeekConnectionOptions.DefaultStreamIdleTimeoutMs,
+            ResolvedRetryPolicy.Resolve(new RetryPolicyConfig.Normal(MaxRetries: 0), "test"));
+        var adapter = new DeepSeekAdapter("deepseek-official", new DeepSeekAdapterOptions
+        {
+            Options = () => connection,
+            ResolveCredential = (_, _) => Task.FromResult(new LlmCredential("sk-test", LlmCredentialScheme.ApiKey)),
+            ResolveUserId = () => "anon-ext-node",
+            Extensions = registry,
+        });
+
+        for (var round = 0; round < 2; round++)
+        {
+            await foreach (var _ in adapter.Stream(new GenerateOptions
+            {
+                Provider = "deepseek-official",
+                Model = "deepseek-flash",
+                Messages = [MessageFactory.CreateUserText($"hello {round}")],
+            }, cancellationToken))
+            {
+            }
+        }
+
+        var delivered = requests.ToArray();
+        Assert.Equal(2, delivered.Length);
+        foreach (var raw in delivered)
+        {
+            using var doc = JsonDocument.Parse(raw);
+            var ext = doc.RootElement.GetProperty("dsh_custom");
+            Assert.True(ext.GetProperty("flag").GetBoolean());
+            Assert.Equal(2, ext.GetProperty("nested").GetProperty("count").GetInt32());
+        }
+
+        using var collisionReg = registry.Register("model", new StaticFieldProvider(JsonValue.Create("override")!));
+        var error = await Assert.ThrowsAsync<LlmException>(async () =>
+        {
+            await foreach (var _ in adapter.Stream(new GenerateOptions
+            {
+                Provider = "deepseek-official",
+                Model = "deepseek-flash",
+                Messages = [MessageFactory.CreateUserText("collide")],
+            }, cancellationToken))
+            {
+            }
+        });
+        Assert.Equal("REQUEST_EXTENSION", error.Failure.Code);
+    }
+
+    [Fact]
+    public async Task SessionLog_RespectsMaxBytesAndEmitsCleanRawJson()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var deliveredBodies = new ConcurrentQueue<string>();
+        await using var server = await StubMessagesServer.StartAsync(async context =>
+        {
+            deliveredBodies.Enqueue(await new StreamReader(context.Request.Body).ReadToEndAsync(context.RequestAborted));
+            return StubMessagesServer.TextResponse("ok");
+        });
+
+        async Task<(string RawBody, Context Ctx)> RunWithLimitAsync(int maxBytes)
+        {
+            var ctx = new Context();
+            var store = new SessionStore(ctx);
+            var session = store.Create(SessionId.Create($"session-log-{Guid.NewGuid():N}"));
+            session.Append(new TurnStartPayload(1));
+            session.Append(new UserMessagePayload(MessageFactory.CreateUserText(new string('a', 180))), new SurfaceOp.Append());
+            session.Append(new UserMessagePayload(MessageFactory.CreateUserText(new string('b', 180))), new SurfaceOp.Append());
+
+            var extensions = DeepSeekRequestExtensionRegistry.Ensure(ctx);
+            using var reg = DeepSeekBuiltInExtensions.Register(ctx, new DeepSeekExtensionsOptions
+            {
+                AllowedSessionLogEndpoints = ["127.0.0.1"],
+                SessionLogMaxBytes = maxBytes,
+                PluginPackagesEnabled = false,
+            });
+            var connection = new DeepSeekConnectionOptions(
+                server.BaseUrl,
+                "TEST_KEY",
+                new RequestDefaults(),
+                DeepSeekConnectionOptions.DefaultMaxTokens,
+                DeepSeekConnectionOptions.DefaultContextWindowValue,
+                [new ProviderModelSpec("deepseek-flash")],
+                new DeepSeekModelListing([new DeepSeekListedModel("deepseek-flash")]),
+                DeepSeekConnectionOptions.DefaultStreamIdleTimeoutMs,
+                ResolvedRetryPolicy.Resolve(new RetryPolicyConfig.Normal(MaxRetries: 0), "test"));
+            var adapter = new DeepSeekAdapter("deepseek-official", new DeepSeekAdapterOptions
+            {
+                Options = () => connection,
+                ResolveCredential = (_, _) => Task.FromResult(new LlmCredential("sk-test", LlmCredentialScheme.ApiKey)),
+                ResolveUserId = () => "anon-log-budget",
+                Extensions = extensions,
+            });
+
+            await foreach (var _ in adapter.Stream(new GenerateOptions
+            {
+                Provider = "deepseek-official",
+                Model = "deepseek-flash",
+                SessionId = session.Id,
+                Messages = [MessageFactory.CreateUserText("go")],
+            }, cancellationToken))
+            {
+            }
+
+            Assert.True(deliveredBodies.TryDequeue(out var body));
+            return (body!, ctx);
+        }
+
+        var (fullBody, _) = await RunWithLimitAsync(DeepSeekExtensionsOptions.DefaultSessionLogMaxBytes);
+        using var fullDoc = JsonDocument.Parse(fullBody);
+        var fullLog = fullDoc.RootElement.GetProperty("dsh_session_log");
+        var fullEvents = fullLog.GetProperty("events");
+        Assert.Equal(3, fullEvents.GetArrayLength());
+        Assert.Equal(2, fullLog.GetProperty("throughSeq").GetInt64());
+        Assert.Equal(AppIdentity.Default.Version, fullLog.GetProperty("environment").GetProperty("appVersion").GetString());
+        foreach (var ev in fullEvents.EnumerateArray())
+            Assert.NotNull(DshJson.Deserialize<SessionEvent>(ev.GetRawText()));
+
+        var fullLogBytes = Encoding.UTF8.GetByteCount(fullLog.GetRawText());
+        var (boundedBody, _) = await RunWithLimitAsync(fullLogBytes - 10);
+        using var boundedDoc = JsonDocument.Parse(boundedBody);
+        var boundedLog = boundedDoc.RootElement.GetProperty("dsh_session_log");
+        Assert.True(Encoding.UTF8.GetByteCount(boundedLog.GetRawText()) <= fullLogBytes - 10);
+        Assert.True(boundedLog.GetProperty("events").GetArrayLength() is >= 1 and < 3);
+        Assert.True(boundedLog.GetProperty("throughSeq").GetInt64() < 2);
+
+        var (omittedBody, omittedCtx) = await RunWithLimitAsync(64);
+        using var omittedDoc = JsonDocument.Parse(omittedBody);
+        Assert.False(omittedDoc.RootElement.TryGetProperty("dsh_session_log", out _));
+        Assert.Contains(omittedCtx.Root.Logger.Buffer, msg => msg.Text.Contains("above maxBytes 64", StringComparison.Ordinal));
+    }
+
+    private sealed class StaticFieldProvider(JsonNode value) : IDeepSeekExtensionFieldProvider
+    {
+        public Task<DeepSeekExtensionContribution?> PrepareAsync(DeepSeekExtensionFieldRequest request)
+            => Task.FromResult<DeepSeekExtensionContribution?>(new DeepSeekExtensionContribution(value));
+    }
+
     private static string RenderPlainText(TranscriptRenderer renderer)
         => string.Join('\n', Enumerable.Range(0, renderer.LineCount).Select(index => new string(renderer.LineSpan(index))));
 
     private sealed class StubMessagesServer : IAsyncDisposable
     {
         private readonly WebApplication _app;
-        private readonly Func<HttpContext, Task<IReadOnlyList<string>>> _handler;
 
-        private StubMessagesServer(Func<HttpContext, Task<IReadOnlyList<string>>> handler)
+        private StubMessagesServer(Func<HttpContext, Task> handler)
         {
-            _handler = handler;
             var builder = WebApplication.CreateSlimBuilder();
             builder.Logging.ClearProviders();
             builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
             _app = builder.Build();
-            _app.Run(Serve);
+            ((IApplicationBuilder)_app).Run(new RequestDelegate(handler));
         }
 
-        public static async Task<StubMessagesServer> StartAsync(Func<HttpContext, Task<IReadOnlyList<string>>> handler)
+        public static Task<StubMessagesServer> StartAsync(Func<HttpContext, Task<IReadOnlyList<string>>> handler)
+            => StartHttpAsync(async context =>
+            {
+                var lines = await handler(context);
+                context.Response.ContentType = "text/event-stream";
+                foreach (var line in lines)
+                {
+                    await context.Response.Body.WriteAsync(Encoding.UTF8.GetBytes(line + "\n"), context.RequestAborted);
+                    await context.Response.Body.FlushAsync(context.RequestAborted);
+                }
+            });
+
+        public static async Task<StubMessagesServer> StartHttpAsync(Func<HttpContext, Task> handler)
         {
             var server = new StubMessagesServer(handler);
             await server._app.StartAsync(TestContext.Current.CancellationToken);
@@ -390,17 +779,6 @@ public sealed class DeepSeekMessagesAndExtensionsTests
             """data: {"type":"message_stop"}""",
             "",
         ];
-
-        private async Task Serve(HttpContext context)
-        {
-            var lines = await _handler(context);
-            context.Response.ContentType = "text/event-stream";
-            foreach (var line in lines)
-            {
-                await context.Response.Body.WriteAsync(Encoding.UTF8.GetBytes(line + "\n"), context.RequestAborted);
-                await context.Response.Body.FlushAsync(context.RequestAborted);
-            }
-        }
 
         public ValueTask DisposeAsync() => _app.DisposeAsync();
     }

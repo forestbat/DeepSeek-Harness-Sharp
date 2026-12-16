@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Dsh.Runtime;
@@ -16,12 +17,39 @@ public sealed record DeepSeekExtensionFieldRequest(
     JsonObject Body,
     CancellationToken CancellationToken);
 
-public sealed record DeepSeekExtensionContribution(
-    JsonNode Value,
-    Func<Task>? OnAccept = null);
+public sealed record DeepSeekExtensionContribution
+{
+    public JsonNode? Value { get; }
+    public ReadOnlyMemory<byte>? RawUtf8Json { get; }
+    public Func<Task>? OnAccept { get; }
+
+    public DeepSeekExtensionContribution(JsonNode value, Func<Task>? onAccept = null)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        Value = value;
+        OnAccept = onAccept;
+    }
+
+    private DeepSeekExtensionContribution(ReadOnlyMemory<byte> rawUtf8Json, Func<Task>? onAccept)
+    {
+        RawUtf8Json = rawUtf8Json;
+        OnAccept = onAccept;
+    }
+
+    public static DeepSeekExtensionContribution FromRawUtf8Json(ReadOnlyMemory<byte> utf8Json, Func<Task>? onAccept = null)
+        => new(utf8Json, onAccept);
+
+    public void WriteTo(Utf8JsonWriter writer)
+    {
+        if (RawUtf8Json is { } raw)
+            writer.WriteRawValue(raw.Span);
+        else
+            Value!.WriteTo(writer);
+    }
+}
 
 public sealed record DeepSeekPreparedExtensions(
-    IReadOnlyDictionary<string, JsonNode> Fields,
+    IReadOnlyDictionary<string, DeepSeekExtensionContribution> Fields,
     Func<Task> AcceptAsync);
 
 public interface IDeepSeekExtensionFieldProvider
@@ -68,6 +96,15 @@ public sealed partial class DeepSeekRequestExtensionRegistry : Service
 
     public static DeepSeekRequestExtensionRegistry Ensure(Context ctx)
         => ctx.Get<DeepSeekRequestExtensionRegistry>(ServiceName, false) ?? new DeepSeekRequestExtensionRegistry(ctx);
+
+    public bool HasFieldProviders
+    {
+        get
+        {
+            lock (_gate)
+                return _providers.Count > 0;
+        }
+    }
 
     public IDisposable Register(string fieldName, IDeepSeekExtensionFieldProvider provider)
     {
@@ -142,18 +179,18 @@ public sealed partial class DeepSeekRequestExtensionRegistry : Service
         lock (_gate)
             snapshot = [.. _providers];
         if (snapshot.Length == 0)
-            return new DeepSeekPreparedExtensions(new Dictionary<string, JsonNode>(), () => Task.CompletedTask);
+            return new DeepSeekPreparedExtensions(new Dictionary<string, DeepSeekExtensionContribution>(), () => Task.CompletedTask);
 
         var prepared = await Task.WhenAll(snapshot.Select(entry => PrepareSingleAsync(entry.Key, entry.Value, request))).ConfigureAwait(false);
         request.CancellationToken.ThrowIfCancellationRequested();
 
-        var fields = new Dictionary<string, JsonNode>(StringComparer.Ordinal);
+        var fields = new Dictionary<string, DeepSeekExtensionContribution>(StringComparer.Ordinal);
         var callbacks = new List<Func<Task>>();
         foreach (var item in prepared)
         {
             if (item is null)
                 continue;
-            fields[item.Value.Field] = item.Value.Contribution.Value.DeepClone();
+            fields[item.Value.Field] = item.Value.Contribution;
             if (item.Value.Contribution.OnAccept is { } accept)
                 callbacks.Add(accept);
         }

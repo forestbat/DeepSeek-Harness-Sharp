@@ -1,6 +1,6 @@
+using System.Buffers;
 using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -67,7 +67,7 @@ public sealed class DeepSeekAdapter : LlmAdapter
     {
         ProviderInfo = new LlmProviderInfo(providerId, "DeepSeek");
         _config = config;
-        _http = config.HttpClient ?? new HttpClient();
+        _http = config.HttpClient ?? new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }, disposeHandler: true);
     }
 
     public override LlmProviderInfo ProviderInfo { get; }
@@ -134,7 +134,7 @@ public sealed class DeepSeekAdapter : LlmAdapter
             return configured.SystemPromptUpdate;
         if (listed?.SystemPromptUpdate is { Length: > 0 } declared)
             return declared == SystemPromptUpdateModes.InHistory ? SystemPromptUpdateModes.InHistory : null;
-        return SystemPromptUpdateModes.InHistory;
+        return null;
     }
 
     private static LlmModelReasoningInfo? ReasoningOf(DeepSeekListedModel? listed)
@@ -296,7 +296,9 @@ public sealed class DeepSeekAdapter : LlmAdapter
             foreach (var (name, value) in extraHeaders)
                 request.Headers.TryAddWithoutValidation(name, value);
         }
-        request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+        var content = new ReadOnlyMemoryContent(payload);
+        content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
+        request.Content = content;
 
         HttpResponseMessage response;
         try
@@ -333,9 +335,10 @@ public sealed class DeepSeekAdapter : LlmAdapter
                     $"route \"{options.Provider}/{options.Model}\" request extension acceptance failed: {error.Message}");
             }
 
+            onActivity();
             var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
             await foreach (var chunk in WireTranslate.Translate(
-                SseParser.Parse(stream, _ => onActivity(), cancellationToken),
+                SseParser.Parse(stream, onActivity, cancellationToken),
                 options.Model,
                 cancellationToken).ConfigureAwait(false))
             {
@@ -344,16 +347,16 @@ public sealed class DeepSeekAdapter : LlmAdapter
         }
     }
 
-    private async Task<(string Payload, Func<Task> AcceptAsync)> PreparePayloadWithExtensionsAsync(
+    private async Task<(ReadOnlyMemory<byte> Payload, Func<Task> AcceptAsync)> PreparePayloadWithExtensionsAsync(
         WireRequest body,
         string hostname,
         GenerateOptions options,
         CancellationToken cancellationToken)
     {
-        var baseJson = JsonSerializer.SerializeToNode(body, DeepSeekWireJsonContext.Default.WireRequest)!.AsObject();
-        if (_config.Extensions is null)
-            return (baseJson.ToJsonString(), () => Task.CompletedTask);
+        if (_config.Extensions is null || !_config.Extensions.HasFieldProviders)
+            return (SerializeBaseRequestUtf8(body), () => Task.CompletedTask);
 
+        var baseJson = JsonSerializer.SerializeToNode(body, DeepSeekWireJsonContext.Default.WireRequest)!.AsObject();
         DeepSeekPreparedExtensions prepared;
         try
         {
@@ -368,7 +371,7 @@ public sealed class DeepSeekAdapter : LlmAdapter
         }
 
         if (prepared.Fields.Count == 0)
-            return (baseJson.ToJsonString(), prepared.AcceptAsync);
+            return (WriteJsonObjectUtf8(baseJson), prepared.AcceptAsync);
 
         foreach (var field in prepared.Fields.Keys)
         {
@@ -380,19 +383,53 @@ public sealed class DeepSeekAdapter : LlmAdapter
             }
         }
 
-        var merged = (JsonObject)baseJson.DeepClone();
-        foreach (var (field, value) in prepared.Fields)
-            merged[field] = value.DeepClone();
         try
         {
-            return (merged.ToJsonString(), prepared.AcceptAsync);
+            return (WriteMergedRequestUtf8(baseJson, prepared.Fields), prepared.AcceptAsync);
         }
         catch (Exception error)
         {
             WarnOnce($"omitted:{options.Provider}/{options.Model}",
                 $"sending route \"{options.Provider}/{options.Model}\" without request extension fields {string.Join(", ", prepared.Fields.Keys)} because they failed to serialize: {error.Message}");
-            return (baseJson.ToJsonString(), () => Task.CompletedTask);
+            return (WriteJsonObjectUtf8(baseJson), () => Task.CompletedTask);
         }
+    }
+
+    private static byte[] SerializeBaseRequestUtf8(WireRequest body)
+        => JsonSerializer.SerializeToUtf8Bytes(body, DeepSeekWireJsonContext.Default.WireRequest);
+
+    private static ReadOnlyMemory<byte> WriteJsonObjectUtf8(JsonObject obj)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+            obj.WriteTo(writer);
+        return buffer.WrittenMemory;
+    }
+
+    private static ReadOnlyMemory<byte> WriteMergedRequestUtf8(
+        JsonObject baseJson,
+        IReadOnlyDictionary<string, DeepSeekExtensionContribution> fields)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            foreach (var (key, node) in baseJson)
+            {
+                writer.WritePropertyName(key);
+                if (node is null)
+                    writer.WriteNullValue();
+                else
+                    node.WriteTo(writer);
+            }
+            foreach (var (field, contribution) in fields)
+            {
+                writer.WritePropertyName(field);
+                contribution.WriteTo(writer);
+            }
+            writer.WriteEndObject();
+        }
+        return buffer.WrittenMemory;
     }
 
     private LlmFailure BuildHttpFailure(HttpResponseMessage response, string rawResponse, LlmCredential credential)

@@ -1,7 +1,7 @@
+using System.Buffers;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dsh.Boot;
@@ -40,6 +40,7 @@ public static class DeepSeekBuiltInExtensions
     }
 
     private static readonly ConditionalWeakTable<Session, WatermarkFold> Watermarks = new();
+    private static readonly byte[] EnvironmentUtf8Json = BuildEnvironmentUtf8Json();
 
     public static IDisposable Register(Context ctx, DeepSeekExtensionsOptions? options = null)
     {
@@ -120,35 +121,37 @@ public static class DeepSeekBuiltInExtensions
         if (pending.Count == 0)
             return null;
 
-        var headerObj = BuildWireHeader(session);
-        var envObj = BuildEnvironment();
-        var envelope = new JsonObject
-        {
-            ["version"] = 1,
-            ["sessionFormatVersion"] = session.Header.Version,
-            ["session"] = headerObj,
-            ["environment"] = envObj,
-            ["afterSeq"] = afterSeq,
-            ["throughSeq"] = 0,
-            ["events"] = new JsonArray(),
-        };
+        var measureBuffer = new ArrayBufferWriter<byte>();
+        using (var measureWriter = new Utf8JsonWriter(measureBuffer))
+            WriteSessionLogEnvelope(measureWriter, session, afterSeq, throughSeq: 0, "[]"u8);
 
-        var baseBytes = Encoding.UTF8.GetByteCount(envelope.ToJsonString()) - 1;
-        var currentBytes = baseBytes;
+        var currentBytes = measureBuffer.WrittenCount - 1;
         var candidateBytes = 0;
-        var events = new JsonArray();
+        var eventCount = 0;
+        var eventBuffer = new ArrayBufferWriter<byte>();
+        using var eventWriter = new Utf8JsonWriter(eventBuffer);
+        var eventsBuffer = new ArrayBufferWriter<byte>();
+        eventsBuffer.Write("["u8);
         SessionEvent? last = null;
 
         foreach (var sessionEvent in pending)
         {
-            var wireEvent = SerializeSessionEvent(sessionEvent);
-            var wireBytes = Encoding.UTF8.GetByteCount(wireEvent.ToJsonString());
-            var next = currentBytes + (events.Count == 0 ? 0 : 1) + wireBytes;
+            eventBuffer.Clear();
+            eventWriter.Reset(eventBuffer);
+            DshJson.Serialize(eventWriter, sessionEvent);
+            eventWriter.Flush();
+
+            var wireBytes = eventBuffer.WrittenCount;
+            var next = currentBytes + (eventCount == 0 ? 0 : 1) + wireBytes;
             candidateBytes = next + DigitsCount(sessionEvent.Seq);
             if (candidateBytes > options.SessionLogMaxBytes)
                 break;
+
+            if (eventCount > 0)
+                eventsBuffer.Write(","u8);
+            eventsBuffer.Write(eventBuffer.WrittenSpan);
             currentBytes = next;
-            events.Add(wireEvent);
+            eventCount++;
             last = sessionEvent;
         }
 
@@ -167,11 +170,14 @@ public static class DeepSeekBuiltInExtensions
             return null;
         }
 
+        eventsBuffer.Write("]"u8);
         var throughSeq = last.Seq;
-        envelope["throughSeq"] = throughSeq;
-        envelope["events"] = events;
-        return new DeepSeekExtensionContribution(
-            envelope,
+        var outputBuffer = new ArrayBufferWriter<byte>(currentBytes + DigitsCount(throughSeq));
+        using (var outputWriter = new Utf8JsonWriter(outputBuffer))
+            WriteSessionLogEnvelope(outputWriter, session, afterSeq, throughSeq, eventsBuffer.WrittenSpan);
+
+        return DeepSeekExtensionContribution.FromRawUtf8Json(
+            outputBuffer.WrittenMemory,
             () =>
             {
                 session.Append(new SessionLogDeliveryAcceptedPayload(session.Id.Value, session.Header.Version, throughSeq));
@@ -212,43 +218,59 @@ public static class DeepSeekBuiltInExtensions
         return entry;
     }
 
-    private static JsonObject BuildWireHeader(Session session)
+    private static void WriteSessionLogEnvelope(
+        Utf8JsonWriter writer,
+        Session session,
+        long afterSeq,
+        long throughSeq,
+        ReadOnlySpan<byte> rawEventsArray)
+    {
+        writer.WriteStartObject();
+        writer.WriteNumber("version", 1);
+        writer.WriteNumber("sessionFormatVersion", session.Header.Version);
+        writer.WritePropertyName("session");
+        WriteWireHeader(writer, session);
+        writer.WritePropertyName("environment");
+        writer.WriteRawValue(EnvironmentUtf8Json, skipInputValidation: true);
+        writer.WriteNumber("afterSeq", afterSeq);
+        writer.WriteNumber("throughSeq", throughSeq);
+        writer.WritePropertyName("events");
+        writer.WriteRawValue(rawEventsArray, skipInputValidation: true);
+        writer.WriteEndObject();
+    }
+
+    private static void WriteWireHeader(Utf8JsonWriter writer, Session session)
     {
         var header = session.Header;
-        var obj = new JsonObject
-        {
-            ["version"] = header.Version,
-            ["id"] = header.Id.Value,
-            ["createdAt"] = header.CreatedAt,
-        };
+        writer.WriteStartObject();
+        writer.WriteNumber("version", header.Version);
+        writer.WriteString("id", header.Id.Value);
+        writer.WriteNumber("createdAt", header.CreatedAt);
         if (header.Cwd is { Length: > 0 })
-            obj["cwd"] = header.Cwd;
+            writer.WriteString("cwd", header.Cwd);
         if (header.ParentSession is { } parent)
-            obj["parentSession"] = parent.Value;
-        obj["seedLength"] = session.InheritedEventCount;
-        obj["origin"] = header.IsSubagent ? "subagent" : "root";
-        if (header.DelegationDepth > 0)
-            obj["delegationDepth"] = header.DelegationDepth;
-        return obj;
+            writer.WriteString("parentSession", parent.Value);
+        writer.WriteNumber("seedLength", session.InheritedEventCount);
+        writer.WriteString("origin", header.IsSubagent ? "subagent" : "root");
+        if (header.DelegationDepth is { } delegationDepth && delegationDepth > 0)
+            writer.WriteNumber("delegationDepth", delegationDepth);
+        writer.WriteEndObject();
     }
 
-    private static JsonObject BuildEnvironment()
+    private static byte[] BuildEnvironmentUtf8Json()
     {
-        var obj = new JsonObject
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
         {
-            ["appVersion"] = AppIdentity.Default.Version,
-            ["osName"] = OperatingSystem.IsWindows() ? "win32" : OperatingSystem.IsMacOS() ? "darwin" : "linux",
-            ["osVersion"] = Environment.OSVersion.Version.ToString(),
-            ["osArch"] = RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant(),
-            ["appArch"] = RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant(),
-        };
-        return obj;
-    }
-
-    private static JsonNode SerializeSessionEvent(SessionEvent sessionEvent)
-    {
-        var json = DshJson.Serialize(sessionEvent);
-        return JsonNode.Parse(json) ?? new JsonObject();
+            writer.WriteStartObject();
+            writer.WriteString("appVersion", AppIdentity.Default.Version);
+            writer.WriteString("osName", OperatingSystem.IsWindows() ? "win32" : OperatingSystem.IsMacOS() ? "darwin" : "linux");
+            writer.WriteString("osVersion", Environment.OSVersion.Version.ToString());
+            writer.WriteString("osArch", RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant());
+            writer.WriteString("appArch", RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant());
+            writer.WriteEndObject();
+        }
+        return buffer.WrittenSpan.ToArray();
     }
 
     private static bool IsHostAllowed(string hostname, HashSet<string> allowedCustomHosts)
@@ -283,7 +305,12 @@ public static class DeepSeekBuiltInExtensions
     }
 
     private static int DigitsCount(long value)
-        => value == 0 ? 1 : (int)Math.Floor(Math.Log10(Math.Abs((double)value))) + (value < 0 ? 2 : 1);
+    {
+        var count = value < 0 ? 2 : 1;
+        while ((value /= 10) != 0)
+            count++;
+        return count;
+    }
 
     private sealed class HeaderDelegate(Func<DeepSeekExtensionHeaderRequest, string?> resolve) : IDeepSeekExtensionHeaderProvider
     {

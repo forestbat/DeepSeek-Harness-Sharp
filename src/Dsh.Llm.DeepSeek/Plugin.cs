@@ -77,7 +77,7 @@ internal sealed class DeepSeekAdapterFactory(string homeRoot, Context ctx, DeepS
     public LlmAdapter Create(ResolvedLlmProvider provider)
     {
         var baseUrl = MessagesApi.NormalizeBaseUrl(provider.BaseUrl);
-        var http = new HttpClient(OutboundProxy.FromContext(ctx).CreateHandler());
+        var http = new HttpClient(OutboundProxy.FromContext(ctx).CreateHandler(allowAutoRedirect: false));
         var credential = CredentialResolver(provider, baseUrl);
         var extensions = ctx.Get<DeepSeekRequestExtensionRegistry>(DeepSeekRequestExtensionRegistry.ServiceName, false);
         var logger = ctx.LoggerFor("llm-deepseek");

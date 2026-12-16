@@ -206,7 +206,8 @@ public static class WireSerialize
         {
             if (block is ToolResultBlock result)
             {
-                var inner = SerializeUserBlocks(options, result.Content);
+                var inner = new JsonArray();
+                AppendUserBlocks(inner, options, result.Content);
                 var obj = new JsonObject
                 {
                     ["type"] = "tool_result",
@@ -218,49 +219,46 @@ public static class WireSerialize
                 content.Add(obj);
                 continue;
             }
-            foreach (var converted in SerializeUserBlocks(options, [block]))
-            {
-                if (converted is not null)
-                    content.Add(converted.DeepClone());
-            }
+            AppendUserBlock(content, options, block);
         }
         return content;
     }
 
-    private static JsonArray SerializeUserBlocks(GenerateOptions options, IReadOnlyList<ContentBlock> blocks)
+    private static void AppendUserBlocks(JsonArray target, GenerateOptions options, IReadOnlyList<ContentBlock> blocks)
     {
-        var content = new JsonArray();
         foreach (var block in blocks)
+            AppendUserBlock(target, options, block);
+    }
+
+    private static void AppendUserBlock(JsonArray target, GenerateOptions options, ContentBlock block)
+    {
+        switch (block)
         {
-            switch (block)
-            {
-                case TextBlock text when text.Text.Length > 0:
-                    content.Add(new JsonObject { ["type"] = "text", ["text"] = text.Text });
-                    break;
-                case TextBlock:
-                case ReasoningBlock:
-                case ToolCallBlock:
-                    break;
-                case ImageBlock image:
-                    var data = Convert.ToBase64String(AttachmentResolution.Resolve(options, image.Attachment).Span);
-                    content.Add(new JsonObject
+            case TextBlock text when text.Text.Length > 0:
+                target.Add(new JsonObject { ["type"] = "text", ["text"] = text.Text });
+                break;
+            case TextBlock:
+            case ReasoningBlock:
+            case ToolCallBlock:
+                break;
+            case ImageBlock image:
+                var data = Convert.ToBase64String(AttachmentResolution.Resolve(options, image.Attachment).Span);
+                target.Add(new JsonObject
+                {
+                    ["type"] = "image",
+                    ["source"] = new JsonObject
                     {
-                        ["type"] = "image",
-                        ["source"] = new JsonObject
-                        {
-                            ["type"] = "base64",
-                            ["media_type"] = image.Attachment.MediaType,
-                            ["data"] = data,
-                        },
-                    });
-                    break;
-                default:
-                    throw new LlmException(new LlmFailure(
-                        $"DeepSeek Messages cannot represent user/tool-result content \"{block.Type}\"",
-                        UnsupportedContentCode));
-            }
+                        ["type"] = "base64",
+                        ["media_type"] = image.Attachment.MediaType,
+                        ["data"] = data,
+                    },
+                });
+                break;
+            default:
+                throw new LlmException(new LlmFailure(
+                    $"DeepSeek Messages cannot represent user/tool-result content \"{block.Type}\"",
+                    UnsupportedContentCode));
         }
-        return content;
     }
 
     private static void AppendMerged(List<WireMessage> messages, string role, JsonArray blocks)
@@ -268,10 +266,14 @@ public static class WireSerialize
         if (messages.Count > 0 && messages[^1].Role == role)
         {
             var target = messages[^1].Content;
-            foreach (var item in blocks)
+            var moved = new JsonNode?[blocks.Count];
+            for (var index = 0; index < blocks.Count; index++)
+                moved[index] = blocks[index];
+            blocks.Clear();
+            foreach (var item in moved)
             {
                 if (item is not null)
-                    target.Add(item.DeepClone());
+                    target.Add(item);
             }
             return;
         }
@@ -291,9 +293,9 @@ public static class WireSerialize
                 if (node is null)
                     continue;
                 if (node["type"]?.GetValue<string>() == "tool_result")
-                    results.Add(node.DeepClone());
+                    results.Add(node);
                 else
-                    others.Add(node.DeepClone());
+                    others.Add(node);
             }
             if (results.Count == 0 || others.Count == 0)
                 continue;

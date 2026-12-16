@@ -11,6 +11,7 @@ public static class WireTranslate
 {
     private const string MalformedResponseCode = "MALFORMED_RESPONSE";
     private const string UnsupportedContentCode = "UNSUPPORTED_CONTENT";
+    private const string MessageStopEvent = "message_stop";
 
     private sealed class BlockState
     {
@@ -71,17 +72,17 @@ public static class WireTranslate
         {
             if (frame.Event == "ping")
                 continue;
-            if (frame.Data.Length == 0)
-            {
-                if (frame.Event == SseParser.MessageStopEvent)
-                    break;
+            if (frame.Data.Length == 0 && frame.Event != MessageStopEvent)
                 continue;
-            }
 
-            var root = ParseFrame(frame.Data);
-            var type = root.TryGetProperty("type", out var typeProp) && typeProp.ValueKind == JsonValueKind.String
-                ? typeProp.GetString()
-                : frame.Event;
+            JsonElement root = default;
+            var type = frame.Event;
+            if (frame.Data.Length > 0)
+            {
+                root = ParseFrame(frame.Data);
+                if (root.TryGetProperty("type", out var typeProp) && typeProp.ValueKind == JsonValueKind.String)
+                    type = typeProp.GetString();
+            }
 
             if (type == "error")
                 throw new LlmException(BuildError(frame.Data, status: null, headers: null));
@@ -100,7 +101,7 @@ public static class WireTranslate
                 continue;
             }
 
-            if (type is not ("content_block_start" or "content_block_delta" or "content_block_stop" or "message_delta" or SseParser.MessageStopEvent))
+            if (type is not ("content_block_start" or "content_block_delta" or "content_block_stop" or "message_delta" or MessageStopEvent))
                 continue;
             if (!started)
                 throw Malformed("event precedes message_start");
@@ -165,7 +166,7 @@ public static class WireTranslate
                             UpdateUsage(usage, deltaUsage);
                         break;
                     }
-                case SseParser.MessageStopEvent:
+                case MessageStopEvent:
                     {
                         var snapshot = usage.Snapshot();
                         if (refused is not null)
@@ -193,7 +194,7 @@ public static class WireTranslate
         }
 
         throw new LlmException(new LlmFailure(
-            $"DeepSeek Messages SSE stream ended before {SseParser.MessageStopEvent}",
+            $"DeepSeek Messages SSE stream ended before {MessageStopEvent}",
             LlmFailureCodes.StreamClosed));
     }
 
@@ -221,21 +222,6 @@ public static class WireTranslate
             : null;
         var requestId = ExtractRequestId(headers);
         return new LlmFailure(message, code, status, delay, requestId);
-    }
-
-    public static string ExtractDetail(string rawJson)
-    {
-        try
-        {
-            var err = JsonSerializer.Deserialize<WireError>(rawJson, DeepSeekJson.Options)?.Error;
-            if (err is null)
-                return "";
-            return string.Join(' ', new[] { err.Code, err.Type, err.Message }.Where(part => !string.IsNullOrEmpty(part)));
-        }
-        catch (JsonException)
-        {
-            return "";
-        }
     }
 
     private static string ResolveFailureCode(int? status, string errorType, string detail)
