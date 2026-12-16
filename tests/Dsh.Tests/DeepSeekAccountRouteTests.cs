@@ -300,8 +300,7 @@ public sealed class DeepSeekAccountRouteTests
     {
         public TestHome(string settings, bool signedIn)
         {
-            Root = Path.Combine(Path.GetTempPath(), $"dsh-account-route-{Guid.NewGuid():N}");
-            Directory.CreateDirectory(Root);
+            Root = TempTree.CreateDirectory("account-route");
             File.WriteAllText(Path.Combine(Root, "settings.yaml"), settings);
             Home = new HarnessHome(Root);
             if (signedIn)
@@ -312,7 +311,7 @@ public sealed class DeepSeekAccountRouteTests
 
         public HarnessHome Home { get; }
 
-        public void Dispose() => Directory.Delete(Root, true);
+        public void Dispose() => TempTree.Delete(Root);
 
         private static string PlatformOrigin(string settings)
             => settings.Split('\n')
