@@ -29,6 +29,7 @@ public enum AgentLifecycleState
 public enum AgentBackendKind
 {
     Local,
+    A2a,
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter<AgentExecutionOutcome>))]

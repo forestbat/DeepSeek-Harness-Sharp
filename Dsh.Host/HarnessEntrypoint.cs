@@ -450,11 +450,14 @@ public static class HarnessEntrypoint
             return 2;
         }
         token = Dsh.RemoteHost.RemoteHostListener.ResolveExposedToken(endpoint, token);
-        using var app = await ConfigBoot.Compose(new HarnessOptions(home, Directory.GetCurrentDirectory(), IsTui: false));
+        using var app = await ConfigBoot.Compose(new HarnessOptions(home, Directory.GetCurrentDirectory(), IsTui: false),
+            global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
         if (await RefuseToServeWithoutSessionStoreAsync(app, home).ConfigureAwait(false) is { } lanRefusal)
             return lanRefusal;
         await using var backend = await HarnessRemoteHostBackend.CreateAsync(app);
-        var server = new Dsh.RemoteHost.RemoteHostServer(new Dsh.RemoteHost.RemoteHostServerOptions(token), backend);
+        var factory = app.Ctx.Get<Dsh.RemoteHost.RemoteHostServerFactory>(Dsh.RemoteHost.RemoteHostServerFactory.ServiceName, false)
+            ?? throw new InvalidOperationException("remote-host-server 插件未加载，无法启动 host");
+        var server = factory.Create(new Dsh.RemoteHost.RemoteHostServerOptions(token), backend);
         using var cancellation = new CancellationTokenSource();
         Console.CancelKeyPress += (_, eventArgs) =>
         {
