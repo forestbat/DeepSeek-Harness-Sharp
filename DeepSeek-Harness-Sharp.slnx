@@ -45,6 +45,7 @@
     <Project Path="src/Dsh.Llm.Anthropic/Dsh.Llm.Anthropic.csproj" />
     <Project Path="src/Dsh.Llm.DeepSeek/Dsh.Llm.DeepSeek.csproj" />
     <Project Path="src/Dsh.Llm.OpenAi/Dsh.Llm.OpenAi.csproj" />
+    <Project Path="src/Dsh.Llm.PiAi/Dsh.Llm.PiAi.csproj" />
     <Project Path="src/Dsh.Llm/Dsh.Llm.csproj" />
     <Project Path="src/Dsh.Lsp/Dsh.Lsp.csproj" />
     <Project Path="src/Dsh.Lsp.CSharp/Dsh.Lsp.CSharp.csproj" />
