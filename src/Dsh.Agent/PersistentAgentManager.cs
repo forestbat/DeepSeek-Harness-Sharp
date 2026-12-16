@@ -15,20 +15,25 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
     private readonly ConcurrentDictionary<AgentId, SemaphoreSlim> _agentLocks = [];
     private readonly ConcurrentDictionary<AgentId, SessionId> _activeSessions = [];
     private readonly ConcurrentDictionary<AgentId, byte> _suspending = [];
-    private readonly SessionOwnershipIndex _fallbackOwnership;
     private readonly Func<bool> _disposeSubscription;
     private readonly Func<bool> _disposeDeletedSubscription;
+    private SessionOwnershipIndex? _ownedFallbackOwnership;
 
     public PersistentAgentManager(Context ctx) : base(ctx, IPersistentAgentManager.ServiceName)
     {
-        _fallbackOwnership = new SessionOwnershipIndex(ctx);
         _disposeSubscription = ctx.On<AgentDisposedNotification>(notification => OnAgentDisposed(notification));
         _disposeDeletedSubscription = ctx.On<SessionDeletedNotification>(notification => OnSessionDeleted(notification));
     }
 
     public void Dispose()
     {
-        _fallbackOwnership.Dispose();
+        SessionOwnershipIndex? owned;
+        lock (_fallbackGate)
+        {
+            owned = _ownedFallbackOwnership;
+            _ownedFallbackOwnership = null;
+        }
+        owned?.Dispose();
         _disposeSubscription();
         _disposeDeletedSubscription();
     }
@@ -268,7 +273,7 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var profile = GetWithSessions(id)
+            var profile = Get(id)
                 ?? throw new InvalidOperationException($"agent profile \"{id}\" not found");
             if (profile.State == AgentLifecycleState.Disposed)
                 throw new InvalidOperationException($"agent profile \"{id}\" is disposed");
@@ -292,7 +297,8 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
                         ?? throw new InvalidOperationException($"session \"{explicitSessionId}\" for agent \"{id}\" is not persisted");
                     var ownsSession = stat.Header.AgentId is { } owner
                         ? owner == id
-                        : (profile.SessionIds.Contains(explicitSessionId) || profile.ActiveSessionId == explicitSessionId);
+                        : GetWithSessions(id) is { } legacyProfile
+                          && (legacyProfile.SessionIds.Contains(explicitSessionId) || legacyProfile.ActiveSessionId == explicitSessionId);
                     if (!ownsSession)
                         throw new InvalidOperationException($"session \"{explicitSessionId}\" does not belong to agent \"{id}\"");
 
@@ -307,7 +313,8 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
             }
             else
             {
-                var live = (profile.ActiveSessionId is { } activeSid ? agents.Get(activeSid) : null)
+                var activeSid = TryGetActiveSession(id);
+                var live = (activeSid is not null ? agents.Get(activeSid.Value) : null)
                     ?? agents.GetByAgent(id);
                 if (live is not null)
                 {
@@ -316,10 +323,11 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
                 }
                 else
                 {
+                    var targetId = activeSid ?? GetWithSessions(id)?.ActiveSessionId;
                     var woken = await OpenSessionAgentAsync(
                         agents,
                         profile.AgentId,
-                        profile.ActiveSessionId,
+                        targetId,
                         profile.Cwd,
                         profile.Options,
                         profile.AgentPreset,
@@ -395,7 +403,7 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var profile = GetWithSessions(id)
+            var profile = Get(id)
                 ?? throw new InvalidOperationException($"agent profile \"{id}\" not found");
             var agents = Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false);
             _suspending[id] = 0;
@@ -452,7 +460,7 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var profile = GetWithSessions(id)
+            var profile = Get(id)
                 ?? throw new InvalidOperationException($"agent profile \"{id}\" not found");
             AssignSessionOwner(id, sessionId);
             _activeSessions[id] = sessionId;
@@ -613,7 +621,7 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
             : agent.Status == AgentStatus.Running;
         var nextState = isRunning ? AgentLifecycleState.Active : AgentLifecycleState.Idle;
         if (profile.State == nextState)
-            return ApplyActiveOverride(profile);
+            return ApplyUpdatedSessions(profile, agent.Id);
 
         var updated = profile with
         {
@@ -621,7 +629,15 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
             UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
         };
         SaveProfile(updated);
-        return GetWithSessions(profile.AgentId) ?? ApplyActiveOverride(updated);
+        return ApplyUpdatedSessions(updated, agent.Id);
+    }
+
+    private AgentProfile ApplyUpdatedSessions(AgentProfile profile, SessionId wokenSessionId)
+    {
+        var sessionIds = profile.SessionIds.Contains(wokenSessionId)
+            ? profile.SessionIds
+            : [.. profile.SessionIds, wokenSessionId];
+        return ApplyActiveOverride(profile with { SessionIds = sessionIds });
     }
 
     private void AssignSessionOwner(AgentId id, SessionId sessionId)
@@ -634,18 +650,26 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
         if (Ctx.Get<IAgentDirectoryStore>(IAgentDirectoryStore.ServiceName, false) is { } store)
             store.TrackSessionOwnership(id, sessionId, createdAt);
         else
-            _fallbackOwnership.Track(id, sessionId, createdAt);
+            ResolveFallbackOwnership().Track(id, sessionId, createdAt);
     }
 
     private AgentProfile EnrichProfile(AgentProfile profile)
     {
-        var sessionIds = _fallbackOwnership.OwnedSessions(profile.AgentId);
+        var sessionIds = ResolveFallbackOwnership().OwnedSessions(profile.AgentId);
         var enriched = profile with
         {
             SessionIds = sessionIds,
             ActiveSessionId = sessionIds.Count > 0 ? sessionIds[^1] : null,
         };
         return ApplyActiveOverride(enriched);
+    }
+
+    private SessionOwnershipIndex ResolveFallbackOwnership()
+    {
+        if (SessionOwnershipIndex.ResolveShared(Ctx) is { } shared)
+            return shared;
+        lock (_fallbackGate)
+            return _ownedFallbackOwnership ??= new SessionOwnershipIndex(Ctx);
     }
 
     private AgentProfile ApplyActiveOverride(AgentProfile profile)

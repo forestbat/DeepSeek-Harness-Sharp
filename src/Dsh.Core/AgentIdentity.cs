@@ -89,7 +89,6 @@ public interface IAgentDirectoryStore
 
     AgentProfile? Get(AgentId id);
     AgentProfile? GetWithSessions(AgentId id) => Get(id);
-    AgentProfile? FindBySession(SessionId sessionId);
     IReadOnlyList<AgentProfile> List();
     void Save(AgentProfile profile);
     bool Delete(AgentId id);

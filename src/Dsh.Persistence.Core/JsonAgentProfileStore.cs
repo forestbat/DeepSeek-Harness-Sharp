@@ -45,7 +45,7 @@ public sealed class JsonAgentProfileStore : Service, IAgentDirectoryStore, IDisp
             Path.Combine(agentsRoot, ProfilesFileName),
             DshPersistenceJsonContext.Default.ListPersistedAgentProfile,
             static () => []);
-        _ownership = new SessionOwnershipIndex(ctx);
+        _ownership = new SessionOwnershipIndex(ctx, registerOnContext: true);
         Load();
     }
 
@@ -73,14 +73,6 @@ public sealed class JsonAgentProfileStore : Service, IAgentDirectoryStore, IDisp
             entry = _profiles.GetValueOrDefault(id);
         }
         return entry is null ? null : ToPublic(entry, _ownership.OwnedSessions(id));
-    }
-
-    public AgentProfile? FindBySession(SessionId sessionId)
-    {
-        var sessions = Ctx.Get<SessionStore>(SessionStore.ServiceName, false);
-        var owner = sessions?.Get(sessionId)?.Header.AgentId
-            ?? Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false)?.Stat(sessionId)?.Header.AgentId;
-        return owner is { } agentId ? Get(agentId) : null;
     }
 
     public IReadOnlyList<AgentProfile> List()
