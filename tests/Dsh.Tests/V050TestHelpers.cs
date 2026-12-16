@@ -38,25 +38,42 @@ internal static class V050TestHelpers
 
     public static string[] TextSse(string text) =>
     [
-        """data: {"choices":[{"delta":{"role":"assistant","content":null,"reasoning_content":""}}]}""",
+        "event: message_start",
+        """data: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":0}}}""",
         "",
-        $$$"""data: {"choices":[{"delta":{"content":{{{JsonSerializer.Serialize(text)}}}}}]}""",
+        "event: content_block_start",
+        $$$$"""data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":{{{{JsonSerializer.Serialize(text)}}}}}}""",
         "",
-        """data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}""",
+        "event: content_block_stop",
+        """data: {"type":"content_block_stop","index":0}""",
         "",
-        "data: [DONE]",
+        "event: message_delta",
+        """data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}""",
+        "",
+        "event: message_stop",
+        """data: {"type":"message_stop"}""",
         "",
     ];
 
     public static string[] ToolCallSse(string callId, string toolName, string argumentsJson) =>
     [
-        """data: {"choices":[{"delta":{"role":"assistant","content":null,"reasoning_content":""}}]}""",
+        "event: message_start",
+        """data: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":0}}}""",
         "",
-        $$$$"""data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":{{{{JsonSerializer.Serialize(callId)}}}},"type":"function","function":{"name":{{{{JsonSerializer.Serialize(toolName)}}}},"arguments":{{{{JsonSerializer.Serialize(argumentsJson)}}}}}}]}}]}""",
+        "event: content_block_start",
+        $$$$"""data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":{{{{JsonSerializer.Serialize(callId)}}}},"name":{{{{JsonSerializer.Serialize(toolName)}}}},"input":{}}}""",
         "",
-        """data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}""",
+        "event: content_block_delta",
+        $$$$"""data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":{{{{JsonSerializer.Serialize(argumentsJson)}}}}}}""",
         "",
-        "data: [DONE]",
+        "event: content_block_stop",
+        """data: {"type":"content_block_stop","index":0}""",
+        "",
+        "event: message_delta",
+        """data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":4}}""",
+        "",
+        "event: message_stop",
+        """data: {"type":"message_stop"}""",
         "",
     ];
 

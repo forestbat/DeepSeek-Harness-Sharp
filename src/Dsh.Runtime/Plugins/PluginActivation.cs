@@ -349,6 +349,7 @@ public sealed class PluginActivation
                 Ctx.Root.Scheduler.OnActivationStateChanged();
                 break;
         }
+        Ctx.Root.Scheduler.NotifyActivationStateChanged();
     }
 
     /**

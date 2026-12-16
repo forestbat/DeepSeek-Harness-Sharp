@@ -33,6 +33,7 @@ public abstract record ResolvedRetryPolicy
         LlmFailureCodes.Transport,
         LlmFailureCodes.StreamClosed,
         LlmFailureCodes.IncompleteStream,
+        LlmFailureCodes.InvalidToolArguments,
     ];
 
     public required double InitialDelayMs { get; init; }

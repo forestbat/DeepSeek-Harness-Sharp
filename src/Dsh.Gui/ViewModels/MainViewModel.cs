@@ -93,6 +93,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private readonly List<SeqRange> _reverted = [];
     private MessageViewModel? _openAssistant;
     private MessageViewModel? _openReasoning;
+    private readonly List<MessageViewModel> _currentAttemptDrafts = [];
+    private bool _currentAttemptUsageObserved;
 
     /**
      * 宿主 inbox 里还排着、没被回合取用的用户消息正文(下一轮 / 下一步)。
@@ -2005,6 +2007,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             StatusText = ReadyStatus;
         _openAssistant = null;
         _openReasoning = null;
+        _currentAttemptDrafts.Clear();
+        _currentAttemptUsageObserved = false;
         Messages.Clear();
         // 队列也是"这条会话的": 换会话时先清空, 再由这一遍重放里的 splice 重新投影出来。
         _queuedNextTurn.Clear();
@@ -2217,6 +2221,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _pendingToolCalls.Clear();
         _openAssistant = null;
         _openReasoning = null;
+        _currentAttemptDrafts.Clear();
+        _currentAttemptUsageObserved = false;
         // 交付物清单由事件派生: 回退之后重建一遍, 否则被回退掉的那次"交付"还留在侧栏里。
         Deliverables.Reset(canOpen: true);
         foreach (var sessionEvent in _chat.DeliverableEvents)
@@ -2528,11 +2534,18 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 break;
             case SessionEventTypes.RequestHeader when sessionEvent.Data is RequestHeaderPayload header:
                 _requestHeader = header.Header.Config;
+                _currentAttemptUsageObserved = false;
                 TokenStats.RequestStarted();
                 RefreshModelLabels();
                 break;
             case SessionEventTypes.AssistantChunk when sessionEvent.Data is AssistantChunkPayload chunk:
                 ApplyChunk(sessionEvent.Seq, chunk.Chunk, replay);
+                break;
+            case SessionEventTypes.AssistantAttempt when sessionEvent.Data is AssistantAttemptPayload attempt:
+                if (attempt.Usage is { } attemptUsage && !_currentAttemptUsageObserved)
+                    TokenStats.ObserveUsage(attemptUsage);
+                TokenStats.RequestFinished();
+                WithdrawCurrentAttemptDrafts();
                 break;
             case SessionEventTypes.AssistantMessage when sessionEvent.Data is AssistantMessagePayload assistant:
                 ApplyAssistant(SessionText.AssistantText(assistant.Message.Content));
@@ -2695,6 +2708,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     {
         _openAssistant = null;
         _openReasoning = null;
+        _currentAttemptDrafts.Clear();
         if (reason is TurnEndReason.Error error)
             AppendMessage(new MessageViewModel("错误", $"{error.Failure.Code}: {error.Failure.Message}", MessageKind.System, false));
     }
@@ -2776,6 +2790,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 AppendAssistant(delta.Text, replay);
                 break;
             case StreamChunk.Usage usage:
+                _currentAttemptUsageObserved = true;
                 TokenStats.ObserveUsage(usage.Value);
                 break;
             case StreamChunk.BlockEnd:
@@ -2787,6 +2802,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     private void ApplyAssistant(string text)
     {
+        _currentAttemptDrafts.Clear();
         // 补洞时不接"正在写"的那条气泡: 那个游标属于实时回合, 补回来的是已经写完的旧回复。
         if (!_fillingGap && _openAssistant is not null)
         {
@@ -2809,6 +2825,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             _openAssistant = null;
             _openReasoning = null;
+            _currentAttemptDrafts.Clear();
         }
         var isSubagent = string.Equals(call.Name, ISubagentService.DefaultToolName, StringComparison.Ordinal);
         var label = isSubagent ? ReadDescription(call.Arguments) : null;
@@ -2924,15 +2941,40 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
+    private void WithdrawCurrentAttemptDrafts()
+    {
+        _currentAttemptUsageObserved = false;
+        if (_fillingGap)
+            return;
+        _openAssistant = null;
+        _openReasoning = null;
+        if (_currentAttemptDrafts.Count == 0)
+            return;
+        foreach (var draft in _currentAttemptDrafts)
+            Messages.Remove(draft);
+        _currentAttemptDrafts.Clear();
+        MessagesChanged?.Invoke();
+    }
+
     private void AppendAssistant(string delta, bool replay = false)
     {
-        _openAssistant ??= AppendMessage(new MessageViewModel(AssistantRole(), "", MessageKind.Assistant, true));
+        if (_openAssistant is null)
+        {
+            _openAssistant = AppendMessage(new MessageViewModel(AssistantRole(), "", MessageKind.Assistant, true));
+            if (!_fillingGap)
+                _currentAttemptDrafts.Add(_openAssistant);
+        }
         _openAssistant.Append(delta, coalesce: !replay);
     }
 
     private void AppendReasoning(string delta, bool replay = false)
     {
-        _openReasoning ??= AppendMessage(new MessageViewModel("思考", "", MessageKind.Reasoning, true));
+        if (_openReasoning is null)
+        {
+            _openReasoning = AppendMessage(new MessageViewModel("思考", "", MessageKind.Reasoning, true));
+            if (!_fillingGap)
+                _currentAttemptDrafts.Add(_openReasoning);
+        }
         _openReasoning.Append(delta, coalesce: !replay);
     }
 
