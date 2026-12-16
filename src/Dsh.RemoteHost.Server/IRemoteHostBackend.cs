@@ -1,5 +1,6 @@
 using Dsh.Core;
 using Dsh.Ide;
+using Dsh.Llm;
 
 namespace Dsh.RemoteHost;
 
@@ -37,7 +38,7 @@ public sealed record HostMeshCaller(
     string ConnectionId,
     string PrincipalId,
     string? ClientName,
-    RoomRole Role,
+    RoomRole? Role,
     string? SpaceId = null)
 {
     public bool IsScoped => SpaceId is not null;
@@ -143,7 +144,7 @@ public interface IRepairBackend
 public interface IRemoteAgentBackend
 {    Task<IReadOnlyList<RemoteAgentCatalogEntry>> AgentCatalogAsync(CancellationToken cancellationToken);
     Task<RemoteSessionSummary> StartAgentAsync(RemoteAgentStartRequest request, CancellationToken cancellationToken);
-    Task PromptAgentAsync(string sessionId, string text, CancellationToken cancellationToken);
+    Task PromptAgentAsync(string sessionId, string text, MessageAttribution? attribution, CancellationToken cancellationToken);
     Task CancelAgentAsync(string sessionId, CancellationToken cancellationToken);
     Task StopAgentAsync(string sessionId, CancellationToken cancellationToken);
     Task<RemoteSessionSummary> ResumeAgentAsync(string sessionId, CancellationToken cancellationToken);

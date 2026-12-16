@@ -5,6 +5,7 @@ using Dsh.Core;
 using Dsh.GitInspect;
 using Dsh.Ide;
 using Dsh.Ide.Bridge;
+using Dsh.Llm;
 using Dsh.RemoteHost.Rpc;
 using Dsh.RemoteHost.Share;
 using Dsh.Transport;
@@ -197,7 +198,7 @@ public sealed class RemoteHostServer(
         private IReadOnlyList<string> _capabilities = server.Capabilities;
 
         private HostMeshCaller MeshCaller => _shareScope is { } scope
-            ? new(id, scope.PeerNodeId, _clientName ?? scope.PeerNodeId, RoomRole.Collaborator, scope.Space.SpaceId)
+            ? new(id, scope.PeerNodeId, _clientName ?? scope.PeerNodeId, null, scope.Space.SpaceId)
             : new(id, _clientName ?? id, _clientName, RoomRole.Owner);
 
         /** Chunked uploads started on this connection; discarded when it ends. */
@@ -229,7 +230,14 @@ public sealed class RemoteHostServer(
             List<JsonRpcTarget> targets = [];
             var uploads = Uploads;
             if (backend.Agent is { } agent)
-                targets.Add(new(RpcTargetMetadata.FromShape<IAgentRpc>(), new HostAgentMethods(agent, Authorize, SessionCwdFor, AuthorizeScopedSessionActionAsync)));
+            {
+                targets.Add(new(RpcTargetMetadata.FromShape<IAgentRpc>(), new HostAgentMethods(
+                    agent,
+                    Authorize,
+                    SessionCwdFor,
+                    AuthorizeScopedSessionActionAsync,
+                    (sessionId, ct) => BuildScopedAttributionAsync(sessionId, RoomActions.PromptAgent, ct))));
+            }
             if (backend.Pty is { } pty)
                 targets.Add(new(RpcTargetMetadata.FromShape<IPtyRpc>(), new HostPtyMethods(pty, Authorize, (subscriptionId, ptyId) => StartPtyPumpAsync(pty, subscriptionId, ptyId), _ptyPumps.Stop, ptyId => _shareScope?.TrackPty(ptyId))));
             if (backend.Files is { } files)
@@ -413,15 +421,30 @@ public sealed class RemoteHostServer(
                 ? mesh.ResolveSessionRoleAsync(MeshCaller, sessionId, requiredRoomAction, cancellationToken)
                 : Task.FromResult<RoomRole?>(null);
 
+        private async Task<MessageAttribution?> BuildScopedAttributionAsync(
+            string sessionId,
+            string requiredRoomAction,
+            CancellationToken cancellationToken)
+        {
+            if (_shareScope is not { } scope)
+                return null;
+            var role = await ResolveScopedSessionRoleAsync(sessionId, requiredRoomAction, cancellationToken).ConfigureAwait(false)
+                ?? throw new LocalRpcException($"peer {scope.PeerNodeId} has no room role for session '{sessionId}'") { ErrorCode = Unauthorized };
+            var principal = AgentEnvelopeFactory.PrincipalForHostCaller(
+                scope.PeerNodeId, _clientName ?? scope.PeerNodeId, role, isScoped: true, spaceId: scope.Space.SpaceId);
+            var trustLevel = AgentEnvelopeFactory.ResolveRoomTrust(role, isDelegatedMember: true, PrincipalKind.RemoteUser);
+            return new MessageAttribution(principal, trustLevel, AgentMessageIntent.Task);
+        }
+
         public async Task<HostHelloResponse> HelloAsync(HostHelloRequest request, CancellationToken cancellationToken)
         {
             if (request.ProtocolVersion != HostProtocol.Version)
-                return new(false, HostProtocol.Version, HostProtocol.ReleaseVersion, $"protocol version mismatch: client {request.ProtocolVersion}, host {HostProtocol.Version}", _capabilities, id);
+                return new(false, HostProtocol.Version, HostProtocol.ReleaseVersion, $"protocol version mismatch: client {request.ProtocolVersion}, host {HostProtocol.Version}", [], id);
             if (request.ShareAuth is { } shareAuth)
             {
                 var shareMismatch = TryAuthenticateShareScope(shareAuth, request.ClientName);
                 if (shareMismatch is not null)
-                    return new(false, HostProtocol.Version, HostProtocol.ReleaseVersion, shareMismatch, _capabilities, id);
+                    return new(false, HostProtocol.Version, HostProtocol.ReleaseVersion, shareMismatch, [], id);
                 await RestartHostPushesAsync().ConfigureAwait(false);
                 return new(true, HostProtocol.Version, HostProtocol.ReleaseVersion, null, EffectiveCapabilities(), id, ShareScoped: true);
             }
@@ -430,7 +453,7 @@ public sealed class RemoteHostServer(
                 && token is not null
                 && CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(presented), Encoding.UTF8.GetBytes(token));
             if (token is not null && !explicitTokenValid)
-                return new(false, HostProtocol.Version, HostProtocol.ReleaseVersion, "invalid token", _capabilities, id);
+                return new(false, HostProtocol.Version, HostProtocol.ReleaseVersion, "invalid token", [], id);
             await AuthenticateOwnerAsync(request.ClientName).ConfigureAwait(false);
             return new(true, HostProtocol.Version, HostProtocol.ReleaseVersion, null, EffectiveCapabilities(), id);
         }
@@ -600,16 +623,7 @@ public sealed class RemoteHostServer(
         public async Task<bool> SendMessageAsync(RemoteMessageRequest request, CancellationToken cancellationToken)
         {
             _ = await AuthorizeSessionAsync(request.SessionId, HostAction.SendMessage, RoomActions.PromptAgent, cancellationToken).ConfigureAwait(false);
-            MessageAttribution? attribution = null;
-            if (_shareScope is { } scope)
-            {
-                var role = await ResolveScopedSessionRoleAsync(request.SessionId, RoomActions.PromptAgent, cancellationToken).ConfigureAwait(false)
-                    ?? throw new LocalRpcException($"peer {scope.PeerNodeId} has no room role for session '{request.SessionId}'") { ErrorCode = Unauthorized };
-                var principal = AgentEnvelopeFactory.PrincipalForHostCaller(
-                    scope.PeerNodeId, _clientName ?? scope.PeerNodeId, role, isScoped: true, spaceId: scope.Space.SpaceId);
-                var trustLevel = AgentEnvelopeFactory.ResolveRoomTrust(role, isScoped: true, PrincipalKind.RemoteUser);
-                attribution = new MessageAttribution(principal, trustLevel, AgentMessageIntent.Task);
-            }
+            var attribution = await BuildScopedAttributionAsync(request.SessionId, RoomActions.PromptAgent, cancellationToken).ConfigureAwait(false);
             await Backend.Session.SendMessageAsync(
                 request.SessionId,
                 request.Text,

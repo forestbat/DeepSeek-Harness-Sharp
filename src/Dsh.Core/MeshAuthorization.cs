@@ -17,7 +17,7 @@ public readonly record struct AuthorizationDecision(bool Allowed, string? Reason
 /** Shared room/space/intent authorization helpers across Host, Collab, and Mesh. */
 public static class MeshAuthorization
 {
-    public static AuthorizationDecision CanSendControlIntent(RoomRole role, bool isScoped)
+    public static AuthorizationDecision CanSendControlIntent(RoomRole? role, bool isScoped)
     {
         if (isScoped)
             return new(false, "scoped callers cannot send Control messages");

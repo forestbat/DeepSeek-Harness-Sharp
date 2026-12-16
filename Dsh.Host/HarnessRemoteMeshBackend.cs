@@ -95,9 +95,9 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         if (!caller.IsScoped)
             return Task.FromResult<RoomRole?>(RoomRole.Owner);
         var agentId = ResolveSessionAgentId(sessionId);
-        if (agentId is null)
+        if (agentId is null || Rooms is not { } rooms)
             return Task.FromResult<RoomRole?>(null);
-        return Task.FromResult(ResolveBestRole(FindAuthorizingRooms(caller, agentId.Value, requiredRoomAction), caller.PrincipalId));
+        return Task.FromResult(ResolveBestRole(rooms, FindAuthorizingRooms(caller, agentId.Value, requiredRoomAction), caller.PrincipalId));
     }
 
     public Task<IReadOnlyList<AgentProfile>> ListAgentsAsync(HostMeshCaller caller, CancellationToken cancellationToken)
@@ -143,7 +143,7 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         var envelope = AgentEnvelopeFactory.Create(
             targetAgentId,
             PrincipalOf(caller),
-            AgentEnvelopeFactory.ResolveRoomTrust(effectiveRole, caller.IsScoped, caller.IsScoped ? PrincipalKind.RemoteUser : PrincipalKind.Human),
+            AgentEnvelopeFactory.ResolveRoomTrust(effectiveRole, isDelegatedMember: caller.IsScoped, caller.IsScoped ? PrincipalKind.RemoteUser : PrincipalKind.Human),
             request.Intent,
             request.Body,
             sessionId,
@@ -170,7 +170,7 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         if (!caller.IsScoped)
             return RoomRole.Owner;
         var matchingRooms = FindAuthorizingRooms(caller, targetAgentId, RoomActions.PromptAgent);
-        var resolvedRole = ResolveBestRole(matchingRooms, caller.PrincipalId);
+        var resolvedRole = ResolveBestRole(RequireRooms(), matchingRooms, caller.PrincipalId);
         if (resolvedRole is null)
             throw new LocalRpcException($"peer {caller.PrincipalId} is not authorized to prompt agent '{request.AgentId}'") { ErrorCode = RemoteHostServer.Unauthorized };
         if (!string.IsNullOrWhiteSpace(request.TargetSessionId)
@@ -409,18 +409,33 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         return matches;
     }
 
-    private static RoomRole? ResolveBestRole(IReadOnlyList<CollaborationRoom> rooms, string principalId)
+    private static RoomRole? ResolveBestRole(
+        ICollaborationRoomService rooms,
+        IReadOnlyList<CollaborationRoom> authorizingRooms,
+        string principalId)
     {
         RoomRole? best = null;
-        foreach (var room in rooms)
+        foreach (var room in authorizingRooms)
         {
             var participant = room.Participants.FirstOrDefault(p => string.Equals(p.PrincipalId, principalId, StringComparison.Ordinal));
-            if (participant is null)
-                continue;
-            if (best is null || RoleRank(participant.Role) > RoleRank(best.Value))
-                best = participant.Role;
+            var role = participant?.Role ?? (string.Equals(room.OwnerPrincipalId, principalId, StringComparison.Ordinal)
+                ? RoomRole.Owner
+                : InferImplicitRole(rooms, room.Id, principalId));
+            if (role is { } resolved && (best is null || RoleRank(resolved) > RoleRank(best.Value)))
+                best = resolved;
         }
         return best;
+    }
+
+    private static RoomRole? InferImplicitRole(ICollaborationRoomService rooms, RoomId roomId, string principalId)
+    {
+        if (rooms.CanPerform(roomId, principalId, RoomActions.Approve))
+            return RoomRole.Approver;
+        if (rooms.CanPerform(roomId, principalId, RoomActions.PromptAgent))
+            return RoomRole.Collaborator;
+        if (rooms.CanPerform(roomId, principalId, RoomActions.Read))
+            return RoomRole.Observer;
+        return null;
     }
 
     private static int RoleRank(RoomRole role) => role switch

@@ -1,4 +1,5 @@
 using Dsh.Core;
+using Dsh.Llm;
 using Dsh.RemoteHost.Rpc;
 using Dsh.RemoteHost.Share;
 
@@ -9,7 +10,8 @@ internal sealed class HostAgentMethods(
     IRemoteAgentBackend backend,
     Func<HostShareAccessRequest, HostShareAccessGrant> authorize,
     Func<string, string?> sessionCwdLookup,
-    Func<string, HostAction, CancellationToken, Task>? authorizeSessionAction = null) : IAgentRpc
+    Func<string, HostAction, CancellationToken, Task>? authorizeSessionAction = null,
+    Func<string, CancellationToken, Task<MessageAttribution?>>? buildScopedAttribution = null) : IAgentRpc
 {
     public async Task<IReadOnlyList<RemoteAgentCatalogEntry>> CatalogAsync(CancellationToken cancellationToken)
     {
@@ -26,11 +28,18 @@ internal sealed class HostAgentMethods(
 
     public async Task<bool> PromptAsync(RemoteAgentPrompt request, CancellationToken cancellationToken)
     {
+        MessageAttribution? attribution = null;
         if (authorizeSessionAction is not null)
+        {
             await authorizeSessionAction(request.SessionId, HostAction.SendMessage, cancellationToken).ConfigureAwait(false);
+            if (buildScopedAttribution is not null)
+                attribution = await buildScopedAttribution(request.SessionId, cancellationToken).ConfigureAwait(false);
+        }
         else
+        {
             _ = authorize(new(HostShareCapabilities.Agent, SessionCwd: RequireCwd(request.SessionId), Action: HostAction.SendMessage));
-        await backend.PromptAgentAsync(request.SessionId, request.Text, cancellationToken).ConfigureAwait(false);
+        }
+        await backend.PromptAgentAsync(request.SessionId, request.Text, attribution, cancellationToken).ConfigureAwait(false);
         return true;
     }
 

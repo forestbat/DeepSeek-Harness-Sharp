@@ -1,3 +1,4 @@
+using Dsh.Core;
 using Dsh.RemoteHost;
 
 namespace Dsh.Host;
@@ -23,7 +24,7 @@ internal sealed class HarnessRemoteAgentBackend(
         return runtime.Sessions.Get(created.Id) ?? throw new InvalidOperationException($"session {created.Id} was not registered");
     }
 
-    public Task PromptAgentAsync(string sessionId, string text, CancellationToken cancellationToken)
+    public Task PromptAgentAsync(string sessionId, string text, MessageAttribution? attribution, CancellationToken cancellationToken)
     {
         if (agents.IsAcp(sessionId))
         {
@@ -31,7 +32,7 @@ internal sealed class HarnessRemoteAgentBackend(
             return Task.CompletedTask;
         }
         return KindOf(sessionId) == HostSessionKinds.Harness
-            ? session.SendMessageAsync(sessionId, text, [], cancellationToken)
+            ? session.SendMessageAsync(sessionId, text, [], attribution, cancellationToken)
             : throw new InvalidOperationException($"session {sessionId} takes input through its terminal (host.pty.write)");
     }
 
