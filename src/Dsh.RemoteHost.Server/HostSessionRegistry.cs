@@ -11,6 +11,9 @@ namespace Dsh.RemoteHost;
  */
 public sealed class HostSessionRegistry : IAsyncDisposable
 {
+    private const int AtomicFileRetries = 10;
+    private static readonly TimeSpan AtomicFileRetryDelay = TimeSpan.FromMilliseconds(10);
+
     private readonly Lock _gate = new();
     private readonly HostBroadcast _broadcast = new();
     private readonly OrderedDictionary<string, HostSessionRegistration> _entries = new(StringComparer.Ordinal);
@@ -249,7 +252,31 @@ public sealed class HostSessionRegistry : IAsyncDisposable
             lock (_gate)
                 records = [.. _entries.Values];
             var json = JsonSerializer.SerializeToUtf8Bytes(records, HostSessionRegistryJsonContext.Default.IReadOnlyListHostSessionRegistration);
-            OwnerOnlyFiles.WriteAtomic(_storePath, json);
+            OwnerOnlyFiles.EnsureDirectory(Path.GetDirectoryName(_storePath)!);
+            var temporary = $"{_storePath}.{Guid.NewGuid():N}.tmp";
+            OwnerOnlyFiles.Write(temporary, json);
+            try
+            {
+                for (var attempt = 1; ; attempt++)
+                {
+                    try
+                    {
+                        if (File.Exists(_storePath))
+                            File.Replace(temporary, _storePath, null);
+                        else
+                            File.Move(temporary, _storePath);
+                        break;
+                    }
+                    catch (Exception error) when ((error is IOException or UnauthorizedAccessException) && attempt < AtomicFileRetries)
+                    {
+                        await Task.Delay(AtomicFileRetryDelay).ConfigureAwait(false);
+                    }
+                }
+            }
+            finally
+            {
+                Dsh.Runtime.OwnerOnlyStorage.TryDelete(temporary);
+            }
         }
         finally
         {
