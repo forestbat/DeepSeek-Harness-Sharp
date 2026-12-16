@@ -1710,6 +1710,46 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
             => inner.AssignAgent(id, agentId);
 
         public void Delete(SessionId id)
-            => inner.Delete(id);
+        {
+            inner.Delete(id);
+            Deleted?.Invoke(id);
+        }
+
+        public event Action<SessionId>? Deleted;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task B5_DeletePersistedSession_ClearsOwnershipIndexAndPreventsWakeResurrection(bool useDatabase)
+    {
+        var dir = Path.Combine(_root, useDatabase ? "b5-db" : "b5-jsonl");
+        using var harness = new V050AgentRuntimeHarness(dir, useDatabase: useDatabase);
+        var ct = TestContext.Current.CancellationToken;
+
+        var profile = await harness.Manager.CreateAsync(new AgentProfileRegistration("delete-test-agent", Cwd: harness.WorkspaceDir), ct);
+        var live = await harness.Manager.WakeAsync(profile.AgentId, ct);
+        var deletedId = live.Id;
+        live.Session.Append(new UserMessagePayload(MessageFactory.CreateUserText("persisted turn")), new SurfaceOp.Append());
+        await harness.Sessions.Flush(live.Session);
+        Assert.NotNull(harness.SessionPersistence.Stat(deletedId));
+
+        // Seed ownership index before deleting to exercise the SessionCommand.cs order:
+        // Agents.Remove(id) emits SessionDisposedNotification while the file is still on disk,
+        // followed by persistence.Delete(id).
+        Assert.Equal([deletedId], harness.ProfileStore.GetWithSessions(profile.AgentId)!.SessionIds);
+
+        harness.Agents.Remove(deletedId);
+        harness.SessionPersistence.Delete(deletedId);
+
+        Assert.Null(harness.SessionPersistence.Stat(deletedId));
+        var afterDelete = harness.Manager.GetWithSessions(profile.AgentId)!;
+        Assert.Empty(afterDelete.SessionIds);
+        Assert.Null(afterDelete.ActiveSessionId);
+        Assert.Empty(harness.ProfileStore.List().Single(entry => entry.AgentId == profile.AgentId).SessionIds);
+
+        var woken = await harness.Manager.WakeAsync(profile.AgentId, ct);
+        Assert.NotEqual(deletedId, woken.Id);
+        Assert.Null(harness.SessionPersistence.Stat(deletedId));
     }
 }
