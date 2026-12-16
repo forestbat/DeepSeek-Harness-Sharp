@@ -50,6 +50,30 @@ public sealed class PiAiAdapterFactory(
         if (string.Equals(provider.ProviderId, PiAiCatalog.GitHubCopilotId, StringComparison.OrdinalIgnoreCase))
             return CreateCopilotAdapter(provider, authFlows, baseUrl, models, modelIds, resolveCredential);
 
+        if (string.Equals(provider.ProviderId, PiAiCatalog.GoogleAiUltraId, StringComparison.OrdinalIgnoreCase))
+        {
+            var http = CreateOAuthHttpClient(provider.ProviderId, authFlows, baseUrl);
+            return new PiAiGoogleInteractionsAdapter(provider.ProviderId, baseUrl, models, http);
+        }
+
+        if (string.Equals(provider.ProviderId, PiAiCatalog.GoogleAntigravityId, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(provider.ProviderId, PiAiCatalog.GoogleGeminiCliId, StringComparison.OrdinalIgnoreCase))
+        {
+            var isAntigravity = string.Equals(provider.ProviderId, PiAiCatalog.GoogleAntigravityId, StringComparison.OrdinalIgnoreCase);
+            var http = CreateOAuthHttpClient(provider.ProviderId, authFlows, baseUrl, rewriteBody: RewriteCloudCodeProject);
+            return new PiAiCloudCodeAssistAdapter(
+                provider.ProviderId,
+                preset?.Name ?? provider.ProviderId,
+                baseUrl,
+                isAntigravity ? "antigravity" : "gemini-cli",
+                models,
+                http,
+                async ct => await authFlows.ResolveValidCredentialAsync(provider.ProviderId, cancellationToken: ct).ConfigureAwait(false)
+                    ?? throw new LlmException(new LlmFailure(
+                        $"No active OAuth credential is available for '{provider.ProviderId}'.",
+                        LlmFailureCodes.AccountSignInRequired)));
+        }
+
         if (string.Equals(provider.ProviderId, PiAiCatalog.AnthropicId, StringComparison.OrdinalIgnoreCase))
         {
             var http = CreateOAuthHttpClient(provider.ProviderId, authFlows, baseUrl);
@@ -134,7 +158,8 @@ public sealed class PiAiAdapterFactory(
         IAuthFlowService authFlows,
         string defaultBaseUrl,
         Action<HttpRequestMessage, OAuthAccountSlot>? configureRequest = null,
-        bool finishNormalizing = false)
+        bool finishNormalizing = false,
+        Func<byte[], OAuthAccountSlot, byte[]?>? rewriteBody = null)
     {
         HttpMessageHandler inner = handlerFactory?.Invoke() ?? proxy.CreateHandler();
         if (finishNormalizing)
@@ -144,8 +169,28 @@ public sealed class PiAiAdapterFactory(
             authFlows,
             inner,
             defaultBaseUrl,
-            configureRequest);
+            configureRequest,
+            rewriteBody: rewriteBody);
         return new HttpClient(oauthHandler);
+    }
+
+    private static byte[]? RewriteCloudCodeProject(byte[] body, OAuthAccountSlot slot)
+    {
+        if (string.IsNullOrWhiteSpace(slot.ProjectId))
+            return null;
+        try
+        {
+            if (System.Text.Json.Nodes.JsonNode.Parse(body) is not System.Text.Json.Nodes.JsonObject root)
+                return null;
+            if (string.Equals(root["project"]?.GetValue<string>(), slot.ProjectId, StringComparison.Ordinal))
+                return null;
+            root["project"] = slot.ProjectId;
+            return System.Text.Encoding.UTF8.GetBytes(root.ToJsonString());
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return null;
+        }
     }
 
     private static async Task<LlmCredential> ResolveCredentialAsync(

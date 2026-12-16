@@ -52,6 +52,9 @@ public sealed class Plugin : IDshPlugin
             authFlows.RegisterProvider(CreateXaiProvider(handlerFactory)),
             authFlows.RegisterProvider(new MetaOAuthProvider(handlerFactory)),
             authFlows.RegisterProvider(new RadiusOAuthProvider(handlerFactory)),
+            authFlows.RegisterProvider(new GoogleAiUltraOAuthProvider(handlerFactory)),
+            authFlows.RegisterProvider(new GoogleCloudCodeAssistOAuthProvider(GoogleCloudCodeAssistOAuthProvider.AntigravityDefaults, handlerFactory)),
+            authFlows.RegisterProvider(new GoogleCloudCodeAssistOAuthProvider(GoogleCloudCodeAssistOAuthProvider.GeminiCliDefaults, handlerFactory)),
         ];
         registrations.Add(new PiAiOAuthRouteSync(ctx, llm, authFlows, catalog, factory));
         return new CompositeDisposable(registrations);
