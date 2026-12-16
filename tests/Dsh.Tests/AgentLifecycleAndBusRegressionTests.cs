@@ -1743,6 +1743,7 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
         harness.SessionPersistence.Delete(deletedId);
 
         Assert.Null(harness.SessionPersistence.Stat(deletedId));
+        Assert.Null(harness.Manager.TryGetActiveSession(profile.AgentId));
         var afterDelete = harness.Manager.GetWithSessions(profile.AgentId)!;
         Assert.Empty(afterDelete.SessionIds);
         Assert.Null(afterDelete.ActiveSessionId);
@@ -1751,5 +1752,23 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
         var woken = await harness.Manager.WakeAsync(profile.AgentId, ct);
         Assert.NotEqual(deletedId, woken.Id);
         Assert.Null(harness.SessionPersistence.Stat(deletedId));
+
+        if (!useDatabase)
+        {
+            // Also verify out-of-band disk deletion is filtered out by GetWithSessions / List and never resurrected.
+            woken.Session.Append(new UserMessagePayload(MessageFactory.CreateUserText("turn 2")), new SurfaceOp.Append());
+            await harness.Sessions.Flush(woken.Session);
+            var secondId = woken.Id;
+            await harness.Manager.SuspendAsync(profile.AgentId, ct);
+            var logPath = Directory.EnumerateFiles(harness.Paths.SessionsPath, "*", SearchOption.AllDirectories)
+                .First(file => file.Contains(secondId.Value, StringComparison.OrdinalIgnoreCase));
+            Directory.Delete(Path.GetDirectoryName(logPath)!, recursive: true);
+
+            Assert.Empty(harness.Manager.GetWithSessions(profile.AgentId)!.SessionIds);
+            Assert.Empty(harness.ProfileStore.List().Single(entry => entry.AgentId == profile.AgentId).SessionIds);
+            var rewoken = await harness.Manager.WakeAsync(profile.AgentId, ct);
+            Assert.NotEqual(secondId, rewoken.Id);
+            Assert.Null(harness.SessionPersistence.Stat(secondId));
+        }
     }
 }
