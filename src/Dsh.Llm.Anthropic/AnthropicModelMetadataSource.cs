@@ -76,7 +76,7 @@ public sealed class AnthropicModelMetadataSource : IModelReasoningSource
     {
         if (_resolveCredential is { } resolve)
             return await resolve(cancellationToken).ConfigureAwait(false);
-        return string.IsNullOrWhiteSpace(_apiKey) ? null : new LlmCredential(_apiKey, LlmCredentialScheme.ApiKeyHeader);
+        return string.IsNullOrWhiteSpace(_apiKey) ? null : new LlmCredential(_apiKey, LlmCredentialScheme.ApiKey);
     }
 
     public static IReadOnlyDictionary<string, LlmModelReasoningInfo> Parse(string json)

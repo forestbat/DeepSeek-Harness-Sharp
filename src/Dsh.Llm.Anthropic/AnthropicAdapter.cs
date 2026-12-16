@@ -236,7 +236,7 @@ public sealed class AnthropicAdapter : LlmAdapter
             throw new LlmException(new LlmFailure(
                 "Anthropic API key is missing",
                 LlmFailureCodes.MissingCredential));
-        return new LlmCredential(_apiKey, LlmCredentialScheme.ApiKeyHeader);
+        return new LlmCredential(_apiKey, LlmCredentialScheme.ApiKey);
     }
 
     private LlmFailure BuildHttpFailure(HttpResponseMessage response, string rawResponse, LlmCredential credential)

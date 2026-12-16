@@ -4,12 +4,12 @@ using System.Text;
 namespace Dsh.Llm;
 
 /** Single decoded Server-Sent Events frame carrying event type and concatenated data lines. */
-public readonly record struct SseFrame(string EventName, string Data);
+public readonly record struct SseEventFrame(string EventName, string Data);
 
 /** Shared async SSE line/frame decoder shared across Anthropic, Codex Responses, and Google streams. */
 public static class SseFrameReader
 {
-    public static async IAsyncEnumerable<SseFrame> ReadAsync(
+    public static async IAsyncEnumerable<SseEventFrame> ReadAsync(
         Stream stream,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
@@ -22,14 +22,14 @@ public static class SseFrameReader
             if (line is null)
             {
                 if (data.Length > 0)
-                    yield return new SseFrame(eventName, data.ToString());
+                    yield return new SseEventFrame(eventName, data.ToString());
                 yield break;
             }
             if (line.Length == 0)
             {
                 if (data.Length == 0)
                     continue;
-                var frame = new SseFrame(eventName, data.ToString());
+                var frame = new SseEventFrame(eventName, data.ToString());
                 eventName = "";
                 data.Clear();
                 yield return frame;
