@@ -99,6 +99,8 @@ public interface ICollaborationRoomService
 
     IReadOnlyList<CollaborationRoom> ListRooms();
 
+    IReadOnlyList<CollaborationRoom> ListRoomsFor(string principalId);
+
     Task<CollaborationRoom> SetParticipantRoleAsync(
         RoomId roomId,
         MessagePrincipal actor,
@@ -125,7 +127,8 @@ public interface ICollaborationRoomService
         string body,
         AgentId? targetAgentId = null,
         string? replyToMessageId = null,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        MessageTrustLevel? callerTrust = null);
 
     IReadOnlyList<RoomMessage> ReadMessages(RoomId roomId, long afterSeq = 0, int limit = 100);
 

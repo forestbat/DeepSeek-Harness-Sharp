@@ -14,7 +14,7 @@ using Microsoft.Extensions.Time.Testing;
 
 namespace Dsh.Tests;
 
-public sealed class CollabAndDiscoveryTests
+public sealed class CollabRoomsTests
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
@@ -33,7 +33,7 @@ public sealed class CollabAndDiscoveryTests
     }
 
     [Fact]
-    public async Task Plugin_DefaultsToDisabledAndActivatesWithCollabDisclosureWhenEnabled()
+    public async Task Plugin_RegistersCollabServiceToolsWithDisclosureAndCommand()
     {
         using var home = new TempHome();
         var ctx = home.CreateContext();
@@ -44,19 +44,12 @@ public sealed class CollabAndDiscoveryTests
 
         var collabPlugin = new Dsh.Collab.Plugin("@deepseek-ai/dsh-collab");
         Assert.Equal(typeof(CollabPluginConfig), ((IDshPlugin)collabPlugin).ConfigType);
+        var customDir = Path.Combine(home.Root, "custom-collab");
+        Assert.Equal(
+            customDir,
+            CollabPluginConfig.Resolve(new Dictionary<string, object?> { ["collabDir"] = customDir }).CollabDir);
 
-        // Disabled by default: null, default config, or explicit false registers nothing and creates no directory.
-        using (collabPlugin.Apply(ctx, null))
-        using (collabPlugin.Apply(ctx, new CollabPluginConfig()))
-        using (collabPlugin.Apply(ctx, new Dictionary<string, object?>()))
-        {
-            Assert.Null(ctx.Get<ICollaborationRoomService>(ICollaborationRoomService.ServiceName, false));
-            Assert.Null(tools.Get(CollabTools.RoomCreateTool));
-            Assert.False(Directory.Exists(Path.Combine(home.Root, "collab")));
-        }
-
-        // Enabled via config map activates service, tools with progressive disclosure, and /room only.
-        using var enabledReg = collabPlugin.Apply(ctx, new Dictionary<string, object?> { ["enabled"] = true });
+        using var enabledReg = collabPlugin.Apply(ctx, null);
         var rooms = ctx.Get<ICollaborationRoomService>(ICollaborationRoomService.ServiceName, false);
         Assert.NotNull(rooms);
         Assert.False(Directory.Exists(Path.Combine(home.Root, "collab")));
@@ -91,17 +84,31 @@ public sealed class CollabAndDiscoveryTests
     }
 
     [Fact]
-    public async Task ConfigBoot_RespectsDefaultOffAndExplicitEnabledForCollab()
+    public async Task ConfigBoot_RespectsTemplateDefaultOffAndExplicitEnabledForCollab()
     {
         using var home = new TempHome();
-        var defaultHome = HarnessHome.Resolve(Path.Combine(home.Root, "default-home"));
-        Directory.CreateDirectory(defaultHome.Root);
-        await File.WriteAllTextAsync(Path.Combine(defaultHome.Root, "settings.yaml"), "global_default_model: deepseek-official/deepseek-v4-flash\n", Ct);
-        using (var defaultApp = await ConfigBoot.Compose(new HarnessOptions(defaultHome, Cwd: home.Root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime))
+        var templateHome = HarnessHome.Resolve(Path.Combine(home.Root, "template-home"));
+        Directory.CreateDirectory(templateHome.Root);
+        File.Copy(SettingsTemplate.DefaultPath, Path.Combine(templateHome.Root, "settings.yaml"));
+        using (var templateApp = await ConfigBoot.Compose(new HarnessOptions(templateHome, Cwd: home.Root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime))
         {
-            Assert.Null(defaultApp.Ctx.Get<ICollaborationRoomService>(ICollaborationRoomService.ServiceName, false));
-            Assert.Null(defaultApp.Ctx.Get<ToolRuntime>(ToolRuntime.ServiceName)!.Get(CollabTools.RoomCreateTool));
-            Assert.False(Directory.Exists(Path.Combine(defaultHome.Root, "collab")));
+            Assert.Null(templateApp.Ctx.Get<ICollaborationRoomService>(ICollaborationRoomService.ServiceName, false));
+            Assert.Null(templateApp.Ctx.Get<ToolRuntime>(ToolRuntime.ServiceName)!.Get(CollabTools.RoomCreateTool));
+            Assert.False(Directory.Exists(Path.Combine(templateHome.Root, "collab")));
+        }
+
+        var disabledHome = HarnessHome.Resolve(Path.Combine(home.Root, "disabled-home"));
+        Directory.CreateDirectory(disabledHome.Root);
+        await File.WriteAllTextAsync(Path.Combine(disabledHome.Root, "settings.yaml"), """
+            plugins:
+              "@deepseek-ai/dsh-collab":
+                enabled: false
+            """, Ct);
+        using (var disabledApp = await ConfigBoot.Compose(new HarnessOptions(disabledHome, Cwd: home.Root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime))
+        {
+            Assert.Null(disabledApp.Ctx.Get<ICollaborationRoomService>(ICollaborationRoomService.ServiceName, false));
+            Assert.Null(disabledApp.Ctx.Get<ToolRuntime>(ToolRuntime.ServiceName)!.Get(CollabTools.RoomCreateTool));
+            Assert.False(Directory.Exists(Path.Combine(disabledHome.Root, "collab")));
         }
 
         var enabledHome = HarnessHome.Resolve(Path.Combine(home.Root, "enabled-home"));
@@ -420,19 +427,45 @@ public sealed class CollabAndDiscoveryTests
     }
 
     [Fact]
-    public async Task Rooms_MissingBusThrows_RejectedEmitsDiagnostic_AndAgentCannotTargetAgent()
+    public async Task Rooms_MissingBusWritesDiagnostic_RejectedEmitsDiagnostic_AndAgentCannotTargetAgent()
     {
-        // Missing IAgentMessageBus throws actionable InvalidOperationException instead of silently dropping prompt.
+        // Missing IAgentMessageBus writes a diagnostic system message instead of failing the persisted post.
         using (var noBusHome = new TempHome())
         {
-            using var noBusRooms = new CollaborationRoomService(noBusHome.CreateContext());
+            var noBusCtx = noBusHome.CreateContext();
+            _ = new SessionStore(noBusCtx);
+            _ = new SystemPrompt(noBusCtx, new SystemPromptConfig());
+            var noBusTools = new ToolRuntime(noBusCtx);
+            var noBusAgents = new AgentRegistry(noBusCtx);
+            _ = new AgentLoop(noBusCtx);
+            using var noBusRooms = new CollaborationRoomService(noBusCtx);
+            using var toolReg = CollabTools.Apply(noBusCtx, noBusRooms);
+
+            var ownerHandle = await noBusAgents.Create(new CreateAgentOptions(SessionId.Create("no-bus-owner")), Ct);
+            using var ownerDisposal = ownerHandle.Dispose;
             var owner = new MessagePrincipal(PrincipalKind.Human, "owner-1", "Owner");
             var targetId = AgentId.Create("agent-missing-bus");
             var room = await noBusRooms.CreateRoomAsync("No Bus Room", owner, cancellationToken: Ct);
             await noBusRooms.AddAgentAsync(room.Id, owner, targetId, "MissingBusAgent", Ct);
-            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-                noBusRooms.PostMessageAsync(room.Id, owner, "@MissingBusAgent run", cancellationToken: Ct));
-            Assert.Contains("IAgentMessageBus", ex.Message, StringComparison.Ordinal);
+
+            await noBusRooms.PostMessageAsync(room.Id, owner, "@MissingBusAgent run", cancellationToken: Ct);
+            Assert.Contains(
+                noBusRooms.ReadMessages(room.Id),
+                m => m.SenderKind == PrincipalKind.System && m.Body.Contains("IAgentMessageBus", StringComparison.Ordinal));
+
+            using (AgentTurnAttribution.Enter(new MessageAttribution(owner, MessageTrustLevel.OwnerHuman, AgentMessageIntent.Task)))
+            {
+                var toolResult = Assert.IsType<ToolExecutionResult.Success>(await noBusTools.Execute(new ToolExecutionInput
+                {
+                    CallId = ToolCallId.Create("c-no-bus-post"),
+                    Name = CollabTools.RoomPostTool,
+                    Arguments = JsonDocument.Parse($$"""{"room_id":"{{room.Id.Value}}","body":"@MissingBusAgent retry"}""").RootElement,
+                    Agent = ownerHandle.Agent,
+                    Signal = Ct,
+                }));
+                Assert.Equal("rejected", toolResult.Value.GetProperty("dispatchStatus").GetString());
+                Assert.Contains("IAgentMessageBus", toolResult.Value.GetProperty("dispatchError").GetString(), StringComparison.Ordinal);
+            }
         }
 
         // Rejected delivery on real AgentMessageBus (no offline mailbox for offline agent) emits diagnostic message.
@@ -533,7 +566,7 @@ public sealed class CollabAndDiscoveryTests
         Assert.Equal(PrincipalKind.System, systemRoom.Participants.Single().Kind);
         Assert.NotEqual("owner", systemRoom.OwnerPrincipalId);
 
-        // room_list & room_post & room_read omit null properties and validate strict output schemas.
+        // room_list filters by RoomActions.Read, and room_post / room_read omit null properties and validate strict output schemas.
         var listResult = await harness.Tools.Execute(new ToolExecutionInput
         {
             CallId = ToolCallId.Create("c-list"),
@@ -542,7 +575,31 @@ public sealed class CollabAndDiscoveryTests
             Agent = ownerHandle.Agent,
             Signal = Ct,
         });
-        Assert.IsType<ToolExecutionResult.Success>(listResult);
+        var ownerList = Assert.IsType<ToolExecutionResult.Success>(listResult);
+        Assert.Single(ownerList.Value.GetProperty("rooms").EnumerateArray());
+
+        var guestList = Assert.IsType<ToolExecutionResult.Success>(await harness.Tools.Execute(new ToolExecutionInput
+        {
+            CallId = ToolCallId.Create("c-guest-list"),
+            Name = CollabTools.RoomListTool,
+            Arguments = JsonDocument.Parse("{}").RootElement,
+            Agent = guestHandle.Agent,
+            Signal = Ct,
+        }));
+        Assert.Empty(guestList.Value.GetProperty("rooms").EnumerateArray());
+        var guestCmdList = Assert.IsType<CommandResult.Success>((await commands.Execute(guestHandle.Agent, "/room list", Ct))?.Result);
+        Assert.DoesNotContain(toolRoomId.Value, guestCmdList.Text ?? string.Empty, StringComparison.Ordinal);
+
+        Assert.IsType<ToolExecutionResult.Success>(await harness.Tools.Execute(new ToolExecutionInput
+        {
+            CallId = ToolCallId.Create("c-default-kind"),
+            Name = CollabTools.RoomMemberSetTool,
+            Arguments = JsonDocument.Parse($$"""{"room_id":"{{toolRoomId.Value}}","principal_id":"default-kind-user","role":"Observer","display_name":"Default Kind"}""").RootElement,
+            Agent = ownerHandle.Agent,
+            Signal = Ct,
+        }));
+        var defaultKindMember = rooms.GetRoom(toolRoomId)!.Participants.Single(p => p.PrincipalId == "default-kind-user");
+        Assert.Equal(PrincipalKind.Human, defaultKindMember.Kind);
 
         var postResult = await harness.Tools.Execute(new ToolExecutionInput
         {
@@ -626,8 +683,73 @@ public sealed class CollabAndDiscoveryTests
         Assert.IsType<CommandResult.Error>((await commands.Execute(guestHandle.Agent, $"/room read {toolRoomId.Value}", Ct))?.Result);
     }
 
+    [Fact(Timeout = 30000)]
+    public async Task Rooms_RejectUnknownSpaceId_ClampCallerTrust_AndPreserveSystemSender()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var home = new TempHome();
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var ownerDir = Path.Combine(home.Root, "share-validate-owner");
+        using var ownerId = HostShareIdentity.LoadOrCreate(ownerDir);
+        await using var control = new HostShareControl(ownerDir);
+
+        await using var server = await V050MockDeepSeekServer.StartAsync(_ => V050TestHelpers.TextSse("clamped"), ct);
+        using var harness = new V050AgentRuntimeHarness(home.Root, server.BaseUrl);
+        harness.Ctx.Provide(IHostShareRoomSpaceAuthority.ServiceName, new HostShareRoomSpaceAuthority(control, clock));
+        using var rooms = new CollaborationRoomService(harness.Ctx, clock);
+        harness.Track(rooms);
+
+        var owner = new MessagePrincipal(PrincipalKind.Human, ownerId.NodeId, "Owner");
+        await Assert.ThrowsAnyAsync<Exception>(() =>
+            rooms.CreateRoomAsync("Missing Space Room", owner, spaceId: "space-missing", cancellationToken: ct));
+
+        var coderId = AgentId.Create("agent-clamp");
+        await harness.Manager.CreateAsync(
+            new AgentProfileRegistration(
+                "Clamped",
+                AgentId: coderId,
+                Cwd: harness.WorkspaceDir,
+                Options: new AgentOptions("test-provider", "test-model")),
+            ct);
+        var room = await rooms.CreateRoomAsync("Trust Room", owner, cancellationToken: ct);
+        await rooms.AddAgentAsync(room.Id, owner, coderId, "Clamped", ct);
+
+        var sysOwner = new MessagePrincipal(PrincipalKind.System, "sys-1", "System");
+        var sysRoom = await rooms.CreateRoomAsync("Sys Room", sysOwner, cancellationToken: ct);
+        await rooms.AddAgentAsync(sysRoom.Id, sysOwner, coderId, "Clamped", ct);
+
+        var systemMsg = await rooms.PostMessageAsync(
+            sysRoom.Id,
+            sysOwner,
+            "@Clamped announce",
+            cancellationToken: ct);
+        Assert.Equal(PrincipalKind.System, systemMsg.SenderKind);
+        await V050TestHelpers.WaitUntilAsync(() => server.RequestBodies.Count >= 1, ct, timeoutMs: 5000);
+        var live = harness.Agents.GetByAgent(coderId)!;
+        await live.WhenIdle().WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        var sentMsg = await rooms.PostMessageAsync(
+            room.Id,
+            owner,
+            "@Clamped inspect",
+            callerTrust: MessageTrustLevel.DelegatedHuman,
+            cancellationToken: ct);
+        Assert.NotNull(sentMsg);
+        await V050TestHelpers.WaitUntilAsync(() => server.RequestBodies.Count >= 2, ct, timeoutMs: 5000);
+        await live.WhenIdle().WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        var envelopes = live.Session.SnapshotEvents()
+            .Select(e => e.Data)
+            .OfType<AgentEnvelopePayload>()
+            .Select(p => p.Envelope)
+            .ToList();
+        Assert.Equal(2, envelopes.Count);
+        Assert.Equal(PrincipalKind.System, envelopes[0].Sender.Kind);
+        Assert.Equal(MessageTrustLevel.DelegatedHuman, envelopes[1].TrustLevel);
+    }
+
     [Fact]
-    public async Task N3_CollaborationRoomService_ExternalWritesAndConcurrentAppends_NeverMissRoomsOrMessages()
+    public async Task CollaborationRoomService_ExternalWritesAndConcurrentAppends_NeverMissRoomsOrMessages()
     {
         using var home = new TempHome();
         using var rooms1 = new CollaborationRoomService(home.CreateContext());
@@ -660,7 +782,7 @@ public sealed class CollabAndDiscoveryTests
     }
 
     [Fact]
-    public async Task R2_F24_CollaborationRoomService_SerializesCrossInstanceReadsAndWrites()
+    public async Task CollaborationRoomService_SerializesCrossInstanceReadsAndWrites()
     {
         using var home = new TempHome();
         using var svc1 = new CollaborationRoomService(home.CreateContext());
@@ -689,11 +811,12 @@ public sealed class CollabAndDiscoveryTests
     }
 
     [Fact]
-    public async Task R2_F32_CollaborationRoomService_RoomChangedFiresOutsideLocks()
+    public async Task CollaborationRoomService_RoomChangedFiresOutsideLocksAndIsolatesSubscriberErrors()
     {
         using var home = new TempHome();
         using var rooms = new CollaborationRoomService(home.CreateContext());
         var observedEvents = new ConcurrentQueue<RoomId>();
+        rooms.RoomChanged += _ => throw new InvalidOperationException("broken subscriber");
         rooms.RoomChanged += roomId =>
         {
             _ = rooms.GetRoom(roomId);

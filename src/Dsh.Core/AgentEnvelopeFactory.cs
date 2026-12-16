@@ -14,17 +14,24 @@ public static class AgentEnvelopeFactory
         RoomRole role,
         bool isDelegatedMember,
         PrincipalKind senderKind,
-        bool isRoomOwnerPrincipal = true)
+        bool isRoomOwnerPrincipal = true,
+        MessageTrustLevel? callerTrust = null)
     {
+        MessageTrustLevel derived;
         if (senderKind == PrincipalKind.ExternalChannel)
-            return MessageTrustLevel.ExternalAgent;
-        if (isDelegatedMember)
-            return MessageTrustLevel.DelegatedHuman;
-        if (role == RoomRole.Owner && isRoomOwnerPrincipal && senderKind == PrincipalKind.Human)
-            return MessageTrustLevel.OwnerHuman;
-        if (role == RoomRole.AgentParticipant || senderKind == PrincipalKind.Agent)
-            return MessageTrustLevel.TrustedPeerAgent;
-        return MessageTrustLevel.DelegatedHuman;
+            derived = MessageTrustLevel.ExternalAgent;
+        else if (isDelegatedMember)
+            derived = MessageTrustLevel.DelegatedHuman;
+        else if (role == RoomRole.Owner && isRoomOwnerPrincipal && senderKind == PrincipalKind.Human)
+            derived = MessageTrustLevel.OwnerHuman;
+        else if (role == RoomRole.AgentParticipant || senderKind == PrincipalKind.Agent)
+            derived = MessageTrustLevel.TrustedPeerAgent;
+        else
+            derived = MessageTrustLevel.DelegatedHuman;
+
+        return callerTrust is { } explicitTrust && explicitTrust.RestrictivenessRank() > derived.RestrictivenessRank()
+            ? explicitTrust
+            : derived;
     }
 
     public static MessagePrincipal PrincipalForAgent(

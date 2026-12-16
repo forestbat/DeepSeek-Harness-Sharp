@@ -92,7 +92,7 @@ public static class CollabTools
     private static ToolDefinition ListRoomsTool(ICollaborationRoomService rooms) => new()
     {
         Name = RoomListTool,
-        Description = "List collaboration rooms and participant counts.",
+        Description = "List collaboration rooms readable by the caller and participant counts (requires Read permission; ExternalAgent turns only see rooms they explicitly belong to).",
         Disclosure = CollabDisclosure,
         IsConcurrencySafe = _ => true,
         Parameters = AgentToolSchema.ObjectSchema(new JsonObject()),
@@ -120,10 +120,11 @@ public static class CollabTools
                 disallowExtra: true,
                 "rooms"),
             value => $"Listed {value.GetProperty("rooms").GetArrayLength()} room(s)."),
-        Execute = (_, _) =>
+        Execute = (_, exec) =>
         {
+            var caller = CallerPrincipal(exec);
             var rows = new JsonArray();
-            foreach (var room in rooms.ListRooms())
+            foreach (var room in rooms.ListRoomsFor(caller.Id))
                 rows.Add(SerializeRoomSummary(room));
             return Task.FromResult<object?>(new JsonObject { ["rooms"] = rows });
         },
@@ -207,7 +208,7 @@ public static class CollabTools
     private static ToolDefinition PostRoomTool(ICollaborationRoomService rooms) => new()
     {
         Name = RoomPostTool,
-        Description = "Post a message to a collaboration room, optionally targeting an @agent participant.",
+        Description = "Post a message to a collaboration room where the caller has Post permission, optionally targeting an @agent participant (ExternalAgent turns cannot target another agent).",
         Disclosure = CollabDisclosure,
         Parameters = AgentToolSchema.ObjectSchema(
             ["room_id", "body"],
@@ -226,17 +227,23 @@ public static class CollabTools
                     ["roomId"] = AgentToolSchema.Prop("string"),
                     ["seq"] = AgentToolSchema.Prop("integer"),
                     ["targetAgentId"] = AgentToolSchema.Prop("string"),
+                    ["dispatchStatus"] = AgentToolSchema.Prop("string"),
+                    ["dispatchError"] = AgentToolSchema.Prop("string"),
                 },
                 disallowExtra: true,
                 "messageId", "roomId", "seq"),
-            value => $"Posted room message {value.GetProperty("messageId").GetString()} (seq {value.GetProperty("seq").GetInt64()})."),
+            value => value.TryGetProperty("dispatchError", out var dispatchErr)
+                ? $"Posted room message {value.GetProperty("messageId").GetString()} (seq {value.GetProperty("seq").GetInt64()}); agent prompt dispatch failed: {dispatchErr.GetString()}"
+                : $"Posted room message {value.GetProperty("messageId").GetString()} (seq {value.GetProperty("seq").GetInt64()})."),
         Execute = async (args, exec) =>
         {
             var roomId = RoomId.Create(AgentToolSchema.RequireString(args, "room_id"));
             var body = AgentToolSchema.RequireString(args, "body");
             var targetAgentId = AgentToolSchema.OptionalString(args, "target_agent_id") is { } raw ? AgentId.Create(raw) : (AgentId?)null;
             var replyTo = AgentToolSchema.OptionalString(args, "reply_to_message_id");
-            var message = await rooms.PostMessageAsync(roomId, CallerPrincipal(exec), body, targetAgentId, replyTo, exec.Signal).ConfigureAwait(false);
+            var caller = CallerPrincipal(exec);
+            var callerTrust = CallerAttribution(exec)?.TrustLevel;
+            var message = await rooms.PostMessageAsync(roomId, caller, body, targetAgentId, replyTo, exec.Signal, callerTrust).ConfigureAwait(false);
             var result = new JsonObject
             {
                 ["messageId"] = message.MessageId,
@@ -244,7 +251,22 @@ public static class CollabTools
                 ["seq"] = message.Seq,
             };
             if (message.TargetAgentId is { } target)
+            {
                 result["targetAgentId"] = target.Value;
+                var diagnostic = rooms.ReadMessagesFor(roomId, caller.Id, afterSeq: message.Seq, limit: 20)
+                    .FirstOrDefault(m => string.Equals(m.ReplyToMessageId, message.MessageId, StringComparison.Ordinal)
+                        && m.SenderKind == PrincipalKind.System
+                        && m.Body.StartsWith("[Diagnostic]", StringComparison.Ordinal));
+                if (diagnostic is not null)
+                {
+                    result["dispatchStatus"] = "rejected";
+                    result["dispatchError"] = diagnostic.Body;
+                }
+                else
+                {
+                    result["dispatchStatus"] = "sent";
+                }
+            }
             return result;
         },
     };
@@ -252,7 +274,7 @@ public static class CollabTools
     private static ToolDefinition ReadRoomTool(ICollaborationRoomService rooms) => new()
     {
         Name = RoomReadTool,
-        Description = "Read messages from a collaboration room after a sequence cursor.",
+        Description = "Read messages from a collaboration room where the caller has Read permission after a sequence cursor.",
         Disclosure = CollabDisclosure,
         IsConcurrencySafe = _ => true,
         Parameters = AgentToolSchema.ObjectSchema(
@@ -402,24 +424,22 @@ public static class CollabTools
 
     private static PrincipalKind ParseMemberKind(string? raw) => raw?.Trim().ToLowerInvariant() switch
     {
-        null or "" or "remoteuser" => PrincipalKind.RemoteUser,
-        "human" => PrincipalKind.Human,
+        null or "" or "human" => PrincipalKind.Human,
+        "remoteuser" => PrincipalKind.RemoteUser,
         "externalchannel" => PrincipalKind.ExternalChannel,
         _ => throw new ArgumentException($"Unsupported member principal kind '{raw}'; expected Human, RemoteUser, or ExternalChannel."),
     };
 
+    private static MessageAttribution? CallerAttribution(ToolRunContext exec)
+        => AgentTurnAttribution.MostRestrictiveWith((exec.Agent as AgentLoopAgent)?.ActiveTurnAttribution);
+
     private static MessagePrincipal CallerPrincipal(ToolRunContext exec)
-    {
-        var attribution = AgentTurnAttribution.MostRestrictiveWith((exec.Agent as AgentLoopAgent)?.ActiveTurnAttribution);
-        if (attribution is not null)
-            return attribution.Sender;
-        return AgentEnvelopeFactory.PrincipalForAgent(exec.Agent, "collab-tools", "CollabTools");
-    }
+        => CallerAttribution(exec)?.Sender
+            ?? AgentEnvelopeFactory.PrincipalForAgent(exec.Agent, "collab-tools", "CollabTools");
 
     private static void AssertNotExternalAgent(ToolRunContext exec, string toolName)
     {
-        var attribution = AgentTurnAttribution.MostRestrictiveWith((exec.Agent as AgentLoopAgent)?.ActiveTurnAttribution);
-        if (attribution?.TrustLevel == MessageTrustLevel.ExternalAgent)
+        if (CallerAttribution(exec)?.TrustLevel == MessageTrustLevel.ExternalAgent)
             throw new UnauthorizedAccessException($"ExternalAgent turns cannot invoke '{toolName}'.");
     }
 }

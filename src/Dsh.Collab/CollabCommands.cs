@@ -41,19 +41,21 @@ public static class CollabCommands
         var tokens = invocation.RawInput.Trim().Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
         var sub = tokens.Length > 0 ? tokens[0].ToLowerInvariant() : "list";
         var rest = tokens.Length > 1 ? tokens[1].Trim() : string.Empty;
-        var actor = ResolveCallerPrincipal(invocation);
+        var attribution = ResolveCallerAttribution(invocation);
+        var actor = attribution?.Sender
+            ?? AgentEnvelopeFactory.PrincipalForAgent(invocation.Agent, "collab-commands", "CollabCommands");
 
         try
         {
             return sub switch
             {
-                "list" => HandleList(rooms),
-                "create" => await HandleCreateAsync(rooms, actor, invocation, rest).ConfigureAwait(false),
-                "member-set" => await HandleMemberSetAsync(rooms, actor, invocation, rest).ConfigureAwait(false),
-                "member-remove" => await HandleMemberRemoveAsync(rooms, actor, invocation, rest).ConfigureAwait(false),
-                "post" => await HandlePostAsync(rooms, actor, rest, invocation.Signal).ConfigureAwait(false),
+                "list" => HandleList(rooms, actor),
+                "create" => await HandleCreateAsync(rooms, actor, attribution, rest, invocation.Signal).ConfigureAwait(false),
+                "member-set" => await HandleMemberSetAsync(rooms, actor, attribution, rest, invocation.Signal).ConfigureAwait(false),
+                "member-remove" => await HandleMemberRemoveAsync(rooms, actor, attribution, rest, invocation.Signal).ConfigureAwait(false),
+                "post" => await HandlePostAsync(rooms, actor, attribution, rest, invocation.Signal).ConfigureAwait(false),
                 "read" => HandleRead(rooms, actor, rest),
-                "add-agent" => await HandleAddAgentAsync(rooms, actor, invocation, rest).ConfigureAwait(false),
+                "add-agent" => await HandleAddAgentAsync(rooms, actor, attribution, rest, invocation.Signal).ConfigureAwait(false),
                 _ => new CommandResult.Error($"Unknown /room subcommand '{sub}'."),
             };
         }
@@ -63,9 +65,9 @@ public static class CollabCommands
         }
     }
 
-    private static CommandResult HandleList(ICollaborationRoomService rooms)
+    private static CommandResult HandleList(ICollaborationRoomService rooms, MessagePrincipal actor)
     {
-        var list = rooms.ListRooms();
+        var list = rooms.ListRoomsFor(actor.Id);
         if (list.Count == 0)
             return new CommandResult.Success("No collaboration rooms.");
         return new CommandResult.Success(string.Join('\n', list.Select(r =>
@@ -75,46 +77,49 @@ public static class CollabCommands
     private static async Task<CommandResult> HandleCreateAsync(
         ICollaborationRoomService rooms,
         MessagePrincipal actor,
-        CommandInvocation invocation,
-        string rest)
+        MessageAttribution? attribution,
+        string rest,
+        CancellationToken signal)
     {
-        if (IsExternalAgentTurn(invocation))
+        if (IsExternalAgentAttribution(attribution))
             return new CommandResult.Error("ExternalAgent turns cannot run /room create.");
         if (ParseCreateArgs(rest) is not { } parsed)
             return new CommandResult.Error("usage: /room create <name> [--space <spaceId>]");
-        var created = await rooms.CreateRoomAsync(parsed.Name, actor, spaceId: parsed.SpaceId, cancellationToken: invocation.Signal).ConfigureAwait(false);
+        var created = await rooms.CreateRoomAsync(parsed.Name, actor, spaceId: parsed.SpaceId, cancellationToken: signal).ConfigureAwait(false);
         return new CommandResult.Success($"Created room {created.Id.Value}: {created.Name}");
     }
 
     private static async Task<CommandResult> HandleMemberSetAsync(
         ICollaborationRoomService rooms,
         MessagePrincipal actor,
-        CommandInvocation invocation,
-        string rest)
+        MessageAttribution? attribution,
+        string rest,
+        CancellationToken signal)
     {
-        if (IsExternalAgentTurn(invocation))
+        if (IsExternalAgentAttribution(attribution))
             return new CommandResult.Error("ExternalAgent turns cannot run /room member-set.");
         var parts = rest.Split(' ', 4, StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length < 3 || ParseAssignableRole(parts[2]) is not { } role)
             return new CommandResult.Error("usage: /room member-set <roomId> <principalId> <Approver|Collaborator|Observer> [displayName]");
         var displayName = parts.Length == 4 ? parts[3].Trim() : null;
-        var member = new MessagePrincipal(PrincipalKind.RemoteUser, parts[1], displayName);
-        var updated = await rooms.SetParticipantRoleAsync(RoomId.Create(parts[0]), actor, member, role, invocation.Signal).ConfigureAwait(false);
+        var member = new MessagePrincipal(PrincipalKind.Human, parts[1], displayName);
+        var updated = await rooms.SetParticipantRoleAsync(RoomId.Create(parts[0]), actor, member, role, signal).ConfigureAwait(false);
         return new CommandResult.Success($"Set {parts[1]} to {role} in {updated.Id.Value}");
     }
 
     private static async Task<CommandResult> HandleMemberRemoveAsync(
         ICollaborationRoomService rooms,
         MessagePrincipal actor,
-        CommandInvocation invocation,
-        string rest)
+        MessageAttribution? attribution,
+        string rest,
+        CancellationToken signal)
     {
-        if (IsExternalAgentTurn(invocation))
+        if (IsExternalAgentAttribution(attribution))
             return new CommandResult.Error("ExternalAgent turns cannot run /room member-remove.");
         var parts = rest.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length != 2)
             return new CommandResult.Error("usage: /room member-remove <roomId> <principalId>");
-        var removed = await rooms.RemoveParticipantAsync(RoomId.Create(parts[0]), actor, parts[1], invocation.Signal).ConfigureAwait(false);
+        var removed = await rooms.RemoveParticipantAsync(RoomId.Create(parts[0]), actor, parts[1], signal).ConfigureAwait(false);
         return removed
             ? new CommandResult.Success($"Removed {parts[1]} from {parts[0]}")
             : new CommandResult.Error($"Participant '{parts[1]}' was not found in room '{parts[0]}'.");
@@ -123,13 +128,24 @@ public static class CollabCommands
     private static async Task<CommandResult> HandlePostAsync(
         ICollaborationRoomService rooms,
         MessagePrincipal actor,
+        MessageAttribution? attribution,
         string rest,
         CancellationToken signal)
     {
         var parts = rest.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length < 2)
             return new CommandResult.Error("usage: /room post <roomId> <body>");
-        var posted = await rooms.PostMessageAsync(RoomId.Create(parts[0]), actor, parts[1], cancellationToken: signal).ConfigureAwait(false);
+        var roomId = RoomId.Create(parts[0]);
+        var posted = await rooms.PostMessageAsync(roomId, actor, parts[1], cancellationToken: signal, callerTrust: attribution?.TrustLevel).ConfigureAwait(false);
+        if (posted.TargetAgentId is not null)
+        {
+            var diagnostic = rooms.ReadMessagesFor(roomId, actor.Id, afterSeq: posted.Seq, limit: 20)
+                .FirstOrDefault(m => string.Equals(m.ReplyToMessageId, posted.MessageId, StringComparison.Ordinal)
+                    && m.SenderKind == PrincipalKind.System
+                    && m.Body.StartsWith("[Diagnostic]", StringComparison.Ordinal));
+            if (diagnostic is not null)
+                return new CommandResult.Success($"Posted #{posted.Seq} ({posted.MessageId}); {diagnostic.Body}");
+        }
         return new CommandResult.Success($"Posted #{posted.Seq} ({posted.MessageId})");
     }
 
@@ -153,16 +169,17 @@ public static class CollabCommands
     private static async Task<CommandResult> HandleAddAgentAsync(
         ICollaborationRoomService rooms,
         MessagePrincipal actor,
-        CommandInvocation invocation,
-        string rest)
+        MessageAttribution? attribution,
+        string rest,
+        CancellationToken signal)
     {
-        if (IsExternalAgentTurn(invocation))
+        if (IsExternalAgentAttribution(attribution))
             return new CommandResult.Error("ExternalAgent turns cannot run /room add-agent.");
         var parts = rest.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length < 2)
             return new CommandResult.Error("usage: /room add-agent <roomId> <agentId> [displayName]");
         var displayName = parts.Length == 3 ? parts[2].Trim() : null;
-        var room = await rooms.AddAgentAsync(RoomId.Create(parts[0]), actor, AgentId.Create(parts[1]), displayName, invocation.Signal).ConfigureAwait(false);
+        var room = await rooms.AddAgentAsync(RoomId.Create(parts[0]), actor, AgentId.Create(parts[1]), displayName, signal).ConfigureAwait(false);
         return new CommandResult.Success($"Added agent {parts[1]} to {room.Id.Value}");
     }
 
@@ -196,10 +213,9 @@ public static class CollabCommands
         _ => null,
     };
 
-    private static MessagePrincipal ResolveCallerPrincipal(CommandInvocation invocation)
-        => AgentTurnAttribution.Current?.Sender
-            ?? AgentEnvelopeFactory.PrincipalForAgent(invocation.Agent, "collab-commands", "CollabCommands");
+    private static MessageAttribution? ResolveCallerAttribution(CommandInvocation invocation)
+        => AgentTurnAttribution.MostRestrictiveWith((invocation.Agent as AgentLoopAgent)?.ActiveTurnAttribution);
 
-    private static bool IsExternalAgentTurn(CommandInvocation invocation)
-        => AgentTurnAttribution.MostRestrictiveWith((invocation.Agent as AgentLoopAgent)?.ActiveTurnAttribution)?.TrustLevel == MessageTrustLevel.ExternalAgent;
+    private static bool IsExternalAgentAttribution(MessageAttribution? attribution)
+        => attribution?.TrustLevel == MessageTrustLevel.ExternalAgent;
 }

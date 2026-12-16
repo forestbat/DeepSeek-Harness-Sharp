@@ -28,8 +28,6 @@ public sealed class Plugin(string packageName) : IDshPlugin
     private static IDisposable ApplyCollab(Context ctx, object? config)
     {
         var cfg = config as CollabPluginConfig ?? CollabPluginConfig.Resolve(config);
-        if (!cfg.Enabled)
-            return new DisposeBag();
         var rooms = new CollaborationRoomService(ctx, collabDirectory: cfg.CollabDir);
         var tools = CollabTools.Apply(ctx, rooms);
         var commands = CollabCommands.Apply(ctx, rooms);

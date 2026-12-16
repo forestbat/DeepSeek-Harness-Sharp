@@ -223,7 +223,7 @@ network:
 - SubAgent 支持 `spawn` 独立上下文/`fork` 继承当前上下文两种派生方法，支持后台运行、模型选择、工具过滤与委派深度等功能或配置。
 - 工具：`subagent`、`list_subagent_models`、`send_message`、`interrupt_agent`、`list_agents`。
 - 持久 Agent 协作（按需开启：`tools.progressive_disclosure` 下的 `agent_coordination` 组）：提供 `agent_targets`、`agent_spawn`、`agent_wake`、`agent_suspend`、`agent_message`、`agent_subscribe`，用于本机跨会话、定时唤醒与重启恢复的持久 `AgentId`；配置与离线邮箱存储在 `$DSH_HOME/agents/`（默认 `~/.dsh/agents/`）。三者边界明确：`agent_*` 仅负责本机持久 Agent，跨机执行走 `machine_*`，当前会话一次性子代理走 `subagent`。
-- 多方协作房间（`@deepseek-ai/dsh-collab`）：默认关闭，在 `settings.yaml` 设置 `plugins."@deepseek-ai/dsh-collab".enabled: true` 后开启，数据存储在 `$DSH_HOME/collab/`（默认 `~/.dsh/collab/`，可通过 `collabDir` 覆盖）。开启后在 `collab` 工具组提供 `room_create`、`room_list`、`room_add_agent`、`room_member_set`、`room_post`、`room_read` 与 `/room` 命令族，支持多人与多持久 Agent 同室协作、role 权限控制及 `@agent` 定向唤醒与回写；远端成员邀请与 Ed25519 节点身份统一由 `HostShare` Space 管理，结合 `RemoteHost`（`collab.rooms`）支持跨客户端共享房间。
+- 多方协作房间（`@deepseek-ai/dsh-collab`）：默认关闭，在 `settings.yaml` 设置 `plugins."@deepseek-ai/dsh-collab".enabled: true` 后开启，数据存储在 `$DSH_HOME/collab/`（默认 `~/.dsh/collab/`，可通过 `collabDir` 覆盖）。开启后在 `collab` 工具组提供 `room_create`、`room_list`、`room_add_agent`、`room_member_set`、`room_post`、`room_read` 与 `/room` 命令族，支持多人与多持久 Agent 同室协作、role 权限控制及 `@agent` 定向唤醒与回写；房间成员与代理授权可绑定 `HostShare` Space，由 `HostShare` 统一维护节点成员资格与即时吊销。
 - 共享看板：`board_post`、`board_read`、`board_claim`、`board_release`。
 - 看板软行锁：按路径和行区间声明编辑意图，以防其他 SubAgent 乱改，`ttl` 到期自动失效；重叠声明返回冲突，只作 advisory。
 - 大规模编排：使用 `workflow`(Dsh.Workflow) 管理持久工作流，或用 `run_code`(Dsh.Ptc) 通过 C# 批量启动子 Agent；代码调用与原生工具可以在同一会话中组合，无需切换模式。
@@ -343,7 +343,7 @@ scripts:
 
 - **机器 → 机器管理**（`Dsh.Fleet` + `Dsh.RemoteHost`）是本仓库唯一的远端文件、传输、终端、命令执行与代理能力入口，底层使用 `ssh` 或 `ssh-over-iroh`；对端未运行 `sshd` 的环境不在当前支持范围内。
 - **作用域共享授权**（`host_share` / `dsharp host share`）：默认关闭（`host_share.enabled: false`），不额外打开独立传输或自定义端口监听；启用后可在已有 `RemoteHost` 连接（`JsonRpcChannel` + ssh / iroh / loopback）上按 Space 能力位、暴露目录根、`Safety` 黑白名单与即时吊销策略约束远端调用作用域，不新增第二族远端工具。
-- **多方协作房间**（`@deepseek-ai/dsh-collab`）：默认关闭（`plugins."@deepseek-ai/dsh-collab".enabled: false`）；启用后通过 `room_create` 绑定 `HostShare` Space，用同一套成员授权与即时吊销控制远端节点对 `room_*`、`/room` 与 `collab.rooms` 的访问权限。
+- **多方协作房间**（`@deepseek-ai/dsh-collab`）：默认关闭（`plugins."@deepseek-ai/dsh-collab".enabled: false`）；启用后可通过 `room_create` 绑定 `HostShare` Space，将房间内的角色判权接入同一套空间成员授权与即时吊销语义。
 
 ## 各版本新增功能
 

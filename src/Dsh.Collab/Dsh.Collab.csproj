@@ -10,7 +10,6 @@
     <ProjectReference Include="..\Dsh.Plugins.Abstractions\Dsh.Plugins.Abstractions.csproj" />
     <ProjectReference Include="..\Dsh.Agent\Dsh.Agent.csproj" />
     <ProjectReference Include="..\Dsh.Interaction\Dsh.Interaction.csproj" />
-    <ProjectReference Include="..\Dsh.Boot\Dsh.Boot.csproj" />
   </ItemGroup>
 
   <PropertyGroup>
