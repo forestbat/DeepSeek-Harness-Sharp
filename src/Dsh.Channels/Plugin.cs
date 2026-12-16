@@ -32,8 +32,9 @@ public sealed class Plugin(string packageName) : IDshPlugin
     private static async Task<IDisposable> ApplyChannelsAsync(Context ctx, object? config, CancellationToken cancellationToken)
     {
         var resolved = ChannelsPluginConfig.Resolve(config);
+        var target = ResolveListenerEndpoint(resolved);
         var router = new ExternalChannelRouter(ctx, channelsDirectory: resolved.ChannelsDir);
-        ApplyConfigSecrets(router, resolved);
+        ApplyConfigSecrets(router, resolved, ctx.LoggerFor("channels"));
 
         var sharedHandler = OutboundProxy.FromContext(ctx).CreateHandler();
         HttpClient CreateHttpClient() => new(sharedHandler, disposeHandler: false);
@@ -44,6 +45,7 @@ public sealed class Plugin(string packageName) : IDshPlugin
         var dingtalk = new DingTalkChannelAdapter(router, CreateHttpClient);
         var wecom = new WeComChannelAdapter(router, CreateHttpClient);
 
+        IWebhookInboundAdapter[] inboundAdapters = [github, slack, discord, feishu, dingtalk, wecom];
         List<IDisposable> adapterRegistrations =
         [
             router.RegisterAdapter(github),
@@ -55,34 +57,31 @@ public sealed class Plugin(string packageName) : IDshPlugin
         ];
 
         var listener = new ChannelWebhookListener(
-            github,
-            slack,
-            discord,
+            inboundAdapters,
             resolved.AuthToken,
-            feishu: feishu,
-            dingtalk: dingtalk,
-            wecom: wecom);
+            resolved.AllowedCidrs);
         ctx.Provide("channelWebhookListener", listener);
 
-        if (ResolveListenerEndpoint(resolved) is { } target)
-            await listener.StartListenerAsync(target.Port, target.Host, cancellationToken).ConfigureAwait(false);
+        if (target is { } endpoint)
+            await listener.StartListenerAsync(endpoint.Port, endpoint.Host, cancellationToken).ConfigureAwait(false);
 
         var tools = ChannelTools.Apply(ctx, router);
         var commands = ChannelCommands.Apply(ctx, router, listener);
         return new DisposeBag([listener, commands, tools, ..adapterRegistrations, router, sharedHandler]);
     }
 
-    private static void ApplyConfigSecrets(ExternalChannelRouter router, ChannelsPluginConfig config)
+    private static void ApplyConfigSecrets(ExternalChannelRouter router, ChannelsPluginConfig config, Logger logger)
     {
         foreach (var (key, value) in config.Secrets)
         {
             if (value is string secretValue)
                 router.SetSecret(key, secretValue);
+            else
+                logger.Warn(
+                    $"channels config secrets['{key}'] ignored: expected a string value; nested mappings are not supported (use flat keys like '{key}:encryptKey', '{key}:botToken', or '<adapterKind>:botToken').");
         }
         SetIfPresent(router, "slack:botToken", config.SlackBotToken);
         SetIfPresent(router, "discord:botToken", config.DiscordBotToken);
-        SetIfPresent(router, "feishu:botToken", config.FeishuBotToken);
-        SetIfPresent(router, "dingtalk:botToken", config.DingTalkBotToken);
         SetIfPresent(router, "wecom:webhookKey", config.WeComWebhookKey);
     }
 
@@ -94,9 +93,21 @@ public sealed class Plugin(string packageName) : IDshPlugin
 
     private static (string Host, int Port)? ResolveListenerEndpoint(ChannelsPluginConfig config)
     {
-        if (!string.IsNullOrWhiteSpace(config.ListenPrefix)
-            && Uri.TryCreate(config.ListenPrefix, UriKind.Absolute, out var uri))
+        if (!string.IsNullOrWhiteSpace(config.ListenPrefix))
         {
+            if (!Uri.TryCreate(config.ListenPrefix.Trim(), UriKind.Absolute, out var uri)
+                || !string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    $"Invalid channels listenPrefix '{config.ListenPrefix}': only plain http:// URLs are supported (terminate TLS in a reverse proxy).");
+            }
+            if ((uri.AbsolutePath is not ("" or "/")) || !string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment))
+            {
+                throw new InvalidOperationException(
+                    $"Invalid channels listenPrefix '{config.ListenPrefix}': omit paths, queries, and fragments (only host and port are bound; routes live under /webhooks/<adapter>).");
+            }
+            if (uri.Port is <= 0 or > 65535)
+                throw new InvalidOperationException($"Invalid channels listenPrefix '{config.ListenPrefix}': specify a valid port.");
             return (uri.Host, uri.Port);
         }
         var host = string.IsNullOrWhiteSpace(config.ListenHost) ? "127.0.0.1" : config.ListenHost;

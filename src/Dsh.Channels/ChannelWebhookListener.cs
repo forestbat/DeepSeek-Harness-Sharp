@@ -8,17 +8,9 @@ using Dsh.Transport;
 
 namespace Dsh.Channels;
 
-public sealed class ChannelWebhookListener(
-    WebhookChannelAdapter github,
-    SlackChannelAdapter slack,
-    DiscordChannelAdapter discord,
-    string? authToken = null,
-    int maxConcurrentRequests = 32,
-    FeishuChannelAdapter? feishu = null,
-    DingTalkChannelAdapter? dingtalk = null,
-    WeComChannelAdapter? wecom = null) : IAsyncDisposable, IDisposable
+public sealed class ChannelWebhookListener : IAsyncDisposable, IDisposable
 {
-    private const int MaxBodyBytes = 2 * 1024 * 1024;
+    public const int DefaultMaxBodyBytes = 25 * 1024 * 1024;
     private const int MaxEarlyCloseDrainBytes = 16 * 1024;
     private static readonly TimeSpan GateAcquireTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(15);
@@ -26,14 +18,54 @@ public sealed class ChannelWebhookListener(
     private static readonly TimeSpan ShutdownDrainTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan EarlyCloseLingerTimeout = TimeSpan.FromMilliseconds(250);
 
+    private readonly Dictionary<string, IWebhookInboundAdapter> _routes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly string? _authToken;
+    private readonly List<IPNetwork> _allowedCidrs = [];
+    private readonly int _maxBodyBytes;
     private readonly Lock _gate = new();
-    private readonly SemaphoreSlim _concurrencyGate = new(
-        maxConcurrentRequests >= 1 ? maxConcurrentRequests : throw new ArgumentOutOfRangeException(nameof(maxConcurrentRequests)),
-        maxConcurrentRequests);
+    private readonly SemaphoreSlim _concurrencyGate;
     private readonly ConcurrentDictionary<Task, byte> _inFlight = [];
     private TcpListener? _listener;
     private CancellationTokenSource? _lifetime;
     private Task? _acceptLoop;
+
+    internal ChannelWebhookListener(
+        IEnumerable<IWebhookInboundAdapter> adapters,
+        string? authToken = null,
+        IReadOnlyList<string>? allowedCidrs = null,
+        int maxConcurrentRequests = 32,
+        int maxBodyBytes = DefaultMaxBodyBytes)
+    {
+        ArgumentNullException.ThrowIfNull(adapters);
+        if (maxConcurrentRequests < 1)
+            throw new ArgumentOutOfRangeException(nameof(maxConcurrentRequests));
+        if (maxBodyBytes < 1)
+            throw new ArgumentOutOfRangeException(nameof(maxBodyBytes));
+
+        _authToken = authToken;
+        _maxBodyBytes = maxBodyBytes;
+        _concurrencyGate = new SemaphoreSlim(maxConcurrentRequests, maxConcurrentRequests);
+
+        foreach (var adapter in adapters)
+        {
+            ArgumentNullException.ThrowIfNull(adapter);
+            foreach (var route in adapter.Routes)
+            {
+                var normalized = NormalizeRoute(route);
+                if (!_routes.TryAdd(normalized, adapter))
+                    throw new ArgumentException($"Duplicate webhook route '{normalized}'.", nameof(adapters));
+            }
+        }
+
+        if (allowedCidrs is not null)
+        {
+            foreach (var raw in allowedCidrs)
+            {
+                if (!string.IsNullOrWhiteSpace(raw))
+                    _allowedCidrs.Add(ParseCidr(raw));
+            }
+        }
+    }
 
     public int Port { get; private set; }
     public Uri? BaseUri { get; private set; }
@@ -57,8 +89,8 @@ public sealed class ChannelWebhookListener(
             var address = string.IsNullOrWhiteSpace(host) || string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase)
                 ? IPAddress.Loopback
                 : IPAddress.Parse(host);
-            if (!IPAddress.IsLoopback(address) && string.IsNullOrWhiteSpace(authToken))
-                throw new InvalidOperationException("Non-loopback webhook listener requires an authToken.");
+            if (!IPAddress.IsLoopback(address) && string.IsNullOrWhiteSpace(_authToken) && _allowedCidrs.Count == 0)
+                throw new InvalidOperationException("Non-loopback webhook listener requires either authToken or allowedCidrs.");
 
             return StartBoundListenerLocked(address, port);
         }
@@ -280,14 +312,20 @@ public sealed class ChannelWebhookListener(
             var head = await HttpRequestReader.ReadHeadAsync(stream, readCts.Token).ConfigureAwait(false);
             if (head is null)
                 return;
-            if (!string.IsNullOrWhiteSpace(authToken) && !IsAuthorized(head.Headers, authToken))
+            if (_allowedCidrs.Count > 0 && !IsRemoteIpAllowed(socket.RemoteEndPoint, _allowedCidrs))
+            {
+                await WriteResponseAsync(stream, 403, JsonError("Remote IP address is not in allowedCidrs."), ChannelAdapterSupport.JsonContentType, cancellationToken).ConfigureAwait(false);
+                await HalfCloseAndDrainAsync(socket, stream, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            if (!string.IsNullOrWhiteSpace(_authToken) && !IsAuthorized(head.Headers, _authToken))
             {
                 await WriteResponseAsync(stream, 401, JsonError("Unauthorized."), ChannelAdapterSupport.JsonContentType, cancellationToken).ConfigureAwait(false);
                 await HalfCloseAndDrainAsync(socket, stream, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
-            var body = await TryReadBodyAsync(socket, stream, head, readCts.Token, cancellationToken).ConfigureAwait(false);
+            var body = await TryReadBodyAsync(socket, stream, head, _maxBodyBytes, readCts.Token, cancellationToken).ConfigureAwait(false);
             if (body is null)
                 return;
 
@@ -295,7 +333,7 @@ public sealed class ChannelWebhookListener(
             dispatchCts.CancelAfter(DispatchTimeout);
             var queryParams = ParseQueryParams(head.Query);
             var result = await RouteRequestAsync(head.Method, head.Path, queryParams, head.Headers, body, dispatchCts.Token).ConfigureAwait(false);
-            await WriteResponseAsync(stream, result.StatusCode, result.JsonBody, result.ContentType, dispatchCts.Token).ConfigureAwait(false);
+            await WriteResponseAsync(stream, result.StatusCode, result.Body, result.ContentType, dispatchCts.Token).ConfigureAwait(false);
         }
         catch (Exception error) when (error is IOException or SocketException or OperationCanceledException)
         {
@@ -315,6 +353,7 @@ public sealed class ChannelWebhookListener(
         Socket socket,
         NetworkStream stream,
         HttpRequestHead head,
+        int maxBodyBytes,
         CancellationToken readToken,
         CancellationToken shutdownToken)
     {
@@ -323,7 +362,7 @@ public sealed class ChannelWebhookListener(
             return await HttpRequestReader.ReadBodyAsync(
                 stream,
                 head,
-                MaxBodyBytes,
+                maxBodyBytes,
                 allowChunked: true,
                 allowExpectContinue: false,
                 readToken).ConfigureAwait(false);
@@ -376,31 +415,46 @@ public sealed class ChannelWebhookListener(
         byte[] body,
         CancellationToken cancellationToken)
     {
-        var routePath = path.ToLowerInvariant();
-        if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase))
+        var routePath = NormalizeRoute(path);
+        if (routePath == "/health")
         {
-            if (routePath == "/health")
-                return new WebhookHandleResult(200, JsonSerializer.Serialize(new WebhookAckResponse(true, "healthy"), DshChannelsJsonContext.Default.WebhookAckResponse));
-            if (routePath == "/webhooks/wecom" && wecom is not null)
-                return await wecom.HandleVerificationAsync(headers, queryParams).ConfigureAwait(false);
-            if (routePath == "/webhooks/wecom")
-                return new WebhookHandleResult(404, JsonError($"Route '{path}' not found."));
-            return new WebhookHandleResult(405, JsonError("Method not allowed."));
+            return string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase)
+                ? new WebhookHandleResult(200, JsonSerializer.Serialize(new WebhookAckResponse(true, "healthy"), DshChannelsJsonContext.Default.WebhookAckResponse))
+                : ChannelAdapterSupport.MethodNotAllowed();
         }
 
-        if (!string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase))
-            return new WebhookHandleResult(405, JsonError("Method not allowed."));
+        if (_routes.TryGetValue(routePath, out var adapter))
+            return await adapter.HandleHttpAsync(method, queryParams, headers, body, cancellationToken).ConfigureAwait(false);
 
-        return routePath switch
+        return new WebhookHandleResult(404, JsonError($"Route '{path}' not found."));
+    }
+
+    private static string NormalizeRoute(string path)
+        => path.Length > 1 ? path.TrimEnd('/').ToLowerInvariant() : path.ToLowerInvariant();
+
+    private static IPNetwork ParseCidr(string raw)
+    {
+        var trimmed = raw.Trim();
+        if (IPNetwork.TryParse(trimmed, out var network))
+            return network;
+        if (IPAddress.TryParse(trimmed, out var singleIp))
+            return new IPNetwork(singleIp, singleIp.AddressFamily == AddressFamily.InterNetwork ? 32 : 128);
+        throw new ArgumentException($"Invalid CIDR or IP address in allowedCidrs: '{raw}'.");
+    }
+
+    private static bool IsRemoteIpAllowed(EndPoint? remoteEndPoint, List<IPNetwork> allowedCidrs)
+    {
+        if (remoteEndPoint is not IPEndPoint ipEndPoint)
+            return false;
+        var address = ipEndPoint.Address;
+        foreach (var network in allowedCidrs)
         {
-            "/webhooks/github" => await github.HandleInboundAsync(headers, body, cancellationToken).ConfigureAwait(false),
-            "/webhooks/slack" => await slack.HandleInboundAsync(headers, body, cancellationToken).ConfigureAwait(false),
-            "/webhooks/discord" => await discord.HandleInboundAsync(headers, body, cancellationToken).ConfigureAwait(false),
-            "/webhooks/feishu" or "/webhooks/lark" when feishu is not null => await feishu.HandleInboundAsync(headers, body, cancellationToken).ConfigureAwait(false),
-            "/webhooks/dingtalk" when dingtalk is not null => await dingtalk.HandleInboundAsync(headers, body, cancellationToken).ConfigureAwait(false),
-            "/webhooks/wecom" when wecom is not null => await wecom.HandleInboundAsync(headers, queryParams, body, cancellationToken).ConfigureAwait(false),
-            _ => new WebhookHandleResult(404, JsonError($"Route '{path}' not found.")),
-        };
+            if (network.Contains(address))
+                return true;
+            if (address.IsIPv4MappedToIPv6 && network.Contains(address.MapToIPv4()))
+                return true;
+        }
+        return false;
     }
 
     private static Dictionary<string, string> ParseQueryParams(string rawQuery)
@@ -413,8 +467,8 @@ public sealed class ChannelWebhookListener(
             var equals = pair.IndexOf('=');
             if (equals <= 0)
                 continue;
-            var key = Uri.UnescapeDataString(pair[..equals].Replace('+', ' '));
-            var value = Uri.UnescapeDataString(pair[(equals + 1)..].Replace('+', ' '));
+            var key = Uri.UnescapeDataString(pair[..equals]);
+            var value = Uri.UnescapeDataString(pair[(equals + 1)..]);
             queryParams[key] = value;
         }
         return queryParams;
@@ -453,6 +507,7 @@ public sealed class ChannelWebhookListener(
             200 => "OK",
             400 => "Bad Request",
             401 => "Unauthorized",
+            403 => "Forbidden",
             404 => "Not Found",
             405 => "Method Not Allowed",
             413 => "Payload Too Large",

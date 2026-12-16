@@ -21,24 +21,53 @@ public sealed class ChannelsAndAutomationTests
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
+    private static async Task<AgentProfile> CreateSuspendedAgentAsync(V050AgentRuntimeHarness harness, string name, string agentId)
+    {
+        var profile = await harness.Manager.CreateAsync(
+            new AgentProfileRegistration(
+                name,
+                AgentId: AgentId.Create(agentId),
+                Cwd: harness.WorkspaceDir,
+                Options: new AgentOptions("test-provider", "test-model")),
+            Ct);
+        Assert.Equal(AgentLifecycleState.Suspended, profile.State);
+        return profile;
+    }
+
+    private static async Task WaitForAgentEnvelopeAsync(V050AgentRuntimeHarness harness, AgentId agentId, Func<AgentEnvelope, bool> predicate)
+    {
+        await V050TestHelpers.WaitUntilAsync(() =>
+        {
+            var agent = harness.Agents.GetByAgent(agentId);
+            return agent is not null && agent.Session.SnapshotEvents()
+                .Select(ev => ev.Data)
+                .OfType<AgentEnvelopePayload>()
+                .Any(payload => predicate(payload.Envelope));
+        }, Ct, timeoutMs: 8000);
+    }
+
     [Fact]
     public async Task Channels_HttpWebhooksVerifySignaturesWakeSuspendedAgentsAndDeliverOutbound()
     {
-        using var home = new TempHome();
-        var ctx = home.CreateContext();
-        var directory = new TestAgentDirectoryStore(ctx);
-        var persistent = new TestPersistentAgentManager(ctx, directory);
-        var bus = new TestAgentMessageBus(ctx, persistent);
+        await using var server = await V050MockDeepSeekServer.StartAsync(body =>
+        {
+            if (body.Contains("deploy status?", StringComparison.Ordinal))
+                return V050TestHelpers.TextSse("Deploy v0.5.0 succeeded on all nodes.");
+            if (body.Contains("ping agent", StringComparison.Ordinal))
+                return V050TestHelpers.TextSse("Hello Discord!");
+            return V050TestHelpers.TextSse("Acknowledged.");
+        }, Ct);
 
-        var ciAgentId = AgentId.Create("agent-ci");
-        var slackAgentId = AgentId.Create("agent-slack");
-        var discordAgentId = AgentId.Create("agent-discord");
-        var watchdogAgentId = AgentId.Create("agent-watchdog");
-        foreach (var id in new[] { ciAgentId, slackAgentId, discordAgentId, watchdogAgentId })
-            await persistent.CreateAsync(new AgentProfileRegistration(id.Value, AgentId: id), Ct);
+        using var home = new TempHome();
+        using var harness = new V050AgentRuntimeHarness(home.Root, server.BaseUrl);
+
+        var ciAgentId = (await CreateSuspendedAgentAsync(harness, "CI Agent", "agent-ci")).AgentId;
+        var slackAgentId = (await CreateSuspendedAgentAsync(harness, "Slack Agent", "agent-slack")).AgentId;
+        var discordAgentId = (await CreateSuspendedAgentAsync(harness, "Discord Agent", "agent-discord")).AgentId;
+        var watchdogAgentId = (await CreateSuspendedAgentAsync(harness, "Watchdog Agent", "agent-watchdog")).AgentId;
 
         await using var outboundSink = new LoopbackWebhookCapture();
-        using var router = new ExternalChannelRouter(ctx);
+        await using var router = new ExternalChannelRouter(harness.Ctx);
         var githubAdapter = new WebhookChannelAdapter(router, () => new HttpClient());
         var slackAdapter = new SlackChannelAdapter(router, () => new HttpClient());
         var discordAdapter = new DiscordChannelAdapter(router, () => new HttpClient());
@@ -46,7 +75,7 @@ public sealed class ChannelsAndAutomationTests
         using var r2 = router.RegisterAdapter(slackAdapter);
         using var r3 = router.RegisterAdapter(discordAdapter);
 
-        await using var listener = new ChannelWebhookListener(githubAdapter, slackAdapter, discordAdapter);
+        await using var listener = new ChannelWebhookListener([githubAdapter, slackAdapter, discordAdapter]);
         var port = await listener.StartListenerAsync(0, cancellationToken: Ct);
         var baseUrl = $"http://127.0.0.1:{port}";
 
@@ -81,7 +110,7 @@ public sealed class ChannelsAndAutomationTests
             Assert.Equal(HttpStatusCode.Unauthorized, unsignedResp.StatusCode);
         }
 
-        // 2. GitHub: signed request wakes ciAgent + triggers watchdogAgent.
+        // 2. GitHub: signed request wakes suspended ciAgent + triggers watchdogAgent in real runtime.
         var ghSig = "sha256=" + V050TestHelpers.ComputeHmacHex("super-github-secret", ghBody);
         using (var ghReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/webhooks/github")
         {
@@ -95,10 +124,12 @@ public sealed class ChannelsAndAutomationTests
             Assert.Equal(HttpStatusCode.OK, ghResp.StatusCode);
         }
 
-        Assert.Contains(ciAgentId, persistent.WokenAgents);
-        Assert.Contains(watchdogAgentId, persistent.WokenAgents);
+        await WaitForAgentEnvelopeAsync(harness, ciAgentId, env => env.IdempotencyKey == "gh-bind:deliv-100");
+        await WaitForAgentEnvelopeAsync(harness, watchdogAgentId, env => env.IdempotencyKey == "trigger:ci-fail-trigger:deliv-100");
+        await harness.Agents.GetByAgent(ciAgentId)!.WhenIdle().WaitAsync(Ct);
+        await harness.Agents.GetByAgent(watchdogAgentId)!.WhenIdle().WaitAsync(Ct);
 
-        // 3. Slack: url_verification + signed event_callback + outbound HTTP reply.
+        // 3. Slack: url_verification + signed event_callback + real LLM turn -> outbound HTTP reply.
         var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
         var slackChallengeBody = """{"type":"url_verification","challenge":"challenge-xyz"}""";
         var slackChallengeSig = "v0=" + V050TestHelpers.ComputeHmacHex("super-slack-secret", $"v0:{ts}:{slackChallengeBody}");
@@ -111,8 +142,7 @@ public sealed class ChannelsAndAutomationTests
             challengeReq.Headers.Add("X-Slack-Signature", slackChallengeSig);
             var challengeResp = await http.SendAsync(challengeReq, Ct);
             Assert.Equal(HttpStatusCode.OK, challengeResp.StatusCode);
-            var challengeJson = await challengeResp.Content.ReadAsStringAsync(Ct);
-            Assert.Contains("challenge-xyz", challengeJson);
+            Assert.Contains("challenge-xyz", await challengeResp.Content.ReadAsStringAsync(Ct));
         }
 
         var slackEventBody = """{"type":"event_callback","event_id":"Ev001","event":{"type":"app_mention","user":"U777","text":"deploy status?","channel":"C12345","ts":"1700000.100"}}""";
@@ -128,32 +158,20 @@ public sealed class ChannelsAndAutomationTests
             Assert.Equal(HttpStatusCode.OK, eventResp.StatusCode);
         }
 
-        var slackEnvelope = bus.SentEnvelopes.First(e => e.TargetAgentId == slackAgentId);
-        Assert.Equal(PrincipalKind.ExternalChannel, slackEnvelope.Sender.Kind);
-        Assert.Equal(MessageTrustLevel.ExternalAgent, slackEnvelope.TrustLevel);
-        Assert.Contains(slackAgentId, persistent.WokenAgents);
-
-        // Agent completes turn -> ExternalChannelRouter automatically posts outbound Slack HTTP reply.
-        await bus.PublishEventAsync(new AgentRuntimeEvent(
-            "evt-slack-done",
-            slackAgentId,
-            null,
-            AgentRuntimeEventKind.TurnCompleted,
-            "Deploy is green",
-            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-            slackEnvelope.CorrelationId,
-            "Deploy v0.5.0 succeeded on all nodes."), Ct);
+        await WaitForAgentEnvelopeAsync(harness, slackAgentId, env =>
+            env.Sender.Kind == PrincipalKind.ExternalChannel
+            && env.TrustLevel == MessageTrustLevel.ExternalAgent
+            && env.Body == "deploy status?");
 
         (string Path, string? Authorization, string Body) slackOutbound = default;
-        await V050TestHelpers.WaitUntilAsync(() => outboundSink.Received.TryDequeue(out slackOutbound), Ct);
-        Assert.False(string.IsNullOrEmpty(slackOutbound.Path));
+        await V050TestHelpers.WaitUntilAsync(() => outboundSink.Received.TryDequeue(out slackOutbound), Ct, timeoutMs: 8000);
         Assert.Equal("/slack-post", slackOutbound.Path);
         Assert.Equal("Bearer xoxb-test-token", slackOutbound.Authorization);
         Assert.Contains("C12345", slackOutbound.Body);
         Assert.Contains("1700000.100", slackOutbound.Body);
         Assert.Contains("Deploy v0.5.0 succeeded on all nodes.", slackOutbound.Body);
 
-        // 4. Slack stale timestamp (>300s) rejected with 401.
+        // 4. Slack stale timestamp (>300s) rejected with 401; duplicate event_id deduplicated.
         var staleTs = DateTimeOffset.UtcNow.AddMinutes(-10).ToUnixTimeSeconds().ToString();
         var staleSig = "v0=" + V050TestHelpers.ComputeHmacHex("super-slack-secret", $"v0:{staleTs}:{slackEventBody}");
         using (var staleReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/webhooks/slack")
@@ -163,11 +181,9 @@ public sealed class ChannelsAndAutomationTests
         {
             staleReq.Headers.Add("X-Slack-Request-Timestamp", staleTs);
             staleReq.Headers.Add("X-Slack-Signature", staleSig);
-            var staleResp = await http.SendAsync(staleReq, Ct);
-            Assert.Equal(HttpStatusCode.Unauthorized, staleResp.StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await http.SendAsync(staleReq, Ct)).StatusCode);
         }
 
-        // Duplicate Slack event_id is deduplicated.
         var dupResult = await router.DispatchInboundAsync(new ChannelInboundMessage(
             "slack-bind",
             "slack",
@@ -179,7 +195,7 @@ public sealed class ChannelsAndAutomationTests
             DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()), Ct);
         Assert.Equal(AgentDeliveryStatus.Deduplicated, dupResult.Status);
 
-        // 5. Discord: authenticate before PING, require timestamp, reject X-Webhook-Token, support Ed25519 and HMAC-SHA256.
+        // 5. Discord: authenticate before PING, require timestamp, reject X-Webhook-Token, support Ed25519 & HMAC-SHA256.
         var (discordPub, discordPriv) = Ed25519.KeyPairFromSeed(Enumerable.Range(1, 32).Select(i => (byte)i).ToArray());
         router.SetSecret("discord-ed-ref", Convert.ToHexStringLower(discordPub));
         router.Bind(new ChannelBinding("discord-ed-bind", "discord", "D998", discordAgentId, SecretRef: "discord-ed-ref", OutboundUrl: outboundSink.UrlFor("/discord-post")));
@@ -211,8 +227,7 @@ public sealed class ChannelsAndAutomationTests
         })
         {
             staticTokenReq.Headers.Add("X-Webhook-Token", "super-discord-secret");
-            var staticTokenResp = await http.SendAsync(staticTokenReq, Ct);
-            Assert.Equal(HttpStatusCode.Unauthorized, staticTokenResp.StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await http.SendAsync(staticTokenReq, Ct)).StatusCode);
         }
 
         var discordBody = """{"id":"dmsg-1","channel_id":"D999","content":"ping agent","author":{"id":"du1","username":"bob"}}""";
@@ -223,19 +238,18 @@ public sealed class ChannelsAndAutomationTests
         })
         {
             missingTsReq.Headers.Add("X-Hub-Signature-256", discordHmacSig);
-            var missingTsResp = await http.SendAsync(missingTsReq, Ct);
-            Assert.Equal(HttpStatusCode.Unauthorized, missingTsResp.StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await http.SendAsync(missingTsReq, Ct)).StatusCode);
         }
 
-        using var discordReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/webhooks/discord")
+        using (var discordReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/webhooks/discord")
         {
             Content = new StringContent(discordBody, Encoding.UTF8, "application/json"),
-        };
-        discordReq.Headers.Add("X-Signature-Timestamp", discordTs);
-        discordReq.Headers.Add("X-Hub-Signature-256", discordHmacSig);
-        var discordResp = await http.SendAsync(discordReq, Ct);
-        Assert.Equal(HttpStatusCode.OK, discordResp.StatusCode);
-        Assert.Contains(discordAgentId, persistent.WokenAgents);
+        })
+        {
+            discordReq.Headers.Add("X-Signature-Timestamp", discordTs);
+            discordReq.Headers.Add("X-Hub-Signature-256", discordHmacSig);
+            Assert.Equal(HttpStatusCode.OK, (await http.SendAsync(discordReq, Ct)).StatusCode);
+        }
 
         var edMsgBody = """{"id":"dmsg-ed-1","channel_id":"D998","content":"ed25519 msg","author":{"id":"du2","username":"alice"}}""";
         var edMsgSig = Convert.ToHexStringLower(Ed25519.Sign(discordPriv, Encoding.UTF8.GetBytes(discordTs + edMsgBody)));
@@ -246,30 +260,19 @@ public sealed class ChannelsAndAutomationTests
         {
             edMsgReq.Headers.Add("X-Signature-Timestamp", discordTs);
             edMsgReq.Headers.Add("X-Signature-Ed25519", edMsgSig);
-            var edMsgResp = await http.SendAsync(edMsgReq, Ct);
-            Assert.Equal(HttpStatusCode.OK, edMsgResp.StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await http.SendAsync(edMsgReq, Ct)).StatusCode);
         }
 
-        var discordEnvelope = bus.SentEnvelopes.First(e => e.TargetAgentId == discordAgentId && e.Body == "ping agent");
-        await bus.PublishEventAsync(new AgentRuntimeEvent(
-            "evt-discord-done",
-            discordAgentId,
-            null,
-            AgentRuntimeEventKind.TurnCompleted,
-            "Pong",
-            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-            discordEnvelope.CorrelationId,
-            "Hello Discord!"), Ct);
-
         (string Path, string? Authorization, string Body) discordOutbound = default;
-        await V050TestHelpers.WaitUntilAsync(() => outboundSink.Received.TryDequeue(out discordOutbound), Ct);
-        Assert.False(string.IsNullOrEmpty(discordOutbound.Path));
+        await V050TestHelpers.WaitUntilAsync(() => outboundSink.Received.TryDequeue(out discordOutbound), Ct, timeoutMs: 8000);
         Assert.Equal("/discord-post", discordOutbound.Path);
         Assert.Contains("Hello Discord!", discordOutbound.Body);
 
-        // 6. AutomationTriggerEngine subscribes to TurnFailed runtime events and wakes bound agent.
-        await persistent.SuspendAsync(watchdogAgentId, Ct);
-        persistent.WokenAgents.Clear();
+        // 6. AutomationTriggerEngine subscribes to TurnFailed runtime events and wakes suspended real watchdog agent.
+        await harness.Agents.GetByAgent(discordAgentId)!.WhenIdle().WaitAsync(Ct);
+        await harness.Manager.SuspendAsync(watchdogAgentId, Ct);
+        Assert.Equal(AgentLifecycleState.Suspended, harness.Manager.Get(watchdogAgentId)!.State);
+
         router.AddTrigger(new AutomationTriggerRule(
             "agent-fail-trigger",
             "Wake watchdog on agent turn failure",
@@ -277,104 +280,121 @@ public sealed class ChannelsAndAutomationTests
             "turn.failed",
             watchdogAgentId,
             "Recover failed turn: {summary}"));
-        await bus.PublishEventAsync(new AgentRuntimeEvent(
+        await harness.Bus.PublishEventAsync(new AgentRuntimeEvent(
             "evt-turn-fail-1",
             discordAgentId,
             null,
             AgentRuntimeEventKind.TurnFailed,
             "Tool execution timed out",
             DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()), Ct);
-        await V050TestHelpers.WaitUntilAsync(() => persistent.WokenAgents.Contains(watchdogAgentId), Ct);
-        Assert.Contains(watchdogAgentId, persistent.WokenAgents);
+
+        await WaitForAgentEnvelopeAsync(harness, watchdogAgentId, env => env.Body.Contains("Tool execution timed out", StringComparison.Ordinal));
+        await harness.Agents.GetByAgent(watchdogAgentId)!.WhenIdle().WaitAsync(Ct);
     }
 
     [Fact]
     public async Task ToolsAndCommands_RegisterAndExecuteForChannels()
     {
         using var home = new TempHome();
-        var ctx = home.CreateContext();
-        _ = new SessionStore(ctx);
-        _ = new SystemPrompt(ctx, new SystemPromptConfig());
-        var tools = new ToolRuntime(ctx);
-        var commands = CommandsService.Register(ctx);
-        var agents = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
-        var directory = new TestAgentDirectoryStore(ctx);
-        var persistent = new TestPersistentAgentManager(ctx, directory);
-        _ = new TestAgentMessageBus(ctx, persistent);
+        using var harness = new V050AgentRuntimeHarness(home.Root);
+        var commands = CommandsService.Register(harness.Ctx);
 
-        var handle = await agents.Create(new CreateAgentOptions(SessionId.Create("main-session")), Ct);
-        using var ownership = handle.Dispose;
+        var callerHandle = await harness.Agents.Create(new CreateAgentOptions(SessionId.Create("main-session")), Ct);
+        using var callerOwnership = callerHandle.Dispose;
 
-        using var router = new ExternalChannelRouter(ctx);
+        await CreateSuspendedAgentAsync(harness, "Tools Agent", "agent-tools");
+
+        await using var router = new ExternalChannelRouter(harness.Ctx);
         var gh = new WebhookChannelAdapter(router, () => new HttpClient());
         var sl = new SlackChannelAdapter(router, () => new HttpClient());
         var dc = new DiscordChannelAdapter(router, () => new HttpClient());
-        using var listener = new ChannelWebhookListener(gh, sl, dc);
+        await using var listener = new ChannelWebhookListener([gh, sl, dc]);
 
-        using var channelToolsReg = ChannelTools.Apply(ctx, router);
-        using var channelCmdReg = ChannelCommands.Apply(ctx, router, listener);
+        using var channelToolsReg = ChannelTools.Apply(harness.Ctx, router);
+        using var channelCmdReg = ChannelCommands.Apply(harness.Ctx, router, listener);
 
         // Verify progressive disclosure on all 4 tools and absence of plaintext secret parameter on channel_bind.
         foreach (var toolName in new[] { ChannelTools.ChannelBindTool, ChannelTools.ChannelSendTool, ChannelTools.TriggerAddTool, ChannelTools.TriggerListTool })
         {
-            var toolDef = tools.Get(toolName);
+            var toolDef = harness.Tools.Get(toolName);
             Assert.NotNull(toolDef);
             Assert.Equal("channels", toolDef.Disclosure?.Group);
             Assert.False(toolDef.Disclosure?.DefaultVisible);
         }
-        var bindProperties = tools.Get(ChannelTools.ChannelBindTool)!.Parameters["properties"]!.AsObject();
+        var bindProperties = harness.Tools.Get(ChannelTools.ChannelBindTool)!.Parameters["properties"]!.AsObject();
         Assert.False(bindProperties.ContainsKey("secret"));
         Assert.True(bindProperties.ContainsKey("secret_ref"));
 
-        var bindResult = await tools.Execute(new ToolExecutionInput
+        // Unknown target_agent_id fails immediately with actionable error rather than waiting until inbound webhook arrival.
+        var badBindResult = await harness.Tools.Execute(new ToolExecutionInput
+        {
+            CallId = ToolCallId.Create("c-bind-missing"),
+            Name = ChannelTools.ChannelBindTool,
+            Arguments = JsonDocument.Parse("""{"action":"bind","binding_id":"bad-bind","adapter_kind":"github","channel_key":"org/repo","target_agent_id":"missing-agent"}""").RootElement,
+            Agent = callerHandle.Agent,
+            Signal = Ct,
+        });
+        var badBindErr = Assert.IsType<ToolExecutionResult.Failure>(badBindResult);
+        Assert.Contains("missing-agent", badBindErr.Error.Message, StringComparison.Ordinal);
+
+        var badTriggerResult = await harness.Tools.Execute(new ToolExecutionInput
+        {
+            CallId = ToolCallId.Create("c-trg-missing"),
+            Name = ChannelTools.TriggerAddTool,
+            Arguments = JsonDocument.Parse("""{"name":"Bad","source_kind":"github","event_pattern":"push","target_agent_id":"missing-agent","prompt_template":"{summary}"}""").RootElement,
+            Agent = callerHandle.Agent,
+            Signal = Ct,
+        });
+        var badTriggerErr = Assert.IsType<ToolExecutionResult.Failure>(badTriggerResult);
+        Assert.Contains("missing-agent", badTriggerErr.Error.Message, StringComparison.Ordinal);
+
+        var bindResult = await harness.Tools.Execute(new ToolExecutionInput
         {
             CallId = ToolCallId.Create("c-bind"),
             Name = ChannelTools.ChannelBindTool,
             Arguments = JsonDocument.Parse("""{"action":"bind","binding_id":"tool-bind","adapter_kind":"github","channel_key":"org/tool-repo","target_agent_id":"agent-tools","secret_ref":"gh-tool-ref"}""").RootElement,
-            Agent = handle.Agent,
+            Agent = callerHandle.Agent,
             Signal = Ct,
         });
         Assert.IsType<ToolExecutionResult.Success>(bindResult);
         Assert.Equal("gh-tool-ref", Assert.Single(router.ListBindings()).SecretRef);
 
-        var triggerAddResult = await tools.Execute(new ToolExecutionInput
+        var triggerAddResult = await harness.Tools.Execute(new ToolExecutionInput
         {
             CallId = ToolCallId.Create("c-trigger-add"),
             Name = ChannelTools.TriggerAddTool,
             Arguments = JsonDocument.Parse("""{"rule_id":"tool-trg","name":"Tool Trigger","source_kind":"github","event_pattern":"push","target_agent_id":"agent-tools","prompt_template":"Handle {event}: {summary}"}""").RootElement,
-            Agent = handle.Agent,
+            Agent = callerHandle.Agent,
             Signal = Ct,
         });
         Assert.IsType<ToolExecutionResult.Success>(triggerAddResult);
 
-        var triggerListResult = await tools.Execute(new ToolExecutionInput
+        var triggerListResult = await harness.Tools.Execute(new ToolExecutionInput
         {
             CallId = ToolCallId.Create("c-trigger-list"),
             Name = ChannelTools.TriggerListTool,
             Arguments = JsonDocument.Parse("""{"source_kind":"github"}""").RootElement,
-            Agent = handle.Agent,
+            Agent = callerHandle.Agent,
             Signal = Ct,
         });
         var triggerListSuccess = Assert.IsType<ToolExecutionResult.Success>(triggerListResult);
         Assert.Single(triggerListSuccess.Value.GetProperty("triggers").EnumerateArray());
 
-        var channelListCmd = await commands.Execute(handle.Agent, "/channel list", Ct);
+        var channelListCmd = await commands.Execute(callerHandle.Agent, "/channel list", Ct);
         Assert.NotNull(channelListCmd);
         var channelListSuccess = Assert.IsType<CommandResult.Success>(channelListCmd.Result);
         Assert.Contains("tool-bind", channelListSuccess.Text);
 
-        var channelCmd = await commands.Execute(handle.Agent, "/channel listener status", Ct);
+        var channelCmd = await commands.Execute(callerHandle.Agent, "/channel listener status", Ct);
         Assert.NotNull(channelCmd);
         Assert.IsType<CommandResult.Success>(channelCmd.Result);
 
-        // Also verify plugin entrypoint, ConfigType == ChannelsPluginConfig, and all 6 registered adapters.
-        using var pluginHome = new TempHome();
-        var pluginCtx = pluginHome.CreateContext();
-        _ = new SessionStore(pluginCtx);
-        _ = new SystemPrompt(pluginCtx, new SystemPromptConfig());
-        _ = new ToolRuntime(pluginCtx);
-        _ = CommandsService.Register(pluginCtx);
+        // Verify plugin entrypoint, ConfigType == ChannelsPluginConfig, non-string secret warning, ListenPrefix checks, and all 6 adapters.
+        var bareCtx = new Context();
+        _ = new SessionStore(bareCtx);
+        _ = new SystemPrompt(bareCtx, new SystemPromptConfig());
+        _ = new ToolRuntime(bareCtx);
+        _ = CommandsService.Register(bareCtx);
         var channelsPlugin = new Dsh.Channels.Plugin("@deepseek-ai/dsh-channels");
         Assert.Equal(typeof(ChannelsPluginConfig), ((IDshPlugin)channelsPlugin).ConfigType);
         var bindWarnings = new List<string>();
@@ -383,69 +403,104 @@ public sealed class ChannelsAndAutomationTests
             new Dictionary<string, object?>
             {
                 ["listenHost"] = "127.0.0.1",
-                ["secrets"] = new Dictionary<string, object?> { ["feishu-ref"] = "fs-secret" },
-                ["feishuBotToken"] = "fs-bot",
-                ["dingTalkBotToken"] = "dt-bot",
+                ["allowedCidrs"] = new List<object?> { "127.0.0.0/8" },
+                ["secrets"] = new Dictionary<string, object?>
+                {
+                    ["feishu-ref"] = "fs-secret",
+                    ["nested-bad"] = new Dictionary<string, object?> { ["encryptKey"] = "nested" },
+                },
                 ["weComWebhookKey"] = "wc-key",
             },
             bindWarnings.Add);
         Assert.Empty(bindWarnings);
 
-        var applied = await channelsPlugin.ApplyAsync(pluginCtx, boundConfig, Ct);
+        var applied = await channelsPlugin.ApplyAsync(bareCtx, boundConfig, Ct);
         await using var appliedDisposable = Assert.IsAssignableFrom<IAsyncDisposable>(applied);
-        var pluginRouter = pluginCtx.Get<IExternalChannelRouter>(IExternalChannelRouter.ServiceName, false);
+        var pluginRouter = bareCtx.Get<IExternalChannelRouter>(IExternalChannelRouter.ServiceName, false);
         Assert.NotNull(pluginRouter);
         Assert.Equal(["dingtalk", "discord", "feishu", "github", "slack", "wecom"], pluginRouter.ListAdapterKinds());
         Assert.Equal(["feishu-ref"], pluginRouter.ListSecretRefs());
-        Assert.NotNull(pluginCtx.Get<ChannelWebhookListener>("channelWebhookListener", false));
+        Assert.NotNull(bareCtx.Get<ChannelWebhookListener>("channelWebhookListener", false));
+        Assert.Contains(bareCtx.Root.Logger.Buffer, msg => msg.Text.Contains("nested-bad", StringComparison.Ordinal) && msg.Text.Contains("expected a string", StringComparison.Ordinal));
+        Assert.Contains(bareCtx.Root.Logger.Buffer, msg => msg.Text.Contains("Channel persistence is disabled", StringComparison.Ordinal));
+
+        // ListenPrefix rejects non-http schemes and non-root paths.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => channelsPlugin.ApplyAsync(
+            new Context(),
+            new ChannelsPluginConfig { ListenPrefix = "https://0.0.0.0:8443" },
+            Ct));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => channelsPlugin.ApplyAsync(
+            new Context(),
+            new ChannelsPluginConfig { ListenPrefix = "http://127.0.0.1:8080/hooks" },
+            Ct));
+
+        // Missing IAgentMessageBus diagnostic is actionable.
+        using var noBusRouter = new ExternalChannelRouter(new Context());
+        noBusRouter.Bind(new ChannelBinding("no-bus-b", "github", "org/repo", AgentId.Create("agent-x")));
+        var noBusResult = await noBusRouter.DispatchInboundAsync(new ChannelInboundMessage("no-bus-b", "github", "org/repo", "d1", "u", "u", "hi", 1000), Ct);
+        Assert.Equal(AgentDeliveryStatus.Rejected, noBusResult.Status);
+        Assert.Contains("AgentMessageBus", noBusResult.Reason, StringComparison.Ordinal);
     }
 
     [Fact]
-    public async Task WebhookListener_RequiresAuthForNonLoopbackEnforcesTokenAndRejectsOversizedBody()
+    public async Task WebhookListener_RequiresAuthForNonLoopbackEnforcesTokenCidrAndBodyLimit()
     {
         using var home = new TempHome();
         var ctx = home.CreateContext();
-        var directory = new TestAgentDirectoryStore(ctx);
-        var persistent = new TestPersistentAgentManager(ctx, directory);
-        _ = new TestAgentMessageBus(ctx, persistent);
-        using var router = new ExternalChannelRouter(ctx);
+        await using var router = new ExternalChannelRouter(ctx);
         var github = new WebhookChannelAdapter(router, () => new HttpClient());
         var slack = new SlackChannelAdapter(router, () => new HttpClient());
         var discord = new DiscordChannelAdapter(router, () => new HttpClient());
+        IWebhookInboundAdapter[] adapters = [github, slack, discord];
 
-        await using var unauthedListener = new ChannelWebhookListener(github, slack, discord);
+        await using var unauthedListener = new ChannelWebhookListener(adapters);
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             unauthedListener.StartListenerAsync(0, "0.0.0.0", Ct));
 
-        await using var listener = new ChannelWebhookListener(github, slack, discord, authToken: "secret-webhook-token");
+        // allowedCidrs-only listener accepts loopback CIDR and denies non-matching CIDR cleanly with 403.
+        await using var allowLoopbackCidr = new ChannelWebhookListener(adapters, allowedCidrs: ["127.0.0.0/8", "::1/128"]);
+        await allowLoopbackCidr.StartListenerAsync(0, "0.0.0.0", Ct);
+        using (var cidrHttp = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{allowLoopbackCidr.Port}") })
+            Assert.Equal(HttpStatusCode.OK, (await cidrHttp.GetAsync("/health", Ct)).StatusCode);
+
+        await using var denyLoopbackCidr = new ChannelWebhookListener(adapters, allowedCidrs: ["10.0.0.0/8"]);
+        await denyLoopbackCidr.StartListenerAsync(0, "127.0.0.1", Ct);
+        using (var denyHttp = new HttpClient { BaseAddress = denyLoopbackCidr.BaseUri })
+            Assert.Equal(HttpStatusCode.Forbidden, (await denyHttp.GetAsync("/health", Ct)).StatusCode);
+
+        // Default maxBodyBytes is 25 MB (GitHub push support) while configurable limit enforces 413 cleanly.
+        Assert.Equal(25 * 1024 * 1024, ChannelWebhookListener.DefaultMaxBodyBytes);
+        await using var listener = new ChannelWebhookListener(adapters, authToken: "secret-webhook-token", maxBodyBytes: 64 * 1024);
         var port = await listener.StartListenerAsync(0, "127.0.0.1", Ct);
         Assert.True(port > 0);
 
         using var http = new HttpClient { BaseAddress = listener.BaseUri };
-        var missingAuth = await http.GetAsync("/health", Ct);
-        Assert.Equal(HttpStatusCode.Unauthorized, missingAuth.StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await http.GetAsync("/health", Ct)).StatusCode);
 
-        using var wrongReq = new HttpRequestMessage(HttpMethod.Get, "/health");
-        wrongReq.Headers.TryAddWithoutValidation("Authorization", "Bearer wrong-token");
-        var wrongAuth = await http.SendAsync(wrongReq, Ct);
-        Assert.Equal(HttpStatusCode.Unauthorized, wrongAuth.StatusCode);
+        using (var wrongReq = new HttpRequestMessage(HttpMethod.Get, "/health"))
+        {
+            wrongReq.Headers.TryAddWithoutValidation("Authorization", "Bearer wrong-token");
+            Assert.Equal(HttpStatusCode.Unauthorized, (await http.SendAsync(wrongReq, Ct)).StatusCode);
+        }
 
-        using var bearerReq = new HttpRequestMessage(HttpMethod.Get, "/health");
-        bearerReq.Headers.TryAddWithoutValidation("Authorization", "Bearer secret-webhook-token");
-        var bearerOk = await http.SendAsync(bearerReq, Ct);
-        Assert.Equal(HttpStatusCode.OK, bearerOk.StatusCode);
+        using (var bearerReq = new HttpRequestMessage(HttpMethod.Get, "/health"))
+        {
+            bearerReq.Headers.TryAddWithoutValidation("Authorization", "Bearer secret-webhook-token");
+            Assert.Equal(HttpStatusCode.OK, (await http.SendAsync(bearerReq, Ct)).StatusCode);
+        }
 
-        using var headerReq = new HttpRequestMessage(HttpMethod.Get, "/health");
-        headerReq.Headers.TryAddWithoutValidation("X-Webhook-Auth", "secret-webhook-token");
-        var headerOk = await http.SendAsync(headerReq, Ct);
-        Assert.Equal(HttpStatusCode.OK, headerOk.StatusCode);
+        using (var headerReq = new HttpRequestMessage(HttpMethod.Get, "/health"))
+        {
+            headerReq.Headers.TryAddWithoutValidation("X-Webhook-Auth", "secret-webhook-token");
+            Assert.Equal(HttpStatusCode.OK, (await http.SendAsync(headerReq, Ct)).StatusCode);
+        }
 
         using var tcp = new TcpClient();
         await tcp.ConnectAsync(IPAddress.Loopback, port, Ct);
         await using (var tcpStream = tcp.GetStream())
         {
             var rawHead = Encoding.ASCII.GetBytes(
-                $"POST /webhooks/github HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer secret-webhook-token\r\nContent-Length: {(2 * 1024 * 1024) + 64}\r\n\r\n");
+                $"POST /webhooks/github HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer secret-webhook-token\r\nContent-Length: {(64 * 1024) + 128}\r\n\r\n");
             await tcpStream.WriteAsync(rawHead, Ct);
             await tcpStream.FlushAsync(Ct);
             using var responseReader = new StreamReader(tcpStream, Encoding.ASCII);
@@ -459,19 +514,16 @@ public sealed class ChannelsAndAutomationTests
     }
 
     [Fact]
-    public async Task GitHubAndDiscordAdapters_ValidateHeadersSchemaTimestampAndDeterministicDedup()
+    public async Task GitHubAndDiscordAdapters_ValidateHeadersSchemaTimestampInteractionsAndDedup()
     {
+        await using var server = await V050MockDeepSeekServer.StartAsync(_ => V050TestHelpers.TextSse("Done"), Ct);
         using var home = new TempHome();
+        using var harness = new V050AgentRuntimeHarness(home.Root, server.BaseUrl);
         var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
-        var ctx = home.CreateContext();
-        var directory = new TestAgentDirectoryStore(ctx);
-        var persistent = new TestPersistentAgentManager(ctx, directory);
-        _ = new TestAgentMessageBus(ctx, persistent);
-        using var router = new ExternalChannelRouter(ctx, clock);
+        await using var router = new ExternalChannelRouter(harness.Ctx, clock);
         await using var outboundSink = new LoopbackWebhookCapture();
 
-        var agentId = AgentId.Create("agent-adapters");
-        await persistent.CreateAsync(new AgentProfileRegistration(agentId.Value, AgentId: agentId), Ct);
+        var agentId = (await CreateSuspendedAgentAsync(harness, "Adapter Agent", "agent-adapters")).AgentId;
 
         var github = new WebhookChannelAdapter(router, () => new HttpClient());
         var discord = new DiscordChannelAdapter(router, () => new HttpClient());
@@ -532,7 +584,20 @@ public sealed class ChannelsAndAutomationTests
         Assert.Equal(200, firstDiscord.StatusCode);
         var replayDiscord = await discord.HandleInboundAsync(freshHeaders, dcPayload, Ct);
         Assert.Equal(200, replayDiscord.StatusCode);
-        Assert.Contains(nameof(AgentDeliveryStatus.Deduplicated), replayDiscord.JsonBody);
+        Assert.Contains(nameof(AgentDeliveryStatus.Deduplicated), replayDiscord.Body);
+
+        // Discord interaction (type == 2) responds with deferred type == 5 ACK while dispatching slash command inbound.
+        var slashPayload = Encoding.UTF8.GetBytes("""{"id":"int-2","type":2,"channel_id":"chan-1","data":{"name":"ask","options":[{"name":"topic","value":"ci"}]},"member":{"user":{"id":"du-int","username":"carol"}}}""");
+        var slashHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["x-hub-signature-256"] = "sha256=" + V050TestHelpers.ComputeHmacHex("dc-secret-val", Encoding.UTF8.GetString(slashPayload)),
+            ["x-signature-timestamp"] = clock.GetUtcNow().ToUnixTimeSeconds().ToString(),
+        };
+        var slashResult = await discord.HandleInboundAsync(slashHeaders, slashPayload, Ct);
+        Assert.Equal(200, slashResult.StatusCode);
+        Assert.Contains("\"type\":5", slashResult.Body);
+        await WaitForAgentEnvelopeAsync(harness, agentId, env => env.Body == "/ask topic=ci");
+        await harness.Agents.GetByAgent(agentId)!.WhenIdle().WaitAsync(Ct);
     }
 
     [Fact]
@@ -540,18 +605,16 @@ public sealed class ChannelsAndAutomationTests
     {
         using var home = new TempHome();
         var ctx = home.CreateContext();
-        var directory = new TestAgentDirectoryStore(ctx);
-        var persistent = new TestPersistentAgentManager(ctx, directory);
-        var bus = new TestAgentMessageBus(ctx, persistent);
-        using var router = new ExternalChannelRouter(ctx);
+        var bus = new FaultInjectingMessageBus(ctx);
+        await using var router = new ExternalChannelRouter(ctx);
 
-        var watchdog = await persistent.CreateAsync(new AgentProfileRegistration("overflow-watchdog"), Ct);
+        var watchdog = AgentId.Create("overflow-watchdog");
         router.AddTrigger(new AutomationTriggerRule(
             "overflow-rule",
             "Overflow trigger",
             "agent",
             "turn.failed",
-            watchdog.AgentId,
+            watchdog,
             "{summary}"));
 
         var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -562,7 +625,7 @@ public sealed class ChannelsAndAutomationTests
             return releaseWorker.Task;
         };
 
-        using var engine = new AutomationTriggerEngine(ctx, router);
+        await using var engine = new AutomationTriggerEngine(ctx, router);
         engine.EnsureSubscribed(bus);
 
         var sourceAgent = AgentId.Create("overflow-source");
@@ -596,20 +659,24 @@ public sealed class ChannelsAndAutomationTests
     [Fact]
     public async Task F13_F23_F24_F25_F34_ChannelsRouterAdaptersAndIpv6Listener_WorkEndToEnd()
     {
+        await using var server = await V050MockDeepSeekServer.StartAsync(body =>
+        {
+            var q1Idx = body.LastIndexOf("q1", StringComparison.Ordinal);
+            var q2Idx = body.LastIndexOf("q2", StringComparison.Ordinal);
+            if (q2Idx > q1Idx)
+                return V050TestHelpers.TextSse("reply 2");
+            if (q1Idx >= 0)
+                return V050TestHelpers.TextSse("reply 1");
+            return V050TestHelpers.TextSse("ok");
+        }, Ct);
+
         using var home = new TempHome();
-        var ctx = home.CreateContext();
-        var directory = new TestAgentDirectoryStore(ctx);
-        var persistent = new TestPersistentAgentManager(ctx, directory);
-        var bus = new TestAgentMessageBus(ctx, persistent);
+        using var harness = new V050AgentRuntimeHarness(home.Root, server.BaseUrl);
+        var agentA = (await CreateSuspendedAgentAsync(harness, "Agent A", "agent-a")).AgentId;
+        var agentB = (await CreateSuspendedAgentAsync(harness, "Agent B", "agent-b")).AgentId;
+        var agentWatch = (await CreateSuspendedAgentAsync(harness, "Agent Watch", "agent-watch")).AgentId;
 
-        var agentA = AgentId.Create("agent-a");
-        var agentB = AgentId.Create("agent-b");
-        var agentWatch = AgentId.Create("agent-watch");
-        await persistent.CreateAsync(new AgentProfileRegistration("A", AgentId: agentA), Ct);
-        await persistent.CreateAsync(new AgentProfileRegistration("B", AgentId: agentB), Ct);
-        await persistent.CreateAsync(new AgentProfileRegistration("Watch", AgentId: agentWatch), Ct);
-
-        using var router = new ExternalChannelRouter(ctx);
+        await using var router = new ExternalChannelRouter(harness.Ctx);
         var outboundPosts = new ConcurrentQueue<ChannelOutboundMessage>();
         var githubAdapter = new WebhookChannelAdapter(router, () => new HttpClient());
         var slackAdapter = new SlackChannelAdapter(router, () => new HttpClient());
@@ -657,62 +724,55 @@ public sealed class ChannelsAndAutomationTests
         };
         var firstGh = await githubAdapter.HandleInboundAsync(ghHeaders, Encoding.UTF8.GetBytes(ghBody), Ct);
         Assert.Equal(200, firstGh.StatusCode);
-        Assert.Contains("\"triggersFired\":1", firstGh.JsonBody, StringComparison.Ordinal);
+        Assert.Contains("\"triggersFired\":1", firstGh.Body, StringComparison.Ordinal);
 
-        var triggerEnvelope = bus.SentEnvelopes.Last(e => e.TargetAgentId == agentWatch);
-        Assert.Equal("trigger:trig-gh:deliv-f23", triggerEnvelope.IdempotencyKey);
-
-        var countBeforeRetry = bus.SentEnvelopes.Count;
+        await WaitForAgentEnvelopeAsync(harness, agentWatch, env => env.IdempotencyKey == "trigger:trig-gh:deliv-f23");
         var retryGh = await githubAdapter.HandleInboundAsync(ghHeaders, Encoding.UTF8.GetBytes(ghBody), Ct);
         Assert.Equal(200, retryGh.StatusCode);
-        Assert.Contains("\"status\":\"Deduplicated\"", retryGh.JsonBody, StringComparison.Ordinal);
-        Assert.Contains("\"triggersFired\":0", retryGh.JsonBody, StringComparison.Ordinal);
-        Assert.Equal(countBeforeRetry, bus.SentEnvelopes.Count);
+        Assert.Contains("\"status\":\"Deduplicated\"", retryGh.Body, StringComparison.Ordinal);
+        Assert.Contains("\"triggersFired\":0", retryGh.Body, StringComparison.Ordinal);
 
-        // Cancelled/rejected bus delivery must not persist dedup, allowing legitimate retry.
-        bus.NextException = new OperationCanceledException("simulated cancel");
-        await Assert.ThrowsAsync<OperationCanceledException>(() =>
-            router.DispatchInboundAsync(new ChannelInboundMessage("slack-a", "slack", "C_A", "EvRetry1", "U1", "U1", "first try", 1000, "thread-f24"), Ct));
-        bus.NextStatus = AgentDeliveryStatus.Rejected;
-        var rejectedAttempt = await router.DispatchInboundAsync(
-            new ChannelInboundMessage("slack-a", "slack", "C_A", "EvRetry1", "U1", "U1", "second try", 1000, "thread-f24"),
-            Ct);
-        Assert.Equal(AgentDeliveryStatus.Rejected, rejectedAttempt.Status);
-        bus.NextStatus = null;
+        // Two messages in the same Slack thread each get their own automatic real turn reply.
+        await router.DispatchInboundAsync(new ChannelInboundMessage("slack-a", "slack", "C_A", "EvThread1", "U1", "U1", "q1", 1000, "1700.77"), Ct);
+        await router.DispatchInboundAsync(new ChannelInboundMessage("slack-a", "slack", "C_A", "EvThread2", "U1", "U1", "q2", 1000, "1700.77"), Ct);
 
-        var acceptedRetry = await router.DispatchInboundAsync(
-            new ChannelInboundMessage("slack-a", "slack", "C_A", "EvRetry1", "U1", "U1", "third try", 1000, "thread-f24"),
-            Ct);
-        Assert.Equal(AgentDeliveryStatus.DeliveredLive, acceptedRetry.Status);
-
-        var dupAfterAccept = await router.DispatchInboundAsync(
-            new ChannelInboundMessage("slack-a", "slack", "C_A", "EvRetry1", "U1", "U1", "fourth try", 1000, "thread-f24"),
-            Ct);
-        Assert.Equal(AgentDeliveryStatus.Deduplicated, dupAfterAccept.Status);
-
-        // Two distinct messages in the same Slack thread each get their own automatic reply.
-        var msg1 = await router.DispatchInboundAsync(
-            new ChannelInboundMessage("slack-a", "slack", "C_A", "EvThread1", "U1", "U1", "q1", 1000, "1700.77"),
-            Ct);
-        var msg2 = await router.DispatchInboundAsync(
-            new ChannelInboundMessage("slack-a", "slack", "C_A", "EvThread2", "U1", "U1", "q2", 1000, "1700.77"),
-            Ct);
-        var env1 = bus.SentEnvelopes.Last(e => e.EnvelopeId == msg1.EnvelopeId);
-        var env2 = bus.SentEnvelopes.Last(e => e.EnvelopeId == msg2.EnvelopeId);
-        Assert.NotEqual(env1.CorrelationId, env2.CorrelationId);
-
-        await bus.PublishEventAsync(new AgentRuntimeEvent("e1", agentA, null, AgentRuntimeEventKind.TurnCompleted, "d1", 1001, env1.CorrelationId, "reply 1"), Ct);
-        await bus.PublishEventAsync(new AgentRuntimeEvent("e2", agentA, null, AgentRuntimeEventKind.TurnCompleted, "d2", 1002, env2.CorrelationId, "reply 2"), Ct);
-
-        await V050TestHelpers.WaitUntilAsync(() => outboundPosts.Count >= 2, Ct);
+        await V050TestHelpers.WaitUntilAsync(() => outboundPosts.Count >= 2, Ct, timeoutMs: 8000);
         Assert.Equal(2, outboundPosts.Count);
         Assert.Contains(outboundPosts, item => item.Body == "reply 1" && item.ThreadId == "1700.77");
         Assert.Contains(outboundPosts, item => item.Body == "reply 2" && item.ThreadId == "1700.77");
 
+        await harness.Agents.GetByAgent(agentA)!.WhenIdle().WaitAsync(Ct);
+        await harness.Agents.GetByAgent(agentWatch)!.WhenIdle().WaitAsync(Ct);
+
+        // Cancelled/rejected bus delivery must not persist dedup, allowing legitimate retry (isolated fault-injection bus).
+        using var faultHome = new TempHome();
+        var faultCtx = faultHome.CreateContext();
+        var faultBus = new FaultInjectingMessageBus(faultCtx);
+        await using var faultRouter = new ExternalChannelRouter(faultCtx);
+        faultRouter.Bind(new ChannelBinding("slack-a", "slack", "C_A", AgentId.Create("fault-agent")));
+
+        faultBus.NextException = new OperationCanceledException("simulated cancel");
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            faultRouter.DispatchInboundAsync(new ChannelInboundMessage("slack-a", "slack", "C_A", "EvRetry1", "U1", "U1", "first try", 1000, "thread-f24"), Ct));
+        faultBus.NextStatus = AgentDeliveryStatus.Rejected;
+        var rejectedAttempt = await faultRouter.DispatchInboundAsync(
+            new ChannelInboundMessage("slack-a", "slack", "C_A", "EvRetry1", "U1", "U1", "second try", 1000, "thread-f24"),
+            Ct);
+        Assert.Equal(AgentDeliveryStatus.Rejected, rejectedAttempt.Status);
+        faultBus.NextStatus = null;
+        var acceptedRetry = await faultRouter.DispatchInboundAsync(
+            new ChannelInboundMessage("slack-a", "slack", "C_A", "EvRetry1", "U1", "U1", "third try", 1000, "thread-f24"),
+            Ct);
+        Assert.Equal(AgentDeliveryStatus.WokeAndDelivered, acceptedRetry.Status);
+        var dupAfterAccept = await faultRouter.DispatchInboundAsync(
+            new ChannelInboundMessage("slack-a", "slack", "C_A", "EvRetry1", "U1", "U1", "fourth try", 1000, "thread-f24"),
+            Ct);
+        Assert.Equal(AgentDeliveryStatus.Deduplicated, dupAfterAccept.Status);
+
         // IPv6 listener constructs valid bracketed BaseUri and serves /health.
         if (Socket.OSSupportsIPv6)
         {
-            await using var listener = new ChannelWebhookListener(githubAdapter, slackAdapter, discordAdapter);
+            await using var listener = new ChannelWebhookListener([githubAdapter, slackAdapter, discordAdapter]);
             var v6Port = await listener.StartListenerAsync(0, "::1", Ct);
             Assert.True(v6Port > 0);
             Assert.True(listener.IsListening);
@@ -726,10 +786,43 @@ public sealed class ChannelsAndAutomationTests
     [Fact]
     public async Task R2_F7_ChannelReplySafety_DropsStalePendingOnRebindDisableUnbindAndRequiresConcreteSlackChannel()
     {
+        var holdEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseHold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var activeHoldTag = new string?[1];
+        await using var server = await V050MockDeepSeekServer.StartAsync(body =>
+        {
+            var tag = Volatile.Read(ref activeHoldTag[0]);
+            if (tag is not null
+                && body.Contains($"hold-{tag}", StringComparison.Ordinal)
+                && !body.Contains($"held-{tag}", StringComparison.Ordinal))
+            {
+                return V050TestHelpers.ToolCallSse($"call-{tag}", "hold_turn", $$"""{"tag":"{{tag}}"}""");
+            }
+            if (tag is not null && body.Contains($"held-{tag}", StringComparison.Ordinal))
+                return V050TestHelpers.TextSse("suppressed stale reply");
+            return V050TestHelpers.TextSse("reply concrete");
+        }, Ct);
+
         using var home = new TempHome();
-        var ctx = home.CreateContext();
-        var bus = new TestAgentMessageBus(ctx);
-        using var router = new ExternalChannelRouter(ctx);
+        using var harness = new V050AgentRuntimeHarness(home.Root, server.BaseUrl);
+        harness.Track(harness.Tools.Register(new ToolDefinition
+        {
+            Name = "hold_turn",
+            Description = "Pauses the current turn while test mutates binding state.",
+            Parameters = AgentToolSchema.ObjectSchema(["tag"], new JsonObject { ["tag"] = AgentToolSchema.Prop("string") }),
+            Output = AgentToolSchema.ObjectOutput(value => value.TryGetProperty("status", out var s) ? s.GetString() ?? "held" : "held"),
+            Execute = async (args, exec) =>
+            {
+                var tag = AgentToolSchema.RequireString(args, "tag");
+                holdEntered.TrySetResult();
+                await releaseHold.Task.WaitAsync(exec.Signal).ConfigureAwait(false);
+                return new JsonObject { ["status"] = $"held-{tag}" };
+            },
+        }));
+
+        var agentA = (await CreateSuspendedAgentAsync(harness, "Agent A", "agent-a")).AgentId;
+        var agentB = (await CreateSuspendedAgentAsync(harness, "Agent B", "agent-b")).AgentId;
+        await using var router = new ExternalChannelRouter(harness.Ctx);
 
         var posted = new ConcurrentQueue<(string ChannelKey, ChannelOutboundMessage Message)>();
         HttpClient CreateHttpClient() => new(new StubHttpHandler(async req =>
@@ -744,50 +837,58 @@ public sealed class ChannelsAndAutomationTests
 
         var slackAdapter = new SlackChannelAdapter(router, CreateHttpClient);
         using var reg = router.RegisterAdapter(slackAdapter);
-        var agentA = AgentId.Create("agent-a");
-        var agentB = AgentId.Create("agent-b");
 
         // Wildcard Slack binding routes reply to the concrete inbound ChannelKey.
         router.Bind(new ChannelBinding("slack-wild", "slack", "*", agentA, OutboundUrl: "https://slack.example.invalid/post"));
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             router.SendOutboundAsync(new ChannelOutboundMessage("slack-wild", "direct wildcard"), Ct));
 
-        var d1 = await router.DispatchInboundAsync(
-            new ChannelInboundMessage("slack-wild", "slack", "C_CONCRETE", "m1", "u1", "U1", "hello", 1000, "t1"), Ct);
-        var corr1 = bus.SentEnvelopes.Last(e => e.EnvelopeId == d1.EnvelopeId).CorrelationId!;
-        await bus.PublishEventAsync(new AgentRuntimeEvent("e1", agentA, null, AgentRuntimeEventKind.TurnCompleted, "d", 1001, corr1, "reply concrete"), Ct);
-        await V050TestHelpers.WaitUntilAsync(() => !posted.IsEmpty, Ct);
+        Volatile.Write(ref activeHoldTag[0], null);
+        await router.DispatchInboundAsync(
+            new ChannelInboundMessage("slack-wild", "slack", "C_CONCRETE", "m1", "u1", "U1", "first concrete", 1000, "t1"), Ct);
+        await V050TestHelpers.WaitUntilAsync(() => !posted.IsEmpty, Ct, timeoutMs: 8000);
         Assert.Single(posted);
         Assert.Equal("C_CONCRETE", posted.TryDequeue(out var firstPost) ? firstPost.ChannelKey : null);
+        await harness.Agents.GetByAgent(agentA)!.WhenIdle().WaitAsync(Ct);
 
-        // Rebinding drops prior pending reply routes.
-        var d2 = await router.DispatchInboundAsync(
-            new ChannelInboundMessage("slack-wild", "slack", "C_OLD", "m2", "u1", "U1", "hello 2", 1002, "t2"), Ct);
-        var corr2 = bus.SentEnvelopes.Last(e => e.EnvelopeId == d2.EnvelopeId).CorrelationId!;
+        // Rebinding while an active turn is mid-execution drops its pending reply route before TurnCompleted fires.
+        Volatile.Write(ref activeHoldTag[0], "t2");
+        await router.DispatchInboundAsync(
+            new ChannelInboundMessage("slack-wild", "slack", "C_OLD", "m2", "u1", "U1", "hold-t2", 1002, "t2"), Ct);
+        await holdEntered.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
         router.Bind(new ChannelBinding("slack-wild", "slack", "C_NEW", agentB, OutboundUrl: "https://slack.example.invalid/post"));
-        await bus.PublishEventAsync(new AgentRuntimeEvent("e2", agentA, null, AgentRuntimeEventKind.TurnCompleted, "d", 1003, corr2, "stale"), Ct);
-        await Task.Delay(50, Ct);
+        releaseHold.TrySetResult();
+        await harness.Agents.GetByAgent(agentA)!.WhenIdle().WaitAsync(Ct);
+        await Task.Delay(100, Ct);
         Assert.Empty(posted);
 
-        // Disabling blocks both SendOutboundAsync and pending reply forwarding.
-        var d3 = await router.DispatchInboundAsync(
-            new ChannelInboundMessage("slack-wild", "slack", "C_NEW", "m3", "u1", "U1", "hello 3", 1004, "t3"), Ct);
-        var corr3 = bus.SentEnvelopes.Last(e => e.EnvelopeId == d3.EnvelopeId).CorrelationId!;
+        // Disabling while a turn is mid-execution blocks both SendOutboundAsync and pending reply forwarding.
+        holdEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        releaseHold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Volatile.Write(ref activeHoldTag[0], "t3");
+        await router.DispatchInboundAsync(
+            new ChannelInboundMessage("slack-wild", "slack", "C_NEW", "m3", "u1", "U1", "hold-t3", 1004, "t3"), Ct);
+        await holdEntered.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
         router.Bind(new ChannelBinding("slack-wild", "slack", "C_NEW", agentB, OutboundUrl: "https://slack.example.invalid/post", Enabled: false));
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             router.SendOutboundAsync(new ChannelOutboundMessage("slack-wild", "blocked", ChannelKey: "C_NEW"), Ct));
-        await bus.PublishEventAsync(new AgentRuntimeEvent("e3", agentB, null, AgentRuntimeEventKind.TurnCompleted, "d", 1005, corr3, "disabled"), Ct);
-        await Task.Delay(50, Ct);
+        releaseHold.TrySetResult();
+        await harness.Agents.GetByAgent(agentB)!.WhenIdle().WaitAsync(Ct);
+        await Task.Delay(100, Ct);
         Assert.Empty(posted);
 
-        // Unbinding drops pending reply routes.
+        // Unbinding while a turn is mid-execution drops pending reply routes.
+        holdEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        releaseHold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Volatile.Write(ref activeHoldTag[0], "t4");
         router.Bind(new ChannelBinding("slack-wild", "slack", "C_NEW", agentB, OutboundUrl: "https://slack.example.invalid/post", Enabled: true));
-        var d4 = await router.DispatchInboundAsync(
-            new ChannelInboundMessage("slack-wild", "slack", "C_NEW", "m4", "u1", "U1", "hello 4", 1006, "t4"), Ct);
-        var corr4 = bus.SentEnvelopes.Last(e => e.EnvelopeId == d4.EnvelopeId).CorrelationId!;
+        await router.DispatchInboundAsync(
+            new ChannelInboundMessage("slack-wild", "slack", "C_NEW", "m4", "u1", "U1", "hold-t4", 1006, "t4"), Ct);
+        await holdEntered.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
         Assert.True(router.Unbind("slack-wild"));
-        await bus.PublishEventAsync(new AgentRuntimeEvent("e4", agentB, null, AgentRuntimeEventKind.TurnCompleted, "d", 1007, corr4, "unbound"), Ct);
-        await Task.Delay(50, Ct);
+        releaseHold.TrySetResult();
+        await harness.Agents.GetByAgent(agentB)!.WhenIdle().WaitAsync(Ct);
+        await Task.Delay(100, Ct);
         Assert.Empty(posted);
     }
 
@@ -796,8 +897,8 @@ public sealed class ChannelsAndAutomationTests
     {
         using var home = new TempHome();
         var ctx = home.CreateContext();
-        var bus = new TestAgentMessageBus(ctx);
-        using var router = new ExternalChannelRouter(ctx);
+        var bus = new FaultInjectingMessageBus(ctx);
+        await using var router = new ExternalChannelRouter(ctx);
 
         var agentMain = AgentId.Create("agent-main");
         var agentT1 = AgentId.Create("agent-t1");
@@ -807,7 +908,6 @@ public sealed class ChannelsAndAutomationTests
         router.Bind(new ChannelBinding("sl-b", "slack", "C1", agentMain, SecretRef: "wh-sec"));
         router.Bind(new ChannelBinding("dc-b", "discord", "D1", agentMain, SecretRef: "wh-sec"));
 
-        // 1. Concurrent Slack duplicate joins leader's Rejected outcome and returns 503 (never false 200).
         var slackAdapter = new SlackChannelAdapter(router, () => new HttpClient());
         var discordAdapter = new DiscordChannelAdapter(router, () => new HttpClient());
         var ghAdapter = new WebhookChannelAdapter(router, () => new HttpClient());
@@ -853,7 +953,7 @@ public sealed class ChannelsAndAutomationTests
             Ct);
         Assert.Equal(503, discordRes.StatusCode);
 
-        // 2. GitHub partial trigger failure returns 503, and retry resumes only the failed trigger.
+        // GitHub partial trigger failure returns 503, and retry resumes only the failed trigger.
         bus.DefaultStatus = AgentDeliveryStatus.DeliveredLive;
         router.AddTrigger(new AutomationTriggerRule("t1", "T1", "github", "push", agentT1, "T1: {summary}"));
         router.AddTrigger(new AutomationTriggerRule("t2", "T2", "github", "push", agentT2, "T2: {summary}"));
@@ -873,11 +973,10 @@ public sealed class ChannelsAndAutomationTests
         Assert.Equal(1, bus.SentEnvelopes.Count(e => e.TargetAgentId == agentT1));
         Assert.Equal(0, bus.SentEnvelopes.Count(e => e.TargetAgentId == agentT2));
 
-        // Clear rejection on t2 and retry with same delivery ID: main delivery & t1 dedup, t2 fires.
         bus.RejectTarget = null;
         var retryGh = await ghAdapter.HandleInboundAsync(ghHeaders, Encoding.UTF8.GetBytes(ghBody), Ct);
         Assert.Equal(200, retryGh.StatusCode);
-        Assert.Contains("\"triggersFired\":1", retryGh.JsonBody, StringComparison.Ordinal);
+        Assert.Contains("\"triggersFired\":1", retryGh.Body, StringComparison.Ordinal);
         Assert.Equal(1, bus.SentEnvelopes.Count(e => e.TargetAgentId == agentMain));
         Assert.Equal(1, bus.SentEnvelopes.Count(e => e.TargetAgentId == agentT1));
         Assert.Equal(1, bus.SentEnvelopes.Count(e => e.TargetAgentId == agentT2));
@@ -889,7 +988,7 @@ public sealed class ChannelsAndAutomationTests
         using var home = new TempHome();
         var ctx = home.CreateContext();
 
-        using var router = new ExternalChannelRouter(ctx);
+        await using var router = new ExternalChannelRouter(ctx);
         var agent = AgentId.Create("agent-order");
         for (var round = 0; round < 15; round++)
         {
@@ -899,7 +998,7 @@ public sealed class ChannelsAndAutomationTests
 
             router.Bind(new ChannelBinding("b-race", "slack", $"C_FINAL_{round}", agent, Enabled: false));
             var reloadCtx = home.CreateContext();
-            using var reloaded = new ExternalChannelRouter(reloadCtx);
+            await using var reloaded = new ExternalChannelRouter(reloadCtx);
             var persisted = Assert.Single(reloaded.ListBindings(), b => b.BindingId == "b-race");
             Assert.False(persisted.Enabled);
             Assert.Equal($"C_FINAL_{round}", persisted.ChannelKey);
@@ -909,18 +1008,14 @@ public sealed class ChannelsAndAutomationTests
     [Fact]
     public async Task SlackAndDiscord_FilterSelfLoopsAndEmptyEventsAndFireAutomationTriggers()
     {
+        await using var server = await V050MockDeepSeekServer.StartAsync(_ => V050TestHelpers.TextSse("Triggered ok"), Ct);
         using var home = new TempHome();
-        var ctx = home.CreateContext();
-        var directory = new TestAgentDirectoryStore(ctx);
-        var persistent = new TestPersistentAgentManager(ctx, directory);
-        var bus = new TestAgentMessageBus(ctx, persistent);
-        await using var router = new ExternalChannelRouter(ctx);
+        using var harness = new V050AgentRuntimeHarness(home.Root, server.BaseUrl);
+        await using var router = new ExternalChannelRouter(harness.Ctx);
 
-        var targetAgent = AgentId.Create("agent-target");
-        var slackWatchdog = AgentId.Create("agent-slack-watch");
-        var discordWatchdog = AgentId.Create("agent-discord-watch");
-        foreach (var id in new[] { targetAgent, slackWatchdog, discordWatchdog })
-            await persistent.CreateAsync(new AgentProfileRegistration(id.Value, AgentId: id), Ct);
+        var targetAgent = (await CreateSuspendedAgentAsync(harness, "Target Agent", "agent-target")).AgentId;
+        var slackWatchdog = (await CreateSuspendedAgentAsync(harness, "Slack Watch", "agent-slack-watch")).AgentId;
+        var discordWatchdog = (await CreateSuspendedAgentAsync(harness, "Discord Watch", "agent-discord-watch")).AgentId;
 
         router.SetSecret("sl-sec", "slack-secret");
         router.SetSecret("dc-sec", "discord-secret");
@@ -944,15 +1039,15 @@ public sealed class ChannelsAndAutomationTests
         {
             var res = await slack.HandleInboundAsync(SlackHeaders("slack-secret", ts, body), Encoding.UTF8.GetBytes(body), Ct);
             Assert.Equal(200, res.StatusCode);
-            Assert.Contains("\"status\":\"ignored\"", res.JsonBody, StringComparison.Ordinal);
+            Assert.Contains("\"status\":\"ignored\"", res.Body, StringComparison.Ordinal);
         }
-        Assert.Empty(bus.SentEnvelopes);
+        Assert.Empty(server.RequestBodies);
 
         var mentionBody = """{"type":"event_callback","event_id":"EvReal1","event":{"type":"app_mention","channel":"C100","user":"U42","text":"check build","ts":"2.1"}}""";
         var mentionRes = await slack.HandleInboundAsync(SlackHeaders("slack-secret", ts, mentionBody), Encoding.UTF8.GetBytes(mentionBody), Ct);
         Assert.Equal(200, mentionRes.StatusCode);
-        Assert.Contains("\"triggersFired\":1", mentionRes.JsonBody, StringComparison.Ordinal);
-        Assert.Contains(slackWatchdog, persistent.WokenAgents);
+        Assert.Contains("\"triggersFired\":1", mentionRes.Body, StringComparison.Ordinal);
+        await WaitForAgentEnvelopeAsync(harness, slackWatchdog, env => env.Body.Contains("check build", StringComparison.Ordinal));
 
         var discordBody = """{"id":"dc-msg-1","channel_id":"D100","content":"hello discord","author":{"id":"du1","username":"alice"}}""";
         var discordHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -962,39 +1057,44 @@ public sealed class ChannelsAndAutomationTests
         };
         var discordRes = await discord.HandleInboundAsync(discordHeaders, Encoding.UTF8.GetBytes(discordBody), Ct);
         Assert.Equal(200, discordRes.StatusCode);
-        Assert.Contains("\"triggersFired\":1", discordRes.JsonBody, StringComparison.Ordinal);
-        Assert.Contains(discordWatchdog, persistent.WokenAgents);
+        Assert.Contains("\"triggersFired\":1", discordRes.Body, StringComparison.Ordinal);
+        await WaitForAgentEnvelopeAsync(harness, discordWatchdog, env => env.Body.Contains("hello discord", StringComparison.Ordinal));
+
+        await harness.Agents.GetByAgent(targetAgent)!.WhenIdle().WaitAsync(Ct);
+        await harness.Agents.GetByAgent(slackWatchdog)!.WhenIdle().WaitAsync(Ct);
+        await harness.Agents.GetByAgent(discordWatchdog)!.WhenIdle().WaitAsync(Ct);
     }
 
     [Fact]
     public async Task FeishuAdapter_VerifiesChallengeDecryptsEnvelopesFiltersBotsAndSignsOutbound()
     {
-        using var home = new TempHome();
-        var ctx = home.CreateContext();
-        var directory = new TestAgentDirectoryStore(ctx);
-        var persistent = new TestPersistentAgentManager(ctx, directory);
-        var bus = new TestAgentMessageBus(ctx, persistent);
+        await using var server = await V050MockDeepSeekServer.StartAsync(body =>
+        {
+            if (body.Contains("run status", StringComparison.Ordinal))
+                return V050TestHelpers.TextSse("All checks passed.");
+            return V050TestHelpers.TextSse("Feishu ack");
+        }, Ct);
 
-        var feishuAgent = AgentId.Create("agent-feishu");
-        var larkAgent = AgentId.Create("agent-lark");
-        var triggerAgent = AgentId.Create("agent-feishu-trig");
-        foreach (var id in new[] { feishuAgent, larkAgent, triggerAgent })
-            await persistent.CreateAsync(new AgentProfileRegistration(id.Value, AgentId: id), Ct);
+        using var home = new TempHome();
+        using var harness = new V050AgentRuntimeHarness(home.Root, server.BaseUrl);
+
+        var feishuAgent = (await CreateSuspendedAgentAsync(harness, "Feishu Agent", "agent-feishu")).AgentId;
+        var larkAgent = (await CreateSuspendedAgentAsync(harness, "Lark Agent", "agent-lark")).AgentId;
+        var triggerAgent = (await CreateSuspendedAgentAsync(harness, "Feishu Trigger Agent", "agent-feishu-trig")).AgentId;
 
         await using var outboundSink = new LoopbackWebhookCapture();
-        await using var router = new ExternalChannelRouter(ctx);
+        await using var router = new ExternalChannelRouter(harness.Ctx);
         var github = new WebhookChannelAdapter(router, () => new HttpClient());
         var slack = new SlackChannelAdapter(router, () => new HttpClient());
         var discord = new DiscordChannelAdapter(router, () => new HttpClient());
         var feishu = new FeishuChannelAdapter(router, () => new HttpClient());
         using var r1 = router.RegisterAdapter(feishu);
 
-        await using var listener = new ChannelWebhookListener(github, slack, discord, feishu: feishu);
+        await using var listener = new ChannelWebhookListener([github, slack, discord, feishu]);
         var port = await listener.StartListenerAsync(0, cancellationToken: Ct);
         var baseUrl = $"http://127.0.0.1:{port}";
 
         router.SetSecret("feishu-sec", "feishu-secret-key");
-        router.SetSecret("feishu:botToken", "tenant-feishu-token");
         router.SetSecret("lark-sec", "lark-verif-token");
         router.SetSecret("lark-sec:encryptKey", "lark-aes-encrypt-key");
 
@@ -1009,10 +1109,10 @@ public sealed class ChannelsAndAutomationTests
         var unauthChallenge = await http.PostAsync($"{baseUrl}/webhooks/feishu", new StringContent(challengeJson, Encoding.UTF8, "application/json"), Ct);
         Assert.Equal(HttpStatusCode.Unauthorized, unauthChallenge.StatusCode);
 
-        // 2. url_verification with valid X-Lark-Signature succeeds.
+        // 2. url_verification with valid X-Lark-Signature succeeds even with trailing slash.
         var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
         var larkSig = ComputeLarkSignature(ts, "nonce-1", "feishu-secret-key", challengeJson);
-        using (var sigChallengeReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/webhooks/feishu")
+        using (var sigChallengeReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/webhooks/feishu/")
         {
             Content = new StringContent(challengeJson, Encoding.UTF8, "application/json"),
         })
@@ -1038,11 +1138,10 @@ public sealed class ChannelsAndAutomationTests
         })
         {
             staleTokenReq.Headers.Add("X-Lark-Request-Timestamp", staleTs);
-            var staleTokenResp = await http.SendAsync(staleTokenReq, Ct);
-            Assert.Equal(HttpStatusCode.Unauthorized, staleTokenResp.StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await http.SendAsync(staleTokenReq, Ct)).StatusCode);
         }
 
-        // 4. Schema 2.0 im.message.receive_v1 wakes agent and emits signed outbound JSON.
+        // 4. Schema 2.0 im.message.receive_v1 wakes agent, fires trigger, and emits signed outbound JSON without unused Bearer header.
         var schema2Body = """{"schema":"2.0","header":{"event_id":"ev-fs-1","event_type":"im.message.receive_v1","token":"feishu-secret-key"},"event":{"sender":{"sender_type":"user","sender_id":{"open_id":"ou_user1"}},"message":{"message_id":"om_1","chat_id":"oc_chat1","root_id":"om_root1","message_type":"text","content":"{\"text\":\"run status\"}"}}}""";
         var schema2Sig = ComputeLarkSignature(ts, "nonce-2", "feishu-secret-key", schema2Body);
         using (var msgReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/webhooks/feishu")
@@ -1058,26 +1157,13 @@ public sealed class ChannelsAndAutomationTests
             Assert.Contains("\"triggersFired\":1", await msgResp.Content.ReadAsStringAsync(Ct));
         }
 
-        var fsEnvelope = bus.SentEnvelopes.First(e => e.TargetAgentId == feishuAgent);
-        Assert.Equal("run status", fsEnvelope.Body);
-        Assert.Contains(feishuAgent, persistent.WokenAgents);
-        Assert.Contains(triggerAgent, persistent.WokenAgents);
-
-        await bus.PublishEventAsync(new AgentRuntimeEvent(
-            "evt-fs-done",
-            feishuAgent,
-            null,
-            AgentRuntimeEventKind.TurnCompleted,
-            "Feishu reply",
-            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-            fsEnvelope.CorrelationId,
-            "All checks passed."), Ct);
+        await WaitForAgentEnvelopeAsync(harness, feishuAgent, env => env.Body == "run status");
+        await WaitForAgentEnvelopeAsync(harness, triggerAgent, env => env.IdempotencyKey == "trigger:fs-trig:om_1");
 
         (string Path, string? Authorization, string Body) fsOutbound = default;
-        await V050TestHelpers.WaitUntilAsync(() => outboundSink.Received.TryDequeue(out fsOutbound), Ct);
+        await V050TestHelpers.WaitUntilAsync(() => outboundSink.Received.TryDequeue(out fsOutbound), Ct, timeoutMs: 8000);
         Assert.Equal("/feishu-out", fsOutbound.Path);
-        Assert.Equal("Bearer tenant-feishu-token", fsOutbound.Authorization);
-        Assert.NotNull(fsOutbound.Body);
+        Assert.Null(fsOutbound.Authorization);
         using (var outDoc = JsonDocument.Parse(fsOutbound.Body!))
         {
             Assert.Equal("text", outDoc.RootElement.GetProperty("msg_type").GetString());
@@ -1092,9 +1178,9 @@ public sealed class ChannelsAndAutomationTests
         var encPayload = JsonSerializer.Serialize(new { encrypt = EncryptFeishu("lark-aes-encrypt-key", larkInner) });
         var encResp = await http.PostAsync($"{baseUrl}/webhooks/lark", new StringContent(encPayload, Encoding.UTF8, "application/json"), Ct);
         Assert.Equal(HttpStatusCode.OK, encResp.StatusCode);
-        Assert.Contains(bus.SentEnvelopes, e => e.TargetAgentId == larkAgent && e.Body == "encrypted hello");
+        await WaitForAgentEnvelopeAsync(harness, larkAgent, env => env.Body == "encrypted hello");
 
-        var sentCountBeforeIgnores = bus.SentEnvelopes.Count;
+        var llmCallsBeforeIgnores = server.RequestBodies.Count;
         var botBody = """{"schema":"2.0","header":{"event_id":"ev-bot","event_type":"im.message.receive_v1","token":"feishu-secret-key"},"event":{"sender":{"sender_type":"app","sender_id":{"open_id":"ou_app"}},"message":{"message_id":"om_bot","chat_id":"oc_chat1","message_type":"text","content":"{\"text\":\"self\"}"}}}""";
         var imageBody = """{"schema":"2.0","header":{"event_id":"ev-img","event_type":"im.message.receive_v1","token":"feishu-secret-key"},"event":{"sender":{"sender_type":"user","sender_id":{"open_id":"ou_u"}},"message":{"message_id":"om_img","chat_id":"oc_chat1","message_type":"image","content":"{}"}}}""";
         foreach (var ignoredBody in new[] { botBody, imageBody })
@@ -1103,45 +1189,50 @@ public sealed class ChannelsAndAutomationTests
             Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
             Assert.Contains("\"status\":\"ignored\"", await resp.Content.ReadAsStringAsync(Ct));
         }
-        Assert.Equal(sentCountBeforeIgnores, bus.SentEnvelopes.Count);
+
+        await harness.Agents.GetByAgent(feishuAgent)!.WhenIdle().WaitAsync(Ct);
+        await harness.Agents.GetByAgent(larkAgent)!.WhenIdle().WaitAsync(Ct);
+        await harness.Agents.GetByAgent(triggerAgent)!.WhenIdle().WaitAsync(Ct);
+        Assert.Equal(llmCallsBeforeIgnores, server.RequestBodies.Count);
     }
 
     [Fact]
-    public async Task DingTalkAdapter_VerifiesTimestampAndHmacSignAndSignsOutboundUrl()
+    public async Task DingTalkAdapter_VerifiesHeaderAndQuerySignReturnsCallbackTextAndSignsOutboundUrl()
     {
-        using var home = new TempHome();
-        var ctx = home.CreateContext();
-        var directory = new TestAgentDirectoryStore(ctx);
-        var persistent = new TestPersistentAgentManager(ctx, directory);
-        var bus = new TestAgentMessageBus(ctx, persistent);
+        await using var server = await V050MockDeepSeekServer.StartAsync(body =>
+        {
+            if (body.Contains("build status?", StringComparison.Ordinal))
+                return V050TestHelpers.TextSse("DingTalk reply ok");
+            return V050TestHelpers.TextSse("DingTalk ack");
+        }, Ct);
 
-        var dtAgent = AgentId.Create("agent-dingtalk");
-        var dtWatch = AgentId.Create("agent-dt-watch");
-        await persistent.CreateAsync(new AgentProfileRegistration(dtAgent.Value, AgentId: dtAgent), Ct);
-        await persistent.CreateAsync(new AgentProfileRegistration(dtWatch.Value, AgentId: dtWatch), Ct);
+        using var home = new TempHome();
+        using var harness = new V050AgentRuntimeHarness(home.Root, server.BaseUrl);
+
+        var dtAgent = (await CreateSuspendedAgentAsync(harness, "DingTalk Agent", "agent-dingtalk")).AgentId;
+        var dtWatch = (await CreateSuspendedAgentAsync(harness, "DingTalk Watch", "agent-dt-watch")).AgentId;
 
         await using var outboundSink = new LoopbackWebhookCapture();
-        await using var router = new ExternalChannelRouter(ctx);
+        await using var router = new ExternalChannelRouter(harness.Ctx);
         var github = new WebhookChannelAdapter(router, () => new HttpClient());
         var slack = new SlackChannelAdapter(router, () => new HttpClient());
         var discord = new DiscordChannelAdapter(router, () => new HttpClient());
         var dingtalk = new DingTalkChannelAdapter(router, () => new HttpClient());
         using var r1 = router.RegisterAdapter(dingtalk);
 
-        await using var listener = new ChannelWebhookListener(github, slack, discord, dingtalk: dingtalk);
+        await using var listener = new ChannelWebhookListener([github, slack, discord, dingtalk]);
         var port = await listener.StartListenerAsync(0, cancellationToken: Ct);
         var baseUrl = $"http://127.0.0.1:{port}";
 
         const string secret = "SEC-dingtalk-secret";
         router.SetSecret("dt-sec", secret);
-        router.SetSecret("dingtalk:botToken", "dt-bot-token");
         router.Bind(new ChannelBinding("dt-bind", "dingtalk", "conv-1", dtAgent, SecretRef: "dt-sec", OutboundUrl: outboundSink.UrlFor("/dt-out?access_token=abc")));
         router.AddTrigger(new AutomationTriggerRule("dt-trig", "DT Trigger", "dingtalk", "text", dtWatch, "DT: {summary}"));
 
         using var http = new HttpClient();
         var inboundBody = """{"conversationId":"conv-1","msgId":"dt-m1","senderStaffId":"staff-1","senderNick":"Zhang","msgtype":"text","text":{"content":"build status?"}}""";
 
-        // Missing or stale timestamp (> 3,600,000 ms) or bad sign returns 401.
+        // Missing or stale timestamp (> 3,600,000 ms) returns 401.
         var unauthResp = await http.PostAsync($"{baseUrl}/webhooks/dingtalk", new StringContent(inboundBody, Encoding.UTF8, "application/json"), Ct);
         Assert.Equal(HttpStatusCode.Unauthorized, unauthResp.StatusCode);
 
@@ -1156,7 +1247,7 @@ public sealed class ChannelsAndAutomationTests
             Assert.Equal(HttpStatusCode.Unauthorized, (await http.SendAsync(staleReq, Ct)).StatusCode);
         }
 
-        // Valid request wakes agent, fires trigger, and signs outbound query params.
+        // Valid request via headers returns DingTalk msgtype/text ack shape, wakes agent, and signs outbound query params without Bearer header.
         var freshMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString();
         using (var okReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/webhooks/dingtalk")
         {
@@ -1167,25 +1258,26 @@ public sealed class ChannelsAndAutomationTests
             okReq.Headers.Add("sign", DingTalkChannelAdapter.ComputeSign(secret, freshMs));
             var okResp = await http.SendAsync(okReq, Ct);
             Assert.Equal(HttpStatusCode.OK, okResp.StatusCode);
-            Assert.Contains("\"triggersFired\":1", await okResp.Content.ReadAsStringAsync(Ct));
+            using var ackDoc = JsonDocument.Parse(await okResp.Content.ReadAsStringAsync(Ct));
+            Assert.Equal("text", ackDoc.RootElement.GetProperty("msgtype").GetString());
+            Assert.Contains("triggers=1", ackDoc.RootElement.GetProperty("text").GetProperty("content").GetString());
         }
-        Assert.Contains(dtAgent, persistent.WokenAgents);
-        Assert.Contains(dtWatch, persistent.WokenAgents);
 
-        var dtEnvelope = bus.SentEnvelopes.First(e => e.TargetAgentId == dtAgent);
-        await bus.PublishEventAsync(new AgentRuntimeEvent(
-            "evt-dt-done",
-            dtAgent,
-            null,
-            AgentRuntimeEventKind.TurnCompleted,
-            "DT reply",
-            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-            dtEnvelope.CorrelationId,
-            "DingTalk reply ok"), Ct);
+        // Query-parameter fallback (timestamp & sign in query string) also authenticates cleanly.
+        var queryBody = """{"conversationId":"conv-1","msgId":"dt-m2","senderStaffId":"staff-2","senderNick":"Li","msgtype":"text","text":{"content":"query auth check"}}""";
+        var querySign = Uri.EscapeDataString(DingTalkChannelAdapter.ComputeSign(secret, freshMs));
+        var queryResp = await http.PostAsync(
+            $"{baseUrl}/webhooks/dingtalk?timestamp={freshMs}&sign={querySign}",
+            new StringContent(queryBody, Encoding.UTF8, "application/json"),
+            Ct);
+        Assert.Equal(HttpStatusCode.OK, queryResp.StatusCode);
+
+        await WaitForAgentEnvelopeAsync(harness, dtAgent, env => env.IdempotencyKey == "dt-bind:dt-m2");
+        await WaitForAgentEnvelopeAsync(harness, dtWatch, env => env.IdempotencyKey == "trigger:dt-trig:dt-m1");
 
         (string Path, string? Authorization, string Body) dtOutbound = default;
-        await V050TestHelpers.WaitUntilAsync(() => outboundSink.Received.TryDequeue(out dtOutbound), Ct);
-        Assert.Equal("Bearer dt-bot-token", dtOutbound.Authorization);
+        await V050TestHelpers.WaitUntilAsync(() => outboundSink.Received.TryDequeue(out dtOutbound) && dtOutbound.Body.Contains("DingTalk reply ok", StringComparison.Ordinal), Ct, timeoutMs: 8000);
+        Assert.Null(dtOutbound.Authorization);
         Assert.Contains("timestamp=", dtOutbound.Path);
         Assert.Contains("sign=", dtOutbound.Path);
         var query = dtOutbound.Path!.Split('?', 2)[1]
@@ -1196,31 +1288,36 @@ public sealed class ChannelsAndAutomationTests
         using var dtOutDoc = JsonDocument.Parse(dtOutbound.Body!);
         Assert.Equal("text", dtOutDoc.RootElement.GetProperty("msgtype").GetString());
         Assert.Equal("DingTalk reply ok", dtOutDoc.RootElement.GetProperty("text").GetProperty("content").GetString());
+
+        await harness.Agents.GetByAgent(dtAgent)!.WhenIdle().WaitAsync(Ct);
+        await harness.Agents.GetByAgent(dtWatch)!.WhenIdle().WaitAsync(Ct);
     }
 
     [Fact]
     public async Task WeComAdapter_VerifiesGetEchoStrDecryptsXmlAndSignedJsonAndSendsOutbound()
     {
-        using var home = new TempHome();
-        var ctx = home.CreateContext();
-        var directory = new TestAgentDirectoryStore(ctx);
-        var persistent = new TestPersistentAgentManager(ctx, directory);
-        var bus = new TestAgentMessageBus(ctx, persistent);
+        await using var server = await V050MockDeepSeekServer.StartAsync(body =>
+        {
+            if (body.Contains("hello wecom", StringComparison.Ordinal))
+                return V050TestHelpers.TextSse("Reply from agent");
+            return V050TestHelpers.TextSse("WeCom ack");
+        }, Ct);
 
-        var wcAgent = AgentId.Create("agent-wecom");
-        var wcWatch = AgentId.Create("agent-wc-watch");
-        await persistent.CreateAsync(new AgentProfileRegistration(wcAgent.Value, AgentId: wcAgent), Ct);
-        await persistent.CreateAsync(new AgentProfileRegistration(wcWatch.Value, AgentId: wcWatch), Ct);
+        using var home = new TempHome();
+        using var harness = new V050AgentRuntimeHarness(home.Root, server.BaseUrl);
+
+        var wcAgent = (await CreateSuspendedAgentAsync(harness, "WeCom Agent", "agent-wecom")).AgentId;
+        var wcWatch = (await CreateSuspendedAgentAsync(harness, "WeCom Watch", "agent-wc-watch")).AgentId;
 
         await using var outboundSink = new LoopbackWebhookCapture();
-        await using var router = new ExternalChannelRouter(ctx);
+        await using var router = new ExternalChannelRouter(harness.Ctx);
         var github = new WebhookChannelAdapter(router, () => new HttpClient());
         var slack = new SlackChannelAdapter(router, () => new HttpClient());
         var discord = new DiscordChannelAdapter(router, () => new HttpClient());
         var wecom = new WeComChannelAdapter(router, () => new HttpClient());
         using var r1 = router.RegisterAdapter(wecom);
 
-        await using var listener = new ChannelWebhookListener(github, slack, discord, wecom: wecom);
+        await using var listener = new ChannelWebhookListener([github, slack, discord, wecom]);
         var port = await listener.StartListenerAsync(0, cancellationToken: Ct);
         var baseUrl = $"http://127.0.0.1:{port}";
 
@@ -1239,22 +1336,29 @@ public sealed class ChannelsAndAutomationTests
         var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
         const string nonce = "nonce-wc";
 
-        // 1. GET /webhooks/wecom verifies SHA1 and decrypts 32-byte PKCS#7 padded echostr to plain text.
-        var echoCipher = EncryptWeCom(encodingAesKey, "echo-hello-wecom", receiveId);
+        // 1. GET /webhooks/wecom preserves unescaped '+' in Base64 echostr, verifies SHA1, and decrypts echostr.
+        string echoCipher;
+        var echoSeed = 0;
+        do
+        {
+            echoCipher = EncryptWeCom(encodingAesKey, $"echo+{echoSeed++}+wecom", receiveId);
+        }
+        while (!echoCipher.Contains('+', StringComparison.Ordinal) && echoSeed < 64);
+
         var echoSig = ComputeWeComSha1(wecomToken, ts, nonce, echoCipher);
         var echoResp = await http.GetAsync(
-            $"{baseUrl}/webhooks/wecom?msg_signature={Uri.EscapeDataString(echoSig)}&timestamp={ts}&nonce={nonce}&echostr={Uri.EscapeDataString(echoCipher)}",
+            $"{baseUrl}/webhooks/wecom?msg_signature={Uri.EscapeDataString(echoSig)}&timestamp={ts}&nonce={nonce}&echostr={echoCipher}",
             Ct);
         Assert.Equal(HttpStatusCode.OK, echoResp.StatusCode);
         Assert.Equal("text/plain", echoResp.Content.Headers.ContentType?.MediaType);
-        Assert.Equal("echo-hello-wecom", await echoResp.Content.ReadAsStringAsync(Ct));
+        Assert.StartsWith("echo+", await echoResp.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
 
         var badEchoResp = await http.GetAsync(
             $"{baseUrl}/webhooks/wecom?msg_signature=0000000000000000000000000000000000000000&timestamp={ts}&nonce={nonce}&echostr={Uri.EscapeDataString(echoCipher)}",
             Ct);
         Assert.Equal(HttpStatusCode.Unauthorized, badEchoResp.StatusCode);
 
-        // 2. POST /webhooks/wecom encrypted XML decrypts message, wakes agent, fires trigger, and sends outbound text.
+        // 2. POST /webhooks/wecom encrypted XML returns empty 200 plain text, wakes real agent, fires trigger, and sends outbound text.
         var innerXml = "<xml><ToUserName><![CDATA[corp-1]]></ToUserName><FromUserName><![CDATA[wc-user1]]></FromUserName><MsgType><![CDATA[text]]></MsgType><Content><![CDATA[hello wecom]]></Content><MsgId>wc-msg-1</MsgId><ChatId><![CDATA[wc-chat-1]]></ChatId></xml>";
         var encryptedXmlCipher = EncryptWeCom(encodingAesKey, innerXml, receiveId);
         var outerXml = $"<xml><ToUserName><![CDATA[corp-1]]></ToUserName><Encrypt><![CDATA[{encryptedXmlCipher}]]></Encrypt></xml>";
@@ -1264,65 +1368,70 @@ public sealed class ChannelsAndAutomationTests
             new StringContent(outerXml, Encoding.UTF8, "application/xml"),
             Ct);
         Assert.Equal(HttpStatusCode.OK, xmlResp.StatusCode);
-        Assert.Contains("\"triggersFired\":1", await xmlResp.Content.ReadAsStringAsync(Ct));
-        Assert.Contains(wcAgent, persistent.WokenAgents);
-        Assert.Contains(wcWatch, persistent.WokenAgents);
+        Assert.Equal("", await xmlResp.Content.ReadAsStringAsync(Ct));
 
-        var wcEnvelope = bus.SentEnvelopes.First(e => e.TargetAgentId == wcAgent && e.Body == "hello wecom");
-        await bus.PublishEventAsync(new AgentRuntimeEvent(
-            "evt-wc-done",
-            wcAgent,
-            null,
-            AgentRuntimeEventKind.TurnCompleted,
-            "WeCom reply",
-            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-            wcEnvelope.CorrelationId,
-            "Reply from agent"), Ct);
+        await WaitForAgentEnvelopeAsync(harness, wcAgent, env => env.Body == "hello wecom");
+        await WaitForAgentEnvelopeAsync(harness, wcWatch, env => env.IdempotencyKey == "trigger:wc-trig:wc-msg-1");
 
         (string Path, string? Authorization, string Body) wcOutbound = default;
-        await V050TestHelpers.WaitUntilAsync(() => outboundSink.Received.TryDequeue(out wcOutbound), Ct);
+        await V050TestHelpers.WaitUntilAsync(() => outboundSink.Received.TryDequeue(out wcOutbound), Ct, timeoutMs: 8000);
         Assert.Equal("/wc-out", wcOutbound.Path);
         Assert.Contains("Reply from agent", wcOutbound.Body);
 
-        // Outbound with raw webhook key secret appends ?key=... when URL lacks key=.
+        // Outbound with raw webhook key secret appends ?key=... and omits Bearer header.
         await router.SendOutboundAsync(new ChannelOutboundMessage("wc-bot-bind", "Alert"), Ct);
         (string Path, string? Authorization, string Body) botOutbound = default;
         await V050TestHelpers.WaitUntilAsync(() => outboundSink.Received.TryDequeue(out botOutbound), Ct);
         Assert.Equal("/wc-robot?key=raw-robot-key", botOutbound.Path);
+        Assert.Null(botOutbound.Authorization);
         Assert.Contains("Alert", botOutbound.Body);
 
-        // 3. Unsigned JSON rejected with 401; signed JSON accepted.
+        // 3. Official WeCom SHA1 JSON succeeds with empty 200 body; unsigned/HMAC JSON & missing-chatId fail-open attempts return 401.
         var jsonMsg = """{"chatid":"wc-chat-1","msgid":"wc-json-1","msgtype":"text","from":{"userid":"wc-u2"},"text":{"content":"json hello"}}""";
         Assert.Equal(HttpStatusCode.Unauthorized, (await http.PostAsync($"{baseUrl}/webhooks/wecom", new StringContent(jsonMsg, Encoding.UTF8, "application/json"), Ct)).StatusCode);
 
-        using var signedJsonReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/webhooks/wecom")
+        using (var signedJsonReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/webhooks/wecom")
         {
             Content = new StringContent(jsonMsg, Encoding.UTF8, "application/json"),
-        };
-        signedJsonReq.Headers.Add("timestamp", ts);
-        signedJsonReq.Headers.Add("nonce", nonce);
-        signedJsonReq.Headers.Add("x-wecom-signature", ComputeWeComSha1(wecomToken, ts, nonce, jsonMsg));
-        var signedJsonResp = await http.SendAsync(signedJsonReq, Ct);
-        Assert.Equal(HttpStatusCode.OK, signedJsonResp.StatusCode);
-        Assert.Contains(bus.SentEnvelopes, e =>
-            e.IdempotencyKey == "wc-bind:wc-json-1"
-            && e.Sender.Id == "wc-u2"
-            && e.Body == "json hello");
+        })
+        {
+            signedJsonReq.Headers.Add("timestamp", ts);
+            signedJsonReq.Headers.Add("nonce", nonce);
+            signedJsonReq.Headers.Add("x-wecom-signature", ComputeWeComSha1(wecomToken, ts, nonce, jsonMsg));
+            var signedJsonResp = await http.SendAsync(signedJsonReq, Ct);
+            Assert.Equal(HttpStatusCode.OK, signedJsonResp.StatusCode);
+            Assert.Equal("", await signedJsonResp.Content.ReadAsStringAsync(Ct));
+        }
+        await WaitForAgentEnvelopeAsync(harness, wcAgent, env => env.IdempotencyKey == "wc-bind:wc-json-1" && env.Body == "json hello");
 
-        var hmacJsonMsg = """{"chatid":"wc-chat-1","msgid":"wc-json-2","msgtype":"text","from":{"userid":"wc-u3"},"text":{"content":"json hmac hello"}}""";
-        using var hmacJsonReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/webhooks/wecom")
+        // Non-official HMAC-SHA256 JSON must be rejected.
+        var hmacJsonMsg = """{"chatid":"wc-chat-1","msgid":"wc-json-2","msgtype":"text","from":{"userid":"wc-u3"},"text":{"content":"json hmac rejected"}}""";
+        using (var hmacJsonReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/webhooks/wecom")
         {
             Content = new StringContent(hmacJsonMsg, Encoding.UTF8, "application/json"),
-        };
-        hmacJsonReq.Headers.Add("timestamp", ts);
-        hmacJsonReq.Headers.Add("nonce", nonce);
-        hmacJsonReq.Headers.Add("x-wecom-signature", "sha256=" + V050TestHelpers.ComputeHmacHex(wecomToken, hmacJsonMsg));
-        var hmacJsonResp = await http.SendAsync(hmacJsonReq, Ct);
-        Assert.Equal(HttpStatusCode.OK, hmacJsonResp.StatusCode);
-        Assert.Contains(bus.SentEnvelopes, e =>
-            e.IdempotencyKey == "wc-bind:wc-json-2"
-            && e.Sender.Id == "wc-u3"
-            && e.Body == "json hmac hello");
+        })
+        {
+            hmacJsonReq.Headers.Add("timestamp", ts);
+            hmacJsonReq.Headers.Add("nonce", nonce);
+            hmacJsonReq.Headers.Add("x-wecom-signature", "sha256=" + V050TestHelpers.ComputeHmacHex(wecomToken, hmacJsonMsg));
+            Assert.Equal(HttpStatusCode.Unauthorized, (await http.SendAsync(hmacJsonReq, Ct)).StatusCode);
+        }
+
+        // Non-wildcard binding must reject messages omitting chatid / ToUserName (no fail-open).
+        var missingChatJson = """{"msgid":"wc-json-nochat","msgtype":"text","from":{"userid":"wc-u4"},"text":{"content":"no chat"}}""";
+        using (var noChatReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/webhooks/wecom")
+        {
+            Content = new StringContent(missingChatJson, Encoding.UTF8, "application/json"),
+        })
+        {
+            noChatReq.Headers.Add("timestamp", ts);
+            noChatReq.Headers.Add("nonce", nonce);
+            noChatReq.Headers.Add("x-wecom-signature", ComputeWeComSha1(wecomToken, ts, nonce, missingChatJson));
+            Assert.Equal(HttpStatusCode.Unauthorized, (await http.SendAsync(noChatReq, Ct)).StatusCode);
+        }
+
+        await harness.Agents.GetByAgent(wcAgent)!.WhenIdle().WaitAsync(Ct);
+        await harness.Agents.GetByAgent(wcWatch)!.WhenIdle().WaitAsync(Ct);
     }
 
     [Fact]
@@ -1380,12 +1489,7 @@ public sealed class ChannelsAndAutomationTests
         using var adapterReg = router.RegisterAdapter(slack);
         router.SetSecret("slack-real-sec", "real-secret");
 
-        var profile = await harness.Manager.CreateAsync(
-            new AgentProfileRegistration(
-                "real-channel-agent",
-                Cwd: harness.WorkspaceDir,
-                Options: new AgentOptions("test-provider", "test-model")),
-            Ct);
+        var profile = await CreateSuspendedAgentAsync(harness, "real-channel-agent", "agent-real-turn");
         router.Bind(new ChannelBinding(
             "slack-real",
             "slack",
@@ -1408,47 +1512,34 @@ public sealed class ChannelsAndAutomationTests
         var agent = await harness.Manager.WakeAsync(profile.AgentId, Ct);
         await agent.WhenIdle().WaitAsync(Ct);
         Assert.Contains(agent.Session.SnapshotEvents(), ev =>
-            ev.Data is AgentEnvelopePayload { Envelope.TrustLevel: MessageTrustLevel.ExternalAgent, Envelope.Sender.Kind: PrincipalKind.ExternalChannel });
+            ev.Data is AgentEnvelopePayload payload && payload.Envelope.TrustLevel == MessageTrustLevel.ExternalAgent);
 
-        // Turn 2: agent only invokes silent_conclude (no assistant TextBlock) -> must NOT resend Turn 1 text or Summary.
+        // Turn 2: silent conclude -> zero assistant text -> MUST NOT re-send Turn 1 reply or "Turn ... completed".
         var body2 = """{"type":"event_callback","event_id":"EvRealTurn2","event":{"type":"message","channel":"C_REAL","user":"U1","text":"silent prompt","ts":"10.2"}}""";
         var res2 = await slack.HandleInboundAsync(SlackHeaders("real-secret", ts, body2), Encoding.UTF8.GetBytes(body2), Ct);
         Assert.Equal(200, res2.StatusCode);
-
-        await V050TestHelpers.WaitUntilAsync(() => Volatile.Read(ref llmCall) >= 2, Ct, timeoutMs: 5000);
+        await V050TestHelpers.WaitUntilAsync(() => Volatile.Read(ref llmCall) >= 2, Ct);
         await agent.WhenIdle().WaitAsync(Ct);
-        await Task.Delay(150, Ct);
+        await Task.Delay(100, Ct);
         Assert.Empty(postedTexts);
 
-        // Turn 3: agent emits new text reply -> forwarded cleanly.
+        // Turn 3 -> immediate Turn 4: synchronous capture preserves Turn 3 reply text even while Turn 4 overwrites/appends later.
+        Volatile.Write(ref gateOutbound, true);
         var body3 = """{"type":"event_callback","event_id":"EvRealTurn3","event":{"type":"message","channel":"C_REAL","user":"U1","text":"third prompt","ts":"10.3"}}""";
         var res3 = await slack.HandleInboundAsync(SlackHeaders("real-secret", ts, body3), Encoding.UTF8.GetBytes(body3), Ct);
         Assert.Equal(200, res3.StatusCode);
+        await outboundGateEntered.Task.WaitAsync(Ct);
 
-        await V050TestHelpers.WaitUntilAsync(() => !postedTexts.IsEmpty, Ct, timeoutMs: 5000);
-        Assert.True(postedTexts.TryDequeue(out var reply3));
-        Assert.Equal("Turn 3 real reply", reply3);
-        await agent.WhenIdle().WaitAsync(Ct);
-
-        // Turn 4: reply captured at TurnCompleted time stays intact even when a newer turn immediately advances the session tail.
-        Volatile.Write(ref gateOutbound, true);
+        Volatile.Write(ref gateOutbound, false);
         var body4 = """{"type":"event_callback","event_id":"EvRealTurn4","event":{"type":"message","channel":"C_REAL","user":"U1","text":"fourth prompt","ts":"10.4"}}""";
         var res4 = await slack.HandleInboundAsync(SlackHeaders("real-secret", ts, body4), Encoding.UTF8.GetBytes(body4), Ct);
         Assert.Equal(200, res4.StatusCode);
-
-        await outboundGateEntered.Task.WaitAsync(Ct);
+        await V050TestHelpers.WaitUntilAsync(() => Volatile.Read(ref llmCall) >= 4, Ct);
         await agent.WhenIdle().WaitAsync(Ct);
-        agent.Session.Append(new TurnStartPayload(99));
-        agent.Session.Append(
-            new AssistantMessagePayload(
-                99,
-                1,
-                MessageFactory.CreateAssistantMessage([new TextBlock("Turn 99 overwritten tail")], "test-provider", "test-model")),
-            new SurfaceOp.Append());
 
         releaseOutboundGate.TrySetResult();
-        await V050TestHelpers.WaitUntilAsync(() => !postedTexts.IsEmpty, Ct, timeoutMs: 3000);
-        Assert.Equal("Turn 4 captured reply", Assert.Single(postedTexts));
+        await V050TestHelpers.WaitUntilAsync(() => postedTexts.Count >= 2, Ct, timeoutMs: 5000);
+        Assert.Equal(["Turn 3 real reply", "Turn 4 captured reply"], [.. postedTexts]);
     }
 
     [Fact]
@@ -1456,7 +1547,7 @@ public sealed class ChannelsAndAutomationTests
     {
         using var home = new TempHome();
         var ctx = home.CreateContext();
-        var bus = new TestAgentMessageBus(ctx);
+        var bus = new FaultInjectingMessageBus(ctx);
         await using var router = new ExternalChannelRouter(ctx);
         var agentId = AgentId.Create("agent-gate");
         router.SetSecret("sl-sec", "gate-secret");
@@ -1465,7 +1556,7 @@ public sealed class ChannelsAndAutomationTests
         var github = new WebhookChannelAdapter(router, () => new HttpClient());
         var slack = new SlackChannelAdapter(router, () => new HttpClient());
         var discord = new DiscordChannelAdapter(router, () => new HttpClient());
-        await using var listener = new ChannelWebhookListener(github, slack, discord, maxConcurrentRequests: 1);
+        await using var listener = new ChannelWebhookListener([github, slack, discord], maxConcurrentRequests: 1);
         await listener.StartListenerAsync(0, cancellationToken: Ct);
 
         using var http = new HttpClient { BaseAddress = listener.BaseUri };
@@ -1483,7 +1574,6 @@ public sealed class ChannelsAndAutomationTests
         var firstTask = http.SendAsync(firstReq, Ct);
         await bus.GateEntered.Task.WaitAsync(Ct);
 
-        // While slot 1 is held past the 5s concurrency gate timeout, a 2nd request gets 503 cleanly.
         var secondResp = await http.GetAsync("/health", Ct);
         Assert.Equal(HttpStatusCode.ServiceUnavailable, secondResp.StatusCode);
         Assert.Contains("Too many concurrent webhook requests.", await secondResp.Content.ReadAsStringAsync(Ct));
@@ -1499,18 +1589,22 @@ public sealed class ChannelsAndAutomationTests
     [Fact]
     public async Task OutboundReply_RetriesTransientFailureNotifiesOnExhaustionAndIsolatesTriggerQueue()
     {
+        await using var server = await V050MockDeepSeekServer.StartAsync(body =>
+        {
+            if (body.Contains("hi2", StringComparison.Ordinal))
+                return V050TestHelpers.TextSse("will fail");
+            if (body.Contains("hi3", StringComparison.Ordinal))
+                return V050TestHelpers.TextSse("slow reply");
+            return V050TestHelpers.TextSse("ok after retry");
+        }, Ct);
+
         using var home = new TempHome();
-        var ctx = home.CreateContext();
-        var directory = new TestAgentDirectoryStore(ctx);
-        var persistent = new TestPersistentAgentManager(ctx, directory);
-        var bus = new TestAgentMessageBus(ctx, persistent);
+        using var harness = new V050AgentRuntimeHarness(home.Root, server.BaseUrl);
 
-        var mainAgent = AgentId.Create("agent-retry");
-        var watchAgent = AgentId.Create("agent-iso-watch");
-        await persistent.CreateAsync(new AgentProfileRegistration(mainAgent.Value, AgentId: mainAgent), Ct);
-        await persistent.CreateAsync(new AgentProfileRegistration(watchAgent.Value, AgentId: watchAgent), Ct);
+        var mainAgent = (await CreateSuspendedAgentAsync(harness, "Main Retry", "agent-retry")).AgentId;
+        var watchAgent = (await CreateSuspendedAgentAsync(harness, "Iso Watch", "agent-iso-watch")).AgentId;
 
-        await using var router = new ExternalChannelRouter(ctx);
+        await using var router = new ExternalChannelRouter(harness.Ctx);
         var attemptCount = 0;
         var blockNextOutbound = false;
         var outboundEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1535,16 +1629,15 @@ public sealed class ChannelsAndAutomationTests
         router.Bind(new ChannelBinding("sl-retry", "slack", "C_RETRY", mainAgent, OutboundUrl: "https://slack.example.invalid/post"));
         router.AddTrigger(new AutomationTriggerRule("iso-trig", "Isolate", "agent", "turn.failed", watchAgent, "Failed: {summary}"));
 
-        // 1. Transient failure recovers on 2nd attempt.
-        var d1 = await router.DispatchInboundAsync(new ChannelInboundMessage("sl-retry", "slack", "C_RETRY", "m-retry-1", "u1", "U1", "hi", 1000, "t1"), Ct);
-        var corr1 = bus.SentEnvelopes.Last(e => e.EnvelopeId == d1.EnvelopeId).CorrelationId!;
-        await bus.PublishEventAsync(new AgentRuntimeEvent("e-retry-1", mainAgent, null, AgentRuntimeEventKind.TurnCompleted, "d", 1001, corr1, "ok after retry"), Ct);
-        await V050TestHelpers.WaitUntilAsync(() => Volatile.Read(ref attemptCount) >= 2, Ct);
+        // 1. Transient failure recovers on 2nd attempt via real runtime turn.
+        await router.DispatchInboundAsync(new ChannelInboundMessage("sl-retry", "slack", "C_RETRY", "m-retry-1", "u1", "U1", "hi1", 1000, "t1"), Ct);
+        await V050TestHelpers.WaitUntilAsync(() => Volatile.Read(ref attemptCount) >= 2, Ct, timeoutMs: 8000);
         Assert.Equal(2, attemptCount);
+        await harness.Agents.GetByAgent(mainAgent)!.WhenIdle().WaitAsync(Ct);
 
-        // 2. Exhausted retries log warning and emit Custom failure event on bus.
+        // 2. Exhausted retries log warning and emit Custom failure event on real bus.
         var customEvents = new ConcurrentQueue<AgentRuntimeEvent>();
-        using var customSub = bus.Subscribe(new AgentEventSubscription("sub-custom", default, null, [AgentRuntimeEventKind.Custom], false), ev =>
+        using var customSub = harness.Bus.Subscribe(new AgentEventSubscription("sub-custom", default, null, [AgentRuntimeEventKind.Custom], false), ev =>
         {
             customEvents.Enqueue(ev);
             return ValueTask.CompletedTask;
@@ -1552,23 +1645,23 @@ public sealed class ChannelsAndAutomationTests
 
         alwaysFail = true;
         var d2 = await router.DispatchInboundAsync(new ChannelInboundMessage("sl-retry", "slack", "C_RETRY", "m-retry-2", "u1", "U1", "hi2", 1002, "t2"), Ct);
-        var corr2 = bus.SentEnvelopes.Last(e => e.EnvelopeId == d2.EnvelopeId).CorrelationId!;
-        await bus.PublishEventAsync(new AgentRuntimeEvent("e-retry-2", mainAgent, null, AgentRuntimeEventKind.TurnCompleted, "d", 1003, corr2, "will fail"), Ct);
-        await V050TestHelpers.WaitUntilAsync(() => !customEvents.IsEmpty, Ct);
+        await V050TestHelpers.WaitUntilAsync(() => !customEvents.IsEmpty, Ct, timeoutMs: 8000);
+        var corr2 = harness.Agents.GetByAgent(mainAgent)!.Session.SnapshotEvents()
+            .Select(e => e.Data).OfType<AgentEnvelopePayload>().Last(p => p.Envelope.EnvelopeId == d2.EnvelopeId).Envelope.CorrelationId!;
         Assert.Contains(customEvents, ev => ev.Kind == AgentRuntimeEventKind.Custom && ev.CorrelationId == corr2);
-        Assert.Contains(ctx.Root.Logger.Buffer, msg => msg.Text.Contains("Outbound channel reply failed for binding 'sl-retry'", StringComparison.Ordinal));
+        Assert.Contains(harness.Ctx.Root.Logger.Buffer, msg => msg.Text.Contains("Outbound channel reply failed for binding 'sl-retry'", StringComparison.Ordinal));
+        await harness.Agents.GetByAgent(mainAgent)!.WhenIdle().WaitAsync(Ct);
 
-        // 3. Blocked outbound reply worker does not stall automation trigger worker.
+        // 3. Blocked outbound reply worker does not stall automation trigger worker waking real watchAgent.
         alwaysFail = false;
         blockNextOutbound = true;
-        var d3 = await router.DispatchInboundAsync(new ChannelInboundMessage("sl-retry", "slack", "C_RETRY", "m-iso-3", "u1", "U1", "hi3", 1004, "t3"), Ct);
-        var corr3 = bus.SentEnvelopes.Last(e => e.EnvelopeId == d3.EnvelopeId).CorrelationId!;
-        await bus.PublishEventAsync(new AgentRuntimeEvent("e-iso-reply", mainAgent, null, AgentRuntimeEventKind.TurnCompleted, "d", 1005, corr3, "slow reply"), Ct);
+        await router.DispatchInboundAsync(new ChannelInboundMessage("sl-retry", "slack", "C_RETRY", "m-iso-3", "u1", "U1", "hi3", 1004, "t3"), Ct);
         await outboundEntered.Task.WaitAsync(Ct);
+        await harness.Agents.GetByAgent(mainAgent)!.WhenIdle().WaitAsync(Ct);
 
-        await bus.PublishEventAsync(new AgentRuntimeEvent("e-iso-trig", mainAgent, null, AgentRuntimeEventKind.TurnFailed, "boom", 1006), Ct);
-        await V050TestHelpers.WaitUntilAsync(() => persistent.WokenAgents.Contains(watchAgent), Ct);
-        Assert.Contains(watchAgent, persistent.WokenAgents);
+        await harness.Bus.PublishEventAsync(new AgentRuntimeEvent("e-iso-trig", mainAgent, null, AgentRuntimeEventKind.TurnFailed, "boom", 1006), Ct);
+        await WaitForAgentEnvelopeAsync(harness, watchAgent, env => env.Body.Contains("boom", StringComparison.Ordinal));
+        await harness.Agents.GetByAgent(watchAgent)!.WhenIdle().WaitAsync(Ct);
         releaseOutbound.TrySetResult();
     }
 
@@ -1703,100 +1796,9 @@ public sealed class ChannelsAndAutomationTests
         public void Dispose() => TempTree.Delete(Root);
     }
 
-    private sealed class TestAgentDirectoryStore : IAgentDirectoryStore
+    /** Fault-injection-only message bus for tests exercising concurrency gates, queue overflow, and transient SendAsync failures. */
+    private sealed class FaultInjectingMessageBus : IAgentMessageBus
     {
-        private readonly Dictionary<AgentId, AgentProfile> _profiles = [];
-
-        public TestAgentDirectoryStore(Context ctx) => ctx.Provide(IAgentDirectoryStore.ServiceName, this);
-
-        public AgentProfile? Get(AgentId id) => _profiles.GetValueOrDefault(id);
-
-        public IReadOnlyList<AgentProfile> List() => [.. _profiles.Values];
-
-        public void Save(AgentProfile profile) => _profiles[profile.AgentId] = profile;
-
-        public bool Delete(AgentId id) => _profiles.Remove(id);
-    }
-
-    private sealed class TestPersistentAgentManager : IPersistentAgentManager
-    {
-        private readonly IAgentDirectoryStore _directory;
-
-        public List<AgentId> WokenAgents { get; } = [];
-
-        public TestPersistentAgentManager(Context ctx, IAgentDirectoryStore directory)
-        {
-            _directory = directory;
-            ctx.Provide(IPersistentAgentManager.ServiceName, this);
-        }
-
-        public Task<AgentProfile> CreateAsync(AgentProfileRegistration registration, CancellationToken cancellationToken = default)
-        {
-            var agentId = registration.AgentId ?? AgentId.New();
-            var profile = new AgentProfile(
-                agentId,
-                registration.Name,
-                registration.Description,
-                registration.BackendKind,
-                registration.InitialSessionId,
-                registration.InitialSessionId is { } sid ? [sid] : [],
-                AgentLifecycleState.Suspended,
-                registration.TargetMachine,
-                registration.TargetUri,
-                registration.Cwd,
-                registration.Options,
-                registration.AgentPreset,
-                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                registration.Capabilities,
-                registration.Metadata);
-            _directory.Save(profile);
-            return Task.FromResult(profile);
-        }
-
-        public AgentProfile? Get(AgentId id) => _directory.Get(id);
-
-        public IReadOnlyList<AgentProfile> List() => _directory.List();
-
-        public Task<IAgent> WakeAsync(AgentId id, CancellationToken cancellationToken = default)
-        {
-            if (_directory.Get(id) is { } profile)
-            {
-                WokenAgents.Add(id);
-                _directory.Save(profile with { State = AgentLifecycleState.Idle });
-            }
-            return Task.FromResult<IAgent>(null!);
-        }
-
-        public Task SuspendAsync(AgentId id, CancellationToken cancellationToken = default)
-        {
-            if (_directory.Get(id) is { } profile)
-                _directory.Save(profile with { State = AgentLifecycleState.Suspended });
-            return Task.CompletedTask;
-        }
-
-        public Task<AgentProfile> AttachSessionAsync(AgentId id, SessionId sessionId, CancellationToken cancellationToken = default)
-            => Task.FromResult(_directory.Get(id)!);
-
-        public Task<bool> DeleteAsync(AgentId id, CancellationToken cancellationToken = default)
-            => Task.FromResult(_directory.Delete(id));
-
-        public async Task<AgentExecutionSnapshot> SpawnAsync(
-            AgentProfileRegistration registration,
-            string? prompt = null,
-            bool waitForCompletion = false,
-            MessagePrincipal? sender = null,
-            int? delegationDepth = null,
-            CancellationToken cancellationToken = default)
-        {
-            var profile = await CreateAsync(registration, cancellationToken);
-            return new AgentExecutionSnapshot(profile.AgentId, profile.ActiveSessionId, profile.State, Completed: true);
-        }
-    }
-
-    private sealed class TestAgentMessageBus : IAgentMessageBus
-    {
-        private readonly IPersistentAgentManager? _agents;
         private readonly Lock _gate = new();
         private readonly List<(AgentEventSubscription Sub, Func<AgentRuntimeEvent, ValueTask>? Handler)> _subscriptions = [];
 
@@ -1809,11 +1811,7 @@ public sealed class ChannelsAndAutomationTests
         public AgentDeliveryStatus DefaultStatus { get; set; } = AgentDeliveryStatus.DeliveredLive;
         public AgentId? RejectTarget { get; set; }
 
-        public TestAgentMessageBus(Context ctx, IPersistentAgentManager? agents = null)
-        {
-            _agents = agents;
-            ctx.Provide(IAgentMessageBus.ServiceName, this);
-        }
+        public FaultInjectingMessageBus(Context ctx) => ctx.Provide(IAgentMessageBus.ServiceName, this);
 
         public async Task<AgentDeliveryResult> SendAsync(AgentEnvelope envelope, CancellationToken cancellationToken = default)
         {
@@ -1837,16 +1835,10 @@ public sealed class ChannelsAndAutomationTests
             if (OnSendGate is { } gate)
                 await gate(cancellationToken).ConfigureAwait(false);
 
-            if (NextStatus is { } explicitStatus)
-                return new AgentDeliveryResult(envelope.EnvelopeId, explicitStatus, envelope.TargetAgentId);
-
-            var status = DefaultStatus;
-            if (_agents?.Get(envelope.TargetAgentId) is { State: AgentLifecycleState.Suspended } && envelope.WakeIfSuspended)
-            {
-                await _agents.WakeAsync(envelope.TargetAgentId, cancellationToken).ConfigureAwait(false);
-                status = AgentDeliveryStatus.WokeAndDelivered;
-            }
-            return new AgentDeliveryResult(envelope.EnvelopeId, status, envelope.TargetAgentId);
+            return new AgentDeliveryResult(
+                envelope.EnvelopeId,
+                NextStatus ?? (envelope.WakeIfSuspended ? AgentDeliveryStatus.WokeAndDelivered : DefaultStatus),
+                envelope.TargetAgentId);
         }
 
         public Task<int> FlushOfflineAsync(AgentId agentId, CancellationToken cancellationToken = default)
@@ -1859,7 +1851,7 @@ public sealed class ChannelsAndAutomationTests
             var entry = (subscription, handler);
             lock (_gate)
                 _subscriptions.Add(entry);
-            return new Unsubscribe(() =>
+            return new CallbackDisposable(() =>
             {
                 lock (_gate)
                     _subscriptions.Remove(entry);
@@ -1888,11 +1880,6 @@ public sealed class ChannelsAndAutomationTests
                     continue;
                 await handler(runtimeEvent).ConfigureAwait(false);
             }
-        }
-
-        private sealed class Unsubscribe(Action remove) : IDisposable
-        {
-            public void Dispose() => remove();
         }
     }
 
@@ -1960,58 +1947,61 @@ public sealed class ChannelsAndAutomationTests
                     if (read == 0)
                         break;
                     total += read;
-                    var text = Encoding.UTF8.GetString(buffer, 0, total);
-                    var headerEnd = text.IndexOf("\r\n\r\n", StringComparison.Ordinal);
-                    if (headerEnd < 0)
-                        continue;
-
-                    var headerBlock = text[..headerEnd];
-                    var lines = headerBlock.Split("\r\n");
-                    var path = lines[0].Split(' ', 3)[1];
-                    string? auth = null;
-                    var contentLength = 0;
-                    foreach (var line in lines.Skip(1))
-                    {
-                        var idx = line.IndexOf(':');
-                        if (idx <= 0)
-                            continue;
-                        var key = line[..idx].Trim();
-                        var val = line[(idx + 1)..].Trim();
-                        if (string.Equals(key, "Authorization", StringComparison.OrdinalIgnoreCase))
-                            auth = val;
-                        else if (string.Equals(key, "Content-Length", StringComparison.OrdinalIgnoreCase))
-                            int.TryParse(val, out contentLength);
-                    }
-
-                    var headerByteCount = Encoding.ASCII.GetByteCount(headerBlock) + 4;
-                    while (total < headerByteCount + contentLength)
-                    {
-                        var more = await stream.ReadAsync(buffer.AsMemory(total), _cts.Token).ConfigureAwait(false);
-                        if (more == 0)
-                            break;
-                        total += more;
-                    }
-                    var body = Encoding.UTF8.GetString(buffer, headerByteCount, Math.Min(contentLength, total - headerByteCount));
-                    Received.Enqueue((path, auth, body));
-                    var ok = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
-                    await stream.WriteAsync(ok, _cts.Token).ConfigureAwait(false);
-                    break;
+                    if (Encoding.ASCII.GetString(buffer, 0, total).Contains("\r\n\r\n", StringComparison.Ordinal))
+                        break;
                 }
+
+                var rawText = Encoding.UTF8.GetString(buffer, 0, total);
+                var split = rawText.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                var headerSection = split >= 0 ? rawText[..split] : rawText;
+                var body = split >= 0 ? rawText[(split + 4)..] : "";
+                var headerLines = headerSection.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+                var path = headerLines.Length > 0 && headerLines[0].Split(' ') is [_, var reqTarget, ..]
+                    ? reqTarget
+                    : "/";
+
+                string? authorization = null;
+                var contentLength = 0;
+                foreach (var line in headerLines.Skip(1))
+                {
+                    var colon = line.IndexOf(':');
+                    if (colon <= 0)
+                        continue;
+                    var name = line[..colon].Trim();
+                    var value = line[(colon + 1)..].Trim();
+                    if (string.Equals(name, "Authorization", StringComparison.OrdinalIgnoreCase))
+                        authorization = value;
+                    else if (string.Equals(name, "Content-Length", StringComparison.OrdinalIgnoreCase))
+                        int.TryParse(value, out contentLength);
+                }
+
+                var remaining = contentLength - Encoding.UTF8.GetByteCount(body);
+                if (remaining > 0)
+                {
+                    var extra = new byte[remaining];
+                    var offset = 0;
+                    while (offset < remaining)
+                    {
+                        var read = await stream.ReadAsync(extra.AsMemory(offset, remaining - offset), _cts.Token).ConfigureAwait(false);
+                        if (read == 0)
+                            break;
+                        offset += read;
+                    }
+                    body += Encoding.UTF8.GetString(extra, 0, offset);
+                }
+
+                Received.Enqueue((path, authorization, body));
+                var okBytes = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                await stream.WriteAsync(okBytes, _cts.Token).ConfigureAwait(false);
+                await stream.FlushAsync(_cts.Token).ConfigureAwait(false);
             }
         }
 
         public async ValueTask DisposeAsync()
         {
-            await _cts.CancelAsync().ConfigureAwait(false);
+            await _cts.CancelAsync();
             _listener.Stop();
-            try
-            {
-                await _acceptTask.ConfigureAwait(false);
-            }
-            catch
-            {
-                // Ignore shutdown cancellation.
-            }
+            try { await _acceptTask; } catch { }
             _cts.Dispose();
         }
     }

@@ -15,10 +15,13 @@ public sealed record ChannelsPluginConfig
     /** 完整 webhook 监听前缀 URL。 */
     public string? ListenPrefix { get; init; }
 
-    /** 非回环监听时要求携带的访问令牌。 */
+    /** 非回环监听时要求携带的访问令牌（反代注入 Authorization: Bearer 或 X-Webhook-Auth）。 */
     public string? AuthToken { get; init; }
 
-    /** 渠道签名密钥与绑定级密钥字典。 */
+    /** 非回环监听允许接入的来源 IP/CIDR 白名单；配了白名单时可替代 authToken 直连平台回调。 */
+    public IReadOnlyList<string> AllowedCidrs { get; init; } = [];
+
+    /** 渠道签名密钥与绑定级密钥字典（仅接受平铺字符串值，如 <secretRef>、<secretRef>:encryptKey、<adapterKind>:botToken、<adapterKind>:webhookKey）。 */
     public Dictionary<string, object?> Secrets { get; init; } = [];
 
     /** Slack 机器人发送令牌。 */
@@ -26,12 +29,6 @@ public sealed record ChannelsPluginConfig
 
     /** Discord 机器人发送令牌。 */
     public string? DiscordBotToken { get; init; }
-
-    /** 飞书机器人发送令牌。 */
-    public string? FeishuBotToken { get; init; }
-
-    /** 钉钉机器人发送令牌。 */
-    public string? DingTalkBotToken { get; init; }
 
     /** 企业微信机器人发送密钥。 */
     public string? WeComWebhookKey { get; init; }
@@ -50,13 +47,25 @@ public sealed record ChannelsPluginConfig
             ListenPort = IntOf(map, "listenPort") ?? 0,
             ListenPrefix = StringOf(map, "listenPrefix"),
             AuthToken = StringOf(map, "authToken"),
+            AllowedCidrs = StringListOf(map, "allowedCidrs"),
             Secrets = DictOf(map, "secrets"),
             SlackBotToken = StringOf(map, "slackBotToken"),
             DiscordBotToken = StringOf(map, "discordBotToken"),
-            FeishuBotToken = StringOf(map, "feishuBotToken"),
-            DingTalkBotToken = StringOf(map, "dingTalkBotToken"),
             WeComWebhookKey = StringOf(map, "weComWebhookKey"),
         };
+    }
+
+    private static IReadOnlyList<string> StringListOf(IReadOnlyDictionary<string, object?> map, string key)
+    {
+        if (LookupIgnoreCase(map, key) is not IEnumerable<object?> items)
+            return [];
+        List<string> result = [];
+        foreach (var item in items)
+        {
+            if (item is string text && !string.IsNullOrWhiteSpace(text))
+                result.Add(text.Trim());
+        }
+        return result;
     }
 
     private static object? LookupIgnoreCase(IReadOnlyDictionary<string, object?> map, string key)

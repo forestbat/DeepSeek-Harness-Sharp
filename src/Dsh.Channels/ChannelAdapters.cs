@@ -13,8 +13,20 @@ namespace Dsh.Channels;
 
 internal sealed record WebhookHandleResult(
     int StatusCode,
-    string JsonBody,
-    string ContentType = "application/json; charset=utf-8");
+    string Body,
+    string ContentType = ChannelAdapterSupport.JsonContentType);
+
+internal interface IWebhookInboundAdapter
+{
+    IReadOnlyList<string> Routes { get; }
+
+    Task<WebhookHandleResult> HandleHttpAsync(
+        string method,
+        IReadOnlyDictionary<string, string> queryParams,
+        IReadOnlyDictionary<string, string> headers,
+        byte[] rawBody,
+        CancellationToken cancellationToken);
+}
 
 internal static class ChannelAdapterSupport
 {
@@ -31,7 +43,8 @@ internal static class ChannelAdapterSupport
         string eventName,
         string triggerSummary,
         string deliveryId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<WebhookAckResponse, WebhookHandleResult>? formatSuccess = null)
     {
         var delivery = await router.DispatchInboundAsync(inbound, cancellationToken).ConfigureAwait(false);
         if (delivery.Status == AgentDeliveryStatus.Rejected)
@@ -54,7 +67,37 @@ internal static class ChannelAdapterSupport
                     "One or more automation triggers were rejected."));
         }
 
-        return JsonAck(200, new WebhookAckResponse(true, delivery.Status.ToString(), delivery.EnvelopeId, triggers.FiredCount));
+        var ack = new WebhookAckResponse(true, delivery.Status.ToString(), delivery.EnvelopeId, triggers.FiredCount);
+        return formatSuccess is not null ? formatSuccess(ack) : JsonAck(200, ack);
+    }
+
+    public static Task<WebhookHandleResult> HandlePostOnlyAsync(
+        string method,
+        Func<Task<WebhookHandleResult>> handlePost)
+        => string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase)
+            ? handlePost()
+            : Task.FromResult(MethodNotAllowed());
+
+    public static WebhookHandleResult MethodNotAllowed()
+        => ErrorResult(405, "Method not allowed.");
+
+    public static WebhookHandleResult EmptyPlainTextAck()
+        => new(200, "", PlainTextContentType);
+
+    public static string? ReadParam(
+        IReadOnlyDictionary<string, string> queryParams,
+        IReadOnlyDictionary<string, string> headers,
+        string queryName,
+        params string[] headerNames)
+    {
+        if (queryParams.TryGetValue(queryName, out var queryVal) && !string.IsNullOrWhiteSpace(queryVal))
+            return queryVal;
+        foreach (var headerName in headerNames)
+        {
+            if (headers.TryGetValue(headerName, out var headerVal) && !string.IsNullOrWhiteSpace(headerVal))
+                return headerVal;
+        }
+        return null;
     }
 
     public static async Task PostJsonAsync<TPayload>(
@@ -194,12 +237,22 @@ internal static class ChannelAdapterSupport
         => JsonSerializer.Serialize(new WebhookAckResponse(false, Error: message), DshChannelsJsonContext.Default.WebhookAckResponse);
 }
 
-public sealed class WebhookChannelAdapter(ExternalChannelRouter router, Func<HttpClient> httpFactory) : IExternalChannelAdapter
+public sealed class WebhookChannelAdapter(ExternalChannelRouter router, Func<HttpClient> httpFactory) : IExternalChannelAdapter, IWebhookInboundAdapter
 {
     public const string Kind = "github";
     private const string SignaturePrefix = "sha256=";
+    private static readonly string[] InboundRoutes = ["/webhooks/github"];
 
     public string AdapterKind => Kind;
+    IReadOnlyList<string> IWebhookInboundAdapter.Routes => InboundRoutes;
+
+    Task<WebhookHandleResult> IWebhookInboundAdapter.HandleHttpAsync(
+        string method,
+        IReadOnlyDictionary<string, string> queryParams,
+        IReadOnlyDictionary<string, string> headers,
+        byte[] rawBody,
+        CancellationToken cancellationToken)
+        => ChannelAdapterSupport.HandlePostOnlyAsync(method, () => HandleInboundAsync(headers, rawBody, cancellationToken));
 
     public async Task SendAsync(ChannelBinding binding, ChannelOutboundMessage message, CancellationToken cancellationToken = default)
     {
@@ -306,12 +359,22 @@ public sealed class WebhookChannelAdapter(ExternalChannelRouter router, Func<Htt
     }
 }
 
-public sealed class SlackChannelAdapter(ExternalChannelRouter router, Func<HttpClient> httpFactory) : IExternalChannelAdapter
+public sealed class SlackChannelAdapter(ExternalChannelRouter router, Func<HttpClient> httpFactory) : IExternalChannelAdapter, IWebhookInboundAdapter
 {
     public const string Kind = "slack";
     private const string SignatureVersionPrefix = "v0=";
+    private static readonly string[] InboundRoutes = ["/webhooks/slack"];
 
     public string AdapterKind => Kind;
+    IReadOnlyList<string> IWebhookInboundAdapter.Routes => InboundRoutes;
+
+    Task<WebhookHandleResult> IWebhookInboundAdapter.HandleHttpAsync(
+        string method,
+        IReadOnlyDictionary<string, string> queryParams,
+        IReadOnlyDictionary<string, string> headers,
+        byte[] rawBody,
+        CancellationToken cancellationToken)
+        => ChannelAdapterSupport.HandlePostOnlyAsync(method, () => HandleInboundAsync(headers, rawBody, cancellationToken));
 
     public async Task SendAsync(ChannelBinding binding, ChannelOutboundMessage message, CancellationToken cancellationToken = default)
     {
@@ -453,11 +516,24 @@ public sealed class SlackChannelAdapter(ExternalChannelRouter router, Func<HttpC
     }
 }
 
-public sealed class DiscordChannelAdapter(ExternalChannelRouter router, Func<HttpClient> httpFactory) : IExternalChannelAdapter
+public sealed class DiscordChannelAdapter(ExternalChannelRouter router, Func<HttpClient> httpFactory) : IExternalChannelAdapter, IWebhookInboundAdapter
 {
     public const string Kind = "discord";
+    private const int InteractionPingType = 1;
+    private const int InteractionApplicationCommandType = 2;
+    private const int DeferredChannelMessageType = 5;
+    private static readonly string[] InboundRoutes = ["/webhooks/discord"];
 
     public string AdapterKind => Kind;
+    IReadOnlyList<string> IWebhookInboundAdapter.Routes => InboundRoutes;
+
+    Task<WebhookHandleResult> IWebhookInboundAdapter.HandleHttpAsync(
+        string method,
+        IReadOnlyDictionary<string, string> queryParams,
+        IReadOnlyDictionary<string, string> headers,
+        byte[] rawBody,
+        CancellationToken cancellationToken)
+        => ChannelAdapterSupport.HandlePostOnlyAsync(method, () => HandleInboundAsync(headers, rawBody, cancellationToken));
 
     public async Task SendAsync(ChannelBinding binding, ChannelOutboundMessage message, CancellationToken cancellationToken = default)
     {
@@ -493,14 +569,20 @@ public sealed class DiscordChannelAdapter(ExternalChannelRouter router, Func<Htt
         if (binding is null)
             return ChannelAdapterSupport.ErrorResult(401, "No matching Discord binding or invalid signature.");
 
-        if (root.TryGetProperty("type", out var typeProp) && typeProp.ValueKind == JsonValueKind.Number && typeProp.GetInt32() == 1)
-            return new WebhookHandleResult(200, JsonSerializer.Serialize(new DiscordPongResponse(1), DshChannelsJsonContext.Default.DiscordPongResponse));
+        var interactionType = root.TryGetProperty("type", out var typeProp) && typeProp.ValueKind == JsonValueKind.Number
+            ? typeProp.GetInt32()
+            : (int?)null;
+        if (interactionType == InteractionPingType)
+            return new WebhookHandleResult(200, JsonSerializer.Serialize(new DiscordPongResponse(InteractionPingType), DshChannelsJsonContext.Default.DiscordPongResponse));
 
         var (body, eventType) = ExtractDiscordBody(root);
         if (string.IsNullOrWhiteSpace(body))
             return ChannelAdapterSupport.IgnoredAck();
 
         var inbound = BuildInboundMessage(binding, root, rawBody, channelId, body, eventType);
+        Func<WebhookAckResponse, WebhookHandleResult>? formatSuccess = interactionType == InteractionApplicationCommandType
+            ? static _ => new WebhookHandleResult(200, JsonSerializer.Serialize(new DiscordPongResponse(DeferredChannelMessageType), DshChannelsJsonContext.Default.DiscordPongResponse))
+            : null;
         return await ChannelAdapterSupport.DispatchAndFireAsync(
             router,
             inbound,
@@ -508,7 +590,8 @@ public sealed class DiscordChannelAdapter(ExternalChannelRouter router, Func<Htt
             eventType,
             body,
             inbound.ExternalMessageId,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            formatSuccess).ConfigureAwait(false);
     }
 
     public static bool VerifyEd25519Signature(
@@ -613,12 +696,22 @@ public sealed class DiscordChannelAdapter(ExternalChannelRouter router, Func<Htt
     }
 }
 
-public sealed class FeishuChannelAdapter(ExternalChannelRouter router, Func<HttpClient> httpFactory) : IExternalChannelAdapter
+public sealed class FeishuChannelAdapter(ExternalChannelRouter router, Func<HttpClient> httpFactory) : IExternalChannelAdapter, IWebhookInboundAdapter
 {
     public const string Kind = "feishu";
     private const int AesIvSize = 16;
+    private static readonly string[] InboundRoutes = ["/webhooks/feishu", "/webhooks/lark"];
 
     public string AdapterKind => Kind;
+    IReadOnlyList<string> IWebhookInboundAdapter.Routes => InboundRoutes;
+
+    Task<WebhookHandleResult> IWebhookInboundAdapter.HandleHttpAsync(
+        string method,
+        IReadOnlyDictionary<string, string> queryParams,
+        IReadOnlyDictionary<string, string> headers,
+        byte[] rawBody,
+        CancellationToken cancellationToken)
+        => ChannelAdapterSupport.HandlePostOnlyAsync(method, () => HandleInboundAsync(headers, rawBody, cancellationToken));
 
     public async Task SendAsync(ChannelBinding binding, ChannelOutboundMessage message, CancellationToken cancellationToken = default)
     {
@@ -638,7 +731,7 @@ public sealed class FeishuChannelAdapter(ExternalChannelRouter router, Func<Http
             binding.OutboundUrl,
             payload,
             DshChannelsJsonContext.Default.FeishuOutboundPayload,
-            ChannelAdapterSupport.BearerAuth(router, binding, Kind),
+            authorization: null,
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -1001,12 +1094,22 @@ public sealed class FeishuChannelAdapter(ExternalChannelRouter router, Func<Http
         => $"feishu-sha256:{Convert.ToHexStringLower(SHA256.HashData(rawBody))}";
 }
 
-public sealed class DingTalkChannelAdapter(ExternalChannelRouter router, Func<HttpClient> httpFactory) : IExternalChannelAdapter
+public sealed class DingTalkChannelAdapter(ExternalChannelRouter router, Func<HttpClient> httpFactory) : IExternalChannelAdapter, IWebhookInboundAdapter
 {
     public const string Kind = "dingtalk";
     private const long ReplayWindowSeconds = 3600;
+    private static readonly string[] InboundRoutes = ["/webhooks/dingtalk"];
 
     public string AdapterKind => Kind;
+    IReadOnlyList<string> IWebhookInboundAdapter.Routes => InboundRoutes;
+
+    Task<WebhookHandleResult> IWebhookInboundAdapter.HandleHttpAsync(
+        string method,
+        IReadOnlyDictionary<string, string> queryParams,
+        IReadOnlyDictionary<string, string> headers,
+        byte[] rawBody,
+        CancellationToken cancellationToken)
+        => ChannelAdapterSupport.HandlePostOnlyAsync(method, () => HandleInboundAsync(headers, queryParams, rawBody, cancellationToken));
 
     public async Task SendAsync(ChannelBinding binding, ChannelOutboundMessage message, CancellationToken cancellationToken = default)
     {
@@ -1027,12 +1130,13 @@ public sealed class DingTalkChannelAdapter(ExternalChannelRouter router, Func<Ht
             targetUrl,
             new BotTextOutboundPayload("text", new BotTextContent(message.Body)),
             DshChannelsJsonContext.Default.BotTextOutboundPayload,
-            ChannelAdapterSupport.BearerAuth(router, binding, Kind),
+            authorization: null,
             cancellationToken).ConfigureAwait(false);
     }
 
     internal async Task<WebhookHandleResult> HandleInboundAsync(
         IReadOnlyDictionary<string, string> headers,
+        IReadOnlyDictionary<string, string> queryParams,
         byte[] rawBody,
         CancellationToken cancellationToken)
     {
@@ -1044,7 +1148,7 @@ public sealed class DingTalkChannelAdapter(ExternalChannelRouter router, Func<Ht
         var conversationId = ChannelAdapterSupport.GetString(root, "conversationId");
         headers.TryGetValue("x-dsh-binding-id", out var explicitBindingId);
         var candidates = router.FindBindings(Kind, conversationId, explicitBindingId);
-        var binding = VerifyMatchingBinding(candidates, headers);
+        var binding = VerifyMatchingBinding(candidates, headers, queryParams);
         if (binding is null)
             return ChannelAdapterSupport.ErrorResult(401, "Missing or invalid DingTalk timestamp or sign.");
 
@@ -1060,7 +1164,12 @@ public sealed class DingTalkChannelAdapter(ExternalChannelRouter router, Func<Ht
             inbound.EventType ?? "text",
             text,
             inbound.ExternalMessageId,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            static ack => new WebhookHandleResult(
+                200,
+                JsonSerializer.Serialize(
+                    new BotTextOutboundPayload("text", new BotTextContent($"Accepted ({ack.Status}, triggers={ack.TriggersFired ?? 0})")),
+                    DshChannelsJsonContext.Default.BotTextOutboundPayload))).ConfigureAwait(false);
     }
 
     public static string ComputeSign(string secret, string timestampMs)
@@ -1081,15 +1190,18 @@ public sealed class DingTalkChannelAdapter(ExternalChannelRouter router, Func<Ht
         return ChannelAdapterSupport.FixedTimeEqualsUtf8(expectedSign, signHeader.Trim());
     }
 
-    private ChannelBinding? VerifyMatchingBinding(IReadOnlyList<ChannelBinding> candidates, IReadOnlyDictionary<string, string> headers)
+    private ChannelBinding? VerifyMatchingBinding(
+        IReadOnlyList<ChannelBinding> candidates,
+        IReadOnlyDictionary<string, string> headers,
+        IReadOnlyDictionary<string, string> queryParams)
     {
-        headers.TryGetValue("timestamp", out var tsHeader);
-        headers.TryGetValue("sign", out var signHeader);
+        var timestamp = ChannelAdapterSupport.ReadParam(queryParams, headers, "timestamp", "timestamp");
+        var sign = ChannelAdapterSupport.ReadParam(queryParams, headers, "sign", "sign");
         var now = router.Clock.GetUtcNow();
         foreach (var binding in candidates)
         {
             var secret = router.ResolveSecret(binding);
-            if (!string.IsNullOrEmpty(secret) && VerifySignature(secret, tsHeader, signHeader, now))
+            if (!string.IsNullOrEmpty(secret) && VerifySignature(secret, timestamp, sign, now))
                 return binding;
         }
         return null;
@@ -1124,7 +1236,7 @@ public sealed class DingTalkChannelAdapter(ExternalChannelRouter router, Func<Ht
     }
 }
 
-public sealed class WeComChannelAdapter(ExternalChannelRouter router, Func<HttpClient> httpFactory) : IExternalChannelAdapter
+public sealed class WeComChannelAdapter(ExternalChannelRouter router, Func<HttpClient> httpFactory) : IExternalChannelAdapter, IWebhookInboundAdapter
 {
     public const string Kind = "wecom";
     private const int AesKeySize = 32;
@@ -1134,6 +1246,7 @@ public sealed class WeComChannelAdapter(ExternalChannelRouter router, Func<HttpC
     private const int MessageLengthHeaderOffset = RandomPrefixSize;
     private const int MessageBodyOffset = RandomPrefixSize + sizeof(int);
     private const int Sha1HexLength = 40;
+    private static readonly string[] InboundRoutes = ["/webhooks/wecom"];
 
     internal readonly record struct WeComCredentials(
         string? Token,
@@ -1146,6 +1259,21 @@ public sealed class WeComChannelAdapter(ExternalChannelRouter router, Func<HttpC
     private readonly record struct WeComDecodeResult(bool Authorized, WeComSignedMessage? Message);
 
     public string AdapterKind => Kind;
+    IReadOnlyList<string> IWebhookInboundAdapter.Routes => InboundRoutes;
+
+    Task<WebhookHandleResult> IWebhookInboundAdapter.HandleHttpAsync(
+        string method,
+        IReadOnlyDictionary<string, string> queryParams,
+        IReadOnlyDictionary<string, string> headers,
+        byte[] rawBody,
+        CancellationToken cancellationToken)
+    {
+        if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase))
+            return HandleVerificationAsync(headers, queryParams);
+        if (string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase))
+            return HandleInboundAsync(headers, queryParams, rawBody, cancellationToken);
+        return Task.FromResult(ChannelAdapterSupport.MethodNotAllowed());
+    }
 
     public async Task SendAsync(ChannelBinding binding, ChannelOutboundMessage message, CancellationToken cancellationToken = default)
     {
@@ -1158,7 +1286,7 @@ public sealed class WeComChannelAdapter(ExternalChannelRouter router, Func<HttpC
             targetUrl,
             new BotTextOutboundPayload("text", new BotTextContent(message.Body)),
             DshChannelsJsonContext.Default.BotTextOutboundPayload,
-            ChannelAdapterSupport.BearerAuth(router, binding, Kind),
+            authorization: null,
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -1166,9 +1294,9 @@ public sealed class WeComChannelAdapter(ExternalChannelRouter router, Func<HttpC
         IReadOnlyDictionary<string, string> headers,
         IReadOnlyDictionary<string, string> queryParams)
     {
-        var signature = ReadParam(queryParams, headers, "msg_signature", "msg_signature");
-        var timestamp = ReadParam(queryParams, headers, "timestamp", "timestamp");
-        var nonce = ReadParam(queryParams, headers, "nonce", "nonce");
+        var signature = ChannelAdapterSupport.ReadParam(queryParams, headers, "msg_signature", "msg_signature");
+        var timestamp = ChannelAdapterSupport.ReadParam(queryParams, headers, "timestamp", "timestamp");
+        var nonce = ChannelAdapterSupport.ReadParam(queryParams, headers, "nonce", "nonce");
         var echoStr = queryParams.GetValueOrDefault("echostr");
         if (string.IsNullOrWhiteSpace(signature)
             || string.IsNullOrWhiteSpace(nonce)
@@ -1296,9 +1424,9 @@ public sealed class WeComChannelAdapter(ExternalChannelRouter router, Func<HttpC
 
         var encrypted = outerXml.Element("Encrypt")?.Value;
         var outerToUser = outerXml.Element("ToUserName")?.Value;
-        var signature = ReadParam(queryParams, headers, "msg_signature", "x-wecom-signature", "msg_signature");
-        var timestamp = ReadParam(queryParams, headers, "timestamp", "timestamp");
-        var nonce = ReadParam(queryParams, headers, "nonce", "nonce");
+        var signature = ChannelAdapterSupport.ReadParam(queryParams, headers, "msg_signature", "x-wecom-signature", "msg_signature");
+        var timestamp = ChannelAdapterSupport.ReadParam(queryParams, headers, "timestamp", "timestamp");
+        var nonce = ChannelAdapterSupport.ReadParam(queryParams, headers, "nonce", "nonce");
         if (string.IsNullOrWhiteSpace(encrypted)
             || string.IsNullOrWhiteSpace(signature)
             || string.IsNullOrWhiteSpace(nonce)
@@ -1328,9 +1456,9 @@ public sealed class WeComChannelAdapter(ExternalChannelRouter router, Func<HttpC
         if (doc is null)
             return ChannelAdapterSupport.ErrorResult(400, "Invalid JSON payload.");
 
-        var signature = ReadParam(queryParams, headers, "msg_signature", "x-wecom-signature", "msg_signature");
-        var timestamp = ReadParam(queryParams, headers, "timestamp", "timestamp");
-        var nonce = ReadParam(queryParams, headers, "nonce", "nonce");
+        var signature = ChannelAdapterSupport.ReadParam(queryParams, headers, "msg_signature", "x-wecom-signature", "msg_signature");
+        var timestamp = ChannelAdapterSupport.ReadParam(queryParams, headers, "timestamp", "timestamp");
+        var nonce = ChannelAdapterSupport.ReadParam(queryParams, headers, "nonce", "nonce");
         if (string.IsNullOrWhiteSpace(signature)
             || string.IsNullOrWhiteSpace(nonce)
             || !ChannelAdapterSupport.ValidateUnixTimestamp(timestamp, router.Clock.GetUtcNow(), ChannelAdapterSupport.DefaultReplayWindowSeconds))
@@ -1355,7 +1483,7 @@ public sealed class WeComChannelAdapter(ExternalChannelRouter router, Func<HttpC
         CancellationToken cancellationToken)
     {
         if (parsed is not { } msg)
-            return ChannelAdapterSupport.IgnoredAck();
+            return ChannelAdapterSupport.EmptyPlainTextAck();
         var chatId = msg.ChatId ?? binding.ChannelKey;
         var inbound = new ChannelInboundMessage(
             binding.BindingId,
@@ -1376,7 +1504,8 @@ public sealed class WeComChannelAdapter(ExternalChannelRouter router, Func<HttpC
             msg.EventType,
             msg.Body,
             msg.MsgId,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            static _ => ChannelAdapterSupport.EmptyPlainTextAck()).ConfigureAwait(false);
     }
 
     private WeComDecodeResult TryDecryptXmlBinding(
@@ -1421,12 +1550,17 @@ public sealed class WeComChannelAdapter(ExternalChannelRouter router, Func<HttpC
         string nonce)
     {
         var creds = ResolveWeComCredentials(binding);
-        if (string.IsNullOrEmpty(creds.Token) || !VerifyJsonSignature(creds.Token, timestamp, nonce, rawBody, signature))
+        if (string.IsNullOrEmpty(creds.Token))
+            return default;
+
+        var encrypted = ChannelAdapterSupport.GetString(root, "encrypt");
+        var signedPayload = encrypted is { Length: > 0 } ? encrypted : Encoding.UTF8.GetString(rawBody);
+        if (!VerifyWeComSha1(creds.Token, timestamp, nonce, signedPayload, signature))
             return default;
 
         var effectiveRoot = root;
         JsonDocument? decryptedDoc = null;
-        if (ChannelAdapterSupport.GetString(root, "encrypt") is { Length: > 0 } encrypted)
+        if (encrypted is { Length: > 0 })
         {
             if (string.IsNullOrEmpty(creds.EncodingAesKey)
                 || TryDecryptPayload(creds.EncodingAesKey, encrypted, creds.ReceiveId) is not { } plainJson)
@@ -1466,21 +1600,6 @@ public sealed class WeComChannelAdapter(ExternalChannelRouter router, Func<HttpC
         return new WeComDecodeResult(Authorized: true, new WeComSignedMessage(body, chatId, sender, msgId, msgType));
     }
 
-    private static bool VerifyJsonSignature(string token, string timestamp, string nonce, byte[] rawBody, string signature)
-    {
-        var rawText = Encoding.UTF8.GetString(rawBody);
-        if (VerifyWeComSha1(token, timestamp, nonce, rawText, signature))
-            return true;
-        if (ChannelAdapterSupport.VerifyHmacSha256Hex(token, rawBody, signature, "sha256=")
-            || ChannelAdapterSupport.VerifyHmacSha256Hex(token, rawBody, signature, ""))
-        {
-            return true;
-        }
-        var prefixed = Encoding.UTF8.GetBytes($"{timestamp}\n{nonce}\n{rawText}");
-        return ChannelAdapterSupport.VerifyHmacSha256Hex(token, prefixed, signature, "sha256=")
-            || ChannelAdapterSupport.VerifyHmacSha256Hex(token, prefixed, signature, "");
-    }
-
     private static bool ChannelMatchesWeCom(ChannelBinding binding, string? innerChatId, string? outerToUser)
     {
         if (binding.ChannelKey == "*")
@@ -1489,7 +1608,7 @@ public sealed class WeComChannelAdapter(ExternalChannelRouter router, Func<HttpC
             return true;
         if (!string.IsNullOrWhiteSpace(outerToUser) && string.Equals(binding.ChannelKey, outerToUser, StringComparison.OrdinalIgnoreCase))
             return true;
-        return string.IsNullOrWhiteSpace(innerChatId) && string.IsNullOrWhiteSpace(outerToUser);
+        return false;
     }
 
     private static string? TryDecryptPayload(string encodingAesKey, string cipherBase64, string? expectedReceiveId)
@@ -1561,21 +1680,5 @@ public sealed class WeComChannelAdapter(ExternalChannelRouter router, Func<HttpC
         {
             return null;
         }
-    }
-
-    private static string? ReadParam(
-        IReadOnlyDictionary<string, string> queryParams,
-        IReadOnlyDictionary<string, string> headers,
-        string queryName,
-        params string[] headerNames)
-    {
-        if (queryParams.TryGetValue(queryName, out var queryVal) && !string.IsNullOrWhiteSpace(queryVal))
-            return queryVal;
-        foreach (var headerName in headerNames)
-        {
-            if (headers.TryGetValue(headerName, out var headerVal) && !string.IsNullOrWhiteSpace(headerVal))
-                return headerVal;
-        }
-        return null;
     }
 }

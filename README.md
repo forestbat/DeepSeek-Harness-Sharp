@@ -336,9 +336,10 @@ scripts:
 
 `@deepseek-ai/dsh-channels` 将外部消息与事件路由到本地持久 Agent，支持 GitHub、Slack、Discord、飞书 / Lark、钉钉与企业微信。
 
-- 默认不打开网络监听；仅当 `settings.yaml` 的 `plugins."@deepseek-ai/dsh-channels"` 配置了 `listenPort` 或 `listenPrefix`（非回环地址须同时配置 `authToken`）时才启动本地 webhook HTTP 监听，或在会话中通过 `/channel listener start` 手动启停。
-- 入站消息经平台签名或加密校验并按外部消息 ID 去重后，通过 `IAgentMessageBus` 以受限外部信任级别投递并唤醒目标持久 Agent，回合结束后将文本回复回发到原会话或线程。
-- 签名密钥、加密密钥与机器人令牌配置在 `settings.yaml` 的 `plugins."@deepseek-ai/dsh-channels".secrets` 与对应平台 token 字段中，仅驻留内存，不作为模型工具参数暴露。
+- 默认不打开网络监听；仅当 `settings.yaml` 的 `plugins."@deepseek-ai/dsh-channels"` 配置了 `listenPort` 或 `listenPrefix`（仅接受 `http://<host>:<port>`，不可带路径或 `https://`）时才启动本地 webhook HTTP 监听，或在会话中通过 `/channel listener start` 手动启停。
+- 监听非回环地址时必须至少配置 `authToken` 或 `allowedCidrs` 之一：`authToken` 会校验 `Authorization: Bearer` 或 `X-Webhook-Auth` 请求头（适合前置反向代理注入鉴权头；第三方平台原生回调不携带该头）；平台直连请配置 `allowedCidrs` 限制来源 IP，所有 `/webhooks/*` 路由同时强制执行各自平台的签名或加解密校验。
+- 入站消息经平台签名或加密校验并按外部消息 ID 去重后，通过 `IAgentMessageBus` 以受限外部信任级别投递并唤醒目标持久 Agent，回合结束后将文本回复回发到原会话或线程（Slack / Discord 通过 Bearer / Bot 令牌发送；飞书与钉钉使用自定义机器人 webhook URL + `sign`；企业微信自动附加 `?key=`，不再发送无效的 Bearer 头）。
+- `plugins."@deepseek-ai/dsh-channels".secrets` 只接受平铺字符串键值对，不支持嵌套 YAML 映射（非字符串值会记录警告并忽略）。常用键约定：`<secretRef>`（入站验签密钥，企业微信加密模式用 `<token>:<encodingAesKey>:<receiveId>` 拼接或拆为 `<secretRef>:encodingAesKey` / `<secretRef>:receiveId`）、`<secretRef>:encryptKey`（飞书加密密钥）、`<secretRef>:botToken` / `<bindingId>:botToken` / `<adapterKind>:botToken`、`<secretRef>:webhookKey` / `<bindingId>:webhookKey` / `<adapterKind>:webhookKey`。所有密钥仅驻留内存，不作为模型工具参数暴露。
 - 工具 `channel_bind`、`channel_send`、`trigger_add`、`trigger_list` 归入渐进式披露分组 `channels`（默认隐藏，由 `tool_router` 按需展开），并配套 `/channel` 命令族与支持外部 webhook 及 Agent 运行时事件（`turn.completed`、`turn.failed`、`approval.requested`）的自动化触发规则。
 
 ### 其他功能

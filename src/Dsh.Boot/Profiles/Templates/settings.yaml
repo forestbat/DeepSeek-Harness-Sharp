@@ -784,20 +784,18 @@ plugins:
 #   listenHost: "127.0.0.1"
 #   本地 webhook 监听端口
 #   listenPort:
-#   完整 webhook 监听前缀 URL
+#   仅支持 http://<host>:<port>（不含路径/查询/TLS，TLS 与路径重写需交由反代完成）
 #   listenPrefix:
-#   非回环监听时要求携带的访问令牌
+#   非回环监听访问令牌（启用时要求反代在请求头注入 Authorization: Bearer 或 X-Webhook-Auth）
 #   authToken:
-#   渠道签名密钥与绑定级密钥字典
+#   非回环监听来源 IP/CIDR 白名单（未设 authToken 时用于平台回调直连准入）
+#   allowedCidrs: []
+#   渠道签名/加解密/机器人密钥字典（仅平铺字符串值：<secretRef>、<secretRef>:encryptKey、<secretRef>:encodingAesKey、<secretRef>:receiveId、<secretRef>:botToken、<bindingId>:botToken、<adapterKind>:botToken、<secretRef>:webhookKey、<bindingId>:webhookKey、<adapterKind>:webhookKey）
 #   secrets: {}
 #   Slack 机器人发送令牌
 #   slackBotToken:
 #   Discord 机器人发送令牌
 #   discordBotToken:
-#   飞书机器人发送令牌
-#   feishuBotToken:
-#   钉钉机器人发送令牌
-#   dingTalkBotToken:
 #   企业微信机器人发送密钥
 #   weComWebhookKey:
 # 快照恢复点

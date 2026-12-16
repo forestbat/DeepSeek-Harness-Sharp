@@ -71,6 +71,11 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IAs
     {
         _clock = clock ?? TimeProvider.System;
         _channelsDirectory = ChannelStorage.ResolveChannelsDirectory(ctx, channelsDirectory);
+        if (_channelsDirectory is null)
+        {
+            ctx.LoggerFor("channels").Warn(
+                "Channel persistence is disabled because neither plugins.\"@deepseek-ai/dsh-channels\".channelsDir nor dshHomePath/DshPaths is configured; bindings, triggers, and dedup history will stay in memory only.");
+        }
         _triggerEngine = new AutomationTriggerEngine(ctx, this);
         LoadFromDisk();
     }
@@ -196,6 +201,7 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IAs
         ArgumentException.ThrowIfNullOrWhiteSpace(binding.AdapterKind);
         ArgumentException.ThrowIfNullOrWhiteSpace(binding.ChannelKey);
         ArgumentException.ThrowIfNullOrWhiteSpace(binding.TargetAgentId.Value);
+        ValidateTargetAgentExists(binding.TargetAgentId);
 
         var normalized = binding.CreatedAt > 0
             ? binding
@@ -271,7 +277,10 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IAs
 
         var bus = Ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false);
         if (bus is null)
-            return RejectedResult(envelopeId, binding!.TargetAgentId, "IAgentMessageBus is not available.");
+            return RejectedResult(
+                envelopeId,
+                binding!.TargetAgentId,
+                "IAgentMessageBus is not available; register AgentMessageBus in the host Context (for example via HarnessComposer / Dsh.Agent) before dispatching inbound channel messages.");
 
         var dedupKey = string.IsNullOrWhiteSpace(message.ExternalMessageId) ? null : $"{binding!.BindingId}:{message.ExternalMessageId}";
         var reservation = ReserveDedup(dedupKey);
@@ -305,6 +314,7 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IAs
         ArgumentException.ThrowIfNullOrWhiteSpace(rule.SourceKind);
         ArgumentException.ThrowIfNullOrWhiteSpace(rule.EventPattern);
         ArgumentException.ThrowIfNullOrWhiteSpace(rule.TargetAgentId.Value);
+        ValidateTargetAgentExists(rule.TargetAgentId);
 
         var normalized = rule.CreatedAt > 0
             ? rule
@@ -886,6 +896,23 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IAs
 
     private static string ExtractAssistantText(AssistantMessage message)
         => string.Concat(message.Content.OfType<TextBlock>().Select(block => block.Text));
+
+    private void ValidateTargetAgentExists(AgentId agentId)
+    {
+        var directory = Ctx.Get<IAgentDirectoryStore>(IAgentDirectoryStore.ServiceName, false);
+        var manager = Ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, false);
+        var registry = Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false);
+        if (directory is null && manager is null && registry is null)
+            return;
+        if (directory?.Get(agentId) is not null
+            || manager?.Get(agentId) is not null
+            || registry?.GetByAgent(agentId) is not null)
+        {
+            return;
+        }
+        throw new ArgumentException(
+            $"Target agent '{agentId.Value}' is not registered; create the persistent agent first (for example with persistent_agent_spawn or /agents) before binding a channel or trigger.");
+    }
 
     private static AgentDeliveryResult? ValidateInboundRoute(ChannelBinding? binding, string envelopeId)
     {
