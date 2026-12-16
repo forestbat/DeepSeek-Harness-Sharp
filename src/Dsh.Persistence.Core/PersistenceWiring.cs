@@ -258,12 +258,14 @@ internal static class PersistenceWiring
             // 关闭放在锁外: Close 会回调本类释放句柄登记, 持锁关闭等于把锁交给被调方。
             handle.Close();
         });
+        void OnPersistenceDeleted(SessionId id) => ctx.Emit(new SessionDeletedNotification(id));
+        persistence.Deleted += OnPersistenceDeleted;
         return new DisposableBundle(
             new CallbackDisposable(() => created()),
             new CallbackDisposable(() => eventHandler()),
             new CallbackDisposable(() => flush()),
-
-            new CallbackDisposable(() => disposed()));
+            new CallbackDisposable(() => disposed()),
+            new CallbackDisposable(() => persistence.Deleted -= OnPersistenceDeleted));
     }
 
     /** 重试也不会好的错误: 日志被别的写入方推进, 或会话已被别的写句柄占用。 */

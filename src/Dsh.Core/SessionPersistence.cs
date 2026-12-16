@@ -88,6 +88,7 @@ public interface ISessionPersistence
     void Rename(SessionId id, string title);
     void AssignAgent(SessionId id, AgentId agentId) { }
     void Delete(SessionId id);
+    event Action<SessionId>? Deleted { add { } remove { } }
 
     /**
  * 窗口化打开: 常驻最后一帧, 更早的按帧重读。

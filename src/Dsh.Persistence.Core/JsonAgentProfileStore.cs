@@ -39,6 +39,8 @@ public sealed class JsonAgentProfileStore : Service, IAgentDirectoryStore, IDisp
     private readonly Func<bool> _unsubCreated;
     private readonly Func<bool> _unsubAssigned;
     private readonly Func<bool> _unsubDisposed;
+    private readonly Func<bool> _unsubDeleted;
+    private ISessionPersistence? _subscribedPersistence;
     private bool _ownershipSeeded;
     private bool _disposed;
 
@@ -55,6 +57,7 @@ public sealed class JsonAgentProfileStore : Service, IAgentDirectoryStore, IDisp
         _unsubCreated = ctx.On<SessionCreatedNotification>(OnSessionCreated);
         _unsubAssigned = ctx.On<SessionAgentAssignedNotification>(OnSessionAssigned);
         _unsubDisposed = ctx.On<SessionDisposedNotification>(OnSessionDisposed);
+        _unsubDeleted = ctx.On<SessionDeletedNotification>(OnSessionDeleted);
         Load();
     }
 
@@ -66,6 +69,15 @@ public sealed class JsonAgentProfileStore : Service, IAgentDirectoryStore, IDisp
         _unsubCreated();
         _unsubAssigned();
         _unsubDisposed();
+        _unsubDeleted();
+        ISessionPersistence? subscribed;
+        lock (_ownershipGate)
+        {
+            subscribed = _subscribedPersistence;
+            _subscribedPersistence = null;
+        }
+        if (subscribed is not null)
+            subscribed.Deleted -= OnPersistenceDeleted;
     }
 
     /** Returns persisted agent metadata in O(1) without scanning session directories. */
@@ -227,8 +239,23 @@ public sealed class JsonAgentProfileStore : Service, IAgentDirectoryStore, IDisp
         }
         if (Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false)?.Stat(session.Id) is not null)
             return;
+        RemoveIndexedSession(session.Id);
+    }
+
+    private void OnSessionDeleted(SessionDeletedNotification notification)
+        => RemoveIndexedSession(notification.SessionId);
+
+    private void OnPersistenceDeleted(SessionId sessionId)
+        => RemoveIndexedSession(sessionId);
+
+    private void RemoveIndexedSession(SessionId sessionId)
+    {
         lock (_ownershipGate)
-            RemoveSessionLocked(session.Id);
+        {
+            if (!_ownershipSeeded)
+                return;
+            RemoveSessionLocked(sessionId);
+        }
     }
 
     private List<SessionId> GetOwnedSessionsIndexed(AgentId agentId)
@@ -269,6 +296,13 @@ public sealed class JsonAgentProfileStore : Service, IAgentDirectoryStore, IDisp
         _ownershipSeeded = true;
         if (Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false) is { } persistence)
         {
+            if (!ReferenceEquals(_subscribedPersistence, persistence))
+            {
+                if (_subscribedPersistence is not null)
+                    _subscribedPersistence.Deleted -= OnPersistenceDeleted;
+                persistence.Deleted += OnPersistenceDeleted;
+                _subscribedPersistence = persistence;
+            }
             foreach (var snapshot in persistence.List())
             {
                 if (snapshot.Header.AgentId is { } owner)

@@ -16,15 +16,18 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
     private readonly ConcurrentDictionary<AgentId, SessionId> _activeSessions = [];
     private readonly ConcurrentDictionary<AgentId, byte> _suspending = [];
     private readonly Func<bool> _disposeSubscription;
+    private readonly Func<bool> _disposeDeletedSubscription;
 
     public PersistentAgentManager(Context ctx) : base(ctx, IPersistentAgentManager.ServiceName)
     {
         _disposeSubscription = ctx.On<AgentDisposedNotification>(notification => OnAgentDisposed(notification));
+        _disposeDeletedSubscription = ctx.On<SessionDeletedNotification>(notification => OnSessionDeleted(notification));
     }
 
     public void Dispose()
     {
         _disposeSubscription();
+        _disposeDeletedSubscription();
     }
 
     public Task<AgentProfile> CreateAsync(AgentProfileRegistration registration, CancellationToken cancellationToken = default)
@@ -242,6 +245,7 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
                 registration.Options,
                 registration.AgentPreset,
                 delegationDepth,
+                allowCreateWithMissingTargetId: true,
                 cancellationToken).ConfigureAwait(false);
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             var state = woken.Status == AgentStatus.Running ? AgentLifecycleState.Active : AgentLifecycleState.Idle;
@@ -322,6 +326,7 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
                         profile.Options,
                         profile.AgentPreset,
                         delegationDepth: null,
+                        allowCreateWithMissingTargetId: false,
                         cancellationToken).ConfigureAwait(false);
                     wokenProfile = UpdateProfileOnWake(profile, woken);
                     result = woken;
@@ -534,6 +539,7 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
         AgentOptions? configuredOptions,
         string? agentPreset,
         int? delegationDepth,
+        bool allowCreateWithMissingTargetId,
         CancellationToken cancellationToken)
     {
         var persistence = Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false);
@@ -551,7 +557,7 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
                     cancellationToken).ConfigureAwait(false);
                 return resumed.Agent;
             }
-            if (sessions?.Get(targetSessionId) is null)
+            if (allowCreateWithMissingTargetId && sessions?.Get(targetSessionId) is null)
             {
                 var createdWithId = await agents.Create(
                     new CreateAgentOptions(
@@ -674,6 +680,15 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
             return profile with { ActiveSessionId = activeSessionId };
         }
         return profile;
+    }
+
+    private void OnSessionDeleted(SessionDeletedNotification notification)
+    {
+        foreach (var (agentId, sessionId) in _activeSessions)
+        {
+            if (sessionId == notification.SessionId)
+                _activeSessions.TryRemove(new KeyValuePair<AgentId, SessionId>(agentId, sessionId));
+        }
     }
 
     private void OnAgentDisposed(AgentDisposedNotification notification)

@@ -37,6 +37,8 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     private const FileShare LiveLogReadShare = FileShare.ReadWrite | FileShare.Delete;
 
     private readonly string _root;
+
+    public event Action<SessionId>? Deleted;
     private readonly bool _packChunks;
     private readonly JsonlCompression _compression;
     private readonly object _trackerGate = new();
@@ -338,6 +340,7 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         }
         if (sessionDir is not null && Directory.Exists(sessionDir))
             DeleteSessionDirectory(sessionDir, id);
+        Deleted?.Invoke(id);
     }
 
     private void DeleteSessionDirectory(string sessionDir, SessionId id)

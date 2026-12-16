@@ -20,6 +20,7 @@ internal sealed record LogRow(
  */
 public sealed partial class DatabaseSessionPersistence : ISessionPersistence, IDisposable
 {
+    public event Action<SessionId>? Deleted;
     private const string SelectRow =
         "SELECT generation, durability_seq, frame_bytes, revision, header_frame FROM log WHERE session_id = ?1";
 
@@ -325,6 +326,7 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
             connection.Execute("DELETE FROM surface_fold WHERE session_id = ?1", statement => statement.BindText(1, id.Value));
             connection.Execute("DELETE FROM log WHERE session_id = ?1", statement => statement.BindText(1, id.Value));
         });
+        Deleted?.Invoke(id);
     }
 
     /**
