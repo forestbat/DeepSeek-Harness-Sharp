@@ -75,7 +75,7 @@ public sealed class HarnessPluginManager : IDisposable
             ActivationState.Failed => $"failed: {activation.Error}",
             ActivationState.Disposed => "removed",
             ActivationState.Pending => "pending (dependencies missing)",
-            null when _settings.Plugins.GetValueOrDefault(package) is { Enabled: false } => "disabled",
+            null when !ConfigBoot.ShouldActivateOnBoot(package, _settings.Plugins.GetValueOrDefault(package)) => "disabled",
             _ => "available",
         };
         var descriptor = Descriptor(package);
@@ -488,7 +488,7 @@ public sealed class HarnessPluginManager : IDisposable
         if (discoverArtifacts)
             await LoadUntrackedArtifactsAsync(signal);
         foreach (var package in _host.Catalog.PackageNames.OrderBy(name => name, StringComparer.Ordinal).ToArray())
-            if (_settings.Plugins.GetValueOrDefault(package)?.Enabled != false && _composition.Find(package) is null
+            if (ConfigBoot.ShouldActivateOnBoot(package, _settings.Plugins.GetValueOrDefault(package)) && _composition.Find(package) is null
                 && !HasLeakedPackage(package))
                 await ActivateAsync(package);
     }
@@ -500,7 +500,7 @@ public sealed class HarnessPluginManager : IDisposable
         foreach (var package in packages)
         {
             signal.ThrowIfCancellationRequested();
-            var disabled = _settings.Plugins.GetValueOrDefault(package) is { Enabled: false };
+            var disabled = !ConfigBoot.ShouldActivateOnBoot(package, _settings.Plugins.GetValueOrDefault(package));
             var missing = _artifactPaths.TryGetValue(package, out var artifact) && !File.Exists(artifact);
             if (!disabled && !missing)
                 continue;
@@ -646,7 +646,7 @@ public sealed class HarnessPluginManager : IDisposable
     {
         var messages = new List<string>();
         foreach (var package in packages)
-            if (_settings.Plugins.GetValueOrDefault(package)?.Enabled != false)
+            if (ConfigBoot.ShouldActivateOnBoot(package, _settings.Plugins.GetValueOrDefault(package)))
                 messages.Add(await ActivateAsync(package));
         return messages;
     }
@@ -658,7 +658,7 @@ public sealed class HarnessPluginManager : IDisposable
         if (!_host.Catalog.TryCreateDefinition(package, out var definition))
             return $"plugin package not found: {package}";
         var setting = _settings.Plugins.GetValueOrDefault(package);
-        var activation = await _composition.AddAsync(definition!, setting is { Parameters.Count: > 0 } ? setting.Parameters : null);
+        var activation = await _composition.AddAsync(definition!, ConfigBoot.ResolvePluginParameters(package, setting));
         return activation.State == ActivationState.Active
             ? $"plugin {package} activated"
             : $"plugin {package} failed to activate: {activation.Error}";

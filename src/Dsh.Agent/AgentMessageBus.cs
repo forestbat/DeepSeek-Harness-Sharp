@@ -14,25 +14,6 @@ public sealed class AgentMessageBus : Service, IAgentMessageBus, IDisposable
     public const string MessagePluginName = "agent-bus";
     private const int MaxSeenEntries = 10_000;
 
-    private sealed class BoundedSet<T>(int maxEntries) where T : notnull
-    {
-        private readonly HashSet<T> _set = [];
-        private readonly Queue<T> _order = new();
-
-        public bool Contains(T item) => _set.Contains(item);
-
-        public void Add(T item)
-        {
-            if (!_set.Add(item))
-                return;
-            _order.Enqueue(item);
-            while (_set.Count > maxEntries && _order.Count > 0)
-                _set.Remove(_order.Dequeue());
-        }
-
-        public void Remove(T item) => _set.Remove(item);
-    }
-
     private sealed record SubscriptionEntry(
         AgentEventSubscription Subscription,
         HashSet<AgentRuntimeEventKind>? KindSet,
@@ -89,23 +70,6 @@ public sealed class AgentMessageBus : Service, IAgentMessageBus, IDisposable
                 envelope.TargetAgentId,
                 envelope.TargetSessionId,
                 "ExternalAgent principals are not permitted to send Control messages.");
-        }
-
-        if (Ctx.Get<IAgentDiscoveryService>(IAgentDiscoveryService.ServiceName, false) is { } discovery)
-        {
-            var trust = discovery.FindTrustForTarget(agentId: envelope.TargetAgentId, targetId: envelope.TargetAgentId.Value);
-            if (trust is not null
-                && (trust.Status is AgentTrustStatus.Revoked or AgentTrustStatus.PendingApproval
-                    || (discovery.RequiresExplicitTrust(trust.CardId)
-                        && (trust.Status != AgentTrustStatus.Trusted || !trust.Permissions.AllowMessaging))))
-            {
-                return new AgentDeliveryResult(
-                    envelope.EnvelopeId,
-                    AgentDeliveryStatus.Rejected,
-                    envelope.TargetAgentId,
-                    envelope.TargetSessionId,
-                    $"Agent '{envelope.TargetAgentId.Value}' is not trusted for messaging ({trust.Status}).");
-            }
         }
 
         if (envelope.TargetSessionId is { } explicitSessionId)

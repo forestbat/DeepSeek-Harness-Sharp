@@ -29,7 +29,6 @@ public static class RoomActions
     public const string Post = "post";
     public const string PromptAgent = "prompt-agent";
     public const string Approve = "approve";
-    public const string Invite = "invite";
     public const string ManageMembers = "manage-members";
 }
 
@@ -47,18 +46,6 @@ public sealed record RoomPolicy(
     bool AllowCollaboratorApprovals = false,
     bool AllowObserverRead = true,
     bool RequireExplicitAgentMention = true);
-
-public sealed record RoomInvite(
-    string InviteId,
-    RoomId RoomId,
-    string Token,
-    RoomRole Role,
-    string CreatedByPrincipalId,
-    long CreatedAt,
-    long ExpiresAt,
-    int MaxUses = 1,
-    int UsedCount = 0,
-    bool Revoked = false);
 
 public sealed record RoomMessage(
     string MessageId,
@@ -79,7 +66,21 @@ public sealed record CollaborationRoom(
     RoomPolicy Policy,
     IReadOnlyList<RoomParticipant> Participants,
     long CreatedAt,
-    long UpdatedAt);
+    long UpdatedAt,
+    string? SpaceId = null);
+
+public sealed record HostShareRoomMember(
+    string NodeId,
+    bool CanControlAgent,
+    DateTimeOffset? ExpiresAtUtc = null);
+
+public interface IHostShareRoomSpaceAuthority
+{
+    const string ServiceName = "hostShareRoomAuthority";
+
+    bool IsSpaceKnown(string spaceId);
+    HostShareRoomMember? ResolveSpaceMember(string spaceId, string nodeId);
+}
 
 public interface ICollaborationRoomService
 {
@@ -87,14 +88,48 @@ public interface ICollaborationRoomService
 
     event Action<RoomId>? RoomChanged;
 
-    Task<CollaborationRoom> CreateRoomAsync(string name, MessagePrincipal owner, RoomPolicy? policy = null, CancellationToken cancellationToken = default);
+    Task<CollaborationRoom> CreateRoomAsync(
+        string name,
+        MessagePrincipal owner,
+        RoomPolicy? policy = null,
+        string? spaceId = null,
+        CancellationToken cancellationToken = default);
+
     CollaborationRoom? GetRoom(RoomId roomId);
+
     IReadOnlyList<CollaborationRoom> ListRooms();
-    Task<RoomInvite> CreateInviteAsync(RoomId roomId, MessagePrincipal actor, RoomRole role, TimeSpan? ttl = null, int maxUses = 1, CancellationToken cancellationToken = default);
-    Task<CollaborationRoom> RedeemInviteAsync(string token, MessagePrincipal joiner, AgentId? agentId = null, CancellationToken cancellationToken = default);
-    Task<bool> RevokeInviteAsync(RoomId roomId, string inviteId, MessagePrincipal actor, CancellationToken cancellationToken = default);
-    Task<CollaborationRoom> AddAgentAsync(RoomId roomId, MessagePrincipal actor, AgentId agentId, string? displayName = null, CancellationToken cancellationToken = default);
-    Task<RoomMessage> PostMessageAsync(RoomId roomId, MessagePrincipal sender, string body, AgentId? targetAgentId = null, string? replyToMessageId = null, CancellationToken cancellationToken = default);
+
+    Task<CollaborationRoom> SetParticipantRoleAsync(
+        RoomId roomId,
+        MessagePrincipal actor,
+        MessagePrincipal member,
+        RoomRole role,
+        CancellationToken cancellationToken = default);
+
+    Task<bool> RemoveParticipantAsync(
+        RoomId roomId,
+        MessagePrincipal actor,
+        string principalId,
+        CancellationToken cancellationToken = default);
+
+    Task<CollaborationRoom> AddAgentAsync(
+        RoomId roomId,
+        MessagePrincipal actor,
+        AgentId agentId,
+        string? displayName = null,
+        CancellationToken cancellationToken = default);
+
+    Task<RoomMessage> PostMessageAsync(
+        RoomId roomId,
+        MessagePrincipal sender,
+        string body,
+        AgentId? targetAgentId = null,
+        string? replyToMessageId = null,
+        CancellationToken cancellationToken = default);
+
     IReadOnlyList<RoomMessage> ReadMessages(RoomId roomId, long afterSeq = 0, int limit = 100);
+
+    IReadOnlyList<RoomMessage> ReadMessagesFor(RoomId roomId, string principalId, long afterSeq = 0, int limit = 100);
+
     bool CanPerform(RoomId roomId, string principalId, string action);
 }

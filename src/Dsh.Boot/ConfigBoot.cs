@@ -171,14 +171,14 @@ public static class ConfigBoot
         foreach (var name in host.Catalog.PackageNames.OrderBy(name => name, StringComparer.Ordinal))
         {
             var setting = plugins.GetValueOrDefault(name);
-            if (setting is { Enabled: false })
+            if (!ShouldActivateOnBoot(name, setting))
                 continue;
             if (!host.Catalog.TryCreateDefinition(name, out var definition))
             {
                 ctx.LoggerFor("loader").Error("%s", $"plugin not found: {name}");
                 continue;
             }
-            entries.Add(new PluginEntry(definition!, setting is { Parameters.Count: > 0 } ? setting.Parameters : null));
+            entries.Add(new PluginEntry(definition!, ResolvePluginParameters(name, setting)));
         }
         foreach (var name in plugins.Keys)
         {
@@ -186,6 +186,33 @@ public static class ConfigBoot
                 ctx.LoggerFor("loader").Error("%s", $"plugin not found: {name}");
         }
         return entries;
+    }
+
+    internal static bool IsDefaultDisabled(string package)
+        => SettingsSchemaCatalog.Plugins()
+            .FirstOrDefault(provider => string.Equals(provider.Package, package, StringComparison.Ordinal))
+            ?.Settings
+            .FirstOrDefault(spec => string.Equals(spec.Key, PluginSetting.EnabledKey, StringComparison.OrdinalIgnoreCase))
+            is { Kind: PluginSettingKind.Boolean, DefaultLiteral: "false" };
+
+    internal static bool ShouldActivateOnBoot(string package, PluginSetting? setting)
+        => setting is null ? !IsDefaultDisabled(package) : setting.Enabled;
+
+    internal static Dictionary<string, object?>? ResolvePluginParameters(string package, PluginSetting? setting)
+    {
+        var hasExplicitEnabledSchema = setting is { Enabled: true }
+            && SettingsSchemaCatalog.Plugins()
+                .FirstOrDefault(provider => string.Equals(provider.Package, package, StringComparison.Ordinal))
+                ?.Settings
+                .Any(spec => string.Equals(spec.Key, PluginSetting.EnabledKey, StringComparison.OrdinalIgnoreCase)
+                    && spec.Kind == PluginSettingKind.Boolean) == true;
+        if (!hasExplicitEnabledSchema)
+            return setting is { Parameters.Count: > 0 } ? setting.Parameters : null;
+        var parameters = setting!.Parameters.Count > 0
+            ? new Dictionary<string, object?>(setting.Parameters, StringComparer.Ordinal)
+            : new Dictionary<string, object?>(StringComparer.Ordinal);
+        parameters[PluginSetting.EnabledKey] = true;
+        return parameters;
     }
 
     /** 原生插件定义桥由 Dsh.Plugins.Native.Host 提供;未随本体发布时返回 null,原生插件将按跳过处理。 */

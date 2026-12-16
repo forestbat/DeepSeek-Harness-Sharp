@@ -2,7 +2,6 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dsh.Agent;
 using Dsh.Core;
-using Dsh.Llm;
 using Dsh.Runtime;
 
 namespace Dsh.Collab;
@@ -10,14 +9,19 @@ namespace Dsh.Collab;
 public static class CollabTools
 {
     public const string RoomCreateTool = "room_create";
-    public const string RoomInviteTool = "room_invite";
-    public const string RoomJoinTool = "room_join";
+    public const string RoomListTool = "room_list";
+    public const string RoomAddAgentTool = "room_add_agent";
+    public const string RoomMemberSetTool = "room_member_set";
     public const string RoomPostTool = "room_post";
     public const string RoomReadTool = "room_read";
-    public const string AgentDiscoverTool = "agent_discover";
-    public const string AgentTrustTool = "agent_trust";
 
-    public static IDisposable Apply(Context ctx, ICollaborationRoomService rooms, IAgentDiscoveryService discovery)
+    private const int DefaultReadLimit = 100;
+    private static readonly ToolDisclosure CollabDisclosure = new(
+        "collab",
+        "Multi-user and agent collaboration rooms linked with HostShare spaces.",
+        DefaultVisible: false);
+
+    public static IDisposable Apply(Context ctx, ICollaborationRoomService rooms)
     {
         var tools = ctx.Get<ToolRuntime>(ToolRuntime.ServiceName, false);
         if (tools is null)
@@ -26,140 +30,222 @@ public static class CollabTools
         return new DisposeBag(
         [
             tools.Register(CreateRoomTool(rooms)),
-            tools.Register(InviteRoomTool(rooms)),
-            tools.Register(JoinRoomTool(rooms)),
+            tools.Register(ListRoomsTool(rooms)),
+            tools.Register(AddAgentTool(rooms)),
+            tools.Register(MemberSetTool(rooms)),
             tools.Register(PostRoomTool(rooms)),
             tools.Register(ReadRoomTool(rooms)),
-            tools.Register(DiscoverAgentTool(discovery)),
-            tools.Register(TrustAgentTool(discovery)),
         ]);
     }
 
     private static ToolDefinition CreateRoomTool(ICollaborationRoomService rooms) => new()
     {
         Name = RoomCreateTool,
-        Description = "Create a multi-user collaboration room and add the caller as owner.",
-        Parameters = ObjectSchema(
+        Description = "Create a multi-user collaboration room, optionally linked to a HostShare space.",
+        Disclosure = CollabDisclosure,
+        Parameters = AgentToolSchema.ObjectSchema(
             ["name"],
             new JsonObject
             {
-                ["name"] = new JsonObject { ["type"] = "string", ["description"] = "Room display name." },
-                ["allow_collaborator_prompts"] = new JsonObject { ["type"] = "boolean" },
-                ["allow_collaborator_approvals"] = new JsonObject { ["type"] = "boolean" },
-                ["allow_observer_read"] = new JsonObject { ["type"] = "boolean" },
-                ["require_explicit_agent_mention"] = new JsonObject { ["type"] = "boolean" },
+                ["name"] = AgentToolSchema.Prop("string", "Room display name."),
+                ["space_id"] = AgentToolSchema.Prop("string", "Optional HostShare space ID linking remote peer membership."),
+                ["allow_collaborator_prompts"] = AgentToolSchema.Prop("boolean", "Allow Collaborator participants to prompt room agents."),
+                ["allow_collaborator_approvals"] = AgentToolSchema.Prop("boolean", "Allow Collaborator participants to approve actions."),
+                ["allow_observer_read"] = AgentToolSchema.Prop("boolean", "Allow Observer participants to read room messages."),
+                ["require_explicit_agent_mention"] = AgentToolSchema.Prop("boolean", "Require @mention or target_agent_id to prompt an agent."),
             }),
-        Output = ObjectOutput(value => $"Created room {value.GetProperty("roomId").GetString()} ({value.GetProperty("name").GetString()})."),
+        Output = AgentToolSchema.ObjectOutput(
+            AgentToolSchema.ObjectSchema(
+                new JsonObject
+                {
+                    ["roomId"] = AgentToolSchema.Prop("string"),
+                    ["name"] = AgentToolSchema.Prop("string"),
+                    ["ownerPrincipalId"] = AgentToolSchema.Prop("string"),
+                    ["spaceId"] = AgentToolSchema.Prop("string"),
+                },
+                disallowExtra: true,
+                "roomId", "name", "ownerPrincipalId"),
+            value => $"Created room {value.GetProperty("roomId").GetString()} ({value.GetProperty("name").GetString()})."),
         Execute = async (args, exec) =>
         {
-            var name = RequireString(args, "name");
+            AssertNotExternalAgent(exec, RoomCreateTool);
+            var name = AgentToolSchema.RequireString(args, "name");
+            var spaceId = AgentToolSchema.OptionalString(args, "space_id");
             var policy = new RoomPolicy(
-                BoolOr(args, "allow_collaborator_prompts", true),
-                BoolOr(args, "allow_collaborator_approvals", false),
-                BoolOr(args, "allow_observer_read", true),
-                BoolOr(args, "require_explicit_agent_mention", true));
-            var room = await rooms.CreateRoomAsync(name, CallerPrincipal(exec), policy, exec.Signal).ConfigureAwait(false);
-            return new JsonObject
+                AgentToolSchema.BoolOr(args, "allow_collaborator_prompts", true),
+                AgentToolSchema.BoolOr(args, "allow_collaborator_approvals", false),
+                AgentToolSchema.BoolOr(args, "allow_observer_read", true),
+                AgentToolSchema.BoolOr(args, "require_explicit_agent_mention", true));
+            var room = await rooms.CreateRoomAsync(name, CallerPrincipal(exec), policy, spaceId, exec.Signal).ConfigureAwait(false);
+            var result = new JsonObject
             {
                 ["roomId"] = room.Id.Value,
                 ["name"] = room.Name,
                 ["ownerPrincipalId"] = room.OwnerPrincipalId,
             };
+            if (room.SpaceId is not null)
+                result["spaceId"] = room.SpaceId;
+            return result;
         },
     };
 
-    private static ToolDefinition InviteRoomTool(ICollaborationRoomService rooms) => new()
+    private static ToolDefinition ListRoomsTool(ICollaborationRoomService rooms) => new()
     {
-        Name = RoomInviteTool,
-        Description = "Create a cryptographically random invite token for a collaboration room.",
-        Parameters = ObjectSchema(
-            ["room_id", "role"],
-            new JsonObject
-            {
-                ["room_id"] = new JsonObject { ["type"] = "string" },
-                ["role"] = new JsonObject
+        Name = RoomListTool,
+        Description = "List collaboration rooms and participant counts.",
+        Disclosure = CollabDisclosure,
+        IsConcurrencySafe = _ => true,
+        Parameters = AgentToolSchema.ObjectSchema(new JsonObject()),
+        Output = AgentToolSchema.ObjectOutput(
+            AgentToolSchema.ObjectSchema(
+                new JsonObject
                 {
-                    ["type"] = "string",
-                    ["enum"] = new JsonArray("Approver", "Collaborator", "Observer", "AgentParticipant"),
+                    ["rooms"] = new JsonObject
+                    {
+                        ["type"] = "array",
+                        ["items"] = AgentToolSchema.ObjectSchema(
+                            new JsonObject
+                            {
+                                ["roomId"] = AgentToolSchema.Prop("string"),
+                                ["name"] = AgentToolSchema.Prop("string"),
+                                ["ownerPrincipalId"] = AgentToolSchema.Prop("string"),
+                                ["spaceId"] = AgentToolSchema.Prop("string"),
+                                ["participantCount"] = AgentToolSchema.Prop("integer"),
+                                ["updatedAt"] = AgentToolSchema.Prop("integer"),
+                            },
+                            disallowExtra: true,
+                            "roomId", "name", "ownerPrincipalId", "participantCount", "updatedAt"),
+                    },
                 },
-                ["ttl_seconds"] = new JsonObject { ["type"] = "integer" },
-                ["max_uses"] = new JsonObject { ["type"] = "integer" },
-            }),
-        Output = ObjectOutput(value => $"Created invite {value.GetProperty("inviteId").GetString()} (role {value.GetProperty("role").GetString()})."),
-        Execute = async (args, exec) =>
+                disallowExtra: true,
+                "rooms"),
+            value => $"Listed {value.GetProperty("rooms").GetArrayLength()} room(s)."),
+        Execute = (_, _) =>
         {
-            var roomId = RoomId.Create(RequireString(args, "room_id"));
-            var role = Enum.Parse<RoomRole>(RequireString(args, "role"), ignoreCase: true);
-            var ttlSeconds = IntOr(args, "ttl_seconds");
-            var maxUses = IntOr(args, "max_uses") ?? 1;
-            TimeSpan? ttl = ttlSeconds is { } seconds ? TimeSpan.FromSeconds(seconds) : null;
-            var invite = await rooms.CreateInviteAsync(roomId, CallerPrincipal(exec), role, ttl, maxUses, exec.Signal).ConfigureAwait(false);
-            return new JsonObject
-            {
-                ["inviteId"] = invite.InviteId,
-                ["roomId"] = invite.RoomId.Value,
-                ["token"] = invite.Token,
-                ["role"] = invite.Role.ToString(),
-                ["expiresAt"] = invite.ExpiresAt,
-                ["maxUses"] = invite.MaxUses,
-            };
+            var rows = new JsonArray();
+            foreach (var room in rooms.ListRooms())
+                rows.Add(SerializeRoomSummary(room));
+            return Task.FromResult<object?>(new JsonObject { ["rooms"] = rows });
         },
     };
 
-    private static ToolDefinition JoinRoomTool(ICollaborationRoomService rooms) => new()
+    private static ToolDefinition AddAgentTool(ICollaborationRoomService rooms) => new()
     {
-        Name = RoomJoinTool,
-        Description = "Redeem an invite token to join a collaboration room.",
-        Parameters = ObjectSchema(
-            ["token"],
+        Name = RoomAddAgentTool,
+        Description = "Add a persistent agent participant to a collaboration room.",
+        Disclosure = CollabDisclosure,
+        Parameters = AgentToolSchema.ObjectSchema(
+            ["room_id", "agent_id"],
             new JsonObject
             {
-                ["token"] = new JsonObject { ["type"] = "string" },
-                ["agent_id"] = new JsonObject { ["type"] = "string" },
+                ["room_id"] = AgentToolSchema.Prop("string", "Target collaboration room ID."),
+                ["agent_id"] = AgentToolSchema.Prop("string", "Persistent AgentId to add."),
+                ["display_name"] = AgentToolSchema.Prop("string", "Optional display name for @mentions."),
             }),
-        Output = ObjectOutput(value => $"Joined room {value.GetProperty("roomId").GetString()} ({value.GetProperty("name").GetString()})."),
+        Output = AgentToolSchema.ObjectOutput(
+            AgentToolSchema.ObjectSchema(
+                new JsonObject
+                {
+                    ["roomId"] = AgentToolSchema.Prop("string"),
+                    ["agentId"] = AgentToolSchema.Prop("string"),
+                    ["participantCount"] = AgentToolSchema.Prop("integer"),
+                },
+                disallowExtra: true,
+                "roomId", "agentId", "participantCount"),
+            value => $"Added agent {value.GetProperty("agentId").GetString()} to room {value.GetProperty("roomId").GetString()}."),
         Execute = async (args, exec) =>
         {
-            var token = RequireString(args, "token");
-            var agentId = OptionalString(args, "agent_id") is { } raw ? AgentId.Create(raw) : (AgentId?)null;
-            var room = await rooms.RedeemInviteAsync(token, CallerPrincipal(exec), agentId, exec.Signal).ConfigureAwait(false);
+            AssertNotExternalAgent(exec, RoomAddAgentTool);
+            var roomId = RoomId.Create(AgentToolSchema.RequireString(args, "room_id"));
+            var agentId = AgentId.Create(AgentToolSchema.RequireString(args, "agent_id"));
+            var displayName = AgentToolSchema.OptionalString(args, "display_name");
+            var room = await rooms.AddAgentAsync(roomId, CallerPrincipal(exec), agentId, displayName, exec.Signal).ConfigureAwait(false);
             return new JsonObject
             {
                 ["roomId"] = room.Id.Value,
-                ["name"] = room.Name,
+                ["agentId"] = agentId.Value,
                 ["participantCount"] = room.Participants.Count,
             };
         },
+    };
+
+    private static ToolDefinition MemberSetTool(ICollaborationRoomService rooms) => new()
+    {
+        Name = RoomMemberSetTool,
+        Description = "Assign a non-Owner room role to a verified local or HostShare member, or remove a participant.",
+        Disclosure = CollabDisclosure,
+        Parameters = AgentToolSchema.ObjectSchema(
+            ["room_id", "principal_id"],
+            new JsonObject
+            {
+                ["room_id"] = AgentToolSchema.Prop("string", "Target collaboration room ID."),
+                ["principal_id"] = AgentToolSchema.Prop("string", "Participant principal ID or HostShare NodeId."),
+                ["action"] = AgentToolSchema.Prop("string", "Action to perform (default set).", "set", "remove"),
+                ["role"] = AgentToolSchema.Prop("string", "Target room role when action is set.", "Approver", "Collaborator", "Observer"),
+                ["kind"] = AgentToolSchema.Prop("string", "Optional principal kind when action is set.", "Human", "RemoteUser", "ExternalChannel"),
+                ["display_name"] = AgentToolSchema.Prop("string", "Optional display name when action is set."),
+            }),
+        Output = AgentToolSchema.ObjectOutput(
+            AgentToolSchema.ObjectSchema(
+                new JsonObject
+                {
+                    ["roomId"] = AgentToolSchema.Prop("string"),
+                    ["principalId"] = AgentToolSchema.Prop("string"),
+                    ["action"] = AgentToolSchema.Prop("string"),
+                    ["role"] = AgentToolSchema.Prop("string"),
+                    ["removed"] = AgentToolSchema.Prop("boolean"),
+                    ["participantCount"] = AgentToolSchema.Prop("integer"),
+                },
+                disallowExtra: true,
+                "roomId", "principalId", "action", "participantCount"),
+            value => value.GetProperty("action").GetString() == "remove"
+                ? $"Removed member {value.GetProperty("principalId").GetString()} from room {value.GetProperty("roomId").GetString()}."
+                : $"Set member {value.GetProperty("principalId").GetString()} role in room {value.GetProperty("roomId").GetString()}."),
+        Execute = (args, exec) => ExecuteMemberSetAsync(rooms, args, exec),
     };
 
     private static ToolDefinition PostRoomTool(ICollaborationRoomService rooms) => new()
     {
         Name = RoomPostTool,
         Description = "Post a message to a collaboration room, optionally targeting an @agent participant.",
-        Parameters = ObjectSchema(
+        Disclosure = CollabDisclosure,
+        Parameters = AgentToolSchema.ObjectSchema(
             ["room_id", "body"],
             new JsonObject
             {
-                ["room_id"] = new JsonObject { ["type"] = "string" },
-                ["body"] = new JsonObject { ["type"] = "string" },
-                ["target_agent_id"] = new JsonObject { ["type"] = "string" },
-                ["reply_to_message_id"] = new JsonObject { ["type"] = "string" },
+                ["room_id"] = AgentToolSchema.Prop("string", "Target collaboration room ID."),
+                ["body"] = AgentToolSchema.Prop("string", "Message text."),
+                ["target_agent_id"] = AgentToolSchema.Prop("string", "Optional AgentId participant to prompt."),
+                ["reply_to_message_id"] = AgentToolSchema.Prop("string", "Optional parent room message ID."),
             }),
-        Output = ObjectOutput(value => $"Posted room message {value.GetProperty("messageId").GetString()} (seq {value.GetProperty("seq").GetInt64()})."),
+        Output = AgentToolSchema.ObjectOutput(
+            AgentToolSchema.ObjectSchema(
+                new JsonObject
+                {
+                    ["messageId"] = AgentToolSchema.Prop("string"),
+                    ["roomId"] = AgentToolSchema.Prop("string"),
+                    ["seq"] = AgentToolSchema.Prop("integer"),
+                    ["targetAgentId"] = AgentToolSchema.Prop("string"),
+                },
+                disallowExtra: true,
+                "messageId", "roomId", "seq"),
+            value => $"Posted room message {value.GetProperty("messageId").GetString()} (seq {value.GetProperty("seq").GetInt64()})."),
         Execute = async (args, exec) =>
         {
-            var roomId = RoomId.Create(RequireString(args, "room_id"));
-            var body = RequireString(args, "body");
-            var targetAgentId = OptionalString(args, "target_agent_id") is { } raw ? AgentId.Create(raw) : (AgentId?)null;
-            var replyTo = OptionalString(args, "reply_to_message_id");
+            var roomId = RoomId.Create(AgentToolSchema.RequireString(args, "room_id"));
+            var body = AgentToolSchema.RequireString(args, "body");
+            var targetAgentId = AgentToolSchema.OptionalString(args, "target_agent_id") is { } raw ? AgentId.Create(raw) : (AgentId?)null;
+            var replyTo = AgentToolSchema.OptionalString(args, "reply_to_message_id");
             var message = await rooms.PostMessageAsync(roomId, CallerPrincipal(exec), body, targetAgentId, replyTo, exec.Signal).ConfigureAwait(false);
-            return new JsonObject
+            var result = new JsonObject
             {
                 ["messageId"] = message.MessageId,
                 ["roomId"] = message.RoomId.Value,
                 ["seq"] = message.Seq,
-                ["targetAgentId"] = message.TargetAgentId?.Value,
             };
+            if (message.TargetAgentId is { } target)
+                result["targetAgentId"] = target.Value;
+            return result;
         },
     };
 
@@ -167,238 +253,173 @@ public static class CollabTools
     {
         Name = RoomReadTool,
         Description = "Read messages from a collaboration room after a sequence cursor.",
-        Parameters = ObjectSchema(
+        Disclosure = CollabDisclosure,
+        IsConcurrencySafe = _ => true,
+        Parameters = AgentToolSchema.ObjectSchema(
             ["room_id"],
             new JsonObject
             {
-                ["room_id"] = new JsonObject { ["type"] = "string" },
-                ["after_seq"] = new JsonObject { ["type"] = "integer" },
-                ["limit"] = new JsonObject { ["type"] = "integer" },
+                ["room_id"] = AgentToolSchema.Prop("string", "Target collaboration room ID."),
+                ["after_seq"] = NonNegativeIntProp("Return messages with sequence number strictly greater than this value."),
+                ["limit"] = PositiveIntProp("Maximum number of messages to return (minimum 1)."),
             }),
-        Output = ObjectOutput(value => $"Read {value.GetProperty("messages").GetArrayLength()} room message(s)."),
+        Output = AgentToolSchema.ObjectOutput(
+            AgentToolSchema.ObjectSchema(
+                new JsonObject
+                {
+                    ["roomId"] = AgentToolSchema.Prop("string"),
+                    ["messages"] = new JsonObject
+                    {
+                        ["type"] = "array",
+                        ["items"] = AgentToolSchema.ObjectSchema(
+                            new JsonObject
+                            {
+                                ["messageId"] = AgentToolSchema.Prop("string"),
+                                ["seq"] = AgentToolSchema.Prop("integer"),
+                                ["senderPrincipalId"] = AgentToolSchema.Prop("string"),
+                                ["senderDisplayName"] = AgentToolSchema.Prop("string"),
+                                ["body"] = AgentToolSchema.Prop("string"),
+                                ["timestamp"] = AgentToolSchema.Prop("integer"),
+                                ["targetAgentId"] = AgentToolSchema.Prop("string"),
+                                ["replyToMessageId"] = AgentToolSchema.Prop("string"),
+                            },
+                            disallowExtra: true,
+                            "messageId", "seq", "senderPrincipalId", "senderDisplayName", "body", "timestamp"),
+                    },
+                },
+                disallowExtra: true,
+                "roomId", "messages"),
+            value => $"Read {value.GetProperty("messages").GetArrayLength()} room message(s)."),
         Execute = (args, exec) =>
         {
-            var roomId = RoomId.Create(RequireString(args, "room_id"));
+            var roomId = RoomId.Create(AgentToolSchema.RequireString(args, "room_id"));
             var caller = CallerPrincipal(exec);
-            if (!rooms.CanPerform(roomId, caller.Id, RoomActions.Read))
-                throw new UnauthorizedAccessException($"Principal '{caller.Id}' is not permitted to read room '{roomId.Value}'.");
-            var afterSeq = LongOr(args, "after_seq") ?? 0;
-            var limit = IntOr(args, "limit") ?? 100;
-            var messages = rooms.ReadMessages(roomId, afterSeq, limit);
+            var afterSeq = AgentToolSchema.LongOr(args, "after_seq") ?? 0;
+            if (afterSeq < 0)
+                throw new ArgumentException("\"after_seq\" must be >= 0.");
+            var limit = AgentToolSchema.IntOr(args, "limit") ?? DefaultReadLimit;
+            if (limit < 1)
+                throw new ArgumentException("\"limit\" must be >= 1.");
+            var messages = rooms.ReadMessagesFor(roomId, caller.Id, afterSeq, limit);
             var rows = new JsonArray();
             foreach (var message in messages)
-            {
-                rows.Add(new JsonObject
-                {
-                    ["messageId"] = message.MessageId,
-                    ["seq"] = message.Seq,
-                    ["senderPrincipalId"] = message.SenderPrincipalId,
-                    ["senderDisplayName"] = message.SenderDisplayName,
-                    ["body"] = message.Body,
-                    ["timestamp"] = message.Timestamp,
-                    ["targetAgentId"] = message.TargetAgentId?.Value,
-                    ["replyToMessageId"] = message.ReplyToMessageId,
-                });
-            }
-            return Task.FromResult<object?>(new JsonObject
+                rows.Add(SerializeRoomMessage(message));
+            return Task.FromResult<object?>(new JsonObject { ["roomId"] = roomId.Value, ["messages"] = rows });
+        },
+    };
+
+    private static async Task<object?> ExecuteMemberSetAsync(ICollaborationRoomService rooms, JsonElement args, ToolRunContext exec)
+    {
+        AssertNotExternalAgent(exec, RoomMemberSetTool);
+        var roomId = RoomId.Create(AgentToolSchema.RequireString(args, "room_id"));
+        var principalId = AgentToolSchema.RequireString(args, "principal_id");
+        var action = (AgentToolSchema.OptionalString(args, "action") ?? "set").ToLowerInvariant();
+        var actor = CallerPrincipal(exec);
+        if (action == "remove")
+        {
+            var removed = await rooms.RemoveParticipantAsync(roomId, actor, principalId, exec.Signal).ConfigureAwait(false);
+            var current = rooms.GetRoom(roomId);
+            return new JsonObject
             {
                 ["roomId"] = roomId.Value,
-                ["messages"] = rows,
-            });
-        },
-    };
-
-    private static ToolDefinition DiscoverAgentTool(IAgentDiscoveryService discovery) => new()
-    {
-        Name = AgentDiscoverTool,
-        Description = "Discover local or remote agents, import a shared agent card, or export a local agent card. Discovery never grants trust permissions.",
-        Parameters = ObjectSchema(
-            [],
-            new JsonObject
-            {
-                ["query"] = new JsonObject { ["type"] = "string" },
-                ["import_card_json"] = new JsonObject { ["type"] = "string" },
-                ["export_agent_id"] = new JsonObject { ["type"] = "string" },
-            }),
-        Output = ObjectOutput(value =>
-        {
-            if (value.TryGetProperty("exportedCardJson", out _))
-                return "Exported local agent card.";
-            if (value.TryGetProperty("importedCardId", out var imported))
-                return $"Imported card {imported.GetString()} (untrusted until explicitly approved).";
-            return $"Discovered {value.GetProperty("cards").GetArrayLength()} agent card(s).";
-        }),
-        Execute = async (args, exec) =>
-        {
-            if (OptionalString(args, "export_agent_id") is { } exportId)
-            {
-                var json = discovery.ExportLocalCardJson(AgentId.Create(exportId));
-                return new JsonObject { ["exportedCardJson"] = json };
-            }
-            if (OptionalString(args, "import_card_json") is { } cardJson)
-            {
-                var card = discovery.ImportCard(cardJson, "tool")
-                    ?? throw new InvalidOperationException("Invalid agent card JSON.");
-                return new JsonObject
-                {
-                    ["importedCardId"] = card.CardId,
-                    ["name"] = card.Name,
-                    ["status"] = discovery.GetTrust(card.CardId)?.Status.ToString() ?? AgentTrustStatus.PendingApproval.ToString(),
-                };
-            }
-            var query = OptionalString(args, "query");
-            var cards = await discovery.DiscoverAsync(query, exec.Signal).ConfigureAwait(false);
-            var rows = new JsonArray();
-            foreach (var card in cards)
-            {
-                rows.Add(new JsonObject
-                {
-                    ["cardId"] = card.CardId,
-                    ["name"] = card.Name,
-                    ["backendKind"] = card.BackendKind.ToString(),
-                    ["endpoint"] = card.Endpoint,
-                    ["trustStatus"] = discovery.GetTrust(card.CardId)?.Status.ToString() ?? AgentTrustStatus.Discovered.ToString(),
-                });
-            }
-            return new JsonObject { ["cards"] = rows };
-        },
-    };
-
-    private static ToolDefinition TrustAgentTool(IAgentDiscoveryService discovery) => new()
-    {
-        Name = AgentTrustTool,
-        Description = "List, inspect, grant, or revoke explicit trust permissions for discovered agents.",
-        Parameters = ObjectSchema(
-            ["action"],
-            new JsonObject
-            {
-                ["action"] = new JsonObject
-                {
-                    ["type"] = "string",
-                    ["enum"] = new JsonArray("list", "get", "grant", "revoke"),
-                },
-                ["card_id"] = new JsonObject { ["type"] = "string" },
-                ["allow_messaging"] = new JsonObject { ["type"] = "boolean" },
-                ["allow_task_delegation"] = new JsonObject { ["type"] = "boolean" },
-                ["allow_event_subscription"] = new JsonObject { ["type"] = "boolean" },
-                ["allow_room_participation"] = new JsonObject { ["type"] = "boolean" },
-                ["allow_file_access"] = new JsonObject { ["type"] = "boolean" },
-                ["allow_tool_control"] = new JsonObject { ["type"] = "boolean" },
-                ["note"] = new JsonObject { ["type"] = "string" },
-            }),
-        Output = ObjectOutput(value =>
-            value.TryGetProperty("status", out var status)
-                ? $"Trust status for {value.GetProperty("cardId").GetString()}: {status.GetString()}."
-                : $"Listed {value.GetProperty("records").GetArrayLength()} trust record(s)."),
-        Execute = (args, exec) =>
-        {
-            var action = RequireString(args, "action").ToLowerInvariant();
-            if (action == "list")
-            {
-                var records = new JsonArray();
-                foreach (var record in discovery.ListTrust())
-                    records.Add(SerializeTrust(record));
-                return Task.FromResult<object?>(new JsonObject { ["records"] = records });
-            }
-
-            var cardId = RequireString(args, "card_id");
-            var actor = CallerPrincipal(exec).Id;
-            if (action is "grant" or "revoke" && AgentTurnAttribution.Current?.TrustLevel == MessageTrustLevel.ExternalAgent)
-                throw new UnauthorizedAccessException("ExternalAgent turns cannot modify agent trust permissions.");
-            return action switch
-            {
-                "get" => Task.FromResult<object?>(SerializeTrust(discovery.GetTrust(cardId)
-                    ?? throw new InvalidOperationException($"No trust record found for '{cardId}'."))),
-                "grant" => Task.FromResult<object?>(SerializeTrust(discovery.GrantTrust(
-                    cardId,
-                    new AgentTrustPermissions(
-                        BoolOr(args, "allow_messaging", true),
-                        BoolOr(args, "allow_task_delegation", false),
-                        BoolOr(args, "allow_event_subscription", true),
-                        BoolOr(args, "allow_room_participation", false),
-                        BoolOr(args, "allow_file_access", false),
-                        BoolOr(args, "allow_tool_control", false)),
-                    actor,
-                    OptionalString(args, "note")))),
-                "revoke" => Task.FromResult<object?>(SerializeTrust(discovery.RevokeTrust(cardId, actor, OptionalString(args, "note")))),
-                _ => throw new ArgumentException($"Unsupported agent_trust action '{action}'."),
+                ["principalId"] = principalId,
+                ["action"] = "remove",
+                ["removed"] = removed,
+                ["participantCount"] = current?.Participants.Count ?? 0,
             };
-        },
+        }
+        if (action != "set")
+            throw new ArgumentException($"Unsupported room_member_set action '{action}'.");
+        var role = ParseAssignableRole(AgentToolSchema.RequireString(args, "role"));
+        var kind = ParseMemberKind(AgentToolSchema.OptionalString(args, "kind"));
+        var displayName = AgentToolSchema.OptionalString(args, "display_name");
+        var member = new MessagePrincipal(kind, principalId, displayName);
+        var updated = await rooms.SetParticipantRoleAsync(roomId, actor, member, role, exec.Signal).ConfigureAwait(false);
+        return new JsonObject
+        {
+            ["roomId"] = updated.Id.Value,
+            ["principalId"] = principalId,
+            ["action"] = "set",
+            ["role"] = role.ToString(),
+            ["participantCount"] = updated.Participants.Count,
+        };
+    }
+
+    private static JsonObject SerializeRoomSummary(CollaborationRoom room)
+    {
+        var row = new JsonObject
+        {
+            ["roomId"] = room.Id.Value,
+            ["name"] = room.Name,
+            ["ownerPrincipalId"] = room.OwnerPrincipalId,
+            ["participantCount"] = room.Participants.Count,
+            ["updatedAt"] = room.UpdatedAt,
+        };
+        if (room.SpaceId is not null)
+            row["spaceId"] = room.SpaceId;
+        return row;
+    }
+
+    private static JsonObject SerializeRoomMessage(RoomMessage message)
+    {
+        var row = new JsonObject
+        {
+            ["messageId"] = message.MessageId,
+            ["seq"] = message.Seq,
+            ["senderPrincipalId"] = message.SenderPrincipalId,
+            ["senderDisplayName"] = message.SenderDisplayName,
+            ["body"] = message.Body,
+            ["timestamp"] = message.Timestamp,
+        };
+        if (message.TargetAgentId is { } target)
+            row["targetAgentId"] = target.Value;
+        if (message.ReplyToMessageId is not null)
+            row["replyToMessageId"] = message.ReplyToMessageId;
+        return row;
+    }
+
+    private static JsonObject PositiveIntProp(string description)
+    {
+        var obj = AgentToolSchema.Prop("integer", description);
+        obj["minimum"] = 1;
+        return obj;
+    }
+
+    private static JsonObject NonNegativeIntProp(string description)
+    {
+        var obj = AgentToolSchema.Prop("integer", description);
+        obj["minimum"] = 0;
+        return obj;
+    }
+
+    private static RoomRole ParseAssignableRole(string raw) => raw.Trim().ToLowerInvariant() switch
+    {
+        "approver" => RoomRole.Approver,
+        "collaborator" => RoomRole.Collaborator,
+        "observer" => RoomRole.Observer,
+        _ => throw new ArgumentException($"Unsupported assignable room role '{raw}'; expected Approver, Collaborator, or Observer."),
     };
 
-    private static JsonObject SerializeTrust(AgentTrustRecord record) => new()
+    private static PrincipalKind ParseMemberKind(string? raw) => raw?.Trim().ToLowerInvariant() switch
     {
-        ["cardId"] = record.CardId,
-        ["name"] = record.Name,
-        ["endpoint"] = record.Endpoint,
-        ["status"] = record.Status.ToString(),
-        ["allowMessaging"] = record.Permissions.AllowMessaging,
-        ["allowTaskDelegation"] = record.Permissions.AllowTaskDelegation,
-        ["allowEventSubscription"] = record.Permissions.AllowEventSubscription,
-        ["allowRoomParticipation"] = record.Permissions.AllowRoomParticipation,
-        ["allowFileAccess"] = record.Permissions.AllowFileAccess,
-        ["allowToolControl"] = record.Permissions.AllowToolControl,
-        ["updatedBy"] = record.UpdatedByPrincipalId,
-        ["note"] = record.Note,
+        null or "" or "remoteuser" => PrincipalKind.RemoteUser,
+        "human" => PrincipalKind.Human,
+        "externalchannel" => PrincipalKind.ExternalChannel,
+        _ => throw new ArgumentException($"Unsupported member principal kind '{raw}'; expected Human, RemoteUser, or ExternalChannel."),
     };
 
     private static MessagePrincipal CallerPrincipal(ToolRunContext exec)
     {
-        if (AgentTurnAttribution.Current is { } attribution)
+        var attribution = AgentTurnAttribution.MostRestrictiveWith((exec.Agent as AgentLoopAgent)?.ActiveTurnAttribution);
+        if (attribution is not null)
             return attribution.Sender;
-        if (exec.Agent is { } agent)
-            return new MessagePrincipal(PrincipalKind.Human, agent.AgentId.Value, agent.AgentId.Value);
-        return new MessagePrincipal(PrincipalKind.Human, "owner", "owner");
+        return AgentEnvelopeFactory.PrincipalForAgent(exec.Agent, "collab-tools", "CollabTools");
     }
 
-    private static string RequireString(JsonElement args, string name)
-        => OptionalString(args, name)
-            ?? throw new ArgumentException($"\"{name}\" must be a non-empty string");
-
-    private static string? OptionalString(JsonElement args, string name)
-        => args.ValueKind == JsonValueKind.Object
-            && args.TryGetProperty(name, out var prop)
-            && prop.ValueKind == JsonValueKind.String
-            && prop.GetString() is { Length: > 0 } value
-            ? value
-            : null;
-
-    private static bool BoolOr(JsonElement args, string name, bool fallback)
-        => args.ValueKind == JsonValueKind.Object
-            && args.TryGetProperty(name, out var prop)
-            && prop.ValueKind is JsonValueKind.True or JsonValueKind.False
-            ? prop.GetBoolean()
-            : fallback;
-
-    private static int? IntOr(JsonElement args, string name)
-        => args.ValueKind == JsonValueKind.Object
-            && args.TryGetProperty(name, out var prop)
-            && prop.ValueKind == JsonValueKind.Number
-            ? prop.GetInt32()
-            : null;
-
-    private static long? LongOr(JsonElement args, string name)
-        => args.ValueKind == JsonValueKind.Object
-            && args.TryGetProperty(name, out var prop)
-            && prop.ValueKind == JsonValueKind.Number
-            ? prop.GetInt64()
-            : null;
-
-    private static JsonObject ObjectSchema(string[] required, JsonObject properties)
+    private static void AssertNotExternalAgent(ToolRunContext exec, string toolName)
     {
-        var requiredArray = new JsonArray();
-        foreach (var item in required)
-            requiredArray.Add(item);
-        return new JsonObject
-        {
-            ["type"] = "object",
-            ["additionalProperties"] = false,
-            ["required"] = requiredArray,
-            ["properties"] = properties,
-        };
+        var attribution = AgentTurnAttribution.MostRestrictiveWith((exec.Agent as AgentLoopAgent)?.ActiveTurnAttribution);
+        if (attribution?.TrustLevel == MessageTrustLevel.ExternalAgent)
+            throw new UnauthorizedAccessException($"ExternalAgent turns cannot invoke '{toolName}'.");
     }
-
-    private static ToolOutputDefinition ObjectOutput(Func<JsonElement, string> summarize)
-        => new(new JsonObject { ["type"] = "object" }, (_, value) => [new TextBlock(summarize(value))]);
-
 }
