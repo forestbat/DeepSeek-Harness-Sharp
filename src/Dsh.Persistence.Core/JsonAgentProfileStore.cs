@@ -31,18 +31,9 @@ public sealed class JsonAgentProfileStore : Service, IAgentDirectoryStore, IDisp
     private const string ProfilesFileName = "profiles.json";
 
     private readonly Lock _gate = new();
-    private readonly Lock _ownershipGate = new();
     private readonly StampedJsonFile<List<PersistedAgentProfile>> _file;
     private readonly Dictionary<AgentId, PersistedAgentProfile> _profiles = [];
-    private readonly Dictionary<SessionId, (AgentId AgentId, long CreatedAt)> _sessionOwners = [];
-    private readonly Dictionary<AgentId, HashSet<SessionId>> _sessionsByAgent = [];
-    private readonly Func<bool> _unsubCreated;
-    private readonly Func<bool> _unsubAssigned;
-    private readonly Func<bool> _unsubDisposed;
-    private readonly Func<bool> _unsubDeleted;
-    private ISessionPersistence? _subscribedPersistence;
-    private bool _ownershipSeeded;
-    private bool _disposed;
+    private readonly SessionOwnershipIndex _ownership;
 
     public JsonAgentProfileStore(Context ctx, string? agentsRootPath = null)
         : base(ctx, IAgentDirectoryStore.ServiceName)
@@ -54,31 +45,11 @@ public sealed class JsonAgentProfileStore : Service, IAgentDirectoryStore, IDisp
             Path.Combine(agentsRoot, ProfilesFileName),
             DshPersistenceJsonContext.Default.ListPersistedAgentProfile,
             static () => []);
-        _unsubCreated = ctx.On<SessionCreatedNotification>(OnSessionCreated);
-        _unsubAssigned = ctx.On<SessionAgentAssignedNotification>(OnSessionAssigned);
-        _unsubDisposed = ctx.On<SessionDisposedNotification>(OnSessionDisposed);
-        _unsubDeleted = ctx.On<SessionDeletedNotification>(OnSessionDeleted);
+        _ownership = new SessionOwnershipIndex(ctx);
         Load();
     }
 
-    public void Dispose()
-    {
-        if (_disposed)
-            return;
-        _disposed = true;
-        _unsubCreated();
-        _unsubAssigned();
-        _unsubDisposed();
-        _unsubDeleted();
-        ISessionPersistence? subscribed;
-        lock (_ownershipGate)
-        {
-            subscribed = _subscribedPersistence;
-            _subscribedPersistence = null;
-        }
-        if (subscribed is not null)
-            subscribed.Deleted -= OnPersistenceDeleted;
-    }
+    public void Dispose() => _ownership.Dispose();
 
     /** Returns persisted agent metadata in O(1) without scanning session directories. */
     public AgentProfile? Get(AgentId id)
@@ -101,9 +72,7 @@ public sealed class JsonAgentProfileStore : Service, IAgentDirectoryStore, IDisp
             EnsureCurrentLocked();
             entry = _profiles.GetValueOrDefault(id);
         }
-        if (entry is null)
-            return null;
-        return ToPublic(entry, GetOwnedSessionsIndexed(id));
+        return entry is null ? null : ToPublic(entry, _ownership.OwnedSessions(id));
     }
 
     public AgentProfile? FindBySession(SessionId sessionId)
@@ -122,7 +91,7 @@ public sealed class JsonAgentProfileStore : Service, IAgentDirectoryStore, IDisp
             EnsureCurrentLocked();
             entries = SnapshotSortedLocked();
         }
-        var sessionsByAgent = GetAllOwnedSessionsIndexed();
+        var sessionsByAgent = _ownership.AllOwnedSessions();
         return
         [
             .. entries.Select(entry => ToPublic(
@@ -132,14 +101,7 @@ public sealed class JsonAgentProfileStore : Service, IAgentDirectoryStore, IDisp
     }
 
     public void TrackSessionOwnership(AgentId agentId, SessionId sessionId, long createdAt)
-    {
-        lock (_ownershipGate)
-        {
-            if (!_ownershipSeeded)
-                return;
-            RecordSessionLocked(sessionId, agentId, createdAt);
-        }
-    }
+        => _ownership.Track(agentId, sessionId, createdAt);
 
     public void Save(AgentProfile profile)
     {
@@ -207,145 +169,6 @@ public sealed class JsonAgentProfileStore : Service, IAgentDirectoryStore, IDisp
                 .OrderBy(profile => profile.CreatedAt)
                 .ThenBy(profile => profile.AgentId.Value, StringComparer.Ordinal),
         ];
-
-    private void OnSessionCreated(SessionCreatedNotification notification)
-    {
-        var session = notification.Session;
-        if (session.Header.AgentId is not { } agentId)
-            return;
-        lock (_ownershipGate)
-        {
-            if (_ownershipSeeded)
-                RecordSessionLocked(session.Id, agentId, session.Header.CreatedAt);
-        }
-    }
-
-    private void OnSessionAssigned(SessionAgentAssignedNotification notification)
-    {
-        lock (_ownershipGate)
-        {
-            if (_ownershipSeeded)
-                RecordSessionLocked(notification.Session.Id, notification.AgentId, notification.Session.Header.CreatedAt);
-        }
-    }
-
-    private void OnSessionDisposed(SessionDisposedNotification notification)
-    {
-        var session = notification.Session;
-        lock (_ownershipGate)
-        {
-            if (!_ownershipSeeded || !_sessionOwners.ContainsKey(session.Id))
-                return;
-        }
-        if (Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false)?.Stat(session.Id) is not null)
-            return;
-        RemoveIndexedSession(session.Id);
-    }
-
-    private void OnSessionDeleted(SessionDeletedNotification notification)
-        => RemoveIndexedSession(notification.SessionId);
-
-    private void OnPersistenceDeleted(SessionId sessionId)
-        => RemoveIndexedSession(sessionId);
-
-    private void RemoveIndexedSession(SessionId sessionId)
-    {
-        lock (_ownershipGate)
-        {
-            if (!_ownershipSeeded)
-                return;
-            RemoveSessionLocked(sessionId);
-        }
-    }
-
-    private List<SessionId> GetOwnedSessionsIndexed(AgentId agentId)
-    {
-        lock (_ownershipGate)
-        {
-            EnsureOwnershipIndexLocked();
-            if (!_sessionsByAgent.TryGetValue(agentId, out var ids) || ids.Count == 0)
-                return [];
-            return ids
-                .OrderBy(id => _sessionOwners[id].CreatedAt)
-                .ThenBy(id => id.Value, StringComparer.Ordinal)
-                .ToList();
-        }
-    }
-
-    private Dictionary<AgentId, List<SessionId>> GetAllOwnedSessionsIndexed()
-    {
-        lock (_ownershipGate)
-        {
-            EnsureOwnershipIndexLocked();
-            var result = new Dictionary<AgentId, List<SessionId>>(_sessionsByAgent.Count);
-            foreach (var (agentId, ids) in _sessionsByAgent)
-            {
-                result[agentId] = ids
-                    .OrderBy(id => _sessionOwners[id].CreatedAt)
-                    .ThenBy(id => id.Value, StringComparer.Ordinal)
-                    .ToList();
-            }
-            return result;
-        }
-    }
-
-    private void EnsureOwnershipIndexLocked()
-    {
-        if (_ownershipSeeded)
-            return;
-        _ownershipSeeded = true;
-        if (Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false) is { } persistence)
-        {
-            if (!ReferenceEquals(_subscribedPersistence, persistence))
-            {
-                if (_subscribedPersistence is not null)
-                    _subscribedPersistence.Deleted -= OnPersistenceDeleted;
-                persistence.Deleted += OnPersistenceDeleted;
-                _subscribedPersistence = persistence;
-            }
-            foreach (var snapshot in persistence.List())
-            {
-                if (snapshot.Header.AgentId is { } owner)
-                    RecordSessionLocked(snapshot.Header.Id, owner, snapshot.Header.CreatedAt);
-            }
-        }
-        if (Ctx.Get<SessionStore>(SessionStore.ServiceName, false) is { } sessions)
-        {
-            foreach (var session in sessions.List())
-            {
-                if (session.Header.AgentId is { } owner)
-                    RecordSessionLocked(session.Id, owner, session.Header.CreatedAt);
-            }
-        }
-    }
-
-    private void RecordSessionLocked(SessionId sessionId, AgentId agentId, long createdAt)
-    {
-        if (_sessionOwners.TryGetValue(sessionId, out var prior) && prior.AgentId != agentId)
-            RemoveFromAgentLocked(prior.AgentId, sessionId);
-        _sessionOwners[sessionId] = (agentId, createdAt);
-        if (!_sessionsByAgent.TryGetValue(agentId, out var set))
-        {
-            set = [];
-            _sessionsByAgent[agentId] = set;
-        }
-        set.Add(sessionId);
-    }
-
-    private void RemoveSessionLocked(SessionId sessionId)
-    {
-        if (_sessionOwners.Remove(sessionId, out var prior))
-            RemoveFromAgentLocked(prior.AgentId, sessionId);
-    }
-
-    private void RemoveFromAgentLocked(AgentId agentId, SessionId sessionId)
-    {
-        if (!_sessionsByAgent.TryGetValue(agentId, out var set))
-            return;
-        set.Remove(sessionId);
-        if (set.Count == 0)
-            _sessionsByAgent.Remove(agentId);
-    }
 
     private static PersistedAgentProfile ToPersisted(AgentProfile profile)
         => new(

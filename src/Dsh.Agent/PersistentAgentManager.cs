@@ -15,17 +15,20 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
     private readonly ConcurrentDictionary<AgentId, SemaphoreSlim> _agentLocks = [];
     private readonly ConcurrentDictionary<AgentId, SessionId> _activeSessions = [];
     private readonly ConcurrentDictionary<AgentId, byte> _suspending = [];
+    private readonly SessionOwnershipIndex _fallbackOwnership;
     private readonly Func<bool> _disposeSubscription;
     private readonly Func<bool> _disposeDeletedSubscription;
 
     public PersistentAgentManager(Context ctx) : base(ctx, IPersistentAgentManager.ServiceName)
     {
+        _fallbackOwnership = new SessionOwnershipIndex(ctx);
         _disposeSubscription = ctx.On<AgentDisposedNotification>(notification => OnAgentDisposed(notification));
         _disposeDeletedSubscription = ctx.On<SessionDeletedNotification>(notification => OnSessionDeleted(notification));
     }
 
     public void Dispose()
     {
+        _fallbackOwnership.Dispose();
         _disposeSubscription();
         _disposeDeletedSubscription();
     }
@@ -84,17 +87,6 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
     public SessionId? TryGetActiveSession(AgentId id)
         => _activeSessions.TryGetValue(id, out var active) ? active : null;
 
-    internal AgentProfile? FindBySession(SessionId sessionId)
-    {
-        var owner = Ctx.Get<SessionStore>(SessionStore.ServiceName, false)?.Get(sessionId)?.Header.AgentId
-            ?? Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false)?.Stat(sessionId)?.Header.AgentId;
-        if (owner is { } agentId)
-            return Get(agentId);
-        if (Ctx.Get<IAgentDirectoryStore>(IAgentDirectoryStore.ServiceName, false) is { } store)
-            return store.FindBySession(sessionId) is { } found ? ApplyActiveOverride(found) : null;
-        return null;
-    }
-
     public IReadOnlyList<AgentProfile> List()
     {
         if (Ctx.Get<IAgentDirectoryStore>(IAgentDirectoryStore.ServiceName, false) is { } store)
@@ -116,83 +108,89 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
         ArgumentNullException.ThrowIfNull(registration);
         cancellationToken.ThrowIfCancellationRequested();
 
+        var agent = await ResolveOrCreateSpawnAgentAsync(registration, delegationDepth, cancellationToken).ConfigureAwait(false);
+        long? sinceSeq = prompt is { Length: > 0 }
+            ? await DispatchSpawnPromptAsync(agent, prompt, sender, waitForCompletion, cancellationToken).ConfigureAwait(false)
+            : null;
+        return BuildExecutionSnapshot(agent, sinceSeq);
+    }
+
+    private Task<IAgent> ResolveOrCreateSpawnAgentAsync(
+        AgentProfileRegistration registration,
+        int? delegationDepth,
+        CancellationToken cancellationToken)
+    {
         var agents = Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false)
             ?? throw new InvalidOperationException("persistent agent spawn requires the agents service");
         var resolvedName = string.IsNullOrWhiteSpace(registration.Name)
             ? (registration.AgentId?.Value ?? $"agent-{Guid.NewGuid():N}"[..14])
             : registration.Name;
-
-        IAgent agent;
-        if (registration.AgentId is { } explicitId)
+        if (registration.AgentId is not { } explicitId)
         {
-            if (agents.GetByAgent(explicitId) is { } live)
-            {
-                agent = live;
-            }
-            else if (Get(explicitId) is not null)
-            {
-                agent = await WakeAsync(explicitId, cancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                agent = await CreateAndWakeAsync(
-                    registration with { Name = resolvedName },
-                    delegationDepth,
-                    cancellationToken).ConfigureAwait(false);
-            }
+            return CreateAndWakeAsync(
+                registration with { AgentId = AgentId.New(), Name = resolvedName },
+                delegationDepth,
+                cancellationToken);
+        }
+        if (agents.GetByAgent(explicitId) is { } live)
+            return Task.FromResult(live);
+        if (Get(explicitId) is not null)
+            return WakeAsync(explicitId, cancellationToken);
+        return CreateAndWakeAsync(registration with { Name = resolvedName }, delegationDepth, cancellationToken);
+    }
+
+    private async Task<long?> DispatchSpawnPromptAsync(
+        IAgent agent,
+        string prompt,
+        MessagePrincipal? sender,
+        bool waitForCompletion,
+        CancellationToken cancellationToken)
+    {
+        var sinceSeq = agent.Session.Seq;
+        if (Ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false) is { } bus)
+        {
+            var trust = AgentEnvelopeFactory.ResolveAgentTrust(AgentTurnAttribution.Current);
+            var envelope = AgentEnvelopeFactory.Create(
+                agent.AgentId,
+                sender ?? new MessagePrincipal(PrincipalKind.System, "persistent-agents", "PersistentAgentManager"),
+                trust,
+                AgentMessageIntent.Task,
+                prompt,
+                targetSessionId: agent.Id);
+            await bus.SendAsync(envelope, cancellationToken).ConfigureAwait(false);
         }
         else
         {
-            agent = await CreateAndWakeAsync(
-                registration with { AgentId = AgentId.New(), Name = resolvedName },
-                delegationDepth,
-                cancellationToken).ConfigureAwait(false);
+            agent.Followup(MessageFactory.CreateUserText(prompt));
         }
+        if (waitForCompletion)
+            await WaitForSpawnCompletionAsync(agent, cancellationToken).ConfigureAwait(false);
+        return sinceSeq;
+    }
 
-        long? sinceSeq = null;
-        if (prompt is { Length: > 0 })
+    private static async Task WaitForSpawnCompletionAsync(IAgent agent, CancellationToken cancellationToken)
+    {
+        try
         {
-            sinceSeq = agent.Session.Seq;
-            var bus = Ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false);
-            if (bus is not null)
-            {
-                var trust = AgentEnvelopeFactory.ResolveAgentTrust(AgentTurnAttribution.Current);
-                var envelope = AgentEnvelopeFactory.Create(
-                    agent.AgentId,
-                    sender ?? new MessagePrincipal(PrincipalKind.System, "persistent-agents", "PersistentAgentManager"),
-                    trust,
-                    AgentMessageIntent.Task,
-                    prompt,
-                    targetSessionId: agent.Id);
-                await bus.SendAsync(envelope, cancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                agent.Followup(MessageFactory.CreateUserText(prompt));
-            }
-
-            if (waitForCompletion)
-            {
-                try
-                {
-                    await agent.WhenIdle().WaitAsync(cancellationToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    agent.Cancel(new AgentCancelCause.User(), keepInbox: false);
-                    try
-                    {
-                        await agent.WhenIdle().WaitAsync(CancellationToken.None).ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        // Best-effort cancellation when the caller cancels waiting.
-                    }
-                    throw;
-                }
-            }
+            await agent.WhenIdle().WaitAsync(cancellationToken).ConfigureAwait(false);
         }
+        catch (OperationCanceledException)
+        {
+            agent.Cancel(new AgentCancelCause.User(), keepInbox: false);
+            try
+            {
+                await agent.WhenIdle().WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best-effort cancellation when the caller cancels waiting.
+            }
+            throw;
+        }
+    }
 
+    private static AgentExecutionSnapshot BuildExecutionSnapshot(IAgent agent, long? sinceSeq)
+    {
         var state = agent.Status == AgentStatus.Running ? AgentLifecycleState.Active : AgentLifecycleState.Idle;
         var turn = AgentTurnOutcomeReader.ReadTurnOutcome(agent.Session, sinceSeq);
         var completed = sinceSeq is not null
@@ -633,33 +631,15 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
         var persistence = Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false);
         persistence?.AssignAgent(sessionId, id);
         var createdAt = session?.Header.CreatedAt ?? persistence?.Stat(sessionId)?.Header.CreatedAt ?? 0;
-        Ctx.Get<IAgentDirectoryStore>(IAgentDirectoryStore.ServiceName, false)?.TrackSessionOwnership(id, sessionId, createdAt);
+        if (Ctx.Get<IAgentDirectoryStore>(IAgentDirectoryStore.ServiceName, false) is { } store)
+            store.TrackSessionOwnership(id, sessionId, createdAt);
+        else
+            _fallbackOwnership.Track(id, sessionId, createdAt);
     }
 
     private AgentProfile EnrichProfile(AgentProfile profile)
     {
-        var headers = new Dictionary<SessionId, long>();
-        if (Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false) is { } persistence)
-        {
-            foreach (var snapshot in persistence.List())
-            {
-                if (snapshot.Header.AgentId == profile.AgentId)
-                    headers[snapshot.Header.Id] = snapshot.Header.CreatedAt;
-            }
-        }
-        if (Ctx.Get<SessionStore>(SessionStore.ServiceName, false) is { } sessions)
-        {
-            foreach (var session in sessions.List())
-            {
-                if (session.Header.AgentId == profile.AgentId)
-                    headers[session.Id] = session.Header.CreatedAt;
-            }
-        }
-        var sessionIds = headers
-            .OrderBy(pair => pair.Value)
-            .ThenBy(pair => pair.Key.Value, StringComparer.Ordinal)
-            .Select(pair => pair.Key)
-            .ToList();
+        var sessionIds = _fallbackOwnership.OwnedSessions(profile.AgentId);
         var enriched = profile with
         {
             SessionIds = sessionIds,

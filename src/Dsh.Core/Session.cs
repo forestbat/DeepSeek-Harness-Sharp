@@ -367,22 +367,7 @@ public sealed class Session
         var appended = shadowed.Count == 0
             ? Append(payload)
             : Append(payload, new SurfaceOp.Replace(shadowed[0], shadowed[^1]), shadowed);
-        var subscribers = Reverted;
-        if (subscribers is null)
-            return appended;
-        foreach (var subscriber in subscribers.GetInvocationList())
-        {
-            if (subscriber is not Action<Session, long> action)
-                continue;
-            try
-            {
-                action(this, targetSeq);
-            }
-            catch
-            {
-                // Observer failures are contained and never unmake a committed revert.
-            }
-        }
+        NotifySafe(Reverted, handler => handler(this, targetSeq));
         return appended;
     }
 
@@ -526,24 +511,7 @@ public sealed class Session
     }
 
     private void PublishRenumber(long fromSeq, long delta)
-    {
-        var subscribers = Renumbered;
-        if (subscribers is null)
-            return;
-        foreach (var subscriber in subscribers.GetInvocationList())
-        {
-            if (subscriber is not Action<Session, long, long> action)
-                continue;
-            try
-            {
-                action(this, fromSeq, delta);
-            }
-            catch
-            {
-                // 观察者失败不能回滚已经重编号的状态。
-            }
-        }
-    }
+        => NotifySafe(Renumbered, handler => handler(this, fromSeq, delta));
 
     /** 重编号: 序号整体平移, 指向这段之后的来源清单一起平移, 指向更早事件的保持不变。 */
     private static SessionEvent ShiftEvent(SessionEvent source, long delta, long firstUnsaved)
@@ -615,21 +583,7 @@ public sealed class Session
                     }
                     subscribers = Appended;
                 }
-                if (subscribers is null)
-                    continue;
-                foreach (var subscriber in subscribers.GetInvocationList())
-                {
-                    if (subscriber is not Action<Session, SessionEvent> action)
-                        continue;
-                    try
-                    {
-                        action(this, next);
-                    }
-                    catch
-                    {
-                        // Observer failures are contained and never unmake a committed append.
-                    }
-                }
+                NotifySafe(subscribers, handler => handler(this, next));
             }
         }
         finally
@@ -661,30 +615,30 @@ public sealed class Session
         if (Header.AgentId == agentId)
             return;
         Header = Header with { AgentId = agentId };
-        NotifySafe(AgentAssigned, agentId);
+        NotifySafe(AgentAssigned, handler => handler(this, agentId));
     }
 
     public void Rename(string title)
     {
         Header = Header with { Title = title };
-        NotifySafe(Renamed, Header);
+        NotifySafe(Renamed, handler => handler(this, Header));
     }
 
-    private void NotifySafe<T>(Action<Session, T>? subscribers, T payload)
+    private static void NotifySafe<TDelegate>(TDelegate? subscribers, Action<TDelegate> invoke) where TDelegate : Delegate
     {
         if (subscribers is null)
             return;
         foreach (var subscriber in subscribers.GetInvocationList())
         {
-            if (subscriber is not Action<Session, T> action)
+            if (subscriber is not TDelegate action)
                 continue;
             try
             {
-                action(this, payload);
+                invoke(action);
             }
             catch
             {
-                // Observer failures are contained and never unmake a session header mutation.
+                // Observer failures are contained and never unmake a committed session mutation.
             }
         }
     }

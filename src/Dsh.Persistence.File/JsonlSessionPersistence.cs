@@ -324,23 +324,29 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     public void Delete(SessionId id)
     {
         EnsureRootEncoding();
-        var path = FindLog(id);
-        var sessionDir = path is null ? null : Path.GetDirectoryName(path);
-        List<JsonlSessionHandle> handles;
-        lock (_trackerGate)
-            handles = [.. _openHandles.Where(handle => handle.Id == id)];
-        foreach (var handle in handles)
-            handle.Close();
-        if (path is not null)
-            DropWindowReader(path);
-        lock (_trackerGate)
+        try
         {
-            _pending.Remove(id);
-            _writers.Remove(id);
+            var path = FindLog(id);
+            var sessionDir = path is null ? null : Path.GetDirectoryName(path);
+            List<JsonlSessionHandle> handles;
+            lock (_trackerGate)
+                handles = [.. _openHandles.Where(handle => handle.Id == id)];
+            foreach (var handle in handles)
+                handle.Close();
+            if (path is not null)
+                DropWindowReader(path);
+            lock (_trackerGate)
+            {
+                _pending.Remove(id);
+                _writers.Remove(id);
+            }
+            if (sessionDir is not null && Directory.Exists(sessionDir))
+                DeleteSessionDirectory(sessionDir, id);
         }
-        if (sessionDir is not null && Directory.Exists(sessionDir))
-            DeleteSessionDirectory(sessionDir, id);
-        Deleted?.Invoke(id);
+        finally
+        {
+            Deleted?.Invoke(id);
+        }
     }
 
     private void DeleteSessionDirectory(string sessionDir, SessionId id)

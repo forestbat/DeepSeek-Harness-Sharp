@@ -310,23 +310,29 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
 
     public void Delete(SessionId id)
     {
-        List<DatabaseSessionHandle> handles;
-        lock (_gate)
-            handles = [.. _handles.Where(handle => handle.Id == id)];
-        foreach (var handle in handles)
-            handle.Close();
-        lock (_gate)
+        try
         {
-            _pending.Remove(id);
-            _writers.Remove(id);
+            List<DatabaseSessionHandle> handles;
+            lock (_gate)
+                handles = [.. _handles.Where(handle => handle.Id == id)];
+            foreach (var handle in handles)
+                handle.Close();
+            lock (_gate)
+            {
+                _pending.Remove(id);
+                _writers.Remove(id);
+            }
+            Store.Admin(connection =>
+            {
+                connection.Execute("DELETE FROM frame WHERE session_id = ?1", statement => statement.BindText(1, id.Value));
+                connection.Execute("DELETE FROM surface_fold WHERE session_id = ?1", statement => statement.BindText(1, id.Value));
+                connection.Execute("DELETE FROM log WHERE session_id = ?1", statement => statement.BindText(1, id.Value));
+            });
         }
-        Store.Admin(connection =>
+        finally
         {
-            connection.Execute("DELETE FROM frame WHERE session_id = ?1", statement => statement.BindText(1, id.Value));
-            connection.Execute("DELETE FROM surface_fold WHERE session_id = ?1", statement => statement.BindText(1, id.Value));
-            connection.Execute("DELETE FROM log WHERE session_id = ?1", statement => statement.BindText(1, id.Value));
-        });
-        Deleted?.Invoke(id);
+            Deleted?.Invoke(id);
+        }
     }
 
     /**
