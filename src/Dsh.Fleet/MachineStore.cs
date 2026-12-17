@@ -69,7 +69,7 @@ public sealed class MachineStore(HarnessHome home) : IMachineCatalog
         var config = new FleetConfig(
             [.. fleet.Machines.Select(FromSettings)],
             FromSettings(fleet.Deploy),
-            FromSettings(fleet.ReconnectMaxAttempts),
+            ReconnectFromSettings(fleet.ReconnectMaxAttempts, fleet.ReconnectProbeSeconds),
             FromSettings(fleet.SessionConnectWaitSeconds, fleet.SessionListLimit));
         foreach (var machine in config.Machines)
             ValidateOutboundTunnel(machine);
@@ -113,8 +113,19 @@ public sealed class MachineStore(HarnessHome home) : IMachineCatalog
         };
     }
 
-    private static ReconnectSettings FromSettings(int? maxAttempts)
-        => maxAttempts is { } attempts ? new ReconnectSettings { MaxAttempts = attempts } : new ReconnectSettings();
+    private static ReconnectSettings ReconnectFromSettings(int? maxAttempts, int? probeSeconds)
+    {
+        var defaults = new ReconnectSettings();
+        var settings = new ReconnectSettings
+        {
+            MaxAttempts = maxAttempts ?? defaults.MaxAttempts,
+            ProbeInterval = probeSeconds is { } seconds ? TimeSpan.FromSeconds(seconds) : defaults.ProbeInterval,
+        };
+        if (settings.MaxAttempts < 0 || settings.ProbeInterval < TimeSpan.Zero)
+            throw new InvalidOperationException(
+                "fleet.reconnect_max_attempts 与 fleet.reconnect_probe_seconds 不能是负数");
+        return settings;
+    }
 
     private static SessionToolSettings FromSettings(int? connectWaitSeconds, int? listLimit)
     {
@@ -142,6 +153,7 @@ public sealed class MachineStore(HarnessHome home) : IMachineCatalog
             Machines = [.. config.Machines.Select(ToSettings)],
             Deploy = ToSettings(config.Deploy),
             ReconnectMaxAttempts = reconnectIsDefault ? null : config.Reconnect!.MaxAttempts,
+            ReconnectProbeSeconds = reconnectIsDefault ? null : (int)config.Reconnect!.ProbeInterval.TotalSeconds,
             SessionConnectWaitSeconds = sessionTools.IsDefault ? null : sessionTools.ConnectWaitSeconds,
             SessionListLimit = sessionTools.IsDefault ? null : sessionTools.ListLimit,
         };

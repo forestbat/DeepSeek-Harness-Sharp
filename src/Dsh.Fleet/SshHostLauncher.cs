@@ -32,14 +32,31 @@ public static class SshHostLauncher
         }
     }
 
-    public static async Task<Connection> ConnectAsync(MachineSpec machine, string? hostCommandPath, string clientName, CancellationToken cancellationToken, ISshTransportAdapter? adapter = null, HostShareHelloAuth? shareAuth = null)
+    public static async Task<Connection> ConnectAsync(MachineSpec machine, string? hostCommandPath, string clientName, CancellationToken cancellationToken, ISshTransportAdapter? adapter = null, HostShareHelloAuth? shareAuth = null, TimeSpan? handshakeTimeout = null)
     {
         var channel = new SshTransport(machine, adapter).OpenCommand(HarnessCommand(machine, hostCommandPath));
         try
         {
-            var client = await RemoteHostClient.ConnectAsync(channel.Stream, token: null, clientName, shareAuth, cancellationToken).ConfigureAwait(false);
+            var handshake = RemoteHostClient.ConnectAsync(channel.Stream, token: null, clientName, shareAuth, cancellationToken);
+            var client = handshakeTimeout is { } timeout
+                ? await handshake.WaitAsync(timeout, cancellationToken).ConfigureAwait(false)
+                : await handshake.ConfigureAwait(false);
             channel.AuthenticationCompleted();
             return new Connection(client, channel);
+        }
+        // 用户取消不是连接失败: 原样抛出去, 界面才会显示"已取消"而不是一条红色报错。
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            channel.Dispose();
+            throw;
+        }
+        catch (TimeoutException error)
+        {
+            // ssh 认证过了但宿主一直不回话: 单独报出来, 别把它混进 ssh 认证失败里。
+            var detail = channel.ErrorOutput;
+            channel.Dispose();
+            throw new IOException(
+                $"ssh {machine.Target} 已连上但 {(handshakeTimeout ?? TimeSpan.Zero).TotalSeconds:F0}s 内没有回应握手{(detail.Length == 0 ? "" : $": {detail}")}", error);
         }
         catch (Exception error)
         {

@@ -15,6 +15,8 @@ public sealed class FleetService : IDisposable, IWorkspaceProvider
     private readonly ISshTransportAdapter? _adapter;
     private readonly Task<IAsyncDisposable>? _runtimeLease;
     private readonly bool _ownsProxy;
+    /** 连接生命周期写到宿主日志: 掉线原因与重试次数只有落在日志里才查得清。 */
+    private readonly Logger? _log;
     /** 组合根给的本机宿主拉起函数; 工具那条客户端也用它, 否则本机在没有宿主进程时报"不可用"。 */
     private Func<string, CancellationToken, Task>? _startLocalHost;
     private bool _disposed;
@@ -23,6 +25,7 @@ public sealed class FleetService : IDisposable, IWorkspaceProvider
     {
         Home = home;
         Store = new MachineStore(home);
+        _log = context?.LoggerFor("fleet");
         _ownsProxy = context?.GetProp(OutboundProxy.PropName) is not OutboundProxy;
         var proxy = _ownsProxy ? new OutboundProxy() : OutboundProxy.FromContext(context!);
         _adapter = adapter;
@@ -48,6 +51,7 @@ public sealed class FleetService : IDisposable, IWorkspaceProvider
         var options = new FleetOptions
         {
             ClientName = clientName,
+            Log = _log,
             LocalHome = Home,
             LocalProxy = OutboundRoute.Proxy,
             AcquireOutboundRoute = OutboundRoute.AcquireAsync,
@@ -67,6 +71,7 @@ public sealed class FleetService : IDisposable, IWorkspaceProvider
             {
                 Deploy = config.Deploy,
                 ReconnectMaxAttempts = config.Reconnect?.MaxAttempts ?? ReconnectSettings.DefaultMaxAttempts,
+                ReconnectProbeInterval = config.Reconnect?.ProbeInterval ?? ReconnectSettings.DefaultProbeInterval,
                 LocalHome = Home,
                 LocalProxy = OutboundRoute.Proxy,
                 AcquireOutboundRoute = OutboundRoute.AcquireAsync,
