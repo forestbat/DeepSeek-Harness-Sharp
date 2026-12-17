@@ -11,6 +11,27 @@ namespace Dsh.Tests;
 [Collection(SerialProcessCollection.Name)]
 public sealed class MachinesViewModelTests : IDisposable
 {
+    /** 上一次操作的红字只属于那一次: 下一次成功之后状态栏不该还挂着旧的失败原因。 */
+    [Fact(Timeout = 20000)]
+    public async Task Status_ClearsThePreviousFailure_WhenTheNextOperationSucceeds()
+    {
+        await using var host = await HarnessHostFixture.CreateAsync("mvs", TestContext.Current.CancellationToken);
+        await host.ConnectAsync("probe", TestContext.Current.CancellationToken);
+        var viewModel = new MachinesViewModel(new FleetWorkspaceServices(new MachineStore(new HarnessHome(_home)), FleetConnectionTests.TestOptions));
+        viewModel.Load();
+        viewModel.NewLocalCommand.Execute(null);
+        (viewModel.Editor!.Name, viewModel.Editor.HarnessHome) = ("nowhere", Path.Combine(_home, "no-host"));
+        await viewModel.TestConnectionCommand.ExecuteAsync(null);
+        Assert.True(viewModel.StatusIsError, viewModel.Status);
+
+        (viewModel.Editor.Name, viewModel.Editor.HarnessHome) = ("alpha", host.Root);
+        await viewModel.SaveCommand.ExecuteAsync(null);
+        await viewModel.TestConnectionCommand.ExecuteAsync(null);
+
+        Assert.False(viewModel.StatusIsError, viewModel.Status);
+        Assert.Contains("连接正常", viewModel.Status, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void NewMachineButtons_HighlightOnlyTheActiveDraftKind()
     {

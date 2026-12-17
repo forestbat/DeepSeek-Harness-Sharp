@@ -13,8 +13,11 @@ public sealed record FleetOptions
 {
     public static readonly TimeSpan DefaultInitialBackoff = TimeSpan.FromMilliseconds(500);
     public static readonly TimeSpan DefaultMaxBackoff = TimeSpan.FromSeconds(30);
-    public static readonly TimeSpan DefaultHeartbeatInterval = TimeSpan.FromSeconds(5);
-    public static readonly TimeSpan DefaultHeartbeatTimeout = TimeSpan.FromSeconds(10);
+    /** 心跳间隔比 ssh 自己的 ServerAliveInterval(15s) 齐平: 我们不该比 ssh 更早判死。 */
+    public static readonly TimeSpan DefaultHeartbeatInterval = TimeSpan.FromSeconds(15);
+    public static readonly TimeSpan DefaultHeartbeatTimeout = TimeSpan.FromSeconds(30);
+    /** 连续这么多次心跳失败才判死: 业务挤在 rpc 通道上时, 一次迟到不等于主机没了。 */
+    public const int DefaultHeartbeatFailureLimit = 2;
 
     public string ClientName { get; init; } = $"fleet@{Environment.MachineName}";
 
@@ -42,8 +45,21 @@ public sealed record FleetOptions
 
     public TimeSpan HeartbeatTimeout { get; init; } = DefaultHeartbeatTimeout;
 
-    /** 连续失败(建连报错或心跳超时)达到该次数就停止重连, 0 表示不限; 由 settings.yaml 的 fleet.reconnect.max_attempts 提供。 */
+    public int HeartbeatFailureLimit { get; init; } = DefaultHeartbeatFailureLimit;
+
+    /** 连续失败(建连报错或心跳超时)达到该次数就停止密集重连, 0 表示不限; 由 settings.yaml 的 fleet.reconnect_max_attempts 提供。 */
     public int ReconnectMaxAttempts { get; init; } = ReconnectSettings.DefaultMaxAttempts;
+
+    /** 停下之后每隔这么久再探一轮, 0 表示只等用户动作; 由 settings.yaml 的 fleet.reconnect_probe_seconds 提供。 */
+    public TimeSpan ReconnectProbeInterval { get; init; } = ReconnectSettings.DefaultProbeInterval;
+
+    /** 连接生命周期日志(状态迁移、断因、心跳延迟、重试次数); 为 null 时不记录。 */
+    public Logger? Log { get; init; }
+
+    /** 测试连接的握手与初始投影上限: 主机收了连接却不回话时不能无限等。 */
+    public TimeSpan HandshakeTimeout { get; init; } = TimeSpan.FromSeconds(20);
+
+    public TimeSpan ReadyTimeout { get; init; } = TimeSpan.FromSeconds(30);
 
     public Func<MachineSpec, CancellationToken, Task>? StartLocalHost { get; init; }
 

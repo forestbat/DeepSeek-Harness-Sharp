@@ -88,24 +88,34 @@ public sealed class SshTransport(MachineSpec machine, ISshTransportAdapter? adap
     }
 
     /** 在远端执行一条命令并返回 stdout(不启动 harness); 非 0 退出抛异常(含 stderr)。 */
-    public async Task<string> RunAsync(string command, CancellationToken cancellationToken)
+    public async Task<string> RunAsync(string command, CancellationToken cancellationToken, TimeSpan? timeout = null)
     {
-        var result = await CaptureAsync(command, cancellationToken).ConfigureAwait(false);
+        var result = await CaptureAsync(command, cancellationToken, timeout).ConfigureAwait(false);
         return result.ExitCode == 0
             ? result.StdOut
             : throw new IOException($"{machine.Target} 远端命令失败: {result.FailureDetail}");
     }
 
     /** 在远端执行一条命令, 原样返回退出码与 stdout/stderr(不抛异常), 供需要区分“ssh 失败”与“命令失败”的调用方使用。 */
-    public async Task<RemoteProcessResult> CaptureAsync(string command, CancellationToken cancellationToken)
+    public async Task<RemoteProcessResult> CaptureAsync(string command, CancellationToken cancellationToken, TimeSpan? timeout = null)
     {
         RequirePassword(machine);
         var startInfo = BuildSshStartInfo(machine, out var askPass, adapter: adapter);
         startInfo.ArgumentList.Add(command);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (timeout is { } limit)
+            deadline.CancelAfter(limit);
         try
         {
-            var result = await CaptureProcessAsync(startInfo, cancellationToken).ConfigureAwait(false);
+            var result = await CaptureProcessAsync(startInfo, deadline.Token).ConfigureAwait(false);
             return result with { TransportFailed = result.ExitCode == 255 };
+        }
+        catch (OperationCanceledException) when (timeout is { } exceeded && !cancellationToken.IsCancellationRequested)
+        {
+            var shown = command.Split('\n')[0].Trim();
+            if (shown.Length > 60)
+                shown = $"{shown[..60]}…";
+            throw new TimeoutException($"{machine.Target} 远端命令 {exceeded.TotalSeconds:F0}s 内没有结束: {shown}");
         }
         finally
         {

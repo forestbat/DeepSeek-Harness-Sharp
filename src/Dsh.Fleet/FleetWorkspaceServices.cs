@@ -41,7 +41,15 @@ public sealed class FleetWorkspaceServices(MachineStore store, FleetOptions opti
 
     public async Task<MachineConnectionTest> TestConnectionAsync(MachineSpec machine, CancellationToken cancellationToken)
     {
-        await using var connection = new MachineConnection(machine, options with { AutoReconnect = false, StartLocalHost = null });
+        // "测试连接"只回答能不能连上: 自动部署属于"部署 / 升级"按钮, 这里关掉它,
+        // 否则一次测试可能顺带下载几十兆并静默跑上十几分钟。
+        var testOptions = options with
+        {
+            AutoReconnect = false,
+            StartLocalHost = null,
+            Deploy = options.Deploy with { AutoDeploy = false },
+        };
+        await using var connection = new MachineConnection(machine, testOptions);
         connection.Start();
         await connection.WaitSettledAsync(cancellationToken).ConfigureAwait(false);
         return new(connection.State, connection.Info, connection.Detail, connection.Sessions.Count);
@@ -63,8 +71,8 @@ public sealed class FleetWorkspaceServices(MachineStore store, FleetOptions opti
         return setup.EnableAndSaveAsync(machine, options with { Deploy = deploy }, persist, progress, cancellationToken);
     }
 
-    public Task<IReadOnlyList<DoctorCheck>> DiagnoseAsync(MachineSpec machine, CancellationToken cancellationToken)
-        => FleetDoctor.CheckAsync(machine, options, cancellationToken);
+    public Task<IReadOnlyList<DoctorCheck>> DiagnoseAsync(MachineSpec machine, CancellationToken cancellationToken, Action<DoctorCheck>? progress = null)
+        => FleetDoctor.CheckAsync(machine, options, cancellationToken, progress: progress);
 
 
 }
