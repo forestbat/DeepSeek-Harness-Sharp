@@ -18,6 +18,24 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IAs
     private const long PendingReplyTtlMs = 3_600_000;
     private const int MaxOutboundReplyAttempts = 2;
     private const string InlineSecretPrefix = "inline:";
+    private static readonly string[] ScopedSecretSuffixes =
+    [
+        ":botToken",
+        ":webhookKey",
+        ":signSecret",
+        ":encryptKey",
+        ":encodingAesKey",
+        ":receiveId",
+    ];
+    private static readonly string[] ScopedBindingSecretKeys =
+    [
+        "secret",
+        "encryptKey",
+        "signSecret",
+        "botToken",
+        "webhookKey",
+        "encodingAesKey",
+    ];
     private static readonly TimeSpan OutboundHttpTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan OutboundRetryDelay = TimeSpan.FromMilliseconds(250);
 
@@ -117,8 +135,7 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IAs
         lock (_stateLock)
         {
             return [.. _secrets.Keys
-                .Where(key => !key.EndsWith(":botToken", StringComparison.Ordinal)
-                    && !key.EndsWith(":webhookKey", StringComparison.Ordinal))
+                .Where(key => !IsScopedSecretKey(key))
                 .OrderBy(key => key, StringComparer.Ordinal)];
         }
     }
@@ -128,17 +145,45 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IAs
         ArgumentNullException.ThrowIfNull(binding);
         if (!string.IsNullOrWhiteSpace(binding.SecretRef))
         {
+            if (binding.SecretRef.StartsWith(InlineSecretPrefix, StringComparison.Ordinal))
+                return binding.SecretRef.Length > InlineSecretPrefix.Length;
             lock (_stateLock)
             {
-                if (_secrets.TryGetValue(binding.SecretRef, out var stored) && !string.IsNullOrEmpty(stored))
+                if (HasStoredRefOrScopedSecretLocked(binding.SecretRef))
                     return true;
             }
-            return binding.SecretRef.StartsWith(InlineSecretPrefix, StringComparison.Ordinal)
-                && binding.SecretRef.Length > InlineSecretPrefix.Length;
         }
-        return binding.Metadata is not null
-            && binding.Metadata.TryGetValue("secret", out var inline)
-            && !string.IsNullOrEmpty(inline);
+        if (binding.Metadata is not null)
+        {
+            foreach (var key in ScopedBindingSecretKeys)
+            {
+                if (binding.Metadata.TryGetValue(key, out var inline) && !string.IsNullOrEmpty(inline))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsScopedSecretKey(string key)
+    {
+        foreach (var suffix in ScopedSecretSuffixes)
+        {
+            if (key.EndsWith(suffix, StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
+
+    private bool HasStoredRefOrScopedSecretLocked(string secretRef)
+    {
+        if (_secrets.TryGetValue(secretRef, out var stored) && !string.IsNullOrEmpty(stored))
+            return true;
+        foreach (var suffix in ScopedSecretSuffixes)
+        {
+            if (_secrets.TryGetValue($"{secretRef}{suffix}", out var scoped) && !string.IsNullOrEmpty(scoped))
+                return true;
+        }
+        return false;
     }
 
     public string? ResolveSecret(ChannelBinding binding)
@@ -168,6 +213,14 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IAs
 
     internal string? ResolveWebhookKey(ChannelBinding binding, string adapterKind)
         => ResolveAdapterSecret(binding, adapterKind, "webhookKey");
+
+    internal string? ResolveOutboundSignSecret(ChannelBinding binding, string adapterKind)
+        => ResolveAdapterSecret(binding, adapterKind, "signSecret")
+            ?? ResolveSecret(binding)
+            ?? ResolveSecretByRef(adapterKind)
+            ?? (!string.Equals(binding.AdapterKind, adapterKind, StringComparison.OrdinalIgnoreCase)
+                ? ResolveSecretByRef(binding.AdapterKind)
+                : null);
 
     private string? ResolveAdapterSecret(ChannelBinding binding, string adapterKind, string keyName)
     {
@@ -451,6 +504,8 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IAs
         var text = ExtractAssistantText(assistant.Message);
         return string.IsNullOrWhiteSpace(text) ? null : text;
     }
+
+    protected override bool Check() => Volatile.Read(ref _disposed) == 0;
 
     public async ValueTask DisposeAsync()
     {

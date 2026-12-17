@@ -521,6 +521,8 @@ public sealed class DiscordChannelAdapter(ExternalChannelRouter router, Func<Htt
     public const string Kind = "discord";
     private const int InteractionPingType = 1;
     private const int InteractionApplicationCommandType = 2;
+    private const int InteractionMessageComponentType = 3;
+    private const int InteractionModalSubmitType = 5;
     private const int DeferredChannelMessageType = 5;
     private static readonly string[] InboundRoutes = ["/webhooks/discord"];
 
@@ -575,12 +577,12 @@ public sealed class DiscordChannelAdapter(ExternalChannelRouter router, Func<Htt
         if (interactionType == InteractionPingType)
             return new WebhookHandleResult(200, JsonSerializer.Serialize(new DiscordPongResponse(InteractionPingType), DshChannelsJsonContext.Default.DiscordPongResponse));
 
-        var (body, eventType) = ExtractDiscordBody(root);
+        var (body, eventType, useDeferredAck) = ExtractDiscordBody(root, interactionType);
         if (string.IsNullOrWhiteSpace(body))
             return ChannelAdapterSupport.IgnoredAck();
 
         var inbound = BuildInboundMessage(binding, root, rawBody, channelId, body, eventType);
-        Func<WebhookAckResponse, WebhookHandleResult>? formatSuccess = interactionType == InteractionApplicationCommandType
+        Func<WebhookAckResponse, WebhookHandleResult>? formatSuccess = useDeferredAck
             ? static _ => new WebhookHandleResult(200, JsonSerializer.Serialize(new DiscordPongResponse(DeferredChannelMessageType), DshChannelsJsonContext.Default.DiscordPongResponse))
             : null;
         return await ChannelAdapterSupport.DispatchAndFireAsync(
@@ -620,15 +622,10 @@ public sealed class DiscordChannelAdapter(ExternalChannelRouter router, Func<Htt
         byte[] rawBody)
     {
         headers.TryGetValue("x-signature-ed25519", out var edSig);
-        headers.TryGetValue("x-hub-signature-256", out var hmacSig);
         foreach (var binding in candidates)
         {
             var secret = router.ResolveSecret(binding);
-            if (string.IsNullOrEmpty(secret))
-                continue;
-            if (VerifyEd25519Signature(secret, timestampHeader, rawBody, edSig))
-                return binding;
-            if (WebhookChannelAdapter.VerifySignature(secret, rawBody, hmacSig))
+            if (!string.IsNullOrEmpty(secret) && VerifyEd25519Signature(secret, timestampHeader, rawBody, edSig))
                 return binding;
         }
         return null;
@@ -672,27 +669,77 @@ public sealed class DiscordChannelAdapter(ExternalChannelRouter router, Func<Htt
             ChannelAdapterSupport.VerifiedHeaders());
     }
 
-    private static (string Body, string EventType) ExtractDiscordBody(JsonElement root)
+    private static (string Body, string EventType, bool UseDeferredAck) ExtractDiscordBody(JsonElement root, int? interactionType)
     {
         if (ChannelAdapterSupport.GetString(root, "content") is { Length: > 0 } content)
-            return (content, "message");
-        if (root.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object)
-            return ExtractInteractionBody(data);
-        return ("", "webhook");
+            return (content, "message", false);
+        if (IsDeferredInteractionType(interactionType)
+            && root.TryGetProperty("data", out var data)
+            && data.ValueKind == JsonValueKind.Object)
+        {
+            return (ExtractInteractionBody(data), "interaction", true);
+        }
+        return ("", "webhook", false);
     }
 
-    private static (string Body, string EventType) ExtractInteractionBody(JsonElement data)
+    private static bool IsDeferredInteractionType(int? interactionType)
+        => interactionType is InteractionApplicationCommandType
+            or InteractionMessageComponentType
+            or InteractionModalSubmitType;
+
+    private static string ExtractInteractionBody(JsonElement data)
     {
-        var commandName = ChannelAdapterSupport.GetString(data, "name") ?? "interaction";
+        if (ChannelAdapterSupport.GetString(data, "name") is { Length: > 0 } commandName)
+            return FormatCommandInteraction(commandName, data);
+        if (ChannelAdapterSupport.GetString(data, "custom_id") is { Length: > 0 } customId)
+            return FormatCustomIdInteraction(customId, data);
+        return "";
+    }
+
+    private static string FormatCommandInteraction(string commandName, JsonElement data)
+    {
         if (!data.TryGetProperty("options", out var options) || options.ValueKind != JsonValueKind.Array)
-            return ($"/{commandName}", "interaction");
+            return $"/{commandName}";
         var parts = new List<string>();
         foreach (var opt in options.EnumerateArray())
         {
             if (ChannelAdapterSupport.GetString(opt, "name") is { } optName && opt.TryGetProperty("value", out var val))
                 parts.Add($"{optName}={val}");
         }
-        return parts.Count > 0 ? ($"/{commandName} {string.Join(' ', parts)}", "interaction") : ($"/{commandName}", "interaction");
+        return parts.Count > 0 ? $"/{commandName} {string.Join(' ', parts)}" : $"/{commandName}";
+    }
+
+    private static string FormatCustomIdInteraction(string customId, JsonElement data)
+    {
+        var parts = new List<string> { customId };
+        if (data.TryGetProperty("values", out var values) && values.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in values.EnumerateArray())
+            {
+                if (item.ToString() is { Length: > 0 } valText)
+                    parts.Add(valText);
+            }
+        }
+        if (data.TryGetProperty("components", out var rows) && rows.ValueKind == JsonValueKind.Array)
+            AppendModalComponentValues(rows, parts);
+        return string.Join(' ', parts);
+    }
+
+    private static void AppendModalComponentValues(JsonElement components, List<string> parts)
+    {
+        foreach (var item in components.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object)
+                continue;
+            if (ChannelAdapterSupport.GetString(item, "custom_id") is { Length: > 0 } fieldId
+                && item.TryGetProperty("value", out var fieldVal)
+                && fieldVal.ValueKind is JsonValueKind.String or JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False)
+            {
+                parts.Add($"{fieldId}={fieldVal}");
+            }
+            if (item.TryGetProperty("components", out var nested) && nested.ValueKind == JsonValueKind.Array)
+                AppendModalComponentValues(nested, parts);
+        }
     }
 }
 
@@ -717,7 +764,7 @@ public sealed class FeishuChannelAdapter(ExternalChannelRouter router, Func<Http
     {
         if (string.IsNullOrWhiteSpace(binding.OutboundUrl))
             throw new InvalidOperationException($"Binding '{binding.BindingId}' does not have an OutboundUrl configured.");
-        var secret = router.ResolveSecret(binding);
+        var secret = router.ResolveOutboundSignSecret(binding, Kind);
         string? ts = null;
         string? sign = null;
         if (!string.IsNullOrEmpty(secret))
@@ -859,7 +906,7 @@ public sealed class FeishuChannelAdapter(ExternalChannelRouter router, Func<Http
         {
             var decryptedJson = DecryptPayload(encryptKey, encryptedBase64);
             var doc = JsonDocument.Parse(decryptedJson);
-            if (!VerifyOptionalToken(secret ?? encryptKey, doc.RootElement))
+            if (!string.IsNullOrWhiteSpace(secret) && !VerifyOptionalToken(secret, doc.RootElement))
             {
                 doc.Dispose();
                 return null;
@@ -1117,7 +1164,7 @@ public sealed class DingTalkChannelAdapter(ExternalChannelRouter router, Func<Ht
             throw new InvalidOperationException($"Binding '{binding.BindingId}' does not have an OutboundUrl configured.");
 
         var targetUrl = binding.OutboundUrl;
-        if (router.ResolveSecret(binding) is { Length: > 0 } secret
+        if (router.ResolveOutboundSignSecret(binding, Kind) is { Length: > 0 } secret
             && !targetUrl.Contains("sign=", StringComparison.OrdinalIgnoreCase))
         {
             var ms = router.Clock.GetUtcNow().ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture);
@@ -1154,7 +1201,7 @@ public sealed class DingTalkChannelAdapter(ExternalChannelRouter router, Func<Ht
 
         var text = ChannelAdapterSupport.TryNestedString(root, "text", "content") ?? ChannelAdapterSupport.GetString(root, "content");
         if (string.IsNullOrWhiteSpace(text))
-            return ChannelAdapterSupport.IgnoredAck();
+            return ChannelAdapterSupport.EmptyPlainTextAck();
 
         var inbound = BuildInboundMessage(binding, root, rawBody, conversationId, text);
         return await ChannelAdapterSupport.DispatchAndFireAsync(
@@ -1165,11 +1212,7 @@ public sealed class DingTalkChannelAdapter(ExternalChannelRouter router, Func<Ht
             text,
             inbound.ExternalMessageId,
             cancellationToken,
-            static ack => new WebhookHandleResult(
-                200,
-                JsonSerializer.Serialize(
-                    new BotTextOutboundPayload("text", new BotTextContent($"Accepted ({ack.Status}, triggers={ack.TriggersFired ?? 0})")),
-                    DshChannelsJsonContext.Default.BotTextOutboundPayload))).ConfigureAwait(false);
+            static _ => ChannelAdapterSupport.EmptyPlainTextAck()).ConfigureAwait(false);
     }
 
     public static string ComputeSign(string secret, string timestampMs)

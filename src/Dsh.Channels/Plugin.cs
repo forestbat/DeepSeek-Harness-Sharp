@@ -33,10 +33,41 @@ public sealed class Plugin(string packageName) : IDshPlugin
     {
         var resolved = ChannelsPluginConfig.Resolve(config);
         var target = ResolveListenerEndpoint(resolved);
+        var logger = ctx.LoggerFor("channels");
         var router = new ExternalChannelRouter(ctx, channelsDirectory: resolved.ChannelsDir);
-        ApplyConfigSecrets(router, resolved, ctx.LoggerFor("channels"));
+        HttpMessageHandler? sharedHandler = null;
+        List<IDisposable> adapterRegistrations = [];
+        ChannelWebhookListener? listener = null;
+        IDisposable? tools = null;
+        IDisposable? commands = null;
+        try
+        {
+            ApplyConfigSecrets(router, resolved, logger);
+            sharedHandler = OutboundProxy.FromContext(ctx).CreateHandler();
+            (listener, adapterRegistrations) = CreateListenerAndAdapters(router, sharedHandler, resolved, logger);
+            if (target is { } endpoint)
+                await listener.StartListenerAsync(endpoint.Port, endpoint.Host, cancellationToken).ConfigureAwait(false);
 
-        var sharedHandler = OutboundProxy.FromContext(ctx).CreateHandler();
+            ctx.Provide("channelWebhookListener", listener);
+            tools = ChannelTools.Apply(ctx, router);
+            commands = ChannelCommands.Apply(ctx, router, listener);
+            return BuildPluginDisposeBag(listener, commands, tools, adapterRegistrations, router, sharedHandler);
+        }
+        catch
+        {
+            await BuildPluginDisposeBag(listener, commands, tools, adapterRegistrations, router, sharedHandler)
+                .DisposeAsync()
+                .ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private static (ChannelWebhookListener Listener, List<IDisposable> Registrations) CreateListenerAndAdapters(
+        ExternalChannelRouter router,
+        HttpMessageHandler sharedHandler,
+        ChannelsPluginConfig resolved,
+        Logger logger)
+    {
         HttpClient CreateHttpClient() => new(sharedHandler, disposeHandler: false);
         var github = new WebhookChannelAdapter(router, CreateHttpClient);
         var slack = new SlackChannelAdapter(router, CreateHttpClient);
@@ -44,9 +75,8 @@ public sealed class Plugin(string packageName) : IDshPlugin
         var feishu = new FeishuChannelAdapter(router, CreateHttpClient);
         var dingtalk = new DingTalkChannelAdapter(router, CreateHttpClient);
         var wecom = new WeComChannelAdapter(router, CreateHttpClient);
-
         IWebhookInboundAdapter[] inboundAdapters = [github, slack, discord, feishu, dingtalk, wecom];
-        List<IDisposable> adapterRegistrations =
+        List<IDisposable> registrations =
         [
             router.RegisterAdapter(github),
             router.RegisterAdapter(slack),
@@ -55,19 +85,35 @@ public sealed class Plugin(string packageName) : IDshPlugin
             router.RegisterAdapter(dingtalk),
             router.RegisterAdapter(wecom),
         ];
-
         var listener = new ChannelWebhookListener(
             inboundAdapters,
             resolved.AuthToken,
-            resolved.AllowedCidrs);
-        ctx.Provide("channelWebhookListener", listener);
+            resolved.AllowedCidrs,
+            logger: logger);
+        return (listener, registrations);
+    }
 
-        if (target is { } endpoint)
-            await listener.StartListenerAsync(endpoint.Port, endpoint.Host, cancellationToken).ConfigureAwait(false);
-
-        var tools = ChannelTools.Apply(ctx, router);
-        var commands = ChannelCommands.Apply(ctx, router, listener);
-        return new DisposeBag([listener, commands, tools, ..adapterRegistrations, router, sharedHandler]);
+    private static DisposeBag BuildPluginDisposeBag(
+        ChannelWebhookListener? listener,
+        IDisposable? commands,
+        IDisposable? tools,
+        List<IDisposable> adapterRegistrations,
+        ExternalChannelRouter router,
+        HttpMessageHandler? sharedHandler)
+    {
+        var bag = new DisposeBag();
+        if (listener is not null)
+            bag.Add((IAsyncDisposable)listener);
+        if (commands is not null)
+            bag.Add(commands);
+        if (tools is not null)
+            bag.Add(tools);
+        foreach (var registration in adapterRegistrations)
+            bag.Add(registration);
+        bag.Add((IAsyncDisposable)router);
+        if (sharedHandler is not null)
+            bag.Add(sharedHandler);
+        return bag;
     }
 
     private static void ApplyConfigSecrets(ExternalChannelRouter router, ChannelsPluginConfig config, Logger logger)
@@ -78,7 +124,7 @@ public sealed class Plugin(string packageName) : IDshPlugin
                 router.SetSecret(key, secretValue);
             else
                 logger.Warn(
-                    $"channels config secrets['{key}'] ignored: expected a string value; nested mappings are not supported (use flat keys like '{key}:encryptKey', '{key}:botToken', or '<adapterKind>:botToken').");
+                    $"channels config secrets['{key}'] ignored: expected a string value; nested mappings are not supported (use flat keys like '{key}:encryptKey', '{key}:signSecret', '{key}:botToken', or '<adapterKind>:botToken').");
         }
         SetIfPresent(router, "slack:botToken", config.SlackBotToken);
         SetIfPresent(router, "discord:botToken", config.DiscordBotToken);

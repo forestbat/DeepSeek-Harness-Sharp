@@ -15,13 +15,13 @@ public sealed record ChannelsPluginConfig
     /** 完整 webhook 监听前缀 URL。 */
     public string? ListenPrefix { get; init; }
 
-    /** 非回环监听时要求携带的访问令牌（反代注入 Authorization: Bearer 或 X-Webhook-Auth）。 */
+    /** 非回环监听访问令牌（反代注入 Authorization: Bearer 或 X-Webhook-Auth；若同时配置 allowedCidrs，任一满足即放行）。 */
     public string? AuthToken { get; init; }
 
-    /** 非回环监听允许接入的来源 IP/CIDR 白名单；配了白名单时可替代 authToken 直连平台回调。 */
+    /** 非回环监听允许接入的来源 IP/CIDR 白名单（与 authToken 满足其一即可接入，适合平台回调直连）。 */
     public IReadOnlyList<string> AllowedCidrs { get; init; } = [];
 
-    /** 渠道签名密钥与绑定级密钥字典（仅接受平铺字符串值，如 <secretRef>、<secretRef>:encryptKey、<adapterKind>:botToken、<adapterKind>:webhookKey）。 */
+    /** 渠道签名密钥与绑定级密钥字典（仅接受平铺字符串值，如 <secretRef>、<secretRef>:encryptKey、<secretRef>:signSecret、<adapterKind>:signSecret、<secretRef>:botToken、<adapterKind>:botToken、<secretRef>:webhookKey、<adapterKind>:webhookKey）。 */
     public Dictionary<string, object?> Secrets { get; init; } = [];
 
     /** Slack 机器人发送令牌。 */

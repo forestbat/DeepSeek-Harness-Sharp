@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Dsh.Runtime;
 using Dsh.Transport;
 
 namespace Dsh.Channels;
@@ -22,6 +23,7 @@ public sealed class ChannelWebhookListener : IAsyncDisposable, IDisposable
     private readonly string? _authToken;
     private readonly List<IPNetwork> _allowedCidrs = [];
     private readonly int _maxBodyBytes;
+    private readonly Logger? _logger;
     private readonly Lock _gate = new();
     private readonly SemaphoreSlim _concurrencyGate;
     private readonly ConcurrentDictionary<Task, byte> _inFlight = [];
@@ -34,7 +36,8 @@ public sealed class ChannelWebhookListener : IAsyncDisposable, IDisposable
         string? authToken = null,
         IReadOnlyList<string>? allowedCidrs = null,
         int maxConcurrentRequests = 32,
-        int maxBodyBytes = DefaultMaxBodyBytes)
+        int maxBodyBytes = DefaultMaxBodyBytes,
+        Logger? logger = null)
     {
         ArgumentNullException.ThrowIfNull(adapters);
         if (maxConcurrentRequests < 1)
@@ -44,6 +47,7 @@ public sealed class ChannelWebhookListener : IAsyncDisposable, IDisposable
 
         _authToken = authToken;
         _maxBodyBytes = maxBodyBytes;
+        _logger = logger;
         _concurrencyGate = new SemaphoreSlim(maxConcurrentRequests, maxConcurrentRequests);
 
         foreach (var adapter in adapters)
@@ -173,9 +177,13 @@ public sealed class ChannelWebhookListener : IAsyncDisposable, IDisposable
         {
             await Task.WhenAll(pending).WaitAsync(ShutdownDrainTimeout).ConfigureAwait(false);
         }
-        catch (Exception error) when (error is TimeoutException or OperationCanceledException)
+        catch (Exception error) when (error is TimeoutException or OperationCanceledException or IOException or SocketException)
         {
             // Best-effort bounded drain on shutdown.
+        }
+        catch (Exception error)
+        {
+            _logger?.Warn($"In-flight webhook request faulted during listener shutdown: {error.Message}");
         }
     }
 
@@ -312,15 +320,9 @@ public sealed class ChannelWebhookListener : IAsyncDisposable, IDisposable
             var head = await HttpRequestReader.ReadHeadAsync(stream, readCts.Token).ConfigureAwait(false);
             if (head is null)
                 return;
-            if (_allowedCidrs.Count > 0 && !IsRemoteIpAllowed(socket.RemoteEndPoint, _allowedCidrs))
+            if (AuthorizeRequest(socket.RemoteEndPoint, head.Headers) is { } denial)
             {
-                await WriteResponseAsync(stream, 403, JsonError("Remote IP address is not in allowedCidrs."), ChannelAdapterSupport.JsonContentType, cancellationToken).ConfigureAwait(false);
-                await HalfCloseAndDrainAsync(socket, stream, cancellationToken).ConfigureAwait(false);
-                return;
-            }
-            if (!string.IsNullOrWhiteSpace(_authToken) && !IsAuthorized(head.Headers, _authToken))
-            {
-                await WriteResponseAsync(stream, 401, JsonError("Unauthorized."), ChannelAdapterSupport.JsonContentType, cancellationToken).ConfigureAwait(false);
+                await WriteResponseAsync(stream, denial.StatusCode, JsonError(denial.Message), ChannelAdapterSupport.JsonContentType, cancellationToken).ConfigureAwait(false);
                 await HalfCloseAndDrainAsync(socket, stream, cancellationToken).ConfigureAwait(false);
                 return;
             }
@@ -341,11 +343,39 @@ public sealed class ChannelWebhookListener : IAsyncDisposable, IDisposable
         }
         catch (FormatException)
         {
-            await WriteResponseAsync(stream, 400, JsonError("Malformed HTTP request."), ChannelAdapterSupport.JsonContentType, CancellationToken.None).ConfigureAwait(false);
+            await TryWriteErrorResponseAsync(stream, 400, "Malformed HTTP request.").ConfigureAwait(false);
         }
         catch (Exception error)
         {
-            await WriteResponseAsync(stream, 500, JsonError(error.Message), ChannelAdapterSupport.JsonContentType, CancellationToken.None).ConfigureAwait(false);
+            _logger?.Error($"Unhandled webhook listener error ({error.GetType().Name}): {error.Message}");
+            await TryWriteErrorResponseAsync(stream, 500, "Internal server error.").ConfigureAwait(false);
+        }
+    }
+
+    private (int StatusCode, string Message)? AuthorizeRequest(EndPoint? remoteEndPoint, IReadOnlyDictionary<string, string> headers)
+    {
+        var hasToken = !string.IsNullOrWhiteSpace(_authToken);
+        var hasCidrs = _allowedCidrs.Count > 0;
+        if (!hasToken && !hasCidrs)
+            return null;
+        if (hasToken && IsAuthorized(headers, _authToken!))
+            return null;
+        if (hasCidrs && IsRemoteIpAllowed(remoteEndPoint, _allowedCidrs))
+            return null;
+        return hasToken
+            ? (401, "Unauthorized.")
+            : (403, "Remote IP address is not in allowedCidrs.");
+    }
+
+    private static async Task TryWriteErrorResponseAsync(NetworkStream stream, int statusCode, string message)
+    {
+        try
+        {
+            await WriteResponseAsync(stream, statusCode, JsonError(message), ChannelAdapterSupport.JsonContentType, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is IOException or SocketException or OperationCanceledException or ObjectDisposedException)
+        {
+            // Ignore write errors if the client already disconnected.
         }
     }
 

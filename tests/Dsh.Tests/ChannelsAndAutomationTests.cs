@@ -79,10 +79,12 @@ public sealed class ChannelsAndAutomationTests
         var port = await listener.StartListenerAsync(0, cancellationToken: Ct);
         var baseUrl = $"http://127.0.0.1:{port}";
 
+        var (discordPub, discordPriv) = Ed25519.KeyPairFromSeed(Enumerable.Range(1, 32).Select(i => (byte)i).ToArray());
+        var discordPubHex = Convert.ToHexStringLower(discordPub);
         router.SetSecret("gh-secret-ref", "super-github-secret");
         router.SetSecret("slack-secret-ref", "super-slack-secret");
         router.SetSecret("slack-bind:botToken", "xoxb-test-token");
-        router.SetSecret("discord-secret-ref", "super-discord-secret");
+        router.SetSecret("discord-secret-ref", discordPubHex);
 
         router.Bind(new ChannelBinding("gh-bind", "github", "org/repo", ciAgentId, SecretRef: "gh-secret-ref"));
         router.Bind(new ChannelBinding("slack-bind", "slack", "C12345", slackAgentId, SecretRef: "slack-secret-ref", OutboundUrl: outboundSink.UrlFor("/slack-post")));
@@ -195,10 +197,8 @@ public sealed class ChannelsAndAutomationTests
             DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()), Ct);
         Assert.Equal(AgentDeliveryStatus.Deduplicated, dupResult.Status);
 
-        // 5. Discord: authenticate before PING, require timestamp, reject X-Webhook-Token, support Ed25519 & HMAC-SHA256.
-        var (discordPub, discordPriv) = Ed25519.KeyPairFromSeed(Enumerable.Range(1, 32).Select(i => (byte)i).ToArray());
-        router.SetSecret("discord-ed-ref", Convert.ToHexStringLower(discordPub));
-        router.Bind(new ChannelBinding("discord-ed-bind", "discord", "D998", discordAgentId, SecretRef: "discord-ed-ref", OutboundUrl: outboundSink.UrlFor("/discord-post")));
+        // 5. Discord: authenticate before PING, require timestamp, reject X-Webhook-Token and X-Hub-Signature-256 HMAC forgery, enforce Ed25519 only.
+        router.Bind(new ChannelBinding("discord-ed-bind", "discord", "D998", discordAgentId, SecretRef: "discord-secret-ref", OutboundUrl: outboundSink.UrlFor("/discord-post")));
 
         var unauthPingResp = await http.PostAsync(
             $"{baseUrl}/webhooks/discord",
@@ -226,32 +226,24 @@ public sealed class ChannelsAndAutomationTests
             Content = new StringContent("""{"id":"dmsg-0","channel_id":"D999","content":"unauth","author":{"id":"du1","username":"bob"}}""", Encoding.UTF8, "application/json"),
         })
         {
-            staticTokenReq.Headers.Add("X-Webhook-Token", "super-discord-secret");
+            staticTokenReq.Headers.Add("X-Webhook-Token", discordPubHex);
             Assert.Equal(HttpStatusCode.Unauthorized, (await http.SendAsync(staticTokenReq, Ct)).StatusCode);
         }
 
-        var discordBody = """{"id":"dmsg-1","channel_id":"D999","content":"ping agent","author":{"id":"du1","username":"bob"}}""";
-        var discordHmacSig = "sha256=" + V050TestHelpers.ComputeHmacHex("super-discord-secret", discordBody);
-        using (var missingTsReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/webhooks/discord")
+        // An attacker knowing the Discord public key cannot forge an HMAC request via X-Hub-Signature-256.
+        var forgedBody = """{"id":"dmsg-1","channel_id":"D999","content":"forged ping","author":{"id":"du1","username":"bob"}}""";
+        var forgedPubKeyHmac = "sha256=" + V050TestHelpers.ComputeHmacHex(discordPubHex, forgedBody);
+        using (var hmacForgeReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/webhooks/discord")
         {
-            Content = new StringContent(discordBody, Encoding.UTF8, "application/json"),
+            Content = new StringContent(forgedBody, Encoding.UTF8, "application/json"),
         })
         {
-            missingTsReq.Headers.Add("X-Hub-Signature-256", discordHmacSig);
-            Assert.Equal(HttpStatusCode.Unauthorized, (await http.SendAsync(missingTsReq, Ct)).StatusCode);
+            hmacForgeReq.Headers.Add("X-Signature-Timestamp", discordTs);
+            hmacForgeReq.Headers.Add("X-Hub-Signature-256", forgedPubKeyHmac);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await http.SendAsync(hmacForgeReq, Ct)).StatusCode);
         }
 
-        using (var discordReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/webhooks/discord")
-        {
-            Content = new StringContent(discordBody, Encoding.UTF8, "application/json"),
-        })
-        {
-            discordReq.Headers.Add("X-Signature-Timestamp", discordTs);
-            discordReq.Headers.Add("X-Hub-Signature-256", discordHmacSig);
-            Assert.Equal(HttpStatusCode.OK, (await http.SendAsync(discordReq, Ct)).StatusCode);
-        }
-
-        var edMsgBody = """{"id":"dmsg-ed-1","channel_id":"D998","content":"ed25519 msg","author":{"id":"du2","username":"alice"}}""";
+        var edMsgBody = """{"id":"dmsg-ed-1","channel_id":"D998","content":"ping agent","author":{"id":"du2","username":"alice"}}""";
         var edMsgSig = Convert.ToHexStringLower(Ed25519.Sign(discordPriv, Encoding.UTF8.GetBytes(discordTs + edMsgBody)));
         using (var edMsgReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/webhooks/discord")
         {
@@ -348,6 +340,7 @@ public sealed class ChannelsAndAutomationTests
         var badTriggerErr = Assert.IsType<ToolExecutionResult.Failure>(badTriggerResult);
         Assert.Contains("missing-agent", badTriggerErr.Error.Message, StringComparison.Ordinal);
 
+        router.SetSecret("gh-tool-ref", "gh-secret-val");
         var bindResult = await harness.Tools.Execute(new ToolExecutionInput
         {
             CallId = ToolCallId.Create("c-bind"),
@@ -358,6 +351,29 @@ public sealed class ChannelsAndAutomationTests
         });
         Assert.IsType<ToolExecutionResult.Success>(bindResult);
         Assert.Equal("gh-tool-ref", Assert.Single(router.ListBindings()).SecretRef);
+
+        var bindListResult = await harness.Tools.Execute(new ToolExecutionInput
+        {
+            CallId = ToolCallId.Create("c-bind-list"),
+            Name = ChannelTools.ChannelBindTool,
+            Arguments = JsonDocument.Parse("""{"action":"list"}""").RootElement,
+            Agent = callerHandle.Agent,
+            Signal = Ct,
+        });
+        var bindListSuccess = Assert.IsType<ToolExecutionResult.Success>(bindListResult);
+        var listedBinding = Assert.Single(bindListSuccess.Value.GetProperty("bindings").EnumerateArray());
+        Assert.True(listedBinding.GetProperty("hasSecret").GetBoolean());
+        Assert.Equal("gh-tool-ref", Assert.Single(bindListSuccess.Value.GetProperty("secretRefs").EnumerateArray()).GetString());
+
+        var cmdBindRes = await commands.Execute(
+            callerHandle.Agent,
+            "/channel bind cmd-bind slack C_CMD agent-tools - cmd-secret-ref",
+            Ct);
+        Assert.NotNull(cmdBindRes);
+        Assert.IsType<CommandResult.Success>(cmdBindRes.Result);
+        var cmdBound = Assert.Single(router.ListBindings(), b => b.BindingId == "cmd-bind");
+        Assert.Null(cmdBound.OutboundUrl);
+        Assert.Equal("cmd-secret-ref", cmdBound.SecretRef);
 
         var triggerAddResult = await harness.Tools.Execute(new ToolExecutionInput
         {
@@ -468,6 +484,22 @@ public sealed class ChannelsAndAutomationTests
         using (var denyHttp = new HttpClient { BaseAddress = denyLoopbackCidr.BaseUri })
             Assert.Equal(HttpStatusCode.Forbidden, (await denyHttp.GetAsync("/health", Ct)).StatusCode);
 
+        // Configuring BOTH authToken and allowedCidrs enforces OR authorization: token-only OR CIDR-only succeeds, unauthorized fails.
+        await using var bothNonMatchingCidr = new ChannelWebhookListener(adapters, authToken: "both-secret-token", allowedCidrs: ["10.0.0.0/8"]);
+        await bothNonMatchingCidr.StartListenerAsync(0, "127.0.0.1", Ct);
+        using (var bothHttp = new HttpClient { BaseAddress = bothNonMatchingCidr.BaseUri })
+        {
+            Assert.Equal(HttpStatusCode.Unauthorized, (await bothHttp.GetAsync("/health", Ct)).StatusCode);
+            using var tokenOkReq = new HttpRequestMessage(HttpMethod.Get, "/health");
+            tokenOkReq.Headers.TryAddWithoutValidation("Authorization", "Bearer both-secret-token");
+            Assert.Equal(HttpStatusCode.OK, (await bothHttp.SendAsync(tokenOkReq, Ct)).StatusCode);
+        }
+
+        await using var bothMatchingCidr = new ChannelWebhookListener(adapters, authToken: "both-secret-token", allowedCidrs: ["127.0.0.0/8"]);
+        await bothMatchingCidr.StartListenerAsync(0, "127.0.0.1", Ct);
+        using (var cidrOnlyHttp = new HttpClient { BaseAddress = bothMatchingCidr.BaseUri })
+            Assert.Equal(HttpStatusCode.OK, (await cidrOnlyHttp.GetAsync("/health", Ct)).StatusCode);
+
         // Default maxBodyBytes is 25 MB (GitHub push support) while configurable limit enforces 413 cleanly.
         Assert.Equal(25 * 1024 * 1024, ChannelWebhookListener.DefaultMaxBodyBytes);
         await using var listener = new ChannelWebhookListener(adapters, authToken: "secret-webhook-token", maxBodyBytes: 64 * 1024);
@@ -537,13 +569,15 @@ public sealed class ChannelsAndAutomationTests
             SecretRef: "gh-secret"));
         router.SetSecret("gh-secret", "gh-secret-val");
 
+        var (dcPub, dcPriv) = Ed25519.KeyPairFromSeed(Enumerable.Range(11, 32).Select(i => (byte)i).ToArray());
+        var dcPubHex = Convert.ToHexStringLower(dcPub);
         router.Bind(new ChannelBinding(
             "dc-bind",
             DiscordChannelAdapter.Kind,
             "chan-1",
             agentId,
             SecretRef: "dc-secret"));
-        router.SetSecret("dc-secret", "dc-secret-val");
+        router.SetSecret("dc-secret", dcPubHex);
 
         // GitHub outbound uses { "body": ... }.
         var ghBinding = Assert.Single(router.FindBindings(WebhookChannelAdapter.Kind, "org/repo", "gh-bind"));
@@ -562,41 +596,53 @@ public sealed class ChannelsAndAutomationTests
 
         // Stale x-signature-timestamp on Discord returns 401.
         var dcPayload = Encoding.UTF8.GetBytes("""{"channel_id":"chan-1","content":"hello without id"}""");
-        var dcSig = "sha256=" + V050TestHelpers.ComputeHmacHex("dc-secret-val", Encoding.UTF8.GetString(dcPayload));
         var staleTimestamp = (clock.GetUtcNow().ToUnixTimeSeconds() - 600).ToString();
         var staleDiscordResult = await discord.HandleInboundAsync(
-            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["x-hub-signature-256"] = dcSig,
-                ["x-signature-timestamp"] = staleTimestamp,
-            },
+            DiscordEd25519Headers(dcPriv, staleTimestamp, dcPayload),
             dcPayload,
             Ct);
         Assert.Equal(401, staleDiscordResult.StatusCode);
 
-        // Fresh Discord payload without "id" deduplicates on identical replay.
-        var freshHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        // Knowing Discord public key does not allow x-hub-signature-256 HMAC forgery.
+        var freshTs = clock.GetUtcNow().ToUnixTimeSeconds().ToString();
+        var forgedHmacHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            ["x-hub-signature-256"] = dcSig,
-            ["x-signature-timestamp"] = clock.GetUtcNow().ToUnixTimeSeconds().ToString(),
+            ["x-hub-signature-256"] = "sha256=" + V050TestHelpers.ComputeHmacHex(dcPubHex, Encoding.UTF8.GetString(dcPayload)),
+            ["x-signature-timestamp"] = freshTs,
         };
+        Assert.Equal(401, (await discord.HandleInboundAsync(forgedHmacHeaders, dcPayload, Ct)).StatusCode);
+
+        // Fresh Discord payload without "id" deduplicates on identical replay.
+        var freshHeaders = DiscordEd25519Headers(dcPriv, freshTs, dcPayload);
         var firstDiscord = await discord.HandleInboundAsync(freshHeaders, dcPayload, Ct);
         Assert.Equal(200, firstDiscord.StatusCode);
         var replayDiscord = await discord.HandleInboundAsync(freshHeaders, dcPayload, Ct);
         Assert.Equal(200, replayDiscord.StatusCode);
         Assert.Contains(nameof(AgentDeliveryStatus.Deduplicated), replayDiscord.Body);
 
-        // Discord interaction (type == 2) responds with deferred type == 5 ACK while dispatching slash command inbound.
+        // Discord interactions (types 2, 3, and 5) respond with deferred type == 5 ACK while unsupported type 4 is ignored.
         var slashPayload = Encoding.UTF8.GetBytes("""{"id":"int-2","type":2,"channel_id":"chan-1","data":{"name":"ask","options":[{"name":"topic","value":"ci"}]},"member":{"user":{"id":"du-int","username":"carol"}}}""");
-        var slashHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["x-hub-signature-256"] = "sha256=" + V050TestHelpers.ComputeHmacHex("dc-secret-val", Encoding.UTF8.GetString(slashPayload)),
-            ["x-signature-timestamp"] = clock.GetUtcNow().ToUnixTimeSeconds().ToString(),
-        };
-        var slashResult = await discord.HandleInboundAsync(slashHeaders, slashPayload, Ct);
+        var slashResult = await discord.HandleInboundAsync(DiscordEd25519Headers(dcPriv, freshTs, slashPayload), slashPayload, Ct);
         Assert.Equal(200, slashResult.StatusCode);
         Assert.Contains("\"type\":5", slashResult.Body);
         await WaitForAgentEnvelopeAsync(harness, agentId, env => env.Body == "/ask topic=ci");
+
+        var componentPayload = Encoding.UTF8.GetBytes("""{"id":"int-3","type":3,"channel_id":"chan-1","data":{"custom_id":"approve_deploy","component_type":2,"values":["prod"]},"member":{"user":{"id":"du-int","username":"carol"}}}""");
+        var componentResult = await discord.HandleInboundAsync(DiscordEd25519Headers(dcPriv, freshTs, componentPayload), componentPayload, Ct);
+        Assert.Equal(200, componentResult.StatusCode);
+        Assert.Contains("\"type\":5", componentResult.Body);
+        await WaitForAgentEnvelopeAsync(harness, agentId, env => env.Body == "approve_deploy prod");
+
+        var modalPayload = Encoding.UTF8.GetBytes("""{"id":"int-5","type":5,"channel_id":"chan-1","data":{"custom_id":"deploy_modal","components":[{"type":1,"components":[{"type":4,"custom_id":"reason","value":"hotfix"}]}]},"member":{"user":{"id":"du-int","username":"carol"}}}""");
+        var modalResult = await discord.HandleInboundAsync(DiscordEd25519Headers(dcPriv, freshTs, modalPayload), modalPayload, Ct);
+        Assert.Equal(200, modalResult.StatusCode);
+        Assert.Contains("\"type\":5", modalResult.Body);
+        await WaitForAgentEnvelopeAsync(harness, agentId, env => env.Body == "deploy_modal reason=hotfix");
+
+        var autocompletePayload = Encoding.UTF8.GetBytes("""{"id":"int-4","type":4,"channel_id":"chan-1","data":{"name":"ask","options":[{"name":"topic","value":"c","focused":true}]},"member":{"user":{"id":"du-int","username":"carol"}}}""");
+        var autocompleteResult = await discord.HandleInboundAsync(DiscordEd25519Headers(dcPriv, freshTs, autocompletePayload), autocompletePayload, Ct);
+        Assert.Equal(200, autocompleteResult.StatusCode);
+        Assert.Contains("\"status\":\"ignored\"", autocompleteResult.Body);
         await harness.Agents.GetByAgent(agentId)!.WhenIdle().WaitAsync(Ct);
     }
 
@@ -903,10 +949,12 @@ public sealed class ChannelsAndAutomationTests
         var agentMain = AgentId.Create("agent-main");
         var agentT1 = AgentId.Create("agent-t1");
         var agentT2 = AgentId.Create("agent-t2");
+        var (dcPub, dcPriv) = Ed25519.KeyPairFromSeed(Enumerable.Range(21, 32).Select(i => (byte)i).ToArray());
         router.SetSecret("wh-sec", "secret-val");
+        router.SetSecret("dc-ed-sec", Convert.ToHexStringLower(dcPub));
         router.Bind(new ChannelBinding("gh-b", "github", "org/repo", agentMain, SecretRef: "wh-sec"));
         router.Bind(new ChannelBinding("sl-b", "slack", "C1", agentMain, SecretRef: "wh-sec"));
-        router.Bind(new ChannelBinding("dc-b", "discord", "D1", agentMain, SecretRef: "wh-sec"));
+        router.Bind(new ChannelBinding("dc-b", "discord", "D1", agentMain, SecretRef: "dc-ed-sec"));
 
         var slackAdapter = new SlackChannelAdapter(router, () => new HttpClient());
         var discordAdapter = new DiscordChannelAdapter(router, () => new HttpClient());
@@ -942,13 +990,8 @@ public sealed class ChannelsAndAutomationTests
             Ct);
         Assert.Equal(401, unauthDiscordRes.StatusCode);
 
-        var dcSig = "sha256=" + V050TestHelpers.ComputeHmacHex("secret-val", dcRejectPayload);
         var discordRes = await discordAdapter.HandleInboundAsync(
-            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["x-signature-timestamp"] = ts,
-                ["x-hub-signature-256"] = dcSig,
-            },
+            DiscordEd25519Headers(dcPriv, ts, Encoding.UTF8.GetBytes(dcRejectPayload)),
             Encoding.UTF8.GetBytes(dcRejectPayload),
             Ct);
         Assert.Equal(503, discordRes.StatusCode);
@@ -1017,8 +1060,9 @@ public sealed class ChannelsAndAutomationTests
         var slackWatchdog = (await CreateSuspendedAgentAsync(harness, "Slack Watch", "agent-slack-watch")).AgentId;
         var discordWatchdog = (await CreateSuspendedAgentAsync(harness, "Discord Watch", "agent-discord-watch")).AgentId;
 
+        var (dcPub, dcPriv) = Ed25519.KeyPairFromSeed(Enumerable.Range(31, 32).Select(i => (byte)i).ToArray());
         router.SetSecret("sl-sec", "slack-secret");
-        router.SetSecret("dc-sec", "discord-secret");
+        router.SetSecret("dc-sec", Convert.ToHexStringLower(dcPub));
         router.Bind(new ChannelBinding("sl-b", "slack", "C100", targetAgent, SecretRef: "sl-sec"));
         router.Bind(new ChannelBinding("dc-b", "discord", "D100", targetAgent, SecretRef: "dc-sec"));
         router.AddTrigger(new AutomationTriggerRule("sl-trig", "Slack Mention", "slack", "app_mention", slackWatchdog, "Slack: {summary}"));
@@ -1050,12 +1094,10 @@ public sealed class ChannelsAndAutomationTests
         await WaitForAgentEnvelopeAsync(harness, slackWatchdog, env => env.Body.Contains("check build", StringComparison.Ordinal));
 
         var discordBody = """{"id":"dc-msg-1","channel_id":"D100","content":"hello discord","author":{"id":"du1","username":"alice"}}""";
-        var discordHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["x-signature-timestamp"] = ts,
-            ["x-hub-signature-256"] = "sha256=" + V050TestHelpers.ComputeHmacHex("discord-secret", discordBody),
-        };
-        var discordRes = await discord.HandleInboundAsync(discordHeaders, Encoding.UTF8.GetBytes(discordBody), Ct);
+        var discordRes = await discord.HandleInboundAsync(
+            DiscordEd25519Headers(dcPriv, ts, Encoding.UTF8.GetBytes(discordBody)),
+            Encoding.UTF8.GetBytes(discordBody),
+            Ct);
         Assert.Equal(200, discordRes.StatusCode);
         Assert.Contains("\"triggersFired\":1", discordRes.Body, StringComparison.Ordinal);
         await WaitForAgentEnvelopeAsync(harness, discordWatchdog, env => env.Body.Contains("hello discord", StringComparison.Ordinal));
@@ -1247,7 +1289,7 @@ public sealed class ChannelsAndAutomationTests
             Assert.Equal(HttpStatusCode.Unauthorized, (await http.SendAsync(staleReq, Ct)).StatusCode);
         }
 
-        // Valid request via headers returns DingTalk msgtype/text ack shape, wakes agent, and signs outbound query params without Bearer header.
+        // Valid request via headers returns empty HTTP 200 text/plain, wakes agent, and signs outbound query params without Bearer header.
         var freshMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString();
         using (var okReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/webhooks/dingtalk")
         {
@@ -1258,12 +1300,26 @@ public sealed class ChannelsAndAutomationTests
             okReq.Headers.Add("sign", DingTalkChannelAdapter.ComputeSign(secret, freshMs));
             var okResp = await http.SendAsync(okReq, Ct);
             Assert.Equal(HttpStatusCode.OK, okResp.StatusCode);
-            using var ackDoc = JsonDocument.Parse(await okResp.Content.ReadAsStringAsync(Ct));
-            Assert.Equal("text", ackDoc.RootElement.GetProperty("msgtype").GetString());
-            Assert.Contains("triggers=1", ackDoc.RootElement.GetProperty("text").GetProperty("content").GetString());
+            Assert.Equal("text/plain", okResp.Content.Headers.ContentType?.MediaType);
+            Assert.Equal("", await okResp.Content.ReadAsStringAsync(Ct));
         }
 
-        // Query-parameter fallback (timestamp & sign in query string) also authenticates cleanly.
+        // Ignored/empty-text DingTalk callback also returns empty HTTP 200 text/plain.
+        var emptyDtBody = """{"conversationId":"conv-1","msgId":"dt-empty","senderStaffId":"staff-1","msgtype":"picture"}""";
+        using (var emptyReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/webhooks/dingtalk")
+        {
+            Content = new StringContent(emptyDtBody, Encoding.UTF8, "application/json"),
+        })
+        {
+            emptyReq.Headers.Add("timestamp", freshMs);
+            emptyReq.Headers.Add("sign", DingTalkChannelAdapter.ComputeSign(secret, freshMs));
+            var emptyResp = await http.SendAsync(emptyReq, Ct);
+            Assert.Equal(HttpStatusCode.OK, emptyResp.StatusCode);
+            Assert.Equal("text/plain", emptyResp.Content.Headers.ContentType?.MediaType);
+            Assert.Equal("", await emptyResp.Content.ReadAsStringAsync(Ct));
+        }
+
+        // Query-parameter fallback (timestamp & sign in query string) also authenticates cleanly with empty 200 ACK.
         var queryBody = """{"conversationId":"conv-1","msgId":"dt-m2","senderStaffId":"staff-2","senderNick":"Li","msgtype":"text","text":{"content":"query auth check"}}""";
         var querySign = Uri.EscapeDataString(DingTalkChannelAdapter.ComputeSign(secret, freshMs));
         var queryResp = await http.PostAsync(
@@ -1271,6 +1327,8 @@ public sealed class ChannelsAndAutomationTests
             new StringContent(queryBody, Encoding.UTF8, "application/json"),
             Ct);
         Assert.Equal(HttpStatusCode.OK, queryResp.StatusCode);
+        Assert.Equal("text/plain", queryResp.Content.Headers.ContentType?.MediaType);
+        Assert.Equal("", await queryResp.Content.ReadAsStringAsync(Ct));
 
         await WaitForAgentEnvelopeAsync(harness, dtAgent, env => env.IdempotencyKey == "dt-bind:dt-m2");
         await WaitForAgentEnvelopeAsync(harness, dtWatch, env => env.IdempotencyKey == "trigger:dt-trig:dt-m1");
@@ -1725,6 +1783,218 @@ public sealed class ChannelsAndAutomationTests
         Assert.Equal(ActivationState.Active, activation.State);
         await activation.DeactivateAsync();
         Assert.Equal(["sync-1", "async-2"], events);
+    }
+
+    [Fact]
+    public async Task FeishuAndDingTalk_PreferOutboundSignSecretAndSupportEncryptKeyOnlyWithoutVerificationToken()
+    {
+        await using var server = await V050MockDeepSeekServer.StartAsync(body =>
+        {
+            if (body.Contains("split-fs", StringComparison.Ordinal))
+                return V050TestHelpers.TextSse("Feishu split sign ok");
+            if (body.Contains("split-dt", StringComparison.Ordinal))
+                return V050TestHelpers.TextSse("DingTalk split sign ok");
+            return V050TestHelpers.TextSse("Encrypted only ok");
+        }, Ct);
+
+        using var home = new TempHome();
+        using var harness = new V050AgentRuntimeHarness(home.Root, server.BaseUrl);
+        var fsAgent = (await CreateSuspendedAgentAsync(harness, "Feishu Split", "agent-fs-split")).AgentId;
+        var dtAgent = (await CreateSuspendedAgentAsync(harness, "DingTalk Split", "agent-dt-split")).AgentId;
+        var encOnlyAgent = (await CreateSuspendedAgentAsync(harness, "Feishu EncOnly", "agent-fs-enc-only")).AgentId;
+
+        await using var outboundSink = new LoopbackWebhookCapture();
+        await using var router = new ExternalChannelRouter(harness.Ctx);
+        var feishu = new FeishuChannelAdapter(router, () => new HttpClient());
+        var dingtalk = new DingTalkChannelAdapter(router, () => new HttpClient());
+        using var r1 = router.RegisterAdapter(feishu);
+        using var r2 = router.RegisterAdapter(dingtalk);
+
+        router.SetSecret("fs-split", "fs-inbound-secret");
+        router.SetSecret("fs-split:signSecret", "fs-outbound-sign-secret");
+        router.SetSecret("dt-split", "dt-inbound-secret");
+        router.SetSecret("dt-split:signSecret", "dt-outbound-sign-secret");
+        router.SetSecret("fs-enc-only:encryptKey", "feishu-aes-only-key");
+
+        Assert.Equal(["dt-split", "fs-split"], router.ListSecretRefs());
+
+        router.Bind(new ChannelBinding("fs-split-b", "feishu", "oc_split", fsAgent, SecretRef: "fs-split", OutboundUrl: outboundSink.UrlFor("/fs-split-out")));
+        router.Bind(new ChannelBinding("dt-split-b", "dingtalk", "conv_split", dtAgent, SecretRef: "dt-split", OutboundUrl: outboundSink.UrlFor("/dt-split-out")));
+        router.Bind(new ChannelBinding("fs-enc-b", "feishu", "oc_enc_only", encOnlyAgent, SecretRef: "fs-enc-only"));
+        Assert.True(router.HasSecret(Assert.Single(router.ListBindings(), b => b.BindingId == "fs-enc-b")));
+
+        // Encrypted Feishu callback works when ONLY <secretRef>:encryptKey is configured and payload contains standard header.token.
+        var encInner = """{"schema":"2.0","header":{"event_id":"ev-enc-only","event_type":"im.message.receive_v1","token":"feishu-default-token"},"event":{"sender":{"sender_type":"user","sender_id":{"open_id":"ou_1"}},"message":{"message_id":"om_enc1","chat_id":"oc_enc_only","message_type":"text","content":"{\"text\":\"enc-only hello\"}"}}}""";
+        var encEnvelope = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { encrypt = EncryptFeishu("feishu-aes-only-key", encInner) }));
+        var encRes = await feishu.HandleInboundAsync(new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), encEnvelope, Ct);
+        Assert.Equal(200, encRes.StatusCode);
+        await WaitForAgentEnvelopeAsync(harness, encOnlyAgent, env => env.Body == "enc-only hello");
+
+        // Distinct inbound vs outbound signSecret on Feishu.
+        var fsInBody = """{"schema":"2.0","header":{"event_id":"ev-fs-split","event_type":"im.message.receive_v1","token":"fs-inbound-secret"},"event":{"sender":{"sender_type":"user","sender_id":{"open_id":"ou_2"}},"message":{"message_id":"om_sp1","chat_id":"oc_split","message_type":"text","content":"{\"text\":\"split-fs\"}"}}}""";
+        var fsRes = await feishu.HandleInboundAsync(new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), Encoding.UTF8.GetBytes(fsInBody), Ct);
+        Assert.Equal(200, fsRes.StatusCode);
+
+        // Distinct inbound vs outbound signSecret on DingTalk.
+        var dtMs = router.Clock.GetUtcNow().ToUnixTimeMilliseconds().ToString();
+        var dtHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["timestamp"] = dtMs,
+            ["sign"] = DingTalkChannelAdapter.ComputeSign("dt-inbound-secret", dtMs),
+        };
+        var dtInBody = """{"conversationId":"conv_split","msgId":"dt-sp1","senderStaffId":"u-dt","senderNick":"Wei","msgtype":"text","text":{"content":"split-dt"}}""";
+        var dtRes = await dingtalk.HandleInboundAsync(dtHeaders, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), Encoding.UTF8.GetBytes(dtInBody), Ct);
+        Assert.Equal(200, dtRes.StatusCode);
+
+        var received = new List<(string Path, string Body)>();
+        await V050TestHelpers.WaitUntilAsync(() =>
+        {
+            while (outboundSink.Received.TryDequeue(out var item))
+                received.Add((item.Path, item.Body));
+            return received.Count >= 2;
+        }, Ct, timeoutMs: 8000);
+
+        var fsOut = Assert.Single(received, r => r.Path.StartsWith("/fs-split-out", StringComparison.Ordinal));
+        using (var fsOutDoc = JsonDocument.Parse(fsOut.Body))
+        {
+            var outTs = fsOutDoc.RootElement.GetProperty("timestamp").GetString()!;
+            Assert.Equal(FeishuChannelAdapter.ComputeOutboundSign("fs-outbound-sign-secret", outTs), fsOutDoc.RootElement.GetProperty("sign").GetString());
+        }
+
+        var dtOut = Assert.Single(received, r => r.Path.StartsWith("/dt-split-out", StringComparison.Ordinal));
+        var dtQuery = dtOut.Path.Split('?', 2)[1].Split('&').Select(p => p.Split('=', 2)).ToDictionary(p => p[0], p => Uri.UnescapeDataString(p[1]), StringComparer.OrdinalIgnoreCase);
+        Assert.True(DingTalkChannelAdapter.VerifySignature("dt-outbound-sign-secret", dtQuery["timestamp"], dtQuery["sign"], DateTimeOffset.UtcNow));
+
+        await harness.Agents.GetByAgent(fsAgent)!.WhenIdle().WaitAsync(Ct);
+        await harness.Agents.GetByAgent(dtAgent)!.WhenIdle().WaitAsync(Ct);
+        await harness.Agents.GetByAgent(encOnlyAgent)!.WhenIdle().WaitAsync(Ct);
+    }
+
+    [Fact]
+    public async Task ChannelBindingMetadata_EnforcesAutoReplySuppressionAndVerifiedOwnerTrust()
+    {
+        await using var server = await V050MockDeepSeekServer.StartAsync(_ => V050TestHelpers.TextSse("Done"), Ct);
+        using var home = new TempHome();
+        using var harness = new V050AgentRuntimeHarness(home.Root, server.BaseUrl);
+        var targetAgent = (await CreateSuspendedAgentAsync(harness, "Meta Agent", "agent-meta")).AgentId;
+
+        await using var outboundSink = new LoopbackWebhookCapture();
+        await using var router = new ExternalChannelRouter(harness.Ctx);
+        using var adapterReg = router.RegisterAdapter(new SlackChannelAdapter(router, () => new HttpClient()));
+        using var toolsReg = ChannelTools.Apply(harness.Ctx, router);
+
+        // channel_bind omits metadata/trustLevel so LLM tools cannot self-escalate trust.
+        var bindProps = harness.Tools.Get(ChannelTools.ChannelBindTool)!.Parameters["properties"]!.AsObject();
+        Assert.False(bindProps.ContainsKey("metadata"));
+        Assert.False(bindProps.ContainsKey("trustLevel"));
+        Assert.False(bindProps.ContainsKey("trustedOwnerPrincipalId"));
+
+        router.Bind(new ChannelBinding(
+            "meta-bind",
+            "slack",
+            "C_META",
+            targetAgent,
+            OutboundUrl: outboundSink.UrlFor("/meta-out"),
+            Metadata: new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["trustLevel"] = nameof(MessageTrustLevel.OwnerHuman),
+                ["trustedOwnerPrincipalId"] = "owner-u1",
+                ["autoReply"] = "false",
+            }));
+
+        await router.DispatchInboundAsync(new ChannelInboundMessage(
+            "meta-bind", "slack", "C_META", "m-owner-ok", "owner-u1", "Owner", "owner verified", 1000,
+            Headers: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["x-dsh-signature-verified"] = "true" }), Ct);
+        await router.DispatchInboundAsync(new ChannelInboundMessage(
+            "meta-bind", "slack", "C_META", "m-other", "stranger-u2", "Stranger", "stranger verified", 1001,
+            Headers: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["x-dsh-signature-verified"] = "true" }), Ct);
+        await router.DispatchInboundAsync(new ChannelInboundMessage(
+            "meta-bind", "slack", "C_META", "m-unverified", "owner-u1", "Owner", "owner unverified", 1002), Ct);
+
+        await WaitForAgentEnvelopeAsync(harness, targetAgent, env => env.IdempotencyKey == "meta-bind:m-unverified");
+        await harness.Agents.GetByAgent(targetAgent)!.WhenIdle().WaitAsync(Ct);
+
+        var envelopes = harness.Agents.GetByAgent(targetAgent)!.Session.SnapshotEvents()
+            .Select(e => e.Data).OfType<AgentEnvelopePayload>().Select(p => p.Envelope).ToList();
+        Assert.Equal(MessageTrustLevel.OwnerHuman, envelopes.Single(e => e.IdempotencyKey == "meta-bind:m-owner-ok").TrustLevel);
+        Assert.Equal(MessageTrustLevel.ExternalAgent, envelopes.Single(e => e.IdempotencyKey == "meta-bind:m-other").TrustLevel);
+        Assert.Equal(MessageTrustLevel.ExternalAgent, envelopes.Single(e => e.IdempotencyKey == "meta-bind:m-unverified").TrustLevel);
+        Assert.Empty(outboundSink.Received);
+    }
+
+    [Fact]
+    public async Task WebhookListener_HidesInternalErrorsDrainsFaultsAndPluginStartupCleansUpOnFailure()
+    {
+        using var home = new TempHome();
+        var ctx = home.CreateContext();
+        var throwingAdapter = new ThrowingWebhookAdapter();
+        await using var listener = new ChannelWebhookListener([throwingAdapter], logger: ctx.LoggerFor("channels"));
+        var port = await listener.StartListenerAsync(0, cancellationToken: Ct);
+
+        using (var http = new HttpClient { BaseAddress = listener.BaseUri })
+        {
+            var resp = await http.PostAsync("/webhooks/boom", new StringContent("{}", Encoding.UTF8, "application/json"), Ct);
+            Assert.Equal(HttpStatusCode.InternalServerError, resp.StatusCode);
+            var body = await resp.Content.ReadAsStringAsync(Ct);
+            Assert.Contains("Internal server error.", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("sensitive-db-password", body, StringComparison.Ordinal);
+            Assert.Contains(ctx.Root.Logger.Buffer, msg => msg.Text.Contains("sensitive-db-password", StringComparison.Ordinal));
+        }
+
+        // Abrupt client disconnect during shutdown never throws from StopAsync.
+        using (var rawSocket = new TcpClient())
+        {
+            await rawSocket.ConnectAsync(IPAddress.Loopback, port, Ct);
+            await using var rawStream = rawSocket.GetStream();
+            await rawStream.WriteAsync(Encoding.ASCII.GetBytes("POST /webhooks/boom HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100\r\n\r\n{"), Ct);
+            await rawStream.FlushAsync(Ct);
+        }
+        await listener.StopAsync();
+
+        // Plugin.ApplyAsync cleans up router/listener registration cleanly when binding an occupied port fails.
+        using var blocker = new TcpListener(IPAddress.Loopback, 0);
+        blocker.Start();
+        var occupiedPort = ((IPEndPoint)blocker.LocalEndpoint).Port;
+        var failCtx = home.CreateContext();
+        _ = new SessionStore(failCtx);
+        _ = new SystemPrompt(failCtx, new SystemPromptConfig());
+        _ = new ToolRuntime(failCtx);
+        _ = CommandsService.Register(failCtx);
+        var channelsPlugin = new Dsh.Channels.Plugin("@deepseek-ai/dsh-channels");
+
+        await Assert.ThrowsAnyAsync<Exception>(() => channelsPlugin.ApplyAsync(
+            failCtx,
+            new ChannelsPluginConfig { ListenHost = "127.0.0.1", ListenPort = occupiedPort },
+            Ct));
+        Assert.Null(failCtx.Get<ChannelWebhookListener>("channelWebhookListener", false));
+        Assert.Null(failCtx.Get<IExternalChannelRouter>());
+        Assert.Null(failCtx.Get<ToolRuntime>(ToolRuntime.ServiceName, false)?.Get(ChannelTools.ChannelBindTool));
+    }
+
+    private sealed class ThrowingWebhookAdapter : IWebhookInboundAdapter
+    {
+        public IReadOnlyList<string> Routes => ["/webhooks/boom"];
+
+        public Task<WebhookHandleResult> HandleHttpAsync(
+            string method,
+            IReadOnlyDictionary<string, string> queryParams,
+            IReadOnlyDictionary<string, string> headers,
+            byte[] rawBody,
+            CancellationToken cancellationToken)
+            => throw new InvalidOperationException("leak sensitive-db-password");
+    }
+
+    private static Dictionary<string, string> DiscordEd25519Headers(byte[] privateKey, string ts, byte[] body)
+    {
+        var tsBytes = Encoding.UTF8.GetBytes(ts);
+        var payload = new byte[tsBytes.Length + body.Length];
+        tsBytes.CopyTo(payload, 0);
+        body.CopyTo(payload.AsSpan(tsBytes.Length));
+        return new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["x-signature-timestamp"] = ts,
+            ["x-signature-ed25519"] = Convert.ToHexStringLower(Ed25519.Sign(privateKey, payload)),
+        };
     }
 
     private static Dictionary<string, string> SlackHeaders(string secret, string ts, string body)

@@ -108,10 +108,18 @@ public static class ChannelTools
                 ["channelKey"] = binding.ChannelKey,
                 ["targetAgentId"] = binding.TargetAgentId.Value,
                 ["outboundUrl"] = binding.OutboundUrl,
+                ["hasSecret"] = router.HasSecret(binding),
                 ["enabled"] = binding.Enabled,
             });
         }
-        return new JsonObject { ["bindings"] = rows };
+        var secretRefs = new JsonArray();
+        foreach (var secretRef in router.ListSecretRefs())
+            secretRefs.Add(secretRef);
+        return new JsonObject
+        {
+            ["bindings"] = rows,
+            ["secretRefs"] = secretRefs,
+        };
     }
 
     private static ToolDefinition SendTool(ExternalChannelRouter router) => new()

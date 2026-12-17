@@ -16,11 +16,11 @@ public static class ChannelCommands
         {
             Name = "channel",
             Description = "Manage external channel bindings, outbound sends, triggers, and webhook listener",
-            Input = new CommandInputDescriptor("list | bind <id> <adapter> <channelKey> <agentId> [outboundUrl] | unbind <id> | send <id> <body> | triggers | listener <status|start [port]|stop>"),
+            Input = new CommandInputDescriptor("list | bind <id> <adapter> <channelKey> <agentId> [outboundUrl|-] [secretRef] | unbind <id> | send <id> <body> | triggers | listener <status|start [port]|stop>"),
             Subcommands =
             [
                 new CommandDescriptor("list", "List configured channel bindings"),
-                new CommandDescriptor("bind", "Bind an external channel to an agent", new CommandInputDescriptor("<id> <adapter> <channelKey> <agentId> [outboundUrl]")),
+                new CommandDescriptor("bind", "Bind an external channel to an agent", new CommandInputDescriptor("<id> <adapter> <channelKey> <agentId> [outboundUrl|-] [secretRef]")),
                 new CommandDescriptor("unbind", "Remove a channel binding", new CommandInputDescriptor("<bindingId>")),
                 new CommandDescriptor("send", "Send an outbound channel message", new CommandInputDescriptor("<bindingId> <body>")),
                 new CommandDescriptor("triggers", "List automation trigger rules"),
@@ -66,15 +66,18 @@ public static class ChannelCommands
 
     private static CommandResult BindCommand(ExternalChannelRouter router, string rest)
     {
-        var parts = rest.Split(' ', 5, StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length < 4)
-            return new CommandResult.Error("usage: /channel bind <id> <adapter> <channelKey> <agentId> [outboundUrl]");
+        var parts = rest.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length is < 4 or > 6)
+            return new CommandResult.Error("usage: /channel bind <id> <adapter> <channelKey> <agentId> [outboundUrl|-] [secretRef]");
+        var outboundUrl = parts.Length >= 5 && parts[4] != "-" ? parts[4] : null;
+        var secretRef = parts.Length >= 6 && parts[5] != "-" ? parts[5] : null;
         var binding = router.Bind(new ChannelBinding(
             parts[0],
             parts[1],
             parts[2],
             AgentId.Create(parts[3]),
-            OutboundUrl: parts.Length >= 5 ? parts[4] : null));
+            SecretRef: secretRef,
+            OutboundUrl: outboundUrl));
         return new CommandResult.Success($"Bound {binding.BindingId} ({binding.AdapterKind}:{binding.ChannelKey}) -> {binding.TargetAgentId.Value}");
     }
 
