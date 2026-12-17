@@ -618,6 +618,7 @@ public sealed class MeshAndGuiRegressionTests
         public event Action<IWorkspaceMachine, RemoteNotificationChange?>? NotificationsChanged { add { } remove { } }
 
         public void Start() { }
+        public void RequestReconnect() { }
         public Task WaitSettledAsync(CancellationToken cancellationToken) => Task.CompletedTask;
         public Task<WorkspaceHostLease> WaitConnectedAsync(CancellationToken cancellationToken)
         {
