@@ -36,6 +36,50 @@ public sealed class MessageSelectionTests
     });
 
     [Fact]
+    public async Task DraggingAcrossBlocks_SelectsThemTogetherAndCopiesTheWholeRun() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var scene = await SelectionScene.CreateAsync("第一段可选中文字\n\n第二段可选中文字");
+        var first = Assert.Single(scene.TextBlocks, candidate => TextOf(candidate).Contains("第一段", StringComparison.Ordinal));
+        var second = Assert.Single(scene.TextBlocks, candidate => TextOf(candidate).Contains("第二段", StringComparison.Ordinal));
+        var start = first.TranslatePoint(new Point(2, 5), scene.Window)!.Value;
+        var end = second.TranslatePoint(new Point(second.Bounds.Width - 2, 5), scene.Window)!.Value;
+        scene.Window.MouseDown(start, MouseButton.Left);
+        scene.Window.MouseMove(end, RawInputModifiers.LeftMouseButton);
+        scene.Window.MouseUp(end, MouseButton.Left);
+        scene.Render();
+
+        Assert.Contains("第一段", first.SelectedText);
+        Assert.Contains("第二段", second.SelectedText);
+        scene.Window.KeyPress(Key.C, RawInputModifiers.Control, PhysicalKey.C, null);
+        scene.SettleClipboard();
+        var data = await scene.Window.Clipboard!.TryGetDataAsync();
+        var copied = await data!.TryGetTextAsync();
+        Assert.Contains("第一段可选中文字", copied, StringComparison.Ordinal);
+        Assert.Contains("第二段可选中文字", copied, StringComparison.Ordinal);
+    });
+
+    [Fact]
+    public async Task DraggingAcrossListItems_KeepsTheItemMarkersInTheCopiedText() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var scene = await SelectionScene.CreateAsync("- 第一项内容\n- 第二项内容");
+        var first = Assert.Single(scene.TextBlocks, candidate => TextOf(candidate).Contains("第一项", StringComparison.Ordinal));
+        var second = Assert.Single(scene.TextBlocks, candidate => TextOf(candidate).Contains("第二项", StringComparison.Ordinal));
+        var start = first.TranslatePoint(new Point(2, 5), scene.Window)!.Value;
+        var end = second.TranslatePoint(new Point(second.Bounds.Width - 2, 5), scene.Window)!.Value;
+        scene.Window.MouseDown(start, MouseButton.Left);
+        scene.Window.MouseMove(end, RawInputModifiers.LeftMouseButton);
+        scene.Window.MouseUp(end, MouseButton.Left);
+        scene.Render();
+
+        scene.Window.KeyPress(Key.C, RawInputModifiers.Control, PhysicalKey.C, null);
+        scene.SettleClipboard();
+        var data = await scene.Window.Clipboard!.TryGetDataAsync();
+        var copied = await data!.TryGetTextAsync();
+        Assert.Contains("• 第一项内容", copied, StringComparison.Ordinal);
+        Assert.Contains("• 第二项内容", copied, StringComparison.Ordinal);
+    });
+
+    [Fact]
     public async Task DragSelectingToolOutput_Works() => await HeadlessGui.RunAsync(async () =>
     {
         await using var scene = await SelectionScene.CreateAsync("工具输出第一行\n工具输出第二行", MessageKind.Result);

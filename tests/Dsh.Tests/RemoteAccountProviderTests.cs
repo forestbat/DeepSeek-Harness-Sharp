@@ -22,13 +22,20 @@ public sealed class RemoteAccountProviderTests
 
     private static readonly string[] ChatSse =
     [
-        """data: {"choices":[{"delta":{"role":"assistant","content":null,"reasoning_content":""}}]}""",
+        "event: message_start",
+        """data: {"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":0}}}""",
         "",
-        """data: {"choices":[{"delta":{"content":"hi"}}]}""",
+        "event: content_block_start",
+        """data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"hi"}}""",
         "",
-        """data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}""",
+        "event: content_block_stop",
+        """data: {"type":"content_block_stop","index":0}""",
         "",
-        "data: [DONE]",
+        "event: message_delta",
+        """data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}""",
+        "",
+        "event: message_stop",
+        """data: {"type":"message_stop"}""",
         "",
     ];
 
@@ -156,7 +163,7 @@ public sealed class RemoteAccountProviderTests
 
             var llm = app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!;
             var conversations = endpoint.Requests
-                .Where(r => r.Path.EndsWith("/chat/completions", StringComparison.Ordinal)
+                .Where(r => r.Path.EndsWith("/v1/messages", StringComparison.Ordinal)
                     && r.Body.Contains("hello-account", StringComparison.Ordinal)).ToArray();
             Assert.NotEmpty(conversations);
             // 账号令牌只走 x-dsh-auth-token: 同时发 Authorization 会让服务端按 API Key 鉴权。

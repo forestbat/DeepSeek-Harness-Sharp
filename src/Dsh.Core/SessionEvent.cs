@@ -267,7 +267,9 @@ public static class SessionEventCodec
         Register<StepStartPayload>(SessionEventTypes.StepStart);
         Register<StepEndPayload>(SessionEventTypes.StepEnd);
         Register<AssistantChunkPayload>(SessionEventTypes.AssistantChunk);
+        Register<AssistantAttemptPayload>(SessionEventTypes.AssistantAttempt, ignorable: true);
         Register<AssistantMessagePayload>(SessionEventTypes.AssistantMessage);
+        Register<SessionLogDeliveryAcceptedPayload>(SessionEventTypes.SessionLogDeliveryAccepted, ignorable: true);
         Register<ToolCallPayload>(SessionEventTypes.ToolCall);
         Register<ToolResultPayload>(SessionEventTypes.ToolResult);
         // 未知该类型的旧版本跳过它即可(不隐藏任何工具), 所以可以标注 ignorable。

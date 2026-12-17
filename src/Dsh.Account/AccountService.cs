@@ -78,6 +78,18 @@ public sealed class AccountService : Service, IAccountService, IInferenceCredent
     /** 推理 origin 决定账号令牌能覆盖哪个 API base url; 是否真的给出令牌由登录态决定。 */
     Uri? IInferenceCredentials.InferenceOrigin => new(InferenceOrigin);
 
+    IReadOnlyDictionary<string, string>? IInferenceCredentials.ClientHeaders => new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["x-client-platform"] = DesktopClientPlatform(),
+        ["x-client-version"] = AppIdentity.Default.Version,
+    };
+
+    private string DesktopClientPlatform()
+        => OperatingSystem.IsMacOS() ? "desktop-mac"
+            : OperatingSystem.IsWindows() ? "desktop-win"
+            : OperatingSystem.IsLinux() ? "desktop-linux"
+            : _config.ClientPlatform;
+
     public AccountSnapshot Snapshot
     {
         get

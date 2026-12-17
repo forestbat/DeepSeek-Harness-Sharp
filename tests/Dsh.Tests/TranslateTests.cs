@@ -4,12 +4,15 @@ using Dsh.Llm.DeepSeek;
 
 namespace Dsh.Tests;
 
-public class TranslateTests
+public sealed class TranslateTests
 {
-    private static async IAsyncEnumerable<string> Feed(params object[] payloads)
+    private const string Model = "deepseek-flash";
+
+    private static async IAsyncEnumerable<SseFrame> Feed(params (string Event, object Payload)[] frames)
     {
-        foreach (var payload in payloads)
-            yield return payload is string text ? text : JsonSerializer.Serialize(payload);
+        foreach (var (name, payload) in frames)
+            yield return new SseFrame(name, payload is string text ? text : JsonSerializer.Serialize(payload));
+        await Task.CompletedTask;
     }
 
     private static async Task<List<StreamChunk>> Collect(IAsyncEnumerable<StreamChunk> stream)
@@ -20,331 +23,148 @@ public class TranslateTests
         return output;
     }
 
-    private static readonly object FirstChunk = new
-    {
-        choices = new[] { new { delta = new { role = "assistant", content = (string?)null, reasoning_content = "" } } },
-    };
-
     [Fact]
-    public async Task Text_StreamsBlockAndDefersFinishToDone()
+    public async Task Text_StreamsBlocksUsageAndReplayState()
     {
         var chunks = await Collect(WireTranslate.Translate(Feed(
-            FirstChunk,
-            new { choices = new[] { new { delta = new { content = "Hel" } } } },
-            new { choices = new[] { new { delta = new { content = "lo" } } } },
-            new { choices = new[] { new { delta = new { content = "" }, finish_reason = "stop" } }, usage = new { prompt_tokens = 5, completion_tokens = 2 } },
-            SseParser.Done), TestContext.Current.CancellationToken));
+            ("message_start", new { type = "message_start", message = new { usage = new { input_tokens = 3, cache_read_input_tokens = 2 } } }),
+            ("content_block_start", new { type = "content_block_start", index = 0, content_block = new { type = "text", text = "" } }),
+            ("content_block_delta", new { type = "content_block_delta", index = 0, delta = new { type = "text_delta", text = "Hel" } }),
+            ("content_block_delta", new { type = "content_block_delta", index = 0, delta = new { type = "text_delta", text = "lo" } }),
+            ("content_block_stop", new { type = "content_block_stop", index = 0 }),
+            ("message_delta", new { type = "message_delta", delta = new { stop_reason = "end_turn" }, usage = new { output_tokens = 2 } }),
+            ("message_stop", new { type = "message_stop" })),
+            Model,
+            TestContext.Current.CancellationToken));
 
         Assert.Equal(6, chunks.Count);
         Assert.Equal(new StreamChunk.BlockStart(0, "text"), chunks[0]);
         Assert.Equal(new StreamChunk.TextDelta(0, "Hel"), chunks[1]);
         Assert.Equal(new StreamChunk.TextDelta(0, "lo"), chunks[2]);
         Assert.Equal(new StreamChunk.BlockEnd(0, new TextBlock("Hello")), chunks[3]);
-        Assert.Equal(new StreamChunk.Usage(new TokenUsage(5, 2, 7)), chunks[4]);
-        Assert.Equal(new StreamChunk.Finish(new FinishReason.Stop()), chunks[5]);
+        Assert.Equal(new StreamChunk.Usage(new TokenUsage(5, 2, 7, CacheReadTokens: 2)), chunks[4]);
+        var finish = Assert.IsType<StreamChunk.Finish>(chunks[5]);
+        Assert.Equal(new FinishReason.Stop(), finish.Reason);
+        Assert.Equal(DeepSeekReplay.Kind, finish.ReplayState!.Response.GetProperty("response").GetProperty("kind").GetString());
     }
 
     [Fact]
-    public async Task Text_AssemblesIntoMessage()
-    {
-        var assembler = new BlockAssembler();
-        await foreach (var chunk in WireTranslate.Translate(Feed(
-            FirstChunk,
-            new { choices = new[] { new { delta = new { content = "hi" } } } },
-            new { choices = new[] { new { delta = new { }, finish_reason = "stop" } } },
-            SseParser.Done), TestContext.Current.CancellationToken))
-            assembler.Push(chunk);
-
-        Assert.Equal([new TextBlock("hi")], assembler.Message().Content);
-        Assert.Equal(new FinishReason.Stop(), assembler.Finish);
-    }
-
-    [Fact]
-    public async Task Reasoning_EmptyFirstChunkDoesNotOpenBlock()
+    public async Task Thinking_CapturesSignatureInReplayState()
     {
         var chunks = await Collect(WireTranslate.Translate(Feed(
-            FirstChunk,
-            new { choices = new[] { new { delta = new { content = "plain" } } } },
-            new { choices = new[] { new { delta = new { }, finish_reason = "stop" } } },
-            SseParser.Done), TestContext.Current.CancellationToken));
+            ("message_start", new { type = "message_start", message = new { usage = new { input_tokens = 5 } } }),
+            ("content_block_start", new { type = "content_block_start", index = 0, content_block = new { type = "thinking", thinking = "" } }),
+            ("content_block_delta", new { type = "content_block_delta", index = 0, delta = new { type = "thinking_delta", thinking = "reason" } }),
+            ("content_block_delta", new { type = "content_block_delta", index = 0, delta = new { type = "signature_delta", signature = "sig_1" } }),
+            ("content_block_stop", new { type = "content_block_stop", index = 0 }),
+            ("content_block_start", new { type = "content_block_start", index = 1, content_block = new { type = "text", text = "ok" } }),
+            ("content_block_stop", new { type = "content_block_stop", index = 1 }),
+            ("message_delta", new { type = "message_delta", delta = new { stop_reason = "end_turn" }, usage = new { output_tokens = 4 } }),
+            ("message_stop", new { type = "message_stop" })),
+            Model,
+            TestContext.Current.CancellationToken));
 
-        Assert.DoesNotContain(chunks, chunk => chunk is StreamChunk.BlockStart { BlockType: "reasoning" });
+        var finish = chunks.OfType<StreamChunk.Finish>().Single();
+        var blocks = finish.ReplayState!.Response.GetProperty("blocks");
+        Assert.Equal("sig_1", blocks[0].GetProperty("signature").GetString());
     }
 
     [Fact]
-    public async Task Reasoning_ThenTextAsSeparateBlocks()
+    public async Task Refusal_EmitsBilledUsageBeforeThrowingContentRefused()
     {
-        var chunks = await Collect(WireTranslate.Translate(Feed(
-            FirstChunk,
-            new { choices = new[] { new { delta = new { content = (string?)null, reasoning_content = "think" } } } },
-            new { choices = new[] { new { delta = new { content = (string?)null, reasoning_content = "ing" } } } },
-            new { choices = new[] { new { delta = new { content = "answer", reasoning_content = (string?)null } } } },
-            new { choices = new[] { new { delta = new { }, finish_reason = "stop" } } },
-            SseParser.Done), TestContext.Current.CancellationToken));
-
-        Assert.Equal(8, chunks.Count);
-        Assert.Equal(new StreamChunk.BlockStart(0, "reasoning"), chunks[0]);
-        Assert.Equal(new StreamChunk.ReasoningDelta(0, "think"), chunks[1]);
-        Assert.Equal(new StreamChunk.ReasoningDelta(0, "ing"), chunks[2]);
-        Assert.Equal(new StreamChunk.BlockStart(1, "text"), chunks[3]);
-        Assert.Equal(new StreamChunk.TextDelta(1, "answer"), chunks[4]);
-        Assert.Equal(new StreamChunk.BlockEnd(0, new ReasoningBlock("thinking")), chunks[5]);
-        Assert.Equal(new StreamChunk.BlockEnd(1, new TextBlock("answer")), chunks[6]);
-        Assert.Equal(new StreamChunk.Finish(new FinishReason.Stop()), chunks[7]);
-    }
-
-    [Fact]
-    public async Task ToolCall_ReassemblesFragmentedArguments()
-    {
-        var chunks = await Collect(WireTranslate.Translate(Feed(
-            FirstChunk,
-            new { choices = new[] { new { delta = new { tool_calls = new[] { new { index = 0, id = "call_00_x", type = "function", @function = new { name = "get_weather", arguments = "" } } } } } } },
-            new { choices = new[] { new { delta = new { tool_calls = new[] { new { index = 0, @function = new { arguments = "{\"city\"" } } } } } } },
-            new { choices = new[] { new { delta = new { tool_calls = new[] { new { index = 0, @function = new { arguments = ": \"Paris\"}" } } } } } } },
-            new { choices = new[] { new { delta = new { content = "" }, finish_reason = "tool_calls" } }, usage = new { prompt_tokens = 28, completion_tokens = 6 } },
-            SseParser.Done), TestContext.Current.CancellationToken));
-
-        Assert.Equal(7, chunks.Count);
-        Assert.Equal(new StreamChunk.BlockStart(0, "tool-call"), chunks[0]);
-        Assert.Equal(new StreamChunk.ToolCallDelta(0, ToolCallId.Create("call_00_x"), "get_weather", ""), chunks[1]);
-        Assert.Equal(new StreamChunk.ToolCallDelta(0, ToolCallId.Create("call_00_x"), "get_weather", "{\"city\""), chunks[2]);
-        Assert.Equal(new StreamChunk.ToolCallDelta(0, ToolCallId.Create("call_00_x"), "get_weather", ": \"Paris\"}"), chunks[3]);
-        Assert.Equal(new StreamChunk.BlockEnd(0, new ToolCallBlock(ToolCallId.Create("call_00_x"), "get_weather", "{\"city\": \"Paris\"}")), chunks[4]);
-        Assert.Equal(new StreamChunk.Usage(new TokenUsage(28, 6, 34)), chunks[5]);
-        Assert.Equal(new StreamChunk.Finish(new FinishReason.ToolCalls()), chunks[6]);
-    }
-
-    [Fact]
-    public async Task ToolCall_ParallelCallsDisambiguatedByWireIndex()
-    {
-        var chunks = await Collect(WireTranslate.Translate(Feed(
-            FirstChunk,
-            new
+        var stream = WireTranslate.Translate(Feed(
+            ("message_start", new { type = "message_start", message = new { usage = new { input_tokens = 12, cache_read_input_tokens = 8 } } }),
+            ("content_block_start", new { type = "content_block_start", index = 0, content_block = new { type = "text", text = "unsafe prefix" } }),
+            ("content_block_stop", new { type = "content_block_stop", index = 0 }),
+            ("message_delta", new
             {
-                choices = new[]
-                {
-                    new
-                    {
-                        delta = new
-                        {
-                            tool_calls = new[]
-                            {
-                                new { index = 0, id = "a", type = "function", @function = new { name = "one", arguments = "{}" } },
-                                new { index = 1, id = "b", type = "function", @function = new { name = "two", arguments = "" } },
-                            },
-                        },
-                    },
-                },
-            },
-            new { choices = new[] { new { delta = new { tool_calls = new[] { new { index = 1, @function = new { arguments = "{}" } } } } } } },
-            new { choices = new[] { new { delta = new { }, finish_reason = "tool_calls" } } },
-            SseParser.Done), TestContext.Current.CancellationToken));
+                type = "message_delta",
+                delta = new { stop_reason = "refusal", stop_details = new { explanation = "blocked image content" } },
+                usage = new { output_tokens = 5 },
+            }),
+            ("message_stop", new { type = "message_stop" })),
+            Model,
+            TestContext.Current.CancellationToken);
 
-        var ends = chunks.OfType<StreamChunk.BlockEnd>().ToList();
-        Assert.Equal(2, ends.Count);
-        Assert.Equal(new StreamChunk.BlockEnd(0, new ToolCallBlock(ToolCallId.Create("a"), "one", "{}")), ends[0]);
-        Assert.Equal(new StreamChunk.BlockEnd(1, new ToolCallBlock(ToolCallId.Create("b"), "two", "{}")), ends[1]);
+        var received = new List<StreamChunk>();
+        var error = await Assert.ThrowsAsync<LlmException>(async () =>
+        {
+            await foreach (var chunk in stream)
+                received.Add(chunk);
+        });
+
+        Assert.Equal(LlmFailureCodes.ContentRefused, error.Failure.Code);
+        Assert.Contains("blocked image content", error.Message);
+        var usage = Assert.Single(received.OfType<StreamChunk.Usage>());
+        Assert.Equal(new TokenUsage(20, 5, 25, CacheReadTokens: 8), usage.Value);
     }
 
     [Fact]
-    public async Task Usage_TrailingUsageOnlyChunk()
+    public async Task ToolCall_InvalidArgumentsThrowInvalidToolArguments()
+    {
+        var stream = WireTranslate.Translate(Feed(
+            ("message_start", new { type = "message_start", message = new { usage = new { input_tokens = 5 } } }),
+            ("content_block_start", new { type = "content_block_start", index = 0, content_block = new { type = "tool_use", id = "call_1", name = "bash", input = new { } } }),
+            ("content_block_delta", new { type = "content_block_delta", index = 0, delta = new { type = "input_json_delta", partial_json = "[1,2]" } }),
+            ("content_block_stop", new { type = "content_block_stop", index = 0 }),
+            ("message_delta", new { type = "message_delta", delta = new { stop_reason = "tool_use" }, usage = new { output_tokens = 2 } }),
+            ("message_stop", new { type = "message_stop" })),
+            Model,
+            TestContext.Current.CancellationToken);
+
+        var error = await Assert.ThrowsAsync<LlmException>(async () => await Collect(stream));
+        Assert.Equal(LlmFailureCodes.InvalidToolArguments, error.Failure.Code);
+        Assert.Contains("bash", error.Message);
+    }
+
+    [Fact]
+    public async Task ToolCall_MaxTokensAllowsTruncatedArguments()
     {
         var chunks = await Collect(WireTranslate.Translate(Feed(
-            FirstChunk,
-            new { choices = new[] { new { delta = new { content = "x" } } } },
-            new { choices = new[] { new { delta = new { }, finish_reason = "stop" } }, usage = (object?)null },
-            new { choices = Array.Empty<object>(), usage = new { prompt_tokens = 9, completion_tokens = 1 } },
-            SseParser.Done), TestContext.Current.CancellationToken));
+            ("message_start", new { type = "message_start", message = new { usage = new { input_tokens = 5 } } }),
+            ("content_block_start", new { type = "content_block_start", index = 0, content_block = new { type = "tool_use", id = "call_1", name = "bash", input = new { } } }),
+            ("content_block_delta", new { type = "content_block_delta", index = 0, delta = new { type = "input_json_delta", partial_json = "{\"cmd\":" } }),
+            ("content_block_stop", new { type = "content_block_stop", index = 0 }),
+            ("message_delta", new { type = "message_delta", delta = new { stop_reason = "max_tokens" }, usage = new { output_tokens = 2 } }),
+            ("message_stop", new { type = "message_stop" })),
+            Model,
+            TestContext.Current.CancellationToken));
 
-        Assert.Equal(new StreamChunk.Usage(new TokenUsage(9, 1, 10)), chunks[^2]);
-        Assert.Equal(new StreamChunk.Finish(new FinishReason.Stop()), chunks[^1]);
+        Assert.Equal(new FinishReason.MaxTokens(), chunks.OfType<StreamChunk.Finish>().Single().Reason);
     }
 
     [Fact]
-    public async Task Usage_LastUsageWins()
+    public async Task EmptyStopThrowsEmptyResponse()
     {
-        var chunks = await Collect(WireTranslate.Translate(Feed(
-            FirstChunk,
-            new { choices = new[] { new { delta = new { }, finish_reason = "stop" } }, usage = new { prompt_tokens = 1, completion_tokens = 1 } },
-            new { choices = Array.Empty<object>(), usage = new { prompt_tokens = 2, completion_tokens = 2 } },
-            SseParser.Done), TestContext.Current.CancellationToken));
+        var stream = WireTranslate.Translate(Feed(
+            ("message_start", new { type = "message_start", message = new { usage = new { input_tokens = 3 } } }),
+            ("message_delta", new { type = "message_delta", delta = new { stop_reason = "end_turn" }, usage = new { output_tokens = 0 } }),
+            ("message_stop", new { type = "message_stop" })),
+            Model,
+            TestContext.Current.CancellationToken);
 
-        var usage = chunks.OfType<StreamChunk.Usage>().Single();
-        Assert.Equal(new TokenUsage(2, 2, 4), usage.Value);
-    }
-
-    [Fact]
-    public async Task Finish_DefaultsToStopWithoutFinishReason()
-    {
-        var chunks = await Collect(WireTranslate.Translate(Feed(
-            FirstChunk,
-            new { choices = new[] { new { delta = new { content = "x" } } } },
-            SseParser.Done), TestContext.Current.CancellationToken));
-
-        Assert.Equal(new StreamChunk.Finish(new FinishReason.Stop()), chunks[^1]);
-    }
-
-    [Fact]
-    public async Task Finish_NoChoicesIsEmptyResponseError()
-    {
-        var chunks = await Collect(WireTranslate.Translate(Feed(new { }, SseParser.Done), TestContext.Current.CancellationToken));
-
-        var finish = Assert.IsType<StreamChunk.Finish>(Assert.Single(chunks));
-        var error = Assert.IsType<FinishReason.Error>(finish.Reason);
+        var error = await Assert.ThrowsAsync<LlmException>(async () => await Collect(stream));
         Assert.Equal(LlmFailureCodes.EmptyResponse, error.Failure.Code);
     }
 
     [Fact]
-    public async Task Finish_ExplicitStopWithNoBlocksIsEmptyResponseAfterUsage()
+    public async Task TruncatedStreamThrowsStreamClosed()
     {
-        var chunks = await Collect(WireTranslate.Translate(Feed(
-            FirstChunk,
-            new { choices = new[] { new { delta = new { }, finish_reason = "stop" } }, usage = new { prompt_tokens = 7, completion_tokens = 0 } },
-            SseParser.Done), TestContext.Current.CancellationToken));
-
-        Assert.Equal(2, chunks.Count);
-        Assert.Equal(new StreamChunk.Usage(new TokenUsage(7, 0, 7)), chunks[0]);
-        var finish = Assert.IsType<StreamChunk.Finish>(chunks[1]);
-        Assert.IsType<FinishReason.Error>(finish.Reason);
+        var error = await Assert.ThrowsAsync<LlmException>(async () => await Collect(WireTranslate.Translate(
+            Feed(("message_start", new { type = "message_start", message = new { usage = new { input_tokens = 3 } } })),
+            Model,
+            TestContext.Current.CancellationToken)));
+        Assert.Equal(LlmFailureCodes.StreamClosed, error.Failure.Code);
     }
 
     [Fact]
-    public async Task Finish_ReasoningOnlyStreamStaysStop()
+    public async Task InBandErrorEventMapsFailureCode()
     {
-        var chunks = await Collect(WireTranslate.Translate(Feed(
-            FirstChunk,
-            new { choices = new[] { new { delta = new { content = (string?)null, reasoning_content = "mull" } } } },
-            new { choices = new[] { new { delta = new { }, finish_reason = "stop" } } },
-            SseParser.Done), TestContext.Current.CancellationToken));
-
-        Assert.Equal(new StreamChunk.Finish(new FinishReason.Stop()), chunks[^1]);
-    }
-
-    [Fact]
-    public async Task Finish_NonStopReasonWithoutBlocksStaysUnclassified()
-    {
-        var chunks = await Collect(WireTranslate.Translate(Feed(
-            FirstChunk,
-            new { choices = new[] { new { delta = new { }, finish_reason = "length" } } },
-            SseParser.Done), TestContext.Current.CancellationToken));
-
-        Assert.Equal(new StreamChunk.Finish(new FinishReason.MaxTokens()), chunks[^1]);
-    }
-
-    [Fact]
-    public async Task Error_MalformedJsonThrows()
-    {
-        await Assert.ThrowsAsync<LlmException>(async () => await Collect(WireTranslate.Translate(Feed("{bad json"), TestContext.Current.CancellationToken)));
-    }
-
-    [Fact]
-    public async Task Error_MissingDoneThrowsStreamClosed()
-    {
-        var error = await Assert.ThrowsAsync<LlmException>(async () => await Collect(WireTranslate.Translate(Feed(FirstChunk), TestContext.Current.CancellationToken)));
-        Assert.Contains("without [DONE]", error.Message);
-    }
-
-    [Theory]
-    [InlineData("stop", "stop")]
-    [InlineData("tool_calls", "tool-calls")]
-    [InlineData("length", "max-tokens")]
-    public void MapFinishReason_Known(string wire, string kind)
-        => Assert.Equal(kind, WireTranslate.MapFinishReason(wire).Kind);
-
-    [Theory]
-    [InlineData("content_filter")]
-    [InlineData("insufficient_system_resource")]
-    [InlineData("mystery_reason")]
-    public void MapFinishReason_UnknownBecomesError(string wire)
-    {
-        var error = Assert.IsType<FinishReason.Error>(WireTranslate.MapFinishReason(wire));
-        Assert.Equal(wire.ToUpperInvariant(), error.Failure.Code);
-        Assert.Equal($"model stopped: {wire}", error.Failure.Message);
-    }
-
-    [Fact]
-    public void MapUsage_FullLiveCaptureShape()
-    {
-        var usage = WireTranslate.MapUsage(new WireUsage
-        {
-            PromptTokens = 283,
-            CompletionTokens = 69,
-            TotalTokens = 352,
-            PromptCacheHitTokens = 256,
-            PromptTokensDetails = new WirePromptTokensDetails { CachedTokens = 256 },
-            CompletionTokensDetails = new WireCompletionTokensDetails { ReasoningTokens = 24 },
-        });
-
-        // InputTokens 是完整提示词(prompt_tokens), 缓存命中是它的子集而不是额外量。
-        Assert.Equal(new TokenUsage(283, 69, 352, 256, null, 24), usage);
-    }
-
-    [Fact]
-    public void MapUsage_FallsBackToCacheHitTokens()
-    {
-        var usage = WireTranslate.MapUsage(new WireUsage
-        {
-            PromptTokens = 10,
-            CompletionTokens = 2,
-            PromptCacheHitTokens = 8,
-        });
-
-        Assert.Equal(new TokenUsage(10, 2, 12, 8), usage);
-    }
-
-    [Fact]
-    public void MapUsage_ReconstructsExactTotal()
-    {
-        var usage = WireTranslate.MapUsage(new WireUsage { PromptTokens = 10, CompletionTokens = 2 });
-        Assert.Equal(new TokenUsage(10, 2, 12), usage);
-    }
-
-    [Theory]
-    [InlineData(10, 2, 99.0)]
-    [InlineData(-1, 2, null)]
-    [InlineData(1.5, 2, null)]
-    [InlineData(2, -1, null)]
-    [InlineData(2, 1.5, null)]
-    public void MapUsage_OmitsInexactTotal(double prompt, double completion, double? total)
-    {
-        var usage = WireTranslate.MapUsage(new WireUsage
-        {
-            PromptTokens = prompt,
-            CompletionTokens = completion,
-            TotalTokens = total,
-        });
-
-        Assert.Null(usage.TotalTokens);
-        Assert.Equal(prompt, usage.InputTokens);
-        Assert.Equal(completion, usage.OutputTokens);
-    }
-
-    [Fact]
-    public async Task ToolCall_DeltaWithoutIdOrName()
-    {
-        var chunks = await Collect(WireTranslate.Translate(Feed(
-            FirstChunk,
-            new { choices = new[] { new { delta = new { tool_calls = new[] { new { index = 0, @function = new { arguments = "{}" } } } } } } },
-            new { choices = new[] { new { delta = new { }, finish_reason = "tool_calls" } } },
-            SseParser.Done), TestContext.Current.CancellationToken));
-
-        Assert.Equal(4, chunks.Count);
-        Assert.Equal(new StreamChunk.ToolCallDelta(0, ToolCallId.Create(""), null, "{}"), chunks[1]);
-        Assert.Equal(new StreamChunk.BlockEnd(0, new ToolCallBlock(ToolCallId.Create(""), "", "{}")), chunks[2]);
-    }
-
-    [Fact]
-    public async Task ToolCall_EmptyContinuationKeepsIdentity()
-    {
-        var chunks = await Collect(WireTranslate.Translate(Feed(
-            FirstChunk,
-            new { choices = new[] { new { delta = new { tool_calls = new[] { new { index = 0, id = "call_00_x", type = "function", @function = new { name = "get_weather", arguments = "" } } } } } } },
-            new { choices = new[] { new { delta = new { tool_calls = new[] { new { index = 0, id = "", type = "function", @function = new { name = "", arguments = "{\"city\"" } } } } } } },
-            new { choices = new[] { new { delta = new { tool_calls = new[] { new { index = 0, id = "", type = "function", @function = new { name = "", arguments = ": \"Paris\"}" } } } } } } },
-            new { choices = new[] { new { delta = new { }, finish_reason = "tool_calls" } } },
-            SseParser.Done), TestContext.Current.CancellationToken));
-
-        var end = chunks.OfType<StreamChunk.BlockEnd>().Single();
-        Assert.Equal(new ToolCallBlock(ToolCallId.Create("call_00_x"), "get_weather", "{\"city\": \"Paris\"}"), end.Block);
+        var error = await Assert.ThrowsAsync<LlmException>(async () => await Collect(WireTranslate.Translate(
+            Feed(("error", new { type = "error", error = new { type = "rate_limit_error", message = "slow down" } })),
+            Model,
+            TestContext.Current.CancellationToken)));
+        Assert.Equal(LlmFailureCodes.RateLimit, error.Failure.Code);
+        Assert.Equal("slow down", error.Message);
     }
 }
