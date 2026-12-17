@@ -98,7 +98,7 @@ public sealed class BorrowedOutboundRoute(HarnessHome home, OutboundProxy proxy,
     public async Task<ProxyProbeResult> ProbeAsync(string machine, Guid operationId, CancellationToken cancellationToken)
     {
         using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
-        operation.CancelAfter(FleetProxyProbe.LocalTimeout);
+        operation.CancelAfter(TimeSpan.FromSeconds(FleetSettings.DefaultTimeoutSeconds));
         string? proxyUrl = null;
         try
         {

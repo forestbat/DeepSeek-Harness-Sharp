@@ -351,6 +351,7 @@ public sealed class FleetSessionToolsTests
         public event Action<IWorkspaceMachine>? PendingChanged { add { } remove { } }
         public event Action<IWorkspaceMachine, RemoteNotificationChange?>? NotificationsChanged { add { } remove { } }
         public void Start() { }
+        public void RequestReconnect() { }
         public Task WaitSettledAsync(CancellationToken cancellationToken) => Task.CompletedTask;
         public Task<WorkspaceHostLease> WaitConnectedAsync(CancellationToken cancellationToken)
             => throw new NotSupportedException();

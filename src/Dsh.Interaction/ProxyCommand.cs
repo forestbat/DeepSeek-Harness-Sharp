@@ -52,9 +52,20 @@ public static class ProxyCommand
             case ["clear"]:
                 return Save(proxy, home, null);
             case ["test", .. var rest] when rest.Length <= 1:
+            {
                 settings.ProbeUrl = rest is [var probeUrl] ? probeUrl : settings.ProbeUrl;
-                var result = await OutboundProxyProbe.RunAsync(settings, invocation.Signal);
-                return result.Reachable ? new CommandResult.Success(result.Message) : new CommandResult.Error(result.Message);
+                using var budget = CancellationTokenSource.CreateLinkedTokenSource(invocation.Signal);
+                budget.CancelAfter(TimeSpan.FromSeconds(FleetSettings.DefaultTimeoutSeconds));
+                try
+                {
+                    var result = await OutboundProxyProbe.RunAsync(settings, budget.Token);
+                    return result.Reachable ? new CommandResult.Success(result.Message) : new CommandResult.Error(result.Message);
+                }
+                catch (OperationCanceledException) when (!invocation.Signal.IsCancellationRequested)
+                {
+                    return new CommandResult.Error($"本机出口探测 {FleetSettings.DefaultTimeoutSeconds} 秒内没有结束");
+                }
+            }
             default:
                 return new CommandResult.Error(Usage);
         }

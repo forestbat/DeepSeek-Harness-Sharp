@@ -25,6 +25,8 @@ public abstract partial class OperationViewModel : ObservableObject
     protected async Task<bool> RunAsync(Func<Task> operation, string? done = null)
     {
         Busy = true;
+        // 上一次操作的失败原因只属于那一次: 新操作一开始就清掉, 否则成功之后红字还挂在状态栏上。
+        Report("");
         try
         {
             await operation();
