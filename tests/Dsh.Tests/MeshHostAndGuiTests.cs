@@ -1109,16 +1109,16 @@ public sealed class MeshGuiHeadlessTests
                 await model.Agents.CreateAgentCommand.ExecuteAsync(null);
                 Assert.Single(model.Agents.Items);
 
-                // Render each of the 3 tabs cleanly without stealing focus.
+                // Render each of the 4 tabs cleanly without stealing focus.
                 var tabs = view.GetVisualDescendants().OfType<TabControl>().Single();
-                for (var index = 0; index < 3; index++)
+                for (var index = 0; index < 4; index++)
                 {
                     tabs.SelectedIndex = index;
                     window.Measure(new Size(1200, 800));
                     window.Arrange(new Rect(0, 0, 1200, 800));
                     Dispatcher.UIThread.RunJobs();
                 }
-                Assert.Equal(["Agents", "Rooms", "Channels & Triggers"],
+                Assert.Equal(["Agents", "Rooms", "Channels & Triggers", "Cockpit & Discovery"],
                     tabs.Items.OfType<TabItem>().Select(item => Assert.IsType<string>(item.Header)));
             }
             finally
