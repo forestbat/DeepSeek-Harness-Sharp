@@ -333,8 +333,7 @@ public static class CollabTools
         if (action == "remove")
         {
             var removal = await rooms.RemoveParticipantAsync(roomId, actor, principalId, exec.Signal).ConfigureAwait(false);
-            var current = rooms.GetRoom(roomId);
-            return BuildMemberRemoveResult(roomId, principalId, removal, current?.Participants.Count ?? 0);
+            return BuildMemberRemoveResult(roomId, principalId, removal, removal.RemainingParticipantCount);
         }
         if (action != "set")
             throw new ArgumentException($"Unsupported room_member_set action '{action}'.");

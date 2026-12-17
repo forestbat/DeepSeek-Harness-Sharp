@@ -340,7 +340,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         lock (_stateLock)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            ReloadRoomsFromDiskLocked();
+            TryReloadRoomsFromDiskLocked();
             state = RequireRoomLocked(roomId);
             previousRoom = state.Room;
             previousNextSeq = state.NextSeq;
@@ -430,7 +430,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
             using var fileLock = OwnerOnlyStorage.AcquireLockFile(LockFilePath(), createDirectory: false, timeout: LockTimeout);
             lock (_stateLock)
             {
-                ReloadRoomsFromDiskLocked();
+                TryReloadRoomsFromDiskLocked();
                 var state = RequireRoomLocked(roomId);
                 AssertCanPerformLocked(state.Room, principalId, RoomActions.Read, authority);
                 EnsureMessagesLoadedLocked(state);
@@ -979,12 +979,12 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         IHostShareRoomSpaceAuthority? authority)
     {
         if (string.IsNullOrWhiteSpace(room.SpaceId) || ResolveRoleLocked(room, principalId, authority) is not { } remainingRole)
-            return new RoomParticipantRemovalResult(removed);
+            return new RoomParticipantRemovalResult(removed, RemainingParticipantCount: room.Participants.Count);
         var prefix = removed
             ? $"Removed explicit room membership for '{principalId}', while access remains active as {remainingRole}"
             : $"No explicit room override existed for '{principalId}', and access remains active as {remainingRole}";
         var notice = $"{prefix} via bound HostShare space '{room.SpaceId}'. Full revocation requires `dsharp host share revoke {room.SpaceId} {principalId}`.";
-        return new RoomParticipantRemovalResult(removed, SpaceAccessStillActive: true, remainingRole, room.SpaceId, notice);
+        return new RoomParticipantRemovalResult(removed, SpaceAccessStillActive: true, remainingRole, room.SpaceId, notice, room.Participants.Count);
     }
 
     private void ValidateRoomSpaceBinding(
@@ -1032,7 +1032,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         if (!exists)
         {
             throw new InvalidOperationException(
-                $"Agent '{agentId.Value}' was not found; create it first with agent_spawn / agent_targets before adding it to a collaboration room.");
+                $"Agent '{agentId.Value}' was not found; create it first with agent_spawn before adding it to a collaboration room.");
         }
     }
 
@@ -1073,15 +1073,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
             using var fileLock = OwnerOnlyStorage.AcquireLockFile(LockFilePath(), createDirectory: false, timeout: LockTimeout);
             lock (_stateLock)
             {
-                try
-                {
-                    ReloadRoomsFromDiskLocked();
-                }
-                catch (Exception error) when (error is JsonException or InvalidDataException)
-                {
-                    if (RoomsFilePath() is { } roomsPath)
-                        RecordFailedRoomsLoadLocked(roomsPath, error);
-                }
+                TryReloadRoomsFromDiskLocked();
                 return readLocked();
             }
         }
@@ -1153,6 +1145,19 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         _roomsFileStamp = error is JsonException or InvalidDataException
             ? OwnerOnlyStorage.ReadStatStamp(roomsPath)
             : FileStatStamp.Missing;
+    }
+
+    private void TryReloadRoomsFromDiskLocked()
+    {
+        try
+        {
+            ReloadRoomsFromDiskLocked();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
+        {
+            if (RoomsFilePath() is { } roomsPath)
+                RecordFailedRoomsLoadLocked(roomsPath, error);
+        }
     }
 
     private void ReloadRoomsFromDiskLocked()

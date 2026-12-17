@@ -85,7 +85,8 @@ public sealed record RoomParticipantRemovalResult(
     bool SpaceAccessStillActive = false,
     RoomRole? RemainingRole = null,
     string? SpaceId = null,
-    string? Notice = null);
+    string? Notice = null,
+    int RemainingParticipantCount = 0);
 
 public sealed record RoomPostResult(
     RoomMessage Message,
@@ -105,6 +106,7 @@ public interface ICollaborationRoomService
         string? spaceId = null,
         CancellationToken cancellationToken = default);
 
+    /** Trusted in-process host lookup only; tool and scoped callers must use principal-scoped methods. */
     CollaborationRoom? GetRoom(RoomId roomId);
 
     IReadOnlyList<CollaborationRoom> ListRoomsFor(string principalId);

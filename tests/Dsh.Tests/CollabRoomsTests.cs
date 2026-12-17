@@ -351,7 +351,8 @@ public sealed class CollabRoomsTests
             ct);
         using var home = new TempHome();
         using var harness = new V050AgentRuntimeHarness(home.Root, server.BaseUrl);
-        using var rooms = new CollaborationRoomService(harness.Ctx);
+        var activeCollabDir = Path.Combine(home.Root, "collab");
+        using var rooms = new CollaborationRoomService(harness.Ctx, collabDirectory: activeCollabDir);
         harness.Track(rooms);
 
         var coderId = AgentId.Create("agent-coder");
@@ -429,7 +430,8 @@ public sealed class CollabRoomsTests
 
         using var home = new TempHome();
         using var harness = new V050AgentRuntimeHarness(home.Root, server.BaseUrl);
-        using var rooms = new CollaborationRoomService(harness.Ctx);
+        var activeCollabDir = Path.Combine(home.Root, "collab");
+        using var rooms = new CollaborationRoomService(harness.Ctx, collabDirectory: activeCollabDir);
         harness.Track(rooms);
 
         var agentId = AgentId.Create("agent-scoped");
@@ -584,7 +586,8 @@ public sealed class CollabRoomsTests
         var guestHandle = await harness.Agents.Create(new CreateAgentOptions(SessionId.Create("guest-session")), Ct);
         using var guestDisposal = guestHandle.Dispose;
 
-        using var rooms = new CollaborationRoomService(harness.Ctx);
+        var activeCollabDir = Path.Combine(home.Root, "collab");
+        using var rooms = new CollaborationRoomService(harness.Ctx, collabDirectory: activeCollabDir);
         using var toolReg = CollabTools.Apply(harness.Ctx, rooms);
         using var cmdReg = CollabCommands.Apply(harness.Ctx, rooms);
 
@@ -916,7 +919,8 @@ public sealed class CollabRoomsTests
         using var home = new TempHome();
         await using var server = await V050MockDeepSeekServer.StartAsync(_ => V050TestHelpers.TextSse("ready"), Ct);
         using var harness = new V050AgentRuntimeHarness(home.Root, server.BaseUrl);
-        using var rooms = new CollaborationRoomService(harness.Ctx);
+        var activeCollabDir = Path.Combine(home.Root, "collab");
+        using var rooms = new CollaborationRoomService(harness.Ctx, collabDirectory: activeCollabDir);
         harness.Track(rooms);
 
         var owner = new MessagePrincipal(PrincipalKind.Human, "owner-1", "Owner");
@@ -925,7 +929,8 @@ public sealed class CollabRoomsTests
         // Missing AgentId is rejected immediately when AddAgentAsync runs with tracked agent stores.
         var missingErr = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             rooms.AddAgentAsync(room.Id, owner, AgentId.Create("agent-does-not-exist"), "Missing", Ct));
-        Assert.Contains("agent-does-not-exist", missingErr.Message, StringComparison.Ordinal);
+        Assert.Contains("agent_spawn", missingErr.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("agent_targets", missingErr.Message, StringComparison.Ordinal);
 
         // Creating a persistent agent (even before waking) satisfies existence validation.
         var suspendedId = AgentId.Create("agent-suspended-known");
@@ -938,6 +943,16 @@ public sealed class CollabRoomsTests
             Ct);
         var updated = await rooms.AddAgentAsync(room.Id, owner, suspendedId, "SuspendedKnown", Ct);
         Assert.Contains(updated.Participants, p => p.AgentId == suspendedId);
+
+        // Corrupting rooms.json after startup degrades read and write paths consistently without unhandled JsonException.
+        var activeRoomsFile = Path.Combine(activeCollabDir, "rooms.json");
+        Assert.True(File.Exists(activeRoomsFile));
+        await File.WriteAllTextAsync(activeRoomsFile, "{corrupt-after-start", Ct);
+        Assert.Empty(rooms.ListRoomsFor(owner.Id));
+        var readErr = Assert.Throws<InvalidOperationException>(() => rooms.ReadMessagesFor(room.Id, owner.Id));
+        Assert.Contains("not found", readErr.Message, StringComparison.OrdinalIgnoreCase);
+        var postErr = await Assert.ThrowsAsync<InvalidOperationException>(() => rooms.PostMessageAsync(room.Id, owner, "hello", cancellationToken: Ct));
+        Assert.Contains("not found", postErr.Message, StringComparison.OrdinalIgnoreCase);
 
         // Corrupt rooms.json degrades cleanly on startup instead of crashing service/plugin activation.
         using var corruptHome = new TempHome();
