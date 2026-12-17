@@ -526,9 +526,15 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
         OnClosed(failure);
     }
 
+    /** 下游一律按 IOException 认断线: StreamJsonRpc 断线抛的是 ConnectionLostException, 在这里统一成 IOException 交给各个流。 */
     private void OnClosed(Exception? error)
     {
-        var failure = error ?? new IOException("host connection closed");
+        var failure = error switch
+        {
+            null => new IOException("host connection closed"),
+            ConnectionLostException => new IOException(error.Message, error),
+            _ => error,
+        };
         _pty.OnClosed(failure);
         _notifications.OnClosed(failure);
         Mesh.OnClosed(failure);

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using Dsh.Boot;
 using Dsh.RemoteHost;
 using Dsh.Runtime;
 
@@ -21,12 +22,9 @@ public static class FleetDoctor
     /** Endpoint files that must stay owner-only: the host's and the PTY daemon's socket and token. */
     private static readonly string[] EndpointFiles = [HostSocket, "host.token", PtySocket, "dsh.token"];
 
-    /** 每一步诊断的时限: 卡住的一步不该把整次诊断挂在那里, 更不该让界面只剩"转圈"。 */
-    private static readonly TimeSpan StepTimeout = TimeSpan.FromSeconds(20);
-
     public static async Task<IReadOnlyList<DoctorCheck>> CheckAsync(MachineSpec machine, FleetOptions options, CancellationToken cancellationToken, IRemoteMachineTransport? transport = null, Action<DoctorCheck>? progress = null)
     {
-        transport ??= new SshTransport(machine, options.SshTransportAdapter);
+        transport ??= new SshTransport(machine, options.SshTransportAdapter, options.Timeout);
         List<DoctorCheck> checks = [];
         // 每算出一条就交给调用方: 界面不必等整次诊断结束才有反馈。
         void Add(DoctorCheck check)
@@ -36,16 +34,16 @@ public static class FleetDoctor
         }
         if (!machine.IsLocal)
         {
-            var reach = await CheckSshAsync(machine, transport, cancellationToken).ConfigureAwait(false);
+            var reach = await CheckSshAsync(machine, transport, cancellationToken, options.Timeout).ConfigureAwait(false);
             Add(reach);
             if (reach.Outcome == DoctorOutcome.Failed)
                 return checks;
         }
 
-        var commandPath = await InstallationAsync(machine, transport, Add, cancellationToken).ConfigureAwait(false);
+        var commandPath = await InstallationAsync(machine, transport, options.Timeout, Add, cancellationToken).ConfigureAwait(false);
         if (commandPath is null && !machine.IsLocal)
             return checks;
-        var status = await StatusAsync(machine, transport, cancellationToken).ConfigureAwait(false);
+        var status = await StatusAsync(machine, transport, options.Timeout, cancellationToken).ConfigureAwait(false);
         Add(HostCheck(machine, transport, commandPath, status));
         Add(PermissionCheck(machine, transport, status));
 
@@ -53,12 +51,14 @@ public static class FleetDoctor
         return checks;
     }
 
-    public static async Task<DoctorCheck> CheckSshAsync(MachineSpec machine, IRemoteMachineTransport transport, CancellationToken cancellationToken)
+    /** 一次 SSH 连通检查: 给这一步一个 Operation 预算, 卡住就报这一步失败并给出修复命令。 */
+    public static async Task<DoctorCheck> CheckSshAsync(MachineSpec machine, IRemoteMachineTransport transport, CancellationToken cancellationToken, TimeSpan? timeout = null)
     {
+        var budget = timeout ?? TimeSpan.FromSeconds(FleetSettings.DefaultTimeoutSeconds);
         RemoteProcessResult result;
         try
         {
-            result = await transport.CaptureAsync("true", cancellationToken, StepTimeout).ConfigureAwait(false);
+            result = await transport.CaptureAsync("true", cancellationToken, budget).ConfigureAwait(false);
         }
         catch (TimeoutException error)
         {
@@ -81,7 +81,7 @@ public static class FleetDoctor
             : transport.CommandLine("true");
 
     /** Adds the platform and dsharp checks; returns the dsharp the machine would run, or null when there is none or the platform is unsupported. */
-    private static async Task<string?> InstallationAsync(MachineSpec machine, IRemoteMachineTransport transport, Action<DoctorCheck> add, CancellationToken cancellationToken)
+    private static async Task<string?> InstallationAsync(MachineSpec machine, IRemoteMachineTransport transport, TimeSpan timeout, Action<DoctorCheck> add, CancellationToken cancellationToken)
     {
         if (machine.IsLocal)
         {
@@ -92,7 +92,7 @@ public static class FleetDoctor
 
         try
         {
-            var installation = await new RemoteDsharpInstaller(transport).InspectAsync(cancellationToken).ConfigureAwait(false);
+            var installation = await new RemoteDsharpInstaller(transport, timeout: timeout).InspectAsync(cancellationToken).ConfigureAwait(false);
             add(new DoctorCheck("platform", DoctorOutcome.Ok, $"{installation.Rid}, harness home {installation.HarnessHome}"));
             add(DsharpCheck(machine, installation));
             return installation.CommandPath;
@@ -115,7 +115,7 @@ public static class FleetDoctor
     }
 
     /** Runs the status script on the machine; a local Windows machine has no POSIX shell and reports nothing. */
-    private static async Task<Dictionary<string, string>> StatusAsync(MachineSpec machine, IRemoteMachineTransport transport, CancellationToken cancellationToken)
+    private static async Task<Dictionary<string, string>> StatusAsync(MachineSpec machine, IRemoteMachineTransport transport, TimeSpan timeout, CancellationToken cancellationToken)
     {
         if (machine.IsLocal && OperatingSystem.IsWindows())
             return [];
@@ -124,7 +124,7 @@ public static class FleetDoctor
         {
             var result = machine.IsLocal
                 ? await RemoteShell.RunLocalAsync(script, cancellationToken).ConfigureAwait(false)
-                : await transport.CaptureAsync(script, cancellationToken, StepTimeout).ConfigureAwait(false);
+                : await transport.CaptureAsync(script, cancellationToken, timeout).ConfigureAwait(false);
             return RemoteDsharpInstaller.KeyValues(result.StdOut);
         }
         catch (TimeoutException)
@@ -180,12 +180,12 @@ public static class FleetDoctor
             return new DoctorCheck("connection", DoctorOutcome.Skipped, "the host is not running");
         try
         {
-            await using var link = machine.IsLocal
-                ? await HostLink.OpenLocalAsync(machine, options with { StartLocalHost = null }, cancellationToken).ConfigureAwait(false)
-                : await HostLink.OpenSshAsync(machine, commandPath, options, cancellationToken).ConfigureAwait(false);
             var clock = Stopwatch.StartNew();
             using var roundTrip = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            roundTrip.CancelAfter(StepTimeout);
+            roundTrip.CancelAfter(options.Timeout);
+            await using var link = machine.IsLocal
+                ? await HostLink.OpenLocalAsync(machine, options with { StartLocalHost = null }, roundTrip.Token).ConfigureAwait(false)
+                : await HostLink.OpenSshAsync(machine, commandPath, options, roundTrip.Token).ConfigureAwait(false);
             await link.Client.PingAsync(roundTrip.Token).ConfigureAwait(false);
             var info = await link.Client.InfoAsync(roundTrip.Token).ConfigureAwait(false);
             return VersionCheck(machine, info, clock.Elapsed);
@@ -193,7 +193,7 @@ public static class FleetDoctor
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             return new DoctorCheck("connection", DoctorOutcome.Failed,
-                $"host did not answer within {StepTimeout.TotalSeconds:F0}s",
+                $"host did not answer within {options.Timeout.TotalSeconds:0}s",
                 Fix(machine, transport, $"{DsharpCommand(machine, commandPath)} host serve"));
         }
         catch (Exception error) when (!cancellationToken.IsCancellationRequested)

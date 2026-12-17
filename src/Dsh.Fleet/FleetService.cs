@@ -72,6 +72,7 @@ public sealed class FleetService : IDisposable, IWorkspaceProvider
                 Deploy = config.Deploy,
                 ReconnectMaxAttempts = config.Reconnect?.MaxAttempts ?? ReconnectSettings.DefaultMaxAttempts,
                 ReconnectProbeInterval = config.Reconnect?.ProbeInterval ?? ReconnectSettings.DefaultProbeInterval,
+                Timeout = config.Timeout ?? options.Timeout,
                 LocalHome = Home,
                 LocalProxy = OutboundRoute.Proxy,
                 AcquireOutboundRoute = OutboundRoute.AcquireAsync,

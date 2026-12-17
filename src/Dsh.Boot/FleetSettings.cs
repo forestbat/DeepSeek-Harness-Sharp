@@ -8,11 +8,18 @@ namespace Dsh.Boot;
  */
 public sealed class FleetSettings
 {
+    /** 一次操作的时限(建连或一次性操作)的默认秒数。 */
+    public const int DefaultTimeoutSeconds = 30;
+
     [YamlMember(Alias = "machines")]
     public List<MachineSettings> Machines { get; set; } = [];
 
     [YamlMember(Alias = "deploy")]
     public FleetDeploySettings? Deploy { get; set; }
+
+    /** 一次操作的时限秒数(建连: ssh 认证、握手、host.info 与初始投影; 一次性操作: 诊断一步、出口探测、远端命令); 省略取默认 30。 */
+    [YamlMember(Alias = "timeout_seconds")]
+    public int? TimeoutSeconds { get; set; }
 
     /** 连续失败(建连报错或心跳超时)达到该次数就停止重连, 等用户手动重试; 0 表示不限。正常断开不计入。 */
     [YamlMember(Alias = "reconnect_max_attempts")]
