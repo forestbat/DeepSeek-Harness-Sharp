@@ -34,6 +34,28 @@ public static class AgentEnvelopeFactory
             : derived;
     }
 
+    public static MessageTrustLevel ResolveChannelTrust(
+        bool signatureVerified,
+        string? configuredTrustName,
+        string? trustedOwnerPrincipalId,
+        string senderId)
+    {
+        if (!signatureVerified)
+            return MessageTrustLevel.ExternalAgent;
+        if (string.Equals(configuredTrustName, nameof(MessageTrustLevel.OwnerHuman), StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(trustedOwnerPrincipalId)
+            && string.Equals(trustedOwnerPrincipalId, senderId, StringComparison.Ordinal))
+        {
+            return MessageTrustLevel.OwnerHuman;
+        }
+        if (string.Equals(configuredTrustName, nameof(MessageTrustLevel.DelegatedHuman), StringComparison.OrdinalIgnoreCase))
+            return MessageTrustLevel.DelegatedHuman;
+        return MessageTrustLevel.ExternalAgent;
+    }
+
+    public static MessageTrustLevel ResolveTriggerTrust(bool isExternalSource)
+        => isExternalSource ? MessageTrustLevel.ExternalAgent : MessageTrustLevel.DelegatedHuman;
+
     public static MessagePrincipal PrincipalForAgent(
         IAgent? agent,
         string fallbackId = "coordination-tools",
