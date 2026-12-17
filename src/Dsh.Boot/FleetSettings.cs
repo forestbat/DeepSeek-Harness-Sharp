@@ -18,6 +18,10 @@ public sealed class FleetSettings
     [YamlMember(Alias = "reconnect_max_attempts")]
     public int? ReconnectMaxAttempts { get; set; }
 
+    /** 停下之后每隔多少秒再探一轮; 0 表示不再自己试、只等用户动作。 */
+    [YamlMember(Alias = "reconnect_probe_seconds")]
+    public int? ReconnectProbeSeconds { get; set; }
+
     /** machine_* 工具等一台机器连上的上限秒数; 连不上的机器不会把整个调用拖住。 */
     [YamlMember(Alias = "session_connect_wait_seconds")]
     public int? SessionConnectWaitSeconds { get; set; }

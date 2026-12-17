@@ -35,12 +35,17 @@ public sealed record DeploySettings
     public string? ServerProxy { get; init; }
 }
 
-/** 断线重连策略: 连续失败(建连报错或心跳超时)达到 MaxAttempts 就停止, 0 表示不限。正常断开不计入。 */
+/** 断线重连策略: 连续失败(建连报错或心跳超时)达到 MaxAttempts 就停止密集重连, 0 表示不限。正常断开不计入。 */
 public sealed record ReconnectSettings
 {
-    public const int DefaultMaxAttempts = 5;
+    public const int DefaultMaxAttempts = 12;
+
+    /** 触顶后每隔这么久再试一轮(只探可达性), 0 表示就此停下等用户动作。 */
+    public static readonly TimeSpan DefaultProbeInterval = TimeSpan.FromSeconds(60);
 
     public int MaxAttempts { get; init; } = DefaultMaxAttempts;
+
+    public TimeSpan ProbeInterval { get; init; } = DefaultProbeInterval;
 }
 
 /** machine_* 工具的阈值: 一台连不上的机器最多等多久, 一次最多列多少会话。 */

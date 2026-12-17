@@ -96,13 +96,6 @@ public sealed class MachineConnection : IWorkspaceMachine
 
     public void Start() => _loop ??= RunAsync(_lifetime.Token);
 
-    /** 连续失败触顶后重新开始重连(重置计数与退避), 由用户显式触发。 */
-    public Task RetryAsync()
-    {
-        RequestReconnect();
-        return Task.CompletedTask;
-    }
-
     /** 放行一轮重连: 只有确实停在上限之后才有效, 因此后台轮询不会把上限顶穿。 */
     public void RequestReconnect()
     {
@@ -219,18 +212,20 @@ public sealed class MachineConnection : IWorkspaceMachine
                 break;
             if (_options.ReconnectMaxAttempts > 0 && failures >= _options.ReconnectMaxAttempts)
             {
-                // 连续失败触顶: 停在离线状态等用户显式重试, 不再无限重连。
+                // 连续失败触顶: 停下密集重连, 只留"用户动作"与"低频探测"两条回来的路。
                 // 先置标志再公告状态: 看到"已停止重试"的调用方那一刻就应该能放行下一轮。
                 _parked = true;
                 SetState(MachineConnectionState.Offline, $"连续 {failures} 次重连失败，已停止重试（{Detail}）");
+                _options.Log?.Warn("%s", $"machine {Machine.Name}: parked after {failures} consecutive failures; probe every {_options.ReconnectProbeInterval}");
                 try
                 {
-                    await _retry.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    await WaitForNextRoundAsync(cancellationToken).ConfigureAwait(false);
                 }
                 finally
                 {
                     _parked = false;
                 }
+                _options.Log?.Info("%s", $"machine {Machine.Name}: starting another reconnect round");
                 failures = 0;
                 continue;
             }
@@ -239,6 +234,30 @@ public sealed class MachineConnection : IWorkspaceMachine
         }
 
         SetState(MachineConnectionState.Offline, Detail);
+    }
+
+    /** 触顶后等两条之一: 用户放行一轮, 或低频探测到点; 探测间隔配 0 时只有用户能唤醒。 */
+    private async Task WaitForNextRoundAsync(CancellationToken cancellationToken)
+    {
+        var probe = _options.ReconnectProbeInterval;
+        if (probe <= TimeSpan.Zero)
+        {
+            await _retry.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+        using var round = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var retry = _retry.WaitAsync(round.Token);
+        var timer = Task.Delay(probe, round.Token);
+        await Task.WhenAny(retry, timer).ConfigureAwait(false);
+        // 让输掉的那一边退出等待: 用户先放行时不留一个到点就重复触发一轮的计时器。
+        await round.CancelAsync().ConfigureAwait(false);
+        try
+        {
+            await Task.WhenAll(retry, timer).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
     }
 
     private async Task<HostLink?> TryOpenAsync(CancellationToken cancellationToken)
@@ -333,21 +352,24 @@ public sealed class MachineConnection : IWorkspaceMachine
         var heartbeatsLost = false;
         try
         {
-            Info = await link.Client.InfoAsync(lifetime.Token).ConfigureAwait(false);
+            var opened = Stopwatch.StartNew();
+            Info = await WithinAsync(link.Client.InfoAsync(lifetime.Token), "host.info", _options.HandshakeTimeout, lifetime.Token).ConfigureAwait(false);
             Hello = link.Client.Hello;
             var projections = StartPumps(link, lifetime.Token);
             pumps = projections.Pumps;
             var ended = Task.WhenAny(pumps);
-            if (await Task.WhenAny(projections.Ready, ended).WaitAsync(lifetime.Token).ConfigureAwait(false) == ended)
+            if (await WithinAsync(Task.WhenAny(projections.Ready, ended), "its initial projection", _options.ReadyTimeout, lifetime.Token).ConfigureAwait(false) == ended)
             {
                 await (await ended.ConfigureAwait(false)).ConfigureAwait(false);
                 throw new IOException("host connection ended before its initial projection");
             }
             await projections.Ready.ConfigureAwait(false);
             Publish(new HostLease(link.Client, lifetime.Token, closed.Task), link.Process);
+            _options.Log?.Info("%s", $"machine {Machine.Name}: ready in {opened.ElapsedMilliseconds} ms (host {Info?.HostVersion} {Info?.Platform})");
             await (await ended.ConfigureAwait(false)).ConfigureAwait(false);
             heartbeatsLost = projections.Watch.IsCompletedSuccessfully && projections.Watch.Result;
             Detail = heartbeatsLost ? "host stopped answering heartbeats" : "connection lost";
+            _options.Log?.Warn("%s", $"machine {Machine.Name}: link ended ({Detail})");
         }
         catch (Exception error) when (!cancellationToken.IsCancellationRequested)
         {
@@ -415,22 +437,39 @@ public sealed class MachineConnection : IWorkspaceMachine
         }
     }
 
-    /** Returns when the ssh process exits, a heartbeat ping fails, or the client is shutting down. */
-    /** 返回 true 表示心跳探测失败(超时或报错), 这是需要计入连续失败的断线原因。 */
+    /**
+     * Returns when the ssh process exits, the host keeps missing heartbeats, or the client is shutting down.
+     * 返回 true 表示连续心跳探测都失败(超时或报错), 这是需要计入连续失败的断线原因。
+     */
     private async Task<bool> WatchAsync(HostLink link, CancellationToken cancellationToken)
     {
         var exited = link.Exited;
+        var limit = Math.Max(1, _options.HeartbeatFailureLimit);
+        var missed = 0;
         while (!cancellationToken.IsCancellationRequested)
         {
             var tick = Task.Delay(_options.HeartbeatInterval, cancellationToken);
             if (await Task.WhenAny(tick, exited).ConfigureAwait(false) == exited || tick.IsCanceled)
                 return false;
-            if (!await PingAsync(link.Client, cancellationToken).ConfigureAwait(false))
+            var started = Stopwatch.StartNew();
+            if (await PingAsync(link.Client, cancellationToken).ConfigureAwait(false))
+            {
+                if (missed > 0)
+                    _options.Log?.Info("%s", $"machine {Machine.Name}: heartbeat back after {missed} miss(es) in {started.ElapsedMilliseconds} ms");
+                else if (started.Elapsed >= _options.HeartbeatTimeout / 2)
+                    _options.Log?.Info("%s", $"machine {Machine.Name}: slow heartbeat {started.ElapsedMilliseconds} ms");
+                missed = 0;
+                continue;
+            }
+            missed++;
+            _options.Log?.Warn("%s", $"machine {Machine.Name}: heartbeat {missed}/{limit} failed after {started.ElapsedMilliseconds} ms");
+            if (missed >= limit)
                 return true;
         }
         return false;
     }
 
+    /** 单次心跳只判"这一次有没有回话"; 连续多少次算断链由 WatchAsync 按 HeartbeatFailureLimit 决定。 */
     private async Task<bool> PingAsync(RemoteHostClient client, CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -443,6 +482,19 @@ public sealed class MachineConnection : IWorkspaceMachine
         catch (Exception error) when (error is OperationCanceledException or IOException or JsonRpcException or StreamJsonRpc.RemoteRpcException or ObjectDisposedException)
         {
             return false;
+        }
+    }
+
+    /** 等一步在 deadline 内完成: 超时报出是哪一步, 而不是让调用方无限等或误以为是连接断了。 */
+    private static async Task<T> WithinAsync<T>(Task<T> step, string what, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await step.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException error)
+        {
+            throw new IOException($"host did not answer {what} within {timeout.TotalSeconds:F0}s", error);
         }
     }
 
@@ -482,8 +534,11 @@ public sealed class MachineConnection : IWorkspaceMachine
 
     private void SetState(MachineConnectionState state, string? detail)
     {
+        var previous = State;
         State = state;
         Detail = detail;
+        if (previous != state)
+            _options.Log?.Info("%s", $"machine {Machine.Name}: {previous} -> {state}{(detail is null ? "" : $" ({detail})")}");
         StateChanged?.Invoke(this);
     }
 

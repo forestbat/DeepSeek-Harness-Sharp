@@ -4,9 +4,14 @@ namespace Dsh.Fleet;
 public interface IRemoteMachineTransport
 {
     MachineSpec Machine { get; }
-    Task<RemoteProcessResult> CaptureAsync(string command, CancellationToken cancellationToken);
-    Task<string> RunAsync(string command, CancellationToken cancellationToken);
+
+    /** Runs one remote command; a non-null timeout cancels the transport (and kills the ssh child) with TimeoutException. */
+    Task<RemoteProcessResult> CaptureAsync(string command, CancellationToken cancellationToken, TimeSpan? timeout = null);
+
+    Task<string> RunAsync(string command, CancellationToken cancellationToken, TimeSpan? timeout = null);
+
     Task UploadAsync(string localPath, string remotePath, CancellationToken cancellationToken);
+
     string CommandLine(string remoteCommand);
 }
 

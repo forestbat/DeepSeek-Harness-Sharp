@@ -61,7 +61,9 @@ internal sealed class HostLink(RemoteHostClient client, SshHostLauncher.Connecti
 
     public static async Task<HostLink> OpenSshAsync(MachineSpec machine, string? commandPath, FleetOptions options, CancellationToken cancellationToken)
     {
-        var connection = await SshHostLauncher.ConnectAsync(machine, commandPath, options.ClientName, cancellationToken, options.SshTransportAdapter).ConfigureAwait(false);
+        var connection = await SshHostLauncher
+            .ConnectAsync(machine, commandPath, options.ClientName, cancellationToken, options.SshTransportAdapter, handshakeTimeout: options.HandshakeTimeout)
+            .ConfigureAwait(false);
         return new HostLink(connection.Client, connection);
     }
 
@@ -74,7 +76,7 @@ internal sealed class HostLink(RemoteHostClient client, SshHostLauncher.Connecti
         var identity = HostShareIdentity.LoadOrCreate(ShareIdentityDirectory(options.LocalHome?.Root ?? LocalEndpointRoot.Resolve()));
         var auth = HostShareIdentity.SignHelloAuth(identity, machine.ShareSpaceId ?? "", machine.ShareInviteToken);
         var connection = await SshHostLauncher
-            .ConnectAsync(machine, commandPath, options.ClientName, cancellationToken, options.SshTransportAdapter, auth)
+            .ConnectAsync(machine, commandPath, options.ClientName, cancellationToken, options.SshTransportAdapter, auth, options.HandshakeTimeout)
             .ConfigureAwait(false);
         return new HostLink(connection.Client, connection);
     }
