@@ -160,52 +160,58 @@
             <TextBox Grid.Column="1" Text="{Binding RemotePath, Mode=TwoWay}" PlaceholderText="留空 = 远端 HOME 目录" />
           </Grid>
 
-          <Expander Header="高级选项" IsExpanded="{Binding IsLocal, Mode=OneWay}">
-            <StackPanel Spacing="8">
-              <Grid ColumnDefinitions="140,*" IsVisible="{Binding IsSshLike}">
-                <TextBlock Classes="Label" Text="ProxyCommand" />
-                <StackPanel Grid.Column="1" Spacing="6">
-                  <TextBox Name="SshProxy" Text="{Binding Proxy, Mode=TwoWay}"
-                           PlaceholderText="可选，如 ssh -W %h:%p jump" />
-                </StackPanel>
-              </Grid>
-              <Grid ColumnDefinitions="140,*">
-                <TextBlock Classes="Label" Text="harness home" />
-                <TextBox Grid.Column="1" Text="{Binding HarnessHome, Mode=TwoWay}" PlaceholderText="SSH：留空 = 远端默认（~/.dsh）；本机条目必填" />
-              </Grid>
-              <Grid ColumnDefinitions="140,*" IsVisible="{Binding IsRemote}">
-                <TextBlock Classes="Label" Text="额外 ssh 选项" VerticalAlignment="Top" />
-                <TextBox Grid.Column="1" Text="{Binding SshOptions, Mode=TwoWay}" AcceptsReturn="True" MinHeight="60"
-                         PlaceholderText="每行一个 Key=Value；Iroh 不允许覆盖 ProxyCommand" FontFamily="{DynamicResource Font.Mono}" />
-              </Grid>
-              <Grid ColumnDefinitions="140,*" IsVisible="{Binding IsRemote}">
-                <TextBlock Classes="Label" Text="Relay URLs" VerticalAlignment="Top" />
-                <TextBox Grid.Column="1" Text="{Binding RelayUrls, Mode=TwoWay}" AcceptsReturn="True" MinHeight="60"
-                         PlaceholderText="每行一个 http(s) URL；留空使用默认 relay；普通 SSH 中用于首次引导" FontFamily="{DynamicResource Font.Mono}" />
-              </Grid>
-            </StackPanel>
-          </Expander>
+          <!-- 两个折叠区的标题与"保存"占同一行: 收起来时不再各占一整行空白。 -->
+          <Grid ColumnDefinitions="Auto,Auto,*,Auto" ColumnSpacing="8">
+            <Button Classes="Ghost" HorizontalAlignment="Left"
+                    Command="{Binding $parent[UserControl].((vm:MachinesViewModel)DataContext).ToggleAdvancedCommand}"
+                    Content="{Binding $parent[UserControl].((vm:MachinesViewModel)DataContext).AdvancedLabel}" />
+            <Button Grid.Column="1" Classes="Ghost" HorizontalAlignment="Left" IsVisible="{Binding IsRemote}"
+                    Command="{Binding $parent[UserControl].((vm:MachinesViewModel)DataContext).ToggleBorrowedTunnelCommand}"
+                    Content="{Binding $parent[UserControl].((vm:MachinesViewModel)DataContext).BorrowedTunnelLabel}" />
+            <Button Grid.Column="3" Classes="Primary" Content="保存"
+                    Command="{Binding $parent[UserControl].((vm:MachinesViewModel)DataContext).SaveCommand}" />
+          </Grid>
 
-          <Expander Header="本机借用此机器的代理通道" IsVisible="{Binding IsRemote}">
-            <StackPanel Spacing="8">
-              <TextBlock Classes="Tertiary" TextWrapping="Wrap"
-                         Text="仅保存通道定义，不选择本机借用出口，也不修改 SSH ProxyCommand 或远端 Host 出口。请到设置 → 网络选择、清除或独立验证借用机器。" />
-              <CheckBox Name="TunnelEnabled" Content="配置出口通道" IsChecked="{Binding OutboundTunnelEnabled, Mode=TwoWay}" />
-              <Grid ColumnDefinitions="120,*" RowDefinitions="Auto,Auto,Auto" RowSpacing="8" IsEnabled="{Binding OutboundTunnelEnabled}">
-                <TextBlock Classes="Label" Text="模式" />
-                <ComboBox Name="TunnelMode" Grid.Column="1" ItemsSource="{x:Static vm:MachineEditorViewModel.OutboundTunnelModes}"
-                          SelectedItem="{Binding OutboundTunnelMode, Mode=TwoWay}" />
-                <TextBlock Grid.Row="1" Classes="Label" Text="目标代理端点" />
-                <TextBox Name="TunnelProxyUrl" Grid.Row="1" Grid.Column="1" Text="{Binding OutboundTunnelProxyUrl, Mode=TwoWay}"
-                         PlaceholderText="http://proxy:3128 或 socks5://proxy:1080" />
-                <TextBlock Grid.Row="2" Classes="Label" Text="本地端口" />
-                <TextBox Name="TunnelLocalPort" Grid.Row="2" Grid.Column="1" Text="{Binding OutboundTunnelLocalPort, Mode=TwoWay}"
-                         PlaceholderText="留空自动分配；仅 localForward 使用" />
-              </Grid>
-            </StackPanel>
-          </Expander>
-          <Button Classes="Primary" Content="保存" HorizontalAlignment="Left"
-                  Command="{Binding $parent[UserControl].((vm:MachinesViewModel)DataContext).SaveCommand}" />
+          <StackPanel Spacing="8" IsVisible="{Binding $parent[UserControl].((vm:MachinesViewModel)DataContext).ShowAdvanced}">
+            <Grid ColumnDefinitions="140,*" IsVisible="{Binding IsSshLike}">
+              <TextBlock Classes="Label" Text="ProxyCommand" />
+              <StackPanel Grid.Column="1" Spacing="6">
+                <TextBox Name="SshProxy" Text="{Binding Proxy, Mode=TwoWay}"
+                         PlaceholderText="可选，如 ssh -W %h:%p jump" />
+              </StackPanel>
+            </Grid>
+            <Grid ColumnDefinitions="140,*">
+              <TextBlock Classes="Label" Text="harness home" />
+              <TextBox Grid.Column="1" Text="{Binding HarnessHome, Mode=TwoWay}" PlaceholderText="SSH：留空 = 远端默认（~/.dsh）；本机条目必填" />
+            </Grid>
+            <Grid ColumnDefinitions="140,*" IsVisible="{Binding IsRemote}">
+              <TextBlock Classes="Label" Text="额外 ssh 选项" VerticalAlignment="Top" />
+              <TextBox Grid.Column="1" Text="{Binding SshOptions, Mode=TwoWay}" AcceptsReturn="True" MinHeight="60"
+                       PlaceholderText="每行一个 Key=Value；Iroh 不允许覆盖 ProxyCommand" FontFamily="{DynamicResource Font.Mono}" />
+            </Grid>
+            <Grid ColumnDefinitions="140,*" IsVisible="{Binding IsRemote}">
+              <TextBlock Classes="Label" Text="Relay URLs" VerticalAlignment="Top" />
+              <TextBox Grid.Column="1" Text="{Binding RelayUrls, Mode=TwoWay}" AcceptsReturn="True" MinHeight="60"
+                       PlaceholderText="每行一个 http(s) URL；留空使用默认 relay；普通 SSH 中用于首次引导" FontFamily="{DynamicResource Font.Mono}" />
+            </Grid>
+          </StackPanel>
+
+          <StackPanel Spacing="8" IsVisible="{Binding $parent[UserControl].((vm:MachinesViewModel)DataContext).ShowBorrowedTunnel}">
+            <TextBlock Classes="Tertiary" TextWrapping="Wrap"
+                       Text="仅保存通道定义，不选择本机借用出口，也不修改 SSH ProxyCommand 或远端 Host 出口。请到设置 → 网络选择、清除或独立验证借用机器。" />
+            <CheckBox Name="TunnelEnabled" Content="配置出口通道" IsChecked="{Binding OutboundTunnelEnabled, Mode=TwoWay}" />
+            <Grid ColumnDefinitions="120,*" RowDefinitions="Auto,Auto,Auto" RowSpacing="8" IsEnabled="{Binding OutboundTunnelEnabled}">
+              <TextBlock Classes="Label" Text="模式" />
+              <ComboBox Name="TunnelMode" Grid.Column="1" ItemsSource="{x:Static vm:MachineEditorViewModel.OutboundTunnelModes}"
+                        SelectedItem="{Binding OutboundTunnelMode, Mode=TwoWay}" />
+              <TextBlock Grid.Row="1" Classes="Label" Text="目标代理端点" />
+              <TextBox Name="TunnelProxyUrl" Grid.Row="1" Grid.Column="1" Text="{Binding OutboundTunnelProxyUrl, Mode=TwoWay}"
+                       PlaceholderText="http://proxy:3128 或 socks5://proxy:1080" />
+              <TextBlock Grid.Row="2" Classes="Label" Text="本地端口" />
+              <TextBox Name="TunnelLocalPort" Grid.Row="2" Grid.Column="1" Text="{Binding OutboundTunnelLocalPort, Mode=TwoWay}"
+                       PlaceholderText="留空自动分配；仅 localForward 使用" />
+            </Grid>
+          </StackPanel>
         </StackPanel>
 
         <Border Background="{DynamicResource Brush.Bg.Inset}" CornerRadius="{DynamicResource CornerRadius.Control}" Padding="12">
@@ -291,6 +297,7 @@
               </Button.IsVisible>
             </Button>
             <Button Classes="Ghost" Content="运行诊断" Command="{Binding RunDoctorCommand}" IsEnabled="{Binding !Busy}" />
+            <Button Classes="Ghost" Content="重连" Command="{Binding ReconnectCommand}" IsEnabled="{Binding !Busy}" ToolTip.Tip="停在上限之后放行一轮重连" />
             <Button Classes="Ghost" Content="取消操作" Command="{Binding CancelOperationCommand}" IsEnabled="{Binding Busy}" />
           </WrapPanel>
           <Border Background="{DynamicResource Brush.Bg.Inset}" CornerRadius="{DynamicResource CornerRadius.Control}" Padding="8"

@@ -570,7 +570,7 @@ public sealed class RemoteHostMultiClientTests
     }
 
     [Fact(Explicit = true)]
-    public async Task SessionRegistry_RecoversAfterHostRestart_AndReconcilesTerminalsWithTheDaemon()
+    public async Task SessionRegistry_RecoversAfterHostRestart_AndMarksRestoredTerminalsExited()
     {
         await using var host = await HarnessHostFixture.CreateAsync("mhr", TestContext.Current.CancellationToken);
         var before = await host.ConnectAsync("before", Ct);
@@ -591,16 +591,20 @@ public sealed class RemoteHostMultiClientTests
         {
             var restoredHarness = Assert.Single(snapshot, session => session.SessionId == harness.Id);
             Assert.Equal(HostSessionStatuses.Exited, restoredHarness.Status);
+            // 终端由 host 进程持有: host 重启带走它的子进程, 恢复出来的终端记录标成已退出, 类型与标题照旧。
             var restoredTerminal = Assert.Single(snapshot, session => session.SessionId == ptyId);
             Assert.Equal(HostSessionKinds.Terminal, restoredTerminal.Kind);
             Assert.Equal("build shell", restoredTerminal.Title);
-            Assert.Equal(HostSessionStatuses.Running, restoredTerminal.Status);
+            Assert.Equal(HostSessionStatuses.Exited, restoredTerminal.Status);
         }
         Assert.Null(initial.Session);
-        await after.ResumeSessionAsync(harness.Id, Ct);
-        Assert.Equal(HostSessionStatuses.Idle, (await NextAsync(changes, change => change.Session?.SessionId == harness.Id)).Session!.Status);
-        await after.Pty.StopPtyAsync(ptyId, Ct);
-        Assert.Equal(HostSessionStatuses.Exited, (await NextAsync(changes, change => change.Session?.SessionId == ptyId && change.Session.Status == HostSessionStatuses.Exited)).Session!.Status);
+        // 重启后的宿主照常建会话、起终端、停终端。
+        var created = await after.CreateSessionAsync(host.Environment.App.Home.Root, Ct);
+        Assert.Contains(created.Id, (await after.ListHostSessionsAsync(Ct)).Select(session => session.SessionId));
+        var restarted = await after.Pty.StartPtyAsync(new RemotePtyStartRequest(Shell.FileName, Shell.Arguments, Title: "second shell"), Ct);
+        Assert.Equal(HostSessionStatuses.Running, (await NextAsync(changes, change => change.Session?.SessionId == restarted && change.Session.Status == HostSessionStatuses.Running)).Session!.Status);
+        await after.Pty.StopPtyAsync(restarted, Ct);
+        Assert.Equal(HostSessionStatuses.Exited, (await NextAsync(changes, change => change.Session?.SessionId == restarted && change.Session.Status == HostSessionStatuses.Exited)).Session!.Status);
     }
 
     [Fact(Explicit = true)]

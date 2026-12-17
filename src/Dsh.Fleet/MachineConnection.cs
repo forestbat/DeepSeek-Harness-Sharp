@@ -25,10 +25,16 @@ public sealed class MachineConnection : IWorkspaceMachine
     /** 是否正停在上限之后: 只有这时才接受"重新开始一轮"。 */
     private volatile bool _parked;
     private TaskCompletionSource<HostLease> _connected = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private string? _commandPath;
     private Task? _loop;
-    private bool _forceRedeploy;
     private bool _autoRedeployUsed;
+    /** 远端登录 shell 的方言: 第一次成功连接后定下来, 之后重连直接用。 */
+    private RemoteDialect? _remoteDialect;
+    /** 到点的那一刻正在做什么: 建连超时要在报错里指出阶段。 */
+    private string _phase = "";
+
+    /** 一次尝试里最多部署一轮: 部署完仍然缺 dsharp/协议不符, 就把它当作失败计入重连。 */
+    private const int MaxDeployRounds = 1;
+
 
     public MachineConnection(MachineSpec machine, FleetOptions options)
     {
@@ -95,13 +101,6 @@ public sealed class MachineConnection : IWorkspaceMachine
     }
 
     public void Start() => _loop ??= RunAsync(_lifetime.Token);
-
-    /** 连续失败触顶后重新开始重连(重置计数与退避), 由用户显式触发。 */
-    public Task RetryAsync()
-    {
-        RequestReconnect();
-        return Task.CompletedTask;
-    }
 
     /** 放行一轮重连: 只有确实停在上限之后才有效, 因此后台轮询不会把上限顶穿。 */
     public void RequestReconnect()
@@ -203,13 +202,13 @@ public sealed class MachineConnection : IWorkspaceMachine
         {
             // A reconnect keeps showing why the previous link dropped until the new attempt settles.
             SetState(everConnected ? MachineConnectionState.Reconnecting : MachineConnectionState.Connecting, everConnected ? Detail : null);
-            var link = await TryOpenAsync(cancellationToken).ConfigureAwait(false);
-            if (link is null)
+            var served = await AttemptAsync(cancellationToken).ConfigureAwait(false);
+            if (served is null)
                 failures++;
             else
             {
                 // 只有报错或心跳超时才算失败: 用户/LLM 随时可能断开, 正常结束不该消耗重连次数。
-                failures = await ServeAsync(link, cancellationToken).ConfigureAwait(false) ? failures + 1 : 0;
+                failures = served.Value ? failures + 1 : 0;
                 everConnected |= State == MachineConnectionState.Connected;
             }
 
@@ -219,18 +218,20 @@ public sealed class MachineConnection : IWorkspaceMachine
                 break;
             if (_options.ReconnectMaxAttempts > 0 && failures >= _options.ReconnectMaxAttempts)
             {
-                // 连续失败触顶: 停在离线状态等用户显式重试, 不再无限重连。
+                // 连续失败触顶: 停下密集重连, 只留"用户动作"与"低频探测"两条回来的路。
                 // 先置标志再公告状态: 看到"已停止重试"的调用方那一刻就应该能放行下一轮。
                 _parked = true;
                 SetState(MachineConnectionState.Offline, $"连续 {failures} 次重连失败，已停止重试（{Detail}）");
+                _options.Log?.Warn("%s", $"machine {Machine.Name}: parked after {failures} consecutive failures; probe every {_options.ReconnectProbeInterval}");
                 try
                 {
-                    await _retry.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    await WaitForNextRoundAsync(cancellationToken).ConfigureAwait(false);
                 }
                 finally
                 {
                     _parked = false;
                 }
+                _options.Log?.Info("%s", $"machine {Machine.Name}: starting another reconnect round");
                 failures = 0;
                 continue;
             }
@@ -241,90 +242,107 @@ public sealed class MachineConnection : IWorkspaceMachine
         SetState(MachineConnectionState.Offline, Detail);
     }
 
-    private async Task<HostLink?> TryOpenAsync(CancellationToken cancellationToken)
+    /** 触顶后等两条之一: 用户放行一轮, 或低频探测到点; 探测间隔配 0 时只有用户能唤醒。 */
+    private async Task WaitForNextRoundAsync(CancellationToken cancellationToken)
     {
+        var probe = _options.ReconnectProbeInterval;
+        if (probe <= TimeSpan.Zero)
+        {
+            await _retry.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+        using var round = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var retry = _retry.WaitAsync(round.Token);
+        var timer = Task.Delay(probe, round.Token);
+        await Task.WhenAny(retry, timer).ConfigureAwait(false);
+        // 让输掉的那一边退出等待: 用户先放行时不留一个到点就重复触发一轮的计时器。
+        await round.CancelAsync().ConfigureAwait(false);
         try
         {
-            if (Machine.IsLocal)
-                return await HostLink.OpenLocalAsync(Machine, _options, cancellationToken).ConfigureAwait(false);
-            if (Machine.IsShare)
-            {
-                var shareCommandPath = await ResolveCommandPathAsync(cancellationToken).ConfigureAwait(false);
-                return await HostLink.OpenShareAsync(Machine, shareCommandPath, _options, cancellationToken).ConfigureAwait(false);
-            }
-            var commandPath = await ResolveCommandPathAsync(cancellationToken).ConfigureAwait(false);
-            return await HostLink.OpenSshAsync(Machine, commandPath, _options, cancellationToken).ConfigureAwait(false);
+            await Task.WhenAll(retry, timer).ConfigureAwait(false);
         }
-        catch (HostProtocolMismatchException error)
+        catch (OperationCanceledException)
         {
-            _commandPath = null;
-            if (error.RemoteIsNewer)
+        }
+    }
+
+    /** 一次尝试: 一个 Connect 预算包住 ssh 认证、握手、host.info 与初始投影; 就绪之后由连接自身的 token 接续。 */
+    private async Task<bool?> AttemptAsync(CancellationToken cancellationToken)
+    {
+        for (var round = 0; round <= MaxDeployRounds; round++)
+        {
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            budget.CancelAfter(_options.Timeout);
+            try
+            {
+                var link = await OpenLinkAsync(budget.Token).ConfigureAwait(false);
+                _remoteDialect = link.Dialect ?? _remoteDialect;
+                return await ServeAsync(link, budget.Token, cancellationToken).ConfigureAwait(false);
+            }
+            catch (RemoteDsharpMissingException error) when (_options.Deploy.AutoDeploy && round < MaxDeployRounds)
+            {
+                if (!await DeployAsync(error.Message, force: false, cancellationToken).ConfigureAwait(false))
+                    return null;
+            }
+            catch (HostProtocolMismatchException error) when (error.RemoteIsNewer)
             {
                 SetState(MachineConnectionState.Offline, $"客户端协议 v{error.LocalVersion} 过旧，远端为 v{error.RemoteVersion}；请升级本机 dsharp");
                 return null;
             }
-            if (_options.Deploy.AutoDeploy && !_autoRedeployUsed)
+            catch (HostProtocolMismatchException error) when (_options.Deploy.AutoDeploy && !_autoRedeployUsed && round < MaxDeployRounds)
             {
                 _autoRedeployUsed = true;
-                return await RedeployAndOpenAsync(cancellationToken).ConfigureAwait(false);
+                if (!await DeployAsync(error.Message, force: true, cancellationToken).ConfigureAwait(false))
+                    return null;
             }
-            SetState(MachineConnectionState.Offline, error.Message);
-            return null;
+            // A cancelled attempt can also fail with its own error: an ssh killed by the cancellation exits with 255, which surfaced from DisposeAsync.
+            catch (Exception error) when (error is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                SetState(MachineConnectionState.Offline, FailureDetail(error, budget.Token, cancellationToken));
+                return null;
+            }
         }
-        // A cancelled attempt can also fail with its own error: an ssh killed by the cancellation exits with 255, which surfaced from DisposeAsync.
-        catch (Exception error) when (error is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-        {
-            // The deployed path may be stale (removed or replaced); resolve it again on the next attempt.
-            _commandPath = null;
-            SetState(MachineConnectionState.Offline, error.Message);
-            return null;
-        }
+        return null;
     }
 
-    private async Task<HostLink?> RedeployAndOpenAsync(CancellationToken cancellationToken)
+    private Task<HostLink> OpenLinkAsync(CancellationToken cancellationToken)
+    {
+        _phase = "启动 ssh 并完成握手";
+        return Machine.IsLocal
+            ? HostLink.OpenLocalAsync(Machine, _options, cancellationToken)
+            : Machine.IsShare
+                ? HostLink.OpenShareAsync(Machine, null, _options, cancellationToken, _remoteDialect)
+                : HostLink.OpenSshAsync(Machine, null, _options, cancellationToken, _remoteDialect);
+    }
+
+    /** 部署不受 Connect 预算约束: 下载可能很久, 用户能在状态里看到每一步。 */
+    private async Task<bool> DeployAsync(string reason, bool force, CancellationToken cancellationToken)
     {
         try
         {
-            _forceRedeploy = true;
-            var commandPath = await ResolveCommandPathAsync(cancellationToken).ConfigureAwait(false);
-            return await HostLink.OpenSshAsync(Machine, commandPath, _options, cancellationToken).ConfigureAwait(false);
+            SetState(MachineConnectionState.Deploying, force ? "协议不兼容，正在重新部署…" : "远端缺少 dsharp，正在部署…");
+            var installer = new RemoteDsharpInstaller(new SshTransport(Machine, _options.SshTransportAdapter, _options.Timeout), _options.SshTransportAdapter, _options.Timeout);
+            await installer.EnsureAsync(_options.Deploy, step => SetState(MachineConnectionState.Deploying, step), cancellationToken,
+                _options.ArchiveFactory, force, _options.LocalProxy, _options.LocalHome).ConfigureAwait(false);
+            _options.Log?.Info("%s", $"machine {Machine.Name}: deployed dsharp for {reason}");
+            return true;
         }
         catch (Exception error) when (error is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             SetState(MachineConnectionState.Offline, error.Message);
-            return null;
+            return false;
         }
     }
 
-    /** The remote dsharp to run: deploy or upgrade it when automatic deployment is on, otherwise use whatever the probe finds (null falls back to PATH or the remote directory). */
-    private async Task<string?> ResolveCommandPathAsync(CancellationToken cancellationToken)
-    {
-        if (_commandPath is not null)
-            return _commandPath;
-        if (_options.Deploy.AutoDeploy)
-        {
-            var force = _forceRedeploy;
-            _forceRedeploy = false;
-            SetState(MachineConnectionState.Deploying, force ? "协议不兼容，正在重新部署…" : null);
-            var deployed = await new RemoteDsharpInstaller(new SshTransport(Machine, _options.SshTransportAdapter), _options.SshTransportAdapter).EnsureAsync(
-                _options.Deploy, step => SetState(MachineConnectionState.Deploying, step), cancellationToken, _options.ArchiveFactory, force,
-                localProxy: _options.LocalProxy, localHome: _options.LocalHome).ConfigureAwait(false);
-            return _commandPath = deployed.CommandPath;
-        }
-
-        try
-        {
-            return _commandPath = (await new RemoteDsharpInstaller(new SshTransport(Machine, _options.SshTransportAdapter), _options.SshTransportAdapter).InspectAsync(cancellationToken).ConfigureAwait(false)).CommandPath;
-        }
-        catch (NotSupportedException)
-        {
-            return null;
-        }
-    }
+    /** 建连预算到点就报出卡在哪一段; 其它失败照原样报。 */
+    private string FailureDetail(Exception error, CancellationToken budgetToken, CancellationToken cancellationToken)
+        => budgetToken.IsCancellationRequested && !cancellationToken.IsCancellationRequested
+            ? $"连接超时：{_phase} 超过 {_options.Timeout.TotalSeconds:0}s"
+            : error.Message;
 
     /** Publishes the lease only after all provided domains supplied their initial authoritative projection. */
     /** 返回 true 表示这次连接以报错或心跳超时结束, 应计入连续失败; 正常断开返回 false。 */
-    private async Task<bool> ServeAsync(HostLink link, CancellationToken cancellationToken)
+    private async Task<bool> ServeAsync(HostLink link, CancellationToken budgetToken, CancellationToken cancellationToken)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -333,25 +351,30 @@ public sealed class MachineConnection : IWorkspaceMachine
         var heartbeatsLost = false;
         try
         {
-            Info = await link.Client.InfoAsync(lifetime.Token).ConfigureAwait(false);
+            var opened = Stopwatch.StartNew();
+            _phase = "等待 host.info";
+            Info = await link.Client.InfoAsync(budgetToken).ConfigureAwait(false);
             Hello = link.Client.Hello;
             var projections = StartPumps(link, lifetime.Token);
             pumps = projections.Pumps;
             var ended = Task.WhenAny(pumps);
-            if (await Task.WhenAny(projections.Ready, ended).WaitAsync(lifetime.Token).ConfigureAwait(false) == ended)
+            _phase = "等待初始投影";
+            if (await Task.WhenAny(projections.Ready, ended).WaitAsync(budgetToken).ConfigureAwait(false) == ended)
             {
                 await (await ended.ConfigureAwait(false)).ConfigureAwait(false);
                 throw new IOException("host connection ended before its initial projection");
             }
             await projections.Ready.ConfigureAwait(false);
             Publish(new HostLease(link.Client, lifetime.Token, closed.Task), link.Process);
+            _options.Log?.Info("%s", $"machine {Machine.Name}: ready in {opened.ElapsedMilliseconds} ms (host {Info?.HostVersion} {Info?.Platform})");
             await (await ended.ConfigureAwait(false)).ConfigureAwait(false);
             heartbeatsLost = projections.Watch.IsCompletedSuccessfully && projections.Watch.Result;
             Detail = heartbeatsLost ? "host stopped answering heartbeats" : "connection lost";
+            _options.Log?.Warn("%s", $"machine {Machine.Name}: link ended ({Detail})");
         }
         catch (Exception error) when (!cancellationToken.IsCancellationRequested)
         {
-            Detail = error.Message;
+            Detail = FailureDetail(error, budgetToken, cancellationToken);
             failed = true;
         }
         finally
@@ -415,22 +438,39 @@ public sealed class MachineConnection : IWorkspaceMachine
         }
     }
 
-    /** Returns when the ssh process exits, a heartbeat ping fails, or the client is shutting down. */
-    /** 返回 true 表示心跳探测失败(超时或报错), 这是需要计入连续失败的断线原因。 */
+    /**
+     * Returns when the ssh process exits, the host keeps missing heartbeats, or the client is shutting down.
+     * 返回 true 表示连续心跳探测都失败(超时或报错), 这是需要计入连续失败的断线原因。
+     */
     private async Task<bool> WatchAsync(HostLink link, CancellationToken cancellationToken)
     {
         var exited = link.Exited;
+        var limit = Math.Max(1, _options.HeartbeatFailureLimit);
+        var missed = 0;
         while (!cancellationToken.IsCancellationRequested)
         {
             var tick = Task.Delay(_options.HeartbeatInterval, cancellationToken);
             if (await Task.WhenAny(tick, exited).ConfigureAwait(false) == exited || tick.IsCanceled)
                 return false;
-            if (!await PingAsync(link.Client, cancellationToken).ConfigureAwait(false))
+            var started = Stopwatch.StartNew();
+            if (await PingAsync(link.Client, cancellationToken).ConfigureAwait(false))
+            {
+                if (missed > 0)
+                    _options.Log?.Info("%s", $"machine {Machine.Name}: heartbeat back after {missed} miss(es) in {started.ElapsedMilliseconds} ms");
+                else if (started.Elapsed >= _options.HeartbeatTimeout / 2)
+                    _options.Log?.Info("%s", $"machine {Machine.Name}: slow heartbeat {started.ElapsedMilliseconds} ms");
+                missed = 0;
+                continue;
+            }
+            missed++;
+            _options.Log?.Warn("%s", $"machine {Machine.Name}: heartbeat {missed}/{limit} failed after {started.ElapsedMilliseconds} ms");
+            if (missed >= limit)
                 return true;
         }
         return false;
     }
 
+    /** 单次心跳只判"这一次有没有回话"; 连续多少次算断链由 WatchAsync 按 HeartbeatFailureLimit 决定。 */
     private async Task<bool> PingAsync(RemoteHostClient client, CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -482,8 +522,11 @@ public sealed class MachineConnection : IWorkspaceMachine
 
     private void SetState(MachineConnectionState state, string? detail)
     {
+        var previous = State;
         State = state;
         Detail = detail;
+        if (previous != state)
+            _options.Log?.Info("%s", $"machine {Machine.Name}: {previous} -> {state}{(detail is null ? "" : $" ({detail})")}");
         StateChanged?.Invoke(this);
     }
 

@@ -421,6 +421,9 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
             Editor = value.IsImplicit ? null : MachineEditorViewModel.From(value.Spec, IrohAvailable, IrohExecutable, WslAvailable);
         else
             Editor = null;
+        // 换了机器就收起两个折叠区: 展开状态跟着表单走, 不该从上一台机器带过来。
+        ShowAdvanced = value?.Spec.IsLocal == true;
+        ShowBorrowedTunnel = false;
         if (Editor is { IsSsh: true } editor && WslAvailable)
             PopulateWslDistros(editor);
         RefreshFromFleet();
@@ -534,6 +537,7 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
         if (connection.State != MachineConnectionState.Connected || connection.Info is not { } info)
             throw new IOException($"{spec.Name}（{spec.Target}）连接失败: {connection.Detail}");
         Log($"{spec.Name}: host {info.HostVersion}，平台 {info.Platform}，harness home {info.HomeRoot}，{connection.SessionCount} 个会话");
+        Report($"{spec.Name} 连接正常");
     });
 
     /** 手动部署(或升级)远端 dsharp, 按表单里的部署设置(可以尚未保存)逐步输出进度。 */
@@ -546,6 +550,7 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
         Log(result.AlreadyPresent
             ? $"{spec.Name}: {result.CommandPath} 已是 {HostProtocol.ReleaseVersion} 或更新的版本（勾选“强制重新部署”可覆盖）"
             : $"{spec.Name}: 已部署 {HostProtocol.ReleaseVersion} 到 {result.CommandPath}");
+        Report($"{spec.Name} 部署完成");
     });
 
     /** 经当前普通 SSH 配置启用目标端 iroh, 实测隧道可用后才保存转换后的清单。 */
@@ -565,15 +570,29 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
         });
     }
 
+    /** 诊断结果按到达顺序逐条显示: 卡住的一步只影响它自己, 别的结论已经先出来了。 */
     [RelayCommand]
     private Task RunDoctorAsync() => RunOperationAsync(async (spec, cancellationToken) =>
     {
-        var checks = await administration.DiagnoseAsync(spec, cancellationToken);
-        DoctorChecks.Clear();
-        foreach (var check in checks)
-            DoctorChecks.Add(new DoctorCheckRow(check));
+        OnUi(DoctorChecks.Clear);
+        var checks = await administration.DiagnoseAsync(spec, cancellationToken, check => OnUi(() => DoctorChecks.Add(new DoctorCheckRow(check))));
         Log($"{spec.Name}: 诊断完成，{checks.Count(check => check.Outcome == DoctorOutcome.Failed)} 项失败");
+        Report($"{spec.Name} 诊断完成");
     });
+
+    /** 连续失败触顶停在离线之后, 显式放行一轮重连; 常驻连接自己在下一轮就会接着连。 */
+    [RelayCommand]
+    private void Reconnect()
+    {
+        var name = Editor?.ToSpec().Name ?? Selected?.Name;
+        if (name is null || _fleet?.Find(name) is not { } connection)
+        {
+            Report("这台机器没有常驻连接（先保存机器清单并让它开始连接）", isError: true);
+            return;
+        }
+        connection.RequestReconnect();
+        Report($"{name}: 已放行一轮重连");
+    }
 
     [RelayCommand]
     private void CancelOperation() => _operation?.Cancel();
@@ -596,6 +615,8 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
         };
         if (Editor.IsSsh && WslAvailable)
             PopulateWslDistros(Editor);
+        ShowAdvanced = false;
+        ShowBorrowedTunnel = false;
     }
 
     [RelayCommand]
@@ -655,6 +676,25 @@ public sealed partial class MachinesViewModel(IWorkspaceServices services) : Ope
     });
 
     private MachineRowViewModel? RowOf(string name) => Machines.FirstOrDefault(row => row.Name == name);
+
+    /** 表单的两个折叠区: 收起时它们的标题与"保存"共用一行, 展开后内容各自向下铺开。 */
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(AdvancedLabel))]
+    private bool _showAdvanced;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(BorrowedTunnelLabel))]
+    private bool _showBorrowedTunnel;
+
+    public string AdvancedLabel => ShowAdvanced ? "高级选项 ▾" : "高级选项 ▸";
+
+    public string BorrowedTunnelLabel => ShowBorrowedTunnel ? "本机借用此机器的代理通道 ▾" : "本机借用此机器的代理通道 ▸";
+
+    [RelayCommand]
+    private void ToggleAdvanced() => ShowAdvanced = !ShowAdvanced;
+
+    [RelayCommand]
+    private void ToggleBorrowedTunnel() => ShowBorrowedTunnel = !ShowBorrowedTunnel;
 
     private void Log(string line) => OnUi(() => OperationLog.Add(line));
 

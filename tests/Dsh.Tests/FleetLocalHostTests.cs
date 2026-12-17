@@ -277,9 +277,13 @@ public sealed class FleetLocalHostTests(ITestOutputHelper output)
             await WaitForTextAsync(transcript, "fleet-42");
 
             // 尺寸要真的传到宿主里的那个 PTY: 让 shell 自己报一次, 比读内部状态更接近用户看到的结果。
-            session.Resize(rows: 31, columns: 91);
-            await session.WriteAsync(Encoding.UTF8.GetBytes("stty size\r"), Ct);
-            await WaitForTextAsync(transcript, "31 91");
+            // Windows 的 cmd 没有 stty, 这一段用 POSIX shell 验。
+            if (!OperatingSystem.IsWindows())
+            {
+                session.Resize(rows: 31, columns: 91);
+                await session.WriteAsync(Encoding.UTF8.GetBytes("stty size\r"), Ct);
+                await WaitForTextAsync(transcript, "31 91");
+            }
             await session.WriteAsync(new[] { ConsoleTunnel.DetachKey }, Ct);
             // ConPTY can tear down with the CLI's last line still unrendered, so a clean exit of the CLI also counts as having detached.
             await FleetConnectionTests.WaitForAsync(() => TranscriptContains(transcript, "detached from") || session.Status != PtySessionStatus.Running);

@@ -36,6 +36,10 @@ public interface IWorkspaceMachine : IAsyncDisposable
     event Action<IWorkspaceMachine>? PendingChanged;
     event Action<IWorkspaceMachine, RemoteNotificationChange?>? NotificationsChanged;
     void Start();
+
+    /** 连续失败触顶停在离线之后, 由用户显式放行一轮重连; 没停在上限、或正在重试时无效果。 */
+    void RequestReconnect();
+
     Task WaitSettledAsync(CancellationToken cancellationToken);
     Task<WorkspaceHostLease> WaitConnectedAsync(CancellationToken cancellationToken);
     IAsyncEnumerable<RemoteSessionEvent> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken);
@@ -89,7 +93,8 @@ public interface IMachineAdministration
     Task<MachineConnectionTest> TestConnectionAsync(MachineSpec machine, CancellationToken cancellationToken);
     Task<WorkspaceDeployment> DeployAsync(MachineSpec machine, DeploySettings deploy, bool force, Action<string> progress, CancellationToken cancellationToken);
     Task<MachineSpec> EnableIrohAsync(MachineSpec machine, DeploySettings deploy, Action<MachineSpec> persist, Action<string> progress, CancellationToken cancellationToken);
-    Task<IReadOnlyList<DoctorCheck>> DiagnoseAsync(MachineSpec machine, CancellationToken cancellationToken);
+    /** Runs the checks one by one; progress receives each check as soon as it is known. */
+    Task<IReadOnlyList<DoctorCheck>> DiagnoseAsync(MachineSpec machine, CancellationToken cancellationToken, Action<DoctorCheck>? progress = null);
 }
 
 public interface IWorkspaceProxyProbe
