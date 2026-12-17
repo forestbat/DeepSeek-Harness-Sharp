@@ -1971,6 +1971,58 @@ public sealed class ChannelsAndAutomationTests
         Assert.Null(failCtx.Get<ToolRuntime>(ToolRuntime.ServiceName, false)?.Get(ChannelTools.ChannelBindTool));
     }
 
+    [Fact]
+    public async Task SecretBoundaries_IgnoreMetadataPlaintext_SeparateInboundVsOutboundHasSecret_AndUseAgentSpawnHint()
+    {
+        using var home = new TempHome();
+        using var harness = new V050AgentRuntimeHarness(home.Root);
+        var callerHandle = await harness.Agents.Create(new CreateAgentOptions(SessionId.Create("sec-main")), Ct);
+        using var callerOwnership = callerHandle.Dispose;
+        var agent = await CreateSuspendedAgentAsync(harness, "Bound Agent", "bound-agent");
+
+        await using var router = new ExternalChannelRouter(harness.Ctx);
+        router.SetSecret("outbound-only-ref:signSecret", "dt-outbound-only");
+        router.Bind(new ChannelBinding("out-only", "dingtalk", "conv_out", agent.AgentId, SecretRef: "outbound-only-ref"));
+        router.Bind(new ChannelBinding(
+            "meta-ignored",
+            "feishu",
+            "oc_meta",
+            agent.AgentId,
+            Metadata: new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["secret"] = "plaintext-secret",
+                ["signSecret"] = "plaintext-sign",
+                ["encryptKey"] = "plaintext-aes",
+            }));
+
+        var outboundBinding = Assert.Single(router.ListBindings(), b => b.BindingId == "out-only");
+        Assert.False(router.HasSecret(outboundBinding));
+        Assert.True(router.HasOutboundSecret(outboundBinding));
+
+        var metaBinding = Assert.Single(router.ListBindings(), b => b.BindingId == "meta-ignored");
+        Assert.False(router.HasSecret(metaBinding));
+        Assert.Null(router.ResolveSecret(metaBinding));
+
+        using var reg = ChannelTools.Apply(harness.Ctx, router);
+        var listResult = await harness.Tools.Execute(new ToolExecutionInput
+        {
+            CallId = ToolCallId.Create("list-sec"),
+            Name = ChannelTools.ChannelBindTool,
+            Arguments = JsonDocument.Parse("""{"action":"list"}""").RootElement,
+            Agent = callerHandle.Agent,
+            Signal = Ct,
+        });
+        var listed = Assert.IsType<ToolExecutionResult.Success>(listResult);
+        var listedOut = listed.Value.GetProperty("bindings").EnumerateArray().Single(item => item.GetProperty("bindingId").GetString() == "out-only");
+        Assert.False(listedOut.GetProperty("hasSecret").GetBoolean());
+        Assert.True(listedOut.GetProperty("hasOutboundSecret").GetBoolean());
+
+        var missingErr = Assert.Throws<ArgumentException>(() =>
+            router.Bind(new ChannelBinding("bad-agent", "slack", "C1", AgentId.Create("missing-agent"))));
+        Assert.Contains("agent_spawn", missingErr.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("persistent_agent_spawn", missingErr.Message, StringComparison.Ordinal);
+    }
+
     private sealed class ThrowingWebhookAdapter : IWebhookInboundAdapter
     {
         public IReadOnlyList<string> Routes => ["/webhooks/boom"];

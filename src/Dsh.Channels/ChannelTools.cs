@@ -109,6 +109,7 @@ public static class ChannelTools
                 ["targetAgentId"] = binding.TargetAgentId.Value,
                 ["outboundUrl"] = binding.OutboundUrl,
                 ["hasSecret"] = router.HasSecret(binding),
+                ["hasOutboundSecret"] = router.HasOutboundSecret(binding),
                 ["enabled"] = binding.Enabled,
             });
         }

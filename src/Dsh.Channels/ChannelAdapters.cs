@@ -994,13 +994,9 @@ public sealed class FeishuChannelAdapter(ExternalChannelRouter router, Func<Http
         => ExtractToken(root) is not { Length: > 0 } token || ChannelAdapterSupport.FixedTimeEqualsUtf8(secret, token);
 
     private string? ResolveEncryptKey(ChannelBinding binding)
-    {
-        if (binding.Metadata is not null && binding.Metadata.TryGetValue("encryptKey", out var metaKey) && !string.IsNullOrEmpty(metaKey))
-            return metaKey;
-        return string.IsNullOrWhiteSpace(binding.SecretRef)
+        => string.IsNullOrWhiteSpace(binding.SecretRef)
             ? null
             : router.ResolveSecretByRef($"{binding.SecretRef}:encryptKey");
-    }
 
     private async Task<WebhookHandleResult> ProcessVerifiedPayloadAsync(
         ChannelBinding binding,
@@ -1449,11 +1445,9 @@ public sealed class WeComChannelAdapter(ExternalChannelRouter router, Func<HttpC
     }
 
     private string? ResolveOptionalSecret(ChannelBinding binding, string key)
-    {
-        if (binding.Metadata is not null && binding.Metadata.TryGetValue(key, out var metaVal) && !string.IsNullOrEmpty(metaVal))
-            return metaVal;
-        return string.IsNullOrWhiteSpace(binding.SecretRef) ? null : router.ResolveSecretByRef($"{binding.SecretRef}:{key}");
-    }
+        => string.IsNullOrWhiteSpace(binding.SecretRef)
+            ? null
+            : router.ResolveSecretByRef($"{binding.SecretRef}:{key}");
 
     private async Task<WebhookHandleResult> HandleXmlInboundAsync(
         IReadOnlyDictionary<string, string> headers,

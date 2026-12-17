@@ -17,24 +17,22 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IAs
     private const int MaxPendingReplies = 4096;
     private const long PendingReplyTtlMs = 3_600_000;
     private const int MaxOutboundReplyAttempts = 2;
-    private const string InlineSecretPrefix = "inline:";
-    private static readonly string[] ScopedSecretSuffixes =
+    private static readonly string[] InboundScopedSecretSuffixes =
     [
-        ":botToken",
-        ":webhookKey",
-        ":signSecret",
         ":encryptKey",
         ":encodingAesKey",
         ":receiveId",
     ];
-    private static readonly string[] ScopedBindingSecretKeys =
+    private static readonly string[] OutboundScopedSecretSuffixes =
     [
-        "secret",
-        "encryptKey",
-        "signSecret",
-        "botToken",
-        "webhookKey",
-        "encodingAesKey",
+        ":botToken",
+        ":webhookKey",
+        ":signSecret",
+    ];
+    private static readonly string[] ScopedSecretSuffixes =
+    [
+        .. InboundScopedSecretSuffixes,
+        .. OutboundScopedSecretSuffixes,
     ];
     private static readonly TimeSpan OutboundHttpTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan OutboundRetryDelay = TimeSpan.FromMilliseconds(250);
@@ -143,25 +141,32 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IAs
     public bool HasSecret(ChannelBinding binding)
     {
         ArgumentNullException.ThrowIfNull(binding);
-        if (!string.IsNullOrWhiteSpace(binding.SecretRef))
+        if (string.IsNullOrWhiteSpace(binding.SecretRef))
+            return false;
+        lock (_stateLock)
+            return HasStoredRefOrScopedSecretLocked(binding.SecretRef, InboundScopedSecretSuffixes);
+    }
+
+    internal bool HasOutboundSecret(ChannelBinding binding)
+    {
+        ArgumentNullException.ThrowIfNull(binding);
+        lock (_stateLock)
         {
-            if (binding.SecretRef.StartsWith(InlineSecretPrefix, StringComparison.Ordinal))
-                return binding.SecretRef.Length > InlineSecretPrefix.Length;
-            lock (_stateLock)
+            if (!string.IsNullOrWhiteSpace(binding.SecretRef)
+                && HasStoredRefOrScopedSecretLocked(binding.SecretRef, [.. OutboundScopedSecretSuffixes]))
             {
-                if (HasStoredRefOrScopedSecretLocked(binding.SecretRef))
-                    return true;
+                return true;
             }
-        }
-        if (binding.Metadata is not null)
-        {
-            foreach (var key in ScopedBindingSecretKeys)
+            foreach (var suffix in OutboundScopedSecretSuffixes)
             {
-                if (binding.Metadata.TryGetValue(key, out var inline) && !string.IsNullOrEmpty(inline))
+                if ((_secrets.TryGetValue($"{binding.BindingId}{suffix}", out var byBinding) && !string.IsNullOrEmpty(byBinding))
+                    || (_secrets.TryGetValue($"{binding.AdapterKind}{suffix}", out var byAdapter) && !string.IsNullOrEmpty(byAdapter)))
+                {
                     return true;
+                }
             }
+            return _secrets.TryGetValue(binding.AdapterKind, out var adapterSecret) && !string.IsNullOrEmpty(adapterSecret);
         }
-        return false;
     }
 
     private static bool IsScopedSecretKey(string key)
@@ -174,11 +179,11 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IAs
         return false;
     }
 
-    private bool HasStoredRefOrScopedSecretLocked(string secretRef)
+    private bool HasStoredRefOrScopedSecretLocked(string secretRef, IReadOnlyList<string> suffixes)
     {
         if (_secrets.TryGetValue(secretRef, out var stored) && !string.IsNullOrEmpty(stored))
             return true;
-        foreach (var suffix in ScopedSecretSuffixes)
+        foreach (var suffix in suffixes)
         {
             if (_secrets.TryGetValue($"{secretRef}{suffix}", out var scoped) && !string.IsNullOrEmpty(scoped))
                 return true;
@@ -187,18 +192,7 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IAs
     }
 
     public string? ResolveSecret(ChannelBinding binding)
-    {
-        if (!string.IsNullOrWhiteSpace(binding.SecretRef))
-        {
-            if (ResolveSecretByRef(binding.SecretRef) is { } stored)
-                return stored;
-            if (binding.SecretRef.StartsWith(InlineSecretPrefix, StringComparison.Ordinal))
-                return binding.SecretRef[InlineSecretPrefix.Length..];
-        }
-        if (binding.Metadata is not null && binding.Metadata.TryGetValue("secret", out var inline) && !string.IsNullOrEmpty(inline))
-            return inline;
-        return null;
-    }
+        => ResolveSecretByRef(binding.SecretRef);
 
     internal string? ResolveSecretByRef(string? secretRef)
     {
@@ -224,9 +218,6 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IAs
 
     private string? ResolveAdapterSecret(ChannelBinding binding, string adapterKind, string keyName)
     {
-        if (binding.Metadata is not null && binding.Metadata.TryGetValue(keyName, out var metaVal) && !string.IsNullOrEmpty(metaVal))
-            return metaVal;
-
         lock (_stateLock)
         {
             if (!string.IsNullOrWhiteSpace(binding.SecretRef)
@@ -966,7 +957,7 @@ public sealed class ExternalChannelRouter : Service, IExternalChannelRouter, IAs
             return;
         }
         throw new ArgumentException(
-            $"Target agent '{agentId.Value}' is not registered; create the persistent agent first (for example with persistent_agent_spawn or /agents) before binding a channel or trigger.");
+            $"Target agent '{agentId.Value}' is not registered; create the persistent agent first (for example with agent_spawn) before binding a channel or trigger.");
     }
 
     private static AgentDeliveryResult? ValidateInboundRoute(ChannelBinding? binding, string envelopeId)
