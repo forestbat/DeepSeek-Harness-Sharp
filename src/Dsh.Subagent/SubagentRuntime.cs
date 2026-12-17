@@ -1,8 +1,9 @@
-using Dsh.Runtime;
+using Dsh.Agent;
 using Dsh.Core;
 using Dsh.Llm;
+using Dsh.Runtime;
+using Dsh.Runtime.Events;
 using Dsh.Sdk;
-using Dsh.Agent;
 
 namespace Dsh.Subagent;
 
@@ -75,9 +76,18 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
             return _liveRuns.GetValueOrDefault(id)?.LocalAgent;
     }
 
-    /** 控制面：中断存活的直系子 agent（任意档位）。未知或非直系 id 返回 false。 */
+    /** 控制面：中断存活的直系子 agent（任意档位或远端）。未知或非直系 id 返回 false。 */
     public bool CancelChild(SessionId parentId, SessionId childId)
     {
+        ISubagentRun? run;
+        lock (_sync)
+            run = _liveRuns.GetValueOrDefault(childId);
+        var unwrapped = run is ObservedRun observed ? observed.Inner : run;
+        if (unwrapped is RemoteSubagentRun remote && remote.ParentId == parentId)
+        {
+            remote.Cancel();
+            return true;
+        }
         if (GetLiveChild(parentId, childId) is not { } child)
             return false;
         child.Cancel(new AgentCancelCause.User());
@@ -93,15 +103,51 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         {
             run = _liveRuns.GetValueOrDefault(childId);
             child = run?.LocalAgent;
-            if (child is null || child.Session.Header.ParentSession != parentId)
-                return false;
         }
+        var unwrapped = run is ObservedRun observed ? observed.Inner : run;
+        if (unwrapped is RemoteSubagentRun remote && remote.ParentId == parentId && !remote.Result.IsCompleted)
+        {
+            _ = remote.SendSteerAsync(PlainText(content));
+            return true;
+        }
+        if (child is null || child.Session.Header.ParentSession != parentId)
+            return false;
         if (run!.Result.IsCompleted)
             return false;
         // 换挡规则：注入是写操作，无头子代先升档（入 SessionStore，从此持久化与 UI 可见）；中断不算写操作，不升档。
         AttachChild(parentId, childId);
         child.Steer(MessageFactory.CreateUserMessage(content));
         return true;
+    }
+
+    /** 跨 agent 投递消息：仅支持直系子代或直接父会话。 */
+    public async Task<bool> SendMessageAsync(
+        IAgent sender,
+        string target,
+        string? childId,
+        IReadOnlyList<ContentBlock> content,
+        AgentMessageIntent intent = AgentMessageIntent.Task,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.Equals(target, "child", StringComparison.Ordinal))
+        {
+            if (string.IsNullOrWhiteSpace(childId))
+                throw new SubagentException("send_message with target \"child\" requires childId", SubagentErrorCodes.NoProvider);
+            if (!InjectChild(sender.Id, SessionId.Create(childId), content))
+            {
+                throw new SubagentException(
+                    $"child subagent \"{childId}\" is not live (already finished or unknown)",
+                    SubagentErrorCodes.ContinuationUnavailable);
+            }
+            return true;
+        }
+
+        if (string.Equals(target, "parent", StringComparison.Ordinal))
+            return await SendToParentAsync(sender, content, intent, cancellationToken).ConfigureAwait(false);
+
+        throw new SubagentException(
+            $"send_message supports only \"child\" or \"parent\" targets (got \"{target}\"; use agent_message for persistent agents)",
+            SubagentErrorCodes.NoProvider);
     }
 
     /** 升档：把纯内存的无头子会话接入 SessionStore（Announce 触发持久化全量回填）。已在店内的子代为 no-op。 */
@@ -116,15 +162,6 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         return true;
     }
 
-    private IAgent? GetLiveChild(SessionId parentId, SessionId childId)
-    {
-        lock (_sync)
-        {
-            var child = _liveRuns.GetValueOrDefault(childId)?.LocalAgent;
-            return child is not null && child.Session.Header.ParentSession == parentId ? child : null;
-        }
-    }
-
     public async Task<ISubagentRun> StartAsync(string name, SubagentStartRequest request)
     {
         var provider = ExpectProvider(name);
@@ -134,7 +171,142 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
             AssertObjectSchema(schema);
         var resolved = new ResolvedSubagentStartRequest(
             request, SubagentDescriptorPayload.OneShot(name, request.Label));
-        return ObserveRun(name, request.Parent, await provider.StartAsync(resolved));
+        return ObserveRun(name, request.Parent, await provider.StartAsync(resolved).ConfigureAwait(false));
+    }
+
+    public Task<ISubagentRun> StartAsync(
+        string name,
+        SubagentStartRequest request,
+        string? targetId,
+        AgentBackendKind? backend = null)
+    {
+        if (AgentTargetResolver.IsLocalTarget(targetId, backend))
+            return StartAsync(name, request);
+
+        if (GetProvider(name) is { InheritsParentContext: true })
+        {
+            throw new SubagentException(
+                "remote subagent execution does not support forked parent context",
+                SubagentErrorCodes.UnsupportedCapability);
+        }
+        DelegationDepth.AssertSubagentMaxDepth(request.MaxDepth);
+        var childDepth = DelegationDepth.ResolveChildDepth(request.Parent, request.MaxDepth);
+        if (request.ToolFilter is not null)
+        {
+            throw new SubagentException(
+                "remote subagent execution does not support toolFilter",
+                SubagentErrorCodes.UnsupportedCapability);
+        }
+        if (request.OutputSchema is not null)
+        {
+            throw new SubagentException(
+                "remote subagent execution does not support structured output (outputSchema)",
+                SubagentErrorCodes.UnsupportedCapability);
+        }
+        ValidateRemoteAgentOptions(targetId, backend, request.AgentOptions, request.Persona);
+        var router = Ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName, false)
+            ?? throw new SubagentException(
+                "remote subagent execution requires the agentExecutionRouter service",
+                SubagentErrorCodes.NoProvider);
+        var remote = new RemoteSubagentRun(router, request, targetId, backend, childDepth);
+        return Task.FromResult(ObserveRun(name, request.Parent, remote));
+    }
+
+    private static void ValidateRemoteAgentOptions(
+        string? targetId,
+        AgentBackendKind? backend,
+        AgentOptions? options,
+        string? persona)
+    {
+        var effectiveBackend = AgentTargetResolver.InferBackendKind(targetId, backend);
+        if (!AgentTargetResolver.AllowsModelOverride(targetId, backend, persona) && AgentTargetResolver.HasExplicitModelOptions(options))
+        {
+            var scope = effectiveBackend == AgentBackendKind.Fleet
+                ? $"Fleet external preset \"{persona}\""
+                : $"{effectiveBackend} subagent execution";
+            throw new SubagentException(
+                $"{scope} does not support explicit model options",
+                SubagentErrorCodes.UnsupportedCapability);
+        }
+        if (effectiveBackend == AgentBackendKind.A2a && persona is { Length: > 0 })
+        {
+            throw new SubagentException(
+                "A2A subagent execution does not support agent presets (persona)",
+                SubagentErrorCodes.UnsupportedCapability);
+        }
+        if (effectiveBackend == AgentBackendKind.Fleet && options?.MaxTokens is not null)
+        {
+            throw new SubagentException(
+                "Fleet subagent execution does not support overriding maxTokens",
+                SubagentErrorCodes.UnsupportedCapability);
+        }
+    }
+
+    private async Task<bool> SendToParentAsync(
+        IAgent sender,
+        IReadOnlyList<ContentBlock> content,
+        AgentMessageIntent intent,
+        CancellationToken cancellationToken)
+    {
+        var parentSessionId = sender.Session.Header.ParentSession
+            ?? throw new SubagentException("current session has no parent session", SubagentErrorCodes.ContinuationUnavailable);
+        var agents = Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false);
+        var parentAgent = agents?.Get(parentSessionId);
+        var bus = Ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false);
+        var text = PlainText(content);
+
+        if (bus is not null)
+        {
+            var trust = AgentEnvelopeFactory.ResolveAgentTrust(AgentTurnAttribution.Current);
+            var targetAgentId = parentAgent?.AgentId ?? AgentId.FromSession(parentSessionId);
+            var envelope = AgentEnvelopeFactory.Create(
+                targetAgentId,
+                AgentEnvelopeFactory.PrincipalForAgent(sender, useSubagentLabel: true),
+                trust,
+                intent,
+                text,
+                targetSessionId: parentSessionId,
+                envelopePrefix: "subagent-parent",
+                downgradeControl: true);
+            var delivery = await bus.SendAsync(envelope, cancellationToken).ConfigureAwait(false);
+            if (delivery.Status == AgentDeliveryStatus.Rejected)
+            {
+                throw new SubagentException(
+                    delivery.Reason ?? "message to parent was rejected",
+                    SubagentErrorCodes.ContinuationUnavailable);
+            }
+            return true;
+        }
+
+        if (parentAgent is null)
+        {
+            throw new SubagentException(
+                $"parent session \"{parentSessionId}\" is not live",
+                SubagentErrorCodes.ContinuationUnavailable);
+        }
+        DeliverDirect(parentAgent, content, intent);
+        return true;
+    }
+
+    private static void DeliverDirect(IAgent target, IReadOnlyList<ContentBlock> content, AgentMessageIntent intent)
+    {
+        var message = MessageFactory.CreateUserMessage(content);
+        if (intent == AgentMessageIntent.Steer)
+            target.Steer(message);
+        else
+            target.Followup(message);
+    }
+
+    private static string PlainText(IReadOnlyList<ContentBlock> content)
+        => string.Concat(content.OfType<TextBlock>().Select(block => block.Text));
+
+    private IAgent? GetLiveChild(SessionId parentId, SessionId childId)
+    {
+        lock (_sync)
+        {
+            var child = _liveRuns.GetValueOrDefault(childId)?.LocalAgent;
+            return child is not null && child.Session.Header.ParentSession == parentId ? child : null;
+        }
     }
 
     private ISubagentProvider ExpectProvider(string name)
@@ -177,13 +349,11 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
     {
         var info = new SubagentRunInfo(Guid.NewGuid().ToString(), providerName, run.Id, run.LocalAgent is not null);
         var observed = new ObservedRun(run, this, parent.Id);
-        if (run.LocalAgent is { } local)
-            Track(local.Id, observed);
+        Track(run.Id, observed);
         Ctx.Events.Emit(DshScope.ScopeTarget(Ctx, parent.ScopeKey), new SubagentStartNotification(info));
         // 全局广播"树变了": 宿主据此推给客户端, 界面不用轮询就能看到新子代理。
         Ctx.Events.Emit(new SubagentTreeChangedNotification(parent.Id, run.Id, Live: true));
         // Callers await the observed result, so the end notification is out before the delegating tool returns.
-        // CI: the parent finished its turn while the end notification was still queued behind the same result.
         observed.Result = ObserveEndAsync(info, run, parent.ScopeKey);
         return observed;
     }
@@ -193,7 +363,7 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         SubagentResult result;
         try
         {
-            result = await run.Result;
+            result = await run.Result.ConfigureAwait(false);
         }
         catch
         {
@@ -247,8 +417,126 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
             return _childScopes.Contains(scope);
     }
 
+    private sealed class RemoteSubagentRun : ISubagentRun
+    {
+        private static readonly TimeSpan RemoteExecutionWaitTimeout = TimeSpan.FromMinutes(30);
+        private readonly RemoteAgentExecutionSession _session;
+
+        public RemoteSubagentRun(
+            IAgentExecutionRouter router,
+            SubagentStartRequest request,
+            string? targetId,
+            AgentBackendKind? backend,
+            int childDepth)
+        {
+            ParentId = request.Parent.Id;
+            Id = SessionId.Create($"remote-{Guid.NewGuid():N}");
+            _session = new RemoteAgentExecutionSession(
+                router,
+                request.Signal,
+                bindParentSignal: !request.Background,
+                cancelOnDispose: false);
+            Result = DriveAsync(request, targetId, backend, childDepth);
+        }
+
+        public SessionId ParentId { get; }
+        public SessionId Id { get; }
+        public IAgent? LocalAgent => null;
+        public Task<SubagentResult> Result { get; }
+
+        public void Cancel() => _session.Cancel();
+
+        public Task SendSteerAsync(string message) => _session.SendSteerAsync(message);
+
+        public Task DisposeAsync() => _session.DisposeAsync().AsTask();
+
+        private async Task<SubagentResult> DriveAsync(
+            SubagentStartRequest request,
+            string? targetId,
+            AgentBackendKind? backend,
+            int childDepth)
+        {
+            try
+            {
+                var dispatch = new AgentDispatchRequest(
+                    TargetId: string.IsNullOrWhiteSpace(targetId) ? null : targetId,
+                    PreferredBackend: backend,
+                    Prompt: PlainText(request.Prompt),
+                    Cwd: request.Parent.Session.WorkingDirectory,
+                    Name: request.Label,
+                    WaitForCompletion: false,
+                    Sender: new MessagePrincipal(
+                        PrincipalKind.Agent,
+                        request.Parent.AgentId.Value,
+                        request.Parent.Id.Value),
+                    AgentPreset: request.Persona,
+                    DelegationDepth: childDepth,
+                    EnforceDelegationDepth: request.MaxDepth is not null,
+                    AgentOptions: request.AgentOptions);
+                var snapshot = await _session.DispatchAndWaitAsync(dispatch, RemoteExecutionWaitTimeout).ConfigureAwait(false);
+                return ToSubagentResult(snapshot);
+            }
+            catch (OperationCanceledException) when (_session.IsCancellationRequested)
+            {
+                return new SubagentResult
+                {
+                    Output = [],
+                    StopReason = SubagentStopReason.Aborted,
+                };
+            }
+            catch (Exception error)
+            {
+                return new SubagentResult
+                {
+                    Output = [],
+                    StopReason = SubagentStopReason.Error,
+                    Diagnostic = error.Message,
+                };
+            }
+        }
+
+        private static SubagentResult ToSubagentResult(AgentExecutionSnapshot snapshot)
+        {
+            if (!snapshot.Completed)
+            {
+                return new SubagentResult
+                {
+                    Output = [],
+                    StopReason = SubagentStopReason.Error,
+                    Diagnostic = "remote agent did not complete",
+                };
+            }
+            if (snapshot.Outcome == AgentExecutionOutcome.Cancelled)
+            {
+                return new SubagentResult
+                {
+                    Output = [],
+                    StopReason = SubagentStopReason.Aborted,
+                    Diagnostic = snapshot.Error,
+                };
+            }
+            if (snapshot.Outcome == AgentExecutionOutcome.Failed || snapshot.Error is { Length: > 0 })
+            {
+                return new SubagentResult
+                {
+                    Output = snapshot.Output is { Length: > 0 } partial ? [new TextBlock(partial)] : [],
+                    StopReason = SubagentStopReason.Error,
+                    Diagnostic = snapshot.Error ?? "remote agent failed",
+                };
+            }
+            var text = snapshot.Output ?? "";
+            return new SubagentResult
+            {
+                Output = text.Length > 0 ? [new TextBlock(text)] : [],
+                StopReason = SubagentStopReason.Completed,
+            };
+        }
+    }
+
     private sealed class ObservedRun(ISubagentRun inner, SubagentRuntime owner, SessionId parentId) : ISubagentRun
     {
+        internal ISubagentRun Inner => inner;
+
         public SessionId Id => inner.Id;
 
         public IAgent? LocalAgent => inner.LocalAgent;
@@ -260,17 +548,15 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         {
             try
             {
-                await inner.DisposeAsync();
+                await inner.DisposeAsync().ConfigureAwait(false);
             }
             finally
             {
+                owner.Untrack(inner.Id);
                 if (inner.LocalAgent is { } agent)
-                {
-                    owner.Untrack(agent.Id);
                     owner.ForgetChildScope(agent.ScopeKey);
-                    // 收尾也要广播: 不推的话界面上的绿点要等到下一次轮询才会灭。
-                    owner.Ctx.Events.Emit(new SubagentTreeChangedNotification(parentId, agent.Id, Live: false));
-                }
+                // 收尾也要广播: 不推的话界面上的绿点要等到下一次轮询才会灭。
+                owner.Ctx.Events.Emit(new SubagentTreeChangedNotification(parentId, inner.Id, Live: false));
             }
         }
     }

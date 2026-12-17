@@ -183,6 +183,7 @@ internal sealed class V050AgentRuntimeHarness : IDisposable
     public JsonOfflineMailboxStore MailboxStore { get; }
     public PersistentAgentManager Manager { get; }
     public AgentMessageBus Bus { get; }
+    public AgentExecutionRouter Router { get; }
     public string WorkspaceDir { get; }
 
     public V050AgentRuntimeHarness(
@@ -230,6 +231,7 @@ internal sealed class V050AgentRuntimeHarness : IDisposable
         _disposables.Add(Manager);
         Bus = new AgentMessageBus(Ctx);
         _disposables.Add(Bus);
+        Router = new AgentExecutionRouter(Ctx);
         _disposables.Add(AgentCoordinationTools.Register(Ctx));
 
         if (llmBaseUrl is not null)

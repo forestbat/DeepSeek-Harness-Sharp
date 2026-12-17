@@ -87,6 +87,8 @@ public static class AgentCoordinationTools
             {
                 ["agentId"] = AgentToolSchema.Prop("string"),
                 ["sessionId"] = AgentToolSchema.Prop("string"),
+                ["backendKind"] = AgentToolSchema.Prop("string"),
+                ["targetId"] = AgentToolSchema.Prop("string"),
                 ["state"] = AgentToolSchema.Prop("string"),
                 ["summary"] = AgentToolSchema.Prop("string"),
                 ["completed"] = AgentToolSchema.Prop("boolean"),
@@ -99,23 +101,30 @@ public static class AgentCoordinationTools
             "agentId", "state", "completed")),
         Execute = async (args, exec) =>
         {
-            var manager = ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName)
+            if (HasNonEmptyArg(args, "target_id") || HasNonEmptyArg(args, "backend"))
+                throw new ArgumentException("agent_spawn only supports local persistent agents; use machine_* for remote hosts or subagent for remote targets.");
+            _ = ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName)
                 ?? throw new InvalidOperationException("agent_spawn requires the persistentAgents service");
             var rawAgentId = AgentToolSchema.OptionalString(args, "agent_id");
-            var agentId = rawAgentId is { Length: > 0 } ? AgentId.Create(rawAgentId) : (AgentId?)null;
-            var name = AgentToolSchema.OptionalString(args, "name") ?? rawAgentId ?? $"agent-{Guid.NewGuid():N}"[..14];
-            var registration = new AgentProfileRegistration(
-                name,
-                AgentId: agentId,
+            var request = new AgentDispatchRequest(
+                TargetId: LocalAgentExecutionBackend.LocalTargetId,
+                PreferredBackend: AgentBackendKind.Local,
+                Prompt: AgentToolSchema.OptionalString(args, "prompt"),
                 Cwd: AgentToolSchema.OptionalString(args, "cwd"),
+                Name: AgentToolSchema.OptionalString(args, "name"),
+                AgentId: rawAgentId is { Length: > 0 } ? AgentId.Create(rawAgentId) : null,
+                WaitForCompletion: AgentToolSchema.BoolOr(args, "wait_for_completion", false),
+                Sender: SenderFrom(exec.Agent),
                 AgentPreset: AgentToolSchema.OptionalString(args, "agent_preset"));
-            var snapshot = await manager.SpawnAsync(
-                registration,
-                prompt: AgentToolSchema.OptionalString(args, "prompt"),
-                waitForCompletion: AgentToolSchema.BoolOr(args, "wait_for_completion", false),
-                sender: SenderFrom(exec.Agent),
-                cancellationToken: exec.Signal).ConfigureAwait(false);
-            return JsonSerializer.SerializeToElement(snapshot, DshAgentJsonContext.Default.AgentExecutionSnapshot);
+            var router = ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName, false);
+            var handle = router is not null
+                ? await router.DispatchAsync(request, exec.Signal).ConfigureAwait(false)
+                : await new LocalAgentExecutionBackend(ctx).DispatchAsync(request, exec.Signal).ConfigureAwait(false);
+            await using (handle.ConfigureAwait(false))
+            {
+                var snapshot = await handle.GetStatusAsync(exec.Signal).ConfigureAwait(false);
+                return JsonSerializer.SerializeToElement(snapshot, DshAgentJsonContext.Default.AgentExecutionSnapshot);
+            }
         },
     };
 
@@ -311,6 +320,11 @@ public static class AgentCoordinationTools
         },
     };
 
+    private static bool HasNonEmptyArg(JsonElement args, string name)
+        => args.ValueKind == JsonValueKind.Object
+            && args.TryGetProperty(name, out var prop)
+            && prop.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined)
+            && (prop.ValueKind != JsonValueKind.String || !string.IsNullOrWhiteSpace(prop.GetString()));
     private static IReadOnlyList<AgentRuntimeEventKind>? ParseKinds(JsonElement args)
     {
         if (args.ValueKind != JsonValueKind.Object || !args.TryGetProperty("kinds", out var element) || element.ValueKind != JsonValueKind.Array)
