@@ -2,19 +2,22 @@ using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Net;
 using System.Text;
+using Dsh.Boot;
 using Dsh.Transport;
 
 namespace Dsh.Fleet;
 
 /** OpenSSH authentication, command capture, stdio channels and uploads; no deployment decisions. */
-public sealed class SshTransport(MachineSpec machine, ISshTransportAdapter? adapter = null) : IRemoteMachineTransport
+public sealed class SshTransport(MachineSpec machine, ISshTransportAdapter? adapter = null, TimeSpan? connectTimeout = null) : IRemoteMachineTransport
 {
+    private readonly TimeSpan _connectTimeout = connectTimeout ?? TimeSpan.FromSeconds(FleetSettings.DefaultTimeoutSeconds);
+
     public MachineSpec Machine => machine;
 
     internal SshCommandChannel OpenCommand(string command)
     {
         RequirePassword(machine);
-        var startInfo = BuildSshStartInfo(machine, out var askPass, adapter: adapter);
+        var startInfo = BuildSshStartInfo(machine, out var askPass, adapter: adapter, connectTimeout: _connectTimeout);
         startInfo.ArgumentList.Add(command);
         try
         {
@@ -31,11 +34,11 @@ public sealed class SshTransport(MachineSpec machine, ISshTransportAdapter? adap
         }
     }
 
-    internal static (ProcessStartInfo StartInfo, string? AskPass, string AuthenticationMarker) CreateProxyStart(MachineSpec machine, DnsEndPoint endpoint, int? localPort = null, ISshTransportAdapter? adapter = null)
+    internal static (ProcessStartInfo StartInfo, string? AskPass, string AuthenticationMarker) CreateProxyStart(MachineSpec machine, DnsEndPoint endpoint, int? localPort = null, ISshTransportAdapter? adapter = null, TimeSpan? connectTimeout = null)
     {
         RequirePassword(machine);
         var marker = $"dsh-ssh-auth-{Guid.NewGuid():N}";
-        var startInfo = BuildSshStartInfo(machine, out var askPass, marker, localPort is not null, adapter);
+        var startInfo = BuildSshStartInfo(machine, out var askPass, marker, localPort is not null, adapter, connectTimeout);
         var host = endpoint.Host.Contains(':') && !endpoint.Host.StartsWith('[') ? $"[{endpoint.Host}]" : endpoint.Host;
         if (localPort is { } port)
         {
@@ -88,24 +91,34 @@ public sealed class SshTransport(MachineSpec machine, ISshTransportAdapter? adap
     }
 
     /** 在远端执行一条命令并返回 stdout(不启动 harness); 非 0 退出抛异常(含 stderr)。 */
-    public async Task<string> RunAsync(string command, CancellationToken cancellationToken)
+    public async Task<string> RunAsync(string command, CancellationToken cancellationToken, TimeSpan? timeout = null)
     {
-        var result = await CaptureAsync(command, cancellationToken).ConfigureAwait(false);
+        var result = await CaptureAsync(command, cancellationToken, timeout).ConfigureAwait(false);
         return result.ExitCode == 0
             ? result.StdOut
             : throw new IOException($"{machine.Target} 远端命令失败: {result.FailureDetail}");
     }
 
     /** 在远端执行一条命令, 原样返回退出码与 stdout/stderr(不抛异常), 供需要区分“ssh 失败”与“命令失败”的调用方使用。 */
-    public async Task<RemoteProcessResult> CaptureAsync(string command, CancellationToken cancellationToken)
+    public async Task<RemoteProcessResult> CaptureAsync(string command, CancellationToken cancellationToken, TimeSpan? timeout = null)
     {
         RequirePassword(machine);
-        var startInfo = BuildSshStartInfo(machine, out var askPass, adapter: adapter);
+        var startInfo = BuildSshStartInfo(machine, out var askPass, adapter: adapter, connectTimeout: _connectTimeout);
         startInfo.ArgumentList.Add(command);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (timeout is { } limit)
+            deadline.CancelAfter(limit);
         try
         {
-            var result = await CaptureProcessAsync(startInfo, cancellationToken).ConfigureAwait(false);
+            var result = await CaptureProcessAsync(startInfo, deadline.Token).ConfigureAwait(false);
             return result with { TransportFailed = result.ExitCode == 255 };
+        }
+        catch (OperationCanceledException) when (timeout is { } exceeded && !cancellationToken.IsCancellationRequested)
+        {
+            var shown = command.Split('\n')[0].Trim();
+            if (shown.Length > 60)
+                shown = $"{shown[..60]}…";
+            throw new TimeoutException($"{machine.Target} 远端命令 {exceeded.TotalSeconds:F0}s 内没有结束: {shown}");
         }
         finally
         {
@@ -118,7 +131,7 @@ public sealed class SshTransport(MachineSpec machine, ISshTransportAdapter? adap
     public string CommandLine(string remoteCommand)
     {
         Collection<string> arguments = [];
-        AddCommonOptions(arguments, machine, adapter);
+        AddCommonOptions(arguments, machine, adapter, _connectTimeout);
         var line = new StringBuilder($"ssh -p {machine.Port}");
         foreach (var argument in arguments)
             line.Append($" {Quote(argument)}");
@@ -131,7 +144,7 @@ public sealed class SshTransport(MachineSpec machine, ISshTransportAdapter? adap
     {
         var workspace = machine;
         RequirePassword(workspace);
-        var startInfo = BuildScpStartInfo(workspace, out var askPass, adapter);
+        var startInfo = BuildScpStartInfo(workspace, out var askPass, adapter, _connectTimeout);
         startInfo.ArgumentList.Add(localPath);
         startInfo.ArgumentList.Add($"{workspace.User}@{workspace.ConnectionHost}:{remotePath}");
         try
@@ -171,7 +184,7 @@ public sealed class SshTransport(MachineSpec machine, ISshTransportAdapter? adap
     }
 
 
-    private static ProcessStartInfo BuildSshStartInfo(MachineSpec workspace, out string? askPass, string? authenticationMarker = null, bool localForward = false, ISshTransportAdapter? adapter = null)
+    private static ProcessStartInfo BuildSshStartInfo(MachineSpec workspace, out string? askPass, string? authenticationMarker = null, bool localForward = false, ISshTransportAdapter? adapter = null, TimeSpan? connectTimeout = null)
     {
         var startInfo = new ProcessStartInfo("ssh")
         {
@@ -218,13 +231,13 @@ public sealed class SshTransport(MachineSpec machine, ISshTransportAdapter? adap
                 arguments.Add("ClearAllForwardings=no");
             }
         }
-        AddCommonOptions(arguments, workspace, adapter);
+        AddCommonOptions(arguments, workspace, adapter, connectTimeout);
         askPass = ApplyAskPass(startInfo, workspace);
         arguments.Add($"{workspace.User}@{workspace.ConnectionHost}");
         return startInfo;
     }
 
-    private static ProcessStartInfo BuildScpStartInfo(MachineSpec workspace, out string? askPass, ISshTransportAdapter? adapter)
+    private static ProcessStartInfo BuildScpStartInfo(MachineSpec workspace, out string? askPass, ISshTransportAdapter? adapter, TimeSpan? connectTimeout = null)
     {
         var startInfo = new ProcessStartInfo("scp")
         {
@@ -238,13 +251,14 @@ public sealed class SshTransport(MachineSpec machine, ISshTransportAdapter? adap
         arguments.Add("-q");
         arguments.Add("-P");
         arguments.Add(workspace.Port.ToString());
-        AddCommonOptions(arguments, workspace, adapter);
+        AddCommonOptions(arguments, workspace, adapter, connectTimeout);
         askPass = ApplyAskPass(startInfo, workspace);
         return startInfo;
     }
 
-    private static void AddCommonOptions(Collection<string> arguments, MachineSpec workspace, ISshTransportAdapter? adapter)
+    private static void AddCommonOptions(Collection<string> arguments, MachineSpec workspace, ISshTransportAdapter? adapter, TimeSpan? connectTimeout = null)
     {
+        var limit = connectTimeout ?? TimeSpan.FromSeconds(FleetSettings.DefaultTimeoutSeconds);
         workspace.ValidateTransportSettings();
         // share 走的还是普通 ssh 通道: 租约身份在握手时体现, 传输层不需要额外 adapter。
         if (workspace.Kind is not (MachineKinds.Local or MachineKinds.Ssh or MachineKinds.Share))
@@ -260,7 +274,7 @@ public sealed class SshTransport(MachineSpec machine, ISshTransportAdapter? adap
         arguments.Add("-o");
         arguments.Add("StrictHostKeyChecking=accept-new");
         arguments.Add("-o");
-        arguments.Add("ConnectTimeout=15");
+        arguments.Add($"ConnectTimeout={limit.TotalSeconds:0}");
         arguments.Add("-o");
         arguments.Add("ServerAliveInterval=15");
         arguments.Add("-o");
