@@ -223,6 +223,7 @@ network:
 - SubAgent 支持 `spawn` 独立上下文/`fork` 继承当前上下文两种派生方法，支持后台运行、模型选择、工具过滤与委派深度等功能或配置。其中 `spawn` 支持通过 `target`（`local`、`fleet:<machine>`、`a2a:<remote>`、`acp:<agent>`）或 `backend`（`Local`、`Fleet`、`A2a`、`Acp`）将任务调度到远端目标；`fork`、`toolFilter` 与结构化输出仅限本机执行，`a2a:` 与 `acp:` 目标不接收模型覆盖参数。
 - 工具：`subagent`、`list_subagent_models`、`send_message`（向直系子代或直系父会话发送消息）、`interrupt_agent`、`list_agents`。
 - 持久 Agent 协作（按需开启：`tools.progressive_disclosure` 下的 `agent_coordination` 组）：提供 `agent_targets`、`agent_spawn`、`agent_wake`、`agent_suspend`、`agent_message`、`agent_subscribe`，用于本机跨会话、定时唤醒与重启恢复的持久 `AgentId`；配置与离线邮箱存储在 `$DSH_HOME/agents/`（默认 `~/.dsh/agents/`）。三者边界明确：`agent_*` 仅负责本机持久 Agent，跨机执行走 `machine_*`，当前会话一次性子代理走 `subagent`。
+- 多方协作房间（`@deepseek-ai/dsh-collab`）：默认关闭，在 `settings.yaml` 设置 `plugins."@deepseek-ai/dsh-collab".enabled: true` 后开启，数据存储在 `$DSH_HOME/collab/`（默认 `~/.dsh/collab/`，可通过 `collabDir` 覆盖）。该插件提供多 Agent 与宿主协作所需的房间持久化存储、角色权限矩阵与 `HostShare` Space 授权基础能力，并在 `collab` 工具组提供 `room_create`、`room_list`、`room_add_agent`、`room_member_set`、`room_post`、`room_read` 与本地 `/room` 命令族及 `@agent` 定向唤醒与回写；人类交互界面与远端用户实时接入依赖跨机 Mesh RPC 通道，单独启用本插件暂不提供跨端实时交互入口。
 - 共享看板：`board_post`、`board_read`、`board_claim`、`board_release`。
 - 看板软行锁：按路径和行区间声明编辑意图，以防其他 SubAgent 乱改，`ttl` 到期自动失效；重叠声明返回冲突，只作 advisory。
 - 大规模编排：使用 `workflow`(Dsh.Workflow) 管理持久工作流，或用 `run_code`(Dsh.Ptc) 通过 C# 批量启动子 Agent；代码调用与原生工具可以在同一会话中组合，无需切换模式。`workflow` 中的 `agent()` 同样支持通过 `target`/`backend` 将子任务分派到 Fleet、A2A 或 ACP 目标。
@@ -354,6 +355,7 @@ scripts:
 
 - **机器 → 机器管理**（`Dsh.Fleet` + `Dsh.RemoteHost`）是本仓库唯一的远端文件、传输、终端、命令执行与代理能力入口，底层使用 `ssh` 或 `ssh-over-iroh`；对端未运行 `sshd` 的环境不在当前支持范围内。
 - **作用域共享授权**（`host_share` / `dsharp host share`）：默认关闭（`host_share.enabled: false`），不额外打开独立传输或自定义端口监听；启用后可在已有 `RemoteHost` 连接（`JsonRpcChannel` + ssh / iroh / loopback）上按 Space 能力位、暴露目录根、`Safety` 黑白名单与即时吊销策略约束远端调用作用域，不新增第二族远端工具。
+- **多方协作房间**（`@deepseek-ai/dsh-collab`）：默认关闭（`plugins."@deepseek-ai/dsh-collab".enabled: false`）；提供房间持久化存储、角色权限矩阵以及基于 `HostShare` Space 的成员授权与即时吊销基础能力，启用后可通过 `room_create` 绑定已有 Space；人类与远端用户的跨端实时协作入口需接入 Mesh RPC 才能生效，单独启用本插件仅提供本地存储与 Agent 侧操作。
 
 ## 各版本新增功能
 
