@@ -782,6 +782,28 @@ plugins:
 #   locale: "zh_CN"
 #   客户端平台
 #   clientPlatform: "web"
+# 外部渠道
+# @deepseek-ai/dsh-channels:
+#   外部渠道绑定、触发器与去重日志目录
+#   channelsDir:
+#   本地 webhook 监听地址
+#   listenHost: "127.0.0.1"
+#   本地 webhook 监听端口
+#   listenPort:
+#   仅支持 http://<host>:<port>（不含路径/查询/TLS，TLS 与路径重写需交由反代完成）
+#   listenPrefix:
+#   非回环监听访问令牌（启用时要求反代注入 Authorization: Bearer 或 X-Webhook-Auth；若同时配置 allowedCidrs，任一满足即放行）
+#   authToken:
+#   非回环监听来源 IP/CIDR 白名单（与 authToken 满足其一即可接入，适合平台回调直连）
+#   allowedCidrs: []
+#   渠道签名/加解密/机器人密钥字典（仅平铺字符串值：<secretRef>、<secretRef>:encryptKey、<secretRef>:signSecret、<adapterKind>:signSecret、<secretRef>:encodingAesKey、<secretRef>:receiveId、<secretRef>:botToken、<bindingId>:botToken、<adapterKind>:botToken、<secretRef>:webhookKey、<bindingId>:webhookKey、<adapterKind>:webhookKey）
+#   secrets: {}
+#   Slack 机器人发送令牌
+#   slackBotToken:
+#   Discord 机器人发送令牌
+#   discordBotToken:
+#   企业微信机器人发送密钥
+#   weComWebhookKey:
 # 快照恢复点
 # @deepseek-ai/dsh-checkpoints:
 #   快照数量上限

@@ -333,6 +333,17 @@ scripts:
 ```
 </details>
 
+### 外部渠道与自动化触发
+
+`@deepseek-ai/dsh-channels` 将外部消息与事件路由到本地持久 Agent，支持 GitHub、Slack、Discord（仅 Ed25519 验签，交互 `type` 2/3/5 返回延迟 ACK `{"type":5}`）、飞书 / Lark、钉钉与企业微信。
+
+- 默认不打开网络监听；仅当 `settings.yaml` 的 `plugins."@deepseek-ai/dsh-channels"` 配置了 `listenPort` 或 `listenPrefix`（仅接受 `http://<host>:<port>`，不可带路径或 `https://`）时才启动本地 webhook HTTP 监听，或在会话中通过 `/channel listener start` 手动启停。
+- 监听非回环地址时必须至少配置 `authToken` 或 `allowedCidrs` 之一；两者同时配置时按“或”放行——请求携带有效的 `Authorization: Bearer` / `X-Webhook-Auth`（反代鉴权头）或来源 IP 命中 `allowedCidrs`（平台回调直连）即可接入，所有已配置的准入条件均未满足时返回 `401` / `403`。所有 `/webhooks/*` 路由同时强制执行各自平台的签名或加解密校验。
+- 入站消息经平台签名或加密校验并按外部消息 ID 去重后，通过 `IAgentMessageBus` 投递并唤醒目标持久 Agent；回合结束后自动将文本回复发回原会话或线程（Slack / Discord 使用 Bot 令牌；飞书与钉钉使用自定义机器人 webhook URL + `sign`，入站钉钉回调返回空 HTTP 200 `text/plain`；企业微信自动附加 `?key=`，不发送无效的 Bearer 头）。
+- `plugins."@deepseek-ai/dsh-channels".secrets` 只接受平铺字符串键值对，不支持嵌套 YAML 映射（非字符串值会记录警告并忽略）。常用键约定：`<secretRef>`（入站验签或 Verification Token，企业微信加密模式用 `<token>:<encodingAesKey>:<receiveId>` 拼接或拆为 `<secretRef>:encodingAesKey` / `<secretRef>:receiveId`）、`<secretRef>:encryptKey`（飞书 AES 加密密钥，可独立于 `<secretRef>` 单独使用）、`<secretRef>:signSecret` / `<adapterKind>:signSecret`（飞书与钉钉出站签名密钥，未设时回退到 `<secretRef>` / `<adapterKind>`）、`<secretRef>:botToken` / `<bindingId>:botToken` / `<adapterKind>:botToken`、`<secretRef>:webhookKey` / `<bindingId>:webhookKey` / `<adapterKind>:webhookKey`。所有密钥仅驻留内存，不作为模型工具参数暴露。
+- 本地 `bindings.json` 中每个绑定的 `metadata` 支持三项进阶字段：`autoReply: "false"` 可关闭回合结束后的自动回发；`trustLevel`（默认 `ExternalAgent`，可选 `DelegatedHuman` 或 `OwnerHuman`）与 `trustedOwnerPrincipalId` 用于在通过平台验签且 `SenderId` 匹配时映射入站信任级别。信任提升字段仅允许管理员在本地 `bindings.json` 配置，不向 `channel_bind` 或 `/channel bind` 暴露，避免模型自行提升外部 webhook 的权限边界。
+- 工具 `channel_bind`、`channel_send`、`trigger_add`、`trigger_list` 归入渐进式披露分组 `channels`（默认隐藏，由 `tool_router` 按需展开），并配套 `/channel` 命令族（`/channel bind <id> <adapter> <channelKey> <agentId> [outboundUrl|-] [secretRef]`）与支持外部 webhook 及 Agent 运行时事件（`turn.completed`、`turn.failed`、`approval.requested`）的自动化触发规则。
+
 ### 其他功能
 
 支持 DeepSeek 账号登陆；
