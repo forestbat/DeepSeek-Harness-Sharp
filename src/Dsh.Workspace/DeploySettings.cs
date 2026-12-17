@@ -68,7 +68,8 @@ public sealed record FleetConfig(
     IReadOnlyList<MachineSpec> Machines,
     DeploySettings Deploy,
     ReconnectSettings? Reconnect = null,
-    SessionToolSettings? SessionTools = null)
+    SessionToolSettings? SessionTools = null,
+    TimeSpan? Timeout = null)
 {
     public static FleetConfig Empty { get; } = new([], new DeploySettings());
 

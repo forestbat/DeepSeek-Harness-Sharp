@@ -1,3 +1,4 @@
+using Dsh.Boot;
 using Dsh.Runtime;
 using Dsh.Workspace;
 
@@ -56,10 +57,8 @@ public sealed record FleetOptions
     /** 连接生命周期日志(状态迁移、断因、心跳延迟、重试次数); 为 null 时不记录。 */
     public Logger? Log { get; init; }
 
-    /** 测试连接的握手与初始投影上限: 主机收了连接却不回话时不能无限等。 */
-    public TimeSpan HandshakeTimeout { get; init; } = TimeSpan.FromSeconds(20);
-
-    public TimeSpan ReadyTimeout { get; init; } = TimeSpan.FromSeconds(30);
+    /** 一次操作的时限: 建连(ssh 认证、握手、host.info、初始投影)与一次性操作(诊断一步、出口探测、远端命令); 由 fleet.timeout_seconds 提供。 */
+    public TimeSpan Timeout { get; init; } = TimeSpan.FromSeconds(FleetSettings.DefaultTimeoutSeconds);
 
     public Func<MachineSpec, CancellationToken, Task>? StartLocalHost { get; init; }
 

@@ -36,7 +36,7 @@ public sealed class HostSessionRegistry : IAsyncDisposable
     /** Raised under the registry lock; handlers only hand the projection off. */
     public event Action<RemoteSessionSummary>? SessionExited;
 
-    /** Host-owned processes exited; surviving daemon PTYs are restored by HostPtySessions reconciliation. */
+    /** 恢复登记表里的记录: 终端进程由 host 持有, 上一次运行留下的终端由 HostPtySessions 一律标成已退出。 */
     public static async Task<HostSessionRegistry> OpenAsync(string storePath, HostPendingDecisions pending, CancellationToken cancellationToken)
     {
         var records = await LoadAsync(storePath, cancellationToken).ConfigureAwait(false);

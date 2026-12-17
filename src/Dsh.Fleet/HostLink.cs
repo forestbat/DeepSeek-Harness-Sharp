@@ -14,10 +14,10 @@ internal sealed class HostLink(RemoteHostClient client, SshHostLauncher.Connecti
     /** How many 100 ms connection attempts a freshly started local host gets to compose its plugins and bind its socket. */
     private const int StartedHostConnectAttempts = 300;
 
-    /** 本地端点可能是残留进程: 握手超过这个时间就当作不可用, 交给重连循环。 */
-    private static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(30);
-
     public RemoteHostClient Client { get; } = client;
+
+    /** 远端登录 shell 的方言; 本机连接没有。 */
+    public RemoteDialect? Dialect => ssh?.Dialect;
 
     public Process? Process => ssh?.Process;
 
@@ -41,14 +41,8 @@ internal sealed class HostLink(RemoteHostClient client, SshHostLauncher.Connecti
         RemoteHostClient connected;
         try
         {
-            // 端口文件可能还指向一个残留对端: TCP 连得上不等于它是宿主, 握手必须有上限。
-            connected = await RemoteHostClient.ConnectAsync(stream, null, options.ClientName, cancellationToken)
-                .WaitAsync(HandshakeTimeout, cancellationToken).ConfigureAwait(false);
-        }
-        catch (TimeoutException error)
-        {
-            await stream.DisposeAsync().ConfigureAwait(false);
-            throw new IOException("the local host did not answer the handshake in time", error);
+            // 端口文件可能还指向一个残留对端: TCP 连得上不等于它是宿主, 调用方的建连预算负责给握手封顶。
+            connected = await RemoteHostClient.ConnectAsync(stream, null, options.ClientName, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException error) when (!cancellationToken.IsCancellationRequested)
         {
@@ -59,10 +53,10 @@ internal sealed class HostLink(RemoteHostClient client, SshHostLauncher.Connecti
         return new HostLink(connected, null);
     }
 
-    public static async Task<HostLink> OpenSshAsync(MachineSpec machine, string? commandPath, FleetOptions options, CancellationToken cancellationToken)
+    public static async Task<HostLink> OpenSshAsync(MachineSpec machine, string? commandPath, FleetOptions options, CancellationToken cancellationToken, RemoteDialect? dialect = null)
     {
         var connection = await SshHostLauncher
-            .ConnectAsync(machine, commandPath, options.ClientName, cancellationToken, options.SshTransportAdapter, handshakeTimeout: options.HandshakeTimeout)
+            .ConnectAsync(machine, commandPath, options.ClientName, cancellationToken, options.SshTransportAdapter, dialect: dialect)
             .ConfigureAwait(false);
         return new HostLink(connection.Client, connection);
     }
@@ -71,12 +65,12 @@ internal sealed class HostLink(RemoteHostClient client, SshHostLauncher.Connecti
      * 以受控身份进入: 传输仍是 ssh/iroh, 握手时带上按 space 签的 hello(首次带邀请 token)。
      * 之后调用的还是同一批 host.* 方法, 作用域(能力位/exposed roots/吊销)由对端的连接作用域执行。
      */
-    public static async Task<HostLink> OpenShareAsync(MachineSpec machine, string? commandPath, FleetOptions options, CancellationToken cancellationToken)
+    public static async Task<HostLink> OpenShareAsync(MachineSpec machine, string? commandPath, FleetOptions options, CancellationToken cancellationToken, RemoteDialect? dialect = null)
     {
         var identity = HostShareIdentity.LoadOrCreate(ShareIdentityDirectory(options.LocalHome?.Root ?? LocalEndpointRoot.Resolve()));
         var auth = HostShareIdentity.SignHelloAuth(identity, machine.ShareSpaceId ?? "", machine.ShareInviteToken);
         var connection = await SshHostLauncher
-            .ConnectAsync(machine, commandPath, options.ClientName, cancellationToken, options.SshTransportAdapter, auth, options.HandshakeTimeout)
+            .ConnectAsync(machine, commandPath, options.ClientName, cancellationToken, options.SshTransportAdapter, auth, dialect)
             .ConfigureAwait(false);
         return new HostLink(connection.Client, connection);
     }
