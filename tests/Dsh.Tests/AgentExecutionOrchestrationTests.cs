@@ -362,6 +362,8 @@ public sealed class AgentExecutionOrchestrationTests
             _ = NotificationsChanged;
         }
 
+        public void RequestReconnect() { }
+
         public Task WaitSettledAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
         public Task<WorkspaceHostLease> WaitConnectedAsync(CancellationToken cancellationToken)
@@ -1151,6 +1153,7 @@ public sealed class AgentExecutionOrchestrationTests
         public event Action<IWorkspaceMachine>? PendingChanged { add { } remove { } }
         public event Action<IWorkspaceMachine, RemoteNotificationChange?>? NotificationsChanged { add { } remove { } }
         public void Start() { }
+        public void RequestReconnect() { }
         public Task WaitSettledAsync(CancellationToken cancellationToken) => Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
         public Task<WorkspaceHostLease> WaitConnectedAsync(CancellationToken cancellationToken)
             => hangWaitConnected
