@@ -505,6 +505,21 @@ public sealed class DatabaseSessionPersistenceTests : IDisposable
             Assert.Contains(warnings, message => message.Contains("io_uring", StringComparison.Ordinal));
     }
 
+    /**
+     * 会话库打开时启用了引擎的 MVCC 被动 checkpoint: 否则 `PRAGMA wal_checkpoint(PASSIVE)` 会被引擎拒绝,
+     * 提交触发的自动 checkpoint 只能走全程阻塞读写的 Truncate。
+     */
+    [Fact]
+    public void PassiveCheckpointFeature_IsEnabledForTheSessionDatabase()
+    {
+        var root = NewRoot();
+        using var store = EventStore.Open(Path.Combine(root, "sessions.db"), EventStoreOptions.Default, warn: _ => { });
+        using var lease = store.RentReader();
+        long? busy = null;
+        lease.Connection.Query("PRAGMA wal_checkpoint(PASSIVE)", null, statement => busy = statement.Int(0));
+        Assert.NotNull(busy);
+    }
+
     [Fact]
     public void ManySessions_EachFlushIsDurable()
     {
