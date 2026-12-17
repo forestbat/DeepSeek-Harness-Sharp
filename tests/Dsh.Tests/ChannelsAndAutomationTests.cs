@@ -1221,6 +1221,9 @@ public sealed class ChannelsAndAutomationTests
         var encResp = await http.PostAsync($"{baseUrl}/webhooks/lark", new StringContent(encPayload, Encoding.UTF8, "application/json"), Ct);
         Assert.Equal(HttpStatusCode.OK, encResp.StatusCode);
         await WaitForAgentEnvelopeAsync(harness, larkAgent, env => env.Body == "encrypted hello");
+        await harness.Agents.GetByAgent(feishuAgent)!.WhenIdle().WaitAsync(Ct);
+        await harness.Agents.GetByAgent(larkAgent)!.WhenIdle().WaitAsync(Ct);
+        await harness.Agents.GetByAgent(triggerAgent)!.WhenIdle().WaitAsync(Ct);
 
         var llmCallsBeforeIgnores = server.RequestBodies.Count;
         var botBody = """{"schema":"2.0","header":{"event_id":"ev-bot","event_type":"im.message.receive_v1","token":"feishu-secret-key"},"event":{"sender":{"sender_type":"app","sender_id":{"open_id":"ou_app"}},"message":{"message_id":"om_bot","chat_id":"oc_chat1","message_type":"text","content":"{\"text\":\"self\"}"}}}""";
