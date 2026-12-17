@@ -883,10 +883,17 @@ public sealed class MeshHostAndGuiTests
                 return _rooms.GetValueOrDefault(roomId);
         }
 
-        public IReadOnlyList<CollaborationRoom> ListRooms()
+        public IReadOnlyList<CollaborationRoom> ListAllRooms()
         {
             lock (_gate)
                 return [.. _rooms.Values];
+        }
+
+        public IReadOnlyList<CollaborationRoom> ListRoomsFor(string principalId)
+        {
+            if (string.IsNullOrWhiteSpace(principalId))
+                return [];
+            return [.. ListAllRooms().Where(room => CanPerform(room.Id, principalId, RoomActions.Read))];
         }
 
         public Task<CollaborationRoom> AddAgentAsync(RoomId roomId, MessagePrincipal actor, AgentId agentId, string? displayName = null, CancellationToken cancellationToken = default)
@@ -931,25 +938,27 @@ public sealed class MeshHostAndGuiTests
             return Task.FromResult(updated);
         }
 
-        public Task<bool> RemoveParticipantAsync(RoomId roomId, MessagePrincipal actor, string principalId, CancellationToken cancellationToken = default)
+        public Task<RoomParticipantRemovalResult> RemoveParticipantAsync(RoomId roomId, MessagePrincipal actor, string principalId, CancellationToken cancellationToken = default)
         {
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             var removed = false;
+            int remaining;
             lock (_gate)
             {
                 if (!_rooms.TryGetValue(roomId, out var room))
                     throw new KeyNotFoundException($"unknown room: {roomId.Value}");
                 var participants = room.Participants.Where(item => !string.Equals(item.PrincipalId, principalId, StringComparison.Ordinal)).ToList();
                 removed = participants.Count != room.Participants.Count;
+                remaining = participants.Count;
                 if (removed)
                     _rooms[roomId] = room with { Participants = participants, UpdatedAt = now };
             }
             if (removed)
                 RoomChanged?.Invoke(roomId);
-            return Task.FromResult(removed);
+            return Task.FromResult(new RoomParticipantRemovalResult(removed, RemainingParticipantCount: remaining));
         }
 
-        public Task<RoomMessage> PostMessageAsync(RoomId roomId, MessagePrincipal sender, string body, AgentId? targetAgentId = null, string? replyToMessageId = null, CancellationToken cancellationToken = default, MessageTrustLevel? callerTrust = null)
+        public Task<RoomPostResult> PostMessageAsync(RoomId roomId, MessagePrincipal sender, string body, AgentId? targetAgentId = null, string? replyToMessageId = null, CancellationToken cancellationToken = default, MessageTrustLevel? callerTrust = null)
         {
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             RoomMessage message;
@@ -963,24 +972,19 @@ public sealed class MeshHostAndGuiTests
                 list.Add(message);
             }
             RoomChanged?.Invoke(roomId);
-            return Task.FromResult(message);
-        }
-
-        public IReadOnlyList<RoomMessage> ReadMessages(RoomId roomId, long afterSeq = 0, int limit = 100)
-        {
-            lock (_gate)
-            {
-                if (!_messages.TryGetValue(roomId, out var list))
-                    return [];
-                return [.. list.Where(item => item.Seq > afterSeq).OrderBy(item => item.Seq).Take(Math.Max(0, limit))];
-            }
+            return Task.FromResult(new RoomPostResult(message));
         }
 
         public IReadOnlyList<RoomMessage> ReadMessagesFor(RoomId roomId, string principalId, long afterSeq = 0, int limit = 100)
         {
             if (!CanPerform(roomId, principalId, RoomActions.Read))
                 return [];
-            return ReadMessages(roomId, afterSeq, limit);
+            lock (_gate)
+            {
+                if (!_messages.TryGetValue(roomId, out var list))
+                    return [];
+                return [.. list.Where(item => item.Seq > afterSeq).OrderBy(item => item.Seq).Take(Math.Max(0, limit))];
+            }
         }
 
         public bool CanPerform(RoomId roomId, string principalId, string action)

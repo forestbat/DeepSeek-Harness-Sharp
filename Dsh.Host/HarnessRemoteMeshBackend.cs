@@ -302,9 +302,16 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         var roomId = RoomId.Create(request.RoomId);
         EnsureScopedRoomAccess(rooms, roomId, caller, RoomActions.Post);
         AgentId? targetAgentId = string.IsNullOrWhiteSpace(request.TargetAgentId) ? null : AgentId.Create(request.TargetAgentId);
-        var message = await rooms.PostMessageAsync(roomId, PrincipalOf(caller), request.Body, targetAgentId, request.ReplyToMessageId, cancellationToken).ConfigureAwait(false);
+        var result = await rooms.PostMessageAsync(
+            roomId,
+            PrincipalOf(caller),
+            request.Body,
+            targetAgentId,
+            request.ReplyToMessageId,
+            cancellationToken,
+            caller.IsScoped ? MessageTrustLevel.DelegatedHuman : null).ConfigureAwait(false);
         await PublishChangeSafeAsync(MeshChangeArea.Rooms, request.RoomId, cancellationToken).ConfigureAwait(false);
-        return message;
+        return result.Message;
     }
 
     public Task<IReadOnlyList<RoomMessage>> ReadRoomMessagesAsync(RemoteRoomMessagesRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
@@ -413,7 +420,7 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
             var allAgents = ResolveOwnerAgentsForSnapshot(area);
             return Task.FromResult(new RemoteMeshSnapshot(
                 allAgents,
-                Rooms?.ListRooms() ?? [],
+                Rooms?.ListAllRooms() ?? [],
                 Channels?.ListBindings() ?? [],
                 Channels?.ListTriggers() ?? [],
                 Channels?.ListSecretRefs() ?? [],
@@ -460,12 +467,10 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
     {
         if (Rooms is not { } rooms)
             return [];
-        var all = rooms.ListRooms();
         if (!caller.IsScoped)
-            return all;
-        return [.. all.Where(room =>
-            MeshAuthorization.IsRoomInSpace(room, caller.SpaceId, caller.IsScoped)
-            && rooms.CanPerform(room.Id, caller.PrincipalId, RoomActions.Read))];
+            return rooms.ListAllRooms();
+        return [.. rooms.ListRoomsFor(caller.PrincipalId)
+            .Where(room => MeshAuthorization.IsRoomInSpace(room, caller.SpaceId, true))];
     }
 
     private List<CollaborationRoom> FindAuthorizingRooms(HostMeshCaller caller, AgentId agentId, string requiredRoomAction)
@@ -473,7 +478,7 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         if (Rooms is not { } rooms || !caller.IsScoped)
             return [];
         List<CollaborationRoom> matches = [];
-        foreach (var room in rooms.ListRooms())
+        foreach (var room in rooms.ListRoomsFor(caller.PrincipalId))
         {
             if (MeshAuthorization.IsRoomInSpace(room, caller.SpaceId, caller.IsScoped)
                 && MeshAuthorization.IsAgentParticipant(room, agentId)

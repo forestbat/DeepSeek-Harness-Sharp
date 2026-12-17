@@ -18,7 +18,7 @@ public static class CollabCommands
         var roomCommand = commands.Register(new CommandDefinition
         {
             Name = "room",
-            Description = "Manage HostShare-linked collaboration rooms, members, agents, and messages",
+            Description = "Manage stored HostShare-linked collaboration rooms, roles, agents, and message logs",
             Input = new CommandInputDescriptor("list | create <name> [--space <spaceId>] | member-set <roomId> <principalId> <Approver|Collaborator|Observer> | member-remove <roomId> <principalId> | post <roomId> <body> | read <roomId> [afterSeq] [limit] | add-agent <roomId> <agentId> [displayName]"),
             Subcommands =
             [
@@ -119,8 +119,10 @@ public static class CollabCommands
         var parts = rest.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length != 2)
             return new CommandResult.Error("usage: /room member-remove <roomId> <principalId>");
-        var removed = await rooms.RemoveParticipantAsync(RoomId.Create(parts[0]), actor, parts[1], signal).ConfigureAwait(false);
-        return removed
+        var removal = await rooms.RemoveParticipantAsync(RoomId.Create(parts[0]), actor, parts[1], signal).ConfigureAwait(false);
+        if (removal.Notice is { } notice)
+            return removal.Removed ? new CommandResult.Success(notice) : new CommandResult.Error(notice);
+        return removal.Removed
             ? new CommandResult.Success($"Removed {parts[1]} from {parts[0]}")
             : new CommandResult.Error($"Participant '{parts[1]}' was not found in room '{parts[0]}'.");
     }
@@ -137,16 +139,10 @@ public static class CollabCommands
             return new CommandResult.Error("usage: /room post <roomId> <body>");
         var roomId = RoomId.Create(parts[0]);
         var posted = await rooms.PostMessageAsync(roomId, actor, parts[1], cancellationToken: signal, callerTrust: attribution?.TrustLevel).ConfigureAwait(false);
-        if (posted.TargetAgentId is not null)
-        {
-            var diagnostic = rooms.ReadMessagesFor(roomId, actor.Id, afterSeq: posted.Seq, limit: 20)
-                .FirstOrDefault(m => string.Equals(m.ReplyToMessageId, posted.MessageId, StringComparison.Ordinal)
-                    && m.SenderKind == PrincipalKind.System
-                    && m.Body.StartsWith("[Diagnostic]", StringComparison.Ordinal));
-            if (diagnostic is not null)
-                return new CommandResult.Success($"Posted #{posted.Seq} ({posted.MessageId}); {diagnostic.Body}");
-        }
-        return new CommandResult.Success($"Posted #{posted.Seq} ({posted.MessageId})");
+        var message = posted.Message;
+        return posted.DispatchError is { } dispatchError
+            ? new CommandResult.Success($"Posted #{message.Seq} ({message.MessageId}); dispatch {posted.DispatchStatus ?? "rejected"}: {dispatchError}")
+            : new CommandResult.Success($"Posted #{message.Seq} ({message.MessageId})");
     }
 
     private static CommandResult HandleRead(ICollaborationRoomService rooms, MessagePrincipal actor, string rest)

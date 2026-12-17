@@ -10,17 +10,12 @@ internal sealed record CollabRoomEntry(
 internal sealed record CollabRoomsDocument(
     List<CollabRoomEntry> Rooms);
 
-internal sealed record CollabRoomMessagesDocument(
-    RoomId RoomId,
-    List<RoomMessage> Messages);
-
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     UseStringEnumConverter = true)]
 [JsonSerializable(typeof(CollabRoomEntry))]
 [JsonSerializable(typeof(CollabRoomsDocument))]
-[JsonSerializable(typeof(CollabRoomMessagesDocument))]
 [JsonSerializable(typeof(CollaborationRoom))]
 [JsonSerializable(typeof(IReadOnlyList<CollaborationRoom>))]
 [JsonSerializable(typeof(RoomParticipant))]

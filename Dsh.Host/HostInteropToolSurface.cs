@@ -281,10 +281,10 @@ internal sealed class HostInteropToolSurface(Context ctx, HostAgentDiscoveryServ
             "List multi-agent and HostShare collaboration rooms.",
             ObjectSchema(new JsonObject()),
             IsReadOnly: true,
-            (_, _, ct) =>
+            (args, caller, ct) =>
             {
                 ct.ThrowIfCancellationRequested();
-                var rooms = ctx.Get<ICollaborationRoomService>(ICollaborationRoomService.ServiceName, false)?.ListRooms() ?? [];
+                var rooms = ctx.Get<ICollaborationRoomService>(ICollaborationRoomService.ServiceName, false)?.ListRoomsFor(caller.SenderId) ?? [];
                 return Task.FromResult(JsonSerializer.SerializeToElement(rooms, DshHostJsonContext.Default.IReadOnlyListCollaborationRoom));
             }),
 
@@ -312,7 +312,7 @@ internal sealed class HostInteropToolSurface(Context ctx, HostAgentDiscoveryServ
                     OptionalString(args, "reply_to"),
                     ct,
                     caller.TrustLevel).ConfigureAwait(false);
-                return JsonSerializer.SerializeToElement(posted, DshHostJsonContext.Default.RoomMessage);
+                return JsonSerializer.SerializeToElement(posted.Message, DshHostJsonContext.Default.RoomMessage);
             }),
 
         new(
