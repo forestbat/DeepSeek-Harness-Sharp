@@ -35,6 +35,9 @@ public interface ISessionSequencer
 
     /** 已经落盘的事件条数(不含还在缓冲里的): 重编号只能从它之后开始, 否则会把已写的号改掉。 */
     long DurableCount { get; }
+
+    /** Sync the minimum sequence floor before issuing new numbers so already-committed in-memory events cannot lag. */
+    void SyncMinNextSeq(long minNextSeq) { }
 }
 
 public interface ISessionHandle : IDisposable
@@ -83,7 +86,9 @@ public interface ISessionPersistence
     long StoredEventCount(SessionId id);
 
     void Rename(SessionId id, string title);
+    void AssignAgent(SessionId id, AgentId agentId) { }
     void Delete(SessionId id);
+    event Action<SessionId>? Deleted;
 
     /**
  * 窗口化打开: 常驻最后一帧, 更早的按帧重读。

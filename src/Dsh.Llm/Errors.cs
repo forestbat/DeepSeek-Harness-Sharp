@@ -42,6 +42,8 @@ public static class LlmFailureCodes
     public const string Transport = "TRANSPORT";
     public const string StreamClosed = "STREAM_CLOSED";
     public const string IncompleteStream = "INCOMPLETE_STREAM";
+    public const string ContentRefused = "CONTENT_REFUSED";
+    public const string InvalidToolArguments = "INVALID_TOOL_ARGUMENTS";
 }
 
 public static partial class LlmFailureClassifiers

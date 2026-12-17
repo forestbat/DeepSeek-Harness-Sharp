@@ -9,6 +9,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\Dsh.Runtime\Dsh.Runtime.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="StreamJsonRpc" Version="2.26.150" />
     <!-- 二进制旁路: JSON-RPC 之外再开一条字节通道(历史日志切片), 于是字节不必 base64 进 JSON。 -->
     <PackageReference Include="Nerdbank.Streams" Version="2.13.16" />

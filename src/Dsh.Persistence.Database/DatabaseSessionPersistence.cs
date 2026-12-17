@@ -20,6 +20,7 @@ internal sealed record LogRow(
  */
 public sealed partial class DatabaseSessionPersistence : ISessionPersistence, IDisposable
 {
+    public event Action<SessionId>? Deleted;
     private const string SelectRow =
         "SELECT generation, durability_seq, frame_bytes, revision, header_frame FROM log WHERE session_id = ?1";
 
@@ -264,6 +265,17 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
     public void Rename(SessionId id, string title)
     {
         ArgumentNullException.ThrowIfNull(title);
+        UpdateHeader(id, header => header with { Title = title });
+    }
+
+    public void AssignAgent(SessionId id, AgentId agentId)
+    {
+        if (Stat(id) is { Header.AgentId: var current } && current != agentId)
+            UpdateHeader(id, header => header with { AgentId = agentId });
+    }
+
+    private void UpdateHeader(SessionId id, Func<SessionHeader, SessionHeader> transform)
+    {
         var row = ReadRow(id);
         if (row is null)
         {
@@ -271,15 +283,15 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
             {
                 if (_pending.TryGetValue(id, out var pending))
                 {
-                    var renamed = pending.Header with { Title = title };
-                    _pending[id] = pending with { Header = renamed };
-                    UpdateOpenHandles(id, renamed);
+                    var updated = transform(pending.Header);
+                    _pending[id] = pending with { Header = updated };
+                    UpdateOpenHandles(id, updated);
                     return;
                 }
             }
             throw new SessionPersistenceNotFoundException(id);
         }
-        var header = row.Header with { Title = title };
+        var header = transform(row.Header);
         var headerFrame = SessionRowCodec.EncodeHeaderFrame(header, row.InheritedEventCount);
         Store.Admin(connection => connection.Execute(
             "UPDATE log SET header_frame = ?1 WHERE session_id = ?2",
@@ -298,22 +310,29 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
 
     public void Delete(SessionId id)
     {
-        List<DatabaseSessionHandle> handles;
-        lock (_gate)
-            handles = [.. _handles.Where(handle => handle.Id == id)];
-        foreach (var handle in handles)
-            handle.Close();
-        lock (_gate)
+        try
         {
-            _pending.Remove(id);
-            _writers.Remove(id);
+            List<DatabaseSessionHandle> handles;
+            lock (_gate)
+                handles = [.. _handles.Where(handle => handle.Id == id)];
+            foreach (var handle in handles)
+                handle.Close();
+            lock (_gate)
+            {
+                _pending.Remove(id);
+                _writers.Remove(id);
+            }
+            Store.Admin(connection =>
+            {
+                connection.Execute("DELETE FROM frame WHERE session_id = ?1", statement => statement.BindText(1, id.Value));
+                connection.Execute("DELETE FROM surface_fold WHERE session_id = ?1", statement => statement.BindText(1, id.Value));
+                connection.Execute("DELETE FROM log WHERE session_id = ?1", statement => statement.BindText(1, id.Value));
+            });
         }
-        Store.Admin(connection =>
+        finally
         {
-            connection.Execute("DELETE FROM frame WHERE session_id = ?1", statement => statement.BindText(1, id.Value));
-            connection.Execute("DELETE FROM surface_fold WHERE session_id = ?1", statement => statement.BindText(1, id.Value));
-            connection.Execute("DELETE FROM log WHERE session_id = ?1", statement => statement.BindText(1, id.Value));
-        });
+            Deleted?.Invoke(id);
+        }
     }
 
     /**

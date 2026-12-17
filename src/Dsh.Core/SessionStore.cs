@@ -58,10 +58,13 @@ public sealed class SessionStore : Service
         Action<Session, SessionEvent> forward = (source, sessionEvent) => PublishEvent(source, sessionEvent);
         Action<Session, long, long> renumbered = (source, fromSeq, delta) =>
             Ctx.Events.Emit(Ctx, new SessionRenumberNotification(source, fromSeq, delta));
+        Action<Session, AgentId> assigned = (source, agentId) =>
+            Ctx.Events.Emit(Ctx, new SessionAgentAssignedNotification(source, agentId));
         var detach = new SessionDetach(() =>
         {
             session.Appended -= forward;
             session.Renumbered -= renumbered;
+            session.AgentAssigned -= assigned;
             Detach(session);
         });
         lock (_sync)
@@ -70,6 +73,7 @@ public sealed class SessionStore : Service
                 return null;
             session.Appended += forward;
             session.Renumbered += renumbered;
+            session.AgentAssigned += assigned;
         }
         // 公告在锁外: 持久化收到它就会回查本 store, 持锁发事件等于把锁交给订阅者。
         // 镜像不公告: 它不是本进程拥有的会话, 订阅者(持久化接管/落盘/检查点)对它的动作都是对着别人日志的多余写入。

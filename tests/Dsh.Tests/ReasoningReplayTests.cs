@@ -7,17 +7,12 @@ using Dsh.Persistence;
 namespace Dsh.Tests;
 
 /**
- * 从日志回放出来的思维链必须原样进到下一次请求里。
- *
- * 有的供应商(尤其 Responses 风格)即使收不到思维链也不会报错, 只是模型能力明显下降 ——
- * 所以这条链路只能靠"回放之后请求里还有没有它"来钉住, 不能等接口报错。
- * 关心两样东西: 文本(DeepSeek 走 reasoning_content)与推理凭据(Responses 用加密推理项, 靠 ProtectedData/ItemId 重建)。
+ * Verifies assistant thinking text and Messages replay signatures survive JSONL persistence and reach the wire.
  */
 public sealed class ReasoningReplayTests : IDisposable
 {
-    private const string Reasoning = "先看目录里有什么, 再决定读哪个文件; 这一步只是探查。";
-    private const string ProtectedData = "gAAAAAB-encrypted-reasoning-payload";
-    private const string ItemId = "rs_00abc";
+    private const string Reasoning = "Inspect the directory layout first before deciding what to read.";
+    private const string Signature = "sig_native_v1_roundtrip";
 
     private readonly List<string> _roots = [];
 
@@ -32,11 +27,11 @@ public sealed class ReasoningReplayTests : IDisposable
             writer.Append([
                 Event(0, SessionEventTypes.TurnStart, new TurnStartPayload(1)),
                 Event(1, SessionEventTypes.UserMessage,
-                    new UserMessagePayload(MessageFactory.CreateUserText("看下目录")), new SurfaceOp.Append()),
+                    new UserMessagePayload(MessageFactory.CreateUserText("inspect workspace")), new SurfaceOp.Append()),
                 Event(2, SessionEventTypes.AssistantMessage,
                     new AssistantMessagePayload(1, 1, AssistantMessage()), new SurfaceOp.Append()),
                 Event(3, SessionEventTypes.UserMessage,
-                    new UserMessagePayload(MessageFactory.CreateUserText("再来一次")), new SurfaceOp.Append()),
+                    new UserMessagePayload(MessageFactory.CreateUserText("continue")), new SurfaceOp.Append()),
             ]);
             writer.Flush();
         }
@@ -49,27 +44,34 @@ public sealed class ReasoningReplayTests : IDisposable
             .ToList();
         Assert.Single(restored);
         Assert.Equal(Reasoning, restored[0].Text);
-        Assert.Equal(ProtectedData, restored[0].ProtectedData);
-        Assert.Equal(ItemId, restored[0].ItemId);
 
         var wire = WireSerialize.SerializeMessages(new GenerateOptions
         {
             Provider = "deepseek-official",
-            Model = "deepseek-v4-flash",
+            Model = "deepseek-flash",
             Messages = session.DeriveMessages(),
         });
-        var carried = wire.Where(message => message.ReasoningContent is { Length: > 0 }).ToList();
-        Assert.Single(carried);
-        Assert.Equal(Reasoning, carried[0].ReasoningContent);
+        var assistant = Assert.Single(wire, message => message.Role == "assistant");
+        var thinking = Assert.Single(assistant.Content, block => block?["type"]?.GetValue<string>() == "thinking")!;
+        Assert.Equal(Reasoning, thinking["thinking"]!.GetValue<string>());
+        Assert.Equal(Signature, thinking["signature"]!.GetValue<string>());
     }
 
     private static AssistantMessage AssistantMessage()
-        => MessageFactory.CreateAssistantMessage(
+    {
+        var replay = DeepSeekReplay.Encode("deepseek-flash",
         [
-            new ReasoningBlock(Reasoning, ProtectedData, ItemId),
-            new TextBlock("好的"),
+            new DeepSeekReplayBlock("reasoning", Signature),
+            new DeepSeekReplayBlock("text"),
+            new DeepSeekReplayBlock("tool-call"),
+        ]);
+        return MessageFactory.CreateAssistantMessage(
+        [
+            new ReasoningBlock(Reasoning),
+            new TextBlock("ok"),
             new ToolCallBlock(ToolCallId.Create("call_00_1"), "bash", """{"command":"ls"}"""),
-        ], "deepseek-official", "deepseek-v4-flash");
+        ], "deepseek-official", "deepseek-flash", replay.Response);
+    }
 
     private static SessionEvent Event(int seq, string type, SessionEventPayload payload, SurfaceOp? surfaceOp = null) => new()
     {
@@ -100,7 +102,8 @@ public sealed class ReasoningReplayTests : IDisposable
     {
         foreach (var root in _roots)
         {
-            try { Directory.Delete(root, recursive: true); } catch (IOException) { }
+            if (Directory.Exists(root))
+                Directory.Delete(root, recursive: true);
         }
     }
 }

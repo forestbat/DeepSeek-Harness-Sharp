@@ -37,6 +37,8 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     private const FileShare LiveLogReadShare = FileShare.ReadWrite | FileShare.Delete;
 
     private readonly string _root;
+
+    public event Action<SessionId>? Deleted;
     private readonly bool _packChunks;
     private readonly JsonlCompression _compression;
     private readonly object _trackerGate = new();
@@ -275,9 +277,20 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     public void Rename(SessionId id, string title)
     {
         ArgumentNullException.ThrowIfNull(title);
+        UpdateHeader(id, header => header with { Title = title });
+    }
+
+    public void AssignAgent(SessionId id, AgentId agentId)
+    {
+        if (Stat(id) is { Header.AgentId: var current } && current != agentId)
+            UpdateHeader(id, header => header with { AgentId = agentId });
+    }
+
+    private void UpdateHeader(SessionId id, Func<SessionHeader, SessionHeader> transform)
+    {
         EnsureRootEncoding();
         var snapshot = Stat(id) ?? throw new SessionPersistenceNotFoundException(id);
-        var renamed = snapshot.Header with { Title = title };
+        var updated = transform(snapshot.Header);
         var path = FindLog(id);
         if (path is not null)
         {
@@ -285,20 +298,20 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
             JsonlSessionHandle? writer;
             lock (_trackerGate) writer = _writers.GetValueOrDefault(id);
             if (writer is null)
-                RewriteHeader(path, renamed, snapshot.InheritedEventCount);
+                RewriteHeader(path, updated, snapshot.InheritedEventCount);
             else
-                writer.WhileDrained(expectedLength => RewriteHeader(path, renamed, snapshot.InheritedEventCount, expectedLength));
+                writer.WhileDrained(expectedLength => RewriteHeader(path, updated, snapshot.InheritedEventCount, expectedLength));
         }
         List<JsonlSessionHandle> handles;
         lock (_trackerGate)
         {
             if (_pending.TryGetValue(id, out var pending))
-                _pending[id] = pending with { Header = renamed };
+                _pending[id] = pending with { Header = updated };
             handles = [.. _openHandles.Where(handle => handle.Id == id)];
         }
         // 句柄锁在持有期间可能要进 _trackerGate(首次落盘), 这里在 _trackerGate 之外更新, 保持同一加锁顺序。
         foreach (var handle in handles)
-            handle.UpdateHeader(renamed);
+            handle.UpdateHeader(updated);
     }
 
     /** 有人正拿着这份会话的句柄(读或写)。 */
@@ -311,22 +324,29 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     public void Delete(SessionId id)
     {
         EnsureRootEncoding();
-        var path = FindLog(id);
-        var sessionDir = path is null ? null : Path.GetDirectoryName(path);
-        List<JsonlSessionHandle> handles;
-        lock (_trackerGate)
-            handles = [.. _openHandles.Where(handle => handle.Id == id)];
-        foreach (var handle in handles)
-            handle.Close();
-        if (path is not null)
-            DropWindowReader(path);
-        lock (_trackerGate)
+        try
         {
-            _pending.Remove(id);
-            _writers.Remove(id);
+            var path = FindLog(id);
+            var sessionDir = path is null ? null : Path.GetDirectoryName(path);
+            List<JsonlSessionHandle> handles;
+            lock (_trackerGate)
+                handles = [.. _openHandles.Where(handle => handle.Id == id)];
+            foreach (var handle in handles)
+                handle.Close();
+            if (path is not null)
+                DropWindowReader(path);
+            lock (_trackerGate)
+            {
+                _pending.Remove(id);
+                _writers.Remove(id);
+            }
+            if (sessionDir is not null && Directory.Exists(sessionDir))
+                DeleteSessionDirectory(sessionDir, id);
         }
-        if (sessionDir is not null && Directory.Exists(sessionDir))
-            DeleteSessionDirectory(sessionDir, id);
+        finally
+        {
+            Deleted?.Invoke(id);
+        }
     }
 
     private void DeleteSessionDirectory(string sessionDir, SessionId id)

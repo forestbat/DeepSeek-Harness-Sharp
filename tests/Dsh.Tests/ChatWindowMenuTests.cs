@@ -1019,8 +1019,7 @@ public class ChatWindowMenuTests : IDisposable
 
     /** 已交给 agent 的用户文本: 计划中的下一轮(未开工时在 inbox)与会话里已落盘的用户消息都算。 */
     private List<string> SentUserTexts()
-        => [.. _lastAgent!.Inbox.NextTurn
-                .Concat(_lastAgent.Inbox.NextStep)
+        => [.. _lastAgent!.Inbox.SnapshotPending()
                 .Select(MessageText)
                 .Concat(_lastAgent.Session.SnapshotEvents()
                     .Select(sessionEvent => sessionEvent.Data)
