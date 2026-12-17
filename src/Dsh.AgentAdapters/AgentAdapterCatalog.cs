@@ -62,9 +62,27 @@ public static class AgentAdapterCatalog
             ResumeById: ["--session", AgentLaunchSyntax.SessionIdToken],
             ResumeLatest: ["--continue"]));
 
-    public static IReadOnlyList<AgentAdapter> BuiltIn { get; } = [Codex, ClaudeCode, OpenCode, KiloCode];
+    /** Gemini CLI: interactive CLI plus experimental ACP mode (`--experimental-acp`). */
+    public static AgentAdapter Gemini { get; } = new(
+        AgentKinds.Gemini,
+        "Gemini CLI",
+        new AgentCommand("gemini", []),
+        new AgentCommand("gemini", ["--experimental-acp"]),
+        new AgentLaunchSyntax(
+            Prompt: ["--prompt", AgentLaunchSyntax.PromptToken]));
+
+    public static IReadOnlyList<AgentAdapter> BuiltIn { get; } = [Codex, ClaudeCode, OpenCode, KiloCode, Gemini];
 
     public static AgentAdapter? Find(string kind) => BuiltIn.FirstOrDefault(adapter => adapter.Kind == kind);
+
+    /** Builds a custom declarative adapter from executable/argument specs (used by settings-defined adapters). */
+    public static AgentAdapter Custom(
+        string kind,
+        string displayName,
+        AgentCommand? interactive,
+        AgentCommand? acp,
+        AgentLaunchSyntax? syntax = null)
+        => new(kind, displayName, interactive, acp, syntax ?? AgentLaunchSyntax.None);
 
     /** Unknown agent: any command run as a raw terminal session. */
     public static AgentAdapter Terminal(string displayName, AgentCommand command)

@@ -743,6 +743,20 @@ plugins:
 #   enabled: false
 #   作用域元数据标识（loopback 或 lan；不额外打开独立端口）
 #   listen_scope: "loopback"
+# mesh:
+#   启动 ACP / Terminal 外部 Agent 时是否自动注入宿主 Orchestrator MCP 工具面
+#   auto_inject_mcp: true
+#   是否通过本机实例索引目录自动发现同机运行的其他 dsharp host
+#   discover_local_instances: true
+#   是否开启局域网 UDP 组播信标发现（只广播节点身份摘要，实际连接仍严格走 HostShare 授权）
+#   lan_discovery:
+#   lan_discovery_port:
+#   显式配置的外部复用器 socket 路径（例如 herdr.sock）；留空则不探测外部复用器
+#   herdr_socket:
+#   是否扫描同机独立终端里运行的代码 Agent 进程
+#   scan_local_processes:
+#   用户声明式扩展的外部 CLI / ACP 适配器清单
+#   custom_adapters: []
 # 插件开关
 # plugins:
 #   <id>:

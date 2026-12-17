@@ -506,6 +506,7 @@ public static class HostProtocolCatalog
             ["NetworkProbeCancellation"] = NetworkProtocol.CancellableProbeCapability,
             ["NetworkReload"] = NetworkProtocol.ReloadCapability,
             ["AgentMesh"] = MeshProtocol.CapabilityMesh,
+            ["AgentDiscovery"] = MeshProtocol.CapabilityDiscovery,
             ["CollabRooms"] = MeshProtocol.CapabilityRooms,
             ["ChannelsIngress"] = MeshProtocol.CapabilityChannels,
             ["LogSlice"] = HostProtocol.LogSliceCapability,

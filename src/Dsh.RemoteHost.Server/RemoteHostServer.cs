@@ -105,6 +105,7 @@ public sealed class RemoteHostServer(
         if (backend.Mesh is { } mesh)
         {
             if (mesh.SupportsMesh) capabilities.Add(MeshProtocol.CapabilityMesh);
+            if (mesh.SupportsDiscovery) capabilities.Add(MeshProtocol.CapabilityDiscovery);
             if (mesh.SupportsRooms) capabilities.Add(MeshProtocol.CapabilityRooms);
             if (mesh.SupportsChannels) capabilities.Add(MeshProtocol.CapabilityChannels);
         }
@@ -344,7 +345,7 @@ public sealed class RemoteHostServer(
             HostProtocol.PendingBroadcastCapability or HostProtocol.SessionRegistryCapability or DecisionProtocol.Capability
                 or AgentProtocol.Capability or SessionEditingProtocol.Capability
                 or HostProtocol.LogSliceCapability or HostProtocol.LogChunkCapability or HostProtocol.LogChunkChannelCapability
-                or MeshProtocol.CapabilityMesh or MeshProtocol.CapabilityRooms => caps.HasFlag(HostShareCapabilities.Agent),
+                or MeshProtocol.CapabilityMesh or MeshProtocol.CapabilityDiscovery or MeshProtocol.CapabilityRooms => caps.HasFlag(HostShareCapabilities.Agent),
             _ => false,
         };
 
@@ -1066,6 +1067,54 @@ public sealed class RemoteHostServer(
         {
             _ = authorizeShare(new(HostShareCapabilities.Agent, Action: HostAction.Read));
             return backend.ListAgentsAsync(caller(), cancellationToken);
+        }
+
+        public Task<IReadOnlyList<AgentDiscoveryEntry>> DiscoverAgentsAsync(AgentDiscoveryQuery request, CancellationToken cancellationToken)
+        {
+            _ = authorizeShare(new(HostShareCapabilities.Agent, Action: HostAction.Read));
+            return backend.DiscoverAgentsAsync(request, caller(), cancellationToken);
+        }
+
+        public Task<AgentExecutionSnapshot> DispatchAgentAsync(RemoteMeshDispatchRequest request, CancellationToken cancellationToken)
+        {
+            _ = authorizeShare(new(HostShareCapabilities.Agent, Path: string.IsNullOrWhiteSpace(request.Cwd) ? null : request.Cwd, Intent: "write", Action: HostAction.MutateSession));
+            return backend.DispatchAgentAsync(request, caller(), cancellationToken);
+        }
+
+        public Task<AgentOutputSnapshot> ReadAgentOutputAsync(RemoteMeshReadRequest request, CancellationToken cancellationToken)
+        {
+            _ = authorizeShare(new(HostShareCapabilities.Agent, Action: HostAction.Read));
+            return backend.ReadAgentOutputAsync(request, caller(), cancellationToken);
+        }
+
+        public Task<AgentExecutionSnapshot> WaitAgentAsync(RemoteMeshWaitRequest request, CancellationToken cancellationToken)
+        {
+            _ = authorizeShare(new(HostShareCapabilities.Agent, Action: HostAction.Read));
+            return backend.WaitAgentAsync(request, caller(), cancellationToken);
+        }
+
+        public Task<bool> CancelAgentAsync(RemoteMeshAgentRef request, CancellationToken cancellationToken)
+        {
+            _ = authorizeShare(new(HostShareCapabilities.Agent, Action: HostAction.MutateSession));
+            return backend.CancelAgentAsync(request.AgentId, caller(), cancellationToken);
+        }
+
+        public Task<HostBoardSnapshot> ReadBoardAsync(HostBoardReadRequest request, CancellationToken cancellationToken)
+        {
+            _ = authorizeShare(new(HostShareCapabilities.Agent, Action: HostAction.Read));
+            return backend.ReadBoardAsync(request, caller(), cancellationToken);
+        }
+
+        public Task<HostBoardMessageInfo> PostBoardAsync(HostBoardPostRequest request, CancellationToken cancellationToken)
+        {
+            _ = authorizeShare(new(HostShareCapabilities.Agent, Action: HostAction.SendMessage));
+            return backend.PostBoardAsync(request, caller(), cancellationToken);
+        }
+
+        public Task<IReadOnlyList<LanPeerBeacon>> ListLanPeersAsync(CancellationToken cancellationToken)
+        {
+            _ = authorizeShare(HostShareAccessRequest.OwnerRequired);
+            return backend.ListLanPeersAsync(cancellationToken);
         }
 
         public Task<AgentProfile> CreateAgentAsync(AgentProfileRegistration request, CancellationToken cancellationToken)
