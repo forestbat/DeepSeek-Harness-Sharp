@@ -139,7 +139,7 @@ public sealed class CollabRoomsTests
         var room = await rooms.CreateRoomAsync(
             "Incident War Room",
             owner,
-            new RoomPolicy(AllowCollaboratorPrompts: true, AllowCollaboratorApprovals: false, AllowObserverRead: true),
+            new RoomPolicy(AllowCollaboratorPrompts: true, AllowObserverRead: true),
             cancellationToken: Ct);
 
         Assert.True(File.Exists(Path.Combine(home.Root, "collab", "rooms.json")));
@@ -156,27 +156,27 @@ public sealed class CollabRoomsTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => rooms.RemoveParticipantAsync(room.Id, owner, owner.Id, Ct));
 
         Assert.True(rooms.CanPerform(room.Id, owner.Id, RoomActions.ManageMembers));
-        Assert.True(rooms.CanPerform(room.Id, approver.Id, RoomActions.Approve));
+        Assert.True(rooms.CanPerform(room.Id, approver.Id, RoomActions.PromptAgent));
         Assert.False(rooms.CanPerform(room.Id, approver.Id, RoomActions.ManageMembers));
         Assert.True(rooms.CanPerform(room.Id, collab.Id, RoomActions.Post));
         Assert.True(rooms.CanPerform(room.Id, collab.Id, RoomActions.PromptAgent));
-        Assert.False(rooms.CanPerform(room.Id, collab.Id, RoomActions.Approve));
         Assert.True(rooms.CanPerform(room.Id, observer.Id, RoomActions.Read));
         Assert.False(rooms.CanPerform(room.Id, observer.Id, RoomActions.Post));
         Assert.False(rooms.CanPerform(room.Id, observer.Id, RoomActions.PromptAgent));
-        Assert.False(rooms.CanPerform(room.Id, observer.Id, RoomActions.Approve));
 
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
             rooms.PostMessageAsync(room.Id, observer, "should be denied", cancellationToken: Ct));
         Assert.Throws<UnauthorizedAccessException>(() => rooms.ReadMessagesFor(room.Id, "outsider-1"));
-        Assert.Throws<InvalidOperationException>(() => rooms.ReadMessages(RoomId.Create("room-missing")));
         Assert.Throws<InvalidOperationException>(() => rooms.ReadMessagesFor(RoomId.Create("room-missing"), owner.Id));
 
         await rooms.PostMessageAsync(room.Id, collab, "Investigating issue", cancellationToken: Ct);
         Assert.Single(rooms.ReadMessagesFor(room.Id, observer.Id));
 
         // Removing participant immediately revokes read/post access.
-        Assert.True(await rooms.RemoveParticipantAsync(room.Id, owner, observer.Id, Ct));
+        var removedObserver = await rooms.RemoveParticipantAsync(room.Id, owner, observer.Id, Ct);
+        Assert.True(removedObserver.Removed);
+        Assert.False(removedObserver.SpaceAccessStillActive);
+        Assert.Null(removedObserver.Notice);
         Assert.Throws<UnauthorizedAccessException>(() => rooms.ReadMessagesFor(room.Id, observer.Id));
 
         // Verify persistence reload across service restart.
@@ -189,7 +189,7 @@ public sealed class CollabRoomsTests
         // Deleting rooms.json clears stale cached rooms on next read.
         File.Delete(Path.Combine(home.Root, "collab", "rooms.json"));
         Assert.Null(reloadedRooms.GetRoom(room.Id));
-        Assert.Empty(reloadedRooms.ListRooms());
+        Assert.Empty(reloadedRooms.ListRoomsFor(owner.Id));
     }
 
     [Fact]
@@ -250,10 +250,51 @@ public sealed class CollabRoomsTests
             rooms.SetParticipantRoleAsync(room.Id, ownerPrincipal, new MessagePrincipal(PrincipalKind.RemoteUser, outsiderId.NodeId), RoomRole.Collaborator, Ct));
         Assert.Contains("dsharp host share invite", nonMemberErr.Message, StringComparison.Ordinal);
 
-        // Explicit room role promotion works for active HostShare member, then HostShare revocation overrides it immediately.
+        // Explicit room role promotion works for active HostShare member, and removing the override leaves HostShare access active with a clear revocation notice.
         await rooms.SetParticipantRoleAsync(room.Id, ownerPrincipal, peerAPrincipal, RoomRole.Approver, Ct);
-        Assert.True(rooms.CanPerform(room.Id, peerAId.NodeId, RoomActions.Approve));
+        Assert.True(rooms.CanPerform(room.Id, peerAId.NodeId, RoomActions.PromptAgent));
 
+        var partialRemoval = await rooms.RemoveParticipantAsync(room.Id, ownerPrincipal, peerAId.NodeId, Ct);
+        Assert.True(partialRemoval.Removed);
+        Assert.True(partialRemoval.SpaceAccessStillActive);
+        Assert.Equal(RoomRole.Collaborator, partialRemoval.RemainingRole);
+        Assert.Equal(space.SpaceId, partialRemoval.SpaceId);
+        Assert.Contains($"dsharp host share revoke {space.SpaceId} {peerAId.NodeId}", partialRemoval.Notice, StringComparison.Ordinal);
+        Assert.True(rooms.CanPerform(room.Id, peerAId.NodeId, RoomActions.Post));
+
+        // Surfacing the notice through room_member_set and /room member-remove also points operators to `dsharp host share revoke`.
+        await rooms.SetParticipantRoleAsync(room.Id, ownerPrincipal, peerAPrincipal, RoomRole.Approver, Ct);
+        _ = new SessionStore(ctx);
+        _ = new SystemPrompt(ctx, new SystemPromptConfig());
+        var tools = new ToolRuntime(ctx);
+        var commands = CommandsService.Register(ctx);
+        var agents = new AgentRegistry(ctx);
+        _ = new AgentLoop(ctx);
+        using var toolReg = CollabTools.Apply(ctx, rooms);
+        using var cmdReg = CollabCommands.Apply(ctx, rooms);
+        var ownerSession = await agents.Create(new CreateAgentOptions(SessionId.Create("share-owner-session")), Ct);
+        using var ownerSessionDisposal = ownerSession.Dispose;
+        using (AgentTurnAttribution.Enter(new MessageAttribution(ownerPrincipal, MessageTrustLevel.OwnerHuman, AgentMessageIntent.Task)))
+        {
+            var toolRemove = Assert.IsType<ToolExecutionResult.Success>(await tools.Execute(new ToolExecutionInput
+            {
+                CallId = ToolCallId.Create("c-share-remove"),
+                Name = CollabTools.RoomMemberSetTool,
+                Arguments = JsonDocument.Parse($$"""{"room_id":"{{room.Id.Value}}","principal_id":"{{peerAId.NodeId}}","action":"remove"}""").RootElement,
+                Agent = ownerSession.Agent,
+                Signal = Ct,
+            }));
+            Assert.True(toolRemove.Value.GetProperty("removed").GetBoolean());
+            Assert.True(toolRemove.Value.GetProperty("spaceAccessStillActive").GetBoolean());
+            Assert.Equal("Collaborator", toolRemove.Value.GetProperty("remainingRole").GetString());
+            Assert.Contains($"dsharp host share revoke {space.SpaceId} {peerAId.NodeId}", toolRemove.Value.GetProperty("notice").GetString(), StringComparison.Ordinal);
+
+            var cmdRemove = await commands.Execute(ownerSession.Agent, $"/room member-remove {room.Id.Value} {peerAId.NodeId}", Ct);
+            var cmdErr = Assert.IsType<CommandResult.Error>(cmdRemove?.Result);
+            Assert.Contains($"dsharp host share revoke {space.SpaceId} {peerAId.NodeId}", cmdErr.Text, StringComparison.Ordinal);
+        }
+
+        // HostShare revocation overrides implicit and explicit room access immediately.
         var (_, removed) = control.Store.RevokePeer(ownerId, space.SpaceId, peerAId.NodeId, clock.GetUtcNow());
         Assert.True(removed);
         Assert.False(rooms.CanPerform(room.Id, peerAId.NodeId, RoomActions.Read));
@@ -337,21 +378,24 @@ public sealed class CollabRoomsTests
 
         // @mention by Owner wakes suspended agent and routes with OwnerHuman trust.
         var ownerPrompt = await rooms.PostMessageAsync(room.Id, owner, "@Coder please audit PR #42", cancellationToken: ct);
+        Assert.Equal("sent", ownerPrompt.DispatchStatus);
+        Assert.Null(ownerPrompt.DispatchError);
         await V050TestHelpers.WaitUntilAsync(() => server.RequestBodies.Count >= 1, ct, timeoutMs: 5000);
         var live = harness.Agents.GetByAgent(coderId)!;
         await live.WhenIdle().WaitAsync(TimeSpan.FromSeconds(5), ct);
 
         // Still only one wildcard subscription even after multiple dispatches.
-        await rooms.PostMessageAsync(room.Id, collab, "@agent-coder run unit tests", cancellationToken: ct);
+        var collabPrompt = await rooms.PostMessageAsync(room.Id, collab, "@agent-coder run unit tests", cancellationToken: ct);
+        Assert.Equal("sent", collabPrompt.DispatchStatus);
         await V050TestHelpers.WaitUntilAsync(() => server.RequestBodies.Count >= 2, ct, timeoutMs: 5000);
         await live.WhenIdle().WaitAsync(TimeSpan.FromSeconds(5), ct);
         Assert.Single(harness.Bus.ListSubscriptions(), s => s.SubscriptionId.StartsWith("collab-rooms-", StringComparison.Ordinal));
 
-        var timeline = rooms.ReadMessages(room.Id);
+        var timeline = rooms.ReadMessagesFor(room.Id, owner.Id);
         var replies = timeline.Where(m => m.SenderKind == PrincipalKind.Agent).ToList();
         Assert.Equal(2, replies.Count);
         Assert.Equal("PR #42 looks clean; all invariants hold.", replies[0].Body);
-        Assert.Equal(ownerPrompt.MessageId, replies[0].ReplyToMessageId);
+        Assert.Equal(ownerPrompt.Message.MessageId, replies[0].ReplyToMessageId);
         Assert.Equal(coderId.Value, replies[0].SenderPrincipalId);
 
         var envelopes = live.Session.SnapshotEvents()
@@ -406,22 +450,22 @@ public sealed class CollabRoomsTests
         await rooms.PostMessageAsync(room.Id, owner, "@Scoped run turn 1", cancellationToken: ct);
         await V050TestHelpers.WaitUntilAsync(() => server.RequestBodies.Count >= 1, ct, timeoutMs: 5000);
         await live.WhenIdle().WaitAsync(TimeSpan.FromSeconds(5), ct);
-        Assert.Single(rooms.ReadMessages(room.Id), m => m.SenderKind == PrincipalKind.Agent && m.Body == "turn 1 reply");
+        Assert.Single(rooms.ReadMessagesFor(room.Id, owner.Id), m => m.SenderKind == PrincipalKind.Agent && m.Body == "turn 1 reply");
 
         // Turn 2 produces whitespace-only assistant text -> must NOT reuse Turn 1 text or Summary fallback.
         await rooms.PostMessageAsync(room.Id, owner, "@Scoped run turn 2", cancellationToken: ct);
         await V050TestHelpers.WaitUntilAsync(() => server.RequestBodies.Count >= 2, ct, timeoutMs: 5000);
         await live.WhenIdle().WaitAsync(TimeSpan.FromSeconds(5), ct);
-        Assert.Single(rooms.ReadMessages(room.Id), m => m.SenderKind == PrincipalKind.Agent);
+        Assert.Single(rooms.ReadMessagesFor(room.Id, owner.Id), m => m.SenderKind == PrincipalKind.Agent);
 
         // Turn 3 produces a multi-byte reply exceeding MaxMessageBytes -> truncated safely on UTF-8 boundary.
         var prompt3 = await rooms.PostMessageAsync(room.Id, owner, "@Scoped send long report", cancellationToken: ct);
         await V050TestHelpers.WaitUntilAsync(() => server.RequestBodies.Count >= 3, ct, timeoutMs: 5000);
         await live.WhenIdle().WaitAsync(TimeSpan.FromSeconds(5), ct);
 
-        var replies = rooms.ReadMessages(room.Id).Where(m => m.SenderKind == PrincipalKind.Agent).ToList();
+        var replies = rooms.ReadMessagesFor(room.Id, owner.Id).Where(m => m.SenderKind == PrincipalKind.Agent).ToList();
         Assert.Equal(2, replies.Count);
-        Assert.Equal(prompt3.MessageId, replies[1].ReplyToMessageId);
+        Assert.Equal(prompt3.Message.MessageId, replies[1].ReplyToMessageId);
         Assert.EndsWith("... (truncated)", replies[1].Body, StringComparison.Ordinal);
         Assert.True(Encoding.UTF8.GetByteCount(replies[1].Body) <= CollaborationRoomService.MaxMessageBytes);
     }
@@ -445,12 +489,16 @@ public sealed class CollabRoomsTests
             using var ownerDisposal = ownerHandle.Dispose;
             var owner = new MessagePrincipal(PrincipalKind.Human, "owner-1", "Owner");
             var targetId = AgentId.Create("agent-missing-bus");
+            var targetHandle = await noBusAgents.Create(new CreateAgentOptions(SessionId.Create("no-bus-target"), AgentId: targetId), Ct);
+            using var targetDisposal = targetHandle.Dispose;
             var room = await noBusRooms.CreateRoomAsync("No Bus Room", owner, cancellationToken: Ct);
             await noBusRooms.AddAgentAsync(room.Id, owner, targetId, "MissingBusAgent", Ct);
 
-            await noBusRooms.PostMessageAsync(room.Id, owner, "@MissingBusAgent run", cancellationToken: Ct);
+            var noBusPost = await noBusRooms.PostMessageAsync(room.Id, owner, "@MissingBusAgent run", cancellationToken: Ct);
+            Assert.Equal("rejected", noBusPost.DispatchStatus);
+            Assert.Contains("IAgentMessageBus", noBusPost.DispatchError, StringComparison.Ordinal);
             Assert.Contains(
-                noBusRooms.ReadMessages(room.Id),
+                noBusRooms.ReadMessagesFor(room.Id, owner.Id),
                 m => m.SenderKind == PrincipalKind.System && m.Body.Contains("IAgentMessageBus", StringComparison.Ordinal));
 
             using (AgentTurnAttribution.Enter(new MessageAttribution(owner, MessageTrustLevel.OwnerHuman, AgentMessageIntent.Task)))
@@ -468,26 +516,30 @@ public sealed class CollabRoomsTests
             }
         }
 
-        // Rejected delivery on real AgentMessageBus (no offline mailbox for offline agent) emits diagnostic message.
+        // Rejected delivery on real AgentMessageBus (no offline mailbox for offline agent) emits diagnostic message and returns dispatchError.
         using var home = new TempHome();
         var ctx = home.CreateContext();
         _ = new SessionStore(ctx);
+        using var profiles = new Dsh.Persistence.JsonAgentProfileStore(ctx);
         _ = new AgentRegistry(ctx);
         _ = new AgentMessageBus(ctx);
         using var rooms = new CollaborationRoomService(ctx);
 
         var owner2 = new MessagePrincipal(PrincipalKind.Human, "owner-2", "Owner");
         var offlineId = AgentId.Create("agent-offline");
+        profiles.Save(new AgentProfile(offlineId, "OfflineAgent", null, AgentBackendKind.Local, null, [], AgentLifecycleState.Suspended));
         var agentRoom = await rooms.CreateRoomAsync("Diagnostic Room", owner2, cancellationToken: Ct);
         await rooms.AddAgentAsync(agentRoom.Id, owner2, offlineId, "OfflineAgent", Ct);
 
         // Agent principal explicitly passing target_agent_id is rejected before saving.
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
             rooms.PostMessageAsync(agentRoom.Id, new MessagePrincipal(PrincipalKind.Agent, "agent-caller", "Caller"), "ping", targetAgentId: offlineId, cancellationToken: Ct));
-        Assert.Empty(rooms.ReadMessages(agentRoom.Id));
+        Assert.Empty(rooms.ReadMessagesFor(agentRoom.Id, owner2.Id));
 
-        await rooms.PostMessageAsync(agentRoom.Id, owner2, "@OfflineAgent wake up", cancellationToken: Ct);
-        var messages = rooms.ReadMessages(agentRoom.Id);
+        var offlinePost = await rooms.PostMessageAsync(agentRoom.Id, owner2, "@OfflineAgent wake up", cancellationToken: Ct);
+        Assert.Equal("rejected", offlinePost.DispatchStatus);
+        Assert.False(string.IsNullOrWhiteSpace(offlinePost.DispatchError));
+        var messages = rooms.ReadMessagesFor(agentRoom.Id, owner2.Id);
         Assert.Contains(messages, m => m.SenderKind == PrincipalKind.System && m.Body.Contains("[Diagnostic]", StringComparison.Ordinal));
     }
 
@@ -505,18 +557,18 @@ public sealed class CollabRoomsTests
 
         var m1 = await rooms.PostMessageAsync(room.Id, owner, "first line", cancellationToken: Ct);
         var m2 = await rooms.PostMessageAsync(room.Id, owner, "second line", cancellationToken: Ct);
-        Assert.Equal(1, m1.Seq);
-        Assert.Equal(2, m2.Seq);
+        Assert.Equal(1, m1.Message.Seq);
+        Assert.Equal(2, m2.Message.Seq);
 
         var logPath = Path.Combine(home.Root, "collab", "messages", $"{room.Id.Value}.jsonl");
         Assert.True(File.Exists(logPath));
         Assert.Equal(2, File.ReadAllLines(logPath).Count(line => !string.IsNullOrWhiteSpace(line)));
 
         using var reloaded = new CollaborationRoomService(home.CreateContext());
-        var messages = reloaded.ReadMessages(room.Id);
+        var messages = reloaded.ReadMessagesFor(room.Id, owner.Id);
         Assert.Equal(["first line", "second line"], messages.Select(m => m.Body));
         var m3 = await reloaded.PostMessageAsync(room.Id, owner, "third line", cancellationToken: Ct);
-        Assert.Equal(3, m3.Seq);
+        Assert.Equal(3, m3.Message.Seq);
     }
 
     [Fact]
@@ -700,8 +752,14 @@ public sealed class CollabRoomsTests
         harness.Track(rooms);
 
         var owner = new MessagePrincipal(PrincipalKind.Human, ownerId.NodeId, "Owner");
-        await Assert.ThrowsAnyAsync<Exception>(() =>
+        var missingSpaceErr = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             rooms.CreateRoomAsync("Missing Space Room", owner, spaceId: "space-missing", cancellationToken: ct));
+        Assert.Contains("dsharp host share space-create", missingSpaceErr.Message, StringComparison.Ordinal);
+
+        var space = control.Store.CreateSpace(ownerId, "valid-space", clock.GetUtcNow());
+        var nonMemberRemote = new MessagePrincipal(PrincipalKind.RemoteUser, "non-member-peer", "NonMember");
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            rooms.CreateRoomAsync("Unauthorized Remote Room", nonMemberRemote, spaceId: space.SpaceId, cancellationToken: ct));
 
         var coderId = AgentId.Create("agent-clamp");
         await harness.Manager.CreateAsync(
@@ -714,6 +772,28 @@ public sealed class CollabRoomsTests
         var room = await rooms.CreateRoomAsync("Trust Room", owner, cancellationToken: ct);
         await rooms.AddAgentAsync(room.Id, owner, coderId, "Clamped", ct);
 
+        // ExternalAgent turn with a Human/Collaborator principal cannot specify target_agent_id or dispatch @mentions.
+        var extHuman = new MessagePrincipal(PrincipalKind.Human, "ext-human-1", "ExtHuman");
+        await rooms.SetParticipantRoleAsync(room.Id, owner, extHuman, RoomRole.Collaborator, ct);
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            rooms.PostMessageAsync(room.Id, extHuman, "blocked target", targetAgentId: coderId, callerTrust: MessageTrustLevel.ExternalAgent, cancellationToken: ct));
+        var suppressedMention = await rooms.PostMessageAsync(room.Id, extHuman, "@Clamped ignored mention", callerTrust: MessageTrustLevel.ExternalAgent, cancellationToken: ct);
+        Assert.Null(suppressedMention.DispatchStatus);
+        Assert.Null(suppressedMention.Message.TargetAgentId);
+        using (CollabTools.Apply(harness.Ctx, rooms))
+        using (AgentTurnAttribution.Enter(new MessageAttribution(extHuman, MessageTrustLevel.ExternalAgent, AgentMessageIntent.Task)))
+        {
+            var blockedToolPost = await harness.Tools.Execute(new ToolExecutionInput
+            {
+                CallId = ToolCallId.Create("c-ext-human-target"),
+                Name = CollabTools.RoomPostTool,
+                Arguments = JsonDocument.Parse($$"""{"room_id":"{{room.Id.Value}}","body":"blocked via tool","target_agent_id":"{{coderId.Value}}"}""").RootElement,
+                Signal = ct,
+            });
+            Assert.IsType<ToolExecutionResult.Failure>(blockedToolPost);
+        }
+        Assert.Empty(server.RequestBodies);
+
         var sysOwner = new MessagePrincipal(PrincipalKind.System, "sys-1", "System");
         var sysRoom = await rooms.CreateRoomAsync("Sys Room", sysOwner, cancellationToken: ct);
         await rooms.AddAgentAsync(sysRoom.Id, sysOwner, coderId, "Clamped", ct);
@@ -723,7 +803,8 @@ public sealed class CollabRoomsTests
             sysOwner,
             "@Clamped announce",
             cancellationToken: ct);
-        Assert.Equal(PrincipalKind.System, systemMsg.SenderKind);
+        Assert.Equal(PrincipalKind.System, systemMsg.Message.SenderKind);
+        Assert.Equal("sent", systemMsg.DispatchStatus);
         await V050TestHelpers.WaitUntilAsync(() => server.RequestBodies.Count >= 1, ct, timeoutMs: 5000);
         var live = harness.Agents.GetByAgent(coderId)!;
         await live.WhenIdle().WaitAsync(TimeSpan.FromSeconds(5), ct);
@@ -734,7 +815,8 @@ public sealed class CollabRoomsTests
             "@Clamped inspect",
             callerTrust: MessageTrustLevel.DelegatedHuman,
             cancellationToken: ct);
-        Assert.NotNull(sentMsg);
+        Assert.NotNull(sentMsg.Message);
+        Assert.Equal("sent", sentMsg.DispatchStatus);
         await V050TestHelpers.WaitUntilAsync(() => server.RequestBodies.Count >= 2, ct, timeoutMs: 5000);
         await live.WhenIdle().WaitAsync(TimeSpan.FromSeconds(5), ct);
 
@@ -759,8 +841,8 @@ public sealed class CollabRoomsTests
         var roomA = await rooms1.CreateRoomAsync("room-a", owner, cancellationToken: Ct);
         var roomB = await rooms2.CreateRoomAsync("room-b", owner, cancellationToken: Ct);
 
-        Assert.Contains(rooms1.ListRooms(), room => room.Id == roomB.Id);
-        Assert.Contains(rooms2.ListRooms(), room => room.Id == roomA.Id);
+        Assert.Contains(rooms1.ListRoomsFor(owner.Id), room => room.Id == roomB.Id);
+        Assert.Contains(rooms2.ListRoomsFor(owner.Id), room => room.Id == roomA.Id);
 
         const int perInstance = 10;
         var post1 = Task.Run(async () =>
@@ -775,8 +857,8 @@ public sealed class CollabRoomsTests
         }, Ct);
         await Task.WhenAll(post1, post2);
 
-        var from1 = rooms1.ReadMessages(roomA.Id, limit: 100);
-        var from2 = rooms2.ReadMessages(roomA.Id, limit: 100);
+        var from1 = rooms1.ReadMessagesFor(roomA.Id, owner.Id, limit: 100);
+        var from2 = rooms2.ReadMessagesFor(roomA.Id, owner.Id, limit: 100);
         Assert.Equal(perInstance * 2, from1.Count);
         Assert.Equal(perInstance * 2, from2.Count);
     }
@@ -792,7 +874,7 @@ public sealed class CollabRoomsTests
         var room = await svc1.CreateRoomAsync("shared-room", owner, cancellationToken: Ct);
 
         Assert.NotNull(svc2.GetRoom(room.Id));
-        Assert.Single(svc2.ListRooms());
+        Assert.Single(svc2.ListRoomsFor(owner.Id));
 
         var memberA = new MessagePrincipal(PrincipalKind.RemoteUser, "joiner-a", "A");
         await svc1.SetParticipantRoleAsync(room.Id, owner, memberA, RoomRole.Collaborator, Ct);
@@ -826,5 +908,47 @@ public sealed class CollabRoomsTests
         var owner = new MessagePrincipal(PrincipalKind.Human, "owner", "Owner");
         var created = await rooms.CreateRoomAsync("direct-room", owner, cancellationToken: Ct);
         Assert.Contains(created.Id, observedEvents);
+    }
+
+    [Fact]
+    public async Task Rooms_ValidateAgentExistenceOnAddAndDegradeSafelyOnCorruptRoomsFile()
+    {
+        using var home = new TempHome();
+        await using var server = await V050MockDeepSeekServer.StartAsync(_ => V050TestHelpers.TextSse("ready"), Ct);
+        using var harness = new V050AgentRuntimeHarness(home.Root, server.BaseUrl);
+        using var rooms = new CollaborationRoomService(harness.Ctx);
+        harness.Track(rooms);
+
+        var owner = new MessagePrincipal(PrincipalKind.Human, "owner-1", "Owner");
+        var room = await rooms.CreateRoomAsync("Agent Check Room", owner, cancellationToken: Ct);
+
+        // Missing AgentId is rejected immediately when AddAgentAsync runs with tracked agent stores.
+        var missingErr = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            rooms.AddAgentAsync(room.Id, owner, AgentId.Create("agent-does-not-exist"), "Missing", Ct));
+        Assert.Contains("agent-does-not-exist", missingErr.Message, StringComparison.Ordinal);
+
+        // Creating a persistent agent (even before waking) satisfies existence validation.
+        var suspendedId = AgentId.Create("agent-suspended-known");
+        await harness.Manager.CreateAsync(
+            new AgentProfileRegistration(
+                "SuspendedKnown",
+                AgentId: suspendedId,
+                Cwd: harness.WorkspaceDir,
+                Options: new AgentOptions("test-provider", "test-model")),
+            Ct);
+        var updated = await rooms.AddAgentAsync(room.Id, owner, suspendedId, "SuspendedKnown", Ct);
+        Assert.Contains(updated.Participants, p => p.AgentId == suspendedId);
+
+        // Corrupt rooms.json degrades cleanly on startup instead of crashing service/plugin activation.
+        using var corruptHome = new TempHome();
+        var collabDir = Path.Combine(corruptHome.Root, "collab");
+        Directory.CreateDirectory(collabDir);
+        await File.WriteAllTextAsync(Path.Combine(collabDir, "rooms.json"), "{corrupt-rooms-json", Ct);
+
+        var corruptCtx = corruptHome.CreateContext();
+        using var pluginReg = new Dsh.Collab.Plugin("@deepseek-ai/dsh-collab").Apply(corruptCtx, null);
+        var recovered = corruptCtx.Get<ICollaborationRoomService>(ICollaborationRoomService.ServiceName, false);
+        Assert.NotNull(recovered);
+        Assert.Empty(recovered.ListRoomsFor(owner.Id));
     }
 }

@@ -18,7 +18,7 @@ public static class CollabTools
     private const int DefaultReadLimit = 100;
     private static readonly ToolDisclosure CollabDisclosure = new(
         "collab",
-        "Multi-user and agent collaboration rooms linked with HostShare spaces.",
+        "Collaboration room storage, role matrix, HostShare Space authorization, and agent-side room actions.",
         DefaultVisible: false);
 
     public static IDisposable Apply(Context ctx, ICollaborationRoomService rooms)
@@ -41,7 +41,7 @@ public static class CollabTools
     private static ToolDefinition CreateRoomTool(ICollaborationRoomService rooms) => new()
     {
         Name = RoomCreateTool,
-        Description = "Create a multi-user collaboration room, optionally linked to a HostShare space.",
+        Description = "Create a collaboration room with persistent storage and role policy, optionally bound to a HostShare space for member authorization.",
         Disclosure = CollabDisclosure,
         Parameters = AgentToolSchema.ObjectSchema(
             ["name"],
@@ -50,7 +50,6 @@ public static class CollabTools
                 ["name"] = AgentToolSchema.Prop("string", "Room display name."),
                 ["space_id"] = AgentToolSchema.Prop("string", "Optional HostShare space ID linking remote peer membership."),
                 ["allow_collaborator_prompts"] = AgentToolSchema.Prop("boolean", "Allow Collaborator participants to prompt room agents."),
-                ["allow_collaborator_approvals"] = AgentToolSchema.Prop("boolean", "Allow Collaborator participants to approve actions."),
                 ["allow_observer_read"] = AgentToolSchema.Prop("boolean", "Allow Observer participants to read room messages."),
                 ["require_explicit_agent_mention"] = AgentToolSchema.Prop("boolean", "Require @mention or target_agent_id to prompt an agent."),
             }),
@@ -73,7 +72,6 @@ public static class CollabTools
             var spaceId = AgentToolSchema.OptionalString(args, "space_id");
             var policy = new RoomPolicy(
                 AgentToolSchema.BoolOr(args, "allow_collaborator_prompts", true),
-                AgentToolSchema.BoolOr(args, "allow_collaborator_approvals", false),
                 AgentToolSchema.BoolOr(args, "allow_observer_read", true),
                 AgentToolSchema.BoolOr(args, "require_explicit_agent_mention", true));
             var room = await rooms.CreateRoomAsync(name, CallerPrincipal(exec), policy, spaceId, exec.Signal).ConfigureAwait(false);
@@ -92,7 +90,7 @@ public static class CollabTools
     private static ToolDefinition ListRoomsTool(ICollaborationRoomService rooms) => new()
     {
         Name = RoomListTool,
-        Description = "List collaboration rooms readable by the caller and participant counts (requires Read permission; ExternalAgent turns only see rooms they explicitly belong to).",
+        Description = "List stored collaboration rooms readable by the caller under the room role matrix and HostShare Space authorization (agent-side read view; ExternalAgent turns only see rooms they belong to).",
         Disclosure = CollabDisclosure,
         IsConcurrencySafe = _ => true,
         Parameters = AgentToolSchema.ObjectSchema(new JsonObject()),
@@ -173,7 +171,7 @@ public static class CollabTools
     private static ToolDefinition MemberSetTool(ICollaborationRoomService rooms) => new()
     {
         Name = RoomMemberSetTool,
-        Description = "Assign a non-Owner room role to a verified local or HostShare member, or remove a participant.",
+        Description = "Assign a non-Owner room role (Approver/Collaborator/Observer) to a verified local or HostShare Space member, or remove an explicit room override.",
         Disclosure = CollabDisclosure,
         Parameters = AgentToolSchema.ObjectSchema(
             ["room_id", "principal_id"],
@@ -195,20 +193,25 @@ public static class CollabTools
                     ["action"] = AgentToolSchema.Prop("string"),
                     ["role"] = AgentToolSchema.Prop("string"),
                     ["removed"] = AgentToolSchema.Prop("boolean"),
+                    ["spaceAccessStillActive"] = AgentToolSchema.Prop("boolean"),
+                    ["remainingRole"] = AgentToolSchema.Prop("string"),
+                    ["notice"] = AgentToolSchema.Prop("string"),
                     ["participantCount"] = AgentToolSchema.Prop("integer"),
                 },
                 disallowExtra: true,
                 "roomId", "principalId", "action", "participantCount"),
-            value => value.GetProperty("action").GetString() == "remove"
-                ? $"Removed member {value.GetProperty("principalId").GetString()} from room {value.GetProperty("roomId").GetString()}."
-                : $"Set member {value.GetProperty("principalId").GetString()} role in room {value.GetProperty("roomId").GetString()}."),
+            value => value.TryGetProperty("notice", out var notice)
+                ? notice.GetString()!
+                : value.GetProperty("action").GetString() == "remove"
+                    ? $"Removed member {value.GetProperty("principalId").GetString()} from room {value.GetProperty("roomId").GetString()}."
+                    : $"Set member {value.GetProperty("principalId").GetString()} role in room {value.GetProperty("roomId").GetString()}."),
         Execute = (args, exec) => ExecuteMemberSetAsync(rooms, args, exec),
     };
 
     private static ToolDefinition PostRoomTool(ICollaborationRoomService rooms) => new()
     {
         Name = RoomPostTool,
-        Description = "Post a message to a collaboration room where the caller has Post permission, optionally targeting an @agent participant (ExternalAgent turns cannot target another agent).",
+        Description = "Post a message to a collaboration room log where the caller has Post permission, optionally dispatching to an @agent participant (agent-side action; ExternalAgent turns and Agent senders cannot target another agent).",
         Disclosure = CollabDisclosure,
         Parameters = AgentToolSchema.ObjectSchema(
             ["room_id", "body"],
@@ -243,7 +246,8 @@ public static class CollabTools
             var replyTo = AgentToolSchema.OptionalString(args, "reply_to_message_id");
             var caller = CallerPrincipal(exec);
             var callerTrust = CallerAttribution(exec)?.TrustLevel;
-            var message = await rooms.PostMessageAsync(roomId, caller, body, targetAgentId, replyTo, exec.Signal, callerTrust).ConfigureAwait(false);
+            var posted = await rooms.PostMessageAsync(roomId, caller, body, targetAgentId, replyTo, exec.Signal, callerTrust).ConfigureAwait(false);
+            var message = posted.Message;
             var result = new JsonObject
             {
                 ["messageId"] = message.MessageId,
@@ -251,22 +255,11 @@ public static class CollabTools
                 ["seq"] = message.Seq,
             };
             if (message.TargetAgentId is { } target)
-            {
                 result["targetAgentId"] = target.Value;
-                var diagnostic = rooms.ReadMessagesFor(roomId, caller.Id, afterSeq: message.Seq, limit: 20)
-                    .FirstOrDefault(m => string.Equals(m.ReplyToMessageId, message.MessageId, StringComparison.Ordinal)
-                        && m.SenderKind == PrincipalKind.System
-                        && m.Body.StartsWith("[Diagnostic]", StringComparison.Ordinal));
-                if (diagnostic is not null)
-                {
-                    result["dispatchStatus"] = "rejected";
-                    result["dispatchError"] = diagnostic.Body;
-                }
-                else
-                {
-                    result["dispatchStatus"] = "sent";
-                }
-            }
+            if (posted.DispatchStatus is { } dispatchStatus)
+                result["dispatchStatus"] = dispatchStatus;
+            if (posted.DispatchError is { } dispatchError)
+                result["dispatchError"] = dispatchError;
             return result;
         },
     };
@@ -274,7 +267,7 @@ public static class CollabTools
     private static ToolDefinition ReadRoomTool(ICollaborationRoomService rooms) => new()
     {
         Name = RoomReadTool,
-        Description = "Read messages from a collaboration room where the caller has Read permission after a sequence cursor.",
+        Description = "Read persisted messages from a collaboration room log where the caller has Read permission under the room role matrix or HostShare Space authorization.",
         Disclosure = CollabDisclosure,
         IsConcurrencySafe = _ => true,
         Parameters = AgentToolSchema.ObjectSchema(
@@ -339,16 +332,9 @@ public static class CollabTools
         var actor = CallerPrincipal(exec);
         if (action == "remove")
         {
-            var removed = await rooms.RemoveParticipantAsync(roomId, actor, principalId, exec.Signal).ConfigureAwait(false);
+            var removal = await rooms.RemoveParticipantAsync(roomId, actor, principalId, exec.Signal).ConfigureAwait(false);
             var current = rooms.GetRoom(roomId);
-            return new JsonObject
-            {
-                ["roomId"] = roomId.Value,
-                ["principalId"] = principalId,
-                ["action"] = "remove",
-                ["removed"] = removed,
-                ["participantCount"] = current?.Participants.Count ?? 0,
-            };
+            return BuildMemberRemoveResult(roomId, principalId, removal, current?.Participants.Count ?? 0);
         }
         if (action != "set")
             throw new ArgumentException($"Unsupported room_member_set action '{action}'.");
@@ -365,6 +351,29 @@ public static class CollabTools
             ["role"] = role.ToString(),
             ["participantCount"] = updated.Participants.Count,
         };
+    }
+
+    private static JsonObject BuildMemberRemoveResult(
+        RoomId roomId,
+        string principalId,
+        RoomParticipantRemovalResult removal,
+        int participantCount)
+    {
+        var result = new JsonObject
+        {
+            ["roomId"] = roomId.Value,
+            ["principalId"] = principalId,
+            ["action"] = "remove",
+            ["removed"] = removal.Removed,
+            ["participantCount"] = participantCount,
+        };
+        if (removal.SpaceAccessStillActive)
+            result["spaceAccessStillActive"] = true;
+        if (removal.RemainingRole is { } remainingRole)
+            result["remainingRole"] = remainingRole.ToString();
+        if (removal.Notice is { } notice)
+            result["notice"] = notice;
+        return result;
     }
 
     private static JsonObject SerializeRoomSummary(CollaborationRoom room)

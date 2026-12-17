@@ -28,7 +28,6 @@ public static class RoomActions
     public const string Read = "read";
     public const string Post = "post";
     public const string PromptAgent = "prompt-agent";
-    public const string Approve = "approve";
     public const string ManageMembers = "manage-members";
 }
 
@@ -43,7 +42,6 @@ public sealed record RoomParticipant(
 
 public sealed record RoomPolicy(
     bool AllowCollaboratorPrompts = true,
-    bool AllowCollaboratorApprovals = false,
     bool AllowObserverRead = true,
     bool RequireExplicitAgentMention = true);
 
@@ -82,6 +80,18 @@ public interface IHostShareRoomSpaceAuthority
     HostShareRoomMember? ResolveSpaceMember(string spaceId, string nodeId);
 }
 
+public sealed record RoomParticipantRemovalResult(
+    bool Removed,
+    bool SpaceAccessStillActive = false,
+    RoomRole? RemainingRole = null,
+    string? SpaceId = null,
+    string? Notice = null);
+
+public sealed record RoomPostResult(
+    RoomMessage Message,
+    string? DispatchStatus = null,
+    string? DispatchError = null);
+
 public interface ICollaborationRoomService
 {
     const string ServiceName = "collabRooms";
@@ -97,8 +107,6 @@ public interface ICollaborationRoomService
 
     CollaborationRoom? GetRoom(RoomId roomId);
 
-    IReadOnlyList<CollaborationRoom> ListRooms();
-
     IReadOnlyList<CollaborationRoom> ListRoomsFor(string principalId);
 
     Task<CollaborationRoom> SetParticipantRoleAsync(
@@ -108,7 +116,7 @@ public interface ICollaborationRoomService
         RoomRole role,
         CancellationToken cancellationToken = default);
 
-    Task<bool> RemoveParticipantAsync(
+    Task<RoomParticipantRemovalResult> RemoveParticipantAsync(
         RoomId roomId,
         MessagePrincipal actor,
         string principalId,
@@ -121,7 +129,7 @@ public interface ICollaborationRoomService
         string? displayName = null,
         CancellationToken cancellationToken = default);
 
-    Task<RoomMessage> PostMessageAsync(
+    Task<RoomPostResult> PostMessageAsync(
         RoomId roomId,
         MessagePrincipal sender,
         string body,
@@ -129,8 +137,6 @@ public interface ICollaborationRoomService
         string? replyToMessageId = null,
         CancellationToken cancellationToken = default,
         MessageTrustLevel? callerTrust = null);
-
-    IReadOnlyList<RoomMessage> ReadMessages(RoomId roomId, long afterSeq = 0, int limit = 100);
 
     IReadOnlyList<RoomMessage> ReadMessagesFor(RoomId roomId, string principalId, long afterSeq = 0, int limit = 100);
 

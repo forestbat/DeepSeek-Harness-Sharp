@@ -73,28 +73,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         var roomId = RoomId.New();
         var normalizedSpaceId = string.IsNullOrWhiteSpace(spaceId) ? null : spaceId.Trim();
         var authority = ResolveAuthority();
-        if (normalizedSpaceId is not null)
-        {
-            if (authority is not null)
-            {
-                if (!authority.IsSpaceKnown(normalizedSpaceId))
-                {
-                    throw new InvalidOperationException(
-                        $"HostShare space '{normalizedSpaceId}' was not found; create the space first with `dsharp host share space create` or omit space_id.");
-                }
-                if (owner.Kind == PrincipalKind.RemoteUser && authority.ResolveSpaceMember(normalizedSpaceId, owner.Id) is null)
-                {
-                    throw new UnauthorizedAccessException(
-                        $"Principal '{owner.Id}' is not an active member of HostShare space '{normalizedSpaceId}'; join or invite the space first.");
-                }
-            }
-            else
-            {
-                Ctx.LoggerFor("collab").Warn(
-                    "%s",
-                    $"Room '{roomId.Value}' bound to space '{normalizedSpaceId}' without IHostShareRoomSpaceAuthority in this process; membership falls back to explicit room participants until opened in the host process.");
-            }
-        }
+        ValidateRoomSpaceBinding(roomId, owner, normalizedSpaceId, authority);
 
         var room = new CollaborationRoom(
             roomId,
@@ -106,47 +85,27 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
             now,
             normalizedSpaceId);
 
-        await WaitPersistAsync(cancellationToken).ConfigureAwait(false);
-        try
+        await RunUnderPersistLockAsync(createDirectory: true, ct =>
         {
-            using var fileLock = AcquireRoomFileLock(cancellationToken, createDirectory: true);
             CollabRoomsDocument snapshot;
             FileStatStamp? previousStamp;
             lock (_stateLock)
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                ct.ThrowIfCancellationRequested();
                 ReloadRoomsFromDiskLocked();
                 previousStamp = _roomsFileStamp;
                 _rooms[roomId] = new RoomState(room, 1);
                 snapshot = CaptureRoomsDocumentLocked();
             }
-            try
-            {
-                PersistRooms(snapshot);
-            }
-            catch
-            {
-                lock (_stateLock)
-                {
-                    _rooms.Remove(roomId);
-                    _roomsFileStamp = previousStamp;
-                }
-                throw;
-            }
-        }
-        finally
-        {
-            _persistLock.Release();
-        }
+            PersistSnapshotOrRollback(snapshot, state: null, previousRoom: null, previousStamp, removeRoomId: roomId);
+            return true;
+        }, cancellationToken).ConfigureAwait(false);
         NotifyRoomChanged(roomId);
         return room;
     }
 
     public CollaborationRoom? GetRoom(RoomId roomId)
         => ReadRoomsState(() => _rooms.TryGetValue(roomId, out var state) ? state.Room : null);
-
-    public IReadOnlyList<CollaborationRoom> ListRooms()
-        => ReadRoomsState(() => _rooms.Values.Select(entry => entry.Room).OrderBy(room => room.CreatedAt).ToList());
 
     public IReadOnlyList<CollaborationRoom> ListRoomsFor(string principalId)
     {
@@ -174,51 +133,31 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
 
         var now = NowMs();
         var authority = ResolveAuthority();
-        CollaborationRoom updatedRoom;
-        await WaitPersistAsync(cancellationToken).ConfigureAwait(false);
-        try
+        var updatedRoom = await RunUnderPersistLockAsync(createDirectory: true, ct =>
         {
-            using var fileLock = AcquireRoomFileLock(cancellationToken, createDirectory: true);
             CollabRoomsDocument snapshot;
             RoomState state;
             CollaborationRoom previousRoom;
             FileStatStamp? previousStamp;
             lock (_stateLock)
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                ct.ThrowIfCancellationRequested();
                 ReloadRoomsFromDiskLocked();
                 previousStamp = _roomsFileStamp;
                 state = RequireRoomLocked(roomId);
                 previousRoom = state.Room;
                 AssertCanPerformLocked(state.Room, actor.Id, RoomActions.ManageMembers, authority);
                 ValidateMemberRoleTargetLocked(state.Room, member.Id, authority);
-                updatedRoom = UpsertParticipant(state.Room, CreateParticipant(member, role, now), now);
-                state.Room = updatedRoom;
-                snapshot = CaptureRoomsDocumentLocked();
+                snapshot = UpdateRoomAndCaptureLocked(state, UpsertParticipant(state.Room, CreateParticipant(member, role, now), now));
             }
-            try
-            {
-                PersistRooms(snapshot);
-            }
-            catch
-            {
-                lock (_stateLock)
-                {
-                    state.Room = previousRoom;
-                    _roomsFileStamp = previousStamp;
-                }
-                throw;
-            }
-        }
-        finally
-        {
-            _persistLock.Release();
-        }
+            PersistSnapshotOrRollback(snapshot, state, previousRoom, previousStamp);
+            return state.Room;
+        }, cancellationToken).ConfigureAwait(false);
         NotifyRoomChanged(roomId);
         return updatedRoom;
     }
 
-    public async Task<bool> RemoveParticipantAsync(
+    public async Task<RoomParticipantRemovalResult> RemoveParticipantAsync(
         RoomId roomId,
         MessagePrincipal actor,
         string principalId,
@@ -229,18 +168,16 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
 
         var now = NowMs();
         var authority = ResolveAuthority();
-        var removed = false;
-        await WaitPersistAsync(cancellationToken).ConfigureAwait(false);
-        try
+        var removal = await RunUnderPersistLockAsync(createDirectory: true, ct =>
         {
-            using var fileLock = AcquireRoomFileLock(cancellationToken, createDirectory: true);
             CollabRoomsDocument? snapshot = null;
             RoomState? state = null;
             CollaborationRoom? previousRoom = null;
             FileStatStamp? previousStamp = null;
+            RoomParticipantRemovalResult result;
             lock (_stateLock)
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                ct.ThrowIfCancellationRequested();
                 ReloadRoomsFromDiskLocked();
                 previousStamp = _roomsFileStamp;
                 state = RequireRoomLocked(roomId);
@@ -248,33 +185,17 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
                 AssertCanPerformLocked(state.Room, actor.Id, RoomActions.ManageMembers, authority);
                 if (string.Equals(state.Room.OwnerPrincipalId, principalId, StringComparison.Ordinal))
                     throw new InvalidOperationException($"Cannot remove room owner '{principalId}' from room '{roomId.Value}'.");
+                bool removed;
                 (removed, snapshot) = RemoveMatchingParticipantLocked(state, principalId, now);
+                result = BuildRemovalResultLocked(state.Room, principalId, removed, authority);
             }
             if (snapshot is not null)
-            {
-                try
-                {
-                    PersistRooms(snapshot);
-                }
-                catch
-                {
-                    lock (_stateLock)
-                    {
-                        if (state is not null && previousRoom is not null)
-                            state.Room = previousRoom;
-                        _roomsFileStamp = previousStamp;
-                    }
-                    throw;
-                }
-            }
-        }
-        finally
-        {
-            _persistLock.Release();
-        }
-        if (removed)
+                PersistSnapshotOrRollback(snapshot, state, previousRoom, previousStamp);
+            return result;
+        }, cancellationToken).ConfigureAwait(false);
+        if (removal.Removed)
             NotifyRoomChanged(roomId);
-        return removed;
+        return removal;
     }
 
     public async Task<CollaborationRoom> AddAgentAsync(
@@ -289,23 +210,25 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
 
         var now = NowMs();
         var authority = ResolveAuthority();
-        CollaborationRoom updatedRoom;
-        await WaitPersistAsync(cancellationToken).ConfigureAwait(false);
-        try
+        var updatedRoom = await RunUnderPersistLockAsync(createDirectory: true, ct =>
         {
-            using var fileLock = AcquireRoomFileLock(cancellationToken, createDirectory: true);
+            lock (_stateLock)
+            {
+                ct.ThrowIfCancellationRequested();
+                ReloadRoomsFromDiskLocked();
+                AssertCanPerformLocked(RequireRoomLocked(roomId).Room, actor.Id, RoomActions.ManageMembers, authority);
+            }
+            // Check tracked agent stores outside _stateLock so external stores never nest locks with _stateLock.
+            AssertTargetAgentExistsIfTracked(agentId);
             CollabRoomsDocument snapshot;
             RoomState state;
             CollaborationRoom previousRoom;
             FileStatStamp? previousStamp;
             lock (_stateLock)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                ReloadRoomsFromDiskLocked();
                 previousStamp = _roomsFileStamp;
                 state = RequireRoomLocked(roomId);
                 previousRoom = state.Room;
-                AssertCanPerformLocked(state.Room, actor.Id, RoomActions.ManageMembers, authority);
                 var participant = new RoomParticipant(
                     agentId.Value,
                     PrincipalKind.Agent,
@@ -313,35 +236,18 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
                     RoomRole.AgentParticipant,
                     now,
                     AgentId: agentId);
-                updatedRoom = UpsertParticipant(state.Room, participant, now);
-                state.Room = updatedRoom;
-                snapshot = CaptureRoomsDocumentLocked();
+                snapshot = UpdateRoomAndCaptureLocked(state, UpsertParticipant(state.Room, participant, now));
             }
-            try
-            {
-                PersistRooms(snapshot);
-            }
-            catch
-            {
-                lock (_stateLock)
-                {
-                    state.Room = previousRoom;
-                    _roomsFileStamp = previousStamp;
-                }
-                throw;
-            }
-        }
-        finally
-        {
-            _persistLock.Release();
-        }
+            PersistSnapshotOrRollback(snapshot, state, previousRoom, previousStamp);
+            return state.Room;
+        }, cancellationToken).ConfigureAwait(false);
 
         EnsureBusSubscription();
         NotifyRoomChanged(roomId);
         return updatedRoom;
     }
 
-    public async Task<RoomMessage> PostMessageAsync(
+    public async Task<RoomPostResult> PostMessageAsync(
         RoomId roomId,
         MessagePrincipal sender,
         string body,
@@ -352,69 +258,27 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sender.Id);
         ArgumentException.ThrowIfNullOrWhiteSpace(body);
-        if (sender.Kind == PrincipalKind.Agent && targetAgentId is not null)
-            throw new UnauthorizedAccessException("Agent principals cannot explicitly target another agent with target_agent_id in collaboration rooms.");
+        if ((sender.Kind == PrincipalKind.Agent || callerTrust == MessageTrustLevel.ExternalAgent) && targetAgentId is not null)
+            throw new UnauthorizedAccessException("Agent senders and ExternalAgent turns cannot target another agent with target_agent_id in collaboration rooms.");
         var bodyBytes = Encoding.UTF8.GetByteCount(body);
         if (bodyBytes > MaxMessageBytes)
             throw new InvalidOperationException($"Room message exceeds maximum size of {MaxMessageBytes} bytes.");
 
         var now = NowMs();
         var authority = ResolveAuthority();
-        RoomMessage message;
-        CollaborationRoom roomSnapshot;
-        AgentId? resolvedTargetAgent;
-        RoomRole senderRole;
-
-        await WaitPersistAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            using var fileLock = AcquireRoomFileLock(cancellationToken, createDirectory: true);
-            RoomState state;
-            CollaborationRoom previousRoom;
-            long previousNextSeq;
-            int previousMessageBytes;
-            lock (_stateLock)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                ReloadRoomsFromDiskLocked();
-                state = RequireRoomLocked(roomId);
-                previousRoom = state.Room;
-                previousNextSeq = state.NextSeq;
-                previousMessageBytes = state.MessageBytes;
-                (message, roomSnapshot, resolvedTargetAgent, senderRole) =
-                    AppendMessageLocked(state, roomId, sender, body, bodyBytes, targetAgentId, replyToMessageId, now, authority);
-            }
-            try
-            {
-                AppendMessage(message);
-            }
-            catch
-            {
-                lock (_stateLock)
-                {
-                    if (state.Messages.Count > 0 && string.Equals(state.Messages[^1].MessageId, message.MessageId, StringComparison.Ordinal))
-                        state.Messages.RemoveAt(state.Messages.Count - 1);
-                    state.Room = previousRoom;
-                    state.NextSeq = previousNextSeq;
-                    state.MessageBytes = previousMessageBytes;
-                }
-                throw;
-            }
-        }
-        finally
-        {
-            _persistLock.Release();
-        }
+        var (message, roomSnapshot, resolvedTargetAgent, senderRole) = await RunUnderPersistLockAsync(
+            createDirectory: true,
+            ct => PersistMessageAppend(roomId, sender, body, bodyBytes, targetAgentId, replyToMessageId, callerTrust, now, authority, ct),
+            cancellationToken).ConfigureAwait(false);
 
         NotifyRoomChanged(roomId);
-        if (resolvedTargetAgent is { } agentTarget)
-            await DispatchAgentPromptAsync(roomSnapshot, message, senderRole, agentTarget, callerTrust, cancellationToken).ConfigureAwait(false);
+        if (resolvedTargetAgent is not { } agentTarget)
+            return new RoomPostResult(message);
 
-        return message;
+        var (dispatchStatus, dispatchError) = await DispatchAgentPromptAsync(
+            roomSnapshot, message, senderRole, agentTarget, callerTrust, cancellationToken).ConfigureAwait(false);
+        return new RoomPostResult(message, dispatchStatus, dispatchError);
     }
-
-    public IReadOnlyList<RoomMessage> ReadMessages(RoomId roomId, long afterSeq = 0, int limit = 100)
-        => ReadMessagesCore(roomId, principalId: null, afterSeq, limit);
 
     public IReadOnlyList<RoomMessage> ReadMessagesFor(RoomId roomId, string principalId, long afterSeq = 0, int limit = 100)
     {
@@ -456,6 +320,52 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
     private IHostShareRoomSpaceAuthority? ResolveAuthority()
         => Ctx.Get<IHostShareRoomSpaceAuthority>(IHostShareRoomSpaceAuthority.ServiceName, false);
 
+    private (RoomMessage Message, CollaborationRoom Room, AgentId? TargetAgent, RoomRole SenderRole) PersistMessageAppend(
+        RoomId roomId,
+        MessagePrincipal sender,
+        string body,
+        int bodyBytes,
+        AgentId? targetAgentId,
+        string? replyToMessageId,
+        MessageTrustLevel? callerTrust,
+        long now,
+        IHostShareRoomSpaceAuthority? authority,
+        CancellationToken cancellationToken)
+    {
+        RoomState state;
+        CollaborationRoom previousRoom;
+        long previousNextSeq;
+        int previousMessageBytes;
+        (RoomMessage Message, CollaborationRoom Room, AgentId? TargetAgent, RoomRole SenderRole) appended;
+        lock (_stateLock)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ReloadRoomsFromDiskLocked();
+            state = RequireRoomLocked(roomId);
+            previousRoom = state.Room;
+            previousNextSeq = state.NextSeq;
+            previousMessageBytes = state.MessageBytes;
+            appended = AppendMessageLocked(state, roomId, sender, body, bodyBytes, targetAgentId, replyToMessageId, callerTrust, now, authority);
+        }
+        try
+        {
+            AppendMessage(appended.Message);
+            return appended;
+        }
+        catch
+        {
+            lock (_stateLock)
+            {
+                if (state.Messages.Count > 0 && string.Equals(state.Messages[^1].MessageId, appended.Message.MessageId, StringComparison.Ordinal))
+                    state.Messages.RemoveAt(state.Messages.Count - 1);
+                state.Room = previousRoom;
+                state.NextSeq = previousNextSeq;
+                state.MessageBytes = previousMessageBytes;
+            }
+            throw;
+        }
+    }
+
     private (RoomMessage Message, CollaborationRoom Room, AgentId? TargetAgent, RoomRole SenderRole) AppendMessageLocked(
         RoomState state,
         RoomId roomId,
@@ -464,6 +374,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         int bodyBytes,
         AgentId? targetAgentId,
         string? replyToMessageId,
+        MessageTrustLevel? callerTrust,
         long now,
         IHostShareRoomSpaceAuthority? authority)
     {
@@ -475,7 +386,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
             throw new InvalidOperationException($"Room '{roomId.Value}' reached maximum message byte budget ({MaxBytesPerRoom} bytes).");
         var senderRole = ResolveRoleLocked(state.Room, sender.Id, authority)
             ?? throw new UnauthorizedAccessException($"Principal '{sender.Id}' is not a participant of room '{roomId.Value}'.");
-        var resolvedTargetAgent = sender.Kind == PrincipalKind.Agent
+        var resolvedTargetAgent = sender.Kind == PrincipalKind.Agent || callerTrust == MessageTrustLevel.ExternalAgent
             ? null
             : ResolveTargetAgent(state.Room, body, targetAgentId);
         if (resolvedTargetAgent is not null)
@@ -497,10 +408,10 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         return (message, state.Room, resolvedTargetAgent, senderRole);
     }
 
-    private IReadOnlyList<RoomMessage> ReadMessagesCore(RoomId roomId, string? principalId, long afterSeq, int limit)
+    private IReadOnlyList<RoomMessage> ReadMessagesCore(RoomId roomId, string principalId, long afterSeq, int limit)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-        var authority = principalId is null ? null : ResolveAuthority();
+        var authority = ResolveAuthority();
         lock (_stateLock)
         {
             if (!AreRoomsStaleLocked()
@@ -508,8 +419,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
                 && cached.MessagesLoaded
                 && cached.MessagesStamp == CurrentMessagesStamp(roomId))
             {
-                if (principalId is not null)
-                    AssertCanPerformLocked(cached.Room, principalId, RoomActions.Read, authority);
+                AssertCanPerformLocked(cached.Room, principalId, RoomActions.Read, authority);
                 return FilterMessages(cached.Messages, afterSeq, limit);
             }
         }
@@ -522,8 +432,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
             {
                 ReloadRoomsFromDiskLocked();
                 var state = RequireRoomLocked(roomId);
-                if (principalId is not null)
-                    AssertCanPerformLocked(state.Room, principalId, RoomActions.Read, authority);
+                AssertCanPerformLocked(state.Room, principalId, RoomActions.Read, authority);
                 EnsureMessagesLoadedLocked(state);
                 return FilterMessages(state.Messages, afterSeq, limit);
             }
@@ -539,7 +448,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
             ? []
             : messages.Where(msg => msg.Seq > afterSeq).OrderBy(msg => msg.Seq).Take(limit).ToList();
 
-    private async Task DispatchAgentPromptAsync(
+    private async Task<(string DispatchStatus, string? DispatchError)> DispatchAgentPromptAsync(
         CollaborationRoom room,
         RoomMessage roomMessage,
         RoomRole senderRole,
@@ -553,20 +462,15 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         var bus = Ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false);
         if (bus is null)
         {
-            await EmitRejectedDiagnosticAsync(
-                room.Id,
-                roomMessage.MessageId,
-                targetAgentId,
-                agentDisplayName,
-                "Agent message bus (IAgentMessageBus) is unavailable; enable agent messaging to dispatch @agent mentions in collaboration rooms.",
-                cancellationToken).ConfigureAwait(false);
-            return;
+            const string missingBusReason = "Agent message bus (IAgentMessageBus) is unavailable; enable agent messaging to dispatch @agent mentions in collaboration rooms.";
+            await EmitRejectedDiagnosticAsync(room.Id, roomMessage.MessageId, targetAgentId, agentDisplayName, missingBusReason, cancellationToken)
+                .ConfigureAwait(false);
+            return ("rejected", missingBusReason);
         }
 
         EnsureBusSubscription(bus);
         var correlationId = $"room:{room.Id.Value}:{roomMessage.MessageId}";
         RecordPendingPrompt(correlationId, room.Id, roomMessage.MessageId, targetAgentId, agentDisplayName);
-
         var envelope = BuildPromptEnvelope(room, roomMessage, senderRole, targetAgentId, correlationId, callerTrust);
         AgentDeliveryResult result;
         try
@@ -575,20 +479,34 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         }
         catch (InvalidOperationException error)
         {
-            lock (_stateLock)
-                _pendingPrompts.Remove(correlationId);
-            await EmitRejectedDiagnosticAsync(room.Id, roomMessage.MessageId, targetAgentId, agentDisplayName, error.Message, cancellationToken)
+            return await FailDispatchAsync(correlationId, room.Id, roomMessage.MessageId, targetAgentId, agentDisplayName, error.Message, cancellationToken)
                 .ConfigureAwait(false);
-            return;
         }
 
         if (result.Status == AgentDeliveryStatus.Rejected)
         {
-            lock (_stateLock)
-                _pendingPrompts.Remove(correlationId);
-            await EmitRejectedDiagnosticAsync(room.Id, roomMessage.MessageId, targetAgentId, agentDisplayName, result.Reason, cancellationToken)
+            return await FailDispatchAsync(correlationId, room.Id, roomMessage.MessageId, targetAgentId, agentDisplayName, result.Reason, cancellationToken)
                 .ConfigureAwait(false);
         }
+
+        return ("sent", null);
+    }
+
+    private async Task<(string DispatchStatus, string DispatchError)> FailDispatchAsync(
+        string correlationId,
+        RoomId roomId,
+        string replyToMessageId,
+        AgentId targetAgentId,
+        string agentDisplayName,
+        string? reason,
+        CancellationToken cancellationToken)
+    {
+        lock (_stateLock)
+            _pendingPrompts.Remove(correlationId);
+        var detail = string.IsNullOrWhiteSpace(reason) ? "rejected" : reason;
+        await EmitRejectedDiagnosticAsync(roomId, replyToMessageId, targetAgentId, agentDisplayName, detail, cancellationToken)
+            .ConfigureAwait(false);
+        return ("rejected", detail);
     }
 
     private void RecordPendingPrompt(string correlationId, RoomId roomId, string messageId, AgentId agentId, string displayName)
@@ -993,19 +911,130 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
 
     private static bool CanPerformRoomAction(RoomRole role, RoomPolicy policy, string action) => role switch
     {
-        RoomRole.Owner => action is RoomActions.Read or RoomActions.Post or RoomActions.PromptAgent or RoomActions.Approve or RoomActions.ManageMembers,
-        RoomRole.Approver => action is RoomActions.Read or RoomActions.Post or RoomActions.PromptAgent or RoomActions.Approve,
+        RoomRole.Owner => action is RoomActions.Read or RoomActions.Post or RoomActions.PromptAgent or RoomActions.ManageMembers,
+        RoomRole.Approver => action is RoomActions.Read or RoomActions.Post or RoomActions.PromptAgent,
         RoomRole.Collaborator => action switch
         {
             RoomActions.Read or RoomActions.Post => true,
             RoomActions.PromptAgent => policy.AllowCollaboratorPrompts,
-            RoomActions.Approve => policy.AllowCollaboratorApprovals,
             _ => false,
         },
         RoomRole.Observer => action == RoomActions.Read && policy.AllowObserverRead,
         RoomRole.AgentParticipant => action is RoomActions.Read or RoomActions.Post,
         _ => false,
     };
+
+    private async Task<T> RunUnderPersistLockAsync<T>(
+        bool createDirectory,
+        Func<CancellationToken, T> action,
+        CancellationToken cancellationToken)
+    {
+        await WaitPersistAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            using var fileLock = AcquireRoomFileLock(cancellationToken, createDirectory);
+            return action(cancellationToken);
+        }
+        finally
+        {
+            _persistLock.Release();
+        }
+    }
+
+    private void PersistSnapshotOrRollback(
+        CollabRoomsDocument snapshot,
+        RoomState? state,
+        CollaborationRoom? previousRoom,
+        FileStatStamp? previousStamp,
+        RoomId? removeRoomId = null)
+    {
+        try
+        {
+            PersistRooms(snapshot);
+        }
+        catch
+        {
+            lock (_stateLock)
+            {
+                if (removeRoomId is { } rid)
+                    _rooms.Remove(rid);
+                else if (state is not null && previousRoom is not null)
+                    state.Room = previousRoom;
+                _roomsFileStamp = previousStamp;
+            }
+            throw;
+        }
+    }
+
+    private CollabRoomsDocument UpdateRoomAndCaptureLocked(RoomState state, CollaborationRoom updatedRoom)
+    {
+        state.Room = updatedRoom;
+        return CaptureRoomsDocumentLocked();
+    }
+
+    private RoomParticipantRemovalResult BuildRemovalResultLocked(
+        CollaborationRoom room,
+        string principalId,
+        bool removed,
+        IHostShareRoomSpaceAuthority? authority)
+    {
+        if (string.IsNullOrWhiteSpace(room.SpaceId) || ResolveRoleLocked(room, principalId, authority) is not { } remainingRole)
+            return new RoomParticipantRemovalResult(removed);
+        var prefix = removed
+            ? $"Removed explicit room membership for '{principalId}', while access remains active as {remainingRole}"
+            : $"No explicit room override existed for '{principalId}', and access remains active as {remainingRole}";
+        var notice = $"{prefix} via bound HostShare space '{room.SpaceId}'. Full revocation requires `dsharp host share revoke {room.SpaceId} {principalId}`.";
+        return new RoomParticipantRemovalResult(removed, SpaceAccessStillActive: true, remainingRole, room.SpaceId, notice);
+    }
+
+    private void ValidateRoomSpaceBinding(
+        RoomId roomId,
+        MessagePrincipal owner,
+        string? normalizedSpaceId,
+        IHostShareRoomSpaceAuthority? authority)
+    {
+        if (normalizedSpaceId is null)
+            return;
+        if (authority is null)
+        {
+            Ctx.LoggerFor("collab").Warn(
+                "%s",
+                $"Room '{roomId.Value}' bound to space '{normalizedSpaceId}' without IHostShareRoomSpaceAuthority in this process; membership falls back to explicit room participants until opened in the host process.");
+            return;
+        }
+        if (!authority.IsSpaceKnown(normalizedSpaceId))
+        {
+            throw new InvalidOperationException(
+                $"HostShare space '{normalizedSpaceId}' was not found; create the space first with `dsharp host share space-create <name>` or omit space_id.");
+        }
+        // Local host principals (`Human`, `Agent`, and `System`) act as trusted operators on this host when binding a known HostShare space.
+        // Remote and external principals (`RemoteUser` and `ExternalChannel`) must hold active membership in that space before owning a space-bound room.
+        if (owner.Kind is PrincipalKind.RemoteUser or PrincipalKind.ExternalChannel
+            && (authority.ResolveSpaceMember(normalizedSpaceId, owner.Id) is not { } creatorMember
+                || (creatorMember.ExpiresAtUtc is { } exp && exp <= _clock.GetUtcNow())))
+        {
+            throw new UnauthorizedAccessException(
+                $"Principal '{owner.Id}' is not an active member of HostShare space '{normalizedSpaceId}'; join or invite the space first.");
+        }
+    }
+
+    private void AssertTargetAgentExistsIfTracked(AgentId agentId)
+    {
+        var manager = Ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, false);
+        var directory = Ctx.Get<IAgentDirectoryStore>(IAgentDirectoryStore.ServiceName, false);
+        var registry = Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false);
+        if (manager is null && directory is null && registry is null)
+            return;
+
+        var exists = manager?.Get(agentId) is not null
+            || directory?.Get(agentId) is not null
+            || registry?.GetByAgent(agentId) is not null;
+        if (!exists)
+        {
+            throw new InvalidOperationException(
+                $"Agent '{agentId.Value}' was not found; create it first with agent_spawn / agent_targets before adding it to a collaboration room.");
+        }
+    }
 
     private void AssertCanPerformLocked(CollaborationRoom room, string principalId, string action, IHostShareRoomSpaceAuthority? authority)
     {
@@ -1044,7 +1073,15 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
             using var fileLock = OwnerOnlyStorage.AcquireLockFile(LockFilePath(), createDirectory: false, timeout: LockTimeout);
             lock (_stateLock)
             {
-                ReloadRoomsFromDiskLocked();
+                try
+                {
+                    ReloadRoomsFromDiskLocked();
+                }
+                catch (Exception error) when (error is JsonException or InvalidDataException)
+                {
+                    if (RoomsFilePath() is { } roomsPath)
+                        RecordFailedRoomsLoadLocked(roomsPath, error);
+                }
                 return readLocked();
             }
         }
@@ -1102,12 +1139,20 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
             lock (_stateLock)
                 ReloadRoomsFromDiskLocked();
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
         {
-            Ctx.LoggerFor("collab").Warn("%s", $"Failed to load collaboration rooms from '{roomsPath}': {error.Message}");
             lock (_stateLock)
-                _roomsFileStamp = FileStatStamp.Missing;
+                RecordFailedRoomsLoadLocked(roomsPath, error);
         }
+    }
+
+    private void RecordFailedRoomsLoadLocked(string roomsPath, Exception error)
+    {
+        Ctx.LoggerFor("collab").Warn("%s", $"Failed to load collaboration rooms from '{roomsPath}': {error.Message}");
+        _rooms.Clear();
+        _roomsFileStamp = error is JsonException or InvalidDataException
+            ? OwnerOnlyStorage.ReadStatStamp(roomsPath)
+            : FileStatStamp.Missing;
     }
 
     private void ReloadRoomsFromDiskLocked()
@@ -1164,8 +1209,6 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
 
         if (MessagesLogPath(state.Room.Id) is { } logPath && File.Exists(logPath))
             LoadJsonlMessagesLocked(state, logPath);
-        else if (MessagesFilePath(state.Room.Id) is { } legacyPath && File.Exists(legacyPath))
-            LoadLegacyMessagesLocked(state, legacyPath);
         else
             state.MessagesStamp = FileStatStamp.Missing;
 
@@ -1194,24 +1237,10 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         state.Messages.Sort((a, b) => a.Seq.CompareTo(b.Seq));
     }
 
-    private static void LoadLegacyMessagesLocked(RoomState state, string legacyPath)
-    {
-        var (doc, verifiedStamp) = OwnerOnlyStorage.ReadJsonWithVerifiedStamp(legacyPath, DshCollabJsonContext.Default.CollabRoomMessagesDocument);
-        state.MessagesStamp = verifiedStamp;
-        if (doc is null)
-            return;
-        state.Messages.AddRange(doc.Messages.OrderBy(msg => msg.Seq));
-        state.MessageBytes = state.Messages.Sum(msg => Encoding.UTF8.GetByteCount(msg.Body));
-    }
-
     private FileStatStamp CurrentMessagesStamp(RoomId roomId)
-    {
-        if (MessagesLogPath(roomId) is { } logPath && File.Exists(logPath))
-            return OwnerOnlyStorage.ReadStatStamp(logPath);
-        if (MessagesFilePath(roomId) is { } legacyPath && File.Exists(legacyPath))
-            return OwnerOnlyStorage.ReadStatStamp(legacyPath);
-        return FileStatStamp.Missing;
-    }
+        => MessagesLogPath(roomId) is { } logPath && File.Exists(logPath)
+            ? OwnerOnlyStorage.ReadStatStamp(logPath)
+            : FileStatStamp.Missing;
 
     private FileStream? AcquireRoomFileLock(CancellationToken cancellationToken, bool createDirectory)
     {
@@ -1253,11 +1282,6 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         => _collabDirectory is null
             ? null
             : Path.Combine(_collabDirectory, MessagesDirectoryName, $"{CollabStorage.SanitizeFileSegment(roomId.Value)}.jsonl");
-
-    private string? MessagesFilePath(RoomId roomId)
-        => _collabDirectory is null
-            ? null
-            : Path.Combine(_collabDirectory, MessagesDirectoryName, $"{CollabStorage.SanitizeFileSegment(roomId.Value)}.json");
 
     private void SweepExpiredPromptsLocked(long nowMs)
     {
