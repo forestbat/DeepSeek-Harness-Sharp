@@ -3,6 +3,9 @@ using System.Text;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Documents;
+using Avalonia.Input;
+using Avalonia.Input.Platform;
+using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Media.Immutable;
@@ -54,6 +57,16 @@ public sealed class MarkdownView : UserControl
     private readonly StackPanel _root = new() { Orientation = Orientation.Vertical, Spacing = BlockSpacing };
     private readonly Dictionary<int, bool> _expandedCodeBlocks = [];
     private readonly List<Block> _blocks = [];
+    /** 按视觉顺序排好的可选中文本: 跨块拖选与复制都按这份顺序来。 */
+    private readonly List<SelectionUnit> _units = [];
+    /** 每个块产出多少个文本单元(fold 时按块截断选区, 不必重建整棵树)。 */
+    private readonly List<int> _blockUnitCounts = [];
+    private int _anchorUnit = -1;
+    private int _anchorIndex;
+    private int _focusUnit = -1;
+    private int _focusIndex;
+    private bool _dragging;
+    private bool _crossBlockSelected;
     private string _renderedText = "";
     private string _themeSignature = "";
     private bool _rebuildPosted;
@@ -68,6 +81,11 @@ public sealed class MarkdownView : UserControl
         Content = _root;
         ApplyTheme();
         ActualThemeVariantChanged += OnThemeVariantChanged;
+        // 选区横跨多个块: 每个块自己的选择只覆盖自己那一段, 拼起来才是用户拖出来的那一段。
+        AddHandler(PointerPressedEvent, OnSelectionPointerPressed, RoutingStrategies.Bubble, handledEventsToo: true);
+        AddHandler(PointerMovedEvent, OnSelectionPointerMoved, RoutingStrategies.Bubble, handledEventsToo: true);
+        AddHandler(PointerReleasedEvent, OnSelectionPointerReleased, RoutingStrategies.Tunnel, handledEventsToo: true);
+        AddHandler(KeyDownEvent, OnSelectionKeyDown, RoutingStrategies.Tunnel);
         Rebuild(force: true);
     }
 
@@ -198,10 +216,22 @@ public sealed class MarkdownView : UserControl
         }
         while (_root.Children.Count > common)
             _root.Children.RemoveAt(_root.Children.Count - 1);
+        _blockUnitCounts.RemoveRange(common, Math.Max(0, _blockUnitCounts.Count - common));
+        var kept = 0;
+        foreach (var count in _blockUnitCounts)
+            kept += count;
+        if (_units.Count > kept)
+            _units.RemoveRange(kept, _units.Count - kept);
         for (var index = common; index < blocks.Count; index += 1)
-            _root.Children.Add(CreateBlock(blocks[index]));
+        {
+            var created = CreateBlock(blocks[index]);
+            _root.Children.Add(created.Control);
+            _units.AddRange(created.Units);
+            _blockUnitCounts.Add(created.Units.Count);
+        }
         _blocks.Clear();
         _blocks.AddRange(blocks);
+        ClearCrossBlockSelection();
     }
 
     /** 把整份正文解析成块列表; 一次顺序扫过全文, 代价只与文本长度有关(与控件数量无关)。 */
@@ -289,19 +319,27 @@ public sealed class MarkdownView : UserControl
         return end < lines.Length ? end + 1 : end;
     }
 
-    private Control CreateBlock(Block block) => block.Kind switch
+    private (Control Control, List<SelectionUnit> Units) CreateBlock(Block block) => block.Kind switch
     {
         BlockKind.Heading => CreateHeading(block),
-        BlockKind.Paragraph => CreateSelectableText(block.Text),
+        BlockKind.Paragraph => FromText(block.Text),
         BlockKind.List => CreateList(block),
         BlockKind.Quote => CreateQuote(block),
         BlockKind.Code => CreateCodeBlock(block),
         _ => throw new InvalidOperationException($"unknown markdown block: {block.Kind}"),
     };
 
-    private Control CreateHeading(Block block)
+    /** 一段正文独占一个可选文本单元: 复制时它前面没有行首符号。 */
+    private (Control Control, List<SelectionUnit> Units) FromText(string text, string prefix = "")
     {
-        var control = CreateSelectableText(block.Text);
+        var (control, plain) = CreateSelectableText(text);
+        return (control, [new SelectionUnit(control, plain, prefix)]);
+    }
+
+    private (Control Control, List<SelectionUnit> Units) CreateHeading(Block block)
+    {
+        var created = FromText(block.Text);
+        var control = (SelectableTextBlock)created.Control;
         control.FontSize = block.Level switch
         {
             1 => Scaled(Heading1FontSize),
@@ -309,18 +347,23 @@ public sealed class MarkdownView : UserControl
             _ => Scaled(Heading3FontSize),
         };
         control.FontWeight = FontWeight.SemiBold;
-        return control;
+        return created;
     }
 
-    private Control CreateList(Block block)
+    private (Control Control, List<SelectionUnit> Units) CreateList(Block block)
     {
         var items = new StackPanel { Orientation = Orientation.Vertical, Spacing = InnerSpacing };
+        List<SelectionUnit> units = [];
         foreach (var item in block.Items)
-            items.Children.Add(CreateListItem(item));
-        return items;
+        {
+            var created = CreateListItem(item);
+            items.Children.Add(created.Control);
+            units.AddRange(created.Units);
+        }
+        return (items, units);
     }
 
-    private Control CreateListItem(ListItemBlock item)
+    private (Control Control, List<SelectionUnit> Units) CreateListItem(ListItemBlock item)
     {
         var grid = new Grid
         {
@@ -334,31 +377,34 @@ public sealed class MarkdownView : UserControl
             FontSize = BodySize,
             Margin = new Thickness(0, 0, ListGap, 0),
         });
-        var text = CreateSelectableText(item.Content);
+        // 整条被选中时连符号一起复制: 只抄正文会丢掉"这是第几项/是列表项"的信息。
+        var (text, plain) = CreateSelectableText(item.Content);
         Grid.SetColumn(text, 1);
         grid.Children.Add(text);
-        return grid;
+        return (grid, [new SelectionUnit(text, plain, $"{item.Marker} ")]);
     }
 
-    private Control CreateQuote(Block block)
+    private (Control Control, List<SelectionUnit> Units) CreateQuote(Block block)
     {
         var content = new StackPanel { Orientation = Orientation.Vertical, Spacing = InnerSpacing };
+        List<SelectionUnit> units = [];
         foreach (var quoted in block.Lines)
         {
-            var text = CreateSelectableText(quoted);
+            var (text, plain) = CreateSelectableText(quoted);
             text.Foreground = _secondaryBrush;
             content.Children.Add(text);
+            units.Add(new SelectionUnit(text, plain, "> "));
         }
-        return new Border
+        return (new Border
         {
             BorderBrush = _secondaryBrush,
             BorderThickness = new Thickness(QuoteBarWidth, 0, 0, 0),
             Padding = new Thickness(QuotePadding, 0, 0, 0),
             Child = content,
-        };
+        }, units);
     }
 
-    private Control CreateCodeBlock(Block block)
+    private (Control Control, List<SelectionUnit> Units) CreateCodeBlock(Block block)
     {
         var codeLines = block.Lines;
         var canToggle = codeLines.Count > CollapseThresholdLines;
@@ -371,23 +417,25 @@ public sealed class MarkdownView : UserControl
             FontSize = CaptionSize,
             Foreground = _secondaryBrush,
         });
-        panel.Children.Add(new SelectableTextBlock
+        var visibleText = string.Join('\n', visible);
+        var code = new SelectableTextBlock
         {
-            Text = string.Join('\n', visible),
+            Text = visibleText,
             FontFamily = _monoFont,
             FontSize = CodeSize,
             Foreground = _primaryBrush,
             TextWrapping = TextWrapping.Wrap,
-        });
+        };
+        panel.Children.Add(code);
         if (canToggle)
             panel.Children.Add(CreateCodeToggle(block.StartLine, codeLines.Count, isExpanded));
-        return new Border
+        return (new Border
         {
             Background = _codeBackground,
             CornerRadius = new CornerRadius(CodeCornerRadius),
             Padding = new Thickness(CodePadding),
             Child = panel,
-        };
+        }, [new SelectionUnit(code, visibleText, "")]);
     }
 
     private Button CreateCodeToggle(int blockStart, int totalLines, bool isExpanded)
@@ -414,18 +462,25 @@ public sealed class MarkdownView : UserControl
         Rebuild(force: true);
     }
 
-    private SelectableTextBlock CreateSelectableText(string text) => new()
+    /** 建一个可选文本块, 顺带回一份它渲染出来的纯文本(选区索引就是这份文本的下标)。 */
+    private (SelectableTextBlock Control, string PlainText) CreateSelectableText(string text)
     {
-        TextWrapping = TextWrapping.Wrap,
-        Foreground = _primaryBrush,
-        FontSize = BodySize,
-        Inlines = BuildInlines(text),
-    };
+        var (inlines, plainText) = BuildInlines(text);
+        var control = new SelectableTextBlock
+        {
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = _primaryBrush,
+            FontSize = BodySize,
+            Inlines = inlines,
+        };
+        return (control, plainText);
+    }
 
-    private InlineCollection BuildInlines(string text)
+    private (InlineCollection Inlines, string PlainText) BuildInlines(string text)
     {
         var inlines = new InlineCollection();
         var plain = new StringBuilder();
+        var rendered = new StringBuilder();
         var index = 0;
         while (index < text.Length)
         {
@@ -438,10 +493,15 @@ public sealed class MarkdownView : UserControl
             }
             FlushPlain(inlines, plain);
             inlines.Add(CreateRun(content, bold, italic, code));
+            rendered.Append(content);
             index = next;
         }
-        FlushPlain(inlines, plain);
-        return inlines;
+        if (plain.Length > 0)
+        {
+            rendered.Append(plain);
+            FlushPlain(inlines, plain);
+        }
+        return (inlines, rendered.ToString());
     }
 
     private static (int Next, bool Bold, bool Italic, bool Code, string? Content) ReadInlineSegment(string text, int index)
@@ -482,6 +542,144 @@ public sealed class MarkdownView : UserControl
             return;
         inlines.Add(new Run(plain.ToString()));
         plain.Clear();
+    }
+
+    /** 一个可被选中的文本单元: 控件、它渲染出来的纯文本、以及整条被选中时补在行首的符号(列表项/引用)。 */
+    private sealed record SelectionUnit(SelectableTextBlock Block, string Text, string Prefix);
+
+    private void OnSelectionPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        // 按下就是一次新选择: 上一次跨块的痕迹先收掉。
+        ClearCrossBlockSelection();
+        _dragging = false;
+        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+            return;
+        if (HitTestUnit(e.GetPosition(this)) is not { } hit)
+            return;
+        (_anchorUnit, _anchorIndex) = hit;
+        (_focusUnit, _focusIndex) = hit;
+        _dragging = true;
+    }
+
+    private void OnSelectionPointerMoved(object? sender, PointerEventArgs e)
+    {
+        if (!_dragging || !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+            return;
+        if (HitTestUnit(e.GetPosition(this)) is not { } hit)
+            return;
+        (_focusUnit, _focusIndex) = hit;
+        if (hit.Unit == _anchorUnit)
+        {
+            // 同一个块之内仍是控件自己的选区: 我们只收掉之前跨块留下的高亮。
+            ClearCrossBlockSelection();
+            return;
+        }
+        ApplyCrossBlockSelection();
+    }
+
+    private void OnSelectionPointerReleased(object? sender, PointerReleasedEventArgs e) => _dragging = false;
+
+    /** 跨块选区存在时, Ctrl+C 复制整段而不是当前块那一段。 */
+    private void OnSelectionKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (!_crossBlockSelected || e.Key != Key.C || !e.KeyModifiers.HasFlag(KeyModifiers.Control))
+            return;
+        e.Handled = true;
+        CopyCrossBlockSelectionAsync();
+    }
+
+    private async void CopyCrossBlockSelectionAsync()
+    {
+        if (TopLevel.GetTopLevel(this)?.Clipboard is not { } clipboard)
+            return;
+        try
+        {
+            await clipboard.SetTextAsync(CrossBlockText());
+        }
+        catch (Exception error) when (error is IOException or InvalidOperationException or ObjectDisposedException)
+        {
+        }
+    }
+
+    /** 指针位置 → (文本单元, 该单元内的字符下标); 落在块外时按所在行取就近的一端。 */
+    private (int Unit, int Index)? HitTestUnit(Point point)
+    {
+        if (_units.Count == 0)
+            return null;
+        for (var index = 0; index < _units.Count; index += 1)
+        {
+            var unit = _units[index];
+            var block = unit.Block;
+            if (block.TranslatePoint(default, this) is not { } origin)
+                continue;
+            var bounds = new Rect(origin, block.Bounds.Size);
+            if (bounds.Contains(point))
+            {
+                var inside = block.TextLayout is { } layout
+                    ? layout.HitTestPoint(point - origin - new Vector(block.Padding.Left, block.Padding.Top)).TextPosition
+                    : 0;
+                return (index, Math.Clamp(inside, 0, unit.Text.Length));
+            }
+            if (point.Y < bounds.Bottom)
+                return (index, point.Y <= bounds.Top ? 0 : unit.Text.Length);
+        }
+        var last = _units.Count - 1;
+        return (last, _units[last].Text.Length);
+    }
+
+    /** 把 anchor→focus 之间的块整段选中, 首尾两块部分选中, 其余块整段高亮。 */
+    private void ApplyCrossBlockSelection()
+    {
+        var (first, firstIndex, last, lastIndex) = SelectionRange();
+        for (var index = 0; index < _units.Count; index += 1)
+        {
+            var unit = _units[index];
+            var block = unit.Block;
+            if (index < first || index > last)
+            {
+                block.ClearSelection();
+                continue;
+            }
+            var start = index == first ? firstIndex : 0;
+            var end = index == last ? lastIndex : unit.Text.Length;
+            block.SelectionStart = Math.Clamp(start, 0, unit.Text.Length);
+            block.SelectionEnd = Math.Clamp(end, block.SelectionStart, unit.Text.Length);
+        }
+        _crossBlockSelected = true;
+    }
+
+    private void ClearCrossBlockSelection()
+    {
+        if (!_crossBlockSelected)
+            return;
+        _crossBlockSelected = false;
+        foreach (var unit in _units)
+            unit.Block.ClearSelection();
+    }
+
+    /** 头尾两个单元与各自的下标, 方向归一成 anchor 在前。 */
+    private (int First, int FirstIndex, int Last, int LastIndex) SelectionRange()
+        => _anchorUnit <= _focusUnit
+            ? (_anchorUnit, _anchorIndex, _focusUnit, _focusIndex)
+            : (_focusUnit, _focusIndex, _anchorUnit, _anchorIndex);
+
+    /** 跨块选中的文本: 块与块之间换行, 整条被选中的列表项补上行首符号。 */
+    private string CrossBlockText()
+    {
+        var (first, firstIndex, last, lastIndex) = SelectionRange();
+        var builder = new StringBuilder();
+        for (var index = first; index <= last && index < _units.Count; index += 1)
+        {
+            var unit = _units[index];
+            var from = Math.Clamp(index == first ? firstIndex : 0, 0, unit.Text.Length);
+            var to = Math.Clamp(index == last ? lastIndex : unit.Text.Length, from, unit.Text.Length);
+            if (builder.Length > 0)
+                builder.Append('\n');
+            if (from == 0)
+                builder.Append(unit.Prefix);
+            builder.Append(unit.Text, from, to - from);
+        }
+        return builder.ToString();
     }
 
     private static bool IsFence(string line) => line.TrimStart().StartsWith("```", StringComparison.Ordinal);

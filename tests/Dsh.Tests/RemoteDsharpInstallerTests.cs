@@ -127,13 +127,13 @@ public sealed class RemoteDsharpInstallerTests
 
         public MachineSpec Machine => machine;
 
-        public Task<RemoteProcessResult> CaptureAsync(string command, CancellationToken cancellationToken)
+        public Task<RemoteProcessResult> CaptureAsync(string command, CancellationToken cancellationToken, TimeSpan? timeout = null)
             => Task.FromResult(command.Contains("home=", StringComparison.Ordinal)
                 ? new RemoteProcessResult(0,
                     $"os=Linux\narch=x86_64\nhome=/home/dev\npath0=/home/dev/.dsharp/linux-x64/dsharp\nversion0={release}\nprotocol0={protocol}\n", "")
                 : new RemoteProcessResult(0, "Linux\nx86_64\n", ""));
 
-        public Task<string> RunAsync(string command, CancellationToken cancellationToken)
+        public Task<string> RunAsync(string command, CancellationToken cancellationToken, TimeSpan? timeout = null)
         {
             Commands.Add(command);
             if (command.Contains("home=", StringComparison.Ordinal))

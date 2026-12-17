@@ -291,10 +291,21 @@ public sealed class RemoteDsharpInstaller(IRemoteMachineTransport transport, ISs
         throw new NotSupportedException("无法识别远端平台(既非 POSIX uname, 也非 Windows)");
     }
 
+    /** 探测命令的时限: 探测只问一句"远端是什么平台/版本", 不能把调用方(尤其"测试连接")一直拖住。 */
+    private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(20);
+
     /** 探测命令: 成功返回 stdout; 远端命令失败返回 null(继续试下一种平台探测); ssh 自身失败必须抛出, 不能伪装成“平台未知”。 */
     private async Task<string?> TryRunAsync(string command, CancellationToken cancellationToken)
     {
-        var result = await transport.CaptureAsync(command, cancellationToken).ConfigureAwait(false);
+        RemoteProcessResult result;
+        try
+        {
+            result = await transport.CaptureAsync(command, cancellationToken, ProbeTimeout).ConfigureAwait(false);
+        }
+        catch (TimeoutException error)
+        {
+            throw new IOException($"连接 {transport.Machine.Target} 失败: {error.Message}", error);
+        }
         if (result.TransportFailed)
             throw new IOException($"连接 {transport.Machine.Target} 失败: {result.FailureDetail}");
         return result.ExitCode == 0 ? result.StdOut : null;
