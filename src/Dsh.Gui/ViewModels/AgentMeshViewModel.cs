@@ -20,7 +20,11 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
         IReadOnlyList<CollaborationRoom>? Rooms,
         IReadOnlyList<RoomMessage>? RoomMessages,
         IReadOnlyList<ChannelBinding>? Channels,
-        IReadOnlyList<AutomationTriggerRule>? Triggers);
+        IReadOnlyList<AutomationTriggerRule>? Triggers,
+        IReadOnlyList<AgentDiscoveryEntry>? DiscoveredAgents,
+        HostBoardSnapshot? Board,
+        IReadOnlyList<LanPeerBeacon>? LanBeacons,
+        IReadOnlyList<RemoteApprovalRequest>? PendingApprovals);
 
     private readonly IWorkspaceClient? _workspace;
     private readonly FleetWorkspace? _fleet;
@@ -48,6 +52,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
         Agents = new(this);
         Rooms = new(this);
         Channels = new(this);
+        Cockpit = new(this);
         _fleet.Changed += OnWorkspaceChanged;
         RefreshMachineNames();
     }
@@ -58,6 +63,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
         Agents = new(this);
         Rooms = new(this);
         Channels = new(this);
+        Cockpit = new(this);
         if (_workspace is not null)
             _workspace.Changed += OnWorkspaceChanged;
         RefreshMachineNames();
@@ -66,6 +72,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
     public MeshAgentsViewModel Agents { get; }
     public MeshRoomsViewModel Rooms { get; }
     public MeshChannelsViewModel Channels { get; }
+    public MeshCockpitViewModel Cockpit { get; }
     public ObservableCollection<string> MachineNames { get; } = [];
 
     [ObservableProperty] private string _selectedMachine = MachineSpec.LocalName;
@@ -85,6 +92,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
         Agents.IsBusy = value;
         Rooms.IsBusy = value;
         Channels.IsBusy = value;
+        Cockpit.IsBusy = value;
     }
 
     partial void OnSelectedMachineChanged(string value)
@@ -180,7 +188,22 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
         var (channels, triggers) = (host?.Supports(MeshProtocol.CapabilityChannels) ?? true)
             ? (await TryCallAsync(() => mesh.ListChannelsAsync(ct), []), await TryCallAsync(() => mesh.ListTriggersAsync(ct), []))
             : ((IReadOnlyList<ChannelBinding>?)null, (IReadOnlyList<AutomationTriggerRule>?)null);
-        return new RefreshPollResult(agents, rooms, messages, channels, triggers);
+        IReadOnlyList<AgentDiscoveryEntry>? discovered = null;
+        HostBoardSnapshot? board = null;
+        IReadOnlyList<LanPeerBeacon>? lanBeacons = null;
+        IReadOnlyList<RemoteApprovalRequest>? pendingApprovals = null;
+        if (host?.Supports(MeshProtocol.CapabilityDiscovery) ?? false)
+        {
+            discovered = await TryCallAsync(() => mesh.DiscoverAgentsAsync(Cockpit.BuildQuery(), ct), []).ConfigureAwait(false);
+            board = await TryCallAsync(() => mesh.ReadBoardAsync(new HostBoardReadRequest(Cockpit.BoardId), ct), new HostBoardSnapshot(Cockpit.BoardId, [], [], 0, false)).ConfigureAwait(false);
+            lanBeacons = await TryCallAsync(() => mesh.ListLanPeersAsync(ct), []).ConfigureAwait(false);
+            if (host is not null)
+            {
+                var pending = await TryCallAsync(() => host.ListPendingAsync(ct), new RemotePendingList([], [])).ConfigureAwait(false);
+                pendingApprovals = pending.Approvals;
+            }
+        }
+        return new RefreshPollResult(agents, rooms, messages, channels, triggers, discovered, board, lanBeacons, pendingApprovals);
     }
 
     private static async Task<(IReadOnlyList<CollaborationRoom> Rooms, IReadOnlyList<RoomMessage>? Messages)> FetchRoomsAndTailAsync(
@@ -225,6 +248,14 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
                     SyncCollection(Channels.Items, poll.Channels);
                 if (poll.Triggers is not null)
                     SyncCollection(Channels.Triggers, poll.Triggers);
+                if (poll.DiscoveredAgents is not null)
+                    Cockpit.SyncDiscovery(poll.DiscoveredAgents);
+                if (poll.Board is not null)
+                    Cockpit.SyncBoard(poll.Board);
+                if (poll.LanBeacons is not null)
+                    Cockpit.SyncLanBeacons(poll.LanBeacons);
+                if (poll.PendingApprovals is not null)
+                    Cockpit.SyncPendingApprovals(poll.PendingApprovals);
             }
             Status = $"已同步 {machineName}：Agents={Agents.Items.Count}, Rooms={Rooms.Items.Count}, Channels={Channels.Items.Count}";
         });
@@ -428,6 +459,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
         Agents.Reset();
         Rooms.Reset();
         Channels.Reset();
+        Cockpit.Reset();
     }
 
     internal (bool Active, CancellationTokenSource? Previous, long MachineGen, long RoomGen, string MachineName, IWorkspaceMesh? BoundMesh, CancellationTokenSource? Linked)
