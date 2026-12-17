@@ -136,6 +136,9 @@ plugins:
   # 快照恢复点；参数 max_points/keep_days
   "@deepseek-ai/dsh-checkpoints":
     enabled: false
+  # 多方协作房间；参数 collabDir
+  "@deepseek-ai/dsh-collab":
+    enabled: false
   # IDE 集成
   "@deepseek-ai/dsh-ide":
     # 默认编辑器:auto 或编辑器 id
@@ -808,6 +811,10 @@ plugins:
 #   maxPoints:
 #   保留天数
 #   keepDays:
+# 多方协作房间
+# @deepseek-ai/dsh-collab:
+#   协作房间与消息的存储目录
+#   collabDir:
 # @deepseek-ai/dsh-csharprepl:
 #   executable: "csharprepl"
 # @deepseek-ai/dsh-csx:
