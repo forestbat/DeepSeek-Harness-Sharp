@@ -11,8 +11,13 @@ using Dsh.Agent;
 
 namespace Dsh.Host;
 
-/** What an ACP session needs from the host: the registry, the pending queue for permission requests, and the notification history. */
-internal sealed record AcpSessionServices(HostSessionRegistry Registry, HostPendingDecisions Pending, HostNotificationCenter Notifications);
+/** What an ACP session needs from the host: the registry, pending queue, notification history, and optional orchestrator MCP bridge. */
+internal sealed record AcpSessionServices(
+    HostSessionRegistry Registry,
+    HostPendingDecisions Pending,
+    HostNotificationCenter Notifications,
+    HostOrchestratorMcpServer? McpServer = null,
+    string? HomeRoot = null);
 
 /**
  * One external agent driven over ACP and owned by the Host; the process outlives client connections.
@@ -32,17 +37,25 @@ internal sealed class AcpAgentSession : IAsyncDisposable
     private readonly AcpAgentProcess _process;
     private readonly AcpTranscript _transcript;
     private readonly AcpSessionServices _services;
+    private readonly HostOrchestratorMcpServer? _mcpServer;
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Lock _turnGate = new();
     private Task _turn = Task.CompletedTask;
 
-    private AcpAgentSession(string sessionId, string acpSessionId, AcpAgentProcess process, AcpTranscript transcript, AcpSessionServices services)
+    private AcpAgentSession(
+        string sessionId,
+        string acpSessionId,
+        AcpAgentProcess process,
+        AcpTranscript transcript,
+        AcpSessionServices services,
+        HostOrchestratorMcpServer? mcpServer)
     {
         SessionId = sessionId;
         AcpSessionId = acpSessionId;
         _process = process;
         _transcript = transcript;
         _services = services;
+        _mcpServer = mcpServer;
         process.Client.SessionUpdate += OnUpdate;
         _ = PumpPermissionsAsync();
     }
@@ -93,15 +106,19 @@ internal sealed class AcpAgentSession : IAsyncDisposable
         {
             var client = process.Client;
             var info = await client.InitializeAsync(new AcpImplementationInfo("dsharp-host", HostProtocol.ReleaseVersion), cancellationToken).WaitAsync(HandshakeTimeout, cancellationToken).ConfigureAwait(false);
+            var mcpServer = services.McpServer ?? ctx.GetProp(HostOrchestratorMcpServer.PropName) as HostOrchestratorMcpServer;
+            var mcpServers = mcpServer is { } mcp
+                ? mcp.BuildAcpMcpServers(registration.SessionId, registration.AgentKind ?? AgentKinds.Acp, registration.Title, info.SupportsHttpMcp, services.HomeRoot)
+                : null;
             var opened = resumeId is null
-                ? client.NewSessionAsync(workingDirectory, cancellationToken)
-                : info.CanResumeSession ? client.ResumeSessionAsync(resumeId, workingDirectory, cancellationToken)
-                : info.CanLoadSession ? client.LoadSessionAsync(resumeId, workingDirectory, cancellationToken)
+                ? client.NewSessionAsync(workingDirectory, mcpServers, cancellationToken)
+                : info.CanResumeSession ? client.ResumeSessionAsync(resumeId, workingDirectory, mcpServers, cancellationToken)
+                : info.CanLoadSession ? client.LoadSessionAsync(resumeId, workingDirectory, mcpServers, cancellationToken)
                 : throw new NotSupportedException($"{command.Executable} can neither resume nor load ACP sessions");
             var session = await opened.WaitAsync(HandshakeTimeout, cancellationToken).ConfigureAwait(false);
             var acpSessionId = session.SessionId ?? resumeId ?? throw new InvalidOperationException("the agent returned no session id");
             var transcript = await AcpTranscript.OpenAsync(ctx, registration).ConfigureAwait(false);
-            return new AcpAgentSession(registration.SessionId, acpSessionId, process, transcript, services);
+            return new AcpAgentSession(registration.SessionId, acpSessionId, process, transcript, services, mcpServer);
         }
         catch
         {
@@ -243,6 +260,7 @@ internal sealed class AcpAgentSession : IAsyncDisposable
         await _process.DisposeAsync().ConfigureAwait(false);
         await turn.ConfigureAwait(false);
         await _transcript.DisposeAsync().ConfigureAwait(false);
+        _mcpServer?.RevokeSessionTokens(SessionId);
         _services.Registry.MarkExited(SessionId, await Exited.ConfigureAwait(false));
         _lifetime.Dispose();
     }

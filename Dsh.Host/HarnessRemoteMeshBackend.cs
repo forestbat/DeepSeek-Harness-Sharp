@@ -22,6 +22,7 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
     private const int SubscriberQueueCapacity = 16;
 
     private readonly Context _ctx;
+    private readonly HostAgentDiscoveryService? _discovery;
     private readonly Lock _subscribersGate = new();
     private readonly List<MeshSubscriber> _subscribers = [];
     private readonly Lock _cacheGate = new();
@@ -33,8 +34,14 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
     private IReadOnlyList<AgentProfile> _cachedAgents = [];
 
     public HarnessRemoteMeshBackend(Context ctx)
+        : this(ctx, null)
+    {
+    }
+
+    internal HarnessRemoteMeshBackend(Context ctx, HostAgentDiscoveryService? discovery)
     {
         _ctx = ctx;
+        _discovery = discovery;
         EnsureSubscriptions();
         if (Bus is { } bus)
         {
@@ -60,6 +67,7 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
     private HostShareControl? ShareControl => _ctx.GetProp(HostShareControl.PropName) as HostShareControl;
 
     public bool SupportsMesh => Agents is not null || Bus is not null;
+    public bool SupportsDiscovery => _discovery is not null;
     public bool SupportsRooms => Rooms is not null;
     public bool SupportsChannels => Channels is not null;
 
@@ -107,6 +115,74 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
             return Task.FromResult(agents.List());
         var visibleAgentIds = VisibleAgentIdsFor(VisibleRoomsFor(caller));
         return Task.FromResult(ResolveAgentProfiles(agents, visibleAgentIds));
+    }
+
+    public Task<IReadOnlyList<AgentDiscoveryEntry>> DiscoverAgentsAsync(AgentDiscoveryQuery query, HostMeshCaller caller, CancellationToken cancellationToken)
+        => RequireDiscovery().DiscoverAsync(query, caller, cancellationToken);
+
+    public async Task<AgentExecutionSnapshot> DispatchAgentAsync(RemoteMeshDispatchRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
+    {
+        var snapshot = await RequireDiscovery().DispatchAsync(request, PrincipalOf(caller), cancellationToken).ConfigureAwait(false);
+        await PublishChangeSafeAsync(MeshChangeArea.Agents, snapshot.AgentId.Value, cancellationToken).ConfigureAwait(false);
+        return snapshot;
+    }
+
+    public async Task<AgentOutputSnapshot> ReadAgentOutputAsync(RemoteMeshReadRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
+    {
+        await EnsureTargetAccessAsync(request.TargetId, caller, RoomActions.Read, cancellationToken).ConfigureAwait(false);
+        return await RequireDiscovery().ReadOutputAsync(request.TargetId, request.AfterSeq, request.MaxLines, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<AgentExecutionSnapshot> WaitAgentAsync(RemoteMeshWaitRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
+    {
+        await EnsureTargetAccessAsync(request.TargetId, caller, RoomActions.Read, cancellationToken).ConfigureAwait(false);
+        return await RequireDiscovery().WaitAsync(request.TargetId, request.TimeoutMs, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<bool> CancelAgentAsync(string targetId, HostMeshCaller caller, CancellationToken cancellationToken)
+    {
+        await EnsureTargetAccessAsync(targetId, caller, RoomActions.PromptAgent, cancellationToken).ConfigureAwait(false);
+        var cancelled = await RequireDiscovery().CancelAsync(targetId, cancellationToken).ConfigureAwait(false);
+        if (cancelled)
+            await PublishChangeSafeAsync(MeshChangeArea.Agents, targetId, cancellationToken).ConfigureAwait(false);
+        return cancelled;
+    }
+
+    public Task<HostBoardSnapshot> ReadBoardAsync(HostBoardReadRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (caller.IsScoped)
+            throw new LocalRpcException($"peer {caller.PrincipalId} is not authorized to read host board") { ErrorCode = RemoteHostServer.Unauthorized };
+        return Task.FromResult(RequireDiscovery().ReadBoard(request));
+    }
+
+    public Task<HostBoardMessageInfo> PostBoardAsync(HostBoardPostRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (caller.IsScoped)
+            throw new LocalRpcException($"peer {caller.PrincipalId} is not authorized to post to host board") { ErrorCode = RemoteHostServer.Unauthorized };
+        var effective = string.IsNullOrWhiteSpace(request.SenderId) ? request with { SenderId = caller.PrincipalId } : request;
+        return Task.FromResult(RequireDiscovery().PostBoard(effective));
+    }
+
+    public Task<IReadOnlyList<LanPeerBeacon>> ListLanPeersAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(RequireDiscovery().ListLanPeers());
+    }
+
+    private HostAgentDiscoveryService RequireDiscovery()
+        => _discovery ?? throw new InvalidOperationException("host discovery service is not configured");
+
+    private async Task EnsureTargetAccessAsync(string targetId, HostMeshCaller caller, string requiredAction, CancellationToken cancellationToken)
+    {
+        if (!caller.IsScoped)
+            return;
+        if (!await CanAccessSessionAsync(caller, targetId, requiredAction, cancellationToken).ConfigureAwait(false)
+            && FindAuthorizingRooms(caller, AgentId.Create(targetId), requiredAction).Count == 0)
+        {
+            throw new LocalRpcException($"peer {caller.PrincipalId} is not authorized to {requiredAction} target '{targetId}'") { ErrorCode = RemoteHostServer.Unauthorized };
+        }
     }
 
     public async Task<AgentProfile> CreateAgentAsync(AgentProfileRegistration request, HostMeshCaller caller, CancellationToken cancellationToken)

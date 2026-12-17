@@ -1,10 +1,14 @@
 using System.Collections.Concurrent;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Dsh.AgentAdapters;
+using Dsh.Boot;
 using Dsh.Core;
 using Dsh.GitInspect;
 using Dsh.Llm;
 using Dsh.RemoteHost;
 using Dsh.Runtime;
+using Dsh.Transport;
 
 namespace Dsh.Host;
 
@@ -23,12 +27,14 @@ internal sealed class ExternalAgentSessions : IAsyncDisposable
 
     private readonly Context _ctx;
     private readonly ConcurrentDictionary<string, AcpAgentSession> _live = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> _terminalMcpFiles = new(StringComparer.Ordinal);
 
     public ExternalAgentSessions(Context ctx, AcpSessionServices services, HostPtySessions ptys)
     {
         _ctx = ctx;
         _services = services;
         _ptys = ptys;
+        _services.Registry.SessionExited += OnSessionExited;
     }
 
     private HostSessionRegistry Registry => _services.Registry;
@@ -129,8 +135,10 @@ internal sealed class ExternalAgentSessions : IAsyncDisposable
         if (record.Kind == HostSessionKinds.External)
         {
             await _ptys.StopAsync(sessionId, cancellationToken).ConfigureAwait(false);
+            CleanupTerminalArtifacts(sessionId);
             return;
         }
+        CleanupTerminalArtifacts(sessionId);
         if (!_live.TryRemove(sessionId, out var session))
             return;
         await session.DisposeAsync().ConfigureAwait(false);
@@ -159,9 +167,138 @@ internal sealed class ExternalAgentSessions : IAsyncDisposable
     {
         var executable = AgentExecutableLocator.Resolve(launch.Executable)
             ?? throw new FileNotFoundException($"agent executable not found on PATH: {launch.Executable}", launch.Executable);
-        var start = new RemotePtyStartRequest(executable, launch.Arguments, record.ProjectPath, columns, rows, record.Title);
-        var id = await _ptys.StartAgentAsync(start, record.ProjectPath!, record.AgentKind!, launch.Environment, cancellationToken).ConfigureAwait(false);
-        return Registry.Get(id) ?? throw new InvalidOperationException($"session {id} was not registered");
+        var (injectedArgs, configFile) = PrepareTerminalMcpArguments(record, launch.Arguments);
+        try
+        {
+            var start = new RemotePtyStartRequest(executable, injectedArgs, record.ProjectPath, columns, rows, record.Title);
+            var id = await _ptys.StartAgentAsync(start, record.ProjectPath!, record.AgentKind!, launch.Environment, cancellationToken).ConfigureAwait(false);
+            McpServer?.RebindSessionId(record.SessionId, id);
+            if (configFile is not null)
+            {
+                if (Registry.Get(id) is { Status: HostSessionStatuses.Exited })
+                    TryDeleteFile(configFile);
+                else
+                    _terminalMcpFiles[id] = configFile;
+            }
+            return Registry.Get(id) ?? throw new InvalidOperationException($"session {id} was not registered");
+        }
+        catch
+        {
+            CleanupTerminalArtifacts(record.SessionId);
+            if (configFile is not null)
+                TryDeleteFile(configFile);
+            throw;
+        }
+    }
+
+    internal (IReadOnlyList<string> Arguments, string? ConfigFile) PrepareTerminalMcpArguments(
+        RemoteSessionSummary record,
+        IReadOnlyList<string> baseArguments)
+    {
+        var mcp = _services.McpServer ?? _ctx.GetProp(HostOrchestratorMcpServer.PropName) as HostOrchestratorMcpServer;
+        if (mcp is null || !ShouldAutoInjectMcp())
+            return (baseArguments, null);
+        var kind = record.AgentKind ?? AgentKinds.Terminal;
+        var customSpec = FindCustomAdapter(kind);
+        if (customSpec is { McpArgs.Count: > 0 })
+            return ExpandCustomMcpArgs(baseArguments, customSpec.McpArgs, record, mcp);
+        if (string.Equals(kind, AgentKinds.ClaudeCode, StringComparison.Ordinal))
+        {
+            var sessionUrl = mcp.IssueSessionUrl(record.SessionId, kind, record.Title);
+            var filePath = WriteMcpConfigFile(record.SessionId, sessionUrl);
+            return ([.. baseArguments, "--mcp-config", filePath], filePath);
+        }
+        if (string.Equals(kind, AgentKinds.Codex, StringComparison.Ordinal))
+        {
+            var sessionUrl = mcp.IssueSessionUrl(record.SessionId, kind, record.Title);
+            return ([.. baseArguments, "-c", $"mcp_servers.{HostOrchestratorMcpServer.ServerName.Replace('-', '_')}.url=\"{sessionUrl}\""], null);
+        }
+        return (baseArguments, null);
+    }
+
+    private (IReadOnlyList<string> Arguments, string? ConfigFile) ExpandCustomMcpArgs(
+        IReadOnlyList<string> baseArguments,
+        IReadOnlyList<string> templateArgs,
+        RemoteSessionSummary record,
+        HostOrchestratorMcpServer mcp)
+    {
+        var sessionUrl = mcp.IssueSessionUrl(record.SessionId, record.AgentKind ?? AgentKinds.Terminal, record.Title);
+        string? configFile = null;
+        var expanded = new List<string>(baseArguments.Count + templateArgs.Count);
+        expanded.AddRange(baseArguments);
+        foreach (var raw in templateArgs)
+        {
+            var value = raw.Replace("{mcpUrl}", sessionUrl, StringComparison.Ordinal);
+            if (value.Contains("{mcpConfigFile}", StringComparison.Ordinal))
+            {
+                configFile ??= WriteMcpConfigFile(record.SessionId, sessionUrl);
+                value = value.Replace("{mcpConfigFile}", configFile, StringComparison.Ordinal);
+            }
+            expanded.Add(value);
+        }
+        return (expanded, configFile);
+    }
+
+    private string WriteMcpConfigFile(string sessionId, string sessionUrl)
+    {
+        var root = _services.HomeRoot ?? _ctx.GetProp("dshHomePath") as string ?? HarnessStorage.ResolveDefaultHome().Root;
+        var dir = Path.Combine(root, "run", "mcp-configs");
+        OwnerOnlyFiles.EnsureDirectory(dir);
+        var path = Path.Combine(dir, $"{sessionId}.json");
+        var rootObj = new JsonObject
+        {
+            ["mcpServers"] = new JsonObject
+            {
+                [HostOrchestratorMcpServer.ServerName] = new JsonObject
+                {
+                    ["type"] = "http",
+                    ["url"] = sessionUrl,
+                },
+            },
+        };
+        OwnerOnlyFiles.Write(path, JsonSerializer.SerializeToUtf8Bytes(rootObj, DshHostJsonContext.Default.JsonObject));
+        return path;
+    }
+
+    private bool ShouldAutoInjectMcp()
+        => TryLoadSettings()?.Mesh?.AutoInjectMcp ?? true;
+
+    private CustomAgentAdapterSettings? FindCustomAdapter(string kind)
+        => TryLoadSettings()?.Mesh?.CustomAdapters.FirstOrDefault(item => string.Equals(item.Kind, kind, StringComparison.Ordinal));
+
+    private HarnessSettings? TryLoadSettings()
+    {
+        if (_ctx.Get<SafetyPolicySource>(SafetyPolicySource.ServiceName, false) is { } policy)
+            return policy.Read();
+        var homePath = _services.HomeRoot ?? _ctx.GetProp("dshHomePath") as string;
+        if (string.IsNullOrWhiteSpace(homePath))
+            return null;
+        var home = HarnessHome.Resolve(homePath);
+        return File.Exists(home.SettingsFile) ? HarnessSettings.Load(home) : null;
+    }
+
+    private HostOrchestratorMcpServer? McpServer
+        => _services.McpServer ?? _ctx.GetProp(HostOrchestratorMcpServer.PropName) as HostOrchestratorMcpServer;
+
+    private void OnSessionExited(RemoteSessionSummary exited)
+        => CleanupTerminalArtifacts(exited.SessionId);
+
+    private void CleanupTerminalArtifacts(string sessionId)
+    {
+        McpServer?.RevokeSessionTokens(sessionId);
+        if (_terminalMcpFiles.TryRemove(sessionId, out var path))
+            TryDeleteFile(path);
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (IOException)
+        {
+        }
     }
 
     /** Registered only after the agent accepted the session, so a failed start leaves nothing behind. */
@@ -191,10 +328,20 @@ internal sealed class ExternalAgentSessions : IAsyncDisposable
         => _live.TryGetValue(sessionId, out var session) ? session : throw new InvalidOperationException($"ACP session {sessionId} is not running");
 
 
-    private static AgentAdapter AdapterFor(RemoteAgentStartRequest request)
+    private AgentAdapter AdapterFor(RemoteAgentStartRequest request)
     {
         if (AgentAdapterCatalog.Find(request.AgentKind) is { } builtIn)
             return builtIn;
+        if (FindCustomAdapter(request.AgentKind) is { } customDef && customDef.Kind is { Length: > 0 } kind)
+        {
+            var interactive = customDef.Command is { Count: > 0 }
+                ? new AgentCommand(customDef.Command[0], [.. customDef.Command.Skip(1)])
+                : null;
+            var acp = customDef.AcpCommand is { Count: > 0 }
+                ? new AgentCommand(customDef.AcpCommand[0], [.. customDef.AcpCommand.Skip(1)])
+                : null;
+            return AgentAdapterCatalog.Custom(kind, customDef.DisplayName ?? kind, interactive, acp);
+        }
         var command = request.Command is { } custom
             ? new AgentCommand(custom.Executable, custom.Arguments)
             : throw new ArgumentException($"agent kind {request.AgentKind} needs a command");
@@ -226,6 +373,9 @@ internal sealed class ExternalAgentSessions : IAsyncDisposable
     /** ACP agents end with the host (their sessions stay resumable); terminal-mode agents stay in the PTY daemon. */
     public async ValueTask DisposeAsync()
     {
+        _services.Registry.SessionExited -= OnSessionExited;
+        foreach (var id in _terminalMcpFiles.Keys.ToList())
+            CleanupTerminalArtifacts(id);
         foreach (var id in _live.Keys)
         {
             if (_live.TryRemove(id, out var session))
