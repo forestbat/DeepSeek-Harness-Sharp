@@ -1,3 +1,4 @@
+using Dsh.Core;
 using Dsh.RemoteHost;
 
 namespace Dsh.Host;
@@ -29,9 +30,15 @@ internal sealed class HarnessRemoteAgentBackend(
     }
 
     public Task PromptAgentAsync(string sessionId, string text, CancellationToken cancellationToken)
-        => PromptAgentAsync(sessionId, text, messageId: null, cancellationToken);
+        => PromptAgentAsync(sessionId, text, attribution: null, messageId: null, cancellationToken);
 
     public Task PromptAgentAsync(string sessionId, string text, string? messageId, CancellationToken cancellationToken)
+        => PromptAgentAsync(sessionId, text, attribution: null, messageId, cancellationToken);
+
+    public Task PromptAgentAsync(string sessionId, string text, MessageAttribution? attribution, CancellationToken cancellationToken)
+        => PromptAgentAsync(sessionId, text, attribution, messageId: null, cancellationToken);
+
+    public Task PromptAgentAsync(string sessionId, string text, MessageAttribution? attribution, string? messageId, CancellationToken cancellationToken)
     {
         if (agents.IsAcp(sessionId))
         {
@@ -39,7 +46,7 @@ internal sealed class HarnessRemoteAgentBackend(
             return Task.CompletedTask;
         }
         return KindOf(sessionId) == HostSessionKinds.Harness
-            ? session.SendMessageAsync(sessionId, text, [], null, messageId, cancellationToken)
+            ? session.SendMessageAsync(sessionId, text, [], attribution, messageId, cancellationToken)
             : throw new InvalidOperationException($"session {sessionId} takes input through its terminal (host.pty.write)");
     }
 

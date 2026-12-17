@@ -115,6 +115,9 @@
             <DataTemplate DataType="vm:MachinesViewModel">
               <views:MachinesView />
             </DataTemplate>
+            <DataTemplate DataType="vm:AgentMeshViewModel">
+              <views:AgentMeshView />
+            </DataTemplate>
           </ContentControl.DataTemplates>
         </ContentControl>
         <views:ChatView Grid.Row="1" IsVisible="{Binding IsChatPage}" />

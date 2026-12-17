@@ -46,6 +46,23 @@ public static class AgentEnvelopeFactory
         return new(PrincipalKind.Agent, agent.AgentId.Value, displayName);
     }
 
+    public static MessagePrincipal PrincipalForHostCaller(
+        string principalId,
+        string? clientName,
+        RoomRole? role,
+        bool isScoped,
+        string? spaceId = null)
+    {
+        if (isScoped)
+            return new(PrincipalKind.RemoteUser, principalId, clientName ?? principalId, ChannelId: spaceId);
+        return role switch
+        {
+            RoomRole.Owner => new(PrincipalKind.Human, principalId, clientName ?? principalId),
+            RoomRole.AgentParticipant => new(PrincipalKind.Agent, principalId, clientName ?? principalId),
+            _ => new(PrincipalKind.RemoteUser, principalId, clientName ?? principalId),
+        };
+    }
+
     public static AgentEnvelope Create(
         AgentId targetAgentId,
         MessagePrincipal sender,

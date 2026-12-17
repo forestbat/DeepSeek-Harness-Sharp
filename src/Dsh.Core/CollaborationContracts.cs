@@ -99,8 +99,7 @@ public interface ICollaborationRoomService
 
     IReadOnlyList<CollaborationRoom> ListRooms();
 
-    IReadOnlyList<CollaborationRoom> ListRoomsFor(string principalId);
-
+    IReadOnlyList<CollaborationRoom> ListRoomsFor(string principalId) => ListRooms();
     Task<CollaborationRoom> SetParticipantRoleAsync(
         RoomId roomId,
         MessagePrincipal actor,

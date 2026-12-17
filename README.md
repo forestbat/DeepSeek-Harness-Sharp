@@ -345,6 +345,7 @@ scripts:
 - **机器 → 机器管理**（`Dsh.Fleet` + `Dsh.RemoteHost`）是本仓库唯一的远端文件、传输、终端、命令执行与代理能力入口，底层使用 `ssh` 或 `ssh-over-iroh`；对端未运行 `sshd` 的环境不在当前支持范围内。
 - **作用域共享授权**（`host_share` / `dsharp host share`）：默认关闭（`host_share.enabled: false`），不额外打开独立传输或自定义端口监听；启用后可在已有 `RemoteHost` 连接（`JsonRpcChannel` + ssh / iroh / loopback）上按 Space 能力位、暴露目录根、`Safety` 黑白名单与即时吊销策略约束远端调用作用域，不新增第二族远端工具。
 - **多方协作房间**（`@deepseek-ai/dsh-collab`）：默认关闭（`plugins."@deepseek-ai/dsh-collab".enabled: false`）；启用后可通过 `room_create` 绑定 `HostShare` Space，将房间内的角色判权接入同一套空间成员授权与即时吊销语义。
+- **智能体网络**（工作区「智能体网络」页面）：在已连接的宿主机上管理持久化智能体的注册、唤醒、休眠与跨智能体消息，查看触发规则，并通过绑定 `HostShare` Space 的协作房间向已授权对端按角色开放消息与审批能力。
 
 ## 各版本新增功能
 

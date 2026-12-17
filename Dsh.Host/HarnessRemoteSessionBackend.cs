@@ -248,6 +248,14 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
         string text,
         IReadOnlyList<RemoteImageBlock> images,
         MessageAttribution? attribution,
+        CancellationToken cancellationToken)
+        => SendMessageAsync(sessionId, text, images, attribution, messageId: null, cancellationToken);
+
+    public Task SendMessageAsync(
+        string sessionId,
+        string text,
+        IReadOnlyList<RemoteImageBlock> images,
+        MessageAttribution? attribution,
         string? messageId,
         CancellationToken cancellationToken)
     {
