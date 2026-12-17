@@ -82,6 +82,19 @@ public interface IHostShareRoomSpaceAuthority
     HostShareRoomMember? ResolveSpaceMember(string spaceId, string nodeId);
 }
 
+public sealed record RoomParticipantRemovalResult(
+    bool Removed,
+    bool SpaceAccessStillActive = false,
+    RoomRole? RemainingRole = null,
+    string? SpaceId = null,
+    string? Notice = null,
+    int RemainingParticipantCount = 0);
+
+public sealed record RoomPostResult(
+    RoomMessage Message,
+    string? DispatchStatus = null,
+    string? DispatchError = null);
+
 public interface ICollaborationRoomService
 {
     const string ServiceName = "collabRooms";
@@ -95,9 +108,13 @@ public interface ICollaborationRoomService
         string? spaceId = null,
         CancellationToken cancellationToken = default);
 
+    /** Trusted in-process host lookup only; tool and scoped callers must use principal-scoped methods. */
     CollaborationRoom? GetRoom(RoomId roomId);
 
-    IReadOnlyList<CollaborationRoom> ListRooms();
+    /** Trusted in-process host snapshot lookup only; tools and scoped callers must use ListRoomsFor. */
+    IReadOnlyList<CollaborationRoom> ListAllRooms();
+
+    IReadOnlyList<CollaborationRoom> ListRoomsFor(string principalId);
 
     Task<CollaborationRoom> SetParticipantRoleAsync(
         RoomId roomId,
@@ -106,7 +123,7 @@ public interface ICollaborationRoomService
         RoomRole role,
         CancellationToken cancellationToken = default);
 
-    Task<bool> RemoveParticipantAsync(
+    Task<RoomParticipantRemovalResult> RemoveParticipantAsync(
         RoomId roomId,
         MessagePrincipal actor,
         string principalId,
@@ -119,15 +136,14 @@ public interface ICollaborationRoomService
         string? displayName = null,
         CancellationToken cancellationToken = default);
 
-    Task<RoomMessage> PostMessageAsync(
+    Task<RoomPostResult> PostMessageAsync(
         RoomId roomId,
         MessagePrincipal sender,
         string body,
         AgentId? targetAgentId = null,
         string? replyToMessageId = null,
-        CancellationToken cancellationToken = default);
-
-    IReadOnlyList<RoomMessage> ReadMessages(RoomId roomId, long afterSeq = 0, int limit = 100);
+        CancellationToken cancellationToken = default,
+        MessageTrustLevel? callerTrust = null);
 
     IReadOnlyList<RoomMessage> ReadMessagesFor(RoomId roomId, string principalId, long afterSeq = 0, int limit = 100);
 

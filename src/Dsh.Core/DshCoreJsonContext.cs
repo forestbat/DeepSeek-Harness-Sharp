@@ -84,6 +84,8 @@ namespace Dsh.Core;
 [JsonSerializable(typeof(RoomPolicy))]
 [JsonSerializable(typeof(RoomMessage))]
 [JsonSerializable(typeof(IReadOnlyList<RoomMessage>))]
+[JsonSerializable(typeof(RoomParticipantRemovalResult))]
+[JsonSerializable(typeof(RoomPostResult))]
 [JsonSerializable(typeof(CollaborationRoom))]
 [JsonSerializable(typeof(IReadOnlyList<CollaborationRoom>))]
 [JsonSerializable(typeof(ChannelBinding))]
