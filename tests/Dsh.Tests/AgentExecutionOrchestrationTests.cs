@@ -362,6 +362,8 @@ public sealed class AgentExecutionOrchestrationTests
             _ = NotificationsChanged;
         }
 
+        public void RequestReconnect() { }
+
         public Task WaitSettledAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
         public Task<WorkspaceHostLease> WaitConnectedAsync(CancellationToken cancellationToken)
@@ -1125,6 +1127,7 @@ public sealed class AgentExecutionOrchestrationTests
         public IReadOnlyList<IWorkspaceMachine> Machines { get; } = [machine];
         public IWorkspaceMachine? Find(string name) => string.Equals(machine.Machine.Name, name, StringComparison.Ordinal) ? machine : null;
         public void Start() { }
+        public void RequestReconnect() { }
         public Task WaitSettledAsync(CancellationToken cancellationToken) => Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
         public IReadOnlyList<FleetMachineStatus> Statuses() => [];
         public IReadOnlyList<FleetSession> Sessions() => [];
@@ -1151,6 +1154,7 @@ public sealed class AgentExecutionOrchestrationTests
         public event Action<IWorkspaceMachine>? PendingChanged { add { } remove { } }
         public event Action<IWorkspaceMachine, RemoteNotificationChange?>? NotificationsChanged { add { } remove { } }
         public void Start() { }
+        public void RequestReconnect() { }
         public Task WaitSettledAsync(CancellationToken cancellationToken) => Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
         public Task<WorkspaceHostLease> WaitConnectedAsync(CancellationToken cancellationToken)
             => hangWaitConnected
