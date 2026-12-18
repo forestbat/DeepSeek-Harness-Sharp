@@ -50,6 +50,7 @@ public static class CollabTools
                 ["name"] = AgentToolSchema.Prop("string", "Room display name."),
                 ["space_id"] = AgentToolSchema.Prop("string", "Optional HostShare space ID linking remote peer membership."),
                 ["allow_collaborator_prompts"] = AgentToolSchema.Prop("boolean", "Allow Collaborator participants to prompt room agents."),
+                ["allow_collaborator_approvals"] = AgentToolSchema.Prop("boolean", "Allow Collaborator participants to approve pending tool requests."),
                 ["allow_observer_read"] = AgentToolSchema.Prop("boolean", "Allow Observer participants to read room messages."),
                 ["require_explicit_agent_mention"] = AgentToolSchema.Prop("boolean", "Require @mention or target_agent_id to prompt an agent."),
             }),
@@ -71,9 +72,10 @@ public static class CollabTools
             var name = AgentToolSchema.RequireString(args, "name");
             var spaceId = AgentToolSchema.OptionalString(args, "space_id");
             var policy = new RoomPolicy(
-                AgentToolSchema.BoolOr(args, "allow_collaborator_prompts", true),
-                AgentToolSchema.BoolOr(args, "allow_observer_read", true),
-                AgentToolSchema.BoolOr(args, "require_explicit_agent_mention", true));
+                AllowCollaboratorPrompts: AgentToolSchema.BoolOr(args, "allow_collaborator_prompts", true),
+                AllowCollaboratorApprovals: AgentToolSchema.BoolOr(args, "allow_collaborator_approvals", false),
+                AllowObserverRead: AgentToolSchema.BoolOr(args, "allow_observer_read", true),
+                RequireExplicitAgentMention: AgentToolSchema.BoolOr(args, "require_explicit_agent_mention", true));
             var room = await rooms.CreateRoomAsync(name, CallerPrincipal(exec), policy, spaceId, exec.Signal).ConfigureAwait(false);
             var result = new JsonObject
             {

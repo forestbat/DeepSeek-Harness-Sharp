@@ -3,6 +3,7 @@
   <Import Project="..\Dsh.Plugins.Generator\DshPluginPackage.props" />
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Dsh.Host" />
     <InternalsVisibleTo Include="Dsh.Tests" />
     <ProjectReference Include="..\Dsh.Core\Dsh.Core.csproj" />
     <ProjectReference Include="..\Dsh.Llm\Dsh.Llm.csproj" />
