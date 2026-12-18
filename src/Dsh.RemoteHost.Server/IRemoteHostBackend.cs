@@ -80,6 +80,10 @@ public interface IRemoteSessionEditingBackend
 
     /** 会话全文检索: 查的是宿主自己的索引(活会话 + 库里的历史)。 */
     Task<IReadOnlyList<RemoteSessionSearchHit>> SearchSessionsAsync(string query, int limit, CancellationToken cancellationToken);
+
+    Task<RemoteInboxMutationResult> EditQueuedMessageAsync(string sessionId, string messageId, string text, CancellationToken cancellationToken);
+    Task<RemoteInboxMutationResult> CancelQueuedMessageAsync(string sessionId, string messageId, CancellationToken cancellationToken);
+    Task<RemoteSessionSummary> SetSessionReadStateAsync(string sessionId, int? acknowledgeThroughTurn, bool? manualUnread, CancellationToken cancellationToken);
 }
 
 /**

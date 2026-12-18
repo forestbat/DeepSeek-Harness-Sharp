@@ -478,6 +478,14 @@ public sealed record RemoteSessionSearchRequest(string Query, int Limit);
 
 public sealed record RemoteSessionSearchHit(string SessionId, long Seq, string Type, string Snippet);
 
+public sealed record RemoteInboxEditRequest(string SessionId, string MessageId, string Text);
+
+public sealed record RemoteInboxCancelRequest(string SessionId, string MessageId);
+
+public sealed record RemoteInboxMutationResult(bool Changed, string? Status = null);
+
+public sealed record RemoteSessionReadStateRequest(string SessionId, int? AcknowledgeThroughTurn = null, bool? ManualUnread = null);
+
 /** 修复动作的入参: 目录缺省时用存储根下的默认位置, SessionId 只对导出有意义。 */
 public sealed record RemoteRepairRequest(string? SessionId = null, string? Directory = null);
 
@@ -504,6 +512,16 @@ public sealed record RemoteSessionSummary
     public int? ExitCode { get; init; }
     public bool Deleted { get; init; }
     public string? Summary { get; init; }
+    public int CompletedTurn { get; init; }
+    public bool LastCompletionFailed { get; init; }
+    public int ReadTurn { get; init; }
+    public bool ManualUnread { get; init; }
+
+    public bool IsUnread(bool isFocusedSession = false)
+        => ManualUnread || (!isFocusedSession && CompletedTurn > ReadTurn);
+
+    public bool IsUnreadFailure(bool isFocusedSession = false)
+        => IsUnread(isFocusedSession) && LastCompletionFailed;
 
     public string Id => Header.Id.Value;
     public string SessionId => Header.Id.Value;

@@ -44,14 +44,15 @@ public sealed partial class WorkspaceViewModel : ObservableObject, IAsyncDisposa
         HarnessHome? home = null,
         Func<(string Machine, string SessionId)>? current = null,
         Func<WorkspacePageContext>? pageContext = null,
-        Func<LocalModelProfile>? profile = null)
+        Func<LocalModelProfile>? profile = null,
+        Func<string, string, bool>? isFocused = null)
     {
         Fleet = fleet;
         _toast = toast;
         _pageContext = pageContext;
         Actions = new FleetSessionActions(fleet, profile);
         SessionActions = new SessionActions(fleet, home ?? fleet.Services.LocalHome ?? new HarnessHome(Environment.CurrentDirectory), current, profile);
-        Dashboard = new DashboardViewModel(fleet, gui, SessionActions, current);
+        Dashboard = new DashboardViewModel(fleet, gui, SessionActions, current, isFocused);
         Dashboard.ActionReported += toast;
         Notifications = new NotificationCenterViewModel(fleet, (machine, session) => Dashboard.Find(machine, session)?.Title) { Toast = toast };
         Palette = new CommandPaletteViewModel(() => Dashboard.AllCards);

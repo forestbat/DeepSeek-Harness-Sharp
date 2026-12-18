@@ -450,7 +450,8 @@ public static class SessionEditingProtocol
 {
     public const string Capability = "session.editing";
     public static IReadOnlyList<string> Methods { get; } = Array.AsReadOnly<string>(
-        [MethodSessionCommand, MethodSessionCommands, MethodSessionRename, MethodSessionDelete, MethodSessionApprovalPolicy, MethodSessionSubagents, MethodSessionTimeline, MethodSessionSearch]);
+        [MethodSessionCommand, MethodSessionCommands, MethodSessionRename, MethodSessionDelete, MethodSessionApprovalPolicy, MethodSessionSubagents, MethodSessionTimeline, MethodSessionSearch,
+         MethodSessionInboxEdit, MethodSessionInboxCancel, MethodSessionReadState]);
 
     public const string MethodSessionCommand = "host.session.command";
     public const string MethodSessionCommands = "host.session.commands";
@@ -460,6 +461,9 @@ public static class SessionEditingProtocol
     public const string MethodSessionSubagents = "host.session.subagents";
     public const string MethodSessionTimeline = "host.session.timeline";
     public const string MethodSessionSearch = "host.session.search";
+    public const string MethodSessionInboxEdit = "host.session.inbox.edit";
+    public const string MethodSessionInboxCancel = "host.session.inbox.cancel";
+    public const string MethodSessionReadState = "host.session.readState";
 }
 
 [JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull, UseStringEnumConverter = true)]
@@ -476,6 +480,11 @@ public static class SessionEditingProtocol
 [JsonSerializable(typeof(RemoteSessionSearchRequest))]
 [JsonSerializable(typeof(RemoteSessionSearchHit))]
 [JsonSerializable(typeof(IReadOnlyList<RemoteSessionSearchHit>))]
+[JsonSerializable(typeof(RemoteInboxEditRequest))]
+[JsonSerializable(typeof(RemoteInboxCancelRequest))]
+[JsonSerializable(typeof(RemoteInboxMutationResult))]
+[JsonSerializable(typeof(RemoteSessionReadStateRequest))]
+[JsonSerializable(typeof(RemoteSessionSummary))]
 [JsonSerializable(typeof(RemoteSessionRef))]
 [JsonSerializable(typeof(bool))]
 public partial class SessionEditingProtocolJsonContext : JsonSerializerContext;

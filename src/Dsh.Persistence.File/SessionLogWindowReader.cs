@@ -123,7 +123,7 @@ internal sealed class SessionLogWindowReader
                 return null;
             return new SessionLogWindowReader(path, [.. boundaries], null);
         }
-        catch (IOException)
+        catch (Exception error) when (error is IOException || (OperatingSystem.IsWindows() && error is UnauthorizedAccessException))
         {
             return null;
         }

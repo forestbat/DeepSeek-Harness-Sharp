@@ -105,11 +105,20 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
      * 由 `agent/inbox/spliced` 事件投影出来 —— 它不是 user/message 事件, 所以不能当历史消息;
      * 但它必须可见, 否则用户忙时发出去的消息像是丢了(与 TUI 的"⏸ 已排队"一致)。
      */
-    private readonly List<string> _queuedNextTurn = [];
-    private readonly List<string> _queuedNextStep = [];
+    private sealed record QueuedEntry(string MessageId, string Text);
+
+    private readonly List<QueuedEntry> _queuedNextTurn = [];
+    private readonly List<QueuedEntry> _queuedNextStep = [];
 
     /** 上面两条队列在转录末尾画出来的气泡, 顺序与队列一致(先下一轮, 后下一步)。 */
     private readonly List<MessageViewModel> _queuedMessages = [];
+    private string? _editingQueuedMessageId;
+    private string _editingQueuedDraft = "";
+    private bool _suppressQueueReclaim;
+    private readonly Dictionary<string, IReadOnlyList<AskUserQuestionDraft>> _askUserDrafts = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (string Machine, string SessionId)> _pendingDialogSessions = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _submittedDecisionRequestIds = new(StringComparer.Ordinal);
+    private readonly Dictionary<(string Machine, string SessionId), int> _lastAutoAckedTurn = [];
 
     /** 忙碌位是否由上下文整理置上: 自动压缩在回合内, 结束后不能替回合清掉 IsBusy。 */
     private bool _compactionBusy;
@@ -215,7 +224,20 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             Home,
             () => (_chat.Machine, _chat.Id.Value),
             ChatPageContext,
-            () => LocalModelProfile.For(Home, Composer.ModelLabel, Composer.SelectedReasoningEffort, ModelMetadata, AccountToken));
+            () => LocalModelProfile.For(Home, Composer.ModelLabel, Composer.SelectedReasoningEffort, ModelMetadata, AccountToken),
+            IsSessionFocused);
+        workspace.Dashboard.SessionReadStateChanged += RefreshSessions;
+        workspace.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(WorkspaceViewModel.ActiveSession)
+                && Page == AppPage.FleetSession
+                && workspace.ActiveSession is { } active)
+            {
+                _ = SetFocusedReadStateAsync(active.Machine, active.SessionId, int.MaxValue, manualUnread: false);
+                RefreshSessions();
+                workspace.Dashboard.Refresh();
+            }
+        };
         workspace.NavigationRequested += destination => Page = destination switch
         {
             WorkspaceDestination.Session => AppPage.FleetSession,
@@ -467,6 +489,12 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             Preferences.DeactivateNetwork();
         if (value is not (AppPage.Settings or AppPage.WorkspacePage))
             Workspace.Machines.DeactivateNetwork();
+        if (value == AppPage.Chat)
+            _ = SetFocusedReadStateAsync(_chat.Machine, _chat.Id.Value, int.MaxValue, manualUnread: false);
+        else if (value == AppPage.FleetSession && Workspace.ActiveSession is { } active)
+            _ = SetFocusedReadStateAsync(active.Machine, active.SessionId, int.MaxValue, manualUnread: false);
+        RefreshSessions();
+        Workspace.Dashboard.Refresh();
         OnPropertyChanged(nameof(IsLazyPage));
     }
 
@@ -569,7 +597,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         Workspaces.Clear();
         FileSystemNodes.Clear();
         // 目录只取一次: 过滤后用于侧栏分组, 全量用于最近工作区。
-        var catalog = _catalog.Load();
+        var catalog = _catalog.Load(isFocused: IsLocalSessionFocused);
         var nodes = FilteredCatalog(catalog);
         foreach (var group in GroupByWorkspace(nodes))
             Workspaces.Add(group);
@@ -835,6 +863,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             await _chat.SendAsync(ExpandMentions(text), images);
             Attachments.Clear();
             HasAttachments = false;
+            var currentSummary = _chat.Fleet.Find(_chat.Machine)?.Sessions
+                .FirstOrDefault(item => string.Equals(item.SessionId, _chat.Id.Value, StringComparison.Ordinal));
+            if (currentSummary?.IsUnread(isFocusedSession: true) == true)
+                _ = SetFocusedReadStateAsync(_chat.Machine, _chat.Id.Value, int.MaxValue, manualUnread: false);
         }
         catch (Exception error)
         {
@@ -1066,6 +1098,102 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         // 目录只认 host 的会话表: 删掉之后重拉一次就不会再出现幽灵条目。
         StatusText = "会话已删除";
         RefreshSessions();
+    }
+
+    [RelayCommand]
+    private Task MarkSessionReadAsync(SessionNodeViewModel? node)
+        => SetNodeReadStateAsync(node, acknowledgeThroughTurn: int.MaxValue, manualUnread: false);
+
+    [RelayCommand]
+    private Task MarkSessionUnreadAsync(SessionNodeViewModel? node)
+        => SetNodeReadStateAsync(node, acknowledgeThroughTurn: null, manualUnread: true);
+
+    private async Task SetNodeReadStateAsync(SessionNodeViewModel? node, int? acknowledgeThroughTurn, bool? manualUnread)
+    {
+        if (node is null)
+            return;
+        try
+        {
+            var session = new SessionRef(
+                MachineSpec.LocalName,
+                node.SessionId.Value,
+                node.Title,
+                node.Cwd,
+                HostSessionKinds.Harness,
+                IsLocalSessionFocused(node.SessionId));
+            var updated = await Workspace.SessionActions.SetReadStateAsync(session, acknowledgeThroughTurn, manualUnread, CancellationToken.None);
+            if (updated is not null)
+                ApplyNodeReadState(node, updated);
+        }
+        catch (Exception error) when (IsSessionMutationFailure(error))
+        {
+            StatusText = $"更新已读状态失败: {error.Message}";
+        }
+    }
+
+    private void ApplyNodeReadState(SessionNodeViewModel node, RemoteSessionSummary summary)
+    {
+        var focused = IsSessionFocused(MachineSpec.LocalName, summary.SessionId);
+        node.HasUnreadCompletion = summary.IsUnread(focused);
+        node.LastCompletionFailed = summary.LastCompletionFailed;
+        node.IsManualUnread = summary.ManualUnread;
+        if (!summary.ManualUnread && summary.ReadTurn >= summary.CompletedTurn)
+            _lastAutoAckedTurn[(MachineSpec.LocalName, summary.SessionId)] = summary.CompletedTurn;
+    }
+
+    private bool IsSessionFocused(string machine, string sessionId)
+    {
+        if (Page == AppPage.Chat)
+            return string.Equals(_chat.Machine, machine, StringComparison.Ordinal)
+                && string.Equals(_chat.Id.Value, sessionId, StringComparison.Ordinal);
+        if (Page == AppPage.FleetSession && Workspace.ActiveSession is { } active)
+            return string.Equals(active.Machine, machine, StringComparison.Ordinal)
+                && string.Equals(active.SessionId, sessionId, StringComparison.Ordinal);
+        return false;
+    }
+
+    private bool IsLocalSessionFocused(SessionId id)
+        => IsSessionFocused(MachineSpec.LocalName, id.Value);
+
+    private void AutoAcknowledgeFocusedOnFleetChange()
+    {
+        if (Page == AppPage.Chat)
+            AutoAcknowledgeSessionIfNeeded(_chat.Machine, _chat.Id.Value);
+        else if (Page == AppPage.FleetSession && Workspace.ActiveSession is { } active)
+            AutoAcknowledgeSessionIfNeeded(active.Machine, active.SessionId);
+    }
+
+    private void AutoAcknowledgeSessionIfNeeded(string machineName, string sessionId)
+    {
+        var summary = _chat.Fleet.Find(machineName)?.Sessions
+            .FirstOrDefault(item => string.Equals(item.SessionId, sessionId, StringComparison.Ordinal));
+        if (summary is null || summary.ManualUnread || summary.CompletedTurn <= summary.ReadTurn)
+            return;
+        var key = (machineName, sessionId);
+        if (_lastAutoAckedTurn.TryGetValue(key, out var acked) && acked >= summary.CompletedTurn)
+            return;
+        _lastAutoAckedTurn[key] = summary.CompletedTurn;
+        _ = SetFocusedReadStateAsync(machineName, sessionId, summary.CompletedTurn, manualUnread: null);
+    }
+
+    private async Task SetFocusedReadStateAsync(string machineName, string sessionId, int? acknowledgeThroughTurn, bool? manualUnread)
+    {
+        if (_disposed)
+            return;
+        try
+        {
+            var machine = _chat.Fleet.Find(machineName);
+            if (machine is null)
+                return;
+            var lease = await machine.WaitConnectedAsync(CancellationToken.None);
+            var updated = await lease.Client.SessionEditing
+                .SetSessionReadStateAsync(sessionId, acknowledgeThroughTurn, manualUnread, CancellationToken.None);
+            if (updated is not null && !updated.ManualUnread && updated.ReadTurn >= updated.CompletedTurn)
+                _lastAutoAckedTurn[(machineName, sessionId)] = updated.CompletedTurn;
+        }
+        catch (Exception error) when (IsSessionMutationFailure(error))
+        {
+        }
     }
 
     /** 会话改名/删除失败是"宿主拒绝或掉线", 不是"程序写错了": 报给用户, 不能把异常抛到 UI 线程。 */
@@ -1678,6 +1806,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         if (current is not null)
             SessionTitle = current.Title ?? _chat.Id.Value;
         RefreshSessions();
+        AutoAcknowledgeFocusedOnFleetChange();
         Subagents.Refresh();
         SyncSubagentWatch();
         ObserveSubagentPushes(machine);
@@ -1718,7 +1847,20 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             var dialog = _pendingDialogs[id];
             _pendingDialogs.Remove(id);
+            _pendingDialogSessions.Remove(id, out var targetSession);
+            var targetMachine = string.IsNullOrEmpty(targetSession.Machine) ? _chat.Machine : targetSession.Machine;
+            var targetSessionId = string.IsNullOrEmpty(targetSession.SessionId) ? _chat.Id.Value : targetSession.SessionId;
+            var key = AskUserDraftKey(targetMachine, targetSessionId, id);
+            var submittedHere = _submittedDecisionRequestIds.Remove(id);
+            string? unfinishedSummary = null;
+            if (!submittedHere && dialog is { Kind: DecisionKind.Question })
+            {
+                unfinishedSummary = dialog.BuildIncompleteDraftSummary() ?? FormatStoredAskUserDraft(key, dialog);
+            }
+            _askUserDrafts.Remove(key);
             dialog?.Invalidate();
+            if (unfinishedSummary is { Length: > 0 })
+                AppendTextToSessionDraft(targetSessionId, unfinishedSummary);
         }
         if (_disposed || DecisionRequested is null)
             return;
@@ -1734,6 +1876,14 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 ? DecisionViewModel.ForApproval(approval.Tool, approval.Arguments, approval.Reason, item.RequestId,
                     approval.Availability?.AllowOnce ?? true, approval.Availability?.AllowForSession ?? true, approval.Availability?.Reject ?? true)
                 : DecisionViewModel.ForQuestion(new AskUserQuestionRequest([.. item.Question!.Questions.Select(PendingDecisionViewModel.ToItem)]), item.RequestId);
+            _pendingDialogSessions[item.RequestId] = (item.Machine, item.SessionId);
+            if (decision.Kind == DecisionKind.Question)
+            {
+                var draftKey = AskUserDraftKey(item.Machine, item.SessionId, item.RequestId);
+                if (_askUserDrafts.TryGetValue(draftKey, out var saved))
+                    decision.RestoreDraft(saved);
+                decision.DraftChanged += () => _askUserDrafts[draftKey] = decision.CaptureDraft();
+            }
             decision.SetCancellationSupported(supportsCancellation);
             _pendingDialogs[item.RequestId] = decision;
             _ = AnswerPendingAsync(item, decision);
@@ -1742,11 +1892,25 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     private async Task AnswerPendingAsync(FleetPendingItem item, DecisionViewModel decision)
     {
+        var draftKey = AskUserDraftKey(item.Machine, item.SessionId, item.RequestId);
         try
         {
             var result = await DecisionRequested!(decision);
             if (_disposed || decision.IsSuperseded || !_pendingDialogs.ContainsKey(item.RequestId))
                 return;
+            if (result is AskUserQuestionAnswer { IsDismissed: true } or null && decision.Kind == DecisionKind.Question)
+            {
+                var summary = decision.BuildIncompleteDraftSummary();
+                _askUserDrafts.Remove(draftKey);
+                _pendingDialogs[item.RequestId] = null;
+                if (summary is { Length: > 0 })
+                    AppendTextToSessionDraft(item.SessionId, summary);
+            }
+            if (result is AskUserQuestionAnswer { IsDismissed: false })
+            {
+                _submittedDecisionRequestIds.Add(item.RequestId);
+                _askUserDrafts.Remove(draftKey);
+            }
             var client = await _chat.ClientAsync();
             if (_disposed || decision.IsSuperseded || !_pendingDialogs.ContainsKey(item.RequestId))
                 return;
@@ -1764,13 +1928,35 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         }
         catch (Exception error)
         {
+            _submittedDecisionRequestIds.Remove(item.RequestId);
             if (!_disposed)
             {
                 StatusText = $"决定提交失败: {error.Message}";
                 if (_pendingDialogs.Remove(item.RequestId))
+                {
+                    _pendingDialogSessions.Remove(item.RequestId);
                     RefreshPendingDialogs();
+                }
             }
         }
+    }
+
+    private static string AskUserDraftKey(string machine, string sessionId, string requestId)
+        => $"{machine}:{sessionId}:{requestId}";
+
+    private string? FormatStoredAskUserDraft(string draftKey, DecisionViewModel dialog)
+    {
+        if (!_askUserDrafts.TryGetValue(draftKey, out var drafts))
+            return null;
+        var labels = dialog.Questions.ToDictionary(
+            q => q.Item.Id,
+            q => string.IsNullOrWhiteSpace(q.Header) ? q.Question : q.Header,
+            StringComparer.Ordinal);
+        return ChoicePromptState.FormatUnfinishedSummary(drafts.Select(draft => (
+            labels.GetValueOrDefault(draft.QuestionId, draft.QuestionId),
+            draft.SelectedLabels,
+            (string?)draft.CustomText,
+            !string.IsNullOrWhiteSpace(draft.CustomText) || (draft.HasUserEdit && draft.SelectedLabels.Count > 0))));
     }
     private void OnComposerPropertyChanged(object? sender, PropertyChangedEventArgs args)
     {
@@ -2022,6 +2208,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _currentAttemptUsageObserved = false;
         Messages.Clear();
         // 队列也是"这条会话的": 换会话时先清空, 再由这一遍重放里的 splice 重新投影出来。
+        _editingQueuedMessageId = null;
+        _editingQueuedDraft = "";
         _queuedNextTurn.Clear();
         _queuedNextStep.Clear();
         _queuedMessages.Clear();
@@ -2069,6 +2257,12 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         if (_gaps.Count == 0)
             _ = SaveProjectionAsync();
         ReportOpenCost(phase);
+        if (Page == AppPage.Chat)
+        {
+            _ = SetFocusedReadStateAsync(_chat.Machine, _chat.Id.Value, int.MaxValue, manualUnread: false);
+            RefreshSessions();
+            Workspace.Dashboard.Refresh();
+        }
         onReplayed?.Invoke();
     }
 
@@ -2184,6 +2378,23 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             Attachments.Add(attachment);
         HasAttachments = Attachments.Count > 0;
         CloseSuggestions();
+    }
+
+    private void AppendTextToSessionDraft(string sessionId, string text)
+    {
+        var trimmed = text.Trim();
+        if (trimmed.Length == 0)
+            return;
+        if (_shownSession is null || string.Equals(_shownSession, sessionId, StringComparison.Ordinal))
+        {
+            Composer.Input = Composer.Input.Length == 0 ? trimmed : $"{Composer.Input.TrimEnd()}\n{trimmed}";
+            Composer.CaretIndex = Composer.Input.Length;
+            return;
+        }
+        var existing = _drafts.GetValueOrDefault(sessionId);
+        var currentText = existing?.Text ?? "";
+        var updated = currentText.Length == 0 ? trimmed : $"{currentText.TrimEnd()}\n{trimmed}";
+        _drafts[sessionId] = new ComposerDraft(updated, updated.Length, existing?.Attachments ?? []);
     }
 
     private void RefreshModelLabels()
@@ -2549,7 +2760,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 _cancelSentAt = null;
                 TokenStats.RequestFinished();
                 AddTrace(sessionEvent.Seq, TraceKind.Turn, $"第 {_currentDisplayTurn} 轮结束", TurnEndText(turn.Reason));
-                ApplyTurnEnd(turn.Reason);
+                ApplyTurnEnd(turn.Reason, replay);
                 break;
             case SessionEventTypes.UserMessage when sessionEvent.Data is UserMessagePayload user:
                 ApplyUserMessage(sessionEvent.Seq, user);
@@ -2685,9 +2896,20 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             return;
         // splice.Start 用 int.MaxValue 表示"追加到末尾", 越界的一律夹到列表长度。
         var start = splice.Start >= pending.Count ? pending.Count : (int)Math.Max(splice.Start, 0);
-        var removed = (int)Math.Clamp(splice.RemovedCount ?? 0, 0, pending.Count - start);
-        pending.RemoveRange(start, removed);
-        pending.InsertRange(start, splice.Inserted.Select(QueuedText));
+        var removedCount = (int)Math.Clamp(splice.RemovedCount ?? 0, 0, pending.Count - start);
+        var removed = removedCount > 0 ? pending.GetRange(start, removedCount) : [];
+        pending.RemoveRange(start, removedCount);
+        pending.InsertRange(start, splice.Inserted.Select(entry => new QueuedEntry(entry.Id.Value, QueuedText(entry))));
+        if (!_suppressQueueReclaim && _editingQueuedMessageId is { } editingId
+            && removed.Any(item => string.Equals(item.MessageId, editingId, StringComparison.Ordinal))
+            && !splice.Inserted.Any(item => string.Equals(item.Id.Value, editingId, StringComparison.Ordinal)))
+        {
+            var unsubmitted = _editingQueuedDraft;
+            _editingQueuedMessageId = null;
+            _editingQueuedDraft = "";
+            AppendTextToSessionDraft(_chat.Id.Value, unsubmitted);
+            StatusText = "原排队消息已被智能体读取，未提交修改已保留到草稿";
+        }
         RefreshQueuedMessages();
     }
 
@@ -2700,17 +2922,30 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     {
         var changed = _queuedMessages.Count > 0;
         foreach (var message in _queuedMessages)
+        {
+            message.PropertyChanged -= OnQueuedMessagePropertyChanged;
             Messages.Remove(message);
+        }
         _queuedMessages.Clear();
         // 只在这时候画: 回合在跑(或正在压缩), 投递才真的会等下一轮。空闲时投递会被立刻取走,
         // 画出来只会让每条普通消息先闪一下"⏸ 已排队"。
         if (IsBusy || _compactionBusy)
         {
-            foreach (var text in _queuedNextTurn.Concat(_queuedNextStep))
+            foreach (var entry in _queuedNextTurn.Concat(_queuedNextStep))
             {
-                if (text.Length == 0)
+                if (entry.Text.Length == 0)
                     continue;
-                _queuedMessages.Add(AppendMessage(new MessageViewModel("你", text, MessageKind.User, false) { IsQueued = true }));
+                var editing = string.Equals(entry.MessageId, _editingQueuedMessageId, StringComparison.Ordinal)
+                    && entry.MessageId.Length > 0;
+                var bubble = new MessageViewModel("你", entry.Text, MessageKind.User, false)
+                {
+                    IsQueued = true,
+                    QueuedMessageId = entry.MessageId,
+                    IsEditingQueued = editing,
+                    QueuedEditDraft = editing ? _editingQueuedDraft : entry.Text,
+                };
+                bubble.PropertyChanged += OnQueuedMessagePropertyChanged;
+                _queuedMessages.Add(AppendMessage(bubble));
                 changed = true;
             }
         }
@@ -2718,21 +2953,137 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             MessagesChanged?.Invoke();
     }
 
+    private void OnQueuedMessagePropertyChanged(object? sender, PropertyChangedEventArgs args)
+    {
+        if (sender is MessageViewModel message
+            && args.PropertyName == nameof(MessageViewModel.QueuedEditDraft)
+            && string.Equals(message.QueuedMessageId, _editingQueuedMessageId, StringComparison.Ordinal))
+        {
+            _editingQueuedDraft = message.QueuedEditDraft;
+        }
+    }
+
+    [RelayCommand]
+    private void BeginQueuedEdit(MessageViewModel? message)
+    {
+        if (message is not { IsQueued: true, QueuedMessageId: { Length: > 0 } messageId })
+            return;
+        foreach (var item in _queuedMessages)
+        {
+            if (!ReferenceEquals(item, message))
+                item.IsEditingQueued = false;
+        }
+        _editingQueuedMessageId = messageId;
+        _editingQueuedDraft = message.Text;
+        message.QueuedEditDraft = message.Text;
+        message.IsEditingQueued = true;
+    }
+
+    [RelayCommand]
+    private void CancelQueuedEdit(MessageViewModel? message)
+    {
+        if (message is null)
+            return;
+        if (string.Equals(message.QueuedMessageId, _editingQueuedMessageId, StringComparison.Ordinal))
+        {
+            _editingQueuedMessageId = null;
+            _editingQueuedDraft = "";
+        }
+        message.IsEditingQueued = false;
+    }
+
+    [RelayCommand]
+    private async Task CommitQueuedEditAsync(MessageViewModel? message)
+    {
+        if (message is not { QueuedMessageId: { Length: > 0 } messageId })
+            return;
+        var editedText = message.QueuedEditDraft.Trim();
+        if (editedText.Length == 0)
+        {
+            StatusText = "排队消息不能为空";
+            return;
+        }
+        _editingQueuedMessageId = null;
+        _editingQueuedDraft = "";
+        message.IsEditingQueued = false;
+        _suppressQueueReclaim = true;
+        try
+        {
+            var client = await _chat.ClientAsync();
+            var result = await client.SessionEditing.EditQueuedMessageAsync(_chat.Id.Value, messageId, ExpandMentions(editedText));
+            if (!result.Changed)
+            {
+                AppendTextToSessionDraft(_chat.Id.Value, editedText);
+                StatusText = "原排队消息已被智能体读取，未提交修改已保留到草稿";
+            }
+            else
+            {
+                StatusText = "已更新排队消息";
+            }
+        }
+        catch (Exception error)
+        {
+            AppendTextToSessionDraft(_chat.Id.Value, editedText);
+            StatusText = $"更新排队消息失败: {error.Message}";
+        }
+        finally
+        {
+            _suppressQueueReclaim = false;
+        }
+    }
+
+    [RelayCommand]
+    private async Task CancelQueuedMessageAsync(MessageViewModel? message)
+    {
+        if (message is not { QueuedMessageId: { Length: > 0 } messageId })
+            return;
+        if (string.Equals(message.QueuedMessageId, _editingQueuedMessageId, StringComparison.Ordinal))
+        {
+            _editingQueuedMessageId = null;
+            _editingQueuedDraft = "";
+            message.IsEditingQueued = false;
+        }
+        _suppressQueueReclaim = true;
+        try
+        {
+            var client = await _chat.ClientAsync();
+            var result = await client.SessionEditing.CancelQueuedMessageAsync(_chat.Id.Value, messageId);
+            StatusText = result.Changed ? "已取消排队消息" : "原排队消息已被读取";
+        }
+        catch (Exception error)
+        {
+            StatusText = $"取消排队消息失败: {error.Message}";
+        }
+        finally
+        {
+            _suppressQueueReclaim = false;
+        }
+    }
+
     /** 整条队列作废(回退之后、或补洞打断了增量语义): 收掉气泡, 不留下一条取不走的"已排队"。 */
     private void ClearQueuedMessages()
     {
+        _editingQueuedMessageId = null;
+        _editingQueuedDraft = "";
         _queuedNextTurn.Clear();
         _queuedNextStep.Clear();
         RefreshQueuedMessages();
     }
 
-    private void ApplyTurnEnd(TurnEndReason reason)
+    private void ApplyTurnEnd(TurnEndReason reason, bool replay = false)
     {
         _openAssistant = null;
         _openReasoning = null;
         _currentAttemptDrafts.Clear();
         if (reason is TurnEndReason.Error error)
             AppendMessage(new MessageViewModel("错误", $"{error.Failure.Code}: {error.Failure.Message}", MessageKind.System, false));
+        if (!replay && Page == AppPage.Chat)
+        {
+            var current = _chat.Fleet.Find(_chat.Machine)?.Sessions
+                .FirstOrDefault(item => string.Equals(item.SessionId, _chat.Id.Value, StringComparison.Ordinal));
+            if (current is not { ManualUnread: true })
+                _ = SetFocusedReadStateAsync(_chat.Machine, _chat.Id.Value, int.MaxValue, manualUnread: null);
+        }
     }
 
     /** 上下文整理(压缩)的进度落在正文与轨迹里; 只用中立视图, 因此这里不出现压缩插件的类型。 */

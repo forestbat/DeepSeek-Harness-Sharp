@@ -197,7 +197,7 @@ public sealed record TraceSnapshot
 public sealed record PendingToolSnapshot(string CallId, string Name, string Arguments, int Message);
 
 /** 队列里的一条用户消息: 目标(下一轮/下一步) + 正文; 正文就是气泡上那行字。 */
-public sealed record QueuedUserSnapshot(string Target, string Text);
+public sealed record QueuedUserSnapshot(string Target, string Text, string? MessageId = null);
 
 public sealed record DeliverablePresentationSnapshot(long Seq, IReadOnlyList<PresentedFileSnapshot> Files);
 
