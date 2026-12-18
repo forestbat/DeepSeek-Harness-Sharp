@@ -133,12 +133,25 @@ public sealed class LlmRuntime : Service
 
     [RemoteCallable]
     public IReadOnlyList<LlmProviderInfo> ListProviders()
-        => _adapters.Values.Select(registration => registration.Provider).DistinctBy(provider => provider.Id).ToList();
+        => ProvidersFor(null);
 
-    public IReadOnlyList<LlmModelInfo> ListModels(string provider)
-        => _adapters.TryGetValue(provider, out var registration)
-            ? registration.Adapter.ListModels()
-            : throw new LlmException(new LlmFailure($"no adapter registered for provider \"{provider}\"", LlmFailureCodes.NoAdapter));
+    /** 该会话可见的 provider: 进程级 + 按会话绑定的(客户端随会话带来的端点/key 只属于它自己和它的子会话)。 */
+    public IReadOnlyList<LlmProviderInfo> ProvidersFor(string? sessionId = null)
+    {
+        IEnumerable<LlmProviderInfo> providers = _adapters.Values.Select(registration => registration.Provider);
+        if (sessionId is not null)
+        {
+            var root = Lineage()?.RootOf(sessionId);
+            providers = providers.Concat(_sessionAdapters
+                .Where(entry => string.Equals(entry.Key.SessionId, sessionId, StringComparison.Ordinal)
+                    || (root is { Length: > 0 } && string.Equals(entry.Key.SessionId, root, StringComparison.Ordinal)))
+                .Select(entry => entry.Value.Provider));
+        }
+        return providers.DistinctBy(provider => provider.Id).ToList();
+    }
+
+    public IReadOnlyList<LlmModelInfo> ListModels(string provider, string? sessionId = null)
+        => RegistrationFor(provider, sessionId).Adapter.ListModels();
 
     public LlmResolvedModelInfo ResolveModelInfo(string provider, string model, string? sessionId = null)
     {

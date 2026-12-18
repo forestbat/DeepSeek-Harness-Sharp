@@ -17,15 +17,15 @@ public sealed class SessionCatalog(FleetWorkspace fleet)
     /** 空 cwd 会话的占位分组名。 */
     public const string UnspecifiedWorkspace = "未指定目录";
 
-    public IReadOnlyList<SessionNodeViewModel> Load(Func<SessionId, bool>? isFocused = null)
-        => [.. (fleet.Find(MachineSpec.LocalName)?.Sessions ?? [])
+    public IReadOnlyList<SessionNodeViewModel> Load(string machine = MachineSpec.LocalName, Func<SessionId, bool>? isFocused = null)
+        => [.. (fleet.Find(machine)?.Sessions ?? [])
             .Where(session => session.Kind == HostSessionKinds.Harness)
-            .Select(session => Create(session, isFocused?.Invoke(SessionId.Create(session.SessionId)) == true))
+            .Select(session => Create(session, machine == MachineSpec.LocalName, isFocused?.Invoke(SessionId.Create(session.SessionId)) == true))
             .OrderByDescending(node => node.CreatedAt)];
 
-    private static SessionNodeViewModel Create(RemoteSessionSummary session, bool isFocused)
+    private static SessionNodeViewModel Create(RemoteSessionSummary session, bool localMachine, bool isFocused)
     {
-        var path = WorkspacePath(session.ProjectPath);
+        var path = WorkspacePath(session.ProjectPath, localMachine);
         return new SessionNodeViewModel
         {
             SessionId = SessionId.Create(session.SessionId),

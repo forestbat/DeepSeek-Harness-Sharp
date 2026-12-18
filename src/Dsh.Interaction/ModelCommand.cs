@@ -33,10 +33,21 @@ public static class ModelCommand
                     foreach (var (providerName, providerEntry) in settings.Providers.OrderBy(entry => entry.Key, StringComparer.Ordinal))
                     {
                         // 目录已收录与端点自报的模型都不落盘, 列表要按运行时的有效模型算, 否则会漏掉整段。
-                        foreach (var modelId in ProviderCatalog.EffectiveModels(runtime, providerName, providerEntry)
+                        foreach (var modelId in ProviderCatalog.EffectiveModels(runtime, providerName, providerEntry, agent.Id.Value)
                             .OrderBy(id => id, StringComparer.Ordinal))
                         {
                             builder.AppendLine($"{providerName}/{modelId}");
+                        }
+                    }
+                    // 客户端随会话带来的 provider 只在会话级注册, settings.yaml 里没有它, 但同样要能列出来。
+                    foreach (var sessionProvider in runtime?.ProvidersFor(agent.Id.Value) ?? [])
+                    {
+                        if (settings.Providers.ContainsKey(sessionProvider.Id))
+                            continue;
+                        foreach (var modelId in runtime!.ListModels(sessionProvider.Id, agent.Id.Value)
+                            .Select(model => model.Id).OrderBy(id => id, StringComparer.Ordinal))
+                        {
+                            builder.AppendLine($"{sessionProvider.Id}/{modelId}");
                         }
                     }
                     return Task.FromResult<CommandResult>(new CommandResult.Success(builder.ToString().TrimEnd()));
