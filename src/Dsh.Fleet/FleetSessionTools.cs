@@ -209,9 +209,10 @@ public sealed class FleetSessionTools : IDisposable
             return $"Fleet machines (the `machine` argument of machine_*): {string.Join(", ", _configured)}";
         return "Fleet machines (the `machine` argument of machine_*): " + string.Join(", ", client.Machines.Select(machine =>
         {
+            // 只报连接状态, 不带会话数: 会话数每一步都可能变, 会让整份运行期上下文快照被反复注入历史。
             var state = machine.State switch
             {
-                MachineConnectionState.Connected => $"connected, {machine.Sessions.Count} sessions",
+                MachineConnectionState.Connected => "connected",
                 MachineConnectionState.Offline => "offline",
                 _ => "connecting",
             };

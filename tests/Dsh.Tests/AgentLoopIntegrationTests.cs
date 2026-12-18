@@ -647,6 +647,34 @@ public class AgentLoopIntegrationTests
         Assert.Contains("Runtime marker: bravo", server.LastRequestBody);
     }
 
+    /** 动态提示附在注入消息上后, 下一步快照没变就不该把整份快照重新注入。 */
+    [Fact]
+    public async Task RuntimeContext_UnchangedAfterReminder_IsNotInjectedAgain()
+    {
+        await using var server = await MockDeepSeekServer.StartAsync(_ => SseTextOnly);
+        using var fixture = new HarnessFixture(server.BaseUrl);
+        var prompt = fixture.Ctx.Get<SystemPrompt>(SystemPrompt.ServiceName)!;
+        using var dynamicSection = prompt.Section(new PromptSection("test:dynamic", _ => "dynamic v1", Dynamic: true));
+        using var context = prompt.Context(new PromptContext("test:runtime", _ => "Runtime marker: alpha."));
+        var handle = await fixture.Agents.Create(new CreateAgentOptions(
+            SessionId.Create("session-runtime-context-reminder"),
+            null,
+            new AgentOptions("test-provider", "test-model")), TestContext.Current.CancellationToken);
+        var agent = (AgentLoopAgent)handle.Agent;
+
+        agent.Followup(MessageFactory.CreateUserText("hi"));
+        await agent.WhenIdle();
+        agent.Followup(MessageFactory.CreateUserText("again"));
+        await agent.WhenIdle();
+
+        var injections = agent.Session.SnapshotEvents()
+            .Select(sessionEvent => sessionEvent.Data)
+            .OfType<UserMessagePayload>()
+            .Where(payload => payload.Message.Source is PluginMessageSource { Plugin: RuntimeContextProjection.Source, Form: ContextForms.Snapshot })
+            .ToList();
+        Assert.Single(injections);
+    }
+
     [Fact]
     public async Task ReadImage_ToolResultImage_ReachesTheNextRequest()
     {

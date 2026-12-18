@@ -102,11 +102,13 @@ public sealed class GuiComponentTests
 
         Assert.Equal("上下文注入 · @pkg", message.Text);
         Assert.True(message.HasDetail);
-        Assert.True(message.ShowDetail);
-        message.ToggleFoldCommand.Execute(null);
+        Assert.False(message.IsExpanded);
         Assert.False(message.ShowDetail);
         Assert.True(message.ShowPreview);
         Assert.False(message.HasRole);
+        message.ToggleFoldCommand.Execute(null);
+        Assert.True(message.ShowDetail);
+        Assert.False(message.ShowPreview);
     }
 
     [Fact]

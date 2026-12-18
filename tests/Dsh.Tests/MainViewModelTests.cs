@@ -502,6 +502,9 @@ public sealed class MainViewModelTests
         Assert.Equal(MessageKind.Context, message.Kind);
         Assert.Equal("上下文注入 · @deepseek-ai/dsh-system-prompt", message.Text);
         Assert.False(message.HasRole);
+        Assert.False(message.IsExpanded);
+        Assert.True(message.ShowPreview);
+        Assert.False(message.ShowDetail);
         Assert.Contains(viewModel.TraceItems, item => item.Title.StartsWith("请求上下文", StringComparison.Ordinal));
     });
 
