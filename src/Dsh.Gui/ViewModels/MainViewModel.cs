@@ -60,8 +60,12 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private readonly Dictionary<ToolCallId, (string Name, string Arguments, MessageViewModel Message)> _pendingToolCalls = [];
     private readonly Dictionary<string, DecisionViewModel?> _pendingDialogs = new(StringComparer.Ordinal);
     private CancellationTokenSource? _contentSearch;
+    private CancellationTokenSource? _switchCancellation;
 
     private readonly HostChatSession _chat;
+
+    /** 当前正在显示的那一份界面: 每次 ShowSession 自增, 分帧投影中途换会话时旧的续段据此退出。 */
+    private long _showGeneration;
     private long _renderedSeq;
     private bool _renderedAny;
 
@@ -1441,6 +1445,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _suggestionCancellation?.Cancel();
         _suggestionCancellation?.Dispose();
         _suggestionCancellation = null;
+        _switchCancellation?.Cancel();
+        _switchCancellation = null;
         await _editorTerminalHost.DisposeAsync();
         await _editorClientBinding.DisposeAsync();
         Preferences.BeginNetworkShutdown();
@@ -1829,14 +1835,32 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             var kind = Workspace.Dashboard.Find(machine, id)?.Kind ?? HostSessionKinds.Harness;
             if (_chat.Machine != machine || _chat.Id.Value != id || _chat.Kind != kind)
                 // 远端会话恢复时带上本地 GUI 的选择与 provider 定义: 宿主缺这条配置也能跑, 且只影响本会话。
-                await _chat.SwitchToAsync(machine, id, kind, cancellationToken: default,
-                    profile: LocalModelProfile.For(Home, Composer.ModelLabel, Composer.ReasoningLabel, ModelMetadata, AccountToken));
+                await SwitchChatAsync(machine, id, kind,
+                    LocalModelProfile.For(Home, Composer.ModelLabel, Composer.ReasoningLabel, ModelMetadata, AccountToken));
             Page = AppPage.Chat;
+        }
+        catch (OperationCanceledException)
+        {
+            // 被新的切换取代: 界面状态由取代它的那一次负责, 不为旧请求报错。
         }
         catch (Exception error)
         {
             StatusText = $"会话无法加载: {error.Message}";
         }
+    }
+
+    /**
+     * 取消上一次还在飞的切换再发起这一次。
+     *
+     * 加载中的旧请求不再和新请求抢宿主; 即使它已经完成, `SwitchToAsync` 派发前也会发现已被取代而丢掉结果。
+     */
+    private async Task SwitchChatAsync(string machine, string id, string kind, LocalModelProfile? profile)
+    {
+        var cancellation = new CancellationTokenSource();
+        var previous = Interlocked.Exchange(ref _switchCancellation, cancellation);
+        // 只取消不 Dispose: 被取消的那一次可能还没走到发起 RPC, 它手里的 token 仍要能正常注册/判断。
+        previous?.Cancel();
+        await _chat.SwitchToAsync(machine, id, kind, cancellation.Token, profile);
     }
 
     /**
@@ -1963,8 +1987,11 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             var profile = LocalModelProfile.For(Home, Composer.ModelLabel, Composer.ReasoningLabel, ModelMetadata, AccountToken);
             var created = await (await _chat.ClientAsync()).CreateSessionAsync(cwd, cancellationToken: default, route: profile.Route, provider: profile.Provider);
-            await _chat.SwitchAsync(created.Id);
+            await SwitchChatAsync(_chat.Machine, created.Id, _chat.Kind, profile: null);
             RefreshSessions();
+        }
+        catch (OperationCanceledException)
+        {
         }
         catch (Exception error)
         {
@@ -1975,7 +2002,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     /**
      * 把整段历史投影进界面; `onReplayed` 在这一段完全进完之后才跑(初始打开时是 `chat.Follow`)。
      *
-     * 分帧的理由: 550k 条的会话投影一次要 7–9 s, 一口气做完用户就盯着空窗口等整段解析完。
+     * 分帧的理由: 长会话一口气投影完会让用户盯着空窗口等整段解析完。
      * 这里每投影满 `ProjectionSliceMs` 就让一帧出去(含渲染), 于是首屏出现在第一批之后, 剩下的在后台补完。
      * 让帧出去的同时把 `Messages` 刷到最终文本并通知一次, 否则视图看不到已经投影好的那部分。
      */
@@ -1983,10 +2010,12 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     private async Task ShowSessionAsync(Action? onReplayed = null)
     {
-        var session = _chat;
+        var show = ++_showGeneration;
         _openProbe?.Stop();
+        var openMs = _chat.OpenMs;
+        var phase = _chat.OpenPhaseText;
         // 从"点击会话"起算: HostChatSession 已经把它读历史的那一段计时留下来了。
-        _openProbe = new SessionOpenProbe(_chat.OpenMs);
+        _openProbe = new SessionOpenProbe(openMs);
         // 用户感知的"打开"到视口出现为止; 整段历史铺完另有 firstPaint 记着。
         _openProbe.MarkViewport();
         UpdateCurrentWorkspace();
@@ -2028,9 +2057,9 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         // 投影缓存命中: 整段历史不必再解析重放, 直接还原出上次的界面状态, 再按增量补上缓存之后的事件。
         if (_chat.CachedProjection is { } projection)
             RestoreProjection(projection);
-        await ApplyHistoryAsync(_chat.HistoryBatches()).ConfigureAwait(true);
+        await ApplyHistoryAsync(_chat.HistoryBatches(), show).ConfigureAwait(true);
         // 分帧期间用户可能已经切走: 这个会话的收尾不再有意义(切过去的那个已经在跑自己的一份)。
-        if (_disposed || !ReferenceEquals(session, _chat))
+        if (_disposed || show != _showGeneration)
             return;
         if (_gaps.Count > 0)
             _ = FillGapsAsync();
@@ -2057,7 +2086,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         // 缺口/半截载入的那一份仍然不存: 存了就是给下次重开准备一个"少一段"的界面。
         if (_gaps.Count == 0)
             _ = SaveProjectionAsync();
-        ReportOpenCost();
+        ReportOpenCost(phase);
         onReplayed?.Invoke();
     }
 
@@ -2072,11 +2101,12 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     private async Task LoadTimelineAsync()
     {
-        var session = _chat;
+        var id = _chat.Id;
+        var show = _showGeneration;
         try
         {
-            var entries = await session.TimelineAsync().ConfigureAwait(true);
-            if (_disposed || !ReferenceEquals(session, _chat))
+            var entries = await _chat.TimelineAsync(id).ConfigureAwait(true);
+            if (_disposed || show != _showGeneration)
                 return;
             TimelineEntries.Clear();
             foreach (var entry in entries)
@@ -2116,15 +2146,13 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
      * 和宿主那条 `session open:` 分开: 宿主量的是"会话可读", 这里量的是"用户看到、能用、界面没被卡住"。
      * 后台任务(投影缓存写)不计入前三个刻度, 但 `total_ms` 要等它结束 —— 否则下一次打开才发现它拖慢。
      */
-    private void ReportOpenCost()
+    private void ReportOpenCost(string phase)
     {
         if (_openProbe is not { } probe)
             return;
         _openProbe = null;
         var id = _chat.Id.Value;
         var events = _chat.TotalEventCount;
-        // 分段耗时要在切走之前取: 这一段描述的是刚刚那次载入。
-        var phase = _chat.OpenPhaseText;
         // 首帧那次标记是 Post(Render) 出去的: 快照也要排在同一优先级之后, 否则 firstPaint 永远是 -1。
         Dispatcher.UIThread.Post(() => PublishOpenCost(probe, id, events, phase), DispatcherPriority.Render);
     }
@@ -2242,8 +2270,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
      * 与"一次性喂整段"逐字段等价, 差别只在内存占用。
      */
     /**
-     * 每投影满这么久就让一帧出去: 首屏不必等整段历史(百万条、7–9 s)投影完。
-     * 120 ms 是按"人还看得出连续"取的: 再小就一直停在渲染上, 再大就变成卡顿。
+     * 每投影满这么久就让一帧出去: 长会话不必等整段历史投影完才出现首屏。
+     * 取的是人还看得出连续的量级: 再小就一直停在渲染上, 再大就变成卡顿。
      */
     private const int ProjectionSliceMs = 120;
 
@@ -2253,9 +2281,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
      * 让帧出去之前先把消息刷到最终文本并通知一次 —— 视图只画"已经被通知过"的内容。
      * 中途切走时不必再往下投影: 序号游标属于当前会话, 继续写会把两个会话的状态混在一起。
      */
-    private async Task ApplyHistoryAsync(IEnumerable<IReadOnlyList<SessionEvent>> batches)
+    private async Task ApplyHistoryAsync(IEnumerable<IReadOnlyList<SessionEvent>> batches, long show)
     {
-        var session = _chat;
         _replayInProgress = true;
         try
         {
@@ -2263,6 +2290,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             var firstFrame = true;
             foreach (var batch in batches)
             {
+                if (_disposed || show != _showGeneration)
+                    return;
                 if (!ApplyEventsCore(batch, replay: true))
                     return;
                 if (firstFrame)
@@ -2276,7 +2305,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                     continue;
                 FinishReplay();
                 await Dispatcher.UIThread.InvokeAsync(static () => { }, DispatcherPriority.Background);
-                if (_disposed || !ReferenceEquals(session, _chat))
+                if (_disposed || show != _showGeneration)
                     return;
                 sliceStart = Environment.TickCount64;
             }
@@ -2285,15 +2314,27 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             _replayInProgress = false;
             // 提前返回也收尾: 否则每条消息的正文停在最后一帧之前, 界面看着就是"没写完"。
-            FinishReplay();
+            if (show == _showGeneration)
+                FinishReplay();
         }
     }
 
     /** replay=true 表示在重放既有历史(切会话/重新加载), 而不是收到了实时事件。 */
     private void ApplyEvents(IReadOnlyList<SessionEvent> batch, bool replay = false)
     {
+        var turnEnded = !replay && batch.Any(sessionEvent =>
+            sessionEvent.Type == SessionEventTypes.TurnEnd && sessionEvent.Seq >= _renderedSeq);
         if (!ApplyEventsCore(batch, replay) || !replay)
+        {
+            // 回合是投影缓存天然的分界: 一回合结束就存一份, 下次打开只补这一个回合的增量,
+            // 不必等到下次切会话才把整段跑过的历史当成 delta 取回来。
+            if (turnEnded && !_disposed)
+            {
+                FinishReplay();
+                _ = SaveProjectionAsync();
+            }
             return;
+        }
         FinishReplay();
     }
 

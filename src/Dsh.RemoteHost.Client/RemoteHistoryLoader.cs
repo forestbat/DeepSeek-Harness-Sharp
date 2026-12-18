@@ -8,7 +8,7 @@ namespace Dsh.RemoteHost;
  * 从宿主取**整段**会话历史: 客户端打开大会话的唯一入口(GUI 与 TUI 同走这一条)。
  *
  * 取的是日志**字节**而不是事件: 宿主只按帧切盘上已有的压缩字节, 不解压、不序列化、不物化事件,
- * 客户端用读本地日志的同一套解析还原 —— 同一份历史的搬运成本大约只有事件快照的一半, 宿主的 CPU 也省下来。
+ * 客户端用读本地日志的同一套解析还原 —— 线缆上搬的是压缩字节, 宿主的 CPU 也省下来。
  *
  * 一段取多大由**这批要搬多少字节**与**本机能开几路**算出: 总字节数由宿主在响应里给出, 路数是本机核数,
  * 于是 `ceil(总字节 / 核数)` 就是一段。段边界还会吸附到帧起点(帧只落在行边界上), 所以相邻两段会重叠几个字节 ——
@@ -90,17 +90,31 @@ public static class RemoteHistoryLoader
      * 返回的是原样压缩字节而不是事件: GUI 的惰性打开只搬字节、不解析, 索引来自每段的 `FromSeq` / `EventCount`。
      * 任何一段取不回来、哈希不符或哈希缺失都返回 null。
      */
-    public static async Task<IReadOnlyList<RemoteLogChunk>?> LoadChunksAsync(
+    public static Task<IReadOnlyList<RemoteLogChunk>?> LoadChunksAsync(
         RemoteHostClient client,
         string sessionId,
         long totalBytes,
         CancellationToken cancellationToken)
+        => LoadRangeAsync(client, sessionId, 0, totalBytes, cancellationToken);
+
+    /**
+     * 取日志字节区间 `[fromByte, fromByte + maxBytes)` 的若干段(并行, 按字节起点升序)。
+     *
+     * 段大小与整份同样按"这一段有多少字节 ÷ 本机核数"算出, 没有第二套页大小常量的余地:
+     * 缓存续投就是拿它取缓存之后新增的那些帧, 而不是把它们物化成事件再序列化一遍。
+     */
+    public static async Task<IReadOnlyList<RemoteLogChunk>?> LoadRangeAsync(
+        RemoteHostClient client,
+        string sessionId,
+        long fromByte,
+        long maxBytes,
+        CancellationToken cancellationToken)
     {
-        if (totalBytes <= 0 || !client.Supports(HostProtocol.LogChunkCapability))
+        if (fromByte < 0 || maxBytes <= 0 || !client.Supports(HostProtocol.LogChunkCapability))
             return null;
         try
         {
-            return await FetchChunksAsync(client, sessionId, totalBytes, cancellationToken).ConfigureAwait(false);
+            return await FetchChunksAsync(client, sessionId, fromByte, maxBytes, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception error) when (error is IOException or StreamJsonRpc.RemoteInvocationException
             or FormatException or InvalidOperationException)
@@ -112,22 +126,23 @@ public static class RemoteHistoryLoader
     private static async Task<IReadOnlyList<RemoteLogChunk>?> FetchChunksAsync(
         RemoteHostClient client,
         string sessionId,
-        long totalBytes,
+        long fromByte,
+        long maxBytes,
         CancellationToken cancellationToken)
     {
-        var lanes = (int)Math.Min(Lanes, totalBytes);
-        var chunkBytes = (int)Math.Min(int.MaxValue, (totalBytes + lanes - 1) / lanes);
+        var lanes = (int)Math.Min(Lanes, maxBytes);
+        var chunkBytes = (int)Math.Min(int.MaxValue, (maxBytes + lanes - 1) / lanes);
         var fetched = new RemoteLogChunk?[lanes];
         await Parallel.ForAsync(0, lanes,
             new ParallelOptions { MaxDegreeOfParallelism = lanes, CancellationToken = cancellationToken },
             async (lane, token) =>
             {
-                var from = (long)lane * chunkBytes;
-                if (from >= totalBytes)
+                var offset = (long)lane * chunkBytes;
+                if (offset >= maxBytes)
                     return;
-                var want = (int)Math.Min(chunkBytes, totalBytes - from);
+                var want = (int)Math.Min(chunkBytes, maxBytes - offset);
                 fetched[lane] = await client
-                    .GetSessionLogChunkAsync(sessionId, from, want, token)
+                    .GetSessionLogChunkAsync(sessionId, fromByte + offset, want, token)
                     .ConfigureAwait(false);
             }).ConfigureAwait(false);
         var chunks = new List<RemoteLogChunk>(lanes);
