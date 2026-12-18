@@ -78,6 +78,8 @@ public sealed class LlmRuntime : Service
         _adapters.Remove(provider);
     }
 
+    public bool HasAdapter(string provider) => _adapters.ContainsKey(provider);
+
     /**
      * 把一个 provider 绑定到具体会话: 远端宿主可能同时服务多个客户端, 各自用同一个 provider id 配不同的
      * key/端点, 因此这层绑定不能进进程级的 _adapters(后来的会把先来的覆盖掉)。
