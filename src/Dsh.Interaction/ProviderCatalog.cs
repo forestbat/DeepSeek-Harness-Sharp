@@ -109,12 +109,13 @@ public static class ProviderCatalog
      * 模型选单用的模型清单: 已注册的适配器最全(声明 ∪ models.dev 目录 ∪ 端点 /models 自报的), 未注册时退回 settings ∪ 目录。
      * 端点自报的模型不落盘(中转站的模型清单只有端点自己知道), 所以选单不能只读 settings.yaml。
      */
-    public static IReadOnlyList<string> EffectiveModels(LlmRuntime? runtime, string providerName, ProviderSettings provider)
+    public static IReadOnlyList<string> EffectiveModels(LlmRuntime? runtime, string providerName, ProviderSettings provider, string? sessionId = null)
     {
         try
         {
             // 没注册(缺 key, 或缺服务该 type 的适配器)时 ListModels 会抛 NO_ADAPTER: 退回 settings 即可。
-            if (runtime?.ListModels(providerName) is { Count: > 0 } models)
+            // 带上会话: 远端会话的 provider 只在会话级注册, 不带就退回 settings 的静态清单。
+            if (runtime?.ListModels(providerName, sessionId) is { Count: > 0 } models)
                 return [.. models.Select(model => model.Id)];
         }
         catch (LlmException)

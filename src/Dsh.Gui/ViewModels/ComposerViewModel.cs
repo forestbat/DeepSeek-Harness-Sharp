@@ -5,6 +5,9 @@ namespace Dsh.Gui.ViewModels;
 /** 输入胶囊的状态: 输入文本、权限/模型标签与提交条件; 具体动作由 MainViewModel 承担。 */
 public sealed partial class ComposerViewModel : ObservableObject
 {
+    /** 没有设置推理强度时按钮上的占位文字: 它是显示文案, 不是档位 id, 不能当 reasoningEffort 发给宿主。 */
+    public const string DefaultReasoningLabel = "推理";
+
     [ObservableProperty]
     private string _input = "";
 
@@ -25,7 +28,11 @@ public sealed partial class ComposerViewModel : ObservableObject
     private string _modelLabel = "";
 
     [ObservableProperty]
-    private string _reasoningLabel = "推理";
+    private string _reasoningLabel = DefaultReasoningLabel;
+
+    /** 真正要发给宿主的推理强度: 占位文字「推理」表示没有选择, 返回 null 而不是把显示文案当档位 id。 */
+    public string? SelectedReasoningEffort
+        => string.Equals(ReasoningLabel, DefaultReasoningLabel, StringComparison.Ordinal) ? null : ReasoningLabel;
 
     [ObservableProperty]
     private bool _isAttachmentMenuOpen;

@@ -24,8 +24,16 @@ internal static class RemoteSnapshotPage
         // 取末条的序号反推而不是首条的: 窗口化视图的 [0] 会触发一次前缀缺页读(一整页帧), 而末尾永远常驻。
         var baseSeq = events.Count > 0 ? events[events.Count - 1].Seq + 1 - events.Count : 0L;
         var start = (int)Math.Clamp(fromEvent - baseSeq, 0L, events.Count);
-        var budget = maxBytes > 0 ? maxBytes : int.MaxValue;
         var limit = maxEvents > 0 ? maxEvents : int.MaxValue;
+        // 不按字节切时不必为每条事件编码一次数字节: 直接按条数取, 只编码一次真正要发出去的那一页。
+        if (maxBytes <= 0)
+        {
+            var take = (int)Math.Min(limit, events.Count - start);
+            var kept = new List<SessionEvent>(take);
+            for (var index = start; index < start + take; index += 1)
+                kept.Add(events[index]);
+            return snapshot with { Events = kept };
+        }
         var page = new List<SessionEvent>();
         var bytes = 0;
         for (var index = start; index < events.Count; index += 1)
@@ -33,7 +41,7 @@ internal static class RemoteSnapshotPage
             if (page.Count >= limit)
                 break;
             var size = EncodedSize(events[index]);
-            if (page.Count > 0 && bytes + size > budget)
+            if (page.Count > 0 && bytes + size > maxBytes)
                 break;
             page.Add(events[index]);
             bytes += size;
