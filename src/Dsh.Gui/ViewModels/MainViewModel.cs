@@ -3084,7 +3084,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         => MentionResolver.ExpandMentions(text, CurrentMentionSessions());
 
     private IReadOnlyList<MentionSessionInfo> CurrentMentionSessions()
-        => [.. _catalog.Load().Select(node => new MentionSessionInfo(node.SessionId.Value, node.Title, null))];
+        => [.. _catalog.Load(_chat.Machine).Select(node => new MentionSessionInfo(node.SessionId.Value, node.Title, null))];
 
     private void RefreshSuggestions()
     {
@@ -3116,9 +3116,20 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             await Task.Delay(60, cancellationToken);
             var sessions = CurrentMentionSessions();
-            var cwd = _chat.Header.Cwd ?? Environment.CurrentDirectory;
-            var candidates = await MentionResolver.ResolveCandidatesAsync(
-                input[(start + 1)..end], cwd, sessions, cancellationToken);
+            IReadOnlyList<string> candidates;
+            if (_chat.Machine != MachineSpec.LocalName)
+            {
+                var client = await _chat.ClientAsync(cancellationToken);
+                var style = RemotePaths.StyleFor(_chat.Fleet.Find(_chat.Machine)?.Info?.Platform);
+                candidates = await RemoteMentions.ResolveCandidatesAsync(
+                    client.Files, input[(start + 1)..end], _chat.Header.Cwd ?? "", style, sessions, cancellationToken);
+            }
+            else
+            {
+                var cwd = _chat.Header.Cwd ?? Environment.CurrentDirectory;
+                candidates = await MentionResolver.ResolveCandidatesAsync(
+                    input[(start + 1)..end], cwd, sessions, cancellationToken);
+            }
             if (cancellationToken.IsCancellationRequested || _disposed
                 || !string.Equals(Composer.Input, input, StringComparison.Ordinal)
                 || Composer.CaretIndex != caret)
