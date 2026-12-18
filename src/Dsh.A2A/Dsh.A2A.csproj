@@ -20,6 +20,7 @@
 
   <ItemGroup>
     <PackageReference Include="A2A" Version="1.0.0-preview4" />
+    <PackageReference Include="Microsoft.Extensions.Caching.Memory" Version="11.0.0" />
   </ItemGroup>
 
 </Project>

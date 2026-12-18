@@ -594,6 +594,8 @@ plugins:
 #     <id>:
 #       远端 URL
 #       url:
+#       显式 JSON-RPC 端点 URL（可与 agent card 源不同）
+#       rpc_url:
 #       鉴权 token
 #       token:
 #       额外请求头
