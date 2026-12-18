@@ -6,6 +6,8 @@ using Dsh.Agent;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Llm.DeepSeek;
+using Dsh.Persistence;
+using Dsh.Persistence.Database;
 using Dsh.Runtime;
 using Message = Dsh.Llm.Message;
 
@@ -236,6 +238,58 @@ public sealed class DeepSeekToolUpdatesTests
             && msg.Content.OfType<ToolAdditionBlock>().Any(b => b.ToolName == "second_tool"));
         var secondSchema = Assert.Single(requests[1].Tools!, schema => schema.Name == "second_tool");
         Assert.True(secondSchema.DeferLoading);
+    }
+
+    [Fact]
+    public void SessionRestore_WindowedDatabaseOpen_PreservesHeaderAndToolHistoryAcrossFrameBoundary()
+    {
+        var root = TempTree.CreateDirectory("tool-history-window");
+        try
+        {
+            var toolA = Schema("alpha");
+            var toolB = Schema("beta");
+            var id = SessionId.Create("tool-history-windowed");
+            var source = Session.Create(id);
+            source.Append(new RequestHeaderPayload(
+                new EpochHeader(new LlmCallConfig("p", "m"), Tools: [toolA]),
+                RequestHeaderReasons.Initial));
+            source.Append(new UserMessagePayload(MessageFactory.CreateUserText("turn 1")), new SurfaceOp.Append());
+            var h2 = source.Append(new RequestHeaderPayload(
+                new EpochHeader(new LlmCallConfig("p", "m"), Tools: [toolA, toolB]),
+                RequestHeaderReasons.Change));
+            var devAdd = MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("beta")]);
+            source.Append(new DeveloperMessagePayload(1, 2, devAdd, HeaderSeq: h2.Seq), new SurfaceOp.Append());
+            source.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
+            Assert.True(source.FoldToEnd());
+
+            var batch = new DatabaseWriteBatch(MaxEvents: 2, MaxPlaintextBytes: 1024, Interval: TimeSpan.FromMilliseconds(1));
+            using (var writer = new DatabaseSessionPersistence(Path.Combine(root, "sessions.db"), writeBatch: batch, warn: _ => { }))
+            {
+                using (var handle = writer.Create(source.Header))
+                {
+                    handle.Append(source.SnapshotEvents());
+                    handle.Flush();
+                }
+                writer.SaveSurfaceFold(id, source.FoldSnapshot()!);
+            }
+
+            using var reader = new DatabaseSessionPersistence(Path.Combine(root, "sessions.db"), warn: _ => { });
+            using var readHandle = reader.Open(id, SessionAccess.Read);
+            var window = reader.TryOpenWindow(id);
+            Assert.NotNull(window);
+            Assert.True(window.Value.ResidentFrom > h2.Seq);
+
+            var restored = SessionRestore.Restore(id, reader, readHandle);
+            var history = restored.ToolHistory();
+            Assert.Equal(["alpha"], [.. history.Tools.Select(t => t.Name)]);
+            var update = Assert.Single(history.Updates);
+            Assert.Equal(devAdd.Id, update.MessageId);
+            Assert.Equal("beta", Assert.Single(update.Additions).Name);
+        }
+        finally
+        {
+            TempTree.Delete(root);
+        }
     }
 
     private sealed class RecordingInHistoryAdapter(List<GenerateOptions> requests) : LlmAdapter
