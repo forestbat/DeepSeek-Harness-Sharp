@@ -97,7 +97,7 @@
           <ItemsControl.ItemTemplate>
             <DataTemplate x:DataType="vm:DashboardMachineViewModel">
               <StackPanel Spacing="8" Margin="0,0,0,8">
-                <Grid ColumnDefinitions="*,Auto">
+                <Grid ColumnDefinitions="*,Auto,Auto">
                   <Button Classes="Ghost" HorizontalAlignment="Left" Padding="4,2" Command="{Binding ToggleCommand}">
                     <StackPanel Orientation="Horizontal" Spacing="8">
                       <Path Classes="Icon" Data="{StaticResource Icon.Machine}" />
@@ -110,7 +110,13 @@
                       <TextBlock Text="{Binding SessionCount, StringFormat='{}{0} 个会话'}" Classes="Tertiary" VerticalAlignment="Center" />
                     </StackPanel>
                   </Button>
-                  <Button Grid.Column="1" Classes="Chip" IsEnabled="{Binding IsConnected}" ToolTip.Tip="在这台机器上新建会话"
+                  <Button Grid.Column="1" Classes="Chip" Margin="0,0,6,0" IsVisible="{Binding IsUnreachable}"
+                          ToolTip.Tip="停在上限之后重新放行一轮连接"
+                          Command="{Binding $parent[UserControl].((vm:DashboardViewModel)DataContext).ReconnectCommand}"
+                          CommandParameter="{Binding}">
+                    <TextBlock Text="重连" />
+                  </Button>
+                  <Button Grid.Column="2" Classes="Chip" IsEnabled="{Binding IsConnected}" ToolTip.Tip="在这台机器上新建会话"
                           Command="{Binding $parent[UserControl].((vm:DashboardViewModel)DataContext).NewSessionOnMachineCommand}"
                           CommandParameter="{Binding}">
                     <StackPanel Orientation="Horizontal" Spacing="6">

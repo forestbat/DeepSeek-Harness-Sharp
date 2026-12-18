@@ -112,6 +112,50 @@ public sealed class PluginMarketGuiTests
         }
     }, TimeSpan.FromSeconds(60));
 
+    /** MCP 服务器改由插件市场展示与管理, 设置里不再有「插件与 MCP」入口。 */
+    [Fact]
+    public async Task Market_ShowsMcpServers_AndSettingsHasNoPluginsSection() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync("""
+            logging:
+              file: false
+            mcp:
+              demo:
+                transport: stdio
+                command: [echo, hello]
+                enabled: true
+            """);
+        var window = new MainWindow(environment.App, await environment.OpenChatAsync());
+        window.Show();
+        try
+        {
+            var viewModel = window.ViewModel!;
+            viewModel.ShowMarketCommand.Execute(null);
+            await GuiTestEnvironment.WaitForAsync(viewModel.Preferences.McpServers,
+                () => viewModel.Preferences.McpServers.Any(row => row.Name == "demo"));
+            Dispatcher.UIThread.RunJobs();
+            window.CaptureRenderedFrame()?.Dispose();
+            var marketView = window.GetVisualDescendants().OfType<MarketPageView>().Single();
+            Assert.Contains(marketView.GetVisualDescendants().OfType<TextBlock>(), block => block.Text == "MCP 服务器");
+            Assert.Contains(marketView.GetVisualDescendants().OfType<TextBlock>(), block => block.Text == "demo");
+            Assert.Contains(marketView.GetVisualDescendants().OfType<TextBlock>(), block => block.Text == "echo hello");
+
+            viewModel.ShowSettingsCommand.Execute(null);
+            Dispatcher.UIThread.RunJobs();
+            window.CaptureRenderedFrame()?.Dispose();
+            Assert.DoesNotContain(viewModel.Preferences.Sections,
+                section => section.Label.Contains("插件", StringComparison.Ordinal) || section.Label.Contains("MCP", StringComparison.Ordinal));
+            var settingsView = window.GetVisualDescendants().OfType<SettingsPageView>().Single();
+            Assert.DoesNotContain(settingsView.GetVisualDescendants().OfType<TextBlock>(),
+                block => block.Text is "插件与 MCP" or "MCP 服务器");
+        }
+        finally
+        {
+            window.Close();
+            Dispatcher.UIThread.RunJobs();
+        }
+    }, TimeSpan.FromSeconds(60));
+
     private static async Task<MainWindow> OpenMarketAsync(GuiTestEnvironment environment)
     {
         var window = new MainWindow(environment.App, await environment.OpenChatAsync());

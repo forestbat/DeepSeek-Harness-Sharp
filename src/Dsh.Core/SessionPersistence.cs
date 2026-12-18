@@ -114,6 +114,14 @@ public interface ISessionPersistence
     SessionLogChunk? TryReadLogChunk(SessionId id, long fromByte, int maxBytes) => null;
 
     /**
+     * 覆盖 fromEvent 的那一帧的结束序号(不含): 事件快照没给条数上限时按它分页。
+     *
+     * 分页量沿用日志自己的帧分段, 没有另外的页大小常量。fromEvent 已超出已落盘事件
+     * (还在写盘批量里的尾巴)或后端没有帧视图时返回 null: 那一小段由调用方整段交出。
+     */
+    long? SnapshotPageEnd(SessionId id, long fromEvent) => null;
+
+    /**
      * 这份会话的日志帧是不是还按写盘预算切着(不是"一事件一帧"的老写法)。
      *
      * 只看帧索引与帧头, 不解压: 后台据此决定要不要重写, 于是"要不要合并"由文件自己回答 —

@@ -403,7 +403,7 @@ public sealed class FleetProxyProbeTests
         var observer = await host.ConnectAsync("independent-deadline-observer", Ct);
         var target = ssh.Machine("held-deadline", host.Root);
         var machine = gate.Wrap(target with { SshOptions = ["ConnectTimeout=0", .. target.SshOptions ?? []] });
-        var budget = layer == ProxyProbeLayer.Ssh ? FleetProxyProbe.SshTimeout : FleetProxyProbe.RemoteTimeout;
+        var budget = Options.Timeout;
         var service = new FleetProxyProbe(Options);
         await using (var connection = layer == ProxyProbeLayer.RemoteOutbound ? new MachineConnection(machine, Options) : null)
         {
@@ -435,7 +435,7 @@ public sealed class FleetProxyProbeTests
         {
             var pending = new FleetProxyProbe(Options).ProbeLocalAsync(root, Settings(target), Guid.NewGuid(), TestContext.Current.CancellationToken);
             await target.WaitForRequestAsync(Ct);
-            var result = await pending.WaitAsync(FleetProxyProbe.LocalTimeout + CancellationProofTimeout, Ct);
+            var result = await pending.WaitAsync(Options.Timeout + CancellationProofTimeout, Ct);
             Assert.Equal((ProxyProbeOutcome.Failed, ProxyProbeStage.HttpTarget, 1), (result.Outcome, result.Stage, result.ExitCode));
             await target.WaitForClosedConnectionAsync(Ct);
             await target.WaitForClosedConnectionAsync(Ct);

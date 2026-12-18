@@ -43,8 +43,8 @@ public sealed partial class MessageViewModel : ObservableObject
         Role = role;
         Kind = kind;
         IsStreaming = streaming;
-        // 工具/结果默认折叠, 只显示工具名; 其余可折叠消息在短文本时直接展开。
-        IsExpanded = Kind is not (MessageKind.Tool or MessageKind.Result)
+        // 工具/结果/上下文注入默认折叠, 只显示工具名或注入来源; 其余可折叠消息在短文本时直接展开。
+        IsExpanded = Kind is not (MessageKind.Tool or MessageKind.Result or MessageKind.Context)
             && (!IsFoldable || (!streaming && BuildPreview(text).Length <= PreviewChars));
         _buffer.Append(text);
         Text = text;

@@ -19,9 +19,10 @@ public static class OutboundProxyProbe
     public const string ProxyAuthStage = "proxy_auth";
     public const string HttpTargetStage = "http_target";
 
-    private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(5);
-    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(15);
-
+    /**
+     * cancellationToken 是这次探测唯一的预算: 调用方给多久就等多久, 超时按取消传出去,
+     * 由调用方连同最后回传的阶段一起报给用户。
+     */
     public static async Task<OutboundProxyProbeResult> RunAsync(OutboundProxySettings? settings, CancellationToken cancellationToken, string ownerLabel = "本机出口", Action<string>? stageChanged = null)
     {
         stageChanged?.Invoke(ConfigurationStage);
@@ -55,17 +56,11 @@ public static class OutboundProxyProbe
 
     private static async Task<string?> ConnectFailureAsync(Uri endpoint, CancellationToken cancellationToken)
     {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(ConnectTimeout);
         using var client = new TcpClient();
         try
         {
-            await client.ConnectAsync(endpoint.Host, endpoint.Port, timeout.Token);
+            await client.ConnectAsync(endpoint.Host, endpoint.Port, cancellationToken);
             return null;
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            return $"{ConnectTimeout.TotalSeconds:0} 秒内未连上";
         }
         catch (SocketException error)
         {
@@ -76,7 +71,7 @@ public static class OutboundProxyProbe
 
     private static async Task<OutboundProxyProbeResult> RequestAsync(OutboundProxy proxy, Uri probe, string layer, string via, string? proxyUrl, CancellationToken cancellationToken, Action<string>? stageChanged)
     {
-        using var client = new HttpClient(proxy.CreateHandler(allowAutoRedirect: false)) { Timeout = RequestTimeout };
+        using var client = new HttpClient(proxy.CreateHandler(allowAutoRedirect: false)) { Timeout = Timeout.InfiniteTimeSpan };
         var watch = Stopwatch.StartNew();
         HttpStatusCode status;
         try
@@ -88,12 +83,10 @@ public static class OutboundProxyProbe
         {
             status = HttpStatusCode.ProxyAuthenticationRequired;
         }
-        catch (Exception error) when (error is HttpRequestException or OperationCanceledException)
+        catch (HttpRequestException error)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var reason = error is OperationCanceledException ? $"{RequestTimeout.TotalSeconds:0} 秒内无响应" : Flatten(error);
-            var httpStatus = (error as HttpRequestException)?.StatusCode;
-            return new OutboundProxyProbeResult(false, OutboundProxy.RedactUrlCredentials($"{layer}不通: 经 {via} 访问 {probe.AbsoluteUri} 失败({reason})", proxyUrl, probe.AbsoluteUri), HttpTargetStage, httpStatus is { } code ? (int)code : null);
+            var httpStatus = error.StatusCode;
+            return new OutboundProxyProbeResult(false, OutboundProxy.RedactUrlCredentials($"{layer}不通: 经 {via} 访问 {probe.AbsoluteUri} 失败({Flatten(error)})", proxyUrl, probe.AbsoluteUri), HttpTargetStage, httpStatus is { } code ? (int)code : null);
         }
         cancellationToken.ThrowIfCancellationRequested();
         if (status == HttpStatusCode.ProxyAuthenticationRequired)

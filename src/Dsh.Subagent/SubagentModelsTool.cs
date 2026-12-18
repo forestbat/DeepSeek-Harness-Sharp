@@ -56,7 +56,7 @@ public static class SubagentModelsTool
         },
         Output = new ToolOutputDefinition(OutputSchema, (_, value) => [new TextBlock(Render(value))]),
         IsConcurrencySafe = _ => true,
-        Execute = (args, _) => Task.FromResult<object?>(ListRoutes(ctx, args)),
+        Execute = (args, context) => Task.FromResult<object?>(ListRoutes(ctx, args, context.Agent?.Id.Value)),
     };
 
     private static readonly JsonObject OutputSchema = new()
@@ -78,11 +78,12 @@ public static class SubagentModelsTool
         },
     };
 
-    private static JsonArray ListRoutes(Context ctx, JsonElement args)
+    private static JsonArray ListRoutes(Context ctx, JsonElement args, string? sessionId)
     {
         var llm = ctx.Get<LlmRuntime>(LlmRuntime.ServiceName, false)
             ?? throw new InvalidOperationException("cannot list subagent LLM routes because the `llm` service is unavailable");
-        var providers = llm.ListProviders().Select(provider => provider.Id).Order(StringComparer.Ordinal).ToList();
+        // 带上会话: 客户端随会话带来的 provider(端点/key)只在该会话里注册, 不带就只剩宿主进程级的那几条。
+        var providers = llm.ProvidersFor(sessionId).Select(provider => provider.Id).Order(StringComparer.Ordinal).ToList();
         var filter = args.TryGetProperty(ProviderField, out var value) && value.ValueKind == JsonValueKind.String
             ? value.GetString()
             : null;
@@ -95,8 +96,8 @@ public static class SubagentModelsTool
         var rows = new JsonArray();
         foreach (var provider in providers.Where(provider => filter is null || provider == filter))
         {
-            foreach (var model in llm.ListModels(provider))
-                rows.Add(Row(model, llm.ResolveModelInfo(provider, model.Id).Reasoning));
+            foreach (var model in llm.ListModels(provider, sessionId))
+                rows.Add(Row(model, llm.ResolveModelInfo(provider, model.Id, sessionId).Reasoning));
         }
         return rows;
     }
