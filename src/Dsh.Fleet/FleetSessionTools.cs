@@ -38,19 +38,16 @@ public sealed class FleetSessionTools : IDisposable
     /** 输出尾部留这么长: 出错信息都在尾部, 头部多为进度噪音。 */
     private const int CommandTailChars = 6_000;
 
-    private readonly Func<IWorkspaceClient> _connect;
+    private readonly FleetClientLease _clientLease;
     private readonly SessionToolSettings _settings;
     private readonly HarnessHome _home;
     private readonly IInferenceCredentials? _credentials;
     private readonly IReadOnlyList<string> _configured;
     private readonly IReadOnlyList<IDisposable> _registrations;
-    private readonly Lock _gate = new();
-    private IWorkspaceClient? _client;
-    private bool _disposed;
 
     public FleetSessionTools(Context ctx, SessionToolSettings settings, HarnessHome home, MachineStore store, Func<IWorkspaceClient> connect)
     {
-        _connect = connect;
+        _clientLease = new FleetClientLease(connect, settings.ConnectWait);
         _settings = settings;
         _home = home;
         _credentials = ctx.Get<IInferenceCredentials>(IInferenceCredentials.ServiceName, false);
@@ -204,7 +201,7 @@ public sealed class FleetSessionTools : IDisposable
 
     private string Roster()
     {
-        var client = _client;
+        var client = _clientLease.Current;
         if (client is null)
             return $"Fleet machines (the `machine` argument of machine_*): {string.Join(", ", _configured)}";
         return "Fleet machines (the `machine` argument of machine_*): " + string.Join(", ", client.Machines.Select(machine =>
@@ -690,14 +687,7 @@ public sealed class FleetSessionTools : IDisposable
             : null;
 
     private static IWorkspaceMachine FindMachine(IWorkspaceClient client, string machine)
-    {
-        var name = string.Equals(machine, "self", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(machine, "local", StringComparison.OrdinalIgnoreCase)
-            ? MachineSpec.LocalName
-            : machine;
-        return client.Find(name)
-            ?? throw new InvalidOperationException($"没有这台机器: {machine}; 先用 {SessionsTool} 看看有哪些机器");
-    }
+        => FleetSessionDriver.FindMachine(client, machine, $"先用 {SessionsTool} 看看有哪些机器");
 
     /** 会话可以用完整 id、列表序号(与 machine_sessions 的输出同序)或标题片段指定; 多义时返回候选而不是猜。 */
     private (string? Id, IReadOnlyList<RemoteSessionSummary> Candidates) ResolveSession(IWorkspaceMachine machine, string spec)
@@ -798,74 +788,14 @@ public sealed class FleetSessionTools : IDisposable
     private static string SelfMark(IWorkspaceMachine target, string sessionId, string? ownSessionId)
         => target.Machine.Kind == MachineKinds.Local && string.Equals(ownSessionId, sessionId, StringComparison.Ordinal) ? " · 本会话" : "";
 
-    /**
-     * 已经停下重试的机器直接按状态报告, 别再替它放行一轮重连; 正在连的机器也只等一个上限。
-     * 否则一次列会话会被一台连不上的机器挂到调用方取消为止。
-     */
-    private async Task<WorkspaceHostLease?> LeaseAsync(IWorkspaceMachine target, CancellationToken cancellationToken)
-    {
-        if (target.State == MachineConnectionState.Offline)
-            return null;
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(_settings.ConnectWait);
-        try
-        {
-            return await target.WaitConnectedAsync(deadline.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            return null;
-        }
-    }
+    private Task<WorkspaceHostLease?> LeaseAsync(IWorkspaceMachine target, CancellationToken cancellationToken)
+        => FleetSessionDriver.TryLeaseAsync(target, _settings.ConnectWait, cancellationToken);
 
     private static string Status(IWorkspaceMachine target)
-    {
-        var state = target.State switch
-        {
-            MachineConnectionState.Offline => "离线",
-            MachineConnectionState.Connecting => "连接中",
-            MachineConnectionState.Reconnecting => "重连中",
-            MachineConnectionState.Deploying => "部署中",
-            _ => target.State.ToString(),
-        };
-        // 一条机器一行: 底层错误自带换行, 直接拼进去会把列表截断成几行。
-        return target.Detail is { Length: > 0 } detail
-            ? $"{state} · {string.Join(' ', detail.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))}"
-            : state;
-    }
+        => FleetSessionDriver.DescribeStatus(target);
 
-    private async Task<IWorkspaceClient> ClientAsync(CancellationToken cancellationToken)
-    {
-        IWorkspaceClient client;
-        lock (_gate)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            client = _client ??= Start();
-        }
-        await SettleAsync(client, cancellationToken).ConfigureAwait(false);
-        return client;
-    }
-
-    /** 首轮建连只等一个上限: 一台连不上的机器不该让所有机器陪它一起等; 到点就按各机当前状态报告。 */
-    private async Task SettleAsync(IWorkspaceClient client, CancellationToken cancellationToken)
-    {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(_settings.ConnectWait);
-        try
-        {
-            await client.WaitSettledAsync(deadline.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-        }
-    }
-
-    private IWorkspaceClient Start()
-    {
-        var client = _connect();
-        client.Start();
-        return client;
-    }
+    private Task<IWorkspaceClient> ClientAsync(CancellationToken cancellationToken)
+        => _clientLease.GetOrStartAsync(cancellationToken, _settings.ConnectWait);
 
     private static ToolDefinition Tool(string name, string description, JsonObject parameters, Func<JsonElement, ToolRunContext, Task<ToolAnswer>> run)
         => new()
@@ -920,19 +850,9 @@ public sealed class FleetSessionTools : IDisposable
 
     public void Dispose()
     {
-        IWorkspaceClient? client;
-        lock (_gate)
-        {
-            if (_disposed)
-                return;
-            _disposed = true;
-            client = _client;
-            _client = null;
-        }
         foreach (var registration in _registrations)
             registration.Dispose();
-        if (client is not null)
-            client.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        _clientLease.Dispose();
     }
 
     private sealed record ToolAnswer(bool Succeeded, string Text)

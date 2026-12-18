@@ -2,6 +2,7 @@ using System.Collections;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
+using Dsh.Core;
 using Dsh.Runtime;
 
 namespace Dsh.RemoteHost.Share;
@@ -16,9 +17,10 @@ public readonly record struct HostShareAccessRequest(
     string? CommandLine = null,
     bool OwnerOnly = false,
     string? PtyId = null,
-    string? SessionCwd = null)
+    string? SessionCwd = null,
+    HostAction Action = HostAction.HostRead)
 {
-    public static HostShareAccessRequest OwnerRequired => new(OwnerOnly: true);
+    public static HostShareAccessRequest OwnerRequired => new(OwnerOnly: true, Action: HostAction.Admin);
 }
 
 public sealed record HostShareAccessGrant(
@@ -49,8 +51,10 @@ internal sealed class HostShareConnectionScope(HostShareRuntime runtime, HostSha
         if (access.PtyId is { } ptyId && !_ptyIds.ContainsKey(ptyId))
             throw new UnauthorizedAccessException($"Peer {PeerNodeId} cannot access PTY {ptyId} outside its HostShare lease.");
         var active = guard.AuthorizeCapability(authorized.Space, authorized.Member, access.RequiredCapability);
-        if (access.OwnerOnly)
+        if (access.OwnerOnly || access.Action is HostAction.Admin or HostAction.MutateSession)
             throw new UnauthorizedAccessException("HostShare scoped connections cannot perform host-owner operations.");
+        if (access.RequiredCapability == HostShareCapabilities.Agent && access.Action == HostAction.HostRead)
+            throw new UnauthorizedAccessException("Scoped Agent operations must declare an explicit agent HostAction.");
         if (access.SessionCwd is { } sessionCwd && !HostShareGuard.IsWithinExposedRoots(active, HostPathPolicy.Expand(sessionCwd)))
             throw new UnauthorizedAccessException($"Session workspace lies outside exposed roots for peer {PeerNodeId}.");
 
@@ -71,6 +75,20 @@ internal sealed class HostShareConnectionScope(HostShareRuntime runtime, HostSha
         => !string.IsNullOrWhiteSpace(path)
             && guard.AuthorizeCapability(authorized.Space, authorized.Member, HostShareCapabilities.None) is { } active
             && HostShareGuard.IsWithinExposedRoots(active, HostPathPolicy.Expand(path));
+
+    public HostShareCapabilities TryGetCurrentCapabilities()
+    {
+        if (authorized.Lease.Token.IsCancellationRequested)
+            return HostShareCapabilities.None;
+        try
+        {
+            return guard.AuthorizeCapability(authorized.Space, authorized.Member, HostShareCapabilities.None).Capabilities;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return HostShareCapabilities.None;
+        }
+    }
 
     public void TrackPty(string ptyId) => _ptyIds[ptyId] = 0;
     public IReadOnlyList<string> TrackedPtyIds() => [.. _ptyIds.Keys];

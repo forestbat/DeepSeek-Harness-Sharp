@@ -40,7 +40,8 @@ public sealed record ChildStartRequest(
 public sealed record ChildResult(
     IReadOnlyList<ContentBlock> Output,
     object? Structured,
-    string StopReason);
+    string StopReason,
+    string? Error = null);
 
 public interface IChildHandle
 {

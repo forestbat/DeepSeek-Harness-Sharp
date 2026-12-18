@@ -1,3 +1,4 @@
+using Dsh.Core;
 using Dsh.GitInspect;
 using Dsh.RemoteHost;
 
@@ -9,6 +10,8 @@ public interface IWorkspaceAgents
     Task<IReadOnlyList<RemoteAgentCatalogEntry>> AgentCatalogAsync(CancellationToken cancellationToken = default);
     Task<RemoteSessionSummary> StartAgentAsync(RemoteAgentStartRequest request, CancellationToken cancellationToken = default);
     Task PromptAgentAsync(string sessionId, string text, CancellationToken cancellationToken = default);
+    Task PromptAgentAsync(string sessionId, string text, string? messageId, CancellationToken cancellationToken = default)
+        => PromptAgentAsync(sessionId, text, cancellationToken);
     Task CancelAgentAsync(string sessionId, CancellationToken cancellationToken = default);
     Task StopAgentAsync(string sessionId, CancellationToken cancellationToken = default);
     Task<RemoteSessionSummary> ResumeAgentAsync(string sessionId, CancellationToken cancellationToken = default);
@@ -146,10 +149,15 @@ public interface IWorkspaceHost
     Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken = default);
     /** Route/Provider 是可选的: 给了就按客户端的模型选择与端点建会话, 远端自己的配置只作兜底。 */
     Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null);
+    Task<RemoteSessionSummary> CreateSessionAsync(RemoteSessionCreateRequest request, CancellationToken cancellationToken = default)
+        => CreateSessionAsync(request.Cwd, cancellationToken, request.Route, request.Provider);
     Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null);
     Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, CancellationToken cancellationToken = default);
+    Task<RemoteSessionSnapshot> GetSessionSnapshotFromAsync(string sessionId, long fromEvent, CancellationToken cancellationToken = default);
     IAsyncEnumerable<RemoteSessionEvent> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken = default);
     Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken = default);
+    Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, string? messageId, CancellationToken cancellationToken = default)
+        => SendMessageAsync(sessionId, text, images, cancellationToken);
     Task InterruptAsync(string sessionId, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<string>> ListToolsAsync(string sessionId, CancellationToken cancellationToken = default);
     IAsyncEnumerable<RemotePendingChange> PendingChangesAsync(CancellationToken cancellationToken = default);
@@ -161,4 +169,41 @@ public interface IWorkspaceHost
 
     /** 子代理树的变化; 老宿主没有这条推送时该流一直空着, 调用方自己退化到定时看护。 */
     IAsyncEnumerable<RemoteSubagentChange> SubagentChangesAsync(CancellationToken cancellationToken = default);
+}
+
+/** Optional 0.5.0 agent mesh capability (agents, rooms, channels). */
+public interface IWorkspaceMesh
+{
+    Task<IReadOnlyList<AgentProfile>> ListAgentsAsync(CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<AgentDiscoveryEntry>> DiscoverAgentsAsync(AgentDiscoveryQuery? query = null, CancellationToken cancellationToken = default)
+        => Task.FromResult<IReadOnlyList<AgentDiscoveryEntry>>([]);
+    Task<AgentExecutionSnapshot> DispatchAgentAsync(RemoteMeshDispatchRequest request, CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("agent dispatch is not supported by this workspace host");
+    Task<AgentOutputSnapshot> ReadAgentOutputAsync(RemoteMeshReadRequest request, CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("agent output reading is not supported by this workspace host");
+    Task<AgentExecutionSnapshot> WaitAgentAsync(RemoteMeshWaitRequest request, CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("agent waiting is not supported by this workspace host");
+    Task<bool> CancelAgentAsync(string targetId, CancellationToken cancellationToken = default)
+        => Task.FromResult(false);
+    Task<HostBoardSnapshot> ReadBoardAsync(HostBoardReadRequest? request = null, CancellationToken cancellationToken = default)
+        => Task.FromResult(new HostBoardSnapshot("default", [], [], 0, false));
+    Task<HostBoardMessageInfo> PostBoardAsync(HostBoardPostRequest request, CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("board posting is not supported by this workspace host");
+    Task<IReadOnlyList<LanPeerBeacon>> ListLanPeersAsync(CancellationToken cancellationToken = default)
+        => Task.FromResult<IReadOnlyList<LanPeerBeacon>>([]);
+    Task<AgentProfile> CreateAgentAsync(AgentProfileRegistration request, CancellationToken cancellationToken = default);
+    Task<AgentProfile> WakeAgentAsync(string agentId, CancellationToken cancellationToken = default);
+    Task<bool> SuspendAgentAsync(string agentId, CancellationToken cancellationToken = default);
+    Task<AgentDeliveryResult> SendToAgentAsync(RemoteMeshSendRequest request, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<CollaborationRoom>> ListRoomsAsync(CancellationToken cancellationToken = default);
+    Task<CollaborationRoom> CreateRoomAsync(string name, RoomPolicy? policy = null, string? spaceId = null, CancellationToken cancellationToken = default);
+    Task<CollaborationRoom> AddAgentToRoomAsync(string roomId, string agentId, string? displayName = null, CancellationToken cancellationToken = default);
+    Task<CollaborationRoom> SetRoomParticipantRoleAsync(string roomId, string principalId, RoomRole role, string? displayName = null, CancellationToken cancellationToken = default);
+    Task<RemoteRoomParticipantRemoval> RemoveRoomParticipantAsync(string roomId, string principalId, CancellationToken cancellationToken = default);
+    Task<RoomMessage> PostRoomMessageAsync(string roomId, string body, string? targetAgentId = null, string? replyToMessageId = null, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<RoomMessage>> ReadRoomMessagesAsync(string roomId, long afterSeq = 0, int limit = 100, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<ChannelBinding>> ListChannelsAsync(CancellationToken cancellationToken = default);
+    Task<ChannelBinding> BindChannelAsync(ChannelBinding binding, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<AutomationTriggerRule>> ListTriggersAsync(CancellationToken cancellationToken = default);
+    IAsyncEnumerable<RemoteMeshChange> MeshChangesAsync(CancellationToken cancellationToken = default);
 }

@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using Dsh.Boot;
+using Dsh.Core;
 using Dsh.RemoteHost;
 using Dsh.RemoteHost.Rpc;
 using Dsh.RemoteHost.Share;
@@ -8,17 +9,25 @@ using Dsh.Runtime;
 
 namespace Dsh.Host;
 
-/** Implements IRemoteShareBackend and IHostShareRpc over HostShareControl and settings.yaml host_share persistence. */
+/** Implements IRemoteShareBackend, IHostShareRpc, and IHostShareRoomSpaceAuthority over HostShareControl. */
 internal sealed class HarnessRemoteShareBackend(
     HarnessHome home,
     HostShareControl control,
     Func<HostShareSettings?>? readSettings = null,
-    Func<PermissionRules?>? readSafetyRules = null) : IRemoteShareBackend, IHostShareRpc
+    Func<PermissionRules?>? readSafetyRules = null,
+    TimeProvider? clock = null) : IRemoteShareBackend, IHostShareRpc, IHostShareRoomSpaceAuthority
 {
     private const int DefaultInviteTtlSeconds = 3600;
+    private readonly HostShareRoomSpaceAuthority _spaceAuthority = new(control, clock);
 
     public HostShareControl Control => control;
     public PermissionRules? ReadPermissionRules() => readSafetyRules?.Invoke();
+
+    public bool IsSpaceKnown(string spaceId)
+        => _spaceAuthority.IsSpaceKnown(spaceId);
+
+    public HostShareRoomMember? ResolveSpaceMember(string spaceId, string nodeId)
+        => _spaceAuthority.ResolveSpaceMember(spaceId, nodeId);
 
     public HostShareSettings? ReadEffectiveSettings()
         => readSettings?.Invoke() ?? (File.Exists(home.SettingsFile) ? HarnessSettings.Load(home).HostShare : null);

@@ -29,6 +29,9 @@ public enum AgentLifecycleState
 public enum AgentBackendKind
 {
     Local,
+    Fleet,
+    A2a,
+    Acp,
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter<AgentExecutionOutcome>))]
@@ -38,17 +41,6 @@ public enum AgentExecutionOutcome
     Failed,
     Cancelled,
 }
-
-public sealed record AgentExecutionSnapshot(
-    AgentId AgentId,
-    SessionId? SessionId,
-    AgentLifecycleState State,
-    string? Summary = null,
-    bool Completed = false,
-    string? Output = null,
-    string? Error = null,
-    long UpdatedAt = 0,
-    AgentExecutionOutcome? Outcome = null);
 
 /** 持久化 Agent 档案：维护长期身份、当前活跃会话及所有关联会话。 */
 public sealed record AgentProfile(
@@ -81,7 +73,8 @@ public sealed record AgentProfileRegistration(
     AgentOptions? Options = null,
     string? AgentPreset = null,
     IReadOnlyList<string>? Capabilities = null,
-    IReadOnlyDictionary<string, string>? Metadata = null);
+    IReadOnlyDictionary<string, string>? Metadata = null,
+    int? DelegationDepth = null);
 
 public interface IAgentDirectoryStore
 {
@@ -110,11 +103,4 @@ public interface IPersistentAgentManager
     Task SuspendAsync(AgentId id, CancellationToken cancellationToken = default);
     Task<AgentProfile> AttachSessionAsync(AgentId id, SessionId sessionId, CancellationToken cancellationToken = default);
     Task<bool> DeleteAsync(AgentId id, CancellationToken cancellationToken = default);
-    Task<AgentExecutionSnapshot> SpawnAsync(
-        AgentProfileRegistration registration,
-        string? prompt = null,
-        bool waitForCompletion = false,
-        MessagePrincipal? sender = null,
-        int? delegationDepth = null,
-        CancellationToken cancellationToken = default);
 }

@@ -23,8 +23,13 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
     private readonly ExternalAgentSessions _agents;
     private readonly HarnessDecisionBridge _decisions;
     private readonly HarnessSessionTracker _tracker;
+    private readonly LanPeerDiscovery _lanDiscovery;
+    private readonly HostAgentDiscoveryService _discovery;
+    private readonly HostOrchestratorMcpServer? _mcpServer;
+    private readonly HarnessRemoteMeshBackend _mesh;
     private readonly IDisposable _paneTools;
-    private readonly EffectHandle _shareAuthority;
+    private readonly IDisposable _meshTools;
+    private readonly EffectHandle _spaceAuthorityHandle;
 
     private HarnessRemoteHostBackend(HarnessApp app, AcpSessionServices services, HostPtySessions ptys, ExternalAgentSessions agents)
     {
@@ -41,6 +46,32 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
         _decisions = new HarnessDecisionBridge(app.Ctx, Pending);
         _tracker = new HarnessSessionTracker(app.Ctx, Sessions, Pending);
         _runtime = new HarnessRemoteRuntime(app, Sessions, Pending, _tracker);
+        _runtime.RegisterAcpExecutionBackend(agents);
+        var shareStateDirectory = app.Ctx.GetProp("hostShareStateDirectory") as string ?? Path.Combine(app.Home.HostPath, "share");
+        ShareControl = new HostShareControl(shareStateDirectory);
+        app.Ctx.SetOwn(HostShareControl.PropName, ShareControl);
+        var shareBackend = new HarnessRemoteShareBackend(app.Home, ShareControl,
+            () => ReadShareSettings(app),
+            () => ReadSafetyRules(app));
+        Share = shareBackend;
+        _spaceAuthorityHandle = app.Ctx.Provide(IHostShareRoomSpaceAuthority.ServiceName, shareBackend);
+        var meshSettings = ReadMeshSettings(app);
+        _lanDiscovery = new LanPeerDiscovery(
+            ShareControl.TryGetNodeId() ?? Environment.MachineName,
+            meshSettings?.LanDiscoveryPort ?? MeshSettings.DefaultLanDiscoveryPort,
+            () => (
+                ShareControl.TryGetNodeId() ?? Environment.MachineName,
+                Environment.MachineName,
+                ShareControl.LastDiagnostics.ListenAddresses.FirstOrDefault() ?? "",
+                meshSettings?.LanDiscoveryPort ?? MeshSettings.DefaultLanDiscoveryPort,
+                "agents.mesh,agents.discovery"));
+        _discovery = new HostAgentDiscoveryService(app, Sessions, ptys, agents, ShareControl, _lanDiscovery);
+        if (meshSettings?.AutoInjectMcp != false)
+        {
+            _mcpServer = HostOrchestratorMcpServer.Start(new HostInteropToolSurface(app.Ctx, _discovery));
+            app.Ctx.SetOwn(HostOrchestratorMcpServer.PropName, _mcpServer);
+        }
+        _mesh = new HarnessRemoteMeshBackend(app.Ctx, _discovery);
         Session = new HarnessRemoteSessionBackend(_runtime, agents);
         Agent = new HarnessRemoteAgentBackend(_runtime, Session, ptys, agents);
         Pty = new HarnessRemotePtyBackend(ptys);
@@ -49,6 +80,7 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
         // 窗格工具跑在宿主里(会话在这一侧), 数据来自连上来的 UI 窗口发布上来的窗格快照。
         Panes = new HostPaneWindows();
         _paneTools = HostPaneTools.Register(_runtime, Panes);
+        _meshTools = HostMeshTools.Register(_runtime, _discovery);
         if (app.Ctx.Get<HarnessPluginManager>("pluginManager", false) is { } plugins)
             Plugins = new HarnessRemotePluginsBackend(app, plugins);
         if (app.Ctx.GetProp(OutboundProxy.PropName) is OutboundProxy proxy)
@@ -57,13 +89,6 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
             editorContext.IsRemoteHost = true;
         if (app.Ctx.Get<IEditorService>(IEditorService.ServiceName, false) is { } editor)
             Editor = new HarnessRemoteEditorBackend(editor, app.Ctx.Get<EditorClientDispatcher>(EditorClientDispatcher.ServiceName, false), Files.Policy);
-        var shareStateDirectory = app.Ctx.GetProp("hostShareStateDirectory") as string ?? Path.Combine(app.Home.HostPath, "share");
-        ShareControl = new HostShareControl(shareStateDirectory);
-        app.Ctx.SetOwn(HostShareControl.PropName, ShareControl);
-        _shareAuthority = app.Ctx.Provide(IHostShareRoomSpaceAuthority.ServiceName, new HostShareRoomSpaceAuthority(ShareControl));
-        Share = new HarnessRemoteShareBackend(app.Home, ShareControl,
-            () => ReadShareSettings(app),
-            () => ReadSafetyRules(app));
         var platform = OperatingSystem.IsWindows() ? "windows" : OperatingSystem.IsMacOS() ? "macos" : "linux";
         _info = new HostInfo(HostProtocol.Version, HostProtocol.ReleaseVersion, platform, app.Home.Root);
     }
@@ -85,19 +110,26 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
         {
             sessions.PublishSubagentsChanged(new RemoteSubagentChange(
                 notification.ParentSession.Value, notification.ChildSession.Value, notification.Live));
-        }, new EventOptions { Global = true });        var shareSettings = ReadShareSettings(app);
+        }, new EventOptions { Global = true });
+        var shareSettings = ReadShareSettings(app);
         if (shareSettings?.Enabled == true)
         {
             await backend.ShareControl.StartAsync(new HostShareStartOptions(
                 BindAllInterfaces: string.Equals(shareSettings.ListenScope, HostShareSettings.LanScope, StringComparison.OrdinalIgnoreCase),
                 ListenScope: shareSettings.ListenScope), cancellationToken).ConfigureAwait(false);
         }
+        if (ReadMeshSettings(app)?.LanDiscovery == true)
+            backend._lanDiscovery.Start();
         return backend;
     }
 
     private static HostShareSettings? ReadShareSettings(HarnessApp app)
         => app.Ctx.Get<SafetyPolicySource>(SafetyPolicySource.ServiceName, false)?.Read().HostShare
             ?? (File.Exists(app.Home.SettingsFile) ? HarnessSettings.Load(app.Home).HostShare : null);
+
+    private static MeshSettings? ReadMeshSettings(HarnessApp app)
+        => app.Ctx.Get<SafetyPolicySource>(SafetyPolicySource.ServiceName, false)?.Read().Mesh
+            ?? (File.Exists(app.Home.SettingsFile) ? HarnessSettings.Load(app.Home).Mesh : null);
 
     private static PermissionRules ReadSafetyRules(HarnessApp app)
         => app.Ctx.Get<SafetyPolicySource>(SafetyPolicySource.ServiceName, false)?.Read().Safety
@@ -128,13 +160,22 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
     public IRemoteEditorBackend? Editor { get; }
     public HostShareControl ShareControl { get; }
     public IRemoteShareBackend? Share { get; }
+    public IRemoteMeshBackend Mesh => _mesh;
+    internal HostAgentDiscoveryService Discovery => _discovery;
+    internal HostOrchestratorMcpServer? OrchestratorMcp => _mcpServer;
 
     public Task<HostInfo> InfoAsync(CancellationToken cancellationToken) => Task.FromResult(_info);
 
     /** Stop notifications first; release decisions before agents; persist the registry after daemon owners detach. */
     public async ValueTask DisposeAsync()
     {
-        await _shareAuthority.DisposeAsync().ConfigureAwait(false);
+        _mesh.Dispose();
+        _meshTools.Dispose();
+        if (_mcpServer is not null)
+            await _mcpServer.DisposeAsync().ConfigureAwait(false);
+        _discovery.Dispose();
+        _lanDiscovery.Dispose();
+        await _spaceAuthorityHandle.DisposeAsync().ConfigureAwait(false);
         await ShareControl.DisposeAsync().ConfigureAwait(false);
         await Notifications.DisposeAsync().ConfigureAwait(false);
         _decisions.Dispose();

@@ -500,9 +500,19 @@ public sealed class AgentIdentityMessagingTests : IDisposable
         Assert.Empty(targetsResult.GetProperty("agents").EnumerateArray());
 
         var spawned = await V050TestHelpers.ExecuteToolAsync(harness.Tools, "agent_spawn", """{"name":"tool-worker","wait_for_completion":false}""");
-        Assert.False(spawned.TryGetProperty("targetId", out _));
+        Assert.Equal(LocalAgentExecutionBackend.LocalTargetId, spawned.GetProperty("targetId").GetString());
+        Assert.Equal("Local", spawned.GetProperty("backendKind").GetString());
         var spawnedId = spawned.GetProperty("agentId").GetString()!;
         Assert.NotEmpty(spawnedId);
+
+        var remoteRejected = await harness.Tools.Execute(new ToolExecutionInput
+        {
+            CallId = ToolCallId.Create($"call-{Guid.NewGuid():N}"),
+            Name = "agent_spawn",
+            Arguments = JsonDocument.Parse("""{"name":"remote-denied","target_id":"fleet:box","backend":"Fleet"}""").RootElement,
+            Signal = ct,
+        });
+        Assert.True(remoteRejected.IsError);
 
         var afterSpawnTargets = await V050TestHelpers.ExecuteToolAsync(harness.Tools, "agent_targets", "{}");
         Assert.Contains(afterSpawnTargets.GetProperty("agents").EnumerateArray(), item => item.GetProperty("agentId").GetString() == spawnedId);

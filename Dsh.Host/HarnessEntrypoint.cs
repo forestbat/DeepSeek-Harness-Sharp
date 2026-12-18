@@ -40,6 +40,10 @@ public static class HarnessEntrypoint
             return await WebHostLauncher.RunAsync(args[2..]);
         if (args.Length >= 2 && args[0] == "host" && args[1] == "share")
             return await HostShareCli.RunAsync(HarnessStorage.ResolveDefaultHome(), args[2..]);
+        if (args.Length >= 2 && args[0] == "host" && args[1] == "mcp")
+            return await HostMcpStdioBridge.RunAsync(HarnessStorage.ResolveDefaultHome(), args[2..]);
+        if (AgentCli.Handles(args))
+            return await AgentCli.RunAsync(HarnessStorage.ResolveDefaultHome(), args);
         // machine/session/doctor have their own options (--host, --machine, ...): they are parsed as a whole, not by the loop below.
         if (FleetCli.Handles(args) && !args.Contains("--help") && !args.Contains("-h"))
             return await FleetCli.RunAsync(HarnessStorage.ResolveDefaultHome(), args, (home, sessionId) => RunEntrypointAsync(home, "tui", sessionId));
@@ -174,6 +178,8 @@ public static class HarnessEntrypoint
                     var subcommand = positional.Skip(1).FirstOrDefault();
                     if (subcommand is "serve" || hostServe)
                         return await RunHostServeAsync(harnessHome, hostStdio, hostToken, hostListen);
+                    if (subcommand is "mcp")
+                        return await HostMcpStdioBridge.RunAsync(harnessHome, positional.Skip(2).ToList());
                     if (subcommand is "service")
                         return await RunHostServiceAsync(harnessHome, positional.Skip(2).FirstOrDefault());
                     if (subcommand is "restart")
@@ -416,6 +422,10 @@ public static class HarnessEntrypoint
         if (await RefuseToServeWithoutSessionStoreAsync(app, home).ConfigureAwait(false) is { } refusal)
             return refusal;
         await using var backend = await HarnessRemoteHostBackend.CreateAsync(app);
+        using var localInstance = Dsh.RemoteHost.LocalInstanceDirectory.Register(
+            home.Root,
+            Dsh.RemoteHost.RemoteHostEndpoint.EndpointFile(home.Root),
+            Environment.MachineName);
         var factory = app.Ctx.Get<Dsh.RemoteHost.RemoteHostServerFactory>(Dsh.RemoteHost.RemoteHostServerFactory.ServiceName, false)
             ?? throw new InvalidOperationException("remote-host-server 插件未加载，无法启动 host");
         using var cancellation = new CancellationTokenSource();
@@ -581,6 +591,8 @@ public static class HarnessEntrypoint
                    dsharp host restart   (显式重启本机宿主: 其上正在跑的会话与终端会随之结束)
                    dsharp host status    (打印 run/host.health 与端点状态, 不打开会话库)
                    dsharp host share <status|enable|disable|space-create|invite|join|spaces|peers|revoke|revoke-all>
+                   dsharp host mcp [--home-root <dir>] [--caller-session <id>]
+                   dsharp agent <discover|dispatch|send|read|wait|cancel|board|peers>
                     dsharp host service [install | status | uninstall]   (Linux: 用当前用户的 systemd 单元托管宿主)
 
                    dsharp register-terminal    (Linux: 注册为桌面环境的默认终端)                   dsharp storage paths        (打印 storage.root 与各分区解析结果)

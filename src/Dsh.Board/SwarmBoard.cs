@@ -120,6 +120,32 @@ public sealed class SwarmBoard(Context ctx, TimeProvider clock) : Service(ctx, S
         string? replyTo,
         string idempotencyKey,
         string? boardId = null)
+        => PostCore(sender.Id, KeyFor(sender, boardId), RootOf(sender), to, kind, body, replyTo, idempotencyKey);
+
+    /** Explicit-board post helper shared with external MCP callers and host RPCs without duplicating board rules. */
+    public BoardMessage PostExplicit(
+        SessionId senderId,
+        string boardId,
+        string to,
+        BoardMessageKind kind,
+        string body,
+        string idempotencyKey,
+        string? replyTo = null)
+    {
+        if (string.IsNullOrWhiteSpace(boardId))
+            throw new BoardException("board id is required", BoardErrorCodes.InvalidMessage);
+        return PostCore(senderId, new BoardKey(true, boardId.Trim()), senderId, to, kind, body, replyTo, idempotencyKey);
+    }
+
+    private BoardMessage PostCore(
+        SessionId senderId,
+        BoardKey key,
+        SessionId root,
+        string to,
+        BoardMessageKind kind,
+        string body,
+        string? replyTo,
+        string idempotencyKey)
     {
         if (string.IsNullOrWhiteSpace(body))
             throw new BoardException("board message body is required", BoardErrorCodes.InvalidMessage);
@@ -132,13 +158,11 @@ public sealed class SwarmBoard(Context ctx, TimeProvider clock) : Service(ctx, S
             throw new BoardException(
                 $"board message body exceeds {MaxMessageBytes} bytes", BoardErrorCodes.CapacityExceeded);
 
-        var key = KeyFor(sender, boardId);
-        var root = RootOf(sender);
         lock (_sync)
         {
             var board = BoardFor(key);
             var recipient = board.IsExplicit ? to : NormalizeRecipient(to, root);
-            if (board.Dedup.TryGetValue((sender.Id, idempotencyKey), out var existing))
+            if (board.Dedup.TryGetValue((senderId, idempotencyKey), out var existing))
             {
                 if (existing.To != recipient
                     || existing.Kind != kind
@@ -151,12 +175,12 @@ public sealed class SwarmBoard(Context ctx, TimeProvider clock) : Service(ctx, S
                 }
                 return existing;
             }
-            if (recipient == sender.Id.Value)
+            if (recipient == senderId.Value)
                 throw new BoardException("board messages cannot be sent to yourself", BoardErrorCodes.InvalidMessage);
             if (!board.IsExplicit)
                 AssertParticipant(root, recipient);
             else
-                TrackExplicitParticipation(sender.Id, key.Id, board);
+                TrackExplicitParticipation(senderId, key.Id, board);
             if (replyTo is not null && !board.Messages.Exists(message => message.Id == replyTo))
                 throw new BoardException($"reply target \"{replyTo}\" is not on this board", BoardErrorCodes.UnknownReference);
             if (board.Messages.Count >= MaxMessagesPerBoard)
@@ -167,29 +191,39 @@ public sealed class SwarmBoard(Context ctx, TimeProvider clock) : Service(ctx, S
                 $"board-{Guid.NewGuid():N}",
                 board.NextSeq++,
                 NowMilliseconds,
-                sender.Id,
+                senderId,
                 recipient,
                 kind,
                 body,
                 replyTo);
             board.Messages.Add(message);
             board.Bytes += bodyBytes;
-            board.Dedup[(sender.Id, idempotencyKey)] = message;
+            board.Dedup[(senderId, idempotencyKey)] = message;
             return message;
         }
     }
 
     /** 增量读：返回 seq 大于 since 的消息（升序），受 limit 与单次读字节上限约束。 */
     public BoardPage Read(IAgent reader, long since = 0, int limit = DefaultReadLimit, string? boardId = null)
+        => ReadCore(reader.Id, KeyFor(reader, boardId), since, limit);
+
+    /** Reads an explicit named board without requiring an internal IAgent handle. */
+    public BoardPage ReadExplicit(string boardId, SessionId? readerId = null, long since = 0, int limit = DefaultReadLimit)
+    {
+        if (string.IsNullOrWhiteSpace(boardId))
+            throw new BoardException("board id is required", BoardErrorCodes.InvalidMessage);
+        return ReadCore(readerId, new BoardKey(true, boardId.Trim()), since, limit);
+    }
+
+    private BoardPage ReadCore(SessionId? readerId, BoardKey key, long since, int limit)
     {
         if (limit < 1 || limit > MaxReadLimit)
             throw new BoardException($"board read limit must be between 1 and {MaxReadLimit}", BoardErrorCodes.InvalidMessage);
-        var key = KeyFor(reader, boardId);
         lock (_sync)
         {
             var board = BoardFor(key);
-            if (board.IsExplicit)
-                TrackExplicitParticipation(reader.Id, key.Id, board);
+            if (board.IsExplicit && readerId is { } id)
+                TrackExplicitParticipation(id, key.Id, board);
             var page = new List<BoardMessage>();
             var bytes = 0;
             foreach (var message in board.Messages)
@@ -256,6 +290,19 @@ public sealed class SwarmBoard(Context ctx, TimeProvider clock) : Service(ctx, S
     /** 声明一段文件区域(软锁): 返回本次 claim 与与之重叠的既有 claim(不含自己)。同一所有者对同区域重复声明视为续期。 */
     public (BoardClaim Claim, IReadOnlyList<BoardClaim> Conflicts) Claim(
         IAgent owner, string path, int startLine, int endLine, string intent, int? ttlSeconds, string? boardId = null)
+        => ClaimCore(owner.Id, KeyFor(owner, boardId), path, startLine, endLine, intent, ttlSeconds);
+
+    /** Explicit-board claim helper for external ACP/CLI agents sharing file-line soft locks. */
+    public (BoardClaim Claim, IReadOnlyList<BoardClaim> Conflicts) ClaimExplicit(
+        SessionId ownerId, string boardId, string path, int startLine, int endLine, string intent, int? ttlSeconds = null)
+    {
+        if (string.IsNullOrWhiteSpace(boardId))
+            throw new BoardException("board id is required", BoardErrorCodes.InvalidMessage);
+        return ClaimCore(ownerId, new BoardKey(true, boardId.Trim()), path, startLine, endLine, intent, ttlSeconds);
+    }
+
+    private (BoardClaim Claim, IReadOnlyList<BoardClaim> Conflicts) ClaimCore(
+        SessionId ownerId, BoardKey key, string path, int startLine, int endLine, string intent, int? ttlSeconds)
     {
         if (string.IsNullOrWhiteSpace(path))
             throw new BoardException("claim path is required", BoardErrorCodes.InvalidMessage);
@@ -264,21 +311,20 @@ public sealed class SwarmBoard(Context ctx, TimeProvider clock) : Service(ctx, S
         var ttl = ttlSeconds ?? DefaultClaimTtlSeconds;
         if (ttl < 1 || ttl > MaxClaimTtlSeconds)
             throw new BoardException($"claim ttl must be between 1 and {MaxClaimTtlSeconds} seconds", BoardErrorCodes.InvalidMessage);
-        var key = KeyFor(owner, boardId);
         lock (_sync)
         {
             var board = BoardFor(key);
             if (board.IsExplicit)
-                TrackExplicitParticipation(owner.Id, key.Id, board);
+                TrackExplicitParticipation(ownerId, key.Id, board);
             var now = NowMilliseconds;
             board.Claims.RemoveAll(claim => claim.ExpiresAt <= now);
             var conflicts = board.Claims
-                .Where(claim => claim.Owner != owner.Id
+                .Where(claim => claim.Owner != ownerId
                     && string.Equals(claim.Path, path, StringComparison.Ordinal)
                     && claim.StartLine <= endLine && startLine <= claim.EndLine)
                 .ToList();
             var existing = board.Claims.FindIndex(claim =>
-                claim.Owner == owner.Id
+                claim.Owner == ownerId
                 && string.Equals(claim.Path, path, StringComparison.Ordinal)
                 && claim.StartLine == startLine && claim.EndLine == endLine);
             if (existing >= 0)
@@ -289,7 +335,7 @@ public sealed class SwarmBoard(Context ctx, TimeProvider clock) : Service(ctx, S
             }
             var created = new BoardClaim(
                 $"claim-{board.NextClaimSeq++}",
-                owner.Id,
+                ownerId,
                 path,
                 startLine,
                 endLine,
@@ -303,15 +349,25 @@ public sealed class SwarmBoard(Context ctx, TimeProvider clock) : Service(ctx, S
 
     /** 释放 claim: 只释放本人所有; claimId 优先, 否则按 path。返回释放条数。 */
     public int Release(IAgent owner, string? claimId, string? path, string? boardId = null)
+        => ReleaseCore(owner.Id, KeyFor(owner, boardId), claimId, path);
+
+    /** Explicit-board release helper for external ACP/CLI agents. */
+    public int ReleaseExplicit(SessionId ownerId, string boardId, string? claimId = null, string? path = null)
     {
-        var key = KeyFor(owner, boardId);
+        if (string.IsNullOrWhiteSpace(boardId))
+            throw new BoardException("board id is required", BoardErrorCodes.InvalidMessage);
+        return ReleaseCore(ownerId, new BoardKey(true, boardId.Trim()), claimId, path);
+    }
+
+    private int ReleaseCore(SessionId ownerId, BoardKey key, string? claimId, string? path)
+    {
         lock (_sync)
         {
             var board = BoardFor(key);
             var now = NowMilliseconds;
             board.Claims.RemoveAll(claim => claim.ExpiresAt <= now);
             return board.Claims.RemoveAll(claim =>
-                claim.Owner == owner.Id
+                claim.Owner == ownerId
                 && (claimId is not null
                     ? claim.Id == claimId
                     : path is not null && string.Equals(claim.Path, path, StringComparison.Ordinal)));
@@ -320,8 +376,18 @@ public sealed class SwarmBoard(Context ctx, TimeProvider clock) : Service(ctx, S
 
     /** 当前有效 claim(先清过期), 供 board_read 与冲突提示。 */
     public IReadOnlyList<BoardClaim> Claims(IAgent viewer, string? boardId = null)
+        => ClaimsCore(KeyFor(viewer, boardId));
+
+    /** Lists active claims on an explicit named board. */
+    public IReadOnlyList<BoardClaim> ClaimsExplicit(string boardId)
     {
-        var key = KeyFor(viewer, boardId);
+        if (string.IsNullOrWhiteSpace(boardId))
+            throw new BoardException("board id is required", BoardErrorCodes.InvalidMessage);
+        return ClaimsCore(new BoardKey(true, boardId.Trim()));
+    }
+
+    private IReadOnlyList<BoardClaim> ClaimsCore(BoardKey key)
+    {
         lock (_sync)
         {
             var board = BoardFor(key);

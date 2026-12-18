@@ -1,4 +1,6 @@
+using Dsh.Core;
 using Dsh.Ide;
+using Dsh.Llm;
 
 namespace Dsh.RemoteHost;
 
@@ -29,6 +31,67 @@ public interface IRemoteHostBackend
 
     /** 分享范围(单点授权): 未开启 HostShare 的宿主不提供。 */
     IRemoteShareBackend? Share => null;
+    IRemoteMeshBackend? Mesh => null;
+}
+
+public sealed record HostMeshCaller(
+    string ConnectionId,
+    string PrincipalId,
+    string? ClientName,
+    RoomRole? Role,
+    string? SpaceId = null)
+{
+    public bool IsScoped => SpaceId is not null;
+}
+
+public interface IRemoteMeshBackend
+{
+    bool SupportsMesh { get; }
+    bool SupportsDiscovery => false;
+    bool SupportsRooms { get; }
+    bool SupportsChannels { get; }
+
+    Task<HostSubscription> SubscribeAsync(HostMeshCaller caller, CancellationToken cancellationToken);
+
+    Task<bool> CanAccessSessionAsync(HostMeshCaller caller, string sessionId, string requiredRoomAction, CancellationToken cancellationToken)
+        => Task.FromResult(!caller.IsScoped);
+
+    Task<RoomRole?> ResolveSessionRoleAsync(HostMeshCaller caller, string sessionId, string requiredRoomAction, CancellationToken cancellationToken)
+        => Task.FromResult<RoomRole?>(caller.IsScoped ? null : RoomRole.Owner);
+
+    Task<IReadOnlyList<AgentProfile>> ListAgentsAsync(HostMeshCaller caller, CancellationToken cancellationToken);
+    Task<IReadOnlyList<AgentDiscoveryEntry>> DiscoverAgentsAsync(AgentDiscoveryQuery query, HostMeshCaller caller, CancellationToken cancellationToken)
+        => Task.FromResult<IReadOnlyList<AgentDiscoveryEntry>>([]);
+    Task<AgentExecutionSnapshot> DispatchAgentAsync(RemoteMeshDispatchRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
+        => throw new NotSupportedException("agent dispatch is not implemented by this backend");
+    Task<AgentOutputSnapshot> ReadAgentOutputAsync(RemoteMeshReadRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
+        => throw new NotSupportedException("agent output read is not implemented by this backend");
+    Task<AgentExecutionSnapshot> WaitAgentAsync(RemoteMeshWaitRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
+        => throw new NotSupportedException("agent wait is not implemented by this backend");
+    Task<bool> CancelAgentAsync(string targetId, HostMeshCaller caller, CancellationToken cancellationToken)
+        => Task.FromResult(false);
+    Task<HostBoardSnapshot> ReadBoardAsync(HostBoardReadRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
+        => Task.FromResult(new HostBoardSnapshot("default", [], [], 0, false));
+    Task<HostBoardMessageInfo> PostBoardAsync(HostBoardPostRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
+        => throw new NotSupportedException("board posting is not implemented by this backend");
+    Task<IReadOnlyList<LanPeerBeacon>> ListLanPeersAsync(CancellationToken cancellationToken)
+        => Task.FromResult<IReadOnlyList<LanPeerBeacon>>([]);
+    Task<AgentProfile> CreateAgentAsync(AgentProfileRegistration request, HostMeshCaller caller, CancellationToken cancellationToken);
+    Task<AgentProfile> WakeAgentAsync(string agentId, HostMeshCaller caller, CancellationToken cancellationToken);
+    Task<bool> SuspendAgentAsync(string agentId, HostMeshCaller caller, CancellationToken cancellationToken);
+    Task<AgentDeliveryResult> SendToAgentAsync(RemoteMeshSendRequest request, HostMeshCaller caller, CancellationToken cancellationToken);
+
+    Task<IReadOnlyList<CollaborationRoom>> ListRoomsAsync(HostMeshCaller caller, CancellationToken cancellationToken);
+    Task<CollaborationRoom> CreateRoomAsync(RemoteRoomCreateRequest request, HostMeshCaller caller, CancellationToken cancellationToken);
+    Task<CollaborationRoom> AddAgentToRoomAsync(RemoteRoomAddAgentRequest request, HostMeshCaller caller, CancellationToken cancellationToken);
+    Task<CollaborationRoom> SetRoomParticipantRoleAsync(RemoteRoomSetRoleRequest request, HostMeshCaller caller, CancellationToken cancellationToken);
+    Task<RemoteRoomParticipantRemoval> RemoveRoomParticipantAsync(RemoteRoomRemoveParticipantRequest request, HostMeshCaller caller, CancellationToken cancellationToken);
+    Task<RoomMessage> PostRoomMessageAsync(RemoteRoomPostRequest request, HostMeshCaller caller, CancellationToken cancellationToken);
+    Task<IReadOnlyList<RoomMessage>> ReadRoomMessagesAsync(RemoteRoomMessagesRequest request, HostMeshCaller caller, CancellationToken cancellationToken);
+
+    Task<IReadOnlyList<ChannelBinding>> ListChannelsAsync(CancellationToken cancellationToken);
+    Task<ChannelBinding> BindChannelAsync(ChannelBinding request, HostMeshCaller caller, CancellationToken cancellationToken);
+    Task<IReadOnlyList<AutomationTriggerRule>> ListTriggersAsync(CancellationToken cancellationToken);
 }
 
 /**
@@ -61,6 +124,10 @@ public interface IRemoteSessionBackend
      */
     Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken);
     Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken);
+    Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, MessageAttribution? attribution, CancellationToken cancellationToken)
+        => SendMessageAsync(sessionId, text, images, cancellationToken);
+    Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, MessageAttribution? attribution, string? messageId, CancellationToken cancellationToken)
+        => SendMessageAsync(sessionId, text, images, attribution, cancellationToken);
     Task InterruptAsync(string sessionId, CancellationToken cancellationToken);
     Task<IReadOnlyList<string>> ListToolsAsync(string sessionId, CancellationToken cancellationToken);
     Task<RemoteHostStream<RemoteSessionEvent>> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken);
@@ -97,6 +164,12 @@ public interface IRemoteAgentBackend
 {    Task<IReadOnlyList<RemoteAgentCatalogEntry>> AgentCatalogAsync(CancellationToken cancellationToken);
     Task<RemoteSessionSummary> StartAgentAsync(RemoteAgentStartRequest request, CancellationToken cancellationToken);
     Task PromptAgentAsync(string sessionId, string text, CancellationToken cancellationToken);
+    Task PromptAgentAsync(string sessionId, string text, string? messageId, CancellationToken cancellationToken)
+        => PromptAgentAsync(sessionId, text, cancellationToken);
+    Task PromptAgentAsync(string sessionId, string text, MessageAttribution? attribution, CancellationToken cancellationToken)
+        => PromptAgentAsync(sessionId, text, cancellationToken);
+    Task PromptAgentAsync(string sessionId, string text, MessageAttribution? attribution, string? messageId, CancellationToken cancellationToken)
+        => PromptAgentAsync(sessionId, text, attribution, cancellationToken);
     Task CancelAgentAsync(string sessionId, CancellationToken cancellationToken);
     Task StopAgentAsync(string sessionId, CancellationToken cancellationToken);
     Task<RemoteSessionSummary> ResumeAgentAsync(string sessionId, CancellationToken cancellationToken);
@@ -144,6 +217,11 @@ public interface IRemoteNetworkReloadBackend
 public interface IRemoteLogSliceBackend
 {
     Task<RemoteLogSlice> GetSessionLogSliceAsync(string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken);
+}
+
+public interface IRemoteSessionOptionsBackend
+{
+    Task<RemoteSessionSummary> CreateSessionAsync(RemoteSessionCreateRequest request, CancellationToken cancellationToken);
 }
 
 /**

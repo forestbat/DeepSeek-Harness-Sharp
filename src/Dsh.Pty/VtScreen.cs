@@ -182,6 +182,33 @@ public sealed class VtScreen
         return output.ToString();
     }
 
+    /** Returns up to MaxLines non-empty tail text lines across scrollback and the active screen without VT escape codes. */
+    public IReadOnlyList<string> ReadTextLines(int maxLines = 120)
+    {
+        if (maxLines <= 0)
+            return [];
+        var first = _altLines is null ? -_scrollback.Count : 0;
+        var lines = new List<string>(Math.Min(maxLines, Height + _scrollback.Count));
+        for (var row = first; row < Height; row++)
+        {
+            var text = FormatCells(LineAt(row));
+            if (text.Length > 0)
+                lines.Add(text);
+        }
+        return lines.Count <= maxLines ? lines : lines[^maxLines..];
+    }
+
+    private static string FormatCells(ReadOnlySpan<Cell> row)
+    {
+        var sb = new StringBuilder(row.Length);
+        foreach (var cell in row)
+        {
+            if (cell.Character != '\0')
+                sb.Append(cell.Character);
+        }
+        return sb.ToString().TrimEnd();
+    }
+
     private void AppendPendingCharset(StringBuilder output)
     {
         if (_state == ParseState.EscapeCharset)
