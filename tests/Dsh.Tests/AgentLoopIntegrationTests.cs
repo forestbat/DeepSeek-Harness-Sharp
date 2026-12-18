@@ -130,6 +130,11 @@ public class AgentLoopIntegrationTests
 
         private async Task Serve(HttpContext context)
         {
+            if (context.Request.Path.Value?.EndsWith("/messages", StringComparison.Ordinal) != true)
+            {
+                context.Response.StatusCode = StatusCodes.Status404NotFound;
+                return;
+            }
             using var reader = new StreamReader(context.Request.Body);
             LastRequestBody = await reader.ReadToEndAsync(context.RequestAborted);
             context.Response.ContentType = "text/event-stream";

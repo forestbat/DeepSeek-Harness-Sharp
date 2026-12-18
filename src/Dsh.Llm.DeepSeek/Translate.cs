@@ -224,6 +224,21 @@ public static class WireTranslate
         return new LlmFailure(message, code, status, delay, requestId);
     }
 
+    public static string ExtractDetail(string rawJson)
+    {
+        try
+        {
+            var err = JsonSerializer.Deserialize<WireError>(rawJson, DeepSeekJson.Options)?.Error;
+            if (err is null)
+                return "";
+            return string.Join(' ', new[] { err.Code, err.Type, err.Message }.Where(part => !string.IsNullOrEmpty(part)));
+        }
+        catch (JsonException)
+        {
+            return "";
+        }
+    }
+
     private static string ResolveFailureCode(int? status, string errorType, string detail)
     {
         if (status is 401 or 403 || errorType is "authentication_error" or "permission_error")

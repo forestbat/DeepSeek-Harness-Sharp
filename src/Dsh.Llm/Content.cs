@@ -33,7 +33,7 @@ public sealed record ReasoningBlock(string Text, string? ProtectedData = null, s
     public override string Type => "reasoning";
 }
 
-public sealed record ImageBlock(ImageAttachmentRef Attachment) : ContentBlock
+public sealed record ImageBlock(ImageAttachmentRef Attachment, bool Offloaded = false) : ContentBlock
 {
     public override string Type => ContentBlockTypes.Image;
 }
@@ -75,8 +75,10 @@ public sealed class ContentBlockJsonConverter : JsonConverter<ContentBlock>
                 root.GetProperty("text").GetString() ?? "",
                 root.TryGetProperty("protectedData", out var protectedData) ? protectedData.GetString() : null,
                 root.TryGetProperty("itemId", out var itemId) ? itemId.GetString() : null),
-            ContentBlockTypes.Image => new ImageBlock(DshJson.Deserialize<ImageAttachmentRef>(root.GetProperty("attachment"))
-                ?? throw new JsonException("image block missing attachment")),
+            ContentBlockTypes.Image => new ImageBlock(
+                DshJson.Deserialize<ImageAttachmentRef>(root.GetProperty("attachment"))
+                    ?? throw new JsonException("image block missing attachment"),
+                root.TryGetProperty("offloaded", out var offloadedProp) && offloadedProp.ValueKind == JsonValueKind.True),
             "tool-call" => new ToolCallBlock(
                 ToolCallId.Create(root.GetProperty("id").GetString() ?? throw new JsonException("tool-call missing id")),
                 root.GetProperty("name").GetString() ?? "",
@@ -113,6 +115,8 @@ public sealed class ContentBlockJsonConverter : JsonConverter<ContentBlock>
             case ImageBlock image:
                 writer.WritePropertyName("attachment");
                 DshJson.Serialize(writer, image.Attachment);
+                if (image.Offloaded)
+                    writer.WriteBoolean("offloaded", true);
                 break;
             case ToolCallBlock call:
                 writer.WriteString("id", call.Id.Value);

@@ -283,6 +283,7 @@ public static class SessionEventCodec
         Register<SessionEndSeedPayload>(SessionEventTypes.SessionEndSeed);
         // 回退不进 ignorable: 旧版本跳过它就会把已经回退的内容继续当上下文发给模型。
         Register<SessionRevertPayload>(SessionEventTypes.SessionRevert);
+        Register<ImageOffloadPayload>(SessionEventTypes.ImageOffload);
         Register<InboxSplicePayload>(SessionEventTypes.AgentInboxSpliced);
         Register<AgentEnvelopePayload>(SessionEventTypes.AgentEnvelope, ignorable: true);
         Register<WorkingDirectoryChangedPayload>(SessionEventTypes.WorkingDirectoryChange);

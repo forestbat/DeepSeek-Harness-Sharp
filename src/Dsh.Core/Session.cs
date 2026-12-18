@@ -234,7 +234,7 @@ public sealed class Session
             return null;
         return new SurfaceFoldSnapshot(
             [.. _surfaceManager.Nodes], 0, folded, _surfaceManager.ReplaceGeneration,
-            RequestHeader(), RequestContext());
+            RequestHeader(), RequestContext(), _surfaceManager.OffloadedImageTargets());
     }
 
     /**
@@ -677,6 +677,9 @@ public sealed class Session
 
     public RequestContextPayload? RequestContext() => Volatile.Read(ref _contextFold);
 
+    public Message? DeriveEventMessage(SessionEvent sessionEvent)
+        => Surface.DeriveEventMessage(sessionEvent, _surfaceManager.OffloadedIndexesFor(sessionEvent.Seq));
+
     public IReadOnlyList<Message> DeriveMessages()
     {
         var nodes = _surfaceManager.Nodes;
@@ -693,7 +696,7 @@ public sealed class Session
             // 节点落在前缀里且取不回来(缺页)时跳过这一条: 少一条消息比凭空造一条好。
             if (snapshot.EventAt(nodes[index]) is not { } sessionEvent)
                 continue;
-            var message = Surface.DeriveEventMessage(sessionEvent);
+            var message = DeriveEventMessage(sessionEvent);
             if (message is not null)
                 _derived.Add(message);
         }
