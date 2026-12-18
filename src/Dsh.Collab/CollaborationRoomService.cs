@@ -107,7 +107,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
     public CollaborationRoom? GetRoom(RoomId roomId)
         => ReadRoomsState(() => _rooms.TryGetValue(roomId, out var state) ? state.Room : null);
 
-    public IReadOnlyList<CollaborationRoom> ListAllRooms()
+    internal IReadOnlyList<CollaborationRoom> ListAllRooms()
         => ReadRoomsState(() => _rooms.Values
             .Select(entry => entry.Room)
             .OrderBy(room => room.CreatedAt)

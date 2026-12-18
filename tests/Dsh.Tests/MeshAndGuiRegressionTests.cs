@@ -488,6 +488,20 @@ public sealed class MeshAndGuiRegressionTests
             model.AttachMesh(mesh, "local");
             await model.RefreshCommand.ExecuteAsync(null);
 
+            // Reject arbitrary SecretRef before server secrets are advertised, and reject non-HTTP OutboundUrl.
+            model.Channels.AdapterKind = "custom-github";
+            model.Channels.ChannelKey = "org/repo";
+            model.Channels.TargetAgentId = "agent-1";
+            model.Channels.SecretRef = "unadvertised-secret";
+            await model.Channels.BindChannelCommand.ExecuteAsync(null);
+            Assert.Empty(mesh.BoundChannels);
+
+            model.Channels.SecretRef = "";
+            model.Channels.OutboundUrl = "ftp://invalid.example";
+            await model.Channels.BindChannelCommand.ExecuteAsync(null);
+            Assert.Empty(mesh.BoundChannels);
+            model.Channels.OutboundUrl = "";
+
             await mesh.PushChangeAsync(new RemoteMeshChange(
                 MeshChangeArea.Snapshot,
                 new RemoteMeshSnapshot(
@@ -527,11 +541,45 @@ public sealed class MeshAndGuiRegressionTests
             Assert.Single(model.Channels.Items);
         });
 
+    [Fact]
+    public async Task MeshRoomsViewModel_ForwardsPolicyToggles_AndSurfacesRemovalNotice()
+        => await HeadlessGui.RunAsync(async () =>
+        {
+            var mesh = new StubWorkspaceMesh();
+            using var model = new AgentMeshViewModel();
+            model.AttachMesh(mesh, "local");
+            await model.RefreshCommand.ExecuteAsync(null);
+
+            model.Rooms.NewRoomName = "policy-ui-room";
+            model.Rooms.AllowCollaboratorPrompts = false;
+            model.Rooms.AllowCollaboratorApprovals = true;
+            model.Rooms.AllowObserverRead = false;
+            model.Rooms.RequireExplicitAgentMention = false;
+            await model.Rooms.CreateRoomCommand.ExecuteAsync(null);
+
+            var created = Assert.Single(mesh.Rooms);
+            Assert.False(created.Policy.AllowCollaboratorPrompts);
+            Assert.True(created.Policy.AllowCollaboratorApprovals);
+            Assert.False(created.Policy.AllowObserverRead);
+            Assert.False(created.Policy.RequireExplicitAgentMention);
+
+            var target = new RoomParticipant("peer-1", PrincipalKind.RemoteUser, "Peer", RoomRole.Approver, 1);
+            var roomWithPeer = created with { Participants = [target] };
+            mesh.Rooms[0] = roomWithPeer;
+            model.Rooms.Sync(mesh.Rooms);
+            model.Rooms.SelectedRoom = model.Rooms.Items[0];
+            mesh.NextRemovalNotice = "Peer keeps space access as Collaborator.";
+
+            await model.Rooms.RemoveParticipantCommand.ExecuteAsync(target);
+            Assert.Equal("Peer keeps space access as Collaborator.", model.Status);
+            Assert.Equal(["peer-1"], mesh.RemovedParticipantIds);
+        });
+
     private static async Task<bool> ReadUntilAgentAsync(IAsyncEnumerator<RemoteMeshChange> reader, string agentName)
     {
         while (await reader.MoveNextAsync())
         {
-            if (reader.Current.Snapshot?.Agents.Any(agent => agent.Name == agentName) == true)
+            if (reader.Current.Snapshot?.Agents?.Any(agent => agent.Name == agentName) == true)
                 return true;
         }
         return false;
@@ -687,6 +735,7 @@ public sealed class MeshAndGuiRegressionTests
         public List<string> RemovedParticipantIds { get; } = [];
 
         public bool YieldToThreadPool { get; set; }
+        public string? NextRemovalNotice { get; set; }
         public Func<CancellationToken, Task<IReadOnlyList<AgentProfile>>>? OnListAgentsAsync { get; set; }
         public Func<string, long, int, CancellationToken, Task<IReadOnlyList<RoomMessage>>>? OnReadRoomMessagesAsync { get; set; }
 
@@ -755,10 +804,22 @@ public sealed class MeshAndGuiRegressionTests
         public Task<CollaborationRoom> SetRoomParticipantRoleAsync(string roomId, string principalId, RoomRole role, string? displayName = null, CancellationToken cancellationToken = default)
             => Task.FromResult(Rooms.First(r => r.Id.Value == roomId));
 
-        public Task<CollaborationRoom> RemoveRoomParticipantAsync(string roomId, string principalId, CancellationToken cancellationToken = default)
+        public Task<RemoteRoomParticipantRemoval> RemoveRoomParticipantAsync(string roomId, string principalId, CancellationToken cancellationToken = default)
         {
             RemovedParticipantIds.Add(principalId);
-            return Task.FromResult(Rooms.First(r => r.Id.Value == roomId));
+            var existing = Rooms.First(r => r.Id.Value == roomId);
+            var remaining = existing.Participants.Where(p => !string.Equals(p.PrincipalId, principalId, StringComparison.Ordinal)).ToList();
+            var updated = existing with { Participants = remaining };
+            Rooms[Rooms.FindIndex(r => r.Id.Value == roomId)] = updated;
+            return Task.FromResult(new RemoteRoomParticipantRemoval(
+                updated,
+                new RoomParticipantRemovalResult(
+                    remaining.Count != existing.Participants.Count,
+                    SpaceAccessStillActive: NextRemovalNotice is not null,
+                    RemainingRole: NextRemovalNotice is not null ? RoomRole.Collaborator : null,
+                    SpaceId: existing.SpaceId,
+                    Notice: NextRemovalNotice,
+                    RemainingParticipantCount: remaining.Count)));
         }
 
         public Task<RoomMessage> PostRoomMessageAsync(string roomId, string body, string? targetAgentId = null, string? replyToMessageId = null, CancellationToken cancellationToken = default)

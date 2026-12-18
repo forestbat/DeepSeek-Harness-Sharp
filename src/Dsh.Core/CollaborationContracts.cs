@@ -111,9 +111,6 @@ public interface ICollaborationRoomService
     /** Trusted in-process host lookup only; tool and scoped callers must use principal-scoped methods. */
     CollaborationRoom? GetRoom(RoomId roomId);
 
-    /** Trusted in-process host snapshot lookup only; tools and scoped callers must use ListRoomsFor. */
-    IReadOnlyList<CollaborationRoom> ListAllRooms();
-
     IReadOnlyList<CollaborationRoom> ListRoomsFor(string principalId);
     Task<CollaborationRoom> SetParticipantRoleAsync(
         RoomId roomId,

@@ -14,27 +14,20 @@ internal sealed class HarnessRemoteShareBackend(
     HarnessHome home,
     HostShareControl control,
     Func<HostShareSettings?>? readSettings = null,
-    Func<PermissionRules?>? readSafetyRules = null) : IRemoteShareBackend, IHostShareRpc, IHostShareRoomSpaceAuthority
+    Func<PermissionRules?>? readSafetyRules = null,
+    TimeProvider? clock = null) : IRemoteShareBackend, IHostShareRpc, IHostShareRoomSpaceAuthority
 {
     private const int DefaultInviteTtlSeconds = 3600;
+    private readonly HostShareRoomSpaceAuthority _spaceAuthority = new(control, clock);
 
     public HostShareControl Control => control;
     public PermissionRules? ReadPermissionRules() => readSafetyRules?.Invoke();
 
     public bool IsSpaceKnown(string spaceId)
-        => !string.IsNullOrWhiteSpace(spaceId) && control.Store.GetSpace(spaceId) is not null;
+        => _spaceAuthority.IsSpaceKnown(spaceId);
 
     public HostShareRoomMember? ResolveSpaceMember(string spaceId, string nodeId)
-    {
-        if (string.IsNullOrWhiteSpace(spaceId) || string.IsNullOrWhiteSpace(nodeId))
-            return null;
-        if (control.Store.GetAuthorizedMember(spaceId, nodeId) is not { } member)
-            return null;
-        return new HostShareRoomMember(
-            member.NodeId,
-            (member.Capabilities & HostShareCapabilities.Agent) == HostShareCapabilities.Agent,
-            member.ExpiresAtUtc);
-    }
+        => _spaceAuthority.ResolveSpaceMember(spaceId, nodeId);
 
     public HostShareSettings? ReadEffectiveSettings()
         => readSettings?.Invoke() ?? (File.Exists(home.SettingsFile) ? HarnessSettings.Load(home).HostShare : null);

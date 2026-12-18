@@ -35,6 +35,10 @@ public sealed partial class MeshRoomsViewModel : ObservableObject
     [ObservableProperty] private CollaborationRoom? _selectedRoom;
     [ObservableProperty] private string _newRoomName = "";
     [ObservableProperty] private string? _selectedSpaceId;
+    [ObservableProperty] private bool _allowCollaboratorPrompts = true;
+    [ObservableProperty] private bool _allowCollaboratorApprovals;
+    [ObservableProperty] private bool _allowObserverRead = true;
+    [ObservableProperty] private bool _requireExplicitAgentMention = true;
     [ObservableProperty] private string _addAgentIdText = "";
     [ObservableProperty] private string _addAgentDisplayName = "";
     [ObservableProperty] private string _memberPrincipalId = "";
@@ -193,9 +197,14 @@ public sealed partial class MeshRoomsViewModel : ObservableObject
         }
         var roomName = NewRoomName.Trim();
         var spaceId = string.IsNullOrWhiteSpace(SelectedSpaceId) ? null : SelectedSpaceId.Trim();
+        var policy = new RoomPolicy(
+            AllowCollaboratorPrompts,
+            AllowCollaboratorApprovals,
+            AllowObserverRead,
+            RequireExplicitAgentMention);
         return _host.ExecuteMutationAsync(async (mesh, generation, ct) =>
         {
-            var created = await mesh.CreateRoomAsync(roomName, new RoomPolicy(), spaceId, ct);
+            var created = await mesh.CreateRoomAsync(roomName, policy, spaceId, ct);
             await _host.RefreshAgentsAndRoomsAsync(mesh, generation, ct, () =>
             {
                 NewRoomName = "";
@@ -276,11 +285,13 @@ public sealed partial class MeshRoomsViewModel : ObservableObject
         }
         return _host.ExecuteMutationAsync(async (mesh, generation, ct) =>
         {
-            var updated = await mesh.RemoveRoomParticipantAsync(room.Id.Value, principalId, ct);
+            var result = await mesh.RemoveRoomParticipantAsync(room.Id.Value, principalId, ct);
+            var updated = result.Room;
+            var status = result.Removal.Notice ?? $"已将成员 {principalId} 移出房间 {updated.Name}。";
             await _host.RefreshAgentsAndRoomsAsync(mesh, generation, ct, () =>
             {
                 SelectedRoom = Items.FirstOrDefault(item => item.Id == updated.Id) ?? updated;
-                _host.SetStatus($"已将成员 {principalId} 移出房间 {updated.Name}。");
+                _host.SetStatus(status);
             });
         }, cancellationToken);
     }

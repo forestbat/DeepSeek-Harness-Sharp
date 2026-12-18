@@ -85,7 +85,7 @@ public interface IRemoteMeshBackend
     Task<CollaborationRoom> CreateRoomAsync(RemoteRoomCreateRequest request, HostMeshCaller caller, CancellationToken cancellationToken);
     Task<CollaborationRoom> AddAgentToRoomAsync(RemoteRoomAddAgentRequest request, HostMeshCaller caller, CancellationToken cancellationToken);
     Task<CollaborationRoom> SetRoomParticipantRoleAsync(RemoteRoomSetRoleRequest request, HostMeshCaller caller, CancellationToken cancellationToken);
-    Task<CollaborationRoom> RemoveRoomParticipantAsync(RemoteRoomRemoveParticipantRequest request, HostMeshCaller caller, CancellationToken cancellationToken);
+    Task<RemoteRoomParticipantRemoval> RemoveRoomParticipantAsync(RemoteRoomRemoveParticipantRequest request, HostMeshCaller caller, CancellationToken cancellationToken);
     Task<RoomMessage> PostRoomMessageAsync(RemoteRoomPostRequest request, HostMeshCaller caller, CancellationToken cancellationToken);
     Task<IReadOnlyList<RoomMessage>> ReadRoomMessagesAsync(RemoteRoomMessagesRequest request, HostMeshCaller caller, CancellationToken cancellationToken);
 

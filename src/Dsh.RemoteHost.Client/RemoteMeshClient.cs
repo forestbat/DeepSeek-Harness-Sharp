@@ -70,7 +70,7 @@ public sealed class RemoteMeshClient : IWorkspaceMesh
     public Task<CollaborationRoom> SetRoomParticipantRoleAsync(string roomId, string principalId, RoomRole role, string? displayName = null, CancellationToken cancellationToken = default)
         => _rpc.SetRoomParticipantRoleAsync(new RemoteRoomSetRoleRequest(roomId, principalId, role, displayName), cancellationToken);
 
-    public Task<CollaborationRoom> RemoveRoomParticipantAsync(string roomId, string principalId, CancellationToken cancellationToken = default)
+    public Task<RemoteRoomParticipantRemoval> RemoveRoomParticipantAsync(string roomId, string principalId, CancellationToken cancellationToken = default)
         => _rpc.RemoveRoomParticipantAsync(new RemoteRoomRemoveParticipantRequest(roomId, principalId), cancellationToken);
 
     public Task<RoomMessage> PostRoomMessageAsync(string roomId, string body, string? targetAgentId = null, string? replyToMessageId = null, CancellationToken cancellationToken = default)

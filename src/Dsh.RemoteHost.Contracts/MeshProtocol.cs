@@ -95,15 +95,17 @@ public sealed record RemoteRoomSetRoleRequest(string RoomId, string PrincipalId,
 
 public sealed record RemoteRoomRemoveParticipantRequest(string RoomId, string PrincipalId);
 
+public sealed record RemoteRoomParticipantRemoval(CollaborationRoom Room, RoomParticipantRemovalResult Removal);
+
 public sealed record RemoteRoomPostRequest(string RoomId, string Body, string? TargetAgentId = null, string? ReplyToMessageId = null);
 
 public sealed record RemoteRoomMessagesRequest(string RoomId, long AfterSeq = 0, int Limit = 100);
 
 public sealed record RemoteMeshSnapshot(
-    IReadOnlyList<AgentProfile> Agents,
-    IReadOnlyList<CollaborationRoom> Rooms,
-    IReadOnlyList<ChannelBinding> Channels,
-    IReadOnlyList<AutomationTriggerRule> Triggers,
+    IReadOnlyList<AgentProfile>? Agents = null,
+    IReadOnlyList<CollaborationRoom>? Rooms = null,
+    IReadOnlyList<ChannelBinding>? Channels = null,
+    IReadOnlyList<AutomationTriggerRule>? Triggers = null,
     IReadOnlyList<string>? ChannelSecretRefs = null,
     IReadOnlyList<string>? ChannelAdapterKinds = null,
     IReadOnlyList<string>? ShareSpaceIds = null);
@@ -128,6 +130,7 @@ public sealed record RemoteMeshChange(MeshChangeArea Area, RemoteMeshSnapshot? S
 [JsonSerializable(typeof(AgentDeliveryStatus))]
 [JsonSerializable(typeof(AgentDeliveryResult))]
 [JsonSerializable(typeof(RoomRole))]
+[JsonSerializable(typeof(RoomParticipantRemovalResult))]
 [JsonSerializable(typeof(RoomParticipant))]
 [JsonSerializable(typeof(IReadOnlyList<RoomParticipant>))]
 [JsonSerializable(typeof(RoomPolicy))]
@@ -145,6 +148,7 @@ public sealed record RemoteMeshChange(MeshChangeArea Area, RemoteMeshSnapshot? S
 [JsonSerializable(typeof(RemoteRoomAddAgentRequest))]
 [JsonSerializable(typeof(RemoteRoomSetRoleRequest))]
 [JsonSerializable(typeof(RemoteRoomRemoveParticipantRequest))]
+[JsonSerializable(typeof(RemoteRoomParticipantRemoval))]
 [JsonSerializable(typeof(RemoteRoomPostRequest))]
 [JsonSerializable(typeof(RemoteRoomMessagesRequest))]
 [JsonSerializable(typeof(RemoteMeshSnapshot))]

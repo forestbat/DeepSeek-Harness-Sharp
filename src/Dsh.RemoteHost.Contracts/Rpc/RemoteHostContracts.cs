@@ -369,7 +369,7 @@ public partial interface IMeshRpc
     Task<CollaborationRoom> SetRoomParticipantRoleAsync(RemoteRoomSetRoleRequest request, CancellationToken cancellationToken = default);
 
     [JsonRpcMethod(MeshProtocol.MethodRoomsRemoveParticipant)]
-    Task<CollaborationRoom> RemoveRoomParticipantAsync(RemoteRoomRemoveParticipantRequest request, CancellationToken cancellationToken = default);
+    Task<RemoteRoomParticipantRemoval> RemoveRoomParticipantAsync(RemoteRoomRemoveParticipantRequest request, CancellationToken cancellationToken = default);
 
     [JsonRpcMethod(MeshProtocol.MethodRoomsPost)]
     Task<RoomMessage> PostRoomMessageAsync(RemoteRoomPostRequest request, CancellationToken cancellationToken = default);

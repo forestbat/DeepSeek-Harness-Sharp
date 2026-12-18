@@ -8,6 +8,7 @@ using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Dsh.Agent;
 using Dsh.Boot;
+using Dsh.Collab;
 using Dsh.Core;
 using Dsh.Gui;
 using Dsh.Gui.ViewModels;
@@ -91,7 +92,12 @@ public sealed class MeshHostAndGuiTests
             Assert.Equal("hello mesh", posted.Body);
             Assert.Single(await mesh.ReadRoomMessagesAsync(room.Id.Value, cancellationToken: Ct));
 
-            updated = await mesh.RemoveRoomParticipantAsync(room.Id.Value, peerId.NodeId, Ct);
+            var removalResult = await mesh.RemoveRoomParticipantAsync(room.Id.Value, peerId.NodeId, Ct);
+            Assert.True(removalResult.Removal.Removed);
+            Assert.True(removalResult.Removal.SpaceAccessStillActive);
+            Assert.Equal(RoomRole.Collaborator, removalResult.Removal.RemainingRole);
+            Assert.False(string.IsNullOrWhiteSpace(removalResult.Removal.Notice));
+            updated = removalResult.Room;
             Assert.DoesNotContain(updated.Participants, p => p.PrincipalId == peerId.NodeId);
 
             var binding = await mesh.BindChannelAsync(new ChannelBinding("b1", "webhook", "github:pr", createdAgent.AgentId, SecretRef: "sec-webhook"), Ct);
@@ -349,6 +355,18 @@ public sealed class MeshHostAndGuiTests
             var implicitApproveTask = host.Backend.Pending.AskApprovalAsync(new RemoteApprovalRequest("req-implicit-allow", approvalSession.SessionId, "read", "a", "check"), cancellationToken: Ct);
             Assert.True(await implicitPeer.RespondApprovalAsync("req-implicit-allow", true, cancellationToken: Ct));
             Assert.True((await implicitApproveTask)?.Allow);
+            RemotePendingResolved? resolvedByImplicit = null;
+            while (await ownerPendingEnumerator.MoveNextAsync())
+            {
+                if (ownerPendingEnumerator.Current.Resolution is { RequestId: "req-implicit-allow" } hit)
+                {
+                    resolvedByImplicit = hit;
+                    break;
+                }
+            }
+            Assert.NotNull(resolvedByImplicit);
+            Assert.Contains(nameof(RoomRole.Collaborator), resolvedByImplicit.ResolvedBy, StringComparison.Ordinal);
+            Assert.DoesNotContain(nameof(RoomRole.Approver), resolvedByImplicit.ResolvedBy, StringComparison.Ordinal);
 
             // Immediate peer revocation closes active connection and blocks reconnect.
             var (_, removed) = store.RevokePeer(ownerId, space.SpaceId, collabIdentity.NodeId);
@@ -361,6 +379,110 @@ public sealed class MeshHostAndGuiTests
         {
             TempTree.Delete(directory);
             TempTree.Delete(otherRoot);
+        }
+    }
+
+    [Fact]
+    public async Task RemoteHostServer_WithoutCollabRoomsPlugin_AllowsScopedPathOperations_AndRejectsOutOfScopePaths()
+    {
+        var allowedDir = TempTree.CreateDirectory("mesh-norooms-allowed");
+        var blockedDir = TempTree.CreateDirectory("mesh-norooms-blocked");
+        try
+        {
+            var harness = await MeshTestHarness.CreateAsync(allowedDir, Ct, enableRooms: false);
+            await using var host = await MeshServerFixture.StartAsync(harness, token: "host-master-token", Ct);
+            await using var owner = await host.ConnectAsync("owner-app", token: "host-master-token", cancellationToken: Ct);
+
+            var allowedSession = await owner.CreateSessionAsync(allowedDir, Ct);
+            var blockedSession = await owner.CreateSessionAsync(blockedDir, Ct);
+
+            var store = harness.ShareControl.Store;
+            var space = store.CreateSpace(harness.ShareControl.Identity, "norooms-space");
+            using var peerIdentity = CreatePeerIdentity(allowedDir, "norooms-peer");
+            var (_, invite) = store.CreateInvitation(harness.ShareControl.Identity, space.SpaceId, HostShareCapabilities.Agent, [allowedDir], TimeSpan.FromMinutes(10));
+
+            await using var peer = await host.ConnectScopedAsync("peer-norooms", HostShareIdentity.SignHelloAuth(peerIdentity, space.SpaceId, invite), Ct);
+            Assert.True(peer.Hello.ShareScoped);
+            Assert.False(peer.Supports(MeshProtocol.CapabilityRooms));
+
+            var listed = await peer.ListSessionsAsync(Ct);
+            Assert.Equal([allowedSession.SessionId], listed.Select(s => s.Id));
+            var registry = await peer.ListHostSessionsAsync(Ct);
+            Assert.Equal([allowedSession.SessionId], registry.Select(s => s.Id));
+
+            Assert.NotNull(await peer.GetSessionSnapshotAsync(allowedSession.SessionId, Ct));
+            await peer.SendMessageAsync(allowedSession.SessionId, "scoped without collab", [], Ct);
+            await peer.Agent.PromptAgentAsync(allowedSession.SessionId, "prompt without collab", Ct);
+            await AssertNotAuthorizedAsync(() => peer.ResumeSessionAsync(allowedSession.SessionId, cancellationToken: Ct));
+
+            var approvalTask = host.Backend.Pending.AskApprovalAsync(new RemoteApprovalRequest("req-norooms", allowedSession.SessionId, "read", "a", "ok"), cancellationToken: Ct);
+            Assert.True(await peer.RespondApprovalAsync("req-norooms", true, cancellationToken: Ct));
+            Assert.True((await approvalTask)?.Allow);
+
+            await AssertNotAuthorizedAsync(() => peer.GetSessionSnapshotAsync(blockedSession.SessionId, Ct));
+            await AssertNotAuthorizedAsync(() => peer.SendMessageAsync(blockedSession.SessionId, "blocked", [], Ct));
+            var blockedApproval = host.Backend.Pending.AskApprovalAsync(new RemoteApprovalRequest("req-norooms-blocked", blockedSession.SessionId, "bash", "ls", "nope"), cancellationToken: Ct);
+            await AssertNotAuthorizedAsync(() => peer.RespondApprovalAsync("req-norooms-blocked", true, cancellationToken: Ct));
+            Assert.True(await owner.RespondApprovalAsync("req-norooms-blocked", false, cancellationToken: Ct));
+            Assert.False((await blockedApproval)?.Allow);
+        }
+        finally
+        {
+            TempTree.Delete(allowedDir);
+            TempTree.Delete(blockedDir);
+        }
+    }
+
+    [Fact]
+    public async Task RemoteHostServer_ScopedConnectionCannotEscalateToOwnerViaSecondHelloWithoutToken()
+    {
+        var allowedDir = TempTree.CreateDirectory("mesh-second-hello-allowed");
+        var blockedDir = TempTree.CreateDirectory("mesh-second-hello-blocked");
+        try
+        {
+            var harness = await MeshTestHarness.CreateAsync(allowedDir, Ct);
+            await using var host = await MeshServerFixture.StartAsync(harness, token: null, Ct);
+            await using var owner = await host.ConnectAsync("owner-app", cancellationToken: Ct);
+            _ = await owner.CreateSessionAsync(blockedDir, Ct);
+
+            var space = harness.ShareControl.Store.CreateSpace(harness.ShareControl.Identity, "hello-guard-space");
+            using var peerIdentity = CreatePeerIdentity(allowedDir, "peer-escalate");
+            var (_, invite) = harness.ShareControl.Store.CreateInvitation(harness.ShareControl.Identity, space.SpaceId, HostShareCapabilities.Agent, [allowedDir], TimeSpan.FromMinutes(10));
+
+            var (clientStream, serverStream) = FullDuplexStream.CreatePair();
+            var serverTask = host.Server.ServeAsync(serverStream, Ct);
+            await using (var link = await MultiplexedRpcLink.DialAsync(
+                clientStream,
+                HostRpcFormatter.CreateJson(),
+                contracts: [],
+                methods:
+                [
+                    (HostProtocol.NotificationPendingChanged, (Action<RemotePendingChange>)(_ => { })),
+                    (HostProtocol.NotificationSessionsChanged, (Action<RemoteSessionChange>)(_ => { })),
+                    (MeshProtocol.NotificationMeshChanged, (Action<RemoteMeshChange>)(_ => { })),
+                ],
+                cancellationToken: Ct))
+            {
+                var rpc = link.Channel.AttachGenerated<IHostRpc>();
+                var scopedHello = await rpc.HelloAsync(new HostHelloRequest(null, HostProtocol.Version, "scoped-peer", HostShareIdentity.SignHelloAuth(peerIdentity, space.SpaceId, invite)), Ct);
+                Assert.True(scopedHello.Ok);
+                Assert.True(scopedHello.ShareScoped);
+
+                // Sending a second plain hello without ShareAuth on a no-token host must fail and keep scope intact.
+                var escalationHello = await rpc.HelloAsync(new HostHelloRequest(null, HostProtocol.Version, "owner-attacker"), Ct);
+                Assert.False(escalationHello.Ok);
+                Assert.Empty(escalationHello.Capabilities ?? []);
+
+                await AssertNotAuthorizedAsync(() => rpc.CreateSessionAsync(new RemoteSessionCreateRequest(allowedDir), Ct));
+                Assert.Empty(await rpc.ListSessionsAsync(Ct));
+            }
+            await clientStream.DisposeAsync();
+            await serverTask;
+        }
+        finally
+        {
+            TempTree.Delete(allowedDir);
+            TempTree.Delete(blockedDir);
         }
     }
 
@@ -394,8 +516,8 @@ public sealed class MeshHostAndGuiTests
 
             using var meshBackend = new HarnessRemoteMeshBackend(harness.Ctx);
 
-            // Bus subscription restricts to Woken/Suspended rather than wildcard all events.
-            var busSub = Assert.Single(harness.Bus.Subscriptions);
+            // Bus subscription restricts mesh host pushes to Woken/Suspended rather than wildcard all events.
+            var busSub = Assert.Single(harness.Bus.Subscriptions, s => s.SubscriptionId.StartsWith("mesh-host-", StringComparison.Ordinal));
             Assert.Equal([AgentRuntimeEventKind.AgentWoken, AgentRuntimeEventKind.AgentSuspended], busSub.Kinds);
 
             // Initial owner subscribe populates agent cache.
@@ -517,7 +639,7 @@ public sealed class MeshHostAndGuiTests
             HarnessRemoteShareBackend shareBackend,
             InMemoryPersistentAgents agents,
             InMemoryBus bus,
-            InMemoryCollaborationRoomService rooms,
+            CollaborationRoomService? rooms,
             SessionOwnershipIndex ownership)
         {
             Directory = directory;
@@ -526,7 +648,7 @@ public sealed class MeshHostAndGuiTests
             ShareBackend = shareBackend;
             Agents = agents;
             Bus = bus;
-            Rooms = rooms;
+            Rooms = rooms!;
             _ownership = ownership;
         }
 
@@ -536,9 +658,9 @@ public sealed class MeshHostAndGuiTests
         internal HarnessRemoteShareBackend ShareBackend { get; }
         internal InMemoryPersistentAgents Agents { get; }
         internal InMemoryBus Bus { get; }
-        internal InMemoryCollaborationRoomService Rooms { get; }
+        public CollaborationRoomService Rooms { get; }
 
-        public static async Task<MeshTestHarness> CreateAsync(string directory, CancellationToken cancellationToken)
+        public static async Task<MeshTestHarness> CreateAsync(string directory, CancellationToken cancellationToken, bool enableRooms = true)
         {
             var ctx = new Context();
             var ownership = new SessionOwnershipIndex(ctx, provideService: true);
@@ -553,10 +675,11 @@ public sealed class MeshHostAndGuiTests
             var bus = new InMemoryBus();
             var agents = new InMemoryPersistentAgents(bus);
             bus.Agents = agents;
-            var rooms = new InMemoryCollaborationRoomService(shareBackend);
             ctx.Provide(IPersistentAgentManager.ServiceName, agents);
             ctx.Provide(IAgentMessageBus.ServiceName, bus);
-            ctx.Provide(ICollaborationRoomService.ServiceName, rooms);
+            CollaborationRoomService? rooms = enableRooms
+                ? new CollaborationRoomService(ctx, collabDirectory: Path.Combine(directory, "collab"))
+                : null;
             ctx.Provide(IExternalChannelRouter.ServiceName, new InMemoryChannelRouter());
             return new MeshTestHarness(directory, ctx, shareControl, shareBackend, agents, bus, rooms, ownership);
         }
@@ -566,6 +689,7 @@ public sealed class MeshHostAndGuiTests
 
         public async ValueTask DisposeAsync()
         {
+            Rooms?.Dispose();
             _ownership.Dispose();
             await ShareControl.DisposeAsync();
         }
@@ -842,184 +966,6 @@ public sealed class MeshHostAndGuiTests
         private sealed class SubscriptionHandle(Action dispose) : IDisposable
         {
             public void Dispose() => dispose();
-        }
-    }
-
-    internal sealed class InMemoryCollaborationRoomService(IHostShareRoomSpaceAuthority? spaceAuthority = null) : ICollaborationRoomService
-    {
-        private readonly Lock _gate = new();
-        private readonly Dictionary<RoomId, CollaborationRoom> _rooms = new();
-        private readonly Dictionary<RoomId, List<RoomMessage>> _messages = new();
-
-        public event Action<RoomId>? RoomChanged;
-
-        public Task<CollaborationRoom> CreateRoomAsync(
-            string name,
-            MessagePrincipal owner,
-            RoomPolicy? policy = null,
-            string? spaceId = null,
-            CancellationToken cancellationToken = default)
-        {
-            if (spaceId is not null && spaceAuthority is not null && !spaceAuthority.IsSpaceKnown(spaceId))
-                throw new KeyNotFoundException($"unknown HostShare space: {spaceId}");
-            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            var id = RoomId.New();
-            var room = new CollaborationRoom(
-                id, name, owner.Id, policy ?? new RoomPolicy(),
-                [new RoomParticipant(owner.Id, owner.Kind, owner.DisplayName ?? owner.Id, RoomRole.Owner, now)],
-                now, now, spaceId);
-            lock (_gate)
-            {
-                _rooms[id] = room;
-                _messages[id] = [];
-            }
-            RoomChanged?.Invoke(id);
-            return Task.FromResult(room);
-        }
-
-        public CollaborationRoom? GetRoom(RoomId roomId)
-        {
-            lock (_gate)
-                return _rooms.GetValueOrDefault(roomId);
-        }
-
-        public IReadOnlyList<CollaborationRoom> ListAllRooms()
-        {
-            lock (_gate)
-                return [.. _rooms.Values];
-        }
-
-        public IReadOnlyList<CollaborationRoom> ListRoomsFor(string principalId)
-        {
-            if (string.IsNullOrWhiteSpace(principalId))
-                return [];
-            return [.. ListAllRooms().Where(room => CanPerform(room.Id, principalId, RoomActions.Read))];
-        }
-
-        public Task<CollaborationRoom> AddAgentAsync(RoomId roomId, MessagePrincipal actor, AgentId agentId, string? displayName = null, CancellationToken cancellationToken = default)
-        {
-            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            CollaborationRoom updated;
-            lock (_gate)
-            {
-                if (!_rooms.TryGetValue(roomId, out var room))
-                    throw new KeyNotFoundException($"unknown room: {roomId.Value}");
-                var participants = room.Participants.Where(item => item.AgentId != agentId).ToList();
-                participants.Add(new RoomParticipant(agentId.Value, PrincipalKind.Agent, displayName ?? agentId.Value, RoomRole.AgentParticipant, now, AgentId: agentId));
-                updated = room with { Participants = participants, UpdatedAt = now };
-                _rooms[roomId] = updated;
-            }
-            RoomChanged?.Invoke(roomId);
-            return Task.FromResult(updated);
-        }
-
-        public Task<CollaborationRoom> SetParticipantRoleAsync(
-            RoomId roomId,
-            MessagePrincipal actor,
-            MessagePrincipal member,
-            RoomRole role,
-            CancellationToken cancellationToken = default)
-        {
-            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            CollaborationRoom updated;
-            lock (_gate)
-            {
-                if (!_rooms.TryGetValue(roomId, out var room))
-                    throw new KeyNotFoundException($"unknown room: {roomId.Value}");
-                if (room.SpaceId is { } sid && spaceAuthority is not null && spaceAuthority.ResolveSpaceMember(sid, member.Id) is null)
-                    throw new UnauthorizedAccessException($"principal {member.Id} is not an authorized member of space {sid}");
-                var participants = room.Participants.Where(item => !string.Equals(item.PrincipalId, member.Id, StringComparison.Ordinal)).ToList();
-                AgentId? memberAgentId = member.Kind == PrincipalKind.Agent ? AgentId.Create(member.Id) : null;
-                participants.Add(new RoomParticipant(member.Id, member.Kind, member.DisplayName ?? member.Id, role, now, AgentId: memberAgentId));
-                updated = room with { Participants = participants, UpdatedAt = now };
-                _rooms[roomId] = updated;
-            }
-            RoomChanged?.Invoke(roomId);
-            return Task.FromResult(updated);
-        }
-
-        public Task<RoomParticipantRemovalResult> RemoveParticipantAsync(RoomId roomId, MessagePrincipal actor, string principalId, CancellationToken cancellationToken = default)
-        {
-            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            var removed = false;
-            int remaining;
-            lock (_gate)
-            {
-                if (!_rooms.TryGetValue(roomId, out var room))
-                    throw new KeyNotFoundException($"unknown room: {roomId.Value}");
-                var participants = room.Participants.Where(item => !string.Equals(item.PrincipalId, principalId, StringComparison.Ordinal)).ToList();
-                removed = participants.Count != room.Participants.Count;
-                remaining = participants.Count;
-                if (removed)
-                    _rooms[roomId] = room with { Participants = participants, UpdatedAt = now };
-            }
-            if (removed)
-                RoomChanged?.Invoke(roomId);
-            return Task.FromResult(new RoomParticipantRemovalResult(removed, RemainingParticipantCount: remaining));
-        }
-
-        public Task<RoomPostResult> PostMessageAsync(RoomId roomId, MessagePrincipal sender, string body, AgentId? targetAgentId = null, string? replyToMessageId = null, CancellationToken cancellationToken = default, MessageTrustLevel? callerTrust = null)
-        {
-            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            RoomMessage message;
-            lock (_gate)
-            {
-                if (!_rooms.ContainsKey(roomId))
-                    throw new KeyNotFoundException($"unknown room: {roomId.Value}");
-                var list = _messages[roomId];
-                var nextSeq = list.Count == 0 ? 1 : list[^1].Seq + 1;
-                message = new RoomMessage($"msg-{Guid.NewGuid():N}", roomId, nextSeq, sender.Id, sender.Kind, sender.DisplayName ?? sender.Id, body, now, targetAgentId, replyToMessageId);
-                list.Add(message);
-            }
-            RoomChanged?.Invoke(roomId);
-            return Task.FromResult(new RoomPostResult(message));
-        }
-
-        public IReadOnlyList<RoomMessage> ReadMessagesFor(RoomId roomId, string principalId, long afterSeq = 0, int limit = 100)
-        {
-            if (!CanPerform(roomId, principalId, RoomActions.Read))
-                return [];
-            lock (_gate)
-            {
-                if (!_messages.TryGetValue(roomId, out var list))
-                    return [];
-                return [.. list.Where(item => item.Seq > afterSeq).OrderBy(item => item.Seq).Take(Math.Max(0, limit))];
-            }
-        }
-
-        public bool CanPerform(RoomId roomId, string principalId, string action)
-        {
-            lock (_gate)
-            {
-                if (!_rooms.TryGetValue(roomId, out var room))
-                    return false;
-                HostShareRoomMember? spaceMember = null;
-                if (room.SpaceId is { } sid && spaceAuthority is not null)
-                {
-                    spaceMember = spaceAuthority.ResolveSpaceMember(sid, principalId);
-                    if (!string.Equals(room.OwnerPrincipalId, principalId, StringComparison.Ordinal)
-                        && (spaceMember is null || (spaceMember.ExpiresAtUtc is { } exp && exp <= DateTimeOffset.UtcNow)))
-                    {
-                        return false;
-                    }
-                }
-                var participant = room.Participants.FirstOrDefault(item => string.Equals(item.PrincipalId, principalId, StringComparison.Ordinal));
-                var role = participant?.Role ?? (string.Equals(room.OwnerPrincipalId, principalId, StringComparison.Ordinal)
-                    ? RoomRole.Owner
-                    : spaceMember is not null
-                        ? (spaceMember.CanControlAgent ? RoomRole.Collaborator : RoomRole.Observer)
-                        : (RoomRole?)null);
-                if (role is null)
-                    return false;
-                return action switch
-                {
-                    RoomActions.Read => true,
-                    RoomActions.Post or RoomActions.PromptAgent => role.Value is RoomRole.Owner or RoomRole.Approver or RoomRole.Collaborator or RoomRole.AgentParticipant,
-                    RoomActions.Approve => role.Value is RoomRole.Owner or RoomRole.Approver || (role.Value == RoomRole.Collaborator && room.Policy.AllowCollaboratorApprovals),
-                    RoomActions.ManageMembers => role.Value == RoomRole.Owner,
-                    _ => role.Value == RoomRole.Owner,
-                };
-            }
         }
     }
 
