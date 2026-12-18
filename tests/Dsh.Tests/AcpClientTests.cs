@@ -22,37 +22,67 @@ public sealed class AcpClientTests
 {
     private static readonly string[] SseTextOnly =
     [
-        """data: {"choices":[{"delta":{"role":"assistant","content":null,"reasoning_content":""}}]}""",
+        "event: message_start",
+        """data: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":0}}}""",
         "",
-        """data: {"choices":[{"delta":{"content":"Hello"}}]}""",
+        "event: content_block_start",
+        """data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}""",
         "",
-        """data: {"choices":[{"delta":{"content":" world"}}]}""",
+        "event: content_block_delta",
+        """data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}""",
         "",
-        """data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}""",
+        "event: content_block_delta",
+        """data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" world"}}""",
         "",
-        "data: [DONE]",
+        "event: content_block_stop",
+        """data: {"type":"content_block_stop","index":0}""",
+        "",
+        "event: message_delta",
+        """data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}""",
+        "",
+        "event: message_stop",
+        """data: {"type":"message_stop"}""",
         "",
     ];
 
     private static readonly string[] SseToolCall =
     [
-        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null}}]}",
+        "event: message_start",
+        """data: {"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":0}}}""",
         "",
-        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"{\\\"text\\\":\\\"abc\\\"}\"}}]}}]}",
+        "event: content_block_start",
+        """data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_1","name":"echo","input":{}}}""",
         "",
-        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}",
+        "event: content_block_delta",
+        """data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"text\":\"abc\"}"}}""",
         "",
-        "data: [DONE]",
+        "event: content_block_stop",
+        """data: {"type":"content_block_stop","index":0}""",
+        "",
+        "event: message_delta",
+        """data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}""",
+        "",
+        "event: message_stop",
+        """data: {"type":"message_stop"}""",
         "",
     ];
 
     private static readonly string[] SseDone =
     [
-        """data: {"choices":[{"delta":{"content":"done"}}]}""",
+        "event: message_start",
+        """data: {"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":0}}}""",
         "",
-        """data: {"choices":[{"delta":{},"finish_reason":"stop"}]}""",
+        "event: content_block_start",
+        """data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"done"}}""",
         "",
-        "data: [DONE]",
+        "event: content_block_stop",
+        """data: {"type":"content_block_stop","index":0}""",
+        "",
+        "event: message_delta",
+        """data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}""",
+        "",
+        "event: message_stop",
+        """data: {"type":"message_stop"}""",
         "",
     ];
 
@@ -355,7 +385,7 @@ public sealed class AcpClientTests
             var adapter = new Dsh.Llm.DeepSeek.DeepSeekAdapter("test-provider", new Dsh.Llm.DeepSeek.DeepSeekAdapterOptions
             {
                 Options = () => connection,
-                ResolveCredential = (_, _) => Task.FromResult(new LlmCredential("sk-test", LlmCredentialScheme.Bearer)),
+                ResolveCredential = (_, _) => Task.FromResult(new LlmCredential("sk-test", LlmCredentialScheme.ApiKey)),
                 ResolveUserId = () => "test-user",
             });
             llm.RegisterAdapter(["test-provider"], adapter);

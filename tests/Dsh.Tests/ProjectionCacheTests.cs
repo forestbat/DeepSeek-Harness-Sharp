@@ -419,6 +419,71 @@ public sealed class ProjectionCacheTests
     });
 
     /**
+     * 一回合跑完(实时事件带到 turn/end)就存一次投影缓存, 不必等到下次切会话才让缓存追上历史。
+     *
+     * 判据是"不重新打开会话, 缓存自己前进了": 先让打开时那份落盘, 再往同一个活会话里补一整个回合,
+     * 等缓存覆盖到这个新回合的末尾。
+     */
+    [Fact]
+    public async Task FinishingATurn_SavesTheProjectionCache() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
+        var session = environment.Agent.Session;
+        AppendTranscript(session);
+        var cache = ProjectionCache.ForHome(environment.App.Home.Root);
+        var id = environment.Agent.Id;
+        var first = await environment.OpenChatAsync(id, cache);
+        try
+        {
+            var viewModel = new MainViewModel(environment.App, first);
+            await GuiTestEnvironment.WaitForAsync(viewModel, () => viewModel.LastOpenCost is not null);
+            var opened = await WaitForCacheAsync(cache, id, session.Seq);
+            Assert.NotNull(opened);
+            Assert.Equal(session.Seq, opened.NextSeq);
+
+            Append(session, new TurnStartPayload(2));
+            Append(session, new UserMessagePayload(new UserMessage
+            {
+                Id = MessageFactory.NewId(),
+                Content = [new TextBlock("第二回合")],
+            }));
+            Append(session, new AssistantMessagePayload(2, 1, new AssistantMessage
+            {
+                Id = MessageFactory.NewId(),
+                Content = [new TextBlock("收到")],
+                ModelSource = new ModelMessageSource("deepseek-official", "deepseek-v4-flash"),
+            }, new TokenUsage(10, 5, CacheReadTokens: 0)));
+            Append(session, new TurnEndPayload(2, new TurnEndReason.Completed()));
+            await FlushSessionsAsync(environment);
+
+            await GuiTestEnvironment.WaitForAsync(viewModel.Messages,
+                () => viewModel.Messages.Any(message => message.BodyText.Contains("第二回合", StringComparison.Ordinal)),
+                () => GuiTestEnvironment.DescribeChatState(viewModel));
+            var saved = await WaitForCacheAsync(cache, id, session.Seq);
+            Assert.NotNull(saved);
+            Assert.True(saved.NextSeq > opened.NextSeq, $"cache did not advance after turn end: {opened.NextSeq} -> {saved.NextSeq}");
+            Assert.Equal(session.Seq, saved.NextSeq);
+        }
+        finally
+        {
+            first.Dispose();
+        }
+    });
+
+    /** 等缓存覆盖到 total 条事件为止: 保存是后台任务, 不拿"什么时候写静"当被测行为。 */
+    private static async Task<ProjectionSnapshot?> WaitForCacheAsync(ProjectionCache cache, SessionId id, long total)
+    {
+        for (var attempt = 0; attempt < 200; attempt += 1)
+        {
+            if (cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue, total) is { } saved
+                && saved.NextSeq >= total)
+                return saved;
+            await Task.Delay(25, TestContext.Current.CancellationToken);
+        }
+        return null;
+    }
+
+    /**
      * 正在跑的会话也要能存缓存, 并且恢复出来的界面与整段重放一致。
      *
      * 这是"大会话永远没有缓存"那类缺陷的回归: 以前 `SaveAsync` 见到 `IsBusy` 直接拒写,

@@ -679,6 +679,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
             startsRequestSeries = false;
             var assembler = new BlockAssembler();
             var chunkSeqs = new List<long>();
+            LlmFailure? thrownFailure = null;
             try
             {
                 if (preparedCall is not null)
@@ -694,6 +695,10 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
                     assembler.Push(chunk);
                 }
                 signal.ThrowIfCancellationRequested();
+            }
+            catch (LlmException llm) when (!signal.IsCancellationRequested && preparedCall is not null)
+            {
+                thrownFailure = llm.Failure;
             }
             catch (Exception)
             {
@@ -714,7 +719,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
             }
 
             var finish = assembler.Finish;
-            var failure = FailureOf(finish);
+            var failure = thrownFailure ?? FailureOf(finish);
             if (failure is null && finish is FinishReason.Stop && assembler.Blocks().Count == 0)
                 failure = new LlmFailure(
                     "model returned a completed response with no content",
@@ -726,12 +731,16 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
                     () => new ValueTask<object?>()) as RequestErrorAction;
                 signal.ThrowIfCancellationRequested();
                 if (action is RequestErrorAction.Retry)
+                {
+                    Session.Append(new AssistantAttemptPayload(turn, step, assembler.Usage, failure.Code));
                     continue;
+                }
                 // waterfall 没有接管时, 按适配器声明的重试策略重试中断/瞬时失败; 中断绝不静默当作完成。
                 if (preparedCall.RetryPolicy is ResolvedRetryPolicy.Normal policy
                     && policy.RetryableCodes.Contains(failure.Code)
                     && attempts < policy.MaxRetries)
                 {
+                    Session.Append(new AssistantAttemptPayload(turn, step, assembler.Usage, failure.Code));
                     var delay = policy.Delay(attempts, failure.ProviderRetryAfterMs);
                     attempts++;
                     Dispatch.Emit(new AgentStreamInterruptedNotification(
@@ -745,7 +754,11 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
                     await Task.Delay(delay, signal);
                     continue;
                 }
-                PersistInterrupted(turn, step, request, assembler, chunkSeqs);
+                // Refusal attempts retain metered billing in assistant/attempt and never write assistant/message into surface history.
+                if (failure.Code == LlmFailureCodes.ContentRefused)
+                    Session.Append(new AssistantAttemptPayload(turn, step, assembler.Usage, failure.Code));
+                else
+                    PersistInterrupted(turn, step, request, assembler, chunkSeqs);
                 throw new LlmException(new LlmFailure(
                     attempts == 0
                         ? failure.Message
@@ -863,7 +876,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
             return false;
         try
         {
-            return llm.ResolveModelInfo(provider, model).SystemPromptUpdate == SystemPromptUpdateModes.InHistory;
+            return llm.ResolveModelInfo(provider, model, Id.Value).SystemPromptUpdate == SystemPromptUpdateModes.InHistory;
         }
         catch (LlmException)
         {
@@ -1236,16 +1249,22 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
     {
         try
         {
-            var parsed = string.IsNullOrEmpty(raw)
-                ? JsonDocument.Parse("{}").RootElement
-                : JsonDocument.Parse(raw).RootElement;
-            return parsed.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined
-                ? JsonDocument.Parse("{}").RootElement
-                : parsed;
+            using var doc = string.IsNullOrWhiteSpace(raw)
+                ? JsonDocument.Parse("{}")
+                : JsonDocument.Parse(raw);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                ? doc.RootElement.Clone()
+                : EmptyJsonObject();
         }
         catch (JsonException)
         {
-            return DshJson.ToElement(raw);
+            return EmptyJsonObject();
         }
+    }
+
+    private static JsonElement EmptyJsonObject()
+    {
+        using var empty = JsonDocument.Parse("{}");
+        return empty.RootElement.Clone();
     }
 }

@@ -94,6 +94,6 @@ public sealed class Plugin(string packageName) : IDshPlugin
 - `workbench.RegisterPage(id, label, factory, icon)`：向左侧工作台导航栏添加或原地替换自定义页面（`factory` 可直接返回 Avalonia `Control`，或返回配合 `RegisterDataTemplate` 渲染的视图模型）。`machines` 保留给内置「机器」页。
 - `workbench.RegisterToolbarItem(id, factory)`：向主窗口顶栏操作区注册按钮或控件。
 - `workbench.RegisterChatHeaderItem(id, factory)`、`RegisterChatBanner(id, factory)`、`RegisterStatusItem(id, factory)`：向当前会话顶栏、横幅区或底部状态栏注册局部控件。
-- `workbench.RegisterSettingsPanel(id, title, factory)` 与 `RegisterDataTemplate(template)`：向「设置 → 插件与 MCP」挂载自定义配置卡片，或动态注册窗口级数据模板。
+- `workbench.RegisterSettingsPanel(id, title, factory)` 与 `RegisterDataTemplate(template)`：向「插件市场」挂载自定义配置卡片，或动态注册窗口级数据模板。
 
 上述注册方法均返回 `IDisposable`；将其随插件 `Apply` 返回值一并释放，即可在禁用、移除或热重载时自动摘除界面节点并回收可卸载 `PluginLoadContext`。启用沙箱（`sandbox.enabled: true`）时，访问 `GuiWorkbench` 的外部插件须在 `settings.yaml` 中配置 `execution: host`。

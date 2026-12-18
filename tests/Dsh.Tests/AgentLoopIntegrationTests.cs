@@ -22,17 +22,74 @@ public class AgentLoopIntegrationTests
 
     private static readonly string[] SseTextOnly =
     [
-        """data: {"choices":[{"delta":{"role":"assistant","content":null,"reasoning_content":""}}]}""",
+        "event: message_start",
+        """data: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":0}}}""",
         "",
-        """data: {"choices":[{"delta":{"content":"Hello"}}]}""",
+        "event: content_block_start",
+        """data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}""",
         "",
-        """data: {"choices":[{"delta":{"content":" world"}}]}""",
+        "event: content_block_delta",
+        """data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}""",
         "",
-        """data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}""",
+        "event: content_block_delta",
+        """data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" world"}}""",
         "",
-        "data: [DONE]",
+        "event: content_block_stop",
+        """data: {"type":"content_block_stop","index":0}""",
+        "",
+        "event: message_delta",
+        """data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}""",
+        "",
+        "event: message_stop",
+        """data: {"type":"message_stop"}""",
         "",
     ];
+
+    private static readonly string[] SseDone =
+    [
+        "event: message_start",
+        """data: {"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":0}}}""",
+        "",
+        "event: content_block_start",
+        """data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"done"}}""",
+        "",
+        "event: content_block_stop",
+        """data: {"type":"content_block_stop","index":0}""",
+        "",
+        "event: message_delta",
+        """data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}""",
+        "",
+        "event: message_stop",
+        """data: {"type":"message_stop"}""",
+        "",
+    ];
+
+    private static string[] ToolUseSse(params (string Id, string Name, string InputJson)[] calls)
+    {
+        var lines = new List<string>
+        {
+            "event: message_start",
+            """data: {"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":0}}}""",
+            "",
+        };
+        for (var index = 0; index < calls.Length; index++)
+        {
+            var (id, name, inputJson) = calls[index];
+            lines.Add("event: content_block_start");
+            lines.Add($$$"""data: {"type":"content_block_start","index":{{{index}}},"content_block":{"type":"tool_use","id":{{{System.Text.Json.JsonSerializer.Serialize(id)}}},"name":{{{System.Text.Json.JsonSerializer.Serialize(name)}}},"input":{{{inputJson}}} }}""");
+            lines.Add("");
+            lines.Add("event: content_block_stop");
+            lines.Add($$"""data: {"type":"content_block_stop","index":{{index}}}""");
+            lines.Add("");
+        }
+        lines.Add("event: message_delta");
+        lines.Add("""data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}""");
+        lines.Add("");
+        lines.Add("event: message_stop");
+        lines.Add("""data: {"type":"message_stop"}""");
+        lines.Add("");
+        return [.. lines];
+    }
 
     private sealed class MockDeepSeekServer : IAsyncDisposable
     {
@@ -122,7 +179,7 @@ public class AgentLoopIntegrationTests
             var adapter = new Dsh.Llm.DeepSeek.DeepSeekAdapter("test-provider", new Dsh.Llm.DeepSeek.DeepSeekAdapterOptions
             {
                 Options = () => connection,
-                ResolveCredential = (_, _) => Task.FromResult(new LlmCredential("sk-test", LlmCredentialScheme.Bearer)),
+                ResolveCredential = (_, _) => Task.FromResult(new LlmCredential("sk-test", LlmCredentialScheme.ApiKey)),
                 ResolveUserId = () => "test-user",
             });
             llm.RegisterAdapter(["test-provider"], adapter);
@@ -185,29 +242,9 @@ public class AgentLoopIntegrationTests
         await using var server = await MockDeepSeekServer.StartAsync(_ =>
         {
             scriptCalls++;
-            if (scriptCalls == 1)
-            {
-                return
-                [
-                    "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null}}]}",
-                    "",
-                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"{\\\"text\\\":\\\"abc\\\"}\"}}]}}]}",
-                    "",
-                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}",
-                    "",
-                    "data: [DONE]",
-                    "",
-                ];
-            }
-            return
-            [
-                """data: {"choices":[{"delta":{"content":"done"}}]}""",
-                "",
-                """data: {"choices":[{"delta":{},"finish_reason":"stop"}]}""",
-                "",
-                "data: [DONE]",
-                "",
-            ];
+            return scriptCalls == 1
+                ? ToolUseSse(("call_1", "echo", """{"text":"abc"}"""))
+                : SseDone;
         });
         using var fixture = new HarnessFixture(server.BaseUrl);
         fixture.Tools.Register(new ToolDefinition
@@ -255,28 +292,11 @@ public class AgentLoopIntegrationTests
         {
             scriptCalls++;
             if (scriptCalls > 1)
-            {
-                return
-                [
-                    """data: {"choices":[{"delta":{"content":"done"}}]}""",
-                    "",
-                    """data: {"choices":[{"delta":{},"finish_reason":"stop"}]}""",
-                    "",
-                    "data: [DONE]",
-                    "",
-                ];
-            }
-            var calls = Enumerable.Range(0, 3).Select(index =>
-                $$$"""{"index":{{{index}}},"id":"call_{{{index}}}","type":"function","function":{"name":"probe","arguments":"{}"}}""");
-            return
-            [
-                $$$"""data: {"choices":[{"delta":{"role":"assistant","content":null,"tool_calls":[{{{string.Join(",", calls)}}}]}}]}""",
-                "",
-                """data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}""",
-                "",
-                "data: [DONE]",
-                "",
-            ];
+                return SseDone;
+            return ToolUseSse(
+                ("call_0", "probe", "{}"),
+                ("call_1", "probe", "{}"),
+                ("call_2", "probe", "{}"));
         });
         using var fixture = new HarnessFixture(server.BaseUrl, loopConfig: new AgentLoopConfig { MaxParallelToolCalls = 1 });
         var running = 0;
@@ -325,28 +345,11 @@ public class AgentLoopIntegrationTests
         {
             scriptCalls++;
             if (scriptCalls > 1)
-            {
-                return
-                [
-                    """data: {"choices":[{"delta":{"content":"done"}}]}""",
-                    "",
-                    """data: {"choices":[{"delta":{},"finish_reason":"stop"}]}""",
-                    "",
-                    "data: [DONE]",
-                    "",
-                ];
-            }
-            var calls = Enumerable.Range(0, 3).Select(index =>
-                $$$"""{"index":{{{index}}},"id":"call_{{{index}}}","type":"function","function":{"name":"probe","arguments":"{\"index\":{{{index}}}}"}}""");
-            return
-            [
-                $$$"""data: {"choices":[{"delta":{"role":"assistant","content":null,"tool_calls":[{{{string.Join(",", calls)}}}]}}]}""",
-                "",
-                """data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}""",
-                "",
-                "data: [DONE]",
-                "",
-            ];
+                return SseDone;
+            return ToolUseSse(
+                ("call_0", "probe", """{"index":0}"""),
+                ("call_1", "probe", """{"index":1}"""),
+                ("call_2", "probe", """{"index":2}"""));
         });
         using var fixture = new HarnessFixture(server.BaseUrl);
         var completed = new System.Collections.Concurrent.ConcurrentBag<int>();
@@ -395,15 +398,7 @@ public class AgentLoopIntegrationTests
     [Fact]
     public async Task CancelledTurn_RecordsWhoCancelledIt()
     {
-        await using var server = await MockDeepSeekServer.StartAsync(_ =>
-        [
-            """data: {"choices":[{"delta":{"role":"assistant","content":null,"tool_calls":[{"index":0,"id":"call_block","type":"function","function":{"name":"block","arguments":"{}"}}]}}]}""",
-            "",
-            """data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}""",
-            "",
-            "data: [DONE]",
-            "",
-        ]);
+        await using var server = await MockDeepSeekServer.StartAsync(_ => ToolUseSse(("call_block", "block", "{}")));
         using var fixture = new HarnessFixture(server.BaseUrl);
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -459,17 +454,7 @@ public class AgentLoopIntegrationTests
             lock (requests)
                 requests.Add(body);
             if (Interlocked.Increment(ref firstRequest) == 1)
-            {
-                return
-                [
-                    """data: {"choices":[{"delta":{"role":"assistant","content":null,"tool_calls":[{"index":0,"id":"call_block","type":"function","function":{"name":"block","arguments":"{}"}}]}}]}""",
-                    "",
-                    """data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}""",
-                    "",
-                    "data: [DONE]",
-                    "",
-                ];
-            }
+                return ToolUseSse(("call_block", "block", "{}"));
             return SseTextOnly;
         });
         using var fixture = new HarnessFixture(server.BaseUrl);
@@ -560,10 +545,16 @@ public class AgentLoopIntegrationTests
         await using var server = await MockDeepSeekServer.StartAsync(_ =>
         {
             calls++;
-            // 有内容但流尾缺 [DONE]/finish_reason: 供应商中途断开。
             return
             [
-                """data: {"choices":[{"delta":{"content":"partial"}}]}""",
+                "event: message_start",
+                """data: {"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":0}}}""",
+                "",
+                "event: content_block_start",
+                """data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}""",
+                "",
+                "event: content_block_delta",
+                """data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}""",
                 "",
             ];
         });
@@ -616,8 +607,13 @@ public class AgentLoopIntegrationTests
         Assert.Equal(2, systems.Count);
         Assert.DoesNotContain("persona v2", Assert.IsType<TextBlock>(systems[0].Content[0]).Text);
         Assert.Contains("persona v2", Assert.IsType<TextBlock>(systems[^1].Content[0]).Text);
-        var systemCount = server.LastRequestBody!.Split("\"role\":\"system\"").Length - 1;
-        Assert.Equal(2, systemCount);
+        using var bodyDoc = System.Text.Json.JsonDocument.Parse(server.LastRequestBody!);
+        Assert.DoesNotContain("persona v2", bodyDoc.RootElement.GetProperty("system").GetString());
+        var wireSystemUpdates = bodyDoc.RootElement.GetProperty("messages").EnumerateArray()
+            .Where(message => message.GetProperty("role").GetString() == "system")
+            .ToList();
+        Assert.Single(wireSystemUpdates);
+        Assert.Contains("persona v2", wireSystemUpdates[0].GetProperty("content")[0].GetProperty("text").GetString());
     }
 
     /**
@@ -651,6 +647,34 @@ public class AgentLoopIntegrationTests
         Assert.Contains("Runtime marker: bravo", server.LastRequestBody);
     }
 
+    /** 动态提示附在注入消息上后, 下一步快照没变就不该把整份快照重新注入。 */
+    [Fact]
+    public async Task RuntimeContext_UnchangedAfterReminder_IsNotInjectedAgain()
+    {
+        await using var server = await MockDeepSeekServer.StartAsync(_ => SseTextOnly);
+        using var fixture = new HarnessFixture(server.BaseUrl);
+        var prompt = fixture.Ctx.Get<SystemPrompt>(SystemPrompt.ServiceName)!;
+        using var dynamicSection = prompt.Section(new PromptSection("test:dynamic", _ => "dynamic v1", Dynamic: true));
+        using var context = prompt.Context(new PromptContext("test:runtime", _ => "Runtime marker: alpha."));
+        var handle = await fixture.Agents.Create(new CreateAgentOptions(
+            SessionId.Create("session-runtime-context-reminder"),
+            null,
+            new AgentOptions("test-provider", "test-model")), TestContext.Current.CancellationToken);
+        var agent = (AgentLoopAgent)handle.Agent;
+
+        agent.Followup(MessageFactory.CreateUserText("hi"));
+        await agent.WhenIdle();
+        agent.Followup(MessageFactory.CreateUserText("again"));
+        await agent.WhenIdle();
+
+        var injections = agent.Session.SnapshotEvents()
+            .Select(sessionEvent => sessionEvent.Data)
+            .OfType<UserMessagePayload>()
+            .Where(payload => payload.Message.Source is PluginMessageSource { Plugin: RuntimeContextProjection.Source, Form: ContextForms.Snapshot })
+            .ToList();
+        Assert.Single(injections);
+    }
+
     [Fact]
     public async Task ReadImage_ToolResultImage_ReachesTheNextRequest()
     {
@@ -660,10 +684,15 @@ public class AgentLoopIntegrationTests
         Assert.False(toolResult.Message.Block.IsError);
         using var body = System.Text.Json.JsonDocument.Parse(requests[1]);
         var messages = body.RootElement.GetProperty("messages").EnumerateArray().ToList();
-        Assert.Equal(["tool", "user"], messages[^2..].Select(message => message.GetProperty("role").GetString()));
-        Assert.Contains("<type>image</type>", messages[^2].GetProperty("content").GetString());
-        var image = messages[^1].GetProperty("content").EnumerateArray().Single(part => part.GetProperty("type").GetString() == "image_url");
-        Assert.Equal($"data:image/png;base64,{Convert.ToBase64String(png)}", image.GetProperty("image_url").GetProperty("url").GetString());
+        Assert.Equal("user", messages[^1].GetProperty("role").GetString());
+        var resultBlock = messages[^1].GetProperty("content").EnumerateArray()
+            .Single(part => part.GetProperty("type").GetString() == "tool_result");
+        Assert.Equal("call_1", resultBlock.GetProperty("tool_use_id").GetString());
+        var image = resultBlock.GetProperty("content").EnumerateArray()
+            .Single(part => part.GetProperty("type").GetString() == "image");
+        Assert.Equal("base64", image.GetProperty("source").GetProperty("type").GetString());
+        Assert.Equal("image/png", image.GetProperty("source").GetProperty("media_type").GetString());
+        Assert.Equal(Convert.ToBase64String(png), image.GetProperty("source").GetProperty("data").GetString());
     }
 
     [Fact]
@@ -674,7 +703,7 @@ public class AgentLoopIntegrationTests
         var toolResult = agent.Session.SnapshotEvents().Select(e => e.Data).OfType<ToolResultPayload>().Single();
         Assert.True(toolResult.Message.Block.IsError);
         Assert.Contains("does not accept image input", MessageText.Flatten(toolResult.Message.Block.Content));
-        Assert.DoesNotContain("image_url", requests[1]);
+        Assert.DoesNotContain("\"base64\"", requests[1]);
     }
 
     [Fact]
@@ -685,15 +714,7 @@ public class AgentLoopIntegrationTests
         {
             requests.Add(body);
             return requests.Count == 1
-                ?
-                [
-                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_mcp_resource\",\"arguments\":\"{\\\"server\\\":\\\"res\\\",\\\"uri\\\":\\\"docs://large\\\"}\"}}]}}]}",
-                    "",
-                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}",
-                    "",
-                    "data: [DONE]",
-                    "",
-                ]
+                ? ToolUseSse(("call_1", "read_mcp_resource", """{"server":"res","uri":"docs://large"}"""))
                 : SseTextOnly;
         });
         using var fixture = new HarnessFixture(server.BaseUrl);
@@ -751,7 +772,7 @@ public class AgentLoopIntegrationTests
             .SelectMany(result => result.Content)
             .OfType<ImageBlock>()
             .Single();
-        Assert.DoesNotContain("image_url", requests[2]);
+        Assert.DoesNotContain("\"base64\"", requests[2]);
         Assert.Contains(TextOnlyImages.OmittedText(persisted.Attachment), requests[2]);
     }
 
@@ -764,24 +785,8 @@ public class AgentLoopIntegrationTests
         {
             requests.Add(body);
             return requests.Count == 1
-                ?
-                [
-                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_image\",\"arguments\":\"{\\\"file_path\\\":\\\"shot.png\\\"}\"}}]}}]}",
-                    "",
-                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}",
-                    "",
-                    "data: [DONE]",
-                    "",
-                ]
-                :
-                [
-                    """data: {"choices":[{"delta":{"content":"done"}}]}""",
-                    "",
-                    """data: {"choices":[{"delta":{},"finish_reason":"stop"}]}""",
-                    "",
-                    "data: [DONE]",
-                    "",
-                ];
+                ? ToolUseSse(("call_1", "read_image", """{"file_path":"shot.png"}"""))
+                : SseDone;
         });
         using var fixture = new HarnessFixture(server.BaseUrl, inputModalities: inputModalities);
         var directory = Path.Combine(Path.GetTempPath(), $"dsh-read-image-{Guid.NewGuid():N}");

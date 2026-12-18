@@ -117,26 +117,31 @@ public sealed class AttachmentTests : IDisposable
         var content = node["content"]!.AsArray();
 
         Assert.Equal("text", content[0]!["type"]!.GetValue<string>());
-        Assert.Equal("image_url", content[1]!["type"]!.GetValue<string>());
-        Assert.StartsWith("data:image/png;base64,", content[1]!["image_url"]!["url"]!.GetValue<string>());
+        Assert.Equal("image", content[1]!["type"]!.GetValue<string>());
+        Assert.Equal("base64", content[1]!["source"]!["type"]!.GetValue<string>());
+        Assert.Equal("image/png", content[1]!["source"]!["media_type"]!.GetValue<string>());
+        Assert.Equal(Convert.ToBase64String(bytes), content[1]!["source"]!["data"]!.GetValue<string>());
     }
 
     [Fact]
-    public void DeepSeek_RelaysToolResultImagesAfterTheToolMessage()
+    public void DeepSeek_SerializesToolResultImagesInline()
     {
         var bytes = PngBytes();
         var reference = _store.Put(bytes, "image/png", 1, 1);
-        var options = ToolResultImageOptions("deepseek-v4-flash-vision-exp", reference, bytes);
+        var options = ToolResultImageOptions("deepseek-flash", reference, bytes);
 
         var wire = WireSerialize.SerializeMessages(options)
             .Select(message => JsonNode.Parse(JsonSerializer.Serialize(message, DeepSeekWireJsonContext.Default.WireMessage))!)
             .ToList();
 
-        Assert.Equal(["user", "assistant", "tool", "tool", "user"], wire.Select(message => message["role"]!.GetValue<string>()));
-        Assert.Equal("envelope", wire[2]["content"]!.GetValue<string>());
-        var relayed = wire[4]["content"]!.AsArray();
-        Assert.Contains("call_1", relayed[0]!["text"]!.GetValue<string>());
-        Assert.Equal(AttachmentResolution.DataUrl(options, reference), relayed[1]!["image_url"]!["url"]!.GetValue<string>());
+        Assert.Equal(["user", "assistant", "user"], wire.Select(message => message["role"]!.GetValue<string>()));
+        var results = wire[2]["content"]!.AsArray();
+        Assert.Equal("tool_result", results[0]!["type"]!.GetValue<string>());
+        Assert.Equal("call_1", results[0]!["tool_use_id"]!.GetValue<string>());
+        var inner = results[0]!["content"]!.AsArray();
+        Assert.Equal("envelope", inner[0]!["text"]!.GetValue<string>());
+        Assert.Equal("image", inner[1]!["type"]!.GetValue<string>());
+        Assert.Equal(Convert.ToBase64String(bytes), inner[1]!["source"]!["data"]!.GetValue<string>());
     }
 
     [Fact]
@@ -150,7 +155,7 @@ public sealed class AttachmentTests : IDisposable
         {
         }
 
-        Assert.Contains("image_url", handler.Body);
+        Assert.Contains("\"base64\"", handler.Body);
     }
 
     [Fact]
@@ -193,7 +198,7 @@ public sealed class AttachmentTests : IDisposable
             chunks.Add(chunk);
 
         Assert.DoesNotContain(chunks, chunk => chunk is StreamChunk.Finish { Reason: FinishReason.Error });
-        Assert.DoesNotContain("image_url", handler.Body);
+        Assert.DoesNotContain("\"base64\"", handler.Body);
         Assert.Contains(TextOnlyImages.OmittedText(reference), handler.Body);
         Assert.IsType<ImageBlock>(options.Messages[0].Content[1]);
     }
@@ -235,7 +240,7 @@ public sealed class AttachmentTests : IDisposable
         {
         }
 
-        Assert.Contains("image_url", handler.Body);
+        Assert.Contains("\"base64\"", handler.Body);
         Assert.DoesNotContain(TextOnlyImages.OmittedText(reference), handler.Body);
     }
 
@@ -280,7 +285,7 @@ public sealed class AttachmentTests : IDisposable
         return new DeepSeekAdapter("deepseek-official", new DeepSeekAdapterOptions
         {
             Options = () => connection,
-            ResolveCredential = (_, _) => Task.FromResult(new LlmCredential("sk-test", LlmCredentialScheme.Bearer)),
+            ResolveCredential = (_, _) => Task.FromResult(new LlmCredential("sk-test", LlmCredentialScheme.ApiKey)),
             ResolveUserId = () => "test-user",
             HttpClient = new HttpClient(handler),
         });
@@ -289,11 +294,20 @@ public sealed class AttachmentTests : IDisposable
     private sealed class DeepSeekCapture : HttpMessageHandler
     {
         private const string Sse = """
-            data: {"choices":[{"delta":{"content":"ok"}}]}
+            event: message_start
+            data: {"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":0}}}
 
-            data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
+            event: content_block_start
+            data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ok"}}
 
-            data: [DONE]
+            event: content_block_stop
+            data: {"type":"content_block_stop","index":0}
+
+            event: message_delta
+            data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}
+
+            event: message_stop
+            data: {"type":"message_stop"}
 
             """;
 

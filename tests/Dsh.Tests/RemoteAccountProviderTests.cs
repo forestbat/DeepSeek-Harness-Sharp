@@ -5,6 +5,7 @@ using Dsh.Agent;
 using Dsh.Boot;
 using Dsh.Core;
 using Dsh.Host;
+using Dsh.Interaction;
 using Dsh.Llm;
 using Dsh.RemoteHost;
 using Dsh.Runtime;
@@ -22,13 +23,20 @@ public sealed class RemoteAccountProviderTests
 
     private static readonly string[] ChatSse =
     [
-        """data: {"choices":[{"delta":{"role":"assistant","content":null,"reasoning_content":""}}]}""",
+        "event: message_start",
+        """data: {"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":0}}}""",
         "",
-        """data: {"choices":[{"delta":{"content":"hi"}}]}""",
+        "event: content_block_start",
+        """data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"hi"}}""",
         "",
-        """data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}""",
+        "event: content_block_stop",
+        """data: {"type":"content_block_stop","index":0}""",
         "",
-        "data: [DONE]",
+        "event: message_delta",
+        """data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}""",
+        "",
+        "event: message_stop",
+        """data: {"type":"message_stop"}""",
         "",
     ];
 
@@ -122,6 +130,57 @@ public sealed class RemoteAccountProviderTests
         public ValueTask DisposeAsync() => _application.DisposeAsync();
     }
 
+    /**
+     * 会话里的命令(/reasoning 等)必须按会话解析 provider: 客户端带来的账号 provider 只在会话适配器里,
+     * 宿主全局表里没有它 —— 不带会话查就会报 no adapter registered for provider。
+     */
+    [Fact]
+    public async Task AccountProvider_CommandsResolveTheSessionsForwardedProvider()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var root = TempTree.CreateDirectory("remote-account-command");
+        var home = HarnessHome.Resolve(root);
+        await using var endpoint = await StubEndpoint.StartAsync();
+        try
+        {
+            await File.WriteAllTextAsync(home.SettingsFile, $$"""
+                logging:
+                  file: false
+                providers:
+                  {{AccountProvider}}:
+                    type: deepseek
+                    options:
+                      baseUrl: {{endpoint.BaseUrl}}
+                    models:
+                      {{Model}}: {}
+                """, cancellationToken);
+            using var app = await HarnessComposer.Compose(
+                new HarnessOptions(home, Cwd: root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+            await using var backend = await HarnessRemoteHostBackend.CreateAsync(app, cancellationToken);
+
+            var route = new RemoteModelRoute(AccountProvider, Model,
+                Metadata: new RemoteModelMetadata(ReasoningEfforts: ["low", "high"], DefaultReasoningEffort: "high"));
+            var spec = new RemoteProviderSpec(AccountProvider, "deepseek", endpoint.BaseUrl, AuthToken: "account-token-abc");
+            var created = await backend.Session.CreateSessionAsync(root, route, spec, cancellationToken);
+            var agent = app.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!.Get(SessionId.Create(created.Id))!;
+            var commands = app.Ctx.Get<CommandsService>(CommandsService.ServiceName)!;
+
+            var execution = await commands.Execute(agent, "/reasoning low", cancellationToken);
+
+            var success = Assert.IsType<CommandResult.Success>(execution!.Result);
+            Assert.Equal($"reasoning effort set to low for {AccountProvider}/{Model}", success.Text);
+            Assert.Equal("low", agent.Session.RequestHeader()!.Config.ReasoningEffort?.Value);
+            // 宿主进程级表里确实没有这条 provider(证明解析走的是会话级绑定, 不是被全局兜底蒙混过关)。
+            var llm = app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!;
+            Assert.Throws<LlmException>(() => llm.ResolveModelInfo(AccountProvider, Model));
+            Assert.Contains(llm.ProvidersFor(created.Id), provider => provider.Id == AccountProvider);
+        }
+        finally
+        {
+            TempTree.Delete(root);
+        }
+    }
+
     [Fact]
     public async Task AccountProvider_WithoutApiKey_UsesTheForwardedAccountToken()
     {
@@ -156,7 +215,7 @@ public sealed class RemoteAccountProviderTests
 
             var llm = app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!;
             var conversations = endpoint.Requests
-                .Where(r => r.Path.EndsWith("/chat/completions", StringComparison.Ordinal)
+                .Where(r => r.Path.EndsWith("/v1/messages", StringComparison.Ordinal)
                     && r.Body.Contains("hello-account", StringComparison.Ordinal)).ToArray();
             Assert.NotEmpty(conversations);
             // 账号令牌只走 x-dsh-auth-token: 同时发 Authorization 会让服务端按 API Key 鉴权。

@@ -69,11 +69,20 @@ public sealed class MachineStore(HarnessHome home) : IMachineCatalog
         var config = new FleetConfig(
             [.. fleet.Machines.Select(FromSettings)],
             FromSettings(fleet.Deploy),
-            FromSettings(fleet.ReconnectMaxAttempts),
-            FromSettings(fleet.SessionConnectWaitSeconds, fleet.SessionListLimit));
+            ReconnectFromSettings(fleet.ReconnectMaxAttempts, fleet.ReconnectProbeSeconds),
+            FromSettings(fleet.SessionConnectWaitSeconds, fleet.SessionListLimit),
+            TimeoutFromSettings(fleet.TimeoutSeconds));
         foreach (var machine in config.Machines)
             ValidateOutboundTunnel(machine);
         return config;
+    }
+
+    private static TimeSpan? TimeoutFromSettings(int? seconds)
+    {
+        if (seconds is null)
+            return null;
+        var timeout = TimeSpan.FromSeconds(seconds.Value);
+        return timeout > TimeSpan.Zero ? timeout : throw new InvalidOperationException("fleet.timeout_seconds 必须是正数");
     }
 
     private static MachineSpec FromSettings(MachineSettings machine)
@@ -113,8 +122,19 @@ public sealed class MachineStore(HarnessHome home) : IMachineCatalog
         };
     }
 
-    private static ReconnectSettings FromSettings(int? maxAttempts)
-        => maxAttempts is { } attempts ? new ReconnectSettings { MaxAttempts = attempts } : new ReconnectSettings();
+    private static ReconnectSettings ReconnectFromSettings(int? maxAttempts, int? probeSeconds)
+    {
+        var defaults = new ReconnectSettings();
+        var settings = new ReconnectSettings
+        {
+            MaxAttempts = maxAttempts ?? defaults.MaxAttempts,
+            ProbeInterval = probeSeconds is { } seconds ? TimeSpan.FromSeconds(seconds) : defaults.ProbeInterval,
+        };
+        if (settings.MaxAttempts < 0 || settings.ProbeInterval < TimeSpan.Zero)
+            throw new InvalidOperationException(
+                "fleet.reconnect_max_attempts 与 fleet.reconnect_probe_seconds 不能是负数");
+        return settings;
+    }
 
     private static SessionToolSettings FromSettings(int? connectWaitSeconds, int? listLimit)
     {
@@ -135,13 +155,16 @@ public sealed class MachineStore(HarnessHome home) : IMachineCatalog
     {
         var reconnectIsDefault = config.Reconnect is null || config.Reconnect == new ReconnectSettings();
         var sessionTools = config.SessionTools ?? new SessionToolSettings();
-        if (config.Machines.Count == 0 && config.Deploy == new DeploySettings() && reconnectIsDefault && sessionTools.IsDefault)
+        var timeout = config.Timeout;
+        if (config.Machines.Count == 0 && config.Deploy == new DeploySettings() && reconnectIsDefault && sessionTools.IsDefault && timeout is null)
             return null;
         return new FleetSettings
         {
             Machines = [.. config.Machines.Select(ToSettings)],
             Deploy = ToSettings(config.Deploy),
             ReconnectMaxAttempts = reconnectIsDefault ? null : config.Reconnect!.MaxAttempts,
+            ReconnectProbeSeconds = reconnectIsDefault ? null : (int)config.Reconnect!.ProbeInterval.TotalSeconds,
+            TimeoutSeconds = timeout is { } seconds ? (int)seconds.TotalSeconds : null,
             SessionConnectWaitSeconds = sessionTools.IsDefault ? null : sessionTools.ConnectWaitSeconds,
             SessionListLimit = sessionTools.IsDefault ? null : sessionTools.ListLimit,
         };

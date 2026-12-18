@@ -19,7 +19,7 @@ providers:
     type: deepseek
     options:
       # 接口地址
-      baseUrl: https://api.deepseek.com
+      baseUrl: https://api.deepseek.com/anthropic
       # API key 环境变量；也可直接写 apiKey。不配则用登录的账号额度
       apiKeyEnv: DEEPSEEK_API_KEY
     # 可选模型 = 这里声明的 ∪ models.dev 目录已收录的 ∪ 端点 GET /models 自报的；目录和端点都已收录的不用列
@@ -135,6 +135,9 @@ plugins:
   "@deepseek-ai/dsh-toon": false
   # 快照恢复点；参数 max_points/keep_days
   "@deepseek-ai/dsh-checkpoints":
+    enabled: false
+  # 多方协作房间；参数 collabDir
+  "@deepseek-ai/dsh-collab":
     enabled: false
   # IDE 集成
   "@deepseek-ai/dsh-ide":
@@ -687,8 +690,12 @@ plugins:
 #     via:
 #     远端下载部署包时的代理
 #     serverProxy:
+#   一次操作的时限秒数(建连: ssh 认证、握手、host.info 与初始投影; 一次性操作: 诊断一步、出口探测、远端命令); 省略取默认 30
+#   timeout_seconds:
 #   连续失败(建连报错或心跳超时)达到该次数就停止重连, 等用户手动重试; 0 表示不限
 #   reconnect_max_attempts:
+#   停下之后每隔多少秒再探一轮; 0 表示不再自己试、只等用户动作
+#   reconnect_probe_seconds:
 #   machine_* 工具等一台机器连上的上限秒数; 连不上的机器不会把整个调用拖住
 #   session_connect_wait_seconds:
 #   machine_* 工具一次最多列出多少个会话
@@ -776,12 +783,38 @@ plugins:
 #   locale: "zh_CN"
 #   客户端平台
 #   clientPlatform: "web"
+# 外部渠道
+# @deepseek-ai/dsh-channels:
+#   外部渠道绑定、触发器与去重日志目录
+#   channelsDir:
+#   本地 webhook 监听地址
+#   listenHost: "127.0.0.1"
+#   本地 webhook 监听端口
+#   listenPort:
+#   仅支持 http://<host>:<port>（不含路径/查询/TLS，TLS 与路径重写需交由反代完成）
+#   listenPrefix:
+#   非回环监听访问令牌（启用时要求反代注入 Authorization: Bearer 或 X-Webhook-Auth；若同时配置 allowedCidrs，任一满足即放行）
+#   authToken:
+#   非回环监听来源 IP/CIDR 白名单（与 authToken 满足其一即可接入，适合平台回调直连）
+#   allowedCidrs: []
+#   渠道签名/加解密/机器人密钥字典（仅平铺字符串值：<secretRef>、<secretRef>:encryptKey、<secretRef>:signSecret、<adapterKind>:signSecret、<secretRef>:encodingAesKey、<secretRef>:receiveId、<secretRef>:botToken、<bindingId>:botToken、<adapterKind>:botToken、<secretRef>:webhookKey、<bindingId>:webhookKey、<adapterKind>:webhookKey）
+#   secrets: {}
+#   Slack 机器人发送令牌
+#   slackBotToken:
+#   Discord 机器人发送令牌
+#   discordBotToken:
+#   企业微信机器人发送密钥
+#   weComWebhookKey:
 # 快照恢复点
 # @deepseek-ai/dsh-checkpoints:
 #   快照数量上限
 #   maxPoints:
 #   保留天数
 #   keepDays:
+# 多方协作房间
+# @deepseek-ai/dsh-collab:
+#   协作房间与消息的存储目录
+#   collabDir:
 # @deepseek-ai/dsh-csharprepl:
 #   executable: "csharprepl"
 # @deepseek-ai/dsh-csx:

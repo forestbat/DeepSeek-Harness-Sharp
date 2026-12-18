@@ -257,7 +257,7 @@ public class BasicCompactionEngine : CompactionEngine, IDisposable
         var target = ConversationTarget(agent);
         var contextWindow = target is null
             ? null
-            : _llm.ResolveModelInfo(target.Value.Provider, target.Value.Model).ContextWindow;
+            : _llm.ResolveModelInfo(target.Value.Provider, target.Value.Model, agent.Id.Value).ContextWindow;
         return (
             CompactionConfigResolver.EffectiveRetainTokens(policy.RetainTokens, policy.ThresholdRatio, contextWindow),
             policy.TailTurns);

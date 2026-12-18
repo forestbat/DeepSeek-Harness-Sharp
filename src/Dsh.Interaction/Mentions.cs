@@ -92,12 +92,23 @@ public static partial class MentionResolver
         var pluginItems = ResolvePluginCandidates(token, plugins);
         if (string.IsNullOrEmpty(token))
             return [.. fileItems, .. pluginItems];
-        var sessionItems = sessions
-            .Where(session => session.Id.StartsWith(token, StringComparison.OrdinalIgnoreCase)
-                || (session.Title?.StartsWith(token, StringComparison.OrdinalIgnoreCase) ?? false))
-            .Select(session => new MentionCandidate(MentionCandidateKind.Session, session.Id, $"@{session.Id}", session.Title ?? "", session.Id));
+        var sessionItems = SessionCandidates(token, sessions)
+            .Select(sessionId =>
+            {
+                var description = sessions.FirstOrDefault(s => string.Equals(s.Id, sessionId, StringComparison.Ordinal))?.Title ?? "";
+                return new MentionCandidate(MentionCandidateKind.Session, sessionId, $"@{sessionId}", description, sessionId);
+            });
         return [.. sessionItems, .. pluginItems, .. fileItems];
     }
+
+    /** 会话候选: 按 id 或标题前缀匹配; 空 token 不列会话(与文件候选的规则一致)。 */
+    public static IReadOnlyList<string> SessionCandidates(string token, IReadOnlyList<MentionSessionInfo> sessions)
+        => token.Length == 0
+            ? []
+            : [.. sessions
+                .Where(session => session.Id.StartsWith(token, StringComparison.OrdinalIgnoreCase)
+                    || (session.Title?.StartsWith(token, StringComparison.OrdinalIgnoreCase) ?? false))
+                .Select(session => session.Id)];
 
     /** 仅当光标落在未完成的「@token」区间内或紧邻末尾时才算活跃引用; 规范插件引用与后续提示词不触发补全。 */
     public static bool TryGetActiveToken(string text, int caret, out int start, out int end)
@@ -199,7 +210,7 @@ public static partial class MentionResolver
         return builder.ToString().TrimEnd();
     }
 
-    private static IEnumerable<MentionCandidate> ResolvePluginCandidates(
+    public static IEnumerable<MentionCandidate> ResolvePluginCandidates(
         string token,
         IReadOnlyList<MentionPluginInfo>? plugins)
     {

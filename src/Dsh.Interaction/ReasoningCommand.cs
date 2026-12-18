@@ -27,7 +27,7 @@ public static class ReasoningCommand
                 var raw = invocation.RawInput.Trim();
                 if (raw.Length == 0)
                 {
-                    var info = llm.ResolveModelInfo(provider, model);
+                    var info = llm.ResolveModelInfo(provider, model, agent.Id.Value);
                     if (info.Reasoning is null)
                         return Task.FromResult<CommandResult>(new CommandResult.Success("the current model does not expose reasoning efforts"));
                     var lines = info.Reasoning.Efforts.Select(effort =>
@@ -36,7 +36,8 @@ public static class ReasoningCommand
                 }
 
                 var requested = ReasoningEffortId.Create(raw);
-                var resolved = llm.ResolveModelInfo(provider, model);
+                // 带上会话: 远端会话的 provider(客户端随请求带来的端点/key)只在该会话里注册, 全局表里没有。
+                var resolved = llm.ResolveModelInfo(provider, model, agent.Id.Value);
                 if (resolved.Reasoning is null || !resolved.Reasoning.Efforts.Any(effort => effort.Id == requested))
                     return Task.FromResult<CommandResult>(new CommandResult.Error($"model {provider}/{model} does not support reasoning effort \"{raw}\""));
                 var config = currentHeader?.Config ?? new LlmCallConfig(provider, model);
