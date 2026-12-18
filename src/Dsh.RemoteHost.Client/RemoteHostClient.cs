@@ -199,7 +199,40 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
             if (total > tailCount)
                 from = total - tailCount;
         }
-        return await GetSessionSnapshotFromAsync(sessionId, from, cancellationToken).ConfigureAwait(false);
+        return await FetchToEndAsync(sessionId, from, cancellationToken).ConfigureAwait(false);
+    }
+
+    /**
+     * 从 fromEvent 起取到末尾: 宿主一页可能只是日志的一帧, 按已到的序号一页页续到 TotalEventCount。
+     * 只取一页的入口是 `GetSessionSnapshotFromAsync` / `GetSessionSnapshotRangeAsync`, 需要自己续页的调用方用它们。
+     */
+    private async Task<RemoteSessionSnapshot> FetchToEndAsync(string sessionId, long fromEvent, CancellationToken cancellationToken)
+    {
+        var page = await FetchSnapshotPageAsync(sessionId, fromEvent, 0, cancellationToken).ConfigureAwait(false);
+        var total = page.TotalEventCount;
+        if (page.Events.Count == 0)
+            return page;
+        var events = new List<SessionEvent>(page.Events);
+        var next = events[^1].Seq + 1;
+        while (next < total)
+        {
+            var more = await FetchSnapshotPageAsync(sessionId, next, 0, cancellationToken).ConfigureAwait(false);
+            total = more.TotalEventCount;
+            if (more.Events.Count == 0)
+                break;
+            var applied = 0;
+            foreach (var sessionEvent in more.Events)
+            {
+                if (sessionEvent.Seq < next)
+                    continue;
+                events.Add(sessionEvent);
+                next = sessionEvent.Seq + 1;
+                applied += 1;
+            }
+            if (applied == 0)
+                break;
+        }
+        return page with { Events = events, TotalEventCount = total };
     }
 
     /**

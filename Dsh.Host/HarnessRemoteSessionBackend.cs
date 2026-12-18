@@ -110,13 +110,20 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
     }
 
     /**
-     * 返回历史的一段; 分页由 RemoteHostServer 按帧预算切, 所以这里的 TotalEventCount 是整段条数。
+     * 返回历史的一段; 分页由 RemoteHostServer 按请求头给的条数/字节上限切, 所以这里的 TotalEventCount 是整段条数。
      *
      * fromEvent/maxEvents 是**范围**而不是"整段历史再切": 会话有一百多万条事件时, 每次翻页都整份物化一遍
      * 等于把峰值内存与耗时都乘以页数(能把宿主顶到 OOM)。窗口会话按页读前缀, 这里只取被请求的那一段。
+     * 请求没给条数上限(maxEvents <= 0)时按日志自己的帧边界给一页: 不把剩余事件无限地一次交出去。
+     *
+     * 取快照是同步的磁盘/CPU 活(内存会话要切片并序列化, 落盘会话要读日志), 交给线程池:
+     * 留在 JSON-RPC 读循环上会把同时到达的 resume/整段打开请求全部排在它后面。
      */
     public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(
         string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken)
+        => Task.Run(() => ReadSnapshot(sessionId, fromEvent, maxEvents), cancellationToken);
+
+    private RemoteSessionSnapshot ReadSnapshot(string sessionId, long fromEvent, int maxEvents)
     {
         var id = SessionId.Create(sessionId);
         var approvals = runtime.App.Ctx.Get<ApprovalService>(ApprovalService.ServiceName, false);
@@ -124,38 +131,62 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
         if (runtime.Store.Get(id) is { } session)
         {
             var total = session.Seq;
-            var (from, to) = SnapshotRange(total, fromEvent, maxEvents);
-            return Task.FromResult(new RemoteSessionSnapshot(
+            var (from, to) = SnapshotPage(id, total, fromEvent, maxEvents);
+            return new RemoteSessionSnapshot(
                 session.Header,
                 session.SnapshotEvents(from, to),
                 total,
                 approvals?.EffectivePolicy(session).ToString(),
                 logLength,
                 revision,
-                session.InheritedEventCount));
+                session.InheritedEventCount);
         }
         // 会话不在内存里时也要窗口化: 只为一个策略值和一页历史把大批量日志整段解析成事件不划算。
         // 有帧索引时连读句柄都不开(打开读句柄会为了知道条数把整份日志解析一遍), 按帧切一段自己解。
-        if (runtime.Persistence is { } stored && stored.TryReadLogSlice(id, fromEvent, maxEvents) is { } slice)
+        var persistence = runtime.Persistence;
+        var requestedFrom = Math.Max(0, fromEvent);
+        var pageEnd = maxEvents > 0 ? null : persistence?.SnapshotPageEnd(id, requestedFrom);
+        var pageEvents = maxEvents > 0
+            ? maxEvents
+            : pageEnd is { } bounded && bounded > requestedFrom ? (int)Math.Min(int.MaxValue, bounded - requestedFrom) : 0;
+        if (persistence is { } stored && stored.TryReadLogSlice(id, requestedFrom, pageEvents) is { } slice)
         {
-            var (storedFrom, storedTo) = SnapshotRange(slice.TotalEventCount, fromEvent, maxEvents);
+            var total = slice.TotalEventCount;
+            var from = Math.Clamp(requestedFrom, 0, total);
+            var limit = pageEnd ?? (maxEvents > 0 ? from + maxEvents : total);
+            var to = Math.Clamp(limit, from, total);
             var sliced = SessionLogSliceParser.Parse(slice.Bytes, slice.FromSeq)
-                .Where(sessionEvent => sessionEvent.Seq >= storedFrom && sessionEvent.Seq < storedTo)
+                .Where(sessionEvent => sessionEvent.Seq >= from && sessionEvent.Seq < to)
                 .ToList();
-            return Task.FromResult(new RemoteSessionSnapshot(
-                slice.Header, sliced, slice.TotalEventCount, approvals?.EffectivePolicy(sliced).ToString(),
-                logLength, revision, inherited));
+            return new RemoteSessionSnapshot(
+                slice.Header, sliced, total, approvals?.EffectivePolicy(sliced).ToString(),
+                logLength, revision, inherited);
         }
-        using var handle = runtime.Persistence?.Open(id, SessionAccess.Read)
+        using var handle = persistence?.Open(id, SessionAccess.Read)
             ?? throw new InvalidOperationException($"unknown session: {sessionId}");
-        var window = runtime.Persistence?.TryOpenWindow(id);
+        var window = persistence.TryOpenWindow(id);
         var known = window?.TotalEvents ?? handle.Count;
-        var (start, end) = SnapshotRange(known, fromEvent, maxEvents);
+        var (start, end) = SnapshotPage(id, known, fromEvent, maxEvents);
         var events = handle.Read(start, end - start);
         // 只为一个策略值重建整篇派生状态(surface 折叠等)不划算: 策略就藏在事件流里。
-        return Task.FromResult(new RemoteSessionSnapshot(
+        return new RemoteSessionSnapshot(
             handle.Header, events, known, approvals?.EffectivePolicy(events).ToString(), logLength, revision,
-            handle.InheritedEventCount));
+            handle.InheritedEventCount);
+    }
+
+    /**
+     * 这一段事件的绝对序号区间 [from, to): 起点夹在历史范围内。
+     *
+     * maxEvents > 0 按条数截; 没给上限(0) 时按日志自己的帧边界给一页, 未落盘的尾巴整段给 ——
+     * 一页多大因此由日志的分段决定, 不另设页条数/页字节常量, 也不会一次交出全部剩余事件。
+     */
+    private (long From, long To) SnapshotPage(SessionId id, long total, long fromEvent, int maxEvents)
+    {
+        var from = Math.Clamp(fromEvent, 0, total);
+        if (maxEvents > 0)
+            return (from, Math.Min(total, from + maxEvents));
+        var end = runtime.Persistence?.SnapshotPageEnd(id, from) ?? total;
+        return (from, Math.Clamp(end, from, total));
     }
 
     /**
@@ -173,24 +204,12 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
     }
 
     /**
-     * 这一段事件的绝对序号区间 [from, to): 起点夹在历史范围内, 长度受 maxEvents 约束。
-     * maxEvents 为 0(调用方只要"一页")时按窗口的尾窗大小取, 免得一次请求就把百万条事件拉进内存。
-     */
-    private static (long From, long To) SnapshotRange(long total, long fromEvent, int maxEvents)
-    {
-        var from = Math.Clamp(fromEvent, 0, total);
-        // maxEvents 为 0 就是"到这里到末尾": 客户端按已到的序号续取, 不在这里切页。
-        return (from, maxEvents > 0 ? Math.Min(total, from + maxEvents) : total);
-    }
-
-    /**
      * 一段历史, 以日志字节交付: 只按帧索引切磁盘上的字节, 不解压、不物化、不序列化。
      *
      * 会话在内存里也只切磁盘: 内存里的尾巴可能在落盘批量里还没写出, 那几条由实时事件流补, 与切片按序号接上。
      *
-     * 切一片是同步的磁盘活(这份日志一条事件一帧, 2000 条就是 2000 次 seek+read, 30ms 量级)。
-     * 留在 JSON-RPC 的读循环上做完, 客户端并发的 4 片就被排成一串(每片都被前一片拖长, 整份打开要几十秒);
-     * 交给线程池之后 4 片真正并行。
+     * 切一片是同步的磁盘活(逐帧 seek+read), 留在 JSON-RPC 的读循环上会把客户端并发的各片排成一串;
+     * 交给线程池之后它们真正并行。
      */
     public Task<RemoteLogSlice> GetSessionLogSliceAsync(
         string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken)

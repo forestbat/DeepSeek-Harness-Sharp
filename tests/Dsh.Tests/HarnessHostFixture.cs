@@ -16,20 +16,16 @@ internal sealed class HarnessHostFixture : IAsyncDisposable
 
     /** 已实现但暂不通告的能力: 用它把客户端逼到"事件快照"那条老路上(滚动升级期间的真实形态)。 */
     private readonly string[]? _hiddenCapabilities;
-
-    /** 宿主给事件快照页设的字节上限(为 null 表示不按字节切): 用例用它把"一页被截断"做在很小的数据上。 */
-    private readonly int? _snapshotPageBytes;
     private CancellationTokenSource? _serving;
     private Task? _listener;
 
     private HarnessHostFixture(string root, GuiTestEnvironment environment,
-        Func<IRemoteHostBackend, IRemoteHostBackend>? decorateBackend, string[]? hiddenCapabilities, int? snapshotPageBytes)
+        Func<IRemoteHostBackend, IRemoteHostBackend>? decorateBackend, string[]? hiddenCapabilities)
     {
         Root = root;
         Environment = environment;
         _decorateBackend = decorateBackend;
         _hiddenCapabilities = hiddenCapabilities;
-        _snapshotPageBytes = snapshotPageBytes;
     }
 
     /** host.sock 在这个浅目录下(套接字路径有 108 字符上限)。 */
@@ -41,13 +37,13 @@ internal sealed class HarnessHostFixture : IAsyncDisposable
 
     public static async Task<HarnessHostFixture> CreateAsync(string prefix, CancellationToken cancellationToken,
         Func<IRemoteHostBackend, IRemoteHostBackend>? decorateBackend = null, string? homeSettings = null,
-        string[]? hiddenCapabilities = null, int? snapshotPageBytes = null)
+        string[]? hiddenCapabilities = null)
     {
         var root = TempTree.CreateSocketDirectory(prefix);
         var environment = homeSettings is null
             ? await GuiTestEnvironment.CreateIsolatedAsync()
             : await GuiTestEnvironment.CreateIsolatedAsync(homeSettings);
-        var fixture = new HarnessHostFixture(root, environment, decorateBackend, hiddenCapabilities, snapshotPageBytes);
+        var fixture = new HarnessHostFixture(root, environment, decorateBackend, hiddenCapabilities);
         await fixture.StartHostAsync(cancellationToken);
         return fixture;
     }
@@ -92,9 +88,7 @@ internal sealed class HarnessHostFixture : IAsyncDisposable
     {
         _backend = await HarnessRemoteHostBackend.CreateAsync(Environment.App, cancellationToken);
         var server = new RemoteHostServer(
-            new RemoteHostServerOptions(
-                HiddenCapabilities: _hiddenCapabilities,
-                SnapshotPageBytes: _snapshotPageBytes),
+            new RemoteHostServerOptions(HiddenCapabilities: _hiddenCapabilities),
             _decorateBackend?.Invoke(_backend) ?? _backend);
         _serving = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var serving = _serving.Token;

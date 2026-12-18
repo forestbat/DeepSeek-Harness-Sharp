@@ -51,6 +51,11 @@ public sealed partial class ChatView : UserControl
     /** 待还原的像素目标最多试几轮布局: 超过就作废(像素只对同一份内容有意义)。 */
     private const int MaxPendingRestoreAttempts = 4;
     private int _pendingRestoreAttempts;
+    /** 已投递"按新内容落点"的判定, 防止每轮布局重复排队。 */
+    private bool _restoreSettlePosted;
+    private long _restoreSettleToken;
+    /** 每次整段重建自增: 迟到的落点判定发现文档已经换了一份就作废。 */
+    private long _restoreToken;
     /** 没有阅读记录的会话(新会话/第一次看): 内容一排出来就滑到最新。 */
     private bool _pendingStickToEnd;
     /** 正在整段重建之后的落点判定: 这期间的位移不是用户读到的位置, 不许记成阅读位置。 */
@@ -830,7 +835,11 @@ public sealed partial class ChatView : UserControl
      * 没有自动贴底兜底之后(点折叠会把视口留在原处), 用户需要一个自己回到最新的入口。
      */
     private void UpdateJumpToLatest()
-        => JumpToLatest.IsVisible = !_sticky && _viewModel?.Messages.Count is > 0;
+    {
+        var scrollable = MessageList.Scroll is ScrollViewer scroll
+            && scroll.Extent.Height > scroll.Viewport.Height + AnchorTolerance;
+        JumpToLatest.IsVisible = !_sticky && scrollable && _viewModel?.Messages.Count is > 0;
+    }
 
     private void OnJumpToLatestClick(object? sender, RoutedEventArgs e)
     {
@@ -879,7 +888,58 @@ public sealed partial class ChatView : UserControl
     private bool _blankRecoveryPosted;
 
     /** 每轮布局后检查视口是否空掉: 只检测、只投递, 绝不在布局回调里写 offset。 */
-    private void OnLayoutUpdatedGuard(object? sender, EventArgs e) => ScheduleBlankRecovery();
+    private void OnLayoutUpdatedGuard(object? sender, EventArgs e)
+    {
+        ScheduleBlankRecovery();
+        QueueRestoreSettle();
+    }
+
+    /**
+     * 换会话后的阅读位置要按**新内容**的布局落点: RestoreTranscriptPosition 触发时 ScrollViewer 里还是上一条会话的 extent/offset, 当场应用锚点会把旧文档的坐标当新文档的用 —— 轻则停在旧偏移、重则把跟随意图按旧文档算错。
+     * 所以这里只在布局完成后判定一次: 目标在本文档里存在就还原, 不存在(会话更短/窗口更高)就永久作废并贴底。
+     */
+    private void QueueRestoreSettle()
+    {
+        if (_pendingRestoreOffset is null || _restoreSettlePosted
+            || MessageList.Scroll is not ScrollViewer { Viewport.Height: > 0 })
+            return;
+        _restoreSettlePosted = true;
+        var token = _restoreToken;
+        _restoreSettleToken = token;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_restoreSettleToken == token)
+                _restoreSettlePosted = false;
+            SettleRestoredPosition(token);
+        }, DispatcherPriority.Loaded);
+    }
+
+    private void SettleRestoredPosition(long token)
+    {
+        if (token != _restoreToken || _pendingRestoreOffset is not { } target
+            || _restoringAnchor || _draggingThumb
+            || MessageList.Scroll is not ScrollViewer scroll || scroll.Viewport.Height <= 0)
+            return;
+        var maximum = Math.Max(0, scroll.Extent.Height - scroll.Viewport.Height);
+        if (maximum < target)
+        {
+            _pendingRestoreOffset = null;
+            _pendingRestoreAttempts = 0;
+            _pendingStickToEnd = true;
+            StickToEnd(scroll);
+            UpdateJumpToLatest();
+            return;
+        }
+        _settlingViewport = true;
+        try
+        {
+            ApplyPendingRestore();
+        }
+        finally
+        {
+            _settlingViewport = false;
+        }
+    }
 
     /**
      * 折叠/展开会改变被点那条的高度, 而面板在已实体化项高度变化时会重估整篇坐标, 一次能甩出几百像素。
@@ -896,10 +956,14 @@ public sealed partial class ChatView : UserControl
     private void BeginFoldAnchor(object? source)
     {
         _foldPending = true;
+        // 视口装得下内容时折叠不会触发 ScrollChanged, 那个"本次布局是折叠引起的"标记会一直挂着, 挡住下一次内容增长时的贴底; 布局之后统一清掉。
+        Dispatcher.UIThread.Post(() => _foldPending = false, DispatcherPriority.Loaded);
         _foldAnchorPasses = 0;
         // 点折叠就是"我要看这一条": 无论下方能不能取到那条的实体化容器, 都退出跟随,
         // 否则紧接着的内容重估会把视口按贴底顶走(实测被点那条被顶开 1331px)。
-        _sticky = false;
+        // 内容装得下视口时（没有可滚动行程）本来就处在末尾, 不许把跟随关掉。
+        if (MessageList.Scroll is ScrollViewer current && current.Extent.Height > current.Viewport.Height + AnchorTolerance)
+            _sticky = false;
         UpdateJumpToLatest();
         if (MessageList.Scroll is not ScrollViewer scroll
             || MessageContainerOf(source)?.DataContext is not { } data)
@@ -1016,8 +1080,13 @@ public sealed partial class ChatView : UserControl
         if (e.Source is not Visual source
             || source.FindAncestorOfType<SelectableTextBlock>(includeSelf: true) is not { } block)
             return;
-        if (MessageList.IsEffectivelyVisible)
+        if (MessageList.IsEffectivelyVisible
+            && MessageList.Scroll is ScrollViewer scroll
+            && scroll.Extent.Height > scroll.Viewport.Height + AnchorTolerance)
+        {
             _sticky = false;
+            UpdateJumpToLatest();
+        }
         block.Focus();
     }
 
@@ -1053,18 +1122,7 @@ public sealed partial class ChatView : UserControl
         _pendingRestoreOffset = offset;
         _pendingStickToEnd = offset is null;
         if (offset is not null)
-        {
-            _settlingViewport = true;
-            try
-            {
-                ApplyPendingRestore();
-            }
-            finally
-            {
-                _settlingViewport = false;
-            }
             return;
-        }
         if (MessageList.Scroll is ScrollViewer scroll)
             StickToEnd(scroll);
     }
@@ -1072,6 +1130,8 @@ public sealed partial class ChatView : UserControl
     /** 视口状态归零: 跟随意图回到"跟随", 锚点、贴底请求、像素快照全部丢弃。 */
     private void ResetViewportState()
     {
+        _restoreToken++;
+        _restoreSettlePosted = false;
         _pendingRestoreOffset = null;
         _pendingRestoreAttempts = 0;
         _pendingStickToEnd = false;

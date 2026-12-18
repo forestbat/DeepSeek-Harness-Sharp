@@ -11,16 +11,10 @@ namespace Dsh.RemoteHost;
 /**
  * 服务端选项。
  * HiddenCapabilities 用于"能力已实现但暂不通告"的场景(滚动升级期间的老客户端兼容), 方法本身照常可用。
- *
- * SnapshotPageBytes 是**宿主**给事件快照页设的字节上限(为 null 表示不按字节切, 由请求自己声明):
- * 一页装不下就截断, 由客户端按序号续页。它不是协议常量而是宿主策略, 因此可以按部署/传输方式调小
- * (例如走浏览器的中继), 也便于用例在很小的数据上复现"一页被截断"。按字节取日志的那条路
- * (`LogChunkCapability`)不受它约束: 段的大小由客户端当场算。
  */
 public sealed record RemoteHostServerOptions(
     string? Token = null,
     IReadOnlyList<string>? HiddenCapabilities = null,
-    int? SnapshotPageBytes = null,
     // 让客户端请求宿主退出(重启宿主用); 为 null 表示这个宿主不提供该动作。
     Action? RequestShutdown = null);
 
@@ -48,18 +42,6 @@ public sealed class RemoteHostServer(
 
     /** 非回环监听必须先有 token; 监听器用它拒绝"裸端口直接暴露全部能力"。 */
     public bool HasToken => Token is { Length: > 0 };
-
-    /**
-     * 一页事件快照的字节预算: 请求声明的优先, 宿主选项只是部署侧的兜底上限; 两者都没有就不按字节切。
-     * 只有事件快照这条路需要它 —— 按字节取日志时"一段多大"由客户端按总字节与并行度算, 不经过宿主。
-     */
-    private int PageBudget(int requested)
-    {
-        var host = _options.SnapshotPageBytes is > 0 and var limit ? limit : 0;
-        if (requested <= 0)
-            return host;
-        return host > 0 ? Math.Min(requested, host) : requested;
-    }
 
     private static IReadOnlyList<string> Hidden(IReadOnlyList<string> capabilities, IReadOnlyList<string>? hidden)
         => hidden is not { Count: > 0 } ? capabilities : [.. capabilities.Where(capability => !hidden.Contains(capability, StringComparer.Ordinal))];
@@ -474,7 +456,7 @@ public sealed class RemoteHostServer(
             return RemoteSnapshotPage.Slice(
                 snapshot,
                 request.FromEvent,
-                server.PageBudget(request.MaxBytes),
+                request.MaxBytes,
                 request.MaxEvents);
         }
 
