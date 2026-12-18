@@ -11,23 +11,22 @@ using Dsh.RemoteHost.Client;
 namespace Dsh.Tests;
 
 /**
- * 历史分页的端到端契约: 一页历史受**字节预算**约束, 一页可能只给你一段。
+ * 历史分页的端到端契约: 一页历史可能只给你一段。
  *
- * 现场故障(真实会话 eec210bb, 887,072 条): 客户端按"页号 × 20,000"续页, 某一页在字节预算处被截断,
- * 于是被截掉的那几条被静默跳过; 界面重放到断点看到下一条序号跳了, 判定跳号并整批丢弃, 界面停在 53.8%;
- * 同时把这份半截投影写进缓存, 之后每次打开都直接还原成半截。10 秒冷启动也是这么来的
- * (跳号 → 重同步 → 再来一遍全量)。
+ * 现场故障(真实会话): 客户端按"页号 × 固定条数"续页, 某一页被截断, 被截掉的那几条于是被静默跳过;
+ * 界面重放到断点看到下一条序号跳了, 判定跳号并整批丢弃, 界面停在半截; 同时把这份半截投影写进缓存,
+ * 之后每次打开都直接还原成半截, 冷启动变成"跳号 → 重同步 → 再来一遍全量"。
  *
- * 用例**不依赖那个预算的具体数值**(12MB 改成别的值也不该让这些用例失效): 预算由 server 选项注入,
- * 这里用从 1KB 到 64MB 的几档把"每页都被截断"做成常态, 断言的是契约本身 ——
- * 不管一页给多少条, 客户端都必须按序号续页拿到整段历史, 或者明确说出缺哪一段。
+ * 用例不依赖每页到底装多少条: 截断由探针注入(SnapshotPageProbe 复用生产切片规则), 这里用从很小到一页装完的几档
+ * 把"每页都被截断"做成常态, 断言的是契约本身 —— 不管一页给多少条, 客户端都必须按序号续页拿到整段历史,
+ * 或者明确说出缺哪一段。
  */
 [Collection(SerialProcessCollection.Name)]
 public sealed class GuiHistoryPagingTests
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    /** 一页小到只能装几条: 几乎每一步都踩在"被截断的一页"上; 64MB 那档则一页装完(不截断的对照)。 */
+    /** 一页小到只能装几条: 几乎每一步都踩在"被截断的一页"上; 最大那档则一页装完(不截断的对照)。 */
     [Theory(Timeout = 240000)]
     [InlineData(1_024)]
     [InlineData(2_048)]
@@ -36,10 +35,10 @@ public sealed class GuiHistoryPagingTests
     [InlineData(64 * 1024 * 1024)]
     public async Task AnyPageBudget_DeliversTheWholeHistory(int pageBytes) => await HeadlessGui.RunAsync(async () =>
     {
+        var probe = new SnapshotPageProbe(pageBytes);
         await using var host = await HarnessHostFixture.CreateAsync(
             "pg", TestContext.Current.CancellationToken,
-            hiddenCapabilities: [HostProtocol.LogSliceCapability, HostProtocol.LogChunkCapability],
-            snapshotPageBytes: pageBytes);
+            decorateBackend: probe.Decorate);
         var session = host.Environment.Agent.Session;
         var id = session.Id.Value;
         // 400 轮小消息: 总量几十 KB, 小预算下每一页都会被截断。
@@ -105,7 +104,7 @@ public sealed class GuiHistoryPagingTests
     {
         var probe = new ShortPageProbe();
         await using var host = await HarnessHostFixture.CreateAsync(
-            "pg2", TestContext.Current.CancellationToken, decorateBackend: probe.Decorate, snapshotPageBytes: 4_096);
+            "pg2", TestContext.Current.CancellationToken, decorateBackend: probe.Decorate);
         var session = host.Environment.Agent.Session;
         var id = session.Id.Value;
         for (var turn = 1; turn <= 20; turn += 1)
@@ -141,6 +140,69 @@ public sealed class GuiHistoryPagingTests
         }
         // 重试有界: 补齐失败就停, 不会把宿主刷爆(一直重试能把界面卡死)。
         Assert.True(probe.SnapshotRequests < 40, $"the client made {probe.SnapshotRequests} snapshot requests for one open");
+    });
+
+    /**
+     * 缓存续投的增量走日志字节, 不再整段当成事件快照取回来。
+     *
+     * 这里只让宿主的字节路可用: 若续投又退回事件快照, 增量的每一条都会被算进快照返回的事件里,
+     * 以及会看到一次没有条数上限的快照请求。
+     */
+    [Fact(Timeout = 240000)]
+    public async Task CachedReopen_FetchesTheDeltaAsLogBytes_NotAsASnapshotPage() => await HeadlessGui.RunAsync(async () =>
+    {
+        var probe = new SnapshotRequestProbe();
+        await using var host = await HarnessHostFixture.CreateAsync("pgd", Ct, decorateBackend: probe.Decorate);
+        var session = host.Environment.Agent.Session;
+        var id = session.Id.Value;
+        for (var turn = 1; turn <= 3; turn += 1)
+            AppendTurn(session, turn, $"第{turn}轮");
+        await FlushAsync(host);
+        var cache = NewCache();
+
+        var first = await HostChatSession.OpenAsync(Fleet(host), session.Header.Cwd!, id, Ct, cache);
+        ProjectionSnapshot cached;
+        try
+        {
+            var viewModel = new MainViewModel(host.Environment.App, first);
+            await GuiTestEnvironment.WaitForAsync(viewModel.Messages,
+                () => viewModel.Messages.Count(message => message.Kind == MessageKind.User) == 3,
+                () => GuiTestEnvironment.DescribeChatState(viewModel));
+            await viewModel.SaveProjectionAsync();
+            var saved = await WaitForCacheAsync(cache, id, long.MaxValue, session.Seq);
+            Assert.NotNull(saved);
+            Assert.Equal(session.Seq, saved.NextSeq);
+            cached = saved;
+        }
+        finally
+        {
+            first.Dispose();
+        }
+
+        probe.Reset();
+        AppendTurn(session, 4, "第四轮");
+        await FlushAsync(host);
+
+        var second = await HostChatSession.OpenAsync(Fleet(host), session.Header.Cwd!, id, Ct, cache);
+        try
+        {
+            Assert.NotNull(second.CachedProjection);
+            Assert.Equal(cached.NextSeq, second.CachedProjection.NextSeq);
+            Assert.Null(second.HistoryIncomplete);
+            Assert.NotEmpty(second.Events);
+            Assert.All(second.Events, sessionEvent => Assert.True(sessionEvent.Seq >= cached.NextSeq));
+            Assert.Equal(
+                Enumerable.Range((int)cached.NextSeq, (int)(session.Seq - cached.NextSeq)).Select(index => (long)index),
+                second.Events.Select(sessionEvent => sessionEvent.Seq));
+            // 快照请求只剩表头与锚点两条单条探针: 增量本身走日志字节, 没有被物化成事件传回来。
+            Assert.All(probe.MaxEventsPerRequest, maxEvents => Assert.Equal(1, maxEvents));
+            Assert.Equal(2, probe.Requests);
+            Assert.Equal(2, probe.EventsReturned);
+        }
+        finally
+        {
+            second.Dispose();
+        }
     });
 
     /**
