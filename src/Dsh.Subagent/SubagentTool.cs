@@ -231,7 +231,7 @@ public static class SubagentTool
         var configuredRoute = config.AgentOptions is { Provider: not null } configured
             && agentOptions?.Provider == configured.Provider && agentOptions.Model == configured.Model;
         if (HasConfiguredLlmSelection(agentOptions))
-            await PreflightChildLlmRoute(ctx, parentOptions, agentOptions, configuredRoute, exec.Signal);
+            await PreflightChildLlmRoute(ctx, parent.Id.Value, parentOptions, agentOptions, configuredRoute, exec.Signal);
         var subagents = ctx.Get<SubagentRuntime>(SubagentRuntime.ServiceName)!;
         if (!ReferenceEquals(subagents.GetProvider(config.Provider), provider))
         {
@@ -311,7 +311,7 @@ public static class SubagentTool
         => options?.Provider is not null || options?.Model is not null || options?.ReasoningEffort is not null;
 
     private static async Task PreflightChildLlmRoute(
-        Context ctx, AgentOptions parentOptions, AgentOptions? requested, bool configuredRoute, CancellationToken signal)
+        Context ctx, string parentSessionId, AgentOptions parentOptions, AgentOptions? requested, bool configuredRoute, CancellationToken signal)
     {
         var provider = requested?.Provider ?? parentOptions.Provider;
         var model = requested?.Model ?? parentOptions.Model;
@@ -323,7 +323,8 @@ public static class SubagentTool
             ?? throw new InvalidOperationException("tool-subagent requires the llm service to preflight the child route");
         try
         {
-            await llm.PrepareCall(new LlmCallConfig(provider, model, reasoningEffort), signal);
+            // 父会话的 provider 可能是客户端随会话带来的(只在会话级注册), 预检必须按父会话解析。
+            await llm.PrepareCall(new LlmCallConfig(provider, model, reasoningEffort), signal, parentSessionId);
         }
         catch (LlmException error) when (configuredRoute)
         {

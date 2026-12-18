@@ -28,9 +28,9 @@ public readonly record struct RemoteEventFrame(string SubscriptionId, RemoteSess
 
 /**
  * 会话历史分页请求: 从 FromEvent 起返回装得进 MaxBytes 的一段; 响应里的 TotalEventCount 让客户端接着取下一页。
- * MaxEvents 是可选条数上限(0 表示只按字节切): 手机只要一屏十几条,
+ * MaxEvents 是可选条数上限(0 表示不限条数): 手机只要一屏十几条,
  * 只靠字节预算的话一页能装上千条, 传回来的绝大部分立刻被丢掉。
- * MaxBytes 为 0 表示**不按字节限**: 客户端要的就是 [FromEvent, 末尾), 由宿主的字节预算自然切片。
+ * MaxBytes 与 MaxEvents 都为 0 时宿主按日志自己的帧边界给一页(未落盘的尾巴整段给), 不会把剩余事件无限地一次交出去。
  * 协议里因此没有"一页多大"这个数 —— 它是这次搬运的参数, 不是协议常量。
  */
 public sealed record RemoteSessionSnapshotRequest(string SessionId, long FromEvent = 0, int MaxBytes = 0, int MaxEvents = 0);

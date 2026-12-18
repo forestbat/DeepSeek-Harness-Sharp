@@ -87,6 +87,15 @@ public sealed record AssistantChunkPayload(int Turn, int Step, StreamChunk Chunk
     public override string Type => SessionEventTypes.AssistantChunk;
 }
 
+public sealed record AssistantAttemptPayload(
+    int Turn,
+    int Step,
+    TokenUsage? Usage = null,
+    string? FailureCode = null) : SessionEventPayload
+{
+    public override string Type => SessionEventTypes.AssistantAttempt;
+}
+
 public sealed record AssistantMessagePayload(
     int Turn,
     int Step,
@@ -95,6 +104,14 @@ public sealed record AssistantMessagePayload(
     bool Interrupted = false) : SessionEventPayload
 {
     public override string Type => SessionEventTypes.AssistantMessage;
+}
+
+public sealed record SessionLogDeliveryAcceptedPayload(
+    string SessionId,
+    int SessionFormatVersion,
+    long ThroughSeq) : SessionEventPayload
+{
+    public override string Type => SessionEventTypes.SessionLogDeliveryAccepted;
 }
 
 public sealed record ToolCallPayload(int Turn, int Step, ToolCallId CallId, string Name, string Arguments) : SessionEventPayload
@@ -182,7 +199,9 @@ public static class SessionEventTypes
     public const string UserMessage = "user/message";
     public const string SystemMessage = "system/message";
     public const string AssistantChunk = "assistant/chunk";
+    public const string AssistantAttempt = "assistant/attempt";
     public const string AssistantMessage = "assistant/message";
+    public const string SessionLogDeliveryAccepted = "session-log-deepseek/delivery-accepted";
     public const string ToolCall = "tool/call";
     public const string ToolResult = "tool/result";
     public const string ToolDisclosed = "tool/disclosed";
@@ -191,6 +210,7 @@ public static class SessionEventTypes
     public const string RequestContext = "request/context";
     public const string SessionEndSeed = "session/end-seed";
     public const string AgentInboxSpliced = "agent/inbox/spliced";
+    public const string AgentEnvelope = "agent/envelope";
     public const string WorkingDirectoryChange = "working-directory/change";
     /** 回退: 只追加的事件, 表面上把 TargetSeq 之后的内容收掉(见 SessionRevertPayload)。 */
     public const string SessionRevert = SessionRevertPayload.EventType;
@@ -212,7 +232,15 @@ public sealed record InboxSplicePayload(
     long Start,
     long? RemovedCount,
     IReadOnlyList<UserMessage> Inserted,
-    string? Outcome = null) : SessionEventPayload
+    string? Outcome = null,
+    IReadOnlyDictionary<string, MessageAttribution>? Attributions = null) : SessionEventPayload
 {
     public override string Type => SessionEventTypes.AgentInboxSpliced;
+}
+
+public sealed record AgentEnvelopePayload(
+    AgentEnvelope Envelope,
+    AgentDeliveryStatus Status) : SessionEventPayload
+{
+    public override string Type => SessionEventTypes.AgentEnvelope;
 }

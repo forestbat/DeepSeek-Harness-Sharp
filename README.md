@@ -120,7 +120,7 @@ plugins:
 ```
 </details>
 
-插件无需替换整个 `gui` 入口，即可通过 `GuiWorkbench` 服务自定义工作台侧栏导航页、主窗口顶栏操作区、会话顶栏动作、会话横幅面板、底部状态栏以及「设置 → 插件与 MCP」分区面板，并可在「插件市场」或通过 `/plugins reload <包名> [路径]` 在运行期热加载与原地热重载。
+插件无需替换整个 `gui` 入口，即可通过 `GuiWorkbench` 服务自定义工作台侧栏导航页、主窗口顶栏操作区、会话顶栏动作、会话横幅面板、底部状态栏以及「插件市场」分区面板，并可在「插件市场」或通过 `/plugins reload <包名> [路径]` 在运行期热加载与原地热重载。
 
 桌面端连接独立运行的本机 Host 时，请在桌面端管理需要即时更新界面的插件。
 从桌面发起的操作会同步本机 Host 和 GUI 的插件状态。
@@ -222,6 +222,8 @@ network:
 
 - SubAgent 支持 `spawn` 独立上下文/`fork` 继承当前上下文两种派生方法，支持后台运行、模型选择、工具过滤与委派深度等功能或配置。
 - 工具：`subagent`、`list_subagent_models`、`send_message`、`interrupt_agent`、`list_agents`。
+- 持久 Agent 协作（按需开启：`tools.progressive_disclosure` 下的 `agent_coordination` 组）：提供 `agent_targets`、`agent_spawn`、`agent_wake`、`agent_suspend`、`agent_message`、`agent_subscribe`，用于本机跨会话、定时唤醒与重启恢复的持久 `AgentId`；配置与离线邮箱存储在 `$DSH_HOME/agents/`（默认 `~/.dsh/agents/`）。三者边界明确：`agent_*` 仅负责本机持久 Agent，跨机执行走 `machine_*`，当前会话一次性子代理走 `subagent`。
+- 多方协作房间（`@deepseek-ai/dsh-collab`）：默认关闭，在 `settings.yaml` 设置 `plugins."@deepseek-ai/dsh-collab".enabled: true` 后开启，数据存储在 `$DSH_HOME/collab/`（默认 `~/.dsh/collab/`，可通过 `collabDir` 覆盖）。该插件提供多 Agent 与宿主协作所需的房间持久化存储、角色权限矩阵与 `HostShare` Space 授权基础能力，并在 `collab` 工具组提供 `room_create`、`room_list`、`room_add_agent`、`room_member_set`、`room_post`、`room_read` 与本地 `/room` 命令族及 `@agent` 定向唤醒与回写；人类交互界面与远端用户实时接入依赖跨机 Mesh RPC 通道，单独启用本插件暂不提供跨端实时交互入口。
 - 共享看板：`board_post`、`board_read`、`board_claim`、`board_release`。
 - 看板软行锁：按路径和行区间声明编辑意图，以防其他 SubAgent 乱改，`ttl` 到期自动失效；重叠声明返回冲突，只作 advisory。
 - 大规模编排：使用 `workflow`(Dsh.Workflow) 管理持久工作流，或用 `run_code`(Dsh.Ptc) 通过 C# 批量启动子 Agent；代码调用与原生工具可以在同一会话中组合，无需切换模式。
@@ -331,6 +333,17 @@ scripts:
 ```
 </details>
 
+### 外部渠道与自动化触发
+
+`@deepseek-ai/dsh-channels` 将外部消息与事件路由到本地持久 Agent，支持 GitHub、Slack、Discord（仅 Ed25519 验签，交互 `type` 2/3/5 返回延迟 ACK `{"type":5}`）、飞书 / Lark、钉钉与企业微信。
+
+- 默认不打开网络监听；仅当 `settings.yaml` 的 `plugins."@deepseek-ai/dsh-channels"` 配置了 `listenPort` 或 `listenPrefix`（仅接受 `http://<host>:<port>`，不可带路径或 `https://`）时才启动本地 webhook HTTP 监听，或在会话中通过 `/channel listener start` 手动启停。
+- 监听非回环地址时必须至少配置 `authToken` 或 `allowedCidrs` 之一；两者同时配置时按“或”放行——请求携带有效的 `Authorization: Bearer` / `X-Webhook-Auth`（反代鉴权头）或来源 IP 命中 `allowedCidrs`（平台回调直连）即可接入，所有已配置的准入条件均未满足时返回 `401` / `403`。所有 `/webhooks/*` 路由同时强制执行各自平台的签名或加解密校验。
+- 入站消息经平台签名或加密校验并按外部消息 ID 去重后，通过 `IAgentMessageBus` 投递并唤醒目标持久 Agent；回合结束后自动将文本回复发回原会话或线程（Slack / Discord 使用 Bot 令牌；飞书与钉钉使用自定义机器人 webhook URL + `sign`，入站钉钉回调返回空 HTTP 200 `text/plain`；企业微信自动附加 `?key=`，不发送无效的 Bearer 头）。
+- `plugins."@deepseek-ai/dsh-channels".secrets` 只接受平铺字符串键值对，不支持嵌套 YAML 映射（非字符串值会记录警告并忽略）。常用键约定：`<secretRef>`（入站验签或 Verification Token，企业微信加密模式用 `<token>:<encodingAesKey>:<receiveId>` 拼接或拆为 `<secretRef>:encodingAesKey` / `<secretRef>:receiveId`）、`<secretRef>:encryptKey`（飞书 AES 加密密钥，可独立于 `<secretRef>` 单独使用）、`<secretRef>:signSecret` / `<adapterKind>:signSecret`（飞书与钉钉出站签名密钥，未设时回退到 `<secretRef>` / `<adapterKind>`）、`<secretRef>:botToken` / `<bindingId>:botToken` / `<adapterKind>:botToken`、`<secretRef>:webhookKey` / `<bindingId>:webhookKey` / `<adapterKind>:webhookKey`。所有密钥仅驻留内存，不作为模型工具参数暴露。
+- 本地 `bindings.json` 中每个绑定的 `metadata` 支持三项进阶字段：`autoReply: "false"` 可关闭回合结束后的自动回发；`trustLevel`（默认 `ExternalAgent`，可选 `DelegatedHuman` 或 `OwnerHuman`）与 `trustedOwnerPrincipalId` 用于在通过平台验签且 `SenderId` 匹配时映射入站信任级别。信任提升字段仅允许管理员在本地 `bindings.json` 配置，不向 `channel_bind` 或 `/channel bind` 暴露，避免模型自行提升外部 webhook 的权限边界。
+- 工具 `channel_bind`、`channel_send`、`trigger_add`、`trigger_list` 归入渐进式披露分组 `channels`（默认隐藏，由 `tool_router` 按需展开），并配套 `/channel` 命令族（`/channel bind <id> <adapter> <channelKey> <agentId> [outboundUrl|-] [secretRef]`）与支持外部 webhook 及 Agent 运行时事件（`turn.completed`、`turn.failed`、`approval.requested`）的自动化触发规则。
+
 ### 其他功能
 
 支持 DeepSeek 账号登陆；
@@ -341,6 +354,7 @@ scripts:
 
 - **机器 → 机器管理**（`Dsh.Fleet` + `Dsh.RemoteHost`）是本仓库唯一的远端文件、传输、终端、命令执行与代理能力入口，底层使用 `ssh` 或 `ssh-over-iroh`；对端未运行 `sshd` 的环境不在当前支持范围内。
 - **作用域共享授权**（`host_share` / `dsharp host share`）：默认关闭（`host_share.enabled: false`），不额外打开独立传输或自定义端口监听；启用后可在已有 `RemoteHost` 连接（`JsonRpcChannel` + ssh / iroh / loopback）上按 Space 能力位、暴露目录根、`Safety` 黑白名单与即时吊销策略约束远端调用作用域，不新增第二族远端工具。
+- **多方协作房间**（`@deepseek-ai/dsh-collab`）：默认关闭（`plugins."@deepseek-ai/dsh-collab".enabled: false`）；提供房间持久化存储、角色权限矩阵以及基于 `HostShare` Space 的成员授权与即时吊销基础能力，启用后可通过 `room_create` 绑定已有 Space；人类与远端用户的跨端实时协作入口需接入 Mesh RPC 才能生效，单独启用本插件仅提供本地存储与 Agent 侧操作。
 
 ## 各版本新增功能
 

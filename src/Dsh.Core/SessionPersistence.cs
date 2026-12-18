@@ -35,6 +35,9 @@ public interface ISessionSequencer
 
     /** 已经落盘的事件条数(不含还在缓冲里的): 重编号只能从它之后开始, 否则会把已写的号改掉。 */
     long DurableCount { get; }
+
+    /** Sync the minimum sequence floor before issuing new numbers so already-committed in-memory events cannot lag. */
+    void SyncMinNextSeq(long minNextSeq) { }
 }
 
 public interface ISessionHandle : IDisposable
@@ -83,7 +86,9 @@ public interface ISessionPersistence
     long StoredEventCount(SessionId id);
 
     void Rename(SessionId id, string title);
+    void AssignAgent(SessionId id, AgentId agentId) { }
     void Delete(SessionId id);
+    event Action<SessionId>? Deleted;
 
     /**
  * 窗口化打开: 常驻最后一帧, 更早的按帧重读。
@@ -107,6 +112,14 @@ public interface ISessionPersistence
      * 不支持的后端返回 null, 调用方退回按事件取。
      */
     SessionLogChunk? TryReadLogChunk(SessionId id, long fromByte, int maxBytes) => null;
+
+    /**
+     * 覆盖 fromEvent 的那一帧的结束序号(不含): 事件快照没给条数上限时按它分页。
+     *
+     * 分页量沿用日志自己的帧分段, 没有另外的页大小常量。fromEvent 已超出已落盘事件
+     * (还在写盘批量里的尾巴)或后端没有帧视图时返回 null: 那一小段由调用方整段交出。
+     */
+    long? SnapshotPageEnd(SessionId id, long fromEvent) => null;
 
     /**
      * 这份会话的日志帧是不是还按写盘预算切着(不是"一事件一帧"的老写法)。

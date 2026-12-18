@@ -267,7 +267,9 @@ public static class SessionEventCodec
         Register<StepStartPayload>(SessionEventTypes.StepStart);
         Register<StepEndPayload>(SessionEventTypes.StepEnd);
         Register<AssistantChunkPayload>(SessionEventTypes.AssistantChunk);
+        Register<AssistantAttemptPayload>(SessionEventTypes.AssistantAttempt, ignorable: true);
         Register<AssistantMessagePayload>(SessionEventTypes.AssistantMessage);
+        Register<SessionLogDeliveryAcceptedPayload>(SessionEventTypes.SessionLogDeliveryAccepted, ignorable: true);
         Register<ToolCallPayload>(SessionEventTypes.ToolCall);
         Register<ToolResultPayload>(SessionEventTypes.ToolResult);
         // 未知该类型的旧版本跳过它即可(不隐藏任何工具), 所以可以标注 ignorable。
@@ -282,6 +284,7 @@ public static class SessionEventCodec
         // 回退不进 ignorable: 旧版本跳过它就会把已经回退的内容继续当上下文发给模型。
         Register<SessionRevertPayload>(SessionEventTypes.SessionRevert);
         Register<InboxSplicePayload>(SessionEventTypes.AgentInboxSpliced);
+        Register<AgentEnvelopePayload>(SessionEventTypes.AgentEnvelope, ignorable: true);
         Register<WorkingDirectoryChangedPayload>(SessionEventTypes.WorkingDirectoryChange);
         Register<UserMessagePayload>(SessionEventTypes.UserMessage,
             (element, options) => new UserMessagePayload(

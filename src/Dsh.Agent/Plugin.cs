@@ -32,7 +32,24 @@ public sealed class Plugin(string packageName) : IDshPlugin
         _ = new AgentRegistry(ctx);
         // 持久化插件声明依赖 core 的服务, 因此它总是晚于 core 加载; 这里必须按需解析而不是取值快照。
         _ = new AgentLoop(ctx, AgentLoopConfigFrom(config), _ => PersistenceOf(ctx));
-        return new NoopDisposable();
+        var manager = new PersistentAgentManager(ctx);
+        var bus = new AgentMessageBus(ctx);
+        var tools = AgentCoordinationTools.Register(ctx);
+        var extensions = DeepSeekBuiltInExtensions.Register(ctx, DeepSeekExtensionsFrom(config));
+        return new DisposeBag(tools, manager, bus, extensions);
+    }
+
+    private static DeepSeekExtensionsOptions DeepSeekExtensionsFrom(object? config)
+    {
+        var dict = config as IReadOnlyDictionary<string, object?>;
+        var allowed = dict?.GetValueOrDefault("sessionLogAllowedEndpoints") as IEnumerable<object?>;
+        return new DeepSeekExtensionsOptions
+        {
+            SessionLogEnabled = BoolOf(dict, "sessionLogEnabled") ?? true,
+            SessionLogMaxBytes = IntOf(dict, "sessionLogMaxBytes") ?? DeepSeekExtensionsOptions.DefaultSessionLogMaxBytes,
+            AllowedSessionLogEndpoints = allowed?.OfType<string>().ToList() ?? [],
+            PluginPackagesEnabled = BoolOf(dict, "pluginPackagesEnabled") ?? true,
+        };
     }
 
     private static ISessionPersistence PersistenceOf(Context ctx)
@@ -70,11 +87,4 @@ public sealed class Plugin(string packageName) : IDshPlugin
             int value => value,
             _ => null,
         };
-
-    private sealed class NoopDisposable : IDisposable
-    {
-        public void Dispose()
-        {
-        }
-    }
 }

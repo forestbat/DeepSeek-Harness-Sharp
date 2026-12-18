@@ -82,6 +82,7 @@ public sealed class ChatPane : ITuiPane
     /** 界面显示的回合号: 按 turn/start 在日志里出现的先后递增(payload 的 turn 只用于配对, 见 §8.1)。 */
     private int _displayTurn;
     private int _currentDisplayTurn;
+    private bool _stepUsageObserved;
 
     public ChatPane(ChatWindow window, int id, IAgent agent)
     {
@@ -1441,9 +1442,9 @@ public sealed class ChatPane : ITuiPane
         }
         // 还在 inbox 里排队、尚未被回合取用的消息不是事件, 回放不会画出来; 这里按当前排队状态补上,
         // 否则切走会话再切回来, 用户会以为自己那条提示丢了。
-        if (Agent is AgentLoopAgent loop)
+        if (Agent is AgentLoopAgent loop && loop.Inbox.HasPending)
         {
-            foreach (var queued in loop.Inbox.NextTurn.Concat(loop.Inbox.NextStep))
+            foreach (var queued in loop.Inbox.SnapshotPending())
                 Renderer.AppendQueuedUserMessage(queued);
         }
         if (keepAnchor)
@@ -1849,6 +1850,7 @@ public sealed class ChatPane : ITuiPane
             case SessionEventTypes.RequestContext:
                 if (sessionEvent.Data is RequestContextPayload context)
                 {
+                    _stepUsageObserved = false;
                     // 上下文窗口到达 = 一次请求开始: 从这里起算首 token 与 LLM 用时。
                     _stats.ObserveRequestContext(context.ContextWindow);
                     _stats.RequestStarted();
@@ -1858,6 +1860,7 @@ public sealed class ChatPane : ITuiPane
                 switch (sessionEvent.Data)
                 {
                     case AssistantChunkPayload { Chunk: StreamChunk.Usage usage }:
+                        _stepUsageObserved = true;
                         _stats.ObserveUsage(usage.Value);
                         break;
                     case AssistantChunkPayload chunk:
@@ -1866,7 +1869,17 @@ public sealed class ChatPane : ITuiPane
                         break;
                 }
                 break;
+            case SessionEventTypes.AssistantAttempt:
+                if (sessionEvent.Data is AssistantAttemptPayload attempt)
+                {
+                    if (attempt.Usage is { } attemptUsage && !_stepUsageObserved)
+                        _stats.ObserveUsage(attemptUsage);
+                    _stepUsageObserved = false;
+                    _stats.RequestFinished();
+                }
+                break;
             case SessionEventTypes.AssistantMessage:
+                _stepUsageObserved = false;
                 if (sessionEvent.Data is AssistantMessagePayload message)
                 {
                     _stats.ObserveTurn(displayTurn, message.Step);
@@ -2528,7 +2541,7 @@ public sealed class ChatPane : ITuiPane
         var (provider, model) = CurrentModel(Agent);
         if (provider is null || model is null)
             return [];
-        var info = _window.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName, false)?.ResolveModelInfo(provider, model);
+        var info = _window.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName, false)?.ResolveModelInfo(provider, model, Agent?.Id.Value);
         return info?.Reasoning?.Efforts.Select(effort => effort.Id.Value).ToList() ?? [];
     }
 

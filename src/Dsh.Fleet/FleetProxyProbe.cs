@@ -15,9 +15,6 @@ public partial class FleetProxyProbeJsonContext : JsonSerializerContext;
 /** User-triggered diagnostics reuse the existing SSH transport and local or target-Host HTTP probe. */
 public sealed class FleetProxyProbe(FleetOptions options) : IWorkspaceProxyProbe
 {
-    public static readonly TimeSpan SshTimeout = TimeSpan.FromSeconds(15);
-    public static readonly TimeSpan LocalTimeout = TimeSpan.FromSeconds(20);
-    public static readonly TimeSpan RemoteTimeout = TimeSpan.FromSeconds(35);
     private const int LayerCount = 3;
     private readonly int[] _running = new int[LayerCount];
 
@@ -43,7 +40,7 @@ public sealed class FleetProxyProbe(FleetOptions options) : IWorkspaceProxyProbe
             return;
         }
         operation.Stage = ProxyProbeStage.Ssh;
-        var check = await FleetDoctor.CheckSshAsync(machine, new SshTransport(machine, options.SshTransportAdapter), cancellationToken).ConfigureAwait(false);
+        var check = await FleetDoctor.CheckSshAsync(machine, new SshTransport(machine, options.SshTransportAdapter, options.Timeout), cancellationToken, options.Timeout).ConfigureAwait(false);
         var passed = check.Outcome == DoctorOutcome.Ok;
         // Doctor details are local diagnostics and may contain raw SSH stderr or private paths.
         operation.SetResult(passed ? ProxyProbeOutcome.Passed : ProxyProbeOutcome.Failed,
@@ -89,12 +86,7 @@ public sealed class FleetProxyProbe(FleetOptions options) : IWorkspaceProxyProbe
         try
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            var timeout = operation.Layer switch
-            {
-                ProxyProbeLayer.Ssh => SshTimeout,
-                ProxyProbeLayer.LocalOutbound => LocalTimeout,
-                _ => RemoteTimeout,
-            };
+            var timeout = options.Timeout;
             deadline.CancelAfter(timeout);
             await RunOperationAsync(operation, probe, deadline.Token, cancellationToken, timeout).ConfigureAwait(false);
             return operation.Result();

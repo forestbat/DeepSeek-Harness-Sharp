@@ -31,12 +31,17 @@ public static partial class MentionResolver
         var files = ResolveFileSystemCandidates(token, cwd);
         if (string.IsNullOrEmpty(token))
             return files;
-        var sessionMatches = sessions
-            .Where(session => session.Id.StartsWith(token, StringComparison.OrdinalIgnoreCase)
-                || (session.Title?.StartsWith(token, StringComparison.OrdinalIgnoreCase) ?? false))
-            .Select(session => session.Id);
-        return [.. sessionMatches, .. files];
+        return [.. SessionCandidates(token, sessions), .. files];
     }
+
+    /** 会话候选: 按 id 或标题前缀匹配; 空 token 不列会话(与文件候选的规则一致)。 */
+    public static IReadOnlyList<string> SessionCandidates(string token, IReadOnlyList<MentionSessionInfo> sessions)
+        => token.Length == 0
+            ? []
+            : [.. sessions
+                .Where(session => session.Id.StartsWith(token, StringComparison.OrdinalIgnoreCase)
+                    || (session.Title?.StartsWith(token, StringComparison.OrdinalIgnoreCase) ?? false))
+                .Select(session => session.Id)];
 
     /** 仅当光标落在「@token」区间内或紧邻末尾时才算活跃引用; token 之后已输入提示词时视为普通文本。 */
     public static bool TryGetActiveToken(string text, int caret, out int start, out int end)

@@ -54,8 +54,7 @@ public sealed class HostSessionSnapshotTests
     public async Task BoundedHistory_LoadsAnExactWindowWithAndWithoutCompressedSlices(bool supportsSlices)
     {
         await using var host = await HarnessHostFixture.CreateAsync("hsw", Ct,
-            hiddenCapabilities: supportsSlices ? null : [HostProtocol.LogSliceCapability],
-            snapshotPageBytes: 4096);
+            hiddenCapabilities: supportsSlices ? null : [HostProtocol.LogSliceCapability]);
         var session = host.Environment.Agent.Session;
         const int from = 35;
         const int count = 70;
@@ -101,7 +100,7 @@ public sealed class HostSessionSnapshotTests
         var session = host.Environment.Agent.Session;
         var expected = FillOversizedHistory(session);
 
-        // 单次请求只回一页(受字节预算约束), 整段历史由调用方按页续取。
+        // 单次请求只回一页(宿主按日志帧分页), 整段历史由调用方按页续取。
         var events = new List<SessionEvent>();
         var total = 0L;
         while (true)
@@ -120,6 +119,34 @@ public sealed class HostSessionSnapshotTests
         Assert.Equal(expected, events[^1].Seq + 1);
         // 一帧超限不能顺手把整条连接带走: 后续请求还得能用。
         await reader.PingAsync(Ct);
+    }
+
+    /**
+     * 没给条数/字节上限的快照请求也按日志自己的帧边界分页: 一页装不下整段, 按序号续取能拿齐。
+     * 分页量沿用帧分段, 没有另设页条数常量。
+     */
+    [Fact]
+    public async Task SnapshotWithoutAnyLimit_StopsAtALogFrame_AndContinuesBySeq()
+    {
+        await using var host = await HarnessHostFixture.CreateAsync("hsf0", Ct);
+        var session = host.Environment.Agent.Session;
+        var expected = FillOversizedHistory(session);
+        var store = host.Environment.App.Ctx.Get<SessionStore>(SessionStore.ServiceName)!;
+        await store.Flush(session);
+        var reader = await host.ConnectAsync("frame-page-reader", Ct);
+
+        var first = await reader.GetSessionSnapshotFromAsync(session.Id.Value, 0, Ct);
+        Assert.Equal(expected, first.TotalEventCount);
+        Assert.InRange(first.Events.Count, 1, expected - 1);
+
+        var events = new List<SessionEvent>(first.Events);
+        while (events.Count < expected)
+        {
+            var page = await reader.GetSessionSnapshotFromAsync(session.Id.Value, events[^1].Seq + 1, Ct);
+            Assert.NotEmpty(page.Events);
+            events.AddRange(page.Events);
+        }
+        Assert.Equal(Enumerable.Range(0, expected).Select(index => (long)index), events.Select(item => item.Seq));
     }
 
     /** 单页受请求里的字节预算约束, 响应带上整段条数, 下一页从上一页末尾续上。 */

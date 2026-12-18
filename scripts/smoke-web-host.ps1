@@ -54,7 +54,6 @@ $oldHome = $env:DSH_HOME
 $env:DSH_HOME = $homeDirectory
 $hostCommand = $null
 $webCommand = $null
-$ptyCommand = $null
 $configCommand = $null
 $client = $null
 $socket = $null
@@ -74,6 +73,12 @@ function Start-SmokeProcess([string]$Name, [string[]]$Arguments, [string]$Execut
         Output = $process.StandardOutput.ReadToEndAsync()
         Error = $process.StandardError.ReadToEndAsync()
     }
+}
+
+function Format-SmokeExit([PSCustomObject]$Command) {
+    $stdout = $Command.Output.GetAwaiter().GetResult()
+    $stderr = $Command.Error.GetAwaiter().GetResult()
+    return "exit=$($Command.Process.ExitCode); stdout=$stdout; stderr=$stderr"
 }
 
 function Send-SmokeRequest([int]$Id, [string]$Method, $Parameters = $null) {
@@ -105,27 +110,20 @@ try {
     $tuiExe = Join-Path $tuiDirectory $(if ($IsWindows) { 'dsharp.exe' } else { 'dsharp' })
     $configCommand = Start-SmokeProcess -Name 'config' -Arguments @('--dump-config') -Executable $tuiExe
     $configCommand.Process.WaitForExitAsync($deadline.Token).GetAwaiter().GetResult()
-    if ($configCommand.Process.ExitCode -ne 0) { throw 'Published CLI could not consume ID-mapped safety rules with scalar and list tool selectors' }
+    if ($configCommand.Process.ExitCode -ne 0) { throw "Published CLI could not consume ID-mapped safety rules with scalar and list tool selectors ($(Format-SmokeExit $configCommand))" }
     Write-Host 'Published CLI consumed typed ID-mapped safety rules, including scalar and list tool selectors.'
-    $ptyCommand = Start-SmokeProcess -Name 'pty' -Arguments @('tui', 'daemon')
-    $ptyEndpoint = Join-Path $homeDirectory $(if ($IsWindows) { 'run/dsh.port' } else { 'run/dsh.sock' })
-    while (-not (Test-Path $ptyEndpoint)) {
-        $deadline.Token.ThrowIfCancellationRequested()
-        if ($ptyCommand.Process.HasExited) { throw 'Published WebHost could not run the shared PTY daemon command' }
-        Start-Sleep -Milliseconds 50
-    }
     $hostCommand = Start-SmokeProcess -Name 'host' -Arguments @('host', 'serve')
     $hostEndpoint = Join-Path $homeDirectory $(if ($IsWindows) { 'run/host.port' } else { 'run/host.sock' })
     while (-not (Test-Path $hostEndpoint)) {
         $deadline.Token.ThrowIfCancellationRequested()
-        if ($hostCommand.Process.HasExited) { throw 'Published WebHost could not serve the shared Host command' }
+        if ($hostCommand.Process.HasExited) { throw "Published WebHost could not serve the shared Host command ($(Format-SmokeExit $hostCommand))" }
         Start-Sleep -Milliseconds 50
     }
     $webCommand = Start-SmokeProcess -Name 'web' -Arguments @('--port', '0')
     $portFile = Join-Path $homeDirectory 'run/web.port'
     while (-not (Test-Path $portFile)) {
         $deadline.Token.ThrowIfCancellationRequested()
-        if ($webCommand.Process.HasExited) { throw 'Published WebHost exited before announcing its endpoint' }
+        if ($webCommand.Process.HasExited) { throw "Published WebHost exited before announcing its endpoint ($(Format-SmokeExit $webCommand))" }
         Start-Sleep -Milliseconds 50
     }
     $port = (Get-Content $portFile -Raw).Trim()
@@ -209,7 +207,7 @@ try {
 } finally {
     if ($socket) { $socket.Dispose() }
     if ($client) { $client.Dispose() }
-    foreach ($command in @($webCommand, $hostCommand, $ptyCommand, $configCommand)) {
+    foreach ($command in @($webCommand, $hostCommand, $configCommand)) {
         if (-not $command) { continue }
         try {
             if (-not $command.Process.HasExited) { $command.Process.Kill($true) }
@@ -220,9 +218,15 @@ try {
     }
     $deadline.Dispose()
     $env:DSH_HOME = $oldHome
-    foreach ($name in @('web.err', 'host.err', 'pty.err', 'config.err')) {
+    foreach ($name in @('web.err', 'host.err', 'config.err')) {
         $log = Join-Path $homeDirectory $name
         if ((Test-Path $log) -and (Get-Item $log).Length -gt 0) { Get-Content $log | Write-Host }
     }
-    Remove-Item $homeDirectory -Recurse -Force
+    # 进程刚退出时文件句柄可能还在收尾: 重试清理临时 home, 不因清理失败掩盖真正的冒烟结果。
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        if (-not (Test-Path $homeDirectory)) { break }
+        try { Remove-Item $homeDirectory -Recurse -Force -ErrorAction Stop; break }
+        catch [IO.IOException], [UnauthorizedAccessException] { Start-Sleep -Milliseconds 100 }
+    }
+    if (Test-Path $homeDirectory) { Remove-Item $homeDirectory -Recurse -Force -ErrorAction SilentlyContinue }
 }

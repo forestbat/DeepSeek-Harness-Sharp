@@ -417,6 +417,7 @@ public sealed class McpGovernanceTests
     private sealed class TestAgent(Context ctx) : IAgent
     {
         public SessionId Id => Session.Id;
+        public AgentId AgentId => Session.Header.AgentId ?? AgentId.FromSession(Id);
         public Session Session { get; } = Session.Create(SessionId.Create("s1"), null, new SessionHeader
         {
             Version = SessionHeader.SessionFormatVersion,

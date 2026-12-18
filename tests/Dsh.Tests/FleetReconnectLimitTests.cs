@@ -28,6 +28,99 @@ public sealed class FleetReconnectLimitTests
         }
     }
 
+    [Fact]
+    public void Settings_ReadsTheProbeInterval_AndZeroDisablesTheProbe()
+    {
+        var home = TempTree.CreateDirectory("reconnect-probe-settings");
+        try
+        {
+            File.WriteAllText(Path.Combine(home, "settings.yaml"), "fleet:\n  machines: []\n  reconnect_probe_seconds: 15\n");
+            var probe = Assert.IsType<ReconnectSettings>(new MachineStore(new HarnessHome(home)).Load().Reconnect).ProbeInterval;
+            File.WriteAllText(Path.Combine(home, "settings.yaml"), "fleet:\n  machines: []\n  reconnect_probe_seconds: 0\n");
+            var off = Assert.IsType<ReconnectSettings>(new MachineStore(new HarnessHome(home)).Load().Reconnect).ProbeInterval;
+            Assert.Equal(TimeSpan.FromSeconds(15), probe);
+            Assert.Equal(TimeSpan.Zero, off);
+        }
+        finally
+        {
+            TempTree.Delete(home);
+        }
+    }
+
+    /**
+     * 触顶之后不再有密集重连, 但低频探测会按配置的间隔自己放行下一轮:
+     * 用户什么都不做, 停止提示也应出现第二次。
+     */
+    [Fact]
+    public async Task Reconnect_ProbesAgainAfterTheConfiguredInterval()
+    {
+        var home = TempTree.CreateDirectory("reconnect-probe");
+        try
+        {
+            var options = new FleetOptions
+            {
+                ClientName = "reconnect-probe",
+                InitialBackoff = TimeSpan.FromMilliseconds(1),
+                MaxBackoff = TimeSpan.FromMilliseconds(1),
+                ReconnectMaxAttempts = 2,
+                ReconnectProbeInterval = TimeSpan.FromMilliseconds(200),
+            };
+            await using var connection = new MachineConnection(MachineSpec.Local(home, "dead"), options);
+            var second = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var stops = 0;
+            connection.StateChanged += _ =>
+            {
+                if (connection.Detail?.Contains("已停止重试", StringComparison.Ordinal) == true
+                    && Interlocked.Increment(ref stops) == 2)
+                    second.TrySetResult();
+            };
+            connection.Start();
+
+            await second.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+            Assert.Equal(2, Volatile.Read(ref stops));
+        }
+        finally
+        {
+            TempTree.Delete(home);
+        }
+    }
+
+    /** 探测间隔配成 0 时只有用户动作能放行: 停在离线上等一段时间不应再出现第二次停止提示。 */
+    [Fact]
+    public async Task Reconnect_WithProbeDisabled_StaysParkedUntilTheUserActs()
+    {
+        var home = TempTree.CreateDirectory("reconnect-no-probe");
+        try
+        {
+            var options = new FleetOptions
+            {
+                ClientName = "reconnect-no-probe",
+                InitialBackoff = TimeSpan.FromMilliseconds(1),
+                MaxBackoff = TimeSpan.FromMilliseconds(1),
+                ReconnectMaxAttempts = 2,
+                ReconnectProbeInterval = TimeSpan.Zero,
+            };
+            await using var connection = new MachineConnection(MachineSpec.Local(home, "dead"), options);
+            var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var stops = 0;
+            connection.StateChanged += _ =>
+            {
+                if (connection.Detail?.Contains("已停止重试", StringComparison.Ordinal) == true
+                    && Interlocked.Increment(ref stops) == 1)
+                    stopped.TrySetResult();
+            };
+            connection.Start();
+            await stopped.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+
+            await Task.Delay(400, Ct);
+            Assert.Equal(1, Volatile.Read(ref stops));
+        }
+        finally
+        {
+            TempTree.Delete(home);
+        }
+    }
+
     /**
      * 用户下一次动作就是复位入口: 触顶后不重启 GUI 也能重新连, 但重连次数本身仍受上限约束。
      */
@@ -109,7 +202,7 @@ public sealed class FleetReconnectLimitTests
             Assert.Equal(1, Volatile.Read(ref stops));
             Assert.Equal(MachineConnectionState.Offline, connection.State);
 
-            await connection.RetryAsync();
+            connection.RequestReconnect();
             await resumed.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
         }
         finally

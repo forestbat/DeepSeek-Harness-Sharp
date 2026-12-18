@@ -175,6 +175,12 @@ public sealed class SessionEventGraphTests : IDisposable
         public void Rename(SessionId id, string title) => inner.Rename(id, title);
         public void Delete(SessionId id) => inner.Delete(id);
         public long StoredEventCount(SessionId id) => inner.StoredEventCount(id);
+
+        public event Action<SessionId>? Deleted
+        {
+            add => inner.Deleted += value;
+            remove => inner.Deleted -= value;
+        }
     }
 
     private static IReadOnlyList<StreamChunk> TextAnswer(string text) =>

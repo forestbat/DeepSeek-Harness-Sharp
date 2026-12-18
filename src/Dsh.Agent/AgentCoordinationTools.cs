@@ -1,0 +1,333 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Dsh.Core;
+using Dsh.Llm;
+using Dsh.Runtime;
+
+namespace Dsh.Agent;
+
+public sealed record AgentTargetsToolResult(
+    IReadOnlyList<AgentProfile> Agents);
+
+public sealed record AgentWakeToolResult(
+    AgentId AgentId,
+    SessionId SessionId,
+    string Status);
+
+public sealed record AgentSuspendToolResult(
+    AgentId AgentId,
+    bool Suspended);
+
+/** Registers model-facing agent coordination tools on ToolRuntime with AOT-safe static schemas and progressive disclosure. */
+public static class AgentCoordinationTools
+{
+    private static readonly ToolDisclosure CoordinationDisclosure = new(
+        "agent_coordination",
+        "纯本地长期持久 Agent 协作（创建、唤醒、挂起、跨会话消息与事件订阅）；`agent_*` 仅管理本机持久 `AgentId`（跨会话/调度/重启），跨机执行请用 `machine_*`，当前会话内一次性子代理请用 `subagent`/`send_message`/`interrupt_agent`/`list_agents`。",
+        DefaultVisible: false);
+
+    public static IDisposable Register(Context ctx)
+    {
+        var tools = ctx.Get<ToolRuntime>(ToolRuntime.ServiceName, false);
+        if (tools is null)
+            return new DisposeBag();
+
+        var bag = new DisposeBag(
+        [
+            tools.Register(TargetsTool(ctx)),
+            tools.Register(SpawnTool(ctx)),
+            tools.Register(WakeTool(ctx)),
+            tools.Register(SuspendTool(ctx)),
+            tools.Register(MessageTool(ctx)),
+        ]);
+        bag.Add(tools.Register(SubscribeTool(ctx, bag)));
+        return bag;
+    }
+
+    private static ToolDefinition TargetsTool(Context ctx) => new()
+    {
+        Name = "agent_targets",
+        Description = "List known local persistent agent profiles (local-only across sessions and schedules; use list_agents for ephemeral in-session subagents, or machine_* for remote hosts).",
+        Disclosure = CoordinationDisclosure,
+        Parameters = AgentToolSchema.ObjectSchema(new JsonObject()),
+        Output = AgentToolSchema.JsonOutput(AgentToolSchema.ObjectSchema(
+            new JsonObject
+            {
+                ["agents"] = new JsonObject { ["type"] = "array" },
+            },
+            disallowExtra: false,
+            "agents")),
+        IsConcurrencySafe = _ => true,
+        Execute = (_, _) =>
+        {
+            var manager = ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, false);
+            var profiles = manager?.List() ?? [];
+            return Task.FromResult<object?>(JsonSerializer.SerializeToElement(
+                new AgentTargetsToolResult(profiles),
+                DshAgentJsonContext.Default.AgentTargetsToolResult));
+        },
+    };
+
+    private static ToolDefinition SpawnTool(Context ctx) => new()
+    {
+        Name = "agent_spawn",
+        Description = "Spawn or run a local persistent agent across sessions and schedules (use subagent for ephemeral in-session child workers, or machine_* for remote hosts).",
+        Disclosure = CoordinationDisclosure,
+        Parameters = AgentToolSchema.ObjectSchema(new JsonObject
+        {
+            ["name"] = AgentToolSchema.Prop("string", "Display name for the spawned agent."),
+            ["prompt"] = AgentToolSchema.Prop("string", "Optional initial task prompt to send."),
+            ["cwd"] = AgentToolSchema.Prop("string", "Optional working directory."),
+            ["agent_id"] = AgentToolSchema.Prop("string", "Optional existing AgentId to resume or run."),
+            ["agent_preset"] = AgentToolSchema.Prop("string", "Optional agent preset name."),
+            ["wait_for_completion"] = AgentToolSchema.Prop("boolean", "Wait for the initial prompt turn to finish."),
+        }),
+        Output = AgentToolSchema.JsonOutput(AgentToolSchema.ObjectSchema(
+            new JsonObject
+            {
+                ["agentId"] = AgentToolSchema.Prop("string"),
+                ["sessionId"] = AgentToolSchema.Prop("string"),
+                ["state"] = AgentToolSchema.Prop("string"),
+                ["summary"] = AgentToolSchema.Prop("string"),
+                ["completed"] = AgentToolSchema.Prop("boolean"),
+                ["output"] = AgentToolSchema.Prop("string"),
+                ["error"] = AgentToolSchema.Prop("string"),
+                ["updatedAt"] = AgentToolSchema.Prop("integer"),
+                ["outcome"] = AgentToolSchema.Prop("string"),
+            },
+            disallowExtra: false,
+            "agentId", "state", "completed")),
+        Execute = async (args, exec) =>
+        {
+            var manager = ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName)
+                ?? throw new InvalidOperationException("agent_spawn requires the persistentAgents service");
+            var rawAgentId = AgentToolSchema.OptionalString(args, "agent_id");
+            var agentId = rawAgentId is { Length: > 0 } ? AgentId.Create(rawAgentId) : (AgentId?)null;
+            var name = AgentToolSchema.OptionalString(args, "name") ?? rawAgentId ?? $"agent-{Guid.NewGuid():N}"[..14];
+            var registration = new AgentProfileRegistration(
+                name,
+                AgentId: agentId,
+                Cwd: AgentToolSchema.OptionalString(args, "cwd"),
+                AgentPreset: AgentToolSchema.OptionalString(args, "agent_preset"));
+            var snapshot = await manager.SpawnAsync(
+                registration,
+                prompt: AgentToolSchema.OptionalString(args, "prompt"),
+                waitForCompletion: AgentToolSchema.BoolOr(args, "wait_for_completion", false),
+                sender: SenderFrom(exec.Agent),
+                cancellationToken: exec.Signal).ConfigureAwait(false);
+            return JsonSerializer.SerializeToElement(snapshot, DshAgentJsonContext.Default.AgentExecutionSnapshot);
+        },
+    };
+
+    private static ToolDefinition WakeTool(Context ctx) => new()
+    {
+        Name = "agent_wake",
+        Description = "Wake a suspended or offline persistent agent by AgentId and flush its offline mailbox.",
+        Disclosure = CoordinationDisclosure,
+        Parameters = AgentToolSchema.ObjectSchema(
+            new JsonObject
+            {
+                ["agent_id"] = AgentToolSchema.Prop("string", "Target AgentId to wake."),
+            },
+            disallowExtra: true,
+            "agent_id"),
+        Output = AgentToolSchema.JsonOutput(AgentToolSchema.ObjectSchema(
+            new JsonObject
+            {
+                ["agentId"] = AgentToolSchema.Prop("string"),
+                ["sessionId"] = AgentToolSchema.Prop("string"),
+                ["status"] = AgentToolSchema.Prop("string"),
+            },
+            disallowExtra: false,
+            "agentId", "sessionId", "status")),
+        Execute = async (args, exec) =>
+        {
+            var manager = ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName)
+                ?? throw new InvalidOperationException("agent_wake requires the persistentAgents service");
+            var agentId = AgentToolSchema.RequireString(args, "agent_id");
+            var agent = await manager.WakeAsync(AgentId.Create(agentId), exec.Signal).ConfigureAwait(false);
+            return JsonSerializer.SerializeToElement(
+                new AgentWakeToolResult(agent.AgentId, agent.Id, agent.Status.ToString()),
+                DshAgentJsonContext.Default.AgentWakeToolResult);
+        },
+    };
+
+    private static ToolDefinition SuspendTool(Context ctx) => new()
+    {
+        Name = "agent_suspend",
+        Description = "Suspend a live persistent agent by AgentId, releasing its runtime handle while keeping its profile and session on disk.",
+        Disclosure = CoordinationDisclosure,
+        Parameters = AgentToolSchema.ObjectSchema(
+            new JsonObject
+            {
+                ["agent_id"] = AgentToolSchema.Prop("string", "Target AgentId to suspend."),
+            },
+            disallowExtra: true,
+            "agent_id"),
+        Output = AgentToolSchema.JsonOutput(AgentToolSchema.ObjectSchema(
+            new JsonObject
+            {
+                ["agentId"] = AgentToolSchema.Prop("string"),
+                ["suspended"] = AgentToolSchema.Prop("boolean"),
+            },
+            disallowExtra: false,
+            "agentId", "suspended")),
+        Execute = async (args, exec) =>
+        {
+            var manager = ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName)
+                ?? throw new InvalidOperationException("agent_suspend requires the persistentAgents service");
+            var targetId = AgentId.Create(AgentToolSchema.RequireString(args, "agent_id"));
+            if (exec.Agent?.AgentId == targetId)
+                throw new InvalidOperationException($"agent \"{targetId}\" cannot suspend itself from within its own running turn");
+            await manager.SuspendAsync(targetId, exec.Signal).ConfigureAwait(false);
+            return JsonSerializer.SerializeToElement(
+                new AgentSuspendToolResult(targetId, true),
+                DshAgentJsonContext.Default.AgentSuspendToolResult);
+        },
+    };
+
+    private static ToolDefinition MessageTool(Context ctx) => new()
+    {
+        Name = "agent_message",
+        Description = "Send an envelope to a persistent target AgentId across sessions or offline storage (use send_message for ephemeral in-session subagents).",
+        Disclosure = CoordinationDisclosure,
+        Parameters = AgentToolSchema.ObjectSchema(
+            new JsonObject
+            {
+                ["target_agent_id"] = AgentToolSchema.Prop("string", "Target AgentId."),
+                ["body"] = AgentToolSchema.Prop("string", "Message body."),
+                ["intent"] = AgentToolSchema.Prop("string", "Message intent: notify, task, steer, or control."),
+                ["target_session_id"] = AgentToolSchema.Prop("string", "Optional specific SessionId under the target agent."),
+                ["correlation_id"] = AgentToolSchema.Prop("string", "Optional correlation id."),
+                ["idempotency_key"] = AgentToolSchema.Prop("string", "Optional idempotency key for deduplication."),
+                ["wake_if_suspended"] = AgentToolSchema.Prop("boolean", "Wake suspended target agent if true (default true)."),
+            },
+            disallowExtra: true,
+            "target_agent_id", "body"),
+        Output = AgentToolSchema.JsonOutput(AgentToolSchema.ObjectSchema(
+            new JsonObject
+            {
+                ["envelopeId"] = AgentToolSchema.Prop("string"),
+                ["status"] = AgentToolSchema.Prop("string"),
+                ["targetAgentId"] = AgentToolSchema.Prop("string"),
+                ["deliveredSessionId"] = AgentToolSchema.Prop("string"),
+                ["reason"] = AgentToolSchema.Prop("string"),
+                ["deliveredMessageId"] = AgentToolSchema.Prop("string"),
+            },
+            disallowExtra: false,
+            "envelopeId", "status", "targetAgentId")),
+        Execute = async (args, exec) =>
+        {
+            var bus = ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName)
+                ?? throw new InvalidOperationException("agent_message requires the agentBus service");
+            var targetId = AgentId.Create(AgentToolSchema.RequireString(args, "target_agent_id"));
+            var body = AgentToolSchema.RequireString(args, "body");
+            var intentText = AgentToolSchema.OptionalString(args, "intent");
+            var intent = intentText is not null && Enum.TryParse<AgentMessageIntent>(intentText, ignoreCase: true, out var parsedIntent)
+                ? parsedIntent
+                : AgentMessageIntent.Task;
+            var targetSessionText = AgentToolSchema.OptionalString(args, "target_session_id");
+            var trust = AgentEnvelopeFactory.ResolveAgentTrust(AgentTurnAttribution.Current);
+            var envelope = AgentEnvelopeFactory.Create(
+                targetId,
+                SenderFrom(exec.Agent),
+                trust,
+                intent,
+                body,
+                targetSessionId: targetSessionText is { Length: > 0 } ? SessionId.Create(targetSessionText) : null,
+                correlationId: AgentToolSchema.OptionalString(args, "correlation_id"),
+                idempotencyKey: AgentToolSchema.OptionalString(args, "idempotency_key"),
+                wakeIfSuspended: AgentToolSchema.BoolOr(args, "wake_if_suspended", true));
+            var delivery = await bus.SendAsync(envelope, exec.Signal).ConfigureAwait(false);
+            return JsonSerializer.SerializeToElement(delivery, DshAgentJsonContext.Default.AgentDeliveryResult);
+        },
+    };
+
+    private static readonly AgentRuntimeEventKind[] DefaultWakeSubscriptionKinds =
+    [
+        AgentRuntimeEventKind.TurnCompleted,
+        AgentRuntimeEventKind.TurnFailed,
+        AgentRuntimeEventKind.ApprovalRequested,
+    ];
+
+    private static ToolDefinition SubscribeTool(Context ctx, DisposeBag subscriptions) => new()
+    {
+        Name = "agent_subscribe",
+        Description = "Subscribe a persistent agent to runtime lifecycle events emitted by another AgentId.",
+        Disclosure = CoordinationDisclosure,
+        Parameters = AgentToolSchema.ObjectSchema(
+            new JsonObject
+            {
+                ["publisher_agent_id"] = AgentToolSchema.Prop("string", "Publisher AgentId to observe."),
+                ["subscriber_agent_id"] = AgentToolSchema.Prop("string", "Subscriber AgentId (defaults to caller agent)."),
+                ["kinds"] = new JsonObject
+                {
+                    ["type"] = "array",
+                    ["items"] = new JsonObject { ["type"] = "string" },
+                    ["description"] = "Optional list of AgentRuntimeEventKind values.",
+                },
+                ["wake_subscriber"] = AgentToolSchema.Prop("boolean", "Wake subscriber if suspended when event occurs (default true)."),
+            },
+            disallowExtra: true,
+            "publisher_agent_id"),
+        Output = AgentToolSchema.JsonOutput(AgentToolSchema.ObjectSchema(
+            new JsonObject
+            {
+                ["subscriptionId"] = AgentToolSchema.Prop("string"),
+                ["publisherAgentId"] = AgentToolSchema.Prop("string"),
+                ["subscriberAgentId"] = AgentToolSchema.Prop("string"),
+                ["kinds"] = new JsonObject
+                {
+                    ["type"] = "array",
+                    ["items"] = new JsonObject { ["type"] = "string" },
+                },
+                ["wakeSubscriber"] = AgentToolSchema.Prop("boolean"),
+            },
+            disallowExtra: false,
+            "subscriptionId", "publisherAgentId", "wakeSubscriber")),
+        Execute = (args, exec) =>
+        {
+            var bus = ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName)
+                ?? throw new InvalidOperationException("agent_subscribe requires the agentBus service");
+            var publisherId = AgentId.Create(AgentToolSchema.RequireString(args, "publisher_agent_id"));
+            var subscriberText = AgentToolSchema.OptionalString(args, "subscriber_agent_id");
+            AgentId? subscriberId = subscriberText is { Length: > 0 }
+                ? AgentId.Create(subscriberText)
+                : exec.Agent?.AgentId;
+            var wakeSubscriber = AgentToolSchema.BoolOr(args, "wake_subscriber", true);
+            var kinds = ParseKinds(args);
+            if (kinds is null && wakeSubscriber)
+                kinds = DefaultWakeSubscriptionKinds;
+            var subscription = new AgentEventSubscription(
+                $"sub-{Guid.NewGuid():N}",
+                publisherId,
+                subscriberId,
+                kinds,
+                wakeSubscriber);
+            var handle = bus.Subscribe(subscription);
+            subscriptions.Add(handle);
+            return Task.FromResult<object?>(
+                JsonSerializer.SerializeToElement(subscription, DshAgentJsonContext.Default.AgentEventSubscription));
+        },
+    };
+
+    private static IReadOnlyList<AgentRuntimeEventKind>? ParseKinds(JsonElement args)
+    {
+        if (args.ValueKind != JsonValueKind.Object || !args.TryGetProperty("kinds", out var element) || element.ValueKind != JsonValueKind.Array)
+            return null;
+        var parsed = new List<AgentRuntimeEventKind>();
+        foreach (var item in element.EnumerateArray())
+        {
+            if (item.ValueKind == JsonValueKind.String
+                && Enum.TryParse<AgentRuntimeEventKind>(item.GetString(), ignoreCase: true, out var kind))
+            {
+                parsed.Add(kind);
+            }
+        }
+        return parsed.Count > 0 ? parsed : null;
+    }
+
+    private static MessagePrincipal SenderFrom(IAgent? agent)
+        => AgentEnvelopeFactory.PrincipalForAgent(agent, "coordination-tools", "AgentCoordinationTools");
+
+}

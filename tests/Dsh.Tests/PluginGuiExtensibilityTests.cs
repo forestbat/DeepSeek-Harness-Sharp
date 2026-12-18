@@ -360,12 +360,10 @@ public sealed class PluginGuiExtensibilityTests
                 var statusText = FindControlByText<TextBlock>(chatView.FindControl<ItemsControl>("PluginStatusHost")!, "status:v1-banner");
                 Assert.True(statusText.IsEffectivelyVisible);
 
-                viewModel.ShowSettingsCommand.Execute(null);
-                var pluginsNav = viewModel.Preferences.Sections.Single(section => section.Section == SettingsSection.Plugins);
-                pluginsNav.SelectCommand!.Execute(pluginsNav);
+                viewModel.ShowMarketCommand.Execute(null);
                 Render(window);
-                var settingsView = window.GetVisualDescendants().OfType<SettingsPageView>().Single();
-                var panelHost = settingsView.FindControl<ItemsControl>("PluginSettingsPanelsHost")!;
+                var marketView = window.GetVisualDescendants().OfType<MarketPageView>().Single();
+                var panelHost = marketView.FindControl<ItemsControl>("PluginSettingsPanelsHost")!;
                 Assert.True(FindControlByText<TextBlock>(panelHost, "插件检视面板").IsEffectivelyVisible);
                 Assert.True(FindControlByText<TextBlock>(panelHost, "settings:v1-banner").IsEffectivelyVisible);
 

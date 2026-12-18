@@ -23,21 +23,32 @@ public sealed class DeepSeekAccountRouteTests
     private const string ListingJson = """
         {"object":"list","data":[
           {"id":"deepseek-flash","object":"model","name":"DeepSeek-V4.1-Flash","context_window":1048576,
-           "max_output_tokens":393216,"input_modalities":["text","image"],
+           "max_output_tokens":393216,"input_modalities":["text","image"],"output_modalities":["text"],
+           "api_capabilities":{"anthropic_messages":{"system_prompt_update":"in-history","tool_update":"addition-only"}},
            "effort":{"supported_levels":["low","high","max"],"default_level":"high"}},
           {"id":"deepseek-v4-pro","object":"model","name":"DeepSeek-V4-Pro","context_window":1048576,
-           "max_output_tokens":393216,"input_modalities":["text"],
+           "max_output_tokens":393216,"input_modalities":["text"],"output_modalities":["text"],
+           "api_capabilities":{"anthropic_messages":{"system_prompt_update":"in-history"}},
            "effort":{"supported_levels":["low","high","max"],"default_level":"high"}}]}
         """;
 
-    /** 每行都以 '\n' 结束(含最后一行): SSE 解析器按行推进, 缺行尾会把最后一帧丢掉。 */
+    /** Each SSE line terminates with '\n' so the line-based SSE parser yields message_stop cleanly. */
     private static readonly string Sse = string.Join('\n',
     [
-        """data: {"choices":[{"delta":{"content":"ok"}}]}""",
+        "event: message_start",
+        """data: {"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":0}}}""",
         "",
-        """data: {"choices":[{"delta":{},"finish_reason":"stop"}]}""",
+        "event: content_block_start",
+        """data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ok"}}""",
         "",
-        "data: [DONE]",
+        "event: content_block_stop",
+        """data: {"type":"content_block_stop","index":0}""",
+        "",
+        "event: message_delta",
+        """data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}""",
+        "",
+        "event: message_stop",
+        """data: {"type":"message_stop"}""",
         "",
         "",
     ]);
@@ -60,7 +71,7 @@ public sealed class DeepSeekAccountRouteTests
         var (text, failure) = await StreamAsync(llm, "deepseek-flash");
         Assert.Null(failure);
         Assert.Equal("ok", text);
-        var chat = Assert.Single(endpoint.Requests, request => request.Path.EndsWith("/chat/completions", StringComparison.Ordinal));
+        var chat = Assert.Single(endpoint.Requests, request => request.Path.EndsWith("/v1/messages", StringComparison.Ordinal));
         Assert.Equal("account-token", chat.Header(LlmCredential.DshAuthTokenHeader));
         Assert.Null(chat.Header("Authorization"));
         // 清单可能被多处各问一次(适配器发现 + 账号路由), 只要求它们都带账号令牌。
@@ -112,8 +123,9 @@ public sealed class DeepSeekAccountRouteTests
 
         Assert.Null(failure);
         Assert.Equal("ok", text);
-        var chat = Assert.Single(endpoint.Requests, request => request.Path.EndsWith("/chat/completions", StringComparison.Ordinal));
-        Assert.Equal("Bearer sk-test", chat.Header("Authorization"));
+        var chat = Assert.Single(endpoint.Requests, request => request.Path.EndsWith("/v1/messages", StringComparison.Ordinal));
+        Assert.Equal("sk-test", chat.Header("x-api-key"));
+        Assert.Null(chat.Header("Authorization"));
         Assert.Null(chat.Header(LlmCredential.DshAuthTokenHeader));
     }
 
@@ -152,7 +164,7 @@ public sealed class DeepSeekAccountRouteTests
         var model = await fixture.RunTurnAsync(TestContext.Current.CancellationToken);
 
         Assert.Equal("deepseek-flash", model);
-        var chats = endpoint.Requests.Where(request => request.Path.EndsWith("/chat/completions", StringComparison.Ordinal)).ToList();
+        var chats = endpoint.Requests.Where(request => request.Path.EndsWith("/v1/messages", StringComparison.Ordinal)).ToList();
         Assert.NotEmpty(chats);
         Assert.All(chats, chat => Assert.Equal("account-token", chat.Header(LlmCredential.DshAuthTokenHeader)));
     }
@@ -171,9 +183,9 @@ public sealed class DeepSeekAccountRouteTests
         var llm = app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!;
         Assert.DoesNotContain(llm.ListProviders(), provider => provider.Id == "deepseek-account");
         Assert.Equal("deepseek-flash", model);
-        var chats = endpoint.Requests.Where(request => request.Path.EndsWith("/chat/completions", StringComparison.Ordinal)).ToList();
+        var chats = endpoint.Requests.Where(request => request.Path.EndsWith("/v1/messages", StringComparison.Ordinal)).ToList();
         Assert.NotEmpty(chats);
-        Assert.All(chats, chat => Assert.Equal("Bearer sk-test", chat.Header("Authorization")));
+        Assert.All(chats, chat => Assert.Equal("sk-test", chat.Header("x-api-key")));
         var settings = HarnessSettings.Load(home.Home);
         Assert.DoesNotContain("deepseek-account", settings.Providers.Keys);
     }
@@ -237,7 +249,7 @@ public sealed class DeepSeekAccountRouteTests
         await using var restartedFixture = await AgentFixture.StartAsync(restarted.Ctx);
         Assert.Equal("deepseek-flash", await restartedFixture.RunTurnAsync(
             new AgentOptions(Provider: restarted.Provider, Model: restarted.Model), TestContext.Current.CancellationToken));
-        var chats = endpoint.Requests.Where(request => request.Path.EndsWith("/chat/completions", StringComparison.Ordinal)).ToArray();
+        var chats = endpoint.Requests.Where(request => request.Path.EndsWith("/v1/messages", StringComparison.Ordinal)).ToArray();
         Assert.NotEmpty(chats);
         Assert.All(chats, chat =>
         {
@@ -288,8 +300,7 @@ public sealed class DeepSeekAccountRouteTests
     {
         public TestHome(string settings, bool signedIn)
         {
-            Root = Path.Combine(Path.GetTempPath(), $"dsh-account-route-{Guid.NewGuid():N}");
-            Directory.CreateDirectory(Root);
+            Root = TempTree.CreateDirectory("account-route");
             File.WriteAllText(Path.Combine(Root, "settings.yaml"), settings);
             Home = new HarnessHome(Root);
             if (signedIn)
@@ -300,7 +311,7 @@ public sealed class DeepSeekAccountRouteTests
 
         public HarnessHome Home { get; }
 
-        public void Dispose() => Directory.Delete(Root, true);
+        public void Dispose() => TempTree.Delete(Root);
 
         private static string PlatformOrigin(string settings)
             => settings.Split('\n')
@@ -430,7 +441,7 @@ public sealed class DeepSeekAccountRouteTests
                     _modelListingRejected.TrySetResult();
                 return;
             }
-            if (!path.EndsWith("/chat/completions", StringComparison.Ordinal))
+            if (!path.EndsWith("/v1/messages", StringComparison.Ordinal))
             {
                 context.Response.StatusCode = StatusCodes.Status404NotFound;
                 return;

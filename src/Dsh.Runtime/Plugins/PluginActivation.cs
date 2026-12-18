@@ -349,6 +349,7 @@ public sealed class PluginActivation
                 Ctx.Root.Scheduler.OnActivationStateChanged();
                 break;
         }
+        Ctx.Root.Scheduler.NotifyActivationStateChanged();
     }
 
     /**
@@ -377,7 +378,7 @@ public sealed class PluginActivation
 
     internal async Task<bool> DisposeEffectsAsync()
     {
-        await Effects.DisposeAllAsync(error => Ctx.Logger.Error("%s", error));
+        await Effects.DisposeAllAsync(error => Ctx.Logger.Error("%s", error)).ConfigureAwait(false);
         return PendingUnload;
     }
 

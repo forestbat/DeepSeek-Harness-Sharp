@@ -26,6 +26,7 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
     private readonly HarnessSessionTracker _tracker;
     private readonly SoftwareService? _ownedSoftware;
     private readonly IDisposable _paneTools;
+    private readonly EffectHandle _shareAuthority;
 
     private HarnessRemoteHostBackend(HarnessApp app, AcpSessionServices services, HostPtySessions ptys, ExternalAgentSessions agents)
     {
@@ -68,6 +69,7 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
         var shareStateDirectory = app.Ctx.GetProp("hostShareStateDirectory") as string ?? Path.Combine(app.Home.HostPath, "share");
         ShareControl = new HostShareControl(shareStateDirectory);
         app.Ctx.SetOwn(HostShareControl.PropName, ShareControl);
+        _shareAuthority = app.Ctx.Provide(IHostShareRoomSpaceAuthority.ServiceName, new HostShareRoomSpaceAuthority(ShareControl));
         Share = new HarnessRemoteShareBackend(app.Home, ShareControl,
             () => ReadShareSettings(app),
             () => ReadSafetyRules(app));
@@ -142,6 +144,7 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
     /** Stop notifications first; release decisions before agents; persist the registry after daemon owners detach. */
     public async ValueTask DisposeAsync()
     {
+        await _shareAuthority.DisposeAsync().ConfigureAwait(false);
         await ShareControl.DisposeAsync().ConfigureAwait(false);
         await Notifications.DisposeAsync().ConfigureAwait(false);
         _decisions.Dispose();

@@ -30,6 +30,10 @@ on:
         description: '复用某次已完成运行的产物（该运行的提交必须就是 tag 指向的提交）；留空则重新构建'
         required: false
         default: ''
+      ci_run_id:
+        description: '复用某次已完成 CI 测试运行的结果（省略则按 tag SHA 查找）；用于修复非产品文件后不重跑 CI 的补发'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -138,11 +142,20 @@ jobs:
           echo "reuse=false" >> "$GITHUB_OUTPUT"
           echo "reuse_run_id=" >> "$GITHUB_OUTPUT"
 
-          RUN_ID=$(gh api "repos/$REPOSITORY/actions/runs?head_sha=$SHA&per_page=100" \
-            --jq '[.workflow_runs[] | select(.name == "构建校验")][0].id // empty')
-          if [ -z "$RUN_ID" ]; then
-            echo "::error::找不到 $SHA 的 ci.yml 运行: 该提交可能只有文档改动(被 paths-ignore 跳过), 或 CI 还没被触发"
-            exit 1
+          CI_RUN_ID='${{ inputs.ci_run_id }}'
+          if [ -n "$CI_RUN_ID" ]; then
+            RUN_ID="$CI_RUN_ID"
+            CI_RUN_SHA=$(gh api "repos/$REPOSITORY/actions/runs/$RUN_ID" --jq '.head_sha')
+            if [ "$CI_RUN_SHA" != "$SHA" ]; then
+              echo "::warning::复用指定的 CI 运行 $RUN_ID ($CI_RUN_SHA)，它与 tag 提交 $SHA 不同；仅用于只改非产品文件后的补发"
+            fi
+          else
+            RUN_ID=$(gh api "repos/$REPOSITORY/actions/runs?head_sha=$SHA&per_page=100" \
+              --jq '[.workflow_runs[] | select(.name == "构建校验")][0].id // empty')
+            if [ -z "$RUN_ID" ]; then
+              echo "::error::找不到 $SHA 的 ci.yml 运行: 该提交可能只有文档改动(被 paths-ignore 跳过), 或 CI 还没被触发"
+              exit 1
+            fi
           fi
           # tag 推送与 CI 是同时开始的: 那一刻 CI 还在排队, 逐作业结论根本还不存在。
           # 用 gh 自己等它收尾(上限 100 分钟), 不要把时间竞态判成发布失败。
@@ -319,9 +332,12 @@ jobs:
           fi
           WEB_PUB="Dsh.WebHost/bin/Release/net11.0/$RID/publish"
           if [ -d "$WEB_PUB" ]; then
-            # Web 那份单独成包: 同样在冒烟之前压, 让冒烟跑的就是压过的产物。
+            # Web 那份单独成包: Windows 同样在冒烟之前压, 让冒烟跑的就是压过的产物。
+            # Linux 上 UPX 压缩 ELF 运行时会让 .NET 主机启动即退出; macOS 的 UPX 不压 Mach-O 镜像, 不产生收益。
             rm -f "$WEB_PUB"/*.pdb "$WEB_PUB"/*.dbg
-            pwsh -NoProfile -File scripts/compress-with-upx.ps1 -Directory "$WEB_PUB" -Force
+            if [ "$RUNNER_OS" = "Windows" ]; then
+              pwsh -NoProfile -File scripts/compress-with-upx.ps1 -Directory "$WEB_PUB" -Force
+            fi
             pwsh -NoProfile -File scripts/smoke-web-host.ps1 \
               -WebPublishDir "$WEB_PUB" \
               -TuiPublishDir "DeepSeek-Harness-Sharp/bin/Release/net11.0/$RID/publish" \
@@ -357,7 +373,10 @@ jobs:
           # 包体压缩: 只压可执行文件与原生库(托管程序集没有解包桩, 压了 CLR 就加载不了);
           # --force 也压开了 Control Flow Guard 的原生库 —— 那几个正是包里最大的几个, 它们的 CFG 元数据随打包一起失效。
           # 这一步在冒烟之前: 后面各平台的验证跑的就是压过的产物。
-          pwsh -NoProfile -File scripts/compress-with-upx.ps1 -Directory "$STAGE" -Force
+          # Linux 的 UPX 会破坏自包含 .NET ELF 运行时启动, macOS 的 UPX 不压 Mach-O 镜像; 仅 Windows 压缩。
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            pwsh -NoProfile -File scripts/compress-with-upx.ps1 -Directory "$STAGE" -Force
+          fi
           echo "staging 文件数: $(find "$STAGE" -type f | wc -l)"
           echo "staging 体积: $(du -sh "$STAGE" | cut -f1)"
 
@@ -491,7 +510,7 @@ jobs:
   release:
     name: 创建/更新 Release
     needs: [prepare, gate, build, android]
-    if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.dry_run) && (needs.gate.outputs.matrix != '[]' || needs.gate.outputs.android == 'true' || needs.gate.outputs.reuse == 'true') && needs.build.result != 'cancelled' && needs.android.result != 'cancelled' }}
+    if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.dry_run) && needs.gate.result == 'success' && (needs.gate.outputs.matrix != '[]' || needs.gate.outputs.android == 'true' || needs.gate.outputs.reuse == 'true') && (needs.gate.outputs.reuse == 'true' || needs.build.result == 'success' || (needs.gate.outputs.matrix == '[]' && needs.build.result == 'skipped')) && (needs.android.result == 'success' || needs.android.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
