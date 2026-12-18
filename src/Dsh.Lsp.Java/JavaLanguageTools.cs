@@ -13,21 +13,23 @@ public sealed class JavaLanguageTools(JavaAnalyzer analyzer, JavaFlowProvider fl
 {
     private const string LanguageId = "java";
 
+    private const string Coordinates = LspToolSupport.CoordinateDescription;
+
     public LanguageInfoProfile Profile => JavaProfiles.Java;
 
     public IReadOnlyList<LspTool> CreateTools() =>
     [
         Tool("type_members",
-            "List the members the Java type at one position declares, with accessibility, static, and each member's type.",
-            ["path", "line", "character"],
+            "List the members the Java type at one position declares, with accessibility, static, and each member's type. " + Coordinates,
+            ["path", "line"],
             MembersAsync),
         Tool("generics",
-            "Report the Java type at one position with its erasure and its type arguments, including wildcard bounds.",
-            ["path", "line", "character"],
+            "Report the Java type at one position with its erasure and its type arguments, including wildcard bounds. " + Coordinates,
+            ["path", "line"],
             GenericsAsync),
         Tool("flow",
-            "Return the control-flow graph of the Java method enclosing a position: statements, branches and def-use.",
-            ["path", "line", "character"],
+            "Return the control-flow graph of the Java method enclosing a position: statements, branches and def-use. " + Coordinates,
+            ["path", "line"],
             FlowAsync),
         Tool("project",
             "Report the Java project model for a file: source path, sibling sources, imports and javac release level.",
@@ -48,8 +50,7 @@ public sealed class JavaLanguageTools(JavaAnalyzer analyzer, JavaFlowProvider fl
         };
         if (parameters.Contains("line"))
             properties["line"] = LspToolSupport.LineParameter();
-        if (parameters.Contains("character"))
-            properties["character"] = LspToolSupport.CharacterParameter();
+        properties["character"] = LspToolSupport.CharacterParameter();
         return new LspTool
         {
             Name = $"{LanguageId}_{name}",
@@ -62,13 +63,19 @@ public sealed class JavaLanguageTools(JavaAnalyzer analyzer, JavaFlowProvider fl
     private async Task<object?> MembersAsync(JsonElement args, LspToolCall call)
     {
         var (expression, erasure) = await ResolveAsync(args, call).ConfigureAwait(false);
+        var members = expression?.Members;
+        // 坐标上本来就没有类型时, 空成员表说的是"这个位置没有类型", 与"这个类型没有成员"不是一回事。
         return new JsonObject
         {
             ["languageId"] = LanguageId,
-            ["metadata"] = Metadata(expression?.Members is null or { Count: 0 }, "the position does not name a type"),
+            ["metadata"] = expression is null
+                ? Metadata(true, "no type at this position: pass a position on a type declaration")
+                : Metadata(members is null || members.Count == 0, members is null
+                    ? "the position names no type"
+                    : members.Count == 0 ? "the type at this position declares no members" : null),
             ["type"] = expression is null ? null : LspTypeRenderer.Expression(expression),
             ["erasure"] = erasure,
-            ["members"] = expression?.Members is { Count: > 0 } members
+            ["members"] = members is { Count: > 0 }
                 ? new JsonArray(members.Select(member => (JsonNode?)new JsonObject
                 {
                     ["name"] = member.Name,
@@ -185,7 +192,7 @@ public sealed class JavaLanguageTools(JavaAnalyzer analyzer, JavaFlowProvider fl
         return (JavaSemantics.Type(result.Value), JavaSemantics.Erasure(result.Value));
     }
 
-    private JsonObject Metadata(bool partial, string missing)
+    private JsonObject Metadata(bool partial, string? missing)
         => LspToolSupport.Metadata(analyzer.Name, partial, partial ? analyzer.LastError ?? missing : null);
 
     private static JsonObject Unavailable(string? reason)

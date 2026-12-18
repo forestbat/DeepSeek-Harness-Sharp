@@ -34,7 +34,6 @@ public sealed class XmlLanguageTools : ILanguageToolProvider
                 new JsonObject
                 {
                     ["path"] = LspToolSupport.PathParameter(),
-                    ["root"] = LspToolSupport.RootParameter(),
                     ["depth"] = LspToolSupport.NumberParameter("Maximum element depth to return."),
                 },
                 "path"),
@@ -49,7 +48,6 @@ public sealed class XmlLanguageTools : ILanguageToolProvider
                 {
                     ["path"] = LspToolSupport.PathParameter(),
                     ["schema_path"] = LspToolSupport.StringParameter("Path to the XSD schema."),
-                    ["root"] = LspToolSupport.RootParameter(),
                 },
                 "path",
                 "schema_path"),

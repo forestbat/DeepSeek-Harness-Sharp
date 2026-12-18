@@ -37,7 +37,8 @@ public sealed class CSharpLanguageTools(CSharpTypeProvider types, CSharpFlowProv
             new()
             {
                 Name = "csharp_type_members",
-                Description = "List the members of the C# type at one position: accessibility, static/abstract/virtual, init and required, nullable annotations, record-generated members.",
+                Description = "List the members of the C# type at one position: accessibility, static/abstract/virtual, init and required, nullable annotations, record-generated members. "
+                    + LspToolSupport.CoordinateDescription,
                 Parameters = LspToolSupport.Parameters(
                     new JsonObject
                     {
@@ -45,13 +46,15 @@ public sealed class CSharpLanguageTools(CSharpTypeProvider types, CSharpFlowProv
                         ["line"] = LspToolSupport.LineParameter(),
                         ["character"] = LspToolSupport.CharacterParameter(),
                     },
-                    "path"),
+                    "path",
+                    "line"),
                 Execute = (args, call) => MembersAsync(args, call),
             },
             new()
             {
                 Name = "csharp_conversions",
-                Description = "List the implicit, explicit and user-defined conversions of the C# type at one position.",
+                Description = "List the implicit, explicit and user-defined conversions of the C# type at one position. "
+                    + LspToolSupport.CoordinateDescription,
                 Parameters = LspToolSupport.Parameters(
                     new JsonObject
                     {
@@ -59,13 +62,15 @@ public sealed class CSharpLanguageTools(CSharpTypeProvider types, CSharpFlowProv
                         ["line"] = LspToolSupport.LineParameter(),
                         ["character"] = LspToolSupport.CharacterParameter(),
                     },
-                    "path"),
+                    "path",
+                    "line"),
                 Execute = (args, call) => ConversionsAsync(args, call),
             },
             new()
             {
                 Name = "csharp_flow",
-                Description = "Return the Roslyn control flow graph for a range: blocks, def-use, exception edges and async continuations.",
+                Description = "Return the Roslyn control flow graph for a range: blocks, def-use, exception edges and async continuations. "
+                    + LspToolSupport.CoordinateDescription,
                 Parameters = LspToolSupport.Parameters(
                     new JsonObject
                     {
@@ -75,16 +80,22 @@ public sealed class CSharpLanguageTools(CSharpTypeProvider types, CSharpFlowProv
                         ["end_line"] = LspToolSupport.LineParameter("1-based last line of the range."),
                         ["end_character"] = LspToolSupport.CharacterParameter(),
                     },
-                    "path"),
+                    "path",
+                    "line"),
                 Execute = (args, call) => FlowAsync(args, call),
             },
         };
         tools.Add(new LspTool
         {
             Name = "csharp_project",
-            Description = "Report the C# compilation unit for a file: source files, referenced assemblies and language version.",
+            Description = "Report the C# compilation unit for a file: source files, referenced assembly names and language version. "
+                + "Pass references=true to list every referenced assembly path.",
             Parameters = LspToolSupport.Parameters(
-                new JsonObject { ["path"] = LspToolSupport.PathParameter() },
+                new JsonObject
+                {
+                    ["path"] = LspToolSupport.PathParameter(),
+                    ["references"] = LspToolSupport.BooleanParameter("List every referenced assembly path; false reports only their count."),
+                },
                 "path"),
             Execute = (args, call) => ProjectAsync(args, call),
         });
@@ -96,15 +107,21 @@ public sealed class CSharpLanguageTools(CSharpTypeProvider types, CSharpFlowProv
     {
         var (document, range) = await LocateAsync(args, call).ConfigureAwait(false);
         var expression = await types.ResolveAsync(document, range, call.Signal).ConfigureAwait(false);
+        var members = expression?.Members;
+        // 坐标上本来就没有类型时, 空成员表说的是"这个位置没有类型", 与"这个类型没有成员"不是一回事。
         return new JsonObject
         {
             ["languageId"] = LanguageId,
             ["metadata"] = LspToolSupport.Metadata(
                 types.Name,
-                expression?.Members is null || expression.Members.Count == 0,
-                expression?.Members is null || expression.Members.Count == 0 ? "the position does not name a type" : null),
+                expression is null || members is null,
+                members is null
+                    ? "csharp_type_members needs a position on a type: the position names no type"
+                    : expression is null
+                        ? $"no type resolved at line {range.Start.Line + 1} character {range.Start.Character + 1}"
+                        : members.Count == 0 ? "the type at this position declares no members" : null),
             ["type"] = expression is null ? null : LspTypeRenderer.Expression(expression),
-            ["members"] = expression?.Members is { Count: > 0 } members
+            ["members"] = members is { Count: > 0 }
                 ? new JsonArray(members.Select(member => (JsonNode?)new JsonObject
                 {
                     ["name"] = member.Name,
@@ -124,8 +141,12 @@ public sealed class CSharpLanguageTools(CSharpTypeProvider types, CSharpFlowProv
             ["languageId"] = LanguageId,
             ["metadata"] = LspToolSupport.Metadata(
                 types.Name,
-                expression?.Conversions is null || expression.Conversions.Count == 0,
-                expression?.Conversions is null || expression.Conversions.Count == 0 ? "no conversion from this type" : null),
+                expression is null || expression.Conversions is null || expression.Conversions.Count == 0,
+                expression is null
+                    ? $"no type resolved at line {range.Start.Line + 1} character {range.Start.Character + 1}"
+                    : expression.Conversions is null || expression.Conversions.Count == 0
+                        ? "no conversion from this type"
+                        : null),
             ["type"] = expression?.Display,
             ["conversions"] = expression?.Conversions is { Count: > 0 } conversions
                 ? new JsonArray(conversions.Select(conversion => (JsonNode?)conversion).ToArray())
@@ -188,6 +209,12 @@ public sealed class CSharpLanguageTools(CSharpTypeProvider types, CSharpFlowProv
     {
         var fullPath = call.Resolve(args, "path");
         var project = await CSharpProjectContext.LoadAsync(fullPath, call.Signal).ConfigureAwait(false);
+        // 引用程序集有几百条, 默认只给数量: 需要逐条路径时传 references=true。
+        var includeReferences = LspToolSupport.Bool(args, "references");
+        var references = project.References
+            .Select(reference => reference.Display)
+            .OfType<string>()
+            .ToArray();
         return new JsonObject
         {
             ["languageId"] = LanguageId,
@@ -200,10 +227,10 @@ public sealed class CSharpLanguageTools(CSharpTypeProvider types, CSharpFlowProv
             {
                 ["path"] = project.ProjectPath,
                 ["sourceFiles"] = new JsonArray(project.SourceFiles.Select(file => (JsonNode?)file).ToArray()),
-                ["references"] = new JsonArray(project.References
-                    .Select(reference => (JsonNode?)reference.Display)
-                    .Where(display => display is not null)
-                    .ToArray()),
+                ["referenceCount"] = references.Length,
+                ["references"] = includeReferences
+                    ? new JsonArray(references.Select(reference => (JsonNode?)reference).ToArray())
+                    : null,
                 ["languageVersion"] = project.Compilation.LanguageVersion.ToString(),
             },
         };

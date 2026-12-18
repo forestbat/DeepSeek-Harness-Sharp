@@ -11,7 +11,8 @@ public static class LspToolSupport
     public const string PathDescription = "Source file path; absolute, or relative to root.";
     public const string RootDescription = "Workspace root. Defaults to the LSP endpoint process working directory, which is not the caller's directory: pass root (or an absolute path) when they differ.";
     public const string LineDescription = "1-based line.";
-    public const string CharacterDescription = "1-based UTF-16 column.";
+    public const string CharacterDescription = "1-based UTF-16 column; omit to anchor on the first name on that line.";
+    public const string CoordinateDescription = "Lines and characters are 1-based, matching line/character, so a returned range.start can be passed straight back in.";
 
     public static JsonObject PathParameter()
         => new() { ["type"] = "string", ["description"] = PathDescription };
@@ -56,28 +57,30 @@ public static class LspToolSupport
         };
     }
 
-    /** 三项必备元数据之一: 这一层数据实际来自哪里。 */
+    /** 三项必备元数据之一: 这一层数据实际来自哪里; 这里只说"不全"和原因, 不猜状态。 */
     public static JsonObject Metadata(string source, bool partial = false, string? missing = null)
         => new()
         {
             ["source"] = source,
             ["partial"] = partial,
+            ["pending"] = null,
+            ["truncated"] = false,
             ["missing"] = missing,
         };
 
     /**
      * 两种"结果不完整"分开报: pending 是服务器还在算, truncated 是被 limit 截断。
      *
-     * partial 表示二者之一, 供只看布尔值的调用方; 调用方要区分原因时读 pending 与 truncated。
+     * partial 表示三者之一, 供只看布尔值的调用方; 调用方要区分原因时读 pending 与 truncated。
      */
-    public static JsonObject Metadata(string source, string? pending, bool truncated)
+    public static JsonObject Metadata(string source, string? pending, bool truncated, string? failure = null)
         => new()
         {
             ["source"] = source,
-            ["partial"] = pending is not null || truncated,
+            ["partial"] = pending is not null || truncated || failure is not null,
             ["pending"] = pending,
             ["truncated"] = truncated,
-            ["missing"] = pending ?? (truncated ? TruncatedReason : null),
+            ["missing"] = pending ?? failure ?? (truncated ? TruncatedReason : null),
         };
 
     public const string TruncatedReason = "result paginated by limit";
@@ -116,11 +119,74 @@ public static class LspToolSupport
         return values;
     }
 
-    /** 1-based 入参换成 LSP 的 0-based 位置, 与既有工具保持同一套换算。 */
-    public static LspPosition Position(JsonElement args)
-        => new(
-            Math.Max(0, Int(args, "line", 1) - 1),
-            Math.Max(0, Int(args, "character", 1) - 1));
+    /**
+     * 点查询的锚点: line 必填, character 缺省时落到该行第一个名字上。
+     *
+     * 缺省列号落到第 1 列通常是缩进或方括号, 服务器在那里答"没有符号",
+     * 与"这个符号没有引用/没有成员"是同一个返回值, 调用方无法区分。
+     */
+    public static LspPosition Anchor(JsonElement args, LspDocument document)
+    {
+        var line = LspJson.Int32(args, "line")
+            ?? throw new ArgumentException("line is required: pass the 1-based line of the symbol.");
+        var index = Math.Max(0, line - 1);
+        var character = LspJson.Int32(args, "character") ?? FirstNameColumn(document, index);
+        return new LspPosition(index, Math.Max(0, character - 1));
+    }
+
+    /** 这一列上是不是一个名字: 落在空白、括号或特性符号上时, 服务器不会给出任何符号。 */
+    public static bool OnName(LspDocument document, LspPosition position)
+        => document.OffsetAt(position) is var offset
+            && offset >= 0
+            && offset < document.Text.Length
+            && IsNameCharacter(document.Text[offset]);
+
+    /** 入参坐标靠文件文本校正: 这一步不依赖服务器, 所以"坐标没落在名字上"在起服务器之前就报得出来。 */
+    public static async Task<LspDocument> ReadDocumentAsync(
+        string path,
+        LspToolCall call,
+        string languageId)
+        => LspDocument.Create(
+            LspDocumentUri.FromPath(path),
+            languageId,
+            await File.ReadAllTextAsync(path, call.Signal).ConfigureAwait(false));
+
+    /** 该行原文, 用于告诉调用方坐标落到了什么上面。 */
+    public static string LineText(LspDocument document, int line)
+    {
+        var length = document.LineLength(line);
+        return length <= 0 ? string.Empty : document.Slice(new LspRange(new LspPosition(line, 0), new LspPosition(line, length)));
+    }
+
+    internal static string RequireName(LspDocument document, LspPosition position, string tool)
+    {
+        if (OnName(document, position))
+            return string.Empty;
+        var line = position.Line + 1;
+        var character = position.Character + 1;
+        var text = LineText(document, position.Line).Trim();
+        return $"{tool} needs a position on a name: line {line} character {character} lands on '{(position.Character < document.LineLength(position.Line) ? document.Text[document.OffsetAt(position)] : ' ')}' in \"{Clip(text)}\". Pass the 1-based column inside the identifier.";
+    }
+
+    private static string Clip(string text)
+        => text.Length <= 120 ? text : string.Concat(text.AsSpan(0, 120), "…");
+
+    private static int FirstNameColumn(LspDocument document, int line)
+    {
+        if (line < 0 || line >= document.LineCount)
+            return 1;
+        var text = LineText(document, line);
+        for (var index = 0; index < text.Length; index++)
+        {
+            if (IsNameCharacter(text[index]))
+                return index + 1;
+        }
+
+        return 1;
+    }
+
+    private static bool IsNameCharacter(char character)
+        => char.IsLetterOrDigit(character) || character is '_' or '$';
 
     /** 语言专属工具的共同入口: 解析 path/root, 读盘, 建文档, 再算请求范围。 */
     public static async Task<(LspDocument Document, LspRange Range)> LocateAsync(
@@ -131,18 +197,45 @@ public static class LspToolSupport
         var fullPath = call.Resolve(args, "path");
         var text = await File.ReadAllTextAsync(fullPath, call.Signal).ConfigureAwait(false);
         var document = LspDocument.Create(LspDocumentUri.FromPath(fullPath), languageId, text);
-        var start = Position(args);
+        // 整文件工具只给 path: 没有 line 就没有锚点, 从文件头算起。
+        var start = args.TryGetProperty("line", out _) ? Anchor(args, document) : LspPosition.Zero;
         var end = new LspPosition(
             Math.Max(0, (Int(args, "end_line", start.Line + 1)) - 1),
             Math.Max(0, (Int(args, "end_character", start.Character + 1)) - 1));
         return (document, new LspRange(start, end));
     }
 
+    /**
+     * 调用方给的窗口: 只给 line 时按整行解释, 起点让 Anchor 决定, 免得窗口又落回第 1 列。
+     *
+     * 没有 line 也没有 end_line 时没有窗口, 返回 null。
+     */
+    public static LspRange? Window(JsonElement args, LspDocument document)
+    {
+        if (!args.TryGetProperty("line", out _) && !args.TryGetProperty("end_line", out _))
+            return null;
+        var start = Anchor(args, document);
+        return new LspRange(
+            start,
+            new LspPosition(
+                Math.Max(0, (LspJson.Int32(args, "end_line") ?? start.Line + 1) - 1),
+                Math.Max(0, (LspJson.Int32(args, "end_character") ?? start.Character + 1) - 1)));
+    }
+
+    /** 输出范围统一成 1-based, 与入参同一套基准: 返回的坐标可以直接再传回来。 */
     public static JsonObject Range(LspRange range)
         => new()
         {
-            ["start"] = new JsonObject { ["line"] = range.Start.Line, ["character"] = range.Start.Character },
-            ["end"] = new JsonObject { ["line"] = range.End.Line, ["character"] = range.End.Character },
+            ["start"] = Position(range.Start),
+            ["end"] = Position(range.End),
+        };
+
+    /** 输出坐标的 1-based 形式: 与 line/character 同一套基准。 */
+    public static JsonObject Position(LspPosition position)
+        => new()
+        {
+            ["line"] = position.Line + 1,
+            ["character"] = position.Character + 1,
         };
 
     public static JsonObject Location(LspLocation location)

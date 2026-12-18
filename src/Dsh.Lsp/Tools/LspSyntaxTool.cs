@@ -46,13 +46,13 @@ internal static class LspSyntaxTool
                 ["document"] = LspOutlineTool.Document(snapshot),
                 ["metadata"] = LspToolSupport.Metadata(
                     snapshot.Syntax.SourceKind,
-                    true,
-                    "no parser backend produced a CST for this file"),
+                    partial: true,
+                    missing: "no parser backend produced a CST for this file"),
                 ["cst"] = null,
             };
         }
 
-        var range = Range(args);
+        var range = LspToolSupport.Window(args, snapshot.Document);
         var errorsOnly = LspToolSupport.Bool(args, "errors_only");
         var includeTrivia = LspToolSupport.Bool(args, "include_trivia");
         var budget = new NodeBudget(Math.Max(1, LspToolSupport.Int(args, "max_nodes", DefaultMaxNodes)));
@@ -62,24 +62,13 @@ internal static class LspSyntaxTool
             ["document"] = LspOutlineTool.Document(snapshot),
             ["metadata"] = LspToolSupport.Metadata(
                 cst.SourceKind,
-                cst.IsPartial || budget.Exhausted,
-                cst.IsPartial
-                    ? "the parser could not cover the whole file"
-                    : budget.Exhausted ? $"node budget of {budget.Limit} ran out" : null),
+                pending: null,
+                truncated: budget.Exhausted,
+                failure: !cst.IsPartial
+                    ? budget.Exhausted ? $"node budget of {budget.Limit} ran out" : null
+                    : "the parser could not cover the whole file"),
             ["cst"] = tree,
         };
-    }
-
-    private static LspRange? Range(JsonElement args)
-    {
-        if (!args.TryGetProperty("end_line", out _) && !args.TryGetProperty("line", out _))
-            return null;
-        var start = LspToolSupport.Position(args);
-        return new LspRange(
-            start,
-            new LspPosition(
-                Math.Max(0, (LspJson.Int32(args, "end_line") ?? start.Line + 1) - 1),
-                Math.Max(0, (LspJson.Int32(args, "end_character") ?? start.Character + 1) - 1)));
     }
 
     private static JsonObject? Cst(

@@ -30,7 +30,8 @@ internal static class LspOutlineTool
             Name = Name,
             Description = "List the declarations of one file, one line each: line range, kind and name. "
                 + "Pass verbose for the full node tree (ranges, selection ranges, details, tags, folding ranges); "
-                + "pass kinds to widen the list beyond types and methods.",
+                + "pass kinds to widen the list beyond types and methods. "
+                + LspToolSupport.CoordinateDescription,
             Parameters = LspToolSupport.Parameters(
                 new JsonObject
                 {
@@ -53,10 +54,13 @@ internal static class LspOutlineTool
         var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
         var kinds = LspToolSupport.Strings(args, "kinds");
         var depth = LspToolSupport.Int(args, "depth", DefaultDepth);
+        // 服务器还在加载时它还没有符号表: 空清单是状态, 不是"这个文件没有声明"。
+        var pending = workspace.PendingWork(path);
         var metadata = LspToolSupport.Metadata(
             snapshot.Syntax.SourceKind,
-            snapshot.Syntax.IsPartial,
-            snapshot.Syntax.IsPartial ? "the parser could not cover the whole file" : null);
+            pending,
+            snapshot.Syntax.IsPartial && pending is null,
+            pending is null && snapshot.Syntax.IsPartial ? "the parser could not cover the whole file" : null);
         return LspToolSupport.Bool(args, "verbose")
             ? await FullAsync(args, workspace, snapshot, kinds, depth, call, metadata).ConfigureAwait(false)
             : Compact(snapshot, kinds, depth, metadata);
@@ -136,10 +140,15 @@ internal static class LspOutlineTool
         }
     }
 
+    /** 行号与入参同一套 1-based 基准: 这一行写完就能直接拿去调 references 或 symbol。 */
     private static string Line(SyntaxNode node)
-        => node.Range.Start.Line == node.Range.End.Line
-            ? $"L{node.Range.Start.Line} {node.Kind} {node.Name}"
-            : $"L{node.Range.Start.Line}-{node.Range.End.Line} {node.Kind} {node.Name}";
+    {
+        var start = node.Range.Start.Line + 1;
+        var end = node.Range.End.Line + 1;
+        return start == end
+            ? $"L{start} {node.Kind} {node.Name}"
+            : $"L{start}-{end} {node.Kind} {node.Name}";
+    }
 
     private static JsonObject Counts(Dictionary<string, int> counts)
         => new(counts.Select(pair => KeyValuePair.Create(pair.Key, (JsonNode?)pair.Value)));
@@ -178,13 +187,14 @@ internal static class LspOutlineTool
                 : null,
         };
 
+    /** 折叠区间按入参的 1-based 基准输出, 与节点 range 同一套坐标; 没给列号的就保持缺省。 */
     private static JsonArray FoldingRanges(IReadOnlyList<FoldingRange> ranges)
         => new(ranges.Select(range => (JsonNode?)new JsonObject
         {
-            ["startLine"] = range.StartLine,
-            ["startCharacter"] = range.StartCharacter,
-            ["endLine"] = range.EndLine,
-            ["endCharacter"] = range.EndCharacter,
+            ["startLine"] = range.StartLine + 1,
+            ["startCharacter"] = range.StartCharacter + 1,
+            ["endLine"] = range.EndLine + 1,
+            ["endCharacter"] = range.EndCharacter + 1,
             ["kind"] = range.Kind,
         }).ToArray());
 

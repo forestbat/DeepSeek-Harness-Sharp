@@ -13,21 +13,23 @@ public sealed class GoLanguageTools(GoAnalyzer analyzer, GoFlowProvider flow) : 
 {
     private const string LanguageId = "go";
 
+    private const string Coordinates = LspToolSupport.CoordinateDescription;
+
     public LanguageInfoProfile Profile => GoProfiles.Go;
 
     public IReadOnlyList<LspTool> CreateTools() =>
     [
         Tool("type_members",
-            "List the fields or methods of the Go type at one position, including embedded fields and each member's type.",
-            ["path", "line", "character"],
+            "List the fields or methods of the Go type at one position, including embedded fields and each member's type. " + Coordinates,
+            ["path", "line"],
             MembersAsync),
         Tool("conversions",
-            "List the types the Go value at one position converts to, judged by go/types ConvertibleTo.",
-            ["path", "line", "character"],
+            "List the types the Go value at one position converts to, judged by go/types ConvertibleTo. " + Coordinates,
+            ["path", "line"],
             ConversionsAsync),
         Tool("flow",
-            "Return the golang.org/x/tools control-flow graph for the Go function enclosing a position: basic blocks, branches and def-use.",
-            ["path", "line", "character"],
+            "Return the golang.org/x/tools control-flow graph for the Go function enclosing a position: basic blocks, branches and def-use. " + Coordinates,
+            ["path", "line"],
             FlowAsync),
         Tool("project",
             "Report the Go package model for a file: import path, module, compiled files, imports and language version.",
@@ -48,8 +50,7 @@ public sealed class GoLanguageTools(GoAnalyzer analyzer, GoFlowProvider flow) : 
         };
         if (parameters.Contains("line"))
             properties["line"] = LspToolSupport.LineParameter();
-        if (parameters.Contains("character"))
-            properties["character"] = LspToolSupport.CharacterParameter();
+        properties["character"] = LspToolSupport.CharacterParameter();
         return new LspTool
         {
             Name = $"{LanguageId}_{name}",
@@ -63,12 +64,18 @@ public sealed class GoLanguageTools(GoAnalyzer analyzer, GoFlowProvider flow) : 
     {
         var (document, range) = await LocateAsync(args, call).ConfigureAwait(false);
         var expression = await ResolveAsync(document, range, call).ConfigureAwait(false);
+        var members = expression?.Members;
+        // 坐标上本来就没有类型时, 空成员表说的是"这个位置没有类型", 与"这个类型没有成员"不是一回事。
         return new JsonObject
         {
             ["languageId"] = LanguageId,
-            ["metadata"] = Metadata(expression?.Members is null or { Count: 0 }, "the position does not name a type"),
+            ["metadata"] = expression is null
+                ? Metadata(true, $"no type resolved at line {range.Start.Line + 1} character {range.Start.Character + 1}")
+                : Metadata(members is null || members.Count == 0, members is null
+                    ? "the position names no type"
+                    : members.Count == 0 ? "the type at this position declares no members" : null),
             ["type"] = expression is null ? null : LspTypeRenderer.Expression(expression),
-            ["members"] = expression?.Members is { Count: > 0 } members
+            ["members"] = members is { Count: > 0 }
                 ? new JsonArray(members.Select(member => (JsonNode?)new JsonObject
                 {
                     ["name"] = member.Name,
@@ -188,7 +195,7 @@ public sealed class GoLanguageTools(GoAnalyzer analyzer, GoFlowProvider flow) : 
         return result is null ? null : GoSemantics.Type(result.Value);
     }
 
-    private JsonObject Metadata(bool partial, string missing)
+    private JsonObject Metadata(bool partial, string? missing)
         => LspToolSupport.Metadata(analyzer.Name, partial, partial ? analyzer.LastError ?? missing : null);
 
     private static Task<(LspDocument Document, LspRange Range)> LocateAsync(JsonElement args, LspToolCall call)

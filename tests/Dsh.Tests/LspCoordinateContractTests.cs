@@ -1,0 +1,188 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Dsh.Lsp;
+using Dsh.Lsp.CSharp;
+using Dsh.Lsp.Client;
+using Dsh.Lsp.Protocol;
+using Dsh.Lsp.Tools;
+
+namespace Dsh.Tests;
+
+/**
+ * 坐标基准与"空结果"的含义: 这两件事弄错时, 答案看起来是对的。
+ *
+ * 清单来自在 BuildBoneyard 仓库里做死字段审计的那一次:
+ * references 在坐标没落在符号上时返回 total: 0, 差点据此删掉一个有 46 处使用的属性。
+ */
+public sealed class LspCoordinateContractTests
+{
+    /** 拿不到编译期语义时也要能验坐标: 这一层不依赖服务器。 */
+    private const string Sample = """
+        namespace Demo;
+
+        public sealed class Widget
+        {
+            public int Count { get; init; }
+        }
+        """;
+
+    [Fact]
+    public void Range_IsOneBasedLikeTheInputs()
+    {
+        // 内部一律 0-based: 第 3 行第 5 列是 index 2/4。
+        var range = LspToolSupport.Range(new LspRange(new LspPosition(2, 4), new LspPosition(2, 9)));
+
+        Assert.Equal(3, range["start"]!["line"]!.GetValue<int>());
+        Assert.Equal(5, range["start"]!["character"]!.GetValue<int>());
+        Assert.Equal(3, range["end"]!["line"]!.GetValue<int>());
+        Assert.Equal(10, range["end"]!["character"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public void Anchor_WithoutCharacter_LandsOnTheFirstNameOfThatLine()
+    {
+        var document = LspDocument.Create("file:///sample.cs", "csharp", Sample);
+
+        var position = LspToolSupport.Anchor(Args(new { line = 5 }), document);
+
+        Assert.Equal(4, position.Line);
+        // 第 5 行是 "    public int Count { get; init; }": 第一个名字从第 5 列开始, 第 1 列是缩进。
+        Assert.Equal(4, position.Character);
+        Assert.True(LspToolSupport.OnName(document, position));
+    }
+
+    [Fact]
+    public void Anchor_WithoutLine_SaysWhichParameterIsMissing()
+    {
+        var document = LspDocument.Create("file:///sample.cs", "csharp", Sample);
+
+        var error = Assert.Throws<ArgumentException>(() => LspToolSupport.Anchor(Args(new { }), document));
+
+        Assert.Contains("line is required", error.Message, StringComparison.Ordinal);
+    }
+
+    /** 这一次误判的直接原因: 列号落在空白或括号上, 服务器答"没有引用"。 */
+    [Fact]
+    public void RequireName_RejectsAPositionThatIsNotOnAnIdentifier()
+    {
+        var document = LspDocument.Create("file:///sample.cs", "csharp", Sample);
+
+        // 第 5 行第 1 列上是缩进: 那正是缺省列号曾经落到的位置。
+        var error = LspToolSupport.RequireName(document, new LspPosition(4, 0), "references");
+
+        Assert.Contains("line 5 character 1", error, StringComparison.Ordinal);
+        Assert.Contains("Pass the 1-based column", error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RequireName_AcceptsAPositionInsideAnIdentifier()
+    {
+        var document = LspDocument.Create("file:///sample.cs", "csharp", Sample);
+
+        Assert.Empty(LspToolSupport.RequireName(document, new LspPosition(4, 15), "references"));
+    }
+
+    /**
+     * 端到端的那条: 不存在的相对路径必须在启动服务器之前就点名 root。
+     *
+     * 报错只说"文件不存在"会把排查方向引到文件本身, 而真正的原因是用的是别人的工作区根。
+     */
+    [Fact]
+    public void Resolve_WhenThePathIsMissingUnderTheDefaultRoot_NamesTheRoot()
+    {
+        var call = new LspToolCall(Path.GetTempPath(), TestContext.Current.CancellationToken);
+
+        var error = Assert.Throws<FileNotFoundException>(
+            () => call.Resolve(Args(new { path = "src/DoesNotExist.cs" }), "path"));
+
+        Assert.Contains("does not exist under root", error.Message, StringComparison.Ordinal);
+        Assert.Contains("pass root (or an absolute path)", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Resolve_KeepsAbsolutePathsUntouched()
+    {
+        var call = new LspToolCall(Path.GetTempPath(), TestContext.Current.CancellationToken);
+        var missing = Path.Combine(Path.GetTempPath(), $"dsh-lsp-missing-{Guid.NewGuid():N}.cs");
+
+        Assert.Equal(Path.GetFullPath(missing), call.Resolve(Args(new { path = missing }), "path"));
+    }
+
+    /** 清单里唯一的 P0: 同一份 schema 必须说清 line 是必填, 并且点查询都要它。 */
+    [Fact]
+    public void PointQueryTools_RequireTheLineParameter()
+    {
+        using var surface = LspTestSurface.ForLanguages();
+        foreach (var name in new[] { "symbol", "references", "node", "hierarchy", "refactor" })
+        {
+            var required = surface.Tool(name).Parameters["required"]!.AsArray()
+                .Select(item => item!.GetValue<string>())
+                .ToArray();
+            Assert.Contains("line", required);
+        }
+    }
+
+    /** 输出坐标是 1-based: 拿 references 的 range.start 原样调 symbol 必须落在同一个符号上。 */
+    [Fact]
+    public void Coordinates_RoundTripThroughAReturnedRange()
+    {
+        var document = LspDocument.Create("file:///sample.cs", "csharp", Sample);
+        var reported = LspToolSupport.Range(new LspRange(new LspPosition(4, 10), new LspPosition(4, 16)));
+        var line = reported["start"]!["line"]!.GetValue<int>();
+        var character = reported["start"]!["character"]!.GetValue<int>();
+
+        var position = LspToolSupport.Anchor(Args(new { line, character }), document);
+
+        // 原样传回来必须落在同一个位置: 之前这里会偏移一行, 链式调用天然错位。
+        Assert.Equal(new LspPosition(4, 10), position);
+    }
+
+    /** 输出坐标是 1-based: 拿 references 的 range.start 原样调 symbol 必须落在同一个符号上。 */
+    [Fact]
+    public void CoordinateDescription_StatesTheSharedBase()
+    {
+        Assert.Contains("1-based", LspToolSupport.CoordinateDescription, StringComparison.Ordinal);
+        Assert.Contains("passed straight back in", LspToolSupport.CoordinateDescription, StringComparison.Ordinal);
+    }
+
+    /** 语言族的点查询工具也要声明 line 必填, 否则缺参数会得到与"没有结果"同形的答案。 */
+    [Fact]
+    public void LanguagePointQueryTools_RequireTheLineParameter()
+    {
+        using var surface = LspTestSurface.ForLanguages(new CSharpLanguageTools(
+            new CSharpTypeProvider(),
+            new CSharpFlowProvider()));
+        foreach (var name in new[] { "csharp_type_members", "csharp_conversions", "csharp_flow" })
+        {
+            var required = surface.Tool(name).Parameters["required"]!.AsArray()
+                .Select(item => item!.GetValue<string>())
+                .ToArray();
+            Assert.Contains("line", required);
+            // character 保持可选: 缺省时落到该行第一个名字上。
+            Assert.DoesNotContain("character", required);
+            Assert.True(surface.Tool(name).Parameters["properties"]!.AsObject().ContainsKey("character"));
+        }
+    }
+
+    /** 语言族每个点查询工具的 character 都必须仍然可选, 否则"只给行号"这条路会被 schema 关掉。 */
+    [Fact]
+    public void LanguagePointQueryTools_KeepCharacterOptional()
+    {
+        using var surface = LspTestSurface.ForPlugin();
+        var pointQueries = surface.Surface.Tools
+            .Where(tool => tool.Parameters["required"] is { } required
+                && required.AsArray().Any(item => item!.GetValue<string>() == "line"))
+            .ToArray();
+        Assert.NotEmpty(pointQueries);
+        Assert.All(pointQueries, tool =>
+        {
+            Assert.DoesNotContain(
+                "character",
+                tool.Parameters["required"]!.AsArray().Select(item => item!.GetValue<string>()));
+            Assert.True(tool.Parameters["properties"]!.AsObject().ContainsKey("character"), tool.Name);
+        });
+    }
+
+    private static JsonElement Args(object value)
+        => JsonSerializer.SerializeToElement(value);
+}

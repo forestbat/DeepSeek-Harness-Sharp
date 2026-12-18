@@ -56,12 +56,12 @@ public static class RustToolchain
         new()
         {
             Name = "rust_types",
-            Description = "List the types rust-analyzer inferred in a file: every type annotation the server itself would draw, with its position.",
+            Description = "List the types rust-analyzer inferred in a file: every type annotation the server itself would draw, with its position. "
+                + LspToolSupport.CoordinateDescription,
             Parameters = LspToolSupport.Parameters(
                 new JsonObject
                 {
                     ["path"] = LspToolSupport.PathParameter(),
-                    ["root"] = LspToolSupport.RootParameter(),
                 },
                 "path"),
             Execute = (args, call) => TypesAsync(args, call, session),
@@ -69,16 +69,17 @@ public static class RustToolchain
         new()
         {
             Name = "rust_macro",
-            Description = "Expand the Rust macro invocation at a position and return the expansion, or the reason it cannot be expanded.",
+            Description = "Expand the Rust macro invocation at a position and return the expansion, or the reason it cannot be expanded. "
+                + LspToolSupport.CoordinateDescription,
             Parameters = LspToolSupport.Parameters(
                 new JsonObject
                 {
                     ["path"] = LspToolSupport.PathParameter(),
-                    ["root"] = LspToolSupport.RootParameter(),
                     ["line"] = LspToolSupport.LineParameter(),
                     ["character"] = LspToolSupport.CharacterParameter(),
                 },
-                "path"),
+                "path",
+                "line"),
             Execute = (args, call) => MacroAsync(args, call, session),
         },
         new()
@@ -89,7 +90,6 @@ public static class RustToolchain
                 new JsonObject
                 {
                     ["path"] = LspToolSupport.PathParameter(),
-                    ["root"] = LspToolSupport.RootParameter(),
                 },
                 "path"),
             Execute = (args, call) => CratesAsync(args, call, session),
@@ -120,7 +120,7 @@ public static class RustToolchain
             {
                 ["type"] = Label(hint),
                 ["position"] = LspJson.Position(LspJson.Property(hint, "position")) is { } position
-                    ? new JsonObject { ["line"] = position.Line, ["character"] = position.Character }
+                    ? LspToolSupport.Position(position)
                     : null,
             });
         }
@@ -139,7 +139,7 @@ public static class RustToolchain
         var parameters = new JsonObject
         {
             ["textDocument"] = LspJson.TextDocumentNode(document.Uri),
-            ["position"] = LspJson.PositionNode(LspToolSupport.Position(args)),
+            ["position"] = LspJson.PositionNode(LspToolSupport.Anchor(args, document)),
         };
         var (result, error) = await RequestAsync(args, call, session, path, ExpandMacro, parameters).ConfigureAwait(false);
         if (result is not { } value || value.ValueKind == JsonValueKind.Null)

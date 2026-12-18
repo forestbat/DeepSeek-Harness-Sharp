@@ -24,7 +24,8 @@ internal static class LspSearchTool
         {
             Name = Name,
             Description = "Search symbols across the workspace by name: returns name, kind, container, location and which index answered. "
-                + "Pass language to search a whole language without anchoring on a file.",
+                + "Pass language to search a whole language without anchoring on a file. "
+                + LspToolSupport.CoordinateDescription,
             Parameters = LspToolSupport.Parameters(
                 new JsonObject
                 {

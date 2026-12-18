@@ -32,7 +32,6 @@ public sealed class YamlLanguageTools : ILanguageToolProvider
                 new JsonObject
                 {
                     ["path"] = LspToolSupport.PathParameter(),
-                    ["root"] = LspToolSupport.RootParameter(),
                     ["depth"] = LspToolSupport.NumberParameter("Maximum nesting depth to return."),
                 },
                 "path"),

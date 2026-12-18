@@ -41,7 +41,7 @@ internal static class LspDiagnosticsTool
         var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
         var pending = workspace.PendingWork(path);
         var server = await workspace.GetDiagnosticsAsync(path, call.Signal).ConfigureAwait(false);
-        var window = Window(args);
+        var window = LspToolSupport.Window(args, snapshot.Document);
         var maxSeverity = Severity(LspJson.String(args, "min_severity"));
         var codes = LspToolSupport.Strings(args, "codes");
         var diagnostics = server
@@ -55,8 +55,11 @@ internal static class LspDiagnosticsTool
             ["document"] = LspOutlineTool.Document(snapshot),
             ["metadata"] = LspToolSupport.Metadata(
                 "lsp+validation",
-                pending is not null,
-                pending ?? (diagnostics.Length == 0 && validation.Length == 0 ? "no diagnostics reported for this range" : null)),
+                pending,
+                false,
+                pending is null && diagnostics.Length == 0 && validation.Length == 0
+                    ? "no diagnostics reported for this range"
+                    : null),
             ["source"] = new JsonObject
             {
                 ["server"] = diagnostics.Length,
@@ -70,18 +73,6 @@ internal static class LspDiagnosticsTool
                 ["range"] = issue.Range is { } range ? LspToolSupport.Range(range) : null,
             }).ToArray()),
         };
-    }
-
-    private static LspRange? Window(JsonElement args)
-    {
-        if (!args.TryGetProperty("line", out _) && !args.TryGetProperty("end_line", out _))
-            return null;
-        var start = LspToolSupport.Position(args);
-        return new LspRange(
-            start,
-            new LspPosition(
-                Math.Max(0, (LspJson.Int32(args, "end_line") ?? start.Line + 1) - 1),
-                Math.Max(0, (LspJson.Int32(args, "end_character") ?? start.Character + 1) - 1)));
     }
 
     private static bool InWindow(LspDiagnostic diagnostic, LspRange? window)

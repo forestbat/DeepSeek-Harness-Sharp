@@ -37,7 +37,7 @@ internal static class LspTypesTool
         var (workspace, _) = session.Resolve(args, call);
         var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
         var types = await workspace.GetTypesAsync(path, null, call.Signal).ConfigureAwait(false);
-        var range = Window(args);
+        var range = LspToolSupport.Window(args, snapshot.Document);
         var kinds = LspToolSupport.Strings(args, "kinds");
         var facts = types.Facts
             .Where(fact => range is not { } window || fact.Range is { } factRange && window.Overlaps(factRange))
@@ -45,15 +45,19 @@ internal static class LspTypesTool
             .ToArray();
         var fromHoverOnly = facts.Length > 0
             && facts.All(fact => fact.Expression is null && fact.SourceMethod == "textDocument/hover");
+        var pending = workspace.PendingWork(path);
         return new JsonObject
         {
             ["document"] = LspOutlineTool.Document(snapshot),
             ["metadata"] = LspToolSupport.Metadata(
                 facts.Length == 0 ? snapshot.Syntax.SourceKind : facts[0].SourceMethod,
-                facts.Length == 0 || fromHoverOnly,
-                facts.Length == 0
-                    ? "no type provider produced facts for this range"
-                    : fromHoverOnly ? "types came from hover text, not a structured provider" : null),
+                pending,
+                fromHoverOnly,
+                pending is not null
+                    ? null
+                    : facts.Length == 0
+                        ? "no type provider produced facts for this range"
+                        : fromHoverOnly ? "types came from hover text, not a structured provider" : null),
             ["derived"] = fromHoverOnly ? LspToolSupport.Derived("evidence") : null,
             ["facts"] = new JsonArray(facts.Select(fact => (JsonNode?)LspTypeRenderer.Fact(fact)).ToArray()),
             ["signatures"] = LspToolSupport.Bool(args, "include_signatures", true)
@@ -71,17 +75,4 @@ internal static class LspTypesTool
                 : null,
         };
     }
-
-    private static LspRange? Window(JsonElement args)
-    {
-        if (!args.TryGetProperty("line", out _) && !args.TryGetProperty("end_line", out _))
-            return null;
-        var start = LspToolSupport.Position(args);
-        return new LspRange(
-            start,
-            new LspPosition(
-                Math.Max(0, (LspJson.Int32(args, "end_line") ?? start.Line + 1) - 1),
-                Math.Max(0, (LspJson.Int32(args, "end_character") ?? start.Character + 1) - 1)));
-    }
-
 }

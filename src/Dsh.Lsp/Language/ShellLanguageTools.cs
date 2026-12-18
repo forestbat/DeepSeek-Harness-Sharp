@@ -38,7 +38,6 @@ public sealed class ShellLanguageTools : ILanguageToolProvider
                 new JsonObject
                 {
                     ["path"] = LspToolSupport.PathParameter(),
-                    ["root"] = LspToolSupport.RootParameter(),
                 },
                 "path"),
             Execute = ExecuteAsync,
@@ -97,10 +96,7 @@ public sealed class ShellLanguageTools : ILanguageToolProvider
     }
 
     private static JsonObject Position(LspDocument document, int start, int end)
-    {
-        var range = LspToolSupport.Range(new LspRange(SourceColumns.At(document, start), SourceColumns.At(document, end)));
-        return new JsonObject { ["start"] = range["start"]!.DeepClone(), ["end"] = range["end"]!.DeepClone() };
-    }
+        => LspToolSupport.Range(new LspRange(SourceColumns.At(document, start), SourceColumns.At(document, end)));
 
     private sealed record ShellFunction(string Name, int Offset);
 
