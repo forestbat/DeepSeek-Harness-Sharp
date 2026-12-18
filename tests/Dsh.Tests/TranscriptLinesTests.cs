@@ -193,6 +193,7 @@ public sealed class TranscriptLinesTests
     [InlineData(SessionEventTypes.RequestHeader)]
     [InlineData(SessionEventTypes.RequestContext)]
     [InlineData(SessionEventTypes.SessionEndSeed)]
+    [InlineData(SessionEventTypes.SessionLogDeliveryAccepted)]
     [InlineData(SessionEventTypes.AgentInboxSpliced)]
     [InlineData(SessionEventTypes.WorkingDirectoryChange)]
     [InlineData(SessionEventTypes.FileChanged)]

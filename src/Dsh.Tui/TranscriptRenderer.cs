@@ -41,6 +41,7 @@ public sealed class TranscriptRenderer
     private bool _assistantOpen;
     private bool _assistantStreamed;
     private int _reasoningFoldStart;
+    private int? _attemptStartOffset;
     private int? _codeFenceStart;
     private string? _codeFenceKind;
 
@@ -199,6 +200,7 @@ public sealed class TranscriptRenderer
             _assistantOpen = false;
             _assistantStreamed = false;
             _reasoningFoldStart = 0;
+            _attemptStartOffset = null;
             _codeFenceStart = null;
             _codeFenceKind = null;
         }
@@ -516,6 +518,8 @@ public sealed class TranscriptRenderer
                 _userMessageStarts[index] = (_userMessageStarts[index].Start - offset, _userMessageStarts[index].Message);
             _tailStart = Math.Max(0, _tailStart - offset);
             _reasoningFoldStart = Math.Max(0, _reasoningFoldStart - offset);
+            if (_attemptStartOffset is { } attemptOffset)
+                _attemptStartOffset = Math.Max(0, attemptOffset - offset);
             if (_codeFenceStart is { } fence)
                 _codeFenceStart = Math.Max(0, fence - offset);
             foreach (var (callId, pending) in _pendingToolCalls.ToArray())
@@ -566,6 +570,8 @@ public sealed class TranscriptRenderer
             _assistantOpen = false;
             _assistantStreamed = false;
             _reasoningFoldStart = Math.Min(_reasoningFoldStart, keep);
+            if (_attemptStartOffset is { } attemptOffset && attemptOffset >= keep)
+                _attemptStartOffset = null;
             if (_codeFenceStart is { } fence && fence >= keep)
             {
                 _codeFenceStart = null;
@@ -617,6 +623,7 @@ public sealed class TranscriptRenderer
         SessionEventTypes.RequestHeader,
         SessionEventTypes.RequestContext,
         SessionEventTypes.SessionEndSeed,
+        SessionEventTypes.SessionLogDeliveryAccepted,
         SessionEventTypes.AgentInboxSpliced,
         SessionEventTypes.WorkingDirectoryChange,
         SessionEventTypes.FileChanged,
@@ -651,10 +658,19 @@ public sealed class TranscriptRenderer
             case AssistantChunkPayload chunk:
                 AppendChunk(chunk.Chunk);
                 break;
+            case AssistantAttemptPayload:
+                if (_attemptStartOffset is { } attemptStart)
+                {
+                    DropSuffix(attemptStart);
+                    _attemptStartOffset = null;
+                }
+                break;
             case AssistantMessagePayload assistant:
+                _attemptStartOffset = null;
                 AppendFinalAssistant(assistant.Message);
                 break;
             case ToolCallPayload call:
+                _attemptStartOffset = null;
                 CloseReasoning();
                 CloseAssistant();
                 _assistantStreamed = false;
@@ -733,12 +749,14 @@ public sealed class TranscriptRenderer
                 AppendDeliverables(presented);
                 break;
             case TurnEndPayload { Reason: TurnEndReason.Error error }:
+                _attemptStartOffset = null;
                 _assistantStreamed = false;
                 _pendingTint = TranscriptTint.Error;
                 Append($"  x turn failed: {error.Failure.Code}: {error.Failure.Message}\n");
                 _pendingTint = TranscriptTint.None;
                 break;
             case TurnEndPayload:
+                _attemptStartOffset = null;
                 _assistantStreamed = false;
                 Append("\n");
                 break;
@@ -819,6 +837,8 @@ public sealed class TranscriptRenderer
 
     private void AppendChunk(StreamChunk chunk)
     {
+        if (chunk is StreamChunk.BlockStart or StreamChunk.ReasoningDelta or StreamChunk.TextDelta)
+            _attemptStartOffset ??= CurrentLength;
         switch (chunk)
         {
             case StreamChunk.BlockStart { BlockType: "reasoning" }:

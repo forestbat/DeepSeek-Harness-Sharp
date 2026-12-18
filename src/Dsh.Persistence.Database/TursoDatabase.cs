@@ -16,6 +16,12 @@ public enum TursoIoDriver
  */
 internal sealed class TursoDatabase : IDisposable
 {
+    /**
+     * 引擎自带的 MVCC 被动 checkpoint 开关: 开着时提交触发的自动 checkpoint 走 Passive,
+     * 不全程持有阻塞所有事务(含读)的 checkpoint 锁; 未开启时走 Truncate, 物化 B-tree 期间读写都停。
+     */
+    private const string PassiveCheckpointFeature = "mvcc_passive_checkpoint";
+
     private readonly IntPtr _handle;
     private readonly List<IntPtr> _configStrings;
     private bool _disposed;
@@ -54,14 +60,19 @@ internal sealed class TursoDatabase : IDisposable
 
     private static TursoDatabase OpenCore(string path, TursoIoDriver driver)
     {
-        var strings = new List<IntPtr> { Marshal.StringToCoTaskMemUTF8(path) };
+        var strings = new List<IntPtr> { Marshal.StringToCoTaskMemUTF8(path), Marshal.StringToCoTaskMemUTF8(PassiveCheckpointFeature) };
+        var vfs = IntPtr.Zero;
         if (driver == TursoIoDriver.IoUring)
-            strings.Add(Marshal.StringToCoTaskMemUTF8("io_uring"));
+        {
+            vfs = Marshal.StringToCoTaskMemUTF8("io_uring");
+            strings.Add(vfs);
+        }
         var config = new TursoDatabaseConfig
         {
             AsyncIo = driver == TursoIoDriver.IoUring ? 1UL : 0UL,
             Path = strings[0],
-            Vfs = driver == TursoIoDriver.IoUring ? strings[1] : IntPtr.Zero,
+            ExperimentalFeatures = strings[1],
+            Vfs = vfs,
         };
         var status = TursoNative.DatabaseNew(ref config, out var database, out var error);
         if (status != TursoStatus.Ok)

@@ -506,6 +506,64 @@ public sealed class PluginHostTests
         var emit = compilation.Emit(outputPath);
         Assert.True(emit.Success, string.Join(Environment.NewLine, emit.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error)));
     }
+
+    [Fact]
+    public async Task ActivePackageIdentities_CachesResultAndInvalidatesOnStateChange()
+    {
+        const string package = "test/identities-cache";
+        var root = TempTree.CreateDirectory("plugin-identities-cache");
+        try
+        {
+            var home = new HarnessHome(root);
+            var plugins = Path.Combine(root, "plugins");
+            var host = new PluginHost();
+            var factoryCalls = 0;
+            host.Catalog.Register(PluginDescriptor.For(package, PluginForm.CompiledIn), () =>
+            {
+                Interlocked.Increment(ref factoryCalls);
+                return new CacheProbePlugin();
+            });
+            var composition = await Composition.StartAsync(new Context(), [new PluginEntry(host.Catalog.CreateDefinition(package), null)]);
+            using var manager = new HarnessPluginManager(host, composition, home, HarnessSettings.Load(home), [], [], [], null, plugins, null);
+
+            var callsBefore = Volatile.Read(ref factoryCalls);
+            var first = manager.ActivePackageIdentities();
+            var callsAfterFirst = Volatile.Read(ref factoryCalls);
+            Assert.Contains(first, item => item.Name == package);
+            Assert.Equal(callsBefore + 1, callsAfterFirst);
+
+            for (var index = 0; index < 5; index++)
+            {
+                var cached = manager.ActivePackageIdentities();
+                Assert.Same(first, cached);
+            }
+            Assert.Equal(callsAfterFirst, Volatile.Read(ref factoryCalls));
+
+            await manager.DisableAsync(package);
+            var afterDisable = manager.ActivePackageIdentities();
+            Assert.DoesNotContain(afterDisable, item => item.Name == package);
+
+            await manager.EnableAsync(package);
+            var afterEnable = manager.ActivePackageIdentities();
+            Assert.Contains(afterEnable, item => item.Name == package);
+
+            manager.Dispose();
+            host.Catalog.Remove(package);
+        }
+        finally { TempTree.Delete(root); }
+    }
+
+    private sealed class CacheProbePlugin : IDshPlugin
+    {
+        public string[] Inject => [];
+
+        public IDisposable Apply(Context ctx, object? config) => new NoopDisposable();
+
+        private sealed class NoopDisposable : IDisposable
+        {
+            public void Dispose() { }
+        }
+    }
 }
 
 public sealed record ThirdPartyNotification(string Text) : INotification

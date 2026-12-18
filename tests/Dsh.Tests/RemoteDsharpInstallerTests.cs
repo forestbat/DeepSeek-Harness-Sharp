@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.Versioning;
 using Dsh.Fleet;
 using Dsh.RemoteHost;
@@ -7,6 +8,63 @@ namespace Dsh.Tests;
 /** 远端 dsharp 自动部署: RID 映射、Release 资产 URL、版本复用规则, 以及停旧宿主的脚本在真实 shell 里只停该二进制的宿主。 */
 public sealed class RemoteDsharpInstallerTests
 {
+    private const string WindowsRid = "win-x64";
+
+    /** Windows 远端: 部署目录(%USERPROFILE%\.dsharp\<rid>\)里的那份被认出, 标记也写回同一处。 */
+    [Fact(Timeout = 30000)]
+    public async Task WindowsScripts_ResolveTheDeployedDsharpUnderTheUserProfile()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+        var root = Path.Combine(Path.GetTempPath(), $"dsh-win-{Guid.NewGuid():N}");
+        try
+        {
+            var deployed = Path.Combine(root, ".dsharp", WindowsRid);
+            Directory.CreateDirectory(deployed);
+            File.WriteAllText(Path.Combine(deployed, "dsharp.exe"), "");
+            File.WriteAllText(Path.Combine(deployed, ".dsharp-version"), "9.9.9");
+            File.WriteAllText(Path.Combine(deployed, ".dsharp-protocol"), HostProtocol.Version.ToString());
+            var machine = MachineSpec.Ssh("win", "win.invalid", 22, "dev", SshAuth.Agent);
+
+            var inspected = await RunWindowsCommandAsync(WindowsDsharp.Inspect(machine), root);
+            Assert.Contains($"path={Path.Combine(deployed, "dsharp.exe")}", inspected.StdOut, StringComparison.Ordinal);
+            Assert.Contains("version=9.9.9", inspected.StdOut, StringComparison.Ordinal);
+            Assert.Contains($"protocol={HostProtocol.Version}", inspected.StdOut, StringComparison.Ordinal);
+
+            var written = await RunWindowsCommandAsync(WindowsDsharp.WriteIdentity(WindowsRid, "1.2.3"), root);
+            Assert.Equal(0, written.ExitCode);
+            Assert.Equal("1.2.3", File.ReadAllText(Path.Combine(deployed, ".dsharp-version")));
+            Assert.Equal(HostProtocol.Version.ToString(), File.ReadAllText(Path.Combine(deployed, ".dsharp-protocol")));
+        }
+        finally
+        {
+            TempTree.Delete(root);
+        }
+    }
+
+    /** 真的 shell 里跑一遍: cmd.exe 认这条命令(和 ssh 的 Windows 默认 shell 一样), USERPROFILE 指向临时目录。 */
+    private static async Task<(int ExitCode, string StdOut, string StdErr)> RunWindowsCommandAsync(string command, string profile)
+    {
+        var startInfo = new ProcessStartInfo("cmd.exe")
+        {
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        startInfo.ArgumentList.Add("/c");
+        startInfo.ArgumentList.Add(command);
+        startInfo.Environment["USERPROFILE"] = profile;
+        startInfo.Environment.Remove("DSH_HOME");
+        using var process = Process.Start(startInfo)!;
+        process.StandardInput.Close();
+        var output = process.StandardOutput.ReadToEndAsync();
+        var error = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync(TestContext.Current.CancellationToken);
+        return (process.ExitCode, await output, await error);
+    }
+
     [Theory]
     [InlineData("Linux", "x86_64", "linux-x64")]
     [InlineData("linux", "amd64", "linux-x64")]
@@ -127,17 +185,18 @@ public sealed class RemoteDsharpInstallerTests
 
         public MachineSpec Machine => machine;
 
-        public Task<RemoteProcessResult> CaptureAsync(string command, CancellationToken cancellationToken)
+        private string ProbeOutput => $"os=Linux\narch=x86_64\nhome=/home/dev\npath=/home/dev/.dsharp/linux-x64/dsharp\nversion={release}\nprotocol={protocol}\n";
+
+        public Task<RemoteProcessResult> CaptureAsync(string command, CancellationToken cancellationToken, TimeSpan? timeout = null)
             => Task.FromResult(command.Contains("home=", StringComparison.Ordinal)
-                ? new RemoteProcessResult(0,
-                    $"os=Linux\narch=x86_64\nhome=/home/dev\npath0=/home/dev/.dsharp/linux-x64/dsharp\nversion0={release}\nprotocol0={protocol}\n", "")
+                ? new RemoteProcessResult(0, ProbeOutput, "")
                 : new RemoteProcessResult(0, "Linux\nx86_64\n", ""));
 
-        public Task<string> RunAsync(string command, CancellationToken cancellationToken)
+        public Task<string> RunAsync(string command, CancellationToken cancellationToken, TimeSpan? timeout = null)
         {
             Commands.Add(command);
             if (command.Contains("home=", StringComparison.Ordinal))
-                return Task.FromResult($"os=Linux\narch=x86_64\nhome=/home/dev\npath0=/home/dev/.dsharp/linux-x64/dsharp\nversion0={release}\nprotocol0={protocol}\n");
+                return Task.FromResult(ProbeOutput);
             return Task.FromResult(command.Contains("tar -xf", StringComparison.Ordinal) ? "/home/dev/.dsharp/linux-x64" : "");
         }
 

@@ -101,8 +101,8 @@ public sealed class ProjectionCache(string root)
         byte[] bytes;
         try
         {
-            // 编码是 CPU 活(百万条会话 5MB 快照约 0.5s), 不能占着调用方的线程做: 这个调用是打开会话时
-            // 顺手发起的, 卡住的就是那一帧界面。
+            // 编码是 CPU 活(要遍历整条投影), 不能占着调用方的线程做: 打开会话与回合结束都顺手发起它,
+            // 卡住的就是那一帧界面。
             bytes = await Task.Run(() => ProjectionSnapshotCodec.Encode(snapshot), cancellationToken).ConfigureAwait(false);
         }
         catch (Exception error) when (error is JsonException or InvalidOperationException)

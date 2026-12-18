@@ -1,7 +1,8 @@
+using System.Buffers;
 using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
-using System.Text.Json.Serialization;
+using System.Text.Json.Nodes;
 
 namespace Dsh.Llm.DeepSeek;
 
@@ -14,7 +15,8 @@ public sealed record DeepSeekConnectionOptions(
     IReadOnlyList<ProviderModelSpec> DeclaredModels,
     DeepSeekModelListing Listing,
     long StreamIdleTimeoutMs,
-    ResolvedRetryPolicy RetryPolicy)
+    ResolvedRetryPolicy RetryPolicy,
+    AppIdentity? ClientIdentity = null)
 {
     public const long DefaultStreamIdleTimeoutMs = 300_000;
     public const int DefaultContextWindowValue = 1_000_000;
@@ -26,16 +28,17 @@ public sealed class DeepSeekAdapterOptions
     public required Func<DeepSeekConnectionOptions> Options { get; init; }
     public required Func<DeepSeekConnectionOptions, CancellationToken, Task<LlmCredential>> ResolveCredential { get; init; }
     public required Func<string> ResolveUserId { get; init; }
-    /** 账号令牌被端点拒绝时清登录态; 没有账号来源时为 null。 */
     public Action<LlmCredential>? RejectCredential { get; init; }
-    public Func<IDictionary<string, JsonElement>, CancellationToken, Task>? PrepareExtensions { get; init; }
+    public DeepSeekRequestExtensionRegistry? Extensions { get; init; }
+    public Action<string>? LogWarning { get; init; }
     public HttpClient? HttpClient { get; init; }
 }
 
+/**
+ * Direct DeepSeek Messages transport with endpoint model discovery and request extensions.
+ */
 public sealed class DeepSeekAdapter : LlmAdapter
 {
-    public const string StreamIdleTimeoutCode = "LLM_STREAM_IDLE_TIMEOUT";
-
     private static readonly ReasoningEffortId OffEffort = ReasoningEffortId.Create("off");
     private static readonly ReasoningEffortId LowEffort = ReasoningEffortId.Create("low");
     private static readonly ReasoningEffortId HighEffort = ReasoningEffortId.Create("high");
@@ -54,57 +57,41 @@ public sealed class DeepSeekAdapter : LlmAdapter
         new(OffEffort, "Off", "Use for simple tasks that do not need reasoning."),
     ];
 
-    private readonly ModelsDevReasoningSource _modelsDev;
-
+    private readonly ModelsDevReasoningSource _modelsDev = new("deepseek");
     private readonly DeepSeekAdapterOptions _config;
     private readonly HttpClient _http;
+    private readonly HashSet<string> _warnedMessages = new(StringComparer.Ordinal);
+    private readonly Lock _warnGate = new();
 
     public DeepSeekAdapter(string providerId, DeepSeekAdapterOptions config)
     {
         ProviderInfo = new LlmProviderInfo(providerId, "DeepSeek");
         _config = config;
-        _http = config.HttpClient ?? new HttpClient();
-        _modelsDev = new ModelsDevReasoningSource("deepseek");
+        _http = config.HttpClient ?? new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }, disposeHandler: true);
     }
 
     public override LlmProviderInfo ProviderInfo { get; }
 
     public override ResolvedRetryPolicy ProviderRetryPolicy => _config.Options().RetryPolicy;
 
-    /**
-     * 可列出的模型 = settings 声明的 ∪ 端点 /models 自报的。
-     * 端点清单是这个凭据当前真正能用的模型(可能按账号灰度), 不能写死在本地。
-     */
     public override IReadOnlyList<LlmModelInfo> ListModels()
     {
         var connection = _config.Options();
-        // 清单是后台拉的: 之前没成功就在这次重算里再试一次(有冷却), 选单因此能自己恢复。
         connection.Listing.RequestRefresh();
         var discovered = connection.Listing.Entries;
         var ids = connection.DeclaredModels.Select(model => model.Id)
             .Concat(discovered.Select(model => model.Id))
             .Distinct(StringComparer.Ordinal);
-        return [.. ids.Select(id => new LlmModelInfo(
-            ProviderInfo.Id,
-            id,
-            NameOf(connection, id),
-            null,
-            InputModalitiesOf(connection, id)))];
+        return
+        [
+            .. ids.Select(id => new LlmModelInfo(
+                ProviderInfo.Id,
+                id,
+                NameOf(connection, id),
+                null,
+                InputModalitiesOf(connection, id))),
+        ];
     }
-
-    private static string NameOf(DeepSeekConnectionOptions connection, string model)
-        => connection.DeclaredModels.FirstOrDefault(entry => entry.Id == model)?.Name
-            ?? connection.Listing.Find(model)?.Name
-            ?? model;
-
-    /**
-     * 输入模态的取值顺序: 端点 /models > models.dev 快照 > 纯文本。
-     * 端点最懂自己的凭据能看到什么; 漏掉图片能力会把用户贴的图静默换成一段说明文字。
-     */
-    private IReadOnlyList<string> InputModalitiesOf(DeepSeekConnectionOptions connection, string model)
-        => connection.Listing.Find(model)?.InputModalities
-            ?? _modelsDev.InputModalitiesFor(model)
-            ?? ["text"];
 
     public override LlmResolvedModelInfo ResolveModel(string model)
     {
@@ -118,21 +105,38 @@ public sealed class DeepSeekAdapter : LlmAdapter
                 "INVALID_MODEL_INFO"));
         }
         var listed = connection.Listing.Find(model);
+        var promptUpdate = ResolveSystemPromptUpdate(configured, listed);
         return new LlmResolvedModelInfo(
             ProviderInfo.Id,
             model,
             NameOf(connection, model),
             null,
             InputModalitiesOf(connection, model),
-            listed?.ContextWindow ?? connection.DefaultContextWindow,
-            listed?.MaxOutputTokens ?? connection.MaxTokens,
+            listed?.ContextWindow ?? configured?.ContextWindow ?? connection.DefaultContextWindow,
+            listed?.MaxOutputTokens ?? configured?.MaxOutputTokens ?? connection.MaxTokens,
             ReasoningOf(listed) ?? _modelsDev.ReasoningFor(model) ?? DefaultReasoning(connection),
-            // DeepSeek 接受对话中途的 system 消息, 变化后的系统提示叠到尾部即可保住前缀缓存;
-            // 没显式声明时按 in-history 走, 否则每次变化都会原地改写前缀。
-            configured?.SystemPromptUpdate ?? SystemPromptUpdateModes.InHistory);
+            promptUpdate);
     }
 
-    /** 端点声明的档位(含"off"表示可关思考)优先; 端点没说就问 models.dev, 再没有就按部署默认。 */
+    private static string NameOf(DeepSeekConnectionOptions connection, string model)
+        => connection.DeclaredModels.FirstOrDefault(entry => entry.Id == model)?.Name
+            ?? connection.Listing.Find(model)?.Name
+            ?? model;
+
+    private IReadOnlyList<string> InputModalitiesOf(DeepSeekConnectionOptions connection, string model)
+        => connection.Listing.Find(model)?.InputModalities
+            ?? _modelsDev.InputModalitiesFor(model)
+            ?? ["text"];
+
+    private static string? ResolveSystemPromptUpdate(ProviderModelSpec? configured, DeepSeekListedModel? listed)
+    {
+        if (configured?.SystemPromptUpdate is not null)
+            return configured.SystemPromptUpdate;
+        if (listed?.SystemPromptUpdate is { Length: > 0 } declared)
+            return declared == SystemPromptUpdateModes.InHistory ? SystemPromptUpdateModes.InHistory : null;
+        return null;
+    }
+
     private static LlmModelReasoningInfo? ReasoningOf(DeepSeekListedModel? listed)
     {
         if (listed?.Efforts is not { Count: > 0 } efforts)
@@ -169,7 +173,8 @@ public sealed class DeepSeekAdapter : LlmAdapter
         DeepSeekConnectionOptions connection,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        if (options.Messages.Any(message => ToolResultImages.Any(message.Content))
+        if (options.Messages.Any(message => message.Content.Any(block =>
+                block is ImageBlock || (block is ToolResultBlock result && result.Content.Any(inner => inner is ImageBlock))))
             && !InputModalitiesOf(connection, options.Model).Contains("image"))
         {
             throw new LlmException(new LlmFailure(
@@ -177,13 +182,14 @@ public sealed class DeepSeekAdapter : LlmAdapter
                 "UNSUPPORTED_CONTENT"));
         }
 
-        var credential = await _config.ResolveCredential(connection, cancellationToken);
+        var credential = await _config.ResolveCredential(connection, cancellationToken).ConfigureAwait(false);
         using var watchdog = new IdleWatchdog(cancellationToken, connection.StreamIdleTimeoutMs);
 
         IAsyncEnumerator<StreamChunk> iterator;
         try
         {
-            iterator = Request(options, watchdog.Token, connection, credential, watchdog.Pulse).GetAsyncEnumerator(watchdog.Token);
+            iterator = Request(options, watchdog.Token, connection, credential, watchdog.Pulse)
+                .GetAsyncEnumerator(watchdog.Token);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -199,7 +205,7 @@ public sealed class DeepSeekAdapter : LlmAdapter
                 LlmException? failure = null;
                 try
                 {
-                    moved = await iterator.MoveNextAsync();
+                    moved = await iterator.MoveNextAsync().ConfigureAwait(false);
                     if (moved)
                         current = iterator.Current;
                 }
@@ -210,22 +216,7 @@ public sealed class DeepSeekAdapter : LlmAdapter
                 }
                 catch (OperationCanceledException error)
                 {
-                    if (watchdog.TimedOut)
-                    {
-                        failure = new LlmException(new LlmFailure(
-                            $"DeepSeek stream idle timeout after {connection.StreamIdleTimeoutMs}ms",
-                            LlmFailureCodes.Timeout), error);
-                    }
-                    else if (cancellationToken.IsCancellationRequested)
-                    {
-                        failure = new LlmException(new LlmFailure("DeepSeek request aborted by caller", "ABORTED"), error);
-                    }
-                    else
-                    {
-                        failure = new LlmException(new LlmFailure(
-                            $"DeepSeek API stream from {connection.BaseUrl} failed: {error.Message}",
-                            LlmFailureCodes.Transport), error);
-                    }
+                    failure = BuildCancellationFailure(error, watchdog, cancellationToken, connection);
                     moved = false;
                 }
                 catch (Exception error)
@@ -244,6 +235,25 @@ public sealed class DeepSeekAdapter : LlmAdapter
         }
     }
 
+    private static LlmException BuildCancellationFailure(
+        OperationCanceledException error,
+        IdleWatchdog watchdog,
+        CancellationToken callerToken,
+        DeepSeekConnectionOptions connection)
+    {
+        if (watchdog.TimedOut)
+        {
+            return new LlmException(new LlmFailure(
+                $"DeepSeek stream idle timeout after {connection.StreamIdleTimeoutMs}ms",
+                LlmFailureCodes.Timeout), error);
+        }
+        if (callerToken.IsCancellationRequested)
+            return new LlmException(new LlmFailure("DeepSeek request aborted by caller", "ABORTED"), error);
+        return new LlmException(new LlmFailure(
+            $"DeepSeek API stream from {connection.BaseUrl} failed: {error.Message}",
+            LlmFailureCodes.Transport), error);
+    }
+
     private async IAsyncEnumerable<StreamChunk> Request(
         GenerateOptions options,
         [EnumeratorCancellation] CancellationToken cancellationToken,
@@ -251,33 +261,50 @@ public sealed class DeepSeekAdapter : LlmAdapter
         LlmCredential credential,
         Action onActivity)
     {
-        var body = WireSerialize.SerializeRequest(options, connection.Defaults);
-        if (_config.PrepareExtensions is { } prepareExtensions)
-        {
-            var extensionFields = new Dictionary<string, JsonElement>();
-            await prepareExtensions(extensionFields, cancellationToken);
-            if (extensionFields.Count > 0)
-                throw new LlmException(new LlmFailure(
-                    "DeepSeek request extensions are not yet supported by the C# adapter.",
-                    "REQUEST_EXTENSION"));
-        }
-        var payload = JsonSerializer.Serialize(body, DeepSeekJson.Options);
+        var configured = connection.DeclaredModels.FirstOrDefault(entry => entry.Id == options.Model);
+        var listed = connection.Listing.Find(options.Model);
+        var defaultMaxTokens = listed?.MaxOutputTokens ?? configured?.MaxOutputTokens ?? connection.MaxTokens;
+        var inHistory = ResolveSystemPromptUpdate(configured, listed) == SystemPromptUpdateModes.InHistory;
+        var body = WireSerialize.SerializeRequest(
+            options,
+            connection.Defaults,
+            defaultMaxTokens,
+            inHistory,
+            reason => WarnOnce($"replay:{options.Provider}/{options.Model}:{reason}",
+                $"unusable Messages replay state on assistant history for route \"{options.Provider}/{options.Model}\"; sending provider-neutral content ({reason})"));
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, $"{connection.BaseUrl}/chat/completions");
+        var messagesUrl = MessagesApi.MessagesUrl(connection.BaseUrl);
+        var hostname = Uri.TryCreate(messagesUrl, UriKind.Absolute, out var uri) ? uri.Host : "";
+        var (payload, acceptAsync) = await PreparePayloadWithExtensionsAsync(
+            body, hostname, options, cancellationToken).ConfigureAwait(false);
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, messagesUrl);
+        var identity = connection.ClientIdentity ?? AppIdentity.Default;
         credential.Apply(request);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
-        request.Headers.TryAddWithoutValidation("user-agent", AppIdentity.Default.UserAgent);
+        request.Headers.TryAddWithoutValidation("anthropic-version", MessagesApi.AnthropicVersion);
+        request.Headers.TryAddWithoutValidation("user-agent", identity.UserAgent);
         request.Headers.TryAddWithoutValidation("x-deepseek-harness-user-id", _config.ResolveUserId());
         if (options.SessionId is { } sessionId)
             request.Headers.TryAddWithoutValidation("x-deepseek-harness-session-id", sessionId.Value);
         if (options.Purpose is GeneratePurpose.Compaction)
             request.Headers.TryAddWithoutValidation("x-deepseek-harness-compact", "1");
-        request.Content = new StringContent(payload, System.Text.Encoding.UTF8, "application/json");
+        if (_config.Extensions is { } extensions)
+        {
+            var extraHeaders = extensions.PrepareHeaders(
+                new DeepSeekExtensionHeaderRequest(hostname, options.SessionId?.Value, options.Purpose));
+            foreach (var (name, value) in extraHeaders)
+                request.Headers.TryAddWithoutValidation(name, value);
+        }
+        var content = new ReadOnlyMemoryContent(payload);
+        content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
+        request.Content = content;
 
         HttpResponseMessage response;
         try
         {
-            response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                .ConfigureAwait(false);
         }
         catch (Exception error) when (error is not LlmException)
         {
@@ -292,72 +319,143 @@ public sealed class DeepSeekAdapter : LlmAdapter
         {
             if (!response.IsSuccessStatusCode)
             {
-                var rawResponse = await response.Content.ReadAsStringAsync(cancellationToken);
-                throw new LlmException(await BuildHttpFailureAsync(response, rawResponse, credential), 
+                var rawResponse = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                throw new LlmException(
+                    BuildHttpFailure(response, rawResponse, credential),
                     new Exception(rawResponse.Length > 0 ? rawResponse : $"DeepSeek HTTP {(int)response.StatusCode}"));
             }
 
-            var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-            await foreach (var chunk in WireTranslate.Translate(SseParser.Parse(stream, _ => onActivity(), cancellationToken), cancellationToken))
+            try
+            {
+                await acceptAsync().ConfigureAwait(false);
+            }
+            catch (Exception error)
+            {
+                WarnOnce($"unaccepted:{options.Provider}/{options.Model}",
+                    $"route \"{options.Provider}/{options.Model}\" request extension acceptance failed: {error.Message}");
+            }
+
+            onActivity();
+            var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+            await foreach (var chunk in WireTranslate.Translate(
+                SseParser.Parse(stream, onActivity, cancellationToken),
+                options.Model,
+                cancellationToken).ConfigureAwait(false))
+            {
                 yield return chunk;
+            }
         }
     }
 
-    /** 401 与 403 区分凭据类型: 账号令牌被拒是"要重新登录", 不能混成 API Key 无效。 */
-    private async Task<LlmFailure> BuildHttpFailureAsync(HttpResponseMessage response, string rawResponse, LlmCredential credential)
+    private async Task<(ReadOnlyMemory<byte> Payload, Func<Task> AcceptAsync)> PreparePayloadWithExtensionsAsync(
+        WireRequest body,
+        string hostname,
+        GenerateOptions options,
+        CancellationToken cancellationToken)
     {
-        WireErrorBody? providerError = null;
-        var message = $"DeepSeek API error (HTTP {(int)response.StatusCode})";
+        if (_config.Extensions is null || !_config.Extensions.HasFieldProviders)
+            return (SerializeBaseRequestUtf8(body), () => Task.CompletedTask);
+
+        var baseJson = JsonSerializer.SerializeToNode(body, DeepSeekWireJsonContext.Default.WireRequest)!.AsObject();
+        DeepSeekPreparedExtensions prepared;
         try
         {
-            providerError = JsonSerializer.Deserialize<WireError>(rawResponse, DeepSeekJson.Options)?.Error;
-            if (providerError?.Message is { } providerMessage)
-                message = providerMessage;
+            prepared = await _config.Extensions.PrepareAsync(new DeepSeekExtensionFieldRequest(
+                hostname, options.SessionId?.Value, options.Purpose, baseJson, cancellationToken)).ConfigureAwait(false);
         }
-        catch (JsonException)
+        catch (Exception error) when (error is not OperationCanceledException)
         {
-            // The HTTP status remains authoritative when a gateway returns malformed JSON.
+            throw new LlmException(new LlmFailure(
+                $"DeepSeek request extension preparation failed: {LlmFailureClassifiers.ErrorChain(error)}",
+                "REQUEST_EXTENSION"), error);
         }
+
+        if (prepared.Fields.Count == 0)
+            return (WriteJsonObjectUtf8(baseJson), prepared.AcceptAsync);
+
+        foreach (var field in prepared.Fields.Keys)
+        {
+            if (baseJson.ContainsKey(field))
+            {
+                throw new LlmException(new LlmFailure(
+                    $"DeepSeek request extension field {JsonSerializer.Serialize(field)} collides with the base request",
+                    "REQUEST_EXTENSION"));
+            }
+        }
+
+        try
+        {
+            return (WriteMergedRequestUtf8(baseJson, prepared.Fields), prepared.AcceptAsync);
+        }
+        catch (Exception error)
+        {
+            WarnOnce($"omitted:{options.Provider}/{options.Model}",
+                $"sending route \"{options.Provider}/{options.Model}\" without request extension fields {string.Join(", ", prepared.Fields.Keys)} because they failed to serialize: {error.Message}");
+            return (WriteJsonObjectUtf8(baseJson), () => Task.CompletedTask);
+        }
+    }
+
+    private static byte[] SerializeBaseRequestUtf8(WireRequest body)
+        => JsonSerializer.SerializeToUtf8Bytes(body, DeepSeekWireJsonContext.Default.WireRequest);
+
+    private static ReadOnlyMemory<byte> WriteJsonObjectUtf8(JsonObject obj)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+            obj.WriteTo(writer);
+        return buffer.WrittenMemory;
+    }
+
+    private static ReadOnlyMemory<byte> WriteMergedRequestUtf8(
+        JsonObject baseJson,
+        IReadOnlyDictionary<string, DeepSeekExtensionContribution> fields)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            foreach (var (key, node) in baseJson)
+            {
+                writer.WritePropertyName(key);
+                if (node is null)
+                    writer.WriteNullValue();
+                else
+                    node.WriteTo(writer);
+            }
+            foreach (var (field, contribution) in fields)
+            {
+                writer.WritePropertyName(field);
+                contribution.WriteTo(writer);
+            }
+            writer.WriteEndObject();
+        }
+        return buffer.WrittenMemory;
+    }
+
+    private LlmFailure BuildHttpFailure(HttpResponseMessage response, string rawResponse, LlmCredential credential)
+    {
         var status = (int)response.StatusCode;
+        var failure = WireTranslate.BuildError(rawResponse, status, response.Headers);
         if (status is 401 or 403 && credential.Scheme == LlmCredentialScheme.DshAuthToken)
         {
             _config.RejectCredential?.Invoke(credential);
-            return new LlmFailure(
-                $"{message}（DeepSeek 账号登录态已失效，请重新登录）",
-                LlmFailureCodes.AccountTokenInvalid,
-                status);
+            return failure with
+            {
+                Message = $"{failure.Message}（DeepSeek 账号登录态已失效，请重新登录）",
+                Code = LlmFailureCodes.AccountTokenInvalid,
+            };
         }
-        var delay = RetryAfterHeader.ParseMs(
-            response.Headers.TryGetValues("retry-after", out var values) ? values.FirstOrDefault() : null,
-            DateTimeOffset.UtcNow);
-        var requestId = response.Headers.TryGetValues("x-request-id", out var ids) && ids.FirstOrDefault() is { Length: > 0 } id
-            ? ProviderRequestId.Create(id)
-            : response.Headers.TryGetValues("x-deepseek-request-id", out var dsIds) && dsIds.FirstOrDefault() is { Length: > 0 } dsId
-                ? ProviderRequestId.Create(dsId)
-                : (ProviderRequestId?)null;
-        return new LlmFailure(message, HttpErrorCode(status, providerError), status, delay, requestId);
+        return failure;
     }
 
-    public static string HttpErrorCode(int status, WireErrorBody? error)
+    private void WarnOnce(string key, string message)
     {
-        if (status is 401 or 403)
-            return "AUTH";
-        if (status == 413)
-            return "INVALID_REQUEST";
-        var detail = string.Join(' ', new[] { error?.Code, error?.Type, error?.Message }.Where(field => !string.IsNullOrEmpty(field)));
-        if (LlmFailureClassifiers.IsQuotaExceededError(detail))
-            return LlmFailureCodes.Quota;
-        if (status == 429)
-            return LlmFailureCodes.RateLimit;
-        if (status == 400)
+        lock (_warnGate)
         {
-            if (LlmFailureClassifiers.IsContextWindowExceededError(detail))
-                return LlmFailureCodes.ContextWindowExceeded;
-            return "INVALID_REQUEST";
+            if (!_warnedMessages.Add(key))
+                return;
         }
-        if (status >= 500)
-            return LlmFailureCodes.Server;
-        return $"HTTP_{status}";
+        _config.LogWarning?.Invoke(message);
     }
 
     private sealed class IdleWatchdog : IDisposable
@@ -393,10 +491,5 @@ public sealed class DeepSeekAdapter : LlmAdapter
 
 public static class DeepSeekJson
 {
-    public static readonly JsonSerializerOptions Options = new()
-    {
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        TypeInfoResolver = DeepSeekWireJsonContext.Default,
-    };
+    public static readonly JsonSerializerOptions Options = DeepSeekWireJsonContext.Default.Options;
 }

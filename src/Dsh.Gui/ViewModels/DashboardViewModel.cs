@@ -337,6 +337,15 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void NewSessionOnMachine(DashboardMachineViewModel? machine) => NewSessionRequested?.Invoke(machine?.Name, null);
 
+    /** 停在上限之后的机器只能由用户放行下一轮: 工作台上点一下"重连"就够, 不必绕到机器页。 */
+    [RelayCommand]
+    private void Reconnect(DashboardMachineViewModel? machine)
+    {
+        if (machine is null || _fleet.Find(machine.Name) is not { } connection)
+            return;
+        connection.RequestReconnect();
+    }
+
     [RelayCommand]
     private void NewSessionInProject(DashboardProjectViewModel? project) => NewSessionRequested?.Invoke(project?.Machine, project?.ProjectPath);
 
