@@ -873,7 +873,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
             return false;
         try
         {
-            return llm.ResolveModelInfo(provider, model).SystemPromptUpdate == SystemPromptUpdateModes.InHistory;
+            return llm.ResolveModelInfo(provider, model, Id.Value).SystemPromptUpdate == SystemPromptUpdateModes.InHistory;
         }
         catch (LlmException)
         {

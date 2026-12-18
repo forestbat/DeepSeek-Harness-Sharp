@@ -215,7 +215,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             Home,
             () => (_chat.Machine, _chat.Id.Value),
             ChatPageContext,
-            () => LocalModelProfile.For(Home, Composer.ModelLabel, Composer.ReasoningLabel, ModelMetadata, AccountToken));
+            () => LocalModelProfile.For(Home, Composer.ModelLabel, Composer.SelectedReasoningEffort, ModelMetadata, AccountToken));
         workspace.NavigationRequested += destination => Page = destination switch
         {
             WorkspaceDestination.Session => AppPage.FleetSession,
@@ -1353,7 +1353,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         try
         {
             // 带上本地 GUI 的 provider 定义: 远端会话按本地选择执行, 宿主自己的配置只作兜底。
-            var result = await _chat.SelectModelAsync(LocalModelProfile.For(Home, model, Composer.ReasoningLabel, ModelMetadata, AccountToken));
+            var result = await _chat.SelectModelAsync(LocalModelProfile.For(Home, model, Composer.SelectedReasoningEffort, ModelMetadata, AccountToken));
             SetSessionStatus(session, result.Text ?? "");
             // 切走了会话: 输入区/副标题显示的是另一条会话的模型, 不能拿这次的结果去改它。
             if (_chat.Id != session)
@@ -1836,7 +1836,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             if (_chat.Machine != machine || _chat.Id.Value != id || _chat.Kind != kind)
                 // 远端会话恢复时带上本地 GUI 的选择与 provider 定义: 宿主缺这条配置也能跑, 且只影响本会话。
                 await SwitchChatAsync(machine, id, kind,
-                    LocalModelProfile.For(Home, Composer.ModelLabel, Composer.ReasoningLabel, ModelMetadata, AccountToken));
+                    LocalModelProfile.For(Home, Composer.ModelLabel, Composer.SelectedReasoningEffort, ModelMetadata, AccountToken));
             Page = AppPage.Chat;
         }
         catch (OperationCanceledException)
@@ -1875,7 +1875,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         // 手输的 /model 也按本地 GUI 的 provider 定义走, 否则远端会话只能切宿主自己配过的 provider。
         if (ModelCommandArgument(text) is { } model)
         {
-            var result = await _chat.SelectModelAsync(LocalModelProfile.For(Home, model, Composer.ReasoningLabel, ModelMetadata, AccountToken));
+            var result = await _chat.SelectModelAsync(LocalModelProfile.For(Home, model, Composer.SelectedReasoningEffort, ModelMetadata, AccountToken));
             ShowCommandResult(session, result.Text ?? "");
             return;
         }
@@ -1916,7 +1916,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             return;
         try
         {
-            await chat.RememberModelAsync(LocalModelProfile.For(Home, label, Composer.ReasoningLabel, ModelMetadata, AccountToken));
+            await chat.RememberModelAsync(LocalModelProfile.For(Home, label, Composer.SelectedReasoningEffort, ModelMetadata, AccountToken));
         }
         catch (Exception error)
         {
@@ -1985,7 +1985,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         Page = AppPage.Chat;
         try
         {
-            var profile = LocalModelProfile.For(Home, Composer.ModelLabel, Composer.ReasoningLabel, ModelMetadata, AccountToken);
+            var profile = LocalModelProfile.For(Home, Composer.ModelLabel, Composer.SelectedReasoningEffort, ModelMetadata, AccountToken);
             var created = await (await _chat.ClientAsync()).CreateSessionAsync(cwd, cancellationToken: default, route: profile.Route, provider: profile.Provider);
             await SwitchChatAsync(_chat.Machine, created.Id, _chat.Kind, profile: null);
             RefreshSessions();
@@ -2210,7 +2210,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         var label = $"{config?.Provider}/{config?.Model}";
         Composer.ModelLabel = label;
         SessionSubtitle = label;
-        Composer.ReasoningLabel = config?.ReasoningEffort?.Value ?? "推理";
+        Composer.ReasoningLabel = config?.ReasoningEffort?.Value ?? ComposerViewModel.DefaultReasoningLabel;
         RefreshFilteredModels();
         // 打开会话就把档位候选算出来: 端点是后台探测的, 等用户点开浮层才启动的话第一次只能是空的。
         RefreshReasoningEfforts();
