@@ -23,7 +23,6 @@ public enum SettingsSection
     Safety,
     Graphics,
     Storage,
-    Plugins,
     Shortcuts,
     Network,
     Ide,
@@ -100,7 +99,6 @@ public sealed partial class SettingsViewModel : ObservableObject
         new(SettingsSection.Safety, "安全策略"),
         new(SettingsSection.Graphics, "图形与加速"),
         new(SettingsSection.Storage, "会话与存储"),
-        new(SettingsSection.Plugins, "插件与 MCP"),
         new(SettingsSection.Shortcuts, "快捷键"),
         new(SettingsSection.Network, "网络"),
         new(SettingsSection.Ide, "IDE 与编辑器"),
@@ -176,9 +174,6 @@ public sealed partial class SettingsViewModel : ObservableObject
 
     [ObservableProperty]
     private bool _isStorageSection;
-
-    [ObservableProperty]
-    private bool _isPluginsSection;
 
     [ObservableProperty]
     private bool _isShortcutsSection;
@@ -1102,7 +1097,6 @@ public sealed partial class SettingsViewModel : ObservableObject
         IsSafetySection = Section == SettingsSection.Safety;
         IsGraphicsSection = Section == SettingsSection.Graphics;
         IsStorageSection = Section == SettingsSection.Storage;
-        IsPluginsSection = Section == SettingsSection.Plugins;
         IsShortcutsSection = Section == SettingsSection.Shortcuts;
         IsNetworkSection = Section == SettingsSection.Network;
         IsAboutSection = Section == SettingsSection.About;
@@ -1111,8 +1105,6 @@ public sealed partial class SettingsViewModel : ObservableObject
             LoadHarnessSettings();
         if (Section == SettingsSection.Editor)
             LoadExternalEditors();
-        if (Section == SettingsSection.Plugins)
-            LoadPluginRows();
         if (Section == SettingsSection.Network)
             LoadNetwork();
         if (Section == SettingsSection.Account)

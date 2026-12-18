@@ -2535,7 +2535,7 @@ public sealed class ChatPane : ITuiPane
         var (provider, model) = CurrentModel(Agent);
         if (provider is null || model is null)
             return [];
-        var info = _window.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName, false)?.ResolveModelInfo(provider, model);
+        var info = _window.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName, false)?.ResolveModelInfo(provider, model, Agent?.Id.Value);
         return info?.Reasoning?.Efforts.Select(effort => effort.Id.Value).ToList() ?? [];
     }
 

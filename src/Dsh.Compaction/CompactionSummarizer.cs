@@ -29,9 +29,9 @@ public static class CompactionSummarizer
     public const int CharsPerToken = 4;
 
     /** 模型窗口未知时的分块预算: 按默认窗口(200k 量级)算, 而不是退回 8k —— 8k 会把一份大历史切成几十上百块。 */
-    public static int ChunkBudgetTokens(LlmRuntime llm, string provider, string model, int maxTokens)
+    public static int ChunkBudgetTokens(LlmRuntime llm, string provider, string model, int maxTokens, string? sessionId = null)
     {
-        var contextWindow = ContextWindowOf(llm, provider, model);
+        var contextWindow = ContextWindowOf(llm, provider, model, sessionId);
         return contextWindow is > 0
             ? BudgetFor(contextWindow.Value, maxTokens)
             : BudgetFor(CompactionConfigResolver.DefaultContextWindow, maxTokens);
@@ -78,7 +78,7 @@ public static class CompactionSummarizer
         // 先裁剪再判断是否需要分块: 会话里工具结果常占一半以上字符, 不裁剪会把块数放大一个数量级。
         // 参考实现(Kilo)在每次转换时就固定 stripMedia + 截断工具输出, 而不是只在超限恢复时才做。
         var slimmed = input with { Messages = Slim(input.Messages) };
-        var budget = ChunkBudgetTokens(llm, provider, model, maxTokens);
+        var budget = ChunkBudgetTokens(llm, provider, model, maxTokens, agent.Session.Id.Value);
         if (EstimatedTokens(slimmed.Messages) <= budget)
             return await SummarizeWithRecovery(llm, provider, model, maxTokens, slimmed, agent, signal, allowChunkFallback: true);
         return await SummarizeChunked(llm, provider, model, maxTokens, slimmed, agent, signal, allowChunkFallback: true, budget);
@@ -89,11 +89,12 @@ public static class CompactionSummarizer
      * 未注册的 provider 会让 ResolveModelInfo 抛异常, 那种情况下连摘要请求本身也会失败,
      * 但那时该由真正的请求错误说话, 不该在这里先抛出来。
      */
-    private static int? ContextWindowOf(LlmRuntime llm, string provider, string model)
+    private static int? ContextWindowOf(LlmRuntime llm, string provider, string model, string? sessionId)
     {
         try
         {
-            return llm.ResolveModelInfo(provider, model).ContextWindow;
+            // 带上会话: 远端会话的 provider 只在会话级注册, 不带就永远取不到窗口(分块预算退回默认)。
+            return llm.ResolveModelInfo(provider, model, sessionId).ContextWindow;
         }
         catch (LlmException)
         {
@@ -128,7 +129,7 @@ public static class CompactionSummarizer
         {
             // 服务端认为太大, 说明预算比它实际吃下的更大(目录里的窗口可能偏乐观)。
             // 缩小预算重新切块才有意义: 内容已经裁剪过, 原样重发是白跑一趟。
-            var budget = ChunkBudgetTokens(llm, provider, model, maxTokens);
+            var budget = ChunkBudgetTokens(llm, provider, model, maxTokens, agent.Session.Id.Value);
             var smaller = Math.Max(MinChunkTokens, budget / PayloadShrinkFactor);
             if (!allowChunkFallback || smaller >= budget || Split(input.Messages, smaller).Count <= 1)
                 throw;

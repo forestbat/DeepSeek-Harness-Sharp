@@ -30,7 +30,7 @@ public static class ModelCommand
                     if (settings.GlobalDefaultModel is { } defaultModel)
                         builder.AppendLine($"default: {defaultModel}");
                     var runtime = ctx.Get<LlmRuntime>(LlmRuntime.ServiceName, false);
-                    foreach (var route in ProviderCatalog.AllModelRoutes(runtime, settings))
+                    foreach (var route in ProviderCatalog.AllModelRoutes(runtime, settings, agent.Id.Value))
                         builder.AppendLine(route);
                     return Task.FromResult<CommandResult>(new CommandResult.Success(builder.ToString().TrimEnd()));
                 }

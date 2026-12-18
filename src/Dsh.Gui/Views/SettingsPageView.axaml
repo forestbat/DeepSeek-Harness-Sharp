@@ -1,6 +1,5 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             xmlns:gui="using:Dsh.Gui"
              xmlns:vm="using:Dsh.Gui.ViewModels"
              xmlns:views="using:Dsh.Gui.Views"
              x:Class="Dsh.Gui.Views.SettingsPageView"
@@ -436,85 +435,6 @@
                         Command="{Binding Preferences.SaveStorageCommand}" />
               </StackPanel>
             </Border>
-          </StackPanel>
-
-          <StackPanel Spacing="12" IsVisible="{Binding Preferences.IsPluginsSection}">
-            <TextBlock Text="插件与 MCP" Classes="Title" />
-
-            <Border Background="{DynamicResource Brush.Bg.Card}" CornerRadius="{DynamicResource CornerRadius.Card}" Padding="14">
-              <StackPanel Spacing="8">
-                <TextBlock Text="已安装插件" Classes="Secondary" />
-                <ItemsControl ItemsSource="{Binding Preferences.Plugins}">
-                  <ItemsControl.ItemTemplate>
-                    <DataTemplate x:DataType="vm:PluginRowViewModel">
-                      <Grid ColumnDefinitions="*,Auto,Auto,Auto" Margin="0,4">
-                        <StackPanel Spacing="2">
-                          <TextBlock Text="{Binding Package}" Classes="Mono" />
-                          <TextBlock Text="{Binding Description}" Classes="Tertiary" TextWrapping="Wrap" />
-                        </StackPanel>
-                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" Margin="8,0"
-                                    VerticalAlignment="Center">
-                          <TextBlock Text="已启用" Classes="Tertiary" IsVisible="{Binding Enabled}" />
-                          <TextBlock Text="已禁用" Classes="Tertiary" IsVisible="{Binding !Enabled}" />
-                        </StackPanel>
-                        <Button Grid.Column="2" Classes="Ghost" VerticalAlignment="Center"
-                                Content="{Binding ActionLabel}"
-                                Command="{Binding $parent[UserControl].((vm:MainViewModel)DataContext).Preferences.PluginActionCommand}"
-                                CommandParameter="{Binding WireAction}" />
-                        <Button Grid.Column="3" Classes="Ghost" VerticalAlignment="Center" Content="重载"
-                                Command="{Binding $parent[UserControl].((vm:MainViewModel)DataContext).Preferences.PluginActionCommand}"
-                                CommandParameter="{Binding ReloadAction}" />
-                      </Grid>
-                    </DataTemplate>
-                  </ItemsControl.ItemTemplate>
-                </ItemsControl>
-                <Grid ColumnDefinitions="*,Auto">
-                  <TextBox Text="{Binding Preferences.PluginInput}" PlaceholderText="包名或本地路径，例如 ./plugins/my-plugin" />
-                  <Button Grid.Column="1" Classes="Primary" Margin="8,0,0,0" Content="安装"
-                          Command="{Binding Preferences.AddPluginCommand}" IsEnabled="{Binding !Preferences.IsWorking}" />
-                </Grid>
-                <Button Classes="Ghost" HorizontalAlignment="Left" Content="刷新列表"
-                        Command="{Binding Preferences.RefreshPluginsCommand}" IsEnabled="{Binding !Preferences.IsWorking}" />
-              </StackPanel>
-            </Border>
-
-            <Border Background="{DynamicResource Brush.Bg.Card}" CornerRadius="{DynamicResource CornerRadius.Card}" Padding="14">
-              <StackPanel Spacing="8">
-                <TextBlock Text="MCP 服务器" Classes="Secondary" />
-                <ItemsControl ItemsSource="{Binding Preferences.McpServers}">
-                  <ItemsControl.ItemTemplate>
-                    <DataTemplate x:DataType="vm:McpRowViewModel">
-                      <Grid ColumnDefinitions="160,90,*,60" Margin="0,4">
-                        <TextBlock Text="{Binding Name}" Classes="Mono" />
-                        <TextBlock Grid.Column="1" Text="{Binding Transport}" Classes="Tertiary" />
-                        <TextBlock Grid.Column="2" Text="{Binding Target}" Classes="Tertiary" TextTrimming="CharacterEllipsis" />
-                        <TextBlock Grid.Column="3" Text="已启用" Classes="Tertiary" HorizontalAlignment="Right" IsVisible="{Binding Enabled}" />
-                        <TextBlock Grid.Column="3" Text="已禁用" Classes="Tertiary" HorizontalAlignment="Right" IsVisible="{Binding !Enabled}" />
-                      </Grid>
-                    </DataTemplate>
-                  </ItemsControl.ItemTemplate>
-                </ItemsControl>
-              </StackPanel>
-            </Border>
-
-            <ItemsControl Name="PluginSettingsPanelsHost" ItemsSource="{Binding Workbench.SettingsPanels}"
-                          IsVisible="{Binding Workbench.HasSettingsPanels}">
-              <ItemsControl.ItemsPanel>
-                <ItemsPanelTemplate>
-                  <StackPanel Spacing="12" />
-                </ItemsPanelTemplate>
-              </ItemsControl.ItemsPanel>
-              <ItemsControl.ItemTemplate>
-                <DataTemplate x:DataType="gui:GuiSlotItem">
-                  <Border Background="{DynamicResource Brush.Bg.Card}" CornerRadius="{DynamicResource CornerRadius.Card}" Padding="14">
-                    <StackPanel Spacing="8">
-                      <TextBlock Text="{Binding Title}" Classes="Secondary" IsVisible="{Binding HasTitle}" />
-                      <ContentControl Content="{Binding Content}" />
-                    </StackPanel>
-                  </Border>
-                </DataTemplate>
-              </ItemsControl.ItemTemplate>
-            </ItemsControl>
           </StackPanel>
 
           <StackPanel Spacing="12" IsVisible="{Binding Preferences.IsShortcutsSection}">

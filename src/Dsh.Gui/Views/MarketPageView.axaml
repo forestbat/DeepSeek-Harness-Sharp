@@ -1,5 +1,6 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:gui="using:Dsh.Gui"
              xmlns:vm="using:Dsh.Gui.ViewModels"
              x:Class="Dsh.Gui.Views.MarketPageView"
              x:DataType="vm:MainViewModel"
@@ -75,9 +76,47 @@
                 </DataTemplate>
               </ItemsControl.ItemTemplate>
             </ItemsControl>
-            <TextBlock Text="权限变更立即保存到 Host 的 settings.yaml。沙箱开启时，权限开关约束宿主中介操作，不限制 Host 插件的直接进程内访问。外部完整 Context 插件可在 YAML 中设置 execution: host，此角色具有完整进程内信任。插件参数在「设置 → 插件与 MCP」中查看。" Classes="Tertiary" TextWrapping="Wrap" />
+            <TextBlock Text="权限变更立即保存到 Host 的 settings.yaml。沙箱开启时，权限开关约束宿主中介操作，不限制 Host 插件的直接进程内访问。外部完整 Context 插件可在 YAML 中设置 execution: host，此角色具有完整进程内信任。" Classes="Tertiary" TextWrapping="Wrap" />
           </StackPanel>
         </Border>
+
+        <Border Background="{DynamicResource Brush.Bg.Card}" CornerRadius="{DynamicResource CornerRadius.Card}" Padding="14">
+          <StackPanel Spacing="8">
+            <TextBlock Text="MCP 服务器" Classes="Secondary" />
+            <ItemsControl ItemsSource="{Binding Preferences.McpServers}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:McpRowViewModel">
+                  <Grid ColumnDefinitions="160,90,*,60" Margin="0,4">
+                    <TextBlock Text="{Binding Name}" Classes="Mono" />
+                    <TextBlock Grid.Column="1" Text="{Binding Transport}" Classes="Tertiary" />
+                    <TextBlock Grid.Column="2" Text="{Binding Target}" Classes="Tertiary" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Grid.Column="3" Text="已启用" Classes="Tertiary" HorizontalAlignment="Right" IsVisible="{Binding Enabled}" />
+                    <TextBlock Grid.Column="3" Text="已禁用" Classes="Tertiary" HorizontalAlignment="Right" IsVisible="{Binding !Enabled}" />
+                  </Grid>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </StackPanel>
+        </Border>
+
+        <ItemsControl Name="PluginSettingsPanelsHost" ItemsSource="{Binding Workbench.SettingsPanels}"
+                      IsVisible="{Binding Workbench.HasSettingsPanels}">
+          <ItemsControl.ItemsPanel>
+            <ItemsPanelTemplate>
+              <StackPanel Spacing="12" />
+            </ItemsPanelTemplate>
+          </ItemsControl.ItemsPanel>
+          <ItemsControl.ItemTemplate>
+            <DataTemplate x:DataType="gui:GuiSlotItem">
+              <Border Background="{DynamicResource Brush.Bg.Card}" CornerRadius="{DynamicResource CornerRadius.Card}" Padding="14">
+                <StackPanel Spacing="8">
+                  <TextBlock Text="{Binding Title}" Classes="Secondary" IsVisible="{Binding HasTitle}" />
+                  <ContentControl Content="{Binding Content}" />
+                </StackPanel>
+              </Border>
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
 
       </StackPanel>
     </ScrollViewer>
