@@ -27,6 +27,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Time.Testing;
 using A2AClient = global::A2A.A2AClient;
 using A2AMessage = global::A2A.Message;
 using A2APart = global::A2A.Part;
@@ -2613,5 +2614,161 @@ public sealed class ExecutionBackendsRegressionTests
         await entered.Task.WaitAsync(Ct);
         handler.Dispose();
         await finished.Task.WaitAsync(Ct);
+    }
+
+    [Fact]
+    public async Task ExecBackends_RejectEmptyTargetIdWithAvailableTargets_SupportNonBlockingSteer_AndBoundA2aPollRpc()
+    {
+        // 1. Fleet & A2A reject empty TargetId and list available target names cleanly.
+        var specA = new MachineSpec("gpu-1", MachineKinds.Ssh, "10.0.0.10", 22, "dev", SshAuth.Agent);
+        var specB = new MachineSpec("gpu-2", MachineKinds.Ssh, "10.0.0.11", 22, "dev", SshAuth.Agent);
+        var host = new DelayedFleetHost();
+        using var fleet = new FleetAgentExecutionBackend(
+            new MemoryCatalog(specA, specB),
+            () => new MemoryFleetClient(new MemoryFleetMachine(specA, host)));
+        var fleetErr = await Assert.ThrowsAsync<ArgumentException>(() => fleet.DispatchAsync(
+            new AgentDispatchRequest(PreferredBackend: AgentBackendKind.Fleet, Prompt: "hi"), Ct));
+        Assert.Contains("fleet:gpu-1", fleetErr.Message, StringComparison.Ordinal);
+        Assert.Contains("fleet:gpu-2", fleetErr.Message, StringComparison.Ordinal);
+
+        var remotes = new Dictionary<string, A2aRemoteSettings>(StringComparer.Ordinal)
+        {
+            ["alpha"] = new() { Url = "http://127.0.0.1:9001" },
+            ["beta"] = new() { Url = "http://127.0.0.1:9002" },
+        };
+        using var a2aClient = new A2aRemoteClient(remotes);
+        var a2aBackend = new A2aAgentExecutionBackend(remotes, a2aClient);
+        var a2aErr = await Assert.ThrowsAsync<ArgumentException>(() => a2aBackend.DispatchAsync(
+            new AgentDispatchRequest(PreferredBackend: AgentBackendKind.A2a, Prompt: "hi"), Ct));
+        Assert.Contains("a2a:alpha", a2aErr.Message, StringComparison.Ordinal);
+        Assert.Contains("a2a:beta", a2aErr.Message, StringComparison.Ordinal);
+
+        // 2. Fleet SendAsync(Steer) dispatches non-blocking without waiting for turn completion.
+        await using var fleetHandle = await fleet.DispatchAsync(new AgentDispatchRequest(
+            TargetId: "fleet:gpu-1",
+            Prompt: "initial-work",
+            WaitForCompletion: false), Ct);
+        var steerSnap = await fleetHandle.SendAsync("adjust direction", AgentMessageIntent.Steer, cancellationToken: Ct);
+        Assert.False(steerSnap.Completed);
+
+        // 3. A2A PollTaskAsync bounds each GetTask RPC call by DefaultRpcTimeout rather than hanging until outer deadline.
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var getTaskEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var builder = WebApplication.CreateBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        await using var app = builder.Build();
+        app.MapGet("/.well-known/agent-card.json", async http =>
+        {
+            http.Response.ContentType = "application/json";
+            await http.Response.WriteAsync($$"""
+                {
+                  "name": "stall-agent",
+                  "description": "stall test",
+                  "version": "1.0",
+                  "supportedInterfaces": [{"url":"{{app.Urls.Single()}}","protocolBinding":"JSONRPC","protocolVersion":"1.0"}],
+                  "capabilities": {},
+                  "defaultInputModes": ["text/plain"],
+                  "defaultOutputModes": ["text/plain"],
+                  "skills": []
+                }
+                """, Ct);
+        });
+        app.MapPost("/", async http =>
+        {
+            using var reader = new StreamReader(http.Request.Body);
+            var body = await reader.ReadToEndAsync(Ct);
+            var doc = JsonNode.Parse(body)!.AsObject();
+            var id = doc["id"]!.DeepClone();
+            var method = doc["method"]!.GetValue<string>();
+            if (method == "SendMessage")
+            {
+                await WriteTaskRpcAsync(http, id, "task-rpc-timeout", "ctx-timeout", "TASK_STATE_WORKING", null, Ct);
+                return;
+            }
+            if (method == "GetTask")
+            {
+                getTaskEntered.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, http.RequestAborted);
+            }
+        });
+        await app.StartAsync(Ct);
+        using var timedClient = new A2aRemoteClient(new Dictionary<string, A2aRemoteSettings>(), clock: clock);
+        var timedBackend = new A2aAgentExecutionBackend(new Dictionary<string, A2aRemoteSettings>(), timedClient);
+        await using var timedHandle = await timedBackend.DispatchAsync(new AgentDispatchRequest(
+            TargetId: $"a2a:{app.Urls.Single()}",
+            Prompt: "hang-gettask",
+            WaitForCompletion: false), Ct);
+        var waitTask = timedHandle.WaitForCompletionAsync(Ct);
+        await getTaskEntered.Task.WaitAsync(Ct);
+        clock.Advance(TimeSpan.FromSeconds(31));
+        await Assert.ThrowsAsync<TimeoutException>(() => waitTask);
+    }
+
+    [Fact]
+    public async Task ExecBackends_AcpExecutionHandle_SteerDispatchesWithoutBlockingTurn()
+    {
+        if (OperatingSystem.IsWindows())
+            Assert.Skip("uses a POSIX shell script as the ACP peer");
+
+        await using var env = await GuiTestEnvironment.CreateIsolatedAsync();
+        await using var hostBackend = await HarnessRemoteHostBackend.CreateAsync(env.App, Ct);
+        var router = env.App.Ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName)!;
+
+        var scriptDir = Path.Combine(TempTree.RepositoryRoot, "tests/.scratch/test-tmp", $"acp-steer-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(scriptDir);
+        var scriptPath = Path.Combine(scriptDir, "acp-steer-peer.sh");
+        var promptLog = Path.Combine(scriptDir, "prompts.log");
+        try
+        {
+            await File.WriteAllTextAsync(scriptPath, """
+                #!/bin/sh
+                dir=$(dirname "$0")
+                while IFS= read -r line; do
+                  id=${line#*\"id\":}
+                  id=${id%%,*}
+                  id=${id%%\}*}
+                  case "$line" in
+                    *'"method":"initialize"'*)
+                      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+                      ;;
+                    *'"method":"session/new"'*)
+                      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-steer-sess"}}\n' "$id"
+                      ;;
+                    *'"method":"session/prompt"'*)
+                      printf '%s\n' "$line" >> "$dir/prompts.log"
+                      sleep 0.4
+                      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+                      ;;
+                  esac
+                done
+                """, Ct);
+
+            await using var handle = await router.DispatchAsync(new AgentDispatchRequest(
+                PreferredBackend: AgentBackendKind.Acp,
+                Prompt: "first-turn",
+                Cwd: scriptDir,
+                WaitForCompletion: false,
+                Metadata: new Dictionary<string, string>
+                {
+                    ["executable"] = "/bin/sh",
+                    ["arguments"] = scriptPath,
+                }), Ct);
+
+            // Let the initial turn settle (ACP forbids concurrent session/prompt calls), then confirm Steer returns without waiting for the new turn.
+            await handle.WaitForCompletionAsync(Ct);
+            var steerSnap = await handle.SendAsync("steer-note", AgentMessageIntent.Steer, cancellationToken: Ct);
+            Assert.False(steerSnap.Completed);
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+            while (DateTime.UtcNow < deadline && (!File.Exists(promptLog) || File.ReadAllLines(promptLog).Length < 2))
+                await Task.Delay(20, Ct);
+            Assert.Equal(2, File.ReadAllLines(promptLog).Length);
+            await handle.WaitForCompletionAsync(Ct);
+        }
+        finally
+        {
+            if (Directory.Exists(scriptDir))
+                Directory.Delete(scriptDir, recursive: true);
+        }
     }
 }

@@ -173,6 +173,8 @@ internal sealed class AcpAgentExecutionBackend(ExternalAgentSessions agents, Hos
                 Volatile.Write(ref _submittedTurn, liveSession.Prompt(message));
             else
                 agents.Prompt(sessionId.Value, message);
+            if (intent == AgentMessageIntent.Steer)
+                return await GetStatusAsync(cancellationToken).ConfigureAwait(false);
             await WaitTurnWithCancelAsync(agents, sessionId.Value, waitTimeout, cancellationToken).ConfigureAwait(false);
             return await GetStatusAsync(cancellationToken).ConfigureAwait(false);
         }

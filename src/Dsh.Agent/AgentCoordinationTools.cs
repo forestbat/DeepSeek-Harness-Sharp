@@ -80,7 +80,7 @@ public static class AgentCoordinationTools
             ["cwd"] = AgentToolSchema.Prop("string", "Optional working directory."),
             ["agent_id"] = AgentToolSchema.Prop("string", "Optional existing AgentId to resume or run."),
             ["agent_preset"] = AgentToolSchema.Prop("string", "Optional agent preset name."),
-            ["wait_for_completion"] = AgentToolSchema.Prop("boolean", "Wait for the initial prompt turn to finish."),
+            ["wait_for_completion"] = AgentToolSchema.Prop("boolean", "Wait for the initial prompt turn to finish (on timeout the agent continues running; stop it with agent_suspend or interrupt_agent)."),
         }),
         Output = AgentToolSchema.JsonOutput(AgentToolSchema.ObjectSchema(
             new JsonObject

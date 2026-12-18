@@ -49,7 +49,7 @@ public interface IAgentExecutionHandle : IAsyncDisposable
     Task<AgentExecutionSnapshot> GetStatusAsync(CancellationToken cancellationToken = default);
     Task CancelAsync(CancellationToken cancellationToken = default);
 
-    /// <summary>Waits until the execution completes or the default polling timeout expires.</summary>
+    /// <summary>Default polling fallback for custom third-party execution handles; built-in Local, Fleet, A2A, and ACP handles override with event-driven or single-connection waiting.</summary>
     /// <exception cref="TimeoutException">Thrown when execution does not complete within <see cref="AgentExecutionHandlePolling.DefaultWaitTimeout"/>.</exception>
     Task<AgentExecutionSnapshot> WaitForCompletionAsync(CancellationToken cancellationToken = default)
         => AgentExecutionHandlePolling.PollUntilCompletedAsync(this, cancellationToken: cancellationToken);
@@ -60,6 +60,7 @@ public static class AgentExecutionHandlePolling
     public const int DefaultPollInitialDelayMs = 100;
     public const int DefaultPollMaxDelayMs = 1000;
     public static readonly TimeSpan DefaultWaitTimeout = TimeSpan.FromSeconds(120);
+    public static readonly TimeSpan RemoteExecutionWaitTimeout = TimeSpan.FromMinutes(30);
 
     /// <summary>Polls an execution handle until completion or throws <see cref="TimeoutException"/> once the timeout expires.</summary>
     public static async Task<AgentExecutionSnapshot> PollUntilCompletedAsync(

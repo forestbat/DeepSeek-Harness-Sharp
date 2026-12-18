@@ -419,7 +419,6 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
 
     private sealed class RemoteSubagentRun : ISubagentRun
     {
-        private static readonly TimeSpan RemoteExecutionWaitTimeout = TimeSpan.FromMinutes(30);
         private readonly RemoteAgentExecutionSession _session;
 
         public RemoteSubagentRun(
@@ -473,7 +472,7 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
                     DelegationDepth: childDepth,
                     EnforceDelegationDepth: request.MaxDepth is not null,
                     AgentOptions: request.AgentOptions);
-                var snapshot = await _session.DispatchAndWaitAsync(dispatch, RemoteExecutionWaitTimeout).ConfigureAwait(false);
+                var snapshot = await _session.DispatchAndWaitAsync(dispatch, AgentExecutionHandlePolling.RemoteExecutionWaitTimeout).ConfigureAwait(false);
                 return ToSubagentResult(snapshot);
             }
             catch (OperationCanceledException) when (_session.IsCancellationRequested)

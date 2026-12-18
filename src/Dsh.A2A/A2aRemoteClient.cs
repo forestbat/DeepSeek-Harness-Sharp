@@ -48,7 +48,6 @@ public sealed class A2aRemoteClient(
     private sealed record CachedCard(AgentCard Card, DateTimeOffset ExpiresAt);
 
     private readonly IReadOnlyDictionary<string, A2aRemoteSettings> _remotes = remotes;
-    private readonly OutboundProxy _proxy = proxy ?? new OutboundProxy();
     private readonly HttpMessageHandler _sharedHandler = (proxy ?? new OutboundProxy()).CreateHandler();
     private readonly TimeSpan _cardCacheTtl = cardCacheTtl ?? DefaultCardCacheTtl;
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
@@ -110,7 +109,7 @@ public sealed class A2aRemoteClient(
             if (response.Task is not { } task)
                 return new A2aTaskResult(true, null, response.Message is { } direct ? Join(direct.Parts) : null, null);
             if (wait)
-                task = await PollAsync(client, task, timeout, cancellationToken).ConfigureAwait(false);
+                task = await PollAsync(client, task, timeout, _clock, cancellationToken).ConfigureAwait(false);
             return new A2aTaskResult(true, View(task), null, null);
         }
     }
@@ -149,8 +148,8 @@ public sealed class A2aRemoteClient(
         using (http)
         using (client)
         {
-            var task = await client.GetTaskAsync(new GetTaskRequest { Id = taskId }, cancellationToken).ConfigureAwait(false);
-            task = await PollAsync(client, task, timeout, cancellationToken).ConfigureAwait(false);
+            var task = await GetTaskWithTimeoutAsync(client, taskId, _clock, cancellationToken).ConfigureAwait(false);
+            task = await PollAsync(client, task, timeout, _clock, cancellationToken).ConfigureAwait(false);
             if (!IsTerminal(task.Status.State))
                 throw new TimeoutException($"Timed out waiting for agent execution {agentId.Value} (target {safeTargetId}) after {timeout}.");
             return new A2aTaskResult(true, View(task), null, null);
@@ -416,7 +415,30 @@ public sealed class A2aRemoteClient(
         return (baseUri, headers);
     }
 
-    private static async Task<AgentTask> PollAsync(A2AClient client, AgentTask task, TimeSpan timeout, CancellationToken cancellationToken)
+    private static async Task<AgentTask> GetTaskWithTimeoutAsync(
+        A2AClient client,
+        string taskId,
+        TimeProvider clock,
+        CancellationToken cancellationToken)
+    {
+        using var timeoutCts = new CancellationTokenSource(DefaultRpcTimeout, clock);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
+        try
+        {
+            return await client.GetTaskAsync(new GetTaskRequest { Id = taskId }, linkedCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException($"A2A GetTask RPC timed out after {DefaultRpcTimeout}.");
+        }
+    }
+
+    private static async Task<AgentTask> PollAsync(
+        A2AClient client,
+        AgentTask task,
+        TimeSpan timeout,
+        TimeProvider clock,
+        CancellationToken cancellationToken)
     {
         var deadline = timeout == Timeout.InfiniteTimeSpan
             ? (DateTimeOffset?)null
@@ -428,17 +450,17 @@ public sealed class A2aRemoteClient(
             {
                 if (deadline is { } limit)
                 {
-                    var remaining = limit - DateTimeOffset.UtcNow;
+                    var remaining = limit - clock.GetUtcNow();
                     if (remaining <= TimeSpan.Zero)
                         break;
                     var stepDelay = Math.Min(delayMs, Math.Max(1, (int)Math.Ceiling(remaining.TotalMilliseconds)));
-                    await Task.Delay(stepDelay, cancellationToken).ConfigureAwait(false);
+                    await Task.Delay(TimeSpan.FromMilliseconds(stepDelay), clock, cancellationToken).ConfigureAwait(false);
                 }
                 else
                 {
-                    await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
+                    await Task.Delay(TimeSpan.FromMilliseconds(delayMs), clock, cancellationToken).ConfigureAwait(false);
                 }
-                task = await client.GetTaskAsync(new GetTaskRequest { Id = task.Id }, cancellationToken).ConfigureAwait(false);
+                task = await GetTaskWithTimeoutAsync(client, task.Id, clock, cancellationToken).ConfigureAwait(false);
                 delayMs = Math.Min(delayMs * 2, AgentExecutionHandlePolling.DefaultPollMaxDelayMs);
             }
             return task;
