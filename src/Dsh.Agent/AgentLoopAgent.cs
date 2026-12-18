@@ -97,6 +97,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
         _systemPrompt = new SystemPromptProjection(session);
         _onSessionAppended = OnSessionAppended;
         session.Appended += _onSessionAppended;
+        SessionWorkingDirectory.TrackLinkedWorktree(session, ScopeKey);
     }
 
     internal static readonly object AgentContextKey = new();
@@ -107,6 +108,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
         Session.Appended -= _onSessionAppended;
         Inbox.Dispose();
         _runtimeContext.Dispose();
+        SessionWorkingDirectory.UntrackLinkedWorktree(Session, ScopeKey);
     }
 
     public SessionId Id { get; }

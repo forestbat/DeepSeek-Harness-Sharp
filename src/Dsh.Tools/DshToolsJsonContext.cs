@@ -20,6 +20,8 @@ namespace Dsh.Tools;
 [JsonSerializable(typeof(SubprocessOutputRead))]
 [JsonSerializable(typeof(WriteResultValue))]
 [JsonSerializable(typeof(EditResultValue))]
+[JsonSerializable(typeof(ApplyPatchFileSummary))]
+[JsonSerializable(typeof(ApplyPatchResultValue))]
 [JsonSerializable(typeof(GlobResultValue))]
 [JsonSerializable(typeof(GrepMatchValue))]
 [JsonSerializable(typeof(GrepResultValue))]

@@ -19,7 +19,8 @@ public sealed record HarnessOptions(
      * 本进程是否拥有会话库(跑 agent、写会话)。
      * 只有 host 与单进程入口拥有; UI 与网关组合 harness 但不碰库。
      */
-    bool OwnsSessions = true);
+    bool OwnsSessions = true,
+    string? Client = null);
 
 public sealed class HarnessApp : IDisposable
 {
