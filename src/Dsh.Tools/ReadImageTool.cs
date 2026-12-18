@@ -137,7 +137,7 @@ public static class ReadImageTool
         var model = routed?.Model ?? exec.Agent?.Options.Model;
         if (provider is null || model is null || ctx.Get<LlmRuntime>(LlmRuntime.ServiceName, false) is not { } llm)
             return;
-        if (llm.ResolveModelInfo(provider, model).InputModalities is { } modalities && !modalities.Contains(ImageModality))
+        if (llm.ResolveModelInfo(provider, model, exec.Agent?.Id.Value).InputModalities is { } modalities && !modalities.Contains(ImageModality))
             throw new HarnessException($"cannot read \"{requestedPath}\" as an image: model \"{model}\" does not accept image input; switch to an image-capable model to read images", "UNSUPPORTED_CONTENT");
     }
 

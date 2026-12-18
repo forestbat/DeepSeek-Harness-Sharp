@@ -118,7 +118,7 @@ public static class Summarizer
             MaxTokens = maxTokens,
             // 压缩是"复述已有事实", 不是解题: 推理只会烧掉输出预算, 甚至出现把 maxTokens 全用在思维链上、
             // 一个字正文都没产出(见下方"no text summary content")。所以取模型最省推理的那一档。
-            ReasoningEffort = CheapestReasoningEffort(llm, target.Provider, target.Model),
+            ReasoningEffort = CheapestReasoningEffort(llm, target.Provider, target.Model, agent.Session.Id.Value),
             SessionId = agent.Session.Id,
             Purpose = GeneratePurpose.Compaction,
             Cancellation = signal,
@@ -162,11 +162,11 @@ public static class Summarizer
      * 模型提供的最省推理档位("off"); 没提供就返回 null, 让它走自身默认, 不替用户猜一个档位。
      * 未注册的 provider 会让 ResolveModelInfo 抛异常, 那种情况下摘要请求本身也会失败, 由真正的请求错误说话。
      */
-    private static ReasoningEffortId? CheapestReasoningEffort(LlmRuntime llm, string provider, string model)
+    private static ReasoningEffortId? CheapestReasoningEffort(LlmRuntime llm, string provider, string model, string? sessionId)
     {
         try
         {
-            return llm.ResolveModelInfo(provider, model).Reasoning?.Efforts
+            return llm.ResolveModelInfo(provider, model, sessionId).Reasoning?.Efforts
                 .FirstOrDefault(effort => string.Equals(effort.Id.Value, "off", StringComparison.OrdinalIgnoreCase))?.Id;
         }
         catch (LlmException)

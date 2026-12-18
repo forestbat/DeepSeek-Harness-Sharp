@@ -41,6 +41,7 @@ public sealed class FleetSessionTools : IDisposable
     private readonly Func<IWorkspaceClient> _connect;
     private readonly SessionToolSettings _settings;
     private readonly HarnessHome _home;
+    private readonly IInferenceCredentials? _credentials;
     private readonly IReadOnlyList<string> _configured;
     private readonly IReadOnlyList<IDisposable> _registrations;
     private readonly Lock _gate = new();
@@ -52,6 +53,7 @@ public sealed class FleetSessionTools : IDisposable
         _connect = connect;
         _settings = settings;
         _home = home;
+        _credentials = ctx.Get<IInferenceCredentials>(IInferenceCredentials.ServiceName, false);
         _configured = [MachineSpec.LocalName, .. store.Load().Machines.Select(machine => machine.Name)];
         var tools = ctx.Get<ToolRuntime>(ToolRuntime.ServiceName)
             ?? throw new InvalidOperationException("tool runtime is not available");
@@ -207,9 +209,10 @@ public sealed class FleetSessionTools : IDisposable
             return $"Fleet machines (the `machine` argument of machine_*): {string.Join(", ", _configured)}";
         return "Fleet machines (the `machine` argument of machine_*): " + string.Join(", ", client.Machines.Select(machine =>
         {
+            // 只报连接状态, 不带会话数: 会话数每一步都可能变, 会让整份运行期上下文快照被反复注入历史。
             var state = machine.State switch
             {
-                MachineConnectionState.Connected => $"connected, {machine.Sessions.Count} sessions",
+                MachineConnectionState.Connected => "connected",
                 MachineConnectionState.Offline => "offline",
                 _ => "connecting",
             };
@@ -677,8 +680,14 @@ public sealed class FleetSessionTools : IDisposable
         var config = context.Agent?.Session.RequestHeader()?.Config;
         if (config?.Provider is not { Length: > 0 } provider || config.Model is not { Length: > 0 } model)
             return LocalModelProfile.None;
-        return LocalModelProfile.For(_home, $"{provider}/{model}", config.ReasoningEffort?.Value);
+        return LocalModelProfile.For(_home, $"{provider}/{model}", config.ReasoningEffort?.Value, authToken: AccountToken);
     }
+
+    /** 账号登录的 provider 没有 apiKey, 凭据是本地登录态里的平台令牌; 远端宿主上没有登录态, 必须随请求带过去。 */
+    private string? AccountToken(string provider, string? baseUrl)
+        => Uri.TryCreate(baseUrl, UriKind.Absolute, out var destination)
+            ? _credentials?.TryGetToken(destination)
+            : null;
 
     private static IWorkspaceMachine FindMachine(IWorkspaceClient client, string machine)
     {
