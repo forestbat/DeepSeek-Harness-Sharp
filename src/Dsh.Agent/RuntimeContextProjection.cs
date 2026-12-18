@@ -28,7 +28,7 @@ public sealed class RuntimeContextProjection : IDisposable
             if (sessionEvent.Is<UserMessagePayload>(out var message) && IsOwned(message.Message))
             {
                 _neverExisted = false;
-                _retained = (sessionEvent.Seq, TextOf(message.Message));
+                _retained = (sessionEvent.Seq, SnapshotOf(message.Message));
             }
             else if (_retained is { } retained
                 && sessionEvent is { SurfaceOp: SurfaceOp.Replace } replacement
@@ -61,7 +61,7 @@ public sealed class RuntimeContextProjection : IDisposable
             _neverExisted = false;
             if (surface.Contains(candidate.Seq))
             {
-                _retained = (candidate.Seq, TextOf(userMessage.Message));
+                _retained = (candidate.Seq, SnapshotOf(userMessage.Message));
                 break;
             }
         }
@@ -72,6 +72,15 @@ public sealed class RuntimeContextProjection : IDisposable
 
     private static string? TextOf(UserMessage message)
         => message.Content is [TextBlock text] ? text.Text : null;
+
+    /**
+     * 快照正文以来源里记录的 sections 为准: 同一条消息可能被追加 system-reminder(内容变成多个块),
+     * 只按单个文本块取会得到 null, 下一步就会把整份未变的快照再注入一遍。
+     */
+    private static string? SnapshotOf(UserMessage message)
+        => message.Source is PluginMessageSource { Plugin: Source, Sections: { Count: > 0 } sections }
+            ? PromptRender.JoinContextSections(sections)
+            : TextOf(message);
 
     public UserMessage? Project(string current, IReadOnlyList<ContextSnapshotSection> sections)
     {
