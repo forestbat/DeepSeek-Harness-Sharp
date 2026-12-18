@@ -760,6 +760,25 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     public SessionLogChunk? TryReadLogChunk(SessionId id, long fromByte, int maxBytes)
         => TryReadLogFrames(id)?.ToChunk(fromByte, maxBytes);
 
+    /** 覆盖 fromEvent 的那一帧的结束序号: 只查帧索引, 不读日志字节。 */
+    public long? SnapshotPageEnd(SessionId id, long fromEvent)
+    {
+        if (fromEvent < 0 || _compression != JsonlCompression.Zstd)
+            return null;
+        var path = FindLog(id);
+        if (path is null)
+            return null;
+        if (SessionLogIndex.TryLoad(path) is null)
+            _ = TryReadLogFrames(id);
+        if (SessionLogIndex.TryLoad(path) is not { } index)
+            return null;
+        var (from, _) = SessionLogIndex.Covering(index.Frames, fromEvent, 1);
+        if (from < 0)
+            return null;
+        var frame = index.Frames[from];
+        return frame.FirstSeq + frame.EventCount;
+    }
+
     /**
      * 逐帧交出整份日志(头帧 + 按区间读帧): 切片、导入、导出、交接都走这一个视图。
      *
