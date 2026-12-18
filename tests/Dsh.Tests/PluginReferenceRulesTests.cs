@@ -30,6 +30,13 @@ public sealed class PluginReferenceRulesTests
         Assert.DoesNotContain("Dsh.Fleet.Iroh", references);
     }
 
+    [Fact]
+    public void GuiAndMcpDoNotReferenceSoftware()
+    {
+        Assert.DoesNotContain("Dsh.Software", References("src/Dsh.Gui/Dsh.Gui.csproj"));
+        Assert.DoesNotContain("Dsh.Software", References("src/Dsh.Mcp/Dsh.Mcp.csproj"));
+    }
+
     private static HashSet<string> References(string relative)
     {
         var document = XDocument.Load(Path.Combine(Root(), relative));

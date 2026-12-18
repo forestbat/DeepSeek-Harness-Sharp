@@ -1,0 +1,113 @@
+using Dsh.Software.Serialization;
+
+namespace Dsh.Software.Catalog;
+
+public sealed record BinDirs(
+    string User = "~/.local/bin",
+    string WindowsUser = "~/AppData/Local/dsh-software/bin");
+
+public sealed record EnvSettings(
+    IReadOnlyList<string> Path,
+    IReadOnlyList<string> ShellPath,
+    BinDirs BinDir);
+
+public sealed record QuerySpec(
+    string? Cmd = null,
+    string? Http = null,
+    string? Json = null,
+    string? Regex = null);
+
+public sealed record DetectSpec(
+    string? Cmd = null,
+    string? Version = null);
+
+public sealed record ShellSpec(
+    IReadOnlyList<string> Path,
+    IReadOnlyDictionary<string, string> Env);
+
+public sealed record MethodSpec(
+    string? Desc,
+    IReadOnlyList<string> When,
+    IReadOnlyList<string> Expects,
+    IReadOnlyDictionary<string, CatalogValue> Defaults,
+    string? Install,
+    string? Update,
+    QuerySpec? Installed,
+    QuerySpec? Latest);
+
+public sealed record InstallEntry(
+    string? Method,
+    string? Run,
+    IReadOnlyList<string> Depends,
+    IReadOnlyList<string> When,
+    IReadOnlyList<string> Lanes,
+    string? Update,
+    QuerySpec? Latest,
+    IReadOnlyDictionary<string, CatalogValue> Params);
+
+public sealed record ToolSpec(
+    string? Desc,
+    string? Category,
+    string? Bin,
+    IReadOnlyList<string> Bins,
+    bool ExplicitEmptyBins,
+    DetectSpec? Detect,
+    IReadOnlyList<InstallEntry> Install,
+    string? Manual,
+    IReadOnlyList<string> Depends,
+    IReadOnlyList<string> When,
+    ShellSpec? Shell);
+
+public sealed record BundleSpec(
+    string? Name,
+    string? Desc,
+    IReadOnlyList<string> Items,
+    IReadOnlyList<string> Bundles);
+
+public sealed record CatalogDocument(
+    int Schema,
+    EnvSettings Env,
+    IReadOnlyDictionary<string, MethodSpec> Methods,
+    IReadOnlyDictionary<string, ToolSpec> Tools,
+    IReadOnlyDictionary<string, BundleSpec> Bundles)
+{
+    public IReadOnlyList<string> ExpandBundle(string bundleId)
+    {
+        List<string> items = [];
+        HashSet<string> seenBundles = new(StringComparer.Ordinal);
+        HashSet<string> seenItems = new(StringComparer.Ordinal);
+
+        void Visit(string currentId)
+        {
+            if (!seenBundles.Add(currentId) || !Bundles.TryGetValue(currentId, out var bundle))
+                return;
+            foreach (var sub in bundle.Bundles)
+                Visit(sub);
+            foreach (var item in bundle.Items)
+            {
+                if (seenItems.Add(item))
+                    items.Add(item);
+            }
+        }
+
+        Visit(bundleId);
+        return items;
+    }
+
+    public IReadOnlyList<string> EffectiveBins(string id, ToolSpec tool)
+    {
+        if (tool.ExplicitEmptyBins)
+            return [];
+        if (tool.Bins.Count > 0)
+            return tool.Bins;
+        return [tool.Bin ?? id];
+    }
+
+    public string PrimaryBin(string id, ToolSpec tool)
+        => tool.Bin ?? (tool.Bins.Count > 0 ? tool.Bins[0] : id);
+}
+
+public sealed record CatalogLoadResult(
+    CatalogDocument Document,
+    IReadOnlyList<string> Warnings,
+    string OverlayKey = "");

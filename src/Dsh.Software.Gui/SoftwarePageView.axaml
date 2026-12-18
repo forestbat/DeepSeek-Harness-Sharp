@@ -1,0 +1,158 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:sw="using:Dsh.Software.Gui"
+             xmlns:remote="using:Dsh.RemoteHost"
+             x:Class="Dsh.Software.Gui.SoftwarePageView"
+             x:DataType="sw:SoftwarePageViewModel"
+             x:CompileBindings="True"
+             FontFamily="{DynamicResource Font.Ui}"
+             FontSize="{DynamicResource FontSize.Body}">
+  <UserControl.Styles>
+    <Style Selector="TextBlock.Label">
+      <Setter Property="Foreground" Value="{DynamicResource Brush.Text.Tertiary}" />
+      <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+  </UserControl.Styles>
+
+  <Grid RowDefinitions="Auto,*,Auto" RowSpacing="10" Margin="14">
+    <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="8">
+      <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+        <TextBlock Text="机器" Classes="Label" />
+        <ComboBox MinWidth="170"
+                  ItemsSource="{Binding Machines}"
+                  SelectedItem="{Binding SelectedMachine, Mode=TwoWay}"
+                  IsEnabled="{Binding !IsRunning}" />
+      </StackPanel>
+      <Button Classes="Ghost" Content="刷新" Command="{Binding RefreshCommand}" />
+      <Button Classes="Ghost" Content="检查更新" Command="{Binding CheckUpdatesCommand}" />
+      <Button Classes="Ghost Primary" Content="安装推荐套件" Command="{Binding InstallRecommendedBundleCommand}" />
+      <Button Classes="Ghost" Content="全部更新" Command="{Binding UpdateAllCommand}" />
+      <Button Classes="Ghost" Content="重试失败项" Command="{Binding RetryFailedCommand}" />
+      <Button Classes="Ghost" Content="取消" Command="{Binding CancelRunCommand}" IsVisible="{Binding IsRunning}" />
+    </WrapPanel>
+
+    <Grid Grid.Row="1" ColumnDefinitions="*,6,380">
+      <Grid RowDefinitions="Auto,*" RowSpacing="8">
+        <WrapPanel Orientation="Horizontal" ItemSpacing="8" LineSpacing="6">
+          <TextBox Width="220" Text="{Binding SearchText, Mode=TwoWay}" PlaceholderText="搜索名称或描述…" />
+          <ComboBox MinWidth="120" ItemsSource="{Binding Categories}" SelectedItem="{Binding SelectedCategory, Mode=TwoWay}" />
+          <CheckBox Content="仅显示未安装" IsChecked="{Binding OnlyMissing, Mode=TwoWay}" VerticalAlignment="Center" />
+        </WrapPanel>
+
+        <ListBox Grid.Row="1"
+                 ItemsSource="{Binding Items}"
+                 SelectedItem="{Binding SelectedItem, Mode=TwoWay}"
+                 Background="{DynamicResource Brush.Bg.Inset}">
+          <ListBox.ItemTemplate>
+            <DataTemplate x:DataType="sw:SoftwareItemViewModel">
+              <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8" Margin="2,4">
+                <StackPanel Spacing="2">
+                  <StackPanel Orientation="Horizontal" Spacing="8">
+                    <TextBlock FontWeight="SemiBold" Text="{Binding Label}" />
+                    <TextBlock Classes="Tertiary Mono" Text="{Binding Id}" VerticalAlignment="Center" />
+                    <TextBlock Classes="Tertiary" Text="{Binding Category}" VerticalAlignment="Center" />
+                    <TextBlock Classes="Secondary" Text="{Binding StatusBadge}" VerticalAlignment="Center" />
+                  </StackPanel>
+                  <TextBlock Classes="Tertiary"
+                             Text="{Binding Description}"
+                             TextTrimming="CharacterEllipsis"
+                             IsVisible="{Binding Description, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                  <Button Classes="Chip"
+                          Content="安装"
+                          IsVisible="{Binding CanInstall}"
+                          Command="{Binding $parent[UserControl].((sw:SoftwarePageViewModel)DataContext).InstallItemCommand}"
+                          CommandParameter="{Binding}" />
+                  <Button Classes="Chip"
+                          Content="更新"
+                          IsVisible="{Binding CanUpdate}"
+                          Command="{Binding $parent[UserControl].((sw:SoftwarePageViewModel)DataContext).UpdateItemCommand}"
+                          CommandParameter="{Binding}" />
+                </StackPanel>
+              </Grid>
+            </DataTemplate>
+          </ListBox.ItemTemplate>
+        </ListBox>
+      </Grid>
+
+      <GridSplitter Grid.Column="1" ResizeDirection="Columns" Background="Transparent" />
+
+      <Grid Grid.Column="2" RowDefinitions="Auto,*,180" RowSpacing="8" Margin="6,0,0,0">
+        <Border Background="{DynamicResource Brush.Bg.Inset}"
+                CornerRadius="{DynamicResource CornerRadius.Control}"
+                Padding="10"
+                IsVisible="{Binding SelectedItem, Converter={x:Static ObjectConverters.IsNotNull}}">
+          <StackPanel Spacing="6">
+            <TextBlock Classes="Title" Text="{Binding SelectedItem.Label, FallbackValue=''}" />
+            <WrapPanel Orientation="Horizontal" ItemSpacing="10">
+              <TextBlock Classes="Tertiary Mono" Text="{Binding SelectedItem.Id, FallbackValue=''}" />
+              <TextBlock Classes="Secondary" Text="{Binding SelectedItem.StatusBadge, FallbackValue=''}" />
+              <TextBlock Classes="Tertiary" Text="{Binding SelectedItem.ViaText, StringFormat='来源: {0}', FallbackValue=''}" />
+              <TextBlock Classes="Tertiary" Text="{Binding SelectedItem.ScopeText, StringFormat='作用域: {0}', FallbackValue=''}" />
+            </WrapPanel>
+            <TextBlock Classes="Secondary" TextWrapping="Wrap" Text="{Binding SelectedItem.Description, FallbackValue=''}" />
+            <StackPanel Orientation="Horizontal" Spacing="6">
+              <Button Classes="Chip" Content="安装" IsVisible="{Binding SelectedItem.CanInstall, FallbackValue=False}" Command="{Binding InstallSelectedCommand}" />
+              <Button Classes="Chip" Content="更新" IsVisible="{Binding SelectedItem.CanUpdate, FallbackValue=False}" Command="{Binding UpdateSelectedCommand}" />
+              <Button Classes="Ghost" Content="查看计划与检测" Command="{Binding ExplainSelectedCommand}" />
+            </StackPanel>
+          </StackPanel>
+        </Border>
+
+        <ScrollViewer Grid.Row="1">
+          <StackPanel Spacing="8">
+            <Border Background="{DynamicResource Brush.Bg.Inset}"
+                    CornerRadius="{DynamicResource CornerRadius.Control}"
+                    Padding="10"
+                    IsVisible="{Binding HasSelectedExplain}">
+              <StackPanel Spacing="4">
+                <TextBlock FontWeight="SemiBold" Text="检测命令与输出" />
+                <TextBlock Classes="Tertiary Mono" TextWrapping="Wrap" Text="{Binding SelectedExplain.DetectCommand, FallbackValue=''}" />
+                <TextBlock Classes="Tertiary Mono" TextWrapping="Wrap" Text="{Binding SelectedExplain.DetectOutput, FallbackValue=''}" />
+              </StackPanel>
+            </Border>
+
+            <Border Background="{DynamicResource Brush.Bg.Inset}"
+                    CornerRadius="{DynamicResource CornerRadius.Control}"
+                    Padding="10"
+                    IsVisible="{Binding HasActivePlan}">
+              <StackPanel Spacing="6">
+                <TextBlock FontWeight="SemiBold" Text="待执行步骤预览" />
+                <ItemsControl ItemsSource="{Binding ActivePlan.Units}">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="remote:RemoteSoftwarePlanUnit">
+                      <StackPanel Spacing="2" Margin="0,2">
+                        <TextBlock Classes="Secondary" Text="{Binding Id}" FontWeight="SemiBold" />
+                        <ItemsControl ItemsSource="{Binding Steps}">
+                          <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="remote:RemoteSoftwarePlanStep">
+                              <TextBlock Classes="Tertiary Mono" TextWrapping="Wrap" Text="{Binding Command}" />
+                            </DataTemplate>
+                          </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                      </StackPanel>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </ScrollViewer>
+
+        <TextBox Grid.Row="2"
+                 Classes="Mono"
+                 IsReadOnly="True"
+                 AcceptsReturn="True"
+                 TextWrapping="Wrap"
+                 Text="{Binding LogText, Mode=OneWay}"
+                 PlaceholderText="执行日志将实时显示在这里…" />
+      </Grid>
+    </Grid>
+
+    <Grid Grid.Row="2" ColumnDefinitions="*,Auto">
+      <TextBlock Classes="Secondary" Text="{Binding StatusMessage}" TextTrimming="CharacterEllipsis" />
+      <TextBlock Grid.Column="1" Classes="Tertiary Mono" Text="{Binding EngineVersion, FallbackValue=''}" />
+    </Grid>
+  </Grid>
+</UserControl>
