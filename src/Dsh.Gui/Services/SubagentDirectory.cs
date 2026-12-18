@@ -115,8 +115,23 @@ public sealed class SubagentDirectory(HostChatSession chat)
     {
         if (await chat.ClientAsync(cancellationToken) is not RemoteHostClient client)
             return history;
-        var page = await client.GetSessionSnapshotRangeAsync(id.Value, history.NextSeq, 0, cancellationToken);
-        var fresh = page.Events.Where(sessionEvent => sessionEvent.Seq >= history.NextSeq).ToList();
+        var next = history.NextSeq;
+        var fresh = new List<SessionEvent>();
+        while (true)
+        {
+            var page = await client.GetSessionSnapshotRangeAsync(id.Value, next, 0, cancellationToken);
+            var applied = 0;
+            foreach (var sessionEvent in page.Events)
+            {
+                if (sessionEvent.Seq < next)
+                    continue;
+                fresh.Add(sessionEvent);
+                next = sessionEvent.Seq + 1;
+                applied += 1;
+            }
+            if (applied == 0 || next >= page.TotalEventCount)
+                break;
+        }
         if (fresh.Count == 0)
             return history;
         var events = new List<SessionEvent>(history.Events.Count + fresh.Count);

@@ -1,12 +1,14 @@
+using Dsh.Core;
 using Dsh.RemoteHost;
 
 namespace Dsh.Tests;
 
 /**
- * 测试用的宿主后端探针: 把会话历史"永远少给最后一条"。
+ * 测试用的宿主后端探针: 把会话历史的**最后一条**永远扣住不给。
  *
- * 它模拟的是**补不齐**的宿主(分页被预算截断, 而后续请求又在同一位置被截断): 客户端必须照样把会话打开、
- * 说明缺哪一段、不写缓存、不无限重试。故意不实现 IRemoteLogSliceBackend —— 那样客户端才会走事件快照这条路。
+ * 它模拟的是**补不齐**的宿主(最后一条事件取不回来): 客户端必须照样把会话打开、说明缺哪一段、不写缓存、不无限重试。
+ * 扣的是整段会话的最后一条, 与页多大无关 —— 按页扣会把每一页的末条都当成缺口, 那测的就不是"末尾补不齐"了。
+ * 故意不实现 IRemoteLogSliceBackend —— 那样客户端才会走事件快照这条路。
  */
 internal sealed class ShortPageProbe
 {
@@ -42,14 +44,22 @@ internal sealed class ShortPageProbe
         public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken)
             => inner.ResumeSessionAsync(sessionId, route, provider, cancellationToken);
 
-        /** 每次都少给最后一条: 客户端补不齐, 但必须能打开并说清楚。 */
+        /** 永远少给最后一条: 客户端补不齐, 但必须能打开并说清楚。没有事件时没有"最后一条", 原样返回。 */
         public async Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(
             string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken)
         {
             probe.SnapshotRequests += 1;
             var snapshot = await inner.GetSessionSnapshotAsync(sessionId, fromEvent, maxEvents, cancellationToken);
-            var events = snapshot.Events;
-            return events.Count <= 1 ? snapshot with { Events = [] } : snapshot with { Events = [.. events.Take(events.Count - 1)] };
+            if (snapshot.TotalEventCount <= 0)
+                return snapshot;
+            var last = snapshot.TotalEventCount - 1;
+            var kept = new List<SessionEvent>(snapshot.Events.Count);
+            foreach (var sessionEvent in snapshot.Events)
+            {
+                if (sessionEvent.Seq != last)
+                    kept.Add(sessionEvent);
+            }
+            return snapshot with { Events = kept };
         }
 
         public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken)

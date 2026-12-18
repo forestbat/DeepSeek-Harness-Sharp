@@ -398,6 +398,30 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
     public SessionLogChunk? TryReadLogChunk(SessionId id, long fromByte, int maxBytes)
         => TryReadLogFrames(id)?.ToChunk(fromByte, maxBytes);
 
+    /** 覆盖 fromEvent 的那一帧的结束序号(只查帧索引的计数列, 不读帧字节)。 */
+    public long? SnapshotPageEnd(SessionId id, long fromEvent)
+    {
+        if (fromEvent < 0 || ReadRow(id) is not { } row || fromEvent >= row.DurabilitySeq)
+            return null;
+        (long FirstSeq, int EventCount)? frame = null;
+        using var lease = Store.RentReader();
+        lease.Connection.Query(
+            "SELECT first_seq, event_count FROM frame WHERE session_id = ?1 AND first_seq >= " +
+            "(SELECT COALESCE(MAX(first_seq), 0) FROM frame WHERE session_id = ?1 AND first_seq <= ?3) " +
+            "AND first_seq < ?2 ORDER BY first_seq LIMIT 1",
+            statement =>
+            {
+                statement.BindText(1, id.Value);
+                statement.BindInt(2, fromEvent + 1);
+                statement.BindInt(3, fromEvent);
+            },
+            statement => frame = (statement.Int(0), checked((int)statement.Int(1))));
+        if (frame is not { } found)
+            return null;
+        var end = found.FirstSeq + found.EventCount;
+        return end > fromEvent ? end : null;
+    }
+
     /**
      * 帧表是不是还按写盘预算装着(不是"一条事件一行")。
      *
