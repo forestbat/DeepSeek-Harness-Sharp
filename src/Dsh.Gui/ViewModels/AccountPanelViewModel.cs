@@ -1,24 +1,35 @@
+using System.Collections.ObjectModel;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Dsh.Core;
 
 namespace Dsh.Gui.ViewModels;
 
-/** 设置页「账号」区状态机: 只消费 IAccountService, 不直接接触协议与凭据。 */
-public sealed partial class AccountPanelViewModel : ObservableObject
+/** 设置页「账号」区状态机: 同时协调 DeepSeek 账号服务与多提供商 OAuth 订阅流。 */
+public sealed partial class AccountPanelViewModel : ObservableObject, IDisposable
 {
     private const string DisclaimerText =
         "本功能借助 DeepSeek 网页端接口/登录态工作，非官方功能。登录态仅保存在本机（加密），不会上传、不会写入日志。请勿在共享电脑上使用。\n";
 
     private readonly IAccountService? _service;
+    private readonly IAuthFlowService? _authFlows;
 
     private CancellationTokenSource? _signIn;
+    private bool _disposed;
 
-    public AccountPanelViewModel(IAccountService? service)
+    public AccountPanelViewModel(IAccountService? service, IAuthFlowService? authFlows = null)
     {
         _service = service;
+        _authFlows = authFlows;
+        if (_authFlows is not null)
+            _authFlows.Changed += OnAuthFlowsChanged;
         SyncFromService();
+        SyncSubscriptionProviders();
     }
+
+    public ObservableCollection<OAuthProviderPanelViewModel> SubscriptionProviders { get; } = [];
+
+    public bool HasSubscriptionProviders => SubscriptionProviders.Count > 0;
 
     public bool IsAvailable => _service is not null;
 
@@ -94,9 +105,10 @@ public sealed partial class AccountPanelViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(HasBonus))]
     private string _bonusText = "";
 
-    /** 切到账号分区或窗口重开时调用: 有授权则拉取资料与余额, 无则保持未登录。 */
+    /** 切到账号分区或窗口重开时调用: 有授权则拉取资料与余额, 并同步 OAuth 订阅提供商状态. */
     public async Task RefreshAsync(CancellationToken cancellationToken = default)
     {
+        SyncSubscriptionProviders();
         SyncFromService();
         if (_service is null)
             return;
@@ -281,4 +293,65 @@ public sealed partial class AccountPanelViewModel : ObservableObject
         AccountFailure.Expired => "登录态已过期，请重新登录",
         _ => "登录失败",
     };
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+        if (_authFlows is not null)
+            _authFlows.Changed -= OnAuthFlowsChanged;
+    }
+
+    private void OnAuthFlowsChanged(string providerId)
+    {
+        if (_disposed || _authFlows is null)
+            return;
+        OAuthProviderPanelViewModel.PostToUi(() => SyncProviderOrList(providerId));
+    }
+
+    private void SyncProviderOrList(string providerId)
+    {
+        if (_disposed || _authFlows is null)
+            return;
+        var existing = SubscriptionProviders.FirstOrDefault(
+            item => string.Equals(item.ProviderId, providerId, StringComparison.OrdinalIgnoreCase));
+        if (existing is not null)
+        {
+            existing.Apply(_authFlows.GetSnapshot(providerId));
+            return;
+        }
+        SyncSubscriptionProviders();
+    }
+
+    private void SyncSubscriptionProviders()
+    {
+        if (_disposed || _authFlows is null)
+            return;
+        var descriptors = _authFlows.ListProviders();
+        var existingById = SubscriptionProviders.ToDictionary(item => item.ProviderId, StringComparer.OrdinalIgnoreCase);
+        var changed = descriptors.Count != SubscriptionProviders.Count;
+        List<OAuthProviderPanelViewModel> next = [];
+        foreach (var descriptor in descriptors)
+        {
+            var snapshot = _authFlows.GetSnapshot(descriptor.ProviderId);
+            if (existingById.TryGetValue(descriptor.ProviderId, out var existing))
+            {
+                existing.Apply(snapshot);
+                next.Add(existing);
+            }
+            else
+            {
+                next.Add(new OAuthProviderPanelViewModel(_authFlows, descriptor, snapshot));
+                changed = true;
+            }
+        }
+        if (changed)
+        {
+            SubscriptionProviders.Clear();
+            foreach (var item in next)
+                SubscriptionProviders.Add(item);
+            OnPropertyChanged(nameof(HasSubscriptionProviders));
+        }
+    }
 }

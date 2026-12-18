@@ -15,6 +15,8 @@ public static class ProviderTypes
 
     public const string DeepSeek = "deepseek";
 
+    public const string PiAi = "pi-ai";
+
     public const string CustomOpenAiCompatible = "custom(openai-compatible)";
 
     public const string CustomOpenAiCompatibleResponse = "custom(openai-compatible-response)";
@@ -59,6 +61,8 @@ public static class ProviderTypes
             return new(AnthropicMessages, null, true);
         if (trimmed.Equals(DeepSeek, StringComparison.OrdinalIgnoreCase))
             return new(DeepSeek, null, false);
+        if (trimmed.Equals(PiAi, StringComparison.OrdinalIgnoreCase))
+            return new(PiAi, null, false);
         if (trimmed.Equals(CustomOpenAiCompatible, StringComparison.OrdinalIgnoreCase))
             return new(OpenAiCompatible, ProviderApiStyles.ChatCompletions, true);
         if (trimmed.Equals(CustomOpenAiCompatibleResponse, StringComparison.OrdinalIgnoreCase))

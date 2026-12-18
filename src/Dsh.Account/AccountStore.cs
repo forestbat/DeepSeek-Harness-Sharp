@@ -1,19 +1,19 @@
 ﻿using System.Text.Json;
 using Dsh.Boot;
 using Dsh.Core;
+using Dsh.Llm;
 
 namespace Dsh.Account;
 
-/** 授权记录: version=1, token 与签发它的 platformOrigin。 */
+/** Persisted DeepSeek account grant record (version=1). */
 public sealed record AccountGrant(int Version, string Token, string Issuer);
 
-/** 设备标识记录: 独立于授权, 首次使用时生成随机 UUID。 */
+/** Persisted device identifier independent of login state. */
 public sealed record AccountDevice(string Id);
 
 /**
- * 账号本地存储: HarnessHome 下的 web-login/ 目录, grant 与 device 各一份。
- * Windows 用 DPAPI 加密整份文件; Unix 退化为 0600 权限(不伪造自研加密)。
- * 读取失败一律 fail-closed: 视为未登录, 绝不回退明文, 也不静默重建授权。
+ * Local storage under HarnessHome web-login/ using DPAPI on Windows and 0600 permissions on Unix.
+ * Reads fail closed without falling back to plaintext or recreating grants silently.
  */
 public sealed class AccountStore
 {
@@ -21,16 +21,15 @@ public sealed class AccountStore
 
     private const string DeviceFileName = "deepseek-account-device.json";
 
-    private readonly string _directory;
     private readonly string _grantPath;
     private readonly string _devicePath;
     private readonly ISecretProtector _protector;
 
     public AccountStore(HarnessHome home, ISecretProtector? protector = null)
     {
-        _directory = Path.Combine(home.Root, "web-login");
-        _grantPath = Path.Combine(_directory, GrantFileName);
-        _devicePath = Path.Combine(_directory, DeviceFileName);
+        var directory = Path.Combine(home.Root, "web-login");
+        _grantPath = Path.Combine(directory, GrantFileName);
+        _devicePath = Path.Combine(directory, DeviceFileName);
         _protector = protector ?? SecretProtector.Create();
     }
 
@@ -40,7 +39,7 @@ public sealed class AccountStore
 
     public AccountGrant? ReadGrant(string expectedIssuer)
     {
-        var payload = ReadProtected(_grantPath);
+        var payload = OAuthProtectedFile.ReadBytes(_grantPath, _protector);
         if (payload is null)
             return null;
         AccountGrant? grant;
@@ -62,9 +61,10 @@ public sealed class AccountStore
         return grant;
     }
 
-    public void WriteGrant(AccountGrant grant) => WriteProtected(_grantPath, grant, DshAccountJsonContext.Default.AccountGrant);
+    public void WriteGrant(AccountGrant grant)
+        => WriteProtected(_grantPath, grant, DshAccountJsonContext.Default.AccountGrant);
 
-    public void DeleteGrant() => TryDelete(_grantPath);
+    public void DeleteGrant() => OAuthProtectedFile.TryDelete(_grantPath);
 
     public string GetOrCreateDeviceId()
     {
@@ -78,7 +78,7 @@ public sealed class AccountStore
 
     private AccountDevice? ReadDevice()
     {
-        var payload = ReadProtected(_devicePath);
+        var payload = OAuthProtectedFile.ReadBytes(_devicePath, _protector);
         if (payload is null)
             return null;
         try
@@ -92,63 +92,16 @@ public sealed class AccountStore
         }
     }
 
-    private byte[]? ReadProtected(string path)
-    {
-        if (!File.Exists(path))
-            return null;
-        try
-        {
-            return _protector.Unprotect(File.ReadAllBytes(path));
-        }
-        catch (Exception)
-        {
-            return null;
-        }
-    }
-
     private void WriteProtected<T>(string path, T value, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> typeInfo)
     {
-        EnsureDirectory();
         var bytes = JsonSerializer.SerializeToUtf8Bytes(value, typeInfo);
         try
         {
-            File.WriteAllBytes(path, _protector.Protect(bytes));
-            if (!OperatingSystem.IsWindows())
-                File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            OAuthProtectedFile.WriteBytes(path, bytes, _protector);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             throw new AccountException(AccountFailure.Storage);
-        }
-    }
-
-    private void EnsureDirectory()
-    {
-        try
-        {
-            if (OperatingSystem.IsWindows())
-                Directory.CreateDirectory(_directory);
-            else
-                Directory.CreateDirectory(_directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-            throw new AccountException(AccountFailure.Storage);
-        }
-    }
-
-    private static void TryDelete(string path)
-    {
-        try
-        {
-            if (File.Exists(path))
-                File.Delete(path);
-        }
-        catch (IOException)
-        {
-        }
-        catch (UnauthorizedAccessException)
-        {
         }
     }
 }

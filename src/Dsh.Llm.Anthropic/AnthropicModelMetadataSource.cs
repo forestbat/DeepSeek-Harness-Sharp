@@ -62,10 +62,7 @@ public sealed class AnthropicModelMetadataSource : IModelReasoningSource
         if (credential is null)
             return;
         using var request = new HttpRequestMessage(HttpMethod.Get, $"{_baseUrl}/v1/models?limit=1000");
-        if (credential.Scheme == LlmCredentialScheme.DshAuthToken)
-            request.Headers.TryAddWithoutValidation(LlmCredential.DshAuthTokenHeader, credential.Token);
-        else
-            request.Headers.TryAddWithoutValidation("x-api-key", credential.Token);
+        credential.Apply(request);
         request.Headers.TryAddWithoutValidation("anthropic-version", "2023-06-01");
         using var response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
@@ -75,12 +72,11 @@ public sealed class AnthropicModelMetadataSource : IModelReasoningSource
         _modelIds = EndpointModelList.ParseIds(json);
     }
 
-    /** 没配 key 也没登录时没有凭据可用: 清单退化为空, 不去打扰端点。 */
     private async Task<LlmCredential?> ResolveCredentialAsync(CancellationToken cancellationToken)
     {
         if (_resolveCredential is { } resolve)
             return await resolve(cancellationToken).ConfigureAwait(false);
-        return string.IsNullOrWhiteSpace(_apiKey) ? null : new LlmCredential(_apiKey, LlmCredentialScheme.Bearer);
+        return string.IsNullOrWhiteSpace(_apiKey) ? null : new LlmCredential(_apiKey, LlmCredentialScheme.ApiKey);
     }
 
     public static IReadOnlyDictionary<string, LlmModelReasoningInfo> Parse(string json)

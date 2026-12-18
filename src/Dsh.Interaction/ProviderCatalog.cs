@@ -124,6 +124,36 @@ public static class ProviderCatalog
         return EffectiveModels(providerName, provider.Options?.BaseUrl, provider.Models.Keys);
     }
 
+    /** Enumerates sorted `provider/model` routes across configured providers and dynamic runtime or session-scoped adapters. */
+    public static IReadOnlyList<string> AllModelRoutes(LlmRuntime? runtime, HarnessSettings settings, string? sessionId = null)
+    {
+        List<string> routes = [];
+        foreach (var (providerName, providerEntry) in settings.Providers.OrderBy(entry => entry.Key, StringComparer.Ordinal))
+        {
+            foreach (var modelId in EffectiveModels(runtime, providerName, providerEntry, sessionId).OrderBy(id => id, StringComparer.Ordinal))
+                routes.Add($"{providerName}/{modelId}");
+        }
+        if (runtime is null)
+            return routes;
+        var dynamicProviders = sessionId is null
+            ? runtime.ListProviders()
+            : runtime.ProvidersFor(sessionId);
+        foreach (var dynamicProvider in dynamicProviders
+            .Where(provider => !settings.Providers.ContainsKey(provider.Id))
+            .OrderBy(provider => provider.Id, StringComparer.Ordinal))
+        {
+            try
+            {
+                foreach (var model in runtime.ListModels(dynamicProvider.Id, sessionId).OrderBy(entry => entry.Id, StringComparer.Ordinal))
+                    routes.Add($"{dynamicProvider.Id}/{model.Id}");
+            }
+            catch (LlmException)
+            {
+            }
+        }
+        return routes;
+    }
+
     /** 内置映射(优先于 npm 方言): DeepSeek 有专有协议族。 */
     private static readonly Dictionary<string, string> BuiltInTypes = new(StringComparer.OrdinalIgnoreCase)
     {

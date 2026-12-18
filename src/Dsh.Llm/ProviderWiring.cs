@@ -44,6 +44,27 @@ public sealed record ResolvedLlmProvider(
     string? ApiStyle = null,
     string? AuthToken = null);
 
+/** Preset endpoint, wire, credential env, and default model metadata for built-in subscription or coding-plan providers. */
+public sealed record LlmProviderPreset(
+    string ProviderId,
+    string Name,
+    string Wire,
+    string BaseUrl,
+    string ApiKeyEnv,
+    IReadOnlyList<ProviderModelSpec> Models,
+    string? ApiStyle = null,
+    string? AlternateApiKeyEnv = null);
+
+/** Optional preset catalog registered by provider plugins (such as PiAi) and consulted by ProviderRegistrar. */
+public interface ILlmProviderPresetCatalog
+{
+    public const string ServiceName = "llmProviderPresets";
+
+    LlmProviderPreset? Find(string providerId);
+
+    IReadOnlyList<LlmProviderPreset> ListAll();
+}
+
 /** 适配器插件在 Apply 中登记它:宿主按 provider 的 wire 类型选择工厂并构造适配器。 */
 public interface ILlmAdapterFactory
 {
@@ -52,13 +73,13 @@ public interface ILlmAdapterFactory
     LlmAdapter Create(ResolvedLlmProvider provider);
 }
 
-/** 一次推理请求实际携带的凭据: 令牌与它要走的请求头。 */
+/** Credential scheme carried on an outgoing LLM request. */
 public enum LlmCredentialScheme
 {
-    /** `Authorization: Bearer <token>`: 开放平台 API Key 与绝大多数第三方端点。 */
+    /** `Authorization: Bearer <token>`: open-platform API keys, OAuth tokens, and most endpoints. */
     Bearer,
 
-    /** `x-api-key: <token>`: Anthropic / DeepSeek Messages 协议 API Key。 */
+    /** `x-api-key: <token>`: Anthropic / DeepSeek Messages 协议或期望通过 `x-api-key` 认证的端点。 */
     ApiKey,
 
     /** `x-dsh-auth-token: <token>`: DeepSeek 账号登录换来的平台授权, 与 API Key 互不通用。 */
@@ -70,27 +91,46 @@ public sealed record LlmCredential(
     LlmCredentialScheme Scheme,
     IReadOnlyDictionary<string, string>? ExtraHeaders = null)
 {
-    /** 账号授权所在的请求头名; 平台侧同时存在该头时 Authorization 会被忽略。 */
+    /** Account grant header name; platform endpoints ignore Authorization when present. */
     public const string DshAuthTokenHeader = "x-dsh-auth-token";
 
-    /** 按方案写入请求头: 同一个请求只允许一种凭据, 两种都发会让服务端按账号鉴权。 */
+    /** API key header name used by native Anthropic API key endpoints. */
+    public const string ApiKeyHeaderName = "x-api-key";
+
+    /** Optional per-credential static headers attached alongside the primary credential header. */
+    public IReadOnlyDictionary<string, string>? ExtraHeaders { get; init; } = ExtraHeaders;
+
+    /** Optional credential-derived endpoint base URL override (e.g., Copilot proxy endpoint). */
+    public string? BaseUrl { get; init; }
+
+    /** Optional workspace/account identifier associated with this credential. */
+    public string? AccountId { get; init; }
+
+    /** Optional credential slot key in OAuth storage, used for forced refresh and rate-limit rotation. */
+    public string? AccountKey { get; init; }
+
+    /** Writes the credential header and any credential-scoped extra headers onto the request. */
     public void Apply(HttpRequestMessage request)
     {
-        var (name, value) = Header();
-        request.Headers.TryAddWithoutValidation(name, value);
+        if (Token.Length > 0)
+        {
+            var (name, value) = Header();
+            request.Headers.TryAddWithoutValidation(name, value);
+        }
         if (ExtraHeaders is null)
             return;
-        foreach (var (headerName, headerValue) in ExtraHeaders)
-            request.Headers.TryAddWithoutValidation(headerName, headerValue);
+        foreach (var header in ExtraHeaders)
+            request.Headers.TryAddWithoutValidation(header.Key, header.Value);
     }
 
-    /** 通用 HTTP 表达: 账号令牌走 x-dsh-auth-token, Messages API Key 走 x-api-key, 其余走 Authorization: Bearer。 */
-    public (string Name, string Value) Header() => Scheme switch
-    {
-        LlmCredentialScheme.DshAuthToken => (DshAuthTokenHeader, Token),
-        LlmCredentialScheme.ApiKey => ("x-api-key", Token),
-        _ => ("Authorization", $"Bearer {Token}"),
-    };
+    /** Formats the primary credential as an HTTP header name and value pair. */
+    public (string Name, string Value) Header()
+        => Scheme switch
+        {
+            LlmCredentialScheme.DshAuthToken => (DshAuthTokenHeader, Token),
+            LlmCredentialScheme.ApiKey => (ApiKeyHeaderName, Token),
+            _ => ("Authorization", $"Bearer {Token}"),
+        };
 }
 
 /**

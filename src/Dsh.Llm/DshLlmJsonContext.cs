@@ -49,6 +49,10 @@ namespace Dsh.Llm;
 [JsonSerializable(typeof(ReplayEnvelope))]
 [JsonSerializable(typeof(LlmFailure))]
 [JsonSerializable(typeof(MessageRole))]
+[JsonSerializable(typeof(OAuthDpopKey))]
+[JsonSerializable(typeof(OAuthAccountSlot))]
+[JsonSerializable(typeof(OAuthProviderBucket))]
+[JsonSerializable(typeof(OAuthDeviceIdentity))]
 [JsonSerializable(typeof(JsonElement))]
 internal sealed partial class DshLlmJsonContext : JsonSerializerContext
 {
