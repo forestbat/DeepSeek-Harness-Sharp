@@ -73,9 +73,10 @@ public sealed class A2aAgentExecutionBackend(
                 throw new ArgumentException("A2A target id must specify a remote name or URL.", nameof(request));
             return (remote, SanitizeTargetId(targetId));
         }
-        var first = remotes.Keys.FirstOrDefault()
-            ?? throw new InvalidOperationException("No A2A remotes are configured.");
-        return (first, $"{TargetPrefix}{first}");
+        var available = remotes.Count == 0
+            ? "none configured"
+            : string.Join(", ", remotes.Keys.OrderBy(k => k, StringComparer.Ordinal).Select(k => $"{TargetPrefix}{k}"));
+        throw new ArgumentException($"A2A execution requires an explicit target (available: {available}).", nameof(request));
     }
 
     private sealed class A2aExecutionHandle(

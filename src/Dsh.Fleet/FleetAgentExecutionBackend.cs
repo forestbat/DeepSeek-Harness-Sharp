@@ -105,8 +105,10 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
                 ?? throw new ArgumentException($"Invalid Fleet target id \"{targetId}\".", nameof(request));
         }
         var machines = _catalog.Load().Machines;
-        return machines.FirstOrDefault()?.Name
-            ?? throw new InvalidOperationException("No remote machines are configured in Fleet.");
+        var available = machines.Count == 0
+            ? "none configured"
+            : string.Join(", ", machines.Select(m => m.Name).OrderBy(n => n, StringComparer.Ordinal).Select(n => $"{TargetPrefix}{n}"));
+        throw new ArgumentException($"Fleet execution requires an explicit target (available: {available}).", nameof(request));
     }
 
     private async Task<(string SessionId, long FromSeq, bool IsExternalAgent, bool InitialSent, bool IsSessionRunning)> StartOrResumeSessionAsync(
@@ -262,8 +264,16 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
             CancellationToken cancellationToken = default)
         {
             var lease = await FleetSessionDriver.RequireLeaseAsync(machine, connectWait, cancellationToken).ConfigureAwait(false);
-            var (fromSeq, isRunning) = await ResolveFromSeqAsync(lease.Client, cancellationToken).ConfigureAwait(false);
             var messageId = Guid.NewGuid().ToString("N");
+            if (intent == AgentMessageIntent.Steer)
+            {
+                if (isExternalAgent)
+                    await lease.Client.Agent.PromptAgentAsync(sessionId.Value, message, messageId, cancellationToken).ConfigureAwait(false);
+                else
+                    await lease.Client.SendMessageAsync(sessionId.Value, message, [], messageId, cancellationToken).ConfigureAwait(false);
+                return _latest;
+            }
+            var (fromSeq, isRunning) = await ResolveFromSeqAsync(lease.Client, cancellationToken).ConfigureAwait(false);
             var turnRequiresStart = !supportsMessageCorrelation && fromSeq > 0 && isRunning;
             ResetTurnState(fromSeq, awaitingTurn: true, messageId, turnRequiresStart);
             if (isExternalAgent)
