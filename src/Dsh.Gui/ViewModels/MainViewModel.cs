@@ -215,7 +215,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             Home,
             () => (_chat.Machine, _chat.Id.Value),
             ChatPageContext,
-            () => LocalModelProfile.For(Home, Composer.ModelLabel, Composer.ReasoningLabel, ModelMetadata, AccountToken));
+            () => LocalModelProfile.For(Home, Composer.ModelLabel, Composer.SelectedReasoningEffort, ModelMetadata, AccountToken));
         workspace.NavigationRequested += destination => Page = destination switch
         {
             WorkspaceDestination.Session => AppPage.FleetSession,
@@ -259,9 +259,6 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     public ObservableCollection<TraceFilterViewModel> TraceFilters { get; } = [];
 
     public ObservableCollection<SuggestionViewModel> Suggestions { get; } = [];
-
-    /** 输入胶囊「引用会话」列表。 */
-    public ObservableCollection<SessionNodeViewModel> RecentSessions { get; } = [];
 
     public ObservableCollection<WorkspaceChoiceViewModel> RecentWorkspaces { get; } = [];
 
@@ -313,9 +310,6 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     [ObservableProperty]
     private string _sessionTitle = "";
-
-    [ObservableProperty]
-    private string _sessionSubtitle = "";
 
     [ObservableProperty]
     private AppPage _page = AppPage.Chat;
@@ -581,9 +575,6 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             Workspaces.Add(group);
         foreach (var node in BuildFileTree(nodes))
             FileSystemNodes.Add(node);
-        RecentSessions.Clear();
-        foreach (var node in Sort(nodes).Take(20))
-            RecentSessions.Add(node);
         SelectedSession = FindSession(_chat.Id);
         // 全量目录已在上方取到, 这里不再第二次扫描。
         RebuildRecentWorkspaces(catalog);
@@ -1290,7 +1281,6 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         await _chat.SendAsync(lastUser.Text);
     }
 
-    [RelayCommand]
     private void InsertMention(string text)
     {
         var insert = $"@{text}";
@@ -1346,33 +1336,25 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             return;
         var session = _chat.Id;
         var previousModel = Composer.ModelLabel;
-        var previousSubtitle = SessionSubtitle;
         // 先改标签再等 Host: 点击到界面反馈之间没有网络往返, 失败时回滚。
         Composer.ModelLabel = model;
-        SessionSubtitle = model;
         try
         {
             // 带上本地 GUI 的 provider 定义: 远端会话按本地选择执行, 宿主自己的配置只作兜底。
-            var result = await _chat.SelectModelAsync(LocalModelProfile.For(Home, model, Composer.ReasoningLabel, ModelMetadata, AccountToken));
+            var result = await _chat.SelectModelAsync(LocalModelProfile.For(Home, model, Composer.SelectedReasoningEffort, ModelMetadata, AccountToken));
             SetSessionStatus(session, result.Text ?? "");
-            // 切走了会话: 输入区/副标题显示的是另一条会话的模型, 不能拿这次的结果去改它。
+            // 切走了会话: 输入区显示的是另一条会话的模型, 不能拿这次的结果去改它。
             if (_chat.Id != session)
                 return;
             if (result.Success)
                 RefreshReasoningEfforts();
             else
-            {
                 Composer.ModelLabel = previousModel;
-                SessionSubtitle = previousSubtitle;
-            }
         }
         catch
         {
             if (_chat.Id == session)
-            {
                 Composer.ModelLabel = previousModel;
-                SessionSubtitle = previousSubtitle;
-            }
             throw;
         }
     }
@@ -1836,7 +1818,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             if (_chat.Machine != machine || _chat.Id.Value != id || _chat.Kind != kind)
                 // 远端会话恢复时带上本地 GUI 的选择与 provider 定义: 宿主缺这条配置也能跑, 且只影响本会话。
                 await SwitchChatAsync(machine, id, kind,
-                    LocalModelProfile.For(Home, Composer.ModelLabel, Composer.ReasoningLabel, ModelMetadata, AccountToken));
+                    LocalModelProfile.For(Home, Composer.ModelLabel, Composer.SelectedReasoningEffort, ModelMetadata, AccountToken));
             Page = AppPage.Chat;
         }
         catch (OperationCanceledException)
@@ -1875,7 +1857,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         // 手输的 /model 也按本地 GUI 的 provider 定义走, 否则远端会话只能切宿主自己配过的 provider。
         if (ModelCommandArgument(text) is { } model)
         {
-            var result = await _chat.SelectModelAsync(LocalModelProfile.For(Home, model, Composer.ReasoningLabel, ModelMetadata, AccountToken));
+            var result = await _chat.SelectModelAsync(LocalModelProfile.For(Home, model, Composer.SelectedReasoningEffort, ModelMetadata, AccountToken));
             ShowCommandResult(session, result.Text ?? "");
             return;
         }
@@ -1916,7 +1898,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             return;
         try
         {
-            await chat.RememberModelAsync(LocalModelProfile.For(Home, label, Composer.ReasoningLabel, ModelMetadata, AccountToken));
+            await chat.RememberModelAsync(LocalModelProfile.For(Home, label, Composer.SelectedReasoningEffort, ModelMetadata, AccountToken));
         }
         catch (Exception error)
         {
@@ -1985,7 +1967,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         Page = AppPage.Chat;
         try
         {
-            var profile = LocalModelProfile.For(Home, Composer.ModelLabel, Composer.ReasoningLabel, ModelMetadata, AccountToken);
+            var profile = LocalModelProfile.For(Home, Composer.ModelLabel, Composer.SelectedReasoningEffort, ModelMetadata, AccountToken);
             var created = await (await _chat.ClientAsync()).CreateSessionAsync(cwd, cancellationToken: default, route: profile.Route, provider: profile.Provider);
             await SwitchChatAsync(_chat.Machine, created.Id, _chat.Kind, profile: null);
             RefreshSessions();
@@ -2209,8 +2191,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         var config = CurrentRequestHeader();
         var label = $"{config?.Provider}/{config?.Model}";
         Composer.ModelLabel = label;
-        SessionSubtitle = label;
-        Composer.ReasoningLabel = config?.ReasoningEffort?.Value ?? "推理";
+        Composer.ReasoningLabel = config?.ReasoningEffort?.Value ?? ComposerViewModel.DefaultReasoningLabel;
         RefreshFilteredModels();
         // 打开会话就把档位候选算出来: 端点是后台探测的, 等用户点开浮层才启动的话第一次只能是空的。
         RefreshReasoningEfforts();
@@ -3084,7 +3065,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         => MentionResolver.ExpandMentions(text, CurrentMentionSessions());
 
     private IReadOnlyList<MentionSessionInfo> CurrentMentionSessions()
-        => [.. _catalog.Load().Select(node => new MentionSessionInfo(node.SessionId.Value, node.Title, null))];
+        => [.. _catalog.Load(_chat.Machine).Select(node => new MentionSessionInfo(node.SessionId.Value, node.Title, null))];
 
     private void RefreshSuggestions()
     {
@@ -3116,9 +3097,20 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             await Task.Delay(60, cancellationToken);
             var sessions = CurrentMentionSessions();
-            var cwd = _chat.Header.Cwd ?? Environment.CurrentDirectory;
-            var candidates = await MentionResolver.ResolveCandidatesAsync(
-                input[(start + 1)..end], cwd, sessions, cancellationToken);
+            IReadOnlyList<string> candidates;
+            if (_chat.Machine != MachineSpec.LocalName)
+            {
+                var client = await _chat.ClientAsync(cancellationToken);
+                var style = RemotePaths.StyleFor(_chat.Fleet.Find(_chat.Machine)?.Info?.Platform);
+                candidates = await RemoteMentions.ResolveCandidatesAsync(
+                    client.Files, input[(start + 1)..end], _chat.Header.Cwd ?? "", style, sessions, cancellationToken);
+            }
+            else
+            {
+                var cwd = _chat.Header.Cwd ?? Environment.CurrentDirectory;
+                candidates = await MentionResolver.ResolveCandidatesAsync(
+                    input[(start + 1)..end], cwd, sessions, cancellationToken);
+            }
             if (cancellationToken.IsCancellationRequested || _disposed
                 || !string.Equals(Composer.Input, input, StringComparison.Ordinal)
                 || Composer.CaretIndex != caret)
