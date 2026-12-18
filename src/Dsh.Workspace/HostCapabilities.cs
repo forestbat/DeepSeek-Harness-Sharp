@@ -176,7 +176,7 @@ public interface IWorkspaceMesh
     Task<CollaborationRoom> CreateRoomAsync(string name, RoomPolicy? policy = null, string? spaceId = null, CancellationToken cancellationToken = default);
     Task<CollaborationRoom> AddAgentToRoomAsync(string roomId, string agentId, string? displayName = null, CancellationToken cancellationToken = default);
     Task<CollaborationRoom> SetRoomParticipantRoleAsync(string roomId, string principalId, RoomRole role, string? displayName = null, CancellationToken cancellationToken = default);
-    Task<CollaborationRoom> RemoveRoomParticipantAsync(string roomId, string principalId, CancellationToken cancellationToken = default);
+    Task<RemoteRoomParticipantRemoval> RemoveRoomParticipantAsync(string roomId, string principalId, CancellationToken cancellationToken = default);
     Task<RoomMessage> PostRoomMessageAsync(string roomId, string body, string? targetAgentId = null, string? replyToMessageId = null, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<RoomMessage>> ReadRoomMessagesAsync(string roomId, long afterSeq = 0, int limit = 100, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<ChannelBinding>> ListChannelsAsync(CancellationToken cancellationToken = default);

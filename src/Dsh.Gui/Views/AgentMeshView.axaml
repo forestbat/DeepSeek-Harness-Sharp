@@ -111,6 +111,12 @@
                         PlaceholderText="HostShare Space（可选）" HorizontalAlignment="Stretch"
                         AutomationProperties.Name="所属 HostShare 空间" />
               <TextBox Text="{Binding NewRoomName, Mode=TwoWay}" PlaceholderText="新房间名称" AutomationProperties.Name="新房间名称" />
+              <WrapPanel ItemSpacing="10" LineSpacing="4">
+                <CheckBox IsChecked="{Binding AllowCollaboratorPrompts, Mode=TwoWay}" Content="允许协作者唤醒" />
+                <CheckBox IsChecked="{Binding AllowCollaboratorApprovals, Mode=TwoWay}" Content="允许协作者审批" />
+                <CheckBox IsChecked="{Binding AllowObserverRead, Mode=TwoWay}" Content="允许观察者只读" />
+                <CheckBox IsChecked="{Binding RequireExplicitAgentMention, Mode=TwoWay}" Content="需 @ 才触发" />
+              </WrapPanel>
               <Button Classes="Primary" Content="创建房间" Command="{Binding CreateRoomCommand}" IsEnabled="{Binding !IsBusy}" />
             </StackPanel>
           </Grid>

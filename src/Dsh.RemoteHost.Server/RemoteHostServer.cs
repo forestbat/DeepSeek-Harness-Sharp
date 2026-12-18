@@ -332,14 +332,15 @@ public sealed class RemoteHostServer(
             IReadOnlyList<RemoteSessionSummary> sessions,
             CancellationToken cancellationToken)
         {
-            if (_shareScope is null)
+            if (_shareScope is not { } scope)
                 return sessions;
-            if (Backend.Mesh is not { } mesh)
-                return [];
+            var roomGate = Backend.Mesh is { SupportsRooms: true } mesh ? mesh : null;
             List<RemoteSessionSummary> visible = [];
             foreach (var session in sessions)
             {
-                if (await mesh.CanAccessSessionAsync(MeshCaller, session.Id, RoomActions.Read, cancellationToken).ConfigureAwait(false))
+                if (!scope.IsPathAllowed(session.Cwd))
+                    continue;
+                if (roomGate is null || await roomGate.CanAccessSessionAsync(MeshCaller, session.Id, RoomActions.Read, cancellationToken).ConfigureAwait(false))
                     visible.Add(session);
             }
             return visible;
@@ -352,8 +353,19 @@ public sealed class RemoteHostServer(
         {
             if (cache.TryGetValue(sessionId, out var allowed))
                 return allowed;
-            allowed = Backend.Mesh is { } mesh
-                && await mesh.CanAccessSessionAsync(MeshCaller, sessionId, RoomActions.Read, cancellationToken).ConfigureAwait(false);
+            if (_shareScope is not { } scope)
+            {
+                cache[sessionId] = true;
+                return true;
+            }
+            var cwd = await ResolveSessionCwdAsync(sessionId, cancellationToken).ConfigureAwait(false);
+            if (!scope.IsPathAllowed(cwd))
+            {
+                cache[sessionId] = false;
+                return false;
+            }
+            allowed = Backend.Mesh is not { SupportsRooms: true } mesh
+                || await mesh.CanAccessSessionAsync(MeshCaller, sessionId, RoomActions.Read, cancellationToken).ConfigureAwait(false);
             cache[sessionId] = allowed;
             return allowed;
         }
@@ -399,9 +411,10 @@ public sealed class RemoteHostServer(
         }
 
         private Task<RoomRole?> ResolveScopedSessionRoleAsync(string sessionId, string requiredRoomAction, CancellationToken cancellationToken)
-            => Backend.Mesh is { } mesh
+            => Backend.Mesh is { SupportsRooms: true } mesh
                 ? mesh.ResolveSessionRoleAsync(MeshCaller, sessionId, requiredRoomAction, cancellationToken)
-                : Task.FromResult<RoomRole?>(null);
+                // Without collab rooms, HostShare guard already authorized the scoped peer's path and capability.
+                : Task.FromResult<RoomRole?>(_shareScope is not null ? RoomRole.Collaborator : null);
 
         private async Task<MessageAttribution?> BuildScopedAttributionAsync(
             string sessionId,
@@ -430,6 +443,8 @@ public sealed class RemoteHostServer(
                 await RestartHostPushesAsync().ConfigureAwait(false);
                 return new(true, HostProtocol.Version, HostProtocol.ReleaseVersion, null, EffectiveCapabilities(), id, ShareScoped: true);
             }
+            if (_shareScope is not null)
+                return new(false, HostProtocol.Version, HostProtocol.ReleaseVersion, "scoped share connection cannot re-authenticate as owner", [], id, ShareScoped: true);
             var token = server.Token;
             var explicitTokenValid = request.Token is { } presented
                 && token is not null
@@ -477,8 +492,9 @@ public sealed class RemoteHostServer(
 
         private async Task AuthenticateOwnerAsync(string? clientName)
         {
+            if (_shareScope is not null)
+                throw new LocalRpcException("scoped share connection cannot elevate to owner") { ErrorCode = Unauthorized };
             _clientName = string.IsNullOrWhiteSpace(clientName) ? null : clientName;
-            DisposeScope();
             if (_authenticated)
                 return;
             await StartHostPushesAsync().ConfigureAwait(false);
@@ -535,8 +551,8 @@ public sealed class RemoteHostServer(
                 return Authorize(new(HostShareCapabilities.Agent, Action: action));
             var cwd = await ResolveSessionCwdAsync(sessionId, cancellationToken).ConfigureAwait(false);
             var grant = Authorize(new(HostShareCapabilities.Agent, SessionCwd: cwd ?? "", Action: action));
-            if (Backend.Mesh is not { } mesh
-                || !await mesh.CanAccessSessionAsync(MeshCaller, sessionId, requiredRoomAction, cancellationToken).ConfigureAwait(false))
+            if (Backend.Mesh is { SupportsRooms: true } mesh
+                && !await mesh.CanAccessSessionAsync(MeshCaller, sessionId, requiredRoomAction, cancellationToken).ConfigureAwait(false))
             {
                 throw new LocalRpcException($"peer {scope.PeerNodeId} is not authorized for {requiredRoomAction} on session '{sessionId}'") { ErrorCode = Unauthorized };
             }
@@ -883,8 +899,9 @@ public sealed class RemoteHostServer(
             }
 
             if (change.Session is { } session
-                && Backend.Mesh is { } mesh
-                && await mesh.CanAccessSessionAsync(MeshCaller, session.Id, RoomActions.Read, lifetime).ConfigureAwait(false))
+                && _shareScope.IsPathAllowed(session.Cwd)
+                && (Backend.Mesh is not { SupportsRooms: true } mesh
+                    || await mesh.CanAccessSessionAsync(MeshCaller, session.Id, RoomActions.Read, lifetime).ConfigureAwait(false)))
             {
                 await push.SessionsChangedAsync(change).ConfigureAwait(false);
             }
@@ -1096,7 +1113,7 @@ public sealed class RemoteHostServer(
             return backend.SetRoomParticipantRoleAsync(request, caller(), cancellationToken);
         }
 
-        public Task<CollaborationRoom> RemoveRoomParticipantAsync(RemoteRoomRemoveParticipantRequest request, CancellationToken cancellationToken)
+        public Task<RemoteRoomParticipantRemoval> RemoveRoomParticipantAsync(RemoteRoomRemoveParticipantRequest request, CancellationToken cancellationToken)
         {
             _ = authorizeShare(HostShareAccessRequest.OwnerRequired);
             return backend.RemoveRoomParticipantAsync(request, caller(), cancellationToken);

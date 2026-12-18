@@ -33,13 +33,15 @@ public sealed partial class MeshChannelsViewModel : ObservableObject
     [ObservableProperty] private string _outboundUrl = "";
 
     internal void Sync(
-        IReadOnlyList<ChannelBinding> channels,
-        IReadOnlyList<AutomationTriggerRule> triggers,
+        IReadOnlyList<ChannelBinding>? channels,
+        IReadOnlyList<AutomationTriggerRule>? triggers,
         IReadOnlyList<string>? secretRefs,
         IReadOnlyList<string>? adapterKinds)
     {
-        AgentMeshViewModel.SyncCollection(Items, channels);
-        AgentMeshViewModel.SyncCollection(Triggers, triggers);
+        if (channels is not null)
+            AgentMeshViewModel.SyncCollection(Items, channels);
+        if (triggers is not null)
+            AgentMeshViewModel.SyncCollection(Triggers, triggers);
         SyncSecretRefs(secretRefs);
         SyncAdapterKinds(adapterKinds);
     }
@@ -147,7 +149,12 @@ public sealed partial class MeshChannelsViewModel : ObservableObject
             _host.SetStatus($"入站通道 {AdapterKind.Trim()} 必须填写已配置的签名密钥引用 (SecretRef)。");
             return false;
         }
-        if (secretRef is not null && _hasServerSecretRefs && !SecretRefs.Contains(secretRef, StringComparer.Ordinal))
+        if (outboundUrl is not null && (!Uri.TryCreate(outboundUrl, UriKind.Absolute, out var outboundUri) || outboundUri.Scheme is not ("http" or "https")))
+        {
+            _host.SetStatus("回传 Webhook URL 必须是有效的 http:// 或 https:// 地址。");
+            return false;
+        }
+        if (secretRef is not null && (!_hasServerSecretRefs || !SecretRefs.Contains(secretRef, StringComparer.Ordinal)))
         {
             _host.SetStatus($"服务端未配置签名密钥引用 {secretRef}，请选择已配置的 SecretRef。");
             return false;

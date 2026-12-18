@@ -291,7 +291,7 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
     internal static async Task<T> TryCallAsync<T>(Func<Task<T>> call, T fallback)
     {
         try { return await call().ConfigureAwait(false); }
-        catch (Exception error) when (error is RemoteInvocationException or NotSupportedException) { return fallback; }
+        catch (Exception error) when (error is JsonRpcException or RemoteInvocationException or NotSupportedException) { return fallback; }
     }
 
     private void StartWatch(IWorkspaceMesh mesh, long generation)
@@ -407,10 +407,14 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
     {
         if (_disposed)
             return;
-        Agents.Sync(snapshot.Agents);
-        Rooms.Sync(snapshot.Rooms);
-        Rooms.SyncSpaces(snapshot.ShareSpaceIds);
-        Channels.Sync(snapshot.Channels, snapshot.Triggers, snapshot.ChannelSecretRefs, snapshot.ChannelAdapterKinds);
+        if (snapshot.Agents is { } agents)
+            Agents.Sync(agents);
+        if (snapshot.Rooms is { } rooms)
+            Rooms.Sync(rooms);
+        if (snapshot.ShareSpaceIds is { } shareSpaceIds)
+            Rooms.SyncSpaces(shareSpaceIds);
+        if (snapshot.Channels is not null || snapshot.Triggers is not null || snapshot.ChannelSecretRefs is not null || snapshot.ChannelAdapterKinds is not null)
+            Channels.Sync(snapshot.Channels, snapshot.Triggers, snapshot.ChannelSecretRefs, snapshot.ChannelAdapterKinds);
     }
 
     private void ResetMachineScope()
