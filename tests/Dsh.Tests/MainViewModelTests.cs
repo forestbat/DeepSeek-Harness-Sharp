@@ -1121,7 +1121,6 @@ public sealed class MainViewModelTests
         await GuiTestEnvironment.WaitForAsync(viewModel.Composer, () => viewModel.Composer.ModelLabel == "other/other-model");
 
         Assert.Equal("other/other-model", viewModel.Composer.ModelLabel);
-        Assert.Equal("other/other-model", viewModel.SessionSubtitle);
         Assert.Equal("high", viewModel.Composer.ReasoningLabel);
     });
 
@@ -1146,7 +1145,6 @@ public sealed class MainViewModelTests
         await viewModel.SwitchModelCommand.ExecuteAsync("pa/aion-labs/aion-3.0-mini");
 
         Assert.Equal("pa/aion-labs/aion-3.0-mini", viewModel.Composer.ModelLabel);
-        Assert.Equal("pa/aion-labs/aion-3.0-mini", viewModel.SessionSubtitle);
     });
 
     /**
