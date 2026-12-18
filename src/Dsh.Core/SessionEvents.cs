@@ -161,9 +161,23 @@ public sealed record RequestHeaderPayload(EpochHeader Header, string Reason, boo
     public override string Type => SessionEventTypes.RequestHeader;
 }
 
-public sealed record RequestContextPayload(string Provider, string Model, int? ContextWindow = null, string? SystemPromptUpdate = null) : SessionEventPayload
+public sealed record RequestContextPayload(
+    string Provider,
+    string Model,
+    int? ContextWindow = null,
+    string? SystemPromptUpdate = null,
+    string? ToolUpdate = null) : SessionEventPayload
 {
     public override string Type => SessionEventTypes.RequestContext;
+}
+
+public sealed record DeveloperMessagePayload(
+    int Turn,
+    int Step,
+    Message Message,
+    long? HeaderSeq = null) : SessionEventPayload
+{
+    public override string Type => SessionEventTypes.DeveloperMessage;
 }
 
 public sealed record SessionEndSeedPayload : SessionEventPayload
@@ -197,6 +211,7 @@ public static class SessionEventTypes
     public const string StepStart = "step/start";
     public const string StepEnd = "step/end";
     public const string UserMessage = "user/message";
+    public const string DeveloperMessage = "developer/message";
     public const string SystemMessage = "system/message";
     public const string AssistantChunk = "assistant/chunk";
     public const string AssistantAttempt = "assistant/attempt";
@@ -217,7 +232,7 @@ public static class SessionEventTypes
 
     public static readonly IReadOnlySet<string> SurfaceEligible = new HashSet<string>
     {
-        UserMessage, SystemMessage, AssistantMessage, ToolResult, SessionRevertPayload.EventType,
+        UserMessage, DeveloperMessage, SystemMessage, AssistantMessage, ToolResult, SessionRevertPayload.EventType,
     };
 }
 

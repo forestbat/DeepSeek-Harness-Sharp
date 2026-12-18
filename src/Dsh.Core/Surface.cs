@@ -30,6 +30,8 @@ public static class Surface
     public static Message? DeriveEventMessage(SessionEvent sessionEvent) => sessionEvent.Data switch
     {
         UserMessagePayload userMessage => userMessage.Message,
+        DeveloperMessagePayload { Message.Content.Count: > 0 } devMessage => devMessage.Message,
+        DeveloperMessagePayload => null,
         SystemMessagePayload { Message.Content.Count: > 0 } systemMessage => systemMessage.Message,
         SystemMessagePayload => null,
         AssistantMessagePayload { Message.Content.Count: > 0 } assistantMessage => assistantMessage.Message,
@@ -46,6 +48,56 @@ public static class Surface
             throw new InvalidOperationException("system/message payload must carry a system-role message");
         if (payload.Message.Source is not PluginMessageSource)
             throw new InvalidOperationException("system/message payload must carry a plugin-sourced message");
+    }
+
+    private static void AssertMessageRoleAndTools(SessionEvent sessionEvent, Func<long, SessionEvent?> eventAt)
+    {
+        var message = DeriveEventMessage(sessionEvent);
+        if (message is not null)
+        {
+            var isDeveloperEvent = sessionEvent.Type == SessionEventTypes.DeveloperMessage;
+            var isDeveloperRole = message.Role == MessageRole.Developer;
+            if (isDeveloperEvent != isDeveloperRole)
+                throw new InvalidOperationException("developer/message and developer role must occur together");
+
+            if (!isDeveloperEvent)
+            {
+                if (message.Content.Any(static block => block is ToolAdditionBlock or ToolRemovalBlock))
+                    throw new InvalidOperationException($"session event \"{sessionEvent.Type}\" cannot carry tool change blocks");
+                return;
+            }
+        }
+
+        if (sessionEvent.Type != SessionEventTypes.DeveloperMessage || sessionEvent.Data is not DeveloperMessagePayload devPayload)
+            return;
+
+        if (devPayload.Message.Role != MessageRole.Developer)
+            throw new InvalidOperationException("developer/message payload must carry a developer-role message");
+
+        var additions = devPayload.Message.Content.OfType<ToolAdditionBlock>().ToList();
+        if (additions.Count == 0)
+            return;
+
+        if (devPayload.HeaderSeq is not { } headerSeq || headerSeq < 0)
+            throw new InvalidOperationException("developer/message tool-addition requires headerSeq referencing an earlier request/header");
+        if (headerSeq >= sessionEvent.Seq)
+            throw new InvalidOperationException("developer/message headerSeq must reference an earlier request/header");
+
+        if (eventAt(headerSeq) is not { } headerEvent)
+            return;
+        if (headerEvent.Type != SessionEventTypes.RequestHeader || headerEvent.Data is not RequestHeaderPayload headerPayload)
+            throw new InvalidOperationException("developer/message headerSeq must reference a request/header event");
+
+        var tools = headerPayload.Header.Tools ?? [];
+        foreach (var addition in additions)
+        {
+            if (string.IsNullOrWhiteSpace(addition.ToolName))
+                throw new InvalidOperationException("tool-addition requires a nonempty toolName");
+            var matches = tools.Where(tool => tool.Name == addition.ToolName).ToList();
+            if (matches.Count != 1)
+                throw new InvalidOperationException(
+                    $"developer/message tool-addition \"{addition.ToolName}\" must name exactly one tool in headerSeq {headerSeq}");
+        }
     }
 
     private static void AssertSystemHeadRewrite(
@@ -192,6 +244,7 @@ public static class Surface
         {
             AssertProvenance(state, sessionEvent, [], strict);
             AssertSystemMessage(sessionEvent);
+            AssertMessageRoleAndTools(sessionEvent, eventAt);
             return new Plan.Append(sessionEvent.Seq);
         }
         var replace = (SurfaceOp.Replace)surfaceOp;
@@ -208,6 +261,7 @@ public static class Surface
             AssertProvenance(state, sessionEvent, shadowedHere, strict);
             AssertToolResultRewrite(sessionEvent, replace.Start, replace.End, shadowedHere, eventAt);
             AssertSystemMessage(sessionEvent);
+            AssertMessageRoleAndTools(sessionEvent, eventAt);
             // 起点与终点都不在本地表面上: 这段已经被更早的替换收掉了, 表面上什么都不该改(见 Plan.None)。
             if (endIdx < 0)
                 return new Plan.None(sessionEvent.Seq);
@@ -219,6 +273,7 @@ public static class Surface
             throw new InvalidOperationException($"surface replace: start seq {replace.Start} (index {startIdx}) is after end seq {replace.End} (index {endIdx})");
         AssertSystemHeadRewrite(sessionEvent, state, startIdx, endIdx, eventAt);
         AssertSystemMessage(sessionEvent);
+        AssertMessageRoleAndTools(sessionEvent, eventAt);
         var shadowed = state.Nodes.GetRange(startIdx, endIdx - startIdx + 1);
         AssertProvenance(state, sessionEvent, shadowed, strict);
         AssertToolResultRewrite(sessionEvent, replace.Start, replace.End, shadowed, eventAt);

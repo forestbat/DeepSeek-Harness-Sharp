@@ -76,6 +76,19 @@ public static class WireSerialize
 
         foreach (var message in options.Messages)
         {
+            if (message.Role == MessageRole.Developer)
+            {
+                var content = SerializeDeveloperBlocks(message.Content);
+                if (content.Count > 0)
+                    systemUpdates.Add(new WireMessage("system", content));
+                continue;
+            }
+            if (message.Content.Any(static block => block is ToolAdditionBlock or ToolRemovalBlock))
+            {
+                throw new LlmException(new LlmFailure(
+                    "DeepSeek Messages allows tool-change blocks only inside developer messages",
+                    UnsupportedContentCode));
+            }
             if (message.Role == MessageRole.System)
             {
                 if (message.Content.Any(block => block is not TextBlock))
@@ -151,11 +164,54 @@ public static class WireSerialize
             OutputConfig = effort == "off" ? null : new WireOutputConfig(effort),
             System = systemParts.Count == 0 ? null : string.Join("\n\n", systemParts),
             Tools = options.Tools is { Count: > 0 } tools
-                ? [.. tools.Select(tool => new WireTool(tool.Name, tool.Description, tool.Parameters))]
+                ? [.. tools.Select(tool => new WireTool(tool.Name, tool.Description, tool.Parameters, tool.DeferLoading == true ? true : null))]
                 : null,
             Temperature = options.Temperature,
             StopSequences = options.Stop,
         };
+    }
+
+    private static JsonArray SerializeDeveloperBlocks(IReadOnlyList<ContentBlock> blocks)
+    {
+        var content = new JsonArray();
+        foreach (var block in blocks)
+        {
+            switch (block)
+            {
+                case TextBlock text when text.Text.Length > 0:
+                    content.Add(new JsonObject { ["type"] = "text", ["text"] = text.Text });
+                    break;
+                case TextBlock:
+                    break;
+                case ToolAdditionBlock addition:
+                    content.Add(new JsonObject
+                    {
+                        ["type"] = "tool_addition",
+                        ["tool"] = new JsonObject
+                        {
+                            ["type"] = "tool_reference",
+                            ["name"] = addition.ToolName,
+                        },
+                    });
+                    break;
+                case ToolRemovalBlock removal:
+                    content.Add(new JsonObject
+                    {
+                        ["type"] = "tool_removal",
+                        ["tool"] = new JsonObject
+                        {
+                            ["type"] = "tool_reference",
+                            ["name"] = removal.ToolName,
+                        },
+                    });
+                    break;
+                default:
+                    throw new LlmException(new LlmFailure(
+                        $"DeepSeek Messages cannot represent developer content \"{block.Type}\"",
+                        UnsupportedContentCode));
+            }
+        }
+        return content;
     }
 
     private static JsonArray SerializeAssistantBlocks(

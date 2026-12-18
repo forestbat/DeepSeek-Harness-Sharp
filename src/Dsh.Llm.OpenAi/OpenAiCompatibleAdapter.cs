@@ -404,6 +404,8 @@ public sealed class OpenAiCompatibleAdapter : LlmAdapter
                 case MessageRole.System:
                     messages.Add(new ChatMessage(ChatRole.System, FlattenText(message.Content)));
                     break;
+                case MessageRole.Developer:
+                    break;
                 case MessageRole.Assistant:
                     messages.Add(ToAssistantMessage(message.Content));
                     break;

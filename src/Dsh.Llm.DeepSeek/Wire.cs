@@ -28,7 +28,8 @@ public sealed record WireMessage(
 public sealed record WireTool(
     [property: JsonPropertyName("name")] string Name,
     [property: JsonPropertyName("description")] string Description,
-    [property: JsonPropertyName("input_schema")] JsonObject InputSchema);
+    [property: JsonPropertyName("input_schema")] JsonObject InputSchema,
+    [property: JsonPropertyName("defer_loading")] bool? DeferLoading = null);
 
 public sealed class WireError
 {

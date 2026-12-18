@@ -27,7 +27,8 @@ public sealed record ProviderModelSpec(
     /** settings 里手填的最大输入上下文; null 表示交给目录/端点探测。 */
     int? ContextWindow = null,
     /** settings 里手填的最大输出; null 表示交给目录/端点探测。 */
-    int? MaxOutputTokens = null);
+    int? MaxOutputTokens = null,
+    string? ToolUpdate = null);
 
 /**
  * 宿主解析好的 provider 配置:适配器工厂只依赖这份数据构造适配器。

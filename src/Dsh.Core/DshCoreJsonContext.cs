@@ -16,6 +16,7 @@ namespace Dsh.Core;
 [JsonSerializable(typeof(StepEndPayload))]
 [JsonSerializable(typeof(UserMessagePayload))]
 [JsonSerializable(typeof(SystemMessagePayload))]
+[JsonSerializable(typeof(DeveloperMessagePayload))]
 [JsonSerializable(typeof(AssistantChunkPayload))]
 [JsonSerializable(typeof(AssistantAttemptPayload))]
 [JsonSerializable(typeof(AssistantMessagePayload))]
