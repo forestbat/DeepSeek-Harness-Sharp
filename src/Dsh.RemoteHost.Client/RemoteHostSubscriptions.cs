@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using StreamJsonRpc;
 
 namespace Dsh.RemoteHost;
 
@@ -24,7 +25,9 @@ public sealed class RemoteHostSubscriptions(Func<CancellationToken, Task<HostLea
                 {
                     available = await reader.MoveNextAsync().ConfigureAwait(false);
                 }
-                catch (Exception error) when (!owner.IsCancellationRequested && error is OperationCanceledException or IOException or ObjectDisposedException)
+                // 连接在订阅请求或读流途中断掉: StreamJsonRpc 抛 ConnectionLostException, 流被 OnClosed 收尾时是 IOException;
+                // 两种都按"这条连接没了"处理, 换下一条连接从 next 接着订。
+                catch (Exception error) when (!owner.IsCancellationRequested && error is OperationCanceledException or IOException or ObjectDisposedException or ConnectionLostException)
                 {
                     break;
                 }
@@ -53,7 +56,7 @@ public sealed class RemoteHostSubscriptions(Func<CancellationToken, Task<HostLea
                 await lease.Client.Pty.AttachPtyAsync(ptyId, input, output, linked.Token).ConfigureAwait(false);
                 return;
             }
-            catch (Exception error) when (!owner.IsCancellationRequested && error is OperationCanceledException or IOException or ObjectDisposedException)
+            catch (Exception error) when (!owner.IsCancellationRequested && error is OperationCanceledException or IOException or ObjectDisposedException or ConnectionLostException)
             {
             }
             await lease.Closed.WaitAsync(owner.Token).ConfigureAwait(false);

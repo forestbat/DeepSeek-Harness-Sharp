@@ -79,6 +79,22 @@ public sealed class FleetSessionToolsTests
         Assert.DoesNotContain('\n', line);
     }
 
+    /** 机器花名册不带会话数: 会话数每一步都可能变, 会让整份运行期上下文快照被反复注入。 */
+    [Fact]
+    public async Task PromptRoster_OmitsSessionCounts()
+    {
+        using var harness = new Harness();
+        harness.Register(
+            new StubMachine("remote", MachineConnectionState.Connected, null),
+            new StubMachine("down", MachineConnectionState.Offline, null));
+        _ = await harness.Execute(FleetSessionTools.SessionsTool, new { });
+
+        var assembly = await harness.Prompt.Assemble(new AssembleContext());
+        var roster = Assert.Single(assembly.Contexts, context => context.Name == "fleet:machines").Text;
+
+        Assert.Equal("Fleet machines (the `machine` argument of machine_*): remote (connected), down (offline)", roster);
+    }
+
     /** 读尾部: machine 可以写 local/self, session 可以写列表序号; 输出压平成对话而不是原始事件。 */
     [Fact]
     public async Task SessionRead_TakesTheTailOfTheLocalMachineByAliasAndListIndex()
@@ -243,6 +259,8 @@ public sealed class FleetSessionToolsTests
         /** true 时客户端的首轮 settle 永不结束, 用来验工具的等待上限。 */
         public bool BlockSettle { get; set; }
 
+        public SystemPrompt Prompt => _ctx.Get<SystemPrompt>(SystemPrompt.ServiceName)!;
+
         public void Register(params IWorkspaceMachine[] machines)
             => _registration ??= new FleetSessionTools(
                 _ctx,
@@ -351,6 +369,7 @@ public sealed class FleetSessionToolsTests
         public event Action<IWorkspaceMachine>? PendingChanged { add { } remove { } }
         public event Action<IWorkspaceMachine, RemoteNotificationChange?>? NotificationsChanged { add { } remove { } }
         public void Start() { }
+        public void RequestReconnect() { }
         public Task WaitSettledAsync(CancellationToken cancellationToken) => Task.CompletedTask;
         public Task<WorkspaceHostLease> WaitConnectedAsync(CancellationToken cancellationToken)
             => throw new NotSupportedException();

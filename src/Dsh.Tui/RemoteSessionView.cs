@@ -138,7 +138,7 @@ internal sealed class RemoteSessionView : IDisposable
     }
 
     /**
-     * 按序号取齐一段事件: 一页可能被宿主的字节预算截断, 按已经拿到哪一条续页。
+     * 按序号取齐一段事件: 宿主按日志帧给的一页可能只是一段, 按已经拿到哪一条续页。
      * 取不全返回 null(调用方退回整段事件路径), 不把半段历史当成完整窗口打开。
      */
     private static async Task<IReadOnlyList<SessionEvent>?> FetchRangeAsync(
@@ -196,7 +196,7 @@ internal sealed class RemoteSessionView : IDisposable
         if (await RemoteHistoryLoader.LoadWholeAsync(paged, sessionId, total, head.LogLength, cancellationToken).ConfigureAwait(false) is { } sliced)
             return sliced;
 
-        // 不支持按字节取的老宿主: 一次要 [0, 末尾), 切在哪儿由它的字节预算决定, 缺的尾巴继续按序号补齐。
+        // 不支持按字节取的老宿主: 一页是多长由宿主按日志帧决定, 缺的尾巴继续按序号补齐。
         var whole = await paged.GetSessionHistoryRangeAsync(sessionId, 0, 0, cancellationToken).ConfigureAwait(false);
         var events = whole.Events;
         if (events.Count < total
