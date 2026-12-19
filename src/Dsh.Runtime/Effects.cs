@@ -43,6 +43,7 @@ internal sealed class EffectScope
 {
     private readonly List<EffectHandle> _effects = [];
     private readonly Lock _sync = new();
+    private Task? _disposal;
 
     public void Add(EffectHandle handle)
     {
@@ -50,15 +51,26 @@ internal sealed class EffectScope
             _effects.Add(handle);
     }
 
-    public async Task DisposeAllAsync(Action<Exception>? onError = null)
+    /**
+     * 同一批效应只释放一次: 并发的第二个调用方等第一次释放做完, 而不是看到空表就提前返回。
+     * 停用插件与调度器因依赖变化触发的重建会同时走到这里, 先返回的一方会以为句柄已经还回去了。
+     */
+    public Task DisposeAllAsync(Action<Exception>? onError = null)
     {
-        List<EffectHandle> items;
         lock (_sync)
         {
-            items = [.. _effects];
+            if (_disposal is { IsCompleted: false })
+                return _disposal;
+            var items = new List<EffectHandle>(_effects);
             _effects.Clear();
+            items.Reverse();
+            _disposal = DisposeAllCoreAsync(items, onError);
+            return _disposal;
         }
-        items.Reverse();
+    }
+
+    private static async Task DisposeAllCoreAsync(List<EffectHandle> items, Action<Exception>? onError)
+    {
         foreach (var item in items)
         {
             try
