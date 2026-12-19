@@ -63,9 +63,14 @@ public static class LspMcpServer
      * 注册表必须由调用方的能力装配给出(LspCapability.Create), 不能在这里新建:
      * 各 adapter 插件注册进的是插件上下文里的那一个实例, 端点读另一个实例就永远看不到它们。
      */
-    public static IDisposable Start(LspProviderRegistry providers, string host, int port, string workingDirectory)
+    public static IDisposable Start(
+        LspProviderRegistry providers,
+        string host,
+        int port,
+        string workingDirectory,
+        LspLimits? limits = null)
     {
-        var surface = new LspToolSurface(providers);
+        var surface = new LspToolSurface(providers, limits);
         var listener = new HttpListener();
         try
         {

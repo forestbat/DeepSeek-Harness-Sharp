@@ -51,8 +51,6 @@ internal static class LspOutlineTool
     private static async Task<object?> ExecuteAsync(JsonElement args, LspToolCall call, LspToolSession session)
     {
         var path = call.Resolve(args, "path");
-        // 真实调用命中某语言, 就把该语言的会话预热提到队首。
-        session.Promote(LspToolSession.LanguageOf(path));
         var (workspace, _) = session.Resolve(args, call);
         var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
         var kinds = LspToolSupport.Strings(args, "kinds");

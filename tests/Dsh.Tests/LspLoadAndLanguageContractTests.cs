@@ -1,12 +1,62 @@
 using System.Text.Json;
+using Dsh.Lsp;
 using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Client;
+using Dsh.Lsp.Tools;
 
 namespace Dsh.Tests;
 
 /** 加载期等待与语言族开关: 进度等待不靠轮询, 外部分析器的堆栈不会塞进 metadata.missing。 */
 public sealed class LspLoadAndLanguageContractTests
 {
+    [Fact]
+    public void Limits_ReadCapacityFromPluginSettingsAndFallBackWhenInvalid()
+    {
+        var defaults = LspLimits.From(null);
+        Assert.Equal(LspLimits.DefaultMaxLiveWorkspaces, defaults.MaxLiveWorkspaces);
+        Assert.Equal(LspLimits.DefaultMaxLiveSessions, defaults.MaxLiveSessions);
+
+        var configured = LspLimits.From(new Dictionary<string, object?>
+        {
+            ["max_live_workspaces"] = 2,
+            ["max_live_sessions"] = 3L,
+        });
+        Assert.Equal(2, configured.MaxLiveWorkspaces);
+        Assert.Equal(3, configured.MaxLiveSessions);
+
+        var invalid = LspLimits.From(new Dictionary<string, object?>
+        {
+            ["max_live_workspaces"] = 0,
+            ["max_live_sessions"] = "many",
+        });
+        Assert.Equal(LspLimits.DefaultMaxLiveWorkspaces, invalid.MaxLiveWorkspaces);
+        Assert.Equal(LspLimits.DefaultMaxLiveSessions, invalid.MaxLiveSessions);
+    }
+
+    /** 淘汰只在容量超限时按最久未用触发: 隔很久回来仍命中, 超限时保留最近用过的那一个。 */
+    [Fact]
+    public void WorkspaceCache_EvictsTheLeastRecentlyUsedOnlyWhenOverCapacity()
+    {
+        var roots = Enumerable.Range(0, 3)
+            .Select(index => TempTree.CreateDirectory($"lsp-workspace-lru-{index}"))
+            .ToArray();
+        try
+        {
+            using var session = new LspToolSession(null, new LspLimits(MaxLiveWorkspaces: 2, MaxLiveSessions: 2));
+            var first = session.WorkspaceFor(roots[0]);
+            var second = session.WorkspaceFor(roots[1]);
+            Assert.Same(first, session.WorkspaceFor(roots[0]));
+            _ = session.WorkspaceFor(roots[2]);
+            Assert.Same(first, session.WorkspaceFor(roots[0]));
+            Assert.NotSame(second, session.WorkspaceFor(roots[1]));
+        }
+        finally
+        {
+            foreach (var root in roots)
+                TempTree.Delete(root);
+        }
+    }
+
     [Fact]
     public async Task ProgressTracker_WaitsUntilTheLastTokenEnds()
     {
