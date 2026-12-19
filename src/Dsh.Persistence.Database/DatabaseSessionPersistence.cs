@@ -235,20 +235,7 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
     {
         if (fromSeq < 0)
             return [];
-        (long FirstSeq, int EventCount, byte[] Bytes)? frame = null;
-        using (var lease = Store.RentReader())
-        {
-            lease.Connection.Query(
-                "SELECT first_seq, event_count, bytes FROM frame WHERE session_id = ?1 AND first_seq <= ?2 " +
-                "ORDER BY first_seq DESC LIMIT 1",
-                statement =>
-                {
-                    statement.BindText(1, id.Value);
-                    statement.BindInt(2, fromSeq);
-                },
-                statement => frame = (statement.Int(0), checked((int)statement.Int(1)), statement.Bytes(2) ?? []));
-        }
-        if (frame is not { } found)
+        if (ReadCoveringFrame(id, fromSeq) is not { } found)
             return [];
         var end = found.FirstSeq + found.EventCount;
         if (fromSeq < found.FirstSeq || fromSeq >= end)
@@ -277,6 +264,7 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
         var events = new List<SessionEvent>(end <= int.MaxValue ? (int)(end - start) : 0);
         if (length is null)
         {
+            var payloadSource = new FramePayloadSource(this, id);
             using var lease = Store.RentReader();
             lease.Connection.Query(
                 "SELECT first_seq, event_count, bytes FROM frame WHERE session_id = ?1 AND first_seq >= " +
@@ -291,7 +279,7 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
                 statement =>
                 {
                     var decoded = SessionLogFrameCodec.DecodeFrame(
-                        statement.BytesSpan(2), statement.Int(0), checked((int)statement.Int(1)));
+                        statement.BytesSpan(2), statement.Int(0), checked((int)statement.Int(1)), payloadSource);
                     SessionRowCodec.AppendInRange(decoded, start, end, events);
                 });
             return events;

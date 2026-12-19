@@ -37,7 +37,7 @@ public sealed partial class DatabaseSessionPersistence
     private FramePayloadCache PayloadCache(SessionId id)
         => _framePayloads.GetOrAdd(id, static _ => new FramePayloadCache());
 
-    private IReadOnlyList<SessionEvent> FrameEvents(SessionId id, long firstSeq, int eventCount, byte[] bytes)
+    private List<SessionEvent> FrameEvents(SessionId id, long firstSeq, int eventCount, byte[] bytes)
     {
         var cache = PayloadCache(id);
         if (cache.Get(firstSeq) is { } cached)
