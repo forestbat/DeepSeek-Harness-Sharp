@@ -19,7 +19,7 @@ public readonly record struct JsonlWriteBatch(int MaxEvents, TimeSpan Interval)
     /** 明文字节上限与数据库后端共用一份(见 `SessionFrameWriter`), 只有时间上限是文件特有的。 */
     public const int DefaultMaxPlaintextBytes = SessionFrameWriter.DefaultMaxPlaintextBytes;
 
-    public static readonly TimeSpan DefaultInterval = TimeSpan.FromMilliseconds(100);
+    public static readonly TimeSpan DefaultInterval = SessionFrameWriter.DefaultInterval;
 
     public int MaxPlaintextBytes { get; init; } = DefaultMaxPlaintextBytes;
 

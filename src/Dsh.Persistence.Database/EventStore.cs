@@ -10,9 +10,6 @@ public sealed record EventStoreOptions
 
     public CommitLaneOptions Lanes { get; init; } = CommitLaneOptions.Default;
 
-    /** 读连接池大小: 连接不线程安全, 单连接会把几百个会话的读排到提交者身后。 */
-    public int Readers { get; init; } = 4;
-
     /** 本节点身份; 为空时由库自己生成并记住(`meta.node_id`)。 */
     public string? NodeId { get; init; }
 
@@ -22,14 +19,13 @@ public sealed record EventStoreOptions
 /**
  * 一个中心的本地库: 事务、帧索引、派生缓存与身份都在这一份里。
  *
- * 写只经提交道(每道一条连接、一次事务); 读走一个小连接池。库文件被这一进程独占打开,
+ * 写只经提交道(每道一条连接、一次事务); 读连接按并发需要创建并在空闲时复用。库文件被这一进程独占打开,
  * 第二个进程会在打开这一步被引擎拒绝 —— 那正是"一个中心一个库"的边界。
  */
 internal sealed class EventStore : IDisposable
 {
     private readonly TursoDatabase _database;
     private readonly ConcurrentBag<TursoConnection> _readers = [];
-    private readonly SemaphoreSlim _readerSlots;
     private readonly object _adminGate = new();
     private TursoConnection? _admin;
     private bool _disposed;
@@ -40,7 +36,6 @@ internal sealed class EventStore : IDisposable
         NodeId = nodeId;
         Options = options;
         Lanes = new CommitLanes(database, options.Lanes);
-        _readerSlots = new SemaphoreSlim(options.Readers, options.Readers);
         _admin = database.Connect(5_000);
     }
 
@@ -113,10 +108,9 @@ internal sealed class EventStore : IDisposable
         => connection.Execute("UPDATE log SET writable = CASE WHEN owner_node = ?1 THEN 1 ELSE 0 END",
             statement => statement.BindText(1, NodeId));
 
-    /** 借一条读连接; 用完必须还(见 `Release`)。 */
+    /** 借一条读连接: 池里没有空闲就新建, 用完归还; 读并发由调用方决定, 不在这里排队。 */
     public ReaderLease RentReader()
     {
-        _readerSlots.Wait();
         if (!_readers.TryTake(out var connection))
             connection = _database.Connect(5_000);
         return new ReaderLease(this, connection);
@@ -128,14 +122,6 @@ internal sealed class EventStore : IDisposable
             connection.Dispose();
         else
             _readers.Add(connection);
-        try
-        {
-            _readerSlots.Release();
-        }
-        catch (ObjectDisposedException)
-        {
-            // 关闭时仍有人握着租约: 连接已随库一起关掉, 这里只是把租约还回去。
-        }
     }
 
     /** 元数据写入(建/改名/删除/折叠检查点): 频率低, 走单独一条连接即可。 */
@@ -185,7 +171,6 @@ internal sealed class EventStore : IDisposable
         foreach (var reader in _readers)
             reader.Dispose();
         _readers.Clear();
-        _readerSlots.Dispose();
         _database.Dispose();
     }
 
