@@ -49,7 +49,8 @@ internal static class LspCapabilitiesTool
             ["languageId"] = language,
             ["path"] = resolvedPath,
             ["ready"] = pending is null,
-            ["pendingProjects"] = pending,
+            ["pending"] = pending,
+            ["pendingProjects"] = workspace.PendingProjectsFor(language),
             ["server"] = capabilities is null
                 ? null
                 : new JsonObject

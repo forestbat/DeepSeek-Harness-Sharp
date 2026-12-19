@@ -75,6 +75,42 @@ public sealed class LspLoadAndLanguageContractTests
         Assert.Null(tracker.Detail);
     }
 
+    /** 服务器自带就绪状态(serverStatus)与进度标题里的"正在加载 N 个项目"都要进入等待与结构化状态。 */
+    [Fact]
+    public async Task ProgressTracker_TreatsServerStatusAsReadinessAndParsesPendingProjects()
+    {
+        var tracker = new LspProgressTracker();
+        tracker.Apply(JsonSerializer.SerializeToElement(new { token = "1", value = new { kind = "begin", title = "正在加载 93 个项目..." } }));
+        Assert.True(tracker.IsWorking);
+        Assert.Equal(93, tracker.PendingProjects);
+        tracker.Apply(JsonSerializer.SerializeToElement(new { token = "1", value = new { kind = "end" } }));
+        Assert.False(tracker.IsWorking);
+        Assert.Null(tracker.PendingProjects);
+
+        tracker.ApplyServerStatus(JsonSerializer.SerializeToElement(new { health = "warning", quiescent = false, message = "Loading 12 projects" }));
+        Assert.True(tracker.IsWorking);
+        Assert.Equal(12, tracker.PendingProjects);
+        var idle = tracker.WaitForIdleAsync(TestContext.Current.CancellationToken);
+        Assert.False(idle.IsCompleted);
+        tracker.ApplyServerStatus(JsonSerializer.SerializeToElement(new { health = "ok", quiescent = true }));
+        await idle;
+        Assert.False(tracker.IsWorking);
+        Assert.Null(tracker.PendingProjects);
+    }
+
+    [Fact]
+    public void Diagnostics_AcceptsBatchAndPagingSwitches()
+    {
+        using var surface = LspTestSurface.ForLanguages();
+        var diagnostics = surface.Tool("diagnostics").Parameters;
+        var properties = diagnostics["properties"]!.AsObject();
+        Assert.True(properties.ContainsKey("paths"));
+        Assert.True(properties.ContainsKey("limit"));
+        Assert.True(properties.ContainsKey("cursor"));
+        var required = diagnostics["required"]!.AsArray().Select(item => item!.GetValue<string>()).ToArray();
+        Assert.DoesNotContain("path", required);
+    }
+
     [Fact]
     public void AnalyzerSidecar_CondensesStackTraceIntoTheConclusion()
     {
@@ -116,6 +152,12 @@ public sealed class LspLoadAndLanguageContractTests
             ("rust_types", "wait_ms"),
             ("rust_crates", "wait_ms"),
             ("rust_macro", "wait_ms"),
+            ("go_type_members", "limit"),
+            ("java_type_members", "limit"),
+            ("typescript_type_members", "limit"),
+            ("cpp_declarations", "limit"),
+            ("swift_declarations", "limit"),
+            ("go_type_members", "cursor"),
         })
         {
             if (!surface.Names.Contains(tool))

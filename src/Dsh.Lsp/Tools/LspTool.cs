@@ -33,10 +33,11 @@ public readonly record struct LspToolCall(string WorkingDirectory, CancellationT
 
     /** 可选锚点: 没给就返回 null; 相对路径按 root 展开。 */
     public string? ResolveOptional(JsonElement args, string name)
+        => LspJson.String(args, name) is { Length: > 0 } value ? ResolveUnder(Root(args), value) : null;
+
+    /** 把调用方给的路径按 root 展开; 批量工具逐条解析 paths 时也用这一条。 */
+    public static string ResolveUnder(string root, string value)
     {
-        if (LspJson.String(args, name) is not { Length: > 0 } value)
-            return null;
-        var root = Root(args);
         var fullPath = Path.GetFullPath(Path.IsPathRooted(value) ? value : Path.Combine(root, value));
         // 相对路径拼到不属于该仓库的工作区根上时, 报错只说"文件不存在", 排查方向会被引到文件本身。
         return Path.IsPathRooted(value) || File.Exists(fullPath) || Directory.Exists(fullPath)

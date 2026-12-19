@@ -54,7 +54,11 @@ public sealed class JavaLanguageTools(JavaAnalyzer analyzer, JavaFlowProvider fl
             properties["line"] = LspToolSupport.LineParameter();
         properties["character"] = LspToolSupport.CharacterParameter();
         if (name == "type_members")
+        {
             properties["depth"] = LspToolSupport.NumberParameter("How many member levels to expand (default 1): 1 lists this type's own members and renders member types by name only.");
+            properties["limit"] = LspToolSupport.NumberParameter($"Page size (default {LspToolSupport.DefaultPageLimit}).");
+            properties["cursor"] = LspToolSupport.CursorParameter();
+        }
         if (name == "project")
             properties["detail"] = LspToolSupport.BooleanParameter("List every sibling source and import; false reports only their counts.");
         return new LspTool
@@ -72,26 +76,33 @@ public sealed class JavaLanguageTools(JavaAnalyzer analyzer, JavaFlowProvider fl
         var (expression, erasure) = await ResolveAsync(args, call, depth).ConfigureAwait(false);
         var members = expression?.Members;
         // 坐标上本来就没有类型时, 空成员表说的是"这个位置没有类型", 与"这个类型没有成员"不是一回事。
-        return new JsonObject
+        var metadata = expression is null
+            ? Metadata(true, "no type at this position: pass a position on a type declaration")
+            : Metadata(members is null, members is null
+                ? "the position names no type"
+                : members.Count == 0 ? "the type at this position declares no members" : null);
+        var response = new JsonObject
         {
             ["languageId"] = LanguageId,
-            ["metadata"] = expression is null
-                ? Metadata(true, "no type at this position: pass a position on a type declaration")
-                : Metadata(members is null, members is null
-                    ? "the position names no type"
-                    : members.Count == 0 ? "the type at this position declares no members" : null),
+            ["metadata"] = metadata,
             // 成员单独列在 members 里: type 只给类型摘要, 不再把同一张表塞两遍。
             ["type"] = expression is null ? null : LspTypeRenderer.Expression(expression with { Members = null }),
             ["erasure"] = erasure,
-            ["members"] = members is { Count: > 0 }
-                ? new JsonArray(members.Select(member => (JsonNode?)new JsonObject
-                {
-                    ["name"] = member.Name,
-                    ["kind"] = member.Kind,
-                    ["type"] = member.Type is { } type ? LspTypeRenderer.Expression(type) : null,
-                }).ToArray())
-                : null,
         };
+        LspToolSupport.AddPage(
+            response,
+            metadata,
+            args,
+            "members",
+            members ?? [],
+            member => new JsonObject
+            {
+                ["name"] = member.Name,
+                ["kind"] = member.Kind,
+                ["type"] = member.Type is { } type ? LspTypeRenderer.Expression(type) : null,
+            },
+            LspToolSupport.DefaultPageLimit);
+        return response;
     }
 
     private async Task<object?> GenericsAsync(JsonElement args, LspToolCall call)

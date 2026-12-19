@@ -81,6 +81,47 @@ internal static class LspLanguageDiscovery
         return null;
     }
 
+    /** 目录下所有能按语言目录认出的源文件: diagnostics 的目录/工程批量模式用它。 */
+    public static IReadOnlyList<string> SourceFiles(string root)
+    {
+        if (!Directory.Exists(root))
+            return [];
+        var files = new List<string>();
+        var pending = new Stack<string>([root]);
+        var visited = 0;
+        while (pending.Count > 0 && visited < MaxVisitedEntries)
+        {
+            var directory = pending.Pop();
+            IEnumerable<string> children;
+            try
+            {
+                children = Directory.EnumerateFileSystemEntries(directory);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                continue;
+            }
+
+            foreach (var path in children)
+            {
+                if (++visited >= MaxVisitedEntries)
+                    break;
+                if (Directory.Exists(path))
+                {
+                    if (!ExcludedDirectories.Contains(Path.GetFileName(path)))
+                        pending.Push(path);
+                    continue;
+                }
+
+                if (LanguageCatalog.FindByPath(path) is not null)
+                    files.Add(path);
+            }
+        }
+
+        files.Sort(StringComparer.Ordinal);
+        return files;
+    }
+
     public static IReadOnlyList<string> Candidates(string root)
     {
         if (!Directory.Exists(root))

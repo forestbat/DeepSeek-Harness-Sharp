@@ -1132,14 +1132,26 @@ public sealed class LspWorkspace : IAsyncDisposable
     public string? PendingWorkFor(string languageId)
         => LanguageCatalog.FindByLanguageId(languageId) is { } profile ? PendingWorkOf(profile.Id) : null;
 
+    /** 进度文本里点名"正在加载 N 个项目"时的 N; 没有这类说明时为 null。 */
+    public int? PendingProjects(string path)
+        => LanguageCatalog.FindByPath(Path.GetFullPath(path)) is { } profile ? PendingProjectsOf(profile.Id) : null;
+
+    public int? PendingProjectsFor(string languageId)
+        => LanguageCatalog.FindByLanguageId(languageId) is { } profile ? PendingProjectsOf(profile.Id) : null;
+
+    private int? PendingProjectsOf(string profileId)
+        => ProgressOf(profileId)?.PendingProjects;
+
     private string? PendingWorkOf(string profileId)
+        => ProgressOf(profileId) is { IsWorking: true } progress ? progress.Detail : null;
+
+    private LspProgressTracker? ProgressOf(string profileId)
     {
         if (!_sessions.TryGetValue(profileId, out var slot)
             || !slot.Lazy.IsValueCreated
             || !slot.Lazy.Value.IsCompletedSuccessfully)
             return null;
-        var progress = slot.Lazy.Value.Result.Progress;
-        return progress.IsWorking ? progress.Detail : null;
+        return slot.Lazy.Value.Result.Progress;
     }
 
     /**

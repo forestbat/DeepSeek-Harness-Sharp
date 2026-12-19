@@ -53,6 +53,11 @@ public sealed class ClangLanguageTools(
         if (parameters.Contains("line"))
             properties["line"] = LspToolSupport.LineParameter();
         properties["character"] = LspToolSupport.CharacterParameter();
+        if (name == "declarations")
+        {
+            properties["limit"] = LspToolSupport.NumberParameter($"Page size (default {LspToolSupport.DefaultPageLimit}).");
+            properties["cursor"] = LspToolSupport.CursorParameter();
+        }
         return new LspTool
         {
             Name = $"{languageId}_{name}",
@@ -151,21 +156,28 @@ public sealed class ClangLanguageTools(
             null,
             new SymbolGraph(document.Uri, document.Version, [], []),
             call.Signal).ConfigureAwait(false);
-        return new JsonObject
+        var metadata = Metadata(false, declarations.Count == 0 ? "clang reported no declarations for this file" : null);
+        var response = new JsonObject
         {
             ["languageId"] = languageId,
-            ["metadata"] = Metadata(false, declarations.Count == 0 ? "clang reported no declarations for this file" : null),
-            ["declarations"] = declarations.Count == 0
-                ? null
-                : new JsonArray(declarations.Select(declaration => (JsonNode?)new JsonObject
-                {
-                    ["name"] = declaration.Name,
-                    ["kind"] = declaration.Kind,
-                    ["scope"] = declaration.ContainerId,
-                    ["access"] = declaration.Visibility,
-                    ["range"] = LspToolSupport.Range(declaration.Range),
-                }).ToArray()),
+            ["metadata"] = metadata,
         };
+        LspToolSupport.AddPage(
+            response,
+            metadata,
+            args,
+            "declarations",
+            declarations,
+            declaration => new JsonObject
+            {
+                ["name"] = declaration.Name,
+                ["kind"] = declaration.Kind,
+                ["scope"] = declaration.ContainerId,
+                ["access"] = declaration.Visibility,
+                ["range"] = LspToolSupport.Range(declaration.Range),
+            },
+            LspToolSupport.DefaultPageLimit);
+        return response;
     }
 
     private async Task<(TypeExpression? Expression, ClangNode? Node)> ResolveAsync(JsonElement args, LspToolCall call)

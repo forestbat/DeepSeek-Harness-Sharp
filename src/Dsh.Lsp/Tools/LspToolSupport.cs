@@ -43,6 +43,13 @@ public static class LspToolSupport
             ["description"] = description,
         };
 
+    public static JsonObject CursorParameter()
+        => new()
+        {
+            ["type"] = "integer",
+            ["description"] = "Offset to continue from, as returned by next.",
+        };
+
     public static JsonObject Parameters(
         JsonObject properties,
         params string[] required)
@@ -84,6 +91,9 @@ public static class LspToolSupport
         };
 
     public const string TruncatedReason = "result paginated by limit";
+
+    /** 语言族清单类输出(scoped members/declarations)的默认分页大小。 */
+    public const int DefaultPageLimit = 200;
 
     /**
      * 走降级路径时标注证据强度:
@@ -273,6 +283,30 @@ public static class LspToolSupport
     /** 给 wait_ms 的等待预算算剩余时间: 循环等待时用它把同一份预算分给几段 progress。 */
     public static TimeSpan Remaining(long deadline)
         => TimeSpan.FromMilliseconds(Math.Max(0, deadline - Environment.TickCount64));
+
+    /** 语言族清单类输出按 limit/cursor 分页: 写 field 当前页并补 total/more/next, 截断时更新 metadata。 */
+    public static void AddPage<T>(
+        JsonObject response,
+        JsonObject metadata,
+        JsonElement args,
+        string field,
+        IReadOnlyList<T> items,
+        Func<T, JsonNode?> render,
+        int defaultLimit)
+    {
+        var limit = Math.Max(1, Int(args, "limit", defaultLimit));
+        var offset = Math.Max(0, Int(args, "cursor", 0));
+        var (page, more) = Page(items, limit, offset);
+        response[field] = items.Count == 0 ? null : new JsonArray(page.Select(render).ToArray());
+        response["total"] = items.Count;
+        response["more"] = more;
+        response["next"] = more ? offset + page.Count : null;
+        if (!more)
+            return;
+        metadata["truncated"] = true;
+        metadata["partial"] = true;
+        metadata["missing"] ??= TruncatedReason;
+    }
 
     /** 大结果统一按 limit 截断并给出 more/next, 调用方不必各自实现翻页。 */
     public static (IReadOnlyList<T> Page, bool More) Page<T>(IReadOnlyList<T> items, int limit, int offset)
