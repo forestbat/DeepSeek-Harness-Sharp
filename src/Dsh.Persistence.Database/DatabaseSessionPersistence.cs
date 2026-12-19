@@ -344,17 +344,19 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
         var row = ReadRow(id);
         if (row is null)
         {
+            SessionHeader? updatedPending = null;
             lock (_gate)
             {
                 if (_pending.TryGetValue(id, out var pending))
                 {
-                    var updated = transform(pending.Header);
-                    _pending[id] = pending with { Header = updated };
-                    UpdateOpenHandles(id, updated);
-                    return;
+                    updatedPending = transform(pending.Header);
+                    _pending[id] = pending with { Header = updatedPending };
                 }
             }
-            throw new SessionPersistenceNotFoundException(id);
+            if (updatedPending is null)
+                throw new SessionPersistenceNotFoundException(id);
+            UpdateOpenHandles(id, updatedPending);
+            return;
         }
         var header = transform(row.Header);
         var headerFrame = SessionRowCodec.EncodeHeaderFrame(header, row.InheritedEventCount);
@@ -888,7 +890,8 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
 
     internal DatabaseSessionHandle Adopt(DatabaseSessionHandle handle)
     {
-        _handles.Add(handle);
+        lock (_gate)
+            _handles.Add(handle);
         return handle;
     }
 
@@ -940,7 +943,16 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
         lock (_gate)
             handles = [.. _handles.Where(handle => handle.Id == id)];
         foreach (var handle in handles)
-            handle.UpdateHeader(header);
+        {
+            try
+            {
+                handle.UpdateHeader(header);
+            }
+            catch (SessionHandleClosedException)
+            {
+                // 并发关闭的句柄已经从 _handles 摘除, 新打开的句柄会直接读库里的新头。
+            }
+        }
     }
 
     private bool RowExists(SessionId id) => ReadRow(id) is not null;

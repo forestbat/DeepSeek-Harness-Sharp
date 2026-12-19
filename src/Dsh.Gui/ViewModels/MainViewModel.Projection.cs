@@ -6,107 +6,123 @@ using Dsh.Llm;
 namespace Dsh.Gui.ViewModels;
 
 /**
- * 投影的抓取与恢复(阶段 3): 把 ShowSession 重放出来的界面状态整段存下来, 下次打开直接还原。
- *
- * 这里的每个字段都必须与 ApplyEvent 的副作用严格对应 —— 少一个, 表现就是"重开之后少一段/样式不同"。
- * 因此两边共用同一批构造函数与同一个折叠规则(交付物走 SessionDeliverables, 轨迹过滤走 RefreshTraceView),
- * 只有确实无法确定的那几项(轨迹时刻由投影时刻决定)才原样存下来。
+ * 投影的增量抓取与恢复: 已完成回合写成不可变块, 活跃尾部写小快照, 可变界面状态单独记;
+ * 抓取只处理自上次缓存进度以来新增的消息/轨迹/交付物, 不再每次切换重扫整份投影。
  */
 public sealed partial class MainViewModel
 {
-    /**
-     * 把当前投影存进缓存(打开结束、补缺完成与回合结束时调用)。
-     * 存的是"到 _renderedSeq 为止的连续前缀 + 它覆盖到的日志修订": 修订没变且进度没前进的就不重写。
-     *
-     * 判据全部来自缓存自己的字段: 渲染到哪儿(NextSeq)、日志修订(总条数/字节数)、末事件锚点 ——
-     * 三项都相同就跳过抓快照(它要遍历整个投影)与编码写盘, 磁盘上那份覆盖的本来就是同一条末事件。
-     */
-    internal Task SaveProjectionAsync()
+    /** 把当前投影的变化提交给会话的保存协调器; 同一会话的并发请求在缓存层合并。 */
+    internal async Task SaveProjectionAsync()
     {
-        // 有缺口就不存: 缺口在 NextSeq 上看不出来, 存下去就是"下次重开少一段"。
-        if (_gaps.Count > 0)
-            return Task.CompletedTask;
+        if (_gaps.Count > 0 || _disposed)
+            return;
+        var show = _showGeneration;
         var anchor = _chat.AnchorFor(_renderedSeq);
-        if (_chat.CachedProjection is { } cached && CoversSameRevision(cached, anchor))
-            return Task.CompletedTask;
-        return _chat.SaveProjectionAsync(CaptureProjection(anchor));
+        var latestBoundary = _lastTurnEndSeq >= 0 ? _lastTurnEndSeq + 1 : 0;
+        var blocksEnd = Math.Clamp(Math.Max(_blocksEndSeq, latestBoundary), _blocksEndSeq, anchor.NextSeq);
+        var request = CaptureSaveRequest(blocksEnd, anchor);
+        var result = await _chat.SaveProjectionAsync(request).ConfigureAwait(true);
+        if (_disposed || show != _showGeneration)
+            return;
+        _blocksEndSeq = Math.Max(_blocksEndSeq, result.BlocksEndSeq);
     }
 
-    /** 磁盘上那份缓存覆盖的修订与锚点, 与这次渲染到达的位置完全一致 ⇒ 再存一次也存不出新东西。 */
-    private static bool CoversSameRevision(ProjectionSnapshot cached, ProjectionAnchor anchor)
-        => cached.NextSeq >= anchor.NextSeq
-            && cached.TotalEvents <= anchor.TotalEvents
-            && cached.LogLength <= anchor.LogLength
-            && anchor.LastEventTime == cached.LastEventTime
-            && string.Equals(anchor.LastEventType, cached.LastEventType, StringComparison.Ordinal);
-
-    /** 抓取当前投影。anchor 是这份投影覆盖到的日志修订(由 HostChatSession 提供)。 */
-    internal ProjectionSnapshot CaptureProjection(ProjectionAnchor anchor)
+    private ProjectionSaveRequest CaptureSaveRequest(long blocksEnd, ProjectionAnchor anchor)
     {
+        var globalMessages = new List<MessageViewModel>(Messages.Count);
         var positions = new Dictionary<MessageViewModel, int>(Messages.Count, ReferenceEqualityComparer.Instance);
-        var diffs = new List<DiffCardSnapshot>();
-        var messages = new List<MessageSnapshot>(Messages.Count);
         foreach (var message in Messages)
         {
-            // 排队气泡不是事件, 由 Queued 单独存: 混进 Messages 会让恢复时多出一条一模一样的气泡。
             if (message.IsQueued)
                 continue;
-            positions[message] = messages.Count;
-            int? diff = null;
-            if (message.Diff is { } card)
-            {
-                diff = diffs.Count;
-                diffs.Add(DiffCardSnapshot.FromCard(card));
-            }
-            messages.Add(new MessageSnapshot
-            {
-                Role = message.Role,
-                Kind = (int)message.Kind,
-                Text = message.Text,
-                Seq = message.Seq,
-                RenderSeq = message.RenderSeq,
-                Time = message.Time,
-                Detail = message.Detail,
-                IsExpanded = message.IsExpanded,
-                IsStreaming = message.IsStreaming,
-                Feedback = (int)message.Feedback,
-                ToolName = message.ToolName,
-                ArgumentText = message.ArgumentText,
-                ResultText = message.ResultText,
-                HasResult = message.HasResult,
-                IsToolError = message.IsToolError,
-                IsDiffExpanded = message.IsDiffExpanded,
-                IsSubagentTool = message.IsSubagentTool,
-                SubagentLabel = message.SubagentLabel,
-                SubagentSessionId = message.SubagentSessionId?.Value,
-                Diff = diff,
-                DiffResultSeq = message.DiffSourceSeq,
-            });
+            positions[message] = globalMessages.Count;
+            globalMessages.Add(message);
         }
-        var trace = new List<TraceSnapshot>(TraceItems.Count);
-        foreach (var item in TraceItems)
+        var block = blocksEnd > _blocksEndSeq ? CaptureBlock(_blocksEndSeq, blocksEnd, positions) : null;
+        var tail = CaptureTail(blocksEnd, anchor, positions);
+        return new ProjectionSaveRequest
         {
-            trace.Add(new TraceSnapshot
-            {
-                Seq = item.Seq,
-                Kind = (int)item.Kind,
-                Title = item.Title,
-                Detail = item.Detail,
-                Time = item.Time,
-                Message = item.Message is { } target && positions.TryGetValue(target, out var index) ? index : null,
-            });
-        }
-        return new ProjectionSnapshot
-        {
-            FormatVersion = ProjectionSnapshot.CurrentFormatVersion,
             NextSeq = anchor.NextSeq,
-            // 调用方(SaveProjectionAsync)已经确认没有缺口; 这份快照因此是可以续投的前缀,
-            // 不必覆盖到日志末尾。
             Contiguous = true,
             TotalEvents = anchor.TotalEvents,
             LogLength = anchor.LogLength,
             LastEventTime = anchor.LastEventTime,
             LastEventType = anchor.LastEventType,
+            BlocksEndSeq = blocksEnd,
+            NewBlock = block,
+            Tail = tail,
+            UiState = ProjectionCapture.CaptureUiState(globalMessages),
+        };
+    }
+
+    private ProjectionBlock CaptureBlock(long firstSeq, long endSeq, Dictionary<MessageViewModel, int> positions)
+    {
+        var diffs = new List<DiffCardSnapshot>();
+        var messages = new List<MessageSnapshot>();
+        foreach (var message in Messages)
+        {
+            if (message.IsQueued)
+                continue;
+            var seq = message.Seq ?? message.RenderSeq;
+            if (seq < firstSeq || seq >= endSeq)
+                continue;
+            messages.Add(ProjectionCapture.SnapshotMessage(message, diffs));
+        }
+        var trace = new List<TraceSnapshot>();
+        foreach (var item in TraceItems)
+        {
+            if (item.Seq < firstSeq || item.Seq >= endSeq)
+                continue;
+            trace.Add(CaptureTrace(item, positions));
+        }
+        var deliverables = new List<DeliverablePresentationSnapshot>();
+        foreach (var presentation in Deliverables.Presentations)
+        {
+            if (presentation.Seq < firstSeq || presentation.Seq >= endSeq)
+                continue;
+            deliverables.Add(CaptureDeliverable(presentation));
+        }
+        return new ProjectionBlock
+        {
+            FirstSeq = firstSeq,
+            EndSeq = endSeq,
+            Messages = messages,
+            Trace = trace,
+            Diffs = diffs,
+            Deliverables = deliverables,
+        };
+    }
+
+    private ProjectionTail CaptureTail(long startSeq, ProjectionAnchor anchor, Dictionary<MessageViewModel, int> positions)
+    {
+        var diffs = new List<DiffCardSnapshot>();
+        var messages = new List<MessageSnapshot>();
+        foreach (var message in Messages)
+        {
+            if (message.IsQueued)
+                continue;
+            var seq = message.Seq ?? message.RenderSeq;
+            if (seq < startSeq || seq >= anchor.NextSeq)
+                continue;
+            messages.Add(ProjectionCapture.SnapshotMessage(message, diffs));
+        }
+        var trace = new List<TraceSnapshot>();
+        foreach (var item in TraceItems)
+        {
+            if (item.Seq < startSeq || item.Seq >= anchor.NextSeq)
+                continue;
+            trace.Add(CaptureTrace(item, positions));
+        }
+        var deliverables = new List<DeliverablePresentationSnapshot>();
+        foreach (var presentation in Deliverables.Presentations)
+        {
+            if (presentation.Seq < startSeq || presentation.Seq >= anchor.NextSeq)
+                continue;
+            deliverables.Add(CaptureDeliverable(presentation));
+        }
+        return new ProjectionTail
+        {
+            NextSeq = anchor.NextSeq,
             RenderedAny = _renderedAny,
             IsBusy = IsBusy,
             CompactionBusy = _compactionBusy,
@@ -119,16 +135,13 @@ public sealed partial class MainViewModel
             LastUserMessageSeqs = [.. _lastUserMessages.Select(message => message.Seq ?? -1)],
             PendingToolCalls =
             [
-                .. _pendingToolCalls.Select(pair => new PendingToolSnapshot(
-                    pair.Key.Value, pair.Value.Name, pair.Value.Arguments, positions[pair.Value.Message])),
+                .. _pendingToolCalls
+                    .Where(pair => positions.ContainsKey(pair.Value.Message))
+                    .Select(pair => new PendingToolSnapshot(
+                        pair.Key.Value, pair.Value.Name, pair.Value.Arguments, positions[pair.Value.Message])),
             ],
             Tokens = TokenStats.Capture(),
-            Deliverables =
-            [
-                .. Deliverables.Presentations.Select(presentation => new DeliverablePresentationSnapshot(
-                    presentation.Seq,
-                    [.. presentation.Files.Select(file => new PresentedFileSnapshot(file.Path, file.Description))])),
-            ],
+            Deliverables = deliverables,
             Diffs = diffs,
             DisplayTurn = _displayTurn,
             CurrentDisplayTurn = _currentDisplayTurn,
@@ -139,6 +152,22 @@ public sealed partial class MainViewModel
             ],
         };
     }
+
+    private static TraceSnapshot CaptureTrace(TraceItemViewModel item, Dictionary<MessageViewModel, int> positions)
+        => new()
+        {
+            Seq = item.Seq,
+            Kind = (int)item.Kind,
+            Title = item.Title,
+            Detail = item.Detail,
+            Time = item.Time,
+            Message = item.Message is { } target && positions.TryGetValue(target, out var index) ? index : null,
+        };
+
+    private static DeliverablePresentationSnapshot CaptureDeliverable((long Seq, IReadOnlyList<PresentedFile> Files) presentation)
+        => new(
+            presentation.Seq,
+            [.. presentation.Files.Select(file => new PresentedFileSnapshot(file.Path, file.Description))]);
 
     /**
      * 由缓存恢复投影。调用时 Messages/TraceItems 等必须是清空后的状态(ShowSession 已经清过)。
@@ -187,7 +216,7 @@ public sealed partial class MainViewModel
         _pendingToolCalls.Clear();
         foreach (var pending in snapshot.PendingToolCalls)
         {
-            if (pending.Message < messages.Length)
+            if (pending.Message >= 0 && pending.Message < messages.Length)
                 _pendingToolCalls[ToolCallId.Create(pending.CallId)] = (pending.Name, pending.Arguments, messages[pending.Message]);
         }
         _renderedSeq = snapshot.NextSeq;

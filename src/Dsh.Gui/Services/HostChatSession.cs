@@ -197,20 +197,51 @@ public sealed class HostChatSession : IDisposable
     {
         if (client is not RemoteHostClient paged)
             return new LoadedHistory(await client.GetSessionSnapshotAsync(id, cancellationToken).ConfigureAwait(false), null, null, null);
-        // 只取一条事件: 表头 + 日志修订 + 总条数, 代价与历史长度无关, 命中判定靠它。
-        var head = await paged.GetSessionSnapshotRangeAsync(id, 0, 1, cancellationToken).ConfigureAwait(false);
+        // 缓存已覆盖到 NextSeq 时直接从 NextSeq-1 探一条: 一次往返同时拿到表头/修订/总数与锚点事件,
+        // 否则从 0 探表头。高延迟下少一个串行往返就是少几十毫秒。
+        var cachedNext = projections?.PeekNextSeq(machine, id, variant);
+        var probeFrom = cachedNext is > 0 ? cachedNext.Value - 1 : 0;
+        var head = await paged.GetSessionSnapshotRangeAsync(id, probeFrom, 1, cancellationToken).ConfigureAwait(false);
         var total = head.TotalEventCount;
-        if (await TryRestoreAsync(paged, machine, id, head, projections, cancellationToken, variant).ConfigureAwait(false) is { } restored)
+        if (await TryRestoreAsync(paged, machine, id, head, cachedNext, projections, cancellationToken, variant).ConfigureAwait(false) is { } restored)
             return restored;
-        // 大日志: 只要字节, 不解析。索引来自每段字节自带的条数, 负载留给折叠按段取。
-        if (await TryOpenPagedAsync(paged, id, total, head.LogLength, cancellationToken).ConfigureAwait(false) is { } opened)
-            return opened with { Snapshot = opened.Snapshot with { LogLength = head.LogLength, LogRevision = head.LogRevision } };
-        var load = await RemoteHistoryLoader.LoadWholeAsync(paged, id, total, head.LogLength, cancellationToken).ConfigureAwait(false) is { } sliced
-            ? await CompleteWithUnflushedTailAsync(paged, id, sliced, total, cancellationToken).ConfigureAwait(false)
-            : await LoadWholeHistoryAsync(paged, head, total, cancellationToken).ConfigureAwait(false);
+        // 大日志/字节路: 日志字节只取一次, 既能建惰性索引, 也能直接解析整段前缀, 不再重复拉同一批字节。
+        if (head.LogLength > 0 && total > 0 && paged.Supports(HostProtocol.LogChunkCapability))
+        {
+            var chunks = await RemoteHistoryLoader.LoadChunksAsync(paged, id, head.LogLength, cancellationToken).ConfigureAwait(false);
+            if (await TryOpenBytesAsync(paged, id, head, total, chunks, cancellationToken).ConfigureAwait(false) is { } opened)
+                return opened;
+        }
+        var load = await LoadWholeHistoryAsync(paged, head, total, cancellationToken).ConfigureAwait(false);
         // 整段取回来的那份没有修订(切片只带事件): 从表头那一页补上, 供下次写缓存用。
         return new LoadedHistory(
             load.Snapshot with { LogLength = head.LogLength, LogRevision = head.LogRevision }, null, null, load.Incomplete);
+    }
+
+    /** 用已取回的日志字节段打开历史: 多段走惰性索引, 单段/退化帧直接解析并补齐未落盘尾巴。 */
+    private static async Task<LoadedHistory?> TryOpenBytesAsync(
+        RemoteHostClient client,
+        string id,
+        RemoteSessionSnapshot head,
+        long total,
+        IReadOnlyList<RemoteLogChunk>? chunks,
+        CancellationToken cancellationToken)
+    {
+        if (chunks is not { Count: > 0 })
+            return null;
+        if (await TryOpenPagedAsync(client, id, total, chunks, cancellationToken).ConfigureAwait(false) is { } opened)
+            return opened with { Snapshot = opened.Snapshot with { LogLength = head.LogLength, LogRevision = head.LogRevision } };
+        if (RemoteHistoryLoader.ParseWhole(chunks) is not { } events)
+            return null;
+        var first = chunks[0];
+        var sliced = new RemoteSessionSnapshot(first.Header, events, total, first.ApprovalPolicy)
+        {
+            LogLength = head.LogLength,
+            LogRevision = head.LogRevision,
+        };
+        var completed = await CompleteWithUnflushedTailAsync(client, id, sliced, total, cancellationToken).ConfigureAwait(false);
+        return new LoadedHistory(
+            completed.Snapshot with { LogLength = head.LogLength, LogRevision = head.LogRevision }, null, null, completed.Incomplete);
     }
 
     /**
@@ -227,6 +258,7 @@ public sealed class HostChatSession : IDisposable
         string machine,
         string id,
         RemoteSessionSnapshot head,
+        long? probeNextSeq,
         ProjectionCache? projections,
         CancellationToken cancellationToken,
         string variant = "")
@@ -237,11 +269,12 @@ public sealed class HostChatSession : IDisposable
             return null;
         if (cached.NextSeq > 0)
         {
-            var anchor = (await client
-                .GetSessionSnapshotRangeAsync(id, cached.NextSeq - 1, 1, cancellationToken)
-                .ConfigureAwait(false)).Events.FirstOrDefault();
-            if (!ProjectionCache.AnchorMatches(cached, anchor))
+            if (probeNextSeq != cached.NextSeq || !ProjectionCache.AnchorMatches(cached, head.Events.FirstOrDefault()))
                 return null;
+        }
+        else if (probeNextSeq is > 0)
+        {
+            return null;
         }
         var (delta, incomplete) = await LoadCachedDeltaAsync(client, id, cached, head, cancellationToken).ConfigureAwait(false);
         return new LoadedHistory(head with { Events = delta }, null, cached, incomplete);
@@ -361,28 +394,32 @@ public sealed class HostChatSession : IDisposable
      *
      * 锚点按当前日志重新取一次(单条探针): 只读视图没有"回合结束"这种天然保存点, 抓快照的时刻就是打开之后。
      */
-    internal async Task SaveReadOnlyProjectionAsync(
-        SessionId id, ProjectionSnapshot snapshot, CancellationToken cancellationToken)
+    internal async Task<ProjectionSaveResult> SaveReadOnlyProjectionAsync(
+        SessionId id, ProjectionSaveRequest request, CancellationToken cancellationToken)
     {
-        if (_projections is not { } projections || snapshot.NextSeq <= 0 || !IsHarness)
-            return;
+        var skipped = new ProjectionSaveResult(0);
+        if (_projections is not { } projections || request.NextSeq <= 0 || !IsHarness)
+            return skipped;
         if (await ClientAsync(cancellationToken).ConfigureAwait(false) is not RemoteHostClient paged)
-            return;
-        var anchorPage = await paged.GetSessionSnapshotRangeAsync(id.Value, snapshot.NextSeq - 1, 1, cancellationToken)
+            return skipped;
+        var anchorPage = await paged.GetSessionSnapshotRangeAsync(id.Value, request.NextSeq - 1, 1, cancellationToken)
             .ConfigureAwait(false);
         var anchor = anchorPage.Events.FirstOrDefault();
-        if (!ProjectionCache.AnchorMatches(snapshot, anchor))
-            return;
-        await projections.SaveAsync(
-                _machine, id.Value,
-                snapshot with
-                {
-                    TotalEvents = anchorPage.TotalEventCount,
-                    LogLength = anchorPage.LogLength,
-                    LastEventTime = anchor?.Time,
-                    LastEventType = anchor?.Type,
-                },
-                cancellationToken, ReadOnlyProjectionVariant)
+        if (anchor is null || anchor.Seq != request.NextSeq - 1)
+            return skipped;
+        if (request.LastEventTime is { } time && anchor.Time != time)
+            return skipped;
+        if (request.LastEventType is { Length: > 0 } type && !string.Equals(anchor.Type, type, StringComparison.Ordinal))
+            return skipped;
+        var anchored = request with
+        {
+            TotalEvents = anchorPage.TotalEventCount,
+            LogLength = anchorPage.LogLength,
+            LastEventTime = anchor.Time,
+            LastEventType = anchor.Type,
+        };
+        return await projections.SaveAsync(
+                _machine, id.Value, anchored, cancellationToken, ReadOnlyProjectionVariant)
             .ConfigureAwait(false);
     }
 
@@ -427,12 +464,11 @@ public sealed class HostChatSession : IDisposable
         RemoteHostClient client,
         string id,
         long total,
-        long totalBytes,
+        IReadOnlyList<RemoteLogChunk> chunks,
         CancellationToken cancellationToken)
     {
-        var chunks = await RemoteHistoryLoader.LoadChunksAsync(client, id, totalBytes, cancellationToken).ConfigureAwait(false);
         // 整份日志只够一段时"索引 + 按需"没有可谈的: 直接走整段, 省掉一层惰性。
-        if (chunks is null || RemoteHistoryLoader.ToPagedSlices(chunks, requireMultipleChunks: true) is not { } slices)
+        if (RemoteHistoryLoader.ToPagedSlices(chunks, requireMultipleChunks: true) is not { } slices)
             return null;
         var covered = slices[^1].FromSeq + slices[^1].EventCount;
         // 索引以"真正到手多少条"为准, 不以宿主的 TotalEventCount 为准: 后者陈旧时会把多出来的那几条悄悄截掉,
@@ -668,17 +704,27 @@ public sealed class HostChatSession : IDisposable
         var clock = System.Diagnostics.Stopwatch.StartNew();
         var connection = Fleet.Find(machine) ?? throw new InvalidOperationException($"no machine named \"{machine}\"");
         var client = (await connection.WaitConnectedAsync(cancellationToken).ConfigureAwait(false)).Client;
-        var info = kind == HostSessionKinds.Harness
+        RemoteSessionSummary info;
+        Task<LoadedHistory> snapshotTask;
+        Task<IReadOnlyList<RemoteCommandDescriptor>> commandsTask;
+        if (kind == HostSessionKinds.Harness)
+        {
             // 打开/切换会话带上 provider 规格(端点与 key)与模型元数据(推理档位/窗口), 但宿主不会据此改写会话的模型:
             // 会话用什么模型只由用户在该会话里的选择决定, 否则打开 A 会把 B 的模型写进 A。
-            ? await client.ResumeSessionAsync(id, cancellationToken, profile?.Route, profile?.Provider).ConfigureAwait(false)
-            : ToInfo(await ResumeAgentAsync(connection, client, id, cancellationToken).ConfigureAwait(false));
+            // 取历史不依赖 resume 完成; 两个请求同时发出, 高延迟下打开耗时从往返之和变成较大者。
+            // 命令列表只用于输入 "/" 时的补全, 未接上的会话可能取不到, 失败时留空由输入时再刷新, 不拖住打开。
+            snapshotTask = LoadSnapshotAsync(client, machine, id, _projections, cancellationToken);
+            var resumeTask = client.ResumeSessionAsync(id, cancellationToken, profile?.Route, profile?.Provider);
+            commandsTask = TryListCommandsAsync(client, id, cancellationToken);
+            info = await resumeTask.ConfigureAwait(false);
+        }
+        else
+        {
+            info = ToInfo(await ResumeAgentAsync(connection, client, id, cancellationToken).ConfigureAwait(false));
+            snapshotTask = LoadSnapshotAsync(client, machine, id, _projections, cancellationToken);
+            commandsTask = Task.FromResult<IReadOnlyList<RemoteCommandDescriptor>>([]);
+        }
         var resumeMs = clock.ElapsedMilliseconds;
-        var snapshotTask = LoadSnapshotAsync(client, machine, id, _projections, cancellationToken);
-        var commandsTask = kind == HostSessionKinds.Harness
-            ? client.SessionEditing.ListSessionCommandsAsync(id, cancellationToken)
-            : Task.FromResult<IReadOnlyList<RemoteCommandDescriptor>>([]);
-        await Task.WhenAll(snapshotTask, commandsTask).ConfigureAwait(false);
         var loaded = await snapshotTask.ConfigureAwait(false);
         var snapshot = loaded.Snapshot;
         var commands = await commandsTask.ConfigureAwait(false);
@@ -976,9 +1022,16 @@ public sealed class HostChatSession : IDisposable
             ? new ProjectionAnchor(nextSeq, _totalEvents, _logLength, last.Time, last.Type)
             : new ProjectionAnchor(nextSeq, _totalEvents, _logLength, CachedProjection?.LastEventTime, CachedProjection?.LastEventType);
 
-    /** 存下投影快照。缓存是派生数据: 写不进去只是下次慢一次, 不影响会话本身。 */
-    public Task SaveProjectionAsync(ProjectionSnapshot snapshot)
-        => _projections?.SaveAsync(_machine, Id.Value, snapshot) ?? Task.CompletedTask;
+    /** 存下投影增量。缓存是派生数据: 写不进去只是下次慢一次, 不影响会话本身。 */
+    public Task<ProjectionSaveResult> SaveProjectionAsync(ProjectionSaveRequest request)
+    {
+        var projections = _projections;
+        var machine = _machine;
+        var id = Id;
+        return projections is null
+            ? Task.FromResult(new ProjectionSaveResult(0))
+            : projections.SaveAsync(machine, id.Value, request);
+    }
 
     /** 交付物事件: 只留这几条, 卸载前缀之后侧栏还能按截断重算。 */
     public IReadOnlyList<SessionEvent> DeliverableEvents => _deliverableEvents;
@@ -992,6 +1045,25 @@ public sealed class HostChatSession : IDisposable
                 continue;
             if (sessionEvent.Data is DeliverablesPresentedPayload)
                 _deliverableEvents.Add(sessionEvent);
+        }
+    }
+
+    private static async Task<IReadOnlyList<RemoteCommandDescriptor>> TryListCommandsAsync(
+        IWorkspaceHost client,
+        string id,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await client.SessionEditing.ListSessionCommandsAsync(id, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            return [];
         }
     }
 

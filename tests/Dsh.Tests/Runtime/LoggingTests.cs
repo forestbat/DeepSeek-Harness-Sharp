@@ -75,7 +75,7 @@ public class LoggingTests
     }
 
     [Fact]
-    public void FileLogProvider_WritesAnnouncementAndEntries()
+    public async Task FileLogProvider_WritesAnnouncementAndEntries()
     {
         var directory = CreateScratchDirectory();
         try
@@ -83,7 +83,9 @@ public class LoggingTests
             using var setup = LoggingSetup.Create(new LoggingOptions(), directory);
             var ctx = new Context(setup);
             ctx.LoggerFor("test").Info("hello file");
+            await setup.FlushAsync();
             var file = Assert.Single(Directory.GetFiles(directory, "dsh-*.log"));
+            Assert.Matches($@"^dsh-\d{{8}}-{Environment.ProcessId}-\d+\.log$", Path.GetFileName(file));
             var content = ReadWhileWriting(file);
             Assert.Contains("logging started", content);
             Assert.Contains("test: hello file", content);
@@ -94,9 +96,9 @@ public class LoggingTests
         }
     }
 
-    /** 同一个 home 里同时跑两个 dsharp(GUI + CLI/TUI, 或两个实例)时必须都能落盘: 旧实现用 FileShare.Read 会直接抛 IOException 把进程带崩。 */
+    /** 同一个 home 里的两个 provider 各自写独立实例文件, 并发写入不会把两边的行拼在一起。 */
     [Fact]
-    public void FileLogProvider_TwoProvidersShareOneDirectory()
+    public async Task FileLogProvider_TwoProvidersWriteDistinctInstanceFiles()
     {
         var directory = CreateScratchDirectory();
         try
@@ -105,11 +107,19 @@ public class LoggingTests
             using var second = new FileLogProvider(directory, new LoggingOptions());
             first.CreateLogger("first").LogInformation("from first");
             second.CreateLogger("second").LogInformation("from second");
+            await Task.WhenAll(first.FlushAsync(), second.FlushAsync());
 
-            var file = Assert.Single(Directory.GetFiles(directory, "dsh-*.log"));
-            var content = ReadWhileWriting(file);
-            Assert.Contains("from first", content);
-            Assert.Contains("from second", content);
+            var files = Directory.GetFiles(directory, "dsh-*.log");
+            Assert.Equal(2, files.Length);
+            var contents = files.Select(ReadWhileWriting).ToArray();
+            Assert.Contains(contents, content => content.Contains("from first", StringComparison.Ordinal));
+            Assert.Contains(contents, content => content.Contains("from second", StringComparison.Ordinal));
+            Assert.All(contents, content =>
+            {
+                var lines = content.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+                Assert.NotEmpty(lines);
+                Assert.All(lines, line => Assert.Matches(@"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} [+-]\d{2}:\d{2} \[[A-Z]+\] ", line));
+            });
         }
         finally
         {
@@ -118,7 +128,7 @@ public class LoggingTests
     }
 
     [Fact]
-    public void FileLogProvider_RotatesWhenExceedingMaxBytes()
+    public async Task FileLogProvider_RotatesWhenExceedingMaxBytes()
     {
         var directory = CreateScratchDirectory();
         try
@@ -127,6 +137,7 @@ public class LoggingTests
             var ctx = new Context(setup);
             for (var i = 0; i < 40; i++)
                 ctx.LoggerFor("rotate").Info("entry %d", i);
+            await setup.FlushAsync();
             var files = Directory.GetFiles(directory, "dsh-*.log");
             Assert.True(files.Length > 1, $"expected rotation, got {string.Join(", ", files)}");
             Assert.Contains(files, path => path.EndsWith(".1.log", StringComparison.Ordinal));
@@ -143,12 +154,15 @@ public class LoggingTests
         var directory = CreateScratchDirectory();
         try
         {
-            var expired = Path.Combine(directory, $"dsh-{DateTime.Now.AddDays(-30):yyyyMMdd}.log");
-            var fresh = Path.Combine(directory, $"dsh-{DateTime.Now:yyyyMMdd}.log");
-            File.WriteAllText(expired, "old");
+            var expiredShared = Path.Combine(directory, $"dsh-{DateTime.Now.AddDays(-30):yyyyMMdd}.log");
+            var expiredInstance = Path.Combine(directory, $"dsh-{DateTime.Now.AddDays(-30):yyyyMMdd}-{Environment.ProcessId}-0.1.log");
+            var fresh = Path.Combine(directory, $"dsh-{DateTime.Now:yyyyMMdd}-{Environment.ProcessId}-0.log");
+            File.WriteAllText(expiredShared, "old");
+            File.WriteAllText(expiredInstance, "old");
             File.WriteAllText(fresh, "new");
             using var provider = new FileLogProvider(directory, new LoggingOptions { KeepDays = 15 });
-            Assert.False(File.Exists(expired));
+            Assert.False(File.Exists(expiredShared));
+            Assert.False(File.Exists(expiredInstance));
             Assert.True(File.Exists(fresh));
         }
         finally
@@ -157,20 +171,43 @@ public class LoggingTests
         }
     }
 
+    /** 旧共享日期文件不再被追加; 新 provider 使用自己的 pid-instance 文件。 */
     [Fact]
-    public void FileLogProvider_AppendsToExistingFile()
+    public async Task FileLogProvider_LeavesOldSharedFileUntouched()
     {
         var directory = CreateScratchDirectory();
         try
         {
-            var file = Path.Combine(directory, $"dsh-{DateTime.Now:yyyyMMdd}.log");
-            File.WriteAllText(file, "previous run\n");
+            var shared = Path.Combine(directory, $"dsh-{DateTime.Now:yyyyMMdd}.log");
+            File.WriteAllText(shared, "previous run\n");
             using var setup = LoggingSetup.Create(new LoggingOptions(), directory);
             var ctx = new Context(setup);
             ctx.LoggerFor("test").Info("second run");
+            await setup.FlushAsync();
+            Assert.Equal("previous run\n", File.ReadAllText(shared));
+            var fresh = Assert.Single(Directory.GetFiles(directory, "dsh-*.log"), path => path != shared);
+            Assert.Contains("second run", ReadWhileWriting(fresh));
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    public void FileLogProvider_DisposeDrainsPendingEntries()
+    {
+        var directory = CreateScratchDirectory();
+        try
+        {
+            var provider = new FileLogProvider(directory, new LoggingOptions());
+            var logger = provider.CreateLogger("drain");
+            for (var i = 0; i < 20; i++)
+                logger.LogInformation("line {Index}", i);
+            provider.Dispose();
+            var file = Assert.Single(Directory.GetFiles(directory, "dsh-*.log"));
             var content = ReadWhileWriting(file);
-            Assert.StartsWith("previous run", content);
-            Assert.Contains("second run", content);
+            Assert.Contains("line 19", content);
         }
         finally
         {
