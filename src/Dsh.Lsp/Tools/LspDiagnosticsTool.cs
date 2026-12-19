@@ -13,7 +13,9 @@ internal static class LspDiagnosticsTool
         => new()
         {
             Name = Name,
-            Description = "Return diagnostics for one file: server-published problems and internal validation issues, filtered by severity and code.",
+            Description = "Return diagnostics for one file: server-published problems and internal validation issues, filtered by severity and code. "
+                + "ready=false means the server is still loading, so an empty list is not an answer: pass wait_ms to wait for it. "
+                + "document.version is the file version the diagnostics belong to.",
             Parameters = LspToolSupport.Parameters(
                 new JsonObject
                 {
@@ -22,6 +24,7 @@ internal static class LspDiagnosticsTool
                     ["character"] = LspToolSupport.CharacterParameter(),
                     ["end_line"] = LspToolSupport.LineParameter("1-based last line of the range."),
                     ["end_character"] = LspToolSupport.CharacterParameter(),
+                    ["wait_ms"] = LspToolSupport.NumberParameter("Wait up to this many milliseconds for the server to finish loading before answering."),
                     ["min_severity"] = new JsonObject
                     {
                         ["type"] = "string",
@@ -38,7 +41,13 @@ internal static class LspDiagnosticsTool
     {
         var path = call.Resolve(args, "path");
         var (workspace, _) = session.Resolve(args, call);
-        var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
+        var waitMs = Math.Max(0, LspToolSupport.Int(args, "wait_ms", 0));
+        if (waitMs > 0)
+            await workspace.WaitForPendingAsync(path, TimeSpan.FromMilliseconds(waitMs), call.Signal).ConfigureAwait(false);
+        // 等过之后再取快照: 缓存按文档版本失效, 重新加载项目后诊断结果会变。
+        var snapshot = waitMs > 0
+            ? await workspace.RefreshSnapshotAsync(path, call.Signal).ConfigureAwait(false)
+            : await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
         var pending = workspace.PendingWork(path);
         var server = await workspace.GetDiagnosticsAsync(path, call.Signal).ConfigureAwait(false);
         var window = LspToolSupport.Window(args, snapshot.Document);
@@ -53,6 +62,8 @@ internal static class LspDiagnosticsTool
         return new JsonObject
         {
             ["document"] = LspOutlineTool.Document(snapshot),
+            ["ready"] = pending is null,
+            ["pending"] = pending,
             ["metadata"] = LspToolSupport.Metadata(
                 "lsp+validation",
                 pending,

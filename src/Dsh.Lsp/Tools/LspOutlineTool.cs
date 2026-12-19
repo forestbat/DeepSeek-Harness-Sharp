@@ -16,6 +16,7 @@ internal static class LspOutlineTool
 
     private const int DefaultDepth = 0;
     private const int UnlimitedDepth = 0;
+    private const int DefaultLimit = 200;
 
     /** 默认列出的声明形状: 类型与可调用成员; field/property/constant 属于成员细节, 由 kinds 或 verbose 取。 */
     private static readonly HashSet<string> DeclarationKinds = new(StringComparer.Ordinal)
@@ -40,6 +41,8 @@ internal static class LspOutlineTool
                     ["kinds"] = LspToolSupport.StringArrayParameter("Only return these symbol kinds, such as class, method, property."),
                     ["include_trivia"] = LspToolSupport.BooleanParameter("Include comments and other extra nodes from the parser CST."),
                     ["verbose"] = LspToolSupport.BooleanParameter("Return the full node tree instead of the declaration list."),
+                    ["limit"] = LspToolSupport.NumberParameter($"Page size for the declaration list (default {DefaultLimit})."),
+                    ["cursor"] = LspToolSupport.NumberParameter("Offset to continue from, as returned by next."),
                 },
                 "path"),
             Execute = (args, call) => ExecuteAsync(args, call, session),
@@ -63,7 +66,7 @@ internal static class LspOutlineTool
             pending is null && snapshot.Syntax.IsPartial ? "the parser could not cover the whole file" : null);
         return LspToolSupport.Bool(args, "verbose")
             ? await FullAsync(args, workspace, snapshot, kinds, depth, call, metadata).ConfigureAwait(false)
-            : Compact(snapshot, kinds, depth, metadata);
+            : Compact(args, snapshot, kinds, depth, metadata);
     }
 
     private static async Task<object?> FullAsync(
@@ -90,12 +93,21 @@ internal static class LspOutlineTool
 
     /** 默认视图: 每个声明一行; 被默认过滤掉的种类给出计数, 调用方据此决定用 kinds 还是 verbose。 */
     private static JsonObject Compact(
+        JsonElement args,
         DocumentSnapshot snapshot,
         HashSet<string> kinds,
         int depth,
         JsonObject metadata)
     {
         var (declarations, hidden) = Summarize(snapshot.Syntax.Roots, kinds, depth);
+        var limit = Math.Max(1, LspToolSupport.Int(args, "limit", DefaultLimit));
+        var cursor = Math.Max(0, LspToolSupport.Int(args, "cursor", 0));
+        var (page, more) = LspToolSupport.Page(declarations, limit, cursor);
+        if (more)
+        {
+            metadata["truncated"] = true;
+            metadata["partial"] = true;
+        }
         return new JsonObject
         {
             ["document"] = new JsonObject
@@ -104,7 +116,10 @@ internal static class LspOutlineTool
                 ["version"] = snapshot.Document.Version,
             },
             ["metadata"] = metadata,
-            ["declarations"] = new JsonArray(declarations.Select(line => (JsonNode?)line).ToArray()),
+            ["declarations"] = new JsonArray(page.Select(line => (JsonNode?)line).ToArray()),
+            ["total"] = declarations.Length,
+            ["more"] = more,
+            ["next"] = more ? cursor + page.Count : null,
             ["hidden"] = kinds.Count > 0 || hidden.Count == 0 ? null : Counts(hidden),
         };
     }

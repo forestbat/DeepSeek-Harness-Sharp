@@ -13,12 +13,14 @@ internal static class LspCapabilitiesTool
         => new()
         {
             Name = Name,
-            Description = "Report which analysis layers are available for one file: server capabilities, loaded adapters, and the resulting intersection with the reason for each missing layer.",
+            Description = "Report which analysis layers are available for one file: server capabilities, loaded adapters, and the resulting intersection with the reason for each missing layer. "
+                + "The server's raw capability document is thousands of characters, so it is included only when raw=true.",
             Parameters = LspToolSupport.Parameters(
                 new JsonObject
                 {
                     ["path"] = LspToolSupport.PathParameter(),
                     ["language"] = LspToolSupport.StringParameter("Language id to inspect when no path is given."),
+                    ["raw"] = LspToolSupport.BooleanParameter("Include the server's full capability document."),
                 }),
             Execute = (args, call) => ExecuteAsync(args, call, session),
         };
@@ -32,19 +34,22 @@ internal static class LspCapabilitiesTool
         var resolvedPath = path is null ? null : call.Resolve(args, "path");
         language ??= LspToolSession.LanguageOf(resolvedPath!);
         var (workspace, _) = session.Resolve(args, call);
+        var pending = workspace.PendingWorkFor(language);
         var capabilities = resolvedPath is null
             ? null
             : await workspace.GetCapabilitiesAsync(resolvedPath, call.Signal).ConfigureAwait(false);
         bool? supports = resolvedPath is null
             ? null
             : await workspace.SupportsAsync(resolvedPath, "textDocument/rename", call.Signal).ConfigureAwait(false);
-        var raw = resolvedPath is null
+        var raw = resolvedPath is null || !LspToolSupport.Bool(args, "raw")
             ? null
             : await workspace.GetServerCapabilitiesAsync(resolvedPath, call.Signal).ConfigureAwait(false);
         return new JsonObject
         {
             ["languageId"] = language,
             ["path"] = resolvedPath,
+            ["ready"] = pending is null,
+            ["pendingProjects"] = pending,
             ["server"] = capabilities is null
                 ? null
                 : new JsonObject
@@ -60,6 +65,14 @@ internal static class LspCapabilitiesTool
             ["toolchains"] = session.Toolchains(language),
             ["toolFailures"] = session.ToolFailures() is { Count: > 0 } failures ? failures : null,
             ["layers"] = Layers(capabilities, session.HasCompilerSemantics(language)),
+            ["tools"] = session.ToolNames?.Invoke() is { } names
+                ? new JsonArray(names.Select(name => (JsonNode?)new JsonObject
+                {
+                    ["name"] = name,
+                    ["ready"] = pending is null,
+                    ["partial"] = pending is not null,
+                }).ToArray())
+                : null,
             ["raw"] = raw is { } value ? JsonNode.Parse(value.GetRawText()) : null,
         };
     }

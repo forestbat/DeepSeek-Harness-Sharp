@@ -178,11 +178,28 @@ internal static class LspSymbolTool
 
     /** hover 是 markdown 或 plaintext: 两者都原样带上, 让调用方自己决定怎么渲染。 */
     private static JsonObject? Documentation(string? hover)
-        => string.IsNullOrWhiteSpace(hover)
-            ? null
-            : new JsonObject
-            {
-                ["text"] = hover,
-                ["format"] = hover.Contains("```", StringComparison.Ordinal) ? "markdown" : "plaintext",
-            };
+    {
+        if (string.IsNullOrWhiteSpace(hover))
+            return null;
+        var text = UnwrapFence(hover.Trim());
+        return new JsonObject
+        {
+            ["text"] = text,
+            ["format"] = text.Contains("```", StringComparison.Ordinal) ? "markdown" : "plaintext",
+        };
+    }
+
+    /** Roslyn 的 hover 常把整段文档包进一个 csharp 围栏: 只有围栏包着全部内容时才拆掉, 正文里的代码块原样保留。 */
+    private static string UnwrapFence(string text)
+    {
+        const string fence = "```";
+        if (!text.StartsWith(fence, StringComparison.Ordinal) || !text.EndsWith(fence, StringComparison.Ordinal) || text.Length < fence.Length * 2)
+            return text;
+        var body = text[fence.Length..^fence.Length];
+        var newline = body.IndexOf('\n');
+        if (newline < 0 || body.Contains(fence, StringComparison.Ordinal))
+            return text;
+        var language = body[..newline].Trim();
+        return language.Any(char.IsWhiteSpace) ? text : body[(newline + 1)..].TrimEnd();
+    }
 }

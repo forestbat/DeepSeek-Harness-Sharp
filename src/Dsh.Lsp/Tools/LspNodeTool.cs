@@ -101,7 +101,7 @@ internal static class LspNodeTool
             : null;
 
     /** CST 一侧给出这一次命中属于哪个字段、是不是 trivia, 位置查询才能回答"这是什么"。 */
-    private static JsonObject? Cst(SyntaxSnapshot cst, LspPosition position)
+    internal static JsonObject? Cst(SyntaxSnapshot cst, LspPosition position)
     {
         if (cst.Cst is null)
             return null;
@@ -120,7 +120,8 @@ internal static class LspNodeTool
             .ToArray();
         return matches.Length == 0
             ? null
-            : new JsonObject { ["innermost"] = matches[0], ["path"] = new JsonArray(matches) };
+            // 同一个 JsonNode 只能有一个父节点: innermost 用副本, path 收整条链。
+            : new JsonObject { ["innermost"] = matches[0]!.DeepClone(), ["path"] = new JsonArray(matches) };
     }
 
     private static bool IsDeclarationKind(SyntaxNode node)

@@ -39,6 +39,7 @@ public sealed class LspToolSurface : IDisposable
         if (RustToolchain.Available())
             core.AddRange(RustToolchain.Create(_session));
         _core = core;
+        _session.ToolNames = () => [.. _core.Select(tool => tool.Name), .. _providers.LanguageTools.Select(tool => tool.Name)];
     }
 
     public IReadOnlyList<LspTool> Tools => [.. _core, .. _providers.LanguageTools];

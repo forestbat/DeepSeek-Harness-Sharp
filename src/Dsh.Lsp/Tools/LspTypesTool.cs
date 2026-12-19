@@ -10,11 +10,15 @@ internal static class LspTypesTool
 {
     public const string Name = "types";
 
+    private const int DefaultLimit = 200;
+
     public static LspTool Definition(LspToolSession session)
         => new()
         {
             Name = Name,
-            Description = "Return the type table for a file or range: structured type expressions, declared versus inferred, nullability, members, conversions and overloads.",
+            Description = "Return the type table for a file or range: structured type expressions, declared versus inferred, nullability, members, conversions and overloads. "
+                + "Give line and character to ask about the one symbol at that position instead of extracting the whole file. "
+                + "ready=false means the server is still loading; pass wait_ms to wait for it.",
             Parameters = LspToolSupport.Parameters(
                 new JsonObject
                 {
@@ -23,9 +27,12 @@ internal static class LspTypesTool
                     ["character"] = LspToolSupport.CharacterParameter(),
                     ["end_line"] = LspToolSupport.LineParameter("1-based last line of the range."),
                     ["end_character"] = LspToolSupport.CharacterParameter(),
+                    ["wait_ms"] = LspToolSupport.NumberParameter("Wait up to this many milliseconds for the server to finish loading before answering."),
                     ["include_inlay"] = LspToolSupport.BooleanParameter("Include inlay hints, default true.", true),
                     ["include_signatures"] = LspToolSupport.BooleanParameter("Include signatures, default true.", true),
                     ["kinds"] = LspToolSupport.StringArrayParameter("Only return these type kinds."),
+                    ["limit"] = LspToolSupport.NumberParameter($"Page size for the fact list (default {DefaultLimit})."),
+                    ["cursor"] = LspToolSupport.NumberParameter("Offset to continue from, as returned by next."),
                 },
                 "path"),
             Execute = (args, call) => ExecuteAsync(args, call, session),
@@ -35,31 +42,46 @@ internal static class LspTypesTool
     {
         var path = call.Resolve(args, "path");
         var (workspace, _) = session.Resolve(args, call);
-        var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
-        var types = await workspace.GetTypesAsync(path, null, call.Signal).ConfigureAwait(false);
+        var waitMs = Math.Max(0, LspToolSupport.Int(args, "wait_ms", 0));
+        if (waitMs > 0)
+            await workspace.WaitForPendingAsync(path, TimeSpan.FromMilliseconds(waitMs), call.Signal).ConfigureAwait(false);
+        var snapshot = waitMs > 0
+            ? await workspace.RefreshSnapshotAsync(path, call.Signal).ConfigureAwait(false)
+            : await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
         var range = LspToolSupport.Window(args, snapshot.Document);
+        // 点了位置就只抽那一个节点的类型: 整文件抽取在 93 个项目的方案上会把一次调用拖成几十秒。
+        var types = range is { } window
+            ? await workspace.GetTypesAtAsync(path, window.Start, null, call.Signal).ConfigureAwait(false)
+            : await workspace.GetTypesAsync(path, null, call.Signal).ConfigureAwait(false);
         var kinds = LspToolSupport.Strings(args, "kinds");
         var facts = types.Facts
-            .Where(fact => range is not { } window || fact.Range is { } factRange && window.Overlaps(factRange))
+            .Where(fact => range is not { } limit || fact.Range is { } factRange && limit.Overlaps(factRange))
             .Where(fact => kinds.Count == 0 || fact.Expression is { } expression && kinds.Contains(expression.Kind.ToString()))
             .ToArray();
         var fromHoverOnly = facts.Length > 0
             && facts.All(fact => fact.Expression is null && fact.SourceMethod == "textDocument/hover");
+        var limit = Math.Max(1, LspToolSupport.Int(args, "limit", DefaultLimit));
+        var cursor = Math.Max(0, LspToolSupport.Int(args, "cursor", 0));
+        var (page, more) = LspToolSupport.Page(facts, limit, cursor);
         var pending = workspace.PendingWork(path);
         return new JsonObject
         {
             ["document"] = LspOutlineTool.Document(snapshot),
+            ["ready"] = pending is null,
             ["metadata"] = LspToolSupport.Metadata(
                 facts.Length == 0 ? snapshot.Syntax.SourceKind : facts[0].SourceMethod,
                 pending,
-                fromHoverOnly,
-                pending is not null
+                truncated: more,
+                failure: pending is not null
                     ? null
                     : facts.Length == 0
                         ? "no type provider produced facts for this range"
                         : fromHoverOnly ? "types came from hover text, not a structured provider" : null),
             ["derived"] = fromHoverOnly ? LspToolSupport.Derived("evidence") : null,
-            ["facts"] = new JsonArray(facts.Select(fact => (JsonNode?)LspTypeRenderer.Fact(fact)).ToArray()),
+            ["facts"] = new JsonArray(page.Select(fact => (JsonNode?)LspTypeRenderer.Fact(fact)).ToArray()),
+            ["total"] = facts.Length,
+            ["more"] = more,
+            ["next"] = more ? cursor + page.Count : null,
             ["signatures"] = LspToolSupport.Bool(args, "include_signatures", true)
                 ? new JsonArray(types.Signatures.Select(signature => (JsonNode?)LspTypeRenderer.Signature(signature)).ToArray())
                 : null,

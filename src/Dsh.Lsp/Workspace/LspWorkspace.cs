@@ -1082,12 +1082,42 @@ public sealed class LspWorkspace : IAsyncDisposable
     }
 
     /**
+     * 调用方给了等待预算时, 等服务器把手上的活干完再回答。
+     *
+     * 预算由调用方按自己的耐心给; 等不到就照实说还在加载, 不把"还在加载"说成"没有结果"。
+     */
+    public async Task WaitForPendingAsync(string path, TimeSpan budget, CancellationToken cancellationToken = default)
+    {
+        if (budget <= TimeSpan.Zero)
+            return;
+        if (LanguageCatalog.FindByPath(Path.GetFullPath(path)) is not { } profile)
+            return;
+        if (!_sessions.TryGetValue(profile.Id, out var lazy) || !lazy.IsValueCreated || !lazy.Value.IsCompletedSuccessfully)
+            return;
+        await WaitWhileWorkingAsync(lazy.Value.Result, budget, cancellationToken).ConfigureAwait(false);
+    }
+
+    /**
+     * 缓存按文档版本失效, 而服务器加载完成后诊断结果会变: 需要重新取一次快照时用这个。
+     */
+    public Task<DocumentSnapshot> RefreshSnapshotAsync(string path, CancellationToken cancellationToken = default)
+    {
+        var uri = LspDocumentUri.FromPath(Path.GetFullPath(path));
+        _snapshots.TryRemove(uri, out _);
+        ClearReferenceCache(uri);
+        return GetSnapshotAsync(path, null, cancellationToken);
+    }
+
+    /**
      * 服务器还在算的时候等它, 而不是把"还在加载"当成结果返回。
      * 上限只用于防服务器卡死, 不参与性能调参。
      */
-    private static async Task WaitWhileWorkingAsync(LspClientSession session, CancellationToken cancellationToken)
+    private static Task WaitWhileWorkingAsync(LspClientSession session, CancellationToken cancellationToken)
+        => WaitWhileWorkingAsync(session, IdleWaitBudget, cancellationToken);
+
+    private static async Task WaitWhileWorkingAsync(LspClientSession session, TimeSpan budget, CancellationToken cancellationToken)
     {
-        var deadline = Environment.TickCount64 + (long)IdleWaitBudget.TotalMilliseconds;
+        var deadline = Environment.TickCount64 + (long)budget.TotalMilliseconds;
         while (session.Progress.IsWorking && Environment.TickCount64 < deadline)
             await Task.Delay(IdlePollInterval, cancellationToken).ConfigureAwait(false);
     }

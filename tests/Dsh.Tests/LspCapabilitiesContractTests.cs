@@ -67,6 +67,25 @@ public sealed class LspCapabilitiesContractTests
         Assert.True(toolchain["available"]!.GetValue<bool>(), toolchain["missing"]?.GetValue<string>() ?? "no missing reason");
     }
 
+    /** 常规调用不带服务器的原始能力声明, 并逐工具标出就绪状态。 */
+    [Fact]
+    public async Task Capabilities_ReportReadinessAndKeepTheRawPayloadOptIn()
+    {
+        using var graph = new PluginGraph();
+        var report = await graph.CapabilitiesAsync("csharp");
+
+        Assert.Null(report["raw"]);
+        Assert.True(report["ready"]!.GetValue<bool>());
+        Assert.Null(report["pendingProjects"]);
+        var tools = report["tools"]!.AsArray();
+        Assert.Contains(tools, tool => tool!["name"]!.GetValue<string>() == "csharp_type_members");
+        Assert.All(tools, tool =>
+        {
+            Assert.True(tool!["ready"]!.GetValue<bool>());
+            Assert.False(tool["partial"]!.GetValue<bool>());
+        });
+    }
+
     /** 一个最小插件图谱: Dsh.Lsp 本体 + 加载得到的语言 adapter。 */
     private sealed class PluginGraph : IDisposable
     {

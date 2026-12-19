@@ -67,7 +67,7 @@ internal static class LspSearchTool
         var (page, more) = LspToolSupport.Page(filtered, limit, cursor);
         if (LspJson.String(args, "index_path") is { Length: > 0 } indexPath)
             await workspace.SaveIndexAsync(indexPath, call.Signal).ConfigureAwait(false);
-        var pending = workspace.PendingWork(language);
+        var pending = workspace.PendingWorkFor(language);
         return new JsonObject
         {
             ["document"] = snapshot is null ? null : LspOutlineTool.Document(snapshot),
@@ -95,13 +95,22 @@ internal static class LspSearchTool
     /**
      * 锚点: 显式 language 优先, 其次由 path 的扩展名推断。
      *
+     * 都没给时按工作区根探测: 调用方多半就在这个工作区里, 让调用方每次传 language 是重复劳动。
      * 传目录时把它当工作区根, 要求同时给 language: 目录本身没有语言。
      */
     private static (string? Path, string Language) Anchor(JsonElement args, LspToolCall call)
     {
         var requested = LspJson.String(args, "language");
         if (call.ResolveOptional(args, "path") is not { } fullPath)
-            return (null, requested ?? throw new ArgumentException("pass path or language to pick the language to search"));
+        {
+            if (requested is not null)
+                return (null, requested);
+            return LspLanguageDiscovery.Candidates(call.Root(args)).FirstOrDefault() is { } detected
+                ? (null, detected)
+                : throw new ArgumentException(
+                    "pass path or language to pick the language to search: no source file under the workspace root names one. "
+                    + "Example: {\"query\":\"SaveProjectionAsync\",\"language\":\"csharp\"}");
+        }
 
         if (Directory.Exists(fullPath))
             return (null, requested ?? throw new ArgumentException(

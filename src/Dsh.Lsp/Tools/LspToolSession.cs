@@ -49,6 +49,9 @@ internal sealed class LspToolSession : IDisposable
     public static string LanguageOf(string path)
         => LanguageCatalog.FindByPath(path)?.Id ?? "unknown";
 
+    /** 当前对外暴露的工具名: 由 surface 注入, 免得 capabilities 再拼一份清单。 */
+    public Func<IReadOnlyList<string>>? ToolNames { get; set; }
+
     /** 传给 workspace 的是目录: 会话按工作区根建立, 文件路径单独进 LSP 请求。 */
     public (LspWorkspace Workspace, string Root) Resolve(JsonElement args, LspToolCall call)
     {

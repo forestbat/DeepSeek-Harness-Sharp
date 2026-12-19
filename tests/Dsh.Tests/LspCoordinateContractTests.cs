@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using Dsh.Lsp;
 using Dsh.Lsp.CSharp;
 using Dsh.Lsp.Client;
+using Dsh.Lsp.Model;
 using Dsh.Lsp.Protocol;
 using Dsh.Lsp.Tools;
 
@@ -185,4 +186,51 @@ public sealed class LspCoordinateContractTests
 
     private static JsonElement Args(object value)
         => JsonSerializer.SerializeToElement(value);
+
+    /** 同一个 JsonNode 只能有一个父节点: 把内层命中同时挂到 innermost 与 path 会抛 "The node already has a parent."。 */
+    [Fact]
+    public void NodeCst_RendersInnermostAndTheWholePath()
+    {
+        var inner = new CstNode(
+            "identifier",
+            null,
+            true,
+            false,
+            false,
+            40,
+            45,
+            new LspRange(new LspPosition(2, 8), new LspPosition(2, 13)),
+            []);
+        var outer = new CstNode(
+            "method_declaration",
+            null,
+            true,
+            false,
+            false,
+            30,
+            60,
+            new LspRange(new LspPosition(2, 4), new LspPosition(2, 30)),
+            [inner]);
+        var snapshot = new SyntaxSnapshot("file:///sample.cs", 1, "csharp", [], [], [], [], Cst: outer);
+
+        var cst = LspNodeTool.Cst(snapshot, new LspPosition(2, 9));
+
+        Assert.Equal("identifier", cst!["innermost"]!["type"]!.GetValue<string>());
+        var path = cst["path"]!.AsArray();
+        Assert.Equal(2, path.Count);
+        Assert.Equal("identifier", path[0]!["type"]!.GetValue<string>());
+        Assert.Equal("method_declaration", path[1]!["type"]!.GetValue<string>());
+    }
+
+    /** diagnostics 与 types 用 wait_ms 等加载, capabilities 用 raw 显式要完整载荷。 */
+    [Fact]
+    public void WaitingAndRawPayload_AreExplicitOnTheSchema()
+    {
+        using var surface = LspTestSurface.ForLanguages();
+        foreach (var name in new[] { "diagnostics", "types" })
+        {
+            Assert.True(surface.Tool(name).Parameters["properties"]!.AsObject().ContainsKey("wait_ms"), name);
+        }
+        Assert.True(surface.Tool("capabilities").Parameters["properties"]!.AsObject().ContainsKey("raw"));
+    }
 }

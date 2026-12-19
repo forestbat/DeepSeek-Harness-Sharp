@@ -177,6 +177,46 @@ internal sealed class McpServerHandle(McpServerConfig config, Func<IClientTransp
         return live is not null && live.Tools.TryGetValue(toolName, out tool);
     }
 
+    /** 当前工具表里有哪些名字: 工具问不到时把它一并告诉调用方。 */
+    public IReadOnlyList<string> ToolNames
+        => Volatile.Read(ref _live) is { } live ? [.. live.Tools.Keys] : [];
+
+    public bool HasTool(string toolName)
+        => Volatile.Read(ref _live)?.Tools.ContainsKey(toolName) == true;
+
+    /**
+     * 重连进行中时 `_live` 是 null, 那一刻的问法只能答"没有这个工具"。
+     * 先等一轮重连落地再问, 免得把正在重连报成工具不存在。
+     */
+    public async Task WaitForConnectionAsync(CancellationToken signal)
+    {
+        if (Volatile.Read(ref _live) is not null)
+            return;
+        await _reconnectGate.WaitAsync(signal).ConfigureAwait(false);
+        _reconnectGate.Release();
+    }
+
+    /**
+     * 工具表是连接时列出来的快照: 服务端后来才注册的工具要重新列举才看得见。
+     */
+    public async Task<bool> RefreshToolsAsync(CancellationToken signal)
+    {
+        var live = Volatile.Read(ref _live);
+        if (live is null)
+            return false;
+        try
+        {
+            var tools = await live.Client.ListToolsAsync(cancellationToken: signal).ConfigureAwait(false);
+            var refreshed = live with { Tools = tools.ToDictionary(tool => tool.Name, StringComparer.Ordinal) };
+            Interlocked.CompareExchange(ref _live, refreshed, live);
+            return true;
+        }
+        catch (Exception error) when (error is not OperationCanceledException || !signal.IsCancellationRequested)
+        {
+            return false;
+        }
+    }
+
     /** Owned operations execute once; unprotected transports keep their reconnect behavior. */
     public async ValueTask<T> CallResourcesAsync<T>(Func<McpClient, ValueTask<T>> call, CancellationToken signal)
     {

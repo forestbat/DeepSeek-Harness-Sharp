@@ -16,7 +16,8 @@ internal static class LspSyntaxTool
         => new()
         {
             Name = Name,
-            Description = "Return the concrete syntax tree from the language parser: node types, fields, missing and extra nodes, byte and character ranges.",
+            Description = "Return the concrete syntax tree from the language parser: node types, fields, missing and extra nodes, byte and character ranges. "
+                + "errors_only keeps the path down to the error nodes and reports them in errors.",
             Parameters = LspToolSupport.Parameters(
                 new JsonObject
                 {
@@ -57,6 +58,10 @@ internal static class LspSyntaxTool
         var includeTrivia = LspToolSupport.Bool(args, "include_trivia");
         var budget = new NodeBudget(Math.Max(1, LspToolSupport.Int(args, "max_nodes", DefaultMaxNodes)));
         var tree = Cst(cst.Cst, range, errorsOnly, includeTrivia, budget);
+        var errors = cst.Cst.Descendants()
+            .Where(node => node.IsError && (range is not { } window || window.Overlaps(node.Range)))
+            .Select(node => (JsonNode?)Error(node))
+            .ToArray();
         return new JsonObject
         {
             ["document"] = LspOutlineTool.Document(snapshot),
@@ -67,9 +72,26 @@ internal static class LspSyntaxTool
                 failure: !cst.IsPartial
                     ? budget.Exhausted ? $"node budget of {budget.Limit} ran out" : null
                     : "the parser could not cover the whole file"),
+            ["errorCount"] = errors.Length,
+            ["errors"] = errors.Length == 0 ? null : new JsonArray(errors),
             ["cst"] = tree,
         };
     }
+
+    /** 一个错误节点的定位与种类: errors 列表让调用方不必在整棵树里找 error:true。 */
+    private static JsonObject Error(CstNode node)
+        => new()
+        {
+            ["type"] = node.Type,
+            ["field"] = node.FieldName,
+            ["missing"] = node.IsMissing,
+            ["extra"] = node.IsExtra,
+            ["range"] = LspToolSupport.Range(node.Range),
+        };
+
+    /** errors_only 保留通往错误节点的整条路径: 只留直接标 error 的节点会让错误被它的父节点整棵丢掉。 */
+    private static bool ContainsError(CstNode node)
+        => node.IsError || node.Children.Any(ContainsError);
 
     private static JsonObject? Cst(
         CstNode node,
@@ -85,7 +107,7 @@ internal static class LspSyntaxTool
         {
             if (child.IsExtra && !includeTrivia && !errorsOnly)
                 continue;
-            if (errorsOnly && !child.IsError)
+            if (errorsOnly && !ContainsError(child))
                 continue;
             if (range is { } window && !window.Overlaps(child.Range))
                 continue;
