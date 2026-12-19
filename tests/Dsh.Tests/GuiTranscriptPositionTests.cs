@@ -122,7 +122,7 @@ public sealed class GuiTranscriptPositionTests
         await GuiTestEnvironment.WaitForAsync(viewModel, () => viewModel.Messages.Count == 4);
 
         var chat = new ChatView { DataContext = viewModel };
-        var window = new Window { Width = 900, Height = 520, Content = chat };
+        var window = new Window { Width = 900, Height = 360, Content = chat };
         window.Show();
         try
         {
