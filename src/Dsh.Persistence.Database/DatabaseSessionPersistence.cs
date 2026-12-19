@@ -12,7 +12,8 @@ internal sealed record LogRow(
     long Generation,
     long DurabilitySeq,
     long FrameBytes,
-    long Revision);
+    long Revision,
+    byte[] HeaderFrame);
 
 /**
  * 数据库后端: 一个中心一个本地库, 会话日志是"一行头 + 若干行帧"。
@@ -24,7 +25,9 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
 {
     public event Action<SessionId>? Deleted;
     private const string SelectRow =
-        "SELECT generation, durability_seq, frame_bytes, revision, header_frame FROM log WHERE session_id = ?1";
+        "SELECT session_id, generation, durability_seq, frame_bytes, revision, header_frame FROM log WHERE session_id = ?1";
+    private const string SelectRows =
+        "SELECT session_id, generation, durability_seq, frame_bytes, revision, header_frame FROM log";
 
     private readonly string _dbPath;
     private readonly EventStoreOptions _storeOptions;
@@ -193,7 +196,7 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
         using (var lease = Store.RentReader())
         {
             lease.Connection.Query(
-                "SELECT generation, durability_seq, frame_bytes, revision, header_frame FROM log",
+                SelectRows,
                 null,
                 statement => snapshots.Add(ToSnapshot(statement)));
         }
@@ -211,7 +214,16 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
         return snapshots;
     }
 
-    public long StoredEventCount(SessionId id) => ReadRow(id)?.DurabilitySeq ?? 0;
+    public long StoredEventCount(SessionId id)
+    {
+        var count = 0L;
+        using var lease = Store.RentReader();
+        lease.Connection.Query(
+            "SELECT durability_seq FROM log WHERE session_id = ?1",
+            statement => statement.BindText(1, id.Value),
+            statement => count = statement.Int(0));
+        return count;
+    }
 
     /**
      * 从 fromSeq 起交出覆盖它的那一帧的事件(从 fromSeq 到帧尾): 会话前缀按日志自己的帧分块。
@@ -241,9 +253,9 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
         var end = found.FirstSeq + found.EventCount;
         if (fromSeq < found.FirstSeq || fromSeq >= end)
             return [];
-        var count = checked((int)(end - fromSeq));
-        var decoded = SessionLogFrameCodec.DecodeFrame(found.Bytes, fromSeq, count);
-        return decoded;
+        var decoded = FrameEvents(id, found.FirstSeq, found.EventCount, found.Bytes);
+        var offset = checked((int)(fromSeq - found.FirstSeq));
+        return offset == 0 ? decoded : [.. decoded.Skip(offset)];
     }
     internal IReadOnlyList<SessionEvent> ReadEvents(SessionId id, long offset, long? length)
     {
@@ -263,14 +275,9 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
         if (end <= start)
             return [];
         var events = new List<SessionEvent>(end <= int.MaxValue ? (int)(end - start) : 0);
-        using (var lease = Store.RentReader())
+        if (length is null)
         {
-            // 一条查询边走边解: 帧字节在引擎的结果缓冲上直接解压, 不落成托管数组。
-            // 早先按 64 帧一条 SQL 分批, 百万帧的日志就是一万六千次解析/执行; 而"一次性把全部帧读进 List"
-            // 又会把整份日志再拷一遍。行回调里解码两头都避开: 查询一次, 内存里只留解出来的事件。
-            // 范围谓词必须是 `first_seq` 上的纯区间: 写成 `first_seq + event_count > ?` 时索引用不上,
-            // 每读一页都退化成扫完整张 frame 表(百万行级, 是热开的 CPU 大头)。
-            // "覆盖起点的那一帧"由子查询按主键倒着取一条, 同样走索引。
+            using var lease = Store.RentReader();
             lease.Connection.Query(
                 "SELECT first_seq, event_count, bytes FROM frame WHERE session_id = ?1 AND first_seq >= " +
                 "(SELECT COALESCE(MAX(first_seq), 0) FROM frame WHERE session_id = ?1 AND first_seq <= ?3) " +
@@ -287,7 +294,26 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
                         statement.BytesSpan(2), statement.Int(0), checked((int)statement.Int(1)));
                     SessionRowCodec.AppendInRange(decoded, start, end, events);
                 });
+            return events;
         }
+        var rows = new List<(long FirstSeq, int EventCount, byte[] Bytes)>();
+        using (var lease = Store.RentReader())
+        {
+            // 按帧批量解码: 帧之间互不依赖, 老库的微帧页并行解压; 解出的帧事件同时放进弱引用缓存。
+            lease.Connection.Query(
+                "SELECT first_seq, event_count, bytes FROM frame WHERE session_id = ?1 AND first_seq >= " +
+                "(SELECT COALESCE(MAX(first_seq), 0) FROM frame WHERE session_id = ?1 AND first_seq <= ?3) " +
+                "AND first_seq < ?2 ORDER BY first_seq",
+                statement =>
+                {
+                    statement.BindText(1, id.Value);
+                    statement.BindInt(2, end);
+                    statement.BindInt(3, start);
+                },
+                statement => rows.Add((statement.Int(0), checked((int)statement.Int(1)), statement.Bytes(2) ?? [])));
+        }
+        foreach (var decoded in DecodeFrameRows(id, rows))
+            SessionRowCodec.AppendInRange(decoded, start, end, events);
         return events;
     }
 
@@ -357,7 +383,7 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
                 connection.Execute("DELETE FROM surface_fold WHERE session_id = ?1", statement => statement.BindText(1, id.Value));
                 connection.Execute("DELETE FROM log WHERE session_id = ?1", statement => statement.BindText(1, id.Value));
             });
-            _byteIndexes.TryRemove(id, out _);
+            InvalidateReadCaches(id);
         }
         finally
         {
@@ -410,10 +436,7 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
         var row = ReadRow(id);
         if (row is null || row.DurabilitySeq <= 0)
             return null;
-        var headerFrame = ReadHeaderFrame(id);
-        if (headerFrame is null)
-            return null;
-        return new SessionLogFrames(row.Header, row.InheritedEventCount, headerFrame, row.DurabilitySeq,
+        return new SessionLogFrames(row.Header, row.InheritedEventCount, row.HeaderFrame, row.DurabilitySeq,
             (fromEvent, maxEvents) => Covering(id, fromEvent, maxEvents))
         {
             TotalBytes = row.FrameBytes,
@@ -426,7 +449,49 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
 
     /** 按字节区间取一段日志(起点吸附到帧边界); 与切片同一条帧表、同一份字节。 */
     public SessionLogChunk? TryReadLogChunk(SessionId id, long fromByte, int maxBytes)
-        => TryReadLogFrames(id)?.ToChunk(fromByte, maxBytes);
+    {
+        var row = ReadRow(id);
+        if (row is null || row.FrameBytes <= 0 || row.DurabilitySeq <= 0 || fromByte < 0 || fromByte >= row.FrameBytes)
+            return null;
+        var index = GetByteIndex(id, row.FrameBytes);
+        if (index.Select(fromByte, maxBytes) is not { } range)
+            return null;
+        var total = row.HeaderFrame.Length + (range.EndByte - range.StartByte);
+        if (total > int.MaxValue)
+            throw new IOException($"session log window is larger than addressable memory: {total} bytes");
+        if (range.EventCount > int.MaxValue)
+            throw new IOException($"session log window holds more than addressable events: {range.EventCount}");
+        var bytes = new byte[checked((int)total)];
+        row.HeaderFrame.CopyTo(bytes, 0);
+        var offset = row.HeaderFrame.Length;
+        var mismatch = false;
+        using (var lease = Store.RentReader())
+        {
+            lease.Connection.Query(
+                "SELECT bytes FROM frame WHERE session_id = ?1 AND first_seq >= ?2 AND first_seq <= ?3 ORDER BY first_seq",
+                statement =>
+                {
+                    statement.BindText(1, id.Value);
+                    statement.BindInt(2, range.FirstSeq);
+                    statement.BindInt(3, range.LastSeq);
+                },
+                statement =>
+                {
+                    var blob = statement.BytesSpan(0);
+                    if (offset + blob.Length > bytes.Length)
+                    {
+                        mismatch = true;
+                        return;
+                    }
+                    blob.CopyTo(bytes.AsSpan(offset));
+                    offset += blob.Length;
+                });
+        }
+        if (mismatch || offset != bytes.Length)
+            return TryReadLogFrames(id)?.ToChunk(fromByte, maxBytes);
+        return new SessionLogChunk(bytes, row.Header, range.StartByte, range.EndByte, row.FrameBytes,
+            range.FirstSeq, checked((int)range.EventCount), row.DurabilitySeq, SessionLogSlice.HashOf(bytes));
+    }
 
     /** 覆盖 fromEvent 的那一帧的结束序号(只查帧索引的计数列, 不读帧字节)。 */
     public long? SnapshotPageEnd(SessionId id, long fromEvent)
@@ -452,73 +517,7 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
         return end > fromEvent ? end : null;
     }
 
-    /**
-     * 帧表是不是还按写盘预算装着(不是"一条事件一行")。
-     *
-     * 判据与写路径同一条规则: 写入时按明文预算并帧, 因此正常会话的帧数必然少于事件条数;
-     * 帧数不少于事件数就说明这批行是旧规则一行一条写进来的, 每次打开都要遍历整张帧表。
-     */
-    public bool NeedsReframe(SessionId id)
-    {
-        if (ReadRow(id) is not { DurabilitySeq: > 0 } row)
-            return false;
-        var frames = 0L;
-        var events = 0L;
-        using var lease = Store.RentReader();
-        lease.Connection.Query(
-            "SELECT COUNT(*), COALESCE(SUM(event_count), 0) FROM frame WHERE session_id = ?1",
-            statement => statement.BindText(1, id.Value),
-            statement =>
-            {
-                frames = statement.Int(0);
-                events = statement.Int(1);
-            });
-        return frames > 0 && frames >= events;
-    }
 
-    /**
-     * 把旧规则写下的帧行按写盘预算重新并一次(只重压缩, 不解析事件、不改序号)。
-     *
-     * 与文件后端那条维护动作等价: 整段在**一个事务**里替换 —— 读者要么看到旧行、要么看到新行,
-     * 不会撞上"半套帧"。合并本身复用写路径的 `InsertFrameRows`, 保证结果与新建的日志同一种形状。
-     */
-    public bool TryReframeStoredLog(SessionId id)
-    {
-        // 与文件后端同一个语义: 只在"确实需要重切"时动手, 否则说"没做事"(调用方据此判断是否发生了变化)。
-        if (!NeedsReframe(id))
-            return false;
-        if (ReadRow(id) is not { DurabilitySeq: > 0 } row || TryReadLogFrames(id) is not { } frames)
-            return false;
-        // 先按帧把字节取全, 再在事务里删旧行写新行: 同一个连接上"边删边枚举"会读到自己刚删掉的行。
-        var existing = frames.All.ToList();
-        if (existing.Count == 0)
-            return false;
-        Store.Admin(connection =>
-        {
-            connection.Execute("BEGIN");
-            try
-            {
-                connection.Execute("DELETE FROM frame WHERE session_id = ?1",
-                    statement => statement.BindText(1, id.Value));
-                var byteCount = InsertFrameRows(connection, id.Value, row.Generation, existing);
-                connection.Execute(
-                    "UPDATE log SET frame_bytes = ?1, revision = revision + 1 WHERE session_id = ?2",
-                    statement =>
-                    {
-                        statement.BindInt(1, byteCount);
-                        statement.BindText(2, id.Value);
-                    });
-                connection.Execute("COMMIT");
-            }
-            catch
-            {
-                connection.Execute("ROLLBACK");
-                throw;
-            }
-        });
-        _byteIndexes.TryRemove(id, out _);
-        return true;
-    }
 
     /**
      * 库里按**字节区间**取帧: 帧的字节偏移按会话缓存, 查一段只需要定位首尾两帧再按序号区间读 blob。
@@ -655,6 +654,13 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
 
         public (long FirstSeq, long LastSeq, long Start)? Find(long fromByte, int maxBytes)
         {
+            var selected = Select(fromByte, maxBytes);
+            return selected is { } range ? (range.FirstSeq, range.LastSeq, range.StartByte) : null;
+        }
+
+        public (long FirstSeq, long LastSeq, long StartByte, long EndByte, long EventCount)? Select(long fromByte,
+            int maxBytes)
+        {
             lock (_gate)
             {
                 if (_frames.Count == 0)
@@ -663,16 +669,17 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
                 if (first < 0)
                     return null;
                 var until = maxBytes > 0 ? fromByte + maxBytes : long.MaxValue;
-                var last = _frames.Count - 1;
+                var last = first;
+                long events = 0;
                 for (var slot = first; slot < _frames.Count; slot += 1)
                 {
+                    last = slot;
+                    events += _frames[slot].EventCount;
                     if (_frames[slot].End >= until)
-                    {
-                        last = slot;
                         break;
-                    }
                 }
-                return (_frames[first].FirstSeq, _frames[last].FirstSeq, _frames[first].Start);
+                return (_frames[first].FirstSeq, _frames[last].FirstSeq, _frames[first].Start,
+                    _frames[last].End, events);
             }
         }
 
@@ -933,28 +940,23 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
         LogRow? row = null;
         using var lease = Store.RentReader();
         lease.Connection.Query(SelectRow, statement => statement.BindText(1, id.Value),
-            statement => row = ToRow(statement));
+            statement => row = ToRow(statement, id));
         return row;
     }
 
-    private byte[]? ReadHeaderFrame(SessionId id)
+    private LogRow ToRow(TursoStatement statement, SessionId id)
     {
-        byte[]? frame = null;
-        using var lease = Store.RentReader();
-        lease.Connection.Query("SELECT header_frame FROM log WHERE session_id = ?1",
-            statement => statement.BindText(1, id.Value),
-            statement => frame = statement.Bytes(0));
-        return frame;
+        var headerFrame = statement.Bytes(5)
+            ?? throw new SessionPersistenceCorruptionException("the session row has no header frame");
+        var metadata = DecodeHeaderFrameCached(id, headerFrame);
+        return new LogRow(metadata.Meta, metadata.InheritedEventCount, statement.Int(1), statement.Int(2),
+            statement.Int(3), statement.Int(4), headerFrame);
     }
 
-    private static LogRow ToRow(TursoStatement statement)
-    {
-        var metadata = SessionRowCodec.DecodeHeaderFrame(statement.Bytes(4)
-            ?? throw new SessionPersistenceCorruptionException("the session row has no header frame"));
-        return new LogRow(metadata.Meta, metadata.InheritedEventCount, statement.Int(0), statement.Int(1), statement.Int(2), statement.Int(3));
-    }
+    private LogRow ToRow(TursoStatement statement)
+        => ToRow(statement, SessionId.Create(statement.Text(0)));
 
-    private static SessionPersistenceSnapshot ToSnapshot(TursoStatement statement)
+    private SessionPersistenceSnapshot ToSnapshot(TursoStatement statement)
     {
         var row = ToRow(statement);
         return Snapshot(row.Header, EventStore.FormatRevision(row.Revision, row.DurabilitySeq),

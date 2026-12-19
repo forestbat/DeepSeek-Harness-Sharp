@@ -101,6 +101,35 @@ public sealed class DatabaseSessionLogChunkTests : IDisposable
     }
 
     [Fact]
+    public void Reframe_MergesSingleEventFramesButSkipsOpenWriter()
+    {
+        var root = NewRoot();
+        var header = NewHeader();
+        var session = BuildSession(header, 24);
+        var events = session.SnapshotEvents();
+        using var persistence = new DatabaseSessionPersistence(Path.Combine(root, "sessions.db"),
+            writeBatch: new DatabaseWriteBatch(MaxEvents: 1, MaxPlaintextBytes: 1024, Interval: TimeSpan.FromMilliseconds(1)),
+            warn: _ => { });
+        using (var handle = persistence.Create(header))
+        {
+            handle.Append(events);
+            handle.Flush();
+        }
+        Assert.True(persistence.NeedsReframe(header.Id));
+        using (var writer = persistence.Open(header.Id, SessionAccess.Write))
+        {
+            Assert.False(persistence.TryReframeStoredLog(header.Id));
+            writer.Close();
+        }
+        Assert.True(persistence.TryReframeStoredLog(header.Id));
+        Assert.False(persistence.NeedsReframe(header.Id));
+        using var reader = persistence.Open(header.Id, SessionAccess.Read);
+        var restored = reader.Read();
+        Assert.Equal(events.Count, restored.Count);
+        Assert.Equal(events.Select(item => item.Seq), restored.Select(item => item.Seq));
+    }
+
+    [Fact]
     public void LogChunk_ExtendsCachedOffsetsAfterAppend()
     {
         var root = NewRoot();

@@ -100,7 +100,7 @@ public sealed partial class DatabaseSessionPersistence
                 throw;
             }
         });
-        _byteIndexes.TryRemove(header.Id, out _);
+        InvalidateReadCaches(header.Id);
     }
 
     /**
@@ -191,7 +191,7 @@ public sealed partial class DatabaseSessionPersistence
                 throw;
             }
         });
-        _byteIndexes.TryRemove(row.Header.Id, out _);
+        InvalidateReadCaches(row.Header.Id);
     }
 
     /**
