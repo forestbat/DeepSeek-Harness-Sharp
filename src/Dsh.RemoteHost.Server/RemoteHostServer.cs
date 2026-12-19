@@ -86,7 +86,6 @@ public sealed class RemoteHostServer(
             {
                 var channel = link.Channel;
                 connection.AttachLink(link);
-                connection.AttachPush(channel.AttachGenerated<IHostPush>());
                 connection.AttachEditorChannel(channel);
                 // 注册路由后立刻开始服务, 会话快照等自己的域慢慢取, 不占住读循环。
                 await connection.StartIfTrustedAsync().ConfigureAwait(false);
@@ -154,7 +153,6 @@ public sealed class RemoteHostServer(
         private HostNetworkMethods? _network;
         private HostEditorMethods? _editor;
         private HostPaneMethods? _panes;
-        private IHostPush? _push;
         private MultiplexedRpcLink? _link;
         private IReadOnlyList<string> _capabilities = server.Capabilities;
 
@@ -162,8 +160,6 @@ public sealed class RemoteHostServer(
 
         /** Chunked uploads started on this connection; discarded when it ends. */
         public HostUploads Uploads { get; } = new();
-
-        public void AttachPush(IHostPush push) => _push = push;
 
         /**
          * 这条连接立在多路复用流上时, 才通告"字节走通道"的能力 —— 走过浏览器中继的连接转的是 JSON-RPC 文本帧, 没有通道。
@@ -477,7 +473,7 @@ public sealed class RemoteHostServer(
                     _ = error;
                 }
             }, lifetime);
-            return chunk with { Bytes = [], ChannelName = name };
+            return chunk with { Bytes = [], ChannelName = name, ByteCount = bytes.Length };
         }
 
         /** 日志字节切片: 只是把范围交给后端按帧切字节, 不做任何物化/序列化。 */
@@ -603,32 +599,27 @@ public sealed class RemoteHostServer(
             }
         }
 
-        /** 广播通知按方法名落到推送契约的对应方法上。 */
+        /** 广播通知按原方法名单向发出; 载荷在 HostNotification 创建时已序列化, 不再二次物化。 */
         private Task PushAsync(HostNotification notification)
-            => (notification.Method, _push) switch
-            {
-                (HostProtocol.NotificationPendingChanged, { } push) => push.PendingChangedAsync(Deserialize(notification, HostProtocolJsonContext.Default.RemotePendingChange)),
-                (HostProtocol.NotificationSessionsChanged, { } push) => push.SessionsChangedAsync(Deserialize(notification, HostProtocolJsonContext.Default.RemoteSessionChange)),
-                (HostProtocol.NotificationSubagentsChanged, { } push) => push.SubagentsChangedAsync(Deserialize(notification, HostProtocolJsonContext.Default.RemoteSubagentChange)),
-                (NotificationsProtocol.NotificationNotifyChanged, { } push) => push.NotifyChangedAsync(Deserialize(notification, NotificationsProtocolJsonContext.Default.RemoteNotificationChange)),
-                _ => Task.CompletedTask,
-            };
+            => notification.Method is HostProtocol.NotificationPendingChanged
+                or HostProtocol.NotificationSessionsChanged
+                or HostProtocol.NotificationSubagentsChanged
+                or NotificationsProtocol.NotificationNotifyChanged
+                ? NotifyAsync(notification.Method, notification.Params)
+                : Task.CompletedTask;
 
-        private static T Deserialize<T>(HostNotification notification, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> info)
-            => notification.Params is { } payload
-                ? System.Text.Json.JsonSerializer.Deserialize(payload, info)
-                    ?? throw new IOException($"empty {notification.Method} notification payload")
-                : throw new IOException($"empty {notification.Method} notification payload");
+        /** 服务端所有推送都是通知: 主动等待 RPC 应答会让每条事件多付一个网络往返。 */
+        private Task NotifyAsync(string method, params object?[] arguments)
+            => _link is { } link ? link.Channel.NotifyAsync(method, arguments) : Task.CompletedTask;
 
         private async Task PumpPtyAsync(string subscriptionId, IAsyncEnumerable<RemotePtyOutput> output, CancellationToken cancellationToken)
         {
             try
             {
                 await foreach (var item in output.WithCancellation(cancellationToken).ConfigureAwait(false))
-                    if (_push is { } push)
-                        await push.PtyOutputAsync(new RemotePtyFrame(subscriptionId, item), cancellationToken).ConfigureAwait(false);
+                    await NotifyAsync(PtyProtocol.NotificationPtyOutput, new RemotePtyFrame(subscriptionId, item)).ConfigureAwait(false);
             }
-            catch (Exception error) when (error is OperationCanceledException or IOException or ObjectDisposedException)
+            catch (Exception error) when (error is OperationCanceledException or IOException or ObjectDisposedException or ConnectionLostException)
             {
             }
         }
@@ -638,10 +629,9 @@ public sealed class RemoteHostServer(
             try
             {
                 await foreach (var item in events.WithCancellation(cancellationToken).ConfigureAwait(false))
-                    if (_push is { } push)
-                        await push.EventAsync(new RemoteEventFrame(subscriptionId, item), cancellationToken).ConfigureAwait(false);
+                    await NotifyAsync(HostProtocol.NotificationEvent, new RemoteEventFrame(subscriptionId, item)).ConfigureAwait(false);
             }
-            catch (Exception error) when (error is OperationCanceledException or IOException or ObjectDisposedException)
+            catch (Exception error) when (error is OperationCanceledException or IOException or ObjectDisposedException or ConnectionLostException)
             {
             }
         }

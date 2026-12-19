@@ -103,7 +103,9 @@ public sealed record RemoteLogChunk(
     string ContentHash,
     string? ApprovalPolicy = null,
     /** 走二进制通道时字节不在这条消息里: 客户端按这个名字接受通道并读到流末。 */
-    string? ChannelName = null);
+    string? ChannelName = null,
+    /** 通道上实际要发送的字节数(未知/旧宿主为 0): 接收端据此把通道流控窗口设成一次传输的大小。 */
+    int ByteCount = 0);
 
 
 /** 远端发起的审批/问答: 需本地决策, 用 RequestId 回填。 */

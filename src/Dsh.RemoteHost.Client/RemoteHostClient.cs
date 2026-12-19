@@ -290,15 +290,15 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
         // 字节不走 JSON 文本: 请求只带通道名, 宿主在同名通道上把字节推过来。
         var name = $"chunk-{Guid.NewGuid():N}";
         var chunk = await _rpc.GetSessionLogChunkAsync(new RemoteLogChunkRequest(sessionId, fromByte, maxBytes, name), cancellationToken).ConfigureAwait(false);
-        var bytes = await ReadChannelAsync(name, cancellationToken).ConfigureAwait(false);
+        var bytes = await ReadChannelAsync(name, chunk.ByteCount, cancellationToken).ConfigureAwait(false);
         return chunk with { Bytes = bytes };
     }
 
     /** 读到通道写端结束为止: 走 PipeReader 的读循环, 不拿 AsStream() 包一层(它会把"暂时没数据"读成流末)。 */
-    private async Task<byte[]> ReadChannelAsync(string name, CancellationToken cancellationToken)
+    private async Task<byte[]> ReadChannelAsync(string name, int byteCount, CancellationToken cancellationToken)
     {
-        using var channel = await _link!.AcceptDataChannelAsync(name, cancellationToken).ConfigureAwait(false);
-        using var buffer = new MemoryStream();
+        using var channel = await _link!.AcceptDataChannelAsync(name, cancellationToken, byteCount).ConfigureAwait(false);
+        using var buffer = new MemoryStream(byteCount > 0 ? byteCount : 0);
         while (true)
         {
             var result = await channel.Input.ReadAsync(cancellationToken).ConfigureAwait(false);
