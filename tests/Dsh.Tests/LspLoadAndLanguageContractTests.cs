@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Dsh.Boot;
 using Dsh.Lsp;
 using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Client;
@@ -9,6 +10,29 @@ namespace Dsh.Tests;
 /** 加载期等待与语言族开关: 进度等待不靠轮询, 外部分析器的堆栈不会塞进 metadata.missing。 */
 public sealed class LspLoadAndLanguageContractTests
 {
+    /** 容量上限的键必须在 settings.yaml 模板里可配置, 改值后要经 LspLimits.From 生效。 */
+    [Fact]
+    public void SettingsTemplate_ExposesLspCapacityLimits()
+    {
+        var plugins = PluginSettingsSection.ParseDocument(File.ReadAllText(SettingsTemplate.DefaultPath));
+        var parameters = plugins["@deepseek-ai/dsh-lsp"].Parameters;
+        Assert.True(parameters.ContainsKey("max_live_workspaces"));
+        Assert.True(parameters.ContainsKey("max_live_sessions"));
+
+        var defaults = LspLimits.From(parameters);
+        Assert.Equal(Convert.ToInt32(parameters["max_live_workspaces"]), defaults.MaxLiveWorkspaces);
+        Assert.Equal(Convert.ToInt32(parameters["max_live_sessions"]), defaults.MaxLiveSessions);
+
+        var configured = new Dictionary<string, object?>(parameters, StringComparer.Ordinal)
+        {
+            ["max_live_workspaces"] = 7L,
+            ["max_live_sessions"] = 9,
+        };
+        var limits = LspLimits.From(configured);
+        Assert.Equal(7, limits.MaxLiveWorkspaces);
+        Assert.Equal(9, limits.MaxLiveSessions);
+    }
+
     [Fact]
     public void Limits_ReadCapacityFromPluginSettingsAndFallBackWhenInvalid()
     {

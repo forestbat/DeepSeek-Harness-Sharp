@@ -51,6 +51,11 @@ internal static class LspCapabilitiesTool
             ["ready"] = pending is null,
             ["pending"] = pending,
             ["pendingProjects"] = workspace.PendingProjectsFor(language),
+            ["limits"] = new JsonObject
+            {
+                ["maxLiveWorkspaces"] = session.Limits.MaxLiveWorkspaces,
+                ["maxLiveSessions"] = session.Limits.MaxLiveSessions,
+            },
             ["server"] = capabilities is null
                 ? null
                 : new JsonObject

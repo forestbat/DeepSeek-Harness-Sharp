@@ -51,6 +51,9 @@ internal sealed class LspToolSession : IDisposable
     public static string LanguageOf(string path)
         => LanguageCatalog.FindByPath(path)?.Id ?? "unknown";
 
+    /** 当前装配的容量上限: 来自 settings.yaml 的插件参数, capabilities 把它报给调用方。 */
+    public LspLimits Limits => _limits;
+
     /** 当前对外暴露的工具名: 由 surface 注入, 免得 capabilities 再拼一份清单。 */
     public Func<IReadOnlyList<string>>? ToolNames { get; set; }
 
