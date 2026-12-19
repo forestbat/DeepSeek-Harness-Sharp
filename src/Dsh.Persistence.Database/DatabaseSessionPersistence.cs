@@ -327,6 +327,46 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
         return events;
     }
 
+    /**
+     * 只扫正文事件(全文索引专用): 帧照常解压, 但只解正文记录 —— 打包的 chunk 行只看前缀就跳过,
+     * 正文当场解成待索引的行(不留下事件对象与明文切片)。解压缓冲由扫描器复用, 扫几 GB 也不出多少垃圾。
+     */
+    public SessionTextScan? ScanTextEvents(SessionId id, long fromSeq, long? toSeqExclusive = null,
+        CancellationToken cancellationToken = default)
+    {
+        var row = ReadRow(id);
+        if (row is null)
+        {
+            lock (_gate)
+            {
+                if (_pending.ContainsKey(id))
+                    return new SessionTextScan([], 0);
+            }
+            throw new SessionPersistenceNotFoundException(id);
+        }
+        var total = row.DurabilitySeq;
+        var from = Math.Clamp(fromSeq, 0, total);
+        var to = Math.Clamp(toSeqExclusive ?? total, from, total);
+        var entries = new List<SessionTextEntry>();
+        if (to > from)
+        {
+            var scanner = new SessionTextScanner();
+            using var lease = Store.RentReader();
+            lease.Connection.Query(
+                "SELECT bytes FROM frame WHERE session_id = ?1 AND first_seq >= " +
+                "(SELECT COALESCE(MAX(first_seq), 0) FROM frame WHERE session_id = ?1 AND first_seq <= ?3) " +
+                "AND first_seq < ?2 ORDER BY first_seq",
+                statement =>
+                {
+                    statement.BindText(1, id.Value);
+                    statement.BindInt(2, to);
+                    statement.BindInt(3, from);
+                },
+                statement => scanner.Scan(statement.BytesSpan(0), from, to, entries, cancellationToken));
+        }
+        return new SessionTextScan(entries, total);
+    }
+
     public void Rename(SessionId id, string title)
     {
         ArgumentNullException.ThrowIfNull(title);

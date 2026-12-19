@@ -912,6 +912,12 @@ plugins:
 #     key:
 # @deepseek-ai/dsh-ptc:
 #   debug_batching: false
+# 会话检索
+# @deepseek-ai/dsh-session-query:
+#   单次检索默认返回的命中条数
+#   defaultLimit: 20
+#   调用方最多可请求的命中条数
+#   maxLimit: 100
 # 技能加载
 # @deepseek-ai/dsh-skill:
 #   技能提供方名称

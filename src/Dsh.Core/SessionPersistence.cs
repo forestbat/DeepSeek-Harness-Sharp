@@ -18,6 +18,15 @@ public sealed record SessionPersistenceSnapshot
     public long InheritedEventCount { get; init; }
 }
 
+/** 一条进全文索引的正文: 事件序号、类型与已经拼好的正文文本。 */
+public sealed record SessionTextEntry(long Seq, string Type, string Text);
+
+/**
+ * 一份日志里"带正文的事件"的扫描结果(全文索引专用): 只含消息与工具结果, 流式 chunk 不进。
+ * TotalEvents 是日志里的事件总条数(含被跳过的那些), 索引用它记住"已经扫到哪一条"。
+ */
+public sealed record SessionTextScan(IReadOnlyList<SessionTextEntry> Entries, long TotalEvents);
+
 /**
  * 发号凭证的读侧: 会话在**创建事件之前**向它要一个序号, 事件一起床就带最终号。
  *
@@ -120,6 +129,16 @@ public interface ISessionPersistence
      * (还在写盘批量里的尾巴)或后端没有帧视图时返回 null: 那一小段由调用方整段交出。
      */
     long? SnapshotPageEnd(SessionId id, long fromEvent) => null;
+
+    /**
+     * 只扫带正文的事件(全文索引专用): 返回 [fromSeq, toSeqExclusive) 里的正文行与日志里的事件总条数。
+     *
+     * 流式 chunk 占一份日志的九成以上, 为正文把整份日志解成事件要多花几十秒; 这里只看记录前缀,
+     * 非正文记录整条跳过, 正文当场解成待索引的行(不留下事件对象与明文切片)。
+     * 不支持快速路径的后端返回 null, 调用方退回 Open + Read。
+     */
+    SessionTextScan? ScanTextEvents(SessionId id, long fromSeq, long? toSeqExclusive = null,
+        CancellationToken cancellationToken = default) => null;
 
     /**
      * 这份会话的日志帧是不是还按写盘预算切着(不是"一事件一帧"的老写法)。

@@ -70,6 +70,9 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
     /** in-history 路由下单次追加进历史的段文本上限; 超过就重发整份 prompt 重建基线。 */
     private const int MaxInlinePromptUpdateChars = 16000;
 
+    /** 按停之后留给在途工具自己收尾的时间: 理会取消信号的工具(杀进程、撤请求)都在这之内返回。 */
+    private static readonly TimeSpan CancelGrace = TimeSpan.FromMilliseconds(500);
+
     public AgentLoopAgent(
         Context loopCtx,
         SessionId id,
@@ -1149,9 +1152,26 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
         }
 
         await FillPool();
+        // 按停之后先给在途工具一段收尾宽限: 理会 signal 的工具(杀进程、撤请求)会在这之内自己返回, 仍按原路结算。
+        // 宽限过完还不返回的(同步检索、卡死的 IO)就不再等 —— 否则回合被吊到工具自己跑完,
+        // 用户按停后紧接着发的那条消息只能一直停在队列里显示"已排队"。
+        using var abandon = new CancellationTokenSource();
+        using var cancelRegistration = signal.Register(() =>
+        {
+            try { abandon.CancelAfter(CancelGrace); }
+            catch (ObjectDisposedException) { }
+        });
         while (inFlight.Count > 0)
         {
-            var settled = await Task.WhenAny(inFlight.Values);
+            Task<int> settled;
+            try
+            {
+                settled = await Task.WhenAny(inFlight.Values).WaitAsync(abandon.Token);
+            }
+            catch (OperationCanceledException) when (abandon.IsCancellationRequested)
+            {
+                break;
+            }
             var settledIndex = await settled;
             inFlight.Remove(settledIndex);
             if (schedulerFailure is not null)
@@ -1162,6 +1182,9 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
 
         if (signal.IsCancellationRequested)
         {
+            // 宽限过完还在跑的那几条按放弃记账: 它们迟到的结果与通知不再进这一回合。
+            for (var index = committed; index < started; index++)
+                AppendToolResult(turn, step, group[index], ToolRuntime.AbortedResult(), callSeqs[index]!.Value);
             for (var index = started; index < group.Count; index++)
                 AppendSkippedToolCall(turn, step, group[index]);
             return (group.Count, true, concluded);
