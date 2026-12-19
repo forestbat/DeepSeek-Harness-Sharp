@@ -71,6 +71,36 @@ public sealed class DatabaseSessionLogChunkTests : IDisposable
     }
 
     [Fact]
+    public void WindowPage_UsesTheCoveringFrameAsTheBlock()
+    {
+        var root = NewRoot();
+        var header = NewHeader();
+        var session = BuildSession(header, 4_600);
+        var events = session.SnapshotEvents();
+        using var persistence = new DatabaseSessionPersistence(Path.Combine(root, "sessions.db"), warn: _ => { });
+        using (var handle = persistence.Create(header))
+        {
+            handle.Append([.. events.Take(4_500)]);
+            handle.Flush();
+            handle.Append([.. events.Skip(4_500)]);
+            handle.Flush();
+        }
+        var frames = persistence.TryReadLogFrames(header.Id)!.ReadFrames(0, int.MaxValue).ToList();
+        Assert.True(frames.Count >= 2);
+        var window = persistence.TryOpenWindow(header.Id);
+        Assert.NotNull(window);
+        var block = window.Value.ReadPage!(frames[0].FirstSeq);
+        Assert.Equal(frames[0].EventCount, block.Count);
+        Assert.Equal(Enumerable.Range(0, frames[0].EventCount).Select(index => (long)index), block.Select(item => item.Seq));
+
+        var secondFrom = frames[1].FirstSeq;
+        var second = window.Value.ReadPage!(secondFrom);
+        Assert.Equal(frames[1].EventCount, second.Count);
+        Assert.Equal(secondFrom, second[0].Seq);
+        Assert.Equal(frames[1].FirstSeq + frames[1].EventCount - 1, second[^1].Seq);
+    }
+
+    [Fact]
     public void LogChunk_ExtendsCachedOffsetsAfterAppend()
     {
         var root = NewRoot();

@@ -214,14 +214,37 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
     public long StoredEventCount(SessionId id) => ReadRow(id)?.DurabilitySeq ?? 0;
 
     /**
-     * 窗口前缀的一页条数: 按事件条数分页, 不按帧 —— 库里的帧可能很小(逐次落盘各一帧),
-     * 一帧一页会把折叠变成几千次 SQL 往返, 十几万条的会话打开就要几十秒。
+     * 从 fromSeq 起交出覆盖它的那一帧的事件(从 fromSeq 到帧尾): 会话前缀按日志自己的帧分块。
+     *
+     * 页边界由存储结构给出, 不另设"多少条一页"的阈值; 与 JSONL 后端的 `ReadFrameAt` 同一口径。
+     * 帧是解压与校验的最小单位, 解压一帧只付一帧的成本。
      */
-    private const int WindowPageEvents = 4096;
-
-    /** 从 fromSeq 起交出一页(至多 WindowPageEvents 条)事件: 会话的前缀页按事件区间取。 */
     private IReadOnlyList<SessionEvent> ReadFramesFrom(SessionId id, long fromSeq)
-        => ReadEvents(id, fromSeq, WindowPageEvents);
+    {
+        if (fromSeq < 0)
+            return [];
+        (long FirstSeq, int EventCount, byte[] Bytes)? frame = null;
+        using (var lease = Store.RentReader())
+        {
+            lease.Connection.Query(
+                "SELECT first_seq, event_count, bytes FROM frame WHERE session_id = ?1 AND first_seq <= ?2 " +
+                "ORDER BY first_seq DESC LIMIT 1",
+                statement =>
+                {
+                    statement.BindText(1, id.Value);
+                    statement.BindInt(2, fromSeq);
+                },
+                statement => frame = (statement.Int(0), checked((int)statement.Int(1)), statement.Bytes(2) ?? []));
+        }
+        if (frame is not { } found)
+            return [];
+        var end = found.FirstSeq + found.EventCount;
+        if (fromSeq < found.FirstSeq || fromSeq >= end)
+            return [];
+        var count = checked((int)(end - fromSeq));
+        var decoded = SessionLogFrameCodec.DecodeFrame(found.Bytes, fromSeq, count);
+        return decoded;
+    }
     internal IReadOnlyList<SessionEvent> ReadEvents(SessionId id, long offset, long? length)
     {
         var row = ReadRow(id);
@@ -346,7 +369,7 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
      * 窗口化打开: 常驻的就是**最后一帧**。
      *
      * 帧是这里最小的可解/可校验单位, 也是"读不出来"的最小单位 —— 所以常驻多少不由"几千条"这种策略数决定,
-     * 而由日志自己的分段决定。前缀的其余部分走 `ReadFramesFrom`, 一次一页(按事件条数, 不按帧)。
+     * 而由日志自己的分段决定。前缀的其余部分走 `ReadFramesFrom`, 一次一帧(块)。
      */
     public SessionWindow? TryOpenWindow(SessionId id)
     {
