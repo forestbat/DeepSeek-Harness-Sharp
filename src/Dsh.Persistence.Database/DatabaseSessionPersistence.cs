@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Globalization;
 using Dsh.Core;
 using Dsh.Llm;
 
@@ -30,6 +32,8 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
     private readonly Dictionary<SessionId, PendingSession> _pending = [];
     private readonly Dictionary<SessionId, DatabaseSessionHandle> _writers = [];
     private readonly HashSet<DatabaseSessionHandle> _handles = [];
+    /** 每个会话"帧序号 → 日志字节区间"的索引: 帧只追加, 建一次后随提交增量延长。 */
+    private readonly ConcurrentDictionary<SessionId, FrameOffsetIndex> _byteIndexes = new();
     private EventStore? _store;
     private int _pendingCounter;
     private bool _disposed;
@@ -109,6 +113,8 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
     internal void Commit(CommitBatch batch)
     {
         Store.Commit(batch);
+        if (batch.Frames.Count > 0 && _byteIndexes.TryGetValue(batch.SessionId, out var index))
+            index.Append(batch.StartByte, batch.Frames);
         // 首次落库之后会话就不再是"内存待写"了: 不摘掉这一项, 之后再 Open(Write) 会一直判成"已被占用"。
         if (batch.Init is not null)
         {
@@ -328,6 +334,7 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
                 connection.Execute("DELETE FROM surface_fold WHERE session_id = ?1", statement => statement.BindText(1, id.Value));
                 connection.Execute("DELETE FROM log WHERE session_id = ?1", statement => statement.BindText(1, id.Value));
             });
+            _byteIndexes.TryRemove(id, out _);
         }
         finally
         {
@@ -486,73 +493,189 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
                 throw;
             }
         });
+        _byteIndexes.TryRemove(id, out _);
         return true;
     }
 
     /**
-     * 库里按**字节区间**取帧: 库不存帧的字节偏移, 所以先用帧长算出各帧的起点, 再只把命中的那几帧读出来。
+     * 库里按**字节区间**取帧: 帧的字节偏移按会话缓存, 查一段只需要定位首尾两帧再按序号区间读 blob。
      *
-     * 帧表按写盘批一行一帧(粗帧), 行数与条目都是"少而大", 算一遍偏移是几百到几万行的事;
-     * 命中的帧只取一次 blob, 不解压、不整体搬库。
+     * 帧只追加, 缓存随提交延长, 其余改帧路径(删除、导入、重切、接尾巴)显式作废;
+     * 命中帧仍只取一次 blob, 不解压、不整体搬库。
      */
     private IEnumerable<SessionLogFrames.ByteFrame> CoveringBytes(SessionId id, long fromByte, int maxBytes)
     {
-        var offsets = new List<(long FirstSeq, int EventCount, long Start, long End)>();
+        var row = ReadRow(id);
+        if (row is null || row.FrameBytes <= 0 || fromByte < 0 || fromByte >= row.FrameBytes)
+            yield break;
+        var index = GetByteIndex(id, row.FrameBytes);
+        if (index.Find(fromByte, maxBytes) is not { } range)
+            yield break;
+        var frames = new List<(long FirstSeq, int EventCount, byte[] Bytes)>();
         using (var lease = Store.RentReader())
         {
             lease.Connection.Query(
-                "SELECT first_seq, event_count, length(bytes) FROM frame WHERE session_id = ?1 ORDER BY first_seq",
-                statement => statement.BindText(1, id.Value),
+                "SELECT first_seq, event_count, bytes FROM frame WHERE session_id = ?1 AND first_seq >= ?2 AND first_seq <= ?3 ORDER BY first_seq",
                 statement =>
                 {
-                    var start = offsets.Count == 0 ? 0 : offsets[^1].End;
-                    var length = statement.Int(2);
-                    offsets.Add((statement.Int(0), checked((int)statement.Int(1)), start, start + length));
-                });
+                    statement.BindText(1, id.Value);
+                    statement.BindInt(2, range.FirstSeq);
+                    statement.BindInt(3, range.LastSeq);
+                },
+                statement => frames.Add((statement.Int(0), checked((int)statement.Int(1)), statement.Bytes(2) ?? [])));
         }
-        if (offsets.Count == 0)
-            yield break;
-        // 起点回流到覆盖 fromByte 的那一帧: 帧边界只落在行边界上, 从帧中间开始的一段解不出完整记录。
-        var first = 0;
-        for (var slot = 0; slot < offsets.Count; slot += 1)
+        var start = range.Start;
+        foreach (var (firstSeq, eventCount, bytes) in frames)
         {
-            if (offsets[slot].Start > fromByte)
-                break;
-            first = slot;
-        }
-        var wanted = new List<(long FirstSeq, int EventCount)>();
-        // 与文件后端同一条判据: 要覆盖到 fromByte + maxBytes, 而不是"读够 maxBytes 字节"(起点会回流到帧起点)。
-        var until = maxBytes > 0 ? fromByte + maxBytes : long.MaxValue;
-        for (var slot = first; slot < offsets.Count; slot += 1)
-        {
-            wanted.Add((offsets[slot].FirstSeq, offsets[slot].EventCount));
-            if (offsets[slot].End >= until)
-                break;
-        }
-        var start = offsets[first].Start;
-        foreach (var (firstSeq, bytes) in ReadFramesBySeq(id, wanted))
-        {
-            yield return new SessionLogFrames.ByteFrame(start, start + bytes.Length, firstSeq,
-                wanted.First(frame => frame.FirstSeq == firstSeq).EventCount, bytes);
+            yield return new SessionLogFrames.ByteFrame(start, start + bytes.Length, firstSeq, eventCount, bytes);
             start += bytes.Length;
         }
     }
 
-    /** 按首序号把这几帧的字节读出来(保持给定顺序)。 */
-    private List<(long FirstSeq, byte[] Bytes)> ReadFramesBySeq(SessionId id, IReadOnlyList<(long FirstSeq, int EventCount)> frames)
+    private FrameOffsetIndex GetByteIndex(SessionId id, long frameBytes)
     {
-        var found = new Dictionary<long, byte[]>();
+        if (_byteIndexes.TryGetValue(id, out var cached) && cached.TotalBytes == frameBytes)
+            return cached;
+        var built = BuildByteIndex(id, frameBytes);
+        _byteIndexes[id] = built;
+        return built;
+    }
+
+    private FrameOffsetIndex BuildByteIndex(SessionId id, long frameBytes)
+    {
+        string? packed = null;
+        using (var lease = Store.RentReader())
+        {
+            // 单行 group_concat 避开逐行 C ABI 回调: 十万帧的会话逐行扫要两秒, 单行返回只要几百毫秒。
+            lease.Connection.Query(
+                "SELECT group_concat(first_seq || ',' || event_count || ',' || size, ';') " +
+                "FROM (SELECT first_seq, event_count, length(bytes) AS size FROM frame " +
+                "WHERE session_id = ?1 ORDER BY first_seq)",
+                statement => statement.BindText(1, id.Value),
+                statement => packed = statement.Text(0));
+        }
+        var index = FrameOffsetIndex.Parse(packed);
+        if (index.TotalBytes == frameBytes)
+            return index;
+        return BuildByteIndexByRows(id);
+    }
+
+    private FrameOffsetIndex BuildByteIndexByRows(SessionId id)
+    {
+        var index = new FrameOffsetIndex();
         using var lease = Store.RentReader();
         lease.Connection.Query(
-            "SELECT first_seq, bytes FROM frame WHERE session_id = ?1 AND first_seq >= ?2 AND first_seq <= ?3 ORDER BY first_seq",
-            statement =>
+            "SELECT first_seq, event_count, length(bytes) FROM frame WHERE session_id = ?1 ORDER BY first_seq",
+            statement => statement.BindText(1, id.Value),
+            statement => index.Add(statement.Int(0), checked((int)statement.Int(1)), statement.Int(2)));
+        return index;
+    }
+
+    private readonly record struct FrameOffset(long FirstSeq, int EventCount, long Start, long End);
+
+    private sealed class FrameOffsetIndex
+    {
+        private readonly Lock _gate = new();
+        private readonly List<FrameOffset> _frames = [];
+        private long _totalBytes;
+
+        public long TotalBytes
+        {
+            get
             {
-                statement.BindText(1, id.Value);
-                statement.BindInt(2, frames[0].FirstSeq);
-                statement.BindInt(3, frames[^1].FirstSeq);
-            },
-            statement => found[statement.Int(0)] = statement.Bytes(1) ?? []);
-        return [.. frames.Where(frame => found.ContainsKey(frame.FirstSeq)).Select(frame => (frame.FirstSeq, found[frame.FirstSeq]))];
+                lock (_gate)
+                    return _totalBytes;
+            }
+        }
+
+        public void Add(long firstSeq, int eventCount, long bytes)
+        {
+            lock (_gate)
+            {
+                var end = _totalBytes + bytes;
+                _frames.Add(new FrameOffset(firstSeq, eventCount, _totalBytes, end));
+                _totalBytes = end;
+            }
+        }
+
+        public void Append(long startByte, IReadOnlyList<EncodedFrame> frames)
+        {
+            lock (_gate)
+            {
+                var end = startByte;
+                foreach (var frame in frames)
+                    end += frame.Content.Length;
+                if (startByte < _totalBytes)
+                {
+                    if (end == _totalBytes)
+                        return;
+                    _frames.Clear();
+                    _totalBytes = 0;
+                    return;
+                }
+                if (startByte != _totalBytes)
+                {
+                    _frames.Clear();
+                    _totalBytes = 0;
+                    return;
+                }
+                var offset = _totalBytes;
+                foreach (var frame in frames)
+                {
+                    var next = offset + frame.Content.Length;
+                    _frames.Add(new FrameOffset(frame.FirstSeq, frame.EventCount, offset, next));
+                    offset = next;
+                }
+                _totalBytes = offset;
+            }
+        }
+
+        public (long FirstSeq, long LastSeq, long Start)? Find(long fromByte, int maxBytes)
+        {
+            lock (_gate)
+            {
+                if (_frames.Count == 0)
+                    return null;
+                var first = _frames.FindIndex(frame => frame.End > fromByte);
+                if (first < 0)
+                    return null;
+                var until = maxBytes > 0 ? fromByte + maxBytes : long.MaxValue;
+                var last = _frames.Count - 1;
+                for (var slot = first; slot < _frames.Count; slot += 1)
+                {
+                    if (_frames[slot].End >= until)
+                    {
+                        last = slot;
+                        break;
+                    }
+                }
+                return (_frames[first].FirstSeq, _frames[last].FirstSeq, _frames[first].Start);
+            }
+        }
+
+        public static FrameOffsetIndex Parse(string? packed)
+        {
+            var index = new FrameOffsetIndex();
+            if (string.IsNullOrEmpty(packed))
+                return index;
+            var span = packed.AsSpan();
+            while (span.Length > 0)
+            {
+                var separator = span.IndexOf(';');
+                var item = separator < 0 ? span : span[..separator];
+                span = separator < 0 ? [] : span[(separator + 1)..];
+                if (item.IsEmpty)
+                    continue;
+                var firstComma = item.IndexOf(',');
+                var rest = item[(firstComma + 1)..];
+                var secondComma = rest.IndexOf(',');
+                var firstSeq = long.Parse(item[..firstComma], CultureInfo.InvariantCulture);
+                var eventCount = int.Parse(rest[..secondComma], CultureInfo.InvariantCulture);
+                var size = long.Parse(rest[(secondComma + 1)..], CultureInfo.InvariantCulture);
+                index.Add(firstSeq, eventCount, size);
+            }
+            return index;
+        }
     }
 
     /** 库里按事件区间取帧: 帧边界只落在行边界上, 所以交出的是"覆盖该区间的整帧"。 */
