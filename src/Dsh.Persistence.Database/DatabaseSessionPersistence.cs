@@ -297,9 +297,10 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
             return events;
         }
         var rows = new List<(long FirstSeq, int EventCount, byte[] Bytes)>();
+        List<SessionEvent>? firstEvents = null;
         using (var lease = Store.RentReader())
         {
-            // 按帧批量解码: 帧之间互不依赖, 老库的微帧页并行解压; 解出的帧事件同时放进弱引用缓存。
+            // 首帧走引擎缓冲零拷贝; 老库一页跨很多微帧时, 其余帧并行解压并进弱引用缓存。
             lease.Connection.Query(
                 "SELECT first_seq, event_count, bytes FROM frame WHERE session_id = ?1 AND first_seq >= " +
                 "(SELECT COALESCE(MAX(first_seq), 0) FROM frame WHERE session_id = ?1 AND first_seq <= ?3) " +
@@ -310,10 +311,31 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
                     statement.BindInt(2, end);
                     statement.BindInt(3, start);
                 },
-                statement => rows.Add((statement.Int(0), checked((int)statement.Int(1)), statement.Bytes(2) ?? [])));
+                statement =>
+                {
+                    var firstSeq = statement.Int(0);
+                    var eventCount = checked((int)statement.Int(1));
+                    if (firstEvents is null && rows.Count == 0)
+                    {
+                        var cache = PayloadCache(id);
+                        firstEvents = cache.Get(firstSeq);
+                        if (firstEvents is null)
+                        {
+                            firstEvents = DecodeFrameEvents(statement.BytesSpan(2), firstSeq, eventCount);
+                            cache.Store(firstSeq, firstEvents);
+                        }
+                        return;
+                    }
+                    rows.Add((firstSeq, eventCount, statement.Bytes(2) ?? []));
+                });
         }
-        foreach (var decoded in DecodeFrameRows(id, rows))
-            SessionRowCodec.AppendInRange(decoded, start, end, events);
+        if (firstEvents is not null)
+            SessionRowCodec.AppendInRange(firstEvents, start, end, events);
+        if (rows.Count > 0)
+        {
+            foreach (var decoded in DecodeFrameRows(id, rows))
+                SessionRowCodec.AppendInRange(decoded, start, end, events);
+        }
         return events;
     }
 

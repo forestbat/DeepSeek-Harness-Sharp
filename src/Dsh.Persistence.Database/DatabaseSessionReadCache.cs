@@ -37,7 +37,7 @@ public sealed partial class DatabaseSessionPersistence
     private FramePayloadCache PayloadCache(SessionId id)
         => _framePayloads.GetOrAdd(id, static _ => new FramePayloadCache());
 
-    private SessionEvent[] FrameEvents(SessionId id, long firstSeq, int eventCount, byte[] bytes)
+    private IReadOnlyList<SessionEvent> FrameEvents(SessionId id, long firstSeq, int eventCount, byte[] bytes)
     {
         var cache = PayloadCache(id);
         if (cache.Get(firstSeq) is { } cached)
@@ -47,14 +47,14 @@ public sealed partial class DatabaseSessionPersistence
         return decoded;
     }
 
-    private static SessionEvent[] DecodeFrameEvents(ReadOnlySpan<byte> bytes, long firstSeq, int eventCount)
-        => [.. SessionLogFrameCodec.DecodeFrame(bytes, firstSeq, eventCount)];
+    private static List<SessionEvent> DecodeFrameEvents(ReadOnlySpan<byte> bytes, long firstSeq, int eventCount)
+        => SessionLogFrameCodec.DecodeFrame(bytes, firstSeq, eventCount);
 
-    private SessionEvent[][] DecodeFrameRows(SessionId id,
+    private List<SessionEvent>[] DecodeFrameRows(SessionId id,
         IReadOnlyList<(long FirstSeq, int EventCount, byte[] Bytes)> rows)
     {
         var cache = PayloadCache(id);
-        var decoded = new SessionEvent[]?[rows.Count];
+        var decoded = new List<SessionEvent>?[rows.Count];
         for (var index = 0; index < rows.Count; index += 1)
             decoded[index] = cache.Get(rows[index].FirstSeq);
         var missing = 0;
@@ -103,11 +103,11 @@ public sealed partial class DatabaseSessionPersistence
     private sealed class FramePayloadCache
     {
         private readonly Lock _gate = new();
-        private readonly Dictionary<long, WeakReference<SessionEvent[]>> _blocks = [];
+        private readonly Dictionary<long, WeakReference<List<SessionEvent>>> _blocks = [];
         private long _pinnedSeq = long.MinValue;
-        private SessionEvent[]? _pinned;
+        private List<SessionEvent>? _pinned;
 
-        public SessionEvent[]? Get(long firstSeq)
+        public List<SessionEvent>? Get(long firstSeq)
         {
             lock (_gate)
             {
@@ -122,11 +122,11 @@ public sealed partial class DatabaseSessionPersistence
             }
         }
 
-        public void Store(long firstSeq, SessionEvent[] events)
+        public void Store(long firstSeq, List<SessionEvent> events)
         {
             lock (_gate)
             {
-                _blocks[firstSeq] = new WeakReference<SessionEvent[]>(events);
+                _blocks[firstSeq] = new WeakReference<List<SessionEvent>>(events);
                 _pinnedSeq = firstSeq;
                 _pinned = events;
             }
