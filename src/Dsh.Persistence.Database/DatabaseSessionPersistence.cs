@@ -976,7 +976,8 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
     }
 
     private LogRow ToRow(TursoStatement statement)
-        => ToRow(statement, SessionId.Create(statement.Text(0)));
+        => ToRow(statement, SessionId.Create(statement.Text(0)
+            ?? throw new SessionPersistenceCorruptionException("the session row has no session id")));
 
     private SessionPersistenceSnapshot ToSnapshot(TursoStatement statement)
     {
