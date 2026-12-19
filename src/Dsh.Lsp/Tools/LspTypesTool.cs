@@ -42,12 +42,18 @@ internal static class LspTypesTool
     {
         var path = call.Resolve(args, "path");
         var (workspace, _) = session.Resolve(args, call);
+        // 先起会话并拿到快照: 冷启动时还没有 progress 可等, 先等就会立刻返回 ready=false。
+        var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
         var waitMs = Math.Max(0, LspToolSupport.Int(args, "wait_ms", 0));
-        if (waitMs > 0)
-            await workspace.WaitForPendingAsync(path, TimeSpan.FromMilliseconds(waitMs), call.Signal).ConfigureAwait(false);
-        var snapshot = waitMs > 0
-            ? await workspace.RefreshSnapshotAsync(path, call.Signal).ConfigureAwait(false)
-            : await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
+        var deadline = Environment.TickCount64 + waitMs;
+        while (waitMs > 0 && Environment.TickCount64 < deadline)
+        {
+            await workspace.WaitForPendingAsync(path, LspToolSupport.Remaining(deadline), call.Signal).ConfigureAwait(false);
+            snapshot = await workspace.RefreshSnapshotAsync(path, call.Signal).ConfigureAwait(false);
+            // 刚打开文件时 progress 可能还没到; 刷新快照这一轮往返之后已能看到 pending, 继续等余下的预算。
+            if (workspace.PendingWork(path) is null)
+                break;
+        }
         var range = LspToolSupport.Window(args, snapshot.Document);
         // 点了位置就只抽那一个节点的类型: 整文件抽取在 93 个项目的方案上会把一次调用拖成几十秒。
         var types = range is { } window

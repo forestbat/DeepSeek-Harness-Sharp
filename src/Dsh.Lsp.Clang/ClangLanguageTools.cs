@@ -71,7 +71,7 @@ public sealed class ClangLanguageTools(
         return new JsonObject
         {
             ["languageId"] = languageId,
-            ["metadata"] = Metadata(members is null || members.Count == 0, members is null
+            ["metadata"] = Metadata(members is null, members is null
                 ? "the position names no record"
                 : members.Count == 0 ? "the record at this position declares no members" : null),
             ["type"] = expression is null ? null : LspTypeRenderer.Expression(expression),
@@ -94,7 +94,7 @@ public sealed class ClangLanguageTools(
         return new JsonObject
         {
             ["languageId"] = languageId,
-            ["metadata"] = Metadata(expression is null, "no type at this position"),
+            ["metadata"] = Metadata(expression is null, expression is null ? "no type at this position" : null),
             ["kind"] = node.Kind,
             ["type"] = expression is null ? null : LspTypeRenderer.Expression(expression),
             ["qualType"] = node.Type,
@@ -154,7 +154,7 @@ public sealed class ClangLanguageTools(
         return new JsonObject
         {
             ["languageId"] = languageId,
-            ["metadata"] = Metadata(declarations.Count == 0, "clang reported no declarations for this file"),
+            ["metadata"] = Metadata(false, declarations.Count == 0 ? "clang reported no declarations for this file" : null),
             ["declarations"] = declarations.Count == 0
                 ? null
                 : new JsonArray(declarations.Select(declaration => (JsonNode?)new JsonObject
@@ -184,7 +184,7 @@ public sealed class ClangLanguageTools(
     }
 
     private JsonObject Metadata(bool partial, string? missing)
-        => LspToolSupport.Metadata(analyzer.Name, partial, partial ? analyzer.LastError ?? missing : null);
+        => LspToolSupport.Metadata(analyzer.Name, partial, partial && analyzer.LastError is { } error ? error : missing);
 
     private JsonObject Unavailable(string? reason)
         => new()

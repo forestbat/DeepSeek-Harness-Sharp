@@ -40,16 +40,31 @@ public sealed class LspCoordinateContractTests
     }
 
     [Fact]
-    public void Anchor_WithoutCharacter_LandsOnTheFirstNameOfThatLine()
+    public void Anchor_WithoutCharacter_SkipsModifiersAndLandsOnTheDeclaredName()
     {
         var document = LspDocument.Create("file:///sample.cs", "csharp", Sample);
 
         var position = LspToolSupport.Anchor(Args(new { line = 5 }), document);
 
         Assert.Equal(4, position.Line);
-        // 第 5 行是 "    public int Count { get; init; }": 第一个名字从第 5 列开始, 第 1 列是缩进。
-        Assert.Equal(4, position.Character);
+        // 第 5 行是 "    public int Count { get; init; }": 修饰符 public 与类型名 int 都不是被声明的名字。
+        Assert.Equal(15, position.Character);
         Assert.True(LspToolSupport.OnName(document, position));
+    }
+
+    /** 声明行的第一个标识符通常是修饰符或声明关键字: 缺省列号要落到真正被声明的名字上。 */
+    [Theory]
+    [InlineData("public sealed class Widget", "Widget")]
+    [InlineData("public final class JsonObject", "JsonObject")]
+    [InlineData("type Command struct {", "Command")]
+    [InlineData("export interface ZodType<", "ZodType")]
+    public void Anchor_SkipsDeclarationKeywordsAndLandsOnTheDeclaredName(string line, string name)
+    {
+        var document = LspDocument.Create("file:///sample.cs", "csharp", line);
+
+        var position = LspToolSupport.Anchor(Args(new { line = 1 }), document);
+
+        Assert.Equal(line.IndexOf(name, StringComparison.Ordinal), position.Character);
     }
 
     [Fact]

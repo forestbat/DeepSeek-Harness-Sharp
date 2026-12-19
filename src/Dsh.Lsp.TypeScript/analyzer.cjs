@@ -66,45 +66,81 @@ function symbolOf(checker, node) {
   return symbol || null;
 }
 
-function describeType(ts, checker, type, atNode, declared) {
+/** 类型拼写: 递归类型会让 NoTruncation 的打印无限展开打到 JS 栈上限, 失败时退回默认截断。 */
+function typeText(ts, checker, type, atNode) {
+  try {
+    return checker.typeToString(type, atNode, ts.TypeFormatFlags.NoTruncation);
+  } catch (error) {
+    return checker.typeToString(type, atNode);
+  }
+}
+
+function signatureText(ts, checker, signature, atNode) {
+  try {
+    return checker.signatureToString(signature, atNode, ts.TypeFormatFlags.NoTruncation);
+  } catch (error) {
+    return checker.signatureToString(signature, atNode);
+  }
+}
+
+/** 下一层类型: 展开层数减一, 环检测沿用同一条路径。 */
+function childState(state) {
+  return { remaining: state.remaining - 1, visiting: state.visiting };
+}
+
+function describeType(ts, checker, type, atNode, declared, state) {
   const flags = type.flags;
-  const display = checker.typeToString(type, atNode, ts.TypeFormatFlags.NoTruncation);
+  const display = typeText(ts, checker, type, atNode);
   const result = { display, kind: 'Unknown', declared: Boolean(declared), inferred: !declared, nullable: false };
   const nullish = (candidate) => (candidate.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void)) !== 0;
+  const deeper = state.remaining > 0;
 
   if (flags & ts.TypeFlags.Union) {
     const parts = type.types || [];
     result.kind = 'Union';
     result.nullable = parts.some(nullish);
-    result.elements = parts.filter((part) => !nullish(part)).map((part) => describeType(ts, checker, part, atNode, declared));
+    if (deeper) {
+      result.elements = parts
+        .filter((part) => !nullish(part))
+        .map((part) => describeType(ts, checker, part, atNode, declared, childState(state)));
+    }
     return result;
   }
   if (flags & ts.TypeFlags.Intersection) {
     result.kind = 'Intersection';
-    result.elements = (type.types || []).map((part) => describeType(ts, checker, part, atNode, declared));
+    if (deeper) {
+      result.elements = (type.types || []).map((part) => describeType(ts, checker, part, atNode, declared, childState(state)));
+    }
     return result;
   }
   if (checker.isTupleType && checker.isTupleType(type)) {
     result.kind = 'Tuple';
-    result.elements = (type.typeArguments || []).map((part) => describeType(ts, checker, part, atNode, declared));
+    if (deeper) {
+      result.elements = (type.typeArguments || []).map((part) => describeType(ts, checker, part, atNode, declared, childState(state)));
+    }
     return result;
   }
   if (checker.isArrayType && checker.isArrayType(type)) {
     result.kind = 'Array';
     const element = (type.typeArguments || [])[0];
-    result.element = element ? describeType(ts, checker, element, atNode, declared) : null;
+    result.element = deeper && element
+      ? describeType(ts, checker, element, atNode, declared, childState(state))
+      : null;
     return result;
   }
   const signatures = type.getCallSignatures ? type.getCallSignatures() : [];
   if (signatures.length > 0) {
     result.kind = 'Function';
+    if (!deeper) return result;
     result.parameters = signatures[0].getParameters().map((parameter) => {
       const declaration = parameter.valueDeclaration || (parameter.declarations && parameter.declarations[0]);
       const parameterType = declaration ? checker.getTypeOfSymbolAtLocation(parameter, declaration) : null;
-      return parameterType ? describeType(ts, checker, parameterType, atNode, true) : null;
+      return parameterType ? describeType(ts, checker, parameterType, atNode, true, childState(state)) : null;
     }).filter(Boolean);
     const returnType = signatures[0].getReturnType();
-    result.returnType = returnType ? describeType(ts, checker, returnType, atNode, false) : null;
+    result.returnType = returnType
+      ? describeType(ts, checker, returnType, atNode, false, childState(state))
+      : null;
     return result;
   }
 
@@ -121,23 +157,32 @@ function describeType(ts, checker, type, atNode, declared) {
   const typeArguments = type.aliasTypeArguments || type.typeArguments || [];
   result.kind = typeArguments.length > 0 ? 'Generic' : 'Named';
   result.name = symbol ? symbol.getName() : display;
-  if (typeArguments.length > 0) {
-    result.arguments = typeArguments.map((argument) => describeType(ts, checker, argument, atNode, declared));
+  if (!deeper) return result;
+  const key = typeof type.id === 'number' ? type.id : type;
+  if (state.visiting.has(key)) return result;
+  state.visiting.add(key);
+  try {
+    if (typeArguments.length > 0) {
+      result.arguments = typeArguments.map((argument) =>
+        describeType(ts, checker, argument, atNode, declared, childState(state)));
+    }
+    const properties = checker.getPropertiesOfType ? checker.getPropertiesOfType(type) : [];
+    if (properties.length > 0) {
+      result.members = properties.slice(0, 200).map((property) => {
+        const declaration = property.valueDeclaration || (property.declarations && property.declarations[0]);
+        const propertyType = declaration ? checker.getTypeOfSymbolAtLocation(property, declaration) : null;
+        return {
+          name: property.getName(),
+          kind: symbolKind(ts, property),
+          optional: (property.getFlags() & 16777216) !== 0, /* ts.SymbolFlags.Optional */
+          type: propertyType ? describeType(ts, checker, propertyType, atNode, true, childState(state)) : null,
+        };
+      });
+    }
+    return result;
+  } finally {
+    state.visiting.delete(key);
   }
-  const properties = checker.getPropertiesOfType ? checker.getPropertiesOfType(type) : [];
-  if (properties.length > 0) {
-    result.members = properties.slice(0, 200).map((property) => {
-      const declaration = property.valueDeclaration || (property.declarations && property.declarations[0]);
-      const propertyType = declaration ? checker.getTypeOfSymbolAtLocation(property, declaration) : null;
-      return {
-        name: property.getName(),
-        kind: symbolKind(ts, property),
-        optional: (property.getFlags() & 16777216) !== 0, /* ts.SymbolFlags.Optional */
-        type: propertyType ? describeType(ts, checker, propertyType, atNode, true) : null,
-      };
-    });
-  }
-  return result;
 }
 
 function symbolKind(ts, symbol) {
@@ -156,7 +201,7 @@ function symbolKind(ts, symbol) {
   return declaration ? (ts.SyntaxKind[declaration.kind] || 'Unknown') : 'Unknown';
 }
 
-function analyzeType(ts, checker, sourceFile, position) {
+function analyzeType(ts, checker, sourceFile, position, depth) {
   const node = nodeAt(sourceFile, position);
   if (!node) return null;
   const symbol = symbolOf(checker, node);
@@ -165,7 +210,9 @@ function analyzeType(ts, checker, sourceFile, position) {
     ? checker.getTypeOfSymbolAtLocation(symbol, declaration)
     : checker.getTypeAtLocation(node);
   if (!type) return null;
-  const result = describeType(ts, checker, type, node.parent || node, Boolean(declaration));
+  const levels = depth > 0 ? depth : 1;
+  const result = describeType(ts, checker, type, node.parent || node, Boolean(declaration),
+    { remaining: levels, visiting: new Set() });
 
   const signatures = [];
   if (symbol && symbol.declarations) {
@@ -177,16 +224,14 @@ function analyzeType(ts, checker, sourceFile, position) {
       const signature = checker.getSignatureFromDeclaration(candidate);
       if (!signature) continue;
       signatures.push({
-        signature: checker.signatureToString(signature, candidate, ts.TypeFormatFlags.NoTruncation),
+        signature: signatureText(ts, checker, signature, candidate),
         parameters: signature.getParameters().map((parameter) => ({
           name: parameter.getName(),
           optional: (parameter.getFlags() & 16777216) !== 0,
-          type: checker.typeToString(
-            checker.getTypeOfSymbolAtLocation(parameter, parameter.valueDeclaration || candidate),
-            candidate,
-            ts.TypeFormatFlags.NoTruncation),
+          type: typeText(ts, checker,
+            checker.getTypeOfSymbolAtLocation(parameter, parameter.valueDeclaration || candidate), candidate),
         })),
-        returnType: checker.typeToString(signature.getReturnType(), candidate, ts.TypeFormatFlags.NoTruncation),
+        returnType: typeText(ts, checker, signature.getReturnType(), candidate),
       });
     }
   }
@@ -472,7 +517,7 @@ function main() {
   const position = sourceFile.getPositionOfLineAndCharacter(request.line | 0, request.character | 0);
 
   let result = null;
-  if (request.kind === 'type') result = analyzeType(ts, checker, sourceFile, position);
+  if (request.kind === 'type') result = analyzeType(ts, checker, sourceFile, position, request.depth | 0);
   else if (request.kind === 'narrowing') result = analyzeNarrowing(ts, checker, sourceFile, position);
   else if (request.kind === 'declarations') result = collectDeclarations(ts, sourceFile);
   else if (request.kind === 'references') result = findReferences(ts, program, checker, sourceFile, position);

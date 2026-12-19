@@ -31,9 +31,8 @@ public sealed class LspWorkspace : IAsyncDisposable
     private readonly ConcurrentDictionary<string, Lazy<Task<IReadOnlyList<SymbolEdge>>>> _symbolReferences = new(StringComparer.Ordinal);
     private int _disposed;
 
-    /** 等服务器把进行中的工作做完: 上限只防卡死, 轮询间隔只为早一点返回。 */
+    /** 等服务器把进行中的工作做完: 上限只防卡死。 */
     private static readonly TimeSpan IdleWaitBudget = TimeSpan.FromSeconds(20);
-    private static readonly TimeSpan IdlePollInterval = TimeSpan.FromMilliseconds(100);
 
     public LspWorkspace(
         string rootPath,
@@ -1117,9 +1116,14 @@ public sealed class LspWorkspace : IAsyncDisposable
 
     private static async Task WaitWhileWorkingAsync(LspClientSession session, TimeSpan budget, CancellationToken cancellationToken)
     {
-        var deadline = Environment.TickCount64 + (long)budget.TotalMilliseconds;
-        while (session.Progress.IsWorking && Environment.TickCount64 < deadline)
-            await Task.Delay(IdlePollInterval, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await session.Progress.WaitForIdleAsync(cancellationToken).WaitAsync(budget, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            // 预算到了就照实说还在加载, 由调用方把 pending 报出去。
+        }
     }
 
     public async Task OpenFileAsync(string path, CancellationToken cancellationToken = default)

@@ -53,8 +53,8 @@ import java.util.Locale;
 import java.util.Map;
 
 public final class Analyzer {
-    /** 成员的类型再展开几层: 无界的成员递归会在 java.lang.Object 上无限展开。 */
-    private static final int MaxDepth = 2;
+    /** 成员类型展开的层数: 由请求给, 缺省 1 = 只列该类型自己的成员, 成员类型只给名字。 */
+    private int memberDepth = 1;
 
     public static void main(String[] args) {
         String output;
@@ -88,6 +88,8 @@ public final class Analyzer {
         String kind = (String) request.get("kind");
         int line = Json.intOf(request.get("line"));
         int character = Json.intOf(request.get("character"));
+        int depth = Json.intOf(request.get("depth"));
+        memberDepth = depth <= 0 ? 1 : depth;
 
         Path path = Path.of(file).toAbsolutePath();
         if (!Files.exists(path)) {
@@ -234,7 +236,7 @@ public final class Analyzer {
             }
         }
         if (mirror == null) {
-            throw new IllegalStateException("no type at " + line + ":" + character);
+            throw new IllegalStateException("no type at line " + (line + 1) + " character " + (character + 1));
         }
         Map<String, Object> described = describe(mirror, declared, 0);
         described.put("erasure", types.erasure(mirror).toString());
@@ -356,7 +358,7 @@ public final class Analyzer {
                     }
                     value.put("arguments", described);
                 }
-                List<Object> members = depth < MaxDepth ? members(declaredType, depth) : List.of();
+                List<Object> members = depth < memberDepth ? members(declaredType, depth) : List.of();
                 if (!members.isEmpty()) {
                     value.put("members", members);
                 }

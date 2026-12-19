@@ -107,6 +107,7 @@ internal static class LspOutlineTool
         {
             metadata["truncated"] = true;
             metadata["partial"] = true;
+            metadata["missing"] ??= LspToolSupport.TruncatedReason;
         }
         return new JsonObject
         {

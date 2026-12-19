@@ -74,7 +74,7 @@ public sealed class SwiftLanguageTools(LanguageInfoProfile profile, SwiftAnalyze
         return new JsonObject
         {
             ["languageId"] = profile.LanguageId,
-            ["metadata"] = Metadata(members is null || members.Count == 0, members is null
+            ["metadata"] = Metadata(members is null, members is null
                 ? "the position is not inside a Swift type declaration"
                 : members.Count == 0 ? "the type at this position declares no members" : null),
             ["type"] = expression is null ? null : LspTypeRenderer.Expression(expression),
@@ -97,7 +97,7 @@ public sealed class SwiftLanguageTools(LanguageInfoProfile profile, SwiftAnalyze
         return new JsonObject
         {
             ["languageId"] = profile.LanguageId,
-            ["metadata"] = Metadata(expression is null, "no type at this position"),
+            ["metadata"] = Metadata(expression is null, expression is null ? "no type at this position" : null),
             ["kind"] = node.Kind,
             ["type"] = expression is null ? null : LspTypeRenderer.Expression(expression),
             ["interfaceType"] = node.InterfaceType,
@@ -118,7 +118,7 @@ public sealed class SwiftLanguageTools(LanguageInfoProfile profile, SwiftAnalyze
         return new JsonObject
         {
             ["languageId"] = profile.LanguageId,
-            ["metadata"] = Metadata(declarations.Count == 0, "swiftc reported no declarations for this file"),
+            ["metadata"] = Metadata(false, declarations.Count == 0 ? "swiftc reported no declarations for this file" : null),
             ["declarations"] = declarations.Count == 0
                 ? null
                 : new JsonArray(declarations.Select(declaration => (JsonNode?)new JsonObject
@@ -148,7 +148,7 @@ public sealed class SwiftLanguageTools(LanguageInfoProfile profile, SwiftAnalyze
     }
 
     private JsonObject Metadata(bool partial, string? missing)
-        => LspToolSupport.Metadata(analyzer.Name, partial, partial ? analyzer.LastError ?? missing : null);
+        => LspToolSupport.Metadata(analyzer.Name, partial, partial && analyzer.LastError is { } error ? error : missing);
 
     private JsonObject Unavailable(string? reason)
         => new()

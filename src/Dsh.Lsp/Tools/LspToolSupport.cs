@@ -171,18 +171,44 @@ public static class LspToolSupport
     private static string Clip(string text)
         => text.Length <= 120 ? text : string.Concat(text.AsSpan(0, 120), "…");
 
+    /** 声明行开头的修饰符、声明关键字与基元类型名不是被声明的符号名: 缺省列号跳过它们, 落到真正的名字上。 */
+    private static readonly HashSet<string> LeadingKeywords = new(StringComparer.Ordinal)
+    {
+        "public", "private", "protected", "internal", "file", "static", "readonly", "sealed", "abstract",
+        "virtual", "override", "partial", "async", "unsafe", "extern", "new", "const", "volatile", "required",
+        "final", "native", "synchronized", "transient", "default", "strictfp", "export", "declare",
+        "namespace", "module", "package", "import", "using", "from", "open", "pub", "class", "struct",
+        "interface", "enum", "record", "type", "trait", "impl", "func", "function", "fn", "def", "let", "var",
+        "val", "mut", "ref", "out", "template", "typename", "typedef", "union", "return",
+        "int", "long", "short", "char", "byte", "bool", "boolean", "float", "double", "decimal", "string",
+        "void", "object", "dynamic", "any", "number", "bigint", "undefined", "usize", "isize", "rune", "uint",
+        "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "f32", "f64",
+    };
+
     private static int FirstNameColumn(LspDocument document, int line)
     {
         if (line < 0 || line >= document.LineCount)
             return 1;
         var text = LineText(document, line);
-        for (var index = 0; index < text.Length; index++)
+        var first = 0;
+        var index = 0;
+        while (index < text.Length)
         {
-            if (IsNameCharacter(text[index]))
-                return index + 1;
+            if (!IsNameCharacter(text[index]))
+            {
+                index++;
+                continue;
+            }
+            var start = index;
+            while (index < text.Length && IsNameCharacter(text[index]))
+                index++;
+            if (first == 0)
+                first = start + 1;
+            if (!LeadingKeywords.Contains(text[start..index]))
+                return start + 1;
         }
 
-        return 1;
+        return first == 0 ? 1 : first;
     }
 
     private static bool IsNameCharacter(char character)
@@ -243,6 +269,10 @@ public static class LspToolSupport
 
     public static JsonArray Locations(IReadOnlyList<LspLocation> locations)
         => new(locations.Select(location => (JsonNode?)Location(location)).ToArray());
+
+    /** 给 wait_ms 的等待预算算剩余时间: 循环等待时用它把同一份预算分给几段 progress。 */
+    public static TimeSpan Remaining(long deadline)
+        => TimeSpan.FromMilliseconds(Math.Max(0, deadline - Environment.TickCount64));
 
     /** 大结果统一按 limit 截断并给出 more/next, 调用方不必各自实现翻页。 */
     public static (IReadOnlyList<T> Page, bool More) Page<T>(IReadOnlyList<T> items, int limit, int offset)

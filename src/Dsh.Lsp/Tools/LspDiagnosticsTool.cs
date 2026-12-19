@@ -41,13 +41,19 @@ internal static class LspDiagnosticsTool
     {
         var path = call.Resolve(args, "path");
         var (workspace, _) = session.Resolve(args, call);
+        // 先起会话并拿到快照: 冷启动时还没有 progress 可等, 先等就会立刻返回 ready=false。
+        var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
         var waitMs = Math.Max(0, LspToolSupport.Int(args, "wait_ms", 0));
-        if (waitMs > 0)
-            await workspace.WaitForPendingAsync(path, TimeSpan.FromMilliseconds(waitMs), call.Signal).ConfigureAwait(false);
-        // 等过之后再取快照: 缓存按文档版本失效, 重新加载项目后诊断结果会变。
-        var snapshot = waitMs > 0
-            ? await workspace.RefreshSnapshotAsync(path, call.Signal).ConfigureAwait(false)
-            : await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
+        var deadline = Environment.TickCount64 + waitMs;
+        while (waitMs > 0 && Environment.TickCount64 < deadline)
+        {
+            await workspace.WaitForPendingAsync(path, LspToolSupport.Remaining(deadline), call.Signal).ConfigureAwait(false);
+            // 等过之后再取一次快照: 服务器加载完成后诊断结果会变。
+            snapshot = await workspace.RefreshSnapshotAsync(path, call.Signal).ConfigureAwait(false);
+            // 刚打开文件时 progress 可能还没到; 刷新快照这一轮往返之后已能看到 pending, 继续等余下的预算。
+            if (workspace.PendingWork(path) is null)
+                break;
+        }
         var pending = workspace.PendingWork(path);
         var server = await workspace.GetDiagnosticsAsync(path, call.Signal).ConfigureAwait(false);
         var window = LspToolSupport.Window(args, snapshot.Document);
@@ -59,18 +65,16 @@ internal static class LspDiagnosticsTool
         var validation = snapshot.Validation.Issues
             .Where(issue => window is not { } range || issue.Range is { } issueRange && range.Overlaps(issueRange))
             .ToArray();
+        var empty = diagnostics.Length == 0 && validation.Length == 0;
         return new JsonObject
         {
             ["document"] = LspOutlineTool.Document(snapshot),
             ["ready"] = pending is null,
             ["pending"] = pending,
-            ["metadata"] = LspToolSupport.Metadata(
-                "lsp+validation",
-                pending,
-                false,
-                pending is null && diagnostics.Length == 0 && validation.Length == 0
-                    ? "no diagnostics reported for this range"
-                    : null),
+            // 加载完的空诊断是完整答案(partial=false); 仍在加载时才是 pending, 两种状态不混在一起。
+            ["metadata"] = pending is null
+                ? LspToolSupport.Metadata("lsp+validation", partial: false, missing: empty ? "no diagnostics reported for this range" : null)
+                : LspToolSupport.Metadata("lsp+validation", pending, truncated: false),
             ["source"] = new JsonObject
             {
                 ["server"] = diagnostics.Length,

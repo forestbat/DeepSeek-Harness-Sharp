@@ -13,6 +13,7 @@ public sealed class LspProgressTracker
 {
     private readonly object _gate = new();
     private readonly HashSet<string> _tokens = new(StringComparer.Ordinal);
+    private TaskCompletionSource _idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public bool IsWorking
     {
@@ -26,18 +27,32 @@ public sealed class LspProgressTracker
     /** 最近一次 begin/report 的标题或说明; 没有进行中的工作时为 null。 */
     public string? Detail { get; private set; }
 
+    /** 等手头这段工作结束: 最后一段 progress 结束的同一刻完成, 不靠定时轮询。 */
+    public Task WaitForIdleAsync(CancellationToken cancellationToken)
+    {
+        Task wait;
+        lock (_gate)
+            wait = _tokens.Count == 0 ? Task.CompletedTask : _idle.Task;
+        return wait.WaitAsync(cancellationToken);
+    }
+
     public void Apply(JsonElement? parameters)
     {
         var value = LspJson.Property(parameters, "value");
         var token = TokenKey(LspJson.Property(parameters, "token"));
         var kind = LspJson.String(value, "kind");
+        TaskCompletionSource? idle = null;
         lock (_gate)
         {
             switch (kind)
             {
                 case "begin":
                     if (token is not null)
+                    {
+                        if (_tokens.Count == 0)
+                            _idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                         _tokens.Add(token);
+                    }
                     Detail = LspJson.String(value, "title") ?? LspJson.String(value, "message") ?? Detail;
                     break;
                 case "report":
@@ -47,10 +62,14 @@ public sealed class LspProgressTracker
                     if (token is not null)
                         _tokens.Remove(token);
                     if (_tokens.Count == 0)
+                    {
                         Detail = null;
+                        idle = _idle;
+                    }
                     break;
             }
         }
+        idle?.TrySetResult();
     }
 
     private static string? TokenKey(JsonElement? token)
