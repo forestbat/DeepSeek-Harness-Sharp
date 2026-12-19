@@ -411,7 +411,7 @@ public sealed record RemotePtyAttachRequest(string PtyId, string SubscriptionId)
 
 public readonly record struct RemotePtyFrame(string SubscriptionId, RemotePtyOutput Output);
 
-/** 起 PTY: Cwd/Title 为空时取远端工作区目录与命令行; 尺寸为空时用 daemon 默认值。 */
+/** 起 PTY: Cwd/Title 为空时取远端工作区目录与命令行; 尺寸为空时用 daemon 默认值; Unlisted 为临时命令 PTY, 不登记为会话。 */
 public sealed record RemotePtyStartRequest(
     string FileName,
     IReadOnlyList<string> Arguments,
@@ -419,7 +419,8 @@ public sealed record RemotePtyStartRequest(
     int? Columns = null,
     int? Rows = null,
     string? Title = null,
-    IReadOnlyDictionary<string, string>? Environment = null);
+    IReadOnlyDictionary<string, string>? Environment = null,
+    bool Unlisted = false);
 
 public sealed record RemotePtyResize(string PtyId, int Columns, int Rows);
 

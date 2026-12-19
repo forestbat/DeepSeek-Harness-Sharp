@@ -478,7 +478,7 @@ public sealed class FleetSessionTools : IDisposable
         try
         {
             pty = await connected.Client.Pty
-                .StartPtyAsync(new RemotePtyStartRequest(shell, [], directory, Columns: 200, Rows: 50, Title: "machine_cli"), context.Signal)
+                .StartPtyAsync(new RemotePtyStartRequest(shell, [], directory, Columns: 200, Rows: 50, Title: "machine_cli", Unlisted: true), context.Signal)
                 .ConfigureAwait(false);
         }
         catch (Exception error) when (error is not OperationCanceledException)
