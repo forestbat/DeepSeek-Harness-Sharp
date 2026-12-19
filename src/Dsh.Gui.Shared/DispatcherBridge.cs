@@ -40,7 +40,6 @@ public sealed class DispatcherBridge<T>(Action<IReadOnlyList<T>> drain)
     private void Drain()
     {
         var clock = Stopwatch.StartNew();
-        var yielding = false;
         try
         {
             while (true)
@@ -49,7 +48,11 @@ public sealed class DispatcherBridge<T>(Action<IReadOnlyList<T>> drain)
                 lock (_gate)
                 {
                     if (_pending.Count == 0)
+                    {
+                        // 排空与放开投递权必须在同一把锁里: 先看到空表再放开之间到达的事件会看到 _scheduled 仍为真而不投递, 从此丢掉。
+                        _scheduled = false;
                         return;
+                    }
                     batch = TakeLocked();
                 }
                 var started = clock.Elapsed;
@@ -61,21 +64,21 @@ public sealed class DispatcherBridge<T>(Action<IReadOnlyList<T>> drain)
                 lock (_gate)
                 {
                     if (_pending.Count == 0)
+                    {
+                        _scheduled = false;
                         return;
+                    }
                     Dispatcher.UIThread.Post(Drain, DispatcherPriority.Background);
-                    yielding = true;
                 }
                 return;
             }
         }
-        finally
+        catch
         {
-            // 让出时投递权留在下一次 Drain 手里; 排空或抛出才放开, 否则后续事件再也进不来。
-            if (!yielding)
-            {
-                lock (_gate)
-                    _scheduled = false;
-            }
+            // 抛出不代表排空: 放开投递权, 下一个事件会重新投递。
+            lock (_gate)
+                _scheduled = false;
+            throw;
         }
     }
 
