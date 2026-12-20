@@ -26,4 +26,20 @@ public sealed class GuiThreadAffinityTests
             .ToList();
         Assert.Empty(offenders);
     }
+
+    /**
+     * GUI 视图的静态字段不得构建 Geometry。
+     * StreamGeometry.Parse 要取 IPlatformRenderInterface, 而 GuiRunner 在 Avalonia 平台启动之前就写 MainWindow.OwnsProcess, 这会触发 MainWindow 的类型初始化, 静态字段里有 Geometry 就在启动瞬间抛 TypeInitializationException 崩掉。
+     * 图标一律写进 Themes/Icons.axaml, 按资源键取。
+     */
+    [Fact]
+    public void ViewStaticFields_DoNotBuildGeometry()
+    {
+        var offenders = typeof(Dsh.Gui.Views.MainWindow).Assembly.GetTypes()
+            .SelectMany(type => type.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic))
+            .Where(field => typeof(Geometry).IsAssignableFrom(field.FieldType))
+            .Select(field => $"{field.DeclaringType!.Name}.{field.Name}")
+            .ToList();
+        Assert.Empty(offenders);
+    }
 }
