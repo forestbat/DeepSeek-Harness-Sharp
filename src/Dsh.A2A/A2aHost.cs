@@ -138,6 +138,14 @@ public sealed class A2aHost : IDisposable
         }
     }
 
+    private readonly record struct IntakeResult(
+        JsonRpcRequest? Rpc = null,
+        bool ServeAgentCard = false,
+        HttpStatus? FailureStatus = null,
+        string? FailureMessage = null,
+        string? ExtraHeaders = null,
+        bool ParseError = false);
+
     private async Task HandleClientAsync(TcpClient client, Stream stream)
     {
         using (client)
@@ -149,62 +157,17 @@ public sealed class A2aHost : IDisposable
                     await TryFailAsync(stream, ServiceUnavailable, "too many concurrent requests").ConfigureAwait(false);
                     return;
                 }
-                JsonRpcRequest? rpc;
+                IntakeResult outcome;
                 try
                 {
-                    var head = await ReadHeadWithTimeoutAsync(stream).ConfigureAwait(false);
-                    if (head is null)
-                        return;
-                    // Preserve host routing so a loopback socket cannot accept a DNS-rebound browser origin.
-                    var host = head.Header("Host");
-                    if (_host is not ("+" or "*") && !string.Equals(host, _authority, StringComparison.OrdinalIgnoreCase)
-                        && !(_listener.LocalEndpoint is IPEndPoint { Port: 80 } && string.Equals(host, _host, StringComparison.OrdinalIgnoreCase)))
-                    {
-                        await HttpResponse.WriteTextAsync(stream, HttpStatus.Forbidden, "unexpected Host header", _stop.Token).ConfigureAwait(false);
-                        return;
-                    }
-                    if (!IsAuthorized(head))
-                    {
-                        await HttpResponse.WriteAsync(stream, HttpStatus.Unauthorized, ReadOnlyMemory<byte>.Empty,
-                            HttpResponse.PlainText, "WWW-Authenticate: Bearer\r\n", _stop.Token).ConfigureAwait(false);
-                        return;
-                    }
-                    if (head.Method == "GET")
-                    {
-                        if (head.Path.EndsWith(CardPath, StringComparison.OrdinalIgnoreCase))
-                            await WriteJsonAsync(stream, _card!).ConfigureAwait(false);
-                        else
-                            await HttpResponse.WriteTextAsync(stream, HttpStatus.NotFound, "", _stop.Token).ConfigureAwait(false);
-                        return;
-                    }
-                    if (head.Method != "POST" || head.Path.EndsWith(CardPath, StringComparison.OrdinalIgnoreCase))
-                    {
-                        await HttpResponse.WriteTextAsync(stream, HttpStatus.MethodNotAllowed, "", _stop.Token).ConfigureAwait(false);
-                        return;
-                    }
-                    var body = await ReadBodyWithTimeoutAsync(stream, head).ConfigureAwait(false);
-                    if (body is null)
-                        return;
-                    try
-                    {
-                        rpc = JsonSerializer.Deserialize<JsonRpcRequest>(body, Json);
-                    }
-                    catch (JsonException)
-                    {
-                        await WriteJsonAsync(stream, JsonRpcResponse.ParseErrorResponse(default)).ConfigureAwait(false);
-                        return;
-                    }
-                    if (rpc is null)
-                    {
-                        await WriteJsonAsync(stream, JsonRpcResponse.ParseErrorResponse(default)).ConfigureAwait(false);
-                        return;
-                    }
+                    outcome = await ReadIntakeAsync(stream).ConfigureAwait(false);
                 }
                 finally
                 {
+                    // Release intake before writing any response so a client reading 408/error never races the slot.
                     ReleaseIntakeGate();
                 }
-                await DispatchAsync(stream, rpc, _stop.Token).ConfigureAwait(false);
+                await WriteIntakeOutcomeOrDispatchAsync(stream, outcome).ConfigureAwait(false);
             }
             catch (HttpBodyTooLargeException error)
             {
@@ -230,34 +193,111 @@ public sealed class A2aHost : IDisposable
         }
     }
 
-    private async Task<HttpRequestHead?> ReadHeadWithTimeoutAsync(Stream stream)
+    private async Task<IntakeResult> ReadIntakeAsync(Stream stream)
+    {
+        var (head, headTimedOut) = await ReadHeadWithTimeoutAsync(stream).ConfigureAwait(false);
+        if (headTimedOut)
+            return new IntakeResult(FailureStatus: RequestTimeout, FailureMessage: "request head timed out");
+        if (head is null)
+            return default;
+        if (ValidateRequestHead(head) is { } earlyOutcome)
+            return earlyOutcome;
+        var (body, bodyTimedOut) = await ReadBodyWithTimeoutAsync(stream, head).ConfigureAwait(false);
+        if (bodyTimedOut)
+            return new IntakeResult(FailureStatus: RequestTimeout, FailureMessage: "request body timed out");
+        if (body is null)
+            return default;
+        return DeserializeRpcOrParseError(body);
+    }
+
+    private IntakeResult? ValidateRequestHead(HttpRequestHead head)
+    {
+        // Preserve host routing so a loopback socket cannot accept a DNS-rebound browser origin.
+        var host = head.Header("Host");
+        if (_host is not ("+" or "*") && !string.Equals(host, _authority, StringComparison.OrdinalIgnoreCase)
+            && !(_listener.LocalEndpoint is IPEndPoint { Port: 80 } && string.Equals(host, _host, StringComparison.OrdinalIgnoreCase)))
+        {
+            return new IntakeResult(FailureStatus: HttpStatus.Forbidden, FailureMessage: "unexpected Host header");
+        }
+        if (!IsAuthorized(head))
+            return new IntakeResult(FailureStatus: HttpStatus.Unauthorized, FailureMessage: "", ExtraHeaders: "WWW-Authenticate: Bearer\r\n");
+        if (head.Method == "GET")
+        {
+            return head.Path.EndsWith(CardPath, StringComparison.OrdinalIgnoreCase)
+                ? new IntakeResult(ServeAgentCard: true)
+                : new IntakeResult(FailureStatus: HttpStatus.NotFound, FailureMessage: "");
+        }
+        if (head.Method != "POST" || head.Path.EndsWith(CardPath, StringComparison.OrdinalIgnoreCase))
+            return new IntakeResult(FailureStatus: HttpStatus.MethodNotAllowed, FailureMessage: "");
+        return null;
+    }
+
+    private static IntakeResult DeserializeRpcOrParseError(byte[] body)
+    {
+        try
+        {
+            var rpc = JsonSerializer.Deserialize<JsonRpcRequest>(body, Json);
+            return rpc is null ? new IntakeResult(ParseError: true) : new IntakeResult(Rpc: rpc);
+        }
+        catch (JsonException)
+        {
+            return new IntakeResult(ParseError: true);
+        }
+    }
+
+    private async Task WriteIntakeOutcomeOrDispatchAsync(Stream stream, IntakeResult outcome)
+    {
+        if (outcome.FailureStatus is { } failureStatus)
+        {
+            if (outcome.ExtraHeaders is { } headers)
+                await HttpResponse.WriteAsync(stream, failureStatus, ReadOnlyMemory<byte>.Empty, HttpResponse.PlainText, headers, _stop.Token).ConfigureAwait(false);
+            else if (failureStatus.Code == RequestTimeout.Code)
+                await TryFailAsync(stream, failureStatus, outcome.FailureMessage ?? "").ConfigureAwait(false);
+            else
+                await HttpResponse.WriteTextAsync(stream, failureStatus, outcome.FailureMessage ?? "", _stop.Token).ConfigureAwait(false);
+            return;
+        }
+        if (outcome.ServeAgentCard)
+        {
+            await WriteJsonAsync(stream, _card!).ConfigureAwait(false);
+            return;
+        }
+        if (outcome.ParseError)
+        {
+            await WriteJsonAsync(stream, JsonRpcResponse.ParseErrorResponse(default)).ConfigureAwait(false);
+            return;
+        }
+        if (outcome.Rpc is { } rpc)
+            await DispatchAsync(stream, rpc, _stop.Token).ConfigureAwait(false);
+    }
+
+    private async Task<(HttpRequestHead? Head, bool TimedOut)> ReadHeadWithTimeoutAsync(Stream stream)
     {
         using var headCts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
         headCts.CancelAfter(_options.RequestHeadTimeout);
         try
         {
-            return await HttpRequestReader.ReadHeadAsync(stream, headCts.Token).ConfigureAwait(false);
+            return (await HttpRequestReader.ReadHeadAsync(stream, headCts.Token).ConfigureAwait(false), false);
         }
         catch (OperationCanceledException) when (headCts.IsCancellationRequested && !_stop.IsCancellationRequested)
         {
-            await TryFailAsync(stream, RequestTimeout, "request head timed out").ConfigureAwait(false);
-            return null;
+            return (null, true);
         }
     }
 
-    private async Task<byte[]?> ReadBodyWithTimeoutAsync(Stream stream, HttpRequestHead head)
+    private async Task<(byte[]? Body, bool TimedOut)> ReadBodyWithTimeoutAsync(Stream stream, HttpRequestHead head)
     {
         using var bodyCts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
         bodyCts.CancelAfter(_options.RequestBodyTimeout);
         try
         {
-            return await HttpRequestReader.ReadBodyAsync(
+            var body = await HttpRequestReader.ReadBodyAsync(
                 stream, head, MaxBodyBytes, allowChunked: true, allowExpectContinue: true, bodyCts.Token).ConfigureAwait(false);
+            return (body, false);
         }
         catch (OperationCanceledException) when (bodyCts.IsCancellationRequested && !_stop.IsCancellationRequested)
         {
-            await TryFailAsync(stream, RequestTimeout, "request body timed out").ConfigureAwait(false);
-            return null;
+            return (null, true);
         }
     }
 
