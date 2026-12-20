@@ -147,11 +147,21 @@ public sealed partial class MeshRoomsViewModel : ObservableObject
             SelectedSpaceId = null;
             _loadedRoomId = null;
             _roomLastSeq = 0;
+            ResetPolicyDefaults();
         }
         finally
         {
             _suppressSelectionLoad = false;
         }
+    }
+
+    private void ResetPolicyDefaults()
+    {
+        var defaults = new RoomPolicy();
+        AllowCollaboratorPrompts = defaults.AllowCollaboratorPrompts;
+        AllowCollaboratorApprovals = defaults.AllowCollaboratorApprovals;
+        AllowObserverRead = defaults.AllowObserverRead;
+        RequireExplicitAgentMention = defaults.RequireExplicitAgentMention;
     }
 
     internal static async Task<List<RoomMessage>> FetchMessagesSinceAsync(
@@ -208,6 +218,7 @@ public sealed partial class MeshRoomsViewModel : ObservableObject
             await _host.RefreshAgentsAndRoomsAsync(mesh, generation, ct, () =>
             {
                 NewRoomName = "";
+                ResetPolicyDefaults();
                 SelectedRoom = Items.FirstOrDefault(room => room.Id == created.Id) ?? created;
                 _host.SetStatus($"已创建房间 {created.Name} ({created.Id.Value})。");
             });

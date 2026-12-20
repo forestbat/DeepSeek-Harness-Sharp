@@ -1,6 +1,5 @@
 using System.Threading.Channels;
 using Dsh.Agent;
-using Dsh.Collab;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.RemoteHost;
@@ -23,6 +22,7 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
     private const int SubscriberQueueCapacity = 16;
 
     private readonly Context _ctx;
+    private readonly Func<string, string?>? _sessionCwdLookup;
     private readonly Lock _subscribersGate = new();
     private readonly List<MeshSubscriber> _subscribers = [];
     private readonly Lock _cacheGate = new();
@@ -33,9 +33,10 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
     private bool _hasAgentCache;
     private IReadOnlyList<AgentProfile> _cachedAgents = [];
 
-    public HarnessRemoteMeshBackend(Context ctx)
+    public HarnessRemoteMeshBackend(Context ctx, Func<string, string?>? sessionCwdLookup = null)
     {
         _ctx = ctx;
+        _sessionCwdLookup = sessionCwdLookup;
         EnsureSubscriptions();
         if (Bus is { } bus)
         {
@@ -57,6 +58,7 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
     private IPersistentAgentManager? Agents => _ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, strict: false);
     private IAgentMessageBus? Bus => _ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, strict: false);
     private ICollaborationRoomService? Rooms => _ctx.Get<ICollaborationRoomService>(ICollaborationRoomService.ServiceName, strict: false);
+    private IHostRoomCatalog? RoomCatalog => _ctx.Get<IHostRoomCatalog>(IHostRoomCatalog.ServiceName, strict: false) ?? Rooms as IHostRoomCatalog;
     private IExternalChannelRouter? Channels => _ctx.Get<IExternalChannelRouter>(IExternalChannelRouter.ServiceName, strict: false);
     private IHostShareRoomSpaceAuthority? SpaceAuthority => _ctx.Get<IHostShareRoomSpaceAuthority>(IHostShareRoomSpaceAuthority.ServiceName, strict: false);
     private HostShareControl? ShareControl => _ctx.GetProp(HostShareControl.PropName) as HostShareControl;
@@ -109,6 +111,8 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         var agents = RequireAgents();
         if (!caller.IsScoped)
             return Task.FromResult(agents.List());
+        if (Rooms is null)
+            return Task.FromResult(ResolveScopedAgentsByPath(agents, caller));
         var visibleAgentIds = VisibleAgentIdsFor(VisibleRoomsFor(caller));
         return Task.FromResult(ResolveAgentProfiles(agents, visibleAgentIds));
     }
@@ -173,8 +177,10 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         }
         if (!caller.IsScoped)
             return RoomRole.Owner;
+        if (Rooms is not { } rooms)
+            return ValidateScopedAgentSendWithoutRooms(request, caller, targetAgentId);
         var matchingRooms = FindAuthorizingRooms(caller, targetAgentId, RoomActions.PromptAgent);
-        var resolvedRole = ResolveBestRole(RequireRooms(), matchingRooms, caller.PrincipalId);
+        var resolvedRole = ResolveBestRole(rooms, matchingRooms, caller.PrincipalId);
         if (resolvedRole is null)
             throw new LocalRpcException($"peer {caller.PrincipalId} is not authorized to prompt agent '{request.AgentId}'") { ErrorCode = RemoteHostServer.Unauthorized };
         if (!string.IsNullOrWhiteSpace(request.TargetSessionId)
@@ -184,6 +190,29 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
             throw new LocalRpcException($"peer {caller.PrincipalId} is not authorized to prompt session '{request.TargetSessionId}'") { ErrorCode = RemoteHostServer.Unauthorized };
         }
         return resolvedRole.Value;
+    }
+
+    private RoomRole ValidateScopedAgentSendWithoutRooms(
+        RemoteMeshSendRequest request,
+        HostMeshCaller caller,
+        AgentId targetAgentId)
+    {
+        if (SpaceAuthority is { } authority
+            && caller.SpaceId is { } spaceId
+            && authority.ResolveSpaceMember(spaceId, caller.PrincipalId) is not { CanControlAgent: true })
+        {
+            throw new LocalRpcException($"peer {caller.PrincipalId} is not authorized to prompt agent '{request.AgentId}'") { ErrorCode = RemoteHostServer.Unauthorized };
+        }
+        var profile = Agents?.GetWithSessions(targetAgentId) ?? Agents?.Get(targetAgentId);
+        if (profile is null || !IsAgentProfileInCallerScope(caller, profile))
+            throw new LocalRpcException($"peer {caller.PrincipalId} is not authorized to prompt agent '{request.AgentId}'") { ErrorCode = RemoteHostServer.Unauthorized };
+        if (!string.IsNullOrWhiteSpace(request.TargetSessionId)
+            && (!IsSessionOwnedByAgent(targetAgentId, profile, request.TargetSessionId)
+                || !IsCallerPathAllowed(caller, ResolveSessionCwd(request.TargetSessionId))))
+        {
+            throw new LocalRpcException($"peer {caller.PrincipalId} is not authorized to prompt session '{request.TargetSessionId}'") { ErrorCode = RemoteHostServer.Unauthorized };
+        }
+        return RoomRole.Collaborator;
     }
 
     public Task<IReadOnlyList<CollaborationRoom>> ListRoomsAsync(HostMeshCaller caller, CancellationToken cancellationToken)
@@ -331,8 +360,10 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
             return false;
         if (area == MeshChangeArea.Snapshot && entityId is not null)
             return string.Equals(caller.SpaceId, entityId, StringComparison.Ordinal);
-        if (area == MeshChangeArea.Rooms && entityId is not null && Rooms is { } rooms)
+        if (area == MeshChangeArea.Rooms)
         {
+            if (Rooms is not { } rooms || entityId is null)
+                return false;
             var room = rooms.GetRoom(RoomId.Create(entityId));
             return MeshAuthorization.IsRoomInSpace(room, caller.SpaceId, caller.IsScoped)
                 && rooms.CanPerform(room!.Id, caller.PrincipalId, RoomActions.Read);
@@ -366,7 +397,13 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         }
         var visibleRooms = VisibleRoomsFor(caller);
         IReadOnlyList<AgentProfile> ResolveScopedAgents()
-            => Agents is { } manager ? ResolveAgentProfiles(manager, VisibleAgentIdsFor(visibleRooms)) : [];
+        {
+            if (Agents is not { } manager)
+                return [];
+            return Rooms is null
+                ? ResolveScopedAgentsByPath(manager, caller)
+                : ResolveAgentProfiles(manager, VisibleAgentIdsFor(visibleRooms));
+        }
         return Task.FromResult(area switch
         {
             MeshChangeArea.Agents => new RemoteMeshSnapshot(Agents: ResolveScopedAgents()),
@@ -410,9 +447,69 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         if (Rooms is not { } rooms)
             return [];
         if (!caller.IsScoped)
-            return rooms is CollaborationRoomService catalog ? catalog.ListAllRooms() : rooms.ListRoomsFor(caller.PrincipalId);
+        {
+            if (RoomCatalog is { } catalog)
+                return catalog.ListAll();
+            _ctx.LoggerFor("mesh").Warn("%s", "Owner room listing skipped because IHostRoomCatalog is unavailable.");
+            return [];
+        }
         return [.. rooms.ListRoomsFor(caller.PrincipalId)
             .Where(room => MeshAuthorization.IsRoomInSpace(room, caller.SpaceId, true))];
+    }
+
+    private IReadOnlyList<AgentProfile> ResolveScopedAgentsByPath(IPersistentAgentManager agents, HostMeshCaller caller)
+        => [.. agents.List().Where(profile => IsAgentProfileInCallerScope(caller, profile))];
+
+    private bool IsAgentProfileInCallerScope(HostMeshCaller caller, AgentProfile profile)
+    {
+        if (!string.IsNullOrWhiteSpace(profile.Cwd))
+            return IsCallerPathAllowed(caller, profile.Cwd);
+        if (profile.ActiveSessionId is { } activeId)
+            return IsCallerPathAllowed(caller, ResolveSessionCwd(activeId.Value));
+        return profile.SessionIds.Any(id => IsCallerPathAllowed(caller, ResolveSessionCwd(id.Value)));
+    }
+
+    private bool IsSessionOwnedByAgent(AgentId targetAgentId, AgentProfile profile, string sessionId)
+    {
+        if (ResolveSessionAgentId(sessionId) is { } owner)
+            return owner == targetAgentId;
+        var sid = SessionId.Create(sessionId);
+        return profile.ActiveSessionId == sid || profile.SessionIds.Contains(sid);
+    }
+
+    private bool IsCallerPathAllowed(HostMeshCaller caller, string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return false;
+        if (caller.IsPathAllowed is { } check)
+        {
+            try
+            {
+                return check(path);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return false;
+            }
+        }
+        if (string.IsNullOrWhiteSpace(caller.SpaceId)
+            || ShareControl?.Store.GetAuthorizedMember(caller.SpaceId, caller.PrincipalId) is not { } member)
+        {
+            return false;
+        }
+        return HostShareGuard.IsWithinExposedRoots(member, HostPathPolicy.Expand(path));
+    }
+
+    private string? ResolveSessionCwd(string sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+            return null;
+        if (_sessionCwdLookup?.Invoke(sessionId) is { Length: > 0 } registeredCwd)
+            return registeredCwd;
+        var sid = SessionId.Create(sessionId);
+        return _ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false)?.Get(sid)?.Session.Header.Cwd
+            ?? _ctx.Get<SessionStore>(SessionStore.ServiceName, false)?.Get(sid)?.Header.Cwd
+            ?? _ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false)?.Stat(sid)?.Header.Cwd;
     }
 
     private List<CollaborationRoom> FindAuthorizingRooms(HostMeshCaller caller, AgentId agentId, string requiredRoomAction)

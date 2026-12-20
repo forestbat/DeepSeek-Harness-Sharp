@@ -39,7 +39,8 @@ public sealed record HostMeshCaller(
     string PrincipalId,
     string? ClientName,
     RoomRole? Role,
-    string? SpaceId = null)
+    string? SpaceId = null,
+    Func<string?, bool>? IsPathAllowed = null)
 {
     public bool IsScoped => SpaceId is not null;
 }

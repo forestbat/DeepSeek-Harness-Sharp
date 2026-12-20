@@ -180,7 +180,9 @@ public sealed class MeshAndGuiRegressionTests
             await using var idleReader = idleMesh.MeshChangesAsync(cts.Token).GetAsyncEnumerator(cts.Token);
             Assert.True(await idleReader.MoveNextAsync());
             Assert.Equal("idle-24", idleReader.Current.EntityId);
-            Assert.Contains(idleReader.Current.Snapshot!.Agents, agent => agent.Name == "idle-24");
+            var idleAgents = idleReader.Current.Snapshot?.Agents;
+            Assert.NotNull(idleAgents);
+            Assert.Contains(idleAgents, agent => agent.Name == "idle-24");
 
             // Slow active reader uses a bounded 16-item DropOldest channel rather than unbounded buffering.
             await using var slowClient = await host.ConnectAsync("mesh-f28-slow", cancellationToken: Ct);
@@ -563,6 +565,12 @@ public sealed class MeshAndGuiRegressionTests
             Assert.False(created.Policy.AllowObserverRead);
             Assert.False(created.Policy.RequireExplicitAgentMention);
 
+            // Creating a room resets the four policy toggles back to RoomPolicy defaults.
+            Assert.True(model.Rooms.AllowCollaboratorPrompts);
+            Assert.False(model.Rooms.AllowCollaboratorApprovals);
+            Assert.True(model.Rooms.AllowObserverRead);
+            Assert.True(model.Rooms.RequireExplicitAgentMention);
+
             var target = new RoomParticipant("peer-1", PrincipalKind.RemoteUser, "Peer", RoomRole.Approver, 1);
             var roomWithPeer = created with { Participants = [target] };
             mesh.Rooms[0] = roomWithPeer;
@@ -573,6 +581,17 @@ public sealed class MeshAndGuiRegressionTests
             await model.Rooms.RemoveParticipantCommand.ExecuteAsync(target);
             Assert.Equal("Peer keeps space access as Collaborator.", model.Status);
             Assert.Equal(["peer-1"], mesh.RemovedParticipantIds);
+
+            // Switching machines (ResetMachineScope) also resets room policy toggles back to RoomPolicy defaults.
+            model.Rooms.AllowCollaboratorPrompts = false;
+            model.Rooms.AllowCollaboratorApprovals = true;
+            model.Rooms.AllowObserverRead = false;
+            model.Rooms.RequireExplicitAgentMention = false;
+            model.AttachMesh(new StubWorkspaceMesh(), "other-machine");
+            Assert.True(model.Rooms.AllowCollaboratorPrompts);
+            Assert.False(model.Rooms.AllowCollaboratorApprovals);
+            Assert.True(model.Rooms.AllowObserverRead);
+            Assert.True(model.Rooms.RequireExplicitAgentMention);
         });
 
     private static async Task<bool> ReadUntilAgentAsync(IAsyncEnumerator<RemoteMeshChange> reader, string agentName)

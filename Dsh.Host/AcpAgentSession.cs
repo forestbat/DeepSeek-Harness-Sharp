@@ -4,6 +4,7 @@ using Dsh.Core;
 using Dsh.AgentAdapters;
 using Dsh.AgentAdapters.Acp;
 using Dsh.Interaction;
+using Dsh.Llm;
 using Dsh.Notifications;
 using Dsh.RemoteHost;
 using Dsh.Runtime;
@@ -92,17 +93,30 @@ internal sealed class AcpAgentSession : IAsyncDisposable
     }
 
     /** Hands one user turn to the agent; throws when a turn is still running. */
-    public void Prompt(string text)
+    public void Prompt(string text, MessageAttribution? attribution = null)
     {
+        var promptText = FormatPromptText(text, attribution);
+        var source = attribution is not null ? new PluginMessageSource("remote-room", "prompt") : null;
         lock (_turnGate)
         {
             _lifetime.Token.ThrowIfCancellationRequested();
             if (!_turn.IsCompleted)
                 throw new InvalidOperationException($"session {SessionId} is still running a turn; cancel it first");
-            _transcript.BeginTurn(text);
+            _transcript.BeginTurn(promptText, source);
             _services.Registry.SetLiveStatus(SessionId, HostSessionStatuses.Running);
-            _turn = RunTurnAsync(text);
+            _turn = RunTurnAsync(promptText);
         }
+    }
+
+    internal static string FormatPromptText(string text, MessageAttribution? attribution)
+    {
+        if (attribution is null)
+            return text;
+        var senderLabel = string.IsNullOrWhiteSpace(attribution.Sender.DisplayName)
+            || string.Equals(attribution.Sender.DisplayName, attribution.Sender.Id, StringComparison.Ordinal)
+            ? attribution.Sender.Id
+            : $"{attribution.Sender.DisplayName} ({attribution.Sender.Id})";
+        return $"[REMOTE MESSAGE from {senderLabel} ({attribution.Sender.Kind}, trust={attribution.TrustLevel}, intent={attribution.Intent})]\n{text}";
     }
 
     /** session/cancel: the agent ends the turn with stopReason "cancelled"; its open permission requests are answered "cancelled". */

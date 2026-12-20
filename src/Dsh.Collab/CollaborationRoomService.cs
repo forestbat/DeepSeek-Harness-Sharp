@@ -7,7 +7,7 @@ using Dsh.Runtime;
 
 namespace Dsh.Collab;
 
-public sealed class CollaborationRoomService : Service, ICollaborationRoomService, IDisposable
+public sealed class CollaborationRoomService : Service, ICollaborationRoomService, IHostRoomCatalog, IDisposable
 {
     private const string RoomsFileName = "rooms.json";
     private const string LockFileName = ".collab.lock";
@@ -107,7 +107,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
     public CollaborationRoom? GetRoom(RoomId roomId)
         => ReadRoomsState(() => _rooms.TryGetValue(roomId, out var state) ? state.Room : null);
 
-    internal IReadOnlyList<CollaborationRoom> ListAllRooms()
+    public IReadOnlyList<CollaborationRoom> ListAll()
         => ReadRoomsState(() => _rooms.Values
             .Select(entry => entry.Room)
             .OrderBy(room => room.CreatedAt)

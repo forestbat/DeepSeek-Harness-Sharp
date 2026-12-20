@@ -15,6 +15,7 @@ using Dsh.Gui.ViewModels;
 using Dsh.Gui.Views;
 using Dsh.Host;
 using Dsh.Llm;
+using Dsh.Persistence;
 using Dsh.RemoteHost;
 using Dsh.RemoteHost.Rpc;
 using Dsh.RemoteHost.Share;
@@ -434,6 +435,171 @@ public sealed class MeshHostAndGuiTests
     }
 
     [Fact]
+    public async Task RemoteHostServer_WithoutCollabRoomsPlugin_ScopesMeshAgentsByPath_AndAuthorizesAgentSend()
+    {
+        var allowedDir = TempTree.CreateDirectory("mesh-norooms-agent-allowed");
+        var blockedDir = TempTree.CreateDirectory("mesh-norooms-agent-blocked");
+        try
+        {
+            var harness = await MeshTestHarness.CreateAsync(allowedDir, Ct, enableRooms: false);
+            await using var host = await MeshServerFixture.StartAsync(harness, token: "host-master-token", Ct);
+            await using var owner = await host.ConnectAsync("owner-app", token: "host-master-token", cancellationToken: Ct);
+            var ownerMesh = owner.GetCapability<IWorkspaceMesh>()!;
+
+            var allowedSession = await owner.CreateSessionAsync(allowedDir, Ct);
+            var otherAllowedSession = await owner.CreateSessionAsync(allowedDir, Ct);
+            var blockedSession = await owner.CreateSessionAsync(blockedDir, Ct);
+
+            var allowedByCwd = await ownerMesh.CreateAgentAsync(new AgentProfileRegistration("in-scope-cwd", Cwd: allowedDir), Ct);
+            var allowedBySession = await ownerMesh.CreateAgentAsync(
+                new AgentProfileRegistration("in-scope-session", InitialSessionId: SessionId.Create(allowedSession.SessionId)), Ct);
+            var blockedByCwd = await ownerMesh.CreateAgentAsync(new AgentProfileRegistration("out-of-scope-cwd", Cwd: blockedDir), Ct);
+            var blockedBySession = await ownerMesh.CreateAgentAsync(
+                new AgentProfileRegistration("out-of-scope-session", InitialSessionId: SessionId.Create(blockedSession.SessionId)), Ct);
+            var unscopedAgent = await ownerMesh.CreateAgentAsync(new AgentProfileRegistration("unscoped-no-cwd"), Ct);
+            harness.RegisterSessionOwnership(allowedBySession.AgentId, SessionId.Create(allowedSession.SessionId));
+            harness.RegisterSessionOwnership(blockedBySession.AgentId, SessionId.Create(blockedSession.SessionId));
+
+            var store = harness.ShareControl.Store;
+            var space = store.CreateSpace(harness.ShareControl.Identity, "norooms-agent-space");
+            using var peerIdentity = CreatePeerIdentity(allowedDir, "norooms-agent-peer");
+            using var filesOnlyIdentity = CreatePeerIdentity(allowedDir, "norooms-files-only");
+            var (_, agentInvite) = store.CreateInvitation(harness.ShareControl.Identity, space.SpaceId, HostShareCapabilities.Agent, [allowedDir], TimeSpan.FromMinutes(10));
+            var (_, filesOnlyInvite) = store.CreateInvitation(harness.ShareControl.Identity, space.SpaceId, HostShareCapabilities.FilesRead, [allowedDir], TimeSpan.FromMinutes(10));
+
+            await using var filesOnly = await host.ConnectScopedAsync("files-only", HostShareIdentity.SignHelloAuth(filesOnlyIdentity, space.SpaceId, filesOnlyInvite), Ct);
+            Assert.False(filesOnly.Supports(MeshProtocol.CapabilityMesh));
+            Assert.False(filesOnly.Supports(MeshProtocol.CapabilityRooms));
+            await AssertNotAuthorizedAsync(() => filesOnly.Mesh.ListAgentsAsync(Ct));
+            await AssertNotAuthorizedAsync(() => filesOnly.Mesh.SendToAgentAsync(new RemoteMeshSendRequest(allowedByCwd.AgentId.Value, "nope"), Ct));
+
+            await using var peer = await host.ConnectScopedAsync("peer-norooms-mesh", HostShareIdentity.SignHelloAuth(peerIdentity, space.SpaceId, agentInvite), Ct);
+            Assert.True(peer.Hello.ShareScoped);
+            Assert.True(peer.Supports(MeshProtocol.CapabilityMesh));
+            Assert.False(peer.Supports(MeshProtocol.CapabilityRooms));
+            Assert.False(peer.Supports(MeshProtocol.CapabilityChannels));
+
+            var peerMesh = peer.GetCapability<IWorkspaceMesh>()!;
+            var listedAgents = await peerMesh.ListAgentsAsync(Ct);
+            Assert.Equal(
+                [allowedByCwd.AgentId, allowedBySession.AgentId],
+                [.. listedAgents.Select(agent => agent.AgentId).OrderBy(id => id == allowedBySession.AgentId ? 1 : 0)]);
+
+            await using var updates = peerMesh.MeshChangesAsync(Ct).GetAsyncEnumerator(Ct);
+            Assert.True(await updates.MoveNextAsync());
+            Assert.Equal(MeshChangeArea.Snapshot, updates.Current.Area);
+            var snapshot = updates.Current.Snapshot;
+            Assert.NotNull(snapshot);
+            Assert.NotNull(snapshot.Agents);
+            Assert.Equal(2, snapshot.Agents.Count);
+            Assert.Empty(snapshot.Rooms ?? []);
+
+            var sendByCwd = await peerMesh.SendToAgentAsync(new RemoteMeshSendRequest(allowedByCwd.AgentId.Value, "hello by cwd"), Ct);
+            Assert.Equal(AgentDeliveryStatus.DeliveredLive, sendByCwd.Status);
+
+            var sendBySession = await peerMesh.SendToAgentAsync(
+                new RemoteMeshSendRequest(allowedBySession.AgentId.Value, "hello by session", TargetSessionId: allowedSession.SessionId), Ct);
+            Assert.Equal(AgentDeliveryStatus.DeliveredLive, sendBySession.Status);
+
+            await AssertUnauthorizedAsync(() => peerMesh.SendToAgentAsync(new RemoteMeshSendRequest(blockedByCwd.AgentId.Value, "blocked cwd"), Ct));
+            await AssertUnauthorizedAsync(() => peerMesh.SendToAgentAsync(new RemoteMeshSendRequest(blockedBySession.AgentId.Value, "blocked session"), Ct));
+            await AssertUnauthorizedAsync(() => peerMesh.SendToAgentAsync(new RemoteMeshSendRequest(unscopedAgent.AgentId.Value, "unscoped"), Ct));
+            await AssertNotAuthorizedAsync(() => peerMesh.SendToAgentAsync(
+                new RemoteMeshSendRequest(allowedByCwd.AgentId.Value, "cross session", TargetSessionId: blockedSession.SessionId), Ct));
+            await AssertUnauthorizedAsync(() => peerMesh.SendToAgentAsync(
+                new RemoteMeshSendRequest(allowedByCwd.AgentId.Value, "unowned session", TargetSessionId: otherAllowedSession.SessionId), Ct));
+            await AssertUnauthorizedAsync(() => peerMesh.SendToAgentAsync(
+                new RemoteMeshSendRequest(allowedByCwd.AgentId.Value, "control", AgentMessageIntent.Control), Ct));
+        }
+        finally
+        {
+            TempTree.Delete(allowedDir);
+            TempTree.Delete(blockedDir);
+        }
+    }
+
+    [Fact]
+    public async Task HarnessRemoteMeshBackend_OwnerListRoomsReturnsEmpty_WhenHostRoomCatalogUnavailable()
+    {
+        var directory = TempTree.CreateDirectory("mesh-no-catalog");
+        try
+        {
+            var ctx = new Context();
+            var stubRooms = new RoomsWithoutCatalogStub();
+            _ = ctx.Provide(ICollaborationRoomService.ServiceName, stubRooms);
+            using var meshBackend = new HarnessRemoteMeshBackend(ctx);
+
+            var ownerCaller = new HostMeshCaller("owner-conn-1", "owner-conn-1", "Owner", RoomRole.Owner);
+            var visibleRooms = await meshBackend.ListRoomsAsync(ownerCaller, Ct);
+
+            Assert.Empty(visibleRooms);
+            Assert.Equal(0, stubRooms.ListRoomsForCalls);
+        }
+        finally
+        {
+            TempTree.Delete(directory);
+        }
+    }
+
+    [Fact]
+    public async Task AcpAgentSession_FormatsScopedAttribution_AndRecordsRemotePromptSourceInTranscript()
+    {
+        var directory = TempTree.CreateDirectory("mesh-acp-attribution");
+        try
+        {
+            Assert.Equal("plain prompt", AcpAgentSession.FormatPromptText("plain prompt", attribution: null));
+
+            var attribution = new MessageAttribution(
+                new MessagePrincipal(PrincipalKind.RemoteUser, "peer-node-1", "Alice", ChannelId: "space-1"),
+                MessageTrustLevel.DelegatedHuman,
+                AgentMessageIntent.Task);
+            var formatted = AcpAgentSession.FormatPromptText("check status", attribution);
+            Assert.Contains("Alice (peer-node-1)", formatted, StringComparison.Ordinal);
+            Assert.Contains(nameof(PrincipalKind.RemoteUser), formatted, StringComparison.Ordinal);
+            Assert.Contains(nameof(MessageTrustLevel.DelegatedHuman), formatted, StringComparison.Ordinal);
+            Assert.Contains(nameof(AgentMessageIntent.Task), formatted, StringComparison.Ordinal);
+            Assert.EndsWith("\ncheck status", formatted, StringComparison.Ordinal);
+
+            var ctx = new Context();
+            var store = new SessionStore(ctx);
+            using var persistence = new JsonlSessionPersistence(Path.Combine(directory, "sessions"));
+            _ = ctx.Provide(ISessionPersistence.ServiceName, persistence);
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var summary = new RemoteSessionSummary
+            {
+                Header = new SessionHeader
+                {
+                    Version = SessionHeader.SessionFormatVersion,
+                    Id = SessionId.Create("acp-attr-1"),
+                    CreatedAt = now,
+                    Cwd = directory,
+                    Title = "ACP",
+                    IsSeeded = false,
+                },
+                Kind = HostSessionKinds.Acp,
+                AgentKind = AgentKinds.Acp,
+                Status = HostSessionStatuses.Idle,
+                UpdatedAt = now,
+                LastActivityAt = now,
+            };
+
+            await using var transcript = await AcpTranscript.OpenAsync(ctx, summary);
+            transcript.BeginTurn(formatted, new PluginMessageSource("remote-room", "prompt"));
+
+            var userEvent = Assert.Single(transcript.Session.SnapshotEvents(), e => e.Data is UserMessagePayload);
+            var payload = Assert.IsType<UserMessagePayload>(userEvent.Data);
+            var source = Assert.IsType<PluginMessageSource>(payload.Message.Source);
+            Assert.Equal(("remote-room", "prompt"), (source.Plugin, source.Form));
+            Assert.Equal(formatted, Assert.IsType<Dsh.Llm.TextBlock>(Assert.Single(payload.Message.Content)).Text);
+            _ = store;
+        }
+        finally
+        {
+            TempTree.Delete(directory);
+        }
+    }
+
+    [Fact]
     public async Task RemoteHostServer_ScopedConnectionCannotEscalateToOwnerViaSecondHelloWithoutToken()
     {
         var allowedDir = TempTree.CreateDirectory("mesh-second-hello-allowed");
@@ -719,7 +885,7 @@ public sealed class MeshHostAndGuiTests
             var pending = new HostPendingDecisions();
             var sessions = await HostSessionRegistry.OpenAsync(Path.Combine(harness.Directory, "sessions.json"), pending, cancellationToken);
             var notifications = await HostNotificationCenter.OpenAsync(Path.Combine(harness.Directory, HostNotificationCenter.FileName), sessions, pending, cancellationToken);
-            var mesh = new HarnessRemoteMeshBackend(harness.Ctx);
+            var mesh = new HarnessRemoteMeshBackend(harness.Ctx, id => sessions.Get(id)?.Cwd);
             var backend = new TestHostBackend(harness.Directory, pending, sessions, notifications, mesh, harness.ShareBackend);
             return new MeshServerFixture(harness, backend, token, requestShutdown);
         }
@@ -1007,6 +1173,53 @@ public sealed class MeshHostAndGuiTests
         public long StoredEventCount(SessionId id) => 0;
         public void Rename(SessionId id, string title) { }
         public void Delete(SessionId id) { }
+    }
+
+    private sealed class RoomsWithoutCatalogStub : ICollaborationRoomService
+    {
+        private readonly CollaborationRoom _room = new(
+            RoomId.New(),
+            "stub-room",
+            "owner-principal",
+            new RoomPolicy(),
+            [],
+            1,
+            1);
+
+        public event Action<RoomId>? RoomChanged
+        {
+            add { }
+            remove { }
+        }
+
+        public int ListRoomsForCalls { get; private set; }
+
+        public Task<CollaborationRoom> CreateRoomAsync(string name, MessagePrincipal owner, RoomPolicy? policy = null, string? spaceId = null, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
+        public CollaborationRoom? GetRoom(RoomId roomId) => roomId == _room.Id ? _room : null;
+
+        public IReadOnlyList<CollaborationRoom> ListRoomsFor(string principalId)
+        {
+            ListRoomsForCalls++;
+            return [_room];
+        }
+
+        public Task<CollaborationRoom> SetParticipantRoleAsync(RoomId roomId, MessagePrincipal actor, MessagePrincipal member, RoomRole role, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
+        public Task<RoomParticipantRemovalResult> RemoveParticipantAsync(RoomId roomId, MessagePrincipal actor, string principalId, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
+        public Task<CollaborationRoom> AddAgentAsync(RoomId roomId, MessagePrincipal actor, AgentId agentId, string? displayName = null, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
+        public Task<RoomPostResult> PostMessageAsync(RoomId roomId, MessagePrincipal sender, string body, AgentId? targetAgentId = null, string? replyToMessageId = null, CancellationToken cancellationToken = default, MessageTrustLevel? callerTrust = null)
+            => throw new NotSupportedException();
+
+        public IReadOnlyList<RoomMessage> ReadMessagesFor(RoomId roomId, string principalId, long afterSeq = 0, int limit = 100) => [];
+
+        public bool CanPerform(RoomId roomId, string principalId, string action) => false;
     }
 }
 

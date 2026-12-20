@@ -28,7 +28,7 @@ internal sealed class HarnessRemoteAgentBackend(
     {
         if (agents.IsAcp(sessionId))
         {
-            agents.Prompt(sessionId, text);
+            agents.Prompt(sessionId, text, attribution);
             return Task.CompletedTask;
         }
         return KindOf(sessionId) == HostSessionKinds.Harness

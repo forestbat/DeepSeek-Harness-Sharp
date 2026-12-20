@@ -137,10 +137,8 @@ internal sealed class HostRelay(WebSocket socket, MachineConnection machine, Fun
                     await foreach (var change in mesh.MeshChangesAsync(linked.Token).ConfigureAwait(false))
                         await NotifyAsync(MeshProtocol.NotificationMeshChanged, change, MeshProtocolJsonContext.Default.RemoteMeshChange, linked.Token).ConfigureAwait(false);
                 }
-                else
-                {
-                    await Task.Delay(Timeout.Infinite, linked.Token).ConfigureAwait(false);
-                }
+                // Wait for the current lease or relay lifetime to end before re-waiting on WaitConnectedAsync.
+                await Task.Delay(Timeout.Infinite, linked.Token).ConfigureAwait(false);
             }
             catch (Exception error) when (IsConnectionEnd(error) || error is JsonRpcException)
             {

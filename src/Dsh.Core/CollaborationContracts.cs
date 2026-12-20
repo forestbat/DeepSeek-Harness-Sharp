@@ -95,6 +95,14 @@ public sealed record RoomPostResult(
     string? DispatchStatus = null,
     string? DispatchError = null);
 
+/** Host-only room catalog contract; plugins obtain principal-scoped views via ICollaborationRoomService. */
+public interface IHostRoomCatalog
+{
+    const string ServiceName = "hostRoomCatalog";
+
+    IReadOnlyList<CollaborationRoom> ListAll();
+}
+
 public interface ICollaborationRoomService
 {
     const string ServiceName = "collabRooms";
