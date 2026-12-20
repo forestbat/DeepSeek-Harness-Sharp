@@ -74,6 +74,16 @@ public sealed class SessionOwnershipIndex : IDisposable
         }
     }
 
+    /** Returns the cached owning agent for one session in O(1) without performing any per-session disk Stat IO. */
+    public AgentId? TryGetOwner(SessionId sessionId)
+    {
+        lock (_gate)
+        {
+            EnsureSeededLocked();
+            return _sessionOwners.TryGetValue(sessionId, out var entry) ? entry.AgentId : null;
+        }
+    }
+
     /** Enumerates owned sessions across all agents and prunes externally deleted persisted sessions outside the lock. */
     public Dictionary<AgentId, List<SessionId>> AllOwnedSessions()
     {

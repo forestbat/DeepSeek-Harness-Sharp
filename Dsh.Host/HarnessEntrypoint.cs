@@ -449,11 +449,11 @@ public static class HarnessEntrypoint
             await Console.Error.WriteLineAsync($"dsharp: invalid --listen \"{listen}\" (expected address:port, e.g. 0.0.0.0:47321)");
             return 2;
         }
-        token = Dsh.RemoteHost.RemoteHostListener.ResolveExposedToken(endpoint, token);
         using var app = await ConfigBoot.Compose(new HarnessOptions(home, Directory.GetCurrentDirectory(), IsTui: false, Client: HarnessClientKinds.Host));
         if (await RefuseToServeWithoutSessionStoreAsync(app, home).ConfigureAwait(false) is { } lanRefusal)
             return lanRefusal;
         await using var backend = await HarnessRemoteHostBackend.CreateAsync(app);
+        token = Dsh.RemoteHost.RemoteHostListener.ResolveExposedToken(endpoint, token, requireToken: backend.ShareControl.Current is not null);
         var server = new Dsh.RemoteHost.RemoteHostServer(new Dsh.RemoteHost.RemoteHostServerOptions(token), backend);
         using var cancellation = new CancellationTokenSource();
         Console.CancelKeyPress += (_, eventArgs) =>

@@ -23,8 +23,9 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
     private readonly ExternalAgentSessions _agents;
     private readonly HarnessDecisionBridge _decisions;
     private readonly HarnessSessionTracker _tracker;
+    private readonly HarnessRemoteMeshBackend _mesh;
     private readonly IDisposable _paneTools;
-    private readonly EffectHandle _shareAuthority;
+    private readonly EffectHandle _spaceAuthorityHandle;
 
     private HarnessRemoteHostBackend(HarnessApp app, AcpSessionServices services, HostPtySessions ptys, ExternalAgentSessions agents)
     {
@@ -41,6 +42,18 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
         _decisions = new HarnessDecisionBridge(app.Ctx, Pending);
         _tracker = new HarnessSessionTracker(app.Ctx, Sessions, Pending);
         _runtime = new HarnessRemoteRuntime(app, Sessions, Pending, _tracker);
+        var shareStateDirectory = app.Ctx.GetProp("hostShareStateDirectory") as string ?? Path.Combine(app.Home.HostPath, "share");
+        ShareControl = new HostShareControl(shareStateDirectory);
+        app.Ctx.SetOwn(HostShareControl.PropName, ShareControl);
+        var shareBackend = new HarnessRemoteShareBackend(app.Home, ShareControl,
+            () => ReadShareSettings(app),
+            () => ReadSafetyRules(app));
+        Share = shareBackend;
+        _spaceAuthorityHandle = app.Ctx.Provide(IHostShareRoomSpaceAuthority.ServiceName, shareBackend);
+        _mesh = new HarnessRemoteMeshBackend(
+            app.Ctx,
+            id => Sessions.Get(id)?.Cwd,
+            () => (app.Ctx.Get<ICollaborationRoomService>(ICollaborationRoomService.ServiceName, strict: false) as Dsh.Collab.CollaborationRoomService)?.ListAll());
         Session = new HarnessRemoteSessionBackend(_runtime, agents);
         Agent = new HarnessRemoteAgentBackend(_runtime, Session, ptys, agents);
         Pty = new HarnessRemotePtyBackend(ptys);
@@ -57,13 +70,6 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
             editorContext.IsRemoteHost = true;
         if (app.Ctx.Get<IEditorService>(IEditorService.ServiceName, false) is { } editor)
             Editor = new HarnessRemoteEditorBackend(editor, app.Ctx.Get<EditorClientDispatcher>(EditorClientDispatcher.ServiceName, false), Files.Policy);
-        var shareStateDirectory = app.Ctx.GetProp("hostShareStateDirectory") as string ?? Path.Combine(app.Home.HostPath, "share");
-        ShareControl = new HostShareControl(shareStateDirectory);
-        app.Ctx.SetOwn(HostShareControl.PropName, ShareControl);
-        _shareAuthority = app.Ctx.Provide(IHostShareRoomSpaceAuthority.ServiceName, new HostShareRoomSpaceAuthority(ShareControl));
-        Share = new HarnessRemoteShareBackend(app.Home, ShareControl,
-            () => ReadShareSettings(app),
-            () => ReadSafetyRules(app));
         var platform = OperatingSystem.IsWindows() ? "windows" : OperatingSystem.IsMacOS() ? "macos" : "linux";
         _info = new HostInfo(HostProtocol.Version, HostProtocol.ReleaseVersion, platform, app.Home.Root);
     }
@@ -85,7 +91,8 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
         {
             sessions.PublishSubagentsChanged(new RemoteSubagentChange(
                 notification.ParentSession.Value, notification.ChildSession.Value, notification.Live));
-        }, new EventOptions { Global = true });        var shareSettings = ReadShareSettings(app);
+        }, new EventOptions { Global = true });
+        var shareSettings = ReadShareSettings(app);
         if (shareSettings?.Enabled == true)
         {
             await backend.ShareControl.StartAsync(new HostShareStartOptions(
@@ -128,13 +135,15 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
     public IRemoteEditorBackend? Editor { get; }
     public HostShareControl ShareControl { get; }
     public IRemoteShareBackend? Share { get; }
+    public IRemoteMeshBackend Mesh => _mesh;
 
     public Task<HostInfo> InfoAsync(CancellationToken cancellationToken) => Task.FromResult(_info);
 
     /** Stop notifications first; release decisions before agents; persist the registry after daemon owners detach. */
     public async ValueTask DisposeAsync()
     {
-        await _shareAuthority.DisposeAsync().ConfigureAwait(false);
+        _mesh.Dispose();
+        await _spaceAuthorityHandle.DisposeAsync().ConfigureAwait(false);
         await ShareControl.DisposeAsync().ConfigureAwait(false);
         await Notifications.DisposeAsync().ConfigureAwait(false);
         _decisions.Dispose();

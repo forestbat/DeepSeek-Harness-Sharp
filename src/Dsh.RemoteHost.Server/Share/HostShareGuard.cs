@@ -2,6 +2,7 @@ using System.Collections;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
+using Dsh.Core;
 using Dsh.Runtime;
 
 namespace Dsh.RemoteHost.Share;
@@ -16,9 +17,10 @@ public readonly record struct HostShareAccessRequest(
     string? CommandLine = null,
     bool OwnerOnly = false,
     string? PtyId = null,
-    string? SessionCwd = null)
+    string? SessionCwd = null,
+    HostAction Action = HostAction.HostRead)
 {
-    public static HostShareAccessRequest OwnerRequired => new(OwnerOnly: true);
+    public static HostShareAccessRequest OwnerRequired => new(OwnerOnly: true, Action: HostAction.Admin);
 }
 
 public sealed record HostShareAccessGrant(
@@ -34,9 +36,11 @@ public sealed record HostShareAccessGrant(
 /** Per-connection authorization scope binding one RemoteHostServer connection to a HostShare lease. */
 internal sealed class HostShareConnectionScope(HostShareRuntime runtime, HostShareGuard guard, HostShareAuthorizedLease authorized)
 {
+    private sealed record CachedScopePolicy(string[] RawRoots, string[] CanonicalRoots, HostPathPolicy Policy);
+
     private readonly ConcurrentDictionary<string, byte> _ptyIds = new(StringComparer.Ordinal);
-    private string[]? _cachedRoots;
-    private HostPathPolicy? _cachedPolicy;
+    private readonly Lock _policyGate = new();
+    private CachedScopePolicy? _cachedPolicy;
 
     public HostShareSpace Space => authorized.Space;
     public string PeerNodeId => authorized.Member.NodeId;
@@ -49,43 +53,99 @@ internal sealed class HostShareConnectionScope(HostShareRuntime runtime, HostSha
         if (access.PtyId is { } ptyId && !_ptyIds.ContainsKey(ptyId))
             throw new UnauthorizedAccessException($"Peer {PeerNodeId} cannot access PTY {ptyId} outside its HostShare lease.");
         var active = guard.AuthorizeCapability(authorized.Space, authorized.Member, access.RequiredCapability);
-        if (access.OwnerOnly)
+        if (access.OwnerOnly || access.Action is HostAction.Admin or HostAction.MutateSession)
             throw new UnauthorizedAccessException("HostShare scoped connections cannot perform host-owner operations.");
-        if (access.SessionCwd is { } sessionCwd && !HostShareGuard.IsWithinExposedRoots(active, HostPathPolicy.Expand(sessionCwd)))
+        if (access.RequiredCapability == HostShareCapabilities.Agent && access.Action == HostAction.HostRead)
+            throw new UnauthorizedAccessException("Scoped Agent operations must declare an explicit agent HostAction.");
+        if (access.SessionCwd is { } sessionCwd && !IsPathAllowed(active, sessionCwd))
             throw new UnauthorizedAccessException($"Session workspace lies outside exposed roots for peer {PeerNodeId}.");
 
         string? resolvedPath = null;
         string? resolvedSecondaryPath = null;
-        if (access.CommandLine is { } cmd)
-            resolvedPath = guard.AuthorizeCommand(active, cmd, access.Path);
-        else if (access.Path is { } path)
-            resolvedPath = guard.ResolvePath(active, path, access.Intent, access.FollowLastSymlink, access.DemandOrdinaryFile);
-        if (access.SecondaryPath is { } second)
-            resolvedSecondaryPath = guard.ResolvePath(active, second, access.Intent, access.FollowLastSymlink, demandOrdinaryFile: false);
+        CachedScopePolicy? cachedPolicy;
+        try
+        {
+            if (access.CommandLine is { } cmd)
+                resolvedPath = guard.AuthorizeCommand(active, cmd, access.Path);
+            else if (access.Path is { } path)
+                resolvedPath = guard.ResolvePath(active, path, access.Intent, access.FollowLastSymlink, access.DemandOrdinaryFile);
+            if (access.SecondaryPath is { } second)
+                resolvedSecondaryPath = guard.ResolvePath(active, second, access.Intent, access.FollowLastSymlink, demandOrdinaryFile: false);
+            cachedPolicy = ScopePolicyFor(active.ExposedRoots);
+        }
+        catch (Exception error) when (error is ArgumentException or PathTooLongException or NotSupportedException or (IOException and not DirectoryNotFoundException))
+        {
+            throw new UnauthorizedAccessException($"Path access rejected for peer {PeerNodeId}: {error.Message}", error);
+        }
 
         runtime.Store.TouchPeer(PeerNodeId);
-        return new(true, active, PolicyFor(active.ExposedRoots), resolvedPath, resolvedSecondaryPath);
+        return new(true, active, cachedPolicy?.Policy, resolvedPath, resolvedSecondaryPath);
     }
 
     public bool IsPathAllowed(string? path)
-        => !string.IsNullOrWhiteSpace(path)
-            && guard.AuthorizeCapability(authorized.Space, authorized.Member, HostShareCapabilities.None) is { } active
-            && HostShareGuard.IsWithinExposedRoots(active, HostPathPolicy.Expand(path));
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return false;
+        try
+        {
+            var active = guard.AuthorizeCapability(authorized.Space, authorized.Member, HostShareCapabilities.None);
+            return IsPathAllowed(active, path);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private bool IsPathAllowed(HostShareMember active, string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return false;
+        try
+        {
+            if (ScopePolicyFor(active.ExposedRoots) is not { CanonicalRoots.Length: > 0 } cached)
+                return false;
+            var resolved = CanonicalFilePath.Canonicalize(HostPathPolicy.Expand(path));
+            return HostShareGuard.IsAllowedInRoots(resolved, cached.CanonicalRoots);
+        }
+        catch (Exception error) when (error is UnauthorizedAccessException or ArgumentException or PathTooLongException or NotSupportedException or IOException)
+        {
+            return false;
+        }
+    }
+
+    public HostShareCapabilities TryGetCurrentCapabilities()
+    {
+        if (authorized.Lease.Token.IsCancellationRequested)
+            return HostShareCapabilities.None;
+        try
+        {
+            return guard.AuthorizeCapability(authorized.Space, authorized.Member, HostShareCapabilities.None).Capabilities;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return HostShareCapabilities.None;
+        }
+    }
 
     public void TrackPty(string ptyId) => _ptyIds[ptyId] = 0;
     public IReadOnlyList<string> TrackedPtyIds() => [.. _ptyIds.Keys];
 
-    private HostPathPolicy? PolicyFor(IReadOnlyList<string> exposedRoots)
+    private CachedScopePolicy? ScopePolicyFor(IReadOnlyList<string> exposedRoots)
     {
-        if (exposedRoots.Count == 0) return null;
-        var current = _cachedRoots;
-        if (current is not null && current.SequenceEqual(exposedRoots, StringComparer.Ordinal))
-            return _cachedPolicy;
-        var roots = exposedRoots.ToArray();
-        var policy = new HostPathPolicy(roots, static () => []);
-        _cachedRoots = roots;
-        _cachedPolicy = policy;
-        return policy;
+        if (exposedRoots.Count == 0)
+            return null;
+        lock (_policyGate)
+        {
+            if (_cachedPolicy is { } current && current.RawRoots.SequenceEqual(exposedRoots, StringComparer.Ordinal))
+                return current;
+        }
+        var raw = exposedRoots.ToArray();
+        var canonicalRoots = raw.Select(HostShareGuard.CanonicalizeRoot).ToArray();
+        var created = new CachedScopePolicy(raw, canonicalRoots, new HostPathPolicy(canonicalRoots, static () => []));
+        lock (_policyGate)
+            _cachedPolicy = created;
+        return created;
     }
 }
 
@@ -283,7 +343,7 @@ public sealed class HostShareGuard
             throw new UnauthorizedAccessException("Operation is not permitted by configured permission whitelist rules.");
     }
 
-    private static string CanonicalizeRoot(string root)
+    internal static string CanonicalizeRoot(string root)
     {
         var expanded = ExpandPath(root, Environment.CurrentDirectory);
         CanonicalFilePath.DemandFilePath(expanded);
@@ -309,7 +369,7 @@ public sealed class HostShareGuard
         return OperatingSystem.IsWindows() ? entry.ToUpperInvariant() : entry;
     }
 
-    private static bool IsAllowedInRoots(string resolvedPath, IReadOnlyList<string> canonicalRoots)
+    internal static bool IsAllowedInRoots(string resolvedPath, IReadOnlyList<string> canonicalRoots)
     {
         var candidate = TrimTrailingSeparator(resolvedPath);
         foreach (var root in canonicalRoots)

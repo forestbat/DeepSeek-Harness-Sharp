@@ -1,3 +1,4 @@
+using Dsh.Core;
 using Dsh.RemoteHost;
 
 namespace Dsh.Host;
@@ -22,22 +23,22 @@ internal sealed class HarnessRemoteAgentBackend(
         var directory = await ExternalAgentSessions.PrepareDirectoryAsync(request.ProjectPath, request.Worktree, cancellationToken).ConfigureAwait(false);
         var created = await session.CreateSessionForClientAsync(directory, request.Route, request.Provider, clientName, cancellationToken).ConfigureAwait(false);
         if (request.InitialPrompt is { } prompt)
-            await session.SendMessageForClientAsync(created.Id, prompt, [], clientName, cancellationToken).ConfigureAwait(false);
+            await session.SendMessageForClientAsync(created.Id, prompt, [], attribution: null, clientName, cancellationToken).ConfigureAwait(false);
         return runtime.Sessions.Get(created.Id) ?? throw new InvalidOperationException($"session {created.Id} was not registered");
     }
 
-    public Task PromptAgentAsync(string sessionId, string text, CancellationToken cancellationToken)
-        => PromptAgentForClientAsync(sessionId, text, clientName: null, cancellationToken);
+    public Task PromptAgentAsync(string sessionId, string text, MessageAttribution? attribution, CancellationToken cancellationToken)
+        => PromptAgentForClientAsync(sessionId, text, attribution, clientName: null, cancellationToken);
 
-    public Task PromptAgentForClientAsync(string sessionId, string text, string? clientName, CancellationToken cancellationToken)
+    public Task PromptAgentForClientAsync(string sessionId, string text, MessageAttribution? attribution, string? clientName, CancellationToken cancellationToken)
     {
         if (agents.IsAcp(sessionId))
         {
-            agents.Prompt(sessionId, text);
+            agents.Prompt(sessionId, text, attribution);
             return Task.CompletedTask;
         }
         return KindOf(sessionId) == HostSessionKinds.Harness
-            ? session.SendMessageForClientAsync(sessionId, text, [], clientName, cancellationToken)
+            ? session.SendMessageForClientAsync(sessionId, text, [], attribution, clientName, cancellationToken)
             : throw new InvalidOperationException($"session {sessionId} takes input through its terminal (host.pty.write)");
     }
 

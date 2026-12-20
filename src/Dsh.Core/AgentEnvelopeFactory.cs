@@ -68,6 +68,45 @@ public static class AgentEnvelopeFactory
         return new(PrincipalKind.Agent, agent.AgentId.Value, displayName);
     }
 
+    public static MessagePrincipal PrincipalForHostCaller(
+        string principalId,
+        string? clientName,
+        RoomRole? role,
+        bool isScoped,
+        string? spaceId = null)
+    {
+        if (isScoped)
+            return new(PrincipalKind.RemoteUser, principalId, clientName ?? principalId, ChannelId: spaceId);
+        return role switch
+        {
+            RoomRole.Owner => new(PrincipalKind.Human, principalId, clientName ?? principalId),
+            RoomRole.AgentParticipant => new(PrincipalKind.Agent, principalId, clientName ?? principalId),
+            _ => new(PrincipalKind.RemoteUser, principalId, clientName ?? principalId),
+        };
+    }
+
+    public const string RemoteRoomSourcePlugin = "remote-room";
+    public const string RemoteRoomPromptAction = "prompt";
+
+    public static PluginMessageSource CreateRemoteRoomPromptSource()
+        => new(RemoteRoomSourcePlugin, RemoteRoomPromptAction);
+
+    public static string FormatMessageEnvelopeText(
+        string tag,
+        MessagePrincipal sender,
+        MessageTrustLevel trustLevel,
+        AgentMessageIntent intent,
+        string body,
+        bool includeSenderId = false)
+    {
+        var senderLabel = includeSenderId
+            && !string.IsNullOrWhiteSpace(sender.DisplayName)
+            && !string.Equals(sender.DisplayName, sender.Id, StringComparison.Ordinal)
+            ? $"{sender.DisplayName} ({sender.Id})"
+            : string.IsNullOrWhiteSpace(sender.DisplayName) ? sender.Id : sender.DisplayName;
+        return $"[{tag} from {senderLabel} ({sender.Kind}, trust={trustLevel}, intent={intent})]\n{body}";
+    }
+
     public static AgentEnvelope Create(
         AgentId targetAgentId,
         MessagePrincipal sender,
