@@ -281,8 +281,11 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
 
     private void RecordClientContext(string sessionId, string? clientName)
     {
-        if (runtime.Store.Get(SessionId.Create(sessionId)) is { } session)
-            SessionClientContext.SetClient(session, HarnessClientKinds.FromClientName(clientName));
+        if (HarnessClientKinds.FromClientName(clientName) is { } clientKind
+            && runtime.Store.Get(SessionId.Create(sessionId)) is { } session)
+        {
+            SessionClientContext.SetClient(session, clientKind);
+        }
     }
 
     public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken)

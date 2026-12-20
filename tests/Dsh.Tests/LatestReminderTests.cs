@@ -260,7 +260,9 @@ public sealed class LatestReminderTests : IDisposable
         Assert.Equal(HarnessClientKinds.Tui, HarnessClientKinds.FromClientName(HarnessClientKinds.Tui));
         Assert.Equal(HarnessClientKinds.Web, HarnessClientKinds.FromClientName("web@workstation"));
         Assert.Equal(HarnessClientKinds.Android, HarnessClientKinds.FromClientName("dsh-phone"));
-        Assert.Equal(HarnessClientKinds.Host, HarnessClientKinds.FromClientName("cli@workstation"));
+        Assert.Equal(HarnessClientKinds.Host, HarnessClientKinds.FromClientName(HarnessClientKinds.Host));
+        Assert.Null(HarnessClientKinds.FromClientName(null));
+        Assert.Null(HarnessClientKinds.FromClientName("cli@workstation"));
 
         var clock = new FakeTimeProvider(new DateTimeOffset(2026, 12, 20, 8, 0, 0, TimeSpan.Zero));
         await using var host = await HarnessHostFixture.CreateAsync("lr-client", TestContext.Current.CancellationToken);
@@ -293,6 +295,12 @@ public sealed class LatestReminderTests : IDisposable
         var streamTui = await RemoteHostConnector.ConnectAsync(host.Root, TestContext.Current.CancellationToken);
         await using var tuiClient = await RemoteHostClient.ConnectAsync(streamTui, null, HarnessClientKinds.Tui, TestContext.Current.CancellationToken);
         await tuiClient.ResumeSessionAsync(created.Id, cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal(HarnessClientKinds.Tui, SessionClientContext.TryGetClient(agent.Session));
+
+        // Unidentified or null clientName connections must not overwrite the session's recorded client label.
+        var streamAnonymous = await RemoteHostConnector.ConnectAsync(host.Root, TestContext.Current.CancellationToken);
+        await using var anonymousClient = await RemoteHostClient.ConnectAsync(streamAnonymous, null, clientName: null, TestContext.Current.CancellationToken);
+        await anonymousClient.ResumeSessionAsync(created.Id, cancellationToken: TestContext.Current.CancellationToken);
         Assert.Equal(HarnessClientKinds.Tui, SessionClientContext.TryGetClient(agent.Session));
 
         // Explicit settings override still takes precedence over connected client identity.

@@ -33,7 +33,7 @@ public static class ApplyPatchTool
 
     private const long MaxPreflightFileBytes = 8 * 1024 * 1024;
     private const long MaxTotalPreflightBytes = 32 * 1024 * 1024;
-    private const int DeletePreviewReadBytes = DiffCardMeta.MaxTotalDiffBytes;
+    private const int DeletePreviewChunkBytes = 8 * 1024;
 
     private enum PlannedOpKind
     {
@@ -304,10 +304,7 @@ public static class ApplyPatchTool
         {
             exec.Signal.ThrowIfCancellationRequested();
             var op = planned[index];
-            var remainingOps = planned.Count - index;
-            var budget = remainingDiffBytes <= 0
-                ? 0
-                : Math.Min(remainingDiffBytes, Math.Max(DiffCardMeta.MinEntryBudgetBytes, remainingDiffBytes / remainingOps));
+            var budget = DiffCardMeta.AllocateEntryBudget(remainingDiffBytes, planned.Count - index);
             try
             {
                 var summary = await CommitSingleAsync(op, exec, budget).ConfigureAwait(false);
@@ -363,22 +360,13 @@ public static class ApplyPatchTool
         Dictionary<string, VirtualFileState> virtualFiles,
         ToolRunContext exec)
     {
-        if (SettingsMutation.IsSymlink(path))
-            throw new HarnessException($"refusing to patch symlink: {displayPath}", "PATCH_SYMLINK_SOURCE");
-        if (virtualFiles.TryGetValue(path, out var staged))
-        {
-            if (!staged.Exists)
-                throw new HarnessException($"file not found: \"{displayPath}\"", "FS_NOT_FOUND");
-            return DiffCardMeta.BoundText(staged.Content ?? "", DiffCardMeta.MaxTotalDiffBytes);
-        }
-        if (Directory.Exists(path))
-            throw new HarnessException($"path is a directory: \"{displayPath}\"", "FS_NOT_REGULAR_FILE");
-        if (!File.Exists(path))
-            throw new HarnessException($"file not found: \"{displayPath}\"", "FS_NOT_FOUND");
+        var source = ResolveReadableSource(path, displayPath, virtualFiles);
+        if (source.IsVirtual)
+            return DiffCardMeta.BoundText(source.VirtualContent ?? "", DiffCardMeta.MaxTotalDiffBytes);
 
         await using var stream = await SafetyFileAccess.OpenReadAsync(path, exec, settings: new SettingsApproval()).ConfigureAwait(false);
         var encoding = new UTF8Encoding(false, false);
-        if (stream.Length <= DeletePreviewReadBytes * 4L)
+        if (stream.Length <= DiffCardMeta.MaxTotalDiffBytes * 4L)
         {
             using var reader = new StreamReader(stream, encoding);
             var full = await reader.ReadToEndAsync(exec.Signal).ConfigureAwait(false);
@@ -386,36 +374,42 @@ public static class ApplyPatchTool
         }
 
         // Only read bounded head and tail chunks when planning deletion of huge files.
-        var halfBytes = DeletePreviewReadBytes / 2;
-        var headBuffer = new byte[halfBytes];
-        var headRead = await ReadAtLeastAsync(stream, headBuffer, exec.Signal).ConfigureAwait(false);
+        var headBuffer = new byte[DeletePreviewChunkBytes];
+        var headRead = await stream.ReadAtLeastAsync(headBuffer, headBuffer.Length, throwOnEndOfStream: false, cancellationToken: exec.Signal).ConfigureAwait(false);
         var tailRead = 0;
-        var tailBuffer = new byte[halfBytes];
+        var tailBuffer = new byte[DeletePreviewChunkBytes];
         if (stream.CanSeek)
         {
-            var tailStart = Math.Max(headRead, stream.Length - halfBytes);
-            var toRead = (int)Math.Min(halfBytes, stream.Length - tailStart);
+            var tailStart = Math.Max(headRead, stream.Length - DeletePreviewChunkBytes);
+            var toRead = (int)Math.Min(DeletePreviewChunkBytes, stream.Length - tailStart);
             stream.Seek(tailStart, SeekOrigin.Begin);
-            tailRead = await ReadAtLeastAsync(stream, tailBuffer.AsMemory(0, toRead), exec.Signal).ConfigureAwait(false);
+            tailRead = await stream.ReadAtLeastAsync(tailBuffer.AsMemory(0, toRead), toRead, throwOnEndOfStream: false, cancellationToken: exec.Signal).ConfigureAwait(false);
         }
         var headText = encoding.GetString(headBuffer, 0, headRead);
         var tailText = tailRead > 0 ? encoding.GetString(tailBuffer, 0, tailRead) : "";
         var omittedBytes = Math.Max(1L, stream.Length - headRead - tailRead);
-        var preview = $"{headText}\n[... {omittedBytes} bytes / chars truncated ...]\n{tailText}";
+        var preview = $"{headText}\n[... {omittedBytes} bytes truncated ...]\n{tailText}";
         return DiffCardMeta.BoundText(preview, DiffCardMeta.MaxTotalDiffBytes);
     }
 
-    private static async Task<int> ReadAtLeastAsync(Stream stream, Memory<byte> buffer, CancellationToken cancellationToken)
+    private static (bool IsVirtual, string? VirtualContent) ResolveReadableSource(
+        string path,
+        string displayPath,
+        Dictionary<string, VirtualFileState> virtualFiles)
     {
-        var total = 0;
-        while (total < buffer.Length)
+        if (SettingsMutation.IsSymlink(path))
+            throw new HarnessException($"refusing to patch symlink: {displayPath}", "PATCH_SYMLINK_SOURCE");
+        if (virtualFiles.TryGetValue(path, out var staged))
         {
-            var read = await stream.ReadAsync(buffer[total..], cancellationToken).ConfigureAwait(false);
-            if (read == 0)
-                break;
-            total += read;
+            if (!staged.Exists)
+                throw new HarnessException($"file not found: \"{displayPath}\"", "FS_NOT_FOUND");
+            return (true, staged.Content ?? "");
         }
-        return total;
+        if (Directory.Exists(path))
+            throw new HarnessException($"path is a directory: \"{displayPath}\"", "FS_NOT_REGULAR_FILE");
+        if (!File.Exists(path))
+            throw new HarnessException($"file not found: \"{displayPath}\"", "FS_NOT_FOUND");
+        return (false, null);
     }
 
     private static async Task<string> ReadVirtualOrDiskAsync(
@@ -424,18 +418,9 @@ public static class ApplyPatchTool
         PreflightState state,
         ToolRunContext exec)
     {
-        if (SettingsMutation.IsSymlink(path))
-            throw new HarnessException($"refusing to patch symlink: {displayPath}", "PATCH_SYMLINK_SOURCE");
-        if (state.VirtualFiles.TryGetValue(path, out var staged))
-        {
-            if (!staged.Exists)
-                throw new HarnessException($"file not found: \"{displayPath}\"", "FS_NOT_FOUND");
-            return staged.Content ?? "";
-        }
-        if (Directory.Exists(path))
-            throw new HarnessException($"path is a directory: \"{displayPath}\"", "FS_NOT_REGULAR_FILE");
-        if (!File.Exists(path))
-            throw new HarnessException($"file not found: \"{displayPath}\"", "FS_NOT_FOUND");
+        var source = ResolveReadableSource(path, displayPath, state.VirtualFiles);
+        if (source.IsVirtual)
+            return source.VirtualContent ?? "";
         var length = new FileInfo(path).Length;
         if (length > MaxPreflightFileBytes)
             throw new HarnessException($"file exceeds maximum preflight size ({MaxPreflightFileBytes} bytes): \"{displayPath}\"", "PATCH_TOO_LARGE");

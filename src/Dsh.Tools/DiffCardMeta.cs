@@ -170,6 +170,11 @@ internal static class DiffCardMeta
         return EncodedJsonBytes(before) + EncodedJsonBytes(after) <= maxEncodedBytes;
     }
 
+    internal static int AllocateEntryBudget(int remainingBudget, int remainingEntries)
+        => remainingBudget <= 0 || remainingEntries <= 0
+            ? 0
+            : Math.Min(remainingBudget, Math.Max(MinEntryBudgetBytes, remainingBudget / remainingEntries));
+
     private static JsonArray BuildBoundedDiffs(IReadOnlyList<DiffCardEntry> entries, int totalDiffBudgetBytes)
     {
         var diffs = new JsonArray();
@@ -177,10 +182,7 @@ internal static class DiffCardMeta
         for (var index = 0; index < entries.Count; index++)
         {
             var entry = entries[index];
-            var remainingEntries = entries.Count - index;
-            var budget = remainingBudget <= 0
-                ? 0
-                : Math.Min(remainingBudget, Math.Max(MinEntryBudgetBytes, remainingBudget / remainingEntries));
+            var budget = AllocateEntryBudget(remainingBudget, entries.Count - index);
             if (budget == 0)
             {
                 diffs.Add(new JsonObject { ["path"] = entry.Path });

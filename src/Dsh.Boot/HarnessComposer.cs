@@ -12,10 +12,10 @@ public static class HarnessClientKinds
     public const string Tui = "TUI";
     public const string Android = "Android";
 
-    public static string FromClientName(string? clientName, string fallback = Host)
+    public static string? FromClientName(string? clientName)
     {
         if (string.IsNullOrWhiteSpace(clientName))
-            return fallback;
+            return null;
         var trimmed = clientName.Trim();
         var at = trimmed.IndexOf('@');
         var prefix = at >= 0 ? trimmed[..at] : trimmed;
@@ -35,7 +35,7 @@ public static class HarnessClientKinds
         }
         if (string.Equals(prefix, Host, StringComparison.OrdinalIgnoreCase))
             return Host;
-        return fallback;
+        return null;
     }
 }
 

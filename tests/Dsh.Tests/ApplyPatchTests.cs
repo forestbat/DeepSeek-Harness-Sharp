@@ -300,7 +300,7 @@ public sealed class ApplyPatchTests : IDisposable
         Assert.Equal("meta", card.Source);
         Assert.Contains(card.Lines, l => l.Kind == DiffLineKind.Delete && l.Text == lines[2000]);
         Assert.Contains(card.Lines, l => l.Kind == DiffLineKind.Add && l.Text == "line-2001-UPDATED");
-        Assert.Contains(card.Lines, l => l.Kind == DiffLineKind.Delete && l.Text.Contains("chars truncated", StringComparison.Ordinal));
+        Assert.Contains(card.Lines, l => l.Kind == DiffLineKind.Delete && l.Text.Contains("truncated", StringComparison.Ordinal));
     }
 
     [Fact]

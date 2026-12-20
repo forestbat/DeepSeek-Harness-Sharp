@@ -2,7 +2,7 @@ using System.Runtime.CompilerServices;
 
 namespace Dsh.Core;
 
-/** Associates a live session with the logical client kind that sent its active turn. */
+/** Associates a live session with its active turn client kind in process memory (best-effort across restarts or persistence reloads). */
 public static class SessionClientContext
 {
     private static readonly ConditionalWeakTable<Session, string> Clients = new();

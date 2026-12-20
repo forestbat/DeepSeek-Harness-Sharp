@@ -187,10 +187,22 @@ public static class SessionWorkingDirectory
             state.WorktreePaths = null;
             return;
         }
-        var resolved = LinkedWorktreeGit.Resolve(directory, [root]);
-        if (resolved is { } paths && (IsWithin(root, paths.CheckoutRoot) || IsWithin(paths.CheckoutRoot, root)))
-            state.WorktreePaths = new WorktreeGrantPaths(paths.GitDir, paths.CommonDir);
-        else
-            state.WorktreePaths = null;
+        try
+        {
+            var resolved = LinkedWorktreeGit.Resolve(directory, [root]);
+            if (resolved is { } paths)
+            {
+                var canonicalRoot = CanonicalFilePath.Canonicalize(root);
+                if (IsWithin(canonicalRoot, paths.CheckoutRoot) || IsWithin(paths.CheckoutRoot, canonicalRoot))
+                {
+                    state.WorktreePaths = new WorktreeGrantPaths(paths.GitDir, paths.CommonDir);
+                    return;
+                }
+            }
+        }
+        catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException or IOException)
+        {
+        }
+        state.WorktreePaths = null;
     }
 }

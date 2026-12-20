@@ -288,6 +288,27 @@ public sealed class LinkedWorktreeGitTests : IDisposable
         Assert.DoesNotContain(canonicalCommon, forgedOptions.ReadOnlyPaths);
     }
 
+    [Fact]
+    public void SymlinkedHeaderCwdAndWorktreeRoot_PermitsScopedGitWrites_WhenBothCanonicalizeToSameCheckout()
+    {
+        var realBase = Directory.CreateDirectory(Path.Combine(_tempDir, "real-base")).FullName;
+        var commonGitDir = CreateCommonGitRepository(Path.Combine("real-base", "repo-sym-root"));
+        var realWorktreeRoot = Path.Combine(realBase, "wt-sym-root");
+        CreateLinkedWorktreeFiles(commonGitDir, realWorktreeRoot, "wt-sym-root");
+
+        var symlinkParent = Path.Combine(_tempDir, "var-alias");
+        TryCreateSymbolicLink(symlinkParent, realBase, isDirectory: true);
+        var symlinkedCwd = Path.Combine(symlinkParent, "wt-sym-root");
+
+        var session = CreateSession(symlinkedCwd);
+        var adminLock = Path.Combine(commonGitDir, "worktrees", "wt-sym-root", "index.lock");
+        var headFile = Path.Combine(commonGitDir, "HEAD");
+        var hooksFile = Path.Combine(commonGitDir, "hooks", "pre-commit");
+
+        Assert.Null(SessionWorkingDirectory.OutsideRootApprovalReason(session, [adminLock, headFile]));
+        Assert.NotNull(SessionWorkingDirectory.OutsideRootApprovalReason(session, [hooksFile]));
+    }
+
     private Session CreateSession(string cwd)
     {
         var id = SessionId.Create($"session-{Guid.NewGuid():N}");
@@ -331,11 +352,14 @@ public sealed class LinkedWorktreeGitTests : IDisposable
         File.WriteAllText(Path.Combine(adminDir, "gitdir"), $"{dotGit}\n");
     }
 
-    private static void TryCreateSymbolicLink(string linkPath, string targetPath)
+    private static void TryCreateSymbolicLink(string linkPath, string targetPath, bool isDirectory = false)
     {
         try
         {
-            File.CreateSymbolicLink(linkPath, targetPath);
+            if (isDirectory)
+                Directory.CreateSymbolicLink(linkPath, targetPath);
+            else
+                File.CreateSymbolicLink(linkPath, targetPath);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
