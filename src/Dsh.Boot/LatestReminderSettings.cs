@@ -22,7 +22,7 @@ public sealed class LatestReminderSettings
     [YamlMember(Alias = "language")]
     public string? Language { get; set; }
 
-    /** 默认客户端名称标签，例如 Desktop、TUI、Host 或 Web；留空按启动入口决定。 */
+    /** 默认客户端名称标签，例如 Desktop、TUI、Host 或 Web；留空按请求客户端或启动入口决定。 */
     [YamlMember(Alias = "client")]
     public string? Client { get; set; }
 

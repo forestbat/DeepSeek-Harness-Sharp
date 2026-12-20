@@ -33,12 +33,24 @@ public sealed class LinkedWorktreeGitTests : IDisposable
     public void SessionStartedDirectlyInLinkedWorktree_PermitsCommonGitWrites_AndDeniesUnrelatedOutside()
     {
         var (commonGitDir, worktreeRoot) = CreateValidLinkedWorktree("repo-direct", "wt-direct");
+        var worktreeAdminDir = Path.Combine(commonGitDir, "worktrees", "wt-direct");
         var unrelated = Path.Combine(_tempDir, "outside-secret.txt");
         var session = CreateSession(worktreeRoot);
 
         Assert.Null(SessionWorkingDirectory.OutsideRootApprovalReason(
             session,
-            [Path.Combine(commonGitDir, "COMMIT_EDITMSG"), Path.Combine(commonGitDir, "refs", "heads", "main")]));
+            [
+                Path.Combine(worktreeAdminDir, "COMMIT_EDITMSG"),
+                Path.Combine(commonGitDir, "refs", "heads", "main"),
+                Path.Combine(commonGitDir, "objects", "pack", "tmp"),
+                Path.Combine(commonGitDir, "logs", "HEAD"),
+                Path.Combine(commonGitDir, "packed-refs"),
+                Path.Combine(commonGitDir, "HEAD"),
+            ]));
+
+        Assert.NotNull(SessionWorkingDirectory.OutsideRootApprovalReason(session, [Path.Combine(commonGitDir, "hooks", "pre-commit")]));
+        Assert.NotNull(SessionWorkingDirectory.OutsideRootApprovalReason(session, [Path.Combine(commonGitDir, "config")]));
+        Assert.NotNull(SessionWorkingDirectory.OutsideRootApprovalReason(session, [Path.Combine(commonGitDir, "modules", "sub", "config")]));
 
         var deniedReason = SessionWorkingDirectory.OutsideRootApprovalReason(session, [unrelated]);
         Assert.NotNull(deniedReason);
@@ -49,37 +61,54 @@ public sealed class LinkedWorktreeGitTests : IDisposable
     public void SessionStartedInLinkedWorktreeSubdirectory_PermitsCommonGitWrites()
     {
         var (commonGitDir, worktreeRoot) = CreateValidLinkedWorktree("repo-sub", "wt-sub");
+        var worktreeAdminDir = Path.Combine(commonGitDir, "worktrees", "wt-sub");
         var nestedDir = Path.Combine(worktreeRoot, "src", "module");
         Directory.CreateDirectory(nestedDir);
         var session = CreateSession(nestedDir);
 
         Assert.Null(SessionWorkingDirectory.OutsideRootApprovalReason(
             session,
-            [Path.Combine(commonGitDir, "index.lock")]));
+            [Path.Combine(worktreeAdminDir, "index.lock"), Path.Combine(commonGitDir, "refs", "heads", "main")]));
+        Assert.NotNull(SessionWorkingDirectory.OutsideRootApprovalReason(session, [Path.Combine(commonGitDir, "hooks", "post-commit")]));
+        Assert.NotNull(SessionWorkingDirectory.OutsideRootApprovalReason(session, [Path.Combine(commonGitDir, "config")]));
         var resolved = LinkedWorktreeGit.Resolve(nestedDir, [nestedDir]);
         Assert.NotNull(resolved);
         Assert.Equal(CanonicalFilePath.Canonicalize(commonGitDir), resolved.Value.CommonDir);
     }
 
     [Fact]
-    public void CdIntoAndOutOfLinkedWorktree_GrantsThenRevokesCommonGitRoot()
+    public void CdIntoAndOutOfLinkedWorktree_GrantsOnlyScopedWorktree_AndDeniesUnrelatedRepoWorktree()
     {
         var startingDir = Path.Combine(_tempDir, "start");
         var elsewhereDir = Path.Combine(_tempDir, "elsewhere");
         Directory.CreateDirectory(startingDir);
         Directory.CreateDirectory(elsewhereDir);
-        var (commonGitDir, worktreeRoot) = CreateValidLinkedWorktree("repo-cd", "wt-cd");
-        var commonTarget = Path.Combine(commonGitDir, "HEAD");
+        var commonGitDir = CreateCommonGitRepository("repo-cd");
+        var insideWorktree = Path.Combine(startingDir, ".worktrees", "wt-cd");
+        CreateLinkedWorktreeFiles(commonGitDir, insideWorktree, "wt-cd");
+        var (unrelatedCommon, unrelatedWorktree) = CreateValidLinkedWorktree("repo-unrelated", "wt-outside");
+        var commonHead = Path.Combine(commonGitDir, "HEAD");
+        var insideAdminLock = Path.Combine(commonGitDir, "worktrees", "wt-cd", "index.lock");
+        var commonHook = Path.Combine(commonGitDir, "hooks", "pre-commit");
+        var commonConfig = Path.Combine(commonGitDir, "config");
 
         var session = CreateSession(startingDir);
-        Assert.NotNull(SessionWorkingDirectory.OutsideRootApprovalReason(session, [commonTarget]));
+        Assert.NotNull(SessionWorkingDirectory.OutsideRootApprovalReason(session, [commonHead]));
 
-        SessionWorkingDirectory.Change(session, worktreeRoot);
-        Assert.Null(SessionWorkingDirectory.OutsideRootApprovalReason(session, [commonTarget]));
+        // Entering a worktree nested under the session write root opens narrow git metadata writes.
+        SessionWorkingDirectory.Change(session, insideWorktree);
+        Assert.Null(SessionWorkingDirectory.OutsideRootApprovalReason(session, [commonHead, insideAdminLock, Path.Combine(commonGitDir, "refs", "heads", "main")]));
+        Assert.NotNull(SessionWorkingDirectory.OutsideRootApprovalReason(session, [commonHook]));
+        Assert.NotNull(SessionWorkingDirectory.OutsideRootApprovalReason(session, [commonConfig]));
         Assert.NotNull(SessionWorkingDirectory.OutsideRootApprovalReason(session, [Path.Combine(_tempDir, "unrelated.txt")]));
 
+        // Changing into an unrelated linked worktree outside the permission root never grants its shared .git directory.
+        SessionWorkingDirectory.Change(session, unrelatedWorktree);
+        Assert.NotNull(SessionWorkingDirectory.OutsideRootApprovalReason(session, [Path.Combine(unrelatedCommon, "HEAD")]));
+        Assert.NotNull(SessionWorkingDirectory.OutsideRootApprovalReason(session, [Path.Combine(unrelatedCommon, "refs", "heads", "main")]));
+
         SessionWorkingDirectory.Change(session, elsewhereDir);
-        Assert.NotNull(SessionWorkingDirectory.OutsideRootApprovalReason(session, [commonTarget]));
+        Assert.NotNull(SessionWorkingDirectory.OutsideRootApprovalReason(session, [commonHead]));
     }
 
     [Fact]
@@ -196,9 +225,13 @@ public sealed class LinkedWorktreeGitTests : IDisposable
     }
 
     [Fact]
-    public void SubprocessSandboxOptions_AddsVerifiedCommonGitDirOnNonWindowsOnlyWhenAllowWrite()
+    public void SubprocessSandboxOptions_GrantsReadOnlyCommonDirOrNarrowWritableSubdirsOnNonWindows()
     {
         var (commonGitDir, worktreeRoot) = CreateValidLinkedWorktree("repo-sandbox", "wt-sandbox");
+        File.WriteAllText(Path.Combine(commonGitDir, "config"), "[core]\n\tbare = false\n");
+        Directory.CreateDirectory(Path.Combine(commonGitDir, "hooks"));
+        File.WriteAllText(Path.Combine(commonGitDir, "hooks", "pre-commit"), "#!/bin/sh\nexit 0\n");
+
         var scratch = Path.Combine(_tempDir, "scratch");
         Directory.CreateDirectory(scratch);
         var executable = OperatingSystem.IsWindows() ? Environment.ProcessPath! : "/bin/sh";
@@ -209,19 +242,38 @@ public sealed class LinkedWorktreeGitTests : IDisposable
         };
 
         var canonicalCommon = CanonicalFilePath.Canonicalize(commonGitDir);
+        var canonicalGitDir = CanonicalFilePath.Canonicalize(Path.Combine(commonGitDir, "worktrees", "wt-sandbox"));
+        var canonicalObjects = CanonicalFilePath.Canonicalize(Path.Combine(commonGitDir, "objects"));
+        var canonicalRefs = CanonicalFilePath.Canonicalize(Path.Combine(commonGitDir, "refs"));
+        var canonicalHead = CanonicalFilePath.Canonicalize(Path.Combine(commonGitDir, "HEAD"));
+        var canonicalConfig = CanonicalFilePath.Canonicalize(Path.Combine(commonGitDir, "config"));
+        var canonicalHooks = CanonicalFilePath.Canonicalize(Path.Combine(commonGitDir, "hooks"));
 
         var writable = SubprocessSandboxOptions.Create(spec, executable, scratch, allowRead: true, allowWrite: true, allowNetwork: false);
+        var readOnly = SubprocessSandboxOptions.Create(spec, executable, scratch, allowRead: true, allowWrite: false, allowNetwork: false);
         if (OperatingSystem.IsWindows())
         {
             Assert.DoesNotContain(canonicalCommon, writable.WritablePaths, StringComparer.OrdinalIgnoreCase);
+            Assert.DoesNotContain(canonicalGitDir, writable.WritablePaths, StringComparer.OrdinalIgnoreCase);
+            Assert.DoesNotContain(canonicalCommon, readOnly.ReadOnlyPaths, StringComparer.OrdinalIgnoreCase);
         }
         else
         {
-            Assert.Contains(canonicalCommon, writable.WritablePaths, StringComparer.Ordinal);
-        }
+            // Writable sandboxes grant only worktree admin, objects, and refs while keeping HEAD/config read-only and hooks ungranted.
+            Assert.DoesNotContain(canonicalCommon, writable.WritablePaths, StringComparer.Ordinal);
+            Assert.DoesNotContain(canonicalHooks, writable.WritablePaths, StringComparer.Ordinal);
+            Assert.DoesNotContain(canonicalConfig, writable.WritablePaths, StringComparer.Ordinal);
+            Assert.Contains(canonicalGitDir, writable.WritablePaths, StringComparer.Ordinal);
+            Assert.Contains(canonicalObjects, writable.WritablePaths, StringComparer.Ordinal);
+            Assert.Contains(canonicalRefs, writable.WritablePaths, StringComparer.Ordinal);
+            Assert.Contains(canonicalHead, writable.ReadOnlyPaths, StringComparer.Ordinal);
+            Assert.Contains(canonicalConfig, writable.ReadOnlyPaths, StringComparer.Ordinal);
 
-        var readOnly = SubprocessSandboxOptions.Create(spec, executable, scratch, allowRead: true, allowWrite: false, allowNetwork: false);
-        Assert.DoesNotContain(canonicalCommon, readOnly.WritablePaths);
+            // Read-only sandboxes expose the common git directory only through ReadOnlyPaths.
+            Assert.DoesNotContain(canonicalCommon, readOnly.WritablePaths, StringComparer.Ordinal);
+            Assert.DoesNotContain(canonicalGitDir, readOnly.WritablePaths, StringComparer.Ordinal);
+            Assert.Contains(canonicalCommon, readOnly.ReadOnlyPaths, StringComparer.Ordinal);
+        }
 
         // If commondir lies inside an AdditionalWritablePath or temporaryDirectory, it is not escalated outside it.
         var forgedSpec = new SubprocessSpawnSpec
@@ -232,6 +284,8 @@ public sealed class LinkedWorktreeGitTests : IDisposable
         };
         var forgedOptions = SubprocessSandboxOptions.Create(forgedSpec, executable, scratch, allowRead: true, allowWrite: true, allowNetwork: false);
         Assert.DoesNotContain(canonicalCommon, forgedOptions.WritablePaths);
+        Assert.DoesNotContain(canonicalObjects, forgedOptions.WritablePaths);
+        Assert.DoesNotContain(canonicalCommon, forgedOptions.ReadOnlyPaths);
     }
 
     private Session CreateSession(string cwd)

@@ -1,6 +1,7 @@
 using System.Collections.Frozen;
 using System.Globalization;
 using Dsh.Boot;
+using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Runtime;
 using Dsh.Runtime.Events;
@@ -11,7 +12,8 @@ public sealed record LatestReminderOptions(
     bool Enabled = true,
     string? TimeZone = null,
     string? Language = null,
-    string? Client = null);
+    string? Client = null,
+    bool HasExplicitClient = false);
 
 /** Appends a snapshot user-turn reminder with current local date, weekday, client label, and language before model requests. */
 public sealed class LatestReminder : IDisposable
@@ -41,6 +43,7 @@ public sealed class LatestReminder : IDisposable
     private readonly TimeZoneInfo? _configuredTimeZone;
     private readonly string _language;
     private readonly string _client;
+    private readonly bool _hasExplicitClient;
     private readonly TimeProvider _timeProvider;
     private readonly Logger _logger;
     private readonly Func<bool>? _unsubscribe;
@@ -51,6 +54,7 @@ public sealed class LatestReminder : IDisposable
         _configuredTimeZone = ValidateTimeZone(resolved.TimeZone);
         _language = ResolveLanguageName(resolved.Language);
         _client = NormalizeToken(resolved.Client, DefaultClient);
+        _hasExplicitClient = resolved.HasExplicitClient;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _logger = ctx.LoggerFor(PluginName);
         if (resolved.Enabled)
@@ -69,12 +73,13 @@ public sealed class LatestReminder : IDisposable
         var enabled = ReadBool(map, "enabled") ?? settings?.Enabled ?? true;
         var timeZone = ReadString(map, "time_zone", "timeZone") ?? settings?.TimeZone;
         var language = ReadString(map, "language") ?? settings?.Language;
-        var client = ReadString(map, "client")
-            ?? settings?.Client
+        var configuredClient = ReadString(map, "client") ?? settings?.Client;
+        var hasExplicitClient = !string.IsNullOrWhiteSpace(configuredClient);
+        var client = configuredClient
             ?? harnessOptions?.Client
             ?? (harnessOptions?.IsTui == true ? HarnessClientKinds.Tui : DefaultClient);
 
-        return new LatestReminderOptions(enabled, timeZone, language, client);
+        return new LatestReminderOptions(enabled, timeZone, language, client, hasExplicitClient);
     }
 
     public static string ResolveLanguageName(string? language)
@@ -85,21 +90,26 @@ public sealed class LatestReminder : IDisposable
         if (string.IsNullOrWhiteSpace(candidate))
             return "English";
         var normalized = candidate.Replace('_', '-');
-        if (LanguageNames.TryGetValue(normalized, out var exact))
-            return exact;
-        var dash = normalized.IndexOf('-');
-        if (dash > 0 && LanguageNames.TryGetValue(normalized[..dash], out var primary))
-            return primary;
+        for (var tag = normalized; tag.Length > 0;)
+        {
+            if (LanguageNames.TryGetValue(tag, out var matched))
+                return matched;
+            var dash = tag.LastIndexOf('-');
+            if (dash <= 0)
+                break;
+            tag = tag[..dash];
+        }
         return NormalizeToken(normalized, "English");
     }
 
-    public string FormatReminder()
+    public string FormatReminder(string? sessionClient = null)
     {
         var zone = _configuredTimeZone ?? TimeZoneInfo.Local;
         var localNow = TimeZoneInfo.ConvertTime(_timeProvider.GetUtcNow(), zone);
         var date = localNow.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         var weekday = localNow.ToString("dddd", CultureInfo.InvariantCulture);
-        return $"<system-reminder>\n{date},{weekday},{_client},{_language}\n</system-reminder>";
+        var effectiveClient = _hasExplicitClient ? _client : NormalizeToken(sessionClient, _client);
+        return $"<system-reminder>\n{date},{weekday},{effectiveClient},{_language}\n</system-reminder>";
     }
 
     public void Dispose() => _unsubscribe?.Invoke();
@@ -116,8 +126,9 @@ public sealed class LatestReminder : IDisposable
         {
             if (HasReminderMessage(enter.Messages) || !HasUserMessage(enter.Messages))
                 return decision;
+            var sessionClient = SessionClientContext.TryGetClient(notification.Payload.Agent.Session);
             var reminder = MessageFactory.CreateUserText(
-                FormatReminder(),
+                FormatReminder(sessionClient),
                 new PluginMessageSource(PluginName, ContextForms.Snapshot));
             return enter with { Messages = [.. enter.Messages, reminder] };
         }

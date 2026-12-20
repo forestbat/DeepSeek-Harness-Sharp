@@ -642,7 +642,7 @@ public static class HarnessEntrypoint
         using var app = await ConfigBoot.Compose(options, global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
         // TUI 只做 UI: 组合根负责把本机宿主拉起来并连上, 会话来源交给它。
         await using var localHost = entrypoint == "tui"
-            ? await ConnectLocalHostAsync(app.Home, default)
+            ? await ConnectLocalHostAsync(app.Home, options.Client, default)
             : null;
         if (localHost is not null)
             app.Ctx.SetOwn(Dsh.Workspace.WorkspaceHostProp.Name, localHost.Client);
@@ -660,12 +660,12 @@ public static class HarnessEntrypoint
     }
 
     /** 拉起本机宿主并连上; 返回的连接由调用方持有到 UI 结束。 */
-    private static async Task<ConnectedLocalHost> ConnectLocalHostAsync(HarnessHome home, CancellationToken cancellationToken)
+    private static async Task<ConnectedLocalHost> ConnectLocalHostAsync(HarnessHome home, string? clientName, CancellationToken cancellationToken)
     {
         await HostAutostart.EnsureRunningAsync(home, token: null, cancellationToken).ConfigureAwait(false);
         var stream = await Dsh.RemoteHost.RemoteHostConnector.ConnectAsync(home.Root, cancellationToken).ConfigureAwait(false);
         var client = await Dsh.RemoteHost.RemoteHostClient
-            .ConnectAsync(stream, token: null, clientName: null, cancellationToken).ConfigureAwait(false);
+            .ConnectAsync(stream, token: null, clientName: clientName, cancellationToken).ConfigureAwait(false);
         return new ConnectedLocalHost(client);
     }
 
@@ -681,7 +681,7 @@ public static class HarnessEntrypoint
     private static int RunGuiOnMainThread(HarnessHome home, string? resumeSessionId)
     {
         var cwd = Directory.GetCurrentDirectory();
-        using var app = ConfigBoot.Compose(new HarnessOptions(home, cwd, IsTui: false, OwnsSessions: false, Client: HarnessClientKinds.Host),
+        using var app = ConfigBoot.Compose(new HarnessOptions(home, cwd, IsTui: false, OwnsSessions: false, Client: HarnessClientKinds.Desktop),
             global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime).GetAwaiter().GetResult();
         return Dsh.Gui.GuiRunner.RunOnMainThread(app, cwd, resumeSessionId, StartLocalHostAsync, RestartLocalHostAsync);
     }

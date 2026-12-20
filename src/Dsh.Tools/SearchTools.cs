@@ -178,8 +178,10 @@ internal sealed class SearchDiagnostics(string workdir)
 {
     private const int MaxPreviewEntries = 3;
     private const int MaxEntryChars = 120;
+    private const int MaxTrackedPaths = 4096;
     private readonly List<string> _entries = [];
-    private readonly HashSet<string> _seenPaths = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _seenPaths = new(CanonicalFilePath.PathComparer);
+    private int _skippedCount;
 
     public Exception? RootError { get; private set; }
 
@@ -192,7 +194,12 @@ internal sealed class SearchDiagnostics(string workdir)
     public void Record(string path, Exception error)
     {
         var display = SearchFiles.DisplayPath(workdir, path);
-        if (!_seenPaths.Add(display))
+        if (_seenPaths.Contains(display))
+            return;
+        if (_seenPaths.Count < MaxTrackedPaths)
+            _seenPaths.Add(display);
+        _skippedCount++;
+        if (_entries.Count >= MaxPreviewEntries)
             return;
         var reason = string.IsNullOrWhiteSpace(error.Message)
             ? error.GetType().Name
@@ -203,13 +210,13 @@ internal sealed class SearchDiagnostics(string workdir)
 
     public string? FormatIncomplete()
     {
-        if (_entries.Count == 0)
+        if (_skippedCount == 0)
             return null;
-        var preview = string.Join("; ", _entries.Take(MaxPreviewEntries));
-        var remaining = _entries.Count - Math.Min(_entries.Count, MaxPreviewEntries);
+        var preview = string.Join("; ", _entries);
+        var remaining = _skippedCount - _entries.Count;
         var suffix = remaining > 0 ? $" (+{remaining} more)" : "";
-        var noun = _entries.Count == 1 ? "path" : "paths";
-        return $"Incomplete result: skipped {_entries.Count} unreadable or denied {noun}: {preview}{suffix}";
+        var noun = _skippedCount == 1 ? "path" : "paths";
+        return $"Incomplete result: skipped {_skippedCount} unreadable or denied {noun}: {preview}{suffix}";
     }
 }
 

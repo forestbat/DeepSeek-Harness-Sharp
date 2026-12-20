@@ -4,6 +4,7 @@ using Dsh.Agent;
 using Dsh.Boot;
 using Dsh.Core;
 using Dsh.Llm;
+using Dsh.RemoteHost;
 using Dsh.Runtime;
 using Microsoft.Extensions.Time.Testing;
 
@@ -34,9 +35,13 @@ public sealed class LatestReminderTests : IDisposable
     [Theory]
     [InlineData("zh", "Simplified Chinese")]
     [InlineData("zh-CN", "Simplified Chinese")]
+    [InlineData("zh-Hans-CN", "Simplified Chinese")]
     [InlineData("zh-TW", "Traditional Chinese")]
+    [InlineData("zh-Hant-TW", "Traditional Chinese")]
+    [InlineData("zh-Hant-HK", "Traditional Chinese")]
     [InlineData("en", "English")]
     [InlineData("en-US", "English")]
+    [InlineData("en-Latn-US", "English")]
     [InlineData("ja", "Japanese")]
     [InlineData("es", "Spanish")]
     [InlineData("fr", "French")]
@@ -246,6 +251,59 @@ public sealed class LatestReminderTests : IDisposable
 
         var bareCtx = new Context();
         Assert.Equal(HarnessClientKinds.Host, LatestReminder.ResolveOptions(bareCtx).Client);
+    }
+
+    [Fact]
+    public async Task RemoteHostClientName_RoutesEffectiveClientLabelThroughHostToLatestReminder()
+    {
+        Assert.Equal(HarnessClientKinds.Desktop, HarnessClientKinds.FromClientName("gui@workstation"));
+        Assert.Equal(HarnessClientKinds.Tui, HarnessClientKinds.FromClientName(HarnessClientKinds.Tui));
+        Assert.Equal(HarnessClientKinds.Web, HarnessClientKinds.FromClientName("web@workstation"));
+        Assert.Equal(HarnessClientKinds.Android, HarnessClientKinds.FromClientName("dsh-phone"));
+        Assert.Equal(HarnessClientKinds.Host, HarnessClientKinds.FromClientName("cli@workstation"));
+
+        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 12, 20, 8, 0, 0, TimeSpan.Zero));
+        await using var host = await HarnessHostFixture.CreateAsync("lr-client", TestContext.Current.CancellationToken);
+        var hostCtx = new Context();
+        using var reminder = new LatestReminder(
+            hostCtx,
+            new LatestReminderOptions(Enabled: true, TimeZone: "UTC", Language: "en", Client: HarnessClientKinds.Host, HasExplicitClient: false),
+            clock);
+
+        var streamGui = await RemoteHostConnector.ConnectAsync(host.Root, TestContext.Current.CancellationToken);
+        await using var guiClient = await RemoteHostClient.ConnectAsync(streamGui, null, "gui@laptop", TestContext.Current.CancellationToken);
+        var created = await guiClient.CreateSessionAsync(host.Environment.App.Home.Root, cancellationToken: TestContext.Current.CancellationToken);
+
+        var agent = RemoteHostMultiClientTests.Agent(host, created.Id);
+        Assert.Equal(HarnessClientKinds.Desktop, SessionClientContext.TryGetClient(agent.Session));
+
+        var userMessage = MessageFactory.CreateUserText("from desktop", new UserMessageSource());
+        var guiStep = await hostCtx.Waterfall(
+            new AgentPreStepNotification(new PreStepPayload(agent, [userMessage], turn: 1, step: 1, TestContext.Current.CancellationToken)),
+            () => new ValueTask<object?>(new PreStepDecision.Enter([userMessage])));
+        var guiText = Assert.IsType<TextBlock>(Assert.Single(Assert.IsType<UserMessage>(Assert.IsType<PreStepDecision.Enter>(guiStep).Messages[1]).Content)).Text;
+        Assert.Equal($"<system-reminder>\n2026-12-20,Sunday,{HarnessClientKinds.Desktop},English\n</system-reminder>", guiText);
+
+        // Sending a follow-up from Web over agent RPC updates the session's client context for the turn.
+        var streamWeb = await RemoteHostConnector.ConnectAsync(host.Root, TestContext.Current.CancellationToken);
+        await using var webClient = await RemoteHostClient.ConnectAsync(streamWeb, null, "web@browser", TestContext.Current.CancellationToken);
+        await webClient.ResumeSessionAsync(created.Id, cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal(HarnessClientKinds.Web, SessionClientContext.TryGetClient(agent.Session));
+
+        var streamTui = await RemoteHostConnector.ConnectAsync(host.Root, TestContext.Current.CancellationToken);
+        await using var tuiClient = await RemoteHostClient.ConnectAsync(streamTui, null, HarnessClientKinds.Tui, TestContext.Current.CancellationToken);
+        await tuiClient.ResumeSessionAsync(created.Id, cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal(HarnessClientKinds.Tui, SessionClientContext.TryGetClient(agent.Session));
+
+        // Explicit settings override still takes precedence over connected client identity.
+        var overrideCtx = new Context();
+        overrideCtx.SetOwn(LatestReminderSettings.PropName, new LatestReminderSettings { Client = "PinnedCustom" });
+        using var explicitReminder = new LatestReminder(overrideCtx, LatestReminder.ResolveOptions(overrideCtx), clock);
+        var overrideStep = await overrideCtx.Waterfall(
+            new AgentPreStepNotification(new PreStepPayload(agent, [userMessage], turn: 2, step: 1, TestContext.Current.CancellationToken)),
+            () => new ValueTask<object?>(new PreStepDecision.Enter([userMessage])));
+        var overrideText = Assert.IsType<TextBlock>(Assert.Single(Assert.IsType<UserMessage>(Assert.IsType<PreStepDecision.Enter>(overrideStep).Messages[1]).Content)).Text;
+        Assert.Contains(",PinnedCustom,", overrideText, StringComparison.Ordinal);
     }
 
     [Fact]

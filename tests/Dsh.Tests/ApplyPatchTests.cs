@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dsh.Agent;
@@ -429,6 +430,91 @@ public sealed class ApplyPatchTests : IDisposable
         Assert.Equal("A\n", await File.ReadAllTextAsync(insideFile, TestContext.Current.CancellationToken));
         Assert.Equal("b\n", await File.ReadAllTextAsync(blockedFile, TestContext.Current.CancellationToken));
         Assert.Equal("c\n", await File.ReadAllTextAsync(skippedFile, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task Execute_BoundsMetaAndCommittedValuesByUtf8JsonBytes_ForCjkAndHtmlEscapes()
+    {
+        var workspace = Path.Combine(_tempDir, "ws-cjk-bytes");
+        Directory.CreateDirectory(workspace);
+
+        var cjkLine = string.Concat(Enumerable.Repeat("中文泛型<T>&>测试", 25));
+        var patchBuilder = new StringBuilder();
+        patchBuilder.AppendLine("*** Begin Patch");
+        for (var fileIndex = 0; fileIndex < 4; fileIndex++)
+        {
+            var fileName = $"unicode-{fileIndex}.txt";
+            var lines = Enumerable.Range(1, 260).Select(line => $"{line:D3}:{cjkLine}").ToArray();
+            await File.WriteAllTextAsync(Path.Combine(workspace, fileName), $"{string.Join('\n', lines)}\n", TestContext.Current.CancellationToken);
+            patchBuilder.AppendLine($"*** Update File: {fileName}");
+            patchBuilder.AppendLine("@@");
+            patchBuilder.AppendLine($" 120:{cjkLine}");
+            patchBuilder.AppendLine($"-121:{cjkLine}");
+            patchBuilder.AppendLine($"+121:更新<R>&>{cjkLine}");
+            patchBuilder.AppendLine($" 122:{cjkLine}");
+        }
+        var hugeCjkDelete = string.Concat(Enumerable.Repeat("删除文档<Node>&值", 1800));
+        await File.WriteAllTextAsync(Path.Combine(workspace, "huge-cjk-delete.txt"), hugeCjkDelete, TestContext.Current.CancellationToken);
+        patchBuilder.AppendLine("*** Delete File: huge-cjk-delete.txt");
+        patchBuilder.AppendLine("*** End Patch");
+
+        var (_, tools, agent) = CreateFixture(workspace);
+        var result = await ExecutePatch(tools, agent, patchBuilder.ToString());
+        Assert.False(result.IsError, TextOf(result));
+        Assert.NotNull(result.Meta);
+
+        var metaUtf8Bytes = Encoding.UTF8.GetByteCount(result.Meta.Value.GetRawText());
+        Assert.True(metaUtf8Bytes <= ToolResultSpillOptions.DefaultMaxBytes,
+            $"Expected Meta UTF-8 byte count <= {ToolResultSpillOptions.DefaultMaxBytes}, got {metaUtf8Bytes}");
+
+        var value = Assert.IsType<ToolExecutionResult.Success>(result).Value;
+        Assert.NotEqual(JsonValueKind.Undefined, value.ValueKind);
+        var valueUtf8Bytes = Encoding.UTF8.GetByteCount(value.GetRawText());
+        Assert.True(valueUtf8Bytes <= ToolResultSpillOptions.DefaultMaxBytes,
+            $"Expected Value UTF-8 byte count <= {ToolResultSpillOptions.DefaultMaxBytes}, got {valueUtf8Bytes}");
+    }
+
+    [Fact]
+    public async Task Preflight_RejectsOversizedUpdateFile_AndDeletesLargeFileWithoutFullRead()
+    {
+        var workspace = Path.Combine(_tempDir, "ws-preflight-bounds");
+        Directory.CreateDirectory(workspace);
+
+        var oversizedUpdate = Path.Combine(workspace, "too-big.txt");
+        await using (var stream = File.Create(oversizedUpdate))
+            stream.SetLength(9 * 1024 * 1024);
+
+        var (_, tools, agent) = CreateFixture(workspace);
+        const string updateTooBigPatch = """
+            *** Begin Patch
+            *** Update File: too-big.txt
+            @@
+            -missing
+            +replacement
+            *** End Patch
+            """;
+        var updateResult = await ExecutePatch(tools, agent, updateTooBigPatch);
+        Assert.True(updateResult.IsError);
+        Assert.Equal("PATCH_TOO_LARGE", Assert.IsType<ToolExecutionResult.Failure>(updateResult).Error.Info?.Code);
+
+        var hugeDelete = Path.Combine(workspace, "huge-sparse-delete.txt");
+        await using (var stream = File.Create(hugeDelete))
+        {
+            await stream.WriteAsync("HEAD_MARKER\n"u8.ToArray(), TestContext.Current.CancellationToken);
+            stream.Seek(9 * 1024 * 1024, SeekOrigin.Begin);
+            await stream.WriteAsync("\nTAIL_MARKER\n"u8.ToArray(), TestContext.Current.CancellationToken);
+        }
+        const string deleteHugePatch = """
+            *** Begin Patch
+            *** Delete File: huge-sparse-delete.txt
+            *** End Patch
+            """;
+        var deleteResult = await ExecutePatch(tools, agent, deleteHugePatch);
+        Assert.False(deleteResult.IsError, TextOf(deleteResult));
+        Assert.False(File.Exists(hugeDelete));
+        Assert.NotNull(deleteResult.Meta);
+        var metaBytes = Encoding.UTF8.GetByteCount(deleteResult.Meta.Value.GetRawText());
+        Assert.True(metaBytes <= ToolResultSpillOptions.DefaultMaxBytes);
     }
 
     private static (Context Ctx, ToolRuntime Tools, IAgent Agent) CreateFixture(string workspace)

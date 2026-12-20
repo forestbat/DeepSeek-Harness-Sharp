@@ -329,6 +329,29 @@ public sealed class SearchPartialResultsTests : IDisposable
         return (ctx, tools, new FakeAgent(ctx, workspace));
     }
 
+    [Fact]
+    public void SearchDiagnostics_CapsPreviewListAndDeduplicatesByPlatformComparer()
+    {
+        var diagnostics = new SearchDiagnostics(_tempDir);
+        for (var i = 0; i < 4200; i++)
+            diagnostics.Record(Path.Combine(_tempDir, $"dir-{i}", "secret.txt"), new UnauthorizedAccessException("denied"));
+
+        var formatted = diagnostics.FormatIncomplete();
+        Assert.NotNull(formatted);
+        Assert.Contains("skipped 4200 unreadable or denied paths:", formatted, StringComparison.Ordinal);
+        Assert.Contains("(+4197 more)", formatted, StringComparison.Ordinal);
+
+        var dedupDiagnostics = new SearchDiagnostics(_tempDir);
+        dedupDiagnostics.Record(Path.Combine(_tempDir, "dup", "File.txt"), new UnauthorizedAccessException("denied"));
+        dedupDiagnostics.Record(Path.Combine(_tempDir, "DUP", "file.txt"), new UnauthorizedAccessException("denied"));
+        var dedupText = dedupDiagnostics.FormatIncomplete();
+        Assert.NotNull(dedupText);
+        if (OperatingSystem.IsWindows())
+            Assert.StartsWith("Incomplete result: skipped 1 unreadable or denied path:", dedupText, StringComparison.Ordinal);
+        else
+            Assert.StartsWith("Incomplete result: skipped 2 unreadable or denied paths:", dedupText, StringComparison.Ordinal);
+    }
+
     private static Task<ToolExecutionResult> ExecuteTool(ToolRuntime tools, IAgent agent, string name, JsonObject args)
         => tools.Execute(new ToolExecutionInput
         {

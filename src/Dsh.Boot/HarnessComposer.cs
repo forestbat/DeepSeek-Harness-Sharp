@@ -11,6 +11,32 @@ public static class HarnessClientKinds
     public const string Desktop = "Desktop";
     public const string Tui = "TUI";
     public const string Android = "Android";
+
+    public static string FromClientName(string? clientName, string fallback = Host)
+    {
+        if (string.IsNullOrWhiteSpace(clientName))
+            return fallback;
+        var trimmed = clientName.Trim();
+        var at = trimmed.IndexOf('@');
+        var prefix = at >= 0 ? trimmed[..at] : trimmed;
+        if (string.Equals(prefix, "gui", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(prefix, Desktop, StringComparison.OrdinalIgnoreCase))
+        {
+            return Desktop;
+        }
+        if (string.Equals(prefix, Tui, StringComparison.OrdinalIgnoreCase))
+            return Tui;
+        if (string.Equals(prefix, Web, StringComparison.OrdinalIgnoreCase))
+            return Web;
+        if (string.Equals(prefix, Android, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(prefix, "dsh-phone", StringComparison.OrdinalIgnoreCase))
+        {
+            return Android;
+        }
+        if (string.Equals(prefix, Host, StringComparison.OrdinalIgnoreCase))
+            return Host;
+        return fallback;
+    }
 }
 
 public sealed record HarnessOptions(

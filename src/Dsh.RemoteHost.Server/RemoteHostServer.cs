@@ -184,7 +184,7 @@ public sealed class RemoteHostServer(
                 return [];
             List<JsonRpcTarget> targets = [];
             var uploads = Uploads;
-            if (backend.Agent is { } agent) targets.Add(new(RpcTargetMetadata.FromShape<IAgentRpc>(), new HostAgentMethods(agent, Authorize, SessionCwdFor)));
+            if (backend.Agent is { } agent) targets.Add(new(RpcTargetMetadata.FromShape<IAgentRpc>(), new HostAgentMethods(agent, Authorize, SessionCwdFor, () => _clientName)));
             if (backend.Pty is { } pty)
                 targets.Add(new(RpcTargetMetadata.FromShape<IPtyRpc>(), new HostPtyMethods(pty, Authorize, (subscriptionId, ptyId) => StartPtyPumpAsync(pty, subscriptionId, ptyId), _ptyPumps.Stop, ptyId => _shareScope?.TrackPty(ptyId))));
             if (backend.Files is { } files) targets.Add(new(RpcTargetMetadata.FromShape<IFilesRpc>(), new HostFileMethods(files, uploads, Authorize)));
@@ -386,13 +386,13 @@ public sealed class RemoteHostServer(
         public async Task<RemoteSessionSummary> CreateSessionAsync(RemoteSessionCreateRequest request, CancellationToken cancellationToken)
         {
             var grant = Authorize(new(HostShareCapabilities.Agent, Path: request.Cwd, Intent: "write"));
-            return await Backend.Session.CreateSessionAsync(grant.ResolvedPath ?? request.Cwd, request.Route, request.Provider, cancellationToken).ConfigureAwait(false);
+            return await Backend.Session.CreateSessionForClientAsync(grant.ResolvedPath ?? request.Cwd, request.Route, request.Provider, _clientName, cancellationToken).ConfigureAwait(false);
         }
 
         public async Task<RemoteSessionSummary> ResumeSessionAsync(RemoteSessionRef request, CancellationToken cancellationToken)
         {
             _ = await AuthorizeSessionAsync(request.SessionId, cancellationToken).ConfigureAwait(false);
-            return await Backend.Session.ResumeSessionAsync(request.SessionId, request.Route, request.Provider, cancellationToken).ConfigureAwait(false);
+            return await Backend.Session.ResumeSessionForClientAsync(request.SessionId, request.Route, request.Provider, _clientName, cancellationToken).ConfigureAwait(false);
         }
 
         public async Task<RemoteSubscriptionRef> SubscribeAsync(RemoteSubscribeRequest request, CancellationToken cancellationToken)
@@ -415,7 +415,7 @@ public sealed class RemoteHostServer(
         public async Task<bool> SendMessageAsync(RemoteMessageRequest request, CancellationToken cancellationToken)
         {
             _ = await AuthorizeSessionAsync(request.SessionId, cancellationToken).ConfigureAwait(false);
-            await Backend.Session.SendMessageAsync(request.SessionId, request.Text, request.Images ?? [], cancellationToken).ConfigureAwait(false);
+            await Backend.Session.SendMessageForClientAsync(request.SessionId, request.Text, request.Images ?? [], _clientName, cancellationToken).ConfigureAwait(false);
             return true;
         }
 

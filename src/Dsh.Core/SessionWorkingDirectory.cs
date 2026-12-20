@@ -22,12 +22,17 @@ public static class SessionWorkingDirectory
 
     private static readonly ConditionalWeakTable<Session, WorktreeGrantState> WorktreeGrants = new();
 
+    private static readonly string[] AllowedCommonGitSubdirs = ["objects", "refs", "logs"];
+    private static readonly string[] AllowedCommonGitFiles = ["HEAD", "packed-refs", "packed-refs.lock"];
+
     private enum GrantMode
     {
         Unregistered,
         Tracked,
         Released,
     }
+
+    private readonly record struct WorktreeGrantPaths(string GitDir, string CommonDir);
 
     private sealed class WorktreeGrantState
     {
@@ -36,7 +41,7 @@ public static class SessionWorkingDirectory
         public GrantMode Mode = GrantMode.Unregistered;
         public bool Hooked;
         public string? ResolvedForCwd;
-        public string? CommonDir;
+        public WorktreeGrantPaths? WorktreePaths;
         public Action<Session, SessionEvent>? Handler;
     }
 
@@ -99,21 +104,34 @@ public static class SessionWorkingDirectory
     {
         if (session.Header.Cwd is not { } root)
             return null;
-        var commonDir = ActiveCommonDir(session);
-        var outside = targets.FirstOrDefault(target => !IsPermittedTarget(root, commonDir, target));
+        var worktree = ActiveWorktreePaths(session);
+        var outside = targets.FirstOrDefault(target => !IsPermittedTarget(root, worktree, target));
         return outside is null ? null : $"{OutsideRootReason}：{outside}（权限根：{root}）";
     }
 
-    private static bool IsPermittedTarget(string root, string? commonDir, string target)
+    private static bool IsPermittedTarget(string root, WorktreeGrantPaths? worktree, string target)
     {
         if (IsWithin(root, target))
             return true;
-        if (commonDir is null)
+        if (worktree is not { } paths)
             return false;
-        return CanonicalFilePath.IsWithin(commonDir, CanonicalFilePath.Canonicalize(target));
+        var canonicalTarget = CanonicalFilePath.Canonicalize(target);
+        if (CanonicalFilePath.IsWithin(paths.GitDir, canonicalTarget))
+            return true;
+        foreach (var subdir in AllowedCommonGitSubdirs)
+        {
+            if (CanonicalFilePath.IsWithin(Path.Combine(paths.CommonDir, subdir), canonicalTarget))
+                return true;
+        }
+        foreach (var file in AllowedCommonGitFiles)
+        {
+            if (string.Equals(canonicalTarget, CanonicalFilePath.Canonicalize(Path.Combine(paths.CommonDir, file)), CanonicalFilePath.PathComparison))
+                return true;
+        }
+        return false;
     }
 
-    private static string? ActiveCommonDir(Session session)
+    private static WorktreeGrantPaths? ActiveWorktreePaths(Session session)
     {
         if (session.Header.Cwd is null)
             return null;
@@ -126,7 +144,7 @@ public static class SessionWorkingDirectory
             var currentCwd = session.WorkingDirectory;
             if (!string.Equals(state.ResolvedForCwd, currentCwd, CanonicalFilePath.PathComparison))
                 RefreshLocked(session, state, currentCwd);
-            return state.CommonDir;
+            return state.WorktreePaths;
         }
     }
 
@@ -152,7 +170,7 @@ public static class SessionWorkingDirectory
     private static void ClearGrantLocked(Session session, WorktreeGrantState state, GrantMode nextMode)
     {
         state.Mode = nextMode;
-        state.CommonDir = null;
+        state.WorktreePaths = null;
         state.ResolvedForCwd = null;
         if (state.Hooked && state.Handler is not null)
         {
@@ -166,9 +184,13 @@ public static class SessionWorkingDirectory
         state.ResolvedForCwd = directory;
         if (session.Header.Cwd is not { } root)
         {
-            state.CommonDir = null;
+            state.WorktreePaths = null;
             return;
         }
-        state.CommonDir = LinkedWorktreeGit.Resolve(directory, [root])?.CommonDir;
+        var resolved = LinkedWorktreeGit.Resolve(directory, [root]);
+        if (resolved is { } paths && (IsWithin(root, paths.CheckoutRoot) || IsWithin(paths.CheckoutRoot, root)))
+            state.WorktreePaths = new WorktreeGrantPaths(paths.GitDir, paths.CommonDir);
+        else
+            state.WorktreePaths = null;
     }
 }

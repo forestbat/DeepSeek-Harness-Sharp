@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dsh.Agent;
@@ -9,15 +10,20 @@ internal readonly record struct DiffCardEntry(string Path, string? OldText, stri
 
 internal static class DiffCardMeta
 {
-    /** Align diff metadata bounds with ToolResultSpillOptions so session history stays bounded. */
-    internal const int MaxTotalDiffChars = (int)(ToolResultSpillOptions.DefaultMaxBytes / 2);
+    /** Align diff metadata bounds with ToolResultSpillOptions UTF-8 byte limits so serialized session history stays bounded. */
+    internal const int MaxMetaBytes = (int)ToolResultSpillOptions.DefaultMaxBytes;
+    internal const int MaxTotalDiffBytes = (int)(ToolResultSpillOptions.DefaultMaxBytes / 2);
     internal const int CompactThresholdChars = ToolResultSpillOptions.DefaultHeadChars;
-    private const int MinEntryBudgetChars = 512;
+    internal const int MinEntryBudgetBytes = 512;
     private const int DefaultContextLines = 3;
     private const int HeadWeight = 4;
     private const int TotalWeight = 5;
-    private const int MinMarkerBudgetChars = 64;
-    private const int EstimatedMarkerOverheadChars = 48;
+    private const int MinMarkerBudgetBytes = 96;
+    private const int MaxUtf8JsonCharExpansion = 6;
+    private const int PerEntryJsonOverheadBytes = 64;
+
+    internal static int EncodedJsonBytes(string? text)
+        => string.IsNullOrEmpty(text) ? 0 : JsonEncodedText.Encode(text).EncodedUtf8Bytes.Length;
 
     internal static JsonElement PresentDiffMeta(JsonElement args, JsonElement value, string? verb = null)
     {
@@ -32,93 +38,175 @@ internal static class DiffCardMeta
 
     internal static JsonElement Present(string title, IReadOnlyList<DiffCardEntry> entries, IReadOnlyList<string> locations)
     {
-        var diffs = BuildBoundedDiffs(entries);
         var locationNodes = new JsonArray();
         foreach (var location in locations)
             locationNodes.Add(new JsonObject { ["path"] = location });
+        var envelope = new JsonObject
+        {
+            ["card"] = ToolCardKinds.Diff,
+            ["title"] = title,
+            ["locations"] = locationNodes,
+        };
+        var baseEnvelopeBytes = Encoding.UTF8.GetByteCount(envelope.ToJsonString());
+        var reservedOverhead = baseEnvelopeBytes + (entries.Count * PerEntryJsonOverheadBytes) + 64;
+        var diffBudget = Math.Min(MaxTotalDiffBytes, Math.Max(0, MaxMetaBytes - reservedOverhead));
+
+        var diffs = BuildBoundedDiffs(entries, diffBudget);
         var view = new JsonObject
         {
             ["card"] = ToolCardKinds.Diff,
             ["title"] = title,
             ["diffs"] = diffs,
-            ["locations"] = locationNodes,
+            ["locations"] = JsonNode.Parse(locationNodes.ToJsonString()),
         };
-        return JsonDocument.Parse(view.ToJsonString()).RootElement;
+        var json = view.ToJsonString();
+        if (Encoding.UTF8.GetByteCount(json) > MaxMetaBytes)
+        {
+            view["diffs"] = new JsonArray();
+            json = view.ToJsonString();
+            if (Encoding.UTF8.GetByteCount(json) > MaxMetaBytes)
+            {
+                view["locations"] = new JsonArray();
+                view["title"] = BoundText(title, Math.Max(64, MaxMetaBytes - 128));
+                json = view.ToJsonString();
+            }
+        }
+        return JsonDocument.Parse(json).RootElement;
     }
 
-    internal static (string? OldText, string? NewText) CompactAndBoundPair(string? before, string? after, int maxChars)
+    internal static (string? OldText, string? NewText) CompactAndBoundPair(string? before, string? after, int maxEncodedBytes)
     {
-        if (before is not null && after is not null && before.Length + after.Length > CompactThresholdChars)
+        if (before is not null && after is not null
+            && (before.Length + after.Length > CompactThresholdChars
+                || !FitsEncodedBudget(before, after, maxEncodedBytes)))
+        {
             (before, after) = CompactCommonContext(before, after);
-        if (maxChars <= 0)
+        }
+        if (maxEncodedBytes <= 0)
             return (null, null);
-        var oldLen = before?.Length ?? 0;
-        var newLen = after?.Length ?? 0;
-        if (oldLen + newLen <= maxChars)
+        if (FitsEncodedBudget(before, after, maxEncodedBytes))
             return (before, after);
-        var (oldBudget, newBudget) = SplitPairBudget(before, after, maxChars);
+        var (oldBudget, newBudget) = SplitPairBudget(before, after, maxEncodedBytes);
         return (
             before is null ? null : BoundText(before, oldBudget),
             after is null ? null : BoundText(after, newBudget));
     }
 
-    internal static string BoundText(string text, int maxChars)
+    internal static string BoundText(string text, int maxEncodedBytes)
     {
-        if (text.Length <= maxChars)
-            return text;
-        if (maxChars <= 0)
+        if (maxEncodedBytes <= 0 || text.Length == 0)
             return "";
-        if (maxChars < MinMarkerBudgetChars)
-            return SliceSurrogateSafe(text, 0, maxChars);
-        var tentative = Math.Max(0, maxChars - EstimatedMarkerOverheadChars);
-        var initialHead = tentative * HeadWeight / TotalWeight;
-        var initialTail = tentative - initialHead;
-        var marker = $"\n[... {text.Length - initialHead - initialTail} chars truncated ...]\n";
-        var available = Math.Max(0, maxChars - marker.Length);
-        var headLength = available * HeadWeight / TotalWeight;
-        var tailLength = available - headLength;
-        var head = SliceSurrogateSafe(text, 0, headLength);
-        var tail = SliceSurrogateSafe(text, text.Length - tailLength, tailLength);
-        return $"{head}{marker}{tail}";
+        if (text.Length * MaxUtf8JsonCharExpansion <= maxEncodedBytes || EncodedJsonBytes(text) <= maxEncodedBytes)
+            return text;
+        if (maxEncodedBytes < MinMarkerBudgetBytes)
+            return BoundPrefixByBytes(text, maxEncodedBytes);
+
+        var low = 0;
+        var high = text.Length;
+        string? best = null;
+        while (low <= high)
+        {
+            var mid = low + ((high - low) / 2);
+            var candidate = BuildTruncatedCandidate(text, mid);
+            if (EncodedJsonBytes(candidate) <= maxEncodedBytes)
+            {
+                best = candidate;
+                low = mid + 1;
+            }
+            else
+            {
+                high = mid - 1;
+            }
+        }
+        if (best is not null && EncodedJsonBytes(best) <= maxEncodedBytes)
+            return best;
+        return BoundPrefixByBytes(text, maxEncodedBytes);
     }
 
-    private static JsonArray BuildBoundedDiffs(IReadOnlyList<DiffCardEntry> entries)
+    private static string BuildTruncatedCandidate(string text, int keptChars)
+    {
+        if (keptChars <= 0)
+            return $"\n[... {text.Length} chars truncated ...]\n";
+        if (keptChars >= text.Length)
+            return text;
+        var headLen = keptChars * HeadWeight / TotalWeight;
+        var tailLen = keptChars - headLen;
+        var head = SliceSurrogateSafe(text, 0, headLen);
+        var tailStart = Math.Max(head.Length, text.Length - tailLen);
+        var tail = SliceSurrogateSafe(text, tailStart, text.Length - tailStart);
+        var omitted = text.Length - head.Length - tail.Length;
+        if (omitted <= 0)
+            return text;
+        return $"{head}\n[... {omitted} chars truncated ...]\n{tail}";
+    }
+
+    private static string BoundPrefixByBytes(string text, int maxEncodedBytes)
+    {
+        var low = 0;
+        var high = text.Length;
+        var best = "";
+        while (low <= high)
+        {
+            var mid = low + ((high - low) / 2);
+            var prefix = SliceSurrogateSafe(text, 0, mid);
+            if (EncodedJsonBytes(prefix) <= maxEncodedBytes)
+            {
+                best = prefix;
+                low = mid + 1;
+            }
+            else
+            {
+                high = mid - 1;
+            }
+        }
+        return best;
+    }
+
+    private static bool FitsEncodedBudget(string? before, string? after, int maxEncodedBytes)
+    {
+        var rawTotal = (before?.Length ?? 0) + (after?.Length ?? 0);
+        if (rawTotal * MaxUtf8JsonCharExpansion <= maxEncodedBytes)
+            return true;
+        return EncodedJsonBytes(before) + EncodedJsonBytes(after) <= maxEncodedBytes;
+    }
+
+    private static JsonArray BuildBoundedDiffs(IReadOnlyList<DiffCardEntry> entries, int totalDiffBudgetBytes)
     {
         var diffs = new JsonArray();
-        var remainingBudget = MaxTotalDiffChars;
+        var remainingBudget = totalDiffBudgetBytes;
         for (var index = 0; index < entries.Count; index++)
         {
             var entry = entries[index];
             var remainingEntries = entries.Count - index;
             var budget = remainingBudget <= 0
                 ? 0
-                : Math.Min(remainingBudget, Math.Max(MinEntryBudgetChars, remainingBudget / remainingEntries));
+                : Math.Min(remainingBudget, Math.Max(MinEntryBudgetBytes, remainingBudget / remainingEntries));
             if (budget == 0)
             {
                 diffs.Add(new JsonObject { ["path"] = entry.Path });
                 continue;
             }
             var (oldText, newText) = CompactAndBoundPair(entry.OldText, entry.NewText, budget);
-            remainingBudget = Math.Max(0, remainingBudget - (oldText?.Length ?? 0) - (newText?.Length ?? 0));
+            remainingBudget = Math.Max(0, remainingBudget - EncodedJsonBytes(oldText) - EncodedJsonBytes(newText));
             diffs.Add(new JsonObject { ["path"] = entry.Path, ["oldText"] = oldText, ["newText"] = newText });
         }
         return diffs;
     }
 
-    private static (int OldBudget, int NewBudget) SplitPairBudget(string? before, string? after, int maxChars)
+    private static (int OldBudget, int NewBudget) SplitPairBudget(string? before, string? after, int maxEncodedBytes)
     {
-        var oldLen = before?.Length ?? 0;
-        var newLen = after?.Length ?? 0;
-        if (before is null || oldLen == 0)
-            return (0, maxChars);
-        if (after is null || newLen == 0)
-            return (maxChars, 0);
-        var half = maxChars / 2;
-        if (oldLen <= half)
-            return (oldLen, maxChars - oldLen);
-        if (newLen <= half)
-            return (maxChars - newLen, newLen);
-        return (half, maxChars - half);
+        var oldBytes = EncodedJsonBytes(before);
+        var newBytes = EncodedJsonBytes(after);
+        if (before is null || oldBytes == 0)
+            return (0, maxEncodedBytes);
+        if (after is null || newBytes == 0)
+            return (maxEncodedBytes, 0);
+        var half = maxEncodedBytes / 2;
+        if (oldBytes <= half)
+            return (oldBytes, maxEncodedBytes - oldBytes);
+        if (newBytes <= half)
+            return (maxEncodedBytes - newBytes, newBytes);
+        return (half, maxEncodedBytes - half);
     }
 
     private static (string OldText, string NewText) CompactCommonContext(string before, string after)

@@ -7,7 +7,8 @@ namespace Dsh.RemoteHost;
 internal sealed class HostAgentMethods(
     IRemoteAgentBackend backend,
     Func<HostShareAccessRequest, HostShareAccessGrant> authorize,
-    Func<string, string?> sessionCwdLookup) : IAgentRpc
+    Func<string, string?> sessionCwdLookup,
+    Func<string?>? clientNameLookup = null) : IAgentRpc
 {
     public async Task<IReadOnlyList<RemoteAgentCatalogEntry>> CatalogAsync(CancellationToken cancellationToken)
     {
@@ -19,13 +20,13 @@ internal sealed class HostAgentMethods(
     {
         var grant = authorize(new(HostShareCapabilities.Agent, Path: request.ProjectPath, Intent: "write"));
         var target = grant.ResolvedPath is { } path ? request with { ProjectPath = path } : request;
-        return await backend.StartAgentAsync(target, cancellationToken).ConfigureAwait(false);
+        return await backend.StartAgentForClientAsync(target, clientNameLookup?.Invoke(), cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<bool> PromptAsync(RemoteAgentPrompt request, CancellationToken cancellationToken)
     {
         _ = authorize(new(HostShareCapabilities.Agent, SessionCwd: RequireCwd(request.SessionId)));
-        await backend.PromptAgentAsync(request.SessionId, request.Text, cancellationToken).ConfigureAwait(false);
+        await backend.PromptAgentForClientAsync(request.SessionId, request.Text, clientNameLookup?.Invoke(), cancellationToken).ConfigureAwait(false);
         return true;
     }
 
@@ -46,7 +47,7 @@ internal sealed class HostAgentMethods(
     public async Task<RemoteSessionSummary> ResumeAsync(RemoteSessionRef request, CancellationToken cancellationToken)
     {
         _ = authorize(new(HostShareCapabilities.Agent, SessionCwd: RequireCwd(request.SessionId)));
-        return await backend.ResumeAgentAsync(request.SessionId, cancellationToken).ConfigureAwait(false);
+        return await backend.ResumeAgentForClientAsync(request.SessionId, clientNameLookup?.Invoke(), cancellationToken).ConfigureAwait(false);
     }
 
     private string? RequireCwd(string sessionId) => sessionCwdLookup(sessionId) ?? "";
