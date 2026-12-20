@@ -204,9 +204,7 @@ public static class LinkedWorktreeGit
     {
         try
         {
-            var info = new FileInfo(path);
-            return info.LinkTarget is not null
-                || ((info.Attributes != (FileAttributes)(-1)) && (info.Attributes & FileAttributes.ReparsePoint) != 0);
+            return FilePathAccess.IsSymbolicLinkOrReparsePoint(path);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {

@@ -9,7 +9,7 @@ public abstract record MessageSource
     public abstract string Kind { get; }
 }
 
-public sealed record UserMessageSource(string? ClientTimeZone = null) : MessageSource
+public sealed record UserMessageSource : MessageSource
 {
     public override string Kind => "user";
 }
@@ -66,8 +66,7 @@ public sealed class MessageSourceJsonConverter : JsonConverter<MessageSource>
         var kind = root.GetProperty("kind").GetString() ?? throw new JsonException("message source missing \"kind\"");
         return kind switch
         {
-            "user" => new UserMessageSource(
-                root.TryGetProperty("clientTimeZone", out var clientTimeZone) ? clientTimeZone.GetString() : null),
+            "user" => new UserMessageSource(),
             "plugin" => new PluginMessageSource(
                 root.GetProperty("plugin").GetString() ?? throw new JsonException("plugin source missing plugin"),
                 root.TryGetProperty("form", out var form) ? form.GetString() : null,
@@ -101,9 +100,6 @@ public sealed class MessageSourceJsonConverter : JsonConverter<MessageSource>
         writer.WriteString("kind", value.Kind);
         switch (value)
         {
-            case UserMessageSource { ClientTimeZone: { } clientTimeZone }:
-                writer.WriteString("clientTimeZone", clientTimeZone);
-                break;
             case PluginMessageSource plugin:
                 writer.WriteString("plugin", plugin.Plugin);
                 if (plugin.Form is { } form)

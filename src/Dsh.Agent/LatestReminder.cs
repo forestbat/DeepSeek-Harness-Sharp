@@ -17,7 +17,7 @@ public sealed record LatestReminderOptions(
 public sealed class LatestReminder : IDisposable
 {
     public const string PluginName = "latest-reminder";
-    public const string DefaultClient = "Host";
+    public const string DefaultClient = HarnessClientKinds.Host;
 
     private static readonly FrozenDictionary<string, string> LanguageNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
     {
@@ -42,6 +42,7 @@ public sealed class LatestReminder : IDisposable
     private readonly string _language;
     private readonly string _client;
     private readonly TimeProvider _timeProvider;
+    private readonly Logger _logger;
     private readonly Func<bool>? _unsubscribe;
 
     public LatestReminder(Context ctx, LatestReminderOptions? options = null, TimeProvider? timeProvider = null)
@@ -51,6 +52,7 @@ public sealed class LatestReminder : IDisposable
         _language = ResolveLanguageName(resolved.Language);
         _client = NormalizeToken(resolved.Client, DefaultClient);
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _logger = ctx.LoggerFor(PluginName);
         if (resolved.Enabled)
             _unsubscribe = ctx.OnWaterfall<AgentPreStepNotification>(PreStep, new EventOptions { Global = true });
     }
@@ -70,7 +72,7 @@ public sealed class LatestReminder : IDisposable
         var client = ReadString(map, "client")
             ?? settings?.Client
             ?? harnessOptions?.Client
-            ?? (harnessOptions?.IsTui == true ? "TUI" : DefaultClient);
+            ?? (harnessOptions?.IsTui == true ? HarnessClientKinds.Tui : DefaultClient);
 
         return new LatestReminderOptions(enabled, timeZone, language, client);
     }
@@ -91,13 +93,13 @@ public sealed class LatestReminder : IDisposable
         return NormalizeToken(normalized, "English");
     }
 
-    public string FormatReminder(string? clientTimeZone = null)
+    public string FormatReminder()
     {
-        var zone = ResolveTurnTimeZone(clientTimeZone);
+        var zone = _configuredTimeZone ?? TimeZoneInfo.Local;
         var localNow = TimeZoneInfo.ConvertTime(_timeProvider.GetUtcNow(), zone);
         var date = localNow.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         var weekday = localNow.ToString("dddd", CultureInfo.InvariantCulture);
-        return $"<system-reminder>\n{date},{weekday},,{_client},{_language}\n</system-reminder>";
+        return $"<system-reminder>\n{date},{weekday},{_client},{_language}\n</system-reminder>";
     }
 
     public void Dispose() => _unsubscribe?.Invoke();
@@ -110,31 +112,24 @@ public sealed class LatestReminder : IDisposable
         var decision = await next().ConfigureAwait(false);
         if (decision is not PreStepDecision.Enter enter || notification.Payload.Signal.IsCancellationRequested)
             return decision;
-        if (HasReminderMessage(enter.Messages))
-            return decision;
-
-        var userSource = enter.Messages
-            .OfType<UserMessage>()
-            .Select(message => message.Source)
-            .OfType<UserMessageSource>()
-            .LastOrDefault();
-        if (userSource is null)
-            return decision;
-
-        var reminder = MessageFactory.CreateUserText(
-            FormatReminder(userSource.ClientTimeZone),
-            new PluginMessageSource(PluginName, ContextForms.Snapshot));
-        return enter with { Messages = [.. enter.Messages, reminder] };
-    }
-
-    private TimeZoneInfo ResolveTurnTimeZone(string? clientTimeZone)
-    {
-        if (!string.IsNullOrWhiteSpace(clientTimeZone)
-            && TimeZoneInfo.TryFindSystemTimeZoneById(clientTimeZone.Trim(), out var clientZone))
+        try
         {
-            return clientZone;
+            if (HasReminderMessage(enter.Messages) || !HasUserMessage(enter.Messages))
+                return decision;
+            var reminder = MessageFactory.CreateUserText(
+                FormatReminder(),
+                new PluginMessageSource(PluginName, ContextForms.Snapshot));
+            return enter with { Messages = [.. enter.Messages, reminder] };
         }
-        return _configuredTimeZone ?? TimeZoneInfo.Local;
+        catch (OperationCanceledException) when (notification.Payload.Signal.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception error)
+        {
+            _logger.Warn($"latest-reminder skipped: {error.Message}");
+            return decision;
+        }
     }
 
     private static TimeZoneInfo? ValidateTimeZone(string? timeZone)
@@ -148,6 +143,9 @@ public sealed class LatestReminder : IDisposable
 
     private static bool HasReminderMessage(IReadOnlyList<Dsh.Llm.Message> messages)
         => messages.Any(message => message is UserMessage { Source: PluginMessageSource { Plugin: PluginName } });
+
+    private static bool HasUserMessage(IReadOnlyList<Dsh.Llm.Message> messages)
+        => messages.Any(message => message is UserMessage { Source: UserMessageSource });
 
     private static string NormalizeToken(string? value, string fallback)
     {

@@ -146,6 +146,79 @@ public sealed class SearchPartialResultsTests : IDisposable
     }
 
     [Fact]
+    public async Task GlobAndGrep_AuthorizeAndAuditSearchRootOnce_AndProtectUnauthorizedRoots()
+    {
+        var homeDir = Path.Combine(_tempDir, "root-auth-home");
+        var workspace = Path.Combine(_tempDir, "root-auth-ws");
+        var filePath = Path.Combine(workspace, "item.txt");
+        Directory.CreateDirectory(homeDir);
+        Directory.CreateDirectory(workspace);
+        await File.WriteAllTextAsync(filePath, "needle item\n", TestContext.Current.CancellationToken);
+
+        var home = HarnessHome.Resolve(homeDir);
+        File.WriteAllText(home.SettingsFile, "safety:\n  autoApprove: false\n");
+        var canonicalWorkspace = CanonicalFilePath.Canonicalize(workspace);
+        var canonicalFile = CanonicalFilePath.Canonicalize(filePath);
+        HarnessSettings.Update(home, settings =>
+        {
+            settings.Safety!.Whitelist["allow-ws"] = new() { Path = canonicalWorkspace, Intent = "read" };
+            settings.Safety!.Whitelist["allow-file"] = new() { Path = canonicalFile, Intent = "read" };
+            return true;
+        });
+
+        var ctx = new Context();
+        _ = new SystemPrompt(ctx, new SystemPromptConfig());
+        var tools = new ToolRuntime(ctx);
+        ctx.SetOwn("harnessOptions", new HarnessOptions(home, workspace));
+        _ = new SafetyPolicySource(ctx, HarnessSettings.CreatePolicyReader(home, HarnessSettings.Load(home)));
+        GlobTool.Register(ctx);
+        GrepTool.Register(ctx);
+        var agent = new FakeAgent(ctx, workspace);
+
+        var globAllowed = await ExecuteTool(tools, agent, GlobTool.ToolName, new JsonObject { ["pattern"] = "*.txt" });
+        Assert.False(globAllowed.IsError, TextOf(globAllowed));
+        var globAudits = agent.Session.SnapshotEvents().Select(e => e.Data).OfType<SafetyDecisionAuditPayload>().ToList();
+        Assert.Single(globAudits, audit => audit.Tool == GlobTool.ToolName && audit.Path is not null && CanonicalFilePath.SameFile(audit.Path, canonicalWorkspace));
+        Assert.Single(globAudits, audit => audit.Tool == GlobTool.ToolName && audit.Path is not null && CanonicalFilePath.SameFile(audit.Path, canonicalFile));
+
+        var grepFileAllowed = await ExecuteTool(tools, agent, GrepTool.ToolName, new JsonObject { ["pattern"] = "needle", ["path"] = filePath });
+        Assert.False(grepFileAllowed.IsError, TextOf(grepFileAllowed));
+        var grepFileAudits = agent.Session.SnapshotEvents().Select(e => e.Data).OfType<SafetyDecisionAuditPayload>()
+            .Where(audit => audit.Tool == GrepTool.ToolName && audit.Path is not null && CanonicalFilePath.SameFile(audit.Path, canonicalFile))
+            .ToList();
+        Assert.Single(grepFileAudits);
+
+        var grepDirAgent = new FakeAgent(ctx, workspace);
+        var grepDirAllowed = await ExecuteTool(tools, grepDirAgent, GrepTool.ToolName, new JsonObject { ["pattern"] = "needle" });
+        Assert.False(grepDirAllowed.IsError, TextOf(grepDirAllowed));
+        var grepDirAudits = grepDirAgent.Session.SnapshotEvents().Select(e => e.Data).OfType<SafetyDecisionAuditPayload>().ToList();
+        Assert.Single(grepDirAudits, audit => audit.Tool == GrepTool.ToolName && audit.Path is not null && CanonicalFilePath.SameFile(audit.Path, canonicalWorkspace));
+        Assert.Single(grepDirAudits, audit => audit.Tool == GrepTool.ToolName && audit.Path is not null && CanonicalFilePath.SameFile(audit.Path, canonicalFile));
+
+        HarnessSettings.Update(home, settings =>
+        {
+            settings.Safety!.Whitelist.Clear();
+            settings.Safety!.Blacklist["deny-ws"] = new() { Path = canonicalWorkspace, Intent = "read" };
+            return true;
+        });
+
+        var deniedAgent = new FakeAgent(ctx, workspace);
+        var globDenied = await ExecuteTool(tools, deniedAgent, GlobTool.ToolName, new JsonObject { ["pattern"] = "*.txt" });
+        Assert.True(globDenied.IsError);
+        Assert.Contains("Blocked by safety.blacklist rule", TextOf(globDenied));
+        Assert.Single(
+            deniedAgent.Session.SnapshotEvents().Select(e => e.Data).OfType<SafetyDecisionAuditPayload>(),
+            audit => audit.Tool == GlobTool.ToolName && audit.Path is not null && CanonicalFilePath.SameFile(audit.Path, canonicalWorkspace));
+
+        var grepDenied = await ExecuteTool(tools, deniedAgent, GrepTool.ToolName, new JsonObject { ["pattern"] = "needle" });
+        Assert.True(grepDenied.IsError);
+        Assert.Contains("Blocked by safety.blacklist rule", TextOf(grepDenied));
+        Assert.Single(
+            deniedAgent.Session.SnapshotEvents().Select(e => e.Data).OfType<SafetyDecisionAuditPayload>(),
+            audit => audit.Tool == GrepTool.ToolName && audit.Path is not null && CanonicalFilePath.SameFile(audit.Path, canonicalWorkspace));
+    }
+
+    [Fact]
     public async Task GlobAndGrep_FailWithSearchFailed_WhenUnreadableRootYieldsZeroResults()
     {
         var workspace = Path.Combine(_tempDir, "ws-unreadable-root");

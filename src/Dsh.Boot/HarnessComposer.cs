@@ -4,6 +4,15 @@ using Dsh.Plugins;
 
 namespace Dsh.Boot;
 
+public static class HarnessClientKinds
+{
+    public const string Host = "Host";
+    public const string Web = "Web";
+    public const string Desktop = "Desktop";
+    public const string Tui = "TUI";
+    public const string Android = "Android";
+}
+
 public sealed record HarnessOptions(
     HarnessHome Home,
     string? Cwd = null,

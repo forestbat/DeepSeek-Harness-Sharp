@@ -94,10 +94,6 @@ public static class SessionWorkingDirectory
         }
     }
 
-    /** Returns any currently granted linked-worktree common git directory for session. */
-    public static IReadOnlyList<string> LinkedWorktreeWritableRoots(Session session)
-        => ActiveCommonDir(session) is { } commonDir ? [commonDir] : [];
-
     /** Approval reason naming the first target outside the write permission root; null when every target is inside or the session has no root. */
     public static string? OutsideRootApprovalReason(Session session, IEnumerable<string> targets)
     {

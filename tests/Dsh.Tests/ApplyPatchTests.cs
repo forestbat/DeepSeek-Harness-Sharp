@@ -225,6 +225,84 @@ public sealed class ApplyPatchTests : IDisposable
     }
 
     [Fact]
+    public async Task AddFile_ExistingTarget_Throws()
+    {
+        var workspace = Path.Combine(_tempDir, "ws-add-exists");
+        Directory.CreateDirectory(workspace);
+        var existing = Path.Combine(workspace, "existing.txt");
+        await File.WriteAllTextAsync(existing, "original\n", TestContext.Current.CancellationToken);
+
+        var (_, tools, agent) = CreateFixture(workspace);
+        var overwritePatch = """
+            *** Begin Patch
+            *** Add File: companion.txt
+            +should not be created
+            *** Add File: existing.txt
+            +overwritten
+            *** End Patch
+            """;
+
+        var result = await ExecutePatch(tools, agent, overwritePatch);
+        Assert.True(result.IsError);
+        Assert.Equal("PATCH_INVALID", Assert.IsType<ToolExecutionResult.Failure>(result).Error.Info?.Code);
+        Assert.Equal("original\n", await File.ReadAllTextAsync(existing, TestContext.Current.CancellationToken));
+        Assert.False(File.Exists(Path.Combine(workspace, "companion.txt")));
+
+        // Duplicate Add File for the same new path within one patch is also rejected in preflight.
+        const string duplicateAddPatch = """
+            *** Begin Patch
+            *** Add File: dup.txt
+            +first
+            *** Add File: dup.txt
+            +second
+            *** End Patch
+            """;
+        var duplicateResult = await ExecutePatch(tools, agent, duplicateAddPatch);
+        Assert.True(duplicateResult.IsError);
+        Assert.Equal("PATCH_INVALID", Assert.IsType<ToolExecutionResult.Failure>(duplicateResult).Error.Info?.Code);
+        Assert.False(File.Exists(Path.Combine(workspace, "dup.txt")));
+    }
+
+    [Fact]
+    public async Task Execute_BoundsDiffMeta_ForLargeFilesAndDeletes()
+    {
+        var workspace = Path.Combine(_tempDir, "ws-bounded-meta");
+        Directory.CreateDirectory(workspace);
+        var middleFile = Path.Combine(workspace, "large-edit.txt");
+        var hugeDeleteFile = Path.Combine(workspace, "large-delete.txt");
+
+        var lines = Enumerable.Range(1, 4000).Select(i => $"line-{i:D4}-{new string('a', 40)}").ToArray();
+        await File.WriteAllTextAsync(middleFile, $"{string.Join('\n', lines)}\n", TestContext.Current.CancellationToken);
+        await File.WriteAllTextAsync(hugeDeleteFile, new string('z', 200_000), TestContext.Current.CancellationToken);
+
+        var (_, tools, agent) = CreateFixture(workspace);
+        var patch = $"""
+            *** Begin Patch
+            *** Update File: large-edit.txt
+            @@
+             {lines[1999]}
+            -{lines[2000]}
+            +line-2001-UPDATED
+             {lines[2001]}
+            *** Delete File: large-delete.txt
+            *** End Patch
+            """;
+
+        var result = await ExecutePatch(tools, agent, patch);
+        Assert.False(result.IsError, TextOf(result));
+        Assert.NotNull(result.Meta);
+        var metaJson = result.Meta.Value.GetRawText();
+        Assert.True(metaJson.Length <= ToolResultSpillOptions.DefaultMaxBytes, $"Expected bounded Meta <= {ToolResultSpillOptions.DefaultMaxBytes}, got {metaJson.Length}");
+
+        var card = DiffCardExtractor.TryExtract(ApplyPatchTool.ToolName, JsonSerializer.Serialize(new { input = patch }), result.Meta, TextOf(result));
+        Assert.NotNull(card);
+        Assert.Equal("meta", card.Source);
+        Assert.Contains(card.Lines, l => l.Kind == DiffLineKind.Delete && l.Text == lines[2000]);
+        Assert.Contains(card.Lines, l => l.Kind == DiffLineKind.Add && l.Text == "line-2001-UPDATED");
+        Assert.Contains(card.Lines, l => l.Kind == DiffLineKind.Delete && l.Text.Contains("chars truncated", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task Execute_RejectsSymlinkSourceAndTarget()
     {
         var workspace = Path.Combine(_tempDir, "ws-sym");

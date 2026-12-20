@@ -111,7 +111,8 @@ internal static class SearchFiles
                 entries = await SafetyFileAccess.ReadDirectoryAsync(
                     directory,
                     exec,
-                    onEntryError: (entry, error) => diagnostics?.Record(entry, error)).ConfigureAwait(false);
+                    onEntryError: (entry, error) => diagnostics?.Record(entry, error),
+                    authorizeDirectory: false).ConfigureAwait(false);
             }
             catch (Exception error) when (error is UnauthorizedAccessException or IOException)
             {
@@ -147,7 +148,7 @@ internal static class SearchFiles
     {
         try
         {
-            await using var file = await SafetyFileAccess.OpenReadAsync(path, exec).ConfigureAwait(false);
+            await using var file = await SafetyFileAccess.OpenReadAsync(path, exec, authorize: false).ConfigureAwait(false);
             var buffer = new byte[8192];
             var read = await file.ReadAsync(buffer, exec.Signal).ConfigureAwait(false);
             return buffer.AsSpan(0, read).IndexOf((byte)0) >= 0;
@@ -607,7 +608,7 @@ public static class GrepTool
         var signal = exec.Signal;
         try
         {
-            await using var access = await SafetyFileAccess.OpenReadAsync(file, exec).ConfigureAwait(false);
+            await using var access = await SafetyFileAccess.OpenReadAsync(file, exec, authorize: false).ConfigureAwait(false);
             using var reader = new StreamReader(access, new UTF8Encoding(false, false), detectEncodingFromByteOrderMarks: true);
             var lineNumber = 0;
             while (reader.ReadLine() is { } line)

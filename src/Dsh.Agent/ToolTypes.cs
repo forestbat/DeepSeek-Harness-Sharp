@@ -6,6 +6,12 @@ using Dsh.Safety;
 
 namespace Dsh.Agent;
 
+public static class ToolCardKinds
+{
+    public const string Diff = "diff";
+    public const string Generic = "generic";
+}
+
 public sealed record ToolOutputDefinition(
     JsonObject Schema,
     Func<JsonElement, JsonElement, IReadOnlyList<ContentBlock>> Render,

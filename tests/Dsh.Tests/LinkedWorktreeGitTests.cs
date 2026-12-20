@@ -76,11 +76,10 @@ public sealed class LinkedWorktreeGitTests : IDisposable
 
         SessionWorkingDirectory.Change(session, worktreeRoot);
         Assert.Null(SessionWorkingDirectory.OutsideRootApprovalReason(session, [commonTarget]));
-        Assert.Contains(CanonicalFilePath.Canonicalize(commonGitDir), SessionWorkingDirectory.LinkedWorktreeWritableRoots(session));
+        Assert.NotNull(SessionWorkingDirectory.OutsideRootApprovalReason(session, [Path.Combine(_tempDir, "unrelated.txt")]));
 
         SessionWorkingDirectory.Change(session, elsewhereDir);
         Assert.NotNull(SessionWorkingDirectory.OutsideRootApprovalReason(session, [commonTarget]));
-        Assert.Empty(SessionWorkingDirectory.LinkedWorktreeWritableRoots(session));
     }
 
     [Fact]
@@ -104,7 +103,6 @@ public sealed class LinkedWorktreeGitTests : IDisposable
         try
         {
             Assert.Null(SessionWorkingDirectory.OutsideRootApprovalReason(agent.Session, [commonTarget]));
-            Assert.NotEmpty(SessionWorkingDirectory.LinkedWorktreeWritableRoots(agent.Session));
         }
         finally
         {
@@ -112,7 +110,6 @@ public sealed class LinkedWorktreeGitTests : IDisposable
         }
 
         Assert.NotNull(SessionWorkingDirectory.OutsideRootApprovalReason(agent.Session, [commonTarget]));
-        Assert.Empty(SessionWorkingDirectory.LinkedWorktreeWritableRoots(agent.Session));
 
         // Direct detach cleanup also releases grants cleanly.
         var secondSession = CreateSession(worktreeRoot);

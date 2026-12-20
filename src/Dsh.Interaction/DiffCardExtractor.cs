@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Dsh.Agent;
 
 namespace Dsh.Interaction;
 
@@ -17,6 +18,7 @@ public static class DiffCardExtractor
     ];
 
     private static readonly string[] PathNames = ["file_path", "path", "filename"];
+    private static readonly string[] PatchFileMarkers = [PatchParser.UpdateFileMarker, PatchParser.AddFileMarker, PatchParser.DeleteFileMarker];
 
     public static DiffCard? TryExtract(string? toolName, string? argumentsJson, JsonElement? resultMeta, string? resultText = null)
         => FromMeta(resultMeta)
@@ -129,7 +131,7 @@ public static class DiffCardExtractor
     {
         if (resultMeta is not { ValueKind: JsonValueKind.Object } meta)
             return null;
-        if (!meta.TryGetProperty("card", out var card) || card.ValueKind != JsonValueKind.String || card.GetString() != "diff")
+        if (!meta.TryGetProperty("card", out var card) || card.ValueKind != JsonValueKind.String || card.GetString() != ToolCardKinds.Diff)
             return null;
         var title = meta.TryGetProperty("title", out var titleElement) && titleElement.ValueKind == JsonValueKind.String
             ? titleElement.GetString() ?? "diff"
@@ -260,7 +262,7 @@ public static class DiffCardExtractor
 
     private static DiffCard? TryParseApplyPatch(string text)
     {
-        if (!text.Contains("*** Begin Patch", StringComparison.Ordinal))
+        if (!text.Contains(PatchParser.BeginPatchMarker, StringComparison.Ordinal))
             return null;
         var lines = new List<DiffLine>();
         string? title = null;
@@ -270,13 +272,13 @@ public static class DiffCardExtractor
         var fileCount = 0;
         foreach (var raw in text.Replace("\r\n", "\n").Split('\n'))
         {
-            if (raw.StartsWith("*** End Patch", StringComparison.Ordinal))
+            if (raw.StartsWith(PatchParser.EndPatchMarker, StringComparison.Ordinal))
                 break;
-            if (raw.StartsWith("*** End of File", StringComparison.Ordinal))
+            if (raw.StartsWith(PatchParser.EndOfFileMarker, StringComparison.Ordinal))
                 continue;
-            if (inFile && raw.StartsWith("*** Move to: ", StringComparison.Ordinal))
+            if (inFile && raw.StartsWith(PatchParser.MoveToMarker, StringComparison.Ordinal))
             {
-                var destination = raw["*** Move to: ".Length..].Trim();
+                var destination = raw[PatchParser.MoveToMarker.Length..].Trim();
                 if (destination.Length > 0)
                 {
                     if (fileCount == 1 && title is not null)
@@ -286,7 +288,7 @@ public static class DiffCardExtractor
                 }
                 continue;
             }
-            if (raw.StartsWith("*** ", StringComparison.Ordinal))
+            if (raw.StartsWith(PatchParser.DirectivePrefix, StringComparison.Ordinal))
             {
                 inFile = TryPatchFileMarker(raw, lines, ref title, ref fileCount);
                 oldNo = 1;
@@ -303,7 +305,7 @@ public static class DiffCardExtractor
     private static bool TryPatchFileMarker(string line, List<DiffLine> lines, ref string? title, ref int fileCount)
     {
         string? path = null;
-        foreach (var marker in new[] { "*** Update File: ", "*** Add File: ", "*** Delete File: " })
+        foreach (var marker in PatchFileMarkers)
         {
             if (line.StartsWith(marker, StringComparison.Ordinal))
                 path = line[marker.Length..].Trim();
@@ -313,7 +315,7 @@ public static class DiffCardExtractor
         title ??= path;
         fileCount++;
         if (fileCount > 1)
-            lines.Add(new DiffLine(DiffLineKind.Context, null, null, $"*** {path}"));
+            lines.Add(new DiffLine(DiffLineKind.Context, null, null, $"{PatchParser.DirectivePrefix}{path}"));
         return true;
     }
 

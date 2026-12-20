@@ -169,34 +169,24 @@ public static class ApplyPatchTool
     {
         var result = DshJson.Deserialize<ApplyPatchResultValue>(value)
                          ?? throw new JsonException("apply_patch result value is malformed");
-        var diffs = new JsonArray();
-        var locations = new JsonArray();
+        var entries = new List<DiffCardEntry>(result.Committed.Count);
+        var locations = new List<string>(result.Committed.Count);
         foreach (var change in result.Committed)
         {
-            locations.Add(new JsonObject { ["path"] = change.Path });
+            locations.Add(change.Path);
             if (change.FromPath is { } fromPath)
-                locations.Add(new JsonObject { ["path"] = fromPath });
-            if (change.Kind is "M" or "D")
+                locations.Add(fromPath);
+            if (change.Kind is "A" or "M" or "D")
             {
-                diffs.Add(new JsonObject
-                {
-                    ["path"] = change.Path,
-                    ["oldText"] = change.Before ?? "",
-                    ["newText"] = change.Kind == "D" ? "" : (change.After ?? ""),
-                });
+                var oldText = change.Kind == "A" ? null : (change.Before ?? "");
+                var newText = change.Kind == "D" ? "" : (change.After ?? "");
+                entries.Add(new DiffCardEntry(change.Path, oldText, newText));
             }
         }
         var title = result.Committed.Count == 1
             ? $"apply_patch {result.Committed[0].Path}"
             : $"apply_patch ({result.Committed.Count} files)";
-        var view = new JsonObject
-        {
-            ["card"] = "diff",
-            ["title"] = title,
-            ["diffs"] = diffs,
-            ["locations"] = locations,
-        };
-        return JsonDocument.Parse(view.ToJsonString()).RootElement;
+        return DiffCardMeta.Present(title, entries, locations);
     }
 
     private static async Task<object?> Execute(JsonElement args, ToolRunContext exec)
@@ -215,8 +205,7 @@ public static class ApplyPatchTool
         string workdir,
         ToolRunContext exec)
     {
-        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-        var virtualFiles = new Dictionary<string, VirtualFileState>(comparer);
+        var virtualFiles = new Dictionary<string, VirtualFileState>(CanonicalFilePath.PathComparer);
         var planned = new List<PlannedOp>(hunks.Count);
 
         foreach (var hunk in hunks)
@@ -240,6 +229,9 @@ public static class ApplyPatchTool
                 var target = WorkspacePath.Resolve(exec, add.Path);
                 var display = SearchFiles.DisplayPath(workdir, target);
                 DemandNonSymlinkTarget(target, display);
+                var exists = virtualFiles.TryGetValue(target, out var staged) ? staged.Exists : File.Exists(target);
+                if (exists)
+                    throw new HarnessException($"file already exists: \"{display}\"", "PATCH_INVALID");
                 virtualFiles[target] = new VirtualFileState(true, add.Contents);
                 return new PlannedOp(PlannedOpKind.Add, target, display, null, null, null, add.Contents);
             }
@@ -311,17 +303,23 @@ public static class ApplyPatchTool
         switch (op.Kind)
         {
             case PlannedOpKind.Add:
-                await SettingsMutation.WriteTextAsync(op.TargetPath, null, op.After!, exec, FileMode.Create, exec.Signal).ConfigureAwait(false);
-                return new ApplyPatchFileSummary("A", op.DisplayPath, After: op.After);
+                await SettingsMutation.WriteTextAsync(op.TargetPath, null, op.After!, exec, FileMode.CreateNew, exec.Signal).ConfigureAwait(false);
+                return new ApplyPatchFileSummary("A", op.DisplayPath, After: DiffCardMeta.BoundText(op.After!, DiffCardMeta.MaxTotalDiffChars));
             case PlannedOpKind.Delete:
                 await SettingsMutation.DeleteFileAsync(op.TargetPath, exec, exec.Signal).ConfigureAwait(false);
-                return new ApplyPatchFileSummary("D", op.DisplayPath, Before: op.Before);
+                return new ApplyPatchFileSummary("D", op.DisplayPath, Before: DiffCardMeta.BoundText(op.Before ?? "", DiffCardMeta.MaxTotalDiffChars));
             case PlannedOpKind.Update when op.SourcePath is not null:
-                await SettingsMutation.MoveFileAsync(op.SourcePath, op.TargetPath, op.Before, op.After!, exec, exec.Signal).ConfigureAwait(false);
-                return new ApplyPatchFileSummary("M", op.DisplayPath, FromPath: op.DisplaySourcePath, Before: op.Before, After: op.After);
+            {
+                await SettingsMutation.MoveFileAsync(op.SourcePath, op.TargetPath, op.After!, exec, exec.Signal).ConfigureAwait(false);
+                var (before, after) = DiffCardMeta.CompactAndBoundPair(op.Before, op.After, DiffCardMeta.MaxTotalDiffChars);
+                return new ApplyPatchFileSummary("M", op.DisplayPath, FromPath: op.DisplaySourcePath, Before: before, After: after);
+            }
             default:
+            {
                 await SettingsMutation.WriteTextAsync(op.TargetPath, op.Before, op.After!, exec, FileMode.Create, exec.Signal).ConfigureAwait(false);
-                return new ApplyPatchFileSummary("M", op.DisplayPath, Before: op.Before, After: op.After);
+                var (before, after) = DiffCardMeta.CompactAndBoundPair(op.Before, op.After, DiffCardMeta.MaxTotalDiffChars);
+                return new ApplyPatchFileSummary("M", op.DisplayPath, Before: before, After: after);
+            }
         }
     }
 

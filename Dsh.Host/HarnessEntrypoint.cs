@@ -125,7 +125,7 @@ public static class HarnessEntrypoint
         {
             var settings = HarnessSettings.Load(harnessHome);
             var discovery = await ConfigBoot.InspectPluginsAsync(
-                new HarnessOptions(harnessHome, Directory.GetCurrentDirectory(), IsTui: false, Client: "Host"),
+                new HarnessOptions(harnessHome, Directory.GetCurrentDirectory(), IsTui: false, Client: HarnessClientKinds.Host),
                 global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
             var lines = new List<string>
             {
@@ -411,7 +411,7 @@ public static class HarnessEntrypoint
             return 0;
         }
 
-        using var app = await ConfigBoot.Compose(new HarnessOptions(home, Directory.GetCurrentDirectory(), IsTui: false, Client: "Host"),
+        using var app = await ConfigBoot.Compose(new HarnessOptions(home, Directory.GetCurrentDirectory(), IsTui: false, Client: HarnessClientKinds.Host),
             global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
         if (await RefuseToServeWithoutSessionStoreAsync(app, home).ConfigureAwait(false) is { } refusal)
             return refusal;
@@ -450,7 +450,7 @@ public static class HarnessEntrypoint
             return 2;
         }
         token = Dsh.RemoteHost.RemoteHostListener.ResolveExposedToken(endpoint, token);
-        using var app = await ConfigBoot.Compose(new HarnessOptions(home, Directory.GetCurrentDirectory(), IsTui: false, Client: "Host"));
+        using var app = await ConfigBoot.Compose(new HarnessOptions(home, Directory.GetCurrentDirectory(), IsTui: false, Client: HarnessClientKinds.Host));
         if (await RefuseToServeWithoutSessionStoreAsync(app, home).ConfigureAwait(false) is { } lanRefusal)
             return lanRefusal;
         await using var backend = await HarnessRemoteHostBackend.CreateAsync(app);
@@ -635,9 +635,9 @@ public static class HarnessEntrypoint
             },
             Client: entrypoint switch
             {
-                "tui" => "TUI",
-                "gui" => "Desktop",
-                _ => "Host",
+                "tui" => HarnessClientKinds.Tui,
+                "gui" => HarnessClientKinds.Desktop,
+                _ => HarnessClientKinds.Host,
             });
         using var app = await ConfigBoot.Compose(options, global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
         // TUI 只做 UI: 组合根负责把本机宿主拉起来并连上, 会话来源交给它。
@@ -681,7 +681,7 @@ public static class HarnessEntrypoint
     private static int RunGuiOnMainThread(HarnessHome home, string? resumeSessionId)
     {
         var cwd = Directory.GetCurrentDirectory();
-        using var app = ConfigBoot.Compose(new HarnessOptions(home, cwd, IsTui: false, OwnsSessions: false, Client: "Host"),
+        using var app = ConfigBoot.Compose(new HarnessOptions(home, cwd, IsTui: false, OwnsSessions: false, Client: HarnessClientKinds.Host),
             global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime).GetAwaiter().GetResult();
         return Dsh.Gui.GuiRunner.RunOnMainThread(app, cwd, resumeSessionId, StartLocalHostAsync, RestartLocalHostAsync);
     }

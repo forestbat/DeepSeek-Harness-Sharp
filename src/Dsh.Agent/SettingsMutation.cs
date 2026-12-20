@@ -33,10 +33,7 @@ public static class SettingsMutation
     {
         using var fused = FusedSignal.Fuse(run.Signal, signal ?? default);
         var token = fused.Token;
-        var context = run.Agent?.Ctx ?? run.HostContext;
-        var active = (context?.GetProp("harnessOptions") as HarnessOptions)?.Home.SettingsFile;
-        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-        var isSettings = active is not null && comparer.Equals(CanonicalFilePath.Canonicalize(path), CanonicalFilePath.Canonicalize(active));
+        var isSettings = IsActiveSettingsFile(path, run);
         if (isSettings)
         {
             var commit = RequireCommit(run);
@@ -63,9 +60,7 @@ public static class SettingsMutation
     {
         try
         {
-            var info = new FileInfo(path);
-            return info.LinkTarget is not null
-                || (info.Attributes != (FileAttributes)(-1) && (info.Attributes & FileAttributes.ReparsePoint) != 0);
+            return FilePathAccess.IsSymbolicLinkOrReparsePoint(path);
         }
         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
         {
@@ -92,7 +87,7 @@ public static class SettingsMutation
     }
 
     /** Moves an ordinary file to a distinct destination with updated contents, rejecting symlinks and self-moves. */
-    public static async Task MoveFileAsync(string sourcePath, string destinationPath, string? beforeSource, string afterDestination,
+    public static async Task MoveFileAsync(string sourcePath, string destinationPath, string afterDestination,
         ToolRunContext run, CancellationToken? signal = null)
     {
         using var fused = FusedSignal.Fuse(run.Signal, signal ?? default);
@@ -125,8 +120,9 @@ public static class SettingsMutation
     {
         var context = run.Agent?.Ctx ?? run.HostContext;
         var active = (context?.GetProp("harnessOptions") as HarnessOptions)?.Home.SettingsFile;
-        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-        return active is not null && comparer.Equals(CanonicalFilePath.Canonicalize(path), CanonicalFilePath.Canonicalize(active));
+        return active is not null && CanonicalFilePath.PathComparer.Equals(
+            CanonicalFilePath.Canonicalize(path),
+            CanonicalFilePath.Canonicalize(active));
     }
 
     private static async Task WriteOrdinaryFileAsync(string path, string text, FileMode mode, CancellationToken signal)

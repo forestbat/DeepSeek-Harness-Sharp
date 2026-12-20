@@ -1,7 +1,7 @@
 using System.Text.RegularExpressions;
 using Dsh.Llm;
 
-namespace Dsh.Tools;
+namespace Dsh.Agent;
 
 public abstract record PatchHunk(string Path);
 
@@ -23,6 +23,7 @@ public sealed record PatchUpdateFile(
 /** Parses Codex-style V4A `*** Begin Patch` / `*** End Patch` envelopes and file hunks. */
 public static partial class PatchParser
 {
+    public const string DirectivePrefix = "*** ";
     public const string BeginPatchMarker = "*** Begin Patch";
     public const string EndPatchMarker = "*** End Patch";
     public const string AddFileMarker = "*** Add File: ";

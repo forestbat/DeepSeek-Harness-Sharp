@@ -1,4 +1,5 @@
 using System.Text;
+using Dsh.Agent;
 using Dsh.Llm;
 
 namespace Dsh.Tools;
