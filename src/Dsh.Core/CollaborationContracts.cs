@@ -28,6 +28,7 @@ public static class RoomActions
     public const string Read = "read";
     public const string Post = "post";
     public const string PromptAgent = "prompt-agent";
+    public const string Approve = "approve";
     public const string ManageMembers = "manage-members";
 }
 
@@ -42,6 +43,7 @@ public sealed record RoomParticipant(
 
 public sealed record RoomPolicy(
     bool AllowCollaboratorPrompts = true,
+    bool AllowCollaboratorApprovals = false,
     bool AllowObserverRead = true,
     bool RequireExplicitAgentMention = true);
 
@@ -143,4 +145,6 @@ public interface ICollaborationRoomService
     IReadOnlyList<RoomMessage> ReadMessagesFor(RoomId roomId, string principalId, long afterSeq = 0, int limit = 100);
 
     bool CanPerform(RoomId roomId, string principalId, string action);
+
+    RoomRole? ResolveRole(RoomId roomId, string principalId);
 }

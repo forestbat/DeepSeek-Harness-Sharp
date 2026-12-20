@@ -267,6 +267,14 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
         string text,
         IReadOnlyList<RemoteImageBlock> images,
         MessageAttribution? attribution,
+        CancellationToken cancellationToken)
+        => SendMessageAsync(sessionId, text, images, attribution, messageId: null, cancellationToken);
+
+    public Task SendMessageAsync(
+        string sessionId,
+        string text,
+        IReadOnlyList<RemoteImageBlock> images,
+        MessageAttribution? attribution,
         string? messageId,
         CancellationToken cancellationToken)
     {
@@ -277,11 +285,7 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
                 : attribution.Sender.DisplayName;
         if (agents.IsAcp(sessionId))
         {
-            var promptText = senderLabel is null ? text : $"[{senderLabel}]\n{text}";
-            if (agents.TryGetSession(sessionId) is { } acpSession)
-                acpSession.Prompt(promptText, messageId);
-            else
-                agents.Prompt(sessionId, promptText);
+            agents.Prompt(sessionId, text, attribution, messageId);
             return Task.CompletedTask;
         }
         var content = new List<ContentBlock>();
@@ -295,7 +299,7 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
                 content.Add(new ImageBlock(store.Put(Convert.FromBase64String(image.Base64), image.MediaType, image.Width, image.Height, image.Name)));
         }
         var source = attribution is not null
-            ? new PluginMessageSource("remote-room", "prompt")
+            ? AgentEnvelopeFactory.CreateRemoteRoomPromptSource()
             : null;
         var userMessage = MessageFactory.CreateUserMessage(content, source);
         if (!string.IsNullOrWhiteSpace(messageId))

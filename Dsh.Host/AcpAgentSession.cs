@@ -4,6 +4,7 @@ using Dsh.Core;
 using Dsh.AgentAdapters;
 using Dsh.AgentAdapters.Acp;
 using Dsh.Interaction;
+using Dsh.Llm;
 using Dsh.Notifications;
 using Dsh.RemoteHost;
 using Dsh.Runtime;
@@ -111,17 +112,19 @@ internal sealed class AcpAgentSession : IAsyncDisposable
     }
 
     /** Hands one user turn to the agent; throws when a turn is still running. */
-    public int Prompt(string text, string? messageId = null)
+    public int Prompt(string text, MessageAttribution? attribution = null, string? messageId = null)
     {
+        var promptText = FormatPromptText(text, attribution);
+        var source = attribution is not null ? AgentEnvelopeFactory.CreateRemoteRoomPromptSource() : null;
         lock (_turnGate)
         {
             _lifetime.Token.ThrowIfCancellationRequested();
             if (!_turn.IsCompleted)
                 throw new InvalidOperationException($"session {SessionId} is still running a turn; cancel it first");
-            _transcript.BeginTurn(text, messageId);
+            _transcript.BeginTurn(promptText, source, messageId);
             var startedTurn = CurrentTurnNumber();
             _services.Registry.SetLiveStatus(SessionId, HostSessionStatuses.Running);
-            _turn = RunTurnAsync(text);
+            _turn = RunTurnAsync(promptText);
             return startedTurn;
         }
     }
@@ -136,6 +139,17 @@ internal sealed class AcpAgentSession : IAsyncDisposable
         }
         return 0;
     }
+
+    internal static string FormatPromptText(string text, MessageAttribution? attribution)
+        => attribution is null
+            ? text
+            : AgentEnvelopeFactory.FormatMessageEnvelopeText(
+                "REMOTE MESSAGE",
+                attribution.Sender,
+                attribution.TrustLevel,
+                attribution.Intent,
+                text,
+                includeSenderId: true);
 
     /** session/cancel: the agent ends the turn with stopReason "cancelled"; its open permission requests are answered "cancelled". */
     public Task CancelAsync(CancellationToken cancellationToken) => _process.Client.CancelAsync(AcpSessionId, cancellationToken);

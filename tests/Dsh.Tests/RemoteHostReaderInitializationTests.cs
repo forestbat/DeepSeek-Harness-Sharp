@@ -44,6 +44,7 @@ public sealed class RemoteHostReaderInitializationTests
         var tap = new PushTap();
         await using var link = await MultiplexedRpcLink.DialAsync(transport, HostRpcFormatter.CreateJson(EditorProtocolJsonContext.Default), contracts: [new(RpcTargetMetadata.FromShape<IHostPush>(), tap)], methods: tap.Methods(), Ct);
         var peer = link.Channel;
+        await HelloAsync(peer, Ct);
         var gate = delayed!;
         var pending = peer.InvokeAsync(pty ? PtyProtocol.MethodPtyAttach : HostProtocol.MethodSessionSubscribe,
             Parameters(pty, resource, "cancelled-view"), Ct);
@@ -107,6 +108,7 @@ public sealed class RemoteHostReaderInitializationTests
         await using var transport = await RemoteHostConnector.ConnectAsync(host.Root, Ct);
         await using var link = await MultiplexedRpcLink.DialAsync(transport, HostRpcFormatter.CreateJson(EditorProtocolJsonContext.Default), [], [], Ct);
         var peer = link.Channel;
+        await HelloAsync(peer, Ct);
         await Assert.ThrowsAsync<RemoteInvocationException>(() => peer.InvokeAsync(
             pty ? PtyProtocol.MethodPtyAttach : HostProtocol.MethodSessionSubscribe,
             Parameters(pty, "missing-resource", "missing-view"), Ct));
@@ -133,6 +135,7 @@ public sealed class RemoteHostReaderInitializationTests
         var tap = new PushTap();
         await using var link = await MultiplexedRpcLink.DialAsync(transport, HostRpcFormatter.CreateJson(EditorProtocolJsonContext.Default), contracts: [new(RpcTargetMetadata.FromShape<IHostPush>(), tap)], methods: tap.Methods(), Ct);
         var peer = link.Channel;
+        await HelloAsync(peer, Ct);
         var subscribe = pty ? PtyProtocol.MethodPtyAttach : HostProtocol.MethodSessionSubscribe;
         var stop = pty ? PtyProtocol.MethodPtyDetach : HostProtocol.MethodSessionUnsubscribe;
         List<Task<JsonElement>> starts = [];
@@ -202,10 +205,18 @@ public sealed class RemoteHostReaderInitializationTests
         await using var transport = await RemoteHostConnector.ConnectAsync(host.Root, Ct);
         await using var link = await MultiplexedRpcLink.DialAsync(transport, HostRpcFormatter.CreateJson(EditorProtocolJsonContext.Default), [], [], Ct);
         var peer = link.Channel;
+        await HelloAsync(peer, Ct);
         var error = await Assert.ThrowsAsync<RemoteMethodNotFoundException>(() => peer.InvokeAsync(
             pty ? PtyProtocol.MethodPtyAttach : HostProtocol.MethodSessionSubscribe, null, Ct));
         Assert.Equal(JsonRpcErrorCode.InvalidParams, (JsonRpcErrorCode)error.ErrorCode);
         Assert.NotEqual(default, await peer.InvokeAsync(HostProtocol.MethodPing, null, Ct));
+    }
+
+    private static async Task HelloAsync(JsonRpcChannel peer, CancellationToken cancellationToken)
+    {
+        var hello = await peer.AttachGenerated<IHostRpc>().HelloAsync(
+            new HostHelloRequest(null, HostProtocol.Version, "reader-init-test"), cancellationToken);
+        Assert.True(hello.Ok);
     }
 
     private static JsonElement Parameters(bool pty, string resource, string reader)
@@ -242,6 +253,8 @@ public sealed class RemoteHostReaderInitializationTests
         public Task SubagentsChangedAsync(RemoteSubagentChange change, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
         public Task NotifyChangedAsync(RemoteNotificationChange change, CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public Task MeshChangedAsync(RemoteMeshChange change, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
         /** client.ide.* 两条反向方法按线协议名登记。 */
         public (string Method, Delegate Handler)[] Methods() =>

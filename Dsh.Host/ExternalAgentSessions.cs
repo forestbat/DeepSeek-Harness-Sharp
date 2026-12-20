@@ -90,7 +90,8 @@ internal sealed class ExternalAgentSessions : IAsyncDisposable
             : await StartTerminalAsync(registration, launch, request.Columns, request.Rows, cancellationToken).ConfigureAwait(false);
     }
 
-    public void Prompt(string sessionId, string text, string? messageId = null) => Live(sessionId).Prompt(text, messageId);
+    public void Prompt(string sessionId, string text, MessageAttribution? attribution = null, string? messageId = null)
+        => Live(sessionId).Prompt(text, attribution, messageId);
 
     public AcpAgentSession? TryGetSession(string sessionId)
         => _live.TryGetValue(sessionId, out var session) ? session : null;

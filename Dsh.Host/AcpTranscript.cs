@@ -78,14 +78,14 @@ internal sealed class AcpTranscript : IAsyncDisposable
         }
     }
 
-    public void BeginTurn(string text, string? messageId = null)
+    public void BeginTurn(string text, MessageSource? source = null, string? messageId = null)
     {
         lock (_gate)
         {
             _turnOpen = true;
             _step = 0;
             Append(new TurnStartPayload(++_turn));
-            var message = MessageFactory.CreateUserText(text);
+            var message = MessageFactory.CreateUserText(text, source);
             if (!string.IsNullOrWhiteSpace(messageId))
                 message = message with { Id = MessageId.Create(messageId) };
             Append(new UserMessagePayload(message), new SurfaceOp.Append());
