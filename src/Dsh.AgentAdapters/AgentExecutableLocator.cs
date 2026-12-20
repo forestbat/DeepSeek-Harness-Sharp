@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using Dsh.Runtime;
 
 namespace Dsh.AgentAdapters;
 
@@ -16,18 +17,9 @@ public static class AgentExecutableLocator
 {
     public static readonly TimeSpan VersionProbeTimeout = TimeSpan.FromSeconds(15);
 
-    private const string WindowsDefaultExtensions = ".COM;.EXE;.BAT;.CMD";
-
     /** Absolute path of Executable: returned as is when it already contains a directory, otherwise searched on PATH (with PATHEXT on Windows). */
     public static string? Resolve(string executable)
-    {
-        if (Path.IsPathRooted(executable) || executable.Contains(Path.DirectorySeparatorChar) || executable.Contains(Path.AltDirectorySeparatorChar))
-            return File.Exists(executable) ? Path.GetFullPath(executable) : null;
-        var directories = (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries);
-        return directories
-            .SelectMany(directory => Candidates(executable).Select(name => Path.Combine(directory, name)))
-            .FirstOrDefault(IsExecutableFile);
-    }
+        => ExecutableLookup.Resolve(executable) is { } found ? Path.GetFullPath(found) : null;
 
     /** Resolves both commands of Adapter and reads the interactive executable's version (null when it fails or times out). */
     public static async Task<AgentAvailability> ProbeAsync(AgentAdapter adapter, CancellationToken cancellationToken = default)
@@ -72,21 +64,4 @@ public static class AgentExecutableLocator
         }
     }
 
-    private static IEnumerable<string> Candidates(string executable)
-    {
-        if (!OperatingSystem.IsWindows() || Path.HasExtension(executable))
-            return [executable];
-        var extensions = (Environment.GetEnvironmentVariable("PATHEXT") ?? WindowsDefaultExtensions).Split(';', StringSplitOptions.RemoveEmptyEntries);
-        return extensions.Select(extension => $"{executable}{extension.ToLowerInvariant()}");
-    }
-
-    private static bool IsExecutableFile(string path)
-    {
-        if (!File.Exists(path))
-            return false;
-        if (OperatingSystem.IsWindows())
-            return true;
-        const UnixFileMode anyExecute = UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute;
-        return (File.GetUnixFileMode(path) & anyExecute) != 0;
-    }
 }

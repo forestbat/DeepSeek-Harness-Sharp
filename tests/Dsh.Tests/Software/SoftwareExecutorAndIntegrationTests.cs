@@ -12,9 +12,13 @@ using Dsh.RemoteHost;
 using Dsh.Runtime;
 using Dsh.Safety;
 using Dsh.Software;
+using Dsh.Software.Catalog;
+using Dsh.Software.Engine;
 using Dsh.Software.Execution;
 using Dsh.Software.Gui;
 using Dsh.Software.Platform;
+using Dsh.Software.Serialization;
+using Dsh.Software.Storage;
 using Dsh.Software.Tools;
 using Dsh.Subprocess;
 using Dsh.Workspace;
@@ -294,9 +298,6 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         await using var client = await host.ConnectAsync("software-client", TestContext.Current.CancellationToken);
 
         Assert.True(client.Supports(SoftwareProtocol.Capability));
-        var ensured = await client.Software.EnsureAsync(cancellationToken: TestContext.Current.CancellationToken);
-        Assert.True(ensured.Available);
-        Assert.True(ensured.PlatformSupported);
 
         var snapshot = await client.Software.StatusAsync(cancellationToken: TestContext.Current.CancellationToken);
         Assert.True(snapshot.Available);
@@ -304,6 +305,19 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
 
         var explain = await client.Software.ExplainAsync("ripgrep", TestContext.Current.CancellationToken);
         Assert.Equal("ripgrep", explain.Item.Id);
+
+        // Disabling @deepseek-ai/dsh-software removes backend Software and stops advertising software.manage.
+        var manager = host.Environment.App.Ctx.Get<HarnessPluginManager>("pluginManager")!;
+        _ = await manager.DisableAsync("@deepseek-ai/dsh-software");
+        Assert.Null(host.Backend.Software);
+        await Assert.ThrowsAsync<StreamJsonRpc.RemoteMethodNotFoundException>(() => client.Software.StatusAsync(cancellationToken: TestContext.Current.CancellationToken));
+        await using var disabledClient = await host.ConnectAsync("software-disabled-client", TestContext.Current.CancellationToken);
+        Assert.False(disabledClient.Supports(SoftwareProtocol.Capability));
+
+        _ = await manager.EnableAsync("@deepseek-ai/dsh-software");
+        Assert.NotNull(host.Backend.Software);
+        await using var reenabledClient = await host.ConnectAsync("software-reenabled-client", TestContext.Current.CancellationToken);
+        Assert.True(reenabledClient.Supports(SoftwareProtocol.Capability));
     }
 
     [Fact]
@@ -567,6 +581,96 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         Assert.False(vm.IsRunning);
     }
 
+    [Fact]
+    public async Task Round3Fixes_PreservePartialCacheUtf8BoundaryAndOwnershipBoundary()
+    {
+        // 1. Overlay editing dsh-recommended updates SoftwareCatalogRegistry.IsRecommended(catalog, id).
+        var customDoc = CatalogLoader.LoadFromTexts(("rec.yaml", """
+            bundles:
+              dsh-recommended:
+                items: ["officecli"]
+            tools:
+              officecli:
+                install: [{ run: "echo officecli" }]
+            """)).Document;
+        Assert.True(SoftwareCatalogRegistry.IsRecommended(customDoc, "officecli"));
+
+        // 2. Partial invalidation after installing one tool preserves cached probes for unrelated tools.
+        var home = new HarnessHome(Path.Combine(_root, "partial-home"));
+        var overlayPath = Path.Combine(_root, "partial-overlay.json");
+        File.WriteAllText(overlayPath, """
+            {
+              "tools": {
+                "sample-pkg": {
+                  "detect": { "cmd": "sample-pkg --version", "version": "v(\\S+)" },
+                  "install": [{ "run": "install sample-pkg" }]
+                },
+                "fresh-pkg": {
+                  "detect": { "cmd": "fresh-pkg --version", "version": "v(\\S+)" },
+                  "install": [{ "run": "install fresh-pkg" }]
+                }
+              }
+            }
+            """);
+        var runner = new CountingScriptedRunner();
+        using var service = new SoftwareService(home, new SoftwareOptions { CatalogOverlayPaths = [overlayPath] }, homeDirOverride: _root, runnerOverride: runner);
+        _ = await service.QuerySnapshotAsync(cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal(1, runner.ProbeCount("sample-pkg"));
+        Assert.Equal(1, runner.ProbeCount("fresh-pkg"));
+
+        _ = await service.RunAsync("partial-run-1", "install", ["sample-pkg"], cancellationToken: TestContext.Current.CancellationToken);
+        _ = await service.QuerySnapshotAsync(cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal(1, runner.ProbeCount("fresh-pkg"));
+
+        // 3. ClassifyOwnership rejects sibling home directory prefixes (e.g. /home/user2/bin/tool for /home/user).
+        var fakeHome = Path.Combine(_root, "user");
+        var siblingBin = Path.Combine(_root, "user2", "bin", OperatingSystem.IsWindows() ? "ripgrep.exe" : "ripgrep");
+        Directory.CreateDirectory(fakeHome);
+        Directory.CreateDirectory(Path.GetDirectoryName(siblingBin)!);
+        File.WriteAllText(siblingBin, "stub");
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(siblingBin, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var siblingFacts = new SoftwareFacts("linux", "x86_64", "user", fakeHome, Path.Combine(_root, "state"), Path.Combine(_root, "config"));
+        var statusList = await SoftwareStatusProbe.ProbeSnapshotAsync(
+            CatalogLoader.LoadFromTexts(("probe.yaml", $$"""
+                tools:
+                  sibling-pkg:
+                    bins: [{{JsonSerializer.Serialize(siblingBin)}}]
+                    install:
+                      - run: "echo install"
+                """)).Document,
+            new SoftwareState(),
+            siblingFacts,
+            Path.GetDirectoryName(siblingBin)!,
+            runner,
+            LatestFetchMode.CacheOnly,
+            stateStore: null,
+            concurrency: 1,
+            TestContext.Current.CancellationToken);
+        var siblingStatus = Assert.Single(statusList, s => s.Id == "sibling-pkg");
+        Assert.Equal("external", siblingStatus.Ownership);
+
+        // 4. StreamAsync holds back incomplete trailing UTF-8 multibyte bytes until completion.
+        if (!OperatingSystem.IsWindows())
+        {
+            using var utf8Runner = new ProcessCommandRunner();
+            List<string> lines = [];
+            var cmd = """printf '\346\210\220\345\212'; sleep 0.08; printf '\237\345\256\211\350\243\205\n'""";
+            var exitCode = await utf8Runner.StreamAsync(
+                cmd,
+                siblingFacts,
+                Environment.GetEnvironmentVariable("PATH") ?? "",
+                _root,
+                TimeSpan.FromSeconds(10),
+                lines.Add,
+                TestContext.Current.CancellationToken);
+            Assert.Equal(0, exitCode);
+            var decoded = Assert.Single(lines);
+            Assert.DoesNotContain('\uFFFD', decoded);
+            Assert.Equal("成功安装", decoded);
+        }
+    }
+
     private sealed class CountingScriptedRunner : ISoftwareCommandRunner
     {
         private readonly HashSet<string> _installed = new(StringComparer.Ordinal);
@@ -667,9 +771,6 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         public TaskCompletionSource? RunStarted { get; set; }
         public bool CancelCalled { get; private set; }
 
-        public Task<RemoteSoftwareEnsureResult> EnsureAsync(bool installIfMissing = true, CancellationToken cancellationToken = default)
-            => Task.FromResult(new RemoteSoftwareEnsureResult(true, true, "1.0.0"));
-
         public Task<RemoteSoftwareSnapshot> StatusAsync(bool refreshLatest = false, CancellationToken cancellationToken = default)
             => Task.FromResult(new RemoteSoftwareSnapshot(
                 true,
@@ -697,7 +798,7 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
             RipgrepInstalled = true;
             onEvent?.Invoke(new RemoteSoftwareEvent(runId, "line", 0, "ripgrep", Line: "installed ripgrep"));
             onEvent?.Invoke(new RemoteSoftwareEvent(runId, "unit_done", 0, "ripgrep", Outcome: "ok", Version: "14.1.0"));
-            return new RemoteSoftwareRunResult(runId, true, 1, 1, 0, 0);
+            return new RemoteSoftwareRunResult(runId, true, 1, 1, 0);
         }
 
         public Task<bool> CancelAsync(string runId, CancellationToken cancellationToken = default)
@@ -753,8 +854,6 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         public Task<RemoteSessionSummary> ResumeAgentAsync(string sessionId, CancellationToken cancellationToken)
             => inner.Agent!.ResumeAgentAsync(sessionId, cancellationToken);
 
-        public Task<RemoteSoftwareEnsureResult> EnsureAsync(bool installIfMissing, Action<string>? progress, CancellationToken cancellationToken)
-            => Task.FromResult(new RemoteSoftwareEnsureResult(true, true, "1.0.0"));
         public Task<RemoteSoftwareSnapshot> StatusAsync(bool refreshLatest, CancellationToken cancellationToken)
             => Task.FromResult(new RemoteSoftwareSnapshot(true, true, "1.0.0", []));
         public Task<RemoteSoftwarePlan> PlanAsync(string operation, IReadOnlyList<string> items, CancellationToken cancellationToken)
@@ -763,7 +862,7 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         {
             markInstalled();
             onEvent?.Invoke(new RemoteSoftwareEvent(runId, "line", 0, "codex", Line: "codex installed"));
-            return Task.FromResult(new RemoteSoftwareRunResult(runId, true, 1, 1, 0, 0));
+            return Task.FromResult(new RemoteSoftwareRunResult(runId, true, 1, 1, 0));
         }
         public Task<bool> CancelAsync(string runId, CancellationToken cancellationToken) => Task.FromResult(true);
         public Task<RemoteSoftwareExplain> ExplainAsync(string itemId, CancellationToken cancellationToken)

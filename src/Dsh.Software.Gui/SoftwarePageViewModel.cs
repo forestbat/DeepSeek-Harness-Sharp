@@ -1,11 +1,8 @@
 using System.Collections.ObjectModel;
-using Avalonia;
-using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Dsh.Gui.Services;
 using Dsh.RemoteHost;
-using Dsh.Software.Catalog;
 using Dsh.Workspace;
 
 namespace Dsh.Software.Gui;
@@ -18,8 +15,7 @@ public sealed record SoftwareItemViewModel(RemoteSoftwareItem Item)
     public string Category => Item.Category;
     public bool Present => Item.Present;
     public bool IsRecommended => Item.IsRecommended;
-    public bool HasUpdate => Item.Present && !string.IsNullOrWhiteSpace(Item.Latest)
-        && !string.Equals(Item.Latest, Item.Version, StringComparison.OrdinalIgnoreCase);
+    public bool HasUpdate => Item.HasUpdate;
     public string StatusBadge => Item.Present
         ? (HasUpdate ? $"可更新 → {Item.Latest}" : $"已安装 {Item.Version ?? ""}".Trim())
         : "未安装";
@@ -44,9 +40,14 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
     private readonly List<SoftwareItemViewModel> _allItems = [];
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Lock _runGate = new();
+    private readonly Lock _logGate = new();
+    private readonly List<string> _pendingLogs = [];
     private CancellationTokenSource? _activeRun;
+    private CancellationTokenSource? _explainCts;
+    private long _explainGeneration;
     private string? _activeRunId;
     private string? _activeRunMachine;
+    private bool _logFlushScheduled;
     private bool _disposed;
 
     public SoftwarePageViewModel(FleetWorkspace? fleet, string? initialMachine = null)
@@ -55,7 +56,7 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
             fleet?.Client.Machines.Select(machine => machine.Machine.Name).ToList() ?? [],
             initialMachine,
             autoLoad: true,
-            dispatch: DispatchToUi)
+            dispatch: UiThreadDispatch.Post)
     {
     }
 
@@ -120,6 +121,7 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
 
     partial void OnSelectedItemChanged(SoftwareItemViewModel? value)
     {
+        CancelPendingExplain();
         NotifyCommandStates();
         SelectedExplain = null;
         if (value is not null && IsCapabilityAvailable && !_disposed)
@@ -137,23 +139,60 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
     {
         if (SelectedMachine is not { } machine || SelectedItem is not { } item)
             return;
+        var generation = Interlocked.Increment(ref _explainGeneration);
+        CancellationTokenSource? previous;
+        var currentCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        lock (_runGate)
+        {
+            if (_disposed)
+            {
+                currentCts.Dispose();
+                return;
+            }
+            previous = _explainCts;
+            _explainCts = currentCts;
+        }
+        previous?.Cancel();
+        previous?.Dispose();
+
         try
         {
-            var host = await _hostResolver(machine, _lifetime.Token);
+            var host = await _hostResolver(machine, currentCts.Token);
             if (!host.Supports(SoftwareProtocol.Capability))
                 return;
-            var explain = await host.Software.ExplainAsync(item.Id, _lifetime.Token);
+            var explain = await host.Software.ExplainAsync(item.Id, currentCts.Token);
+            if (generation != Volatile.Read(ref _explainGeneration) || currentCts.IsCancellationRequested)
+                return;
             Dispatch(() =>
             {
+                if (generation != Volatile.Read(ref _explainGeneration) || _disposed)
+                    return;
                 SelectedExplain = explain;
                 if (explain.Plan is not null)
                     ActivePlan = explain.Plan;
             });
         }
-        catch (Exception error) when (error is not OperationCanceledException)
+        catch (OperationCanceledException)
         {
-            Dispatch(() => StatusMessage = $"读取详情失败: {error.Message}");
         }
+        catch (Exception error)
+        {
+            if (generation == Volatile.Read(ref _explainGeneration))
+                Dispatch(() => StatusMessage = $"读取详情失败: {error.Message}");
+        }
+    }
+
+    private void CancelPendingExplain()
+    {
+        Interlocked.Increment(ref _explainGeneration);
+        CancellationTokenSource? previous;
+        lock (_runGate)
+        {
+            previous = _explainCts;
+            _explainCts = null;
+        }
+        previous?.Cancel();
+        previous?.Dispose();
     }
 
     [RelayCommand(CanExecute = nameof(CanMutateSelected))]
@@ -180,7 +219,7 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
 
     [RelayCommand(CanExecute = nameof(CanRunBatch))]
     public Task InstallRecommendedBundleAsync()
-        => RunOperationAsync("install", [SoftwareCatalogRegistry.RecommendedBundleId], force: false);
+        => RunOperationAsync("install", [SoftwareProtocol.RecommendedBundleId], force: false);
 
     [RelayCommand(CanExecute = nameof(IsRunning))]
     public async Task CancelRunAsync()
@@ -331,6 +370,8 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
         }
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cts.Token, _lifetime.Token);
 
+        lock (_logGate)
+            _pendingLogs.Clear();
         Dispatch(() =>
         {
             IsRunning = true;
@@ -349,6 +390,11 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
             }
             var plan = await host.Software.PlanAsync(operation, items, linked.Token);
             Dispatch(() => ActivePlan = plan);
+            if (plan.LowSpace is { Count: > 0 } warnings)
+            {
+                foreach (var warning in warnings)
+                    EnqueueLog($"warn: low disk space in {warning.Directory} ({warning.FreeBytes / (1024 * 1024)} MiB free)");
+            }
             if (plan.Units.Count == 0)
             {
                 Dispatch(() => StatusMessage = "无需更改（所选项目已满足或被跳过）。");
@@ -362,11 +408,12 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
                 operation,
                 items,
                 postStatus: text => Dispatch(() => StatusMessage = text),
-                appendLog: AppendLog,
+                appendLog: EnqueueLog,
                 force: force,
                 planId: plan.PlanId,
                 cancellationToken: linked.Token);
 
+            Dispatch(FlushPendingLogs);
             Dispatch(() => StatusMessage = result.Succeeded
                 ? $"{operation} 完成：成功 {result.Ok}/{result.Total}。"
                 : $"{operation} 结束：成功 {result.Ok}，失败 {result.Failed}。");
@@ -379,11 +426,12 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
         }
         catch (Exception error)
         {
-            AppendLog($"error: {error.Message}");
+            EnqueueLog($"error: {error.Message}");
             Dispatch(() => StatusMessage = $"执行失败: {error.Message}");
         }
         finally
         {
+            Dispatch(FlushPendingLogs);
             CancellationTokenSource? toDispose;
             lock (_runGate)
             {
@@ -397,17 +445,44 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
         }
     }
 
-    private void AppendLog(string? line)
+    private void EnqueueLog(string? line)
     {
         if (string.IsNullOrWhiteSpace(line))
             return;
-        Dispatch(() =>
+        var shouldSchedule = false;
+        lock (_logGate)
         {
-            if (LogLines.Count >= MaxLogLines)
-                LogLines.RemoveAt(0);
-            LogLines.Add(line);
-            OnPropertyChanged(nameof(LogText));
-        });
+            _pendingLogs.Add(line);
+            if (!_logFlushScheduled)
+            {
+                _logFlushScheduled = true;
+                shouldSchedule = true;
+            }
+        }
+        if (shouldSchedule)
+            Dispatch(FlushPendingLogs);
+    }
+
+    private void FlushPendingLogs()
+    {
+        List<string>? batch = null;
+        lock (_logGate)
+        {
+            _logFlushScheduled = false;
+            if (_pendingLogs.Count > 0)
+            {
+                batch = [.. _pendingLogs];
+                _pendingLogs.Clear();
+            }
+        }
+        if (batch is null)
+            return;
+        var excess = LogLines.Count + batch.Count - MaxLogLines;
+        for (var i = 0; i < excess && LogLines.Count > 0; i++)
+            LogLines.RemoveAt(0);
+        foreach (var entry in batch)
+            LogLines.Add(entry);
+        OnPropertyChanged(nameof(LogText));
     }
 
     private void SetUnsupportedHost(string machine)
@@ -434,14 +509,6 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
 
     private void Dispatch(Action action) => _dispatch(action);
 
-    private static void DispatchToUi(Action action)
-    {
-        if (Application.Current is not null && !Dispatcher.UIThread.CheckAccess())
-            Dispatcher.UIThread.Post(action);
-        else
-            action();
-    }
-
     private static Func<string, CancellationToken, Task<IWorkspaceHost>> ResolveFromFleet(FleetWorkspace? fleet)
         => async (machine, ct) =>
         {
@@ -453,11 +520,14 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
 
     public void Dispose()
     {
+        CancellationTokenSource? explainToDispose;
         lock (_runGate)
         {
             if (_disposed)
                 return;
             _disposed = true;
+            explainToDispose = _explainCts;
+            _explainCts = null;
             if (_activeRun is { } cts)
             {
                 try
@@ -469,6 +539,8 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
                 }
             }
         }
+        explainToDispose?.Cancel();
+        explainToDispose?.Dispose();
         _lifetime.Cancel();
         _lifetime.Dispose();
     }

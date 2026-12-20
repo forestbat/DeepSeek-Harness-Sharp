@@ -104,7 +104,6 @@ public interface IWorkspaceTerminals
 /** Typed software capability; the connection owner controls its lifetime. */
 public interface IWorkspaceSoftware
 {
-    Task<RemoteSoftwareEnsureResult> EnsureAsync(bool installIfMissing = true, CancellationToken cancellationToken = default);
     Task<RemoteSoftwareSnapshot> StatusAsync(bool refreshLatest = false, CancellationToken cancellationToken = default);
     Task<RemoteSoftwarePlan> PlanAsync(string operation, IReadOnlyList<string> items, CancellationToken cancellationToken = default);
     Task<RemoteSoftwareRunResult> RunAsync(string runId, string operation, IReadOnlyList<string> items, bool force = false, Action<RemoteSoftwareEvent>? onEvent = null, string? planId = null, CancellationToken cancellationToken = default);

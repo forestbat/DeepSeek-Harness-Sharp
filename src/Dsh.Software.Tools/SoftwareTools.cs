@@ -174,20 +174,33 @@ public sealed class SoftwareTools(SoftwareService service) : IDisposable
             var runId = Guid.NewGuid().ToString("N");
             await AuthorizePlannedStepsAsync(plan, runId, execution).ConfigureAwait(false);
 
-            ConcurrentQueue<string> logs = new();
+            const int maxLogTail = 40;
+            Queue<string> logs = new(maxLogTail);
+            var logsGate = new Lock();
             var outcome = await service.RunPlanAsync(
                 runId,
                 plan,
                 ev =>
                 {
                     if (ev.Event == "line" && !string.IsNullOrWhiteSpace(ev.Line))
-                        logs.Enqueue(ev.Line);
+                    {
+                        lock (logsGate)
+                        {
+                            if (logs.Count >= maxLogTail)
+                                logs.Dequeue();
+                            logs.Enqueue(ev.Line);
+                        }
+                    }
                 },
                 execution.Signal,
-                execution).ConfigureAwait(false);
+                execution,
+                recordEvents: false).ConfigureAwait(false);
 
+            IReadOnlyList<string> tailLogs;
+            lock (logsGate)
+                tailLogs = [.. logs];
             return JsonSerializer.SerializeToElement(
-                new SoftwareToolRunResponse(true, runId, outcome.Succeeded, outcome.Ok, outcome.Total, outcome.Failed, plan.Skipped, [.. logs.TakeLast(40)]),
+                new SoftwareToolRunResponse(true, runId, outcome.Succeeded, outcome.Ok, outcome.Total, outcome.Failed, plan.Skipped, tailLogs),
                 SoftwareToolJsonContext.Default.SoftwareToolRunResponse);
         }
         finally
@@ -202,10 +215,12 @@ public sealed class SoftwareTools(SoftwareService service) : IDisposable
         if (safety is null)
             return;
 
-        var facts = service.ProbeFacts();
-        var catalog = CatalogLoader.Load(facts.ConfigDir, service.Options.CatalogOverlayPaths, facts.StateDir).Document;
-        var effectivePath = service.BuildEffectivePath(catalog, facts);
+        var plannedContext = service.GetPlannedContext(plan.PlanId);
+        var facts = plannedContext?.Facts ?? service.ProbeFacts();
+        var effectivePath = plannedContext?.EffectivePath
+            ?? service.BuildEffectivePath(CatalogLoader.Load(facts.ConfigDir, service.Options.CatalogOverlayPaths, facts.StateDir).Document, facts);
         var workDir = SoftwareExecutor.RunWorkingDirectory(facts, runId);
+        string? cachedShellExe = null;
 
         HashSet<string> authorizedBinDirs = new(StringComparer.OrdinalIgnoreCase);
         HashSet<string> authorizedExes = new(StringComparer.OrdinalIgnoreCase);
@@ -230,13 +245,13 @@ public sealed class SoftwareTools(SoftwareService service) : IDisposable
 
                 if (!string.IsNullOrWhiteSpace(step.Cmd))
                 {
-                    var exe = SoftwareShell.BuildShellArgv(step.Cmd, facts.Os, effectivePath)[0];
-                    if (authorizedExes.Add(exe))
+                    cachedShellExe ??= SoftwareShell.ResolveShellExecutable(facts.Os, effectivePath);
+                    if (authorizedExes.Add(cachedShellExe))
                     {
                         await safety.AuthorizeProcessAsync(
                             execution.PermissionNamespace,
                             execution,
-                            exe,
+                            cachedShellExe,
                             workDir,
                             execution.Signal).ConfigureAwait(false);
                     }

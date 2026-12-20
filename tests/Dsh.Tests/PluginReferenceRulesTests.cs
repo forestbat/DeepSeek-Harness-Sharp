@@ -34,6 +34,7 @@ public sealed class PluginReferenceRulesTests
     public void GuiAndMcpDoNotReferenceSoftware()
     {
         Assert.DoesNotContain("Dsh.Software", References("src/Dsh.Gui/Dsh.Gui.csproj"));
+        Assert.DoesNotContain("Dsh.Software", References("src/Dsh.Software.Gui/Dsh.Software.Gui.csproj"));
         Assert.DoesNotContain("Dsh.Software", References("src/Dsh.Mcp/Dsh.Mcp.csproj"));
     }
 

@@ -1,60 +1,72 @@
+using System.Runtime.CompilerServices;
+
 namespace Dsh.Software.Catalog;
 
-/** Curated recommended bundle IDs (sourced from embedded sets.json) and runtime-command-to-catalog-item resolution. */
+/** Curated recommended bundle IDs and dynamic catalog-derived command/bin resolution. */
 public static class SoftwareCatalogRegistry
 {
     public const string RecommendedBundleId = "dsh-recommended";
 
-    private static readonly Lazy<IReadOnlyList<string>> RecommendedIdsLazy = new(
+    private static readonly ConditionalWeakTable<CatalogDocument, HashSet<string>> RecommendedCache = new();
+    private static readonly ConditionalWeakTable<CatalogDocument, Dictionary<string, string>> BinMapCache = new();
+
+    private static readonly Lazy<IReadOnlyList<string>> EmbeddedRecommendedIdsLazy = new(
         static () => CatalogLoader.Load().Document.ExpandBundle(RecommendedBundleId),
         LazyThreadSafetyMode.ExecutionAndPublication);
 
-    private static readonly Lazy<HashSet<string>> RecommendedSetLazy = new(
-        static () => new HashSet<string>(RecommendedIdsLazy.Value, StringComparer.OrdinalIgnoreCase),
-        LazyThreadSafetyMode.ExecutionAndPublication);
-
-    public static IReadOnlyList<string> RecommendedIds => RecommendedIdsLazy.Value;
-
-    private static readonly IReadOnlyDictionary<string, string> CapabilityMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+    private static readonly IReadOnlyDictionary<string, string> Aliases = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
     {
         ["dotnet"] = "dotnet-sdk",
         ["dotnet-sdk"] = "dotnet-sdk",
-        ["csharpier"] = "csharpier",
-        ["dotnet-script"] = "dotnet-script",
-        ["dotnet-outdated"] = "dotnet-outdated",
         ["es"] = "everything",
         ["everything"] = "everything",
-        ["codex"] = "codex",
-        ["claude"] = "claude",
         ["claude-code"] = "claude",
-        ["opencode"] = "opencode",
-        ["kilo"] = "kilo",
         ["kilo-code"] = "kilo",
         ["npx"] = "nodejs",
         ["node"] = "nodejs",
         ["nodejs"] = "nodejs",
         ["npm"] = "nodejs",
         ["uvx"] = "uv",
-        ["uv"] = "uv",
-        ["bun"] = "bun",
         ["bunx"] = "bun",
-        ["rg"] = "ripgrep",
-        ["ripgrep"] = "ripgrep",
-        ["fd"] = "fd",
-        ["fdfind"] = "fd",
-        ["gh"] = "gh",
-        ["jq"] = "jq",
-        ["lazygit"] = "lazygit",
-        ["texlab"] = "texlab",
-        ["officecli"] = "officecli",
     };
 
-    public static bool IsRecommended(string id) => RecommendedSetLazy.Value.Contains(id);
+    public static IReadOnlyList<string> RecommendedIds => EmbeddedRecommendedIdsLazy.Value;
+
+    public static bool IsRecommended(CatalogDocument catalog, string id)
+    {
+        ArgumentNullException.ThrowIfNull(catalog);
+        var set = RecommendedCache.GetValue(catalog,
+            static doc => new HashSet<string>(doc.ExpandBundle(RecommendedBundleId), StringComparer.OrdinalIgnoreCase));
+        return set.Contains(id);
+    }
+
+    public static bool IsRecommended(string id) => IsRecommended(CatalogLoader.Load().Document, id);
 
     public static string? TryResolveItemId(string? capabilityOrCommand)
+        => TryResolveItemId(capabilityOrCommand, CatalogLoader.Load().Document);
+
+    public static string? TryResolveItemId(string? capabilityOrCommand, CatalogDocument catalog)
     {
         if (string.IsNullOrWhiteSpace(capabilityOrCommand))
             return null;
-        return CapabilityMap.GetValueOrDefault(capabilityOrCommand.Trim());
+        var trimmed = capabilityOrCommand.Trim();
+        var byBin = BinMapCache.GetValue(catalog, BuildBinMap);
+        if (byBin.TryGetValue(trimmed, out var hit))
+            return hit;
+        if (Aliases.TryGetValue(trimmed, out var alias) && catalog.Tools.ContainsKey(alias))
+            return alias;
+        return null;
+    }
+
+    private static Dictionary<string, string> BuildBinMap(CatalogDocument catalog)
+    {
+        Dictionary<string, string> map = new(StringComparer.OrdinalIgnoreCase);
+        foreach (var (id, tool) in catalog.Tools.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
+        {
+            map.TryAdd(id, id);
+            foreach (var bin in catalog.EffectiveBins(id, tool))
+                map.TryAdd(bin, id);
+        }
+        return map;
     }
 }

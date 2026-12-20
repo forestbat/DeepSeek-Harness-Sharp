@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Dsh.Runtime;
 using Dsh.Transport;
 
 namespace Dsh.Software.Storage;
@@ -33,9 +34,6 @@ public sealed record RunRecord(
 public sealed class SoftwareState
 {
     public Dictionary<string, ToolRecord> Tools { get; } = new(StringComparer.Ordinal);
-    public HashSet<string> Bundles { get; } = new(StringComparer.Ordinal);
-    public HashSet<string> Include { get; } = new(StringComparer.Ordinal);
-    public HashSet<string> Exclude { get; } = new(StringComparer.Ordinal);
     public HashSet<string> Seen { get; } = new(StringComparer.Ordinal);
     public Dictionary<string, string> LastError { get; } = new(StringComparer.Ordinal);
     public string? LastRunId { get; set; }
@@ -49,9 +47,6 @@ public sealed record LatestCacheEntry(
 
 internal sealed record SoftwareStateData(
     [property: JsonPropertyName("last_run")] string? LastRun,
-    [property: JsonPropertyName("bundles")] List<string>? Bundles,
-    [property: JsonPropertyName("include")] List<string>? Include,
-    [property: JsonPropertyName("exclude")] List<string>? Exclude,
     [property: JsonPropertyName("seen")] List<string>? Seen,
     [property: JsonPropertyName("last_error")] Dictionary<string, string>? LastError,
     [property: JsonPropertyName("tools")] Dictionary<string, ToolRecord>? Tools);
@@ -114,9 +109,6 @@ public sealed class SoftwareStateStore(string stateDir, string? cacheDir = null)
             return state;
 
         state.LastRunId = data.LastRun;
-        AddRange(state.Bundles, data.Bundles);
-        AddRange(state.Include, data.Include);
-        AddRange(state.Exclude, data.Exclude);
         AddRange(state.Seen, data.Seen);
         if (data.LastError is not null)
         {
@@ -135,9 +127,6 @@ public sealed class SoftwareStateStore(string stateDir, string? cacheDir = null)
     {
         var data = new SoftwareStateData(
             LastRun: state.LastRunId,
-            Bundles: state.Bundles.Count > 0 ? [.. state.Bundles.OrderBy(static x => x, StringComparer.Ordinal)] : null,
-            Include: state.Include.Count > 0 ? [.. state.Include.OrderBy(static x => x, StringComparer.Ordinal)] : null,
-            Exclude: state.Exclude.Count > 0 ? [.. state.Exclude.OrderBy(static x => x, StringComparer.Ordinal)] : null,
             Seen: state.Seen.Count > 0 ? [.. state.Seen.OrderBy(static x => x, StringComparer.Ordinal)] : null,
             LastError: state.LastError.Count > 0 ? state.LastError : null,
             Tools: state.Tools.Count > 0 ? state.Tools : null);
@@ -205,12 +194,30 @@ public sealed class SoftwareStateStore(string stateDir, string? cacheDir = null)
         if (!Directory.Exists(LogsDir))
             return;
         foreach (var dir in Directory.GetDirectories(LogsDir)
-            .OrderByDescending(Path.GetFileName, StringComparer.Ordinal)
+            .OrderByDescending(ReadRunSortTimestamp)
             .Skip(KeepRuns))
         {
             try { Directory.Delete(dir, recursive: true); }
             catch (IOException) { }
         }
+    }
+
+    private static long ReadRunSortTimestamp(string dir)
+    {
+        var runPath = Path.Combine(dir, "run.json");
+        if (File.Exists(runPath))
+        {
+            try
+            {
+                var data = JsonSerializer.Deserialize(File.ReadAllBytes(runPath), SoftwareJsonContext.Default.RunRecordData);
+                if (data is not null && data.StartedAt > 0)
+                    return data.StartedAt;
+            }
+            catch (Exception error) when (error is JsonException or IOException)
+            {
+            }
+        }
+        return Directory.GetLastWriteTimeUtc(dir).Ticks;
     }
 
     private void PruneLegacyBrokenBackups()
@@ -221,7 +228,7 @@ public sealed class SoftwareStateStore(string stateDir, string? cacheDir = null)
         var prefix = $"{Path.GetFileName(StateFilePath)}.broken-";
         foreach (var path in Directory.EnumerateFiles(dir, $"{prefix}*"))
         {
-            SoftwareFileWriter.TryDelete(path);
+            OwnerOnlyStorage.TryDelete(path);
         }
     }
 

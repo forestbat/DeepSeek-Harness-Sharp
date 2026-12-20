@@ -20,6 +20,8 @@ public interface ISoftwareCommandRunner
 {
     int RecommendedConcurrency(int requestedJobs);
     Task<CommandOutput> CaptureAsync(string command, SoftwareFacts facts, string effectivePath, TimeSpan timeout, CancellationToken cancellationToken);
+    Task<CommandOutput> CaptureArgvAsync(IReadOnlyList<string> argv, SoftwareFacts facts, string effectivePath, TimeSpan timeout, CancellationToken cancellationToken)
+        => CaptureAsync(string.Join(' ', argv.Select(arg => SoftwareShell.Quote(arg, facts.Os))), facts, effectivePath, timeout, cancellationToken);
     Task<int> StreamAsync(string command, SoftwareFacts facts, string effectivePath, string workingDirectory, TimeSpan timeout,
         Action<string> onLine, CancellationToken cancellationToken, ToolRunContext? runContext = null);
     Task<HttpQueryResult> HttpGetAsync(string url, CancellationToken cancellationToken);
@@ -33,6 +35,8 @@ public sealed partial class ProcessCommandRunner : ISoftwareCommandRunner, IDisp
     public const int MaxStreamLineChars = 65536;
     private static readonly TimeSpan RetryCap = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan StreamPollInterval = TimeSpan.FromMilliseconds(25);
+    private static readonly TimeSpan MetadataHttpTimeout = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan DownloadHttpTimeout = TimeSpan.FromSeconds(180);
 
     [GeneratedRegex(@"\x1B\[[0-9;?]*[A-Za-z]")]
     private static partial Regex AnsiEscapeRegex();
@@ -90,45 +94,70 @@ public sealed partial class ProcessCommandRunner : ISoftwareCommandRunner, IDisp
     }
 
     public static IReadOnlyList<string> ResolveExecutionArgv(string command, SoftwareFacts facts, string effectivePath)
+        => ResolveExecutionArgv(SoftwareShell.TryParseSimpleCommand(command, facts.Os), command, facts, effectivePath, out _);
+
+    private static IReadOnlyList<string> ResolveExecutionArgv(
+        SimpleCommand? simple,
+        string command,
+        SoftwareFacts facts,
+        string effectivePath,
+        out bool usedDirectBinary)
     {
-        if (SoftwareShell.TryParseSimpleCommand(command, facts.Os) is { } simple)
+        if (simple is { } parsed && SoftwareShell.Which(parsed.Executable, effectivePath, facts.Os) is { } resolved)
         {
-            var resolved = SoftwareShell.Which(simple.Executable, effectivePath, facts.Os);
-            if (resolved is not null)
+            var ext = Path.GetExtension(resolved);
+            var isScript = facts.Os == "windows" &&
+                (ext.Equals(".cmd", StringComparison.OrdinalIgnoreCase) ||
+                 ext.Equals(".bat", StringComparison.OrdinalIgnoreCase) ||
+                 ext.Equals(".ps1", StringComparison.OrdinalIgnoreCase));
+            if (!isScript)
             {
-                var ext = Path.GetExtension(resolved);
-                var isScript = facts.Os == "windows" &&
-                    (ext.Equals(".cmd", StringComparison.OrdinalIgnoreCase) ||
-                     ext.Equals(".bat", StringComparison.OrdinalIgnoreCase) ||
-                     ext.Equals(".ps1", StringComparison.OrdinalIgnoreCase));
-                if (!isScript)
-                    return [resolved, .. simple.Arguments];
+                usedDirectBinary = true;
+                return [resolved, .. parsed.Arguments];
             }
         }
+        usedDirectBinary = false;
         return SoftwareShell.BuildShellArgv(command, facts.Os, effectivePath);
     }
 
     public async Task<CommandOutput> CaptureAsync(string command, SoftwareFacts facts, string effectivePath,
         TimeSpan timeout, CancellationToken cancellationToken)
     {
-        var workingDir = Directory.Exists(facts.HomeDir) ? facts.HomeDir : Path.GetTempPath();
-        if (SoftwareShell.TryParseSimpleCommand(command, facts.Os) is { } simple &&
-            SoftwareShell.Which(simple.Executable, effectivePath, facts.Os) is null)
-        {
-            return new CommandOutput(127, "", $"{simple.Executable}: not found");
-        }
+        var simple = SoftwareShell.TryParseSimpleCommand(command, facts.Os);
+        if (simple is { } parsed && SoftwareShell.Which(parsed.Executable, effectivePath, facts.Os) is null)
+            return new CommandOutput(127, "", $"{parsed.Executable}: not found");
 
-        var argv = ResolveExecutionArgv(command, facts, effectivePath);
+        var argv = ResolveExecutionArgv(simple, command, facts, effectivePath, out var usedDirectBinary);
+        return await CaptureResolvedArgvAsync(argv, usedDirectBinary ? command : null, facts, effectivePath, timeout, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public Task<CommandOutput> CaptureArgvAsync(IReadOnlyList<string> argv, SoftwareFacts facts, string effectivePath,
+        TimeSpan timeout, CancellationToken cancellationToken)
+        => RunCaptureArgvAsync(argv, facts, effectivePath, WorkingDirectoryFor(facts), timeout, cancellationToken);
+
+    private async Task<CommandOutput> CaptureResolvedArgvAsync(
+        IReadOnlyList<string> argv,
+        string? shellFallbackCommand,
+        SoftwareFacts facts,
+        string effectivePath,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        var workingDir = WorkingDirectoryFor(facts);
         try
         {
             return await RunCaptureArgvAsync(argv, facts, effectivePath, workingDir, timeout, cancellationToken).ConfigureAwait(false);
         }
-        catch (System.ComponentModel.Win32Exception) when (argv[0] != SoftwareShell.BuildShellArgv(command, facts.Os, effectivePath)[0])
+        catch (System.ComponentModel.Win32Exception) when (shellFallbackCommand is not null)
         {
-            var shellArgv = SoftwareShell.BuildShellArgv(command, facts.Os, effectivePath);
+            var shellArgv = SoftwareShell.BuildShellArgv(shellFallbackCommand, facts.Os, effectivePath);
             return await RunCaptureArgvAsync(shellArgv, facts, effectivePath, workingDir, timeout, cancellationToken).ConfigureAwait(false);
         }
     }
+
+    private static string WorkingDirectoryFor(SoftwareFacts facts)
+        => Directory.Exists(facts.HomeDir) ? facts.HomeDir : Path.GetTempPath();
 
     public async Task<int> StreamAsync(string command, SoftwareFacts facts, string effectivePath,
         string workingDirectory, TimeSpan timeout, Action<string> onLine, CancellationToken cancellationToken, ToolRunContext? runContext = null)
@@ -146,11 +175,15 @@ public sealed partial class ProcessCommandRunner : ISoftwareCommandRunner, IDisp
         var stdoutPump = new LinePump(handle.StdoutReader, onLine);
         var stderrPump = new LinePump(handle.StderrReader, onLine);
 
+        using var timer = new PeriodicTimer(StreamPollInterval);
         while (!handle.Done.IsCompleted)
         {
             stdoutPump.Drain();
             stderrPump.Drain();
-            await Task.WhenAny(handle.Done, Task.Delay(StreamPollInterval, CancellationToken.None)).ConfigureAwait(false);
+            if (handle.Done.IsCompleted)
+                break;
+            var tick = timer.WaitForNextTickAsync(CancellationToken.None).AsTask();
+            await Task.WhenAny(handle.Done, tick).ConfigureAwait(false);
         }
 
         var outcome = await handle.Done.ConfigureAwait(false);
@@ -168,70 +201,82 @@ public sealed partial class ProcessCommandRunner : ISoftwareCommandRunner, IDisp
         return outcome.ExitCode ?? -1;
     }
 
-    public async Task<HttpQueryResult> HttpGetAsync(string url, CancellationToken cancellationToken)
+    public Task<HttpQueryResult> HttpGetAsync(string url, CancellationToken cancellationToken)
+        => SendWithRetryAsync(
+            maxAttempts: 2,
+            baseDelay: TimeSpan.FromSeconds(1),
+            attemptTimeout: MetadataHttpTimeout,
+            url,
+            async (response, token) =>
+            {
+                var body = await response.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+                return new HttpQueryResult((int)response.StatusCode, body);
+            },
+            onRetryableFailure: null,
+            cancellationToken);
+
+    public Task<HttpDownloadResult> HttpDownloadToTempAsync(string url, string targetDirectory, CancellationToken cancellationToken)
     {
-        const int maxAttempts = 2;
+        Directory.CreateDirectory(targetDirectory);
+        string? tempPath = null;
+        return SendWithRetryAsync(
+            maxAttempts: 3,
+            baseDelay: TimeSpan.FromSeconds(2),
+            attemptTimeout: DownloadHttpTimeout,
+            url,
+            async (response, token) =>
+            {
+                response.EnsureSuccessStatusCode();
+                tempPath = Path.Combine(targetDirectory, $".dl-{Guid.NewGuid():N}.tmp");
+                await using (var remote = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false))
+                await using (var local = File.Create(tempPath))
+                    await remote.CopyToAsync(local, token).ConfigureAwait(false);
+                var result = new HttpDownloadResult(tempPath, new FileInfo(tempPath).Length);
+                tempPath = null;
+                return result;
+            },
+            onRetryableFailure: () =>
+            {
+                OwnerOnlyStorage.TryDelete(tempPath);
+                tempPath = null;
+            },
+            cancellationToken);
+    }
+
+    private async Task<T> SendWithRetryAsync<T>(
+        int maxAttempts,
+        TimeSpan baseDelay,
+        TimeSpan attemptTimeout,
+        string url,
+        Func<HttpResponseMessage, CancellationToken, Task<T>> handleResponse,
+        Action? onRetryableFailure,
+        CancellationToken cancellationToken)
+    {
         for (var attempt = 1; ; attempt++)
         {
             try
             {
                 using var request = CreateRequest(url);
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                timeout.CancelAfter(TimeSpan.FromSeconds(20));
+                timeout.CancelAfter(attemptTimeout);
                 using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
                 var status = (int)response.StatusCode;
                 if (ShouldRetryStatus(status) && attempt < maxAttempts)
                 {
-                    await DelayForRetryAsync(response, attempt, TimeSpan.FromSeconds(1), cancellationToken).ConfigureAwait(false);
+                    await DelayForRetryAsync(response, attempt, baseDelay, cancellationToken).ConfigureAwait(false);
                     continue;
                 }
-                var body = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
-                return new HttpQueryResult(status, body);
-            }
-            catch (HttpRequestException) when (attempt < maxAttempts && !cancellationToken.IsCancellationRequested)
-            {
-                await Task.Delay(TimeSpan.FromSeconds(attempt), cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (attempt < maxAttempts && !cancellationToken.IsCancellationRequested)
-            {
-                await Task.Delay(TimeSpan.FromSeconds(attempt), cancellationToken).ConfigureAwait(false);
-            }
-        }
-    }
-
-    public async Task<HttpDownloadResult> HttpDownloadToTempAsync(string url, string targetDirectory, CancellationToken cancellationToken)
-    {
-        Directory.CreateDirectory(targetDirectory);
-        const int maxAttempts = 3;
-        for (var attempt = 1; ; attempt++)
-        {
-            var tempPath = Path.Combine(targetDirectory, $".dl-{Guid.NewGuid():N}.tmp");
-            try
-            {
-                using var request = CreateRequest(url);
-                using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
-                var status = (int)response.StatusCode;
-                if (ShouldRetryStatus(status) && attempt < maxAttempts)
-                {
-                    await DelayForRetryAsync(response, attempt, TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false);
-                    continue;
-                }
-                response.EnsureSuccessStatusCode();
-                await using (var remote = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false))
-                await using (var local = File.Create(tempPath))
-                    await remote.CopyToAsync(local, cancellationToken).ConfigureAwait(false);
-                var length = new FileInfo(tempPath).Length;
-                return new HttpDownloadResult(tempPath, length);
+                return await handleResponse(response, timeout.Token).ConfigureAwait(false);
             }
             catch (Exception error) when (attempt < maxAttempts && !cancellationToken.IsCancellationRequested &&
-                error is HttpRequestException or IOException or TaskCanceledException)
+                error is HttpRequestException or IOException or OperationCanceledException)
             {
-                TryDeleteFile(tempPath);
-                await Task.Delay(TimeSpan.FromSeconds(2 * attempt), cancellationToken).ConfigureAwait(false);
+                onRetryableFailure?.Invoke();
+                await Task.Delay(TimeSpan.FromTicks(baseDelay.Ticks * attempt), cancellationToken).ConfigureAwait(false);
             }
             catch
             {
-                TryDeleteFile(tempPath);
+                onRetryableFailure?.Invoke();
                 throw;
             }
         }
@@ -300,10 +345,7 @@ public sealed partial class ProcessCommandRunner : ISoftwareCommandRunner, IDisp
                 return false;
             _offset = chunk.NextOffset;
             if (!string.IsNullOrEmpty(chunk.Text))
-            {
-                _pending.Append(chunk.Text);
-                EmitCompleteLines();
-            }
+                ConsumeChunk(chunk.Text);
             return true;
         }
 
@@ -318,20 +360,29 @@ public sealed partial class ProcessCommandRunner : ISoftwareCommandRunner, IDisp
             _pending.Clear();
         }
 
-        private void EmitCompleteLines()
+        private void ConsumeChunk(string text)
         {
-            var current = _pending.ToString();
             var start = 0;
-            while (start < current.Length)
+            while (start < text.Length)
             {
-                var nl = current.IndexOf('\n', start);
+                var nl = text.IndexOf('\n', start);
                 if (nl < 0)
-                    break;
-                EmitLine(current[start..nl]);
+                {
+                    _pending.Append(text, start, text.Length - start);
+                    return;
+                }
+                if (_pending.Length > 0)
+                {
+                    _pending.Append(text, start, nl - start);
+                    EmitLine(_pending.ToString());
+                    _pending.Clear();
+                }
+                else
+                {
+                    EmitLine(text[start..nl]);
+                }
                 start = nl + 1;
             }
-            if (start > 0)
-                _pending.Remove(0, start);
         }
 
         private void EmitLine(string rawLine)
@@ -383,18 +434,6 @@ public sealed partial class ProcessCommandRunner : ISoftwareCommandRunner, IDisp
                 lines[i] = lines[i].TrimEnd('\r');
         }
         return string.Join('\n', lines);
-    }
-
-    private static void TryDeleteFile(string path)
-    {
-        try
-        {
-            if (File.Exists(path))
-                File.Delete(path);
-        }
-        catch (IOException)
-        {
-        }
     }
 
     public void Dispose()

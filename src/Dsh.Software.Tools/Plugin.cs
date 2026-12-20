@@ -35,15 +35,4 @@ public sealed class Plugin : IDshPlugin
             service.Dispose();
         });
     }
-
-    private sealed class CallbackDisposable(Action onDispose) : IDisposable
-    {
-        private int _disposed;
-
-        public void Dispose()
-        {
-            if (Interlocked.Exchange(ref _disposed, 1) == 0)
-                onDispose();
-        }
-    }
 }

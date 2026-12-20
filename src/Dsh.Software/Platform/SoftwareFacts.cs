@@ -13,7 +13,7 @@ public sealed record SoftwareFacts(
     string ConfigDir,
     IReadOnlyList<string>? Commands = null)
 {
-    private static readonly string[] HelperCommands = ["pwsh", "powershell", "bash", "zsh", "brew", "winget", "scoop", "curl", "git", "unzip", "python3"];
+    private static readonly string[] DefaultHelperCommands = ["brew", "winget", "scoop", "curl", "git", "unzip", "python3"];
 
     public string VariantKey => Os == "linux" ? Arch : $"{Os}-{Arch}";
 
@@ -24,7 +24,8 @@ public sealed record SoftwareFacts(
 
     public static SoftwareFacts Probe(
         DshPaths? paths = null,
-        string? homeDirOverride = null)
+        string? homeDirOverride = null,
+        IEnumerable<string>? requiredCommands = null)
     {
         var os = OperatingSystem.IsWindows() ? "windows"
             : OperatingSystem.IsMacOS() ? "macos"
@@ -45,7 +46,7 @@ public sealed record SoftwareFacts(
 
         var resolvedPaths = paths ?? DshPaths.Default(Path.Combine(homeDir, ".dsh"));
         var softwareDir = Path.Combine(resolvedPaths.Root, "software");
-        var commands = ProbeAvailableCommands(os);
+        var commands = ProbeAvailableCommands(os, requiredCommands ?? DefaultHelperCommands);
 
         return new SoftwareFacts(
             os,
@@ -57,10 +58,10 @@ public sealed record SoftwareFacts(
             commands);
     }
 
-    private static IReadOnlyList<string> ProbeAvailableCommands(string os)
+    private static IReadOnlyList<string> ProbeAvailableCommands(string os, IEnumerable<string> candidates)
     {
         List<string> found = [];
-        foreach (var cmd in HelperCommands)
+        foreach (var cmd in candidates)
         {
             if (SoftwareShell.Which(cmd, os: os) is not null)
                 found.Add(cmd);

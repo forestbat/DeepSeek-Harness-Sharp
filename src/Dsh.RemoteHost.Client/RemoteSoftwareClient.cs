@@ -15,9 +15,6 @@ public sealed class RemoteSoftwareClient : IWorkspaceSoftware
         _rpc = rpc;
     }
 
-    public Task<RemoteSoftwareEnsureResult> EnsureAsync(bool installIfMissing = true, CancellationToken cancellationToken = default)
-        => _rpc.EnsureAsync(new RemoteSoftwareEnsureRequest(installIfMissing), cancellationToken);
-
     public Task<RemoteSoftwareSnapshot> StatusAsync(bool refreshLatest = false, CancellationToken cancellationToken = default)
         => _rpc.StatusAsync(new RemoteSoftwareStatusRequest(refreshLatest), cancellationToken);
 

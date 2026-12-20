@@ -319,13 +319,7 @@ public sealed partial class NewSessionViewModel : ObservableObject, IDisposable
         }
     }
 
-    private void PostStatus(string message)
-    {
-        if (Application.Current is not null && !Dispatcher.UIThread.CheckAccess())
-            Dispatcher.UIThread.Post(() => Status = message);
-        else
-            Status = message;
-    }
+    private void PostStatus(string message) => UiThreadDispatch.Post(() => Status = message);
 
     private async Task LoadWorktreesAsync()
     {

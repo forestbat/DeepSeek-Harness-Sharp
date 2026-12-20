@@ -18,12 +18,6 @@ internal sealed class HostSoftwareMethods(
     private readonly Dictionary<string, RunOperation> _runs = new(StringComparer.Ordinal);
     private bool _disposed;
 
-    public async Task<RemoteSoftwareEnsureResult> EnsureAsync(RemoteSoftwareEnsureRequest request, CancellationToken cancellationToken)
-    {
-        _ = authorize(HostShareAccessRequest.OwnerRequired);
-        return await backend.EnsureAsync(request.InstallIfMissing, progress: null, cancellationToken).ConfigureAwait(false);
-    }
-
     public async Task<RemoteSoftwareSnapshot> StatusAsync(RemoteSoftwareStatusRequest request, CancellationToken cancellationToken)
     {
         _ = authorize(HostShareAccessRequest.OwnerRequired);

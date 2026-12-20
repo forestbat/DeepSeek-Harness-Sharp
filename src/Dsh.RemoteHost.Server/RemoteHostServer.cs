@@ -53,7 +53,7 @@ public sealed class RemoteHostServer(
     private static IReadOnlyList<string> Hidden(IReadOnlyList<string> capabilities, IReadOnlyList<string>? hidden)
         => hidden is not { Count: > 0 } ? capabilities : [.. capabilities.Where(capability => !hidden.Contains(capability, StringComparer.Ordinal))];
 
-    private IReadOnlyList<string> Capabilities => field ??= Hidden(CapabilitiesOf(_backend, _options), _options.HiddenCapabilities);
+    private IReadOnlyList<string> Capabilities => Hidden(CapabilitiesOf(_backend, _options), _options.HiddenCapabilities);
 
     private static IReadOnlyList<string> CapabilitiesOf(IRemoteHostBackend? backend, RemoteHostServerOptions options)
     {
@@ -320,10 +320,13 @@ public sealed class RemoteHostServer(
 
         private IReadOnlyList<string> EffectiveCapabilities()
         {
+            IReadOnlyList<string> current = _link is not null
+                ? [.. server.Capabilities, HostProtocol.LogChunkChannelCapability]
+                : server.Capabilities;
             if (_shareScope is not { } scope)
-                return _capabilities;
+                return current;
             var caps = scope.TryGetCurrentCapabilities();
-            return [.. _capabilities.Where(cap => IsCapabilityAllowedForScope(cap, caps))];
+            return [.. current.Where(cap => IsCapabilityAllowedForScope(cap, caps))];
         }
 
         private static bool IsCapabilityAllowedForScope(string capability, HostShareCapabilities caps) => capability switch

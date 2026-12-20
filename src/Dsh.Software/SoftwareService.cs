@@ -31,6 +31,7 @@ public sealed class SoftwareService : IDisposable
     private readonly Queue<string> _plannedOrder = new();
     private readonly Lock _probeCacheLock = new();
     private CachedSnapshotProbe? _probeCache;
+    private CachedFactsEntry? _factsCache;
     private bool _disposed;
 
     public SoftwareService(
@@ -70,8 +71,33 @@ public sealed class SoftwareService : IDisposable
 
     public SoftwareFacts ProbeFacts()
     {
+        var loadResult = LoadCatalogForFacts();
+        return GetOrProbeFacts(loadResult);
+    }
+
+    private CatalogLoadResult LoadCatalogForFacts()
+    {
         var resolvedPaths = _paths ?? DshPaths.Default(_home.Root);
-        return SoftwareFacts.Probe(resolvedPaths, homeDirOverride: _homeDirOverride);
+        var rawDir = Path.Combine(resolvedPaths.Root, "software");
+        return CatalogLoader.Load(rawDir, _options.CatalogOverlayPaths, rawDir);
+    }
+
+    private SoftwareFacts GetOrProbeFacts(CatalogLoadResult loadResult)
+    {
+        var resolvedPaths = _paths ?? DshPaths.Default(_home.Root);
+        var required = CollectReferencedHasCommands(loadResult.Document);
+        lock (_probeCacheLock)
+        {
+            if (_factsCache is { } hit &&
+                string.Equals(hit.OverlayKey, loadResult.OverlayKey, StringComparison.Ordinal) &&
+                DateTimeOffset.UtcNow - hit.ProbedAt < ProbeCacheTtl)
+            {
+                return hit.Facts;
+            }
+            var probed = SoftwareFacts.Probe(resolvedPaths, _homeDirOverride, required);
+            _factsCache = new CachedFactsEntry(probed, required, loadResult.OverlayKey, DateTimeOffset.UtcNow);
+            return probed;
+        }
     }
 
     public string BuildEffectivePath(CatalogDocument catalog, SoftwareFacts facts)
@@ -88,17 +114,10 @@ public sealed class SoftwareService : IDisposable
     public void InvalidateCache()
     {
         lock (_probeCacheLock)
+        {
             _probeCache = null;
-    }
-
-    public Task<string> EnsureReadyAsync(CancellationToken cancellationToken = default)
-    {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        cancellationToken.ThrowIfCancellationRequested();
-        var facts = ProbeFacts();
-        Directory.CreateDirectory(facts.StateDir);
-        Directory.CreateDirectory(facts.ConfigDir);
-        return Task.FromResult(EngineVersion);
+            _factsCache = null;
+        }
     }
 
     public async Task<SoftwareSnapshot> QuerySnapshotAsync(bool refreshLatest = false, CancellationToken cancellationToken = default)
@@ -117,7 +136,7 @@ public sealed class SoftwareService : IDisposable
             status,
             DescribeItem(loadResult.Document, status),
             bundlesByItem.GetValueOrDefault(status.Id) ?? [],
-            SoftwareCatalogRegistry.IsRecommended(status.Id))).ToList();
+            SoftwareCatalogRegistry.IsRecommended(loadResult.Document, status.Id))).ToList();
 
         return new SoftwareSnapshot(
             Available: true,
@@ -157,6 +176,18 @@ public sealed class SoftwareService : IDisposable
             _plannedPlans.Remove(planId);
     }
 
+    public (SoftwareFacts Facts, CatalogDocument Catalog, string EffectivePath)? GetPlannedContext(string? planId)
+    {
+        if (string.IsNullOrWhiteSpace(planId))
+            return null;
+        lock (_plannedLock)
+        {
+            return _plannedPlans.TryGetValue(planId, out var planned)
+                ? (planned.Facts, planned.LoadResult.Document, planned.EffectivePath)
+                : null;
+        }
+    }
+
     public async Task<SoftwareRunSummary> RunAsync(
         string runId,
         string operation,
@@ -165,7 +196,8 @@ public sealed class SoftwareService : IDisposable
         Action<SoftwareRunEvent>? onEvent = null,
         string? planId = null,
         CancellationToken cancellationToken = default,
-        ToolRunContext? runContext = null)
+        ToolRunContext? runContext = null,
+        bool recordEvents = true)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(runId);
@@ -175,7 +207,7 @@ public sealed class SoftwareService : IDisposable
             var planned = TakePlannedExecution(planId)
                 ?? throw new InvalidOperationException($"Software plan '{planId}' is missing or expired; re-plan before running.");
             SoftwarePlanner.ValidateApprovedPlan(planned.Plan, planned.LoadResult.Document, planned.Facts, planned.PresentIds);
-            return await ExecutePlannedAsync(runId, planned, onEvent, cancellationToken, runContext).ConfigureAwait(false);
+            return await ExecutePlannedAsync(runId, planned, onEvent, cancellationToken, runContext, recordEvents).ConfigureAwait(false);
         }
 
         var (facts, loadResult, store, state, effectivePath) = PrepareContext();
@@ -183,7 +215,7 @@ public sealed class SoftwareService : IDisposable
             loadResult, state, facts, effectivePath, store, LatestFetchMode.CacheOnly, forceProbe: false, cancellationToken).ConfigureAwait(false);
         var presentIds = new HashSet<string>(statuses.Where(s => s.Present).Select(s => s.Id), StringComparer.Ordinal);
         var plan = BuildPlan(operation, items, force, statuses, loadResult.Document, state, store, facts);
-        return await ExecutePlannedAsync(runId, new PlannedExecution(plan, operation, items, facts, loadResult, store, state, effectivePath, presentIds), onEvent, cancellationToken, runContext).ConfigureAwait(false);
+        return await ExecutePlannedAsync(runId, new PlannedExecution(plan, operation, items, facts, loadResult, store, state, effectivePath, presentIds), onEvent, cancellationToken, runContext, recordEvents).ConfigureAwait(false);
     }
 
     public async Task<SoftwareRunSummary> RunPlanAsync(
@@ -191,7 +223,8 @@ public sealed class SoftwareService : IDisposable
         SoftwarePlan plan,
         Action<SoftwareRunEvent>? onEvent = null,
         CancellationToken cancellationToken = default,
-        ToolRunContext? runContext = null)
+        ToolRunContext? runContext = null,
+        bool recordEvents = true)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(runId);
@@ -200,7 +233,7 @@ public sealed class SoftwareService : IDisposable
         if (plan.PlanId is { } id && TakePlannedExecution(id) is { } cached)
         {
             SoftwarePlanner.ValidateApprovedPlan(cached.Plan, cached.LoadResult.Document, cached.Facts, cached.PresentIds);
-            return await ExecutePlannedAsync(runId, cached, onEvent, cancellationToken, runContext).ConfigureAwait(false);
+            return await ExecutePlannedAsync(runId, cached, onEvent, cancellationToken, runContext, recordEvents).ConfigureAwait(false);
         }
 
         var (facts, loadResult, store, state, effectivePath) = PrepareContext();
@@ -208,7 +241,7 @@ public sealed class SoftwareService : IDisposable
             loadResult, state, facts, effectivePath, store, LatestFetchMode.CacheOnly, forceProbe: false, cancellationToken).ConfigureAwait(false);
         var presentIds = new HashSet<string>(statuses.Where(s => s.Present).Select(s => s.Id), StringComparer.Ordinal);
         SoftwarePlanner.ValidateApprovedPlan(plan, loadResult.Document, facts, presentIds);
-        return await ExecutePlannedAsync(runId, new PlannedExecution(plan, "install", [], facts, loadResult, store, state, effectivePath, presentIds), onEvent, cancellationToken, runContext).ConfigureAwait(false);
+        return await ExecutePlannedAsync(runId, new PlannedExecution(plan, "install", [], facts, loadResult, store, state, effectivePath, presentIds), onEvent, cancellationToken, runContext, recordEvents).ConfigureAwait(false);
     }
 
     public bool CancelRun(string runId)
@@ -244,7 +277,7 @@ public sealed class SoftwareService : IDisposable
                 ? new SoftwareProbeOut(cachedProbe.ProbeCommand, cachedProbe.ProbeExitCode, cachedProbe.ProbeOutput ?? "")
                 : null;
             var cachedPlan = SoftwarePlanner.PlanInstall([itemId], cachedScopeStatuses, loadResult.Document, facts, force: true);
-            return new SoftwareExplain(cachedStatus, DescribeItem(loadResult.Document, cachedStatus), cachedProbeOut, cachedPlan);
+            return new SoftwareExplain(cachedStatus, DescribeItem(loadResult.Document, cachedStatus), cachedProbeOut, cachedPlan, SoftwareCatalogRegistry.IsRecommended(loadResult.Document, itemId));
         }
 
         Dictionary<string, ToolProbeResult> collectedProbes = new(StringComparer.Ordinal);
@@ -272,7 +305,7 @@ public sealed class SoftwareService : IDisposable
             : null;
 
         var plan = SoftwarePlanner.PlanInstall([itemId], statuses, loadResult.Document, facts, force: true);
-        return new SoftwareExplain(status, DescribeItem(loadResult.Document, status), probeOut, plan);
+        return new SoftwareExplain(status, DescribeItem(loadResult.Document, status), probeOut, plan, SoftwareCatalogRegistry.IsRecommended(loadResult.Document, itemId));
     }
 
     public SoftwareDoctor Doctor()
@@ -294,7 +327,8 @@ public sealed class SoftwareService : IDisposable
         PlannedExecution planned,
         Action<SoftwareRunEvent>? onEvent,
         CancellationToken cancellationToken,
-        ToolRunContext? runContext)
+        ToolRunContext? runContext,
+        bool recordEvents)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         lock (_activeRunsLock)
@@ -305,15 +339,6 @@ public sealed class SoftwareService : IDisposable
 
         try
         {
-            if (string.Equals(planned.Operation, "install", StringComparison.OrdinalIgnoreCase))
-            {
-                foreach (var target in planned.RequestedItems)
-                {
-                    if (planned.LoadResult.Document.Bundles.ContainsKey(target))
-                        planned.State.Bundles.Add(target);
-                }
-            }
-
             return await SoftwareExecutor.ExecuteAsync(
                 runId,
                 planned.Plan,
@@ -326,13 +351,72 @@ public sealed class SoftwareService : IDisposable
                 _options,
                 onEvent,
                 linked.Token,
-                runContext).ConfigureAwait(false);
+                runContext,
+                recordEvents).ConfigureAwait(false);
         }
         finally
         {
-            InvalidateCache();
+            InvalidateAffectedUnits(planned);
             lock (_activeRunsLock)
                 _activeRuns.Remove(runId);
+        }
+    }
+
+    private void InvalidateAffectedUnits(PlannedExecution planned)
+    {
+        var catalog = planned.LoadResult.Document;
+        HashSet<string> affected = new(planned.Plan.Units.Select(static u => u.Id), StringComparer.Ordinal);
+        if (affected.Count == 0)
+            return;
+
+        // Expand reverse dependencies so any item depending on an installed/mutated unit is re-evaluated cleanly.
+        bool added;
+        do
+        {
+            added = false;
+            foreach (var (id, tool) in catalog.Tools)
+            {
+                if (affected.Contains(id))
+                    continue;
+                if (tool.Depends.Any(affected.Contains) || tool.Install.Any(entry => entry.Depends.Any(affected.Contains)))
+                    added |= affected.Add(id);
+            }
+        } while (added);
+
+        lock (_probeCacheLock)
+        {
+            if (_factsCache is { } cachedFacts)
+            {
+                foreach (var unitId in affected)
+                {
+                    if (!catalog.Tools.TryGetValue(unitId, out var tool))
+                        continue;
+                    if (cachedFacts.RequiredCommands.Contains(unitId) ||
+                        catalog.EffectiveBins(unitId, tool).Any(bin => cachedFacts.RequiredCommands.Contains(bin)))
+                    {
+                        _factsCache = null;
+                        _probeCache = null;
+                        return;
+                    }
+                }
+            }
+
+            if (_probeCache is not { } existing)
+                return;
+
+            Dictionary<string, SoftwareItemStatus> remainingStatuses = new(existing.StatusesById, StringComparer.Ordinal);
+            Dictionary<string, ToolProbeResult> remainingProbes = new(existing.ProbesById, StringComparer.Ordinal);
+            foreach (var id in affected)
+            {
+                remainingStatuses.Remove(id);
+                remainingProbes.Remove(id);
+            }
+            _probeCache = existing with
+            {
+                StatusesById = remainingStatuses,
+                ProbesById = remainingProbes,
+                IsFullSnapshot = false,
+            };
         }
     }
 
@@ -440,12 +524,35 @@ public sealed class SoftwareService : IDisposable
 
     private (SoftwareFacts Facts, CatalogLoadResult Catalog, SoftwareStateStore Store, SoftwareState State, string EffectivePath) PrepareContext()
     {
-        var facts = ProbeFacts();
-        var loadResult = CatalogLoader.Load(facts.ConfigDir, _options.CatalogOverlayPaths, facts.StateDir);
+        var loadResult = LoadCatalogForFacts();
+        var facts = GetOrProbeFacts(loadResult);
         var store = CreateStateStore(facts);
         var state = store.LoadState();
         var effectivePath = BuildEffectivePath(loadResult.Document, facts);
         return (facts, loadResult, store, state, effectivePath);
+    }
+
+    private static HashSet<string> CollectReferencedHasCommands(CatalogDocument catalog)
+    {
+        HashSet<string> cmds = new(StringComparer.OrdinalIgnoreCase);
+        static void Collect(IReadOnlyList<string> predicates, HashSet<string> output)
+        {
+            foreach (var raw in predicates)
+            {
+                var core = raw.StartsWith('!') ? raw[1..] : raw;
+                if (core.StartsWith("has:", StringComparison.OrdinalIgnoreCase) && core.Length > 4)
+                    output.Add(core[4..]);
+            }
+        }
+        foreach (var method in catalog.Methods.Values)
+            Collect(method.When, cmds);
+        foreach (var tool in catalog.Tools.Values)
+        {
+            Collect(tool.When, cmds);
+            foreach (var entry in tool.Install)
+                Collect(entry.When, cmds);
+        }
+        return cmds;
     }
 
     private SoftwareStateStore CreateStateStore(SoftwareFacts facts)
@@ -551,6 +658,12 @@ public sealed class SoftwareService : IDisposable
         string EffectivePath,
         DateTimeOffset ProbedAt,
         bool IsFullSnapshot);
+
+    private sealed record CachedFactsEntry(
+        SoftwareFacts Facts,
+        IReadOnlySet<string> RequiredCommands,
+        string OverlayKey,
+        DateTimeOffset ProbedAt);
 
     private sealed record PlannedExecution(
         SoftwarePlan Plan,

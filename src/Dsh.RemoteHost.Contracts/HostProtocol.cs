@@ -485,10 +485,10 @@ public partial class SessionEditingProtocolJsonContext : JsonSerializerContext;
 public static class SoftwareProtocol
 {
     public const string Capability = "software.manage";
+    public const string RecommendedBundleId = "dsh-recommended";
     public static IReadOnlyList<string> Methods { get; } = Array.AsReadOnly<string>(
-        [MethodEnsure, MethodStatus, MethodPlan, MethodRun, MethodCancel, MethodExplain]);
+        [MethodStatus, MethodPlan, MethodRun, MethodCancel, MethodExplain]);
 
-    public const string MethodEnsure = "host.software.ensure";
     public const string MethodStatus = "host.software.status";
     public const string MethodPlan = "host.software.plan";
     public const string MethodRun = "host.software.run";
@@ -498,8 +498,6 @@ public static class SoftwareProtocol
 }
 
 [JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull, UseStringEnumConverter = true)]
-[JsonSerializable(typeof(RemoteSoftwareEnsureRequest))]
-[JsonSerializable(typeof(RemoteSoftwareEnsureResult))]
 [JsonSerializable(typeof(RemoteSoftwareStatusRequest))]
 [JsonSerializable(typeof(RemoteSoftwareItem))]
 [JsonSerializable(typeof(IReadOnlyList<RemoteSoftwareItem>))]
@@ -511,6 +509,8 @@ public static class SoftwareProtocol
 [JsonSerializable(typeof(IReadOnlyList<RemoteSoftwarePlanUnit>))]
 [JsonSerializable(typeof(RemoteSoftwareSkippedItem))]
 [JsonSerializable(typeof(IReadOnlyList<RemoteSoftwareSkippedItem>))]
+[JsonSerializable(typeof(RemoteSoftwareLowSpace))]
+[JsonSerializable(typeof(IReadOnlyList<RemoteSoftwareLowSpace>))]
 [JsonSerializable(typeof(RemoteSoftwarePlan))]
 [JsonSerializable(typeof(RemoteSoftwareRunRequest))]
 [JsonSerializable(typeof(RemoteSoftwareRunResult))]

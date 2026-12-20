@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Security.Cryptography;
 using System.Text;
 using Dsh.Software.Serialization;
 
@@ -109,13 +108,7 @@ public static class CatalogLoader
             var info = new FileInfo(file);
             sb.Append(file).Append('|')
               .Append(info.Exists ? info.LastWriteTimeUtc.Ticks : -1).Append('|')
-              .Append(info.Exists ? info.Length : -1).Append('|');
-            if (info.Exists)
-            {
-                using var stream = File.OpenRead(file);
-                sb.Append(Convert.ToHexStringLower(SHA256.HashData(stream)));
-            }
-            sb.Append('\n');
+              .Append(info.Exists ? info.Length : -1).Append('\n');
         }
         foreach (var warning in warnings)
             sb.Append("W:").Append(warning).Append('\n');
@@ -283,7 +276,6 @@ public static class CatalogLoader
     {
         ValidateScope(ReadOptionalString(map, "scope"));
         return new MethodSpec(
-            Desc: ReadOptionalString(map, "desc"),
             When: ReadStringList(map, "when"),
             Expects: ReadStringList(map, "expects"),
             Defaults: ReadSubMap(map, "defaults"),
@@ -343,8 +335,6 @@ public static class CatalogLoader
     }
 
     private static BundleSpec ParseBundle(CatalogMapValue map) => new(
-        Name: ReadOptionalString(map, "name"),
-        Desc: ReadOptionalString(map, "desc"),
         Items: ReadStringList(map, "items"),
         Bundles: ReadStringList(map, "bundles"));
 

@@ -26,7 +26,6 @@ public sealed record ShellSpec(
     IReadOnlyDictionary<string, string> Env);
 
 public sealed record MethodSpec(
-    string? Desc,
     IReadOnlyList<string> When,
     IReadOnlyList<string> Expects,
     IReadOnlyDictionary<string, CatalogValue> Defaults,
@@ -59,8 +58,6 @@ public sealed record ToolSpec(
     ShellSpec? Shell);
 
 public sealed record BundleSpec(
-    string? Name,
-    string? Desc,
     IReadOnlyList<string> Items,
     IReadOnlyList<string> Bundles);
 

@@ -109,8 +109,7 @@ public static class SoftwarePlanner
                     Reason: "requested",
                     Lanes: route.Chosen.Lanes,
                     RouteId: route.Chosen.RouteId,
-                    EntryKey: route.Chosen.EntryKey,
-                    ExpectedVersion: status?.Latest);
+                    EntryKey: route.Chosen.EntryKey);
             }
             else if (isExplicit)
             {
@@ -179,8 +178,7 @@ public static class SoftwarePlanner
                 Reason: status.Label == "outdated" ? "outdated" : "requested",
                 Lanes: route.Chosen.Lanes,
                 RouteId: route.Chosen.RouteId,
-                EntryKey: route.Chosen.EntryKey,
-                ExpectedVersion: status.Latest));
+                EntryKey: route.Chosen.EntryKey));
         }
 
         return BuildPlanResult(units, skipped, facts);

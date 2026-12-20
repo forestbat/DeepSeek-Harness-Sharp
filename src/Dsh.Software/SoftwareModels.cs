@@ -29,7 +29,6 @@ public sealed record SoftwareItemStatus(
     [property: JsonPropertyName("method_version")] string? MethodVersion = null,
     string? Ownership = null,
     string? Path = null,
-    bool Desired = false,
     bool Seen = false,
     string? Via = null,
     string? Scope = null,
@@ -37,7 +36,8 @@ public sealed record SoftwareItemStatus(
     string? Latest = null,
     [property: JsonPropertyName("latest_error")] string? LatestError = null,
     string? Reason = null,
-    [property: JsonPropertyName("last_error")] string? LastError = null);
+    [property: JsonPropertyName("last_error")] string? LastError = null,
+    [property: JsonPropertyName("has_update")] bool IsOutdated = false);
 
 public sealed record SoftwarePlanStep(
     string Label,
@@ -55,8 +55,7 @@ public sealed record SoftwarePlanUnit(
     string Reason,
     IReadOnlyList<string>? Lanes = null,
     string? RouteId = null,
-    string? EntryKey = null,
-    string? ExpectedVersion = null);
+    string? EntryKey = null);
 
 public sealed record SoftwareSkippedItem(
     string Id,
@@ -97,7 +96,8 @@ public sealed record SoftwareExplain(
     SoftwareItemStatus Item,
     string? Desc = null,
     SoftwareProbeOut? Detect = null,
-    SoftwarePlan? Plan = null);
+    SoftwarePlan? Plan = null,
+    [property: JsonPropertyName("recommended")] bool IsRecommended = false);
 
 public sealed record SoftwareRunEvent(
     string Event,

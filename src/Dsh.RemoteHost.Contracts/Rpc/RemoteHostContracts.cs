@@ -268,9 +268,6 @@ public partial interface ISessionEditingRpc
 [JsonRpcContract, GenerateShape(IncludeMethods = MethodShapeFlags.PublicInstance)]
 public partial interface ISoftwareRpc
 {
-    [JsonRpcMethod(SoftwareProtocol.MethodEnsure)]
-    Task<RemoteSoftwareEnsureResult> EnsureAsync(RemoteSoftwareEnsureRequest request, CancellationToken cancellationToken = default);
-
     [JsonRpcMethod(SoftwareProtocol.MethodStatus)]
     Task<RemoteSoftwareSnapshot> StatusAsync(RemoteSoftwareStatusRequest request, CancellationToken cancellationToken = default);
 

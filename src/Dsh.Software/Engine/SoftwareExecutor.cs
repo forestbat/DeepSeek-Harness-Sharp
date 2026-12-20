@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.RegularExpressions;
 using Dsh.Agent;
+using Dsh.Runtime;
 using Dsh.Software.Catalog;
 using Dsh.Software.Execution;
 using Dsh.Software.Platform;
@@ -101,7 +102,7 @@ public static class ShellEnvRenderer
             }
         }
         envSh.AppendLine("export PATH");
-        SoftwareFileWriter.AtomicWriteText(Path.Combine(facts.ConfigDir, "env.sh"), envSh.ToString());
+        OwnerOnlyStorage.WriteAtomicText(Path.Combine(facts.ConfigDir, "env.sh"), envSh.ToString());
     }
 
     private static void RenderPowerShell(List<string> dirs, CatalogDocument catalog, SoftwareFacts facts)
@@ -124,7 +125,7 @@ public static class ShellEnvRenderer
                 ps1.AppendLine($"$env:{name} = {SoftwareShell.QuotePowerShell(expanded)}");
             }
         }
-        SoftwareFileWriter.AtomicWriteText(Path.Combine(facts.ConfigDir, "init.ps1"), ps1.ToString());
+        OwnerOnlyStorage.WriteAtomicText(Path.Combine(facts.ConfigDir, "init.ps1"), ps1.ToString());
     }
 }
 
@@ -146,7 +147,8 @@ public static class SoftwareExecutor
         SoftwareOptions options,
         Action<SoftwareRunEvent>? onEvent,
         CancellationToken cancellationToken,
-        ToolRunContext? runContext = null)
+        ToolRunContext? runContext = null,
+        bool recordEvents = true)
     {
         var maxJobs = runner.RecommendedConcurrency(options.Jobs ?? SoftwareOptions.DefaultJobs);
         var stepTimeout = TimeSpan.FromSeconds(Math.Clamp(options.StepTimeoutSeconds ?? SoftwareOptions.DefaultStepTimeoutSeconds, 10, 7200));
@@ -160,8 +162,11 @@ public static class SoftwareExecutor
         List<SoftwareRunEvent> recordedEvents = [];
         void Emit(SoftwareRunEvent ev)
         {
-            lock (recordedEvents)
-                recordedEvents.Add(ev);
+            if (recordEvents)
+            {
+                lock (recordedEvents)
+                    recordedEvents.Add(ev);
+            }
             onEvent?.Invoke(ev);
         }
 

@@ -17,16 +17,12 @@ public sealed class SoftwarePlannerAndVersionTests : IDisposable
     public void Dispose() => TempTree.Delete(_root);
 
     [Fact]
-    public void VersionComparer_HandlesSemverDpkgRpmAndPacman()
+    public void VersionComparer_ComparesLenientSemverVersions()
     {
         Assert.True(VersionComparer.IsNewer("v1.2.3", "v1.2.10"));
         Assert.False(VersionComparer.IsNewer("1.2.10", "1.2.3"));
         Assert.False(VersionComparer.IsNewer("unknown", "1.0.0"));
-
-        Assert.True(VersionComparer.IsNewerPackage("1.0~rc1-1", "1.0-1", PackageVersionScheme.Dpkg));
-        Assert.True(VersionComparer.IsNewerPackage("1:1.0-1", "2:0.5-1", PackageVersionScheme.Dpkg));
-        Assert.True(VersionComparer.IsNewerPackage("1.0-1", "1.0^post1-1", PackageVersionScheme.Rpm));
-        Assert.True(VersionComparer.IsNewerPackage("1.0a-1", "1.0-1", PackageVersionScheme.Pacman));
+        Assert.Equal(0, VersionComparer.CompareLenient("1.0", "1.0.0"));
     }
 
     [Fact]

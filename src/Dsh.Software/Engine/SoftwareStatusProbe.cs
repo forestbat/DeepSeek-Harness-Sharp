@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Dsh.Runtime;
 using Dsh.Software.Catalog;
 using Dsh.Software.Execution;
 using Dsh.Software.Platform;
@@ -75,16 +76,20 @@ public static partial class SoftwareStatusProbe
                 presentIds.Add(id);
         }
 
-        var installedQueryResults = await RunInstalledQueriesAsync(catalog, facts, effectivePath, runner, presentIds, gate, cancellationToken).ConfigureAwait(false);
+        var routesById = new Dictionary<string, RouteSelectionResult>(toolDetectTasks.Count, StringComparer.Ordinal);
+        foreach (var id in toolDetectTasks.Keys)
+            routesById[id] = SoftwarePlanner.ChooseToolRoute(id, catalog.Tools[id], catalog, facts, presentIds);
+
+        var installedQueryResults = await RunInstalledQueriesAsync(catalog, facts, effectivePath, runner, presentIds, routesById, gate, cancellationToken).ConfigureAwait(false);
         var latestResults = await ResolveLatestVersionsAsync(
-            catalog, facts, effectivePath, runner, presentIds, latestMode, stateStore, gate, cancellationToken, itemFilter).ConfigureAwait(false);
+            catalog, facts, effectivePath, runner, presentIds, routesById, latestMode, stateStore, gate, cancellationToken, itemFilter).ConfigureAwait(false);
 
         List<SoftwareItemStatus> statuses = new(toolDetectTasks.Count);
         foreach (var (id, task) in toolDetectTasks.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
         {
             var tool = catalog.Tools[id];
             var detect = task.Result;
-            var route = SoftwarePlanner.ChooseToolRoute(id, tool, catalog, facts, presentIds);
+            var route = routesById[id];
             string? methodVersion = null;
             if (route.Chosen is { InstalledQuery: { } iq } &&
                 installedQueryResults.TryGetValue(iq.Cmd!, out var queryStdout))
@@ -108,7 +113,6 @@ public static partial class SoftwareStatusProbe
                 MethodVersion: methodVersion,
                 Ownership: ownership,
                 Path: detect.Path,
-                Desired: state.Include.Contains(id),
                 Seen: state.Seen.Contains(id),
                 Via: route.Chosen?.Via,
                 Scope: route.Chosen?.Scope,
@@ -116,7 +120,8 @@ public static partial class SoftwareStatusProbe
                 Latest: latest?.Version,
                 LatestError: latest?.Error,
                 Reason: route.Reason,
-                LastError: state.LastError.GetValueOrDefault(id)));
+                LastError: state.LastError.GetValueOrDefault(id),
+                IsOutdated: isOutdated));
         }
 
         return statuses;
@@ -152,8 +157,9 @@ public static partial class SoftwareStatusProbe
         if (resolvedPath is null)
             return new ToolProbeResult(false, null, null);
 
+        IReadOnlyList<string> defaultArgv = [resolvedPath, "--version"];
         var defaultCmd = $"{SoftwareShell.Quote(resolvedPath, facts.Os)} --version";
-        var defaultRes = await CaptureGatedAsync(runner, defaultCmd, facts, effectivePath, DetectTimeout, gate, cancellationToken).ConfigureAwait(false);
+        var defaultRes = await CaptureGatedArgvAsync(runner, defaultArgv, facts, effectivePath, DetectTimeout, gate, cancellationToken).ConfigureAwait(false);
         var defaultOut = (string.IsNullOrWhiteSpace(defaultRes.Stdout) ? defaultRes.Stderr : defaultRes.Stdout).Trim();
         var defaultVersion = defaultRes.ExitCode == 0 ? ExtractVersion(defaultOut, tool.Detect?.Version) : null;
         return new ToolProbeResult(true, defaultVersion, resolvedPath, defaultCmd, defaultRes.ExitCode, defaultOut);
@@ -207,6 +213,28 @@ public static partial class SoftwareStatusProbe
         }
     }
 
+    private static async Task<CommandOutput> CaptureGatedArgvAsync(
+        ISoftwareCommandRunner runner,
+        IReadOnlyList<string> argv,
+        SoftwareFacts facts,
+        string effectivePath,
+        TimeSpan timeout,
+        SemaphoreSlim? gate,
+        CancellationToken cancellationToken)
+    {
+        if (gate is null)
+            return await runner.CaptureArgvAsync(argv, facts, effectivePath, timeout, cancellationToken).ConfigureAwait(false);
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await runner.CaptureArgvAsync(argv, facts, effectivePath, timeout, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
     public static string? ExtractJsonPath(string json, string dottedPath)
     {
         var segments = dottedPath.Split('.', StringSplitOptions.RemoveEmptyEntries);
@@ -218,22 +246,22 @@ public static partial class SoftwareStatusProbe
         return WalkJsonPath(ref reader, segments, 0);
     }
 
+    private static string? ReadJsonScalar(ref Utf8JsonReader reader) => reader.TokenType switch
+    {
+        JsonTokenType.String => reader.GetString(),
+        JsonTokenType.Number => Encoding.UTF8.GetString(reader.ValueSpan),
+        JsonTokenType.True => "true",
+        JsonTokenType.False => "false",
+        _ => null,
+    };
+
     private static string? WalkJsonPath(ref Utf8JsonReader reader, string[] segments, int depth)
     {
         if (!reader.Read())
             return null;
 
         if (depth >= segments.Length)
-        {
-            return reader.TokenType switch
-            {
-                JsonTokenType.String => reader.GetString(),
-                JsonTokenType.Number => Encoding.UTF8.GetString(reader.ValueSpan),
-                JsonTokenType.True => "true",
-                JsonTokenType.False => "false",
-                _ => null,
-            };
-        }
+            return ReadJsonScalar(ref reader);
 
         var target = segments[depth];
         if (reader.TokenType == JsonTokenType.StartObject)
@@ -258,16 +286,7 @@ public static partial class SoftwareStatusProbe
                 if (current == index)
                 {
                     if (depth + 1 >= segments.Length)
-                    {
-                        return reader.TokenType switch
-                        {
-                            JsonTokenType.String => reader.GetString(),
-                            JsonTokenType.Number => Encoding.UTF8.GetString(reader.ValueSpan),
-                            JsonTokenType.True => "true",
-                            JsonTokenType.False => "false",
-                            _ => null,
-                        };
-                    }
+                        return ReadJsonScalar(ref reader);
                     if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
                     {
                         var nextTarget = segments[depth + 1];
@@ -301,17 +320,19 @@ public static partial class SoftwareStatusProbe
         string effectivePath,
         ISoftwareCommandRunner runner,
         IReadOnlySet<string> presentIds,
+        IReadOnlyDictionary<string, RouteSelectionResult> routesById,
         SemaphoreSlim gate,
         CancellationToken cancellationToken)
     {
         HashSet<string> commands = new(StringComparer.Ordinal);
         foreach (var id in presentIds)
         {
-            if (!catalog.Tools.TryGetValue(id, out var tool))
+            if (!routesById.TryGetValue(id, out var route) ||
+                route.Chosen?.InstalledQuery?.Cmd is not { } cmd ||
+                string.IsNullOrWhiteSpace(cmd))
+            {
                 continue;
-            var route = SoftwarePlanner.ChooseToolRoute(id, tool, catalog, facts, presentIds);
-            if (route.Chosen?.InstalledQuery?.Cmd is not { } cmd || string.IsNullOrWhiteSpace(cmd))
-                continue;
+            }
             if (catalog.Methods.TryGetValue(route.Chosen.Via, out var method) &&
                 method.Expects.Any(expectedId => catalog.Tools.ContainsKey(expectedId) && !presentIds.Contains(expectedId)))
             {
@@ -343,6 +364,7 @@ public static partial class SoftwareStatusProbe
         string effectivePath,
         ISoftwareCommandRunner runner,
         IReadOnlySet<string> presentIds,
+        IReadOnlyDictionary<string, RouteSelectionResult> routesById,
         LatestFetchMode mode,
         SoftwareStateStore? stateStore,
         SemaphoreSlim gate,
@@ -354,11 +376,11 @@ public static partial class SoftwareStatusProbe
         Dictionary<string, LatestOutcome> result = new(StringComparer.Ordinal);
         Dictionary<string, (string QueryKey, QuerySpec Query)> toFetch = new(StringComparer.Ordinal);
 
-        foreach (var (id, tool) in catalog.Tools)
+        foreach (var (id, _) in catalog.Tools)
         {
             if (itemFilter is not null && !itemFilter.Contains(id))
                 continue;
-            var route = SoftwarePlanner.ChooseToolRoute(id, tool, catalog, facts, presentIds);
+            var route = routesById[id];
             if (route.Chosen?.LatestQuery is not { } query)
                 continue;
             var key = $"{query.Cmd}|{query.Http}|{query.Json}|{query.Regex}";
@@ -480,11 +502,32 @@ public static partial class SoftwareStatusProbe
         if (state.Tools.TryGetValue(id, out var rec) && rec.InstalledAt is not null)
             return ("managed", new SoftwareRoute(chosen?.EntryIndex ?? 0, rec.Via ?? chosen?.Via ?? "manual", rec.Scope ?? chosen?.Scope ?? "user", rec.EntryKey ?? chosen?.EntryKey ?? ""));
 
-        var inUserHome = binPath is not null &&
-            Path.GetFullPath(binPath).StartsWith(Path.GetFullPath(facts.HomeDir), facts.Os == "windows" ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+        var inUserHome = IsWithinDirectory(binPath, facts.HomeDir);
         if (chosen is not null && (matchedByMethodQuery || inUserHome))
             return ("adoptable", new SoftwareRoute(chosen.EntryIndex, chosen.Via, chosen.Scope, chosen.EntryKey));
         return ("external", null);
+    }
+
+    private static bool IsWithinDirectory(string? filePath, string rootDir)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || string.IsNullOrWhiteSpace(rootDir))
+            return false;
+        try
+        {
+            var normalizedRoot = Path.TrimEndingDirectorySeparator(CanonicalFilePath.Canonicalize(rootDir));
+            var canonicalFile = CanonicalFilePath.Canonicalize(filePath);
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (string.Equals(canonicalFile, normalizedRoot, comparison))
+                return true;
+            var rootPrefix = Path.EndsInDirectorySeparator(normalizedRoot)
+                ? normalizedRoot
+                : $"{normalizedRoot}{Path.DirectorySeparatorChar}";
+            return canonicalFile.StartsWith(rootPrefix, comparison);
+        }
+        catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException or IOException)
+        {
+            return false;
+        }
     }
 
     private static bool IsVersionOutdated(string? installed, string? latest)

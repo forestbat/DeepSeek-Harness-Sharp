@@ -1,4 +1,5 @@
 using System.Text;
+using Dsh.Runtime;
 
 namespace Dsh.Software.Platform;
 
@@ -7,7 +8,6 @@ public readonly record struct SimpleCommand(string Executable, IReadOnlyList<str
 /** Cross-platform shell invocation, quoting, HOME expansion, and PATH executable resolution. */
 public static class SoftwareShell
 {
-    private static readonly string[] WindowsPathExts = [".exe", ".cmd", ".bat", ".com", ".ps1"];
     private static readonly HashSet<string> ShellBuiltinNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "command", "test", "[", "type", "which", "where", "source", ".",
@@ -173,13 +173,16 @@ public static class SoftwareShell
         return $"'{value.Replace("'", "''", StringComparison.Ordinal)}'";
     }
 
+    public static string ResolveShellExecutable(string os, string? effectivePath = null)
+        => os == "windows"
+            ? Which("pwsh", effectivePath, os) ?? Which("powershell.exe", effectivePath, os) ?? "powershell.exe"
+            : File.Exists("/bin/bash") ? "/bin/bash" : (Which("bash", effectivePath, os) ?? "bash");
+
     public static IReadOnlyList<string> BuildShellArgv(string command, string os, string? effectivePath = null)
     {
+        var shellExe = ResolveShellExecutable(os, effectivePath);
         if (os == "windows")
         {
-            var shellExe = Which("pwsh", effectivePath, os)
-                ?? Which("powershell.exe", effectivePath, os)
-                ?? "powershell.exe";
             var trimmed = command.TrimStart();
             // Quoted paths require PowerShell's call operator (&) so they execute instead of failing syntax or echoing a literal string.
             var effectiveCommand = trimmed.Length > 0 && trimmed[0] is '\'' or '"' && TryParseSimpleCommand(trimmed, os) is not null
@@ -190,8 +193,7 @@ public static class SoftwareShell
             return [shellExe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded];
         }
 
-        var bashExe = File.Exists("/bin/bash") ? "/bin/bash" : (Which("bash", effectivePath, os) ?? "bash");
-        return [bashExe, "-eo", "pipefail", "-c", command];
+        return [shellExe, "-eo", "pipefail", "-c", command];
     }
 
     public static string BuildEffectivePath(IEnumerable<string> extraDirs, string homeDir, string? basePath = null, string? os = null)
@@ -224,57 +226,8 @@ public static class SoftwareShell
 
     public static string? Which(string command, string? pathValue = null, string? os = null)
     {
-        if (string.IsNullOrWhiteSpace(command))
-            return null;
-
         var resolvedOs = os ?? (OperatingSystem.IsWindows() ? "windows" : OperatingSystem.IsMacOS() ? "macos" : "linux");
-        if (Path.IsPathRooted(command) || command.Contains('/') || command.Contains('\\'))
-            return ResolveCandidateFile(command, resolvedOs);
-
-        var effectivePath = pathValue ?? Environment.GetEnvironmentVariable("PATH") ?? "";
-        var sep = resolvedOs == "windows" ? ';' : ':';
-        foreach (var rawDir in effectivePath.Split(sep, StringSplitOptions.RemoveEmptyEntries))
-        {
-            var dir = rawDir.Trim().Trim('"');
-            if (dir.Length == 0)
-                continue;
-            var candidate = ResolveCandidateFile(Path.Combine(dir, command), resolvedOs);
-            if (candidate is not null)
-                return candidate;
-        }
-        return null;
-    }
-
-    private static string? ResolveCandidateFile(string basePath, string os)
-    {
-        if (os == "windows")
-        {
-            if (File.Exists(basePath) && HasExecutableExtension(basePath))
-                return basePath;
-            foreach (var ext in WindowsPathExts)
-            {
-                var withExt = basePath + ext;
-                if (File.Exists(withExt))
-                    return withExt;
-            }
-            return null;
-        }
-
-        if (!File.Exists(basePath))
-            return null;
-        if (!OperatingSystem.IsWindows())
-        {
-            var mode = File.GetUnixFileMode(basePath);
-            const UnixFileMode execBits = UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute;
-            return (mode & execBits) != 0 ? basePath : null;
-        }
-        return basePath;
-    }
-
-    private static bool HasExecutableExtension(string path)
-    {
-        var ext = Path.GetExtension(path);
-        return WindowsPathExts.Any(candidate => candidate.Equals(ext, StringComparison.OrdinalIgnoreCase));
+        return ExecutableLookup.Resolve(command, pathValue, resolvedOs);
     }
 
     private static bool IsSafeBarePosix(string value)

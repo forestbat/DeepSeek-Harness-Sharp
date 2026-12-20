@@ -192,9 +192,6 @@ public sealed class SoftwareGuiTests
     {
         private bool _fdInstalled;
 
-        public Task<RemoteSoftwareEnsureResult> EnsureAsync(bool installIfMissing = true, CancellationToken cancellationToken = default)
-            => Task.FromResult(new RemoteSoftwareEnsureResult(true, true, "0.1.0"));
-
         public Task<RemoteSoftwareSnapshot> StatusAsync(bool refreshLatest = false, CancellationToken cancellationToken = default)
             => Task.FromResult(new RemoteSoftwareSnapshot(
                 true,
@@ -202,7 +199,7 @@ public sealed class SoftwareGuiTests
                 "0.1.0",
                 [
                     new RemoteSoftwareItem("dotnet-sdk", "tool", "toolchains", "dotnet-sdk", true, "10.0.100", "managed", "~/.dotnet/dotnet", "winget", "user", "10.0.100", Description: ".NET SDK (dotnet CLI, MSBuild, NuGet)", IsRecommended: true),
-                    new RemoteSoftwareItem("csharpier", "tool", "toolchains", "csharpier", true, "0.30.6", "managed", "~/.dotnet/tools/csharpier", "dotnet-tool", "user", "0.31.0", Description: "Opinionated C# code formatter (.NET global tool via NuGet)"),
+                    new RemoteSoftwareItem("csharpier", "tool", "toolchains", "csharpier", true, "0.30.6", "managed", "~/.dotnet/tools/csharpier", "dotnet-tool", "user", "0.31.0", Description: "Opinionated C# code formatter (.NET global tool via NuGet)", HasUpdate: true),
                     new RemoteSoftwareItem("fd", "tool", "base", "fd", _fdInstalled, _fdInstalled ? "10.2.0" : null, _fdInstalled ? "managed" : null, _fdInstalled ? "fd" : null, "winget", "user", "10.2.0", Description: "Fast, user-friendly find alternative (fd / fdfind)", IsRecommended: true),
                     new RemoteSoftwareItem("everything", "tool", "base", "everything", false, null, null, null, "winget", "user", Description: "Voidtools Everything instant file search and es CLI (Windows)", IsRecommended: true),
                     new RemoteSoftwareItem("ripgrep", "tool", "base", "ripgrep", true, "14.1.1", "managed", "rg", "winget", "user", "14.1.1", Description: "Fast recursive grep (with PCRE2)", IsRecommended: true),
@@ -241,7 +238,7 @@ public sealed class SoftwareGuiTests
             onEvent?.Invoke(new RemoteSoftwareEvent(runId, "line", 0, target, Line: "Found fd [sharkdp.fd] Version 10.2.0"));
             onEvent?.Invoke(new RemoteSoftwareEvent(runId, "unit_done", 0, target, Outcome: "ok", Version: "10.2.0"));
             onEvent?.Invoke(new RemoteSoftwareEvent(runId, "summary", Ok: 1, Total: 1));
-            return Task.FromResult(new RemoteSoftwareRunResult(runId, true, 1, 1, 0, 0));
+            return Task.FromResult(new RemoteSoftwareRunResult(runId, true, 1, 1, 0));
         }
 
         public Task<bool> CancelAsync(string runId, CancellationToken cancellationToken = default) => Task.FromResult(true);

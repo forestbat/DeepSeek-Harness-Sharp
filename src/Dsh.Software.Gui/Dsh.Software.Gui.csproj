@@ -14,7 +14,6 @@
     <ProjectReference Include="..\Dsh.Plugins.Abstractions\Dsh.Plugins.Abstractions.csproj" />
     <ProjectReference Include="..\Dsh.RemoteHost.Contracts\Dsh.RemoteHost.Contracts.csproj" />
     <ProjectReference Include="..\Dsh.Runtime\Dsh.Runtime.csproj" />
-    <ProjectReference Include="..\Dsh.Software\Dsh.Software.csproj" />
     <ProjectReference Include="..\Dsh.Workspace\Dsh.Workspace.csproj" />
     <InternalsVisibleTo Include="Dsh.Tests" />
   </ItemGroup>

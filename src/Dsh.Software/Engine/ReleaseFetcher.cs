@@ -1,10 +1,11 @@
 using System.Formats.Tar;
 using System.IO.Compression;
+using System.IO.Enumeration;
 using System.Security.Cryptography;
 using System.Text.Json;
+using Dsh.Runtime;
 using Dsh.Software.Execution;
 using Dsh.Software.Platform;
-using Dsh.Software.Storage;
 
 namespace Dsh.Software.Engine;
 
@@ -56,7 +57,7 @@ public static class ReleaseFetcher
         }
         finally
         {
-            SoftwareFileWriter.TryDelete(download.TempFilePath);
+            OwnerOnlyStorage.TryDelete(download.TempFilePath);
         }
     }
 
@@ -86,41 +87,11 @@ public static class ReleaseFetcher
     {
         foreach (var glob in globs)
         {
-            var hit = assets.FirstOrDefault(a => GlobMatch(glob, a.Name));
+            var hit = assets.FirstOrDefault(a => FileSystemName.MatchesSimpleExpression(glob, a.Name, ignoreCase: true));
             if (hit is not null)
                 return hit;
         }
         return null;
-    }
-
-    public static bool GlobMatch(string pattern, string text)
-    {
-        int pi = 0, ti = 0, starIdx = -1, matchIdx = 0;
-        while (ti < text.Length)
-        {
-            if (pi < pattern.Length && (pattern[pi] == '?' || pattern[pi] == text[ti]))
-            {
-                pi++;
-                ti++;
-            }
-            else if (pi < pattern.Length && pattern[pi] == '*')
-            {
-                starIdx = pi++;
-                matchIdx = ti;
-            }
-            else if (starIdx >= 0)
-            {
-                pi = starIdx + 1;
-                ti = ++matchIdx;
-            }
-            else
-            {
-                return false;
-            }
-        }
-        while (pi < pattern.Length && pattern[pi] == '*')
-            pi++;
-        return pi == pattern.Length;
     }
 
     public static IReadOnlyList<string> InstallFromDownloadedFile(
@@ -182,14 +153,14 @@ public static class ReleaseFetcher
             best[primary] = (0, staged);
             using (var source = File.OpenRead(archivePath))
                 CopyStreamToTempFile(source, staged);
-            SoftwareFileWriter.CommitTempFile(staged, targetPath, ExecutableMode(os));
+            OwnerOnlyStorage.CommitTempFile(staged, targetPath, ExecutableMode(os));
             best.Remove(primary);
             return [targetPath];
         }
         finally
         {
             foreach (var (_, item) in best)
-                SoftwareFileWriter.TryDelete(item.TempPath);
+                OwnerOnlyStorage.TryDelete(item.TempPath);
         }
     }
 
@@ -279,7 +250,7 @@ public static class ReleaseFetcher
             var stagedPath = Path.Combine(destinationDir, $".extract-{bin}-{Guid.NewGuid():N}.tmp");
             copyEntry(stagedPath);
             if (existing.TempPath is not null)
-                SoftwareFileWriter.TryDelete(existing.TempPath);
+                OwnerOnlyStorage.TryDelete(existing.TempPath);
             best[bin] = (depth, stagedPath);
         }
     }
@@ -297,7 +268,7 @@ public static class ReleaseFetcher
             if (!best.TryGetValue(bin, out var staged))
                 throw new FileNotFoundException($"Binary '{bin}' was not found inside the downloaded archive.");
             var targetPath = Path.Combine(destinationDir, NormalizeTargetBinaryName(bin, os));
-            SoftwareFileWriter.CommitTempFile(staged.TempPath, targetPath, mode);
+            OwnerOnlyStorage.CommitTempFile(staged.TempPath, targetPath, mode);
             best.Remove(bin);
             installed.Add(targetPath);
         }

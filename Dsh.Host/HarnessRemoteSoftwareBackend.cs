@@ -1,20 +1,25 @@
 using Dsh.RemoteHost;
 using Dsh.Software;
-using Dsh.Software.Catalog;
+using StreamJsonRpc;
+using StreamJsonRpc.Protocol;
 
 namespace Dsh.Host;
 
-internal sealed class HarnessRemoteSoftwareBackend(SoftwareService service) : IRemoteSoftwareBackend
+/**
+ * Serves software management RPC requests using the active plugin-owned SoftwareService.
+ * Host RPC calls require HostShareAccessRequest.OwnerRequired, so the host executes runs as the local owner without agent ToolRunContext prompts.
+ */
+internal sealed class HarnessRemoteSoftwareBackend(Func<SoftwareService?> resolveService) : IRemoteSoftwareBackend
 {
-    public async Task<RemoteSoftwareEnsureResult> EnsureAsync(bool installIfMissing, Action<string>? progress, CancellationToken cancellationToken)
-    {
-        var version = await service.EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
-        return new RemoteSoftwareEnsureResult(Available: true, PlatformSupported: true, Version: version);
-    }
+    private SoftwareService RequireService()
+        => resolveService() ?? throw new LocalRpcException("Software management plugin (@deepseek-ai/dsh-software) is disabled.")
+        {
+            ErrorCode = (int)JsonRpcErrorCode.MethodNotFound,
+        };
 
     public async Task<RemoteSoftwareSnapshot> StatusAsync(bool refreshLatest, CancellationToken cancellationToken)
     {
-        var snapshot = await service.QuerySnapshotAsync(refreshLatest, cancellationToken).ConfigureAwait(false);
+        var snapshot = await RequireService().QuerySnapshotAsync(refreshLatest, cancellationToken).ConfigureAwait(false);
         return new RemoteSoftwareSnapshot(
             snapshot.Available,
             snapshot.PlatformSupported,
@@ -23,7 +28,7 @@ internal sealed class HarnessRemoteSoftwareBackend(SoftwareService service) : IR
     }
 
     public async Task<RemoteSoftwarePlan> PlanAsync(string operation, IReadOnlyList<string> items, CancellationToken cancellationToken)
-        => MapPlan(await service.PlanAsync(operation, items, cancellationToken: cancellationToken).ConfigureAwait(false));
+        => MapPlan(await RequireService().PlanAsync(operation, items, cancellationToken: cancellationToken).ConfigureAwait(false));
 
     public async Task<RemoteSoftwareRunResult> RunAsync(
         string runId,
@@ -34,25 +39,26 @@ internal sealed class HarnessRemoteSoftwareBackend(SoftwareService service) : IR
         string? planId = null,
         CancellationToken cancellationToken = default)
     {
-        var summary = await service.RunAsync(
+        var summary = await RequireService().RunAsync(
             runId,
             operation,
             items,
             force,
             onEvent is null ? null : ev => onEvent(MapEvent(runId, ev)),
             planId,
-            cancellationToken).ConfigureAwait(false);
-        return new RemoteSoftwareRunResult(runId, summary.Succeeded, summary.Ok, summary.Total, summary.Failed, 0);
+            cancellationToken,
+            recordEvents: false).ConfigureAwait(false);
+        return new RemoteSoftwareRunResult(runId, summary.Succeeded, summary.Ok, summary.Total, summary.Failed);
     }
 
     public Task<bool> CancelAsync(string runId, CancellationToken cancellationToken)
-        => Task.FromResult(service.CancelRun(runId));
+        => Task.FromResult(RequireService().CancelRun(runId));
 
     public async Task<RemoteSoftwareExplain> ExplainAsync(string itemId, CancellationToken cancellationToken)
     {
-        var explain = await service.ExplainAsync(itemId, cancellationToken).ConfigureAwait(false);
+        var explain = await RequireService().ExplainAsync(itemId, cancellationToken).ConfigureAwait(false);
         return new RemoteSoftwareExplain(
-            MapItem(new SoftwareSnapshotItem(explain.Item, explain.Desc, [], SoftwareCatalogRegistry.IsRecommended(explain.Item.Id))),
+            MapItem(new SoftwareSnapshotItem(explain.Item, explain.Desc, [], explain.IsRecommended)),
             explain.Desc,
             explain.Detect?.Cmd,
             explain.Detect?.Exit,
@@ -79,7 +85,8 @@ internal sealed class HarnessRemoteSoftwareBackend(SoftwareService service) : IR
             s.LastError,
             item.Description,
             item.Bundles,
-            item.IsRecommended);
+            item.IsRecommended,
+            s.IsOutdated);
     }
 
     private static RemoteSoftwarePlan MapPlan(SoftwarePlan plan)
@@ -96,7 +103,8 @@ internal sealed class HarnessRemoteSoftwareBackend(SoftwareService service) : IR
                 unit.EntryKey,
                 unit.RouteId))],
             [.. plan.Skipped.Select(skip => new RemoteSoftwareSkippedItem(skip.Id, skip.Reason))],
-            plan.PlanId);
+            plan.PlanId,
+            plan.LowSpace is { Count: > 0 } low ? [.. low.Select(item => new RemoteSoftwareLowSpace(item.Dir, item.FreeBytes))] : null);
 
     private static RemoteSoftwareEvent MapEvent(string runId, SoftwareRunEvent ev)
         => new(

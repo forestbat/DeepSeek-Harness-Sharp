@@ -632,10 +632,6 @@ public sealed class RemoteHostStream<T>(IAsyncEnumerable<T> stream, Func<ValueTa
         => Interlocked.Exchange(ref _release, null)?.Invoke() ?? ValueTask.CompletedTask;
 }
 
-public sealed record RemoteSoftwareEnsureRequest(bool InstallIfMissing = true);
-
-public sealed record RemoteSoftwareEnsureResult(bool Available, bool PlatformSupported, string? Version = null, string? Message = null);
-
 public sealed record RemoteSoftwareStatusRequest(bool RefreshLatest = false);
 
 public sealed record RemoteSoftwareItem(
@@ -654,7 +650,8 @@ public sealed record RemoteSoftwareItem(
     string? LastError = null,
     string? Description = null,
     IReadOnlyList<string>? Bundles = null,
-    bool IsRecommended = false);
+    bool IsRecommended = false,
+    bool HasUpdate = false);
 
 public sealed record RemoteSoftwareSnapshot(
     bool Available,
@@ -680,14 +677,17 @@ public sealed record RemoteSoftwarePlanUnit(
 
 public sealed record RemoteSoftwareSkippedItem(string Id, string Reason);
 
+public sealed record RemoteSoftwareLowSpace(string Directory, ulong FreeBytes);
+
 public sealed record RemoteSoftwarePlan(
     IReadOnlyList<RemoteSoftwarePlanUnit> Units,
     IReadOnlyList<RemoteSoftwareSkippedItem> Skipped,
-    string? PlanId = null);
+    string? PlanId = null,
+    IReadOnlyList<RemoteSoftwareLowSpace>? LowSpace = null);
 
 public sealed record RemoteSoftwareRunRequest(string RunId, string Operation, IReadOnlyList<string> Items, bool Force = false, string? PlanId = null);
 
-public sealed record RemoteSoftwareRunResult(string RunId, bool Succeeded, int Ok, int Total, int Failed, int SkippedCount);
+public sealed record RemoteSoftwareRunResult(string RunId, bool Succeeded, int Ok, int Total, int Failed);
 
 public sealed record RemoteSoftwareEvent(
     string RunId,

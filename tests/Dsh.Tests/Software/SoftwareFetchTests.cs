@@ -4,6 +4,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using Dsh.Agent;
+using Dsh.Runtime;
 using Dsh.Software.Engine;
 using Dsh.Software.Execution;
 using Dsh.Software.Platform;
@@ -19,10 +20,10 @@ public sealed class SoftwareFetchTests : IDisposable
     public void Dispose() => TempTree.Delete(_root);
 
     [Fact]
-    public void SoftwareFileWriter_PreservesExistingPermissionsOnAtomicUpdate()
+    public void OwnerOnlyStorage_PreservesExistingPermissionsOnAtomicTextUpdate()
     {
         var target = Path.Combine(_root, "sample.conf");
-        SoftwareFileWriter.AtomicWriteText(
+        OwnerOnlyStorage.WriteAtomicText(
             target,
             "first=1\n",
             OperatingSystem.IsWindows() ? null : UnixFileMode.UserRead | UnixFileMode.UserWrite);
@@ -33,7 +34,7 @@ public sealed class SoftwareFetchTests : IDisposable
             Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, initialMode);
         }
 
-        SoftwareFileWriter.AtomicWriteText(target, "second=2\n");
+        OwnerOnlyStorage.WriteAtomicText(target, "second=2\n");
         Assert.Equal("second=2\n", File.ReadAllText(target));
 
         if (!OperatingSystem.IsWindows())
@@ -41,6 +42,25 @@ public sealed class SoftwareFetchTests : IDisposable
             var updatedMode = File.GetUnixFileMode(target);
             Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, updatedMode);
         }
+    }
+
+    [Fact]
+    public void ReleaseFetcher_MatchesAssetsCaseInsensitively_AndStateStorePrunesByTimestamp()
+    {
+        var matched = ReleaseFetcher.SelectMatchingAsset(
+            [new ReleaseAssetInfo("Lazygit_1.0_Linux_x86_64.tar.gz", "https://example.invalid/lazygit.tar.gz")],
+            ["lazygit_*_linux_x86_64.tar.gz"]);
+        Assert.NotNull(matched);
+
+        var store = new SoftwareStateStore(Path.Combine(_root, "prune-state"));
+        for (var i = 0; i < 21; i++)
+        {
+            var id = i == 0 ? "zzzz-oldest" : i == 20 ? "0000-newest" : $"run-{i:D2}-{Guid.NewGuid():N}";
+            store.SaveRun(new RunRecord(id, 1_000 + i, 1_000 + i, [], new Dictionary<string, UnitRecord>(StringComparer.Ordinal)));
+        }
+        store.PruneRuns();
+        Assert.False(Directory.Exists(Path.Combine(store.LogsDir, "zzzz-oldest")));
+        Assert.True(Directory.Exists(Path.Combine(store.LogsDir, "0000-newest")));
     }
 
     [Fact]

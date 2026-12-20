@@ -50,7 +50,6 @@ public static class RemoteSoftwareOperations
         "unit_start" => $"==> {ev.Action ?? "run"} {ev.Id} ({ev.Via ?? "-"}, {ev.Scope ?? "-"})",
         "line" => ev.Line,
         "unit_done" => $"<== {ev.Id}: {ev.Outcome} ({ev.Version ?? ev.Error ?? "done"})",
-        "error" => $"ERROR [{ev.Code}]: {ev.Message}",
         "summary" => $"Finished: {ev.Ok}/{ev.Total} ok",
         _ => ev.Message ?? ev.Line,
     };

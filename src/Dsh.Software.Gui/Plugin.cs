@@ -38,15 +38,4 @@ public sealed class Plugin : IDshPlugin
 
         public bool Match(object? data) => data is SoftwarePageViewModel;
     }
-
-    private sealed class CallbackDisposable(Action onDispose) : IDisposable
-    {
-        private int _disposed;
-
-        public void Dispose()
-        {
-            if (Interlocked.Exchange(ref _disposed, 1) == 0)
-                onDispose();
-        }
-    }
 }
