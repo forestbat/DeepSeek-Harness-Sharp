@@ -20,7 +20,8 @@ public sealed class LspOutlineCompactionTests
 
         var (declarations, hidden) = LspOutlineTool.Summarize(roots, [], depth: 0);
 
-        Assert.Equal(["L1-40 class Demo", "L3-5 method Run"], declarations);
+        // 行号按入参的 1-based 基准输出: 写着 L2-L41 的行就是 line 2 到 line 41。
+        Assert.Equal(["L2-41 class Demo", "L4-6 method Run"], declarations);
         Assert.Equal(1, hidden["field"]);
         Assert.Equal(1, hidden["property"]);
     }
@@ -32,7 +33,7 @@ public sealed class LspOutlineCompactionTests
 
         var (declarations, hidden) = LspOutlineTool.Summarize(roots, ["field"], depth: 0);
 
-        Assert.Equal(["L3 field _count"], declarations);
+        Assert.Equal(["L4 field _count"], declarations);
         Assert.Equal(1, hidden["class"]);
     }
 
@@ -43,7 +44,7 @@ public sealed class LspOutlineCompactionTests
 
         var (shallow, _) = LspOutlineTool.Summarize(roots, [], depth: 1);
 
-        Assert.Equal(["L1-9 class Demo"], shallow);
+        Assert.Equal(["L2-10 class Demo"], shallow);
     }
 
     [Fact]
@@ -51,7 +52,7 @@ public sealed class LspOutlineCompactionTests
     {
         var (declarations, _) = LspOutlineTool.Summarize([Node("_count", 8, 7, 7)], ["field"], depth: 0);
 
-        Assert.Equal(["L7 field _count"], declarations);
+        Assert.Equal(["L8 field _count"], declarations);
     }
 
     private static SyntaxNode Node(string name, int kind, int startLine, int endLine, params SyntaxNode[] children)

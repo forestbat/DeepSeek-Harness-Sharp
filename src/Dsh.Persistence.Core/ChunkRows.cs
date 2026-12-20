@@ -343,6 +343,66 @@ internal static class ChunkRows
     }
 
     /**
+     * 快速判型: 这条存储记录是不是正文类(消息与工具结果)。
+     *
+     * 本仓库写的记录都是紧凑 JSON 且 `type` 在最前(打包的 chunk 行同样如此), 所以绝大多数行
+     * (流式 chunk, 占日志九成以上) 只比对十几字节的前缀就扔掉, 不进 JSON 解析。
+     * 非常规形状(属性顺序不同的旧日志)一律交给 AsTextEvent 按 type 属性判型。
+     */
+    internal static bool MightBeTextRecord(ReadOnlySpan<byte> line)
+    {
+        if (!line.StartsWith("{\"type\":\""u8))
+            return true;
+        var rest = line[9..];
+        return rest.StartsWith("user/message\""u8)
+            || rest.StartsWith("assistant/message\""u8)
+            || rest.StartsWith("tool/result\""u8);
+    }
+
+    /**
+     * 把一条正文记录解成信封(负载仍按需解); 不是正文记录返回 null。
+     * 记录可以指向调用方复用的解压缓冲 —— 调用方要在缓冲被复用之前把负载解掉。
+     */
+    internal static SessionEvent? AsTextEvent(ReadOnlyMemory<byte> record)
+    {
+        if (!MightBeTextRecord(record.Span)
+            || RecordTypeOf(record.Span) is not { } type
+            || !SessionEventTypes.IsSearchableText(type))
+            return null;
+        return ParseEnvelope(record, null, out _)
+            ?? throw new FormatException($"text record \"{type}\" is unexpectedly a packed chunk row");
+    }
+
+    /**
+     * 一条存储记录的类型名: 只读 type 属性, 别的字段一个不碰(chunk 打包行同样 type 在前, 读到这里就返回)。
+     * 类型在 data 之后出现的旧格式也认: 逐属性 Skip 到它出现为止(只在小日志上走这条慢路)。
+     */
+    internal static string? RecordTypeOf(ReadOnlySpan<byte> record)
+    {
+        var reader = new Utf8JsonReader(record);
+        try
+        {
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+                throw new FormatException("stored session records must be objects");
+            while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+            {
+                if (reader.ValueTextEquals("type"u8))
+                {
+                    reader.Read();
+                    return reader.TokenType == JsonTokenType.String ? SessionEventCodec.TypeNameOf(reader.ValueSpan) : null;
+                }
+                reader.Read();
+                reader.Skip();
+            }
+        }
+        catch (JsonException error)
+        {
+            throw new FormatException($"stored session record is unreadable: {error.Message}", error);
+        }
+        return null;
+    }
+
+    /**
      * 解一条记录的信封, 返回 null 表示这是一条 chunk 打包行(`chunkTag` 就是它的类型标签)。
      *
      * 一次顺序扫完: type/seq/time/ignorable/surfaceOp/sourceEventSeqs/data, data 只 Skip 不建负载。

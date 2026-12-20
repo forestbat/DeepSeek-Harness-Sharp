@@ -550,6 +550,12 @@ public sealed class LspClientSession : ILspRequestChannel, IAsyncDisposable
             return;
         }
 
+        if (method == "experimental/serverStatus")
+        {
+            Progress.ApplyServerStatus(parameters);
+            return;
+        }
+
         if (method != "textDocument/publishDiagnostics" || parameters is not { } value)
             return;
         var uri = LspJson.String(value, "uri");

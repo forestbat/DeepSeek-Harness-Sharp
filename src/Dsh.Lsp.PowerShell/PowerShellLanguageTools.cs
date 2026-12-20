@@ -51,7 +51,6 @@ public sealed class PowerShellLanguageTools(PowerShellAnalyzer analyzer) : ILang
                 new JsonObject
                 {
                     ["path"] = LspToolSupport.PathParameter(),
-                    ["root"] = LspToolSupport.RootParameter(),
                 },
                 "path"),
             Execute = execute,

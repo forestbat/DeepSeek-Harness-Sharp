@@ -83,6 +83,14 @@ public sealed class JsonRpcChannel : IDisposable
         => await _rpc.InvokeAsync<T>(method, args).WaitAsync(cancellationToken).ConfigureAwait(false);
 
     /**
+     * 按方法名发送单向通知(不带接口, 不等对端应答)。
+     * 高频推送(会话事件、PTY 输出)走高延迟连接时, 走普通 RPC 会为每条消息付一次往返;
+     * 通知只等本地写出完成, 传输延迟只影响到达时间, 不限制吞吐。
+     */
+    public Task NotifyAsync(string method, params object?[] args)
+        => _rpc.NotifyAsync(method, args);
+
+    /**
      * 按方法名调用并拿回原始 JSON。
      * 只给"对端协议本身就是字符串方法名"的适配层用(浏览器中继), 业务代码一律走 Attach 出来的强类型代理。
      * 参数按"单个位置参数"发送: host 侧契约方法都只收一个 DTO, 按命名参数发会因属性名对不上而找不到方法。

@@ -780,6 +780,38 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     }
 
     /**
+     * 只扫正文事件(全文索引专用): zstd 日志逐帧交给正文扫描器(复用解压缓冲), chunk 打包行只看前缀就跳过。
+     * 明文(未压缩)日志没有帧视图, 退回整份解析再筛(只在测试与旧日志上走)。
+     */
+    public SessionTextScan? ScanTextEvents(SessionId id, long fromSeq, long? toSeqExclusive = null,
+        CancellationToken cancellationToken = default)
+    {
+        EnsureRootEncoding();
+        if (TryReadLogFrames(id) is { } frames)
+        {
+            var total = frames.TotalEventCount;
+            var from = Math.Clamp(fromSeq, 0, total);
+            var to = Math.Clamp(toSeqExclusive ?? total, from, total);
+            var entries = new List<SessionTextEntry>();
+            if (to > from)
+            {
+                var scanner = new SessionTextScanner();
+                foreach (var frame in frames.ReadFrames(from, checked((int)(to - from))))
+                    scanner.Scan(frame.Bytes, from, to, entries, cancellationToken);
+            }
+            return new SessionTextScan(entries, total);
+        }
+        var path = FindLog(id);
+        if (path is null)
+            return null;
+        var stored = ReadStoredLog(path, id);
+        var end = Math.Clamp(toSeqExclusive ?? stored.Events.Count, 0, stored.Events.Count);
+        return new SessionTextScan(
+            SessionEventText.EntriesOf(stored.Events.Where(sessionEvent => sessionEvent.Seq >= fromSeq && sessionEvent.Seq < end)),
+            stored.Events.Count);
+    }
+
+    /**
      * 逐帧交出整份日志(头帧 + 按区间读帧): 切片、导入、导出、交接都走这一个视图。
      *
      * `TryReadLogSlice` 会把一段日志拼成一个数组; 帧视图是惰性的, 搬运整份会话时只在内存里留一帧。

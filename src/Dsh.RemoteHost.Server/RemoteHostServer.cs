@@ -104,7 +104,6 @@ public sealed class RemoteHostServer(
             {
                 var channel = link.Channel;
                 connection.AttachLink(link);
-                connection.AttachPush(channel.AttachGenerated<IHostPush>());
                 connection.AttachEditorChannel(channel);
                 // 注册路由后立刻开始服务, 会话快照等自己的域慢慢取, 不占住读循环。
                 await connection.StartIfTrustedAsync().ConfigureAwait(false);
@@ -175,18 +174,15 @@ public sealed class RemoteHostServer(
         private HostNetworkMethods? _network;
         private HostEditorMethods? _editor;
         private HostPaneMethods? _panes;
-        private IHostPush? _push;
         private MultiplexedRpcLink? _link;
         private IReadOnlyList<string> _capabilities = server.Capabilities;
 
         private HostMeshCaller MeshCaller => _shareScope is { } scope
-            ? new(id, scope.PeerNodeId, _clientName ?? scope.PeerNodeId, null, scope.Space.SpaceId)
+            ? new(id, scope.PeerNodeId, _clientName ?? scope.PeerNodeId, null, scope.Space.SpaceId, scope.IsPathAllowed)
             : new(id, _clientName ?? id, _clientName, RoomRole.Owner);
 
         /** Chunked uploads started on this connection; discarded when it ends. */
         public HostUploads Uploads { get; } = new();
-
-        public void AttachPush(IHostPush push) => _push = push;
 
         /**
          * 这条连接立在多路复用流上时, 才通告"字节走通道"的能力 —— 走过浏览器中继的连接转的是 JSON-RPC 文本帧, 没有通道。
@@ -328,19 +324,25 @@ public sealed class RemoteHostServer(
             _ => false,
         };
 
+        private async Task<bool> IsSessionAccessibleForScopeAsync(
+            HostShareConnectionScope scope,
+            string sessionId,
+            string? cwd,
+            CancellationToken cancellationToken)
+            => scope.IsPathAllowed(cwd)
+                && (Backend.Mesh is not { SupportsRooms: true } mesh
+                    || await mesh.CanAccessSessionAsync(MeshCaller, sessionId, RoomActions.Read, cancellationToken).ConfigureAwait(false));
+
         private async Task<IReadOnlyList<RemoteSessionSummary>> FilterAccessibleSessionsAsync(
             IReadOnlyList<RemoteSessionSummary> sessions,
             CancellationToken cancellationToken)
         {
             if (_shareScope is not { } scope)
                 return sessions;
-            var roomGate = Backend.Mesh is { SupportsRooms: true } mesh ? mesh : null;
             List<RemoteSessionSummary> visible = [];
             foreach (var session in sessions)
             {
-                if (!scope.IsPathAllowed(session.Cwd))
-                    continue;
-                if (roomGate is null || await roomGate.CanAccessSessionAsync(MeshCaller, session.Id, RoomActions.Read, cancellationToken).ConfigureAwait(false))
+                if (await IsSessionAccessibleForScopeAsync(scope, session.Id, session.Cwd, cancellationToken).ConfigureAwait(false))
                     visible.Add(session);
             }
             return visible;
@@ -359,13 +361,7 @@ public sealed class RemoteHostServer(
                 return true;
             }
             var cwd = await ResolveSessionCwdAsync(sessionId, cancellationToken).ConfigureAwait(false);
-            if (!scope.IsPathAllowed(cwd))
-            {
-                cache[sessionId] = false;
-                return false;
-            }
-            allowed = Backend.Mesh is not { SupportsRooms: true } mesh
-                || await mesh.CanAccessSessionAsync(MeshCaller, sessionId, RoomActions.Read, cancellationToken).ConfigureAwait(false);
+            allowed = await IsSessionAccessibleForScopeAsync(scope, sessionId, cwd, cancellationToken).ConfigureAwait(false);
             cache[sessionId] = allowed;
             return allowed;
         }
@@ -582,10 +578,9 @@ public sealed class RemoteHostServer(
 
         public async Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken)
         {
-            var grant = Authorize(new(HostShareCapabilities.Agent, Action: HostAction.Read));
+            _ = Authorize(new(HostShareCapabilities.Agent, Action: HostAction.Read));
             var sessions = await Backend.Session.ListSessionsAsync(cancellationToken).ConfigureAwait(false);
-            var scoped = grant.IsScoped && _shareScope is { } scope ? [.. sessions.Where(s => scope.IsPathAllowed(s.Cwd))] : sessions;
-            return await FilterAccessibleSessionsAsync(scoped, cancellationToken).ConfigureAwait(false);
+            return await FilterAccessibleSessionsAsync(sessions, cancellationToken).ConfigureAwait(false);
         }
 
         public async Task<RemoteSessionSummary> CreateSessionAsync(RemoteSessionCreateRequest request, CancellationToken cancellationToken)
@@ -685,7 +680,7 @@ public sealed class RemoteHostServer(
                     _ = error;
                 }
             }, lifetime);
-            return chunk with { Bytes = [], ChannelName = name };
+            return chunk with { Bytes = [], ChannelName = name, ByteCount = bytes.Length };
         }
 
         /** 日志字节切片: 只是把范围交给后端按帧切字节, 不做任何物化/序列化。 */
@@ -705,22 +700,14 @@ public sealed class RemoteHostServer(
 
         public async Task<IReadOnlyList<RemoteSessionSummary>> ListRegistryAsync(CancellationToken cancellationToken)
         {
-            var grant = Authorize(new(HostShareCapabilities.Agent, Action: HostAction.Read));
-            var list = Backend.Sessions.List();
-            IReadOnlyList<RemoteSessionSummary> scoped = grant.IsScoped && _shareScope is { } scope ? [.. list.Where(s => scope.IsPathAllowed(s.Cwd))] : list;
-            return await FilterAccessibleSessionsAsync(scoped, cancellationToken).ConfigureAwait(false);
+            _ = Authorize(new(HostShareCapabilities.Agent, Action: HostAction.Read));
+            return await FilterAccessibleSessionsAsync(Backend.Sessions.List(), cancellationToken).ConfigureAwait(false);
         }
 
         public async Task<RemotePendingList> ListPendingAsync(CancellationToken cancellationToken)
         {
-            var grant = Authorize(new(HostShareCapabilities.Agent, Action: HostAction.Read));
-            var pending = Backend.Pending.List();
-            var scoped = grant.IsScoped && _shareScope is { } scope
-                ? new RemotePendingList(
-                    [.. pending.Approvals.Where(a => scope.IsPathAllowed(SessionCwdFor(a.SessionId)))],
-                    [.. pending.Questions.Where(q => scope.IsPathAllowed(SessionCwdFor(q.SessionId)))])
-                : pending;
-            return await FilterPendingAsync(scoped, cache: null, cancellationToken).ConfigureAwait(false);
+            _ = Authorize(new(HostShareCapabilities.Agent, Action: HostAction.Read));
+            return await FilterPendingAsync(Backend.Pending.List(), cache: null, cancellationToken).ConfigureAwait(false);
         }
 
         public async Task<bool> RespondApprovalAsync(RemoteApprovalResponse request, CancellationToken cancellationToken)
@@ -823,41 +810,25 @@ public sealed class RemoteHostServer(
             }
         }
 
-        /** 广播通知按方法名落到推送契约的对应方法上。 */
-        private async Task PushAsync(HostNotification notification)
-        {
-            if (_push is not { } push)
-                return;
-            switch (notification.Method)
+        /** 广播通知按原方法名单向发出; 载荷在 HostNotification 创建时已序列化, 只有受限共享连接才解包裁剪。 */
+        private Task PushAsync(HostNotification notification)
+            => notification.Method switch
             {
-                case HostProtocol.NotificationPendingChanged:
-                    await PushPendingChangedAsync(push, Deserialize(notification, HostProtocolJsonContext.Default.RemotePendingChange)).ConfigureAwait(false);
-                    break;
-                case HostProtocol.NotificationSessionsChanged:
-                    await PushSessionsChangedAsync(push, Deserialize(notification, HostProtocolJsonContext.Default.RemoteSessionChange)).ConfigureAwait(false);
-                    break;
-                case HostProtocol.NotificationSubagentsChanged:
-                    if (_shareScope is null)
-                        await push.SubagentsChangedAsync(Deserialize(notification, HostProtocolJsonContext.Default.RemoteSubagentChange)).ConfigureAwait(false);
-                    break;
-                case NotificationsProtocol.NotificationNotifyChanged:
-                    if (_shareScope is null)
-                        await push.NotifyChangedAsync(Deserialize(notification, NotificationsProtocolJsonContext.Default.RemoteNotificationChange)).ConfigureAwait(false);
-                    break;
-                case MeshProtocol.NotificationMeshChanged:
-                    await PushMeshChangedSafelyAsync(push, Deserialize(notification, MeshProtocolJsonContext.Default.RemoteMeshChange)).ConfigureAwait(false);
-                    break;
-            }
-        }
+                HostProtocol.NotificationPendingChanged => _shareScope is null
+                    ? NotifyAsync(notification.Method, notification.Params)
+                    : PushPendingChangedAsync(Deserialize(notification, HostProtocolJsonContext.Default.RemotePendingChange)),
+                HostProtocol.NotificationSessionsChanged => _shareScope is null
+                    ? NotifyAsync(notification.Method, notification.Params)
+                    : PushSessionsChangedAsync(Deserialize(notification, HostProtocolJsonContext.Default.RemoteSessionChange)),
+                HostProtocol.NotificationSubagentsChanged or NotificationsProtocol.NotificationNotifyChanged => _shareScope is null
+                    ? NotifyAsync(notification.Method, notification.Params)
+                    : Task.CompletedTask,
+                MeshProtocol.NotificationMeshChanged => NotifyAsync(notification.Method, notification.Params),
+                _ => Task.CompletedTask,
+            };
 
-        private async Task PushPendingChangedAsync(IHostPush push, RemotePendingChange change)
+        private async Task PushPendingChangedAsync(RemotePendingChange change)
         {
-            if (_shareScope is null)
-            {
-                await push.PendingChangedAsync(change).ConfigureAwait(false);
-                return;
-            }
-
             var cache = new Dictionary<string, bool>(StringComparer.Ordinal);
             var filteredPending = await FilterPendingAsync(change.Pending, cache, lifetime).ConfigureAwait(false);
             RemotePendingResolved? filteredResolution = null;
@@ -880,60 +851,46 @@ public sealed class RemoteHostServer(
             _hasPushedPendingState = true;
             _lastPendingApprovalIds = approvalIds;
             _lastPendingQuestionIds = questionIds;
-            await push.PendingChangedAsync(new RemotePendingChange(filteredPending, filteredResolution)).ConfigureAwait(false);
+            await NotifyAsync(HostProtocol.NotificationPendingChanged, new RemotePendingChange(filteredPending, filteredResolution)).ConfigureAwait(false);
         }
 
-        private async Task PushSessionsChangedAsync(IHostPush push, RemoteSessionChange change)
+        private async Task PushSessionsChangedAsync(RemoteSessionChange change)
         {
-            if (_shareScope is null)
-            {
-                await push.SessionsChangedAsync(change).ConfigureAwait(false);
+            if (_shareScope is not { } scope)
                 return;
-            }
 
             if (change.Snapshot is { } snapshot)
             {
                 var filtered = await FilterAccessibleSessionsAsync(snapshot, lifetime).ConfigureAwait(false);
-                await push.SessionsChangedAsync(new RemoteSessionChange(Snapshot: filtered)).ConfigureAwait(false);
+                await NotifyAsync(HostProtocol.NotificationSessionsChanged, new RemoteSessionChange(Snapshot: filtered)).ConfigureAwait(false);
                 return;
             }
 
             if (change.Session is { } session
-                && _shareScope.IsPathAllowed(session.Cwd)
-                && (Backend.Mesh is not { SupportsRooms: true } mesh
-                    || await mesh.CanAccessSessionAsync(MeshCaller, session.Id, RoomActions.Read, lifetime).ConfigureAwait(false)))
+                && await IsSessionAccessibleForScopeAsync(scope, session.Id, session.Cwd, lifetime).ConfigureAwait(false))
             {
-                await push.SessionsChangedAsync(change).ConfigureAwait(false);
-            }
-        }
-
-        private static async Task PushMeshChangedSafelyAsync(IHostPush push, RemoteMeshChange change)
-        {
-            try
-            {
-                await push.MeshChangedAsync(change).ConfigureAwait(false);
-            }
-            catch (RemoteInvocationException)
-            {
-                // Older clients do not implement host.mesh.changed; ignore method-not-found safely.
+                await NotifyAsync(HostProtocol.NotificationSessionsChanged, change).ConfigureAwait(false);
             }
         }
 
         private static T Deserialize<T>(HostNotification notification, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> info)
-            => notification.Params is { } payload
-                ? System.Text.Json.JsonSerializer.Deserialize(payload, info)
+            => notification.Params.ValueKind is not (System.Text.Json.JsonValueKind.Undefined or System.Text.Json.JsonValueKind.Null)
+                ? System.Text.Json.JsonSerializer.Deserialize(notification.Params, info)
                     ?? throw new IOException($"empty {notification.Method} notification payload")
                 : throw new IOException($"empty {notification.Method} notification payload");
+
+        /** 服务端所有推送都是通知: 主动等待 RPC 应答会让每条事件多付一个网络往返。 */
+        private Task NotifyAsync(string method, params object?[] arguments)
+            => _link is { } link ? link.Channel.NotifyAsync(method, arguments) : Task.CompletedTask;
 
         private async Task PumpPtyAsync(string subscriptionId, IAsyncEnumerable<RemotePtyOutput> output, CancellationToken cancellationToken)
         {
             try
             {
                 await foreach (var item in output.WithCancellation(cancellationToken).ConfigureAwait(false))
-                    if (_push is { } push)
-                        await push.PtyOutputAsync(new RemotePtyFrame(subscriptionId, item), cancellationToken).ConfigureAwait(false);
+                    await NotifyAsync(PtyProtocol.NotificationPtyOutput, new RemotePtyFrame(subscriptionId, item)).ConfigureAwait(false);
             }
-            catch (Exception error) when (error is OperationCanceledException or IOException or ObjectDisposedException)
+            catch (Exception error) when (error is OperationCanceledException or IOException or ObjectDisposedException or ConnectionLostException)
             {
             }
         }
@@ -943,10 +900,9 @@ public sealed class RemoteHostServer(
             try
             {
                 await foreach (var item in events.WithCancellation(cancellationToken).ConfigureAwait(false))
-                    if (_push is { } push)
-                        await push.EventAsync(new RemoteEventFrame(subscriptionId, item), cancellationToken).ConfigureAwait(false);
+                    await NotifyAsync(HostProtocol.NotificationEvent, new RemoteEventFrame(subscriptionId, item)).ConfigureAwait(false);
             }
-            catch (Exception error) when (error is OperationCanceledException or IOException or ObjectDisposedException)
+            catch (Exception error) when (error is OperationCanceledException or IOException or ObjectDisposedException or ConnectionLostException)
             {
             }
         }

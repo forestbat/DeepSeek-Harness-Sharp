@@ -83,28 +83,37 @@ internal sealed class RemoteSessionView : IDisposable
 
         // 表头 + 总条数 + 日志字节数: 只取一条事件的代价, 与历史长度无关。
         var head = await paged.GetSessionSnapshotRangeAsync(sessionId, 0, 1, cancellationToken).ConfigureAwait(false);
-        if (head.TotalEventCount <= 0)
+        var total = head.TotalEventCount;
+        if (total <= 0)
             return (new SessionWindow(0, 0, [], null), head.Header);
-        if (await TryOpenPagedAsync(paged, sessionId, head, cancellationToken).ConfigureAwait(false) is { } window)
-            return (window, head.Header);
-        var whole = await LoadWholeHistoryAsync(host, sessionId, cancellationToken).ConfigureAwait(false);
-        return (new SessionWindow(0, whole.Events.Count, whole.Events, null), whole.Header);
+        if (head.LogLength > 0 && paged.Supports(HostProtocol.LogChunkCapability))
+        {
+            var chunks = await RemoteHistoryLoader.LoadChunksAsync(paged, sessionId, head.LogLength, cancellationToken).ConfigureAwait(false);
+            if (chunks is { Count: > 0 })
+            {
+                if (await TryOpenPagedAsync(paged, sessionId, total, chunks, cancellationToken).ConfigureAwait(false) is { } window)
+                    return (window, head.Header);
+                if (await CompleteWholeFromChunksAsync(paged, sessionId, head, chunks, cancellationToken).ConfigureAwait(false) is { } whole)
+                    return (new SessionWindow(0, whole.Events.Count, whole.Events, null), head.Header);
+            }
+        }
+        var events = await LoadWholeEventsAsync(paged, sessionId, head, cancellationToken).ConfigureAwait(false);
+        return (new SessionWindow(0, events.Count, events, null), head.Header);
     }
 
     /** 惰性打开: 索引进 `SessionEventLog`, 常驻尾窗取最近 `SessionRestore.ResumeTailEvents` 条(与本地恢复同一口径)。 */
     private static async Task<SessionWindow?> TryOpenPagedAsync(
         RemoteHostClient client,
         string sessionId,
-        RemoteSessionSnapshot head,
+        long total,
+        IReadOnlyList<RemoteLogChunk> chunks,
         CancellationToken cancellationToken)
     {
-        if (await RemoteHistoryLoader.LoadChunksAsync(client, sessionId, head.LogLength, cancellationToken).ConfigureAwait(false) is not { Count: > 0 } chunks
-            || RemoteHistoryLoader.ToPagedSlices(chunks) is not { } slices)
+        if (RemoteHistoryLoader.ToPagedSlices(chunks) is not { } slices)
             return null;
         var covered = slices[^1].FromSeq + slices[^1].EventCount;
         if (SessionEventLog.TryFromSlices(slices, covered) is not { } log)
             return null;
-        var total = head.TotalEventCount;
         if (covered > total)
             return null;
         IReadOnlyList<SessionEvent> ReadPage(long fromSeq)
@@ -127,6 +136,38 @@ internal sealed class RemoteSessionView : IDisposable
             resident = AppendTail(resident, tail);
         }
         return new SessionWindow(residentFrom, total, resident, ReadPage);
+    }
+
+    /** 单帧/退化分段日志直接用已取回的字节解析整段, 不漏掉未落盘尾巴也不重复取字节。 */
+    private static async Task<RemoteSessionSnapshot?> CompleteWholeFromChunksAsync(
+        RemoteHostClient client,
+        string sessionId,
+        RemoteSessionSnapshot head,
+        IReadOnlyList<RemoteLogChunk> chunks,
+        CancellationToken cancellationToken)
+    {
+        if (RemoteHistoryLoader.ParseWhole(chunks) is not { } prefix || (prefix.Count > 0 && prefix[0].Seq != 0))
+            return null;
+        var total = head.TotalEventCount;
+        var events = new List<SessionEvent>(prefix);
+        var next = events.Count == 0 ? 0 : events[^1].Seq + 1;
+        if (next > total)
+            return null;
+        if (next < total)
+        {
+            var tail = await FetchRangeAsync(client, sessionId, next, total - next, cancellationToken).ConfigureAwait(false);
+            if (tail is null)
+                return null;
+            events.AddRange(tail);
+        }
+        if (events.Count != total)
+            return null;
+        var first = chunks[0];
+        return new RemoteSessionSnapshot(first.Header, events, total, first.ApprovalPolicy)
+        {
+            LogLength = head.LogLength,
+            LogRevision = head.LogRevision,
+        };
     }
 
     private static List<SessionEvent> AppendTail(IReadOnlyList<SessionEvent> head, IReadOnlyList<SessionEvent> tail)
@@ -175,38 +216,28 @@ internal sealed class RemoteSessionView : IDisposable
     }
 
     /**
-     * 整段历史, 一次取齐: 走 `RemoteHistoryLoader`(按字节区间并发取, 与 GUI 同一条), 取不到才退回事件快照。
-     *
+     * 整段历史, 一次取齐: 优先用宿主按日志切片给出的整段事件, 取不到才按序号续页。
      * 任何一段取不回来都让异常逃出去 —— 半段历史会让"滚动条/时间轴只覆盖一段"且用户不知道少的是哪一段,
      * 比打不开更难查。
      */
-    private static async Task<RemoteSessionSnapshot> LoadWholeHistoryAsync(
-        IWorkspaceHost host,
+    private static async Task<IReadOnlyList<SessionEvent>> LoadWholeEventsAsync(
+        RemoteHostClient paged,
         string sessionId,
+        RemoteSessionSnapshot head,
         CancellationToken cancellationToken)
     {
-        if (host is not RemoteHostClient paged)
-            return await host.GetSessionSnapshotAsync(sessionId, cancellationToken).ConfigureAwait(false);
-
-        // 表头 + 总条数 + 日志字节数: 只取一条事件的代价, 与历史长度无关。
-        var head = await paged.GetSessionSnapshotRangeAsync(sessionId, 0, 1, cancellationToken).ConfigureAwait(false);
         var total = head.TotalEventCount;
-        if (total <= 0)
-            return head;
-        if (await RemoteHistoryLoader.LoadWholeAsync(paged, sessionId, total, head.LogLength, cancellationToken).ConfigureAwait(false) is { } sliced)
-            return sliced;
-
-        // 不支持按字节取的老宿主: 一页是多长由宿主按日志帧决定, 缺的尾巴继续按序号补齐。
         var whole = await paged.GetSessionHistoryRangeAsync(sessionId, 0, 0, cancellationToken).ConfigureAwait(false);
-        var events = whole.Events;
-        if (events.Count < total
-            && await FetchRangeAsync(paged, sessionId, events.Count, total - events.Count, cancellationToken).ConfigureAwait(false) is { } tail)
+        var events = new List<SessionEvent>(whole.Events);
+        var next = events.Count == 0 ? 0 : events[^1].Seq + 1;
+        if (next < total
+            && await FetchRangeAsync(paged, sessionId, next, total - next, cancellationToken).ConfigureAwait(false) is { } tail)
         {
-            events = AppendTail(events, tail);
+            events.AddRange(tail);
         }
         if (events.Count < total)
             throw new InvalidDataException($"会话历史只取到 {events.Count} 条(应有 {total} 条)");
-        return whole with { Events = events, LogLength = head.LogLength, LogRevision = head.LogRevision };
+        return events;
     }
 
     /** 实时事件: 逐条追加到本地投影; 序号出现空洞说明与宿主错位, 丢掉那几条等下次重开。 */

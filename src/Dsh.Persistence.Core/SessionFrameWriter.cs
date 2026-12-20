@@ -23,6 +23,12 @@ internal static class SessionFrameWriter
      */
     public const int DefaultMaxPlaintextBytes = 1024 * 1024;
 
+    /**
+     * 落盘时间窗: 两个后端共用同一个上限, 崩溃时最多丢这么久的事件。
+     * 时间窗只决定攒批频率, 帧大小仍由明文预算决定, 因此两条路切出的字节保持一致。
+     */
+    public static readonly TimeSpan DefaultInterval = TimeSpan.FromMilliseconds(100);
+
     public static List<EncodedFrame> Encode(IReadOnlyList<SessionEvent> events, bool packChunks, int maxPlaintextBytes, bool compress)
     {
         var records = ChunkRows.EncodeRecords(events, packChunks);

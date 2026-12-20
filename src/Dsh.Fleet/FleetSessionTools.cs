@@ -196,7 +196,7 @@ public sealed class FleetSessionTools : IDisposable
                 ToolNames: [SessionsTool, SessionReadTool, SendTool, PendingTool, RespondTool, InterruptTool, CliTool]))
             ?? NoRegistration.Instance;
 
-    /** 每回合的机器花名册: 名字就是 machine_* 的参数值, 连接状态来自内存投影(零 RPC)。 */
+    /** 每回合的机器花名册: 只列名字, 连接状态每次调用工具时由工具结果回答。 */
     private IDisposable RegisterRoster(Context ctx)
         => ctx.Get<SystemPrompt>(SystemPrompt.ServiceName, false)
             ?.Context(new PromptContext("fleet:machines", _ => Roster()))
@@ -204,20 +204,10 @@ public sealed class FleetSessionTools : IDisposable
 
     private string Roster()
     {
-        var client = _client;
-        if (client is null)
-            return $"Fleet machines (the `machine` argument of machine_*): {string.Join(", ", _configured)}";
-        return "Fleet machines (the `machine` argument of machine_*): " + string.Join(", ", client.Machines.Select(machine =>
-        {
-            // 只报连接状态, 不带会话数: 会话数每一步都可能变, 会让整份运行期上下文快照被反复注入历史。
-            var state = machine.State switch
-            {
-                MachineConnectionState.Connected => "connected",
-                MachineConnectionState.Offline => "offline",
-                _ => "connecting",
-            };
-            return $"{machine.Machine.Name} ({state})";
-        }));
+        var names = _client is { } client
+            ? client.Machines.Select(machine => machine.Machine.Name)
+            : _configured;
+        return $"Fleet machines (the `machine` argument of machine_*): {string.Join(", ", names)}";
     }
 
     private sealed class NoRegistration : IDisposable
@@ -488,7 +478,7 @@ public sealed class FleetSessionTools : IDisposable
         try
         {
             pty = await connected.Client.Pty
-                .StartPtyAsync(new RemotePtyStartRequest(shell, [], directory, Columns: 200, Rows: 50, Title: "machine_cli"), context.Signal)
+                .StartPtyAsync(new RemotePtyStartRequest(shell, [], directory, Columns: 200, Rows: 50, Title: "machine_cli", Unlisted: true), context.Signal)
                 .ConfigureAwait(false);
         }
         catch (Exception error) when (error is not OperationCanceledException)

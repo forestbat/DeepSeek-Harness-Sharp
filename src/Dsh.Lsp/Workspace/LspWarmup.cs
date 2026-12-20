@@ -1,12 +1,13 @@
-using System.Collections.Concurrent;
+using System.Threading.Channels;
 using Dsh.Lsp.Tools;
 
 namespace Dsh.Lsp.Workspace;
 
 /**
- * 端点起来后把首个请求要付的会话冷启动成本提前付掉。
+ * 端点起来后把真实调用命中的语言的会话冷启动成本提前付掉。
  *
- * 候选语言来自工作区本身(LspLanguageDiscovery); 真实调用命中的语言由 Promote 插到队首。
+ * 只预热 Promote 过的语言, 不再扫描根目录把每门候选语言都拉起来: 一个成型的项目里可能同时有
+ * Go/Python/Lua 服务的源码, 预先拉起全部语言会同时占住多份内存, 与容量淘汰的初衷相悖。
  * 只做 spawn + initialize: 解决方案载入随仓库规模增长, 留给真实请求。
  * 起不来的语言只跳过, 真实请求会给出安装提示。
  */
@@ -14,7 +15,8 @@ internal sealed class LspWarmup : IDisposable
 {
     private readonly LspToolSession _session;
     private readonly string _root;
-    private readonly ConcurrentQueue<string> _promoted = new();
+    private readonly Channel<string> _promoted = Channel.CreateUnbounded<string>(
+        new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
     private readonly CancellationTokenSource _stop = new();
     private readonly Task _worker;
 
@@ -29,21 +31,14 @@ internal sealed class LspWarmup : IDisposable
     public static LspWarmup? Start(LspToolSession session, string root)
         => LspLanguageDiscovery.HasProjectMarkers(root) ? new LspWarmup(session, root) : null;
 
-    public void Promote(string language) => _promoted.Enqueue(language);
+    public void Promote(string language) => _promoted.Writer.TryWrite(language);
 
     private async Task RunAsync(CancellationToken stop)
     {
         var started = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            foreach (var language in await CandidatesAsync(stop).ConfigureAwait(false))
-            {
-                if (stop.IsCancellationRequested)
-                    return;
-                await WarmAsync(Next(language), started, stop).ConfigureAwait(false);
-            }
-
-            while (!stop.IsCancellationRequested && _promoted.TryDequeue(out var language))
+            await foreach (var language in _promoted.Reader.ReadAllAsync(stop).ConfigureAwait(false))
                 await WarmAsync(language, started, stop).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -51,11 +46,6 @@ internal sealed class LspWarmup : IDisposable
             // 端点关闭: 预热到此结束。
         }
     }
-
-    private Task<IReadOnlyList<string>> CandidatesAsync(CancellationToken stop)
-        => Task.Run(() => LspLanguageDiscovery.Candidates(_root), stop);
-
-    private string Next(string fallback) => _promoted.TryDequeue(out var promoted) ? promoted : fallback;
 
     private async Task WarmAsync(string language, HashSet<string> started, CancellationToken stop)
     {

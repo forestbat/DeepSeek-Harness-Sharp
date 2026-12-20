@@ -13,15 +13,17 @@ public sealed class SwiftLanguageTools(LanguageInfoProfile profile, SwiftAnalyze
 {
     public LanguageInfoProfile Profile => profile;
 
+    private const string Coordinates = LspToolSupport.CoordinateDescription;
+
     public IReadOnlyList<LspTool> CreateTools() =>
     [
         Tool("type_members",
-            "List the properties, methods and constructors the Swift type at one position declares, with each member's compiler-resolved type.",
-            ["path", "line", "character"],
+            "List the properties, methods and constructors the Swift type at one position declares, with each member's compiler-resolved type. " + Coordinates,
+            ["path", "line"],
             MembersAsync),
         Tool("types",
-            "Report the Swift type at one position as swiftc resolved it, plus the raw interface type and the declaration it points at.",
-            ["path", "line", "character"],
+            "Report the Swift type at one position as swiftc resolved it, plus the raw interface type and the declaration it points at. " + Coordinates,
+            ["path", "line"],
             TypesAsync),
         Tool("declarations",
             "List every Swift declaration in a file with its nesting, kind and access level.",
@@ -42,8 +44,12 @@ public sealed class SwiftLanguageTools(LanguageInfoProfile profile, SwiftAnalyze
         };
         if (parameters.Contains("line"))
             properties["line"] = LspToolSupport.LineParameter();
-        if (parameters.Contains("character"))
-            properties["character"] = LspToolSupport.CharacterParameter();
+        properties["character"] = LspToolSupport.CharacterParameter();
+        if (name == "declarations")
+        {
+            properties["limit"] = LspToolSupport.NumberParameter($"Page size (default {LspToolSupport.DefaultPageLimit}).");
+            properties["cursor"] = LspToolSupport.CursorParameter();
+        }
         return new LspTool
         {
             Name = $"swift_{name}",
@@ -66,22 +72,25 @@ public sealed class SwiftLanguageTools(LanguageInfoProfile profile, SwiftAnalyze
         var point = SwiftPositions.Point(document, range.Start);
         // 光标落在成员里时, 取包含它的那个类型声明。
         var record = SwiftSemantics.Record(root, point);
-        var members = record is null ? [] : SwiftSemantics.Members(record);
+        var members = record is null ? null : SwiftSemantics.Members(record);
         var typed = SwiftSemantics.Typed(root, point);
         var expression = typed is null ? null : SwiftSemantics.Type(typed, SwiftSemantics.IsDeclaration(typed.Kind));
+        // 坐标上本来就没有类型时, 空成员表说的是"这个位置不是类型声明", 与"这个类型没有成员"不是一回事。
         return new JsonObject
         {
             ["languageId"] = profile.LanguageId,
-            ["metadata"] = Metadata(members.Count == 0, "the position is not inside a Swift type declaration"),
+            ["metadata"] = Metadata(members is null, members is null
+                ? "the position is not inside a Swift type declaration"
+                : members.Count == 0 ? "the type at this position declares no members" : null),
             ["type"] = expression is null ? null : LspTypeRenderer.Expression(expression),
-            ["members"] = members.Count == 0
-                ? null
-                : new JsonArray(members.Select(member => (JsonNode?)new JsonObject
+            ["members"] = members is { Count: > 0 }
+                ? new JsonArray(members.Select(member => (JsonNode?)new JsonObject
                 {
                     ["name"] = member.Name,
                     ["kind"] = member.Kind,
                     ["type"] = member.Type is { } type ? LspTypeRenderer.Expression(type) : null,
-                }).ToArray()),
+                }).ToArray())
+                : null,
         };
     }
 
@@ -93,7 +102,7 @@ public sealed class SwiftLanguageTools(LanguageInfoProfile profile, SwiftAnalyze
         return new JsonObject
         {
             ["languageId"] = profile.LanguageId,
-            ["metadata"] = Metadata(expression is null, "no type at this position"),
+            ["metadata"] = Metadata(expression is null, expression is null ? "no type at this position" : null),
             ["kind"] = node.Kind,
             ["type"] = expression is null ? null : LspTypeRenderer.Expression(expression),
             ["interfaceType"] = node.InterfaceType,
@@ -111,21 +120,28 @@ public sealed class SwiftLanguageTools(LanguageInfoProfile profile, SwiftAnalyze
             null,
             new SymbolGraph(document.Uri, document.Version, [], []),
             call.Signal).ConfigureAwait(false);
-        return new JsonObject
+        var metadata = Metadata(false, declarations.Count == 0 ? "swiftc reported no declarations for this file" : null);
+        var response = new JsonObject
         {
             ["languageId"] = profile.LanguageId,
-            ["metadata"] = Metadata(declarations.Count == 0, "swiftc reported no declarations for this file"),
-            ["declarations"] = declarations.Count == 0
-                ? null
-                : new JsonArray(declarations.Select(declaration => (JsonNode?)new JsonObject
-                {
-                    ["name"] = declaration.Name,
-                    ["kind"] = declaration.Kind,
-                    ["scope"] = declaration.ContainerId,
-                    ["access"] = declaration.Visibility,
-                    ["range"] = LspToolSupport.Range(declaration.Range),
-                }).ToArray()),
+            ["metadata"] = metadata,
         };
+        LspToolSupport.AddPage(
+            response,
+            metadata,
+            args,
+            "declarations",
+            declarations,
+            declaration => new JsonObject
+            {
+                ["name"] = declaration.Name,
+                ["kind"] = declaration.Kind,
+                ["scope"] = declaration.ContainerId,
+                ["access"] = declaration.Visibility,
+                ["range"] = LspToolSupport.Range(declaration.Range),
+            },
+            LspToolSupport.DefaultPageLimit);
+        return response;
     }
 
     private async Task<(TypeExpression? Expression, SwiftNode? Node)> ResolveAsync(JsonElement args, LspToolCall call)
@@ -143,8 +159,8 @@ public sealed class SwiftLanguageTools(LanguageInfoProfile profile, SwiftAnalyze
             : (SwiftSemantics.Type(node, SwiftSemantics.IsDeclaration(node.Kind)), node);
     }
 
-    private JsonObject Metadata(bool partial, string missing)
-        => LspToolSupport.Metadata(analyzer.Name, partial, partial ? analyzer.LastError ?? missing : null);
+    private JsonObject Metadata(bool partial, string? missing)
+        => LspToolSupport.Metadata(analyzer.Name, partial, partial && analyzer.LastError is { } error ? error : missing);
 
     private JsonObject Unavailable(string? reason)
         => new()

@@ -35,6 +35,12 @@ public sealed class MachineConnection : IWorkspaceMachine
     /** 一次尝试里最多部署一轮: 部署完仍然缺 dsharp/协议不符, 就把它当作失败计入重连。 */
     private const int MaxDeployRounds = 1;
 
+    /** 连续重连失败每隔这么多次输出一条摘要, 其余重复的 Connecting -> Offline 周期只更新状态。 */
+    private const int ReconnectLogSummaryEvery = 20;
+    private readonly Lock _logGate = new();
+    private string? _reconnectFailureDetail;
+    private int _reconnectFailureAttempts;
+
 
     public MachineConnection(MachineSpec machine, FleetOptions options)
     {
@@ -526,8 +532,45 @@ public sealed class MachineConnection : IWorkspaceMachine
         State = state;
         Detail = detail;
         if (previous != state)
-            _options.Log?.Info("%s", $"machine {Machine.Name}: {previous} -> {state}{(detail is null ? "" : $" ({detail})")}");
+            LogStateTransition(previous, state, detail);
         StateChanged?.Invoke(this);
+    }
+
+    /** 同样的建连失败连续重复时只输出首条、周期摘要与恢复记录, 状态事件仍逐次发出。 */
+    private void LogStateTransition(MachineConnectionState previous, MachineConnectionState state, string? detail)
+    {
+        if (_options.Log is not { } log)
+            return;
+        lock (_logGate)
+        {
+            if (state == MachineConnectionState.Offline && detail is not null
+                && previous is MachineConnectionState.Connecting or MachineConnectionState.Reconnecting)
+            {
+                if (string.Equals(_reconnectFailureDetail, detail, StringComparison.Ordinal))
+                {
+                    _reconnectFailureAttempts += 1;
+                    if (_reconnectFailureAttempts % ReconnectLogSummaryEvery == 0)
+                        log.Info("%s", $"machine {Machine.Name}: still failing after {_reconnectFailureAttempts} reconnect attempts ({detail})");
+                    return;
+                }
+                if (_reconnectFailureAttempts > 1)
+                    log.Info("%s", $"machine {Machine.Name}: failing differently after {_reconnectFailureAttempts} attempts ({detail})");
+                _reconnectFailureDetail = detail;
+                _reconnectFailureAttempts = 1;
+                log.Info("%s", $"machine {Machine.Name}: {previous} -> {state} ({detail})");
+                return;
+            }
+            if (state == MachineConnectionState.Connecting && _reconnectFailureDetail is not null && previous == MachineConnectionState.Offline)
+                return;
+            if (state == MachineConnectionState.Connected)
+            {
+                if (_reconnectFailureAttempts > 1)
+                    log.Info("%s", $"machine {Machine.Name}: connected after {_reconnectFailureAttempts} failed attempts");
+                _reconnectFailureDetail = null;
+                _reconnectFailureAttempts = 0;
+            }
+            log.Info("%s", $"machine {Machine.Name}: {previous} -> {state}{(detail is null ? "" : $" ({detail})")}");
+        }
     }
 
     private void ApplySession(RemoteSessionChange change)

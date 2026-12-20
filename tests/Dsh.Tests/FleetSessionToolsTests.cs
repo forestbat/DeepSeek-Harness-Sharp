@@ -79,9 +79,9 @@ public sealed class FleetSessionToolsTests
         Assert.DoesNotContain('\n', line);
     }
 
-    /** 机器花名册不带会话数: 会话数每一步都可能变, 会让整份运行期上下文快照被反复注入。 */
+    /** 机器花名册只带稳定名字: 连接状态和会话数都会反复变化, 会让整份运行期上下文快照被反复注入。 */
     [Fact]
-    public async Task PromptRoster_OmitsSessionCounts()
+    public async Task PromptRoster_ListsMachineNamesWithoutVolatileState()
     {
         using var harness = new Harness();
         harness.Register(
@@ -92,7 +92,7 @@ public sealed class FleetSessionToolsTests
         var assembly = await harness.Prompt.Assemble(new AssembleContext());
         var roster = Assert.Single(assembly.Contexts, context => context.Name == "fleet:machines").Text;
 
-        Assert.Equal("Fleet machines (the `machine` argument of machine_*): remote (connected), down (offline)", roster);
+        Assert.Equal("Fleet machines (the `machine` argument of machine_*): remote, down", roster);
     }
 
     /** 读尾部: machine 可以写 local/self, session 可以写列表序号; 输出压平成对话而不是原始事件。 */

@@ -25,14 +25,14 @@ public sealed class Plugin(string packageName) : IDshPlugin
 
     public IDisposable Apply(Context ctx, object? config) => packageName switch
     {
-        Service => ApplyService(ctx),
-        ToolSessionQuery => ToolSessionQueryTool.Apply(ctx, config),
+        Service => ApplyService(ctx, config),
+        ToolSessionQuery => ToolSessionQueryTool.Apply(ctx),
         _ => throw new InvalidOperationException($"Unknown DSH package '{packageName}'."),
     };
 
-    private static IDisposable ApplyService(Context ctx)
+    private static IDisposable ApplyService(Context ctx, object? config)
     {
-        var service = new SessionQueryService(ctx);
+        var service = new SessionQueryService(ctx, SessionQueryConfig.Resolve(config));
         var command = SessionsCommand.Register(ctx, service);
         return new Bundle(service, command);
     }

@@ -86,7 +86,8 @@ public sealed class JavaAnalyzer(JavaOptions options)
         string path,
         int line,
         int character,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        int depth = 0)
     {
         LastError = null;
         var java = Java();
@@ -105,6 +106,7 @@ public sealed class JavaAnalyzer(JavaOptions options)
             ["file"] = Path.GetFullPath(path),
             ["line"] = Math.Max(0, line),
             ["character"] = Math.Max(0, character),
+            ["depth"] = Math.Max(0, depth),
         };
         var result = await sidecar.InvokeAsync(request, Path.GetDirectoryName(Path.GetFullPath(path)), cancellationToken)
             .ConfigureAwait(false);

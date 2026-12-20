@@ -18,6 +18,9 @@ public sealed class LoggingSetup : IDisposable
 
     public InMemoryLogProvider Memory { get; }
 
+    /** 等待当前已入队的文件日志落盘并 flush; 内存缓冲同步写入无需等待。 */
+    public Task FlushAsync() => _file?.FlushAsync() ?? Task.CompletedTask;
+
     public static LoggingSetup Create(LoggingOptions? options = null, string? logDirectory = null, bool allowConsole = false)
     {
         options ??= new LoggingOptions();

@@ -3,6 +3,7 @@ using Dsh.Gui.Services;
 using Dsh.Gui.ViewModels;
 using Dsh.Interaction;
 using Dsh.Llm;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
@@ -18,13 +19,6 @@ namespace Dsh.Tests;
 [Collection(GuiSerialCollection.CollectionName)]
 public sealed class ProjectionCacheTests
 {
-    /**
-     * 忙着的界面**可以**入缓存: 存的是到 NextSeq 为止的连续前缀, 恢复后要重放尾部,
-     * 忙闲由尾部重新算出来。以前"忙就不存"是大会话永远没有缓存的原因(一直在跑的会话
-     * 切走一次就要从 0 重放几秒)。
-     *
-     * 唯一不能放宽的是**连续**: 有缺口的投影存下去, 下次重开就是"少一段"。
-     */
     [Fact]
     public async Task Store_AcceptsABusyPrefix_AndRejectsAGappedProjection()
     {
@@ -35,15 +29,15 @@ public sealed class ProjectionCacheTests
             var busy = Snapshot(nextSeq: 8, totalEvents: 8) with { IsBusy = true };
             var compaction = Snapshot(nextSeq: 8, totalEvents: 8) with { CompactionBusy = true };
 
-            await cache.SaveAsync("local", "busy-1", busy, TestContext.Current.CancellationToken);
-            await cache.SaveAsync("local", "busy-2", compaction, TestContext.Current.CancellationToken);
+            await cache.SaveAsync("local", "busy-1", ToRequest(busy), TestContext.Current.CancellationToken);
+            await cache.SaveAsync("local", "busy-2", ToRequest(compaction), TestContext.Current.CancellationToken);
 
-            Assert.True(File.Exists(cache.PathFor("local", "busy-1")), "a busy prefix must still be cacheable");
-            Assert.True(File.Exists(cache.PathFor("local", "busy-2")));
+            Assert.True(Directory.Exists(cache.PathFor("local", "busy-1")), "a busy prefix must still be cacheable");
+            Assert.True(Directory.Exists(cache.PathFor("local", "busy-2")));
 
             var gapped = Snapshot(nextSeq: 8, totalEvents: 8) with { Contiguous = false };
-            await cache.SaveAsync("local", "gapped", gapped, TestContext.Current.CancellationToken);
-            Assert.False(File.Exists(cache.PathFor("local", "gapped")), "a projection with a hole must not be cached");
+            await cache.SaveAsync("local", "gapped", ToRequest(gapped), TestContext.Current.CancellationToken);
+            Assert.False(Directory.Exists(cache.PathFor("local", "gapped")), "a projection with a hole must not be cached");
         }
         finally
         {
@@ -60,7 +54,7 @@ public sealed class ProjectionCacheTests
         try
         {
             var cache = new ProjectionCache(root);
-            await cache.SaveAsync("local", "p-1", Snapshot(nextSeq: 5, totalEvents: 5), TestContext.Current.CancellationToken);
+            await cache.SaveAsync("local", "p-1", ToRequest(Snapshot(nextSeq: 5, totalEvents: 5)), TestContext.Current.CancellationToken);
             var loaded = cache.TryLoad("local", "p-1", logLength: 4096, totalEvents: 500);
             Assert.NotNull(loaded);
             Assert.Equal(5, loaded.NextSeq);
@@ -99,6 +93,41 @@ public sealed class ProjectionCacheTests
         Diffs = [],
     };
 
+    private static ProjectionSaveRequest ToRequest(ProjectionSnapshot snapshot)
+        => new()
+        {
+            NextSeq = snapshot.NextSeq,
+            Contiguous = snapshot.Contiguous,
+            TotalEvents = snapshot.TotalEvents,
+            LogLength = snapshot.LogLength,
+            LastEventTime = snapshot.LastEventTime,
+            LastEventType = snapshot.LastEventType,
+            BlocksEndSeq = 0,
+            Tail = new ProjectionTail
+            {
+                NextSeq = snapshot.NextSeq,
+                RenderedAny = snapshot.RenderedAny,
+                IsBusy = snapshot.IsBusy,
+                CompactionBusy = snapshot.CompactionBusy,
+                RequestHeader = snapshot.RequestHeader,
+                Messages = snapshot.Messages,
+                Trace = snapshot.Trace,
+                LastUserMessageSeqs = snapshot.LastUserMessageSeqs,
+                PendingToolCalls = snapshot.PendingToolCalls,
+                Tokens = snapshot.Tokens,
+                Deliverables = snapshot.Deliverables,
+                Diffs = snapshot.Diffs,
+                DisplayTurn = snapshot.DisplayTurn,
+                CurrentDisplayTurn = snapshot.CurrentDisplayTurn,
+                Queued = snapshot.Queued,
+            },
+            UiState = new ProjectionUiState
+            {
+                States = [.. snapshot.Messages.Select((message, index) =>
+                    new MessageUiState(index, message.IsExpanded, message.IsDiffExpanded, message.Feedback))],
+            },
+        };
+
     /** 存储层自己的规矩: 修订至少不能变小、锚点必须指同一条事件、坏文件当作没命中。 */
     [Fact]
     public async Task Store_RejectsStaleRevisionsAndCorruptFiles()
@@ -106,12 +135,12 @@ public sealed class ProjectionCacheTests
         var root = Path.Combine(Path.GetTempPath(), $"dsh-projection-cache-{Guid.NewGuid():N}");
         var cache = new ProjectionCache(root);
         var snapshot = Snapshot(nextSeq: 8, totalEvents: 8);
-        await cache.SaveAsync("local", "s-1", snapshot, TestContext.Current.CancellationToken);
+        await cache.SaveAsync("local", "s-1", ToRequest(snapshot), TestContext.Current.CancellationToken);
 
-        var path = cache.PathFor("local", "s-1");
-        Assert.True(File.Exists(path), $"cache file missing: {path}");
-        var bytes = await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken);
-        Assert.NotNull(ProjectionSnapshotCodec.Decode(bytes));
+        var directory = cache.PathFor("local", "s-1");
+        Assert.True(File.Exists(Path.Combine(directory, "manifest.json")), $"cache manifest missing: {directory}");
+        Assert.True(File.Exists(Path.Combine(directory, "tail.bin")));
+        Assert.True(File.Exists(Path.Combine(directory, "ui.bin")));
         var loaded = cache.TryLoad("local", "s-1", 4096, 8);
         Assert.NotNull(loaded);
         Assert.Equal(8, loaded.NextSeq);
@@ -126,11 +155,12 @@ public sealed class ProjectionCacheTests
         Assert.False(ProjectionCache.AnchorMatches(loaded, Anchor(6, 1700000000000, "user/message")));
 
         await File.WriteAllBytesAsync(
-            cache.PathFor("local", "s-1"), [9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9], TestContext.Current.CancellationToken);
+            Path.Combine(directory, "manifest.json"), [9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9], TestContext.Current.CancellationToken);
         Assert.Null(cache.TryLoad("local", "s-1", 4096, 8));
         Directory.Delete(root, recursive: true);
     }
 
+    /** 新请求取代旧请求: 最终落盘的是最新一份, 并发等待的调用方都能等到结果。 */
     [Fact]
     public async Task NewerSaveSupersedesConcurrentOlderSave_AndDropCancelsInFlightSave()
     {
@@ -155,18 +185,121 @@ public sealed class ProjectionCacheTests
                 Messages = [Snapshot(8, 8).Messages[0] with { Feedback = (int)MessageFeedback.Disliked }],
             };
 
-            var firstSave = cache.SaveAsync("local", "race", stale, TestContext.Current.CancellationToken);
-            var secondSave = cache.SaveAsync("local", "race", newer, TestContext.Current.CancellationToken);
+            var firstSave = cache.SaveAsync("local", "race", ToRequest(stale), TestContext.Current.CancellationToken);
+            var secondSave = cache.SaveAsync("local", "race", ToRequest(newer), TestContext.Current.CancellationToken);
             await Task.WhenAll(firstSave, secondSave);
 
             var loaded = cache.TryLoad("local", "race", 4096, 8);
             Assert.NotNull(loaded);
             Assert.Equal((int)MessageFeedback.Disliked, Assert.Single(loaded.Messages).Feedback);
 
-            var droppedSave = cache.SaveAsync("local", "drop-race", stale, TestContext.Current.CancellationToken);
+            var droppedSave = cache.SaveAsync("local", "drop-race", ToRequest(stale), TestContext.Current.CancellationToken);
             cache.Drop("local", "drop-race");
             await droppedSave;
             Assert.Null(cache.TryLoad("local", "drop-race", 4096, 8));
+        }
+        finally
+        {
+            TempTree.Delete(root);
+        }
+    }
+
+    /** 已完成回合写成块, 活跃尾部与 UI 旁车分开; 恢复时把块下标、trace 引用与界面状态拼回同一份投影。 */
+    [Fact]
+    public async Task ChunkedStore_AppendsBlocksAndRestoresTailAndUiState()
+    {
+        var root = TempTree.CreateDirectory("projection-chunks");
+        try
+        {
+            var cache = new ProjectionCache(root);
+            var ui = new ProjectionUiState { States = [new(0, true, false, 0), new(1, false, true, (int)MessageFeedback.Disliked)] };
+            var first = new ProjectionSaveRequest
+            {
+                NextSeq = 8,
+                Contiguous = true,
+                TotalEvents = 8,
+                LogLength = 4096,
+                LastEventTime = 100,
+                LastEventType = "turn/end",
+                BlocksEndSeq = 4,
+                NewBlock = new ProjectionBlock
+                {
+                    FirstSeq = 0,
+                    EndSeq = 4,
+                    Messages =
+                    [
+                        new MessageSnapshot
+                        {
+                            Role = "你", Kind = (int)MessageKind.User, Text = "first", Seq = 1, RenderSeq = 1, Detail = "",
+                            IsExpanded = true, IsStreaming = false, Feedback = 0, ToolName = "", ArgumentText = "",
+                            ResultText = "", HasResult = false, IsToolError = false, IsDiffExpanded = false, IsSubagentTool = false,
+                        },
+                    ],
+                    Trace = [new TraceSnapshot { Seq = 2, Kind = 0, Title = "第 1 轮", Detail = "", Time = "00:00:01", Message = 0 }],
+                    Diffs = [new DiffCardSnapshot("a.txt", "meta", [])],
+                    Deliverables = [],
+                },
+                Tail = new ProjectionTail
+                {
+                    NextSeq = 8, RenderedAny = true, IsBusy = true, CompactionBusy = false,
+                    Messages =
+                    [
+                        new MessageSnapshot
+                        {
+                            Role = "工具", Kind = (int)MessageKind.Tool, Text = "bash", Seq = 5, RenderSeq = 5, Detail = "",
+                            IsExpanded = false, IsStreaming = false, Feedback = 0, ToolName = "bash", ArgumentText = "{}",
+                            ResultText = "", HasResult = true, IsToolError = false, IsDiffExpanded = false, IsSubagentTool = false,
+                            Diff = 0,
+                        },
+                    ],
+                    Trace = [new TraceSnapshot { Seq = 5, Kind = 1, Title = "工具 bash", Detail = "{}", Time = "00:00:02", Message = 1 }],
+                    LastUserMessageSeqs = [1], PendingToolCalls = [], Tokens = new TokenStatsSnapshot(0, 0, 0, null, 0, ""),
+                    Deliverables = [], Diffs = [new DiffCardSnapshot("b.txt", "meta", [])],
+                },
+                UiState = ui,
+            };
+            await cache.SaveAsync("local", "chunked", first, TestContext.Current.CancellationToken);
+            var loaded = cache.TryLoad("local", "chunked", logLength: 8192, totalEvents: 8);
+            Assert.NotNull(loaded);
+            Assert.Equal(4, loaded.BlocksEndSeq);
+            Assert.Equal(["first", "bash"], loaded.Messages.Select(message => message.Text));
+            Assert.Equal([0, 1], loaded.Trace.Select(trace => trace.Message));
+            Assert.Equal(["a.txt", "b.txt"], loaded.Diffs.Select(diff => diff.Title));
+            Assert.Equal("bash", loaded.Messages[1].ToolName);
+            Assert.Equal((int)MessageFeedback.Disliked, loaded.Messages[1].Feedback);
+            Assert.False(loaded.Messages[1].IsExpanded);
+            Assert.True(loaded.Messages[1].IsDiffExpanded);
+            Assert.True(File.Exists(Path.Combine(cache.PathFor("local", "chunked"), "blocks", "0-4.bin")));
+
+            // 第二个保存把 [0, 8) 合并块送达(模拟上次落盘后又有新回合): 已知的 [0,4) 保留, 只追加剩下的 [4,8)。
+            var second = first with
+            {
+                NextSeq = 8,
+                BlocksEndSeq = 8,
+                NewBlock = new ProjectionBlock
+                {
+                    FirstSeq = 0,
+                    EndSeq = 8,
+                    Messages =
+                    [
+                        first.NewBlock!.Messages[0],
+                        first.Tail.Messages[0] with { Diff = 1 },
+                    ],
+                    Trace = first.NewBlock.Trace.Concat(first.Tail.Trace).ToArray(),
+                    Diffs = first.NewBlock.Diffs.Concat(first.Tail.Diffs).ToArray(),
+                    Deliverables = [],
+                },
+                Tail = first.Tail with { NextSeq = 8, IsBusy = false, Messages = [], Trace = [], Diffs = [] },
+            };
+            await cache.SaveAsync("local", "chunked", second, TestContext.Current.CancellationToken);
+            var merged = cache.TryLoad("local", "chunked", logLength: 8192, totalEvents: 8);
+            Assert.NotNull(merged);
+            Assert.Equal(8, merged.BlocksEndSeq);
+            Assert.Equal(["first", "bash"], merged.Messages.Select(message => message.Text));
+            Assert.Equal(["a.txt", "b.txt"], merged.Diffs.Select(diff => diff.Title));
+            var blocks = Directory.GetFiles(Path.Combine(cache.PathFor("local", "chunked"), "blocks"));
+            Assert.Contains(blocks, path => path.EndsWith("0-4.bin", StringComparison.Ordinal));
+            Assert.Contains(blocks, path => path.EndsWith("4-8.bin", StringComparison.Ordinal));
         }
         finally
         {
@@ -334,12 +467,12 @@ public sealed class ProjectionCacheTests
         await fresh.SaveProjectionAsync();
         first.Dispose();
 
-        var path = cache.PathFor(MachineSpec.LocalName, id.Value);
-        Assert.True(File.Exists(path));
+        var manifest = Path.Combine(cache.PathFor(MachineSpec.LocalName, id.Value), "manifest.json");
+        Assert.True(File.Exists(manifest));
         // 打开会话时那次保存是后台发起的, 可能晚于上面显式等待的那次落盘。不等它写静就写坏文件的话,
         // 它会用一份有效快照盖掉这堆垃圾, 于是"缓存坏了"这条根本没被验证到(实测 CI 上偶发)。
-        await SettledWriteTimeAsync(path);
-        await File.WriteAllBytesAsync(path, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], TestContext.Current.CancellationToken);
+        await SettledWriteTimeAsync(manifest);
+        await File.WriteAllBytesAsync(manifest, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], TestContext.Current.CancellationToken);
 
         var second = await environment.OpenChatAsync(id, cache);
         Assert.Null(second.CachedProjection);
@@ -352,7 +485,7 @@ public sealed class ProjectionCacheTests
     public async Task UserInterfaceStateSurvivesTheCache() => await HeadlessGui.RunAsync(async () =>
     {
         await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
-        AppendTranscript(environment.Agent.Session);
+        AppendDiffTranscript(environment.Agent.Session, 10);
         var cache = ProjectionCache.ForHome(environment.App.Home.Root);
         var id = environment.Agent.Id;
 
@@ -362,8 +495,8 @@ public sealed class ProjectionCacheTests
             var assistant = viewModel.Messages.First(message => message.Kind == MessageKind.Assistant && message.Text.Length > 0);
             assistant.Feedback = MessageFeedback.Disliked;
             var tool = viewModel.Messages.First(message => message.Kind == MessageKind.Tool);
+            Assert.True(tool.HasDiff, "precondition: replay should attach the diff card");
             tool.IsExpanded = true;
-            tool.SetDiff(new DiffCard("a.txt", "meta", [new DiffLine(DiffLineKind.Add, null, 1, "+hi")]));
             tool.IsDiffExpanded = true;
             await viewModel.SaveProjectionAsync();
         }
@@ -377,8 +510,8 @@ public sealed class ProjectionCacheTests
         var restoredTool = restored.Messages.First(message => message.Kind == MessageKind.Tool);
         Assert.True(restoredTool.IsExpanded);
         Assert.True(restoredTool.IsDiffExpanded);
-        Assert.Equal("a.txt", Assert.IsType<DiffCard>(restoredTool.Diff).Title);
         Assert.True(restoredTool.HasDiff);
+        Assert.Equal(10, Assert.IsType<DiffCard>(restoredTool.Diff).TotalLines);
     });
 
     /**
@@ -394,16 +527,17 @@ public sealed class ProjectionCacheTests
         AppendTranscript(environment.Agent.Session);
         var cache = ProjectionCache.ForHome(environment.App.Home.Root);
         var id = environment.Agent.Id;
-        var path = cache.PathFor(MachineSpec.LocalName, id.Value);
+        var directory = cache.PathFor(MachineSpec.LocalName, id.Value);
 
         var first = await environment.OpenChatAsync(id, cache);
         // 不 Dispose 这个视图模型: 它会连 Fleet 一起关掉, 而下面还要在同一个环境里重开会话。
         var fresh = new MainViewModel(environment.App, first);
         await fresh.SaveProjectionAsync();
         first.Dispose();
-        Assert.True(File.Exists(path), $"cache file missing: {path}");
-        var writtenBytes = await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken);
-        var writtenAt = await SettledWriteTimeAsync(path);
+        Assert.True(Directory.Exists(directory), $"cache directory missing: {directory}");
+        var manifest = Path.Combine(directory, "manifest.json");
+        await SettledWriteTimeAsync(manifest);
+        var fingerprint = await CacheFingerprintAsync(directory);
 
         for (var round = 1; round <= 3; round += 1)
         {
@@ -413,10 +547,21 @@ public sealed class ProjectionCacheTests
             await reopened.SaveProjectionAsync();
             again.Dispose();
             // 视图模型构造时那次保存是"发了不管"的, 等文件写静下来再断言, 免得把迟到的写入算成通过。
-            Assert.Equal(writtenAt, await SettledWriteTimeAsync(path));
-            Assert.Equal(writtenBytes, await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken));
+            await SettledWriteTimeAsync(manifest);
+            Assert.Equal(fingerprint, await CacheFingerprintAsync(directory));
         }
     });
+
+    private static async Task<IReadOnlyList<string>> CacheFingerprintAsync(string directory)
+    {
+        var lines = new List<string>();
+        foreach (var file in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories).OrderBy(path => path, StringComparer.Ordinal))
+        {
+            var bytes = await File.ReadAllBytesAsync(file, TestContext.Current.CancellationToken);
+            lines.Add($"{Path.GetRelativePath(directory, file)}|{File.GetLastWriteTimeUtc(file).Ticks}|{Convert.ToHexString(SHA256.HashData(bytes))}");
+        }
+        return lines;
+    }
 
     /**
      * 一回合跑完(实时事件带到 turn/end)就存一次投影缓存, 不必等到下次切会话才让缓存追上历史。
@@ -502,7 +647,7 @@ public sealed class ProjectionCacheTests
         await FlushSessionsAsync(environment);
         var cache = ProjectionCache.ForHome(environment.App.Home.Root);
         var id = environment.Agent.Id;
-        var path = cache.PathFor(MachineSpec.LocalName, id.Value);
+        var directory = cache.PathFor(MachineSpec.LocalName, id.Value);
 
         var first = await environment.OpenChatAsync(id, cache);
         var busy = new MainViewModel(environment.App, first);
@@ -510,7 +655,7 @@ public sealed class ProjectionCacheTests
         var expected = Dump(busy);
         await busy.SaveProjectionAsync();
         first.Dispose();
-        Assert.True(File.Exists(path), $"正在跑的会话也必须写缓存: {path}");
+        Assert.True(Directory.Exists(directory), $"正在跑的会话也必须写缓存: {directory}");
         Assert.True(cache.TryLoad(MachineSpec.LocalName, id.Value, logLength: 1 << 20, totalEvents: session.Seq)?.IsBusy,
             "忙碌标记要原样存下来(恢复后由尾部重放校正)");
 
@@ -544,13 +689,12 @@ public sealed class ProjectionCacheTests
         AppendTranscript(session);
         var cache = ProjectionCache.ForHome(environment.App.Home.Root);
         var id = environment.Agent.Id;
-        var path = cache.PathFor(MachineSpec.LocalName, id.Value);
 
         var first = await environment.OpenChatAsync(id, cache);
         var fresh = new MainViewModel(environment.App, first);
         await fresh.SaveProjectionAsync();
         first.Dispose();
-        var written = ProjectionSnapshotCodec.Decode(await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken));
+        var written = cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue, long.MaxValue);
         Assert.NotNull(written);
 
         Append(session, new TurnStartPayload(2));
@@ -568,10 +712,149 @@ public sealed class ProjectionCacheTests
         await reopened.SaveProjectionAsync();
         second.Dispose();
 
-        var rewritten = ProjectionSnapshotCodec.Decode(await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken));
+        var rewritten = cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue, long.MaxValue);
         Assert.NotNull(rewritten);
         Assert.True(rewritten.NextSeq > written.NextSeq, $"cache was not rewritten: {written.NextSeq} -> {rewritten.NextSeq}");
     });
+
+    /** 追加一个新回合只新增该回合的块; 只改界面状态时块与尾部字节保持不变, 只更新 UI 旁车与清单。 */
+    [Fact]
+    public async Task AppendingATurn_AppendsOnlyANewBlock_AndUiStateSaveLeavesBlocksUntouched() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
+        var session = environment.Agent.Session;
+        AppendTranscript(session);
+        var cache = ProjectionCache.ForHome(environment.App.Home.Root);
+        var id = environment.Agent.Id;
+        var directory = cache.PathFor(MachineSpec.LocalName, id.Value);
+        var manifest = Path.Combine(directory, "manifest.json");
+
+        var first = await environment.OpenChatAsync(id, cache);
+        var opened = new MainViewModel(environment.App, first);
+        await opened.SaveProjectionAsync();
+        first.Dispose();
+        await SettledWriteTimeAsync(manifest);
+        var firstBlocks = await BlockHashesAsync(directory);
+        Assert.Single(firstBlocks);
+
+        Append(session, new TurnStartPayload(2));
+        Append(session, new UserMessagePayload(new UserMessage
+        {
+            Id = MessageFactory.NewId(),
+            Content = [new TextBlock("第二回合")],
+        }));
+        Append(session, new AssistantMessagePayload(2, 1, new AssistantMessage
+        {
+            Id = MessageFactory.NewId(),
+            Content = [new TextBlock("收到")],
+            ModelSource = new ModelMessageSource("deepseek-official", "deepseek-v4-flash"),
+        }, new TokenUsage(10, 5, CacheReadTokens: 0)));
+        Append(session, new TurnEndPayload(2, new TurnEndReason.Completed()));
+        await FlushSessionsAsync(environment);
+
+        var second = await environment.OpenChatAsync(id, cache);
+        var reopened = new MainViewModel(environment.App, second);
+        await GuiTestEnvironment.WaitForAsync(reopened.Messages,
+            () => reopened.Messages.Any(message => message.BodyText.Contains("第二回合", StringComparison.Ordinal)),
+            () => GuiTestEnvironment.DescribeChatState(reopened));
+        await reopened.SaveProjectionAsync();
+        second.Dispose();
+        await SettledWriteTimeAsync(manifest);
+        var secondBlocks = await BlockHashesAsync(directory);
+        Assert.True(secondBlocks.Count > firstBlocks.Count, "new turn should append a block");
+        foreach (var (name, hash) in firstBlocks)
+            Assert.Equal(hash, secondBlocks[name]);
+        var loaded = cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue, long.MaxValue);
+        Assert.NotNull(loaded);
+        Assert.Contains(loaded.Messages, message => message.Text == "第二回合");
+
+        var third = await environment.OpenChatAsync(id, cache);
+        var restored = new MainViewModel(environment.App, third);
+        var assistant = restored.Messages.First(message => message.Kind == MessageKind.Assistant && message.Text.Length > 0);
+        assistant.Feedback = MessageFeedback.Liked;
+        await restored.SaveProjectionAsync();
+        third.Dispose();
+        await SettledWriteTimeAsync(manifest);
+        var afterUiSave = await BlockHashesAsync(directory);
+        Assert.Equal(secondBlocks.Count, afterUiSave.Count);
+        foreach (var (name, hash) in secondBlocks)
+            Assert.Equal(hash, afterUiSave[name]);
+    });
+
+    /** 分块缓存恢复后必须拿到完整用户消息与宿主时间线, 且能跳到任意一条消息。 */
+    [Fact]
+    public async Task ChunkedCache_KeepsFullHistory_AndJumpsToAnyMessage() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
+        var session = environment.Agent.Session;
+        for (var turn = 1; turn <= 3; turn += 1)
+            AppendUserTurn(session, turn);
+        await FlushSessionsAsync(environment);
+        var cache = ProjectionCache.ForHome(environment.App.Home.Root);
+        var id = environment.Agent.Id;
+
+        var first = await environment.OpenChatAsync(id, cache);
+        var initial = new MainViewModel(environment.App, first);
+        await GuiTestEnvironment.WaitForAsync(initial.Messages,
+            () => initial.Messages.Count(message => message.IsUser) == 3,
+            () => GuiTestEnvironment.DescribeChatState(initial));
+        await initial.SaveProjectionAsync();
+        first.Dispose();
+
+        for (var turn = 4; turn <= 5; turn += 1)
+            AppendUserTurn(session, turn);
+        await FlushSessionsAsync(environment);
+
+        var second = await environment.OpenChatAsync(id, cache);
+        Assert.NotNull(second.CachedProjection);
+        var middle = new MainViewModel(environment.App, second);
+        await GuiTestEnvironment.WaitForAsync(middle.Messages,
+            () => middle.Messages.Count(message => message.IsUser) == 5,
+            () => GuiTestEnvironment.DescribeChatState(middle));
+        await middle.SaveProjectionAsync();
+        second.Dispose();
+
+        var third = await environment.OpenChatAsync(id, cache);
+        Assert.NotNull(third.CachedProjection);
+        await using var restored = new MainViewModel(environment.App, third);
+        await GuiTestEnvironment.WaitForAsync(restored.Messages,
+            () => restored.Messages.Count(message => message.IsUser) == 5,
+            () => GuiTestEnvironment.DescribeChatState(restored));
+        Assert.Equal(
+            ["message-1", "message-2", "message-3", "message-4", "message-5"],
+            restored.Messages.Where(message => message.IsUser).Select(message => message.Text));
+        await GuiTestEnvironment.WaitForAsync(restored.TimelineEntries, () => restored.TimelineEntries.Count == 5);
+        MessageViewModel? scrolled = null;
+        restored.ScrollRequested += requested => scrolled = requested;
+        foreach (var text in new[] { "message-1", "message-3", "message-5" })
+        {
+            var target = Assert.Single(restored.Messages, message => message.IsUser && message.Text == text);
+            scrolled = null;
+            restored.JumpToMessageCommand.Execute(target);
+            Assert.Same(target, scrolled);
+        }
+    });
+
+    private static void AppendUserTurn(Session session, int turn)
+    {
+        Append(session, new TurnStartPayload(turn));
+        Append(session, new UserMessagePayload(MessageFactory.CreateUserText($"message-{turn}")));
+        Append(session, new TurnEndPayload(turn, new TurnEndReason.Completed()));
+    }
+
+    private static async Task<Dictionary<string, string>> BlockHashesAsync(string directory)
+    {
+        var blocks = Path.Combine(directory, "blocks");
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (!Directory.Exists(blocks))
+            return result;
+        foreach (var file in Directory.GetFiles(blocks))
+        {
+            var bytes = await File.ReadAllBytesAsync(file, TestContext.Current.CancellationToken);
+            result[Path.GetFileName(file)] = Convert.ToHexString(SHA256.HashData(bytes));
+        }
+        return result;
+    }
 
     /**
      * 大 diff 的正文不进缓存: 只留前 MaxStoredLines 行预览 + 来源事件序号; 展开时回头取原始事件,
@@ -584,7 +867,6 @@ public sealed class ProjectionCacheTests
         AppendDiffTranscript(environment.Agent.Session, DiffTranscriptLines);
         var cache = ProjectionCache.ForHome(environment.App.Home.Root);
         var id = environment.Agent.Id;
-        var path = cache.PathFor(MachineSpec.LocalName, id.Value);
 
         var first = await environment.OpenChatAsync(id, cache);
         var fresh = new MainViewModel(environment.App, first);
@@ -592,7 +874,7 @@ public sealed class ProjectionCacheTests
         await fresh.SaveProjectionAsync();
         first.Dispose();
 
-        var stored = ProjectionSnapshotCodec.Decode(await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken));
+        var stored = cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue, long.MaxValue);
         Assert.NotNull(stored);
         var storedCard = Assert.Single(stored.Diffs);
         Assert.Equal(DiffTranscriptLines, storedCard.LineCount);
@@ -616,117 +898,6 @@ public sealed class ProjectionCacheTests
         // 正文到手之后不再需要来源序号: 再展开一次也不必回头取。
         Assert.Null(tool.DiffSourceSeq);
     });
-
-    /**
-     * 旧缓存(改动之前写下的)里存的是完整正文, 读出来必须照原样显示, 也不能被当成预览去回头取。
-     * 旧文件与本格式只差两个成员(LineCount/DiffResultSeq), 魔数与版本一致, 所以这里按旧形态编一份写回去。
-     */
-    [Fact]
-    public async Task CacheFromBeforeThePreviewField_StillShowsTheWholeDiffBody() => await HeadlessGui.RunAsync(async () =>
-    {
-        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
-        AppendDiffTranscript(environment.Agent.Session, DiffTranscriptLines);
-        var cache = ProjectionCache.ForHome(environment.App.Home.Root);
-        var id = environment.Agent.Id;
-        var path = cache.PathFor(MachineSpec.LocalName, id.Value);
-
-        var first = await environment.OpenChatAsync(id, cache);
-        var fresh = new MainViewModel(environment.App, first);
-        await fresh.SaveProjectionAsync();
-        // 重放路径上正文是全的(缓存截断只发生在快照里), 正好用来拼一份"改动之前"的缓存。
-        var full = fresh.Messages.First(message => message.HasDiff).Diff!;
-        first.Dispose();
-
-        var current = ProjectionSnapshotCodec.Decode(await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken));
-        Assert.NotNull(current);
-        var old = current with
-        {
-            Diffs = [OldCard(full)],
-            Messages = [.. current.Messages.Select(message => message with { DiffResultSeq = null })],
-        };
-        await File.WriteAllBytesAsync(path, ProjectionSnapshotCodec.Encode(old), TestContext.Current.CancellationToken);
-
-        var second = await environment.OpenChatAsync(id, cache);
-        Assert.NotNull(second.CachedProjection);
-        await using var restored = new MainViewModel(environment.App, second);
-        var tool = restored.Messages.First(message => message.HasDiff);
-        var card = Assert.IsType<DiffCard>(tool.Diff);
-        Assert.Equal(DiffTranscriptLines, card.Lines.Count);
-        Assert.Equal(DiffTranscriptLines, card.TotalLines);
-        Assert.Null(tool.DiffSourceSeq);
-        // 没有来源序号 ⇒ 展开时不会有任何回取: 卡片对象原样留着。
-        tool.IsDiffExpanded = true;
-        await Task.Delay(50, TestContext.Current.CancellationToken);
-        Assert.Same(card, tool.Diff);
-    });
-
-    /**
-     * 体积口径的实测(不是断言, 只是把数字报出来): 取本机真实缓存文件, 按"改动前(完整 diff 正文)"与
-     * "改动后(只留前 MaxStoredLines 行)"各编码一次, 结果同时落到 artifacts/p1-cache-size/。
-     * 真实缓存不存在时只写下"没有样本" —— 不另造一份假数据充数。
-     */
-    [Fact]
-    public void RealCacheFiles_ShrinkWhenTheDiffBodyStopsBeingStored()
-    {
-        var root = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dsh", "cache", ProjectionCache.DirectoryName);
-        var report = new List<string> { $"缓存目录: {root} (存在={Directory.Exists(root)})" };
-        if (Directory.Exists(root))
-        {
-            // 缓存按机器分目录(root/<machine>/<session>.projection), 所以要递归找。
-            foreach (var file in Directory.EnumerateFiles(root, "*.projection", SearchOption.AllDirectories)
-                         .Select(path => new FileInfo(path))
-                         .OrderByDescending(file => file.Length)
-                         .Take(4))
-                report.Add(MeasureOne(file));
-        }
-        foreach (var line in report)
-            TestContext.Current.TestOutputHelper?.WriteLine(line);
-        var repo = RepositoryRoot();
-        if (repo is null)
-            return;
-        var target = Path.Combine(repo, "artifacts", "p1-cache-size");
-        Directory.CreateDirectory(target);
-        File.WriteAllLines(Path.Combine(target, "real-cache-size.txt"), report);
-    }
-
-    /** 一份真实缓存的三种体积: 磁盘上的文件、改动前(完整 diff 正文)、改动后(只留预览)。 */
-    private static string MeasureOne(FileInfo file)
-    {
-        var snapshot = ProjectionSnapshotCodec.Decode(File.ReadAllBytes(file.FullName));
-        if (snapshot is null)
-            return $"{file.Name}: 读不出来(版本不符或损坏), 跳过";
-        var capped = snapshot with
-        {
-            Diffs = [.. snapshot.Diffs.Select(card => card with
-            {
-                Lines = [.. card.Lines.Take(DiffCardSnapshot.MaxStoredLines)],
-                LineCount = card.Lines.Count,
-            })],
-        };
-        var plain = JsonSerializer.SerializeToUtf8Bytes(snapshot);
-        var diffsPlain = JsonSerializer.SerializeToUtf8Bytes(snapshot.Diffs);
-        var cappedPlain = JsonSerializer.SerializeToUtf8Bytes(capped);
-        var keptLines = capped.Diffs.Sum(card => card.Lines.Count);
-        var allLines = snapshot.Diffs.Sum(card => card.Lines.Count);
-        return $"{file.Name}: 磁盘 {file.Length} B → 改动后 {ProjectionSnapshotCodec.Encode(capped).Length} B; "
-               + $"明文 {Megabytes(plain.Length)} → {Megabytes(cappedPlain.Length)}; "
-               + $"Diffs {snapshot.Diffs.Count} 张 {Megabytes(diffsPlain.Length)}({diffsPlain.Length * 100.0 / plain.Length:F1}%) "
-               + $"{allLines} 行 → 留 {keptLines} 行";
-    }
-
-    private static string Megabytes(long bytes) => $"{bytes / 1024.0 / 1024.0:F2}MB";
-
-    /** 仓库根(报告落在 artifacts/ 下): 从测试程序集往上找带 src/Dsh.Gui 的那一级。 */
-    private static string? RepositoryRoot()
-    {
-        for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
-        {
-            if (Directory.Exists(Path.Combine(directory.FullName, "src", "Dsh.Gui")))
-                return directory.FullName;
-        }
-        return null;
-    }
 
     /** 一段带大 diff 的转录: 工具参数里是 DiffTranscriptLines 行的 unified diff, 提取出的卡片正好那么多行。 */
     private static void AppendDiffTranscript(Session session, int addedLines)
@@ -758,10 +929,6 @@ public sealed class ProjectionCacheTests
         }, new TokenUsage(10, 20, CacheReadTokens: 0)));
         Append(session, new TurnEndPayload(1, new TurnEndReason.Completed()));
     }
-
-    /** 旧格式的卡片: 正文全在, 没有 LineCount(读出来是 0 ⇒ 视为"Lines 就是全部")。 */
-    private static DiffCardSnapshot OldCard(DiffCard card)
-        => new(card.Title, card.Source, [.. card.Lines.Select(line => new DiffLineSnapshot((int)line.Kind, line.OldLine, line.NewLine, line.Text))]);
 
     private const int DiffTranscriptLines = 600;
 

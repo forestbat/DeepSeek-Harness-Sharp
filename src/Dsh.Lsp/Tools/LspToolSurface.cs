@@ -17,10 +17,10 @@ public sealed class LspToolSurface : IDisposable
     private readonly LspProviderRegistry _providers;
     private readonly IReadOnlyList<LspTool> _core;
 
-    public LspToolSurface(LspProviderRegistry providers)
+    public LspToolSurface(LspProviderRegistry providers, LspLimits? limits = null)
     {
         _providers = providers;
-        _session = new LspToolSession(providers);
+        _session = new LspToolSession(providers, limits);
         var core = new List<LspTool>
         {
             LspCapabilitiesTool.Definition(_session),
@@ -39,6 +39,7 @@ public sealed class LspToolSurface : IDisposable
         if (RustToolchain.Available())
             core.AddRange(RustToolchain.Create(_session));
         _core = core;
+        _session.ToolNames = () => [.. _core.Select(tool => tool.Name), .. _providers.LanguageTools.Select(tool => tool.Name)];
     }
 
     public IReadOnlyList<LspTool> Tools => [.. _core, .. _providers.LanguageTools];

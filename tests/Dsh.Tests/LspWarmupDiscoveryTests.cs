@@ -88,6 +88,31 @@ public sealed class LspWarmupDiscoveryTests
         }
     }
 
+    /** 批量诊断扫目录时只要认得出的源文件, 顺序稳定, 产物与依赖目录不算。 */
+    [Fact]
+    public void SourceFiles_ListsRecognisedSourcesInAStableOrder()
+    {
+        var root = TempTree.CreateDirectory("lsp-warmup");
+        try
+        {
+            Write(root, "b/tool.py", "print(1)");
+            Write(root, "a/Program.cs", "class Program { }");
+            Write(root, "a/bin/Generated.cs", "class Generated { }");
+            Write(root, "node_modules/pkg/index.ts", "export const x = 1;");
+            Write(root, "README.txt", "not a source file");
+
+            var files = LspLanguageDiscovery.SourceFiles(root);
+
+            Assert.Equal(
+                [Path.Combine(root, "a", "Program.cs"), Path.Combine(root, "b", "tool.py")],
+                files);
+        }
+        finally
+        {
+            TempTree.Delete(root);
+        }
+    }
+
     private static void Write(string root, string relative, string text)
     {
         var path = Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));

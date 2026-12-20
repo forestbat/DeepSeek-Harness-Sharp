@@ -73,8 +73,7 @@ public sealed class GuiQueuedUserMessageTests
             await fresh.SaveProjectionAsync();
             first.Dispose();
 
-            var stored = ProjectionSnapshotCodec.Decode(
-                await File.ReadAllBytesAsync(cache.PathFor(MachineSpec.LocalName, id.Value), TestContext.Current.CancellationToken));
+            var stored = cache.TryLoad(MachineSpec.LocalName, id.Value, long.MaxValue, long.MaxValue);
             Assert.NotNull(stored);
             var entry = Assert.Single(stored.Queued);
             Assert.Equal(InboxTargets.NextTurn, entry.Target);

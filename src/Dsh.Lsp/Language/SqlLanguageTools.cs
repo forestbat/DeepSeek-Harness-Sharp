@@ -49,7 +49,6 @@ public sealed class SqlLanguageTools : ILanguageToolProvider
                 new JsonObject
                 {
                     ["path"] = LspToolSupport.PathParameter(),
-                    ["root"] = LspToolSupport.RootParameter(),
                 },
                 "path"),
             Execute = ExecuteAsync,
@@ -323,13 +322,9 @@ public sealed class SqlLanguageTools : ILanguageToolProvider
             ["range"] = Range(document, token.Offset, token.Offset + token.Value.Length),
         };
 
-    /** token 记的是字节偏移, 输出统一换回 LSP 的行列。 */
+    /** token 记的是字节偏移, 输出统一换回 1-based 的行列。 */
     private static JsonObject Range(Dsh.Lsp.Client.LspDocument document, int start, int end)
-        => new()
-        {
-            ["start"] = LspToolSupport.Range(new LspRange(SourceColumns.At(document, start), SourceColumns.At(document, end)))["start"]!.DeepClone(),
-            ["end"] = LspToolSupport.Range(new LspRange(SourceColumns.At(document, start), SourceColumns.At(document, end)))["end"]!.DeepClone(),
-        };
+        => LspToolSupport.Range(new LspRange(SourceColumns.At(document, start), SourceColumns.At(document, end)));
 
     private static bool IsNumber(string value)
         => value.Length > 0 && value.All(character => char.IsDigit(character) || character == '.');

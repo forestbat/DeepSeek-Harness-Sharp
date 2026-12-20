@@ -1,8 +1,4 @@
-using System.Buffers.Binary;
-using System.Text.Json;
-using System.Text.Json.Serialization;
 using Dsh.Interaction;
-using Dsh.Persistence;
 
 namespace Dsh.Gui.Services;
 
@@ -22,12 +18,15 @@ public sealed record ProjectionSnapshot
      * 只**加**字段(带默认值、读出来是"没设过")不用 +1: 旧文件仍能还原出与当时一致的界面,
      * diff 预览那组字段(LineCount/DiffResultSeq)就是这种加法。
      */
-    public const int CurrentFormatVersion = 3;
+    public const int CurrentFormatVersion = 4;
 
     public required int FormatVersion { get; init; }
 
     /** 已投影到的下一条序号(= 最后一条事件的序号 + 1); 恢复之后从这里接着增量。 */
     public required long NextSeq { get; init; }
+
+    /** 已完成回合块覆盖到的下一条序号; `[BlocksEndSeq, NextSeq)` 放在活跃尾部快照里。 */
+    public long BlocksEndSeq { get; init; }
 
     /**
      * 这份投影覆盖的 [0, NextSeq) **没有缺口**。
@@ -222,50 +221,3 @@ public sealed record TokenStatsSnapshot(
     int? ContextWindow,
     double LastInputTokens,
     string Rounds);
-
-/** 投影缓存的落盘格式: 头 + zstd 压缩的 JSON。头里的修订让"不匹配"在解压之前就被判掉。 */
-public static class ProjectionSnapshotCodec
-{
-    private static readonly byte[] Magic = "DSHPROJ1"u8.ToArray();
-
-    private const int HeaderBytes = 8 + sizeof(int) + sizeof(long);
-
-    // 不能省略默认值: 这些成员是 required(false/0/空串也算值), 省掉就反序列化不回来。
-    private static readonly JsonSerializerOptions Options = new()
-    {
-        Converters = { new JsonStringEnumConverter() },
-    };
-
-    public static byte[] Encode(ProjectionSnapshot snapshot)
-    {
-        var payload = ZstdFrames.CompressFrame(JsonSerializer.SerializeToUtf8Bytes(snapshot, Options));
-        var header = new byte[HeaderBytes];
-        Magic.CopyTo(header, 0);
-        BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(Magic.Length), ProjectionSnapshot.CurrentFormatVersion);
-        BinaryPrimitives.WriteInt64LittleEndian(
-            header.AsSpan(Magic.Length + sizeof(int)), DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-        return [.. header, .. payload];
-    }
-
-    /** 解码: 只要魔数/版本/压缩帧任一不对就返回 null(缓存是"可以没有"的东西, 坏了就当没写)。 */
-    public static ProjectionSnapshot? Decode(byte[] bytes)
-    {
-        if (bytes.Length <= HeaderBytes)
-            return null;
-        if (!bytes.AsSpan(0, Magic.Length).SequenceEqual(Magic))
-            return null;
-        var version = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(Magic.Length));
-        if (version != ProjectionSnapshot.CurrentFormatVersion)
-            return null;
-        try
-        {
-            var json = ZstdFrames.DecompressFrame(bytes, HeaderBytes, bytes.Length - HeaderBytes, HeaderBytes);
-            var snapshot = JsonSerializer.Deserialize<ProjectionSnapshot>(json, Options);
-            return snapshot?.FormatVersion == ProjectionSnapshot.CurrentFormatVersion ? snapshot : null;
-        }
-        catch (Exception error) when (error is JsonException or FormatException or IOException)
-        {
-            return null;
-        }
-    }
-}

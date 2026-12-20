@@ -156,7 +156,7 @@ public sealed partial class DatabaseSessionPersistence
     /** 条数没变也要把 jsonl 的头帧同步过来: 改名只重写头帧, 条数一条都不加。 */
     private bool UpdateHeaderIfChanged(LogRow row, byte[] headerFrame)
     {
-        if (ReadHeaderFrame(row.Header.Id) is { } stored && stored.AsSpan().SequenceEqual(headerFrame))
+        if (row.HeaderFrame.AsSpan().SequenceEqual(headerFrame))
             return false;
         UpdateHeaderFrame(row.Header.Id, headerFrame);
         return true;

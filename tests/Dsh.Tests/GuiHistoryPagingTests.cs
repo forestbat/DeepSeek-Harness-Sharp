@@ -124,7 +124,7 @@ public sealed class GuiHistoryPagingTests
             Assert.Contains($"#{chat.Events.Count}", chat.HistoryIncomplete!, StringComparison.Ordinal);
             // 少一条就不写缓存: 这次投影不覆盖日志末尾。
             Assert.False(
-                File.Exists(cache.PathFor(MachineSpec.LocalName, id)),
+                Directory.Exists(cache.PathFor(MachineSpec.LocalName, id)),
                 "an incomplete projection must not be cached");
 
             // 界面照常打开, 并把"少了哪一段"说出来(不说的话用户会以为会话本来就这么短)。
@@ -194,10 +194,10 @@ public sealed class GuiHistoryPagingTests
             Assert.Equal(
                 Enumerable.Range((int)cached.NextSeq, (int)(session.Seq - cached.NextSeq)).Select(index => (long)index),
                 second.Events.Select(sessionEvent => sessionEvent.Seq));
-            // 快照请求只剩表头与锚点两条单条探针: 增量本身走日志字节, 没有被物化成事件传回来。
+            // 表头与锚点合并为一条单条探针: 增量本身走日志字节, 没有被物化成事件传回来。
             Assert.All(probe.MaxEventsPerRequest, maxEvents => Assert.Equal(1, maxEvents));
-            Assert.Equal(2, probe.Requests);
-            Assert.Equal(2, probe.EventsReturned);
+            Assert.Equal(1, probe.Requests);
+            Assert.Equal(1, probe.EventsReturned);
         }
         finally
         {
@@ -222,19 +222,19 @@ public sealed class GuiHistoryPagingTests
             var cache = new ProjectionCache(root);
             // 到 477,300 为止是连续的: 可以存, 也可以读(剩下的 409,772 条由调用方补)。
             var prefix = Snapshot(nextSeq: 477_300, totalEvents: 477_300);
-            await cache.SaveAsync("local", "s-1", prefix, Ct);
-            Assert.True(File.Exists(cache.PathFor("local", "s-1")), "a contiguous prefix must be written");
+            await cache.SaveAsync("local", "s-1", ToRequest(prefix), Ct);
+            Assert.True(Directory.Exists(cache.PathFor("local", "s-1")), "a contiguous prefix must be written");
             var loaded = cache.TryLoad("local", "s-1", logLength: 100, totalEvents: 887_072);
             Assert.NotNull(loaded);
             Assert.Equal(477_300, loaded.NextSeq);
 
             // 有缺口的那一份(哪怕条数与日志对得上)既不写也不读。
             var gapped = Snapshot(nextSeq: 477_300, totalEvents: 887_072) with { Contiguous = false };
-            await cache.SaveAsync("local", "s-2", gapped, Ct);
-            Assert.False(File.Exists(cache.PathFor("local", "s-2")), "a gapped projection must not be written");
-            var path = cache.PathFor("local", "s-3");
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            await File.WriteAllBytesAsync(path, ProjectionSnapshotCodec.Encode(gapped), Ct);
+            await cache.SaveAsync("local", "s-2", ToRequest(gapped), Ct);
+            Assert.False(Directory.Exists(cache.PathFor("local", "s-2")), "a gapped projection must not be written");
+            var manifest = Path.Combine(cache.PathFor("local", "s-3"), "manifest.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(manifest)!);
+            await File.WriteAllTextAsync(manifest, "{\"formatVersion\":1,\"nextSeq\":477300,\"contiguous\":false}", Ct);
             Assert.Null(cache.TryLoad("local", "s-3", logLength: 100, totalEvents: 887_072));
         }
         finally
@@ -354,6 +354,41 @@ public sealed class GuiHistoryPagingTests
         Deliverables = [],
         Diffs = [],
     };
+
+    private static ProjectionSaveRequest ToRequest(ProjectionSnapshot snapshot)
+        => new()
+        {
+            NextSeq = snapshot.NextSeq,
+            Contiguous = snapshot.Contiguous,
+            TotalEvents = snapshot.TotalEvents,
+            LogLength = snapshot.LogLength,
+            LastEventTime = snapshot.LastEventTime,
+            LastEventType = snapshot.LastEventType,
+            BlocksEndSeq = 0,
+            Tail = new ProjectionTail
+            {
+                NextSeq = snapshot.NextSeq,
+                RenderedAny = snapshot.RenderedAny,
+                IsBusy = snapshot.IsBusy,
+                CompactionBusy = snapshot.CompactionBusy,
+                RequestHeader = snapshot.RequestHeader,
+                Messages = snapshot.Messages,
+                Trace = snapshot.Trace,
+                LastUserMessageSeqs = snapshot.LastUserMessageSeqs,
+                PendingToolCalls = snapshot.PendingToolCalls,
+                Tokens = snapshot.Tokens,
+                Deliverables = snapshot.Deliverables,
+                Diffs = snapshot.Diffs,
+                DisplayTurn = snapshot.DisplayTurn,
+                CurrentDisplayTurn = snapshot.CurrentDisplayTurn,
+                Queued = snapshot.Queued,
+            },
+            UiState = new ProjectionUiState
+            {
+                States = [.. snapshot.Messages.Select((message, index) =>
+                    new MessageUiState(index, message.IsExpanded, message.IsDiffExpanded, message.Feedback))],
+            },
+        };
 
     private static ProjectionCache NewCache()
         => new(Path.Combine(Path.GetTempPath(), $"dsh-paging-cache-{Guid.NewGuid():N}"));
