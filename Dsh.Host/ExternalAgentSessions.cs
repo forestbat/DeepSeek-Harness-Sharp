@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using Dsh.AgentAdapters;
+using Dsh.Core;
 using Dsh.GitInspect;
 using Dsh.RemoteHost;
 using Dsh.Runtime;
@@ -89,7 +90,7 @@ internal sealed class ExternalAgentSessions : IAsyncDisposable
             : await StartTerminalAsync(registration, launch, request.Columns, request.Rows, cancellationToken).ConfigureAwait(false);
     }
 
-    public void Prompt(string sessionId, string text) => Live(sessionId).Prompt(text);
+    public void Prompt(string sessionId, string text, MessageAttribution? attribution = null) => Live(sessionId).Prompt(text, attribution);
 
     public Task CancelAsync(string sessionId, CancellationToken cancellationToken) => Live(sessionId).CancelAsync(cancellationToken);
 

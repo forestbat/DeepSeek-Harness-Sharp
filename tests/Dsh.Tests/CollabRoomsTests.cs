@@ -966,4 +966,38 @@ public sealed class CollabRoomsTests
         Assert.NotNull(recovered);
         Assert.Empty(recovered.ListRoomsFor(owner.Id));
     }
+
+    [Fact(Timeout = 30000)]
+    public async Task RoomCreateTool_ForwardsAllFourRoomPolicyFlagsExplicitly()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var home = new TempHome();
+        var ctx = home.CreateContext();
+        _ = new SessionStore(ctx);
+        _ = new SystemPrompt(ctx, new SystemPromptConfig());
+        var tools = new ToolRuntime(ctx);
+        var agents = new AgentRegistry(ctx);
+        _ = new AgentLoop(ctx);
+        using var rooms = new CollaborationRoomService(ctx, collabDirectory: Path.Combine(home.Root, "collab"));
+        using var reg = CollabTools.Apply(ctx, rooms);
+        var ownerSession = await agents.Create(new CreateAgentOptions(SessionId.Create("policy-owner-session")), ct);
+        using var ownerDisposal = ownerSession.Dispose;
+
+        var toolResult = Assert.IsType<ToolExecutionResult.Success>(await tools.Execute(new ToolExecutionInput
+        {
+            CallId = ToolCallId.Create("c-room-create-flags"),
+            Name = CollabTools.RoomCreateTool,
+            Arguments = JsonDocument.Parse("""{"name":"explicit-policy-room","allow_collaborator_prompts":false,"allow_collaborator_approvals":true,"allow_observer_read":false,"require_explicit_agent_mention":false}""").RootElement,
+            Agent = ownerSession.Agent,
+            Signal = ct,
+        }));
+        var roomId = RoomId.Create(toolResult.Value.GetProperty("roomId").GetString()!);
+        var created = rooms.GetRoom(roomId);
+
+        Assert.NotNull(created);
+        Assert.False(created.Policy.AllowCollaboratorPrompts);
+        Assert.True(created.Policy.AllowCollaboratorApprovals);
+        Assert.False(created.Policy.AllowObserverRead);
+        Assert.False(created.Policy.RequireExplicitAgentMention);
+    }
 }

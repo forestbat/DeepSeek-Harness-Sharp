@@ -107,6 +107,12 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
     public CollaborationRoom? GetRoom(RoomId roomId)
         => ReadRoomsState(() => _rooms.TryGetValue(roomId, out var state) ? state.Room : null);
 
+    public IReadOnlyList<CollaborationRoom> ListAll()
+        => ReadRoomsState(() => _rooms.Values
+            .Select(entry => entry.Room)
+            .OrderBy(room => room.CreatedAt)
+            .ToList());
+
     public IReadOnlyList<CollaborationRoom> ListRoomsFor(string principalId)
     {
         if (string.IsNullOrWhiteSpace(principalId))
@@ -885,6 +891,16 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         }
     }
 
+    public RoomRole? ResolveRole(RoomId roomId, string principalId)
+    {
+        if (string.IsNullOrWhiteSpace(principalId))
+            return null;
+        var authority = ResolveAuthority();
+        return ReadRoomsState(() => _rooms.TryGetValue(roomId, out var state)
+            ? ResolveRoleLocked(state.Room, principalId, authority)
+            : null);
+    }
+
     private RoomRole? ResolveRoleLocked(CollaborationRoom room, string principalId, IHostShareRoomSpaceAuthority? authority)
     {
         if (string.Equals(room.OwnerPrincipalId, principalId, StringComparison.Ordinal))
@@ -911,12 +927,13 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
 
     private static bool CanPerformRoomAction(RoomRole role, RoomPolicy policy, string action) => role switch
     {
-        RoomRole.Owner => action is RoomActions.Read or RoomActions.Post or RoomActions.PromptAgent or RoomActions.ManageMembers,
-        RoomRole.Approver => action is RoomActions.Read or RoomActions.Post or RoomActions.PromptAgent,
+        RoomRole.Owner => action is RoomActions.Read or RoomActions.Post or RoomActions.PromptAgent or RoomActions.Approve or RoomActions.ManageMembers,
+        RoomRole.Approver => action is RoomActions.Read or RoomActions.Post or RoomActions.PromptAgent or RoomActions.Approve,
         RoomRole.Collaborator => action switch
         {
             RoomActions.Read or RoomActions.Post => true,
             RoomActions.PromptAgent => policy.AllowCollaboratorPrompts,
+            RoomActions.Approve => policy.AllowCollaboratorApprovals,
             _ => false,
         },
         RoomRole.Observer => action == RoomActions.Read && policy.AllowObserverRead,
@@ -1045,6 +1062,7 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
         {
             RoomActions.ManageMembers => $"Principal '{principalId}' is not permitted to manage members in room '{room.Id.Value}'. Only room owner '{room.OwnerPrincipalId}' can manage members{spaceHint}.",
             RoomActions.PromptAgent => $"Principal '{principalId}' is not permitted to prompt agents in room '{room.Id.Value}'. Grant Approver/Collaborator role (with AllowCollaboratorPrompts) or HostShare Agent capability{spaceHint}.",
+            RoomActions.Approve => $"Principal '{principalId}' is not permitted to approve requests in room '{room.Id.Value}'. Grant Approver role (or Collaborator role with AllowCollaboratorApprovals){spaceHint}.",
             _ => $"Principal '{principalId}' is not permitted to perform '{action}' in room '{room.Id.Value}'. Request access from room owner '{room.OwnerPrincipalId}'{spaceHint}.",
         };
         throw new UnauthorizedAccessException(message);

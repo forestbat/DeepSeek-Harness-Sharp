@@ -1,3 +1,4 @@
+using Dsh.Core;
 using Dsh.GitInspect;
 using Dsh.RemoteHost;
 
@@ -173,4 +174,25 @@ public interface IWorkspaceHost
 
     /** 子代理树的变化; 老宿主没有这条推送时该流一直空着, 调用方自己退化到定时看护。 */
     IAsyncEnumerable<RemoteSubagentChange> SubagentChangesAsync(CancellationToken cancellationToken = default);
+}
+
+/** Optional 0.5.0 agent mesh capability (agents, rooms, channels). */
+public interface IWorkspaceMesh
+{
+    Task<IReadOnlyList<AgentProfile>> ListAgentsAsync(CancellationToken cancellationToken = default);
+    Task<AgentProfile> CreateAgentAsync(AgentProfileRegistration request, CancellationToken cancellationToken = default);
+    Task<AgentProfile> WakeAgentAsync(string agentId, CancellationToken cancellationToken = default);
+    Task<bool> SuspendAgentAsync(string agentId, CancellationToken cancellationToken = default);
+    Task<AgentDeliveryResult> SendToAgentAsync(RemoteMeshSendRequest request, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<CollaborationRoom>> ListRoomsAsync(CancellationToken cancellationToken = default);
+    Task<CollaborationRoom> CreateRoomAsync(string name, RoomPolicy? policy = null, string? spaceId = null, CancellationToken cancellationToken = default);
+    Task<CollaborationRoom> AddAgentToRoomAsync(string roomId, string agentId, string? displayName = null, CancellationToken cancellationToken = default);
+    Task<CollaborationRoom> SetRoomParticipantRoleAsync(string roomId, string principalId, RoomRole role, string? displayName = null, CancellationToken cancellationToken = default);
+    Task<RemoteRoomParticipantRemoval> RemoveRoomParticipantAsync(string roomId, string principalId, CancellationToken cancellationToken = default);
+    Task<RoomMessage> PostRoomMessageAsync(string roomId, string body, string? targetAgentId = null, string? replyToMessageId = null, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<RoomMessage>> ReadRoomMessagesAsync(string roomId, long afterSeq = 0, int limit = 100, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<ChannelBinding>> ListChannelsAsync(CancellationToken cancellationToken = default);
+    Task<ChannelBinding> BindChannelAsync(ChannelBinding binding, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<AutomationTriggerRule>> ListTriggersAsync(CancellationToken cancellationToken = default);
+    IAsyncEnumerable<RemoteMeshChange> MeshChangesAsync(CancellationToken cancellationToken = default);
 }

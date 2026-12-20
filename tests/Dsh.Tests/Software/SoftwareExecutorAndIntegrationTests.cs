@@ -744,8 +744,8 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
 
         public Task<RemoteSessionSummary> StartAgentAsync(RemoteAgentStartRequest request, CancellationToken cancellationToken)
             => inner.Agent!.StartAgentAsync(request, cancellationToken);
-        public Task PromptAgentAsync(string sessionId, string text, CancellationToken cancellationToken)
-            => inner.Agent!.PromptAgentAsync(sessionId, text, cancellationToken);
+        public Task PromptAgentAsync(string sessionId, string text, MessageAttribution? attribution, CancellationToken cancellationToken)
+            => inner.Agent!.PromptAgentAsync(sessionId, text, attribution, cancellationToken);
         public Task CancelAgentAsync(string sessionId, CancellationToken cancellationToken)
             => inner.Agent!.CancelAgentAsync(sessionId, cancellationToken);
         public Task StopAgentAsync(string sessionId, CancellationToken cancellationToken)

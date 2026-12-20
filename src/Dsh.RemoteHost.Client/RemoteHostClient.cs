@@ -47,6 +47,7 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
         Software = new RemoteSoftwareClient(this, _channel.AttachGenerated<ISoftwareRpc>());
         Editor = new RemoteEditorClient(this, _channel);
         Share = _channel.AttachGenerated<IHostShareRpc>();
+        Mesh = new RemoteMeshClient(this, _channel.AttachGenerated<IMeshRpc>());
         _ = ObserveClosedAsync(_channel.Completion);
     }
 
@@ -62,9 +63,17 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
     public RemoteSoftwareClient Software { get; }
     public RemoteEditorClient Editor { get; }
     public IHostShareRpc Share { get; }
+    public RemoteMeshClient Mesh { get; }
     IWorkspaceAgents IWorkspaceHost.Agent => Agent;
     public T? GetCapability<T>() where T : class
     {
+        if (typeof(T) == typeof(IWorkspaceMesh) || typeof(T) == typeof(RemoteMeshClient))
+        {
+            var hasMesh = Supports(MeshProtocol.CapabilityMesh)
+                || Supports(MeshProtocol.CapabilityRooms)
+                || Supports(MeshProtocol.CapabilityChannels);
+            return hasMesh ? Mesh as T : null;
+        }
         if (typeof(T) == typeof(IWorkspaceRepair))
             return Supports(RepairProtocol.Capability) ? new RemoteRepairClient(_channel.AttachGenerated<IRepairRpc>()) as T : null;
         if (typeof(T) == typeof(IWorkspacePanes))
@@ -73,6 +82,7 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
             return this as T;
         return Supports(EditorProtocol.Capability) ? Editor as T : null;
     }
+
     Task<RemoteSessionSnapshot> IWorkspaceSessionHistory.GetTailAsync(string sessionId, int tailCount, int maxBytes, CancellationToken cancellationToken)
         => GetSessionSnapshotAsync(sessionId, tailCount, maxBytes, cancellationToken);
     IWorkspaceFiles IWorkspaceHost.Files => Files;
@@ -134,8 +144,9 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
             target.Client = client;
             // 对端只 accept 不回包时, StreamJsonRpc 的取消不一定会结束挂起的握手; 在这里显式封顶,
 // 让每个调用方传进来的 token 都真正有效(否则本地/SSH 客户端会永久卡住)。
-            var hello = await client._rpc.HelloAsync(new HostHelloRequest(token, HostProtocol.Version, clientName, shareAuth), cancellationToken)
-                .WaitAsync(cancellationToken).ConfigureAwait(false);
+            var hello = await client._rpc.HelloAsync(
+                new HostHelloRequest(token, HostProtocol.Version, clientName, shareAuth),
+                cancellationToken).WaitAsync(cancellationToken).ConfigureAwait(false);
             if (!hello.Ok)
             {
                 if (hello.ProtocolVersion != HostProtocol.Version)
@@ -524,6 +535,9 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
     public Task SoftwareEventAsync(RemoteSoftwareEvent frame, CancellationToken cancellationToken = default)
         => Software.OnEventAsync(frame);
 
+    public Task MeshChangedAsync(RemoteMeshChange change, CancellationToken cancellationToken = default)
+        => Mesh.OnChangedAsync(change);
+
     /** 反向调用: host 请本端打开/取消编辑器。 */
     public Task<EditorResult> ClientOpenAsync(RemoteEditorOpen request, CancellationToken cancellationToken = default)
         => Editor.ClientOpenAsync(request, cancellationToken);
@@ -556,6 +570,7 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
         };
         _pty.OnClosed(failure);
         _notifications.OnClosed(failure);
+        Mesh.OnClosed(failure);
         _ = Editor.DisposeAsync();
         foreach (var stream in _eventStreams.Values)
             stream.Writer.TryComplete(failure);
@@ -615,6 +630,9 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
 
         public async Task SoftwareEventAsync(RemoteSoftwareEvent frame, CancellationToken cancellationToken = default)
             => await (await OwnerAsync().ConfigureAwait(false)).SoftwareEventAsync(frame, cancellationToken).ConfigureAwait(false);
+
+        public async Task MeshChangedAsync(RemoteMeshChange change, CancellationToken cancellationToken = default)
+            => await (await OwnerAsync().ConfigureAwait(false)).MeshChangedAsync(change, cancellationToken).ConfigureAwait(false);
 
         /** client.ide.* 两条反向方法按线协议名登记。 */
         public (string Method, Delegate Handler)[] Methods() =>

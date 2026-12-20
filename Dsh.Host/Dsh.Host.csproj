@@ -32,6 +32,10 @@
                       ReferenceOutputAssembly="false" PrivateAssets="all" />
   </ItemGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Dsh.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Compile Remove="HarnessRemoteModelsBackend.cs" />
   </ItemGroup>
 
