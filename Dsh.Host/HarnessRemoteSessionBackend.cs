@@ -244,10 +244,18 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
     }
 
     public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken)
+        => SendMessageAsync(sessionId, text, images, attribution: null, cancellationToken);
+
+    public Task SendMessageAsync(
+        string sessionId,
+        string text,
+        IReadOnlyList<RemoteImageBlock> images,
+        MessageAttribution? attribution,
+        CancellationToken cancellationToken)
     {
         if (agents.IsAcp(sessionId))
         {
-            agents.Prompt(sessionId, text);
+            agents.Prompt(sessionId, text, attribution);
             return Task.CompletedTask;
         }
         var content = new List<ContentBlock>();
@@ -258,7 +266,14 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
             foreach (var image in images)
                 content.Add(new ImageBlock(store.Put(Convert.FromBase64String(image.Base64), image.MediaType, image.Width, image.Height, image.Name)));
         }
-        runtime.Require(sessionId).Followup(MessageFactory.CreateUserMessage(content));
+        var source = attribution is not null
+            ? AgentEnvelopeFactory.CreateRemoteRoomPromptSource()
+            : null;
+        var userMessage = MessageFactory.CreateUserMessage(content, source);
+        var agent = runtime.Require(sessionId);
+        if (attribution is not null && agent is AgentLoopAgent loopAgent)
+            loopAgent.SetMessageAttribution(userMessage.Id, attribution);
+        agent.Followup(userMessage);
         return Task.CompletedTask;
     }
 

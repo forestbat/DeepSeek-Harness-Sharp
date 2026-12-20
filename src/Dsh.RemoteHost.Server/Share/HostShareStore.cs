@@ -25,6 +25,9 @@ public sealed class HostShareStore
     private readonly Dictionary<string, HostShareInvitation> _invitations = new(StringComparer.Ordinal);
     private readonly Dictionary<string, HostSharePeer> _peers = new(StringComparer.Ordinal);
 
+    /** Raised after any space creation, membership update, or peer revocation outside the store lock. */
+    public event Action<string>? SpaceChanged;
+
     private HostShareStore(string? statePath, HostShareStateSnapshot? snapshot)
     {
         _statePath = statePath;
@@ -68,6 +71,7 @@ public sealed class HostShareStore
         var spaceId = $"sp-{Guid.NewGuid():N}"[..19];
         var space = HostShareSpaceSigner.SignSpace(owner, spaceId, name.Trim(), 1, HostShareSpaceSigner.InitialPrevChainHash, [new HostShareMember(owner.NodeId, HostShareCapabilities.All, [])]);
         lock (_gate) { _spaces[spaceId] = space; PersistLocked(); }
+        SpaceChanged?.Invoke(spaceId);
         return space;
     }
 
@@ -99,6 +103,7 @@ public sealed class HostShareStore
         if (HostShareIdentity.TryDecodeNodeId(peerNodeId) is null) throw new ArgumentException("Peer NodeId is invalid.", nameof(peerNodeId));
         if (string.Equals(peerNodeId, owner.NodeId, StringComparison.Ordinal)) throw new InvalidOperationException("Space owner cannot redeem its own invite.");
         var now = nowUtc ?? DateTimeOffset.UtcNow;
+        HostShareSpace updated;
         lock (_gate)
         {
             PruneExpiredInvitations(now);
@@ -112,12 +117,13 @@ public sealed class HostShareStore
 
             var member = new HostShareMember(peerNodeId, inv.Capabilities, inv.ExposedRoots, inv.MemberExpiresAtUtc);
             var members = space.Members.Where(m => !string.Equals(m.NodeId, peerNodeId, StringComparison.Ordinal)).Append(member).ToList();
-            var updated = HostShareSpaceSigner.SignSpace(owner, space.SpaceId, space.Name, space.Generation + 1, space.ChainHash, members);
+            updated = HostShareSpaceSigner.SignSpace(owner, space.SpaceId, space.Name, space.Generation + 1, space.ChainHash, members);
             _spaces[spaceId] = updated;
             UpsertPeerLocked(peerNodeId, displayName, spaceId, inv.Capabilities, inv.MemberExpiresAtUtc, now);
             PersistLocked();
-            return updated;
         }
+        SpaceChanged?.Invoke(spaceId);
+        return updated;
     }
 
     public void AcceptJoinedSpace(HostShareSpace space, string expectedOwnerNodeId, string localNodeId, string? ownerDisplayName = null, DateTimeOffset? nowUtc = null)
@@ -136,12 +142,14 @@ public sealed class HostShareStore
             UpsertPeerLocked(space.OwnerNodeId, ownerDisplayName, space.SpaceId, HostShareCapabilities.All, null, now);
             PersistLocked();
         }
+        SpaceChanged?.Invoke(space.SpaceId);
     }
 
     public SpaceSyncOutcome ApplySpaceSync(HostShareSpace incoming, string senderNodeId, DateTimeOffset? nowUtc = null)
     {
         if (HostShareIdentity.TryDecodeNodeId(senderNodeId) is null) return SpaceSyncOutcome.Rejected("Invalid sender NodeId.");
         var now = nowUtc ?? DateTimeOffset.UtcNow;
+        string[] removedPeers;
         lock (_gate)
         {
             if (!_spaces.TryGetValue(incoming.SpaceId, out var existing)) return SpaceSyncOutcome.Rejected($"Rejected space sync from unknown peer or unauthorized space {incoming.SpaceId}.");
@@ -153,32 +161,35 @@ public sealed class HostShareStore
             if (!string.Equals(incoming.PrevChainHash, existing.ChainHash, StringComparison.Ordinal)) return SpaceSyncOutcome.Rejected("Space PrevChainHash does not match current ChainHash.");
 
             var incomingIds = incoming.Members.Select(m => m.NodeId).ToHashSet(StringComparer.Ordinal);
-            var removedPeers = existing.Members.Select(m => m.NodeId).Where(id => !incomingIds.Contains(id)).ToArray();
+            removedPeers = existing.Members.Select(m => m.NodeId).Where(id => !incomingIds.Contains(id)).ToArray();
             _spaces[incoming.SpaceId] = incoming;
             foreach (var member in incoming.Members) if (_peers.ContainsKey(member.NodeId)) UpsertPeerLocked(member.NodeId, null, incoming.SpaceId, member.Capabilities, member.ExpiresAtUtc, now);
             foreach (var removed in removedPeers) DetachPeerFromSpaceLocked(removed, incoming.SpaceId);
             PersistLocked();
-            return SpaceSyncOutcome.Applied(removedPeers);
         }
+        SpaceChanged?.Invoke(incoming.SpaceId);
+        return SpaceSyncOutcome.Applied(removedPeers);
     }
 
     public (HostShareSpace? Space, bool Removed) RevokePeer(HostShareIdentity owner, string spaceId, string peerNodeId, DateTimeOffset? nowUtc = null)
     {
         if (string.Equals(peerNodeId, owner.NodeId, StringComparison.Ordinal)) throw new InvalidOperationException("Cannot revoke the space owner.");
         var now = nowUtc ?? DateTimeOffset.UtcNow;
+        HostShareSpace updated;
         lock (_gate)
         {
             if (!_spaces.TryGetValue(spaceId, out var existing)) throw new KeyNotFoundException($"Unknown space: {spaceId}");
             if (!string.Equals(existing.OwnerNodeId, owner.NodeId, StringComparison.Ordinal)) throw new UnauthorizedAccessException("Only the space owner can revoke peers.");
             var remaining = existing.Members.Where(m => !string.Equals(m.NodeId, peerNodeId, StringComparison.Ordinal)).ToList();
             if (remaining.Count == existing.Members.Count) return (existing, false);
-            var updated = HostShareSpaceSigner.SignSpace(owner, existing.SpaceId, existing.Name, existing.Generation + 1, existing.ChainHash, remaining);
+            updated = HostShareSpaceSigner.SignSpace(owner, existing.SpaceId, existing.Name, existing.Generation + 1, existing.ChainHash, remaining);
             _spaces[spaceId] = updated;
             DetachPeerFromSpaceLocked(peerNodeId, spaceId);
             PruneExpiredPeers(now);
             PersistLocked();
-            return (updated, true);
         }
+        SpaceChanged?.Invoke(spaceId);
+        return (updated, true);
     }
 
     public IReadOnlyList<(HostShareSpace Space, IReadOnlyList<string> RemovedPeers)> RevokeAll(HostShareIdentity owner, string? spaceId = null, DateTimeOffset? nowUtc = null)
@@ -202,6 +213,8 @@ public sealed class HostShareStore
             }
             if (changes.Count > 0) { PruneExpiredPeers(now); PersistLocked(); }
         }
+        foreach (var (space, _) in changes)
+            SpaceChanged?.Invoke(space.SpaceId);
         return changes;
     }
 

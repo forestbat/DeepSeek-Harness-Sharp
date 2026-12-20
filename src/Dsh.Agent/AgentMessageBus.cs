@@ -573,8 +573,12 @@ public sealed class AgentMessageBus : Service, IAgentMessageBus, IDisposable
 
     private static UserMessage CreateEnvelopeUserMessage(AgentEnvelope envelope)
     {
-        var senderLabel = envelope.Sender.DisplayName ?? envelope.Sender.Id;
-        var text = $"[AGENT MESSAGE from {senderLabel} ({envelope.Sender.Kind}, trust={envelope.TrustLevel}, intent={envelope.Intent})]\n{envelope.Body}";
+        var text = AgentEnvelopeFactory.FormatMessageEnvelopeText(
+            "AGENT MESSAGE",
+            envelope.Sender,
+            envelope.TrustLevel,
+            envelope.Intent,
+            envelope.Body);
         return MessageFactory.CreateUserText(
             text,
             new PluginMessageSource(MessagePluginName, envelope.Intent.ToString().ToLowerInvariant()));
