@@ -303,185 +303,48 @@ public sealed class AgentExecutionOrchestrationTests
         public ValueTask DisposeAsync() => _app.DisposeAsync();
     }
 
-    private sealed class FakeMachineCatalog(params MachineSpec[] machines) : IMachineCatalog
+    private sealed class FakeFleetHost : InMemoryWorkspaceHost
     {
-        private readonly FleetConfig _config = new([.. machines], new DeploySettings());
-
-        public string FilePath => "memory://fleet";
-        public FleetConfig Load() => _config;
-        public void Save(FleetConfig config) { }
-        public bool Remove(string name) => false;
-        public void Validate(IReadOnlyList<MachineSpec> list) { }
-    }
-
-    private sealed class FakeFleetClient(params FakeFleetMachine[] machines) : IWorkspaceClient
-    {
-        private readonly List<FakeFleetMachine> _machines = [.. machines];
-
-        public Task WhenDisposed => Task.CompletedTask;
-        public event Action? Changed;
-        public IReadOnlyList<IWorkspaceMachine> Machines => _machines;
-
-        public IWorkspaceMachine? Find(string name)
-            => _machines.FirstOrDefault(m => string.Equals(m.Machine.Name, name, StringComparison.Ordinal));
-
-        public void Start() => Changed?.Invoke();
-        public Task WaitSettledAsync(CancellationToken cancellationToken) => Task.CompletedTask;
-        public IReadOnlyList<FleetMachineStatus> Statuses() => [];
-        public IReadOnlyList<FleetSession> Sessions() => [];
-        public IReadOnlyList<FleetMachineGroup> Groups() => [];
-        public IReadOnlyList<FleetPendingItem> Pending() => [];
-        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
-    }
-
-    private sealed class FakeFleetMachine(MachineSpec spec, FakeFleetHost host) : IWorkspaceMachine
-    {
-        public MachineSpec Machine { get; } = spec;
-        public MachineConnectionState State => MachineConnectionState.Connected;
-        public string? Detail => null;
-        public HostInfo? Info => new(HostProtocol.Version, "1.0.0", "linux", "/tmp/remote-home");
-        public HostHelloResponse? Hello => host.Hello;
-        public IReadOnlyList<RemoteSessionSummary> Sessions => host.Summaries;
-        public RemotePendingList Pending => new([], []);
-        public RemoteNotifyPage? Notifications => null;
-        public int UnreadNotifications => 0;
-        public IWorkspaceMachineNetwork Network => throw new NotSupportedException();
-
-        public event Action<IWorkspaceMachine>? StateChanged;
-        public event Action<IWorkspaceMachine>? SessionsChanged;
-        public event Action<IWorkspaceMachine>? SubagentsChanged;
-        public event Action<IWorkspaceMachine>? PendingChanged;
-        public event Action<IWorkspaceMachine, RemoteNotificationChange?>? NotificationsChanged;
-
-        public void Start()
-        {
-            _ = StateChanged;
-            _ = SessionsChanged;
-            _ = SubagentsChanged;
-            _ = PendingChanged;
-            _ = NotificationsChanged;
-        }
-
-        public void RequestReconnect() { }
-
-        public Task WaitSettledAsync(CancellationToken cancellationToken) => Task.CompletedTask;
-
-        public Task<WorkspaceHostLease> WaitConnectedAsync(CancellationToken cancellationToken)
-            => Task.FromResult(new WorkspaceHostLease(host, cancellationToken, Task.CompletedTask));
-
-        public IAsyncEnumerable<RemoteSessionEvent> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken)
-            => host.SubscribeAsync(sessionId, fromSeq, cancellationToken);
-
-        public Task AttachPtyAsync(string ptyId, Stream input, Stream output, CancellationToken cancellationToken,
-            Func<IWorkspaceHost, CancellationToken, Task>? prepare = null)
-            => throw new NotSupportedException();
-
-        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
-    }
-
-    private sealed class FakeFleetHost : IWorkspaceHost
-    {
-        private readonly Dictionary<string, List<SessionEvent>> _events = new(StringComparer.Ordinal);
-        private readonly List<RemoteSessionSummary> _summaries = [];
-
         public List<(string SessionId, string Text)> SentMessages { get; } = [];
         public List<string> InterruptedSessions { get; } = [];
-        public IReadOnlyList<RemoteSessionSummary> Summaries => _summaries;
-        public HostHelloResponse Hello { get; } = new(true, HostProtocol.Version, "1.0.0", null, []);
-        public bool Supports(string capability) => false;
-        public Task<long> PingAsync(CancellationToken cancellationToken = default) => Task.FromResult(1L);
-        public Task<HostInfo> InfoAsync(CancellationToken cancellationToken = default)
-            => Task.FromResult(new HostInfo(HostProtocol.Version, "1.0.0", "linux", "/tmp/remote-home"));
-        public Task<bool> ShutdownAsync(CancellationToken cancellationToken = default) => Task.FromResult(false);
-        public IWorkspaceAgents Agent => throw new NotSupportedException();
-        public T? GetCapability<T>() where T : class => null;
-        public IWorkspaceFiles Files => throw new NotSupportedException();
-        public IWorkspaceGit Git => throw new NotSupportedException();
-        public IWorkspaceNotifications Notifications => throw new NotSupportedException();
-        public IWorkspaceSessionEditing SessionEditing => throw new NotSupportedException();
-        public IWorkspacePlugins Plugins => throw new NotSupportedException();
-        public IWorkspaceNetwork Network => throw new NotSupportedException();
-        public IWorkspaceTerminals Pty => throw new NotSupportedException();
 
-        public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken = default)
-            => Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([.. _summaries]);
-
-        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null)
+        public override Task<RemoteSessionSummary> CreateSessionAsync(
+            string cwd,
+            CancellationToken cancellationToken = default,
+            RemoteModelRoute? route = null,
+            RemoteProviderSpec? provider = null)
         {
             var id = $"fleet-sess-{Guid.NewGuid():N}";
             var summary = new RemoteSessionSummary(id, cwd, HostSessionStatuses.Idle, 0, id, null, 0);
-            _summaries.Add(summary);
-            _events[id] = [];
+            lock (Events)
+            {
+                Summaries.Add(summary);
+                Events[id] = [];
+            }
             return Task.FromResult(summary);
         }
 
-        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null)
-            => Task.FromResult(_summaries.First(s => s.SessionId == sessionId));
-
-        public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, CancellationToken cancellationToken = default)
-        {
-            var list = _events[sessionId];
-            return Task.FromResult(new RemoteSessionSnapshot(
-                new SessionHeader { Version = 0, Id = SessionId.Create(sessionId), CreatedAt = 0, IsSeeded = false },
-                list,
-                list.Count));
-        }
-
-        public Task<RemoteSessionSnapshot> GetSessionSnapshotFromAsync(string sessionId, long fromEvent, CancellationToken cancellationToken = default)
-        {
-            var list = _events[sessionId];
-            var sliced = list.Where(ev => ev.Seq >= fromEvent).ToList();
-            return Task.FromResult(new RemoteSessionSnapshot(
-                new SessionHeader { Version = 0, Id = SessionId.Create(sessionId), CreatedAt = 0, IsSeeded = false },
-                sliced,
-                list.Count));
-        }
-
-        public async IAsyncEnumerable<RemoteSessionEvent> SubscribeAsync(
-            string sessionId,
-            long fromSeq,
-            [EnumeratorCancellation] CancellationToken cancellationToken = default)
-        {
-            await Task.Yield();
-            foreach (var sessionEvent in _events[sessionId].Where(ev => ev.Seq >= fromSeq))
-                yield return new RemoteSessionEvent(sessionId, sessionEvent);
-        }
-
-        public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken = default)
+        public override Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken = default)
         {
             SentMessages.Add((sessionId, text));
-            var list = _events[sessionId];
-            var seq = list.Count;
-            var assistantPayload = new AssistantMessagePayload(
-                1, 1, MessageFactory.CreateAssistantMessage([new TextBlock($"fleet-reply:{text}")], "p", "m"));
-            var turnEndPayload = new TurnEndPayload(1, new TurnEndReason.Completed());
-            list.Add(new SessionEvent { Type = assistantPayload.Type, Seq = seq, Time = 0, Data = assistantPayload });
-            list.Add(new SessionEvent { Type = turnEndPayload.Type, Seq = seq + 1, Time = 0, Data = turnEndPayload });
+            lock (Events)
+            {
+                var list = Events[sessionId];
+                var seq = list.Count;
+                var assistantPayload = new AssistantMessagePayload(
+                    1, 1, MessageFactory.CreateAssistantMessage([new TextBlock($"fleet-reply:{text}")], "p", "m"));
+                var turnEndPayload = new TurnEndPayload(1, new TurnEndReason.Completed());
+                list.Add(new SessionEvent { Type = assistantPayload.Type, Seq = seq, Time = 0, Data = assistantPayload });
+                list.Add(new SessionEvent { Type = turnEndPayload.Type, Seq = seq + 1, Time = 0, Data = turnEndPayload });
+            }
             return Task.CompletedTask;
         }
 
-        public Task InterruptAsync(string sessionId, CancellationToken cancellationToken = default)
+        public override Task InterruptAsync(string sessionId, CancellationToken cancellationToken = default)
         {
             InterruptedSessions.Add(sessionId);
             return Task.CompletedTask;
         }
-
-        public Task<IReadOnlyList<string>> ListToolsAsync(string sessionId, CancellationToken cancellationToken = default)
-            => Task.FromResult<IReadOnlyList<string>>([]);
-        public IAsyncEnumerable<RemotePendingChange> PendingChangesAsync(CancellationToken cancellationToken = default)
-            => throw new NotSupportedException();
-        public Task<bool> RespondApprovalAsync(string requestId, bool allow, string? reason = null, CancellationToken cancellationToken = default, bool rememberForSession = false, bool cancelled = false)
-            => Task.FromResult(false);
-        public Task<bool> RespondQuestionAsync(string requestId, IReadOnlyList<RemoteQuestionAnswerItem> answers, CancellationToken cancellationToken = default, string status = "answered", string? reason = null)
-            => Task.FromResult(false);
-        public Task<RemotePendingList> ListPendingAsync(CancellationToken cancellationToken = default)
-            => Task.FromResult(new RemotePendingList([], []));
-        public Task<IReadOnlyList<RemoteSessionSummary>> ListHostSessionsAsync(CancellationToken cancellationToken = default)
-            => ListSessionsAsync(cancellationToken);
-        public IAsyncEnumerable<RemoteSessionChange> HostSessionChangesAsync(CancellationToken cancellationToken = default)
-            => throw new NotSupportedException();
-        public IAsyncEnumerable<RemoteSubagentChange> SubagentChangesAsync(CancellationToken cancellationToken = default)
-            => throw new NotSupportedException();
     }
 
     private sealed class MockExecutionBackend(AgentBackendKind kind, params string[] targetIds) : IAgentExecutionBackend
@@ -550,8 +413,8 @@ public sealed class AgentExecutionOrchestrationTests
         var machineSpec = new MachineSpec("gpu-box", MachineKinds.Ssh, "10.0.0.5", 22, "ubuntu", SshAuth.Agent);
         var fleetHost = new FakeFleetHost();
         using var fleetBackend = new FleetAgentExecutionBackend(
-            new FakeMachineCatalog(machineSpec),
-            () => new FakeFleetClient(new FakeFleetMachine(machineSpec, fleetHost)));
+            new MemoryMachineCatalog(machineSpec),
+            () => new TestFleetClient(new TestFleetMachine(machineSpec, fleetHost, sessions: () => fleetHost.AllSummaries)));
 
         var remotes = new Dictionary<string, A2aRemoteSettings>
         {
@@ -594,14 +457,8 @@ public sealed class AgentExecutionOrchestrationTests
         var ct = TestContext.Current.CancellationToken;
         var cardFetches = 0;
         var observedContexts = new List<string?>();
-        var builder = WebApplication.CreateSlimBuilder();
-        builder.Logging.ClearProviders();
-        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
-        await using var app = builder.Build();
-        string? baseUrl = null;
-        app.Run(async http =>
-        {
-            if (http.Request.Path == "/.well-known/agent-card.json")
+        await using var app = await TestA2aServer.StartAsync(
+            onCard: async (http, baseUrl) =>
             {
                 Interlocked.Increment(ref cardFetches);
                 http.Response.ContentType = "application/json";
@@ -617,43 +474,17 @@ public sealed class AgentExecutionOrchestrationTests
                       "skills": [{"id":"s1","name":"Skill","description":"desc","tags":["a"]}]
                     }
                     """, ct);
-                return;
-            }
-            using var reader = new StreamReader(http.Request.Body);
-            var body = await reader.ReadToEndAsync(ct);
-            var doc = JsonNode.Parse(body)!.AsObject();
-            var id = doc["id"]!.DeepClone();
-            var contextId = doc["params"]?["message"]?["contextId"]?.GetValue<string>();
-            observedContexts.Add(contextId);
-            var assignedContext = contextId ?? "ctx-generated-1";
-            var response = new JsonObject
+            },
+            onRpc: async (http, id, _, doc) =>
             {
-                ["jsonrpc"] = "2.0",
-                ["id"] = id,
-                ["result"] = new JsonObject
-                {
-                    ["task"] = new JsonObject
-                    {
-                        ["id"] = $"task-{observedContexts.Count}",
-                        ["contextId"] = assignedContext,
-                        ["status"] = new JsonObject
-                        {
-                            ["state"] = "TASK_STATE_COMPLETED",
-                            ["message"] = new JsonObject
-                            {
-                                ["role"] = "ROLE_AGENT",
-                                ["messageId"] = $"msg-{observedContexts.Count}",
-                                ["parts"] = new JsonArray { new JsonObject { ["text"] = $"reply:{assignedContext}" } },
-                            },
-                        },
-                    },
-                },
-            };
-            http.Response.ContentType = "application/json";
-            await http.Response.WriteAsync(response.ToJsonString(), ct);
-        });
-        await app.StartAsync(ct);
-        baseUrl = app.Urls.Single();
+                var contextId = doc["params"]?["message"]?["contextId"]?.GetValue<string>();
+                observedContexts.Add(contextId);
+                var assignedContext = contextId ?? "ctx-generated-1";
+                await V050TestHelpers.WriteA2aTaskRpcAsync(
+                    http, id, $"task-{observedContexts.Count}", assignedContext, "TASK_STATE_COMPLETED", $"reply:{assignedContext}", ct);
+            },
+            cancellationToken: ct);
+        var baseUrl = app.BaseUrl;
 
         var clock = new ManualClock();
         var client = new A2aRemoteClient(
@@ -994,20 +825,20 @@ public sealed class AgentExecutionOrchestrationTests
         var spec = new MachineSpec("unreachable-ssh", MachineKinds.Ssh, "198.51.100.1", 22, "dev", SshAuth.Agent);
 
         // 1. Stalled WaitSettledAsync + hanging WaitConnectedAsync fail within short connectWait.
-        var hangingMachine = new UnreachableFleetMachine(spec, MachineConnectionState.Connecting, hangWaitConnected: true);
+        var hangingMachine = new TestFleetMachine(spec, host: null, MachineConnectionState.Connecting, hangWaitConnected: true);
         using var hangingBackend = new FleetAgentExecutionBackend(
-            new FakeMachineCatalog(spec),
-            () => new HangingSettleFleetClient(hangingMachine),
+            new MemoryMachineCatalog(spec),
+            () => new TestFleetClient(token => Task.Delay(Timeout.InfiniteTimeSpan, token), hangingMachine),
             connectWait: TimeSpan.FromMilliseconds(150));
 
         await Assert.ThrowsAsync<TimeoutException>(() => hangingBackend.DispatchAsync(
             new AgentDispatchRequest(TargetId: "fleet:unreachable-ssh", Prompt: "hi"), ct));
 
         // 2. Offline machine fails immediately without blocking on reconnect.
-        var offlineMachine = new UnreachableFleetMachine(spec, MachineConnectionState.Offline, hangWaitConnected: false);
+        var offlineMachine = new TestFleetMachine(spec, host: null, MachineConnectionState.Offline, hangWaitConnected: false);
         using var offlineBackend = new FleetAgentExecutionBackend(
-            new FakeMachineCatalog(spec),
-            () => new HangingSettleFleetClient(offlineMachine),
+            new MemoryMachineCatalog(spec),
+            () => new TestFleetClient(token => Task.Delay(Timeout.InfiniteTimeSpan, token), offlineMachine),
             connectWait: TimeSpan.FromSeconds(10));
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => offlineBackend.DispatchAsync(
@@ -1119,50 +950,4 @@ public sealed class AgentExecutionOrchestrationTests
             Agent = agent,
             Signal = ct,
         });
-
-    private sealed class HangingSettleFleetClient(IWorkspaceMachine machine) : IWorkspaceClient
-    {
-        public Task WhenDisposed => Task.CompletedTask;
-        public event Action? Changed { add { } remove { } }
-        public IReadOnlyList<IWorkspaceMachine> Machines { get; } = [machine];
-        public IWorkspaceMachine? Find(string name) => string.Equals(machine.Machine.Name, name, StringComparison.Ordinal) ? machine : null;
-        public void Start() { }
-        public Task WaitSettledAsync(CancellationToken cancellationToken) => Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
-        public IReadOnlyList<FleetMachineStatus> Statuses() => [];
-        public IReadOnlyList<FleetSession> Sessions() => [];
-        public IReadOnlyList<FleetMachineGroup> Groups() => [];
-        public IReadOnlyList<FleetPendingItem> Pending() => [];
-        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
-    }
-
-    private sealed class UnreachableFleetMachine(MachineSpec spec, MachineConnectionState state, bool hangWaitConnected) : IWorkspaceMachine
-    {
-        public MachineSpec Machine { get; } = spec;
-        public MachineConnectionState State { get; } = state;
-        public string? Detail => "unreachable";
-        public HostInfo? Info => null;
-        public HostHelloResponse? Hello => null;
-        public IReadOnlyList<RemoteSessionSummary> Sessions => [];
-        public RemotePendingList Pending => new([], []);
-        public RemoteNotifyPage? Notifications => null;
-        public int UnreadNotifications => 0;
-        public IWorkspaceMachineNetwork Network => throw new NotSupportedException();
-        public event Action<IWorkspaceMachine>? StateChanged { add { } remove { } }
-        public event Action<IWorkspaceMachine>? SessionsChanged { add { } remove { } }
-        public event Action<IWorkspaceMachine>? SubagentsChanged { add { } remove { } }
-        public event Action<IWorkspaceMachine>? PendingChanged { add { } remove { } }
-        public event Action<IWorkspaceMachine, RemoteNotificationChange?>? NotificationsChanged { add { } remove { } }
-        public void Start() { }
-        public void RequestReconnect() { }
-        public Task WaitSettledAsync(CancellationToken cancellationToken) => Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
-        public Task<WorkspaceHostLease> WaitConnectedAsync(CancellationToken cancellationToken)
-            => hangWaitConnected
-                ? Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ContinueWith<WorkspaceHostLease>(_ => throw new OperationCanceledException(cancellationToken), cancellationToken)
-                : throw new InvalidOperationException("offline");
-        public IAsyncEnumerable<RemoteSessionEvent> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken)
-            => throw new NotSupportedException();
-        public Task AttachPtyAsync(string ptyId, Stream input, Stream output, CancellationToken cancellationToken,
-            Func<IWorkspaceHost, CancellationToken, Task>? prepare = null) => throw new NotSupportedException();
-        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
-    }
 }

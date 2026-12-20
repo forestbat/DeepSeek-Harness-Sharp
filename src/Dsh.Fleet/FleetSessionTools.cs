@@ -667,14 +667,8 @@ public sealed class FleetSessionTools : IDisposable
         var config = context.Agent?.Session.RequestHeader()?.Config;
         if (config?.Provider is not { Length: > 0 } provider || config.Model is not { Length: > 0 } model)
             return LocalModelProfile.None;
-        return LocalModelProfile.For(_home, $"{provider}/{model}", config.ReasoningEffort?.Value, authToken: AccountToken);
+        return LocalModelProfile.For(_home, $"{provider}/{model}", config.ReasoningEffort?.Value, authToken: FleetSessionDriver.AccountTokenOf(_credentials));
     }
-
-    /** 账号登录的 provider 没有 apiKey, 凭据是本地登录态里的平台令牌; 远端宿主上没有登录态, 必须随请求带过去。 */
-    private string? AccountToken(string provider, string? baseUrl)
-        => Uri.TryCreate(baseUrl, UriKind.Absolute, out var destination)
-            ? _credentials?.TryGetToken(destination)
-            : null;
 
     private static IWorkspaceMachine FindMachine(IWorkspaceClient client, string machine)
         => FleetSessionDriver.FindMachine(client, machine, $"先用 {SessionsTool} 看看有哪些机器");

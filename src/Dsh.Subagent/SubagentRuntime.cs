@@ -97,19 +97,44 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
     /** 控制面：向存活的直系子 agent 注入提示词，在下一个 step 边界消费（Steer 语义）。已完成的 run 拒绝注入。 */
     public bool InjectChild(SessionId parentId, SessionId childId, IReadOnlyList<ContentBlock> content)
     {
-        ISubagentRun? run;
-        IAgent? child;
-        lock (_sync)
-        {
-            run = _liveRuns.GetValueOrDefault(childId);
-            child = run?.LocalAgent;
-        }
+        var (run, child) = ResolveLiveChildTarget(parentId, childId);
         var unwrapped = run is ObservedRun observed ? observed.Inner : run;
         if (unwrapped is RemoteSubagentRun remote && remote.ParentId == parentId && !remote.Result.IsCompleted)
         {
             _ = remote.SendSteerAsync(PlainText(content));
             return true;
         }
+        return InjectLocalChild(parentId, childId, run, child, content);
+    }
+
+    private async Task<bool> InjectChildAsync(SessionId parentId, SessionId childId, IReadOnlyList<ContentBlock> content)
+    {
+        var (run, child) = ResolveLiveChildTarget(parentId, childId);
+        var unwrapped = run is ObservedRun observed ? observed.Inner : run;
+        if (unwrapped is RemoteSubagentRun remote && remote.ParentId == parentId && !remote.Result.IsCompleted)
+        {
+            await remote.SendSteerAsync(PlainText(content)).ConfigureAwait(false);
+            return true;
+        }
+        return InjectLocalChild(parentId, childId, run, child, content);
+    }
+
+    private (ISubagentRun? Run, IAgent? Child) ResolveLiveChildTarget(SessionId parentId, SessionId childId)
+    {
+        lock (_sync)
+        {
+            var run = _liveRuns.GetValueOrDefault(childId);
+            return (run, run?.LocalAgent);
+        }
+    }
+
+    private bool InjectLocalChild(
+        SessionId parentId,
+        SessionId childId,
+        ISubagentRun? run,
+        IAgent? child,
+        IReadOnlyList<ContentBlock> content)
+    {
         if (child is null || child.Session.Header.ParentSession != parentId)
             return false;
         if (run!.Result.IsCompleted)
@@ -133,7 +158,7 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         {
             if (string.IsNullOrWhiteSpace(childId))
                 throw new SubagentException("send_message with target \"child\" requires childId", SubagentErrorCodes.NoProvider);
-            if (!InjectChild(sender.Id, SessionId.Create(childId), content))
+            if (!await InjectChildAsync(sender.Id, SessionId.Create(childId), content).ConfigureAwait(false))
             {
                 throw new SubagentException(
                     $"child subagent \"{childId}\" is not live (already finished or unknown)",
@@ -183,26 +208,12 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         if (AgentTargetResolver.IsLocalTarget(targetId, backend))
             return StartAsync(name, request);
 
-        if (GetProvider(name) is { InheritsParentContext: true })
-        {
-            throw new SubagentException(
-                "remote subagent execution does not support forked parent context",
-                SubagentErrorCodes.UnsupportedCapability);
-        }
+        AssertSupportedRemoteDelegation(
+            GetProvider(name)?.InheritsParentContext == true,
+            request.ToolFilter is not null,
+            request.OutputSchema is not null);
         DelegationDepth.AssertSubagentMaxDepth(request.MaxDepth);
         var childDepth = DelegationDepth.ResolveChildDepth(request.Parent, request.MaxDepth);
-        if (request.ToolFilter is not null)
-        {
-            throw new SubagentException(
-                "remote subagent execution does not support toolFilter",
-                SubagentErrorCodes.UnsupportedCapability);
-        }
-        if (request.OutputSchema is not null)
-        {
-            throw new SubagentException(
-                "remote subagent execution does not support structured output (outputSchema)",
-                SubagentErrorCodes.UnsupportedCapability);
-        }
         ValidateRemoteAgentOptions(targetId, backend, request.AgentOptions, request.Persona);
         var router = Ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName, false)
             ?? throw new SubagentException(
@@ -212,34 +223,39 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         return Task.FromResult(ObserveRun(name, request.Parent, remote));
     }
 
+    internal static void AssertSupportedRemoteDelegation(
+        bool inheritsParentContext,
+        bool hasToolFilter,
+        bool hasOutputSchema)
+    {
+        if (inheritsParentContext)
+        {
+            throw new SubagentException(
+                "remote subagent execution does not support forked parent context",
+                SubagentErrorCodes.UnsupportedCapability);
+        }
+        if (hasToolFilter)
+        {
+            throw new SubagentException(
+                "remote subagent execution does not support toolFilter",
+                SubagentErrorCodes.UnsupportedCapability);
+        }
+        if (hasOutputSchema)
+        {
+            throw new SubagentException(
+                "remote subagent execution does not support structured output (outputSchema)",
+                SubagentErrorCodes.UnsupportedCapability);
+        }
+    }
+
     private static void ValidateRemoteAgentOptions(
         string? targetId,
         AgentBackendKind? backend,
         AgentOptions? options,
         string? persona)
     {
-        var effectiveBackend = AgentTargetResolver.InferBackendKind(targetId, backend);
-        if (!AgentTargetResolver.AllowsModelOverride(targetId, backend, persona) && AgentTargetResolver.HasExplicitModelOptions(options))
-        {
-            var scope = effectiveBackend == AgentBackendKind.Fleet
-                ? $"Fleet external preset \"{persona}\""
-                : $"{effectiveBackend} subagent execution";
-            throw new SubagentException(
-                $"{scope} does not support explicit model options",
-                SubagentErrorCodes.UnsupportedCapability);
-        }
-        if (effectiveBackend == AgentBackendKind.A2a && persona is { Length: > 0 })
-        {
-            throw new SubagentException(
-                "A2A subagent execution does not support agent presets (persona)",
-                SubagentErrorCodes.UnsupportedCapability);
-        }
-        if (effectiveBackend == AgentBackendKind.Fleet && options?.MaxTokens is not null)
-        {
-            throw new SubagentException(
-                "Fleet subagent execution does not support overriding maxTokens",
-                SubagentErrorCodes.UnsupportedCapability);
-        }
+        if (AgentTargetResolver.FindUnsupportedRemoteOptionError(targetId, backend, options, persona) is { } error)
+            throw new SubagentException(error, SubagentErrorCodes.UnsupportedCapability);
     }
 
     private async Task<bool> SendToParentAsync(
@@ -496,38 +512,12 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
 
         private static SubagentResult ToSubagentResult(AgentExecutionSnapshot snapshot)
         {
-            if (!snapshot.Completed)
-            {
-                return new SubagentResult
-                {
-                    Output = [],
-                    StopReason = SubagentStopReason.Error,
-                    Diagnostic = "remote agent did not complete",
-                };
-            }
-            if (snapshot.Outcome == AgentExecutionOutcome.Cancelled)
-            {
-                return new SubagentResult
-                {
-                    Output = [],
-                    StopReason = SubagentStopReason.Aborted,
-                    Diagnostic = snapshot.Error,
-                };
-            }
-            if (snapshot.Outcome == AgentExecutionOutcome.Failed || snapshot.Error is { Length: > 0 })
-            {
-                return new SubagentResult
-                {
-                    Output = snapshot.Output is { Length: > 0 } partial ? [new TextBlock(partial)] : [],
-                    StopReason = SubagentStopReason.Error,
-                    Diagnostic = snapshot.Error ?? "remote agent failed",
-                };
-            }
-            var text = snapshot.Output ?? "";
+            var (succeeded, cancelled, output, error) = AgentExecutionSnapshotFactory.ExtractTerminalOutcome(snapshot, "remote agent failed");
             return new SubagentResult
             {
-                Output = text.Length > 0 ? [new TextBlock(text)] : [],
-                StopReason = SubagentStopReason.Completed,
+                Output = output,
+                StopReason = succeeded ? SubagentStopReason.Completed : cancelled ? SubagentStopReason.Aborted : SubagentStopReason.Error,
+                Diagnostic = error,
             };
         }
     }

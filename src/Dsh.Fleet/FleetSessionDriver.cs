@@ -71,9 +71,17 @@ internal static class FleetSessionDriver
             : state;
     }
 
+    public static Func<string, string?, string?>? AccountTokenOf(IInferenceCredentials? credentials)
+        => credentials is null
+            ? null
+            : (_, baseUrl) => Uri.TryCreate(baseUrl, UriKind.Absolute, out var destination)
+                ? credentials.TryGetToken(destination)
+                : null;
+
     public static (RemoteModelRoute? Route, RemoteProviderSpec? Provider) ResolveModelSpecs(
         HarnessHome? home,
-        AgentOptions? options)
+        AgentOptions? options,
+        IInferenceCredentials? credentials = null)
     {
         if (!AgentTargetResolver.HasExplicitModelOptions(options))
             return (null, null);
@@ -81,9 +89,10 @@ internal static class FleetSessionDriver
         var provider = options?.Provider ?? "";
         var model = options?.Model ?? "";
         var effort = options?.ReasoningEffort?.Value;
+        var authToken = AccountTokenOf(credentials);
         if (home is not null && provider.Length > 0 && model.Length > 0)
         {
-            var profile = LocalModelProfile.For(home, $"{provider}/{model}", effort);
+            var profile = LocalModelProfile.For(home, $"{provider}/{model}", effort, authToken: authToken);
             if (profile.Route is not null || profile.Provider is not null)
                 return (profile.Route, profile.Provider);
         }

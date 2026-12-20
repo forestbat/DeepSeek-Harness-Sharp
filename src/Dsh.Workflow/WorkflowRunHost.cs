@@ -120,15 +120,24 @@ public sealed class WorkflowRunHost : IWorkflowRun
         _result.TrySetResult(result);
     }
 
-    internal static IChildHandle StartRemoteChild(
-        IAgentExecutionRouter router,
-        ChildStartRequest request,
-        string? target,
-        AgentBackendKind? backend,
-        string? cwd,
-        MessagePrincipal? sender,
-        CancellationToken cancellationToken)
-        => new RemoteChildHandle(router, request, target, backend, cwd, sender, cancellationToken);
+    private static void ValidateRemoteOptions(ChildStartRequest request, string? target, AgentBackendKind? backend)
+    {
+        var effectiveBackend = AgentTargetResolver.InferBackendKind(target, backend);
+        if (!AgentTargetResolver.AllowsModelOverride(target, backend)
+            && (request.Provider is not null || request.Model is not null))
+        {
+            throw new WorkflowError(
+                $"{effectiveBackend} workflow target does not support provider or model overrides",
+                WorkflowErrorCodes.UnsupportedOption);
+        }
+
+        if (request.Schema is not null)
+        {
+            throw new WorkflowError(
+                "structured output schema is only supported for local workflow agent targets",
+                WorkflowErrorCodes.UnsupportedOption);
+        }
+    }
 
     public sealed class SubagentChildPort(ISubagentService subagents, string provider, IAgent parent, ToolCallId? parentCallId, CancellationTokenSource controller) : IRoutedChildPort
     {
@@ -153,21 +162,14 @@ public sealed class WorkflowRunHost : IWorkflowRun
             if (AgentTargetResolver.IsLocalTarget(target, backend))
                 return StartAsync(request);
 
-            var effectiveBackend = AgentTargetResolver.InferBackendKind(target, backend);
-            if (!AgentTargetResolver.AllowsModelOverride(target, backend)
-                && (request.Provider is not null || request.Model is not null))
-            {
-                throw new WorkflowError(
-                    $"{effectiveBackend} workflow target does not support provider or model overrides",
-                    WorkflowErrorCodes.UnsupportedOption);
-            }
+            ValidateRemoteOptions(request, target, backend);
 
             var router = parent.Ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName, false)
                 ?? throw new WorkflowError(
                     "remote workflow agent dispatch requires the agentExecutionRouter service",
                     WorkflowErrorCodes.AgentStart);
             var sender = new MessagePrincipal(PrincipalKind.Agent, parent.AgentId.Value, parent.Id.Value);
-            return Task.FromResult(StartRemoteChild(
+            return Task.FromResult<IChildHandle>(new RemoteChildHandle(
                 router, request, target, backend, parent.Session.WorkingDirectory, sender, controller.Token));
         }
 
@@ -237,40 +239,12 @@ public sealed class WorkflowRunHost : IWorkflowRun
             var snapshot = await _session.DispatchAndWaitAsync(dispatch, AgentExecutionHandlePolling.RemoteExecutionWaitTimeout).ConfigureAwait(false);
             if (!snapshot.Completed)
                 throw new WorkflowError("remote agent did not complete", WorkflowErrorCodes.AgentResult);
-            if (snapshot.Outcome == AgentExecutionOutcome.Cancelled)
-            {
-                return new ChildResult(
-                    snapshot.Output is { Length: > 0 } partial ? [new TextBlock(partial)] : [],
-                    null,
-                    WorkflowAgentOutcome.Cancelled,
-                    snapshot.Error);
-            }
-            if (snapshot.Outcome == AgentExecutionOutcome.Failed || snapshot.Error is { Length: > 0 })
-            {
-                return new ChildResult(
-                    snapshot.Output is { Length: > 0 } partial ? [new TextBlock(partial)] : [],
-                    null,
-                    WorkflowAgentOutcome.Failed,
-                    snapshot.Error);
-            }
-            var text = snapshot.Output ?? "";
-            IReadOnlyList<ContentBlock> blocks = text.Length > 0 ? [new TextBlock(text)] : [];
-            object? structured = null;
-            if (request.Schema is not null)
-            {
-                if (string.IsNullOrWhiteSpace(text))
-                    throw new WorkflowError("remote agent returned empty JSON for schema", WorkflowErrorCodes.AgentResult);
-                var node = JsonNode.Parse(text)
-                    ?? throw new WorkflowError("remote agent returned empty JSON for schema", WorkflowErrorCodes.AgentResult);
-                var schemaObject = DshJson.ToNodeRuntime(request.Schema)?.AsObject()
-                    ?? throw new WorkflowError("workflow schema could not be serialized", WorkflowErrorCodes.UnsupportedSchema);
-                using var doc = JsonDocument.Parse(node.ToJsonString());
-                var violations = JsonSchemaValidator.Validate(schemaObject, doc.RootElement, "value");
-                if (violations.Count > 0)
-                    throw new WorkflowError($"remote agent output failed schema validation: {string.Join("; ", violations)}", WorkflowErrorCodes.AgentResult);
-                structured = WorkflowRealm.MaterializeFromRealm(node, "remote child result");
-            }
-            return new ChildResult(blocks, structured, SubagentStopReasonWire.Of(SubagentStopReason.Completed));
+            var (succeeded, cancelled, output, error) = AgentExecutionSnapshotFactory.ExtractTerminalOutcome(snapshot);
+            if (cancelled)
+                return new ChildResult(output, null, WorkflowAgentOutcome.Cancelled, error);
+            if (!succeeded)
+                return new ChildResult(output, null, WorkflowAgentOutcome.Failed, error);
+            return new ChildResult(output, null, SubagentStopReasonWire.Of(SubagentStopReason.Completed));
         }
 
         public async Task DisposeAsync()

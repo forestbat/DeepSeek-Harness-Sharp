@@ -7,7 +7,7 @@ namespace Dsh.Agent;
 /** Executes agent dispatches inside the local process via AgentRegistry and IPersistentAgentManager. */
 public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBackend
 {
-    public const string LocalTargetId = "local";
+    public const string LocalTargetId = AgentTargetPrefixes.Local;
 
     public AgentBackendKind Kind => AgentBackendKind.Local;
 
@@ -69,38 +69,15 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
                 return existingLive;
             if (manager is not null)
             {
-                if (manager.Get(explicitId) is null)
-                {
-                    return await CreateAndWakeManagedAsync(
-                        manager,
-                        explicitId,
-                        request.Name ?? explicitId.Value,
-                        request,
-                        cancellationToken).ConfigureAwait(false);
-                }
-                return await manager.WakeAsync(explicitId, cancellationToken).ConfigureAwait(false);
+                return manager.Get(explicitId) is null
+                    ? await CreateAndWakeManagedAsync(manager, explicitId, request.Name ?? explicitId.Value, request, cancellationToken).ConfigureAwait(false)
+                    : await manager.WakeAsync(explicitId, cancellationToken).ConfigureAwait(false);
             }
-            var createdWithId = await agents.Create(
-                new CreateAgentOptions(
-                    SessionId: request.SessionId,
-                    Cwd: request.Cwd,
-                    AgentOptions: request.AgentOptions,
-                    AgentPreset: request.AgentPreset,
-                    AgentId: explicitId,
-                    DelegationDepth: request.DelegationDepth),
-                cancellationToken).ConfigureAwait(false);
-            return createdWithId.Agent;
         }
-
-        if (manager is not null)
+        else if (manager is not null)
         {
             var generatedName = request.Name ?? $"agent-{Guid.NewGuid():N}"[..14];
-            return await CreateAndWakeManagedAsync(
-                manager,
-                AgentId.New(),
-                generatedName,
-                request,
-                cancellationToken).ConfigureAwait(false);
+            return await CreateAndWakeManagedAsync(manager, AgentId.New(), generatedName, request, cancellationToken).ConfigureAwait(false);
         }
 
         var created = await agents.Create(
@@ -109,6 +86,7 @@ public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBac
                 Cwd: request.Cwd,
                 AgentOptions: request.AgentOptions,
                 AgentPreset: request.AgentPreset,
+                AgentId: request.AgentId,
                 DelegationDepth: request.DelegationDepth),
             cancellationToken).ConfigureAwait(false);
         return created.Agent;

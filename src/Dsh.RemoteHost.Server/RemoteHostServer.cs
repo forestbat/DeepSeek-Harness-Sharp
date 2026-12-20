@@ -63,9 +63,9 @@ public sealed class RemoteHostServer(
         [
             HostProtocol.PendingBroadcastCapability,
             HostProtocol.SessionRegistryCapability,
-            HostProtocol.MessageCorrelationCapability,
             DecisionProtocol.Capability,
         ];
+        if (backend.Session is IRemoteMessageCorrelationBackend) capabilities.Add(HostProtocol.MessageCorrelationCapability);
         if (backend.Session is IRemoteSessionOptionsBackend) capabilities.Add(HostProtocol.SessionOptionsCapability);
         if (backend.Agent is not null) capabilities.Add(AgentProtocol.Capability);
         if (backend.Pty is not null) capabilities.AddRange([PtyProtocol.Capability, PtyProtocol.ResizeCapability]);
@@ -617,14 +617,27 @@ public sealed class RemoteHostServer(
         {
             _ = await AuthorizeSessionAsync(request.SessionId, HostAction.SendMessage, RoomActions.PromptAgent, cancellationToken).ConfigureAwait(false);
             var attribution = await BuildScopedAttributionAsync(request.SessionId, RoomActions.PromptAgent, cancellationToken).ConfigureAwait(false);
-            await Backend.Session.SendMessageForClientAsync(
-                request.SessionId,
-                request.Text,
-                request.Images ?? [],
-                attribution,
-                _clientName,
-                request.MessageId,
-                cancellationToken).ConfigureAwait(false);
+            if (Backend.Session is IRemoteMessageCorrelationBackend correlated)
+            {
+                await correlated.SendMessageForClientAsync(
+                    request.SessionId,
+                    request.Text,
+                    request.Images ?? [],
+                    attribution,
+                    _clientName,
+                    request.MessageId,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await Backend.Session.SendMessageForClientAsync(
+                    request.SessionId,
+                    request.Text,
+                    request.Images ?? [],
+                    attribution,
+                    _clientName,
+                    cancellationToken).ConfigureAwait(false);
+            }
             return true;
         }
 

@@ -54,15 +54,18 @@ public sealed class RemoteAgentExecutionSession : IAsyncDisposable
     /// <summary>Waits until the execution handle is created and sends a steering message.</summary>
     public async Task SendSteerAsync(string message)
     {
+        IAgentExecutionHandle handle;
         try
         {
-            var handle = await _handleReady.Task.WaitAsync(_ownAbort.Token).ConfigureAwait(false);
-            await handle.SendAsync(message, AgentMessageIntent.Steer, cancellationToken: _ownAbort.Token).ConfigureAwait(false);
+            handle = await _handleReady.Task.WaitAsync(_ownAbort.Token).ConfigureAwait(false);
         }
-        catch (Exception)
+        catch (OperationCanceledException) when (_ownAbort.IsCancellationRequested || _handleReady.Task.IsCanceled)
         {
-            // Steering may race with completion or teardown.
+            // Steering may race with cancellation or failure during startup before handle creation.
+            return;
         }
+
+        await handle.SendAsync(message, AgentMessageIntent.Steer, cancellationToken: _ownAbort.Token).ConfigureAwait(false);
     }
 
     /// <summary>Dispatches the request through the router and waits within the bounded execution timeout.</summary>
@@ -75,9 +78,15 @@ public sealed class RemoteAgentExecutionSession : IAsyncDisposable
         var effectiveRequest = request.WaitTimeout is null && waitTimeout is not null
             ? request with { WaitTimeout = waitTimeout }
             : request;
+        using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(_ownAbort.Token);
+        if (effectiveTimeout != Timeout.InfiniteTimeSpan)
+            deadlineCts.CancelAfter(effectiveTimeout);
         try
         {
-            var handle = await _router.DispatchAsync(effectiveRequest, _ownAbort.Token).ConfigureAwait(false);
+            var dispatchTask = _router.DispatchAsync(effectiveRequest, deadlineCts.Token);
+            var handle = effectiveTimeout == Timeout.InfiniteTimeSpan
+                ? await dispatchTask.ConfigureAwait(false)
+                : await dispatchTask.WaitAsync(effectiveTimeout, _ownAbort.Token).ConfigureAwait(false);
             Volatile.Write(ref _handle, handle);
             _handleReady.TrySetResult(handle);
             if (_cancelled || _ownAbort.IsCancellationRequested)
@@ -86,9 +95,24 @@ public sealed class RemoteAgentExecutionSession : IAsyncDisposable
                 throw new OperationCanceledException(_ownAbort.Token);
             }
 
-            return await handle.WaitForCompletionAsync(_ownAbort.Token)
-                .WaitAsync(effectiveTimeout, _ownAbort.Token)
-                .ConfigureAwait(false);
+            var waitTask = handle.WaitForCompletionAsync(deadlineCts.Token);
+            return effectiveTimeout == Timeout.InfiniteTimeSpan
+                ? await waitTask.ConfigureAwait(false)
+                : await waitTask.WaitAsync(effectiveTimeout, _ownAbort.Token).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            _handleReady.TrySetCanceled();
+            if (Volatile.Read(ref _handle) is { } handle)
+                await BestEffortCancelAsync(handle).ConfigureAwait(false);
+            throw;
+        }
+        catch (OperationCanceledException) when (!_ownAbort.IsCancellationRequested && effectiveTimeout != Timeout.InfiniteTimeSpan)
+        {
+            _handleReady.TrySetCanceled();
+            if (Volatile.Read(ref _handle) is { } handle)
+                await BestEffortCancelAsync(handle).ConfigureAwait(false);
+            throw new TimeoutException($"Timed out waiting for remote agent execution (target {effectiveRequest.TargetId ?? "unknown"}) after {effectiveTimeout}.");
         }
         catch (OperationCanceledException)
         {

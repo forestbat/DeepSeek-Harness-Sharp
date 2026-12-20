@@ -259,17 +259,12 @@ public static class SubagentTool
         var backend = ParseBackend(OptionalStringField(args, "backend"));
         var isRemote = !AgentTargetResolver.IsLocalTarget(target, backend);
 
-        if (isRemote && provider.InheritsParentContext)
+        if (isRemote)
         {
-            throw new SubagentException(
-                "remote subagent execution does not support forked parent context",
-                SubagentErrorCodes.UnsupportedCapability);
-        }
-        if (isRemote && config.ToolFilter is not null)
-        {
-            throw new SubagentException(
-                "remote subagent execution does not support toolFilter",
-                SubagentErrorCodes.UnsupportedCapability);
+            SubagentRuntime.AssertSupportedRemoteDelegation(
+                provider.InheritsParentContext,
+                config.ToolFilter is not null,
+                hasOutputSchema: false);
         }
 
         var parentOptions = ChildCompositionSupport.ParentAgentOptionsForDelegation(parent);

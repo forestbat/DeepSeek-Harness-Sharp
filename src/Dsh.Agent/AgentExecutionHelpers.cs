@@ -73,13 +73,13 @@ public static class AgentTargetResolver
             return explicitBackend;
         if (string.IsNullOrWhiteSpace(targetId))
             return null;
-        if (string.Equals(targetId, LocalAgentExecutionBackend.LocalTargetId, StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(targetId, AgentTargetPrefixes.Local, StringComparison.OrdinalIgnoreCase))
             return AgentBackendKind.Local;
-        if (targetId.StartsWith("fleet:", StringComparison.OrdinalIgnoreCase))
+        if (targetId.StartsWith(AgentTargetPrefixes.Fleet, StringComparison.OrdinalIgnoreCase))
             return AgentBackendKind.Fleet;
-        if (targetId.StartsWith("a2a:", StringComparison.OrdinalIgnoreCase))
+        if (targetId.StartsWith(AgentTargetPrefixes.A2a, StringComparison.OrdinalIgnoreCase))
             return AgentBackendKind.A2a;
-        if (targetId.StartsWith("acp:", StringComparison.OrdinalIgnoreCase))
+        if (targetId.StartsWith(AgentTargetPrefixes.Acp, StringComparison.OrdinalIgnoreCase))
             return AgentBackendKind.Acp;
         return null;
     }
@@ -96,6 +96,26 @@ public static class AgentTargetResolver
             return false;
         }
         return true;
+    }
+
+    public static string? FindUnsupportedRemoteOptionError(
+        string? targetId,
+        AgentBackendKind? preferredBackend,
+        AgentOptions? options,
+        string? preset = null)
+    {
+        var effectiveBackend = InferBackendKind(targetId, preferredBackend);
+        if (!AllowsModelOverride(targetId, preferredBackend, preset) && HasExplicitModelOptions(options))
+        {
+            return effectiveBackend == AgentBackendKind.Fleet && preset is { Length: > 0 }
+                ? $"Fleet external agent preset \"{preset}\" does not support explicit model options."
+                : $"{effectiveBackend} execution backend does not support overriding model or provider options.";
+        }
+        if (effectiveBackend == AgentBackendKind.A2a && preset is { Length: > 0 })
+            return $"A2A execution backend does not support agent preset \"{preset}\".";
+        if (effectiveBackend == AgentBackendKind.Fleet && options?.MaxTokens is not null)
+            return "Fleet execution backend does not support overriding maxTokens.";
+        return null;
     }
 }
 
@@ -342,5 +362,21 @@ public static class AgentExecutionSnapshotFactory
             return new(agentId, sessionId, backendKind, targetId, state, Summary: output, Completed: true, Output: output, Error: error, UpdatedAt: now, Outcome: AgentExecutionOutcome.Completed);
 
         return new(agentId, sessionId, backendKind, targetId, state, Summary: output ?? error, Completed: false, Output: output, Error: error, UpdatedAt: now, Outcome: null);
+    }
+
+    /// <summary>Converts a settled execution snapshot into uniform content blocks, cancellation/completion flags, and diagnostic error text.</summary>
+    public static (bool Succeeded, bool Cancelled, IReadOnlyList<ContentBlock> Output, string? Error) ExtractTerminalOutcome(
+        AgentExecutionSnapshot snapshot,
+        string? defaultFailedError = null)
+    {
+        if (!snapshot.Completed)
+            return (false, false, [], "remote agent did not complete");
+
+        IReadOnlyList<ContentBlock> output = snapshot.Output is { Length: > 0 } text ? [new TextBlock(text)] : [];
+        if (snapshot.Outcome == AgentExecutionOutcome.Cancelled)
+            return (false, true, output, snapshot.Error);
+        if (snapshot.Outcome == AgentExecutionOutcome.Failed || snapshot.Error is { Length: > 0 })
+            return (false, false, output, snapshot.Error ?? defaultFailedError);
+        return (true, false, output, null);
     }
 }

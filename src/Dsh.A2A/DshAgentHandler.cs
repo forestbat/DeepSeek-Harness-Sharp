@@ -114,7 +114,7 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
 
                         if (cancelRequested)
                         {
-                            CancelTaskMessage(taskState);
+                            CancelLockedTask(taskState);
                             throw new OperationCanceledException(linkedToken);
                         }
 
@@ -150,7 +150,7 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
             }
             catch (OperationCanceledException)
             {
-                CancelTaskMessage(taskState);
+                CancelLockedTask(taskState);
                 throw;
             }
             finally
@@ -185,20 +185,14 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
     public bool CancelAgentForTask(string taskId)
     {
         TaskExecution? taskState;
-        IAgent? agent;
-        MessageId? queuedId;
-        bool ownsActiveTurn;
         lock (_gate)
         {
             if (!_byTask.TryGetValue(taskId, out taskState))
                 return false;
             taskState.CancelRequested = true;
             taskState.Cts.Cancel();
-            agent = taskState.Agent;
-            queuedId = taskState.QueuedMessageId;
-            ownsActiveTurn = taskState.OwnsActiveTurn;
         }
-        CancelResolvedMessage(agent, queuedId, ownsActiveTurn);
+        CancelLockedTask(taskState);
         return true;
     }
 
@@ -451,7 +445,7 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
         return (liveAgent, seqBeforeSend, userMessage.Id, null);
     }
 
-    private void CancelTaskMessage(TaskExecution taskState)
+    private void CancelLockedTask(TaskExecution taskState)
     {
         IAgent? agent;
         MessageId? queuedId;
@@ -462,11 +456,6 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
             queuedId = taskState.QueuedMessageId;
             ownsActiveTurn = taskState.OwnsActiveTurn;
         }
-        CancelResolvedMessage(agent, queuedId, ownsActiveTurn);
-    }
-
-    private static void CancelResolvedMessage(IAgent? agent, MessageId? queuedId, bool ownsActiveTurn)
-    {
         if (agent is null)
             return;
         if (queuedId is { } id && agent is AgentLoopAgent loop)
@@ -587,70 +576,91 @@ public sealed class DshAgentHandler(Context ctx, string? provider = null, string
         long? knownStartSeq,
         MessageId? deliveredMessageId)
     {
+        if (knownStartSeq is { } knownSeq && deliveredMessageId is not null)
+            return (knownSeq, deliveredMessageId);
+
         var envelopeId = $"a2a-{taskId}";
         var floor = knownStartSeq ?? session.ResidentFrom;
-        var events = session.ResidentEvents();
+        var events = session.SnapshotEvents(floor);
 
         long? envelopeSeq = null;
         long? attributedSpliceSeq = null;
         long? lastTurnStartSeq = null;
-        for (var i = events.Count - 1; i >= 0; i--)
-        {
-            var evt = events[i];
-            if (evt.Seq < floor)
-                break;
-            switch (evt.Data)
-            {
-                case AgentEnvelopePayload payload when envelopeSeq is null
-                    && string.Equals(payload.Envelope.EnvelopeId, envelopeId, StringComparison.Ordinal):
-                    envelopeSeq = evt.Seq;
-                    break;
-                case InboxSplicePayload { Attributions: { Count: > 0 } attrs } when attributedSpliceSeq is null
-                    && attrs.Values.Any(attr => string.Equals(attr.EnvelopeId, envelopeId, StringComparison.Ordinal)):
-                    attributedSpliceSeq = evt.Seq;
-                    break;
-                case TurnStartPayload when lastTurnStartSeq is null:
-                    lastTurnStartSeq = evt.Seq;
-                    break;
-            }
-        }
-
-        var effectiveStartSeq = knownStartSeq ?? envelopeSeq ?? attributedSpliceSeq ?? lastTurnStartSeq ?? floor;
-        if (deliveredMessageId is not null)
-            return (effectiveStartSeq, deliveredMessageId);
-
         var seenEnvelope = false;
-        MessageId? afterEnvelopeId = null;
-        MessageId? firstSpliceId = null;
+        MessageId? firstAttributedSinceFloor = null;
+        MessageId? attributedAfterLastEnvelope = null;
+        MessageId? latestAttributedMessageId = null;
+        MessageId? afterAnyEnvelopeSinceFloor = null;
+        MessageId? afterLastEnvelopeId = null;
+        MessageId? firstSpliceSinceFloor = null;
+        MessageId? firstSpliceAfterLastTurnStart = null;
+
         foreach (var evt in events)
         {
-            if (evt.Seq < effectiveStartSeq)
-                continue;
             switch (evt.Data)
             {
                 case AgentEnvelopePayload payload
                     when string.Equals(payload.Envelope.EnvelopeId, envelopeId, StringComparison.Ordinal):
+                    envelopeSeq = evt.Seq;
                     seenEnvelope = true;
+                    afterLastEnvelopeId = null;
+                    attributedAfterLastEnvelope = null;
+                    break;
+                case TurnStartPayload:
+                    lastTurnStartSeq = evt.Seq;
+                    firstSpliceAfterLastTurnStart = null;
                     break;
                 case InboxSplicePayload { Inserted.Count: > 0 } splice:
-                    firstSpliceId ??= splice.Inserted[0].Id;
+                    firstSpliceSinceFloor ??= splice.Inserted[0].Id;
+                    firstSpliceAfterLastTurnStart ??= splice.Inserted[0].Id;
                     if (seenEnvelope)
-                        afterEnvelopeId ??= splice.Inserted[0].Id;
-                    if (splice.Attributions is { Count: > 0 } attributions)
                     {
-                        foreach (var message in splice.Inserted)
-                        {
-                            if (attributions.TryGetValue(message.Id.Value, out var attr)
-                                && string.Equals(attr.EnvelopeId, envelopeId, StringComparison.Ordinal))
-                            {
-                                return (effectiveStartSeq, message.Id);
-                            }
-                        }
+                        afterAnyEnvelopeSinceFloor ??= splice.Inserted[0].Id;
+                        afterLastEnvelopeId ??= splice.Inserted[0].Id;
+                    }
+                    if (FindAttributedMessageId(splice, envelopeId) is { } matchedId)
+                    {
+                        attributedSpliceSeq = evt.Seq;
+                        latestAttributedMessageId = matchedId;
+                        firstAttributedSinceFloor ??= matchedId;
+                        if (seenEnvelope)
+                            attributedAfterLastEnvelope ??= matchedId;
                     }
                     break;
             }
         }
-        return (effectiveStartSeq, afterEnvelopeId ?? firstSpliceId);
+
+        if (knownStartSeq is { } fixedStart)
+        {
+            var resolvedId = deliveredMessageId
+                ?? firstAttributedSinceFloor
+                ?? afterAnyEnvelopeSinceFloor
+                ?? firstSpliceSinceFloor;
+            return (fixedStart, resolvedId);
+        }
+
+        if (envelopeSeq is { } envSeq)
+            return (envSeq, deliveredMessageId ?? attributedAfterLastEnvelope ?? afterLastEnvelopeId);
+        if (attributedSpliceSeq is { } attrSeq)
+            return (attrSeq, deliveredMessageId ?? latestAttributedMessageId);
+        if (lastTurnStartSeq is { } turnSeq)
+            return (turnSeq, deliveredMessageId ?? firstSpliceAfterLastTurnStart);
+        return (floor, deliveredMessageId ?? firstSpliceSinceFloor);
+    }
+
+    private static MessageId? FindAttributedMessageId(InboxSplicePayload splice, string envelopeId)
+    {
+        if (splice.Attributions is not { Count: > 0 } attributions)
+            return null;
+        foreach (var message in splice.Inserted)
+        {
+            if (attributions.TryGetValue(message.Id.Value, out var attr)
+                && string.Equals(attr.EnvelopeId, envelopeId, StringComparison.Ordinal))
+            {
+                return message.Id;
+            }
+        }
+        return null;
     }
 
     private IAgent? ResolveLiveAgent(SessionRecord record, AgentRegistry? agents)

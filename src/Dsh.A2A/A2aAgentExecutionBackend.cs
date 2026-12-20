@@ -10,7 +10,7 @@ public sealed class A2aAgentExecutionBackend(
     IReadOnlyDictionary<string, A2aRemoteSettings> remotes,
     A2aRemoteClient client) : IAgentExecutionBackend
 {
-    public const string TargetPrefix = "a2a:";
+    public const string TargetPrefix = AgentTargetPrefixes.A2a;
 
     public AgentBackendKind Kind => AgentBackendKind.A2a;
 
@@ -56,10 +56,8 @@ public sealed class A2aAgentExecutionBackend(
     {
         if (request.EnforceDelegationDepth)
             throw new NotSupportedException("A2A execution backend does not support enforcing delegation depth.");
-        if (request.AgentPreset is { Length: > 0 })
-            throw new NotSupportedException($"A2A execution backend does not support agent preset \"{request.AgentPreset}\".");
-        if (AgentTargetResolver.HasExplicitModelOptions(request.AgentOptions))
-            throw new NotSupportedException("A2A execution backend does not support overriding model or provider options.");
+        if (AgentTargetResolver.FindUnsupportedRemoteOptionError(request.TargetId, AgentBackendKind.A2a, request.AgentOptions, request.AgentPreset) is { } error)
+            throw new NotSupportedException(error);
     }
 
     private (string RemoteTarget, string TargetId) ResolveRemoteTarget(AgentDispatchRequest request)
@@ -89,15 +87,35 @@ public sealed class A2aAgentExecutionBackend(
         A2aTaskResult? initialResult,
         TimeSpan waitTimeout) : IAgentExecutionHandle
     {
+        private readonly Lock _stateGate = new();
         private string? _contextId = contextId;
         private string? _lastTaskId = initialResult?.Task?.Id;
         private AgentExecutionSnapshot _latest = ToSnapshot(agentId, sessionId, targetId, initialResult);
 
         public AgentId AgentId { get; } = agentId;
-        public SessionId? SessionId { get; private set; } = sessionId;
+        public SessionId? SessionId
+        {
+            get
+            {
+                lock (_stateGate)
+                    return field;
+            }
+            private set
+            {
+                lock (_stateGate)
+                    field = value;
+            }
+        } = sessionId;
         public AgentBackendKind BackendKind => AgentBackendKind.A2a;
         public string TargetId { get; } = targetId;
-        internal bool IsCompleted => _latest.Completed;
+        internal bool IsCompleted
+        {
+            get
+            {
+                lock (_stateGate)
+                    return _latest.Completed;
+            }
+        }
 
         /// <summary>Sends a message over A2A; steering dispatches non-blocking, control intents are rejected, and caller identity follows transport auth.</summary>
         public async Task<AgentExecutionSnapshot> SendAsync(
@@ -108,65 +126,85 @@ public sealed class A2aAgentExecutionBackend(
         {
             if (intent == AgentMessageIntent.Control)
                 throw new NotSupportedException("A2A execution handles do not support Control messages.");
+            string? contextIdSnapshot;
+            lock (_stateGate)
+                contextIdSnapshot = _contextId;
             var result = await client.SendAsync(
                 remoteTarget,
                 message,
                 wait: false,
                 waitTimeout,
-                _contextId,
+                contextIdSnapshot,
                 cancellationToken).ConfigureAwait(false);
-            UpdateFromResult(result);
-            if (intent == AgentMessageIntent.Steer || _latest.Completed)
-                return _latest;
+            var snapshot = UpdateFromResult(result);
+            if (intent == AgentMessageIntent.Steer || snapshot.Completed)
+                return snapshot;
             return await WaitForCompletionAsync(cancellationToken).ConfigureAwait(false);
         }
 
         public async Task<AgentExecutionSnapshot> WaitForCompletionAsync(CancellationToken cancellationToken = default)
         {
-            if (_latest.Completed || string.IsNullOrEmpty(_lastTaskId))
-                return _latest;
+            string? lastTaskId;
+            lock (_stateGate)
+            {
+                if (_latest.Completed || string.IsNullOrEmpty(_lastTaskId))
+                    return _latest;
+                lastTaskId = _lastTaskId;
+            }
             var result = await client.PollTaskAsync(
                 remoteTarget,
-                _lastTaskId,
+                lastTaskId,
                 waitTimeout,
                 AgentId,
                 TargetId,
                 cancellationToken).ConfigureAwait(false);
-            UpdateFromResult(result);
-            return _latest;
+            return UpdateFromResult(result);
         }
 
         public async Task<AgentExecutionSnapshot> GetStatusAsync(CancellationToken cancellationToken = default)
         {
-            if (string.IsNullOrEmpty(_lastTaskId))
-                return _latest;
-            var result = await client.GetAsync(remoteTarget, _lastTaskId, cancellationToken).ConfigureAwait(false);
-            UpdateFromResult(result);
-            return _latest;
+            string? lastTaskId;
+            lock (_stateGate)
+            {
+                if (string.IsNullOrEmpty(_lastTaskId))
+                    return _latest;
+                lastTaskId = _lastTaskId;
+            }
+            var result = await client.GetAsync(remoteTarget, lastTaskId, cancellationToken).ConfigureAwait(false);
+            return UpdateFromResult(result);
         }
 
         public async Task CancelAsync(CancellationToken cancellationToken = default)
         {
-            if (string.IsNullOrEmpty(_lastTaskId))
-                return;
-            var result = await client.CancelAsync(remoteTarget, _lastTaskId, cancellationToken).ConfigureAwait(false);
+            string? lastTaskId;
+            lock (_stateGate)
+            {
+                if (string.IsNullOrEmpty(_lastTaskId))
+                    return;
+                lastTaskId = _lastTaskId;
+            }
+            var result = await client.CancelAsync(remoteTarget, lastTaskId, cancellationToken).ConfigureAwait(false);
             UpdateFromResult(result);
         }
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 
-        private void UpdateFromResult(A2aTaskResult result)
+        private AgentExecutionSnapshot UpdateFromResult(A2aTaskResult result)
         {
-            if (result.Task is { } task)
+            lock (_stateGate)
             {
-                _lastTaskId = task.Id;
-                if (!string.IsNullOrEmpty(task.ContextId))
+                if (result.Task is { } task)
                 {
-                    _contextId = task.ContextId;
-                    SessionId ??= Dsh.Llm.SessionId.Create(task.ContextId);
+                    _lastTaskId = task.Id;
+                    if (!string.IsNullOrEmpty(task.ContextId))
+                    {
+                        _contextId = task.ContextId;
+                        SessionId ??= Dsh.Llm.SessionId.Create(task.ContextId);
+                    }
                 }
+                _latest = ToSnapshot(AgentId, SessionId, TargetId, result);
+                return _latest;
             }
-            _latest = ToSnapshot(AgentId, SessionId, TargetId, result);
         }
 
         private static AgentExecutionSnapshot ToSnapshot(

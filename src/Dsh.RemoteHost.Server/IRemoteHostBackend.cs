@@ -232,6 +232,22 @@ public interface IRemoteSessionOptionsBackend
 }
 
 /**
+ * 消息关联后端: 发送消息时把客户端的 messageId 写入持久化的 UserMessage.Id。
+ * 只有实现该接口的宿主后端才会通告 `HostProtocol.MessageCorrelationCapability`。
+ */
+public interface IRemoteMessageCorrelationBackend
+{
+    Task SendMessageForClientAsync(
+        string sessionId,
+        string text,
+        IReadOnlyList<RemoteImageBlock> images,
+        MessageAttribution? attribution,
+        string? clientName,
+        string? messageId,
+        CancellationToken cancellationToken);
+}
+
+/**
  * 会话历史能以**字节区间**交付的后端: 一次给一段从帧边界开始的连续日志字节。
  *
  * 支持就通告 `HostProtocol.LogChunkCapability`, 客户端于是按"总字节 ÷ 并行度"自己切段并发取 ——

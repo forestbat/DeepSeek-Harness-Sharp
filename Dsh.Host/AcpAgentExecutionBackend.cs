@@ -8,8 +8,8 @@ namespace Dsh.Host;
 /** Adapts ExternalAgentSessions / AcpAgentSession into the unified 0.5.0 IAgentExecutionBackend contract. */
 internal sealed class AcpAgentExecutionBackend(ExternalAgentSessions agents, HostSessionRegistry sessions) : IAgentExecutionBackend
 {
-    private const string TargetPrefix = $"{AgentKinds.Acp}:";
-    private const string SessionTargetPrefix = $"{AgentKinds.Acp}:session:";
+    private const string TargetPrefix = AgentTargetPrefixes.Acp;
+    private const string SessionTargetPrefix = $"{AgentTargetPrefixes.Acp}session:";
 
     public AgentBackendKind Kind => AgentBackendKind.Acp;
 
@@ -22,14 +22,13 @@ internal sealed class AcpAgentExecutionBackend(ExternalAgentSessions agents, Hos
         ValidateDispatchConstraints(request);
 
         var waitTimeout = request.WaitTimeout ?? AgentExecutionHandlePolling.DefaultWaitTimeout;
-        if (request.SessionId is { } existing && agents.IsAcp(existing.Value))
-            return await DispatchExistingAsync(existing, request.AgentId, request.TargetId, request.Prompt, request.WaitForCompletion, waitTimeout, cancellationToken).ConfigureAwait(false);
-
-        if (request.TargetId is { } sessionTarget && sessionTarget.StartsWith(SessionTargetPrefix, StringComparison.OrdinalIgnoreCase))
-        {
-            var id = SessionId.Create(sessionTarget[SessionTargetPrefix.Length..]);
-            return await DispatchExistingAsync(id, request.AgentId, sessionTarget, request.Prompt, request.WaitForCompletion, waitTimeout, cancellationToken).ConfigureAwait(false);
-        }
+        SessionId? existingSessionId = request.SessionId is { } existing && agents.IsAcp(existing.Value)
+            ? existing
+            : request.TargetId is { } sessionTarget && sessionTarget.StartsWith(SessionTargetPrefix, StringComparison.OrdinalIgnoreCase)
+                ? SessionId.Create(sessionTarget[SessionTargetPrefix.Length..])
+                : null;
+        if (existingSessionId is { } resumedId)
+            return await DispatchExistingAsync(resumedId, request.AgentId, request.TargetId, request.Prompt, request.WaitForCompletion, waitTimeout, cancellationToken).ConfigureAwait(false);
 
         var agentKind = ResolveAgentKind(request);
         var cwd = string.IsNullOrWhiteSpace(request.Cwd) ? Environment.CurrentDirectory : request.Cwd;
@@ -67,27 +66,42 @@ internal sealed class AcpAgentExecutionBackend(ExternalAgentSessions agents, Hos
         TimeSpan waitTimeout,
         CancellationToken cancellationToken)
     {
-        var summary = sessions.Get(sessionId.Value) ?? throw new InvalidOperationException($"unknown ACP session: {sessionId.Value}");
-        if (summary.Status == HostSessionStatuses.Exited)
-            summary = await agents.ResumeAsync(sessionId.Value, cancellationToken).ConfigureAwait(false);
         int? submittedTurn = null;
         if (!string.IsNullOrWhiteSpace(prompt))
         {
-            if (agents.TryGetSession(summary.SessionId) is { } liveSession)
-                submittedTurn = liveSession.Prompt(prompt);
-            else
-                agents.Prompt(summary.SessionId, prompt);
+            submittedTurn = await PromptSessionAsync(agents, sessions, sessionId.Value, prompt, AgentMessageIntent.Task, cancellationToken).ConfigureAwait(false);
             if (waitForCompletion)
-                await WaitTurnWithCancelAsync(agents, summary.SessionId, waitTimeout, cancellationToken).ConfigureAwait(false);
+                await WaitTurnWithCancelAsync(agents, sessionId.Value, waitTimeout, cancellationToken).ConfigureAwait(false);
         }
         return new AcpExecutionHandle(
             agents,
             sessions,
             agentId ?? AgentId.FromSession(sessionId),
             sessionId,
-            targetId ?? $"{SessionTargetPrefix}{summary.SessionId}",
+            targetId ?? $"{SessionTargetPrefix}{sessionId.Value}",
             waitTimeout,
             submittedTurn);
+    }
+
+    private static async Task<int?> PromptSessionAsync(
+        ExternalAgentSessions agents,
+        HostSessionRegistry sessions,
+        string sessionId,
+        string prompt,
+        AgentMessageIntent intent,
+        CancellationToken cancellationToken)
+    {
+        var current = sessions.Get(sessionId) ?? throw new InvalidOperationException($"unknown ACP session: {sessionId}");
+        if (current.Status == HostSessionStatuses.Exited)
+            await agents.ResumeAsync(sessionId, cancellationToken).ConfigureAwait(false);
+        if (agents.TryGetSession(sessionId) is { } liveSession)
+        {
+            if (intent == AgentMessageIntent.Steer && liveSession.IsTurnRunning)
+                throw new NotSupportedException("ACP execution backend does not support steering while a turn is running.");
+            return liveSession.Prompt(prompt);
+        }
+        agents.Prompt(sessionId, prompt);
+        return null;
     }
 
     private static async Task WaitTurnWithCancelAsync(
@@ -166,13 +180,8 @@ internal sealed class AcpAgentExecutionBackend(ExternalAgentSessions agents, Hos
             MessagePrincipal? sender = null,
             CancellationToken cancellationToken = default)
         {
-            var current = sessions.Get(sessionId.Value) ?? throw new InvalidOperationException($"unknown ACP session: {sessionId.Value}");
-            if (current.Status == HostSessionStatuses.Exited)
-                await agents.ResumeAsync(sessionId.Value, cancellationToken).ConfigureAwait(false);
-            if (agents.TryGetSession(sessionId.Value) is { } liveSession)
-                Volatile.Write(ref _submittedTurn, liveSession.Prompt(message));
-            else
-                agents.Prompt(sessionId.Value, message);
+            if (await PromptSessionAsync(agents, sessions, sessionId.Value, message, intent, cancellationToken).ConfigureAwait(false) is { } startedTurn)
+                Volatile.Write(ref _submittedTurn, startedTurn);
             if (intent == AgentMessageIntent.Steer)
                 return await GetStatusAsync(cancellationToken).ConfigureAwait(false);
             await WaitTurnWithCancelAsync(agents, sessionId.Value, waitTimeout, cancellationToken).ConfigureAwait(false);

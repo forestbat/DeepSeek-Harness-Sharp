@@ -11,11 +11,12 @@ namespace Dsh.Fleet;
 
 public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDisposable
 {
-    public const string TargetPrefix = "fleet:";
+    public const string TargetPrefix = AgentTargetPrefixes.Fleet;
 
     private readonly IMachineCatalog _catalog;
     private readonly FleetClientLease _clientLease;
     private readonly HarnessHome? _home;
+    private readonly IInferenceCredentials? _credentials;
     private readonly string? _defaultCwd;
     private readonly TimeSpan _connectWait;
 
@@ -25,7 +26,8 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
             () => fleet.CreateClient(new FleetOptions { ClientName = "dsh-fleet-backend" }),
             fleet.Home.Root,
             settings?.ConnectWait,
-            fleet.Home)
+            fleet.Home,
+            fleet.Credentials)
     {
     }
 
@@ -34,13 +36,15 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
         Func<IWorkspaceClient> connect,
         string? defaultCwd = null,
         TimeSpan? connectWait = null,
-        HarnessHome? home = null)
+        HarnessHome? home = null,
+        IInferenceCredentials? credentials = null)
     {
         _catalog = catalog;
         _connectWait = connectWait ?? SessionToolSettings.DefaultConnectWait;
         _clientLease = new FleetClientLease(connect, _connectWait);
         _defaultCwd = defaultCwd;
         _home = home;
+        _credentials = credentials;
     }
 
     public AgentBackendKind Kind => AgentBackendKind.Fleet;
@@ -82,12 +86,7 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
             requiresTurnStart);
 
         if (!initialSent && request.Prompt is { Length: > 0 } prompt)
-        {
-            if (isExternalAgent)
-                await lease.Client.Agent.PromptAgentAsync(sessionId, prompt, messageId, cancellationToken).ConfigureAwait(false);
-            else
-                await lease.Client.SendMessageAsync(sessionId, prompt, [], messageId, cancellationToken).ConfigureAwait(false);
-        }
+            await SendPromptAsync(lease.Client, sessionId, prompt, messageId, isExternalAgent, cancellationToken).ConfigureAwait(false);
 
         if (request.WaitForCompletion && hasPrompt)
             await handle.WaitForTurnCompletionAsync(fromSeq, messageId, requiresTurnStart, cancellationToken).ConfigureAwait(false);
@@ -96,6 +95,17 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
     }
 
     public void Dispose() => _clientLease.Dispose();
+
+    private static Task SendPromptAsync(
+        IWorkspaceHost host,
+        string sessionId,
+        string message,
+        string? messageId,
+        bool isExternalAgent,
+        CancellationToken cancellationToken)
+        => isExternalAgent
+            ? host.Agent.PromptAgentAsync(sessionId, message, messageId, cancellationToken)
+            : host.SendMessageAsync(sessionId, message, [], messageId, cancellationToken);
 
     private string ResolveMachineName(AgentDispatchRequest request)
     {
@@ -135,7 +145,7 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
             }
         }
 
-        var (route, provider) = FleetSessionDriver.ResolveModelSpecs(_home, request.AgentOptions);
+        var (route, provider) = FleetSessionDriver.ResolveModelSpecs(_home, request.AgentOptions, _credentials);
         if (request.SessionId is { } existingSession)
         {
             if (request.EnforceDelegationDepth || HasExplicitModelOptions(request.AgentOptions))
@@ -182,6 +192,7 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
                     Mode: isDsharpPreset ? null : RemoteAgentModes.Acp,
                     Title: request.Name,
                     Route: route,
+                    Provider: provider,
                     DelegationDepth: request.DelegationDepth),
                 cancellationToken).ConfigureAwait(false);
             var isExternal = !string.Equals(started.AgentKind, HostAgentKinds.Dsharp, StringComparison.Ordinal);
@@ -233,6 +244,7 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
         string? expectedMessageId,
         bool requiresTurnStart) : IAgentExecutionHandle
     {
+        private readonly Lock _stateGate = new();
         private readonly StringBuilder _turnOutput = new();
         private long _lastSeq = initialSeq;
         private bool _awaitingTurn = awaitingTurn;
@@ -267,19 +279,14 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
             var messageId = Guid.NewGuid().ToString("N");
             if (intent == AgentMessageIntent.Steer)
             {
-                if (isExternalAgent)
-                    await lease.Client.Agent.PromptAgentAsync(sessionId.Value, message, messageId, cancellationToken).ConfigureAwait(false);
-                else
-                    await lease.Client.SendMessageAsync(sessionId.Value, message, [], messageId, cancellationToken).ConfigureAwait(false);
-                return _latest;
+                await SendPromptAsync(lease.Client, sessionId.Value, message, messageId, isExternalAgent, cancellationToken).ConfigureAwait(false);
+                lock (_stateGate)
+                    return _latest;
             }
             var (fromSeq, isRunning) = await ResolveFromSeqAsync(lease.Client, cancellationToken).ConfigureAwait(false);
             var turnRequiresStart = !supportsMessageCorrelation && fromSeq > 0 && isRunning;
             ResetTurnState(fromSeq, awaitingTurn: true, messageId, turnRequiresStart);
-            if (isExternalAgent)
-                await lease.Client.Agent.PromptAgentAsync(sessionId.Value, message, messageId, cancellationToken).ConfigureAwait(false);
-            else
-                await lease.Client.SendMessageAsync(sessionId.Value, message, [], messageId, cancellationToken).ConfigureAwait(false);
+            await SendPromptAsync(lease.Client, sessionId.Value, message, messageId, isExternalAgent, cancellationToken).ConfigureAwait(false);
             return await WaitForTurnCompletionAsync(fromSeq, messageId, turnRequiresStart, cancellationToken).ConfigureAwait(false);
         }
 
@@ -289,62 +296,65 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
             var sessions = await lease.Client.ListSessionsAsync(cancellationToken).ConfigureAwait(false);
             var summary = sessions.FirstOrDefault(item => string.Equals(item.SessionId, sessionId.Value, StringComparison.Ordinal));
             await SyncEventsFromSnapshotAsync(lease.Client, cancellationToken).ConfigureAwait(false);
-            if (summary is null && !_turnSettled)
-                return _latest;
-
-            var state = AgentExecutionSnapshotFactory.MapHostSessionStatus(summary?.Status);
-
-            if (_awaitingTurn && !_turnSettled)
+            lock (_stateGate)
             {
-                if (state == AgentLifecycleState.Disposed)
+                if (summary is null && !_turnSettled)
+                    return _latest;
+
+                var state = AgentExecutionSnapshotFactory.MapHostSessionStatus(summary?.Status);
+
+                if (_awaitingTurn && !_turnSettled)
                 {
-                    _awaitingTurn = false;
-                    _turnSettled = true;
-                    _turnError ??= "remote session exited before completing turn";
-                    _latest = AgentExecutionSnapshotFactory.Create(
-                        AgentId,
-                        SessionId,
-                        AgentBackendKind.Fleet,
-                        TargetId,
-                        AgentLifecycleState.Disposed,
-                        summary: _turnError,
-                        completed: true,
-                        error: _turnError,
-                        outcome: AgentExecutionOutcome.Failed);
+                    if (state == AgentLifecycleState.Disposed)
+                    {
+                        _awaitingTurn = false;
+                        _turnSettled = true;
+                        _turnError ??= "remote session exited before completing turn";
+                        _latest = AgentExecutionSnapshotFactory.Create(
+                            AgentId,
+                            SessionId,
+                            AgentBackendKind.Fleet,
+                            TargetId,
+                            AgentLifecycleState.Disposed,
+                            summary: _turnError,
+                            completed: true,
+                            error: _turnError,
+                            outcome: AgentExecutionOutcome.Failed);
+                        return _latest;
+                    }
+
+                    _latest = _latest with
+                    {
+                        State = AgentLifecycleState.Active,
+                        Completed = false,
+                        Outcome = null,
+                        UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    };
                     return _latest;
                 }
 
-                _latest = _latest with
+                if (_turnSettled)
                 {
-                    State = AgentLifecycleState.Active,
-                    Completed = false,
-                    Outcome = null,
-                    UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                };
-                return _latest;
-            }
+                    _latest = _latest with
+                    {
+                        State = state,
+                        Completed = true,
+                        UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    };
+                    return _latest;
+                }
 
-            if (_turnSettled)
-            {
+                var completed = state != AgentLifecycleState.Active;
                 _latest = _latest with
                 {
                     State = state,
-                    Completed = true,
+                    Summary = summary?.Summary ?? _latest.Summary,
+                    Completed = completed,
+                    Outcome = completed ? (_latest.Outcome ?? AgentExecutionOutcome.Completed) : null,
                     UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                 };
                 return _latest;
             }
-
-            var completed = state != AgentLifecycleState.Active;
-            _latest = _latest with
-            {
-                State = state,
-                Summary = summary?.Summary ?? _latest.Summary,
-                Completed = completed,
-                Outcome = completed ? (_latest.Outcome ?? AgentExecutionOutcome.Completed) : null,
-                UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-            };
-            return _latest;
         }
 
         public async Task CancelAsync(CancellationToken cancellationToken = default)
@@ -358,9 +368,14 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
 
         public async Task<AgentExecutionSnapshot> WaitForCompletionAsync(CancellationToken cancellationToken = default)
         {
-            if (_turnSettled || _latest.Completed)
-                return _latest;
-            return await SubscribeUntilTurnSettledAsync(_lastSeq, cancellationToken).ConfigureAwait(false);
+            long fromSeq;
+            lock (_stateGate)
+            {
+                if (_turnSettled || _latest.Completed)
+                    return _latest;
+                fromSeq = _lastSeq;
+            }
+            return await SubscribeUntilTurnSettledAsync(fromSeq, cancellationToken).ConfigureAwait(false);
         }
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
@@ -388,18 +403,22 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
                 {
                     if (item.Reset)
                     {
-                        _turnOutput.Clear();
-                        _activeTurn = null;
-                        _claimedTurn = null;
+                        lock (_stateGate)
+                        {
+                            _turnOutput.Clear();
+                            _activeTurn = null;
+                            _claimedTurn = null;
+                        }
                         continue;
                     }
                     if (item.Event is not { } sessionEvent)
                         continue;
-                    ConsumeTurnEvent(sessionEvent);
-                    if (_turnSettled)
-                        return _latest;
+                    var (settled, snapshot) = ConsumeTurnEvent(sessionEvent);
+                    if (settled)
+                        return snapshot;
                 }
-                return _latest;
+                lock (_stateGate)
+                    return _latest;
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && waitTimeout != Timeout.InfiniteTimeSpan)
             {
@@ -422,17 +441,18 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
         {
             try
             {
-                if (_turnSettled)
-                    return;
+                long startSeq;
+                lock (_stateGate)
+                {
+                    if (_turnSettled)
+                        return;
+                    startSeq = _lastSeq;
+                }
                 await FleetSessionDriver.ReadIncrementalEventsAsync(
                     host,
                     sessionId.Value,
-                    _lastSeq,
-                    sessionEvent =>
-                    {
-                        ConsumeTurnEvent(sessionEvent);
-                        return !_turnSettled;
-                    },
+                    startSeq,
+                    sessionEvent => !ConsumeTurnEvent(sessionEvent).Settled,
                     cancellationToken).ConfigureAwait(false);
             }
             catch (Exception error) when (error is not OperationCanceledException)
@@ -440,51 +460,55 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
             }
         }
 
-        private void ConsumeTurnEvent(SessionEvent sessionEvent)
+        private (bool Settled, AgentExecutionSnapshot Snapshot) ConsumeTurnEvent(SessionEvent sessionEvent)
         {
-            _lastSeq = Math.Max(_lastSeq, sessionEvent.Seq + 1);
-            switch (sessionEvent.Data)
+            lock (_stateGate)
             {
-                case TurnStartPayload turnStart:
-                    _activeTurn = turnStart.Turn;
-                    if (!supportsMessageCorrelation || _expectedMessageId is null)
-                        _claimedTurn ??= turnStart.Turn;
-                    break;
-                case UserMessagePayload userMessage
-                    when supportsMessageCorrelation
-                        && _expectedMessageId is { Length: > 0 } expectedId
-                        && string.Equals(userMessage.Message.Id.Value, expectedId, StringComparison.Ordinal):
-                    if (_activeTurn is { } turn)
-                        _claimedTurn ??= turn;
-                    break;
-                case AssistantMessagePayload assistant:
-                    if (ShouldConsumeTurn(assistant.Turn))
-                        AgentTurnOutcomeReader.AppendAssistantText(assistant.Message, _turnOutput);
-                    break;
-                case TurnEndPayload turnEnd:
-                    if (_activeTurn == turnEnd.Turn)
-                        _activeTurn = null;
-                    if (!ShouldSettleTurn(turnEnd.Turn))
+                _lastSeq = Math.Max(_lastSeq, sessionEvent.Seq + 1);
+                switch (sessionEvent.Data)
+                {
+                    case TurnStartPayload turnStart:
+                        _activeTurn = turnStart.Turn;
+                        if (!supportsMessageCorrelation || _expectedMessageId is null)
+                            _claimedTurn ??= turnStart.Turn;
                         break;
-                    var text = _turnOutput.ToString();
-                    var (outcome, error) = AgentTurnOutcomeReader.ClassifyTurnEnd(turnEnd.Reason);
-                    _turnError = error;
-                    _awaitingTurn = false;
-                    _turnSettled = true;
-                    _latest = AgentExecutionSnapshotFactory.Create(
-                        AgentId,
-                        SessionId,
-                        AgentBackendKind.Fleet,
-                        TargetId,
-                        AgentLifecycleState.Idle,
-                        summary: outcome == AgentExecutionOutcome.Completed
-                            ? (text.Length > 0 ? text : null)
-                            : (error ?? (text.Length > 0 ? text : null)),
-                        completed: true,
-                        output: outcome == AgentExecutionOutcome.Completed ? text : null,
-                        error: error,
-                        outcome: outcome);
-                    break;
+                    case UserMessagePayload userMessage
+                        when supportsMessageCorrelation
+                            && _expectedMessageId is { Length: > 0 } expectedId
+                            && string.Equals(userMessage.Message.Id.Value, expectedId, StringComparison.Ordinal):
+                        if (_activeTurn is { } turn)
+                            _claimedTurn ??= turn;
+                        break;
+                    case AssistantMessagePayload assistant:
+                        if (ShouldConsumeTurn(assistant.Turn))
+                            AgentTurnOutcomeReader.AppendAssistantText(assistant.Message, _turnOutput);
+                        break;
+                    case TurnEndPayload turnEnd:
+                        if (_activeTurn == turnEnd.Turn)
+                            _activeTurn = null;
+                        if (!ShouldSettleTurn(turnEnd.Turn))
+                            break;
+                        var text = _turnOutput.ToString();
+                        var (outcome, error) = AgentTurnOutcomeReader.ClassifyTurnEnd(turnEnd.Reason);
+                        _turnError = error;
+                        _awaitingTurn = false;
+                        _turnSettled = true;
+                        _latest = AgentExecutionSnapshotFactory.Create(
+                            AgentId,
+                            SessionId,
+                            AgentBackendKind.Fleet,
+                            TargetId,
+                            AgentLifecycleState.Idle,
+                            summary: outcome == AgentExecutionOutcome.Completed
+                                ? (text.Length > 0 ? text : null)
+                                : (error ?? (text.Length > 0 ? text : null)),
+                            completed: true,
+                            output: outcome == AgentExecutionOutcome.Completed ? text : null,
+                            error: error,
+                            outcome: outcome);
+                        break;
+                }
+                return (_turnSettled, _latest);
             }
         }
 
@@ -501,20 +525,25 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
 
         private void ResetTurnState(long fromSeq, bool awaitingTurn, string? expectedId, bool turnRequiresStart)
         {
-            _lastSeq = fromSeq;
-            _turnOutput.Clear();
-            _turnSettled = false;
-            _turnError = null;
-            _awaitingTurn = awaitingTurn;
-            _expectedMessageId = expectedId;
-            _requiresTurnStart = turnRequiresStart;
-            _activeTurn = null;
-            _claimedTurn = null;
+            lock (_stateGate)
+            {
+                _lastSeq = fromSeq;
+                _turnOutput.Clear();
+                _turnSettled = false;
+                _turnError = null;
+                _awaitingTurn = awaitingTurn;
+                _expectedMessageId = expectedId;
+                _requiresTurnStart = turnRequiresStart;
+                _activeTurn = null;
+                _claimedTurn = null;
+            }
         }
 
         private async Task<(long FromSeq, bool IsRunning)> ResolveFromSeqAsync(IWorkspaceHost host, CancellationToken cancellationToken)
         {
-            var fromSeq = _lastSeq;
+            long fromSeq;
+            lock (_stateGate)
+                fromSeq = _lastSeq;
             var isRunning = false;
             try
             {
@@ -523,7 +552,8 @@ public sealed class FleetAgentExecutionBackend : IAgentExecutionBackend, IDispos
                 isRunning = IsActiveStatus(summary?.Status);
                 var snapshot = await host.GetSessionSnapshotAsync(sessionId.Value, cancellationToken).ConfigureAwait(false);
                 fromSeq = snapshot.TotalEventCount;
-                _lastSeq = fromSeq;
+                lock (_stateGate)
+                    _lastSeq = fromSeq;
             }
             catch (Exception error) when (error is not OperationCanceledException)
             {

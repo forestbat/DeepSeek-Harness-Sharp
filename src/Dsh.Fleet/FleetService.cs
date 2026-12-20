@@ -1,4 +1,5 @@
 using Dsh.Boot;
+using Dsh.Llm;
 using Dsh.Runtime;
 
 namespace Dsh.Fleet;
@@ -12,6 +13,7 @@ public sealed class FleetService : IDisposable, IWorkspaceProvider
 
     private readonly object _sync = new();
     private readonly List<FleetClient> _clients = [];
+    private readonly Context? _context;
     private readonly ISshTransportAdapter? _adapter;
     private readonly Task<IAsyncDisposable>? _runtimeLease;
     private readonly bool _ownsProxy;
@@ -25,6 +27,7 @@ public sealed class FleetService : IDisposable, IWorkspaceProvider
     {
         Home = home;
         Store = new MachineStore(home);
+        _context = context;
         _log = context?.LoggerFor("fleet");
         _ownsProxy = context?.GetProp(OutboundProxy.PropName) is not OutboundProxy;
         var proxy = _ownsProxy ? new OutboundProxy() : OutboundProxy.FromContext(context!);
@@ -40,6 +43,7 @@ public sealed class FleetService : IDisposable, IWorkspaceProvider
 
     public HarnessHome Home { get; }
     public MachineStore Store { get; }
+    internal IInferenceCredentials? Credentials => _context?.Get<IInferenceCredentials>(IInferenceCredentials.ServiceName, false);
     public BorrowedOutboundRoute OutboundRoute { get; }
     public static ISshTransportAdapter? DefaultSshTransportAdapter { get; set; }
 

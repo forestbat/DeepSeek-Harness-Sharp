@@ -56,7 +56,7 @@ public sealed class ExecutionBackendsRegressionTests
         var turn2Release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var callCount = 0;
 
-        var ctx = CreateScriptedLlmContext(async (_, ct) =>
+        var ctx = V050TestHelpers.CreateScriptedLlmContext(async (_, ct) =>
         {
             var call = Interlocked.Increment(ref callCount);
             if (call == 1)
@@ -139,7 +139,7 @@ public sealed class ExecutionBackendsRegressionTests
         var turn2Release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var callCount = 0;
 
-        var ctx = CreateScriptedLlmContext(async (_, ct) =>
+        var ctx = V050TestHelpers.CreateScriptedLlmContext(async (_, ct) =>
         {
             var call = Interlocked.Increment(ref callCount);
             if (call == 1)
@@ -205,14 +205,8 @@ public sealed class ExecutionBackendsRegressionTests
     [Fact]
     public async Task F6_A2aTargetAndEndpointSanitization_RedactsQueryFragmentAndUserInfoCredentials()
     {
-        var builder = WebApplication.CreateSlimBuilder();
-        builder.Logging.ClearProviders();
-        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
-        await using var app = builder.Build();
-        string? baseUrl = null;
-        app.Run(async http =>
-        {
-            if (http.Request.Path.Value?.EndsWith("/.well-known/agent-card.json", StringComparison.Ordinal) == true)
+        await using var app = await TestA2aServer.StartAsync(
+            onCard: async (http, baseUrl) =>
             {
                 http.Response.ContentType = "application/json";
                 await http.Response.WriteAsync($$"""
@@ -227,18 +221,14 @@ public sealed class ExecutionBackendsRegressionTests
                       "skills": []
                     }
                     """, Ct);
-                return;
-            }
-            if (http.Request.Path.StartsWithSegments("/rpc", out _))
+            },
+            onRpc: async (http, id, _, _) =>
             {
-                using var reader = new StreamReader(http.Request.Body);
-                var body = await reader.ReadToEndAsync(Ct);
-                var id = JsonNode.Parse(body)!["id"]!.DeepClone();
-                await WriteTaskRpcAsync(http, id, "task-f6", "ctx-f6", "TASK_STATE_COMPLETED", "ok", Ct);
-            }
-        });
-        await app.StartAsync(Ct);
-        baseUrl = app.Urls.Single();
+                if (http.Request.Path.StartsWithSegments("/rpc", out _))
+                    await V050TestHelpers.WriteA2aTaskRpcAsync(http, id, "task-f6", "ctx-f6", "TASK_STATE_COMPLETED", "ok", Ct);
+            },
+            cancellationToken: Ct);
+        var baseUrl = app.BaseUrl;
 
         var uri = new Uri(baseUrl);
         var remotes = new Dictionary<string, A2aRemoteSettings>
@@ -271,16 +261,10 @@ public sealed class ExecutionBackendsRegressionTests
         var rpcCalls = new List<(string Route, string? Auth)>();
         var gate = new Lock();
 
-        var builder = WebApplication.CreateSlimBuilder();
-        builder.Logging.ClearProviders();
-        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
-        await using var app = builder.Build();
-        string? baseUrl = null;
-        app.Run(async http =>
-        {
-            var auth = http.Request.Headers.Authorization.ToString();
-            if (http.Request.Path == "/.well-known/agent-card.json")
+        await using var app = await TestA2aServer.StartAsync(
+            onCard: async (http, baseUrl) =>
             {
+                var auth = http.Request.Headers.Authorization.ToString();
                 lock (gate)
                     cardFetches[auth] = cardFetches.GetValueOrDefault(auth) + 1;
                 var rpcRoute = auth == "Bearer token-a" ? $"{baseUrl}/rpc-a" : $"{baseUrl}/rpc-b";
@@ -297,45 +281,21 @@ public sealed class ExecutionBackendsRegressionTests
                       "skills": []
                     }
                     """, Ct);
-                return;
-            }
-
-            using var reader = new StreamReader(http.Request.Body);
-            var body = await reader.ReadToEndAsync(Ct);
-            var doc = JsonNode.Parse(body)!.AsObject();
-            var id = doc["id"]!.DeepClone();
-            lock (gate)
-                rpcCalls.Add((http.Request.Path.Value ?? "", auth));
-
-            var reply = $"route={http.Request.Path.Value};auth={auth}";
-            var response = new JsonObject
+            },
+            onRpc: async (http, id, _, _) =>
             {
-                ["jsonrpc"] = "2.0",
-                ["id"] = id,
-                ["result"] = new JsonObject
+                var auth = http.Request.Headers.Authorization.ToString();
+                int index;
+                lock (gate)
                 {
-                    ["task"] = new JsonObject
-                    {
-                        ["id"] = $"task-{rpcCalls.Count}",
-                        ["contextId"] = "ctx-1",
-                        ["status"] = new JsonObject
-                        {
-                            ["state"] = "TASK_STATE_COMPLETED",
-                            ["message"] = new JsonObject
-                            {
-                                ["role"] = "ROLE_AGENT",
-                                ["messageId"] = $"msg-{rpcCalls.Count}",
-                                ["parts"] = new JsonArray { new JsonObject { ["text"] = reply } },
-                            },
-                        },
-                    },
-                },
-            };
-            http.Response.ContentType = "application/json";
-            await http.Response.WriteAsync(response.ToJsonString(), Ct);
-        });
-        await app.StartAsync(Ct);
-        baseUrl = app.Urls.Single();
+                    rpcCalls.Add((http.Request.Path.Value ?? "", auth));
+                    index = rpcCalls.Count;
+                }
+                var reply = $"route={http.Request.Path.Value};auth={auth}";
+                await V050TestHelpers.WriteA2aTaskRpcAsync(http, id, $"task-{index}", "ctx-1", "TASK_STATE_COMPLETED", reply, Ct);
+            },
+            cancellationToken: Ct);
+        var baseUrl = app.BaseUrl;
 
         var client = new A2aRemoteClient(new Dictionary<string, A2aRemoteSettings>
         {
@@ -363,7 +323,7 @@ public sealed class ExecutionBackendsRegressionTests
     [Fact]
     public async Task F8_A2aHost_RejectsUnauthenticatedHostAndWrongMethodBeforeReadingBody_AndReturns413WhenOversized()
     {
-        var ctx = CreateScriptedLlmContext((_, _) => Task.FromResult("ok"));
+        var ctx = V050TestHelpers.CreateScriptedLlmContext((_, _) => Task.FromResult("ok"));
         using var handler = new DshAgentHandler(ctx, "test-provider", "test-model");
         using var host = new A2aHost(handler, new A2aHostOptions(AuthToken: "top-secret"));
         host.Start();
@@ -543,8 +503,8 @@ public sealed class ExecutionBackendsRegressionTests
         var spec = new MachineSpec("gpu-1", MachineKinds.Ssh, "10.0.0.10", 22, "dev", SshAuth.Agent);
         var host = new DelayedFleetHost();
         using var fleet = new FleetAgentExecutionBackend(
-            new MemoryCatalog(spec),
-            () => new MemoryFleetClient(new MemoryFleetMachine(spec, host)));
+            new MemoryMachineCatalog(spec),
+            () => new TestFleetClient(new TestFleetMachine(spec, host)));
 
         // Non-blocking dispatch: GetStatusAsync stays incomplete until turn events arrive, then returns real Output.
         await using var nonBlocking = await fleet.DispatchAsync(new AgentDispatchRequest(
@@ -583,65 +543,38 @@ public sealed class ExecutionBackendsRegressionTests
         await using var hostBackend = await HarnessRemoteHostBackend.CreateAsync(env.App, Ct);
         var router = env.App.Ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName)!;
 
-        var scriptDir = Path.Combine(TempTree.RepositoryRoot, "tests/.scratch/test-tmp", $"f20-acp-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(scriptDir);
-        var scriptPath = Path.Combine(scriptDir, "acp-peer.sh");
-        try
-        {
-            await File.WriteAllTextAsync(scriptPath, """
-                #!/bin/sh
-                while IFS= read -r line; do
-                  id=${line#*\"id\":}
-                  id=${id%%,*}
-                  id=${id%%\}*}
-                  case "$line" in
-                    *'"method":"initialize"'*)
-                      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
-                      ;;
-                    *'"method":"session/new"'*)
-                      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"f20-acp-sess"}}\n' "$id"
-                      ;;
-                    *'"method":"session/prompt"'*)
-                      sleep 0.15
-                      if echo "$line" | grep -q "turn-two"; then
-                        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"f20-acp-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"second-acp-output"}}}}\n'
-                      else
-                        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"f20-acp-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"real-acp-output"}}}}\n'
-                      fi
-                      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
-                      ;;
-                  esac
-                done
-                """, Ct);
+        await using var acp = await AcpPeerFixture.CreateAsync(
+            "f20-acp",
+            "f20-acp-sess",
+            """
+            sleep 0.15
+            if echo "$line" | grep -q "turn-two"; then
+              printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"f20-acp-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"second-acp-output"}}}}\n'
+            else
+              printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"f20-acp-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"real-acp-output"}}}}\n'
+            fi
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            """,
+            Ct);
 
-            await using var handle = await router.DispatchAsync(new AgentDispatchRequest(
-                PreferredBackend: AgentBackendKind.Acp,
-                Prompt: "turn-one",
-                Cwd: scriptDir,
-                Name: "Misleading Session Title",
-                WaitForCompletion: true,
-                Metadata: new Dictionary<string, string>
-                {
-                    ["executable"] = "/bin/sh",
-                    ["arguments"] = scriptPath,
-                }), Ct);
+        await using var handle = await router.DispatchAsync(new AgentDispatchRequest(
+            PreferredBackend: AgentBackendKind.Acp,
+            Prompt: "turn-one",
+            Cwd: acp.DirectoryPath,
+            Name: "Misleading Session Title",
+            WaitForCompletion: true,
+            Metadata: acp.Metadata()), Ct);
 
-            var snap1 = await handle.GetStatusAsync(Ct);
-            Assert.True(snap1.Completed);
-            Assert.Equal("real-acp-output", snap1.Output);
-            Assert.Equal("real-acp-output", snap1.Summary);
-            Assert.DoesNotContain("Misleading Session Title", snap1.Output ?? "", StringComparison.Ordinal);
+        var snap1 = await handle.GetStatusAsync(Ct);
+        Assert.True(snap1.Completed);
+        Assert.Equal("real-acp-output", snap1.Output);
+        Assert.Equal("real-acp-output", snap1.Summary);
+        Assert.DoesNotContain("Misleading Session Title", snap1.Output ?? "", StringComparison.Ordinal);
 
-            var snap2 = await handle.SendAsync("turn-two", cancellationToken: Ct);
-            Assert.True(snap2.Completed);
-            Assert.Equal("second-acp-output", snap2.Output);
-            Assert.Equal("second-acp-output", snap2.Summary);
-        }
-        finally
-        {
-            if (Directory.Exists(scriptDir))
-                Directory.Delete(scriptDir, recursive: true);
-        }
+        var snap2 = await handle.SendAsync("turn-two", cancellationToken: Ct);
+        Assert.True(snap2.Completed);
+        Assert.Equal("second-acp-output", snap2.Output);
+        Assert.Equal("second-acp-output", snap2.Summary);
     }
 
     [Fact]
@@ -712,8 +645,8 @@ public sealed class ExecutionBackendsRegressionTests
         var spec = new MachineSpec("gpu-wait", MachineKinds.Ssh, "10.0.0.20", 22, "dev", SshAuth.Agent);
         var host = new DelayedFleetHost();
         using var fleet = new FleetAgentExecutionBackend(
-            new MemoryCatalog(spec),
-            () => new MemoryFleetClient(new MemoryFleetMachine(spec, host)));
+            new MemoryMachineCatalog(spec),
+            () => new TestFleetClient(new TestFleetMachine(spec, host)));
 
         await using var fleetHandle = await fleet.DispatchAsync(new AgentDispatchRequest(
             TargetId: "fleet:gpu-wait",
@@ -740,54 +673,27 @@ public sealed class ExecutionBackendsRegressionTests
             await using var env = await GuiTestEnvironment.CreateIsolatedAsync();
             await using var hostBackend = await HarnessRemoteHostBackend.CreateAsync(env.App, Ct);
             var router = env.App.Ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName)!;
-            var scriptDir = Path.Combine(TempTree.RepositoryRoot, "tests/.scratch/test-tmp", $"n2-acp-{Guid.NewGuid():N}");
-            Directory.CreateDirectory(scriptDir);
-            var scriptPath = Path.Combine(scriptDir, "acp-peer.sh");
-            try
-            {
-                await File.WriteAllTextAsync(scriptPath, """
-                    #!/bin/sh
-                    while IFS= read -r line; do
-                      id=${line#*\"id\":}
-                      id=${id%%,*}
-                      id=${id%%\}*}
-                      case "$line" in
-                        *'"method":"initialize"'*)
-                          printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
-                          ;;
-                        *'"method":"session/new"'*)
-                          printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"n2-acp-sess"}}\n' "$id"
-                          ;;
-                        *'"method":"session/prompt"'*)
-                          sleep 0.1
-                          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"n2-acp-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"acp-waited-output"}}}}\n'
-                          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
-                          ;;
-                      esac
-                    done
-                    """, Ct);
+            await using var acp = await AcpPeerFixture.CreateAsync(
+                "n2-acp",
+                "n2-acp-sess",
+                """
+                sleep 0.1
+                printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"n2-acp-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"acp-waited-output"}}}}\n'
+                printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+                """,
+                Ct);
 
-                await using var acpHandle = await router.DispatchAsync(new AgentDispatchRequest(
-                    PreferredBackend: AgentBackendKind.Acp,
-                    Prompt: "async-turn",
-                    Cwd: scriptDir,
-                    WaitForCompletion: false,
-                    Metadata: new Dictionary<string, string>
-                    {
-                        ["executable"] = "/bin/sh",
-                        ["arguments"] = scriptPath,
-                    }), Ct);
+            await using var acpHandle = await router.DispatchAsync(new AgentDispatchRequest(
+                PreferredBackend: AgentBackendKind.Acp,
+                Prompt: "async-turn",
+                Cwd: acp.DirectoryPath,
+                WaitForCompletion: false,
+                Metadata: acp.Metadata()), Ct);
 
-                var acpDone = await acpHandle.WaitForCompletionAsync(Ct);
-                Assert.True(acpDone.Completed);
-                Assert.Equal(AgentExecutionOutcome.Completed, acpDone.Outcome);
-                Assert.Equal("acp-waited-output", acpDone.Output);
-            }
-            finally
-            {
-                if (Directory.Exists(scriptDir))
-                    Directory.Delete(scriptDir, recursive: true);
-            }
+            var acpDone = await acpHandle.WaitForCompletionAsync(Ct);
+            Assert.True(acpDone.Completed);
+            Assert.Equal(AgentExecutionOutcome.Completed, acpDone.Outcome);
+            Assert.Equal("acp-waited-output", acpDone.Output);
         }
     }
 
@@ -797,8 +703,8 @@ public sealed class ExecutionBackendsRegressionTests
         var spec = new MachineSpec("remote-box", MachineKinds.Ssh, "10.0.0.20", 22, "dev", SshAuth.Agent);
         var agentHost = new AgentCapableFleetHost();
         using var fleet = new FleetAgentExecutionBackend(
-            new MemoryCatalog(spec),
-            () => new MemoryFleetClient(new MemoryFleetMachine(spec, agentHost)));
+            new MemoryMachineCatalog(spec),
+            () => new TestFleetClient(new TestFleetMachine(spec, agentHost)));
 
         // 1. Non-dsharp preset must pass Mode = RemoteAgentModes.Acp.
         await using var acpHandle = await fleet.DispatchAsync(new AgentDispatchRequest(
@@ -848,14 +754,8 @@ public sealed class ExecutionBackendsRegressionTests
 
         var rpcCalls = new List<string>();
         var cardMode = "cross-origin";
-        var cardBuilder = WebApplication.CreateSlimBuilder();
-        cardBuilder.Logging.ClearProviders();
-        cardBuilder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
-        await using var cardApp = cardBuilder.Build();
-        string? cardBaseUrl = null;
-        cardApp.Run(async http =>
-        {
-            if (http.Request.Path == "/.well-known/agent-card.json")
+        var cardApp = await TestA2aServer.StartAsync(
+            onCard: async (http, _) =>
             {
                 var interfaces = cardMode switch
                 {
@@ -878,36 +778,26 @@ public sealed class ExecutionBackendsRegressionTests
                       "skills": []
                     }
                     """, Ct);
-                return;
-            }
+            },
+            onRpc: async (http, id, _, _) =>
+            {
+                lock (rpcCalls)
+                    rpcCalls.Add($"card:{http.Request.Path.Value}");
+                await V050TestHelpers.WriteA2aTaskRpcAsync(http, id, "task-1", "ctx-1", "TASK_STATE_COMPLETED", $"card:{http.Request.Path.Value}", Ct);
+            },
+            cancellationToken: Ct);
+        await using var _cardApp = cardApp;
+        var cardBaseUrl = cardApp.BaseUrl;
 
-            using var reader = new StreamReader(http.Request.Body);
-            var body = await reader.ReadToEndAsync(Ct);
-            var doc = JsonNode.Parse(body)!.AsObject();
-            var id = doc["id"]!.DeepClone();
-            lock (rpcCalls)
-                rpcCalls.Add($"card:{http.Request.Path.Value}");
-            await WriteCompletedRpcAsync(http, id, $"card:{http.Request.Path.Value}", Ct);
-        });
-        await cardApp.StartAsync(Ct);
-        cardBaseUrl = cardApp.Urls.Single();
-
-        var rpcBuilder = WebApplication.CreateSlimBuilder();
-        rpcBuilder.Logging.ClearProviders();
-        rpcBuilder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
-        await using var rpcApp = rpcBuilder.Build();
-        rpcApp.Run(async http =>
-        {
-            using var reader = new StreamReader(http.Request.Body);
-            var body = await reader.ReadToEndAsync(Ct);
-            var doc = JsonNode.Parse(body)!.AsObject();
-            var id = doc["id"]!.DeepClone();
-            lock (rpcCalls)
-                rpcCalls.Add($"rpc:{http.Request.Path.Value}");
-            await WriteCompletedRpcAsync(http, id, $"rpc:{http.Request.Path.Value}", Ct);
-        });
-        await rpcApp.StartAsync(Ct);
-        var dedicatedRpcUrl = rpcApp.Urls.Single();
+        await using var rpcApp = await TestA2aServer.StartAsync(
+            onRpc: async (http, id, _, _) =>
+            {
+                lock (rpcCalls)
+                    rpcCalls.Add($"rpc:{http.Request.Path.Value}");
+                await V050TestHelpers.WriteA2aTaskRpcAsync(http, id, "task-1", "ctx-1", "TASK_STATE_COMPLETED", $"rpc:{http.Request.Path.Value}", Ct);
+            },
+            cancellationToken: Ct);
+        var dedicatedRpcUrl = rpcApp.BaseUrl;
 
         var client = new A2aRemoteClient(new Dictionary<string, A2aRemoteSettings>
         {
@@ -942,15 +832,8 @@ public sealed class ExecutionBackendsRegressionTests
     public async Task R2_F19_A2aClientAndBackend_SanitizeDisplayedAndErrorUrls_WhileKeepingPrivateCredentials()
     {
         var seenTokens = new List<string>();
-        var builder = WebApplication.CreateSlimBuilder();
-        builder.Logging.ClearProviders();
-        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
-        await using var app = builder.Build();
-        string? baseUrl = null;
-        app.Run(async http =>
-        {
-            var auth = http.Request.Headers.Authorization.ToString();
-            if (http.Request.Path == "/.well-known/agent-card.json")
+        await using var app = await TestA2aServer.StartAsync(
+            onCard: async (http, baseUrl) =>
             {
                 if (http.Request.Query.ContainsKey("badcard") || http.Request.Headers.ContainsKey("badcard"))
                 {
@@ -971,20 +854,16 @@ public sealed class ExecutionBackendsRegressionTests
                       "skills": []
                     }
                     """, Ct);
-                return;
-            }
-
-            lock (seenTokens)
-                seenTokens.Add(auth);
-            using var reader = new StreamReader(http.Request.Body);
-            var body = await reader.ReadToEndAsync(Ct);
-            var doc = JsonNode.Parse(body)!.AsObject();
-            var id = doc["id"]!.DeepClone();
-            var method = doc["method"]?.GetValue<string>();
-            await WriteTaskRpcAsync(http, id, "task-1", "ctx-1", "TASK_STATE_COMPLETED", "ok-with-secret", Ct, wrapInTask: method == "SendMessage");
-        });
-        await app.StartAsync(Ct);
-        baseUrl = app.Urls.Single();
+            },
+            onRpc: async (http, id, method, _) =>
+            {
+                var auth = http.Request.Headers.Authorization.ToString();
+                lock (seenTokens)
+                    seenTokens.Add(auth);
+                await V050TestHelpers.WriteA2aTaskRpcAsync(http, id, "task-1", "ctx-1", "TASK_STATE_COMPLETED", "ok-with-secret", Ct, wrapInTask: method == "SendMessage");
+            },
+            cancellationToken: Ct);
+        var baseUrl = app.BaseUrl;
 
         var client = new A2aRemoteClient(new Dictionary<string, A2aRemoteSettings>(), cardCacheTtl: TimeSpan.Zero);
 
@@ -1052,7 +931,7 @@ public sealed class ExecutionBackendsRegressionTests
         var turnRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var callCount = 0;
 
-        var ctx = CreateScriptedLlmContext(async (_, ct) =>
+        var ctx = V050TestHelpers.CreateScriptedLlmContext(async (_, ct) =>
         {
             if (Interlocked.Increment(ref callCount) == 1)
             {
@@ -1135,7 +1014,7 @@ public sealed class ExecutionBackendsRegressionTests
         var turn1Release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var callCount = 0;
 
-        var ctx = CreateScriptedLlmContext(async (_, ct) =>
+        var ctx = V050TestHelpers.CreateScriptedLlmContext(async (_, ct) =>
         {
             var call = Interlocked.Increment(ref callCount);
             if (call == 1)
@@ -1224,8 +1103,8 @@ public sealed class ExecutionBackendsRegressionTests
         // 1. Correlated host ignores unrelated turn 1 and settles only on turn 2 matching generated messageId.
         var correlatedHost = new CorrelatedFleetHost();
         using var fleet = new FleetAgentExecutionBackend(
-            new MemoryCatalog(spec),
-            () => new MemoryFleetClient(new MemoryFleetMachine(spec, correlatedHost)));
+            new MemoryMachineCatalog(spec),
+            () => new TestFleetClient(new TestFleetMachine(spec, correlatedHost)));
 
         var sessionId = correlatedHost.SeedExistingSession("sess-corr", status: HostSessionStatuses.Running);
         correlatedHost.AppendUnrelatedTurnStart(sessionId, turn: 1);
@@ -1273,8 +1152,8 @@ public sealed class ExecutionBackendsRegressionTests
         // 3. Legacy host without MessageCorrelationCapability on an already-running session (fromSeq > 0) requires TurnStartPayload.
         var legacyRunningHost = new CorrelatedFleetHost(supportsCorrelation: false);
         using var legacyFleet = new FleetAgentExecutionBackend(
-            new MemoryCatalog(spec),
-            () => new MemoryFleetClient(new MemoryFleetMachine(spec, legacyRunningHost)));
+            new MemoryMachineCatalog(spec),
+            () => new TestFleetClient(new TestFleetMachine(spec, legacyRunningHost)));
         var legacySessionId = legacyRunningHost.SeedExistingSession("sess-legacy", status: HostSessionStatuses.Running);
         legacyRunningHost.AppendUnrelatedTurnStart(legacySessionId, turn: 1);
 
@@ -1303,8 +1182,8 @@ public sealed class ExecutionBackendsRegressionTests
         var spec = new MachineSpec("opt-box", MachineKinds.Ssh, "10.0.0.21", 22, "dev", SshAuth.Agent);
         var noOptionsHost = new CorrelatedFleetHost(supportsSessionOptions: false, supportsAgents: false);
         using var noOptFleet = new FleetAgentExecutionBackend(
-            new MemoryCatalog(spec),
-            () => new MemoryFleetClient(new MemoryFleetMachine(spec, noOptionsHost)));
+            new MemoryMachineCatalog(spec),
+            () => new TestFleetClient(new TestFleetMachine(spec, noOptionsHost)));
 
         await Assert.ThrowsAsync<NotSupportedException>(() => noOptFleet.DispatchAsync(new AgentDispatchRequest(
             TargetId: "fleet:opt-box",
@@ -1326,8 +1205,8 @@ public sealed class ExecutionBackendsRegressionTests
 
         var capableHost = new CorrelatedFleetHost(supportsSessionOptions: true, supportsAgents: true);
         using var capFleet = new FleetAgentExecutionBackend(
-            new MemoryCatalog(spec),
-            () => new MemoryFleetClient(new MemoryFleetMachine(spec, capableHost)));
+            new MemoryMachineCatalog(spec),
+            () => new TestFleetClient(new TestFleetMachine(spec, capableHost)));
 
         // External preset rejects EnforceDelegationDepth and explicit AgentOptions.
         await Assert.ThrowsAsync<NotSupportedException>(() => capFleet.DispatchAsync(new AgentDispatchRequest(
@@ -1448,58 +1327,32 @@ public sealed class ExecutionBackendsRegressionTests
         var returnImmediate = true;
         var nextState = "TASK_STATE_WORKING";
 
-        var builder = WebApplication.CreateSlimBuilder();
-        builder.Logging.ClearProviders();
-        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
-        await using var app = builder.Build();
-        string? baseUrl = null;
-        app.Run(async http =>
-        {
-            if (http.Request.Path == "/.well-known/agent-card.json")
+        await using var app = await TestA2aServer.StartAsync(
+            onRpc: async (http, id, method, doc) =>
             {
-                http.Response.ContentType = "application/json";
-                await http.Response.WriteAsync($$"""
-                    {
-                      "name": "cancel-a2a",
-                      "description": "test",
-                      "version": "1.0",
-                      "supportedInterfaces": [{"url":"{{baseUrl}}","protocolBinding":"JSONRPC","protocolVersion":"1.0"}],
-                      "capabilities": {"streaming": false},
-                      "defaultInputModes": ["text/plain"],
-                      "defaultOutputModes": ["text/plain"],
-                      "skills": []
-                    }
-                    """, Ct);
-                return;
-            }
-            using var reader = new StreamReader(http.Request.Body);
-            var body = await reader.ReadToEndAsync(Ct);
-            var doc = JsonNode.Parse(body)!.AsObject();
-            var id = doc["id"]!.DeepClone();
-            var method = doc["method"]!.GetValue<string>();
-            if (method == "SendMessage")
-            {
-                returnImmediate = doc["params"]?["configuration"]?["returnImmediately"]?.GetValue<bool>() ?? false;
-                sendEntered.TrySetResult();
-                await WriteTaskRpcAsync(http, id, "task-wait-1", "ctx-wait-1", nextState, "partial-ignored", Ct);
-                return;
-            }
-            if (method == "GetTask")
-            {
-                getTaskEntered.TrySetResult();
-                await WriteTaskRpcAsync(http, id, "task-wait-1", "ctx-wait-1", nextState, "partial-ignored", Ct, wrapInTask: false);
-                return;
-            }
-            if (method == "CancelTask")
-            {
-                var taskId = doc["params"]?["id"]?.GetValue<string>() ?? "";
-                cancelCalled.TrySetResult(taskId);
-                await WriteTaskRpcAsync(http, id, taskId, "ctx-wait-1", "TASK_STATE_CANCELED", null, Ct, wrapInTask: false);
-                return;
-            }
-        });
-        await app.StartAsync(Ct);
-        baseUrl = app.Urls.Single();
+                if (method == "SendMessage")
+                {
+                    returnImmediate = doc["params"]?["configuration"]?["returnImmediately"]?.GetValue<bool>() ?? false;
+                    sendEntered.TrySetResult();
+                    await V050TestHelpers.WriteA2aTaskRpcAsync(http, id, "task-wait-1", "ctx-wait-1", nextState, "partial-ignored", Ct);
+                    return;
+                }
+                if (method == "GetTask")
+                {
+                    getTaskEntered.TrySetResult();
+                    await V050TestHelpers.WriteA2aTaskRpcAsync(http, id, "task-wait-1", "ctx-wait-1", nextState, "partial-ignored", Ct, wrapInTask: false);
+                    return;
+                }
+                if (method == "CancelTask")
+                {
+                    var taskId = doc["params"]?["id"]?.GetValue<string>() ?? "";
+                    cancelCalled.TrySetResult(taskId);
+                    await V050TestHelpers.WriteA2aTaskRpcAsync(http, id, taskId, "ctx-wait-1", "TASK_STATE_CANCELED", null, Ct, wrapInTask: false);
+                }
+            },
+            cardName: "cancel-a2a",
+            cancellationToken: Ct);
+        var baseUrl = app.BaseUrl;
 
         // 1. A2aRemoteClient sends ReturnImmediately = true when waiting and cancels remote task if caller cancels during PollAsync.
         var client = new A2aRemoteClient(new Dictionary<string, A2aRemoteSettings>(), cardCacheTtl: TimeSpan.Zero);
@@ -1584,106 +1437,54 @@ public sealed class ExecutionBackendsRegressionTests
         await using var hostBackend = await HarnessRemoteHostBackend.CreateAsync(env.App, Ct);
         var router = env.App.Ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName)!;
 
-        var scriptDir = Path.Combine(TempTree.RepositoryRoot, "tests/.scratch/test-tmp", $"r3-acp-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(scriptDir);
-        var scriptPath = Path.Combine(scriptDir, "acp-slow.sh");
-        try
-        {
-            await File.WriteAllTextAsync(scriptPath, """
-                #!/bin/sh
-                while IFS= read -r line; do
-                  id=${line#*\"id\":}
-                  id=${id%%,*}
-                  id=${id%%\}*}
-                  case "$line" in
-                    *'"method":"initialize"'*)
-                      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
-                      ;;
-                    *'"method":"session/new"'*)
-                      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"r3-acp-sess"}}\n' "$id"
-                      ;;
-                    *'"method":"session/prompt"'*)
-                      sleep 0.5
-                      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"r3-acp-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"acp-after-timeout"}}}}\n'
-                      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
-                      ;;
-                  esac
-                done
-                """, Ct);
+        await using var acp = await AcpPeerFixture.CreateAsync(
+            "r3-acp",
+            "r3-acp-sess",
+            """
+            sleep 0.5
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"r3-acp-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"acp-after-timeout"}}}}\n'
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            """,
+            Ct);
 
-            await using var acpHandle = await router.DispatchAsync(new AgentDispatchRequest(
-                PreferredBackend: AgentBackendKind.Acp,
-                Prompt: "slow-turn",
-                Cwd: scriptDir,
-                WaitForCompletion: false,
-                Metadata: new Dictionary<string, string>
-                {
-                    ["executable"] = "/bin/sh",
-                    ["arguments"] = scriptPath,
-                },
-                WaitTimeout: TimeSpan.FromMilliseconds(100)), Ct);
+        await using var acpHandle = await router.DispatchAsync(new AgentDispatchRequest(
+            PreferredBackend: AgentBackendKind.Acp,
+            Prompt: "slow-turn",
+            Cwd: acp.DirectoryPath,
+            WaitForCompletion: false,
+            Metadata: acp.Metadata(),
+            WaitTimeout: TimeSpan.FromMilliseconds(100)), Ct);
 
-            await Assert.ThrowsAsync<TimeoutException>(() => acpHandle.WaitForCompletionAsync(Ct));
-            await V050TestHelpers.WaitUntilAsync(
-                () => acpHandle.GetStatusAsync(Ct).GetAwaiter().GetResult().Completed,
-                Ct,
-                timeoutMs: 3000);
-            var completed = await acpHandle.GetStatusAsync(Ct);
-            Assert.True(completed.Completed);
-            Assert.Equal(AgentExecutionOutcome.Completed, completed.Outcome);
-            Assert.Equal("acp-after-timeout", completed.Output);
-        }
-        finally
-        {
-            if (Directory.Exists(scriptDir))
-                Directory.Delete(scriptDir, recursive: true);
-        }
+        await Assert.ThrowsAsync<TimeoutException>(() => acpHandle.WaitForCompletionAsync(Ct));
+        await V050TestHelpers.WaitUntilAsync(
+            () => acpHandle.GetStatusAsync(Ct).GetAwaiter().GetResult().Completed,
+            Ct,
+            timeoutMs: 3000);
+        var completed = await acpHandle.GetStatusAsync(Ct);
+        Assert.True(completed.Completed);
+        Assert.Equal(AgentExecutionOutcome.Completed, completed.Outcome);
+        Assert.Equal("acp-after-timeout", completed.Output);
     }
 
     [Fact]
     public async Task R3_A2aExecutionHandle_RejectsControl_MapsSteerNonBlocking_AndDisposesPluginClient()
     {
-        var builder = WebApplication.CreateSlimBuilder();
-        builder.Logging.ClearProviders();
-        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
-        await using var app = builder.Build();
-        string? baseUrl = null;
         var calls = 0;
-        app.Run(async http =>
-        {
-            if (http.Request.Path == "/.well-known/agent-card.json")
+        await using var app = await TestA2aServer.StartAsync(
+            onRpc: async (http, id, method, _) =>
             {
-                http.Response.ContentType = "application/json";
-                await http.Response.WriteAsync($$"""
-                    {
-                      "name": "steer-a2a",
-                      "description": "test",
-                      "version": "1.0",
-                      "supportedInterfaces": [{"url":"{{baseUrl}}","protocolBinding":"JSONRPC","protocolVersion":"1.0"}],
-                      "capabilities": {"streaming": false},
-                      "defaultInputModes": ["text/plain"],
-                      "defaultOutputModes": ["text/plain"],
-                      "skills": []
-                    }
-                    """, Ct);
-                return;
-            }
-            using var reader = new StreamReader(http.Request.Body);
-            var body = await reader.ReadToEndAsync(Ct);
-            var doc = JsonNode.Parse(body)!.AsObject();
-            var id = doc["id"]!.DeepClone();
-            var method = doc["method"]!.GetValue<string>();
-            if (method == "SendMessage")
-            {
-                var n = Interlocked.Increment(ref calls);
-                await WriteTaskRpcAsync(http, id, $"task-s-{n}", "ctx-steer", "TASK_STATE_WORKING", null, Ct);
-                return;
-            }
-            if (method == "GetTask")
-                await WriteTaskRpcAsync(http, id, "task-s-1", "ctx-steer", "TASK_STATE_WORKING", null, Ct, wrapInTask: false);
-        });
-        await app.StartAsync(Ct);
-        baseUrl = app.Urls.Single();
+                if (method == "SendMessage")
+                {
+                    var n = Interlocked.Increment(ref calls);
+                    await V050TestHelpers.WriteA2aTaskRpcAsync(http, id, $"task-s-{n}", "ctx-steer", "TASK_STATE_WORKING", null, Ct);
+                    return;
+                }
+                if (method == "GetTask")
+                    await V050TestHelpers.WriteA2aTaskRpcAsync(http, id, "task-s-1", "ctx-steer", "TASK_STATE_WORKING", null, Ct, wrapInTask: false);
+            },
+            cardName: "steer-a2a",
+            cancellationToken: Ct);
+        var baseUrl = app.BaseUrl;
 
         using var client = new A2aRemoteClient(new Dictionary<string, A2aRemoteSettings>(), cardCacheTtl: TimeSpan.Zero);
         var backend = new A2aAgentExecutionBackend(new Dictionary<string, A2aRemoteSettings>(), client);
@@ -1738,19 +1539,6 @@ public sealed class ExecutionBackendsRegressionTests
         }
     }
 
-    private static Context CreateScriptedLlmContext(Func<GenerateOptions, CancellationToken, Task<string>> respond)
-    {
-        var ctx = new Context();
-        _ = new SessionStore(ctx);
-        _ = new SystemPrompt(ctx, new SystemPromptConfig());
-        _ = new ToolRuntime(ctx);
-        var llm = new LlmRuntime(ctx);
-        _ = new AgentRegistry(ctx);
-        _ = new AgentLoop(ctx);
-        llm.RegisterAdapter(["test-provider"], new AsyncScriptedAdapter("test-provider", respond));
-        return ctx;
-    }
-
     private static A2AMessage UserMessage(string text, string? contextId = null) => new()
     {
         MessageId = Guid.NewGuid().ToString("N"),
@@ -1772,37 +1560,6 @@ public sealed class ExecutionBackendsRegressionTests
         throw new TimeoutException($"task {taskId} did not reach a terminal state");
     }
 
-    private static Task WriteCompletedRpcAsync(HttpContext http, JsonNode id, string text, CancellationToken ct)
-        => WriteTaskRpcAsync(http, id, "task-1", "ctx-1", "TASK_STATE_COMPLETED", text, ct);
-
-    private static async Task WriteTaskRpcAsync(HttpContext http, JsonNode id, string taskId, string contextId, string state, string? text, CancellationToken ct, bool wrapInTask = true)
-    {
-        var parts = text is null ? new JsonArray() : new JsonArray { new JsonObject { ["text"] = text } };
-        var taskObj = new JsonObject
-        {
-            ["id"] = taskId,
-            ["contextId"] = contextId,
-            ["status"] = new JsonObject
-            {
-                ["state"] = state,
-                ["message"] = new JsonObject
-                {
-                    ["role"] = "ROLE_AGENT",
-                    ["messageId"] = $"msg-{Guid.NewGuid():N}",
-                    ["parts"] = parts,
-                },
-            },
-        };
-        var response = new JsonObject
-        {
-            ["jsonrpc"] = "2.0",
-            ["id"] = id,
-            ["result"] = wrapInTask ? new JsonObject { ["task"] = taskObj } : taskObj,
-        };
-        http.Response.ContentType = "application/json";
-        await http.Response.WriteAsync(response.ToJsonString(), ct);
-    }
-
     private static async Task<string> SendRawHttpAndReadAsync(Uri endpoint, string rawRequest)
     {
         using var tcp = new TcpClient();
@@ -1818,25 +1575,6 @@ public sealed class ExecutionBackendsRegressionTests
         var buffer = new byte[4096];
         var read = await stream.ReadAsync(buffer, Ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), Ct);
         return Encoding.UTF8.GetString(buffer, 0, read);
-    }
-
-    private sealed class AsyncScriptedAdapter(
-        string provider,
-        Func<GenerateOptions, CancellationToken, Task<string>> respond) : LlmAdapter
-    {
-        public override LlmProviderInfo ProviderInfo { get; } = new(provider, provider);
-        public override ResolvedRetryPolicy ProviderRetryPolicy => ResolvedRetryPolicy.Resolve(null, "test");
-
-        public override async IAsyncEnumerable<StreamChunk> Stream(
-            GenerateOptions options,
-            [EnumeratorCancellation] CancellationToken cancellationToken)
-        {
-            var text = await respond(options, cancellationToken);
-            yield return new StreamChunk.BlockStart(0, "text");
-            yield return new StreamChunk.TextDelta(0, text);
-            yield return new StreamChunk.BlockEnd(0, new TextBlock(text));
-            yield return new StreamChunk.Finish(new FinishReason.Stop());
-        }
     }
 
     private sealed class AttributionOnlyMessageBus(Context ctx) : IAgentMessageBus
@@ -1871,221 +1609,139 @@ public sealed class ExecutionBackendsRegressionTests
 
     }
 
-    private sealed class MemoryCatalog(params MachineSpec[] machines) : IMachineCatalog
-    {
-        private readonly FleetConfig _config = new([.. machines], new DeploySettings());
-        public string FilePath => "memory://fleet";
-        public FleetConfig Load() => _config;
-        public void Save(FleetConfig config) { }
-        public bool Remove(string name) => false;
-        public void Validate(IReadOnlyList<MachineSpec> list) { }
-    }
-
-    private sealed class MemoryFleetClient(params IWorkspaceMachine[] machines) : IWorkspaceClient
-    {
-        public Task WhenDisposed => Task.CompletedTask;
-        public event Action? Changed;
-        public IReadOnlyList<IWorkspaceMachine> Machines => machines;
-        public IWorkspaceMachine? Find(string name) => machines.FirstOrDefault(m => m.Machine.Name == name);
-        public void Start() => Changed?.Invoke();
-        public Task WaitSettledAsync(CancellationToken cancellationToken) => Task.CompletedTask;
-        public IReadOnlyList<FleetMachineStatus> Statuses() => [];
-        public IReadOnlyList<FleetSession> Sessions() => [];
-        public IReadOnlyList<FleetMachineGroup> Groups() => [];
-        public IReadOnlyList<FleetPendingItem> Pending() => [];
-        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
-    }
-
-    private sealed class MemoryFleetMachine(MachineSpec spec, IWorkspaceHost host) : IWorkspaceMachine
-    {
-        public MachineSpec Machine { get; } = spec;
-        public MachineConnectionState State => MachineConnectionState.Connected;
-        public string? Detail => null;
-        public HostInfo? Info => new(HostProtocol.Version, "1.0.0", "linux", "/tmp");
-        public HostHelloResponse? Hello => host.Hello;
-        public IReadOnlyList<RemoteSessionSummary> Sessions => [];
-        public RemotePendingList Pending => new([], []);
-        public RemoteNotifyPage? Notifications => null;
-        public int UnreadNotifications => 0;
-        public IWorkspaceMachineNetwork Network => throw new NotSupportedException();
-        public event Action<IWorkspaceMachine>? StateChanged { add { } remove { } }
-        public event Action<IWorkspaceMachine>? SessionsChanged { add { } remove { } }
-        public event Action<IWorkspaceMachine>? SubagentsChanged { add { } remove { } }
-        public event Action<IWorkspaceMachine>? PendingChanged { add { } remove { } }
-        public event Action<IWorkspaceMachine, RemoteNotificationChange?>? NotificationsChanged { add { } remove { } }
-        public void Start() { }
-        public void RequestReconnect() { }
-        public Task WaitSettledAsync(CancellationToken cancellationToken) => Task.CompletedTask;
-        public Task<WorkspaceHostLease> WaitConnectedAsync(CancellationToken cancellationToken)
-            => Task.FromResult(new WorkspaceHostLease(host, cancellationToken, Task.CompletedTask));
-        public IAsyncEnumerable<RemoteSessionEvent> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken)
-            => host.SubscribeAsync(sessionId, fromSeq, cancellationToken);
-        public Task AttachPtyAsync(string ptyId, Stream input, Stream output, CancellationToken cancellationToken,
-            Func<IWorkspaceHost, CancellationToken, Task>? prepare = null) => throw new NotSupportedException();
-        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
-    }
-
     private sealed class CorrelatedFleetHost(
         bool supportsCorrelation = true,
         bool supportsSessionOptions = false,
-        bool supportsAgents = false) : IWorkspaceHost, IWorkspaceAgents
+        bool supportsAgents = false) : InMemoryWorkspaceHost, IWorkspaceAgents
     {
-        private readonly Dictionary<string, List<SessionEvent>> _events = new(StringComparer.Ordinal);
-        private readonly List<RemoteSessionSummary> _summaries = [];
-
         public List<string> SentMessageIds { get; } = [];
         public List<long> SnapshotFromOffsets { get; } = [];
         public List<RemoteSessionCreateRequest> CreateRequests { get; } = [];
         public TurnEndReason NextEndReason { get; set; } = new TurnEndReason.Completed();
 
-        public HostHelloResponse Hello { get; } = new(true, HostProtocol.Version, "1.0.0", null, []);
-        public bool Supports(string capability) => capability switch
+        public override bool Supports(string capability) => capability switch
         {
             HostProtocol.MessageCorrelationCapability => supportsCorrelation,
             HostProtocol.SessionOptionsCapability => supportsSessionOptions,
             AgentProtocol.Capability => supportsAgents,
             _ => false,
         };
-        public Task<long> PingAsync(CancellationToken cancellationToken = default) => Task.FromResult(1L);
-        public Task<HostInfo> InfoAsync(CancellationToken cancellationToken = default)
-            => Task.FromResult(new HostInfo(HostProtocol.Version, "1.0.0", "linux", "/tmp"));
-        public Task<bool> ShutdownAsync(CancellationToken cancellationToken = default) => Task.FromResult(false);
-        public IWorkspaceAgents Agent => this;
-        public T? GetCapability<T>() where T : class => null;
-        public IWorkspaceFiles Files => throw new NotSupportedException();
-        public IWorkspaceGit Git => throw new NotSupportedException();
-        public IWorkspaceNotifications Notifications => throw new NotSupportedException();
-        public IWorkspaceSessionEditing SessionEditing => throw new NotSupportedException();
-        public IWorkspacePlugins Plugins => throw new NotSupportedException();
-        public IWorkspaceNetwork Network => throw new NotSupportedException();
-        public IWorkspaceTerminals Pty => throw new NotSupportedException();
+        public override IWorkspaceAgents Agent => this;
 
         public string SeedExistingSession(string id, string status = HostSessionStatuses.Idle)
         {
-            _summaries.Add(new RemoteSessionSummary(id, "/tmp", status, 0, id, null, 0));
-            _events[id] = [];
+            lock (Events)
+            {
+                Summaries.Add(new RemoteSessionSummary(id, "/tmp", status, 0, id, null, 0));
+                Events[id] = [];
+            }
             return id;
         }
 
         public void SetStatus(string sessionId, string status)
         {
-            var idx = _summaries.FindIndex(s => s.SessionId == sessionId);
-            if (idx >= 0)
-                _summaries[idx] = _summaries[idx] with { Status = status };
+            lock (Events)
+            {
+                var idx = Summaries.FindIndex(s => s.SessionId == sessionId);
+                if (idx >= 0)
+                    Summaries[idx] = Summaries[idx] with { Status = status };
+            }
         }
 
         public void AppendUnrelatedTurnStart(string sessionId, int turn)
         {
-            var list = _events[sessionId];
-            var start = new TurnStartPayload(turn);
-            list.Add(new SessionEvent { Type = start.Type, Seq = list.Count, Time = 0, Data = start });
-            var user = new UserMessagePayload(new UserMessage
+            lock (Events)
             {
-                Id = MessageId.Create($"unrelated-{turn}"),
-                Content = [new TextBlock("unrelated")],
-            });
-            list.Add(new SessionEvent { Type = user.Type, Seq = list.Count, Time = 0, Data = user });
+                var list = Events[sessionId];
+                var start = new TurnStartPayload(turn);
+                list.Add(new SessionEvent { Type = start.Type, Seq = list.Count, Time = 0, Data = start });
+                var user = new UserMessagePayload(new UserMessage
+                {
+                    Id = MessageId.Create($"unrelated-{turn}"),
+                    Content = [new TextBlock("unrelated")],
+                });
+                list.Add(new SessionEvent { Type = user.Type, Seq = list.Count, Time = 0, Data = user });
+            }
         }
 
         public void AppendUnrelatedTurnCompletion(string sessionId, int turn, string text)
         {
-            var list = _events[sessionId];
-            var assistant = new AssistantMessagePayload(turn, 1, MessageFactory.CreateAssistantMessage([new TextBlock(text)], "p", "m"));
-            list.Add(new SessionEvent { Type = assistant.Type, Seq = list.Count, Time = 0, Data = assistant });
-            var end = new TurnEndPayload(turn, new TurnEndReason.Completed());
-            list.Add(new SessionEvent { Type = end.Type, Seq = list.Count, Time = 0, Data = end });
+            lock (Events)
+            {
+                var list = Events[sessionId];
+                var assistant = new AssistantMessagePayload(turn, 1, MessageFactory.CreateAssistantMessage([new TextBlock(text)], "p", "m"));
+                list.Add(new SessionEvent { Type = assistant.Type, Seq = list.Count, Time = 0, Data = assistant });
+                var end = new TurnEndPayload(turn, new TurnEndReason.Completed());
+                list.Add(new SessionEvent { Type = end.Type, Seq = list.Count, Time = 0, Data = end });
+            }
         }
 
         public void AppendCorrelatedTurn(string sessionId, int turn, string messageId, string text, TurnEndReason reason)
         {
-            var list = _events[sessionId];
-            var start = new TurnStartPayload(turn);
-            list.Add(new SessionEvent { Type = start.Type, Seq = list.Count, Time = 0, Data = start });
-            var user = new UserMessagePayload(new UserMessage
+            lock (Events)
             {
-                Id = MessageId.Create(messageId),
-                Content = [new TextBlock("correlated")],
-            });
-            list.Add(new SessionEvent { Type = user.Type, Seq = list.Count, Time = 0, Data = user });
-            var assistant = new AssistantMessagePayload(turn, 1, MessageFactory.CreateAssistantMessage([new TextBlock(text)], "p", "m"));
-            list.Add(new SessionEvent { Type = assistant.Type, Seq = list.Count, Time = 0, Data = assistant });
-            var end = new TurnEndPayload(turn, reason);
-            list.Add(new SessionEvent { Type = end.Type, Seq = list.Count, Time = 0, Data = end });
+                var list = Events[sessionId];
+                var start = new TurnStartPayload(turn);
+                list.Add(new SessionEvent { Type = start.Type, Seq = list.Count, Time = 0, Data = start });
+                var user = new UserMessagePayload(new UserMessage
+                {
+                    Id = MessageId.Create(messageId),
+                    Content = [new TextBlock("correlated")],
+                });
+                list.Add(new SessionEvent { Type = user.Type, Seq = list.Count, Time = 0, Data = user });
+                var assistant = new AssistantMessagePayload(turn, 1, MessageFactory.CreateAssistantMessage([new TextBlock(text)], "p", "m"));
+                list.Add(new SessionEvent { Type = assistant.Type, Seq = list.Count, Time = 0, Data = assistant });
+                var end = new TurnEndPayload(turn, reason);
+                list.Add(new SessionEvent { Type = end.Type, Seq = list.Count, Time = 0, Data = end });
+            }
         }
 
-        public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken = default)
-            => Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([.. _summaries]);
-
-        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null)
+        public override Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null)
             => CreateSessionAsync(new RemoteSessionCreateRequest(cwd, route, provider), cancellationToken);
 
-        public Task<RemoteSessionSummary> CreateSessionAsync(RemoteSessionCreateRequest request, CancellationToken cancellationToken = default)
+        public override Task<RemoteSessionSummary> CreateSessionAsync(RemoteSessionCreateRequest request, CancellationToken cancellationToken = default)
         {
             CreateRequests.Add(request);
             var id = $"corr-{Guid.NewGuid():N}";
             var summary = new RemoteSessionSummary(id, request.Cwd, HostSessionStatuses.Idle, 0, id, null, 0);
-            _summaries.Add(summary);
-            _events[id] = [];
+            lock (Events)
+            {
+                Summaries.Add(summary);
+                Events[id] = [];
+            }
             return Task.FromResult(summary);
         }
 
-        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null)
-            => Task.FromResult(_summaries.First(s => s.SessionId == sessionId));
-
-        public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, CancellationToken cancellationToken = default)
-        {
-            var list = _events[sessionId];
-            return Task.FromResult(new RemoteSessionSnapshot(
-                new SessionHeader { Version = 0, Id = SessionId.Create(sessionId), CreatedAt = 0, IsSeeded = false },
-                [.. list],
-                list.Count));
-        }
-
-        public Task<RemoteSessionSnapshot> GetSessionSnapshotFromAsync(string sessionId, long fromEvent, CancellationToken cancellationToken = default)
+        public override Task<RemoteSessionSnapshot> GetSessionSnapshotFromAsync(string sessionId, long fromEvent, CancellationToken cancellationToken = default)
         {
             SnapshotFromOffsets.Add(fromEvent);
-            var list = _events[sessionId];
-            var page = list.Where(ev => ev.Seq >= fromEvent).Take(1).ToList();
-            return Task.FromResult(new RemoteSessionSnapshot(
-                new SessionHeader { Version = 0, Id = SessionId.Create(sessionId), CreatedAt = 0, IsSeeded = false },
-                page,
-                list.Count));
+            lock (Events)
+            {
+                var list = Events[sessionId];
+                var page = list.Where(ev => ev.Seq >= fromEvent).Take(1).ToList();
+                return Task.FromResult(new RemoteSessionSnapshot(
+                    new SessionHeader { Version = 0, Id = SessionId.Create(sessionId), CreatedAt = 0, IsSeeded = false },
+                    page,
+                    list.Count));
+            }
         }
 
-        public async IAsyncEnumerable<RemoteSessionEvent> SubscribeAsync(
-            string sessionId,
-            long fromSeq,
-            [EnumeratorCancellation] CancellationToken cancellationToken = default)
-        {
-            await Task.Yield();
-            foreach (var ev in _events[sessionId].Where(e => e.Seq >= fromSeq))
-                yield return new RemoteSessionEvent(sessionId, ev);
-        }
-
-        public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken = default)
+        public override Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken = default)
             => SendMessageAsync(sessionId, text, images, null, cancellationToken);
 
-        public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, string? messageId, CancellationToken cancellationToken = default)
+        public override Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, string? messageId, CancellationToken cancellationToken = default)
         {
             if (messageId is not null)
                 SentMessageIds.Add(messageId);
             if (text is "cancel-me" or "fail-me")
             {
-                var turn = _events[sessionId].Count + 1;
+                int turn;
+                lock (Events)
+                    turn = Events[sessionId].Count + 1;
                 AppendCorrelatedTurn(sessionId, turn, messageId ?? Guid.NewGuid().ToString("N"), "ignored", NextEndReason);
             }
             return Task.CompletedTask;
         }
-
-        public Task InterruptAsync(string sessionId, CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task<IReadOnlyList<string>> ListToolsAsync(string sessionId, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<string>>([]);
-        public IAsyncEnumerable<RemotePendingChange> PendingChangesAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task<bool> RespondApprovalAsync(string requestId, bool allow, string? reason = null, CancellationToken cancellationToken = default, bool rememberForSession = false, bool cancelled = false) => Task.FromResult(false);
-        public Task<bool> RespondQuestionAsync(string requestId, IReadOnlyList<RemoteQuestionAnswerItem> answers, CancellationToken cancellationToken = default, string status = "answered", string? reason = null) => Task.FromResult(false);
-        public Task<RemotePendingList> ListPendingAsync(CancellationToken cancellationToken = default) => Task.FromResult(new RemotePendingList([], []));
-        public Task<IReadOnlyList<RemoteSessionSummary>> ListHostSessionsAsync(CancellationToken cancellationToken = default) => ListSessionsAsync(cancellationToken);
-        public IAsyncEnumerable<RemoteSessionChange> HostSessionChangesAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public IAsyncEnumerable<RemoteSubagentChange> SubagentChangesAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
 
         public Task<IReadOnlyList<RemoteAgentCatalogEntry>> AgentCatalogAsync(CancellationToken cancellationToken = default)
             => Task.FromResult<IReadOnlyList<RemoteAgentCatalogEntry>>([]);
@@ -2278,73 +1934,27 @@ public sealed class ExecutionBackendsRegressionTests
         }
     }
 
-    private sealed class DelayedFleetHost : IWorkspaceHost
+    private sealed class DelayedFleetHost : InMemoryWorkspaceHost
     {
-        private readonly Dictionary<string, List<SessionEvent>> _events = new(StringComparer.Ordinal);
         private readonly Dictionary<string, SemaphoreSlim> _signals = new(StringComparer.Ordinal);
-        private readonly List<RemoteSessionSummary> _summaries = [];
 
         public TaskCompletionSource SubscribeEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public List<string> InterruptedSessions { get; } = [];
-        public HostHelloResponse Hello { get; } = new(true, HostProtocol.Version, "1.0.0", null, []);
-        public bool Supports(string capability) => false;
-        public Task<long> PingAsync(CancellationToken cancellationToken = default) => Task.FromResult(1L);
-        public Task<HostInfo> InfoAsync(CancellationToken cancellationToken = default) => Task.FromResult(new HostInfo(HostProtocol.Version, "1.0.0", "linux", "/tmp"));
-        public Task<bool> ShutdownAsync(CancellationToken cancellationToken = default) => Task.FromResult(false);
-        public IWorkspaceAgents Agent => throw new NotSupportedException();
-        public T? GetCapability<T>() where T : class => null;
-        public IWorkspaceFiles Files => throw new NotSupportedException();
-        public IWorkspaceGit Git => throw new NotSupportedException();
-        public IWorkspaceNotifications Notifications => throw new NotSupportedException();
-        public IWorkspaceSessionEditing SessionEditing => throw new NotSupportedException();
-        public IWorkspacePlugins Plugins => throw new NotSupportedException();
-        public IWorkspaceNetwork Network => throw new NotSupportedException();
-        public IWorkspaceTerminals Pty => throw new NotSupportedException();
-        public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken = default)
-            => Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([.. _summaries]);
 
-        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null)
+        public override Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null)
         {
             var id = $"delayed-{Guid.NewGuid():N}";
             var summary = new RemoteSessionSummary(id, cwd, HostSessionStatuses.Running, 0, id, null, 0);
-            _summaries.Add(summary);
-            lock (_events)
+            lock (Events)
             {
-                _events[id] = [];
+                Summaries.Add(summary);
+                Events[id] = [];
                 _signals[id] = new SemaphoreSlim(0);
             }
             return Task.FromResult(summary);
         }
 
-        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null)
-            => Task.FromResult(_summaries.First(s => s.SessionId == sessionId));
-
-        public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, CancellationToken cancellationToken = default)
-        {
-            lock (_events)
-            {
-                var list = _events[sessionId];
-                return Task.FromResult(new RemoteSessionSnapshot(
-                    new SessionHeader { Version = 0, Id = SessionId.Create(sessionId), CreatedAt = 0, IsSeeded = false },
-                    [.. list],
-                    list.Count));
-            }
-        }
-
-        public Task<RemoteSessionSnapshot> GetSessionSnapshotFromAsync(string sessionId, long fromEvent, CancellationToken cancellationToken = default)
-        {
-            lock (_events)
-            {
-                var list = _events[sessionId];
-                var sliced = list.Where(ev => ev.Seq >= fromEvent).ToList();
-                return Task.FromResult(new RemoteSessionSnapshot(
-                    new SessionHeader { Version = 0, Id = SessionId.Create(sessionId), CreatedAt = 0, IsSeeded = false },
-                    sliced,
-                    list.Count));
-            }
-        }
-
-        public async IAsyncEnumerable<RemoteSessionEvent> SubscribeAsync(
+        public override async IAsyncEnumerable<RemoteSessionEvent> SubscribeAsync(
             string sessionId,
             long fromSeq,
             [EnumeratorCancellation] CancellationToken cancellationToken = default)
@@ -2355,9 +1965,9 @@ public sealed class ExecutionBackendsRegressionTests
             {
                 List<SessionEvent> batch;
                 SemaphoreSlim? signal;
-                lock (_events)
+                lock (Events)
                 {
-                    batch = _events.TryGetValue(sessionId, out var list)
+                    batch = Events.TryGetValue(sessionId, out var list)
                         ? list.Where(e => e.Seq >= nextSeq).ToList()
                         : [];
                     _signals.TryGetValue(sessionId, out signal);
@@ -2374,67 +1984,55 @@ public sealed class ExecutionBackendsRegressionTests
             }
         }
 
-        public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken = default)
-            => Task.CompletedTask;
-
         public void EmitTurnCompletion(string sessionId, string text)
         {
-            lock (_events)
+            lock (Events)
             {
-                var list = _events[sessionId];
+                var list = Events[sessionId];
                 var seq = list.Count;
                 var assistant = new AssistantMessagePayload(1, 1, MessageFactory.CreateAssistantMessage([new TextBlock(text)], "p", "m"));
                 var turnEnd = new TurnEndPayload(1, new TurnEndReason.Completed());
                 list.Add(new SessionEvent { Type = assistant.Type, Seq = seq, Time = 0, Data = assistant });
                 list.Add(new SessionEvent { Type = turnEnd.Type, Seq = seq + 1, Time = 0, Data = turnEnd });
-                var idx = _summaries.FindIndex(s => s.SessionId == sessionId);
+                var idx = Summaries.FindIndex(s => s.SessionId == sessionId);
                 if (idx >= 0)
-                    _summaries[idx] = _summaries[idx] with { Status = HostSessionStatuses.Idle };
+                    Summaries[idx] = Summaries[idx] with { Status = HostSessionStatuses.Idle };
                 if (_signals.TryGetValue(sessionId, out var signal))
                     signal.Release();
             }
         }
 
-        public Task InterruptAsync(string sessionId, CancellationToken cancellationToken = default)
+        public override Task InterruptAsync(string sessionId, CancellationToken cancellationToken = default)
         {
             InterruptedSessions.Add(sessionId);
             return Task.CompletedTask;
         }
-
-        public Task<IReadOnlyList<string>> ListToolsAsync(string sessionId, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<string>>([]);
-        public IAsyncEnumerable<RemotePendingChange> PendingChangesAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task<bool> RespondApprovalAsync(string requestId, bool allow, string? reason = null, CancellationToken cancellationToken = default, bool rememberForSession = false, bool cancelled = false) => Task.FromResult(false);
-        public Task<bool> RespondQuestionAsync(string requestId, IReadOnlyList<RemoteQuestionAnswerItem> answers, CancellationToken cancellationToken = default, string status = "answered", string? reason = null) => Task.FromResult(false);
-        public Task<RemotePendingList> ListPendingAsync(CancellationToken cancellationToken = default) => Task.FromResult(new RemotePendingList([], []));
-        public Task<IReadOnlyList<RemoteSessionSummary>> ListHostSessionsAsync(CancellationToken cancellationToken = default) => ListSessionsAsync(cancellationToken);
-        public IAsyncEnumerable<RemoteSessionChange> HostSessionChangesAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public IAsyncEnumerable<RemoteSubagentChange> SubagentChangesAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
     }
 
-    private sealed class AgentCapableFleetHost : IWorkspaceHost, IWorkspaceAgents
+    private sealed class AgentCapableFleetHost(bool supportsSessionOptions = false) : InMemoryWorkspaceHost, IWorkspaceAgents
     {
-        private readonly Dictionary<string, List<SessionEvent>> _events = new(StringComparer.Ordinal);
-        private readonly List<RemoteSessionSummary> _summaries = [];
-
         public List<RemoteAgentStartRequest> StartRequests { get; } = [];
         public List<string> StoppedSessions { get; } = [];
         public string? ForceReturnedKind { get; set; }
-        public HostHelloResponse Hello { get; } = new(true, HostProtocol.Version, "1.0.0", null, [AgentProtocol.Capability]);
-        public bool Supports(string capability) => string.Equals(capability, AgentProtocol.Capability, StringComparison.Ordinal);
-        public IWorkspaceAgents Agent => this;
-        public T? GetCapability<T>() where T : class => this as T;
-        public Task<long> PingAsync(CancellationToken cancellationToken = default) => Task.FromResult(1L);
-        public Task<HostInfo> InfoAsync(CancellationToken cancellationToken = default) => Task.FromResult(new HostInfo(HostProtocol.Version, "1.0.0", "linux", "/tmp"));
-        public Task<bool> ShutdownAsync(CancellationToken cancellationToken = default) => Task.FromResult(false);
-        public IWorkspaceFiles Files => throw new NotSupportedException();
-        public IWorkspaceGit Git => throw new NotSupportedException();
-        public IWorkspaceNotifications Notifications => throw new NotSupportedException();
-        public IWorkspaceSessionEditing SessionEditing => throw new NotSupportedException();
-        public IWorkspacePlugins Plugins => throw new NotSupportedException();
-        public IWorkspaceNetwork Network => throw new NotSupportedException();
-        public IWorkspaceTerminals Pty => throw new NotSupportedException();
+        public override HostHelloResponse Hello { get; } = new(
+            true,
+            HostProtocol.Version,
+            "1.0.0",
+            null,
+            supportsSessionOptions
+                ? [AgentProtocol.Capability, HostProtocol.SessionOptionsCapability]
+                : [AgentProtocol.Capability]);
+        public override bool Supports(string capability)
+            => string.Equals(capability, AgentProtocol.Capability, StringComparison.Ordinal)
+                || (supportsSessionOptions && string.Equals(capability, HostProtocol.SessionOptionsCapability, StringComparison.Ordinal));
+        public override IWorkspaceAgents Agent => this;
+        public override T? GetCapability<T>() where T : class => this as T;
 
-        public void AddSummary(RemoteSessionSummary summary) => _summaries.Add(summary);
+        public void AddSummary(RemoteSessionSummary summary)
+        {
+            lock (Events)
+                Summaries.Add(summary);
+        }
 
         public Task<IReadOnlyList<RemoteAgentCatalogEntry>> AgentCatalogAsync(CancellationToken cancellationToken = default)
             => Task.FromResult<IReadOnlyList<RemoteAgentCatalogEntry>>([]);
@@ -2455,7 +2053,6 @@ public sealed class ExecutionBackendsRegressionTests
                 0,
                 0,
                 null);
-            _summaries.Add(summary);
             var list = new List<SessionEvent>();
             if (request.InitialPrompt is { Length: > 0 } prompt)
             {
@@ -2464,7 +2061,11 @@ public sealed class ExecutionBackendsRegressionTests
                 list.Add(new SessionEvent { Type = assistant.Type, Seq = 0, Time = 0, Data = assistant });
                 list.Add(new SessionEvent { Type = turnEnd.Type, Seq = 1, Time = 0, Data = turnEnd });
             }
-            _events[id] = list;
+            lock (Events)
+            {
+                Summaries.Add(summary);
+                Events[id] = list;
+            }
             return Task.FromResult(summary);
         }
 
@@ -2478,53 +2079,15 @@ public sealed class ExecutionBackendsRegressionTests
         }
 
         public Task<RemoteSessionSummary> ResumeAgentAsync(string sessionId, CancellationToken cancellationToken = default)
-            => Task.FromResult(_summaries.First(s => s.SessionId == sessionId));
-
-        public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken = default)
-            => Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([.. _summaries]);
-
-        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null) => throw new NotSupportedException();
-        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null) => throw new NotSupportedException();
-
-        public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, CancellationToken cancellationToken = default)
         {
-            var list = _events.TryGetValue(sessionId, out var existing) ? existing : [];
-            return Task.FromResult(new RemoteSessionSnapshot(
-                new SessionHeader { Version = 0, Id = SessionId.Create(sessionId), CreatedAt = 0, IsSeeded = false },
-                [.. list],
-                list.Count));
+            lock (Events)
+                return Task.FromResult(Summaries.First(s => s.SessionId == sessionId));
         }
 
-        public Task<RemoteSessionSnapshot> GetSessionSnapshotFromAsync(string sessionId, long fromEvent, CancellationToken cancellationToken = default)
-        {
-            var list = _events.TryGetValue(sessionId, out var existing) ? existing : [];
-            var sliced = list.Where(ev => ev.Seq >= fromEvent).ToList();
-            return Task.FromResult(new RemoteSessionSnapshot(
-                new SessionHeader { Version = 0, Id = SessionId.Create(sessionId), CreatedAt = 0, IsSeeded = false },
-                sliced,
-                list.Count));
-        }
-
-        public async IAsyncEnumerable<RemoteSessionEvent> SubscribeAsync(
-            string sessionId,
-            long fromSeq,
-            [EnumeratorCancellation] CancellationToken cancellationToken = default)
-        {
-            await Task.Yield();
-            foreach (var ev in _events[sessionId].Where(e => e.Seq >= fromSeq))
-                yield return new RemoteSessionEvent(sessionId, ev);
-        }
-
-        public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task InterruptAsync(string sessionId, CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task<IReadOnlyList<string>> ListToolsAsync(string sessionId, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<string>>([]);
-        public IAsyncEnumerable<RemotePendingChange> PendingChangesAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task<bool> RespondApprovalAsync(string requestId, bool allow, string? reason = null, CancellationToken cancellationToken = default, bool rememberForSession = false, bool cancelled = false) => Task.FromResult(false);
-        public Task<bool> RespondQuestionAsync(string requestId, IReadOnlyList<RemoteQuestionAnswerItem> answers, CancellationToken cancellationToken = default, string status = "answered", string? reason = null) => Task.FromResult(false);
-        public Task<RemotePendingList> ListPendingAsync(CancellationToken cancellationToken = default) => Task.FromResult(new RemotePendingList([], []));
-        public Task<IReadOnlyList<RemoteSessionSummary>> ListHostSessionsAsync(CancellationToken cancellationToken = default) => ListSessionsAsync(cancellationToken);
-        public IAsyncEnumerable<RemoteSessionChange> HostSessionChangesAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public IAsyncEnumerable<RemoteSubagentChange> SubagentChangesAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public override Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null)
+            => throw new NotSupportedException();
+        public override Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null)
+            => throw new NotSupportedException();
     }
 
     [Fact]
@@ -2532,14 +2095,8 @@ public sealed class ExecutionBackendsRegressionTests
     {
         var cardFetches = 0;
         var getTaskCalls = 0;
-        var builder = WebApplication.CreateSlimBuilder();
-        builder.Logging.ClearProviders();
-        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
-        await using var app = builder.Build();
-        string? baseUrl = null;
-        app.Run(async http =>
-        {
-            if (http.Request.Path == "/.well-known/agent-card.json")
+        await using var app = await TestA2aServer.StartAsync(
+            onCard: async (http, baseUrl) =>
             {
                 Interlocked.Increment(ref cardFetches);
                 http.Response.ContentType = "application/json";
@@ -2555,28 +2112,24 @@ public sealed class ExecutionBackendsRegressionTests
                       "skills": []
                     }
                     """, Ct);
-                return;
-            }
-            using var reader = new StreamReader(http.Request.Body);
-            var body = await reader.ReadToEndAsync(Ct);
-            var doc = JsonNode.Parse(body)!.AsObject();
-            var id = doc["id"]!.DeepClone();
-            var method = doc["method"]!.GetValue<string>();
-            if (method == "SendMessage")
+            },
+            onRpc: async (http, id, method, _) =>
             {
-                await WriteTaskRpcAsync(http, id, "task-poll-1", "ctx-poll", "TASK_STATE_WORKING", null, Ct);
-                return;
-            }
-            if (method == "GetTask")
-            {
-                var n = Interlocked.Increment(ref getTaskCalls);
-                var state = n >= 3 ? "TASK_STATE_COMPLETED" : "TASK_STATE_WORKING";
-                var text = n >= 3 ? "done-single-conn" : null;
-                await WriteTaskRpcAsync(http, id, "task-poll-1", "ctx-poll", state, text, Ct, wrapInTask: false);
-            }
-        });
-        await app.StartAsync(Ct);
-        baseUrl = app.Urls.Single();
+                if (method == "SendMessage")
+                {
+                    await V050TestHelpers.WriteA2aTaskRpcAsync(http, id, "task-poll-1", "ctx-poll", "TASK_STATE_WORKING", null, Ct);
+                    return;
+                }
+                if (method == "GetTask")
+                {
+                    var n = Interlocked.Increment(ref getTaskCalls);
+                    var state = n >= 3 ? "TASK_STATE_COMPLETED" : "TASK_STATE_WORKING";
+                    var text = n >= 3 ? "done-single-conn" : null;
+                    await V050TestHelpers.WriteA2aTaskRpcAsync(http, id, "task-poll-1", "ctx-poll", state, text, Ct, wrapInTask: false);
+                }
+            },
+            cancellationToken: Ct);
+        var baseUrl = app.BaseUrl;
 
         using var client = new A2aRemoteClient(new Dictionary<string, A2aRemoteSettings>(), cardCacheTtl: TimeSpan.Zero);
         var backend = new A2aAgentExecutionBackend(new Dictionary<string, A2aRemoteSettings>(), client);
@@ -2593,7 +2146,7 @@ public sealed class ExecutionBackendsRegressionTests
 
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var ctx = CreateScriptedLlmContext(async (_, token) =>
+        var ctx = V050TestHelpers.CreateScriptedLlmContext(async (_, token) =>
         {
             entered.TrySetResult();
             try
@@ -2624,8 +2177,8 @@ public sealed class ExecutionBackendsRegressionTests
         var specB = new MachineSpec("gpu-2", MachineKinds.Ssh, "10.0.0.11", 22, "dev", SshAuth.Agent);
         var host = new DelayedFleetHost();
         using var fleet = new FleetAgentExecutionBackend(
-            new MemoryCatalog(specA, specB),
-            () => new MemoryFleetClient(new MemoryFleetMachine(specA, host)));
+            new MemoryMachineCatalog(specA, specB),
+            () => new TestFleetClient(new TestFleetMachine(specA, host)));
         var fleetErr = await Assert.ThrowsAsync<ArgumentException>(() => fleet.DispatchAsync(
             new AgentDispatchRequest(PreferredBackend: AgentBackendKind.Fleet, Prompt: "hi"), Ct));
         Assert.Contains("fleet:gpu-1", fleetErr.Message, StringComparison.Ordinal);
@@ -2654,49 +2207,26 @@ public sealed class ExecutionBackendsRegressionTests
         // 3. A2A PollTaskAsync bounds each GetTask RPC call by DefaultRpcTimeout rather than hanging until outer deadline.
         var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
         var getTaskEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var builder = WebApplication.CreateBuilder();
-        builder.Logging.ClearProviders();
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
-        await using var app = builder.Build();
-        app.MapGet("/.well-known/agent-card.json", async http =>
-        {
-            http.Response.ContentType = "application/json";
-            await http.Response.WriteAsync($$"""
+        await using var app = await TestA2aServer.StartAsync(
+            onRpc: async (http, id, method, _) =>
+            {
+                if (method == "SendMessage")
                 {
-                  "name": "stall-agent",
-                  "description": "stall test",
-                  "version": "1.0",
-                  "supportedInterfaces": [{"url":"{{app.Urls.Single()}}","protocolBinding":"JSONRPC","protocolVersion":"1.0"}],
-                  "capabilities": {},
-                  "defaultInputModes": ["text/plain"],
-                  "defaultOutputModes": ["text/plain"],
-                  "skills": []
+                    await V050TestHelpers.WriteA2aTaskRpcAsync(http, id, "task-rpc-timeout", "ctx-timeout", "TASK_STATE_WORKING", null, Ct);
+                    return;
                 }
-                """, Ct);
-        });
-        app.MapPost("/", async http =>
-        {
-            using var reader = new StreamReader(http.Request.Body);
-            var body = await reader.ReadToEndAsync(Ct);
-            var doc = JsonNode.Parse(body)!.AsObject();
-            var id = doc["id"]!.DeepClone();
-            var method = doc["method"]!.GetValue<string>();
-            if (method == "SendMessage")
-            {
-                await WriteTaskRpcAsync(http, id, "task-rpc-timeout", "ctx-timeout", "TASK_STATE_WORKING", null, Ct);
-                return;
-            }
-            if (method == "GetTask")
-            {
-                getTaskEntered.TrySetResult();
-                await Task.Delay(Timeout.InfiniteTimeSpan, http.RequestAborted);
-            }
-        });
-        await app.StartAsync(Ct);
+                if (method == "GetTask")
+                {
+                    getTaskEntered.TrySetResult();
+                    await Task.Delay(Timeout.InfiniteTimeSpan, http.RequestAborted);
+                }
+            },
+            cardName: "stall-agent",
+            cancellationToken: Ct);
         using var timedClient = new A2aRemoteClient(new Dictionary<string, A2aRemoteSettings>(), clock: clock);
         var timedBackend = new A2aAgentExecutionBackend(new Dictionary<string, A2aRemoteSettings>(), timedClient);
         await using var timedHandle = await timedBackend.DispatchAsync(new AgentDispatchRequest(
-            TargetId: $"a2a:{app.Urls.Single()}",
+            TargetId: $"a2a:{app.BaseUrl}",
             Prompt: "hang-gettask",
             WaitForCompletion: false), Ct);
         var waitTask = timedHandle.WaitForCompletionAsync(Ct);
@@ -2715,60 +2245,245 @@ public sealed class ExecutionBackendsRegressionTests
         await using var hostBackend = await HarnessRemoteHostBackend.CreateAsync(env.App, Ct);
         var router = env.App.Ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName)!;
 
-        var scriptDir = Path.Combine(TempTree.RepositoryRoot, "tests/.scratch/test-tmp", $"acp-steer-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(scriptDir);
-        var scriptPath = Path.Combine(scriptDir, "acp-steer-peer.sh");
-        var promptLog = Path.Combine(scriptDir, "prompts.log");
+        await using var acp = await AcpPeerFixture.CreateAsync(
+            "acp-steer",
+            "acp-steer-sess",
+            """
+            printf '%s\n' "$line" >> "$dir/prompts.log"
+            sleep 0.4
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            """,
+            Ct);
+
+        await using var handle = await router.DispatchAsync(new AgentDispatchRequest(
+            PreferredBackend: AgentBackendKind.Acp,
+            Prompt: "first-turn",
+            Cwd: acp.DirectoryPath,
+            WaitForCompletion: false,
+            Metadata: acp.Metadata()), Ct);
+
+        // Let the initial turn settle (ACP forbids concurrent session/prompt calls), then confirm Steer returns without waiting for the new turn.
+        await handle.WaitForCompletionAsync(Ct);
+        var steerSnap = await handle.SendAsync("steer-note", AgentMessageIntent.Steer, cancellationToken: Ct);
+        Assert.False(steerSnap.Completed);
+        await V050TestHelpers.WaitUntilAsync(() => File.Exists(acp.PromptLogPath) && File.ReadAllLines(acp.PromptLogPath).Length >= 2, Ct, 5000);
+        Assert.Equal(2, File.ReadAllLines(acp.PromptLogPath).Length);
+        await handle.WaitForCompletionAsync(Ct);
+    }
+
+    [Fact]
+    public async Task R3_A2aSendMessageTimeout_AndWorkflowRemoteSchema_FailClosed()
+    {
+        // 1. A2A SendMessage RPC timeout bounds both direct client SendAsync and RemoteAgentExecutionSession dispatch.
+        await using var app = await TestA2aServer.StartAsync(
+            onRpc: async (http, _, method, _) =>
+            {
+                if (method == "SendMessage")
+                    await Task.Delay(Timeout.InfiniteTimeSpan, http.RequestAborted);
+            },
+            cardName: "hang-send-agent",
+            cancellationToken: Ct);
+
+        using var client = new A2aRemoteClient(new Dictionary<string, A2aRemoteSettings>(), cardCacheTtl: TimeSpan.Zero);
+        await Assert.ThrowsAsync<TimeoutException>(() =>
+            client.SendAsync(app.BaseUrl, "hang", wait: false, TimeSpan.FromMilliseconds(150), null, Ct));
+
+        var router = new AgentExecutionRouter(new Context());
+        using var reg = router.RegisterBackend(new A2aAgentExecutionBackend(new Dictionary<string, A2aRemoteSettings>(), client));
+        await using var session = new RemoteAgentExecutionSession(router, Ct);
+        await Assert.ThrowsAsync<TimeoutException>(() =>
+            session.DispatchAndWaitAsync(new AgentDispatchRequest(
+                TargetId: $"a2a:{app.BaseUrl}",
+                Prompt: "hang-via-router",
+                WaitForCompletion: false), TimeSpan.FromMilliseconds(150)));
+
+        // 2. Workflow remote agent() rejects Schema fail-closed matching README ("结构化输出仅限本机执行").
+        var ctx = new Context();
+        _ = new SessionStore(ctx);
+        _ = new SystemPrompt(ctx, new SystemPromptConfig());
+        _ = new ToolRuntime(ctx);
+        _ = new LlmRuntime(ctx);
+        var agents = new AgentRegistry(ctx);
+        _ = new AgentLoop(ctx);
+        _ = ApprovalService.Register(ctx);
+        var subagents = new SubagentRuntime(ctx);
+        using var subprocess = new SubprocessService(ctx);
+        using var spawn = SubagentInProcessProviders.RegisterSpawn(ctx);
+        var parent = (await agents.Create(new CreateAgentOptions(
+            SessionId.Create("r3-wf-schema-parent"), null, new AgentOptions("test-provider", "test-model")), Ct)).Agent;
+        using var wfCts = new CancellationTokenSource();
+        var port = new WorkflowRunHost.SubagentChildPort(subagents, "spawn", parent, null, wfCts);
+        var wfEx = await Assert.ThrowsAsync<WorkflowError>(() => port.StartAsync(
+            new ChildStartRequest("structured", new JsonObject { ["type"] = "object" }),
+            "fleet:worker",
+            AgentBackendKind.Fleet));
+        Assert.Equal(WorkflowErrorCodes.UnsupportedOption, wfEx.Code);
+    }
+
+    [Fact]
+    public async Task R3_AcpSteerWhileTurnRunning_RejectsExplicitly_AcrossHandleAndSubagentSendMessage()
+    {
+        if (OperatingSystem.IsWindows())
+            Assert.Skip("uses a POSIX shell script as the ACP peer");
+
+        await using var env = await GuiTestEnvironment.CreateIsolatedAsync();
+        await using var hostBackend = await HarnessRemoteHostBackend.CreateAsync(env.App, Ct);
+        var router = env.App.Ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName)!;
+        var agents = env.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
+        var subagents = env.App.Ctx.Get<SubagentRuntime>(SubagentRuntime.ServiceName)!;
+
+        await using var acp = await AcpPeerFixture.CreateAsync(
+            "acp-steer-running",
+            "acp-steer-running-sess",
+            """
+            printf '%s\n' "$line" >> "$dir/prompts.log"
+            sleep 0.7
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            """,
+            Ct);
+
+        await using var handle = await router.DispatchAsync(new AgentDispatchRequest(
+            PreferredBackend: AgentBackendKind.Acp,
+            Prompt: "running-turn",
+            Cwd: acp.DirectoryPath,
+            WaitForCompletion: false,
+            Metadata: acp.Metadata()), Ct);
+
+        await V050TestHelpers.WaitUntilAsync(() => File.Exists(acp.PromptLogPath), Ct, 3000);
+        await Assert.ThrowsAsync<NotSupportedException>(() =>
+            handle.SendAsync("mid-turn-steer", AgentMessageIntent.Steer, cancellationToken: Ct));
+        await handle.WaitForCompletionAsync(Ct);
+
+        var parent = (await agents.Create(new CreateAgentOptions(
+            SessionId.Create("r3-acp-steer-parent"), null, new AgentOptions("test-provider", "test-model")), Ct)).Agent;
+        var childRun = await subagents.StartAsync("spawn", new SubagentStartRequest
+        {
+            Prompt = [new TextBlock("child-running-turn")],
+            Parent = parent,
+            Signal = Ct,
+            Background = true,
+        }, $"acp:session:{handle.SessionId!.Value.Value}", AgentBackendKind.Acp);
+
+        await V050TestHelpers.WaitUntilAsync(() => File.ReadAllLines(acp.PromptLogPath).Length >= 2, Ct, 3000);
+        await Assert.ThrowsAsync<NotSupportedException>(() =>
+            subagents.SendMessageAsync(parent, "child", childRun.Id.Value, [new TextBlock("mid-steer")], AgentMessageIntent.Steer, Ct));
+        await childRun.Result.WaitAsync(Ct);
+    }
+
+    [Fact]
+    public async Task R3_FleetPresetForwardsProviderAndAuthToken_AndMessageCorrelationCapabilityGated()
+    {
+        // 1. Fleet dsharp preset forwards Provider + AccountToken when IInferenceCredentials is registered.
+        var homeDir = Path.Combine(TempTree.RepositoryRoot, "tests/.scratch/test-tmp", $"r3-fleet-cred-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(homeDir);
         try
         {
-            await File.WriteAllTextAsync(scriptPath, """
-                #!/bin/sh
-                dir=$(dirname "$0")
-                while IFS= read -r line; do
-                  id=${line#*\"id\":}
-                  id=${id%%,*}
-                  id=${id%%\}*}
-                  case "$line" in
-                    *'"method":"initialize"'*)
-                      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
-                      ;;
-                    *'"method":"session/new"'*)
-                      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-steer-sess"}}\n' "$id"
-                      ;;
-                    *'"method":"session/prompt"'*)
-                      printf '%s\n' "$line" >> "$dir/prompts.log"
-                      sleep 0.4
-                      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
-                      ;;
-                  esac
-                done
+            await File.WriteAllTextAsync(Path.Combine(homeDir, "settings.yaml"), """
+                providers:
+                  acct-provider:
+                    type: deepseek
+                    options:
+                      baseUrl: https://acct.example.test/v1
                 """, Ct);
+            var home = HarnessHome.Resolve(homeDir);
+            var spec = new MachineSpec("cred-box", MachineKinds.Ssh, "10.0.0.30", 22, "dev", SshAuth.Agent);
+            var agentHost = new AgentCapableFleetHost(supportsSessionOptions: true);
+            using var fleet = new FleetAgentExecutionBackend(
+                new MemoryMachineCatalog(spec),
+                () => new TestFleetClient(new TestFleetMachine(spec, agentHost, sessions: () => agentHost.AllSummaries)),
+                home: home,
+                credentials: new StaticTestCredentials("https://acct.example.test", "acct-secret-token"));
 
-            await using var handle = await router.DispatchAsync(new AgentDispatchRequest(
-                PreferredBackend: AgentBackendKind.Acp,
-                Prompt: "first-turn",
-                Cwd: scriptDir,
-                WaitForCompletion: false,
-                Metadata: new Dictionary<string, string>
-                {
-                    ["executable"] = "/bin/sh",
-                    ["arguments"] = scriptPath,
-                }), Ct);
+            await using var presetHandle = await fleet.DispatchAsync(new AgentDispatchRequest(
+                TargetId: "fleet:cred-box",
+                Prompt: "run dsharp with creds",
+                AgentPreset: HostAgentKinds.Dsharp,
+                AgentOptions: new AgentOptions("acct-provider", "deepseek-chat"),
+                WaitForCompletion: false), Ct);
 
-            // Let the initial turn settle (ACP forbids concurrent session/prompt calls), then confirm Steer returns without waiting for the new turn.
-            await handle.WaitForCompletionAsync(Ct);
-            var steerSnap = await handle.SendAsync("steer-note", AgentMessageIntent.Steer, cancellationToken: Ct);
-            Assert.False(steerSnap.Completed);
-            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
-            while (DateTime.UtcNow < deadline && (!File.Exists(promptLog) || File.ReadAllLines(promptLog).Length < 2))
-                await Task.Delay(20, Ct);
-            Assert.Equal(2, File.ReadAllLines(promptLog).Length);
-            await handle.WaitForCompletionAsync(Ct);
+            var startReq = Assert.Single(agentHost.StartRequests);
+            Assert.Equal("acct-provider", startReq.Route?.Provider);
+            Assert.NotNull(startReq.Provider);
+            Assert.Equal("acct-secret-token", startReq.Provider!.AuthToken);
         }
         finally
         {
-            if (Directory.Exists(scriptDir))
-                Directory.Delete(scriptDir, recursive: true);
+            if (Directory.Exists(homeDir))
+                Directory.Delete(homeDir, recursive: true);
         }
+
+        // 2. RemoteHostServer advertises MessageCorrelationCapability only when backend implements IRemoteMessageCorrelationBackend.
+        var registryDir = Path.Combine(TempTree.RepositoryRoot, "tests/.scratch/test-tmp", $"r3-bare-host-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(registryDir);
+        try
+        {
+            var pending = new HostPendingDecisions();
+            await using var sessions = await HostSessionRegistry.OpenAsync(Path.Combine(registryDir, "sessions.json"), pending, Ct);
+            var bareBackend = new BareNoCorrelationHostBackend(pending, sessions);
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var acceptTask = listener.AcceptTcpClientAsync(Ct);
+            using var tcpClient = new TcpClient();
+            await tcpClient.ConnectAsync(IPAddress.Loopback, port, Ct);
+            using var serverClient = await acceptTask;
+            listener.Stop();
+
+            var server = new RemoteHostServer(new RemoteHostServerOptions(null), bareBackend);
+            var serveTask = Task.Run(() => server.ServeAsync(serverClient.GetStream(), Ct), Ct);
+            await using var hostClient = await RemoteHostClient.ConnectAsync(tcpClient.GetStream(), null, Ct);
+            Assert.False(hostClient.Supports(HostProtocol.MessageCorrelationCapability));
+            await hostClient.DisposeAsync();
+            await serveTask.WaitAsync(TimeSpan.FromSeconds(5), Ct);
+        }
+        finally
+        {
+            if (Directory.Exists(registryDir))
+                Directory.Delete(registryDir, recursive: true);
+        }
+    }
+
+    private sealed class StaticTestCredentials(string origin, string token) : IInferenceCredentials
+    {
+        public event Action? Changed { add { } remove { } }
+        public Uri? InferenceOrigin => new(origin);
+        public bool Covers(Uri destination)
+            => string.Equals(destination.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped), origin, StringComparison.Ordinal);
+        public string? TryGetToken(Uri destination) => Covers(destination) ? token : null;
+        public void RejectToken(string rejected) { }
+    }
+
+    private sealed class BareNoCorrelationHostBackend(HostPendingDecisions pending, HostSessionRegistry sessions)
+        : IRemoteHostBackend, IRemoteSessionBackend
+    {
+        public HostPendingDecisions Pending => pending;
+        public HostSessionRegistry Sessions => sessions;
+        public IRemoteSessionBackend Session => this;
+        public IRemoteAgentBackend? Agent => null;
+        public IRemotePtyBackend? Pty => null;
+        public HostFileSystem? Files => null;
+        public HostGitService? Git => null;
+        public HostNotificationCenter? Notifications => null;
+        public IRemoteSessionEditingBackend? SessionEditing => null;
+        public IRemotePluginsBackend? Plugins => null;
+        public IRemoteNetworkBackend? Network => null;
+        public Task<HostInfo> InfoAsync(CancellationToken cancellationToken)
+            => Task.FromResult(new HostInfo(HostProtocol.Version, "1.0.0", "linux", "/tmp"));
+        public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([]);
+        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+        public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+        public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken)
+            => Task.CompletedTask;
+        public Task InterruptAsync(string sessionId, CancellationToken cancellationToken)
+            => Task.CompletedTask;
+        public Task<IReadOnlyList<string>> ListToolsAsync(string sessionId, CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<string>>([]);
+        public Task<RemoteHostStream<RemoteSessionEvent>> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
     }
 }

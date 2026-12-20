@@ -1,10 +1,10 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Dsh.Agent;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.ScriptHost;
 using Dsh.Subprocess;
-using Dsh.Agent;
 
 namespace Dsh.Workflow;
 
@@ -32,7 +32,6 @@ public sealed class WorkflowExecution
     private readonly IChildPort _children;
     private readonly SubprocessService _subprocess;
     private readonly string _cwd;
-    private readonly IAgentExecutionRouter? _router;
     private readonly CancellationTokenSource _cts = new();
     private int _started;
     private int _activeSlots;
@@ -48,18 +47,6 @@ public sealed class WorkflowExecution
         IChildPort children,
         SubprocessService subprocess,
         string cwd)
-        : this(program, limits, observer, children, subprocess, cwd, router: null)
-    {
-    }
-
-    public WorkflowExecution(
-        string program,
-        WorkerLimits limits,
-        WorkflowExecutionObserver observer,
-        IChildPort children,
-        SubprocessService subprocess,
-        string cwd,
-        IAgentExecutionRouter? router)
     {
         _program = program;
         _limits = limits;
@@ -67,7 +54,6 @@ public sealed class WorkflowExecution
         _children = children;
         _subprocess = subprocess;
         _cwd = cwd;
-        _router = router;
     }
 
     public int AgentsStarted
@@ -271,12 +257,9 @@ public sealed class WorkflowExecution
                 var isRemote = !AgentTargetResolver.IsLocalTarget(opts.Target, opts.Backend);
                 if (isRemote)
                 {
-                    if (_children is IRoutedChildPort routed)
-                        run = await routed.StartAsync(startRequest, opts.Target, opts.Backend);
-                    else if (_router is not null)
-                        run = WorkflowRunHost.StartRemoteChild(_router, startRequest, opts.Target, opts.Backend, _cwd, null, _cts.Token);
-                    else
-                        throw new WorkflowError("remote agent() target requires IAgentExecutionRouter", WorkflowErrorCodes.AgentStart);
+                    if (_children is not IRoutedChildPort routed)
+                        throw new WorkflowError("remote agent() target requires IRoutedChildPort", WorkflowErrorCodes.AgentStart);
+                    run = await routed.StartAsync(startRequest, opts.Target, opts.Backend);
                 }
                 else
                 {
