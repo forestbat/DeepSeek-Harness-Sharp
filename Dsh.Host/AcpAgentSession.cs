@@ -96,7 +96,7 @@ internal sealed class AcpAgentSession : IAsyncDisposable
     public void Prompt(string text, MessageAttribution? attribution = null)
     {
         var promptText = FormatPromptText(text, attribution);
-        var source = attribution is not null ? new PluginMessageSource("remote-room", "prompt") : null;
+        var source = attribution is not null ? AgentEnvelopeFactory.CreateRemoteRoomPromptSource() : null;
         lock (_turnGate)
         {
             _lifetime.Token.ThrowIfCancellationRequested();
@@ -109,15 +109,14 @@ internal sealed class AcpAgentSession : IAsyncDisposable
     }
 
     internal static string FormatPromptText(string text, MessageAttribution? attribution)
-    {
-        if (attribution is null)
-            return text;
-        var senderLabel = string.IsNullOrWhiteSpace(attribution.Sender.DisplayName)
-            || string.Equals(attribution.Sender.DisplayName, attribution.Sender.Id, StringComparison.Ordinal)
-            ? attribution.Sender.Id
-            : $"{attribution.Sender.DisplayName} ({attribution.Sender.Id})";
-        return $"[REMOTE MESSAGE from {senderLabel} ({attribution.Sender.Kind}, trust={attribution.TrustLevel}, intent={attribution.Intent})]\n{text}";
-    }
+        => attribution is null
+            ? text
+            : AgentEnvelopeFactory.FormatMessageEnvelopeText(
+                "REMOTE MESSAGE",
+                attribution.Sender,
+                attribution.TrustLevel,
+                attribution.Intent,
+                text);
 
     /** session/cancel: the agent ends the turn with stopReason "cancelled"; its open permission requests are answered "cancelled". */
     public Task CancelAsync(CancellationToken cancellationToken) => _process.Client.CancelAsync(AcpSessionId, cancellationToken);

@@ -85,6 +85,26 @@ public static class AgentEnvelopeFactory
         };
     }
 
+    public const string RemoteRoomSourcePlugin = "remote-room";
+    public const string RemoteRoomPromptAction = "prompt";
+
+    public static PluginMessageSource CreateRemoteRoomPromptSource()
+        => new(RemoteRoomSourcePlugin, RemoteRoomPromptAction);
+
+    public static string FormatMessageEnvelopeText(
+        string tag,
+        MessagePrincipal sender,
+        MessageTrustLevel trustLevel,
+        AgentMessageIntent intent,
+        string body)
+    {
+        var senderLabel = string.IsNullOrWhiteSpace(sender.DisplayName)
+            || string.Equals(sender.DisplayName, sender.Id, StringComparison.Ordinal)
+            ? sender.Id
+            : $"{sender.DisplayName} ({sender.Id})";
+        return $"[{tag} from {senderLabel} ({sender.Kind}, trust={trustLevel}, intent={intent})]\n{body}";
+    }
+
     public static AgentEnvelope Create(
         AgentId targetAgentId,
         MessagePrincipal sender,

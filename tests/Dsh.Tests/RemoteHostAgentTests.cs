@@ -146,6 +146,8 @@ public sealed class RemoteHostAgentTests : IDisposable
             var peer = link.Channel;
             var rpc = peer.AttachGenerated<IHostRpc>();
             var agents = peer.AttachGenerated<IAgentRpc>();
+            var hello = await rpc.HelloAsync(new HostHelloRequest(null, HostProtocol.Version, "agent-restart-tap"), Ct);
+            Assert.True(hello.Ok);
             session = await agents.StartAsync(request, Ct);
             var listed = await rpc.ListRegistryAsync(Ct);
             foreach (var json in new[]

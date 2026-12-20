@@ -353,7 +353,7 @@ scripts:
 ## 跨机器协作
 
 - **机器 → 机器管理**（`Dsh.Fleet` + `Dsh.RemoteHost`）是本仓库唯一的远端文件、传输、终端、命令执行与代理能力入口，底层使用 `ssh` 或 `ssh-over-iroh`；对端未运行 `sshd` 的环境不在当前支持范围内。
-- **作用域共享授权**（`host_share` / `dsharp host share`）：默认关闭（`host_share.enabled: false`），不额外打开独立传输或自定义端口监听；启用后可在已有 `RemoteHost` 连接（`JsonRpcChannel` + ssh / iroh / loopback）上按 Space 能力位、暴露目录根、`Safety` 黑白名单与即时吊销策略约束远端调用作用域，不新增第二族远端工具。
+- **作用域共享授权**（`host_share` / `dsharp host share`）：默认关闭（`host_share.enabled: false`），不额外打开独立传输或自定义端口监听；启用后可在已有 `RemoteHost` 连接（`JsonRpcChannel` + ssh / iroh / loopback）上按 Space 能力位、暴露目录根、`Safety` 黑白名单与即时吊销策略约束远端调用作用域，不新增第二族远端工具。受限连接仅能在已授权的既有会话与协作房间内交互，不能创建、启动、恢复、重命名或删除会话或执行宿主级变更。当远端通过共用宿主机操作系统账号的 `ssh`（`dsharp host --serve --stdio`）或未设置 `--token` 的无令牌回环端点接入时，`HostShare` 仅作为界面与客户端层面的作用域约束，不构成操作系统级安全边界；启用 `HostShare` 且需要严格服务端边界隔离时，请使用 `--listen` 并配合显式 `--token` 启动宿主，或使用独立的操作系统受限账号。
 - **智能体网络**（工作区「智能体网络」页面）：在已连接的宿主机上管理持久化智能体的注册、唤醒、休眠与跨智能体消息，查看触发规则，并通过绑定 `HostShare` Space 的协作房间向已授权对端按角色开放消息与审批能力。
 - **多方协作房间**（`@deepseek-ai/dsh-collab`）：默认关闭（`plugins."@deepseek-ai/dsh-collab".enabled: false`）；提供房间持久化存储、角色权限矩阵以及基于 `HostShare` Space 的成员授权与即时吊销基础能力，启用后可通过 `room_create` 绑定已有 Space。
 

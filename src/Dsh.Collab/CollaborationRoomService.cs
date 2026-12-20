@@ -7,7 +7,7 @@ using Dsh.Runtime;
 
 namespace Dsh.Collab;
 
-public sealed class CollaborationRoomService : Service, ICollaborationRoomService, IHostRoomCatalog, IDisposable
+public sealed class CollaborationRoomService : Service, ICollaborationRoomService, IDisposable
 {
     private const string RoomsFileName = "rooms.json";
     private const string LockFileName = ".collab.lock";
@@ -889,6 +889,16 @@ public sealed class CollaborationRoomService : Service, ICollaborationRoomServic
                     $"Principal '{memberId}' is not an active member of HostShare space '{room.SpaceId}'; invite them first with `dsharp host share invite {room.SpaceId}`.");
             }
         }
+    }
+
+    public RoomRole? ResolveRole(RoomId roomId, string principalId)
+    {
+        if (string.IsNullOrWhiteSpace(principalId))
+            return null;
+        var authority = ResolveAuthority();
+        return ReadRoomsState(() => _rooms.TryGetValue(roomId, out var state)
+            ? ResolveRoleLocked(state.Room, principalId, authority)
+            : null);
     }
 
     private RoomRole? ResolveRoleLocked(CollaborationRoom room, string principalId, IHostShareRoomSpaceAuthority? authority)

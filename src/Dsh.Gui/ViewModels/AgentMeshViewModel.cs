@@ -434,26 +434,19 @@ public sealed partial class AgentMeshViewModel : ObservableObject, IDisposable
         Channels.Reset();
     }
 
-    internal (bool Active, CancellationTokenSource? Previous, long MachineGen, long RoomGen, string MachineName, IWorkspaceMesh? BoundMesh, CancellationTokenSource? Linked)
-        BeginRoomScope(CancellationToken external, Func<long> nextRoomGen, Func<CancellationTokenSource, CancellationTokenSource?> swapRoomCts)
+    internal readonly record struct RoomLoadContext(
+        long MachineGeneration,
+        string MachineName,
+        IWorkspaceMesh? Mesh,
+        CancellationToken LifetimeToken);
+
+    internal RoomLoadContext? CurrentRoomLoadContext()
     {
         lock (_lifecycleGate)
         {
             if (_disposed || _lifetime is null)
-                return default;
-            var roomCts = new CancellationTokenSource();
-            var previous = swapRoomCts(roomCts);
-            var linked = CancellationTokenSource.CreateLinkedTokenSource(external, roomCts.Token);
-            return (true, previous, _machineGeneration, nextRoomGen(), SelectedMachine, _activeMesh, linked);
-        }
-    }
-
-    internal CancellationTokenSource? CancelRoomScope(Func<long> nextRoomGen, Func<CancellationTokenSource?> clearRoomCts)
-    {
-        lock (_lifecycleGate)
-        {
-            _ = nextRoomGen();
-            return clearRoomCts();
+                return null;
+            return new(_machineGeneration, SelectedMachine, _activeMesh, _lifetime.Token);
         }
     }
 

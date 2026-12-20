@@ -23,6 +23,7 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
 
     private readonly Context _ctx;
     private readonly Func<string, string?>? _sessionCwdLookup;
+    private readonly Func<IReadOnlyList<CollaborationRoom>>? _listAllRooms;
     private readonly Lock _subscribersGate = new();
     private readonly List<MeshSubscriber> _subscribers = [];
     private readonly Lock _cacheGate = new();
@@ -33,10 +34,14 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
     private bool _hasAgentCache;
     private IReadOnlyList<AgentProfile> _cachedAgents = [];
 
-    public HarnessRemoteMeshBackend(Context ctx, Func<string, string?>? sessionCwdLookup = null)
+    public HarnessRemoteMeshBackend(
+        Context ctx,
+        Func<string, string?>? sessionCwdLookup = null,
+        Func<IReadOnlyList<CollaborationRoom>>? listAllRooms = null)
     {
         _ctx = ctx;
         _sessionCwdLookup = sessionCwdLookup;
+        _listAllRooms = listAllRooms;
         EnsureSubscriptions();
         if (Bus is { } bus)
         {
@@ -58,7 +63,6 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
     private IPersistentAgentManager? Agents => _ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, strict: false);
     private IAgentMessageBus? Bus => _ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, strict: false);
     private ICollaborationRoomService? Rooms => _ctx.Get<ICollaborationRoomService>(ICollaborationRoomService.ServiceName, strict: false);
-    private IHostRoomCatalog? RoomCatalog => _ctx.Get<IHostRoomCatalog>(IHostRoomCatalog.ServiceName, strict: false) ?? Rooms as IHostRoomCatalog;
     private IExternalChannelRouter? Channels => _ctx.Get<IExternalChannelRouter>(IExternalChannelRouter.ServiceName, strict: false);
     private IHostShareRoomSpaceAuthority? SpaceAuthority => _ctx.Get<IHostShareRoomSpaceAuthority>(IHostShareRoomSpaceAuthority.ServiceName, strict: false);
     private HostShareControl? ShareControl => _ctx.GetProp(HostShareControl.PropName) as HostShareControl;
@@ -222,25 +226,15 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
     }
 
     public async Task<CollaborationRoom> CreateRoomAsync(RemoteRoomCreateRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
-    {
-        var room = await RequireRooms().CreateRoomAsync(request.Name, PrincipalOf(caller), request.Policy, request.SpaceId, cancellationToken).ConfigureAwait(false);
-        await PublishChangeSafeAsync(MeshChangeArea.Rooms, room.Id.Value, cancellationToken).ConfigureAwait(false);
-        return room;
-    }
+        => await RequireRooms().CreateRoomAsync(request.Name, PrincipalOf(caller), request.Policy, request.SpaceId, cancellationToken).ConfigureAwait(false);
 
     public async Task<CollaborationRoom> AddAgentToRoomAsync(RemoteRoomAddAgentRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
-    {
-        var room = await RequireRooms().AddAgentAsync(RoomId.Create(request.RoomId), PrincipalOf(caller), AgentId.Create(request.AgentId), request.DisplayName, cancellationToken).ConfigureAwait(false);
-        await PublishChangeSafeAsync(MeshChangeArea.Rooms, room.Id.Value, cancellationToken).ConfigureAwait(false);
-        return room;
-    }
+        => await RequireRooms().AddAgentAsync(RoomId.Create(request.RoomId), PrincipalOf(caller), AgentId.Create(request.AgentId), request.DisplayName, cancellationToken).ConfigureAwait(false);
 
     public async Task<CollaborationRoom> SetRoomParticipantRoleAsync(RemoteRoomSetRoleRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
     {
         var member = new MessagePrincipal(PrincipalKind.RemoteUser, request.PrincipalId, request.DisplayName);
-        var room = await RequireRooms().SetParticipantRoleAsync(RoomId.Create(request.RoomId), PrincipalOf(caller), member, request.Role, cancellationToken).ConfigureAwait(false);
-        await PublishChangeSafeAsync(MeshChangeArea.Rooms, room.Id.Value, cancellationToken).ConfigureAwait(false);
-        return room;
+        return await RequireRooms().SetParticipantRoleAsync(RoomId.Create(request.RoomId), PrincipalOf(caller), member, request.Role, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<RemoteRoomParticipantRemoval> RemoveRoomParticipantAsync(RemoteRoomRemoveParticipantRequest request, HostMeshCaller caller, CancellationToken cancellationToken)
@@ -249,7 +243,6 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         var rooms = RequireRooms();
         var removal = await rooms.RemoveParticipantAsync(roomId, PrincipalOf(caller), request.PrincipalId, cancellationToken).ConfigureAwait(false);
         var room = rooms.GetRoom(roomId) ?? throw new InvalidOperationException($"Room not found: {request.RoomId}");
-        await PublishChangeSafeAsync(MeshChangeArea.Rooms, room.Id.Value, cancellationToken).ConfigureAwait(false);
         return new RemoteRoomParticipantRemoval(room, removal);
     }
 
@@ -267,7 +260,6 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
             request.ReplyToMessageId,
             cancellationToken,
             caller.IsScoped ? MessageTrustLevel.DelegatedHuman : null).ConfigureAwait(false);
-        await PublishChangeSafeAsync(MeshChangeArea.Rooms, request.RoomId, cancellationToken).ConfigureAwait(false);
         return result.Message;
     }
 
@@ -327,22 +319,29 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         RemoteMeshSnapshot? ownerSnapshot = null;
         foreach (var subscriber in subscribers)
         {
-            if (!ShouldDeliverToSubscriber(subscriber.Caller, area, entityId))
-                continue;
-            var snapshot = !subscriber.Caller.IsScoped
-                ? ownerSnapshot ??= await BuildSnapshotAsync(subscriber.Caller, area, cancellationToken).ConfigureAwait(false)
-                : await BuildSnapshotAsync(subscriber.Caller, area, cancellationToken).ConfigureAwait(false);
-            if (subscriber.Caller.IsScoped
-                && area == MeshChangeArea.Agents
-                && entityId is not null
-                && snapshot.Agents?.Any(a => string.Equals(a.AgentId.Value, entityId, StringComparison.Ordinal)) != true)
+            try
             {
-                continue;
+                if (!ShouldDeliverToSubscriber(subscriber.Caller, area, entityId))
+                    continue;
+                var snapshot = !subscriber.Caller.IsScoped
+                    ? ownerSnapshot ??= await BuildSnapshotAsync(subscriber.Caller, area, cancellationToken).ConfigureAwait(false)
+                    : await BuildSnapshotAsync(subscriber.Caller, area, cancellationToken).ConfigureAwait(false);
+                if (subscriber.Caller.IsScoped
+                    && area == MeshChangeArea.Agents
+                    && entityId is not null
+                    && snapshot.Agents?.Any(a => string.Equals(a.AgentId.Value, entityId, StringComparison.Ordinal)) != true)
+                {
+                    continue;
+                }
+                subscriber.Channel.Writer.TryWrite(HostNotification.Create(
+                    MeshProtocol.NotificationMeshChanged,
+                    new RemoteMeshChange(area, snapshot, entityId),
+                    MeshProtocolJsonContext.Default.RemoteMeshChange));
             }
-            subscriber.Channel.Writer.TryWrite(HostNotification.Create(
-                MeshProtocol.NotificationMeshChanged,
-                new RemoteMeshChange(area, snapshot, entityId),
-                MeshProtocolJsonContext.Default.RemoteMeshChange));
+            catch (Exception error) when (error is not OperationCanceledException)
+            {
+                _ctx.LoggerFor("mesh").Warn("%s", $"Mesh subscriber delivery failed ({area}): {error.Message}");
+            }
         }
     }
 
@@ -448,9 +447,9 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
             return [];
         if (!caller.IsScoped)
         {
-            if (RoomCatalog is { } catalog)
-                return catalog.ListAll();
-            _ctx.LoggerFor("mesh").Warn("%s", "Owner room listing skipped because IHostRoomCatalog is unavailable.");
+            if (_listAllRooms is { } listAll)
+                return listAll();
+            _ctx.LoggerFor("mesh").Warn("%s", "Owner room listing skipped because host room listing delegate is unavailable.");
             return [];
         }
         return [.. rooms.ListRoomsFor(caller.PrincipalId)
@@ -481,23 +480,21 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
     {
         if (string.IsNullOrWhiteSpace(path))
             return false;
-        if (caller.IsPathAllowed is { } check)
+        try
         {
-            try
-            {
+            if (caller.IsPathAllowed is { } check)
                 return check(path);
-            }
-            catch (UnauthorizedAccessException)
+            if (string.IsNullOrWhiteSpace(caller.SpaceId)
+                || ShareControl?.Store.GetAuthorizedMember(caller.SpaceId, caller.PrincipalId) is not { } member)
             {
                 return false;
             }
+            return HostShareGuard.IsWithinExposedRoots(member, HostPathPolicy.Expand(path));
         }
-        if (string.IsNullOrWhiteSpace(caller.SpaceId)
-            || ShareControl?.Store.GetAuthorizedMember(caller.SpaceId, caller.PrincipalId) is not { } member)
+        catch (Exception error) when (error is UnauthorizedAccessException or ArgumentException or PathTooLongException or NotSupportedException or IOException)
         {
             return false;
         }
-        return HostShareGuard.IsWithinExposedRoots(member, HostPathPolicy.Expand(path));
     }
 
     private string? ResolveSessionCwd(string sessionId)
@@ -529,7 +526,7 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         return matches;
     }
 
-    private RoomRole? ResolveBestRole(
+    private static RoomRole? ResolveBestRole(
         ICollaborationRoomService rooms,
         IReadOnlyList<CollaborationRoom> authorizingRooms,
         string principalId)
@@ -537,34 +534,11 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
         RoomRole? best = null;
         foreach (var room in authorizingRooms)
         {
-            var participant = room.Participants.FirstOrDefault(p => string.Equals(p.PrincipalId, principalId, StringComparison.Ordinal));
-            var role = participant?.Role ?? (string.Equals(room.OwnerPrincipalId, principalId, StringComparison.Ordinal)
-                ? RoomRole.Owner
-                : InferImplicitRole(SpaceAuthority, rooms, room, principalId));
+            var role = rooms.ResolveRole(room.Id, principalId);
             if (role is { } resolved && (best is null || RoleRank(resolved) > RoleRank(best.Value)))
                 best = resolved;
         }
         return best;
-    }
-
-    private static RoomRole? InferImplicitRole(
-        IHostShareRoomSpaceAuthority? spaceAuthority,
-        ICollaborationRoomService rooms,
-        CollaborationRoom room,
-        string principalId)
-    {
-        // Match CollaborationRoomService.ResolveRoleLocked so AllowCollaboratorApprovals=true never mislabels a Collaborator as Approver.
-        if (room.SpaceId is { } spaceId && spaceAuthority is not null && spaceAuthority.IsSpaceKnown(spaceId))
-        {
-            if (spaceAuthority.ResolveSpaceMember(spaceId, principalId) is not { } spaceMember)
-                return null;
-            return spaceMember.CanControlAgent ? RoomRole.Collaborator : RoomRole.Observer;
-        }
-        if (rooms.CanPerform(room.Id, principalId, RoomActions.PromptAgent) || rooms.CanPerform(room.Id, principalId, RoomActions.Post))
-            return RoomRole.Collaborator;
-        if (rooms.CanPerform(room.Id, principalId, RoomActions.Read))
-            return RoomRole.Observer;
-        return null;
     }
 
     private static int RoleRank(RoomRole role) => role switch

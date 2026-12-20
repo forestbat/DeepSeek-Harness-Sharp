@@ -267,7 +267,7 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
                 content.Add(new ImageBlock(store.Put(Convert.FromBase64String(image.Base64), image.MediaType, image.Width, image.Height, image.Name)));
         }
         var source = attribution is not null
-            ? new PluginMessageSource("remote-room", "prompt")
+            ? AgentEnvelopeFactory.CreateRemoteRoomPromptSource()
             : null;
         var userMessage = MessageFactory.CreateUserMessage(content, source);
         var agent = runtime.Require(sessionId);

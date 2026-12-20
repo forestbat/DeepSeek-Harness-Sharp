@@ -105,8 +105,6 @@ public sealed class RemoteHostServer(
                 var channel = link.Channel;
                 connection.AttachLink(link);
                 connection.AttachEditorChannel(channel);
-                // 注册路由后立刻开始服务, 会话快照等自己的域慢慢取, 不占住读循环。
-                await connection.StartIfTrustedAsync().ConfigureAwait(false);
                 using var registration = connectionCts.Token.Register(() => connection.StopAll());
                 try
                 {
@@ -165,8 +163,8 @@ public sealed class RemoteHostServer(
         private HashSet<string> _lastPendingApprovalIds = new(StringComparer.Ordinal);
         private HashSet<string> _lastPendingQuestionIds = new(StringComparer.Ordinal);
 
-        /** With a host token every method but hello waits for a successful hello; without one the connection is trusted from the start. */
-        private volatile bool _authenticated = !server.RequiresToken;
+        /** Every connection must complete hello authentication before any host RPC or push runs. */
+        private volatile bool _authenticated;
         private HostShareConnectionScope? _shareScope;
         private CancellationTokenRegistration _leaseRevokeReg;
         private bool _stopped;
@@ -247,13 +245,6 @@ public sealed class RemoteHostServer(
             if (backend.Mesh is { } mesh)
                 targets.Add(new(RpcTargetMetadata.FromShape<IMeshRpc>(), new HostMeshMethods(mesh, Authorize, AuthorizeScopedSessionActionAsync, () => MeshCaller)));
             return targets;
-        }
-
-        /** 无 token 的 host 从连接建立起就推送; 有 token 的等 hello 通过后再推, 未认证的连接收不到任何请求内容。 */
-        public async Task StartIfTrustedAsync()
-        {
-            if (_authenticated && _shareScope is null)
-                await StartHostPushesAsync().ConfigureAwait(false);
         }
 
         public void StopAll()

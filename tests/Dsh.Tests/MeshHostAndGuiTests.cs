@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
+using System.Net;
 using System.Net.Http;
+using System.Text.Json;
 using System.Threading.Channels;
 using Avalonia;
 using Avalonia.Controls;
@@ -14,6 +16,7 @@ using Dsh.Gui;
 using Dsh.Gui.ViewModels;
 using Dsh.Gui.Views;
 using Dsh.Host;
+using Dsh.Ide.Bridge;
 using Dsh.Llm;
 using Dsh.Persistence;
 using Dsh.RemoteHost;
@@ -680,7 +683,7 @@ public sealed class MeshHostAndGuiTests
                 peerId.NodeId, "Peer");
             await harness.Rooms.SetParticipantRoleAsync(room.Id, new MessagePrincipal(PrincipalKind.Human, room.OwnerPrincipalId, "Owner"), new MessagePrincipal(PrincipalKind.RemoteUser, peerId.NodeId, "Peer"), RoomRole.Collaborator, Ct);
 
-            using var meshBackend = new HarnessRemoteMeshBackend(harness.Ctx);
+            using var meshBackend = new HarnessRemoteMeshBackend(harness.Ctx, listAllRooms: harness.Rooms.ListAll);
 
             // Bus subscription restricts mesh host pushes to Woken/Suspended rather than wildcard all events.
             var busSub = Assert.Single(harness.Bus.Subscriptions, s => s.SubscriptionId.StartsWith("mesh-host-", StringComparison.Ordinal));
@@ -779,6 +782,217 @@ public sealed class MeshHostAndGuiTests
         }
     }
 
+    [Fact]
+    public async Task RemoteHostServer_RejectsCallsAndWithholdsPushesBeforeHello_EvenWithoutToken()
+    {
+        var directory = TempTree.CreateDirectory("mesh-prehello");
+        using var approvalCts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        try
+        {
+            var allowedDir = Path.Combine(directory, "allowed");
+            var blockedDir = Path.Combine(directory, "blocked");
+            Directory.CreateDirectory(allowedDir);
+            Directory.CreateDirectory(blockedDir);
+
+            var harness = await MeshTestHarness.CreateAsync(directory, Ct);
+            var space = harness.ShareControl.Store.CreateSpace(harness.ShareControl.Identity, "prehello-space");
+            using var peerId = CreatePeerIdentity(directory, "prehello-peer");
+            var (_, invite) = harness.ShareControl.Store.CreateInvitation(
+                harness.ShareControl.Identity, space.SpaceId, HostShareCapabilities.FilesRead | HostShareCapabilities.Agent, [allowedDir], TimeSpan.FromMinutes(10));
+
+            await using var fixture = await MeshServerFixture.StartAsync(harness, token: null, Ct);
+            var blockedSession = await fixture.Backend.CreateSessionAsync(blockedDir, null, null, Ct);
+            var blockedApproval = fixture.Backend.Pending.AskApprovalAsync(
+                new RemoteApprovalRequest("req-blocked-prehello", blockedSession.SessionId, "bash", "ls", "check"),
+                cancellationToken: approvalCts.Token);
+
+            var (clientSide, serverSide) = FullDuplexStream.CreatePair();
+            using var serverCts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+            var serveTask = fixture.Server.ServeAsync(serverSide, serverCts.Token);
+            try
+            {
+                var pushTarget = new RecordingPushTarget();
+                await using var link = await MultiplexedRpcLink.DialAsync(
+                    clientSide,
+                    HostRpcFormatter.CreateJson(EditorProtocolJsonContext.Default),
+                    contracts: [new(RpcTargetMetadata.FromShape<IHostPush>(), pushTarget)],
+                    methods: [],
+                    Ct);
+                var hostRpc = link.Channel.AttachGenerated<IHostRpc>();
+                var shareRpc = link.Channel.AttachGenerated<IHostShareRpc>();
+                var meshRpc = link.Channel.AttachGenerated<IMeshRpc>();
+
+                // Tokenless servers must still withhold all notifications and RPC access until hello completes.
+                await Task.Delay(80, Ct);
+                Assert.Empty(pushTarget.Notifications);
+
+                await AssertNotAuthenticatedAsync(() => hostRpc.ListSessionsAsync(Ct));
+                await AssertNotAuthenticatedAsync(() => shareRpc.ListSpacesAsync(Ct));
+                await AssertNotAuthenticatedAsync(() => hostRpc.CreateSessionAsync(new RemoteSessionCreateRequest(allowedDir, null, null), Ct));
+                await AssertNotAuthenticatedAsync(() => meshRpc.ListAgentsAsync(Ct));
+                Assert.Empty(pushTarget.Notifications);
+
+                var hello = await hostRpc.HelloAsync(
+                    new HostHelloRequest(null, HostProtocol.Version, "prehello-peer", HostShareIdentity.SignHelloAuth(peerId, space.SpaceId, invite)),
+                    Ct);
+                Assert.True(hello.Ok);
+                Assert.True(hello.ShareScoped);
+
+                RemoteMeshSnapshot? snapshot = null;
+                for (var i = 0; i < 40 && snapshot is null; i++)
+                {
+                    if (pushTarget.MeshChanges.FirstOrDefault(change => change.Area == MeshChangeArea.Snapshot) is { Snapshot: { } found })
+                    {
+                        snapshot = found;
+                        break;
+                    }
+                    await Task.Delay(25, Ct);
+                }
+
+                Assert.NotNull(snapshot);
+                Assert.Empty(snapshot.ChannelSecretRefs ?? []);
+                Assert.DoesNotContain(pushTarget.SessionChanges, change =>
+                    change.Session?.SessionId == blockedSession.SessionId
+                    || (change.Snapshot?.Any(item => item.SessionId == blockedSession.SessionId) ?? false));
+                Assert.DoesNotContain(pushTarget.PendingChanges, change =>
+                    change.Pending.Approvals.Any(item => item.RequestId == "req-blocked-prehello"));
+
+                Assert.Null(RemoteHostListener.ResolveExposedToken(new IPEndPoint(IPAddress.Loopback, 47321), null, requireToken: false));
+                var exposedToken = RemoteHostListener.ResolveExposedToken(new IPEndPoint(IPAddress.Loopback, 47321), null, requireToken: true);
+                Assert.False(string.IsNullOrWhiteSpace(exposedToken));
+            }
+            finally
+            {
+                await serverCts.CancelAsync();
+                try { await serveTask; }
+                catch (OperationCanceledException) { }
+            }
+
+            await approvalCts.CancelAsync();
+            try { await blockedApproval; }
+            catch (OperationCanceledException) { }
+        }
+        finally
+        {
+            TempTree.Delete(directory);
+        }
+    }
+
+    [Fact]
+    public async Task HarnessRemoteMeshBackend_RoomMutationsBroadcastExactlyOnce()
+    {
+        var directory = TempTree.CreateDirectory("mesh-single-bcast");
+        try
+        {
+            var harness = await MeshTestHarness.CreateAsync(directory, Ct);
+            var space = harness.ShareControl.Store.CreateSpace(harness.ShareControl.Identity, "single-bcast-space");
+            using var collabPeer = CreatePeerIdentity(directory, "peer-col");
+            var (_, collabInvite) = harness.ShareControl.Store.CreateInvitation(
+                harness.ShareControl.Identity, space.SpaceId, HostShareCapabilities.Agent, [directory], TimeSpan.FromMinutes(10));
+            harness.ShareControl.Store.RedeemInvitation(
+                harness.ShareControl.Identity, space.SpaceId,
+                HostShareInviteTokens.Decode(collabInvite).InviteId,
+                HostShareInviteTokens.Decode(collabInvite).Secret,
+                collabPeer.NodeId, "Collab");
+            using var meshBackend = new HarnessRemoteMeshBackend(harness.Ctx, listAllRooms: harness.Rooms.ListAll);
+            var owner = new HostMeshCaller("c1", "owner", "Owner", RoomRole.Owner);
+            var agent = await meshBackend.CreateAgentAsync(new AgentProfileRegistration("room-worker", Cwd: directory), owner, Ct);
+
+            using var sub = await meshBackend.SubscribeAsync(owner, Ct);
+            var initial = await ReadMeshChangeAsync(sub, Ct);
+            Assert.Equal(MeshChangeArea.Snapshot, initial.Area);
+
+            var room = await meshBackend.CreateRoomAsync(new RemoteRoomCreateRequest("dedup-room", new RoomPolicy(), space.SpaceId), owner, Ct);
+            await AssertSingleRoomsBroadcastAsync(sub, Ct);
+
+            await meshBackend.AddAgentToRoomAsync(new RemoteRoomAddAgentRequest(room.Id.Value, agent.AgentId.Value, "Worker"), owner, Ct);
+            await AssertSingleRoomsBroadcastAsync(sub, Ct);
+
+            await meshBackend.SetRoomParticipantRoleAsync(new RemoteRoomSetRoleRequest(room.Id.Value, collabPeer.NodeId, RoomRole.Collaborator, "Collab"), owner, Ct);
+            await AssertSingleRoomsBroadcastAsync(sub, Ct);
+
+            await meshBackend.PostRoomMessageAsync(new RemoteRoomPostRequest(room.Id.Value, "hello"), owner, Ct);
+            await AssertSingleRoomsBroadcastAsync(sub, Ct);
+
+            await meshBackend.RemoveRoomParticipantAsync(new RemoteRoomRemoveParticipantRequest(room.Id.Value, collabPeer.NodeId), owner, Ct);
+            await AssertSingleRoomsBroadcastAsync(sub, Ct);
+        }
+        finally
+        {
+            TempTree.Delete(directory);
+        }
+    }
+
+    [Fact]
+    public async Task ScopedHostShare_SafelyRejectsInvalidPaths_AndIsolatesFailingMeshSubscribers()
+    {
+        var directory = TempTree.CreateDirectory("mesh-badpath-iso");
+        try
+        {
+            var allowedDir = Path.Combine(directory, "allowed");
+            var blockedDir = Path.Combine(directory, "blocked");
+            Directory.CreateDirectory(allowedDir);
+            Directory.CreateDirectory(blockedDir);
+
+            var harness = await MeshTestHarness.CreateAsync(directory, Ct, enableRooms: false);
+            await using var host = await MeshServerFixture.StartAsync(harness, token: null, Ct);
+            await using var ownerClient = await host.ConnectAsync("owner-badpath", cancellationToken: Ct);
+            var ownerMesh = ownerClient.GetCapability<IWorkspaceMesh>()!;
+
+            var allowedAgent = await ownerMesh.CreateAgentAsync(new AgentProfileRegistration("in-scope", Cwd: allowedDir), Ct);
+            _ = await ownerMesh.CreateAgentAsync(new AgentProfileRegistration("out-of-scope", Cwd: blockedDir), Ct);
+            _ = await ownerMesh.CreateAgentAsync(new AgentProfileRegistration("nul-path", Cwd: "bad\0path"), Ct);
+            _ = await ownerMesh.CreateAgentAsync(new AgentProfileRegistration("huge-path", Cwd: new string('x', 5000)), Ct);
+
+            var space = harness.ShareControl.Store.CreateSpace(harness.ShareControl.Identity, "badpath-space");
+            using var peerId = CreatePeerIdentity(allowedDir, "badpath-peer");
+            var (_, invite) = harness.ShareControl.Store.CreateInvitation(
+                harness.ShareControl.Identity, space.SpaceId, HostShareCapabilities.FilesRead | HostShareCapabilities.Agent, [allowedDir], TimeSpan.FromMinutes(10));
+            await using var peer = await host.ConnectScopedAsync("peer-badpath", HostShareIdentity.SignHelloAuth(peerId, space.SpaceId, invite), Ct);
+
+            var visibleAgents = await peer.GetCapability<IWorkspaceMesh>()!.ListAgentsAsync(Ct);
+            var listedAgent = Assert.Single(visibleAgents);
+            Assert.Equal(allowedAgent.AgentId, listedAgent.AgentId);
+
+            await Assert.ThrowsAnyAsync<RemoteRpcException>(() => peer.Files.ListDirectoryAsync("bad\0path", Ct));
+            await Assert.ThrowsAnyAsync<RemoteRpcException>(() => peer.Files.ListDirectoryAsync(new string('x', 5000), Ct));
+            await AssertNotAuthorizedAsync(() => peer.Files.ListDirectoryAsync(blockedDir, Ct));
+
+            using var isolatedBackend = new HarnessRemoteMeshBackend(harness.Ctx);
+            var throwOnFilter = false;
+            var failingCaller = new HostMeshCaller("c-throw", "peer-throw", "Failing", RoomRole.Collaborator, space.SpaceId,
+                _ => throwOnFilter ? throw new InvalidOperationException("boom") : true);
+            var ownerCaller = new HostMeshCaller("c-owner", "owner", "Owner", RoomRole.Owner);
+            using var failingSub = await isolatedBackend.SubscribeAsync(failingCaller, Ct);
+            using var healthySub = await isolatedBackend.SubscribeAsync(ownerCaller, Ct);
+            Assert.Equal(MeshChangeArea.Snapshot, (await ReadMeshChangeAsync(failingSub, Ct)).Area);
+            Assert.Equal(MeshChangeArea.Snapshot, (await ReadMeshChangeAsync(healthySub, Ct)).Area);
+
+            throwOnFilter = true;
+            await isolatedBackend.CreateAgentAsync(new AgentProfileRegistration("healthy-after-fail", Cwd: allowedDir), ownerCaller, Ct);
+            var healthyUpdate = await ReadMeshChangeAsync(healthySub, Ct);
+            Assert.Equal(MeshChangeArea.Agents, healthyUpdate.Area);
+        }
+        finally
+        {
+            TempTree.Delete(directory);
+        }
+    }
+
+    private static async Task<RemoteMeshChange> ReadMeshChangeAsync(HostSubscription subscription, CancellationToken cancellationToken)
+    {
+        var notification = await subscription.Reader.ReadAsync(cancellationToken);
+        return notification.Params.Deserialize(MeshProtocolJsonContext.Default.RemoteMeshChange)!;
+    }
+
+    private static async Task AssertSingleRoomsBroadcastAsync(HostSubscription subscription, CancellationToken cancellationToken)
+    {
+        var change = await ReadMeshChangeAsync(subscription, cancellationToken);
+        Assert.Equal(MeshChangeArea.Rooms, change.Area);
+        await Task.Delay(50, cancellationToken);
+        Assert.False(subscription.Reader.TryRead(out _));
+    }
+
     private static HostShareIdentity CreatePeerIdentity(string root, string tag)
         => HostShareIdentity.LoadOrCreate(Path.Combine(root, "peers", tag));
 
@@ -786,6 +1000,12 @@ public sealed class MeshHostAndGuiTests
     {
         var error = await Assert.ThrowsAnyAsync<RemoteRpcException>(action);
         Assert.Equal(RemoteHostServer.Unauthorized, (int?)error.ErrorCode);
+    }
+
+    private static async Task AssertNotAuthenticatedAsync(Func<Task> action)
+    {
+        var error = await Assert.ThrowsAnyAsync<RemoteRpcException>(action);
+        Assert.Equal(-32001, (int?)error.ErrorCode);
     }
 
     private static async Task AssertNotAuthorizedAsync(Func<Task> action)
@@ -885,7 +1105,7 @@ public sealed class MeshHostAndGuiTests
             var pending = new HostPendingDecisions();
             var sessions = await HostSessionRegistry.OpenAsync(Path.Combine(harness.Directory, "sessions.json"), pending, cancellationToken);
             var notifications = await HostNotificationCenter.OpenAsync(Path.Combine(harness.Directory, HostNotificationCenter.FileName), sessions, pending, cancellationToken);
-            var mesh = new HarnessRemoteMeshBackend(harness.Ctx, id => sessions.Get(id)?.Cwd);
+            var mesh = new HarnessRemoteMeshBackend(harness.Ctx, id => sessions.Get(id)?.Cwd, harness.Rooms is null ? null : harness.Rooms.ListAll);
             var backend = new TestHostBackend(harness.Directory, pending, sessions, notifications, mesh, harness.ShareBackend);
             return new MeshServerFixture(harness, backend, token, requestShutdown);
         }
@@ -1220,6 +1440,61 @@ public sealed class MeshHostAndGuiTests
         public IReadOnlyList<RoomMessage> ReadMessagesFor(RoomId roomId, string principalId, long afterSeq = 0, int limit = 100) => [];
 
         public bool CanPerform(RoomId roomId, string principalId, string action) => false;
+
+        public RoomRole? ResolveRole(RoomId roomId, string principalId) => null;
+    }
+
+    private sealed class RecordingPushTarget : IHostPush
+    {
+        public ConcurrentQueue<string> Notifications { get; } = new();
+        public ConcurrentQueue<RemoteMeshChange> MeshChanges { get; } = new();
+        public ConcurrentQueue<RemoteSessionChange> SessionChanges { get; } = new();
+        public ConcurrentQueue<RemotePendingChange> PendingChanges { get; } = new();
+
+        public Task EventAsync(RemoteEventFrame frame, CancellationToken cancellationToken = default)
+        {
+            Notifications.Enqueue(HostProtocol.NotificationEvent);
+            return Task.CompletedTask;
+        }
+
+        public Task PendingChangedAsync(RemotePendingChange change, CancellationToken cancellationToken = default)
+        {
+            Notifications.Enqueue(HostProtocol.NotificationPendingChanged);
+            PendingChanges.Enqueue(change);
+            return Task.CompletedTask;
+        }
+
+        public Task SessionsChangedAsync(RemoteSessionChange change, CancellationToken cancellationToken = default)
+        {
+            Notifications.Enqueue(HostProtocol.NotificationSessionsChanged);
+            SessionChanges.Enqueue(change);
+            return Task.CompletedTask;
+        }
+
+        public Task SubagentsChangedAsync(RemoteSubagentChange change, CancellationToken cancellationToken = default)
+        {
+            Notifications.Enqueue(HostProtocol.NotificationSubagentsChanged);
+            return Task.CompletedTask;
+        }
+
+        public Task NotifyChangedAsync(RemoteNotificationChange change, CancellationToken cancellationToken = default)
+        {
+            Notifications.Enqueue(NotificationsProtocol.NotificationNotifyChanged);
+            return Task.CompletedTask;
+        }
+
+        public Task PtyOutputAsync(RemotePtyFrame frame, CancellationToken cancellationToken = default)
+        {
+            Notifications.Enqueue(PtyProtocol.NotificationPtyOutput);
+            return Task.CompletedTask;
+        }
+
+        public Task MeshChangedAsync(RemoteMeshChange change, CancellationToken cancellationToken = default)
+        {
+            Notifications.Enqueue(MeshProtocol.NotificationMeshChanged);
+            MeshChanges.Enqueue(change);
+            return Task.CompletedTask;
+        }
     }
 }
 

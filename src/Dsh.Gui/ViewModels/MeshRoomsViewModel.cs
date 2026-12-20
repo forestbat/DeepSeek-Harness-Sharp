@@ -13,6 +13,7 @@ public sealed partial class MeshRoomsViewModel : ObservableObject
     private const int MaxDisplayedRoomMessages = 200;
 
     private readonly AgentMeshViewModel _host;
+    private readonly Lock _roomLoadGate = new();
     private long _roomLoadGeneration;
     private CancellationTokenSource? _roomLoadCts;
     private bool _suppressSelectionLoad;
@@ -355,8 +356,7 @@ public sealed partial class MeshRoomsViewModel : ObservableObject
 
     private async Task LoadRoomMessagesAsync(string roomId, CancellationToken cancellationToken)
     {
-        var scope = BeginRoomLoadScope(cancellationToken);
-        if (scope.Linked is null)
+        if (BeginRoomLoadScope(cancellationToken) is not { } scope)
             return;
         var linked = _host.TryBeginOperation(scope.Linked.Token);
         if (linked is null)
@@ -366,13 +366,14 @@ public sealed partial class MeshRoomsViewModel : ObservableObject
         }
         try
         {
-            var mesh = scope.Mesh ?? (await _host.ResolveMeshAsync(scope.MachineName, linked.Token)).Mesh;
-            if (mesh is null || !IsRoomLoadCurrent(scope.MachineGen, scope.RoomGen, roomId, mesh))
+            var context = scope.Context;
+            var mesh = context.Mesh ?? (await _host.ResolveMeshAsync(context.MachineName, linked.Token)).Mesh;
+            if (mesh is null || !IsRoomLoadCurrent(context.MachineGeneration, scope.RoomGen, roomId, mesh))
                 return;
             var messages = await FetchMessagesSinceAsync(mesh, roomId, 0, linked.Token);
             await AgentMeshViewModel.InvokeOnUiAsync(() =>
             {
-                if (IsRoomLoadCurrent(scope.MachineGen, scope.RoomGen, roomId, mesh))
+                if (IsRoomLoadCurrent(context.MachineGeneration, scope.RoomGen, roomId, mesh))
                     ApplyMessages(roomId, messages, replace: true);
             });
         }
@@ -384,7 +385,7 @@ public sealed partial class MeshRoomsViewModel : ObservableObject
             if (!_host.IsDisposed && !linked.IsCancellationRequested)
                 await AgentMeshViewModel.InvokeOnUiAsync(() =>
                 {
-                    if (!_host.IsDisposed && scope.MachineGen == _host.MachineGeneration && scope.RoomGen == Volatile.Read(ref _roomLoadGeneration))
+                    if (!_host.IsDisposed && scope.Context.MachineGeneration == _host.MachineGeneration && scope.RoomGen == CurrentRoomLoadGeneration())
                         _host.SetStatus($"加载房间消息失败：{error.Message}");
                 });
         }
@@ -395,37 +396,55 @@ public sealed partial class MeshRoomsViewModel : ObservableObject
         }
     }
 
-    private (long MachineGen, long RoomGen, string MachineName, IWorkspaceMesh? Mesh, CancellationTokenSource? Linked)
+    private (AgentMeshViewModel.RoomLoadContext Context, long RoomGen, CancellationTokenSource Linked)?
         BeginRoomLoadScope(CancellationToken external)
     {
-        var (active, previous, machineGen, roomGen, machineName, boundMesh, linked) = _host.BeginRoomScope(
-            external,
-            () => ++_roomLoadGeneration,
-            next =>
-            {
-                var prev = _roomLoadCts;
-                _roomLoadCts = next;
-                return prev;
-            });
+        if (_host.CurrentRoomLoadContext() is not { } context)
+            return null;
+        var roomCts = new CancellationTokenSource();
+        CancellationTokenSource? previous;
+        long roomGen;
+        lock (_roomLoadGate)
+        {
+            roomGen = ++_roomLoadGeneration;
+            previous = _roomLoadCts;
+            _roomLoadCts = roomCts;
+        }
         AgentMeshViewModel.CancelAndDispose(previous);
-        return active ? (machineGen, roomGen, machineName, boundMesh, linked) : default;
+        try
+        {
+            var linked = CancellationTokenSource.CreateLinkedTokenSource(external, roomCts.Token, context.LifetimeToken);
+            return (context, roomGen, linked);
+        }
+        catch (ObjectDisposedException)
+        {
+            CancelRoomLoad();
+            return null;
+        }
     }
 
     private void CancelRoomLoad()
     {
-        var previous = _host.CancelRoomScope(() => ++_roomLoadGeneration, () =>
+        CancellationTokenSource? previous;
+        lock (_roomLoadGate)
         {
-            var prev = _roomLoadCts;
+            _roomLoadGeneration++;
+            previous = _roomLoadCts;
             _roomLoadCts = null;
-            return prev;
-        });
+        }
         AgentMeshViewModel.CancelAndDispose(previous);
+    }
+
+    private long CurrentRoomLoadGeneration()
+    {
+        lock (_roomLoadGate)
+            return _roomLoadGeneration;
     }
 
     private bool IsRoomLoadCurrent(long machineGen, long roomGen, string roomId, IWorkspaceMesh mesh)
         => !_host.IsDisposed
             && machineGen == _host.MachineGeneration
-            && roomGen == Volatile.Read(ref _roomLoadGeneration)
+            && roomGen == CurrentRoomLoadGeneration()
             && string.Equals(SelectedRoom?.Id.Value, roomId, StringComparison.Ordinal)
             && _host.IsActiveMesh(mesh);
 }

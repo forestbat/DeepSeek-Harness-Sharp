@@ -34,10 +34,10 @@ public static class RemoteHostListener
      * 非回环监听必须带令牌: 一条裸 TCP 端口就能拿到这个宿主的全部会话与工具能力。
      * 调用方没给令牌时现生成一个, 回环监听则允许不带。
      */
-    public static string? ResolveExposedToken(IPEndPoint endpoint, string? requested)
+    public static string? ResolveExposedToken(IPEndPoint endpoint, string? requested, bool requireToken = false)
         => requested is { Length: > 0 }
             ? requested
-            : endpoint.Address.Equals(IPAddress.Loopback)
+            : !requireToken && endpoint.Address.Equals(IPAddress.Loopback)
                 ? null
                 : Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
 
