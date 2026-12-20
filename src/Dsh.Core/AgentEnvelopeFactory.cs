@@ -96,12 +96,14 @@ public static class AgentEnvelopeFactory
         MessagePrincipal sender,
         MessageTrustLevel trustLevel,
         AgentMessageIntent intent,
-        string body)
+        string body,
+        bool includeSenderId = false)
     {
-        var senderLabel = string.IsNullOrWhiteSpace(sender.DisplayName)
-            || string.Equals(sender.DisplayName, sender.Id, StringComparison.Ordinal)
-            ? sender.Id
-            : $"{sender.DisplayName} ({sender.Id})";
+        var senderLabel = includeSenderId
+            && !string.IsNullOrWhiteSpace(sender.DisplayName)
+            && !string.Equals(sender.DisplayName, sender.Id, StringComparison.Ordinal)
+            ? $"{sender.DisplayName} ({sender.Id})"
+            : string.IsNullOrWhiteSpace(sender.DisplayName) ? sender.Id : sender.DisplayName;
         return $"[{tag} from {senderLabel} ({sender.Kind}, trust={trustLevel}, intent={intent})]\n{body}";
     }
 

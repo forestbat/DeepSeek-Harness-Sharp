@@ -545,6 +545,51 @@ public sealed class MeshHostAndGuiTests
     }
 
     [Fact]
+    public async Task HarnessRemoteMeshBackend_OwnerListRooms_ResolvesDynamicallyEnabledCollabAtRuntime()
+    {
+        var directory = TempTree.CreateDirectory("mesh-lazy-collab");
+        try
+        {
+            var ctx = new Context();
+            var shareControl = new HostShareControl(Path.Combine(directory, "share"));
+            await shareControl.StartAsync(new HostShareStartOptions(BindAllInterfaces: false, ListenScope: HostShareSettings.LoopbackScope), Ct);
+            var home = new HarnessHome(directory);
+            var shareBackend = new HarnessRemoteShareBackend(home, shareControl);
+            ctx.SetOwn(HostShareControl.PropName, shareControl);
+            ctx.Provide(IHostShareRoomSpaceAuthority.ServiceName, shareBackend);
+
+            using var meshBackend = new HarnessRemoteMeshBackend(
+                ctx,
+                listAllRooms: () => (ctx.Get<ICollaborationRoomService>(ICollaborationRoomService.ServiceName, strict: false) as CollaborationRoomService)?.ListAll());
+
+            var ownerCaller = new HostMeshCaller("owner-conn-lazy", "owner-conn-lazy", "Owner", RoomRole.Owner);
+            Assert.False(meshBackend.SupportsRooms);
+            await Assert.ThrowsAsync<LocalRpcException>(() => meshBackend.ListRoomsAsync(ownerCaller, Ct));
+            using (var initialSub = await meshBackend.SubscribeAsync(ownerCaller, Ct))
+            {
+                var initialSnapshot = await ReadMeshChangeAsync(initialSub, Ct);
+                Assert.Equal(MeshChangeArea.Snapshot, initialSnapshot.Area);
+                Assert.Empty(initialSnapshot.Snapshot?.Rooms ?? []);
+            }
+
+            using var dynamicRooms = new CollaborationRoomService(ctx, collabDirectory: Path.Combine(directory, "collab"));
+            Assert.True(meshBackend.SupportsRooms);
+            var space = shareControl.Store.CreateSpace(shareControl.Identity, "lazy-collab-space");
+            var created = await meshBackend.CreateRoomAsync(new RemoteRoomCreateRequest("runtime-enabled-room", new RoomPolicy(), space.SpaceId), ownerCaller, Ct);
+
+            var visible = await meshBackend.ListRoomsAsync(ownerCaller, Ct);
+            var listed = Assert.Single(visible);
+            Assert.Equal(created.Id, listed.Id);
+
+            await shareControl.DisposeAsync();
+        }
+        finally
+        {
+            TempTree.Delete(directory);
+        }
+    }
+
+    [Fact]
     public async Task AcpAgentSession_FormatsScopedAttribution_AndRecordsRemotePromptSourceInTranscript()
     {
         var directory = TempTree.CreateDirectory("mesh-acp-attribution");
@@ -562,6 +607,15 @@ public sealed class MeshHostAndGuiTests
             Assert.Contains(nameof(MessageTrustLevel.DelegatedHuman), formatted, StringComparison.Ordinal);
             Assert.Contains(nameof(AgentMessageIntent.Task), formatted, StringComparison.Ordinal);
             Assert.EndsWith("\ncheck status", formatted, StringComparison.Ordinal);
+
+            var agentMessageHeader = AgentEnvelopeFactory.FormatMessageEnvelopeText(
+                "AGENT MESSAGE",
+                attribution.Sender,
+                attribution.TrustLevel,
+                attribution.Intent,
+                "sync done");
+            Assert.StartsWith("[AGENT MESSAGE from Alice (", agentMessageHeader, StringComparison.Ordinal);
+            Assert.DoesNotContain("Alice (peer-node-1)", agentMessageHeader, StringComparison.Ordinal);
 
             var ctx = new Context();
             var store = new SessionStore(ctx);
@@ -826,6 +880,8 @@ public sealed class MeshHostAndGuiTests
                 await Task.Delay(80, Ct);
                 Assert.Empty(pushTarget.Notifications);
 
+                await AssertNotAuthenticatedAsync(() => hostRpc.PingAsync(Ct));
+                await AssertNotAuthenticatedAsync(() => hostRpc.InfoAsync(Ct));
                 await AssertNotAuthenticatedAsync(() => hostRpc.ListSessionsAsync(Ct));
                 await AssertNotAuthenticatedAsync(() => shareRpc.ListSpacesAsync(Ct));
                 await AssertNotAuthenticatedAsync(() => hostRpc.CreateSessionAsync(new RemoteSessionCreateRequest(allowedDir, null, null), Ct));
@@ -837,6 +893,9 @@ public sealed class MeshHostAndGuiTests
                     Ct);
                 Assert.True(hello.Ok);
                 Assert.True(hello.ShareScoped);
+                Assert.True(await hostRpc.PingAsync(Ct) > 0);
+                var scopedInfo = await hostRpc.InfoAsync(Ct);
+                Assert.Equal("", scopedInfo.HomeRoot);
 
                 RemoteMeshSnapshot? snapshot = null;
                 for (var i = 0; i < 40 && snapshot is null; i++)
@@ -954,8 +1013,8 @@ public sealed class MeshHostAndGuiTests
             var listedAgent = Assert.Single(visibleAgents);
             Assert.Equal(allowedAgent.AgentId, listedAgent.AgentId);
 
-            await Assert.ThrowsAnyAsync<RemoteRpcException>(() => peer.Files.ListDirectoryAsync("bad\0path", Ct));
-            await Assert.ThrowsAnyAsync<RemoteRpcException>(() => peer.Files.ListDirectoryAsync(new string('x', 5000), Ct));
+            await AssertNotAuthorizedAsync(() => peer.Files.ListDirectoryAsync("bad\0path", Ct));
+            await AssertNotAuthorizedAsync(() => peer.Files.ListDirectoryAsync(Path.Combine(blockedDir, new string('x', 5000)), Ct));
             await AssertNotAuthorizedAsync(() => peer.Files.ListDirectoryAsync(blockedDir, Ct));
 
             using var isolatedBackend = new HarnessRemoteMeshBackend(harness.Ctx);

@@ -23,7 +23,7 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
 
     private readonly Context _ctx;
     private readonly Func<string, string?>? _sessionCwdLookup;
-    private readonly Func<IReadOnlyList<CollaborationRoom>>? _listAllRooms;
+    private readonly Func<IReadOnlyList<CollaborationRoom>?>? _listAllRooms;
     private readonly Lock _subscribersGate = new();
     private readonly List<MeshSubscriber> _subscribers = [];
     private readonly Lock _cacheGate = new();
@@ -37,7 +37,7 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
     public HarnessRemoteMeshBackend(
         Context ctx,
         Func<string, string?>? sessionCwdLookup = null,
-        Func<IReadOnlyList<CollaborationRoom>>? listAllRooms = null)
+        Func<IReadOnlyList<CollaborationRoom>?>? listAllRooms = null)
     {
         _ctx = ctx;
         _sessionCwdLookup = sessionCwdLookup;
@@ -447,8 +447,8 @@ public sealed class HarnessRemoteMeshBackend : IRemoteMeshBackend, IDisposable
             return [];
         if (!caller.IsScoped)
         {
-            if (_listAllRooms is { } listAll)
-                return listAll();
+            if (_listAllRooms?.Invoke() is { } allRooms)
+                return allRooms;
             _ctx.LoggerFor("mesh").Warn("%s", "Owner room listing skipped because host room listing delegate is unavailable.");
             return [];
         }

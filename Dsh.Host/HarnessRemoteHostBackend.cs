@@ -50,8 +50,10 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
             () => ReadSafetyRules(app));
         Share = shareBackend;
         _spaceAuthorityHandle = app.Ctx.Provide(IHostShareRoomSpaceAuthority.ServiceName, shareBackend);
-        var collabRooms = app.Ctx.Get<ICollaborationRoomService>(ICollaborationRoomService.ServiceName, strict: false) as Dsh.Collab.CollaborationRoomService;
-        _mesh = new HarnessRemoteMeshBackend(app.Ctx, id => Sessions.Get(id)?.Cwd, collabRooms is null ? null : collabRooms.ListAll);
+        _mesh = new HarnessRemoteMeshBackend(
+            app.Ctx,
+            id => Sessions.Get(id)?.Cwd,
+            () => (app.Ctx.Get<ICollaborationRoomService>(ICollaborationRoomService.ServiceName, strict: false) as Dsh.Collab.CollaborationRoomService)?.ListAll());
         Session = new HarnessRemoteSessionBackend(_runtime, agents);
         Agent = new HarnessRemoteAgentBackend(_runtime, Session, ptys, agents);
         Pty = new HarnessRemotePtyBackend(ptys);

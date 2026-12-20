@@ -547,7 +547,10 @@ public sealed class RemoteHostServer(
         }
 
         public Task<long> PingAsync(CancellationToken cancellationToken)
-            => Task.FromResult(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        {
+            _ = Authorize(new(HostShareCapabilities.None, Action: HostAction.HostRead));
+            return Task.FromResult(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        }
 
         /** 请求宿主退出: 真正的收尾在宿主进程里(监听循环的取消), 这里只负责把请求递过去。 */
         public Task<bool> ShutdownAsync(CancellationToken cancellationToken)
@@ -561,6 +564,7 @@ public sealed class RemoteHostServer(
 
         public async Task<HostInfo> InfoAsync(CancellationToken cancellationToken)
         {
+            _ = Authorize(new(HostShareCapabilities.None, Action: HostAction.HostRead));
             var info = server._backend is { } backend
                 ? (await backend.InfoAsync(cancellationToken).ConfigureAwait(false)) with { Capabilities = EffectiveCapabilities() }
                 : server.StaticInfo() with { Capabilities = EffectiveCapabilities() };

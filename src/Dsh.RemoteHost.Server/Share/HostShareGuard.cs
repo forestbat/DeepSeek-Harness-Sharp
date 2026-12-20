@@ -62,15 +62,24 @@ internal sealed class HostShareConnectionScope(HostShareRuntime runtime, HostSha
 
         string? resolvedPath = null;
         string? resolvedSecondaryPath = null;
-        if (access.CommandLine is { } cmd)
-            resolvedPath = guard.AuthorizeCommand(active, cmd, access.Path);
-        else if (access.Path is { } path)
-            resolvedPath = guard.ResolvePath(active, path, access.Intent, access.FollowLastSymlink, access.DemandOrdinaryFile);
-        if (access.SecondaryPath is { } second)
-            resolvedSecondaryPath = guard.ResolvePath(active, second, access.Intent, access.FollowLastSymlink, demandOrdinaryFile: false);
+        CachedScopePolicy? cachedPolicy;
+        try
+        {
+            if (access.CommandLine is { } cmd)
+                resolvedPath = guard.AuthorizeCommand(active, cmd, access.Path);
+            else if (access.Path is { } path)
+                resolvedPath = guard.ResolvePath(active, path, access.Intent, access.FollowLastSymlink, access.DemandOrdinaryFile);
+            if (access.SecondaryPath is { } second)
+                resolvedSecondaryPath = guard.ResolvePath(active, second, access.Intent, access.FollowLastSymlink, demandOrdinaryFile: false);
+            cachedPolicy = ScopePolicyFor(active.ExposedRoots);
+        }
+        catch (Exception error) when (error is ArgumentException or PathTooLongException or NotSupportedException or (IOException and not DirectoryNotFoundException))
+        {
+            throw new UnauthorizedAccessException($"Path access rejected for peer {PeerNodeId}: {error.Message}", error);
+        }
 
         runtime.Store.TouchPeer(PeerNodeId);
-        return new(true, active, ScopePolicyFor(active.ExposedRoots)?.Policy, resolvedPath, resolvedSecondaryPath);
+        return new(true, active, cachedPolicy?.Policy, resolvedPath, resolvedSecondaryPath);
     }
 
     public bool IsPathAllowed(string? path)

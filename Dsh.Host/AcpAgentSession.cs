@@ -116,7 +116,8 @@ internal sealed class AcpAgentSession : IAsyncDisposable
                 attribution.Sender,
                 attribution.TrustLevel,
                 attribution.Intent,
-                text);
+                text,
+                includeSenderId: true);
 
     /** session/cancel: the agent ends the turn with stopReason "cancelled"; its open permission requests are answered "cancelled". */
     public Task CancelAsync(CancellationToken cancellationToken) => _process.Client.CancelAsync(AcpSessionId, cancellationToken);
