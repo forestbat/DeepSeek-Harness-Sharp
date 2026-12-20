@@ -464,7 +464,7 @@ internal sealed class SkillWatchManager
         {
             if (Directory.Exists(candidate))
             {
-                var preserveRootLink = candidate == root && !followSymlinks && IsLink(candidate);
+                var preserveRootLink = candidate == root && !followSymlinks && FilePathAccess.IsReparsePoint(candidate);
                 var anchor = preserveRootLink ? Path.GetFullPath(candidate) : HomePaths.CanonicalizeWatchPath(candidate);
                 if (candidate == root)
                     return new RootWatchMode.Root(anchor);
@@ -479,9 +479,6 @@ internal sealed class SkillWatchManager
             candidate = parent;
         }
     }
-
-    private static bool IsLink(string path)
-        => File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint);
 
     private static bool SameWatchMode(RootWatchMode left, RootWatchMode right)
         => (left, right) switch

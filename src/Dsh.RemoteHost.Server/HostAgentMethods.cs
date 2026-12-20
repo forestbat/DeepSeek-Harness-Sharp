@@ -11,7 +11,8 @@ internal sealed class HostAgentMethods(
     Func<HostShareAccessRequest, HostShareAccessGrant> authorize,
     Func<string, string?> sessionCwdLookup,
     Func<string, HostAction, CancellationToken, Task>? authorizeSessionAction = null,
-    Func<string, CancellationToken, Task<MessageAttribution?>>? buildScopedAttribution = null) : IAgentRpc
+    Func<string, CancellationToken, Task<MessageAttribution?>>? buildScopedAttribution = null,
+    Func<string?>? clientNameLookup = null) : IAgentRpc
 {
     public async Task<IReadOnlyList<RemoteAgentCatalogEntry>> CatalogAsync(CancellationToken cancellationToken)
     {
@@ -23,7 +24,7 @@ internal sealed class HostAgentMethods(
     {
         var grant = authorize(new(HostShareCapabilities.Agent, Path: request.ProjectPath, Intent: "write", Action: HostAction.MutateSession));
         var target = grant.ResolvedPath is { } path ? request with { ProjectPath = path } : request;
-        return await backend.StartAgentAsync(target, cancellationToken).ConfigureAwait(false);
+        return await backend.StartAgentForClientAsync(target, clientNameLookup?.Invoke(), cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<bool> PromptAsync(RemoteAgentPrompt request, CancellationToken cancellationToken)
@@ -39,7 +40,7 @@ internal sealed class HostAgentMethods(
         {
             _ = authorize(new(HostShareCapabilities.Agent, SessionCwd: RequireCwd(request.SessionId), Action: HostAction.SendMessage));
         }
-        await backend.PromptAgentAsync(request.SessionId, request.Text, attribution, cancellationToken).ConfigureAwait(false);
+        await backend.PromptAgentForClientAsync(request.SessionId, request.Text, attribution, clientNameLookup?.Invoke(), cancellationToken).ConfigureAwait(false);
         return true;
     }
 
@@ -60,7 +61,7 @@ internal sealed class HostAgentMethods(
     public async Task<RemoteSessionSummary> ResumeAsync(RemoteSessionRef request, CancellationToken cancellationToken)
     {
         _ = authorize(new(HostShareCapabilities.Agent, SessionCwd: RequireCwd(request.SessionId), Action: HostAction.MutateSession));
-        return await backend.ResumeAgentAsync(request.SessionId, cancellationToken).ConfigureAwait(false);
+        return await backend.ResumeAgentForClientAsync(request.SessionId, clientNameLookup?.Invoke(), cancellationToken).ConfigureAwait(false);
     }
 
     private string? RequireCwd(string sessionId) => sessionCwdLookup(sessionId) ?? "";

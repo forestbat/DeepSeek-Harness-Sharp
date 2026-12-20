@@ -117,6 +117,7 @@ public sealed class SessionStore : Service
             if (!_sessions.Remove(session.Id))
                 return;
         }
+        SessionWorkingDirectory.ReleaseLinkedWorktree(session);
         Ctx.Emit(new SessionDisposedNotification(session));
     }
 

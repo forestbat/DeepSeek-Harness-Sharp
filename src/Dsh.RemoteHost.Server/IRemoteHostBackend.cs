@@ -113,6 +113,15 @@ public interface IRemoteSessionBackend
     Task InterruptAsync(string sessionId, CancellationToken cancellationToken);
     Task<IReadOnlyList<string>> ListToolsAsync(string sessionId, CancellationToken cancellationToken);
     Task<RemoteHostStream<RemoteSessionEvent>> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken);
+
+    Task<RemoteSessionSummary> CreateSessionForClientAsync(string cwd, RemoteModelRoute? route, RemoteProviderSpec? provider, string? clientName, CancellationToken cancellationToken)
+        => CreateSessionAsync(cwd, route, provider, cancellationToken);
+
+    Task<RemoteSessionSummary> ResumeSessionForClientAsync(string sessionId, RemoteModelRoute? route, RemoteProviderSpec? provider, string? clientName, CancellationToken cancellationToken)
+        => ResumeSessionAsync(sessionId, route, provider, cancellationToken);
+
+    Task SendMessageForClientAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, MessageAttribution? attribution, string? clientName, CancellationToken cancellationToken)
+        => SendMessageAsync(sessionId, text, images, attribution, cancellationToken);
 }
 
 public interface IRemoteSessionEditingBackend
@@ -149,6 +158,15 @@ public interface IRemoteAgentBackend
     Task CancelAgentAsync(string sessionId, CancellationToken cancellationToken);
     Task StopAgentAsync(string sessionId, CancellationToken cancellationToken);
     Task<RemoteSessionSummary> ResumeAgentAsync(string sessionId, CancellationToken cancellationToken);
+
+    Task<RemoteSessionSummary> StartAgentForClientAsync(RemoteAgentStartRequest request, string? clientName, CancellationToken cancellationToken)
+        => StartAgentAsync(request, cancellationToken);
+
+    Task PromptAgentForClientAsync(string sessionId, string text, MessageAttribution? attribution, string? clientName, CancellationToken cancellationToken)
+        => PromptAgentAsync(sessionId, text, attribution, cancellationToken);
+
+    Task<RemoteSessionSummary> ResumeAgentForClientAsync(string sessionId, string? clientName, CancellationToken cancellationToken)
+        => ResumeAgentAsync(sessionId, cancellationToken);
 }
 
 public interface IRemotePtyBackend

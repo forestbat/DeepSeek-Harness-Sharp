@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Threading.Channels;
+using Dsh.Boot;
 using Dsh.Core;
 using Dsh.Interaction;
 using Dsh.Llm;
@@ -241,6 +242,51 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
         return runtime.Store.Get(id) is { } active
             ? (approvals?.EffectivePolicy(active).ToString(), Math.Max(diskTotal, active.Seq))
             : (null, diskTotal);
+    }
+
+    public async Task<RemoteSessionSummary> CreateSessionForClientAsync(
+        string cwd,
+        RemoteModelRoute? route,
+        RemoteProviderSpec? provider,
+        string? clientName,
+        CancellationToken cancellationToken)
+    {
+        var summary = await CreateSessionAsync(cwd, route, provider, cancellationToken).ConfigureAwait(false);
+        RecordClientContext(summary.Id, clientName);
+        return summary;
+    }
+
+    public async Task<RemoteSessionSummary> ResumeSessionForClientAsync(
+        string sessionId,
+        RemoteModelRoute? route,
+        RemoteProviderSpec? provider,
+        string? clientName,
+        CancellationToken cancellationToken)
+    {
+        var summary = await ResumeSessionAsync(sessionId, route, provider, cancellationToken).ConfigureAwait(false);
+        RecordClientContext(summary.Id, clientName);
+        return summary;
+    }
+
+    public Task SendMessageForClientAsync(
+        string sessionId,
+        string text,
+        IReadOnlyList<RemoteImageBlock> images,
+        MessageAttribution? attribution,
+        string? clientName,
+        CancellationToken cancellationToken)
+    {
+        RecordClientContext(sessionId, clientName);
+        return SendMessageAsync(sessionId, text, images, attribution, cancellationToken);
+    }
+
+    private void RecordClientContext(string sessionId, string? clientName)
+    {
+        if (HarnessClientKinds.FromClientName(clientName) is { } clientKind
+            && runtime.Store.Get(SessionId.Create(sessionId)) is { } session)
+        {
+            SessionClientContext.SetClient(session, clientKind);
+        }
     }
 
     public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken)
