@@ -21,9 +21,8 @@ internal sealed class HarnessRemoteAgentBackend(
         if (request.AgentKind != HostAgentKinds.Dsharp)
             return await agents.StartAsync(request, cancellationToken).ConfigureAwait(false);
         var directory = await ExternalAgentSessions.PrepareDirectoryAsync(request.ProjectPath, request.Worktree, cancellationToken).ConfigureAwait(false);
-        var hasOptions = request.DelegationDepth is not null;
-        var created = hasOptions && session is IRemoteSessionOptionsBackend optionsBackend
-            ? await optionsBackend.CreateSessionForClientAsync(
+        var created = request.DelegationDepth is not null && session.SupportsSessionOptions
+            ? await session.CreateSessionForClientAsync(
                 new RemoteSessionCreateRequest(directory, request.Route, request.Provider, request.DelegationDepth),
                 clientName,
                 cancellationToken).ConfigureAwait(false)

@@ -485,8 +485,11 @@ public sealed class ExecutionBackendsRegressionTests
         var handle = await backend.DispatchedHandle.Task.WaitAsync(Ct);
         Assert.False(backend.LastRequest!.WaitForCompletion);
 
-        // Steer reaches the active remote handle through ObservedRun unwrapping.
-        Assert.True(subagents.InjectChild(parent.Id, run.Id, [new TextBlock("focus on tests")]));
+        // Steer reaches the active remote handle asynchronously via SendMessageAsync, whereas sync InjectChild rejects remote runs.
+        Assert.Throws<NotSupportedException>(() =>
+            subagents.InjectChild(parent.Id, run.Id, [new TextBlock("sync-rejected")]));
+        Assert.True(await subagents.SendMessageAsync(
+            parent, "child", run.Id.Value, [new TextBlock("focus on tests")], AgentMessageIntent.Steer, Ct));
         var steered = await handle.SteerReceived.Task.WaitAsync(Ct);
         Assert.Equal("focus on tests", steered);
 
@@ -541,7 +544,7 @@ public sealed class ExecutionBackendsRegressionTests
 
         await using var env = await GuiTestEnvironment.CreateIsolatedAsync();
         await using var hostBackend = await HarnessRemoteHostBackend.CreateAsync(env.App, Ct);
-        var router = env.App.Ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName)!;
+        var router = env.App.Ctx.Get<AgentExecutionRouter>(AgentExecutionRouter.ServiceName)!;
 
         await using var acp = await AcpPeerFixture.CreateAsync(
             "f20-acp",
@@ -672,7 +675,7 @@ public sealed class ExecutionBackendsRegressionTests
         {
             await using var env = await GuiTestEnvironment.CreateIsolatedAsync();
             await using var hostBackend = await HarnessRemoteHostBackend.CreateAsync(env.App, Ct);
-            var router = env.App.Ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName)!;
+            var router = env.App.Ctx.Get<AgentExecutionRouter>(AgentExecutionRouter.ServiceName)!;
             await using var acp = await AcpPeerFixture.CreateAsync(
                 "n2-acp",
                 "n2-acp-sess",
@@ -1435,7 +1438,7 @@ public sealed class ExecutionBackendsRegressionTests
 
         await using var env = await GuiTestEnvironment.CreateIsolatedAsync();
         await using var hostBackend = await HarnessRemoteHostBackend.CreateAsync(env.App, Ct);
-        var router = env.App.Ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName)!;
+        var router = env.App.Ctx.Get<AgentExecutionRouter>(AgentExecutionRouter.ServiceName)!;
 
         await using var acp = await AcpPeerFixture.CreateAsync(
             "r3-acp",
@@ -1821,7 +1824,10 @@ public sealed class ExecutionBackendsRegressionTests
         }
     }
 
-    private sealed class ControlledBackend(AgentBackendKind kind, string targetId) : IAgentExecutionBackend
+    private sealed class ControlledBackend(
+        AgentBackendKind kind,
+        string targetId,
+        Func<AgentDispatchRequest, CancellationToken, Task<ControlledBackend.ControlledHandle>>? onDispatch = null) : IAgentExecutionBackend
     {
         public AgentBackendKind Kind { get; } = kind;
         public AgentDispatchRequest? LastRequest { get; private set; }
@@ -1830,27 +1836,34 @@ public sealed class ExecutionBackendsRegressionTests
         public bool CanHandle(AgentDispatchRequest request)
             => string.Equals(request.TargetId, targetId, StringComparison.OrdinalIgnoreCase);
 
-        public Task<IAgentExecutionHandle> DispatchAsync(AgentDispatchRequest request, CancellationToken cancellationToken = default)
+        public async Task<IAgentExecutionHandle> DispatchAsync(AgentDispatchRequest request, CancellationToken cancellationToken = default)
         {
             LastRequest = request;
-            var handle = new ControlledHandle(
-                request.AgentId ?? AgentId.New(),
-                request.SessionId ?? SessionId.Create($"ctrl-{Guid.NewGuid():N}"),
-                Kind,
-                targetId);
+            var handle = onDispatch is not null
+                ? await onDispatch(request, cancellationToken).ConfigureAwait(false)
+                : new ControlledHandle(
+                    request.AgentId ?? AgentId.New(),
+                    request.SessionId ?? SessionId.Create($"ctrl-{Guid.NewGuid():N}"),
+                    Kind,
+                    targetId);
             DispatchedHandle.TrySetResult(handle);
-            return Task.FromResult<IAgentExecutionHandle>(handle);
+            return handle;
         }
 
         public sealed class ControlledHandle(AgentId agentId, SessionId sessionId, AgentBackendKind kind, string targetId) : IAgentExecutionHandle
         {
+            private string? _completedOutput;
+
             public TaskCompletionSource<string> SteerReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
             public TaskCompletionSource Cancelled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public TaskCompletionSource Disposed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
             public AgentId AgentId { get; } = agentId;
             public SessionId? SessionId { get; } = sessionId;
             public AgentBackendKind BackendKind { get; } = kind;
             public string TargetId { get; } = targetId;
+
+            public void CompleteImmediately(string output) => _completedOutput = output;
 
             public Task<AgentExecutionSnapshot> SendAsync(
                 string message,
@@ -1864,8 +1877,18 @@ public sealed class ExecutionBackendsRegressionTests
             }
 
             public Task<AgentExecutionSnapshot> GetStatusAsync(CancellationToken cancellationToken = default)
-                => Task.FromResult(new AgentExecutionSnapshot(
-                    AgentId, SessionId, BackendKind, TargetId, AgentLifecycleState.Active, Completed: false));
+                => Task.FromResult(_completedOutput is { } output
+                    ? new AgentExecutionSnapshot(
+                        AgentId,
+                        SessionId,
+                        BackendKind,
+                        TargetId,
+                        AgentLifecycleState.Idle,
+                        Completed: true,
+                        Output: output,
+                        Outcome: AgentExecutionOutcome.Completed)
+                    : new AgentExecutionSnapshot(
+                        AgentId, SessionId, BackendKind, TargetId, AgentLifecycleState.Active, Completed: false));
 
             public Task CancelAsync(CancellationToken cancellationToken = default)
             {
@@ -1873,7 +1896,11 @@ public sealed class ExecutionBackendsRegressionTests
                 return Task.CompletedTask;
             }
 
-            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+            public ValueTask DisposeAsync()
+            {
+                Disposed.TrySetResult();
+                return ValueTask.CompletedTask;
+            }
         }
     }
 
@@ -2243,7 +2270,7 @@ public sealed class ExecutionBackendsRegressionTests
 
         await using var env = await GuiTestEnvironment.CreateIsolatedAsync();
         await using var hostBackend = await HarnessRemoteHostBackend.CreateAsync(env.App, Ct);
-        var router = env.App.Ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName)!;
+        var router = env.App.Ctx.Get<AgentExecutionRouter>(AgentExecutionRouter.ServiceName)!;
 
         await using var acp = await AcpPeerFixture.CreateAsync(
             "acp-steer",
@@ -2328,7 +2355,7 @@ public sealed class ExecutionBackendsRegressionTests
 
         await using var env = await GuiTestEnvironment.CreateIsolatedAsync();
         await using var hostBackend = await HarnessRemoteHostBackend.CreateAsync(env.App, Ct);
-        var router = env.App.Ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName)!;
+        var router = env.App.Ctx.Get<AgentExecutionRouter>(AgentExecutionRouter.ServiceName)!;
         var agents = env.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
         var subagents = env.App.Ctx.Get<SubagentRuntime>(SubagentRuntime.ServiceName)!;
 
@@ -2412,7 +2439,7 @@ public sealed class ExecutionBackendsRegressionTests
                 Directory.Delete(homeDir, recursive: true);
         }
 
-        // 2. RemoteHostServer advertises MessageCorrelationCapability only when backend implements IRemoteMessageCorrelationBackend.
+        // 2. RemoteHostServer advertises MessageCorrelationCapability only when backend SupportsMessageCorrelation is true.
         var registryDir = Path.Combine(TempTree.RepositoryRoot, "tests/.scratch/test-tmp", $"r3-bare-host-{Guid.NewGuid():N}");
         Directory.CreateDirectory(registryDir);
         try
@@ -2484,6 +2511,237 @@ public sealed class ExecutionBackendsRegressionTests
         public Task<IReadOnlyList<string>> ListToolsAsync(string sessionId, CancellationToken cancellationToken)
             => Task.FromResult<IReadOnlyList<string>>([]);
         public Task<RemoteHostStream<RemoteSessionEvent>> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public async Task R4_WorkflowExecution_PreservesUnsupportedOptionCode_WhenRemoteSchemaOrModelOverrideRejected()
+    {
+        var ctx = new Context();
+        _ = new SessionStore(ctx);
+        _ = new SystemPrompt(ctx, new SystemPromptConfig());
+        _ = new ToolRuntime(ctx);
+        _ = new LlmRuntime(ctx);
+        var agents = new AgentRegistry(ctx);
+        _ = new AgentLoop(ctx);
+        _ = ApprovalService.Register(ctx);
+        _ = new SubagentRuntime(ctx);
+        using var subprocess = new SubprocessService(ctx);
+        using var spawn = SubagentInProcessProviders.RegisterSpawn(ctx);
+        var parent = (await agents.Create(new CreateAgentOptions(
+            SessionId.Create("r4-wf-parent"), null, new AgentOptions("test-provider", "test-model")), Ct)).Agent;
+
+        // 1. End-to-end WorkerThreadWorkflowEngine rejects remote schema without wrapping in AgentStart.
+        var workflow = new WorkerThreadWorkflowEngine(ctx, null);
+        var schemaRun = workflow.Start(new WorkflowStartRequest
+        {
+            Script = """
+                return await agent("structured", new JsonObject
+                {
+                    ["target"] = "fleet:worker",
+                    ["schema"] = new JsonObject { ["type"] = "object" }
+                });
+                """,
+            Meta = new Dictionary<string, object?> { ["name"] = "r4-schema", ["description"] = "r4 schema" },
+            Parent = parent,
+        });
+        var schemaRes = await schemaRun.Result.WaitAsync(Ct);
+        Assert.Equal(WorkflowStopReason.Error, schemaRes.StopReason);
+        Assert.Equal(0, schemaRes.AgentsStarted);
+        Assert.Contains("structured output schema is only supported for local workflow agent targets", schemaRes.Error ?? "", StringComparison.Ordinal);
+        Assert.DoesNotContain("agent() could not start a child:", schemaRes.Error ?? "", StringComparison.Ordinal);
+
+        // 2. Direct WorkflowExecution rethrows WorkflowError thrown by IChildPort without rewriting to AgentStart.
+        var port = new RejectingWorkflowChildPort();
+        var observer = new WorkflowExecutionObserver(_ => { }, _ => { }, _ => { }, _ => { });
+        var program = WorkflowProgram.Build("""return await agent("remote", new JsonObject { ["target"] = "fleet:worker" });""", null, 4096);
+        var exec = new WorkflowExecution(
+            program,
+            new WorkerLimits(2, 4, 4, 15_000),
+            observer,
+            port,
+            subprocess,
+            Environment.CurrentDirectory);
+        var directEx = await Assert.ThrowsAsync<WorkflowError>(() =>
+            exec.AgentAsync("remote", JsonNode.Parse("""{"target":"fleet:worker"}""")));
+        Assert.Equal(WorkflowErrorCodes.UnsupportedOption, directEx.Code);
+        var directRes = await exec.DriveAsync().WaitAsync(Ct);
+        Assert.Equal(WorkflowStopReason.Error, directRes.StopReason);
+        Assert.Contains("remote agent() target is not supported by this child port", directRes.Error ?? "", StringComparison.Ordinal);
+        Assert.DoesNotContain("agent() could not start a child:", directRes.Error ?? "", StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task R4_A2aHandle_StaleTaskPollDoesNotOverwriteNewerSteerTask_AndUsesInjectedClock()
+    {
+        // 1. Concurrent steer advancing A2A handle to task-2 discards stale terminal result from in-flight poll of task-1.
+        var poll1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var poll1Release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var polledTask2 = false;
+        var sendCount = 0;
+        await using var raceApp = await TestA2aServer.StartAsync(
+            onRpc: async (http, id, method, root) =>
+            {
+                if (method == "SendMessage")
+                {
+                    var call = Interlocked.Increment(ref sendCount);
+                    var (taskId, state) = call == 1 ? ("task-1", "TASK_STATE_WORKING") : ("task-2", "TASK_STATE_WORKING");
+                    await V050TestHelpers.WriteA2aTaskRpcAsync(http, id, taskId, "ctx-race", state, null, Ct);
+                    return;
+                }
+                if (method == "GetTask")
+                {
+                    var taskId = root["params"]?["id"]?.GetValue<string>();
+                    if (taskId == "task-1")
+                    {
+                        poll1Entered.TrySetResult();
+                        await poll1Release.Task.WaitAsync(http.RequestAborted);
+                        await V050TestHelpers.WriteA2aTaskRpcAsync(http, id, "task-1", "ctx-race", "TASK_STATE_COMPLETED", "stale-task1-output", Ct, wrapInTask: false);
+                        return;
+                    }
+                    polledTask2 = true;
+                    await V050TestHelpers.WriteA2aTaskRpcAsync(http, id, "task-2", "ctx-race", "TASK_STATE_COMPLETED", "fresh-task2-output", Ct, wrapInTask: false);
+                }
+            },
+            cardName: "race-agent",
+            cancellationToken: Ct);
+
+        using var raceClient = new A2aRemoteClient(new Dictionary<string, A2aRemoteSettings>(), cardCacheTtl: TimeSpan.Zero);
+        var raceBackend = new A2aAgentExecutionBackend(new Dictionary<string, A2aRemoteSettings>(), raceClient);
+        await using var handle = await raceBackend.DispatchAsync(new AgentDispatchRequest(
+            TargetId: $"a2a:{raceApp.BaseUrl}",
+            Prompt: "start-task1",
+            WaitForCompletion: false), Ct);
+
+        var waitTask = handle.WaitForCompletionAsync(Ct);
+        await poll1Entered.Task.WaitAsync(Ct);
+        var steerSnap = await handle.SendAsync("steer-task2", AgentMessageIntent.Steer, cancellationToken: Ct);
+        Assert.False(steerSnap.Completed);
+        poll1Release.TrySetResult();
+
+        var finalSnap = await waitTask;
+        Assert.True(polledTask2);
+        Assert.True(finalSnap.Completed);
+        Assert.Equal("fresh-task2-output", finalSnap.Output);
+        var statusSnap = await handle.GetStatusAsync(Ct);
+        Assert.Equal("fresh-task2-output", statusSnap.Output);
+
+        // 2. PollAsync initializes deadline from the injected TimeProvider rather than DateTimeOffset.UtcNow.
+        var historicalClock = new FakeTimeProvider(new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        var getTaskPolls = 0;
+        var sendReturned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var clockApp = await TestA2aServer.StartAsync(
+            onRpc: async (http, id, method, _) =>
+            {
+                if (method == "SendMessage")
+                {
+                    await V050TestHelpers.WriteA2aTaskRpcAsync(http, id, "task-clock", "ctx-clock", "TASK_STATE_WORKING", null, Ct);
+                    sendReturned.TrySetResult();
+                    return;
+                }
+                if (method == "GetTask")
+                {
+                    Interlocked.Increment(ref getTaskPolls);
+                    await V050TestHelpers.WriteA2aTaskRpcAsync(http, id, "task-clock", "ctx-clock", "TASK_STATE_WORKING", null, Ct, wrapInTask: false);
+                }
+            },
+            cardName: "clock-agent",
+            cancellationToken: Ct);
+        using var clockClient = new A2aRemoteClient(new Dictionary<string, A2aRemoteSettings>(), clock: historicalClock);
+        var pollTask = clockClient.SendAsync(clockApp.BaseUrl, "poll-clock", wait: true, TimeSpan.FromMilliseconds(150), null, Ct);
+        await sendReturned.Task.WaitAsync(Ct);
+        var steps = 0;
+        var advancer = Task.Run(async () =>
+        {
+            while (!pollTask.IsCompleted && steps < 40)
+            {
+                steps++;
+                historicalClock.Advance(TimeSpan.FromMilliseconds(60));
+                await Task.Delay(5, Ct);
+            }
+        }, Ct);
+        var timedOutTask = await pollTask.WaitAsync(TimeSpan.FromSeconds(5), Ct);
+        await advancer;
+        Assert.Equal("Working", timedOutTask.Task?.State);
+        Assert.True(getTaskPolls >= 1, $"expected at least 1 GetTask poll, got {getTaskPolls}");
+        Assert.True(steps < 20, $"expected deadline to elapse cleanly via FakeTimeProvider, took {steps} steps");
+    }
+
+    [Fact]
+    public async Task R4_RemoteSteer_StartupFailureOrTimeout_FailsInsteadOfReportingDelivered_AndLateHandleIsCleanedUp()
+    {
+        var ctx = new Context();
+        _ = new SessionStore(ctx);
+        _ = new SystemPrompt(ctx, new SystemPromptConfig());
+        _ = new ToolRuntime(ctx);
+        _ = new LlmRuntime(ctx);
+        var agents = new AgentRegistry(ctx);
+        _ = new AgentLoop(ctx);
+        _ = ApprovalService.Register(ctx);
+        var subagents = new SubagentRuntime(ctx);
+        using var spawn = SubagentInProcessProviders.RegisterSpawn(ctx);
+
+        // 1. Remote child failing during dispatch rejects pending steer with ContinuationUnavailable (never delivered=true).
+        var dispatchGate = new TaskCompletionSource<ControlledBackend.ControlledHandle>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failingBackend = new ControlledBackend(AgentBackendKind.Fleet, "fleet:fail-start", (_, _) => dispatchGate.Task);
+        var router = new AgentExecutionRouter(ctx);
+        using var reg1 = router.RegisterBackend(failingBackend);
+        var parent = (await agents.Create(new CreateAgentOptions(
+            SessionId.Create("r4-steer-parent"), null, new AgentOptions("test-provider", "test-model")), Ct)).Agent;
+
+        var childRun = await subagents.StartAsync("spawn", new SubagentStartRequest
+        {
+            Prompt = [new TextBlock("will fail")],
+            Parent = parent,
+            Signal = Ct,
+            Background = true,
+        }, "fleet:fail-start", AgentBackendKind.Fleet);
+
+        var steerTask = subagents.SendMessageAsync(
+            parent, "child", childRun.Id.Value, [new TextBlock("early-steer")], AgentMessageIntent.Steer, Ct);
+        dispatchGate.TrySetException(new InvalidOperationException("remote host offline"));
+
+        var sendEx = await Assert.ThrowsAsync<SubagentException>(() => steerTask);
+        Assert.Equal(SubagentErrorCodes.ContinuationUnavailable, sendEx.Code);
+        var runResult = await childRun.Result.WaitAsync(Ct);
+        Assert.Equal(SubagentStopReason.Error, runResult.StopReason);
+
+        // 2. Timed-out dispatch preserves TimeoutException for SendSteerAsync and cancels + disposes any late handle.
+        reg1.Dispose();
+        var releaseLate = new TaskCompletionSource<ControlledBackend.ControlledHandle>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var slowBackend = new ControlledBackend(AgentBackendKind.Fleet, "fleet:late-start", (_, _) => releaseLate.Task);
+        using var reg2 = router.RegisterBackend(slowBackend);
+
+        await using var session = new RemoteAgentExecutionSession(router, Ct);
+        await Assert.ThrowsAsync<TimeoutException>(() => session.DispatchAndWaitAsync(new AgentDispatchRequest(
+            TargetId: "fleet:late-start",
+            Prompt: "slow-dispatch",
+            WaitForCompletion: false), TimeSpan.FromMilliseconds(40)));
+        await Assert.ThrowsAsync<TimeoutException>(() => session.SendSteerAsync("steer-after-timeout"));
+
+        var lateHandle = new ControlledBackend.ControlledHandle(
+            AgentId.New(), SessionId.Create("late-sess"), AgentBackendKind.Fleet, "fleet:late-start");
+        releaseLate.TrySetResult(lateHandle);
+        await lateHandle.Cancelled.Task.WaitAsync(Ct);
+        await lateHandle.Disposed.Task.WaitAsync(Ct);
+
+        // 3. Normal completion causes SendSteerAsync to return false instead of reporting delivery.
+        reg2.Dispose();
+        var doneHandle = new ControlledBackend.ControlledHandle(
+            AgentId.New(), SessionId.Create("done-sess"), AgentBackendKind.Fleet, "fleet:done-start");
+        doneHandle.CompleteImmediately("completed-ok");
+        using var reg3 = router.RegisterBackend(new ControlledBackend(
+            AgentBackendKind.Fleet, "fleet:done-start", (_, _) => Task.FromResult(doneHandle)));
+        await using var doneSession = new RemoteAgentExecutionSession(router, Ct);
+        var doneSnap = await doneSession.DispatchAndWaitAsync(new AgentDispatchRequest(
+            TargetId: "fleet:done-start", Prompt: "quick", WaitForCompletion: false), TimeSpan.FromSeconds(5));
+        Assert.Equal("completed-ok", doneSnap.Output);
+        Assert.False(await doneSession.SendSteerAsync("late-after-done"));
+    }
+
+    private sealed class RejectingWorkflowChildPort : IChildPort
+    {
+        public Task<IChildHandle> StartAsync(ChildStartRequest request)
             => throw new NotSupportedException();
     }
 }

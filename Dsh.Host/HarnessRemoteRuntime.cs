@@ -97,7 +97,7 @@ internal sealed class HarnessRemoteRuntime(HarnessApp app, HostSessionRegistry s
     {
         if (_acpExecutionRegistration is not null)
             return;
-        if (app.Ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName, strict: false) is { } router)
+        if (app.Ctx.Get<AgentExecutionRouter>(AgentExecutionRouter.ServiceName, strict: false) is { } router)
             _acpExecutionRegistration = router.RegisterBackend(new AcpAgentExecutionBackend(agents, sessions));
     }
 

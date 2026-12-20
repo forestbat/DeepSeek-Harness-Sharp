@@ -116,8 +116,18 @@ public interface IRemoteSessionBackend
     Task<IReadOnlyList<string>> ListToolsAsync(string sessionId, CancellationToken cancellationToken);
     Task<RemoteHostStream<RemoteSessionEvent>> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken);
 
+    bool SupportsSessionOptions => false;
+
+    bool SupportsMessageCorrelation => false;
+
+    Task<RemoteSessionSummary> CreateSessionAsync(RemoteSessionCreateRequest request, CancellationToken cancellationToken)
+        => CreateSessionAsync(request.Cwd, request.Route, request.Provider, cancellationToken);
+
     Task<RemoteSessionSummary> CreateSessionForClientAsync(string cwd, RemoteModelRoute? route, RemoteProviderSpec? provider, string? clientName, CancellationToken cancellationToken)
         => CreateSessionAsync(cwd, route, provider, cancellationToken);
+
+    Task<RemoteSessionSummary> CreateSessionForClientAsync(RemoteSessionCreateRequest request, string? clientName, CancellationToken cancellationToken)
+        => CreateSessionForClientAsync(request.Cwd, request.Route, request.Provider, clientName, cancellationToken);
 
     Task<RemoteSessionSummary> ResumeSessionForClientAsync(string sessionId, RemoteModelRoute? route, RemoteProviderSpec? provider, string? clientName, CancellationToken cancellationToken)
         => ResumeSessionAsync(sessionId, route, provider, cancellationToken);
@@ -221,30 +231,6 @@ public interface IRemoteNetworkReloadBackend
 public interface IRemoteLogSliceBackend
 {
     Task<RemoteLogSlice> GetSessionLogSliceAsync(string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken);
-}
-
-public interface IRemoteSessionOptionsBackend
-{
-    Task<RemoteSessionSummary> CreateSessionAsync(RemoteSessionCreateRequest request, CancellationToken cancellationToken);
-
-    Task<RemoteSessionSummary> CreateSessionForClientAsync(RemoteSessionCreateRequest request, string? clientName, CancellationToken cancellationToken)
-        => CreateSessionAsync(request, cancellationToken);
-}
-
-/**
- * 消息关联后端: 发送消息时把客户端的 messageId 写入持久化的 UserMessage.Id。
- * 只有实现该接口的宿主后端才会通告 `HostProtocol.MessageCorrelationCapability`。
- */
-public interface IRemoteMessageCorrelationBackend
-{
-    Task SendMessageForClientAsync(
-        string sessionId,
-        string text,
-        IReadOnlyList<RemoteImageBlock> images,
-        MessageAttribution? attribution,
-        string? clientName,
-        string? messageId,
-        CancellationToken cancellationToken);
 }
 
 /**

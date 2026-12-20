@@ -13,8 +13,11 @@ namespace Dsh.Host;
 
 /** Core harness sessions and their ordered history/live event stream. */
 internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, ExternalAgentSessions agents)
-    : IRemoteSessionBackend, IRemoteLogSliceBackend, IRemoteSessionOptionsBackend, IRemoteLogChunkBackend, IRemoteMessageCorrelationBackend
+    : IRemoteSessionBackend, IRemoteLogSliceBackend, IRemoteLogChunkBackend
 {
+    public bool SupportsSessionOptions => true;
+
+    public bool SupportsMessageCorrelation => true;
     public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken)
     {
         var byId = new Dictionary<string, RemoteSessionSummary>(StringComparer.Ordinal);

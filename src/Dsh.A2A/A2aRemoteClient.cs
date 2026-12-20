@@ -469,7 +469,7 @@ public sealed class A2aRemoteClient(
     {
         var deadline = timeout == Timeout.InfiniteTimeSpan
             ? (DateTimeOffset?)null
-            : DateTimeOffset.UtcNow.Add(timeout);
+            : clock.GetUtcNow().Add(timeout);
         var delayMs = AgentExecutionHandlePolling.DefaultPollInitialDelayMs;
         try
         {

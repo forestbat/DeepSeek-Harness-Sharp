@@ -241,7 +241,7 @@ public sealed class WorkflowExecution
     private void Log(string message)
         => _observer.Log(message);
 
-    private async Task<object?> AgentAsync(string prompt, JsonNode? rawOpts)
+    internal async Task<object?> AgentAsync(string prompt, JsonNode? rawOpts)
     {
         ThrowIfCancelled();
         var opts = ReadAgentOptions(rawOpts);
@@ -255,16 +255,15 @@ public sealed class WorkflowExecution
             {
                 var startRequest = new ChildStartRequest(prompt, opts.Schema, opts.Provider, opts.Model);
                 var isRemote = !AgentTargetResolver.IsLocalTarget(opts.Target, opts.Backend);
-                if (isRemote)
-                {
-                    if (_children is not IRoutedChildPort routed)
-                        throw new WorkflowError("remote agent() target requires IRoutedChildPort", WorkflowErrorCodes.AgentStart);
-                    run = await routed.StartAsync(startRequest, opts.Target, opts.Backend);
-                }
-                else
-                {
-                    run = await _children.StartAsync(startRequest);
-                }
+                run = isRemote
+                    ? await _children.StartAsync(startRequest, opts.Target, opts.Backend)
+                    : await _children.StartAsync(startRequest);
+            }
+            catch (WorkflowError)
+            {
+                if (IsCancelled)
+                    throw CancelledError();
+                throw;
             }
             catch (Exception error)
             {
@@ -397,7 +396,7 @@ public sealed class WorkflowExecution
             schema = rawSchema;
         }
 
-        return new AgentOptionsResult(
+        var result = new AgentOptionsResult(
             ValueOf(record, "label") as string,
             ValueOf(record, "phase") as string,
             ValueOf(record, "provider") as string,
@@ -405,6 +404,9 @@ public sealed class WorkflowExecution
             schema,
             ValueOf(record, "target") as string,
             backend);
+        if (!AgentTargetResolver.IsLocalTarget(result.Target, result.Backend))
+            WorkflowRunHost.ValidateRemoteOptions(result.Schema, result.Provider, result.Model, result.Target, result.Backend);
+        return result;
     }
 
     private static object? ValueOf(IDictionary<string, object?> dict, string key)

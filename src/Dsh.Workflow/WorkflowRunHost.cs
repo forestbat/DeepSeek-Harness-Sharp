@@ -7,11 +7,6 @@ using Dsh.Sdk;
 
 namespace Dsh.Workflow;
 
-public interface IRoutedChildPort : IChildPort
-{
-    Task<IChildHandle> StartAsync(ChildStartRequest request, string? target, AgentBackendKind? backend);
-}
-
 public sealed class WorkflowRunHost : IWorkflowRun
 {
     private readonly object _sync = new();
@@ -120,18 +115,23 @@ public sealed class WorkflowRunHost : IWorkflowRun
         _result.TrySetResult(result);
     }
 
-    private static void ValidateRemoteOptions(ChildStartRequest request, string? target, AgentBackendKind? backend)
+    internal static void ValidateRemoteOptions(
+        object? schema,
+        string? provider,
+        string? model,
+        string? target,
+        AgentBackendKind? backend)
     {
         var effectiveBackend = AgentTargetResolver.InferBackendKind(target, backend);
         if (!AgentTargetResolver.AllowsModelOverride(target, backend)
-            && (request.Provider is not null || request.Model is not null))
+            && (provider is not null || model is not null))
         {
             throw new WorkflowError(
                 $"{effectiveBackend} workflow target does not support provider or model overrides",
                 WorkflowErrorCodes.UnsupportedOption);
         }
 
-        if (request.Schema is not null)
+        if (schema is not null)
         {
             throw new WorkflowError(
                 "structured output schema is only supported for local workflow agent targets",
@@ -139,7 +139,7 @@ public sealed class WorkflowRunHost : IWorkflowRun
         }
     }
 
-    public sealed class SubagentChildPort(ISubagentService subagents, string provider, IAgent parent, ToolCallId? parentCallId, CancellationTokenSource controller) : IRoutedChildPort
+    public sealed class SubagentChildPort(ISubagentService subagents, string provider, IAgent parent, ToolCallId? parentCallId, CancellationTokenSource controller) : IChildPort
     {
         public async Task<IChildHandle> StartAsync(ChildStartRequest request)
         {
@@ -162,9 +162,9 @@ public sealed class WorkflowRunHost : IWorkflowRun
             if (AgentTargetResolver.IsLocalTarget(target, backend))
                 return StartAsync(request);
 
-            ValidateRemoteOptions(request, target, backend);
+            ValidateRemoteOptions(request.Schema, request.Provider, request.Model, target, backend);
 
-            var router = parent.Ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName, false)
+            var router = parent.Ctx.Get<AgentExecutionRouter>(AgentExecutionRouter.ServiceName, false)
                 ?? throw new WorkflowError(
                     "remote workflow agent dispatch requires the agentExecutionRouter service",
                     WorkflowErrorCodes.AgentStart);
@@ -198,7 +198,7 @@ public sealed class WorkflowRunHost : IWorkflowRun
         private readonly RemoteAgentExecutionSession _session;
 
         public RemoteChildHandle(
-            IAgentExecutionRouter router,
+            AgentExecutionRouter router,
             ChildStartRequest request,
             string? target,
             AgentBackendKind? backend,

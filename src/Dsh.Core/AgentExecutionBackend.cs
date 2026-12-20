@@ -116,11 +116,3 @@ public interface IAgentExecutionBackend
     bool CanHandle(AgentDispatchRequest request);
     Task<IAgentExecutionHandle> DispatchAsync(AgentDispatchRequest request, CancellationToken cancellationToken = default);
 }
-
-public interface IAgentExecutionRouter
-{
-    const string ServiceName = "agentExecutionRouter";
-
-    IDisposable RegisterBackend(IAgentExecutionBackend backend);
-    Task<IAgentExecutionHandle> DispatchAsync(AgentDispatchRequest request, CancellationToken cancellationToken = default);
-}

@@ -4,12 +4,14 @@ using Dsh.Runtime;
 namespace Dsh.Agent;
 
 /** Dispatches agents across local and registered remote execution backends. */
-public sealed class AgentExecutionRouter : Service, IAgentExecutionRouter
+public sealed class AgentExecutionRouter : Service
 {
+    public const string ServiceName = "agentExecutionRouter";
+
     private readonly Lock _gate = new();
     private readonly List<IAgentExecutionBackend> _backends = [];
 
-    public AgentExecutionRouter(Context ctx) : base(ctx, IAgentExecutionRouter.ServiceName)
+    public AgentExecutionRouter(Context ctx) : base(ctx, ServiceName)
     {
         _ = RegisterBackend(new LocalAgentExecutionBackend(ctx));
     }

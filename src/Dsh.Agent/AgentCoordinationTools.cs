@@ -116,7 +116,7 @@ public static class AgentCoordinationTools
                 WaitForCompletion: AgentToolSchema.BoolOr(args, "wait_for_completion", false),
                 Sender: SenderFrom(exec.Agent),
                 AgentPreset: AgentToolSchema.OptionalString(args, "agent_preset"));
-            var router = ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName, false);
+            var router = ctx.Get<AgentExecutionRouter>(AgentExecutionRouter.ServiceName, false);
             var handle = router is not null
                 ? await router.DispatchAsync(request, exec.Signal).ConfigureAwait(false)
                 : await new LocalAgentExecutionBackend(ctx).DispatchAsync(request, exec.Signal).ConfigureAwait(false);

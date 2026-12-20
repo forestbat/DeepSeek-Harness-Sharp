@@ -94,16 +94,13 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         return true;
     }
 
-    /** 控制面：向存活的直系子 agent 注入提示词，在下一个 step 边界消费（Steer 语义）。已完成的 run 拒绝注入。 */
+    /** 控制面：向存活的直系子 agent 注入提示词，在下一个 step 边界消费（Steer 语义）。已完成的 run 拒绝注入，远端 run 请使用异步 SendMessageAsync。 */
     public bool InjectChild(SessionId parentId, SessionId childId, IReadOnlyList<ContentBlock> content)
     {
         var (run, child) = ResolveLiveChildTarget(parentId, childId);
         var unwrapped = run is ObservedRun observed ? observed.Inner : run;
-        if (unwrapped is RemoteSubagentRun remote && remote.ParentId == parentId && !remote.Result.IsCompleted)
-        {
-            _ = remote.SendSteerAsync(PlainText(content));
-            return true;
-        }
+        if (unwrapped is RemoteSubagentRun remote && remote.ParentId == parentId)
+            throw new NotSupportedException("Synchronous InjectChild is not supported for remote subagent runs; use SendMessageAsync.");
         return InjectLocalChild(parentId, childId, run, child, content);
     }
 
@@ -111,10 +108,20 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
     {
         var (run, child) = ResolveLiveChildTarget(parentId, childId);
         var unwrapped = run is ObservedRun observed ? observed.Inner : run;
-        if (unwrapped is RemoteSubagentRun remote && remote.ParentId == parentId && !remote.Result.IsCompleted)
+        if (unwrapped is RemoteSubagentRun remote && remote.ParentId == parentId)
         {
-            await remote.SendSteerAsync(PlainText(content)).ConfigureAwait(false);
-            return true;
+            if (remote.Result.IsCompleted)
+                return false;
+            try
+            {
+                return await remote.SendSteerAsync(PlainText(content)).ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is not NotSupportedException and not OperationCanceledException)
+            {
+                throw new SubagentException(
+                    $"child subagent \"{childId.Value}\" failed before receiving message: {error.Message}",
+                    SubagentErrorCodes.ContinuationUnavailable);
+            }
         }
         return InjectLocalChild(parentId, childId, run, child, content);
     }
@@ -215,7 +222,7 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         DelegationDepth.AssertSubagentMaxDepth(request.MaxDepth);
         var childDepth = DelegationDepth.ResolveChildDepth(request.Parent, request.MaxDepth);
         ValidateRemoteAgentOptions(targetId, backend, request.AgentOptions, request.Persona);
-        var router = Ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName, false)
+        var router = Ctx.Get<AgentExecutionRouter>(AgentExecutionRouter.ServiceName, false)
             ?? throw new SubagentException(
                 "remote subagent execution requires the agentExecutionRouter service",
                 SubagentErrorCodes.NoProvider);
@@ -438,7 +445,7 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         private readonly RemoteAgentExecutionSession _session;
 
         public RemoteSubagentRun(
-            IAgentExecutionRouter router,
+            AgentExecutionRouter router,
             SubagentStartRequest request,
             string? targetId,
             AgentBackendKind? backend,
@@ -461,7 +468,7 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
 
         public void Cancel() => _session.Cancel();
 
-        public Task SendSteerAsync(string message) => _session.SendSteerAsync(message);
+        public Task<bool> SendSteerAsync(string message) => _session.SendSteerAsync(message);
 
         public Task DisposeAsync() => _session.DisposeAsync().AsTask();
 

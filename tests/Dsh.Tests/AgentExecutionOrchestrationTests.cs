@@ -725,7 +725,7 @@ public sealed class AgentExecutionOrchestrationTests
             AgentMessageIntent.Task,
             ct));
 
-        // Remote target via SubagentTool routes through IAgentExecutionRouter.
+        // Remote target via SubagentTool routes through AgentExecutionRouter.
         var remoteDelegation = await ExecuteTool(tools, parentHandle.Agent, SubagentTool.DefaultToolName,
             new JsonObject
             {

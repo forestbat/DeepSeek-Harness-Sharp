@@ -33,7 +33,7 @@ public string[] Inject => [WorkspaceService.ServiceName, ToolRuntime.ServiceName
             var settings = service.Store.Load().SessionTools ?? new SessionToolSettings();
             tools = new FleetSessionTools(ctx, settings, service.Home, service.Store, () => service.CreateClient(new FleetOptions { ClientName = "dsh-fleet-tools" }));
             var registration = ctx.Get<WorkspaceService>(WorkspaceService.ServiceName)!.Register(ctx, service);
-            if (ctx.Get<IAgentExecutionRouter>(IAgentExecutionRouter.ServiceName, false) is { } router)
+            if (ctx.Get<AgentExecutionRouter>(AgentExecutionRouter.ServiceName, false) is { } router)
             {
                 backend = new FleetAgentExecutionBackend(service, settings);
                 backendRegistration = router.RegisterBackend(backend);

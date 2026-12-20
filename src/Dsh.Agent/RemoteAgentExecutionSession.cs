@@ -5,18 +5,20 @@ namespace Dsh.Agent;
 /// <summary>Shared remote execution session driver that coordinates router dispatch, bounded wait, steer, and cancellation.</summary>
 public sealed class RemoteAgentExecutionSession : IAsyncDisposable
 {
-    private readonly IAgentExecutionRouter _router;
+    private readonly AgentExecutionRouter _router;
     private readonly CancellationTokenSource _ownAbort = new();
     private readonly CancellationTokenRegistration _parentRegistration;
     private readonly TaskCompletionSource<IAgentExecutionHandle> _handleReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly bool _cancelOnDispose;
     private IAgentExecutionHandle? _handle;
+    private Task? _lateDispatchCleanup;
     private volatile bool _cancelled;
+    private int _settled;
     private int _disposed;
 
     /// <summary>Initializes a remote execution session bound optionally to an external cancellation signal.</summary>
     public RemoteAgentExecutionSession(
-        IAgentExecutionRouter router,
+        AgentExecutionRouter router,
         CancellationToken parentSignal = default,
         bool bindParentSignal = true,
         bool cancelOnDispose = false)
@@ -51,9 +53,17 @@ public sealed class RemoteAgentExecutionSession : IAsyncDisposable
             _ = BestEffortCancelAsync(handle);
     }
 
-    /// <summary>Waits until the execution handle is created and sends a steering message.</summary>
-    public async Task SendSteerAsync(string message)
+    /// <summary>Waits until the execution handle is created and sends a steering message, returning false if cancelled or already settled.</summary>
+    public async Task<bool> SendSteerAsync(string message)
     {
+        if (_handleReady.Task.IsFaulted)
+        {
+            await _handleReady.Task.ConfigureAwait(false);
+        }
+
+        if (_cancelled || _ownAbort.IsCancellationRequested || _handleReady.Task.IsCanceled || Volatile.Read(ref _settled) != 0)
+            return false;
+
         IAgentExecutionHandle handle;
         try
         {
@@ -61,11 +71,21 @@ public sealed class RemoteAgentExecutionSession : IAsyncDisposable
         }
         catch (OperationCanceledException) when (_ownAbort.IsCancellationRequested || _handleReady.Task.IsCanceled)
         {
-            // Steering may race with cancellation or failure during startup before handle creation.
-            return;
+            return false;
         }
 
-        await handle.SendAsync(message, AgentMessageIntent.Steer, cancellationToken: _ownAbort.Token).ConfigureAwait(false);
+        if (_cancelled || _ownAbort.IsCancellationRequested || Volatile.Read(ref _settled) != 0)
+            return false;
+
+        try
+        {
+            await handle.SendAsync(message, AgentMessageIntent.Steer, cancellationToken: _ownAbort.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException) when (_ownAbort.IsCancellationRequested)
+        {
+            return false;
+        }
     }
 
     /// <summary>Dispatches the request through the router and waits within the bounded execution timeout.</summary>
@@ -81,9 +101,10 @@ public sealed class RemoteAgentExecutionSession : IAsyncDisposable
         using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(_ownAbort.Token);
         if (effectiveTimeout != Timeout.InfiniteTimeSpan)
             deadlineCts.CancelAfter(effectiveTimeout);
+        Task<IAgentExecutionHandle>? dispatchTask = null;
         try
         {
-            var dispatchTask = _router.DispatchAsync(effectiveRequest, deadlineCts.Token);
+            dispatchTask = _router.DispatchAsync(effectiveRequest, deadlineCts.Token);
             var handle = effectiveTimeout == Timeout.InfiniteTimeSpan
                 ? await dispatchTask.ConfigureAwait(false)
                 : await dispatchTask.WaitAsync(effectiveTimeout, _ownAbort.Token).ConfigureAwait(false);
@@ -100,31 +121,37 @@ public sealed class RemoteAgentExecutionSession : IAsyncDisposable
                 ? await waitTask.ConfigureAwait(false)
                 : await waitTask.WaitAsync(effectiveTimeout, _ownAbort.Token).ConfigureAwait(false);
         }
-        catch (TimeoutException)
+        catch (TimeoutException error)
         {
-            _handleReady.TrySetCanceled();
+            FailBeforeHandleOrCancel(error, dispatchTask);
             if (Volatile.Read(ref _handle) is { } handle)
                 await BestEffortCancelAsync(handle).ConfigureAwait(false);
             throw;
         }
         catch (OperationCanceledException) when (!_ownAbort.IsCancellationRequested && effectiveTimeout != Timeout.InfiniteTimeSpan)
         {
-            _handleReady.TrySetCanceled();
+            var timeoutError = new TimeoutException($"Timed out waiting for remote agent execution (target {effectiveRequest.TargetId ?? "unknown"}) after {effectiveTimeout}.");
+            FailBeforeHandleOrCancel(timeoutError, dispatchTask);
             if (Volatile.Read(ref _handle) is { } handle)
                 await BestEffortCancelAsync(handle).ConfigureAwait(false);
-            throw new TimeoutException($"Timed out waiting for remote agent execution (target {effectiveRequest.TargetId ?? "unknown"}) after {effectiveTimeout}.");
+            throw timeoutError;
         }
         catch (OperationCanceledException)
         {
-            _handleReady.TrySetCanceled();
+            _handleReady.TrySetCanceled(_ownAbort.Token);
+            TrackLateHandle(dispatchTask);
             if (Volatile.Read(ref _handle) is { } handle)
                 await BestEffortCancelAsync(handle).ConfigureAwait(false);
             throw;
         }
-        catch (Exception)
+        catch (Exception error)
         {
-            _handleReady.TrySetCanceled();
+            FailBeforeHandleOrCancel(error, dispatchTask);
             throw;
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _settled, 1);
         }
     }
 
@@ -149,7 +176,41 @@ public sealed class RemoteAgentExecutionSession : IAsyncDisposable
                 // Best-effort cleanup during teardown.
             }
         }
+        _ = Volatile.Read(ref _lateDispatchCleanup);
         _ownAbort.Dispose();
+    }
+
+    private void FailBeforeHandleOrCancel(Exception error, Task<IAgentExecutionHandle>? dispatchTask)
+    {
+        _handleReady.TrySetException(error);
+        TrackLateHandle(dispatchTask);
+    }
+
+    private void TrackLateHandle(Task<IAgentExecutionHandle>? dispatchTask)
+    {
+        if (Volatile.Read(ref _handle) is null && dispatchTask is not null)
+            Volatile.Write(ref _lateDispatchCleanup, CleanupLateHandleAsync(dispatchTask));
+    }
+
+    private static async Task CleanupLateHandleAsync(Task<IAgentExecutionHandle> dispatchTask)
+    {
+        try
+        {
+            var lateHandle = await dispatchTask.ConfigureAwait(false);
+            await BestEffortCancelAsync(lateHandle).ConfigureAwait(false);
+            try
+            {
+                await lateHandle.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // Best-effort cleanup when late dispatch settles after abort or timeout.
+            }
+        }
+        catch (Exception)
+        {
+            // Dispatch itself failed or honored cancellation before creating a handle.
+        }
     }
 
     private static async Task BestEffortCancelAsync(IAgentExecutionHandle handle)
