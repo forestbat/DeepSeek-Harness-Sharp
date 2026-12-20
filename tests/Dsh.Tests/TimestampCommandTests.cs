@@ -35,7 +35,7 @@ public sealed class TimestampCommandTests
     public async Task List_StripsSystemRemindersFromPreview()
     {
         using var fixture = new Fixture();
-        fixture.AppendUser("real question<system-reminder>noise</system-reminder>");
+        fixture.AppendUser("real question\n\n<system-reminder>\nnoise\n</system-reminder>");
 
         var result = Assert.IsType<CommandResult.Success>(await fixture.RunAsync("/timestamp"));
 

@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text.Json.Nodes;
 using Dsh.Agent;
+using Dsh.Boot;
 using Dsh.Llm;
 using Dsh.Lsp;
 using Dsh.Mcp;
@@ -60,6 +61,34 @@ public sealed class LspMcpServerTests
         {
             TempTree.Delete(directory);
         }
+    }
+
+    /** settings.yaml 的 plugins."@deepseek-ai/dsh-lsp" 参数要经 Plugin.Apply 进入工具面的容量上限。 */
+    [Fact(Timeout = 180000)]
+    public async Task CapacityLimits_ComeFromSettingsParameters()
+    {
+        var port = FreePort();
+        var context = new Context();
+        var config = PluginSettingsSection.ParseDocument($"""
+            plugins:
+              "@deepseek-ai/dsh-lsp":
+                mcp_enabled: true
+                mcp_host: 127.0.0.1
+                mcp_port: {port}
+                max_live_workspaces: 2
+                max_live_sessions: 3
+            """)[LspCapability.PackageName].Parameters;
+        using var registration = new Dsh.Lsp.Plugin().Apply(context, config);
+        await using var client = await ClientAsync(port);
+
+        var capabilities = await client.CallToolAsync(
+            "capabilities",
+            new Dictionary<string, object?> { ["language"] = "csharp" },
+            cancellationToken: TestContext.Current.CancellationToken);
+        var text = string.Concat(capabilities.Content.OfType<TextContentBlock>().Select(block => block.Text));
+        var limits = JsonNode.Parse(text)!["limits"]!;
+        Assert.Equal(2, limits["maxLiveWorkspaces"]!.GetValue<int>());
+        Assert.Equal(3, limits["maxLiveSessions"]!.GetValue<int>());
     }
 
     /** adapter 插件晚于端点装配是常态: 它的注册必须出现在 tools/list 里。 */

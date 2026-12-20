@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using Dsh.Runtime;
+using Dsh.Runtime.Events;
 using Dsh.Boot;
 using Dsh.Core;
 using Dsh.Interaction;
@@ -436,6 +437,132 @@ public class AgentLoopIntegrationTests
         var aborted = Assert.IsType<TurnEndReason.Aborted>(reason);
         var cause = Assert.IsType<AgentCancelCause.Hook>(aborted.Reason);
         Assert.Equal("cancel-reason-probe", cause.Reason);
+    }
+
+    /**
+     * 不理会取消信号的慢工具不能把"按停"钉死在工具上。
+     *
+     * 同步跑完才算返回的工具(session_search 那种全量检索)收不到取消: 回合若还等它返回,
+     * 用户按停后整个会话一直挂着, 紧接着发的"换个做法"只能停在队列里显示"已排队"。
+     */
+    [Fact]
+    public async Task CancelDuringAToolThatIgnoresTheSignal_EndsTheTurnAndDeliversTheQueuedMessage()
+    {
+        var requests = new List<string>();
+        var firstRequest = 0;
+        await using var server = await MockDeepSeekServer.StartAsync(body =>
+        {
+            lock (requests)
+                requests.Add(body);
+            return Interlocked.Increment(ref firstRequest) == 1 ? ToolUseSse(("call_stuck", "stuck", "{}")) : SseTextOnly;
+        });
+        using var fixture = new HarnessFixture(server.BaseUrl);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Tools.Register(new ToolDefinition
+        {
+            Name = "stuck",
+            Description = "blocks until the test releases it without observing the cancellation signal",
+            Parameters = new System.Text.Json.Nodes.JsonObject(),
+            Output = new ToolOutputDefinition(new System.Text.Json.Nodes.JsonObject(), (_, _) => [new TextBlock("ok")]),
+            Execute = async (_, _) =>
+            {
+                started.TrySetResult();
+                await release.Task;
+                finished.TrySetResult();
+                return new { };
+            },
+        });
+        try
+        {
+            var handle = await fixture.Agents.Create(new CreateAgentOptions(
+                SessionId.Create("session-cancel-stuck-tool"),
+                null,
+                new AgentOptions("test-provider", "test-model")), TestContext.Current.CancellationToken);
+            var agent = (AgentLoopAgent)handle.Agent;
+
+            agent.Followup(MessageFactory.CreateUserText("run the stuck tool"));
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            agent.Cancel(new AgentCancelCause.User());
+            agent.Followup(MessageFactory.CreateUserText("try another approach"));
+            // 工具一直不返回(直到 finally 才放行): 回合收尾与那条排队消息的投递都不得等它。
+            await agent.WhenIdle().WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+
+            Assert.Equal(2, requests.Count);
+            Assert.Contains("try another approach", requests[^1], StringComparison.Ordinal);
+            var events = agent.Session.SnapshotEvents().Select(sessionEvent => sessionEvent.Data).ToList();
+            var aborted = Assert.IsType<ToolResultPayload>(events.OfType<ToolResultPayload>().Single());
+            Assert.Equal(ToolErrorCodes.Aborted, aborted.Error?.Code);
+            Assert.Collection(events.OfType<TurnEndPayload>(),
+                first => Assert.IsType<AgentCancelCause.User>(Assert.IsType<TurnEndReason.Aborted>(first.Reason).Reason),
+                second => Assert.IsType<TurnEndReason.Completed>(second.Reason));
+
+            // 放弃的那条工具后来自己返回了: 它迟到的结果不得再往这个会话里写事件(工具调用早已按放弃记账)。
+            var recorded = agent.Session.Seq;
+            release.TrySetResult();
+            await finished.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            await Task.Delay(200, TestContext.Current.CancellationToken);
+            Assert.Equal(recorded, agent.Session.Seq);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+    }
+
+    /**
+     * 理会取消信号的工具按老路收尾: 它自己返回之后仍要走 post-execute(设置写守卫、结构化输出等挂在这里),
+     * 不能被"放弃等待"抢先记一条 aborted 了事 —— 只有对 signal 没反应的慢工具才该被放弃。
+     */
+    [Fact]
+    public async Task CancelDuringACooperativeTool_StillRunsPostExecute()
+    {
+        await using var server = await MockDeepSeekServer.StartAsync(_ => ToolUseSse(("call_block", "cooperative", "{}")));
+        using var fixture = new HarnessFixture(server.BaseUrl);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var postExecuted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Tools.Register(new ToolDefinition
+        {
+            Name = "cooperative",
+            Description = "stops as soon as the cancellation signal fires",
+            Parameters = new System.Text.Json.Nodes.JsonObject(),
+            Output = new ToolOutputDefinition(new System.Text.Json.Nodes.JsonObject(), (_, _) => [new TextBlock("ok")]),
+            Execute = async (_, runContext) =>
+            {
+                started.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, runContext.Signal);
+                return new { };
+            },
+        });
+        var removeHook = fixture.Ctx.OnWaterfall<ToolPostExecuteNotification>(async (notification, next) =>
+        {
+            var decision = await next();
+            if (notification.Run.Name == "cooperative")
+                postExecuted.TrySetResult();
+            return decision;
+        }, new EventOptions { Global = true });
+        try
+        {
+            var handle = await fixture.Agents.Create(new CreateAgentOptions(
+                SessionId.Create("session-cancel-cooperative-tool"),
+                null,
+                new AgentOptions("test-provider", "test-model")), TestContext.Current.CancellationToken);
+            var agent = (AgentLoopAgent)handle.Agent;
+
+            agent.Followup(MessageFactory.CreateUserText("run the cooperative tool"));
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            agent.Cancel(new AgentCancelCause.User());
+            await agent.WhenIdle().WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+
+            await postExecuted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            var turnEnd = agent.Session.SnapshotEvents().Select(sessionEvent => sessionEvent.Data).OfType<TurnEndPayload>().Single();
+            Assert.IsType<AgentCancelCause.User>(Assert.IsType<TurnEndReason.Aborted>(turnEnd.Reason).Reason);
+        }
+        finally
+        {
+            removeHook();
+        }
     }
 
     /**

@@ -13,24 +13,27 @@ public sealed class GoLanguageTools(GoAnalyzer analyzer, GoFlowProvider flow) : 
 {
     private const string LanguageId = "go";
 
+    private const string Coordinates = LspToolSupport.CoordinateDescription;
+
     public LanguageInfoProfile Profile => GoProfiles.Go;
 
     public IReadOnlyList<LspTool> CreateTools() =>
     [
         Tool("type_members",
-            "List the fields or methods of the Go type at one position, including embedded fields and each member's type.",
-            ["path", "line", "character"],
+            "List the fields or methods of the Go type at one position, including embedded fields and each member's type. " + Coordinates,
+            ["path", "line"],
             MembersAsync),
         Tool("conversions",
-            "List the types the Go value at one position converts to, judged by go/types ConvertibleTo.",
-            ["path", "line", "character"],
+            "List the types the Go value at one position converts to, judged by go/types ConvertibleTo. " + Coordinates,
+            ["path", "line"],
             ConversionsAsync),
         Tool("flow",
-            "Return the golang.org/x/tools control-flow graph for the Go function enclosing a position: basic blocks, branches and def-use.",
-            ["path", "line", "character"],
+            "Return the golang.org/x/tools control-flow graph for the Go function enclosing a position: basic blocks, branches and def-use. " + Coordinates,
+            ["path", "line"],
             FlowAsync),
         Tool("project",
-            "Report the Go package model for a file: import path, module, compiled files, imports and language version.",
+            "Report the Go package model for a file: import path, module, compiled file and import counts, and language version. "
+                + "Pass detail=true to list every compiled file and import.",
             ["path"],
             ProjectAsync),
     ];
@@ -48,8 +51,15 @@ public sealed class GoLanguageTools(GoAnalyzer analyzer, GoFlowProvider flow) : 
         };
         if (parameters.Contains("line"))
             properties["line"] = LspToolSupport.LineParameter();
-        if (parameters.Contains("character"))
-            properties["character"] = LspToolSupport.CharacterParameter();
+        properties["character"] = LspToolSupport.CharacterParameter();
+        if (name == "type_members")
+        {
+            properties["depth"] = LspToolSupport.NumberParameter("How many member levels to expand (default 1): 1 lists this type's own members and renders member types by name only.");
+            properties["limit"] = LspToolSupport.NumberParameter($"Page size (default {LspToolSupport.DefaultPageLimit}).");
+            properties["cursor"] = LspToolSupport.CursorParameter();
+        }
+        if (name == "project")
+            properties["detail"] = LspToolSupport.BooleanParameter("List every compiled file and import; false reports only their counts.");
         return new LspTool
         {
             Name = $"{LanguageId}_{name}",
@@ -62,21 +72,36 @@ public sealed class GoLanguageTools(GoAnalyzer analyzer, GoFlowProvider flow) : 
     private async Task<object?> MembersAsync(JsonElement args, LspToolCall call)
     {
         var (document, range) = await LocateAsync(args, call).ConfigureAwait(false);
-        var expression = await ResolveAsync(document, range, call).ConfigureAwait(false);
-        return new JsonObject
+        var depth = Math.Max(1, LspToolSupport.Int(args, "depth", 1));
+        var expression = await ResolveAsync(document, range, call, depth).ConfigureAwait(false);
+        var members = expression?.Members;
+        // 坐标上本来就没有类型时, 空成员表说的是"这个位置没有类型", 与"这个类型没有成员"不是一回事。
+        var metadata = expression is null
+            ? Metadata(true, $"no type resolved at line {range.Start.Line + 1} character {range.Start.Character + 1}")
+            : Metadata(members is null, members is null
+                ? "the position names no type"
+                : members.Count == 0 ? "the type at this position declares no members" : null);
+        var response = new JsonObject
         {
             ["languageId"] = LanguageId,
-            ["metadata"] = Metadata(expression?.Members is null or { Count: 0 }, "the position does not name a type"),
-            ["type"] = expression is null ? null : LspTypeRenderer.Expression(expression),
-            ["members"] = expression?.Members is { Count: > 0 } members
-                ? new JsonArray(members.Select(member => (JsonNode?)new JsonObject
-                {
-                    ["name"] = member.Name,
-                    ["kind"] = member.Kind,
-                    ["type"] = member.Type is { } type ? LspTypeRenderer.Expression(type) : null,
-                }).ToArray())
-                : null,
+            ["metadata"] = metadata,
+            // 成员单独列在 members 里: type 只给类型摘要, 不再把同一张表塞两遍。
+            ["type"] = expression is null ? null : LspTypeRenderer.Expression(expression with { Members = null }),
         };
+        LspToolSupport.AddPage(
+            response,
+            metadata,
+            args,
+            "members",
+            members ?? [],
+            member => new JsonObject
+            {
+                ["name"] = member.Name,
+                ["kind"] = member.Kind,
+                ["type"] = member.Type is { } type ? LspTypeRenderer.Expression(type) : null,
+            },
+            LspToolSupport.DefaultPageLimit);
+        return response;
     }
 
     private async Task<object?> ConversionsAsync(JsonElement args, LspToolCall call)
@@ -86,7 +111,11 @@ public sealed class GoLanguageTools(GoAnalyzer analyzer, GoFlowProvider flow) : 
         return new JsonObject
         {
             ["languageId"] = LanguageId,
-            ["metadata"] = Metadata(expression?.Conversions is null or { Count: 0 }, "no type this value converts to"),
+            ["metadata"] = Metadata(
+                expression is null,
+                expression is null
+                    ? "no type at this position"
+                    : expression.Conversions is null or { Count: 0 } ? "no type this value converts to" : null),
             ["type"] = expression?.Display,
             ["conversions"] = expression?.Conversions is { Count: > 0 } conversions
                 ? new JsonArray(conversions.Select(conversion => (JsonNode?)conversion).ToArray())
@@ -151,6 +180,15 @@ public sealed class GoLanguageTools(GoAnalyzer analyzer, GoFlowProvider flow) : 
                 ["languageId"] = LanguageId,
                 ["metadata"] = LspToolSupport.Metadata(analyzer.Name, true, analyzer.LastError),
             };
+        var detail = LspToolSupport.Bool(args, "detail");
+        var files = LspJson.Items(LspJson.Property(result.Value, "files"))
+            .Where(file => file.ValueKind == JsonValueKind.String)
+            .Select(file => file.GetString()!)
+            .ToArray();
+        var imports = LspJson.Items(LspJson.Property(result.Value, "imports"))
+            .Where(imported => imported.ValueKind == JsonValueKind.String)
+            .Select(imported => imported.GetString()!)
+            .ToArray();
         return new JsonObject
         {
             ["languageId"] = LanguageId,
@@ -162,19 +200,15 @@ public sealed class GoLanguageTools(GoAnalyzer analyzer, GoFlowProvider flow) : 
                 ["importPath"] = LspJson.String(result.Value, "package"),
                 ["module"] = LspJson.String(result.Value, "module"),
                 ["goVersion"] = LspJson.String(result.Value, "goVersion"),
-                ["files"] = new JsonArray(LspJson.Items(LspJson.Property(result.Value, "files"))
-                    .Where(file => file.ValueKind == JsonValueKind.String)
-                    .Select(file => (JsonNode?)file.GetString())
-                    .ToArray()),
-                ["imports"] = new JsonArray(LspJson.Items(LspJson.Property(result.Value, "imports"))
-                    .Where(imported => imported.ValueKind == JsonValueKind.String)
-                    .Select(imported => (JsonNode?)imported.GetString())
-                    .ToArray()),
+                ["fileCount"] = files.Length,
+                ["importCount"] = imports.Length,
+                ["files"] = detail ? new JsonArray(files.Select(file => (JsonNode?)file).ToArray()) : null,
+                ["imports"] = detail ? new JsonArray(imports.Select(imported => (JsonNode?)imported).ToArray()) : null,
             },
         };
     }
 
-    private async Task<TypeExpression?> ResolveAsync(LspDocument document, LspRange range, LspToolCall call)
+    private async Task<TypeExpression?> ResolveAsync(LspDocument document, LspRange range, LspToolCall call, int depth = 0)
     {
         var path = GoSemantics.PathOf(document);
         if (path is null)
@@ -184,12 +218,13 @@ public sealed class GoLanguageTools(GoAnalyzer analyzer, GoFlowProvider flow) : 
             path,
             range.Start.Line,
             SourceColumns.ToBytes(document, range.Start),
-            call.Signal).ConfigureAwait(false);
+            call.Signal,
+            depth).ConfigureAwait(false);
         return result is null ? null : GoSemantics.Type(result.Value);
     }
 
-    private JsonObject Metadata(bool partial, string missing)
-        => LspToolSupport.Metadata(analyzer.Name, partial, partial ? analyzer.LastError ?? missing : null);
+    private JsonObject Metadata(bool partial, string? missing)
+        => LspToolSupport.Metadata(analyzer.Name, partial, partial && analyzer.LastError is { } error ? error : missing);
 
     private static Task<(LspDocument Document, LspRange Range)> LocateAsync(JsonElement args, LspToolCall call)
         => LspToolSupport.LocateAsync(args, call, LanguageId);

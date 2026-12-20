@@ -106,9 +106,9 @@ public sealed class SubagentDirectory(HostChatSession chat)
         return new SubagentHistory(events, Math.Max(loaded.NextSeq, loaded.InheritedEventCount), loaded.Cached);
     }
 
-    /** 存一份这个子会话的只读投影: 下次重开(含 GUI 重启)只补增量。 */
-    public Task SaveProjectionAsync(SessionId id, ProjectionSnapshot snapshot, CancellationToken cancellationToken = default)
-        => chat.SaveReadOnlyProjectionAsync(id, snapshot, cancellationToken);
+    /** 存一份这个子会话的只读投影增量: 下次重开(含 GUI 重启)只补新增部分。 */
+    public Task<ProjectionSaveResult> SaveProjectionAsync(SessionId id, ProjectionSaveRequest request, CancellationToken cancellationToken = default)
+        => chat.SaveReadOnlyProjectionAsync(id, request, cancellationToken);
 
     private async Task<SubagentHistory> TopUpAsync(
         SessionId id, SubagentHistory history, CancellationToken cancellationToken)

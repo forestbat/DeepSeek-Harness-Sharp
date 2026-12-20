@@ -23,7 +23,7 @@ public static class SessionsCommand
         var query = invocation.RawInput.Trim();
         if (query.Length == 0)
             return new CommandResult.Error("usage: /session-query <query>");
-        var hits = service.Search(query);
+        var hits = service.Search(query, cancellationToken: invocation.Signal);
         if (hits.Count == 0)
             return new CommandResult.Success($"no matches for \"{query}\"");
         var lines = hits.Select(hit => $"{hit.SessionId} [{hit.Type}] {hit.Snippet}");

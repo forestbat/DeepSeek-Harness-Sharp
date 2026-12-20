@@ -17,7 +17,8 @@ internal static class LspNodeTool
         => new()
         {
             Name = Name,
-            Description = "Return the syntax node at one position, the enclosing declaration, and the ancestor chain up to the requested number of levels.",
+            Description = "Return the syntax node at one position, the enclosing declaration, and the ancestor chain up to the requested number of levels. "
+                + LspToolSupport.CoordinateDescription,
             Parameters = LspToolSupport.Parameters(
                 new JsonObject
                 {
@@ -26,27 +27,33 @@ internal static class LspNodeTool
                     ["character"] = LspToolSupport.CharacterParameter(),
                     ["up"] = LspToolSupport.NumberParameter($"Ancestor levels to return (default {DefaultUp})."),
                 },
-                "path"),
+                "path",
+                "line"),
             Execute = (args, call) => ExecuteAsync(args, call, session),
         };
 
     private static async Task<object?> ExecuteAsync(JsonElement args, LspToolCall call, LspToolSession session)
     {
         var path = call.Resolve(args, "path");
+        var document = await LspToolSupport
+            .ReadDocumentAsync(path, call, LspToolSession.LanguageOf(path))
+            .ConfigureAwait(false);
+        var position = LspToolSupport.Anchor(args, document);
         var (workspace, _) = session.Resolve(args, call);
-        var position = LspToolSupport.Position(args);
         var up = Math.Max(1, LspToolSupport.Int(args, "up", DefaultUp));
         var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
+        var pending = workspace.PendingWork(path);
         var node = snapshot.Syntax.FindAt(position);
         var scopes = await workspace.GetScopesAsync(path, null, call.Signal).ConfigureAwait(false);
         return new JsonObject
         {
             ["document"] = LspOutlineTool.Document(snapshot),
-            ["position"] = new JsonObject { ["line"] = position.Line, ["character"] = position.Character },
+            ["position"] = LspToolSupport.Position(position),
             ["metadata"] = LspToolSupport.Metadata(
                 snapshot.Syntax.SourceKind,
-                snapshot.Syntax.IsPartial,
-                node is null ? "no node covers this position" : null),
+                pending,
+                snapshot.Syntax.IsPartial && pending is null,
+                node is null && pending is null ? "no node covers this position" : null),
             ["node"] = node is null ? null : LspOutlineTool.Node(node, [], 1),
             ["ancestors"] = Ancestors(snapshot.Syntax, node, up),
             ["declaration"] = Declaration(snapshot.Syntax, node),
@@ -94,7 +101,7 @@ internal static class LspNodeTool
             : null;
 
     /** CST 一侧给出这一次命中属于哪个字段、是不是 trivia, 位置查询才能回答"这是什么"。 */
-    private static JsonObject? Cst(SyntaxSnapshot cst, LspPosition position)
+    internal static JsonObject? Cst(SyntaxSnapshot cst, LspPosition position)
     {
         if (cst.Cst is null)
             return null;
@@ -113,7 +120,8 @@ internal static class LspNodeTool
             .ToArray();
         return matches.Length == 0
             ? null
-            : new JsonObject { ["innermost"] = matches[0], ["path"] = new JsonArray(matches) };
+            // 同一个 JsonNode 只能有一个父节点: innermost 用副本, path 收整条链。
+            : new JsonObject { ["innermost"] = matches[0]!.DeepClone(), ["path"] = new JsonArray(matches) };
     }
 
     private static bool IsDeclarationKind(SyntaxNode node)

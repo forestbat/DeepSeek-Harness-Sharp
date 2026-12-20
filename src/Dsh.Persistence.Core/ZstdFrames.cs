@@ -270,13 +270,24 @@ public static class ZstdFrames
     }
 
     public static byte[] CompressFrame(ReadOnlySpan<byte> input)
+        => CompressFrame(input, CancellationToken.None);
+
+    /** 分块喂给压缩器, 每块前检查取消令牌; 编码被新请求取代时可及时停下。 */
+    public static byte[] CompressFrame(ReadOnlySpan<byte> input, CancellationToken cancellationToken)
     {
+        const int chunkBytes = 64 * 1024;
         using var encoder = new ZstandardEncoder(new ZstandardCompressionOptions { AppendChecksum = true });
         // 声明源长度: 帧头因此带上 content size, Scan 才能按同一套规则切帧。
         encoder.SetSourceLength(input.Length);
         using var output = new MemoryStream(Math.Max(64, input.Length / 2));
         using (var stream = new ZstandardStream(output, encoder, leaveOpen: true))
-            stream.Write(input);
+        {
+            for (var offset = 0; offset < input.Length; offset += chunkBytes)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                stream.Write(input.Slice(offset, Math.Min(chunkBytes, input.Length - offset)));
+            }
+        }
         return output.ToArray();
     }
 

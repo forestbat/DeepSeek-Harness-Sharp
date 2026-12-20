@@ -17,7 +17,7 @@ public static class UserFacingText
         var position = 0;
         while (position < text.Length)
         {
-            var open = text.IndexOf(OpenTag, position, StringComparison.OrdinalIgnoreCase);
+            var open = FindBlockStart(text, position);
             if (open < 0)
             {
                 builder.Append(text, position, text.Length - position);
@@ -29,5 +29,14 @@ public static class UserFacingText
             position = close < 0 ? text.Length : close + CloseTag.Length;
         }
         return builder.ToString().Trim();
+    }
+
+    /** 只把行首的标签当注入块: 正文里提到的标签(例如记忆条目里的说明)不能吞掉后文。 */
+    private static int FindBlockStart(string text, int from)
+    {
+        var open = text.IndexOf(OpenTag, from, StringComparison.OrdinalIgnoreCase);
+        while (open > 0 && text[open - 1] != '\n')
+            open = text.IndexOf(OpenTag, open + OpenTag.Length, StringComparison.OrdinalIgnoreCase);
+        return open;
     }
 }

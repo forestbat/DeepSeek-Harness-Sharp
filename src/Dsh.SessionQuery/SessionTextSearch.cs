@@ -7,9 +7,22 @@ namespace Dsh.SessionQuery;
 /** 会话事件文本的检索后端:有 SQLite 时用 FTS5,缺失时用进程内匹配;数据始终来自本地会话文件。 */
 public interface ISessionTextSearch : IDisposable
 {
-    void IndexSession(Session session);
+    /** 每个会话已经进索引到哪儿了。落盘索引跨进程持久化, 内存索引只在本进程存活。 */
+    IReadOnlyDictionary<string, SessionIndexState> LoadStates();
 
-    IReadOnlyList<SessionQueryHit> Search(string query, int limit);
+    /** 用这份正文行重建这个会话的索引: 旧行随本次调用一起替换, 进度记成 state。 */
+    void IndexEvents(string sessionId, IReadOnlyList<SessionTextEntry> entries, SessionIndexState state, CancellationToken cancellationToken = default);
+
+    /**
+     * 追加这个会话新增的正文行: 只插新行, 已有行不动, 进度记成 state。
+     * 只有当前进度正好停在 fromSeq 上才生效(另一个进程已经推进过就跳过), 返回是否写入。
+     */
+    bool AppendEvents(string sessionId, long fromSeq, IReadOnlyList<SessionTextEntry> entries, SessionIndexState state, CancellationToken cancellationToken = default);
+
+    /** 删掉这个会话的索引与进度(会话已被删除时用)。 */
+    void RemoveSession(string sessionId);
+
+    IReadOnlyList<SessionQueryHit> Search(string query, int limit, CancellationToken cancellationToken = default);
 }
 
 /** 后端选择:SQLite/FTS5 只是加速手段,装不上就换本地匹配,不阻断插件激活。 */
@@ -46,35 +59,4 @@ internal static class SessionTextSearchFactory
     public static string Bare(string token) => token.Trim(Operators);
 
     private static readonly char[] Operators = ['-', '+', '"', '\'', '(', ')', '[', ']', '*', '^', ':'];
-}
-
-/** 可检索的事件文本:只取消息类事件的正文块,思考/工具参数不进索引。 */
-internal static class SessionEventText
-{
-    public static string Of(SessionEvent sessionEvent)
-    {
-        var builder = new System.Text.StringBuilder();
-        switch (sessionEvent.Data)
-        {
-            case UserMessagePayload user:
-                Append(builder, user.Message.Content);
-                break;
-            case AssistantMessagePayload assistant:
-                Append(builder, assistant.Message.Content);
-                break;
-            case ToolResultPayload toolResult:
-                Append(builder, toolResult.Message.Content);
-                break;
-        }
-        return builder.ToString();
-    }
-
-    private static void Append(System.Text.StringBuilder builder, IReadOnlyList<ContentBlock> blocks)
-    {
-        foreach (var block in blocks)
-        {
-            if (block is TextBlock text)
-                builder.Append(text.Text).Append('\n');
-        }
-    }
 }

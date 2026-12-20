@@ -19,7 +19,8 @@ internal static class LspRefactorTool
         => new()
         {
             Name = Name,
-            Description = "Prepare or apply a rename, or list and apply code actions. Preview is the default; nothing is written unless apply is true.",
+            Description = "Prepare or apply a rename, or list and apply code actions. Preview is the default; nothing is written unless apply is true. "
+                + LspToolSupport.CoordinateDescription,
             Parameters = LspToolSupport.Parameters(
                 new JsonObject
                 {
@@ -38,17 +39,24 @@ internal static class LspRefactorTool
                     ["title"] = LspToolSupport.StringParameter("Code action title to apply."),
                     ["apply"] = LspToolSupport.BooleanParameter("Write the edit to disk; false previews only."),
                 },
-                "path"),
+                "path",
+                "line"),
             Execute = (args, call) => ExecuteAsync(args, call, session),
         };
 
     private static async Task<object?> ExecuteAsync(JsonElement args, LspToolCall call, LspToolSession session)
     {
         var path = call.Resolve(args, "path");
+        var document = await LspToolSupport
+            .ReadDocumentAsync(path, call, LspToolSession.LanguageOf(path))
+            .ConfigureAwait(false);
+        var position = LspToolSupport.Anchor(args, document);
+        var action = LspJson.String(args, "action") ?? "prepare_rename";
+        if (action is "prepare_rename" or "rename"
+            && LspToolSupport.RequireName(document, position, Name) is { Length: > 0 } unknownName)
+            throw new ArgumentException(unknownName);
         var (workspace, _) = session.Resolve(args, call);
         var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
-        var action = LspJson.String(args, "action") ?? "prepare_rename";
-        var position = LspToolSupport.Position(args);
         var apply = LspToolSupport.Bool(args, "apply");
         var candidates = action is "code_actions" or "apply_code_action"
             ? null

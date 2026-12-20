@@ -70,11 +70,14 @@ public sealed class HostPtySessions(HostSessionRegistry registry, string? harnes
             Rows = request.Rows ?? 24,
         }, cancellationToken: cancellationToken).ConfigureAwait(false);
         var id = session.Id.Value;
-        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        registry.Register(new RemoteSessionSummary(
-            id, kind, agentKind, workingDirectory, request.Title ?? session.Command, HostSessionStatuses.Running, now, now, 0, null),
-            kind == HostSessionKinds.External ? new HostAgentLaunch(request.FileName, request.Arguments, environment) : null);
-        await registry.FlushAsync().ConfigureAwait(false);
+        if (!request.Unlisted)
+        {
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            registry.Register(new RemoteSessionSummary(
+                id, kind, agentKind, workingDirectory, request.Title ?? session.Command, HostSessionStatuses.Running, now, now, 0, null),
+                kind == HostSessionKinds.External ? new HostAgentLaunch(request.FileName, request.Arguments, environment) : null);
+            await registry.FlushAsync().ConfigureAwait(false);
+        }
         Watch(session);
         return id;
     }

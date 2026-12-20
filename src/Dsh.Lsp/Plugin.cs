@@ -9,7 +9,8 @@ namespace Dsh.Lsp;
  * LSP 是能力, 不是入口: 提供 LSP 服务与工具面。
  *
  * 工具面不再注册进 agent 的工具运行时, 而是以 MCP 的 streamable-http 端点对外提供
- * (`plugins."@deepseek-ai/dsh-lsp"` 的 mcp_host / mcp_port / mcp_enabled 决定地址与开关),
+ * (`plugins."@deepseek-ai/dsh-lsp"` 的 mcp_host / mcp_port / mcp_enabled 决定地址与开关,
+ * max_live_workspaces / max_live_sessions 决定常驻语言服务器副本的容量上限),
  * 用户按 settings.yaml 的 mcp 段接入, 与其它 MCP server 地位相同。
  */
 public sealed class Plugin : IDshPlugin
@@ -29,7 +30,7 @@ public sealed class Plugin : IDshPlugin
         {
             return new Registration(
                 capability,
-                LspMcpServer.Start(capability.Providers, host, port, Environment.CurrentDirectory));
+                LspMcpServer.Start(capability.Providers, host, port, Environment.CurrentDirectory, LspLimits.From(config)));
         }
         catch (Exception error) when (error is System.Net.HttpListenerException or System.Net.Sockets.SocketException)
         {

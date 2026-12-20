@@ -68,6 +68,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private long _showGeneration;
     private long _renderedSeq;
     private bool _renderedAny;
+    /** 投影缓存已完成块覆盖到的下一条序号; 新回合块从这里开始追加。 */
+    private long _blocksEndSeq;
+    /** 最近一次已应用的 TurnEnd 事件序号; 未完成回合时为 -1。 */
+    private long _lastTurnEndSeq = -1;
 
     /** 打开当前会话的体感探针(首屏/可输入/主线程最长阻塞): 只在 GUI 进程里量得到(方案 §6.3)。 */
     private SessionOpenProbe? _openProbe;
@@ -2006,6 +2010,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _ = _editorClientBinding.UpdateAsync(_chat.Fleet.Find(_chat.Machine), _chat.Id.Value, _chat.Header.Cwd ?? Home.Root);
         _renderedSeq = 0;
         _renderedAny = false;
+        _blocksEndSeq = 0;
+        _lastTurnEndSeq = -1;
         _openTurnStartSeq = null;
         _gaps.Clear();
         _reverted.Clear();
@@ -2038,7 +2044,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _requestHeader = null;
         // 投影缓存命中: 整段历史不必再解析重放, 直接还原出上次的界面状态, 再按增量补上缓存之后的事件。
         if (_chat.CachedProjection is { } projection)
+        {
+            _blocksEndSeq = projection.BlocksEndSeq;
             RestoreProjection(projection);
+        }
         await ApplyHistoryAsync(_chat.HistoryBatches(), show).ConfigureAwait(true);
         // 分帧期间用户可能已经切走: 这个会话的收尾不再有意义(切过去的那个已经在跑自己的一份)。
         if (_disposed || show != _showGeneration)
@@ -2544,6 +2553,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 TokenStats.ObserveTurn(_currentDisplayTurn, step.Step);
                 break;
             case SessionEventTypes.TurnEnd when sessionEvent.Data is TurnEndPayload turn:
+                _lastTurnEndSeq = sessionEvent.Seq;
                 _openTurnStartSeq = null;
                 IsBusy = false;
                 _cancelSentAt = null;
@@ -2617,6 +2627,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 // 回退点之后、回退事件之前的这段内容再也不该出现(重放/补洞都不许把它捡回来)。
                 AddRevertedRange(new SeqRange(revert.TargetSeq, sessionEvent.Seq));
                 _chat.ForgetProjection();
+                _blocksEndSeq = 0;
+                _lastTurnEndSeq = -1;
                 // 被收掉的正是"当前这一回合"时不会有 TurnEnd 再来: 不在这里收尾, 界面就一直停在
                 // "正在运行"、停止按钮按了也没反应(回退只在回合边界切, 所以判起点即可)。
                 if (_openTurnStartSeq >= revert.TargetSeq)

@@ -76,9 +76,22 @@ public sealed class MultiplexedRpcLink : IAsyncDisposable
     public Task<MultiplexingStream.Channel> OfferDataChannelAsync(string name, CancellationToken cancellationToken = default)
         => Stream.OfferChannelAsync(name, cancellationToken);
 
-    /** 接受对端提供的数据通道。 */
-    public Task<MultiplexingStream.Channel> AcceptDataChannelAsync(string name, CancellationToken cancellationToken = default)
-        => Stream.AcceptChannelAsync(name, cancellationToken);
+    private static readonly long DefaultChannelWindow = new MultiplexingStream.Options().DefaultChannelReceivingWindowSize;
+
+    /**
+     * 接受对端提供的数据通道。
+     * payloadBytes 已知且大于默认接收窗口时, 把窗口按帧长向上取整到载荷大小:
+     * 高延迟链路上默认的 100 KB 窗口会把单次大传输压成"窗口 ÷ RTT"的吞吐。
+     */
+    public Task<MultiplexingStream.Channel> AcceptDataChannelAsync(string name, CancellationToken cancellationToken = default, long payloadBytes = 0)
+    {
+        if (payloadBytes <= DefaultChannelWindow)
+            return Stream.AcceptChannelAsync(name, cancellationToken);
+        return Stream.AcceptChannelAsync(name, new MultiplexingStream.ChannelOptions
+        {
+            ChannelReceivingWindowSize = payloadBytes,
+        }, cancellationToken);
+    }
 
     public async ValueTask DisposeAsync()
     {
