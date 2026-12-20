@@ -30,16 +30,17 @@ public sealed class LspLanguageTools(
             new()
             {
                 Name = $"{profile.LanguageId}_type_system",
-                Description = $"Report the {profile.LanguageId} type at one position plus which type-system rules apply to this language.",
+                Description = $"Report the {profile.LanguageId} type at one position plus which type-system rules apply to this language. "
+                    + LspToolSupport.CoordinateDescription,
                 Parameters = LspToolSupport.Parameters(
                     new JsonObject
                     {
                         ["path"] = LspToolSupport.PathParameter(),
                         ["line"] = LspToolSupport.LineParameter(),
                         ["character"] = LspToolSupport.CharacterParameter(),
-                        ["root"] = LspToolSupport.RootParameter(),
                     },
-                    "path"),
+                    "path",
+                    "line"),
                 Execute = (args, call) => TypeAsync(args, call),
             },
         };
@@ -54,7 +55,6 @@ public sealed class LspLanguageTools(
                     new JsonObject
                     {
                         ["path"] = LspToolSupport.PathParameter(),
-                        ["root"] = LspToolSupport.RootParameter(),
                     },
                     "path"),
                 Execute = (args, call) => SyntaxAsync(args, call),

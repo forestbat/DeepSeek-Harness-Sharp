@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dsh.Lsp.Catalog;
+using Dsh.Lsp.Protocol;
 using Dsh.Lsp.Toolchain;
 using Dsh.Lsp.Workspace;
 
@@ -13,35 +14,36 @@ namespace Dsh.Lsp.Tools;
  * 十一个工具都按 (root, provider 版本) 复用同一个 LspWorkspace; provider 变化时整体重建,
  * 因为已建立的会话带着旧的 provider, 继续用会读到上一套 adapter 的结果。
  *
- * 每个工作区背后是真实的语言服务器进程, 因此缓存有上限: 挨个工程问遍二十门语言时,
+ * 每个工作区背后是真实的语言服务器进程, 因此缓存有容量上限: 挨个工程问遍二十门语言时,
  * JVM 系服务器各占数百 MB, 不淘汰就会把机器内存吃光 (实测 15 GB 机器上 JVM 直接 OOM 退出)。
+ * 淘汰只在超过容量时按最久未用做一次, 不按空闲计时: 隔两小时回来接着用同一个工作区仍然命中缓存。
  */
 internal sealed class LspToolSession : IDisposable
 {
-    private const int MaxIdleWorkspaces = 4;
-    private static readonly TimeSpan IdleBeforeEviction = TimeSpan.FromMinutes(2);
-
     private readonly ConcurrentDictionary<string, Entry> _workspaces = new(StringComparer.OrdinalIgnoreCase);
     private readonly LspProviderRegistry? _providers;
+    private readonly LspLimits _limits;
     private readonly ConcurrentQueue<string> _promotedBeforeWarmup = new();
     private readonly Lock _warmupGate = new();
     private LspWarmup? _warmup;
+    private long _clock;
     private int _disposed;
 
     private sealed class Entry(LspWorkspace workspace)
     {
-        private long _lastUsed = Environment.TickCount64;
+        private long _lastUsed;
 
         public LspWorkspace Workspace { get; } = workspace;
 
-        public void Touch() => Interlocked.Exchange(ref _lastUsed, Environment.TickCount64);
+        public long LastUsed => Interlocked.Read(ref _lastUsed);
 
-        public bool IdleFor(TimeSpan span) => Environment.TickCount64 - Interlocked.Read(ref _lastUsed) > span.TotalMilliseconds;
+        public void Touch(long tick) => Interlocked.Exchange(ref _lastUsed, tick);
     }
 
-    public LspToolSession(LspProviderRegistry? providers)
+    public LspToolSession(LspProviderRegistry? providers, LspLimits? limits = null)
     {
         _providers = providers;
+        _limits = limits ?? new LspLimits();
         if (providers is not null)
             providers.Changed += Reset;
     }
@@ -49,10 +51,21 @@ internal sealed class LspToolSession : IDisposable
     public static string LanguageOf(string path)
         => LanguageCatalog.FindByPath(path)?.Id ?? "unknown";
 
+    /** 当前装配的容量上限: 来自 settings.yaml 的插件参数, capabilities 把它报给调用方。 */
+    public LspLimits Limits => _limits;
+
+    /** 当前对外暴露的工具名: 由 surface 注入, 免得 capabilities 再拼一份清单。 */
+    public Func<IReadOnlyList<string>>? ToolNames { get; set; }
+
     /** 传给 workspace 的是目录: 会话按工作区根建立, 文件路径单独进 LSP 请求。 */
     public (LspWorkspace Workspace, string Root) Resolve(JsonElement args, LspToolCall call)
     {
         var root = call.Root(args);
+        // 所有核心工具都在这里经过: 按真实请求的语言做需求预热, 不再预先拉起仓库里所有语言。
+        var language = LspJson.String(args, "language")
+            ?? (LspJson.String(args, "path") is { Length: > 0 } path ? LanguageOf(path) : null);
+        if (language is not null)
+            Promote(language);
         return (WorkspaceFor(root), root);
     }
 
@@ -61,9 +74,10 @@ internal sealed class LspToolSession : IDisposable
     {
         // 缓存键带 provider 版本, 但工作区根必须是纯目录: 把键当根会让服务器的工作目录带 "|0" 后缀。
         var key = $"{root}|{_providers?.Version ?? 0}";
-        var entry = _workspaces.GetOrAdd(key, static (_, state) => new Entry(Create(state.Root, state.Providers)), (Root: root, Providers: _providers));
-        entry.Touch();
-        EvictIdle(key);
+        var tick = Interlocked.Increment(ref _clock);
+        var entry = _workspaces.GetOrAdd(key, static (_, state) => new Entry(Create(state.Root, state.Providers, state.Limits)), (Root: root, Providers: _providers, Limits: _limits));
+        entry.Touch(tick);
+        EvictOverCapacity(key);
         // 真实请求给出真正的项目根: 到这里才可能知道该预热谁。
         StartWarmup(root);
         return entry.Workspace;
@@ -103,7 +117,7 @@ internal sealed class LspToolSession : IDisposable
         await WorkspaceFor(root).WarmAsync(languageId, cancellationToken).ConfigureAwait(false);
     }
 
-    private static LspWorkspace Create(string root, LspProviderRegistry? providers)
+    private static LspWorkspace Create(string root, LspProviderRegistry? providers, LspLimits limits)
     {
         var snapshot = providers?.Snapshot();
         return new LspWorkspace(
@@ -113,22 +127,24 @@ internal sealed class LspToolSession : IDisposable
             flowProvider: snapshot?.Flow,
             declarationProvider: snapshot?.Declarations,
             referenceProvider: snapshot?.References,
-            zoneProvider: snapshot?.Zone);
+            zoneProvider: snapshot?.Zone,
+            limits: limits);
     }
 
     /**
-     * 只淘汰「够久没用过」的工作区, 且要留出余量: 淘汰一个正在被并发调用使用的工作区会让
-     * 那次调用失败, 所以宁可多留几个也不动刚用过的那些。
+     * 容量超限时按最久未用淘汰一个工作区: 不按空闲时间淘汰, 也不动当前调用正在用的那个。
+     * 隔两小时回来继续同一个工作区仍能命中缓存; 只有新工作区把总容量顶满时才付出一次重载成本。
      */
-    private void EvictIdle(string currentKey)
+    private void EvictOverCapacity(string currentKey)
     {
-        if (_workspaces.Count <= MaxIdleWorkspaces + 1)
+        var capacity = Math.Max(1, _limits.MaxLiveWorkspaces);
+        if (_workspaces.Count <= capacity)
             return;
-        foreach (var (key, entry) in _workspaces)
+        foreach (var (key, entry) in _workspaces.OrderBy(pair => pair.Value.LastUsed))
         {
-            if (_workspaces.Count <= MaxIdleWorkspaces)
+            if (_workspaces.Count <= capacity)
                 break;
-            if (string.Equals(key, currentKey, StringComparison.OrdinalIgnoreCase) || !entry.IdleFor(IdleBeforeEviction))
+            if (string.Equals(key, currentKey, StringComparison.OrdinalIgnoreCase))
                 continue;
             if (_workspaces.TryRemove(key, out var removed))
                 Dispose(removed.Workspace);

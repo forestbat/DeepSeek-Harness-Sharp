@@ -5,28 +5,52 @@ namespace Dsh.SessionQuery;
 /** 无 SQLite/FTS5 时在会话事件文本上做不区分大小写的子串匹配,多个词以 AND 组合。 */
 public sealed class InMemorySessionTextSearch : ISessionTextSearch
 {
-    private const int SnippetWindow = 60;
-
     private readonly List<IndexedSession> _sessions = [];
+    private readonly Dictionary<string, SessionIndexState> _states = new(StringComparer.Ordinal);
 
-    public void IndexSession(Session session)
+    public IReadOnlyDictionary<string, SessionIndexState> LoadStates()
+        => new Dictionary<string, SessionIndexState>(_states, StringComparer.Ordinal);
+
+    public void IndexEvents(string sessionId, IReadOnlyList<SessionTextEntry> entries, SessionIndexState state, CancellationToken cancellationToken = default)
     {
-        var entries = new List<IndexedEvent>();
-        foreach (var sessionEvent in session.SnapshotEvents())
-        {
-            var text = SessionEventText.Of(sessionEvent);
-            if (text.Length > 0)
-                entries.Add(new IndexedEvent(sessionEvent.Seq, sessionEvent.Type, text));
-        }
-        var id = session.Id.Value;
-        var existing = _sessions.FindIndex(indexed => string.Equals(indexed.Id, id, StringComparison.Ordinal));
-        if (existing >= 0)
-            _sessions[existing] = new IndexedSession(id, entries);
-        else
-            _sessions.Add(new IndexedSession(id, entries));
+        var indexed = Extract(entries, cancellationToken);
+        _sessions.RemoveAll(session => string.Equals(session.Id, sessionId, StringComparison.Ordinal));
+        _sessions.Add(new IndexedSession(sessionId, indexed));
+        _states[sessionId] = state;
     }
 
-    public IReadOnlyList<SessionQueryHit> Search(string query, int limit)
+    public bool AppendEvents(string sessionId, long fromSeq, IReadOnlyList<SessionTextEntry> entries, SessionIndexState state, CancellationToken cancellationToken = default)
+    {
+        if (!_states.TryGetValue(sessionId, out var known) || known.Seq != fromSeq)
+            return false;
+        var indexed = Extract(entries, cancellationToken);
+        if (_sessions.Find(session => string.Equals(session.Id, sessionId, StringComparison.Ordinal)) is { } existing)
+            existing.Entries.AddRange(indexed);
+        else
+            _sessions.Add(new IndexedSession(sessionId, indexed));
+        _states[sessionId] = state;
+        return true;
+    }
+
+    public void RemoveSession(string sessionId)
+    {
+        _sessions.RemoveAll(session => string.Equals(session.Id, sessionId, StringComparison.Ordinal));
+        _states.Remove(sessionId);
+    }
+
+    private static List<IndexedEvent> Extract(IReadOnlyList<SessionTextEntry> entries, CancellationToken cancellationToken)
+    {
+        var indexed = new List<IndexedEvent>();
+        foreach (var entry in entries)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (entry.Text.Length > 0)
+                indexed.Add(new IndexedEvent(entry.Seq, entry.Type, entry.Text));
+        }
+        return indexed;
+    }
+
+    public IReadOnlyList<SessionQueryHit> Search(string query, int limit, CancellationToken cancellationToken = default)
     {
         var terms = SessionTextSearchFactory.Split(query)
             .Select(SessionTextSearchFactory.Bare)
@@ -39,6 +63,7 @@ public sealed class InMemorySessionTextSearch : ISessionTextSearch
         {
             foreach (var entry in session.Entries)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (!terms.All(term => entry.Text.Contains(term, StringComparison.OrdinalIgnoreCase)))
                     continue;
                 hits.Add(new SessionQueryHit(session.Id, entry.Seq, entry.Type, Snippet(entry.Text, terms[0])));
@@ -52,20 +77,17 @@ public sealed class InMemorySessionTextSearch : ISessionTextSearch
     public void Dispose()
     {
         _sessions.Clear();
+        _states.Clear();
     }
 
     private static string Snippet(string text, string term)
     {
-        var flat = text.Replace('\n', ' ').Trim();
+        var flat = text.Replace('\n', ' ');
         var start = flat.IndexOf(term, StringComparison.OrdinalIgnoreCase);
         if (start < 0)
-            return flat.Length <= SnippetWindow * 2 ? flat : string.Concat(flat.AsSpan(0, SnippetWindow * 2), "...");
-        var end = Math.Min(flat.Length, start + term.Length);
-        var from = Math.Max(0, start - SnippetWindow);
-        var to = Math.Min(flat.Length, end + SnippetWindow);
-        var prefix = from > 0 ? "..." : "";
-        var suffix = to < flat.Length ? "..." : "";
-        return $"{prefix}{flat[from..start]}[{flat[start..end]}]{flat[end..to]}{suffix}";
+            return flat;
+        var end = start + term.Length;
+        return $"{flat[..start]}[{flat[start..end]}]{flat[end..]}";
     }
 
     private sealed record IndexedSession(string Id, List<IndexedEvent> Entries);

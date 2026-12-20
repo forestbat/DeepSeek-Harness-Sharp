@@ -133,11 +133,13 @@ public static class SessionLogFrameCodec
      * 解**一帧**(日志里连续的帧字节 / 数据库里 `frame.bytes` 那一行), 取 `[fromSeq, fromSeq + count)`。
      *
      * 走区间而不是数组: 数据库那边的帧字节是引擎结果缓冲(不能复制), 切片那边也不必为一帧再拷一次。
+     * `payloadSource` 非空时事件不持有明文切片, 负载按序号回读(见 `ISessionEventSource`)。
      */
-    public static List<SessionEvent> DecodeFrame(ReadOnlySpan<byte> frame, long fromSeq, int count)
+    public static List<SessionEvent> DecodeFrame(ReadOnlySpan<byte> frame, long fromSeq, int count,
+        ISessionEventSource? payloadSource = null)
     {
         var plain = ZstdFrames.DecompressFrame(frame, 0);
-        var decoded = DecodePlain(plain, 0);
+        var decoded = DecodePlain(plain, 0, payloadSource);
         var end = fromSeq + count;
         var events = new List<SessionEvent>(count);
         foreach (var sessionEvent in decoded)
@@ -165,7 +167,8 @@ public static class SessionLogFrameCodec
      * 否则一份"被两个写入者交错写过"的日志会让每一页都读不回来。
      * 只有"前一半已提交、后一半还在前面"这种交错形状才当损伤抛出去。
      */
-    internal static List<SessionEvent> DecodePlain(ReadOnlyMemory<byte> plain, long frameStart)
+    internal static List<SessionEvent> DecodePlain(ReadOnlyMemory<byte> plain, long frameStart,
+        ISessionEventSource? payloadSource = null)
     {
         var events = new List<SessionEvent>();
         long? next = null;
@@ -184,7 +187,7 @@ public static class SessionLogFrameCodec
             int added;
             try
             {
-                added = ChunkRows.DecodeStorageRecord(line, events);
+                added = ChunkRows.DecodeStorageRecord(line, events, payloadSource);
             }
             catch (Exception error) when (error is not SessionFormatUnsupportedException)
             {

@@ -48,6 +48,26 @@ public sealed class RemoteHostPtyTests
         Assert.Equal(HostSessionStatuses.Running, Assert.Single(await bob.ListHostSessionsAsync(Ct), session => session.SessionId == ptyId).Status);
     }
 
+    /** 临时命令 PTY 不登记为会话, 但仍能 attach、执行和结束。 */
+    [Fact(Timeout = 15000)]
+    public async Task UnlistedPty_StaysOutOfHostSessions_AndStillRunsCommands()
+    {
+        await using var host = await HarnessHostFixture.CreateAsync("mpx", Ct);
+        var owner = await host.ConnectAsync("owner", Ct);
+        var (fileName, arguments) = RemoteHostMultiClientTests.Shell;
+        var ptyId = await owner.Pty.StartPtyAsync(
+            new RemotePtyStartRequest(fileName, arguments, Columns: 100, Rows: 30, Title: "machine_cli", Unlisted: true), Ct);
+
+        Assert.DoesNotContain(await owner.ListHostSessionsAsync(Ct), session => session.SessionId == ptyId);
+        await using var view = TerminalCapture.Attach(owner, ptyId);
+        var (command, marker) = MarkerCommand("U", 20, 2);
+        await view.SendAsync(command);
+        await view.WaitForAsync(marker, Arrival);
+        await owner.Pty.StopPtyAsync(ptyId, Ct);
+        await view.Completion.WaitAsync(Arrival, Ct);
+        Assert.DoesNotContain(await owner.ListHostSessionsAsync(Ct), session => session.SessionId == ptyId);
+    }
+
     [Fact(Explicit = true)]
     public async Task Attach_StartsWithAFullScreenSnapshot_AndResizeReachesThePty()
     {

@@ -30,40 +30,24 @@ public static class RemoteHistoryLoader
     private static int Lanes => Math.Max(1, Environment.ProcessorCount);
 
     /**
-     * @param total 会话的事件总数(调用方从 TotalEventCount 取); <= 0 表示没有可取的历史。
-     * @param totalBytes 日志的字节数(宿主的总字节数或表头快照的 LogLength); <= 0 表示宿主不按字节交日志。
-     * @return 从 #0 起的连续整段; null 表示这条路走不通(不支持/取不回/校验不过)。
+     * 把已经取回的日志字节段解析成从 #0 起、连续无空洞的事件前缀; 哈希不符或序号不连续返回 null。
+     * 落盘字节可能只覆盖已刷盘前缀, 缺的尾巴由调用方按序号补齐。
      */
-    public static async Task<RemoteSessionSnapshot?> LoadWholeAsync(
-        RemoteHostClient client,
-        string sessionId,
-        long total,
-        long totalBytes,
-        CancellationToken cancellationToken)
+    public static IReadOnlyList<SessionEvent>? ParseWhole(IReadOnlyList<RemoteLogChunk>? chunks)
     {
-        if (total <= 0 || totalBytes <= 0)
+        if (chunks is not { Count: > 0 })
             return null;
-        try
+        var events = new List<SessionEvent>(chunks.Sum(chunk => chunk.EventCount));
+        foreach (var chunk in chunks)
         {
-            var chunks = await LoadChunksAsync(client, sessionId, totalBytes, cancellationToken).ConfigureAwait(false);
-            if (chunks is not { Count: > 0 })
+            if (chunk.FromSeq != (events.Count == 0 ? 0 : events[^1].Seq + 1) && chunk.FromSeq > (events.Count == 0 ? 0 : events[^1].Seq + 1))
                 return null;
-            var events = new List<SessionEvent>((int)Math.Min(total, Array.MaxLength));
-            foreach (var chunk in chunks)
-            {
-                if (!Append(chunk, events))
-                    return null;
-            }
-            var first = chunks[0];
-            return events.Count == total
-                ? new RemoteSessionSnapshot(first.Header, events, total, first.ApprovalPolicy) { LogLength = totalBytes }
-                : null;
+            if (chunk.ContentHash.Length > 0 && !string.Equals(chunk.ContentHash, SessionLogSlice.HashOf(chunk.Bytes), StringComparison.Ordinal))
+                return null;
+            if (!Append(chunk, events))
+                return null;
         }
-        catch (Exception error) when (error is IOException or StreamJsonRpc.RemoteInvocationException
-            or FormatException or InvalidOperationException)
-        {
-            return null;
-        }
+        return events;
     }
 
     /**

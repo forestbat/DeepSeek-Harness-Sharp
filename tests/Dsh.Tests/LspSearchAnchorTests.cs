@@ -7,11 +7,42 @@ public sealed class LspSearchAnchorTests
     public async Task Search_WithoutPathOrLanguage_SaysWhatToPass()
     {
         using var surface = LspTestSurface.ForLanguages();
+        var root = TempTree.CreateDirectory("lsp-search-anchor");
+        try
+        {
+            var error = await Assert.ThrowsAsync<ArgumentException>(
+                () => surface.CallAsync("search", new { query = "Demo", root }));
 
-        var error = await Assert.ThrowsAsync<ArgumentException>(
-            () => surface.CallAsync("search", new { query = "Demo" }));
+            Assert.Contains("path or language", error.Message, StringComparison.Ordinal);
+            Assert.Contains("\"language\":", error.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            TempTree.Delete(root);
+        }
+    }
 
-        Assert.Contains("path or language", error.Message, StringComparison.Ordinal);
+    [Fact]
+    public async Task Search_WithoutPathOrLanguage_DetectsTheLanguageUnderRoot()
+    {
+        using var surface = LspTestSurface.ForLanguages();
+        var root = TempTree.CreateDirectory("lsp-search-anchor");
+        try
+        {
+            await File.WriteAllTextAsync(
+                Path.Combine(root, "Demo.cs"),
+                "class Demo { }",
+                TestContext.Current.CancellationToken);
+            var result = await surface.CallAsync(
+                "search",
+                new { query = "Demo", scope = "stubs", root });
+
+            Assert.Equal("csharp", result["languageId"]!.GetValue<string>());
+        }
+        finally
+        {
+            TempTree.Delete(root);
+        }
     }
 
     [Fact]

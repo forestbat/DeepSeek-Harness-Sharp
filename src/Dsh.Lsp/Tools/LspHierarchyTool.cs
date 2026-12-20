@@ -17,7 +17,8 @@ internal static class LspHierarchyTool
         => new()
         {
             Name = Name,
-            Description = "Return the call or type hierarchy around one symbol: nodes plus incoming/outgoing call edges or supertype/subtype/implementation edges.",
+            Description = "Return the call or type hierarchy around one symbol: nodes plus incoming/outgoing call edges or supertype/subtype/implementation edges. "
+                + LspToolSupport.CoordinateDescription,
             Parameters = LspToolSupport.Parameters(
                 new JsonObject
                 {
@@ -40,13 +41,18 @@ internal static class LspHierarchyTool
                     ["max_nodes"] = LspToolSupport.NumberParameter($"Node budget (default {DefaultMaxNodes})."),
                     ["cursor"] = LspToolSupport.NumberParameter("Offset to continue from, as returned by next."),
                 },
-                "path"),
+                "path",
+                "line"),
             Execute = (args, call) => ExecuteAsync(args, call, session),
         };
 
     private static async Task<object?> ExecuteAsync(JsonElement args, LspToolCall call, LspToolSession session)
     {
         var path = call.Resolve(args, "path");
+        var document = await LspToolSupport
+            .ReadDocumentAsync(path, call, LspToolSession.LanguageOf(path))
+            .ConfigureAwait(false);
+        var position = LspToolSupport.Anchor(args, document);
         var (workspace, _) = session.Resolve(args, call);
         var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
         var pending = workspace.PendingWork(path);
@@ -54,7 +60,7 @@ internal static class LspHierarchyTool
         var direction = LspJson.String(args, "direction") ?? "both";
         var maxNodes = Math.Max(1, LspToolSupport.Int(args, "max_nodes", DefaultMaxNodes));
         var cursor = Math.Max(0, LspToolSupport.Int(args, "cursor", 0));
-        var hierarchy = await workspace.GetHierarchyAtAsync(path, LspToolSupport.Position(args), null, call.Signal).ConfigureAwait(false);
+        var hierarchy = await workspace.GetHierarchyAtAsync(path, position, null, call.Signal).ConfigureAwait(false);
         var edges = Filter(hierarchy, kind, direction);
         var (page, more) = LspToolSupport.Page(edges, maxNodes, cursor);
         return new JsonObject
@@ -62,8 +68,9 @@ internal static class LspHierarchyTool
             ["document"] = LspOutlineTool.Document(snapshot),
             ["metadata"] = LspToolSupport.Metadata(
                 kind == "type" ? "lsp:typeHierarchy" : "lsp:callHierarchy",
-                pending is not null || more,
-                pending ?? (more ? "result paginated by max_nodes" : null)),
+                pending,
+                more),
+            ["position"] = LspToolSupport.Position(position),
             ["kind"] = kind,
             ["direction"] = direction,
             ["depth"] = Math.Max(1, LspToolSupport.Int(args, "depth", DefaultDepth)),

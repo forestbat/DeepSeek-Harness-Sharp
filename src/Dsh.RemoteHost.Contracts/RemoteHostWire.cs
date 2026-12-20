@@ -103,7 +103,9 @@ public sealed record RemoteLogChunk(
     string ContentHash,
     string? ApprovalPolicy = null,
     /** 走二进制通道时字节不在这条消息里: 客户端按这个名字接受通道并读到流末。 */
-    string? ChannelName = null);
+    string? ChannelName = null,
+    /** 通道上实际要发送的字节数(未知/旧宿主为 0): 接收端据此把通道流控窗口设成一次传输的大小。 */
+    int ByteCount = 0);
 
 
 /** 远端发起的审批/问答: 需本地决策, 用 RequestId 回填。 */
@@ -418,7 +420,7 @@ public sealed record RemotePtyAttachRequest(string PtyId, string SubscriptionId)
 
 public readonly record struct RemotePtyFrame(string SubscriptionId, RemotePtyOutput Output);
 
-/** 起 PTY: Cwd/Title 为空时取远端工作区目录与命令行; 尺寸为空时用 daemon 默认值。 */
+/** 起 PTY: Cwd/Title 为空时取远端工作区目录与命令行; 尺寸为空时用 daemon 默认值; Unlisted 为临时命令 PTY, 不登记为会话。 */
 public sealed record RemotePtyStartRequest(
     string FileName,
     IReadOnlyList<string> Arguments,
@@ -426,7 +428,8 @@ public sealed record RemotePtyStartRequest(
     int? Columns = null,
     int? Rows = null,
     string? Title = null,
-    IReadOnlyDictionary<string, string>? Environment = null);
+    IReadOnlyDictionary<string, string>? Environment = null,
+    bool Unlisted = false);
 
 public sealed record RemotePtyResize(string PtyId, int Columns, int Rows);
 

@@ -131,6 +131,15 @@ plugins:
   # 项目记忆；参数 file/backend/capture/mongo
   "@deepseek-ai/dsh-memory":
     enabled: false
+  # LSP 工具面(MCP 端点)；超过容量上限时按最久未用淘汰服务器副本
+  "@deepseek-ai/dsh-lsp":
+    mcp_enabled: true
+    mcp_host: 127.0.0.1
+    mcp_port: 7801
+    # 同时保留的工作区副本上限
+    max_live_workspaces: 4
+    # 单个工作区里同时保留的语言服务器会话上限
+    max_live_sessions: 4
   # TOON 编码；参数 output/input
   "@deepseek-ai/dsh-toon": false
   # 快照恢复点；参数 max_points/keep_days
@@ -914,6 +923,12 @@ plugins:
 #     key:
 # @deepseek-ai/dsh-ptc:
 #   debug_batching: false
+# 会话检索
+# @deepseek-ai/dsh-session-query:
+#   单次检索默认返回的命中条数
+#   defaultLimit: 20
+#   调用方最多可请求的命中条数
+#   maxLimit: 100
 # 技能加载
 # @deepseek-ai/dsh-skill:
 #   技能提供方名称
@@ -1079,6 +1094,7 @@ plugins:
 #
 # LSP 工具(outline/symbol/references/diagnostics 等)也以 MCP server 的形式接入:
 # 监听地址由 `plugins."@deepseek-ai/dsh-lsp"` 的 mcp_host / mcp_port / mcp_enabled 决定(默认 127.0.0.1:7801),
+# 常驻服务器副本上限由同一段的 max_live_workspaces / max_live_sessions 决定(默认各 4),
 # 这里按 URL 登记即可; 工具名形如 mcp_lsp_outline。
 #   lsp:
 #     transport: streamable-http

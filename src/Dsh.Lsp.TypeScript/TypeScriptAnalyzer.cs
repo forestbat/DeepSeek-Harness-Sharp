@@ -30,7 +30,8 @@ public sealed class TypeScriptAnalyzer(TypeScriptOptions options)
         string path,
         int line,
         int character,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        int depth = 0)
     {
         LastError = null;
         var node = Node();
@@ -59,6 +60,7 @@ public sealed class TypeScriptAnalyzer(TypeScriptOptions options)
             ["line"] = Math.Max(0, line),
             ["character"] = Math.Max(0, character),
             ["compiler"] = compiler,
+            ["depth"] = Math.Max(0, depth),
         };
         var result = await sidecar
             .InvokeAsync(request, Path.GetDirectoryName(Path.GetFullPath(path)), cancellationToken)

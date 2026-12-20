@@ -34,7 +34,6 @@ public sealed class MarkdownLanguageTools : ILanguageToolProvider
                 new JsonObject
                 {
                     ["path"] = LspToolSupport.PathParameter(),
-                    ["root"] = LspToolSupport.RootParameter(),
                 },
                 "path"),
             Execute = ExecuteAsync,

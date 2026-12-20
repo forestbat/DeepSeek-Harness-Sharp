@@ -62,7 +62,8 @@ public sealed class GoAnalyzer(GoOptions options)
         string path,
         int line,
         int byteColumn,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        int depth = 0)
     {
         LastError = null;
         var go = Go();
@@ -82,6 +83,7 @@ public sealed class GoAnalyzer(GoOptions options)
             ["file"] = Path.GetFullPath(path),
             ["line"] = Math.Max(0, line),
             ["character"] = Math.Max(0, byteColumn),
+            ["depth"] = Math.Max(0, depth),
         };
         var result = await sidecar.InvokeAsync(request, directory, cancellationToken).ConfigureAwait(false);
         if (result is null)

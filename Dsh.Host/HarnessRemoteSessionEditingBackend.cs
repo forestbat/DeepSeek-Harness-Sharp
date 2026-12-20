@@ -232,7 +232,7 @@ internal sealed class HarnessRemoteSessionEditingBackend(HarnessRemoteRuntime ru
             return Task.FromResult<IReadOnlyList<RemoteSessionSearchHit>>([]);
         var take = Math.Max(1, limit);
         return Task.Run<IReadOnlyList<RemoteSessionSearchHit>>(() =>
-            [.. service.Search(query, take).Select(hit => new RemoteSessionSearchHit(hit.SessionId, hit.Seq, hit.Type, hit.Snippet))],
+            [.. service.Search(query, take, cancellationToken).Select(hit => new RemoteSessionSearchHit(hit.SessionId, hit.Seq, hit.Type, hit.Snippet))],
             cancellationToken);
     }
 }

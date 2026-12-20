@@ -18,7 +18,7 @@ public sealed record SessionStorageSettings
     /** 库文件; 留空用 `<持久化根>/sessions.db`, 相对路径相对持久化根。 */
     public string? Database { get; init; }
 
-    /** 提交道数; 留空用 `min(4, CPU/2)`。 */
+    /** 提交道数; 留空按 CPU 核数。 */
     public int? Lanes { get; init; }
 
     /** `sync`(默认) 或 `io_uring`(Linux 内核 ≥5.19, 不可用时自动退回)。 */

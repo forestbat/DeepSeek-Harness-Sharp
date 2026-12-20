@@ -46,12 +46,18 @@ public static class McpToolBridge
         string toolName,
         IReadOnlyDictionary<string, object?>? arguments,
         CancellationToken signal)
-        => await CallWithReconnectAsync(
+    {
+        // 重连窗口里句柄短暂没有工具表, 直接 Resolve 会把"正在重连"误报成"工具不存在"。
+        await handle.WaitForConnectionAsync(signal).ConfigureAwait(false);
+        if (!handle.HasTool(toolName))
+            await handle.RefreshToolsAsync(signal).ConfigureAwait(false);
+        return await CallWithReconnectAsync(
             invoke: () => Resolve(handle, toolName).Tool.CallAsync(arguments, null, null, signal),
             usedVersion: () => handle.Version,
             reconnect: version => handle.ReconnectIfVersionAsync(version, signal),
             signal: signal,
             protocolVersion: handle.NegotiatedProtocolVersion);
+    }
 
     internal static async ValueTask<T> CallWithReconnectAsync<T>(
         Func<ValueTask<T>> invoke,
@@ -76,7 +82,8 @@ public static class McpToolBridge
         => handle.TryGetTool(toolName, out var tool, out var version) && tool is not null
             ? (tool, version)
             : throw new HarnessException(
-                $"mcp tool \"{toolName}\" is unavailable on server \"{handle.Config.Name}\"",
+                $"mcp tool \"{toolName}\" is unavailable on server \"{handle.Config.Name}\""
+                + $" (server exposes: {string.Join(", ", handle.ToolNames)})",
                 ErrorCode);
 
 
