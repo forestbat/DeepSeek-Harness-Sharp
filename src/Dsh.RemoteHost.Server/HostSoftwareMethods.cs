@@ -10,7 +10,7 @@ namespace Dsh.RemoteHost;
 internal sealed class HostSoftwareMethods(
     IRemoteSoftwareBackend backend,
     Func<HostShareAccessRequest, HostShareAccessGrant> authorize,
-    Func<IHostPush?> pushAccessor,
+    Func<RemoteSoftwareEvent, Task> sendEvent,
     CancellationToken lifetime)
     : ISoftwareRpc, IAsyncDisposable
 {
@@ -117,16 +117,13 @@ internal sealed class HostSoftwareMethods(
     }
 
     private void PushEvent(RemoteSoftwareEvent frame)
-    {
-        if (pushAccessor() is { } push)
-            _ = SendEventAsync(push, frame);
-    }
+        => _ = SendEventAsync(frame);
 
-    private async Task SendEventAsync(IHostPush push, RemoteSoftwareEvent frame)
+    private async Task SendEventAsync(RemoteSoftwareEvent frame)
     {
         try
         {
-            await push.SoftwareEventAsync(frame, lifetime).ConfigureAwait(false);
+            await sendEvent(frame).ConfigureAwait(false);
         }
         catch (Exception error) when (error is OperationCanceledException or IOException or ObjectDisposedException or ConnectionLostException)
         {

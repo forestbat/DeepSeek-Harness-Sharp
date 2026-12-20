@@ -207,7 +207,7 @@ public sealed class RemoteHostServer(
             }
             if (backend.Software is { } software)
             {
-                _software = new HostSoftwareMethods(software, Authorize, () => _push, lifetime);
+                _software = new HostSoftwareMethods(software, Authorize, frame => NotifyAsync(SoftwareProtocol.NotificationEvent, frame), lifetime);
                 targets.Add(new(RpcTargetMetadata.FromShape<ISoftwareRpc>(), _software));
             }
             if (backend.Editor is { } editor)
