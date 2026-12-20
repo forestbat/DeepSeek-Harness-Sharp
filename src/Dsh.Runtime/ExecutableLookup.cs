@@ -87,7 +87,7 @@ public static class ExecutableLookup
         if (windows)
         {
             var exts = WindowsExtensions();
-            if (File.Exists(basePath) && (includeExtensionlessFallback || HasExecutableExtension(basePath, exts)))
+            if (File.Exists(basePath) && HasExecutableExtension(basePath, exts))
                 return basePath;
             foreach (var ext in exts)
             {

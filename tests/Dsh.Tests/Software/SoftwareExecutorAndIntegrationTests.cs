@@ -669,6 +669,16 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
             Assert.DoesNotContain('\uFFFD', decoded);
             Assert.Equal("成功安装", decoded);
         }
+
+        // 5. ExecutableLookup on Windows prefers .cmd shim over extensionless sibling when includeExtensionlessFallback is true.
+        var shimDir = Path.Combine(_root, "win-shim");
+        Directory.CreateDirectory(shimDir);
+        var bareShim = Path.Combine(shimDir, "fixture-cli");
+        var cmdShim = Path.Combine(shimDir, "fixture-cli.cmd");
+        File.WriteAllText(bareShim, "#!/bin/sh\n");
+        File.WriteAllText(cmdShim, "@echo fixture");
+        var winResolved = ExecutableLookup.ResolveFile(bareShim, windows: true, osOverride: "windows", requireExecuteBit: false, includeExtensionlessFallback: true);
+        Assert.Equal(cmdShim, winResolved);
     }
 
     private sealed class CountingScriptedRunner : ISoftwareCommandRunner
