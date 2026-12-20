@@ -26,6 +26,14 @@ public sealed class UserFacingRenderingTests
     }
 
     [Fact]
+    public void StripSystemReminders_KeepsInlineTagMentionedInProse()
+    {
+        const string Text = "说明：注入块以 <system-reminder> 开头，后文仍需保留。";
+
+        Assert.Equal(Text, UserFacingText.StripSystemReminders(Text));
+    }
+
+    [Fact]
     public void StripSystemReminders_KeepsTextWithoutBlocks()
     {
         const string Text = "普通消息 <b>不是注入</b>";

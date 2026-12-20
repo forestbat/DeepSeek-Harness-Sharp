@@ -190,8 +190,8 @@ public sealed class SessionOpenAcceptanceTests
         foreach (var sidecar in Directory.EnumerateFiles(Path.GetDirectoryName(logPath)!, SurfacePattern))
             File.Delete(sidecar);
         var projection = cache.PathFor(MachineSpec.LocalName, source.DirectoryName);
-        if (File.Exists(projection))
-            File.Delete(projection);
+        if (Directory.Exists(projection))
+            Directory.Delete(projection, recursive: true);
     }
 
     /** 打开一次(真实 GUI 路径), 等首帧与可输入都记下来。 */
@@ -199,7 +199,8 @@ public sealed class SessionOpenAcceptanceTests
         GuiTestEnvironment environment, SourceSession source, ProjectionCache cache, CancellationToken cancellationToken)
     {
         var projection = cache.PathFor(MachineSpec.LocalName, source.DirectoryName);
-        var cacheMtime = File.Exists(projection) ? File.GetLastWriteTimeUtc(projection) : (DateTime?)null;
+        var manifest = Path.Combine(projection, "manifest.json");
+        var cacheMtime = File.Exists(manifest) ? File.GetLastWriteTimeUtc(manifest) : (DateTime?)null;
         try
         {
             var chat = await environment.OpenChatAsync(SessionId.Create(source.DirectoryName), cache);
@@ -207,8 +208,8 @@ public sealed class SessionOpenAcceptanceTests
             await GuiTestEnvironment.WaitForAsync(viewModel, () => viewModel.LastOpenCost is { InteractiveMs: >= 0 });
             await Task.Delay(CacheSettleMs, cancellationToken);
             var cost = viewModel.LastOpenCost!.Value;
-            var rewritten = cacheMtime is { } before && File.Exists(projection)
-                && File.GetLastWriteTimeUtc(projection) != before;
+            var rewritten = cacheMtime is { } before && File.Exists(manifest)
+                && File.GetLastWriteTimeUtc(manifest) != before;
             return new Open(cost, chat.HistoryIncomplete is null, rewritten);
         }
         catch (Exception error)

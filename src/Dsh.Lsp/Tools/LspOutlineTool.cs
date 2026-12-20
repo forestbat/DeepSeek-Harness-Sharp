@@ -16,6 +16,7 @@ internal static class LspOutlineTool
 
     private const int DefaultDepth = 0;
     private const int UnlimitedDepth = 0;
+    private const int DefaultLimit = 200;
 
     /** 默认列出的声明形状: 类型与可调用成员; field/property/constant 属于成员细节, 由 kinds 或 verbose 取。 */
     private static readonly HashSet<string> DeclarationKinds = new(StringComparer.Ordinal)
@@ -30,7 +31,8 @@ internal static class LspOutlineTool
             Name = Name,
             Description = "List the declarations of one file, one line each: line range, kind and name. "
                 + "Pass verbose for the full node tree (ranges, selection ranges, details, tags, folding ranges); "
-                + "pass kinds to widen the list beyond types and methods.",
+                + "pass kinds to widen the list beyond types and methods. "
+                + LspToolSupport.CoordinateDescription,
             Parameters = LspToolSupport.Parameters(
                 new JsonObject
                 {
@@ -39,6 +41,8 @@ internal static class LspOutlineTool
                     ["kinds"] = LspToolSupport.StringArrayParameter("Only return these symbol kinds, such as class, method, property."),
                     ["include_trivia"] = LspToolSupport.BooleanParameter("Include comments and other extra nodes from the parser CST."),
                     ["verbose"] = LspToolSupport.BooleanParameter("Return the full node tree instead of the declaration list."),
+                    ["limit"] = LspToolSupport.NumberParameter($"Page size for the declaration list (default {DefaultLimit})."),
+                    ["cursor"] = LspToolSupport.NumberParameter("Offset to continue from, as returned by next."),
                 },
                 "path"),
             Execute = (args, call) => ExecuteAsync(args, call, session),
@@ -47,19 +51,20 @@ internal static class LspOutlineTool
     private static async Task<object?> ExecuteAsync(JsonElement args, LspToolCall call, LspToolSession session)
     {
         var path = call.Resolve(args, "path");
-        // 真实调用命中某语言, 就把该语言的会话预热提到队首。
-        session.Promote(LspToolSession.LanguageOf(path));
         var (workspace, _) = session.Resolve(args, call);
         var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
         var kinds = LspToolSupport.Strings(args, "kinds");
         var depth = LspToolSupport.Int(args, "depth", DefaultDepth);
+        // 服务器还在加载时它还没有符号表: 空清单是状态, 不是"这个文件没有声明"。
+        var pending = workspace.PendingWork(path);
         var metadata = LspToolSupport.Metadata(
             snapshot.Syntax.SourceKind,
-            snapshot.Syntax.IsPartial,
-            snapshot.Syntax.IsPartial ? "the parser could not cover the whole file" : null);
+            pending,
+            snapshot.Syntax.IsPartial && pending is null,
+            pending is null && snapshot.Syntax.IsPartial ? "the parser could not cover the whole file" : null);
         return LspToolSupport.Bool(args, "verbose")
             ? await FullAsync(args, workspace, snapshot, kinds, depth, call, metadata).ConfigureAwait(false)
-            : Compact(snapshot, kinds, depth, metadata);
+            : Compact(args, snapshot, kinds, depth, metadata);
     }
 
     private static async Task<object?> FullAsync(
@@ -86,12 +91,22 @@ internal static class LspOutlineTool
 
     /** 默认视图: 每个声明一行; 被默认过滤掉的种类给出计数, 调用方据此决定用 kinds 还是 verbose。 */
     private static JsonObject Compact(
+        JsonElement args,
         DocumentSnapshot snapshot,
         HashSet<string> kinds,
         int depth,
         JsonObject metadata)
     {
         var (declarations, hidden) = Summarize(snapshot.Syntax.Roots, kinds, depth);
+        var limit = Math.Max(1, LspToolSupport.Int(args, "limit", DefaultLimit));
+        var cursor = Math.Max(0, LspToolSupport.Int(args, "cursor", 0));
+        var (page, more) = LspToolSupport.Page(declarations, limit, cursor);
+        if (more)
+        {
+            metadata["truncated"] = true;
+            metadata["partial"] = true;
+            metadata["missing"] ??= LspToolSupport.TruncatedReason;
+        }
         return new JsonObject
         {
             ["document"] = new JsonObject
@@ -100,7 +115,10 @@ internal static class LspOutlineTool
                 ["version"] = snapshot.Document.Version,
             },
             ["metadata"] = metadata,
-            ["declarations"] = new JsonArray(declarations.Select(line => (JsonNode?)line).ToArray()),
+            ["declarations"] = new JsonArray(page.Select(line => (JsonNode?)line).ToArray()),
+            ["total"] = declarations.Length,
+            ["more"] = more,
+            ["next"] = more ? cursor + page.Count : null,
             ["hidden"] = kinds.Count > 0 || hidden.Count == 0 ? null : Counts(hidden),
         };
     }
@@ -136,10 +154,15 @@ internal static class LspOutlineTool
         }
     }
 
+    /** 行号与入参同一套 1-based 基准: 这一行写完就能直接拿去调 references 或 symbol。 */
     private static string Line(SyntaxNode node)
-        => node.Range.Start.Line == node.Range.End.Line
-            ? $"L{node.Range.Start.Line} {node.Kind} {node.Name}"
-            : $"L{node.Range.Start.Line}-{node.Range.End.Line} {node.Kind} {node.Name}";
+    {
+        var start = node.Range.Start.Line + 1;
+        var end = node.Range.End.Line + 1;
+        return start == end
+            ? $"L{start} {node.Kind} {node.Name}"
+            : $"L{start}-{end} {node.Kind} {node.Name}";
+    }
 
     private static JsonObject Counts(Dictionary<string, int> counts)
         => new(counts.Select(pair => KeyValuePair.Create(pair.Key, (JsonNode?)pair.Value)));
@@ -178,13 +201,14 @@ internal static class LspOutlineTool
                 : null,
         };
 
+    /** 折叠区间按入参的 1-based 基准输出, 与节点 range 同一套坐标; 没给列号的就保持缺省。 */
     private static JsonArray FoldingRanges(IReadOnlyList<FoldingRange> ranges)
         => new(ranges.Select(range => (JsonNode?)new JsonObject
         {
-            ["startLine"] = range.StartLine,
-            ["startCharacter"] = range.StartCharacter,
-            ["endLine"] = range.EndLine,
-            ["endCharacter"] = range.EndCharacter,
+            ["startLine"] = range.StartLine + 1,
+            ["startCharacter"] = range.StartCharacter + 1,
+            ["endLine"] = range.EndLine + 1,
+            ["endCharacter"] = range.EndCharacter + 1,
             ["kind"] = range.Kind,
         }).ToArray());
 

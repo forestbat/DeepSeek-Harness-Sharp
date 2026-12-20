@@ -20,30 +20,34 @@ public sealed class TypeScriptLanguageTools(
 {
     public LanguageInfoProfile Profile => profile;
 
+    private const string Coordinates = LspToolSupport.CoordinateDescription;
+
     public IReadOnlyList<LspTool> CreateTools() =>
     [
         Tool("type_members",
-            $"List the members of the {languageId} type at one position: property, method, getter/setter, optionality and each member's type.",
-            ["path", "line", "character"],
+            $"List the members of the {languageId} type at one position: property, method, getter/setter, optionality and each member's type. "
+                + "Pass depth>1 to expand member types; the default lists this type's own members and renders member types by name. " + Coordinates,
+            ["path", "line"],
             MembersAsync,
             "type members"),
         Tool("signatures",
-            $"List the call signatures of the {languageId} symbol at one position with parameter and return types.",
-            ["path", "line", "character"],
+            $"List the call signatures of the {languageId} symbol at one position with parameter and return types. " + Coordinates,
+            ["path", "line"],
             SignaturesAsync,
             "call signatures"),
         Tool("narrowing",
-            $"Report the declared type of the {languageId} symbol at one position next to the type control-flow analysis narrows it to there.",
-            ["path", "line", "character"],
+            $"Report the declared type of the {languageId} symbol at one position next to the type control-flow analysis narrows it to there. " + Coordinates,
+            ["path", "line"],
             NarrowingAsync,
             "flow narrowing"),
         Tool("flow",
-            $"Return the control-flow graph for the {languageId} function enclosing a position: blocks, branches, loops, returns, exceptions and def-use.",
-            ["path", "line", "character", "end_line", "end_character"],
+            $"Return the control-flow graph for the {languageId} function enclosing a position: blocks, branches, loops, returns, exceptions and def-use. " + Coordinates,
+            ["path", "line", "end_line", "end_character"],
             FlowAsync,
             "control flow"),
         Tool("project",
-            $"Report the {languageId} project model for a file: tsconfig path, compiler options, files and project references.",
+            $"Report the {languageId} project model for a file: tsconfig path, compiler options, project file count and project references. "
+                + "Pass detail=true to list every project file.",
             ["path"],
             ProjectAsync,
             "project model"),
@@ -63,8 +67,15 @@ public sealed class TypeScriptLanguageTools(
         };
         if (parameters.Contains("line"))
             properties["line"] = LspToolSupport.LineParameter();
-        if (parameters.Contains("character"))
-            properties["character"] = LspToolSupport.CharacterParameter();
+        properties["character"] = LspToolSupport.CharacterParameter();
+        if (name == "type_members")
+        {
+            properties["depth"] = LspToolSupport.NumberParameter("How many member levels to expand (default 1): 1 lists this type's own members and renders member types by name only.");
+            properties["limit"] = LspToolSupport.NumberParameter($"Page size (default {LspToolSupport.DefaultPageLimit}).");
+            properties["cursor"] = LspToolSupport.CursorParameter();
+        }
+        if (name == "project")
+            properties["detail"] = LspToolSupport.BooleanParameter("List every project file; false reports only the count.");
         if (parameters.Contains("end_line"))
             properties["end_line"] = LspToolSupport.LineParameter("1-based last line of the range.");
         if (parameters.Contains("end_character"))
@@ -80,26 +91,42 @@ public sealed class TypeScriptLanguageTools(
 
     private async Task<object?> MembersAsync(JsonElement args, LspToolCall call)
     {
-        var (expression, metadata) = await ResolveAsync(args, call, "type").ConfigureAwait(false);
-        return new JsonObject
+        var depth = Math.Max(1, LspToolSupport.Int(args, "depth", 1));
+        var (expression, error, metadata) = await ResolveAsync(args, call, "type", depth).ConfigureAwait(false);
+        var members = expression?.Members;
+        // 坐标上本来就没有类型时, 空成员表说的是"这个位置没有类型", 与"这个类型没有成员"不是一回事。
+        if (expression is not null)
+        {
+            metadata = WithMissing(metadata, members is null
+                ? error ?? "no type at this position: pass a position on a type name"
+                : members.Count == 0 ? "the type at this position declares no members" : null);
+        }
+        var response = new JsonObject
         {
             ["languageId"] = languageId,
             ["metadata"] = metadata,
-            ["type"] = expression is null ? null : LspTypeRenderer.Expression(expression),
-            ["members"] = expression?.Members is { Count: > 0 } members
-                ? new JsonArray(members.Select(member => (JsonNode?)new JsonObject
-                {
-                    ["name"] = member.Name,
-                    ["kind"] = member.Kind,
-                    ["type"] = member.Type is { } type ? LspTypeRenderer.Expression(type) : null,
-                }).ToArray())
-                : null,
+            // 成员单独列在 members 里: type 只给类型摘要, 不再把同一张表塞两遍。
+            ["type"] = expression is null ? null : LspTypeRenderer.Expression(expression with { Members = null }),
         };
+        LspToolSupport.AddPage(
+            response,
+            metadata,
+            args,
+            "members",
+            members ?? [],
+            member => new JsonObject
+            {
+                ["name"] = member.Name,
+                ["kind"] = member.Kind,
+                ["type"] = member.Type is { } type ? LspTypeRenderer.Expression(type) : null,
+            },
+            LspToolSupport.DefaultPageLimit);
+        return response;
     }
 
     private async Task<object?> SignaturesAsync(JsonElement args, LspToolCall call)
     {
-        var (expression, metadata) = await ResolveAsync(args, call, "type").ConfigureAwait(false);
+        var (expression, _, metadata) = await ResolveAsync(args, call, "type").ConfigureAwait(false);
         return new JsonObject
         {
             ["languageId"] = languageId,
@@ -158,6 +185,11 @@ public sealed class TypeScriptLanguageTools(
         if (result is null)
             return Unavailable(analyzer.LastError);
         var options = LspJson.Property(result.Value, "compilerOptions");
+        var detail = LspToolSupport.Bool(args, "detail");
+        var files = LspJson.Items(LspJson.Property(result.Value, "files"))
+            .Where(file => file.ValueKind == JsonValueKind.String)
+            .Select(file => file.GetString()!)
+            .ToArray();
         return new JsonObject
         {
             ["languageId"] = languageId,
@@ -166,10 +198,8 @@ public sealed class TypeScriptLanguageTools(
             {
                 ["path"] = LspJson.String(result.Value, "path"),
                 ["compilerOptions"] = options is null ? null : JsonNode.Parse(options.Value.GetRawText()),
-                ["files"] = new JsonArray(LspJson.Items(LspJson.Property(result.Value, "files"))
-                    .Where(file => file.ValueKind == JsonValueKind.String)
-                    .Select(file => (JsonNode?)file.GetString())
-                    .ToArray()),
+                ["fileCount"] = files.Length,
+                ["files"] = detail ? new JsonArray(files.Select(file => (JsonNode?)file).ToArray()) : null,
                 ["projectReferences"] = new JsonArray(LspJson.Items(LspJson.Property(result.Value, "projectReferences"))
                     .Where(reference => reference.ValueKind == JsonValueKind.String)
                     .Select(reference => (JsonNode?)reference.GetString())
@@ -178,22 +208,29 @@ public sealed class TypeScriptLanguageTools(
         };
     }
 
-    private async Task<(TypeExpression? Expression, JsonObject Metadata)> ResolveAsync(
+    /** 失败原因单独带出来: 空结果要说清是"位置不对"还是"这个类型真的没有成员"。 */
+    private async Task<(TypeExpression? Expression, string? Error, JsonObject Metadata)> ResolveAsync(
         JsonElement args,
         LspToolCall call,
-        string kind)
+        string kind,
+        int depth = 0)
     {
         var (document, range) = await LocateAsync(args, call).ConfigureAwait(false);
         var path = TypeScriptSemantics.PathOf(document);
         if (path is null)
-            return (null, LspToolSupport.Metadata(analyzer.Name, true, "the document is not on disk"));
+            return (null, "the document is not on disk", LspToolSupport.Metadata(analyzer.Name, true, "the document is not on disk"));
         var (line, character) = (range.Start.Line, range.Start.Character);
-        var result = await analyzer.InvokeAsync(kind, path, line, character, call.Signal).ConfigureAwait(false);
+        var result = await analyzer.InvokeAsync(kind, path, line, character, call.Signal, depth).ConfigureAwait(false);
         var expression = result is null ? null : TypeScriptSemantics.Type(result.Value);
-        return (expression, LspToolSupport.Metadata(
-            analyzer.Name,
-            expression is null,
-            expression is null ? analyzer.LastError ?? "no compiler type for this position" : null));
+        var error = expression is null ? analyzer.LastError ?? "no compiler type for this position" : null;
+        return (expression, error, LspToolSupport.Metadata(analyzer.Name, expression is null, error));
+    }
+
+    /** 已经算出的失败原因优先: 那才是"为什么这里是空的"。 */
+    private static JsonObject WithMissing(JsonObject metadata, string? missing)
+    {
+        metadata["missing"] = missing;
+        return metadata;
     }
 
     private JsonObject Unavailable(string? reason)

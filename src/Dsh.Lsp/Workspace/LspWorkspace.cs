@@ -25,15 +25,28 @@ public sealed class LspWorkspace : IAsyncDisposable
     private readonly IReferenceProvider? _referenceProvider;
     private readonly IDeclarationProvider? _declarationProvider;
     private readonly IZoneProvider _zoneProvider;
-    private readonly ConcurrentDictionary<string, Lazy<Task<LspClientSession>>> _sessions = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, SessionSlot> _sessions = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DocumentSnapshot> _snapshots = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, LayerCache> _layers = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Lazy<Task<IReadOnlyList<SymbolEdge>>>> _symbolReferences = new(StringComparer.Ordinal);
+    private readonly LspLimits _limits;
+    private long _sessionClock;
     private int _disposed;
 
-    /** 等服务器把进行中的工作做完: 上限只防卡死, 轮询间隔只为早一点返回。 */
+    /** 等服务器把进行中的工作做完: 上限只防卡死。 */
     private static readonly TimeSpan IdleWaitBudget = TimeSpan.FromSeconds(20);
-    private static readonly TimeSpan IdlePollInterval = TimeSpan.FromMilliseconds(100);
+
+    /** 一条语言会话及其最近使用次序: 容量超限时按它挑最久未用的一份。 */
+    private sealed class SessionSlot(Lazy<Task<LspClientSession>> lazy)
+    {
+        private long _lastUsed;
+
+        public Lazy<Task<LspClientSession>> Lazy { get; } = lazy;
+
+        public long LastUsed => Interlocked.Read(ref _lastUsed);
+
+        public void Touch(long tick) => Interlocked.Exchange(ref _lastUsed, tick);
+    }
 
     public LspWorkspace(
         string rootPath,
@@ -44,7 +57,8 @@ public sealed class LspWorkspace : IAsyncDisposable
         IFlowProvider? flowProvider = null,
         IDeclarationProvider? declarationProvider = null,
         IReferenceProvider? referenceProvider = null,
-        IZoneProvider? zoneProvider = null)
+        IZoneProvider? zoneProvider = null,
+        LspLimits? limits = null)
     {
         _rootPath = Path.GetFullPath(rootPath);
         _options = options ?? new LspClientOptions(_rootPath);
@@ -55,6 +69,7 @@ public sealed class LspWorkspace : IAsyncDisposable
         _declarationProvider = declarationProvider;
         _referenceProvider = referenceProvider;
         _zoneProvider = zoneProvider ?? new LanguageZoneProvider();
+        _limits = limits ?? new LspLimits();
         Index = new WorkspaceIndex(_rootPath);
     }
 
@@ -939,9 +954,9 @@ public sealed class LspWorkspace : IAsyncDisposable
     {
         var profile = LanguageCatalog.FindByLanguageId(languageId)
             ?? throw new NotSupportedException($"no language profile for '{languageId}'");
-        if (_sessions.TryRemove(profile.Id, out var existing) && existing.IsValueCreated)
+        if (_sessions.TryRemove(profile.Id, out var existing) && existing.Lazy.IsValueCreated)
         {
-            var session = await existing.Value.ConfigureAwait(false);
+            var session = await existing.Lazy.Value.ConfigureAwait(false);
             await session.DisposeAsync().ConfigureAwait(false);
         }
 
@@ -1006,20 +1021,66 @@ public sealed class LspWorkspace : IAsyncDisposable
         LanguageServerProfile profile,
         CancellationToken cancellationToken = default)
     {
-        var lazy = _sessions.GetOrAdd(
+        var tick = Interlocked.Increment(ref _sessionClock);
+        var slot = _sessions.GetOrAdd(
             profile.Id,
-            _ => new Lazy<Task<LspClientSession>>(
+            _ => new SessionSlot(new Lazy<Task<LspClientSession>>(
                 () => LspClientFactory.StartAsync(profile, _options, cancellationToken),
-                LazyThreadSafetyMode.ExecutionAndPublication));
+                LazyThreadSafetyMode.ExecutionAndPublication)));
+        slot.Touch(tick);
+        LspClientSession session;
         try
         {
-            return await lazy.Value.ConfigureAwait(false);
+            session = await slot.Lazy.Value.ConfigureAwait(false);
         }
         catch
         {
             _sessions.TryRemove(profile.Id, out _);
             throw;
         }
+
+        // 一个工作区里的语言会话也有容量上限: 多语言项目同时查多门语言时按最久未用淘汰, 不按空闲时间。
+        EvictSessionsOverCapacity(profile.Id);
+        return session;
+    }
+
+    private void EvictSessionsOverCapacity(string currentProfileId)
+    {
+        var capacity = Math.Max(1, _limits.MaxLiveSessions);
+        if (_sessions.Count <= capacity)
+            return;
+        foreach (var (id, slot) in _sessions.OrderBy(pair => pair.Value.LastUsed))
+        {
+            if (_sessions.Count <= capacity)
+                break;
+            if (string.Equals(id, currentProfileId, StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (_sessions.TryRemove(id, out var removed))
+                CloseSession(removed);
+        }
+    }
+
+    /** 被淘汰会话留下的快照/分层缓存一并清掉: 换新会话后旧结果会过期, 也顺手收回内存。 */
+    private void CloseSession(SessionSlot slot)
+    {
+        if (slot.Lazy.IsValueCreated)
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await (await slot.Lazy.Value.ConfigureAwait(false)).DisposeAsync().ConfigureAwait(false);
+                }
+                catch (Exception error)
+                {
+                    _ = error;
+                }
+            });
+        }
+
+        _snapshots.Clear();
+        _layers.Clear();
+        _symbolReferences.Clear();
     }
 
     public async Task<bool> SupportsAsync(
@@ -1071,25 +1132,72 @@ public sealed class LspWorkspace : IAsyncDisposable
     public string? PendingWorkFor(string languageId)
         => LanguageCatalog.FindByLanguageId(languageId) is { } profile ? PendingWorkOf(profile.Id) : null;
 
+    /** 进度文本里点名"正在加载 N 个项目"时的 N; 没有这类说明时为 null。 */
+    public int? PendingProjects(string path)
+        => LanguageCatalog.FindByPath(Path.GetFullPath(path)) is { } profile ? PendingProjectsOf(profile.Id) : null;
+
+    public int? PendingProjectsFor(string languageId)
+        => LanguageCatalog.FindByLanguageId(languageId) is { } profile ? PendingProjectsOf(profile.Id) : null;
+
+    private int? PendingProjectsOf(string profileId)
+        => ProgressOf(profileId)?.PendingProjects;
+
     private string? PendingWorkOf(string profileId)
+        => ProgressOf(profileId) is { IsWorking: true } progress ? progress.Detail : null;
+
+    private LspProgressTracker? ProgressOf(string profileId)
     {
-        if (!_sessions.TryGetValue(profileId, out var lazy)
-            || !lazy.IsValueCreated
-            || !lazy.Value.IsCompletedSuccessfully)
+        if (!_sessions.TryGetValue(profileId, out var slot)
+            || !slot.Lazy.IsValueCreated
+            || !slot.Lazy.Value.IsCompletedSuccessfully)
             return null;
-        var progress = lazy.Value.Result.Progress;
-        return progress.IsWorking ? progress.Detail : null;
+        return slot.Lazy.Value.Result.Progress;
+    }
+
+    /**
+     * 调用方给了等待预算时, 等服务器把手上的活干完再回答。
+     *
+     * 预算由调用方按自己的耐心给; 等不到就照实说还在加载, 不把"还在加载"说成"没有结果"。
+     */
+    public async Task WaitForPendingAsync(string path, TimeSpan budget, CancellationToken cancellationToken = default)
+    {
+        if (budget <= TimeSpan.Zero)
+            return;
+        if (LanguageCatalog.FindByPath(Path.GetFullPath(path)) is not { } profile)
+            return;
+        if (!_sessions.TryGetValue(profile.Id, out var slot) || !slot.Lazy.IsValueCreated || !slot.Lazy.Value.IsCompletedSuccessfully)
+            return;
+        await WaitWhileWorkingAsync(slot.Lazy.Value.Result, budget, cancellationToken).ConfigureAwait(false);
+    }
+
+    /**
+     * 缓存按文档版本失效, 而服务器加载完成后诊断结果会变: 需要重新取一次快照时用这个。
+     */
+    public Task<DocumentSnapshot> RefreshSnapshotAsync(string path, CancellationToken cancellationToken = default)
+    {
+        var uri = LspDocumentUri.FromPath(Path.GetFullPath(path));
+        _snapshots.TryRemove(uri, out _);
+        ClearReferenceCache(uri);
+        return GetSnapshotAsync(path, null, cancellationToken);
     }
 
     /**
      * 服务器还在算的时候等它, 而不是把"还在加载"当成结果返回。
      * 上限只用于防服务器卡死, 不参与性能调参。
      */
-    private static async Task WaitWhileWorkingAsync(LspClientSession session, CancellationToken cancellationToken)
+    private static Task WaitWhileWorkingAsync(LspClientSession session, CancellationToken cancellationToken)
+        => WaitWhileWorkingAsync(session, IdleWaitBudget, cancellationToken);
+
+    private static async Task WaitWhileWorkingAsync(LspClientSession session, TimeSpan budget, CancellationToken cancellationToken)
     {
-        var deadline = Environment.TickCount64 + (long)IdleWaitBudget.TotalMilliseconds;
-        while (session.Progress.IsWorking && Environment.TickCount64 < deadline)
-            await Task.Delay(IdlePollInterval, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await session.Progress.WaitForIdleAsync(cancellationToken).WaitAsync(budget, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            // 预算到了就照实说还在加载, 由调用方把 pending 报出去。
+        }
     }
 
     public async Task OpenFileAsync(string path, CancellationToken cancellationToken = default)
@@ -1105,9 +1213,9 @@ public sealed class LspWorkspace : IAsyncDisposable
     {
         var fullPath = Path.GetFullPath(path);
         var profile = LanguageCatalog.FindByPath(fullPath);
-        if (profile is null || !_sessions.TryGetValue(profile.Id, out var lazy) || !lazy.IsValueCreated)
+        if (profile is null || !_sessions.TryGetValue(profile.Id, out var slot) || !slot.Lazy.IsValueCreated)
             return;
-        var session = await lazy.Value.ConfigureAwait(false);
+        var session = await slot.Lazy.Value.ConfigureAwait(false);
         await session.CloseAsync(LspDocumentUri.FromPath(fullPath), cancellationToken).ConfigureAwait(false);
         _snapshots.TryRemove(LspDocumentUri.FromPath(fullPath), out _);
         ClearReferenceCache(LspDocumentUri.FromPath(fullPath));
@@ -1135,9 +1243,9 @@ public sealed class LspWorkspace : IAsyncDisposable
 
         await ReanalyzeUrisAsync(affected, cancellationToken).ConfigureAwait(false);
         var profile = LanguageCatalog.FindByPath(fullPath);
-        if (profile is null || !_sessions.TryGetValue(profile.Id, out var lazy) || !lazy.IsValueCreated)
+        if (profile is null || !_sessions.TryGetValue(profile.Id, out var slot) || !slot.Lazy.IsValueCreated)
             return;
-        var session = await lazy.Value.ConfigureAwait(false);
+        var session = await slot.Lazy.Value.ConfigureAwait(false);
         await session.DidChangeWatchedFilesAsync(
             [new LspFileEvent(uri, type)],
             cancellationToken).ConfigureAwait(false);
@@ -1176,11 +1284,11 @@ public sealed class LspWorkspace : IAsyncDisposable
         string uri,
         CancellationToken cancellationToken)
     {
-        foreach (var lazy in _sessions.Values)
+        foreach (var slot in _sessions.Values)
         {
-            if (!lazy.IsValueCreated)
+            if (!slot.Lazy.IsValueCreated)
                 continue;
-            var session = await lazy.Value.WaitAsync(cancellationToken).ConfigureAwait(false);
+            var session = await slot.Lazy.Value.WaitAsync(cancellationToken).ConfigureAwait(false);
             if (session.Documents.TryGet(uri, out var document) && document is not null)
                 return (session, document);
         }
@@ -1218,13 +1326,13 @@ public sealed class LspWorkspace : IAsyncDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
-        foreach (var lazy in _sessions.Values)
+        foreach (var slot in _sessions.Values)
         {
-            if (!lazy.IsValueCreated)
+            if (!slot.Lazy.IsValueCreated)
                 continue;
             try
             {
-                var session = await lazy.Value.ConfigureAwait(false);
+                var session = await slot.Lazy.Value.ConfigureAwait(false);
                 await session.DisposeAsync().ConfigureAwait(false);
             }
             catch (Exception error)

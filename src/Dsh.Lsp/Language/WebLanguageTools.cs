@@ -34,7 +34,6 @@ public sealed class HtmlLanguageTools : ILanguageToolProvider
                 new JsonObject
                 {
                     ["path"] = LspToolSupport.PathParameter(),
-                    ["root"] = LspToolSupport.RootParameter(),
                     ["depth"] = LspToolSupport.NumberParameter("Maximum element depth to return."),
                 },
                 "path"),
@@ -128,7 +127,6 @@ public sealed class CssLanguageTools : ILanguageToolProvider
                 new JsonObject
                 {
                     ["path"] = LspToolSupport.PathParameter(),
-                    ["root"] = LspToolSupport.RootParameter(),
                 },
                 "path"),
             Execute = ExecuteAsync,

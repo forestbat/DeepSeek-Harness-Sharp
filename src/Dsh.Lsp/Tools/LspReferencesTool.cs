@@ -1,12 +1,18 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Dsh.Lsp.Client;
 using Dsh.Lsp.Model;
 using Dsh.Lsp.Protocol;
 using Dsh.Lsp.Workspace;
 
 namespace Dsh.Lsp.Tools;
 
-/** T7 (I2/I9): 引用位置、引用种类与所属成员, 带分页。 */
+/**
+ * T7 (I2/I9): 引用位置、引用种类与所属成员, 带分页。
+ *
+ * 空结果必须能区分"这个符号确实没有引用"与"这个坐标上根本没有符号":
+ * 后者报错, 前者才返回 total: 0。
+ */
 internal static class LspReferencesTool
 {
     public const string Name = "references";
@@ -17,7 +23,10 @@ internal static class LspReferencesTool
         => new()
         {
             Name = Name,
-            Description = "Return every reference to the symbol at one position with its reference kind and containing member, pageable through limit and cursor.",
+            Description = "Return every reference to the symbol at one position with its reference kind and containing member, pageable through limit and cursor. "
+                + LspToolSupport.CoordinateDescription
+                + " A position that names no symbol is an error, never total 0. "
+                + "This answers identifier references only: a string key such as a config name is not a symbol, so find its uses with a text search.",
             Parameters = LspToolSupport.Parameters(
                 new JsonObject
                 {
@@ -29,15 +38,17 @@ internal static class LspReferencesTool
                     ["limit"] = LspToolSupport.NumberParameter($"Page size (default {DefaultLimit})."),
                     ["cursor"] = LspToolSupport.NumberParameter("Offset to continue from, as returned by next."),
                 },
-                "path"),
+                "path",
+                "line"),
             Execute = (args, call) => ExecuteAsync(args, call, session),
         };
 
     private static async Task<object?> ExecuteAsync(JsonElement args, LspToolCall call, LspToolSession session)
     {
         var path = call.Resolve(args, "path");
+        var reference = LspToolSupport.ReadDocumentAsync(path, call, LspToolSession.LanguageOf(path));
+        var position = LspToolSupport.Anchor(args, await reference.ConfigureAwait(false));
         var (workspace, _) = session.Resolve(args, call);
-        var position = LspToolSupport.Position(args);
         var snapshot = await workspace.GetSnapshotAsync(path, null, call.Signal).ConfigureAwait(false);
         var includeDeclaration = LspToolSupport.Bool(args, "include_declaration", true);
         var documentOnly = string.Equals(LspJson.String(args, "scope"), "document", StringComparison.OrdinalIgnoreCase);
@@ -56,20 +67,33 @@ internal static class LspReferencesTool
         }
         catch (Exception error) when (error is LspResponseException or LspRequestTimeoutException or IOException)
         {
-            // 服务器声明了 references 却对这一点答不出 (gopls 对非标识符位置如此), 如实报没有引用。
+            // 服务器声明了 references 却对这一点答不出 (gopls 对非标识符位置如此), 如实记下失败原因。
             failure = error.Message;
             locations = [];
         }
+
         var limit = Math.Max(1, LspToolSupport.Int(args, "limit", DefaultLimit));
         var cursor = Math.Max(0, LspToolSupport.Int(args, "cursor", 0));
+        // 声明本身必定在这份结果里 (workspace 的 includeDeclaration 与 document 的高亮都是如此):
+        // 空结果只可能是"这个坐标上没有符号", 不是"这个符号没有引用"。
+        if ((documentOnly || includeDeclaration) && locations.Length == 0 && pending is null && failure is null)
+        {
+            throw new ArgumentException(
+                $"{Name}: no symbol is visible at line {position.Line + 1} character {position.Character + 1} "
+                + $"(\"{LspToolSupport.LineText(snapshot.Document, position.Line).Trim()}\"), so nothing can be said about its references. "
+                + "Pass the 1-based column inside the identifier.");
+        }
+
         var (page, more) = LspToolSupport.Page(locations, limit, cursor);
         return new JsonObject
         {
             ["document"] = LspOutlineTool.Document(snapshot),
+            ["position"] = LspToolSupport.Position(position),
             ["metadata"] = LspToolSupport.Metadata(
                 documentOnly ? "lsp:documentHighlight" : "lsp:references",
-                pending is not null || more || failure is not null,
-                pending ?? failure ?? (more ? "result paginated by limit" : null)),
+                pending,
+                more,
+                failure),
             ["scope"] = documentOnly ? "document" : "workspace",
             ["derived"] = documentOnly ? LspToolSupport.Derived("evidence") : null,
             ["references"] = new JsonArray(page.Select((location, index) => (JsonNode?)new JsonObject

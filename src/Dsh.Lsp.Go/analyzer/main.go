@@ -28,6 +28,7 @@ type request struct {
 	File      string `json:"file"`
 	Line      int    `json:"line"`
 	Character int    `json:"character"`
+	Depth     int    `json:"depth"`
 }
 
 type position struct {
@@ -168,7 +169,7 @@ func run(req request) (any, error) {
 	}
 	switch req.Kind {
 	case "type":
-		return describeAt(loaded, file, req.Line, req.Character)
+		return describeAt(loaded, file, req.Line, req.Character, req.Depth)
 	case "declarations":
 		return declarationsOf(loaded, file)
 	case "references":
@@ -260,7 +261,7 @@ func (l *loaded) enclosing(line, column int) ([]ast.Node, error) {
 	}
 	path, _ := astutil.PathEnclosingInterval(l.file, pos, pos)
 	if len(path) == 0 {
-		return nil, fmt.Errorf("nothing at %d:%d", line, column)
+		return nil, fmt.Errorf("nothing at line %d character %d", line+1, column+1)
 	}
 	return path, nil
 }
@@ -295,7 +296,7 @@ func nodeOf(expression ast.Expr) *ast.Ident {
 	return nil
 }
 
-func describeAt(l *loaded, file string, line, column int) (any, error) {
+func describeAt(l *loaded, file string, line, column, depth int) (any, error) {
 	path, err := l.enclosing(line, column)
 	if err != nil {
 		return nil, err
@@ -321,14 +322,20 @@ func describeAt(l *loaded, file string, line, column int) (any, error) {
 		}
 	}
 	if target == nil {
-		return nil, fmt.Errorf("no type at %d:%d", line, column)
+		return nil, fmt.Errorf("no type at line %d character %d", line+1, column+1)
 	}
-	described := describe(types.RelativeTo(l.pkg.Types), target, declared)
+	if depth <= 0 {
+		depth = defaultMemberDepth
+	}
+	described := describe(types.RelativeTo(l.pkg.Types), target, declared, depth, map[types.Type]bool{})
 	described.Converts = conversions(target)
 	return described, nil
 }
 
-func describe(qualifier types.Qualifier, target types.Type, declared bool) *shape {
+// defaultMemberDepth: 1 lists the type's own members and renders member types by name only.
+const defaultMemberDepth = 1
+
+func describe(qualifier types.Qualifier, target types.Type, declared bool, depth int, visiting map[types.Type]bool) *shape {
 	display := types.TypeString(target, qualifier)
 	described := &shape{
 		Display:  display,
@@ -338,43 +345,57 @@ func describe(qualifier types.Qualifier, target types.Type, declared bool) *shap
 		Declared: declared,
 		Inferred: !declared,
 	}
-	switch typed := types.Unalias(target).(type) {
+	// visiting is the current expansion path: a self-referential type (Node -> *Node)
+	// would otherwise recurse until the Go runtime's stack guard kills the process.
+	key := types.Unalias(target)
+	if visiting[key] {
+		return described
+	}
+	visiting[key] = true
+	defer delete(visiting, key)
+	switch typed := key.(type) {
 	case *types.Basic:
 		described.Kind = "Primitive"
 		described.Name = typed.Name()
 		return described
 	case *types.Pointer:
 		described.Kind = "Pointer"
-		described.Element = describe(qualifier, typed.Elem(), declared)
+		described.Element = describe(qualifier, typed.Elem(), declared, depth, visiting)
 		return described
 	case *types.Slice:
 		described.Kind = "Array"
-		described.Element = describe(qualifier, typed.Elem(), declared)
+		described.Element = describe(qualifier, typed.Elem(), declared, depth, visiting)
 		return described
 	case *types.Array:
 		described.Kind = "Array"
-		described.Element = describe(qualifier, typed.Elem(), declared)
+		described.Element = describe(qualifier, typed.Elem(), declared, depth, visiting)
 		return described
 	case *types.Chan:
 		described.Kind = "Named"
-		described.Element = describe(qualifier, typed.Elem(), declared)
+		described.Element = describe(qualifier, typed.Elem(), declared, depth, visiting)
 		return described
 	case *types.Map:
 		described.Kind = "Named"
-		described.Arguments = []shape{*describe(qualifier, typed.Key(), declared), *describe(qualifier, typed.Elem(), declared)}
+		described.Arguments = []shape{
+			*describe(qualifier, typed.Key(), declared, depth, visiting),
+			*describe(qualifier, typed.Elem(), declared, depth, visiting),
+		}
 		return described
 	case *types.Signature:
 		described.Kind = "Function"
+		if depth <= 0 {
+			return described
+		}
 		for index := 0; index < typed.Params().Len(); index++ {
-			described.Parameters = append(described.Parameters, *describe(qualifier, typed.Params().At(index).Type(), true))
+			described.Parameters = append(described.Parameters, *describe(qualifier, typed.Params().At(index).Type(), true, depth, visiting))
 		}
 		results := typed.Results()
 		if results.Len() == 1 {
-			described.ReturnType = describe(qualifier, results.At(0).Type(), false)
+			described.ReturnType = describe(qualifier, results.At(0).Type(), false, depth, visiting)
 		} else if results.Len() > 1 {
 			described.Kind = "Tuple"
 			for index := 0; index < results.Len(); index++ {
-				described.Elements = append(described.Elements, *describe(qualifier, results.At(index).Type(), false))
+				described.Elements = append(described.Elements, *describe(qualifier, results.At(index).Type(), false, depth, visiting))
 			}
 		}
 		return described
@@ -382,16 +403,22 @@ func describe(qualifier types.Qualifier, target types.Type, declared bool) *shap
 		if arguments := typed.TypeArgs(); arguments != nil && arguments.Len() > 0 {
 			described.Kind = "Generic"
 			for index := 0; index < arguments.Len(); index++ {
-				described.Arguments = append(described.Arguments, *describe(qualifier, arguments.At(index), declared))
+				described.Arguments = append(described.Arguments, *describe(qualifier, arguments.At(index), declared, depth, visiting))
 			}
 		}
-		described.Members = membersOf(qualifier, typed)
+		if depth > 0 {
+			described.Members = membersOf(qualifier, typed, depth-1, visiting)
+		}
 		return described
 	case *types.Struct:
-		described.Members = structMembers(qualifier, typed)
+		if depth > 0 {
+			described.Members = structMembers(qualifier, typed, depth-1, visiting)
+		}
 		return described
 	case *types.Interface:
-		described.Members = interfaceMembers(qualifier, typed)
+		if depth > 0 {
+			described.Members = interfaceMembers(qualifier, typed, depth-1, visiting)
+		}
 		return described
 	case *types.TypeParam:
 		described.Kind = "Named"
@@ -421,44 +448,44 @@ func nullable(target types.Type) bool {
 	return false
 }
 
-func membersOf(qualifier types.Qualifier, named *types.Named) []member {
+func membersOf(qualifier types.Qualifier, named *types.Named, depth int, visiting map[types.Type]bool) []member {
 	if named.TypeArgs() != nil && named.TypeArgs().Len() > 0 {
 		// 泛型实例的成员用实例化后的类型, 否则类型参数不会代入。
 		if instance, ok := named.Underlying().(*types.Struct); ok {
-			return structMembers(qualifier, instance)
+			return structMembers(qualifier, instance, depth, visiting)
 		}
 	}
 	switch underlying := named.Underlying().(type) {
 	case *types.Struct:
-		return structMembers(qualifier, underlying)
+		return structMembers(qualifier, underlying, depth, visiting)
 	case *types.Interface:
-		return interfaceMembers(qualifier, underlying)
+		return interfaceMembers(qualifier, underlying, depth, visiting)
 	}
 	return nil
 }
 
-func structMembers(qualifier types.Qualifier, structure *types.Struct) []member {
+func structMembers(qualifier types.Qualifier, structure *types.Struct, depth int, visiting map[types.Type]bool) []member {
 	members := make([]member, 0, structure.NumFields())
 	for index := 0; index < structure.NumFields(); index++ {
 		field := structure.Field(index)
 		members = append(members, member{
 			Name:     field.Name(),
 			Kind:     "Field",
-			Type:     describe(qualifier, field.Type(), true),
+			Type:     describe(qualifier, field.Type(), true, depth, visiting),
 			Embedded: field.Embedded(),
 		})
 	}
 	return members
 }
 
-func interfaceMembers(qualifier types.Qualifier, iface *types.Interface) []member {
+func interfaceMembers(qualifier types.Qualifier, iface *types.Interface, depth int, visiting map[types.Type]bool) []member {
 	members := make([]member, 0, iface.NumMethods())
 	for index := 0; index < iface.NumMethods(); index++ {
 		method := iface.Method(index)
 		members = append(members, member{
 			Name: method.Name(),
 			Kind: "Method",
-			Type: describe(qualifier, method.Type(), true),
+			Type: describe(qualifier, method.Type(), true, depth, visiting),
 		})
 	}
 	return members

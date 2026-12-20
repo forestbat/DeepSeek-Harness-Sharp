@@ -215,6 +215,10 @@ public static class SessionEventTypes
     /** 回退: 只追加的事件, 表面上把 TargetSeq 之后的内容收掉(见 SessionRevertPayload)。 */
     public const string SessionRevert = SessionRevertPayload.EventType;
 
+    /** 带可检索正文的事件(全文索引只收这三类): 其余事件(尤其流式 chunk)不必解进索引。 */
+    public static bool IsSearchableText(string type)
+        => type is UserMessage or AssistantMessage or ToolResult;
+
     public static readonly IReadOnlySet<string> SurfaceEligible = new HashSet<string>
     {
         UserMessage, SystemMessage, AssistantMessage, ToolResult, SessionRevertPayload.EventType,

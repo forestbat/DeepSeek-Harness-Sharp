@@ -26,6 +26,7 @@ public sealed record SidecarLaunch(
 public sealed class AnalyzerSidecar(SidecarLaunch launch, string name)
 {
     private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(30);
+    private const int MaxErrorLines = 2;
 
     public string Name { get; } = name;
 
@@ -90,7 +91,7 @@ public sealed class AnalyzerSidecar(SidecarLaunch launch, string name)
             var error = await stderr.ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(output))
             {
-                LastError = error.Length > 0 ? error.Trim() : $"{Name} returned no output";
+                LastError = error.Length > 0 ? Condense(error) : $"{Name} returned no output";
                 return null;
             }
 
@@ -98,7 +99,9 @@ public sealed class AnalyzerSidecar(SidecarLaunch launch, string name)
             var root = json.RootElement;
             if (!root.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
             {
-                LastError = root.TryGetProperty("error", out var message) ? message.GetString() : $"{Name} failed";
+                LastError = root.TryGetProperty("error", out var message)
+                    ? Condense(message.GetString() ?? $"{Name} failed")
+                    : $"{Name} failed";
                 return null;
             }
 
@@ -111,6 +114,17 @@ public sealed class AnalyzerSidecar(SidecarLaunch launch, string name)
             return null;
         }
     }
+
+    /**
+     * 分析器崩溃时会打印整份运行时或 JS 堆栈: 错误行只留结论, 不把几十 KB 的转储塞进 metadata.missing。
+     */
+    internal static string Condense(string text)
+        => string.Join('\n', text
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(line => !line.StartsWith("at ", StringComparison.Ordinal)
+                && !line.StartsWith("goroutine ", StringComparison.Ordinal)
+                && !line.Contains(" +0x", StringComparison.Ordinal))
+            .Take(MaxErrorLines));
 
     private static void TryKill(Process process)
     {

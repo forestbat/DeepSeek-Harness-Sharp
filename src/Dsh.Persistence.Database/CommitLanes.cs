@@ -16,6 +16,8 @@ internal sealed class CommitBatch
     public required IReadOnlyList<EncodedFrame> Frames { get; init; }
     public required long EventCount { get; init; }
     public long ByteCount { get; init; }
+    /** 本批第一帧在日志字节流里的起点: 提交前那条 `log.frame_bytes`。 */
+    public long StartByte { get; set; }
     /** 会话第一次落库: 同一事务里插入 `log` 行。 */
     public LogRowInit? Init { get; init; }
     internal ManualResetEventSlim Done { get; } = new(false);
@@ -26,7 +28,7 @@ internal sealed class CommitBatch
 public sealed record CommitLaneOptions(int LaneCount, int WindowMilliseconds, long MaxBatchBytes)
 {
     public static CommitLaneOptions Default { get; } = new(
-        LaneCount: Math.Max(1, Math.Min(4, Environment.ProcessorCount / 2)),
+        LaneCount: Math.Max(1, Environment.ProcessorCount),
         WindowMilliseconds: 5,
         MaxBatchBytes: 8L * 1024 * 1024);
 }
@@ -182,13 +184,25 @@ internal sealed class CommitLanes : IDisposable
                         active.Add(batch);
                         continue;
                     }
-                    var current = connection.Scalar(
-                        "SELECT durability_seq FROM log WHERE session_id = ?1 AND writable = 1",
-                        statement => statement.BindText(1, batch.SessionId.Value));
+                    var current = -1L;
+                    var frameBytes = 0L;
+                    connection.Query(
+                        "SELECT durability_seq, frame_bytes FROM log WHERE session_id = ?1 AND writable = 1",
+                        statement => statement.BindText(1, batch.SessionId.Value),
+                        statement =>
+                        {
+                            current = statement.Int(0);
+                            frameBytes = statement.Int(1);
+                        });
                     if (current == batch.FirstSeq)
+                    {
+                        batch.StartByte = frameBytes;
                         active.Add(batch);
+                    }
                     else
+                    {
                         batch.Error = new SessionNumberStaleException(Math.Max(current, 0), batch.FirstSeq);
+                    }
                 }
                 if (active.Count == 0)
                     return;

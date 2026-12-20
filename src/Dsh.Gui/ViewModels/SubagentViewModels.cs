@@ -318,6 +318,8 @@ public sealed class SubagentConversationViewModel : ObservableObject, IDisposabl
     private readonly CancellationTokenSource _lifetime = new();
     private SubagentTranscript _transcript = new();
     private long _renderedSeq;
+    private long _blocksEndSeq;
+    private long _lastTurnEndSeq = -1;
 
     public SubagentConversationViewModel(HostChatSession chat, SubagentDirectory directory, SessionId id)
     {
@@ -338,7 +340,10 @@ public sealed class SubagentConversationViewModel : ObservableObject, IDisposabl
     public async Task ProjectAsync(SubagentHistory history)
     {
         if (history.Cached is { } cached)
+        {
+            _blocksEndSeq = cached.BlocksEndSeq;
             RestoreProjection(cached);
+        }
         var batch = new List<SessionEvent>(ProjectionBatchSize);
         var sliceStart = Environment.TickCount64;
         var projected = 0;
@@ -366,43 +371,72 @@ public sealed class SubagentConversationViewModel : ObservableObject, IDisposabl
             await SaveProjectionAsync();
     }
 
-    /** 投影抓成快照: 只读视图只存消息与渲染游标, 轨迹/统计/交付物它本来就没有。 */
+    /** 只读视图只存消息与渲染游标: 已完成回合按块追加, 活跃尾部与界面状态分开保存。 */
     private async Task SaveProjectionAsync()
     {
         if (_renderedSeq <= 0 || _lifetime.IsCancellationRequested)
             return;
-        var messages = new List<MessageSnapshot>(Messages.Count);
-        foreach (var message in Messages)
+        var latestBoundary = _lastTurnEndSeq >= 0 ? _lastTurnEndSeq + 1 : 0;
+        var blocksEnd = Math.Clamp(Math.Max(_blocksEndSeq, latestBoundary), _blocksEndSeq, _renderedSeq);
+        var block = blocksEnd > _blocksEndSeq ? CaptureBlock(_blocksEndSeq, blocksEnd) : null;
+        var tail = CaptureTail(blocksEnd);
+        var request = new ProjectionSaveRequest
         {
-            messages.Add(new MessageSnapshot
-            {
-                Role = message.Role,
-                Kind = (int)message.Kind,
-                Text = message.Text,
-                Seq = message.Seq,
-                RenderSeq = message.RenderSeq,
-                Time = message.Time,
-                Detail = message.Detail,
-                IsExpanded = message.IsExpanded,
-                IsStreaming = message.IsStreaming,
-                Feedback = (int)message.Feedback,
-                ToolName = message.ToolName,
-                ArgumentText = message.ArgumentText,
-                ResultText = message.ResultText,
-                HasResult = message.HasResult,
-                IsToolError = message.IsToolError,
-                IsDiffExpanded = false,
-                IsSubagentTool = false,
-            });
-        }
-        var snapshot = new ProjectionSnapshot
-        {
-            FormatVersion = ProjectionSnapshot.CurrentFormatVersion,
             NextSeq = _renderedSeq,
             Contiguous = true,
             TotalEvents = _renderedSeq,
             LogLength = 0,
-            RenderedAny = messages.Count > 0,
+            BlocksEndSeq = blocksEnd,
+            NewBlock = block,
+            Tail = tail,
+            UiState = ProjectionCapture.CaptureUiState(Messages),
+        };
+        try
+        {
+            var result = await _directory.SaveProjectionAsync(SessionId, request, _lifetime.Token);
+            _blocksEndSeq = Math.Max(_blocksEndSeq, result.BlocksEndSeq);
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
+        catch (Exception error) when (error is IOException or InvalidOperationException) { }
+    }
+
+    private ProjectionBlock CaptureBlock(long firstSeq, long endSeq)
+    {
+        var diffs = new List<DiffCardSnapshot>();
+        var messages = new List<MessageSnapshot>();
+        foreach (var message in Messages)
+        {
+            var seq = message.Seq ?? message.RenderSeq;
+            if (seq < firstSeq || seq >= endSeq)
+                continue;
+            messages.Add(ProjectionCapture.SnapshotMessage(message, diffs));
+        }
+        return new ProjectionBlock
+        {
+            FirstSeq = firstSeq,
+            EndSeq = endSeq,
+            Messages = messages,
+            Trace = [],
+            Diffs = diffs,
+            Deliverables = [],
+        };
+    }
+
+    private ProjectionTail CaptureTail(long startSeq)
+    {
+        var diffs = new List<DiffCardSnapshot>();
+        var messages = new List<MessageSnapshot>();
+        foreach (var message in Messages)
+        {
+            var seq = message.Seq ?? message.RenderSeq;
+            if (seq < startSeq || seq >= _renderedSeq)
+                continue;
+            messages.Add(ProjectionCapture.SnapshotMessage(message, diffs));
+        }
+        return new ProjectionTail
+        {
+            NextSeq = _renderedSeq,
+            RenderedAny = messages.Count > 0 || Messages.Count > 0,
             IsBusy = false,
             CompactionBusy = false,
             RequestHeader = _transcript.Model is { Length: > 0 } model && model != DefaultAssistantLabel
@@ -414,14 +448,8 @@ public sealed class SubagentConversationViewModel : ObservableObject, IDisposabl
             PendingToolCalls = [],
             Tokens = new TokenStatsSnapshot(0, 0, 0, null, 0, ""),
             Deliverables = [],
-            Diffs = [],
+            Diffs = diffs,
         };
-        try
-        {
-            await _directory.SaveProjectionAsync(SessionId, snapshot, _lifetime.Token);
-        }
-        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
-        catch (Exception error) when (error is IOException or InvalidOperationException) { }
     }
 
     /** 按缓存还原气泡与渲染游标; 还在流的那条接回打开游标, 后续增量继续往里追加。 */
@@ -486,6 +514,8 @@ public sealed class SubagentConversationViewModel : ObservableObject, IDisposabl
         Messages.Clear();
         _transcript = new SubagentTranscript();
         _renderedSeq = 0;
+        _blocksEndSeq = 0;
+        _lastTurnEndSeq = -1;
         await ProjectAsync(history);
     }
 
@@ -498,6 +528,8 @@ public sealed class SubagentConversationViewModel : ObservableObject, IDisposabl
             if (sessionEvent.Seq < _renderedSeq)
                 continue;
             _renderedSeq = sessionEvent.Seq + 1;
+            if (sessionEvent.Type == SessionEventTypes.TurnEnd)
+                _lastTurnEndSeq = sessionEvent.Seq;
             _transcript.Apply(sessionEvent, Messages);
         }
         _transcript.Flush();

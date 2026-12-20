@@ -17,19 +17,21 @@ public sealed class ClangLanguageTools(
 {
     public LanguageInfoProfile Profile => profile;
 
+    private const string Coordinates = LspToolSupport.CoordinateDescription;
+
     public IReadOnlyList<LspTool> CreateTools() =>
     [
         Tool("type_members",
-            $"List the fields and methods the {languageId} record at one position declares, with access level and each member's type.",
-            ["path", "line", "character"],
+            $"List the fields and methods the {languageId} record at one position declares, with access level and each member's type. " + Coordinates,
+            ["path", "line"],
             MembersAsync),
         Tool("types",
-            $"Report the {languageId} type at one position: clang's qualType, the desugared type behind typedefs, and pointer or reference shape.",
-            ["path", "line", "character"],
+            $"Report the {languageId} type at one position: clang's qualType, the desugared type behind typedefs, and pointer or reference shape. " + Coordinates,
+            ["path", "line"],
             TypesAsync),
         Tool("flow",
-            $"Return the statement-level control-flow graph of the {languageId} function enclosing a position, with def-use from the AST.",
-            ["path", "line", "character"],
+            $"Return the statement-level control-flow graph of the {languageId} function enclosing a position, with def-use from the AST. " + Coordinates,
+            ["path", "line"],
             FlowAsync),
         Tool("declarations",
             $"List every {languageId} declaration in a file with its nesting, kind and access level.",
@@ -50,8 +52,12 @@ public sealed class ClangLanguageTools(
         };
         if (parameters.Contains("line"))
             properties["line"] = LspToolSupport.LineParameter();
-        if (parameters.Contains("character"))
-            properties["character"] = LspToolSupport.CharacterParameter();
+        properties["character"] = LspToolSupport.CharacterParameter();
+        if (name == "declarations")
+        {
+            properties["limit"] = LspToolSupport.NumberParameter($"Page size (default {LspToolSupport.DefaultPageLimit}).");
+            properties["cursor"] = LspToolSupport.CursorParameter();
+        }
         return new LspTool
         {
             Name = $"{languageId}_{name}",
@@ -65,20 +71,23 @@ public sealed class ClangLanguageTools(
     {
         var (expression, node) = await ResolveAsync(args, call).ConfigureAwait(false);
         var record = node is null ? null : ClangSemantics.Find(node, candidate => candidate.Children.Count > 0);
-        var members = record is null ? [] : ClangSemantics.Members(record);
+        var members = record is null ? null : ClangSemantics.Members(record);
+        // 坐标上本来就没有 record 时, 空成员表说的是"这个位置不是 record", 与"这个 record 没有成员"不是一回事。
         return new JsonObject
         {
             ["languageId"] = languageId,
-            ["metadata"] = Metadata(members.Count == 0, "the position does not name a record"),
+            ["metadata"] = Metadata(members is null, members is null
+                ? "the position names no record"
+                : members.Count == 0 ? "the record at this position declares no members" : null),
             ["type"] = expression is null ? null : LspTypeRenderer.Expression(expression),
-            ["members"] = members.Count == 0
-                ? null
-                : new JsonArray(members.Select(member => (JsonNode?)new JsonObject
+            ["members"] = members is { Count: > 0 }
+                ? new JsonArray(members.Select(member => (JsonNode?)new JsonObject
                 {
                     ["name"] = member.Name,
                     ["kind"] = member.Kind,
                     ["type"] = member.Type is { } type ? LspTypeRenderer.Expression(type) : null,
-                }).ToArray()),
+                }).ToArray())
+                : null,
         };
     }
 
@@ -90,7 +99,7 @@ public sealed class ClangLanguageTools(
         return new JsonObject
         {
             ["languageId"] = languageId,
-            ["metadata"] = Metadata(expression is null, "no type at this position"),
+            ["metadata"] = Metadata(expression is null, expression is null ? "no type at this position" : null),
             ["kind"] = node.Kind,
             ["type"] = expression is null ? null : LspTypeRenderer.Expression(expression),
             ["qualType"] = node.Type,
@@ -147,21 +156,28 @@ public sealed class ClangLanguageTools(
             null,
             new SymbolGraph(document.Uri, document.Version, [], []),
             call.Signal).ConfigureAwait(false);
-        return new JsonObject
+        var metadata = Metadata(false, declarations.Count == 0 ? "clang reported no declarations for this file" : null);
+        var response = new JsonObject
         {
             ["languageId"] = languageId,
-            ["metadata"] = Metadata(declarations.Count == 0, "clang reported no declarations for this file"),
-            ["declarations"] = declarations.Count == 0
-                ? null
-                : new JsonArray(declarations.Select(declaration => (JsonNode?)new JsonObject
-                {
-                    ["name"] = declaration.Name,
-                    ["kind"] = declaration.Kind,
-                    ["scope"] = declaration.ContainerId,
-                    ["access"] = declaration.Visibility,
-                    ["range"] = LspToolSupport.Range(declaration.Range),
-                }).ToArray()),
+            ["metadata"] = metadata,
         };
+        LspToolSupport.AddPage(
+            response,
+            metadata,
+            args,
+            "declarations",
+            declarations,
+            declaration => new JsonObject
+            {
+                ["name"] = declaration.Name,
+                ["kind"] = declaration.Kind,
+                ["scope"] = declaration.ContainerId,
+                ["access"] = declaration.Visibility,
+                ["range"] = LspToolSupport.Range(declaration.Range),
+            },
+            LspToolSupport.DefaultPageLimit);
+        return response;
     }
 
     private async Task<(TypeExpression? Expression, ClangNode? Node)> ResolveAsync(JsonElement args, LspToolCall call)
@@ -179,8 +195,8 @@ public sealed class ClangLanguageTools(
             : (ClangSemantics.Type(node, ClangSemantics.IsDeclaration(node.Kind)), node);
     }
 
-    private JsonObject Metadata(bool partial, string missing)
-        => LspToolSupport.Metadata(analyzer.Name, partial, partial ? analyzer.LastError ?? missing : null);
+    private JsonObject Metadata(bool partial, string? missing)
+        => LspToolSupport.Metadata(analyzer.Name, partial, partial && analyzer.LastError is { } error ? error : missing);
 
     private JsonObject Unavailable(string? reason)
         => new()

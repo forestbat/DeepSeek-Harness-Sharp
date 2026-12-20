@@ -209,8 +209,8 @@ public sealed class SubagentViewModelTests
                 panel.CloseCommand.Execute(null);
             }
 
-            Assert.True(File.Exists(cache.PathFor(MachineSpec.LocalName, child.Id.Value, "subagent")));
-            Assert.False(File.Exists(cache.PathFor(MachineSpec.LocalName, child.Id.Value)));
+            Assert.True(Directory.Exists(cache.PathFor(MachineSpec.LocalName, child.Id.Value, "subagent")));
+            Assert.False(Directory.Exists(cache.PathFor(MachineSpec.LocalName, child.Id.Value)));
             // 新鲜重放(第一轮) 与 缓存还原(第二/三轮) 必须一致。
             Assert.Equal(texts[0], texts[1]);
             Assert.Equal(texts[0], texts[2]);

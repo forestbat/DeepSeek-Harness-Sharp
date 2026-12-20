@@ -12,7 +12,7 @@ public sealed record DatabaseWriteBatch(int MaxEvents, int MaxPlaintextBytes, Ti
     public static DatabaseWriteBatch Default { get; } = new(
         MaxEvents: int.MaxValue,
         MaxPlaintextBytes: SessionFrameWriter.DefaultMaxPlaintextBytes,
-        Interval: TimeSpan.FromMilliseconds(5));
+        Interval: SessionFrameWriter.DefaultInterval);
 }
 
 /**

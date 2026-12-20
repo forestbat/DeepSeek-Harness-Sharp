@@ -1,5 +1,7 @@
 using Dsh.Boot;
 using Dsh.Fleet;
+using Dsh.Runtime;
+using Dsh.Runtime.Logging;
 
 namespace Dsh.Tests;
 
@@ -203,6 +205,45 @@ public sealed class FleetReconnectLimitTests
 
             connection.RequestReconnect();
             await resumed.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        }
+        finally
+        {
+            TempTree.Delete(home);
+        }
+    }
+
+    /** 同一建连失败连续重复时日志只保留首条、周期摘要与恢复; 状态事件仍逐次发出。 */
+    [Fact]
+    public async Task Reconnect_RepeatedSameFailure_AggregatesStateLogs()
+    {
+        var home = TempTree.CreateDirectory("reconnect-log-aggregate");
+        try
+        {
+            using var logging = LoggingSetup.Create(new LoggingOptions { Level = "debug" });
+            var ctx = new Context(logging);
+            var options = new FleetOptions
+            {
+                ClientName = "reconnect-log-aggregate",
+                InitialBackoff = TimeSpan.FromMilliseconds(1),
+                MaxBackoff = TimeSpan.FromMilliseconds(1),
+                ReconnectMaxAttempts = 0,
+                Log = ctx.LoggerFor("fleet"),
+            };
+            await using var connection = new MachineConnection(MachineSpec.Local(home, "dead"), options);
+            var transitions = 0;
+            connection.StateChanged += _ => Interlocked.Increment(ref transitions);
+            connection.Start();
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+            while (DateTime.UtcNow < deadline && Volatile.Read(ref transitions) < 80)
+                await Task.Delay(20, Ct);
+            var stateChanges = Volatile.Read(ref transitions);
+            Assert.True(stateChanges >= 80, $"expected repeated transition cycles, got {stateChanges}");
+            var lines = logging.Memory.Snapshot()
+                .Where(message => message.Text.Contains("machine dead:", StringComparison.Ordinal))
+                .Select(message => message.Text)
+                .ToList();
+            Assert.Contains(lines, line => line.Contains("still failing after 20 reconnect attempts", StringComparison.Ordinal));
+            Assert.True(lines.Count < stateChanges / 4, $"expected aggregated log lines, got {lines.Count} for {stateChanges} state changes");
         }
         finally
         {

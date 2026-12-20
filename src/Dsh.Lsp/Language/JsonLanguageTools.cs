@@ -37,7 +37,6 @@ public sealed class JsonLanguageTools : ILanguageToolProvider
                 new JsonObject
                 {
                     ["path"] = LspToolSupport.PathParameter(),
-                    ["root"] = LspToolSupport.RootParameter(),
                     ["schema_path"] = LspToolSupport.StringParameter("Path to a JSON Schema to validate against instead of inferring one."),
                 },
                 "path"),

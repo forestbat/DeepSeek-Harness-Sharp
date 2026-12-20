@@ -236,6 +236,40 @@ public sealed class DatabaseSessionPersistenceTests : IDisposable
         Assert.DoesNotContain(persistence.List(), entry => entry.Header.Id == session.Header.Id);
     }
 
+    /** 并发打开/关闭读句柄与改名同时发生: `_handles` 的增删枚举都在锁内, 不应再破坏内部集合。 */
+    [Fact]
+    public async Task ConcurrentReadHandlesAndRename_DoNotCorruptOpenHandles()
+    {
+        var root = NewRoot();
+        var session = BuildSourceSession();
+        var events = session.SnapshotEvents();
+        using var persistence = Open(root);
+        using (var handle = persistence.Create(session.Header))
+        {
+            handle.Append(events);
+            handle.Flush();
+        }
+        var renamed = Task.Run(() =>
+        {
+            for (var round = 0; round < 20; round += 1)
+                persistence.Rename(session.Header.Id, $"renamed-{round}");
+        }, TestContext.Current.CancellationToken);
+        Parallel.For(0, 8, worker =>
+        {
+            for (var round = 0; round < 80; round += 1)
+            {
+                using var reader = persistence.Open(session.Header.Id, SessionAccess.Read);
+                Assert.Equal(events.Count, reader.Count);
+                if (round % 20 == 0)
+                    Assert.NotNull(persistence.Stat(session.Header.Id));
+            }
+        });
+        await renamed;
+        Assert.Equal("renamed-19", persistence.Stat(session.Header.Id)?.Header.Title);
+        using var final = persistence.Open(session.Header.Id, SessionAccess.Read);
+        Assert.Equal("renamed-19", final.Header.Title);
+    }
+
     [Fact]
     public void SurfaceFold_RoundTrip()
     {
