@@ -97,6 +97,98 @@ public sealed class SandboxProcessTests : IDisposable
         Assert.Equal("host-only", File.ReadAllText(secret));
     }
 
+    [Fact]
+    [Trait("Category", "SandboxNative")]
+    public async Task LinuxLinkedWorktree_ReadOnlyAllowsGitStatus_AndWritableBlocksHooksAndConfig()
+    {
+        if (!OperatingSystem.IsLinux() || !File.Exists("/usr/bin/git"))
+            Assert.Skip("This native linked-worktree sandbox test requires Linux with /usr/bin/git.");
+
+        var mainRepo = Path.Combine(_root, "main-repo");
+        var worktree = Path.Combine(_root, "linked-wt");
+        var scratchRo = Path.Combine(_root, "scratch-ro");
+        var scratchRw = Path.Combine(_root, "scratch-rw");
+        Directory.CreateDirectory(mainRepo);
+        Directory.CreateDirectory(scratchRo);
+        Directory.CreateDirectory(scratchRw);
+
+        await RunGitAsync(mainRepo, ["init"]);
+        await RunGitAsync(mainRepo, ["config", "user.email", "test@example.com"]);
+        await RunGitAsync(mainRepo, ["config", "user.name", "Test User"]);
+        await File.WriteAllTextAsync(Path.Combine(mainRepo, "tracked.txt"), "initial\n", TestContext.Current.CancellationToken);
+        await RunGitAsync(mainRepo, ["add", "tracked.txt"]);
+        await RunGitAsync(mainRepo, ["commit", "-m", "init"]);
+        await RunGitAsync(mainRepo, ["worktree", "add", "-b", "feat/sbx", worktree]);
+
+        var commonGit = Path.Combine(mainRepo, ".git");
+        var hooksDir = Path.Combine(commonGit, "hooks");
+        Directory.CreateDirectory(hooksDir);
+        var hookPath = Path.Combine(hooksDir, "pre-commit");
+        await File.WriteAllTextAsync(hookPath, "#!/bin/sh\nexit 0\n", TestContext.Current.CancellationToken);
+
+        var extraGitCore = Directory.Exists("/usr/libexec/git-core") ? new[] { "/usr/libexec/git-core" } : [];
+        var roSpec = new SubprocessSpawnSpec
+        {
+            Argv = ["/usr/bin/git", "status", "--short"],
+            Cwd = worktree,
+        };
+        var roBase = SubprocessSandboxOptions.Create(roSpec, "/usr/bin/git", scratchRo, allowRead: true, allowWrite: false, allowNetwork: false);
+        var roOptions = roBase with
+        {
+            RuntimePaths = [.. roBase.RuntimePaths, .. UnixRuntimePaths(), .. extraGitCore],
+        };
+        await using (var roSandbox = await StartNativeAsync(roOptions))
+        {
+            var roErr = await new StreamReader(roSandbox.StandardError).ReadToEndAsync(TestContext.Current.CancellationToken);
+            var roExit = await roSandbox.WaitForExitAsync(TestContext.Current.CancellationToken).WaitAsync(Deadline, TestContext.Current.CancellationToken);
+            Assert.True(roExit == 0, $"Read-only git status exited {roExit}: {roErr}");
+        }
+
+        // Writable sandbox allows committing in the linked worktree while blocking writes to shared hooks and config.
+        var configPath = Path.Combine(commonGit, "config");
+        var rwScript = $"""
+            set -e
+            printf 'updated\n' >> tracked.txt
+            /usr/bin/git -c user.email=test@example.com -c user.name=Test add tracked.txt
+            /usr/bin/git -c user.email=test@example.com -c user.name=Test commit -m "wt commit"
+            if (printf 'pwn\n' > "{hookPath}") 2>/dev/null; then echo "HOOK_WRITE_ALLOWED"; exit 91; fi
+            if (printf '\n# tamper\n' >> "{configPath}") 2>/dev/null; then echo "CONFIG_WRITE_ALLOWED"; exit 92; fi
+            """;
+        var rwSpec = new SubprocessSpawnSpec
+        {
+            Argv = ["/bin/sh", "-c", rwScript],
+            Cwd = worktree,
+        };
+        var rwBase = SubprocessSandboxOptions.Create(rwSpec, "/bin/sh", scratchRw, allowRead: true, allowWrite: true, allowNetwork: false);
+        var rwOptions = rwBase with
+        {
+            RuntimePaths = [.. rwBase.RuntimePaths, .. UnixRuntimePaths(), "/usr/bin/git", .. extraGitCore],
+        };
+        await using var rwSandbox = await StartNativeAsync(rwOptions);
+        var rwOut = new StreamReader(rwSandbox.StandardOutput).ReadToEndAsync(TestContext.Current.CancellationToken);
+        var rwErr = new StreamReader(rwSandbox.StandardError).ReadToEndAsync(TestContext.Current.CancellationToken);
+        var rwExit = await rwSandbox.WaitForExitAsync(TestContext.Current.CancellationToken).WaitAsync(Deadline, TestContext.Current.CancellationToken);
+        Assert.True(rwExit == 0, $"Writable sandbox git exited {rwExit}: out={await rwOut} err={await rwErr}");
+        Assert.Equal("#!/bin/sh\nexit 0\n", await File.ReadAllTextAsync(hookPath, TestContext.Current.CancellationToken));
+    }
+
+    private static async Task RunGitAsync(string workingDirectory, string[] arguments)
+    {
+        var startInfo = new System.Diagnostics.ProcessStartInfo("/usr/bin/git")
+        {
+            WorkingDirectory = workingDirectory,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        foreach (var arg in arguments)
+            startInfo.ArgumentList.Add(arg);
+        using var process = System.Diagnostics.Process.Start(startInfo)!;
+        var err = await process.StandardError.ReadToEndAsync(TestContext.Current.CancellationToken);
+        await process.WaitForExitAsync(TestContext.Current.CancellationToken);
+        Assert.True(process.ExitCode == 0, $"git {string.Join(' ', arguments)} failed: {err}");
+    }
+
 
     [Theory]
     [InlineData(false)]

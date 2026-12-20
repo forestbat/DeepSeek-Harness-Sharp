@@ -4,6 +4,41 @@ using Dsh.Plugins;
 
 namespace Dsh.Boot;
 
+public static class HarnessClientKinds
+{
+    public const string Host = "Host";
+    public const string Web = "Web";
+    public const string Desktop = "Desktop";
+    public const string Tui = "TUI";
+    public const string Android = "Android";
+
+    public static string? FromClientName(string? clientName)
+    {
+        if (string.IsNullOrWhiteSpace(clientName))
+            return null;
+        var trimmed = clientName.Trim();
+        var at = trimmed.IndexOf('@');
+        var prefix = at >= 0 ? trimmed[..at] : trimmed;
+        if (string.Equals(prefix, "gui", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(prefix, Desktop, StringComparison.OrdinalIgnoreCase))
+        {
+            return Desktop;
+        }
+        if (string.Equals(prefix, Tui, StringComparison.OrdinalIgnoreCase))
+            return Tui;
+        if (string.Equals(prefix, Web, StringComparison.OrdinalIgnoreCase))
+            return Web;
+        if (string.Equals(prefix, Android, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(prefix, "dsh-phone", StringComparison.OrdinalIgnoreCase))
+        {
+            return Android;
+        }
+        if (string.Equals(prefix, Host, StringComparison.OrdinalIgnoreCase))
+            return Host;
+        return null;
+    }
+}
+
 public sealed record HarnessOptions(
     HarnessHome Home,
     string? Cwd = null,
@@ -19,7 +54,8 @@ public sealed record HarnessOptions(
      * 本进程是否拥有会话库(跑 agent、写会话)。
      * 只有 host 与单进程入口拥有; UI 与网关组合 harness 但不碰库。
      */
-    bool OwnsSessions = true);
+    bool OwnsSessions = true,
+    string? Client = null);
 
 public sealed class HarnessApp : IDisposable
 {

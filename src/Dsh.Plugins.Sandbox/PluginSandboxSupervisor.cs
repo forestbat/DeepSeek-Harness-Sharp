@@ -210,13 +210,13 @@ internal sealed class PluginSandboxSupervisor(Context context, PluginExecutionEn
 
     private static void CopyDirectory(string source, string destination)
     {
-        if ((File.GetAttributes(source) & FileAttributes.ReparsePoint) != 0)
+        if (FilePathAccess.IsReparsePoint(source))
             throw new NotSupportedException("Plugin code directory roots must be ordinary directories.");
         System.IO.Directory.CreateDirectory(destination);
         foreach (var path in System.IO.Directory.EnumerateFileSystemEntries(source))
         {
             var attributes = File.GetAttributes(path);
-            if ((attributes & FileAttributes.ReparsePoint) != 0)
+            if (FilePathAccess.IsReparsePoint(attributes))
                 continue;
             var target = Path.Combine(destination, Path.GetFileName(path));
             if ((attributes & FileAttributes.Directory) != 0)

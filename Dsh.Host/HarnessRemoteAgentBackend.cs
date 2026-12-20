@@ -13,26 +13,36 @@ internal sealed class HarnessRemoteAgentBackend(
     public Task<IReadOnlyList<RemoteAgentCatalogEntry>> AgentCatalogAsync(CancellationToken cancellationToken)
         => ExternalAgentSessions.CatalogAsync(cancellationToken);
 
-    public async Task<RemoteSessionSummary> StartAgentAsync(RemoteAgentStartRequest request, CancellationToken cancellationToken)
+    public Task<RemoteSessionSummary> StartAgentAsync(RemoteAgentStartRequest request, CancellationToken cancellationToken)
+        => StartAgentForClientAsync(request, clientName: null, cancellationToken);
+
+    public async Task<RemoteSessionSummary> StartAgentForClientAsync(RemoteAgentStartRequest request, string? clientName, CancellationToken cancellationToken)
     {
         if (request.AgentKind != HostAgentKinds.Dsharp)
             return await agents.StartAsync(request, cancellationToken).ConfigureAwait(false);
         var directory = await ExternalAgentSessions.PrepareDirectoryAsync(request.ProjectPath, request.Worktree, cancellationToken).ConfigureAwait(false);
         var hasOptions = request.DelegationDepth is not null;
         var created = hasOptions && session is IRemoteSessionOptionsBackend optionsBackend
-            ? await optionsBackend.CreateSessionAsync(
+            ? await optionsBackend.CreateSessionForClientAsync(
                 new RemoteSessionCreateRequest(directory, request.Route, request.Provider, request.DelegationDepth),
+                clientName,
                 cancellationToken).ConfigureAwait(false)
-            : await session.CreateSessionAsync(directory, request.Route, request.Provider, cancellationToken).ConfigureAwait(false);
+            : await session.CreateSessionForClientAsync(directory, request.Route, request.Provider, clientName, cancellationToken).ConfigureAwait(false);
         if (request.InitialPrompt is { } prompt)
-            await session.SendMessageAsync(created.Id, prompt, [], cancellationToken).ConfigureAwait(false);
+            await session.SendMessageForClientAsync(created.Id, prompt, [], attribution: null, clientName, cancellationToken).ConfigureAwait(false);
         return runtime.Sessions.Get(created.Id) ?? throw new InvalidOperationException($"session {created.Id} was not registered");
     }
 
     public Task PromptAgentAsync(string sessionId, string text, MessageAttribution? attribution, CancellationToken cancellationToken)
-        => PromptAgentAsync(sessionId, text, attribution, messageId: null, cancellationToken);
+        => PromptAgentForClientAsync(sessionId, text, attribution, clientName: null, messageId: null, cancellationToken);
 
     public Task PromptAgentAsync(string sessionId, string text, MessageAttribution? attribution, string? messageId, CancellationToken cancellationToken)
+        => PromptAgentForClientAsync(sessionId, text, attribution, clientName: null, messageId, cancellationToken);
+
+    public Task PromptAgentForClientAsync(string sessionId, string text, MessageAttribution? attribution, string? clientName, CancellationToken cancellationToken)
+        => PromptAgentForClientAsync(sessionId, text, attribution, clientName, messageId: null, cancellationToken);
+
+    public Task PromptAgentForClientAsync(string sessionId, string text, MessageAttribution? attribution, string? clientName, string? messageId, CancellationToken cancellationToken)
     {
         if (agents.IsAcp(sessionId))
         {
@@ -40,7 +50,7 @@ internal sealed class HarnessRemoteAgentBackend(
             return Task.CompletedTask;
         }
         return KindOf(sessionId) == HostSessionKinds.Harness
-            ? session.SendMessageAsync(sessionId, text, [], attribution, messageId, cancellationToken)
+            ? session.SendMessageForClientAsync(sessionId, text, [], attribution, clientName, messageId, cancellationToken)
             : throw new InvalidOperationException($"session {sessionId} takes input through its terminal (host.pty.write)");
     }
 
@@ -67,13 +77,16 @@ internal sealed class HarnessRemoteAgentBackend(
         }
     }
 
-    public async Task<RemoteSessionSummary> ResumeAgentAsync(string sessionId, CancellationToken cancellationToken)
+    public Task<RemoteSessionSummary> ResumeAgentAsync(string sessionId, CancellationToken cancellationToken)
+        => ResumeAgentForClientAsync(sessionId, clientName: null, cancellationToken);
+
+    public async Task<RemoteSessionSummary> ResumeAgentForClientAsync(string sessionId, string? clientName, CancellationToken cancellationToken)
     {
         // 登记表里只有宿主自己开过的会话: 没登记过的按 harness 会话从存储里续 —— 它可能是别的进程
         // 或上一个宿主留下的, 而"续一个已落盘的会话"正是客户端要的能力。
         if (RegisteredKind(sessionId) is { } kind && kind != HostSessionKinds.Harness)
             return await agents.ResumeAsync(sessionId, cancellationToken).ConfigureAwait(false);
-        await session.ResumeSessionAsync(sessionId, null, null, cancellationToken).ConfigureAwait(false);
+        await session.ResumeSessionForClientAsync(sessionId, null, null, clientName, cancellationToken).ConfigureAwait(false);
         return runtime.Sessions.Get(sessionId) ?? throw new InvalidOperationException($"session {sessionId} was not registered");
     }
 

@@ -33,6 +33,7 @@ public static class ConfigBoot
         ctx.SetOwn("harnessOptions", options with { Home = home });
         ctx.SetOwn(OutboundProxy.PropName, CreateOutboundProxy(ctx, settings.Network));
         ctx.SetOwn(ToolDisclosureSwitch.PropName, settings.Tools?.ProgressiveDisclosure ?? false);
+        ctx.SetOwn(LatestReminderSettings.PropName, settings.LatestReminder);
         _ = new ToolResultSpill(ctx, settings.Storage?.ToolResults is { } toolResults
             ? new ToolResultSpillOptions(toolResults.MaxBytes)
             : null);

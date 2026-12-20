@@ -71,6 +71,9 @@ public sealed class HarnessSettings
     [YamlMember(Alias = "host_share")]
     public HostShareSettings? HostShare { get; set; }
 
+    [YamlMember(Alias = "latest_reminder")]
+    public LatestReminderSettings? LatestReminder { get; set; }
+
     [YamlIgnore]
     public Dictionary<string, PluginSetting> Plugins { get; set; } = [];
 
@@ -174,6 +177,7 @@ public sealed class HarnessSettings
             .Deserialize<HarnessSettings>(text);
         settings.Safety?.Validate();
         settings.Scripts?.Permissions?.Validate();
+        settings.LatestReminder?.Validate();
         // `providers:` 后面留空(YAML 里是 null)时反序列化会把整个字典置空:
         // 那样后面每一处 Providers[...] 都会空引用, 而"删光 provider"是完全合法的配置。
         settings.Providers ??= [];

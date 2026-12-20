@@ -345,32 +345,25 @@ public static class StrReplaceEditorTool
         var path = args.TryGetProperty("path", out var pathElement) && pathElement.ValueKind == JsonValueKind.String
             ? pathElement.GetString() ?? ""
             : "";
+        if (command is "create" or "str_replace")
+        {
+            var (oldText, newText) = command == "create"
+                ? (null, OptionalString(args, "file_text") ?? "")
+                : (OptionalString(args, "old_str"), OptionalString(args, "new_str") ?? "");
+            return DiffCardMeta.PresentSingle(command, path, oldText, newText);
+        }
         var view = command switch
         {
             "view" => new JsonObject
             {
-                ["card"] = "generic",
+                ["card"] = ToolCardKinds.Generic,
                 ["title"] = $"view {path}",
                 ["kind"] = "read",
                 ["locations"] = new JsonArray(new JsonObject { ["path"] = path }),
             },
-            "create" => new JsonObject
-            {
-                ["card"] = "diff",
-                ["title"] = $"create {path}",
-                ["diffs"] = new JsonArray(new JsonObject { ["path"] = path, ["oldText"] = null, ["newText"] = OptionalString(args, "file_text") ?? "" }),
-                ["locations"] = new JsonArray(new JsonObject { ["path"] = path }),
-            },
-            "str_replace" => new JsonObject
-            {
-                ["card"] = "diff",
-                ["title"] = $"str_replace {path}",
-                ["diffs"] = new JsonArray(new JsonObject { ["path"] = path, ["oldText"] = OptionalString(args, "old_str"), ["newText"] = OptionalString(args, "new_str") ?? "" }),
-                ["locations"] = new JsonArray(new JsonObject { ["path"] = path }),
-            },
             "insert" => new JsonObject
             {
-                ["card"] = "generic",
+                ["card"] = ToolCardKinds.Generic,
                 ["title"] = $"insert {path}",
                 ["kind"] = "edit",
                 ["locations"] = new JsonArray(PresentInsertLocation(args, path)),

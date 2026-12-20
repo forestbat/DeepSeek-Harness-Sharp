@@ -61,7 +61,7 @@ public sealed class Plugin(string packageName) : IDshPlugin
         ToolPwsh => PwshTool.Register(ctx),
         ToolPowershell => WindowsPowerShellTool.Register(ctx),
         ToolWsl => WslTool.Register(ctx),
-        ToolFs => new CompositeDisposable(ReadTool.Register(ctx), ReadImageTool.Register(ctx), WriteTool.Register(ctx), EditTool.Register(ctx)),
+        ToolFs => new CompositeDisposable(ReadTool.Register(ctx), ReadImageTool.Register(ctx), WriteTool.Register(ctx), EditTool.Register(ctx), ApplyPatchTool.Register(ctx)),
         ToolFsSearch => new CompositeDisposable(GlobTool.Register(ctx), GrepTool.Register(ctx)),
         ToolTodo => TodoWriteTool.Register(ctx, ConfigOf(config)?.GetValueOrDefault("allowParallelInProgress") as bool? ?? true),
         ToolStrReplaceEditor => StrReplaceEditorTool.Register(ctx, StrReplaceEditorConfigFrom(config)),

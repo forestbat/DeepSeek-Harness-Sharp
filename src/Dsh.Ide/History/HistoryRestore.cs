@@ -104,7 +104,7 @@ public static class HistoryRestore
             try { attributes = File.GetAttributes(current); }
             catch (FileNotFoundException) { continue; }
             catch (DirectoryNotFoundException) { continue; }
-            if ((attributes & FileAttributes.ReparsePoint) == 0)
+            if (!Dsh.Runtime.FilePathAccess.IsReparsePoint(attributes))
                 continue;
             FileSystemInfo info = (attributes & FileAttributes.Directory) != 0 ? new DirectoryInfo(current) : new FileInfo(current);
             current = info.ResolveLinkTarget(returnFinalTarget: true)?.FullName
