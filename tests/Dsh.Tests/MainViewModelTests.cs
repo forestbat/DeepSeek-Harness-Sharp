@@ -4,15 +4,18 @@ using Avalonia.Threading;
 using Dsh.Boot;
 using Dsh.Compaction;
 using Dsh.Core;
+using Dsh.Fleet;
 using Dsh.Gui.Services;
 using Dsh.Gui.ViewModels;
 using Dsh.Interaction;
 using Dsh.Llm;
+using Dsh.RemoteHost;
 using Dsh.Runtime;
 using Dsh.Runtime.Events;
 using Dsh.Agent;
 using Dsh.Sdk;
 using Dsh.Subagent;
+using Dsh.Workspace;
 
 namespace Dsh.Tests;
 
@@ -152,6 +155,87 @@ public sealed class MainViewModelTests
         Assert.True(viewModel.IsChatPage);
         Assert.NotNull(viewModel.SelectedSession);
         Assert.NotEqual(environment.Agent.Id, viewModel.SelectedSession!.SessionId);
+    });
+
+    [Fact]
+    public async Task NewSession_WithLocalDefaultWorkspace_LeavesRemoteSessionForLocalMachine() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
+        var alias = MachineSpec.Local(environment.App.Home.Root, "remote-alias");
+        new MachineStore(environment.App.Home).Save(FleetConfig.Empty with { Machines = [alias] });
+        var chat = await environment.OpenChatAsync();
+        var remote = chat.Fleet.Find(alias.Name);
+        Assert.NotNull(remote);
+        await GuiTestEnvironment.PumpAsync(remote!.WaitConnectedAsync(TestContext.Current.CancellationToken));
+        var originalId = chat.Id.Value;
+        await GuiTestEnvironment.PumpAsync(chat.SwitchToAsync(alias.Name, originalId, HostSessionKinds.Harness, TestContext.Current.CancellationToken));
+        Assert.Equal(alias.Name, chat.Machine);
+        var workspace = Directory.CreateDirectory(Path.Combine(environment.App.Home.Root, "local-workspace")).FullName;
+        var settings = new GuiSettings(environment.App.Home);
+        settings.Save(settings.Load() with { DefaultWorkspace = workspace });
+
+        await using var viewModel = new MainViewModel(environment.App, chat);
+        viewModel.NewSessionCommand.Execute(null);
+
+        await GuiTestEnvironment.WaitForAsync((INotifyPropertyChanged)viewModel,
+            () => viewModel.CurrentSessionId.Value != originalId);
+        Assert.Equal(MachineSpec.LocalName, chat.Machine);
+        Assert.Equal(workspace, chat.Header.Cwd);
+    });
+
+    [Fact]
+    public void NewSessionTarget_PrefersExplicitLocalWorkspaceOverRemoteSession()
+    {
+        Assert.Equal((MachineSpec.LocalName, @"D:\work"), MainViewModel.NewSessionTarget("remote", "/home/dev/project", @"D:\work"));
+        Assert.Equal(("remote", "/home/dev/project"), MainViewModel.NewSessionTarget("remote", "/home/dev/project", null));
+        Assert.Equal(("remote", RemotePaths.Home), MainViewModel.NewSessionTarget("remote", null, null));
+        Assert.Equal((MachineSpec.LocalName, @"D:\work"), MainViewModel.NewSessionTarget(MachineSpec.LocalName, @"D:\other", @"D:\work"));
+        Assert.Equal((MachineSpec.LocalName, Environment.CurrentDirectory), MainViewModel.NewSessionTarget(MachineSpec.LocalName, null, null));
+    }
+
+    [Fact]
+    public async Task HostBusyStateLost_ResetsOnlyWhenHostOrSessionIsGone()
+    {
+        await HeadlessGui.RunAsync(async () =>
+        {
+            await using var environment = await GuiTestEnvironment.CreateAsync();
+            await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
+            environment.Agent.Session.Append(new TurnStartPayload(1));
+            await GuiTestEnvironment.WaitForAsync(viewModel, () => viewModel.IsBusy);
+
+            viewModel.OnChatFailed("宿主进程已退出");
+
+            Assert.False(viewModel.IsBusy);
+            Assert.Equal("宿主进程已退出", viewModel.StatusText);
+            Assert.True(MainViewModel.HostBusyStateLost(false, new RemoteSessionSummary { Status = HostSessionStatuses.Running }));
+            Assert.True(MainViewModel.HostBusyStateLost(true, null));
+            Assert.True(MainViewModel.HostBusyStateLost(true, new RemoteSessionSummary { Status = HostSessionStatuses.Exited }));
+            Assert.False(MainViewModel.HostBusyStateLost(true, new RemoteSessionSummary { Status = HostSessionStatuses.Running }));
+            Assert.False(MainViewModel.HostBusyStateLost(true, new RemoteSessionSummary { Status = HostSessionStatuses.WaitingForUser }));
+            Assert.False(MainViewModel.HostBusyStateLost(true, new RemoteSessionSummary { Status = HostSessionStatuses.Idle }));
+        });
+    }
+
+    [Fact]
+    public async Task OpeningFromDashboard_ShowsChatPageBeforeTheSwitchCompletes() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateIsolatedAsync();
+        var chat = await environment.OpenChatAsync();
+        var created = await (await chat.ClientAsync()).CreateSessionAsync(
+            chat.Header.Cwd ?? environment.App.Home.Root, TestContext.Current.CancellationToken);
+        await using var viewModel = new MainViewModel(environment.App, chat);
+        await GuiTestEnvironment.WaitForAsync(viewModel.Workspace.Fleet,
+            () => viewModel.Workspace.Fleet.Find(MachineSpec.LocalName)!.Sessions.Any(session => session.SessionId == created.Id));
+        viewModel.Workspace.Dashboard.Refresh();
+        var card = viewModel.Workspace.Dashboard.Find(MachineSpec.LocalName, created.Id);
+        Assert.NotNull(card);
+        viewModel.ShowDashboardCommand.Execute(null);
+
+        viewModel.Workspace.Dashboard.OpenCommand.Execute(card);
+
+        Assert.True(viewModel.IsChatPage);
+        await GuiTestEnvironment.WaitForAsync((INotifyPropertyChanged)viewModel,
+            () => viewModel.CurrentSessionId.Value == created.Id);
     });
 
     /** 时间线的 GUI 入口: 消息带序号, 跳转只在本地滚, 回退与分叉落到服务端命令。 */

@@ -60,7 +60,7 @@ public sealed record GuiSettingsSnapshot
 
     public string WorkspaceView { get; init; } = GuiSettings.ViewSolution;
 
-    /** 新会话的默认工作区(绝对路径); null 表示跟随启动目录。已有会话的 cwd 不变。 */
+    /** 新会话的默认工作区(本机绝对路径); 设置后新会话固定落在本机, null 表示跟随当前会话的机器与目录。已有会话的 cwd 不变。 */
     public string? DefaultWorkspace { get; init; }
 
     public string SortSessions { get; init; } = GuiSettings.SortUpdated;
