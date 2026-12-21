@@ -174,8 +174,13 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
     public Task<long> PingAsync(CancellationToken cancellationToken = default)
         => _rpc.PingAsync(cancellationToken);
 
-    public Task<HostInfo> InfoAsync(CancellationToken cancellationToken = default)
-        => _rpc.InfoAsync(cancellationToken);
+    public async Task<HostInfo> InfoAsync(CancellationToken cancellationToken = default)
+    {
+        var info = await _rpc.InfoAsync(cancellationToken).ConfigureAwait(false);
+        if (info.Capabilities is { } capabilities)
+            Hello = Hello with { Capabilities = capabilities };
+        return info;
+    }
 
     /** 请求宿主按正常收尾退出; 宿主没通告 `host.lifecycle` 时返回 false。 */
     public Task<bool> ShutdownAsync(CancellationToken cancellationToken = default)

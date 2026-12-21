@@ -310,19 +310,39 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         var manager = host.Environment.App.Ctx.Get<HarnessPluginManager>("pluginManager")!;
         _ = await manager.DisableAsync("@deepseek-ai/dsh-software");
         Assert.Null(host.Backend.Software);
+        _ = await client.InfoAsync(TestContext.Current.CancellationToken);
+        Assert.False(client.Supports(SoftwareProtocol.Capability));
         await Assert.ThrowsAsync<StreamJsonRpc.RemoteMethodNotFoundException>(() => client.Software.StatusAsync(cancellationToken: TestContext.Current.CancellationToken));
         await using var disabledClient = await host.ConnectAsync("software-disabled-client", TestContext.Current.CancellationToken);
         Assert.False(disabledClient.Supports(SoftwareProtocol.Capability));
         await Assert.ThrowsAsync<StreamJsonRpc.RemoteMethodNotFoundException>(() => disabledClient.Software.StatusAsync(cancellationToken: TestContext.Current.CancellationToken));
 
+        using var guiVm = new SoftwarePageViewModel(
+            (_, _) => Task.FromResult<IWorkspaceHost>(disabledClient),
+            ["local"],
+            "local",
+            autoLoad: false);
+        await guiVm.RefreshAsync();
+        Assert.False(guiVm.IsCapabilityAvailable);
+        Assert.Empty(guiVm.Items);
+
         _ = await manager.EnableAsync("@deepseek-ai/dsh-software");
         Assert.NotNull(host.Backend.Software);
-        await using var reenabledClient = await host.ConnectAsync("software-reenabled-client", TestContext.Current.CancellationToken);
-        Assert.True(reenabledClient.Supports(SoftwareProtocol.Capability));
 
-        // Existing client opened while software plugin was disabled can invoke host.software.* once re-enabled.
-        var resumedSnapshot = await disabledClient.Software.StatusAsync(cancellationToken: TestContext.Current.CancellationToken);
-        Assert.True(resumedSnapshot.Available);
+        // Existing client and GUI page opened while plugin was disabled pick up the live capability and load snapshots without reconnecting.
+        await guiVm.RefreshAsync();
+        Assert.True(disabledClient.Supports(SoftwareProtocol.Capability));
+        Assert.True(guiVm.IsCapabilityAvailable);
+        Assert.NotEmpty(guiVm.Items);
+
+        // Disabling at runtime revokes the client's cached capability on refresh and returns the GUI to unsupported state.
+        _ = await manager.DisableAsync("@deepseek-ai/dsh-software");
+        Assert.Null(host.Backend.Software);
+        await guiVm.RefreshAsync();
+        Assert.False(disabledClient.Supports(SoftwareProtocol.Capability));
+        Assert.False(guiVm.IsCapabilityAvailable);
+        Assert.Empty(guiVm.Items);
+        await Assert.ThrowsAsync<StreamJsonRpc.RemoteMethodNotFoundException>(() => disabledClient.Software.StatusAsync(cancellationToken: TestContext.Current.CancellationToken));
     }
 
     [Fact]
@@ -812,6 +832,7 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         vm.SelectedItem = vm.Items.First(item => item.Id == "ripgrep");
         var installTask = vm.InstallSelectedAsync();
         await installTask;
+        Assert.Equal(SoftwarePageViewModel.MaxLogLines, vm.PendingLogCount);
         while (uiQueue.Count > 0)
             uiQueue.Dequeue()();
 

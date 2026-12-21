@@ -41,7 +41,7 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Lock _runGate = new();
     private readonly Lock _logGate = new();
-    private readonly List<string> _pendingLogs = [];
+    private readonly Queue<string> _pendingLogs = new();
     private CancellationTokenSource? _activeRun;
     private CancellationTokenSource? _explainCts;
     private long _explainGeneration;
@@ -158,8 +158,11 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
         try
         {
             var host = await _hostResolver(machine, currentCts.Token);
-            if (!host.Supports(SoftwareProtocol.Capability))
+            if (!await RefreshCapabilityAsync(host, currentCts.Token))
+            {
+                SetUnsupportedHost(machine);
                 return;
+            }
             var explain = await host.Software.ExplainAsync(item.Id, currentCts.Token);
             if (generation != Volatile.Read(ref _explainGeneration) || currentCts.IsCancellationRequested)
                 return;
@@ -269,7 +272,7 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
         try
         {
             var host = await _hostResolver(machine, _lifetime.Token);
-            if (!host.Supports(SoftwareProtocol.Capability))
+            if (!await RefreshCapabilityAsync(host, _lifetime.Token))
             {
                 SetUnsupportedHost(machine);
                 return;
@@ -383,7 +386,7 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
         try
         {
             var host = await _hostResolver(machine, linked.Token);
-            if (!host.Supports(SoftwareProtocol.Capability))
+            if (!await RefreshCapabilityAsync(host, linked.Token))
             {
                 SetUnsupportedHost(machine);
                 return;
@@ -445,6 +448,15 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
         }
     }
 
+    internal int PendingLogCount
+    {
+        get
+        {
+            lock (_logGate)
+                return _pendingLogs.Count;
+        }
+    }
+
     private void EnqueueLog(string? line)
     {
         if (string.IsNullOrWhiteSpace(line))
@@ -452,7 +464,9 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
         var shouldSchedule = false;
         lock (_logGate)
         {
-            _pendingLogs.Add(line);
+            while (_pendingLogs.Count >= MaxLogLines)
+                _pendingLogs.Dequeue();
+            _pendingLogs.Enqueue(line);
             if (!_logFlushScheduled)
             {
                 _logFlushScheduled = true;
@@ -480,7 +494,7 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
         if (batch.Count >= MaxLogLines)
         {
             LogLines.Clear();
-            foreach (var entry in batch.Skip(batch.Count - MaxLogLines))
+            foreach (var entry in batch)
                 LogLines.Add(entry);
         }
         else
@@ -494,10 +508,22 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
         OnPropertyChanged(nameof(LogText));
     }
 
+    private static async Task<bool> RefreshCapabilityAsync(IWorkspaceHost host, CancellationToken cancellationToken)
+    {
+        _ = await host.InfoAsync(cancellationToken).ConfigureAwait(false);
+        return host.Supports(SoftwareProtocol.Capability);
+    }
+
     private void SetUnsupportedHost(string machine)
         => Dispatch(() =>
         {
             IsCapabilityAvailable = false;
+            EngineVersion = null;
+            _allItems.Clear();
+            Items.Clear();
+            SelectedItem = null;
+            SelectedExplain = null;
+            ActivePlan = null;
             StatusMessage = $"{machine} 未启用软件管理能力（{SoftwareProtocol.Capability}）。";
         });
 

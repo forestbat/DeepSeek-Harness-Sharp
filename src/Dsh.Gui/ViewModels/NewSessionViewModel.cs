@@ -255,7 +255,7 @@ public sealed partial class NewSessionViewModel : ObservableObject, IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             foreach (var entry in entries)
                 Agents.Add(new AgentChoiceViewModel(entry));
-            if (lease.Client.Supports(SoftwareProtocol.Capability))
+            if (await IsSoftwareSupportedAsync(lease.Client, cancellationToken))
             {
                 HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
                 foreach (var entry in entries)
@@ -275,6 +275,13 @@ public sealed partial class NewSessionViewModel : ObservableObject, IDisposable
         }
     }
 
+    private static async Task<bool> IsSoftwareSupportedAsync(IWorkspaceHost host, CancellationToken cancellationToken)
+    {
+        if (host is RemoteHostClient remote)
+            _ = await remote.InfoAsync(cancellationToken).ConfigureAwait(false);
+        return host.Supports(SoftwareProtocol.Capability);
+    }
+
     private bool CanInstallMissingAgent(AgentInstallActionViewModel? target) => !IsBusy && target is not null;
 
     [RelayCommand(CanExecute = nameof(CanInstallMissingAgent))]
@@ -287,7 +294,7 @@ public sealed partial class NewSessionViewModel : ObservableObject, IDisposable
         try
         {
             var lease = await connection.WaitConnectedAsync(CancellationToken.None);
-            if (!lease.Client.Supports(SoftwareProtocol.Capability))
+            if (!await IsSoftwareSupportedAsync(lease.Client, CancellationToken.None))
             {
                 Status = $"{machine} 不支持自动安装软件。";
                 return;
