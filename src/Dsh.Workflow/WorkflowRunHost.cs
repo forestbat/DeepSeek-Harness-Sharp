@@ -139,9 +139,25 @@ public sealed class WorkflowRunHost : IWorkflowRun
         }
     }
 
-    public sealed class SubagentChildPort(ISubagentService subagents, string provider, IAgent parent, ToolCallId? parentCallId, CancellationTokenSource controller) : IChildPort
+    public sealed class SubagentChildPort(ISubagentService subagents, string provider, IAgent parent, ToolCallId? parentCallId, CancellationTokenSource controller)
     {
-        public async Task<IChildHandle> StartAsync(ChildStartRequest request)
+        public Task<IChildHandle> StartAsync(ChildStartRequest request, string? target = null, AgentBackendKind? backend = null)
+        {
+            if (AgentTargetResolver.IsLocalTarget(target, backend))
+                return StartLocalAsync(request);
+
+            ValidateRemoteOptions(request.Schema, request.Provider, request.Model, target, backend);
+
+            var router = parent.Ctx.Get<AgentExecutionRouter>(AgentExecutionRouter.ServiceName, false)
+                ?? throw new WorkflowError(
+                    "remote workflow agent dispatch requires the agentExecutionRouter service",
+                    WorkflowErrorCodes.AgentStart);
+            var sender = new MessagePrincipal(PrincipalKind.Agent, parent.AgentId.Value, parent.Id.Value);
+            return Task.FromResult<IChildHandle>(new RemoteChildHandle(
+                router, request, target, backend, parent.Session.WorkingDirectory, sender, controller.Token));
+        }
+
+        private async Task<IChildHandle> StartLocalAsync(ChildStartRequest request)
         {
             var run = await subagents.StartAsync(provider, new SubagentStartRequest
             {
@@ -155,22 +171,6 @@ public sealed class WorkflowRunHost : IWorkflowRun
                     : new AgentOptions(request.Provider, request.Model),
             });
             return new HostChildHandle(run);
-        }
-
-        public Task<IChildHandle> StartAsync(ChildStartRequest request, string? target, AgentBackendKind? backend)
-        {
-            if (AgentTargetResolver.IsLocalTarget(target, backend))
-                return StartAsync(request);
-
-            ValidateRemoteOptions(request.Schema, request.Provider, request.Model, target, backend);
-
-            var router = parent.Ctx.Get<AgentExecutionRouter>(AgentExecutionRouter.ServiceName, false)
-                ?? throw new WorkflowError(
-                    "remote workflow agent dispatch requires the agentExecutionRouter service",
-                    WorkflowErrorCodes.AgentStart);
-            var sender = new MessagePrincipal(PrincipalKind.Agent, parent.AgentId.Value, parent.Id.Value);
-            return Task.FromResult<IChildHandle>(new RemoteChildHandle(
-                router, request, target, backend, parent.Session.WorkingDirectory, sender, controller.Token));
         }
 
         private static JsonObject ToJsonObject(object value)

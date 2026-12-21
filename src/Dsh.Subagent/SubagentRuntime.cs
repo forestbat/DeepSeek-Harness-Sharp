@@ -94,16 +94,6 @@ public sealed partial class SubagentRuntime : Service, ISubagentService
         return true;
     }
 
-    /** 控制面：向存活的直系子 agent 注入提示词，在下一个 step 边界消费（Steer 语义）。已完成的 run 拒绝注入，远端 run 请使用异步 SendMessageAsync。 */
-    public bool InjectChild(SessionId parentId, SessionId childId, IReadOnlyList<ContentBlock> content)
-    {
-        var (run, child) = ResolveLiveChildTarget(parentId, childId);
-        var unwrapped = run is ObservedRun observed ? observed.Inner : run;
-        if (unwrapped is RemoteSubagentRun remote && remote.ParentId == parentId)
-            throw new NotSupportedException("Synchronous InjectChild is not supported for remote subagent runs; use SendMessageAsync.");
-        return InjectLocalChild(parentId, childId, run, child, content);
-    }
-
     private async Task<bool> InjectChildAsync(SessionId parentId, SessionId childId, IReadOnlyList<ContentBlock> content)
     {
         var (run, child) = ResolveLiveChildTarget(parentId, childId);

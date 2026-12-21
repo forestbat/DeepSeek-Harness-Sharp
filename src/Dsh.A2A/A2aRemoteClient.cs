@@ -104,7 +104,10 @@ public sealed class A2aRemoteClient(
                     },
                     Configuration = new SendMessageConfiguration { ReturnImmediately = true },
                 };
-                var rpcTimeout = timeout > TimeSpan.Zero && timeout < DefaultRpcTimeout ? timeout : DefaultRpcTimeout;
+                var deadline = timeout == Timeout.InfiniteTimeSpan
+                    ? (DateTimeOffset?)null
+                    : _clock.GetUtcNow().Add(timeout);
+                var rpcTimeout = ResolveRpcTimeout(deadline, _clock);
                 var response = await RunWithRpcTimeoutAsync(
                     rpcTimeout,
                     _clock,
@@ -114,7 +117,7 @@ public sealed class A2aRemoteClient(
                 if (response.Task is not { } task)
                     return new A2aTaskResult(true, null, response.Message is { } direct ? Join(direct.Parts) : null, null);
                 if (wait)
-                    task = await PollAsync(client, task, timeout, _clock, ct).ConfigureAwait(false);
+                    task = await PollAsync(client, task, deadline, _clock, ct).ConfigureAwait(false);
                 return new A2aTaskResult(true, View(task), null, null);
             },
             cancellationToken);
@@ -152,8 +155,11 @@ public sealed class A2aRemoteClient(
             target,
             async (client, ct) =>
             {
-                var task = await GetTaskWithTimeoutAsync(client, taskId, _clock, ct).ConfigureAwait(false);
-                task = await PollAsync(client, task, timeout, _clock, ct).ConfigureAwait(false);
+                var deadline = timeout == Timeout.InfiniteTimeSpan
+                    ? (DateTimeOffset?)null
+                    : _clock.GetUtcNow().Add(timeout);
+                var task = await GetTaskWithTimeoutAsync(client, taskId, ResolveRpcTimeout(deadline, _clock), _clock, ct).ConfigureAwait(false);
+                task = await PollAsync(client, task, deadline, _clock, ct).ConfigureAwait(false);
                 if (!IsTerminal(task.Status.State))
                     throw new TimeoutException($"Timed out waiting for agent execution {agentId.Value} (target {safeTargetId}) after {timeout}.");
                 return new A2aTaskResult(true, View(task), null, null);
@@ -448,13 +454,24 @@ public sealed class A2aRemoteClient(
         }
     }
 
+    private static TimeSpan ResolveRpcTimeout(DateTimeOffset? deadline, TimeProvider clock)
+    {
+        if (deadline is not { } limit)
+            return DefaultRpcTimeout;
+        var remaining = limit - clock.GetUtcNow();
+        if (remaining <= TimeSpan.Zero)
+            return TimeSpan.FromMilliseconds(1);
+        return remaining < DefaultRpcTimeout ? remaining : DefaultRpcTimeout;
+    }
+
     private static Task<AgentTask> GetTaskWithTimeoutAsync(
         A2AClient client,
         string taskId,
+        TimeSpan rpcTimeout,
         TimeProvider clock,
         CancellationToken cancellationToken)
         => RunWithRpcTimeoutAsync(
-            DefaultRpcTimeout,
+            rpcTimeout,
             clock,
             "GetTask",
             ct => client.GetTaskAsync(new GetTaskRequest { Id = taskId }, ct),
@@ -463,13 +480,10 @@ public sealed class A2aRemoteClient(
     private static async Task<AgentTask> PollAsync(
         A2AClient client,
         AgentTask task,
-        TimeSpan timeout,
+        DateTimeOffset? deadline,
         TimeProvider clock,
         CancellationToken cancellationToken)
     {
-        var deadline = timeout == Timeout.InfiniteTimeSpan
-            ? (DateTimeOffset?)null
-            : clock.GetUtcNow().Add(timeout);
         var delayMs = AgentExecutionHandlePolling.DefaultPollInitialDelayMs;
         try
         {
@@ -482,12 +496,15 @@ public sealed class A2aRemoteClient(
                         break;
                     var stepDelay = Math.Min(delayMs, Math.Max(1, (int)Math.Ceiling(remaining.TotalMilliseconds)));
                     await Task.Delay(TimeSpan.FromMilliseconds(stepDelay), clock, cancellationToken).ConfigureAwait(false);
+                    remaining = limit - clock.GetUtcNow();
+                    if (remaining <= TimeSpan.Zero)
+                        break;
                 }
                 else
                 {
                     await Task.Delay(TimeSpan.FromMilliseconds(delayMs), clock, cancellationToken).ConfigureAwait(false);
                 }
-                task = await GetTaskWithTimeoutAsync(client, task.Id, clock, cancellationToken).ConfigureAwait(false);
+                task = await GetTaskWithTimeoutAsync(client, task.Id, ResolveRpcTimeout(deadline, clock), clock, cancellationToken).ConfigureAwait(false);
                 delayMs = Math.Min(delayMs * 2, AgentExecutionHandlePolling.DefaultPollMaxDelayMs);
             }
             return task;

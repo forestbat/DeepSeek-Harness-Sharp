@@ -1,4 +1,3 @@
-using Dsh.Agent;
 using Dsh.Core;
 using Dsh.Llm;
 
@@ -49,14 +48,4 @@ public interface IChildHandle
     string Id { get; }
     Task<ChildResult> Result { get; }
     Task DisposeAsync();
-}
-
-public interface IChildPort
-{
-    Task<IChildHandle> StartAsync(ChildStartRequest request);
-
-    Task<IChildHandle> StartAsync(ChildStartRequest request, string? target, AgentBackendKind? backend)
-        => AgentTargetResolver.IsLocalTarget(target, backend)
-            ? StartAsync(request)
-            : throw new WorkflowError("remote agent() target is not supported by this child port", WorkflowErrorCodes.UnsupportedOption);
 }

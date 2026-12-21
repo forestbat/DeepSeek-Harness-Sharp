@@ -29,7 +29,7 @@ public sealed class WorkflowExecution
     private readonly string _program;
     private readonly WorkerLimits _limits;
     private readonly WorkflowExecutionObserver _observer;
-    private readonly IChildPort _children;
+    private readonly Func<ChildStartRequest, string?, AgentBackendKind?, Task<IChildHandle>> _startChild;
     private readonly SubprocessService _subprocess;
     private readonly string _cwd;
     private readonly CancellationTokenSource _cts = new();
@@ -44,14 +44,14 @@ public sealed class WorkflowExecution
         string program,
         WorkerLimits limits,
         WorkflowExecutionObserver observer,
-        IChildPort children,
+        Func<ChildStartRequest, string?, AgentBackendKind?, Task<IChildHandle>> startChild,
         SubprocessService subprocess,
         string cwd)
     {
         _program = program;
         _limits = limits;
         _observer = observer;
-        _children = children;
+        _startChild = startChild;
         _subprocess = subprocess;
         _cwd = cwd;
     }
@@ -254,10 +254,7 @@ public sealed class WorkflowExecution
             try
             {
                 var startRequest = new ChildStartRequest(prompt, opts.Schema, opts.Provider, opts.Model);
-                var isRemote = !AgentTargetResolver.IsLocalTarget(opts.Target, opts.Backend);
-                run = isRemote
-                    ? await _children.StartAsync(startRequest, opts.Target, opts.Backend)
-                    : await _children.StartAsync(startRequest);
+                run = await _startChild(startRequest, opts.Target, opts.Backend);
             }
             catch (WorkflowError)
             {

@@ -98,10 +98,12 @@ public sealed class RemoteAgentExecutionSession : IAsyncDisposable
         var effectiveRequest = request.WaitTimeout is null && waitTimeout is not null
             ? request with { WaitTimeout = waitTimeout }
             : request;
-        using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(_ownAbort.Token);
+        var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(_ownAbort.Token);
         if (effectiveTimeout != Timeout.InfiniteTimeSpan)
             deadlineCts.CancelAfter(effectiveTimeout);
         Task<IAgentExecutionHandle>? dispatchTask = null;
+        Task<AgentExecutionSnapshot>? waitTask = null;
+        var ctsOwnershipTransferred = false;
         try
         {
             dispatchTask = _router.DispatchAsync(effectiveRequest, deadlineCts.Token);
@@ -116,14 +118,14 @@ public sealed class RemoteAgentExecutionSession : IAsyncDisposable
                 throw new OperationCanceledException(_ownAbort.Token);
             }
 
-            var waitTask = handle.WaitForCompletionAsync(deadlineCts.Token);
+            waitTask = handle.WaitForCompletionAsync(deadlineCts.Token);
             return effectiveTimeout == Timeout.InfiniteTimeSpan
                 ? await waitTask.ConfigureAwait(false)
                 : await waitTask.WaitAsync(effectiveTimeout, _ownAbort.Token).ConfigureAwait(false);
         }
         catch (TimeoutException error)
         {
-            FailBeforeHandleOrCancel(error, dispatchTask);
+            ctsOwnershipTransferred = FailBeforeHandleOrCancel(error, dispatchTask, waitTask, deadlineCts);
             if (Volatile.Read(ref _handle) is { } handle)
                 await BestEffortCancelAsync(handle).ConfigureAwait(false);
             throw;
@@ -131,7 +133,7 @@ public sealed class RemoteAgentExecutionSession : IAsyncDisposable
         catch (OperationCanceledException) when (!_ownAbort.IsCancellationRequested && effectiveTimeout != Timeout.InfiniteTimeSpan)
         {
             var timeoutError = new TimeoutException($"Timed out waiting for remote agent execution (target {effectiveRequest.TargetId ?? "unknown"}) after {effectiveTimeout}.");
-            FailBeforeHandleOrCancel(timeoutError, dispatchTask);
+            ctsOwnershipTransferred = FailBeforeHandleOrCancel(timeoutError, dispatchTask, waitTask, deadlineCts);
             if (Volatile.Read(ref _handle) is { } handle)
                 await BestEffortCancelAsync(handle).ConfigureAwait(false);
             throw timeoutError;
@@ -139,19 +141,21 @@ public sealed class RemoteAgentExecutionSession : IAsyncDisposable
         catch (OperationCanceledException)
         {
             _handleReady.TrySetCanceled(_ownAbort.Token);
-            TrackLateHandle(dispatchTask);
+            ctsOwnershipTransferred = TrackLateCleanup(dispatchTask, waitTask, deadlineCts);
             if (Volatile.Read(ref _handle) is { } handle)
                 await BestEffortCancelAsync(handle).ConfigureAwait(false);
             throw;
         }
         catch (Exception error)
         {
-            FailBeforeHandleOrCancel(error, dispatchTask);
+            ctsOwnershipTransferred = FailBeforeHandleOrCancel(error, dispatchTask, waitTask, deadlineCts);
             throw;
         }
         finally
         {
             Interlocked.Exchange(ref _settled, 1);
+            if (!ctsOwnershipTransferred)
+                deadlineCts.Dispose();
         }
     }
 
@@ -180,19 +184,35 @@ public sealed class RemoteAgentExecutionSession : IAsyncDisposable
         _ownAbort.Dispose();
     }
 
-    private void FailBeforeHandleOrCancel(Exception error, Task<IAgentExecutionHandle>? dispatchTask)
+    private bool FailBeforeHandleOrCancel(
+        Exception error,
+        Task<IAgentExecutionHandle>? dispatchTask,
+        Task<AgentExecutionSnapshot>? waitTask,
+        CancellationTokenSource deadlineCts)
     {
         _handleReady.TrySetException(error);
-        TrackLateHandle(dispatchTask);
+        return TrackLateCleanup(dispatchTask, waitTask, deadlineCts);
     }
 
-    private void TrackLateHandle(Task<IAgentExecutionHandle>? dispatchTask)
+    private bool TrackLateCleanup(
+        Task<IAgentExecutionHandle>? dispatchTask,
+        Task<AgentExecutionSnapshot>? waitTask,
+        CancellationTokenSource deadlineCts)
     {
         if (Volatile.Read(ref _handle) is null && dispatchTask is not null)
-            Volatile.Write(ref _lateDispatchCleanup, CleanupLateHandleAsync(dispatchTask));
+        {
+            Volatile.Write(ref _lateDispatchCleanup, CleanupLateHandleAsync(dispatchTask, deadlineCts));
+            return true;
+        }
+        if (waitTask is not null && !waitTask.IsCompleted)
+        {
+            _ = DisposeCtsWhenCompletedAsync(waitTask, deadlineCts);
+            return true;
+        }
+        return false;
     }
 
-    private static async Task CleanupLateHandleAsync(Task<IAgentExecutionHandle> dispatchTask)
+    private static async Task CleanupLateHandleAsync(Task<IAgentExecutionHandle> dispatchTask, CancellationTokenSource deadlineCts)
     {
         try
         {
@@ -210,6 +230,26 @@ public sealed class RemoteAgentExecutionSession : IAsyncDisposable
         catch (Exception)
         {
             // Dispatch itself failed or honored cancellation before creating a handle.
+        }
+        finally
+        {
+            deadlineCts.Dispose();
+        }
+    }
+
+    private static async Task DisposeCtsWhenCompletedAsync(Task task, CancellationTokenSource deadlineCts)
+    {
+        try
+        {
+            await task.ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // Best-effort observation of remaining wait before releasing its linked CancellationTokenSource.
+        }
+        finally
+        {
+            deadlineCts.Dispose();
         }
     }
 

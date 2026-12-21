@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Threading.Channels;
 using Dsh.A2A;
 using Dsh.Agent;
 using Dsh.AgentAdapters;
@@ -485,9 +486,7 @@ public sealed class ExecutionBackendsRegressionTests
         var handle = await backend.DispatchedHandle.Task.WaitAsync(Ct);
         Assert.False(backend.LastRequest!.WaitForCompletion);
 
-        // Steer reaches the active remote handle asynchronously via SendMessageAsync, whereas sync InjectChild rejects remote runs.
-        Assert.Throws<NotSupportedException>(() =>
-            subagents.InjectChild(parent.Id, run.Id, [new TextBlock("sync-rejected")]));
+        // Steer reaches the active remote handle asynchronously via SendMessageAsync.
         Assert.True(await subagents.SendMessageAsync(
             parent, "child", run.Id.Value, [new TextBlock("focus on tests")], AgentMessageIntent.Steer, Ct));
         var steered = await handle.SteerReceived.Task.WaitAsync(Ct);
@@ -2462,6 +2461,14 @@ public sealed class ExecutionBackendsRegressionTests
             Assert.False(hostClient.Supports(HostProtocol.MessageCorrelationCapability));
             await hostClient.DisposeAsync();
             await serveTask.WaitAsync(TimeSpan.FromSeconds(5), Ct);
+
+            // Session-options capability coupling routes CreateSessionForClientAsync(request) to CreateSessionAsync(request).
+            IRemoteSessionBackend optionsCreateOnly = new OptionsCreateOnlySessionBackend();
+            var createdWithDepth = await optionsCreateOnly.CreateSessionForClientAsync(
+                new RemoteSessionCreateRequest("/tmp/w", null, null, DelegationDepth: 3),
+                "cli",
+                Ct);
+            Assert.Equal("depth-3", createdWithDepth.Id);
         }
         finally
         {
@@ -2551,15 +2558,14 @@ public sealed class ExecutionBackendsRegressionTests
         Assert.Contains("structured output schema is only supported for local workflow agent targets", schemaRes.Error ?? "", StringComparison.Ordinal);
         Assert.DoesNotContain("agent() could not start a child:", schemaRes.Error ?? "", StringComparison.Ordinal);
 
-        // 2. Direct WorkflowExecution rethrows WorkflowError thrown by IChildPort without rewriting to AgentStart.
-        var port = new RejectingWorkflowChildPort();
+        // 2. Direct WorkflowExecution rethrows WorkflowError thrown by its start delegate without rewriting to AgentStart.
         var observer = new WorkflowExecutionObserver(_ => { }, _ => { }, _ => { }, _ => { });
         var program = WorkflowProgram.Build("""return await agent("remote", new JsonObject { ["target"] = "fleet:worker" });""", null, 4096);
         var exec = new WorkflowExecution(
             program,
             new WorkerLimits(2, 4, 4, 15_000),
             observer,
-            port,
+            (_, _, _) => throw new WorkflowError("remote agent() target is not supported by this child port", WorkflowErrorCodes.UnsupportedOption),
             subprocess,
             Environment.CurrentDirectory);
         var directEx = await Assert.ThrowsAsync<WorkflowError>(() =>
@@ -2626,21 +2632,27 @@ public sealed class ExecutionBackendsRegressionTests
         var statusSnap = await handle.GetStatusAsync(Ct);
         Assert.Equal("fresh-task2-output", statusSnap.Output);
 
-        // 2. PollAsync initializes deadline from the injected TimeProvider rather than DateTimeOffset.UtcNow.
-        var historicalClock = new FakeTimeProvider(new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        // 2A. PollAsync initializes deadline from the injected TimeProvider rather than DateTimeOffset.UtcNow (deterministic timers).
+        var historicalClock = new SignalTimeProvider(new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero));
         var getTaskPolls = 0;
-        var sendReturned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hangGetTask = false;
+        var getTaskEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var clockApp = await TestA2aServer.StartAsync(
             onRpc: async (http, id, method, _) =>
             {
                 if (method == "SendMessage")
                 {
                     await V050TestHelpers.WriteA2aTaskRpcAsync(http, id, "task-clock", "ctx-clock", "TASK_STATE_WORKING", null, Ct);
-                    sendReturned.TrySetResult();
                     return;
                 }
                 if (method == "GetTask")
                 {
+                    if (hangGetTask)
+                    {
+                        getTaskEntered.TrySetResult();
+                        await Task.Delay(Timeout.InfiniteTimeSpan, http.RequestAborted);
+                        return;
+                    }
                     Interlocked.Increment(ref getTaskPolls);
                     await V050TestHelpers.WriteA2aTaskRpcAsync(http, id, "task-clock", "ctx-clock", "TASK_STATE_WORKING", null, Ct, wrapInTask: false);
                 }
@@ -2648,23 +2660,26 @@ public sealed class ExecutionBackendsRegressionTests
             cardName: "clock-agent",
             cancellationToken: Ct);
         using var clockClient = new A2aRemoteClient(new Dictionary<string, A2aRemoteSettings>(), clock: historicalClock);
-        var pollTask = clockClient.SendAsync(clockApp.BaseUrl, "poll-clock", wait: true, TimeSpan.FromMilliseconds(150), null, Ct);
-        await sendReturned.Task.WaitAsync(Ct);
-        var steps = 0;
-        var advancer = Task.Run(async () =>
-        {
-            while (!pollTask.IsCompleted && steps < 40)
-            {
-                steps++;
-                historicalClock.Advance(TimeSpan.FromMilliseconds(60));
-                await Task.Delay(5, Ct);
-            }
-        }, Ct);
+        var pollTask = clockClient.SendAsync(clockApp.BaseUrl, "poll-clock", wait: true, TimeSpan.FromMilliseconds(250), null, Ct);
+        await historicalClock.WaitNextTimerAsync(d => d == TimeSpan.FromMilliseconds(100), Ct);
+        historicalClock.Advance(TimeSpan.FromMilliseconds(100));
+        await historicalClock.WaitNextTimerAsync(d => d == TimeSpan.FromMilliseconds(150), Ct);
+        await historicalClock.WaitNextTimerAsync(d => d == TimeSpan.FromMilliseconds(150), Ct);
+        historicalClock.Advance(TimeSpan.FromMilliseconds(150));
+
         var timedOutTask = await pollTask.WaitAsync(TimeSpan.FromSeconds(5), Ct);
-        await advancer;
         Assert.Equal("Working", timedOutTask.Task?.State);
-        Assert.True(getTaskPolls >= 1, $"expected at least 1 GetTask poll, got {getTaskPolls}");
-        Assert.True(steps < 20, $"expected deadline to elapse cleanly via FakeTimeProvider, took {steps} steps");
+        Assert.Equal(1, getTaskPolls);
+
+        // 2B. SendAsync(wait: true) bounds hanging GetTask RPC by remaining poll budget rather than 30s DefaultRpcTimeout.
+        hangGetTask = true;
+        var hangPollTask = clockClient.SendAsync(clockApp.BaseUrl, "hang-gettask", wait: true, TimeSpan.FromMilliseconds(250), null, Ct);
+        await historicalClock.WaitNextTimerAsync(d => d == TimeSpan.FromMilliseconds(100), Ct);
+        historicalClock.Advance(TimeSpan.FromMilliseconds(100));
+        await getTaskEntered.Task.WaitAsync(Ct);
+        await historicalClock.WaitNextTimerAsync(d => d == TimeSpan.FromMilliseconds(150), Ct);
+        historicalClock.Advance(TimeSpan.FromMilliseconds(150));
+        await Assert.ThrowsAsync<TimeoutException>(() => hangPollTask.WaitAsync(TimeSpan.FromSeconds(5), Ct));
     }
 
     [Fact]
@@ -2706,10 +2721,15 @@ public sealed class ExecutionBackendsRegressionTests
         var runResult = await childRun.Result.WaitAsync(Ct);
         Assert.Equal(SubagentStopReason.Error, runResult.StopReason);
 
-        // 2. Timed-out dispatch preserves TimeoutException for SendSteerAsync and cancels + disposes any late handle.
+        // 2. Timed-out dispatch preserves TimeoutException, keeps late dispatch token usable until completion, and cleans up late handle.
         reg1.Dispose();
         var releaseLate = new TaskCompletionSource<ControlledBackend.ControlledHandle>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var slowBackend = new ControlledBackend(AgentBackendKind.Fleet, "fleet:late-start", (_, _) => releaseLate.Task);
+        CancellationToken capturedDispatchCt = default;
+        var slowBackend = new ControlledBackend(AgentBackendKind.Fleet, "fleet:late-start", async (_, dispatchCt) =>
+        {
+            capturedDispatchCt = dispatchCt;
+            return await releaseLate.Task.ConfigureAwait(false);
+        });
         using var reg2 = router.RegisterBackend(slowBackend);
 
         await using var session = new RemoteAgentExecutionSession(router, Ct);
@@ -2718,6 +2738,14 @@ public sealed class ExecutionBackendsRegressionTests
             Prompt: "slow-dispatch",
             WaitForCompletion: false), TimeSpan.FromMilliseconds(40)));
         await Assert.ThrowsAsync<TimeoutException>(() => session.SendSteerAsync("steer-after-timeout"));
+
+        // Backend token registration after DispatchAndWaitAsync timeout must not hit ObjectDisposedException.
+        Assert.True(capturedDispatchCt.IsCancellationRequested);
+        using (var postTimeoutLinked = CancellationTokenSource.CreateLinkedTokenSource(capturedDispatchCt))
+        using (capturedDispatchCt.Register(() => { }))
+        {
+            Assert.True(postTimeoutLinked.IsCancellationRequested);
+        }
 
         var lateHandle = new ControlledBackend.ControlledHandle(
             AgentId.New(), SessionId.Create("late-sess"), AgentBackendKind.Fleet, "fleet:late-start");
@@ -2739,9 +2767,50 @@ public sealed class ExecutionBackendsRegressionTests
         Assert.False(await doneSession.SendSteerAsync("late-after-done"));
     }
 
-    private sealed class RejectingWorkflowChildPort : IChildPort
+    private sealed class OptionsCreateOnlySessionBackend : IRemoteSessionBackend
     {
-        public Task<IChildHandle> StartAsync(ChildStartRequest request)
+        public bool SupportsSessionOptions => true;
+        public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([]);
+        public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken)
+            => throw new NotSupportedException("expected RemoteSessionCreateRequest overload");
+        public Task<RemoteSessionSummary> CreateSessionAsync(RemoteSessionCreateRequest request, CancellationToken cancellationToken)
+            => Task.FromResult(new RemoteSessionSummary(
+                $"depth-{request.DelegationDepth}", request.Cwd, HostSessionStatuses.Idle, 0, $"depth-{request.DelegationDepth}", null, 0));
+        public Task<RemoteSessionSummary> ResumeSessionAsync(string sessionId, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken)
             => throw new NotSupportedException();
+        public Task<RemoteSessionSnapshot> GetSessionSnapshotAsync(string sessionId, long fromEvent, int maxEvents, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+        public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken)
+            => Task.CompletedTask;
+        public Task InterruptAsync(string sessionId, CancellationToken cancellationToken)
+            => Task.CompletedTask;
+        public Task<IReadOnlyList<string>> ListToolsAsync(string sessionId, CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<string>>([]);
+        public Task<RemoteHostStream<RemoteSessionEvent>> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+    }
+
+    private sealed class SignalTimeProvider(DateTimeOffset start) : FakeTimeProvider(start)
+    {
+        private readonly Channel<TimeSpan> _timers = Channel.CreateUnbounded<TimeSpan>();
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = base.CreateTimer(callback, state, dueTime, period);
+            if (dueTime > TimeSpan.Zero && dueTime != Timeout.InfiniteTimeSpan)
+                _timers.Writer.TryWrite(dueTime);
+            return timer;
+        }
+
+        public async Task<TimeSpan> WaitNextTimerAsync(Func<TimeSpan, bool> predicate, CancellationToken ct)
+        {
+            await foreach (var due in _timers.Reader.ReadAllAsync(ct))
+            {
+                if (predicate(due))
+                    return due;
+            }
+            throw new InvalidOperationException("Timer channel closed");
+        }
     }
 }

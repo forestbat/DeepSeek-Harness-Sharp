@@ -110,14 +110,17 @@ public interface IRemoteSessionBackend
     Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken);
     Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, MessageAttribution? attribution, CancellationToken cancellationToken)
         => SendMessageAsync(sessionId, text, images, cancellationToken);
+    /** Override and set SupportsMessageCorrelation to true when persisting messageId onto UserMessage.Id. */
     Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, MessageAttribution? attribution, string? messageId, CancellationToken cancellationToken)
         => SendMessageAsync(sessionId, text, images, attribution, cancellationToken);
     Task InterruptAsync(string sessionId, CancellationToken cancellationToken);
     Task<IReadOnlyList<string>> ListToolsAsync(string sessionId, CancellationToken cancellationToken);
     Task<RemoteHostStream<RemoteSessionEvent>> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken);
 
+    /** Implementations returning true must override CreateSessionAsync(RemoteSessionCreateRequest, CancellationToken) or CreateSessionForClientAsync(RemoteSessionCreateRequest, string?, CancellationToken). */
     bool SupportsSessionOptions => false;
 
+    /** Implementations returning true must persist messageId in SendMessageAsync(..., string? messageId, ...) or SendMessageForClientAsync(..., string? messageId, ...). */
     bool SupportsMessageCorrelation => false;
 
     Task<RemoteSessionSummary> CreateSessionAsync(RemoteSessionCreateRequest request, CancellationToken cancellationToken)
@@ -127,7 +130,9 @@ public interface IRemoteSessionBackend
         => CreateSessionAsync(cwd, route, provider, cancellationToken);
 
     Task<RemoteSessionSummary> CreateSessionForClientAsync(RemoteSessionCreateRequest request, string? clientName, CancellationToken cancellationToken)
-        => CreateSessionForClientAsync(request.Cwd, request.Route, request.Provider, clientName, cancellationToken);
+        => SupportsSessionOptions
+            ? CreateSessionAsync(request, cancellationToken)
+            : CreateSessionForClientAsync(request.Cwd, request.Route, request.Provider, clientName, cancellationToken);
 
     Task<RemoteSessionSummary> ResumeSessionForClientAsync(string sessionId, RemoteModelRoute? route, RemoteProviderSpec? provider, string? clientName, CancellationToken cancellationToken)
         => ResumeSessionAsync(sessionId, route, provider, cancellationToken);
