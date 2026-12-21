@@ -550,6 +550,7 @@ public static class HostProtocolCatalog
             ["NetworkReload"] = NetworkProtocol.ReloadCapability,
             ["SoftwareManage"] = SoftwareProtocol.Capability,
             ["AgentMesh"] = MeshProtocol.CapabilityMesh,
+            ["AgentDiscovery"] = MeshProtocol.CapabilityDiscovery,
             ["CollabRooms"] = MeshProtocol.CapabilityRooms,
             ["ChannelsIngress"] = MeshProtocol.CapabilityChannels,
             ["LogSlice"] = HostProtocol.LogSliceCapability,

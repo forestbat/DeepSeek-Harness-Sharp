@@ -345,6 +345,30 @@ public partial interface IMeshRpc
     [JsonRpcMethod(MeshProtocol.MethodAgentsList)]
     Task<IReadOnlyList<AgentProfile>> ListAgentsAsync(CancellationToken cancellationToken = default);
 
+    [JsonRpcMethod(MeshProtocol.MethodAgentsDiscover)]
+    Task<IReadOnlyList<AgentDiscoveryEntry>> DiscoverAgentsAsync(AgentDiscoveryQuery request, CancellationToken cancellationToken = default);
+
+    [JsonRpcMethod(MeshProtocol.MethodAgentsDispatch)]
+    Task<AgentExecutionSnapshot> DispatchAgentAsync(RemoteMeshDispatchRequest request, CancellationToken cancellationToken = default);
+
+    [JsonRpcMethod(MeshProtocol.MethodAgentsRead)]
+    Task<AgentOutputSnapshot> ReadAgentOutputAsync(RemoteMeshReadRequest request, CancellationToken cancellationToken = default);
+
+    [JsonRpcMethod(MeshProtocol.MethodAgentsWait)]
+    Task<AgentExecutionSnapshot> WaitAgentAsync(RemoteMeshWaitRequest request, CancellationToken cancellationToken = default);
+
+    [JsonRpcMethod(MeshProtocol.MethodAgentsCancel)]
+    Task<bool> CancelAgentAsync(RemoteMeshAgentRef request, CancellationToken cancellationToken = default);
+
+    [JsonRpcMethod(MeshProtocol.MethodBoardRead)]
+    Task<HostBoardSnapshot> ReadBoardAsync(HostBoardReadRequest request, CancellationToken cancellationToken = default);
+
+    [JsonRpcMethod(MeshProtocol.MethodBoardPost)]
+    Task<HostBoardMessageInfo> PostBoardAsync(HostBoardPostRequest request, CancellationToken cancellationToken = default);
+
+    [JsonRpcMethod(MeshProtocol.MethodPeersLan)]
+    Task<IReadOnlyList<LanPeerBeacon>> ListLanPeersAsync(CancellationToken cancellationToken = default);
+
     [JsonRpcMethod(MeshProtocol.MethodAgentsCreate)]
     Task<AgentProfile> CreateAgentAsync(AgentProfileRegistration request, CancellationToken cancellationToken = default);
 

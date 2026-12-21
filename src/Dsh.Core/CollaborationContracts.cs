@@ -112,7 +112,6 @@ public interface ICollaborationRoomService
     CollaborationRoom? GetRoom(RoomId roomId);
 
     IReadOnlyList<CollaborationRoom> ListRoomsFor(string principalId);
-
     Task<CollaborationRoom> SetParticipantRoleAsync(
         RoomId roomId,
         MessagePrincipal actor,
