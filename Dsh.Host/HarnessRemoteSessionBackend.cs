@@ -15,6 +15,9 @@ namespace Dsh.Host;
 internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, ExternalAgentSessions agents)
     : IRemoteSessionBackend, IRemoteLogSliceBackend, IRemoteLogChunkBackend
 {
+    public bool SupportsSessionOptions => true;
+
+    public bool SupportsMessageCorrelation => true;
     public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken)
     {
         var byId = new Dictionary<string, RemoteSessionSummary>(StringComparer.Ordinal);
@@ -37,18 +40,34 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
         return Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([.. byId.Values.OrderByDescending(info => info.UpdatedAt)]);
     }
 
-    public async Task<RemoteSessionSummary> CreateSessionAsync(string cwd, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken)
+    public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, RemoteModelRoute? route, RemoteProviderSpec? provider, CancellationToken cancellationToken)
+        => CreateSessionAsync(new RemoteSessionCreateRequest(cwd, route, provider), cancellationToken);
+
+    public async Task<RemoteSessionSummary> CreateSessionAsync(RemoteSessionCreateRequest request, CancellationToken cancellationToken)
     {
-        var resolved = HostPathPolicy.Expand(cwd);
-        // 用户此刻选的模型就是这个新会话的初始选择; 没给选择时用宿主默认。
+        var resolved = HostPathPolicy.Expand(request.Cwd);
+        var defaults = runtime.DefaultAgentOptions;
+        // 用户此刻选的模型就是这个新会话的初始选择; 缺省字段时用宿主默认补齐。
+        var options = HostModelSelection.AgentOptionsFor(request.Route);
+        if (options is null && request.Route is { } partialRoute)
+        {
+            options = new AgentOptions(
+                string.IsNullOrWhiteSpace(partialRoute.Provider) ? defaults.Provider : partialRoute.Provider,
+                string.IsNullOrWhiteSpace(partialRoute.Model) ? defaults.Model : partialRoute.Model,
+                string.IsNullOrWhiteSpace(partialRoute.ReasoningEffort)
+                    ? defaults.ReasoningEffort
+                    : ReasoningEffortId.Create(partialRoute.ReasoningEffort),
+                defaults.MaxTokens);
+        }
         var handle = await runtime.Registry.Create(
-            new CreateAgentOptions(Cwd: resolved, AgentOptions: HostModelSelection.AgentOptionsFor(route) ?? runtime.DefaultAgentOptions), cancellationToken).ConfigureAwait(false);
+            new CreateAgentOptions(Cwd: resolved, AgentOptions: options ?? defaults, DelegationDepth: request.DelegationDepth),
+            cancellationToken).ConfigureAwait(false);
         runtime.Own(handle);
         runtime.Track(handle.Agent);
-        HostModelSelection.BindProvider(runtime, handle.Agent.Id.Value, provider);
+        HostModelSelection.BindProvider(runtime, handle.Agent.Id.Value, request.Provider);
         // 新建会话: 客户端的当前选择就是它的初始选择(用户此刻确实选了它)。
-        HostModelSelection.SelectRoute(handle.Agent, route);
-        HostModelSelection.RememberRoute(runtime, handle.Agent.Id.Value, route);
+        HostModelSelection.SelectRoute(handle.Agent, request.Route);
+        HostModelSelection.RememberRoute(runtime, handle.Agent.Id.Value, request.Route);
         return Describe(handle.Agent);
     }
 
@@ -245,6 +264,16 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
     }
 
     public async Task<RemoteSessionSummary> CreateSessionForClientAsync(
+        RemoteSessionCreateRequest request,
+        string? clientName,
+        CancellationToken cancellationToken)
+    {
+        var summary = await CreateSessionAsync(request, cancellationToken).ConfigureAwait(false);
+        RecordClientContext(summary.Id, clientName);
+        return summary;
+    }
+
+    public async Task<RemoteSessionSummary> CreateSessionForClientAsync(
         string cwd,
         RemoteModelRoute? route,
         RemoteProviderSpec? provider,
@@ -275,9 +304,19 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
         MessageAttribution? attribution,
         string? clientName,
         CancellationToken cancellationToken)
+        => SendMessageForClientAsync(sessionId, text, images, attribution, clientName, messageId: null, cancellationToken);
+
+    public Task SendMessageForClientAsync(
+        string sessionId,
+        string text,
+        IReadOnlyList<RemoteImageBlock> images,
+        MessageAttribution? attribution,
+        string? clientName,
+        string? messageId,
+        CancellationToken cancellationToken)
     {
         RecordClientContext(sessionId, clientName);
-        return SendMessageAsync(sessionId, text, images, attribution, cancellationToken);
+        return SendMessageAsync(sessionId, text, images, attribution, messageId, cancellationToken);
     }
 
     private void RecordClientContext(string sessionId, string? clientName)
@@ -290,7 +329,7 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
     }
 
     public Task SendMessageAsync(string sessionId, string text, IReadOnlyList<RemoteImageBlock> images, CancellationToken cancellationToken)
-        => SendMessageAsync(sessionId, text, images, attribution: null, cancellationToken);
+        => SendMessageAsync(sessionId, text, images, attribution: null, messageId: null, cancellationToken);
 
     public Task SendMessageAsync(
         string sessionId,
@@ -298,13 +337,29 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
         IReadOnlyList<RemoteImageBlock> images,
         MessageAttribution? attribution,
         CancellationToken cancellationToken)
+        => SendMessageAsync(sessionId, text, images, attribution, messageId: null, cancellationToken);
+
+    public Task SendMessageAsync(
+        string sessionId,
+        string text,
+        IReadOnlyList<RemoteImageBlock> images,
+        MessageAttribution? attribution,
+        string? messageId,
+        CancellationToken cancellationToken)
     {
+        var senderLabel = attribution is null
+            ? null
+            : string.IsNullOrWhiteSpace(attribution.Sender.DisplayName)
+                ? attribution.Sender.Id
+                : attribution.Sender.DisplayName;
         if (agents.IsAcp(sessionId))
         {
-            agents.Prompt(sessionId, text, attribution);
+            agents.Prompt(sessionId, text, attribution, messageId);
             return Task.CompletedTask;
         }
         var content = new List<ContentBlock>();
+        if (senderLabel is not null)
+            content.Add(new TextBlock($"[{senderLabel}]"));
         if (text.Length > 0)
             content.Add(new TextBlock(text));
         if (images.Count > 0 && runtime.App.Ctx.Get<IAttachmentStore>(FileAttachmentStore.ServiceName, false) is { } store)
@@ -316,6 +371,8 @@ internal sealed class HarnessRemoteSessionBackend(HarnessRemoteRuntime runtime, 
             ? AgentEnvelopeFactory.CreateRemoteRoomPromptSource()
             : null;
         var userMessage = MessageFactory.CreateUserMessage(content, source);
+        if (!string.IsNullOrWhiteSpace(messageId))
+            userMessage = userMessage with { Id = MessageId.Create(messageId) };
         var agent = runtime.Require(sessionId);
         if (attribution is not null && agent is AgentLoopAgent loopAgent)
             loopAgent.SetMessageAttribution(userMessage.Id, attribution);

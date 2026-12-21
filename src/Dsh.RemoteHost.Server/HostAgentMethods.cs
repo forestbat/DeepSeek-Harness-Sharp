@@ -40,7 +40,7 @@ internal sealed class HostAgentMethods(
         {
             _ = authorize(new(HostShareCapabilities.Agent, SessionCwd: RequireCwd(request.SessionId), Action: HostAction.SendMessage));
         }
-        await backend.PromptAgentForClientAsync(request.SessionId, request.Text, attribution, clientNameLookup?.Invoke(), cancellationToken).ConfigureAwait(false);
+        await backend.PromptAgentForClientAsync(request.SessionId, request.Text, attribution, clientNameLookup?.Invoke(), request.MessageId, cancellationToken).ConfigureAwait(false);
         return true;
     }
 

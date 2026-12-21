@@ -21,24 +21,35 @@ internal sealed class HarnessRemoteAgentBackend(
         if (request.AgentKind != HostAgentKinds.Dsharp)
             return await agents.StartAsync(request, cancellationToken).ConfigureAwait(false);
         var directory = await ExternalAgentSessions.PrepareDirectoryAsync(request.ProjectPath, request.Worktree, cancellationToken).ConfigureAwait(false);
-        var created = await session.CreateSessionForClientAsync(directory, request.Route, request.Provider, clientName, cancellationToken).ConfigureAwait(false);
+        var created = request.DelegationDepth is not null && session.SupportsSessionOptions
+            ? await session.CreateSessionForClientAsync(
+                new RemoteSessionCreateRequest(directory, request.Route, request.Provider, request.DelegationDepth),
+                clientName,
+                cancellationToken).ConfigureAwait(false)
+            : await session.CreateSessionForClientAsync(directory, request.Route, request.Provider, clientName, cancellationToken).ConfigureAwait(false);
         if (request.InitialPrompt is { } prompt)
             await session.SendMessageForClientAsync(created.Id, prompt, [], attribution: null, clientName, cancellationToken).ConfigureAwait(false);
         return runtime.Sessions.Get(created.Id) ?? throw new InvalidOperationException($"session {created.Id} was not registered");
     }
 
     public Task PromptAgentAsync(string sessionId, string text, MessageAttribution? attribution, CancellationToken cancellationToken)
-        => PromptAgentForClientAsync(sessionId, text, attribution, clientName: null, cancellationToken);
+        => PromptAgentForClientAsync(sessionId, text, attribution, clientName: null, messageId: null, cancellationToken);
+
+    public Task PromptAgentAsync(string sessionId, string text, MessageAttribution? attribution, string? messageId, CancellationToken cancellationToken)
+        => PromptAgentForClientAsync(sessionId, text, attribution, clientName: null, messageId, cancellationToken);
 
     public Task PromptAgentForClientAsync(string sessionId, string text, MessageAttribution? attribution, string? clientName, CancellationToken cancellationToken)
+        => PromptAgentForClientAsync(sessionId, text, attribution, clientName, messageId: null, cancellationToken);
+
+    public Task PromptAgentForClientAsync(string sessionId, string text, MessageAttribution? attribution, string? clientName, string? messageId, CancellationToken cancellationToken)
     {
         if (agents.IsAcp(sessionId))
         {
-            agents.Prompt(sessionId, text, attribution);
+            agents.Prompt(sessionId, text, attribution, messageId);
             return Task.CompletedTask;
         }
         return KindOf(sessionId) == HostSessionKinds.Harness
-            ? session.SendMessageForClientAsync(sessionId, text, [], attribution, clientName, cancellationToken)
+            ? session.SendMessageForClientAsync(sessionId, text, [], attribution, clientName, messageId, cancellationToken)
             : throw new InvalidOperationException($"session {sessionId} takes input through its terminal (host.pty.write)");
     }
 

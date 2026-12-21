@@ -65,6 +65,8 @@ public sealed class RemoteHostServer(
             HostProtocol.SessionRegistryCapability,
             DecisionProtocol.Capability,
         ];
+        if (backend.Session.SupportsMessageCorrelation) capabilities.Add(HostProtocol.MessageCorrelationCapability);
+        if (backend.Session.SupportsSessionOptions) capabilities.Add(HostProtocol.SessionOptionsCapability);
         if (backend.Agent is not null) capabilities.Add(AgentProtocol.Capability);
         if (backend.Pty is not null) capabilities.AddRange([PtyProtocol.Capability, PtyProtocol.ResizeCapability]);
         if (backend.Files is not null) capabilities.Add(FilesProtocol.Capability);
@@ -583,7 +585,7 @@ public sealed class RemoteHostServer(
         {
             var grant = Authorize(new(HostShareCapabilities.Agent, Path: request.Cwd, Intent: "write", Action: HostAction.MutateSession));
             var effectiveRequest = grant.ResolvedPath is { } resolved ? request with { Cwd = resolved } : request;
-            return await Backend.Session.CreateSessionForClientAsync(effectiveRequest.Cwd, effectiveRequest.Route, effectiveRequest.Provider, _clientName, cancellationToken).ConfigureAwait(false);
+            return await Backend.Session.CreateSessionForClientAsync(effectiveRequest, _clientName, cancellationToken).ConfigureAwait(false);
         }
 
         public async Task<RemoteSessionSummary> ResumeSessionAsync(RemoteSessionRef request, CancellationToken cancellationToken)
@@ -613,13 +615,27 @@ public sealed class RemoteHostServer(
         {
             _ = await AuthorizeSessionAsync(request.SessionId, HostAction.SendMessage, RoomActions.PromptAgent, cancellationToken).ConfigureAwait(false);
             var attribution = await BuildScopedAttributionAsync(request.SessionId, RoomActions.PromptAgent, cancellationToken).ConfigureAwait(false);
-            await Backend.Session.SendMessageForClientAsync(
-                request.SessionId,
-                request.Text,
-                request.Images ?? [],
-                attribution,
-                _clientName,
-                cancellationToken).ConfigureAwait(false);
+            if (Backend.Session.SupportsMessageCorrelation)
+            {
+                await Backend.Session.SendMessageForClientAsync(
+                    request.SessionId,
+                    request.Text,
+                    request.Images ?? [],
+                    attribution,
+                    _clientName,
+                    request.MessageId,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await Backend.Session.SendMessageForClientAsync(
+                    request.SessionId,
+                    request.Text,
+                    request.Images ?? [],
+                    attribution,
+                    _clientName,
+                    cancellationToken).ConfigureAwait(false);
+            }
             return true;
         }
 

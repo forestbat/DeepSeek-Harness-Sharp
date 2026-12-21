@@ -1,10 +1,10 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Dsh.Agent;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.ScriptHost;
 using Dsh.Subprocess;
-using Dsh.Agent;
 
 namespace Dsh.Workflow;
 
@@ -21,13 +21,15 @@ public sealed class WorkflowExecution
         string? Phase = null,
         string? Provider = null,
         string? Model = null,
-        object? Schema = null);
+        object? Schema = null,
+        string? Target = null,
+        AgentBackendKind? Backend = null);
 
     private readonly object _sync = new();
     private readonly string _program;
     private readonly WorkerLimits _limits;
     private readonly WorkflowExecutionObserver _observer;
-    private readonly IChildPort _children;
+    private readonly Func<ChildStartRequest, string?, AgentBackendKind?, Task<IChildHandle>> _startChild;
     private readonly SubprocessService _subprocess;
     private readonly string _cwd;
     private readonly CancellationTokenSource _cts = new();
@@ -42,14 +44,14 @@ public sealed class WorkflowExecution
         string program,
         WorkerLimits limits,
         WorkflowExecutionObserver observer,
-        IChildPort children,
+        Func<ChildStartRequest, string?, AgentBackendKind?, Task<IChildHandle>> startChild,
         SubprocessService subprocess,
         string cwd)
     {
         _program = program;
         _limits = limits;
         _observer = observer;
-        _children = children;
+        _startChild = startChild;
         _subprocess = subprocess;
         _cwd = cwd;
     }
@@ -239,7 +241,7 @@ public sealed class WorkflowExecution
     private void Log(string message)
         => _observer.Log(message);
 
-    private async Task<object?> AgentAsync(string prompt, JsonNode? rawOpts)
+    internal async Task<object?> AgentAsync(string prompt, JsonNode? rawOpts)
     {
         ThrowIfCancelled();
         var opts = ReadAgentOptions(rawOpts);
@@ -251,7 +253,14 @@ public sealed class WorkflowExecution
             IChildHandle run;
             try
             {
-                run = await _children.StartAsync(new ChildStartRequest(prompt, opts.Schema, opts.Provider, opts.Model));
+                var startRequest = new ChildStartRequest(prompt, opts.Schema, opts.Provider, opts.Model);
+                run = await _startChild(startRequest, opts.Target, opts.Backend);
+            }
+            catch (WorkflowError)
+            {
+                if (IsCancelled)
+                    throw CancelledError();
+                throw;
             }
             catch (Exception error)
             {
@@ -311,6 +320,8 @@ public sealed class WorkflowExecution
                     throw CancelledError();
                 }
 
+                if (result.Error is { Length: > 0 } childError)
+                    Log($"child agent {info.Label} failed: {childError}");
                 _observer.AgentEnd(End(info, WorkflowAgentOutcome.Failed));
                 return null;
             }
@@ -343,7 +354,7 @@ public sealed class WorkflowExecution
             return new AgentOptionsResult();
         if (opts is not IDictionary<string, object?> record)
             throw new WorkflowError("agent() options must be an object", WorkflowErrorCodes.InvalidArgument);
-        var supported = new HashSet<string>(StringComparer.Ordinal) { "label", "phase", "schema", "provider", "model" };
+        var supported = new HashSet<string>(StringComparer.Ordinal) { "label", "phase", "schema", "provider", "model", "target", "backend" };
         var deferred = new HashSet<string>(StringComparer.Ordinal) { "effort", "isolation", "agentType" };
         foreach (var key in record.Keys)
         {
@@ -352,19 +363,27 @@ public sealed class WorkflowExecution
             if (deferred.Contains(key))
             {
                 throw new WorkflowError(
-                    $"agent() option \"{key}\" is deferred and not supported by this engine (supported: label, phase, schema, provider, model)",
+                    $"agent() option \"{key}\" is deferred and not supported by this engine (supported: label, phase, schema, provider, model, target, backend)",
                     WorkflowErrorCodes.UnsupportedOption);
             }
 
             throw new WorkflowError(
-                $"agent() option \"{key}\" is not recognized (supported: label, phase, schema, provider, model)",
+                $"agent() option \"{key}\" is not recognized (supported: label, phase, schema, provider, model, target, backend)",
                 WorkflowErrorCodes.UnsupportedOption);
         }
 
-        foreach (var key in new[] { "label", "phase", "provider", "model" })
+        foreach (var key in new[] { "label", "phase", "provider", "model", "target", "backend" })
         {
             if (record.TryGetValue(key, out var value) && value is not null && value is not string)
                 throw new WorkflowError($"agent() option \"{key}\" must be a string", WorkflowErrorCodes.InvalidArgument);
+        }
+
+        AgentBackendKind? backend = null;
+        if (ValueOf(record, "backend") is string backendText && !string.IsNullOrWhiteSpace(backendText))
+        {
+            if (!Enum.TryParse<AgentBackendKind>(backendText, ignoreCase: true, out var parsedBackend))
+                throw new WorkflowError($"agent() option \"backend\" has unknown value \"{backendText}\"", WorkflowErrorCodes.InvalidArgument);
+            backend = parsedBackend;
         }
 
         object? schema = null;
@@ -374,12 +393,17 @@ public sealed class WorkflowExecution
             schema = rawSchema;
         }
 
-        return new AgentOptionsResult(
+        var result = new AgentOptionsResult(
             ValueOf(record, "label") as string,
             ValueOf(record, "phase") as string,
             ValueOf(record, "provider") as string,
             ValueOf(record, "model") as string,
-            schema);
+            schema,
+            ValueOf(record, "target") as string,
+            backend);
+        if (!AgentTargetResolver.IsLocalTarget(result.Target, result.Backend))
+            WorkflowRunHost.ValidateRemoteOptions(result.Schema, result.Provider, result.Model, result.Target, result.Backend);
+        return result;
     }
 
     private static object? ValueOf(IDictionary<string, object?> dict, string key)

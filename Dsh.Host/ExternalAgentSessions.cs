@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using Dsh.AgentAdapters;
 using Dsh.Core;
 using Dsh.GitInspect;
+using Dsh.Llm;
 using Dsh.RemoteHost;
 using Dsh.Runtime;
 
@@ -89,7 +90,36 @@ internal sealed class ExternalAgentSessions : IAsyncDisposable
             : await StartTerminalAsync(registration, launch, request.Columns, request.Rows, cancellationToken).ConfigureAwait(false);
     }
 
-    public void Prompt(string sessionId, string text, MessageAttribution? attribution = null) => Live(sessionId).Prompt(text, attribution);
+    public void Prompt(string sessionId, string text, MessageAttribution? attribution = null, string? messageId = null)
+        => Live(sessionId).Prompt(text, attribution, messageId);
+
+    public AcpAgentSession? TryGetSession(string sessionId)
+        => _live.TryGetValue(sessionId, out var session) ? session : null;
+
+    public Task WaitTurnAsync(string sessionId, CancellationToken cancellationToken = default)
+    {
+        if (TryGetSession(sessionId) is { } session)
+            return session.WaitTurnAsync(cancellationToken);
+        if (Registry.Get(sessionId) is { Status: HostSessionStatuses.Exited })
+            return Task.CompletedTask;
+        throw new KeyNotFoundException($"external session \"{sessionId}\" is not running");
+    }
+
+    public IReadOnlyList<SessionEvent>? TryReadTranscriptEvents(string sessionId)
+    {
+        if (TryGetSession(sessionId) is { } live)
+            return live.TranscriptSession.SnapshotEvents();
+        var id = SessionId.Create(sessionId);
+        if (_ctx.Get<SessionStore>(SessionStore.ServiceName, false)?.Get(id) is { } stored)
+            return stored.SnapshotEvents();
+        var persistence = _ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName, false);
+        if (persistence?.Stat(id) is not null)
+        {
+            using var handle = persistence.Open(id, SessionAccess.Read);
+            return handle.Read();
+        }
+        return null;
+    }
 
     public Task CancelAsync(string sessionId, CancellationToken cancellationToken) => Live(sessionId).CancelAsync(cancellationToken);
 
