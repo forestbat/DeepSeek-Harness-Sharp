@@ -8,7 +8,7 @@ namespace Dsh.RemoteHost;
 
 /** host.software.* requests and streaming run progress notifications. */
 internal sealed class HostSoftwareMethods(
-    IRemoteSoftwareBackend backend,
+    Func<IRemoteSoftwareBackend?> resolveBackend,
     Func<HostShareAccessRequest, HostShareAccessGrant> authorize,
     Func<RemoteSoftwareEvent, Task> sendEvent,
     CancellationToken lifetime)
@@ -18,21 +18,28 @@ internal sealed class HostSoftwareMethods(
     private readonly Dictionary<string, RunOperation> _runs = new(StringComparer.Ordinal);
     private bool _disposed;
 
+    private IRemoteSoftwareBackend RequireBackend()
+        => resolveBackend() ?? throw new LocalRpcException("Software management plugin (@deepseek-ai/dsh-software) is unavailable.")
+        {
+            ErrorCode = (int)JsonRpcErrorCode.MethodNotFound,
+        };
+
     public async Task<RemoteSoftwareSnapshot> StatusAsync(RemoteSoftwareStatusRequest request, CancellationToken cancellationToken)
     {
         _ = authorize(HostShareAccessRequest.OwnerRequired);
-        return await backend.StatusAsync(request.RefreshLatest, cancellationToken).ConfigureAwait(false);
+        return await RequireBackend().StatusAsync(request.RefreshLatest, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<RemoteSoftwarePlan> PlanAsync(RemoteSoftwarePlanRequest request, CancellationToken cancellationToken)
     {
         _ = authorize(HostShareAccessRequest.OwnerRequired);
-        return await backend.PlanAsync(request.Operation, request.Items, cancellationToken).ConfigureAwait(false);
+        return await RequireBackend().PlanAsync(request.Operation, request.Items, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<RemoteSoftwareRunResult> RunAsync(RemoteSoftwareRunRequest request, CancellationToken cancellationToken)
     {
         _ = authorize(HostShareAccessRequest.OwnerRequired);
+        var backend = RequireBackend();
         if (string.IsNullOrWhiteSpace(request.RunId))
             throw new LocalRpcException("software.run requires runId") { ErrorCode = JsonRpcException.InvalidParams };
 
@@ -101,13 +108,13 @@ internal sealed class HostSoftwareMethods(
             return true;
         }
 
-        return await backend.CancelAsync(request.RunId, cancellationToken).ConfigureAwait(false);
+        return await RequireBackend().CancelAsync(request.RunId, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<RemoteSoftwareExplain> ExplainAsync(RemoteSoftwareExplainRequest request, CancellationToken cancellationToken)
     {
         _ = authorize(HostShareAccessRequest.OwnerRequired);
-        return await backend.ExplainAsync(request.ItemId, cancellationToken).ConfigureAwait(false);
+        return await RequireBackend().ExplainAsync(request.ItemId, cancellationToken).ConfigureAwait(false);
     }
 
     private void PushEvent(RemoteSoftwareEvent frame)

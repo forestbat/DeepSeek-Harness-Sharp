@@ -148,7 +148,12 @@ public static partial class SoftwareStatusProbe
         if (tool.Detect?.Cmd is { } rawCmd)
         {
             var cmd = CatalogTemplate.Expand(rawCmd, vars, ExpandContext.Shell);
-            var res = await CaptureGatedAsync(runner, cmd, facts, effectivePath, DetectTimeout, gate, cancellationToken).ConfigureAwait(false);
+            var matchedExecutable = resolvedPath is not null
+                && SoftwareShell.TryParseSimpleCommand(cmd, facts.Os) is { } parsed
+                && MatchesResolvedBinary(resolvedPath, parsed.Executable, facts.Os)
+                ? resolvedPath
+                : null;
+            var res = await CaptureGatedAsync(runner, cmd, matchedExecutable, facts, effectivePath, DetectTimeout, gate, cancellationToken).ConfigureAwait(false);
             var combined = (string.IsNullOrWhiteSpace(res.Stdout) ? res.Stderr : res.Stdout).Trim();
             var version = res.ExitCode == 0 ? ExtractVersion(combined, tool.Detect.Version) : null;
             return new ToolProbeResult(res.ExitCode == 0, version, resolvedPath, cmd, res.ExitCode, combined);
@@ -191,9 +196,23 @@ public static partial class SoftwareStatusProbe
         return compiled;
     }
 
+    private static bool MatchesResolvedBinary(string resolvedPath, string commandExecutable, string os)
+    {
+        if (commandExecutable.Contains('/') || commandExecutable.Contains('\\'))
+            return false;
+        var fileName = Path.GetFileName(resolvedPath);
+        if (os == "windows")
+        {
+            return fileName.Equals(commandExecutable, StringComparison.OrdinalIgnoreCase)
+                || Path.GetFileNameWithoutExtension(resolvedPath).Equals(commandExecutable, StringComparison.OrdinalIgnoreCase);
+        }
+        return fileName.Equals(commandExecutable, StringComparison.Ordinal);
+    }
+
     private static async Task<CommandOutput> CaptureGatedAsync(
         ISoftwareCommandRunner runner,
         string cmd,
+        string? resolvedExecutable,
         SoftwareFacts facts,
         string effectivePath,
         TimeSpan timeout,
@@ -201,11 +220,11 @@ public static partial class SoftwareStatusProbe
         CancellationToken cancellationToken)
     {
         if (gate is null)
-            return await runner.CaptureAsync(cmd, facts, effectivePath, timeout, cancellationToken).ConfigureAwait(false);
+            return await runner.CaptureAsync(cmd, resolvedExecutable, facts, effectivePath, timeout, cancellationToken).ConfigureAwait(false);
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            return await runner.CaptureAsync(cmd, facts, effectivePath, timeout, cancellationToken).ConfigureAwait(false);
+            return await runner.CaptureAsync(cmd, resolvedExecutable, facts, effectivePath, timeout, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -347,7 +366,7 @@ public static partial class SoftwareStatusProbe
         Dictionary<string, string> results = new(StringComparer.Ordinal);
         await Task.WhenAll(commands.Select(async cmd =>
         {
-            var res = await CaptureGatedAsync(runner, cmd, facts, effectivePath, QueryTimeout, gate, cancellationToken).ConfigureAwait(false);
+            var res = await CaptureGatedAsync(runner, cmd, resolvedExecutable: null, facts, effectivePath, QueryTimeout, gate, cancellationToken).ConfigureAwait(false);
             if (!res.TimedOut && !string.IsNullOrWhiteSpace(res.Stdout))
             {
                 lock (results)
@@ -446,7 +465,7 @@ public static partial class SoftwareStatusProbe
             }
             else if (!string.IsNullOrWhiteSpace(query.Cmd))
             {
-                var res = await CaptureGatedAsync(runner, query.Cmd, facts, effectivePath, TimeSpan.FromSeconds(20), gate, cancellationToken).ConfigureAwait(false);
+                var res = await CaptureGatedAsync(runner, query.Cmd, resolvedExecutable: null, facts, effectivePath, TimeSpan.FromSeconds(20), gate, cancellationToken).ConfigureAwait(false);
                 if (res.ExitCode != 0)
                     return new LatestOutcome(Error: $"exit {res.ExitCode}");
                 rawText = res.Stdout;

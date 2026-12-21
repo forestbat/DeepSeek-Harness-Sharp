@@ -20,6 +20,9 @@ public interface ISoftwareCommandRunner
 {
     int RecommendedConcurrency(int requestedJobs);
     Task<CommandOutput> CaptureAsync(string command, SoftwareFacts facts, string effectivePath, TimeSpan timeout, CancellationToken cancellationToken);
+    Task<CommandOutput> CaptureAsync(string command, string? resolvedExecutable, SoftwareFacts facts, string effectivePath,
+        TimeSpan timeout, CancellationToken cancellationToken)
+        => CaptureAsync(command, facts, effectivePath, timeout, cancellationToken);
     Task<CommandOutput> CaptureArgvAsync(IReadOnlyList<string> argv, SoftwareFacts facts, string effectivePath, TimeSpan timeout, CancellationToken cancellationToken)
         => CaptureAsync(string.Join(' ', argv.Select(arg => SoftwareShell.Quote(arg, facts.Os))), facts, effectivePath, timeout, cancellationToken);
     Task<int> StreamAsync(string command, SoftwareFacts facts, string effectivePath, string workingDirectory, TimeSpan timeout,
@@ -94,47 +97,72 @@ public sealed partial class ProcessCommandRunner : ISoftwareCommandRunner, IDisp
     }
 
     public static IReadOnlyList<string> ResolveExecutionArgv(string command, SoftwareFacts facts, string effectivePath)
-        => ResolveExecutionArgv(SoftwareShell.TryParseSimpleCommand(command, facts.Os), command, facts, effectivePath, out _);
+    {
+        var simple = SoftwareShell.TryParseSimpleCommand(command, facts.Os);
+        var resolved = simple is { } parsed ? SoftwareShell.Which(parsed.Executable, effectivePath, facts.Os) : null;
+        return ResolveExecutionArgv(simple, resolved, command, facts, effectivePath, out _);
+    }
+
+    private static bool IsWindowsScript(string path, string os)
+    {
+        if (os != "windows")
+            return false;
+        var ext = Path.GetExtension(path);
+        return ext.Equals(".cmd", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".bat", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".ps1", StringComparison.OrdinalIgnoreCase);
+    }
 
     private static IReadOnlyList<string> ResolveExecutionArgv(
         SimpleCommand? simple,
+        string? resolvedExecutable,
         string command,
         SoftwareFacts facts,
         string effectivePath,
         out bool usedDirectBinary)
     {
-        if (simple is { } parsed && SoftwareShell.Which(parsed.Executable, effectivePath, facts.Os) is { } resolved)
+        if (simple is { } parsed && resolvedExecutable is not null && !IsWindowsScript(resolvedExecutable, facts.Os))
         {
-            var ext = Path.GetExtension(resolved);
-            var isScript = facts.Os == "windows" &&
-                (ext.Equals(".cmd", StringComparison.OrdinalIgnoreCase) ||
-                 ext.Equals(".bat", StringComparison.OrdinalIgnoreCase) ||
-                 ext.Equals(".ps1", StringComparison.OrdinalIgnoreCase));
-            if (!isScript)
-            {
-                usedDirectBinary = true;
-                return [resolved, .. parsed.Arguments];
-            }
+            usedDirectBinary = true;
+            return [resolvedExecutable, .. parsed.Arguments];
         }
         usedDirectBinary = false;
         return SoftwareShell.BuildShellArgv(command, facts.Os, effectivePath);
     }
 
-    public async Task<CommandOutput> CaptureAsync(string command, SoftwareFacts facts, string effectivePath,
+    public Task<CommandOutput> CaptureAsync(string command, SoftwareFacts facts, string effectivePath,
+        TimeSpan timeout, CancellationToken cancellationToken)
+        => CaptureAsync(command, resolvedExecutable: null, facts, effectivePath, timeout, cancellationToken);
+
+    public async Task<CommandOutput> CaptureAsync(string command, string? resolvedExecutable, SoftwareFacts facts, string effectivePath,
         TimeSpan timeout, CancellationToken cancellationToken)
     {
         var simple = SoftwareShell.TryParseSimpleCommand(command, facts.Os);
-        if (simple is { } parsed && SoftwareShell.Which(parsed.Executable, effectivePath, facts.Os) is null)
-            return new CommandOutput(127, "", $"{parsed.Executable}: not found");
+        if (simple is { } parsed)
+        {
+            resolvedExecutable ??= SoftwareShell.Which(parsed.Executable, effectivePath, facts.Os);
+            if (resolvedExecutable is null)
+                return new CommandOutput(127, "", $"{parsed.Executable}: not found");
+        }
 
-        var argv = ResolveExecutionArgv(simple, command, facts, effectivePath, out var usedDirectBinary);
+        var argv = ResolveExecutionArgv(simple, resolvedExecutable, command, facts, effectivePath, out var usedDirectBinary);
         return await CaptureResolvedArgvAsync(argv, usedDirectBinary ? command : null, facts, effectivePath, timeout, cancellationToken)
             .ConfigureAwait(false);
     }
 
     public Task<CommandOutput> CaptureArgvAsync(IReadOnlyList<string> argv, SoftwareFacts facts, string effectivePath,
         TimeSpan timeout, CancellationToken cancellationToken)
-        => RunCaptureArgvAsync(argv, facts, effectivePath, WorkingDirectoryFor(facts), timeout, cancellationToken);
+    {
+        if (argv.Count == 0)
+            return Task.FromResult(new CommandOutput(127, "", "empty command"));
+        var shellCommand = string.Join(' ', argv.Select(arg => SoftwareShell.Quote(arg, facts.Os)));
+        if (IsWindowsScript(argv[0], facts.Os))
+        {
+            var shellArgv = SoftwareShell.BuildShellArgv(shellCommand, facts.Os, effectivePath);
+            return RunCaptureArgvAsync(shellArgv, facts, effectivePath, WorkingDirectoryFor(facts), timeout, cancellationToken);
+        }
+        return CaptureResolvedArgvAsync(argv, shellCommand, facts, effectivePath, timeout, cancellationToken);
+    }
 
     private async Task<CommandOutput> CaptureResolvedArgvAsync(
         IReadOnlyList<string> argv,

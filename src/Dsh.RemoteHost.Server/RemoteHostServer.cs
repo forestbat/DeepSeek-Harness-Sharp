@@ -175,7 +175,6 @@ public sealed class RemoteHostServer(
         private HostEditorMethods? _editor;
         private HostPaneMethods? _panes;
         private MultiplexedRpcLink? _link;
-        private IReadOnlyList<string> _capabilities = server.Capabilities;
 
         private HostMeshCaller MeshCaller => _shareScope is { } scope
             ? new(id, scope.PeerNodeId, _clientName ?? scope.PeerNodeId, null, scope.Space.SpaceId, scope.IsPathAllowed)
@@ -187,11 +186,7 @@ public sealed class RemoteHostServer(
         /**
          * 这条连接立在多路复用流上时, 才通告"字节走通道"的能力 —— 走过浏览器中继的连接转的是 JSON-RPC 文本帧, 没有通道。
          */
-        public void AttachLink(MultiplexedRpcLink link)
-        {
-            _link = link;
-            _capabilities = [.. server.Capabilities, HostProtocol.LogChunkChannelCapability];
-        }
+        public void AttachLink(MultiplexedRpcLink link) => _link = link;
 
         /** 反向调用的代理要等连接建好才能取, 所以域在第一次真正用到时才去读它。 */
         public void AttachEditorChannel(JsonRpcChannel channel) => _editor?.AttachChannel(channel);
@@ -240,11 +235,8 @@ public sealed class RemoteHostServer(
                 _network = new HostNetworkMethods(network, Authorize, network as IRemoteNetworkReloadBackend, lifetime);
                 targets.Add(new(RpcTargetMetadata.FromShape<INetworkRpc>(), _network));
             }
-            if (backend.Software is { } software)
-            {
-                _software = new HostSoftwareMethods(software, Authorize, frame => NotifyAsync(SoftwareProtocol.NotificationEvent, frame), lifetime);
-                targets.Add(new(RpcTargetMetadata.FromShape<ISoftwareRpc>(), _software));
-            }
+            _software = new HostSoftwareMethods(() => server._backend?.Software, Authorize, frame => NotifyAsync(SoftwareProtocol.NotificationEvent, frame), lifetime);
+            targets.Add(new(RpcTargetMetadata.FromShape<ISoftwareRpc>(), _software));
             if (backend.Editor is { } editor)
                 _editor = new HostEditorMethods(editor, Authorize, id, lifetime);
             if (backend.Share is { } share)

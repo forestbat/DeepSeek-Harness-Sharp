@@ -313,11 +313,16 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         await Assert.ThrowsAsync<StreamJsonRpc.RemoteMethodNotFoundException>(() => client.Software.StatusAsync(cancellationToken: TestContext.Current.CancellationToken));
         await using var disabledClient = await host.ConnectAsync("software-disabled-client", TestContext.Current.CancellationToken);
         Assert.False(disabledClient.Supports(SoftwareProtocol.Capability));
+        await Assert.ThrowsAsync<StreamJsonRpc.RemoteMethodNotFoundException>(() => disabledClient.Software.StatusAsync(cancellationToken: TestContext.Current.CancellationToken));
 
         _ = await manager.EnableAsync("@deepseek-ai/dsh-software");
         Assert.NotNull(host.Backend.Software);
         await using var reenabledClient = await host.ConnectAsync("software-reenabled-client", TestContext.Current.CancellationToken);
         Assert.True(reenabledClient.Supports(SoftwareProtocol.Capability));
+
+        // Existing client opened while software plugin was disabled can invoke host.software.* once re-enabled.
+        var resumedSnapshot = await disabledClient.Software.StatusAsync(cancellationToken: TestContext.Current.CancellationToken);
+        Assert.True(resumedSnapshot.Available);
     }
 
     [Fact]
@@ -681,6 +686,142 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         Assert.Equal(cmdShim, winResolved);
     }
 
+    [Fact]
+    public async Task Round4Fixes_HandleWindowsCmdWithoutDetectCmd_SinglePathScan_AndLargeGuiLogBatch()
+    {
+        // 1. Default version probe without detect.cmd handles Windows .cmd scripts cleanly and CaptureArgvAsync wraps scripts via shell.
+        using var runner = new ProcessCommandRunner();
+        if (OperatingSystem.IsWindows())
+        {
+            var winBinDir = Path.Combine(_root, "win-probe-bin");
+            Directory.CreateDirectory(winBinDir);
+            var cmdToolPath = Path.Combine(winBinDir, "cmdprobe.cmd");
+            File.WriteAllText(cmdToolPath, "@echo off\r\necho cmdprobe 2.4.1\r\n");
+
+            var winCatalog = CatalogLoader.LoadFromTexts(("win-cmd.yaml", """
+                tools:
+                  cmdprobe:
+                    bins: ["cmdprobe"]
+                    install:
+                      - run: "echo install"
+                """)).Document;
+            var winFacts = SoftwareFacts.Probe(homeDirOverride: _root);
+            var winProbe = await SoftwareStatusProbe.ProbeToolAsync(
+                "cmdprobe",
+                winCatalog.Tools["cmdprobe"],
+                winCatalog,
+                winFacts,
+                winBinDir,
+                runner,
+                cancellationToken: TestContext.Current.CancellationToken);
+            Assert.True(winProbe.Present);
+            Assert.Equal("2.4.1", winProbe.Version);
+            Assert.Equal(cmdToolPath, winProbe.Path);
+        }
+        else
+        {
+            var probeBinDir = Path.Combine(_root, "posix-probe-bin");
+            Directory.CreateDirectory(probeBinDir);
+            var toolPath = Path.Combine(probeBinDir, "myprobe");
+            File.WriteAllText(toolPath, "#!/bin/sh\necho \"myprobe 2.4.1 $1\"\n");
+            File.SetUnixFileMode(toolPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+            var posixFacts = new SoftwareFacts("linux", "x86_64", "user", _root, Path.Combine(_root, "st"), Path.Combine(_root, "cfg"));
+            var catalog = CatalogLoader.LoadFromTexts(("posix-probe.yaml", """
+                tools:
+                  myprobe:
+                    bins: ["myprobe"]
+                    install:
+                      - run: "echo install"
+                """)).Document;
+            var probe = await SoftwareStatusProbe.ProbeToolAsync(
+                "myprobe",
+                catalog.Tools["myprobe"],
+                catalog,
+                posixFacts,
+                probeBinDir,
+                runner,
+                cancellationToken: TestContext.Current.CancellationToken);
+            Assert.True(probe.Present);
+            Assert.Equal("2.4.1", probe.Version);
+
+            // CaptureAsync with pre-resolved executable does not scan effectivePath again via Which.
+            var preResolved = await runner.CaptureAsync(
+                "unlisted-tool --flag",
+                resolvedExecutable: toolPath,
+                posixFacts,
+                effectivePath: Path.Combine(_root, "empty-path"),
+                TimeSpan.FromSeconds(10),
+                TestContext.Current.CancellationToken);
+            Assert.Equal(0, preResolved.ExitCode);
+            Assert.Contains("2.4.1 --flag", preResolved.Stdout, StringComparison.Ordinal);
+
+            // ProbeToolAsync with detect.cmd forwards FindFirstBinary result via 6-arg CaptureAsync so PATH is scanned once.
+            var trackingRunner = new ResolvedTrackingRunner(runner);
+            var detectCatalog = CatalogLoader.LoadFromTexts(("posix-detect.yaml", """
+                tools:
+                  myprobe:
+                    bins: ["myprobe"]
+                    detect:
+                      cmd: "myprobe --version"
+                      version: "myprobe\\s+(\\S+)"
+                    install:
+                      - run: "echo install"
+                """)).Document;
+            var trackedProbe = await SoftwareStatusProbe.ProbeToolAsync(
+                "myprobe",
+                detectCatalog.Tools["myprobe"],
+                detectCatalog,
+                posixFacts,
+                probeBinDir,
+                trackingRunner,
+                cancellationToken: TestContext.Current.CancellationToken);
+            Assert.True(trackedProbe.Present);
+            Assert.Equal("2.4.1", trackedProbe.Version);
+            Assert.Equal(toolPath, trackingRunner.LastResolvedExecutable);
+
+            // ResolveExecutionArgv for Windows routes .cmd/.bat/.ps1 through PowerShell rather than direct CreateProcess.
+            var fakeWinDir = Path.Combine(_root, "fake-win-bin");
+            Directory.CreateDirectory(fakeWinDir);
+            File.WriteAllText(Path.Combine(fakeWinDir, "npmtool.cmd"), "@echo npmtool 1.0.0\r\n");
+            var fakeWinFacts = new SoftwareFacts("windows", "x86_64", "user", _root, Path.Combine(_root, "st"), Path.Combine(_root, "cfg"));
+            var winArgv = ProcessCommandRunner.ResolveExecutionArgv("npmtool --version", fakeWinFacts, fakeWinDir);
+            Assert.True(
+                Path.GetFileName(winArgv[0]) is "powershell.exe" or "pwsh.exe" or "pwsh",
+                $"unexpected shell executable: {winArgv[0]}");
+            Assert.Contains("-EncodedCommand", winArgv);
+        }
+
+        // 2. Single FlushPendingLogs batch exceeding MaxLogLines keeps only trailing MaxLogLines lines.
+        var burstHost = new FakeWorkspaceHost();
+        var totalLines = SoftwarePageViewModel.MaxLogLines + 250;
+        burstHost.SoftwareDomain.BurstLogCount = totalLines;
+        Queue<Action> uiQueue = new();
+        using var vm = new SoftwarePageViewModel(
+            (_, _) => Task.FromResult<IWorkspaceHost>(burstHost),
+            ["local"],
+            "local",
+            autoLoad: false,
+            dispatch: uiQueue.Enqueue);
+
+        var refreshTask = vm.RefreshAsync();
+        while (uiQueue.Count > 0)
+            uiQueue.Dequeue()();
+        await refreshTask;
+
+        vm.SelectedItem = vm.Items.First(item => item.Id == "ripgrep");
+        var installTask = vm.InstallSelectedAsync();
+        await installTask;
+        while (uiQueue.Count > 0)
+            uiQueue.Dequeue()();
+
+        Assert.Equal(SoftwarePageViewModel.MaxLogLines, vm.LogLines.Count);
+        // FakeSoftwareDomain appends one unit_done event after the burst lines, shifting the retained window by 1.
+        Assert.Contains($"burst-{totalLines - SoftwarePageViewModel.MaxLogLines + 1}", vm.LogLines[0], StringComparison.Ordinal);
+        Assert.Contains($"burst-{totalLines - 1}", vm.LogLines[^2], StringComparison.Ordinal);
+        Assert.Contains("ripgrep", vm.LogLines[^1], StringComparison.Ordinal);
+    }
+
     private sealed class CountingScriptedRunner : ISoftwareCommandRunner
     {
         private readonly HashSet<string> _installed = new(StringComparer.Ordinal);
@@ -778,6 +919,7 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         public bool RipgrepInstalled { get; private set; }
         public string? LastRunPlanId { get; private set; }
         public bool BlockRunUntilCancelled { get; set; }
+        public int BurstLogCount { get; set; }
         public TaskCompletionSource? RunStarted { get; set; }
         public bool CancelCalled { get; private set; }
 
@@ -806,7 +948,15 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
                 await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
             }
             RipgrepInstalled = true;
-            onEvent?.Invoke(new RemoteSoftwareEvent(runId, "line", 0, "ripgrep", Line: "installed ripgrep"));
+            if (BurstLogCount > 0)
+            {
+                for (var i = 0; i < BurstLogCount; i++)
+                    onEvent?.Invoke(new RemoteSoftwareEvent(runId, "line", 0, "ripgrep", Line: $"burst-{i}"));
+            }
+            else
+            {
+                onEvent?.Invoke(new RemoteSoftwareEvent(runId, "line", 0, "ripgrep", Line: "installed ripgrep"));
+            }
             onEvent?.Invoke(new RemoteSoftwareEvent(runId, "unit_done", 0, "ripgrep", Outcome: "ok", Version: "14.1.0"));
             return new RemoteSoftwareRunResult(runId, true, 1, 1, 0);
         }
@@ -877,5 +1027,22 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         public Task<bool> CancelAsync(string runId, CancellationToken cancellationToken) => Task.FromResult(true);
         public Task<RemoteSoftwareExplain> ExplainAsync(string itemId, CancellationToken cancellationToken)
             => Task.FromResult(new RemoteSoftwareExplain(new RemoteSoftwareItem(itemId, "tool", "ai-agents", itemId, isInstalled())));
+    }
+
+    private sealed class ResolvedTrackingRunner(ISoftwareCommandRunner inner) : ISoftwareCommandRunner
+    {
+        public string? LastResolvedExecutable { get; private set; }
+        public int RecommendedConcurrency(int requestedJobs) => inner.RecommendedConcurrency(requestedJobs);
+        public Task<CommandOutput> CaptureAsync(string command, SoftwareFacts facts, string effectivePath, TimeSpan timeout, CancellationToken cancellationToken)
+            => inner.CaptureAsync(command, facts, effectivePath, timeout, cancellationToken);
+        public Task<CommandOutput> CaptureAsync(string command, string? resolvedExecutable, SoftwareFacts facts, string effectivePath, TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            LastResolvedExecutable = resolvedExecutable;
+            return inner.CaptureAsync(command, resolvedExecutable, facts, effectivePath, timeout, cancellationToken);
+        }
+        public Task<int> StreamAsync(string command, SoftwareFacts facts, string effectivePath, string workingDirectory, TimeSpan timeout, Action<string> onLine, CancellationToken cancellationToken, ToolRunContext? runContext = null)
+            => inner.StreamAsync(command, facts, effectivePath, workingDirectory, timeout, onLine, cancellationToken, runContext);
+        public Task<HttpQueryResult> HttpGetAsync(string url, CancellationToken cancellationToken) => inner.HttpGetAsync(url, cancellationToken);
+        public Task<HttpDownloadResult> HttpDownloadToTempAsync(string url, string targetDirectory, CancellationToken cancellationToken) => inner.HttpDownloadToTempAsync(url, targetDirectory, cancellationToken);
     }
 }

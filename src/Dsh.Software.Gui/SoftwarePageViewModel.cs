@@ -31,7 +31,7 @@ public sealed record SoftwareItemViewModel(RemoteSoftwareItem Item)
 /** Standalone workspace page view model managing local and remote user-scope software natively in C#. */
 public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposable
 {
-    private const int MaxLogLines = 500;
+    public const int MaxLogLines = 500;
     public const string CategoryAll = "全部";
     public const string CategoryRecommended = "推荐";
 
@@ -477,11 +477,20 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
         }
         if (batch is null)
             return;
-        var excess = LogLines.Count + batch.Count - MaxLogLines;
-        for (var i = 0; i < excess && LogLines.Count > 0; i++)
-            LogLines.RemoveAt(0);
-        foreach (var entry in batch)
-            LogLines.Add(entry);
+        if (batch.Count >= MaxLogLines)
+        {
+            LogLines.Clear();
+            foreach (var entry in batch.Skip(batch.Count - MaxLogLines))
+                LogLines.Add(entry);
+        }
+        else
+        {
+            var excess = LogLines.Count + batch.Count - MaxLogLines;
+            for (var i = 0; i < excess && LogLines.Count > 0; i++)
+                LogLines.RemoveAt(0);
+            foreach (var entry in batch)
+                LogLines.Add(entry);
+        }
         OnPropertyChanged(nameof(LogText));
     }
 
