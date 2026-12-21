@@ -58,7 +58,7 @@ public sealed class A2aRemoteClient(
     public async Task<A2aCardResult> CardAsync(string target, CancellationToken cancellationToken)
     {
         var (baseUri, headers, _) = Resolve(target);
-        var card = await GetOrFetchCardAsync(baseUri, headers, cancellationToken).ConfigureAwait(false);
+        var card = await GetOrFetchCardAsync(baseUri, headers, DefaultRpcTimeout, cancellationToken).ConfigureAwait(false);
         return new A2aCardResult(
             true,
             card.Name,
@@ -82,6 +82,7 @@ public sealed class A2aRemoteClient(
         CancellationToken cancellationToken = default)
         => SendAsync(target, message, wait, TimeSpan.FromSeconds(timeoutSeconds), contextId, cancellationToken);
 
+    /// <summary>Sends a user message; timeout bounds connect/card discovery, SendMessage RPC, and polling. When wait is true, a hanging connect/RPC throws TimeoutException whereas responsive non-terminal polling returns the latest Task view upon budget exhaustion.</summary>
     public Task<A2aTaskResult> SendAsync(
         string target,
         string message,
@@ -89,7 +90,11 @@ public sealed class A2aRemoteClient(
         TimeSpan timeout,
         string? contextId,
         CancellationToken cancellationToken = default)
-        => WithClientAsync(
+    {
+        var deadline = timeout == Timeout.InfiniteTimeSpan
+            ? (DateTimeOffset?)null
+            : _clock.GetUtcNow().Add(timeout);
+        return WithClientAsync(
             target,
             async (client, ct) =>
             {
@@ -104,9 +109,6 @@ public sealed class A2aRemoteClient(
                     },
                     Configuration = new SendMessageConfiguration { ReturnImmediately = true },
                 };
-                var deadline = timeout == Timeout.InfiniteTimeSpan
-                    ? (DateTimeOffset?)null
-                    : _clock.GetUtcNow().Add(timeout);
                 var rpcTimeout = ResolveRpcTimeout(deadline, _clock);
                 var response = await RunWithRpcTimeoutAsync(
                     rpcTimeout,
@@ -120,7 +122,9 @@ public sealed class A2aRemoteClient(
                     task = await PollAsync(client, task, deadline, _clock, ct).ConfigureAwait(false);
                 return new A2aTaskResult(true, View(task), null, null);
             },
-            cancellationToken);
+            cancellationToken,
+            deadline);
+    }
 
     public Task<A2aTaskResult> GetAsync(string target, string taskId, CancellationToken cancellationToken)
         => RunRpcAsync(
@@ -144,6 +148,7 @@ public sealed class A2aRemoteClient(
             },
             cancellationToken);
 
+    /// <summary>Polls an existing task up to timeout across connect/card fetch and GetTask RPCs, throwing TimeoutException if non-terminal.</summary>
     internal Task<A2aTaskResult> PollTaskAsync(
         string target,
         string taskId,
@@ -151,20 +156,23 @@ public sealed class A2aRemoteClient(
         AgentId agentId,
         string safeTargetId,
         CancellationToken cancellationToken = default)
-        => WithClientAsync(
+    {
+        var deadline = timeout == Timeout.InfiniteTimeSpan
+            ? (DateTimeOffset?)null
+            : _clock.GetUtcNow().Add(timeout);
+        return WithClientAsync(
             target,
             async (client, ct) =>
             {
-                var deadline = timeout == Timeout.InfiniteTimeSpan
-                    ? (DateTimeOffset?)null
-                    : _clock.GetUtcNow().Add(timeout);
                 var task = await GetTaskWithTimeoutAsync(client, taskId, ResolveRpcTimeout(deadline, _clock), _clock, ct).ConfigureAwait(false);
                 task = await PollAsync(client, task, deadline, _clock, ct).ConfigureAwait(false);
                 if (!IsTerminal(task.Status.State))
                     throw new TimeoutException($"Timed out waiting for agent execution {agentId.Value} (target {safeTargetId}) after {timeout}.");
                 return new A2aTaskResult(true, View(task), null, null);
             },
-            cancellationToken);
+            cancellationToken,
+            deadline);
+    }
 
     public Task<A2aTaskResult> CancelAsync(string target, string taskId, CancellationToken cancellationToken)
         => RunRpcAsync(
@@ -189,9 +197,11 @@ public sealed class A2aRemoteClient(
     private async Task<T> WithClientAsync<T>(
         string target,
         Func<A2AClient, CancellationToken, Task<T>> operation,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        DateTimeOffset? deadline = null)
     {
-        var (_, client, http) = await ConnectAsync(target, cancellationToken).ConfigureAwait(false);
+        var connectTimeout = ResolveRpcTimeout(deadline, _clock);
+        var (_, client, http) = await ConnectAsync(target, connectTimeout, cancellationToken).ConfigureAwait(false);
         using (http)
         using (client)
         {
@@ -240,12 +250,18 @@ public sealed class A2aRemoteClient(
         return stripped;
     }
 
-    private async Task<(AgentCard Card, A2AClient Client, HttpClient Http)> ConnectAsync(string target, CancellationToken cancellationToken)
+    private async Task<(AgentCard Card, A2AClient Client, HttpClient Http)> ConnectAsync(
+        string target,
+        TimeSpan connectTimeout,
+        CancellationToken cancellationToken)
     {
         var (baseUri, headers, configuredRpcUri) = Resolve(target);
-        using var connectCts = new CancellationTokenSource(DefaultRpcTimeout, _clock);
-        using var linkedConnect = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, connectCts.Token);
-        var card = await GetOrFetchCardAsync(baseUri, headers, linkedConnect.Token).ConfigureAwait(false);
+        var card = await RunWithRpcTimeoutAsync(
+            connectTimeout,
+            _clock,
+            "Connect",
+            innerCt => GetOrFetchCardAsync(baseUri, headers, connectTimeout, innerCt),
+            cancellationToken).ConfigureAwait(false);
         var rpcUri = ResolveRpcUri(baseUri, configuredRpcUri, card);
         // 协议版本从 card 自动取(如 qwen 强制要求 A2A-Version: 1.0), 用户不必手填; 显式配置则优先。
         var rpcHeaders = new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase);
@@ -286,6 +302,7 @@ public sealed class A2aRemoteClient(
     private async Task<AgentCard> GetOrFetchCardAsync(
         Uri baseUri,
         IReadOnlyDictionary<string, string> headers,
+        TimeSpan cardTimeout,
         CancellationToken cancellationToken)
     {
         var cacheKey = BuildCardCacheKey(baseUri, headers);
@@ -297,7 +314,7 @@ public sealed class A2aRemoteClient(
             return cached.Card;
         }
 
-        using var cardCts = new CancellationTokenSource(DefaultRpcTimeout, _clock);
+        using var cardCts = new CancellationTokenSource(cardTimeout, _clock);
         using var linkedCardCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, cardCts.Token);
         using var cardHttp = new HttpClient(_sharedHandler, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
         Apply(cardHttp, headers);

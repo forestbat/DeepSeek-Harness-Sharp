@@ -117,7 +117,7 @@ public interface IRemoteSessionBackend
     Task<IReadOnlyList<string>> ListToolsAsync(string sessionId, CancellationToken cancellationToken);
     Task<RemoteHostStream<RemoteSessionEvent>> SubscribeAsync(string sessionId, long fromSeq, CancellationToken cancellationToken);
 
-    /** Implementations returning true must override CreateSessionAsync(RemoteSessionCreateRequest, CancellationToken) or CreateSessionForClientAsync(RemoteSessionCreateRequest, string?, CancellationToken). */
+    /** Implementations returning true must override CreateSessionAsync(RemoteSessionCreateRequest, CancellationToken), and must also override CreateSessionForClientAsync(RemoteSessionCreateRequest, string?, CancellationToken) when tracking clientName. */
     bool SupportsSessionOptions => false;
 
     /** Implementations returning true must persist messageId in SendMessageAsync(..., string? messageId, ...) or SendMessageForClientAsync(..., string? messageId, ...). */

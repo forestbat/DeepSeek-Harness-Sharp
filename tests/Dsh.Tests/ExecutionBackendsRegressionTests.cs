@@ -1856,6 +1856,7 @@ public sealed class ExecutionBackendsRegressionTests
             public TaskCompletionSource<string> SteerReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
             public TaskCompletionSource Cancelled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
             public TaskCompletionSource Disposed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public Func<CancellationToken, Task<AgentExecutionSnapshot>>? OnWait { get; set; }
 
             public AgentId AgentId { get; } = agentId;
             public SessionId? SessionId { get; } = sessionId;
@@ -1863,6 +1864,11 @@ public sealed class ExecutionBackendsRegressionTests
             public string TargetId { get; } = targetId;
 
             public void CompleteImmediately(string output) => _completedOutput = output;
+
+            public Task<AgentExecutionSnapshot> WaitForCompletionAsync(CancellationToken cancellationToken = default)
+                => OnWait is not null
+                    ? OnWait(cancellationToken)
+                    : AgentExecutionHandlePolling.PollUntilCompletedAsync(this, cancellationToken: cancellationToken);
 
             public Task<AgentExecutionSnapshot> SendAsync(
                 string message,
@@ -2680,6 +2686,67 @@ public sealed class ExecutionBackendsRegressionTests
         await historicalClock.WaitNextTimerAsync(d => d == TimeSpan.FromMilliseconds(150), Ct);
         historicalClock.Advance(TimeSpan.FromMilliseconds(150));
         await Assert.ThrowsAsync<TimeoutException>(() => hangPollTask.WaitAsync(TimeSpan.FromSeconds(5), Ct));
+
+        // 2C. Both SendAsync(wait: false) and handle.WaitForCompletionAsync (PollTaskAsync) bound hanging agent card fetch by caller timeout.
+        var cardClock = new SignalTimeProvider(new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        var hangCard = true;
+        var cardEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var cardHangApp = await TestA2aServer.StartAsync(
+            onCard: async (http, baseUrl) =>
+            {
+                if (hangCard)
+                {
+                    cardEntered.TrySetResult();
+                    await Task.Delay(Timeout.InfiniteTimeSpan, http.RequestAborted);
+                    return;
+                }
+                http.Response.ContentType = "application/json";
+                await http.Response.WriteAsync($$"""
+                    {
+                      "name": "card-hang",
+                      "description": "test",
+                      "version": "1.0",
+                      "supportedInterfaces": [{"url":"{{baseUrl}}","protocolBinding":"JSONRPC","protocolVersion":"1.0"}],
+                      "capabilities": {},
+                      "skills": [],
+                      "defaultInputModes": [],
+                      "defaultOutputModes": []
+                    }
+                    """, Ct);
+            },
+            onRpc: async (http, id, method, _) =>
+            {
+                if (method == "SendMessage")
+                    await V050TestHelpers.WriteA2aTaskRpcAsync(http, id, "task-card-hang", "ctx-card-hang", "TASK_STATE_WORKING", null, Ct);
+            },
+            cardName: "card-hang",
+            cancellationToken: Ct);
+        using var cardClient = new A2aRemoteClient(new Dictionary<string, A2aRemoteSettings>(), cardCacheTtl: TimeSpan.Zero, clock: cardClock);
+
+        var cardSendTask = cardClient.SendAsync(cardHangApp.BaseUrl, "hi", wait: false, TimeSpan.FromMilliseconds(150), null, Ct);
+        await cardEntered.Task.WaitAsync(Ct);
+        await cardClock.WaitNextTimerAsync(d => d == TimeSpan.FromMilliseconds(150), Ct);
+        await cardClock.WaitNextTimerAsync(d => d == TimeSpan.FromMilliseconds(150), Ct);
+        cardClock.Advance(TimeSpan.FromMilliseconds(150));
+        await Assert.ThrowsAsync<TimeoutException>(() => cardSendTask.WaitAsync(TimeSpan.FromSeconds(5), Ct));
+
+        hangCard = false;
+        var cardBackend = new A2aAgentExecutionBackend(new Dictionary<string, A2aRemoteSettings>(), cardClient);
+        await using var cardHandle = await cardBackend.DispatchAsync(new AgentDispatchRequest(
+            TargetId: $"a2a:{cardHangApp.BaseUrl}",
+            Prompt: "start",
+            WaitForCompletion: false,
+            WaitTimeout: TimeSpan.FromMilliseconds(150)), Ct);
+
+        hangCard = true;
+        cardClock.DrainTimers();
+        cardEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cardPollTask = cardHandle.WaitForCompletionAsync(Ct);
+        await cardEntered.Task.WaitAsync(Ct);
+        await cardClock.WaitNextTimerAsync(d => d == TimeSpan.FromMilliseconds(150), Ct);
+        await cardClock.WaitNextTimerAsync(d => d == TimeSpan.FromMilliseconds(150), Ct);
+        cardClock.Advance(TimeSpan.FromMilliseconds(150));
+        await Assert.ThrowsAsync<TimeoutException>(() => cardPollTask.WaitAsync(TimeSpan.FromSeconds(5), Ct));
     }
 
     [Fact]
@@ -2765,6 +2832,32 @@ public sealed class ExecutionBackendsRegressionTests
             TargetId: "fleet:done-start", Prompt: "quick", WaitForCompletion: false), TimeSpan.FromSeconds(5));
         Assert.Equal("completed-ok", doneSnap.Output);
         Assert.False(await doneSession.SendSteerAsync("late-after-done"));
+
+        // 4. Timed-out WaitForCompletionAsync preserves waitCt until waitTask finishes and DisposeAsync tracks it boundedly.
+        reg3.Dispose();
+        var waitRelease = new TaskCompletionSource<AgentExecutionSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken capturedWaitCt = default;
+        var waitingHandle = new ControlledBackend.ControlledHandle(
+            AgentId.New(), SessionId.Create("wait-sess"), AgentBackendKind.Fleet, "fleet:late-wait")
+        {
+            OnWait = async ct =>
+            {
+                capturedWaitCt = ct;
+                return await waitRelease.Task.ConfigureAwait(false);
+            },
+        };
+        using var reg4 = router.RegisterBackend(new ControlledBackend(
+            AgentBackendKind.Fleet, "fleet:late-wait", (_, _) => Task.FromResult(waitingHandle)));
+        await using var waitSession = new RemoteAgentExecutionSession(router, Ct);
+        await Assert.ThrowsAsync<TimeoutException>(() => waitSession.DispatchAndWaitAsync(new AgentDispatchRequest(
+            TargetId: "fleet:late-wait", Prompt: "slow-wait", WaitForCompletion: false), TimeSpan.FromMilliseconds(40)));
+        Assert.True(capturedWaitCt.IsCancellationRequested);
+        using (var postTimeoutWaitLinked = CancellationTokenSource.CreateLinkedTokenSource(capturedWaitCt))
+        {
+            Assert.True(postTimeoutWaitLinked.IsCancellationRequested);
+        }
+        waitRelease.TrySetCanceled(capturedWaitCt);
+        await waitSession.DisposeAsync();
     }
 
     private sealed class OptionsCreateOnlySessionBackend : IRemoteSessionBackend
@@ -2801,6 +2894,13 @@ public sealed class ExecutionBackendsRegressionTests
             if (dueTime > TimeSpan.Zero && dueTime != Timeout.InfiniteTimeSpan)
                 _timers.Writer.TryWrite(dueTime);
             return timer;
+        }
+
+        public void DrainTimers()
+        {
+            while (_timers.Reader.TryRead(out _))
+            {
+            }
         }
 
         public async Task<TimeSpan> WaitNextTimerAsync(Func<TimeSpan, bool> predicate, CancellationToken ct)

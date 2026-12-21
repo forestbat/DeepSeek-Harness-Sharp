@@ -11,7 +11,7 @@ public sealed class RemoteAgentExecutionSession : IAsyncDisposable
     private readonly TaskCompletionSource<IAgentExecutionHandle> _handleReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly bool _cancelOnDispose;
     private IAgentExecutionHandle? _handle;
-    private Task? _lateDispatchCleanup;
+    private Task? _lateCleanupTask;
     private volatile bool _cancelled;
     private int _settled;
     private int _disposed;
@@ -125,6 +125,7 @@ public sealed class RemoteAgentExecutionSession : IAsyncDisposable
         }
         catch (TimeoutException error)
         {
+            deadlineCts.Cancel();
             ctsOwnershipTransferred = FailBeforeHandleOrCancel(error, dispatchTask, waitTask, deadlineCts);
             if (Volatile.Read(ref _handle) is { } handle)
                 await BestEffortCancelAsync(handle).ConfigureAwait(false);
@@ -133,6 +134,7 @@ public sealed class RemoteAgentExecutionSession : IAsyncDisposable
         catch (OperationCanceledException) when (!_ownAbort.IsCancellationRequested && effectiveTimeout != Timeout.InfiniteTimeSpan)
         {
             var timeoutError = new TimeoutException($"Timed out waiting for remote agent execution (target {effectiveRequest.TargetId ?? "unknown"}) after {effectiveTimeout}.");
+            deadlineCts.Cancel();
             ctsOwnershipTransferred = FailBeforeHandleOrCancel(timeoutError, dispatchTask, waitTask, deadlineCts);
             if (Volatile.Read(ref _handle) is { } handle)
                 await BestEffortCancelAsync(handle).ConfigureAwait(false);
@@ -148,6 +150,7 @@ public sealed class RemoteAgentExecutionSession : IAsyncDisposable
         }
         catch (Exception error)
         {
+            deadlineCts.Cancel();
             ctsOwnershipTransferred = FailBeforeHandleOrCancel(error, dispatchTask, waitTask, deadlineCts);
             throw;
         }
@@ -180,7 +183,17 @@ public sealed class RemoteAgentExecutionSession : IAsyncDisposable
                 // Best-effort cleanup during teardown.
             }
         }
-        _ = Volatile.Read(ref _lateDispatchCleanup);
+        if (Volatile.Read(ref _lateCleanupTask) is { } lateCleanup)
+        {
+            try
+            {
+                await lateCleanup.WaitAsync(TimeSpan.FromMilliseconds(200)).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // Bounded grace for cooperative late dispatch or wait teardown before releasing _ownAbort.
+            }
+        }
         _ownAbort.Dispose();
     }
 
@@ -201,12 +214,12 @@ public sealed class RemoteAgentExecutionSession : IAsyncDisposable
     {
         if (Volatile.Read(ref _handle) is null && dispatchTask is not null)
         {
-            Volatile.Write(ref _lateDispatchCleanup, CleanupLateHandleAsync(dispatchTask, deadlineCts));
+            Volatile.Write(ref _lateCleanupTask, CleanupLateHandleAsync(dispatchTask, deadlineCts));
             return true;
         }
         if (waitTask is not null && !waitTask.IsCompleted)
         {
-            _ = DisposeCtsWhenCompletedAsync(waitTask, deadlineCts);
+            Volatile.Write(ref _lateCleanupTask, DisposeCtsWhenCompletedAsync(waitTask, deadlineCts));
             return true;
         }
         return false;
