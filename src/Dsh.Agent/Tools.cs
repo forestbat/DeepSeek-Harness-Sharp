@@ -914,7 +914,7 @@ public sealed class ToolRuntime : Service
         if (exec.LastSettingsMutation is { } mutation)
             meta = JsonDocument.Parse(new JsonObject
             {
-                ["card"] = "diff",
+                ["card"] = ToolCardKinds.Diff,
                 ["title"] = $"settings {mutation.Outcome}: {mutation.Path}",
                 ["patch"] = mutation.Diff,
                 ["beforeHash"] = mutation.BeforeHash,

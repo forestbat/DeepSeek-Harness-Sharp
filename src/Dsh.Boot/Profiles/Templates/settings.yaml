@@ -603,6 +603,8 @@ plugins:
 #     <id>:
 #       远端 URL
 #       url:
+#       显式 JSON-RPC 端点 URL（可与 agent card 源不同）
+#       rpc_url:
 #       鉴权 token
 #       token:
 #       额外请求头
@@ -754,6 +756,16 @@ plugins:
 #   enabled: false
 #   作用域元数据标识（loopback 或 lan；不额外打开独立端口）
 #   listen_scope: "loopback"
+# 每轮用户消息注入的日期与客户端上下文提醒
+# latest_reminder:
+#   是否启用每轮最新时间与客户端上下文提醒
+#   enabled: true
+#   默认 IANA 时区标识，例如 Asia/Shanghai；留空按系统本地时区解析
+#   time_zone:
+#   默认语言标签，例如 zh、en、ja；留空按当前界面语言解析
+#   language:
+#   默认客户端名称标签，例如 Desktop、TUI、Host 或 Web；留空按请求客户端或启动入口决定
+#   client:
 # 插件开关
 # plugins:
 #   <id>:

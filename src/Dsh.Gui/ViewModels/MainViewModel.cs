@@ -203,7 +203,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
         chat.Received += OnChatReceived;
         chat.Filled += ApplyFilled;
-        chat.Failed += SetStatus;
+        chat.Failed += OnChatFailed;
         // 投影完再跟进实时流: `ShowSessionAsync` 把回调放在整段历史进完之后。
         _ = ShowSessionAsync(chat.Follow);
         Page = AppPage.Dashboard;
@@ -1445,7 +1445,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
         _chat.Received -= OnChatReceived;
         _chat.Filled -= ApplyFilled;
-        _chat.Failed -= SetStatus;
+        _chat.Failed -= OnChatFailed;
         _contentSearch?.Cancel();
         _contentSearch?.Dispose();
         Composer.PropertyChanged -= OnComposerPropertyChanged;
@@ -1681,6 +1681,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         var current = machine?.Sessions.FirstOrDefault(item => item.SessionId == _chat.Id.Value);
         if (current is not null)
             SessionTitle = current.Title ?? _chat.Id.Value;
+        ReconcileBusyWithHost(machine, current);
         RefreshSessions();
         Subagents.Refresh();
         SyncSubagentWatch();
@@ -1688,6 +1689,37 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _chat.RefreshConnection();
         _ = _editorClientBinding.UpdateAsync(_chat.Fleet.Find(_chat.Machine), _chat.Id.Value, _chat.Header.Cwd ?? Home.Root);
         RefreshPendingDialogs();
+    }
+
+    internal void OnChatFailed(string message)
+    {
+        SetStatus(message);
+        ResetBusyState();
+    }
+
+    /**
+     * 宿主进程被终结后不会再有 turn/end 事件，忙碌位必须按机器连接与会话的权威状态收回来。
+     * 连接还在但会话仍是 Running/WaitingForUser 时不复位，避免把正常回合中的状态清掉。
+     */
+    private void ReconcileBusyWithHost(IWorkspaceMachine? machine, RemoteSessionSummary? current)
+    {
+        if (!IsBusy && !_compactionBusy)
+            return;
+        if (HostBusyStateLost(machine is { State: MachineConnectionState.Connected }, current))
+            ResetBusyState();
+    }
+
+    /** 连接断开、会话消失或会话已退出时，事件流都不会再补来 turn/end，界面必须按宿主权威状态复位。 */
+    internal static bool HostBusyStateLost(bool connected, RemoteSessionSummary? current)
+        => !connected || current is null || current.Status == HostSessionStatuses.Exited;
+
+    private void ResetBusyState()
+    {
+        IsBusy = false;
+        _compactionBusy = false;
+        _cancelSentAt = null;
+        if (StatusText == CompactingStatus)
+            StatusText = ReadyStatus;
     }
 
     /**
@@ -1816,6 +1848,9 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     private async Task OpenChatAsync(string machine, string id)
     {
+        // 切页与加载同时开始，让 ChatView 在加载期间就能画出内容。
+        // 工作台入口此前要等整段切换和投影结束才切页，ChatView 全程不可见，分段投影出的第一帧直到结束才显示。
+        Page = AppPage.Chat;
         try
         {
             var kind = Workspace.Dashboard.Find(machine, id)?.Kind ?? HostSessionKinds.Harness;
@@ -1823,7 +1858,6 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 // 远端会话恢复时带上本地 GUI 的选择与 provider 定义: 宿主缺这条配置也能跑, 且只影响本会话。
                 await SwitchChatAsync(machine, id, kind,
                     LocalModelProfile.For(Home, Composer.ModelLabel, Composer.SelectedReasoningEffort, ModelMetadata, AccountToken));
-            Page = AppPage.Chat;
         }
         catch (OperationCanceledException)
         {
@@ -1962,18 +1996,15 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     private async Task NewSessionAsync()
     {
-        // 显式设置的工作区优先于当前会话目录: 设置项的意义就是让用户摆脱"会话永远落在启动目录"。
-        // 但它是**本机**路径, 只对本机有意义; 送给远端会被当成相对路径拼到那台机器的家目录下(/home/pub/D:\...)。
-        var localMachine = _chat.Machine == MachineSpec.LocalName;
-        var cwd = (localMachine ? Gui.Load().DefaultWorkspace : null)
-            ?? _chat.Header.Cwd
-            ?? (localMachine ? Environment.CurrentDirectory : RemotePaths.Home);
+        var (machine, cwd) = NewSessionTarget(_chat.Machine, _chat.Header.Cwd, Gui.Load().DefaultWorkspace);
         Page = AppPage.Chat;
         try
         {
             var profile = LocalModelProfile.For(Home, Composer.ModelLabel, Composer.SelectedReasoningEffort, ModelMetadata, AccountToken);
-            var created = await (await _chat.ClientAsync()).CreateSessionAsync(cwd, cancellationToken: default, route: profile.Route, provider: profile.Provider);
-            await SwitchChatAsync(_chat.Machine, created.Id, _chat.Kind, profile: null);
+            var connection = _chat.Fleet.Find(machine) ?? throw new InvalidOperationException($"找不到机器 {machine}");
+            var created = await (await connection.WaitConnectedAsync(default)).Client
+                .CreateSessionAsync(cwd, cancellationToken: default, route: profile.Route, provider: profile.Provider);
+            await SwitchChatAsync(machine, created.Id, _chat.Kind, profile: null);
             RefreshSessions();
         }
         catch (OperationCanceledException)
@@ -1983,6 +2014,20 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             StatusText = $"新建会话失败: {error.Message}";
         }
+    }
+
+    /**
+     * 新会话的目标机器与目录。
+     * 显式设置的默认工作区是本机路径，因此它优先于当前会话所在的远端机器；
+     * 没设置时才跟随当前聊天会话的机器与目录，远端会话没有目录则退回远端家目录。
+     */
+    internal static (string Machine, string Cwd) NewSessionTarget(string currentMachine, string? currentCwd, string? defaultWorkspace)
+    {
+        if (defaultWorkspace is { Length: > 0 })
+            return (MachineSpec.LocalName, defaultWorkspace);
+        if (currentMachine == MachineSpec.LocalName)
+            return (currentMachine, currentCwd ?? Environment.CurrentDirectory);
+        return (currentMachine, currentCwd ?? RemotePaths.Home);
     }
 
     /**

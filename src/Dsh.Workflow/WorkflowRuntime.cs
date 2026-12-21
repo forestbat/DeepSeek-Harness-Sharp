@@ -40,16 +40,12 @@ public sealed record ChildStartRequest(
 public sealed record ChildResult(
     IReadOnlyList<ContentBlock> Output,
     object? Structured,
-    string StopReason);
+    string StopReason,
+    string? Error = null);
 
 public interface IChildHandle
 {
     string Id { get; }
     Task<ChildResult> Result { get; }
     Task DisposeAsync();
-}
-
-public interface IChildPort
-{
-    Task<IChildHandle> StartAsync(ChildStartRequest request);
 }

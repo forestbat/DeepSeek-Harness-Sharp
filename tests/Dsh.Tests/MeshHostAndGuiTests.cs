@@ -1362,7 +1362,13 @@ public sealed class MeshHostAndGuiTests
             MessagePrincipal? sender = null, int? delegationDepth = null, CancellationToken cancellationToken = default)
         {
             var profile = await CreateAsync(registration, cancellationToken);
-            return new AgentExecutionSnapshot(profile.AgentId, profile.ActiveSessionId, profile.State, Completed: true);
+            return new AgentExecutionSnapshot(
+                profile.AgentId,
+                profile.ActiveSessionId,
+                profile.BackendKind,
+                profile.TargetMachine ?? profile.TargetUri ?? profile.AgentId.Value,
+                profile.State,
+                Completed: true);
         }
     }
 

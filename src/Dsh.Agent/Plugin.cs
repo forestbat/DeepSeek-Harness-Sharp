@@ -34,9 +34,11 @@ public sealed class Plugin(string packageName) : IDshPlugin
         _ = new AgentLoop(ctx, AgentLoopConfigFrom(config), _ => PersistenceOf(ctx));
         var manager = new PersistentAgentManager(ctx);
         var bus = new AgentMessageBus(ctx);
+        _ = new AgentExecutionRouter(ctx);
         var tools = AgentCoordinationTools.Register(ctx);
         var extensions = DeepSeekBuiltInExtensions.Register(ctx, DeepSeekExtensionsFrom(config));
-        return new DisposeBag(tools, manager, bus, extensions);
+        var reminder = LatestReminder.Create(ctx, config);
+        return new DisposeBag(tools, manager, bus, extensions, reminder);
     }
 
     private static DeepSeekExtensionsOptions DeepSeekExtensionsFrom(object? config)

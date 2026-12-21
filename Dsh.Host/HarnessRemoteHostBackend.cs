@@ -45,6 +45,7 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
         _decisions = new HarnessDecisionBridge(app.Ctx, Pending);
         _tracker = new HarnessSessionTracker(app.Ctx, Sessions, Pending);
         _runtime = new HarnessRemoteRuntime(app, Sessions, Pending, _tracker);
+        _runtime.RegisterAcpExecutionBackend(agents);
         var shareStateDirectory = app.Ctx.GetProp("hostShareStateDirectory") as string ?? Path.Combine(app.Home.HostPath, "share");
         ShareControl = new HostShareControl(shareStateDirectory);
         app.Ctx.SetOwn(HostShareControl.PropName, ShareControl);

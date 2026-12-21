@@ -1,3 +1,6 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Dsh.Agent;
 using Dsh.Core;
 using Dsh.Llm;
 using Dsh.Sdk;
@@ -112,9 +115,49 @@ public sealed class WorkflowRunHost : IWorkflowRun
         _result.TrySetResult(result);
     }
 
-    public sealed class SubagentChildPort(ISubagentService subagents, string provider, IAgent parent, ToolCallId? parentCallId, CancellationTokenSource controller) : IChildPort
+    internal static void ValidateRemoteOptions(
+        object? schema,
+        string? provider,
+        string? model,
+        string? target,
+        AgentBackendKind? backend)
     {
-        public async Task<IChildHandle> StartAsync(ChildStartRequest request)
+        var effectiveBackend = AgentTargetResolver.InferBackendKind(target, backend);
+        if (!AgentTargetResolver.AllowsModelOverride(target, backend)
+            && (provider is not null || model is not null))
+        {
+            throw new WorkflowError(
+                $"{effectiveBackend} workflow target does not support provider or model overrides",
+                WorkflowErrorCodes.UnsupportedOption);
+        }
+
+        if (schema is not null)
+        {
+            throw new WorkflowError(
+                "structured output schema is only supported for local workflow agent targets",
+                WorkflowErrorCodes.UnsupportedOption);
+        }
+    }
+
+    public sealed class SubagentChildPort(ISubagentService subagents, string provider, IAgent parent, ToolCallId? parentCallId, CancellationTokenSource controller)
+    {
+        public Task<IChildHandle> StartAsync(ChildStartRequest request, string? target = null, AgentBackendKind? backend = null)
+        {
+            if (AgentTargetResolver.IsLocalTarget(target, backend))
+                return StartLocalAsync(request);
+
+            ValidateRemoteOptions(request.Schema, request.Provider, request.Model, target, backend);
+
+            var router = parent.Ctx.Get<AgentExecutionRouter>(AgentExecutionRouter.ServiceName, false)
+                ?? throw new WorkflowError(
+                    "remote workflow agent dispatch requires the agentExecutionRouter service",
+                    WorkflowErrorCodes.AgentStart);
+            var sender = new MessagePrincipal(PrincipalKind.Agent, parent.AgentId.Value, parent.Id.Value);
+            return Task.FromResult<IChildHandle>(new RemoteChildHandle(
+                router, request, target, backend, parent.Session.WorkingDirectory, sender, controller.Token));
+        }
+
+        private async Task<IChildHandle> StartLocalAsync(ChildStartRequest request)
         {
             var run = await subagents.StartAsync(provider, new SubagentStartRequest
             {
@@ -130,8 +173,8 @@ public sealed class WorkflowRunHost : IWorkflowRun
             return new HostChildHandle(run);
         }
 
-        private static System.Text.Json.Nodes.JsonObject ToJsonObject(object value)
-        => DshJson.ToNodeRuntime(value)?.AsObject()
+        private static JsonObject ToJsonObject(object value)
+            => DshJson.ToNodeRuntime(value)?.AsObject()
                 ?? throw new InvalidOperationException("schema could not be serialized");
     }
 
@@ -143,9 +186,72 @@ public sealed class WorkflowRunHost : IWorkflowRun
             task => new ChildResult(
                 task.Result.Output,
                 WorkflowRealm.MaterializeFromRealm(task.Result.Structured, "child result"),
-                SubagentStopReasonWire.Of(task.Result.StopReason)),
+                SubagentStopReasonWire.Of(task.Result.StopReason),
+                task.Result.Diagnostic),
             TaskContinuationOptions.ExecuteSynchronously);
 
         public Task DisposeAsync() => run.DisposeAsync();
+    }
+
+    private sealed class RemoteChildHandle : IChildHandle
+    {
+        private readonly RemoteAgentExecutionSession _session;
+
+        public RemoteChildHandle(
+            AgentExecutionRouter router,
+            ChildStartRequest request,
+            string? target,
+            AgentBackendKind? backend,
+            string? cwd,
+            MessagePrincipal? sender,
+            CancellationToken cancellationToken)
+        {
+            Id = $"remote-{Guid.NewGuid():N}";
+            _session = new RemoteAgentExecutionSession(
+                router,
+                cancellationToken,
+                bindParentSignal: true,
+                cancelOnDispose: false);
+            Result = DriveAsync(request, target, backend, cwd, sender);
+        }
+
+        public string Id { get; }
+
+        public Task<ChildResult> Result { get; }
+
+        private async Task<ChildResult> DriveAsync(
+            ChildStartRequest request,
+            string? target,
+            AgentBackendKind? backend,
+            string? cwd,
+            MessagePrincipal? sender)
+        {
+            var dispatch = new AgentDispatchRequest(
+                TargetId: string.IsNullOrWhiteSpace(target) ? null : target,
+                PreferredBackend: backend,
+                Prompt: request.Prompt,
+                Cwd: cwd,
+                WaitForCompletion: false,
+                Sender: sender,
+                AgentOptions: request.Provider is not null || request.Model is not null
+                    ? new AgentOptions(request.Provider, request.Model)
+                    : null);
+            var snapshot = await _session.DispatchAndWaitAsync(dispatch, AgentExecutionHandlePolling.RemoteExecutionWaitTimeout).ConfigureAwait(false);
+            if (!snapshot.Completed)
+                throw new WorkflowError("remote agent did not complete", WorkflowErrorCodes.AgentResult);
+            var (succeeded, cancelled, output, error) = AgentExecutionSnapshotFactory.ExtractTerminalOutcome(snapshot);
+            if (cancelled)
+                return new ChildResult(output, null, WorkflowAgentOutcome.Cancelled, error);
+            if (!succeeded)
+                return new ChildResult(output, null, WorkflowAgentOutcome.Failed, error);
+            return new ChildResult(output, null, SubagentStopReasonWire.Of(SubagentStopReason.Completed));
+        }
+
+        public async Task DisposeAsync()
+        {
+            if (!Result.IsCompleted)
+                _session.Cancel();
+            await _session.DisposeAsync().ConfigureAwait(false);
+        }
     }
 }

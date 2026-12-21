@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Dsh.Agent;
 using Dsh.Core;
 
 namespace Dsh.Ide.Surfaces;
@@ -52,7 +53,7 @@ public static class EditorChangeSet
 
     private static void AddChangedPaths(HashSet<string> paths, string cwd, JsonElement? metadata)
     {
-        if (metadata is not { ValueKind: JsonValueKind.Object } meta || !meta.TryGetProperty("card", out var card) || card.ValueKind != JsonValueKind.String || card.GetString() != "diff")
+        if (metadata is not { ValueKind: JsonValueKind.Object } meta || !meta.TryGetProperty("card", out var card) || card.ValueKind != JsonValueKind.String || card.GetString() != ToolCardKinds.Diff)
             return;
         if (!meta.TryGetProperty("diffs", out var diffs) || diffs.ValueKind != JsonValueKind.Array)
             return;

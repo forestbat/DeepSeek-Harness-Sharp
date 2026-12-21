@@ -15,5 +15,12 @@ public sealed record A2aHostOptions(
     string? PublicUrl = null,
     string? AuthToken = null)
 {
+    public static readonly TimeSpan DefaultRequestHeadTimeout = TimeSpan.FromSeconds(15);
+    public static readonly TimeSpan DefaultRequestBodyTimeout = TimeSpan.FromSeconds(30);
+    public const int DefaultMaxConcurrentIntake = 64;
+
     public A2aSkillOptions Skill { get; init; } = new();
+    public TimeSpan RequestHeadTimeout { get; init; } = DefaultRequestHeadTimeout;
+    public TimeSpan RequestBodyTimeout { get; init; } = DefaultRequestBodyTimeout;
+    public int MaxConcurrentIntake { get; init; } = DefaultMaxConcurrentIntake;
 }

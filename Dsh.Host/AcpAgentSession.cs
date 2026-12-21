@@ -56,6 +56,25 @@ internal sealed class AcpAgentSession : IAsyncDisposable
     /** Completes with the exit code once the agent process is gone. */
     public Task<int> Exited => _process.Exited;
 
+    public Session TranscriptSession => _transcript.Session;
+
+    public bool IsTurnRunning
+    {
+        get
+        {
+            lock (_turnGate)
+                return !_turn.IsCompleted;
+        }
+    }
+
+    public Task WaitTurnAsync(CancellationToken cancellationToken = default)
+    {
+        Task turn;
+        lock (_turnGate)
+            turn = _turn;
+        return turn.WaitAsync(cancellationToken);
+    }
+
     /**
      * Starts the agent process and opens a new ACP session, or reopens ResumeId (session/resume when supported, else session/load,
      * whose history replay is not recorded again because the transcript already holds it).
@@ -93,7 +112,7 @@ internal sealed class AcpAgentSession : IAsyncDisposable
     }
 
     /** Hands one user turn to the agent; throws when a turn is still running. */
-    public void Prompt(string text, MessageAttribution? attribution = null)
+    public int Prompt(string text, MessageAttribution? attribution = null, string? messageId = null)
     {
         var promptText = FormatPromptText(text, attribution);
         var source = attribution is not null ? AgentEnvelopeFactory.CreateRemoteRoomPromptSource() : null;
@@ -102,10 +121,23 @@ internal sealed class AcpAgentSession : IAsyncDisposable
             _lifetime.Token.ThrowIfCancellationRequested();
             if (!_turn.IsCompleted)
                 throw new InvalidOperationException($"session {SessionId} is still running a turn; cancel it first");
-            _transcript.BeginTurn(promptText, source);
+            _transcript.BeginTurn(promptText, source, messageId);
+            var startedTurn = CurrentTurnNumber();
             _services.Registry.SetLiveStatus(SessionId, HostSessionStatuses.Running);
             _turn = RunTurnAsync(promptText);
+            return startedTurn;
         }
+    }
+
+    private int CurrentTurnNumber()
+    {
+        var session = _transcript.Session;
+        for (var seq = session.Seq - 1; seq >= session.ResidentFrom; seq--)
+        {
+            if (session.EventAt(seq)?.Data is TurnStartPayload start)
+                return start.Turn;
+        }
+        return 0;
     }
 
     internal static string FormatPromptText(string text, MessageAttribution? attribution)

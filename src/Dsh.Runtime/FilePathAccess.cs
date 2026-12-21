@@ -127,6 +127,18 @@ public static class FilePathAccess
             WindowsOpenExisting, WindowsBackupSemantics, 0);
     }
 
+    public static bool IsReparsePoint(FileAttributes attributes)
+        => attributes != (FileAttributes)(-1) && (attributes & FileAttributes.ReparsePoint) != 0;
+
+    public static bool IsReparsePoint(string path)
+        => IsReparsePoint(File.GetAttributes(path));
+
+    public static bool IsSymbolicLinkOrReparsePoint(string path)
+    {
+        var info = new FileInfo(path);
+        return info.LinkTarget is not null || IsReparsePoint(info.Attributes);
+    }
+
     public static void DemandOrdinaryFile(string path, bool allowMissing)
     {
         CanonicalFilePath.DemandFilePath(path);

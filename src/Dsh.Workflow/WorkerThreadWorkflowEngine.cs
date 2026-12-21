@@ -63,7 +63,7 @@ public sealed class WorkerThreadWorkflowEngine : WorkflowEngine
             program,
             limits,
             observer,
-            port,
+            port.StartAsync,
             subprocess,
             Environment.CurrentDirectory);
         var run = new WorkflowRunHost(id, meta, execution, _disposeGraceMs, controller);

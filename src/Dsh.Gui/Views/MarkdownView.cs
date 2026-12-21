@@ -480,7 +480,6 @@ public sealed class MarkdownView : UserControl
     {
         var inlines = new InlineCollection();
         var plain = new StringBuilder();
-        var rendered = new StringBuilder();
         var index = 0;
         while (index < text.Length)
         {
@@ -493,15 +492,10 @@ public sealed class MarkdownView : UserControl
             }
             FlushPlain(inlines, plain);
             inlines.Add(CreateRun(content, bold, italic, code));
-            rendered.Append(content);
             index = next;
         }
-        if (plain.Length > 0)
-        {
-            rendered.Append(plain);
-            FlushPlain(inlines, plain);
-        }
-        return (inlines, rendered.ToString());
+        FlushPlain(inlines, plain);
+        return (inlines, inlines.Text ?? "");
     }
 
     private static (int Next, bool Bold, bool Italic, bool Code, string? Content) ReadInlineSegment(string text, int index)

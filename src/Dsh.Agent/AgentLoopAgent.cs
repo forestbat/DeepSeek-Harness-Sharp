@@ -100,6 +100,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
         _systemPrompt = new SystemPromptProjection(session);
         _onSessionAppended = OnSessionAppended;
         session.Appended += _onSessionAppended;
+        SessionWorkingDirectory.TrackLinkedWorktree(session, ScopeKey);
     }
 
     internal static readonly object AgentContextKey = new();
@@ -110,6 +111,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
         Session.Appended -= _onSessionAppended;
         Inbox.Dispose();
         _runtimeContext.Dispose();
+        SessionWorkingDirectory.UntrackLinkedWorktree(Session, ScopeKey);
     }
 
     public SessionId Id { get; }
@@ -581,8 +583,9 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
                     CommitSystemPrompt(turn, step, enter.StartsRequestSeries);
                     if (_pendingReminder is { } reminder && enter.Messages.Count > 0)
                     {
-                        var last = enter.Messages[^1];
-                        enter.Messages[^1] = last with { Content = [.. last.Content, new TextBlock($"\n\n{reminder}")] };
+                        var targetIndex = LastReminderHostIndex(enter.Messages);
+                        var last = enter.Messages[targetIndex];
+                        enter.Messages[targetIndex] = last with { Content = [.. last.Content, new TextBlock($"\n\n{reminder}")] };
                         _pendingReminder = null;
                     }
                     foreach (var message in enter.Messages)
@@ -1239,8 +1242,18 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
         return changed ? mapped : content;
     }
 
+    private static int LastReminderHostIndex(IReadOnlyList<UserMessage> messages)
+    {
+        for (var index = messages.Count - 1; index >= 0; index--)
+        {
+            if (messages[index].Source is UserMessageSource)
+                return index;
+        }
+        return messages.Count - 1;
+    }
+
     /**
-     * 把运行期上下文快照并入它前面的那条 user 消息, 而不是作为独立 user 消息发出去。
+     * 把运行期上下文快照与最新提醒并入它前面的那条 user 消息, 而不是作为独立 user 消息发出去。
      * Kilo 把环境细节放在用户消息末尾; 单独一条"Current runtime context"会让模型把最后看到的
      * 元信息当成当前任务, 退回逐项自述的 Let me 风格。会话里仍保留独立事件, 只改变请求投影。
      */
@@ -1249,20 +1262,32 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
         var merged = new List<Message>(messages.Count);
         foreach (var message in messages)
         {
-            if (message.Source is PluginMessageSource { Plugin: RuntimeContextProjection.Source }
+            if (message.Source is PluginMessageSource { Plugin: RuntimeContextProjection.Source or LatestReminder.PluginName }
                 && merged.Count > 0
                 && merged[^1] is UserMessage previous)
             {
-                var text = string.Concat(message.Content.OfType<TextBlock>().Select(block => block.Text));
-                merged[^1] = previous with
-                {
-                    Content = [.. previous.Content, new TextBlock($"\n\n<system-reminder>\n{text}\n</system-reminder>")],
-                };
+                merged[^1] = AppendSnapshotBlocks(previous, message);
                 continue;
             }
             merged.Add(message);
         }
         return merged;
+    }
+
+    private static UserMessage AppendSnapshotBlocks(UserMessage target, Message snapshot)
+    {
+        var blocks = new List<ContentBlock>(target.Content);
+        foreach (var block in snapshot.Content.OfType<TextBlock>())
+        {
+            if (string.IsNullOrWhiteSpace(block.Text))
+                continue;
+            var trimmed = block.Text.TrimStart();
+            var formatted = trimmed.StartsWith("<system-reminder>", StringComparison.OrdinalIgnoreCase)
+                ? $"\n\n{trimmed}"
+                : $"\n\n<system-reminder>\n{block.Text}\n</system-reminder>";
+            blocks.Add(new TextBlock(formatted));
+        }
+        return target with { Content = blocks };
     }
 
     private static JsonElement ParseArguments(string raw)

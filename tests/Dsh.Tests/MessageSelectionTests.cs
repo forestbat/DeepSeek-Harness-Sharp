@@ -80,6 +80,32 @@ public sealed class MessageSelectionTests
     });
 
     [Fact]
+    public async Task DraggingAcrossBlocksWithInlineMarkup_SelectsTheWholeRenderedText() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var scene = await SelectionScene.CreateAsync(
+            "开头 **粗体** 与 `代码` 的说明\n\n中间段落 **加粗** 和 *斜体* 内容\n\n结尾段落");
+        var first = Assert.Single(scene.TextBlocks, candidate => TextOf(candidate).Contains("开头", StringComparison.Ordinal));
+        var middle = Assert.Single(scene.TextBlocks, candidate => TextOf(candidate).Contains("中间段落", StringComparison.Ordinal));
+        var last = Assert.Single(scene.TextBlocks, candidate => TextOf(candidate).Contains("结尾段落", StringComparison.Ordinal));
+        var start = first.TranslatePoint(new Point(1, 5), scene.Window)!.Value;
+        var end = last.TranslatePoint(new Point(last.Bounds.Width - 2, 5), scene.Window)!.Value;
+        scene.Window.MouseDown(start, MouseButton.Left);
+        scene.Window.MouseMove(end, RawInputModifiers.LeftMouseButton);
+        scene.Window.MouseUp(end, MouseButton.Left);
+        scene.Render();
+
+        Assert.Equal(TextOf(middle), middle.SelectedText);
+        Assert.Contains("结尾段落", last.SelectedText, StringComparison.Ordinal);
+        scene.Window.KeyPress(Key.C, RawInputModifiers.Control, PhysicalKey.C, null);
+        scene.SettleClipboard();
+        var data = await scene.Window.Clipboard!.TryGetDataAsync();
+        var copied = await data!.TryGetTextAsync();
+        Assert.Contains("开头 粗体 与 代码 的说明", copied, StringComparison.Ordinal);
+        Assert.Contains("中间段落 加粗 和 斜体 内容", copied, StringComparison.Ordinal);
+        Assert.Contains("结尾段落", copied, StringComparison.Ordinal);
+    });
+
+    [Fact]
     public async Task DragSelectingToolOutput_Works() => await HeadlessGui.RunAsync(async () =>
     {
         await using var scene = await SelectionScene.CreateAsync("工具输出第一行\n工具输出第二行", MessageKind.Result);

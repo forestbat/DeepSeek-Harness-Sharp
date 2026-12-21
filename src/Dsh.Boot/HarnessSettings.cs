@@ -71,6 +71,9 @@ public sealed class HarnessSettings
     [YamlMember(Alias = "host_share")]
     public HostShareSettings? HostShare { get; set; }
 
+    [YamlMember(Alias = "latest_reminder")]
+    public LatestReminderSettings? LatestReminder { get; set; }
+
     [YamlIgnore]
     public Dictionary<string, PluginSetting> Plugins { get; set; } = [];
 
@@ -174,6 +177,7 @@ public sealed class HarnessSettings
             .Deserialize<HarnessSettings>(text);
         settings.Safety?.Validate();
         settings.Scripts?.Permissions?.Validate();
+        settings.LatestReminder?.Validate();
         // `providers:` 后面留空(YAML 里是 null)时反序列化会把整个字典置空:
         // 那样后面每一处 Providers[...] 都会空引用, 而"删光 provider"是完全合法的配置。
         settings.Providers ??= [];
@@ -806,12 +810,19 @@ public sealed class A2aSettings
 /** 远端 A2A agent: url 为基地址(用于解析 agent card); token 是简写的 Bearer(无需自写 authorization 头); headers 为其它附加头(如 qwen 的 x-qwen-*)。 */
 public sealed class A2aRemoteSettings
 {
+    /** 远端 agent 基地址，用于解析 agent card。 */
     [YamlMember(Alias = "url")]
     public string? Url { get; set; }
 
+    /** 显式 JSON-RPC 端点 URL（可与 agent card 源不同）。 */
+    [YamlMember(Alias = "rpc_url")]
+    public string? RpcUrl { get; set; }
+
+    /** 鉴权 Bearer token。 */
     [YamlMember(Alias = "token")]
     public string? Token { get; set; }
 
+    /** 附加到远端请求上的自定义 HTTP 请求头。 */
     [YamlMember(Alias = "headers")]
     public Dictionary<string, string> Headers { get; set; } = [];
 }

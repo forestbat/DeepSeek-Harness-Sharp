@@ -15,6 +15,8 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
     private readonly ConcurrentDictionary<AgentId, SemaphoreSlim> _agentLocks = [];
     private readonly ConcurrentDictionary<AgentId, SessionId> _activeSessions = [];
     private readonly ConcurrentDictionary<AgentId, byte> _suspending = [];
+    private readonly ConcurrentDictionary<AgentId, int> _pendingDelegationDepths = [];
+    private readonly ConcurrentDictionary<AgentId, SessionId> _pendingInitialSessions = [];
     private readonly Func<bool> _disposeSubscription;
     private readonly Func<bool> _disposeDeletedSubscription;
     private SessionOwnershipIndex? _ownedFallbackOwnership;
@@ -52,8 +54,11 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
         var agents = Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false);
         var state = AgentLifecycleState.Suspended;
 
+        if (registration.DelegationDepth is { } delegationDepth)
+            _pendingDelegationDepths[agentId] = delegationDepth;
         if (registration.InitialSessionId is { } initialSessionId)
         {
+            _pendingInitialSessions[agentId] = initialSessionId;
             AssignSessionOwner(agentId, initialSessionId);
             _activeSessions[agentId] = initialSessionId;
             if (agents?.Get(initialSessionId) is { } live)
@@ -102,168 +107,11 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
         return [.. snapshots.Select(EnrichProfile)];
     }
 
-    public async Task<AgentExecutionSnapshot> SpawnAsync(
-        AgentProfileRegistration registration,
-        string? prompt = null,
-        bool waitForCompletion = false,
-        MessagePrincipal? sender = null,
-        int? delegationDepth = null,
-        CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(registration);
-        cancellationToken.ThrowIfCancellationRequested();
-
-        var agent = await ResolveOrCreateSpawnAgentAsync(registration, delegationDepth, cancellationToken).ConfigureAwait(false);
-        long? sinceSeq = prompt is { Length: > 0 }
-            ? await DispatchSpawnPromptAsync(agent, prompt, sender, waitForCompletion, cancellationToken).ConfigureAwait(false)
-            : null;
-        return BuildExecutionSnapshot(agent, sinceSeq);
-    }
-
-    private Task<IAgent> ResolveOrCreateSpawnAgentAsync(
-        AgentProfileRegistration registration,
-        int? delegationDepth,
-        CancellationToken cancellationToken)
-    {
-        var agents = Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false)
-            ?? throw new InvalidOperationException("persistent agent spawn requires the agents service");
-        var resolvedName = string.IsNullOrWhiteSpace(registration.Name)
-            ? (registration.AgentId?.Value ?? $"agent-{Guid.NewGuid():N}"[..14])
-            : registration.Name;
-        if (registration.AgentId is not { } explicitId)
-        {
-            return CreateAndWakeAsync(
-                registration with { AgentId = AgentId.New(), Name = resolvedName },
-                delegationDepth,
-                cancellationToken);
-        }
-        if (agents.GetByAgent(explicitId) is { } live)
-            return Task.FromResult(live);
-        if (Get(explicitId) is not null)
-            return WakeAsync(explicitId, cancellationToken);
-        return CreateAndWakeAsync(registration with { Name = resolvedName }, delegationDepth, cancellationToken);
-    }
-
-    private async Task<long?> DispatchSpawnPromptAsync(
-        IAgent agent,
-        string prompt,
-        MessagePrincipal? sender,
-        bool waitForCompletion,
-        CancellationToken cancellationToken)
-    {
-        var sinceSeq = agent.Session.Seq;
-        if (Ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false) is { } bus)
-        {
-            var trust = AgentEnvelopeFactory.ResolveAgentTrust(AgentTurnAttribution.Current);
-            var envelope = AgentEnvelopeFactory.Create(
-                agent.AgentId,
-                sender ?? new MessagePrincipal(PrincipalKind.System, "persistent-agents", "PersistentAgentManager"),
-                trust,
-                AgentMessageIntent.Task,
-                prompt,
-                targetSessionId: agent.Id);
-            await bus.SendAsync(envelope, cancellationToken).ConfigureAwait(false);
-        }
-        else
-        {
-            agent.Followup(MessageFactory.CreateUserText(prompt));
-        }
-        if (waitForCompletion)
-            await WaitForSpawnCompletionAsync(agent, cancellationToken).ConfigureAwait(false);
-        return sinceSeq;
-    }
-
-    private static async Task WaitForSpawnCompletionAsync(IAgent agent, CancellationToken cancellationToken)
-    {
-        try
-        {
-            await agent.WhenIdle().WaitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            agent.Cancel(new AgentCancelCause.User(), keepInbox: false);
-            try
-            {
-                await agent.WhenIdle().WaitAsync(CancellationToken.None).ConfigureAwait(false);
-            }
-            catch
-            {
-                // Best-effort cancellation when the caller cancels waiting.
-            }
-            throw;
-        }
-    }
-
-    private static AgentExecutionSnapshot BuildExecutionSnapshot(IAgent agent, long? sinceSeq)
-    {
-        var state = agent.Status == AgentStatus.Running ? AgentLifecycleState.Active : AgentLifecycleState.Idle;
-        var turn = AgentTurnOutcomeReader.ReadTurnOutcome(agent.Session, sinceSeq);
-        var completed = sinceSeq is not null
-            ? agent.Status == AgentStatus.Idle && turn.TurnEnded
-            : agent.Status == AgentStatus.Idle;
-        var (outcome, _) = completed && turn.TurnEnded
-            ? AgentTurnOutcomeReader.ClassifyTurnEnd(turn.Reason, includeStatusErrorText: false)
-            : (null, null);
-        return AgentExecutionSnapshotFactory.Create(
-            agent.AgentId,
-            agent.Id,
-            state,
-            completed: completed,
-            output: turn.Output,
-            error: turn.Error,
-            outcome: outcome);
-    }
-
     public Task<IAgent> WakeAsync(AgentId id, CancellationToken cancellationToken = default)
         => WakeCoreAsync(id, targetSessionId: null, cancellationToken);
 
     public Task<IAgent> WakeSessionAsync(AgentId id, SessionId sessionId, CancellationToken cancellationToken = default)
         => WakeCoreAsync(id, targetSessionId: sessionId, cancellationToken);
-
-    internal async Task<IAgent> CreateAndWakeAsync(
-        AgentProfileRegistration registration,
-        int? delegationDepth = null,
-        CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(registration);
-        ArgumentException.ThrowIfNullOrWhiteSpace(registration.Name);
-        cancellationToken.ThrowIfCancellationRequested();
-
-        var agentId = registration.AgentId ?? AgentId.New();
-        IAgent woken;
-        AgentProfile createdProfile;
-        var gate = LockFor(agentId);
-        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            if (Get(agentId) is not null)
-                throw new InvalidOperationException($"agent profile \"{agentId}\" already exists");
-            var agents = Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false)
-                ?? throw new InvalidOperationException("persistent agent manager requires the agents service");
-            woken = await OpenSessionAgentAsync(
-                agents,
-                agentId,
-                registration.InitialSessionId,
-                registration.Cwd,
-                registration.Options,
-                registration.AgentPreset,
-                delegationDepth,
-                allowCreateWithMissingTargetId: true,
-                cancellationToken).ConfigureAwait(false);
-            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            var state = woken.Status == AgentStatus.Running ? AgentLifecycleState.Active : AgentLifecycleState.Idle;
-            _activeSessions[agentId] = woken.Id;
-            createdProfile = BuildProfile(registration, agentId, state, now);
-            SaveProfile(createdProfile);
-        }
-        finally
-        {
-            gate.Release();
-        }
-
-        await FlushAndPublishWakeAsync(agentId, woken, createdProfile, cancellationToken).ConfigureAwait(false);
-        return woken;
-    }
 
     private async Task<IAgent> WakeCoreAsync(AgentId id, SessionId? targetSessionId, CancellationToken cancellationToken)
     {
@@ -321,6 +169,8 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
                 }
                 else
                 {
+                    var delegationDepth = _pendingDelegationDepths.TryRemove(id, out var depth) ? depth : (int?)null;
+                    var allowCreateWithMissingTargetId = _pendingInitialSessions.TryRemove(id, out _);
                     var woken = await OpenSessionAgentAsync(
                         agents,
                         profile.AgentId,
@@ -328,8 +178,8 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
                         profile.Cwd,
                         profile.Options,
                         profile.AgentPreset,
-                        delegationDepth: null,
-                        allowCreateWithMissingTargetId: false,
+                        delegationDepth,
+                        allowCreateWithMissingTargetId,
                         cancellationToken).ConfigureAwait(false);
                     wokenProfile = UpdateProfileOnWake(profile, woken);
                     result = woken;
@@ -531,6 +381,8 @@ public sealed class PersistentAgentManager : Service, IPersistentAgentManager, I
             {
                 _activeSessions.TryRemove(id, out _);
                 _agentLocks.TryRemove(id, out _);
+                _pendingDelegationDepths.TryRemove(id, out _);
+                _pendingInitialSessions.TryRemove(id, out _);
             }
         }
     }

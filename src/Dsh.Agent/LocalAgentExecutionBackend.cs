@@ -1,0 +1,236 @@
+using Dsh.Core;
+using Dsh.Llm;
+using Dsh.Runtime;
+
+namespace Dsh.Agent;
+
+/** Executes agent dispatches inside the local process via AgentRegistry and IPersistentAgentManager. */
+public sealed class LocalAgentExecutionBackend(Context ctx) : IAgentExecutionBackend
+{
+    public const string LocalTargetId = AgentTargetPrefixes.Local;
+
+    public AgentBackendKind Kind => AgentBackendKind.Local;
+
+    public bool CanHandle(AgentDispatchRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.PreferredBackend is not (null or AgentBackendKind.Local))
+            return false;
+        return request.TargetId is null
+            || string.Equals(request.TargetId, LocalTargetId, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(request.TargetId, Environment.MachineName, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public async Task<IAgentExecutionHandle> DispatchAsync(AgentDispatchRequest request, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var agent = await ResolveOrCreateAgentAsync(request, cancellationToken).ConfigureAwait(false);
+        var waitTimeout = request.WaitTimeout ?? AgentExecutionHandlePolling.DefaultWaitTimeout;
+        var handle = new LocalAgentExecutionHandle(ctx, agent, waitTimeout);
+
+        if (request.Prompt is { Length: > 0 } prompt)
+        {
+            await handle.SendAsync(prompt, AgentMessageIntent.Task, request.Sender, cancellationToken).ConfigureAwait(false);
+            if (request.WaitForCompletion)
+            {
+                try
+                {
+                    await agent.WhenIdle().WaitAsync(waitTimeout, cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    try
+                    {
+                        await handle.CancelAsync(CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // Best-effort cancellation when the caller cancels waiting.
+                    }
+                    throw;
+                }
+            }
+        }
+
+        return handle;
+    }
+
+    private async Task<IAgent> ResolveOrCreateAgentAsync(AgentDispatchRequest request, CancellationToken cancellationToken)
+    {
+        var agents = ctx.Get<AgentRegistry>(AgentRegistry.ServiceName, false)
+            ?? throw new InvalidOperationException("local execution backend requires the agents service");
+        var manager = ctx.Get<IPersistentAgentManager>(IPersistentAgentManager.ServiceName, false);
+
+        if (request.AgentId is { } explicitId)
+        {
+            if (agents.GetByAgent(explicitId) is { } existingLive)
+                return existingLive;
+            if (manager is not null)
+            {
+                return manager.Get(explicitId) is null
+                    ? await CreateAndWakeManagedAsync(manager, explicitId, request.Name ?? explicitId.Value, request, cancellationToken).ConfigureAwait(false)
+                    : await manager.WakeAsync(explicitId, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        else if (manager is not null)
+        {
+            var generatedName = request.Name ?? $"agent-{Guid.NewGuid():N}"[..14];
+            return await CreateAndWakeManagedAsync(manager, AgentId.New(), generatedName, request, cancellationToken).ConfigureAwait(false);
+        }
+
+        var created = await agents.Create(
+            new CreateAgentOptions(
+                SessionId: request.SessionId,
+                Cwd: request.Cwd,
+                AgentOptions: request.AgentOptions,
+                AgentPreset: request.AgentPreset,
+                AgentId: request.AgentId,
+                DelegationDepth: request.DelegationDepth),
+            cancellationToken).ConfigureAwait(false);
+        return created.Agent;
+    }
+
+    private static async Task<IAgent> CreateAndWakeManagedAsync(
+        IPersistentAgentManager manager,
+        AgentId agentId,
+        string name,
+        AgentDispatchRequest request,
+        CancellationToken cancellationToken)
+    {
+        var registration = new AgentProfileRegistration(
+            name,
+            BackendKind: AgentBackendKind.Local,
+            AgentId: agentId,
+            InitialSessionId: request.SessionId,
+            Cwd: request.Cwd,
+            Options: request.AgentOptions,
+            AgentPreset: request.AgentPreset,
+            Metadata: request.Metadata,
+            DelegationDepth: request.DelegationDepth);
+        await manager.CreateAsync(registration, cancellationToken).ConfigureAwait(false);
+        return await manager.WakeAsync(agentId, cancellationToken).ConfigureAwait(false);
+    }
+
+    private sealed class LocalAgentExecutionHandle(Context ctx, IAgent agent, TimeSpan waitTimeout) : IAgentExecutionHandle
+    {
+        private readonly Lock _turnGate = new();
+        private long? _submittedSinceSeq;
+        private bool _submittedSteer;
+
+        public AgentId AgentId => agent.AgentId;
+        public SessionId? SessionId => agent.Id;
+        public AgentBackendKind BackendKind => AgentBackendKind.Local;
+        public string TargetId => LocalTargetId;
+
+        public async Task<AgentExecutionSnapshot> SendAsync(
+            string message,
+            AgentMessageIntent intent = AgentMessageIntent.Task,
+            MessagePrincipal? sender = null,
+            CancellationToken cancellationToken = default)
+        {
+            long? priorSinceSeq;
+            bool priorSteer;
+            long capturedSinceSeq;
+            bool capturedSteer;
+            lock (_turnGate)
+            {
+                priorSinceSeq = _submittedSinceSeq;
+                priorSteer = _submittedSteer;
+                if (intent == AgentMessageIntent.Steer && agent.Status == AgentStatus.Running)
+                {
+                    capturedSinceSeq = AgentTurnOutcomeReader.FindOpenTurnStartSeq(agent.Session) ?? agent.Session.Seq;
+                    capturedSteer = true;
+                }
+                else
+                {
+                    capturedSinceSeq = agent.Session.Seq;
+                    capturedSteer = false;
+                }
+                _submittedSinceSeq = capturedSinceSeq;
+                _submittedSteer = capturedSteer;
+            }
+
+            try
+            {
+                var bus = ctx.Get<IAgentMessageBus>(IAgentMessageBus.ServiceName, false);
+                if (bus is not null)
+                {
+                    var trust = AgentEnvelopeFactory.ResolveAgentTrust(AgentTurnAttribution.Current);
+                    var envelope = AgentEnvelopeFactory.Create(
+                        agent.AgentId,
+                        sender ?? new MessagePrincipal(PrincipalKind.System, "execution-router", "LocalAgentExecutionBackend"),
+                        trust,
+                        intent,
+                        message,
+                        targetSessionId: agent.Id);
+                    var delivery = await bus.SendAsync(envelope, cancellationToken).ConfigureAwait(false);
+                    if (delivery.Status == AgentDeliveryStatus.Rejected)
+                        throw new InvalidOperationException(delivery.Reason ?? "agent message delivery was rejected");
+                }
+                else
+                {
+                    var userMessage = MessageFactory.CreateUserText(message);
+                    if (intent == AgentMessageIntent.Steer)
+                        agent.Steer(userMessage);
+                    else
+                        agent.Followup(userMessage);
+                }
+            }
+            catch
+            {
+                lock (_turnGate)
+                {
+                    if (_submittedSinceSeq == capturedSinceSeq && _submittedSteer == capturedSteer)
+                    {
+                        _submittedSinceSeq = priorSinceSeq;
+                        _submittedSteer = priorSteer;
+                    }
+                }
+                throw;
+            }
+            return await GetStatusAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        public Task<AgentExecutionSnapshot> GetStatusAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            long? sinceSeq;
+            lock (_turnGate)
+                sinceSeq = _submittedSinceSeq;
+            var state = agent.Status == AgentStatus.Running ? AgentLifecycleState.Active : AgentLifecycleState.Idle;
+            var turn = AgentTurnOutcomeReader.ReadTurnOutcome(agent.Session, sinceSeq);
+            var completed = sinceSeq is not null
+                ? agent.Status == AgentStatus.Idle && turn.TurnEnded
+                : agent.Status == AgentStatus.Idle;
+            var (outcome, _) = completed && turn.TurnEnded
+                ? AgentTurnOutcomeReader.ClassifyTurnEnd(turn.Reason, includeStatusErrorText: false)
+                : (null, null);
+            return Task.FromResult(AgentExecutionSnapshotFactory.Create(
+                agent.AgentId,
+                agent.Id,
+                AgentBackendKind.Local,
+                LocalTargetId,
+                state,
+                completed: completed,
+                output: turn.Output,
+                error: turn.Error,
+                outcome: outcome));
+        }
+
+        public async Task CancelAsync(CancellationToken cancellationToken = default)
+        {
+            agent.Cancel(new AgentCancelCause.User(), keepInbox: false);
+            await agent.WhenIdle().WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        public async Task<AgentExecutionSnapshot> WaitForCompletionAsync(CancellationToken cancellationToken = default)
+        {
+            await agent.WhenIdle().WaitAsync(waitTimeout, cancellationToken).ConfigureAwait(false);
+            return await GetStatusAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+}
