@@ -43,9 +43,9 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
-# 发布 Linux/Windows 构建默认走自托管 runner；可用仓库变量覆盖：
-# DSH_LINUX_RELEASE_RUNNER / DSH_WINDOWS_RELEASE_RUNNER（值为 JSON 标签数组字符串），
-# 未设置时回退到 DSH_LINUX_RUNNER / DSH_WINDOWS_RUNNER，再回退到自托管默认标签。
+# 发布 Linux/Windows 构建按 GitHub 托管 runner 并发动态路由：未满时用托管 runner，
+# 出现排队或达到上限（DSH_GITHUB_HOSTED_LIMIT，默认 20）时改用自托管；
+# 可用 DSH_LINUX_RELEASE_RUNNER / DSH_WINDOWS_RELEASE_RUNNER 或 DSH_LINUX_RUNNER / DSH_WINDOWS_RUNNER 强制覆盖。
 
 jobs:
   prepare:
@@ -112,6 +112,52 @@ jobs:
       reuse: ${{ steps.gate.outputs.reuse }}
       reuse_run_id: ${{ steps.gate.outputs.reuse_run_id }}
     steps:
+      - id: select-runner
+        name: 按 GitHub 托管 runner 并发选择构建 runner
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          HOSTED_LIMIT: ${{ vars.DSH_GITHUB_HOSTED_LIMIT || '20' }}
+          LINUX_OVERRIDE: ${{ vars.DSH_LINUX_RELEASE_RUNNER || vars.DSH_LINUX_RUNNER || '' }}
+          WINDOWS_OVERRIDE: ${{ vars.DSH_WINDOWS_RELEASE_RUNNER || vars.DSH_WINDOWS_RUNNER || '' }}
+        run: |
+          set -euo pipefail
+          active=0
+          queued=0
+          while IFS= read -r run_id; do
+            [ -n "$run_id" ] || continue
+            while IFS= read -r status; do
+              case "$status" in
+                in_progress) active=$((active + 1)) ;;
+                queued|waiting|pending) queued=$((queued + 1)) ;;
+              esac
+            done < <(gh api --paginate "repos/$REPOSITORY/actions/runs/$run_id/jobs?per_page=100" \
+              --jq '.jobs[] | select((([.labels[]?] | index("self-hosted")) == null)) | select(.status == "in_progress" or .status == "queued" or .status == "waiting" or .status == "pending") | .status' 2>/dev/null || true)
+          done < <(for state in in_progress queued; do
+              gh api --paginate "repos/$REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id'
+            done | sort -u)
+          echo "hosted active=$active queued=$queued limit=$HOSTED_LIMIT"
+          saturated=0
+          if [ "$queued" -gt 0 ] || [ "$active" -ge "$HOSTED_LIMIT" ]; then saturated=1; fi
+          choose() {
+            local override="$1" hosted="$2" self="$3"
+            if [ -n "$override" ] && printf '%s' "$override" | jq -e 'type == "array" and all(.[]; type == "string")' >/dev/null 2>&1; then
+              printf '%s\n' "$override"
+            elif [ "$saturated" = "1" ]; then
+              printf '%s\n' "$self"
+            else
+              printf '%s\n' "$hosted"
+            fi
+          }
+          linux_runner=$(choose "$LINUX_OVERRIDE" '["ubuntu-latest"]' '["self-hosted","linux","x64","dsh-ci-linux"]')
+          windows_runner=$(choose "$WINDOWS_OVERRIDE" '["windows-latest"]' '["self-hosted","windows","x64","dsh-ci-win"]')
+          echo "linux_runner=$linux_runner windows_runner=$windows_runner"
+          {
+            echo "linux_runner=$linux_runner"
+            echo "windows_runner=$windows_runner"
+          } >> "$GITHUB_OUTPUT"
+
       - id: gate
         name: 按平台读取 ci.yml 结果
         shell: bash
@@ -120,8 +166,8 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           SHA: ${{ needs.prepare.outputs.sha }}
           REQUESTED: ${{ needs.prepare.outputs.requested }}
-          WINDOWS_RUNNER: ${{ vars.DSH_WINDOWS_RELEASE_RUNNER || vars.DSH_WINDOWS_RUNNER || '["self-hosted","windows","x64","dsh-ci-win"]' }}
-          LINUX_RUNNER: ${{ vars.DSH_LINUX_RELEASE_RUNNER || vars.DSH_LINUX_RUNNER || '["self-hosted","linux","x64","dsh-ci-linux"]' }}
+          WINDOWS_RUNNER: ${{ steps.select-runner.outputs.windows_runner }}
+          LINUX_RUNNER: ${{ steps.select-runner.outputs.linux_runner }}
         run: |
           set -euo pipefail
 

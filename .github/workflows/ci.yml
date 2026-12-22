@@ -40,15 +40,15 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ci-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
-# Runner 路由：PR 默认走 GitHub 托管 runner；push/tag 默认走自托管 Linux/Windows runner。
-# 仓库变量可覆盖：DSH_LINUX_RUNNER / DSH_WINDOWS_RUNNER（平台级），
-# DSH_LINUX_CI_RUNNER / DSH_WINDOWS_CI_RUNNER、DSH_LINUX_AOT_RUNNER / DSH_WINDOWS_AOT_RUNNER（作业级）。
-# 变量值为 JSON 标签数组字符串，例如 ["ubuntu-latest"] 或 ["self-hosted","linux","x64","dsh-ci-linux"]。
+# Runner 路由：route 作业通过 GitHub API 统计当前仓库托管 runner 的活跃/排队作业数；
+# 未达到并发上限时使用 GitHub 托管 runner，出现排队或达到上限（DSH_GITHUB_HOSTED_LIMIT，默认 20）时改用自托管。
+# 仓库变量 DSH_LINUX_RUNNER / DSH_WINDOWS_RUNNER 或作业级 DSH_LINUX_CI_RUNNER / DSH_WINDOWS_CI_RUNNER / DSH_LINUX_AOT_RUNNER / DSH_WINDOWS_AOT_RUNNER 可强制覆盖（JSON 标签数组字符串）。
 
 jobs:
   validate:
@@ -67,6 +67,60 @@ jobs:
           EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: git merge-base --is-ancestor "$EXPECTED_HEAD_SHA" HEAD
       - uses: docker://rhysd/actionlint:1.7.12
+
+  route:
+    name: 选择 Linux/Windows runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      linux_runner: ${{ steps.route.outputs.linux_runner }}
+      windows_runner: ${{ steps.route.outputs.windows_runner }}
+    steps:
+      - name: 按 GitHub 托管 runner 并发选择
+        id: route
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          HOSTED_LIMIT: ${{ vars.DSH_GITHUB_HOSTED_LIMIT || '20' }}
+          LINUX_OVERRIDE: ${{ vars.DSH_LINUX_CI_RUNNER || vars.DSH_LINUX_RUNNER || '' }}
+          WINDOWS_OVERRIDE: ${{ vars.DSH_WINDOWS_CI_RUNNER || vars.DSH_WINDOWS_RUNNER || '' }}
+        run: |
+          set -euo pipefail
+          active=0
+          queued=0
+          while IFS= read -r run_id; do
+            [ -n "$run_id" ] || continue
+            while IFS= read -r status; do
+              case "$status" in
+                in_progress) active=$((active + 1)) ;;
+                queued|waiting|pending) queued=$((queued + 1)) ;;
+              esac
+            done < <(gh api --paginate "repos/$REPOSITORY/actions/runs/$run_id/jobs?per_page=100" \
+              --jq '.jobs[] | select((([.labels[]?] | index("self-hosted")) == null)) | select(.status == "in_progress" or .status == "queued" or .status == "waiting" or .status == "pending") | .status' 2>/dev/null || true)
+          done < <(for state in in_progress queued; do
+              gh api --paginate "repos/$REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id'
+            done | sort -u)
+          echo "hosted active=$active queued=$queued limit=$HOSTED_LIMIT"
+          saturated=0
+          if [ "$queued" -gt 0 ] || [ "$active" -ge "$HOSTED_LIMIT" ]; then saturated=1; fi
+          choose() {
+            local override="$1" hosted="$2" self="$3"
+            if [ -n "$override" ] && printf '%s' "$override" | jq -e 'type == "array" and all(.[]; type == "string")' >/dev/null 2>&1; then
+              printf '%s\n' "$override"
+            elif [ "$saturated" = "1" ]; then
+              printf '%s\n' "$self"
+            else
+              printf '%s\n' "$hosted"
+            fi
+          }
+          linux_runner=$(choose "$LINUX_OVERRIDE" '["ubuntu-latest"]' '["self-hosted","linux","x64","dsh-ci-linux"]')
+          windows_runner=$(choose "$WINDOWS_OVERRIDE" '["windows-latest"]' '["self-hosted","windows","x64","dsh-ci-win"]')
+          echo "linux_runner=$linux_runner windows_runner=$windows_runner"
+          {
+            echo "linux_runner=$linux_runner"
+            echo "windows_runner=$windows_runner"
+          } >> "$GITHUB_OUTPUT"
 
   # 真实的 iroh-ssh 是可选的本地网络组件: 夹具准备失败时依赖它的用例自行跳过,
   # 因此这里只提示, 不阻塞测试与发布(continue-on-error 让作业结论保持成功)。
@@ -234,6 +288,7 @@ jobs:
   # 这里不依赖 iroh 夹具: 可选依赖的准备进度不该拖住任何必需校验。
   test-quick:
     name: 测试（${{ matrix.platform.os }}，quick-${{ matrix.cohort }}）
+    needs: [route]
     strategy:
       fail-fast: false
       matrix:
@@ -250,13 +305,14 @@ jobs:
         cohort: [fleet, a-m, n-z]
     uses: ./.github/workflows/ci-tests.yml
     with:
-      runner-labels: ${{ matrix.platform.os == 'windows-latest' && (vars.DSH_WINDOWS_CI_RUNNER || vars.DSH_WINDOWS_RUNNER || (github.event_name == 'pull_request' && '["windows-latest"]' || '["self-hosted","windows","x64","dsh-ci-win"]')) || matrix.platform.os == 'ubuntu-latest' && (vars.DSH_LINUX_CI_RUNNER || vars.DSH_LINUX_RUNNER || (github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["self-hosted","linux","x64","dsh-ci-linux"]')) || '["macos-latest"]' }}
+      runner-labels: ${{ matrix.platform.os == 'windows-latest' && needs.route.outputs.windows_runner || matrix.platform.os == 'ubuntu-latest' && needs.route.outputs.linux_runner || '["macos-latest"]' }}
       native-cc: ${{ matrix.platform.native-cc }}
       native-cc-alt: ${{ matrix.platform.native-cc-alt }}
       quick-cohort: ${{ matrix.cohort }}
 
   aot:
     name: AOT 构建（${{ matrix.rid }}）
+    needs: [route]
     # AOT 一次要跑几十分钟, 只给 PR 与手动运行, master 推送不跑:
     # 合入之后由 master 那次的测试结果把关, 不必再花同样的时间重建发布档。
     if: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.aot) }}
@@ -270,7 +326,7 @@ jobs:
             native-cc: clang
     uses: ./.github/workflows/ci-aot.yml
     with:
-      runner-labels: ${{ matrix.rid == 'win-x64' && (vars.DSH_WINDOWS_AOT_RUNNER || vars.DSH_WINDOWS_RUNNER || (github.event_name == 'pull_request' && '["windows-latest"]' || '["self-hosted","windows","x64","dsh-ci-win"]')) || (vars.DSH_LINUX_AOT_RUNNER || vars.DSH_LINUX_RUNNER || (github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["self-hosted","linux","x64","dsh-ci-linux"]')) }}
+      runner-labels: ${{ matrix.rid == 'win-x64' && needs.route.outputs.windows_runner || needs.route.outputs.linux_runner }}
       rid: ${{ matrix.rid }}
       native-cc: ${{ matrix.native-cc }}
 
