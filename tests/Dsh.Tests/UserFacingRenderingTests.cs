@@ -65,6 +65,26 @@ public sealed class UserFacingRenderingTests
     }
 
     [Fact]
+    public void FormatArguments_ToleratesDuplicateKeys()
+    {
+        var shell = ToolPresentation.FormatArguments("""{"command":"Get-Process","command":"Get-Date","description":"List processes"}""");
+        Assert.Equal("Get-Date\ndescription: List processes", shell);
+
+        var other = ToolPresentation.FormatArguments("""{"content":"first","content":"second"}""");
+        Assert.Contains("second", other);
+        Assert.Contains("first", other);
+    }
+
+    [Fact]
+    public void FormatResult_ToleratesDuplicateKeys()
+    {
+        var formatted = ToolPresentation.FormatResult("""{"name":"\u4F1A\u8BDD","name":"\u5217\u8868"}""");
+
+        Assert.Contains("会话", formatted);
+        Assert.Contains("列表", formatted);
+    }
+
+    [Fact]
     public void FormatResult_DecodesEscapedJsonResult()
     {
         var formatted = ToolPresentation.FormatResult("""{"items":[],"name":"\u4F1A\u8BDD\u5217\u8868"}""");

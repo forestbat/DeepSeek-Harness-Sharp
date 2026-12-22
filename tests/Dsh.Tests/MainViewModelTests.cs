@@ -567,6 +567,25 @@ public sealed class MainViewModelTests
         Assert.False(viewModel.IsBusy);
     });
 
+    /** 模型偶尔会给出重复键的参数 JSON: 展示层必须容错, 不能让一条 tool/call 事件把整个 GUI 带崩。 */
+    [Fact]
+    public async Task LiveToolCall_ToleratesDuplicateKeysInArguments() => await HeadlessGui.RunAsync(async () =>
+    {
+        await using var environment = await GuiTestEnvironment.CreateAsync();
+        await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
+        var session = environment.Agent.Session;
+        session.Append(new TurnStartPayload(1));
+        session.Append(new ToolCallPayload(1, 1, ToolCallId.Create("call-dup"), "bash",
+            """{"command":"Get-Process","command":"Get-Date","description":"重复键"}"""));
+
+        await GuiTestEnvironment.WaitForAsync(viewModel.Messages,
+            () => viewModel.Messages.Any(message => message.Kind == MessageKind.Tool),
+            () => GuiTestEnvironment.DescribeChatState(viewModel));
+
+        var tool = Assert.Single(viewModel.Messages, message => message.Kind == MessageKind.Tool);
+        Assert.Equal("Get-Date\ndescription: 重复键", tool.Detail);
+    });
+
     /** 运行时上下文注入只应出现一行: 请求元数据(request/context)不重复进正文, 插件名也不该再补一个 @。 */
     [Fact]
     public async Task PluginInjectedContext_RendersSingleRow() => await HeadlessGui.RunAsync(async () =>

@@ -1,6 +1,6 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
-using System.Text.Json.Nodes;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -2939,9 +2939,14 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     {
         try
         {
-            return JsonNode.Parse(arguments)?["description"]?.GetValue<string>();
+            using var document = JsonDocument.Parse(arguments);
+            return document.RootElement.ValueKind == JsonValueKind.Object
+                && document.RootElement.TryGetProperty("description", out var description)
+                && description.ValueKind == JsonValueKind.String
+                ? description.GetString()
+                : null;
         }
-        catch (Exception)
+        catch (JsonException)
         {
             return null;
         }

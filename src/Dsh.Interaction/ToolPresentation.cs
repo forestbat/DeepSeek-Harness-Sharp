@@ -1,6 +1,5 @@
 ﻿using System.Text.Encodings.Web;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 
 namespace Dsh.Interaction;
 
@@ -25,20 +24,20 @@ public static class ToolPresentation
     {
         if (string.IsNullOrWhiteSpace(rawArguments))
             return "";
-        JsonNode? node;
         try
         {
-            node = JsonNode.Parse(rawArguments);
+            using var document = JsonDocument.Parse(rawArguments);
+            var arguments = document.RootElement;
+            if (arguments.ValueKind != JsonValueKind.Object)
+                return Render(arguments);
+            if (arguments.TryGetProperty("command", out var command) && command.ValueKind == JsonValueKind.String)
+                return FormatShell(arguments, command.GetString() ?? "");
+            return Render(arguments);
         }
         catch (JsonException)
         {
             return rawArguments.Trim();
         }
-        if (node is not JsonObject arguments)
-            return Render(node);
-        if (arguments["command"] is JsonValue command && command.TryGetValue<string>(out var text))
-            return FormatShell(arguments, text);
-        return Render(arguments);
     }
 
     public static string FormatResult(string text)
@@ -53,8 +52,10 @@ public static class ToolPresentation
             return stripped;
         try
         {
-            var node = JsonNode.Parse(stripped);
-            return node is null ? stripped : node.ToJsonString(UnescapedJson);
+            using var document = JsonDocument.Parse(stripped);
+            return document.RootElement.ValueKind == JsonValueKind.Null
+                ? stripped
+                : JsonSerializer.Serialize(document.RootElement, UnescapedJson);
         }
         catch (JsonException)
         {
@@ -63,31 +64,31 @@ public static class ToolPresentation
     }
 
     /** 小对象缩进展示便于阅读, 大对象保持单行, 避免一条工具调用撑满屏幕。 */
-    private static string Render(JsonNode? node)
+    private static string Render(JsonElement node)
     {
-        if (node is null)
+        if (node.ValueKind == JsonValueKind.Null)
             return "";
-        var compact = node.ToJsonString(UnescapedJson);
-        return compact.Length <= IndentLimit ? node.ToJsonString(IndentedJson) : compact;
+        var compact = JsonSerializer.Serialize(node, UnescapedJson);
+        return compact.Length <= IndentLimit ? JsonSerializer.Serialize(node, IndentedJson) : compact;
     }
 
-    private static string FormatShell(JsonObject arguments, string command)
+    private static string FormatShell(JsonElement arguments, string command)
     {
         var lines = new List<string> { command.TrimEnd() };
-        foreach (var (name, value) in arguments)
+        foreach (var property in arguments.EnumerateObject())
         {
-            if (name == "command")
+            if (property.Name == "command")
                 continue;
-            lines.Add($"{name}: {Scalar(value)}");
+            lines.Add($"{property.Name}: {Scalar(property.Value)}");
         }
         return string.Join('\n', lines);
     }
 
-    private static string Scalar(JsonNode? value) => value switch
+    private static string Scalar(JsonElement value) => value.ValueKind switch
     {
-        null => "",
-        JsonValue scalar when scalar.TryGetValue<string>(out var text) => text,
-        JsonValue scalar => scalar.ToJsonString(),
-        _ => value.ToJsonString(UnescapedJson),
+        JsonValueKind.Null or JsonValueKind.Undefined => "",
+        JsonValueKind.String => value.GetString() ?? "",
+        JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False => value.GetRawText(),
+        _ => JsonSerializer.Serialize(value, UnescapedJson),
     };
 }
