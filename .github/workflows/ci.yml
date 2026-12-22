@@ -91,17 +91,21 @@ jobs:
           queued=0
           while IFS= read -r run_id; do
             [ -n "$run_id" ] || continue
-            while IFS= read -r status; do
+            while IFS=$'\t' read -r labels status; do
               case "$status" in
                 in_progress) active=$((active + 1)) ;;
-                queued|waiting|pending) queued=$((queued + 1)) ;;
+                queued|waiting|pending)
+                  case "$labels" in *macos*) ;; *) queued=$((queued + 1)) ;; esac ;;
               esac
             done < <(gh api --paginate "repos/$REPOSITORY/actions/runs/$run_id/jobs?per_page=100" \
-              --jq '.jobs[] | select((([.labels[]?] | index("self-hosted")) == null)) | select(.status == "in_progress" or .status == "queued" or .status == "waiting" or .status == "pending") | .status' 2>/dev/null || true)
-          done < <(for state in in_progress queued; do
-              gh api --paginate "repos/$REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id'
-            done | sort -u)
-          echo "hosted active=$active queued=$queued limit=$HOSTED_LIMIT"
+              --jq '.jobs[] | select((([.labels[]?] | index("self-hosted")) == null)) | select(.status == "in_progress" or .status == "queued" or .status == "waiting" or .status == "pending") | [(.labels // [] | join(",")), .status] | @tsv' 2>/dev/null || true)
+          done < <({
+              for state in in_progress queued; do
+                gh api --paginate "repos/$REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id'
+              done
+              echo "$GITHUB_RUN_ID"
+            } | sort -u)
+          echo "hosted active=$active queued_linux_windows=$queued limit=$HOSTED_LIMIT"
           saturated=0
           if [ "$queued" -gt 0 ] || [ "$active" -ge "$HOSTED_LIMIT" ]; then saturated=1; fi
           choose() {
