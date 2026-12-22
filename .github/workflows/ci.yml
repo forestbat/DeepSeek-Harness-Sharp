@@ -45,6 +45,11 @@ concurrency:
   group: ci-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
+# Runner 路由：PR 默认走 GitHub 托管 runner；push/tag 默认走自托管 Linux/Windows runner。
+# 仓库变量可覆盖：DSH_LINUX_RUNNER / DSH_WINDOWS_RUNNER（平台级），
+# DSH_LINUX_CI_RUNNER / DSH_WINDOWS_CI_RUNNER、DSH_LINUX_AOT_RUNNER / DSH_WINDOWS_AOT_RUNNER（作业级）。
+# 变量值为 JSON 标签数组字符串，例如 ["ubuntu-latest"] 或 ["self-hosted","linux","x64","dsh-ci-linux"]。
+
 jobs:
   validate:
     name: 工作流校验
@@ -245,7 +250,7 @@ jobs:
         cohort: [fleet, a-m, n-z]
     uses: ./.github/workflows/ci-tests.yml
     with:
-      os: ${{ matrix.platform.os }}
+      runner-labels: ${{ matrix.platform.os == 'windows-latest' && (vars.DSH_WINDOWS_CI_RUNNER || vars.DSH_WINDOWS_RUNNER || (github.event_name == 'pull_request' && '["windows-latest"]' || '["self-hosted","windows","x64","dsh-ci-win"]')) || matrix.platform.os == 'ubuntu-latest' && (vars.DSH_LINUX_CI_RUNNER || vars.DSH_LINUX_RUNNER || (github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["self-hosted","linux","x64","dsh-ci-linux"]')) || '["macos-latest"]' }}
       native-cc: ${{ matrix.platform.native-cc }}
       native-cc-alt: ${{ matrix.platform.native-cc-alt }}
       quick-cohort: ${{ matrix.cohort }}
@@ -259,15 +264,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            rid: win-x64
+          - rid: win-x64
             native-cc: cl
-          - os: ubuntu-latest
-            rid: linux-x64
+          - rid: linux-x64
             native-cc: clang
     uses: ./.github/workflows/ci-aot.yml
     with:
-      os: ${{ matrix.os }}
+      runner-labels: ${{ matrix.rid == 'win-x64' && (vars.DSH_WINDOWS_AOT_RUNNER || vars.DSH_WINDOWS_RUNNER || (github.event_name == 'pull_request' && '["windows-latest"]' || '["self-hosted","windows","x64","dsh-ci-win"]')) || (vars.DSH_LINUX_AOT_RUNNER || vars.DSH_LINUX_RUNNER || (github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["self-hosted","linux","x64","dsh-ci-linux"]')) }}
       rid: ${{ matrix.rid }}
       native-cc: ${{ matrix.native-cc }}
 

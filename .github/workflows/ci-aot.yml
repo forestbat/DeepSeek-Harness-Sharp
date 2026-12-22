@@ -3,7 +3,7 @@ name: Product NativeAOT publish validation
 on:
   workflow_call:
     inputs:
-      os:
+      runner-labels:
         required: true
         type: string
       rid:
@@ -19,7 +19,7 @@ permissions:
 jobs:
   publish:
     name: Publish ${{ matrix.entry }} (${{ inputs.rid }})
-    runs-on: ${{ inputs.os }}
+    runs-on: ${{ fromJSON(inputs.runner-labels) }}
     # Each hosted runner performs one product ILC pass without sharing its memory.
     timeout-minutes: ${{ startsWith(inputs.rid, 'win-') && 50 || 30 }}
     strategy:
@@ -60,6 +60,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if command -v clang >/dev/null 2>&1 && command -v lld >/dev/null 2>&1 && [ -f /usr/include/zlib.h ]; then
+            echo "AOT toolchain already installed"
+            exit 0
+          fi
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld zlib1g-dev build-essential
 
@@ -115,7 +119,7 @@ jobs:
   validate:
     name: Validate product entries (${{ inputs.rid }})
     needs: publish
-    runs-on: ${{ inputs.os }}
+    runs-on: ${{ fromJSON(inputs.runner-labels) }}
     # The join keeps the original critical-path ceiling without extending consumer deadlines.
     timeout-minutes: 10
     steps:
@@ -144,6 +148,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if command -v clang >/dev/null 2>&1 && command -v lld >/dev/null 2>&1 && [ -f /usr/include/zlib.h ]; then
+            echo "AOT toolchain already installed"
+            exit 0
+          fi
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld zlib1g-dev build-essential
 

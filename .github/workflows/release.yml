@@ -43,6 +43,10 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+# 发布 Linux/Windows 构建默认走自托管 runner；可用仓库变量覆盖：
+# DSH_LINUX_RELEASE_RUNNER / DSH_WINDOWS_RELEASE_RUNNER（值为 JSON 标签数组字符串），
+# 未设置时回退到 DSH_LINUX_RUNNER / DSH_WINDOWS_RUNNER，再回退到自托管默认标签。
+
 jobs:
   prepare:
     name: 判定发布点
@@ -116,6 +120,8 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           SHA: ${{ needs.prepare.outputs.sha }}
           REQUESTED: ${{ needs.prepare.outputs.requested }}
+          WINDOWS_RUNNER: ${{ vars.DSH_WINDOWS_RELEASE_RUNNER || vars.DSH_WINDOWS_RUNNER || '["self-hosted","windows","x64","dsh-ci-win"]' }}
+          LINUX_RUNNER: ${{ vars.DSH_LINUX_RELEASE_RUNNER || vars.DSH_LINUX_RUNNER || '["self-hosted","linux","x64","dsh-ci-linux"]' }}
         run: |
           set -euo pipefail
 
@@ -253,19 +259,22 @@ jobs:
 
           matrix='[]'
           add_build() {
-            matrix=$(jq -c --arg os "$1" --arg rid "$2" --arg flavor "$3" --arg archive "$4" --arg native "$5" \
-              '. + [{os:$os, rid:$rid, flavor:$flavor, archive:$archive, "native-cc":$native}]' <<<"$matrix")
+            matrix=$(jq -c --arg os "$1" --arg rid "$2" --arg flavor "$3" --arg archive "$4" --arg native "$5" --arg runner "$6" \
+              '. + [{os:$os, rid:$rid, flavor:$flavor, archive:$archive, "native-cc":$native, runner:$runner}]' <<<"$matrix")
           }
-          [ "${STATES[windows]}" = true ] && { add_build windows-latest win-x64 jit dsharp-win-x64.zip cl; add_build windows-latest win-x64 aot dsharp-win-x64-aot.zip cl; }
-          [ "${STATES[linux]}" = true ] && { add_build ubuntu-latest linux-x64 jit dsharp-linux-x64.tar.gz clang; add_build ubuntu-latest linux-x64 aot dsharp-linux-x64-aot.tar.gz clang; }
-          [ "${STATES[macos]}" = true ] && add_build macos-latest osx-arm64 jit dsharp-osx-arm64.tar.gz clang
+          WIN_RUNNER="${WINDOWS_RUNNER:-[\"self-hosted\",\"windows\",\"x64\",\"dsh-ci-win\"]}"
+          LINUX_RUNNER="${LINUX_RUNNER:-[\"self-hosted\",\"linux\",\"x64\",\"dsh-ci-linux\"]}"
+          MAC_RUNNER='["macos-latest"]'
+          [ "${STATES[windows]}" = true ] && { add_build windows-latest win-x64 jit dsharp-win-x64.zip cl "$WIN_RUNNER"; add_build windows-latest win-x64 aot dsharp-win-x64-aot.zip cl "$WIN_RUNNER"; }
+          [ "${STATES[linux]}" = true ] && { add_build ubuntu-latest linux-x64 jit dsharp-linux-x64.tar.gz clang "$LINUX_RUNNER"; add_build ubuntu-latest linux-x64 aot dsharp-linux-x64-aot.tar.gz clang "$LINUX_RUNNER"; }
+          [ "${STATES[macos]}" = true ] && add_build macos-latest osx-arm64 jit dsharp-osx-arm64.tar.gz clang "$MAC_RUNNER"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   build:
     name: 构建 ${{ matrix.flavor }} / ${{ matrix.rid }}
     needs: [prepare, gate]
     if: ${{ needs.gate.outputs.matrix != '[]' }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ fromJSON(matrix.runner) }}
     strategy:
       fail-fast: false
       matrix:
@@ -286,6 +295,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if command -v clang >/dev/null 2>&1 && command -v lld >/dev/null 2>&1 && [ -f /usr/include/zlib.h ]; then
+            echo "Clang/LLVM toolchain already installed"
+            exit 0
+          fi
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld zlib1g-dev
 
@@ -293,6 +306,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if command -v upx >/dev/null 2>&1; then
+            upx --version | head -1
+            exit 0
+          fi
           case "$(uname -s)" in
             MINGW*|MSYS*|CYGWIN*) choco install upx -y --no-progress ;;
             Darwin) brew install upx ;;

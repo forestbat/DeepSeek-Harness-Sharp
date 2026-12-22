@@ -1,0 +1,4 @@
+self-hosted-runner:
+  labels:
+    - dsh-ci-linux
+    - dsh-ci-win
