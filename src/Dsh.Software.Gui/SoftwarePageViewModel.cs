@@ -43,7 +43,9 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
     private readonly Lock _logGate = new();
     private readonly Queue<string> _pendingLogs = new();
     private CancellationTokenSource? _activeRun;
+    private CancellationTokenSource? _loadCts;
     private CancellationTokenSource? _explainCts;
+    private long _loadGeneration;
     private long _explainGeneration;
     private string? _activeRunId;
     private string? _activeRunMachine;
@@ -108,6 +110,7 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
     {
         if (_disposed || value is null)
             return;
+        CancelPendingLoad();
         ClearMachineViewState();
         _ = RefreshAsync();
     }
@@ -141,32 +144,22 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
     {
         if (SelectedMachine is not { } machine || SelectedItem is not { } item)
             return;
-        var generation = Interlocked.Increment(ref _explainGeneration);
-        CancellationTokenSource? previous;
-        var currentCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
-        lock (_runGate)
-        {
-            if (_disposed)
-            {
-                currentCts.Dispose();
-                return;
-            }
-            previous = _explainCts;
-            _explainCts = currentCts;
-        }
-        previous?.Cancel();
-        previous?.Dispose();
+        var started = BeginGenerationCts(ref _explainCts, ref _explainGeneration);
+        if (started is not var (generation, currentCts))
+            return;
+        var token = currentCts.Token;
 
         try
         {
-            var host = await _hostResolver(machine, currentCts.Token);
-            if (!await RefreshCapabilityAsync(host, currentCts.Token))
+            var host = await _hostResolver(machine, token);
+            if (!await RefreshCapabilityAsync(host, token))
             {
-                SetUnsupportedHost(machine);
+                if (generation == Volatile.Read(ref _explainGeneration) && !token.IsCancellationRequested)
+                    SetUnsupportedHost(machine);
                 return;
             }
-            var explain = await host.Software.ExplainAsync(item.Id, currentCts.Token);
-            if (generation != Volatile.Read(ref _explainGeneration) || currentCts.IsCancellationRequested)
+            var explain = await host.Software.ExplainAsync(item.Id, token);
+            if (generation != Volatile.Read(ref _explainGeneration) || token.IsCancellationRequested)
                 return;
             Dispatch(() =>
             {
@@ -187,14 +180,40 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
         }
     }
 
-    private void CancelPendingExplain()
+    private void CancelPendingExplain() => CancelGenerationCts(ref _explainCts, ref _explainGeneration);
+
+    private void CancelPendingLoad() => CancelGenerationCts(ref _loadCts, ref _loadGeneration);
+
+    private (long Generation, CancellationTokenSource Cts)? BeginGenerationCts(
+        ref CancellationTokenSource? slot,
+        ref long generationCounter)
     {
-        Interlocked.Increment(ref _explainGeneration);
+        var generation = Interlocked.Increment(ref generationCounter);
+        var currentCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
         CancellationTokenSource? previous;
         lock (_runGate)
         {
-            previous = _explainCts;
-            _explainCts = null;
+            if (_disposed)
+            {
+                currentCts.Dispose();
+                return null;
+            }
+            previous = slot;
+            slot = currentCts;
+        }
+        previous?.Cancel();
+        previous?.Dispose();
+        return (generation, currentCts);
+    }
+
+    private void CancelGenerationCts(ref CancellationTokenSource? slot, ref long generationCounter)
+    {
+        Interlocked.Increment(ref generationCounter);
+        CancellationTokenSource? previous;
+        lock (_runGate)
+        {
+            previous = slot;
+            slot = null;
         }
         previous?.Cancel();
         previous?.Dispose();
@@ -269,19 +288,36 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
     {
         if (SelectedMachine is not { } machine)
             return;
+        var started = BeginGenerationCts(ref _loadCts, ref _loadGeneration);
+        if (started is not var (generation, currentCts))
+            return;
+        var token = currentCts.Token;
+        bool IsCurrent()
+            => !_disposed
+            && generation == Volatile.Read(ref _loadGeneration)
+            && !token.IsCancellationRequested
+            && string.Equals(SelectedMachine, machine, StringComparison.Ordinal);
+
         IsLoading = true;
         StatusMessage = refreshLatest ? $"正在检查 {machine} 上的更新…" : $"正在读取 {machine} 的软件状态…";
         try
         {
-            var host = await _hostResolver(machine, _lifetime.Token);
-            if (!await RefreshCapabilityAsync(host, _lifetime.Token))
+            var host = await _hostResolver(machine, token);
+            if (!IsCurrent())
+                return;
+            if (!await RefreshCapabilityAsync(host, token))
             {
-                SetUnsupportedHost(machine);
+                if (IsCurrent())
+                    SetUnsupportedHost(machine, generation);
                 return;
             }
-            var snapshot = await host.Software.StatusAsync(refreshLatest, _lifetime.Token);
+            var snapshot = await host.Software.StatusAsync(refreshLatest, token);
+            if (!IsCurrent())
+                return;
             Dispatch(() =>
             {
+                if (!IsCurrent())
+                    return;
                 IsCapabilityAvailable = snapshot.Available;
                 EngineVersion = snapshot.Version is null ? null : $"engine {snapshot.Version}";
 
@@ -294,13 +330,24 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
                 StatusMessage = $"已加载 {snapshot.Items.Count} 个目录条目。";
             });
         }
-        catch (Exception error) when (error is not OperationCanceledException)
+        catch (OperationCanceledException)
         {
-            Dispatch(() => StatusMessage = $"读取失败: {error.Message}");
+        }
+        catch (Exception error)
+        {
+            Dispatch(() =>
+            {
+                if (IsCurrent())
+                    StatusMessage = $"读取失败: {error.Message}";
+            });
         }
         finally
         {
-            Dispatch(() => IsLoading = false);
+            Dispatch(() =>
+            {
+                if (IsCurrent())
+                    IsLoading = false;
+            });
         }
     }
 
@@ -529,6 +576,7 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
         SelectedItem = null;
         SelectedExplain = null;
         ActivePlan = null;
+        SelectedCategory = CategoryAll;
         RebuildCategories();
         if (SearchText.Length > 0)
             SearchText = "";
@@ -536,9 +584,13 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
             OnlyMissing = false;
     }
 
-    private void SetUnsupportedHost(string machine)
+    private void SetUnsupportedHost(string machine, long? expectedLoadGeneration = null)
         => Dispatch(() =>
         {
+            if (_disposed || !string.Equals(SelectedMachine, machine, StringComparison.Ordinal))
+                return;
+            if (expectedLoadGeneration is { } gen && gen != Volatile.Read(ref _loadGeneration))
+                return;
             IsCapabilityAvailable = false;
             ClearMachineViewState();
             StatusMessage = $"{machine} 未启用软件管理能力（{SoftwareProtocol.Capability}）。";
@@ -572,12 +624,15 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
 
     public void Dispose()
     {
+        CancellationTokenSource? loadToDispose;
         CancellationTokenSource? explainToDispose;
         lock (_runGate)
         {
             if (_disposed)
                 return;
             _disposed = true;
+            loadToDispose = _loadCts;
+            _loadCts = null;
             explainToDispose = _explainCts;
             _explainCts = null;
             if (_activeRun is { } cts)
@@ -591,6 +646,8 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
                 }
             }
         }
+        loadToDispose?.Cancel();
+        loadToDispose?.Dispose();
         explainToDispose?.Cancel();
         explainToDispose?.Dispose();
         _lifetime.Cancel();

@@ -336,9 +336,7 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         Assert.True(disabledClient.Supports(SoftwareProtocol.Capability));
         Assert.True(guiVm.IsCapabilityAvailable);
         Assert.NotEmpty(guiVm.Items);
-        var customCategory = guiVm.Categories.First(category =>
-            category != SoftwarePageViewModel.CategoryAll && category != SoftwarePageViewModel.CategoryRecommended);
-        guiVm.SelectedCategory = customCategory;
+        guiVm.SelectedCategory = SoftwarePageViewModel.CategoryRecommended;
         guiVm.SearchText = "ripgrep";
         guiVm.OnlyMissing = true;
 
@@ -950,6 +948,76 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         Assert.False(vm.OnlyMissing);
     }
 
+    [Fact]
+    public async Task SwitchingMachines_CancelsAndIgnoresSlowPreviousSnapshotLoad()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var aStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var aRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var aCancelled = false;
+
+        var hostA = new FakeWorkspaceHost();
+        hostA.SoftwareDomain.CustomStatus = new RemoteSoftwareSnapshot(
+            true,
+            true,
+            "1.0-A",
+            [new RemoteSoftwareItem("tool-from-a", "tool", "base", "installed", true, "1.0.0", "managed")]);
+        var hostB = new FakeWorkspaceHost();
+        hostB.SoftwareDomain.CustomStatus = new RemoteSoftwareSnapshot(
+            true,
+            true,
+            "2.0-B",
+            [new RemoteSoftwareItem("tool-from-b", "tool", "base", "installed", true, "2.0.0", "managed")]);
+
+        async Task<IWorkspaceHost> ResolveAsync(string machine, CancellationToken token)
+        {
+            if (machine == "A")
+            {
+                token.Register(() => aCancelled = true);
+                aStarted.TrySetResult();
+                await aRelease.Task.WaitAsync(ct);
+                return hostA;
+            }
+            bStarted.TrySetResult();
+            await bRelease.Task.WaitAsync(token);
+            return hostB;
+        }
+
+        using var vm = new SoftwarePageViewModel(ResolveAsync, ["A", "B"], "A", autoLoad: false);
+        var bFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        vm.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(SoftwarePageViewModel.IsLoading) && vm.SelectedMachine == "B" && !vm.IsLoading)
+                bFinished.TrySetResult();
+        };
+
+        var loadA = vm.RefreshAsync();
+        await aStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.True(vm.IsLoading);
+
+        vm.SelectedMachine = "B";
+        await bStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.True(aCancelled);
+        Assert.True(vm.IsLoading);
+
+        // Even if host A resolves after cancellation while B is still loading, A must not overwrite B or clear IsLoading.
+        aRelease.SetResult();
+        await loadA;
+        Assert.Empty(vm.Items);
+        Assert.Null(vm.EngineVersion);
+        Assert.True(vm.IsLoading);
+
+        bRelease.SetResult();
+        await bFinished.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        var itemB = Assert.Single(vm.Items);
+        Assert.Equal("tool-from-b", itemB.Id);
+        Assert.Equal("engine 2.0-B", vm.EngineVersion);
+        Assert.True(vm.IsCapabilityAvailable);
+        Assert.False(vm.IsLoading);
+    }
+
     private sealed class CountingScriptedRunner : ISoftwareCommandRunner
     {
         private readonly HashSet<string> _installed = new(StringComparer.Ordinal);
@@ -1052,9 +1120,10 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         public int BurstLogCount { get; set; }
         public TaskCompletionSource? RunStarted { get; set; }
         public bool CancelCalled { get; private set; }
+        public RemoteSoftwareSnapshot? CustomStatus { get; set; }
 
         public Task<RemoteSoftwareSnapshot> StatusAsync(bool refreshLatest = false, CancellationToken cancellationToken = default)
-            => Task.FromResult(new RemoteSoftwareSnapshot(
+            => Task.FromResult(CustomStatus ?? new RemoteSoftwareSnapshot(
                 true,
                 true,
                 "1.0.0",
