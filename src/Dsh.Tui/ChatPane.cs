@@ -25,7 +25,7 @@ public sealed class ChatPane : ITuiPane
     private int _questionIndex;
     private string? _stashedInput;
     private int _stashedCursor;
-    private IReadOnlyList<string> _mentionCandidates = [];
+    private IReadOnlyList<MentionCandidate> _mentionCandidates = [];
     /** 会话的上下文占用(最近一次请求提示词 / 模型窗口), 显示在状态行。 */
     private readonly SessionStatistics _stats = new();
 
@@ -2050,7 +2050,11 @@ public sealed class ChatPane : ITuiPane
         if (_mentionActive)
         {
             _mentionWindow = PopupList.WindowOf(rect, 0, _mentionCandidates.Count, _mentionIndex);
-            PopupList.Draw(grid, rect, $"@ {_mentionCandidates.Count} candidates", [], _mentionCandidates, _mentionIndex, null, scrollbar: true);
+            var items = _mentionCandidates.Select(candidate => candidate.Label).ToList();
+            var descriptions = _mentionCandidates.Any(candidate => !string.IsNullOrEmpty(candidate.Description))
+                ? _mentionCandidates.Select(candidate => candidate.Description).ToList()
+                : null;
+            PopupList.Draw(grid, rect, $"@ {_mentionCandidates.Count} candidates", [], items, _mentionIndex, descriptions, scrollbar: true);
         }
     }
 
@@ -2452,7 +2456,8 @@ public sealed class ChatPane : ITuiPane
                 _mentionActive = true;
                 _mentionStart = start;
                 _mentionEnd = end;
-                _mentionCandidates = MentionResolver.ResolveCandidates(text[(start + 1)..end], CurrentCwd(), _window.CurrentSessions());
+                _mentionCandidates = MentionResolver.ResolveCandidateItems(
+                    text[(start + 1)..end], CurrentCwd(), _window.CurrentSessions(), _window.CurrentPlugins());
                 _mentionIndex = Math.Clamp(_mentionIndex, 0, Math.Max(0, _mentionCandidates.Count - 1));
             }
             else
@@ -2778,7 +2783,7 @@ public sealed class ChatPane : ITuiPane
 
     private void InsertMentionCandidate()
     {
-        var (inserted, cursor) = MentionResolver.ReplaceActiveToken(Input, _mentionStart, _mentionEnd, _mentionCandidates[_mentionIndex]);
+        var (inserted, cursor) = MentionResolver.ReplaceActiveToken(Input, _mentionStart, _mentionEnd, _mentionCandidates[_mentionIndex].InsertText);
         Cursor = cursor;
         Input = inserted;
         CloseMentionMenu();

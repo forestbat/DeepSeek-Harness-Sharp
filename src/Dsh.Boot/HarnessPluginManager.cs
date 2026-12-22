@@ -146,6 +146,46 @@ public sealed class HarnessPluginManager : IDisposable
     }
 
     public string Describe(string package)
+        => DescribeState(package, LivePluginSettings().GetValueOrDefault(package));
+
+    /** Returns safe metadata for installed and configured plugins without exposing plugin configuration parameters. */
+    public IReadOnlyList<InstalledPluginMetadata> GetInstalledPlugins()
+    {
+        var liveSettings = LivePluginSettings();
+        var packages = _host.Catalog.PackageNames
+            .Concat(_installedDirectories.Keys)
+            .Concat(liveSettings.Keys)
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(name => name, StringComparer.Ordinal);
+        return [.. packages.Select(package => BuildPluginMetadata(package, liveSettings.GetValueOrDefault(package)))];
+    }
+
+    private IReadOnlyDictionary<string, PluginSetting> LivePluginSettings()
+        => File.Exists(_home.SettingsFile)
+            ? HarnessSettings.Load(_home).Plugins
+            : _settings.Plugins;
+
+    private InstalledPluginMetadata BuildPluginMetadata(string package, PluginSetting? setting)
+    {
+        var descriptor = Descriptor(package);
+        var form = descriptor?.Form ?? _sandbox?.Form(package);
+        var artifactPath = _artifactPaths.GetValueOrDefault(package);
+        var installDirectory = _installedDirectories.GetValueOrDefault(package);
+        var status = DescribeState(package, setting);
+        return new InstalledPluginMetadata(
+            Package: package,
+            Name: null,
+            Description: status,
+            Enabled: setting?.Enabled ?? true,
+            Status: status,
+            Form: FormatPluginForm(form),
+            Entry: descriptor?.Entry,
+            ArtifactPath: artifactPath,
+            InstallDirectory: installDirectory,
+            ManifestPath: ResolveManifestPath(artifactPath, installDirectory));
+    }
+
+    private string DescribeState(string package, PluginSetting? setting)
     {
         if (_sandbox?.IsFaulted(package) == true)
             return "faulted [sandbox] (domain stopped; enable explicitly to recover; failed calls are not replayed)";
@@ -160,12 +200,40 @@ public sealed class HarnessPluginManager : IDisposable
             ActivationState.Failed => $"failed: {activation.Error}",
             ActivationState.Disposed => "removed",
             ActivationState.Pending => "pending (dependencies missing)",
-            null when _settings.Plugins.GetValueOrDefault(package) is { Enabled: false } => "disabled",
+            null when setting is { Enabled: false } => "disabled",
             _ => "available",
         };
         var descriptor = Descriptor(package);
         var line = descriptor is null ? state : $"{state} [{FormName(descriptor)}]";
         return HasLeakedPackage(package) ? $"{line}, leaked" : line;
+    }
+
+    private static string? FormatPluginForm(PluginForm? form) => form switch
+    {
+        PluginForm.CompiledIn => "compiled-in",
+        PluginForm.ManagedAssembly => "managed-assembly",
+        PluginForm.NativeLibrary => "native-library",
+        _ => null,
+    };
+
+    private static string? ResolveManifestPath(string? artifactPath, string? installDirectory)
+    {
+        if (artifactPath is not null)
+        {
+            var depsPath = Path.ChangeExtension(artifactPath, ".deps.json");
+            if (File.Exists(depsPath))
+                return depsPath;
+        }
+        if (installDirectory is null || !Directory.Exists(installDirectory))
+            return null;
+        string[] candidates = ["dsh.plugin.json", "plugin.json", "manifest.json"];
+        foreach (var file in candidates)
+        {
+            var candidate = Path.Combine(installDirectory, file);
+            if (File.Exists(candidate))
+                return candidate;
+        }
+        return null;
     }
 
     public async Task<string> AddAsync(string packageOrPath,

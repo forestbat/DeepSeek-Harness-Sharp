@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.RegularExpressions;
+using Dsh.Boot;
 using Dsh.Core;
 
 namespace Dsh.Interaction;
@@ -10,14 +11,50 @@ public sealed record MentionSessionInfo(string Id, string? Title, string? Summar
         => new(snapshot.Header.Id.Value, snapshot.Header.Title, null, snapshot.Header.CreatedAt);
 }
 
+public sealed record MentionPluginInfo(string Package, string? Name, string? Description, bool Enabled, string? SourcePath = null)
+{
+    public static MentionPluginInfo FromMetadata(InstalledPluginMetadata metadata)
+        => new(metadata.Package, metadata.Name, metadata.Description, metadata.Enabled,
+            metadata.ManifestPath ?? metadata.ArtifactPath ?? metadata.InstallDirectory);
+}
+
+public enum MentionCandidateKind
+{
+    Session,
+    File,
+    Plugin,
+}
+
+public sealed record MentionCandidate(
+    MentionCandidateKind Kind,
+    string Value,
+    string Label,
+    string Description,
+    string InsertText,
+    bool? Enabled = null);
+
 /**
- * `@` 引用的解析: 会话 id/标题优先, 否则按 cwd 匹配文件系统条目。
- * 展开时只把**会话**引用换成元信息块; 文件/目录引用保留用户输入的 `@路径`。
+ * `@` 引用的解析: 会话 id/标题与已安装插件优先, 否则按 cwd 匹配文件系统条目。
+ * 展开时只把**会话**引用换成元信息块; 文件/目录与规范插件引用保留用户输入的文本。
  */
 public static partial class MentionResolver
 {
+    public const int MaxReferencedPlugins = PluginMentionCodec.MaxReferencedPlugins;
+
     [GeneratedRegex(@"@([^\s@]+)", RegexOptions.Compiled)]
     private static partial Regex MentionPattern();
+
+    public static string FormatPluginMention(string package, string? name = null)
+        => PluginMentionCodec.FormatMention(package, name);
+
+    public static string FormatPluginMentionToken(string package, string? name = null)
+        => PluginMentionCodec.FormatToken(package, name);
+
+    public static IReadOnlyList<string> ParsePluginMentions(
+        string? text,
+        IReadOnlyCollection<string>? knownPackages = null,
+        int maxCount = MaxReferencedPlugins)
+        => PluginMentionCodec.ParseReferences(text, knownPackages, maxCount);
 
     public static Task<IReadOnlyList<string>> ResolveCandidatesAsync(
         string token,
@@ -26,12 +63,42 @@ public static partial class MentionResolver
         CancellationToken cancellationToken = default)
         => Task.Run(() => ResolveCandidates(token, cwd, sessions), cancellationToken);
 
+    public static Task<IReadOnlyList<MentionCandidate>> ResolveCandidateItemsAsync(
+        string token,
+        string cwd,
+        IReadOnlyList<MentionSessionInfo> sessions,
+        IReadOnlyList<MentionPluginInfo>? plugins = null,
+        CancellationToken cancellationToken = default)
+        => Task.Run(() => ResolveCandidateItems(token, cwd, sessions, plugins), cancellationToken);
+
     public static IReadOnlyList<string> ResolveCandidates(string token, string cwd, IReadOnlyList<MentionSessionInfo> sessions)
+        => [.. ResolveCandidateItems(token, cwd, sessions).Select(candidate => candidate.Value)];
+
+    public static IReadOnlyList<string> ResolveCandidates(
+        string token,
+        string cwd,
+        IReadOnlyList<MentionSessionInfo> sessions,
+        IReadOnlyList<MentionPluginInfo> plugins)
+        => [.. ResolveCandidateItems(token, cwd, sessions, plugins).Select(candidate => candidate.Value)];
+
+    public static IReadOnlyList<MentionCandidate> ResolveCandidateItems(
+        string token,
+        string cwd,
+        IReadOnlyList<MentionSessionInfo> sessions,
+        IReadOnlyList<MentionPluginInfo>? plugins = null)
     {
-        var files = ResolveFileSystemCandidates(token, cwd);
+        var fileItems = ResolveFileSystemCandidates(token, cwd)
+            .Select(path => new MentionCandidate(MentionCandidateKind.File, path, $"@{path}", "", path));
+        var pluginItems = ResolvePluginCandidates(token, plugins);
         if (string.IsNullOrEmpty(token))
-            return files;
-        return [.. SessionCandidates(token, sessions), .. files];
+            return [.. fileItems, .. pluginItems];
+        var sessionItems = SessionCandidates(token, sessions)
+            .Select(sessionId =>
+            {
+                var description = sessions.FirstOrDefault(s => string.Equals(s.Id, sessionId, StringComparison.Ordinal))?.Title ?? "";
+                return new MentionCandidate(MentionCandidateKind.Session, sessionId, $"@{sessionId}", description, sessionId);
+            });
+        return [.. sessionItems, .. pluginItems, .. fileItems];
     }
 
     /** 会话候选: 按 id 或标题前缀匹配; 空 token 不列会话(与文件候选的规则一致)。 */
@@ -43,17 +110,23 @@ public static partial class MentionResolver
                     || (session.Title?.StartsWith(token, StringComparison.OrdinalIgnoreCase) ?? false))
                 .Select(session => session.Id)];
 
-    /** 仅当光标落在「@token」区间内或紧邻末尾时才算活跃引用; token 之后已输入提示词时视为普通文本。 */
+    /** 仅当光标落在未完成的「@token」区间内或紧邻末尾时才算活跃引用; 规范插件引用与后续提示词不触发补全。 */
     public static bool TryGetActiveToken(string text, int caret, out int start, out int end)
     {
-        var at = text.LastIndexOf('@');
-        if (at < 0)
-        {
-            start = 0;
-            end = 0;
+        start = 0;
+        end = 0;
+        if (string.IsNullOrEmpty(text) || caret <= 0)
             return false;
-        }
-        var tokenEnd = at + 1;
+        var searchStart = Math.Min(caret, text.Length) - 1;
+        var at = text.LastIndexOf('@', searchStart);
+        if (at < 0)
+            return false;
+        var tokenStart = at + 1;
+        if (at > 0 && text[at - 1] == '@' && (at == 1 || char.IsWhiteSpace(text[at - 2])))
+            at--;
+        if (PluginMentionCodec.IsInsideCanonicalMention(text, at, caret))
+            return false;
+        var tokenEnd = tokenStart;
         while (tokenEnd < text.Length && !char.IsWhiteSpace(text[tokenEnd]) && text[tokenEnd] != '@')
             tokenEnd++;
         start = at;
@@ -77,6 +150,8 @@ public static partial class MentionResolver
             return text;
         return MentionPattern().Replace(text, match =>
         {
+            if (PluginMentionCodec.IsInsideCanonicalMention(text, match.Index, match.Index + match.Length))
+                return match.Value;
             var session = FindSession(match.Groups[1].Value, sessions);
             return session is null ? match.Value : FormatSession(session);
         });
@@ -133,6 +208,66 @@ public static partial class MentionResolver
         if (!string.IsNullOrWhiteSpace(session.Summary))
             builder.AppendLine($"Summary: {session.Summary}");
         return builder.ToString().TrimEnd();
+    }
+
+    public static IEnumerable<MentionCandidate> ResolvePluginCandidates(
+        string token,
+        IReadOnlyList<MentionPluginInfo>? plugins)
+    {
+        if (plugins is null or { Count: 0 })
+            return [];
+        return plugins
+            .Select(plugin => (Plugin: plugin, Rank: PluginMatchRank(token, plugin)))
+            .Where(item => item.Rank >= 0)
+            .OrderBy(item => item.Rank)
+            .ThenByDescending(item => item.Plugin.Enabled)
+            .ThenBy(item => item.Plugin.Package, StringComparer.OrdinalIgnoreCase)
+            .Select(item => FormatPluginCandidate(item.Plugin));
+    }
+
+    private static int PluginMatchRank(string token, MentionPluginInfo plugin)
+    {
+        if (string.IsNullOrEmpty(token))
+            return 0;
+        var trimmed = token.TrimStart('@');
+        if (trimmed.Length == 0)
+            return 0;
+        if (plugin.Package.StartsWith(token, StringComparison.OrdinalIgnoreCase)
+            || plugin.Package.TrimStart('@').StartsWith(trimmed, StringComparison.OrdinalIgnoreCase))
+            return 0;
+        var slash = plugin.Package.IndexOf('/');
+        if (slash >= 0 && plugin.Package[(slash + 1)..].StartsWith(trimmed, StringComparison.OrdinalIgnoreCase))
+            return 1;
+        if (!string.IsNullOrWhiteSpace(plugin.Name)
+            && plugin.Name.Trim().StartsWith(trimmed, StringComparison.OrdinalIgnoreCase))
+            return 1;
+        if (trimmed.Length >= 2
+            && (plugin.Package.Contains(trimmed, StringComparison.OrdinalIgnoreCase)
+                || (plugin.Name?.Contains(trimmed, StringComparison.OrdinalIgnoreCase) ?? false)))
+            return 2;
+        return -1;
+    }
+
+    private static MentionCandidate FormatPluginCandidate(MentionPluginInfo plugin)
+    {
+        var displayName = PluginMentionCodec.FormatLabel(plugin.Package, plugin.Name);
+        var label = displayName.StartsWith('@') ? displayName : $"@{displayName}";
+        var hasDistinctName = !string.IsNullOrWhiteSpace(plugin.Name)
+            && !string.Equals(displayName, plugin.Package, StringComparison.OrdinalIgnoreCase);
+        var stateLabel = FormatPluginStateDescription(plugin.Enabled, plugin.Description);
+        var description = hasDistinctName ? $"{plugin.Package} · {stateLabel}" : stateLabel;
+        var insertText = PluginMentionCodec.FormatToken(plugin.Package, plugin.Name);
+        return new MentionCandidate(MentionCandidateKind.Plugin, plugin.Package, label, description, insertText, plugin.Enabled);
+    }
+
+    private static string FormatPluginStateDescription(bool enabled, string? rawDescription)
+    {
+        var clean = rawDescription?.Trim();
+        if (string.IsNullOrEmpty(clean))
+            return enabled ? "enabled" : "disabled";
+        if (!enabled)
+            return clean.StartsWith("disabled", StringComparison.OrdinalIgnoreCase) ? clean : $"disabled · {clean}";
+        return clean.StartsWith("enabled", StringComparison.OrdinalIgnoreCase) ? clean : $"enabled · {clean}";
     }
 
     private static string Slash(string path)
