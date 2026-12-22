@@ -43,6 +43,7 @@ public sealed partial class DecisionViewModel : ObservableObject
     public bool SupportsCancellation { get; private set; } = true;
     public string CancellationSupportMessage => "Unsupported：此 Host 不支持取消，请先升级 Host；请求仍未决。";
     public event Action<DecisionViewModel>? Closed;
+    public event Action? DraftChanged;
     public bool IsApproval => Kind == DecisionKind.Approval;
     public bool IsQuestion => Kind == DecisionKind.Question;
     public string Heading => IsApproval ? "需要审批" : "需要你决定";
@@ -85,8 +86,35 @@ public sealed partial class DecisionViewModel : ObservableObject
         var viewModel = new DecisionViewModel(DecisionKind.Question, requestId);
         viewModel.Questions = [.. request.Questions.Select(question => new DecisionQuestionViewModel(question, requestId, () => !viewModel.IsClosed))];
         foreach (var question in viewModel.Questions)
-            question.Changed += viewModel.RefreshCanSubmit;
+            question.Changed += viewModel.OnQuestionChanged;
         return viewModel;
+    }
+
+    public IReadOnlyList<AskUserQuestionDraft> CaptureDraft()
+        => [.. Questions.Select(question => question.CaptureDraft())];
+
+    public void RestoreDraft(IReadOnlyList<AskUserQuestionDraft> drafts)
+    {
+        var byId = drafts.ToDictionary(item => item.QuestionId, StringComparer.Ordinal);
+        foreach (var question in Questions)
+        {
+            if (byId.TryGetValue(question.Item.Id, out var saved))
+                question.RestoreDraft(saved);
+        }
+        RefreshCanSubmit();
+    }
+
+    public string? BuildIncompleteDraftSummary()
+        => ChoicePromptState.FormatUnfinishedSummary(Questions.Select(question =>
+        {
+            var label = string.IsNullOrWhiteSpace(question.Header) ? question.Question : question.Header;
+            return (label, question.State.SelectedLabels(), (string?)question.CustomText, question.State.HasDraft);
+        }));
+
+    private void OnQuestionChanged()
+    {
+        RefreshCanSubmit();
+        DraftChanged?.Invoke();
     }
 
     public AskUserQuestionAnswer? BuildAnswer()
@@ -211,7 +239,26 @@ public sealed partial class DecisionQuestionViewModel : ObservableObject
     }
 
     public AskUserQuestionAnswerItem BuildAnswer() => State.BuildAnswer(Item.Id);
+
+    public AskUserQuestionDraft CaptureDraft()
+        => new(Item.Id, State.SelectedIndices(), State.SelectedLabels(), State.CustomText, State.HasUserEdit);
+
+    public void RestoreDraft(AskUserQuestionDraft draft)
+    {
+        State.RestoreDraft(draft.SelectedIndices, draft.CustomText, draft.HasUserEdit);
+        foreach (var option in Options)
+            option.Refresh();
+        OnPropertyChanged(nameof(CustomText));
+        OnPropertyChanged(nameof(IsAnswered));
+    }
 }
+
+public sealed record AskUserQuestionDraft(
+    string QuestionId,
+    IReadOnlyList<int> SelectedIndices,
+    IReadOnlyList<string> SelectedLabels,
+    string CustomText,
+    bool HasUserEdit);
 
 public sealed class DecisionOptionViewModel(ChoicePromptOption option, ChoicePromptState state, int index) : ObservableObject
 {

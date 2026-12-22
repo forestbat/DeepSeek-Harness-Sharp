@@ -1,3 +1,4 @@
+using Dsh.Agent;
 using Dsh.Core;
 using Dsh.Interaction;
 using Dsh.Llm;
@@ -234,5 +235,41 @@ internal sealed class HarnessRemoteSessionEditingBackend(HarnessRemoteRuntime ru
         return Task.Run<IReadOnlyList<RemoteSessionSearchHit>>(() =>
             [.. service.Search(query, take, cancellationToken).Select(hit => new RemoteSessionSearchHit(hit.SessionId, hit.Seq, hit.Type, hit.Snippet))],
             cancellationToken);
+    }
+
+    public Task<RemoteInboxMutationResult> EditQueuedMessageAsync(string sessionId, string messageId, string text, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            throw new ArgumentException("queued message text cannot be empty", nameof(text));
+        if (runtime.Registry.Get(SessionId.Create(sessionId)) is not AgentLoopAgent loop)
+            return Task.FromResult(new RemoteInboxMutationResult(false, "unavailable"));
+        var updated = loop.Inbox.ReplaceText(MessageId.Create(messageId), text);
+        return Task.FromResult(new RemoteInboxMutationResult(updated, updated ? "edited" : "consumed"));
+    }
+
+    public Task<RemoteInboxMutationResult> CancelQueuedMessageAsync(string sessionId, string messageId, CancellationToken cancellationToken)
+    {
+        if (runtime.Registry.Get(SessionId.Create(sessionId)) is not AgentLoopAgent loop)
+            return Task.FromResult(new RemoteInboxMutationResult(false, "unavailable"));
+        var removed = loop.Inbox.Remove(MessageId.Create(messageId));
+        return Task.FromResult(new RemoteInboxMutationResult(removed, removed ? "canceled" : "consumed"));
+    }
+
+    public Task<RemoteSessionSummary> SetSessionReadStateAsync(
+        string sessionId, int? acknowledgeThroughTurn, bool? manualUnread, CancellationToken cancellationToken)
+    {
+        if (runtime.Sessions.Get(sessionId) is null)
+        {
+            var id = SessionId.Create(sessionId);
+            var header = runtime.Store.Get(id)?.Header ?? runtime.Persistence?.Stat(id)?.Header;
+            if (header is not null)
+            {
+                runtime.Sessions.Register(new RemoteSessionSummary(
+                    header.Id.Value, HostSessionKinds.Harness, HostAgentKinds.Dsharp, header.Cwd, header.Title,
+                    runtime.Registry.Get(id) is { } live ? (live.Status == AgentStatus.Running ? HostSessionStatuses.Running : HostSessionStatuses.Idle) : HostSessionStatuses.Exited,
+                    header.CreatedAt, header.CreatedAt, 0, null));
+            }
+        }
+        return Task.FromResult(runtime.Sessions.SetReadState(sessionId, acknowledgeThroughTurn, manualUnread));
     }
 }

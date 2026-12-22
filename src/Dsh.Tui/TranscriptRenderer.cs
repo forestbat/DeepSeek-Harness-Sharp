@@ -193,6 +193,7 @@ public sealed class TranscriptRenderer
             _pendingToolCalls.Clear();
             _userMessageStarts.Clear();
             _tailStart = 0;
+            _queuedTailStart = null;
             _currentSeq = 0;
             _tailSeq = 0;
             _reasoningOpen = false;
@@ -254,6 +255,8 @@ public sealed class TranscriptRenderer
         _userMessageStarts.Add((start, message));
     }
 
+    private int? _queuedTailStart;
+
     /**
      * 已排上队(在 inbox 里等着)的用户消息。
      * 它还不是 user/message 事件, 所以既不能当历史画, 也不能不画 —— 不画的话切走会话再切回来就"消失"了。
@@ -261,11 +264,50 @@ public sealed class TranscriptRenderer
     public void AppendQueuedUserMessage(UserMessage message)
     {
         var text = UserFacingText.StripSystemReminders(string.Concat(message.Content.OfType<TextBlock>().Select(block => block.Text)));
-        if (text.Length == 0)
-            return;
         var imageNames = message.Content.OfType<ImageBlock>().Select(block => ImageName(block.Attachment)).ToList();
+        if (text.Length == 0 && imageNames.Count == 0)
+            return;
         var suffix = imageNames.Count == 0 ? "" : $" [图片: {string.Join(", ", imageNames)}]";
-        Append(CurrentLength > 0 ? $"\n⏸ 已排队: {text}{suffix}\n" : $"⏸ 已排队: {text}{suffix}\n");
+        var body = text.Length == 0 ? suffix.TrimStart() : $"{text}{suffix}";
+        lock (_gate)
+            _queuedTailStart ??= _text.Length;
+        Append(CurrentLength > 0 ? $"\n⏸ 已排队: {body}\n" : $"⏸ 已排队: {body}\n");
+    }
+
+    /** Clears the trailing queued-message tail without disturbing active folds or streaming state. */
+    public void ClearQueuedTail()
+    {
+        var changed = false;
+        lock (_gate)
+        {
+            if (_queuedTailStart is not { } keep)
+                return;
+            _queuedTailStart = null;
+            if (keep < _text.Length)
+            {
+                _text.RemoveTail(keep);
+                var keptLines = FirstLineAtOrAfter(keep);
+                if (keptLines < _lines.Count)
+                {
+                    var extra = _lines.Count - keptLines;
+                    _lines.RemoveRange(keptLines, extra);
+                    _tints.RemoveRange(keptLines, extra);
+                    _lineSeqs.RemoveRange(keptLines, extra);
+                }
+                _tailStart = Math.Min(_tailStart, keep);
+                changed = true;
+            }
+        }
+        if (changed)
+            Version++;
+    }
+
+    /** Replaces the trailing queued-message section with the authoritative list of queued items. */
+    public void ReplaceQueuedMessages(IReadOnlyList<UserMessage> queued)
+    {
+        ClearQueuedTail();
+        foreach (var message in queued)
+            AppendQueuedUserMessage(message);
     }
 
     /**
@@ -518,6 +560,8 @@ public sealed class TranscriptRenderer
                 fold.End = Math.Min(fold.End, keep);
             }
             _userMessageStarts.RemoveAll(entry => entry.Start >= keep);
+            if (_queuedTailStart is { } queuedStart && queuedStart >= keep)
+                _queuedTailStart = null;
             _tailStart = Math.Min(_tailStart, keep);
             // 尾巴被裁掉说明这一段是以"用户消息开头"为界裁的: 之前那些未闭合的构造(流式正文、代码块、工具调用)
             // 都落在被裁掉的那一段里, 不 reset 就会把下一段内容接到一个早已不存在的构造上。

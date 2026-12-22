@@ -32,6 +32,29 @@ public sealed partial class SessionNodeViewModel : ObservableObject
     private bool _isRunning;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasUnreadSuccess))]
+    [NotifyPropertyChangedFor(nameof(IsUnreadFailure))]
+    [NotifyPropertyChangedFor(nameof(CanMarkRead))]
+    [NotifyPropertyChangedFor(nameof(CanMarkUnread))]
+    private bool _hasUnreadCompletion;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasUnreadSuccess))]
+    [NotifyPropertyChangedFor(nameof(IsUnreadFailure))]
+    private bool _lastCompletionFailed;
+
+    [ObservableProperty]
+    private bool _isManualUnread;
+
+    public bool IsUnreadFailure => HasUnreadCompletion && LastCompletionFailed;
+
+    public bool HasUnreadSuccess => HasUnreadCompletion && !LastCompletionFailed;
+
+    public bool CanMarkRead => HasUnreadCompletion;
+
+    public bool CanMarkUnread => !HasUnreadCompletion;
+
+    [ObservableProperty]
     private string _modelLabel = "";
 
     [ObservableProperty]
