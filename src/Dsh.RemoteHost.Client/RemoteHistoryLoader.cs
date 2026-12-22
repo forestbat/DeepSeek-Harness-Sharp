@@ -115,21 +115,23 @@ public static class RemoteHistoryLoader
         CancellationToken cancellationToken)
     {
         var lanes = (int)Math.Min(Lanes, maxBytes);
+        if (lanes <= 0)
+            return null;
         var chunkBytes = (int)Math.Min(int.MaxValue, (maxBytes + lanes - 1) / lanes);
-        var fetched = new RemoteLogChunk?[lanes];
-        await Parallel.ForAsync(0, lanes,
-            new ParallelOptions { MaxDegreeOfParallelism = lanes, CancellationToken = cancellationToken },
+        // 向上取整会让末尾的若干 lane 落到 maxBytes 之外: 不要为它们留下空槽位, 也不要发出必然落空的请求。
+        var activeLanes = (int)((maxBytes - 1) / chunkBytes + 1);
+        var fetched = new RemoteLogChunk?[activeLanes];
+        await Parallel.ForAsync(0, activeLanes,
+            new ParallelOptions { MaxDegreeOfParallelism = activeLanes, CancellationToken = cancellationToken },
             async (lane, token) =>
             {
                 var offset = (long)lane * chunkBytes;
-                if (offset >= maxBytes)
-                    return;
                 var want = (int)Math.Min(chunkBytes, maxBytes - offset);
                 fetched[lane] = await client
                     .GetSessionLogChunkAsync(sessionId, fromByte + offset, want, token)
                     .ConfigureAwait(false);
             }).ConfigureAwait(false);
-        var chunks = new List<RemoteLogChunk>(lanes);
+        var chunks = new List<RemoteLogChunk>(activeLanes);
         foreach (var chunk in fetched)
         {
             if (chunk is null)

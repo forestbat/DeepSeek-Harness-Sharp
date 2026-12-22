@@ -64,6 +64,11 @@ public class GpuCatalogSelectionTests
 
         if (!OperatingSystem.IsLinux() || !GpuCatalog.LooksLikePciSlot(adapter.Id))
             return;
+        if (!Directory.Exists("/dev/dri"))
+        {
+            Assert.Skip("本机没有 /dev/dri 设备节点");
+            return;
+        }
         var cardPath = GpuCatalog.ResolveDrmCardPath(selection);
         Assert.NotNull(cardPath);
         Assert.StartsWith("/dev/dri/card", cardPath, StringComparison.Ordinal);

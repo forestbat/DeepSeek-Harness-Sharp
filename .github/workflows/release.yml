@@ -337,7 +337,7 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '11.0.x'
-          cache: true
+          cache: ${{ !startsWith(runner.name, 'dsh-ci-') }}
           cache-dependency-path: '**/*.csproj'
 
       - name: 安装 Clang/LLVM 工具链（Linux；原生库与 AOT 链接共用）

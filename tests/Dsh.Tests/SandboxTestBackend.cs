@@ -33,7 +33,7 @@ internal static class SandboxTestBackend
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
-        foreach (var argument in new[] { "--ro-bind", "/", "/", "--unshare-user", "--unshare-pid", "--unshare-net", "--die-with-parent", "--", "/bin/true" })
+        foreach (var argument in new[] { "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--unshare-user", "--unshare-pid", "--unshare-net", "--die-with-parent", "--", "/bin/true" })
             start.ArgumentList.Add(argument);
         using var probe = TestProcessScope.Start(start) ?? throw new InvalidOperationException("The backend capability probe did not start.");
         var output = probe.StandardOutput.ReadToEndAsync(TestContext.Current.CancellationToken);
