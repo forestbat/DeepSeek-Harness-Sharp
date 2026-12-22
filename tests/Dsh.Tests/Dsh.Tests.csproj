@@ -102,6 +102,9 @@
     <ProjectReference Include="..\..\src\Dsh.Collab\Dsh.Collab.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Channels\Dsh.Channels.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Skills\Dsh.Skills.csproj" />
+    <ProjectReference Include="..\..\src\Dsh.Software\Dsh.Software.csproj" />
+    <ProjectReference Include="..\..\src\Dsh.Software.Gui\Dsh.Software.Gui.csproj" />
+    <ProjectReference Include="..\..\src\Dsh.Software.Tools\Dsh.Software.Tools.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Workflow\Dsh.Workflow.csproj" />
     <ProjectReference Include="..\..\src\Dsh.Ptc\Dsh.Ptc.csproj" />
     <ProjectReference Include="..\..\src\Dsh.ScriptHost\Dsh.ScriptHost.csproj" />

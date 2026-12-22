@@ -7,6 +7,7 @@ using Dsh.RemoteHost.Share;
 using Dsh.Runtime;
 using Dsh.Runtime.Events;
 using Dsh.Sdk;
+using Dsh.Software;
 using Dsh.Transport;
 using Dsh.Ide;
 
@@ -24,6 +25,8 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
     private readonly HarnessDecisionBridge _decisions;
     private readonly HarnessSessionTracker _tracker;
     private readonly HarnessRemoteMeshBackend _mesh;
+    private readonly Func<SoftwareService?> _resolveSoftware;
+    private readonly HarnessRemoteSoftwareBackend _softwareBackend;
     private readonly IDisposable _paneTools;
     private readonly EffectHandle _spaceAuthorityHandle;
 
@@ -67,6 +70,8 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
             Plugins = new HarnessRemotePluginsBackend(app, plugins);
         if (app.Ctx.GetProp(OutboundProxy.PropName) is OutboundProxy proxy)
             Network = new HarnessRemoteNetworkBackend(app.Home, proxy, app.Ctx.Get<IOutboundRouteController>(IOutboundRouteController.ServiceName, false));
+        _resolveSoftware = () => app.Ctx.Get<SoftwareService>(SoftwareService.ServiceName, false);
+        _softwareBackend = new HarnessRemoteSoftwareBackend(_resolveSoftware);
         if (app.Ctx.Get<EditorExecutionContext>(EditorExecutionContext.ServiceName, false) is { } editorContext)
             editorContext.IsRemoteHost = true;
         if (app.Ctx.Get<IEditorService>(IEditorService.ServiceName, false) is { } editor)
@@ -133,6 +138,7 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
     internal HostPaneWindows Panes { get; }
     IRemotePaneBackend? IRemoteHostBackend.Panes => Panes;
     public IRemoteNetworkBackend? Network { get; }
+    public IRemoteSoftwareBackend? Software => _resolveSoftware() is not null ? _softwareBackend : null;
     public IRemoteEditorBackend? Editor { get; }
     public HostShareControl ShareControl { get; }
     public IRemoteShareBackend? Share { get; }

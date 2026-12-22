@@ -83,6 +83,8 @@ public sealed class RemoteHostAgentTests : IDisposable
 
         public Task PtyOutputAsync(RemotePtyFrame frame, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
+        public Task SoftwareEventAsync(RemoteSoftwareEvent softwareEvent, CancellationToken cancellationToken = default) => Task.CompletedTask;
+
         public Task MeshChangedAsync(RemoteMeshChange change, CancellationToken cancellationToken = default) => Task.CompletedTask;
     }
 

@@ -53,7 +53,7 @@ public sealed class RemoteHostServer(
     private static IReadOnlyList<string> Hidden(IReadOnlyList<string> capabilities, IReadOnlyList<string>? hidden)
         => hidden is not { Count: > 0 } ? capabilities : [.. capabilities.Where(capability => !hidden.Contains(capability, StringComparer.Ordinal))];
 
-    private IReadOnlyList<string> Capabilities => field ??= Hidden(CapabilitiesOf(_backend, _options), _options.HiddenCapabilities);
+    private IReadOnlyList<string> Capabilities => Hidden(CapabilitiesOf(_backend, _options), _options.HiddenCapabilities);
 
     private static IReadOnlyList<string> CapabilitiesOf(IRemoteHostBackend? backend, RemoteHostServerOptions options)
     {
@@ -81,6 +81,7 @@ public sealed class RemoteHostServer(
         if (backend.Panes is not null) capabilities.Add(PaneProtocol.Capability);
         if (backend.Editor?.Clients is not null) capabilities.Add(EditorProtocol.ClientCapability);
         if (backend.Share is not null) capabilities.Add(HostShareProtocol.Capability);
+        if (backend.Software is not null) capabilities.Add(SoftwareProtocol.Capability);
         if (backend.Session is IRemoteLogSliceBackend) capabilities.Add(HostProtocol.LogSliceCapability);
         if (backend.Session is IRemoteLogChunkBackend) capabilities.Add(HostProtocol.LogChunkCapability);
         if (options.RequestShutdown is not null) capabilities.Add(HostProtocol.LifecycleCapability);
@@ -172,10 +173,10 @@ public sealed class RemoteHostServer(
         private bool _stopped;
         private Task? _hostPushes;
         private HostNetworkMethods? _network;
+        private HostSoftwareMethods? _software;
         private HostEditorMethods? _editor;
         private HostPaneMethods? _panes;
         private MultiplexedRpcLink? _link;
-        private IReadOnlyList<string> _capabilities = server.Capabilities;
 
         private HostMeshCaller MeshCaller => _shareScope is { } scope
             ? new(id, scope.PeerNodeId, _clientName ?? scope.PeerNodeId, null, scope.Space.SpaceId, scope.IsPathAllowed)
@@ -187,11 +188,7 @@ public sealed class RemoteHostServer(
         /**
          * 这条连接立在多路复用流上时, 才通告"字节走通道"的能力 —— 走过浏览器中继的连接转的是 JSON-RPC 文本帧, 没有通道。
          */
-        public void AttachLink(MultiplexedRpcLink link)
-        {
-            _link = link;
-            _capabilities = [.. server.Capabilities, HostProtocol.LogChunkChannelCapability];
-        }
+        public void AttachLink(MultiplexedRpcLink link) => _link = link;
 
         /** 反向调用的代理要等连接建好才能取, 所以域在第一次真正用到时才去读它。 */
         public void AttachEditorChannel(JsonRpcChannel channel) => _editor?.AttachChannel(channel);
@@ -241,6 +238,8 @@ public sealed class RemoteHostServer(
                 _network = new HostNetworkMethods(network, Authorize, network as IRemoteNetworkReloadBackend, lifetime);
                 targets.Add(new(RpcTargetMetadata.FromShape<INetworkRpc>(), _network));
             }
+            _software = new HostSoftwareMethods(() => server._backend?.Software, Authorize, frame => NotifyAsync(SoftwareProtocol.NotificationEvent, frame), lifetime);
+            targets.Add(new(RpcTargetMetadata.FromShape<ISoftwareRpc>(), _software));
             if (backend.Editor is { } editor)
                 _editor = new HostEditorMethods(editor, Authorize, id, lifetime);
             if (backend.Share is { } share)
@@ -275,8 +274,24 @@ public sealed class RemoteHostServer(
         {
             // 窗格目录属于发布它的连接: 连接一结束就撤掉, 免得宿主记着一个再也不会更新的窗口。
             _panes?.Dispose();
-            try { if (_editor is not null) await _editor.DisposeAsync().ConfigureAwait(false); }
-            finally { if (_network is not null) await _network.DisposeAsync().ConfigureAwait(false); }
+            try
+            {
+                if (_editor is not null)
+                    await _editor.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                try
+                {
+                    if (_network is not null)
+                        await _network.DisposeAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    if (_software is not null)
+                        await _software.DisposeAsync().ConfigureAwait(false);
+                }
+            }
         }
 
         private IRemoteHostBackend Backend => server._backend ?? throw new LocalRpcException("this host serves no backend") { ErrorCode = JsonRpcException.InvalidParams };
@@ -300,10 +315,13 @@ public sealed class RemoteHostServer(
 
         private IReadOnlyList<string> EffectiveCapabilities()
         {
+            IReadOnlyList<string> current = _link is not null
+                ? [.. server.Capabilities, HostProtocol.LogChunkChannelCapability]
+                : server.Capabilities;
             if (_shareScope is not { } scope)
-                return _capabilities;
+                return current;
             var caps = scope.TryGetCurrentCapabilities();
-            return [.. _capabilities.Where(cap => IsCapabilityAllowedForScope(cap, caps))];
+            return [.. current.Where(cap => IsCapabilityAllowedForScope(cap, caps))];
         }
 
         private static bool IsCapabilityAllowedForScope(string capability, HostShareCapabilities caps) => capability switch

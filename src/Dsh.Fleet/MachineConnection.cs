@@ -355,12 +355,21 @@ public sealed class MachineConnection : IWorkspaceMachine
         Task[] pumps = [];
         var failed = false;
         var heartbeatsLost = false;
+        Action<HostHelloResponse>? onCapabilitiesChanged = null;
         try
         {
             var opened = Stopwatch.StartNew();
             _phase = "等待 host.info";
             Info = await link.Client.InfoAsync(budgetToken).ConfigureAwait(false);
             Hello = link.Client.Hello;
+            onCapabilitiesChanged = updated =>
+            {
+                Hello = updated;
+                if (Info is { } current)
+                    Info = current with { Capabilities = updated.Capabilities };
+                StateChanged?.Invoke(this);
+            };
+            link.Client.CapabilitiesChanged += onCapabilitiesChanged;
             var projections = StartPumps(link, lifetime.Token);
             pumps = projections.Pumps;
             var ended = Task.WhenAny(pumps);
@@ -385,6 +394,8 @@ public sealed class MachineConnection : IWorkspaceMachine
         }
         finally
         {
+            if (onCapabilitiesChanged is not null)
+                link.Client.CapabilitiesChanged -= onCapabilitiesChanged;
             Unpublish();
             await lifetime.CancelAsync().ConfigureAwait(false);
             closed.TrySetResult();

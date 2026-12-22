@@ -91,13 +91,39 @@ internal sealed class StreamCollector : IDisposable
             var retainedStart = _totalBytes - _tail.Length;
             var lossy = fromByte < retainedStart;
             var begin = (int)Math.Max(0, fromByte - retainedStart);
-            var span = _tail.GetBuffer().AsSpan(begin, (int)_tail.Length - begin);
+            var available = _tail.GetBuffer().AsSpan(begin, (int)_tail.Length - begin);
+            var holdBack = _finished ? 0 : TrailingIncompleteUtf8Length(available);
+            var span = holdBack > 0 ? available[..^holdBack] : available;
             return new SubprocessOutputRead(
                 LenientUtf8.GetString(span),
-                _totalBytes,
+                _totalBytes - holdBack,
                 lossy,
                 _spillOverflowed ? null : _spillPath);
         }
+    }
+
+    private static int TrailingIncompleteUtf8Length(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.IsEmpty)
+            return 0;
+        var continuations = 0;
+        var index = bytes.Length - 1;
+        while (index >= 0 && continuations < 3 && (bytes[index] & 0xC0) == 0x80)
+        {
+            continuations++;
+            index--;
+        }
+        if (index < 0 || (bytes[index] & 0xC0) == 0x80)
+            return 0;
+
+        var lead = bytes[index];
+        var expected = (lead & 0x80) == 0 ? 1
+            : (lead & 0xE0) == 0xC0 ? 2
+            : (lead & 0xF0) == 0xE0 ? 3
+            : (lead & 0xF8) == 0xF0 ? 4
+            : 1;
+        var present = continuations + 1;
+        return present < expected ? present : 0;
     }
 
     public void Finish()
@@ -396,6 +422,7 @@ public sealed class SubprocessService : Service, IDisposable
 
     public Task<string> ResolveExecutable(string command, IReadOnlyDictionary<string, string>? env = null, CancellationToken signal = default)
     {
+        signal.ThrowIfCancellationRequested();
         if (Path.IsPathRooted(command))
         {
             if (!File.Exists(command))
@@ -404,21 +431,9 @@ public sealed class SubprocessService : Service, IDisposable
         }
         if (command.Contains('/') || (OperatingSystem.IsWindows() && command.Contains('\\')))
             throw new ArgumentException($"subprocess: cannot resolve relative executable path \"{command}\"");
-        var pathValue = (env is not null && env.TryGetValue("PATH", out var overridden) ? overridden : null)
-            ?? Environment.GetEnvironmentVariable("PATH") ?? "";
-        var names = OperatingSystem.IsWindows() && !Path.HasExtension(command)
-            ? new[] { command + ".exe", command + ".cmd", command + ".bat", command }
-            : [command];
-        foreach (var directory in pathValue.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-        {
-            signal.ThrowIfCancellationRequested();
-            foreach (var name in names)
-            {
-                var candidate = Path.Combine(directory, name);
-                if (File.Exists(candidate))
-                    return Task.FromResult(candidate);
-            }
-        }
+        var pathValue = env is not null && env.TryGetValue("PATH", out var overridden) ? overridden : null;
+        if (ExecutableLookup.Resolve(command, pathValue) is { } found)
+            return Task.FromResult(found);
         throw new FileNotFoundException($"subprocess: executable \"{command}\" not found on PATH");
     }
     public async Task<SubprocessHandle> SpawnAsync(SubprocessSpawnSpec spec, ToolRunContext? run = null)

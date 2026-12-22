@@ -53,19 +53,39 @@ public static class OwnerOnlyStorage
         stream.Write(contents);
     }
 
-    /** Atomically replaces an owner-only file via a flushed, restricted sibling temporary file. */
+    /** Atomically replaces a file via a flushed sibling temporary file, preserving existing Unix permissions or defaulting to owner-only. */
     public static void WriteAtomic(string path, ReadOnlySpan<byte> contents)
+        => WriteAtomic(path, contents, unixMode: null, preserveExistingMode: false, ownerOnlyDirectory: true);
+
+    /** Atomically writes UTF-8 text while preserving any existing target Unix file mode unless an explicit mode is given. */
+    public static void WriteAtomicText(string path, string contents, UnixFileMode? defaultUnixMode = null)
+        => WriteAtomic(path, Encoding.UTF8.GetBytes(contents), defaultUnixMode, preserveExistingMode: true, ownerOnlyDirectory: false);
+
+    public static void WriteAtomic(
+        string path,
+        ReadOnlySpan<byte> contents,
+        UnixFileMode? unixMode,
+        bool preserveExistingMode = true,
+        bool ownerOnlyDirectory = false)
     {
         if (Path.GetDirectoryName(path) is { Length: > 0 } directory)
-            EnsureDirectory(directory);
+        {
+            if (ownerOnlyDirectory)
+                EnsureDirectory(directory);
+            else
+                Directory.CreateDirectory(directory);
+        }
         var temporary = $"{path}.{Guid.NewGuid():N}.tmp";
         try
         {
-            using (var stream = Create(temporary))
+            using (var stream = ownerOnlyDirectory && unixMode is null && !preserveExistingMode
+                ? Create(temporary)
+                : new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 stream.Write(contents);
                 stream.Flush(flushToDisk: true);
             }
+            ApplyTargetMode(temporary, path, unixMode, preserveExistingMode);
             File.Move(temporary, path, overwrite: true);
         }
         catch
@@ -73,6 +93,24 @@ public static class OwnerOnlyStorage
             TryDelete(temporary);
             throw;
         }
+    }
+
+    /** Applies optional Unix permissions to an already-staged temporary file and atomically replaces the target path. */
+    public static void CommitTempFile(string tempPath, string targetPath, UnixFileMode? unixMode = null)
+    {
+        if (Path.GetDirectoryName(targetPath) is { Length: > 0 } parent)
+            Directory.CreateDirectory(parent);
+        ApplyTargetMode(tempPath, targetPath, unixMode, preserveExistingMode: true);
+        File.Move(tempPath, targetPath, overwrite: true);
+    }
+
+    private static void ApplyTargetMode(string tempPath, string targetPath, UnixFileMode? unixMode, bool preserveExistingMode)
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+        var mode = unixMode ?? (preserveExistingMode && File.Exists(targetPath) ? File.GetUnixFileMode(targetPath) : (UnixFileMode?)null);
+        if (mode is { } resolved)
+            File.SetUnixFileMode(tempPath, resolved);
     }
 
     public static FileStatStamp ReadStatStamp(string? path)
@@ -157,8 +195,10 @@ public static class OwnerOnlyStorage
         stream.Flush(flushToDisk: true);
     }
 
-    public static void TryDelete(string path)
+    public static void TryDelete(string? path)
     {
+        if (string.IsNullOrEmpty(path))
+            return;
         try
         {
             if (File.Exists(path))

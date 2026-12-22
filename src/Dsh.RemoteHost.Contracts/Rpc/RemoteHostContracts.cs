@@ -264,6 +264,26 @@ public partial interface ISessionEditingRpc
     Task<IReadOnlyList<RemoteSessionSearchHit>> SearchSessionsAsync(RemoteSessionSearchRequest request, CancellationToken cancellationToken = default);
 }
 
+/** Software management RPC contract. */
+[JsonRpcContract, GenerateShape(IncludeMethods = MethodShapeFlags.PublicInstance)]
+public partial interface ISoftwareRpc
+{
+    [JsonRpcMethod(SoftwareProtocol.MethodStatus)]
+    Task<RemoteSoftwareSnapshot> StatusAsync(RemoteSoftwareStatusRequest request, CancellationToken cancellationToken = default);
+
+    [JsonRpcMethod(SoftwareProtocol.MethodPlan)]
+    Task<RemoteSoftwarePlan> PlanAsync(RemoteSoftwarePlanRequest request, CancellationToken cancellationToken = default);
+
+    [JsonRpcMethod(SoftwareProtocol.MethodRun)]
+    Task<RemoteSoftwareRunResult> RunAsync(RemoteSoftwareRunRequest request, CancellationToken cancellationToken = default);
+
+    [JsonRpcMethod(SoftwareProtocol.MethodCancel)]
+    Task<bool> CancelAsync(RemoteSoftwareCancelRequest request, CancellationToken cancellationToken = default);
+
+    [JsonRpcMethod(SoftwareProtocol.MethodExplain)]
+    Task<RemoteSoftwareExplain> ExplainAsync(RemoteSoftwareExplainRequest request, CancellationToken cancellationToken = default);
+}
+
 /** 会话库修复域: 动作在宿主里执行(它天然持有库), 客户端只是触发器。 */
 [JsonRpcContract, GenerateShape(IncludeMethods = MethodShapeFlags.PublicInstance)]
 public partial interface IRepairRpc
@@ -289,7 +309,9 @@ public partial interface IPaneRpc
     Task<IReadOnlyList<RemotePaneInput>> PollAsync(RemotePaneRef request, CancellationToken cancellationToken = default);
 }
 
-/** 服务端对客户端发起的推送: 实现方在 host 端, 由客户端对象订阅。 */[JsonRpcContract, GenerateShape(IncludeMethods = MethodShapeFlags.PublicInstance)]public partial interface IHostPush
+/** 服务端对客户端发起的推送: 实现方在 host 端, 由客户端对象订阅。 */
+[JsonRpcContract, GenerateShape(IncludeMethods = MethodShapeFlags.PublicInstance)]
+public partial interface IHostPush
 {
     [JsonRpcMethod(HostProtocol.NotificationEvent)]
     Task EventAsync(RemoteEventFrame frame, CancellationToken cancellationToken = default);
@@ -308,6 +330,9 @@ public partial interface IPaneRpc
 
     [JsonRpcMethod(PtyProtocol.NotificationPtyOutput)]
     Task PtyOutputAsync(RemotePtyFrame frame, CancellationToken cancellationToken = default);
+
+    [JsonRpcMethod(SoftwareProtocol.NotificationEvent)]
+    Task SoftwareEventAsync(RemoteSoftwareEvent frame, CancellationToken cancellationToken = default);
 
     [JsonRpcMethod(MeshProtocol.NotificationMeshChanged)]
     Task MeshChangedAsync(RemoteMeshChange change, CancellationToken cancellationToken = default);

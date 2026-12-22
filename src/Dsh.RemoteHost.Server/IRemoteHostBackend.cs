@@ -31,6 +31,7 @@ public interface IRemoteHostBackend
 
     /** 分享范围(单点授权): 未开启 HostShare 的宿主不提供。 */
     IRemoteShareBackend? Share => null;
+    IRemoteSoftwareBackend? Software => null;
     IRemoteMeshBackend? Mesh => null;
 }
 
@@ -270,6 +271,15 @@ public interface IRemoteShareBackend
     Task<HostShareRevokeResult> RevokeAllAsync(HostShareRevokeAllRequest request, CancellationToken cancellationToken);
     Share.HostShareControl? Control => null;
     Dsh.Runtime.PermissionRules? ReadPermissionRules() => null;
+}
+
+public interface IRemoteSoftwareBackend
+{
+    Task<RemoteSoftwareSnapshot> StatusAsync(bool refreshLatest, CancellationToken cancellationToken);
+    Task<RemoteSoftwarePlan> PlanAsync(string operation, IReadOnlyList<string> items, CancellationToken cancellationToken);
+    Task<RemoteSoftwareRunResult> RunAsync(string runId, string operation, IReadOnlyList<string> items, bool force, Action<RemoteSoftwareEvent>? onEvent, string? planId = null, CancellationToken cancellationToken = default);
+    Task<bool> CancelAsync(string runId, CancellationToken cancellationToken);
+    Task<RemoteSoftwareExplain> ExplainAsync(string itemId, CancellationToken cancellationToken);
 }
 
 

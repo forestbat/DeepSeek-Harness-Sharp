@@ -44,6 +44,7 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
         SessionEditing = new RemoteSessionEditingClient(this, _channel.AttachGenerated<ISessionEditingRpc>());
         Plugins = new RemotePluginsClient(this, _channel.AttachGenerated<IPluginsRpc>());
         Network = new RemoteNetworkClient(this, _channel.AttachGenerated<INetworkRpc>());
+        Software = new RemoteSoftwareClient(this, _channel.AttachGenerated<ISoftwareRpc>());
         Editor = new RemoteEditorClient(this, _channel);
         Share = _channel.AttachGenerated<IHostShareRpc>();
         Mesh = new RemoteMeshClient(this, _channel.AttachGenerated<IMeshRpc>());
@@ -51,6 +52,7 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
     }
 
     public HostHelloResponse Hello { get; private set; } = new(false, HostProtocol.Version, "", null);
+    public event Action<HostHelloResponse>? CapabilitiesChanged;
     public RemoteAgentClient Agent { get; }
     public RemotePtyClient Pty => _pty;
     public RemoteFilesClient Files { get; }
@@ -59,6 +61,7 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
     public RemoteSessionEditingClient SessionEditing { get; }
     public RemotePluginsClient Plugins { get; }
     public RemoteNetworkClient Network { get; }
+    public RemoteSoftwareClient Software { get; }
     public RemoteEditorClient Editor { get; }
     public IHostShareRpc Share { get; }
     public RemoteMeshClient Mesh { get; }
@@ -89,6 +92,7 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
     IWorkspaceSessionEditing IWorkspaceHost.SessionEditing => SessionEditing;
     IWorkspacePlugins IWorkspaceHost.Plugins => Plugins;
     IWorkspaceNetwork IWorkspaceHost.Network => Network;
+    IWorkspaceSoftware IWorkspaceHost.Software => Software;
     IWorkspaceTerminals IWorkspaceHost.Pty => Pty;
 
     internal bool IsClosed => _closed.Task.IsCompleted;
@@ -171,8 +175,19 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
     public Task<long> PingAsync(CancellationToken cancellationToken = default)
         => _rpc.PingAsync(cancellationToken);
 
-    public Task<HostInfo> InfoAsync(CancellationToken cancellationToken = default)
-        => _rpc.InfoAsync(cancellationToken);
+    public async Task<HostInfo> InfoAsync(CancellationToken cancellationToken = default)
+    {
+        var info = await _rpc.InfoAsync(cancellationToken).ConfigureAwait(false);
+        if (info.Capabilities is { } capabilities)
+        {
+            var previous = Hello.Capabilities;
+            var updated = Hello with { Capabilities = capabilities };
+            Hello = updated;
+            if (previous is null || !previous.SequenceEqual(capabilities, StringComparer.Ordinal))
+                CapabilitiesChanged?.Invoke(updated);
+        }
+        return info;
+    }
 
     /** 请求宿主按正常收尾退出; 宿主没通告 `host.lifecycle` 时返回 false。 */
     public Task<bool> ShutdownAsync(CancellationToken cancellationToken = default)
@@ -535,6 +550,9 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
     public Task PtyOutputAsync(RemotePtyFrame frame, CancellationToken cancellationToken = default)
         => _pty.OnOutputAsync(frame);
 
+    public Task SoftwareEventAsync(RemoteSoftwareEvent frame, CancellationToken cancellationToken = default)
+        => Software.OnEventAsync(frame);
+
     public Task MeshChangedAsync(RemoteMeshChange change, CancellationToken cancellationToken = default)
         => Mesh.OnChangedAsync(change);
 
@@ -627,6 +645,9 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
 
         public async Task PtyOutputAsync(RemotePtyFrame frame, CancellationToken cancellationToken = default)
             => await (await OwnerAsync().ConfigureAwait(false)).PtyOutputAsync(frame, cancellationToken).ConfigureAwait(false);
+
+        public async Task SoftwareEventAsync(RemoteSoftwareEvent frame, CancellationToken cancellationToken = default)
+            => await (await OwnerAsync().ConfigureAwait(false)).SoftwareEventAsync(frame, cancellationToken).ConfigureAwait(false);
 
         public async Task MeshChangedAsync(RemoteMeshChange change, CancellationToken cancellationToken = default)
             => await (await OwnerAsync().ConfigureAwait(false)).MeshChangedAsync(change, cancellationToken).ConfigureAwait(false);

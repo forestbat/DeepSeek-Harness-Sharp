@@ -440,6 +440,7 @@ internal abstract class InMemoryWorkspaceHost : IWorkspaceHost
     public IWorkspacePlugins Plugins => throw new NotSupportedException();
     public IWorkspaceNetwork Network => throw new NotSupportedException();
     public IWorkspaceTerminals Pty => throw new NotSupportedException();
+    public virtual IWorkspaceSoftware Software => throw new NotSupportedException();
 
     public virtual Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken = default)
     {

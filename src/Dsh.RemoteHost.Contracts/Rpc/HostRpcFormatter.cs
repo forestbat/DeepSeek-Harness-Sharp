@@ -27,6 +27,7 @@ public static class HostRpcFormatter
             SessionEditingProtocolJsonContext.Default,
             RepairProtocolJsonContext.Default,
             HostShareProtocolJsonContext.Default,
+            SoftwareProtocolJsonContext.Default,
             MeshProtocolJsonContext.Default);
         return new SystemTextJsonFormatter
         {

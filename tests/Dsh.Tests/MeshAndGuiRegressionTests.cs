@@ -906,6 +906,7 @@ public sealed class MeshAndGuiRegressionTests
         public IWorkspaceSessionEditing SessionEditing => throw new NotSupportedException();
         public IWorkspacePlugins Plugins => throw new NotSupportedException();
         public IWorkspaceNetwork Network => throw new NotSupportedException();
+        public IWorkspaceSoftware Software => throw new NotSupportedException();
         public IWorkspaceTerminals Pty => throw new NotSupportedException();
         public Task<IReadOnlyList<RemoteSessionSummary>> ListSessionsAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<RemoteSessionSummary> CreateSessionAsync(string cwd, CancellationToken cancellationToken = default, RemoteModelRoute? route = null, RemoteProviderSpec? provider = null) => throw new NotSupportedException();

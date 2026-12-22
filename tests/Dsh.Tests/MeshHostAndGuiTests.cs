@@ -1554,6 +1554,9 @@ public sealed class MeshHostAndGuiTests
             return Task.CompletedTask;
         }
 
+        public Task SoftwareEventAsync(RemoteSoftwareEvent frame, CancellationToken cancellationToken = default)
+            => Task.CompletedTask;
+
         public Task MeshChangedAsync(RemoteMeshChange change, CancellationToken cancellationToken = default)
         {
             Notifications.Enqueue(MeshProtocol.NotificationMeshChanged);

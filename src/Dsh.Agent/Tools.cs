@@ -46,6 +46,9 @@ public sealed class ToolRuntime : Service
     /** 路由工具名: 组内工具在展开前不可见, 模型先用它拿到某个组的工具清单。 */
     public const string RouterToolName = "tool_router";
 
+    /** Context prop for resolving an executable or capability name to a software catalog item id without coupling MCP to Dsh.Software. */
+    public const string SoftwareCatalogResolverPropName = "dsh.software.resolveCatalogItemId";
+
     /** settings.yaml 的 tools.progressive_disclosure 通过 ToolDisclosureSwitch.Context 属性传进来; 缺省关闭。 */
     private readonly bool _progressiveDisclosure;
 

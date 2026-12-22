@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using Dsh.Boot;
 using Dsh.Runtime;
 using ModelContextProtocol.Client;
@@ -171,7 +172,7 @@ public sealed class McpService(
         }
         catch (Exception error)
         {
-            handle.MarkError(error.Message);
+            handle.MarkError(FormatConnectionError(server, error));
             Track(new Connection(handle, [], []));
         }
     }
@@ -297,6 +298,32 @@ public sealed class McpService(
         }
         // 全都不通时退回第一条: 让连接失败报在原来的位置上, 而不是报一个"没有地址"的怪错。
         return new Uri(endpoints[0]);
+    }
+
+    private string FormatConnectionError(McpServerConfig server, Exception error)
+    {
+        if (server.Transport == "stdio" && IsMissingExecutable(error))
+        {
+            var command = Path.GetFileNameWithoutExtension(server.Command);
+            if (!string.IsNullOrWhiteSpace(command) &&
+                Ctx.GetProp(ToolRuntime.SoftwareCatalogResolverPropName) is Func<string, string?> resolveItemId &&
+                resolveItemId(command) is { } itemId)
+            {
+                return $"{error.Message} (missing runtime '{itemId}'; install it via the Software page or software_install)";
+            }
+        }
+        return error.Message;
+    }
+
+    private static bool IsMissingExecutable(Exception? error)
+    {
+        while (error is not null)
+        {
+            if (error is Win32Exception or FileNotFoundException)
+                return true;
+            error = error.InnerException;
+        }
+        return false;
     }
 
     private sealed record Connection(
