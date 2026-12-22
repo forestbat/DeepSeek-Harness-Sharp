@@ -48,6 +48,27 @@ public sealed record ResolvedLlmProvider(
     JsonObject? RequestBody = null,
     bool ModelsOnly = false);
 
+/** Preset endpoint, wire, credential env, and default model metadata for built-in subscription or coding-plan providers. */
+public sealed record LlmProviderPreset(
+    string ProviderId,
+    string Name,
+    string Wire,
+    string BaseUrl,
+    string ApiKeyEnv,
+    IReadOnlyList<ProviderModelSpec> Models,
+    string? ApiStyle = null,
+    string? AlternateApiKeyEnv = null);
+
+/** Optional preset catalog registered by provider plugins (such as PiAi) and consulted by ProviderRegistrar. */
+public interface ILlmProviderPresetCatalog
+{
+    public const string ServiceName = "llmProviderPresets";
+
+    LlmProviderPreset? Find(string providerId);
+
+    IReadOnlyList<LlmProviderPreset> ListAll();
+}
+
 /** 适配器插件在 Apply 中登记它:宿主按 provider 的 wire 类型选择工厂并构造适配器。 */
 public interface ILlmAdapterFactory
 {

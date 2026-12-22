@@ -128,9 +128,15 @@ public sealed class ProviderRegistrar : IDisposable
         if (llm is null || factories is null || credentials is null)
             return new ProviderRegistrationResult(null, Error: "LLM runtime or adapter factory registry is not available");
 
-        var resolution = ProviderTypes.Parse(provider.Type);
+        var preset = ctx.Get<ILlmProviderPresetCatalog>(ILlmProviderPresetCatalog.ServiceName, false)?.Find(id);
+        var hasExplicitType = !string.IsNullOrWhiteSpace(provider.Type);
+        var resolution = !hasExplicitType && preset is not null
+            ? new ProviderTypes.Resolution(preset.Wire, preset.ApiStyle, false)
+            : ProviderTypes.Parse(provider.Type);
         var wire = resolution.Wire;
-        var canonicalType = ProviderTypes.Canonical(provider.Type);
+        var canonicalType = !hasExplicitType && preset is not null
+            ? ProviderTypes.Canonical(preset.ApiStyle == ProviderApiStyles.Responses ? ProviderTypes.OpenAiCompatibleResponses : preset.Wire)
+            : ProviderTypes.Canonical(provider.Type);
         var configuredType = provider.Type?.Trim() ?? "";
         if (configuredType.Length > 0 && !string.Equals(configuredType, canonicalType, StringComparison.Ordinal))
         {
@@ -145,6 +151,7 @@ public sealed class ProviderRegistrar : IDisposable
         var definition = factories.DefinitionFor(wire);
         var baseUrl = (isDefault ? options.BaseUrl : null)
             ?? provider.Options?.BaseUrl
+            ?? preset?.BaseUrl
             ?? definition?.DefaultBaseUrl;
         if (string.IsNullOrWhiteSpace(baseUrl))
         {
@@ -153,31 +160,62 @@ public sealed class ProviderRegistrar : IDisposable
         }
         var apiKeyEnv = (isDefault ? options.ApiKeyEnv : null)
             ?? provider.Options?.ApiKeyEnv
+            ?? preset?.ApiKeyEnv
             ?? definition?.DefaultApiKeyEnv
             ?? $"{EnvironmentName(id)}_API_KEY";
         var apiKey = (isDefault ? options.ApiKey : null) ?? provider.Options?.ApiKey;
         var resolvedKey = string.IsNullOrWhiteSpace(apiKey) ? credentials.Get(apiKeyEnv) : apiKey;
-        // 缺 key 时只有"会用账号令牌补位"的 wire 才照常注册: 别的 wire 注册出来只会发一个没有凭据的请求
-        // (openai 族的客户端甚至不接受空 key), 因此照旧跳过并给出可执行的提示。
-        // 客户端带来了账号令牌时同理由它供凭据 —— 宿主自己没有登录态, 但这次请求有。
+        if (string.IsNullOrWhiteSpace(resolvedKey) && preset?.AlternateApiKeyEnv is { Length: > 0 } alternateEnv)
+            resolvedKey = credentials.Get(alternateEnv);
         var forwarded = authToken is { Length: > 0 };
-        if (string.IsNullOrWhiteSpace(resolvedKey) && !forwarded && !AccountCredentialRoute.Applies(ctx, definition, baseUrl))
+        var hasOAuthCredential = string.IsNullOrWhiteSpace(resolvedKey)
+            && !forwarded
+            && (ctx.Get<IAuthFlowService>(IAuthFlowService.ServiceName, false)?.GetSnapshot(id).Accounts.Count > 0);
+        if (hasOAuthCredential
+            && !string.Equals(wire, ProviderTypes.PiAi, StringComparison.OrdinalIgnoreCase)
+            && factories.TryResolve(ProviderTypes.PiAi, out var piAiSource, out var piAiFactory))
+        {
+            wire = ProviderTypes.PiAi;
+            source = piAiSource;
+            factory = piAiFactory;
+            definition = factories.DefinitionFor(wire);
+        }
+        if (string.IsNullOrWhiteSpace(resolvedKey)
+            && !forwarded
+            && !hasOAuthCredential
+            && !AccountCredentialRoute.Applies(ctx, definition, baseUrl))
         {
             return new ProviderRegistrationResult(null, Wire: wire, Source: source,
                 Error: $"provider \"{id}\" skipped: API key is not configured "
                     + $"(set providers.{id}.options.apiKey or environment variable {apiKeyEnv}); requests using it will fail with NO_ADAPTER");
         }
-        // 有效模型 = settings 声明 ∪ models.dev 目录(目录已收录的模型不必落盘, 但运行时要能列出/选中)。
-        // 自描述端点(deepseek)例外: 它的模型清单只能来自端点 /models, 目录里的条目可能已经过期。
         var effective = provider.ModelsOnly is true || definition?.SelfDescribing is true
             ? provider.Models.Keys.ToList()
             : ProviderCatalog.EffectiveModels(id, baseUrl, provider.Models.Keys);
-        var specs = effective
-            .Select(modelId => provider.Models.TryGetValue(modelId, out var declared)
-                ? new ProviderModelSpec(modelId, declared.Name, declared.SystemPromptUpdate,
-                    declared.ContextWindow, declared.MaxOutputTokens, declared.ToolUpdate)
-                : new ProviderModelSpec(modelId))
-            .ToList();
+        var specsById = new Dictionary<string, ProviderModelSpec>(StringComparer.Ordinal);
+        if (preset is not null)
+        {
+            foreach (var modelSpec in preset.Models)
+                specsById[modelSpec.Id] = modelSpec;
+        }
+        foreach (var modelId in effective)
+        {
+            if (provider.Models.TryGetValue(modelId, out var declared))
+            {
+                specsById[modelId] = new ProviderModelSpec(
+                    modelId,
+                    declared.Name,
+                    declared.SystemPromptUpdate,
+                    declared.ContextWindow,
+                    declared.MaxOutputTokens,
+                    declared.ToolUpdate);
+            }
+            else if (!specsById.ContainsKey(modelId))
+            {
+                specsById[modelId] = new ProviderModelSpec(modelId);
+            }
+        }
+        var specs = specsById.Values.ToList();
 
         var resolved = new ResolvedLlmProvider(
             id,

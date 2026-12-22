@@ -11,7 +11,8 @@ public sealed record LoopbackOAuthCallback(
     string? Code,
     string? State,
     string? Error = null,
-    string? ErrorDescription = null)
+    string? ErrorDescription = null,
+    string? IssuedClientId = null)
 {
     public bool IsSuccess => Code is { Length: > 0 } && Error is null;
 }
@@ -177,6 +178,7 @@ public sealed class LoopbackOAuthServer : IAsyncDisposable
             return new LoopbackOAuthCallback(null, state, error, description);
         }
         var code = OAuthPkce.TryGetSingleQueryParameter(requestUri.Query, "code");
+        var issuedClientId = OAuthPkce.TryGetSingleQueryParameter(requestUri.Query, "client_id");
         var stateMissing = (_requireState || expectedState is not null) && state is null;
         var stateMismatch = expectedState is not null && state is not null && !OAuthPkce.FixedTimeEquals(expectedState, state);
         if (code is null || stateMissing || stateMismatch)
@@ -185,7 +187,7 @@ public sealed class LoopbackOAuthServer : IAsyncDisposable
             return null;
         }
         await RespondAsync(stream, 200, "OK", cancellationToken, _successPage).ConfigureAwait(false);
-        return new LoopbackOAuthCallback(code, state);
+        return new LoopbackOAuthCallback(code, state, IssuedClientId: issuedClientId);
     }
 
     private static Uri? TryParseTarget(string target)
