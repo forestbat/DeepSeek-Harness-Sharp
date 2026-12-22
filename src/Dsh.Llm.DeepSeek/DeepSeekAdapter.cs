@@ -18,11 +18,16 @@ public sealed record DeepSeekConnectionOptions(
     ResolvedRetryPolicy RetryPolicy,
     AppIdentity? ClientIdentity = null,
     JsonObject? RequestBody = null,
-    bool ModelsOnly = false)
+    bool ModelsOnly = false,
+    DeepSeekImageBudgetOptions? ImageBudgetsOverride = null,
+    ProviderFilePolicy? FilePolicyOverride = null)
 {
     public const long DefaultStreamIdleTimeoutMs = 300_000;
     public const int DefaultContextWindowValue = 1_000_000;
     public const int DefaultMaxTokens = 256_000;
+
+    public DeepSeekImageBudgetOptions ImageBudgets => ImageBudgetsOverride ?? new();
+    public ProviderFilePolicy FilePolicy => FilePolicyOverride ?? new();
 }
 
 public sealed class DeepSeekAdapterOptions
@@ -34,6 +39,8 @@ public sealed class DeepSeekAdapterOptions
     public DeepSeekRequestExtensionRegistry? Extensions { get; init; }
     public Action<string>? LogWarning { get; init; }
     public HttpClient? HttpClient { get; init; }
+    public ProviderFileStore? FileStore { get; init; }
+    public Func<ImageAttachmentRef, string?>? ResolveAttachmentPath { get; init; }
 }
 
 /**
@@ -62,6 +69,7 @@ public sealed class DeepSeekAdapter : LlmAdapter
     private readonly ModelsDevReasoningSource _modelsDev = new("deepseek");
     private readonly DeepSeekAdapterOptions _config;
     private readonly HttpClient _http;
+    private readonly ProviderFileStore _fileStore;
     private readonly HashSet<string> _warnedMessages = new(StringComparer.Ordinal);
     private readonly Lock _warnGate = new();
 
@@ -70,6 +78,7 @@ public sealed class DeepSeekAdapter : LlmAdapter
         ProviderInfo = new LlmProviderInfo(providerId, "DeepSeek");
         _config = config;
         _http = config.HttpClient ?? new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }, disposeHandler: true);
+        _fileStore = config.FileStore ?? new ProviderFileStore(ProviderUploadIndex.CreateInMemory());
     }
 
     public override LlmProviderInfo ProviderInfo { get; }
@@ -195,14 +204,11 @@ public sealed class DeepSeekAdapter : LlmAdapter
         DeepSeekConnectionOptions connection,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        if (options.Messages.Any(message => message.Content.Any(block =>
-                block is ImageBlock || (block is ToolResultBlock result && result.Content.Any(inner => inner is ImageBlock))))
-            && !InputModalitiesOf(connection, options.Model).Contains("image"))
-        {
-            throw new LlmException(new LlmFailure(
-                $"DeepSeek model \"{options.Model}\" does not accept image input.",
-                "UNSUPPORTED_CONTENT"));
-        }
+        var preparedImages = DeepSeekImages.Prepare(
+            options,
+            connection,
+            InputModalitiesOf(connection, options.Model),
+            _config.ResolveAttachmentPath);
 
         var credential = await _config.ResolveCredential(connection, cancellationToken).ConfigureAwait(false);
         using var watchdog = new IdleWatchdog(cancellationToken, connection.StreamIdleTimeoutMs);
@@ -210,7 +216,7 @@ public sealed class DeepSeekAdapter : LlmAdapter
         IAsyncEnumerator<StreamChunk> iterator;
         try
         {
-            iterator = Request(options, watchdog.Token, connection, credential, watchdog.Pulse)
+            iterator = Request(preparedImages, watchdog.Token, connection, credential, watchdog.Pulse)
                 .GetAsyncEnumerator(watchdog.Token);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -277,12 +283,13 @@ public sealed class DeepSeekAdapter : LlmAdapter
     }
 
     private async IAsyncEnumerable<StreamChunk> Request(
-        GenerateOptions options,
+        DeepSeekPreparedImages preparedImages,
         [EnumeratorCancellation] CancellationToken cancellationToken,
         DeepSeekConnectionOptions connection,
         LlmCredential credential,
         Action onActivity)
     {
+        var options = preparedImages.Options;
         var configured = connection.DeclaredModels.FirstOrDefault(entry => entry.Id == options.Model);
         var listed = connection.Listing.Find(options.Model);
         var defaultMaxTokens = listed?.MaxOutputTokens ?? configured?.MaxOutputTokens ?? connection.MaxTokens;
@@ -296,88 +303,156 @@ public sealed class DeepSeekAdapter : LlmAdapter
             if (!ReferenceEquals(stripped.Messages, options.Messages) || !ReferenceEquals(stripped.Tools, options.Tools))
                 effectiveOptions = options.WithProjection(stripped.Messages, stripped.Tools);
         }
-        var body = WireSerialize.SerializeRequest(
-            effectiveOptions,
-            connection.Defaults,
-            defaultMaxTokens,
-            inHistory,
-            reason => WarnOnce($"replay:{options.Provider}/{options.Model}:{reason}",
-                $"unusable Messages replay state on assistant history for route \"{options.Provider}/{options.Model}\"; sending provider-neutral content ({reason})"));
 
         var messagesUrl = MessagesApi.MessagesUrl(connection.BaseUrl);
         var hostname = Uri.TryCreate(messagesUrl, UriKind.Absolute, out var uri) ? uri.Host : "";
-        var (payload, acceptAsync) = await PreparePayloadWithExtensionsAsync(
-            body, connection.RequestBody, hostname, options, cancellationToken).ConfigureAwait(false);
+        var extraHeaders = _config.Extensions?.PrepareHeaders(
+            new DeepSeekExtensionHeaderRequest(hostname, options.SessionId?.Value, options.Purpose));
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, messagesUrl);
-        var identity = connection.ClientIdentity ?? AppIdentity.Default;
-        credential.Apply(request);
-        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
-        request.Headers.TryAddWithoutValidation("anthropic-version", MessagesApi.AnthropicVersion);
-        request.Headers.TryAddWithoutValidation("user-agent", identity.UserAgent);
-        request.Headers.TryAddWithoutValidation("x-deepseek-harness-user-id", _config.ResolveUserId());
-        if (options.SessionId is { } sessionId)
-            request.Headers.TryAddWithoutValidation("x-deepseek-harness-session-id", sessionId.Value);
-        if (options.Purpose is GeneratePurpose.Compaction)
-            request.Headers.TryAddWithoutValidation("x-deepseek-harness-compact", "1");
-        if (_config.Extensions is { } extensions)
-        {
-            var extraHeaders = extensions.PrepareHeaders(
-                new DeepSeekExtensionHeaderRequest(hostname, options.SessionId?.Value, options.Purpose));
-            foreach (var (name, value) in extraHeaders)
-                request.Headers.TryAddWithoutValidation(name, value);
-        }
-        if (body.HasToolChanges && toolUpdateEnabled)
-            AddBetaHeader(request, MessagesApi.ToolChangesBeta);
-        var content = new ReadOnlyMemoryContent(payload);
-        content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
-        request.Content = content;
+        var fileConnection = new ProviderFileConnection(
+            connection.BaseUrl,
+            FilesApiSpec.Anthropic,
+            credential,
+            extraHeaders,
+            _http,
+            connection.ClientIdentity);
+        var requestFiles = new ProviderRequestFiles(
+            _fileStore,
+            fileConnection,
+            connection.FilePolicy,
+            cancellationToken,
+            onActivity);
 
-        HttpResponseMessage response;
-        try
+        var inline = false;
+        while (true)
         {
-            response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        catch (Exception error) when (error is not LlmException)
-        {
-            if (cancellationToken.IsCancellationRequested)
-                throw;
-            throw new LlmException(new LlmFailure(
-                $"DeepSeek API request to {connection.BaseUrl} failed: {error.Message}",
-                LlmFailureCodes.Transport), error);
-        }
-
-        using (response)
-        {
-            if (!response.IsSuccessStatusCode)
+            cancellationToken.ThrowIfCancellationRequested();
+            requestFiles.BeginAttempt();
+            Dictionary<string, string>? fileIds = null;
+            if (!inline && preparedImages.RetainedRefs.Count > 0)
             {
-                var rawResponse = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-                throw new LlmException(
-                    BuildHttpFailure(response, rawResponse, credential),
-                    new Exception(rawResponse.Length > 0 ? rawResponse : $"DeepSeek HTTP {(int)response.StatusCode}"));
+                try
+                {
+                    fileIds = await requestFiles.ResolveAllAsync(
+                        preparedImages.RetainedRefs,
+                        attachment => preparedImages.BytesByAttachmentId[attachment.AttachmentId])
+                        .ConfigureAwait(false);
+                }
+                catch (FileResolutionException)
+                {
+                    inline = true;
+                    continue;
+                }
             }
+            if (inline && preparedImages.RetainedRefs.Count > 0)
+                DeepSeekImages.EnsureInlineBudget(effectiveOptions, connection, preparedImages.BytesByAttachmentId);
 
+            var body = WireSerialize.SerializeRequest(
+                effectiveOptions,
+                connection.Defaults,
+                defaultMaxTokens,
+                inHistory,
+                reason => WarnOnce($"replay:{options.Provider}/{options.Model}:{reason}",
+                    $"unusable Messages replay state on assistant history for route \"{options.Provider}/{options.Model}\"; sending provider-neutral content ({reason})"),
+                fileIds,
+                (attachment, fileId, location) => requestFiles.Record(attachment, fileId, location));
+
+            var (payload, acceptAsync) = await PreparePayloadWithExtensionsAsync(
+                body, connection.RequestBody, hostname, effectiveOptions, cancellationToken).ConfigureAwait(false);
+
+            using var request = new HttpRequestMessage(HttpMethod.Post, messagesUrl);
+            var identity = connection.ClientIdentity ?? AppIdentity.Default;
+            credential.Apply(request);
+            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+            request.Headers.TryAddWithoutValidation("anthropic-version", MessagesApi.AnthropicVersion);
+            request.Headers.TryAddWithoutValidation("user-agent", identity.UserAgent);
+            request.Headers.TryAddWithoutValidation("x-deepseek-harness-user-id", _config.ResolveUserId());
+            if (options.SessionId is { } sessionId)
+                request.Headers.TryAddWithoutValidation("x-deepseek-harness-session-id", sessionId.Value);
+            if (options.Purpose is GeneratePurpose.Compaction)
+                request.Headers.TryAddWithoutValidation("x-deepseek-harness-compact", "1");
+            if (extraHeaders is not null)
+            {
+                foreach (var (name, value) in extraHeaders)
+                    request.Headers.TryAddWithoutValidation(name, value);
+            }
+            if (body.HasToolChanges && toolUpdateEnabled)
+                AddBetaHeader(request, MessagesApi.ToolChangesBeta);
+            if (fileIds is { Count: > 0 })
+                AddBetaHeader(request, MessagesApi.FilesBeta);
+            var content = new ReadOnlyMemoryContent(payload);
+            content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
+            request.Content = content;
+
+            HttpResponseMessage response;
             try
             {
-                await acceptAsync().ConfigureAwait(false);
+                response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                    .ConfigureAwait(false);
             }
-            catch (Exception error)
+            catch (Exception error) when (error is not LlmException)
             {
-                WarnOnce($"unaccepted:{options.Provider}/{options.Model}",
-                    $"route \"{options.Provider}/{options.Model}\" request extension acceptance failed: {error.Message}");
+                if (cancellationToken.IsCancellationRequested)
+                    throw;
+                throw new LlmException(new LlmFailure(
+                    $"DeepSeek API request to {connection.BaseUrl} failed: {error.Message}",
+                    LlmFailureCodes.Transport), error);
             }
 
-            onActivity();
-            var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-            await foreach (var chunk in WireTranslate.Translate(
-                SseParser.Parse(stream, onActivity, cancellationToken),
-                options.Model,
-                cancellationToken).ConfigureAwait(false))
+            using (response)
             {
-                yield return chunk;
+                if (!response.IsSuccessStatusCode)
+                {
+                    var rawResponse = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                    var detail = WireTranslate.ExtractDetail(rawResponse);
+                    if (await requestFiles.TryPrepareStaleRetryAsync(detail, cancellationToken).ConfigureAwait(false))
+                        continue;
+
+                    var failure = BuildHttpFailure(response, rawResponse, credential);
+                    var message = requestFiles.FormatImageErrorMessage((int)response.StatusCode, failure.Message, detail);
+                    throw new LlmException(
+                        failure with { Message = message },
+                        new Exception(rawResponse.Length > 0 ? rawResponse : $"DeepSeek HTTP {(int)response.StatusCode}"));
+                }
+
+                try
+                {
+                    await acceptAsync().ConfigureAwait(false);
+                }
+                catch (Exception error)
+                {
+                    WarnOnce($"unaccepted:{options.Provider}/{options.Model}",
+                        $"route \"{options.Provider}/{options.Model}\" request extension acceptance failed: {error.Message}");
+                }
+
+                onActivity();
+                var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+                await foreach (var chunk in WireTranslate.Translate(
+                    SseParser.Parse(stream, onActivity, cancellationToken),
+                    options.Model,
+                    cancellationToken).ConfigureAwait(false))
+                {
+                    yield return chunk;
+                }
+                yield break;
             }
         }
+    }
+
+    private static void AddBetaHeader(HttpRequestMessage request, string beta)
+    {
+        if (request.Headers.TryGetValues("anthropic-beta", out var existing))
+        {
+            var values = existing
+                .SelectMany(item => item.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                .ToList();
+            if (!values.Contains(beta, StringComparer.Ordinal))
+                values.Add(beta);
+            request.Headers.Remove("anthropic-beta");
+            request.Headers.TryAddWithoutValidation("anthropic-beta", string.Join(',', values));
+            return;
+        }
+        request.Headers.TryAddWithoutValidation("anthropic-beta", beta);
     }
 
     private async Task<(ReadOnlyMemory<byte> Payload, Func<Task> AcceptAsync)> PreparePayloadWithExtensionsAsync(
@@ -469,22 +544,6 @@ public sealed class DeepSeekAdapter : LlmAdapter
             writer.WriteEndObject();
         }
         return buffer.WrittenMemory;
-    }
-
-    private static void AddBetaHeader(HttpRequestMessage request, string beta)
-    {
-        if (request.Headers.TryGetValues("anthropic-beta", out var existing))
-        {
-            var values = existing
-                .SelectMany(item => item.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                .ToList();
-            if (!values.Contains(beta, StringComparer.Ordinal))
-                values.Add(beta);
-            request.Headers.Remove("anthropic-beta");
-            request.Headers.TryAddWithoutValidation("anthropic-beta", string.Join(',', values));
-            return;
-        }
-        request.Headers.TryAddWithoutValidation("anthropic-beta", beta);
     }
 
     private LlmFailure BuildHttpFailure(HttpResponseMessage response, string rawResponse, LlmCredential credential)

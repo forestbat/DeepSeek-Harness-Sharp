@@ -259,7 +259,7 @@ public sealed class Session
             {
                 return null;
             }
-            var (nodes, foldedThrough, generation) = _surfaceManager.TakeFoldSnapshot();
+            var (nodes, foldedThrough, generation, offloadedImages) = _surfaceManager.TakeFoldSnapshot();
             var folded = foldedThrough + 1;
             if (folded <= 0 || folded < total)
                 return null;
@@ -272,7 +272,8 @@ public sealed class Session
                 Volatile.Read(ref _headerFold),
                 Volatile.Read(ref _contextFold),
                 canSaveToolHistory ? _toolHistoryFold.Snapshot() : null,
-                canSaveToolHistory ? _toolHistoryFold.LastEventSeq : null)
+                canSaveToolHistory ? _toolHistoryFold.LastEventSeq : null,
+                offloadedImages)
             {
                 MetaCache = new(_metaCache),
             };
@@ -828,6 +829,9 @@ public sealed class Session
         return (collected, false);
     }
 
+    public Message? DeriveEventMessage(SessionEvent sessionEvent)
+        => Surface.DeriveEventMessage(sessionEvent, _surfaceManager.OffloadedIndexesFor(sessionEvent.Seq));
+
     public IReadOnlyList<Message> DeriveMessages()
     {
         var nodes = _surfaceManager.Nodes;
@@ -844,7 +848,7 @@ public sealed class Session
             // 节点落在前缀里且取不回来(缺页)时跳过这一条: 少一条消息比凭空造一条好。
             if (snapshot.EventAt(nodes[index]) is not { } sessionEvent)
                 continue;
-            var message = Surface.DeriveEventMessage(sessionEvent);
+            var message = DeriveEventMessage(sessionEvent);
             if (message is not null)
                 _derived.Add(message);
         }

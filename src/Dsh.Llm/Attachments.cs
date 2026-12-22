@@ -9,6 +9,8 @@ public interface IAttachmentStore
     StoredAttachment PutBytes(byte[] bytes);
 
     bool TryRead(string attachmentId, out byte[] bytes);
+
+    string? TryResolveReadPath(string attachmentId) => null;
 }
 
 public readonly record struct StoredAttachment(string AttachmentId, string Path);
@@ -16,7 +18,7 @@ public readonly record struct StoredAttachment(string AttachmentId, string Path)
 /** 支持的图片类型识别(魔数嗅探)、扩展名/媒体类型互转。 */
 public static class ImageAttachments
 {
-    public const int MaxBytes = 5 * 1024 * 1024;
+    public const int MaxBytes = 32 * 1024 * 1024;
 
     public static IReadOnlyList<string> SupportedExtensions { get; } = ["png", "jpg", "jpeg", "gif", "webp", "avif"];
 

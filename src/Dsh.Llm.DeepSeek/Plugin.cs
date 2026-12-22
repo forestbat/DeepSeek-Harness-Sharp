@@ -27,7 +27,9 @@ internal sealed record DeepSeekPluginOptions(
     int MaxTokens,
     int DefaultContextWindow,
     long StreamIdleTimeoutMs,
-    AppIdentity Identity)
+    AppIdentity Identity,
+    DeepSeekImageBudgetOptions ImageBudgets,
+    ProviderFilePolicy FilePolicy)
 {
     public static DeepSeekPluginOptions From(object? config)
     {
@@ -38,13 +40,38 @@ internal sealed record DeepSeekPluginOptions(
         var contextWindow = PositiveInt(dict, "defaultContextWindow") ?? DeepSeekConnectionOptions.DefaultContextWindowValue;
         var idleTimeoutMs = PositiveLong(dict, "streamIdleTimeoutMs") ?? DeepSeekConnectionOptions.DefaultStreamIdleTimeoutMs;
         var suffix = dict?.GetValueOrDefault("userAgentSuffix") as string;
+        var budgets = new DeepSeekImageBudgetOptions(
+            MaxRequestFilesBytes: PositiveLong(dict, "maxRequestFilesBytes") ?? DeepSeekImageLimits.DefaultMaxRequestFilesBytes,
+            MaxInlineRequestImageBytes: PositiveLong(dict, "maxInlineRequestImageBytes") ?? DeepSeekImageLimits.DefaultMaxInlineRequestImageBytes,
+            MaxImagesPerRequest: PositiveInt(dict, "maxImagesPerRequest") ?? DeepSeekImageLimits.DefaultMaxImagesPerRequest,
+            ImageOffloadByteQuantum: PositiveLong(dict, "imageOffloadByteQuantum") ?? DeepSeekImageLimits.DefaultImageOffloadByteQuantum,
+            InlineImageOffloadByteQuantum: PositiveLong(dict, "inlineImageOffloadByteQuantum") ?? DeepSeekImageLimits.DefaultInlineImageOffloadByteQuantum,
+            ImageOffloadCountQuantum: PositiveInt(dict, "imageOffloadCountQuantum") ?? DeepSeekImageLimits.DefaultImageOffloadCountQuantum);
+        var filePolicy = new ProviderFilePolicy(
+            ExpiresAfterSeconds: PositiveInt(dict, "fileExpirySeconds") ?? ProviderFilePolicy.DefaultExpiresAfterSeconds,
+            RefreshMarginSeconds: NonNegativeInt(dict, "fileRefreshMarginSeconds") ?? ProviderFilePolicy.DefaultRefreshMarginSeconds,
+            QuotaCleanupBatch: PositiveInt(dict, "fileQuotaCleanupBatch") ?? ProviderFilePolicy.DefaultQuotaCleanupBatch,
+            UploadConcurrency: PositiveInt(dict, "fileUploadConcurrency") ?? ProviderFilePolicy.DefaultUploadConcurrency,
+            UploadTimeoutMs: PositiveInt(dict, "filesApiTimeoutMs") ?? ProviderFilePolicy.DefaultUploadTimeoutMs,
+            UploadMaxRetries: NonNegativeInt(dict, "fileUploadMaxRetries") ?? ProviderFilePolicy.DefaultUploadMaxRetries,
+            UploadRetryDelayMs: NonNegativeInt(dict, "fileUploadRetryDelayMs") ?? ProviderFilePolicy.DefaultUploadRetryDelayMs);
         return new DeepSeekPluginOptions(
             new RequestDefaults(thinking, effort),
             maxTokens,
             contextWindow,
             idleTimeoutMs,
-            AppIdentity.Default.WithSuffix(suffix));
+            AppIdentity.Default.WithSuffix(suffix),
+            budgets,
+            filePolicy);
     }
+
+    private static int? NonNegativeInt(IReadOnlyDictionary<string, object?>? dict, string key)
+        => dict?.GetValueOrDefault(key) switch
+        {
+            int n when n >= 0 => n,
+            long n when n >= 0 && n <= int.MaxValue => (int)n,
+            _ => null,
+        };
 
     private static int? PositiveInt(IReadOnlyDictionary<string, object?>? dict, string key)
         => dict?.GetValueOrDefault(key) switch
@@ -65,6 +92,11 @@ internal sealed record DeepSeekPluginOptions(
 
 internal sealed class DeepSeekAdapterFactory(string homeRoot, Context ctx, DeepSeekPluginOptions settings) : ILlmAdapterFactory
 {
+    private readonly ProviderFileStore _fileStore = new(
+        string.IsNullOrWhiteSpace(homeRoot)
+            ? ProviderUploadIndex.CreateInMemory()
+            : ProviderUploadIndex.ForFile(Path.Combine(homeRoot, "llm-deepseek", "files-v3.json")));
+
     public IReadOnlyList<LlmWireDefinition> Wires { get; } =
     [
         new("deepseek",
@@ -93,7 +125,9 @@ internal sealed class DeepSeekAdapterFactory(string homeRoot, Context ctx, DeepS
             ResolvedRetryPolicy.Resolve(null, "llm-deepseek"),
             settings.Identity,
             provider.RequestBody,
-            provider.ModelsOnly);
+            provider.ModelsOnly,
+            settings.ImageBudgets,
+            settings.FilePolicy);
         return new DeepSeekAdapter(provider.ProviderId, new DeepSeekAdapterOptions
         {
             Options = () => connection,
@@ -103,6 +137,8 @@ internal sealed class DeepSeekAdapterFactory(string homeRoot, Context ctx, DeepS
             Extensions = extensions,
             LogWarning = message => logger.Warn("%s", message),
             HttpClient = http,
+            FileStore = _fileStore,
+            ResolveAttachmentPath = attachment => ctx.Get<IAttachmentStore>("attachments", false)?.TryResolveReadPath(attachment.AttachmentId),
         });
     }
 

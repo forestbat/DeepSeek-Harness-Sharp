@@ -13,7 +13,7 @@ public class HarnessException : Exception
     }
 }
 
-public sealed class LlmException : HarnessException
+public class LlmException : HarnessException
 {
     public LlmFailure Failure { get; }
 
@@ -44,6 +44,11 @@ public static class LlmFailureCodes
     public const string IncompleteStream = "INCOMPLETE_STREAM";
     public const string ContentRefused = "CONTENT_REFUSED";
     public const string InvalidToolArguments = "INVALID_TOOL_ARGUMENTS";
+    public const string ImageOffloadRequired = "IMAGE_OFFLOAD_REQUIRED";
+    public const string FilesApi = "FILES_API";
+    public const string FilesApiSkipped = "FILES_API_SKIPPED";
+    public const string InvalidRequest = "INVALID_REQUEST";
+    public const string InvalidResponse = "INVALID_RESPONSE";
 }
 
 public static partial class LlmFailureClassifiers

@@ -823,7 +823,8 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
                         meta?.RequestHeader,
                         meta?.RequestContext,
                         meta?.ToolHistory,
-                        meta?.ToolHistoryLastSeq);
+                        meta?.ToolHistoryLastSeq,
+                        meta?.OffloadedImages);
                 }
                 catch (FormatException)
                 {
