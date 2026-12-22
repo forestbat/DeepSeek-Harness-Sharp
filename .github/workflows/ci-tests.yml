@@ -57,11 +57,16 @@ jobs:
         if: inputs.quick-cohort != 'fleet'
         shell: pwsh
         run: |
-          $tools = Join-Path $PWD '.artifacts/csharp-frontends'
-          dotnet tool install dotnet-script --tool-path $tools --allow-roll-forward
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet tool install csharprepl --tool-path $tools --allow-roll-forward
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tools = if ([string]::IsNullOrEmpty($env:RUNNER_TOOL_CACHE)) { Join-Path $PWD '.artifacts/csharp-frontends' } else { Join-Path $env:RUNNER_TOOL_CACHE 'csharp-frontends' }
+          New-Item -ItemType Directory -Force $tools | Out-Null
+          if (-not (Get-ChildItem $tools -Filter 'dotnet-script*' -File -ErrorAction SilentlyContinue)) {
+            dotnet tool install dotnet-script --tool-path $tools --allow-roll-forward
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if (-not (Get-ChildItem $tools -Filter 'csharprepl*' -File -ErrorAction SilentlyContinue)) {
+            dotnet tool install csharprepl --tool-path $tools --allow-roll-forward
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           $tools >> $env:GITHUB_PATH
 
       - name: Check C toolchain (Clang/LLVM and MSVC on Windows)
