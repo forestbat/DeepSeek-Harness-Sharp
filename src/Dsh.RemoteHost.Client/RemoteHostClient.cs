@@ -52,6 +52,7 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
     }
 
     public HostHelloResponse Hello { get; private set; } = new(false, HostProtocol.Version, "", null);
+    public event Action<HostHelloResponse>? CapabilitiesChanged;
     public RemoteAgentClient Agent { get; }
     public RemotePtyClient Pty => _pty;
     public RemoteFilesClient Files { get; }
@@ -178,7 +179,13 @@ public sealed class RemoteHostClient : IAsyncDisposable, IWorkspaceHost, IWorksp
     {
         var info = await _rpc.InfoAsync(cancellationToken).ConfigureAwait(false);
         if (info.Capabilities is { } capabilities)
-            Hello = Hello with { Capabilities = capabilities };
+        {
+            var previous = Hello.Capabilities;
+            var updated = Hello with { Capabilities = capabilities };
+            Hello = updated;
+            if (previous is null || !previous.SequenceEqual(capabilities, StringComparer.Ordinal))
+                CapabilitiesChanged?.Invoke(updated);
+        }
         return info;
     }
 

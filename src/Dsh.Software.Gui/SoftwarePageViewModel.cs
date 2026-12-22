@@ -106,8 +106,10 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
 
     partial void OnSelectedMachineChanged(string? value)
     {
-        if (!_disposed && value is not null)
-            _ = RefreshAsync();
+        if (_disposed || value is null)
+            return;
+        ClearMachineViewState();
+        _ = RefreshAsync();
     }
 
     partial void OnSearchTextChanged(string value) => ApplyFilter();
@@ -514,16 +516,31 @@ public sealed partial class SoftwarePageViewModel : ObservableObject, IDisposabl
         return host.Supports(SoftwareProtocol.Capability);
     }
 
+    private void ClearMachineViewState()
+    {
+        CancelPendingExplain();
+        lock (_logGate)
+            _pendingLogs.Clear();
+        LogLines.Clear();
+        OnPropertyChanged(nameof(LogText));
+        EngineVersion = null;
+        _allItems.Clear();
+        Items.Clear();
+        SelectedItem = null;
+        SelectedExplain = null;
+        ActivePlan = null;
+        RebuildCategories();
+        if (SearchText.Length > 0)
+            SearchText = "";
+        if (OnlyMissing)
+            OnlyMissing = false;
+    }
+
     private void SetUnsupportedHost(string machine)
         => Dispatch(() =>
         {
             IsCapabilityAvailable = false;
-            EngineVersion = null;
-            _allItems.Clear();
-            Items.Clear();
-            SelectedItem = null;
-            SelectedExplain = null;
-            ActivePlan = null;
+            ClearMachineViewState();
             StatusMessage = $"{machine} 未启用软件管理能力（{SoftwareProtocol.Capability}）。";
         });
 

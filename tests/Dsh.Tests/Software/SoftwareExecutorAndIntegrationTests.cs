@@ -11,6 +11,7 @@ using Dsh.Plugins;
 using Dsh.RemoteHost;
 using Dsh.Runtime;
 using Dsh.Safety;
+using Dsh.WebBridge;
 using Dsh.Software;
 using Dsh.Software.Catalog;
 using Dsh.Software.Engine;
@@ -21,6 +22,7 @@ using Dsh.Software.Serialization;
 using Dsh.Software.Storage;
 using Dsh.Software.Tools;
 using Dsh.Subprocess;
+using Dsh.Transport;
 using Dsh.Workspace;
 
 namespace Dsh.Tests;
@@ -334,6 +336,11 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         Assert.True(disabledClient.Supports(SoftwareProtocol.Capability));
         Assert.True(guiVm.IsCapabilityAvailable);
         Assert.NotEmpty(guiVm.Items);
+        var customCategory = guiVm.Categories.First(category =>
+            category != SoftwarePageViewModel.CategoryAll && category != SoftwarePageViewModel.CategoryRecommended);
+        guiVm.SelectedCategory = customCategory;
+        guiVm.SearchText = "ripgrep";
+        guiVm.OnlyMissing = true;
 
         // Disabling at runtime revokes the client's cached capability on refresh and returns the GUI to unsupported state.
         _ = await manager.DisableAsync("@deepseek-ai/dsh-software");
@@ -342,7 +349,86 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         Assert.False(disabledClient.Supports(SoftwareProtocol.Capability));
         Assert.False(guiVm.IsCapabilityAvailable);
         Assert.Empty(guiVm.Items);
+        Assert.Empty(guiVm.LogLines);
+        Assert.Equal(0, guiVm.PendingLogCount);
+        Assert.Equal([SoftwarePageViewModel.CategoryAll, SoftwarePageViewModel.CategoryRecommended], guiVm.Categories);
+        Assert.Equal(SoftwarePageViewModel.CategoryAll, guiVm.SelectedCategory);
+        Assert.Equal("", guiVm.SearchText);
+        Assert.False(guiVm.OnlyMissing);
         await Assert.ThrowsAsync<StreamJsonRpc.RemoteMethodNotFoundException>(() => disabledClient.Software.StatusAsync(cancellationToken: TestContext.Current.CancellationToken));
+    }
+
+    [Fact(Timeout = 180000)]
+    public async Task MachineConnection_AndWebBridge_SyncCapabilitiesOnRuntimePluginToggle()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var host = await HarnessHostFixture.CreateAsync("swb", ct);
+        await using var bridge = WebBridgeServer.Start(new WebBridgeOptions(host.Root, 0));
+        var access = new BridgeAccess(bridge.Port, LocalEndpointToken.Read(WebBridgeEndpoint.PortFile(host.Root))!);
+        await access.WaitForMachinesAsync(states => states.Values.All(state => state == "Connected"), TimeSpan.FromSeconds(10), ct);
+        var cookies = await access.LoginAsync(ct);
+        using var rpcSocket = await access.ConnectWebSocketAsync(cookies, access.Origin, ct);
+        using var viewSocket = await access.ConnectWebSocketAsync(cookies, access.Origin, ct);
+        _ = await WebSocketRpc.ReceiveUntilAsync(viewSocket, message =>
+            HasBridgeViewWithCapability(message, SoftwareProtocol.Capability, expected: true));
+
+        await using var fleet = new FleetClient(
+            [MachineSpec.Local(host.Root, "swm")],
+            new FleetOptions { ClientName = "sw-fleet-cap", AutoReconnect = false });
+        fleet.Start();
+        await fleet.WaitSettledAsync(ct);
+        var machine = Assert.Single(fleet.Machines);
+        Assert.Contains(SoftwareProtocol.Capability, machine.Hello!.Capabilities!);
+        var stateChangedCount = 0;
+        machine.StateChanged += _ => Interlocked.Increment(ref stateChangedCount);
+
+        var initialHello = await WebSocketRpc.RequestAsync(rpcSocket, 1, HostProtocol.MethodHello, null);
+        Assert.Contains(SoftwareProtocol.Capability, CapabilitiesFrom(initialHello));
+
+        var manager = host.Environment.App.Ctx.Get<HarnessPluginManager>("pluginManager")!;
+        _ = await manager.DisableAsync("@deepseek-ai/dsh-software");
+
+        var disabledInfo = await WebSocketRpc.RequestAsync(rpcSocket, 2, HostProtocol.MethodInfo, null);
+        Assert.DoesNotContain(SoftwareProtocol.Capability, CapabilitiesFrom(disabledInfo));
+        var disabledHello = await WebSocketRpc.RequestAsync(rpcSocket, 3, HostProtocol.MethodHello, null);
+        Assert.DoesNotContain(SoftwareProtocol.Capability, CapabilitiesFrom(disabledHello));
+        _ = await WebSocketRpc.ReceiveUntilAsync(viewSocket, message =>
+            HasBridgeViewWithCapability(message, SoftwareProtocol.Capability, expected: false));
+
+        var lease = await ((IWorkspaceMachine)machine).WaitConnectedAsync(ct);
+        _ = await lease.Client.InfoAsync(ct);
+        Assert.True(Volatile.Read(ref stateChangedCount) > 0);
+        Assert.DoesNotContain(SoftwareProtocol.Capability, machine.Hello!.Capabilities!);
+        Assert.DoesNotContain(SoftwareProtocol.Capability, machine.Info!.Capabilities!);
+
+        _ = await manager.EnableAsync("@deepseek-ai/dsh-software");
+        var enabledInfo = await WebSocketRpc.RequestAsync(rpcSocket, 4, HostProtocol.MethodInfo, null);
+        Assert.Contains(SoftwareProtocol.Capability, CapabilitiesFrom(enabledInfo));
+        var enabledHello = await WebSocketRpc.RequestAsync(rpcSocket, 5, HostProtocol.MethodHello, null);
+        Assert.Contains(SoftwareProtocol.Capability, CapabilitiesFrom(enabledHello));
+        _ = await WebSocketRpc.ReceiveUntilAsync(viewSocket, message =>
+            HasBridgeViewWithCapability(message, SoftwareProtocol.Capability, expected: true));
+
+        _ = await lease.Client.InfoAsync(ct);
+        Assert.Contains(SoftwareProtocol.Capability, machine.Hello!.Capabilities!);
+        Assert.Contains(SoftwareProtocol.Capability, machine.Info!.Capabilities!);
+        return;
+
+        static bool HasBridgeViewWithCapability(JsonElement message, string capability, bool expected)
+        {
+            if (!message.TryGetProperty("method", out var method) || method.GetString() != BridgeProtocol.NotificationView)
+                return false;
+            var view = message.GetProperty("params");
+            var helloCaps = CapabilitiesFrom(view.GetProperty("Hello"));
+            var infoCaps = CapabilitiesFrom(view.GetProperty("Info"));
+            return helloCaps.Contains(capability, StringComparer.Ordinal) == expected
+                && infoCaps.Contains(capability, StringComparer.Ordinal) == expected;
+        }
+
+        static List<string> CapabilitiesFrom(JsonElement element)
+            => element.ValueKind == JsonValueKind.Object && element.TryGetProperty("Capabilities", out var caps) && caps.ValueKind == JsonValueKind.Array
+                ? [.. caps.EnumerateArray().Select(item => item.GetString() ?? "")]
+                : [];
     }
 
     [Fact]
@@ -812,14 +898,16 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
             Assert.Contains("-EncodedCommand", winArgv);
         }
 
-        // 2. Single FlushPendingLogs batch exceeding MaxLogLines keeps only trailing MaxLogLines lines.
+        // 2. Single FlushPendingLogs batch exceeding MaxLogLines keeps only trailing MaxLogLines lines,
+        //    and switching to an unsupported machine clears logs and filter/category state.
         var burstHost = new FakeWorkspaceHost();
+        var unsupportedHost = new FakeWorkspaceHost { SoftwareSupported = false };
         var totalLines = SoftwarePageViewModel.MaxLogLines + 250;
         burstHost.SoftwareDomain.BurstLogCount = totalLines;
         Queue<Action> uiQueue = new();
         using var vm = new SoftwarePageViewModel(
-            (_, _) => Task.FromResult<IWorkspaceHost>(burstHost),
-            ["local"],
+            (machine, _) => Task.FromResult<IWorkspaceHost>(machine == "unsupported" ? unsupportedHost : burstHost),
+            ["local", "unsupported"],
             "local",
             autoLoad: false,
             dispatch: uiQueue.Enqueue);
@@ -829,7 +917,12 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
             uiQueue.Dequeue()();
         await refreshTask;
 
-        vm.SelectedItem = vm.Items.First(item => item.Id == "ripgrep");
+        vm.SelectedCategory = "base";
+        vm.SearchText = "rip";
+        vm.OnlyMissing = true;
+        Assert.Contains("base", vm.Categories);
+
+        vm.SelectedItem = Assert.Single(vm.Items, item => item.Id == "ripgrep");
         var installTask = vm.InstallSelectedAsync();
         await installTask;
         Assert.Equal(SoftwarePageViewModel.MaxLogLines, vm.PendingLogCount);
@@ -841,6 +934,20 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
         Assert.Contains($"burst-{totalLines - SoftwarePageViewModel.MaxLogLines + 1}", vm.LogLines[0], StringComparison.Ordinal);
         Assert.Contains($"burst-{totalLines - 1}", vm.LogLines[^2], StringComparison.Ordinal);
         Assert.Contains("ripgrep", vm.LogLines[^1], StringComparison.Ordinal);
+
+        vm.SelectedMachine = "unsupported";
+        while (uiQueue.Count > 0)
+            uiQueue.Dequeue()();
+        await vm.RefreshAsync();
+        while (uiQueue.Count > 0)
+            uiQueue.Dequeue()();
+        Assert.False(vm.IsCapabilityAvailable);
+        Assert.Empty(vm.LogLines);
+        Assert.Equal(0, vm.PendingLogCount);
+        Assert.Equal([SoftwarePageViewModel.CategoryAll, SoftwarePageViewModel.CategoryRecommended], vm.Categories);
+        Assert.Equal(SoftwarePageViewModel.CategoryAll, vm.SelectedCategory);
+        Assert.Equal("", vm.SearchText);
+        Assert.False(vm.OnlyMissing);
     }
 
     private sealed class CountingScriptedRunner : ISoftwareCommandRunner
@@ -902,8 +1009,9 @@ public sealed class SoftwareExecutorAndIntegrationTests : IDisposable
 
     private sealed class FakeWorkspaceHost : IWorkspaceHost
     {
-        public HostHelloResponse Hello => new(true, HostProtocol.Version, HostProtocol.ReleaseVersion, null, [SoftwareProtocol.Capability]);
-        public bool Supports(string capability) => capability == SoftwareProtocol.Capability;
+        public bool SoftwareSupported { get; set; } = true;
+        public HostHelloResponse Hello => new(true, HostProtocol.Version, HostProtocol.ReleaseVersion, null, SoftwareSupported ? [SoftwareProtocol.Capability] : []);
+        public bool Supports(string capability) => SoftwareSupported && capability == SoftwareProtocol.Capability;
         public Task<long> PingAsync(CancellationToken cancellationToken = default) => Task.FromResult(1L);
         public Task<HostInfo> InfoAsync(CancellationToken cancellationToken = default) => Task.FromResult(new HostInfo(HostProtocol.Version, HostProtocol.ReleaseVersion, "linux", "/tmp"));
         public Task<bool> ShutdownAsync(CancellationToken cancellationToken = default) => Task.FromResult(false);

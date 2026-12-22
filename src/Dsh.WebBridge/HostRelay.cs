@@ -218,6 +218,10 @@ internal sealed class HostRelay(WebSocket socket, MachineConnection machine, Fun
         var lease = ConnectedLease();
         if (request.Method == HostProtocol.MethodHello)
             return JsonSerializer.SerializeToElement(lease.Client.Hello, HostProtocolJsonContext.Default.HostHelloResponse);
+        if (request.Method == HostProtocol.MethodInfo)
+            return JsonSerializer.SerializeToElement(
+                await lease.Client.InfoAsync(_lifetime.Token).ConfigureAwait(false),
+                HostProtocolJsonContext.Default.HostInfo);
         return await lease.Client.ForwardAsync(request.Method!, parameters, _lifetime.Token).ConfigureAwait(false);
     }
 
