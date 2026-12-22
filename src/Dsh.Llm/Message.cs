@@ -142,6 +142,7 @@ public sealed class MessageSourceJsonConverter : JsonConverter<MessageSource>
 public enum MessageRole
 {
     [JsonStringEnumMemberName("system")] System,
+    [JsonStringEnumMemberName("developer")] Developer,
     [JsonStringEnumMemberName("user")] User,
     [JsonStringEnumMemberName("assistant")] Assistant,
 }
@@ -203,6 +204,8 @@ public static class MessageText
             ReasoningBlock reasoning => $"[reasoning] {reasoning.Text}",
             ToolCallBlock call => $"[tool: {call.Name}] {call.Arguments}",
             ToolResultBlock result => Flatten(result.Content),
+            ToolAdditionBlock addition => $"[tool added: {addition.ToolName}]",
+            ToolRemovalBlock removal => $"[tool removed: {removal.ToolName}]",
             ImageBlock image => $"[图片: {ImageName(image.Attachment)}]",
             _ => $"[{block.Type}]",
         }));
@@ -229,6 +232,9 @@ public static class MessageFactory
 
     public static Message CreateSystemMessage(IReadOnlyList<ContentBlock> content, MessageSource source)
         => new() { Id = NewId(), Role = MessageRole.System, Content = content, Source = source };
+
+    public static Message CreateDeveloperMessage(IReadOnlyList<ContentBlock> content, MessageSource? source = null)
+        => new() { Id = NewId(), Role = MessageRole.Developer, Content = content, Source = source ?? new PluginMessageSource("developer") };
 
     public static AssistantMessage CreateAssistantMessage(IReadOnlyList<ContentBlock> content, string provider, string model, JsonElement? replayState = null)
         => new() { Id = NewId(), Content = content, ModelSource = new ModelMessageSource(provider, model, replayState) };

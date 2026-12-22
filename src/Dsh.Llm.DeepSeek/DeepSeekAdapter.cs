@@ -106,8 +106,16 @@ public sealed class DeepSeekAdapter : LlmAdapter
                 $"catalog model \"{model}\" systemPromptUpdate must be \"{SystemPromptUpdateModes.InHistory}\" when present",
                 "INVALID_MODEL_INFO"));
         }
+        if (configured?.ToolUpdate is { } toolUpdate
+            && toolUpdate is not (ToolUpdateModes.AdditionOnly or ToolUpdateModes.InHistory))
+        {
+            throw new LlmException(new LlmFailure(
+                $"catalog model \"{model}\" toolUpdate must be \"{ToolUpdateModes.AdditionOnly}\" or \"{ToolUpdateModes.InHistory}\" when present",
+                "INVALID_MODEL_INFO"));
+        }
         var listed = connection.Listing.Find(model);
         var promptUpdate = ResolveSystemPromptUpdate(configured, listed);
+        var resolvedToolUpdate = ResolveToolUpdate(configured, listed, model);
         return new LlmResolvedModelInfo(
             ProviderInfo.Id,
             model,
@@ -117,7 +125,8 @@ public sealed class DeepSeekAdapter : LlmAdapter
             listed?.ContextWindow ?? configured?.ContextWindow ?? connection.DefaultContextWindow,
             listed?.MaxOutputTokens ?? configured?.MaxOutputTokens ?? connection.MaxTokens,
             ReasoningOf(listed) ?? _modelsDev.ReasoningFor(model) ?? DefaultReasoning(connection),
-            promptUpdate);
+            promptUpdate,
+            resolvedToolUpdate);
     }
 
     private static string NameOf(DeepSeekConnectionOptions connection, string model)
@@ -137,6 +146,15 @@ public sealed class DeepSeekAdapter : LlmAdapter
         if (listed?.SystemPromptUpdate is { Length: > 0 } declared)
             return declared == SystemPromptUpdateModes.InHistory ? SystemPromptUpdateModes.InHistory : null;
         return null;
+    }
+
+    private static string? ResolveToolUpdate(ProviderModelSpec? configured, DeepSeekListedModel? listed, string model)
+    {
+        if (configured?.ToolUpdate is not null)
+            return configured.ToolUpdate;
+        if (listed?.ToolUpdate is ToolUpdateModes.AdditionOnly or ToolUpdateModes.InHistory)
+            return listed.ToolUpdate;
+        return string.Equals(model, "deepseek-flash", StringComparison.Ordinal) ? ToolUpdateModes.AdditionOnly : null;
     }
 
     private static LlmModelReasoningInfo? ReasoningOf(DeepSeekListedModel? listed)
@@ -298,6 +316,8 @@ public sealed class DeepSeekAdapter : LlmAdapter
             foreach (var (name, value) in extraHeaders)
                 request.Headers.TryAddWithoutValidation(name, value);
         }
+        if (ContainsToolChanges(body))
+            AddBetaHeader(request, MessagesApi.ToolChangesBeta);
         var content = new ReadOnlyMemoryContent(payload);
         content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
         request.Content = content;
@@ -438,6 +458,26 @@ public sealed class DeepSeekAdapter : LlmAdapter
             writer.WriteEndObject();
         }
         return buffer.WrittenMemory;
+    }
+
+    private static bool ContainsToolChanges(WireRequest body)
+        => body.Messages.Any(static message => message.Content.Any(static block =>
+            block?["type"]?.GetValue<string>() is "tool_addition" or "tool_removal"));
+
+    private static void AddBetaHeader(HttpRequestMessage request, string beta)
+    {
+        if (request.Headers.TryGetValues("anthropic-beta", out var existing))
+        {
+            var values = existing
+                .SelectMany(item => item.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                .ToList();
+            if (!values.Contains(beta, StringComparer.Ordinal))
+                values.Add(beta);
+            request.Headers.Remove("anthropic-beta");
+            request.Headers.TryAddWithoutValidation("anthropic-beta", string.Join(',', values));
+            return;
+        }
+        request.Headers.TryAddWithoutValidation("anthropic-beta", beta);
     }
 
     private LlmFailure BuildHttpFailure(HttpResponseMessage response, string rawResponse, LlmCredential credential)

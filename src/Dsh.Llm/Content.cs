@@ -9,6 +9,8 @@ public static class ContentBlockTypes
     public const string Text = "text";
     public const string Image = "image";
     public const string ToolResult = "tool-result";
+    public const string ToolAddition = "tool-addition";
+    public const string ToolRemoval = "tool-removal";
 }
 
 [JsonConverter(typeof(ContentBlockJsonConverter))]
@@ -48,6 +50,16 @@ public sealed record ToolResultBlock(ToolCallId ToolCallId, IReadOnlyList<Conten
     public override string Type => ContentBlockTypes.ToolResult;
 }
 
+public sealed record ToolAdditionBlock(string ToolName) : ContentBlock
+{
+    public override string Type => ContentBlockTypes.ToolAddition;
+}
+
+public sealed record ToolRemovalBlock(string ToolName) : ContentBlock
+{
+    public override string Type => ContentBlockTypes.ToolRemoval;
+}
+
 public sealed record UnknownContentBlock(string RawType, JsonElement Raw) : ContentBlock
 {
     public override string Type => RawType;
@@ -85,8 +97,20 @@ public sealed class ContentBlockJsonConverter : JsonConverter<ContentBlock>
                 ToolCallId.Create(root.GetProperty("toolCallId").GetString() ?? throw new JsonException("tool-result missing toolCallId")),
                 DshJson.Deserialize<IReadOnlyList<ContentBlock>>(root.GetProperty("content")) ?? [],
                 root.TryGetProperty("isError", out var isError) ? isError.GetBoolean() : null),
+            ContentBlockTypes.ToolAddition => new ToolAdditionBlock(
+                RequiredToolName(root, "tool-addition")),
+            ContentBlockTypes.ToolRemoval => new ToolRemovalBlock(
+                RequiredToolName(root, "tool-removal")),
             _ => new UnknownContentBlock(type, root.Clone()),
         };
+    }
+
+    private static string RequiredToolName(JsonElement root, string blockType)
+    {
+        if (!root.TryGetProperty("toolName", out var prop) || prop.ValueKind != JsonValueKind.String)
+            throw new JsonException($"{blockType} missing toolName");
+        var toolName = prop.GetString() ?? "";
+        return toolName.Length > 0 ? toolName : throw new JsonException($"{blockType} requires a non-empty toolName");
     }
 
     public override void Write(Utf8JsonWriter writer, ContentBlock value, JsonSerializerOptions options)
@@ -125,6 +149,12 @@ public sealed class ContentBlockJsonConverter : JsonConverter<ContentBlock>
                 DshJson.Serialize(writer, result.Content);
                 if (result.IsError is { } isError)
                     writer.WriteBoolean("isError", isError);
+                break;
+            case ToolAdditionBlock addition:
+                writer.WriteString("toolName", addition.ToolName);
+                break;
+            case ToolRemovalBlock removal:
+                writer.WriteString("toolName", removal.ToolName);
                 break;
         }
         writer.WriteEndObject();

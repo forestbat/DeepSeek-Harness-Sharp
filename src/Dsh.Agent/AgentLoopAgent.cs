@@ -896,19 +896,6 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
         CancellationToken signal)
     {
         var session = Session;
-        // 修补之前的派生消息序列: 统计里的 dropped 要和表面节点表对上, 所以先留住这一份。
-        var derived = boundaryMessages;
-        boundaryMessages = EnvironmentDetails.Append(session, MergeRuntimeContext(boundaryMessages));
-        // 请求投影的配对不变量: 历史缺一段时(停写的尾巴、取不回的页、回退/压缩切在配对中间)不能让
-        // "assistant 带 tool_calls 却没有 tool 消息"原样发给供应商 —— 那是 INVALID_REQUEST。
-        var pairing = ToolCallPairing.Repair(boundaryMessages);
-        if (pairing.Patched > 0 || pairing.Dropped > 0)
-        {
-            Ctx.LoggerFor(LogName).Warn(
-                $"request tool pairing repaired: agent={Id} patched={pairing.Patched} dropped={pairing.Dropped} "
-                + "(会话日志未改动, 只改这一次请求)");
-            boundaryMessages = pairing.Messages;
-        }
         var persistedHeader = session.RequestHeader();
         var persistedConfig = persistedHeader?.Config;
         var provider = Options.Provider ?? "";
@@ -957,31 +944,81 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
             tools.Count > 0 ? tools : null));
         var baseline = session.RequestHeader();
         var startsSeries = startsRequestSeries || _requestSurfaceGeneration != surfaceGeneration;
+        long? headerSeq = null;
         if (!_requestHeaderLogged)
         {
-            session.Append(new RequestHeaderPayload(header, baseline is null ? RequestHeaderReasons.Initial : RequestHeaderReasons.Resume));
+            headerSeq = session.Append(new RequestHeaderPayload(
+                header,
+                baseline is null ? RequestHeaderReasons.Initial : RequestHeaderReasons.Resume,
+                startsSeries)).Seq;
             _requestHeaderLogged = true;
         }
         else if (baseline is null || !RequestHeader.Equals(baseline, header))
         {
-            session.Append(new RequestHeaderPayload(header, RequestHeaderReasons.Change, startsSeries));
+            headerSeq = session.Append(new RequestHeaderPayload(header, RequestHeaderReasons.Change, startsSeries)).Seq;
         }
         else if (startsSeries)
         {
             session.Append(new RequestHeaderPayload(header, RequestHeaderReasons.Series));
         }
+
+        if (baseline is not null && headerSeq is { } committedHeaderSeq)
+        {
+            var previousTools = baseline.Tools ?? [];
+            var previousNames = previousTools.Select(tool => tool.Name).ToHashSet(StringComparer.Ordinal);
+            var currentNames = tools.Select(tool => tool.Name).ToHashSet(StringComparer.Ordinal);
+            var deltaBlocks = new List<ContentBlock>();
+            foreach (var tool in tools)
+            {
+                if (!previousNames.Contains(tool.Name))
+                    deltaBlocks.Add(new ToolAdditionBlock(tool.Name));
+            }
+            foreach (var tool in previousTools)
+            {
+                if (!currentNames.Contains(tool.Name))
+                    deltaBlocks.Add(new ToolRemovalBlock(tool.Name));
+            }
+            if (deltaBlocks.Count > 0)
+            {
+                var hasAdditions = deltaBlocks.Any(static block => block is ToolAdditionBlock);
+                session.Append(
+                    new DeveloperMessagePayload(
+                        phase.Turn,
+                        phase.Step,
+                        MessageFactory.CreateDeveloperMessage(deltaBlocks, new PluginMessageSource("tool-registry")),
+                        hasAdditions ? committedHeaderSeq : null),
+                    new SurfaceOp.Append());
+                boundaryMessages = session.DeriveMessages();
+            }
+        }
         _requestSurfaceGeneration = surfaceGeneration;
+
+        // 修补之前的派生消息序列: 统计里的 dropped 要和表面节点表对上, 所以先留住这一份。
+        var derived = boundaryMessages;
+        boundaryMessages = EnvironmentDetails.Append(session, MergeRuntimeContext(boundaryMessages));
+        // 请求投影的配对不变量: 历史缺一段时(停写的尾巴、取不回的页、回退/压缩切在配对中间)不能让
+        // "assistant 带 tool_calls 却没有 tool 消息"原样发给供应商 —— 那是 INVALID_REQUEST。
+        var pairing = ToolCallPairing.Repair(boundaryMessages);
+        if (pairing.Patched > 0 || pairing.Dropped > 0)
+        {
+            Ctx.LoggerFor(LogName).Warn(
+                $"request tool pairing repaired: agent={Id} patched={pairing.Patched} dropped={pairing.Dropped} "
+                + "(会话日志未改动, 只改这一次请求)");
+            boundaryMessages = pairing.Messages;
+        }
 
         var requestContext = new RequestContextPayload(
             config.Provider,
             config.Model,
             preparedCall?.ContextWindow,
-            preparedCall?.SystemPromptUpdate);
+            preparedCall?.SystemPromptUpdate,
+            preparedCall?.ToolUpdate);
         var previousContext = session.RequestContext();
         if (previousContext?.Provider != requestContext.Provider
             || previousContext.Model != requestContext.Model
             || previousContext.ContextWindow != requestContext.ContextWindow
-            || previousContext.SystemPromptUpdate != requestContext.SystemPromptUpdate)
+            || previousContext.SystemPromptUpdate != requestContext.SystemPromptUpdate
+            || previousContext.ToolUpdate != requestContext.ToolUpdate)
         {
             session.Append(requestContext);
         }
@@ -997,6 +1034,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
             ReasoningEffort = config.ReasoningEffort,
             Messages = boundaryMessages,
             Tools = header.Tools,
+            ToolHistory = session.ToolHistory(),
             Temperature = config.Temperature,
             MaxTokens = config.MaxTokens,
             Stop = config.Stop,

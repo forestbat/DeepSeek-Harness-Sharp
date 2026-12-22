@@ -46,6 +46,8 @@ public sealed class Session
     private EpochHeader? _headerFold;
     private RequestContextPayload? _contextFold;
     private string? _workingDirectoryFold;
+    private readonly ToolHistoryFold _toolHistoryFold = new();
+    private bool _toolHistorySynced = true;
     private List<Message> _derived = [];
     private int _derivedNodes;
     private int _derivedGeneration;
@@ -120,6 +122,7 @@ public sealed class Session
         // 带上它们就不必为了取值把整份前缀扫一遍。尾窗里若另有更新的同类事件, 下面的 Commit 会覆盖。
         _headerFold = adoptedSurface?.RequestHeader;
         _contextFold = adoptedSurface?.RequestContext;
+        _toolHistorySynced = _residentFrom == 0;
         if (window is { } loaded)
         {
             _pages = loaded.ReadPage is null ? null : new BlockCache(loaded.ReadPage);
@@ -502,6 +505,8 @@ public sealed class Session
         _headerFold = null;
         _contextFold = null;
         _workingDirectoryFold = null;
+        _toolHistoryFold.Reset();
+        _toolHistorySynced = _residentFrom == 0;
         _reverted.Clear();
         for (var index = 0; index < _count; index += 1)
             FoldAggregates(_buffer[index]);
@@ -677,6 +682,28 @@ public sealed class Session
 
     public RequestContextPayload? RequestContext() => Volatile.Read(ref _contextFold);
 
+    public ToolHistory ToolHistory()
+    {
+        lock (_writeGate)
+        {
+            if (!_toolHistorySynced)
+                RebuildToolHistoryLocked();
+            return _toolHistoryFold.Snapshot();
+        }
+    }
+
+    private void RebuildToolHistoryLocked()
+    {
+        _toolHistoryFold.Reset();
+        var snapshot = Volatile.Read(ref _snapshot);
+        for (var seq = 0L; seq < TotalCount; seq += 1)
+        {
+            if (snapshot.EventAt(seq) is { Type: SessionEventTypes.RequestHeader or SessionEventTypes.DeveloperMessage } sessionEvent)
+                _toolHistoryFold.Apply(sessionEvent);
+        }
+        _toolHistorySynced = true;
+    }
+
     public IReadOnlyList<Message> DeriveMessages()
     {
         var nodes = _surfaceManager.Nodes;
@@ -722,7 +749,15 @@ public sealed class Session
         {
             case SessionEventTypes.RequestHeader:
                 if (sessionEvent.Data is RequestHeaderPayload header)
+                {
                     Volatile.Write(ref _headerFold, Core.RequestHeader.Canonicalize(header.Header));
+                    if (_toolHistorySynced)
+                        _toolHistoryFold.Apply(sessionEvent);
+                }
+                break;
+            case SessionEventTypes.DeveloperMessage:
+                if (_toolHistorySynced)
+                    _toolHistoryFold.Apply(sessionEvent);
                 break;
             case SessionEventTypes.RequestContext:
                 if (sessionEvent.Data is RequestContextPayload context)

@@ -18,6 +18,7 @@ public sealed class MessageJsonConverter : JsonConverter<Message>
         var role = roleText switch
         {
             "system" => MessageRole.System,
+            "developer" => MessageRole.Developer,
             "user" => MessageRole.User,
             "assistant" => MessageRole.Assistant,
             _ => throw new JsonException($"unknown message role \"{roleText}\""),
@@ -42,6 +43,7 @@ public sealed class MessageJsonConverter : JsonConverter<Message>
         writer.WriteString("role", value.Role switch
         {
             MessageRole.System => "system",
+            MessageRole.Developer => "developer",
             MessageRole.User => "user",
             MessageRole.Assistant => "assistant",
             _ => throw new JsonException($"unknown message role {value.Role}"),

@@ -279,6 +279,7 @@ public static class SessionEventCodec
         Register<SafetyDecisionAuditPayload>(SafetyDecisionAuditPayload.EventType, ignorable: true);
         Register<RequestHeaderPayload>(SessionEventTypes.RequestHeader);
         Register<SystemMessagePayload>(SessionEventTypes.SystemMessage);
+        Register<DeveloperMessagePayload>(SessionEventTypes.DeveloperMessage);
         Register<RequestContextPayload>(SessionEventTypes.RequestContext);
         Register<SessionEndSeedPayload>(SessionEventTypes.SessionEndSeed);
         // 回退不进 ignorable: 旧版本跳过它就会把已经回退的内容继续当上下文发给模型。
