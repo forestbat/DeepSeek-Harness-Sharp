@@ -24,6 +24,9 @@ public sealed class PiAiCatalog : ILlmProviderPresetCatalog
     public const string XiaomiTokenPlanSgpId = "xiaomi-token-plan-sgp";
     public const string XiaomiTokenPlanAmsId = "xiaomi-token-plan-ams";
     public const string OpenCodeGoId = "opencode-go";
+    public const string GoogleAiUltraId = "google-ai-ultra";
+    public const string GoogleAntigravityId = "google-antigravity";
+    public const string GoogleGeminiCliId = "google-gemini-cli";
 
     private static readonly IReadOnlyList<ProviderModelSpec> QwenTokenPlanModels =
     [
@@ -264,6 +267,42 @@ public sealed class PiAiCatalog : ILlmProviderPresetCatalog
                 Model("deepseek-v4-pro", "DeepSeek V4 Pro"),
                 Model("deepseek-v4.1-flash", "DeepSeek V4.1 Flash"),
                 Model("glm-5.4", "GLM 5.4"),
+            ]),
+        new(
+            GoogleAiUltraId,
+            "Google AI Ultra",
+            ProviderTypes.PiAi,
+            PiAiGoogleInteractionsAdapter.DefaultBaseUrl,
+            "GOOGLE_AI_ULTRA_TOKEN",
+            [
+                Model("gemini-4-neon", "Gemini 4 Neon"),
+                Model("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+                Model("gemini-4-carbon", "Gemini 4 Carbon"),
+                Model("gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite"),
+            ]),
+        new(
+            GoogleAntigravityId,
+            "Google Antigravity",
+            ProviderTypes.PiAi,
+            GoogleCloudCodeAssistOAuthProvider.AntigravitySandboxEndpoint,
+            "GOOGLE_ANTIGRAVITY_TOKEN",
+            [
+                Model("gemini-3.1-pro", "Gemini 3.1 Pro"),
+                Model("gemini-3-flash", "Gemini 3 Flash"),
+                Model("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+                Model("claude-opus-4-6", "Claude Opus 4.6"),
+            ]),
+        new(
+            GoogleGeminiCliId,
+            "Google Gemini CLI",
+            ProviderTypes.PiAi,
+            GoogleCloudCodeAssistOAuthProvider.DefaultLoadEndpoint,
+            "GOOGLE_GEMINI_CLI_TOKEN",
+            [
+                Model("gemini-3.1-pro-preview", "Gemini 3.1 Pro Preview"),
+                Model("gemini-3-flash-preview", "Gemini 3 Flash Preview"),
+                Model("gemini-2.5-pro", "Gemini 2.5 Pro"),
+                Model("gemini-2.5-flash", "Gemini 2.5 Flash"),
             ]),
     ];
 

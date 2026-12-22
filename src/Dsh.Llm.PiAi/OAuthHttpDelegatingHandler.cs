@@ -13,7 +13,8 @@ public sealed class OAuthHttpDelegatingHandler(
     HttpMessageHandler innerHandler,
     string? defaultBaseUrl = null,
     Action<HttpRequestMessage, OAuthAccountSlot>? configureRequest = null,
-    TimeProvider? timeProvider = null) : DelegatingHandler(innerHandler)
+    TimeProvider? timeProvider = null,
+    Func<byte[], OAuthAccountSlot, byte[]?>? rewriteBody = null) : DelegatingHandler(innerHandler)
 {
     private const int MaxAccountRotations = 8;
 
@@ -129,7 +130,8 @@ public sealed class OAuthHttpDelegatingHandler(
         }
         if (buffered is not null)
         {
-            var content = new ByteArrayContent(buffered.Bytes);
+            var bodyBytes = rewriteBody?.Invoke(buffered.Bytes, slot) ?? buffered.Bytes;
+            var content = new ByteArrayContent(bodyBytes);
             foreach (var header in buffered.Headers)
                 content.Headers.TryAddWithoutValidation(header.Key, header.Value);
             clone.Content = content;
