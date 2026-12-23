@@ -104,6 +104,69 @@ public sealed class SessionUnreadStateTests : IDisposable
             () => chat.DrainUi());
     }
 
+    [Fact]
+    public async Task LocalTuiSessions_PersistsReadStateAcrossRestart_AndUpdatesLastActivityAt()
+    {
+        var home = HarnessHome.Resolve(_homeDir);
+        var ctx = new Context();
+        _ = new SessionStore(ctx);
+        var agents = new AgentRegistry(ctx);
+        _ = new AgentLoop(ctx);
+        var agent = await CreateAgentAsync(agents);
+        var createdAt = agent.Session.Header.CreatedAt;
+
+        var local1 = new LocalTuiSessions(null, agents, ctx, home);
+        local1.RecordLocalCompletion(agent.Id.Value, failed: true);
+        var afterCompletion = Assert.Single(await local1.ListSummariesAsync(Ct), s => s.SessionId == agent.Id.Value);
+        Assert.Equal(1, afterCompletion.CompletedTurn);
+        Assert.True(afterCompletion.LastCompletionFailed);
+        Assert.True(afterCompletion.LastActivityAt >= createdAt);
+        await local1.SetSessionReadStateAsync(agent.Id.Value, acknowledgeThroughTurn: null, manualUnread: true, Ct);
+
+        var local2 = new LocalTuiSessions(null, agents, ctx, home);
+        var restored = Assert.Single(await local2.ListSummariesAsync(Ct), s => s.SessionId == agent.Id.Value);
+        Assert.Equal(1, restored.CompletedTurn);
+        Assert.True(restored.LastCompletionFailed);
+        Assert.True(restored.ManualUnread);
+    }
+
+    [Fact]
+    public void TurnEndReason_IsFailureOutcome_MatchesSharedSemantics()
+    {
+        Assert.False(new TurnEndReason.Completed().IsFailureOutcome());
+        Assert.False(new TurnEndReason.MaxTokens().IsFailureOutcome());
+        Assert.False(new TurnEndReason.Interrupted().IsFailureOutcome());
+        Assert.False(new TurnEndReason.Aborted(new AgentCancelCause.User()).IsFailureOutcome());
+        Assert.True(new TurnEndReason.Blocked().IsFailureOutcome());
+        Assert.True(new TurnEndReason.Error(new LlmFailure("boom", "SERVER", 500)).IsFailureOutcome());
+        Assert.True(new TurnEndReason.Aborted(new AgentCancelCause.Hook("denied")).IsFailureOutcome());
+    }
+
+    [Fact(Timeout = 10000)]
+    public async Task RemoteTuiSessions_AppliesIncrementalPushAndUpdatesSummaryCache()
+    {
+        var token = TestContext.Current.CancellationToken;
+        await using var host = await HarnessHostFixture.CreateAsync("rtuiinc", token);
+        var client = await host.ConnectAsync("tui-inc", token);
+        var created = await client.CreateSessionAsync(host.Environment.App.Home.Root, token);
+        var sessions = new RemoteTuiSessions(client, new Context());
+        var changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        sessions.SummariesChanged += () => changed.TrySetResult();
+        await changed.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+
+        var updatedSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnChanged() => updatedSignal.TrySetResult();
+        sessions.SummariesChanged += OnChanged;
+        var agent = RemoteHostMultiClientTests.Agent(host, created.Id);
+        agent.Session.Append(new TurnEndPayload(1, new TurnEndReason.Blocked()));
+        await updatedSignal.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+
+        var cached = await sessions.ListSummariesAsync(token);
+        var summary = Assert.Single(cached, s => s.SessionId == created.Id);
+        Assert.Equal(1, summary.CompletedTurn);
+        Assert.True(summary.LastCompletionFailed);
+    }
+
     private static async Task<RemoteSessionSummary> WaitForSummaryAsync(
         HarnessHostFixture host,
         string sessionId,

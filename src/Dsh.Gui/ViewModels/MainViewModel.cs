@@ -119,10 +119,18 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private string? _editingQueuedMessageId;
     private string _editingQueuedDraft = "";
     private bool _suppressQueueReclaim;
-    private readonly Dictionary<string, IReadOnlyList<AskUserQuestionDraft>> _askUserDrafts = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Dictionary<string, AskUserQuestionDraft>> _askUserDrafts = new(StringComparer.Ordinal);
     private readonly Dictionary<string, (string Machine, string SessionId)> _pendingDialogSessions = new(StringComparer.Ordinal);
     private readonly HashSet<string> _submittedDecisionRequestIds = new(StringComparer.Ordinal);
     private readonly Dictionary<(string Machine, string SessionId), int> _lastAutoAckedTurn = [];
+    private readonly Dictionary<SessionId, SessionNodeViewModel> _sessionNodes = [];
+    private readonly Dictionary<string, WorkspaceGroupViewModel> _workspaceGroups = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, WorkspaceNodeViewModel> _fileTreeNodes = new(StringComparer.OrdinalIgnoreCase);
+    private IReadOnlyList<string> _recentWorkspacePaths = [];
+    private SessionNodeViewModel? _previousSelected;
+    private CancellationTokenSource? _focusAckCancellation;
+    private (string Machine, string SessionId, int? Turn, bool? ManualUnread)? _focusAckInFlight;
+    private (string Machine, string SessionId)? _lastFocusedTarget;
 
     /** 忙碌位是否由上下文整理置上: 自动压缩在回合内, 结束后不能替回合清掉 IsBusy。 */
     private bool _compactionBusy;
@@ -230,16 +238,14 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             ChatPageContext,
             () => LocalModelProfile.For(Home, Composer.ModelLabel, Composer.SelectedReasoningEffort, ModelMetadata, AccountToken),
             IsSessionFocused);
-        workspace.Dashboard.SessionReadStateChanged += RefreshSessions;
+        workspace.Dashboard.SessionReadStateChanged += OnDashboardSessionReadStateChanged;
         workspace.PropertyChanged += (_, args) =>
         {
             if (args.PropertyName == nameof(WorkspaceViewModel.ActiveSession)
                 && Page == AppPage.FleetSession
                 && workspace.ActiveSession is { } active)
             {
-                _ = SetFocusedReadStateAsync(active.Machine, active.SessionId, int.MaxValue, manualUnread: false);
-                RefreshSessions();
-                workspace.Dashboard.Refresh();
+                HandleFocusChanged(clearManualUnread: true);
             }
         };
         workspace.NavigationRequested += destination => Page = destination switch
@@ -493,12 +499,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             Preferences.DeactivateNetwork();
         if (value is not (AppPage.Settings or AppPage.WorkspacePage))
             Workspace.Machines.DeactivateNetwork();
-        if (value == AppPage.Chat)
-            _ = SetFocusedReadStateAsync(_chat.Machine, _chat.Id.Value, int.MaxValue, manualUnread: false);
-        else if (value == AppPage.FleetSession && Workspace.ActiveSession is { } active)
-            _ = SetFocusedReadStateAsync(active.Machine, active.SessionId, int.MaxValue, manualUnread: false);
-        RefreshSessions();
-        Workspace.Dashboard.Refresh();
+        if (value == AppPage.Chat || (value == AppPage.FleetSession && Workspace.ActiveSession is not null))
+            HandleFocusChanged(clearManualUnread: true);
+        else
+            UpdateFocusIndicators();
         OnPropertyChanged(nameof(IsLazyPage));
     }
 
@@ -584,8 +588,11 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     partial void OnSelectedSessionChanged(SessionNodeViewModel? value)
     {
-        foreach (var node in AllSessions())
-            node.IsSelected = ReferenceEquals(node, value);
+        if (_previousSelected is not null && !ReferenceEquals(_previousSelected, value))
+            _previousSelected.IsSelected = false;
+        if (value is not null)
+            value.IsSelected = true;
+        _previousSelected = value;
         if (value is null || _disposed)
             return;
         if (value.SessionId == _chat.Id)
@@ -596,32 +603,45 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     [RelayCommand]
     private void RefreshSessions()
     {
-        foreach (var node in AllSessions().ToList())
-            node.IsSelected = false;
-        Workspaces.Clear();
-        FileSystemNodes.Clear();
         // 目录只取一次: 过滤后用于侧栏分组, 全量用于最近工作区。
-        var catalog = _catalog.Load(isFocused: IsLocalSessionFocused);
+        var catalog = _catalog.Load(isFocused: IsLocalSessionFocused, existing: _sessionNodes);
+        SyncSessionNodeCache(catalog);
         var nodes = FilteredCatalog(catalog);
-        foreach (var group in GroupByWorkspace(nodes))
-            Workspaces.Add(group);
-        foreach (var node in BuildFileTree(nodes))
-            FileSystemNodes.Add(node);
+        CollectionSync.Sync(Workspaces, GroupByWorkspace(nodes));
+        CollectionSync.Sync(FileSystemNodes, BuildFileTree(nodes));
         SelectedSession = FindSession(_chat.Id);
         // 全量目录已在上方取到, 这里不再第二次扫描。
         RebuildRecentWorkspaces(catalog);
         UpdateCurrentWorkspace();
     }
 
+    private void SyncSessionNodeCache(IReadOnlyList<SessionNodeViewModel> catalog)
+    {
+        if (_sessionNodes.Count > 0)
+        {
+            var present = new HashSet<SessionId>(catalog.Count);
+            foreach (var node in catalog)
+                present.Add(node.SessionId);
+            foreach (var stale in _sessionNodes.Keys.Where(id => !present.Contains(id)).ToList())
+                _sessionNodes.Remove(stale);
+        }
+        foreach (var node in catalog)
+            _sessionNodes[node.SessionId] = node;
+    }
+
     /** 最近工作区 = 已有会话的 distinct 完整路径, 按最近创建倒序; 选中只改默认目录。 */
     private void RebuildRecentWorkspaces(IReadOnlyList<SessionNodeViewModel> catalog)
     {
-        RecentWorkspaces.Clear();
         var paths = catalog
             .Where(node => node.WorkspacePath != SessionCatalog.UnspecifiedWorkspace)
             .GroupBy(node => node.WorkspacePath, StringComparer.Ordinal)
             .OrderByDescending(group => group.Max(node => node.CreatedAt))
-            .Select(group => group.Key);
+            .Select(group => group.Key)
+            .ToList();
+        if (paths.Count == _recentWorkspacePaths.Count && paths.SequenceEqual(_recentWorkspacePaths, StringComparer.Ordinal))
+            return;
+        _recentWorkspacePaths = paths;
+        RecentWorkspaces.Clear();
         foreach (var path in paths)
         {
             var captured = path;
@@ -867,10 +887,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             await _chat.SendAsync(ExpandMentions(text), images);
             Attachments.Clear();
             HasAttachments = false;
-            var currentSummary = _chat.Fleet.Find(_chat.Machine)?.Sessions
-                .FirstOrDefault(item => string.Equals(item.SessionId, _chat.Id.Value, StringComparison.Ordinal));
-            if (currentSummary?.IsUnread(isFocusedSession: true) == true)
-                _ = SetFocusedReadStateAsync(_chat.Machine, _chat.Id.Value, int.MaxValue, manualUnread: false);
+            ScheduleFocusAcknowledge(clearManualUnread: true);
         }
         catch (Exception error)
         {
@@ -1127,7 +1144,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 IsLocalSessionFocused(node.SessionId));
             var updated = await Workspace.SessionActions.SetReadStateAsync(session, acknowledgeThroughTurn, manualUnread, CancellationToken.None);
             if (updated is not null)
+            {
                 ApplyNodeReadState(node, updated);
+                Workspace.Dashboard.ApplyReadStateUpdate(MachineSpec.LocalName, node.SessionId.Value, updated);
+            }
         }
         catch (Exception error) when (IsSessionMutationFailure(error))
         {
@@ -1138,11 +1158,18 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private void ApplyNodeReadState(SessionNodeViewModel node, RemoteSessionSummary summary)
     {
         var focused = IsSessionFocused(MachineSpec.LocalName, summary.SessionId);
-        node.HasUnreadCompletion = summary.IsUnread(focused);
-        node.LastCompletionFailed = summary.LastCompletionFailed;
-        node.IsManualUnread = summary.ManualUnread;
+        node.ApplyUnread(summary, focused);
         if (!summary.ManualUnread && summary.ReadTurn >= summary.CompletedTurn)
             _lastAutoAckedTurn[(MachineSpec.LocalName, summary.SessionId)] = summary.CompletedTurn;
+    }
+
+    private void OnDashboardSessionReadStateChanged(SessionCardViewModel card)
+    {
+        if (string.Equals(card.Machine, MachineSpec.LocalName, StringComparison.Ordinal)
+            && _sessionNodes.TryGetValue(SessionId.Create(card.SessionId), out var node))
+        {
+            ApplyNodeReadState(node, card.Session);
+        }
     }
 
     private bool IsSessionFocused(string machine, string sessionId)
@@ -1159,44 +1186,111 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private bool IsLocalSessionFocused(SessionId id)
         => IsSessionFocused(MachineSpec.LocalName, id.Value);
 
-    private void AutoAcknowledgeFocusedOnFleetChange()
+    private (string Machine, string SessionId)? FocusedTarget()
     {
         if (Page == AppPage.Chat)
-            AutoAcknowledgeSessionIfNeeded(_chat.Machine, _chat.Id.Value);
-        else if (Page == AppPage.FleetSession && Workspace.ActiveSession is { } active)
-            AutoAcknowledgeSessionIfNeeded(active.Machine, active.SessionId);
+            return (_chat.Machine, _chat.Id.Value);
+        if (Page == AppPage.FleetSession && Workspace.ActiveSession is { } active)
+            return (active.Machine, active.SessionId);
+        return null;
     }
 
-    private void AutoAcknowledgeSessionIfNeeded(string machineName, string sessionId)
+    private void HandleFocusChanged(bool clearManualUnread)
     {
-        var summary = _chat.Fleet.Find(machineName)?.Sessions
-            .FirstOrDefault(item => string.Equals(item.SessionId, sessionId, StringComparison.Ordinal));
-        if (summary is null || summary.ManualUnread || summary.CompletedTurn <= summary.ReadTurn)
-            return;
-        var key = (machineName, sessionId);
-        if (_lastAutoAckedTurn.TryGetValue(key, out var acked) && acked >= summary.CompletedTurn)
-            return;
-        _lastAutoAckedTurn[key] = summary.CompletedTurn;
-        _ = SetFocusedReadStateAsync(machineName, sessionId, summary.CompletedTurn, manualUnread: null);
+        UpdateFocusIndicators();
+        ScheduleFocusAcknowledge(clearManualUnread);
     }
 
-    private async Task SetFocusedReadStateAsync(string machineName, string sessionId, int? acknowledgeThroughTurn, bool? manualUnread)
+    private void UpdateFocusIndicators()
     {
-        if (_disposed)
+        var nextTarget = FocusedTarget();
+        RefreshLocalNodeUnread(_lastFocusedTarget);
+        RefreshLocalNodeUnread(nextTarget);
+        SelectedSession = FindSession(_chat.Id);
+        _lastFocusedTarget = nextTarget;
+        Workspace.Dashboard.RefreshFocusStates();
+    }
+
+    private void RefreshLocalNodeUnread((string Machine, string SessionId)? target)
+    {
+        if (target is not { } pair || !string.Equals(pair.Machine, MachineSpec.LocalName, StringComparison.Ordinal))
             return;
+        if (!_sessionNodes.TryGetValue(SessionId.Create(pair.SessionId), out var node))
+            return;
+        var summary = _chat.Fleet.Find(MachineSpec.LocalName)?.Sessions
+            .FirstOrDefault(item => string.Equals(item.SessionId, pair.SessionId, StringComparison.Ordinal));
+        if (summary is not null)
+            node.ApplyUnread(summary, IsLocalSessionFocused(node.SessionId));
+    }
+
+    private void AutoAcknowledgeFocusedOnFleetChange()
+        => ScheduleFocusAcknowledge(clearManualUnread: false);
+
+    private void ScheduleFocusAcknowledge(bool clearManualUnread)
+    {
+        if (_disposed || FocusedTarget() is not { } target)
+            return;
+        var summary = _chat.Fleet.Find(target.Machine)?.Sessions
+            .FirstOrDefault(item => string.Equals(item.SessionId, target.SessionId, StringComparison.Ordinal));
+        if (summary is null)
+            return;
+        if (!clearManualUnread && (summary.ManualUnread || summary.CompletedTurn <= summary.ReadTurn))
+            return;
+        if (clearManualUnread && !summary.ManualUnread && summary.CompletedTurn <= summary.ReadTurn)
+            return;
+        var key = (target.Machine, target.SessionId);
+        if (!clearManualUnread && _lastAutoAckedTurn.TryGetValue(key, out var acked) && acked >= summary.CompletedTurn)
+            return;
+        int? acknowledgeTurn = clearManualUnread ? int.MaxValue : summary.CompletedTurn;
+        bool? manualUnread = clearManualUnread ? false : null;
+        var request = (target.Machine, target.SessionId, acknowledgeTurn, manualUnread);
+        if (Equals(_focusAckInFlight, request))
+            return;
+        _ = AcknowledgeFocusAsync(target.Machine, target.SessionId, acknowledgeTurn, manualUnread, request);
+    }
+
+    private async Task AcknowledgeFocusAsync(
+        string machineName,
+        string sessionId,
+        int? acknowledgeThroughTurn,
+        bool? manualUnread,
+        (string Machine, string SessionId, int? Turn, bool? ManualUnread) request)
+    {
+        var machine = _chat.Fleet.Find(machineName);
+        if (_disposed || machine is null)
+            return;
+        var cancellation = new CancellationTokenSource();
+        var previous = Interlocked.Exchange(ref _focusAckCancellation, cancellation);
+        previous?.Cancel();
+        previous?.Dispose();
+        _focusAckInFlight = request;
         try
         {
-            var machine = _chat.Fleet.Find(machineName);
-            if (machine is null)
-                return;
-            var lease = await machine.WaitConnectedAsync(CancellationToken.None);
+            var lease = await machine.WaitConnectedAsync(cancellation.Token);
             var updated = await lease.Client.SessionEditing
-                .SetSessionReadStateAsync(sessionId, acknowledgeThroughTurn, manualUnread, CancellationToken.None);
-            if (updated is not null && !updated.ManualUnread && updated.ReadTurn >= updated.CompletedTurn)
-                _lastAutoAckedTurn[(machineName, sessionId)] = updated.CompletedTurn;
+                .SetSessionReadStateAsync(sessionId, acknowledgeThroughTurn, manualUnread, cancellation.Token);
+            if (updated is not null)
+            {
+                if (!updated.ManualUnread && updated.ReadTurn >= updated.CompletedTurn)
+                    _lastAutoAckedTurn[(machineName, sessionId)] = updated.CompletedTurn;
+                if (string.Equals(machineName, MachineSpec.LocalName, StringComparison.Ordinal)
+                    && _sessionNodes.TryGetValue(SessionId.Create(sessionId), out var node))
+                {
+                    ApplyNodeReadState(node, updated);
+                }
+                Workspace.Dashboard.ApplyReadStateUpdate(machineName, sessionId, updated);
+            }
         }
         catch (Exception error) when (IsSessionMutationFailure(error))
         {
+        }
+        finally
+        {
+            if (Equals(_focusAckInFlight, request))
+                _focusAckInFlight = null;
+            if (ReferenceEquals(Volatile.Read(ref _focusAckCancellation), cancellation))
+                Interlocked.CompareExchange(ref _focusAckCancellation, null, cancellation);
+            cancellation.Dispose();
         }
     }
 
@@ -1561,6 +1655,9 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _suggestionCancellation = null;
         _switchCancellation?.Cancel();
         _switchCancellation = null;
+        var focusCancellation = Interlocked.Exchange(ref _focusAckCancellation, null);
+        focusCancellation?.Cancel();
+        focusCancellation?.Dispose();
         await _editorTerminalHost.DisposeAsync();
         await _editorClientBinding.DisposeAsync();
         Preferences.BeginNetworkShutdown();
@@ -1652,11 +1749,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     private LlmCallConfig? _requestHeader;
 
-    private IReadOnlyList<SessionNodeViewModel> AllSessions()
-        => [.. Workspaces.SelectMany(workspace => workspace.Sessions).Concat(FileSystemNodes.SelectMany(node => node.Sessions))];
-
     private SessionNodeViewModel? FindSession(SessionId id)
-        => AllSessions().FirstOrDefault(node => node.SessionId == id);
+        => _sessionNodes.GetValueOrDefault(id);
 
     private IReadOnlyList<SessionNodeViewModel> FilteredCatalog(IReadOnlyList<SessionNodeViewModel> catalog)
     {
@@ -1672,51 +1766,85 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     }
 
     private IReadOnlyList<WorkspaceGroupViewModel> GroupByWorkspace(IReadOnlyList<SessionNodeViewModel> nodes)
-        => [.. nodes
+    {
+        var grouped = nodes
             .GroupBy(node => node.WorkspacePath, StringComparer.Ordinal)
             .OrderByDescending(group => group.Max(node => node.CreatedAt))
-            .Select(group =>
+            .ToList();
+        var activeKeys = new HashSet<string>(grouped.Count, StringComparer.Ordinal);
+        var result = new List<WorkspaceGroupViewModel>(grouped.Count);
+        foreach (var group in grouped)
+        {
+            activeKeys.Add(group.Key);
+            if (!_workspaceGroups.TryGetValue(group.Key, out var workspace))
             {
-                var workspace = new WorkspaceGroupViewModel
+                workspace = new WorkspaceGroupViewModel
                 {
                     Name = SessionCatalog.WorkspaceDisplayName(group.Key),
                     Path = group.Key,
                 };
-                foreach (var node in Sort(group))
-                    workspace.Sessions.Add(node);
-                return workspace;
-            })];
+                _workspaceGroups[group.Key] = workspace;
+            }
+            CollectionSync.Sync(workspace.Sessions, [.. Sort(group)]);
+            result.Add(workspace);
+        }
+        foreach (var stale in _workspaceGroups.Keys.Where(key => !activeKeys.Contains(key)).ToList())
+            _workspaceGroups.Remove(stale);
+        return result;
+    }
 
     private IReadOnlyList<WorkspaceNodeViewModel> BuildFileTree(IReadOnlyList<SessionNodeViewModel> nodes)
     {
         var roots = new List<WorkspaceNodeViewModel>();
-        var index = new Dictionary<string, WorkspaceNodeViewModel>(StringComparer.OrdinalIgnoreCase);
+        var childrenByParent = new Dictionary<WorkspaceNodeViewModel, List<WorkspaceNodeViewModel>>();
+        var sessionsByNode = new Dictionary<WorkspaceNodeViewModel, List<SessionNodeViewModel>>();
+        var activePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var node in nodes)
         {
             var path = string.IsNullOrWhiteSpace(node.Cwd) ? "未指定目录" : Path.GetFullPath(node.Cwd);
-            var current = EnsurePath(roots, index, path);
-            current.Sessions.Add(node);
+            var current = EnsurePath(roots, childrenByParent, activePaths, path);
+            if (!sessionsByNode.TryGetValue(current, out var bucket))
+                sessionsByNode[current] = bucket = [];
+            bucket.Add(node);
         }
+        foreach (var path in activePaths)
+        {
+            var treeNode = _fileTreeNodes[path];
+            CollectionSync.Sync(treeNode.Children, childrenByParent.GetValueOrDefault(treeNode) ?? []);
+            CollectionSync.Sync(treeNode.Sessions, sessionsByNode.GetValueOrDefault(treeNode) ?? []);
+        }
+        foreach (var stale in _fileTreeNodes.Keys.Where(path => !activePaths.Contains(path)).ToList())
+            _fileTreeNodes.Remove(stale);
         return roots;
     }
 
     private WorkspaceNodeViewModel EnsurePath(
         List<WorkspaceNodeViewModel> roots,
-        Dictionary<string, WorkspaceNodeViewModel> index,
+        Dictionary<WorkspaceNodeViewModel, List<WorkspaceNodeViewModel>> childrenByParent,
+        HashSet<string> activePaths,
         string path)
     {
-        if (index.TryGetValue(path, out var existing))
-            return existing;
+        if (!_fileTreeNodes.TryGetValue(path, out var node))
+        {
+            var name = Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            if (name.Length == 0)
+                name = path;
+            _fileTreeNodes[path] = node = new WorkspaceNodeViewModel { Name = name, FullPath = path };
+        }
+        if (!activePaths.Add(path))
+            return node;
         var parentPath = Path.GetDirectoryName(path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-        var name = Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-        if (name.Length == 0)
-            name = path;
-        var node = new WorkspaceNodeViewModel { Name = name, FullPath = path };
-        index[path] = node;
         if (parentPath is { Length: > 0 } && !string.Equals(parentPath, path, StringComparison.OrdinalIgnoreCase))
-            EnsurePath(roots, index, parentPath).Children.Add(node);
+        {
+            var parent = EnsurePath(roots, childrenByParent, activePaths, parentPath);
+            if (!childrenByParent.TryGetValue(parent, out var children))
+                childrenByParent[parent] = children = [];
+            children.Add(node);
+        }
         else
+        {
             roots.Add(node);
+        }
         return node;
     }
 
@@ -1765,7 +1893,11 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
-    private void OnSettingsChanged() => Dispatcher.UIThread.Post(RefreshSessions);
+    private void OnSettingsChanged()
+    {
+        Gui.InvalidateCache();
+        Dispatcher.UIThread.Post(RefreshSessions);
+    }
 
     /**
      * 子代理徽标不能只等"宿主会话列表变了": 无头子代理在升档前不进会话列表, 于是它一开跑徽标仍是 0,
@@ -1917,8 +2049,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             {
                 var draftKey = AskUserDraftKey(item.Machine, item.SessionId, item.RequestId);
                 if (_askUserDrafts.TryGetValue(draftKey, out var saved))
-                    decision.RestoreDraft(saved);
-                decision.DraftChanged += () => _askUserDrafts[draftKey] = decision.CaptureDraft();
+                    decision.RestoreDraft([.. saved.Values]);
+                decision.DraftChanged += question => UpdateAskUserDraft(draftKey, question);
             }
             decision.SetCancellationSupported(supportsCancellation);
             _pendingDialogs[item.RequestId] = decision;
@@ -1943,10 +2075,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                     AppendTextToSessionDraft(item.SessionId, summary);
             }
             if (result is AskUserQuestionAnswer { IsDismissed: false })
-            {
                 _submittedDecisionRequestIds.Add(item.RequestId);
-                _askUserDrafts.Remove(draftKey);
-            }
             var client = await _chat.ClientAsync();
             if (_disposed || decision.IsSuperseded || !_pendingDialogs.ContainsKey(item.RequestId))
                 return;
@@ -1959,6 +2088,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 await client.RespondQuestionAsync(item.RequestId,
                     [.. answer.Answers.Select(value => new RemoteQuestionAnswerItem(value.Id, value.Selected, value.Custom))],
                     status: answer.Status, reason: answer.Reason);
+            if (result is AskUserQuestionAnswer { IsDismissed: false })
+                _askUserDrafts.Remove(draftKey);
             if (_pendingDialogs.ContainsKey(item.RequestId))
                 _pendingDialogs[item.RequestId] = null;
         }
@@ -1967,14 +2098,32 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             _submittedDecisionRequestIds.Remove(item.RequestId);
             if (!_disposed)
             {
-                StatusText = $"决定提交失败: {error.Message}";
                 if (_pendingDialogs.Remove(item.RequestId))
                 {
                     _pendingDialogSessions.Remove(item.RequestId);
+                    if (decision.Kind == DecisionKind.Question)
+                    {
+                        var summary = decision.BuildIncompleteDraftSummary() ?? FormatStoredAskUserDraft(draftKey, decision);
+                        _askUserDrafts.Remove(draftKey);
+                        if (summary is { Length: > 0 })
+                            AppendTextToSessionDraft(item.SessionId, summary);
+                    }
+                    StatusText = $"决定提交失败: {error.Message}";
                     RefreshPendingDialogs();
+                }
+                else
+                {
+                    StatusText = $"决定提交失败: {error.Message}";
                 }
             }
         }
+    }
+
+    private void UpdateAskUserDraft(string draftKey, DecisionQuestionViewModel question)
+    {
+        if (!_askUserDrafts.TryGetValue(draftKey, out var byQuestion))
+            _askUserDrafts[draftKey] = byQuestion = new Dictionary<string, AskUserQuestionDraft>(StringComparer.Ordinal);
+        byQuestion[question.Item.Id] = question.CaptureDraft();
     }
 
     private static string AskUserDraftKey(string machine, string sessionId, string requestId)
@@ -1984,15 +2133,24 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     {
         if (!_askUserDrafts.TryGetValue(draftKey, out var drafts))
             return null;
-        var labels = dialog.Questions.ToDictionary(
-            q => q.Item.Id,
-            q => string.IsNullOrWhiteSpace(q.Header) ? q.Question : q.Header,
-            StringComparer.Ordinal);
-        return ChoicePromptState.FormatUnfinishedSummary(drafts.Select(draft => (
-            labels.GetValueOrDefault(draft.QuestionId, draft.QuestionId),
-            draft.SelectedLabels,
-            (string?)draft.CustomText,
-            !string.IsNullOrWhiteSpace(draft.CustomText) || (draft.HasUserEdit && draft.SelectedLabels.Count > 0))));
+        var questions = dialog.Questions.ToDictionary(q => q.Item.Id, StringComparer.Ordinal);
+        return ChoicePromptState.FormatUnfinishedSummary(drafts.Values.Select(draft =>
+        {
+            var question = questions.GetValueOrDefault(draft.QuestionId);
+            var label = question is null
+                ? draft.QuestionId
+                : string.IsNullOrWhiteSpace(question.Header) ? question.Question : question.Header;
+            var options = question?.Item.Options ?? [];
+            var selectedLabels = draft.SelectedIndices
+                .Where(index => index >= 0 && index < options.Count)
+                .Select(index => options[index].Label)
+                .ToList();
+            return (
+                label,
+                (IReadOnlyList<string>)selectedLabels,
+                (string?)draft.CustomText,
+                !string.IsNullOrWhiteSpace(draft.CustomText) || (draft.HasUserEdit && selectedLabels.Count > 0));
+        }));
     }
     private void OnComposerPropertyChanged(object? sender, PropertyChangedEventArgs args)
     {
@@ -2312,11 +2470,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             _ = SaveProjectionAsync();
         ReportOpenCost(phase);
         if (Page == AppPage.Chat)
-        {
-            _ = SetFocusedReadStateAsync(_chat.Machine, _chat.Id.Value, int.MaxValue, manualUnread: false);
-            RefreshSessions();
-            Workspace.Dashboard.Refresh();
-        }
+            HandleFocusChanged(clearManualUnread: true);
         onReplayed?.Invoke();
     }
 
@@ -2781,9 +2935,11 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         // 不许改忙闲、统计、模型标签这些"当下状态"(那是实时流的事)。
         if (_fillingGap && !FillsGap(sessionEvent.Type))
             return;
-        if (sessionEvent.Type is SessionEventTypes.TurnStart or SessionEventTypes.TurnEnd)
-            foreach (var node in AllSessions().Where(node => node.SessionId == _chat.Id))
-                node.IsRunning = sessionEvent.Type == SessionEventTypes.TurnStart;
+        if (sessionEvent.Type is SessionEventTypes.TurnStart or SessionEventTypes.TurnEnd
+            && FindSession(_chat.Id) is { } activeNode)
+        {
+            activeNode.IsRunning = sessionEvent.Type == SessionEventTypes.TurnStart;
+        }
         // 上下文整理(压缩)的进度由插件经由中立视图给出, 界面层因此不引用该插件。
         if (_maintenance?.Describe(sessionEvent) is { } maintenance)
         {
@@ -3135,12 +3291,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         if (reason is TurnEndReason.Error error)
             AppendMessage(new MessageViewModel("错误", $"{error.Failure.Code}: {error.Failure.Message}", MessageKind.System, false));
         if (!replay && Page == AppPage.Chat)
-        {
-            var current = _chat.Fleet.Find(_chat.Machine)?.Sessions
-                .FirstOrDefault(item => string.Equals(item.SessionId, _chat.Id.Value, StringComparison.Ordinal));
-            if (current is not { ManualUnread: true })
-                _ = SetFocusedReadStateAsync(_chat.Machine, _chat.Id.Value, int.MaxValue, manualUnread: null);
-        }
+            ScheduleFocusAcknowledge(clearManualUnread: false);
     }
 
     /** 上下文整理(压缩)的进度落在正文与轨迹里; 只用中立视图, 因此这里不出现压缩插件的类型。 */

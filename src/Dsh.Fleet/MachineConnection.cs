@@ -24,6 +24,7 @@ public sealed class MachineConnection : IWorkspaceMachine
     private readonly SemaphoreSlim _retry = new(0, 1);
     /** 是否正停在上限之后: 只有这时才接受"重新开始一轮"。 */
     private volatile bool _parked;
+    private volatile bool _disposed;
     private TaskCompletionSource<HostLease> _connected = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private Task? _loop;
     private bool _autoRedeployUsed;
@@ -133,10 +134,16 @@ public sealed class MachineConnection : IWorkspaceMachine
     /** 后台订阅用: 只等, 不复位上限, 否则轮询会把"不再无限重连"这条规则架空。 */
     private Task<HostLease> WaitInternalAsync(CancellationToken cancellationToken, bool userInitiated = false)
     {
+        if (_disposed)
+            return Task.FromException<HostLease>(new ObjectDisposedException(nameof(MachineConnection)));
         if (userInitiated)
             RequestReconnect();
         lock (_gate)
+        {
+            if (_disposed)
+                return Task.FromException<HostLease>(new ObjectDisposedException(nameof(MachineConnection)));
             return _connected.Task.WaitAsync(cancellationToken);
+        }
     }
 
     async Task<WorkspaceHostLease> IWorkspaceMachine.WaitConnectedAsync(CancellationToken cancellationToken)
@@ -182,6 +189,7 @@ public sealed class MachineConnection : IWorkspaceMachine
 
     public async ValueTask DisposeAsync()
     {
+        _disposed = true;
         await _lifetime.CancelAsync().ConfigureAwait(false);
         try
         {
@@ -194,6 +202,11 @@ public sealed class MachineConnection : IWorkspaceMachine
         }
         finally
         {
+            lock (_gate)
+            {
+                _connected.TrySetException(new ObjectDisposedException(nameof(MachineConnection)));
+                _ = _connected.Task.Exception;
+            }
             _settled.TrySetResult();
             _lifetime.Dispose();
             _retry.Dispose();

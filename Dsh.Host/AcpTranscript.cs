@@ -143,7 +143,7 @@ internal sealed class AcpTranscript : IAsyncDisposable
     }
 
     /** Maps the ACP stop reason to the harness turn end reasons. */
-    public void EndTurn(string stopReason)
+    public TurnEndReason EndTurn(string stopReason)
     {
         TurnEndReason reason = stopReason switch
         {
@@ -154,6 +154,7 @@ internal sealed class AcpTranscript : IAsyncDisposable
             _ => new TurnEndReason.Error(new LlmFailure($"the agent stopped: {stopReason}", stopReason)),
         };
         Finish(reason);
+        return reason;
     }
 
     public void FailTurn(string message, string code) => Finish(new TurnEndReason.Error(new LlmFailure(message, code)));

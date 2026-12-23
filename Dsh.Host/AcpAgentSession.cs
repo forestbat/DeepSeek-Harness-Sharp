@@ -160,11 +160,7 @@ internal sealed class AcpAgentSession : IAsyncDisposable
         try
         {
             var stopReason = await _process.Client.PromptAsync(AcpSessionId, text, _lifetime.Token).ConfigureAwait(false);
-            _transcript.EndTurn(stopReason);
-            failed = string.Equals(stopReason, AcpMethods.StopRefusal, StringComparison.Ordinal)
-                || (!string.Equals(stopReason, AcpMethods.StopEndTurn, StringComparison.Ordinal)
-                    && !string.Equals(stopReason, AcpMethods.StopCancelled, StringComparison.Ordinal)
-                    && !string.Equals(stopReason, AcpMethods.StopMaxTokens, StringComparison.Ordinal));
+            failed = _transcript.EndTurn(stopReason).IsFailureOutcome();
         }
         catch (Exception error)
         {

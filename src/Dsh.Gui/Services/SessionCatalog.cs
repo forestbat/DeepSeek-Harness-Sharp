@@ -17,30 +17,45 @@ public sealed class SessionCatalog(FleetWorkspace fleet)
     /** 空 cwd 会话的占位分组名。 */
     public const string UnspecifiedWorkspace = "未指定目录";
 
-    public IReadOnlyList<SessionNodeViewModel> Load(string machine = MachineSpec.LocalName, Func<SessionId, bool>? isFocused = null)
+    public IReadOnlyList<SessionNodeViewModel> Load(
+        string machine = MachineSpec.LocalName,
+        Func<SessionId, bool>? isFocused = null,
+        IReadOnlyDictionary<SessionId, SessionNodeViewModel>? existing = null)
         => [.. (fleet.Find(machine)?.Sessions ?? [])
             .Where(session => session.Kind == HostSessionKinds.Harness)
-            .Select(session => Create(session, machine == MachineSpec.LocalName, isFocused?.Invoke(SessionId.Create(session.SessionId)) == true))
+            .Select(session => CreateOrUpdate(
+                session,
+                machine == MachineSpec.LocalName,
+                isFocused?.Invoke(SessionId.Create(session.SessionId)) == true,
+                existing))
             .OrderByDescending(node => node.CreatedAt)];
 
-    private static SessionNodeViewModel Create(RemoteSessionSummary session, bool localMachine, bool isFocused)
+    private static SessionNodeViewModel CreateOrUpdate(
+        RemoteSessionSummary session,
+        bool localMachine,
+        bool isFocused,
+        IReadOnlyDictionary<SessionId, SessionNodeViewModel>? existing)
     {
+        var id = SessionId.Create(session.SessionId);
         var path = WorkspacePath(session.ProjectPath, localMachine);
-        return new SessionNodeViewModel
+        if (existing is not null
+            && existing.TryGetValue(id, out var cached)
+            && string.Equals(cached.WorkspacePath, path, StringComparison.Ordinal)
+            && string.Equals(cached.Cwd, session.ProjectPath ?? "", StringComparison.Ordinal))
         {
-            SessionId = SessionId.Create(session.SessionId),
+            cached.UpdateFromSummary(session, isFocused);
+            return cached;
+        }
+        var created = new SessionNodeViewModel
+        {
+            SessionId = id,
             Workspace = WorkspaceDisplayName(path),
             WorkspacePath = path,
             Cwd = session.ProjectPath ?? "",
             CreatedAt = DateTimeOffset.FromUnixTimeMilliseconds(session.CreatedAt),
-            Title = session.Title ?? session.SessionId,
-            IsLive = session.Status != HostSessionStatuses.Exited,
-            IsRunning = session.Status == HostSessionStatuses.Running,
-            HasUnreadCompletion = session.IsUnread(isFocused),
-            LastCompletionFailed = session.LastCompletionFailed,
-            IsManualUnread = session.ManualUnread,
-            RelativeTime = RelativeTimeText.Format(DateTimeOffset.FromUnixTimeMilliseconds(session.LastActivityAt)),
         };
+        created.UpdateFromSummary(session, isFocused);
+        return created;
     }
 
     /**

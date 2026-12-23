@@ -55,8 +55,12 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
     private readonly Dictionary<(string Machine, string Session), SessionCardViewModel> _cards = [];
     private readonly Dictionary<string, DashboardMachineViewModel> _machines = new(StringComparer.Ordinal);
     private readonly Dictionary<(string Machine, string? Project), DashboardProjectViewModel> _projects = [];
+    private readonly Dictionary<(string Machine, string Session), (RemoteSessionSummary Baseline, RemoteSessionSummary Pending)> _pendingReadStates = [];
     private readonly DispatcherTimer _clock;
 
+    private int _recentLimit;
+    private (string Machine, string SessionId)? _lastCurrentKey;
+    private (string Machine, string SessionId)? _lastFocusedKey;
     private bool _suppressLayoutSave;
 
     public DashboardViewModel(
@@ -72,8 +76,12 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         _current = current;
         _isFocused = isFocused;
         _suppressLayoutSave = true;
-        IsDetailsLayout = gui?.Load().DashboardLayout == GuiSettings.LayoutDetails;
+        var settings = gui?.Load();
+        _recentLimit = settings?.RecentSessionCount ?? 20;
+        IsDetailsLayout = settings?.DashboardLayout == GuiSettings.LayoutDetails;
         _suppressLayoutSave = false;
+        if (_gui is not null)
+            _gui.Changed += OnGuiSettingsChanged;
         FilterChips =
         [
             new("全部", (int)DashboardFilter.All) { IsSelected = true },
@@ -168,7 +176,20 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
     public void Dispose()
     {
         _fleet.Changed -= Refresh;
+        if (_gui is not null)
+            _gui.Changed -= OnGuiSettingsChanged;
         _clock.Stop();
+    }
+
+    private void OnGuiSettingsChanged()
+    {
+        if (_gui is null)
+            return;
+        var limit = _gui.Load().RecentSessionCount;
+        if (limit == _recentLimit)
+            return;
+        _recentLimit = limit;
+        CollectionSync.Sync(RecentCards, [.. AllCards.OrderByDescending(card => card.LastActivityAt).Take(_recentLimit)]);
     }
 
     /** Re-reads the fleet's snapshots and brings cards, groups and counts up to date. */
@@ -180,9 +201,35 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         AttentionCount = AllCards.Count(card => card.NeedsAttention);
         OfflineMachineCount = states.Values.Count(status => status.State is MachineConnectionState.Offline or MachineConnectionState.Reconnecting);
         SessionCount = AllCards.Count;
-        var recentLimit = _gui?.Load().RecentSessionCount ?? 20;
-        CollectionSync.Sync(RecentCards, [.. AllCards.OrderByDescending(card => card.LastActivityAt).Take(recentLimit)]);
+        CollectionSync.Sync(RecentCards, [.. AllCards.OrderByDescending(card => card.LastActivityAt).Take(_recentLimit)]);
         RebuildGroups(states);
+    }
+
+    /** Updates current/focus flags on affected cards without rebuilding the fleet tree or reading settings. */
+    public void RefreshFocusStates()
+    {
+        var nextCurrent = _current?.Invoke();
+        UpdateCardFocusFlag(_lastCurrentKey);
+        UpdateCardFocusFlag(_lastFocusedKey);
+        UpdateCardFocusFlag(nextCurrent);
+        foreach (var (key, card) in _cards)
+        {
+            if (_isFocused?.Invoke(key.Machine, key.Session) == true || card.IsFocusedView)
+                UpdateCardFocusFlag(key);
+        }
+        _lastCurrentKey = nextCurrent;
+    }
+
+    private void UpdateCardFocusFlag((string Machine, string SessionId)? key)
+    {
+        if (key is not { } target || !_cards.TryGetValue(target, out var card))
+            return;
+        var isCurrent = _current?.Invoke() is { } current && current.Machine == target.Machine && current.SessionId == target.SessionId;
+        var isFocused = _isFocused?.Invoke(target.Machine, target.SessionId) ?? false;
+        card.IsCurrent = isCurrent;
+        card.IsFocusedView = isFocused;
+        if (isFocused)
+            _lastFocusedKey = target;
     }
 
     partial void OnFilterChanged(DashboardFilter value)
@@ -352,7 +399,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void ShowAttention() => Filter = DashboardFilter.Attention;
 
-    public event Action? SessionReadStateChanged;
+    public event Action<SessionCardViewModel>? SessionReadStateChanged;
 
     [RelayCommand]
     private Task MarkReadAsync(SessionCardViewModel? card)
@@ -366,18 +413,61 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
     {
         if (card is null || _actions is null)
             return;
+        var key = (card.Machine, card.SessionId);
+        var baseline = card.Session;
         try
         {
             var updated = await _actions.SetReadStateAsync(ToRef(card), acknowledgeThroughTurn, manualUnread, CancellationToken.None);
             if (updated is not null)
-                card.Update(updated, card.MachineState);
-            Refresh();
-            SessionReadStateChanged?.Invoke();
+                ApplyCardReadState(key, baseline, card, updated);
+            SessionReadStateChanged?.Invoke(card);
         }
         catch (Exception error) when (error is IOException or JsonRpcException or StreamJsonRpc.RemoteRpcException or InvalidOperationException or OperationCanceledException)
         {
             ActionReported?.Invoke("更新已读状态失败", error.Message, true);
         }
+    }
+
+    internal void ApplyReadStateUpdate(string machine, string sessionId, RemoteSessionSummary updated)
+    {
+        var key = (machine, sessionId);
+        if (!_cards.TryGetValue(key, out var card))
+            return;
+        ApplyCardReadState(key, card.Session, card, updated);
+    }
+
+    private void ApplyCardReadState((string Machine, string SessionId) key, RemoteSessionSummary baseline, SessionCardViewModel card, RemoteSessionSummary updated)
+    {
+        var hadAttention = card.NeedsAttention;
+        _pendingReadStates[key] = (baseline, updated);
+        card.Update(updated, card.MachineState);
+        AttentionCount = AllCards.Count(item => item.NeedsAttention);
+        if (Filter == DashboardFilter.Attention && hadAttention != card.NeedsAttention)
+        {
+            var states = _fleet.Client.Statuses().ToDictionary(status => status.Machine, StringComparer.Ordinal);
+            RebuildGroups(states);
+        }
+    }
+
+    private RemoteSessionSummary MergePendingReadState((string Machine, string Session) key, RemoteSessionSummary incoming)
+    {
+        if (!_pendingReadStates.TryGetValue(key, out var pending))
+            return incoming;
+        var sameBaseline = incoming.CompletedTurn == pending.Baseline.CompletedTurn
+            && incoming.ReadTurn == pending.Baseline.ReadTurn
+            && incoming.ManualUnread == pending.Baseline.ManualUnread;
+        if (!sameBaseline)
+        {
+            _pendingReadStates.Remove(key);
+            return incoming;
+        }
+        return incoming with
+        {
+            CompletedTurn = pending.Pending.CompletedTurn,
+            LastCompletionFailed = pending.Pending.LastCompletionFailed,
+            ReadTurn = pending.Pending.ReadTurn,
+            ManualUnread = pending.Pending.ManualUnread,
+        };
     }
 
     private SessionRef ToRef(SessionCardViewModel card)
@@ -394,21 +484,30 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
     {
         var seen = new HashSet<(string, string)>();
         var cards = new List<SessionCardViewModel>();
-        foreach (var (machine, session) in _fleet.Client.Sessions())
+        _lastCurrentKey = _current?.Invoke();
+        _lastFocusedKey = null;
+        foreach (var (machine, rawSession) in _fleet.Client.Sessions())
         {
             var state = states.TryGetValue(machine, out var status) ? status.State : MachineConnectionState.Offline;
-            var key = (machine, session.SessionId);
+            var key = (machine, rawSession.SessionId);
+            var session = MergePendingReadState(key, rawSession);
             if (_cards.TryGetValue(key, out var card))
                 card.Update(session, state);
             else
                 _cards[key] = card = new SessionCardViewModel(machine, session) { MachineState = state };
-            card.IsCurrent = _current?.Invoke() is { } current && current.Machine == machine && current.SessionId == session.SessionId;
-            card.IsFocusedView = _isFocused?.Invoke(machine, session.SessionId) ?? false;
+            card.IsCurrent = _lastCurrentKey is { } current && current.Machine == machine && current.SessionId == session.SessionId;
+            var isFocused = _isFocused?.Invoke(machine, session.SessionId) ?? false;
+            card.IsFocusedView = isFocused;
+            if (isFocused)
+                _lastFocusedKey = key;
             seen.Add(key);
             cards.Add(card);
         }
         foreach (var stale in _cards.Keys.Where(key => !seen.Contains(key)).ToList())
+        {
             _cards.Remove(stale);
+            _pendingReadStates.Remove(stale);
+        }
         return cards;
     }
 

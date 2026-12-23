@@ -143,12 +143,9 @@ public sealed class GuiSessionUxPolishTests
             var agentB = RemoteHostMultiClientTests.Agent(host, createdB.Id);
             agentB.Session.Append(new TurnEndPayload(1, new TurnEndReason.Error(new LlmFailure("boom", "SERVER", 500))));
 
-            await GuiTestEnvironment.WaitForAsync(
-                viewModel.Workspaces,
-                () => FindNode(viewModel, createdB.Id)?.HasUnreadCompletion == true,
-                () => $"Wait2 B={createdB.Id}; nodeUnread={FindNode(viewModel, createdB.Id)?.HasUnreadCompletion}; fleetSummary={fleet.Find(MachineSpec.LocalName)?.Sessions.FirstOrDefault(s => s.SessionId == createdB.Id)?.CompletedTurn}/{fleet.Find(MachineSpec.LocalName)?.Sessions.FirstOrDefault(s => s.SessionId == createdB.Id)?.ReadTurn}");
-
             var nodeB = FindNode(viewModel, createdB.Id)!;
+            await GuiTestEnvironment.WaitForAsync(nodeB, () => nodeB.HasUnreadCompletion);
+            Assert.Same(nodeB, FindNode(viewModel, createdB.Id));
             Assert.True(nodeB.IsUnreadFailure);
             Assert.False(nodeB.HasUnreadSuccess);
             Assert.True(nodeB.CanMarkRead);
@@ -160,29 +157,100 @@ public sealed class GuiSessionUxPolishTests
 
             viewModel.OpenSessionCommand.Execute(nodeB);
             await GuiTestEnvironment.WaitForAsync(
-                viewModel.Workspaces,
-                () => viewModel.CurrentSessionId.Value == createdB.Id
-                    && FindNode(viewModel, createdB.Id)?.HasUnreadCompletion == false,
-                () => $"Wait3 B={createdB.Id}; current={viewModel.CurrentSessionId.Value}; nodeUnread={FindNode(viewModel, createdB.Id)?.HasUnreadCompletion}; status={viewModel.StatusText}");
+                nodeB,
+                () => viewModel.CurrentSessionId.Value == createdB.Id && !nodeB.HasUnreadCompletion);
 
             var focusedNodeB = FindNode(viewModel, createdB.Id)!;
+            Assert.Same(nodeB, focusedNodeB);
             Assert.True(focusedNodeB.CanMarkUnread);
             await GuiTestEnvironment.PumpAsync(viewModel.MarkSessionUnreadCommand.ExecuteAsync(focusedNodeB));
-            await GuiTestEnvironment.WaitForAsync(
-                viewModel.Workspaces,
-                () => FindNode(viewModel, createdB.Id)?.HasUnreadCompletion == true,
-                () => $"WaitUnread B={createdB.Id}; nodeUnread={FindNode(viewModel, createdB.Id)?.HasUnreadCompletion}");
+            await GuiTestEnvironment.WaitForAsync(nodeB, () => nodeB.HasUnreadCompletion);
 
             var refreshedAgentB = RemoteHostMultiClientTests.Agent(host, createdB.Id);
             refreshedAgentB.Session.Append(new TurnEndPayload(2, new TurnEndReason.Completed()));
             await GuiTestEnvironment.PumpAsync(Task.Delay(150, Ct));
-            Assert.True(FindNode(viewModel, createdB.Id)?.HasUnreadCompletion);
+            Assert.True(nodeB.HasUnreadCompletion);
 
-            await GuiTestEnvironment.PumpAsync(viewModel.MarkSessionReadCommand.ExecuteAsync(FindNode(viewModel, createdB.Id)));
+            await GuiTestEnvironment.PumpAsync(viewModel.MarkSessionReadCommand.ExecuteAsync(nodeB));
+            await GuiTestEnvironment.WaitForAsync(nodeB, () => !nodeB.HasUnreadCompletion);
+        });
+
+    [Fact]
+    public async Task Gui_AskUser_FailedSubmission_PreservesUnfinishedDraftIntoComposer()
+        => await HeadlessGui.RunAsync(async () =>
+        {
+            await using var host = await HarnessHostFixture.CreateAsync("gaskfail", Ct);
+            await using var gui = await GuiTestEnvironment.CreateIsolatedAsync();
+            var options = FleetConnectionTests.TestOptions with { ClientName = "ux-gui-ask-fail" };
+            await using var fleet = new FleetWorkspace(new FleetWorkspaceServices(
+                new MachineStore(gui.App.Home), options, () => new FleetClient([MachineSpec.Local(host.Root)], options)));
+            var chat = await HostChatSession.OpenAsync(fleet, host.Environment.App.Home.Root, null, Ct);
+            await using var viewModel = new MainViewModel(gui.App, chat);
+
+            var shown = new TaskCompletionSource<DecisionViewModel>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var answerGate = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var prompts = 0;
+            viewModel.DecisionRequested += decision =>
+            {
+                if (prompts++ == 0)
+                {
+                    shown.TrySetResult(decision);
+                    return answerGate.Task;
+                }
+                return new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously).Task;
+            };
+
+            var agent = host.Environment.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!.Get(viewModel.CurrentSessionId)!;
+            var service = host.Environment.App.Ctx.Get<UserQuestionService>(UserQuestionService.ServiceName)!;
+            _ = service.Ask(new AskUserQuestionRequest([new("notes", "Details")], agent), Ct);
+
+            var dialog = await GuiTestEnvironment.PumpAsync(shown.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+            dialog.Questions[0].CustomText = "keep my answer after rpc failure";
+            await fleet.DisposeAsync();
+            answerGate.TrySetResult(dialog.BuildAnswer());
+
             await GuiTestEnvironment.WaitForAsync(
-                viewModel.Workspaces,
-                () => FindNode(viewModel, createdB.Id)?.HasUnreadCompletion == false,
-                () => $"WaitRead B={createdB.Id}; nodeUnread={FindNode(viewModel, createdB.Id)?.HasUnreadCompletion}");
+                viewModel.Composer,
+                () => viewModel.Composer.Input.Contains("keep my answer after rpc failure", StringComparison.Ordinal));
+            await GuiTestEnvironment.WaitForAsync(
+                viewModel,
+                () => viewModel.StatusText.StartsWith("决定提交失败:", StringComparison.Ordinal));
+        });
+
+    [Fact]
+    public async Task Dashboard_ReadStateUpdate_PreservesPendingStateOverStaleSnapshot_AndUsesCachedSettings()
+        => await HeadlessGui.RunAsync(async () =>
+        {
+            await using var host = await HarnessHostFixture.CreateAsync("gdashstale", Ct);
+            await using var gui = await GuiTestEnvironment.CreateIsolatedAsync();
+            var options = FleetConnectionTests.TestOptions with { ClientName = "ux-gui-dash-stale" };
+            await using var fleet = new FleetWorkspace(new FleetWorkspaceServices(
+                new MachineStore(gui.App.Home), options, () => new FleetClient([MachineSpec.Local(host.Root)], options)));
+            fleet.Start();
+            var lease = await fleet.Find(MachineSpec.LocalName)!.WaitConnectedAsync(Ct);
+            var created = await lease.Client.CreateSessionAsync(host.Environment.App.Home.Root, Ct);
+            var agent = RemoteHostMultiClientTests.Agent(host, created.Id);
+            agent.Session.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
+
+            var guiSettings = new GuiSettings(gui.App.Home);
+            var initialSettings = guiSettings.Load();
+            using var dashboard = new DashboardViewModel(fleet, guiSettings, new SessionActions(fleet, gui.App.Home));
+
+            await GuiTestEnvironment.WaitForAsync(
+                fleet,
+                () => dashboard.Find(MachineSpec.LocalName, created.Id)?.HasUnreadCompletion == true);
+            var card = dashboard.Find(MachineSpec.LocalName, created.Id)!;
+            Assert.True(card.HasUnreadCompletion);
+
+            // Corrupting disk settings outside GuiSettings must not affect Dashboard.Refresh when snapshot is cached.
+            await File.WriteAllTextAsync(gui.App.Home.SettingsFile, "", Ct);
+            await GuiTestEnvironment.PumpAsync(dashboard.MarkReadCommand.ExecuteAsync(card));
+            Assert.False(card.HasUnreadCompletion);
+
+            dashboard.Refresh();
+            Assert.Same(card, dashboard.Find(MachineSpec.LocalName, created.Id));
+            Assert.False(card.HasUnreadCompletion);
+            Assert.Equal(initialSettings.RecentSessionCount, guiSettings.Load().RecentSessionCount);
         });
 
     private static SessionNodeViewModel? FindNode(MainViewModel viewModel, string sessionId)

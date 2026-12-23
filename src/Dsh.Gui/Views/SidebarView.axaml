@@ -164,17 +164,19 @@
                         Command="{Binding $parent[UserControl].((vm:MainViewModel)DataContext).Workspace.Dashboard.OpenCommand}"
                         CommandParameter="{Binding}">
                   <StackPanel VerticalAlignment="Center">
-                    <StackPanel Orientation="Horizontal" Spacing="6">
-                      <Ellipse Width="7" Height="7" Fill="{DynamicResource Brush.Accent}" VerticalAlignment="Center"
-                               IsVisible="{Binding HasUnreadSuccess}" ToolTip.Tip="有未读完成" />
-                      <Ellipse Width="7" Height="7" Fill="{DynamicResource Brush.Status.Error}" VerticalAlignment="Center"
-                               IsVisible="{Binding IsUnreadFailure}" ToolTip.Tip="未读失败" />
-                      <TextBlock Text="●" FontSize="{DynamicResource FontSize.Status}"
-                                 Foreground="{DynamicResource Brush.Status.Success}" VerticalAlignment="Center"
-                                 IsVisible="{Binding IsRunning}" />
-                      <TextBlock Text="{Binding Title}" Classes="Body" FontSize="{DynamicResource FontSize.List}"
-                                 TextTrimming="CharacterEllipsis" />
-                    </StackPanel>
+                    <Grid ColumnDefinitions="Auto,*">
+                      <StackPanel Grid.Column="0" Orientation="Horizontal">
+                        <Ellipse Width="7" Height="7" Margin="0,0,6,0" Fill="{DynamicResource Brush.Accent}" VerticalAlignment="Center"
+                                 IsVisible="{Binding HasUnreadSuccess}" ToolTip.Tip="有未读完成" />
+                        <Ellipse Width="7" Height="7" Margin="0,0,6,0" Fill="{DynamicResource Brush.Status.Error}" VerticalAlignment="Center"
+                                 IsVisible="{Binding IsUnreadFailure}" ToolTip.Tip="未读失败" />
+                        <TextBlock Text="●" Margin="0,0,6,0" FontSize="{DynamicResource FontSize.Status}"
+                                   Foreground="{DynamicResource Brush.Status.Success}" VerticalAlignment="Center"
+                                   IsVisible="{Binding IsRunning}" />
+                      </StackPanel>
+                      <TextBlock Grid.Column="1" Text="{Binding Title}" Classes="Body" FontSize="{DynamicResource FontSize.List}"
+                                 TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" />
+                    </Grid>
                     <TextBlock Classes="Tertiary" FontSize="{DynamicResource FontSize.Status}"
                                TextTrimming="CharacterEllipsis">
                       <Run Text="{Binding Machine}" />
@@ -226,17 +228,19 @@
                             Command="{Binding $parent[UserControl].((vm:MainViewModel)DataContext).OpenSessionCommand}"
                             CommandParameter="{Binding}">
                       <StackPanel>
-                        <StackPanel Orientation="Horizontal" Spacing="6">
-                          <Ellipse Width="7" Height="7" Fill="{DynamicResource Brush.Accent}" VerticalAlignment="Center"
-                                   IsVisible="{Binding HasUnreadSuccess}" ToolTip.Tip="有未读完成" />
-                          <Ellipse Width="7" Height="7" Fill="{DynamicResource Brush.Status.Error}" VerticalAlignment="Center"
-                                   IsVisible="{Binding IsUnreadFailure}" ToolTip.Tip="未读失败" />
-                          <TextBlock Text="●" FontSize="{DynamicResource FontSize.Status}"
-                                     Foreground="{DynamicResource Brush.Status.Success}" VerticalAlignment="Center"
-                                     IsVisible="{Binding IsRunning}" />
-                          <TextBlock Text="{Binding Title}" Classes="Body" FontSize="{DynamicResource FontSize.List}"
-                                     TextTrimming="CharacterEllipsis" />
-                        </StackPanel>
+                        <Grid ColumnDefinitions="Auto,*">
+                          <StackPanel Grid.Column="0" Orientation="Horizontal">
+                            <Ellipse Width="7" Height="7" Margin="0,0,6,0" Fill="{DynamicResource Brush.Accent}" VerticalAlignment="Center"
+                                     IsVisible="{Binding HasUnreadSuccess}" ToolTip.Tip="有未读完成" />
+                            <Ellipse Width="7" Height="7" Margin="0,0,6,0" Fill="{DynamicResource Brush.Status.Error}" VerticalAlignment="Center"
+                                     IsVisible="{Binding IsUnreadFailure}" ToolTip.Tip="未读失败" />
+                            <TextBlock Text="●" Margin="0,0,6,0" FontSize="{DynamicResource FontSize.Status}"
+                                       Foreground="{DynamicResource Brush.Status.Success}" VerticalAlignment="Center"
+                                       IsVisible="{Binding IsRunning}" />
+                          </StackPanel>
+                          <TextBlock Grid.Column="1" Text="{Binding Title}" Classes="Body" FontSize="{DynamicResource FontSize.List}"
+                                     TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" />
+                        </Grid>
                         <TextBlock Text="{Binding MatchSnippet}" Classes="Tertiary" FontSize="{DynamicResource FontSize.Status}"
                                    TextTrimming="CharacterEllipsis" IsVisible="{Binding HasMatchSnippet}" />
                       </StackPanel>

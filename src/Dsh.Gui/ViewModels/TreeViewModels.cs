@@ -7,6 +7,8 @@ namespace Dsh.Gui.ViewModels;
 /** 文件系统视图的一个目录节点: 子目录 + 该目录下打开的会话。 */
 public sealed partial class WorkspaceNodeViewModel : ObservableObject
 {
+    public WorkspaceNodeViewModel() => Sessions.CollectionChanged += (_, _) => OnPropertyChanged(nameof(Header));
+
     public required string Name { get; init; }
 
     public required string FullPath { get; init; }

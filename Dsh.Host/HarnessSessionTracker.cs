@@ -72,7 +72,7 @@ internal sealed class HarnessSessionTracker : IDisposable
         if (IsUserActivity(notification.Event))
             _registry.Touch(id, notification.Event.Time);
         if (notification.Event.Type == SessionEventTypes.TurnEnd && notification.Event.Data is TurnEndPayload turnEnd)
-            _registry.RecordTurnCompleted(id, turnEnd.Reason is TurnEndReason.Error);
+            _registry.RecordTurnCompleted(id, turnEnd.Reason.IsFailureOutcome());
         // 标题由首轮结束后的摘要更新产生, 与"谁在用"无关, 任何事件都要同步。
         _registry.SetTitle(id, notification.Session.Header.Title);
     }

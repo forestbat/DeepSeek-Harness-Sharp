@@ -9,6 +9,9 @@ namespace Dsh.Gui.Services;
  */
 public sealed class GuiSettings(HarnessHome home)
 {
+    private readonly Lock _cacheGate = new();
+    private GuiSettingsSnapshot? _cached;
+
     public const string Package = "@deepseek-ai/dsh-gui";
 
     public const string ThemeDark = "dark";
@@ -34,7 +37,16 @@ public sealed class GuiSettings(HarnessHome home)
     public event Action? Changed;
 
     public GuiSettingsSnapshot Load()
-        => GuiSettingsSnapshot.From(Parameters());
+    {
+        lock (_cacheGate)
+            return _cached ??= GuiSettingsSnapshot.From(Parameters());
+    }
+
+    public void InvalidateCache()
+    {
+        lock (_cacheGate)
+            _cached = null;
+    }
 
     public void Save(GuiSettingsSnapshot snapshot)
     {
@@ -42,6 +54,8 @@ public sealed class GuiSettings(HarnessHome home)
         var existing = settings.Plugins.GetValueOrDefault(Package);
         settings.Plugins[Package] = (existing ?? new PluginSetting()) with { Parameters = snapshot.ToParameters() };
         settings.SavePlugins(home);
+        lock (_cacheGate)
+            _cached = snapshot;
         Changed?.Invoke();
     }
 

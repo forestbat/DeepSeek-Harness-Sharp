@@ -311,6 +311,34 @@ public sealed class SessionDraftAndQueuePolishTests : IDisposable
             () => chat.DrainUi());
     }
 
+    [Fact]
+    public async Task Tui_ChatPane_StreamingChunksAndSubagentResult_KeepQueuedTailWithoutTranscriptChurn()
+    {
+        var (ctx, _, agent, home) = await CreateTuiEnvironmentAsync();
+        using var chat = new ChatWindow(ctx, agent, home);
+        agent.Session.Append(new TurnStartPayload(1));
+        var queued = MessageFactory.CreateUserText("queued during stream");
+        agent.Inbox.Append(InboxTargets.NextTurn, queued);
+        await WaitUntilAsync(
+            () => chat.InputPane.SnapshotLines().Any(line => line.Contains("⏸ 已排队: queued during stream", StringComparison.Ordinal)),
+            () => chat.DrainUi());
+
+        var queuedVersion = chat.InputPane.Renderer.QueuedVersion;
+        for (var i = 0; i < 10; i++)
+            agent.Session.Append(new AssistantChunkPayload(1, 0, new StreamChunk.TextDelta(0, $"chunk-{i} ")));
+        var callId = ToolCallId.Create("call-subagent-1");
+        agent.Session.Append(new ToolCallPayload(1, 0, callId, "agent", """{"description":"subagent-task"}"""));
+        agent.Session.Append(new ToolResultPayload(
+            1,
+            0,
+            MessageFactory.CreateToolResultMessage(callId, [new TextBlock("done")], isError: false),
+            null), new SurfaceOp.Append());
+        chat.DrainUi();
+
+        Assert.Equal(queuedVersion, chat.InputPane.Renderer.QueuedVersion);
+        Assert.Contains(chat.InputPane.SnapshotLines(), line => line.Contains("⏸ 已排队: queued during stream", StringComparison.Ordinal));
+    }
+
     private async Task<(Context Ctx, AgentRegistry Agents, AgentLoopAgent Agent, HarnessHome Home)> CreateTuiEnvironmentAsync()
     {
         var ctx = new Context();

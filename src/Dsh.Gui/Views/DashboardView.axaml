@@ -170,14 +170,16 @@
                                         <TextBlock Text="{Binding BadgeGlyph}" />
                                       </Border>
                                       <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                        <StackPanel Orientation="Horizontal" Spacing="6" IsVisible="{Binding !IsRenaming}">
-                                          <Ellipse Width="7" Height="7" Fill="{DynamicResource Brush.Accent}" VerticalAlignment="Center"
-                                                   IsVisible="{Binding HasUnreadSuccess}" ToolTip.Tip="有未读完成" />
-                                          <Ellipse Width="7" Height="7" Fill="{DynamicResource Brush.Status.Error}" VerticalAlignment="Center"
-                                                   IsVisible="{Binding IsUnreadFailure}" ToolTip.Tip="未读失败" />
-                                          <TextBlock Text="{Binding Title}" Classes="Body" FontWeight="SemiBold"
+                                        <Grid ColumnDefinitions="Auto,*" IsVisible="{Binding !IsRenaming}">
+                                          <StackPanel Grid.Column="0" Orientation="Horizontal">
+                                            <Ellipse Width="7" Height="7" Margin="0,0,6,0" Fill="{DynamicResource Brush.Accent}" VerticalAlignment="Center"
+                                                     IsVisible="{Binding HasUnreadSuccess}" ToolTip.Tip="有未读完成" />
+                                            <Ellipse Width="7" Height="7" Margin="0,0,6,0" Fill="{DynamicResource Brush.Status.Error}" VerticalAlignment="Center"
+                                                     IsVisible="{Binding IsUnreadFailure}" ToolTip.Tip="未读失败" />
+                                          </StackPanel>
+                                          <TextBlock Grid.Column="1" Text="{Binding Title}" Classes="Body" FontWeight="SemiBold"
                                                      TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" />
-                                        </StackPanel>
+                                        </Grid>
                                         <TextBox Text="{Binding RenameDraft, Mode=TwoWay}" IsVisible="{Binding IsRenaming}"
                                                  AttachedToVisualTree="OnRenameAttached"
                                                  KeyDown="OnRenameKeyDown"
@@ -242,13 +244,15 @@
                                       ContextRequested="OnSessionContextRequested">
                                 <Grid ColumnDefinitions="2*,*,*,Auto,Auto,Auto,Auto" ColumnSpacing="10">
                                   <StackPanel Grid.Column="0" VerticalAlignment="Center">
-                                    <StackPanel Orientation="Horizontal" Spacing="6" IsVisible="{Binding !IsRenaming}">
-                                      <Ellipse Width="7" Height="7" Fill="{DynamicResource Brush.Accent}" VerticalAlignment="Center"
-                                               IsVisible="{Binding HasUnreadSuccess}" ToolTip.Tip="有未读完成" />
-                                      <Ellipse Width="7" Height="7" Fill="{DynamicResource Brush.Status.Error}" VerticalAlignment="Center"
-                                               IsVisible="{Binding IsUnreadFailure}" ToolTip.Tip="未读失败" />
-                                      <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
-                                    </StackPanel>
+                                    <Grid ColumnDefinitions="Auto,*" IsVisible="{Binding !IsRenaming}">
+                                      <StackPanel Grid.Column="0" Orientation="Horizontal">
+                                        <Ellipse Width="7" Height="7" Margin="0,0,6,0" Fill="{DynamicResource Brush.Accent}" VerticalAlignment="Center"
+                                                 IsVisible="{Binding HasUnreadSuccess}" ToolTip.Tip="有未读完成" />
+                                        <Ellipse Width="7" Height="7" Margin="0,0,6,0" Fill="{DynamicResource Brush.Status.Error}" VerticalAlignment="Center"
+                                                 IsVisible="{Binding IsUnreadFailure}" ToolTip.Tip="未读失败" />
+                                      </StackPanel>
+                                      <TextBlock Grid.Column="1" Text="{Binding Title}" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" />
+                                    </Grid>
                                     <TextBox Text="{Binding RenameDraft, Mode=TwoWay}" IsVisible="{Binding IsRenaming}"
                                              AttachedToVisualTree="OnRenameAttached"
                                              KeyDown="OnRenameKeyDown"

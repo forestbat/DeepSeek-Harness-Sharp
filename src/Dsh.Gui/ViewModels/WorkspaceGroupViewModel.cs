@@ -56,12 +56,10 @@ public sealed partial class WorkspaceGroupViewModel : ObservableObject
 
     private void RefreshVisible()
     {
-        VisibleSessions.Clear();
-        if (IsExpanded)
-        {
-            foreach (var session in ShowAll ? Sessions : Sessions.Take(VisibleLimit))
-                VisibleSessions.Add(session);
-        }
+        IReadOnlyList<SessionNodeViewModel> next = IsExpanded
+            ? [.. (ShowAll ? Sessions : Sessions.Take(VisibleLimit))]
+            : [];
+        CollectionSync.Sync(VisibleSessions, next);
         OnPropertyChanged(nameof(HasMore));
         OnPropertyChanged(nameof(ShowToggle));
         OnPropertyChanged(nameof(ShowAllLabel));

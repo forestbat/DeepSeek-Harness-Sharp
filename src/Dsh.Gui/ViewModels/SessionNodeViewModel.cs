@@ -1,5 +1,6 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using Dsh.Llm;
+using Dsh.RemoteHost;
 
 namespace Dsh.Gui.ViewModels;
 
@@ -79,5 +80,22 @@ public sealed partial class SessionNodeViewModel : ObservableObject
     {
         _ = value;
         OnPropertyChanged(nameof(RenameEditor));
+    }
+
+    internal void ApplyUnread(RemoteSessionSummary summary, bool isFocused)
+    {
+        var unreadState = summary.UnreadState(isFocused);
+        HasUnreadCompletion = unreadState != SessionUnreadState.None;
+        LastCompletionFailed = summary.LastCompletionFailed;
+        IsManualUnread = summary.ManualUnread;
+    }
+
+    internal void UpdateFromSummary(RemoteSessionSummary summary, bool isFocused)
+    {
+        Title = summary.Title ?? summary.SessionId;
+        IsLive = summary.Status != HostSessionStatuses.Exited;
+        IsRunning = summary.Status == HostSessionStatuses.Running;
+        ApplyUnread(summary, isFocused);
+        RelativeTime = RelativeTimeText.Format(DateTimeOffset.FromUnixTimeMilliseconds(summary.LastActivityAt));
     }
 }

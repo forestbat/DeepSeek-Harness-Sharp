@@ -87,13 +87,13 @@ public sealed partial class SessionCardViewModel(string machine, RemoteSessionSu
     [NotifyPropertyChangedFor(nameof(CanMarkUnread))]
     private bool _isFocusedView;
 
-    public bool HasUnreadCompletion => Session.IsUnread(IsFocusedView);
+    public bool HasUnreadCompletion => Session.UnreadState(IsFocusedView) != SessionUnreadState.None;
 
     public bool LastCompletionFailed => Session.LastCompletionFailed;
 
-    public bool IsUnreadFailure => Session.IsUnreadFailure(IsFocusedView);
+    public bool IsUnreadFailure => Session.UnreadState(IsFocusedView) == SessionUnreadState.Failure;
 
-    public bool HasUnreadSuccess => HasUnreadCompletion && !LastCompletionFailed;
+    public bool HasUnreadSuccess => Session.UnreadState(IsFocusedView) == SessionUnreadState.Success;
 
     public bool CanMarkRead => HasUnreadCompletion;
 
@@ -112,14 +112,119 @@ public sealed partial class SessionCardViewModel(string machine, RemoteSessionSu
         OnPropertyChanged(nameof(RenameEditor));
     }
 
+    private bool _suppressStateNotify;
+
     public void Update(RemoteSessionSummary session, MachineConnectionState machineState)
     {
+        var previousSession = Session;
+        var previousState = MachineState;
+        if (session == previousSession && machineState == previousState)
+            return;
+
         Session = session;
-        MachineState = machineState;
-        OnPropertyChanged(string.Empty);
+        var stateChanged = machineState != previousState;
+        if (stateChanged)
+        {
+            _suppressStateNotify = true;
+            try
+            {
+                MachineState = machineState;
+            }
+            finally
+            {
+                _suppressStateNotify = false;
+            }
+            NotifyMachineStateDerived();
+        }
+        NotifySessionChanges(previousSession, session, previousState, machineState);
     }
 
     public void RefreshActivityText() => OnPropertyChanged(nameof(LastActivityText));
 
-    partial void OnMachineStateChanged(MachineConnectionState value) => OnPropertyChanged(string.Empty);
+    partial void OnMachineStateChanged(MachineConnectionState value)
+    {
+        if (!_suppressStateNotify)
+            NotifyMachineStateDerived();
+    }
+
+    private void NotifyMachineStateDerived()
+    {
+        OnPropertyChanged(nameof(IsMachineOnline));
+        OnPropertyChanged(nameof(StatusLabel));
+        OnPropertyChanged(nameof(NeedsAttention));
+        OnPropertyChanged(nameof(IsRunning));
+        OnPropertyChanged(nameof(IsIdle));
+        OnPropertyChanged(nameof(CanStop));
+        OnPropertyChanged(nameof(CanResume));
+    }
+
+    private void NotifySessionChanges(
+        RemoteSessionSummary previous,
+        RemoteSessionSummary current,
+        MachineConnectionState previousState,
+        MachineConnectionState currentState)
+    {
+        var titleChanged = !string.Equals(previous.Title, current.Title, StringComparison.Ordinal);
+        var projectChanged = !string.Equals(previous.ProjectPath, current.ProjectPath, StringComparison.Ordinal);
+        var kindChanged = !string.Equals(previous.Kind, current.Kind, StringComparison.Ordinal)
+            || !string.Equals(previous.AgentKind, current.AgentKind, StringComparison.Ordinal);
+        if (titleChanged)
+            OnPropertyChanged(nameof(Title));
+        if (projectChanged)
+        {
+            OnPropertyChanged(nameof(ProjectPath));
+            OnPropertyChanged(nameof(ProjectName));
+        }
+        if (kindChanged)
+        {
+            OnPropertyChanged(nameof(Kind));
+            OnPropertyChanged(nameof(AgentKind));
+            OnPropertyChanged(nameof(AgentLabel));
+            OnPropertyChanged(nameof(KindLabel));
+            OnPropertyChanged(nameof(BadgeGlyph));
+            OnPropertyChanged(nameof(BadgeBrush));
+            OnPropertyChanged(nameof(CanResume));
+        }
+        if (titleChanged || projectChanged || kindChanged)
+            OnPropertyChanged(nameof(SearchText));
+        if (!string.Equals(previous.Status, current.Status, StringComparison.Ordinal))
+        {
+            OnPropertyChanged(nameof(Status));
+            OnPropertyChanged(nameof(IsExited));
+            if (previousState == currentState)
+            {
+                OnPropertyChanged(nameof(StatusLabel));
+                OnPropertyChanged(nameof(NeedsAttention));
+                OnPropertyChanged(nameof(IsRunning));
+                OnPropertyChanged(nameof(IsIdle));
+                OnPropertyChanged(nameof(CanStop));
+                OnPropertyChanged(nameof(CanResume));
+            }
+        }
+        if (previous.PendingCount != current.PendingCount)
+        {
+            OnPropertyChanged(nameof(PendingCount));
+            OnPropertyChanged(nameof(HasPending));
+            OnPropertyChanged(nameof(PendingLabel));
+            OnPropertyChanged(nameof(NeedsAttention));
+        }
+        if (previous.LastActivityAt != current.LastActivityAt)
+        {
+            OnPropertyChanged(nameof(LastActivityAt));
+            OnPropertyChanged(nameof(LastActivityText));
+        }
+        if (previous.ExitCode != current.ExitCode)
+            OnPropertyChanged(nameof(ExitLabel));
+        if (previous.UnreadState(IsFocusedView) != current.UnreadState(IsFocusedView)
+            || previous.LastCompletionFailed != current.LastCompletionFailed
+            || previous.ManualUnread != current.ManualUnread)
+        {
+            OnPropertyChanged(nameof(HasUnreadCompletion));
+            OnPropertyChanged(nameof(LastCompletionFailed));
+            OnPropertyChanged(nameof(IsUnreadFailure));
+            OnPropertyChanged(nameof(HasUnreadSuccess));
+            OnPropertyChanged(nameof(CanMarkRead));
+            OnPropertyChanged(nameof(CanMarkUnread));
+        }
+    }
 }

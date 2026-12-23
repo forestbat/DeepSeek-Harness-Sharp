@@ -68,6 +68,10 @@ public abstract record TurnEndReason
 {
     public abstract string Kind { get; }
 
+    /** Whether this turn outcome counts as a failed completion across all session trackers. */
+    public bool IsFailureOutcome()
+        => this is Error or Blocked or Unknown or Aborted { Reason: not AgentCancelCause.User };
+
     public sealed record Completed : TurnEndReason
     {
         public override string Kind => "completed";

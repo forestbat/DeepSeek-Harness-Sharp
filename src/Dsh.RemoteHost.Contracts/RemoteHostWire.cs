@@ -519,6 +519,13 @@ public sealed record RemoteRepairResult(int Count, string Detail);
 
 
 
+public enum SessionUnreadState
+{
+    None,
+    Success,
+    Failure,
+}
+
 /** The single host-side session summary: authoritative header plus execution/registry state. */
 public sealed record RemoteSessionSummary
 {
@@ -547,6 +554,11 @@ public sealed record RemoteSessionSummary
 
     public bool IsUnreadFailure(bool isFocusedSession = false)
         => IsUnread(isFocusedSession) && LastCompletionFailed;
+
+    public SessionUnreadState UnreadState(bool isFocusedSession = false)
+        => !IsUnread(isFocusedSession)
+            ? SessionUnreadState.None
+            : LastCompletionFailed ? SessionUnreadState.Failure : SessionUnreadState.Success;
 
     public string Id => Header.Id.Value;
     public string SessionId => Header.Id.Value;

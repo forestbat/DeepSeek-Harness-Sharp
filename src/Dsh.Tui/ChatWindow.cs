@@ -11,7 +11,9 @@ using Dsh.RemoteHost;
 using Dsh.Tui.Services;
 using Dsh.Checkpoints;
 using Dsh.Sdk;
+using Dsh.Transport;
 using Dsh.Agent;
+using StreamJsonRpc;
 
 namespace Dsh.Tui;
 
@@ -39,9 +41,11 @@ public sealed partial class ChatWindow : IDisposable
     private readonly List<OverviewItem> _overviewItems = [];
     private readonly List<SubagentNode> _agentItems = [];
     private readonly Dictionary<string, int> _lastAutoAckedTurn = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _autoAckInFlight = new(StringComparer.Ordinal);
     private IReadOnlyList<MentionSessionInfo>? _sessionInfos;
     private IReadOnlyList<RemoteSessionSummary> _sessionSummaries = [];
-    private int _summaryRefreshing;
+    private Dictionary<string, RemoteSessionSummary> _summaryById = new(StringComparer.Ordinal);
+    private int _summaryRefreshState;
     private IReadOnlyList<string> _skillCandidates = [];
     private readonly Dictionary<string, IdeHistoryMoment> _ideTimelineMoments = new(StringComparer.Ordinal);
     private (SessionId Session, string Target, IReadOnlyList<IdeRestorePreview> Previews)? _ideRestorePreview;
@@ -99,7 +103,8 @@ public sealed partial class ChatWindow : IDisposable
         _sessions = sessions ?? new LocalTuiSessions(
             persistence ?? ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName)!,
             ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!,
-            ctx);
+            ctx,
+            home);
         MaintenancePresenter = ctx.Get<IContextMaintenancePresenter>(IContextMaintenancePresenter.ServiceName, false);
         _home = home;
         _persistence = persistence;
@@ -227,55 +232,109 @@ public sealed partial class ChatWindow : IDisposable
 
     internal async Task RefreshSessionSummariesAsync()
     {
-        if (Interlocked.CompareExchange(ref _summaryRefreshing, 1, 0) != 0)
+        var previous = Interlocked.CompareExchange(ref _summaryRefreshState, 1, 0);
+        if (previous != 0)
+        {
+            if (previous == 1)
+                Interlocked.CompareExchange(ref _summaryRefreshState, 2, 1);
             return;
+        }
         try
         {
-            var summaries = await _sessions.ListSummariesAsync(_lifetime.Token).ConfigureAwait(false);
-            QueueAction(() => ApplySummariesSnapshot(summaries));
+            while (!_lifetime.IsCancellationRequested)
+            {
+                var summaries = await _sessions.ListSummariesAsync(_lifetime.Token).ConfigureAwait(false);
+                QueueAction(() => ApplySummariesSnapshot(summaries));
+                if (Interlocked.CompareExchange(ref _summaryRefreshState, 0, 1) == 1)
+                    break;
+                Interlocked.Exchange(ref _summaryRefreshState, 1);
+            }
         }
-        catch (Exception error) when (error is OperationCanceledException or IOException or ObjectDisposedException)
+        catch (Exception error) when (IsReadStateFailure(error))
         {
-        }
-        finally
-        {
-            Interlocked.Exchange(ref _summaryRefreshing, 0);
+            Interlocked.Exchange(ref _summaryRefreshState, 0);
         }
     }
 
     private void ApplySummariesSnapshot(IReadOnlyList<RemoteSessionSummary> summaries)
     {
-        _sessionSummaries = summaries;
-        AutoAcknowledgeFocusedIfNeeded(summaries);
-        if (_overviewActive)
-            RefreshOverviewItems();
-        Invalidate();
+        var changed = !SummariesEqual(_sessionSummaries, summaries);
+        if (changed)
+        {
+            _sessionSummaries = summaries;
+            var byId = new Dictionary<string, RemoteSessionSummary>(summaries.Count, StringComparer.Ordinal);
+            foreach (var summary in summaries)
+                byId[summary.SessionId] = summary;
+            _summaryById = byId;
+            if (_overviewActive)
+                RefreshOverviewItems();
+            Invalidate();
+        }
+        AutoAcknowledgeFocusedIfNeeded();
     }
 
-    private void AutoAcknowledgeFocusedIfNeeded(IReadOnlyList<RemoteSessionSummary> summaries)
+    private static bool SummariesEqual(IReadOnlyList<RemoteSessionSummary> left, IReadOnlyList<RemoteSessionSummary> right)
+    {
+        if (ReferenceEquals(left, right))
+            return true;
+        if (left.Count != right.Count)
+            return false;
+        for (var i = 0; i < left.Count; i++)
+        {
+            if (left[i] != right[i])
+                return false;
+        }
+        return true;
+    }
+
+    private void AutoAcknowledgeFocusedIfNeeded()
     {
         if (FocusedPane is not ChatPane focused)
             return;
         var sessionId = focused.Agent.Session.Id.Value;
-        var summary = summaries.FirstOrDefault(item => string.Equals(item.SessionId, sessionId, StringComparison.Ordinal));
-        if (summary is null || summary.ManualUnread || summary.CompletedTurn <= summary.ReadTurn)
+        if (!_summaryById.TryGetValue(sessionId, out var summary)
+            || summary.ManualUnread
+            || summary.CompletedTurn <= summary.ReadTurn)
+        {
             return;
-        if (_lastAutoAckedTurn.TryGetValue(sessionId, out var acked) && acked >= summary.CompletedTurn)
-            return;
-        _lastAutoAckedTurn[sessionId] = summary.CompletedTurn;
-        _ = SetReadStateAsync(sessionId, acknowledgeThroughTurn: summary.CompletedTurn, manualUnread: null);
+        }
+        lock (_gate)
+        {
+            if (_lastAutoAckedTurn.TryGetValue(sessionId, out var acked) && acked >= summary.CompletedTurn)
+                return;
+            if (_autoAckInFlight.TryGetValue(sessionId, out var inFlight) && inFlight >= summary.CompletedTurn)
+                return;
+            _autoAckInFlight[sessionId] = summary.CompletedTurn;
+        }
+        _ = AcknowledgeTurnAsync(sessionId, summary.CompletedTurn);
+    }
+
+    private async Task AcknowledgeTurnAsync(string sessionId, int completedTurn)
+    {
+        try
+        {
+            var updated = await TrySetReadStateAsync(sessionId, acknowledgeThroughTurn: completedTurn, manualUnread: null)
+                .ConfigureAwait(false);
+            if (updated is not null && !updated.ManualUnread && updated.ReadTurn >= completedTurn)
+            {
+                lock (_gate)
+                    _lastAutoAckedTurn[sessionId] = Math.Max(_lastAutoAckedTurn.GetValueOrDefault(sessionId), updated.CompletedTurn);
+            }
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                if (_autoAckInFlight.TryGetValue(sessionId, out var recorded) && recorded == completedTurn)
+                    _autoAckInFlight.Remove(sessionId);
+            }
+        }
     }
 
     internal void NotifyTurnCompleted(ChatPane pane, bool failed)
     {
         var sessionId = pane.Agent.Session.Id.Value;
-        _sessions.RecordLocalCompletion(sessionId, failed);
-        if (ReferenceEquals(pane, FocusedPane))
-        {
-            _ = SetReadStateAsync(sessionId, acknowledgeThroughTurn: int.MaxValue, manualUnread: null);
-            return;
-        }
-        _ = RefreshSessionSummariesAsync();
+        _sessions.RecordLocalCompletion(sessionId, failed, acknowledgeIfNotManualUnread: ReferenceEquals(pane, FocusedPane));
     }
 
     internal void NotifyPaneSessionChanged(ChatPane pane)
@@ -288,8 +347,8 @@ public sealed partial class ChatWindow : IDisposable
     internal void NotifyUserMessageSent(ChatPane pane)
     {
         var sessionId = pane.Agent.Session.Id.Value;
-        if (SummaryFor(sessionId)?.IsUnread(isFocusedSession: true) == true)
-            _ = SetReadStateAsync(sessionId, acknowledgeThroughTurn: int.MaxValue, manualUnread: false);
+        if (_summaryById.GetValueOrDefault(sessionId)?.IsUnread(isFocusedSession: true) == true)
+            _ = TrySetReadStateAsync(sessionId, acknowledgeThroughTurn: int.MaxValue, manualUnread: false);
     }
 
     internal Task<RemoteInboxMutationResult?> EditQueuedMessageAsync(string sessionId, string messageId, string text, CancellationToken cancellationToken)
@@ -299,53 +358,89 @@ public sealed partial class ChatWindow : IDisposable
         => _sessions.CancelQueuedMessageAsync(sessionId, messageId, cancellationToken);
 
     private void AcknowledgeFocusedSession(string sessionId)
-        => _ = SetReadStateAsync(sessionId, acknowledgeThroughTurn: int.MaxValue, manualUnread: false);
+    {
+        if (_summaryById.TryGetValue(sessionId, out var summary)
+            && !summary.ManualUnread
+            && summary.CompletedTurn <= summary.ReadTurn)
+        {
+            return;
+        }
+        if (summary is null && _sessions is LocalTuiSessions)
+            return;
+        _ = TrySetReadStateAsync(sessionId, acknowledgeThroughTurn: int.MaxValue, manualUnread: false);
+    }
 
-    private async Task<RemoteSessionSummary?> SetReadStateAsync(string sessionId, int? acknowledgeThroughTurn, bool? manualUnread)
+    private async Task<RemoteSessionSummary?> TrySetReadStateAsync(string sessionId, int? acknowledgeThroughTurn, bool? manualUnread)
     {
         try
         {
-            var updated = await _sessions
-                .SetSessionReadStateAsync(sessionId, acknowledgeThroughTurn, manualUnread, _lifetime.Token)
-                .ConfigureAwait(false);
-            if (updated is not null)
-                QueueAction(() => ApplyUpdatedSummary(updated));
-            else
-                await RefreshSessionSummariesAsync().ConfigureAwait(false);
-            return updated;
+            return await SetReadStateCoreAsync(sessionId, acknowledgeThroughTurn, manualUnread).ConfigureAwait(false);
         }
-        catch (Exception error) when (error is OperationCanceledException or IOException or ObjectDisposedException)
+        catch (Exception error) when (IsReadStateFailure(error))
         {
             return null;
         }
     }
 
+    private async Task<RemoteSessionSummary?> SetReadStateCoreAsync(string sessionId, int? acknowledgeThroughTurn, bool? manualUnread)
+    {
+        var updated = await _sessions
+            .SetSessionReadStateAsync(sessionId, acknowledgeThroughTurn, manualUnread, _lifetime.Token)
+            .ConfigureAwait(false);
+        if (updated is not null)
+            QueueAction(() => ApplyUpdatedSummary(updated));
+        else
+            await RefreshSessionSummariesAsync().ConfigureAwait(false);
+        return updated;
+    }
+
+    private static bool IsReadStateFailure(Exception error)
+        => error is OperationCanceledException or IOException or ObjectDisposedException
+            or RemoteRpcException or JsonRpcException or InvalidOperationException;
+
     private void ApplyUpdatedSummary(RemoteSessionSummary updated)
     {
-        List<RemoteSessionSummary> next = [.. _sessionSummaries.Where(item => !string.Equals(item.SessionId, updated.SessionId, StringComparison.Ordinal)), updated];
+        var next = new List<RemoteSessionSummary>(_sessionSummaries.Count + 1);
+        var replaced = false;
+        foreach (var item in _sessionSummaries)
+        {
+            if (string.Equals(item.SessionId, updated.SessionId, StringComparison.Ordinal))
+            {
+                next.Add(updated);
+                replaced = true;
+            }
+            else
+            {
+                next.Add(item);
+            }
+        }
+        if (!replaced)
+            next.Add(updated);
         _sessionSummaries = next;
+        _summaryById[updated.SessionId] = updated;
         if (updated.ReadTurn >= updated.CompletedTurn && !updated.ManualUnread)
-            _lastAutoAckedTurn[updated.SessionId] = updated.CompletedTurn;
+        {
+            lock (_gate)
+                _lastAutoAckedTurn[updated.SessionId] = updated.CompletedTurn;
+        }
         if (_overviewActive)
             RefreshOverviewItems();
         Invalidate();
     }
 
-    private RemoteSessionSummary? SummaryFor(string sessionId, IReadOnlyList<RemoteSessionSummary>? source = null)
-        => (source ?? _sessionSummaries).FirstOrDefault(item => string.Equals(item.SessionId, sessionId, StringComparison.Ordinal));
-
     private bool IsSessionFocusedInWindow(string sessionId)
         => FocusedPane is ChatPane focused && string.Equals(focused.Agent.Session.Id.Value, sessionId, StringComparison.Ordinal);
 
-    internal string UnreadMarker(string sessionId, IReadOnlyList<RemoteSessionSummary>? source = null)
-    {
-        if (SummaryFor(sessionId, source) is not { } summary)
-            return "";
-        var focused = IsSessionFocusedInWindow(sessionId);
-        if (!summary.IsUnread(focused))
-            return "";
-        return summary.IsUnreadFailure(focused) ? "[!] " : "[•] ";
-    }
+    internal string UnreadMarker(string sessionId, IReadOnlyDictionary<string, RemoteSessionSummary>? source = null)
+        => FormatUnreadMarker((source ?? _summaryById).GetValueOrDefault(sessionId), IsSessionFocusedInWindow(sessionId));
+
+    private static string FormatUnreadMarker(RemoteSessionSummary? summary, bool focused)
+        => summary?.UnreadState(focused) switch
+        {
+            SessionUnreadState.Failure => "[!] ",
+            SessionUnreadState.Success => "[•] ",
+            _ => "",
+        };
 
     public bool ExitRequested => _exitRequested;
 
@@ -2137,13 +2232,14 @@ public sealed partial class ChatWindow : IDisposable
         var sessions = CurrentSessions();
         if (raw.Length == 0)
         {
-            IReadOnlyList<RemoteSessionSummary>? latestSummaries = null;
+            IReadOnlyDictionary<string, RemoteSessionSummary>? latestSummaries = null;
             try
             {
-                latestSummaries = await _sessions.ListSummariesAsync(_lifetime.Token).ConfigureAwait(false);
-                QueueAction(() => ApplySummariesSnapshot(latestSummaries));
+                var fetched = await _sessions.ListSummariesAsync(_lifetime.Token).ConfigureAwait(false);
+                latestSummaries = fetched.ToDictionary(item => item.SessionId, StringComparer.Ordinal);
+                QueueAction(() => ApplySummariesSnapshot(fetched));
             }
-            catch (Exception error) when (error is OperationCanceledException or IOException or ObjectDisposedException)
+            catch (Exception error) when (IsReadStateFailure(error))
             {
             }
             if (sessions.Count == 0)
@@ -2179,7 +2275,7 @@ public sealed partial class ChatWindow : IDisposable
         var sessionId = targetId.Length > 0 ? targetId : pane.Agent.Session.Id.Value;
         try
         {
-            await SetReadStateAsync(
+            await SetReadStateCoreAsync(
                 sessionId,
                 acknowledgeThroughTurn: unread ? null : int.MaxValue,
                 manualUnread: unread).ConfigureAwait(false);
@@ -2878,7 +2974,7 @@ public sealed partial class ChatWindow : IDisposable
     {
         if (ResolveOverviewSessionId(_overviewItems.ElementAtOrDefault(_overviewIndex)) is not { } sessionId)
             return;
-        _ = SetReadStateAsync(
+        _ = TrySetReadStateAsync(
             sessionId,
             acknowledgeThroughTurn: unread ? null : int.MaxValue,
             manualUnread: unread);

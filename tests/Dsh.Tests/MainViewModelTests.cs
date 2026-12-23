@@ -465,15 +465,13 @@ public sealed class MainViewModelTests
         {
             environment.Agent.Followup(MessageFactory.CreateUserText("Verify the background session running indicator."));
             await GuiTestEnvironment.PumpAsync(entered.Task);
-            await GuiTestEnvironment.WaitForAsync(viewModel.Workspaces,
-                () => FindNode(viewModel, session.Id) is { IsRunning: true });
+            await GuiTestEnvironment.WaitForAsync(node, () => node.IsRunning);
             Assert.Equal(AgentStatus.Running, environment.Agent.Status);
             Assert.True(FindNode(viewModel, session.Id)!.IsRunning);
 
             release.TrySetResult(new PreStepDecision.Reject());
             await GuiTestEnvironment.PumpAsync(environment.Agent.WhenIdle());
-            await GuiTestEnvironment.WaitForAsync(viewModel.Workspaces,
-                () => FindNode(viewModel, session.Id) is { IsRunning: false });
+            await GuiTestEnvironment.WaitForAsync(node, () => !node.IsRunning);
             Assert.Equal(AgentStatus.Idle, environment.Agent.Status);
             Assert.False(FindNode(viewModel, session.Id)!.IsRunning);
             Assert.DoesNotContain(session.SnapshotEvents(), item => item.Data is StepStartPayload);
@@ -947,8 +945,11 @@ public sealed class MainViewModelTests
         Assert.True(viewModel.IsSearchOpen);
         viewModel.SearchText = "platypus";
 
-        await GuiTestEnvironment.WaitForAsync(viewModel.Workspaces,
-            () => FindNode(viewModel, environment.Agent.Id) is { HasMatchSnippet: true });
+        if (FindNode(viewModel, environment.Agent.Id) is { } searchNode)
+            await GuiTestEnvironment.WaitForAsync(searchNode, () => searchNode.HasMatchSnippet);
+        else
+            await GuiTestEnvironment.WaitForAsync(viewModel.Workspaces,
+                () => FindNode(viewModel, environment.Agent.Id) is { HasMatchSnippet: true });
         var node = FindNode(viewModel, environment.Agent.Id);
 
         Assert.NotNull(node);

@@ -54,7 +54,8 @@ public static class TuiRunner
                 ? (ITuiSessions)new LocalTuiSessions(
                     app.Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName)!,
                     app.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!,
-                    app.Ctx)
+                    app.Ctx,
+                    app.Home)
                 : new RemoteTuiSessions(localHost, app.Ctx);
             var (agent, resumeError) = await CreateOrResumeAgentAsync(app, agents, cwd, resumeSessionId);
             if (agent is null)
@@ -365,7 +366,8 @@ public static class TuiRunner
             ? new LocalTuiSessions(
                 app.Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName)!,
                 app.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!,
-                app.Ctx)
+                app.Ctx,
+                app.Home)
             : new RemoteTuiSessions(localHost, app.Ctx);
         var (agent, resumeError) = CreateOrResumeAgentAsync(app, agents, cwd, resumeSessionId).GetAwaiter().GetResult();
         if (agent is null)

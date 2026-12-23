@@ -54,6 +54,7 @@ public sealed class ChoicePromptState
     public int FocusedIndex { get; private set; }
     public bool CustomFocused { get; private set; }
     public int CustomCursor { get; set; }
+    public int SelectionVersion { get; private set; }
     public bool HasUserEdit { get; private set; }
     public string CustomText
     {
@@ -118,6 +119,7 @@ public sealed class ChoicePromptState
             return;
         Focus(index);
         HasUserEdit = true;
+        SelectionVersion++;
         if (!Prompt.MultiSelect)
         {
             _selected.Clear();
@@ -145,6 +147,7 @@ public sealed class ChoicePromptState
         }
         CustomText = customText ?? "";
         HasUserEdit = hasUserEdit || _selected.Count > 0 || !string.IsNullOrWhiteSpace(CustomText);
+        SelectionVersion++;
     }
 
     public static string? FormatUnfinishedSummary(

@@ -1,4 +1,7 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Dsh.Agent;
+using Dsh.Boot;
 using Dsh.Core;
 using Dsh.Interaction;
 using Dsh.Llm;
@@ -6,7 +9,9 @@ using Dsh.RemoteHost;
 using Dsh.Runtime;
 using Dsh.Runtime.Events;
 using Dsh.Sdk;
+using Dsh.Transport;
 using Dsh.Workspace;
+using StreamJsonRpc;
 
 namespace Dsh.Tui;
 
@@ -31,7 +36,7 @@ public interface ITuiSessions
     Task<RemoteSessionSummary?> SetSessionReadStateAsync(string sessionId, int? acknowledgeThroughTurn, bool? manualUnread, CancellationToken cancellationToken);
 
     /** Records a local turn completion so standalone TUI mode tracks unread completion indicators. */
-    void RecordLocalCompletion(string sessionId, bool failed);
+    void RecordLocalCompletion(string sessionId, bool failed, bool acknowledgeIfNotManualUnread = false);
 
     event Action? SummariesChanged;
 
@@ -75,11 +80,19 @@ public interface ITuiSessions
 /** 一个会话视图: `Lifetime` 释放后不再跟随事件(会话本身不受影响)。 */
 public readonly record struct TuiSessionView(Session Session, IDisposable Lifetime);
 
+internal sealed record LocalReadState(int CompletedTurn, bool LastFailed, int ReadTurn, bool ManualUnread, long LastActivityAt);
+
+[JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
+[JsonSerializable(typeof(Dictionary<string, LocalReadState>))]
+internal partial class LocalReadStateJsonContext : JsonSerializerContext;
+
 /** 本进程就是 harness: 会话目录与动作都在本地库上。 */
-public sealed class LocalTuiSessions(ISessionPersistence? persistence, AgentRegistry registry, Context ctx) : ITuiSessions
+public sealed class LocalTuiSessions(ISessionPersistence? persistence, AgentRegistry registry, Context ctx, HarnessHome? home = null) : ITuiSessions
 {
-    private readonly Dictionary<string, (int CompletedTurn, bool LastFailed, int ReadTurn, bool ManualUnread)> _readStates = new(StringComparer.Ordinal);
+    private readonly string? _statePath = home is null ? null : Path.Combine(home.HostPath, "tui-read-states.json");
+    private readonly Dictionary<string, LocalReadState> _readStates = LoadStates(home);
     private readonly Lock _stateGate = new();
+    private readonly SemaphoreSlim _saveGate = new(1, 1);
     private Action? _changed;
     private Action? _summariesChanged;
 
@@ -128,30 +141,36 @@ public sealed class LocalTuiSessions(ISessionPersistence? persistence, AgentRegi
     }
 
     public Task<IReadOnlyList<RemoteSessionSummary>> ListSummariesAsync(CancellationToken cancellationToken)
-    {
-        var byId = new Dictionary<string, RemoteSessionSummary>(StringComparer.OrdinalIgnoreCase);
-        foreach (var snapshot in persistence?.List() ?? [])
+        => Task.Run<IReadOnlyList<RemoteSessionSummary>>(() =>
         {
-            if (snapshot.Header.IsSubagent || snapshot.EventCount == 0)
-                continue;
-            byId[snapshot.Header.Id.Value] = WithLocalState(new RemoteSessionSummary(
-                snapshot.Header.Id.Value, HostSessionKinds.Harness, HostAgentKinds.Dsharp,
-                snapshot.Header.Cwd, snapshot.Header.Title, HostSessionStatuses.Exited,
-                snapshot.Header.CreatedAt, snapshot.Header.CreatedAt, 0, null));
-        }
-        foreach (var agent in registry.List())
-        {
-            if (agent.Session.Header.IsSubagent)
-                continue;
-            var header = agent.Session.Header;
-            byId[agent.Id.Value] = WithLocalState(new RemoteSessionSummary(
-                agent.Id.Value, HostSessionKinds.Harness, HostAgentKinds.Dsharp,
-                header.Cwd, header.Title,
-                agent.Status == AgentStatus.Running ? HostSessionStatuses.Running : HostSessionStatuses.Idle,
-                header.CreatedAt, header.CreatedAt, 0, null));
-        }
-        return Task.FromResult<IReadOnlyList<RemoteSessionSummary>>([.. byId.Values.OrderByDescending(item => item.LastActivityAt)]);
-    }
+            cancellationToken.ThrowIfCancellationRequested();
+            var byId = new Dictionary<string, RemoteSessionSummary>(StringComparer.OrdinalIgnoreCase);
+            foreach (var snapshot in persistence?.List() ?? [])
+            {
+                if (snapshot.Header.IsSubagent || snapshot.EventCount == 0)
+                    continue;
+                byId[snapshot.Header.Id.Value] = WithLocalState(new RemoteSessionSummary(
+                    snapshot.Header.Id.Value, HostSessionKinds.Harness, HostAgentKinds.Dsharp,
+                    snapshot.Header.Cwd, snapshot.Header.Title, HostSessionStatuses.Exited,
+                    snapshot.Header.CreatedAt, snapshot.Header.CreatedAt, 0, null));
+            }
+            foreach (var agent in registry.List())
+            {
+                if (agent.Session.Header.IsSubagent)
+                    continue;
+                var header = agent.Session.Header;
+                var activity = Math.Max(header.CreatedAt, agent.Session.LastResidentEventWhere(IsUserActivity)?.Time ?? header.CreatedAt);
+                byId[agent.Id.Value] = WithLocalState(new RemoteSessionSummary(
+                    agent.Id.Value, HostSessionKinds.Harness, HostAgentKinds.Dsharp,
+                    header.Cwd, header.Title,
+                    agent.Status == AgentStatus.Running ? HostSessionStatuses.Running : HostSessionStatuses.Idle,
+                    header.CreatedAt, activity, 0, null));
+            }
+            return [.. byId.Values.OrderByDescending(item => item.LastActivityAt)];
+        }, cancellationToken);
+
+    private static bool IsUserActivity(SessionEvent sessionEvent)
+        => sessionEvent.Type is SessionEventTypes.UserMessage or SessionEventTypes.TurnStart;
 
     public Task<RemoteInboxMutationResult?> EditQueuedMessageAsync(string sessionId, string messageId, string text, CancellationToken cancellationToken)
     {
@@ -174,33 +193,60 @@ public sealed class LocalTuiSessions(ISessionPersistence? persistence, AgentRegi
     public Task<RemoteSessionSummary?> SetSessionReadStateAsync(string sessionId, int? acknowledgeThroughTurn, bool? manualUnread, CancellationToken cancellationToken)
     {
         RemoteSessionSummary? summary;
+        string? snapshotJson = null;
+        var changed = false;
         lock (_stateGate)
         {
-            var current = _readStates.GetValueOrDefault(sessionId);
+            var current = _readStates.GetValueOrDefault(sessionId) ?? new LocalReadState(0, false, 0, false, 0);
             var readTurn = acknowledgeThroughTurn is { } through
                 ? Math.Max(current.ReadTurn, Math.Min(through, current.CompletedTurn))
                 : current.ReadTurn;
             var unread = manualUnread ?? (acknowledgeThroughTurn is not null ? false : current.ManualUnread);
-            _readStates[sessionId] = (current.CompletedTurn, current.LastFailed, readTurn, unread);
+            var next = current with { ReadTurn = readTurn, ManualUnread = unread };
+            if (next != current)
+            {
+                _readStates[sessionId] = next;
+                changed = true;
+                snapshotJson = SerializeStatesLocked();
+            }
             var agent = registry.Get(SessionId.Create(sessionId));
             var header = agent?.Session.Header ?? persistence?.Stat(SessionId.Create(sessionId))?.Header;
+            var baseActivity = agent?.Session.LastResidentEventWhere(IsUserActivity)?.Time ?? header?.CreatedAt ?? 0;
             summary = header is null ? null : WithLocalStateLocked(new RemoteSessionSummary(
                 header.Id.Value, HostSessionKinds.Harness, HostAgentKinds.Dsharp,
                 header.Cwd, header.Title,
                 agent is null ? HostSessionStatuses.Exited : (agent.Status == AgentStatus.Running ? HostSessionStatuses.Running : HostSessionStatuses.Idle),
-                header.CreatedAt, header.CreatedAt, 0, null));
+                header.CreatedAt, Math.Max(header.CreatedAt, baseActivity), 0, null));
         }
-        _summariesChanged?.Invoke();
+        if (snapshotJson is not null)
+            PersistStates(snapshotJson);
+        if (changed)
+            _summariesChanged?.Invoke();
         return Task.FromResult(summary);
     }
 
-    public void RecordLocalCompletion(string sessionId, bool failed)
+    public void RecordLocalCompletion(string sessionId, bool failed, bool acknowledgeIfNotManualUnread = false)
     {
+        string? snapshotJson;
         lock (_stateGate)
         {
-            var current = _readStates.GetValueOrDefault(sessionId);
-            _readStates[sessionId] = (current.CompletedTurn + 1, failed, current.ReadTurn, current.ManualUnread);
+            var current = _readStates.GetValueOrDefault(sessionId) ?? new LocalReadState(0, false, 0, false, 0);
+            var completedTurn = current.CompletedTurn + 1;
+            var readTurn = acknowledgeIfNotManualUnread && !current.ManualUnread
+                ? Math.Max(current.ReadTurn, completedTurn)
+                : current.ReadTurn;
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var next = new LocalReadState(
+                completedTurn,
+                failed,
+                readTurn,
+                current.ManualUnread,
+                Math.Max(current.LastActivityAt, now));
+            _readStates[sessionId] = next;
+            snapshotJson = SerializeStatesLocked();
         }
+        if (snapshotJson is not null)
+            PersistStates(snapshotJson);
         _summariesChanged?.Invoke();
     }
 
@@ -220,7 +266,55 @@ public sealed class LocalTuiSessions(ISessionPersistence? persistence, AgentRegi
             LastCompletionFailed = state.LastFailed,
             ReadTurn = state.ReadTurn,
             ManualUnread = state.ManualUnread,
+            LastActivityAt = Math.Max(summary.LastActivityAt, state.LastActivityAt),
         };
+    }
+
+    private static Dictionary<string, LocalReadState> LoadStates(HarnessHome? home)
+    {
+        var result = new Dictionary<string, LocalReadState>(StringComparer.Ordinal);
+        var statePath = home is null ? null : Path.Combine(home.HostPath, "tui-read-states.json");
+        if (statePath is null || !File.Exists(statePath))
+            return result;
+        try
+        {
+            var json = File.ReadAllText(statePath);
+            var loaded = JsonSerializer.Deserialize(json, LocalReadStateJsonContext.Default.DictionaryStringLocalReadState);
+            if (loaded is null)
+                return result;
+            foreach (var (id, state) in loaded)
+                result[id] = state;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+        }
+        return result;
+    }
+
+    private string? SerializeStatesLocked()
+        => _statePath is null ? null : JsonSerializer.Serialize(_readStates, LocalReadStateJsonContext.Default.DictionaryStringLocalReadState);
+
+    private void PersistStates(string json)
+    {
+        if (_statePath is null)
+            return;
+        _saveGate.Wait();
+        try
+        {
+            var directory = Path.GetDirectoryName(_statePath);
+            if (!string.IsNullOrEmpty(directory))
+                Directory.CreateDirectory(directory);
+            var temp = $"{_statePath}.{Guid.NewGuid():N}.tmp";
+            File.WriteAllText(temp, json);
+            File.Move(temp, _statePath, overwrite: true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+        }
+        finally
+        {
+            _saveGate.Release();
+        }
     }
 
     public Task DeleteAsync(string sessionId, CancellationToken cancellationToken)
@@ -229,6 +323,14 @@ public sealed class LocalTuiSessions(ISessionPersistence? persistence, AgentRegi
         registry.Get(id)?.Cancel(new AgentCancelCause.Disposed());
         registry.Remove(id);
         persistence?.Delete(id);
+        string? snapshotJson = null;
+        lock (_stateGate)
+        {
+            if (_readStates.Remove(sessionId))
+                snapshotJson = SerializeStatesLocked();
+        }
+        if (snapshotJson is not null)
+            PersistStates(snapshotJson);
         return Task.CompletedTask;
     }
 
@@ -286,6 +388,9 @@ public sealed class LocalTuiSessions(ISessionPersistence? persistence, AgentRegi
 /** 会话在 host 里: 目录与动作全部走 RPC, 本进程不碰库。 */
 public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSessions
 {
+    private readonly Lock _cacheGate = new();
+    private readonly Dictionary<string, RemoteSessionSummary> _cache = new(StringComparer.Ordinal);
+    private bool _hasSnapshot;
     private Action? _changed;
     private Action? _summariesChanged;
 
@@ -306,7 +411,7 @@ public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSe
             await foreach (var _ in host.SubagentChangesAsync())
                 _changed?.Invoke();
         }
-        catch (Exception error) when (error is OperationCanceledException or IOException or ObjectDisposedException)
+        catch (Exception error) when (IsTransientPushFailure(error))
         {
         }
     });
@@ -315,13 +420,49 @@ public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSe
     {
         try
         {
-            await foreach (var _ in host.HostSessionChangesAsync())
+            await foreach (var change in host.HostSessionChangesAsync())
+            {
+                ApplyRemoteSessionChange(change);
                 _summariesChanged?.Invoke();
+            }
         }
-        catch (Exception error) when (error is OperationCanceledException or IOException or ObjectDisposedException)
+        catch (Exception error) when (IsTransientPushFailure(error))
         {
         }
+        finally
+        {
+            lock (_cacheGate)
+                _hasSnapshot = false;
+        }
     });
+
+    private void ApplyRemoteSessionChange(RemoteSessionChange change)
+    {
+        lock (_cacheGate)
+        {
+            if (change.Snapshot is { } snapshot)
+            {
+                _cache.Clear();
+                foreach (var item in snapshot)
+                {
+                    if (!item.Header.IsSubagent)
+                        _cache[item.SessionId] = item;
+                }
+                _hasSnapshot = true;
+            }
+            else if (change.Session is { } session && !session.Header.IsSubagent)
+            {
+                if (session.Deleted)
+                    _cache.Remove(session.SessionId);
+                else
+                    _cache[session.SessionId] = session;
+            }
+        }
+    }
+
+    private static bool IsTransientPushFailure(Exception error)
+        => error is OperationCanceledException or IOException or ObjectDisposedException
+            or RemoteRpcException or JsonRpcException or InvalidOperationException;
 
     public event Action? SummariesChanged
     {
@@ -357,8 +498,23 @@ public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSe
 
     public async Task<IReadOnlyList<RemoteSessionSummary>> ListSummariesAsync(CancellationToken cancellationToken)
     {
+        lock (_cacheGate)
+        {
+            if (_hasSnapshot)
+                return [.. _cache.Values.OrderByDescending(item => item.LastActivityAt)];
+        }
         var sessions = await host.ListSessionsAsync(cancellationToken).ConfigureAwait(false);
-        return [.. sessions.Where(session => !session.Header.IsSubagent)];
+        lock (_cacheGate)
+        {
+            _cache.Clear();
+            foreach (var session in sessions)
+            {
+                if (!session.Header.IsSubagent)
+                    _cache[session.SessionId] = session;
+            }
+            _hasSnapshot = true;
+            return [.. _cache.Values.OrderByDescending(item => item.LastActivityAt)];
+        }
     }
 
     public async Task<RemoteInboxMutationResult?> EditQueuedMessageAsync(string sessionId, string messageId, string text, CancellationToken cancellationToken)
@@ -368,9 +524,17 @@ public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSe
         => await host.SessionEditing.CancelQueuedMessageAsync(sessionId, messageId, cancellationToken).ConfigureAwait(false);
 
     public async Task<RemoteSessionSummary?> SetSessionReadStateAsync(string sessionId, int? acknowledgeThroughTurn, bool? manualUnread, CancellationToken cancellationToken)
-        => await host.SessionEditing.SetSessionReadStateAsync(sessionId, acknowledgeThroughTurn, manualUnread, cancellationToken).ConfigureAwait(false);
+    {
+        var updated = await host.SessionEditing.SetSessionReadStateAsync(sessionId, acknowledgeThroughTurn, manualUnread, cancellationToken).ConfigureAwait(false);
+        if (updated is not null && !updated.Header.IsSubagent)
+        {
+            lock (_cacheGate)
+                _cache[updated.SessionId] = updated;
+        }
+        return updated;
+    }
 
-    public void RecordLocalCompletion(string sessionId, bool failed)
+    public void RecordLocalCompletion(string sessionId, bool failed, bool acknowledgeIfNotManualUnread = false)
     {
     }
 

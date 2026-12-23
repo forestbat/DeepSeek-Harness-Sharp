@@ -24,6 +24,11 @@ public sealed partial class SidebarView : UserControl
     private MenuItem? _recentStopItem;
     private MenuItem? _recentResumeItem;
     private MenuItem? _recentWindowItem;
+    private MenuFlyout? _nodeMenu;
+    private MenuItem? _nodeMarkReadItem;
+    private MenuItem? _nodeMarkUnreadItem;
+    private MenuItem? _nodeRenameItem;
+    private MenuItem? _nodeDeleteItem;
 
     public SidebarView()
     {
@@ -49,6 +54,11 @@ public sealed partial class SidebarView : UserControl
         _recentStopItem = null;
         _recentResumeItem = null;
         _recentWindowItem = null;
+        _nodeMenu = null;
+        _nodeMarkReadItem = null;
+        _nodeMarkUnreadItem = null;
+        _nodeRenameItem = null;
+        _nodeDeleteItem = null;
         _locatePending = false;
         if (_viewModel is null)
             return;
@@ -147,14 +157,29 @@ public sealed partial class SidebarView : UserControl
         if (sender is not Button { DataContext: SessionNodeViewModel node } button || _viewModel is not { } viewModel)
             return;
         e.Handled = true;
-        MenuFlyout menu = new();
-        if (node.CanMarkRead)
-            menu.Items.Add(new MenuItem { Header = "标记为已读", Command = viewModel.MarkSessionReadCommand, CommandParameter = node });
-        if (node.CanMarkUnread)
-            menu.Items.Add(new MenuItem { Header = "标记为未读", Command = viewModel.MarkSessionUnreadCommand, CommandParameter = node });
-        menu.Items.Add(new MenuItem { Header = "重命名", Command = viewModel.BeginRenameCommand, CommandParameter = node });
-        menu.Items.Add(new MenuItem { Header = "删除", Command = viewModel.DeleteSessionCommand, CommandParameter = node });
-        menu.ShowAt(button, showAtPointer: true);
+        EnsureNodeMenu(viewModel);
+        _nodeMarkReadItem!.CommandParameter = node;
+        _nodeMarkReadItem.IsVisible = node.CanMarkRead;
+        _nodeMarkUnreadItem!.CommandParameter = node;
+        _nodeMarkUnreadItem.IsVisible = node.CanMarkUnread;
+        _nodeRenameItem!.CommandParameter = node;
+        _nodeDeleteItem!.CommandParameter = node;
+        _nodeMenu!.ShowAt(button, showAtPointer: true);
+    }
+
+    private void EnsureNodeMenu(MainViewModel viewModel)
+    {
+        if (_nodeMenu is not null)
+            return;
+        _nodeMarkReadItem = new MenuItem { Header = "标记为已读", Command = viewModel.MarkSessionReadCommand };
+        _nodeMarkUnreadItem = new MenuItem { Header = "标记为未读", Command = viewModel.MarkSessionUnreadCommand };
+        _nodeRenameItem = new MenuItem { Header = "重命名", Command = viewModel.BeginRenameCommand };
+        _nodeDeleteItem = new MenuItem { Header = "删除", Command = viewModel.DeleteSessionCommand };
+        _nodeMenu = new MenuFlyout { Placement = PlacementMode.BottomEdgeAlignedRight };
+        _nodeMenu.Items.Add(_nodeMarkReadItem);
+        _nodeMenu.Items.Add(_nodeMarkUnreadItem);
+        _nodeMenu.Items.Add(_nodeRenameItem);
+        _nodeMenu.Items.Add(_nodeDeleteItem);
     }
 
     private void EnsureRecentMenu(DashboardViewModel dashboard)

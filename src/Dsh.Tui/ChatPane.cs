@@ -20,6 +20,7 @@ public sealed class ChatPane : ITuiPane
     private readonly ChatWindow _window;
     private readonly Dictionary<ToolCallId, (int Start, string Arguments)> _pendingSubagentCalls = [];
     private AskUserQuestionRequest? _questionRequest;
+    private string? _questionRequestKey;
     private readonly List<AskUserQuestionAnswerItem> _questionAnswers = [];
     private ChoicePromptControl? _choicePrompt;
     private int _questionIndex;
@@ -94,6 +95,10 @@ public sealed class ChatPane : ITuiPane
     /** 视觉行记的折行下标(FlatStart)相对它: 折行行插入/裁掉时只改基址, 下标不必逐条重算。 */
     private int _flatBase;
     private readonly List<(int Start, int End, bool Collapsed, int Scroll)> _foldSnapshot = [];
+    private readonly List<string> _queuedWrapRows = [];
+    private int _queuedWrapVersion = -1;
+    private int _queuedWrapWidth = -1;
+    private bool _queuedWrapHasTranscript;
     /** 已被回退事件收掉的日志区间(闭区间): 这些事件还在日志里, 但不再属于会话。 */
     private readonly List<(long From, long To)> _reverted = [];
     /** 界面显示的回合号: 按 turn/start 在日志里出现的先后递增(payload 的 turn 只用于配对, 见 §8.1)。 */
@@ -331,10 +336,10 @@ public sealed class ChatPane : ITuiPane
      */
     internal string ViewportTopText()
     {
-        var rows = _wrapRows;
-        if (rows is null || rows.Count == 0)
+        var count = TotalWrappedRowCount;
+        if (count == 0)
             return "";
-        return new string(RowSpan(rows[Math.Clamp(ScrollOffset, 0, rows.Count - 1)]));
+        return new string(WrappedRowSpan(Math.Clamp(ScrollOffset, 0, count - 1)));
     }
 
     /**
@@ -414,12 +419,8 @@ public sealed class ChatPane : ITuiPane
     {
         if (_lastTranscriptWidth <= 0 || _viewportRows <= 0)
             return _maxScrollOffset;
-        if (_wrapRows is null || _wrapCacheWidth != _lastTranscriptWidth || _wrapCacheVersion != Renderer.Version)
-        {
-            RebuildWrapCache(_lastTranscriptWidth);
-            _wrapCacheVersion = Renderer.Version;
-        }
-        return Math.Max(0, _wrapRows!.Count - _viewportRows);
+        EnsureWrappedRowsUpToDate(_lastTranscriptWidth);
+        return Math.Max(0, TotalWrappedRowCount - _viewportRows);
     }
 
     /** 往上接一屏并把视口停在这一屏的开头: 新补进来的内容就是用户要看的那一屏。 */
@@ -1012,7 +1013,7 @@ public sealed class ChatPane : ITuiPane
     internal void AddPendingAttachment(ImageAttachmentRef attachment) => _attachments.Add(attachment);
 
     private sealed record SessionDraft(string Input, int Cursor, IReadOnlyList<ImageAttachmentRef> Attachments);
-    private sealed record QuestionDraftItem(IReadOnlyList<int> SelectedIndices, string CustomText, bool HasUserEdit);
+    private sealed record QuestionDraftItem(IReadOnlyList<int> SelectedIndices, int SelectionVersion, string CustomText, bool HasUserEdit);
 
     /** 转录当前是从哪条事件开始重放的: 0 表示整段历史都在转录里。 */
     private long _replayFrom;
@@ -1312,7 +1313,7 @@ public sealed class ChatPane : ITuiPane
         // 视口上方/下方各留一屏: 往回翻一屏、以及"往下翻正是往下看"都不必再读。
         TrimPrefixUpTo(top - _viewportRows);
         TrimSuffixAfter(bottom + _viewportRows);
-        _maxScrollOffset = Math.Max(0, _wrapRows.Count - _viewportRows);
+        _maxScrollOffset = Math.Max(0, TotalWrappedRowCount - _viewportRows);
         _wrapCacheVersion = Renderer.Version;
     }
 
@@ -1855,10 +1856,8 @@ public sealed class ChatPane : ITuiPane
         {
             SetBusy(false);
             if (!replay && sessionEvent.Data is TurnEndPayload ended)
-                _window.NotifyTurnCompleted(this, ended.Reason is TurnEndReason.Error);
+                _window.NotifyTurnCompleted(this, ended.Reason.IsFailureOutcome());
         }
-        if (!replay)
-            Renderer.ClearQueuedTail();
         TrackContextUsage(sessionEvent, _currentDisplayTurn);
 
         // 上下文整理可能长达数分钟, 期间必须让状态行显示出来; 否则用户只会看到界面没反应,
@@ -1894,8 +1893,6 @@ public sealed class ChatPane : ITuiPane
         }
 
         Renderer.AppendSessionEvent(sessionEvent, replay);
-        if (!replay && (Busy || _maintaining) && (_queuedNextTurn.Count > 0 || _queuedNextStep.Count > 0))
-            Renderer.ReplaceQueuedMessages(QueuedMessages);
     }
 
 
@@ -2025,7 +2022,6 @@ public sealed class ChatPane : ITuiPane
         if (rect.Width <= 0 || rect.Height <= 0)
             return;
 
-        var transcriptVersion = Renderer.Version;
         _lastTranscriptWidth = rect.Width;
         _viewportRows = rect.Height;
         if (Renderer.ResetVersion != _wrapCacheResetVersion)
@@ -2034,26 +2030,17 @@ public sealed class ChatPane : ITuiPane
             _wrapCacheResetVersion = Renderer.ResetVersion;
             InvalidateWrapCache();
         }
-        if (_wrapRows is null || _wrapCacheVersion != transcriptVersion || _wrapCacheWidth != rect.Width)
-        {
-            RebuildWrapCache(rect.Width);
-            _wrapCacheVersion = transcriptVersion;
-        }
-        var wrapped = _wrapRows!;
+        EnsureWrappedRowsUpToDate(rect.Width);
         // 视口里露出来的每一行都必须真的渲染过: 窗口只有一帧(重切过的日志尾巴)、刚跳进历史、
         // 或者某一段完全不产字时, 屏幕上都会缺一块。缺哪边就补哪边, 补到"视口被覆盖"或"那一端没有历史"为止。
-        while (FillViewportOnce(rect) is { } refreshed)
-        {
-            transcriptVersion = Renderer.Version;
-            RebuildWrapCache(rect.Width);
-            _wrapCacheVersion = transcriptVersion;
-            _wrapCacheWidth = rect.Width;
-            wrapped = refreshed;
-        }
-        if (wrapped.Count == 0)
+        while (FillViewportOnce(rect) is not null)
+            EnsureWrappedRowsUpToDate(rect.Width);
+        var wrapped = _wrapRows!;
+        if (TotalWrappedRowCount == 0)
             wrapped.Add(new WrapRow(0, 0, ""));
 
-        var maxOffset = Math.Max(0, wrapped.Count - rect.Height);
+        var totalRows = TotalWrappedRowCount;
+        var maxOffset = Math.Max(0, totalRows - rect.Height);
         _maxScrollOffset = maxOffset;
         if (StickToBottom)
             ScrollOffset = maxOffset;
@@ -2073,10 +2060,11 @@ public sealed class ChatPane : ITuiPane
         for (var row = 0; row < rect.Height; row++)
         {
             var lineIndex = start + row;
-            if (lineIndex >= wrapped.Count)
+            if (lineIndex >= totalRows)
                 break;
-            DrawTranscriptLine(grid, rect.X, rect.Y + row, RowSpan(wrapped[lineIndex]));
-            ApplyTintHighlight(grid, rect, row, lineIndex);
+            DrawTranscriptLine(grid, rect.X, rect.Y + row, WrappedRowSpan(lineIndex));
+            if (lineIndex < wrapped.Count)
+                ApplyTintHighlight(grid, rect, row, lineIndex);
             ApplySelectionHighlight(grid, rect, row, lineIndex);
         }
         Probe?.MarkFirstPaint();
@@ -2421,12 +2409,13 @@ public sealed class ChatPane : ITuiPane
         if (_choicePrompt is null || PendingApproval?.Task.IsCompleted != true && PendingQuestions?.Task.IsCompleted != true)
             return false;
         var summary = BuildIncompleteQuestionSummary(PendingQuestions);
-        var key = _questionRequest is { } request ? (Agent.Session.Id.Value, QuestionRequestKey(request)) : default;
+        var key = _questionRequest is { } request ? (Agent.Session.Id.Value, _questionRequestKey ?? QuestionRequestKey(request)) : default;
         if (_questionRequest is not null)
             _questionDrafts.Remove(key);
         PendingApproval = null;
         PendingQuestions = null;
         _questionRequest = null;
+        _questionRequestKey = null;
         _questionAnswers.Clear();
         CloseChoicePrompt();
         if (summary is { Length: > 0 })
@@ -2516,6 +2505,7 @@ public sealed class ChatPane : ITuiPane
         StashDraft();
         PendingQuestions = answer;
         _questionRequest = request;
+        _questionRequestKey = QuestionRequestKey(request);
         _questionIndex = 0;
         _questionAnswers.Clear();
 
@@ -2548,15 +2538,17 @@ public sealed class ChatPane : ITuiPane
     private void CompleteQuestions(AskUserQuestionAnswer result, bool preserveUnfinishedDraft)
     {
         var request = _questionRequest;
+        var requestKey = _questionRequestKey;
         // Flush partial AskUser answers only when interrupted externally or switching sessions.
         var summary = preserveUnfinishedDraft && result.IsDismissed && request is not null
-            ? FormatQuestionDraftSummary(request, _questionAnswers, Agent.Session.Id.Value)
+            ? FormatQuestionDraftSummary(request, _questionAnswers, Agent.Session.Id.Value, requestKey)
             : null;
         if (request is not null)
-            _questionDrafts.Remove((Agent.Session.Id.Value, QuestionRequestKey(request)));
+            _questionDrafts.Remove((Agent.Session.Id.Value, requestKey ?? QuestionRequestKey(request)));
         var pending = PendingQuestions;
         PendingQuestions = null;
         _questionRequest = null;
+        _questionRequestKey = null;
         _questionAnswers.Clear();
         CloseChoicePrompt();
         if (summary is { Length: > 0 })
@@ -2572,25 +2564,30 @@ public sealed class ChatPane : ITuiPane
         if (_questionRequest is null || _choicePrompt is null || _questionIndex < 0 || _questionIndex >= _questionRequest.Questions.Count)
             return;
         var question = _questionRequest.Questions[_questionIndex];
-        var key = (Agent.Session.Id.Value, QuestionRequestKey(_questionRequest));
+        var requestKey = _questionRequestKey ??= QuestionRequestKey(_questionRequest);
+        var key = (Agent.Session.Id.Value, requestKey);
         if (!_questionDrafts.TryGetValue(key, out var answers))
             _questionDrafts[key] = answers = new Dictionary<string, QuestionDraftItem>(StringComparer.Ordinal);
         var state = _choicePrompt.State;
-        answers[question.Id] = new QuestionDraftItem(state.SelectedIndices(), state.CustomText, state.HasUserEdit);
+        var selected = answers.TryGetValue(question.Id, out var existing) && existing.SelectionVersion == state.SelectionVersion
+            ? existing.SelectedIndices
+            : state.SelectedIndices();
+        answers[question.Id] = new QuestionDraftItem(selected, state.SelectionVersion, state.CustomText, state.HasUserEdit);
     }
 
     private void RestoreQuestionDraft(string sessionId, AskUserQuestionRequest request, AskUserQuestionItem question, ChoicePromptState state)
     {
-        if (_questionDrafts.TryGetValue((sessionId, QuestionRequestKey(request)), out var answers)
+        var requestKey = _questionRequestKey ?? QuestionRequestKey(request);
+        if (_questionDrafts.TryGetValue((sessionId, requestKey), out var answers)
             && answers.TryGetValue(question.Id, out var saved))
         {
             state.RestoreDraft(saved.SelectedIndices, saved.CustomText, saved.HasUserEdit);
         }
     }
 
-    private string? FormatQuestionDraftSummary(AskUserQuestionRequest request, List<AskUserQuestionAnswerItem> completedAnswers, string sessionId)
+    private string? FormatQuestionDraftSummary(AskUserQuestionRequest request, List<AskUserQuestionAnswerItem> completedAnswers, string sessionId, string? requestKey = null)
     {
-        var key = (sessionId, QuestionRequestKey(request));
+        var key = (sessionId, requestKey ?? QuestionRequestKey(request));
         var saved = _questionDrafts.GetValueOrDefault(key);
         var byQuestionId = completedAnswers.ToDictionary(item => item.Id, StringComparer.Ordinal);
         var entries = new List<(string Label, IReadOnlyList<string> SelectedLabels, string? CustomText, bool HasDraft)>();
@@ -3069,18 +3066,23 @@ public sealed class ChatPane : ITuiPane
                 _maintaining = true;
                 _maintenanceStartedAt = Environment.TickCount64;
                 SetStatusReady();
+                RefreshQueuedTranscript();
                 break;
             case ContextMaintenanceEvent.Finished or ContextMaintenanceEvent.Failed:
                 _maintaining = false;
                 SetStatusReady();
+                RefreshQueuedTranscript();
                 break;
         }
     }
 
     private void SetBusy(bool busy)
     {
+        if (Busy == busy)
+            return;
         Busy = busy;
         SetStatusReady();
+        RefreshQueuedTranscript();
     }
 
     internal string CurrentCwd()
@@ -3278,7 +3280,8 @@ public sealed class ChatPane : ITuiPane
             AppendToComposerDraft(unsubmittedEdit);
             StatusText = "排队消息已被读取，未提交修改已保留到草稿";
         }
-        RefreshQueuedTranscript();
+        if (!replay)
+            RefreshQueuedTranscript();
     }
 
     private void RefreshQueuedTranscript()
@@ -3502,6 +3505,9 @@ public sealed class ChatPane : ITuiPane
         _wrapProcessedLine = 0;
         _visualRows.Clear();
         _foldSnapshot.Clear();
+        _queuedWrapVersion = -1;
+        _queuedWrapWidth = -1;
+        _queuedWrapRows.Clear();
         // 整段重折: 行从 0 起折起, 基址随之归零。
         _sourceBase = 0;
         _flatBase = 0;
@@ -3574,18 +3580,18 @@ public sealed class ChatPane : ITuiPane
 
     private string? ExtractSelection()
     {
-        var rows = _wrapRows;
-        if (rows is null || rows.Count == 0)
+        var count = TotalWrappedRowCount;
+        if (count == 0)
             return null;
         var (firstRow, firstColumn, lastRow, lastColumn) = OrderedSelection();
         firstRow = Math.Max(0, firstRow);
-        lastRow = Math.Min(rows.Count - 1, lastRow);
+        lastRow = Math.Min(count - 1, lastRow);
         if (lastRow < firstRow)
             return null;
         var builder = new StringBuilder();
         for (var row = firstRow; row <= lastRow; row++)
         {
-            var line = RowSpan(rows[row]);
+            var line = WrappedRowSpan(row);
             var start = row == firstRow ? Math.Min(firstColumn, line.Length) : 0;
             var end = row == lastRow ? Math.Min(lastColumn + 1, line.Length) : line.Length;
             if (end > start)
@@ -3808,6 +3814,47 @@ public sealed class ChatPane : ITuiPane
 
     private ReadOnlySpan<char> RowSpan(WrapRow row)
         => row.Literal is { } literal ? literal.AsSpan() : Renderer.TextSpan(RowStart(row), row.Length);
+
+    private int TotalWrappedRowCount => (_wrapRows?.Count ?? 0) + _queuedWrapRows.Count;
+
+    private ReadOnlySpan<char> WrappedRowSpan(int index)
+    {
+        var baseCount = _wrapRows!.Count;
+        return index < baseCount ? RowSpan(_wrapRows[index]) : _queuedWrapRows[index - baseCount].AsSpan();
+    }
+
+    private void EnsureWrappedRowsUpToDate(int width)
+    {
+        var transcriptVersion = Renderer.Version;
+        if (_wrapRows is null || _wrapCacheVersion != transcriptVersion || _wrapCacheWidth != width)
+        {
+            RebuildWrapCache(width);
+            _wrapCacheVersion = transcriptVersion;
+            _wrapCacheWidth = width;
+        }
+        RebuildQueuedWrapCache(width);
+    }
+
+    private void RebuildQueuedWrapCache(int width)
+    {
+        var version = Renderer.QueuedVersion;
+        var hasTranscript = Renderer.CurrentLength > 0;
+        if (_queuedWrapVersion == version && _queuedWrapWidth == width && _queuedWrapHasTranscript == hasTranscript)
+            return;
+        _queuedWrapRows.Clear();
+        _queuedWrapVersion = version;
+        _queuedWrapWidth = width;
+        _queuedWrapHasTranscript = hasTranscript;
+        var queued = Renderer.QueuedLines;
+        if (queued.Count == 0)
+            return;
+        foreach (var entry in queued)
+        {
+            if (hasTranscript || _queuedWrapRows.Count > 0)
+                _queuedWrapRows.Add("");
+            WrapSingleLine(entry, width, _queuedWrapRows);
+        }
+    }
 
     private void RebuildWrapCache(int width)
     {
