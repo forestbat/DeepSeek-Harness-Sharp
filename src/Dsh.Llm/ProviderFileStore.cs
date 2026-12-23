@@ -262,7 +262,6 @@ public sealed class ProviderFileStore
 
     private async Task<ProviderFileReference> WaitForSharedAsync(SharedUpload shared, CancellationToken callerToken, Func<bool> isTimeout)
     {
-        callerToken.ThrowIfCancellationRequested();
         lock (shared.Gate)
             shared.Waiters += 1;
 
@@ -284,6 +283,7 @@ public sealed class ProviderFileStore
 
         try
         {
+            callerToken.ThrowIfCancellationRequested();
             var waitTask = shared.Task!;
             return await waitTask.WaitAsync(callerToken).ConfigureAwait(false);
         }

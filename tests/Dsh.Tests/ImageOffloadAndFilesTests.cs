@@ -310,7 +310,7 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
 
         using var http = new HttpClient(handler);
         var connection = new ProviderFileConnection("https://api.example.invalid/anthropic", FilesApiSpec.Anthropic, new LlmCredential("k1", LlmCredentialScheme.ApiKey), HttpClient: http);
-        var policy = new ProviderFilePolicy(UploadTimeoutMs: 120, UploadRetryDelayMs: 5);
+        var policy = new ProviderFilePolicy(UploadTimeoutMs: 5_000, UploadRetryDelayMs: 5);
         var bytes = ValidPngBytes(32);
         var att1 = FakeImageRef("a", 32, 10, 10, "a.png");
 
@@ -337,12 +337,13 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
 
         // 4. Timeout backoff: timeout sets 1 skip; skipped attempt fails with FILES_API_SKIPPED; probe clears backoff
         hangUpload = true;
+        var timeoutPolicy = policy with { UploadTimeoutMs = 150 };
         var att2 = FakeImageRef("b", 32, 10, 10, "b.png");
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            store2.EnsureUploadedAsync(att2, bytes, connection, policy, TestContext.Current.CancellationToken));
+            store2.EnsureUploadedAsync(att2, bytes, connection, timeoutPolicy, TestContext.Current.CancellationToken));
 
         var skipped = await Assert.ThrowsAsync<LlmException>(() =>
-            store2.EnsureUploadedAsync(att2, bytes, connection, policy, TestContext.Current.CancellationToken));
+            store2.EnsureUploadedAsync(att2, bytes, connection, timeoutPolicy, TestContext.Current.CancellationToken));
         Assert.Equal(LlmFailureCodes.FilesApiSkipped, skipped.Failure.Code);
 
         hangUpload = false;
@@ -550,7 +551,7 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
             DeepSeekConnectionOptions.DefaultStreamIdleTimeoutMs,
             ResolvedRetryPolicy.Resolve(null, "test"),
             ImageBudgetsOverride: imageBudgets,
-            FilePolicyOverride: new ProviderFilePolicy(UploadTimeoutMs: 500, UploadRetryDelayMs: 5));
+            FilePolicyOverride: new ProviderFilePolicy(UploadTimeoutMs: 5_000, UploadRetryDelayMs: 5));
         return new DeepSeekAdapter("deepseek", new DeepSeekAdapterOptions
         {
             Options = () => connection,
