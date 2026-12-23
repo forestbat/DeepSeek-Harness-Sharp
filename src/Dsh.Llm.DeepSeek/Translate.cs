@@ -10,7 +10,6 @@ namespace Dsh.Llm.DeepSeek;
 public static class WireTranslate
 {
     private const string MalformedResponseCode = "MALFORMED_RESPONSE";
-    private const string UnsupportedContentCode = "UNSUPPORTED_CONTENT";
     private const string MessageStopEvent = "message_stop";
 
     private sealed class BlockState
@@ -340,7 +339,7 @@ public static class WireTranslate
             default:
                 throw new LlmException(new LlmFailure(
                     $"DeepSeek Messages does not support response block \"{wireType}\"",
-                    UnsupportedContentCode));
+                    LlmFailureCodes.UnsupportedContent));
         }
     }
 

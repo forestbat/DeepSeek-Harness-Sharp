@@ -312,7 +312,7 @@ public sealed class TokenMeter : Service, IDisposable
         var isReplace = false;
         if (Surface.IsSurfaceEvent(sessionEvent))
         {
-            var message = Surface.DeriveEventMessage(sessionEvent);
+            var message = session.DeriveEventMessage(sessionEvent);
             plannedNode = new TokenSurfaceNode(
                 sessionEvent.Seq,
                 message is null ? 0 : TokenEstimate.EstimateMessage(message),

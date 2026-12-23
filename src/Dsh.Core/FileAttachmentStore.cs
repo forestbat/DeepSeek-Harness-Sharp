@@ -59,17 +59,18 @@ public sealed class FileAttachmentStore : Service, IAttachmentStore
 
     public bool TryRead(string attachmentId, out byte[] bytes)
     {
-        bytes = [];
-        if (attachmentId.Length != 64 || !attachmentId.All(Uri.IsHexDigit))
+        if (ResolveExistingPath(attachmentId) is not { } path)
+        {
+            bytes = [];
             return false;
-        var path = PathFor(attachmentId.ToLowerInvariant());
-        if (!File.Exists(path))
-            return false;
+        }
         bytes = File.ReadAllBytes(path);
         return true;
     }
 
-    public string? TryResolveReadPath(string attachmentId)
+    public string? TryResolveReadPath(string attachmentId) => ResolveExistingPath(attachmentId);
+
+    private string? ResolveExistingPath(string attachmentId)
     {
         if (attachmentId.Length != 64 || !attachmentId.All(Uri.IsHexDigit))
             return null;

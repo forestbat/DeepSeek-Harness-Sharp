@@ -44,6 +44,7 @@ public static class LlmFailureCodes
     public const string IncompleteStream = "INCOMPLETE_STREAM";
     public const string ContentRefused = "CONTENT_REFUSED";
     public const string InvalidToolArguments = "INVALID_TOOL_ARGUMENTS";
+    public const string UnsupportedContent = "UNSUPPORTED_CONTENT";
     public const string ImageOffloadRequired = "IMAGE_OFFLOAD_REQUIRED";
     public const string FilesApi = "FILES_API";
     public const string FilesApiSkipped = "FILES_API_SKIPPED";

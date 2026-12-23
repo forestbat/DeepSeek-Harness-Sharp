@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+using System.Collections.Frozen;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -23,16 +23,65 @@ public sealed class ProviderUploadIndex
     public const int FormatVersion = 3;
     private static readonly TimeSpan LockRetryDelay = TimeSpan.FromMilliseconds(15);
     private static readonly TimeSpan LockTimeout = TimeSpan.FromSeconds(10);
-    private static readonly ConcurrentDictionary<string, SemaphoreSlim> PathGates = new(StringComparer.Ordinal);
+    private static readonly Lock PathStatesGate = new();
+    private static readonly Dictionary<string, WeakReference<PathIndexState>> PathStates = new(StringComparer.Ordinal);
+
+    private sealed class PathIndexState
+    {
+        public readonly SemaphoreSlim Gate = new(1, 1);
+        public bool Loaded;
+        public long LastWriteUtcTicks;
+        public long Length;
+        public FrozenDictionary<string, ProviderUploadRecord>? Lookup;
+
+        public void SetSnapshot(long lastWriteUtcTicks, long length, IReadOnlyList<ProviderUploadRecord> records)
+        {
+            var dict = new Dictionary<string, ProviderUploadRecord>(records.Count, StringComparer.Ordinal);
+            foreach (var record in records)
+                dict[$"{record.Scope}\0{record.VariantId}"] = record;
+            Lookup = dict.ToFrozenDictionary(StringComparer.Ordinal);
+            LastWriteUtcTicks = lastWriteUtcTicks;
+            Length = length;
+            Loaded = true;
+        }
+
+        public void Clear()
+        {
+            Lookup = null;
+            LastWriteUtcTicks = 0;
+            Length = 0;
+            Loaded = false;
+        }
+    }
 
     private readonly SemaphoreSlim _memoryGate = new(1, 1);
     private readonly List<ProviderUploadRecord> _memoryRecords = [];
+    private readonly PathIndexState? _pathState;
 
     public string? IndexPath { get; }
 
     private ProviderUploadIndex(string? path)
     {
         IndexPath = path is null ? null : System.IO.Path.GetFullPath(path);
+        if (IndexPath is not null)
+            _pathState = AcquirePathState(IndexPath);
+    }
+
+    private static PathIndexState AcquirePathState(string fullPath)
+    {
+        lock (PathStatesGate)
+        {
+            if (PathStates.TryGetValue(fullPath, out var existingRef) && existingRef.TryGetTarget(out var existing))
+                return existing;
+            if (PathStates.Count > 32)
+            {
+                foreach (var key in PathStates.Where(pair => !pair.Value.TryGetTarget(out _)).Select(pair => pair.Key).ToArray())
+                    PathStates.Remove(key);
+            }
+            var created = new PathIndexState();
+            PathStates[fullPath] = new WeakReference<PathIndexState>(created);
+            return created;
+        }
     }
 
     public static ProviderUploadIndex ForFile(string path) => new(path);
@@ -82,11 +131,46 @@ public sealed class ProviderUploadIndex
         long refreshMarginMs,
         CancellationToken cancellationToken = default)
     {
-        var records = await LoadAsync(cancellationToken).ConfigureAwait(false);
-        var match = records.FirstOrDefault(candidate =>
-            string.Equals(candidate.Scope, scope, StringComparison.Ordinal)
-            && string.Equals(candidate.VariantId, variantId, StringComparison.Ordinal));
-        return match is not null && IsReusable(match, nowMs, refreshMarginMs) ? match : null;
+        var key = $"{scope}\0{variantId}";
+        if (IndexPath is null)
+        {
+            await _memoryGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                var match = _memoryRecords.FirstOrDefault(candidate =>
+                    string.Equals(candidate.Scope, scope, StringComparison.Ordinal)
+                    && string.Equals(candidate.VariantId, variantId, StringComparison.Ordinal));
+                return match is not null && IsReusable(match, nowMs, refreshMarginMs) ? match : null;
+            }
+            finally
+            {
+                _memoryGate.Release();
+            }
+        }
+
+        var state = _pathState!;
+        await state.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var info = new FileInfo(IndexPath);
+            if (!info.Exists)
+            {
+                state.Clear();
+                return null;
+            }
+            if (!state.Loaded || info.LastWriteTimeUtc.Ticks != state.LastWriteUtcTicks || info.Length != state.Length)
+            {
+                var text = await File.ReadAllTextAsync(IndexPath, cancellationToken).ConfigureAwait(false);
+                var loaded = ParseIndex(text);
+                state.SetSnapshot(info.LastWriteTimeUtc.Ticks, info.Length, loaded);
+            }
+            var cached = state.Lookup?.GetValueOrDefault(key);
+            return cached is not null && IsReusable(cached, nowMs, refreshMarginMs) ? cached : null;
+        }
+        finally
+        {
+            state.Gate.Release();
+        }
     }
 
     public async Task<UploadIndexCommit> CommitAsync(
@@ -132,38 +216,22 @@ public sealed class ProviderUploadIndex
         }, cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task ClearAsync(string scope, CancellationToken cancellationToken = default)
+    public async Task RemoveByFileIdsAsync(
+        IReadOnlyCollection<string> fileIds,
+        CancellationToken cancellationToken = default)
     {
+        if (fileIds.Count == 0)
+            return;
+        var deleted = fileIds as HashSet<string> ?? [.. fileIds];
         await WithLockAsync(records =>
         {
-            var next = records.Where(record => !string.Equals(record.Scope, scope, StringComparison.Ordinal)).ToList();
+            var next = records.Where(record => !deleted.Contains(record.FileId)).ToList();
             return (true, next.Count != records.Count, next);
         }, cancellationToken).ConfigureAwait(false);
     }
 
     private static bool IsReusable(ProviderUploadRecord record, long nowMs, long refreshMarginMs)
         => record.ExpiresAtMs - nowMs > refreshMarginMs;
-
-    private async Task<List<ProviderUploadRecord>> LoadAsync(CancellationToken cancellationToken)
-    {
-        if (IndexPath is null)
-        {
-            await _memoryGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
-                return [.. _memoryRecords];
-            }
-            finally
-            {
-                _memoryGate.Release();
-            }
-        }
-
-        if (!File.Exists(IndexPath))
-            return [];
-        var text = await File.ReadAllTextAsync(IndexPath, cancellationToken).ConfigureAwait(false);
-        return ParseIndex(text);
-    }
 
     private async Task<TResult> WithLockAsync<TResult>(
         Func<List<ProviderUploadRecord>, (TResult Result, bool Changed, List<ProviderUploadRecord> Updated)> update,
@@ -188,8 +256,8 @@ public sealed class ProviderUploadIndex
             }
         }
 
-        var pathGate = PathGates.GetOrAdd(IndexPath, _ => new SemaphoreSlim(1, 1));
-        await pathGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var state = _pathState!;
+        await state.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             EnsurePrivateDirectory(System.IO.Path.GetDirectoryName(IndexPath)!);
@@ -200,11 +268,16 @@ public sealed class ProviderUploadIndex
             var (result, changed, updated) = update(existing);
             if (changed)
                 await SaveFileAsync(IndexPath, updated, cancellationToken).ConfigureAwait(false);
+            var info = new FileInfo(IndexPath);
+            if (info.Exists)
+                state.SetSnapshot(info.LastWriteTimeUtc.Ticks, info.Length, changed ? updated : existing);
+            else
+                state.Clear();
             return result;
         }
         finally
         {
-            pathGate.Release();
+            state.Gate.Release();
         }
     }
 

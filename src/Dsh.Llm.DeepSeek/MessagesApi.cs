@@ -26,16 +26,7 @@ public static class MessagesApi
     }
 
     /** Append /v1 unless the configured root already ends with an explicit version path. */
-    public static string Root(string baseUrl)
-    {
-        var trimmed = baseUrl.TrimEnd('/');
-        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri)
-            && uri.AbsolutePath.TrimEnd('/').EndsWith("/v1", StringComparison.Ordinal))
-        {
-            return trimmed;
-        }
-        return $"{trimmed}/v1";
-    }
+    public static string Root(string baseUrl) => Endpoint.VersionedRoot(baseUrl);
 
     public static string MessagesUrl(string baseUrl) => $"{Root(baseUrl)}/messages";
 

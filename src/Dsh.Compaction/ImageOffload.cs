@@ -6,22 +6,6 @@ using Dsh.Runtime.Events;
 
 namespace Dsh.Compaction;
 
-public sealed record CompactionSummaryErrorPayload(
-    Session Session,
-    IReadOnlyList<long> SourceEventSeqs,
-    Exception Error,
-    CancellationToken Signal);
-
-public sealed record CompactionSummaryErrorNotification(CompactionSummaryErrorPayload Payload) : INotification
-{
-    public static string EventName => "compaction/summary-error";
-}
-
-public static class SummaryErrorAction
-{
-    public sealed record Retry;
-}
-
 /** Selects and logs permanent image omissions across current session surface events. */
 public static class ImageOffload
 {
@@ -66,51 +50,32 @@ public static class ImageOffload
     }
 }
 
-/** Handles `IMAGE_OFFLOAD_REQUIRED` errors on agent requests and compaction summaries by appending `image/offload` and retrying. */
+/** Handles `IMAGE_OFFLOAD_REQUIRED` errors on agent requests by appending `image/offload` and retrying. */
 public sealed class CompactionImageOffload : Service, IDisposable
 {
     public const string ServiceName = "compactionImageOffload";
 
-    private readonly Func<bool>[] _listeners;
+    private readonly Func<bool> _unsubscribe;
 
     public CompactionImageOffload(Context ctx) : base(ctx, ServiceName)
     {
-        _listeners =
-        [
-            ctx.OnWaterfall<AgentRequestErrorNotification>(static (notification, next) =>
+        _unsubscribe = ctx.OnWaterfall<AgentRequestErrorNotification>(static (notification, next) =>
+        {
+            var payload = notification.Payload;
+            if (payload.Failure.Code != LlmFailureCodes.ImageOffloadRequired
+                || payload.Failure.OffloadImages is not { } offloadCount
+                || offloadCount <= 0
+                || payload.Signal.IsCancellationRequested)
             {
-                var payload = notification.Payload;
-                if (payload.Failure.Code != LlmFailureCodes.ImageOffloadRequired
-                    || payload.Failure.OffloadImages is not { } offloadCount
-                    || offloadCount <= 0
-                    || payload.Signal.IsCancellationRequested)
-                {
-                    return next();
-                }
-                if (!ImageOffload.OffloadOldestImages(payload.Agent.Session, payload.Agent.Session.SurfaceManager.Nodes, offloadCount))
-                    return next();
-                return new ValueTask<object?>(new RequestErrorAction.Retry());
-            }, new EventOptions { Global = true }),
-            ctx.OnWaterfall<CompactionSummaryErrorNotification>(static (notification, next) =>
-            {
-                var payload = notification.Payload;
-                if (payload.Error is not LlmException { Failure: { Code: LlmFailureCodes.ImageOffloadRequired, OffloadImages: > 0 } failure }
-                    || payload.Signal.IsCancellationRequested)
-                {
-                    return next();
-                }
-                if (!ImageOffload.OffloadOldestImages(payload.Session, payload.SourceEventSeqs, failure.OffloadImages!.Value))
-                    return next();
-                return new ValueTask<object?>(new SummaryErrorAction.Retry());
-            }, new EventOptions { Global = true }),
-        ];
+                return next();
+            }
+            if (!ImageOffload.OffloadOldestImages(payload.Agent.Session, payload.Agent.Session.SurfaceManager.Nodes, offloadCount))
+                return next();
+            return new ValueTask<object?>(new RequestErrorAction.Retry());
+        }, new EventOptions { Global = true });
     }
 
     public static CompactionImageOffload Register(Context ctx) => new(ctx);
 
-    public void Dispose()
-    {
-        foreach (var unsubscribe in _listeners)
-            unsubscribe();
-    }
+    public void Dispose() => _unsubscribe();
 }

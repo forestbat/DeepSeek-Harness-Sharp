@@ -67,14 +67,36 @@ public static class OffloadedImages
 
     public static GenerateOptions Project(GenerateOptions options, Func<ImageAttachmentRef, string?>? resolveReadPath = null)
     {
-        if (!options.Messages.Any(message => EnumerateImages(message.Content).Any(image => image.Offloaded)))
-            return options;
+        List<Message>? projected = null;
+        for (var i = 0; i < options.Messages.Count; i++)
+        {
+            var message = options.Messages[i];
+            if (!ContainsOffloadedImage(message.Content))
+            {
+                projected?.Add(message);
+                continue;
+            }
+            if (projected is null)
+            {
+                projected = new List<Message>(options.Messages.Count);
+                for (var j = 0; j < i; j++)
+                    projected.Add(options.Messages[j]);
+            }
+            projected.Add(message with { Content = ReplaceOffloaded(message.Content, resolveReadPath) });
+        }
+        return projected is null ? options : options.WithMessages(projected);
+    }
 
-        var projected = options.Messages.Select(message =>
-            EnumerateImages(message.Content).Any(image => image.Offloaded)
-                ? message with { Content = ReplaceOffloaded(message.Content, resolveReadPath) }
-                : message).ToList();
-        return options.WithMessages(projected);
+    private static bool ContainsOffloadedImage(IReadOnlyList<ContentBlock> blocks)
+    {
+        foreach (var block in blocks)
+        {
+            if (block is ImageBlock { Offloaded: true })
+                return true;
+            if (block is ToolResultBlock result && ContainsOffloadedImage(result.Content))
+                return true;
+        }
+        return false;
     }
 
     private static IReadOnlyList<ContentBlock> ReplaceOffloaded(
@@ -172,8 +194,7 @@ public static class RequestImageBudgets
         var removedBytes = 0L;
         foreach (var imageBytes in lengths)
         {
-            var byteTargetMet = removeBytes == 0
-                || (byteQuantum == 1 ? removedBytes >= removeBytes : removedBytes > removeBytes);
+            var byteTargetMet = removeBytes == 0 || removedBytes >= removeBytes;
             if (count >= removeCount && byteTargetMet)
                 break;
             removedBytes += imageBytes;

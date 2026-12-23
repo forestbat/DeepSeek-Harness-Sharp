@@ -20,4 +20,16 @@ public static class Endpoint
         builder.Path = builder.Path.TrimEnd('/');
         return builder.Uri.AbsoluteUri.TrimEnd('/');
     }
+
+    /** Append /v1 unless the configured root already ends with an explicit version path. */
+    public static string VersionedRoot(string baseUrl)
+    {
+        var trimmed = NormalizeBaseUrl(baseUrl).TrimEnd('/');
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri)
+            && uri.AbsolutePath.TrimEnd('/').EndsWith("/v1", StringComparison.Ordinal))
+        {
+            return trimmed;
+        }
+        return $"{trimmed}/v1";
+    }
 }

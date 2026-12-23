@@ -10,8 +10,6 @@ public sealed record RequestDefaults(string? Thinking = null, string? ReasoningE
  */
 public static class WireSerialize
 {
-    private const string UnsupportedContentCode = "UNSUPPORTED_CONTENT";
-    private const string InvalidRequestCode = "INVALID_REQUEST";
     private const string UnsupportedEffortCode = "UNSUPPORTED_REASONING_EFFORT";
 
     private static string ResolveEffort(GenerateOptions options, RequestDefaults defaults)
@@ -82,7 +80,7 @@ public static class WireSerialize
             {
                 throw new LlmException(new LlmFailure(
                     "DeepSeek Messages system update without a preceding user or tool-result turn",
-                    UnsupportedContentCode));
+                    LlmFailureCodes.UnsupportedContent));
             }
             messages.AddRange(systemUpdates);
             systemUpdates.Clear();
@@ -107,7 +105,7 @@ public static class WireSerialize
                     var bad = message.Content.First(block => block is not TextBlock);
                     throw new LlmException(new LlmFailure(
                         $"DeepSeek Messages cannot represent system content \"{bad.Type}\"",
-                        UnsupportedContentCode));
+                        LlmFailureCodes.UnsupportedContent));
                 }
                 var text = string.Join("\n\n", message.Content.OfType<TextBlock>().Select(block => block.Text)).Trim();
                 if (text.Length == 0)
@@ -234,7 +232,7 @@ public static class WireSerialize
                 default:
                     throw new LlmException(new LlmFailure(
                         $"DeepSeek Messages cannot represent developer content \"{block.Type}\"",
-                        UnsupportedContentCode));
+                        LlmFailureCodes.UnsupportedContent));
             }
         }
         return (content, hasToolChanges);
@@ -275,7 +273,7 @@ public static class WireSerialize
                 default:
                     throw new LlmException(new LlmFailure(
                         $"DeepSeek Messages cannot represent assistant content \"{block.Type}\"",
-                        UnsupportedContentCode));
+                        LlmFailureCodes.UnsupportedContent));
             }
         }
         return content;
@@ -368,7 +366,7 @@ public static class WireSerialize
             default:
                 throw new LlmException(new LlmFailure(
                     $"DeepSeek Messages cannot represent user/tool-result content \"{block.Type}\"",
-                    UnsupportedContentCode));
+                    LlmFailureCodes.UnsupportedContent));
         }
     }
 
@@ -436,7 +434,7 @@ public static class WireSerialize
                     pending.Add(id);
                 }
                 if (pending.Count != callCount)
-                    throw new LlmException(new LlmFailure("DeepSeek Messages duplicate tool call id", InvalidRequestCode));
+                    throw new LlmException(new LlmFailure("DeepSeek Messages duplicate tool call id", LlmFailureCodes.InvalidRequest));
             }
             else if (message.Role == "user")
             {
@@ -446,13 +444,13 @@ public static class WireSerialize
                         continue;
                     var id = block["tool_use_id"]?.GetValue<string>() ?? "";
                     if (!pending.Remove(id))
-                        throw new LlmException(new LlmFailure("DeepSeek Messages tool result has no matching call", InvalidRequestCode));
+                        throw new LlmException(new LlmFailure("DeepSeek Messages tool result has no matching call", LlmFailureCodes.InvalidRequest));
                 }
                 if (pending.Count > 0)
-                    throw new LlmException(new LlmFailure("DeepSeek Messages tool calls need immediate results", InvalidRequestCode));
+                    throw new LlmException(new LlmFailure("DeepSeek Messages tool calls need immediate results", LlmFailureCodes.InvalidRequest));
             }
         }
         if (pending.Count > 0)
-            throw new LlmException(new LlmFailure("DeepSeek Messages history ends with unresolved tools", InvalidRequestCode));
+            throw new LlmException(new LlmFailure("DeepSeek Messages history ends with unresolved tools", LlmFailureCodes.InvalidRequest));
     }
 }

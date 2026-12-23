@@ -11,13 +11,13 @@ public sealed record ProviderFilePolicy(
     int UploadTimeoutMs = ProviderFilePolicy.DefaultUploadTimeoutMs,
     int UploadMaxRetries = ProviderFilePolicy.DefaultUploadMaxRetries,
     int UploadRetryDelayMs = ProviderFilePolicy.DefaultUploadRetryDelayMs,
-    string? OpenAiPurpose = "vision")
+    string? OpenAiPurpose = ProviderFilesClient.DefaultOpenAiPurpose)
 {
     public const int DefaultExpiresAfterSeconds = 7 * 24 * 60 * 60;
     public const int DefaultRefreshMarginSeconds = 60 * 60;
     public const int DefaultQuotaCleanupBatch = 100;
     public const int DefaultUploadConcurrency = 3;
-    public const int DefaultUploadTimeoutMs = 20_000;
+    public const int DefaultUploadTimeoutMs = 600_000;
     public const int DefaultUploadMaxRetries = 2;
     public const int DefaultUploadRetryDelayMs = 500;
 }
@@ -30,8 +30,6 @@ public sealed record ProviderFileConnection(
     HttpClient? HttpClient = null,
     AppIdentity? ClientIdentity = null);
 
-public sealed record ProviderFileReference(ProviderUploadRecord Record, bool Uploaded);
-
 public sealed class FileRequestBackoff
 {
     internal readonly Lock Gate = new();
@@ -41,8 +39,6 @@ public sealed class FileRequestBackoff
 
 public sealed class FileResolutionException(Exception innerException)
     : Exception("Files API could not resolve a request image.", innerException);
-
-public sealed class UploadTimeoutException(string message) : Exception(message);
 
 /** Scope-isolated durable `/v1/files` resolution with in-flight deduplication, quota reclamation, and timeout backoff. */
 public sealed class ProviderFileStore
@@ -64,8 +60,18 @@ public sealed class ProviderFileStore
         public readonly Lock Gate = new();
         public int Waiters;
         public bool Settled;
+        public bool CancellationDisposed;
         public Action<string>? OnUploadTimeout;
-        public Task<ProviderFileReference>? Task;
+        public Task<ProviderUploadRecord>? Task;
+
+        public void TryDisposeCancellationLocked()
+        {
+            if (Settled && Waiters == 0 && !CancellationDisposed)
+            {
+                CancellationDisposed = true;
+                Cancellation.Dispose();
+            }
+        }
     }
 
     private sealed class QuotaRecoveryState
@@ -75,6 +81,12 @@ public sealed class ProviderFileStore
 
     private readonly ProviderUploadIndex _index;
     private readonly Func<long> _nowMs;
+    private readonly Lazy<HttpClient> _fallbackHttpClient = new(static () =>
+        new HttpClient(new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+        }));
     private readonly Lock _stateGate = new();
     private readonly Dictionary<string, UploadBackoff> _backoffs = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SharedUpload> _inflight = new(StringComparer.Ordinal);
@@ -86,7 +98,7 @@ public sealed class ProviderFileStore
         _nowMs = nowMs ?? (() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
     }
 
-    public async Task<ProviderFileReference> EnsureUploadedAsync(
+    public async Task<ProviderUploadRecord> EnsureUploadedAsync(
         ImageAttachmentRef attachment,
         ReadOnlyMemory<byte> bytes,
         ProviderFileConnection connection,
@@ -95,15 +107,15 @@ public sealed class ProviderFileStore
         FileRequestBackoff? requestBackoff = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (bytes.Length > ImageAttachments.MaxBytes)
+        if (bytes.Length > ProviderFilesClient.MaxImageUploadBytes)
         {
             throw new LlmException(new LlmFailure(
-                $"Image exceeds the {ImageAttachments.MaxBytes / (1024 * 1024)} MiB per-image limit.",
+                $"Image exceeds the {ProviderFilesClient.MaxImageUploadBytes / (1024 * 1024)} MiB per-image limit.",
                 LlmFailureCodes.InvalidRequest));
         }
 
-        using var client = CreateClient(connection, policy);
-        var scope = ProviderUploadIndex.ComputeScope(client.RootUrl, connection.Credential);
+        var rootUrl = Endpoint.VersionedRoot(connection.BaseUrl);
+        var scope = ProviderUploadIndex.ComputeScope(rootUrl, connection.Credential);
         var variantId = ProviderUploadIndex.ComputeVariantId(connection.Spec, attachment);
         var normalizedAttachmentId = ProviderUploadIndex.NormalizeAttachmentDigest(attachment.AttachmentId);
         var marginMs = policy.RefreshMarginSeconds * 1_000L;
@@ -111,7 +123,7 @@ public sealed class ProviderFileStore
 
         var cached = await _index.GetAsync(scope, variantId, startedAt, marginMs, cancellationToken).ConfigureAwait(false);
         if (cached is not null)
-            return new ProviderFileReference(cached, Uploaded: false);
+            return cached;
 
         requestBackoff ??= new FileRequestBackoff();
         string? skippedReason;
@@ -164,24 +176,6 @@ public sealed class ProviderFileStore
         return _index.RemoveAsync(scope, pairs, cancellationToken);
     }
 
-    public async Task<bool> ReleaseAsync(
-        ImageAttachmentRef attachment,
-        ProviderFileConnection connection,
-        ProviderFilePolicy policy,
-        CancellationToken cancellationToken = default)
-    {
-        using var client = CreateClient(connection, policy);
-        var scope = ProviderUploadIndex.ComputeScope(client.RootUrl, connection.Credential);
-        var variantId = ProviderUploadIndex.ComputeVariantId(connection.Spec, attachment);
-        var record = await _index.GetAsync(scope, variantId, _nowMs(), policy.RefreshMarginSeconds * 1_000L, cancellationToken)
-            .ConfigureAwait(false);
-        if (record is null)
-            return false;
-        await client.DeleteAsync(record.FileId, cancellationToken).ConfigureAwait(false);
-        await _index.RemoveAsync(scope, [(variantId, record.FileId)], cancellationToken).ConfigureAwait(false);
-        return true;
-    }
-
     public async Task<int> ReclaimOldestOwnedAsync(
         ProviderFileConnection connection,
         ProviderFilePolicy policy,
@@ -192,43 +186,46 @@ public sealed class ProviderFileStore
             return 0;
         using var client = CreateClient(connection, policy);
         string? after = null;
+        var order = connection.Spec == FilesApiSpec.OpenAi ? "asc" : null;
         var owned = new List<ProviderFileObject>();
         while (true)
         {
-            var page = await client.ListAsync(after, QuotaPageLimit, cancellationToken).ConfigureAwait(false);
+            var page = await client.ListAsync(after, QuotaPageLimit, order, cancellationToken).ConfigureAwait(false);
             foreach (var file in page.Data)
             {
-                if (file.Filename.StartsWith(OwnedFilePrefix, StringComparison.Ordinal))
-                    owned.Add(file);
+                if (!file.Filename.StartsWith(OwnedFilePrefix, StringComparison.Ordinal))
+                    continue;
+                owned.Add(file);
+                if (order is not null && owned.Count >= count)
+                    break;
             }
-            owned.Sort(static (left, right) => left.CreatedAtSeconds.CompareTo(right.CreatedAtSeconds));
-            if (owned.Count > count)
-                owned.RemoveRange(count, owned.Count - count);
-            if (!page.HasMore || string.IsNullOrEmpty(page.LastId) || page.LastId == after)
+            if ((order is not null && owned.Count >= count)
+                || !page.HasMore
+                || string.IsNullOrEmpty(page.LastId)
+                || page.LastId == after)
                 break;
             after = page.LastId;
         }
-        foreach (var file in owned)
-            await client.DeleteAsync(file.Id, cancellationToken).ConfigureAwait(false);
-        return owned.Count;
-    }
-
-    public async Task<int> ReleaseAllAsync(
-        ProviderFileConnection connection,
-        ProviderFilePolicy policy,
-        CancellationToken cancellationToken = default)
-    {
-        var total = 0;
-        while (true)
+        if (order is null && owned.Count > count)
         {
-            var deleted = await ReclaimOldestOwnedAsync(connection, policy, QuotaPageLimit, cancellationToken).ConfigureAwait(false);
-            total += deleted;
-            if (deleted < QuotaPageLimit)
-                break;
+            owned.Sort(static (left, right) => left.CreatedAtSeconds.CompareTo(right.CreatedAtSeconds));
+            owned.RemoveRange(count, owned.Count - count);
         }
-        var scope = ProviderUploadIndex.ComputeScope(ProviderFilesClient.VersionedRoot(connection.BaseUrl), connection.Credential);
-        await _index.ClearAsync(scope, cancellationToken).ConfigureAwait(false);
-        return total;
+        var deletedIds = new List<string>(owned.Count);
+        try
+        {
+            foreach (var file in owned)
+            {
+                await client.DeleteAsync(file.Id, cancellationToken).ConfigureAwait(false);
+                deletedIds.Add(file.Id);
+            }
+        }
+        finally
+        {
+            if (deletedIds.Count > 0)
+                await _index.RemoveByFileIdsAsync(deletedIds, CancellationToken.None).ConfigureAwait(false);
+        }
+        return deletedIds.Count;
     }
 
     private SharedUpload AcquireSharedUpload(
@@ -246,25 +243,35 @@ public sealed class ProviderFileStore
         {
             if (_inflight.TryGetValue(inflightKey, out var existing))
             {
-                if (!existing.Cancellation.IsCancellationRequested)
-                    return existing;
+                lock (existing.Gate)
+                {
+                    if (!existing.Settled && !existing.CancellationDisposed && !existing.Cancellation.IsCancellationRequested)
+                    {
+                        existing.Waiters += 1;
+                        return existing;
+                    }
+                }
                 _inflight.TryRemove(KeyValuePair.Create(inflightKey, existing));
+                continue;
             }
 
             var created = new SharedUpload();
-            if (!_inflight.TryAdd(inflightKey, created))
-                continue;
-
-            created.Task = RunUploadOnceAsync(inflightKey, created, attachment, normalizedAttachmentId, variantId, bytes, connection, policy, scope, retryUntilMs);
-            return created;
+            lock (created.Gate)
+            {
+                if (!_inflight.TryAdd(inflightKey, created))
+                {
+                    created.Cancellation.Dispose();
+                    continue;
+                }
+                created.Waiters = 1;
+                created.Task = RunUploadOnceAsync(inflightKey, created, attachment, normalizedAttachmentId, variantId, bytes, connection, policy, scope, retryUntilMs);
+                return created;
+            }
         }
     }
 
-    private async Task<ProviderFileReference> WaitForSharedAsync(SharedUpload shared, CancellationToken callerToken, Func<bool> isTimeout)
+    private async Task<ProviderUploadRecord> WaitForSharedAsync(SharedUpload shared, CancellationToken callerToken, Func<bool> isTimeout)
     {
-        lock (shared.Gate)
-            shared.Waiters += 1;
-
         var released = false;
         void Release(bool cancelOnEmpty, bool timedOut)
         {
@@ -276,15 +283,18 @@ public sealed class ProviderFileStore
                 shared.Waiters -= 1;
                 if (timedOut)
                     shared.OnUploadTimeout?.Invoke(TimeoutMarker);
-                if (cancelOnEmpty && shared.Waiters == 0 && !shared.Settled)
+                if (cancelOnEmpty && shared.Waiters == 0 && !shared.Settled && !shared.CancellationDisposed)
                     shared.Cancellation.Cancel();
+                shared.TryDisposeCancellationLocked();
             }
         }
 
         try
         {
             callerToken.ThrowIfCancellationRequested();
-            var waitTask = shared.Task!;
+            Task<ProviderUploadRecord> waitTask;
+            lock (shared.Gate)
+                waitTask = shared.Task!;
             return await waitTask.WaitAsync(callerToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (callerToken.IsCancellationRequested)
@@ -298,7 +308,7 @@ public sealed class ProviderFileStore
         }
     }
 
-    private async Task<ProviderFileReference> RunUploadOnceAsync(
+    private async Task<ProviderUploadRecord> RunUploadOnceAsync(
         string inflightKey,
         SharedUpload shared,
         ImageAttachmentRef attachment,
@@ -329,12 +339,15 @@ public sealed class ProviderFileStore
                     // Duplicate remote cleanup failures only affect quota and are reclaimed on demand.
                 }
             }
-            return new ProviderFileReference(commit.Record, Uploaded: commit.Accepted);
+            return commit.Record;
         }
         finally
         {
             lock (shared.Gate)
+            {
                 shared.Settled = true;
+                shared.TryDisposeCancellationLocked();
+            }
             _inflight.TryRemove(KeyValuePair.Create(inflightKey, shared));
         }
     }
@@ -475,13 +488,13 @@ public sealed class ProviderFileStore
         return $"{OwnedFilePrefix}{att}-{variant}.{ext}";
     }
 
-    private static ProviderFilesClient CreateClient(ProviderFileConnection connection, ProviderFilePolicy policy)
+    private ProviderFilesClient CreateClient(ProviderFileConnection connection, ProviderFilePolicy policy)
         => new(new ProviderFilesClientOptions(
             connection.BaseUrl,
             connection.Spec,
             connection.Credential,
             connection.ExtraHeaders,
-            connection.HttpClient,
+            connection.HttpClient ?? _fallbackHttpClient.Value,
             connection.ClientIdentity,
             policy.OpenAiPurpose));
 }
@@ -528,9 +541,9 @@ public sealed partial class ProviderRequestFiles(
                 try
                 {
                     var bytes = resolveBytes(attachment);
-                    var reference = await store.EnsureUploadedAsync(attachment, bytes, connection, policy, batch.Token, _backoff)
+                    var record = await store.EnsureUploadedAsync(attachment, bytes, connection, policy, batch.Token, _backoff)
                         .ConfigureAwait(false);
-                    ids[attachment.AttachmentId] = reference.Record.FileId;
+                    ids[attachment.AttachmentId] = record.FileId;
                     onActivity?.Invoke();
                 }
                 catch (OperationCanceledException) when (signal.IsCancellationRequested)
@@ -558,8 +571,9 @@ public sealed partial class ProviderRequestFiles(
 
     public async Task<bool> TryPrepareStaleRetryAsync(string providerDetail, CancellationToken cancellationToken)
     {
-        if (_used.Count == 0 || !IsStaleFileIdError(providerDetail))
+        if (_retried || _used.Count == 0 || !IsStaleFileIdError(providerDetail))
             return false;
+        _retried = true;
         var unique = _used
             .GroupBy(item => $"{ProviderUploadIndex.ComputeVariantId(connection.Spec, item.Attachment)}\0{item.FileId}", StringComparer.Ordinal)
             .Select(group => group.First())
@@ -568,9 +582,6 @@ public sealed partial class ProviderRequestFiles(
         var candidates = exact.Count > 0 ? exact : unique;
         await store.InvalidateAsync([.. candidates.Select(item => (item.Attachment, item.FileId))], connection, cancellationToken)
             .ConfigureAwait(false);
-        if (_retried)
-            return false;
-        _retried = true;
         return true;
     }
 

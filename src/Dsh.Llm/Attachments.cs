@@ -141,7 +141,7 @@ public static class AttachmentHydration
         {
             switch (block)
             {
-                case ImageBlock image when (map is null || !map.ContainsKey(image.Attachment.AttachmentId))
+                case ImageBlock { Offloaded: false } image when (map is null || !map.ContainsKey(image.Attachment.AttachmentId))
                     && store.TryRead(image.Attachment.AttachmentId, out var bytes):
                     (map ??= [])[image.Attachment.AttachmentId] = bytes;
                     break;

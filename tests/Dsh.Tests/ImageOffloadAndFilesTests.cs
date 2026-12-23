@@ -147,7 +147,16 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
 
         Assert.NotNull(failure);
         Assert.Equal(LlmFailureCodes.ImageOffloadRequired, failure!.Code);
-        Assert.Equal(65, failure.OffloadImages);
+        Assert.Equal(64, failure.OffloadImages);
+
+        var twoLarge = MessageFactory.CreateUserMessage(
+        [
+            new ImageBlock(FakeImageRef("a", 64 * miB)),
+            new ImageBlock(FakeImageRef("b", 64 * miB)),
+            new ImageBlock(FakeImageRef("c", miB)),
+        ]);
+        var exactQuantumOverflow = RequestImageBudgets.CheckBudget([twoLarge], budget, r => r.Bytes, "raw overflow");
+        Assert.Equal(1, exactQuantumOverflow?.OffloadImages);
 
         var base64Budget = new ImageRequestBudget(ImageBudgetRepresentation.Base64, MaxBytes: 8);
         var smallMessages = new List<Message>
@@ -218,9 +227,8 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         var antUploaded = await antClient.UploadAsync(png, "image/png", "dsh-img.png", 7200, TestContext.Current.CancellationToken);
         Assert.Equal("file_ant_1", antUploaded.Id);
         Assert.Equal(antUploaded.CreatedAtSeconds + 7200, antUploaded.ExpiresAtSeconds);
-        var antListed = await antClient.ListAsync(after: "c0", limit: 10, TestContext.Current.CancellationToken);
+        var antListed = await antClient.ListAsync(after: "c0", limit: 10, cancellationToken: TestContext.Current.CancellationToken);
         Assert.Single(antListed.Data);
-        _ = await antClient.RetrieveAsync("file_ant_1", TestContext.Current.CancellationToken);
         await antClient.DeleteAsync("file_ant_1", TestContext.Current.CancellationToken);
 
         Assert.True(seenRequests[0].HasAnthropicVersion);
@@ -232,15 +240,15 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
             "https://example.invalid/openai/v1", FilesApiSpec.OpenAi, new LlmCredential("oai-key", LlmCredentialScheme.Bearer), HttpClient: http));
         var oaiUploaded = await oaiClient.UploadAsync(png, "image/png", "dsh-img.png", 3600, TestContext.Current.CancellationToken);
         Assert.Equal("file_oai_1", oaiUploaded.Id);
-        var oaiListed = await oaiClient.ListAsync(after: "c1", limit: 5, TestContext.Current.CancellationToken);
+        var oaiListed = await oaiClient.ListAsync(after: "c1", limit: 5, order: "asc", cancellationToken: TestContext.Current.CancellationToken);
         Assert.Single(oaiListed.Data);
-        _ = await oaiClient.RetrieveAsync("file_oai_1", TestContext.Current.CancellationToken);
         await oaiClient.DeleteAsync("file_oai_1", TestContext.Current.CancellationToken);
 
-        Assert.False(seenRequests[4].HasAnthropicVersion);
-        Assert.Contains("vision", seenRequests[4].Body, StringComparison.Ordinal);
-        Assert.Contains("after=c1", seenRequests[5].Url, StringComparison.Ordinal);
-        Assert.Contains("purpose=vision", seenRequests[5].Url, StringComparison.Ordinal);
+        Assert.False(seenRequests[3].HasAnthropicVersion);
+        Assert.Contains("user_data", seenRequests[3].Body, StringComparison.Ordinal);
+        Assert.Contains("after=c1", seenRequests[4].Url, StringComparison.Ordinal);
+        Assert.Contains("order=asc", seenRequests[4].Url, StringComparison.Ordinal);
+        Assert.Contains("purpose=user_data", seenRequests[4].Url, StringComparison.Ordinal);
 
         using var redirectClient = new ProviderFilesClient(new ProviderFilesClientOptions(
             "https://redirect.invalid", FilesApiSpec.OpenAi, credential, HttpClient: http));
@@ -314,26 +322,28 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         var bytes = ValidPngBytes(32);
         var att1 = FakeImageRef("a", 32, 10, 10, "a.png");
 
+        // Non-quota 500/401 messages mentioning "storage" must never trigger quota deletion.
+        Assert.False(new ProviderFilesException("server", 500, "storage service unavailable").IsQuotaError);
+        Assert.False(new ProviderFilesException("auth", 401, "storage denied").IsQuotaError);
+        Assert.True(new ProviderFilesException("quota", 400, "storage quota exceeded").IsQuotaError);
+
         // 1. Upload hits quota error -> reclaims only dsh-* owned remote file -> retries & persists to v3 index
         var store1 = new ProviderFileStore(ProviderUploadIndex.ForFile(indexPath), () => nowMs);
         var first = await store1.EnsureUploadedAsync(att1, bytes, connection, policy, TestContext.Current.CancellationToken);
-        Assert.True(first.Uploaded);
-        Assert.Equal("file_1", first.Record.FileId);
+        Assert.Equal("file_1", first.FileId);
         Assert.Equal(["old_dsh"], deletedIds);
         Assert.Contains("\"formatVersion\": 3", File.ReadAllText(indexPath), StringComparison.Ordinal);
 
         // 2. Fresh store instance reuses persisted index entry
         var store2 = new ProviderFileStore(ProviderUploadIndex.ForFile(indexPath), () => nowMs);
         var second = await store2.EnsureUploadedAsync(att1, bytes, connection, policy, TestContext.Current.CancellationToken);
-        Assert.False(second.Uploaded);
-        Assert.Equal("file_1", second.Record.FileId);
+        Assert.Equal("file_1", second.FileId);
         Assert.Equal(1, uploadCount);
 
         // 3. Different credential scopes do not share file IDs
         var connOtherKey = connection with { Credential = new LlmCredential("k2", LlmCredentialScheme.ApiKey) };
         var third = await store2.EnsureUploadedAsync(att1, bytes, connOtherKey, policy, TestContext.Current.CancellationToken);
-        Assert.True(third.Uploaded);
-        Assert.Equal("file_2", third.Record.FileId);
+        Assert.Equal("file_2", third.FileId);
 
         // 4. Timeout backoff: timeout sets 1 skip; skipped attempt fails with FILES_API_SKIPPED; probe clears backoff
         hangUpload = true;
@@ -348,8 +358,20 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
 
         hangUpload = false;
         var recovered = await store2.EnsureUploadedAsync(att2, bytes, connection, policy, TestContext.Current.CancellationToken);
-        Assert.True(recovered.Uploaded);
-        Assert.Equal("file_3", recovered.Record.FileId);
+        Assert.Equal("file_3", recovered.FileId);
+
+        // 5. Concurrent waiters on the same inflight key share one upload without NRE or CTS disposal races
+        var attConcurrent = FakeImageRef("c", 32, 10, 10, "c.png");
+        var parallelTasks = Enumerable.Range(0, 6)
+            .Select(_ => store2.EnsureUploadedAsync(attConcurrent, bytes, connection, policy, TestContext.Current.CancellationToken))
+            .ToArray();
+        var parallelResults = await Task.WhenAll(parallelTasks);
+        Assert.All(parallelResults, item => Assert.Equal("file_4", item.FileId));
+
+        // 6. Quota reclamation removes deleted file IDs from the persisted local index across scopes
+        var deleted = await store2.ReclaimOldestOwnedAsync(connection, policy, 10, TestContext.Current.CancellationToken);
+        Assert.True(deleted > 0);
+        Assert.DoesNotContain("old_dsh", File.ReadAllText(indexPath), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -435,10 +457,31 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         }
         Assert.Contains("\"base64\"", messagesRequests[^1].Body, StringComparison.Ordinal);
         Assert.DoesNotContain(MessagesApi.FilesBeta, messagesRequests[^1].Beta ?? "", StringComparison.Ordinal);
+
+        // Large image over inline budget hitting /files timeout surfaces TIMEOUT instead of forcing permanent offload
+        var timeoutHandler = new StubHttpHandler(async (request, ct) =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(5), ct);
+            return OkSseResponse();
+        });
+        var timeoutBudget = new DeepSeekImageBudgetOptions(
+            MaxRequestFilesBytes: 1024,
+            MaxInlineRequestImageBytes: 20,
+            ImageOffloadByteQuantum: 1,
+            InlineImageOffloadByteQuantum: 1,
+            ImageOffloadCountQuantum: 1);
+        var largeTimeoutAdapter = CreateTestAdapter(timeoutHandler, timeoutBudget, uploadTimeoutMs: 80);
+        var timeoutEx = await Assert.ThrowsAsync<LlmException>(async () =>
+        {
+            await foreach (var _ in largeTimeoutAdapter.Stream(options, TestContext.Current.CancellationToken))
+            {
+            }
+        });
+        Assert.Equal(LlmFailureCodes.Timeout, timeoutEx.Failure.Code);
     }
 
     [Fact]
-    public async Task CompactionImageOffload_RecoversAgentAndSummaryRequestsThroughDurableImageOffload()
+    public async Task CompactionImageOffload_RecoversAgentRequestsThroughDurableImageOffload()
     {
         var attStoreDir = Path.Combine(_root, "attachments");
         var dbPath = Path.Combine(_root, "sessions.db");
@@ -508,37 +551,85 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         var loadedFold = persistence.TryLoadSurfaceFold(session.Id);
         Assert.NotNull(loadedFold?.OffloadedImages);
         Assert.Single(loadedFold!.OffloadedImages!);
+    }
 
-        // Compaction summary-error recovery: throw IMAGE_OFFLOAD_REQUIRED on first summarize call -> offload image 1 -> retry succeeds
-        var firstCompactableSeq = session.SurfaceManager.Nodes.First(seq => session.EventAt(seq)?.Type != SessionEventTypes.SystemMessage);
-        var failSummaryOnce = true;
-        var summaryResult = await CompactionRegion.CompactSurfaceRegion(
-            meter,
-            (input, a, sig) =>
+    [Fact]
+    public void Session_RebaseUnsaved_ShiftsImageOffloadTargetSeqs_AndSanitizesCorruptFoldMeta()
+    {
+        var dbPath = Path.Combine(_root, "rebase.db");
+        var manual = new DatabaseWriteBatch(int.MaxValue, int.MaxValue, TimeSpan.FromHours(1));
+        var header = new SessionHeader
+        {
+            Version = SessionHeader.SessionFormatVersion,
+            Id = SessionId.Create("offload-rebase-test"),
+            CreatedAt = 1_700_000_000_000,
+            Cwd = _root,
+            IsSeeded = false,
+        };
+        using var persistence = new DatabaseSessionPersistence(dbPath, writeBatch: manual);
+        using var handle = persistence.Create(header);
+        var session = Session.Create(header.Id, header: header);
+        handle.TailSource = from => [.. session.SnapshotEvents(from)];
+        handle.RebaseSource = session.RebaseUnsaved;
+        session.AttachSequencer(handle.Sequencer);
+
+        handle.Append(
+        [
+            session.Append(new TurnStartPayload(1)),
+            session.Append(new StepStartPayload(1, 1)),
+        ]);
+        handle.Flush();
+
+        var img = FakeImageRef("r", 32, 10, 10, "rebase.png");
+        var bufferedUser = session.Append(new UserMessagePayload(MessageFactory.CreateUserMessage([new ImageBlock(img)])), new SurfaceOp.Append());
+        var bufferedOffload = session.Append(new ImageOffloadPayload([new ImageOffloadTarget(bufferedUser.Seq, [0])]));
+        handle.Append([bufferedUser, bufferedOffload]);
+        Assert.Equal(2L, bufferedUser.Seq);
+        Assert.Equal(3L, bufferedOffload.Seq);
+
+        using (var rival = new DatabaseSessionPersistence(dbPath, writeBatch: manual))
+        using (var rivalHandle = rival.Open(header.Id, SessionAccess.Write))
+        {
+            rivalHandle.Append([new SessionEvent
             {
-                if (failSummaryOnce)
-                {
-                    failSummaryOnce = false;
-                    throw new LlmException(new LlmFailure("too many images", LlmFailureCodes.ImageOffloadRequired, OffloadImages: 1));
-                }
-                return Task.FromResult(new SummaryResult(
-                    [new TextBlock("compacted summary")], [new TextBlock("compacted summary")], "deepseek", "vision", 1024, null, false));
-            },
-            session,
-            firstCompactableSeq,
-            session.SurfaceManager.Nodes[^1],
-            agent,
-            new CompactionTransactionOptions(CompactionOwner.Standalone, CompactionStability.SelectedSpan),
-            TestContext.Current.CancellationToken);
+                Type = SessionEventTypes.UserMessage,
+                Seq = 2,
+                Time = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                Data = new UserMessagePayload(MessageFactory.CreateUserText("rival")),
+                SurfaceOp = new SurfaceOp.Append(),
+            }]);
+            rivalHandle.Flush();
+        }
 
-        Assert.Equal("compacted summary", ((TextBlock)summaryResult.Summary[0]).Text);
-        Assert.Equal(2, session.ResidentEvents().Count(ev => ev.Type == SessionEventTypes.ImageOffload));
+        handle.Flush();
+        using var reader = persistence.Open(header.Id, SessionAccess.Read);
+        var stored = reader.Read().ToList();
+        var persistedOffload = Assert.IsType<ImageOffloadPayload>(stored[4].Data);
+        var shiftedTarget = Assert.Single(persistedOffload.Targets);
+        Assert.Equal(3L, shiftedTarget.Seq);
+        Assert.Equal([0], shiftedTarget.ImageIndexes);
+        var derived = session.DeriveEventMessage(stored[3]);
+        Assert.NotNull(derived);
+        var block = Assert.IsType<ImageBlock>(Assert.Single(derived!.Content));
+        Assert.True(block.Offloaded);
+
+        // Corrupt fold_meta (negative seq/index and duplicate out-of-order entries) must sanitize rather than crash DeriveEventMessage
+        var corruptSnapshot = new SurfaceFoldSnapshot(
+            [3],
+            LogLength: 5,
+            TotalEvents: 5,
+            ReplaceGeneration: 2,
+            OffloadedImages: [new ImageOffloadTarget(-1, [0]), new ImageOffloadTarget(3, [0, -2, 0])]);
+        var manager = new Surface.Manager(() => stored, adopted: corruptSnapshot);
+        Assert.Equal([0], manager.OffloadedIndexesFor(3));
+        Assert.Null(manager.OffloadedIndexesFor(99));
     }
 
     private static DeepSeekAdapter CreateTestAdapter(
         HttpMessageHandler handler,
         DeepSeekImageBudgetOptions? imageBudgets = null,
-        ProviderFileStore? fileStore = null)
+        ProviderFileStore? fileStore = null,
+        int uploadTimeoutMs = 5_000)
     {
         var connection = new DeepSeekConnectionOptions(
             "https://example.invalid/anthropic",
@@ -551,7 +642,7 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
             DeepSeekConnectionOptions.DefaultStreamIdleTimeoutMs,
             ResolvedRetryPolicy.Resolve(null, "test"),
             ImageBudgetsOverride: imageBudgets,
-            FilePolicyOverride: new ProviderFilePolicy(UploadTimeoutMs: 5_000, UploadRetryDelayMs: 5));
+            FilePolicyOverride: new ProviderFilePolicy(UploadTimeoutMs: uploadTimeoutMs, UploadRetryDelayMs: 5));
         return new DeepSeekAdapter("deepseek", new DeepSeekAdapterOptions
         {
             Options = () => connection,

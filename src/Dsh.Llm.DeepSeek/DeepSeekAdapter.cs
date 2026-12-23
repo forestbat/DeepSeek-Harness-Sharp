@@ -335,17 +335,19 @@ public sealed class DeepSeekAdapter : LlmAdapter
                 {
                     fileIds = await requestFiles.ResolveAllAsync(
                         preparedImages.RetainedRefs,
-                        attachment => preparedImages.BytesByAttachmentId[attachment.AttachmentId])
+                        attachment => AttachmentResolution.Resolve(effectiveOptions, attachment))
                         .ConfigureAwait(false);
                 }
-                catch (FileResolutionException)
+                catch (FileResolutionException error)
                 {
+                    if (ShouldRetryFilesInsteadOfOffload(error.InnerException, effectiveOptions, connection))
+                        throw UnwrapFileResolutionFailure(error.InnerException, connection);
                     inline = true;
                     continue;
                 }
             }
             if (inline && preparedImages.RetainedRefs.Count > 0)
-                DeepSeekImages.EnsureInlineBudget(effectiveOptions, connection, preparedImages.BytesByAttachmentId);
+                DeepSeekImages.EnsureInlineBudget(effectiveOptions, connection);
 
             var body = WireSerialize.SerializeRequest(
                 effectiveOptions,
@@ -561,6 +563,35 @@ public sealed class DeepSeekAdapter : LlmAdapter
         }
         return failure;
     }
+
+    private static bool ShouldRetryFilesInsteadOfOffload(
+        Exception? inner,
+        GenerateOptions options,
+        DeepSeekConnectionOptions connection)
+    {
+        if (DeepSeekImages.FitsInlineBudget(options, connection))
+            return false;
+        return inner is OperationCanceledException
+            or LlmException
+            {
+                Failure.Code: LlmFailureCodes.Timeout
+                    or LlmFailureCodes.FilesApiSkipped
+                    or LlmFailureCodes.RateLimit
+                    or LlmFailureCodes.Transport,
+            };
+    }
+
+    private static LlmException UnwrapFileResolutionFailure(Exception? inner, DeepSeekConnectionOptions connection)
+        => inner switch
+        {
+            LlmException llm => llm,
+            OperationCanceledException canceled => new LlmException(
+                new LlmFailure($"Files API upload timed out after {connection.FilePolicy.UploadTimeoutMs}ms.", LlmFailureCodes.Timeout),
+                canceled),
+            _ => new LlmException(
+                new LlmFailure($"Files API upload failed: {inner?.Message ?? "unknown error"}", LlmFailureCodes.FilesApi),
+                inner),
+        };
 
     private void WarnOnce(string key, string message)
     {

@@ -590,12 +590,18 @@ public sealed class Session
         var sources = source.SourceEventSeqs is { } raw
             ? raw.Select(seq => seq >= firstUnsaved ? seq + delta : seq).ToList()
             : null;
+        var data = source.Data is ImageOffloadPayload offload
+            ? new ImageOffloadPayload([.. offload.Targets.Select(target => target with
+            {
+                Seq = target.Seq >= firstUnsaved ? target.Seq + delta : target.Seq,
+            })])
+            : source.Data;
         return new SessionEvent
         {
             Type = source.Type,
             Seq = source.Seq + delta,
             Time = source.Time,
-            Data = source.Data,
+            Data = data,
             Ignorable = source.Ignorable,
             SurfaceOp = source.SurfaceOp,
             SourceEventSeqs = sources,

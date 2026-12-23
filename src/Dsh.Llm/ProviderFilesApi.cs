@@ -32,7 +32,7 @@ public sealed record ProviderFilesClientOptions(
     IReadOnlyDictionary<string, string>? Headers = null,
     HttpClient? HttpClient = null,
     AppIdentity? ClientIdentity = null,
-    string? OpenAiPurpose = "vision");
+    string? OpenAiPurpose = ProviderFilesClient.DefaultOpenAiPurpose);
 
 public sealed partial class ProviderFilesException : LlmException
 {
@@ -50,7 +50,9 @@ public sealed partial class ProviderFilesException : LlmException
         Detail = detail;
     }
 
-    public bool IsQuotaError => QuotaPattern().IsMatch(Detail);
+    public bool IsQuotaError
+        => Failure.Status is 400 or 409 or 413 or 429 or 507
+           && QuotaPattern().IsMatch(Detail);
 
     private static string MapCode(int status) => status switch
     {
@@ -60,15 +62,17 @@ public sealed partial class ProviderFilesException : LlmException
         _ => LlmFailureCodes.FilesApi,
     };
 
-    [GeneratedRegex("""(?:quota|storage|stored files|file count|too many files)""", RegexOptions.IgnoreCase)]
+    [GeneratedRegex("""(?:quota|too many files|(?:storage|file(?:\s+count)?|stored\s+files?)\s+(?:limit|quota|full|exceeded|reached|exhausted)|exceed(?:ed|s)?\s+(?:the\s+)?(?:file|storage)\s+(?:limit|quota|count))""", RegexOptions.IgnoreCase)]
     private static partial Regex QuotaPattern();
 }
 
 /** Shared multipart/REST client for provider `/v1/files` endpoints across OpenAI and Anthropic specs. */
 public sealed class ProviderFilesClient : IDisposable
 {
+    public const string DefaultOpenAiPurpose = "user_data";
     public const string AnthropicVersion = "2023-06-01";
     public const string AnthropicFilesBeta = "files-api-2025-04-14";
+    public const long MaxImageUploadBytes = 64L * 1024 * 1024;
     public const long MaxUploadBytes = 128L * 1024 * 1024;
     public const int MinExpirySeconds = 3_600;
     public const int MaxExpirySeconds = 2_592_000;
@@ -104,15 +108,7 @@ public sealed class ProviderFilesClient : IDisposable
     }
 
     public static string VersionedRoot(string baseUrl)
-    {
-        var trimmed = Endpoint.NormalizeBaseUrl(baseUrl).TrimEnd('/');
-        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri)
-            && uri.AbsolutePath.TrimEnd('/').EndsWith("/v1", StringComparison.Ordinal))
-        {
-            return trimmed;
-        }
-        return $"{trimmed}/v1";
-    }
+        => Endpoint.VersionedRoot(baseUrl);
 
     public async Task<ProviderFileObject> UploadAsync(
         ReadOnlyMemory<byte> data,
@@ -139,7 +135,7 @@ public sealed class ProviderFilesClient : IDisposable
             AddFormField(form, "expires_after[seconds]", seconds.ToString(CultureInfo.InvariantCulture));
         }
 
-        var fileContent = new ByteArrayContent(data.ToArray());
+        var fileContent = new ReadOnlyMemoryContent(data);
         fileContent.Headers.ContentType = MediaTypeHeaderValue.Parse(mediaType);
         fileContent.Headers.ContentDisposition = new ContentDispositionHeaderValue("form-data")
         {
@@ -158,6 +154,7 @@ public sealed class ProviderFilesClient : IDisposable
     public async Task<ProviderFilePage> ListAsync(
         string? after = null,
         int? limit = null,
+        string? order = null,
         CancellationToken cancellationToken = default)
     {
         var query = new List<string>();
@@ -168,6 +165,8 @@ public sealed class ProviderFilesClient : IDisposable
         }
         if (limit is { } count)
             query.Add($"limit={count.ToString(CultureInfo.InvariantCulture)}");
+        if (_options.Spec == FilesApiSpec.OpenAi && !string.IsNullOrWhiteSpace(order))
+            query.Add($"order={Uri.EscapeDataString(order)}");
         if (_options.Spec == FilesApiSpec.OpenAi && !string.IsNullOrWhiteSpace(_options.OpenAiPurpose))
             query.Add($"purpose={Uri.EscapeDataString(_options.OpenAiPurpose)}");
         var suffix = query.Count == 0 ? "" : $"?{string.Join('&', query)}";
@@ -185,13 +184,6 @@ public sealed class ProviderFilesClient : IDisposable
         foreach (var item in dataProp.EnumerateArray())
             items.Add(ParseFileObject(item, "list"));
         return new ProviderFilePage(items, firstId, lastId, hasMore);
-    }
-
-    public async Task<ProviderFileObject> RetrieveAsync(string fileId, CancellationToken cancellationToken = default)
-    {
-        using var response = await SendAsync(HttpMethod.Get, $"/files/{Uri.EscapeDataString(fileId)}", null, cancellationToken).ConfigureAwait(false);
-        using var document = await ReadJsonAsync(response, "retrieve", cancellationToken).ConfigureAwait(false);
-        return ParseFileObject(document.RootElement, "retrieve");
     }
 
     public async Task DeleteAsync(string fileId, CancellationToken cancellationToken = default)

@@ -1,3 +1,5 @@
+using System.Collections.Frozen;
+using System.Collections.ObjectModel;
 using System.Text.Json;
 using Dsh.Llm;
 
@@ -546,6 +548,7 @@ public static class Surface
         private readonly List<SurfaceFoldReplacement> _replacements = [];
         private long _lastProcessedSeq;
         private (SessionEvent Event, long ExpectedSeq, Plan? Plan)? _pendingPlan;
+        private FrozenDictionary<long, IReadOnlyList<int>>? _offloadedSnapshot;
 
         public Manager(Func<IReadOnlyList<SessionEvent>> logProvider, long baseSeq = 0,
             Func<long, SessionEvent?>? outsideWindow = null, long residentFrom = 0,
@@ -566,19 +569,71 @@ public static class Surface
             {
                 foreach (var target in offloaded)
                 {
-                    if (target.ImageIndexes.Count > 0)
-                        _state.OffloadedImages[target.Seq] = [.. target.ImageIndexes];
+                    if (target.Seq < 0 || target.ImageIndexes.Count == 0)
+                        continue;
+                    var sanitized = SanitizeFoldOffloadIndexes(target.ImageIndexes);
+                    if (sanitized.Count > 0)
+                        _state.OffloadedImages[target.Seq] = sanitized;
                 }
             }
-            _lastProcessedSeq = fold.TotalEvents - 1;
+            PublishOffloadedSnapshotLocked();
+            Volatile.Write(ref _lastProcessedSeq, fold.TotalEvents - 1);
+        }
+
+        private static List<int> SanitizeFoldOffloadIndexes(IReadOnlyList<int> rawIndexes)
+        {
+            var valid = new List<int>(rawIndexes.Count);
+            var previous = -1;
+            foreach (var index in rawIndexes)
+            {
+                if (index < 0 || index == previous)
+                    continue;
+                valid.Add(index);
+                previous = index;
+            }
+            if (valid.Count > 1)
+            {
+                valid.Sort();
+                var deduped = new List<int>(valid.Count);
+                foreach (var index in valid)
+                {
+                    if (deduped.Count == 0 || deduped[^1] != index)
+                        deduped.Add(index);
+                }
+                return deduped;
+            }
+            return valid;
+        }
+
+        private void PublishOffloadedSnapshotLocked()
+        {
+            if (_state.OffloadedImages.Count == 0)
+            {
+                Volatile.Write(ref _offloadedSnapshot, null);
+                return;
+            }
+            var dict = new Dictionary<long, IReadOnlyList<int>>(_state.OffloadedImages.Count);
+            foreach (var (seq, indexes) in _state.OffloadedImages)
+            {
+                if (indexes.Count > 0)
+                    dict[seq] = Array.AsReadOnly(indexes.ToArray());
+            }
+            Volatile.Write(ref _offloadedSnapshot, dict.Count == 0 ? null : dict.ToFrozenDictionary());
         }
 
         public IReadOnlyList<int>? OffloadedIndexesFor(long seq)
         {
+            var log = _logProvider();
+            if (TailSeq(log) <= Volatile.Read(ref _lastProcessedSeq))
+            {
+                var snapshot = Volatile.Read(ref _offloadedSnapshot);
+                return snapshot is null ? null : snapshot.GetValueOrDefault(seq);
+            }
             lock (_gate)
             {
-                EnsureProcessedLocked(_logProvider());
-                return _state.OffloadedImages.TryGetValue(seq, out var indexes) ? [.. indexes] : null;
+                EnsureProcessedLocked(log);
+                var snapshot = Volatile.Read(ref _offloadedSnapshot);
+                return snapshot is null ? null : snapshot.GetValueOrDefault(seq);
             }
         }
 
@@ -737,21 +792,25 @@ public static class Surface
         {
             lock (_gate)
             {
+                var lastSeq = from - 1;
+                Volatile.Write(ref _lastProcessedSeq, lastSeq);
                 _state.Nodes.Clear();
                 _state.ReplaceGeneration = 0;
                 _state.OffloadedImages.Clear();
                 _state.Damage.Clear();
                 _replacements.Clear();
                 _pendingPlan = null;
-                _lastProcessedSeq = from - 1;
+                PublishOffloadedSnapshotLocked();
                 for (var seq = from; seq < to; seq += 1)
                 {
-                    _lastProcessedSeq = seq;
-                    if (eventAt(seq) is not { } sessionEvent)
-                        continue;
-                    var replacement = ApplyPlan(_state, PlanSurfaceEvent(_state, sessionEvent, seq, eventAt, strict: false));
-                    if (replacement is not null)
-                        _replacements.Add(replacement);
+                    if (eventAt(seq) is { } sessionEvent)
+                    {
+                        var replacement = ApplyPlan(_state, PlanSurfaceEvent(_state, sessionEvent, seq, eventAt, strict: false));
+                        if (replacement is not null)
+                            _replacements.Add(replacement);
+                        PublishOffloadedSnapshotLocked();
+                    }
+                    Volatile.Write(ref _lastProcessedSeq, seq);
                 }
             }
         }
@@ -762,18 +821,21 @@ public static class Surface
             var eventAt = Accessor(log);
             for (var seq = _lastProcessedSeq + 1; seq <= tailSeq; seq++)
             {
-                _lastProcessedSeq = seq;
                 // 缺页的那一条折不出来, 但序号照旧往前走: 否则每次都从它重试, 尾窗永远折不到。
-                if (eventAt(seq) is not { } sessionEvent)
-                    continue;
-                var pending = _pendingPlan;
-                var replacement = pending is { } plan && ReferenceEquals(plan.Event, sessionEvent) && plan.ExpectedSeq == seq
-                    ? ApplyPlan(_state, plan.Plan)
-                    : ApplyPlan(_state, PlanSurfaceEvent(_state, sessionEvent, seq, eventAt, strict: false));
-                if (replacement is not null)
-                    _replacements.Add(replacement);
-                if (pending is not null && pending.Value.ExpectedSeq <= seq)
-                    _pendingPlan = null;
+                if (eventAt(seq) is { } sessionEvent)
+                {
+                    var pending = _pendingPlan;
+                    var replacement = pending is { } plan && ReferenceEquals(plan.Event, sessionEvent) && plan.ExpectedSeq == seq
+                        ? ApplyPlan(_state, plan.Plan)
+                        : ApplyPlan(_state, PlanSurfaceEvent(_state, sessionEvent, seq, eventAt, strict: false));
+                    if (replacement is not null)
+                        _replacements.Add(replacement);
+                    if (pending is not null && pending.Value.ExpectedSeq <= seq)
+                        _pendingPlan = null;
+                    if (replacement is not null || sessionEvent.Data is ImageOffloadPayload)
+                        PublishOffloadedSnapshotLocked();
+                }
+                Volatile.Write(ref _lastProcessedSeq, seq);
             }
         }
     }

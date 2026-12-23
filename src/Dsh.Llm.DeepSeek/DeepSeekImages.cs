@@ -2,8 +2,7 @@ namespace Dsh.Llm.DeepSeek;
 
 internal sealed record DeepSeekPreparedImages(
     GenerateOptions Options,
-    IReadOnlyList<ImageAttachmentRef> RetainedRefs,
-    IReadOnlyDictionary<string, byte[]> BytesByAttachmentId);
+    IReadOnlyList<ImageAttachmentRef> RetainedRefs);
 
 /** DeepSeek Messages image budgets, offload validation, and inline base64 budget enforcement. */
 public static class DeepSeekImageLimits
@@ -26,7 +25,6 @@ public sealed record DeepSeekImageBudgetOptions(
 
 internal static class DeepSeekImages
 {
-    private const string UnsupportedContentCode = "UNSUPPORTED_CONTENT";
     private const string ImageModality = "image";
 
     public static DeepSeekPreparedImages Prepare(
@@ -38,32 +36,30 @@ internal static class DeepSeekImages
         var projected = OffloadedImages.Project(options, resolveReadPath);
         var refs = RequestImageBudgets.CollectUniqueRefs(projected.Messages);
         if (refs.Count == 0)
-            return new DeepSeekPreparedImages(projected, [], new Dictionary<string, byte[]>(StringComparer.Ordinal));
+            return new DeepSeekPreparedImages(projected, []);
 
         if (!inputModalities.Contains(ImageModality, StringComparer.Ordinal))
         {
             throw new LlmException(new LlmFailure(
                 $"DeepSeek model \"{options.Model}\" does not accept image input.",
-                UnsupportedContentCode));
+                LlmFailureCodes.UnsupportedContent));
         }
         if (projected.Messages.Any(message => message.Role != MessageRole.User && OffloadedImages.HasAnyImage(message.Content)))
         {
             throw new LlmException(new LlmFailure(
                 "DeepSeek Messages supports images only in user messages and tool results.",
-                UnsupportedContentCode));
+                LlmFailureCodes.UnsupportedContent));
         }
 
-        var resolved = new Dictionary<string, byte[]>(refs.Count, StringComparer.Ordinal);
         foreach (var attachment in refs)
         {
-            var data = AttachmentResolution.Resolve(projected, attachment);
-            if (data.Length > ImageAttachments.MaxBytes)
+            var length = ByteSizeOf(projected, attachment);
+            if (length > ProviderFilesClient.MaxImageUploadBytes)
             {
                 throw new LlmException(new LlmFailure(
-                    $"Image \"{attachment.Name ?? attachment.AttachmentId}\" exceeds the {ImageAttachments.MaxBytes / (1024 * 1024)} MiB per-image limit.",
+                    $"Image \"{attachment.Name ?? attachment.AttachmentId}\" exceeds the {ProviderFilesClient.MaxImageUploadBytes / (1024 * 1024)} MiB per-image limit.",
                     LlmFailureCodes.InvalidRequest));
             }
-            resolved[attachment.AttachmentId] = data.ToArray();
         }
 
         var rawBudget = new ImageRequestBudget(
@@ -75,31 +71,44 @@ internal static class DeepSeekImages
         var failure = RequestImageBudgets.CheckBudget(
             projected.Messages,
             rawBudget,
-            attachment => resolved[attachment.AttachmentId].Length,
+            attachment => ByteSizeOf(projected, attachment),
             "DeepSeek Messages raw request images exceed the route budget");
         if (failure is not null)
             throw new LlmException(failure);
 
-        return new DeepSeekPreparedImages(projected, refs, resolved);
+        foreach (var attachment in refs)
+            _ = AttachmentResolution.Resolve(projected, attachment);
+
+        return new DeepSeekPreparedImages(projected, refs);
     }
 
-    public static void EnsureInlineBudget(
-        GenerateOptions options,
-        DeepSeekConnectionOptions connection,
-        IReadOnlyDictionary<string, byte[]> bytesByAttachmentId)
+    public static bool FitsInlineBudget(GenerateOptions options, DeepSeekConnectionOptions connection)
+        => RequestImageBudgets.RequiredOffloadCount(
+               options.Messages,
+               InlineBudget(connection),
+               attachment => ByteSizeOf(options, attachment)) == 0;
+
+    public static void EnsureInlineBudget(GenerateOptions options, DeepSeekConnectionOptions connection)
     {
-        var inlineBudget = new ImageRequestBudget(
+        var failure = RequestImageBudgets.CheckBudget(
+            options.Messages,
+            InlineBudget(connection),
+            attachment => ByteSizeOf(options, attachment),
+            "DeepSeek Messages base64 request images exceed the route budget");
+        if (failure is not null)
+            throw new LlmException(failure);
+    }
+
+    private static ImageRequestBudget InlineBudget(DeepSeekConnectionOptions connection)
+        => new(
             ImageBudgetRepresentation.Base64,
             connection.ImageBudgets.MaxInlineRequestImageBytes,
             connection.ImageBudgets.MaxImagesPerRequest,
             connection.ImageBudgets.InlineImageOffloadByteQuantum,
             connection.ImageBudgets.ImageOffloadCountQuantum);
-        var failure = RequestImageBudgets.CheckBudget(
-            options.Messages,
-            inlineBudget,
-            attachment => bytesByAttachmentId[attachment.AttachmentId].Length,
-            "DeepSeek Messages base64 request images exceed the route budget");
-        if (failure is not null)
-            throw new LlmException(failure);
-    }
+
+    private static long ByteSizeOf(GenerateOptions options, ImageAttachmentRef attachment)
+        => options.Attachments is { } map && map.TryGetValue(attachment.AttachmentId, out var bytes)
+            ? bytes.Length
+            : attachment.Bytes;
 }

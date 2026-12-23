@@ -264,25 +264,7 @@ public static class CompactionRegion
         try
         {
             var prepared = PrepareCompaction(meter, session, selection, options.Focus);
-            SummarizedCompaction summarized;
-            while (true)
-            {
-                try
-                {
-                    summarized = await SummarizeCompaction(meter, summarize, prepared, agent, compactionId, options.SourceCommandId, signal);
-                    break;
-                }
-                catch (Exception error) when (!signal.IsCancellationRequested)
-                {
-                    var action = await agent.Ctx.Events.Waterfall(
-                        new CompactionSummaryErrorNotification(
-                            new CompactionSummaryErrorPayload(session, selection.ShadowedSeqs, error, signal)),
-                        () => new ValueTask<object?>()) as SummaryErrorAction.Retry;
-                    if (action is null)
-                        throw;
-                    prepared = PrepareCompaction(meter, session, selection, options.Focus);
-                }
-            }
+            var summarized = await SummarizeCompaction(meter, summarize, prepared, agent, compactionId, options.SourceCommandId, signal);
             if (standalone)
                 signal.ThrowIfCancellationRequested();
             AssertStable(meter, session, options.Stability, prepared);
