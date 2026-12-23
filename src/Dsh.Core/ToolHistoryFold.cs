@@ -11,8 +11,7 @@ internal sealed class ToolHistoryFold
         IReadOnlyList<string> Removals);
 
     private readonly List<ToolSchema> _pool = [];
-    private readonly Dictionary<string, int> _poolLookup = new(StringComparer.Ordinal);
-    private readonly Dictionary<ToolSchema, int> _poolRefs = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<ulong, List<int>> _poolBuckets = [];
     private readonly Dictionary<long, IReadOnlyList<int>> _headers = [];
     private readonly Dictionary<string, int> _declared = new(StringComparer.Ordinal);
     private readonly HashSet<string> _availableSet = new(StringComparer.Ordinal);
@@ -29,8 +28,8 @@ internal sealed class ToolHistoryFold
     private ToolHistoryFold(ToolHistoryFold source)
     {
         _pool.AddRange(source._pool);
-        _poolLookup = new(source._poolLookup, StringComparer.Ordinal);
-        _poolRefs = new(source._poolRefs, ReferenceEqualityComparer.Instance);
+        foreach (var (hash, bucket) in source._poolBuckets)
+            _poolBuckets[hash] = [.. bucket];
         _headers = new(source._headers);
         _declared = new(source._declared, StringComparer.Ordinal);
         _availableSet = new(source._availableSet, StringComparer.Ordinal);
@@ -113,20 +112,18 @@ internal sealed class ToolHistoryFold
     public ToolHistory Snapshot(bool additionOnly = false)
     {
         var full = _cachedSnapshot ??= BuildSnapshot(_seriesTools, _seriesUpdates);
-        if (!additionOnly)
-            return full;
-        if (_active.Count != _availableSet.Count || _active.Any(id => !_availableSet.Contains(_pool[id].Name)))
+        if (!additionOnly || !IsConsistentActiveSeries)
             return full;
         return _cachedAdditionOnlySnapshot ??= ToolUpdates.RebaseAdditionOnly(full);
     }
 
+    private bool IsConsistentActiveSeries
+        => _active.Count == _availableSet.Count && !_active.Any(id => !_availableSet.Contains(_pool[id].Name));
+
     private ToolHistory BuildSnapshot(List<int> baselineTools, List<StoredUpdate> storedUpdates)
     {
-        if (_active.Count != _availableSet.Count
-            || _active.Any(id => !_availableSet.Contains(_pool[id].Name)))
-        {
+        if (!IsConsistentActiveSeries)
             return new ToolHistory(LookupTools(_active), []);
-        }
 
         var updates = new ToolHistoryUpdate[storedUpdates.Count];
         for (var i = 0; i < storedUpdates.Count; i++)
@@ -265,8 +262,7 @@ internal sealed class ToolHistoryFold
     private void ClearSeriesState()
     {
         _pool.Clear();
-        _poolLookup.Clear();
-        _poolRefs.Clear();
+        _poolBuckets.Clear();
         _headers.Clear();
         _declared.Clear();
         _availableSet.Clear();
@@ -291,17 +287,22 @@ internal sealed class ToolHistoryFold
 
     private int InternTool(ToolSchema tool)
     {
-        if (_poolRefs.TryGetValue(tool, out var cachedId))
-            return cachedId;
-        var json = DshJson.Serialize(tool);
-        if (!_poolLookup.TryGetValue(json, out var id))
+        var hash = tool.StructuralHash();
+        if (!_poolBuckets.TryGetValue(hash, out var bucket))
         {
-            id = _pool.Count;
-            _pool.Add(tool);
-            _poolLookup[json] = id;
+            bucket = [];
+            _poolBuckets[hash] = bucket;
         }
-        _poolRefs[tool] = id;
-        return id;
+        for (var i = 0; i < bucket.Count; i++)
+        {
+            var id = bucket[i];
+            if (ToolSchema.StructurallyEquals(_pool[id], tool))
+                return id;
+        }
+        var created = _pool.Count;
+        _pool.Add(tool);
+        bucket.Add(created);
+        return created;
     }
 
     private IReadOnlyList<ToolSchema> LookupTools(IReadOnlyList<int> ids)

@@ -124,6 +124,13 @@ public sealed class DeepSeekToolUpdatesTests
         // Externally constructed deferred baseline in addition-only mode also strips DeferLoading cleanly.
         var rebased = ToolUpdates.RebaseAdditionOnly(new ToolHistory([toolA], []));
         Assert.Null(Assert.Single(rebased.Tools).DeferLoading);
+
+        // Null or omitted removals in raw JSON normalize cleanly to empty arrays without NRE.
+        var nullRemovals = DshJson.Deserialize<ToolHistoryUpdate>("""{"messageId":"m1","additions":[],"removals":null}""")!;
+        var omittedRemovals = DshJson.Deserialize<ToolHistoryUpdate>("""{"messageId":"m2","additions":[]}""")!;
+        Assert.Empty(nullRemovals.Removals);
+        Assert.Empty(omittedRemovals.Removals);
+        Assert.Single(ToolUpdates.Project(messages, [toolA], ToolUpdateModes.InHistory, new ToolHistory([toolA], [omittedRemovals])).Messages);
     }
 
     [Fact]
@@ -199,8 +206,12 @@ public sealed class DeepSeekToolUpdatesTests
 
         Assert.Contains(MessagesApi.ToolChangesBeta, Assert.Single(sentBetas)!, StringComparison.Ordinal);
         using var doc = JsonDocument.Parse(Assert.Single(sentBodies));
-        Assert.True(doc.RootElement.GetProperty("tools")[1].GetProperty("defer_loading").GetBoolean());
-        var sysContent = doc.RootElement.GetProperty("messages")[1].GetProperty("content");
+        var wireTools = doc.RootElement.GetProperty("tools");
+        Assert.Equal(2, wireTools.GetArrayLength());
+        Assert.True(wireTools[1].GetProperty("defer_loading").GetBoolean());
+        var wireMessages = doc.RootElement.GetProperty("messages");
+        Assert.Equal(2, wireMessages.GetArrayLength());
+        var sysContent = wireMessages[1].GetProperty("content");
         Assert.Equal(("tool_addition", "beta"), (sysContent[0].GetProperty("type").GetString(), sysContent[0].GetProperty("tool").GetProperty("name").GetString()));
         Assert.Equal(("tool_removal", "alpha"), (sysContent[1].GetProperty("type").GetString(), sysContent[1].GetProperty("tool").GetProperty("name").GetString()));
     }
@@ -221,7 +232,10 @@ public sealed class DeepSeekToolUpdatesTests
         await agent.WhenIdle().WaitAsync(TestContext.Current.CancellationToken);
 
         Assert.Equal(2, requests.Count);
-        Assert.Contains(agent.Session.ResidentEvents(), ev => ev.Type == SessionEventTypes.DeveloperMessage && ev.Data is DeveloperMessagePayload { HeaderSeq: not null });
+        Assert.Contains(agent.Session.ResidentEvents(), ev =>
+            ev.Type == SessionEventTypes.DeveloperMessage
+            && ev.Data is DeveloperMessagePayload { HeaderSeq: not null } dev
+            && dev.Message.Content.OfType<ToolAdditionBlock>().Any(b => b.ToolName == "second_tool"));
         Assert.Contains(requests[1].Messages, msg => msg.Role == MessageRole.Developer && msg.Content.OfType<ToolAdditionBlock>().Any(b => b.ToolName == "second_tool"));
         Assert.True(Assert.Single(requests[1].Tools!, s => s.Name == "second_tool").DeferLoading);
     }
@@ -241,6 +255,15 @@ public sealed class DeepSeekToolUpdatesTests
             {
                 using (var handle = writer.Create(source.Header)) { handle.Append(source.SnapshotEvents()); handle.Flush(); }
                 writer.SaveSurfaceFold(id, source.FoldSnapshot()!);
+                var id2 = SessionId.Create($"{id.Value}-second");
+                var (source2, _, _) = CreateTwoToolSession(id2);
+                using (var handle2 = writer.Create(source2.Header)) { handle2.Append(source2.SnapshotEvents()); handle2.Flush(); }
+                var fold2 = source2.FoldSnapshot()!;
+                writer.SaveSurfaceFold(id2, fold2);
+                fold2.ToolHistory!.Tools[0].Parameters["x-mutated"] = "v2";
+                writer.SaveSurfaceFold(id2, fold2);
+                Assert.Equal("v2", writer.TryLoadSurfaceFold(id2)!.ToolHistory!.Tools[0].Parameters["x-mutated"]?.GetValue<string>());
+                writer.SaveSurfaceFold(id, source.FoldSnapshot()!);
             }
 
             var (reader, rOwned) = CreatePersistence(root, useDatabase, write: false);
@@ -256,11 +279,14 @@ public sealed class DeepSeekToolUpdatesTests
             Assert.True(history.IsComplete);
             Assert.Equal(["alpha"], [.. history.Tools.Select(t => t.Name)]);
             Assert.Equal(devAdd.Id, Assert.Single(history.Updates).MessageId);
+            Assert.Equal("beta", Assert.Single(history.Updates[0].Additions).Name);
 
             var (toolA, toolB, toolC) = Triplet();
             var h3 = restored.Append(HeaderPayload([toolA, toolB, toolC]));
             restored.Append(new DeveloperMessagePayload(2, 1, MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("gamma")]), HeaderSeq: h3.Seq), new SurfaceOp.Append());
-            Assert.Equal(2, restored.ToolHistory().Updates.Count);
+            var updatedHistory = restored.ToolHistory();
+            Assert.Equal(2, updatedHistory.Updates.Count);
+            Assert.Equal("gamma", Assert.Single(updatedHistory.Updates[1].Additions).Name);
             Assert.Equal(0, restored.BlockReads);
         }
         finally { TempTree.Delete(root); }
@@ -326,6 +352,12 @@ public sealed class DeepSeekToolUpdatesTests
             Assert.Equal(["alpha"], [.. recovered.Tools.Select(t => t.Name)]);
             Assert.Equal("beta", Assert.Single(Assert.Single(recovered.Updates).Additions).Name);
         }
+
+        // BlockCache.Get must not cache or return non-contiguous [u0, u2] entries as seq=1.
+        var u0 = new SessionEvent { Seq = 0, Time = 1, Type = SessionEventTypes.UserMessage, Data = new UserMessagePayload(MessageFactory.CreateUserText("u0")) };
+        var u2 = new SessionEvent { Seq = 2, Time = 3, Type = SessionEventTypes.UserMessage, Data = new UserMessagePayload(MessageFactory.CreateUserText("u2")) };
+        var gappedSurface = Session.FromWindow(id, new SessionWindow(3, 3, [], _ => [u0, u2]), header, 0, null, sealSeed: false);
+        Assert.Empty(gappedSurface.DeriveMessages());
     }
 
     [Fact]
@@ -433,6 +465,7 @@ public sealed class DeepSeekToolUpdatesTests
 
         var events = source.SnapshotEvents().ToList();
         var residentFrom = h3.Seq + 3;
+        Assert.True(laggingCheckpoint.TotalEvents < residentFrom);
         var readSeqs = new List<long>();
         var window = new SessionWindow(residentFrom, events.Count, events.Skip((int)residentFrom).ToList(), seq =>
         {

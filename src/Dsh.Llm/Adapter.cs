@@ -13,12 +13,46 @@ public sealed record ToolSchema(string Name, string Description, JsonObject Para
                 && a.Description == b.Description
                 && a.DeferLoading == b.DeferLoading
                 && JsonNode.DeepEquals(a.Parameters, b.Parameters));
+
+    /** Computes a live content fingerprint across all fields and mutable JSON parameters. */
+    public ulong StructuralHash()
+    {
+        var hash = (ulong)HashCode.Combine(Name, Description, DeferLoading);
+        return (hash * 0x9E3779B97F4A7C15UL) ^ HashJsonNode(Parameters);
+    }
+
+    private static ulong HashJsonNode(JsonNode? node) => node switch
+    {
+        null => 0x517CC1B727220A95UL,
+        JsonObject obj => HashJsonObject(obj),
+        JsonArray arr => HashJsonArray(arr),
+        _ => (ulong)StringComparer.Ordinal.GetHashCode(node.ToJsonString()),
+    };
+
+    private static ulong HashJsonObject(JsonObject obj)
+    {
+        ulong sum = (ulong)obj.Count * 0xBF58476D1CE4E5B9UL;
+        foreach (var (key, value) in obj)
+            sum ^= unchecked(((ulong)StringComparer.Ordinal.GetHashCode(key) * 0x9E3779B97F4A7C15UL) ^ (HashJsonNode(value) * 0x94D049BB133111EBUL));
+        return sum;
+    }
+
+    private static ulong HashJsonArray(JsonArray arr)
+    {
+        ulong hash = 0x2545F4914F6CDD1DUL;
+        foreach (var item in arr)
+            hash = unchecked(hash * 0x100000001B3UL ^ HashJsonNode(item));
+        return hash;
+    }
 }
 
 public sealed record ToolHistoryUpdate(
     MessageId MessageId,
     IReadOnlyList<ToolSchema> Additions,
-    IReadOnlyList<string> Removals);
+    IReadOnlyList<string> Removals)
+{
+    public IReadOnlyList<string> Removals { get; init; } = Removals ?? [];
+}
 
 public sealed record ToolHistory(
     IReadOnlyList<ToolSchema> Tools,

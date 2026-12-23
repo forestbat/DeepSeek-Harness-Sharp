@@ -855,7 +855,7 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
         if (fold.ClipTo(row.DurabilitySeq) is not { } durable)
             return;
         var encodedNodes = SurfaceFoldCodec.EncodeNodes(durable.Nodes);
-        var meta = _metaCache.Encode(durable);
+        var meta = _metaCache.Encode(id, durable);
         Store.Admin(connection => connection.Execute(
             "INSERT OR REPLACE INTO surface_fold(session_id, generation, event_count, replace_generation, nodes, fold_meta, updated_at) " +
             "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -932,6 +932,7 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
             _store = null;
         }
         store?.Dispose();
+        _metaCache.Clear();
         if (errors is not null)
             throw new AggregateException("session database dispose failed", errors);
     }

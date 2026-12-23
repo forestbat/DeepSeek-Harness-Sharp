@@ -725,8 +725,11 @@ public sealed class Session
 
     public ToolHistory ToolHistory(bool additionOnly = false)
     {
-        if (TrySyncedToolHistory(additionOnly) is { } ready)
-            return ready;
+        lock (_writeGate)
+        {
+            if (_toolHistorySynced)
+                return _toolHistoryFold.Snapshot(additionOnly);
+        }
 
         lock (_toolHistoryLoadGate)
         {
@@ -767,12 +770,6 @@ public sealed class Session
                 }
             }
         }
-    }
-
-    private ToolHistory? TrySyncedToolHistory(bool additionOnly)
-    {
-        lock (_writeGate)
-            return _toolHistorySynced ? _toolHistoryFold.Snapshot(additionOnly) : null;
     }
 
     private void ApplyToolEventsLocked(ToolHistoryFold target, List<SessionEvent> prefixEvents, long scanFrom, long residentFrom)
@@ -973,7 +970,7 @@ public sealed class Session
                             contiguous = false;
                         stored[index] = ev;
                     }
-                    if (!cacheUnavailable && (!contiguous || baseSeq > seq || stored[^1].Seq < seq))
+                    if (!contiguous || baseSeq > seq || stored[^1].Seq < seq)
                     {
                         block = new Block(seq, null);
                         failed = true;

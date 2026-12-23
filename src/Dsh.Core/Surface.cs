@@ -85,6 +85,7 @@ public static class Surface
                     break;
                 case ToolRemovalBlock removal when string.IsNullOrWhiteSpace(removal.ToolName):
                     throw new InvalidOperationException("tool-removal requires a nonempty toolName");
+                // Removal-only updates may omit HeaderSeq; unknown names are safely ignored when folding history.
                 case ToolResultBlock nested when ContainsToolChangeBlock(nested.Content):
                     throw new InvalidOperationException("developer/message tool-result cannot nest tool change blocks");
             }
