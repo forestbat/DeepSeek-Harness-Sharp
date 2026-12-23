@@ -4,12 +4,15 @@ using Avalonia.VisualTree;
 using Dsh.Agent;
 using Dsh.Boot;
 using Dsh.Core;
+using Dsh.Fleet;
+using Dsh.Gui.Services;
 using Dsh.Gui.ViewModels;
 using Dsh.Gui.Views;
 using Dsh.Interaction;
 using Dsh.Llm;
 using Dsh.Runtime;
 using Dsh.Tui;
+using Dsh.Workspace;
 
 namespace Dsh.Tests;
 
@@ -343,6 +346,58 @@ public sealed class OAuthUiTests : IDisposable
         // Dispose the isolated home off the UI thread before draining teardown callbacks posted during provider unregistration.
         await Task.Run(() => environment.DisposeAsync().AsTask(), TestContext.Current.CancellationToken);
         Dispatcher.UIThread.RunJobs();
+    });
+
+    [Fact]
+    public async Task SettingsViewModel_QueuedAuthFlowRefreshAfterLoggerDisposal_DoesNotThrowOnUiThread() => await HeadlessGui.RunAsync(async () =>
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var root = CreateTempHome();
+        var home = HarnessHome.Resolve(root);
+        using var app = await ConfigBoot.Compose(new HarnessOptions(home, root), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+        await using var fleet = FleetWorkspace.ForContext(app.Ctx, home, startLocalHost: null);
+        var settings = new SettingsViewModel(
+            app.Ctx,
+            home,
+            _ => Task.FromResult(""),
+            new GuiSettings(home),
+            new SettingsFacade(app.Ctx, home, fleet),
+            () => Task.FromException<IWorkspacePlugins>(new NotSupportedException()));
+        try
+        {
+            var authFlows = app.Ctx.Get<IAuthFlowService>(IAuthFlowService.ServiceName, false)!;
+            IDisposable? registration = null;
+            FileStream? windowsLock = null;
+            try
+            {
+                if (OperatingSystem.IsWindows())
+                    windowsLock = new FileStream(home.SettingsFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                else
+                    File.SetUnixFileMode(home.SettingsFile, UnixFileMode.None);
+
+                await Task.Run(() =>
+                {
+                    registration = authFlows.RegisterProvider(new ScriptedOAuthProvider(
+                        new OAuthProviderDescriptor("disposed-logger-oauth", "Disposed Logger", OAuthFlowKind.ManualCode),
+                        (_, _, _) => throw new NotSupportedException()));
+                }, ct);
+                // Dispose the HarnessApp (and its LoggerFactory) before draining the queued UI callback while settings.yaml is unreadable.
+                app.Dispose();
+                Dispatcher.UIThread.RunJobs();
+            }
+            finally
+            {
+                windowsLock?.Dispose();
+                if (!OperatingSystem.IsWindows() && File.Exists(home.SettingsFile))
+                    File.SetUnixFileMode(home.SettingsFile, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                registration?.Dispose();
+            }
+        }
+        finally
+        {
+            settings.BeginNetworkShutdown();
+            await settings.WaitForNetworkOperationsAsync();
+        }
     });
 
     private static async Task WaitUntilAsync(Func<bool> predicate)

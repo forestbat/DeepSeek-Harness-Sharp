@@ -339,7 +339,7 @@ public sealed partial class SettingsViewModel : ObservableObject
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
         {
-            _ctx.LoggerFor("gui").Warn($"provider catalog: {error.Message}");
+            WarnGui($"provider catalog: {error.Message}");
             return;
         }
         Avalonia.Threading.Dispatcher.UIThread.Post(() =>
@@ -362,11 +362,27 @@ public sealed partial class SettingsViewModel : ObservableObject
                 ReloadModels();
                 RefreshReasoningEfforts();
             }
+            catch (ObjectDisposedException)
+            {
+            }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
             {
-                _ctx.LoggerFor("gui").Warn("%s", $"auth flow refresh: {error.Message}");
+                WarnGui($"auth flow refresh: {error.Message}");
             }
         });
+    }
+
+    private void WarnGui(string message)
+    {
+        if (_networkShutdown)
+            return;
+        try
+        {
+            _ctx.LoggerFor("gui").Warn("%s", message);
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     private int _providerChoicesGeneration;
