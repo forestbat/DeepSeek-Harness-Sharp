@@ -150,6 +150,8 @@ public sealed class DeepSeekAdapter : LlmAdapter
 
     private static string? ResolveToolUpdate(ProviderModelSpec? configured, DeepSeekListedModel? listed, string model)
     {
+        if (string.Equals(model, "deepseek-chat", StringComparison.Ordinal))
+            return null;
         if (configured?.ToolUpdate is not null)
             return configured.ToolUpdate;
         if (listed?.ToolUpdate is ToolUpdateModes.AdditionOnly or ToolUpdateModes.InHistory)
@@ -285,10 +287,17 @@ public sealed class DeepSeekAdapter : LlmAdapter
         var listed = connection.Listing.Find(options.Model);
         var defaultMaxTokens = listed?.MaxOutputTokens ?? configured?.MaxOutputTokens ?? connection.MaxTokens;
         var inHistory = ResolveSystemPromptUpdate(configured, listed) == SystemPromptUpdateModes.InHistory;
-        var toolUpdateEnabled = !string.IsNullOrEmpty(ResolveToolUpdate(configured, listed, options.Model))
-            && !string.Equals(options.Model, "deepseek-chat", StringComparison.Ordinal);
+        var toolUpdate = ResolveToolUpdate(configured, listed, options.Model);
+        var toolUpdateEnabled = !string.IsNullOrEmpty(toolUpdate);
+        var effectiveOptions = options;
+        if (!toolUpdateEnabled)
+        {
+            var stripped = ToolUpdates.Project(options.Messages, options.Tools, null, options.ToolHistory);
+            if (!ReferenceEquals(stripped.Messages, options.Messages) || !ReferenceEquals(stripped.Tools, options.Tools))
+                effectiveOptions = options.WithProjection(stripped.Messages, stripped.Tools);
+        }
         var body = WireSerialize.SerializeRequest(
-            options,
+            effectiveOptions,
             connection.Defaults,
             defaultMaxTokens,
             inHistory,

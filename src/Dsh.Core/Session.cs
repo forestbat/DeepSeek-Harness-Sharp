@@ -244,6 +244,16 @@ public sealed class Session
      */
     public SurfaceFoldSnapshot? FoldSnapshot()
     {
+        // Catch up any pending surface delta (which may decode prefix pages) outside _writeGate first.
+        if (_surfaceManager.FoldedThrough < 0)
+            return null;
+        for (var pass = 0; pass < 2; pass++)
+        {
+            _ = _surfaceManager.Nodes;
+            if (_surfaceManager.FoldedThrough + 1 >= Volatile.Read(ref _snapshot).Total)
+                break;
+        }
+
         // Lock ordering keeps _writeGate outside Surface.Manager._gate while capturing surface and tool history atomically.
         lock (_writeGate)
         {
@@ -759,9 +769,7 @@ public sealed class Session
                     }
 
                     // Keep _toolHistorySynced false on read failure so later calls retry without persisting an incomplete fold.
-                    var incomplete = new ToolHistoryFold();
-                    if (scanFrom > 0)
-                        incomplete.Restore(_toolHistoryFold.Snapshot(), _headerFold?.Tools, _toolHistoryFold.LastEventSeq);
+                    var incomplete = scanFrom > 0 ? _toolHistoryFold.Clone() : new ToolHistoryFold();
                     ApplyToolEventsLocked(incomplete, prefixEvents, scanFrom, residentFrom);
                     return incomplete.Snapshot(additionOnly) with { IsComplete = false };
                 }
@@ -791,25 +799,25 @@ public sealed class Session
     private static (List<SessionEvent> Events, bool Failed) ReadPrefixToolEvents(BlockCache? pages, long scanFrom, long residentFrom)
     {
         var collected = new List<SessionEvent>();
-        if (pages is null || residentFrom <= scanFrom)
+        if (residentFrom <= scanFrom)
             return (collected, false);
+        if (pages is null)
+            return (collected, true);
         var seq = scanFrom;
         while (seq < residentFrom)
         {
             var (page, failed) = pages.ReadBlock(seq);
-            if (failed)
+            if (failed || page is null || page.Length == 0)
                 return (collected, true);
-            if (page is null || page.Length == 0)
-                break;
             for (var i = 0; i < page.Length; i++)
             {
                 var ev = page[i];
-                if (ev.Seq >= scanFrom && ev.Seq < residentFrom && ev.Type is SessionEventTypes.RequestHeader or SessionEventTypes.DeveloperMessage)
+                if (ev.Seq >= seq && ev.Seq < residentFrom && ev.Type is SessionEventTypes.RequestHeader or SessionEventTypes.DeveloperMessage)
                     collected.Add(ev);
             }
             var nextSeq = page[^1].Seq + 1;
             if (nextSeq <= seq)
-                break;
+                return (collected, true);
             seq = nextSeq;
         }
         return (collected, false);
@@ -924,92 +932,67 @@ public sealed class Session
 
         public SessionEvent? Get(long seq)
         {
-            if (Cached(seq) is { } cached)
-                return cached;
-            var block = Load(seq);
+            var (block, _) = LoadBlock(seq, cacheUnavailable: true);
+            return block.Events is null ? null : At(block, seq);
+        }
+
+        /** Reads a whole block for prefix scanning, treating empty or unreadable pages as incomplete and retryable. */
+        public (SessionEvent[]? Events, bool Failed) ReadBlock(long seq)
+        {
+            var (block, failed) = LoadBlock(seq, cacheUnavailable: false);
+            if (failed || block.Events is null || block.Events.Length == 0)
+                return (null, true);
+            return (block.Events, false);
+        }
+
+        private (Block Block, bool Failed) LoadBlock(long seq, bool cacheUnavailable)
+        {
+            lock (_gate)
+            {
+                if (LocateLocked(seq) is { } entry && entry.Live is { } live)
+                    return (new Block(entry.From, live), false);
+            }
+
+            Block block;
+            var failed = false;
+            try
+            {
+                var events = reader(seq);
+                if (events.Count == 0)
+                {
+                    block = new Block(seq, null);
+                    failed = !cacheUnavailable;
+                }
+                else
+                {
+                    var stored = new SessionEvent[events.Count];
+                    for (var index = 0; index < events.Count; index += 1)
+                        stored[index] = events[index];
+                    block = new Block(stored[0].Seq, stored);
+                }
+            }
+            catch (Exception error) when (error is IOException or FormatException or InvalidOperationException)
+            {
+                block = new Block(seq, null);
+                failed = true;
+            }
+
             lock (_gate)
             {
                 // 两个计数与入缓存同一步: 一次读要么算"读回了一段", 要么算"读不出来", 不会停在中间态。
                 // 后台预取正在读的时候, 这里读到的比值必须是"上一次读完为止"的那个, 而不是差一次。
                 Interlocked.Increment(ref _reads);
                 if (block.Events is not null)
-                    Interlocked.Increment(ref _distinct);
-                StoreLocked(block);
-            }
-            return At(block, seq);
-        }
-
-        /** Reads a whole block for prefix scanning, keeping transient read failures retryable instead of caching unavailable pages. */
-        public (SessionEvent[]? Events, bool Failed) ReadBlock(long seq)
-        {
-            lock (_gate)
-            {
-                if (LocateLocked(seq) is { } entry)
                 {
-                    if (entry.Unavailable)
-                        return ([], false);
-                    if (entry.Live is { } live)
-                        return (live, false);
-                }
-            }
-            try
-            {
-                var events = reader(seq);
-                if (events.Count == 0)
-                {
-                    lock (_gate)
-                    {
-                        Interlocked.Increment(ref _reads);
-                        StoreLocked(new Block(seq, null));
-                    }
-                    return ([], false);
-                }
-                var stored = new SessionEvent[events.Count];
-                for (var index = 0; index < events.Count; index += 1)
-                    stored[index] = events[index];
-                var block = new Block(stored[0].Seq, stored);
-                lock (_gate)
-                {
-                    Interlocked.Increment(ref _reads);
                     Interlocked.Increment(ref _distinct);
                     StoreLocked(block);
                 }
-                return (stored, false);
+                else if (cacheUnavailable)
+                {
+                    StoreLocked(block);
+                }
             }
-            catch (Exception error) when (error is IOException or FormatException or InvalidOperationException)
-            {
-                Interlocked.Increment(ref _reads);
-                return (null, true);
-            }
-        }
-
-        /** 命中缓存才算命中: 被回收的、读不出来的都不算。 */
-        private SessionEvent? Cached(long seq)
-        {
-            lock (_gate)
-            {
-                if (LocateLocked(seq) is not { } entry)
-                    return null;
-                return entry.Live is { } events ? At(new Block(entry.From, events), seq) : null;
-            }
-        }
-
-        private Block Load(long seq)
-        {
-            try
-            {
-                var events = reader(seq);
-                if (events.Count == 0)
-                    return new Block(seq, null);
-                var stored = new SessionEvent[events.Count];
-                for (var index = 0; index < events.Count; index += 1)
-                    stored[index] = events[index];
-                return new Block(stored[0].Seq, stored);
-            }
-            catch (Exception error) when (error is IOException or FormatException or InvalidOperationException)
-            {
-                return new Block(seq, null);
-            }
+            return (block, failed);
         }
 
         /**

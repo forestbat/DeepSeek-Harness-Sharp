@@ -11,23 +11,20 @@ public static class ToolUpdates
         string? toolUpdate,
         ToolHistory? history)
     {
-        if (string.IsNullOrEmpty(toolUpdate))
+        if (string.IsNullOrEmpty(toolUpdate) || history is null || !history.IsComplete)
             return new ProjectedToolUpdates(WithoutDeveloperMessages(messages), StripDeferred(tools));
 
-        if (history is null)
-            return new ProjectedToolUpdates(WithoutDeveloperMessages(messages), tools);
-
-        var updatesById = CollectDeveloperUpdates(messages);
-        if (updatesById is null && history.Updates.Count == 0 && ToolSchemasMatch(tools, history.Tools))
+        var developerIds = CollectDeveloperIds(messages);
+        if (developerIds is null && history.Updates.Count == 0 && ToolSchemasMatch(tools, history.Tools))
             return new ProjectedToolUpdates(messages, tools);
 
-        var (survivingHistory, survivingIds) = NormalizeSurvivingHistory(history, updatesById, tools);
+        var (survivingHistory, survivingIds) = NormalizeSurvivingHistory(history, developerIds);
         var allUpdateIds = survivingIds is not null || history.Updates.Count == 0
             ? survivingIds
             : CollectUpdateIds(history.Updates);
 
         var projectedHistory = toolUpdate == ToolUpdateModes.AdditionOnly
-            ? RebaseAdditionOnlyHistory(survivingHistory, updatesById)
+            ? RebaseAdditionOnly(survivingHistory)
             : survivingHistory;
         var retainedIds = ReferenceEquals(projectedHistory, survivingHistory)
             ? allUpdateIds
@@ -35,24 +32,49 @@ public static class ToolUpdates
 
         var declarations = CollectDeclarations(projectedHistory);
         var offered = CollectOffered(projectedHistory.Tools);
-        var projectedMessages = ProjectMessages(messages, updatesById is not null, toolUpdate, declarations, allUpdateIds, retainedIds, offered);
+        var projectedMessages = ProjectMessages(messages, developerIds is not null, toolUpdate, declarations, allUpdateIds, retainedIds, offered);
         var projectedTools = ResolveProjectedTools(tools, declarations);
         return new ProjectedToolUpdates(projectedMessages, projectedTools);
     }
 
-    private static Dictionary<MessageId, IReadOnlyList<ContentBlock>>? CollectDeveloperUpdates(IReadOnlyList<Message> messages)
+    /** Rebases tool history for addition-only routes by folding removals and empty baselines into the baseline schema list. */
+    public static ToolHistory RebaseAdditionOnly(ToolHistory history)
     {
-        Dictionary<MessageId, IReadOnlyList<ContentBlock>>? updatesById = null;
-        for (var i = 0; i < messages.Count; i++)
+        if (!NeedsAdditionOnlyRebase(history))
+            return history;
+
+        var available = BuildAvailableMap(history.Tools, stripDeferred: true);
+        var baseline = history.Tools;
+        var retainedFrom = 0;
+        for (var index = 0; index < history.Updates.Count; index++)
         {
-            var message = messages[i];
-            if (message.Role == MessageRole.Developer)
+            var update = history.Updates[index];
+            var wasEmpty = available.Count == 0 && update.Additions.Count > 0;
+            var removalCount = ApplyUpdate(available, update, stripDeferred: true);
+            if (wasEmpty || removalCount > 0)
             {
-                updatesById ??= new Dictionary<MessageId, IReadOnlyList<ContentBlock>>();
-                updatesById[message.Id] = message.Content;
+                baseline = [.. available.Values];
+                retainedFrom = index + 1;
             }
         }
-        return updatesById;
+
+        return retainedFrom == 0
+            ? history
+            : new ToolHistory(baseline, [.. history.Updates.Skip(retainedFrom)]);
+    }
+
+    private static HashSet<MessageId>? CollectDeveloperIds(IReadOnlyList<Message> messages)
+    {
+        HashSet<MessageId>? ids = null;
+        for (var i = 0; i < messages.Count; i++)
+        {
+            if (messages[i].Role == MessageRole.Developer)
+            {
+                ids ??= [];
+                ids.Add(messages[i].Id);
+            }
+        }
+        return ids;
     }
 
     private static IReadOnlyList<ToolSchema>? StripDeferred(IReadOnlyList<ToolSchema>? tools)
@@ -109,13 +131,12 @@ public static class ToolUpdates
 
     private static (ToolHistory History, HashSet<MessageId>? Ids) NormalizeSurvivingHistory(
         ToolHistory history,
-        IReadOnlyDictionary<MessageId, IReadOnlyList<ContentBlock>>? updatesById,
-        IReadOnlyList<ToolSchema>? currentTools)
+        HashSet<MessageId>? developerIds)
     {
         var lastMissing = -1;
         for (var i = history.Updates.Count - 1; i >= 0; i--)
         {
-            if (updatesById is null || !updatesById.ContainsKey(history.Updates[i].MessageId))
+            if (developerIds is null || !developerIds.Contains(history.Updates[i].MessageId))
             {
                 lastMissing = i;
                 break;
@@ -125,18 +146,10 @@ public static class ToolUpdates
             return (history, null);
 
         var available = BuildAvailableMap(history.Tools, stripDeferred: true);
-        var anyMissingRemovals = false;
         for (var i = 0; i <= lastMissing; i++)
-        {
-            var (resolved, _) = ApplyUpdate(available, history.Updates[i], updatesById, stripDeferred: true);
-            if (!resolved)
-                anyMissingRemovals = true;
-        }
+            ApplyUpdate(available, history.Updates[i], stripDeferred: true);
 
         var survivingCount = history.Updates.Count - lastMissing - 1;
-        if (anyMissingRemovals && currentTools is not null)
-            PruneEvictedRemovals(available, currentTools, history.Updates, lastMissing + 1, updatesById);
-
         IReadOnlyList<ToolSchema> baseline = [.. available.Values];
         if (survivingCount == 0)
             return (new ToolHistory(baseline, []), []);
@@ -150,37 +163,6 @@ public static class ToolUpdates
             survivingIds.Add(update.MessageId);
         }
         return (new ToolHistory(baseline, survivingUpdates), survivingIds);
-    }
-
-    private static void PruneEvictedRemovals(
-        Dictionary<string, ToolSchema> available,
-        IReadOnlyList<ToolSchema> currentTools,
-        IReadOnlyList<ToolHistoryUpdate> updates,
-        int startIndex,
-        IReadOnlyDictionary<MessageId, IReadOnlyList<ContentBlock>>? updatesById)
-    {
-        var keep = new HashSet<string>(StringComparer.Ordinal);
-        for (var i = 0; i < currentTools.Count; i++)
-            keep.Add(currentTools[i].Name);
-        for (var i = startIndex; i < updates.Count; i++)
-        {
-            var update = updates[i];
-            if (update.Removals is { } removals)
-            {
-                for (var j = 0; j < removals.Count; j++)
-                    keep.Add(removals[j]);
-            }
-            else if (updatesById is not null && updatesById.TryGetValue(update.MessageId, out var blocks))
-            {
-                for (var j = 0; j < blocks.Count; j++)
-                {
-                    if (blocks[j] is ToolRemovalBlock removal)
-                        keep.Add(removal.ToolName);
-                }
-            }
-        }
-        foreach (var name in available.Keys.Where(name => !keep.Contains(name)).ToList())
-            available.Remove(name);
     }
 
     private static HashSet<MessageId> CollectUpdateIds(IReadOnlyList<ToolHistoryUpdate> updates)
@@ -207,60 +189,30 @@ public static class ToolUpdates
         }
     }
 
-    private static (bool Resolved, int RemovalCount) ApplyUpdate(
-        Dictionary<string, ToolSchema> available,
-        ToolHistoryUpdate update,
-        IReadOnlyDictionary<MessageId, IReadOnlyList<ContentBlock>>? updatesById,
-        bool stripDeferred)
+    private static int ApplyUpdate(Dictionary<string, ToolSchema> available, ToolHistoryUpdate update, bool stripDeferred)
     {
         ApplyAdditions(available, update.Additions, stripDeferred);
-        if (update.Removals is { } removals)
-        {
-            for (var i = 0; i < removals.Count; i++)
-                available.Remove(removals[i]);
-            return (true, removals.Count);
-        }
-        if (updatesById is not null && updatesById.TryGetValue(update.MessageId, out var blocks))
-        {
-            var removed = 0;
-            for (var i = 0; i < blocks.Count; i++)
-            {
-                if (blocks[i] is ToolRemovalBlock removal)
-                {
-                    available.Remove(removal.ToolName);
-                    removed++;
-                }
-            }
-            return (true, removed);
-        }
-        return (false, 0);
+        if (update.Removals is not { Count: > 0 } removals)
+            return 0;
+        for (var i = 0; i < removals.Count; i++)
+            available.Remove(removals[i]);
+        return removals.Count;
     }
 
-    private static ToolHistory RebaseAdditionOnlyHistory(
-        ToolHistory history,
-        IReadOnlyDictionary<MessageId, IReadOnlyList<ContentBlock>>? updatesById)
+    private static bool NeedsAdditionOnlyRebase(ToolHistory history)
     {
         if (history.Updates.Count == 0)
-            return history;
-
-        var available = BuildAvailableMap(history.Tools, stripDeferred: false);
-        var baseline = history.Tools;
-        var retainedFrom = 0;
-        for (var index = 0; index < history.Updates.Count; index++)
+            return false;
+        var emptyBaseline = history.Tools.Count == 0;
+        for (var i = 0; i < history.Updates.Count; i++)
         {
-            var update = history.Updates[index];
-            var wasEmpty = available.Count == 0 && update.Additions.Count > 0;
-            var (_, removalCount) = ApplyUpdate(available, update, updatesById, stripDeferred: true);
-            if (wasEmpty || removalCount > 0)
-            {
-                baseline = [.. available.Values];
-                retainedFrom = index + 1;
-            }
+            var update = history.Updates[i];
+            if (update.Removals is { Count: > 0 })
+                return true;
+            if (emptyBaseline && update.Additions.Count > 0)
+                return true;
         }
-
-        return retainedFrom == 0
-            ? history
-            : new ToolHistory(baseline, [.. history.Updates.Skip(retainedFrom)]);
+        return false;
     }
 
     private static Dictionary<string, ToolSchema> CollectDeclarations(ToolHistory history)
