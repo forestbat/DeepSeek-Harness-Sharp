@@ -15,8 +15,8 @@ public sealed record MentionSessionInfo(string Id, string? Title, string? Summar
 
 public sealed record MentionPluginInfo(string Package, string? Description, bool Enabled)
 {
-    public static MentionPluginInfo FromSummary(InstalledPluginSummary summary)
-        => new(summary.Package, summary.Description, summary.Enabled);
+    public static IReadOnlyList<MentionPluginInfo> FromManager(HarnessPluginManager manager)
+        => [.. manager.GetPluginSummaries().Select(summary => new MentionPluginInfo(summary.Package, summary.Description, summary.Enabled))];
 
     public static MentionPluginInfo FromRemote(RemotePluginInfo plugin)
         => new(plugin.Package, plugin.Description, plugin.Enabled);
@@ -25,6 +25,56 @@ public sealed record MentionPluginInfo(string Package, string? Description, bool
         => [.. plugins
             .OrderBy(entry => entry.Key, StringComparer.Ordinal)
             .Select(entry => new MentionPluginInfo(entry.Key, null, entry.Value.Enabled))];
+}
+
+/** Thread-safe TTL and state-version cache for plugin mention candidates shared by GUI and TUI. */
+public sealed class MentionPluginCache
+{
+    public const long DefaultTtlMs = 2000;
+    private readonly Lock _gate = new();
+    private IReadOnlyList<MentionPluginInfo>? _items;
+    private long _updatedAt, _version = -1, _epoch;
+    private string? _scope;
+
+    public IReadOnlyList<MentionPluginInfo>? CachedItems { get { lock (_gate) return _items; } }
+
+    public (IReadOnlyList<MentionPluginInfo>? Items, long Epoch, bool Stale) Read(
+        string? scope = null, long version = -1, bool enforceTtl = true)
+    {
+        lock (_gate)
+        {
+            var stale = _items is null || (enforceTtl && Environment.TickCount64 - _updatedAt >= DefaultTtlMs);
+            var valid = !stale && _version == version && string.Equals(_scope, scope, StringComparison.Ordinal);
+            return (valid ? _items : null, _epoch, stale);
+        }
+    }
+
+    public IReadOnlyList<MentionPluginInfo> GetOrRefresh(HarnessPluginManager manager)
+    {
+        var version = manager.StateVersion;
+        var (cached, epoch, _) = Read(version: version, enforceTtl: false);
+        if (cached is not null)
+            return cached;
+        var loaded = MentionPluginInfo.FromManager(manager);
+        Store(loaded, version: version, epoch: epoch);
+        return loaded;
+    }
+
+    public void Store(IReadOnlyList<MentionPluginInfo> items, string? scope = null, long version = -1, long? epoch = null)
+    {
+        lock (_gate)
+        {
+            if (epoch is { } expected && _epoch != expected)
+                return;
+            (_items, _scope, _version, _updatedAt) = (items, scope, version, Environment.TickCount64);
+        }
+    }
+
+    public void Invalidate()
+    {
+        lock (_gate)
+            (_epoch, _items, _version, _updatedAt) = (_epoch + 1, null, -1, 0);
+    }
 }
 
 public sealed record MentionCandidate(

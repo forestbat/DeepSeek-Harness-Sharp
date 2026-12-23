@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using Dsh.Plugins;
 
 namespace Dsh.Boot;
 
@@ -14,11 +15,44 @@ public sealed record InstalledPluginMetadata(
     string? InstallDirectory,
     string? ManifestPath);
 
-/** Minimal plugin state summary for mention completion without triggering manifest path filesystem probes. */
+/** Minimal plugin state summary for mention completion and remote listing without filesystem manifest probes. */
 public sealed record InstalledPluginSummary(
     string Package,
     string? Description,
-    bool Enabled);
+    bool Enabled,
+    PluginPermissions? Permissions = null,
+    PluginExecution? Execution = null);
+
+/** Case-aware package lookup that resolves exact casing first and safely ignores case collisions. */
+public sealed class PluginMentionLookup
+{
+    private readonly HashSet<string> _exact = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _ignoreCase = new(StringComparer.OrdinalIgnoreCase);
+
+    internal PluginMentionLookup(IEnumerable<string> knownPackages)
+    {
+        foreach (var package in knownPackages)
+        {
+            if (string.IsNullOrWhiteSpace(package))
+                continue;
+            _exact.Add(package);
+            _ignoreCase.TryAdd(package, package);
+        }
+    }
+
+    internal string? Resolve(string candidate)
+    {
+        if (_exact.TryGetValue(candidate, out var exact))
+            return exact;
+        if (!candidate.StartsWith('@') && _exact.TryGetValue($"@{candidate}", out var exactScoped))
+            return exactScoped;
+        if (_ignoreCase.TryGetValue(candidate, out var matched))
+            return matched;
+        if (!candidate.StartsWith('@') && _ignoreCase.TryGetValue($"@{candidate}", out var matchedScoped))
+            return matchedScoped;
+        return null;
+    }
+}
 
 /** Canonical formatting and parsing for `@[label](dsh-plugin:<package>)` and bare `@<package>` plugin references. */
 public static partial class PluginMentionCodec
@@ -33,61 +67,45 @@ public static partial class PluginMentionCodec
     [GeneratedRegex("""@(?<token>[^\s@]+)""", RegexOptions.Compiled)]
     private static partial Regex BarePattern();
 
-    /** Formats a safe bracket label without characters that would break markdown link syntax. */
+    public static PluginMentionLookup? CreateLookup(IReadOnlyCollection<string>? knownPackages)
+        => knownPackages is { Count: > 0 } ? new PluginMentionLookup(knownPackages) : null;
+
     public static string FormatLabel(string package)
     {
-        var cleaned = package.Replace("[", "", StringComparison.Ordinal)
-            .Replace("]", "", StringComparison.Ordinal)
-            .Replace("\r", " ", StringComparison.Ordinal)
-            .Replace("\n", " ", StringComparison.Ordinal)
-            .Trim();
+        var cleaned = package.Replace("[", "", StringComparison.Ordinal).Replace("]", "", StringComparison.Ordinal)
+            .Replace("\r", " ", StringComparison.Ordinal).Replace("\n", " ", StringComparison.Ordinal).Trim();
         return cleaned.Length > 0 ? cleaned : package;
     }
 
-    /** Formats the mention token without the leading `@` for insertion after an active `@` trigger. */
-    public static string FormatToken(string package)
-        => $"[{FormatLabel(package)}]({SchemePrefix}{package})";
+    public static string FormatToken(string package) => $"[{FormatLabel(package)}]({SchemePrefix}{package})";
 
-    /** Formats a complete canonical plugin mention token including the leading `@`. */
-    public static string FormatMention(string package)
-        => $"@{FormatToken(package)}";
+    public static string FormatMention(string package) => $"@{FormatToken(package)}";
 
-    /** Collects character spans `[Index, End)` covered by canonical plugin mentions in `text`. */
     public static IReadOnlyList<(int Index, int End)> CollectCanonicalSpans(string text)
-    {
-        if (string.IsNullOrEmpty(text) || !text.Contains("@[", StringComparison.Ordinal))
-            return [];
-        List<(int Index, int End)>? spans = null;
-        foreach (Match match in CanonicalPattern().Matches(text))
-        {
-            spans ??= [];
-            spans.Add((match.Index, match.Index + match.Length));
-        }
-        return spans is null ? [] : spans;
-    }
+        => CollectCanonicalMatches(text) is { Count: > 0 } matches ? [.. matches.Select(m => (m.Index, m.End))] : [];
 
-    /** Returns true when `atIndex` and `caret` fall inside any pre-collected canonical mention span. */
     public static bool IsInsideCanonicalSpan(IReadOnlyList<(int Index, int End)> spans, int atIndex, int caret)
-    {
-        for (var i = 0; i < spans.Count; i++)
-        {
-            var (index, end) = spans[i];
-            if (atIndex >= index && atIndex < end && caret <= end)
-                return true;
-        }
-        return false;
-    }
+        => spans.Any(span => atIndex >= span.Index && atIndex < span.End && caret <= span.End);
 
-    /** Parses unique referenced plugin package names in appearance order from a single text, capped at `maxCount`. */
     public static IReadOnlyList<string> ParseReferences(
         string? text,
         IReadOnlyCollection<string>? knownPackages = null,
         int maxCount = MaxReferencedPlugins)
-        => string.IsNullOrWhiteSpace(text)
-            ? []
-            : ParseReferences([text], knownPackages, maxCount);
+        => string.IsNullOrWhiteSpace(text) ? [] : ParseReferences(text, CreateLookup(knownPackages), maxCount);
 
-    /** Parses unique referenced plugin package names across `texts`, building the known-package lookup once. */
+    public static IReadOnlyList<string> ParseReferences(
+        string? text,
+        PluginMentionLookup? lookup,
+        int maxCount = MaxReferencedPlugins)
+    {
+        if (maxCount <= 0 || string.IsNullOrWhiteSpace(text) || !text.Contains('@'))
+            return [];
+        var seen = new HashSet<string>(lookup is null ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        var ordered = new List<string>(Math.Min(maxCount, MaxReferencedPlugins));
+        CollectTextReferences(text, lookup, maxCount, seen, ordered);
+        return ordered;
+    }
+
     public static IReadOnlyList<string> ParseReferences(
         IEnumerable<string> texts,
         IReadOnlyCollection<string>? knownPackages = null,
@@ -95,16 +113,13 @@ public static partial class PluginMentionCodec
     {
         if (maxCount <= 0)
             return [];
-        var lookup = knownPackages is { Count: > 0 }
-            ? knownPackages.ToDictionary(package => package, StringComparer.OrdinalIgnoreCase)
-            : null;
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var lookup = CreateLookup(knownPackages);
+        var seen = new HashSet<string>(lookup is null ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         var ordered = new List<string>(Math.Min(maxCount, MaxReferencedPlugins));
         foreach (var text in texts)
         {
-            if (string.IsNullOrWhiteSpace(text) || !text.Contains('@'))
-                continue;
-            CollectTextReferences(text, lookup, maxCount, seen, ordered);
+            if (!string.IsNullOrWhiteSpace(text) && text.Contains('@'))
+                CollectTextReferences(text, lookup, maxCount, seen, ordered);
             if (ordered.Count >= maxCount)
                 break;
         }
@@ -113,7 +128,7 @@ public static partial class PluginMentionCodec
 
     private static void CollectTextReferences(
         string text,
-        Dictionary<string, string>? lookup,
+        PluginMentionLookup? lookup,
         int maxCount,
         HashSet<string> seen,
         List<string> ordered)
@@ -126,29 +141,32 @@ public static partial class PluginMentionCodec
         }
         var entries = new List<(int Index, string Package)>(canonical.Count);
         foreach (var item in canonical)
-            entries.Add((item.Index, item.Package));
+            entries.Add((item.Index, lookup.Resolve(item.Package) ?? item.Package));
         CollectBareMatches(text, lookup, canonical, entries);
         entries.Sort((left, right) => left.Index.CompareTo(right.Index));
         AddDistinct(entries.Select(item => item.Package), maxCount, seen, ordered);
     }
 
-    private static List<(int Index, int End, string Package)> CollectCanonicalMatches(string text)
+    private static IReadOnlyList<(int Index, int End, string Package)> CollectCanonicalMatches(string text)
     {
-        if (!text.Contains("@[", StringComparison.Ordinal))
+        if (string.IsNullOrEmpty(text) || !text.Contains("@[", StringComparison.Ordinal))
             return [];
-        var matches = new List<(int Index, int End, string Package)>();
+        List<(int Index, int End, string Package)>? matches = null;
         foreach (Match match in CanonicalPattern().Matches(text))
         {
             var package = match.Groups["package"].Value.Trim();
             if (package.Length > 0)
+            {
+                matches ??= [];
                 matches.Add((match.Index, match.Index + match.Length, package));
+            }
         }
-        return matches;
+        return matches ?? (IReadOnlyList<(int Index, int End, string Package)>)[];
     }
 
     private static void CollectBareMatches(
         string text,
-        Dictionary<string, string> lookup,
+        PluginMentionLookup lookup,
         IReadOnlyList<(int Index, int End, string Package)> canonical,
         List<(int Index, string Package)> target)
     {
@@ -172,15 +190,13 @@ public static partial class PluginMentionCodec
         return false;
     }
 
-    private static string? ResolveKnownPackage(string token, Dictionary<string, string> lookup)
+    private static string? ResolveKnownPackage(string token, PluginMentionLookup lookup)
     {
         var candidate = token;
         while (candidate.Length > 0)
         {
-            if (lookup.TryGetValue(candidate, out var direct))
-                return direct;
-            if (!candidate.StartsWith('@') && lookup.TryGetValue($"@{candidate}", out var scoped))
-                return scoped;
+            if (lookup.Resolve(candidate) is { } matched)
+                return matched;
             if (Array.IndexOf(TrailingPunctuation, candidate[^1]) < 0)
                 break;
             candidate = candidate[..^1];

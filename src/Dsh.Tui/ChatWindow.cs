@@ -37,11 +37,8 @@ public sealed partial class ChatWindow : IDisposable
     private readonly Dictionary<int, ITuiPane> _panes = [];
     private readonly List<OverviewItem> _overviewItems = [];
     private readonly List<SubagentNode> _agentItems = [];
-    private const long PluginRefreshMinIntervalMs = 2000;
+    private readonly MentionPluginCache _pluginCache = new();
     private IReadOnlyList<MentionSessionInfo>? _sessionInfos;
-    private IReadOnlyList<MentionPluginInfo>? _pluginInfos;
-    private long _pluginInfosVersion = -1;
-    private long _pluginInfosRefreshedAt;
     private int _pluginInfosRefreshing;
     private int _pluginInfosInvalidated;
     private IReadOnlyList<string> _skillCandidates = [];
@@ -1233,37 +1230,22 @@ public sealed partial class ChatWindow : IDisposable
 
     internal IReadOnlyList<MentionPluginInfo> CurrentPlugins()
     {
-        var manager = _ctx.Get<HarnessPluginManager>("pluginManager", false);
-        if (manager is not null)
-        {
-            var version = manager.StateVersion;
-            var staleManager = Environment.TickCount64 - _pluginInfosRefreshedAt >= PluginRefreshMinIntervalMs;
-            if (_pluginInfos is not null && _pluginInfosVersion == version && !staleManager)
-                return _pluginInfos;
-            _pluginInfos = [.. manager.GetPluginSummaries().Select(MentionPluginInfo.FromSummary)];
-            _pluginInfosVersion = version;
-            _pluginInfosRefreshedAt = Environment.TickCount64;
-            return _pluginInfos;
-        }
+        if (_ctx.Get<HarnessPluginManager>("pluginManager", false) is { } manager)
+            return _pluginCache.GetOrRefresh(manager);
 
-        var stale = Environment.TickCount64 - _pluginInfosRefreshedAt >= PluginRefreshMinIntervalMs;
-        if (_pluginInfos is null || stale)
+        var (cached, _, stale) = _pluginCache.Read(enforceTtl: true);
+        if (stale)
             TriggerPluginInfosRefresh();
-        return _pluginInfos ?? [];
+        return cached ?? _pluginCache.CachedItems ?? [];
     }
 
     internal void InvalidatePluginInfos()
     {
-        _pluginInfosVersion = -1;
-        _pluginInfosRefreshedAt = 0;
+        _pluginCache.Invalidate();
         if (_ctx.Get<HarnessPluginManager>("pluginManager", false) is null)
         {
             Interlocked.Exchange(ref _pluginInfosInvalidated, 1);
             TriggerPluginInfosRefresh();
-        }
-        else
-        {
-            _pluginInfos = null;
         }
     }
 
@@ -1276,17 +1258,16 @@ public sealed partial class ChatWindow : IDisposable
 
     private async Task RefreshPluginInfosAsync()
     {
-        var invalidated = false;
         try
         {
+            var epochBefore = _pluginCache.Read(enforceTtl: false).Epoch;
             Interlocked.Exchange(ref _pluginInfosInvalidated, 0);
             var loaded = await Task.Run(() => LoadPluginInfosAsync(_lifetime.Token), _lifetime.Token).ConfigureAwait(false);
-            invalidated = Volatile.Read(ref _pluginInfosInvalidated) != 0;
+            var invalidated = Volatile.Read(ref _pluginInfosInvalidated) != 0;
             QueueAction(() =>
             {
-                _pluginInfos = loaded;
-                _pluginInfosVersion = -1;
-                _pluginInfosRefreshedAt = invalidated ? 0 : Environment.TickCount64;
+                if (!invalidated)
+                    _pluginCache.Store(loaded, epoch: epochBefore);
                 RefreshMentionMenusIfActive();
                 Invalidate();
             });
@@ -1299,8 +1280,7 @@ public sealed partial class ChatWindow : IDisposable
             _ctx.LoggerFor("tui").Warn($"failed to list plugins: {error.Message}");
             QueueAction(() =>
             {
-                _pluginInfos ??= [];
-                _pluginInfosRefreshedAt = Environment.TickCount64;
+                _pluginCache.Store(_pluginCache.CachedItems ?? []);
                 Invalidate();
             });
         }

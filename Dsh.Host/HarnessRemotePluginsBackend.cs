@@ -4,19 +4,28 @@ using Dsh.RemoteHost;
 
 namespace Dsh.Host;
 
-/** Plugin metadata, broker permissions and execution settings backed by the installed plugin manager. */
-internal sealed class HarnessRemotePluginsBackend(HarnessApp app, HarnessPluginManager manager) : IRemotePluginsBackend
+/** Plugin metadata, broker permissions and execution settings backed by the installed plugin manager's coherent snapshot. */
+internal sealed class HarnessRemotePluginsBackend(HarnessPluginManager manager) : IRemotePluginsBackend
 {
     public Task<IReadOnlyList<RemotePluginInfo>> ListPluginsAsync(CancellationToken cancellationToken)
     {
-        var settings = HarnessSettings.Load(app.Home);
-        return Task.FromResult<IReadOnlyList<RemotePluginInfo>>([.. manager.PackageNames.Select(package =>
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult<IReadOnlyList<RemotePluginInfo>>([.. manager.GetPluginSummaries().Select(summary =>
         {
-            var setting = settings.Plugins.GetValueOrDefault(package);
-            var permissions = setting?.Permissions ?? PluginPermissions.AllAllowed;
-            return new RemotePluginInfo(package, manager.Describe(package, setting), setting?.Enabled ?? true,
-                permissions.Read, permissions.Write, permissions.Network,
-                setting?.Execution switch { PluginExecution.Host => "host", PluginExecution.Sandbox => "sandbox", _ => null });
+            var permissions = summary.Permissions ?? PluginPermissions.AllAllowed;
+            return new RemotePluginInfo(
+                summary.Package,
+                summary.Description ?? "",
+                summary.Enabled,
+                permissions.Read,
+                permissions.Write,
+                permissions.Network,
+                summary.Execution switch
+                {
+                    PluginExecution.Host => "host",
+                    PluginExecution.Sandbox => "sandbox",
+                    _ => null,
+                });
         })]);
     }
 
@@ -26,5 +35,4 @@ internal sealed class HarnessRemotePluginsBackend(HarnessApp app, HarnessPluginM
             throw new ArgumentException($"unknown plugin permission: {permission}", nameof(permission));
         return manager.SetPermissionAsync(package, parsed, allowed, cancellationToken);
     }
-
 }

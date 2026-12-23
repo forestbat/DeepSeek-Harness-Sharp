@@ -67,7 +67,7 @@ public sealed class HarnessRemoteHostBackend : IRemoteHostBackend, IAsyncDisposa
         Panes = new HostPaneWindows();
         _paneTools = HostPaneTools.Register(_runtime, Panes);
         if (app.Ctx.Get<HarnessPluginManager>("pluginManager", false) is { } plugins)
-            Plugins = new HarnessRemotePluginsBackend(app, plugins);
+            Plugins = new HarnessRemotePluginsBackend(plugins);
         if (app.Ctx.GetProp(OutboundProxy.PropName) is OutboundProxy proxy)
             Network = new HarnessRemoteNetworkBackend(app.Home, proxy, app.Ctx.Get<IOutboundRouteController>(IOutboundRouteController.ServiceName, false));
         _resolveSoftware = () => app.Ctx.Get<SoftwareService>(SoftwareService.ServiceName, false);

@@ -17,6 +17,7 @@ internal sealed class PluginSandboxHost : PluginHost, IDisposable
     internal readonly record struct PluginRuntimeEntry(string? Artifact, PluginDescriptor Descriptor,
         PluginExecution Execution, PluginSandboxMetadata? Metadata, string? Failure = null);
     private PluginSkip[] _failures = [];
+    private long _faultVersion;
     private readonly SemaphoreSlim _loading = new(1, 1);
     private readonly CancellationTokenSource _shutdown = new();
     private bool _disposed;
@@ -40,9 +41,16 @@ internal sealed class PluginSandboxHost : PluginHost, IDisposable
 
     internal void SetFailure(string package, string? reason)
     {
-        while (_entries.TryGetValue(package, out var entry)
-            && !_entries.TryUpdate(package, entry with { Failure = reason }, entry))
+        while (_entries.TryGetValue(package, out var entry))
         {
+            if (string.Equals(entry.Failure, reason, StringComparison.Ordinal))
+                return;
+            if (_entries.TryUpdate(package, entry with { Failure = reason }, entry))
+            {
+                Interlocked.Increment(ref _faultVersion);
+                NotifyFaultStateChanged();
+                return;
+            }
         }
     }
 
@@ -53,6 +61,7 @@ internal sealed class PluginSandboxHost : PluginHost, IDisposable
                 SetFailure(entry.Key, null);
     }
 
+    public override long FaultVersion => Volatile.Read(ref _faultVersion);
     public override IReadOnlyList<PluginSkip> Failures => [.. Volatile.Read(ref _failures),
         .. _entries.Where(entry => entry.Value.Failure is not null).Select(entry => new PluginSkip(entry.Key, entry.Value.Failure!))];
     public override string? ArtifactPath(string package) => _entries.GetValueOrDefault(package).Artifact;

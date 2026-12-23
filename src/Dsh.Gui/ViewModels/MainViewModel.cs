@@ -48,19 +48,13 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private const int ContentSearchDebounceMs = 300;
     private const int ContentSearchLimit = 50;
     private const int MinContentQueryLength = 2;
-    private const long MentionPluginCacheTtlMs = 2000;
 
     private const int MaxToasts = 4;
 
     private readonly Context _ctx;
     private readonly SettingsFacade _settings;
     private readonly SessionCatalog _catalog;
-    private readonly Lock _mentionPluginCacheGate = new();
-    private IReadOnlyList<MentionPluginInfo>? _cachedMentionPlugins;
-    private long _cachedMentionPluginsAt;
-    private long _cachedMentionPluginsVersion = -1;
-    private string? _cachedMentionPluginsMachine;
-    private long _mentionPluginInvalidationEpoch;
+    private readonly MentionPluginCache _mentionPluginCache = new();
     private readonly List<Func<bool>> _unsubscribers = [];
     private readonly List<MessageViewModel> _lastUserMessages = [];
     private IReadOnlyList<string> _skillNames = [];
@@ -1657,14 +1651,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         => InvalidateMentionPluginsCache();
 
     internal void InvalidateMentionPluginsCache()
-    {
-        lock (_mentionPluginCacheGate)
-        {
-            _mentionPluginInvalidationEpoch++;
-            _cachedMentionPlugins = null;
-            _cachedMentionPluginsAt = 0;
-        }
-    }
+        => _mentionPluginCache.Invalidate();
 
     /**
      * 子代理徽标不能只等"宿主会话列表变了": 无头子代理在升档前不进会话列表, 于是它一开跑徽标仍是 0,
@@ -3160,20 +3147,13 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     {
         var machine = _chat.Machine;
         var manager = _ctx.Get<HarnessPluginManager>("pluginManager", strict: false);
+        if (machine == MachineSpec.LocalName && manager is not null && _ctx.GetProp("hostBackendInProcess") is true)
+            return _mentionPluginCache.GetOrRefresh(manager);
+
         var managerVersion = machine == MachineSpec.LocalName && manager is not null ? manager.StateVersion : -1L;
-        long epochBefore;
-        lock (_mentionPluginCacheGate)
-        {
-            epochBefore = _mentionPluginInvalidationEpoch;
-            var stale = Environment.TickCount64 - _cachedMentionPluginsAt >= MentionPluginCacheTtlMs;
-            if (_cachedMentionPlugins is not null
-                && !stale
-                && string.Equals(_cachedMentionPluginsMachine, machine, StringComparison.Ordinal)
-                && _cachedMentionPluginsVersion == managerVersion)
-            {
-                return _cachedMentionPlugins;
-            }
-        }
+        var (cached, epochBefore, _) = _mentionPluginCache.Read(machine, managerVersion, enforceTtl: true);
+        if (cached is not null)
+            return cached;
 
         IReadOnlyList<MentionPluginInfo> loaded;
         try
@@ -3191,25 +3171,16 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             loaded = CurrentMentionPluginsFallback(manager);
         }
 
-        lock (_mentionPluginCacheGate)
-        {
-            if (_mentionPluginInvalidationEpoch == epochBefore)
-            {
-                _cachedMentionPlugins = loaded;
-                _cachedMentionPluginsAt = Environment.TickCount64;
-                _cachedMentionPluginsVersion = managerVersion;
-                _cachedMentionPluginsMachine = machine;
-            }
-        }
+        _mentionPluginCache.Store(loaded, machine, managerVersion, epochBefore);
         return loaded;
     }
 
     private IReadOnlyList<MentionPluginInfo> CurrentMentionPluginsFallback(HarnessPluginManager? manager = null)
     {
         manager ??= _ctx.Get<HarnessPluginManager>("pluginManager", strict: false);
-        if (manager is not null)
-            return [.. manager.GetPluginSummaries().Select(MentionPluginInfo.FromSummary)];
-        return MentionPluginInfo.FromSettings(_settings.Load().Plugins);
+        return manager is not null
+            ? MentionPluginInfo.FromManager(manager)
+            : MentionPluginInfo.FromSettings(_settings.Load().Plugins);
     }
 
     private void RefreshSuggestions()

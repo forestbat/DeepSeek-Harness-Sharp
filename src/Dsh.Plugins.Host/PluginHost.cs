@@ -67,6 +67,10 @@ public class PluginHost
         }
     }
 
+    public virtual long FaultVersion => 0;
+    public event Action? FaultStateChanged;
+    protected void NotifyFaultStateChanged() => FaultStateChanged?.Invoke();
+
     public virtual IReadOnlyList<PluginSkip> Failures
         => throw new NotSupportedException("This plugin host does not support isolated execution.");
     public virtual string? ArtifactPath(string package)

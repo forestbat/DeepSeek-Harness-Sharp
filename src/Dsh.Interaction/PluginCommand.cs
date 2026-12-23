@@ -47,10 +47,9 @@ public static class PluginCommand
                 var manager = ctx.Get<HarnessPluginManager>("pluginManager", false);
                 if (tokens.Length == 0 || tokens[0] == "list")
                 {
-                    var names = (manager?.PackageNames ?? catalog.PackageNames)
-                        .Distinct()
-                        .OrderBy(name => name, StringComparer.Ordinal);
-                    var lines = names.Select(name => manager is null ? name : $"{name}: {manager.Describe(name)}");
+                    var lines = manager is not null
+                        ? manager.GetPluginSummaries().Select(summary => $"{summary.Package}: {summary.Description}")
+                        : catalog.PackageNames.Distinct(StringComparer.Ordinal).OrderBy(name => name, StringComparer.Ordinal);
                     var failures = manager?.LoadFailures ?? [];
                     var failed = failures.Count == 0
                         ? ""
