@@ -62,20 +62,19 @@ internal static class SurfaceFoldCodec
 
     public static byte[] EncodeMeta(SurfaceFoldSnapshot fold)
     {
-        var meta = new SurfaceFoldMeta(fold.RequestHeader, fold.RequestContext);
+        var meta = new SurfaceFoldMeta(fold.RequestHeader, fold.RequestContext, fold.ToolHistory, fold.ToolHistoryLastSeq);
         return JsonSerializer.SerializeToUtf8Bytes(meta, DshCoreJsonContext.Default.SurfaceFoldMeta);
     }
 
-    public static (EpochHeader? Header, RequestContextPayload? Context) DecodeMeta(byte[] payload)
+    public static SurfaceFoldMeta? DecodeMeta(byte[] payload)
     {
         try
         {
-            var meta = JsonSerializer.Deserialize(payload, DshCoreJsonContext.Default.SurfaceFoldMeta);
-            return (meta?.RequestHeader, meta?.RequestContext);
+            return JsonSerializer.Deserialize(payload, DshCoreJsonContext.Default.SurfaceFoldMeta);
         }
         catch (JsonException)
         {
-            return (null, null);
+            return null;
         }
     }
 }

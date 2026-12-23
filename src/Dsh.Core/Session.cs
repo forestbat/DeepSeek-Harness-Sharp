@@ -37,7 +37,8 @@ public sealed class Session
     private int _count;
     /** 常驻尾窗的起点 seq: 非窗口会话恒为 0。 */
     private long _residentFrom;
-    private BlockCache? _pages;
+    private readonly SessionEventBlockReader? _readPage;
+    private readonly BlockCache? _pages;
     private SessionLog _snapshot = SessionLog.Empty;
     private readonly Lock _writeGate = new();
     private readonly Queue<SessionEvent> _pendingAppended = new();
@@ -48,6 +49,7 @@ public sealed class Session
     private string? _workingDirectoryFold;
     private readonly ToolHistoryFold _toolHistoryFold = new();
     private bool _toolHistorySynced = true;
+    private long _adoptedToolHistoryThrough;
     private List<Message> _derived = [];
     private int _derivedNodes;
     private int _derivedGeneration;
@@ -118,11 +120,23 @@ public sealed class Session
         // 压缩也就只能压到窗口内那一段。命中派生缓存时不必再折一遍(见 adoptedSurface)。
         _surfaceManager = new Surface.Manager(() => Volatile.Read(ref _snapshot), 0,
             seq => _pages?.Get(seq), _residentFrom, adoptedSurface);
-        // 折叠检查点带来的请求头/上下文: 尾窗里往往没有这两条(最近一次请求在窗口之外),
-        // 带上它们就不必为了取值把整份前缀扫一遍。尾窗里若另有更新的同类事件, 下面的 Commit 会覆盖。
+        _readPage = window?.ReadPage;
+        // 折叠检查点带来的请求头/上下文/工具历史: 尾窗里往往没有这些前缀状态, 带上它们就不必为了取值扫前缀。
         _headerFold = adoptedSurface?.RequestHeader;
         _contextFold = adoptedSurface?.RequestContext;
-        _toolHistorySynced = _residentFrom == 0;
+        if (adoptedSurface?.ToolHistory is { } adoptedToolHistory)
+        {
+            _adoptedToolHistoryThrough = adoptedSurface.TotalEvents;
+            _toolHistoryFold.Restore(
+                adoptedToolHistory,
+                adoptedSurface.RequestHeader?.Tools,
+                adoptedSurface.ToolHistoryLastSeq ?? -1);
+            _toolHistorySynced = true;
+        }
+        else
+        {
+            _toolHistorySynced = _residentFrom == 0;
+        }
         if (window is { } loaded)
         {
             _pages = loaded.ReadPage is null ? null : new BlockCache(loaded.ReadPage);
@@ -235,9 +249,16 @@ public sealed class Session
         var folded = _surfaceManager.FoldedThrough + 1;
         if (folded <= 0)
             return null;
+        var canSaveToolHistory = _toolHistorySynced && _toolHistoryFold.LastEventSeq < folded;
         return new SurfaceFoldSnapshot(
-            [.. _surfaceManager.Nodes], 0, folded, _surfaceManager.ReplaceGeneration,
-            RequestHeader(), RequestContext());
+            [.. _surfaceManager.Nodes],
+            0,
+            folded,
+            _surfaceManager.ReplaceGeneration,
+            RequestHeader(),
+            RequestContext(),
+            canSaveToolHistory ? _toolHistoryFold.Snapshot() : null,
+            canSaveToolHistory ? _toolHistoryFold.LastEventSeq : null);
     }
 
     /**
@@ -506,6 +527,7 @@ public sealed class Session
         _contextFold = null;
         _workingDirectoryFold = null;
         _toolHistoryFold.Reset();
+        _adoptedToolHistoryThrough = 0;
         _toolHistorySynced = _residentFrom == 0;
         _reverted.Clear();
         for (var index = 0; index < _count; index += 1)
@@ -682,26 +704,69 @@ public sealed class Session
 
     public RequestContextPayload? RequestContext() => Volatile.Read(ref _contextFold);
 
-    public ToolHistory ToolHistory()
+    public ToolHistory ToolHistory(bool additionOnly = false)
     {
+        SessionEventBlockReader? reader;
+        long residentFrom;
+        lock (_writeGate)
+        {
+            if (_toolHistorySynced)
+                return _toolHistoryFold.Snapshot(additionOnly);
+            reader = _readPage;
+            residentFrom = _residentFrom;
+        }
+
+        // 前缀页的磁盘读取放在锁外并按页批量拉取, 避免在 `_writeGate` 内做逐条 I/O。
+        var prefixEvents = ReadPrefixToolEvents(reader, residentFrom);
         lock (_writeGate)
         {
             if (!_toolHistorySynced)
-                RebuildToolHistoryLocked();
-            return _toolHistoryFold.Snapshot();
+            {
+                _toolHistoryFold.Reset();
+                for (var i = 0; i < prefixEvents.Count; i++)
+                    _toolHistoryFold.Apply(prefixEvents[i]);
+                for (var i = 0; i < _count; i++)
+                {
+                    if (_buffer[i].Type is SessionEventTypes.RequestHeader or SessionEventTypes.DeveloperMessage)
+                        _toolHistoryFold.Apply(_buffer[i]);
+                }
+                _toolHistorySynced = true;
+            }
+            return _toolHistoryFold.Snapshot(additionOnly);
         }
     }
 
-    private void RebuildToolHistoryLocked()
+    private static List<SessionEvent> ReadPrefixToolEvents(SessionEventBlockReader? reader, long residentFrom)
     {
-        _toolHistoryFold.Reset();
-        var snapshot = Volatile.Read(ref _snapshot);
-        for (var seq = 0L; seq < TotalCount; seq += 1)
+        var collected = new List<SessionEvent>();
+        if (reader is null || residentFrom <= 0)
+            return collected;
+        long seq = 0;
+        while (seq < residentFrom)
         {
-            if (snapshot.EventAt(seq) is { Type: SessionEventTypes.RequestHeader or SessionEventTypes.DeveloperMessage } sessionEvent)
-                _toolHistoryFold.Apply(sessionEvent);
+            IReadOnlyList<SessionEvent> page;
+            try
+            {
+                page = reader(seq);
+            }
+            catch (Exception error) when (error is IOException or FormatException or InvalidOperationException)
+            {
+                break;
+            }
+            if (page.Count == 0)
+                break;
+            for (var i = 0; i < page.Count; i++)
+            {
+                var ev = page[i];
+                if (ev.Seq < residentFrom && ev.Type is SessionEventTypes.RequestHeader or SessionEventTypes.DeveloperMessage)
+                    collected.Add(ev);
+            }
+            var nextSeq = page[^1].Seq + 1;
+            if (nextSeq <= seq)
+                break;
+            seq = nextSeq;
         }
-        _toolHistorySynced = true;
+        return collected;
     }
 
     public IReadOnlyList<Message> DeriveMessages()
@@ -752,11 +817,16 @@ public sealed class Session
                 {
                     Volatile.Write(ref _headerFold, Core.RequestHeader.Canonicalize(header.Header));
                     if (_toolHistorySynced)
-                        _toolHistoryFold.Apply(sessionEvent);
+                    {
+                        if (sessionEvent.Seq < _adoptedToolHistoryThrough)
+                            _toolHistoryFold.CacheHeader(sessionEvent.Seq, header);
+                        else
+                            _toolHistoryFold.Apply(sessionEvent);
+                    }
                 }
                 break;
             case SessionEventTypes.DeveloperMessage:
-                if (_toolHistorySynced)
+                if (_toolHistorySynced && sessionEvent.Seq >= _adoptedToolHistoryThrough)
                     _toolHistoryFold.Apply(sessionEvent);
                 break;
             case SessionEventTypes.RequestContext:

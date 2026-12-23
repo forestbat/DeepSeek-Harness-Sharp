@@ -316,7 +316,7 @@ public sealed class DeepSeekAdapter : LlmAdapter
             foreach (var (name, value) in extraHeaders)
                 request.Headers.TryAddWithoutValidation(name, value);
         }
-        if (ContainsToolChanges(body))
+        if (body.HasToolChanges)
             AddBetaHeader(request, MessagesApi.ToolChangesBeta);
         var content = new ReadOnlyMemoryContent(payload);
         content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
@@ -459,10 +459,6 @@ public sealed class DeepSeekAdapter : LlmAdapter
         }
         return buffer.WrittenMemory;
     }
-
-    private static bool ContainsToolChanges(WireRequest body)
-        => body.Messages.Any(static message => message.Content.Any(static block =>
-            block?["type"]?.GetValue<string>() is "tool_addition" or "tool_removal"));
 
     private static void AddBetaHeader(HttpRequestMessage request, string beta)
     {

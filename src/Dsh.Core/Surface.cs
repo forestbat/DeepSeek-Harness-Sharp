@@ -53,29 +53,42 @@ public static class Surface
     private static void AssertMessageRoleAndTools(SessionEvent sessionEvent, Func<long, SessionEvent?> eventAt)
     {
         var message = DeriveEventMessage(sessionEvent);
+        var isDeveloperEvent = sessionEvent.Type == SessionEventTypes.DeveloperMessage;
         if (message is not null)
         {
-            var isDeveloperEvent = sessionEvent.Type == SessionEventTypes.DeveloperMessage;
             var isDeveloperRole = message.Role == MessageRole.Developer;
             if (isDeveloperEvent != isDeveloperRole)
                 throw new InvalidOperationException("developer/message and developer role must occur together");
 
             if (!isDeveloperEvent)
             {
-                if (message.Content.Any(static block => block is ToolAdditionBlock or ToolRemovalBlock))
-                    throw new InvalidOperationException($"session event \"{sessionEvent.Type}\" cannot carry tool change blocks");
+                var content = message.Content;
+                for (var i = 0; i < content.Count; i++)
+                {
+                    if (content[i] is ToolAdditionBlock or ToolRemovalBlock)
+                        throw new InvalidOperationException($"session event \"{sessionEvent.Type}\" cannot carry tool change blocks");
+                }
                 return;
             }
         }
 
-        if (sessionEvent.Type != SessionEventTypes.DeveloperMessage || sessionEvent.Data is not DeveloperMessagePayload devPayload)
+        if (!isDeveloperEvent || sessionEvent.Data is not DeveloperMessagePayload devPayload)
             return;
 
         if (devPayload.Message.Role != MessageRole.Developer)
             throw new InvalidOperationException("developer/message payload must carry a developer-role message");
 
-        var additions = devPayload.Message.Content.OfType<ToolAdditionBlock>().ToList();
-        if (additions.Count == 0)
+        var devContent = devPayload.Message.Content;
+        var hasAddition = false;
+        for (var i = 0; i < devContent.Count; i++)
+        {
+            if (devContent[i] is ToolAdditionBlock)
+            {
+                hasAddition = true;
+                break;
+            }
+        }
+        if (!hasAddition)
             return;
 
         if (devPayload.HeaderSeq is not { } headerSeq || headerSeq < 0)
@@ -89,15 +102,27 @@ public static class Surface
             throw new InvalidOperationException("developer/message headerSeq must reference a request/header event");
 
         var tools = headerPayload.Header.Tools ?? [];
-        foreach (var addition in additions)
+        for (var i = 0; i < devContent.Count; i++)
         {
+            if (devContent[i] is not ToolAdditionBlock addition)
+                continue;
             if (string.IsNullOrWhiteSpace(addition.ToolName))
                 throw new InvalidOperationException("tool-addition requires a nonempty toolName");
-            var matches = tools.Where(tool => tool.Name == addition.ToolName).ToList();
-            if (matches.Count != 1)
+            if (CountToolMatches(tools, addition.ToolName) != 1)
                 throw new InvalidOperationException(
                     $"developer/message tool-addition \"{addition.ToolName}\" must name exactly one tool in headerSeq {headerSeq}");
         }
+    }
+
+    private static int CountToolMatches(IReadOnlyList<ToolSchema> tools, string toolName)
+    {
+        var matches = 0;
+        for (var i = 0; i < tools.Count; i++)
+        {
+            if (tools[i].Name == toolName)
+                matches += 1;
+        }
+        return matches;
     }
 
     private static void AssertSystemHeadRewrite(

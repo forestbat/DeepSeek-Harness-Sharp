@@ -281,14 +281,264 @@ public sealed class DeepSeekToolUpdatesTests
 
             var restored = SessionRestore.Restore(id, reader, readHandle);
             var history = restored.ToolHistory();
+            Assert.Equal(0, restored.BlockReads);
             Assert.Equal(["alpha"], [.. history.Tools.Select(t => t.Name)]);
             var update = Assert.Single(history.Updates);
             Assert.Equal(devAdd.Id, update.MessageId);
             Assert.Equal("beta", Assert.Single(update.Additions).Name);
+
+            // Incremental appends after windowed restore continue from adopted ToolHistory without prefix scans.
+            var toolC = Schema("gamma");
+            var h3 = restored.Append(new RequestHeaderPayload(
+                new EpochHeader(new LlmCallConfig("p", "m"), Tools: [toolA, toolB, toolC]),
+                RequestHeaderReasons.Change));
+            var devAddC = MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("gamma")]);
+            restored.Append(new DeveloperMessagePayload(2, 1, devAddC, HeaderSeq: h3.Seq), new SurfaceOp.Append());
+            var updatedHistory = restored.ToolHistory();
+            Assert.Equal(["alpha"], [.. updatedHistory.Tools.Select(t => t.Name)]);
+            Assert.Equal(2, updatedHistory.Updates.Count);
+            Assert.Equal("gamma", Assert.Single(updatedHistory.Updates[1].Additions).Name);
+            Assert.Equal(0, restored.BlockReads);
         }
         finally
         {
             TempTree.Delete(root);
+        }
+    }
+
+    [Fact]
+    public void Session_WindowedLegacyCheckpoint_BatchReadsPrefixWithoutThrowingOnMissingPages()
+    {
+        var toolA = Schema("alpha");
+        var toolB = Schema("beta");
+        var id = SessionId.Create("tool-history-legacy-window");
+        var header = new SessionHeader
+        {
+            Version = SessionHeader.SessionFormatVersion,
+            Id = id,
+            CreatedAt = 1,
+            IsSeeded = false,
+        };
+        var e0 = new SessionEvent
+        {
+            Seq = 0,
+            Time = 1,
+            Type = SessionEventTypes.RequestHeader,
+            Data = new RequestHeaderPayload(new EpochHeader(new LlmCallConfig("p", "m"), Tools: [toolA]), RequestHeaderReasons.Initial),
+        };
+        var e1 = new SessionEvent
+        {
+            Seq = 1,
+            Time = 2,
+            Type = SessionEventTypes.UserMessage,
+            Data = new UserMessagePayload(MessageFactory.CreateUserText("u1")),
+        };
+        var e2 = new SessionEvent
+        {
+            Seq = 2,
+            Time = 3,
+            Type = SessionEventTypes.RequestHeader,
+            Data = new RequestHeaderPayload(new EpochHeader(new LlmCallConfig("p", "m"), Tools: [toolA, toolB]), RequestHeaderReasons.Change),
+        };
+        var devAdd = MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("beta")]);
+        var e3 = new SessionEvent
+        {
+            Seq = 3,
+            Time = 4,
+            Type = SessionEventTypes.DeveloperMessage,
+            Data = new DeveloperMessagePayload(1, 1, devAdd, HeaderSeq: 2),
+        };
+        var e4 = new SessionEvent
+        {
+            Seq = 4,
+            Time = 5,
+            Type = SessionEventTypes.TurnEnd,
+            Data = new TurnEndPayload(1, new TurnEndReason.Completed()),
+        };
+
+        var pageReads = 0;
+        var legacyAdopted = new SurfaceFoldSnapshot([1L, 3L], 5, 5, 0, e2.Data is RequestHeaderPayload hp ? hp.Header : null);
+        var window = new SessionWindow(4, 5, [e4], fromSeq =>
+        {
+            pageReads += 1;
+            return fromSeq switch
+            {
+                0 => [e0, e1],
+                2 => [e2, e3],
+                _ => [],
+            };
+        });
+        var restored = Session.FromWindow(id, window, header, 0, legacyAdopted, sealSeed: false);
+
+        var history = restored.ToolHistory();
+        Assert.Equal(2, pageReads);
+        Assert.Equal(0, restored.BlockReads);
+        Assert.Equal(["alpha"], [.. history.Tools.Select(t => t.Name)]);
+        Assert.Equal("beta", Assert.Single(Assert.Single(history.Updates).Additions).Name);
+
+        // Missing or unreadable prefix pages must not fail ToolHistory recovery when tail contains a developer addition.
+        var brokenWindow = new SessionWindow(
+            3,
+            5,
+            [e3, e4],
+            _ => throw new IOException("corrupt prefix page"));
+        var brokenRestored = Session.FromWindow(
+            id,
+            brokenWindow,
+            header,
+            0,
+            new SurfaceFoldSnapshot([3L], 5, 5, 0),
+            sealSeed: false);
+        var safeHistory = brokenRestored.ToolHistory();
+        Assert.Empty(safeHistory.Updates);
+    }
+
+    [Fact]
+    public void ToolUpdates_Project_HandlesNoOpFastPath_AndCompactionEvictionSafely()
+    {
+        var toolA = Schema("alpha");
+        var toolB = Schema("beta");
+        var toolC = Schema("gamma");
+        IReadOnlyList<ToolSchema> allImmediate = [toolA, toolB, toolC];
+        IReadOnlyList<Message> plainMessages = [MessageFactory.CreateUserText("hello")];
+        var emptyHistory = new ToolHistory([toolA, toolB, toolC], []);
+
+        var fast = ToolUpdates.Project(plainMessages, allImmediate, ToolUpdateModes.InHistory, emptyHistory);
+        Assert.Same(plainMessages, fast.Messages);
+        Assert.Same(allImmediate, fast.Tools);
+
+        // Evicted addition developer message must promote beta to immediate baseline instead of leaving orphan defer_loading.
+        var devB = MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("beta")]);
+        var devC = MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("gamma")]);
+        IReadOnlyList<Message> compactedMessages =
+        [
+            MessageFactory.CreateUserText("compacted summary"),
+            MessageFactory.CreateUserText("turn 2"),
+            devC,
+        ];
+        var history = new ToolHistory(
+            [toolA],
+            [
+                new ToolHistoryUpdate(devB.Id, [toolB], []),
+                new ToolHistoryUpdate(devC.Id, [toolC], []),
+            ]);
+
+        var projected = ToolUpdates.Project(compactedMessages, allImmediate, ToolUpdateModes.InHistory, history);
+        Assert.DoesNotContain(projected.Messages, m => m.Id == devB.Id);
+        Assert.Contains(projected.Messages, m => m.Id == devC.Id);
+        Assert.Null(projected.Tools!.Single(t => t.Name == "alpha").DeferLoading);
+        Assert.Null(projected.Tools!.Single(t => t.Name == "beta").DeferLoading);
+        Assert.True(projected.Tools!.Single(t => t.Name == "gamma").DeferLoading);
+    }
+
+    [Fact]
+    public void ToolHistory_CachesSnapshots_CompactsAdditionOnlyView_AndResetsOnNewSeries()
+    {
+        var toolA = Schema("alpha");
+        var toolB = Schema("beta");
+        var toolC = Schema("gamma");
+        var session = Session.Create(SessionId.Create("tool-history-cache"));
+
+        session.Append(new RequestHeaderPayload(
+            new EpochHeader(new LlmCallConfig("p", "m"), Tools: [toolA]),
+            RequestHeaderReasons.Initial));
+        Assert.Same(session.ToolHistory(), session.ToolHistory());
+        Assert.Same(session.ToolHistory(additionOnly: true), session.ToolHistory(additionOnly: true));
+
+        var h2 = session.Append(new RequestHeaderPayload(
+            new EpochHeader(new LlmCallConfig("p", "m"), Tools: [toolA, toolB]),
+            RequestHeaderReasons.Change));
+        session.Append(new DeveloperMessagePayload(1, 1, MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("beta")]), HeaderSeq: h2.Seq), new SurfaceOp.Append());
+
+        session.Append(new RequestHeaderPayload(
+            new EpochHeader(new LlmCallConfig("p", "m"), Tools: [toolA]),
+            RequestHeaderReasons.Change));
+        session.Append(new DeveloperMessagePayload(1, 2, MessageFactory.CreateDeveloperMessage([new ToolRemovalBlock("beta")])), new SurfaceOp.Append());
+
+        var h4 = session.Append(new RequestHeaderPayload(
+            new EpochHeader(new LlmCallConfig("p", "m"), Tools: [toolA, toolC]),
+            RequestHeaderReasons.Change));
+        var devAddC = MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("gamma")]);
+        session.Append(new DeveloperMessagePayload(1, 3, devAddC, HeaderSeq: h4.Seq), new SurfaceOp.Append());
+
+        var full = session.ToolHistory();
+        Assert.Equal(3, full.Updates.Count);
+        var additionOnly = session.ToolHistory(additionOnly: true);
+        Assert.Same(additionOnly, session.ToolHistory(additionOnly: true));
+        Assert.Equal(["alpha"], [.. additionOnly.Tools.Select(t => t.Name)]);
+        Assert.Equal(devAddC.Id, Assert.Single(additionOnly.Updates).MessageId);
+
+        // Series boundary resets accumulated series updates cleanly.
+        session.Append(new RequestHeaderPayload(
+            new EpochHeader(new LlmCallConfig("p", "m2"), Tools: [toolC]),
+            RequestHeaderReasons.Change,
+            StartsSeries: true));
+        var reset = session.ToolHistory();
+        Assert.Equal(["gamma"], [.. reset.Tools.Select(t => t.Name)]);
+        Assert.Empty(reset.Updates);
+    }
+
+    [Fact]
+    public async Task AgentLoop_SkipsToolHistoryOnUnsupportedRoute_AndRejectsNonDeveloperToolChangesOnWire()
+    {
+        var ctx = new Context();
+        _ = new SessionStore(ctx);
+        _ = new SessionProjectionRegistry(ctx);
+        _ = new SystemPrompt(ctx, new SystemPromptConfig());
+        var tools = new ToolRuntime(ctx);
+        var agents = new AgentRegistry(ctx);
+        _ = new AgentLoop(ctx);
+        var llm = new LlmRuntime(ctx);
+
+        var requests = new List<GenerateOptions>();
+        using var reg = llm.RegisterAdapter(["plain"], new RecordingUnsupportedAdapter(requests));
+        using var regTool = tools.Register(new ToolDefinition
+        {
+            Name = "alpha",
+            Description = "Tool alpha",
+            Parameters = new JsonObject { ["type"] = "object", ["properties"] = new JsonObject() },
+            Output = new ToolOutputDefinition(new JsonObject { ["type"] = "object", ["properties"] = new JsonObject() }, (_, _) => [new TextBlock("ok")]),
+            Execute = (_, _) => Task.FromResult<object?>(new { ok = true }),
+        });
+
+        var handle = await agents.Create(
+            new CreateAgentOptions(SessionId.Create("agent-no-tool-update"), null, new AgentOptions("plain", "plain-model")),
+            TestContext.Current.CancellationToken);
+        var agent = (AgentLoopAgent)handle.Agent;
+        agent.Followup(MessageFactory.CreateUserText("turn 1"));
+        await agent.WhenIdle();
+        var currentHeader = agent.Session.RequestHeader()!;
+        agent.Session.Append(new RequestHeaderPayload(
+            currentHeader with { Config = currentHeader.Config with { Model = "plain-model-2" } },
+            RequestHeaderReasons.Change));
+        agent.Followup(MessageFactory.CreateUserText("turn 2"));
+        await agent.WhenIdle();
+
+        Assert.Equal(2, requests.Count);
+        Assert.All(requests, req => Assert.Null(req.ToolHistory));
+        Assert.DoesNotContain(agent.Session.ResidentEvents(), ev => ev.Type == SessionEventTypes.DeveloperMessage);
+
+        var invalidUser = MessageFactory.CreateUserMessage([new ToolAdditionBlock("alpha")]);
+        Assert.Throws<LlmException>(() => WireSerialize.SerializeRequest(
+            new GenerateOptions { Provider = "deepseek", Model = "m", Messages = [invalidUser] },
+            new RequestDefaults()));
+    }
+
+    private sealed class RecordingUnsupportedAdapter(List<GenerateOptions> requests) : LlmAdapter
+    {
+        public override LlmProviderInfo ProviderInfo => new("plain", "Plain");
+        public override ResolvedRetryPolicy ProviderRetryPolicy => ResolvedRetryPolicy.Resolve(null, "test");
+        public override LlmResolvedModelInfo ResolveModel(string model)
+            => new("plain", model, model, InputModalities: ["text"]);
+
+        public override async IAsyncEnumerable<StreamChunk> Stream(GenerateOptions options, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            requests.Add(options);
+            await Task.Yield();
+            yield return new StreamChunk.BlockStart(0, "text");
+            yield return new StreamChunk.TextDelta(0, "ok");
+            yield return new StreamChunk.BlockEnd(0, new TextBlock("ok"));
+            yield return new StreamChunk.Finish(new FinishReason.Stop());
         }
     }
 

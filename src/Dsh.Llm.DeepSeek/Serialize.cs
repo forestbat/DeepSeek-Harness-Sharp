@@ -56,9 +56,19 @@ public static class WireSerialize
         bool inHistory = true,
         Action<string>? onReplayDegrade = null)
     {
+        var (messages, historySystem, _) = SerializeMessagesCore(options, inHistory, onReplayDegrade);
+        return (messages, historySystem);
+    }
+
+    private static (IReadOnlyList<WireMessage> Messages, string? HistorySystem, bool HasToolChanges) SerializeMessagesCore(
+        GenerateOptions options,
+        bool inHistory,
+        Action<string>? onReplayDegrade)
+    {
         var messages = new List<WireMessage>();
         var systemParts = new List<string>();
         var systemUpdates = new List<WireMessage>();
+        var hasToolChanges = false;
 
         void FlushSystemUpdates()
         {
@@ -78,16 +88,13 @@ public static class WireSerialize
         {
             if (message.Role == MessageRole.Developer)
             {
-                var content = SerializeDeveloperBlocks(message.Content);
+                var (content, devToolChanges) = SerializeDeveloperBlocks(message.Content);
                 if (content.Count > 0)
+                {
                     systemUpdates.Add(new WireMessage("system", content));
+                    hasToolChanges |= devToolChanges;
+                }
                 continue;
-            }
-            if (message.Content.Any(static block => block is ToolAdditionBlock or ToolRemovalBlock))
-            {
-                throw new LlmException(new LlmFailure(
-                    "DeepSeek Messages allows tool-change blocks only inside developer messages",
-                    UnsupportedContentCode));
             }
             if (message.Role == MessageRole.System)
             {
@@ -132,11 +139,11 @@ public static class WireSerialize
         FlushSystemUpdates();
         ReorderUserToolResults(messages);
         var historySystem = systemParts.Count == 0 ? null : string.Join("\n\n", systemParts);
-        return (messages, historySystem);
+        return (messages, historySystem, hasToolChanges);
     }
 
     public static IReadOnlyList<WireMessage> SerializeMessages(GenerateOptions options)
-        => SerializeMessagesWithSystem(options).Messages;
+        => SerializeMessagesCore(options, inHistory: true, onReplayDegrade: null).Messages;
 
     public static WireRequest SerializeRequest(
         GenerateOptions options,
@@ -145,7 +152,7 @@ public static class WireSerialize
         bool inHistory = true,
         Action<string>? onReplayDegrade = null)
     {
-        var (messages, historySystem) = SerializeMessagesWithSystem(options, inHistory, onReplayDegrade);
+        var (messages, historySystem, hasToolChanges) = SerializeMessagesCore(options, inHistory, onReplayDegrade);
         ValidateToolTurns(messages);
         var effort = ResolveEffort(options, defaults);
 
@@ -168,12 +175,14 @@ public static class WireSerialize
                 : null,
             Temperature = options.Temperature,
             StopSequences = options.Stop,
+            HasToolChanges = hasToolChanges,
         };
     }
 
-    private static JsonArray SerializeDeveloperBlocks(IReadOnlyList<ContentBlock> blocks)
+    private static (JsonArray Content, bool HasToolChanges) SerializeDeveloperBlocks(IReadOnlyList<ContentBlock> blocks)
     {
         var content = new JsonArray();
+        var hasToolChanges = false;
         foreach (var block in blocks)
         {
             switch (block)
@@ -184,6 +193,7 @@ public static class WireSerialize
                 case TextBlock:
                     break;
                 case ToolAdditionBlock addition:
+                    hasToolChanges = true;
                     content.Add(new JsonObject
                     {
                         ["type"] = "tool_addition",
@@ -195,6 +205,7 @@ public static class WireSerialize
                     });
                     break;
                 case ToolRemovalBlock removal:
+                    hasToolChanges = true;
                     content.Add(new JsonObject
                     {
                         ["type"] = "tool_removal",
@@ -211,7 +222,7 @@ public static class WireSerialize
                         UnsupportedContentCode));
             }
         }
-        return content;
+        return (content, hasToolChanges);
     }
 
     private static JsonArray SerializeAssistantBlocks(

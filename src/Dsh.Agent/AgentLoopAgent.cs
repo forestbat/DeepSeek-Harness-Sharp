@@ -965,30 +965,21 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
         if (baseline is not null && headerSeq is { } committedHeaderSeq)
         {
             var previousTools = baseline.Tools ?? [];
-            var previousNames = previousTools.Select(tool => tool.Name).ToHashSet(StringComparer.Ordinal);
-            var currentNames = tools.Select(tool => tool.Name).ToHashSet(StringComparer.Ordinal);
-            var deltaBlocks = new List<ContentBlock>();
-            foreach (var tool in tools)
+            if (!ToolNamesMatch(previousTools, tools))
             {
-                if (!previousNames.Contains(tool.Name))
-                    deltaBlocks.Add(new ToolAdditionBlock(tool.Name));
-            }
-            foreach (var tool in previousTools)
-            {
-                if (!currentNames.Contains(tool.Name))
-                    deltaBlocks.Add(new ToolRemovalBlock(tool.Name));
-            }
-            if (deltaBlocks.Count > 0)
-            {
-                var hasAdditions = deltaBlocks.Any(static block => block is ToolAdditionBlock);
-                session.Append(
-                    new DeveloperMessagePayload(
-                        phase.Turn,
-                        phase.Step,
-                        MessageFactory.CreateDeveloperMessage(deltaBlocks, new PluginMessageSource("tool-registry")),
-                        hasAdditions ? committedHeaderSeq : null),
-                    new SurfaceOp.Append());
-                boundaryMessages = session.DeriveMessages();
+                var deltaBlocks = BuildToolDeltaBlocks(previousTools, tools);
+                if (deltaBlocks.Count > 0)
+                {
+                    var hasAdditions = deltaBlocks.Any(static block => block is ToolAdditionBlock);
+                    session.Append(
+                        new DeveloperMessagePayload(
+                            phase.Turn,
+                            phase.Step,
+                            MessageFactory.CreateDeveloperMessage(deltaBlocks, new PluginMessageSource("tool-registry")),
+                            hasAdditions ? committedHeaderSeq : null),
+                        new SurfaceOp.Append());
+                    boundaryMessages = session.DeriveMessages();
+                }
             }
         }
         _requestSurfaceGeneration = surfaceGeneration;
@@ -1034,7 +1025,9 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
             ReasoningEffort = config.ReasoningEffort,
             Messages = boundaryMessages,
             Tools = header.Tools,
-            ToolHistory = session.ToolHistory(),
+            ToolHistory = !string.IsNullOrEmpty(preparedCall?.ToolUpdate)
+                ? session.ToolHistory(additionOnly: preparedCall.ToolUpdate == ToolUpdateModes.AdditionOnly)
+                : null,
             Temperature = config.Temperature,
             MaxTokens = config.MaxTokens,
             Stop = config.Stop,
@@ -1053,6 +1046,45 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
         => Ctx.LoggerFor(LogName).Info(
             $"request prompt: agent={Id} turn={turn} step={step} messages={stats.Messages} chars={stats.Chars} "
             + $"firstSeq={stats.FirstSeq} lastSeq={stats.LastSeq} checkpointSeq={stats.CheckpointSeq} dropped={stats.Dropped}");
+
+    private static bool ToolNamesMatch(IReadOnlyList<ToolSchema> previous, IReadOnlyList<ToolSchema> current)
+    {
+        if (ReferenceEquals(previous, current))
+            return true;
+        if (previous.Count != current.Count)
+            return false;
+        for (var i = 0; i < previous.Count; i++)
+        {
+            if (previous[i].Name != current[i].Name)
+                return false;
+        }
+        return true;
+    }
+
+    private static List<ContentBlock> BuildToolDeltaBlocks(
+        IReadOnlyList<ToolSchema> previousTools,
+        IReadOnlyList<ToolSchema> currentTools)
+    {
+        var previousNames = new HashSet<string>(previousTools.Count, StringComparer.Ordinal);
+        for (var i = 0; i < previousTools.Count; i++)
+            previousNames.Add(previousTools[i].Name);
+        var currentNames = new HashSet<string>(currentTools.Count, StringComparer.Ordinal);
+        for (var i = 0; i < currentTools.Count; i++)
+            currentNames.Add(currentTools[i].Name);
+
+        var deltaBlocks = new List<ContentBlock>();
+        for (var i = 0; i < currentTools.Count; i++)
+        {
+            if (!previousNames.Contains(currentTools[i].Name))
+                deltaBlocks.Add(new ToolAdditionBlock(currentTools[i].Name));
+        }
+        for (var i = 0; i < previousTools.Count; i++)
+        {
+            if (!currentNames.Contains(previousTools[i].Name))
+                deltaBlocks.Add(new ToolRemovalBlock(previousTools[i].Name));
+        }
+        return deltaBlocks;
+    }
 
     private static LlmCallConfig RequestProposal(EpochHeader header)
     {

@@ -226,7 +226,9 @@ public sealed record SurfaceFoldSnapshot(
     long TotalEvents,
     int ReplaceGeneration,
     EpochHeader? RequestHeader = null,
-    RequestContextPayload? RequestContext = null)
+    RequestContextPayload? RequestContext = null,
+    ToolHistory? ToolHistory = null,
+    long? ToolHistoryLastSeq = null)
 {
     /** 快照只对"日志没变短、事件没变少"的日志有效。 */
     public bool Fits(long logLength, long totalEvents)
@@ -247,12 +249,26 @@ public sealed record SurfaceFoldSnapshot(
         if (totalEvents <= 0)
             return null;
         var nodes = Nodes.Where(seq => seq < totalEvents).ToList();
-        return nodes.Count == 0 && totalEvents < TotalEvents ? null : this with { Nodes = nodes, TotalEvents = totalEvents };
+        if (nodes.Count == 0 && totalEvents < TotalEvents)
+            return null;
+        var keepToolHistory = ToolHistory is not null
+            && (totalEvents >= TotalEvents || (ToolHistoryLastSeq is { } lastSeq && lastSeq < totalEvents));
+        return this with
+        {
+            Nodes = nodes,
+            TotalEvents = totalEvents,
+            ToolHistory = keepToolHistory ? ToolHistory : null,
+            ToolHistoryLastSeq = keepToolHistory ? ToolHistoryLastSeq : null,
+        };
     }
 }
 
-/** 折叠检查点的尾部信息: 尾窗里常常没有这两条事件, 带上它们才能少扫一遍前缀。 */
-public sealed record SurfaceFoldMeta(EpochHeader? RequestHeader, RequestContextPayload? RequestContext);
+/** 折叠检查点的尾部信息: 尾窗里常常没有这几项折叠值, 带上它们才能少扫一遍前缀。 */
+public sealed record SurfaceFoldMeta(
+    EpochHeader? RequestHeader,
+    RequestContextPayload? RequestContext,
+    ToolHistory? ToolHistory = null,
+    long? ToolHistoryLastSeq = null);
 
 public static class SessionPersistenceMetadata
 {

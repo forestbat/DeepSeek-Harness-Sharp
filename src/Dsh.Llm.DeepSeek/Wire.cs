@@ -15,6 +15,7 @@ public sealed record WireRequest
     [JsonPropertyName("tools")] public IReadOnlyList<WireTool>? Tools { get; init; }
     [JsonPropertyName("temperature")] public double? Temperature { get; init; }
     [JsonPropertyName("stop_sequences")] public IReadOnlyList<string>? StopSequences { get; init; }
+    [JsonIgnore] internal bool HasToolChanges { get; init; }
 }
 
 public sealed record WireThinking([property: JsonPropertyName("type")] string Type);

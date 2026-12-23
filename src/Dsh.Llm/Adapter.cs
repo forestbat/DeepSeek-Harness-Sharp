@@ -5,7 +5,10 @@ namespace Dsh.Llm;
 
 public sealed record ToolSchema(string Name, string Description, JsonObject Parameters, bool? DeferLoading = null);
 
-public sealed record ToolHistoryUpdate(MessageId MessageId, IReadOnlyList<ToolSchema> Additions);
+public sealed record ToolHistoryUpdate(
+    MessageId MessageId,
+    IReadOnlyList<ToolSchema> Additions,
+    IReadOnlyList<string>? Removals = null);
 
 public sealed record ToolHistory(IReadOnlyList<ToolSchema> Tools, IReadOnlyList<ToolHistoryUpdate> Updates);
 
