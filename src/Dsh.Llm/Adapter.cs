@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
@@ -17,8 +18,8 @@ public sealed record ToolSchema(string Name, string Description, JsonObject Para
     /** Computes a live content fingerprint across all fields and mutable JSON parameters. */
     public ulong StructuralHash()
     {
-        var hash = (ulong)HashCode.Combine(Name, Description, DeferLoading);
-        return (hash * 0x9E3779B97F4A7C15UL) ^ HashJsonNode(Parameters);
+        var hash = Mix64((ulong)HashCode.Combine(Name, Description, DeferLoading));
+        return unchecked(hash ^ HashJsonNode(Parameters));
     }
 
     private static ulong HashJsonNode(JsonNode? node) => node switch
@@ -26,23 +27,73 @@ public sealed record ToolSchema(string Name, string Description, JsonObject Para
         null => 0x517CC1B727220A95UL,
         JsonObject obj => HashJsonObject(obj),
         JsonArray arr => HashJsonArray(arr),
-        _ => (ulong)StringComparer.Ordinal.GetHashCode(node.ToJsonString()),
+        JsonValue val => HashJsonValue(val),
+        _ => Mix64((ulong)StringComparer.Ordinal.GetHashCode(node.ToJsonString())),
     };
 
     private static ulong HashJsonObject(JsonObject obj)
     {
-        ulong sum = (ulong)obj.Count * 0xBF58476D1CE4E5B9UL;
+        var sum = unchecked(0x6C62272E07BB0142UL + (ulong)obj.Count * 0x9E3779B97F4A7C15UL);
         foreach (var (key, value) in obj)
-            sum ^= unchecked(((ulong)StringComparer.Ordinal.GetHashCode(key) * 0x9E3779B97F4A7C15UL) ^ (HashJsonNode(value) * 0x94D049BB133111EBUL));
+        {
+            var k = Mix64((ulong)StringComparer.Ordinal.GetHashCode(key));
+            var v = HashJsonNode(value);
+            sum = unchecked(sum + Mix64(unchecked((k * 0xBF58476D1CE4E5B9UL) ^ (v + 0x9E3779B97F4A7C15UL))));
+        }
         return sum;
     }
 
     private static ulong HashJsonArray(JsonArray arr)
     {
-        ulong hash = 0x2545F4914F6CDD1DUL;
+        var hash = unchecked(0x2545F4914F6CDD1DUL + (ulong)arr.Count * 0x94D049BB133111EBUL);
         foreach (var item in arr)
-            hash = unchecked(hash * 0x100000001B3UL ^ HashJsonNode(item));
+            hash = Mix64(unchecked(hash * 0x100000001B3UL ^ HashJsonNode(item)));
         return hash;
+    }
+
+    private static ulong HashJsonValue(JsonValue val)
+    {
+        if (val.TryGetValue<string>(out var s))
+            return Mix64((ulong)StringComparer.Ordinal.GetHashCode(s)) ^ 0x1111111111111111UL;
+        if (val.TryGetValue<bool>(out var b))
+            return b ? 0x2222222222222222UL : 0x3333333333333333UL;
+        if (val.TryGetValue<int>(out var i))
+            return HashDecimal(i);
+        if (val.TryGetValue<long>(out var l))
+            return HashDecimal(l);
+        if (val.TryGetValue<decimal>(out var dec))
+            return HashDecimal(dec);
+        if (val.TryGetValue<double>(out var d))
+            return HashDouble(d);
+        if (val.TryGetValue<JsonElement>(out var el))
+            return HashJsonElement(el, val);
+        return Mix64((ulong)StringComparer.Ordinal.GetHashCode(val.ToJsonString()));
+    }
+
+    private static ulong HashJsonElement(JsonElement el, JsonValue fallback) => el.ValueKind switch
+    {
+        JsonValueKind.String => Mix64((ulong)StringComparer.Ordinal.GetHashCode(el.GetString() ?? "")) ^ 0x1111111111111111UL,
+        JsonValueKind.True => 0x2222222222222222UL,
+        JsonValueKind.False => 0x3333333333333333UL,
+        JsonValueKind.Null => 0x517CC1B727220A95UL,
+        JsonValueKind.Number => el.TryGetDecimal(out var ed)
+            ? HashDecimal(ed)
+            : el.TryGetDouble(out var d) ? HashDouble(d) : Mix64((ulong)StringComparer.Ordinal.GetHashCode(el.GetRawText())),
+        _ => Mix64((ulong)StringComparer.Ordinal.GetHashCode(fallback.ToJsonString())),
+    };
+
+    private static ulong HashDouble(double d)
+        => !double.IsNaN(d) && !double.IsInfinity(d) && d == Math.Truncate(d) && d is >= -7.9e28 and <= 7.9e28
+            ? HashDecimal((decimal)d)
+            : Mix64((ulong)BitConverter.DoubleToInt64Bits(d == 0.0 ? 0.0 : d)) ^ 0x4444444444444444UL;
+
+    private static ulong HashDecimal(decimal value) => Mix64((ulong)(value == 0m ? 0m : value).GetHashCode()) ^ 0x4444444444444444UL;
+
+    private static ulong Mix64(ulong z)
+    {
+        z = unchecked((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL);
+        z = unchecked((z ^ (z >> 27)) * 0x94D049BB133111EBUL);
+        return z ^ (z >> 31);
     }
 }
 
@@ -51,7 +102,7 @@ public sealed record ToolHistoryUpdate(
     IReadOnlyList<ToolSchema> Additions,
     IReadOnlyList<string> Removals)
 {
-    public IReadOnlyList<string> Removals { get; init; } = Removals ?? [];
+    public IReadOnlyList<string> Removals { get; init => field = value ?? []; } = Removals ?? [];
 }
 
 public sealed record ToolHistory(
@@ -82,7 +133,22 @@ public sealed record LlmCallConfig(
         return Stop.SequenceEqual(other.Stop);
     }
 
-    public override int GetHashCode() => HashCode.Combine(Provider, Model, ReasoningEffort, Temperature, MaxTokens);
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(Provider);
+        hash.Add(Model);
+        hash.Add(ReasoningEffort);
+        hash.Add(Temperature);
+        hash.Add(MaxTokens);
+        if (Stop is not null)
+        {
+            hash.Add(Stop.Count);
+            foreach (var stop in Stop)
+                hash.Add(stop);
+        }
+        return hash.ToHashCode();
+    }
 }
 
 public class GenerateOptions

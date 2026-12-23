@@ -346,6 +346,7 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         }
         finally
         {
+            _metaCache.Remove(id);
             Deleted?.Invoke(id);
         }
     }
@@ -370,12 +371,18 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         List<JsonlSessionHandle> handles;
         lock (_trackerGate) handles = [.. _openHandles];
         var errors = new List<Exception>();
-        foreach (var handle in handles)
+        try
         {
-            try { handle.Close(); }
-            catch (Exception error) { errors.Add(error); }
+            foreach (var handle in handles)
+            {
+                try { handle.Close(); }
+                catch (Exception error) { errors.Add(error); }
+            }
         }
-        _metaCache.Clear();
+        finally
+        {
+            _metaCache.Clear();
+        }
         if (errors.Count > 0) throw new AggregateException($"{BackendName} dispose failed", errors);
     }
 
@@ -1626,6 +1633,7 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     /** 日志变短(回退/修复)时作废派生缓存: 旧快照描述的是更长的日志。 */
     public void DropSurfaceFold(SessionId id)
     {
+        _metaCache.Remove(id);
         if (FindLog(id) is { } path)
             File.Delete(SessionLogFile.SurfaceFoldPath(path));
     }
@@ -1678,6 +1686,8 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
             _writers.Remove(handle.Id);
             if (!materialized) _pending.Remove(handle.Id);
         }
+        if (handle.Access == SessionAccess.Write)
+            _metaCache.Remove(handle.Id);
     }
 
     private StoredLog RequireStoredLog(SessionId id)

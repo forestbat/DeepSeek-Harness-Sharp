@@ -66,33 +66,30 @@ internal static class SurfaceFoldCodec
         return JsonSerializer.SerializeToUtf8Bytes(meta, DshCoreJsonContext.Default.SurfaceFoldMeta);
     }
 
-    /** Bounded per-SessionId meta cache keyed by structural content hash so interleaved sessions hit cleanly and mutable schema edits invalidate immediately. */
+    /** Per-session meta cache keyed by SessionId with exact structural comparison over cloned schema snapshots. */
     internal sealed class MetaCache
     {
-        private const int MaxSessions = 8;
         private readonly Lock _gate = new();
-        private readonly Dictionary<SessionId, (ulong Digest, long? LastSeq, byte[] Bytes)> _entries = [];
+        private readonly Dictionary<SessionId, (SurfaceFoldMeta Snapshot, byte[] Bytes)> _entries = [];
 
         public byte[] Encode(SessionId id, SurfaceFoldSnapshot fold)
         {
-            var digest = ComputeDigest(fold);
             lock (_gate)
             {
-                if (_entries.TryGetValue(id, out var cached)
-                    && cached.Digest == digest
-                    && cached.LastSeq == fold.ToolHistoryLastSeq)
-                {
+                if (_entries.TryGetValue(id, out var cached) && MetaMatches(cached.Snapshot, fold))
                     return cached.Bytes;
-                }
             }
-            var encoded = EncodeMeta(fold);
+            var snapshot = new SurfaceFoldMeta(CloneHeader(fold.RequestHeader), fold.RequestContext, CloneHistory(fold.ToolHistory), fold.ToolHistoryLastSeq);
+            var encoded = JsonSerializer.SerializeToUtf8Bytes(snapshot, DshCoreJsonContext.Default.SurfaceFoldMeta);
             lock (_gate)
-            {
-                if (_entries.Count >= MaxSessions && !_entries.ContainsKey(id))
-                    _entries.Clear();
-                _entries[id] = (digest, fold.ToolHistoryLastSeq, encoded);
-            }
+                _entries[id] = (snapshot, encoded);
             return encoded;
+        }
+
+        public void Remove(SessionId id)
+        {
+            lock (_gate)
+                _entries.Remove(id);
         }
 
         public void Clear()
@@ -101,33 +98,73 @@ internal static class SurfaceFoldCodec
                 _entries.Clear();
         }
 
-        private static ulong ComputeDigest(SurfaceFoldSnapshot fold)
+        private static bool MetaMatches(SurfaceFoldMeta cached, SurfaceFoldSnapshot fold)
+            => cached.ToolHistoryLastSeq == fold.ToolHistoryLastSeq
+                && Equals(cached.RequestContext, fold.RequestContext)
+                && HeaderMatches(cached.RequestHeader, fold.RequestHeader)
+                && HistoryMatches(cached.ToolHistory, fold.ToolHistory);
+
+        private static bool HeaderMatches(EpochHeader? a, EpochHeader? b)
         {
-            var hash = (ulong)HashCode.Combine(
-                fold.RequestHeader?.Config,
-                fold.RequestHeader?.AdapterDefaults,
-                fold.RequestContext);
-            if (fold.RequestHeader?.Tools is { } tools)
+            if (a is null || b is null)
+                return a is null && b is null;
+            return a.Config.Equals(b.Config)
+                && Equals(a.AdapterDefaults, b.AdapterDefaults)
+                && ToolListsMatch(a.Tools, b.Tools);
+        }
+
+        private static bool HistoryMatches(ToolHistory? a, ToolHistory? b)
+        {
+            if (a is null || b is null)
+                return a is null && b is null;
+            if (!ToolListsMatch(a.Tools, b.Tools) || a.Updates.Count != b.Updates.Count)
+                return false;
+            for (var i = 0; i < a.Updates.Count; i++)
             {
-                for (var i = 0; i < tools.Count; i++)
-                    hash = unchecked(hash * 0x100000001B3UL ^ tools[i].StructuralHash());
-            }
-            if (fold.ToolHistory is { } history)
-            {
-                for (var i = 0; i < history.Tools.Count; i++)
-                    hash = unchecked(hash * 0x100000001B3UL ^ history.Tools[i].StructuralHash());
-                for (var i = 0; i < history.Updates.Count; i++)
+                var ua = a.Updates[i];
+                var ub = b.Updates[i];
+                if (ua.MessageId != ub.MessageId
+                    || !ToolListsMatch(ua.Additions, ub.Additions)
+                    || !ua.Removals.SequenceEqual(ub.Removals))
                 {
-                    var u = history.Updates[i];
-                    hash = unchecked(hash * 0x100000001B3UL ^ (ulong)StringComparer.Ordinal.GetHashCode(u.MessageId.Value));
-                    for (var j = 0; j < u.Additions.Count; j++)
-                        hash = unchecked(hash * 0x100000001B3UL ^ u.Additions[j].StructuralHash());
-                    for (var j = 0; j < u.Removals.Count; j++)
-                        hash = unchecked(hash * 0x100000001B3UL ^ (ulong)StringComparer.Ordinal.GetHashCode(u.Removals[j]));
+                    return false;
                 }
             }
-            return hash;
+            return true;
         }
+
+        private static bool ToolListsMatch(IReadOnlyList<ToolSchema>? a, IReadOnlyList<ToolSchema>? b)
+        {
+            if (a is null || b is null)
+                return a is null && b is null;
+            if (a.Count != b.Count)
+                return false;
+            for (var i = 0; i < a.Count; i++)
+            {
+                if (!ToolSchema.StructurallyEquals(a[i], b[i]))
+                    return false;
+            }
+            return true;
+        }
+
+        private static EpochHeader? CloneHeader(EpochHeader? header)
+            => header is null
+                ? null
+                : header with
+                {
+                    Config = header.Config.Stop is { } stop ? header.Config with { Stop = [.. stop] } : header.Config,
+                    Tools = CloneTools(header.Tools),
+                };
+
+        private static ToolHistory? CloneHistory(ToolHistory? history)
+            => history is null
+                ? null
+                : new ToolHistory(
+                    CloneTools(history.Tools) ?? [],
+                    [.. history.Updates.Select(u => u with { Additions = CloneTools(u.Additions) ?? [] })]);
+
+        private static IReadOnlyList<ToolSchema>? CloneTools(IReadOnlyList<ToolSchema>? tools)
+            => tools is null ? null : [.. tools.Select(t => t with { Parameters = (System.Text.Json.Nodes.JsonObject)t.Parameters.DeepClone() })];
     }
 
     public static SurfaceFoldMeta? DecodeMeta(byte[] payload)

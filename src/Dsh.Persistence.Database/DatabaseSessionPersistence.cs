@@ -440,6 +440,7 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
         }
         finally
         {
+            _metaCache.Remove(id);
             Deleted?.Invoke(id);
         }
     }
@@ -874,8 +875,11 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
     }
 
     public void DropSurfaceFold(SessionId id)
-        => Store.Admin(connection => connection.Execute(
+    {
+        _metaCache.Remove(id);
+        Store.Admin(connection => connection.Execute(
             "DELETE FROM surface_fold WHERE session_id = ?1", statement => statement.BindText(1, id.Value)));
+    }
 
     /** 备份与整库搬运: `VACUUM INTO` 出一份可独立打开的副本(MVCC 下直接可用)。 */
     public void Backup(string target) => Store.Backup(target);
@@ -931,8 +935,14 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
             store = _store;
             _store = null;
         }
-        store?.Dispose();
-        _metaCache.Clear();
+        try
+        {
+            store?.Dispose();
+        }
+        finally
+        {
+            _metaCache.Clear();
+        }
         if (errors is not null)
             throw new AggregateException("session database dispose failed", errors);
     }
@@ -946,12 +956,18 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
 
     internal void ReleaseHandle(DatabaseSessionHandle handle)
     {
+        var wasWriter = false;
         lock (_gate)
         {
             _handles.Remove(handle);
             if (_writers.TryGetValue(handle.Id, out var writer) && ReferenceEquals(writer, handle))
+            {
                 _writers.Remove(handle.Id);
+                wasWriter = true;
+            }
         }
+        if (wasWriter)
+            _metaCache.Remove(handle.Id);
     }
 
     /**

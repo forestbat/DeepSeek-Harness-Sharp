@@ -970,7 +970,8 @@ public sealed class Session
                             contiguous = false;
                         stored[index] = ev;
                     }
-                    if (!contiguous || baseSeq > seq || stored[^1].Seq < seq)
+                    // Paging readers may skip a damaged prefix and start contiguously after seq for Get, whereas ReadBlock requires full coverage from seq.
+                    if (!contiguous || stored[^1].Seq < seq || (!cacheUnavailable && baseSeq > seq))
                     {
                         block = new Block(seq, null);
                         failed = true;

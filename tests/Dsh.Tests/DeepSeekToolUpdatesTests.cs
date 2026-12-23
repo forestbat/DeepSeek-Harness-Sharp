@@ -125,11 +125,13 @@ public sealed class DeepSeekToolUpdatesTests
         var rebased = ToolUpdates.RebaseAdditionOnly(new ToolHistory([toolA], []));
         Assert.Null(Assert.Single(rebased.Tools).DeferLoading);
 
-        // Null or omitted removals in raw JSON normalize cleanly to empty arrays without NRE.
+        // Null, omitted, or `with { Removals = null! }` removals normalize cleanly to empty arrays without NRE.
         var nullRemovals = DshJson.Deserialize<ToolHistoryUpdate>("""{"messageId":"m1","additions":[],"removals":null}""")!;
         var omittedRemovals = DshJson.Deserialize<ToolHistoryUpdate>("""{"messageId":"m2","additions":[]}""")!;
+        var withNull = complete.Updates[0] with { Removals = null! };
         Assert.Empty(nullRemovals.Removals);
         Assert.Empty(omittedRemovals.Removals);
+        Assert.Empty(withNull.Removals);
         Assert.Single(ToolUpdates.Project(messages, [toolA], ToolUpdateModes.InHistory, new ToolHistory([toolA], [omittedRemovals])).Messages);
     }
 
@@ -266,6 +268,52 @@ public sealed class DeepSeekToolUpdatesTests
                 writer.SaveSurfaceFold(id, source.FoldSnapshot()!);
             }
 
+            // SurfaceFoldCodec.MetaCache distinguishes Stop changes, swapped parameter values, null vs [], and >8 sessions cleanly.
+            var metaCache = new SurfaceFoldCodec.MetaCache();
+            var stopA = new LlmCallConfig("p", "m", Stop: ["s1"]);
+            var stopB = new LlmCallConfig("p", "m", Stop: ["s2"]);
+            Assert.NotEqual(stopA.GetHashCode(), stopB.GetHashCode());
+
+            var swapParams = new JsonObject { ["a"] = 1, ["b"] = 2 };
+            var toolSwap = new ToolSchema("alpha", "d", swapParams);
+            var hOrdered = new ToolSchema("alpha", "d", new JsonObject { ["b"] = 2, ["a"] = 1 }).StructuralHash();
+            Assert.Equal(toolSwap.StructuralHash(), hOrdered);
+            Assert.Equal(
+                new ToolSchema("n", "d", new JsonObject { ["x"] = 1 }).StructuralHash(),
+                new ToolSchema("n", "d", JsonNode.Parse("""{"x":1.0}""")!.AsObject()).StructuralHash());
+            var foldNumEquiv = Session.Create(SessionId.Create("tool-hash-num-equiv"));
+            foldNumEquiv.Append(HeaderPayload([new ToolSchema("n", "d", new JsonObject { ["x"] = 1 })], RequestHeaderReasons.Initial));
+            foldNumEquiv.Append(HeaderPayload([new ToolSchema("n", "d", JsonNode.Parse("""{"x":1.0}""")!.AsObject())]));
+            Assert.Empty(foldNumEquiv.ToolHistory().Updates);
+
+            var sid = SessionId.Create("meta-precision");
+            var snapBase = new SurfaceFoldSnapshot([0L], 1, 1, 0, new EpochHeader(stopA, Tools: [toolSwap]), null, null, null);
+            var bytesBase = metaCache.Encode(sid, snapBase);
+            Assert.Same(bytesBase, metaCache.Encode(sid, snapBase));
+
+            swapParams["a"] = 2;
+            swapParams["b"] = 1;
+            Assert.NotEqual(toolSwap.StructuralHash(), hOrdered);
+            var bytesSwapped = metaCache.Encode(sid, snapBase);
+            Assert.NotSame(bytesBase, bytesSwapped);
+            Assert.Equal(2, SurfaceFoldCodec.DecodeMeta(bytesSwapped)!.RequestHeader!.Tools![0].Parameters["a"]!.GetValue<int>());
+
+            var bytesStopB = metaCache.Encode(sid, snapBase with { RequestHeader = new EpochHeader(stopB, Tools: [toolSwap]) });
+            Assert.NotSame(bytesSwapped, bytesStopB);
+            Assert.Equal(["s2"], SurfaceFoldCodec.DecodeMeta(bytesStopB)!.RequestHeader!.Config.Stop);
+
+            var snapNullTools = snapBase with { RequestHeader = new EpochHeader(stopA, Tools: null) };
+            var snapEmptyTools = snapBase with { RequestHeader = new EpochHeader(stopA, Tools: []) };
+            Assert.NotSame(metaCache.Encode(sid, snapNullTools), metaCache.Encode(sid, snapEmptyTools));
+            var snapEmptyHistory = snapNullTools with { ToolHistory = new([], []) };
+            var bytesNullTools2 = metaCache.Encode(sid, snapNullTools);
+            var bytesEmptyHistory = metaCache.Encode(sid, snapEmptyHistory);
+            Assert.NotSame(bytesNullTools2, bytesEmptyHistory);
+
+            for (var extra = 0; extra < 10; extra++)
+                metaCache.Encode(SessionId.Create($"extra-session-{extra}"), snapEmptyTools);
+            Assert.Same(bytesEmptyHistory, metaCache.Encode(sid, snapEmptyHistory));
+
             var (reader, rOwned) = CreatePersistence(root, useDatabase, write: false);
             using var _ = rOwned;
             using var readHandle = reader.Open(id, SessionAccess.Read);
@@ -353,11 +401,13 @@ public sealed class DeepSeekToolUpdatesTests
             Assert.Equal("beta", Assert.Single(Assert.Single(recovered.Updates).Additions).Name);
         }
 
-        // BlockCache.Get must not cache or return non-contiguous [u0, u2] entries as seq=1.
+        // BlockCache.Get must reject non-contiguous [u0, u2] entries while preserving alignment for contiguous skipped-prefix pages.
         var u0 = new SessionEvent { Seq = 0, Time = 1, Type = SessionEventTypes.UserMessage, Data = new UserMessagePayload(MessageFactory.CreateUserText("u0")) };
         var u2 = new SessionEvent { Seq = 2, Time = 3, Type = SessionEventTypes.UserMessage, Data = new UserMessagePayload(MessageFactory.CreateUserText("u2")) };
-        var gappedSurface = Session.FromWindow(id, new SessionWindow(3, 3, [], _ => [u0, u2]), header, 0, null, sealSeed: false);
-        Assert.Empty(gappedSurface.DeriveMessages());
+        var gappedSurface = Session.FromWindow(id, new SessionWindow(3, 3, [], seq => seq == 0 ? [u0, u2] : [u2]), header, 0, null, sealSeed: false);
+        Assert.Null(gappedSurface.EventAt(0));
+        Assert.Null(gappedSurface.EventAt(1));
+        Assert.Equal(2, gappedSurface.EventAt(2)!.Seq);
     }
 
     [Fact]
