@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Dsh.Boot;
 using Dsh.Plugins;
 
@@ -9,8 +10,13 @@ namespace Dsh.Gui.Services;
  */
 public sealed class GuiSettings(HarnessHome home)
 {
+    private static readonly ConcurrentDictionary<string, long> SaveGenerations = new(
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
     private readonly Lock _cacheGate = new();
+    private readonly string _settingsKey = Path.GetFullPath(home.SettingsFile);
     private GuiSettingsSnapshot? _cached;
+    private long _cachedGeneration = -1;
 
     public const string Package = "@deepseek-ai/dsh-gui";
 
@@ -38,26 +44,44 @@ public sealed class GuiSettings(HarnessHome home)
 
     public GuiSettingsSnapshot Load()
     {
+        var generation = CurrentGeneration();
         lock (_cacheGate)
-            return _cached ??= GuiSettingsSnapshot.From(Parameters());
+        {
+            if (_cached is not null && _cachedGeneration == generation)
+                return _cached;
+            _cached = GuiSettingsSnapshot.From(Parameters());
+            _cachedGeneration = CurrentGeneration();
+            return _cached;
+        }
     }
 
     public void InvalidateCache()
     {
         lock (_cacheGate)
+        {
             _cached = null;
+            _cachedGeneration = -1;
+        }
     }
 
     public void Save(GuiSettingsSnapshot snapshot)
     {
+        var parameters = snapshot.ToParameters();
         var settings = HarnessSettings.Load(home);
         var existing = settings.Plugins.GetValueOrDefault(Package);
-        settings.Plugins[Package] = (existing ?? new PluginSetting()) with { Parameters = snapshot.ToParameters() };
+        settings.Plugins[Package] = (existing ?? new PluginSetting()) with { Parameters = parameters };
         settings.SavePlugins(home);
+        var normalized = GuiSettingsSnapshot.From(parameters);
+        var nextGeneration = SaveGenerations.AddOrUpdate(_settingsKey, 1, static (_, value) => value + 1);
         lock (_cacheGate)
-            _cached = snapshot;
+        {
+            _cached = normalized;
+            _cachedGeneration = nextGeneration;
+        }
         Changed?.Invoke();
     }
+
+    private long CurrentGeneration() => SaveGenerations.GetValueOrDefault(_settingsKey, 0);
 
     private Dictionary<string, object?> Parameters()
         => HarnessSettings.Load(home).Plugins.GetValueOrDefault(Package)?.Parameters ?? [];

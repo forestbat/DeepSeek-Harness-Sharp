@@ -138,4 +138,19 @@ public sealed class GuiSettingsTests : IDisposable
         settings.Save(settings.Load() with { DefaultWorkspace = null });
         Assert.Null(settings.Load().DefaultWorkspace);
     }
+
+    [Fact]
+    public void SeparateInstances_ShareNormalizedSavesAcrossSameHome()
+    {
+        var reader = new GuiSettings(new HarnessHome(_home));
+        var writer = new GuiSettings(new HarnessHome(_home));
+        Assert.Equal(GuiSettings.ThemeDark, reader.Load().Theme);
+
+        writer.Save(writer.Load() with { Theme = GuiSettings.ThemeLight, FontSize = 40, RecentSessionCount = 0 });
+
+        var reloaded = reader.Load();
+        Assert.Equal(GuiSettings.ThemeLight, reloaded.Theme);
+        Assert.Equal(GuiSettings.MaxFontSize, reloaded.FontSize);
+        Assert.Equal(1, reloaded.RecentSessionCount);
+    }
 }

@@ -20,11 +20,12 @@ public sealed class SessionCatalog(FleetWorkspace fleet)
     public IReadOnlyList<SessionNodeViewModel> Load(
         string machine = MachineSpec.LocalName,
         Func<SessionId, bool>? isFocused = null,
-        IReadOnlyDictionary<SessionId, SessionNodeViewModel>? existing = null)
+        IReadOnlyDictionary<SessionId, SessionNodeViewModel>? existing = null,
+        Func<RemoteSessionSummary, RemoteSessionSummary>? adjustSummary = null)
         => [.. (fleet.Find(machine)?.Sessions ?? [])
             .Where(session => session.Kind == HostSessionKinds.Harness)
             .Select(session => CreateOrUpdate(
-                session,
+                adjustSummary is not null ? adjustSummary(session) : session,
                 machine == MachineSpec.LocalName,
                 isFocused?.Invoke(SessionId.Create(session.SessionId)) == true,
                 existing))

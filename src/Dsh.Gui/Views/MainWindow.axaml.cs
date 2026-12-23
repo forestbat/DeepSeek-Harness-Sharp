@@ -46,9 +46,9 @@ public sealed partial class MainWindow : Window
 
     public MainWindow(HarnessApp app, HostChatSession chat) : this()
     {
-        _guiSettings = new GuiSettings(app.Home);
-        _closeAction = ClosePolicy.Effective(ClosePolicy.Parse(_guiSettings.Load().CloseAction));
         ViewModel = new MainViewModel(app, chat);
+        _guiSettings = ViewModel.Gui;
+        _closeAction = ClosePolicy.Effective(ClosePolicy.Parse(_guiSettings.Load().CloseAction));
         DataContext = ViewModel;
         ConnectWorkspace(ViewModel.Workspace);
         ViewModel.Workbench.AttachWindow(this);

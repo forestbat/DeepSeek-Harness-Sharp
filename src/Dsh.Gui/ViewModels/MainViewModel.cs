@@ -123,12 +123,14 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private readonly Dictionary<string, (string Machine, string SessionId)> _pendingDialogSessions = new(StringComparer.Ordinal);
     private readonly HashSet<string> _submittedDecisionRequestIds = new(StringComparer.Ordinal);
     private readonly Dictionary<(string Machine, string SessionId), int> _lastAutoAckedTurn = [];
+    private readonly Dictionary<string, RemoteSessionSummary> _pendingLocalReadStates = new(StringComparer.Ordinal);
     private readonly Dictionary<SessionId, SessionNodeViewModel> _sessionNodes = [];
     private readonly Dictionary<string, WorkspaceGroupViewModel> _workspaceGroups = new(StringComparer.Ordinal);
     private readonly Dictionary<string, WorkspaceNodeViewModel> _fileTreeNodes = new(StringComparer.OrdinalIgnoreCase);
     private IReadOnlyList<string> _recentWorkspacePaths = [];
     private SessionNodeViewModel? _previousSelected;
     private CancellationTokenSource? _focusAckCancellation;
+    private Task _focusAckTask = Task.CompletedTask;
     private (string Machine, string SessionId, int? Turn, bool? ManualUnread)? _focusAckInFlight;
     private (string Machine, string SessionId)? _lastFocusedTarget;
 
@@ -604,7 +606,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private void RefreshSessions()
     {
         // 目录只取一次: 过滤后用于侧栏分组, 全量用于最近工作区。
-        var catalog = _catalog.Load(isFocused: IsLocalSessionFocused, existing: _sessionNodes);
+        var catalog = _catalog.Load(isFocused: IsLocalSessionFocused, existing: _sessionNodes, adjustSummary: ResolveLocalSummary);
         SyncSessionNodeCache(catalog);
         var nodes = FilteredCatalog(catalog);
         CollectionSync.Sync(Workspaces, GroupByWorkspace(nodes));
@@ -623,7 +625,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             foreach (var node in catalog)
                 present.Add(node.SessionId);
             foreach (var stale in _sessionNodes.Keys.Where(id => !present.Contains(id)).ToList())
+            {
                 _sessionNodes.Remove(stale);
+                _pendingLocalReadStates.Remove(stale.Value);
+            }
         }
         foreach (var node in catalog)
             _sessionNodes[node.SessionId] = node;
@@ -1133,6 +1138,13 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     {
         if (node is null)
             return;
+        if (_focusAckInFlight is { } pending
+            && string.Equals(pending.Machine, MachineSpec.LocalName, StringComparison.Ordinal)
+            && string.Equals(pending.SessionId, node.SessionId.Value, StringComparison.Ordinal))
+        {
+            Interlocked.Exchange(ref _focusAckCancellation, null)?.Cancel();
+            await _focusAckTask;
+        }
         try
         {
             var session = new SessionRef(
@@ -1157,10 +1169,33 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     private void ApplyNodeReadState(SessionNodeViewModel node, RemoteSessionSummary summary)
     {
+        _pendingLocalReadStates[summary.SessionId] = summary;
         var focused = IsSessionFocused(MachineSpec.LocalName, summary.SessionId);
         node.ApplyUnread(summary, focused);
         if (!summary.ManualUnread && summary.ReadTurn >= summary.CompletedTurn)
             _lastAutoAckedTurn[(MachineSpec.LocalName, summary.SessionId)] = summary.CompletedTurn;
+    }
+
+    private RemoteSessionSummary ResolveLocalSummary(RemoteSessionSummary incoming)
+    {
+        if (!_pendingLocalReadStates.TryGetValue(incoming.SessionId, out var pending))
+            return incoming;
+        if (incoming.ManualUnread == pending.ManualUnread
+            && incoming.ReadTurn >= pending.ReadTurn
+            && incoming.CompletedTurn >= pending.CompletedTurn)
+        {
+            _pendingLocalReadStates.Remove(incoming.SessionId);
+            return incoming;
+        }
+        return incoming with
+        {
+            CompletedTurn = Math.Max(incoming.CompletedTurn, pending.CompletedTurn),
+            LastCompletionFailed = incoming.CompletedTurn > pending.CompletedTurn
+                ? incoming.LastCompletionFailed
+                : pending.LastCompletionFailed,
+            ReadTurn = Math.Max(incoming.ReadTurn, pending.ReadTurn),
+            ManualUnread = pending.ManualUnread,
+        };
     }
 
     private void OnDashboardSessionReadStateChanged(SessionCardViewModel card)
@@ -1220,7 +1255,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         var summary = _chat.Fleet.Find(MachineSpec.LocalName)?.Sessions
             .FirstOrDefault(item => string.Equals(item.SessionId, pair.SessionId, StringComparison.Ordinal));
         if (summary is not null)
-            node.ApplyUnread(summary, IsLocalSessionFocused(node.SessionId));
+            node.ApplyUnread(ResolveLocalSummary(summary), IsLocalSessionFocused(node.SessionId));
     }
 
     private void AutoAcknowledgeFocusedOnFleetChange()
@@ -1234,6 +1269,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             .FirstOrDefault(item => string.Equals(item.SessionId, target.SessionId, StringComparison.Ordinal));
         if (summary is null)
             return;
+        if (string.Equals(target.Machine, MachineSpec.LocalName, StringComparison.Ordinal))
+            summary = ResolveLocalSummary(summary);
         if (!clearManualUnread && (summary.ManualUnread || summary.CompletedTurn <= summary.ReadTurn))
             return;
         if (clearManualUnread && !summary.ManualUnread && summary.CompletedTurn <= summary.ReadTurn)
@@ -1246,7 +1283,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         var request = (target.Machine, target.SessionId, acknowledgeTurn, manualUnread);
         if (Equals(_focusAckInFlight, request))
             return;
-        _ = AcknowledgeFocusAsync(target.Machine, target.SessionId, acknowledgeTurn, manualUnread, request);
+        _focusAckTask = AcknowledgeFocusAsync(target.Machine, target.SessionId, acknowledgeTurn, manualUnread, request);
     }
 
     private async Task AcknowledgeFocusAsync(
@@ -1262,7 +1299,6 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         var cancellation = new CancellationTokenSource();
         var previous = Interlocked.Exchange(ref _focusAckCancellation, cancellation);
         previous?.Cancel();
-        previous?.Dispose();
         _focusAckInFlight = request;
         try
         {
@@ -2395,7 +2431,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _openProbe.MarkViewport();
         UpdateCurrentWorkspace();
         SwapComposerDraft(_shownSession, _chat.Id.Value);
+        var switchedSession = !string.Equals(_shownSession, _chat.Id.Value, StringComparison.Ordinal);
         _shownSession = _chat.Id.Value;
+        if (switchedSession && Page == AppPage.Chat)
+            HandleFocusChanged(clearManualUnread: true);
         _ = _editorClientBinding.UpdateAsync(_chat.Fleet.Find(_chat.Machine), _chat.Id.Value, _chat.Header.Cwd ?? Home.Root);
         _renderedSeq = 0;
         _renderedAny = false;
@@ -2470,7 +2509,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             _ = SaveProjectionAsync();
         ReportOpenCost(phase);
         if (Page == AppPage.Chat)
-            HandleFocusChanged(clearManualUnread: true);
+            HandleFocusChanged(clearManualUnread: false);
         onReplayed?.Invoke();
     }
 
