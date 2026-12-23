@@ -1,4 +1,5 @@
 using System.Buffers.Text;
+using System.Collections.Concurrent;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -29,10 +30,10 @@ public sealed class PiAiOAuthProviderTests
             ["email"] = "codex@example.com",
         });
 
-        var capturedRequests = new List<(string Url, string Body, Dictionary<string, string> Headers)>();
+        var capturedRequests = new ConcurrentQueue<(string Url, string Body, Dictionary<string, string> Headers)>();
         var handler = new StubHttpHandler(request =>
         {
-            capturedRequests.Add((request.Url, request.Body ?? "", request.Headers));
+            capturedRequests.Enqueue((request.Url, request.Body ?? "", request.Headers));
             if (request.Url.EndsWith("/oauth/token", StringComparison.Ordinal))
             {
                 return StubHttpHandler.Json(HttpStatusCode.OK, new JsonObject
@@ -147,10 +148,10 @@ public sealed class PiAiOAuthProviderTests
         var authFlows = ctx.Get<IAuthFlowService>(IAuthFlowService.ServiceName)!;
         var cancellationToken = TestContext.Current.CancellationToken;
 
-        var requests = new List<(string Url, string Body, Dictionary<string, string> Headers)>();
+        var requests = new ConcurrentQueue<(string Url, string Body, Dictionary<string, string> Headers)>();
         var handler = new StubHttpHandler(request =>
         {
-            requests.Add((request.Url, request.Body ?? "", request.Headers));
+            requests.Enqueue((request.Url, request.Body ?? "", request.Headers));
             if (request.Url.Contains("/v1/oauth/token", StringComparison.Ordinal))
             {
                 return StubHttpHandler.Json(HttpStatusCode.OK, new JsonObject
@@ -547,10 +548,10 @@ public sealed class PiAiOAuthProviderTests
         }
 
         // 2. Copilot multi-protocol adapter routing Claude vs GPT-5 vs Gemini + X-Initiator/Vision headers
-        var routedCalls = new List<(string Url, string XInitiator, bool HasVision)>();
+        var routedCalls = new ConcurrentQueue<(string Url, string XInitiator, bool HasVision)>();
         var copilotHandler = new StubHttpHandler(req =>
         {
-            routedCalls.Add((
+            routedCalls.Enqueue((
                 req.Url,
                 req.Headers.GetValueOrDefault("X-Initiator", ""),
                 req.Headers.ContainsKey("Copilot-Vision-Request")));
