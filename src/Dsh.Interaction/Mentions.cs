@@ -2,6 +2,8 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Dsh.Boot;
 using Dsh.Core;
+using Dsh.Plugins;
+using Dsh.RemoteHost;
 
 namespace Dsh.Interaction;
 
@@ -11,27 +13,25 @@ public sealed record MentionSessionInfo(string Id, string? Title, string? Summar
         => new(snapshot.Header.Id.Value, snapshot.Header.Title, null, snapshot.Header.CreatedAt);
 }
 
-public sealed record MentionPluginInfo(string Package, string? Name, string? Description, bool Enabled, string? SourcePath = null)
+public sealed record MentionPluginInfo(string Package, string? Description, bool Enabled)
 {
-    public static MentionPluginInfo FromMetadata(InstalledPluginMetadata metadata)
-        => new(metadata.Package, metadata.Name, metadata.Description, metadata.Enabled,
-            metadata.ManifestPath ?? metadata.ArtifactPath ?? metadata.InstallDirectory);
-}
+    public static MentionPluginInfo FromSummary(InstalledPluginSummary summary)
+        => new(summary.Package, summary.Description, summary.Enabled);
 
-public enum MentionCandidateKind
-{
-    Session,
-    File,
-    Plugin,
+    public static MentionPluginInfo FromRemote(RemotePluginInfo plugin)
+        => new(plugin.Package, plugin.Description, plugin.Enabled);
+
+    public static IReadOnlyList<MentionPluginInfo> FromSettings(IReadOnlyDictionary<string, PluginSetting> plugins)
+        => [.. plugins
+            .OrderBy(entry => entry.Key, StringComparer.Ordinal)
+            .Select(entry => new MentionPluginInfo(entry.Key, null, entry.Value.Enabled))];
 }
 
 public sealed record MentionCandidate(
-    MentionCandidateKind Kind,
     string Value,
     string Label,
     string Description,
-    string InsertText,
-    bool? Enabled = null);
+    string InsertText);
 
 /**
  * `@` 引用的解析: 会话 id/标题与已安装插件优先, 否则按 cwd 匹配文件系统条目。
@@ -39,29 +39,8 @@ public sealed record MentionCandidate(
  */
 public static partial class MentionResolver
 {
-    public const int MaxReferencedPlugins = PluginMentionCodec.MaxReferencedPlugins;
-
     [GeneratedRegex(@"@([^\s@]+)", RegexOptions.Compiled)]
     private static partial Regex MentionPattern();
-
-    public static string FormatPluginMention(string package, string? name = null)
-        => PluginMentionCodec.FormatMention(package, name);
-
-    public static string FormatPluginMentionToken(string package, string? name = null)
-        => PluginMentionCodec.FormatToken(package, name);
-
-    public static IReadOnlyList<string> ParsePluginMentions(
-        string? text,
-        IReadOnlyCollection<string>? knownPackages = null,
-        int maxCount = MaxReferencedPlugins)
-        => PluginMentionCodec.ParseReferences(text, knownPackages, maxCount);
-
-    public static Task<IReadOnlyList<string>> ResolveCandidatesAsync(
-        string token,
-        string cwd,
-        IReadOnlyList<MentionSessionInfo> sessions,
-        CancellationToken cancellationToken = default)
-        => Task.Run(() => ResolveCandidates(token, cwd, sessions), cancellationToken);
 
     public static Task<IReadOnlyList<MentionCandidate>> ResolveCandidateItemsAsync(
         string token,
@@ -74,13 +53,6 @@ public static partial class MentionResolver
     public static IReadOnlyList<string> ResolveCandidates(string token, string cwd, IReadOnlyList<MentionSessionInfo> sessions)
         => [.. ResolveCandidateItems(token, cwd, sessions).Select(candidate => candidate.Value)];
 
-    public static IReadOnlyList<string> ResolveCandidates(
-        string token,
-        string cwd,
-        IReadOnlyList<MentionSessionInfo> sessions,
-        IReadOnlyList<MentionPluginInfo> plugins)
-        => [.. ResolveCandidateItems(token, cwd, sessions, plugins).Select(candidate => candidate.Value)];
-
     public static IReadOnlyList<MentionCandidate> ResolveCandidateItems(
         string token,
         string cwd,
@@ -88,15 +60,15 @@ public static partial class MentionResolver
         IReadOnlyList<MentionPluginInfo>? plugins = null)
     {
         var fileItems = ResolveFileSystemCandidates(token, cwd)
-            .Select(path => new MentionCandidate(MentionCandidateKind.File, path, $"@{path}", "", path));
+            .Select(path => new MentionCandidate(path, $"@{path}", "", path));
         var pluginItems = ResolvePluginCandidates(token, plugins);
         if (string.IsNullOrEmpty(token))
-            return [.. fileItems, .. pluginItems];
+            return [.. pluginItems, .. fileItems];
         var sessionItems = SessionCandidates(token, sessions)
             .Select(sessionId =>
             {
                 var description = sessions.FirstOrDefault(s => string.Equals(s.Id, sessionId, StringComparison.Ordinal))?.Title ?? "";
-                return new MentionCandidate(MentionCandidateKind.Session, sessionId, $"@{sessionId}", description, sessionId);
+                return new MentionCandidate(sessionId, $"@{sessionId}", description, sessionId);
             });
         return [.. sessionItems, .. pluginItems, .. fileItems];
     }
@@ -124,7 +96,8 @@ public static partial class MentionResolver
         var tokenStart = at + 1;
         if (at > 0 && text[at - 1] == '@' && (at == 1 || char.IsWhiteSpace(text[at - 2])))
             at--;
-        if (PluginMentionCodec.IsInsideCanonicalMention(text, at, caret))
+        var canonical = PluginMentionCodec.CollectCanonicalSpans(text);
+        if (PluginMentionCodec.IsInsideCanonicalSpan(canonical, at, caret))
             return false;
         var tokenEnd = tokenStart;
         while (tokenEnd < text.Length && !char.IsWhiteSpace(text[tokenEnd]) && text[tokenEnd] != '@')
@@ -148,9 +121,10 @@ public static partial class MentionResolver
     {
         if (string.IsNullOrEmpty(text))
             return text;
+        var canonical = PluginMentionCodec.CollectCanonicalSpans(text);
         return MentionPattern().Replace(text, match =>
         {
-            if (PluginMentionCodec.IsInsideCanonicalMention(text, match.Index, match.Index + match.Length))
+            if (PluginMentionCodec.IsInsideCanonicalSpan(canonical, match.Index, match.Index + match.Length))
                 return match.Value;
             var session = FindSession(match.Groups[1].Value, sessions);
             return session is null ? match.Value : FormatSession(session);
@@ -238,26 +212,18 @@ public static partial class MentionResolver
         var slash = plugin.Package.IndexOf('/');
         if (slash >= 0 && plugin.Package[(slash + 1)..].StartsWith(trimmed, StringComparison.OrdinalIgnoreCase))
             return 1;
-        if (!string.IsNullOrWhiteSpace(plugin.Name)
-            && plugin.Name.Trim().StartsWith(trimmed, StringComparison.OrdinalIgnoreCase))
-            return 1;
-        if (trimmed.Length >= 2
-            && (plugin.Package.Contains(trimmed, StringComparison.OrdinalIgnoreCase)
-                || (plugin.Name?.Contains(trimmed, StringComparison.OrdinalIgnoreCase) ?? false)))
+        if (trimmed.Length >= 2 && plugin.Package.Contains(trimmed, StringComparison.OrdinalIgnoreCase))
             return 2;
         return -1;
     }
 
     private static MentionCandidate FormatPluginCandidate(MentionPluginInfo plugin)
     {
-        var displayName = PluginMentionCodec.FormatLabel(plugin.Package, plugin.Name);
+        var displayName = PluginMentionCodec.FormatLabel(plugin.Package);
         var label = displayName.StartsWith('@') ? displayName : $"@{displayName}";
-        var hasDistinctName = !string.IsNullOrWhiteSpace(plugin.Name)
-            && !string.Equals(displayName, plugin.Package, StringComparison.OrdinalIgnoreCase);
-        var stateLabel = FormatPluginStateDescription(plugin.Enabled, plugin.Description);
-        var description = hasDistinctName ? $"{plugin.Package} · {stateLabel}" : stateLabel;
-        var insertText = PluginMentionCodec.FormatToken(plugin.Package, plugin.Name);
-        return new MentionCandidate(MentionCandidateKind.Plugin, plugin.Package, label, description, insertText, plugin.Enabled);
+        var description = FormatPluginStateDescription(plugin.Enabled, plugin.Description);
+        var insertText = PluginMentionCodec.FormatToken(plugin.Package);
+        return new MentionCandidate(plugin.Package, label, description, insertText);
     }
 
     private static string FormatPluginStateDescription(bool enabled, string? rawDescription)

@@ -26,6 +26,8 @@ public sealed class ChatPane : ITuiPane
     private string? _stashedInput;
     private int _stashedCursor;
     private IReadOnlyList<MentionCandidate> _mentionCandidates = [];
+    private IReadOnlyList<string> _mentionItems = [];
+    private IReadOnlyList<string>? _mentionDescriptions;
     /** 会话的上下文占用(最近一次请求提示词 / 模型窗口), 显示在状态行。 */
     private readonly SessionStatistics _stats = new();
 
@@ -134,6 +136,8 @@ public sealed class ChatPane : ITuiPane
 
     /** 命令/mention 浮层画在整帧最后一层(见 ChatWindow.DrawPaneOverlays), 避免被右栏/输入/状态覆盖。 */
     public bool HasOverlay => CommandMenu?.IsActive == true || _mentionActive || Result.IsActive || Timeline.IsActive;
+
+    internal bool HasMentionOverlay => _mentionActive;
 
     /** `/timestamp` 时间线浮层: 一级选消息, 二级选动作。 */
     internal TimelineOverlay Timeline { get; } = new();
@@ -2050,11 +2054,7 @@ public sealed class ChatPane : ITuiPane
         if (_mentionActive)
         {
             _mentionWindow = PopupList.WindowOf(rect, 0, _mentionCandidates.Count, _mentionIndex);
-            var items = _mentionCandidates.Select(candidate => candidate.Label).ToList();
-            var descriptions = _mentionCandidates.Any(candidate => !string.IsNullOrEmpty(candidate.Description))
-                ? _mentionCandidates.Select(candidate => candidate.Description).ToList()
-                : null;
-            PopupList.Draw(grid, rect, $"@ {_mentionCandidates.Count} candidates", [], items, _mentionIndex, descriptions, scrollbar: true);
+            PopupList.Draw(grid, rect, $"@ {_mentionCandidates.Count} candidates", [], _mentionItems, _mentionIndex, _mentionDescriptions, scrollbar: true);
         }
     }
 
@@ -2458,6 +2458,10 @@ public sealed class ChatPane : ITuiPane
                 _mentionEnd = end;
                 _mentionCandidates = MentionResolver.ResolveCandidateItems(
                     text[(start + 1)..end], CurrentCwd(), _window.CurrentSessions(), _window.CurrentPlugins());
+                _mentionItems = [.. _mentionCandidates.Select(candidate => candidate.Label)];
+                _mentionDescriptions = _mentionCandidates.Any(candidate => !string.IsNullOrEmpty(candidate.Description))
+                    ? [.. _mentionCandidates.Select(candidate => candidate.Description)]
+                    : null;
                 _mentionIndex = Math.Clamp(_mentionIndex, 0, Math.Max(0, _mentionCandidates.Count - 1));
             }
             else
@@ -2794,6 +2798,8 @@ public sealed class ChatPane : ITuiPane
     {
         _mentionActive = false;
         _mentionCandidates = [];
+        _mentionItems = [];
+        _mentionDescriptions = null;
         _mentionIndex = 0;
         _mentionStart = 0;
     }

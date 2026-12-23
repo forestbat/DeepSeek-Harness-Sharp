@@ -10,11 +10,11 @@ internal sealed class HarnessRemotePluginsBackend(HarnessApp app, HarnessPluginM
     public Task<IReadOnlyList<RemotePluginInfo>> ListPluginsAsync(CancellationToken cancellationToken)
     {
         var settings = HarnessSettings.Load(app.Home);
-        return Task.FromResult<IReadOnlyList<RemotePluginInfo>>([.. manager.PackageNames.Order(StringComparer.Ordinal).Select(package =>
+        return Task.FromResult<IReadOnlyList<RemotePluginInfo>>([.. manager.PackageNames.Select(package =>
         {
             var setting = settings.Plugins.GetValueOrDefault(package);
             var permissions = setting?.Permissions ?? PluginPermissions.AllAllowed;
-            return new RemotePluginInfo(package, manager.Describe(package), setting?.Enabled ?? true,
+            return new RemotePluginInfo(package, manager.Describe(package, setting), setting?.Enabled ?? true,
                 permissions.Read, permissions.Write, permissions.Network,
                 setting?.Execution switch { PluginExecution.Host => "host", PluginExecution.Sandbox => "sandbox", _ => null });
         })]);

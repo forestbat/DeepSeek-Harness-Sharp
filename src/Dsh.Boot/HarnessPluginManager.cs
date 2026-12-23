@@ -25,9 +25,12 @@ public sealed class HarnessPluginManager : IDisposable
     private readonly Dictionary<string, INativePlugin> _nativePlugins = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, WeakReference?> _leaked = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _mutation = new(1, 1);
-    private readonly Lock _identitiesGate = new();
+    private readonly Lock _stateGate = new();
     private IReadOnlyList<(string Name, string? Version)>? _cachedActivePackageIdentities;
     private long _identitiesStateVersion;
+    private IReadOnlyList<InstalledPluginSummary>? _cachedPluginSummaries;
+    private long _cachedPluginSummariesVersion = -1;
+    private long _pluginStateVersion;
 
     public HarnessPluginManager(
         PluginHost host,
@@ -58,12 +61,30 @@ public sealed class HarnessPluginManager : IDisposable
         ? _loadFailures
         : _loadFailures.Concat(_sandbox.Failures).Distinct().ToArray();
 
-    public IReadOnlyList<string> PackageNames => _host.Catalog.PackageNames
-        .Concat(_installedDirectories.Keys)
-        .Concat(_settings.Plugins.Keys)
-        .Distinct(StringComparer.Ordinal)
-        .OrderBy(name => name, StringComparer.Ordinal)
-        .ToList();
+    /** Monotonic version incremented whenever plugin settings, activations, or catalog registrations change. */
+    public long StateVersion
+    {
+        get
+        {
+            lock (_stateGate)
+                return _pluginStateVersion;
+        }
+    }
+
+    public IReadOnlyList<string> PackageNames
+    {
+        get
+        {
+            var catalog = _host.Catalog.PackageNames;
+            lock (_stateGate)
+                return catalog
+                    .Concat(_installedDirectories.Keys)
+                    .Concat(_settings.Plugins.Keys)
+                    .Distinct(StringComparer.Ordinal)
+                    .OrderBy(name => name, StringComparer.Ordinal)
+                    .ToList();
+        }
+    }
 
     /** Returns cached active plugin package identities (name and optional version) sorted deterministically. */
     public IReadOnlyList<(string Name, string? Version)> ActivePackageIdentities()
@@ -72,7 +93,7 @@ public sealed class HarnessPluginManager : IDisposable
         for (var attempt = 0; attempt < maxCacheAttempts; attempt++)
         {
             long versionBefore;
-            lock (_identitiesGate)
+            lock (_stateGate)
             {
                 if (_cachedActivePackageIdentities is { } cached)
                     return cached;
@@ -81,7 +102,7 @@ public sealed class HarnessPluginManager : IDisposable
 
             var computed = BuildActivePackageIdentities();
 
-            lock (_identitiesGate)
+            lock (_stateGate)
             {
                 if (_cachedActivePackageIdentities is { } cached)
                     return cached;
@@ -117,11 +138,32 @@ public sealed class HarnessPluginManager : IDisposable
 
     private void InvalidatePackageIdentitiesCache()
     {
-        lock (_identitiesGate)
+        lock (_stateGate)
         {
             _identitiesStateVersion++;
             _cachedActivePackageIdentities = null;
+            BumpPluginStateLocked();
         }
+    }
+
+    private void BumpPluginStateLocked()
+    {
+        _pluginStateVersion++;
+        _cachedPluginSummaries = null;
+    }
+
+    private Dictionary<string, bool> CaptureNativeFaultsLocked()
+    {
+        var faults = new Dictionary<string, bool>(StringComparer.Ordinal);
+        foreach (var (package, native) in _nativePlugins)
+            faults[package] = native.State == NativePluginState.Faulted;
+        return faults;
+    }
+
+    private bool IsNativeFaulted(string package)
+    {
+        lock (_stateGate)
+            return _nativePlugins.TryGetValue(package, out var native) && native.State == NativePluginState.Faulted;
     }
 
     private string? ResolvePackageVersion(string package)
@@ -146,35 +188,89 @@ public sealed class HarnessPluginManager : IDisposable
     }
 
     public string Describe(string package)
-        => DescribeState(package, LivePluginSettings().GetValueOrDefault(package));
-
-    /** Returns safe metadata for installed and configured plugins without exposing plugin configuration parameters. */
-    public IReadOnlyList<InstalledPluginMetadata> GetInstalledPlugins()
     {
-        var liveSettings = LivePluginSettings();
-        var packages = _host.Catalog.PackageNames
-            .Concat(_installedDirectories.Keys)
-            .Concat(liveSettings.Keys)
-            .Distinct(StringComparer.Ordinal)
-            .OrderBy(name => name, StringComparer.Ordinal);
-        return [.. packages.Select(package => BuildPluginMetadata(package, liveSettings.GetValueOrDefault(package)))];
+        PluginSetting? setting;
+        bool nativeFaulted;
+        lock (_stateGate)
+        {
+            setting = _settings.Plugins.GetValueOrDefault(package);
+            nativeFaulted = _nativePlugins.TryGetValue(package, out var native) && native.State == NativePluginState.Faulted;
+        }
+        return DescribeState(package, setting, nativeFaulted);
     }
 
-    private IReadOnlyDictionary<string, PluginSetting> LivePluginSettings()
-        => File.Exists(_home.SettingsFile)
-            ? HarnessSettings.Load(_home).Plugins
-            : _settings.Plugins;
+    /** Describes a plugin state using an already-loaded setting snapshot without extra disk reads. */
+    public string Describe(string package, PluginSetting? setting)
+        => DescribeState(package, setting, IsNativeFaulted(package));
 
-    private InstalledPluginMetadata BuildPluginMetadata(string package, PluginSetting? setting)
+    /** Returns cached plugin summaries without scanning install directories or manifest files. */
+    public IReadOnlyList<InstalledPluginSummary> GetPluginSummaries()
+    {
+        const int maxCacheAttempts = 3;
+        for (var attempt = 0; attempt < maxCacheAttempts; attempt++)
+        {
+            long versionBefore;
+            IReadOnlyDictionary<string, PluginSetting> settings;
+            string[] installedKeys;
+            Dictionary<string, bool> nativeFaults;
+            lock (_stateGate)
+            {
+                if (_cachedPluginSummaries is { } cached && _cachedPluginSummariesVersion == _pluginStateVersion)
+                    return cached;
+                versionBefore = _pluginStateVersion;
+                settings = _settings.Plugins;
+                installedKeys = [.. _installedDirectories.Keys];
+                nativeFaults = CaptureNativeFaultsLocked();
+            }
+
+            var computed = BuildPluginSummaries(settings, installedKeys, nativeFaults);
+            lock (_stateGate)
+            {
+                if (_cachedPluginSummaries is { } cached && _cachedPluginSummariesVersion == _pluginStateVersion)
+                    return cached;
+                if (_pluginStateVersion == versionBefore)
+                {
+                    _cachedPluginSummariesVersion = versionBefore;
+                    _cachedPluginSummaries = computed;
+                    return computed;
+                }
+            }
+        }
+        IReadOnlyDictionary<string, PluginSetting> fallbackSettings;
+        string[] fallbackKeys;
+        Dictionary<string, bool> fallbackFaults;
+        lock (_stateGate)
+        {
+            fallbackSettings = _settings.Plugins;
+            fallbackKeys = [.. _installedDirectories.Keys];
+            fallbackFaults = CaptureNativeFaultsLocked();
+        }
+        return BuildPluginSummaries(fallbackSettings, fallbackKeys, fallbackFaults);
+    }
+
+    /** Lazily resolves full non-secret metadata including install and manifest paths for a single known package. */
+    public InstalledPluginMetadata? TryGetPluginMetadata(string package)
     {
         var descriptor = Descriptor(package);
+        PluginSetting? setting;
+        string? artifactPath;
+        string? installDirectory;
+        bool nativeFaulted;
+        bool knownInDictionaries;
+        lock (_stateGate)
+        {
+            setting = _settings.Plugins.GetValueOrDefault(package);
+            artifactPath = _artifactPaths.GetValueOrDefault(package);
+            installDirectory = _installedDirectories.GetValueOrDefault(package);
+            nativeFaulted = _nativePlugins.TryGetValue(package, out var native) && native.State == NativePluginState.Faulted;
+            knownInDictionaries = setting is not null || artifactPath is not null || installDirectory is not null;
+        }
+        if (descriptor is null && !knownInDictionaries && _sandbox?.Form(package) is null)
+            return null;
         var form = descriptor?.Form ?? _sandbox?.Form(package);
-        var artifactPath = _artifactPaths.GetValueOrDefault(package);
-        var installDirectory = _installedDirectories.GetValueOrDefault(package);
-        var status = DescribeState(package, setting);
+        var status = DescribeState(package, setting, nativeFaulted);
         return new InstalledPluginMetadata(
             Package: package,
-            Name: null,
             Description: status,
             Enabled: setting?.Enabled ?? true,
             Status: status,
@@ -185,11 +281,29 @@ public sealed class HarnessPluginManager : IDisposable
             ManifestPath: ResolveManifestPath(artifactPath, installDirectory));
     }
 
-    private string DescribeState(string package, PluginSetting? setting)
+    private IReadOnlyList<InstalledPluginSummary> BuildPluginSummaries(
+        IReadOnlyDictionary<string, PluginSetting> settings,
+        string[] installedKeys,
+        Dictionary<string, bool> nativeFaults)
+    {
+        var packages = _host.Catalog.PackageNames
+            .Concat(installedKeys)
+            .Concat(settings.Keys)
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(name => name, StringComparer.Ordinal);
+        return [.. packages.Select(package =>
+        {
+            var setting = settings.GetValueOrDefault(package);
+            var nativeFaulted = nativeFaults.GetValueOrDefault(package);
+            return new InstalledPluginSummary(package, DescribeState(package, setting, nativeFaulted), setting?.Enabled ?? true);
+        })];
+    }
+
+    private string DescribeState(string package, PluginSetting? setting, bool nativeFaulted)
     {
         if (_sandbox?.IsFaulted(package) == true)
             return "faulted [sandbox] (domain stopped; enable explicitly to recover; failed calls are not replayed)";
-        if (_nativePlugins.TryGetValue(package, out var native) && native.State == NativePluginState.Faulted)
+        if (nativeFaulted)
             return "faulted [native-library] (unloaded on fault; quarantined after repeat)";
         var activation = _composition.Find(package);
         var state = activation?.State switch
@@ -284,7 +398,11 @@ public sealed class HarnessPluginManager : IDisposable
             message = $"{Removed(trimmed, domain.Any(HasLeakedPackage))}; {message}";
         if (domain.Any(HasLeakedPackage))
             return message;
-        _artifactPaths.Remove(trimmed);
+        lock (_stateGate)
+        {
+            _artifactPaths.Remove(trimmed);
+            BumpPluginStateLocked();
+        }
         var uninstall = UninstallInstalled(trimmed);
         return uninstall is null ? message : $"{message}; {uninstall}";
     }
@@ -304,11 +422,16 @@ public sealed class HarnessPluginManager : IDisposable
 
     private string? UninstallInstalled(string package)
     {
-        if (!_installedDirectories.Remove(package, out var directory))
-            return null;
-        // A deployment can contain multiple packages. Removing one must not delete its siblings' files.
-        if (_installedDirectories.Values.Contains(directory, StringComparer.Ordinal))
-            return "installation directory retained for other packages";
+        string? directory;
+        lock (_stateGate)
+        {
+            if (!_installedDirectories.Remove(package, out directory))
+                return null;
+            BumpPluginStateLocked();
+            // A deployment can contain multiple packages. Removing one must not delete its siblings' files.
+            if (_installedDirectories.Values.Contains(directory, StringComparer.Ordinal))
+                return "installation directory retained for other packages";
+        }
         try
         {
             PluginInstall.Uninstall(directory, _pluginsDirectory);
@@ -316,7 +439,11 @@ public sealed class HarnessPluginManager : IDisposable
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
         {
-            _installedDirectories[package] = directory;
+            lock (_stateGate)
+            {
+                _installedDirectories[package] = directory;
+                BumpPluginStateLocked();
+            }
             return $"删除安装目录失败: {directory}: {error.Message}";
         }
     }
@@ -478,8 +605,12 @@ public sealed class HarnessPluginManager : IDisposable
             return $"plugin install failed: {error.Message}";
         }
         var directory = Path.GetDirectoryName(installPath)!;
-        foreach (var package in packages)
-            _installedDirectories[package] = directory;
+        lock (_stateGate)
+        {
+            foreach (var package in packages)
+                _installedDirectories[package] = directory;
+            BumpPluginStateLocked();
+        }
         return await LoadAndActivateArtifactAsync(installPath, signal);
     }
 
@@ -492,8 +623,14 @@ public sealed class HarnessPluginManager : IDisposable
             var loaded = await _sandbox.LoadAsync(installPath, signal);
             Track(loaded.Loaded);
             if (directory is not null)
-                foreach (var package in loaded.Packages)
-                    _installedDirectories[package] = directory;
+            {
+                lock (_stateGate)
+                {
+                    foreach (var package in loaded.Packages)
+                        _installedDirectories[package] = directory;
+                    BumpPluginStateLocked();
+                }
+            }
             if (loaded.Packages.Count == 0)
             {
                 var failures = loaded.Loaded.Skipped.Concat(_sandbox.Failures.Where(skip => skip.File == installPath));
@@ -536,7 +673,12 @@ public sealed class HarnessPluginManager : IDisposable
         var trimmed = package.Trim();
         if (trimmed.Length == 0)
             return "usage: /plugins reload <package> [path]";
-        _settings.Plugins = HarnessSettings.Load(_home).Plugins;
+        var reloadedPlugins = HarnessSettings.Load(_home).Plugins;
+        lock (_stateGate)
+        {
+            _settings.Plugins = reloadedPlugins;
+            BumpPluginStateLocked();
+        }
         var sourcePath = await ValidateReloadSourceAsync(trimmed, artifactPath, signal);
         if (sourcePath.Error is not null)
             return sourcePath.Error;
@@ -622,7 +764,11 @@ public sealed class HarnessPluginManager : IDisposable
             var directory = Path.GetDirectoryName(installed)!;
             if (previousDirectory is not null && !PathsEqual(previousDirectory, directory))
                 UninstallInstalled(package);
-            _installedDirectories[package] = directory;
+            lock (_stateGate)
+            {
+                _installedDirectories[package] = directory;
+                BumpPluginStateLocked();
+            }
             return (installed, null);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
@@ -634,7 +780,12 @@ public sealed class HarnessPluginManager : IDisposable
     private async Task SynchronizeCoreAsync(CancellationToken signal, bool discoverArtifacts)
     {
         var previous = _settings.Plugins;
-        _settings.Plugins = HarnessSettings.Load(_home).Plugins;
+        var latestPlugins = HarnessSettings.Load(_home).Plugins;
+        lock (_stateGate)
+        {
+            _settings.Plugins = latestPlugins;
+            BumpPluginStateLocked();
+        }
         await StopUnavailablePackagesAsync(signal);
         if (!discoverArtifacts || _sandbox is null)
             await LoadKnownArtifactsAsync(previous, signal);
@@ -667,8 +818,12 @@ public sealed class HarnessPluginManager : IDisposable
                 continue;
             await FlushUiAsync(signal).ConfigureAwait(false);
             var weak = ReleaseRegistration(package, reclaim: true, removeRegistration: true);
-            _artifactPaths.Remove(package);
-            _installedDirectories.Remove(package);
+            lock (_stateGate)
+            {
+                _artifactPaths.Remove(package);
+                _installedDirectories.Remove(package);
+                BumpPluginStateLocked();
+            }
             if (weak is not null)
                 await VerifyCollectionAsync(package, weak);
         }
@@ -787,11 +942,15 @@ public sealed class HarnessPluginManager : IDisposable
         if (!load.Succeeded)
             return $"native plugin load failed: {load.Reason}";
         var plugin = load.Plugin!;
-        _nativePlugins[plugin.Package] = plugin;
-        _artifactPaths[plugin.Package] = installPath;
-        var parent = Path.GetDirectoryName(installPath)!;
-        if (IsInstallationDirectory(parent))
-            _installedDirectories[plugin.Package] = parent;
+        lock (_stateGate)
+        {
+            _nativePlugins[plugin.Package] = plugin;
+            _artifactPaths[plugin.Package] = installPath;
+            var parent = Path.GetDirectoryName(installPath)!;
+            if (IsInstallationDirectory(parent))
+                _installedDirectories[plugin.Package] = parent;
+            BumpPluginStateLocked();
+        }
         return await ActivateAsync(plugin.Package);
     }
 
@@ -863,36 +1022,40 @@ public sealed class HarnessPluginManager : IDisposable
 
     private void Track(PluginScanResult loaded)
     {
-        foreach (var entry in loaded.Managed)
+        lock (_stateGate)
         {
-            _loadedContexts[entry.Package] = entry.Context;
-            if (entry.SharedDependencies.Count > 0)
-                _sharedDependencies[entry.Package] = entry.SharedDependencies;
-            if (entry.ArtifactPath is { } artifactPath)
-                _artifactPaths[entry.Package] = artifactPath;
-            if (entry.InstallDirectory is { } directory && IsInstallationDirectory(directory))
-                _installedDirectories[entry.Package] = directory;
-        }
-        foreach (var plugin in loaded.Native)
-        {
-            _nativePlugins[plugin.Package] = plugin;
-            if (plugin is NativePluginLibrary library)
+            foreach (var entry in loaded.Managed)
             {
-                _artifactPaths[plugin.Package] = library.Context.SourcePath;
-                if (Path.GetDirectoryName(library.Context.SourcePath) is { } directory && IsInstallationDirectory(directory))
-                    _installedDirectories[plugin.Package] = directory;
+                _loadedContexts[entry.Package] = entry.Context;
+                if (entry.SharedDependencies.Count > 0)
+                    _sharedDependencies[entry.Package] = entry.SharedDependencies;
+                if (entry.ArtifactPath is { } artifactPath)
+                    _artifactPaths[entry.Package] = artifactPath;
+                if (entry.InstallDirectory is { } directory && IsInstallationDirectory(directory))
+                    _installedDirectories[entry.Package] = directory;
             }
-        }
-        if (_sandbox is not null)
-        {
-            foreach (var package in _host.Catalog.PackageNames)
+            foreach (var plugin in loaded.Native)
             {
-                if (_sandbox.ArtifactPath(package) is not { } path)
-                    continue;
-                _artifactPaths[package] = path;
-                if (Path.GetDirectoryName(path) is { } directory && IsInstallationDirectory(directory))
-                    _installedDirectories[package] = directory;
+                _nativePlugins[plugin.Package] = plugin;
+                if (plugin is NativePluginLibrary library)
+                {
+                    _artifactPaths[plugin.Package] = library.Context.SourcePath;
+                    if (Path.GetDirectoryName(library.Context.SourcePath) is { } directory && IsInstallationDirectory(directory))
+                        _installedDirectories[plugin.Package] = directory;
+                }
             }
+            if (_sandbox is not null)
+            {
+                foreach (var package in _host.Catalog.PackageNames)
+                {
+                    if (_sandbox.ArtifactPath(package) is not { } path)
+                        continue;
+                    _artifactPaths[package] = path;
+                    if (Path.GetDirectoryName(path) is { } directory && IsInstallationDirectory(directory))
+                        _installedDirectories[package] = directory;
+                }
+            }
+            BumpPluginStateLocked();
         }
     }
 
@@ -940,10 +1103,19 @@ public sealed class HarnessPluginManager : IDisposable
                 return weak;
             }
         }
-        if (removeRegistration && _nativePlugins.Remove(package, out var native))
+        INativePlugin? removedNative = null;
+        if (removeRegistration)
+        {
+            lock (_stateGate)
+            {
+                if (_nativePlugins.Remove(package, out removedNative))
+                    BumpPluginStateLocked();
+            }
+        }
+        if (removedNative is not null)
         {
             _host.Catalog.Remove(package);
-            native.Dispose();
+            removedNative.Dispose();
         }
         if (removeRegistration && _sandbox is not null
             && !IsHostRole(package))
@@ -954,10 +1126,14 @@ public sealed class HarnessPluginManager : IDisposable
     private static void Release<T>(ref T? value) where T : class => value = null;
 
     private bool IsKnown(string package)
-        => _composition.Root.Scheduler.Find(package) is not null
-            || _host.Catalog.PackageNames.Contains(package, StringComparer.Ordinal)
-            || _installedDirectories.ContainsKey(package)
-            || _settings.Plugins.ContainsKey(package);
+    {
+        if (_composition.Root.Scheduler.Find(package) is not null
+            || _host.Catalog.PackageNames.Contains(package, StringComparer.Ordinal))
+            return true;
+        lock (_stateGate)
+            return _installedDirectories.ContainsKey(package)
+                || _settings.Plugins.ContainsKey(package);
+    }
 
     private bool IsManaged(string package)
         => Descriptor(package)?.Form == PluginForm.ManagedAssembly;
@@ -1013,14 +1189,24 @@ public sealed class HarnessPluginManager : IDisposable
         SettingsCommit? commit)
     {
         await HarnessSettings.UpdatePluginAsync(_home, package, update, commit);
-        _settings.Plugins = HarnessSettings.Load(_home).Plugins;
+        var updatedPlugins = HarnessSettings.Load(_home).Plugins;
+        lock (_stateGate)
+        {
+            _settings.Plugins = updatedPlugins;
+            BumpPluginStateLocked();
+        }
     }
 
     private async Task PersistAsync(IReadOnlyList<string> packages, Func<PluginSetting?, PluginSetting> update,
         SettingsCommit? commit)
     {
         await HarnessSettings.UpdatePluginsAsync(_home, packages, update, commit);
-        _settings.Plugins = HarnessSettings.Load(_home).Plugins;
+        var updatedPlugins = HarnessSettings.Load(_home).Plugins;
+        lock (_stateGate)
+        {
+            _settings.Plugins = updatedPlugins;
+            BumpPluginStateLocked();
+        }
     }
 
     private static PluginSetting Toggled(PluginSetting? existing, bool enabled)
@@ -1046,14 +1232,20 @@ public sealed class HarnessPluginManager : IDisposable
         }
         _loadedContexts.Clear();
         _sharedDependencies.Clear();
-        foreach (var entry in _nativePlugins)
+        KeyValuePair<string, INativePlugin>[] nativeEntries;
+        lock (_stateGate)
+        {
+            nativeEntries = [.. _nativePlugins];
+            _nativePlugins.Clear();
+            _installedDirectories.Clear();
+            _artifactPaths.Clear();
+            BumpPluginStateLocked();
+        }
+        foreach (var entry in nativeEntries)
         {
             _host.Catalog.Remove(entry.Key);
             entry.Value.Dispose();
         }
-        _nativePlugins.Clear();
-        _installedDirectories.Clear();
-        _artifactPaths.Clear();
         _mutation.Dispose();
     }
 

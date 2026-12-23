@@ -437,7 +437,7 @@ internal abstract class InMemoryWorkspaceHost : IWorkspaceHost
     public IWorkspaceGit Git => throw new NotSupportedException();
     public IWorkspaceNotifications Notifications => throw new NotSupportedException();
     public IWorkspaceSessionEditing SessionEditing => throw new NotSupportedException();
-    public IWorkspacePlugins Plugins => throw new NotSupportedException();
+    public virtual IWorkspacePlugins Plugins => throw new NotSupportedException();
     public IWorkspaceNetwork Network => throw new NotSupportedException();
     public IWorkspaceTerminals Pty => throw new NotSupportedException();
     public virtual IWorkspaceSoftware Software => throw new NotSupportedException();

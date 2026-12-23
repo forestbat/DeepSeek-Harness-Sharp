@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -47,12 +48,19 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private const int ContentSearchDebounceMs = 300;
     private const int ContentSearchLimit = 50;
     private const int MinContentQueryLength = 2;
+    private const long MentionPluginCacheTtlMs = 2000;
 
     private const int MaxToasts = 4;
 
     private readonly Context _ctx;
     private readonly SettingsFacade _settings;
     private readonly SessionCatalog _catalog;
+    private readonly Lock _mentionPluginCacheGate = new();
+    private IReadOnlyList<MentionPluginInfo>? _cachedMentionPlugins;
+    private long _cachedMentionPluginsAt;
+    private long _cachedMentionPluginsVersion = -1;
+    private string? _cachedMentionPluginsMachine;
+    private long _mentionPluginInvalidationEpoch;
     private readonly List<Func<bool>> _unsubscribers = [];
     private readonly List<MessageViewModel> _lastUserMessages = [];
     private IReadOnlyList<string> _skillNames = [];
@@ -168,6 +176,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             async () => (await chat.ClientAsync()).Plugins);
         Preferences.Models.CollectionChanged += (_, _) => RefreshFilteredModels();
         Preferences.ReasoningEfforts.CollectionChanged += (_, _) => HasReasoningEfforts = Preferences.ReasoningEfforts.Count > 0;
+        Preferences.Plugins.CollectionChanged += OnPreferencesPluginsChanged;
         HasReasoningEfforts = Preferences.ReasoningEfforts.Count > 0;
         RefreshFilteredModels();
         Composer.PropertyChanged += OnComposerPropertyChanged;
@@ -1449,6 +1458,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _contentSearch?.Cancel();
         _contentSearch?.Dispose();
         Composer.PropertyChanged -= OnComposerPropertyChanged;
+        Preferences.Plugins.CollectionChanged -= OnPreferencesPluginsChanged;
         _settings.Changed -= OnSettingsChanged;
         Subagents.Changed -= PopulateSubagentCards;
         Subagents.Dispose();
@@ -1637,7 +1647,24 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
-    private void OnSettingsChanged() => Dispatcher.UIThread.Post(RefreshSessions);
+    private void OnSettingsChanged()
+    {
+        InvalidateMentionPluginsCache();
+        Dispatcher.UIThread.Post(RefreshSessions);
+    }
+
+    private void OnPreferencesPluginsChanged(object? sender, NotifyCollectionChangedEventArgs e)
+        => InvalidateMentionPluginsCache();
+
+    internal void InvalidateMentionPluginsCache()
+    {
+        lock (_mentionPluginCacheGate)
+        {
+            _mentionPluginInvalidationEpoch++;
+            _cachedMentionPlugins = null;
+            _cachedMentionPluginsAt = 0;
+        }
+    }
 
     /**
      * 子代理徽标不能只等"宿主会话列表变了": 无头子代理在升档前不进会话列表, 于是它一开跑徽标仍是 0,
@@ -3131,11 +3158,29 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     private async Task<IReadOnlyList<MentionPluginInfo>> CurrentMentionPluginsAsync(CancellationToken cancellationToken)
     {
+        var machine = _chat.Machine;
+        var manager = _ctx.Get<HarnessPluginManager>("pluginManager", strict: false);
+        var managerVersion = machine == MachineSpec.LocalName && manager is not null ? manager.StateVersion : -1L;
+        long epochBefore;
+        lock (_mentionPluginCacheGate)
+        {
+            epochBefore = _mentionPluginInvalidationEpoch;
+            var stale = Environment.TickCount64 - _cachedMentionPluginsAt >= MentionPluginCacheTtlMs;
+            if (_cachedMentionPlugins is not null
+                && !stale
+                && string.Equals(_cachedMentionPluginsMachine, machine, StringComparison.Ordinal)
+                && _cachedMentionPluginsVersion == managerVersion)
+            {
+                return _cachedMentionPlugins;
+            }
+        }
+
+        IReadOnlyList<MentionPluginInfo> loaded;
         try
         {
             var client = await _chat.ClientAsync(cancellationToken);
             var plugins = await client.Plugins.ListPluginsAsync(cancellationToken);
-            return [.. plugins.Select(plugin => new MentionPluginInfo(plugin.Package, null, plugin.Description, plugin.Enabled))];
+            loaded = [.. plugins.Select(MentionPluginInfo.FromRemote)];
         }
         catch (OperationCanceledException)
         {
@@ -3143,19 +3188,28 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         }
         catch (Exception)
         {
-            return CurrentMentionPluginsFallback();
+            loaded = CurrentMentionPluginsFallback(manager);
         }
+
+        lock (_mentionPluginCacheGate)
+        {
+            if (_mentionPluginInvalidationEpoch == epochBefore)
+            {
+                _cachedMentionPlugins = loaded;
+                _cachedMentionPluginsAt = Environment.TickCount64;
+                _cachedMentionPluginsVersion = managerVersion;
+                _cachedMentionPluginsMachine = machine;
+            }
+        }
+        return loaded;
     }
 
-    private IReadOnlyList<MentionPluginInfo> CurrentMentionPluginsFallback()
+    private IReadOnlyList<MentionPluginInfo> CurrentMentionPluginsFallback(HarnessPluginManager? manager = null)
     {
-        var manager = _ctx.Get<HarnessPluginManager>("pluginManager", strict: false);
+        manager ??= _ctx.Get<HarnessPluginManager>("pluginManager", strict: false);
         if (manager is not null)
-            return [.. manager.GetInstalledPlugins().Select(MentionPluginInfo.FromMetadata)];
-        var plugins = _settings.Load().Plugins;
-        return [.. plugins
-            .OrderBy(entry => entry.Key, StringComparer.Ordinal)
-            .Select(entry => new MentionPluginInfo(entry.Key, null, null, entry.Value.Enabled))];
+            return [.. manager.GetPluginSummaries().Select(MentionPluginInfo.FromSummary)];
+        return MentionPluginInfo.FromSettings(_settings.Load().Plugins);
     }
 
     private void RefreshSuggestions()
@@ -3200,7 +3254,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 candidates =
                 [
                     .. MentionResolver.ResolvePluginCandidates(token, plugins),
-                    .. remoteValues.Select(value => new MentionCandidate(MentionCandidateKind.File, value, $"@{value}", "", value)),
+                    .. remoteValues.Select(value => new MentionCandidate(value, $"@{value}", "", value)),
                 ];
             }
             else

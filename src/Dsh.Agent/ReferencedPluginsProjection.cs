@@ -11,11 +11,13 @@ namespace Dsh.Agent;
 public sealed class ReferencedPluginsProjection : IDisposable
 {
     private readonly Context _ctx;
+    private readonly Logger _logger;
     private readonly Func<bool> _unsubscribe;
 
     public ReferencedPluginsProjection(Context ctx)
     {
         _ctx = ctx;
+        _logger = ctx.LoggerFor("referenced-plugins");
         _unsubscribe = ctx.OnWaterfall<AgentPreStepNotification>(PreStep);
     }
 
@@ -27,57 +29,67 @@ public sealed class ReferencedPluginsProjection : IDisposable
         var decision = await next();
         if (decision is not PreStepDecision.Enter enter || notification.Payload.Signal.IsCancellationRequested)
             return decision;
-        var manager = _ctx.Get<HarnessPluginManager>("pluginManager", strict: false);
-        if (manager is null)
+        try
+        {
+            var candidateTexts = CollectCandidateMessageTexts(enter.Messages);
+            if (candidateTexts.Count == 0)
+                return decision;
+            var manager = _ctx.Get<HarnessPluginManager>("pluginManager", strict: false);
+            if (manager is null)
+                return decision;
+            var referenced = PluginMentionCodec.ParseReferences(
+                candidateTexts, manager.PackageNames, PluginMentionCodec.MaxReferencedPlugins);
+            if (referenced.Count == 0)
+                return decision;
+            var entries = BuildEntries(referenced, manager);
+            var json = JsonSerializer.Serialize(entries, ReferencedPluginsJsonContext.Default.IReadOnlyListReferencedPluginEntry);
+            var reminder = RenderReminder(json);
+            var summary = MessageFactory.BoundContextSummary($"Referenced plugins: {string.Join(", ", entries.Select(item => item.Package))}");
+            var recall = MessageFactory.CreateUserText(
+                reminder,
+                new PluginMessageSource(Plugin.Agent, ContextForms.Recall, Summary: summary));
+            return enter with { Messages = [.. enter.Messages, recall] };
+        }
+        catch (OperationCanceledException) when (notification.Payload.Signal.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception error)
+        {
+            _logger.Warn($"referenced-plugins recall skipped: {error.Message}");
             return decision;
-        var installed = manager.GetInstalledPlugins();
-        var referenced = CollectReferencedPackages(enter.Messages, installed);
-        if (referenced.Count == 0)
-            return decision;
-        var entries = BuildEntries(referenced, installed);
-        var json = JsonSerializer.Serialize(entries, ReferencedPluginsJsonContext.Default.IReadOnlyListReferencedPluginEntry);
-        var reminder = RenderReminder(json);
-        var summary = MessageFactory.BoundContextSummary($"Referenced plugins: {string.Join(", ", entries.Select(item => item.Package))}");
-        var recall = MessageFactory.CreateUserText(
-            reminder,
-            new PluginMessageSource(Plugin.Agent, ContextForms.Recall, Summary: summary));
-        return enter with { Messages = [.. enter.Messages, recall] };
+        }
     }
 
-    private static IReadOnlyList<string> CollectReferencedPackages(
-        IReadOnlyList<UserMessage> messages,
-        IReadOnlyList<InstalledPluginMetadata> installed)
+    private static IReadOnlyList<string> CollectCandidateMessageTexts(IReadOnlyList<UserMessage> messages)
     {
-        var knownPackages = installed.Select(item => item.Package).ToArray();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var ordered = new List<string>(PluginMentionCodec.MaxReferencedPlugins);
+        List<string>? texts = null;
         foreach (var message in messages)
         {
-            if (message.Source is not UserMessageSource)
+            if (message.Source is not UserMessageSource || !ContainsAtSymbol(message))
                 continue;
-            var text = string.Join('\n', message.Content.OfType<TextBlock>().Select(block => block.Text));
-            var parsed = PluginMentionCodec.ParseReferences(text, knownPackages, PluginMentionCodec.MaxReferencedPlugins);
-            foreach (var package in parsed)
-            {
-                if (!seen.Add(package))
-                    continue;
-                ordered.Add(package);
-                if (ordered.Count >= PluginMentionCodec.MaxReferencedPlugins)
-                    return ordered;
-            }
+            texts ??= [];
+            texts.Add(string.Join('\n', message.Content.OfType<TextBlock>().Select(block => block.Text)));
         }
-        return ordered;
+        return texts ?? (IReadOnlyList<string>)[];
+    }
+
+    private static bool ContainsAtSymbol(UserMessage message)
+    {
+        foreach (var block in message.Content)
+        {
+            if (block is TextBlock text && text.Text.Contains('@'))
+                return true;
+        }
+        return false;
     }
 
     private static IReadOnlyList<ReferencedPluginEntry> BuildEntries(
         IReadOnlyList<string> referenced,
-        IReadOnlyList<InstalledPluginMetadata> installed)
-    {
-        var lookup = installed.ToDictionary(item => item.Package, StringComparer.OrdinalIgnoreCase);
-        return [.. referenced.Select(package => lookup.TryGetValue(package, out var meta)
+        HarnessPluginManager manager)
+        => [.. referenced.Select(package => manager.TryGetPluginMetadata(package) is { } meta
             ? new ReferencedPluginEntry(
                 meta.Package,
-                meta.Name,
                 Installed: true,
                 meta.Enabled,
                 meta.Status,
@@ -88,7 +100,6 @@ public sealed class ReferencedPluginsProjection : IDisposable
                 meta.ManifestPath)
             : new ReferencedPluginEntry(
                 package,
-                Name: null,
                 Installed: false,
                 Enabled: false,
                 Status: "not-installed",
@@ -97,7 +108,6 @@ public sealed class ReferencedPluginsProjection : IDisposable
                 ArtifactPath: null,
                 InstallDirectory: null,
                 ManifestPath: null))];
-    }
 
     private static string RenderReminder(string json)
         => $"""
@@ -113,7 +123,6 @@ public sealed class ReferencedPluginsProjection : IDisposable
 
 internal sealed record ReferencedPluginEntry(
     string Package,
-    string? Name,
     bool Installed,
     bool Enabled,
     string Status,

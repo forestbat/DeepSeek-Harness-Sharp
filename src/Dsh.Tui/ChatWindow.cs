@@ -40,7 +40,10 @@ public sealed partial class ChatWindow : IDisposable
     private const long PluginRefreshMinIntervalMs = 2000;
     private IReadOnlyList<MentionSessionInfo>? _sessionInfos;
     private IReadOnlyList<MentionPluginInfo>? _pluginInfos;
+    private long _pluginInfosVersion = -1;
     private long _pluginInfosRefreshedAt;
+    private int _pluginInfosRefreshing;
+    private int _pluginInfosInvalidated;
     private IReadOnlyList<string> _skillCandidates = [];
     private readonly Dictionary<string, IdeHistoryMoment> _ideTimelineMoments = new(StringComparer.Ordinal);
     private (SessionId Session, string Target, IReadOnlyList<IdeRestorePreview> Previews)? _ideRestorePreview;
@@ -208,6 +211,9 @@ public sealed partial class ChatWindow : IDisposable
         // 会话持有者(本地运行时或宿主)报"子代理树变了": 清目录缓存并重画列表,
         // 于是别人开的子代理、跑完收尾的子代理都不必等用户按一次键才看得到。
         _sessions.SubagentsChanged += OnSubagentsChanged;
+        if (ctx.Get<HarnessPluginManager>("pluginManager", false) is null
+            && ctx.GetProp(Dsh.Workspace.WorkspaceHostProp.Name) is Dsh.Workspace.IWorkspaceHost)
+            TriggerPluginInfosRefresh();
     }
 
     private void OnSubagentsChanged()
@@ -1229,42 +1235,102 @@ public sealed partial class ChatWindow : IDisposable
     {
         var manager = _ctx.Get<HarnessPluginManager>("pluginManager", false);
         if (manager is not null)
-            return [.. manager.GetInstalledPlugins().Select(MentionPluginInfo.FromMetadata)];
+        {
+            var version = manager.StateVersion;
+            var staleManager = Environment.TickCount64 - _pluginInfosRefreshedAt >= PluginRefreshMinIntervalMs;
+            if (_pluginInfos is not null && _pluginInfosVersion == version && !staleManager)
+                return _pluginInfos;
+            _pluginInfos = [.. manager.GetPluginSummaries().Select(MentionPluginInfo.FromSummary)];
+            _pluginInfosVersion = version;
+            _pluginInfosRefreshedAt = Environment.TickCount64;
+            return _pluginInfos;
+        }
 
         var stale = Environment.TickCount64 - _pluginInfosRefreshedAt >= PluginRefreshMinIntervalMs;
-        if (_pluginInfos is not null && !stale)
-            return _pluginInfos;
-
-        try
-        {
-            if (_ctx.GetProp(Dsh.Workspace.WorkspaceHostProp.Name) is Dsh.Workspace.IWorkspaceHost host)
-            {
-                var remote = host.Plugins.ListPluginsAsync(_lifetime.Token).GetAwaiter().GetResult();
-                _pluginInfos = [.. remote.Select(plugin => new MentionPluginInfo(plugin.Package, null, plugin.Description, plugin.Enabled))];
-                _pluginInfosRefreshedAt = Environment.TickCount64;
-                return _pluginInfos;
-            }
-            if (File.Exists(_home.SettingsFile))
-            {
-                _pluginInfos = [.. HarnessSettings.Load(_home).Plugins
-                    .OrderBy(entry => entry.Key, StringComparer.Ordinal)
-                    .Select(entry => new MentionPluginInfo(entry.Key, null, null, entry.Value.Enabled))];
-                _pluginInfosRefreshedAt = Environment.TickCount64;
-                return _pluginInfos;
-            }
-        }
-        catch (Exception error)
-        {
-            _ctx.LoggerFor("tui").Warn($"failed to list plugins: {error.Message}");
-        }
-        _pluginInfos ??= [];
-        return _pluginInfos;
+        if (_pluginInfos is null || stale)
+            TriggerPluginInfosRefresh();
+        return _pluginInfos ?? [];
     }
 
     internal void InvalidatePluginInfos()
     {
-        _pluginInfos = null;
+        _pluginInfosVersion = -1;
         _pluginInfosRefreshedAt = 0;
+        if (_ctx.Get<HarnessPluginManager>("pluginManager", false) is null)
+        {
+            Interlocked.Exchange(ref _pluginInfosInvalidated, 1);
+            TriggerPluginInfosRefresh();
+        }
+        else
+        {
+            _pluginInfos = null;
+        }
+    }
+
+    private void TriggerPluginInfosRefresh()
+    {
+        if (_lifetime.IsCancellationRequested || Interlocked.CompareExchange(ref _pluginInfosRefreshing, 1, 0) != 0)
+            return;
+        _ = RefreshPluginInfosAsync();
+    }
+
+    private async Task RefreshPluginInfosAsync()
+    {
+        var invalidated = false;
+        try
+        {
+            Interlocked.Exchange(ref _pluginInfosInvalidated, 0);
+            var loaded = await Task.Run(() => LoadPluginInfosAsync(_lifetime.Token), _lifetime.Token).ConfigureAwait(false);
+            invalidated = Volatile.Read(ref _pluginInfosInvalidated) != 0;
+            QueueAction(() =>
+            {
+                _pluginInfos = loaded;
+                _pluginInfosVersion = -1;
+                _pluginInfosRefreshedAt = invalidated ? 0 : Environment.TickCount64;
+                RefreshMentionMenusIfActive();
+                Invalidate();
+            });
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+        {
+        }
+        catch (Exception error)
+        {
+            _ctx.LoggerFor("tui").Warn($"failed to list plugins: {error.Message}");
+            QueueAction(() =>
+            {
+                _pluginInfos ??= [];
+                _pluginInfosRefreshedAt = Environment.TickCount64;
+                Invalidate();
+            });
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _pluginInfosRefreshing, 0);
+            if (!_lifetime.IsCancellationRequested && Interlocked.Exchange(ref _pluginInfosInvalidated, 0) != 0)
+                TriggerPluginInfosRefresh();
+        }
+    }
+
+    private async Task<IReadOnlyList<MentionPluginInfo>> LoadPluginInfosAsync(CancellationToken cancellationToken)
+    {
+        if (_ctx.GetProp(Dsh.Workspace.WorkspaceHostProp.Name) is Dsh.Workspace.IWorkspaceHost host)
+        {
+            var remote = await host.Plugins.ListPluginsAsync(cancellationToken).ConfigureAwait(false);
+            return [.. remote.Select(MentionPluginInfo.FromRemote)];
+        }
+        if (File.Exists(_home.SettingsFile))
+            return MentionPluginInfo.FromSettings(HarnessSettings.Load(_home).Plugins);
+        return [];
+    }
+
+    private void RefreshMentionMenusIfActive()
+    {
+        foreach (var pane in _panes.Values)
+        {
+            if (pane is ChatPane chat && chat.HasMentionOverlay)
+                chat.RefreshMenus();
+        }
     }
 
     private const int GitRefreshMinIntervalMs = 1500;
