@@ -1018,18 +1018,13 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
         var attachments = AttachmentHydration.Collect(
             boundaryMessages,
             _loopCtx.Get<IAttachmentStore>(FileAttachmentStore.ServiceName, false));
-        var additionOnly = preparedCall?.ToolUpdate == ToolUpdateModes.AdditionOnly;
         var toolHistory = !string.IsNullOrEmpty(preparedCall?.ToolUpdate)
-            ? session.ToolHistory(additionOnly: additionOnly)
+            ? session.ToolHistory(additionOnly: preparedCall.ToolUpdate == ToolUpdateModes.AdditionOnly)
             : null;
         if (toolHistory is { IsComplete: false })
         {
-            toolHistory = session.ToolHistory(additionOnly: additionOnly);
-            if (!toolHistory.IsComplete)
-            {
-                Ctx.LoggerFor(LogName).Warn(
-                    $"tool history prefix recovery was incomplete for agent={Id}; projecting conservatively without tool deltas");
-            }
+            Ctx.LoggerFor(LogName).Warn(
+                $"tool history prefix recovery was incomplete for agent={Id}; projecting conservatively without tool deltas");
         }
         var request = AgentLoopRequestMarker.Mark(new GenerateOptions
         {

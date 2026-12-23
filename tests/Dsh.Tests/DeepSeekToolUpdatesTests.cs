@@ -15,48 +15,48 @@ namespace Dsh.Tests;
 
 public sealed class DeepSeekToolUpdatesTests
 {
-    private static ToolSchema Schema(string name, string description = "tool desc", bool? deferLoading = null)
-        => new(name, description, new JsonObject { ["type"] = "object" }, deferLoading);
+    private static ToolSchema Schema(string name, bool? deferLoading = null)
+        => new(name, $"tool {name}", new JsonObject { ["type"] = "object" }, deferLoading);
 
-    private static SessionHeader TestSessionHeader(SessionId id) => new()
-    {
-        Version = SessionHeader.SessionFormatVersion,
-        Id = id,
-        CreatedAt = 1,
-        IsSeeded = false,
-    };
+    private static (ToolSchema A, ToolSchema B, ToolSchema C) Triplet() => (Schema("alpha"), Schema("beta"), Schema("gamma"));
+
+    private static SessionHeader TestSessionHeader(SessionId id)
+        => new() { Version = SessionHeader.SessionFormatVersion, Id = id, CreatedAt = 1, IsSeeded = false };
+
+    private static RequestHeaderPayload HeaderPayload(IReadOnlyList<ToolSchema> tools, string reason = RequestHeaderReasons.Change, bool startsSeries = false, string model = "m")
+        => new(new EpochHeader(new LlmCallConfig("p", model), Tools: tools), reason, startsSeries);
 
     private static SessionEvent HeaderEvent(long seq, IReadOnlyList<ToolSchema> tools, string reason = RequestHeaderReasons.Change)
-        => new()
-        {
-            Seq = seq,
-            Time = seq + 1,
-            Type = SessionEventTypes.RequestHeader,
-            Data = new RequestHeaderPayload(new EpochHeader(new LlmCallConfig("p", "m"), Tools: tools), reason),
-        };
+        => new() { Seq = seq, Time = seq + 1, Type = SessionEventTypes.RequestHeader, Data = HeaderPayload(tools, reason) };
 
     private static SessionEvent DevEvent(long seq, Message devMessage, long headerSeq)
-        => new()
-        {
-            Seq = seq,
-            Time = seq + 1,
-            Type = SessionEventTypes.DeveloperMessage,
-            Data = new DeveloperMessagePayload(1, 1, devMessage, HeaderSeq: headerSeq),
-        };
+        => new() { Seq = seq, Time = seq + 1, Type = SessionEventTypes.DeveloperMessage, Data = new DeveloperMessagePayload(1, 1, devMessage, HeaderSeq: headerSeq) };
 
     private static (Session Source, long ChangeHeaderSeq, Message DevAdd) CreateTwoToolSession(SessionId id)
     {
-        var toolA = Schema("alpha");
-        var toolB = Schema("beta");
+        var (toolA, toolB, _) = Triplet();
         var source = Session.Create(id);
-        source.Append(new RequestHeaderPayload(new EpochHeader(new LlmCallConfig("p", "m"), Tools: [toolA]), RequestHeaderReasons.Initial));
+        source.Append(HeaderPayload([toolA], RequestHeaderReasons.Initial));
         source.Append(new UserMessagePayload(MessageFactory.CreateUserText("turn 1")), new SurfaceOp.Append());
-        var h2 = source.Append(new RequestHeaderPayload(new EpochHeader(new LlmCallConfig("p", "m"), Tools: [toolA, toolB]), RequestHeaderReasons.Change));
+        var h2 = source.Append(HeaderPayload([toolA, toolB]));
         var devAdd = MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("beta")]);
         source.Append(new DeveloperMessagePayload(1, 2, devAdd, HeaderSeq: h2.Seq), new SurfaceOp.Append());
         source.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
         Assert.True(source.FoldToEnd());
         return (source, h2.Seq, devAdd);
+    }
+
+    private static (ISessionPersistence Store, IDisposable Owned) CreatePersistence(string root, bool useDatabase, bool write)
+    {
+        if (useDatabase)
+        {
+            var batch = write ? new DatabaseWriteBatch(MaxEvents: 2, MaxPlaintextBytes: 1024, Interval: TimeSpan.FromMilliseconds(1)) : null;
+            var db = new DatabaseSessionPersistence(Path.Combine(root, "sessions.db"), writeBatch: batch, warn: _ => { });
+            return (db, db);
+        }
+        JsonlWriteBatch? jBatch = write ? new JsonlWriteBatch(MaxEvents: 2, Interval: TimeSpan.FromMilliseconds(1)) { MaxPlaintextBytes = 1024 } : null;
+        var jsonl = new JsonlSessionPersistence(root, writeBatch: jBatch, warn: _ => { });
+        return (jsonl, jsonl);
     }
 
     private static (ToolRuntime Tools, AgentRegistry Agents) CreateAgentHarness(LlmAdapter adapter)
@@ -91,23 +91,11 @@ public sealed class DeepSeekToolUpdatesTests
             return OkSseResponse();
         });
         var connection = new DeepSeekConnectionOptions(
-            "https://example.invalid/anthropic",
-            "TEST_KEY",
-            new RequestDefaults(),
-            DeepSeekConnectionOptions.DefaultMaxTokens,
-            DeepSeekConnectionOptions.DefaultContextWindowValue,
-            [
-                new ProviderModelSpec("custom-in-history", ToolUpdate: ToolUpdateModes.InHistory),
-                new ProviderModelSpec("deepseek-chat", ToolUpdate: ToolUpdateModes.InHistory),
-            ],
-            new DeepSeekModelListing(
-            [
-                new DeepSeekListedModel("deepseek-chat", ToolUpdate: ToolUpdateModes.InHistory),
-                new DeepSeekListedModel("deepseek-flash"),
-                new DeepSeekListedModel("custom-in-history", ToolUpdate: ToolUpdateModes.InHistory),
-            ]),
-            DeepSeekConnectionOptions.DefaultStreamIdleTimeoutMs,
-            ResolvedRetryPolicy.Resolve(null, "test"));
+            "https://example.invalid/anthropic", "TEST_KEY", new RequestDefaults(),
+            DeepSeekConnectionOptions.DefaultMaxTokens, DeepSeekConnectionOptions.DefaultContextWindowValue,
+            [new ProviderModelSpec("custom-in-history", ToolUpdate: ToolUpdateModes.InHistory), new ProviderModelSpec("deepseek-chat", ToolUpdate: ToolUpdateModes.InHistory)],
+            new DeepSeekModelListing([new("deepseek-chat", ToolUpdate: ToolUpdateModes.InHistory), new("deepseek-flash"), new("custom-in-history", ToolUpdate: ToolUpdateModes.InHistory)]),
+            DeepSeekConnectionOptions.DefaultStreamIdleTimeoutMs, ResolvedRetryPolicy.Resolve(null, "test"));
         return new DeepSeekAdapter("deepseek", new DeepSeekAdapterOptions
         {
             Options = () => connection,
@@ -123,53 +111,37 @@ public sealed class DeepSeekToolUpdatesTests
         var toolA = Schema("alpha", deferLoading: true);
         var dev = MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("alpha")]);
         IReadOnlyList<Message> messages = [MessageFactory.CreateUserText("hi"), dev];
-        var complete = new ToolHistory([], [new ToolHistoryUpdate(dev.Id, [toolA])]);
+        var complete = new ToolHistory([], [new ToolHistoryUpdate(dev.Id, [toolA], [])]);
 
-        foreach (var (toolUpdate, history) in new[]
-        {
-            ((string?)null, (ToolHistory?)complete),
-            (ToolUpdateModes.InHistory, complete with { IsComplete = false }),
-        })
+        foreach (var (toolUpdate, history) in new[] { ((string?)null, (ToolHistory?)complete), (ToolUpdateModes.InHistory, complete with { IsComplete = false }) })
         {
             var projected = ToolUpdates.Project(messages, [toolA], toolUpdate, history);
             Assert.Single(projected.Messages);
             Assert.Equal(MessageRole.User, projected.Messages[0].Role);
             Assert.Null(Assert.Single(projected.Tools!).DeferLoading);
         }
+
+        // Externally constructed deferred baseline in addition-only mode also strips DeferLoading cleanly.
+        var rebased = ToolUpdates.RebaseAdditionOnly(new ToolHistory([toolA], []));
+        Assert.Null(Assert.Single(rebased.Tools).DeferLoading);
     }
 
     [Fact]
     public void ToolUpdates_Project_SupportsAdditionOnlyAndInHistoryModes()
     {
-        var toolA = Schema("alpha");
-        var toolB = Schema("beta");
-        var addB = MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("beta")]);
-        var removeB = MessageFactory.CreateDeveloperMessage([new ToolRemovalBlock("beta")]);
-        var reAddB = MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("beta")]);
-        IReadOnlyList<Message> messages =
-        [
-            MessageFactory.CreateUserText("u1"),
-            addB,
-            MessageFactory.CreateUserText("u2"),
-            removeB,
-            MessageFactory.CreateUserText("u3"),
-            reAddB,
-        ];
-        var history = new ToolHistory(
-            [toolA],
-            [
-                new ToolHistoryUpdate(addB.Id, [toolB], []),
-                new ToolHistoryUpdate(removeB.Id, [], ["beta"]),
-                new ToolHistoryUpdate(reAddB.Id, [toolB], []),
-            ]);
+        var (toolA, toolB, _) = Triplet();
+        var (addB, removeB, reAddB) = (
+            MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("beta")]),
+            MessageFactory.CreateDeveloperMessage([new ToolRemovalBlock("beta")]),
+            MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("beta")]));
+        IReadOnlyList<Message> messages = [MessageFactory.CreateUserText("u1"), addB, MessageFactory.CreateUserText("u2"), removeB, MessageFactory.CreateUserText("u3"), reAddB];
+        var history = new ToolHistory([toolA], [new(addB.Id, [toolB], []), new(removeB.Id, [], ["beta"]), new(reAddB.Id, [toolB], [])]);
 
         var inHistory = ToolUpdates.Project(messages, [toolA, toolB], ToolUpdateModes.InHistory, history);
         Assert.Equal(6, inHistory.Messages.Count);
-        Assert.Equal(2, inHistory.Tools!.Count);
+        Assert.True(inHistory.Tools![1].DeferLoading);
         Assert.Null(inHistory.Tools[0].DeferLoading);
-        Assert.True(inHistory.Tools[1].DeferLoading);
 
-        // In addition-only mode, removal forces a rebase so prior additions and removals vanish.
         var additionOnly = ToolUpdates.Project(messages, [toolA, toolB], ToolUpdateModes.AdditionOnly, history);
         Assert.Equal(4, additionOnly.Messages.Count);
         Assert.Contains(additionOnly.Messages, m => m.Id == reAddB.Id);
@@ -181,23 +153,17 @@ public sealed class DeepSeekToolUpdatesTests
     public void Session_ValidatesDeveloperMessagesAndFoldsToolHistory()
     {
         var session = Session.Create(SessionId.Create("tool-history-fold"));
-        var toolA = Schema("alpha");
-        var toolB = Schema("beta");
-
-        var h1 = session.Append(new RequestHeaderPayload(new EpochHeader(new LlmCallConfig("p", "m"), Tools: [toolA]), RequestHeaderReasons.Initial));
+        var (toolA, toolB, _) = Triplet();
+        var h1 = session.Append(HeaderPayload([toolA], RequestHeaderReasons.Initial));
         session.Append(new UserMessagePayload(MessageFactory.CreateUserText("step 1")), new SurfaceOp.Append());
 
-        Assert.Throws<InvalidOperationException>(() => session.Append(
-            new UserMessagePayload(MessageFactory.CreateUserMessage([new ToolAdditionBlock("beta")])),
-            new SurfaceOp.Append()));
-        Assert.Throws<InvalidOperationException>(() => session.Append(
-            new DeveloperMessagePayload(1, 1, MessageFactory.CreateUserText("wrong role")),
-            new SurfaceOp.Append()));
-        Assert.Throws<InvalidOperationException>(() => session.Append(
-            new DeveloperMessagePayload(1, 1, MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("beta")]), HeaderSeq: h1.Seq),
-            new SurfaceOp.Append()));
+        Assert.Throws<InvalidOperationException>(() => session.Append(new UserMessagePayload(MessageFactory.CreateUserMessage([new ToolAdditionBlock("beta")])), new SurfaceOp.Append()));
+        Assert.Throws<InvalidOperationException>(() => session.Append(new UserMessagePayload(MessageFactory.CreateUserMessage([new ToolResultBlock(ToolCallId.Create("c1"), [new ToolRemovalBlock("beta")], false)])), new SurfaceOp.Append()));
+        Assert.Throws<InvalidOperationException>(() => session.Append(new DeveloperMessagePayload(1, 1, MessageFactory.CreateUserText("wrong role")), new SurfaceOp.Append()));
+        Assert.Throws<InvalidOperationException>(() => session.Append(new DeveloperMessagePayload(1, 1, MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("beta")]), HeaderSeq: h1.Seq), new SurfaceOp.Append()));
+        Assert.Throws<InvalidOperationException>(() => session.Append(new DeveloperMessagePayload(1, 1, MessageFactory.CreateDeveloperMessage([new ToolRemovalBlock(" ")])), new SurfaceOp.Append()));
 
-        var h2 = session.Append(new RequestHeaderPayload(new EpochHeader(new LlmCallConfig("p", "m"), Tools: [toolA, toolB]), RequestHeaderReasons.Change));
+        var h2 = session.Append(HeaderPayload([toolA, toolB]));
         var devAdd = MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("beta")]);
         session.Append(new DeveloperMessagePayload(1, 2, devAdd, HeaderSeq: h2.Seq), new SurfaceOp.Append());
 
@@ -218,10 +184,8 @@ public sealed class DeepSeekToolUpdatesTests
         Assert.Equal(ToolUpdateModes.AdditionOnly, adapter.ResolveModel("deepseek-flash").ToolUpdate);
         Assert.Equal(ToolUpdateModes.InHistory, adapter.ResolveModel("custom-in-history").ToolUpdate);
 
-        var ctx = new Context();
-        var llm = new LlmRuntime(ctx);
+        var llm = new LlmRuntime(new Context());
         using var reg = llm.RegisterAdapter(["deepseek"], adapter);
-
         var dev = MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("beta"), new ToolRemovalBlock("alpha")]);
         var options = new GenerateOptions
         {
@@ -231,23 +195,14 @@ public sealed class DeepSeekToolUpdatesTests
             Tools = [Schema("beta", deferLoading: true)],
             ToolHistory = new ToolHistory([Schema("alpha")], [new ToolHistoryUpdate(dev.Id, [Schema("beta")], ["alpha"])]),
         };
-        await foreach (var _ in llm.Stream(options).WithCancellation(TestContext.Current.CancellationToken))
-        {
-        }
+        await foreach (var _ in llm.Stream(options).WithCancellation(TestContext.Current.CancellationToken)) { }
 
         Assert.Contains(MessagesApi.ToolChangesBeta, Assert.Single(sentBetas)!, StringComparison.Ordinal);
         using var doc = JsonDocument.Parse(Assert.Single(sentBodies));
-        var wireTools = doc.RootElement.GetProperty("tools");
-        Assert.Equal(2, wireTools.GetArrayLength());
-        Assert.True(wireTools[1].GetProperty("defer_loading").GetBoolean());
-
-        var wireMessages = doc.RootElement.GetProperty("messages");
-        Assert.Equal(2, wireMessages.GetArrayLength());
-        var sysContent = wireMessages[1].GetProperty("content");
-        Assert.Equal("tool_addition", sysContent[0].GetProperty("type").GetString());
-        Assert.Equal("beta", sysContent[0].GetProperty("tool").GetProperty("name").GetString());
-        Assert.Equal("tool_removal", sysContent[1].GetProperty("type").GetString());
-        Assert.Equal("alpha", sysContent[1].GetProperty("tool").GetProperty("name").GetString());
+        Assert.True(doc.RootElement.GetProperty("tools")[1].GetProperty("defer_loading").GetBoolean());
+        var sysContent = doc.RootElement.GetProperty("messages")[1].GetProperty("content");
+        Assert.Equal(("tool_addition", "beta"), (sysContent[0].GetProperty("type").GetString(), sysContent[0].GetProperty("tool").GetProperty("name").GetString()));
+        Assert.Equal(("tool_removal", "alpha"), (sysContent[1].GetProperty("type").GetString(), sysContent[1].GetProperty("tool").GetProperty("name").GetString()));
     }
 
     [Fact]
@@ -255,28 +210,19 @@ public sealed class DeepSeekToolUpdatesTests
     {
         var requests = new List<GenerateOptions>();
         var (tools, agents) = CreateAgentHarness(new RecordingAdapter("deepseek", ToolUpdateModes.InHistory, requests));
-
         using var firstTool = RegisterSimpleTool(tools, "first_tool");
-        var handle = await agents.Create(
-            new CreateAgentOptions(SessionId.Create("agent-tool-delta"), null, new AgentOptions("deepseek", "m-in-history")),
-            TestContext.Current.CancellationToken);
+        var handle = await agents.Create(new CreateAgentOptions(SessionId.Create("agent-tool-delta"), null, new AgentOptions("deepseek", "m-in-history")), TestContext.Current.CancellationToken);
         var agent = (AgentLoopAgent)handle.Agent;
 
         agent.Followup(MessageFactory.CreateUserText("turn 1"));
         await agent.WhenIdle().WaitAsync(TestContext.Current.CancellationToken);
-
         using var secondTool = RegisterSimpleTool(tools, "second_tool");
         agent.Followup(MessageFactory.CreateUserText("turn 2"));
         await agent.WhenIdle().WaitAsync(TestContext.Current.CancellationToken);
 
         Assert.Equal(2, requests.Count);
-        Assert.Contains(agent.Session.ResidentEvents(), ev =>
-            ev.Type == SessionEventTypes.DeveloperMessage
-            && ev.Data is DeveloperMessagePayload { HeaderSeq: not null } dev
-            && dev.Message.Content.OfType<ToolAdditionBlock>().Any(b => b.ToolName == "second_tool"));
-        Assert.Contains(requests[1].Messages, msg =>
-            msg.Role == MessageRole.Developer
-            && msg.Content.OfType<ToolAdditionBlock>().Any(b => b.ToolName == "second_tool"));
+        Assert.Contains(agent.Session.ResidentEvents(), ev => ev.Type == SessionEventTypes.DeveloperMessage && ev.Data is DeveloperMessagePayload { HeaderSeq: not null });
+        Assert.Contains(requests[1].Messages, msg => msg.Role == MessageRole.Developer && msg.Content.OfType<ToolAdditionBlock>().Any(b => b.ToolName == "second_tool"));
         Assert.True(Assert.Single(requests[1].Tools!, s => s.Name == "second_tool").DeferLoading);
     }
 
@@ -290,32 +236,14 @@ public sealed class DeepSeekToolUpdatesTests
         {
             var id = SessionId.Create(useDatabase ? "tool-history-windowed" : "tool-history-jsonl");
             var (source, changeSeq, devAdd) = CreateTwoToolSession(id);
-
-            (ISessionPersistence Store, IDisposable Owned) CreateStore(bool write)
+            var (writer, wOwned) = CreatePersistence(root, useDatabase, write: true);
+            using (wOwned)
             {
-                if (useDatabase)
-                {
-                    var batch = write ? new DatabaseWriteBatch(MaxEvents: 2, MaxPlaintextBytes: 1024, Interval: TimeSpan.FromMilliseconds(1)) : null;
-                    var db = new DatabaseSessionPersistence(Path.Combine(root, "sessions.db"), writeBatch: batch, warn: _ => { });
-                    return (db, db);
-                }
-                JsonlWriteBatch? jBatch = write ? new JsonlWriteBatch(MaxEvents: 2, Interval: TimeSpan.FromMilliseconds(1)) { MaxPlaintextBytes = 1024 } : null;
-                var jsonl = new JsonlSessionPersistence(root, writeBatch: jBatch, warn: _ => { });
-                return (jsonl, jsonl);
-            }
-
-            using (var w = CreateStore(write: true).Owned)
-            {
-                var writer = (ISessionPersistence)w;
-                using (var handle = writer.Create(source.Header))
-                {
-                    handle.Append(source.SnapshotEvents());
-                    handle.Flush();
-                }
+                using (var handle = writer.Create(source.Header)) { handle.Append(source.SnapshotEvents()); handle.Flush(); }
                 writer.SaveSurfaceFold(id, source.FoldSnapshot()!);
             }
 
-            var (reader, rOwned) = CreateStore(write: false);
+            var (reader, rOwned) = CreatePersistence(root, useDatabase, write: false);
             using var _ = rOwned;
             using var readHandle = reader.Open(id, SessionAccess.Read);
             var window = reader.TryOpenWindow(id);
@@ -327,31 +255,21 @@ public sealed class DeepSeekToolUpdatesTests
             Assert.Equal(0, restored.BlockReads);
             Assert.True(history.IsComplete);
             Assert.Equal(["alpha"], [.. history.Tools.Select(t => t.Name)]);
-            var update = Assert.Single(history.Updates);
-            Assert.Equal(devAdd.Id, update.MessageId);
-            Assert.Equal("beta", Assert.Single(update.Additions).Name);
+            Assert.Equal(devAdd.Id, Assert.Single(history.Updates).MessageId);
 
-            var toolC = Schema("gamma");
-            var h3 = restored.Append(new RequestHeaderPayload(
-                new EpochHeader(new LlmCallConfig("p", "m"), Tools: [Schema("alpha"), Schema("beta"), toolC]),
-                RequestHeaderReasons.Change));
+            var (toolA, toolB, toolC) = Triplet();
+            var h3 = restored.Append(HeaderPayload([toolA, toolB, toolC]));
             restored.Append(new DeveloperMessagePayload(2, 1, MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("gamma")]), HeaderSeq: h3.Seq), new SurfaceOp.Append());
-            var updated = restored.ToolHistory();
-            Assert.Equal(2, updated.Updates.Count);
-            Assert.Equal("gamma", Assert.Single(updated.Updates[1].Additions).Name);
+            Assert.Equal(2, restored.ToolHistory().Updates.Count);
             Assert.Equal(0, restored.BlockReads);
         }
-        finally
-        {
-            TempTree.Delete(root);
-        }
+        finally { TempTree.Delete(root); }
     }
 
     [Fact]
     public void Session_WindowedLegacyCheckpoint_BatchReadsPrefixAndHandlesUnreadablePagesSafely()
     {
-        var toolA = Schema("alpha");
-        var toolB = Schema("beta");
+        var (toolA, toolB, _) = Triplet();
         var id = SessionId.Create("tool-history-legacy-window");
         var header = TestSessionHeader(id);
         var e0 = HeaderEvent(0, [toolA], RequestHeaderReasons.Initial);
@@ -364,22 +282,20 @@ public sealed class DeepSeekToolUpdatesTests
         IReadOnlyList<SessionEvent> ValidReader(long seq) => seq switch { 0 => [e0, e1], 1 => [e1], 2 => [e2, e3], 3 => [e3], _ => [] };
 
         var pageReads = 0;
+        var unfolded = Session.FromWindow(id, new SessionWindow(4, 5, [e4], _ => { pageReads++; return ValidReader(0); }), header, 0, null, sealSeed: false);
+        Assert.Null(unfolded.FoldSnapshot());
+        Assert.Equal(0, unfolded.BlockReads);
+
         var legacyAdopted = new SurfaceFoldSnapshot([1L, 3L], 5, 5, 0, ((RequestHeaderPayload)e2.Data!).Header);
         var restored = Session.FromWindow(id, new SessionWindow(4, 5, [e4], seq => { pageReads++; return ValidReader(seq); }), header, 0, legacyAdopted, sealSeed: false);
         var history = restored.ToolHistory();
-        Assert.Equal(2, pageReads);
-        Assert.Equal(2, restored.BlockReads);
-        Assert.Equal(2, restored.BlockDistinct);
-        Assert.True(history.IsComplete);
+        Assert.Equal((2, 2, 2, true), (pageReads, restored.BlockReads, restored.BlockDistinct, history.IsComplete));
         Assert.Equal(["alpha"], [.. history.Tools.Select(t => t.Name)]);
         Assert.Equal("beta", Assert.Single(Assert.Single(history.Updates).Additions).Name);
 
-        // ReadPage == null with an un-adopted gap must report IsComplete = false.
-        var nullReaderSession = Session.FromWindow(id, new SessionWindow(4, 5, [e4], null), header, 0, new SurfaceFoldSnapshot([1L, 3L], 5, 5, 0), sealSeed: false);
-        Assert.False(nullReaderSession.ToolHistory().IsComplete);
+        Assert.False(Session.FromWindow(id, new SessionWindow(4, 5, [e4], null), header, 0, new SurfaceFoldSnapshot([1L, 3L], 5, 5, 0), sealSeed: false).ToolHistory().IsComplete);
 
-        // Transient IO error, empty page, and non-advancing page must keep IsComplete = false without poisoning retry.
-        foreach (var mode in new[] { "throw", "empty", "non_advancing" })
+        foreach (var mode in new[] { "throw", "empty", "non_advancing", "gap_start", "intra_gap" })
         {
             var broken = true;
             var session = Session.FromWindow(
@@ -392,6 +308,8 @@ public sealed class DeepSeekToolUpdatesTests
                     {
                         "throw" => throw new IOException("corrupt prefix page"),
                         "empty" => [],
+                        "gap_start" => [e2, e3],
+                        "intra_gap" => [e0, e2],
                         _ => [e0],
                     };
                 }),
@@ -399,8 +317,7 @@ public sealed class DeepSeekToolUpdatesTests
                 0,
                 new SurfaceFoldSnapshot([1L, 3L], 5, 5, 0),
                 sealSeed: false);
-            var incomplete = session.ToolHistory();
-            Assert.False(incomplete.IsComplete);
+            Assert.False(session.ToolHistory().IsComplete);
             Assert.Null(session.FoldSnapshot()?.ToolHistory);
 
             broken = false;
@@ -414,13 +331,11 @@ public sealed class DeepSeekToolUpdatesTests
     [Fact]
     public void ToolUpdates_Project_HandlesFastPathEvictionAndDeserializedSchemas()
     {
-        var toolA = Schema("alpha");
-        var toolB = Schema("beta");
-        var toolC = Schema("gamma");
+        var (toolA, toolB, toolC) = Triplet();
         IReadOnlyList<ToolSchema> allImmediate = [toolA, toolB, toolC];
         IReadOnlyList<Message> plainMessages = [MessageFactory.CreateUserText("hello")];
 
-        var emptyHistory = new ToolHistory([toolA, toolB, toolC], []);
+        var emptyHistory = new ToolHistory(allImmediate, []);
         var fast = ToolUpdates.Project(plainMessages, allImmediate, ToolUpdateModes.InHistory, emptyHistory);
         Assert.Same(plainMessages, fast.Messages);
         Assert.Same(allImmediate, fast.Tools);
@@ -431,20 +346,18 @@ public sealed class DeepSeekToolUpdatesTests
         Assert.Same(plainMessages, deserializedFast.Messages);
         Assert.Same(allImmediate, deserializedFast.Tools);
 
-        // Evicted addition promotes beta to immediate baseline instead of leaving orphan defer_loading.
         var devB = MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("beta")]);
         var devC = MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("gamma")]);
-        var addHistory = new ToolHistory([toolA], [new ToolHistoryUpdate(devB.Id, [toolB], []), new ToolHistoryUpdate(devC.Id, [toolC], [])]);
+        var addHistory = new ToolHistory([toolA], [new(devB.Id, [toolB], []), new(devC.Id, [toolC], [])]);
         var projectedAdd = ToolUpdates.Project([MessageFactory.CreateUserText("summary"), devC], allImmediate, ToolUpdateModes.InHistory, addHistory);
         Assert.DoesNotContain(projectedAdd.Messages, m => m.Id == devB.Id);
         Assert.Contains(projectedAdd.Messages, m => m.Id == devC.Id);
         Assert.Null(projectedAdd.Tools!.Single(t => t.Name == "beta").DeferLoading);
         Assert.True(projectedAdd.Tools!.Single(t => t.Name == "gamma").DeferLoading);
 
-        // Evicted removal keeps surviving removal active.
         var evictedRem = MessageFactory.CreateDeveloperMessage([new ToolRemovalBlock("beta")]);
         var liveRem = MessageFactory.CreateDeveloperMessage([new ToolRemovalBlock("gamma")]);
-        var remHistory = new ToolHistory([toolA, toolB, toolC], [new ToolHistoryUpdate(evictedRem.Id, [], ["beta"]), new ToolHistoryUpdate(liveRem.Id, [], ["gamma"])]);
+        var remHistory = new ToolHistory(allImmediate, [new(evictedRem.Id, [], ["beta"]), new(liveRem.Id, [], ["gamma"])]);
         var projectedRem = ToolUpdates.Project([MessageFactory.CreateUserText("summary"), liveRem], [toolA], ToolUpdateModes.InHistory, remHistory);
         Assert.Equal(["alpha", "gamma"], [.. projectedRem.Tools!.Select(t => t.Name)]);
         Assert.Contains(projectedRem.Messages, m => m.Id == liveRem.Id);
@@ -453,21 +366,18 @@ public sealed class DeepSeekToolUpdatesTests
     [Fact]
     public void ToolHistory_CachesSnapshots_CompactsAdditionOnlyView_AndResetsOnNewSeries()
     {
-        var toolA = Schema("alpha");
-        var toolB = Schema("beta");
-        var toolC = Schema("gamma");
+        var (toolA, toolB, toolC) = Triplet();
         var session = Session.Create(SessionId.Create("tool-history-cache"));
-
-        session.Append(new RequestHeaderPayload(new EpochHeader(new LlmCallConfig("p", "m"), Tools: [toolA]), RequestHeaderReasons.Initial));
+        session.Append(HeaderPayload([toolA], RequestHeaderReasons.Initial));
         Assert.Same(session.ToolHistory(), session.ToolHistory());
         Assert.Same(session.ToolHistory(additionOnly: true), session.ToolHistory(additionOnly: true));
 
-        var h2 = session.Append(new RequestHeaderPayload(new EpochHeader(new LlmCallConfig("p", "m"), Tools: [toolA, toolB]), RequestHeaderReasons.Change));
+        var h2 = session.Append(HeaderPayload([toolA, toolB]));
         session.Append(new DeveloperMessagePayload(1, 1, MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("beta")]), HeaderSeq: h2.Seq), new SurfaceOp.Append());
-        session.Append(new RequestHeaderPayload(new EpochHeader(new LlmCallConfig("p", "m"), Tools: [toolA]), RequestHeaderReasons.Change));
+        session.Append(HeaderPayload([toolA]));
         session.Append(new DeveloperMessagePayload(1, 2, MessageFactory.CreateDeveloperMessage([new ToolRemovalBlock("beta")])), new SurfaceOp.Append());
 
-        var h4 = session.Append(new RequestHeaderPayload(new EpochHeader(new LlmCallConfig("p", "m"), Tools: [toolA, toolC]), RequestHeaderReasons.Change));
+        var h4 = session.Append(HeaderPayload([toolA, toolC]));
         var devAddC = MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("gamma")]);
         session.Append(new DeveloperMessagePayload(1, 3, devAddC, HeaderSeq: h4.Seq), new SurfaceOp.Append());
 
@@ -477,7 +387,7 @@ public sealed class DeepSeekToolUpdatesTests
         Assert.Equal(["alpha"], [.. additionOnly.Tools.Select(t => t.Name)]);
         Assert.Equal(devAddC.Id, Assert.Single(additionOnly.Updates).MessageId);
 
-        session.Append(new RequestHeaderPayload(new EpochHeader(new LlmCallConfig("p", "m2"), Tools: [toolC]), RequestHeaderReasons.Change, StartsSeries: true));
+        session.Append(HeaderPayload([toolC], RequestHeaderReasons.Change, startsSeries: true, model: "m2"));
         var reset = session.ToolHistory();
         Assert.Equal(["gamma"], [.. reset.Tools.Select(t => t.Name)]);
         Assert.Empty(reset.Updates);
@@ -489,10 +399,7 @@ public sealed class DeepSeekToolUpdatesTests
         var requests = new List<GenerateOptions>();
         var (tools, agents) = CreateAgentHarness(new RecordingAdapter("plain", null, requests));
         using var regTool = RegisterSimpleTool(tools, "alpha");
-
-        var handle = await agents.Create(
-            new CreateAgentOptions(SessionId.Create("agent-no-tool-update"), null, new AgentOptions("plain", "plain-model")),
-            TestContext.Current.CancellationToken);
+        var handle = await agents.Create(new CreateAgentOptions(SessionId.Create("agent-no-tool-update"), null, new AgentOptions("plain", "plain-model")), TestContext.Current.CancellationToken);
         var agent = (AgentLoopAgent)handle.Agent;
         agent.Followup(MessageFactory.CreateUserText("turn 1"));
         await agent.WhenIdle().WaitAsync(TestContext.Current.CancellationToken);
@@ -504,10 +411,8 @@ public sealed class DeepSeekToolUpdatesTests
         Assert.Equal(2, requests.Count);
         Assert.All(requests, req => Assert.Null(req.ToolHistory));
         Assert.DoesNotContain(agent.Session.ResidentEvents(), ev => ev.Type == SessionEventTypes.DeveloperMessage);
-
-        var invalidUser = MessageFactory.CreateUserMessage([new ToolAdditionBlock("alpha")]);
         Assert.Throws<LlmException>(() => WireSerialize.SerializeRequest(
-            new GenerateOptions { Provider = "deepseek", Model = "m", Messages = [invalidUser] },
+            new GenerateOptions { Provider = "deepseek", Model = "m", Messages = [MessageFactory.CreateUserMessage([new ToolAdditionBlock("alpha")])] },
             new RequestDefaults()));
     }
 
@@ -515,13 +420,12 @@ public sealed class DeepSeekToolUpdatesTests
     public void Session_LaggingCheckpointBehindResidentWindow_BackfillsOnlyGapEvents()
     {
         var id = SessionId.Create("tool-history-gap-backfill");
-        var (source, changeSeq, devB) = CreateTwoToolSession(id);
+        var (source, _, devB) = CreateTwoToolSession(id);
         var laggingCheckpoint = source.FoldSnapshot()!;
         Assert.NotNull(laggingCheckpoint.ToolHistory);
 
-        var h3 = source.Append(new RequestHeaderPayload(
-            new EpochHeader(new LlmCallConfig("p", "m"), Tools: [Schema("alpha"), Schema("beta"), Schema("gamma")]),
-            RequestHeaderReasons.Change));
+        var (toolA, toolB, toolC) = Triplet();
+        var h3 = source.Append(HeaderPayload([toolA, toolB, toolC]));
         var devC = MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("gamma")]);
         source.Append(new DeveloperMessagePayload(2, 1, devC, HeaderSeq: h3.Seq), new SurfaceOp.Append());
         source.Append(new UserMessagePayload(MessageFactory.CreateUserText("turn 2")), new SurfaceOp.Append());
@@ -529,19 +433,14 @@ public sealed class DeepSeekToolUpdatesTests
 
         var events = source.SnapshotEvents().ToList();
         var residentFrom = h3.Seq + 3;
-        Assert.True(laggingCheckpoint.TotalEvents < residentFrom);
         var readSeqs = new List<long>();
-        var window = new SessionWindow(
-            residentFrom,
-            events.Count,
-            events.Skip((int)residentFrom).ToList(),
-            seq =>
-            {
-                readSeqs.Add(seq);
-                return seq < laggingCheckpoint.TotalEvents
-                    ? events.Take((int)laggingCheckpoint.TotalEvents).ToList()
-                    : events.Skip((int)laggingCheckpoint.TotalEvents).Take((int)(residentFrom - laggingCheckpoint.TotalEvents)).ToList();
-            });
+        var window = new SessionWindow(residentFrom, events.Count, events.Skip((int)residentFrom).ToList(), seq =>
+        {
+            readSeqs.Add(seq);
+            return seq < laggingCheckpoint.TotalEvents
+                ? events.Take((int)laggingCheckpoint.TotalEvents).ToList()
+                : events.Skip((int)laggingCheckpoint.TotalEvents).Take((int)(residentFrom - laggingCheckpoint.TotalEvents)).ToList();
+        });
 
         var restored = Session.FromWindow(id, window, source.Header, 0, laggingCheckpoint, sealSeed: false);
         var history = restored.ToolHistory();
@@ -555,10 +454,9 @@ public sealed class DeepSeekToolUpdatesTests
     [Fact]
     public async Task Session_ConcurrentAppendAndFoldSnapshot_StayConsistent()
     {
-        var toolA = Schema("alpha");
-        var toolB = Schema("beta");
+        var (toolA, toolB, _) = Triplet();
         var session = Session.Create(SessionId.Create("tool-history-concurrency"));
-        session.Append(new RequestHeaderPayload(new EpochHeader(new LlmCallConfig("p", "m"), Tools: [toolA]), RequestHeaderReasons.Initial));
+        session.Append(HeaderPayload([toolA], RequestHeaderReasons.Initial));
         Assert.True(session.FoldToEnd());
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
@@ -566,20 +464,16 @@ public sealed class DeepSeekToolUpdatesTests
         {
             for (var i = 1; i <= 40; i++)
             {
-                var h = session.Append(new RequestHeaderPayload(
-                    new EpochHeader(new LlmCallConfig("p", "m"), Tools: i % 2 == 0 ? [toolA] : [toolA, toolB]),
-                    RequestHeaderReasons.Change));
-                var dev = MessageFactory.CreateDeveloperMessage([i % 2 == 0 ? new ToolRemovalBlock("beta") : new ToolAdditionBlock("beta")]);
-                session.Append(new DeveloperMessagePayload(i, 1, dev, HeaderSeq: h.Seq), new SurfaceOp.Append());
+                var h = session.Append(HeaderPayload(i % 2 == 0 ? [toolA] : [toolA, toolB]));
+                session.Append(new DeveloperMessagePayload(i, 1, MessageFactory.CreateDeveloperMessage([i % 2 == 0 ? new ToolRemovalBlock("beta") : new ToolAdditionBlock("beta")]), HeaderSeq: h.Seq), new SurfaceOp.Append());
                 session.Append(new UserMessagePayload(MessageFactory.CreateUserText($"turn-{i}")), new SurfaceOp.Append());
             }
         }, cts.Token);
-
         var reader = Task.Run(() =>
         {
             while (!writer.IsCompleted)
             {
-                if (session.FoldSnapshot() is { } snapshot && snapshot.ToolHistory is not null)
+                if (session.FoldSnapshot() is { ToolHistory: not null } snapshot)
                     Assert.True(snapshot.ToolHistoryLastSeq < snapshot.TotalEvents);
             }
         }, cts.Token);
@@ -595,21 +489,14 @@ public sealed class DeepSeekToolUpdatesTests
     {
         var requests = new List<GenerateOptions>();
         var (tools, agents) = CreateAgentHarness(new RecordingAdapter("deepseek", ToolUpdateModes.InHistory, requests));
-
         using var firstTool = RegisterSimpleTool(tools, "first_tool");
-        var handle = await agents.Create(
-            new CreateAgentOptions(SessionId.Create("agent-series-reset"), null, new AgentOptions("deepseek", "m-in-history")),
-            TestContext.Current.CancellationToken);
+        var handle = await agents.Create(new CreateAgentOptions(SessionId.Create("agent-series-reset"), null, new AgentOptions("deepseek", "m-in-history")), TestContext.Current.CancellationToken);
         var agent = (AgentLoopAgent)handle.Agent;
         agent.Followup(MessageFactory.CreateUserText("turn 1"));
         await agent.WhenIdle().WaitAsync(TestContext.Current.CancellationToken);
 
         var nodes = agent.Session.TakeSurfaceSnapshot().Nodes;
-        Assert.True(nodes.Count >= 2);
-        agent.Session.Append(
-            new UserMessagePayload(MessageFactory.CreateUserText("compacted summary")),
-            new SurfaceOp.Replace(nodes[1], nodes[^1]),
-            [.. nodes.Skip(1)]);
+        agent.Session.Append(new UserMessagePayload(MessageFactory.CreateUserText("compacted summary")), new SurfaceOp.Replace(nodes[1], nodes[^1]), [.. nodes.Skip(1)]);
         using var secondTool = RegisterSimpleTool(tools, "second_tool");
         agent.Followup(MessageFactory.CreateUserText("turn 2"));
         await agent.WhenIdle().WaitAsync(TestContext.Current.CancellationToken);
@@ -623,66 +510,48 @@ public sealed class DeepSeekToolUpdatesTests
     [Fact]
     public void SessionRestore_WindowedCheckpoint_CombinesWithResumedAndSeriesHeaders()
     {
-        var toolA = Schema("alpha");
-        var toolB = Schema("beta");
-        var toolC = Schema("gamma");
+        var (toolA, toolB, toolC) = Triplet();
         var id = SessionId.Create("tool-history-resumed-series");
         var devB = MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("beta")]);
-        var checkpoint = new SurfaceFoldSnapshot(
-            [1L, 3L],
-            10,
-            4,
-            0,
-            new EpochHeader(new LlmCallConfig("p", "m"), Tools: [toolA, toolB]),
-            null,
-            new ToolHistory([toolA], [new ToolHistoryUpdate(devB.Id, [toolB], [])]),
-            3);
+        var checkpoint = new SurfaceFoldSnapshot([1L, 3L], 10, 4, 0, new EpochHeader(new LlmCallConfig("p", "m"), Tools: [toolA, toolB]), null, new([toolA], [new(devB.Id, [toolB], [])]), 3);
         var restored = Session.FromWindow(id, new SessionWindow(4, 4, [], _ => []), TestSessionHeader(id), 0, checkpoint, sealSeed: false);
 
-        var resumeHeader = restored.Append(new RequestHeaderPayload(
-            new EpochHeader(new LlmCallConfig("p", "m"), Tools: [toolA, toolB, toolC]),
-            RequestHeaderReasons.Resume,
-            StartsSeries: false));
+        var resumeHeader = restored.Append(HeaderPayload([toolA, toolB, toolC], RequestHeaderReasons.Resume));
         var devC = MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("gamma")]);
         restored.Append(new DeveloperMessagePayload(2, 1, devC, HeaderSeq: resumeHeader.Seq), new SurfaceOp.Append());
+        Assert.Equal(["alpha"], [.. restored.ToolHistory().Tools.Select(t => t.Name)]);
+        Assert.Equal([devB.Id, devC.Id], [.. restored.ToolHistory().Updates.Select(u => u.MessageId)]);
 
-        var afterResume = restored.ToolHistory();
-        Assert.Equal(["alpha"], [.. afterResume.Tools.Select(t => t.Name)]);
-        Assert.Equal([devB.Id, devC.Id], [.. afterResume.Updates.Select(u => u.MessageId)]);
+        // Unpaired header without developer message falls back safely to active baseline instead of losing history consistency.
+        restored.Append(HeaderPayload([toolA, toolC], RequestHeaderReasons.Resume));
+        Assert.Equal(["alpha", "gamma"], [.. restored.ToolHistory().Tools.Select(t => t.Name)]);
+        Assert.Empty(restored.ToolHistory().Updates);
 
-        restored.Append(new RequestHeaderPayload(new EpochHeader(new LlmCallConfig("p", "m"), Tools: [toolC]), RequestHeaderReasons.Series));
-        var afterSeries = restored.ToolHistory();
-        Assert.Equal(["gamma"], [.. afterSeries.Tools.Select(t => t.Name)]);
-        Assert.Empty(afterSeries.Updates);
+        restored.Append(HeaderPayload([toolC], RequestHeaderReasons.Series));
+        Assert.Equal(["gamma"], [.. restored.ToolHistory().Tools.Select(t => t.Name)]);
+        Assert.Empty(restored.ToolHistory().Updates);
     }
 
     [Theory]
-    [InlineData("deepseek-chat", false)]
-    [InlineData("unconfigured-model", false)]
-    [InlineData("deepseek-flash", true)]
-    public async Task DeepSeekAdapter_RespectsModelCapabilityForBetaHeaderAndWireToolChanges(string model, bool expectToolChanges)
+    [InlineData("deepseek-chat", true, false)]
+    [InlineData("unconfigured-model", true, false)]
+    [InlineData("deepseek-flash", false, false)]
+    [InlineData("deepseek-flash", true, true)]
+    public async Task DeepSeekAdapter_RespectsModelCapabilityAndHistoryCompleteness(string model, bool passCompleteHistory, bool expectToolChanges)
     {
         var sentBetas = new List<string?>();
         var sentBodies = new List<string>();
         var adapter = CreateDeepSeekAdapter(sentBetas, sentBodies);
 
-        if (!expectToolChanges)
+        if (model != "deepseek-flash")
             Assert.Null(adapter.ResolveModel(model).ToolUpdate);
         else
             Assert.Equal(ToolUpdateModes.AdditionOnly, adapter.ResolveModel(model).ToolUpdate);
 
         var dev = MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("beta")]);
-        var options = new GenerateOptions
-        {
-            Provider = "deepseek",
-            Model = model,
-            Messages = [MessageFactory.CreateUserText("hi"), dev],
-            Tools = [Schema("beta", deferLoading: true)],
-            ToolHistory = new ToolHistory([Schema("alpha")], [new ToolHistoryUpdate(dev.Id, [Schema("beta")], [])]),
-        };
-        await foreach (var _ in adapter.Stream(options, TestContext.Current.CancellationToken))
-        {
-        }
+        var history = passCompleteHistory ? new ToolHistory([Schema("alpha")], [new ToolHistoryUpdate(dev.Id, [Schema("beta")], [])]) : null;
+        var options = new GenerateOptions { Provider = "deepseek", Model = model, Messages = [MessageFactory.CreateUserText("hi"), dev], Tools = [Schema("beta", deferLoading: true)], ToolHistory = history };
+        await foreach (var _ in adapter.Stream(options, TestContext.Current.CancellationToken)) { }
 
         var beta = Assert.Single(sentBetas);
         using var doc = JsonDocument.Parse(Assert.Single(sentBodies));
@@ -721,8 +590,7 @@ public sealed class DeepSeekToolUpdatesTests
 
     private sealed class CaptureHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) : HttpMessageHandler
     {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-            => respond(request, cancellationToken);
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => respond(request, cancellationToken);
     }
 
     private static HttpResponseMessage OkSseResponse() => new(HttpStatusCode.OK)

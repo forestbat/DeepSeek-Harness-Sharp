@@ -18,7 +18,7 @@ public sealed record ToolSchema(string Name, string Description, JsonObject Para
 public sealed record ToolHistoryUpdate(
     MessageId MessageId,
     IReadOnlyList<ToolSchema> Additions,
-    IReadOnlyList<string>? Removals = null);
+    IReadOnlyList<string> Removals);
 
 public sealed record ToolHistory(
     IReadOnlyList<ToolSchema> Tools,

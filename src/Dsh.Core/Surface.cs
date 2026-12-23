@@ -62,12 +62,8 @@ public static class Surface
 
             if (!isDeveloperEvent)
             {
-                var content = message.Content;
-                for (var i = 0; i < content.Count; i++)
-                {
-                    if (content[i] is ToolAdditionBlock or ToolRemovalBlock)
-                        throw new InvalidOperationException($"session event \"{sessionEvent.Type}\" cannot carry tool change blocks");
-                }
+                if (ContainsToolChangeBlock(message.Content))
+                    throw new InvalidOperationException($"session event \"{sessionEvent.Type}\" cannot carry tool change blocks");
                 return;
             }
         }
@@ -82,10 +78,15 @@ public static class Surface
         var hasAddition = false;
         for (var i = 0; i < devContent.Count; i++)
         {
-            if (devContent[i] is ToolAdditionBlock)
+            switch (devContent[i])
             {
-                hasAddition = true;
-                break;
+                case ToolAdditionBlock:
+                    hasAddition = true;
+                    break;
+                case ToolRemovalBlock removal when string.IsNullOrWhiteSpace(removal.ToolName):
+                    throw new InvalidOperationException("tool-removal requires a nonempty toolName");
+                case ToolResultBlock nested when ContainsToolChangeBlock(nested.Content):
+                    throw new InvalidOperationException("developer/message tool-result cannot nest tool change blocks");
             }
         }
         if (!hasAddition)
@@ -112,6 +113,18 @@ public static class Surface
                 throw new InvalidOperationException(
                     $"developer/message tool-addition \"{addition.ToolName}\" must name exactly one tool in headerSeq {headerSeq}");
         }
+    }
+
+    private static bool ContainsToolChangeBlock(IReadOnlyList<ContentBlock> content)
+    {
+        for (var i = 0; i < content.Count; i++)
+        {
+            if (content[i] is ToolAdditionBlock or ToolRemovalBlock)
+                return true;
+            if (content[i] is ToolResultBlock nested && ContainsToolChangeBlock(nested.Content))
+                return true;
+        }
+        return false;
     }
 
     private static int CountToolMatches(IReadOnlyList<ToolSchema> tools, string toolName)

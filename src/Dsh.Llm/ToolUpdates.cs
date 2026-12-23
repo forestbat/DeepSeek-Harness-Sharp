@@ -37,30 +37,12 @@ public static class ToolUpdates
         return new ProjectedToolUpdates(projectedMessages, projectedTools);
     }
 
-    /** Rebases tool history for addition-only routes by folding removals and empty baselines into the baseline schema list. */
     public static ToolHistory RebaseAdditionOnly(ToolHistory history)
     {
         if (!NeedsAdditionOnlyRebase(history))
             return history;
-
-        var available = BuildAvailableMap(history.Tools, stripDeferred: true);
-        var baseline = history.Tools;
-        var retainedFrom = 0;
-        for (var index = 0; index < history.Updates.Count; index++)
-        {
-            var update = history.Updates[index];
-            var wasEmpty = available.Count == 0 && update.Additions.Count > 0;
-            var removalCount = ApplyUpdate(available, update, stripDeferred: true);
-            if (wasEmpty || removalCount > 0)
-            {
-                baseline = [.. available.Values];
-                retainedFrom = index + 1;
-            }
-        }
-
-        return retainedFrom == 0
-            ? history
-            : new ToolHistory(baseline, [.. history.Updates.Skip(retainedFrom)]);
+        var (rebased, _) = ReplayPrefix(history, rebaseAdditionOnly: true, cutoffIndex: history.Updates.Count - 1);
+        return rebased;
     }
 
     private static HashSet<MessageId>? CollectDeveloperIds(IReadOnlyList<Message> messages)
@@ -144,21 +126,40 @@ public static class ToolUpdates
         }
         if (lastMissing < 0)
             return (history, null);
+        return ReplayPrefix(history, rebaseAdditionOnly: false, cutoffIndex: lastMissing);
+    }
 
+    private static (ToolHistory History, HashSet<MessageId>? Ids) ReplayPrefix(
+        ToolHistory history,
+        bool rebaseAdditionOnly,
+        int cutoffIndex)
+    {
         var available = BuildAvailableMap(history.Tools, stripDeferred: true);
-        for (var i = 0; i <= lastMissing; i++)
-            ApplyUpdate(available, history.Updates[i], stripDeferred: true);
+        IReadOnlyList<ToolSchema> baseline = rebaseAdditionOnly ? [.. available.Values] : history.Tools;
+        var retainedFrom = 0;
+        for (var index = 0; index <= cutoffIndex; index++)
+        {
+            var update = history.Updates[index];
+            var wasEmpty = available.Count == 0 && update.Additions.Count > 0;
+            ApplyAdditions(available, update.Additions, stripDeferred: true);
+            for (var r = 0; r < update.Removals.Count; r++)
+                available.Remove(update.Removals[r]);
+            if (!rebaseAdditionOnly || wasEmpty || update.Removals.Count > 0)
+            {
+                baseline = [.. available.Values];
+                retainedFrom = index + 1;
+            }
+        }
 
-        var survivingCount = history.Updates.Count - lastMissing - 1;
-        IReadOnlyList<ToolSchema> baseline = [.. available.Values];
-        if (survivingCount == 0)
+        var survivingCount = history.Updates.Count - retainedFrom;
+        if (survivingCount <= 0)
             return (new ToolHistory(baseline, []), []);
 
         var survivingUpdates = new ToolHistoryUpdate[survivingCount];
         var survivingIds = new HashSet<MessageId>(survivingCount);
         for (var i = 0; i < survivingCount; i++)
         {
-            var update = history.Updates[lastMissing + 1 + i];
+            var update = history.Updates[retainedFrom + i];
             survivingUpdates[i] = update;
             survivingIds.Add(update.MessageId);
         }
@@ -189,28 +190,26 @@ public static class ToolUpdates
         }
     }
 
-    private static int ApplyUpdate(Dictionary<string, ToolSchema> available, ToolHistoryUpdate update, bool stripDeferred)
-    {
-        ApplyAdditions(available, update.Additions, stripDeferred);
-        if (update.Removals is not { Count: > 0 } removals)
-            return 0;
-        for (var i = 0; i < removals.Count; i++)
-            available.Remove(removals[i]);
-        return removals.Count;
-    }
-
     private static bool NeedsAdditionOnlyRebase(ToolHistory history)
     {
+        for (var i = 0; i < history.Tools.Count; i++)
+        {
+            if (history.Tools[i].DeferLoading == true)
+                return true;
+        }
         if (history.Updates.Count == 0)
             return false;
         var emptyBaseline = history.Tools.Count == 0;
         for (var i = 0; i < history.Updates.Count; i++)
         {
             var update = history.Updates[i];
-            if (update.Removals is { Count: > 0 })
+            if (update.Removals.Count > 0 || (emptyBaseline && update.Additions.Count > 0))
                 return true;
-            if (emptyBaseline && update.Additions.Count > 0)
-                return true;
+            for (var j = 0; j < update.Additions.Count; j++)
+            {
+                if (update.Additions[j].DeferLoading == true)
+                    return true;
+            }
         }
         return false;
     }

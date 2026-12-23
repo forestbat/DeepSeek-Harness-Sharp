@@ -288,7 +288,7 @@ public sealed class DeepSeekAdapter : LlmAdapter
         var defaultMaxTokens = listed?.MaxOutputTokens ?? configured?.MaxOutputTokens ?? connection.MaxTokens;
         var inHistory = ResolveSystemPromptUpdate(configured, listed) == SystemPromptUpdateModes.InHistory;
         var toolUpdate = ResolveToolUpdate(configured, listed, options.Model);
-        var toolUpdateEnabled = !string.IsNullOrEmpty(toolUpdate);
+        var toolUpdateEnabled = !string.IsNullOrEmpty(toolUpdate) && options.ToolHistory is { IsComplete: true };
         var effectiveOptions = options;
         if (!toolUpdateEnabled)
         {

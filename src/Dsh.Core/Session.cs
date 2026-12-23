@@ -244,20 +244,16 @@ public sealed class Session
      */
     public SurfaceFoldSnapshot? FoldSnapshot()
     {
-        // Catch up any pending surface delta (which may decode prefix pages) outside _writeGate first.
+        // Catch up pending surface deltas outside _writeGate so prefix page decoding never runs under the session write lock.
         if (_surfaceManager.FoldedThrough < 0)
             return null;
-        for (var pass = 0; pass < 2; pass++)
-        {
+        for (var pass = 0; pass < 8 && _surfaceManager.FoldedThrough + 1 < Volatile.Read(ref _snapshot).Total; pass++)
             _ = _surfaceManager.Nodes;
-            if (_surfaceManager.FoldedThrough + 1 >= Volatile.Read(ref _snapshot).Total)
-                break;
-        }
 
         // Lock ordering keeps _writeGate outside Surface.Manager._gate while capturing surface and tool history atomically.
         lock (_writeGate)
         {
-            if (_surfaceManager.FoldedThrough < 0)
+            if (_surfaceManager.FoldedThrough < 0 || _surfaceManager.FoldedThrough + 1 < _residentFrom)
                 return null;
             var (nodes, foldedThrough, generation) = _surfaceManager.TakeFoldSnapshot();
             var folded = foldedThrough + 1;
@@ -729,11 +725,8 @@ public sealed class Session
 
     public ToolHistory ToolHistory(bool additionOnly = false)
     {
-        lock (_writeGate)
-        {
-            if (_toolHistorySynced)
-                return _toolHistoryFold.Snapshot(additionOnly);
-        }
+        if (TrySyncedToolHistory(additionOnly) is { } ready)
+            return ready;
 
         lock (_toolHistoryLoadGate)
         {
@@ -759,22 +752,27 @@ public sealed class Session
                         return _toolHistoryFold.Snapshot(additionOnly);
                     if (!failed && _adoptedToolHistoryThrough != scanFrom)
                         continue;
-                    if (!failed)
-                    {
-                        if (scanFrom == 0)
-                            _toolHistoryFold.Reset();
-                        ApplyToolEventsLocked(_toolHistoryFold, prefixEvents, scanFrom, residentFrom);
-                        _toolHistorySynced = true;
-                        return _toolHistoryFold.Snapshot(additionOnly);
-                    }
 
-                    // Keep _toolHistorySynced false on read failure so later calls retry without persisting an incomplete fold.
-                    var incomplete = scanFrom > 0 ? _toolHistoryFold.Clone() : new ToolHistoryFold();
-                    ApplyToolEventsLocked(incomplete, prefixEvents, scanFrom, residentFrom);
-                    return incomplete.Snapshot(additionOnly) with { IsComplete = false };
+                    var target = failed
+                        ? scanFrom > 0 ? _toolHistoryFold.Clone() : new ToolHistoryFold()
+                        : _toolHistoryFold;
+                    if (!failed && scanFrom == 0)
+                        target.Reset();
+                    ApplyToolEventsLocked(target, prefixEvents, scanFrom, residentFrom);
+                    if (!failed)
+                        _toolHistorySynced = true;
+                    return failed
+                        ? target.Snapshot(additionOnly) with { IsComplete = false }
+                        : target.Snapshot(additionOnly);
                 }
             }
         }
+    }
+
+    private ToolHistory? TrySyncedToolHistory(bool additionOnly)
+    {
+        lock (_writeGate)
+            return _toolHistorySynced ? _toolHistoryFold.Snapshot(additionOnly) : null;
     }
 
     private void ApplyToolEventsLocked(ToolHistoryFold target, List<SessionEvent> prefixEvents, long scanFrom, long residentFrom)
@@ -807,18 +805,18 @@ public sealed class Session
         while (seq < residentFrom)
         {
             var (page, failed) = pages.ReadBlock(seq);
-            if (failed || page is null || page.Length == 0)
+            if (failed || page is null || page.Length == 0 || page[0].Seq > seq || page[^1].Seq < seq)
                 return (collected, true);
+            var expected = page[0].Seq;
             for (var i = 0; i < page.Length; i++)
             {
                 var ev = page[i];
+                if (ev.Seq != expected++)
+                    return (collected, true);
                 if (ev.Seq >= seq && ev.Seq < residentFrom && ev.Type is SessionEventTypes.RequestHeader or SessionEventTypes.DeveloperMessage)
                     collected.Add(ev);
             }
-            var nextSeq = page[^1].Seq + 1;
-            if (nextSeq <= seq)
-                return (collected, true);
-            seq = nextSeq;
+            seq = page[^1].Seq + 1;
         }
         return (collected, false);
     }
@@ -966,9 +964,24 @@ public sealed class Session
                 else
                 {
                     var stored = new SessionEvent[events.Count];
+                    var baseSeq = events[0].Seq;
+                    var contiguous = true;
                     for (var index = 0; index < events.Count; index += 1)
-                        stored[index] = events[index];
-                    block = new Block(stored[0].Seq, stored);
+                    {
+                        var ev = events[index];
+                        if (ev.Seq != baseSeq + index)
+                            contiguous = false;
+                        stored[index] = ev;
+                    }
+                    if (!cacheUnavailable && (!contiguous || baseSeq > seq || stored[^1].Seq < seq))
+                    {
+                        block = new Block(seq, null);
+                        failed = true;
+                    }
+                    else
+                    {
+                        block = new Block(baseSeq, stored);
+                    }
                 }
             }
             catch (Exception error) when (error is IOException or FormatException or InvalidOperationException)

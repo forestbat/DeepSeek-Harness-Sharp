@@ -66,6 +66,35 @@ internal static class SurfaceFoldCodec
         return JsonSerializer.SerializeToUtf8Bytes(meta, DshCoreJsonContext.Default.SurfaceFoldMeta);
     }
 
+    /** Per-persistence single-slot cache avoiding cross-session static retention while skipping unchanged checkpoint re-encoding. */
+    internal sealed class MetaCache
+    {
+        private readonly Lock _gate = new();
+        private EpochHeader? _header;
+        private RequestContextPayload? _context;
+        private ToolHistory? _toolHistory;
+        private long? _lastSeq;
+        private byte[]? _bytes;
+
+        public byte[] Encode(SurfaceFoldSnapshot fold)
+        {
+            lock (_gate)
+            {
+                if (_bytes is not null && ReferenceEquals(_header, fold.RequestHeader)
+                    && ReferenceEquals(_context, fold.RequestContext) && ReferenceEquals(_toolHistory, fold.ToolHistory)
+                    && _lastSeq == fold.ToolHistoryLastSeq)
+                    return _bytes;
+            }
+            var encoded = EncodeMeta(fold);
+            lock (_gate)
+            {
+                (_header, _context, _toolHistory, _lastSeq, _bytes) =
+                    (fold.RequestHeader, fold.RequestContext, fold.ToolHistory, fold.ToolHistoryLastSeq, encoded);
+            }
+            return encoded;
+        }
+    }
+
     public static SurfaceFoldMeta? DecodeMeta(byte[] payload)
     {
         try

@@ -12,6 +12,7 @@ internal sealed class ToolHistoryFold
 
     private readonly List<ToolSchema> _pool = [];
     private readonly Dictionary<string, int> _poolLookup = new(StringComparer.Ordinal);
+    private readonly Dictionary<ToolSchema, int> _poolRefs = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<long, IReadOnlyList<int>> _headers = [];
     private readonly Dictionary<string, int> _declared = new(StringComparer.Ordinal);
     private readonly HashSet<string> _availableSet = new(StringComparer.Ordinal);
@@ -23,28 +24,27 @@ internal sealed class ToolHistoryFold
     private ToolHistory? _cachedSnapshot;
     private ToolHistory? _cachedAdditionOnlySnapshot;
 
+    public ToolHistoryFold() { }
+
+    private ToolHistoryFold(ToolHistoryFold source)
+    {
+        _pool.AddRange(source._pool);
+        _poolLookup = new(source._poolLookup, StringComparer.Ordinal);
+        _poolRefs = new(source._poolRefs, ReferenceEqualityComparer.Instance);
+        _headers = new(source._headers);
+        _declared = new(source._declared, StringComparer.Ordinal);
+        _availableSet = new(source._availableSet, StringComparer.Ordinal);
+        _active = [.. source._active];
+        _baselineSeq = source._baselineSeq;
+        _seriesTools = [.. source._seriesTools];
+        _seriesUpdates.AddRange(source._seriesUpdates);
+        _fallbackHeader = source._fallbackHeader;
+        LastEventSeq = source.LastEventSeq;
+    }
+
     public long LastEventSeq { get; private set; } = -1;
 
-    public ToolHistoryFold Clone()
-    {
-        var copy = new ToolHistoryFold();
-        copy._pool.AddRange(_pool);
-        foreach (var (json, id) in _poolLookup)
-            copy._poolLookup[json] = id;
-        foreach (var (seq, ids) in _headers)
-            copy._headers[seq] = ids;
-        foreach (var (name, id) in _declared)
-            copy._declared[name] = id;
-        foreach (var name in _availableSet)
-            copy._availableSet.Add(name);
-        copy._active = [.. _active];
-        copy._baselineSeq = _baselineSeq;
-        copy._seriesTools = [.. _seriesTools];
-        copy._seriesUpdates.AddRange(_seriesUpdates);
-        copy._fallbackHeader = _fallbackHeader;
-        copy.LastEventSeq = LastEventSeq;
-        return copy;
-    }
+    public ToolHistoryFold Clone() => new(this);
 
     public void Reset()
     {
@@ -79,50 +79,33 @@ internal sealed class ToolHistoryFold
     public void Restore(ToolHistory history, IReadOnlyList<ToolSchema>? latestHeaderTools = null, long lastEventSeq = -1)
     {
         Reset();
-        _baselineSeq = 0;
-        var baseIds = InternTools(history.Tools);
+        var baseIds = EstablishBaseline(0, history.Tools);
         var activeIds = new Dictionary<string, int>(history.Tools.Count + history.Updates.Count, StringComparer.Ordinal);
         for (var i = 0; i < history.Tools.Count; i++)
-        {
-            var tool = history.Tools[i];
-            _declared[tool.Name] = baseIds[i];
-            _availableSet.Add(tool.Name);
-            activeIds[tool.Name] = baseIds[i];
-        }
-        _seriesTools = [.. baseIds];
+            activeIds[history.Tools[i].Name] = baseIds[i];
 
         foreach (var update in history.Updates)
         {
             var addIds = InternTools(update.Additions);
             for (var i = 0; i < update.Additions.Count; i++)
             {
-                var tool = update.Additions[i];
-                _declared[tool.Name] = addIds[i];
-                _availableSet.Add(tool.Name);
-                activeIds[tool.Name] = addIds[i];
+                var name = update.Additions[i].Name;
+                _declared[name] = addIds[i];
+                _availableSet.Add(name);
+                activeIds[name] = addIds[i];
             }
-            var removals = update.Removals ?? [];
-            if (removals.Count > 0)
+            foreach (var removal in update.Removals)
             {
-                for (var i = 0; i < removals.Count; i++)
-                {
-                    _availableSet.Remove(removals[i]);
-                    activeIds.Remove(removals[i]);
-                }
+                _availableSet.Remove(removal);
+                activeIds.Remove(removal);
             }
-            _seriesUpdates.Add(new StoredUpdate(update.MessageId, addIds, removals));
+            _seriesUpdates.Add(new StoredUpdate(update.MessageId, addIds, update.Removals));
         }
 
-        if (latestHeaderTools is { Count: > 0 })
-        {
-            var headerIds = MatchActiveIds(latestHeaderTools, activeIds) ?? InternTools(latestHeaderTools);
-            _active = headerIds;
-            _fallbackHeader = headerIds;
-        }
-        else
-        {
-            _active = [.. activeIds.Values];
-        }
+        _active = latestHeaderTools is { Count: > 0 }
+            ? MatchActiveIds(latestHeaderTools, activeIds) ?? InternTools(latestHeaderTools)
+            : [.. activeIds.Values];
+        _fallbackHeader = latestHeaderTools is { Count: > 0 } ? _active : null;
         LastEventSeq = lastEventSeq;
         InvalidateCache();
     }
@@ -154,6 +137,7 @@ internal sealed class ToolHistoryFold
         return new ToolHistory(LookupTools(baselineTools), updates);
     }
 
+    // Non-resetting header tool changes expect a paired developer delta; unpaired headers fall back to the active baseline in BuildSnapshot.
     private void ApplyHeader(long seq, RequestHeaderPayload payload)
     {
         LastEventSeq = Math.Max(LastEventSeq, seq);
@@ -167,22 +151,28 @@ internal sealed class ToolHistoryFold
             || payload.StartsSeries
             || redeclared)
         {
-            ClearSeriesState();
-            ids = InternTools(tools);
-            _baselineSeq = seq;
-            for (var index = 0; index < tools.Count; index++)
-            {
-                var tool = tools[index];
-                _declared[tool.Name] = ids[index];
-                _availableSet.Add(tool.Name);
-            }
-            _seriesTools = [.. ids];
+            ids = EstablishBaseline(seq, tools);
         }
 
         _headers[seq] = ids!;
         _fallbackHeader = ids;
         _active = [.. ids!];
         InvalidateCache();
+    }
+
+    private List<int> EstablishBaseline(long seq, IReadOnlyList<ToolSchema> tools)
+    {
+        ClearSeriesState();
+        var ids = InternTools(tools);
+        _baselineSeq = seq;
+        for (var index = 0; index < tools.Count; index++)
+        {
+            var name = tools[index].Name;
+            _declared[name] = ids[index];
+            _availableSet.Add(name);
+        }
+        _seriesTools = [.. ids];
+        return ids;
     }
 
     private void ApplyDeveloper(long seq, DeveloperMessagePayload payload)
@@ -276,6 +266,7 @@ internal sealed class ToolHistoryFold
     {
         _pool.Clear();
         _poolLookup.Clear();
+        _poolRefs.Clear();
         _headers.Clear();
         _declared.Clear();
         _availableSet.Clear();
@@ -300,6 +291,8 @@ internal sealed class ToolHistoryFold
 
     private int InternTool(ToolSchema tool)
     {
+        if (_poolRefs.TryGetValue(tool, out var cachedId))
+            return cachedId;
         var json = DshJson.Serialize(tool);
         if (!_poolLookup.TryGetValue(json, out var id))
         {
@@ -307,6 +300,7 @@ internal sealed class ToolHistoryFold
             _pool.Add(tool);
             _poolLookup[json] = id;
         }
+        _poolRefs[tool] = id;
         return id;
     }
 

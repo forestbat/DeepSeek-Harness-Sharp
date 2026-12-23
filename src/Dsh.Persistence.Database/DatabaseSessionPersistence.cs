@@ -38,6 +38,7 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
     /** 每个会话"帧序号 → 日志字节区间"的索引: 帧只追加, 建一次后随提交增量延长。 */
     private readonly ConcurrentDictionary<SessionId, FrameOffsetIndex> _byteIndexes = new();
     private EventStore? _store;
+    private readonly SurfaceFoldCodec.MetaCache _metaCache = new();
     private int _pendingCounter;
     private bool _disposed;
 
@@ -854,7 +855,7 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
         if (fold.ClipTo(row.DurabilitySeq) is not { } durable)
             return;
         var encodedNodes = SurfaceFoldCodec.EncodeNodes(durable.Nodes);
-        var meta = SurfaceFoldCodec.EncodeMeta(durable);
+        var meta = _metaCache.Encode(durable);
         Store.Admin(connection => connection.Execute(
             "INSERT OR REPLACE INTO surface_fold(session_id, generation, event_count, replace_generation, nodes, fold_meta, updated_at) " +
             "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",

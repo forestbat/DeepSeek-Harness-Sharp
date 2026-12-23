@@ -43,6 +43,7 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     private readonly JsonlCompression _compression;
     private readonly object _trackerGate = new();
     private readonly Dictionary<SessionId, JsonlSessionHandle?> _writers = [];
+    private readonly SurfaceFoldCodec.MetaCache _metaCache = new();
     /** 每个写句柄一份跨进程写租约: 别的进程只能显式接管, 不能悄悄追加。 */
 
     private readonly Dictionary<SessionId, PendingSession> _pending = [];
@@ -1629,7 +1630,7 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     }
 
     /** 检查点尾部信息: request/header 与 request/context 的折叠值(没有就是 null)。 */
-    private static byte[] EncodeSurfaceMeta(SurfaceFoldSnapshot fold) => SurfaceFoldCodec.EncodeMeta(fold);
+    private byte[] EncodeSurfaceMeta(SurfaceFoldSnapshot fold) => _metaCache.Encode(fold);
 
     /** 表面节点序号按差值 varint 存: 相邻序号通常只差几个到几百个(编码与数据库后端共用)。 */
     private static byte[] EncodeSurfaceNodes(IReadOnlyList<long> nodes) => SurfaceFoldCodec.EncodeNodes(nodes);
