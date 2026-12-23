@@ -962,7 +962,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
             session.Append(new RequestHeaderPayload(header, RequestHeaderReasons.Series));
         }
 
-        if (baseline is not null && headerSeq is { } committedHeaderSeq)
+        if (!startsSeries && baseline is not null && headerSeq is { } committedHeaderSeq)
         {
             var previousTools = baseline.Tools ?? [];
             if (!ToolNamesMatch(previousTools, tools))
@@ -1018,6 +1018,14 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
         var attachments = AttachmentHydration.Collect(
             boundaryMessages,
             _loopCtx.Get<IAttachmentStore>(FileAttachmentStore.ServiceName, false));
+        var toolHistory = !string.IsNullOrEmpty(preparedCall?.ToolUpdate)
+            ? session.ToolHistory(additionOnly: preparedCall.ToolUpdate == ToolUpdateModes.AdditionOnly)
+            : null;
+        if (toolHistory is { IsComplete: false })
+        {
+            Ctx.LoggerFor(LogName).Warn(
+                $"tool history prefix recovery was incomplete for agent={Id}; projecting available tool updates without caching corrupt history");
+        }
         var request = AgentLoopRequestMarker.Mark(new GenerateOptions
         {
             Provider = config.Provider,
@@ -1025,9 +1033,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
             ReasoningEffort = config.ReasoningEffort,
             Messages = boundaryMessages,
             Tools = header.Tools,
-            ToolHistory = !string.IsNullOrEmpty(preparedCall?.ToolUpdate)
-                ? session.ToolHistory(additionOnly: preparedCall.ToolUpdate == ToolUpdateModes.AdditionOnly)
-                : null,
+            ToolHistory = toolHistory,
             Temperature = config.Temperature,
             MaxTokens = config.MaxTokens,
             Stop = config.Stop,

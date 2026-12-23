@@ -48,6 +48,7 @@ public sealed class Session
     private RequestContextPayload? _contextFold;
     private string? _workingDirectoryFold;
     private readonly ToolHistoryFold _toolHistoryFold = new();
+    private readonly Lock _toolHistoryLoadGate = new();
     private bool _toolHistorySynced = true;
     private long _adoptedToolHistoryThrough;
     private List<Message> _derived = [];
@@ -131,7 +132,7 @@ public sealed class Session
                 adoptedToolHistory,
                 adoptedSurface.RequestHeader?.Tools,
                 adoptedSurface.ToolHistoryLastSeq ?? -1);
-            _toolHistorySynced = true;
+            _toolHistorySynced = _adoptedToolHistoryThrough >= _residentFrom;
         }
         else
         {
@@ -243,22 +244,26 @@ public sealed class Session
      */
     public SurfaceFoldSnapshot? FoldSnapshot()
     {
-        // 先看折叠进度再碰 Nodes: 取 Nodes 会触发"把整条日志折一遍", 那是加载路径上最贵的一步。
-        // 快照记的是**已经折到哪儿**(TotalEvents), 不是日志总长: 读取方(Surface.Manager)从这一条之后接着折,
-        // 于是"只读打开、没折完"也能留下检查点, 下一次打开不必从头再来。一条都没折过就没有可写的。
-        var folded = _surfaceManager.FoldedThrough + 1;
-        if (folded <= 0)
-            return null;
-        var canSaveToolHistory = _toolHistorySynced && _toolHistoryFold.LastEventSeq < folded;
-        return new SurfaceFoldSnapshot(
-            [.. _surfaceManager.Nodes],
-            0,
-            folded,
-            _surfaceManager.ReplaceGeneration,
-            RequestHeader(),
-            RequestContext(),
-            canSaveToolHistory ? _toolHistoryFold.Snapshot() : null,
-            canSaveToolHistory ? _toolHistoryFold.LastEventSeq : null);
+        // Lock ordering keeps _writeGate outside Surface.Manager._gate while capturing surface and tool history atomically.
+        lock (_writeGate)
+        {
+            if (_surfaceManager.FoldedThrough < 0)
+                return null;
+            var (nodes, foldedThrough, generation) = _surfaceManager.TakeFoldSnapshot();
+            var folded = foldedThrough + 1;
+            if (folded <= 0)
+                return null;
+            var canSaveToolHistory = _toolHistorySynced && _toolHistoryFold.LastEventSeq < folded;
+            return new SurfaceFoldSnapshot(
+                nodes,
+                0,
+                folded,
+                generation,
+                Volatile.Read(ref _headerFold),
+                Volatile.Read(ref _contextFold),
+                canSaveToolHistory ? _toolHistoryFold.Snapshot() : null,
+                canSaveToolHistory ? _toolHistoryFold.LastEventSeq : null);
+        }
     }
 
     /**
@@ -269,14 +274,22 @@ public sealed class Session
      */
     public SurfaceFoldSnapshot? FoldSnapshotIfDue()
     {
-        if (_surfaceManager.FoldedThrough <= _checkpointSeq)
+        long checkpointSeq;
+        lock (_writeGate)
+        {
+            if (_surfaceManager.FoldedThrough <= _checkpointSeq)
+                return null;
+            checkpointSeq = _checkpointSeq;
+        }
+        if (LastResidentEventWhere(static sessionEvent => sessionEvent.Type == SessionEventTypes.TurnEnd && sessionEvent.Data is TurnEndPayload) is not { } turnEnd
+            || turnEnd.Seq <= checkpointSeq)
+        {
             return null;
-        if (LastResidentEventWhere(static sessionEvent => sessionEvent.Data is TurnEndPayload) is not { } turnEnd
-            || turnEnd.Seq <= _checkpointSeq)
-            return null;
+        }
         if (FoldSnapshot() is not { } snapshot)
             return null;
-        _checkpointSeq = turnEnd.Seq;
+        lock (_writeGate)
+            _checkpointSeq = Math.Max(_checkpointSeq, turnEnd.Seq);
         return snapshot;
     }
 
@@ -706,59 +719,92 @@ public sealed class Session
 
     public ToolHistory ToolHistory(bool additionOnly = false)
     {
-        SessionEventBlockReader? reader;
-        long residentFrom;
         lock (_writeGate)
         {
             if (_toolHistorySynced)
                 return _toolHistoryFold.Snapshot(additionOnly);
-            reader = _readPage;
-            residentFrom = _residentFrom;
         }
 
-        // 前缀页的磁盘读取放在锁外并按页批量拉取, 避免在 `_writeGate` 内做逐条 I/O。
-        var prefixEvents = ReadPrefixToolEvents(reader, residentFrom);
-        lock (_writeGate)
+        lock (_toolHistoryLoadGate)
         {
-            if (!_toolHistorySynced)
+            while (true)
             {
-                _toolHistoryFold.Reset();
-                for (var i = 0; i < prefixEvents.Count; i++)
-                    _toolHistoryFold.Apply(prefixEvents[i]);
-                for (var i = 0; i < _count; i++)
+                BlockCache? pages;
+                long residentFrom;
+                long scanFrom;
+                lock (_writeGate)
                 {
-                    if (_buffer[i].Type is SessionEventTypes.RequestHeader or SessionEventTypes.DeveloperMessage)
-                        _toolHistoryFold.Apply(_buffer[i]);
+                    if (_toolHistorySynced)
+                        return _toolHistoryFold.Snapshot(additionOnly);
+                    pages = _pages;
+                    residentFrom = _residentFrom;
+                    scanFrom = _adoptedToolHistoryThrough;
                 }
-                _toolHistorySynced = true;
+
+                // Prefix gap reads run outside _writeGate through BlockCache under _toolHistoryLoadGate so concurrent callers coalesce.
+                var (prefixEvents, failed) = ReadPrefixToolEvents(pages, scanFrom, residentFrom);
+                lock (_writeGate)
+                {
+                    if (_toolHistorySynced)
+                        return _toolHistoryFold.Snapshot(additionOnly);
+                    if (!failed && _adoptedToolHistoryThrough != scanFrom)
+                        continue;
+                    if (!failed)
+                    {
+                        if (scanFrom == 0)
+                            _toolHistoryFold.Reset();
+                        ApplyToolEventsLocked(_toolHistoryFold, prefixEvents, scanFrom, residentFrom);
+                        _toolHistorySynced = true;
+                        return _toolHistoryFold.Snapshot(additionOnly);
+                    }
+
+                    // Keep _toolHistorySynced false on read failure so later calls retry without persisting an incomplete fold.
+                    var incomplete = new ToolHistoryFold();
+                    if (scanFrom > 0)
+                        incomplete.Restore(_toolHistoryFold.Snapshot(), _headerFold?.Tools, _toolHistoryFold.LastEventSeq);
+                    ApplyToolEventsLocked(incomplete, prefixEvents, scanFrom, residentFrom);
+                    return incomplete.Snapshot(additionOnly) with { IsComplete = false };
+                }
             }
-            return _toolHistoryFold.Snapshot(additionOnly);
         }
     }
 
-    private static List<SessionEvent> ReadPrefixToolEvents(SessionEventBlockReader? reader, long residentFrom)
+    private void ApplyToolEventsLocked(ToolHistoryFold target, List<SessionEvent> prefixEvents, long scanFrom, long residentFrom)
+    {
+        for (var i = 0; i < prefixEvents.Count; i++)
+            target.Apply(prefixEvents[i]);
+        var skipBefore = Math.Max(scanFrom, residentFrom);
+        for (var i = 0; i < _count; i++)
+        {
+            var ev = _buffer[i];
+            if (ev.Seq < skipBefore)
+            {
+                if (scanFrom > 0 && ev.Seq < scanFrom && ev.Type == SessionEventTypes.RequestHeader && ev.Data is RequestHeaderPayload header)
+                    target.CacheHeader(ev.Seq, header);
+                continue;
+            }
+            if (ev.Type is SessionEventTypes.RequestHeader or SessionEventTypes.DeveloperMessage)
+                target.Apply(ev);
+        }
+    }
+
+    private static (List<SessionEvent> Events, bool Failed) ReadPrefixToolEvents(BlockCache? pages, long scanFrom, long residentFrom)
     {
         var collected = new List<SessionEvent>();
-        if (reader is null || residentFrom <= 0)
-            return collected;
-        long seq = 0;
+        if (pages is null || residentFrom <= scanFrom)
+            return (collected, false);
+        var seq = scanFrom;
         while (seq < residentFrom)
         {
-            IReadOnlyList<SessionEvent> page;
-            try
-            {
-                page = reader(seq);
-            }
-            catch (Exception error) when (error is IOException or FormatException or InvalidOperationException)
-            {
+            var (page, failed) = pages.ReadBlock(seq);
+            if (failed)
+                return (collected, true);
+            if (page is null || page.Length == 0)
                 break;
-            }
-            if (page.Count == 0)
-                break;
-            for (var i = 0; i < page.Count; i++)
+            for (var i = 0; i < page.Length; i++)
             {
                 var ev = page[i];
-                if (ev.Seq < residentFrom && ev.Type is SessionEventTypes.RequestHeader or SessionEventTypes.DeveloperMessage)
+                if (ev.Seq >= scanFrom && ev.Seq < residentFrom && ev.Type is SessionEventTypes.RequestHeader or SessionEventTypes.DeveloperMessage)
                     collected.Add(ev);
             }
             var nextSeq = page[^1].Seq + 1;
@@ -766,7 +812,7 @@ public sealed class Session
                 break;
             seq = nextSeq;
         }
-        return collected;
+        return (collected, false);
     }
 
     public IReadOnlyList<Message> DeriveMessages()
@@ -891,6 +937,50 @@ public sealed class Session
                 StoreLocked(block);
             }
             return At(block, seq);
+        }
+
+        /** Reads a whole block for prefix scanning, keeping transient read failures retryable instead of caching unavailable pages. */
+        public (SessionEvent[]? Events, bool Failed) ReadBlock(long seq)
+        {
+            lock (_gate)
+            {
+                if (LocateLocked(seq) is { } entry)
+                {
+                    if (entry.Unavailable)
+                        return ([], false);
+                    if (entry.Live is { } live)
+                        return (live, false);
+                }
+            }
+            try
+            {
+                var events = reader(seq);
+                if (events.Count == 0)
+                {
+                    lock (_gate)
+                    {
+                        Interlocked.Increment(ref _reads);
+                        StoreLocked(new Block(seq, null));
+                    }
+                    return ([], false);
+                }
+                var stored = new SessionEvent[events.Count];
+                for (var index = 0; index < events.Count; index += 1)
+                    stored[index] = events[index];
+                var block = new Block(stored[0].Seq, stored);
+                lock (_gate)
+                {
+                    Interlocked.Increment(ref _reads);
+                    Interlocked.Increment(ref _distinct);
+                    StoreLocked(block);
+                }
+                return (stored, false);
+            }
+            catch (Exception error) when (error is IOException or FormatException or InvalidOperationException)
+            {
+                Interlocked.Increment(ref _reads);
+                return (null, true);
+            }
         }
 
         /** 命中缓存才算命中: 被回收的、读不出来的都不算。 */

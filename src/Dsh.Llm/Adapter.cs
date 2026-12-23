@@ -1,16 +1,35 @@
 using System.Runtime.CompilerServices;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 
 namespace Dsh.Llm;
 
-public sealed record ToolSchema(string Name, string Description, JsonObject Parameters, bool? DeferLoading = null);
+public sealed record ToolSchema(string Name, string Description, JsonObject Parameters, bool? DeferLoading = null)
+{
+    private static readonly ConditionalWeakTable<ToolSchema, string> CanonicalJsonCache = new();
+
+    /** Returns cached canonical JSON for tool pool interning and fast structural checks. */
+    public string CanonicalJson() => CanonicalJsonCache.GetValue(this, static tool => DshJson.Serialize(tool));
+
+    /** Compares tool schemas structurally across checkpoint-restored and live runtime instances. */
+    public static bool StructurallyEquals(ToolSchema a, ToolSchema b)
+        => ReferenceEquals(a, b)
+            || (a.Name == b.Name
+                && a.Description == b.Description
+                && a.DeferLoading == b.DeferLoading
+                && (string.Equals(a.CanonicalJson(), b.CanonicalJson(), StringComparison.Ordinal)
+                    || JsonNode.DeepEquals(a.Parameters, b.Parameters)));
+}
 
 public sealed record ToolHistoryUpdate(
     MessageId MessageId,
     IReadOnlyList<ToolSchema> Additions,
     IReadOnlyList<string>? Removals = null);
 
-public sealed record ToolHistory(IReadOnlyList<ToolSchema> Tools, IReadOnlyList<ToolHistoryUpdate> Updates);
+public sealed record ToolHistory(
+    IReadOnlyList<ToolSchema> Tools,
+    IReadOnlyList<ToolHistoryUpdate> Updates,
+    [property: JsonIgnore] bool IsComplete = true);
 
 public sealed record LlmCallConfig(
     string Provider,

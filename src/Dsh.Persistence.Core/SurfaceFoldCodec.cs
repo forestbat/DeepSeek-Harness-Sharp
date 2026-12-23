@@ -60,10 +60,37 @@ internal static class SurfaceFoldCodec
         return nodes;
     }
 
+    private static readonly Lock MetaCacheGate = new();
+    private static EpochHeader? _cachedHeader;
+    private static RequestContextPayload? _cachedContext;
+    private static ToolHistory? _cachedToolHistory;
+    private static long? _cachedToolHistoryLastSeq;
+    private static byte[]? _cachedMetaBytes;
+
     public static byte[] EncodeMeta(SurfaceFoldSnapshot fold)
     {
+        lock (MetaCacheGate)
+        {
+            if (_cachedMetaBytes is not null
+                && ReferenceEquals(_cachedHeader, fold.RequestHeader)
+                && ReferenceEquals(_cachedContext, fold.RequestContext)
+                && ReferenceEquals(_cachedToolHistory, fold.ToolHistory)
+                && _cachedToolHistoryLastSeq == fold.ToolHistoryLastSeq)
+            {
+                return _cachedMetaBytes;
+            }
+        }
         var meta = new SurfaceFoldMeta(fold.RequestHeader, fold.RequestContext, fold.ToolHistory, fold.ToolHistoryLastSeq);
-        return JsonSerializer.SerializeToUtf8Bytes(meta, DshCoreJsonContext.Default.SurfaceFoldMeta);
+        var encoded = JsonSerializer.SerializeToUtf8Bytes(meta, DshCoreJsonContext.Default.SurfaceFoldMeta);
+        lock (MetaCacheGate)
+        {
+            _cachedHeader = fold.RequestHeader;
+            _cachedContext = fold.RequestContext;
+            _cachedToolHistory = fold.ToolHistory;
+            _cachedToolHistoryLastSeq = fold.ToolHistoryLastSeq;
+            _cachedMetaBytes = encoded;
+        }
+        return encoded;
     }
 
     public static SurfaceFoldMeta? DecodeMeta(byte[] payload)

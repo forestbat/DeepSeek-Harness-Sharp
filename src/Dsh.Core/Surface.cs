@@ -468,6 +468,16 @@ public static class Surface
             }
         }
 
+        /** Captures surface nodes, folded count, and replace generation under the surface gate. */
+        public (IReadOnlyList<long> Nodes, long FoldedThrough, int ReplaceGeneration) TakeFoldSnapshot()
+        {
+            lock (_gate)
+            {
+                EnsureProcessedLocked(_logProvider());
+                return ([.. _state.Nodes], _lastProcessedSeq, _state.ReplaceGeneration);
+            }
+        }
+
         /** 折叠时降级处理过的问题(不阻断加载, 只留痕)。 */
         public IReadOnlyList<string> Damage
         {

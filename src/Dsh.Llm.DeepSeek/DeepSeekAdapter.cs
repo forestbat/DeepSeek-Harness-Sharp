@@ -285,6 +285,8 @@ public sealed class DeepSeekAdapter : LlmAdapter
         var listed = connection.Listing.Find(options.Model);
         var defaultMaxTokens = listed?.MaxOutputTokens ?? configured?.MaxOutputTokens ?? connection.MaxTokens;
         var inHistory = ResolveSystemPromptUpdate(configured, listed) == SystemPromptUpdateModes.InHistory;
+        var toolUpdateEnabled = !string.IsNullOrEmpty(ResolveToolUpdate(configured, listed, options.Model))
+            && !string.Equals(options.Model, "deepseek-chat", StringComparison.Ordinal);
         var body = WireSerialize.SerializeRequest(
             options,
             connection.Defaults,
@@ -316,7 +318,7 @@ public sealed class DeepSeekAdapter : LlmAdapter
             foreach (var (name, value) in extraHeaders)
                 request.Headers.TryAddWithoutValidation(name, value);
         }
-        if (body.HasToolChanges)
+        if (body.HasToolChanges && toolUpdateEnabled)
             AddBetaHeader(request, MessagesApi.ToolChangesBeta);
         var content = new ReadOnlyMemoryContent(payload);
         content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
