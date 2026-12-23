@@ -832,7 +832,7 @@ public static class Surface
                         _replacements.Add(replacement);
                     if (pending is not null && pending.Value.ExpectedSeq <= seq)
                         _pendingPlan = null;
-                    if (replacement is not null || sessionEvent.Data is ImageOffloadPayload)
+                    if (replacement is not null || sessionEvent.Type == SessionEventTypes.ImageOffload)
                         PublishOffloadedSnapshotLocked();
                 }
                 Volatile.Write(ref _lastProcessedSeq, seq);
