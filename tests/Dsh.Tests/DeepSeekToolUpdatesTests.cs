@@ -416,25 +416,21 @@ public sealed class DeepSeekToolUpdatesTests
 
     [Theory]
     [MemberData(nameof(NumericHashCases))]
-    public void StructuralHash_MatchesJsonNodeDeepEquals_AcrossNumericTypesAndExtremes(string leftSpec, string rightSpec, bool expectEqual)
-    {
-        var left = new ToolSchema("n", "d", ParseCaseNode(leftSpec));
-        var right = new ToolSchema("n", "d", ParseCaseNode(rightSpec));
-        Assert.Equal(expectEqual, ToolSchema.StructurallyEquals(left, right));
-        Assert.Equal(expectEqual, left.StructuralHash() == right.StructuralHash());
-    }
-
-    [Fact]
-    public void StructuralHash_NumericEquivalence_PreservesActiveSeriesUpdates()
+    public void ToolHistoryFold_DeduplicatesOrRedeclares_AcrossNumericTypesAndPropertyOrders(string leftSpec, string rightSpec, bool expectEqual)
     {
         var (toolA, toolB, _) = Triplet();
-        var numA = toolA with { Parameters = new JsonObject { ["x"] = 1.5, ["y"] = 0.1, ["small"] = 1e-30f } };
-        var foldNumEquiv = Session.Create(SessionId.Create("tool-hash-num-equiv"));
-        foldNumEquiv.Append(HeaderPayload([numA], RequestHeaderReasons.Initial));
-        var hAdd = foldNumEquiv.Append(HeaderPayload([numA, toolB]));
-        foldNumEquiv.Append(new DeveloperMessagePayload(1, 1, MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("beta")]), HeaderSeq: hAdd.Seq), new SurfaceOp.Append());
-        foldNumEquiv.Append(HeaderPayload([toolA with { Parameters = JsonNode.Parse("""{"x":1.5,"y":0.1,"small":1e-30}""")!.AsObject() }, toolB]));
-        Assert.Equal("beta", Assert.Single(Assert.Single(foldNumEquiv.ToolHistory().Updates).Additions).Name);
+        var session = Session.Create(SessionId.Create("tool-fold-equiv"));
+        var left = toolA with { Parameters = ParseCaseNode(leftSpec) };
+        var right = toolA with { Parameters = ParseCaseNode(rightSpec) };
+        session.Append(HeaderPayload([left], RequestHeaderReasons.Initial));
+        var hAdd = session.Append(HeaderPayload([left, toolB]));
+        session.Append(new DeveloperMessagePayload(1, 1, MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("beta")]), HeaderSeq: hAdd.Seq), new SurfaceOp.Append());
+        session.Append(HeaderPayload([right, toolB]));
+
+        if (expectEqual)
+            Assert.Equal("beta", Assert.Single(Assert.Single(session.ToolHistory().Updates).Additions).Name);
+        else
+            Assert.Empty(session.ToolHistory().Updates);
     }
 
     [Fact]
