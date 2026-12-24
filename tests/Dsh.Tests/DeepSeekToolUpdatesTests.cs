@@ -349,7 +349,7 @@ public sealed class DeepSeekToolUpdatesTests
             Assert.Null(session.FoldSnapshot()?.ToolHistory);
 
             broken = false;
-            var recovered = session.ToolHistory();
+            var recovered = session.ToolHistory(retryPrefix: true);
             Assert.True(recovered.IsComplete);
             Assert.Equal(["alpha"], [.. recovered.Tools.Select(t => t.Name)]);
             Assert.Equal("beta", Assert.Single(Assert.Single(recovered.Updates).Additions).Name);
@@ -363,11 +363,15 @@ public sealed class DeepSeekToolUpdatesTests
         Assert.Null(gappedSurface.EventAt(1));
         Assert.Equal(2, gappedSurface.EventAt(2)!.Seq);
 
-        var shifted = Session.FromWindow(id, new SessionWindow(4, 5, [e4], _ => [e2, e3]), header, 0, new SurfaceFoldSnapshot([1L, 3L], 5, 5, 0), sealSeed: false);
+        var shiftBroken = true;
+        var shifted = Session.FromWindow(id, new SessionWindow(4, 5, [e4], seq => shiftBroken ? [e2, e3] : ValidReader(seq)), header, 0, new SurfaceFoldSnapshot([1L, 3L], 5, 5, 0), sealSeed: false);
         for (var attempt = 0; attempt < 4; attempt++)
             Assert.False(shifted.ToolHistory().IsComplete);
-        Assert.Equal(2, shifted.BlockReads);
+        Assert.Equal(1, shifted.BlockReads);
         Assert.Equal((2, 3), (shifted.EventAt(2)!.Seq, shifted.EventAt(3)!.Seq));
+        shiftBroken = false;
+        Assert.False(shifted.ToolHistory().IsComplete);
+        Assert.True(shifted.ToolHistory(retryPrefix: true).IsComplete);
     }
 
     public static TheoryData<string, string, bool> NumericHashCases => new()
@@ -656,6 +660,34 @@ public sealed class DeepSeekToolUpdatesTests
         var finalSnapshot = session.FoldSnapshot();
         Assert.NotNull(finalSnapshot?.ToolHistory);
         Assert.True(finalSnapshot!.ToolHistoryLastSeq < finalSnapshot.TotalEvents);
+
+        // Concurrent append while pre-fold decodes prefix must not deadlock and must return null instead of pairing old nodes with a newer header.
+        var raceId = SessionId.Create("fold-prefold-append-race");
+        var u1 = new SessionEvent { Seq = 1, Time = 2, Type = SessionEventTypes.UserMessage, Data = new UserMessagePayload(MessageFactory.CreateUserText("u1")), SurfaceOp = new SurfaceOp.Append() };
+        var u2 = new SessionEvent { Seq = 2, Time = 3, Type = SessionEventTypes.UserMessage, Data = new UserMessagePayload(MessageFactory.CreateUserText("u2")), SurfaceOp = new SurfaceOp.Append() };
+        Session? raceSession = null;
+        var injected = false;
+        raceSession = Session.FromWindow(
+            raceId,
+            new SessionWindow(2, 3, [u2], _ =>
+            {
+                if (!injected)
+                {
+                    injected = true;
+                    raceSession!.Append(HeaderPayload([toolA, toolB]));
+                }
+                return [u1];
+            }),
+            TestSessionHeader(raceId),
+            0,
+            new SurfaceFoldSnapshot([0L], 1, 1, 0, HeaderPayload([toolA]).Header),
+            sealSeed: false);
+        Assert.Null(raceSession.FoldSnapshot());
+        Assert.True(injected);
+        var aligned = raceSession.FoldSnapshot();
+        Assert.NotNull(aligned);
+        Assert.Equal(4, aligned!.TotalEvents);
+        Assert.Equal(["alpha", "beta"], [.. aligned.RequestHeader!.Tools!.Select(t => t.Name)]);
     }
 
     [Fact]

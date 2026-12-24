@@ -52,8 +52,6 @@ public sealed class Session
     private readonly Lock _toolHistoryLoadGate = new();
     private bool _toolHistorySynced = true;
     private long _adoptedToolHistoryThrough;
-    private int _prefixFailCount;
-    private const int MaxPrefixRetryAttempts = 2;
     private List<Message> _derived = [];
     private int _derivedNodes;
     private int _derivedGeneration;
@@ -247,20 +245,23 @@ public sealed class Session
      */
     public SurfaceFoldSnapshot? FoldSnapshot()
     {
-        // Catch up pending surface deltas outside _writeGate so prefix page decoding never runs under the session write lock.
+        // Catch up outside _writeGate; if concurrent writes advance _snapshot.Total before locking, return null instead of pairing stale nodes with newer headers.
         if (_surfaceManager.FoldedThrough < 0)
             return null;
-        for (var pass = 0; pass < 8 && _surfaceManager.FoldedThrough + 1 < Volatile.Read(ref _snapshot).Total; pass++)
-            _ = _surfaceManager.Nodes;
+        _ = _surfaceManager.Nodes;
 
-        // Lock ordering keeps _writeGate outside Surface.Manager._gate while capturing surface and tool history atomically.
         lock (_writeGate)
         {
-            if (_surfaceManager.FoldedThrough < 0 || _surfaceManager.FoldedThrough + 1 < _residentFrom)
+            var total = Volatile.Read(ref _snapshot).Total;
+            if (_surfaceManager.FoldedThrough < 0
+                || _surfaceManager.FoldedThrough + 1 < _residentFrom
+                || _surfaceManager.FoldedThrough + 1 < total)
+            {
                 return null;
+            }
             var (nodes, foldedThrough, generation) = _surfaceManager.TakeFoldSnapshot();
             var folded = foldedThrough + 1;
-            if (folded <= 0)
+            if (folded <= 0 || folded < total)
                 return null;
             var canSaveToolHistory = _toolHistorySynced && _toolHistoryFold.LastEventSeq < folded;
             return new SurfaceFoldSnapshot(
@@ -729,7 +730,7 @@ public sealed class Session
 
     public RequestContextPayload? RequestContext() => Volatile.Read(ref _contextFold);
 
-    public ToolHistory ToolHistory(bool additionOnly = false)
+    public ToolHistory ToolHistory(bool additionOnly = false, bool retryPrefix = false)
     {
         lock (_writeGate)
         {
@@ -744,7 +745,6 @@ public sealed class Session
                 BlockCache? pages;
                 long residentFrom;
                 long scanFrom;
-                bool skipPrefixRead;
                 lock (_writeGate)
                 {
                     if (_toolHistorySynced)
@@ -752,11 +752,13 @@ public sealed class Session
                     pages = _pages;
                     residentFrom = _residentFrom;
                     scanFrom = _adoptedToolHistoryThrough;
-                    skipPrefixRead = _prefixFailCount >= MaxPrefixRetryAttempts;
                 }
 
+                if (retryPrefix)
+                    pages?.ClearFailedReads();
                 // Prefix gap reads run outside _writeGate through BlockCache under _toolHistoryLoadGate so concurrent callers coalesce.
-                var (prefixEvents, failed) = skipPrefixRead ? ([], true) : ReadPrefixToolEvents(pages, scanFrom, residentFrom);
+                var (prefixEvents, failed) = ReadPrefixToolEvents(pages, scanFrom, residentFrom);
+                retryPrefix = false;
                 lock (_writeGate)
                 {
                     if (_toolHistorySynced)
@@ -764,17 +766,11 @@ public sealed class Session
                     if (!failed && _adoptedToolHistoryThrough != scanFrom)
                         continue;
 
-                    if (failed && !skipPrefixRead)
-                        _prefixFailCount++;
                     var target = failed
                         ? scanFrom > 0 ? _toolHistoryFold.Clone() : new ToolHistoryFold()
                         : _toolHistoryFold;
-                    if (!failed)
-                    {
-                        _prefixFailCount = 0;
-                        if (scanFrom == 0)
-                            target.Reset();
-                    }
+                    if (!failed && scanFrom == 0)
+                        target.Reset();
                     ApplyToolEventsLocked(target, prefixEvents, scanFrom, residentFrom);
                     if (!failed)
                         _toolHistorySynced = true;
@@ -933,6 +929,7 @@ public sealed class Session
         /** 正向读到的最后一段(折叠从前往后走)与反向读到的最后一段: 各留一份, 其余读完即弃。 */
         private Entry? _forward;
         private Entry? _backward;
+        private long? _failedReadSeq;
 
         public long Reads => Interlocked.Read(ref _reads);
 
@@ -945,13 +942,33 @@ public sealed class Session
             return block.Events is null ? null : At(block, seq);
         }
 
-        /** Reads a whole block for prefix scanning, treating empty or unreadable pages as incomplete and retryable. */
+        /** Reads a whole block for prefix scanning, negative-caching failed block reads until invalidated or explicitly retried. */
         public (SessionEvent[]? Events, bool Failed) ReadBlock(long seq)
         {
+            lock (_gate)
+            {
+                if (_failedReadSeq == seq)
+                    return (null, true);
+            }
             var (block, failed) = LoadBlock(seq, cacheUnavailable: false);
             if (failed || block.Events is null || block.Events.Length == 0)
+            {
+                lock (_gate)
+                    _failedReadSeq = seq;
                 return (null, true);
+            }
+            lock (_gate)
+            {
+                if (_failedReadSeq == seq)
+                    _failedReadSeq = null;
+            }
             return (block.Events, false);
+        }
+
+        public void ClearFailedReads()
+        {
+            lock (_gate)
+                _failedReadSeq = null;
         }
 
         private (Block Block, bool Failed) LoadBlock(long seq, bool cacheUnavailable)
@@ -1060,6 +1077,8 @@ public sealed class Session
                     _forward = null;
                 if (_backward is { } backward && backward.From + backward.Count > seq)
                     _backward = null;
+                if (_failedReadSeq >= seq)
+                    _failedReadSeq = null;
             }
         }
 
