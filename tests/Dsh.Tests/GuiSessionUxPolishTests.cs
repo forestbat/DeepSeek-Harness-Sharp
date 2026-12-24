@@ -383,10 +383,21 @@ public sealed class GuiSessionUxPolishTests
                 InitialBackoff = TimeSpan.FromMilliseconds(50),
                 MaxBackoff = TimeSpan.FromMilliseconds(150),
             };
-            await using var fleet = new FleetWorkspace(new FleetWorkspaceServices(
-                new MachineStore(gui.App.Home),
-                fastReconnect,
-                () => new FleetClient([MachineSpec.Local(host.Root)], fastReconnect)));
+            var firstSubmitFailed = true;
+            await using var fleet = new FleetWorkspace(new DelayQuestionWorkspaceServices(
+                new FleetWorkspaceServices(
+                    new MachineStore(gui.App.Home),
+                    fastReconnect,
+                    () => new FleetClient([MachineSpec.Local(host.Root)], fastReconnect)),
+                async (_, _, invokeInner) =>
+                {
+                    if (firstSubmitFailed)
+                    {
+                        firstSubmitFailed = false;
+                        await host.PauseListenerAsync();
+                    }
+                    return await invokeInner();
+                }));
             fleet.Start();
             var chat = await HostChatSession.OpenAsync(fleet, host.Environment.App.Home.Root, null, Ct);
             await using var viewModel = new MainViewModel(gui.App, chat);
@@ -417,7 +428,6 @@ public sealed class GuiSessionUxPolishTests
                 new AskUserQuestionRequest([new("q1", "Question 1")], RemoteHostMultiClientTests.Agent(host, viewModel.CurrentSessionId.Value)),
                 Ct);
             await GuiTestEnvironment.PumpAsync(firstSubmitPrompted.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct));
-            await host.PauseListenerAsync();
             releaseFirstSubmit.TrySetResult();
             await GuiTestEnvironment.WaitForAsync(viewModel, () => viewModel.StatusText.StartsWith("决定提交失败", StringComparison.Ordinal));
             Assert.False(askTask1.IsCompleted);
@@ -432,10 +442,21 @@ public sealed class GuiSessionUxPolishTests
             // 2. Offline dismiss survives switching to another session and retries cancel RPC on reconnect without reopening.
             await using var dismissFleetHost = await HarnessHostFixture.CreateAsync("gaskoff", Ct);
             await using var dismissGui = await GuiTestEnvironment.CreateIsolatedAsync();
-            await using var dismissFleet = new FleetWorkspace(new FleetWorkspaceServices(
-                new MachineStore(dismissGui.App.Home),
-                fastReconnect,
-                () => new FleetClient([MachineSpec.Local(dismissFleetHost.Root)], fastReconnect)));
+            var firstDismissOffline = true;
+            await using var dismissFleet = new FleetWorkspace(new DelayQuestionWorkspaceServices(
+                new FleetWorkspaceServices(
+                    new MachineStore(dismissGui.App.Home),
+                    fastReconnect,
+                    () => new FleetClient([MachineSpec.Local(dismissFleetHost.Root)], fastReconnect)),
+                async (_, _, invokeInner) =>
+                {
+                    if (firstDismissOffline)
+                    {
+                        firstDismissOffline = false;
+                        await dismissFleetHost.PauseListenerAsync();
+                    }
+                    return await invokeInner();
+                }));
             dismissFleet.Start();
             var dismissLease = await dismissFleet.Find(MachineSpec.LocalName)!.WaitConnectedAsync(Ct);
             var dismissOtherSession = await dismissLease.Client.CreateSessionAsync(dismissFleetHost.Environment.App.Home.Root, Ct);
@@ -460,7 +481,6 @@ public sealed class GuiSessionUxPolishTests
                 new AskUserQuestionRequest([new("q2", "Dismiss online")], RemoteHostMultiClientTests.Agent(dismissFleetHost, dismissOriginSessionId)),
                 Ct);
             await GuiTestEnvironment.PumpAsync(dismissOpened.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct));
-            await dismissFleetHost.PauseListenerAsync();
             triggerDismiss.TrySetResult(AskUserQuestionAnswer.Dismissed);
             await GuiTestEnvironment.WaitForAsync(
                 dismissVm,

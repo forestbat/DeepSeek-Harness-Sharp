@@ -933,7 +933,7 @@ public sealed class MainViewModelTests
     [Fact]
     public async Task SessionSearch_ContentHit_CarriesSnippet_AndResetsOnClose() => await HeadlessGui.RunAsync(async () =>
     {
-        var environment = await GuiTestEnvironment.CreateAsync();
+        var environment = await GuiTestEnvironment.CreateIsolatedAsync();
         await using var environmentScope = environment;
         await using var viewModel = new MainViewModel(environment.App, await environment.OpenChatAsync());
         environment.Agent.Session.Append(

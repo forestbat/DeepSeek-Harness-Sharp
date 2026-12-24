@@ -576,8 +576,16 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 .SearchSessionsAsync(query, ContentSearchLimit, signal);
             foreach (var hit in hits)
                 _contentMatches.TryAdd(hit.SessionId, hit.Snippet);
-            if (!signal.IsCancellationRequested)
+            if (_disposed || signal.IsCancellationRequested)
+                return;
+            if (Dispatcher.UIThread.CheckAccess())
                 RefreshSessions();
+            else
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (!_disposed && !signal.IsCancellationRequested)
+                        RefreshSessions();
+                });
         }
         catch (OperationCanceledException)
         {
