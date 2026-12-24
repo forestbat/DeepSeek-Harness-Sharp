@@ -44,6 +44,7 @@ public sealed partial class SettingsViewModel : ObservableObject
     private readonly SettingsFacade _facade;
     private readonly Func<Task<IWorkspacePlugins>> _plugins;
     private readonly IWorkspaceProxyProbe _proxyProbe;
+    private readonly IAuthFlowService? _authFlows;
     private string _draftProxyUrl = "";
     private string _draftProxyProbeUrl = "";
     private bool _loadingNetwork;
@@ -67,7 +68,10 @@ public sealed partial class SettingsViewModel : ObservableObject
         _proxyProbe = facade.CreateProxyProbe();
         LocalProxyProbe.PropertyChanged += OnLocalLayerProbeStateChanged;
         BorrowedOutboundProbe.PropertyChanged += OnLocalLayerProbeStateChanged;
-        Account = new AccountPanelViewModel(_ctx.Get<IAccountService>(IAccountService.ServiceName, false));
+        _authFlows = _ctx.Get<IAuthFlowService>(IAuthFlowService.ServiceName, false);
+        if (_authFlows is not null)
+            _authFlows.Changed += OnAuthFlowsChanged;
+        Account = new AccountPanelViewModel(_ctx.Get<IAccountService>(IAccountService.ServiceName, false), _authFlows);
         Ide = new EditorSettingsViewModel(facade);
         foreach (var section in Sections)
             section.SelectCommand = new RelayCommand<SettingsNavItemViewModel>(SelectSection);
@@ -330,11 +334,12 @@ public sealed partial class SettingsViewModel : ObservableObject
         IReadOnlyList<ProviderChoiceViewModel> choices;
         try
         {
-            choices = await Task.Run(() => ProviderChoiceViewModel.Build(ProviderCatalog.LoadCached(_home)));
+            var presets = _ctx.Get<ILlmProviderPresetCatalog>(ILlmProviderPresetCatalog.ServiceName, false);
+            choices = await Task.Run(() => ProviderChoiceViewModel.Build(ProviderCatalog.LoadCached(_home), presets));
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
         {
-            _ctx.LoggerFor("gui").Warn($"provider catalog: {error.Message}");
+            WarnGui($"provider catalog: {error.Message}");
             return;
         }
         Avalonia.Threading.Dispatcher.UIThread.Post(() =>
@@ -342,6 +347,42 @@ public sealed partial class SettingsViewModel : ObservableObject
             if (Volatile.Read(ref _providerChoicesGeneration) == generation)
                 ProviderChoices = choices;
         });
+    }
+
+    private void OnAuthFlowsChanged(string providerId)
+    {
+        if (_networkShutdown)
+            return;
+        OAuthProviderPanelViewModel.PostToUi(() =>
+        {
+            if (_networkShutdown || !Directory.Exists(_home.Root) || !File.Exists(_home.SettingsFile))
+                return;
+            try
+            {
+                ReloadModels();
+                RefreshReasoningEfforts();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                WarnGui($"auth flow refresh: {error.Message}");
+            }
+        });
+    }
+
+    private void WarnGui(string message)
+    {
+        if (_networkShutdown)
+            return;
+        try
+        {
+            _ctx.LoggerFor("gui").Warn("%s", message);
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     private int _providerChoicesGeneration;
@@ -555,6 +596,22 @@ public sealed partial class SettingsViewModel : ObservableObject
             return;
         }
 
+        if (value.IsPreset && value.ProviderId is not null)
+        {
+            var preset = _ctx.Get<ILlmProviderPresetCatalog>(ILlmProviderPresetCatalog.ServiceName, false)?.Find(value.ProviderId);
+            if (preset is null)
+                return;
+            ProviderName = preset.ProviderId;
+            ProviderBaseUrl = preset.BaseUrl;
+            ProviderType = preset.Wire;
+            ProviderModelIds = string.Join(", ", preset.Models.Select(model => model.Id));
+            var hasOAuth = _authFlows?.GetSnapshot(preset.ProviderId).Accounts.Count > 0;
+            Status = preset.Wire == ProviderTypes.PiAi && hasOAuth
+                ? $"已填入预设 {preset.ProviderId}（已有 OAuth 登录态，可直接保存或去账号页管理）"
+                : $"已填入预设 {preset.ProviderId}（{preset.Name}），补 apiKey（或先在账号页 OAuth 登录）即可保存";
+            return;
+        }
+
         var entry = ProviderCatalog.LoadCached(_home).Providers
             .FirstOrDefault(candidate => string.Equals(candidate.Id, value.ProviderId, StringComparison.OrdinalIgnoreCase));
         if (entry is null)
@@ -571,7 +628,11 @@ public sealed partial class SettingsViewModel : ObservableObject
     [RelayCommand]
     private async Task SaveProviderAsync()
     {
-        if (ProviderName.Trim().Length == 0 || ProviderBaseUrl.Trim().Length == 0 || ProviderApiKey.Trim().Length == 0)
+        var name = ProviderName.Trim();
+        var baseUrl = ProviderBaseUrl.Trim();
+        var apiKey = ProviderApiKey.Trim();
+        var hasSignedInOAuth = name.Length > 0 && _authFlows?.GetSnapshot(name).Accounts.Count > 0;
+        if (name.Length == 0 || baseUrl.Length == 0 || (apiKey.Length == 0 && !hasSignedInOAuth))
         {
             Status = "需要填写 name、baseUrl 与 apiKey";
             return;
@@ -582,13 +643,14 @@ public sealed partial class SettingsViewModel : ObservableObject
             var requestBody = BuildRequestBodyFlag();
             if (requestBody is null)
                 return;
-            if (Providers.Any(row => string.Equals(row.Name, ProviderName.Trim(), StringComparison.Ordinal)))
-                Status = await RunAsync($"/provider remove {ProviderName.Trim()}");
+            if (Providers.Any(row => string.Equals(row.Name, name, StringComparison.Ordinal)))
+                Status = await RunAsync($"/provider remove {name}");
             var modelIds = ProviderModelIds.Trim();
             var suffix = modelIds.Length > 0 ? $" --model-ids {modelIds}" : "";
+            var keyArg = apiKey.Length > 0 ? $" --api-key {apiKey}" : "";
             var modelsOnly = ProviderModelsOnly ? " --models-only" : "";
             var type = ProviderTypes.Canonical(ProviderType);
-            Status = await RunAsync($"/provider add {ProviderName.Trim()} --base-url {ProviderBaseUrl.Trim()} --api-key {ProviderApiKey.Trim()} --type {type}{suffix}{requestBody}{modelsOnly}");
+            Status = await RunAsync($"/provider add {name} --base-url {baseUrl}{keyArg} --type {type}{suffix}{requestBody}{modelsOnly}");
             LoadHarnessSettings();
         }
         finally
@@ -1048,7 +1110,12 @@ public sealed partial class SettingsViewModel : ObservableObject
 
     public void BeginNetworkShutdown()
     {
+        if (_networkShutdown)
+            return;
         _networkShutdown = true;
+        if (_authFlows is not null)
+            _authFlows.Changed -= OnAuthFlowsChanged;
+        Account.Dispose();
         NotifyLocalLayerCommands();
         DeactivateNetwork();
     }
@@ -1145,17 +1212,10 @@ public sealed partial class SettingsViewModel : ObservableObject
 
     private LlmRuntime? Runtime() => _ctx.Get<LlmRuntime>(LlmRuntime.ServiceName, false);
 
-    /** 重算模型清单: 打开模型浮层时也要来一次, 端点 /models 自报的模型是注册适配器之后才有的。 */
+    /** 重算模型清单: 打开模型浮层时也要来一次, 端点 /models 自报的模型与 OAuth 自动挂载的 provider 都来自运行时。 */
     public void ReloadModels()
     {
-        var settings = HarnessSettings.Load(_home);
-        var runtime = Runtime();
-        List<string> models = [];
-        foreach (var (providerName, providerEntry) in settings.Providers.OrderBy(entry => entry.Key, StringComparer.Ordinal))
-        {
-            foreach (var modelId in ProviderCatalog.EffectiveModels(runtime, providerName, providerEntry).OrderBy(id => id, StringComparer.Ordinal))
-                models.Add($"{providerName}/{modelId}");
-        }
+        var models = ProviderCatalog.AllModelRoutes(Runtime(), HarnessSettings.Load(_home));
         // 列表没变时不要 Clear/Add: ItemsControl 会重建全部按钮, 每次打开浮层都卡一下。
         if (Models.SequenceEqual(models, StringComparer.Ordinal))
             return;
@@ -1254,22 +1314,29 @@ public sealed record ExternalEditorRowViewModel(string Name, string Command, str
  * 协议族条目只有 Type(选中只填 type); 目录条目带 ProviderId(选中按目录带出 name/baseUrl/type/models)。
  * Display 带段前缀: 目录 id 与类型名会重名(openai/anthropic/deepseek 两边都有), 不区分就会歧义。
  */
-public sealed record ProviderChoiceViewModel(string Display, string? ProviderId, string? Type)
+public sealed record ProviderChoiceViewModel(string Display, string? ProviderId, string? Type, bool IsPreset = false)
 {
     public const string ProtocolPrefix = "协议族 · ";
 
     public const string CatalogPrefix = "目录 · ";
 
+    public const string PresetPrefix = "预设 · ";
+
     public bool IsProtocolFamily => ProviderId is null;
 
-    /** 前 7 项协议族/自定义, 其后按 id 排序的目录 provider。 */
-    public static IReadOnlyList<ProviderChoiceViewModel> Build(ProviderCatalogSnapshot catalog)
+    /** 前 7 项协议族/自定义, 其后按 id 排序的目录 provider, 以及已登记的订阅/Coding Plan 预设。 */
+    public static IReadOnlyList<ProviderChoiceViewModel> Build(
+        ProviderCatalogSnapshot catalog,
+        ILlmProviderPresetCatalog? presets = null)
         => [
             .. ProviderTypes.All.Select(type => new ProviderChoiceViewModel($"{ProtocolPrefix}{type}", null, type)),
             .. catalog.Providers
                 .Where(entry => entry.Type is not null)
                 .OrderBy(entry => entry.Id, StringComparer.OrdinalIgnoreCase)
                 .Select(entry => new ProviderChoiceViewModel($"{CatalogPrefix}{entry.Id}", entry.Id, entry.Type)),
+            .. (presets?.ListAll() ?? [])
+                .OrderBy(preset => preset.ProviderId, StringComparer.OrdinalIgnoreCase)
+                .Select(preset => new ProviderChoiceViewModel($"{PresetPrefix}{preset.ProviderId}", preset.ProviderId, preset.Wire, IsPreset: true)),
         ];
 
     /** AutoCompleteBox 按 ToString() 过滤, 因此筛选词匹配的是带前缀的显示名。 */
