@@ -78,6 +78,41 @@ public sealed class SettingsSetTests
         Assert.Equal(before, File.ReadAllText(fixture.SettingsPath));
     }
 
+    /** 字典键(provider 名/模型 id)是用户起的名字: 整个 provider 条目也必须能通过 schema 校验写入。 */
+    [Fact]
+    public async Task Writes_Provider_Entry_By_Dynamic_Key()
+    {
+        using var fixture = new Fixture();
+        await fixture.ComposeAsync();
+
+        var result = await fixture.Set("""
+            {"path":"providers.openrouter-stepfun","value":{"type":"openai-compatible","options":{"baseUrl":"https://openrouter.ai/api/v1","apiKey":"sk-test","requestBody":{"provider":{"only":["stepfun"],"allow_fallbacks":false}}},"models":{"deepseek/deepseek-v4.1-flash-1214":{}}}}
+            """);
+
+        _ = Ok(result);
+        var loaded = HarnessSettings.Load(new HarnessHome(fixture.Root));
+        var provider = loaded.Providers["openrouter-stepfun"];
+        Assert.Equal("openai-compatible", provider.Type);
+        Assert.Equal("https://openrouter.ai/api/v1", provider.Options?.BaseUrl);
+        Assert.NotNull(provider.Options?.RequestBody);
+        Assert.Equal(["deepseek/deepseek-v4.1-flash-1214"], provider.Models.Keys);
+    }
+
+    /** 字典键之外的属性仍必须命中 schema: provider 下的拼写错误不能被动态键规则放过。 */
+    [Fact]
+    public async Task Unknown_Property_Under_Dynamic_Key_Is_Rejected()
+    {
+        using var fixture = new Fixture();
+        await fixture.ComposeAsync();
+        var before = File.ReadAllText(fixture.SettingsPath);
+
+        var result = await fixture.Set("""{"path":"providers.acme.options.typo","value":"x"}""");
+
+        var failure = Assert.IsType<ToolExecutionResult.Failure>(result);
+        Assert.Contains("unknown settings path", failure.Error.Message);
+        Assert.Equal(before, File.ReadAllText(fixture.SettingsPath));
+    }
+
     private static ToolExecutionResult.Success Ok(ToolExecutionResult result)
         => result as ToolExecutionResult.Success
            ?? throw new Xunit.Sdk.XunitException(

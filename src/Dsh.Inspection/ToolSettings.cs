@@ -144,7 +144,7 @@ public static class ToolSettings
     private static void EnsureKnownPath(IReadOnlyList<string> segments, string path)
     {
         var known = InspectCatalog.ConfigPaths();
-        if (known.Any(entry => string.Equals(entry.Path, path, StringComparison.Ordinal)) || KnownWithoutDynamicSegment(known, segments))
+        if (IsKnownPath(segments))
             return;
         var near = known.Where(entry => entry.Path.Contains(path, StringComparison.OrdinalIgnoreCase))
             .Select(entry => entry.Path)
@@ -157,18 +157,48 @@ public static class ToolSettings
     }
 
     /**
-     * 字典段(mcp / providers / a2a.remotes)的键是用户起的名字, schema 只登记了值类型的属性,
-     * 所以去掉这一段再匹配一次: mcp.phone.url 对应 schema 里的 mcp.url。
+     * 按 schema 树匹配路径: 标了 DynamicKeys 的映射允许任意段作为键名, 后续段继续匹配值类型声明的属性;
+     * 值与整个条目都能命中, 因此 providers.<id> 与 providers.<id>.models.<model>.name 都合法。
      */
-    private static bool KnownWithoutDynamicSegment(List<(string Path, PluginSettingSpec Spec)> known, IReadOnlyList<string> segments)
+    private static bool IsKnownPath(IReadOnlyList<string> segments)
     {
-        for (var index = 1; index < segments.Count - 1; index++)
+        foreach (var provider in SettingsSchemaCatalog.All())
         {
-            var candidate = string.Join('.', segments.Where((_, position) => position != index));
-            if (known.Any(entry => string.Equals(entry.Path, candidate, StringComparison.Ordinal)))
+            if (provider.IsPlugin)
+            {
+                if (segments.Count >= 2
+                    && string.Equals(segments[0], "plugins", StringComparison.Ordinal)
+                    && string.Equals(segments[1], provider.Package, StringComparison.Ordinal)
+                    && MatchesSettings(provider.Settings, segments, 2))
+                    return true;
+                continue;
+            }
+            if (MatchesSettings(provider.Settings, segments, 0))
                 return true;
         }
         return false;
+    }
+
+    private static bool MatchesSettings(IReadOnlyList<PluginSettingSpec> settings, IReadOnlyList<string> segments, int index)
+    {
+        if (index >= segments.Count)
+            return false;
+        return settings.FirstOrDefault(spec => string.Equals(spec.Key, segments[index], StringComparison.Ordinal)) is { } spec
+            && MatchesValue(spec, segments, index + 1);
+    }
+
+    private static bool MatchesValue(PluginSettingSpec spec, IReadOnlyList<string> segments, int index)
+    {
+        if (index == segments.Count)
+            return true;
+        if (spec.Kind != PluginSettingKind.Mapping)
+            return false;
+        if (!spec.DynamicKeys)
+            return spec.Children is { Count: > 0 } && MatchesSettings(spec.Children, segments, index);
+        index++;
+        if (index == segments.Count)
+            return true;
+        return spec.Children is not { Count: > 0 } || MatchesSettings(spec.Children, segments, index);
     }
 
     private static object? ValueOf(JsonElement args)
