@@ -42,7 +42,7 @@ public static class ProviderCommand
 
     private const string Usage = "usage: /provider list | add <name> --base-url <url> --api-key <key> "
         + "[--type openai-compatible|openai-compatible(response)|anthropic-messages|deepseek|custom(...)] [--model-ids <all>|id,...] "
-        + "[--request-body <json-object>] "
+        + "[--request-body <json-object>] [--models-only] "
         + "| remove <name> | catalog [query] [--page N] [--all] [refresh]";
 
     /** 目录浏览每页条数: 数百个 provider 全量铺开会把回执撑爆。 */
@@ -173,18 +173,21 @@ public static class ProviderCommand
         var apiKey = NextValue(args, "--api-key");
         var type = ProviderTypes.Canonical(NextValue(args, "--type"));
         var modelIds = NextValue(args, "--model-ids") ?? NextValue(args, "--model_ids") ?? NextValue(args, "--models");
+        var modelsOnly = HasFlag(args, "--models-only");
         var requestBody = ParseRequestBody(NextValue(args, "--request-body"));
         if (requestBody.Error is { Length: > 0 } requestBodyError)
             return new CommandResult.Error(requestBodyError);
         if (baseUrl is null || apiKey is null)
             return new CommandResult.Error("provider add requires --base-url and --api-key");
+        if (modelsOnly && modelIds is null)
+            return new CommandResult.Error("--models-only requires --model-ids");
         var settings = HarnessSettings.Load(home);
         if (settings.Providers.ContainsKey(name))
             return new CommandResult.Error($"provider \"{name}\" already exists");
-        var (models, error) = await DeclareModelsAsync(home, OutboundProxy.FromContext(ctx), name, baseUrl, apiKey, modelIds);
+        var (models, error) = await DeclareModelsAsync(home, OutboundProxy.FromContext(ctx), name, baseUrl, apiKey, modelIds, modelsOnly);
         if (error is { Length: > 0 })
             return new CommandResult.Error(error);
-        var effective = ProviderCatalog.EffectiveModels(name, baseUrl, models.Keys);
+        var effective = ProviderCatalog.EffectiveModels(name, baseUrl, models.Keys, modelsOnly);
         var provider = new ProviderSettings
         {
             Type = type,
@@ -195,6 +198,7 @@ public static class ProviderCommand
                 RequestBody = requestBody.Body,
             },
             Models = models,
+            ModelsOnly = modelsOnly ? true : null,
         };
         settings.GlobalDefaultModel ??= effective.Count > 0 ? $"{name}/{effective[0]}" : null;
         settings.Providers[name] = provider;
@@ -203,7 +207,7 @@ public static class ProviderCommand
         var result = ProviderRegistrar.RegisterProvider(ctx, options, name, provider, isDefault: true);
         if (result.Handle is null)
             return new CommandResult.Error($"provider \"{name}\" saved but not activated: {result.Error}");
-        var fromCatalog = effective.Count - models.Count;
+        var fromCatalog = modelsOnly ? 0 : effective.Count - models.Count;
         var catalogNote = fromCatalog > 0 ? $" (+{fromCatalog} from the models.dev catalog, not written to settings.yaml)" : "";
         return new CommandResult.Success($"added provider \"{name}\" with {models.Count} model(s){catalogNote}");
     }
@@ -218,7 +222,8 @@ public static class ProviderCommand
         string name,
         string baseUrl,
         string apiKey,
-        string? modelIds)
+        string? modelIds,
+        bool modelsOnly)
     {
         IReadOnlyList<string>? ids = null;
         if (modelIds is not null)
@@ -246,7 +251,9 @@ public static class ProviderCommand
                 return ([], $"model auto-discovery for \"{name}\" returned no models");
         }
 
-        var known = new HashSet<string>(ModelsDevCatalog.Embedded.ModelIdsFor(name, baseUrl), StringComparer.Ordinal);
+        var known = modelsOnly
+            ? new HashSet<string>(StringComparer.Ordinal)
+            : new HashSet<string>(ModelsDevCatalog.Embedded.ModelIdsFor(name, baseUrl), StringComparer.Ordinal);
         var models = new Dictionary<string, ProviderModelSettings>();
         foreach (var modelId in ids)
         {
@@ -297,6 +304,9 @@ public static class ProviderCommand
         }
         return null;
     }
+
+    private static bool HasFlag(string[] args, string flag)
+        => args.Any(argument => string.Equals(argument, flag, StringComparison.OrdinalIgnoreCase));
 
     private static (Dictionary<string, object?>? Body, string? Error) ParseRequestBody(string? json)
     {

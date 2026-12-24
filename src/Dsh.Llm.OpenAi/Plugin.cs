@@ -44,5 +44,6 @@ internal sealed class OpenAiAdapterFactory(OutboundProxy proxy, ReasoningEfforts
             useResponses: string.Equals(provider.ApiStyle, ProviderApiStyles.Responses, StringComparison.OrdinalIgnoreCase),
             reasoningEfforts: reasoningEfforts,
             requestBody: provider.RequestBody,
-            httpMessageHandler: proxy.CreateHandler());
+            httpMessageHandler: proxy.CreateHandler(),
+            modelsOnly: provider.ModelsOnly);
 }

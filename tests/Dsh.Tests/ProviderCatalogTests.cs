@@ -117,6 +117,17 @@ public sealed class ProviderCatalogTests
             ProviderCatalog.EffectiveModels(catalog, "boomfirst", "https://www.boomfirst.cc/v1", ["my-model"]));
     }
 
+    /** models_only 时只认 settings 声明的模型, 不并入 models.dev 目录; 声明为空就是空。 */
+    [Fact]
+    public void EffectiveModels_ModelsOnly_Uses_Declared_Models_Only()
+    {
+        var catalog = ModelsDevCatalog.FromJson(Fixture);
+
+        Assert.Equal(["glm-5.5-preview"],
+            ProviderCatalog.EffectiveModels(catalog, "zhipuai-coding-plan", null, ["glm-5.5-preview"], modelsOnly: true));
+        Assert.Empty(ProviderCatalog.EffectiveModels(catalog, "zhipuai-coding-plan", null, [], modelsOnly: true));
+    }
+
     /** 上下文窗口取 models.dev 的 limit.context: 缺失、非正数与未收录的模型都按"未知"处理。 */
     [Fact]
     public void ContextWindowFor_Reads_Limit_Context()

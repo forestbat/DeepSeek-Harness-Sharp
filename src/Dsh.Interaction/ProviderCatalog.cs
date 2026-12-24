@@ -78,15 +78,16 @@ public static class ProviderCatalog
      * 目录来源与运行时推理一致(内置快照 ModelsDevCatalog.Embedded), 因此"写进 settings 的模型"只是目录之外的追加/覆盖:
      * models.dev 已收录的模型不必落盘(见 ProviderCommand 的写入侧过滤)。
      */
-    public static IReadOnlyList<string> EffectiveModels(string providerName, string? baseUrl, IEnumerable<string> declared)
-        => EffectiveModels(ModelsDevCatalog.Embedded, providerName, baseUrl, declared);
+    public static IReadOnlyList<string> EffectiveModels(string providerName, string? baseUrl, IEnumerable<string> declared, bool modelsOnly = false)
+        => EffectiveModels(ModelsDevCatalog.Embedded, providerName, baseUrl, declared, modelsOnly);
 
     /** 同上, 目录可注入(单测用合成目录)。 */
     public static IReadOnlyList<string> EffectiveModels(
         ModelsDevCatalog catalog,
         string providerName,
         string? baseUrl,
-        IEnumerable<string> declared)
+        IEnumerable<string> declared,
+        bool modelsOnly = false)
     {
         var ids = new List<string>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -95,6 +96,9 @@ public static class ProviderCatalog
             if (seen.Add(id))
                 ids.Add(id);
         }
+
+        if (modelsOnly)
+            return ids;
 
         foreach (var id in catalog.ModelIdsFor(providerName, baseUrl))
         {
@@ -111,6 +115,8 @@ public static class ProviderCatalog
      */
     public static IReadOnlyList<string> EffectiveModels(LlmRuntime? runtime, string providerName, ProviderSettings provider, string? sessionId = null)
     {
+        if (provider.ModelsOnly is true)
+            return EffectiveModels(providerName, provider.Options?.BaseUrl, provider.Models.Keys, modelsOnly: true);
         try
         {
             // 没注册(缺 key, 或缺服务该 type 的适配器)时 ListModels 会抛 NO_ADAPTER: 退回 settings 即可。

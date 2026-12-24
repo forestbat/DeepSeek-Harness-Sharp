@@ -23,6 +23,7 @@ providers:
       # API key 环境变量；也可直接写 apiKey。不配则用登录的账号额度
       apiKeyEnv: DEEPSEEK_API_KEY
     # 可选模型 = 这里声明的 ∪ models.dev 目录已收录的 ∪ 端点 GET /models 自报的；目录和端点都已收录的不用列
+    # models_only: true 时只允许这里声明的模型，不再并入目录与端点自报的模型
     models: {}
   # 私有/中转 provider 示例:
   # "@deepseek-ai/dsh-relay":
@@ -45,6 +46,9 @@ providers:
   #       provider:
   #         only: [deepseek]
   #         allow_fallbacks: false
+  #   models:
+  #     deepseek/deepseek-v4.1-flash-1214: {}
+  #   models_only: true
 
 # 技能目录：一个技能是一个含 SKILL.md 的子目录，或根目录下直接的 *.md
 # 内置扫描顺序如下，同名技能按此顺序取第一个：
@@ -559,6 +563,8 @@ plugins:
 #         context_window:
 #         模型单次最大输出(整数 token)
 #         max_output_tokens:
+#     true 时 models 是唯一可选模型清单: 不并入 models.dev 目录与端点 /models 自报的模型
+#     models_only:
 # 技能目录：扫描顺序 <项目根>/.dsh/skills -> <项目根>/.agents/skills -> paths/customSkillDirs -> ~/.dsh/skills -> ~/.agents/skills -> bundledSkillDir(DSH_BUNDLED_SKILL_DIR)；同名先到先得
 # skills:
 #   额外的本地目录列表(写绝对路径, 不展开 ~)

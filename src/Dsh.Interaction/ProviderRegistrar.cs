@@ -169,7 +169,7 @@ public sealed class ProviderRegistrar : IDisposable
         }
         // 有效模型 = settings 声明 ∪ models.dev 目录(目录已收录的模型不必落盘, 但运行时要能列出/选中)。
         // 自描述端点(deepseek)例外: 它的模型清单只能来自端点 /models, 目录里的条目可能已经过期。
-        var effective = definition?.SelfDescribing is true
+        var effective = provider.ModelsOnly is true || definition?.SelfDescribing is true
             ? provider.Models.Keys.ToList()
             : ProviderCatalog.EffectiveModels(id, baseUrl, provider.Models.Keys);
         var specs = effective
@@ -188,7 +188,8 @@ public sealed class ProviderRegistrar : IDisposable
             specs,
             resolution.ApiStyle,
             AuthToken: forwarded ? authToken : null,
-            RequestBody: RequestBodyOverrides.ToJsonObject(provider.Options?.RequestBody));
+            RequestBody: RequestBodyOverrides.ToJsonObject(provider.Options?.RequestBody),
+            ModelsOnly: provider.ModelsOnly is true);
         var handle = sessionId is null
             ? llm.RegisterAdapter([id], factory!.Create(resolved))
             : llm.RegisterSessionAdapter(sessionId, id, factory!.Create(resolved));

@@ -39,6 +39,7 @@ public sealed class OpenAiCompatibleAdapter : LlmAdapter
         new(StringComparer.Ordinal);
     private readonly OpenAIClient _openAi;
     private readonly bool _useResponses;
+    private readonly bool _modelsOnly;
 
     public OpenAiCompatibleAdapter(
         string providerId,
@@ -50,7 +51,8 @@ public sealed class OpenAiCompatibleAdapter : LlmAdapter
         IModelReasoningSource? metadataSource = null,
         ReasoningEffortsCache? reasoningEfforts = null,
         System.Text.Json.Nodes.JsonObject? requestBody = null,
-        HttpMessageHandler? httpMessageHandler = null)
+        HttpMessageHandler? httpMessageHandler = null,
+        bool modelsOnly = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(providerId);
         ArgumentException.ThrowIfNullOrWhiteSpace(baseUrl);
@@ -63,6 +65,7 @@ public sealed class OpenAiCompatibleAdapter : LlmAdapter
         _models = models ?? [];
         _modelsDev = new ModelsDevReasoningSource(baseUrl: baseUrl);
         _useResponses = useResponses;
+        _modelsOnly = modelsOnly;
 
         var options = new OpenAIClientOptions
         {
@@ -102,6 +105,8 @@ public sealed class OpenAiCompatibleAdapter : LlmAdapter
      */
     public override IReadOnlyList<LlmModelInfo> ListModels()
     {
+        if (_modelsOnly)
+            return [.. _models.Select(model => model.Id).Distinct(StringComparer.Ordinal).Select(Describe)];
         // 端点清单是后台拉取的: 之前没成功就在这次重算里再试一次(有冷却), 选单因此能自己恢复。
         _discoveredModels?.RequestRefresh();
         return [.. _models

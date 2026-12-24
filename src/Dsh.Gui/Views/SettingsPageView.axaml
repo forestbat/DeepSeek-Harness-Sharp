@@ -167,6 +167,7 @@
                 <TextBox Text="{Binding Preferences.ProviderApiKey}" PlaceholderText="apiKey" />
                 <TextBox Text="{Binding Preferences.ProviderModelIds}" PlaceholderText="modelIds，逗号或空格分隔（可选）" />
                 <TextBox Text="{Binding Preferences.ProviderRequestBody}" PlaceholderText="requestBody（可选，JSON 对象，会合并进推理请求体顶层）" />
+                <CheckBox IsChecked="{Binding Preferences.ProviderModelsOnly}" Content="models_only：只允许列出的 modelIds（不并入目录与端点自动发现的模型）" />
                 <TextBlock Text="{Binding Preferences.Status}" Classes="Tertiary" TextWrapping="Wrap" />
               </StackPanel>
             </Border>

@@ -582,6 +582,10 @@ public sealed class ProviderSettings
 
     [YamlMember(Alias = "models")]
     public Dictionary<string, ProviderModelSettings> Models { get; set; } = [];
+
+    /** true 时 models 是唯一可选模型清单: 不并入 models.dev 目录与端点 /models 自报的模型。 */
+    [YamlMember(Alias = "models_only")]
+    public bool? ModelsOnly { get; set; }
 }
 
 public sealed class ProviderOptions

@@ -223,6 +223,10 @@ public sealed partial class SettingsViewModel : ObservableObject
     [ObservableProperty]
     private string _providerRequestBody = "";
 
+    /** 只允许 ProviderModelIds 列出的模型, 不并入目录与端点自动发现的模型。 */
+    [ObservableProperty]
+    private bool _providerModelsOnly;
+
     [ObservableProperty]
     private ProviderRowViewModel? _selectedProvider;
 
@@ -582,8 +586,9 @@ public sealed partial class SettingsViewModel : ObservableObject
                 Status = await RunAsync($"/provider remove {ProviderName.Trim()}");
             var modelIds = ProviderModelIds.Trim();
             var suffix = modelIds.Length > 0 ? $" --model-ids {modelIds}" : "";
+            var modelsOnly = ProviderModelsOnly ? " --models-only" : "";
             var type = ProviderTypes.Canonical(ProviderType);
-            Status = await RunAsync($"/provider add {ProviderName.Trim()} --base-url {ProviderBaseUrl.Trim()} --api-key {ProviderApiKey.Trim()} --type {type}{suffix}{requestBody}");
+            Status = await RunAsync($"/provider add {ProviderName.Trim()} --base-url {ProviderBaseUrl.Trim()} --api-key {ProviderApiKey.Trim()} --type {type}{suffix}{requestBody}{modelsOnly}");
             LoadHarnessSettings();
         }
         finally

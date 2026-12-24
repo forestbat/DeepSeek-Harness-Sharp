@@ -76,6 +76,45 @@ public sealed class ProviderModelDiscoveryTests
             adapter.ListModels().Select(model => (model.Id, model.Name)));
     }
 
+    /** models_only: 只显示 settings 声明的模型, 目录与端点自报的都不并入。 */
+    [Fact]
+    public async Task ModelsOnly_Limits_Selection_To_Declared_Models()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"dsh-provider-models-only-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(root);
+        try
+        {
+            File.WriteAllText(Path.Combine(root, "settings.yaml"), """
+                global_default_model: zhipuai-coding-plan/glm-5.5-preview
+                providers:
+                  zhipuai-coding-plan:
+                    type: openai-compatible
+                    models_only: true
+                    options:
+                      baseUrl: http://127.0.0.1:1/v1
+                      apiKey: sk-test
+                    models:
+                      glm-5.5-preview: {}
+                """);
+            using var app = await HarnessComposer.Compose(
+                new HarnessOptions(new HarnessHome(root), root),
+                global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+            var llm = app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!;
+            var settings = HarnessSettings.Load(new HarnessHome(root));
+
+            Assert.Equal(
+                ["glm-5.5-preview"],
+                llm.ListModels("zhipuai-coding-plan").Select(model => model.Id));
+            Assert.Equal(
+                ["glm-5.5-preview"],
+                ProviderCatalog.EffectiveModels(llm, "zhipuai-coding-plan", settings.Providers["zhipuai-coding-plan"]));
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
     /** 端点响应结构不符或条目残缺时只跳过坏条目, 不抛错(离线/网关返回错误页时不至于连注册都失败)。 */
     [Fact]
     public void ParseIds_Skips_Junk_Entries_And_Duplicates()

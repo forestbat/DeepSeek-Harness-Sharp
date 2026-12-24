@@ -17,7 +17,8 @@ public sealed record DeepSeekConnectionOptions(
     long StreamIdleTimeoutMs,
     ResolvedRetryPolicy RetryPolicy,
     AppIdentity? ClientIdentity = null,
-    JsonObject? RequestBody = null)
+    JsonObject? RequestBody = null,
+    bool ModelsOnly = false)
 {
     public const long DefaultStreamIdleTimeoutMs = 300_000;
     public const int DefaultContextWindowValue = 1_000_000;
@@ -81,7 +82,7 @@ public sealed class DeepSeekAdapter : LlmAdapter
         connection.Listing.RequestRefresh();
         var discovered = connection.Listing.Entries;
         var ids = connection.DeclaredModels.Select(model => model.Id)
-            .Concat(discovered.Select(model => model.Id))
+            .Concat(connection.ModelsOnly ? Enumerable.Empty<string>() : discovered.Select(model => model.Id))
             .Distinct(StringComparer.Ordinal);
         return
         [

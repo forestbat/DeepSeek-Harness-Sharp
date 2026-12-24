@@ -26,6 +26,7 @@ public sealed class AnthropicAdapter : LlmAdapter
     private readonly ModelsDevReasoningSource _modelsDev;
     private readonly ReasoningEffortsCache _effortsCache;
     private readonly JsonObject? _requestBody;
+    private readonly bool _modelsOnly;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, BackgroundRefreshGate> _probeGates =
         new(StringComparer.Ordinal);
 
@@ -38,7 +39,8 @@ public sealed class AnthropicAdapter : LlmAdapter
         IModelReasoningSource? metadataSource = null,
         ReasoningEffortsCache? reasoningEfforts = null,
         Func<CancellationToken, Task<LlmCredential>>? resolveCredential = null,
-        JsonObject? requestBody = null)
+        JsonObject? requestBody = null,
+        bool modelsOnly = false)
     {
         ProviderInfo = new LlmProviderInfo(providerId, "Anthropic");
         _baseUrl = baseUrl.TrimEnd('/');
@@ -49,6 +51,7 @@ public sealed class AnthropicAdapter : LlmAdapter
         _modelsDev = new ModelsDevReasoningSource("anthropic");
         _effortsCache = reasoningEfforts ?? new ReasoningEffortsCache(null);
         _requestBody = requestBody;
+        _modelsOnly = modelsOnly;
         if (metadataSource is not null)
         {
             _metadataSource = metadataSource;
@@ -69,6 +72,9 @@ public sealed class AnthropicAdapter : LlmAdapter
     /** 可列出的模型 = settings 声明/models.dev 目录 ∪ 端点 /v1/models 自报的(中转站只能从端点知道自己的模型)。 */
     public override IReadOnlyList<LlmModelInfo> ListModels()
     {
+        if (_modelsOnly)
+            return [.. _modelIds.Distinct(StringComparer.Ordinal)
+                .Select(id => new LlmModelInfo(ProviderInfo.Id, id, id, null, _modelsDev.InputModalitiesFor(id)))];
         // 端点清单是后台拉取的: 之前没成功就在这次重算里再试一次(有冷却), 选单因此能自己恢复。
         _discoveredModels?.RequestRefresh();
         return [.. _modelIds

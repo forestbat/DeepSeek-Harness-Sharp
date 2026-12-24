@@ -250,6 +250,74 @@ public sealed class ProviderCommandTests
         }
     }
 
+    /** --models-only: 列出的模型原样全部落盘(即使目录已收录), 且选单只显示这些模型。 */
+    [Fact]
+    public async Task ProviderAdd_ModelsOnly_Keeps_Listed_Models_Even_If_Catalog_Knows_Them()
+    {
+        var home = Path.Combine(Path.GetTempPath(), "dsh-provider-models-only", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(home);
+        try
+        {
+            File.WriteAllText(Path.Combine(home, "settings.yaml"), """
+                global_default_model: null
+                providers: {}
+                """);
+            using var app = await HarnessComposer.Compose(new HarnessOptions(new HarnessHome(home), Directory.GetCurrentDirectory()), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+            var commands = app.Ctx.Get<CommandsService>(CommandsService.ServiceName)!;
+            var agent = new FakeAgent(app.Ctx);
+            const string baseUrl = "https://api.kilo.ai/api/gateway/";
+            var known = ModelsDevCatalog.Embedded.ModelIdsFor("kilo", baseUrl)[0];
+
+            var result = await commands.Execute(
+                agent,
+                $"/provider add kilo --base-url {baseUrl} --api-key sk-test --model-ids {known},my-local-model --models-only",
+                TestContext.Current.CancellationToken);
+
+            Assert.NotNull(result);
+            Assert.IsType<CommandResult.Success>(result.Result);
+            var settings = HarnessSettings.Load(new HarnessHome(home));
+            Assert.True(settings.Providers["kilo"].ModelsOnly);
+            Assert.Equal([known, "my-local-model"], settings.Providers["kilo"].Models.Keys);
+            var llm = app.Ctx.Get<LlmRuntime>(LlmRuntime.ServiceName)!;
+            Assert.Equal([known, "my-local-model"], llm.ListModels("kilo").Select(model => model.Id));
+        }
+        finally
+        {
+            Directory.Delete(home, true);
+        }
+    }
+
+    /** --models-only 必须配合 --model-ids, 否则自动发现会重新铺开整份模型清单。 */
+    [Fact]
+    public async Task ProviderAdd_ModelsOnly_Requires_ModelIds()
+    {
+        var home = Path.Combine(Path.GetTempPath(), "dsh-provider-models-only-missing", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(home);
+        try
+        {
+            File.WriteAllText(Path.Combine(home, "settings.yaml"), """
+                global_default_model: null
+                providers: {}
+                """);
+            using var app = await HarnessComposer.Compose(new HarnessOptions(new HarnessHome(home), Directory.GetCurrentDirectory()), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+            var commands = app.Ctx.Get<CommandsService>(CommandsService.ServiceName)!;
+            var agent = new FakeAgent(app.Ctx);
+
+            var result = await commands.Execute(
+                agent,
+                "/provider add kilo --base-url https://api.kilo.ai/api/gateway/ --api-key sk-test --models-only",
+                TestContext.Current.CancellationToken);
+
+            Assert.NotNull(result);
+            var error = Assert.IsType<CommandResult.Error>(result.Result);
+            Assert.Contains("--models-only requires --model-ids", error.Text);
+        }
+        finally
+        {
+            Directory.Delete(home, true);
+        }
+    }
+
     /** type 词汇: canonical / custom 别名 / 旧值 都归一化成落盘名, 且不再写 options.apiStyle。 */
     [Theory]
     [InlineData("openai-compatible", ProviderTypes.OpenAiCompatible)]

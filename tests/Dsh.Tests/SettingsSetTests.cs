@@ -86,7 +86,7 @@ public sealed class SettingsSetTests
         await fixture.ComposeAsync();
 
         var result = await fixture.Set("""
-            {"path":"providers.openrouter-stepfun","value":{"type":"openai-compatible","options":{"baseUrl":"https://openrouter.ai/api/v1","apiKey":"sk-test","requestBody":{"provider":{"only":["stepfun"],"allow_fallbacks":false}}},"models":{"deepseek/deepseek-v4.1-flash-1214":{}}}}
+            {"path":"providers.openrouter-stepfun","value":{"type":"openai-compatible","options":{"baseUrl":"https://openrouter.ai/api/v1","apiKey":"sk-test","requestBody":{"provider":{"only":["stepfun"],"allow_fallbacks":false}}},"models":{"deepseek/deepseek-v4.1-flash-1214":{}},"models_only":true}}
             """);
 
         _ = Ok(result);
@@ -96,6 +96,7 @@ public sealed class SettingsSetTests
         Assert.Equal("https://openrouter.ai/api/v1", provider.Options?.BaseUrl);
         Assert.NotNull(provider.Options?.RequestBody);
         Assert.Equal(["deepseek/deepseek-v4.1-flash-1214"], provider.Models.Keys);
+        Assert.True(provider.ModelsOnly);
     }
 
     /** 字典键之外的属性仍必须命中 schema: provider 下的拼写错误不能被动态键规则放过。 */

@@ -44,7 +44,8 @@ public sealed record ResolvedLlmProvider(
     IReadOnlyList<ProviderModelSpec> Models,
     string? ApiStyle = null,
     string? AuthToken = null,
-    JsonObject? RequestBody = null);
+    JsonObject? RequestBody = null,
+    bool ModelsOnly = false);
 
 /** 适配器插件在 Apply 中登记它:宿主按 provider 的 wire 类型选择工厂并构造适配器。 */
 public interface ILlmAdapterFactory

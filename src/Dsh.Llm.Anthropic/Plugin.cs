@@ -43,5 +43,6 @@ internal sealed class AnthropicAdapterFactory(OutboundProxy proxy, ReasoningEffo
             provider.Models.Select(model => model.Id).ToList(),
             new HttpClient(proxy.CreateHandler()),
             reasoningEfforts: reasoningEfforts,
-            requestBody: provider.RequestBody);
+            requestBody: provider.RequestBody,
+            modelsOnly: provider.ModelsOnly);
 }
