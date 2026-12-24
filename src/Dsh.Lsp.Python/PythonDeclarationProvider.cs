@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Text.Json;
 using Dsh.Lsp.Analysis;
 using Dsh.Lsp.Client;
@@ -48,9 +48,11 @@ print(json.dumps(items))
     {
         if (!document.LanguageId.Equals("python", StringComparison.OrdinalIgnoreCase))
             return [];
+        if (PythonInterpreter.Path is not { } interpreter)
+            return [];
         var startInfo = new ProcessStartInfo
         {
-            FileName = "python",
+            FileName = interpreter,
             UseShellExecute = false,
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
