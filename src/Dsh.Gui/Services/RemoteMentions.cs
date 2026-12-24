@@ -17,8 +17,15 @@ public static class RemoteMentions
         RemotePathStyle style,
         IReadOnlyList<MentionSessionInfo> sessions,
         CancellationToken cancellationToken)
+        => [.. MentionResolver.SessionCandidates(token, sessions), .. await ResolveFileCandidatesAsync(files, token, cwd, style, cancellationToken).ConfigureAwait(false)];
+
+    public static async Task<IReadOnlyList<string>> ResolveFileCandidatesAsync(
+        IWorkspaceFiles files,
+        string token,
+        string cwd,
+        RemotePathStyle style,
+        CancellationToken cancellationToken)
     {
-        var candidates = new List<string>(MentionResolver.SessionCandidates(token, sessions));
         var (directory, prefix) = ResolveListing(token, string.IsNullOrEmpty(cwd) ? RemotePaths.Home : cwd, style);
         RemoteDirectoryListing listing;
         try
@@ -27,7 +34,7 @@ public static class RemoteMentions
         }
         catch (Exception error) when (error is IOException or InvalidOperationException or ArgumentException or JsonRpcException or StreamJsonRpc.RemoteRpcException)
         {
-            return candidates;
+            return [];
         }
         var directories = listing.Entries
             .Where(entry => entry.IsDirectory && entry.Name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
@@ -37,8 +44,7 @@ public static class RemoteMentions
             .Where(entry => !entry.IsDirectory && entry.Name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
             .OrderBy(entry => entry.Name, StringComparer.OrdinalIgnoreCase)
             .Select(entry => DisplayPath(cwd, entry.Path, style));
-        candidates.AddRange(directories.Concat(filesInDirectory));
-        return candidates;
+        return [.. directories, .. filesInDirectory];
     }
 
     /** 空 token 或结尾分隔符 → 列 cwd / 该目录的子项; 否则在该路径的父目录里按最后一段前缀过滤。 */

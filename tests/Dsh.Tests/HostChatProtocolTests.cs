@@ -101,5 +101,19 @@ public sealed class HostChatProtocolTests
         Assert.False(independent.NetworkAllowed);
     }
 
+    [Fact]
+    public void RemotePluginInfo_DeserializesLegacyPayloadWithoutInstalledFlagAsInstalled()
+    {
+        const string legacyJson = """
+            {"Package":"@acme/legacy","Description":"active","Enabled":true,"ReadAllowed":true,"WriteAllowed":true,"NetworkAllowed":false}
+            """;
+        var parsed = System.Text.Json.JsonSerializer.Deserialize(legacyJson, Dsh.RemoteHost.PluginsProtocolJsonContext.Default.RemotePluginInfo);
+        Assert.NotNull(parsed);
+        Assert.Equal("@acme/legacy", parsed.Package);
+        Assert.True(parsed.Enabled);
+        Assert.True(parsed.Installed);
+        Assert.Null(parsed.Execution);
+    }
+
 }
 

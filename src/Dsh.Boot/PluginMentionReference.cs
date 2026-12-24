@@ -43,15 +43,14 @@ public sealed class PluginMentionLookup
 
     internal string? Resolve(string candidate)
     {
+        var scoped = candidate.StartsWith('@') ? null : $"@{candidate}";
         if (_exact.TryGetValue(candidate, out var exact))
             return exact;
-        if (!candidate.StartsWith('@') && _exact.TryGetValue($"@{candidate}", out var exactScoped))
+        if (scoped is not null && _exact.TryGetValue(scoped, out var exactScoped))
             return exactScoped;
         if (_ignoreCase.TryGetValue(candidate, out var matched))
             return matched;
-        if (!candidate.StartsWith('@') && _ignoreCase.TryGetValue($"@{candidate}", out var matchedScoped))
-            return matchedScoped;
-        return null;
+        return scoped is not null && _ignoreCase.TryGetValue(scoped, out var matchedScoped) ? matchedScoped : null;
     }
 }
 
@@ -80,54 +79,7 @@ public static partial class PluginMentionCodec
 
     public static string FormatToken(string package) => $"[{FormatLabel(package)}]({SchemePrefix}{package})";
 
-    public static IReadOnlyList<(int Index, int End)> CollectCanonicalSpans(string text)
-        => CollectCanonicalMatches(text) is { Count: > 0 } matches ? [.. matches.Select(m => (m.Index, m.End))] : [];
-
-    public static bool IsInsideCanonicalSpan(IReadOnlyList<(int Index, int End)> spans, int index)
-    {
-        for (var i = 0; i < spans.Count; i++)
-        {
-            if (index >= spans[i].Index && index < spans[i].End)
-                return true;
-        }
-        return false;
-    }
-
-    public static IReadOnlyList<string> ParseReferences(
-        string? text,
-        PluginMentionLookup? lookup,
-        int maxCount = MaxReferencedPlugins)
-    {
-        if (maxCount <= 0 || string.IsNullOrWhiteSpace(text) || !text.Contains('@'))
-            return [];
-        var seen = new HashSet<string>(lookup is null ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-        var ordered = new List<string>(Math.Min(maxCount, MaxReferencedPlugins));
-        CollectTextReferences(text, lookup, maxCount, seen, ordered);
-        return ordered;
-    }
-
-    private static void CollectTextReferences(
-        string text,
-        PluginMentionLookup? lookup,
-        int maxCount,
-        HashSet<string> seen,
-        List<string> ordered)
-    {
-        var canonical = CollectCanonicalMatches(text);
-        if (lookup is null)
-        {
-            AddDistinct(canonical.Select(item => item.Package), maxCount, seen, ordered);
-            return;
-        }
-        var entries = new List<(int Index, string Package)>(canonical.Count);
-        foreach (var item in canonical)
-            entries.Add((item.Index, lookup.Resolve(item.Package) ?? item.Package));
-        CollectBareMatches(text, lookup, canonical, entries);
-        entries.Sort((left, right) => left.Index.CompareTo(right.Index));
-        AddDistinct(entries.Select(item => item.Package), maxCount, seen, ordered);
-    }
-
-    private static IReadOnlyList<(int Index, int End, string Package)> CollectCanonicalMatches(string text)
+    public static IReadOnlyList<(int Index, int End, string Package)> CollectCanonicalSpans(string text)
     {
         if (string.IsNullOrEmpty(text) || !text.Contains("@[", StringComparison.Ordinal))
             return [];
@@ -144,30 +96,43 @@ public static partial class PluginMentionCodec
         return matches ?? (IReadOnlyList<(int Index, int End, string Package)>)[];
     }
 
-    private static void CollectBareMatches(
-        string text,
-        PluginMentionLookup lookup,
-        IReadOnlyList<(int Index, int End, string Package)> canonical,
-        List<(int Index, string Package)> target)
+    public static bool IsInsideCanonicalSpan(IReadOnlyList<(int Index, int End, string Package)> spans, int index)
     {
-        foreach (Match match in BarePattern().Matches(text))
+        for (var i = 0; i < spans.Count; i++)
         {
-            if (OverlapsCanonical(match.Index, canonical))
-                continue;
-            if (ResolveKnownPackage(match.Groups["token"].Value, lookup) is { } matched)
-                target.Add((match.Index, matched));
-        }
-    }
-
-    private static bool OverlapsCanonical(int index, IReadOnlyList<(int Index, int End, string Package)> canonical)
-    {
-        for (var i = 0; i < canonical.Count; i++)
-        {
-            var (start, end, _) = canonical[i];
-            if (index >= start && index < end)
+            if (index >= spans[i].Index && index < spans[i].End)
                 return true;
         }
         return false;
+    }
+
+    public static IReadOnlyList<string> ParseReferences(string? text, PluginMentionLookup? lookup)
+    {
+        if (string.IsNullOrWhiteSpace(text) || !text.Contains('@'))
+            return [];
+        var canonical = CollectCanonicalSpans(text);
+        var entries = new List<(int Index, string Package)>(canonical.Count);
+        foreach (var item in canonical)
+            entries.Add((item.Index, lookup?.Resolve(item.Package) ?? item.Package));
+        if (lookup is not null)
+        {
+            foreach (Match match in BarePattern().Matches(text))
+            {
+                if (!IsInsideCanonicalSpan(canonical, match.Index) && ResolveKnownPackage(match.Groups["token"].Value, lookup) is { } matched)
+                    entries.Add((match.Index, matched));
+            }
+            entries.Sort((left, right) => left.Index.CompareTo(right.Index));
+        }
+        var seen = new HashSet<string>(lookup is null ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        var ordered = new List<string>(Math.Min(entries.Count, MaxReferencedPlugins));
+        foreach (var (_, package) in entries)
+        {
+            if (ordered.Count >= MaxReferencedPlugins)
+                break;
+            if (seen.Add(package))
+                ordered.Add(package);
+        }
+        return ordered;
     }
 
     private static string? ResolveKnownPackage(string token, PluginMentionLookup lookup)
@@ -182,16 +147,5 @@ public static partial class PluginMentionCodec
             candidate = candidate[..^1];
         }
         return null;
-    }
-
-    private static void AddDistinct(IEnumerable<string> packages, int maxCount, HashSet<string> seen, List<string> ordered)
-    {
-        foreach (var package in packages)
-        {
-            if (ordered.Count >= maxCount)
-                break;
-            if (seen.Add(package))
-                ordered.Add(package);
-        }
     }
 }

@@ -1,4 +1,5 @@
 using Dsh.Boot;
+using Dsh.RemoteHost;
 using Dsh.Runtime;
 using Dsh.Plugins;
 using System.Runtime.CompilerServices;
@@ -8,6 +9,32 @@ namespace Dsh.Interaction;
 public static class PluginCommand
 {
     public readonly record struct Mutation(string Subcommand, string Target, string? ArtifactPath = null, bool Force = false);
+
+    public static async Task<RemoteCommandResult> ExecuteWithLocalManagerSyncAsync(
+        Context ctx,
+        bool skipLocalManager,
+        string line,
+        Func<Task<RemoteCommandResult>> executeHost)
+    {
+        if (ParseMutationCommand(line) is not { } mutation
+            || skipLocalManager
+            || ctx.GetProp("hostBackendInProcess") is true
+            || ctx.Get<HarnessPluginManager>("pluginManager", false) is not { } localManager)
+            return await executeHost();
+        if (mutation.Subcommand is "remove" or "reload" or "disable"
+            && await localManager.DetachForExternalMutationAsync(
+                mutation.Target, reclaimArtifact: mutation.Subcommand is "remove" or "reload") is { } error)
+            return new RemoteCommandResult(Known: true, Text: error, FollowupPrompt: null);
+        try
+        {
+            return await executeHost();
+        }
+        finally
+        {
+            var discoverArtifacts = mutation.Subcommand == "add" || mutation.ArtifactPath is not null;
+            await localManager.SynchronizeWithDiskAsync(discoverArtifacts: discoverArtifacts);
+        }
+    }
 
     public static Mutation? ParseMutationCommand(string input)
     {

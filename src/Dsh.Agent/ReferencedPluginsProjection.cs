@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Dsh.Boot;
@@ -10,15 +11,19 @@ namespace Dsh.Agent;
 /** Resolves referenced plugins on each agent pre-step hook into an untrusted recall block without leaking plugin secrets. */
 public sealed class ReferencedPluginsProjection : IDisposable
 {
+    private sealed class MentionSnapshot(HarnessPluginManager manager, long version, PluginMentionLookup? lookup)
+    {
+        public HarnessPluginManager Manager { get; } = manager;
+        public long Version { get; } = version;
+        public PluginMentionLookup? Lookup { get; } = lookup;
+        public ConcurrentDictionary<string, InstalledPluginMetadata?> Metadata { get; } = new(StringComparer.Ordinal);
+    }
+
     private readonly Context _ctx;
     private readonly Logger _logger;
     private readonly Func<bool> _unsubscribe;
     private readonly Lock _cacheGate = new();
-    private readonly Dictionary<string, InstalledPluginMetadata?> _metadataCache = new(StringComparer.Ordinal);
-    private HarnessPluginManager? _cachedManager;
-    private long _cachedVersion = -1;
-    private PluginMentionLookup? _cachedLookup;
-    private bool _lookupInitialized;
+    private MentionSnapshot? _snapshot;
 
     public ReferencedPluginsProjection(Context ctx)
     {
@@ -54,11 +59,26 @@ public sealed class ReferencedPluginsProjection : IDisposable
         }
     }
 
+    private MentionSnapshot GetSnapshot(HarnessPluginManager manager)
+    {
+        var version = manager.StateVersion;
+        lock (_cacheGate)
+        {
+            if (_snapshot is { } current && ReferenceEquals(current.Manager, manager) && current.Version == version)
+                return current;
+        }
+        var built = new MentionSnapshot(manager, version, PluginMentionCodec.CreateLookup(manager.PackageNames));
+        lock (_cacheGate)
+        {
+            if (_snapshot is not { } current || !ReferenceEquals(current.Manager, manager) || current.Version != version)
+                _snapshot = built;
+            return _snapshot;
+        }
+    }
+
     private IReadOnlyList<ReferencedPluginEntry> ResolveEntries(IReadOnlyList<UserMessage> messages, HarnessPluginManager manager)
     {
-        PluginMentionLookup? lookup = null;
-        var version = -1L;
-        var lookupChecked = false;
+        MentionSnapshot? snapshot = null;
         List<string>? ordered = null;
         HashSet<string>? seen = null;
 
@@ -69,46 +89,12 @@ public sealed class ReferencedPluginsProjection : IDisposable
             var text = ExtractMentionText(message.Content);
             if (text is null)
                 continue;
-            if (!lookupChecked)
-            {
-                lookupChecked = true;
-                version = manager.StateVersion;
-                bool needLookup;
-                lock (_cacheGate)
-                {
-                    if (!ReferenceEquals(_cachedManager, manager) || _cachedVersion != version)
-                    {
-                        _cachedManager = manager;
-                        _cachedVersion = version;
-                        _cachedLookup = null;
-                        _lookupInitialized = false;
-                        _metadataCache.Clear();
-                    }
-                    lookup = _cachedLookup;
-                    needLookup = !_lookupInitialized;
-                }
-                if (needLookup)
-                {
-                    lookup = PluginMentionCodec.CreateLookup(manager.PackageNames);
-                    lock (_cacheGate)
-                    {
-                        if (ReferenceEquals(_cachedManager, manager) && _cachedVersion == version && !_lookupInitialized)
-                        {
-                            _cachedLookup = lookup;
-                            _lookupInitialized = true;
-                        }
-                        else
-                        {
-                            lookup = _cachedLookup;
-                        }
-                    }
-                }
-            }
-            var refs = PluginMentionCodec.ParseReferences(text, lookup);
+            snapshot ??= GetSnapshot(manager);
+            var refs = PluginMentionCodec.ParseReferences(text, snapshot.Lookup);
             if (refs.Count == 0)
                 continue;
             ordered ??= new List<string>(PluginMentionCodec.MaxReferencedPlugins);
-            seen ??= new HashSet<string>(lookup is null ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+            seen ??= new HashSet<string>(snapshot.Lookup is null ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
             foreach (var pkg in refs)
             {
                 if (ordered.Count >= PluginMentionCodec.MaxReferencedPlugins)
@@ -119,48 +105,15 @@ public sealed class ReferencedPluginsProjection : IDisposable
             if (ordered.Count >= PluginMentionCodec.MaxReferencedPlugins)
                 break;
         }
-        if (ordered is null || ordered.Count == 0)
+        if (ordered is null || ordered.Count == 0 || snapshot is null)
             return [];
-
-        var resolvedMeta = new Dictionary<string, InstalledPluginMetadata?>(ordered.Count, StringComparer.Ordinal);
-        lock (_cacheGate)
-        {
-            if (ReferenceEquals(_cachedManager, manager) && _cachedVersion == version)
-            {
-                foreach (var pkg in ordered)
-                {
-                    if (_metadataCache.TryGetValue(pkg, out var meta))
-                        resolvedMeta[pkg] = meta;
-                }
-            }
-        }
-
-        var newMeta = new List<(string Package, InstalledPluginMetadata? Meta)>();
-        foreach (var pkg in ordered)
-        {
-            if (resolvedMeta.ContainsKey(pkg))
-                continue;
-            var meta = manager.TryGetPluginMetadata(pkg);
-            resolvedMeta[pkg] = meta;
-            newMeta.Add((pkg, meta));
-        }
-        if (newMeta.Count > 0)
-        {
-            lock (_cacheGate)
-            {
-                if (ReferenceEquals(_cachedManager, manager) && _cachedVersion == version)
-                {
-                    foreach (var (pkg, meta) in newMeta)
-                        _metadataCache[pkg] = meta;
-                }
-            }
-        }
 
         var entries = new ReferencedPluginEntry[ordered.Count];
         for (var i = 0; i < ordered.Count; i++)
         {
             var pkg = ordered[i];
-            entries[i] = resolvedMeta[pkg] is { } meta
+            var meta = snapshot.Metadata.GetOrAdd(pkg, static (key, state) => state.TryGetPluginMetadata(key), manager);
+            entries[i] = meta is not null
                 ? new(meta.Package, meta.Installed, meta.Enabled, meta.Status, meta.Form, meta.Entry, meta.ArtifactPath, meta.InstallDirectory, meta.ManifestPath)
                 : new(pkg, false, false, "not-installed", null, null, null, null, null);
         }

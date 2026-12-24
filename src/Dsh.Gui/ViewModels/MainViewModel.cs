@@ -3152,9 +3152,11 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             return _mentionPluginCache.GetOrRefresh(manager);
 
         var managerVersion = isLocal && manager is not null ? manager.StateVersion : -1L;
-        var (cached, epochBefore, _) = _mentionPluginCache.Read(machine, managerVersion, enforceTtl: true);
+        var (cached, staleItems, epochBefore, _, coolingDown) = _mentionPluginCache.Read(machine, managerVersion, enforceTtl: true);
         if (cached is not null)
             return cached;
+        if (!isLocal && coolingDown)
+            return staleItems ?? [];
 
         IReadOnlyList<MentionPluginInfo> loaded;
         try
@@ -3167,12 +3169,13 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             throw;
         }
-        catch (Exception)
+        catch (Exception error)
         {
             if (!isLocal)
             {
-                var (stale, _, _) = _mentionPluginCache.Read(machine, version: -1L, enforceTtl: false);
-                return stale ?? [];
+                if (_mentionPluginCache.RecordFailure(machine, epochBefore))
+                    _ctx.LoggerFor("gui").Warn($"failed to list plugins on {machine}: {error.Message}");
+                return staleItems ?? [];
             }
             loaded = await CurrentMentionPluginsFallbackAsync(manager, cancellationToken);
         }
@@ -3187,6 +3190,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     {
         if (manager is not null)
             return Task.FromResult(MentionPluginInfo.FromManager(manager));
+        // Compatibility fallback when embedded without a HarnessPluginManager; settings entries alone cannot prove installation.
         return Task.Run(() => MentionPluginInfo.FromSettings(_settings.ReadPluginSettings()), cancellationToken);
     }
 
@@ -3227,13 +3231,13 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             {
                 var client = await _chat.ClientAsync(cancellationToken);
                 var style = RemotePaths.StyleFor(_chat.Fleet.Find(_chat.Machine)?.Info?.Platform);
-                var remoteValues = await RemoteMentions.ResolveCandidatesAsync(
-                    client.Files, token, _chat.Header.Cwd ?? "", style, sessions, cancellationToken);
-                candidates =
-                [
-                    .. MentionResolver.ResolvePluginCandidates(token, plugins),
-                    .. remoteValues.Select(value => new MentionCandidate($"@{value}", "", value)),
-                ];
+                var remoteFiles = await RemoteMentions.ResolveFileCandidatesAsync(
+                    client.Files, token, _chat.Header.Cwd ?? "", style, cancellationToken);
+                candidates = MentionResolver.CombineCandidateItems(
+                    token,
+                    sessions,
+                    plugins,
+                    remoteFiles.Select(value => new MentionCandidate($"@{value}", "", value)));
             }
             else
             {

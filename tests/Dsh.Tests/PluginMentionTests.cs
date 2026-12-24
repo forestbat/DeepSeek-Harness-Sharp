@@ -80,23 +80,55 @@ public sealed class PluginMentionTests
     }
 
     [Fact]
-    public void MentionPluginCache_IsolatesScopes_AndRetainsStaleFallbackAcrossMachineSwitches()
+    public void MentionPluginCache_IsolatesScopes_Cooldowns_AndStaleFallbackAcrossEpochAndSettings()
     {
         var cache = new MentionPluginCache();
         var (itemsA, itemsB) = (
             new MentionPluginInfo[] { new("@acme/alpha", "enabled", Enabled: true) },
             new MentionPluginInfo[] { new("@acme/beta", "enabled", Enabled: true) });
 
-        cache.Store(itemsA, scope: "machine-a", version: -1);
-        cache.Store(itemsB, scope: "machine-b", version: -1);
+        var initialEpoch = cache.Read("machine-a").Epoch;
+        cache.Store(itemsA, scope: "machine-a", version: -1, epoch: initialEpoch);
+        cache.Store(itemsB, scope: "machine-b", version: -1, epoch: initialEpoch);
 
         Assert.Null(cache.Read(scope: null, version: -1, enforceTtl: false).Items);
-        Assert.Equal("@acme/alpha", Assert.Single(cache.Read("machine-a", version: -1, enforceTtl: false).Items!).Package);
+        var readA = cache.Read("machine-a", version: -1, enforceTtl: false);
+        Assert.Equal("@acme/alpha", Assert.Single(readA.Items!).Package);
+        Assert.False(readA.Stale);
         Assert.Equal("@acme/beta", Assert.Single(cache.Read("machine-b", version: -1, enforceTtl: false).Items!).Package);
 
+        // Version mismatch marks entry stale while preserving StaleItems for fallback.
+        var versionMismatch = cache.Read("machine-a", version: 42, enforceTtl: false);
+        Assert.Null(versionMismatch.Items);
+        Assert.True(versionMismatch.Stale);
+        Assert.Equal("@acme/alpha", Assert.Single(versionMismatch.StaleItems!).Package);
+
+        // Recording a failure starts a per-scope cooldown while keeping prior stale items intact.
+        Assert.True(cache.RecordFailure("machine-a", epoch: initialEpoch));
+        Assert.False(cache.RecordFailure("machine-a", epoch: initialEpoch));
+        var cooling = cache.Read("machine-a", version: 42, enforceTtl: true);
+        Assert.True(cooling.CoolingDown);
+        Assert.Equal("@acme/alpha", Assert.Single(cooling.StaleItems!).Package);
+        Assert.False(cache.Read("machine-b", version: -1, enforceTtl: false).CoolingDown);
+
+        // Invalidation clears entries/cooldowns and bumps epoch so delayed writes cannot resurrect old state.
         cache.Invalidate();
-        Assert.Null(cache.Read("machine-a", version: -1, enforceTtl: false).Items);
-        Assert.Null(cache.Read("machine-b", version: -1, enforceTtl: false).Items);
+        var afterInvalidate = cache.Read("machine-a", version: -1, enforceTtl: false);
+        Assert.Null(afterInvalidate.Items);
+        Assert.Null(afterInvalidate.StaleItems);
+        Assert.False(afterInvalidate.CoolingDown);
+        cache.Store(itemsA, scope: "machine-a", version: -1, epoch: initialEpoch);
+        Assert.Null(cache.Read("machine-a", version: -1, enforceTtl: false).StaleItems);
+
+        // Settings fallback entries must never claim Installed=true.
+        var configured = MentionPluginInfo.FromSettings(new Dictionary<string, PluginSetting>
+        {
+            ["test/uninstalled"] = new() { Enabled = false },
+        });
+        var item = Assert.Single(configured);
+        Assert.False(item.Installed);
+        Assert.False(item.Enabled);
+        Assert.Contains("configured", item.Description);
     }
 
     [Fact]
@@ -283,47 +315,27 @@ public sealed class PluginMentionTests
         Assert.Equal("not-installed", entry.GetProperty("status").GetString());
 
         const string secretError = "FixtureActivationSecret=sk-secret-activation-999";
-        var failDir = TempTree.CreateDirectory("plugin-fail-recall");
-        try
-        {
-            var failHome = HarnessHome.Resolve(failDir);
-            await File.WriteAllTextAsync(failHome.SettingsFile, "logging:\n  file: false\n", ct);
-            var failCtx = new Context();
-            _ = new SessionStore(failCtx);
-            var failAgents = new AgentRegistry(failCtx);
-            _ = new AgentLoop(failCtx);
-            var failHost = new PluginHost();
-            const string failingPkg = "@acme/failing-plugin";
-            failHost.Catalog.Register(PluginDescriptor.For(failingPkg, PluginForm.CompiledIn), () => new ThrowingActivationPlugin(secretError));
-            var composition = await Composition.StartAsync(failCtx, []);
-            using var failManager = new HarnessPluginManager(failHost, composition, failHome, new(), [], [], [], null, Path.Combine(failDir, "plugins"), null);
-            failCtx.Provide("pluginManager", failManager);
-            Assert.Contains("failed to activate", await failManager.EnableAsync(failingPkg));
-            Assert.Contains(secretError, failManager.Describe(failingPkg), StringComparison.Ordinal);
+        const string failingPkg = "@acme/failing-plugin";
+        await using var failScope = await LightweightManagerScope.CreateAsync(
+            "plugin-fail-recall",
+            ct,
+            (host, _) => host.Catalog.Register(PluginDescriptor.For(failingPkg, PluginForm.CompiledIn), () => new ThrowingActivationPlugin(secretError)),
+            withAgentLoop: true);
+        var failManager = failScope.Manager;
+        Assert.Contains("failed to activate", await failManager.EnableAsync(failingPkg));
+        Assert.Contains(secretError, failManager.Describe(failingPkg), StringComparison.Ordinal);
 
-            var redactedMeta = failManager.TryGetPluginMetadata(failingPkg);
-            Assert.NotNull(redactedMeta);
-            Assert.True(redactedMeta.Installed);
-            Assert.Equal("failed [compiled-in]", redactedMeta.Status);
+        var redactedMeta = failManager.TryGetPluginMetadata(failingPkg);
+        Assert.NotNull(redactedMeta);
+        Assert.True(redactedMeta.Installed);
+        Assert.Equal("failed [compiled-in]", redactedMeta.Status);
 
-            var failHandle = await failAgents.Create(new CreateAgentOptions(SessionId.Create($"session-{Guid.NewGuid():N}"), failDir, new AgentOptions("test", "test-model")), ct);
-            var failAgent = (AgentLoopAgent)failHandle.Agent;
-            try
-            {
-                await failAgent.WhenIdle();
-                var failEnter = await RunPreStepAsync(failAgent, [MessageFactory.CreateUserText($"inspect {failingPkg}")], ct);
-                var failEntry = AssertSingleRecall(failEnter, failingPkg, expectedInstalled: true, expectedEnabled: true);
-                Assert.Equal("failed [compiled-in]", failEntry.GetProperty("status").GetString());
-                var failRecall = Assert.Single(failEnter.Messages, m => m.Source is PluginMessageSource { Plugin: AgentPackage, Form: ContextForms.Recall });
-                Assert.DoesNotContain(secretError, string.Concat(failRecall.Content.OfType<TextBlock>().Select(b => b.Text)), StringComparison.Ordinal);
-            }
-            finally
-            {
-                failHandle.Dispose.Dispose();
-                failAgent.Dispose();
-            }
-        }
-        finally { TempTree.Delete(failDir); }
+        var failAgent = await failScope.CreateAgentAsync(ct);
+        var failEnter = await RunPreStepAsync(failAgent, [MessageFactory.CreateUserText($"inspect {failingPkg}")], ct);
+        var failEntry = AssertSingleRecall(failEnter, failingPkg, expectedInstalled: true, expectedEnabled: true);
+        Assert.Equal("failed [compiled-in]", failEntry.GetProperty("status").GetString());
+        var failRecall = Assert.Single(failEnter.Messages, m => m.Source is PluginMessageSource { Plugin: AgentPackage, Form: ContextForms.Recall });
+        Assert.DoesNotContain(secretError, string.Concat(failRecall.Content.OfType<TextBlock>().Select(b => b.Text)), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -379,43 +391,42 @@ public sealed class PluginMentionTests
     [Fact]
     public async Task HarnessPluginManager_GetPluginSummaries_InvalidatesOnSandboxAndNativeFaults()
     {
-        var dir = TempTree.CreateDirectory("plugin-fault-cache");
-        try
-        {
-            var (home, pluginsDir, settings) = (HarnessHome.Resolve(dir), Path.Combine(dir, "plugins"), new HarnessSettings());
-            var ctx = new Context();
-            using var caps = new PluginCapabilityFactory(ctx, new(home, settings, dir));
-            using var sandbox = new PluginSandboxHost(ctx, new(home, settings, dir), pluginsDir, null, caps);
-            const string sandboxPkg = "@acme/sandbox-fault";
-            sandbox.RecordEntry(new(null, PluginDescriptor.For(sandboxPkg, PluginForm.CompiledIn), PluginExecution.Sandbox, null));
-            sandbox.Catalog.Register(PluginDescriptor.For(sandboxPkg, PluginForm.CompiledIn), () => new NoopPlugin());
-            var composition = await Composition.StartAsync(ctx, []);
-            using var sandboxManager = new HarnessPluginManager(sandbox, composition, home, settings, [], [], [], null, pluginsDir, sandbox);
+        var ct = TestContext.Current.CancellationToken;
+        const string sandboxPkg = "@acme/sandbox-fault";
+        await using var sandboxScope = await LightweightManagerScope.CreateAsync(
+            "plugin-fault-sandbox",
+            ct,
+            (host, sandbox) =>
+            {
+                sandbox!.RecordEntry(new(null, PluginDescriptor.For(sandboxPkg, PluginForm.CompiledIn), PluginExecution.Sandbox, null));
+                host.Catalog.Register(PluginDescriptor.For(sandboxPkg, PluginForm.CompiledIn), () => new NoopPlugin());
+            },
+            withSandbox: true);
 
-            var initial = sandboxManager.GetPluginSummaries();
-            var v0 = sandboxManager.StateVersion;
-            sandbox.SetFailure(sandboxPkg, "worker crashed");
-            Assert.NotEqual(v0, sandboxManager.StateVersion);
-            var faulted = sandboxManager.GetPluginSummaries();
-            Assert.NotSame(initial, faulted);
-            Assert.Contains(faulted, item => item.Package == sandboxPkg && item.Description!.Contains("faulted [sandbox]", StringComparison.Ordinal));
+        var initial = sandboxScope.Manager.GetPluginSummaries();
+        var v0 = sandboxScope.Manager.StateVersion;
+        sandboxScope.Sandbox!.SetFailure(sandboxPkg, "worker crashed");
+        Assert.NotEqual(v0, sandboxScope.Manager.StateVersion);
+        var faulted = sandboxScope.Manager.GetPluginSummaries();
+        Assert.NotSame(initial, faulted);
+        Assert.Contains(faulted, item => item.Package == sandboxPkg && item.Description!.Contains("faulted [sandbox]", StringComparison.Ordinal));
 
-            sandbox.ClearFailures();
-            Assert.DoesNotContain(sandboxManager.GetPluginSummaries(), item => item.Package == sandboxPkg && item.Description!.Contains("faulted [sandbox]", StringComparison.Ordinal));
+        sandboxScope.Sandbox.ClearFailures();
+        Assert.DoesNotContain(sandboxScope.Manager.GetPluginSummaries(), item => item.Package == sandboxPkg && item.Description!.Contains("faulted [sandbox]", StringComparison.Ordinal));
 
-            var nativeHost = new PluginHost();
-            var native = new FaultingNativePlugin();
-            nativeHost.Catalog.Register(PluginDescriptor.For(native.Package, PluginForm.NativeLibrary), () => new NoopPlugin());
-            using var nativeManager = new HarnessPluginManager(nativeHost, composition, home, new(), [], [native], [], null, pluginsDir, null);
-            var beforeNative = nativeManager.GetPluginSummaries();
-            var vn0 = nativeManager.StateVersion;
-            native.RecordFault("boom");
-            Assert.NotEqual(vn0, nativeManager.StateVersion);
-            var afterNative = nativeManager.GetPluginSummaries();
-            Assert.NotSame(beforeNative, afterNative);
-            Assert.Contains(afterNative, item => item.Package == native.Package && item.Description!.Contains("faulted [native-library]", StringComparison.Ordinal));
-        }
-        finally { TempTree.Delete(dir); }
+        var native = new FaultingNativePlugin();
+        await using var nativeScope = await LightweightManagerScope.CreateAsync(
+            "plugin-fault-native",
+            ct,
+            (host, _) => host.Catalog.Register(PluginDescriptor.For(native.Package, PluginForm.NativeLibrary), () => new NoopPlugin()),
+            nativePlugins: [native]);
+        var beforeNative = nativeScope.Manager.GetPluginSummaries();
+        var vn0 = nativeScope.Manager.StateVersion;
+        native.RecordFault("boom");
+        Assert.NotEqual(vn0, nativeScope.Manager.StateVersion);
+        var afterNative = nativeScope.Manager.GetPluginSummaries();
+        Assert.NotSame(beforeNative, afterNative);
+        Assert.Contains(afterNative, item => item.Package == native.Package && item.Description!.Contains("faulted [native-library]", StringComparison.Ordinal));
     }
 
     private static Type? s_leakedPluginType;
@@ -464,42 +475,94 @@ public sealed class PluginMentionTests
     }
 
     [Fact]
-    public async Task TuiChatWindow_NonManagerPlugins_PrefetchInBackgroundWithoutBlockingUi()
+    public async Task TuiChatWindow_UsesHostPluginState_InvalidatesPrefetchCleanly_AndHandlesFailures()
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var scope = await MentionTestScope.CreateAsync("tui-nonmanager-plugin-prefetch", ct);
-        var gate = new TaskCompletionSource<IReadOnlyList<RemotePluginInfo>>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var tuiCtx = new Context();
-        tuiCtx.Provide(AgentRegistry.ServiceName, scope.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!);
-        tuiCtx.Provide(ISessionPersistence.ServiceName, scope.App.Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName)!);
-        tuiCtx.SetOwn(WorkspaceHostProp.Name, new DelayedPluginsWorkspaceHost(gate.Task));
+        // 1. Composed TUI app with its own local pluginManager must prefer the connected WorkspaceHost and sync /plugins mutations to Host.
+        await using var hostFixture = await HarnessHostFixture.CreateAsync("tui-host-plugins", ct);
+        var hostManager = hostFixture.Environment.App.Ctx.Get<HarnessPluginManager>("pluginManager")!;
+        await hostManager.DisableAsync(TodoPackage);
 
-        using var chat = new ChatWindow(tuiCtx, await scope.CreateAgentAsync(ct), scope.Home);
-        var elapsed = System.Diagnostics.Stopwatch.StartNew();
-        Type(chat, "@dsh-tool-todo");
-        elapsed.Stop();
-        Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(1), $"Type blocked UI thread for {elapsed.Elapsed}");
+        await using var tuiScope = await MentionTestScope.CreateAsync("tui-composed-plugins", ct, isTui: true);
+        var hostClient = await hostFixture.ConnectAsync("tui-client", ct);
+        tuiScope.App.Ctx.SetOwn(WorkspaceHostProp.Name, hostClient);
 
-        gate.TrySetResult([new RemotePluginInfo(TodoPackage, "disabled", Enabled: false, true, true, true, null)]);
-        var deadline = DateTime.UtcNow.AddSeconds(5);
-        var frame = "";
-        while (DateTime.UtcNow < deadline && !(frame.Contains(TodoPackage, StringComparison.Ordinal) && frame.Contains("disabled", StringComparison.Ordinal)))
+        var tuiAgents = new RemoteTuiAgents(hostClient, tuiScope.App.Ctx);
+        var remoteAgent = await tuiAgents.CreateAsync(tuiScope.Home.Root, new AgentOptions("test", "test-model"), ct);
+        await remoteAgent.WhenIdle();
+        var realTuiSessions = new RemoteTuiSessions(hostClient, tuiScope.App.Ctx);
+        using var hostBackedChat = new ChatWindow(tuiScope.App.Ctx, remoteAgent, tuiScope.Home, sessions: realTuiSessions);
+
+        Type(hostBackedChat, "@dsh-tool-todo");
+        var hostDisabledFrame = await WaitForFrameAsync(
+            hostBackedChat,
+            frame => frame.Contains(TodoPackage, StringComparison.Ordinal) && frame.Contains("disabled", StringComparison.Ordinal),
+            ct);
+        Assert.Contains("disabled", hostDisabledFrame);
+
+        // /plugins enable through TUI must mutate the Host manager and invalidate TUI mention cache.
+        hostBackedChat.InputPane.Input = "";
+        hostBackedChat.InputPane.Cursor = 0;
+        Type(hostBackedChat, $"/plugins enable {TodoPackage}");
+        hostBackedChat.HandleKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+        var enabledDeadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < enabledDeadline)
         {
-            chat.DrainUi();
-            frame = DrawFrame(chat);
-            await Task.Delay(10, ct);
+            hostBackedChat.DrainUi();
+            if ((await hostClient.Plugins.ListPluginsAsync(ct)).Any(p => p.Package == TodoPackage && p.Enabled))
+                break;
+            await Task.Delay(20, ct);
         }
-        Assert.Contains(TodoPackage, frame);
-        Assert.Contains("disabled", frame);
+        Assert.True(Assert.Single(await hostClient.Plugins.ListPluginsAsync(ct), p => p.Package == TodoPackage).Enabled);
+        hostBackedChat.InputPane.Input = "";
+        hostBackedChat.InputPane.Cursor = 0;
+        Type(hostBackedChat, "@dsh-tool-todo");
+        var hostEnabledFrame = await WaitForFrameAsync(
+            hostBackedChat,
+            frame => frame.Contains(TodoPackage, StringComparison.Ordinal) && frame.Contains("enabled", StringComparison.Ordinal),
+            ct);
+        Assert.Contains("enabled", hostEnabledFrame);
 
-        // Disposing while an uncancellable prefetch hangs must finish within bounded timeout and still run pane cleanup.
+        // 2. Async prefetch non-blocking UI, mid-flight InvalidatePluginInfos re-run, bounded Dispose, and async failure settlement.
+        await using var scope = await MentionTestScope.CreateAsync("tui-plugin-prefetch", ct);
+        var gate = new TaskCompletionSource<IReadOnlyList<RemotePluginInfo>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using (var chat = CreatePrefetchWindow(scope, await scope.CreateAgentAsync(ct), new DelayedPluginsWorkspaceHost(gate.Task)))
+        {
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            Type(chat, "@dsh-tool-todo");
+            elapsed.Stop();
+            Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(1), $"Type blocked UI thread for {elapsed.Elapsed}");
+
+            gate.TrySetResult([new RemotePluginInfo(TodoPackage, "disabled", Enabled: false, true, true, true, null)]);
+            var frame = await WaitForFrameAsync(chat, f => f.Contains(TodoPackage, StringComparison.Ordinal) && f.Contains("disabled", StringComparison.Ordinal), ct);
+            Assert.Contains("disabled", frame);
+        }
+
+        // Mid-flight invalidation during a failing fetch must re-fetch rather than storing stale/empty cache into the new epoch.
+        var firstFetchStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFailingFetch = new TaskCompletionSource<IReadOnlyList<RemotePluginInfo>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sequencingHost = new SequencePluginsWorkspaceHost([
+            _ =>
+            {
+                firstFetchStarted.TrySetResult();
+                return releaseFailingFetch.Task;
+            },
+            _ => Task.FromResult<IReadOnlyList<RemotePluginInfo>>([new RemotePluginInfo(TodoPackage, "active", Enabled: true, true, true, true, null)]),
+        ]);
+        using (var seqChat = CreatePrefetchWindow(scope, await scope.CreateAgentAsync(ct), sequencingHost))
+        {
+            await firstFetchStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            seqChat.InvalidatePluginInfos();
+            releaseFailingFetch.TrySetException(new InvalidOperationException("transient error"));
+            Type(seqChat, "@dsh-tool-todo");
+            var recovered = await WaitForFrameAsync(seqChat, f => f.Contains(TodoPackage, StringComparison.Ordinal) && f.Contains("enabled", StringComparison.Ordinal), ct);
+            Assert.Contains("enabled", recovered);
+        }
+
+        // Bounded Dispose when host RPC ignores cancellation; the detached RPC task itself stays uncancelled externally.
         var stalled = new TaskCompletionSource<IReadOnlyList<RemotePluginInfo>>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var stalledCtx = new Context();
-        stalledCtx.Provide(AgentRegistry.ServiceName, scope.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!);
-        stalledCtx.Provide(ISessionPersistence.ServiceName, scope.App.Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName)!);
-        stalledCtx.SetOwn(WorkspaceHostProp.Name, new DelayedPluginsWorkspaceHost(stalled.Task, honorCancellation: false));
         var stalledAgent = await scope.CreateAgentAsync(ct);
-        var stalledChat = new ChatWindow(stalledCtx, stalledAgent, scope.Home);
+        var (stalledChat, stalledCtx) = CreatePrefetchWindowWithCtx(scope, stalledAgent, new DelayedPluginsWorkspaceHost(stalled.Task, honorCancellation: false));
         var askTask = stalledCtx.Waterfall(
             new UserQuestionsRequestNotification(new AskUserQuestionRequest([new("confirm", "Proceed")], stalledAgent), ct),
             () => ValueTask.FromResult<object?>(null)).AsTask();
@@ -509,33 +572,32 @@ public sealed class PluginMentionTests
         stalledChat.Dispose();
         disposeWatch.Stop();
         Assert.True(disposeWatch.Elapsed < TimeSpan.FromSeconds(6), $"Dispose blocked too long: {disposeWatch.Elapsed}");
-        var answer = Assert.IsType<AskUserQuestionAnswer>(await askTask.WaitAsync(TimeSpan.FromSeconds(2), ct));
-        Assert.True(answer.IsDismissed);
+        Assert.True(Assert.IsType<AskUserQuestionAnswer>(await askTask.WaitAsync(TimeSpan.FromSeconds(2), ct)).IsDismissed);
 
-        // Disposing when the prefetch RPC fails asynchronously must not throw out of Dispose or skip cleanup.
-        var failingCtx = new Context();
-        failingCtx.Provide(AgentRegistry.ServiceName, scope.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!);
-        failingCtx.Provide(ISessionPersistence.ServiceName, scope.App.Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName)!);
-        failingCtx.SetOwn(WorkspaceHostProp.Name, new DelayedPluginsWorkspaceHost(
-            Task.FromException<IReadOnlyList<RemotePluginInfo>>(new InvalidOperationException("remote down")),
-            honorCancellation: false));
-        var failingAgent = await scope.CreateAgentAsync(ct);
-        var failingChat = new ChatWindow(failingCtx, failingAgent, scope.Home);
+        // Failure branch must settle and enter cooldown before Dispose without crashing or throwing.
+        var failingHost = new SequencePluginsWorkspaceHost([_ => Task.FromException<IReadOnlyList<RemotePluginInfo>>(new InvalidOperationException("remote down"))]);
+        using var failingChat = CreatePrefetchWindow(scope, await scope.CreateAgentAsync(ct), failingHost);
+        var failDeadline = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < failDeadline && failingHost.Calls == 0)
+            await Task.Delay(10, ct);
         Type(failingChat, "@dsh");
-        failingChat.Dispose();
+        failingChat.DrainUi();
+        Assert.Equal(1, failingHost.Calls);
+        Assert.Empty(failingChat.CurrentPlugins());
     }
 
     [Fact]
-    public async Task MainViewModel_RemoteMention_DoesNotFallbackToLocalPluginsOnRpcFailure() => await HeadlessGui.RunAsync(async () =>
+    public async Task MainViewModel_RemoteMention_UsesCooldownOnFailure_DoesNotFallbackToLocal_AndPreservesOrdering() => await HeadlessGui.RunAsync(async () =>
     {
         var ct = TestContext.Current.CancellationToken;
         await using var localHost = await HarnessHostFixture.CreateAsync("rpm-local", ct);
-        await using var remoteHost = await HarnessHostFixture.CreateAsync("rpm-remote", ct, decorateBackend: inner => new FailingPluginsBackend(inner));
+        var failingBackend = (FailingPluginsBackend?)null;
+        await using var remoteHost = await HarnessHostFixture.CreateAsync("rpm-remote", ct, decorateBackend: inner => failingBackend = new FailingPluginsBackend(inner));
         var project = Path.Combine(remoteHost.Environment.App.Home.Root, "remote-mention-project");
         Directory.CreateDirectory(project);
-        File.WriteAllText(Path.Combine(project, "remote-only.txt"), "remote");
+        File.WriteAllText(Path.Combine(project, "dsh-remote.txt"), "remote");
         var registry = remoteHost.Environment.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
-        var sessionId = SessionId.Create($"session-{Guid.NewGuid():N}");
+        var sessionId = SessionId.Create($"dsh-session-{Guid.NewGuid():N}");
         var handle = await registry.Create(new CreateAgentOptions(sessionId, project, new AgentOptions("test", "test-model")), ct);
         await handle.Agent.WhenIdle();
         await remoteHost.Environment.App.Ctx.Get<SessionStore>(SessionStore.ServiceName)!.Flush(handle.Agent.Session);
@@ -549,11 +611,40 @@ public sealed class PluginMentionTests
         {
             await chat.SwitchToAsync("remote", sessionId.Value, HostSessionKinds.Harness, ct);
             await using var vm = new MainViewModel(localHost.Environment.App, chat);
+            await GuiTestEnvironment.WaitForAsync(vm.Preferences, () => vm.Preferences.Status.StartsWith("插件列表读取失败", StringComparison.Ordinal));
+            var callsBeforeMention = failingBackend!.ListCalls;
 
-            vm.Composer.Input = "@";
+            vm.Composer.Input = "@dsh-";
             vm.Composer.CaretIndex = vm.Composer.Input.Length;
-            await GuiTestEnvironment.WaitForAsync(vm.Suggestions, () => vm.Suggestions.Any(item => item.Label == "@remote-only.txt"));
+            await GuiTestEnvironment.WaitForAsync(vm.Suggestions, () => vm.Suggestions.Any(item => item.Label == "@dsh-remote.txt"));
             Assert.DoesNotContain(vm.Suggestions, item => item.Label == TodoPackage || item.InsertText == PluginMentionCodec.FormatToken(TodoPackage));
+            var failedCallsAfterFirst = failingBackend.ListCalls;
+            Assert.Equal(callsBeforeMention + 1, failedCallsAfterFirst);
+
+            // Second keystroke within failure cooldown must not hammer the offline Plugins RPC again.
+            vm.Composer.Input = "@dsh-r";
+            vm.Composer.CaretIndex = vm.Composer.Input.Length;
+            await GuiTestEnvironment.PumpAsync(Task.Delay(150, ct));
+            Assert.Equal(failedCallsAfterFirst, failingBackend.ListCalls);
+
+            // When Plugins RPC is healthy on remote, candidate ordering must match local (sessions -> plugins -> files).
+            failingBackend.ThrowOnList = false;
+            var healthyVm = new MainViewModel(localHost.Environment.App, chat);
+            await using (healthyVm)
+            {
+                await remoteHost.Environment.App.Ctx.Get<HarnessPluginManager>("pluginManager")!.EnableAsync(TodoPackage);
+                healthyVm.Composer.Input = "@dsh";
+                healthyVm.Composer.CaretIndex = healthyVm.Composer.Input.Length;
+                await GuiTestEnvironment.WaitForAsync(healthyVm.Suggestions, () =>
+                    healthyVm.Suggestions.Any(item => item.Label == $"@{sessionId.Value}")
+                    && healthyVm.Suggestions.Any(item => item.Label == TodoPackage)
+                    && healthyVm.Suggestions.Any(item => item.Label == "@dsh-remote.txt"));
+                var labels = healthyVm.Suggestions.Select(item => item.Label).ToList();
+                var sessionIdx = labels.IndexOf($"@{sessionId.Value}");
+                var pluginIdx = labels.IndexOf(TodoPackage);
+                var fileIdx = labels.IndexOf("@dsh-remote.txt");
+                Assert.True(sessionIdx >= 0 && pluginIdx > sessionIdx && fileIdx > pluginIdx);
+            }
         }
         finally
         {
@@ -649,14 +740,22 @@ public sealed class PluginMentionTests
         public HarnessApp App { get; } = app;
         public HarnessPluginManager Manager => App.Ctx.Get<HarnessPluginManager>("pluginManager")!;
 
-        public static async Task<MentionTestScope> CreateAsync(string prefix, CancellationToken ct, string? settingsYaml = null)
+        public static async Task<MentionTestScope> CreateAsync(string prefix, CancellationToken ct, string? settingsYaml = null, bool isTui = false)
         {
             var dir = TempTree.CreateDirectory(prefix);
             try
             {
                 var home = HarnessHome.Resolve(dir);
                 await File.WriteAllTextAsync(home.SettingsFile, settingsYaml ?? GuiTestEnvironment.HomeSettings, ct);
-                return new(dir, home, await ConfigBoot.Compose(new HarnessOptions(home, Cwd: dir, PluginsDirectory: Path.Combine(dir, "plugins")), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime));
+                return new(dir, home, await ConfigBoot.Compose(
+                    new HarnessOptions(
+                        home,
+                        Cwd: dir,
+                        PluginsDirectory: Path.Combine(dir, "plugins"),
+                        IsTui: isTui,
+                        OwnsSessions: !isTui,
+                        Client: isTui ? HarnessClientKinds.Tui : null),
+                    global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime));
             }
             catch { TempTree.Delete(dir); throw; }
         }
@@ -714,8 +813,124 @@ public sealed class PluginMentionTests
         public void Dispose() { }
     }
 
+    private static ChatWindow CreatePrefetchWindow(MentionTestScope scope, IAgent agent, IWorkspaceHost host)
+        => CreatePrefetchWindowWithCtx(scope, agent, host).Chat;
+
+    private static (ChatWindow Chat, Context Ctx) CreatePrefetchWindowWithCtx(MentionTestScope scope, IAgent agent, IWorkspaceHost host)
+    {
+        var tuiCtx = new Context();
+        tuiCtx.Provide(AgentRegistry.ServiceName, scope.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!);
+        tuiCtx.Provide(ISessionPersistence.ServiceName, scope.App.Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName)!);
+        tuiCtx.SetOwn(WorkspaceHostProp.Name, host);
+        return (new ChatWindow(tuiCtx, agent, scope.Home), tuiCtx);
+    }
+
+    private static async Task<string> WaitForFrameAsync(ChatWindow chat, Func<string, bool> predicate, CancellationToken ct)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        var frame = "";
+        while (DateTime.UtcNow < deadline)
+        {
+            chat.DrainUi();
+            frame = DrawFrame(chat);
+            if (predicate(frame))
+                return frame;
+            await Task.Delay(10, ct);
+        }
+        return frame;
+    }
+
+    private sealed class LightweightManagerScope(
+        string dir,
+        HarnessPluginManager manager,
+        PluginSandboxHost? sandbox,
+        AgentRegistry? agents,
+        Action disposeAll) : IAsyncDisposable
+    {
+        private readonly List<IDisposable> _disposables = [];
+        public HarnessPluginManager Manager { get; } = manager;
+        public PluginSandboxHost? Sandbox { get; } = sandbox;
+
+        public static async Task<LightweightManagerScope> CreateAsync(
+            string prefix,
+            CancellationToken ct,
+            Action<PluginHost, PluginSandboxHost?>? configure = null,
+            bool withAgentLoop = false,
+            bool withSandbox = false,
+            IReadOnlyList<INativePlugin>? nativePlugins = null)
+        {
+            var dir = TempTree.CreateDirectory(prefix);
+            try
+            {
+                var (home, pluginsDir, settings) = (HarnessHome.Resolve(dir), Path.Combine(dir, "plugins"), new HarnessSettings());
+                await File.WriteAllTextAsync(home.SettingsFile, "logging:\n  file: false\n", ct);
+                var ctx = new Context();
+                AgentRegistry? agents = null;
+                if (withAgentLoop)
+                {
+                    _ = new SessionStore(ctx);
+                    agents = new AgentRegistry(ctx);
+                    _ = new AgentLoop(ctx);
+                }
+                PluginCapabilityFactory? caps = null;
+                PluginSandboxHost? sandbox = null;
+                if (withSandbox)
+                {
+                    caps = new PluginCapabilityFactory(ctx, new(home, settings, dir));
+                    sandbox = new PluginSandboxHost(ctx, new(home, settings, dir), pluginsDir, null, caps);
+                }
+                var host = sandbox ?? new PluginHost();
+                configure?.Invoke(host, sandbox);
+                var composition = await Composition.StartAsync(ctx, []);
+                var manager = new HarnessPluginManager(host, composition, home, settings, [], nativePlugins ?? [], [], null, pluginsDir, sandbox);
+                ctx.Provide("pluginManager", manager);
+                return new(dir, manager, sandbox, agents, () =>
+                {
+                    manager.Dispose();
+                    sandbox?.Dispose();
+                    caps?.Dispose();
+                    TempTree.Delete(dir);
+                });
+            }
+            catch { TempTree.Delete(dir); throw; }
+        }
+
+        public async Task<AgentLoopAgent> CreateAgentAsync(CancellationToken ct)
+        {
+            var handle = await agents!.Create(new CreateAgentOptions(SessionId.Create($"session-{Guid.NewGuid():N}"), dir, new AgentOptions("test", "test-model")), ct);
+            var agent = (AgentLoopAgent)handle.Agent;
+            _disposables.Add(handle.Dispose);
+            _disposables.Add(agent);
+            await agent.WhenIdle();
+            return agent;
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            for (var i = _disposables.Count - 1; i >= 0; i--)
+                _disposables[i].Dispose();
+            disposeAll();
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class SequencePluginsWorkspaceHost(IReadOnlyList<Func<CancellationToken, Task<IReadOnlyList<RemotePluginInfo>>>> steps)
+        : InMemoryWorkspaceHost, IWorkspacePlugins
+    {
+        public int Calls { get; private set; }
+        public override IWorkspacePlugins Plugins => this;
+        public Task<IReadOnlyList<RemotePluginInfo>> ListPluginsAsync(CancellationToken cancellationToken = default)
+        {
+            var index = Math.Min(Calls++, steps.Count - 1);
+            return steps[index](cancellationToken);
+        }
+        public Task<string> SetPluginPermissionAsync(string package, string permission, bool allowed, CancellationToken cancellationToken = default) => Task.FromResult("ok");
+    }
+
     private sealed class FailingPluginsBackend(IRemoteHostBackend inner) : IRemoteHostBackend, IRemotePluginsBackend
     {
+        public bool ThrowOnList { get; set; } = true;
+        public int ListCalls { get; private set; }
         public HostPendingDecisions Pending => inner.Pending;
         public HostSessionRegistry Sessions => inner.Sessions;
         public IRemoteSessionBackend Session => inner.Session;
@@ -735,9 +950,16 @@ public sealed class PluginMentionTests
         public IRemoteSoftwareBackend? Software => inner.Software;
         public IRemoteMeshBackend? Mesh => inner.Mesh;
         public Task<IReadOnlyList<RemotePluginInfo>> ListPluginsAsync(CancellationToken cancellationToken)
-            => throw new InvalidOperationException("plugins rpc offline");
+        {
+            ListCalls++;
+            return ThrowOnList
+                ? throw new InvalidOperationException("plugins rpc offline")
+                : inner.Plugins!.ListPluginsAsync(cancellationToken);
+        }
         public Task<string> SetPluginPermissionAsync(string package, string permission, bool allowed, CancellationToken cancellationToken)
-            => throw new InvalidOperationException("plugins rpc offline");
+            => ThrowOnList
+                ? throw new InvalidOperationException("plugins rpc offline")
+                : inner.Plugins!.SetPluginPermissionAsync(package, permission, allowed, cancellationToken);
     }
 
     private sealed class DelegateDisposable(Func<bool> unregister) : IDisposable { public void Dispose() => unregister(); }

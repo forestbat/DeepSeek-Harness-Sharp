@@ -26,11 +26,12 @@ public sealed class HarnessPluginManager : IDisposable
     private readonly ConcurrentDictionary<string, WeakReference?> _leaked = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _mutation = new(1, 1);
     private readonly Lock _stateGate = new();
+    private sealed record SummarySnapshot(IReadOnlyList<InstalledPluginSummary> Summaries, IReadOnlyList<string> PackageNames);
+
     private KeyValuePair<string, INativePlugin>[] _nativePluginSnapshot = [];
     private IReadOnlyList<(string Name, string? Version)>? _cachedActivePackageIdentities;
     private long _identitiesStateVersion;
-    private IReadOnlyList<InstalledPluginSummary>? _cachedPluginSummaries;
-    private IReadOnlyList<string>? _cachedPackageNames;
+    private SummarySnapshot? _cachedSummarySnapshot;
     private (long Sandbox, string Native, int Leaked) _cachedDynamicSignature = (0, "", 0);
     private long _pluginStateVersion;
 
@@ -69,31 +70,16 @@ public sealed class HarnessPluginManager : IDisposable
     {
         get
         {
-            var (sig, nativeSnapshot, _) = CaptureDynamicState();
+            var dynamic = CaptureDynamicState();
             lock (_stateGate)
             {
-                _ = SyncDynamicStateLocked(sig, nativeSnapshot);
+                _ = dynamic.SyncLocked(this);
                 return _pluginStateVersion;
             }
         }
     }
 
-    public IReadOnlyList<string> PackageNames
-    {
-        get
-        {
-            var summaries = GetPluginSummaries();
-            lock (_stateGate)
-            {
-                if (_cachedPackageNames is { } cached && ReferenceEquals(_cachedPluginSummaries, summaries))
-                    return cached;
-                IReadOnlyList<string> names = [.. summaries.Select(summary => summary.Package)];
-                if (ReferenceEquals(_cachedPluginSummaries, summaries))
-                    _cachedPackageNames = names;
-                return names;
-            }
-        }
-    }
+    public IReadOnlyList<string> PackageNames => GetSummarySnapshot().PackageNames;
 
     /** Returns cached active plugin package identities (name and optional version) sorted deterministically. */
     public IReadOnlyList<(string Name, string? Version)> ActivePackageIdentities()
@@ -158,8 +144,7 @@ public sealed class HarnessPluginManager : IDisposable
     private void BumpPluginStateLocked()
     {
         _pluginStateVersion++;
-        _cachedPluginSummaries = null;
-        _cachedPackageNames = null;
+        _cachedSummarySnapshot = null;
     }
 
     private void MutateState(Action mutate)
@@ -193,7 +178,44 @@ public sealed class HarnessPluginManager : IDisposable
         return count;
     }
 
-    private ((long Sandbox, string Native, int Leaked) Signature, KeyValuePair<string, INativePlugin>[] NativeSnapshot, HashSet<string>? FaultedNative) CaptureDynamicState()
+    private readonly record struct DynamicSnapshot(
+        (long Sandbox, string Native, int Leaked) Signature,
+        KeyValuePair<string, INativePlugin>[] NativeSnapshot,
+        HashSet<string>? FaultedNative)
+    {
+        public bool Matches(HarnessPluginManager owner)
+        {
+            if ((owner._sandbox?.FaultVersion ?? 0) != Signature.Sandbox || owner.CountLeakedAlive() != Signature.Leaked)
+                return false;
+            lock (owner._stateGate)
+            {
+                if (!ReferenceEquals(owner._nativePluginSnapshot, NativeSnapshot))
+                    return false;
+            }
+            foreach (var entry in NativeSnapshot)
+            {
+                var isFaulted = entry.Value.State == NativePluginState.Faulted;
+                var wasFaulted = FaultedNative?.Contains(entry.Key) == true;
+                if (isFaulted != wasFaulted)
+                    return false;
+            }
+            return true;
+        }
+
+        public bool SyncLocked(HarnessPluginManager owner)
+        {
+            if (!ReferenceEquals(owner._nativePluginSnapshot, NativeSnapshot) || Signature.Sandbox < owner._cachedDynamicSignature.Sandbox)
+                return false;
+            if (Signature != owner._cachedDynamicSignature)
+            {
+                owner._cachedDynamicSignature = Signature;
+                owner.BumpPluginStateLocked();
+            }
+            return true;
+        }
+    }
+
+    private DynamicSnapshot CaptureDynamicState()
     {
         KeyValuePair<string, INativePlugin>[] nativeSnapshot;
         lock (_stateGate)
@@ -226,41 +248,7 @@ public sealed class HarnessPluginManager : IDisposable
                 nativeFaults = string.Join('\n', faultedList);
             }
         }
-        return ((_sandbox?.FaultVersion ?? 0, nativeFaults, CountLeakedAlive()), nativeSnapshot, faultedNative);
-    }
-
-    private bool DynamicStateMatches(
-        (long Sandbox, string Native, int Leaked) expectedSig,
-        KeyValuePair<string, INativePlugin>[] expectedNative,
-        HashSet<string>? expectedFaulted)
-    {
-        if ((_sandbox?.FaultVersion ?? 0) != expectedSig.Sandbox || CountLeakedAlive() != expectedSig.Leaked)
-            return false;
-        lock (_stateGate)
-        {
-            if (!ReferenceEquals(_nativePluginSnapshot, expectedNative))
-                return false;
-        }
-        foreach (var entry in expectedNative)
-        {
-            var isFaulted = entry.Value.State == NativePluginState.Faulted;
-            var wasFaulted = expectedFaulted?.Contains(entry.Key) == true;
-            if (isFaulted != wasFaulted)
-                return false;
-        }
-        return true;
-    }
-
-    private bool SyncDynamicStateLocked((long Sandbox, string Native, int Leaked) sig, KeyValuePair<string, INativePlugin>[] nativeSnapshot)
-    {
-        if (!ReferenceEquals(_nativePluginSnapshot, nativeSnapshot) || sig.Sandbox < _cachedDynamicSignature.Sandbox)
-            return false;
-        if (sig != _cachedDynamicSignature)
-        {
-            _cachedDynamicSignature = sig;
-            BumpPluginStateLocked();
-        }
-        return true;
+        return new DynamicSnapshot((_sandbox?.FaultVersion ?? 0, nativeFaults, CountLeakedAlive()), nativeSnapshot, faultedNative);
     }
 
     private PackageSnapshot CapturePackageSnapshot(string package)
@@ -303,94 +291,89 @@ public sealed class HarnessPluginManager : IDisposable
     /** Describes a plugin's state from the manager's in-memory settings and runtime state without reading disk. */
     public string Describe(string package)
     {
+        var descriptor = Descriptor(package);
         var snapshot = CapturePackageSnapshot(package);
-        return DescribeState(package, snapshot.Setting, snapshot.NativeFaulted, IsInstalledPackage(package, snapshot));
+        var isInstalled = descriptor is not null || snapshot.IsInstalled;
+        var activation = isInstalled ? _composition.Find(package) : null;
+        return DescribeState(package, snapshot.Setting, descriptor, activation, snapshot.NativeFaulted, isInstalled);
     }
 
     /** Returns cached plugin summaries from the manager's coherent in-memory state without scanning disk or manifest files. */
-    public IReadOnlyList<InstalledPluginSummary> GetPluginSummaries()
+    public IReadOnlyList<InstalledPluginSummary> GetPluginSummaries() => GetSummarySnapshot().Summaries;
+
+    private SummarySnapshot GetSummarySnapshot()
     {
         const int maxCacheAttempts = 3;
+        SummarySnapshot? fallback = null;
         for (var attempt = 0; attempt < maxCacheAttempts; attempt++)
         {
-            var (sigBefore, nativeBefore, faultedNative) = CaptureDynamicState();
-            long versionBefore;
-            Dictionary<string, PluginSetting> settings;
-            HashSet<string> installedKeys;
-            string[] leakedKeys;
-            lock (_stateGate)
-            {
-                _ = SyncDynamicStateLocked(sigBefore, nativeBefore);
-                if (_cachedPluginSummaries is { } cached)
-                    return cached;
-                versionBefore = _pluginStateVersion;
-                (settings, installedKeys, leakedKeys) = CaptureSummaryInputsLocked(nativeBefore);
-            }
-
-            var computed = BuildPluginSummaries(settings, installedKeys, leakedKeys, faultedNative);
-            if (!DynamicStateMatches(sigBefore, nativeBefore, faultedNative))
-                continue;
-
-            lock (_stateGate)
-            {
-                if (_cachedPluginSummaries is { } cached)
-                    return cached;
-                if (_pluginStateVersion == versionBefore)
-                {
-                    _cachedPluginSummaries = computed;
-                    return computed;
-                }
-            }
+            var (coherent, candidate) = TryBuildSummarySnapshot();
+            fallback = candidate;
+            if (coherent)
+                return candidate;
         }
-        return BuildPluginSummariesSnapshot();
+        return fallback!;
     }
 
-    private IReadOnlyList<InstalledPluginSummary> BuildPluginSummariesSnapshot()
+    private (bool Coherent, SummarySnapshot Snapshot) TryBuildSummarySnapshot()
     {
-        var (sig, nativeSnapshot, faultedNative) = CaptureDynamicState();
+        var dynamic = CaptureDynamicState();
+        long versionBefore;
         Dictionary<string, PluginSetting> settings;
         HashSet<string> installedKeys;
         string[] leakedKeys;
         lock (_stateGate)
         {
-            _ = SyncDynamicStateLocked(sig, nativeSnapshot);
-            (settings, installedKeys, leakedKeys) = CaptureSummaryInputsLocked(nativeSnapshot);
+            _ = dynamic.SyncLocked(this);
+            if (_cachedSummarySnapshot is { } cached)
+                return (true, cached);
+            versionBefore = _pluginStateVersion;
+            settings = new Dictionary<string, PluginSetting>(_settings.Plugins, StringComparer.Ordinal);
+            installedKeys = new HashSet<string>(_installedDirectories.Keys, StringComparer.Ordinal);
+            installedKeys.UnionWith(_artifactPaths.Keys);
+            foreach (var entry in dynamic.NativeSnapshot)
+                installedKeys.Add(entry.Key);
+            leakedKeys = _leaked.IsEmpty
+                ? []
+                : [.. _leaked.Where(entry => entry.Value?.IsAlive != false).Select(entry => entry.Key)];
         }
-        return BuildPluginSummaries(settings, installedKeys, leakedKeys, faultedNative);
-    }
 
-    private (Dictionary<string, PluginSetting> Settings, HashSet<string> InstalledKeys, string[] LeakedKeys) CaptureSummaryInputsLocked(
-        KeyValuePair<string, INativePlugin>[] nativeSnapshot)
-    {
-        var settings = new Dictionary<string, PluginSetting>(_settings.Plugins, StringComparer.Ordinal);
-        var installedKeys = new HashSet<string>(_installedDirectories.Keys, StringComparer.Ordinal);
-        installedKeys.UnionWith(_artifactPaths.Keys);
-        foreach (var entry in nativeSnapshot)
-            installedKeys.Add(entry.Key);
-        string[] leakedKeys = _leaked.IsEmpty
-            ? []
-            : [.. _leaked.Where(entry => entry.Value?.IsAlive != false).Select(entry => entry.Key)];
-        return (settings, installedKeys, leakedKeys);
-    }
+        var computed = BuildSummarySnapshot(settings, installedKeys, leakedKeys, dynamic.FaultedNative);
+        if (!dynamic.Matches(this))
+            return (false, computed);
 
-    private bool IsInstalledPackage(string package, PackageSnapshot snapshot)
-        => Descriptor(package) is not null || snapshot.IsInstalled;
+        lock (_stateGate)
+        {
+            if (_cachedSummarySnapshot is { } cached)
+                return (true, cached);
+            if (_pluginStateVersion == versionBefore)
+            {
+                _cachedSummarySnapshot = computed;
+                return (true, computed);
+            }
+        }
+        return (false, computed);
+    }
 
     /** Lazily resolves full non-secret metadata including install and manifest paths for a single known package. */
     public InstalledPluginMetadata? TryGetPluginMetadata(string package)
     {
         var descriptor = Descriptor(package);
         var snapshot = CapturePackageSnapshot(package);
-        var isInstalled = IsInstalledPackage(package, snapshot);
+        var isInstalled = descriptor is not null || snapshot.IsInstalled;
         if (!isInstalled)
         {
-            var uninstalledStatus = HasLeakedPackage(package) ? "not-installed, leaked" : "not-installed";
             return snapshot.Setting is { } setting
-                ? new InstalledPluginMetadata(package, false, setting.Enabled, uninstalledStatus, null, null, null, null, null)
+                ? new InstalledPluginMetadata(
+                    package,
+                    false,
+                    setting.Enabled,
+                    DescribeState(package, setting, descriptor: null, activation: null, snapshot.NativeFaulted, isInstalled: false, includeActivationError: false),
+                    null, null, null, null, null)
                 : null;
         }
         var form = descriptor?.Form ?? _sandbox?.Form(package);
-        var status = DescribeState(package, snapshot.Setting, snapshot.NativeFaulted, isInstalled, includeActivationError: false);
+        var status = DescribeState(package, snapshot.Setting, descriptor, _composition.Find(package), snapshot.NativeFaulted, isInstalled: true, includeActivationError: false);
         return new InstalledPluginMetadata(
             Package: package,
             Installed: true,
@@ -403,36 +386,49 @@ public sealed class HarnessPluginManager : IDisposable
             ManifestPath: ResolveManifestPath(snapshot.ArtifactPath, snapshot.InstallDirectory));
     }
 
-    private IReadOnlyList<InstalledPluginSummary> BuildPluginSummaries(
+    private SummarySnapshot BuildSummarySnapshot(
         IReadOnlyDictionary<string, PluginSetting> settings,
         HashSet<string> installedKeys,
         string[] leakedKeys,
         HashSet<string>? faultedNative)
     {
-        var packages = _host.Catalog.PackageNames
-            .Concat(installedKeys)
-            .Concat(settings.Keys)
-            .Concat(leakedKeys)
-            .Distinct(StringComparer.Ordinal)
-            .OrderBy(name => name, StringComparer.Ordinal);
-        return [.. packages.Select(package =>
+        var activations = new Dictionary<string, PluginActivation>(StringComparer.Ordinal);
+        foreach (var activation in _composition.Activations)
+            activations.TryAdd(activation.Name, activation);
+
+        string[] packages =
+        [
+            .. _host.Catalog.PackageNames
+                .Concat(installedKeys)
+                .Concat(settings.Keys)
+                .Concat(leakedKeys)
+                .Distinct(StringComparer.Ordinal)
+                .OrderBy(name => name, StringComparer.Ordinal),
+        ];
+        var summaries = new InstalledPluginSummary[packages.Length];
+        for (var i = 0; i < packages.Length; i++)
         {
+            var package = packages[i];
+            var descriptor = Descriptor(package);
             var setting = settings.GetValueOrDefault(package);
             var nativeFaulted = faultedNative?.Contains(package) == true;
-            var isInstalled = Descriptor(package) is not null || installedKeys.Contains(package);
-            return new InstalledPluginSummary(
+            var isInstalled = descriptor is not null || installedKeys.Contains(package);
+            summaries[i] = new InstalledPluginSummary(
                 package,
-                DescribeState(package, setting, nativeFaulted, isInstalled),
+                DescribeState(package, setting, descriptor, activations.GetValueOrDefault(package), nativeFaulted, isInstalled),
                 setting?.Enabled ?? true,
                 setting?.Permissions,
                 setting?.Execution,
                 Installed: isInstalled);
-        })];
+        }
+        return new SummarySnapshot(summaries, packages);
     }
 
     private string DescribeState(
         string package,
         PluginSetting? setting,
+        PluginDescriptor? descriptor,
+        PluginActivation? activation,
         bool nativeFaulted,
         bool isInstalled,
         bool includeActivationError = true)
@@ -446,7 +442,6 @@ public sealed class HarnessPluginManager : IDisposable
             line = "not-installed";
         else
         {
-            var activation = _composition.Find(package);
             var state = activation?.State switch
             {
                 ActivationState.Active => "active",
@@ -458,7 +453,6 @@ public sealed class HarnessPluginManager : IDisposable
                 null when setting is { Enabled: false } => "disabled",
                 _ => "available",
             };
-            var descriptor = Descriptor(package);
             line = descriptor is null ? state : $"{state} [{FormName(descriptor)}]";
         }
         return HasLeakedPackage(package) ? $"{line}, leaked" : line;
@@ -1308,12 +1302,7 @@ public sealed class HarnessPluginManager : IDisposable
 
     private static string FormName(PluginDescriptor descriptor)
     {
-        var form = descriptor.Form switch
-        {
-            PluginForm.CompiledIn => "compiled-in",
-            PluginForm.ManagedAssembly => "managed-assembly",
-            _ => "native-library",
-        };
+        var form = FormatPluginForm(descriptor.Form) ?? "native-library";
         return descriptor.Capabilities.HasFlag(PluginCapabilities.Unload) ? $"{form}, reclaimable" : form;
     }
 

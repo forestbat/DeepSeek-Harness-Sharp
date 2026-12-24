@@ -24,44 +24,48 @@ public sealed record MentionPluginInfo(string Package, string? Description, bool
     public static IReadOnlyList<MentionPluginInfo> FromSettings(IReadOnlyDictionary<string, PluginSetting> plugins)
         => [.. plugins
             .OrderBy(entry => entry.Key, StringComparer.Ordinal)
-            .Select(entry => new MentionPluginInfo(entry.Key, null, entry.Value.Enabled, Installed: true))];
+            .Select(entry => new MentionPluginInfo(
+                entry.Key,
+                entry.Value.Enabled ? "configured (enabled)" : "configured (disabled)",
+                entry.Value.Enabled,
+                Installed: false))];
 }
 
-/** Thread-safe TTL and state-version cache for plugin mention candidates shared by GUI and TUI, bucketed per scope. */
+/** Thread-safe TTL, state-version, and failure-cooldown cache for plugin mention candidates shared by GUI and TUI, bucketed per scope. */
 public sealed class MentionPluginCache
 {
     public const long DefaultTtlMs = 2000;
-    private readonly record struct CacheEntry(IReadOnlyList<MentionPluginInfo> Items, long Version, long UpdatedAt);
+    public const long DefaultFailureCooldownMs = 5000;
+    private sealed record CacheEntry(IReadOnlyList<MentionPluginInfo>? Items, long Version, long UpdatedAt, long CooldownUntil);
     private readonly Lock _gate = new();
     private readonly Dictionary<string, CacheEntry> _entries = new(StringComparer.Ordinal);
     private long _epoch;
 
     private static string BucketKey(string? scope) => scope is null ? "\0" : $"s:{scope}";
 
-    public IReadOnlyList<MentionPluginInfo>? CachedItems(string? scope = null)
-    {
-        lock (_gate)
-            return _entries.TryGetValue(BucketKey(scope), out var entry) ? entry.Items : null;
-    }
-
-    public (IReadOnlyList<MentionPluginInfo>? Items, long Epoch, bool Stale) Read(
+    public (IReadOnlyList<MentionPluginInfo>? Items, IReadOnlyList<MentionPluginInfo>? StaleItems, long Epoch, bool Stale, bool CoolingDown) Read(
         string? scope = null, long version = -1, bool enforceTtl = true)
     {
         lock (_gate)
         {
+            var now = Environment.TickCount64;
             if (!_entries.TryGetValue(BucketKey(scope), out var entry))
-                return (null, _epoch, true);
-            var stale = enforceTtl && Environment.TickCount64 - entry.UpdatedAt >= DefaultTtlMs;
+                return (null, null, _epoch, true, false);
+            var coolingDown = entry.CooldownUntil > now;
+            if (entry.Items is null)
+                return (null, null, _epoch, !coolingDown, coolingDown);
+            var expired = enforceTtl && now - entry.UpdatedAt >= DefaultTtlMs;
             var versionMatches = version < 0 || entry.Version == version;
-            var valid = !stale && versionMatches;
-            return (valid ? entry.Items : null, _epoch, stale);
+            var valid = !expired && versionMatches;
+            var stale = expired || !versionMatches;
+            return (valid ? entry.Items : null, entry.Items, _epoch, stale, coolingDown);
         }
     }
 
     public IReadOnlyList<MentionPluginInfo> GetOrRefresh(HarnessPluginManager manager)
     {
         var version = manager.StateVersion;
-        var (cached, epoch, _) = Read(version: version, enforceTtl: false);
+        var (cached, _, epoch, _, _) = Read(version: version, enforceTtl: false);
         if (cached is not null)
             return cached;
         var loaded = MentionPluginInfo.FromManager(manager);
@@ -75,7 +79,22 @@ public sealed class MentionPluginCache
         {
             if (epoch is { } expected && _epoch != expected)
                 return;
-            _entries[BucketKey(scope)] = new CacheEntry(items, version, Environment.TickCount64);
+            _entries[BucketKey(scope)] = new CacheEntry(items, version, Environment.TickCount64, 0);
+        }
+    }
+
+    public bool RecordFailure(string? scope = null, long? epoch = null, long cooldownMs = DefaultFailureCooldownMs)
+    {
+        lock (_gate)
+        {
+            if (epoch is { } expected && _epoch != expected)
+                return false;
+            var key = BucketKey(scope);
+            var existing = _entries.GetValueOrDefault(key);
+            var now = Environment.TickCount64;
+            var wasCoolingDown = existing is not null && existing.CooldownUntil > now;
+            _entries[key] = new CacheEntry(existing?.Items, existing?.Version ?? -1, existing?.UpdatedAt ?? 0, now + cooldownMs);
+            return !wasCoolingDown;
         }
     }
 
@@ -116,9 +135,18 @@ public static partial class MentionResolver
         string cwd,
         IReadOnlyList<MentionSessionInfo> sessions,
         IReadOnlyList<MentionPluginInfo>? plugins = null)
+        => CombineCandidateItems(
+            token,
+            sessions,
+            plugins,
+            ResolveFileSystemCandidates(token, cwd).Select(path => new MentionCandidate($"@{path}", "", path)));
+
+    public static IReadOnlyList<MentionCandidate> CombineCandidateItems(
+        string token,
+        IReadOnlyList<MentionSessionInfo> sessions,
+        IReadOnlyList<MentionPluginInfo>? plugins,
+        IEnumerable<MentionCandidate> fileItems)
     {
-        var fileItems = ResolveFileSystemCandidates(token, cwd)
-            .Select(path => new MentionCandidate($"@{path}", "", path));
         var pluginItems = ResolvePluginCandidates(token, plugins);
         if (string.IsNullOrEmpty(token))
             return [.. pluginItems, .. fileItems];
