@@ -155,6 +155,10 @@ public sealed class HostPtySessions(HostSessionRegistry registry, string? harnes
     /** 本 host 持有的 PTY(诊断与测试核对尺寸/存活用)。 */
     public IReadOnlyList<PtySessionInfo> List() => _ptys.List();
 
+    /** Reads up to MaxLines of visible text from a live PTY screen without interrupting active subscribers. */
+    public IReadOnlyList<string>? TryReadLines(string ptyId, int maxLines = 120)
+        => _ptys.Get(ptyId)?.ReadTextLines(maxLines);
+
     private PtySession Require(string ptyId)
         => _ptys.Get(ptyId) ?? throw new InvalidOperationException($"PTY session not found: {ptyId}");
 

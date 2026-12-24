@@ -82,6 +82,13 @@ public sealed class PtySession : IDisposable, ITerminalConnection
         }
     }
 
+    /** Reads clean text lines from the VT screen buffer without opening a full PTY attach stream. */
+    public IReadOnlyList<string> ReadTextLines(int maxLines = 120)
+    {
+        lock (_gate)
+            return _screen.ReadTextLines(maxLines);
+    }
+
     public async Task StartAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();

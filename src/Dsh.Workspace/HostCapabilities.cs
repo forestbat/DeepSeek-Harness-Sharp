@@ -186,6 +186,22 @@ public interface IWorkspaceHost
 public interface IWorkspaceMesh
 {
     Task<IReadOnlyList<AgentProfile>> ListAgentsAsync(CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<AgentDiscoveryEntry>> DiscoverAgentsAsync(AgentDiscoveryQuery? query = null, CancellationToken cancellationToken = default)
+        => Task.FromResult<IReadOnlyList<AgentDiscoveryEntry>>([]);
+    Task<AgentExecutionSnapshot> DispatchAgentAsync(RemoteMeshDispatchRequest request, CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("agent dispatch is not supported by this workspace host");
+    Task<AgentOutputSnapshot> ReadAgentOutputAsync(RemoteMeshReadRequest request, CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("agent output reading is not supported by this workspace host");
+    Task<AgentExecutionSnapshot> WaitAgentAsync(RemoteMeshWaitRequest request, CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("agent waiting is not supported by this workspace host");
+    Task<bool> CancelAgentAsync(string targetId, CancellationToken cancellationToken = default)
+        => Task.FromResult(false);
+    Task<HostBoardSnapshot> ReadBoardAsync(HostBoardReadRequest? request = null, CancellationToken cancellationToken = default)
+        => Task.FromResult(new HostBoardSnapshot("default", [], [], 0, false));
+    Task<HostBoardMessageInfo> PostBoardAsync(HostBoardPostRequest request, CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("board posting is not supported by this workspace host");
+    Task<IReadOnlyList<LanPeerBeacon>> ListLanPeersAsync(CancellationToken cancellationToken = default)
+        => Task.FromResult<IReadOnlyList<LanPeerBeacon>>([]);
     Task<AgentProfile> CreateAgentAsync(AgentProfileRegistration request, CancellationToken cancellationToken = default);
     Task<AgentProfile> WakeAgentAsync(string agentId, CancellationToken cancellationToken = default);
     Task<bool> SuspendAgentAsync(string agentId, CancellationToken cancellationToken = default);

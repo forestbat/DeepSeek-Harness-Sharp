@@ -44,15 +44,24 @@ public sealed class AcpClient : IAsyncDisposable
         }, cancellationToken).ConfigureAwait(false);
 
     public Task<AcpSessionResponse> NewSessionAsync(string cwd, CancellationToken cancellationToken = default)
-        => SessionAsync(AcpMethods.NewSession, new AcpSessionRequest(Path.GetFullPath(cwd), []), cancellationToken);
+        => NewSessionAsync(cwd, mcpServers: null, cancellationToken);
+
+    public Task<AcpSessionResponse> NewSessionAsync(string cwd, IReadOnlyList<JsonElement>? mcpServers, CancellationToken cancellationToken = default)
+        => SessionAsync(AcpMethods.NewSession, new AcpSessionRequest(Path.GetFullPath(cwd), mcpServers ?? []), cancellationToken);
 
     /** Requires CanLoadSession; history is replayed as updates before the response completes. */
     public Task<AcpSessionResponse> LoadSessionAsync(string sessionId, string cwd, CancellationToken cancellationToken = default)
-        => SessionAsync(AcpMethods.LoadSession, new AcpSessionRequest(Path.GetFullPath(cwd), [], sessionId), cancellationToken);
+        => LoadSessionAsync(sessionId, cwd, mcpServers: null, cancellationToken);
+
+    public Task<AcpSessionResponse> LoadSessionAsync(string sessionId, string cwd, IReadOnlyList<JsonElement>? mcpServers, CancellationToken cancellationToken = default)
+        => SessionAsync(AcpMethods.LoadSession, new AcpSessionRequest(Path.GetFullPath(cwd), mcpServers ?? [], sessionId), cancellationToken);
 
     /** Requires CanResumeSession; restores context without replaying history. */
     public Task<AcpSessionResponse> ResumeSessionAsync(string sessionId, string cwd, CancellationToken cancellationToken = default)
-        => SessionAsync(AcpMethods.ResumeSession, new AcpSessionRequest(Path.GetFullPath(cwd), [], sessionId), cancellationToken);
+        => ResumeSessionAsync(sessionId, cwd, mcpServers: null, cancellationToken);
+
+    public Task<AcpSessionResponse> ResumeSessionAsync(string sessionId, string cwd, IReadOnlyList<JsonElement>? mcpServers, CancellationToken cancellationToken = default)
+        => SessionAsync(AcpMethods.ResumeSession, new AcpSessionRequest(Path.GetFullPath(cwd), mcpServers ?? [], sessionId), cancellationToken);
 
     public async Task<string> PromptAsync(string sessionId, string text, CancellationToken cancellationToken = default)
     {

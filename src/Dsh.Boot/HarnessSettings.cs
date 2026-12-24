@@ -71,6 +71,9 @@ public sealed class HarnessSettings
     [YamlMember(Alias = "host_share")]
     public HostShareSettings? HostShare { get; set; }
 
+    [YamlMember(Alias = "mesh")]
+    public MeshSettings? Mesh { get; set; }
+
     [YamlMember(Alias = "latest_reminder")]
     public LatestReminderSettings? LatestReminder { get; set; }
 
@@ -877,5 +880,57 @@ public sealed class McpServerSettings
 
     [YamlMember(Alias = "enabled")]
     public bool Enabled { get; set; } = true;
+}
+
+/** 跨 Agent 互发现、MCP 注入、本机多实例与可选 LAN/自定义适配器设置。 */
+public sealed class MeshSettings
+{
+    public const int DefaultLanDiscoveryPort = 47329;
+
+    /** 启动 ACP / Terminal 外部 Agent 时是否自动注入宿主 Orchestrator MCP 工具面。 */
+    [YamlMember(Alias = "auto_inject_mcp")]
+    public bool AutoInjectMcp { get; set; } = true;
+
+    /** 是否通过本机实例索引目录自动发现同机运行的其他 dsharp host。 */
+    [YamlMember(Alias = "discover_local_instances")]
+    public bool DiscoverLocalInstances { get; set; } = true;
+
+    /** 是否开启局域网 UDP 组播信标发现（只广播节点身份摘要，实际连接仍严格走 HostShare 授权）。 */
+    [YamlMember(Alias = "lan_discovery")]
+    public bool LanDiscovery { get; set; }
+
+    [YamlMember(Alias = "lan_discovery_port")]
+    public int LanDiscoveryPort { get; set; } = DefaultLanDiscoveryPort;
+
+    /** 显式配置的外部复用器 socket 路径（例如 herdr.sock）；留空则不探测外部复用器。 */
+    [YamlMember(Alias = "herdr_socket")]
+    public string? HerdrSocket { get; set; }
+
+    /** 是否扫描同机独立终端里运行的代码 Agent 进程。 */
+    [YamlMember(Alias = "scan_local_processes")]
+    public bool ScanLocalProcesses { get; set; }
+
+    /** 用户声明式扩展的外部 CLI / ACP 适配器清单。 */
+    [YamlMember(Alias = "custom_adapters")]
+    public List<CustomAgentAdapterSettings> CustomAdapters { get; set; } = [];
+}
+
+public sealed class CustomAgentAdapterSettings
+{
+    [YamlMember(Alias = "kind")]
+    public string? Kind { get; set; }
+
+    [YamlMember(Alias = "display_name")]
+    public string? DisplayName { get; set; }
+
+    [YamlMember(Alias = "command")]
+    public List<string> Command { get; set; } = [];
+
+    [YamlMember(Alias = "acp_command")]
+    public List<string> AcpCommand { get; set; } = [];
+
+    /** MCP 参数模板（例如 ["--mcp-config", "{mcpConfigFile}"] 或 ["--mcp-url", "{mcpUrl}"]）。 */
+    [YamlMember(Alias = "mcp_args")]
+    public List<string> McpArgs { get; set; } = [];
 }
 
