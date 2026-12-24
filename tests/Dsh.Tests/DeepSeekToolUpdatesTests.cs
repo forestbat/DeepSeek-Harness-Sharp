@@ -368,34 +368,77 @@ public sealed class DeepSeekToolUpdatesTests
         Assert.Equal((2, 3), (shifted.EventAt(2)!.Seq, shifted.EventAt(3)!.Seq));
     }
 
-    [Fact]
-    public void StructuralHash_NormalizesNumericTypesAndPreservesActiveSeries()
+    public static TheoryData<string, string, bool> NumericHashCases => new()
     {
-        static ulong HashObj(JsonObject obj) => new ToolSchema("n", "d", obj).StructuralHash();
+        { """{"a":1,"b":2}""", """{"b":2,"a":1}""", true },
+        { """{"a":1,"b":2}""", """{"a":2,"b":1}""", false },
+        { "-0.0", "0", true },
+        { "1e-30f", "1e-30", true },
+        { "1e-29f", "1e-29", true },
+        { "1e30f", "1e30", true },
+        { "0.0", "1e-30", false },
+        { "1/3m", "1/3d", false },
+        { "uint1", "1", true },
+        { "short1", "1", true },
+        { "byte1", "1", true },
+        { "ulong1", "1", true },
+        { "sbyte1", "1", true },
+        { "0.1f", "0.1d", true },
+        { "0.1d", "0.1m", true },
+        { """{"x":1.5,"y":0.1}""", "1.5_0.1_parsed", true },
+    };
 
-        Assert.Equal(HashObj(new() { ["a"] = 1, ["b"] = 2 }), HashObj(new() { ["b"] = 2, ["a"] = 1 }));
-        Assert.NotEqual(HashObj(new() { ["a"] = 1, ["b"] = 2 }), HashObj(new() { ["a"] = 2, ["b"] = 1 }));
-        Assert.Equal(HashObj(new() { ["z"] = -0.0 }), HashObj(new() { ["z"] = 0 }));
-        Assert.Equal(HashObj(new() { ["x"] = 0.1f }), HashObj(new() { ["x"] = 0.1d }));
-        Assert.Equal(HashObj(new() { ["x"] = 0.1d }), HashObj(new() { ["x"] = 0.1m }));
-        Assert.Equal(HashObj(new() { ["x"] = 1.5, ["y"] = 0.1m }), HashObj(JsonNode.Parse("""{"x":1.5,"y":0.1}""")!.AsObject()));
-        Assert.Equal(HashObj(new() { ["t"] = 1e-30 }), HashObj(JsonNode.Parse("""{"t":1e-30}""")!.AsObject()));
-        Assert.NotEqual(HashObj(new() { ["t"] = 0.0 }), HashObj(new() { ["t"] = 1e-30 }));
-        Assert.Equal(HashObj(new() { ["b"] = 1e30 }), HashObj(JsonNode.Parse("""{"b":1e30}""")!.AsObject()));
-        Assert.NotEqual(HashObj(new() { ["q"] = 1m / 3m }), HashObj(new() { ["q"] = 1.0 / 3.0 }));
+    private static JsonObject ParseCaseNode(string spec) => spec switch
+    {
+        "-0.0" => new() { ["v"] = -0.0 },
+        "0" => new() { ["v"] = 0 },
+        "0.0" => new() { ["v"] = 0.0 },
+        "1" => new() { ["v"] = 1 },
+        "uint1" => new() { ["v"] = (uint)1 },
+        "short1" => new() { ["v"] = (short)1 },
+        "byte1" => new() { ["v"] = (byte)1 },
+        "sbyte1" => new() { ["v"] = (sbyte)1 },
+        "ulong1" => new() { ["v"] = 1UL },
+        "0.1f" => new() { ["v"] = 0.1f },
+        "0.1d" => new() { ["v"] = 0.1d },
+        "0.1m" => new() { ["v"] = 0.1m },
+        "1e-30f" => new() { ["v"] = 1e-30f },
+        "1e-30" => JsonNode.Parse("""{"v":1e-30}""")!.AsObject(),
+        "1e-29f" => new() { ["v"] = 1e-29f },
+        "1e-29" => new() { ["v"] = 1e-29d },
+        "1e30f" => new() { ["v"] = 1e30f },
+        "1e30" => JsonNode.Parse("""{"v":1e30}""")!.AsObject(),
+        "1/3m" => new() { ["v"] = 1m / 3m },
+        "1/3d" => new() { ["v"] = 1.0 / 3.0 },
+        "1.5_0.1_parsed" => new() { ["x"] = 1.5, ["y"] = 0.1m },
+        _ => JsonNode.Parse(spec)!.AsObject(),
+    };
 
+    [Theory]
+    [MemberData(nameof(NumericHashCases))]
+    public void StructuralHash_MatchesJsonNodeDeepEquals_AcrossNumericTypesAndExtremes(string leftSpec, string rightSpec, bool expectEqual)
+    {
+        var left = new ToolSchema("n", "d", ParseCaseNode(leftSpec));
+        var right = new ToolSchema("n", "d", ParseCaseNode(rightSpec));
+        Assert.Equal(expectEqual, ToolSchema.StructurallyEquals(left, right));
+        Assert.Equal(expectEqual, left.StructuralHash() == right.StructuralHash());
+    }
+
+    [Fact]
+    public void StructuralHash_NumericEquivalence_PreservesActiveSeriesUpdates()
+    {
         var (toolA, toolB, _) = Triplet();
-        var numA = toolA with { Parameters = new JsonObject { ["x"] = 1.5, ["y"] = 0.1 } };
+        var numA = toolA with { Parameters = new JsonObject { ["x"] = 1.5, ["y"] = 0.1, ["small"] = 1e-30f } };
         var foldNumEquiv = Session.Create(SessionId.Create("tool-hash-num-equiv"));
         foldNumEquiv.Append(HeaderPayload([numA], RequestHeaderReasons.Initial));
         var hAdd = foldNumEquiv.Append(HeaderPayload([numA, toolB]));
         foldNumEquiv.Append(new DeveloperMessagePayload(1, 1, MessageFactory.CreateDeveloperMessage([new ToolAdditionBlock("beta")]), HeaderSeq: hAdd.Seq), new SurfaceOp.Append());
-        foldNumEquiv.Append(HeaderPayload([toolA with { Parameters = JsonNode.Parse("""{"x":1.5,"y":0.1}""")!.AsObject() }, toolB]));
+        foldNumEquiv.Append(HeaderPayload([toolA with { Parameters = JsonNode.Parse("""{"x":1.5,"y":0.1,"small":1e-30}""")!.AsObject() }, toolB]));
         Assert.Equal("beta", Assert.Single(Assert.Single(foldNumEquiv.ToolHistory().Updates).Additions).Name);
     }
 
     [Fact]
-    public async Task SurfaceFoldMetaCache_PreservesRecordEqualityHandlesClipToConcurrencyAndMutations()
+    public async Task SurfaceFoldMetaCache_ReusesSessionCacheRespectsClipToRecordEqualityAndConcurrency()
     {
         var stopA = new LlmCallConfig("p", "m", Stop: ["s1"]);
         var stopB = new LlmCallConfig("p", "m", Stop: ["s2"]);
@@ -403,20 +446,26 @@ public sealed class DeepSeekToolUpdatesTests
 
         var (liveSess, _, _) = CreateTwoToolSession(SessionId.Create("live-session-metacache"));
         var liveFold = liveSess.FoldSnapshot()!;
-        Assert.Equal(liveFold, liveFold with { MetaCache = default });
-        Assert.Same(SurfaceFoldCodec.EncodeMeta(liveFold), SurfaceFoldCodec.EncodeMeta(liveSess.FoldSnapshot()!));
-        Assert.Same(SurfaceFoldCodec.EncodeMeta(liveFold), SurfaceFoldCodec.EncodeMeta(liveFold.ClipTo(liveFold.TotalEvents)!));
+        var uncachedFold = liveFold with { MetaCache = default };
+        Assert.Equal(liveFold, uncachedFold);
+        Assert.Equal(liveFold.GetHashCode(), uncachedFold.GetHashCode());
+
+        var liveBytes1 = SurfaceFoldCodec.EncodeMeta(liveFold);
+        liveBytes1[0] ^= 0xFF;
+        var liveBytes2 = SurfaceFoldCodec.EncodeMeta(liveSess.FoldSnapshot()!);
+        Assert.Equal(SurfaceFoldCodec.EncodeMeta(uncachedFold), liveBytes2);
+        Assert.Equal(1, liveFold.MetaCache.Value!.MissCount);
+        _ = SurfaceFoldCodec.EncodeMeta(liveFold.ClipTo(liveFold.TotalEvents)!);
+        Assert.Equal(1, liveFold.MetaCache.Value!.MissCount);
+
         var clipped = liveFold.ClipTo(liveFold.ToolHistoryLastSeq!.Value)!;
         Assert.Null(clipped.MetaCache.Value);
         Assert.Null(SurfaceFoldCodec.DecodeMeta(SurfaceFoldCodec.EncodeMeta(clipped))!.ToolHistory);
-        Assert.NotSame(
-            SurfaceFoldCodec.EncodeMeta(new SurfaceFoldSnapshot([0L], 1, 1, 0, new EpochHeader(stopA))),
-            SurfaceFoldCodec.EncodeMeta(new SurfaceFoldSnapshot([0L], 1, 1, 0, new EpochHeader(stopA))));
 
-        var swapParams = new JsonObject { ["a"] = 1, ["b"] = 2 };
         var removals = new List<string> { "gamma" };
         var historyParams = new JsonObject { ["k"] = "v1" };
         var addParams = new JsonObject { ["a"] = 1 };
+        var swapParams = new JsonObject { ["a"] = 1, ["b"] = 2 };
         var toolSwap = new ToolSchema("alpha", "d", swapParams);
         var snap = new SurfaceFoldSnapshot(
             [0L], 1, 1, 0,
@@ -428,8 +477,10 @@ public sealed class DeepSeekToolUpdatesTests
             MetaCache = new(new SurfaceFoldMetaCache()),
         };
 
-        var bytes = SurfaceFoldCodec.EncodeMeta(snap);
-        Assert.Same(bytes, SurfaceFoldCodec.EncodeMeta(snap));
+        var baseline = SurfaceFoldCodec.EncodeMeta(snap);
+        Assert.Equal(baseline, SurfaceFoldCodec.EncodeMeta(snap));
+        Assert.Equal(1, snap.MetaCache.Value!.MissCount);
+
         removals.Add("delta");
         Assert.Equal(["gamma", "delta"], SurfaceFoldCodec.DecodeMeta(SurfaceFoldCodec.EncodeMeta(snap))!.ToolHistory!.Updates[0].Removals);
         historyParams["k"] = "v2";
@@ -441,8 +492,8 @@ public sealed class DeepSeekToolUpdatesTests
         Assert.Equal(["s2"], SurfaceFoldCodec.DecodeMeta(SurfaceFoldCodec.EncodeMeta(snap with { RequestHeader = new EpochHeader(stopB, Tools: [toolSwap]) }))!.RequestHeader!.Config.Stop);
 
         var snapNullTools = snap with { RequestHeader = new EpochHeader(stopA, Tools: null) };
-        Assert.NotSame(SurfaceFoldCodec.EncodeMeta(snapNullTools), SurfaceFoldCodec.EncodeMeta(snap with { RequestHeader = new EpochHeader(stopA, Tools: []) }));
-        Assert.NotSame(SurfaceFoldCodec.EncodeMeta(snapNullTools with { ToolHistory = null }), SurfaceFoldCodec.EncodeMeta(snapNullTools with { ToolHistory = new([], []) }));
+        Assert.NotEqual(SurfaceFoldCodec.EncodeMeta(snapNullTools), SurfaceFoldCodec.EncodeMeta(snap with { RequestHeader = new EpochHeader(stopA, Tools: []) }));
+        Assert.NotEqual(SurfaceFoldCodec.EncodeMeta(snapNullTools with { ToolHistory = null }), SurfaceFoldCodec.EncodeMeta(snapNullTools with { ToolHistory = new([], []) }));
 
         var sharedCache = new SurfaceFoldCacheSlot(new SurfaceFoldMetaCache());
         await Task.WhenAll(Enumerable.Range(0, 16).Select(i => Task.Run(() =>

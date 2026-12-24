@@ -284,13 +284,16 @@ internal sealed class SurfaceFoldMetaCache
 {
     private readonly Lock _gate = new();
     private (SurfaceFoldMeta Snapshot, byte[] Bytes)? _cached;
+    private long _missCount;
+
+    internal long MissCount => Interlocked.Read(ref _missCount);
 
     public byte[] Encode(SurfaceFoldSnapshot fold)
     {
         lock (_gate)
         {
             if (_cached is { } cached && Matches(cached.Snapshot, fold))
-                return cached.Bytes;
+                return [.. cached.Bytes];
         }
         var snapshot = new SurfaceFoldMeta(
             CloneHeader(fold.RequestHeader),
@@ -299,87 +302,67 @@ internal sealed class SurfaceFoldMetaCache
             fold.ToolHistoryLastSeq);
         var encoded = JsonSerializer.SerializeToUtf8Bytes(snapshot, DshCoreJsonContext.Default.SurfaceFoldMeta);
         lock (_gate)
+        {
             _cached = (snapshot, encoded);
-        return encoded;
+            Interlocked.Increment(ref _missCount);
+        }
+        return [.. encoded];
     }
 
-    private static bool Matches(SurfaceFoldMeta cached, SurfaceFoldSnapshot fold)
-        => cached.ToolHistoryLastSeq == fold.ToolHistoryLastSeq
-            && Equals(cached.RequestContext, fold.RequestContext)
-            && HeaderMatches(cached.RequestHeader, fold.RequestHeader)
-            && HistoryMatches(cached.ToolHistory, fold.ToolHistory);
+    private static bool Matches(SurfaceFoldMeta c, SurfaceFoldSnapshot f)
+        => c.ToolHistoryLastSeq == f.ToolHistoryLastSeq
+            && Equals(c.RequestContext, f.RequestContext)
+            && HeaderMatches(c.RequestHeader, f.RequestHeader)
+            && HistoryMatches(c.ToolHistory, f.ToolHistory);
 
     private static bool HeaderMatches(EpochHeader? a, EpochHeader? b)
         => a is null || b is null
             ? a is null && b is null
-            : a.Config.Equals(b.Config) && Equals(a.AdapterDefaults, b.AdapterDefaults) && ToolListsMatch(a.Tools, b.Tools);
+            : a.Config.Equals(b.Config) && Equals(a.AdapterDefaults, b.AdapterDefaults) && ToolsMatch(a.Tools, b.Tools);
 
     private static bool HistoryMatches(ToolHistory? a, ToolHistory? b)
     {
-        if (a is null || b is null)
-            return a is null && b is null;
-        if (!ToolListsMatch(a.Tools, b.Tools) || a.Updates.Count != b.Updates.Count)
-            return false;
+        if (a is null || b is null) return a is null && b is null;
+        if (!ToolsMatch(a.Tools, b.Tools) || a.Updates.Count != b.Updates.Count) return false;
         for (var i = 0; i < a.Updates.Count; i++)
         {
-            var ua = a.Updates[i];
-            var ub = b.Updates[i];
-            if (ua.MessageId != ub.MessageId
-                || ua.Removals.Count != ub.Removals.Count
-                || !ToolListsMatch(ua.Additions, ub.Additions))
-                return false;
-            for (var r = 0; r < ua.Removals.Count; r++)
-            {
-                if (ua.Removals[r] != ub.Removals[r])
-                    return false;
-            }
+            var (ua, ub) = (a.Updates[i], b.Updates[i]);
+            if (ua.MessageId != ub.MessageId || ua.Removals.Count != ub.Removals.Count || !ToolsMatch(ua.Additions, ub.Additions)) return false;
+            for (var r = 0; r < ua.Removals.Count; r++) if (ua.Removals[r] != ub.Removals[r]) return false;
         }
         return true;
     }
 
-    private static bool ToolListsMatch(IReadOnlyList<ToolSchema>? a, IReadOnlyList<ToolSchema>? b)
+    private static bool ToolsMatch(IReadOnlyList<ToolSchema>? a, IReadOnlyList<ToolSchema>? b)
     {
-        if (a is null || b is null)
-            return a is null && b is null;
-        if (a.Count != b.Count)
-            return false;
-        for (var i = 0; i < a.Count; i++)
-        {
-            if (!ToolSchema.StructurallyEquals(a[i], b[i]))
-                return false;
-        }
+        if (a is null || b is null) return a is null && b is null;
+        if (a.Count != b.Count) return false;
+        for (var i = 0; i < a.Count; i++) if (!ToolSchema.StructurallyEquals(a[i], b[i])) return false;
         return true;
     }
 
-    private static EpochHeader? CloneHeader(EpochHeader? header)
-        => header is null
-            ? null
-            : header with
-            {
-                Config = header.Config.Stop is { } stop ? header.Config with { Stop = [.. stop] } : header.Config,
-                Tools = CloneTools(header.Tools),
-            };
+    private static EpochHeader? CloneHeader(EpochHeader? h)
+        => h is null ? null : h with { Config = h.Config.Stop is { } stop ? h.Config with { Stop = [.. stop] } : h.Config, Tools = CloneTools(h.Tools) };
 
-    private static ToolHistory? CloneHistory(ToolHistory? history)
+    private static ToolHistory? CloneHistory(ToolHistory? h)
+        => h is null ? null : new(CloneTools(h.Tools) ?? [], CloneUpdates(h.Updates));
+
+    private static ToolHistoryUpdate[] CloneUpdates(IReadOnlyList<ToolHistoryUpdate> updates)
     {
-        if (history is null)
-            return null;
-        var updates = new ToolHistoryUpdate[history.Updates.Count];
-        for (var i = 0; i < updates.Length; i++)
+        var clone = new ToolHistoryUpdate[updates.Count];
+        for (var i = 0; i < clone.Length; i++)
         {
-            var u = history.Updates[i];
-            updates[i] = new ToolHistoryUpdate(u.MessageId, CloneTools(u.Additions) ?? [], [.. u.Removals]);
+            var u = updates[i];
+            clone[i] = new(u.MessageId, CloneTools(u.Additions) ?? [], [.. u.Removals]);
         }
-        return new ToolHistory(CloneTools(history.Tools) ?? [], updates);
+        return clone;
     }
 
     private static ToolSchema[]? CloneTools(IReadOnlyList<ToolSchema>? tools)
     {
-        if (tools is null)
-            return null;
+        if (tools is null) return null;
         var clone = new ToolSchema[tools.Count];
-        for (var i = 0; i < clone.Length; i++)
-            clone[i] = tools[i] with { Parameters = (JsonObject)tools[i].Parameters.DeepClone() };
+        for (var i = 0; i < clone.Length; i++) clone[i] = tools[i] with { Parameters = (JsonObject)tools[i].Parameters.DeepClone() };
         return clone;
     }
 }
