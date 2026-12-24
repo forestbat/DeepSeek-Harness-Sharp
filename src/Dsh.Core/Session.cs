@@ -48,6 +48,7 @@ public sealed class Session
     private RequestContextPayload? _contextFold;
     private string? _workingDirectoryFold;
     private readonly ToolHistoryFold _toolHistoryFold = new();
+    private readonly SurfaceFoldMetaCache _metaCache = new();
     private readonly Lock _toolHistoryLoadGate = new();
     private bool _toolHistorySynced = true;
     private long _adoptedToolHistoryThrough;
@@ -268,7 +269,10 @@ public sealed class Session
                 Volatile.Read(ref _headerFold),
                 Volatile.Read(ref _contextFold),
                 canSaveToolHistory ? _toolHistoryFold.Snapshot() : null,
-                canSaveToolHistory ? _toolHistoryFold.LastEventSeq : null);
+                canSaveToolHistory ? _toolHistoryFold.LastEventSeq : null)
+            {
+                MetaCache = _metaCache,
+            };
         }
     }
 

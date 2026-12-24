@@ -43,7 +43,6 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     private readonly JsonlCompression _compression;
     private readonly object _trackerGate = new();
     private readonly Dictionary<SessionId, JsonlSessionHandle?> _writers = [];
-    private readonly SurfaceFoldCodec.MetaCache _metaCache = new();
     /** 每个写句柄一份跨进程写租约: 别的进程只能显式接管, 不能悄悄追加。 */
 
     private readonly Dictionary<SessionId, PendingSession> _pending = [];
@@ -346,7 +345,6 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         }
         finally
         {
-            _metaCache.Remove(id);
             Deleted?.Invoke(id);
         }
     }
@@ -371,17 +369,10 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
         List<JsonlSessionHandle> handles;
         lock (_trackerGate) handles = [.. _openHandles];
         var errors = new List<Exception>();
-        try
+        foreach (var handle in handles)
         {
-            foreach (var handle in handles)
-            {
-                try { handle.Close(); }
-                catch (Exception error) { errors.Add(error); }
-            }
-        }
-        finally
-        {
-            _metaCache.Clear();
+            try { handle.Close(); }
+            catch (Exception error) { errors.Add(error); }
         }
         if (errors.Count > 0) throw new AggregateException($"{BackendName} dispose failed", errors);
     }
@@ -1613,7 +1604,7 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
             var headerFrame = ZstdFrames.CompressFrame(Encoding.UTF8.GetBytes(header + "\n"));
             var payloadFrame = ZstdFrames.CompressFrame(EncodeSurfaceNodes(nodes));
             // 尾部那条尾部信息(request/header 与 request/context 的折叠值)自带一帧: 老版本没有这一帧, 读到就是没有。
-            var metaFrame = ZstdFrames.CompressFrame(_metaCache.Encode(id, durable));
+            var metaFrame = ZstdFrames.CompressFrame(EncodeSurfaceMeta(durable));
             var sidecar = SessionLogFile.SurfaceFoldPath(path);
             var temp = $"{sidecar}.{Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant()}.tmp";
             using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -1633,10 +1624,12 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
     /** 日志变短(回退/修复)时作废派生缓存: 旧快照描述的是更长的日志。 */
     public void DropSurfaceFold(SessionId id)
     {
-        _metaCache.Remove(id);
         if (FindLog(id) is { } path)
             File.Delete(SessionLogFile.SurfaceFoldPath(path));
     }
+
+    /** 检查点尾部信息: request/header 与 request/context 的折叠值(没有就是 null)。 */
+    private static byte[] EncodeSurfaceMeta(SurfaceFoldSnapshot fold) => SurfaceFoldCodec.EncodeMeta(fold);
 
     /** 表面节点序号按差值 varint 存: 相邻序号通常只差几个到几百个(编码与数据库后端共用)。 */
     private static byte[] EncodeSurfaceNodes(IReadOnlyList<long> nodes) => SurfaceFoldCodec.EncodeNodes(nodes);
@@ -1686,8 +1679,6 @@ public sealed class JsonlSessionPersistence : ISessionPersistence, IDisposable
             _writers.Remove(handle.Id);
             if (!materialized) _pending.Remove(handle.Id);
         }
-        if (handle.Access == SessionAccess.Write)
-            _metaCache.Remove(handle.Id);
     }
 
     private StoredLog RequireStoredLog(SessionId id)

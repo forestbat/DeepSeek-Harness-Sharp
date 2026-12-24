@@ -38,7 +38,6 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
     /** 每个会话"帧序号 → 日志字节区间"的索引: 帧只追加, 建一次后随提交增量延长。 */
     private readonly ConcurrentDictionary<SessionId, FrameOffsetIndex> _byteIndexes = new();
     private EventStore? _store;
-    private readonly SurfaceFoldCodec.MetaCache _metaCache = new();
     private int _pendingCounter;
     private bool _disposed;
 
@@ -440,7 +439,6 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
         }
         finally
         {
-            _metaCache.Remove(id);
             Deleted?.Invoke(id);
         }
     }
@@ -856,7 +854,7 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
         if (fold.ClipTo(row.DurabilitySeq) is not { } durable)
             return;
         var encodedNodes = SurfaceFoldCodec.EncodeNodes(durable.Nodes);
-        var meta = _metaCache.Encode(id, durable);
+        var meta = SurfaceFoldCodec.EncodeMeta(durable);
         Store.Admin(connection => connection.Execute(
             "INSERT OR REPLACE INTO surface_fold(session_id, generation, event_count, replace_generation, nodes, fold_meta, updated_at) " +
             "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -875,11 +873,8 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
     }
 
     public void DropSurfaceFold(SessionId id)
-    {
-        _metaCache.Remove(id);
-        Store.Admin(connection => connection.Execute(
+        => Store.Admin(connection => connection.Execute(
             "DELETE FROM surface_fold WHERE session_id = ?1", statement => statement.BindText(1, id.Value)));
-    }
 
     /** 备份与整库搬运: `VACUUM INTO` 出一份可独立打开的副本(MVCC 下直接可用)。 */
     public void Backup(string target) => Store.Backup(target);
@@ -935,14 +930,7 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
             store = _store;
             _store = null;
         }
-        try
-        {
-            store?.Dispose();
-        }
-        finally
-        {
-            _metaCache.Clear();
-        }
+        store?.Dispose();
         if (errors is not null)
             throw new AggregateException("session database dispose failed", errors);
     }
@@ -956,18 +944,12 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
 
     internal void ReleaseHandle(DatabaseSessionHandle handle)
     {
-        var wasWriter = false;
         lock (_gate)
         {
             _handles.Remove(handle);
             if (_writers.TryGetValue(handle.Id, out var writer) && ReferenceEquals(writer, handle))
-            {
                 _writers.Remove(handle.Id);
-                wasWriter = true;
-            }
         }
-        if (wasWriter)
-            _metaCache.Remove(handle.Id);
     }
 
     /**

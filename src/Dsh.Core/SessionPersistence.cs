@@ -1,4 +1,7 @@
 using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using Dsh.Llm;
 
 namespace Dsh.Core;
@@ -259,8 +262,82 @@ public sealed record SurfaceFoldSnapshot(
             TotalEvents = totalEvents,
             ToolHistory = keepToolHistory ? ToolHistory : null,
             ToolHistoryLastSeq = keepToolHistory ? ToolHistoryLastSeq : null,
+            MetaCache = keepToolHistory ? MetaCache : null,
         };
     }
+
+    [JsonIgnore]
+    internal SurfaceFoldMetaCache? MetaCache { get; init; }
+}
+
+/** Per-session single-slot metadata cache comparing against a deep-cloned snapshot so in-place schema or removal edits never serve stale JSON bytes. */
+internal sealed class SurfaceFoldMetaCache
+{
+    private readonly Lock _gate = new();
+    private (SurfaceFoldMeta Snapshot, byte[] Bytes)? _cached;
+
+    public byte[] Encode(SurfaceFoldSnapshot fold)
+    {
+        lock (_gate)
+        {
+            if (_cached is { } cached && Matches(cached.Snapshot, fold))
+                return cached.Bytes;
+        }
+        var snapshot = new SurfaceFoldMeta(
+            CloneHeader(fold.RequestHeader),
+            fold.RequestContext,
+            CloneHistory(fold.ToolHistory),
+            fold.ToolHistoryLastSeq);
+        var encoded = JsonSerializer.SerializeToUtf8Bytes(snapshot, DshCoreJsonContext.Default.SurfaceFoldMeta);
+        lock (_gate)
+            _cached = (snapshot, encoded);
+        return encoded;
+    }
+
+    private static bool Matches(SurfaceFoldMeta cached, SurfaceFoldSnapshot fold)
+        => cached.ToolHistoryLastSeq == fold.ToolHistoryLastSeq
+            && Equals(cached.RequestContext, fold.RequestContext)
+            && HeaderMatches(cached.RequestHeader, fold.RequestHeader)
+            && HistoryMatches(cached.ToolHistory, fold.ToolHistory);
+
+    private static bool HeaderMatches(EpochHeader? a, EpochHeader? b)
+        => a is null || b is null
+            ? a is null && b is null
+            : a.Config.Equals(b.Config) && Equals(a.AdapterDefaults, b.AdapterDefaults) && ToolListsMatch(a.Tools, b.Tools);
+
+    private static bool HistoryMatches(ToolHistory? a, ToolHistory? b)
+        => a is null || b is null
+            ? a is null && b is null
+            : ToolListsMatch(a.Tools, b.Tools)
+                && a.Updates.Count == b.Updates.Count
+                && a.Updates.Zip(b.Updates).All(pair =>
+                    pair.First.MessageId == pair.Second.MessageId
+                    && ToolListsMatch(pair.First.Additions, pair.Second.Additions)
+                    && pair.First.Removals.SequenceEqual(pair.Second.Removals));
+
+    private static bool ToolListsMatch(IReadOnlyList<ToolSchema>? a, IReadOnlyList<ToolSchema>? b)
+        => a is null || b is null
+            ? a is null && b is null
+            : a.Count == b.Count && !a.Where((t, i) => !ToolSchema.StructurallyEquals(t, b[i])).Any();
+
+    private static EpochHeader? CloneHeader(EpochHeader? header)
+        => header is null
+            ? null
+            : header with
+            {
+                Config = header.Config.Stop is { } stop ? header.Config with { Stop = [.. stop] } : header.Config,
+                Tools = CloneTools(header.Tools),
+            };
+
+    private static ToolHistory? CloneHistory(ToolHistory? history)
+        => history is null
+            ? null
+            : new ToolHistory(
+                CloneTools(history.Tools) ?? [],
+                [.. history.Updates.Select(u => new ToolHistoryUpdate(u.MessageId, CloneTools(u.Additions) ?? [], [.. u.Removals]))]);
+
+    private static IReadOnlyList<ToolSchema>? CloneTools(IReadOnlyList<ToolSchema>? tools)
+        => tools is null ? null : [.. tools.Select(t => t with { Parameters = (JsonObject)t.Parameters.DeepClone() })];
 }
 
 /** 折叠检查点的尾部信息: 尾窗里常常没有这几项折叠值, 带上它们才能少扫一遍前缀。 */

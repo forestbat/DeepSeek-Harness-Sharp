@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -51,12 +52,19 @@ public sealed record ToolSchema(string Name, string Description, JsonObject Para
         return hash;
     }
 
-    private static ulong HashJsonValue(JsonValue val)
+    private static ulong HashJsonValue(JsonValue val) => val.GetValueKind() switch
     {
-        if (val.TryGetValue<string>(out var s))
-            return Mix64((ulong)StringComparer.Ordinal.GetHashCode(s)) ^ 0x1111111111111111UL;
-        if (val.TryGetValue<bool>(out var b))
-            return b ? 0x2222222222222222UL : 0x3333333333333333UL;
+        JsonValueKind.Null => 0x517CC1B727220A95UL,
+        JsonValueKind.True => 0x2222222222222222UL,
+        JsonValueKind.False => 0x3333333333333333UL,
+        JsonValueKind.String when val.TryGetValue<string>(out var s)
+            => Mix64((ulong)StringComparer.Ordinal.GetHashCode(s)) ^ 0x1111111111111111UL,
+        JsonValueKind.Number => HashJsonNumber(val),
+        _ => Mix64((ulong)StringComparer.Ordinal.GetHashCode(val.ToJsonString())),
+    };
+
+    private static ulong HashJsonNumber(JsonValue val)
+    {
         if (val.TryGetValue<int>(out var i))
             return HashDecimal(i);
         if (val.TryGetValue<long>(out var l))
@@ -65,27 +73,41 @@ public sealed record ToolSchema(string Name, string Description, JsonObject Para
             return HashDecimal(dec);
         if (val.TryGetValue<double>(out var d))
             return HashDouble(d);
-        if (val.TryGetValue<JsonElement>(out var el))
-            return HashJsonElement(el, val);
-        return Mix64((ulong)StringComparer.Ordinal.GetHashCode(val.ToJsonString()));
+        if (val.TryGetValue<float>(out var f))
+            return HashFloat(f);
+        if (val.TryGetValue<JsonElement>(out var el) && el.TryGetDouble(out var ed))
+            return HashDouble(ed);
+        return Mix64((ulong)StringComparer.Ordinal.GetHashCode(val.ToJsonString())) ^ 0x4444444444444444UL;
     }
 
-    private static ulong HashJsonElement(JsonElement el, JsonValue fallback) => el.ValueKind switch
-    {
-        JsonValueKind.String => Mix64((ulong)StringComparer.Ordinal.GetHashCode(el.GetString() ?? "")) ^ 0x1111111111111111UL,
-        JsonValueKind.True => 0x2222222222222222UL,
-        JsonValueKind.False => 0x3333333333333333UL,
-        JsonValueKind.Null => 0x517CC1B727220A95UL,
-        JsonValueKind.Number => el.TryGetDecimal(out var ed)
-            ? HashDecimal(ed)
-            : el.TryGetDouble(out var d) ? HashDouble(d) : Mix64((ulong)StringComparer.Ordinal.GetHashCode(el.GetRawText())),
-        _ => Mix64((ulong)StringComparer.Ordinal.GetHashCode(fallback.ToJsonString())),
-    };
-
     private static ulong HashDouble(double d)
-        => !double.IsNaN(d) && !double.IsInfinity(d) && d == Math.Truncate(d) && d is >= -7.9e28 and <= 7.9e28
-            ? HashDecimal((decimal)d)
-            : Mix64((ulong)BitConverter.DoubleToInt64Bits(d == 0.0 ? 0.0 : d)) ^ 0x4444444444444444UL;
+    {
+        var value = d == 0.0 ? 0.0 : d;
+        Span<char> buffer = stackalloc char[64];
+        return !double.IsNaN(value)
+            && !double.IsInfinity(value)
+            && value.TryFormat(buffer, out var written, provider: CultureInfo.InvariantCulture)
+            && HashFormattedDecimal(buffer[..written]) is { } hash
+                ? hash
+                : Mix64((ulong)BitConverter.DoubleToInt64Bits(value)) ^ 0x4444444444444444UL;
+    }
+
+    private static ulong HashFloat(float f)
+    {
+        var value = f == 0.0f ? 0.0f : f;
+        Span<char> buffer = stackalloc char[32];
+        return !float.IsNaN(value)
+            && !float.IsInfinity(value)
+            && value.TryFormat(buffer, out var written, provider: CultureInfo.InvariantCulture)
+            && HashFormattedDecimal(buffer[..written]) is { } hash
+                ? hash
+                : HashDouble(value);
+    }
+
+    private static ulong? HashFormattedDecimal(ReadOnlySpan<char> text)
+        => decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var dec)
+            ? HashDecimal(dec)
+            : null;
 
     private static ulong HashDecimal(decimal value) => Mix64((ulong)(value == 0m ? 0m : value).GetHashCode()) ^ 0x4444444444444444UL;
 
