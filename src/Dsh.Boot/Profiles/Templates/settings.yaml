@@ -700,3 +700,479 @@ plugins:
 #     latest 或发布标签
 #     releaseVersion:
 #     auto | client | server
+#     via:
+#     远端下载部署包时的代理
+#     serverProxy:
+#   一次操作的时限秒数(建连: ssh 认证、握手、host.info 与初始投影; 一次性操作: 诊断一步、出口探测、远端命令); 省略取默认 30
+#   timeout_seconds:
+#   连续失败(建连报错或心跳超时)达到该次数就停止重连, 等用户手动重试; 0 表示不限
+#   reconnect_max_attempts:
+#   停下之后每隔多少秒再探一轮; 0 表示不再自己试、只等用户动作
+#   reconnect_probe_seconds:
+#   machine_* 工具等一台机器连上的上限秒数; 连不上的机器不会把整个调用拖住
+#   session_connect_wait_seconds:
+#   machine_* 工具一次最多列出多少个会话
+#   session_list_limit:
+# 本机 HTTP 出口
+# network:
+#   出口代理
+#   outbound_proxy:
+#     代理 URL:http/https/socks4/socks4a/socks5
+#     url:
+#     直连主机(含子域)
+#     bypass: []
+#     连通性探测地址
+#     probe_url:
+#   借用某台机器的出口;null 表示不用
+#   borrowed_outbound_machine:
+# 插件沙箱
+# sandbox:
+#   是否启用
+#   enabled:
+# scripts:
+#   permissions:
+#     read: true
+#     write: true
+#     network: true
+#     无规则匹配时的默认决策：false 请求审批，true 允许。
+#     autoApprove:
+#     blacklist:
+#       <id>:
+#         tool: []
+#         dialect:
+#         path:
+#         intent:
+#         args: {}
+#     whitelist:
+#       <id>:
+#         tool: []
+#         dialect:
+#         path:
+#         intent:
+#         args: {}
+# 外部编辑器列表; 列表第一项是 favorite
+# external_editor: []
+# 宿主作用域共享授权（默认关闭；启用后允许已受邀节点经 RemoteHost 通道按空间能力位访问受限宿主能力）
+# host_share:
+#   是否随宿主自动启用作用域共享授权
+#   enabled: false
+#   作用域元数据标识（loopback 或 lan；不额外打开独立端口）
+#   listen_scope: "loopback"
+# 每轮用户消息注入的日期与客户端上下文提醒
+# latest_reminder:
+#   是否启用每轮最新时间与客户端上下文提醒
+#   enabled: true
+#   默认 IANA 时区标识，例如 Asia/Shanghai；留空按系统本地时区解析
+#   time_zone:
+#   默认语言标签，例如 zh、en、ja；留空按当前界面语言解析
+#   language:
+#   默认客户端名称标签，例如 Desktop、TUI、Host 或 Web；留空按请求客户端或启动入口决定
+#   client:
+# 插件开关
+# plugins:
+#   <id>:
+#     是否启用
+#     enabled: true
+#     插件参数
+#     parameters: {}
+#     权限(read/write/network)
+#     permissions:
+#       允许读取
+#       read: true
+#       允许写入
+#       write: true
+#       允许网络
+#       network: true
+#     execution:
+#
+# 插件参数(plugins."<包名>": {enabled, permissions, ...参数}; 未列出的插件发现即启用):
+# 账号服务
+# @deepseek-ai/dsh-account:
+#   账号平台地址
+#   platformOrigin:
+#   推理服务地址
+#   inferenceOrigin:
+#   允许回环 HTTP
+#   allowLoopbackHttp:
+#   请求超时(毫秒)
+#   requestTimeoutMs:
+#   单次尝试超时(毫秒)
+#   attemptTimeoutMs:
+#   登出重试次数
+#   logoutMaxRetries:
+#   登出重试间隔(毫秒)
+#   logoutRetryDelayMs:
+#   语言
+#   locale: "zh_CN"
+#   客户端平台
+#   clientPlatform: "web"
+# 外部渠道
+# @deepseek-ai/dsh-channels:
+#   外部渠道绑定、触发器与去重日志目录
+#   channelsDir:
+#   本地 webhook 监听地址
+#   listenHost: "127.0.0.1"
+#   本地 webhook 监听端口
+#   listenPort:
+#   仅支持 http://<host>:<port>（不含路径/查询/TLS，TLS 与路径重写需交由反代完成）
+#   listenPrefix:
+#   非回环监听访问令牌（启用时要求反代注入 Authorization: Bearer 或 X-Webhook-Auth；若同时配置 allowedCidrs，任一满足即放行）
+#   authToken:
+#   非回环监听来源 IP/CIDR 白名单（与 authToken 满足其一即可接入，适合平台回调直连）
+#   allowedCidrs: []
+#   渠道签名/加解密/机器人密钥字典（仅平铺字符串值：<secretRef>、<secretRef>:encryptKey、<secretRef>:signSecret、<adapterKind>:signSecret、<secretRef>:encodingAesKey、<secretRef>:receiveId、<secretRef>:botToken、<bindingId>:botToken、<adapterKind>:botToken、<secretRef>:webhookKey、<bindingId>:webhookKey、<adapterKind>:webhookKey）
+#   secrets: {}
+#   Slack 机器人发送令牌
+#   slackBotToken:
+#   Discord 机器人发送令牌
+#   discordBotToken:
+#   企业微信机器人发送密钥
+#   weComWebhookKey:
+# 快照恢复点
+# @deepseek-ai/dsh-checkpoints:
+#   快照数量上限
+#   maxPoints:
+#   保留天数
+#   keepDays:
+# 多方协作房间
+# @deepseek-ai/dsh-collab:
+#   协作房间与消息的存储目录
+#   collabDir:
+# @deepseek-ai/dsh-csharprepl:
+#   executable: "csharprepl"
+# @deepseek-ai/dsh-csx:
+#   executable: "dotnet-script"
+# 目标模式
+# @deepseek-ai/dsh-goal:
+#   默认最大轮数
+#   defaultMaxGoalRounds:
+#   连续阻塞轮数后停止
+#   blockedAfterConsecutiveRounds:
+# IDE 集成
+# @deepseek-ai/dsh-ide:
+#   编辑器列表
+#   editors: []
+#   进程环境变量识别规则
+#   host_detection: []
+#   安装目录
+#   installation_roots: {}
+#   macOS 应用包目录
+#   bundle_roots: []
+#   Linux .desktop 目录
+#   desktop_roots: []
+#   默认编辑器:auto 或 id
+#   default_editor: "auto"
+#   无匹配编辑器时是否失败
+#   strict_match:
+#   复用窗口:auto | always | never
+#   reuse_window:
+#   打开后聚焦:never | if_running | always
+#   focus:
+#   找不到编辑器时:none | os-default
+#   fallback:
+#   允许打开工作区外文件
+#   allow_outside_workspace:
+#   IDE 历史
+#   history:
+#     启用的历史提供方
+#     providers: []
+#     各提供方存储位置
+#     discovery:
+#       <id>:
+#         用户配置目录
+#         roots: {}
+#         历史存储子目录
+#         store_paths: []
+#         设置文件名
+#         settings_file:
+#     是否读取时间线
+#     timeline:
+#     时间线条目上限
+#     timeline_limit:
+#     时间线窗口秒数
+#     window_seconds:
+#   事件触发规则
+#   triggers: []
+#   远端工作区到本机目录的映射
+#   client_mappings: []
+# 本地任务
+# @deepseek-ai/dsh-jobs-local:
+#   每个所有者最大并发任务数
+#   maxConcurrentJobsPerOwner:
+#   bash 路径
+#   bashPath:
+#   任务超时(毫秒)
+#   timeoutMs:
+#   最大输出字符数
+#   maxOutputChars:
+#   工具描述
+#   description:
+#   等待超时(毫秒)
+#   waitTimeoutMs:
+#   最大等待超时(毫秒)
+#   maxWaitTimeoutMs:
+#   完成结果投递方式
+#   completionDelivery:
+#   最大连续唤醒次数
+#   maxConsecutiveWakes: 3
+# 项目记忆
+# @deepseek-ai/dsh-memory:
+#   存储后端:file | mongo
+#   backend:
+#   记忆文件路径
+#   file:
+#   回合末自动捕获
+#   capture: true
+#   MongoDB 连接
+#   mongo:
+#     MongoDB connection string for the actual deployment.
+#     connectionString:
+#     数据库名
+#     database: "dsh_memory"
+#     集合名
+#     collection: "memory"
+#     加密 key
+#     key:
+# @deepseek-ai/dsh-ptc:
+#   debug_batching: false
+# 会话检索
+# @deepseek-ai/dsh-session-query:
+#   单次检索默认返回的命中条数
+#   defaultLimit: 20
+#   调用方最多可请求的命中条数
+#   maxLimit: 100
+# 技能加载
+# @deepseek-ai/dsh-skill:
+#   技能提供方名称
+#   providerName:
+#   包含默认目录
+#   includeDefaultRoots: true
+#   DSH 目录
+#   dshHome:
+#   agents 目录
+#   agentsHome:
+#   自定义技能目录
+#   customSkillDirs: []
+#   监视目录变化
+#   watch: true
+#   使用轮询监视
+#   watchUsePolling:
+#   稳定性阈值(毫秒)
+#   watchStabilityThresholdMs:
+#   轮询间隔(毫秒)
+#   watchPollIntervalMs:
+#   最大监视项目数
+#   watchMaxProjects:
+#   跟随符号链接
+#   watchFollowSymlinks: true
+#   内置技能目录
+#   bundledSkillDir:
+#   收集缓存上限
+#   collectCacheMaxEntries:
+# @deepseek-ai/dsh-software:
+#   catalogOverlayPaths: []
+#   stepTimeoutSeconds:
+#   retries:
+#   jobs:
+# 子代理
+# @deepseek-ai/dsh-subagent:
+#   子代理提供方
+#   provider:
+#   子代理工具名
+#   toolName:
+#   允许后台运行
+#   enableRunInBackground: true
+#   后台模式
+#   backgroundMode: "one-shot"
+#   子代理模型选项
+#   agentOptions:
+#     提供方
+#     provider:
+#     模型
+#     model:
+#     推理强度
+#     reasoningEffort: {}
+#     最大 token
+#     maxTokens:
+#   子代理人格
+#   persona:
+#   工具过滤
+#   toolFilter:
+#     允许的工具
+#     allow: []
+#     拒绝的工具
+#     deny: []
+#   最大深度
+#   maxDepth: 3
+# 终端工具
+# @deepseek-ai/dsh-terminal:
+#   终端命令
+#   command:
+#   命令参数
+#   args: []
+#   行数
+#   rows:
+#   列数
+#   cols:
+#   回滚行数
+#   scrollbackLines:
+#   回滚字节上限
+#   scrollbackMaxBytes:
+#   单次读取字节上限
+#   maxReadBytes:
+#   轮询间隔(毫秒)
+#   pollIntervalMs:
+#   空闲静默(毫秒)
+#   idleSilenceMs:
+#   交接宽限(毫秒)
+#   handoffGraceMs:
+#   超时(毫秒)
+#   timeoutMs:
+#   释放宽限(毫秒)
+#   disposeGraceMs:
+#   允许后台运行
+#   enableRunInBackground: true
+#   结果字节上限
+#   maxResultBytes:
+# token 计量
+# @deepseek-ai/dsh-token-meter:
+#   模型策略
+#   modelPolicies: []
+#   自动裁剪
+#   auto:
+#   thresholdRatio:
+#   retainRatio:
+#   retainTokens:
+#   保留的尾部"轮数": 数的是当前表面上最后 N 条真实用户消息(UserMessageSource), 不是请求数也不是 turn/start 次数
+#   tailTurns:
+#   summarizationProvider:
+#   summarizationModel:
+#   maxTokens:
+#   compactionRetries:
+#   maxOverflowRetries:
+#   摘要不可用(失败/比原文更大)时改为丢弃旧历史并保留的轮数上限(同样按表面上的用户消息数);
+#   degradedRetainTurns:
+#   触发字符数
+#   thresholdChars:
+#   头部保留字符数
+#   headChars:
+#   尾部保留字符数
+#   tailChars:
+# bash 工具
+# @deepseek-ai/dsh-tool-bash:
+#   工作目录
+#   cwd:
+#   超时(毫秒)
+#   timeoutMs:
+#   最大超时(毫秒)
+#   maxTimeoutMs:
+#   输出字节上限
+#   maxOutputBytes:
+#   落盘字节上限
+#   maxSpillBytes:
+#   输出字符上限
+#   maxOutputChars:
+#   工具描述
+#   description:
+# TOON 编码
+# @deepseek-ai/dsh-toon:
+#   启用 TOON 输出
+#   output: true
+#   使用 TOON 的工具名列表
+#   input: []
+# 网页工具
+# @deepseek-ai/dsh-web:
+#   搜索提供方
+#   searchProvider:
+#   抓取提供方
+#   fetchProvider:
+# 工作流 worker
+# @deepseek-ai/dsh-workflow-worker-thread:
+#   子代理提供方
+#   subagentProvider: "spawn"
+#   最大轮数
+#   maxRounds: 256
+#   交接字符上限
+#   maxHandoffChars:
+#   结果字符上限
+#   maxResultChars:
+#   工具名
+#   toolName: "workflow"
+# <<< generated
+
+# MCP 服务器(默认不挂任何服务器; 需要时按下列形状添加, 空映射是合法配置)
+# mcp:
+#   <名称>:
+#     transport: stdio | streamable-http | sse   # 必填
+#     command: ["<exe>", "<arg>"]                # stdio: 启动命令
+#     args: []                                   # stdio: 额外参数
+#     url: null                                  # streamable-http/sse: 端点
+#     enabled: true                              # 必填
+#
+# LSP 工具(outline/symbol/references/diagnostics 等)也以 MCP server 的形式接入:
+# 监听地址由 `plugins."@deepseek-ai/dsh-lsp"` 的 mcp_host / mcp_port / mcp_enabled 决定(默认 127.0.0.1:7801),
+# 常驻服务器副本上限由同一段的 max_live_workspaces / max_live_sessions 决定(默认各 4),
+# 这里按 URL 登记即可; 工具名形如 mcp_lsp_outline。
+#   lsp:
+#     transport: streamable-http
+#     url: "http://127.0.0.1:7801/mcp"
+#     enabled: false
+
+# 自动压缩选项
+compaction:
+  # 上下文超限时自动压缩
+  auto: true
+  # 压缩时裁剪旧工具结果
+  prune: true
+
+# 日志
+logging:
+  # 最低级别:trace | debug | info | warn | error | off
+  level: info
+  # 内存缓冲条数(供 TUI 与启动失败聚合读取)
+  buffer_size: 1000
+  # 是否同时输出到控制台(TUI 下强制关闭)
+  console: false
+  # 写入 <home>/logs/dsh-YYYYMMDD.log
+  file: true
+  # 单文件上限(MB),超出后切分 .1/.2…
+  file_max_mb: 32
+  # 文件保留天数
+  keep_days: 15
+
+# 持久化根:留空用 $DSH_HOME 或 ~/.dsh;改动后下次启动后台把旧根的数据目录搬到新根
+storage:
+  # root: D:/dsh-data
+  # 各分区目录: root之下的相对路径; 留空用同名默认目录(默认即下列值)
+  # sessions: sessions
+  # logs: logs
+  # cache: cache
+  # checkpoints: checkpoints
+  # attachments: attachments
+  # telemetry: telemetry.jsonl
+  # run: run
+  # dsharp storage paths 可打印解析结果;dsharp storage migrate --from <old> --to <new> 手动搬运
+  tool_results:
+    # 单个工具结果超过该字节数就落盘到 <root>/tool-results,会话里只留头尾与路径
+    max_bytes: 65536
+    # 落盘结果保留天数
+    retain_days: 30
+
+# 安全设置
+safety:
+  # 未匹配规则时是否自动批准。
+  autoApprove: false
+  # 拒绝的工具/命令模式；使用规则 ID 映射，原字符串列表需迁移。
+  # 每条规则可配置 tool(名称或非空列表)、dialect(posix/powershell)、path、intent(read/write/any) 和字符串参数映射 args。
+  # 同一规则的条件须同时满足，规则之间任一命中即匹配；blacklist 和会话 never 优先于白名单及 autoApprove。
+  # path 中 * 不跨目录，** 可跨目录；相对路径基于调用工作目录，符号链接按真实目标匹配。
+  # 文件目标统一使用 path，不接受 args.path 或 args.file_path。
+  # 示例：deny-delete: { dialect: posix, args: { command: "rm -rf /*" } }
+  # 示例：protect-secrets: { path: "**/.env", intent: read }
+  blacklist: {}
+  # 自动批准的工具/命令模式；与 blacklist 语义相同，blacklist 优先
+  # 活动 settings.yaml 的修改包含真实脱敏 diff、审批结果与提交审计
+  # 示例：source-read: { tool: [read, glob, grep], path: "src/**", intent: read }
+  whitelist: {}
+  # 脚本规则独立使用 scripts.permissions 的 autoApprove/blacklist/whitelist，仅用于 run_csx 和 run_csharp_repl，不用于 run_code。
+  # 规则匹配不等同于 OS 隔离；脚本内部文件访问受启用沙箱后的 read/write 权限约束，不逐次匹配 path。
