@@ -831,7 +831,7 @@ public sealed partial class DatabaseSessionPersistence : ISessionPersistence, ID
                         meta?.ToolHistory,
                         meta?.ToolHistoryLastSeq,
                         meta?.OffloadedImages,
-                        OffloadTracked: meta?.OffloadTracked ?? false);
+                        OffloadTracked: SurfaceFoldCodec.ResolveOffloadTracked(meta));
                 }
                 catch (FormatException)
                 {

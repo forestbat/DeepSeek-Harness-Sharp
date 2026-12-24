@@ -420,7 +420,7 @@ public sealed record SurfaceFoldMeta(
     ToolHistory? ToolHistory = null,
     long? ToolHistoryLastSeq = null,
     IReadOnlyList<ImageOffloadTarget>? OffloadedImages = null,
-    bool OffloadTracked = false);
+    bool? OffloadTracked = null);
 
 public static class SessionPersistenceMetadata
 {

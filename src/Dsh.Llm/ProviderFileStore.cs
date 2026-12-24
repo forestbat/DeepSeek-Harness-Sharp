@@ -71,6 +71,7 @@ public sealed class ProviderFileStore
         public Task<ProviderUploadRecord>? Task;
         public TaskCompletionSource<ProviderUploadRecord>? CandidateReady;
         public TaskCompletionSource<ProviderUploadRecord>? CommitReady;
+        public bool CommitAbandoned;
 
         public void TryDisposeCancellationLocked()
         {
@@ -148,12 +149,12 @@ public sealed class ProviderFileStore
         if (cached is not null)
             return cached;
 
-        ThrowIfBackedOff(scope, requestBackoff);
-
         var inflightKey = $"{scope}\0{variantId}";
         var existingInflight = TryAcquireExistingInflight(inflightKey, policy);
         if (existingInflight is not null)
             return await WaitForSharedAsync(existingInflight, policy, cancellationToken).ConfigureAwait(false);
+
+        ThrowIfBackedOff(scope, requestBackoff);
 
         var shared = AcquireSharedUpload(
             inflightKey, attachment, normalizedAttachmentId, variantId, resolveBytes, connection, policy, scope, startedAt, deferCommit: false);
@@ -174,11 +175,10 @@ public sealed class ProviderFileStore
         ProviderFileConnection connection,
         ProviderFilePolicy policy,
         FileRequestBackoff requestBackoff,
-        CancellationToken signal,
-        Action? onActivity)
+        CancellationToken signal)
     {
         var ids = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
-        var pendingLock = new SemaphoreSlim(1, 1);
+        using var pendingLock = new SemaphoreSlim(1, 1);
         var staged = new List<(string AttachmentId, string InflightKey, ProviderUploadRecord Candidate, SharedUpload Shared, TaskCompletionSource<ProviderUploadRecord> CommitTcs)>();
 
         async Task FlushCommitsAsync(bool onlyIfChunkFull)
@@ -247,7 +247,6 @@ public sealed class ProviderFileStore
                 try
                 {
                     signal.ThrowIfCancellationRequested();
-                    ThrowIfBackedOff(scope, requestBackoff);
 
                     var inflightKey = $"{scope}\0{variantId}";
                     var existing = TryAcquireExistingInflight(inflightKey, policy);
@@ -255,9 +254,10 @@ public sealed class ProviderFileStore
                     {
                         var record = await WaitForSharedAsync(existing, policy, batchCts.Token).ConfigureAwait(false);
                         ids[attachment.AttachmentId] = record.FileId;
-                        onActivity?.Invoke();
                         continue;
                     }
+
+                    ThrowIfBackedOff(scope, requestBackoff);
 
                     var normalizedAttachmentId = ProviderUploadIndex.NormalizeAttachmentDigest(attachment.AttachmentId);
                     var shared = AcquireSharedUpload(
@@ -275,26 +275,32 @@ public sealed class ProviderFileStore
                     {
                         var record = await WaitForSharedAsync(shared, policy, batchCts.Token).ConfigureAwait(false);
                         ids[attachment.AttachmentId] = record.FileId;
-                        onActivity?.Invoke();
                         continue;
                     }
 
-                    var candidate = await WaitForCandidateAsync(shared, candidateReady.Task, policy, batchCts.Token).ConfigureAwait(false);
                     var commitTcs = shared.CommitReady!;
                     var shouldFlushChunk = false;
-                    await pendingLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                     try
                     {
-                        staged.Add((attachment.AttachmentId, inflightKey, candidate, shared, commitTcs));
-                        shouldFlushChunk = staged.Count >= BatchCommitChunkSize;
+                        var candidate = await WaitForCandidateAsync(shared, candidateReady.Task, policy, batchCts.Token).ConfigureAwait(false);
+                        await pendingLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                        try
+                        {
+                            staged.Add((attachment.AttachmentId, inflightKey, candidate, shared, commitTcs));
+                            shouldFlushChunk = staged.Count >= BatchCommitChunkSize;
+                        }
+                        finally
+                        {
+                            pendingLock.Release();
+                        }
                     }
-                    finally
+                    catch
                     {
-                        pendingLock.Release();
+                        await AbandonDeferredCandidateAsync(inflightKey, shared, candidateReady.Task, commitTcs, connection, policy).ConfigureAwait(false);
+                        throw;
                     }
                     if (shouldFlushChunk)
                         await FlushCommitsAsync(onlyIfChunkFull: true).ConfigureAwait(false);
-                    onActivity?.Invoke();
                 }
                 catch (OperationCanceledException) when (signal.IsCancellationRequested)
                 {
@@ -621,7 +627,26 @@ public sealed class ProviderFileStore
             using var client = CreateClient(connection, policy);
             var candidate = await UploadWithRetriesAsync(client, attachment, normalizedAttachmentId, variantId, bytes, connection, policy, scope, retryUntilMs, token)
                 .ConfigureAwait(false);
-            candidateTcs.TrySetResult(candidate);
+            bool abandoned;
+            bool hasWaiters;
+            lock (shared.Gate)
+            {
+                abandoned = shared.CommitAbandoned;
+                hasWaiters = shared.Waiters > 0;
+            }
+            if (!abandoned)
+            {
+                candidateTcs.TrySetResult(candidate);
+                return;
+            }
+            if (hasWaiters)
+            {
+                await CommitAbandonedCandidateForWaitersAsync(inflightKey, shared, candidate, commitTcs, client, policy).ConfigureAwait(false);
+                return;
+            }
+            await DeleteQuietlyAsync(client, candidate.FileId, policy).ConfigureAwait(false);
+            commitTcs.TrySetCanceled();
+            SettleShared(inflightKey, shared);
         }
         catch (OperationCanceledException)
         {
@@ -635,6 +660,63 @@ public sealed class ProviderFileStore
         {
             candidateTcs.TrySetException(error);
             commitTcs.TrySetException(error);
+            SettleShared(inflightKey, shared);
+        }
+    }
+
+    private async Task AbandonDeferredCandidateAsync(
+        string inflightKey,
+        SharedUpload shared,
+        Task<ProviderUploadRecord> candidateTask,
+        TaskCompletionSource<ProviderUploadRecord> commitTcs,
+        ProviderFileConnection connection,
+        ProviderFilePolicy policy)
+    {
+        ProviderUploadRecord? candidate = null;
+        bool hasWaiters;
+        lock (shared.Gate)
+        {
+            shared.CommitAbandoned = true;
+            hasWaiters = shared.Waiters > 0;
+            if (candidateTask.IsCompletedSuccessfully)
+                candidate = candidateTask.Result;
+        }
+        if (candidate is null)
+            return;
+        using var client = CreateClient(connection, policy);
+        if (hasWaiters)
+        {
+            await CommitAbandonedCandidateForWaitersAsync(inflightKey, shared, candidate, commitTcs, client, policy).ConfigureAwait(false);
+            return;
+        }
+        await DeleteQuietlyAsync(client, candidate.FileId, policy).ConfigureAwait(false);
+        commitTcs.TrySetCanceled();
+        SettleShared(inflightKey, shared);
+    }
+
+    private async Task CommitAbandonedCandidateForWaitersAsync(
+        string inflightKey,
+        SharedUpload shared,
+        ProviderUploadRecord candidate,
+        TaskCompletionSource<ProviderUploadRecord> commitTcs,
+        ProviderFilesClient client,
+        ProviderFilePolicy policy)
+    {
+        try
+        {
+            var commit = await _index.CommitAsync(candidate, _nowMs(), policy.RefreshMarginSeconds * 1_000L, CancellationToken.None)
+                .ConfigureAwait(false);
+            if (!commit.Accepted)
+                await DeleteQuietlyAsync(client, candidate.FileId, policy).ConfigureAwait(false);
+            commitTcs.TrySetResult(commit.Record);
+        }
+        catch (Exception error)
+        {
+            await DeleteQuietlyAsync(client, candidate.FileId, policy).ConfigureAwait(false);
+            commitTcs.TrySetException(error);
+        }
+        finally
+        {
             SettleShared(inflightKey, shared);
         }
     }
@@ -851,19 +933,24 @@ public sealed partial class ProviderRequestFiles(
     ProviderFileStore store,
     ProviderFileConnection connection,
     ProviderFilePolicy policy,
-    CancellationToken signal,
-    Action? onActivity = null)
+    CancellationToken signal)
 {
     private sealed record UsedRequestFile(ImageAttachmentRef Attachment, string FileId, ImageWireLocation Location);
 
-    private const int MaxStaleRetryRounds = 16;
+    private const int MaxStaleRetryRounds = 8;
 
     private readonly List<UsedRequestFile> _used = [];
     private readonly FileRequestBackoff _backoff = new();
+    private readonly HashSet<string> _cachedAttachmentIds = new(StringComparer.Ordinal);
     private readonly HashSet<string> _invalidatedVariants = new(StringComparer.Ordinal);
     private int _staleRetryRounds;
+    private bool _usedUnstructuredStaleFallback;
 
-    public void BeginAttempt() => _used.Clear();
+    public void BeginAttempt()
+    {
+        _used.Clear();
+        _cachedAttachmentIds.Clear();
+    }
 
     public async Task<Dictionary<string, string>> ResolveAllAsync(
         IReadOnlyList<ImageAttachmentRef> refs,
@@ -896,7 +983,10 @@ public sealed partial class ProviderRequestFiles(
         foreach (var item in unique)
         {
             if (hits.TryGetValue(item.VariantId, out var cached))
+            {
                 ids[item.Attachment.AttachmentId] = cached.FileId;
+                _cachedAttachmentIds.Add(item.Attachment.AttachmentId);
+            }
             else
                 misses.Add(item);
         }
@@ -910,8 +1000,7 @@ public sealed partial class ProviderRequestFiles(
             connection,
             policy,
             _backoff,
-            signal,
-            onActivity).ConfigureAwait(false);
+            signal).ConfigureAwait(false);
         foreach (var (attachmentId, fileId) in uploaded)
             ids[attachmentId] = fileId;
         return ids;
@@ -930,8 +1019,10 @@ public sealed partial class ProviderRequestFiles(
 
         var staleByDetail = IsStaleFileIdError(providerDetail);
         var emptyOrUnstructuredFallback = !staleByDetail
+            && !_usedUnstructuredStaleFallback
+            && (_cachedAttachmentIds.Count > 0 || _staleRetryRounds > 0)
             && string.IsNullOrWhiteSpace(providerDetail)
-            && status is 400 or 404 or 410;
+            && status is 404 or 410;
         if (!staleByDetail && !emptyOrUnstructuredFallback)
             return false;
 
@@ -944,8 +1035,18 @@ public sealed partial class ProviderRequestFiles(
         if (unique.Count == 0)
             return false;
 
-        var exact = staleByDetail ? unique.Where(entry => DetailNamesFileId(providerDetail, entry.Item.FileId)).ToList() : [];
-        var candidates = exact.Count > 0 ? exact : unique;
+        List<(UsedRequestFile Item, string Key)> candidates;
+        if (staleByDetail)
+        {
+            var exact = unique.Where(entry => DetailNamesFileId(providerDetail, entry.Item.FileId)).ToList();
+            candidates = exact.Count > 0 ? exact : unique;
+        }
+        else
+        {
+            var cached = unique.Where(entry => _cachedAttachmentIds.Contains(entry.Item.Attachment.AttachmentId)).ToList();
+            candidates = cached.Count > 0 ? cached : unique;
+            _usedUnstructuredStaleFallback = true;
+        }
         _staleRetryRounds += 1;
         foreach (var entry in candidates)
             _invalidatedVariants.Add(entry.Key);

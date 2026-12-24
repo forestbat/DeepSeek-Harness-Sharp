@@ -269,7 +269,6 @@ public sealed class ProviderFilesClient : IDisposable
             var errorHeaders = response.Headers;
             var status = (int)response.StatusCode;
             var detail = string.IsNullOrEmpty(parsed.Detail) ? rawBody.Trim() : parsed.Detail;
-            response.Dispose();
             throw new ProviderFilesException(parsed.Message ?? $"Files API error (HTTP {status})", status, detail, errorHeaders);
         }
         catch

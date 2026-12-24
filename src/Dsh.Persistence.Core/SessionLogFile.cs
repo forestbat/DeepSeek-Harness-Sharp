@@ -332,7 +332,7 @@ public static class SessionLogFile
                 meta?.ToolHistory,
                 meta?.ToolHistoryLastSeq,
                 meta?.OffloadedImages,
-                OffloadTracked: meta?.OffloadTracked ?? false);
+                OffloadTracked: SurfaceFoldCodec.ResolveOffloadTracked(meta));
         }
         catch (Exception error) when (error is IOException or FormatException or UnauthorizedAccessException)
         {

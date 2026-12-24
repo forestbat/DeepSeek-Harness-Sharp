@@ -8,7 +8,7 @@ public interface IAttachmentStore
     /** 任意二进制按内容寻址落盘(不做图片校验), 返回 id 与本地文件路径。 */
     StoredAttachment PutBytes(byte[] bytes);
 
-    bool Exists(string attachmentId) => TryResolveReadPath(attachmentId) is not null || TryRead(attachmentId, out _);
+    bool Exists(string attachmentId) => TryResolveReadPath(attachmentId) is { Length: > 0 } path && File.Exists(path);
 
     bool TryRead(string attachmentId, out byte[] bytes);
 
@@ -90,7 +90,7 @@ public static class AttachmentResolution
         }
     }
 
-    public static ReadOnlyMemory<byte> Resolve(GenerateOptions options, ImageAttachmentRef attachment)
+    public static ReadOnlyMemory<byte> Resolve(GenerateOptions options, ImageAttachmentRef attachment, bool cacheResolved = true)
     {
         var id = attachment.AttachmentId;
         if (options.Attachments is { } map && map.TryGetValue(id, out var direct))
@@ -99,7 +99,8 @@ public static class AttachmentResolution
             return cached;
         if (options.AttachmentStore is { } store && store.TryRead(id, out var stored))
         {
-            options.ResolvedAttachmentCache?.TryAdd(id, stored);
+            if (cacheResolved)
+                options.ResolvedAttachmentCache?.TryAdd(id, stored);
             return stored;
         }
         throw new LlmException(new LlmFailure(
@@ -155,37 +156,6 @@ public static class MissingImages
     {
         missing.Add(image.Attachment.AttachmentId);
         return new TextBlock(OmittedText(image.Attachment));
-    }
-}
-
-/** 从消息里收集 ImageBlock 引用的字节, 供请求期注入 GenerateOptions.Attachments。 */
-public static class AttachmentHydration
-{
-    public static IReadOnlyDictionary<string, byte[]>? Collect(IReadOnlyList<Message> messages, IAttachmentStore? store)
-    {
-        if (store is null)
-            return null;
-        Dictionary<string, byte[]>? map = null;
-        foreach (var message in messages)
-            CollectBlocks(message.Content, store, ref map);
-        return map;
-    }
-
-    private static void CollectBlocks(IReadOnlyList<ContentBlock> blocks, IAttachmentStore store, ref Dictionary<string, byte[]>? map)
-    {
-        foreach (var block in blocks)
-        {
-            switch (block)
-            {
-                case ImageBlock { Offloaded: false } image when (map is null || !map.ContainsKey(image.Attachment.AttachmentId))
-                    && store.TryRead(image.Attachment.AttachmentId, out var bytes):
-                    (map ??= [])[image.Attachment.AttachmentId] = bytes;
-                    break;
-                case ToolResultBlock result:
-                    CollectBlocks(result.Content, store, ref map);
-                    break;
-            }
-        }
     }
 }
 

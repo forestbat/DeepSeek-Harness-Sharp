@@ -451,7 +451,8 @@ public static class Surface
      * (见 AssertProvenance)。这样别的读者折到同一条事件时会算出同一个结果, 而不是各信各的意图。
      * 表面上没有东西可收时不留 surfaceOp: 这条回退只记录"意图"。
      */
-    private static Plan? PlanRevert(FoldState state, SessionEvent sessionEvent, SessionRevertPayload revert, SurfaceOp? surfaceOp)
+    private static Plan? PlanRevert(FoldState state, SessionEvent sessionEvent, SessionRevertPayload revert, SurfaceOp? surfaceOp,
+        bool allowEmptyOffloadRevert = false)
     {
         var firstIdx = -1;
         for (var index = 0; index < state.Nodes.Count; index += 1)
@@ -465,7 +466,7 @@ public static class Surface
         {
             if (surfaceOp is not null)
                 throw new InvalidOperationException($"session/revert at seq {sessionEvent.Seq} carries a surfaceOp but there is nothing at or after seq {revert.TargetSeq} to drop");
-            return state.OffloadedImages.Count == 0
+            return !allowEmptyOffloadRevert && state.OffloadedImages.Count == 0
                 ? null
                 : new Plan.Revert(sessionEvent.Seq, revert.TargetSeq, 0, -1, -1, -1, []);
         }
@@ -588,6 +589,13 @@ public static class Surface
      */
     public sealed class Manager
     {
+        private enum DeferredOffloadOpKind
+        {
+            ImageOffload,
+            ReplaceShadow,
+            Revert,
+        }
+
         private readonly Func<IReadOnlyList<SessionEvent>> _logProvider;
         /** 常驻窗口之外的事件按需取(窗口化会话); null 表示"全部在内存里"。 */
         private readonly Func<long, SessionEvent?>? _outsideWindow;
@@ -595,6 +603,7 @@ public static class Surface
         private readonly long _residentFrom;
         private readonly FoldState _state;
         private readonly List<SurfaceFoldReplacement> _replacements = [];
+        private readonly List<(DeferredOffloadOpKind Kind, SessionEvent Event, IReadOnlyList<long>? ShadowedSeqs)> _deferredTailOffloadOps = [];
         private long _lastProcessedSeq;
         private readonly long _adoptedTotalEvents;
         private long _offloadSyncCursor;
@@ -899,6 +908,13 @@ public static class Surface
             var limit = Math.Min(_adoptedTotalEvents, TailSeq(log) + 1);
             var accessor = Accessor(log);
             var nodeSet = _state.Nodes.ToHashSet();
+            foreach (var op in _deferredTailOffloadOps)
+            {
+                if (op.ShadowedSeqs is null)
+                    continue;
+                foreach (var seq in op.ShadowedSeqs)
+                    nodeSet.Add(seq);
+            }
             var changed = false;
             for (var seq = _offloadSyncCursor; seq < limit; seq++)
             {
@@ -910,11 +926,21 @@ public static class Surface
                 catch (SessionEventUnavailableException)
                 {
                     _offloadSyncCursor = seq;
+                    if (changed)
+                    {
+                        _state.ReplaceGeneration += 1;
+                        PublishOffloadedSnapshotLocked();
+                    }
                     return;
                 }
                 if (sessionEvent is null)
                 {
                     _offloadSyncCursor = seq;
+                    if (changed)
+                    {
+                        _state.ReplaceGeneration += 1;
+                        PublishOffloadedSnapshotLocked();
+                    }
                     return;
                 }
                 if (sessionEvent.Type == SessionEventTypes.ImageOffload && sessionEvent.Data is ImageOffloadPayload offload)
@@ -938,10 +964,57 @@ public static class Surface
                 }
                 _offloadSyncCursor = seq + 1;
             }
+            if (ReplayDeferredTailOffloadOpsLocked())
+                changed = true;
             if (changed)
                 _state.ReplaceGeneration += 1;
             PublishOffloadedSnapshotLocked();
             Volatile.Write(ref _offloadSynced, true);
+        }
+
+        private bool ReplayDeferredTailOffloadOpsLocked()
+        {
+            if (_deferredTailOffloadOps.Count == 0)
+                return false;
+            var changed = false;
+            foreach (var (kind, sessionEvent, shadowedSeqs) in _deferredTailOffloadOps)
+            {
+                switch (kind)
+                {
+                    case DeferredOffloadOpKind.ImageOffload when sessionEvent.Data is ImageOffloadPayload offload:
+                        foreach (var target in offload.Targets)
+                        {
+                            var sanitized = SanitizeFoldOffloadIndexes(target.ImageIndexes);
+                            if (sanitized.Count > 0)
+                            {
+                                RecordOffloadedIndexes(_state, target.Seq, sessionEvent.Seq, sanitized);
+                                changed = true;
+                            }
+                        }
+                        break;
+                    case DeferredOffloadOpKind.ReplaceShadow when shadowedSeqs is not null:
+                        foreach (var seq in shadowedSeqs)
+                        {
+                            if (_state.OffloadedImages.Remove(seq))
+                                changed = true;
+                        }
+                        break;
+                    case DeferredOffloadOpKind.Revert when sessionEvent.Data is SessionRevertPayload revert:
+                        if (shadowedSeqs is not null)
+                        {
+                            foreach (var seq in shadowedSeqs)
+                            {
+                                if (_state.OffloadedImages.Remove(seq))
+                                    changed = true;
+                            }
+                        }
+                        if (RemoveRevertedOffloads(_state, revert.TargetSeq, sessionEvent.Seq))
+                            changed = true;
+                        break;
+                }
+            }
+            _deferredTailOffloadOps.Clear();
+            return changed;
         }
 
         /**
@@ -986,6 +1059,7 @@ public static class Surface
                 _state.OffloadedImages.Clear();
                 _state.Damage.Clear();
                 _replacements.Clear();
+                _deferredTailOffloadOps.Clear();
                 _pendingPlan = null;
                 for (var seq = from; seq < to; seq += 1)
                 {
@@ -1007,21 +1081,49 @@ public static class Surface
         {
             var tailSeq = TailSeq(log);
             var eventAt = Accessor(log);
+            var offloadSynced = Volatile.Read(ref _offloadSynced);
             for (var seq = _lastProcessedSeq + 1; seq <= tailSeq; seq++)
             {
                 // 缺页的那一条折不出来, 但序号照旧往前走: 否则每次都从它重试, 尾窗永远折不到。
                 if (eventAt(seq) is { } sessionEvent)
                 {
                     var pending = _pendingPlan;
-                    var replacement = pending is { } plan && ReferenceEquals(plan.Event, sessionEvent) && plan.ExpectedSeq == seq
-                        ? ApplyPlan(_state, plan.Plan)
-                        : ApplyPlan(_state, PlanSurfaceEvent(_state, sessionEvent, seq, eventAt));
-                    if (replacement is not null)
-                        _replacements.Add(replacement);
+                    if (!offloadSynced && sessionEvent.Type == SessionEventTypes.ImageOffload)
+                    {
+                        _ = pending is { } p && ReferenceEquals(p.Event, sessionEvent) && p.ExpectedSeq == seq
+                            ? p.Plan
+                            : PlanSurfaceEvent(_state, sessionEvent, seq, eventAt);
+                        _deferredTailOffloadOps.Add((DeferredOffloadOpKind.ImageOffload, sessionEvent, null));
+                    }
+                    else if (!offloadSynced && sessionEvent.Type == SessionEventTypes.SessionRevert && sessionEvent.Data is SessionRevertPayload revertPayload)
+                    {
+                        var nodePlan = PlanRevert(_state, sessionEvent, revertPayload, sessionEvent.SurfaceOp, allowEmptyOffloadRevert: true);
+                        var shadowed = nodePlan is Plan.Revert rev ? rev.ShadowedSeqs : [];
+                        if (nodePlan is Plan.Revert { StartIdx: >= 0 } revNodes)
+                        {
+                            _state.Nodes.RemoveRange(revNodes.StartIdx, revNodes.EndIdx - revNodes.StartIdx + 1);
+                            _state.ReplaceGeneration += 1;
+                            _replacements.Add(new SurfaceFoldReplacement(revNodes.Seq, revNodes.Start, revNodes.End, revNodes.ShadowedSeqs));
+                        }
+                        _deferredTailOffloadOps.Add((DeferredOffloadOpKind.Revert, sessionEvent, shadowed));
+                    }
+                    else
+                    {
+                        var plan = pending is { } cached && ReferenceEquals(cached.Event, sessionEvent) && cached.ExpectedSeq == seq
+                            ? cached.Plan
+                            : PlanSurfaceEvent(_state, sessionEvent, seq, eventAt);
+                        var replacement = ApplyPlan(_state, plan);
+                        if (replacement is not null)
+                        {
+                            _replacements.Add(replacement);
+                            if (!offloadSynced && plan is Plan.Replace replacePlan && replacePlan.ShadowedSeqs.Count > 0)
+                                _deferredTailOffloadOps.Add((DeferredOffloadOpKind.ReplaceShadow, sessionEvent, replacePlan.ShadowedSeqs));
+                        }
+                        if (replacement is not null || (offloadSynced && sessionEvent.Type is SessionEventTypes.ImageOffload or SessionEventTypes.SessionRevert))
+                            PublishOffloadedSnapshotLocked();
+                    }
                     if (pending is not null && pending.Value.ExpectedSeq <= seq)
                         _pendingPlan = null;
-                    if (replacement is not null || sessionEvent.Type is SessionEventTypes.ImageOffload or SessionEventTypes.SessionRevert)
-                        PublishOffloadedSnapshotLocked();
                 }
                 Volatile.Write(ref _lastProcessedSeq, seq);
             }

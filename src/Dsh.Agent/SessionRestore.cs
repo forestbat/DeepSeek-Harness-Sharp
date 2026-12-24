@@ -83,7 +83,15 @@ public static class SessionRestore
         const int maxPages = 16;
         await Task.Yield();
         if (!offloadTracked)
-            session.SurfaceManager.OffloadedIndexesFor(0);
+        {
+            try
+            {
+                session.SurfaceManager.OffloadedIndexesFor(0);
+            }
+            catch (Exception error) when (error is IOException or FormatException or InvalidOperationException or SessionEventUnavailableException)
+            {
+            }
+        }
         ISessionHandle handle;
         try
         {

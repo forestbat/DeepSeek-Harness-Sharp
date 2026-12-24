@@ -74,6 +74,9 @@ internal static class SurfaceFoldCodec
         return JsonSerializer.SerializeToUtf8Bytes(meta, DshCoreJsonContext.Default.SurfaceFoldMeta);
     }
 
+    public static bool ResolveOffloadTracked(SurfaceFoldMeta? meta)
+        => meta?.OffloadTracked ?? meta?.OffloadedImages is not { Count: > 0 };
+
     public static SurfaceFoldMeta? DecodeMeta(ReadOnlySpan<byte> payload)
     {
         try

@@ -87,23 +87,32 @@ public sealed class AttachmentTests : IDisposable
     }
 
     [Fact]
-    public void Hydration_CollectsImageBytesFromMessages()
+    public void DeepSeek_ResolvesLazyAttachmentStore_ThroughRequestPath()
     {
-        var reference = _store.Put(PngBytes(), "image/png", 1, 1);
-        Message[] messages =
-        [
-            new()
-            {
-                Id = MessageFactory.NewId(),
-                Role = MessageRole.User,
-                Content = [new ImageBlock(reference)],
-            },
-        ];
+        var bytes = PngBytes();
+        var reference = _store.Put(bytes, "image/png", 1, 1);
+        var options = new GenerateOptions
+        {
+            Provider = "deepseek-official",
+            Model = "deepseek-v4-flash",
+            Messages =
+            [
+                new Message
+                {
+                    Id = MessageFactory.NewId(),
+                    Role = MessageRole.User,
+                    Content = [new ImageBlock(reference)],
+                },
+            ],
+            AttachmentStore = _store,
+        };
 
-        var attachments = AttachmentHydration.Collect(messages, _store);
+        var wire = WireSerialize.SerializeMessages(options);
+        var node = JsonNode.Parse(JsonSerializer.Serialize(wire[0], DeepSeekWireJsonContext.Default.WireMessage))!;
+        var content = node["content"]!.AsArray();
 
-        Assert.NotNull(attachments);
-        Assert.True(attachments!.ContainsKey(reference.AttachmentId));
+        Assert.Equal("image", content[0]!["type"]!.GetValue<string>());
+        Assert.Equal(Convert.ToBase64String(bytes), content[0]!["source"]!["data"]!.GetValue<string>());
     }
 
     [Fact]

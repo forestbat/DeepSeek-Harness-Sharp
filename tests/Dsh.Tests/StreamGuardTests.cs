@@ -111,6 +111,26 @@ public class StreamGuardTests
         Assert.True(elapsed < TimeSpan.FromSeconds(5), $"watchdog took too long: {elapsed}");
     }
 
+    /** 用户主动取消时, 即使上游忽略取消且定时器正被 SuspendCurrent 暂停, 也必须立即结束且不能报错为 Timeout。 */
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Watchdog_UserCancel_ExitsPromptly_WithoutTimeout_WhenUpstreamIgnoresCancellation(bool suspendTimers)
+    {
+        using var userCts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        using var watchdog = new StreamWatchdog(new LlmStreamLimits(60_000, 120_000), userCts.Token);
+        var chunks = new List<StreamChunk>();
+        userCts.CancelAfter(30);
+
+        var started = Stopwatch.GetTimestamp();
+        await foreach (var chunk in watchdog.Guard(Stubborn(suspendTimers)))
+            chunks.Add(chunk);
+        var elapsed = Stopwatch.GetElapsedTime(started);
+
+        Assert.Empty(chunks);
+        Assert.True(elapsed < TimeSpan.FromSeconds(5), $"user cancel took too long: {elapsed}");
+    }
+
     private static async Task<List<StreamChunk>> CollectAutoMapperAsync(string payload)
     {
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(payload));
@@ -148,8 +168,9 @@ public class StreamGuardTests
     }
 
     /** 顽固上游: 不接收取消令牌, 永不返回, 模拟"无视取消的适配器"。 */
-    private static async IAsyncEnumerable<StreamChunk> Stubborn()
+    private static async IAsyncEnumerable<StreamChunk> Stubborn(bool suspendTimers = false)
     {
+        using var suspended = suspendTimers ? StreamWatchdog.SuspendCurrent() : null;
         await Task.Delay(Timeout.InfiniteTimeSpan);
         yield break;
     }

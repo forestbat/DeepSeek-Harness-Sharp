@@ -337,7 +337,7 @@ public sealed class DeepSeekAdapter : LlmAdapter
                 {
                     fileIds = await requestFiles.ResolveAllAsync(
                         preparedImages.RetainedRefs,
-                        attachment => AttachmentResolution.Resolve(effectiveOptions, attachment))
+                        attachment => AttachmentResolution.Resolve(effectiveOptions, attachment, cacheResolved: false))
                         .ConfigureAwait(false);
                 }
                 catch (FileResolutionException error)
@@ -414,9 +414,9 @@ public sealed class DeepSeekAdapter : LlmAdapter
             {
                 if (!response.IsSuccessStatusCode)
                 {
-                    var rawResponse = await ReadErrorBodyAsync(response.Content, requestToken).ConfigureAwait(false);
+                    var (rawResponse, bodyReadFailed) = await ReadErrorBodyAsync(response.Content, requestToken).ConfigureAwait(false);
                     var (failure, detail) = BuildHttpFailure(response, rawResponse, credential);
-                    if (await requestFiles.TryPrepareStaleRetryAsync((int)response.StatusCode, detail, requestToken).ConfigureAwait(false))
+                    if (!bodyReadFailed && await requestFiles.TryPrepareStaleRetryAsync((int)response.StatusCode, detail, requestToken).ConfigureAwait(false))
                         continue;
 
                     var message = requestFiles.FormatImageErrorMessage((int)response.StatusCode, failure.Message, detail);
@@ -572,11 +572,11 @@ public sealed class DeepSeekAdapter : LlmAdapter
         return (failure, detail);
     }
 
-    private static async Task<string> ReadErrorBodyAsync(HttpContent content, CancellationToken cancellationToken)
+    private static async Task<(string Body, bool BodyReadFailed)> ReadErrorBodyAsync(HttpContent content, CancellationToken cancellationToken)
     {
         try
         {
-            return await content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            return (await content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false), false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -584,7 +584,7 @@ public sealed class DeepSeekAdapter : LlmAdapter
         }
         catch (Exception error) when (error is IOException or HttpRequestException)
         {
-            return "";
+            return ("", true);
         }
     }
 

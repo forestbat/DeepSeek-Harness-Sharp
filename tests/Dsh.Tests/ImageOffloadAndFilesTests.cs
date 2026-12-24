@@ -1106,6 +1106,44 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         var finish = Assert.IsType<StreamChunk.Finish>(Assert.Single(offloadChunks));
         Assert.Equal(LlmFailureCodes.ImageOffloadRequired, Assert.IsType<FinishReason.Error>(finish.Reason).Failure.Code);
         Assert.Equal(0, counting.ReadCount);
+
+        // 4. Files API upload miss reads bytes once without retaining them in ResolvedAttachmentCache.
+        counting.ResetCounts();
+        var uploadMissHandler = new StubHttpHandler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/files", StringComparison.Ordinal))
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"id":"file_miss_att2","type":"file","mime_type":"image/png","size_bytes":48,"created_at":"2026-01-01T00:00:00Z","filename":"dsh-lazy2.png"}""", Encoding.UTF8, "application/json"),
+                });
+            }
+            return Task.FromResult(AttachmentTests.OkSseResponse());
+        });
+        var missAdapter = CreateTestAdapter(uploadMissHandler, fileStore: new ProviderFileStore(ProviderUploadIndex.CreateInMemory()));
+        using var missReg = llm.RegisterAdapter(["dp_miss"], missAdapter);
+        var missOptions = new GenerateOptions
+        {
+            Provider = "dp_miss",
+            Model = "vision",
+            Messages = [MessageFactory.CreateUserMessage([new ImageBlock(att2)])],
+            Cancellation = ct,
+        }.WithAttachmentStore(counting);
+        await foreach (var _ in llm.Stream(missOptions).WithCancellation(ct)) { }
+        Assert.Equal(1, counting.ReadCount);
+        // If Files API upload miss had populated ResolvedAttachmentCache, subsequent inline serialization on missOptions would hit cache instead of reading once.
+        _ = WireSerialize.SerializeMessages(missOptions);
+        Assert.Equal(2, counting.ReadCount);
+        // Subsequent inline call on missOptions hits cache populated by the inline serialization pass cleanly.
+        _ = WireSerialize.SerializeMessages(missOptions);
+        Assert.Equal(2, counting.ReadCount);
+
+        // 5. Custom IAttachmentStore using default IAttachmentStore.Exists checks existence via TryResolveReadPath without calling TryRead.
+        var pathOnlyStore = new PathOnlyAttachmentStore(inner);
+        var missingRef = FakeImageRef("9", 48, 10, 10, "missing.png");
+        Assert.True(AttachmentResolution.IsAvailable(new GenerateOptions { Provider = "deepseek", Model = "vision", Messages = [], AttachmentStore = pathOnlyStore }, att1.AttachmentId));
+        Assert.False(AttachmentResolution.IsAvailable(new GenerateOptions { Provider = "deepseek", Model = "vision", Messages = [], AttachmentStore = pathOnlyStore }, missingRef.AttachmentId));
+        Assert.Equal(0, pathOnlyStore.ReadCount);
     }
 
     [Fact]
@@ -1172,11 +1210,9 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
     }
 
     [Fact]
-    public async Task TokenMeter_And_ToolResultPruner_MaintainOffloadAndRevertTokens()
+    public void TokenMeter_And_ToolResultPruner_MaintainOffloadAndRevertTokens()
     {
-        var ct = TestContext.Current.CancellationToken;
         var ctx = new Context();
-        var sessions = new SessionStore(ctx);
         using var meter = new TokenMeter(ctx);
         var pruner = new ToolResultPruner(ctx, new ToolResultPruneConfig { ThresholdChars = 80, HeadChars = 20, TailChars = 10 });
 
@@ -1230,8 +1266,6 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         Assert.NotEqual(prunedOffloaded.SurfaceTokens, prunedRestored.SurfaceTokens);
         using (var freshRestoredMeter = new TokenMeter(new Context()))
             Assert.Equal(freshRestoredMeter.Measure(session).SurfaceTokens, prunedRestored.SurfaceTokens);
-        await Task.CompletedTask;
-        _ = ct;
     }
 
     [Fact]
@@ -1340,6 +1374,339 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         Assert.True(sw.Elapsed < TimeSpan.FromMilliseconds(500), $"Staggered waiter exceeded absolute deadline: {sw.Elapsed}");
     }
 
+    [Fact]
+    public void WindowedRestore_PartialPrefixGapRecovery_AndTailRevert_SynchronizesOffloadsAndTokenMeter()
+    {
+        var ctx = new Context();
+        using var meter = new TokenMeter(ctx);
+        var header = new SessionHeader
+        {
+            Version = SessionHeader.SessionFormatVersion,
+            Id = SessionId.Create("partial-gap-recovery"),
+            CreatedAt = 1_700_000_000_000,
+            Cwd = _root,
+            IsSeeded = false,
+        };
+        var img = FakeImageRef("g", 1024, 512, 512, "gap.png");
+
+        // Phase A: Prefix offload loaded before missing gap seq must immediately publish to snapshot + ReplaceGeneration, and remain consistent after recovery.
+        var sA = Session.Create(header.Id, header: header);
+        sA.Append(new RequestHeaderPayload(new EpochHeader(new LlmCallConfig("deepseek", "vision")), RequestHeaderReasons.Initial));
+        sA.Append(new TurnStartPayload(1));
+        var userA = sA.Append(new UserMessagePayload(MessageFactory.CreateUserMessage([new ImageBlock(img)])), new SurfaceOp.Append());
+        var offloadA = sA.Append(new ImageOffloadPayload([new ImageOffloadTarget(userA.Seq, [0])]));
+        var gapTriggerA = sA.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
+        var allA = sA.SnapshotEvents();
+        var missA = true;
+        var windowA = Session.FromWindow(
+            header.Id,
+            new SessionWindow(allA.Count, allA.Count, [], seq => missA && seq == gapTriggerA.Seq ? throw new SessionEventUnavailableException(seq) : [.. allA.Skip((int)seq)]),
+            header,
+            0,
+            new SurfaceFoldSnapshot([userA.Seq], allA.Count, allA.Count, 1, OffloadTracked: false),
+            sealSeed: false);
+        var genBeforeRecovery = windowA.SurfaceManager.ReplaceGeneration;
+        var msgsGapA = windowA.DeriveMessages();
+        Assert.True(Assert.IsType<ImageBlock>(Assert.Single(msgsGapA).Content[0]).Offloaded);
+        var gapTokensA = meter.Measure(windowA).SurfaceTokens;
+        missA = false;
+        var msgsRecoveredA = windowA.DeriveMessages();
+        Assert.True(Assert.IsType<ImageBlock>(Assert.Single(msgsRecoveredA).Content[0]).Offloaded);
+        Assert.Equal(gapTokensA, meter.Measure(windowA).SurfaceTokens);
+        Assert.True(windowA.SurfaceManager.ReplaceGeneration >= genBeforeRecovery);
+
+        // Phase B: Prefix offload sits on unavailable gap seq while tail holds session/revert covering it; once gap recovers, deferred revert undoes offload.
+        var headerB = header with { Id = SessionId.Create("partial-gap-revert") };
+        var sB = Session.Create(headerB.Id, header: headerB);
+        sB.Append(new RequestHeaderPayload(new EpochHeader(new LlmCallConfig("deepseek", "vision")), RequestHeaderReasons.Initial));
+        sB.Append(new TurnStartPayload(1));
+        var userB = sB.Append(new UserMessagePayload(MessageFactory.CreateUserMessage([new ImageBlock(img)])), new SurfaceOp.Append());
+        var gapStartB = sB.Append(new UserMessagePayload(MessageFactory.CreateUserText("later")), new SurfaceOp.Append());
+        var gapOffloadB = sB.Append(new ImageOffloadPayload([new ImageOffloadTarget(userB.Seq, [0])]));
+        var prefixEndB = sB.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
+        var tailAssistB = sB.Append(new AssistantMessagePayload(1, 2, MessageFactory.CreateAssistantMessage([new TextBlock("tail")], "deepseek", "vision")), new SurfaceOp.Append());
+        _ = sB.Revert(gapStartB.Seq, "revert prefix offload and later nodes");
+        var allB = sB.SnapshotEvents();
+        var prefixCountB = (int)prefixEndB.Seq + 1;
+        var tailEventsB = allB.Skip(prefixCountB).ToList();
+        var missB = true;
+        var windowB = Session.FromWindow(
+            sB.Id,
+            new SessionWindow(prefixCountB, allB.Count, tailEventsB, seq => missB && seq == gapOffloadB.Seq ? throw new SessionEventUnavailableException(seq) : [.. allB.Take(prefixCountB).Skip((int)seq)]),
+            headerB,
+            0,
+            new SurfaceFoldSnapshot([userB.Seq, gapStartB.Seq], prefixCountB, prefixCountB, 1, OffloadTracked: false),
+            sealSeed: false);
+        Assert.Single(windowB.DeriveMessages());
+        missB = false;
+        var recoveredMsgsB = windowB.DeriveMessages();
+        Assert.Single(recoveredMsgsB);
+        Assert.False(Assert.IsType<ImageBlock>(recoveredMsgsB[0].Content[0]).Offloaded);
+        Assert.Null(windowB.SurfaceManager.OffloadedIndexesFor(userB.Seq));
+        using var freshMeter = new TokenMeter(new Context());
+        Assert.Equal(freshMeter.Measure(windowB).SurfaceTokens, meter.Measure(windowB).SurfaceTokens);
+    }
+
+    [Fact]
+    public async Task ProviderFiles_EmptyErrorsAndReadFailures_DoNotTriggerRunawayReuploads()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var bytes = AttachmentTests.PngBytes(32);
+        var att = FakeImageRef("4a", 32, 10, 10, "empty404.png");
+
+        // 1. Fresh request (no cached ids) receiving empty 404/400 fails immediately without re-uploading.
+        foreach (var status in new[] { HttpStatusCode.NotFound, HttpStatusCode.BadRequest })
+        {
+            var uploads = 0;
+            var msgCalls = 0;
+            var freshHandler = new StubHttpHandler((request, _) =>
+            {
+                if (request.RequestUri!.AbsolutePath.EndsWith("/files", StringComparison.Ordinal))
+                {
+                    var n = Interlocked.Increment(ref uploads);
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent($$"""{"id":"file_f{{n}}","type":"file","mime_type":"image/png","size_bytes":32,"created_at":"2026-01-01T00:00:00Z","filename":"dsh-{{n}}.png"}""", Encoding.UTF8, "application/json"),
+                    });
+                }
+                Interlocked.Increment(ref msgCalls);
+                return Task.FromResult(new HttpResponseMessage(status));
+            });
+            var adapter = CreateTestAdapter(freshHandler, fileStore: new ProviderFileStore(ProviderUploadIndex.CreateInMemory()));
+            await Assert.ThrowsAsync<LlmException>(async () =>
+            {
+                await foreach (var _ in adapter.Stream(new GenerateOptions
+                {
+                    Provider = "deepseek",
+                    Model = "vision",
+                    Messages = [MessageFactory.CreateUserMessage([new ImageBlock(att)])],
+                    Attachments = new Dictionary<string, byte[]> { [att.AttachmentId] = bytes },
+                    Cancellation = ct,
+                }, ct)) { }
+            });
+            Assert.Equal((1, 1), (uploads, msgCalls));
+        }
+
+        // 2. Cached file_id with repeated empty 404 performs at most 1 fallback re-upload instead of 16 rounds.
+        var cachedIndex = ProviderUploadIndex.CreateInMemory();
+        var conn = new ProviderFileConnection("https://example.invalid/anthropic", FilesApiSpec.Anthropic, new LlmCredential("test-key", LlmCredentialScheme.ApiKey));
+        var scope = ProviderUploadIndex.ComputeScope(Endpoint.VersionedRoot(conn.BaseUrl), conn.Credential);
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        await cachedIndex.CommitAsync(
+            new ProviderUploadRecord(scope, ProviderUploadIndex.NormalizeAttachmentDigest(att.AttachmentId), ProviderUploadIndex.ComputeVariantId(conn.Spec, att), "file_stale_cached", att.Bytes, nowMs, nowMs + 100_000_000L),
+            nowMs,
+            1_000L,
+            ct);
+        var cachedUploads = 0;
+        var cachedMsgCalls = 0;
+        var repeat404Handler = new StubHttpHandler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/files", StringComparison.Ordinal))
+            {
+                var n = Interlocked.Increment(ref cachedUploads);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent($$"""{"id":"file_re{{n}}","type":"file","mime_type":"image/png","size_bytes":32,"created_at":"2026-01-01T00:00:00Z","filename":"dsh-r{{n}}.png"}""", Encoding.UTF8, "application/json"),
+                });
+            }
+            Interlocked.Increment(ref cachedMsgCalls);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        });
+        var cachedAdapter = CreateTestAdapter(repeat404Handler, fileStore: new ProviderFileStore(cachedIndex));
+        await Assert.ThrowsAsync<LlmException>(async () =>
+        {
+            await foreach (var _ in cachedAdapter.Stream(new GenerateOptions
+            {
+                Provider = "deepseek",
+                Model = "vision",
+                Messages = [MessageFactory.CreateUserMessage([new ImageBlock(att)])],
+                Attachments = new Dictionary<string, byte[]> { [att.AttachmentId] = bytes },
+                Cancellation = ct,
+            }, ct)) { }
+        });
+        Assert.Equal((1, 2), (cachedUploads, cachedMsgCalls));
+
+        // 3. Cached file_id whose error body throws IOException does not masquerade as empty-body stale signal.
+        var ioIndex = ProviderUploadIndex.CreateInMemory();
+        await ioIndex.CommitAsync(
+            new ProviderUploadRecord(scope, ProviderUploadIndex.NormalizeAttachmentDigest(att.AttachmentId), ProviderUploadIndex.ComputeVariantId(conn.Spec, att), "file_io_cached", att.Bytes, nowMs, nowMs + 100_000_000L),
+            nowMs,
+            1_000L,
+            ct);
+        var ioUploads = 0;
+        var ioMsgCalls = 0;
+        var ioHandler = new StubHttpHandler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/files", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref ioUploads);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+            }
+            Interlocked.Increment(ref ioMsgCalls);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new FaultingReadContent() });
+        });
+        var ioAdapter = CreateTestAdapter(ioHandler, fileStore: new ProviderFileStore(ioIndex));
+        await Assert.ThrowsAsync<LlmException>(async () =>
+        {
+            await foreach (var _ in ioAdapter.Stream(new GenerateOptions
+            {
+                Provider = "deepseek",
+                Model = "vision",
+                Messages = [MessageFactory.CreateUserMessage([new ImageBlock(att)])],
+                Attachments = new Dictionary<string, byte[]> { [att.AttachmentId] = bytes },
+                Cancellation = ct,
+            }, ct)) { }
+        });
+        Assert.Equal((0, 1), (ioUploads, ioMsgCalls));
+    }
+
+    [Fact]
+    public async Task ProviderFiles_BackoffStillReusesActiveInflightUpload()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var bytes = AttachmentTests.PngBytes(32);
+        var attInflight = FakeImageRef("a", 32, 10, 10, "inflight.png");
+        var attTimeout = FakeImageRef("b", 32, 10, 10, "timeout.png");
+        var attFresh = FakeImageRef("c", 32, 10, 10, "fresh.png");
+        var inflightStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseInflight = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var uploadNum = 0;
+
+        var handler = new StubHttpHandler(async (request, reqCt) =>
+        {
+            var body = await request.Content!.ReadAsStringAsync(reqCt);
+            if (body.Contains(attTimeout.AttachmentId[..8], StringComparison.Ordinal))
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), reqCt);
+                return new HttpResponseMessage(HttpStatusCode.OK);
+            }
+            inflightStarted.TrySetResult();
+            await releaseInflight.Task.WaitAsync(reqCt);
+            var n = Interlocked.Increment(ref uploadNum);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent($$"""{"id":"file_inf_{{n}}","type":"file","mime_type":"image/png","size_bytes":32,"created_at":"2026-01-01T00:00:00Z","filename":"dsh-inf-{{n}}.png"}""", Encoding.UTF8, "application/json"),
+            };
+        });
+
+        var store = new ProviderFileStore(ProviderUploadIndex.CreateInMemory());
+        using var http = new HttpClient(handler);
+        var conn = new ProviderFileConnection("https://example.invalid/anthropic", FilesApiSpec.Anthropic, new LlmCredential("k-inf", LlmCredentialScheme.ApiKey), HttpClient: http);
+        var sharedPolicy = new ProviderFilePolicy(UploadTimeoutMs: 5_000, UploadMaxRetries: 0);
+        var timeoutPolicy = new ProviderFilePolicy(UploadTimeoutMs: 80, UploadMaxRetries: 0);
+
+        var inflightTask = store.EnsureUploadedAsync(attInflight, bytes, conn, sharedPolicy, ct);
+        await inflightStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        // Trigger active timeout backoff on the same scope.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => store.EnsureUploadedAsync(attTimeout, bytes, conn, timeoutPolicy, ct));
+
+        // Both EnsureUploadedAsync and UploadBatchAsync/ResolveAllAsync must reuse active _inflight despite scope backoff, without consuming the backoff on unrelated fresh keys.
+        var joinedSingle = store.EnsureUploadedAsync(attInflight, bytes, conn, sharedPolicy, ct, new FileRequestBackoff());
+        var batchCoordinator = new ProviderRequestFiles(store, conn, sharedPolicy, ct);
+        var joinedBatch = batchCoordinator.ResolveAllAsync([attInflight], _ => bytes);
+
+        var skippedEx = await Assert.ThrowsAsync<LlmException>(() => store.EnsureUploadedAsync(attFresh, bytes, conn, sharedPolicy, ct, new FileRequestBackoff()));
+        Assert.Equal(LlmFailureCodes.FilesApiSkipped, skippedEx.Failure.Code);
+
+        releaseInflight.TrySetResult();
+        var singleRec = await joinedSingle;
+        var inflightRec = await inflightTask;
+        var batchIds = await joinedBatch;
+        Assert.Equal("file_inf_1", inflightRec.FileId);
+        Assert.Equal("file_inf_1", singleRec.FileId);
+        Assert.Equal("file_inf_1", batchIds[attInflight.AttachmentId]);
+        Assert.Equal(1, uploadNum);
+    }
+
+    [Fact]
+    public async Task ProviderFiles_BatchCancelBeforeStaging_CleansRemoteOrphanAndUnblocksWaiters()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var bytes = AttachmentTests.PngBytes(32);
+        var attA = FakeImageRef("d", 32, 10, 10, "a.png");
+        var attB = FakeImageRef("e", 32, 10, 10, "b.png");
+        var deletedIds = new List<string>();
+        var uploadCounter = 0;
+
+        // 1. Batch fails on attB concurrently with attA POST; any remote file_batch_* created must either be committed cleanly in index or deleted as an orphan, and _inflight must drain.
+        var returnedRemoteIds = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var postAStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var orphanHandler = new StubHttpHandler(async (request, reqCt) =>
+        {
+            if (request.Method == HttpMethod.Delete)
+            {
+                deletedIds.Add(request.RequestUri!.AbsolutePath.Split('/')[^1]);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"deleted":true}""", Encoding.UTF8, "application/json") };
+            }
+            var body = await request.Content!.ReadAsStringAsync(reqCt);
+            if (body.Contains(attA.AttachmentId[..8], StringComparison.Ordinal))
+            {
+                var n = Interlocked.Increment(ref uploadCounter);
+                var id = $"file_batch_{n}";
+                returnedRemoteIds.Enqueue(id);
+                postAStarted.TrySetResult();
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent($$"""{"id":"{{id}}","type":"file","mime_type":"image/png","size_bytes":32,"created_at":"2026-01-01T00:00:00Z","filename":"dsh-b{{n}}.png"}""", Encoding.UTF8, "application/json"),
+                };
+            }
+            await postAStarted.Task.WaitAsync(reqCt);
+            return new HttpResponseMessage(HttpStatusCode.BadRequest)
+            {
+                Content = new StringContent("""{"error":{"message":"bad image b"}}""", Encoding.UTF8, "application/json"),
+            };
+        });
+
+        var orphanIndex = ProviderUploadIndex.CreateInMemory();
+        var orphanStore = new ProviderFileStore(orphanIndex);
+        using var orphanHttp = new HttpClient(orphanHandler);
+        var conn = new ProviderFileConnection("https://example.invalid/anthropic", FilesApiSpec.Anthropic, new LlmCredential("k-bat", LlmCredentialScheme.ApiKey), HttpClient: orphanHttp);
+        var policy = new ProviderFilePolicy(UploadConcurrency: 2, UploadTimeoutMs: 5_000, UploadMaxRetries: 0);
+        await Assert.ThrowsAsync<FileResolutionException>(() => new ProviderRequestFiles(orphanStore, conn, policy, ct).ResolveAllAsync([attA, attB], _ => bytes));
+        var orphanScope = ProviderUploadIndex.ComputeScope(Endpoint.VersionedRoot(conn.BaseUrl), conn.Credential);
+        var cachedAfterAbort = await orphanIndex.GetAsync(orphanScope, ProviderUploadIndex.ComputeVariantId(conn.Spec, attA), 0, 0, ct);
+        if (returnedRemoteIds.TryDequeue(out var firstReturned) && cachedAfterAbort is null)
+        {
+            var waitDeleteDeadline = DateTime.UtcNow.AddSeconds(5);
+            while (!deletedIds.Contains(firstReturned) && DateTime.UtcNow < waitDeleteDeadline)
+                await Task.Delay(15, ct);
+            Assert.Contains(firstReturned, deletedIds);
+        }
+
+        // Follow-up EnsureUploadedAsync must NOT hang on any stale _inflight entry.
+        var freshAfter = await orphanStore.EnsureUploadedAsync(attA, bytes, conn, policy, ct).WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.StartsWith("file_batch_", freshAfter.FileId, StringComparison.Ordinal);
+
+        // 2. Concurrent external EnsureUploadedAsync waiter joins batch upload for attB/attA before batch signal cancels; waiter must resolve without hanging.
+        var attJoin = FakeImageRef("7c", 32, 10, 10, "join.png");
+        var uploadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseUpload = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var joinHandler = new StubHttpHandler(async (request, reqCt) =>
+        {
+            if (request.Method == HttpMethod.Delete)
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"deleted":true}""", Encoding.UTF8, "application/json") };
+            uploadStarted.TrySetResult();
+            await releaseUpload.Task.WaitAsync(reqCt);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"id":"file_shared_waiter","type":"file","mime_type":"image/png","size_bytes":32,"created_at":"2026-01-01T00:00:00Z","filename":"dsh-join.png"}""", Encoding.UTF8, "application/json"),
+            };
+        });
+        var joinStore = new ProviderFileStore(ProviderUploadIndex.CreateInMemory());
+        using var joinHttp = new HttpClient(joinHandler);
+        var joinConn = new ProviderFileConnection("https://example.invalid/anthropic", FilesApiSpec.Anthropic, new LlmCredential("k-join", LlmCredentialScheme.ApiKey), HttpClient: joinHttp);
+        using var batchCancel = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var batchTask = new ProviderRequestFiles(joinStore, joinConn, policy, batchCancel.Token).ResolveAllAsync([attJoin], _ => bytes);
+        await uploadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        var externalWaiter = joinStore.EnsureUploadedAsync(attJoin, bytes, joinConn, policy, ct);
+        batchCancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => batchTask);
+        releaseUpload.TrySetResult();
+        var waiterResult = await externalWaiter.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.Equal("file_shared_waiter", waiterResult.FileId);
+    }
+
     private sealed class CountingAttachmentStore(IAttachmentStore inner) : IAttachmentStore
     {
         public int ReadCount { get; private set; }
@@ -1363,6 +1730,30 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
             ReadCount += 1;
             return inner.TryRead(attachmentId, out bytes);
         }
+    }
+
+    private sealed class PathOnlyAttachmentStore(IAttachmentStore inner) : IAttachmentStore
+    {
+        public int ReadCount { get; private set; }
+        public ImageAttachmentRef Put(byte[] bytes, string mediaType, int width, int height, string? name = null) => inner.Put(bytes, mediaType, width, height, name);
+        public StoredAttachment PutBytes(byte[] bytes) => inner.PutBytes(bytes);
+        public string? TryResolveReadPath(string attachmentId) => inner.TryResolveReadPath(attachmentId);
+        public bool TryRead(string attachmentId, out byte[] bytes)
+        {
+            ReadCount += 1;
+            return inner.TryRead(attachmentId, out bytes);
+        }
+    }
+
+    private sealed class FaultingReadContent : HttpContent
+    {
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+            => Task.FromException(new IOException("simulated body stream disconnect"));
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
+            => Task.FromException(new IOException("simulated body stream disconnect"));
+        protected override Task<Stream> CreateContentReadStreamAsync(CancellationToken cancellationToken)
+            => Task.FromException<Stream>(new IOException("simulated body stream disconnect"));
+        protected override bool TryComputeLength(out long length) { length = 0; return false; }
     }
 
     private sealed class TrackingDisposableContent(Action onDispose) : HttpContent

@@ -1,3 +1,4 @@
+using System.Text;
 using Dsh.Agent;
 using Dsh.Core;
 using Dsh.Llm;
@@ -266,6 +267,115 @@ public sealed class SessionFoldCheckpointTests : IDisposable
         session.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
         _ = session.DeriveMessages();
         Assert.NotNull(session.FoldSnapshotIfDue());
+    }
+
+    /** 旧格式检查点(Meta 缺 offloadTracked 字段)在窗口打开与首次派生期间不得整段回扫前缀, 且显式 false 缺页时不阻断头回填。 */
+    [Fact]
+    public async Task LegacyCheckpointMissingOffloadTrackedField_OpensWindowedWithoutPrefixScan_AndExplicitFalseBackfillsSafely()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var persistence = new JsonlSessionPersistence(_root, compression: JsonlCompression.Zstd);
+        var header = NewHeader();
+        var expectedHeader = new EpochHeader(new LlmCallConfig(Provider: "deepseek", Model: "deepseek-chat"));
+        var expectedContext = new RequestContextPayload("deepseek", "deepseek-chat", 128_000);
+        SessionEvent? lastResidentUser = null;
+        using (var handle = persistence.Create(header))
+        {
+            var session = Session.Create(header.Id, header: header);
+            session.AttachSequencer(handle.Sequencer);
+            handle.Append([session.Append(new RequestHeaderPayload(expectedHeader, RequestHeaderReasons.Initial))]);
+            handle.Append([session.Append(expectedContext)]);
+            handle.Flush();
+            for (var turn = 1; turn <= 4; turn += 1)
+            {
+                var turnStart = session.Append(new TurnStartPayload(turn));
+                lastResidentUser = session.Append(new UserMessagePayload(MessageFactory.CreateUserText($"旧问题 {turn}")), new SurfaceOp.Append());
+                var turnEnd = session.Append(new TurnEndPayload(turn, new TurnEndReason.Completed()));
+                handle.Append([turnStart, lastResidentUser, turnEnd]);
+                handle.Flush();
+            }
+            _ = session.DeriveMessages();
+            var fold = session.FoldSnapshotIfDue()!;
+            persistence.SaveSurfaceFold(header.Id, fold);
+        }
+
+        // Rewrite Frame 3 to legacy metadata JSON omitting offloadTracked completely.
+        var sidecarPath = Directory.GetFiles(_root, "*.surface", SearchOption.AllDirectories).Single();
+        var originalBytes = File.ReadAllBytes(sidecarPath);
+        var scan = ZstdFrames.Scan(originalBytes);
+        Assert.Equal(3, scan.Frames.Count);
+        var legacyMetaJson = """{"requestHeader":{"config":{"provider":"deepseek","model":"deepseek-chat"}},"requestContext":{"provider":"deepseek","model":"deepseek-chat","contextWindow":128000}}""";
+        var legacyFrame = ZstdFrames.CompressFrame(Encoding.UTF8.GetBytes(legacyMetaJson), ct);
+        using (var rebuilt = new MemoryStream())
+        {
+            rebuilt.Write(originalBytes, 0, scan.Frames[2].Start);
+            rebuilt.Write(legacyFrame, 0, legacyFrame.Length);
+            File.WriteAllBytes(sidecarPath, rebuilt.ToArray());
+        }
+
+        var loadedLegacy = persistence.TryLoadSurfaceFold(header.Id)!;
+        Assert.True(loadedLegacy.OffloadTracked);
+        var prefixReads = 0;
+        var counted = new CountingWindowPersistence(persistence, onReadPage: () => Interlocked.Increment(ref prefixReads), throwOnPage: false);
+        using (var reader = counted.Open(header.Id, SessionAccess.Read))
+        {
+            var restored = SessionRestore.Restore(header.Id, counted, reader);
+            Assert.NotNull(restored.DeriveEventMessage(restored.EventAt(lastResidentUser!.Seq)!));
+            Assert.Null(restored.SurfaceManager.OffloadedIndexesFor(lastResidentUser.Seq));
+        }
+        await Task.Delay(50, ct);
+        Assert.Equal(0, Volatile.Read(ref prefixReads));
+
+        // Explicit OffloadTracked: false with missing header/context and unreadable prefix pages still backfills header/context off the tail.
+        var explicitFalse = loadedLegacy with { RequestHeader = null, RequestContext = null, OffloadTracked = false };
+        persistence.SaveSurfaceFold(header.Id, explicitFalse);
+        Assert.False(persistence.TryLoadSurfaceFold(header.Id)!.OffloadTracked);
+        var failingPrefix = new CountingWindowPersistence(persistence, onReadPage: () => Interlocked.Increment(ref prefixReads), throwOnPage: true);
+        Session explicitRestored;
+        using (var reader = failingPrefix.Open(header.Id, SessionAccess.Read))
+            explicitRestored = SessionRestore.Restore(header.Id, failingPrefix, reader);
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (explicitRestored.RequestHeader() is null && DateTime.UtcNow < deadline)
+            await Task.Delay(15, ct);
+        Assert.NotNull(explicitRestored.RequestHeader());
+        Assert.Equal("deepseek-chat", explicitRestored.RequestContext()?.Model);
+    }
+
+    private sealed class CountingWindowPersistence(ISessionPersistence inner, Action onReadPage, bool throwOnPage) : ISessionPersistence
+    {
+        public ISessionHandle Create(SessionHeader header, long? inheritedEventCount = null) => inner.Create(header, inheritedEventCount);
+        public ISessionHandle Open(SessionId id, SessionAccess access) => inner.Open(id, access);
+        public SessionPersistenceSnapshot? Stat(SessionId id) => inner.Stat(id);
+        public IReadOnlyList<SessionPersistenceSnapshot> List() => inner.List();
+        public long StoredEventCount(SessionId id) => inner.StoredEventCount(id);
+        public void Rename(SessionId id, string title) => inner.Rename(id, title);
+        public void Delete(SessionId id) => inner.Delete(id);
+        public event Action<SessionId>? Deleted
+        {
+            add => inner.Deleted += value;
+            remove => inner.Deleted -= value;
+        }
+        public SurfaceFoldSnapshot? TryLoadSurfaceFold(SessionId id) => inner.TryLoadSurfaceFold(id);
+        public void SaveSurfaceFold(SessionId id, SurfaceFoldSnapshot fold) => inner.SaveSurfaceFold(id, fold);
+        public void DropSurfaceFold(SessionId id) => inner.DropSurfaceFold(id);
+
+        public SessionWindow? TryOpenWindow(SessionId id)
+        {
+            if (inner.TryOpenWindow(id) is not { } window)
+                return null;
+            if (window.ReadPage is not { } innerReadPage)
+                return window;
+            return window with
+            {
+                ReadPage = seq =>
+                {
+                    onReadPage();
+                    if (throwOnPage)
+                        throw new SessionEventUnavailableException(seq);
+                    return innerReadPage(seq);
+                },
+            };
+        }
     }
 
     private static SessionHeader NewHeader()

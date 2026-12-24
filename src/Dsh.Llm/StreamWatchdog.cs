@@ -22,10 +22,9 @@ public sealed class StreamWatchdog : IDisposable
     private readonly CancellationTokenSource _linked;
     private readonly Lock _gate = new();
     private readonly TaskCompletionSource<TimeoutKind> _timeoutSignal = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly CancellationTokenRegistration _userCancelRegistration;
     private readonly Timer _idleTimer;
     private readonly Timer _lifetimeTimer;
-    private long _idleGeneration;
-    private long _lifetimeGeneration;
     private long _remainingLifetimeMs;
     private long _lifetimeArmedAtMs;
     private int _suspendDepth;
@@ -41,6 +40,7 @@ public sealed class StreamWatchdog : IDisposable
         _remainingLifetimeMs = limits.MaxLifetimeMs;
         _idleTimer = new Timer(static state => ((StreamWatchdog)state!).OnIdleTimer(), this, Timeout.Infinite, Timeout.Infinite);
         _lifetimeTimer = new Timer(static state => ((StreamWatchdog)state!).OnLifetimeTimer(), this, Timeout.Infinite, Timeout.Infinite);
+        _userCancelRegistration = user.Register(static state => ((StreamWatchdog)state!).OnUserCanceled(), this);
     }
 
     /** 传给适配器的令牌: 超时或用户取消都会经它中止底层请求。 */
@@ -97,7 +97,7 @@ public sealed class StreamWatchdog : IDisposable
                 outstanding = move;
                 Observe(move);
                 var kind = await _timeoutSignal.Task;
-                if (_user.IsCancellationRequested)
+                if (_user.IsCancellationRequested || kind == TimeoutKind.None)
                     yield break;
                 var detail = TimeoutMessage(kind);
                 yield return new StreamChunk.Finish(new FinishReason.Error(new LlmFailure(detail, LlmFailureCodes.Timeout)));
@@ -119,7 +119,6 @@ public sealed class StreamWatchdog : IDisposable
         {
             if (_disposed || _timedOut != TimeoutKind.None || _suspendDepth > 0 || _remainingLifetimeMs <= 0)
                 return;
-            _lifetimeGeneration += 1;
             _lifetimeArmedAtMs = Environment.TickCount64;
             _lifetimeTimer.Change(_remainingLifetimeMs, Timeout.Infinite);
         }
@@ -134,7 +133,6 @@ public sealed class StreamWatchdog : IDisposable
             if (_disposed || _timedOut != TimeoutKind.None)
                 return;
             _idleArmed = true;
-            _idleGeneration += 1;
             if (_suspendDepth == 0)
                 _idleTimer.Change(_limits.IdleTimeoutMs, Timeout.Infinite);
         }
@@ -145,7 +143,6 @@ public sealed class StreamWatchdog : IDisposable
         lock (_gate)
         {
             _idleArmed = false;
-            _idleGeneration += 1;
             if (!_disposed)
                 _idleTimer.Change(Timeout.Infinite, Timeout.Infinite);
         }
@@ -159,11 +156,9 @@ public sealed class StreamWatchdog : IDisposable
                 return false;
             if (_suspendDepth == 0)
             {
-                _idleGeneration += 1;
                 _idleTimer.Change(Timeout.Infinite, Timeout.Infinite);
                 if (_limits.MaxLifetimeMs > 0)
                 {
-                    _lifetimeGeneration += 1;
                     _lifetimeTimer.Change(Timeout.Infinite, Timeout.Infinite);
                     if (_lifetimeArmedAtMs > 0)
                     {
@@ -188,13 +183,9 @@ public sealed class StreamWatchdog : IDisposable
             if (_suspendDepth > 0 || _disposed || _timedOut != TimeoutKind.None)
                 return;
             if (_idleArmed && _limits.IdleTimeoutMs > 0)
-            {
-                _idleGeneration += 1;
                 _idleTimer.Change(_limits.IdleTimeoutMs, Timeout.Infinite);
-            }
             if (_limits.MaxLifetimeMs > 0 && _remainingLifetimeMs > 0)
             {
-                _lifetimeGeneration += 1;
                 _lifetimeArmedAtMs = Environment.TickCount64;
                 _lifetimeTimer.Change(_remainingLifetimeMs, Timeout.Infinite);
             }
@@ -219,6 +210,18 @@ public sealed class StreamWatchdog : IDisposable
         }
         _linked.Cancel();
         _timeoutSignal.TrySetResult(kind);
+    }
+
+    private void OnUserCanceled()
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+            _idleTimer.Change(Timeout.Infinite, Timeout.Infinite);
+            _lifetimeTimer.Change(Timeout.Infinite, Timeout.Infinite);
+        }
+        _timeoutSignal.TrySetResult(TimeoutKind.None);
     }
 
     private string? TryReadTimeoutDetail()
@@ -250,8 +253,6 @@ public sealed class StreamWatchdog : IDisposable
         public void Dispose() { }
     }
 
-    /** 编译器的异步迭代器在有未决 MoveNextAsync 时释放会抛 NotSupportedException, 并且不跑上游 finally。
-     *  超时路径上的 move 随令牌取消落定, 落定后再释放; 上游无视取消时交给后台任务, 不阻塞收尾。 */
     /** 编译器的异步迭代器在有未决 MoveNextAsync 时释放会抛 NotSupportedException, 并且不跑上游 finally。
      *  超时路径上的 move 随令牌取消落定, 落定后再释放; 上游无视取消时把释放交给后台任务后立即返回, 绝不阻塞收尾。 */
     private static ValueTask ReleaseAsync(IAsyncEnumerator<StreamChunk> enumerator, Task? outstanding)
@@ -299,6 +300,7 @@ public sealed class StreamWatchdog : IDisposable
             _idleTimer.Dispose();
             _lifetimeTimer.Dispose();
         }
+        _userCancelRegistration.Dispose();
         _linked.Cancel();
         _linked.Dispose();
         _timeoutSignal.TrySetCanceled();
