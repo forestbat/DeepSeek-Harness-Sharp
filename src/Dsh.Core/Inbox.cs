@@ -407,7 +407,7 @@ public sealed class Inbox : IDisposable
             serializedAttributions);
         ValidateLocked(splice);
         _session.Append(splice);
-        var removed = ApplyValidatedSpliceLocked(inbox, actualStart, actualDeleteCount, splice.Inserted, splice.Attributions, removeRemovedAttributions: true);
+        var removed = ApplyValidatedSpliceLocked(inbox, actualStart, actualDeleteCount, splice.Inserted, splice.Attributions, removeRemovedAttributions: discardRemoved);
         if (events is not null)
         {
             if (discardRemoved)
@@ -441,7 +441,7 @@ public sealed class Inbox : IDisposable
             (int)(splice.RemovedCount ?? 0),
             splice.Inserted,
             splice.Attributions,
-            removeRemovedAttributions: true);
+            removeRemovedAttributions: string.Equals(splice.Outcome, "canceled", StringComparison.Ordinal));
     }
 
     private List<UserMessage> ApplyValidatedSpliceLocked(

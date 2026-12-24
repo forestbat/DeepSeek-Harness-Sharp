@@ -36,7 +36,7 @@ public static class ConsumedWorkFold
                             break;
                         if (splice.Outcome == "canceled")
                             droppedUnrun |= splice.Inserted.Count == 0;
-                        else if (open is { } openTurn)
+                        else if (splice.Outcome is null && open is { } openTurn)
                             claimed.Add(openTurn);
                         break;
                     }

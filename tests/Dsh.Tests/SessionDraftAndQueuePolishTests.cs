@@ -454,6 +454,48 @@ public sealed class SessionDraftAndQueuePolishTests : IDisposable
         Assert.Contains(chat.InputPane.SnapshotLines(), line => line.Contains("⏸ 已排队: queued during stream", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public async Task Tui_RemotePausedHistory_AppliesLiveAndTrailingInboxSplice()
+    {
+        await using var host = await HarnessHostFixture.CreateAsync("tuirempause", Ct);
+        var client = await host.ConnectAsync("tui-remote-paused", Ct);
+        var created = await client.CreateSessionAsync(host.Environment.App.Home.Root, Ct);
+        var hostAgent = (AgentLoopAgent)RemoteHostMultiClientTests.Agent(host, created.Id);
+        for (var i = 0; i < 4; i++)
+        {
+            hostAgent.Session.Append(new TurnStartPayload(i + 1));
+            hostAgent.Session.Append(new UserMessagePayload(MessageFactory.CreateUserText($"remote-msg-{i}")), new SurfaceOp.Append());
+            hostAgent.Session.Append(new TurnEndPayload(i + 1, new TurnEndReason.Completed()));
+        }
+
+        var clientCtx = new Context();
+        _ = new SessionStore(clientCtx);
+        CommandsService.Register(clientCtx);
+        using var remoteAgent = await RemoteAgent.OpenAsync(clientCtx, client, created.Id, new AgentOptions("test-provider", "test-model"), Ct);
+        using var tuiAgents = new RemoteTuiAgents(client, clientCtx);
+        using var tuiSessions = new RemoteTuiSessions(client, clientCtx);
+        using var chat = new ChatWindow(clientCtx, remoteAgent, HarnessHome.Resolve(_homeDir), agents: tuiAgents, sessions: tuiSessions);
+        chat.DrainUi();
+
+        // Pause viewport before the session tail (_blockTo < Session.Seq) and queue via host Inbox.
+        chat.InputPane.ShowHistoryWindow(0, 3);
+        Assert.True(chat.InputPane.HasNewerHistory);
+
+        hostAgent.Inbox.Append(InboxTargets.NextTurn, MessageFactory.CreateUserText("remote paused queued"));
+        await TuiTestHarness.WaitUntilAsync(
+            () => chat.InputPane.SnapshotLines().Any(line => line.Contains("⏸ 已排队: remote paused queued", StringComparison.Ordinal)),
+            Ct,
+            () => chat.DrainUi());
+
+        // Claim on host clears queued tail cleanly without waiting for newer history page load.
+        _ = hostAgent.Inbox.Claim(InboxTargets.NextTurn, 5);
+        await TuiTestHarness.WaitUntilAsync(
+            () => chat.InputPane.QueuedMessages.Count == 0
+                && !chat.InputPane.SnapshotLines().Any(line => line.Contains("⏸ 已排队: remote paused queued", StringComparison.Ordinal)),
+            Ct,
+            () => chat.DrainUi());
+    }
+
     private async Task<(Context Ctx, AgentRegistry Agents, AgentLoopAgent Agent, HarnessHome Home)> CreateTuiEnvironmentAsync()
     {
         var ctx = new Context();

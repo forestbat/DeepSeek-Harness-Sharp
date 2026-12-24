@@ -3218,18 +3218,30 @@ public sealed class ChatPane : ITuiPane
         SendUserText(text);
     }
 
+    internal enum QueuedActionResult
+    {
+        Succeeded,
+        Unsupported,
+        NotFound,
+        AlreadyConsumed,
+        Failed,
+    }
+
     public bool BeginEditQueuedMessage(string? messageId = null)
+        => BeginEditQueuedMessageCore(messageId) == QueuedActionResult.Succeeded;
+
+    internal QueuedActionResult BeginEditQueuedMessageCore(string? messageId = null)
     {
         if (!_window.Sessions.SupportsInboxEditing)
         {
             StatusText = "当前宿主版本不支持编辑排队消息";
-            return false;
+            return QueuedActionResult.Unsupported;
         }
         var target = messageId is { Length: > 0 }
             ? QueuedMessages.FirstOrDefault(message => string.Equals(message.Id.Value, messageId, StringComparison.Ordinal))
             : QueuedMessages.LastOrDefault();
         if (target is null)
-            return false;
+            return QueuedActionResult.NotFound;
         if (_editingQueuedMessageId is null)
         {
             _draftBeforeQueueEdit = Input;
@@ -3244,7 +3256,7 @@ public sealed class ChatPane : ITuiPane
         CloseMentionMenu();
         CommandMenu = null;
         StatusText = QueueEditStatus;
-        return true;
+        return QueuedActionResult.Succeeded;
     }
 
     public void CancelQueuedEdit()
@@ -3330,17 +3342,20 @@ public sealed class ChatPane : ITuiPane
     }
 
     public async Task<bool> CancelQueuedMessageAsync(string? messageId = null, CancellationToken cancellationToken = default)
+        => await CancelQueuedMessageCoreAsync(messageId, cancellationToken).ConfigureAwait(false) == QueuedActionResult.Succeeded;
+
+    internal async Task<QueuedActionResult> CancelQueuedMessageCoreAsync(string? messageId = null, CancellationToken cancellationToken = default)
     {
         if (!_window.Sessions.SupportsInboxEditing)
         {
             StatusText = "当前宿主版本不支持取消排队消息";
-            return false;
+            return QueuedActionResult.Unsupported;
         }
         var target = messageId is { Length: > 0 }
             ? QueuedMessages.FirstOrDefault(message => string.Equals(message.Id.Value, messageId, StringComparison.Ordinal))
             : QueuedMessages.LastOrDefault();
         if (target is null)
-            return false;
+            return QueuedActionResult.NotFound;
         var sessionId = Agent.Session.Id.Value;
         if (_editingQueuedMessageId == target.Id)
             CancelQueuedEdit();
@@ -3354,18 +3369,19 @@ public sealed class ChatPane : ITuiPane
             if (result is { Changed: true })
             {
                 _window.QueueAction(() => SetSessionStatus(sessionId, "已取消排队消息"));
-                return true;
+                return QueuedActionResult.Succeeded;
             }
-            return false;
+            _window.QueueAction(() => SetSessionStatus(sessionId, "原排队消息已被读取"));
+            return QueuedActionResult.AlreadyConsumed;
         }
         catch (OperationCanceledException) when (_window.LifetimeToken.IsCancellationRequested || cancellationToken.IsCancellationRequested)
         {
-            return false;
+            return QueuedActionResult.Failed;
         }
         catch (Exception error)
         {
             _window.QueueAction(() => SetSessionStatus(sessionId, $"取消排队消息失败: {error.Message}"));
-            return false;
+            return QueuedActionResult.Failed;
         }
         finally
         {

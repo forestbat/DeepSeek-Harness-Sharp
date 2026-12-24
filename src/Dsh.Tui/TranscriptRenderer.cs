@@ -628,7 +628,6 @@ public sealed class TranscriptRenderer
         _tailSeq = seq;
     }
 
-    /** replay=true 用于会话切换后的历史回放: 用户消息平时由输入回显渲染, 只在回放时从事件补渲染。 */
     /**
      * 不在转录上产生任何字符的事件类型。
      *
@@ -676,7 +675,7 @@ public sealed class TranscriptRenderer
             case UserMessagePayload user when _maintenance?.IsCheckpointMessage(user.Message.Source) == true:
                 Append("  （更早的历史已由上面这段摘要取代, 不再发送给模型）\n");
                 break;
-            case UserMessagePayload user when replay && user.Message.Source is UserMessageSource:
+            case UserMessagePayload user when user.Message.Source is UserMessageSource:
                 AppendUserMessage(user.Message);
                 break;
             case AssistantChunkPayload chunk:

@@ -57,18 +57,28 @@ public static class TuiRunner
                     app.Ctx,
                     app.Home)
                 : new RemoteTuiSessions(localHost, app.Ctx);
-            var (agent, resumeError) = await CreateOrResumeAgentAsync(app, agents, cwd, resumeSessionId);
-            if (agent is null)
+            try
             {
-                rawMode?.Dispose();
-                await Console.Error.WriteLineAsync(resumeError);
-                return 1;
+                var (agent, resumeError) = await CreateOrResumeAgentAsync(app, agents, cwd, resumeSessionId);
+                if (agent is null)
+                {
+                    rawMode?.Dispose();
+                    await Console.Error.WriteLineAsync(resumeError);
+                    return 1;
+                }
+
+                if (Console.IsInputRedirected)
+                    return await RunNonInteractiveAsync(app, agents, sessions, agent, localHost);
+
+                return await RunInteractiveAsync(app, agents, sessions, agent, shell, localHost is null ? null : new HostTerminalProvider(localHost.Pty), localHost, localSessions: localHost is null);
             }
-
-            if (Console.IsInputRedirected)
-                return await RunNonInteractiveAsync(app, agents, sessions, agent, localHost);
-
-            return await RunInteractiveAsync(app, agents, sessions, agent, shell, localHost is null ? null : new HostTerminalProvider(localHost.Pty), localHost, localSessions: localHost is null);
+            finally
+            {
+                if (sessions is IAsyncDisposable asyncSessions)
+                    await asyncSessions.DisposeAsync();
+                else if (sessions is IDisposable disposableSessions)
+                    disposableSessions.Dispose();
+            }
         }
         finally
         {
@@ -369,70 +379,77 @@ public static class TuiRunner
                 app.Ctx,
                 app.Home)
             : new RemoteTuiSessions(localHost, app.Ctx);
-        var (agent, resumeError) = CreateOrResumeAgentAsync(app, agents, cwd, resumeSessionId).GetAwaiter().GetResult();
-        if (agent is null)
-        {
-            Console.Error.WriteLineAsync(resumeError).GetAwaiter().GetResult();
-            return 1;
-        }
-
         try
         {
-            var preferredCard = GpuCatalog.ApplyProcessSelection(app.Home);
-            var atlas = CreateAtlasForTerminal();
-            var prewarm = Task.Run(() => atlas.Prewarm());
-            using var chat = new ChatWindow(app.Ctx, agent, app.Home, settings: new TuiSettings(app.Home), agents: agents, sessions: sessions);
-            chat.RegisterPaneTools();
-            // 宿主侧的 pane_* 工具要能看到这里的窗格: 目录推上去, 输入拖下来。
-            using var panes = PanePublisher.Mount(localHost, chat);
+            var (agent, resumeError) = CreateOrResumeAgentAsync(app, agents, cwd, resumeSessionId).GetAwaiter().GetResult();
+            if (agent is null)
+            {
+                Console.Error.WriteLineAsync(resumeError).GetAwaiter().GetResult();
+                return 1;
+            }
 
-            using var renderer = new GpuRenderer(chat, atlas, gpuScreenshot, gpuCard, preferredCard, gpuCapturePlan, vsync: GpuCatalog.LoadVsync(app.Home), backend: backend);
-            if (startShell)
-                chat.AddShellPane();
-            // 进程信号兜底: 裸 TTY(GBM)形态没有窗口关闭事件, 收到信号也要走完正常 Dispose 恢复控制台(KD_TEXT/VT_AUTO/dropMaster)
-            var exitSignal = 0;
-            var signalGuards = new List<PosixSignalRegistration>(4);
-            if (!OperatingSystem.IsWindows())
+            try
             {
-                // 信号兜底只持有弱引用: 注册可能比 using(renderer) 活得更久, 避免在已释放对象上调用。
-                var rendererRef = new WeakReference<GpuRenderer>(renderer);
-                // PosixSignal 枚举值是平台中立常量而非 Linux 信号编号, 退出码要用真实编号
-                foreach (var (signal, signo) in new[] { (PosixSignal.SIGTERM, 15), (PosixSignal.SIGHUP, 1), (PosixSignal.SIGINT, 2), (PosixSignal.SIGQUIT, 3) })
+                var preferredCard = GpuCatalog.ApplyProcessSelection(app.Home);
+                var atlas = CreateAtlasForTerminal();
+                var prewarm = Task.Run(() => atlas.Prewarm());
+                using var chat = new ChatWindow(app.Ctx, agent, app.Home, settings: new TuiSettings(app.Home), agents: agents, sessions: sessions);
+                chat.RegisterPaneTools();
+                // 宿主侧的 pane_* 工具要能看到这里的窗格: 目录推上去, 输入拖下来。
+                using var panes = PanePublisher.Mount(localHost, chat);
+
+                using var renderer = new GpuRenderer(chat, atlas, gpuScreenshot, gpuCard, preferredCard, gpuCapturePlan, vsync: GpuCatalog.LoadVsync(app.Home), backend: backend);
+                if (startShell)
+                    chat.AddShellPane();
+                // 进程信号兜底: 裸 TTY(GBM)形态没有窗口关闭事件, 收到信号也要走完正常 Dispose 恢复控制台(KD_TEXT/VT_AUTO/dropMaster)
+                var exitSignal = 0;
+                var signalGuards = new List<PosixSignalRegistration>(4);
+                if (!OperatingSystem.IsWindows())
                 {
-                    signalGuards.Add(PosixSignalRegistration.Create(signal, context =>
+                    // 信号兜底只持有弱引用: 注册可能比 using(renderer) 活得更久, 避免在已释放对象上调用。
+                    var rendererRef = new WeakReference<GpuRenderer>(renderer);
+                    // PosixSignal 枚举值是平台中立常量而非 Linux 信号编号, 退出码要用真实编号
+                    foreach (var (signal, signo) in new[] { (PosixSignal.SIGTERM, 15), (PosixSignal.SIGHUP, 1), (PosixSignal.SIGINT, 2), (PosixSignal.SIGQUIT, 3) })
                     {
-                        context.Cancel = true;
-                        exitSignal = signo;
-                        if (rendererRef.TryGetTarget(out var running))
-                            running.RequestClose();
-                    }));
+                        signalGuards.Add(PosixSignalRegistration.Create(signal, context =>
+                        {
+                            context.Cancel = true;
+                            exitSignal = signo;
+                            if (rendererRef.TryGetTarget(out var running))
+                                running.RequestClose();
+                        }));
+                    }
                 }
-            }
-            try
-            {
-                renderer.Run();
-            }
-            finally
-            {
-                foreach (var guard in signalGuards)
-                    guard.Dispose();
-            }
-            try
-            {
-                prewarm.GetAwaiter().GetResult();
+                try
+                {
+                    renderer.Run();
+                }
+                finally
+                {
+                    foreach (var guard in signalGuards)
+                        guard.Dispose();
+                }
+                try
+                {
+                    prewarm.GetAwaiter().GetResult();
+                }
+                catch (Exception error)
+                {
+                    Console.Error.WriteLine($"字形预热失败：{error.Message}");
+                }
+                // 会话在宿主里时由宿主落盘: 客户端这一侧既没有它的事件, 也没有写句柄。
+                if (localHost is null && app.Ctx.Get<SessionStore>(SessionStore.ServiceName, false) is { } localStore)
+                    localStore.Flush(agent.Session).GetAwaiter().GetResult();
+                return exitSignal != 0 ? 128 + exitSignal : 0;
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine($"字形预热失败：{error.Message}");
+                return ReturnGpuUnavailable(app, agents, sessions, agent, error.Message);
             }
-            // 会话在宿主里时由宿主落盘: 客户端这一侧既没有它的事件, 也没有写句柄。
-            if (localHost is null && app.Ctx.Get<SessionStore>(SessionStore.ServiceName, false) is { } localStore)
-                localStore.Flush(agent.Session).GetAwaiter().GetResult();
-            return exitSignal != 0 ? 128 + exitSignal : 0;
         }
-        catch (Exception error)
+        finally
         {
-            return ReturnGpuUnavailable(app, agents, sessions, agent, error.Message);
+            (sessions as IDisposable)?.Dispose();
         }
     }
 

@@ -2456,14 +2456,31 @@ public sealed partial class ChatWindow : IDisposable
         }
         if (string.Equals(subcommand, "edit", StringComparison.OrdinalIgnoreCase))
         {
-            if (!pane.BeginEditQueuedMessage(argument))
-                pane.AppendRaw("  no matching queued message\n");
+            switch (pane.BeginEditQueuedMessageCore(argument))
+            {
+                case ChatPane.QueuedActionResult.Unsupported:
+                    pane.AppendRaw("  queued message editing is not supported by this host\n");
+                    break;
+                case ChatPane.QueuedActionResult.NotFound:
+                    pane.AppendRaw("  no matching queued message\n");
+                    break;
+            }
             return;
         }
         if (string.Equals(subcommand, "cancel", StringComparison.OrdinalIgnoreCase))
         {
-            if (!await pane.CancelQueuedMessageAsync(argument, _lifetime.Token).ConfigureAwait(false))
-                QueueAction(() => pane.AppendRaw("  no matching queued message\n"));
+            switch (await pane.CancelQueuedMessageCoreAsync(argument, _lifetime.Token).ConfigureAwait(false))
+            {
+                case ChatPane.QueuedActionResult.Unsupported:
+                    QueueAction(() => pane.AppendRaw("  queued message cancellation is not supported by this host\n"));
+                    break;
+                case ChatPane.QueuedActionResult.NotFound:
+                    QueueAction(() => pane.AppendRaw("  no matching queued message\n"));
+                    break;
+                case ChatPane.QueuedActionResult.AlreadyConsumed:
+                    QueueAction(() => pane.AppendRaw("  queued message was already consumed\n"));
+                    break;
+            }
             return;
         }
         pane.AppendRaw("  usage: /queue [list | edit [<id>] | cancel [<id>]]\n");

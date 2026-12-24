@@ -87,6 +87,31 @@ internal sealed class HarnessHostFixture : IAsyncDisposable
     public async Task StartHostAsync(CancellationToken cancellationToken)
     {
         _backend = await HarnessRemoteHostBackend.CreateAsync(Environment.App, cancellationToken);
+        ResumeListener(cancellationToken);
+    }
+
+    /** Stops the listener while keeping the underlying backend and its pending decisions/sessions alive. */
+    public async Task PauseListenerAsync()
+    {
+        if (_serving is null || _listener is null)
+            return;
+        await _serving.CancelAsync();
+        try
+        {
+            await _listener;
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        _serving.Dispose();
+        (_serving, _listener) = (null, null);
+    }
+
+    /** Resumes serving the existing backend on Root after PauseListenerAsync. */
+    public void ResumeListener(CancellationToken cancellationToken)
+    {
+        if (_backend is null)
+            throw new InvalidOperationException("host backend is not running");
         var server = new RemoteHostServer(
             new RemoteHostServerOptions(HiddenCapabilities: _hiddenCapabilities),
             _decorateBackend?.Invoke(_backend) ?? _backend);
@@ -98,18 +123,10 @@ internal sealed class HarnessHostFixture : IAsyncDisposable
     /** Stops the listener and the backend; connected clients lose their connection while the application and its sessions stay alive. */
     public async Task StopHostAsync()
     {
-        if (_serving is null || _listener is null || _backend is null)
+        if (_backend is null)
             return;
-        await _serving.CancelAsync();
-        try
-        {
-            await _listener;
-        }
-        catch (OperationCanceledException)
-        {
-        }
+        await PauseListenerAsync();
         await _backend.DisposeAsync();
-        _serving.Dispose();
-        (_serving, _listener, _backend) = (null, null, null);
+        _backend = null;
     }
 }

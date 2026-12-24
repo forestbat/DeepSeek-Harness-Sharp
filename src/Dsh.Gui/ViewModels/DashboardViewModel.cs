@@ -413,9 +413,8 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         try
         {
             var updated = await _actions.SetReadStateAsync(ToRef(card), acknowledgeThroughTurn, manualUnread, CancellationToken.None);
-            if (updated is not null)
-                CompleteReadStateUpdate(card.Machine, card.SessionId, requestSeq, capturedBaseline, updated);
-            SessionReadStateChanged?.Invoke(card);
+            if (updated is not null && CompleteReadStateUpdate(card.Machine, card.SessionId, requestSeq, capturedBaseline, updated))
+                SessionReadStateChanged?.Invoke(card);
         }
         catch (Exception error) when (error is IOException or JsonRpcException or StreamJsonRpc.RemoteRpcException or InvalidOperationException or OperationCanceledException or NotSupportedException)
         {
@@ -433,7 +432,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         return _readStateTracker.BeginRequest(key, currentFleet);
     }
 
-    internal void CompleteReadStateUpdate(
+    internal bool CompleteReadStateUpdate(
         string machine,
         string sessionId,
         long requestSeq,
@@ -442,21 +441,12 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
     {
         var key = (machine, sessionId);
         if (!_cards.TryGetValue(key, out var card))
-            return;
+            return false;
         var latestFleet = FleetSummary(machine, sessionId);
         if (!_readStateTracker.TryComplete(key, requestSeq, card.Session, updated, capturedBaseline, latestFleet, out var merged))
-            return;
+            return false;
         ApplyMergedCardState(card, merged);
-    }
-
-    internal void ApplyReadStateUpdate(string machine, string sessionId, RemoteSessionSummary baseline, RemoteSessionSummary updated)
-    {
-        var key = (machine, sessionId);
-        if (!_cards.TryGetValue(key, out var card))
-            return;
-        var latestFleet = FleetSummary(machine, sessionId);
-        _readStateTracker.RecordExternal(key, baseline, updated, latestFleet);
-        ApplyMergedCardState(card, PendingReadStateTracker<(string, string)>.MergeReadState(card.Session, updated));
+        return true;
     }
 
     private void ApplyMergedCardState(SessionCardViewModel card, RemoteSessionSummary merged)

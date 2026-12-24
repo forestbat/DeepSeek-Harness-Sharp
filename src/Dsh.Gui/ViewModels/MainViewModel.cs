@@ -124,6 +124,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private readonly Dictionary<string, (string Machine, string SessionId)> _pendingDialogSessions = new(StringComparer.Ordinal);
     private readonly HashSet<string> _submittedDecisionRequestIds = new(StringComparer.Ordinal);
     private readonly HashSet<string> _flushedQuestionDrafts = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, AskUserQuestionAnswer> _pendingDismissCancels = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _dismissCancelInFlight = new(StringComparer.Ordinal);
+    private readonly CancellationTokenSource _disposeCancellation = new();
+    internal TimeSpan QueuedMutationTimeout { get; set; } = TimeSpan.FromSeconds(10);
     private readonly Dictionary<(string Machine, string SessionId), int> _lastAutoAckedTurn = [];
     private readonly PendingReadStateTracker<string> _localReadTracker = new(StringComparer.Ordinal);
     private readonly Dictionary<string, RemoteSessionSummary> _lastNodeSummaries = new(StringComparer.Ordinal);
@@ -1067,7 +1071,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             return;
         }
         // Switch first so _pendingChatOpenTarget is armed before Page flips to Chat (prevents clearing the outgoing session's unread state).
-        if (ReferenceEquals(_selectedSession, node))
+        if (ReferenceEquals(SelectedSession, node))
             _ = SwitchToAsync(node);
         else
             SelectedSession = node;
@@ -1720,6 +1724,9 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private async Task DisposeCoreAsync()
     {
         _disposed = true;
+        _disposeCancellation.Cancel();
+        _pendingDismissCancels.Clear();
+        _dismissCancelInFlight.Clear();
         Workbench.DetachViewModel(this);
         if (_ownsWorkbench)
             Workbench.Dispose();
@@ -1767,6 +1774,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         finally
         {
             await Workspace.DisposeAsync();
+            _disposeCancellation.Dispose();
         }
     }
 
@@ -2094,6 +2102,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             var dialog = _pendingDialogs[id];
             _pendingDialogs.Remove(id);
+            _pendingDismissCancels.Remove(id);
             var submittedHere = _submittedDecisionRequestIds.Remove(id);
             if (_pendingDialogSessions.Remove(id, out var targetSession))
             {
@@ -2108,9 +2117,16 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         }
         if (_disposed || DecisionRequested is null)
             return;
-        var supportsCancellation = _chat.Fleet.Find(_chat.Machine)?.Hello?.Capabilities?.Contains(DecisionProtocol.Capability) == true;
+        var machine = _chat.Fleet.Find(_chat.Machine);
+        var supportsCancellation = machine?.Hello?.Capabilities?.Contains(DecisionProtocol.Capability) == true;
         foreach (var item in pending)
         {
+            if (_pendingDismissCancels.TryGetValue(item.RequestId, out var pendingCancel))
+            {
+                if (machine?.State == MachineConnectionState.Connected && _dismissCancelInFlight.Add(item.RequestId))
+                    _ = RetryDismissQuestionAsync(item, pendingCancel);
+                continue;
+            }
             if (_pendingDialogs.TryGetValue(item.RequestId, out var existing))
             {
                 existing?.SetCancellationSupported(supportsCancellation);
@@ -2137,31 +2153,49 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private async Task AnswerPendingAsync(FleetPendingItem item, DecisionViewModel decision)
     {
         var draftKey = AskUserDraftKey(item.Machine, item.SessionId, item.RequestId);
+        object? result = null;
         try
         {
-            var result = await DecisionRequested!(decision);
+            result = await DecisionRequested!(decision);
             if (_disposed || decision.IsSuperseded || !_pendingDialogs.ContainsKey(item.RequestId))
                 return;
-            if (result is AskUserQuestionAnswer { IsDismissed: true } or null && decision.Kind == DecisionKind.Question)
+            var isQuestionDismissed = decision.Kind == DecisionKind.Question && result is AskUserQuestionAnswer { IsDismissed: true } or null;
+            var isQuestionSubmit = decision.Kind == DecisionKind.Question && result is AskUserQuestionAnswer { IsDismissed: false };
+            if (isQuestionDismissed)
             {
                 FlushUnfinishedQuestionDraft(item.RequestId, item.SessionId, draftKey, decision);
                 _pendingDialogs[item.RequestId] = null;
             }
-            if (result is AskUserQuestionAnswer { IsDismissed: false })
+            else if (isQuestionSubmit)
+            {
                 _submittedDecisionRequestIds.Add(item.RequestId);
-            var client = await _chat.ClientAsync();
+            }
+            using var timeoutCts = CreateMutationTimeout();
+            var client = await _chat.ClientAsync(timeoutCts.Token);
             if (_disposed || decision.IsSuperseded || !_pendingDialogs.ContainsKey(item.RequestId))
                 return;
             if (item.Approval is not null && result is ApprovalOutcome outcome)
+            {
                 await client.RespondApprovalAsync(item.RequestId,
                     outcome is ApprovalOutcome.AllowedOnce or ApprovalOutcome.AllowedForSession,
+                    cancellationToken: timeoutCts.Token,
                     rememberForSession: outcome is ApprovalOutcome.AllowedForSession,
                     cancelled: outcome is ApprovalOutcome.Cancelled);
+            }
             else if (result is AskUserQuestionAnswer answer)
+            {
                 await client.RespondQuestionAsync(item.RequestId,
                     [.. answer.Answers.Select(value => new RemoteQuestionAnswerItem(value.Id, value.Selected, value.Custom))],
+                    cancellationToken: timeoutCts.Token,
                     status: answer.Status, reason: answer.Reason);
-            if (result is AskUserQuestionAnswer { IsDismissed: false })
+            }
+            else if (decision.Kind == DecisionKind.Question)
+            {
+                await client.RespondQuestionAsync(item.RequestId, [],
+                    cancellationToken: timeoutCts.Token,
+                    status: AskUserQuestionAnswer.Dismissed.Status, reason: AskUserQuestionAnswer.Dismissed.Reason);
+            }
+            if (isQuestionSubmit)
                 _askUserDrafts.Remove(draftKey);
             if (_pendingDialogs.ContainsKey(item.RequestId))
                 _pendingDialogs[item.RequestId] = null;
@@ -2169,42 +2203,97 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         catch (Exception error)
         {
             _submittedDecisionRequestIds.Remove(item.RequestId);
-            if (!_disposed)
+            if (_disposed)
+                return;
+            var hadPending = _pendingDialogs.ContainsKey(item.RequestId);
+            var isQuestionDismissed = decision.Kind == DecisionKind.Question && result is AskUserQuestionAnswer { IsDismissed: true } or null;
+            var isConnected = _chat.Fleet.Find(item.Machine)?.State == MachineConnectionState.Connected;
+            if (hadPending && isQuestionDismissed && !isConnected)
             {
-                var hadPending = _pendingDialogs.TryGetValue(item.RequestId, out _);
-                if (hadPending)
-                {
-                    if (decision.Kind == DecisionKind.Question)
-                    {
-                        FlushUnfinishedQuestionDraft(item.RequestId, item.SessionId, draftKey, decision);
-                        _pendingDialogs[item.RequestId] = null;
-                    }
-                    else
-                    {
-                        _pendingDialogs.Remove(item.RequestId);
-                        _pendingDialogSessions.Remove(item.RequestId);
-                        _flushedQuestionDrafts.Remove(item.RequestId);
-                    }
-                }
-                StatusText = $"决定提交失败: {error.Message}";
-                if (hadPending && decision.Kind == DecisionKind.Approval)
-                {
-                    try
-                    {
-                        RefreshPendingDialogs();
-                    }
-                    catch (Exception refreshError)
-                    {
-                        _ctx.LoggerFor("gui").Warn($"pending dialogs refresh failed: {refreshError.Message}");
-                    }
-                }
+                _pendingDismissCancels[item.RequestId] = result as AskUserQuestionAnswer ?? AskUserQuestionAnswer.Dismissed;
+                _pendingDialogs[item.RequestId] = null;
+                StatusText = $"取消请求将在重连后重试: {error.Message}";
+                return;
             }
+            if (hadPending)
+            {
+                if (decision.Kind == DecisionKind.Question && !isQuestionDismissed)
+                {
+                    foreach (var question in decision.Questions)
+                        UpdateAskUserDraft(draftKey, question);
+                    if (!isConnected)
+                        FlushUnfinishedQuestionDraft(item.RequestId, item.SessionId, draftKey, decision, clearSavedDraft: false);
+                    else
+                        _flushedQuestionDrafts.Remove(item.RequestId);
+                }
+                _pendingDialogs.Remove(item.RequestId);
+                _pendingDialogSessions.Remove(item.RequestId);
+            }
+            StatusText = $"决定提交失败: {error.Message}";
+            if (hadPending && isConnected)
+                TryRefreshPendingDialogsSafely();
         }
     }
 
-    private void FlushUnfinishedQuestionDraft(string requestId, string sessionId, string draftKey, DecisionViewModel? dialog)
+    private CancellationTokenSource CreateMutationTimeout(CancellationToken cancellationToken = default)
     {
-        _askUserDrafts.Remove(draftKey);
+        var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCancellation.Token, cancellationToken);
+        timeoutCts.CancelAfter(QueuedMutationTimeout);
+        return timeoutCts;
+    }
+
+    private async Task RetryDismissQuestionAsync(FleetPendingItem item, AskUserQuestionAnswer cancelAnswer)
+    {
+        try
+        {
+            using var timeoutCts = CreateMutationTimeout();
+            var client = await _chat.ClientAsync(timeoutCts.Token);
+            if (_disposed)
+                return;
+            await client.RespondQuestionAsync(
+                item.RequestId,
+                [.. cancelAnswer.Answers.Select(value => new RemoteQuestionAnswerItem(value.Id, value.Selected, value.Custom))],
+                cancellationToken: timeoutCts.Token,
+                status: cancelAnswer.Status,
+                reason: cancelAnswer.Reason);
+            if (!_disposed)
+                _pendingDismissCancels.Remove(item.RequestId);
+        }
+        catch (Exception error)
+        {
+            if (_disposed)
+                return;
+            var isConnected = _chat.Fleet.Find(item.Machine)?.State == MachineConnectionState.Connected;
+            if (!isConnected)
+                return;
+            _pendingDismissCancels.Remove(item.RequestId);
+            _pendingDialogs.Remove(item.RequestId);
+            _pendingDialogSessions.Remove(item.RequestId);
+            StatusText = $"取消请求失败: {error.Message}";
+            TryRefreshPendingDialogsSafely();
+        }
+        finally
+        {
+            _dismissCancelInFlight.Remove(item.RequestId);
+        }
+    }
+
+    private void TryRefreshPendingDialogsSafely()
+    {
+        try
+        {
+            RefreshPendingDialogs();
+        }
+        catch (Exception refreshError)
+        {
+            _ctx.LoggerFor("gui").Warn($"pending dialogs refresh failed: {refreshError.Message}");
+        }
+    }
+
+    private void FlushUnfinishedQuestionDraft(string requestId, string sessionId, string draftKey, DecisionViewModel? dialog, bool clearSavedDraft = true)
+    {
+        if (clearSavedDraft)
+            _askUserDrafts.Remove(draftKey);
         if (!_flushedQuestionDrafts.Add(requestId) || dialog is not { Kind: DecisionKind.Question })
             return;
         if (dialog.BuildIncompleteDraftSummary() is { Length: > 0 } summary)
@@ -3311,9 +3400,9 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     }
 
     [RelayCommand]
-    private async Task CommitQueuedEditAsync(MessageViewModel? message)
+    private async Task CommitQueuedEditAsync(MessageViewModel? message, CancellationToken cancellationToken = default)
     {
-        if (message is not { QueuedMessageId: { Length: > 0 } messageId })
+        if (_disposed || message is not { QueuedMessageId: { Length: > 0 } messageId })
             return;
         var editedText = message.QueuedEditDraft.Trim();
         if (editedText.Length == 0)
@@ -3333,9 +3422,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _suppressQueueReclaimIds.Add(suppressKey);
         try
         {
+            using var timeoutCts = CreateMutationTimeout(cancellationToken);
             var connection = _chat.Fleet.Find(machine) ?? throw new InvalidOperationException($"找不到机器 {machine}");
-            var lease = await connection.WaitConnectedAsync(CancellationToken.None);
-            var result = await lease.Client.SessionEditing.EditQueuedMessageAsync(sessionId, messageId, expandedText);
+            var lease = await connection.WaitConnectedAsync(timeoutCts.Token);
+            var result = await lease.Client.SessionEditing.EditQueuedMessageAsync(sessionId, messageId, expandedText, timeoutCts.Token);
             if (!result.Changed)
             {
                 AppendTextToSessionDraft(sessionId, editedText);
@@ -3345,6 +3435,14 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             {
                 SetSessionStatus(session, "已更新排队消息");
             }
+        }
+        catch (OperationCanceledException) when (!_disposed)
+        {
+            AppendTextToSessionDraft(sessionId, editedText);
+            SetSessionStatus(session, "更新排队消息超时或已取消，未提交修改已保留到草稿");
+        }
+        catch (OperationCanceledException)
+        {
         }
         catch (Exception error)
         {
@@ -3358,9 +3456,9 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     }
 
     [RelayCommand]
-    private async Task CancelQueuedMessageAsync(MessageViewModel? message)
+    private async Task CancelQueuedMessageAsync(MessageViewModel? message, CancellationToken cancellationToken = default)
     {
-        if (message is not { QueuedMessageId: { Length: > 0 } messageId })
+        if (_disposed || message is not { QueuedMessageId: { Length: > 0 } messageId })
             return;
         var machine = _chat.Machine;
         var session = _chat.Id;
@@ -3376,10 +3474,18 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         _suppressQueueReclaimIds.Add(suppressKey);
         try
         {
+            using var timeoutCts = CreateMutationTimeout(cancellationToken);
             var connection = _chat.Fleet.Find(machine) ?? throw new InvalidOperationException($"找不到机器 {machine}");
-            var lease = await connection.WaitConnectedAsync(CancellationToken.None);
-            var result = await lease.Client.SessionEditing.CancelQueuedMessageAsync(sessionId, messageId);
+            var lease = await connection.WaitConnectedAsync(timeoutCts.Token);
+            var result = await lease.Client.SessionEditing.CancelQueuedMessageAsync(sessionId, messageId, timeoutCts.Token);
             SetSessionStatus(session, result.Changed ? "已取消排队消息" : "原排队消息已被读取");
+        }
+        catch (OperationCanceledException) when (!_disposed)
+        {
+            SetSessionStatus(session, "取消排队消息超时或已取消");
+        }
+        catch (OperationCanceledException)
+        {
         }
         catch (Exception error)
         {

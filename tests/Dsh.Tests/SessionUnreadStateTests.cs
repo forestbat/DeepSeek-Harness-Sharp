@@ -215,7 +215,7 @@ public sealed class SessionUnreadStateTests : IDisposable
         await using var host = await HarnessHostFixture.CreateAsync("rtuiinc", token);
         var client = await host.ConnectAsync("tui-inc", token);
         var created = await client.CreateSessionAsync(host.Environment.App.Home.Root, token);
-        var sessions = new RemoteTuiSessions(client, new Context());
+        using var sessions = new RemoteTuiSessions(client, new Context());
         var changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         sessions.SummariesChanged += () => changed.TrySetResult();
         await changed.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
@@ -239,6 +239,68 @@ public sealed class SessionUnreadStateTests : IDisposable
 
         await sessions.DeleteAsync(created.Id, token);
         Assert.DoesNotContain(await sessions.ListSummariesAsync(token), s => s.SessionId == created.Id);
+    }
+
+    [Fact(Timeout = 10000)]
+    public async Task LocalTuiSessions_SurvivesUnwritableDirectory_AndFlushesCompletionStateOnDispose()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var ctx = new Context();
+        _ = new SessionStore(ctx);
+        var agents = new AgentRegistry(ctx);
+        _ = new AgentLoop(ctx);
+        CommandsService.Register(ctx);
+
+        var home = HarnessHome.Resolve(_homeDir);
+        Directory.CreateDirectory(home.Root);
+        var blockerFile = home.HostPath;
+        await File.WriteAllTextAsync(blockerFile, "not-a-directory", token);
+
+        var agent = await TuiTestHarness.CreateAgentAsync(agents, token);
+        var externalSessions = new LocalTuiSessions(null, agents, ctx, home);
+
+        // ChatWindow with injected externalSessions must not dispose it on window exit; TuiRunner/owner disposes later.
+        using (var chat = new ChatWindow(ctx, agent, home, sessions: externalSessions))
+        {
+            agent.Session.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
+            chat.DrainUi();
+        }
+
+        // Recording state while HostPath is blocked must not fault _saver or break subsequent recovery/final flush.
+        externalSessions.RecordLocalCompletion(agent.Id.Value, failed: true, acknowledgeIfNotManualUnread: false);
+        await Task.Delay(50, token);
+        File.Delete(blockerFile);
+        externalSessions.RecordLocalCompletion(agent.Id.Value, failed: false, acknowledgeIfNotManualUnread: false);
+        await externalSessions.DisposeAsync();
+
+        await using var reloaded = new LocalTuiSessions(null, agents, ctx, home);
+        var listed = await reloaded.ListSummariesAsync(token);
+        var restored = Assert.Single(listed, item => item.SessionId == agent.Id.Value);
+        Assert.Equal(3, restored.CompletedTurn);
+        Assert.False(restored.LastCompletionFailed);
+    }
+
+    [Fact(Timeout = 10000)]
+    public async Task RemoteTuiSessions_DisposeStopsPushLoopsCleanly_AndTuiRunnerEarlyReturnDisposesSessions()
+    {
+        var token = TestContext.Current.CancellationToken;
+        await using var host = await HarnessHostFixture.CreateAsync("rtuidisp", token);
+        var client = await host.ConnectAsync("tui-dispose", token);
+        var created = await client.CreateSessionAsync(host.Environment.App.Home.Root, token);
+
+        var ctx = new Context();
+        var remoteSessions = new RemoteTuiSessions(client, ctx);
+        var firstChanged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        remoteSessions.SessionChanged += _ => firstChanged.TrySetResult();
+        await firstChanged.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+        await remoteSessions.DeleteAsync(created.Id, token);
+
+        // Dispose while push stream is active must stop background loops before disposing _lifetime CTS.
+        remoteSessions.Dispose();
+
+        // TuiRunner resume failure early return cleanly disposes its created RemoteTuiSessions without hanging or faulting.
+        var exitCode = await TuiRunner.Run(host.Environment.App, host.Environment.App.Home.Root, resumeSessionId: "missing-session-id", localHost: client);
+        Assert.Equal(1, exitCode);
     }
 
     private static async Task<RemoteSessionSummary> WaitForSummaryAsync(

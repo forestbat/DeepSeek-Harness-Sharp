@@ -118,7 +118,6 @@ public sealed class LocalTuiSessions : ITuiSessions, IDisposable, IAsyncDisposab
     private long _flushedGeneration;
     private bool _disposed;
     private Action? _changed;
-    private Action? _summariesChanged;
     private Action<RemoteSessionChange>? _sessionChanged;
 
     /** 本地进程自己跑着这些子代理: 第一次有人订阅时挂上运行时的全局"树变了"通知(登记随组合释放)。 */
@@ -134,10 +133,10 @@ public sealed class LocalTuiSessions : ITuiSessions, IDisposable, IAsyncDisposab
         _saver = SaveLoopAsync();
     }
 
-    public event Action? SummariesChanged
+    event Action? ITuiSessions.SummariesChanged
     {
-        add => _summariesChanged += value;
-        remove => _summariesChanged -= value;
+        add { }
+        remove { }
     }
 
     public event Action<RemoteSessionChange>? SessionChanged
@@ -446,8 +445,24 @@ public sealed class LocalTuiSessions : ITuiSessions, IDisposable, IAsyncDisposab
 
     private async Task SaveLoopAsync()
     {
-        await foreach (var _ in _saveRequests.Reader.ReadAllAsync().ConfigureAwait(false))
-            await WriteLatestStatesAsync(targetGeneration: null, CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            await foreach (var _ in _saveRequests.Reader.ReadAllAsync().ConfigureAwait(false))
+            {
+                try
+                {
+                    await WriteLatestStatesAsync(targetGeneration: null, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception error)
+                {
+                    _ctx.LoggerFor("tui").Warn($"failed to flush local read state: {error.Message}");
+                }
+            }
+        }
+        catch (Exception error)
+        {
+            _ctx.LoggerFor("tui").Warn($"local read state background saver stopped: {error.Message}");
+        }
     }
 
     private Task FlushGenerationAsync(long targetGeneration, CancellationToken cancellationToken)
@@ -457,7 +472,14 @@ public sealed class LocalTuiSessions : ITuiSessions, IDisposable, IAsyncDisposab
     {
         if (_statePath is null)
             return;
-        await _saveGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await _saveGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
         try
         {
             string json;
@@ -469,12 +491,13 @@ public sealed class LocalTuiSessions : ITuiSessions, IDisposable, IAsyncDisposab
                     return;
                 json = JsonSerializer.Serialize(_readStates, LocalReadStateJsonContext.Default.DictionaryStringLocalReadState);
             }
-            var directory = Path.GetDirectoryName(_statePath);
-            if (!string.IsNullOrEmpty(directory))
-                Directory.CreateDirectory(directory);
-            var temp = $"{_statePath}.{Guid.NewGuid():N}.tmp";
+            string? temp = null;
             try
             {
+                var directory = Path.GetDirectoryName(_statePath);
+                if (!string.IsNullOrEmpty(directory))
+                    Directory.CreateDirectory(directory);
+                temp = $"{_statePath}.{Guid.NewGuid():N}.tmp";
                 await File.WriteAllTextAsync(temp, json, cancellationToken).ConfigureAwait(false);
                 File.Move(temp, _statePath, overwrite: true);
                 lock (_stateGate)
@@ -491,7 +514,7 @@ public sealed class LocalTuiSessions : ITuiSessions, IDisposable, IAsyncDisposab
             {
                 try
                 {
-                    if (File.Exists(temp))
+                    if (temp is not null && File.Exists(temp))
                         File.Delete(temp);
                 }
                 catch (Exception cleanupError) when (cleanupError is IOException or UnauthorizedAccessException)
@@ -570,9 +593,29 @@ public sealed class LocalTuiSessions : ITuiSessions, IDisposable, IAsyncDisposab
             _disposed = true;
         }
         _saveRequests.Writer.TryComplete();
-        _saver.GetAwaiter().GetResult();
-        WriteLatestStatesAsync(targetGeneration: null, CancellationToken.None).GetAwaiter().GetResult();
-        _saveGate.Dispose();
+        try
+        {
+            try
+            {
+                _saver.GetAwaiter().GetResult();
+            }
+            catch (Exception error)
+            {
+                _ctx.LoggerFor("tui").Warn($"failed waiting for local read state saver: {error.Message}");
+            }
+            try
+            {
+                WriteLatestStatesAsync(targetGeneration: null, CancellationToken.None).GetAwaiter().GetResult();
+            }
+            catch (Exception error)
+            {
+                _ctx.LoggerFor("tui").Warn($"failed flushing local read state on dispose: {error.Message}");
+            }
+        }
+        finally
+        {
+            _saveGate.Dispose();
+        }
     }
 
     public async ValueTask DisposeAsync()
@@ -584,9 +627,29 @@ public sealed class LocalTuiSessions : ITuiSessions, IDisposable, IAsyncDisposab
             _disposed = true;
         }
         _saveRequests.Writer.TryComplete();
-        await _saver.ConfigureAwait(false);
-        await WriteLatestStatesAsync(targetGeneration: null, CancellationToken.None).ConfigureAwait(false);
-        _saveGate.Dispose();
+        try
+        {
+            try
+            {
+                await _saver.ConfigureAwait(false);
+            }
+            catch (Exception error)
+            {
+                _ctx.LoggerFor("tui").Warn($"failed waiting for local read state saver: {error.Message}");
+            }
+            try
+            {
+                await WriteLatestStatesAsync(targetGeneration: null, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception error)
+            {
+                _ctx.LoggerFor("tui").Warn($"failed flushing local read state on dispose: {error.Message}");
+            }
+        }
+        finally
+        {
+            _saveGate.Dispose();
+        }
     }
 
     public Task<string> ForkAsync(string sessionId, long seq, CancellationToken cancellationToken, string? cwd = null)
@@ -767,6 +830,7 @@ public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSe
             {
                 _cacheEpoch++;
                 _cache.Clear();
+                _mutationEpoch.Clear();
                 foreach (var item in snapshot)
                 {
                     if (!item.Header.IsSubagent)
@@ -779,11 +843,19 @@ public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSe
             }
             else if (change.Session is { } session && !session.Header.IsSubagent)
             {
-                _mutationEpoch[session.SessionId] = ++_cacheEpoch;
                 if (session.Deleted)
+                {
                     _cache.Remove(session.SessionId);
+                    if (_hasSnapshot)
+                        _mutationEpoch.Remove(session.SessionId);
+                    else
+                        _mutationEpoch[session.SessionId] = ++_cacheEpoch;
+                }
                 else
+                {
+                    _mutationEpoch[session.SessionId] = ++_cacheEpoch;
                     _cache[session.SessionId] = session;
+                }
             }
         }
     }
@@ -861,6 +933,7 @@ public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSe
                 if (!session.Header.IsSubagent && _mutationEpoch.GetValueOrDefault(session.SessionId) <= fetchEpoch)
                     _cache[session.SessionId] = session;
             }
+            _mutationEpoch.Clear();
             _hasSnapshot = true;
             return [.. _cache.Values.OrderByDescending(item => item.LastActivityAt)];
         }
@@ -896,7 +969,10 @@ public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSe
         RemoteSessionSummary? deletedSummary = null;
         lock (_cacheGate)
         {
-            _mutationEpoch[sessionId] = ++_cacheEpoch;
+            if (_hasSnapshot)
+                _mutationEpoch.Remove(sessionId);
+            else
+                _mutationEpoch[sessionId] = ++_cacheEpoch;
             if (_cache.Remove(sessionId, out var removed))
                 deletedSummary = removed with { Deleted = true };
         }
@@ -924,14 +1000,37 @@ public sealed class RemoteTuiSessions(IWorkspaceHost host, Context ctx) : ITuiSe
 
     public void Dispose()
     {
+        Task? pushes;
+        Task? summaryPushes;
         lock (_pushGate)
         {
             if (_disposed)
                 return;
             _disposed = true;
+            pushes = _pushes;
+            summaryPushes = _summaryPushes;
         }
         _lifetime.Cancel();
-        _lifetime.Dispose();
+        var pending = (pushes, summaryPushes) switch
+        {
+            (not null, not null) => Task.WhenAll(pushes, summaryPushes),
+            (not null, null) => pushes,
+            (null, not null) => summaryPushes,
+            _ => Task.CompletedTask,
+        };
+        var completed = true;
+        try
+        {
+            completed = pending.Wait(TimeSpan.FromSeconds(5));
+        }
+        catch (AggregateException)
+        {
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        if (completed)
+            _lifetime.Dispose();
     }
 
     /** 分叉在宿主侧执行(`/timestamp fork` 认的是真正持有会话的那个进程); 结果里带回新会话 id。 */

@@ -14,6 +14,7 @@ using Dsh.Interaction;
 using Dsh.Transport;
 using Dsh.Llm;
 using Dsh.RemoteHost;
+using Dsh.Tui;
 
 namespace Dsh.Tests;
 
@@ -334,6 +335,29 @@ public sealed class RemoteHostCapabilityTests
         using var editArgs = JsonDocument.Parse($$$$"""{"sessionId":{{{{JsonSerializer.Serialize(created.Id)}}}},"messageId":"msg-1","text":"edited"}""");
         var wireInbox = await Assert.ThrowsAsync<RemoteMethodNotFoundException>(() => client.ForwardAsync(SessionEditingProtocol.MethodSessionInboxEdit, editArgs.RootElement, token));
         Assert.Equal(JsonRpcErrorCode.MethodNotFound, wireInbox.ErrorCode);
+
+        // TUI /queue edit and /queue cancel on legacy host report unsupported instead of "no matching queued message".
+        var clientCtx = new Context();
+        _ = new SessionStore(clientCtx);
+        using var remoteAgent = await RemoteAgent.OpenAsync(clientCtx, client, created.Id, new AgentOptions("test-provider", "test-model"), token);
+        using var tuiAgents = new RemoteTuiAgents(client, clientCtx);
+        using var tuiSessions = new RemoteTuiSessions(client, clientCtx);
+        using var chat = new ChatWindow(clientCtx, remoteAgent, environment.App.Home, agents: tuiAgents, sessions: tuiSessions);
+        chat.DrainUi();
+
+        chat.RunSlashCommand(chat.InputPane, "/queue edit");
+        chat.RunSlashCommand(chat.InputPane, "/queue cancel");
+        for (var attempt = 0; attempt < 500
+            && !chat.InputPane.SnapshotLines().Any(line => line.Contains("queued message cancellation is not supported by this host", StringComparison.Ordinal));
+            attempt++)
+        {
+            chat.DrainUi();
+            await Task.Delay(10, token);
+        }
+        chat.DrainUi();
+        var lines = chat.InputPane.SnapshotLines();
+        Assert.Contains(lines, line => line.Contains("queued message editing is not supported by this host", StringComparison.Ordinal));
+        Assert.DoesNotContain(lines, line => line.Contains("no matching queued message", StringComparison.Ordinal));
     }
 
     private sealed class LegacySessionEditingBackend(IRemoteSessionEditingBackend backend) : IRemoteSessionEditingBackend

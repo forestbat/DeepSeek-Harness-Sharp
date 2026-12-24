@@ -139,6 +139,7 @@ public sealed class ChatPaneScrollStabilityTests : IDisposable
         // 走真实发送路径: 用户消息气泡由输入回显渲染, 与 /timestamp jump 的目标一致。
         pane.Input = "请检查构建";
         pane.HandleKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+        await agent.WhenIdle();
         chat.DrainUi();
         for (var index = 20; index < 60; index++)
             agent.Session.Append(new AssistantChunkPayload(2, index, new StreamChunk.TextDelta(0, $"后续 {index}")));
@@ -162,6 +163,7 @@ public sealed class ChatPaneScrollStabilityTests : IDisposable
     {
         var ctx = new Context();
         _ = new SessionStore(ctx);
+        _ = new SystemPrompt(ctx, new SystemPromptConfig());
         var agents = new AgentRegistry(ctx);
         _ = new AgentLoop(ctx);
         CommandsService.Register(ctx);

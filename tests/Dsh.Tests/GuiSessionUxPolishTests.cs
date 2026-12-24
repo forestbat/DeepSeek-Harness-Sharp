@@ -368,4 +368,223 @@ public sealed class GuiSessionUxPolishTests
         => viewModel.Workspaces
             .SelectMany(group => group.Sessions)
             .FirstOrDefault(node => node.SessionId.Value == sessionId);
+
+    [Fact]
+    public async Task Gui_AskUser_PreservesRetryabilityOnSubmitAndOnlineCancelFailure_AndRetriesDismissCancelOnReconnect()
+        => await HeadlessGui.RunAsync(async () =>
+        {
+            await using var host = await HarnessHostFixture.CreateAsync("gaskretry", Ct);
+            await using var gui = await GuiTestEnvironment.CreateIsolatedAsync();
+            var fastReconnect = FleetConnectionTests.TestOptions with
+            {
+                ClientName = "ux-gui-ask-retry",
+                InitialBackoff = TimeSpan.FromMilliseconds(50),
+                MaxBackoff = TimeSpan.FromMilliseconds(150),
+            };
+            await using var fleet = new FleetWorkspace(new FleetWorkspaceServices(
+                new MachineStore(gui.App.Home),
+                fastReconnect,
+                () => new FleetClient([MachineSpec.Local(host.Root)], fastReconnect)));
+            fleet.Start();
+            var chat = await HostChatSession.OpenAsync(fleet, host.Environment.App.Home.Root, null, Ct);
+            await using var viewModel = new MainViewModel(gui.App, chat);
+            viewModel.QueuedMutationTimeout = TimeSpan.FromMilliseconds(300);
+            viewModel.ShowChatCommand.Execute(null);
+            var questions = host.Environment.App.Ctx.Get<UserQuestionService>(UserQuestionService.ServiceName)!;
+
+            // 1. Submit failure preserves draft and re-opens dialog for a second successful attempt instead of writing null sentinel.
+            var submitAttempt = 0;
+            var firstSubmitPrompted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseFirstSubmit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var secondRestoredText = "";
+            viewModel.DecisionRequested += async decision =>
+            {
+                var attempt = Interlocked.Increment(ref submitAttempt);
+                if (attempt == 1)
+                {
+                    decision.Questions[0].CustomText = "keep my answer";
+                    firstSubmitPrompted.TrySetResult();
+                    await releaseFirstSubmit.Task;
+                    return new AskUserQuestionAnswer([new AskUserQuestionAnswerItem(decision.Questions[0].Item.Id, [], "keep my answer")]);
+                }
+                secondRestoredText = decision.Questions[0].CustomText;
+                return new AskUserQuestionAnswer([new AskUserQuestionAnswerItem(decision.Questions[0].Item.Id, [], secondRestoredText)]);
+            };
+
+            var askTask1 = questions.Ask(
+                new AskUserQuestionRequest([new("q1", "Question 1")], RemoteHostMultiClientTests.Agent(host, viewModel.CurrentSessionId.Value)),
+                Ct);
+            await GuiTestEnvironment.PumpAsync(firstSubmitPrompted.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+            await host.PauseListenerAsync();
+            releaseFirstSubmit.TrySetResult();
+            await GuiTestEnvironment.WaitForAsync(viewModel, () => viewModel.StatusText.StartsWith("决定提交失败", StringComparison.Ordinal));
+            Assert.False(askTask1.IsCompleted);
+            Assert.Contains("keep my answer", viewModel.Composer.Input, StringComparison.Ordinal);
+
+            host.ResumeListener(Ct);
+            var answer1 = await GuiTestEnvironment.PumpAsync(askTask1.WaitAsync(TimeSpan.FromSeconds(15), Ct));
+            Assert.Equal("keep my answer", secondRestoredText);
+            Assert.Equal("keep my answer", Assert.Single(answer1.Answers).Custom);
+
+            // 2. Offline dismiss flushes draft once, suppresses popup while offline, and retries cancel RPC on reconnect.
+            await using var dismissFleetHost = await HarnessHostFixture.CreateAsync("gaskoff", Ct);
+            await using var dismissGui = await GuiTestEnvironment.CreateIsolatedAsync();
+            await using var dismissFleet = new FleetWorkspace(new FleetWorkspaceServices(
+                new MachineStore(dismissGui.App.Home),
+                fastReconnect,
+                () => new FleetClient([MachineSpec.Local(dismissFleetHost.Root)], fastReconnect)));
+            dismissFleet.Start();
+            var dismissChat = await HostChatSession.OpenAsync(dismissFleet, dismissFleetHost.Environment.App.Home.Root, null, Ct);
+            await using var dismissVm = new MainViewModel(dismissGui.App, dismissChat);
+            dismissVm.QueuedMutationTimeout = TimeSpan.FromMilliseconds(300);
+            var dismissQuestions = dismissFleetHost.Environment.App.Ctx.Get<UserQuestionService>(UserQuestionService.ServiceName)!;
+
+            var dismissShown = 0;
+            var dismissOpened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var triggerDismiss = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            dismissVm.DecisionRequested += decision =>
+            {
+                dismissShown++;
+                decision.Questions[0].CustomText = "offline dismiss note";
+                dismissOpened.TrySetResult();
+                return triggerDismiss.Task;
+            };
+            var askTask2 = dismissQuestions.Ask(
+                new AskUserQuestionRequest([new("q2", "Dismiss online")], RemoteHostMultiClientTests.Agent(dismissFleetHost, dismissVm.CurrentSessionId.Value)),
+                Ct);
+            await GuiTestEnvironment.PumpAsync(dismissOpened.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+            await dismissFleetHost.PauseListenerAsync();
+            triggerDismiss.TrySetResult(AskUserQuestionAnswer.Dismissed);
+            await GuiTestEnvironment.WaitForAsync(
+                dismissVm,
+                () => dismissVm.Composer.Input.Contains("offline dismiss note", StringComparison.Ordinal)
+                    && dismissVm.StatusText.StartsWith("取消请求将在重连后重试", StringComparison.Ordinal));
+            Assert.Equal(1, dismissShown);
+
+            dismissFleetHost.ResumeListener(Ct);
+            var dismissedAnswer = await GuiTestEnvironment.PumpAsync(askTask2.WaitAsync(TimeSpan.FromSeconds(15), Ct));
+            Assert.True(dismissedAnswer.IsDismissed);
+            Assert.Equal(1, dismissShown);
+
+            // 3. Connected host rejecting cancel (legacy capability missing) clears null sentinel so user can still submit.
+            await using var legacyHost = await HarnessHostFixture.CreateAsync("gaskleg", Ct, hiddenCapabilities: [DecisionProtocol.Capability]);
+            await using var legacyGui = await GuiTestEnvironment.CreateIsolatedAsync();
+            await using var legacyFleet = new FleetWorkspace(new FleetWorkspaceServices(
+                new MachineStore(legacyGui.App.Home),
+                fastReconnect,
+                () => new FleetClient([MachineSpec.Local(legacyHost.Root)], fastReconnect)));
+            legacyFleet.Start();
+            var legacyChat = await HostChatSession.OpenAsync(legacyFleet, legacyHost.Environment.App.Home.Root, null, Ct);
+            await using var legacyVm = new MainViewModel(legacyGui.App, legacyChat);
+            var legacyQuestions = legacyHost.Environment.App.Ctx.Get<UserQuestionService>(UserQuestionService.ServiceName)!;
+            var legacyAttempt = 0;
+            legacyVm.DecisionRequested += decision => Task.FromResult<object?>(
+                Interlocked.Increment(ref legacyAttempt) == 1
+                    ? AskUserQuestionAnswer.Dismissed
+                    : new AskUserQuestionAnswer([new AskUserQuestionAnswerItem(decision.Questions[0].Item.Id, [], "fallback submit")]));
+            var askTask3 = legacyQuestions.Ask(
+                new AskUserQuestionRequest([new("q3", "Legacy cancel fallback")], RemoteHostMultiClientTests.Agent(legacyHost, legacyVm.CurrentSessionId.Value)),
+                Ct);
+            var answer3 = await GuiTestEnvironment.PumpAsync(askTask3.WaitAsync(TimeSpan.FromSeconds(15), Ct));
+            Assert.Equal("fallback submit", Assert.Single(answer3.Answers).Custom);
+            Assert.Equal(2, legacyAttempt);
+        });
+
+    [Fact]
+    public async Task Gui_QueuedEditAndCancel_TimeoutRestoresDraftAndReleasesSuppressKey()
+        => await HeadlessGui.RunAsync(async () =>
+        {
+            await using var host = await HarnessHostFixture.CreateAsync("gqto", Ct);
+            await using var gui = await GuiTestEnvironment.CreateIsolatedAsync();
+            var options = FleetConnectionTests.TestOptions with { ClientName = "ux-gui-qto" };
+            await using var fleet = new FleetWorkspace(new FleetWorkspaceServices(
+                new MachineStore(gui.App.Home), options, () => new FleetClient([MachineSpec.Local(host.Root)], options)));
+            var chat = await HostChatSession.OpenAsync(fleet, host.Environment.App.Home.Root, null, Ct);
+            await using var viewModel = new MainViewModel(gui.App, chat);
+            viewModel.QueuedMutationTimeout = TimeSpan.FromMilliseconds(80);
+            viewModel.ShowChatCommand.Execute(null);
+
+            var agent = (AgentLoopAgent)RemoteHostMultiClientTests.Agent(host, chat.Id.Value);
+            agent.Session.Append(new TurnStartPayload(1));
+            var queued = MessageFactory.CreateUserText("offline queued original");
+            agent.Inbox.Append(InboxTargets.NextTurn, queued);
+            await GuiTestEnvironment.WaitForAsync(viewModel.Messages, () => viewModel.Messages.Any(m => m.IsQueued));
+            var bubble = Assert.Single(viewModel.Messages, m => m.IsQueued);
+
+            viewModel.BeginQueuedEditCommand.Execute(bubble);
+            bubble.QueuedEditDraft = "edited while disconnected";
+            await host.PauseListenerAsync();
+            await GuiTestEnvironment.PumpAsync(viewModel.CommitQueuedEditCommand.ExecuteAsync(bubble));
+
+            Assert.Contains("edited while disconnected", viewModel.Composer.Input, StringComparison.Ordinal);
+            Assert.Contains("超时或已取消", viewModel.StatusText, StringComparison.Ordinal);
+
+            // Reconnect and claim: released suppress key must let normal queue disappearance/reclaim finish cleanly.
+            host.ResumeListener(Ct);
+            _ = agent.Inbox.Claim(InboxTargets.NextTurn, 1);
+            await GuiTestEnvironment.WaitForAsync(viewModel.Messages, () => !viewModel.Messages.Any(m => m.IsQueued));
+        });
+
+    [Fact]
+    public async Task PendingReadStateTracker_And_DashboardViewModel_PreserveManualUnreadAcrossStaleSnapshots()
+        => await HeadlessGui.RunAsync(async () =>
+        {
+            static RemoteSessionSummary Summary(string id, int completed, int read, bool manualUnread) => new()
+            {
+                Header = new SessionHeader { Id = SessionId.Create(id), Version = SessionHeader.SessionFormatVersion, CreatedAt = 1_700_000_000_000, Cwd = "/tmp", IsSeeded = false },
+                Status = "Idle",
+                LastActivityAt = 1_700_000_000_000,
+                CompletedTurn = completed,
+                ReadTurn = read,
+                ManualUnread = manualUnread,
+            };
+
+            var tracker = new PendingReadStateTracker<string>(StringComparer.Ordinal);
+            var baseline = Summary("s1", 1, 1, manualUnread: false);
+            var markUnreadResp = Summary("s1", 1, 1, manualUnread: true);
+            var (reqSeq, capturedBaseline) = tracker.BeginRequest("s1", baseline);
+            var staleFleetNewTurn = Summary("s1", 2, 1, manualUnread: false);
+            Assert.True(tracker.TryComplete("s1", reqSeq, baseline, markUnreadResp, capturedBaseline, staleFleetNewTurn, out var completed));
+            Assert.True(completed.ManualUnread);
+
+            // Incoming stale snapshot with advanced turns but ManualUnread=false must keep pending ManualUnread=true.
+            var resolvedStale = tracker.Resolve("s1", staleFleetNewTurn);
+            Assert.True(resolvedStale.ManualUnread);
+            Assert.Equal(2, resolvedStale.CompletedTurn);
+
+            // Once Fleet catches up with ManualUnread=true, Resolve clears pending.
+            var caughtUp = tracker.Resolve("s1", Summary("s1", 2, 1, manualUnread: true));
+            Assert.True(caughtUp.ManualUnread);
+            tracker.Remove("s1");
+
+            // Newer BeginRequest invalidates earlier response; DashboardViewModel.CompleteReadStateUpdate rejects stale response and does not emit SessionReadStateChanged.
+            await using var host = await HarnessHostFixture.CreateAsync("gdashstale", Ct);
+            await using var gui = await GuiTestEnvironment.CreateIsolatedAsync();
+            var options = FleetConnectionTests.TestOptions with { ClientName = "ux-gui-dash" };
+            await using var fleet = new FleetWorkspace(new FleetWorkspaceServices(
+                new MachineStore(gui.App.Home), options, () => new FleetClient([MachineSpec.Local(host.Root)], options)));
+            fleet.Start();
+            var lease = await fleet.Find(MachineSpec.LocalName)!.WaitConnectedAsync(Ct);
+            var created = await lease.Client.CreateSessionAsync(host.Environment.App.Home.Root, Ct);
+            using var chat = await HostChatSession.OpenAsync(fleet, host.Environment.App.Home.Root, created.Id, Ct);
+            await using var viewModel = new MainViewModel(gui.App, chat);
+            await GuiTestEnvironment.WaitForAsync(viewModel.Workspace.Dashboard, () => viewModel.Workspace.Dashboard.AllCards.Any(c => c.SessionId == created.Id));
+
+            var card = Assert.Single(viewModel.Workspace.Dashboard.AllCards, c => c.SessionId == created.Id);
+            var changedEvents = 0;
+            viewModel.Workspace.Dashboard.SessionReadStateChanged += _ => changedEvents++;
+            var (olderSeq, olderBaseline) = viewModel.Workspace.Dashboard.BeginReadStateUpdate(card.Machine, card.SessionId, card.Session);
+            _ = viewModel.Workspace.Dashboard.BeginReadStateUpdate(card.Machine, card.SessionId, card.Session);
+            Assert.False(viewModel.Workspace.Dashboard.CompleteReadStateUpdate(
+                card.Machine,
+                card.SessionId,
+                olderSeq,
+                olderBaseline,
+                card.Session with { ManualUnread = true }));
+
+            var staleMarkReadTask = viewModel.Workspace.Dashboard.MarkReadCommand.ExecuteAsync(card);
+            _ = viewModel.Workspace.Dashboard.BeginReadStateUpdate(card.Machine, card.SessionId, card.Session);
+            await GuiTestEnvironment.PumpAsync(staleMarkReadTask);
+            Assert.Equal(0, changedEvents);
+        });
 }

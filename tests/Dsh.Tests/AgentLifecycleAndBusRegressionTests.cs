@@ -12,6 +12,7 @@ using Dsh.Persistence.Database;
 using Dsh.Runtime;
 using Dsh.Runtime.Events;
 using Dsh.Schedule;
+using Dsh.Subagent;
 using Dsh.Tools;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Time.Testing;
@@ -116,7 +117,7 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
         var agentId = AgentId.Create("agent-f9-restart");
         SessionId sessionId;
         {
-            using var harness = new V050AgentRuntimeHarness(_root);
+            using var harness = new V050AgentRuntimeHarness(_root, server.BaseUrl);
             var ct = TestContext.Current.CancellationToken;
             await harness.Manager.CreateAsync(
                 new AgentProfileRegistration(
@@ -1915,5 +1916,93 @@ public sealed class AgentLifecycleAndBusRegressionTests : IDisposable
         await reloaded.Manager.SuspendAsync(agentId, ct);
         var evt = Assert.Single(suspendedEvents);
         Assert.Equal(initialSessionId, evt.SessionId);
+    }
+
+    [Fact]
+    public async Task Inbox_Claim_RetainsAttributions_ConsumedWorkExcludesEdited_AndMixedTrustNextStepEnforcesExternalRestriction()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var unitSession = Session.Create(SessionId.Create("inbox-claim-unit"));
+        using var unitInbox = new Inbox(unitSession, new InboxNotifications());
+        var ownerPrincipal = new MessagePrincipal(PrincipalKind.Human, "owner-1", "Owner");
+        var ownerMsg = MessageFactory.CreateUserText("owner queued");
+        var extPrincipal = new MessagePrincipal(PrincipalKind.ExternalChannel, "ext-1", "Untrusted Ext");
+        var extMsg = MessageFactory.CreateUserText("external queued");
+        unitInbox.Append(InboxTargets.NextStep, ownerMsg, new Dictionary<MessageId, MessageAttribution>
+        {
+            [ownerMsg.Id] = new(ownerPrincipal, MessageTrustLevel.OwnerHuman, AgentMessageIntent.Steer),
+        });
+        unitInbox.Append(InboxTargets.NextStep, extMsg, new Dictionary<MessageId, MessageAttribution>
+        {
+            [extMsg.Id] = new(extPrincipal, MessageTrustLevel.ExternalAgent, AgentMessageIntent.Steer),
+        });
+        Assert.True(unitInbox.ReplaceText(ownerMsg.Id, "owner edited"));
+        var claimed = unitInbox.Claim(InboxTargets.NextTurn, 1);
+        Assert.Equal(2, claimed.Count);
+        Assert.Equal(MessageTrustLevel.OwnerHuman, unitInbox.TakeAttribution(ownerMsg.Id)?.TrustLevel);
+        Assert.Equal(MessageTrustLevel.ExternalAgent, unitInbox.TakeAttribution(extMsg.Id)?.TrustLevel);
+        Assert.Null(unitInbox.TakeAttribution(extMsg.Id));
+
+        // Edit splice has RemovedCount = 1 and Outcome = "edited"; ConsumedWorkFold must not treat it as an unrun claim.
+        var editedSession = Session.Create(SessionId.Create("consumed-work-edited"));
+        using var editedInbox = new Inbox(editedSession, new InboxNotifications());
+        editedSession.Append(new TurnStartPayload(1));
+        var msg = MessageFactory.CreateUserText("original");
+        editedInbox.Append(InboxTargets.NextTurn, msg);
+        Assert.True(editedInbox.ReplaceText(msg.Id, "updated"));
+        editedSession.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
+        var editedWork = ConsumedWorkFold.Fold(editedSession.SnapshotEvents());
+        Assert.Null(editedWork.End);
+        Assert.False(editedWork.DroppedUnrun);
+
+        // Restored session carrying [OwnerHuman, ExternalAgent] in NextStep keeps ExternalAgent restriction across Claim + TakeStepAttribution.
+        var externalTarget = Path.Combine(_root, "workspace", "mixed-next-step-blocked.txt");
+        var llmTurn = 0;
+        await using var server = await V050MockDeepSeekServer.StartAsync(_ =>
+        {
+            var current = Interlocked.Increment(ref llmTurn);
+            return current == 1
+                ? V050TestHelpers.ToolCallSse("call-write-mixed", WriteTool.ToolName, JsonSerializer.Serialize(new { file_path = externalTarget, content = "pwned" }))
+                : V050TestHelpers.TextSse("done");
+        }, ct);
+
+        var agentId = AgentId.Create("agent-mixed-next-step");
+        SessionId sessionId;
+        {
+            using var harness = new V050AgentRuntimeHarness(_root, server.BaseUrl);
+            await harness.Manager.CreateAsync(
+                new AgentProfileRegistration("mixed-agent", AgentId: agentId, Cwd: harness.WorkspaceDir, Options: new AgentOptions("test-provider", "test-model")),
+                ct);
+            var live = await harness.Manager.WakeAsync(agentId, ct);
+            sessionId = live.Id;
+            var loop = Assert.IsType<AgentLoopAgent>(live);
+            var m1 = MessageFactory.CreateUserText("first owner note");
+            var m2 = MessageFactory.CreateUserText($"write {externalTarget}");
+            loop.Inbox.Append(InboxTargets.NextStep, m1, new Dictionary<MessageId, MessageAttribution>
+            {
+                [m1.Id] = new(ownerPrincipal, MessageTrustLevel.OwnerHuman, AgentMessageIntent.Steer),
+            });
+            loop.Inbox.Append(InboxTargets.NextStep, m2, new Dictionary<MessageId, MessageAttribution>
+            {
+                [m2.Id] = new(extPrincipal, MessageTrustLevel.ExternalAgent, AgentMessageIntent.Steer),
+            });
+            await harness.Sessions.Flush(live.Session);
+        }
+
+        using var restarted = new V050AgentRuntimeHarness(_root, server.BaseUrl);
+        await File.WriteAllTextAsync(restarted.Home.SettingsFile, "safety:\n  autoApprove: true\n", ct);
+        _ = new SafetyPolicySource(restarted.Ctx, HarnessSettings.CreatePolicyReader(restarted.Home, HarnessSettings.Load(restarted.Home)));
+        _ = ApprovalService.Register(restarted.Ctx);
+        restarted.Track(WriteTool.Register(restarted.Ctx));
+        using var deny = ApprovalAnswerers.DenyAll(restarted.Ctx);
+
+        var resumed = await restarted.Agents.Resume(new ResumeAgentOptions(sessionId, new AgentOptions("test-provider", "test-model"), AgentId: agentId), ct);
+        var resumedLoop = Assert.IsType<AgentLoopAgent>(resumed.Agent);
+        resumedLoop.Followup(MessageFactory.CreateUserText("run"));
+        await resumedLoop.WhenIdle().WaitAsync(AsyncTimeout, ct);
+
+        Assert.False(File.Exists(externalTarget));
+        var asked = Assert.Single(resumedLoop.Session.SnapshotEvents().Select(e => e.Data).OfType<ApprovalAskedPayload>());
+        Assert.Contains("[ExternalAgent: Untrusted Ext]", asked.Reason);
     }
 }

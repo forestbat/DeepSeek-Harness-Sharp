@@ -44,7 +44,8 @@ internal sealed class PendingReadStateTracker<TKey>(IEqualityComparer<TKey>? com
         var fleetCaughtUp = latestFleet is not null
             && !MatchesReadState(latestFleet, fleetBaseline)
             && latestFleet.CompletedTurn >= merged.CompletedTurn
-            && latestFleet.ReadTurn >= merged.ReadTurn;
+            && latestFleet.ReadTurn >= merged.ReadTurn
+            && latestFleet.ManualUnread == merged.ManualUnread;
         if (fleetCaughtUp || MatchesReadState(fleetBaseline, merged))
             _pending.Remove(key);
         else
@@ -63,9 +64,10 @@ internal sealed class PendingReadStateTracker<TKey>(IEqualityComparer<TKey>? com
     {
         if (!_pending.TryGetValue(key, out var entry))
             return incoming;
-        var reachedPendingTurns = incoming.CompletedTurn >= entry.Pending.CompletedTurn
-            && incoming.ReadTurn >= entry.Pending.ReadTurn;
-        if (!MatchesReadState(incoming, entry.Baseline) && reachedPendingTurns)
+        var reachedPendingState = incoming.CompletedTurn >= entry.Pending.CompletedTurn
+            && incoming.ReadTurn >= entry.Pending.ReadTurn
+            && incoming.ManualUnread == entry.Pending.ManualUnread;
+        if (!MatchesReadState(incoming, entry.Baseline) && reachedPendingState)
         {
             _pending.Remove(key);
             return incoming;
@@ -73,7 +75,11 @@ internal sealed class PendingReadStateTracker<TKey>(IEqualityComparer<TKey>? com
         return MergeReadState(incoming, entry.Pending);
     }
 
-    public void Remove(TKey key) => _pending.Remove(key);
+    public void Remove(TKey key)
+    {
+        _pending.Remove(key);
+        _latestRequestSeq.Remove(key);
+    }
 
     public static RemoteSessionSummary MergeReadState(RemoteSessionSummary current, RemoteSessionSummary readStateSource)
         => current with
