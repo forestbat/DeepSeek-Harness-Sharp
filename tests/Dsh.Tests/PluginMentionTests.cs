@@ -835,8 +835,20 @@ public sealed class PluginMentionTests
             Assert.Equal(MachineConnectionState.Offline, cappedFleet.Find("remote-off")!.State);
 
             await offlineHost.StartHostAsync(ct);
-            cappedFleet.Find("remote-off")!.RequestReconnect();
-            _ = await cappedFleet.Find("remote-off")!.WaitConnectedAsync(ct);
+            var probeDeadline = DateTime.UtcNow.AddSeconds(10);
+            while (DateTime.UtcNow < probeDeadline)
+            {
+                try
+                {
+                    await using var probe = await offlineHost.ConnectAsync("probe-ready", ct);
+                    break;
+                }
+                catch (Exception error) when (error is IOException or System.Net.Sockets.SocketException or InvalidOperationException)
+                {
+                    await GuiTestEnvironment.PumpAsync(Task.Delay(25, ct));
+                }
+            }
+            _ = await GuiTestEnvironment.PumpAsync(cappedFleet.Find("remote-off")!.WaitConnectedAsync(ct));
             offVm.Composer.Input = "@dsh-off";
             offVm.Composer.CaretIndex = offVm.Composer.Input.Length;
             await GuiTestEnvironment.PumpAsync(Task.Delay(120, ct));
