@@ -7,7 +7,50 @@ internal static class AnthropicWire
 {
     public const int DefaultMaxTokens = 4096;
 
-    public static string SerializeRequest(GenerateOptions options, JsonObject? requestBody = null)
+    private const string ClaudeCodeIdentity = "You are Claude Code, Anthropic's official CLI for Claude.";
+
+    private static readonly Dictionary<string, string> ClaudeCodeToolNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["read"] = "Read",
+        ["write"] = "Write",
+        ["edit"] = "Edit",
+        ["bash"] = "Bash",
+        ["grep"] = "Grep",
+        ["glob"] = "Glob",
+        ["askuserquestion"] = "AskUserQuestion",
+        ["enterplanmode"] = "EnterPlanMode",
+        ["exitplanmode"] = "ExitPlanMode",
+        ["killshell"] = "KillShell",
+        ["notebookedit"] = "NotebookEdit",
+        ["skill"] = "Skill",
+        ["task"] = "Task",
+        ["taskoutput"] = "TaskOutput",
+        ["todowrite"] = "TodoWrite",
+        ["webfetch"] = "WebFetch",
+        ["websearch"] = "WebSearch",
+    };
+
+    public static string ToClaudeCodeName(string name)
+        => ClaudeCodeToolNames.TryGetValue(name, out var canonical) ? canonical : name;
+
+    public static string FromClaudeCodeName(string name, IReadOnlyList<ToolSchema>? tools)
+    {
+        if (tools is { Count: > 0 })
+        {
+            foreach (var tool in tools)
+            {
+                if (string.Equals(tool.Name, name, StringComparison.OrdinalIgnoreCase))
+                    return tool.Name;
+            }
+        }
+        return name;
+    }
+
+    public static string SerializeRequest(
+        GenerateOptions options,
+        JsonObject? requestBody = null,
+        bool prependClaudeCodeIdentity = false,
+        bool useClaudeCodeToolNames = false)
     {
         var body = new JsonObject
         {
@@ -16,19 +59,19 @@ internal static class AnthropicWire
             ["stream"] = true,
         };
 
-        var system = SerializeSystem(options);
+        var system = SerializeSystem(options, prependClaudeCodeIdentity);
         if (system.Count > 0)
         {
             MarkCacheBreakpoint((JsonObject)system[^1]!);
             body["system"] = system;
         }
 
-        var messages = SerializeMessages(options);
+        var messages = SerializeMessages(options, useClaudeCodeToolNames);
         MarkLastBlockCacheBreakpoint(messages);
         body["messages"] = messages;
 
         if (options.Tools is { Count: > 0 } tools)
-            body["tools"] = new JsonArray(tools.Select(SerializeTool).ToArray());
+            body["tools"] = new JsonArray(tools.Select(tool => SerializeTool(tool, useClaudeCodeToolNames)).ToArray());
 
         if (options.ReasoningEffort is { } effort)
             body["output_config"] = new JsonObject { ["effort"] = effort.Value };
@@ -58,9 +101,11 @@ internal static class AnthropicWire
     }
 
     /** Anthropic 只在顶层 system 字段接收系统提示: options.System 在前, 消息里的 system 角色按出现顺序合并。 */
-    private static JsonArray SerializeSystem(GenerateOptions options)
+    private static JsonArray SerializeSystem(GenerateOptions options, bool prependClaudeCodeIdentity)
     {
         var texts = new List<string>();
+        if (prependClaudeCodeIdentity)
+            texts.Add(ClaudeCodeIdentity);
         if (options.System is { } system)
             texts.Add(system);
         foreach (var block in options.Messages.Where(message => message.Role == MessageRole.System).SelectMany(message => message.Content))
@@ -77,12 +122,12 @@ internal static class AnthropicWire
             .Select(text => (JsonNode)new JsonObject { ["type"] = "text", ["text"] = text })]);
     }
 
-    private static JsonArray SerializeMessages(GenerateOptions options)
+    private static JsonArray SerializeMessages(GenerateOptions options, bool useClaudeCodeToolNames)
         => new([.. options.Messages
             .Where(message => message.Role is not (MessageRole.System or MessageRole.Developer))
-            .Select(message => (JsonNode)SerializeMessage(options, message))]);
+            .Select(message => (JsonNode)SerializeMessage(options, message, useClaudeCodeToolNames))]);
 
-    private static JsonObject SerializeMessage(GenerateOptions options, Message message)
+    private static JsonObject SerializeMessage(GenerateOptions options, Message message, bool useClaudeCodeToolNames)
     {
         var role = message.Role == MessageRole.Assistant ? "assistant" : "user";
         var thinking = ThinkingReplayFor(message);
@@ -91,7 +136,7 @@ internal static class AnthropicWire
         foreach (var block in message.Content)
         {
             if (block is not ReasoningBlock)
-                content.Add(SerializeBlock(options, block));
+                content.Add(SerializeBlock(options, block, useClaudeCodeToolNames));
             else if (thinking is not null)
                 content.Add(thinking[reasoningSeen++].DeepClone());
         }
@@ -113,7 +158,7 @@ internal static class AnthropicWire
         return replay?.Count == message.Content.Count(block => block is ReasoningBlock) ? replay : null;
     }
 
-    private static JsonObject SerializeBlock(GenerateOptions options, ContentBlock block) => block switch
+    private static JsonObject SerializeBlock(GenerateOptions options, ContentBlock block, bool useClaudeCodeToolNames) => block switch
     {
         TextBlock text => new JsonObject
         {
@@ -124,10 +169,10 @@ internal static class AnthropicWire
         {
             ["type"] = "tool_use",
             ["id"] = call.Id.Value,
-            ["name"] = call.Name,
+            ["name"] = useClaudeCodeToolNames ? ToClaudeCodeName(call.Name) : call.Name,
             ["input"] = ParseArguments(call.Arguments),
         },
-        ToolResultBlock result => SerializeToolResult(options, result),
+        ToolResultBlock result => SerializeToolResult(options, result, useClaudeCodeToolNames),
         ImageBlock image => new JsonObject
         {
             ["type"] = "image",
@@ -144,13 +189,13 @@ internal static class AnthropicWire
     };
 
     /** tool_result 的 content 原生接受 text 与 image 块。 */
-    private static JsonObject SerializeToolResult(GenerateOptions options, ToolResultBlock result)
+    private static JsonObject SerializeToolResult(GenerateOptions options, ToolResultBlock result, bool useClaudeCodeToolNames)
     {
         var content = new JsonArray();
         foreach (var block in result.Content)
         {
             if (block is TextBlock or ImageBlock)
-                content.Add(SerializeBlock(options, block));
+                content.Add(SerializeBlock(options, block, useClaudeCodeToolNames));
             else
                 throw new LlmException(new LlmFailure(
                     $"Anthropic tool result does not support content block \"{block.Type}\"",
@@ -177,9 +222,9 @@ internal static class AnthropicWire
         return obj;
     }
 
-    private static JsonObject SerializeTool(ToolSchema tool) => new()
+    private static JsonObject SerializeTool(ToolSchema tool, bool useClaudeCodeToolNames) => new()
     {
-        ["name"] = tool.Name,
+        ["name"] = useClaudeCodeToolNames ? ToClaudeCodeName(tool.Name) : tool.Name,
         ["description"] = tool.Description,
         ["input_schema"] = tool.Parameters,
     };
