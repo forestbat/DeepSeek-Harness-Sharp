@@ -140,16 +140,37 @@ public sealed class ProviderUploadIndex
         long refreshMarginMs,
         CancellationToken cancellationToken = default)
     {
-        var key = $"{scope}\0{variantId}";
+        var batch = await GetManyAsync(scope, [variantId], nowMs, refreshMarginMs, cancellationToken).ConfigureAwait(false);
+        return batch.GetValueOrDefault(variantId);
+    }
+
+    public async Task<Dictionary<string, ProviderUploadRecord>> GetManyAsync(
+        string scope,
+        IReadOnlyCollection<string> variantIds,
+        long nowMs,
+        long refreshMarginMs,
+        CancellationToken cancellationToken = default)
+    {
+        var result = new Dictionary<string, ProviderUploadRecord>(StringComparer.Ordinal);
+        if (variantIds.Count == 0)
+            return result;
+
         if (IndexPath is null)
         {
+            var wanted = variantIds as HashSet<string> ?? [.. variantIds];
             await _memoryGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                var match = _memoryRecords.FirstOrDefault(candidate =>
-                    string.Equals(candidate.Scope, scope, StringComparison.Ordinal)
-                    && string.Equals(candidate.VariantId, variantId, StringComparison.Ordinal));
-                return match is not null && IsReusable(match, nowMs, refreshMarginMs) ? match : null;
+                foreach (var candidate in _memoryRecords)
+                {
+                    if (string.Equals(candidate.Scope, scope, StringComparison.Ordinal)
+                        && wanted.Contains(candidate.VariantId)
+                        && IsReusable(candidate, nowMs, refreshMarginMs))
+                    {
+                        result[candidate.VariantId] = candidate;
+                    }
+                }
+                return result;
             }
             finally
             {
@@ -165,7 +186,7 @@ public sealed class ProviderUploadIndex
             if (!info.Exists)
             {
                 state.Clear();
-                return null;
+                return result;
             }
             if (!state.Loaded || info.LastWriteTimeUtc.Ticks != state.LastWriteUtcTicks || info.Length != state.Length)
             {
@@ -173,7 +194,7 @@ public sealed class ProviderUploadIndex
                 if (dir is null || !Directory.Exists(dir))
                 {
                     state.Clear();
-                    return null;
+                    return result;
                 }
                 EnsurePrivateDirectory(dir);
                 await using var lockStream = await AcquireFileLockAsync($"{IndexPath}.lock", cancellationToken).ConfigureAwait(false);
@@ -181,14 +202,22 @@ public sealed class ProviderUploadIndex
                 if (!info.Exists)
                 {
                     state.Clear();
-                    return null;
+                    return result;
                 }
                 var text = await ReadAllTextSharedAsync(IndexPath, cancellationToken).ConfigureAwait(false);
                 var loaded = ParseIndex(text);
                 state.SetSnapshot(info.LastWriteTimeUtc.Ticks, info.Length, loaded);
             }
-            var cached = state.Lookup?.GetValueOrDefault(key);
-            return cached is not null && IsReusable(cached, nowMs, refreshMarginMs) ? cached : null;
+            if (state.Lookup is { } lookup)
+            {
+                foreach (var variantId in variantIds)
+                {
+                    var key = $"{scope}\0{variantId}";
+                    if (lookup.TryGetValue(key, out var cached) && IsReusable(cached, nowMs, refreshMarginMs))
+                        result[variantId] = cached;
+                }
+            }
+            return result;
         }
         finally
         {
@@ -201,25 +230,59 @@ public sealed class ProviderUploadIndex
         long nowMs,
         long refreshMarginMs,
         CancellationToken cancellationToken = default)
+        => (await CommitManyAsync([candidate], nowMs, refreshMarginMs, cancellationToken).ConfigureAwait(false))[0];
+
+    public async Task<IReadOnlyList<UploadIndexCommit>> CommitManyAsync(
+        IReadOnlyList<ProviderUploadRecord> candidates,
+        long nowMs,
+        long refreshMarginMs,
+        CancellationToken cancellationToken = default)
     {
-        if (!IsValidRecord(candidate))
-            throw new ArgumentException("Invalid upload record.", nameof(candidate));
+        if (candidates.Count == 0)
+            return [];
+        foreach (var candidate in candidates)
+        {
+            if (!IsValidRecord(candidate))
+                throw new ArgumentException("Invalid upload record.", nameof(candidate));
+        }
+
         return await WithLockAsync(records =>
         {
-            var existing = records.FirstOrDefault(record =>
-                string.Equals(record.Scope, candidate.Scope, StringComparison.Ordinal)
-                && string.Equals(record.VariantId, candidate.VariantId, StringComparison.Ordinal)
-                && IsReusable(record, nowMs, refreshMarginMs));
-            if (existing is not null)
-                return (new UploadIndexCommit(existing, false), false, records);
+            var next = new List<ProviderUploadRecord>(records.Count + candidates.Count);
+            var active = new Dictionary<string, ProviderUploadRecord>(records.Count + candidates.Count, StringComparer.Ordinal);
+            var pruned = false;
+            foreach (var record in records)
+            {
+                if (!IsReusable(record, nowMs, refreshMarginMs))
+                {
+                    pruned = true;
+                    continue;
+                }
+                var key = $"{record.Scope}\0{record.VariantId}";
+                if (active.TryAdd(key, record))
+                    next.Add(record);
+                else
+                    pruned = true;
+            }
 
-            var next = records.Where(record =>
-                IsReusable(record, nowMs, refreshMarginMs)
-                && !(string.Equals(record.Scope, candidate.Scope, StringComparison.Ordinal)
-                    && string.Equals(record.VariantId, candidate.VariantId, StringComparison.Ordinal)))
-                .ToList();
-            next.Add(candidate);
-            return (new UploadIndexCommit(candidate, true), true, next);
+            var commits = new UploadIndexCommit[candidates.Count];
+            var added = false;
+            for (var i = 0; i < candidates.Count; i++)
+            {
+                var candidate = candidates[i];
+                var key = $"{candidate.Scope}\0{candidate.VariantId}";
+                if (active.TryGetValue(key, out var existing))
+                {
+                    commits[i] = new UploadIndexCommit(existing, false);
+                    continue;
+                }
+                active[key] = candidate;
+                next.Add(candidate);
+                commits[i] = new UploadIndexCommit(candidate, true);
+                added = true;
+            }
+
+            return ((IReadOnlyList<UploadIndexCommit>)commits, pruned || added, added ? next : (pruned ? next : records));
         }, cancellationToken).ConfigureAwait(false);
     }
 

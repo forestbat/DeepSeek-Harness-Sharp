@@ -132,35 +132,37 @@ public sealed class ToolResultPruner : Service, IDisposable
 
     public PruneResult PruneSession(Session session)
     {
-        var candidates = new List<(long Seq, ToolResultPayload Payload)>();
+        var candidates = new List<(long Seq, ToolResultPayload RawPayload, ToolResultMessage DerivedMessage, IReadOnlyList<int>? OffloadedIndexes)>();
         foreach (var seq in session.SurfaceManager.Nodes.ToList())
         {
-            if (session.EventAt(seq) is { Type: SessionEventTypes.ToolResult, Data: ToolResultPayload } sessionEvent)
+            if (session.EventAt(seq) is { Type: SessionEventTypes.ToolResult, Data: ToolResultPayload rawPayload } sessionEvent)
             {
-                var payload = (ToolResultPayload)sessionEvent.Data;
-                if (session.DeriveEventMessage(sessionEvent) is ToolResultMessage derived)
-                    payload = payload with { Message = derived };
-                candidates.Add((seq, payload));
+                var offloadedIndexes = session.SurfaceManager.OffloadedIndexesFor(sessionEvent);
+                var derivedMessage = session.DeriveEventMessage(sessionEvent) as ToolResultMessage ?? rawPayload.Message;
+                candidates.Add((seq, rawPayload, derivedMessage, offloadedIndexes));
             }
         }
 
         var pruned = new List<PrunedEntry>();
         var charsRemoved = 0;
-        foreach (var (seq, payload) in candidates)
+        foreach (var (seq, rawPayload, derivedMessage, offloadedIndexes) in candidates)
         {
-            var result = payload.Message.Block;
-            var content = PruneContent(result.Content);
+            var rawResult = rawPayload.Message.Block;
+            var content = PruneContent(rawResult.Content);
             if (content is null)
                 continue;
-            var charsBefore = MeasureContent(result.Content);
+            var charsBefore = MeasureContent(rawResult.Content);
             var charsAfter = MeasureContent(content);
-            var message = payload.Message with { Content = [result with { Content = content }] };
-            session.Append(new CompactionPrunePayload(new ShadowedRange(seq, seq), [seq], _meter.EstimateMessage(payload.Message)));
+            // Keep raw un-offloaded image blocks on tool/result and re-emit an explicit image/offload event so revert restores original images.
+            var message = rawPayload.Message with { Content = [rawResult with { Content = content }] };
+            session.Append(new CompactionPrunePayload(new ShadowedRange(seq, seq), [seq], _meter.EstimateMessage(derivedMessage)));
             var replacement = session.Append(
-                new ToolResultPayload(payload.Turn, payload.Step, message, payload.Error, payload.Meta),
+                new ToolResultPayload(rawPayload.Turn, rawPayload.Step, message, rawPayload.Error, rawPayload.Meta),
                 new SurfaceOp.Replace(seq, seq),
                 [seq]);
-            pruned.Add(new PrunedEntry(seq, replacement.Seq, payload.Message.ToolSource.CallId, charsBefore, charsAfter));
+            if (offloadedIndexes is { Count: > 0 })
+                session.Append(new ImageOffloadPayload([new ImageOffloadTarget(replacement.Seq, [.. offloadedIndexes])]));
+            pruned.Add(new PrunedEntry(seq, replacement.Seq, rawPayload.Message.ToolSource.CallId, charsBefore, charsAfter));
             charsRemoved += charsBefore - charsAfter;
         }
         return new PruneResult(pruned, charsRemoved);

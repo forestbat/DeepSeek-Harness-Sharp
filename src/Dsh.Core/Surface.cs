@@ -230,7 +230,7 @@ public static class Surface
         throw new InvalidOperationException("surface replace: only a system/message event may replace surface node 0, exactly");
     }
 
-    private static void AssertProvenance(FoldState state, SessionEvent sessionEvent, IReadOnlyList<long> shadowedSeqs, bool strict)
+    private static void AssertProvenance(FoldState state, SessionEvent sessionEvent, IReadOnlyList<long> shadowedSeqs)
     {
         var sources = new HashSet<long>();
         if (sessionEvent.SourceEventSeqs is { } raw)
@@ -254,11 +254,6 @@ public static class Surface
         var missing = shadowedSeqs.Where(seq => !sources.Contains(seq)).ToList();
         if (missing.Count == 0)
             return;
-        // 写路径(追加)严格拒绝: 别再把这种事件写进日志。
-        if (strict)
-            throw new InvalidOperationException(
-                $"surface replace: sourceEventSeqs must include every shadowed surface node; missing {string.Join(", ", missing)}");
-        // 读路径(折叠已有日志)只记一条损伤: 一次 replace 的来源清单不全, 不该让整份会话打不开。
         state.Damage.Add($"surface replace #{sessionEvent.Seq} 的来源清单缺 {missing.Count} 个节点"
             + $"({string.Join(", ", missing.Take(8))}{(missing.Count > 8 ? ", …" : "")}); 已按当前表面应用这次替换");
     }
@@ -342,13 +337,13 @@ public static class Surface
      * 等于把整份日志的负载全物化回来 —— 而绝大多数事件(chunk、审计、回合边界)对表面没有任何作用。
      */
     private static Plan? PlanSurfaceEvent(
-        FoldState state, SessionEvent sessionEvent, long expectedSeq, Func<long, SessionEvent?> eventAt, bool strict = true)
+        FoldState state, SessionEvent sessionEvent, long expectedSeq, Func<long, SessionEvent?> eventAt)
     {
         if (sessionEvent.Seq != expectedSeq)
             throw new InvalidOperationException($"session event seq {sessionEvent.Seq} is not contiguous; expected {expectedSeq}");
         var surfaceOp = sessionEvent.SurfaceOp;
         if (sessionEvent.Type == SessionEventTypes.SessionRevert && sessionEvent.Data is SessionRevertPayload revert)
-            return PlanRevert(state, sessionEvent, revert, surfaceOp, strict);
+            return PlanRevert(state, sessionEvent, revert, surfaceOp);
         if (sessionEvent.Type == SessionEventTypes.ImageOffload)
         {
             if (surfaceOp is not null)
@@ -371,7 +366,7 @@ public static class Surface
             throw new InvalidOperationException($"session event \"{sessionEvent.Type}\" is surface-eligible and requires a surfaceOp marker");
         if (surfaceOp is SurfaceOp.Append)
         {
-            AssertProvenance(state, sessionEvent, [], strict);
+            AssertProvenance(state, sessionEvent, []);
             AssertSystemMessage(sessionEvent);
             AssertMessageRoleAndTools(sessionEvent, eventAt);
             return new Plan.Append(sessionEvent.Seq);
@@ -387,7 +382,7 @@ public static class Surface
             var shadowedHere = endIdx < 0 ? [] : state.Nodes.GetRange(0, endIdx + 1);
             if (endIdx >= 0)
                 AssertSystemHeadRewrite(sessionEvent, state, 0, endIdx, eventAt);
-            AssertProvenance(state, sessionEvent, shadowedHere, strict);
+            AssertProvenance(state, sessionEvent, shadowedHere);
             AssertToolResultRewrite(sessionEvent, replace.Start, replace.End, shadowedHere, eventAt);
             AssertSystemMessage(sessionEvent);
             AssertMessageRoleAndTools(sessionEvent, eventAt);
@@ -404,7 +399,7 @@ public static class Surface
         AssertSystemMessage(sessionEvent);
         AssertMessageRoleAndTools(sessionEvent, eventAt);
         var shadowed = state.Nodes.GetRange(startIdx, endIdx - startIdx + 1);
-        AssertProvenance(state, sessionEvent, shadowed, strict);
+        AssertProvenance(state, sessionEvent, shadowed);
         AssertToolResultRewrite(sessionEvent, replace.Start, replace.End, shadowed, eventAt);
         return new Plan.Replace(sessionEvent.Seq, replace.Start, replace.End, startIdx, endIdx, shadowed);
     }
@@ -428,8 +423,9 @@ public static class Surface
                     state.Nodes.RemoveRange(revert.StartIdx, revert.EndIdx - revert.StartIdx + 1);
                 foreach (var seq in revert.ShadowedSeqs)
                     state.OffloadedImages.Remove(seq);
-                _ = RemoveRevertedOffloads(state, revert.TargetSeq, revert.Seq);
-                state.ReplaceGeneration += 1;
+                var removedOffloads = RemoveRevertedOffloads(state, revert.TargetSeq, revert.Seq);
+                if (revert.StartIdx >= 0 || removedOffloads)
+                    state.ReplaceGeneration += 1;
                 return revert.StartIdx >= 0
                     ? new SurfaceFoldReplacement(revert.Seq, revert.Start, revert.End, revert.ShadowedSeqs)
                     : null;
@@ -455,7 +451,7 @@ public static class Surface
      * (见 AssertProvenance)。这样别的读者折到同一条事件时会算出同一个结果, 而不是各信各的意图。
      * 表面上没有东西可收时不留 surfaceOp: 这条回退只记录"意图"。
      */
-    private static Plan? PlanRevert(FoldState state, SessionEvent sessionEvent, SessionRevertPayload revert, SurfaceOp? surfaceOp, bool strict = true)
+    private static Plan? PlanRevert(FoldState state, SessionEvent sessionEvent, SessionRevertPayload revert, SurfaceOp? surfaceOp)
     {
         var firstIdx = -1;
         for (var index = 0; index < state.Nodes.Count; index += 1)
@@ -469,9 +465,9 @@ public static class Surface
         {
             if (surfaceOp is not null)
                 throw new InvalidOperationException($"session/revert at seq {sessionEvent.Seq} carries a surfaceOp but there is nothing at or after seq {revert.TargetSeq} to drop");
-            return HasOffloadInRange(state, revert.TargetSeq, sessionEvent.Seq)
-                ? new Plan.Revert(sessionEvent.Seq, revert.TargetSeq, 0, -1, -1, -1, [])
-                : null;
+            return state.OffloadedImages.Count == 0
+                ? null
+                : new Plan.Revert(sessionEvent.Seq, revert.TargetSeq, 0, -1, -1, -1, []);
         }
         if (surfaceOp is not SurfaceOp.Replace replace)
             throw new InvalidOperationException($"session/revert at seq {sessionEvent.Seq} must carry a surfaceOp replace covering the dropped range");
@@ -480,7 +476,7 @@ public static class Surface
         if (replace.Start > shadowed[0] || replace.End != shadowed[^1])
             throw new InvalidOperationException(
                 $"session/revert at seq {sessionEvent.Seq} must cover [{replace.Start}, {replace.End}] back from seq {revert.TargetSeq}, local surface ends at {shadowed[^1]}");
-        AssertProvenance(state, sessionEvent, shadowed, strict);
+        AssertProvenance(state, sessionEvent, shadowed);
         return new Plan.Revert(sessionEvent.Seq, revert.TargetSeq, replace.Start, replace.End, firstIdx, state.Nodes.Count - 1, shadowed);
     }
 
@@ -532,19 +528,6 @@ public static class Surface
         return new Plan.ImageOffload(sessionEvent.Seq, payload.Targets);
     }
 
-    private static bool HasOffloadInRange(FoldState state, long fromInclusive, long toExclusive)
-    {
-        foreach (var entries in state.OffloadedImages.Values)
-        {
-            foreach (var (sourceSeq, _) in entries)
-            {
-                if (sourceSeq >= fromInclusive && sourceSeq < toExclusive)
-                    return true;
-            }
-        }
-        return false;
-    }
-
     private static bool RemoveRevertedOffloads(FoldState state, long fromInclusive, long toExclusive)
     {
         if (state.OffloadedImages.Count == 0)
@@ -590,7 +573,7 @@ public static class Surface
         var replacements = new List<SurfaceFoldReplacement>();
         for (var index = 0; index < events.Count; index++)
         {
-            var replacement = ApplyPlan(state, PlanSurfaceEvent(state, events[index], index, seq => events[(int)seq], strict: false));
+            var replacement = ApplyPlan(state, PlanSurfaceEvent(state, events[index], index, seq => events[(int)seq]));
             if (replacement is not null)
                 replacements.Add(replacement);
         }
@@ -614,6 +597,7 @@ public static class Surface
         private readonly List<SurfaceFoldReplacement> _replacements = [];
         private long _lastProcessedSeq;
         private readonly long _adoptedTotalEvents;
+        private long _offloadSyncCursor;
         private bool _offloadSynced;
         private HashSet<long>? _unverifiedAdoptedOffloads;
         private (SessionEvent Event, long ExpectedSeq, Plan? Plan)? _pendingPlan;
@@ -630,7 +614,7 @@ public static class Surface
             _lastProcessedSeq = baseSeq == 0 ? -1 : baseSeq - 1;
             if (adopted is not { } fold)
             {
-                _offloadSynced = true;
+                Volatile.Write(ref _offloadSynced, true);
                 return;
             }
             // 派生缓存命中: 折叠结果直接用, 只需从 total 之后接着折(日志只追加)。
@@ -638,11 +622,11 @@ public static class Surface
             _state.Nodes.AddRange(fold.Nodes);
             _state.ReplaceGeneration = fold.ReplaceGeneration;
             _adoptedTotalEvents = fold.TotalEvents;
-            _offloadSynced = fold.OffloadTracked || fold.TotalEvents == 0;
-            if (fold.OffloadedImages is { Count: > 0 } offloaded)
+            var offloadSynced = fold.OffloadTracked || fold.TotalEvents == 0;
+            Volatile.Write(ref _offloadSynced, offloadSynced);
+            if (offloadSynced && fold.OffloadedImages is { Count: > 0 } offloaded)
             {
                 var nodeSet = _state.Nodes.ToHashSet();
-                var log = _logProvider();
                 foreach (var target in offloaded)
                 {
                     if (target is null
@@ -652,27 +636,13 @@ public static class Surface
                     {
                         continue;
                     }
-                    if (target.SourceSeq is { } src && (src < 0 || src <= target.Seq || src >= fold.TotalEvents))
+                    if (target.SourceSeq is not { } src || src < 0 || src <= target.Seq || src >= fold.TotalEvents)
                         continue;
                     var sanitized = SanitizeFoldOffloadIndexes(target.ImageIndexes);
                     if (sanitized.Count == 0)
                         continue;
-                    if (target.Seq >= _residentFrom)
-                    {
-                        var offset = target.Seq - _residentFrom;
-                        if (offset < log.Count)
-                        {
-                            var source = log[(int)offset];
-                            sanitized = FilterValidIndexes(source, sanitized);
-                            if (sanitized.Count == 0)
-                                continue;
-                        }
-                    }
-                    else
-                    {
-                        (_unverifiedAdoptedOffloads ??= []).Add(target.Seq);
-                    }
-                    RecordOffloadedIndexes(_state, target.Seq, target.SourceSeq ?? target.Seq, sanitized);
+                    (_unverifiedAdoptedOffloads ??= []).Add(target.Seq);
+                    RecordOffloadedIndexes(_state, target.Seq, src, sanitized);
                 }
             }
             PublishOffloadedSnapshotLocked();
@@ -732,7 +702,9 @@ public static class Surface
         public IReadOnlyList<int>? OffloadedIndexesFor(long seq)
         {
             var log = _logProvider();
-            if (_offloadSynced && TailSeq(log) <= Volatile.Read(ref _lastProcessedSeq))
+            if (Volatile.Read(ref _offloadSynced)
+                && Volatile.Read(ref _unverifiedAdoptedOffloads) is null
+                && TailSeq(log) <= Volatile.Read(ref _lastProcessedSeq))
             {
                 var snapshot = Volatile.Read(ref _offloadedSnapshot);
                 return snapshot is null ? null : snapshot.GetValueOrDefault(seq);
@@ -740,35 +712,57 @@ public static class Surface
             lock (_gate)
             {
                 EnsureProcessedLocked(log);
+                if (_unverifiedAdoptedOffloads is { } unverified && unverified.Contains(seq))
+                {
+                    SessionEvent? source;
+                    try
+                    {
+                        source = Accessor(log)(seq);
+                    }
+                    catch (SessionEventUnavailableException)
+                    {
+                        source = null;
+                    }
+                    VerifyAdoptedTargetLocked(seq, source);
+                }
                 var snapshot = Volatile.Read(ref _offloadedSnapshot);
                 return snapshot is null ? null : snapshot.GetValueOrDefault(seq);
             }
         }
 
-        internal IReadOnlyList<int>? OffloadedIndexesFor(SessionEvent sessionEvent)
+        public IReadOnlyList<int>? OffloadedIndexesFor(SessionEvent sessionEvent)
         {
-            var indexes = OffloadedIndexesFor(sessionEvent.Seq);
-            if (indexes is null || Volatile.Read(ref _unverifiedAdoptedOffloads) is null)
-                return indexes;
+            if (Volatile.Read(ref _unverifiedAdoptedOffloads) is null)
+                return OffloadedIndexesFor(sessionEvent.Seq);
+            var seq = sessionEvent.Seq;
             lock (_gate)
             {
-                if (_unverifiedAdoptedOffloads is null || !_unverifiedAdoptedOffloads.Remove(sessionEvent.Seq))
-                    return Volatile.Read(ref _offloadedSnapshot)?.GetValueOrDefault(sessionEvent.Seq);
-                if (_state.OffloadedImages.TryGetValue(sessionEvent.Seq, out var entries))
+                EnsureProcessedLocked(_logProvider());
+                VerifyAdoptedTargetLocked(seq, sessionEvent);
+                return Volatile.Read(ref _offloadedSnapshot)?.GetValueOrDefault(seq);
+            }
+        }
+
+        private void VerifyAdoptedTargetLocked(long seq, SessionEvent? source)
+        {
+            if (_unverifiedAdoptedOffloads is null || source is null || !_unverifiedAdoptedOffloads.Remove(seq))
+                return;
+            if (_unverifiedAdoptedOffloads.Count == 0)
+                Volatile.Write(ref _unverifiedAdoptedOffloads, null);
+            if (_state.OffloadedImages.TryGetValue(seq, out var entries))
+            {
+                var current = entries.Select(entry => entry.ImageIndex).ToList();
+                var valid = FilterValidIndexes(source, current);
+                if (valid.Count != current.Count)
                 {
-                    var current = entries.Select(entry => entry.ImageIndex).ToList();
-                    var valid = FilterValidIndexes(sessionEvent, current);
-                    if (valid.Count != current.Count)
-                    {
-                        var validSet = valid.ToHashSet();
-                        entries.RemoveAll(entry => !validSet.Contains(entry.ImageIndex));
-                        if (entries.Count == 0)
-                            _state.OffloadedImages.Remove(sessionEvent.Seq);
-                        _state.Damage.Add($"adopted offload checkpoint at seq {sessionEvent.Seq} contained out-of-range image indexes and was sanitized");
-                        PublishOffloadedSnapshotLocked();
-                    }
+                    var validSet = valid.ToHashSet();
+                    entries.RemoveAll(entry => !validSet.Contains(entry.ImageIndex));
+                    if (entries.Count == 0)
+                        _state.OffloadedImages.Remove(seq);
+                    _state.Damage.Add($"adopted offload checkpoint at seq {seq} contained out-of-range image indexes and was sanitized");
+                    _state.ReplaceGeneration += 1;
+                    PublishOffloadedSnapshotLocked();
                 }
-                return Volatile.Read(ref _offloadedSnapshot)?.GetValueOrDefault(sessionEvent.Seq);
             }
         }
 
@@ -810,7 +804,7 @@ public static class Surface
             // 拒绝写入的代价是把整条会话冻住(读得了、写不了) —— 一条早期格式的日志就是这样被彻底放弃的。
             // 结构性问题(序号不连续、replace 的终点不在表面上)仍然是致命的, 那些真的没法安全折叠。
             _pendingPlan = (sessionEvent, expectedSeq,
-                PlanSurfaceEvent(_state, sessionEvent, expectedSeq, Accessor(log), strict: false));
+                PlanSurfaceEvent(_state, sessionEvent, expectedSeq, Accessor(log)));
         }
 
         public int ReplaceGeneration
@@ -841,13 +835,18 @@ public static class Surface
             }
         }
 
-        /** Captures already-folded surface nodes, cursor, replace generation, and offloaded image targets without running delta folding under the session write lock. */
+        /** Captures already-folded surface nodes, cursor, replace generation, and offloaded image targets without running delta folding or disk I/O under the session write lock. */
         public (IReadOnlyList<long> Nodes, long FoldedThrough, int ReplaceGeneration, IReadOnlyList<ImageOffloadTarget>? OffloadedImages, bool OffloadTracked) TakeFoldSnapshot()
         {
             lock (_gate)
             {
-                EnsureOffloadSyncedLocked(_logProvider());
-                return ([.. _state.Nodes], _lastProcessedSeq, _state.ReplaceGeneration, SnapshotOffloadedImagesLocked(), _offloadSynced);
+                var synced = Volatile.Read(ref _offloadSynced);
+                return (
+                    [.. _state.Nodes],
+                    _lastProcessedSeq,
+                    _state.ReplaceGeneration,
+                    synced ? SnapshotOffloadedImagesLocked() : null,
+                    synced);
             }
         }
 
@@ -895,12 +894,13 @@ public static class Surface
 
         private void EnsureOffloadSyncedLocked(IReadOnlyList<SessionEvent> log)
         {
-            if (_offloadSynced)
+            if (Volatile.Read(ref _offloadSynced))
                 return;
             var limit = Math.Min(_adoptedTotalEvents, TailSeq(log) + 1);
             var accessor = Accessor(log);
             var nodeSet = _state.Nodes.ToHashSet();
-            for (var seq = 0L; seq < limit; seq++)
+            var changed = false;
+            for (var seq = _offloadSyncCursor; seq < limit; seq++)
             {
                 SessionEvent? sessionEvent;
                 try
@@ -909,10 +909,14 @@ public static class Surface
                 }
                 catch (SessionEventUnavailableException)
                 {
+                    _offloadSyncCursor = seq;
                     return;
                 }
                 if (sessionEvent is null)
+                {
+                    _offloadSyncCursor = seq;
                     return;
+                }
                 if (sessionEvent.Type == SessionEventTypes.ImageOffload && sessionEvent.Data is ImageOffloadPayload offload)
                 {
                     foreach (var target in offload.Targets)
@@ -921,20 +925,23 @@ public static class Surface
                             continue;
                         var sanitized = SanitizeFoldOffloadIndexes(target.ImageIndexes);
                         if (sanitized.Count > 0)
+                        {
                             RecordOffloadedIndexes(_state, target.Seq, sessionEvent.Seq, sanitized);
+                            changed = true;
+                        }
                     }
                 }
                 else if (sessionEvent.Type == SessionEventTypes.SessionRevert && sessionEvent.Data is SessionRevertPayload revert)
                 {
-                    _ = RemoveRevertedOffloads(_state, revert.TargetSeq, sessionEvent.Seq);
+                    if (RemoveRevertedOffloads(_state, revert.TargetSeq, sessionEvent.Seq))
+                        changed = true;
                 }
+                _offloadSyncCursor = seq + 1;
             }
-            _offloadSynced = true;
-            if (_state.OffloadedImages.Count > 0)
-            {
+            if (changed)
                 _state.ReplaceGeneration += 1;
-                PublishOffloadedSnapshotLocked();
-            }
+            PublishOffloadedSnapshotLocked();
+            Volatile.Write(ref _offloadSynced, true);
         }
 
         /**
@@ -970,25 +977,29 @@ public static class Surface
             {
                 var lastSeq = from - 1;
                 Volatile.Write(ref _lastProcessedSeq, lastSeq);
+                Volatile.Write(ref _offloadedSnapshot, null);
+                Volatile.Write(ref _unverifiedAdoptedOffloads, null);
+                _offloadSyncCursor = 0;
+                Volatile.Write(ref _offloadSynced, false);
                 _state.Nodes.Clear();
                 _state.ReplaceGeneration = 0;
                 _state.OffloadedImages.Clear();
                 _state.Damage.Clear();
                 _replacements.Clear();
                 _pendingPlan = null;
-                _offloadSynced = true;
-                _unverifiedAdoptedOffloads = null;
                 for (var seq = from; seq < to; seq += 1)
                 {
                     if (eventAt(seq) is { } sessionEvent)
                     {
-                        var replacement = ApplyPlan(_state, PlanSurfaceEvent(_state, sessionEvent, seq, eventAt, strict: false));
+                        var replacement = ApplyPlan(_state, PlanSurfaceEvent(_state, sessionEvent, seq, eventAt));
                         if (replacement is not null)
                             _replacements.Add(replacement);
                     }
-                    Volatile.Write(ref _lastProcessedSeq, seq);
+                    lastSeq = seq;
                 }
                 PublishOffloadedSnapshotLocked();
+                Volatile.Write(ref _offloadSynced, true);
+                Volatile.Write(ref _lastProcessedSeq, lastSeq);
             }
         }
 
@@ -1004,7 +1015,7 @@ public static class Surface
                     var pending = _pendingPlan;
                     var replacement = pending is { } plan && ReferenceEquals(plan.Event, sessionEvent) && plan.ExpectedSeq == seq
                         ? ApplyPlan(_state, plan.Plan)
-                        : ApplyPlan(_state, PlanSurfaceEvent(_state, sessionEvent, seq, eventAt, strict: false));
+                        : ApplyPlan(_state, PlanSurfaceEvent(_state, sessionEvent, seq, eventAt));
                     if (replacement is not null)
                         _replacements.Add(replacement);
                     if (pending is not null && pending.Value.ExpectedSeq <= seq)

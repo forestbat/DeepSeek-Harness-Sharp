@@ -11,8 +11,6 @@ namespace Dsh.Llm.DeepSeek;
 [JsonSerializable(typeof(WireOutputConfig))]
 [JsonSerializable(typeof(WireMessage))]
 [JsonSerializable(typeof(WireTool))]
-[JsonSerializable(typeof(WireError))]
-[JsonSerializable(typeof(WireErrorBody))]
 [JsonSerializable(typeof(JsonObject))]
 [JsonSerializable(typeof(JsonArray))]
 [JsonSerializable(typeof(JsonNode))]

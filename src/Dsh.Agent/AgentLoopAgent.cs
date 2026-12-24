@@ -1016,9 +1016,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
         }
         signal.ThrowIfCancellationRequested();
 
-        var attachments = AttachmentHydration.Collect(
-            boundaryMessages,
-            _loopCtx.Get<IAttachmentStore>(FileAttachmentStore.ServiceName, false));
+        var attachmentStore = _loopCtx.Get<IAttachmentStore>(FileAttachmentStore.ServiceName, false);
         var toolHistory = !string.IsNullOrEmpty(preparedCall?.ToolUpdate)
             ? session.ToolHistory(additionOnly: preparedCall.ToolUpdate == ToolUpdateModes.AdditionOnly)
             : null;
@@ -1041,7 +1039,7 @@ public sealed class AgentLoopAgent : IAgent, IDisposable
             Stop = config.Stop,
             SessionId = session.Id,
             Cancellation = signal,
-            Attachments = attachments,
+            AttachmentStore = attachmentStore,
         });
         return (request, preparedCall, PromptRequestStats.Measure(session, derived, request.Messages, pairing));
     }

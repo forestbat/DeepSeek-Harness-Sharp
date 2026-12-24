@@ -108,12 +108,13 @@ public sealed class SessionFoldCheckpointTests : IDisposable
         _ = session.DeriveMessages();
         var fold = session.FoldSnapshotIfDue();
         Assert.NotNull(fold);
-        var adoptedCandidate = fold! with { RequestHeader = null, RequestContext = null };
-        // 模拟旧格式: 表面折叠结果有, 请求头/上下文没有。
+        var adoptedCandidate = fold! with { RequestHeader = null, RequestContext = null, OffloadTracked = false };
+        // Simulate legacy format missing header, context, and offload tracking.
         persistence.SaveSurfaceFold(session.Id, adoptedCandidate);
 
         var adopted = persistence.TryLoadSurfaceFold(session.Id)!;
         Assert.Null(adopted.RequestHeader);
+        Assert.False(adopted.OffloadTracked);
         var paged = persistence.TryOpenWindow(session.Id)!.Value;
         var windowed = Session.FromWindow(session.Id, paged, header, 0, adopted);
         Assert.Null(windowed.RequestHeader());

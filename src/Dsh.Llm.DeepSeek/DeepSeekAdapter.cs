@@ -214,8 +214,8 @@ public sealed class DeepSeekAdapter : LlmAdapter
         IAsyncEnumerator<StreamChunk> iterator;
         try
         {
-            iterator = Request(preparedImages, watchdog, cancellationToken, connection, credential)
-                .GetAsyncEnumerator(watchdog.Token);
+            iterator = Request(preparedImages, watchdog, connection, credential)
+                .GetAsyncEnumerator();
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -283,10 +283,8 @@ public sealed class DeepSeekAdapter : LlmAdapter
     private async IAsyncEnumerable<StreamChunk> Request(
         DeepSeekPreparedImages preparedImages,
         IdleWatchdog watchdog,
-        CancellationToken callerToken,
         DeepSeekConnectionOptions connection,
-        LlmCredential credential,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        LlmCredential credential)
     {
         var requestToken = watchdog.Token;
         Action onActivity = watchdog.Pulse;
@@ -321,8 +319,7 @@ public sealed class DeepSeekAdapter : LlmAdapter
             _fileStore,
             fileConnection,
             connection.FilePolicy,
-            requestToken,
-            onActivity);
+            requestToken);
 
         var inline = false;
         while (true)
@@ -332,7 +329,9 @@ public sealed class DeepSeekAdapter : LlmAdapter
             Dictionary<string, string>? fileIds = null;
             if (!inline && preparedImages.RetainedRefs.Count > 0)
             {
-                if (connection.FilePolicy.UploadTimeoutMs > 0)
+                var suspendUploadWatchdogs = connection.FilePolicy.UploadTimeoutMs > 0;
+                using var outerWatchdogPause = suspendUploadWatchdogs ? StreamWatchdog.SuspendCurrent() : null;
+                if (suspendUploadWatchdogs)
                     watchdog.Suspend();
                 try
                 {
@@ -343,7 +342,7 @@ public sealed class DeepSeekAdapter : LlmAdapter
                 }
                 catch (FileResolutionException error)
                 {
-                    if (error.InnerException is OperationCanceledException && callerToken.IsCancellationRequested)
+                    if (error.InnerException is OperationCanceledException && watchdog.UpstreamCancelled)
                         throw error.InnerException;
                     if (ShouldRetryFilesInsteadOfOffload(error.InnerException, effectiveOptions, connection))
                         throw UnwrapFileResolutionFailure(error.InnerException, connection);
@@ -352,7 +351,8 @@ public sealed class DeepSeekAdapter : LlmAdapter
                 }
                 finally
                 {
-                    watchdog.Pulse();
+                    if (suspendUploadWatchdogs)
+                        watchdog.Resume();
                 }
             }
             if (inline && preparedImages.RetainedRefs.Count > 0)
@@ -414,9 +414,9 @@ public sealed class DeepSeekAdapter : LlmAdapter
             {
                 if (!response.IsSuccessStatusCode)
                 {
-                    var rawResponse = await response.Content.ReadAsStringAsync(requestToken).ConfigureAwait(false);
+                    var rawResponse = await ReadErrorBodyAsync(response.Content, requestToken).ConfigureAwait(false);
                     var (failure, detail) = BuildHttpFailure(response, rawResponse, credential);
-                    if (await requestFiles.TryPrepareStaleRetryAsync(detail, requestToken).ConfigureAwait(false))
+                    if (await requestFiles.TryPrepareStaleRetryAsync((int)response.StatusCode, detail, requestToken).ConfigureAwait(false))
                         continue;
 
                     var message = requestFiles.FormatImageErrorMessage((int)response.StatusCode, failure.Message, detail);
@@ -572,17 +572,33 @@ public sealed class DeepSeekAdapter : LlmAdapter
         return (failure, detail);
     }
 
+    private static async Task<string> ReadErrorBodyAsync(HttpContent content, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception error) when (error is IOException or HttpRequestException)
+        {
+            return "";
+        }
+    }
+
     private static bool ShouldRetryFilesInsteadOfOffload(
         Exception? inner,
         GenerateOptions options,
         DeepSeekConnectionOptions connection)
     {
-        if (inner is LlmException { Failure.Code: LlmFailureCodes.InvalidRequest })
+        if (inner is LlmException { Failure.Code: LlmFailureCodes.InvalidRequest or LlmFailureCodes.Quota })
             return true;
         if (DeepSeekImages.FitsInlineBudget(options, connection))
             return false;
-        // Over-inline-budget requests must surface transient, invalid, I/O, or auth failures instead of permanently offloading user images.
-        return inner is not ProviderFilesException { Failure.Code: LlmFailureCodes.FilesApi };
+        // Over-inline-budget requests must surface failures instead of triggering permanent offload unless the endpoint lacks Files API (404/405/501).
+        return inner is not ProviderFilesException { Failure.Code: LlmFailureCodes.FilesApi, Failure.Status: 404 or 405 or 501 };
     }
 
     private static LlmException UnwrapFileResolutionFailure(Exception? inner, DeepSeekConnectionOptions connection)
@@ -613,20 +629,23 @@ public sealed class DeepSeekAdapter : LlmAdapter
     private sealed class IdleWatchdog : IDisposable
     {
         private readonly Lock _gate = new();
+        private readonly CancellationToken _upstream;
         private readonly CancellationTokenSource _source;
         private readonly Timer _timer;
         private readonly long _timeoutMs;
+        private bool _suspended;
         private bool _disposed;
 
         public IdleWatchdog(CancellationToken upstream, long timeoutMs)
         {
+            _upstream = upstream;
             _source = CancellationTokenSource.CreateLinkedTokenSource(upstream);
             _timeoutMs = timeoutMs;
             _timer = new Timer(_ =>
             {
                 lock (_gate)
                 {
-                    if (_disposed)
+                    if (_disposed || _suspended)
                         return;
                     TimedOut = true;
                     _source.Cancel();
@@ -636,14 +655,29 @@ public sealed class DeepSeekAdapter : LlmAdapter
 
         public CancellationToken Token => _source.Token;
 
+        public bool UpstreamCancelled => _upstream.IsCancellationRequested;
+
         public bool TimedOut { get; private set; }
 
         public void Suspend()
         {
             lock (_gate)
             {
-                if (!_disposed)
-                    _timer.Change(Timeout.Infinite, Timeout.Infinite);
+                if (_disposed)
+                    return;
+                _suspended = true;
+                _timer.Change(Timeout.Infinite, Timeout.Infinite);
+            }
+        }
+
+        public void Resume()
+        {
+            lock (_gate)
+            {
+                if (_disposed)
+                    return;
+                _suspended = false;
+                _timer.Change(_timeoutMs, Timeout.Infinite);
             }
         }
 
@@ -651,7 +685,7 @@ public sealed class DeepSeekAdapter : LlmAdapter
         {
             lock (_gate)
             {
-                if (!_disposed)
+                if (!_disposed && !_suspended)
                     _timer.Change(_timeoutMs, Timeout.Infinite);
             }
         }

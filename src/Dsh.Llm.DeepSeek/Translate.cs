@@ -203,16 +203,28 @@ public static class WireTranslate
     public static (LlmFailure Failure, string Detail) BuildErrorWithDetail(string rawJson, int? status, HttpResponseHeaders? headers)
     {
         var parsed = ProviderJsonError.Parse(rawJson);
+        var detail = !string.IsNullOrEmpty(parsed.Detail)
+            ? parsed.Detail
+            : FallbackErrorDetail(rawJson);
         var message = !string.IsNullOrEmpty(parsed.Message)
             ? parsed.Message
             : $"DeepSeek Messages request failed ({status?.ToString() ?? "stream error"})";
         var errorType = parsed.ErrorType ?? "";
-        var code = ResolveFailureCode(status, errorType, parsed.Detail);
+        var code = ResolveFailureCode(status, errorType, detail);
         var delay = headers is not null && headers.TryGetValues("retry-after", out var values)
             ? RetryAfterHeader.ParseMs(values.FirstOrDefault(), DateTimeOffset.UtcNow)
             : null;
         var requestId = ExtractRequestId(headers);
-        return (new LlmFailure(message, code, status, delay, requestId), parsed.Detail);
+        return (new LlmFailure(message, code, status, delay, requestId), detail);
+    }
+
+    private static string FallbackErrorDetail(string rawBody)
+    {
+        const int maxDetailChars = 4096;
+        if (string.IsNullOrWhiteSpace(rawBody))
+            return "";
+        var trimmed = rawBody.Trim();
+        return trimmed.Length <= maxDetailChars ? trimmed : trimmed[..maxDetailChars];
     }
 
     private static string ResolveFailureCode(int? status, string errorType, string detail)

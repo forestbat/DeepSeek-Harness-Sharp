@@ -8,6 +8,8 @@ public interface IAttachmentStore
     /** 任意二进制按内容寻址落盘(不做图片校验), 返回 id 与本地文件路径。 */
     StoredAttachment PutBytes(byte[] bytes);
 
+    bool Exists(string attachmentId) => TryResolveReadPath(attachmentId) is not null || TryRead(attachmentId, out _);
+
     bool TryRead(string attachmentId, out byte[] bytes);
 
     string? TryResolveReadPath(string attachmentId) => null;
@@ -73,12 +75,37 @@ public static class ImageAttachments
 /** 请求期把 ImageBlock 的引用解析为真实字节; 缺字节时给出可读错误。 */
 public static class AttachmentResolution
 {
-    public static ReadOnlyMemory<byte> Resolve(GenerateOptions options, ImageAttachmentRef attachment)
-        => options.Attachments is { } map && map.TryGetValue(attachment.AttachmentId, out var bytes)
-            ? bytes
-            : throw new LlmException(new LlmFailure(
+    public static bool IsAvailable(GenerateOptions options, string attachmentId)
+        => (options.Attachments is { } map && map.ContainsKey(attachmentId))
+            || (options.ResolvedAttachmentCache is { } cached && cached.ContainsKey(attachmentId))
+            || (options.AttachmentStore?.Exists(attachmentId) == true);
+
+    public static void EnsureAvailable(GenerateOptions options, ImageAttachmentRef attachment)
+    {
+        if (!IsAvailable(options, attachment.AttachmentId))
+        {
+            throw new LlmException(new LlmFailure(
                 $"image attachment \"{attachment.AttachmentId}\" is missing its bytes",
                 "ATTACHMENT_MISSING"));
+        }
+    }
+
+    public static ReadOnlyMemory<byte> Resolve(GenerateOptions options, ImageAttachmentRef attachment)
+    {
+        var id = attachment.AttachmentId;
+        if (options.Attachments is { } map && map.TryGetValue(id, out var direct))
+            return direct;
+        if (options.ResolvedAttachmentCache is { } cache && cache.TryGetValue(id, out var cached))
+            return cached;
+        if (options.AttachmentStore is { } store && store.TryRead(id, out var stored))
+        {
+            options.ResolvedAttachmentCache?.TryAdd(id, stored);
+            return stored;
+        }
+        throw new LlmException(new LlmFailure(
+            $"image attachment \"{id}\" is missing its bytes",
+            "ATTACHMENT_MISSING"));
+    }
 
     public static string DataUrl(GenerateOptions options, ImageAttachmentRef attachment)
         => $"data:{attachment.MediaType};base64,{Convert.ToBase64String(Resolve(options, attachment).Span)}";
@@ -103,7 +130,7 @@ public static class MissingImages
             return options;
         var missing = new HashSet<string>(StringComparer.Ordinal);
         var projected = options.Messages.Select(message => ToolResultImages.Any(message.Content)
-            ? message with { Content = Replace(message.Content, options.Attachments, missing) }
+            ? message with { Content = Replace(message.Content, options, missing) }
             : message).ToList();
         if (missing.Count == 0)
             return options;
@@ -113,14 +140,14 @@ public static class MissingImages
 
     private static IReadOnlyList<ContentBlock> Replace(
         IReadOnlyList<ContentBlock> blocks,
-        IReadOnlyDictionary<string, byte[]>? attachments,
+        GenerateOptions options,
         HashSet<string> missing)
         => [.. blocks.Select(block => block switch
         {
-            ImageBlock image when attachments is null || !attachments.ContainsKey(image.Attachment.AttachmentId)
+            ImageBlock image when !AttachmentResolution.IsAvailable(options, image.Attachment.AttachmentId)
                 => Missing(image, missing),
             ToolResultBlock result when ToolResultImages.Any(result.Content)
-                => result with { Content = Replace(result.Content, attachments, missing) },
+                => result with { Content = Replace(result.Content, options, missing) },
             _ => block,
         })];
 

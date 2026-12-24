@@ -67,7 +67,7 @@ internal static class DeepSeekImages
             throw new LlmException(failure);
 
         foreach (var attachment in refs)
-            _ = AttachmentResolution.Resolve(options, attachment);
+            AttachmentResolution.EnsureAvailable(options, attachment);
 
         return new DeepSeekPreparedImages(options, refs);
     }

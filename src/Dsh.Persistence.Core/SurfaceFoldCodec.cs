@@ -70,7 +70,7 @@ internal static class SurfaceFoldCodec
             fold.ToolHistory,
             fold.ToolHistoryLastSeq,
             fold.OffloadedImages,
-            OffloadTracked: true);
+            OffloadTracked: fold.OffloadTracked);
         return JsonSerializer.SerializeToUtf8Bytes(meta, DshCoreJsonContext.Default.SurfaceFoldMeta);
     }
 
@@ -78,7 +78,13 @@ internal static class SurfaceFoldCodec
     {
         try
         {
-            return JsonSerializer.Deserialize(payload, DshCoreJsonContext.Default.SurfaceFoldMeta);
+            var meta = JsonSerializer.Deserialize(payload, DshCoreJsonContext.Default.SurfaceFoldMeta);
+            if (meta?.OffloadedImages is { Count: > 0 } offloaded && offloaded.Any(target => target is null || target.ImageIndexes is null))
+            {
+                var cleaned = offloaded.Where(target => target is not null && target.ImageIndexes is not null).ToList();
+                meta = meta with { OffloadedImages = cleaned.Count == 0 ? null : cleaned };
+            }
+            return meta;
         }
         catch (JsonException)
         {

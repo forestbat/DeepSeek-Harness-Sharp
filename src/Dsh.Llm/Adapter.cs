@@ -87,19 +87,33 @@ public class GenerateOptions
     /** 请求期注入的附件字节: ImageAttachmentRef.AttachmentId -> 字节。适配器据此把 ImageBlock 序列化为真实图片。 */
     public IReadOnlyDictionary<string, byte[]>? Attachments { get; init; }
 
+    /** Lazy attachment store used to verify availability and hydrate bytes only when inline serialization or upload needs them. */
+    public IAttachmentStore? AttachmentStore { get; init; }
+
+    internal System.Collections.Concurrent.ConcurrentDictionary<string, byte[]>? ResolvedAttachmentCache { get; init; }
+
     /** Capability-independent baseline tools and developer-message addition definitions for this series. */
     public ToolHistory? ToolHistory { get; init; }
 
     /** 复制请求并替换取消令牌(看门狗需要用一个可自己取消的令牌驱动适配器)。 */
-    public GenerateOptions WithCancellation(CancellationToken cancellationToken) => Copy(Messages, Tools, cancellationToken);
+    public GenerateOptions WithCancellation(CancellationToken cancellationToken) => Copy(Messages, Tools, cancellationToken, AttachmentStore);
 
     /** Copies the request with request-time messages, such as a projection for the target model. */
-    public GenerateOptions WithMessages(IReadOnlyList<Message> messages) => Copy(messages, Tools, Cancellation);
+    public GenerateOptions WithMessages(IReadOnlyList<Message> messages) => Copy(messages, Tools, Cancellation, AttachmentStore);
 
     public GenerateOptions WithProjection(IReadOnlyList<Message> messages, IReadOnlyList<ToolSchema>? tools)
-        => Copy(messages, tools, Cancellation);
+        => Copy(messages, tools, Cancellation, AttachmentStore);
 
-    private GenerateOptions Copy(IReadOnlyList<Message> messages, IReadOnlyList<ToolSchema>? tools, CancellationToken cancellationToken)
+    public GenerateOptions WithAttachmentStore(IAttachmentStore? store)
+        => ReferenceEquals(AttachmentStore, store) && ResolvedAttachmentCache is not null
+            ? this
+            : Copy(Messages, Tools, Cancellation, store);
+
+    private GenerateOptions Copy(
+        IReadOnlyList<Message> messages,
+        IReadOnlyList<ToolSchema>? tools,
+        CancellationToken cancellationToken,
+        IAttachmentStore? attachmentStore)
     {
         var copy = new GenerateOptions
         {
@@ -116,6 +130,8 @@ public class GenerateOptions
             Purpose = Purpose,
             Cancellation = cancellationToken,
             Attachments = Attachments,
+            AttachmentStore = attachmentStore,
+            ResolvedAttachmentCache = ResolvedAttachmentCache ?? (attachmentStore is null ? null : new System.Collections.Concurrent.ConcurrentDictionary<string, byte[]>(StringComparer.Ordinal)),
             ToolHistory = ToolHistory,
         };
         return AgentLoopRequestMarker.IsMarked(this) ? AgentLoopRequestMarker.Mark(copy) : copy;

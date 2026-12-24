@@ -259,7 +259,9 @@ public sealed record SurfaceFoldSnapshot(
         var keepToolHistory = ToolHistory is not null
             && (totalEvents >= TotalEvents || (ToolHistoryLastSeq is { } lastSeq && lastSeq < totalEvents));
         var offloaded = OffloadedImages?.Where(target =>
-            target.Seq < totalEvents
+            target is not null
+            && target.ImageIndexes is not null
+            && target.Seq < totalEvents
             && (target.SourceSeq is { } sourceSeq ? sourceSeq < totalEvents : totalEvents >= TotalEvents)).ToList();
         return this with
         {
@@ -304,7 +306,7 @@ internal sealed class SurfaceFoldMetaCache
             CloneHistory(fold.ToolHistory),
             fold.ToolHistoryLastSeq,
             CloneOffloaded(fold.OffloadedImages),
-            OffloadTracked: true);
+            OffloadTracked: fold.OffloadTracked);
         var encoded = JsonSerializer.SerializeToUtf8Bytes(snapshot, DshCoreJsonContext.Default.SurfaceFoldMeta);
         lock (_gate)
             _cached = (snapshot, encoded);
@@ -352,7 +354,20 @@ internal sealed class SurfaceFoldMetaCache
         for (var i = 0; i < a.Count; i++)
         {
             var (oa, ob) = (a[i], b[i]);
-            if (oa.Seq != ob.Seq || oa.SourceSeq != ob.SourceSeq || oa.ImageIndexes.Count != ob.ImageIndexes.Count) return false;
+            if (oa is null || ob is null)
+            {
+                if (!ReferenceEquals(oa, ob))
+                    return false;
+                continue;
+            }
+            if (oa.Seq != ob.Seq || oa.SourceSeq != ob.SourceSeq || (oa.ImageIndexes?.Count ?? 0) != (ob.ImageIndexes?.Count ?? 0))
+                return false;
+            if (oa.ImageIndexes is null || ob.ImageIndexes is null)
+            {
+                if (oa.ImageIndexes is not null || ob.ImageIndexes is not null)
+                    return false;
+                continue;
+            }
             for (var k = 0; k < oa.ImageIndexes.Count; k++)
             {
                 if (oa.ImageIndexes[k] != ob.ImageIndexes[k]) return false;
@@ -388,10 +403,13 @@ internal sealed class SurfaceFoldMetaCache
     private static ImageOffloadTarget[]? CloneOffloaded(IReadOnlyList<ImageOffloadTarget>? items)
     {
         if (items is null) return null;
-        var clone = new ImageOffloadTarget[items.Count];
-        for (var i = 0; i < clone.Length; i++)
-            clone[i] = new(items[i].Seq, [.. items[i].ImageIndexes], items[i].SourceSeq);
-        return clone;
+        var clone = new List<ImageOffloadTarget>(items.Count);
+        for (var i = 0; i < items.Count; i++)
+        {
+            if (items[i] is { ImageIndexes: not null } target)
+                clone.Add(new(target.Seq, [.. target.ImageIndexes], target.SourceSeq));
+        }
+        return clone.Count == 0 ? null : [.. clone];
     }
 }
 

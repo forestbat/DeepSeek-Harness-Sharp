@@ -612,7 +612,9 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         var block = Assert.IsType<ImageBlock>(Assert.Single(derived!.Content));
         Assert.True(block.Offloaded);
 
-        // Corrupt fold_meta (negative seq/index, duplicate out-of-order entries, null imageIndexes, wrong node type, and out-of-bounds index) must sanitize rather than crash DeriveEventMessage
+        // Save corrupt fold snapshot via SQLite and restore through Session.FromWindow so real persistence/adoption/sanitization execute end-to-end.
+        handle.Dispose();
+        reader.Dispose();
         var corruptSnapshot = new SurfaceFoldSnapshot(
             [0, 3],
             LogLength: 5,
@@ -620,15 +622,23 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
             ReplaceGeneration: 2,
             OffloadedImages:
             [
-                new ImageOffloadTarget(-1, [0]),
-                new ImageOffloadTarget(0, [0]),
-                new ImageOffloadTarget(3, null!),
-                new ImageOffloadTarget(3, [0, -2, 0, 5]),
-            ]);
-        var manager = new Surface.Manager(() => stored, adopted: corruptSnapshot);
-        Assert.Equal([0], manager.OffloadedIndexesFor(3));
-        Assert.Null(manager.OffloadedIndexesFor(0));
-        Assert.Null(manager.OffloadedIndexesFor(99));
+                new ImageOffloadTarget(-1, [0], SourceSeq: 4),
+                new ImageOffloadTarget(0, [0], SourceSeq: 4),
+                new ImageOffloadTarget(3, null!, SourceSeq: 4),
+                new ImageOffloadTarget(3, [0, -2, 0, 5], SourceSeq: 4),
+            ],
+            OffloadTracked: true);
+        persistence.SaveSurfaceFold(header.Id, corruptSnapshot);
+        var loadedCorruptFold = persistence.TryLoadSurfaceFold(header.Id)!;
+        var window = persistence.TryOpenWindow(header.Id)!.Value;
+        var restored = Session.FromWindow(header.Id, window, header, 0, loadedCorruptFold);
+        var derivedRestored = restored.DeriveEventMessage(restored.EventAt(3)!);
+        Assert.NotNull(derivedRestored);
+        Assert.True(Assert.IsType<ImageBlock>(Assert.Single(derivedRestored!.Content)).Offloaded);
+        Assert.Equal([0], restored.SurfaceManager.OffloadedIndexesFor(3));
+        Assert.Null(restored.SurfaceManager.OffloadedIndexesFor(0));
+        Assert.Null(restored.SurfaceManager.OffloadedIndexesFor(99));
+        Assert.NotEmpty(restored.SurfaceManager.Damage);
     }
 
     [Fact]
@@ -713,9 +723,11 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         var session = Session.Create(id, header: header);
         session.AttachSequencer(handle.Sequencer);
         var e0 = session.Append(new UserMessagePayload(MessageFactory.CreateUserMessage([new ImageBlock(img)])), new SurfaceOp.Append());
+        handle.Append([e0]);
+        handle.Flush();
         var e1 = session.Append(new ImageOffloadPayload([new ImageOffloadTarget(e0.Seq, [0])]));
         var e2 = session.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
-        handle.Append([e0, e1, e2]);
+        handle.Append([e1, e2]);
         handle.Flush();
         session.FoldToEnd();
         jsonl.SaveSurfaceFold(id, session.FoldSnapshot()!);
@@ -725,7 +737,7 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         var originalBytes = File.ReadAllBytes(sidecarPath);
         var scan = ZstdFrames.Scan(originalBytes);
         Assert.Equal(3, scan.Frames.Count);
-        var badFrame = ZstdFrames.CompressFrame(Encoding.UTF8.GetBytes("{corrupt-json"));
+        var badFrame = ZstdFrames.CompressFrame(Encoding.UTF8.GetBytes("{corrupt-json"), TestContext.Current.CancellationToken);
         using (var rebuilt = new MemoryStream())
         {
             rebuilt.Write(originalBytes, 0, scan.Frames[2].Start);
@@ -734,20 +746,49 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         }
         Assert.Null(jsonl.TryLoadSurfaceFold(id));
 
-        // Legacy snapshot missing OffloadTracked (e.g. pre-#190 checkpoint without frame 3 or flag) still syncs prefix image/offload lazily.
-        var events = session.SnapshotEvents();
-        var legacyFold = new SurfaceFoldSnapshot([0L], events.Count, events.Count, 1, OffloadedImages: null, OffloadTracked: false);
-        var windowedLegacy = Session.FromWindow(
-            id,
-            new SessionWindow(events.Count, events.Count, [], seq => [.. events.Skip((int)seq)]),
-            header,
-            0,
-            legacyFold,
-            sealSeed: false);
-        var derivedLegacy = windowedLegacy.DeriveEventMessage(e0);
-        Assert.True(Assert.IsType<ImageBlock>(derivedLegacy!.Content[0]).Offloaded);
+        // Legacy checkpoint with OffloadTracked: false and planted SourceSeq=null targets preserves OffloadTracked: false across JSONL/SQLite SyncFrom and rebuilds authentic SourceSeq before Revert.
+        var plantedLegacy = new SurfaceFoldSnapshot(
+            [0L],
+            e2.Seq + 1,
+            e2.Seq + 1,
+            1,
+            OffloadedImages: [new ImageOffloadTarget(e0.Seq, [0], SourceSeq: null)],
+            OffloadTracked: false);
+        jsonl.SaveSurfaceFold(id, plantedLegacy);
+        var reloadedFalseFold = jsonl.TryLoadSurfaceFold(id)!;
+        Assert.False(reloadedFalseFold.OffloadTracked);
 
-        // Adopted prefix offload pointing to out-of-range index [5] must sanitize safely when deriving from prefix instead of crashing DeriveMessages.
+        var carryDbPath = Path.Combine(_root, "carry-false.db");
+        using (var carryDb = new DatabaseSessionPersistence(carryDbPath, writeBatch: new DatabaseWriteBatch(1, 128, TimeSpan.FromMilliseconds(5)), packChunks: false))
+        {
+            Assert.True(carryDb.SyncFrom(jsonlRoot) > 0);
+            var carried = carryDb.TryLoadSurfaceFold(id)!;
+            Assert.False(carried.OffloadTracked);
+            var carriedWindow = carryDb.TryOpenWindow(id)!.Value;
+            var windowedLegacy = Session.FromWindow(id, carriedWindow, header, 0, carried);
+            Assert.True(Assert.IsType<ImageBlock>(windowedLegacy.DeriveEventMessage(windowedLegacy.EventAt(e0.Seq)!)!.Content[0]).Offloaded);
+            Assert.NotNull(windowedLegacy.Revert(e1.Seq, "undo legacy offload"));
+            Assert.False(Assert.IsType<ImageBlock>(windowedLegacy.DeriveEventMessage(windowedLegacy.EventAt(e0.Seq)!)!.Content[0]).Offloaded);
+            windowedLegacy.FoldToEnd();
+            carryDb.SaveSurfaceFold(id, windowedLegacy.FoldSnapshot()!);
+            var afterRevertFold = carryDb.TryLoadSurfaceFold(id)!;
+            Assert.True(afterRevertFold.OffloadTracked);
+            Assert.Null(afterRevertFold.OffloadedImages);
+        }
+
+        // Meta JSON containing null array entries {"offloadedImages":[null,{"seq":0,"imageIndexes":null}]} must decode and adopt cleanly.
+        var nullItemFrame = ZstdFrames.CompressFrame(Encoding.UTF8.GetBytes("""{"offloadedImages":[null,{"seq":0,"imageIndexes":null}],"offloadTracked":true}"""), TestContext.Current.CancellationToken);
+        using (var rebuiltNullMeta = new MemoryStream())
+        {
+            rebuiltNullMeta.Write(originalBytes, 0, scan.Frames[2].Start);
+            rebuiltNullMeta.Write(nullItemFrame, 0, nullItemFrame.Length);
+            File.WriteAllBytes(sidecarPath, rebuiltNullMeta.ToArray());
+        }
+        var decodedNullFold = jsonl.TryLoadSurfaceFold(id)!;
+        Assert.Null(decodedNullFold.OffloadedImages);
+
+        // Adopted resident/prefix offload pointing to out-of-range index [5] must sanitize safely when deriving instead of crashing DeriveMessages.
+        var events = session.SnapshotEvents();
         var badAdopted = new SurfaceFoldSnapshot(
             [0L],
             events.Count,
@@ -903,7 +944,8 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
         var blockedIndexPath = Path.Combine(_root, "blocked-idx", "files-v3.json");
         Directory.CreateDirectory(blockedIndexPath);
         var blockedStore = new ProviderFileStore(ProviderUploadIndex.ForFile(blockedIndexPath), () => nowMs);
-        await Assert.ThrowsAnyAsync<Exception>(() => blockedStore.EnsureUploadedAsync(validAtt, bytes, partialConn, new ProviderFilePolicy(), ct));
+        var blockedEx = await Record.ExceptionAsync(() => blockedStore.EnsureUploadedAsync(validAtt, bytes, partialConn, new ProviderFilePolicy(), ct));
+        Assert.True(blockedEx is IOException or UnauthorizedAccessException, $"Expected IOException or UnauthorizedAccessException, got {blockedEx?.GetType().Name}");
         Assert.True(orphanCleaned);
 
         // 4. FilesApiSkipped is retryable by default for agent auto-recovery.
@@ -948,11 +990,405 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
             recorded);
     }
 
+    [Fact]
+    public async Task Watchdogs_SuspendOuterAndInnerAcrossMultiImageUploadWindow()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var bytes = AttachmentTests.PngBytes(32);
+        var refs = Enumerable.Range(0, 3).Select(i => FakeImageRef($"{i + 1}", 32, 10, 10, $"img-{i}.png")).ToArray();
+        var attachments = refs.ToDictionary(r => r.AttachmentId, _ => bytes, StringComparer.Ordinal);
+        var uploadNum = 0;
+
+        var handler = new StubHttpHandler(async (request, reqCt) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/files", StringComparison.Ordinal))
+            {
+                await Task.Delay(90, reqCt);
+                var id = $"file_w_{Interlocked.Increment(ref uploadNum)}";
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        $$"""{"id":"{{id}}","type":"file","mime_type":"image/png","size_bytes":32,"created_at":"2026-01-01T00:00:00Z","filename":"dsh-w.png"}""",
+                        Encoding.UTF8,
+                        "application/json"),
+                };
+            }
+            return AttachmentTests.OkSseResponse();
+        });
+
+        var ctx = new Context();
+        var llm = new LlmRuntime(ctx, streamLimits: new LlmStreamLimits(IdleTimeoutMs: 110, MaxLifetimeMs: 190));
+        var adapter = CreateTestAdapter(handler, streamIdleTimeoutMs: 110, uploadTimeoutMs: 5_000, uploadConcurrency: 1);
+        using var reg = llm.RegisterAdapter(["deepseek"], adapter);
+
+        var options = new GenerateOptions
+        {
+            Provider = "deepseek",
+            Model = "vision",
+            Messages = [MessageFactory.CreateUserMessage([.. refs.Select(r => (ContentBlock)new ImageBlock(r))])],
+            Attachments = attachments,
+            Cancellation = ct,
+        };
+
+        var chunks = new List<StreamChunk>();
+        await foreach (var chunk in llm.Stream(options).WithCancellation(ct))
+            chunks.Add(chunk);
+
+        Assert.Equal(3, uploadNum);
+        Assert.DoesNotContain(chunks, c => c is StreamChunk.Finish { Reason: FinishReason.Error });
+    }
+
+    [Fact]
+    public async Task LazyAttachmentStore_SkipsReadsOnCacheHitTextOnlyAndRawOffload()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var ctx = new Context();
+        var inner = new FileAttachmentStore(ctx, Path.Combine(_root, "lazy-att"));
+        var counting = new CountingAttachmentStore(inner);
+        var bytes = AttachmentTests.PngBytes(48);
+        var att1 = counting.Put(bytes, "image/png", 10, 10, "lazy1.png");
+        var att2 = counting.Put(bytes, "image/png", 10, 10, "lazy2.png");
+
+        var index = ProviderUploadIndex.CreateInMemory();
+        var fileStore = new ProviderFileStore(index);
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var conn = new ProviderFileConnection("https://example.invalid/anthropic", FilesApiSpec.Anthropic, new LlmCredential("test-key", LlmCredentialScheme.ApiKey));
+        var scope = ProviderUploadIndex.ComputeScope(Endpoint.VersionedRoot(conn.BaseUrl), conn.Credential);
+        await index.CommitAsync(
+            new ProviderUploadRecord(scope, ProviderUploadIndex.NormalizeAttachmentDigest(att1.AttachmentId), ProviderUploadIndex.ComputeVariantId(conn.Spec, att1), "file_cached_1", att1.Bytes, nowMs, nowMs + 100_000_000L),
+            nowMs,
+            1_000L,
+            ct);
+
+        var handler = new StubHttpHandler((_, _) => Task.FromResult(AttachmentTests.OkSseResponse()));
+        var llm = new LlmRuntime(ctx);
+        var adapter = CreateTestAdapter(handler, fileStore: fileStore);
+        using var reg = llm.RegisterAdapter(["deepseek"], adapter);
+
+        // 1. Warm index cache hit -> zero TryRead calls
+        await foreach (var _ in llm.Stream(new GenerateOptions
+        {
+            Provider = "deepseek",
+            Model = "vision",
+            Messages = [MessageFactory.CreateUserMessage([new ImageBlock(att1)])],
+            AttachmentStore = counting,
+            Cancellation = ct,
+        }).WithCancellation(ct)) { }
+        Assert.Equal(0, counting.ReadCount);
+
+        // 2. Text-only model drops image before MissingImages -> zero TryRead and zero Exists calls
+        counting.ResetCounts();
+        using var textReg = llm.RegisterAdapter(["textonly"], CreateTestAdapter(handler, modelId: "text-model", modalities: ["text"]));
+        await foreach (var _ in llm.Stream(new GenerateOptions
+        {
+            Provider = "textonly",
+            Model = "text-model",
+            Messages = [MessageFactory.CreateUserMessage([new ImageBlock(att2)])],
+            AttachmentStore = counting,
+            Cancellation = ct,
+        }).WithCancellation(ct)) { }
+        Assert.Equal((0, 0), (counting.ReadCount, counting.ExistsCount));
+
+        // 3. Raw budget overflow -> throws IMAGE_OFFLOAD_REQUIRED with zero TryRead calls
+        counting.ResetCounts();
+        var tinyRawBudget = new DeepSeekImageBudgetOptions(MaxRequestFilesBytes: 40, MaxInlineRequestImageBytes: 40, ImageOffloadByteQuantum: 1, InlineImageOffloadByteQuantum: 1, ImageOffloadCountQuantum: 1);
+        using var tinyReg = llm.RegisterAdapter(["tinydp"], CreateTestAdapter(handler, tinyRawBudget));
+        var offloadChunks = new List<StreamChunk>();
+        await foreach (var c in llm.Stream(new GenerateOptions
+        {
+            Provider = "tinydp",
+            Model = "vision",
+            Messages = [MessageFactory.CreateUserMessage([new ImageBlock(att2)])],
+            AttachmentStore = counting,
+            Cancellation = ct,
+        }).WithCancellation(ct))
+            offloadChunks.Add(c);
+        var finish = Assert.IsType<StreamChunk.Finish>(Assert.Single(offloadChunks));
+        Assert.Equal(LlmFailureCodes.ImageOffloadRequired, Assert.IsType<FinishReason.Error>(finish.Reason).Failure.Code);
+        Assert.Equal(0, counting.ReadCount);
+    }
+
+    [Fact]
+    public async Task FilesApiErrors_ClassifyCorrectly_AndPreserveOverInlineBudgetWithoutOffload()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var bytes = AttachmentTests.PngBytes(64);
+        var att = FakeImageRef("cls", 64, 10, 10, "cls.png");
+        var deletedBilling = new List<string>();
+        var filesResponseStatus = HttpStatusCode.RequestTimeout;
+        var filesResponseBody = """{"error":{"message":"upload timeout"}}""";
+
+        var handler = new StubHttpHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/files", StringComparison.Ordinal))
+            {
+                if (request.Method == HttpMethod.Get)
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"data":[],"has_more":false}""", Encoding.UTF8, "application/json") });
+                return Task.FromResult(new HttpResponseMessage(filesResponseStatus)
+                {
+                    Content = new StringContent(filesResponseBody, Encoding.UTF8, "application/json"),
+                });
+            }
+            if (path.Contains("/files/", StringComparison.Ordinal) && request.Method == HttpMethod.Delete)
+            {
+                deletedBilling.Add(path);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"deleted":true}""", Encoding.UTF8, "application/json") });
+            }
+            return Task.FromResult(AttachmentTests.OkSseResponse());
+        });
+
+        var budget = new DeepSeekImageBudgetOptions(MaxRequestFilesBytes: 1024, MaxInlineRequestImageBytes: 32, ImageOffloadByteQuantum: 1, InlineImageOffloadByteQuantum: 1, ImageOffloadCountQuantum: 1);
+        var adapter = CreateTestAdapter(handler, budget);
+        var options = new GenerateOptions
+        {
+            Provider = "deepseek",
+            Model = "vision",
+            Messages = [MessageFactory.CreateUserMessage([new ImageBlock(att)])],
+            Attachments = new Dictionary<string, byte[]> { [att.AttachmentId] = bytes },
+            Cancellation = ct,
+        };
+
+        async Task<LlmFailure> ExpectFailureAsync(HttpStatusCode status, string body)
+        {
+            filesResponseStatus = status;
+            filesResponseBody = body;
+            var ex = await Assert.ThrowsAnyAsync<LlmException>(async () =>
+            {
+                await foreach (var _ in adapter.Stream(options, ct)) { }
+            });
+            return ex.Failure;
+        }
+
+        Assert.Equal(LlmFailureCodes.Timeout, (await ExpectFailureAsync(HttpStatusCode.RequestTimeout, """{"error":{"message":"slow"}}""")).Code);
+        Assert.Equal(LlmFailureCodes.Transport, (await ExpectFailureAsync(HttpStatusCode.Conflict, """{"error":{"message":"upload conflict"}}""")).Code);
+        Assert.Equal(LlmFailureCodes.InvalidRequest, (await ExpectFailureAsync(HttpStatusCode.RequestEntityTooLarge, """{"error":{"message":"payload exceeds limit"}}""")).Code);
+        Assert.Equal(LlmFailureCodes.Quota, (await ExpectFailureAsync(HttpStatusCode.TooManyRequests, """{"error":{"message":"You exceeded your current quota, please check billing."}}""")).Code);
+        Assert.Equal(LlmFailureCodes.Quota, (await ExpectFailureAsync(HttpStatusCode.BadRequest, """{"error":{"message":"storage quota exceeded"}}""")).Code);
+        Assert.Empty(deletedBilling);
+
+        // Endpoint lacking /v1/files (404) still falls back to IMAGE_OFFLOAD_REQUIRED when over inline budget.
+        Assert.Equal(LlmFailureCodes.ImageOffloadRequired, (await ExpectFailureAsync(HttpStatusCode.NotFound, """{"error":{"message":"not found"}}""")).Code);
+    }
+
+    [Fact]
+    public async Task TokenMeter_And_ToolResultPruner_MaintainOffloadAndRevertTokens()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var ctx = new Context();
+        var sessions = new SessionStore(ctx);
+        using var meter = new TokenMeter(ctx);
+        var pruner = new ToolResultPruner(ctx, new ToolResultPruneConfig { ThresholdChars = 80, HeadChars = 20, TailChars = 10 });
+
+        var session = Session.Create(SessionId.Create("prune-meter-revert"));
+        var callId = ToolCallId.Create("call_img_prune");
+        var img = new ImageAttachmentRef("f1e2d3c4b5a69788796a5b4c3d2e1f00112233445566778899aabbccddeeff00", "image/png", 2048, 800, 600);
+        var longText = new string('x', 240);
+
+        session.Append(new RequestHeaderPayload(new EpochHeader(new LlmCallConfig("deepseek", "vision")), RequestHeaderReasons.Initial));
+        session.Append(new TurnStartPayload(1));
+        session.Append(new StepStartPayload(1, 1));
+        session.Append(new AssistantMessagePayload(1, 1, MessageFactory.CreateAssistantMessage([new ToolCallBlock(callId, "read", "{}")], "deepseek", "vision")), new SurfaceOp.Append());
+        var toolEv = session.Append(new ToolResultPayload(1, 1, MessageFactory.CreateToolResultMessage(callId, [new ImageBlock(img), new TextBlock(longText)], false)), new SurfaceOp.Append());
+        session.Append(new StepEndPayload(1, 1));
+        session.Append(new StepStartPayload(1, 2));
+        session.Append(new AssistantMessagePayload(1, 2, MessageFactory.CreateAssistantMessage([new TextBlock("done")], "deepseek", "vision"), Usage: new TokenUsage(10_000, 100)), new SurfaceOp.Append());
+        session.Append(new StepEndPayload(1, 2));
+        session.Append(new TurnEndPayload(1, new TurnEndReason.Completed()));
+
+        var initialMeasurement = meter.Measure(session);
+        Assert.IsType<TokenMeasurementBaseline.Usage>(initialMeasurement.Baseline);
+
+        var offloadEv = session.Append(new ImageOffloadPayload([new ImageOffloadTarget(toolEv.Seq, [0])]));
+        var withOffloadMeasurement = meter.Measure(session);
+        Assert.IsType<TokenMeasurementBaseline.Estimated>(withOffloadMeasurement.Baseline);
+
+        var directUndo = session.Revert(offloadEv.Seq, "undo offload only");
+        Assert.NotNull(directUndo);
+        Assert.Null(directUndo!.SurfaceOp);
+        var restoredMeasurement = meter.Measure(session);
+        Assert.Equal(initialMeasurement.SurfaceTokens, restoredMeasurement.SurfaceTokens);
+        Assert.NotEqual(withOffloadMeasurement.SurfaceTokens, restoredMeasurement.SurfaceTokens);
+        using (var freshMeter = new TokenMeter(new Context()))
+            Assert.Equal(freshMeter.Measure(session).SurfaceTokens, restoredMeasurement.SurfaceTokens);
+
+        // Re-offload, prune long text, verify replacement keeps raw un-offloaded payload + re-emits image/offload targeting replacement, then revert replacement+offload.
+        _ = session.Append(new ImageOffloadPayload([new ImageOffloadTarget(toolEv.Seq, [0])]));
+        var pruneResult = pruner.PruneSession(session);
+        var entry = Assert.Single(pruneResult.Pruned);
+        var replacedEvent = session.EventAt(entry.ReplacementSeq)!;
+        var rawReplaced = Assert.IsType<ToolResultPayload>(replacedEvent.Data);
+        Assert.False(Assert.IsType<ImageBlock>(rawReplaced.Message.Block.Content[0]).Offloaded);
+        var derivedReplaced = Assert.IsType<ToolResultMessage>(session.DeriveEventMessage(replacedEvent));
+        Assert.True(Assert.IsType<ImageBlock>(derivedReplaced.Block.Content[0]).Offloaded);
+
+        var prunedOffloaded = meter.Measure(session);
+        using (var freshPrunedMeter = new TokenMeter(new Context()))
+            Assert.Equal(freshPrunedMeter.Measure(session).SurfaceTokens, prunedOffloaded.SurfaceTokens);
+        Assert.NotNull(session.Revert(entry.ReplacementSeq + 1, "undo re-offload on pruned"));
+        var prunedRestored = meter.Measure(session);
+        Assert.NotEqual(prunedOffloaded.SurfaceTokens, prunedRestored.SurfaceTokens);
+        using (var freshRestoredMeter = new TokenMeter(new Context()))
+            Assert.Equal(freshRestoredMeter.Measure(session).SurfaceTokens, prunedRestored.SurfaceTokens);
+        await Task.CompletedTask;
+        _ = ct;
+    }
+
+    [Fact]
+    public async Task ProviderFiles_RecoversMultipleStaleIds_PlainError_SizeMismatch_AndAbsoluteDeadline()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var bytes = AttachmentTests.PngBytes(32);
+        var attA = FakeImageRef("1a", 32, 10, 10, "a.png");
+        var attB = FakeImageRef("2b", 32, 10, 10, "b.png");
+        var deletedFiles = new List<string>();
+        var staleStep = 0;
+        var msgAttempt = 0;
+        var uploadCounter = 0;
+
+        var multiStaleHandler = new StubHttpHandler(async (request, reqCt) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/files", StringComparison.Ordinal))
+            {
+                var n = Interlocked.Increment(ref uploadCounter);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent($$"""{"id":"file_m{{n}}","type":"file","mime_type":"image/png","size_bytes":32,"created_at":"2026-01-01T00:00:00Z","filename":"dsh-{{n}}.png"}""", Encoding.UTF8, "application/json"),
+                };
+            }
+            if (path.EndsWith("/messages", StringComparison.Ordinal))
+            {
+                msgAttempt += 1;
+                if (staleStep == 0)
+                {
+                    staleStep = 1;
+                    return new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent("file_m1 expired", Encoding.UTF8, "text/plain") };
+                }
+                if (staleStep == 1)
+                {
+                    staleStep = 2;
+                    return new HttpResponseMessage(HttpStatusCode.NotFound);
+                }
+                return AttachmentTests.OkSseResponse();
+            }
+            _ = await Task.FromResult(0);
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var multiStore = new ProviderFileStore(ProviderUploadIndex.CreateInMemory());
+        var adapter = CreateTestAdapter(multiStaleHandler, fileStore: multiStore);
+        await foreach (var _ in adapter.Stream(new GenerateOptions
+        {
+            Provider = "deepseek",
+            Model = "vision",
+            Messages = [MessageFactory.CreateUserMessage([new ImageBlock(attA), new ImageBlock(attB)])],
+            Attachments = new Dictionary<string, byte[]> { [attA.AttachmentId] = bytes, [attB.AttachmentId] = bytes },
+            Cancellation = ct,
+        }, ct)) { }
+        Assert.Equal(3, msgAttempt);
+        Assert.True(uploadCounter >= 4);
+
+        // Size mismatch deletes remote orphan before throwing InvalidResponse + canceled non-2xx read disposes response
+        var disposedOnRead = false;
+        var clientHandler = new StubHttpHandler((request, reqCt) =>
+        {
+            if (request.Method == HttpMethod.Post && request.RequestUri!.AbsolutePath.EndsWith("/files", StringComparison.Ordinal))
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"id":"file_bad_len","type":"file","mime_type":"image/png","size_bytes":12,"created_at":"2026-01-01T00:00:00Z","filename":"dsh-bad.png"}""", Encoding.UTF8, "application/json"),
+                });
+            }
+            if (request.Method == HttpMethod.Delete)
+            {
+                deletedFiles.Add(request.RequestUri!.AbsolutePath);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"deleted":true}""", Encoding.UTF8, "application/json") });
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest)
+            {
+                Content = new TrackingDisposableContent(() => disposedOnRead = true),
+            });
+        });
+        var mismatchStore = new ProviderFileStore(ProviderUploadIndex.CreateInMemory());
+        var conn = new ProviderFileConnection("https://example.invalid/anthropic", FilesApiSpec.Anthropic, new LlmCredential("k", LlmCredentialScheme.ApiKey), HttpClient: new HttpClient(clientHandler));
+        var badEx = await Assert.ThrowsAsync<LlmException>(() => mismatchStore.EnsureUploadedAsync(attA, bytes, conn, new ProviderFilePolicy(UploadMaxRetries: 0), ct));
+        Assert.Equal(LlmFailureCodes.InvalidResponse, badEx.Failure.Code);
+        Assert.Contains(deletedFiles, p => p.EndsWith("/file_bad_len", StringComparison.Ordinal));
+
+        using var apiClient = new ProviderFilesClient(new ProviderFilesClientOptions("https://example.invalid/anthropic", FilesApiSpec.Anthropic, new LlmCredential("k", LlmCredentialScheme.ApiKey), HttpClient: new HttpClient(clientHandler)));
+        using var cancelRead = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cancelRead.CancelAfter(30);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => apiClient.ListAsync(cancellationToken: cancelRead.Token));
+        Assert.True(disposedOnRead);
+
+        // Staggered waiter joining SharedUpload respects original absolute DeadlineMs (120ms) instead of living another 120ms.
+        var deadlineHandler = new StubHttpHandler(async (_, reqCt) =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(5), reqCt);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        });
+        var deadlineStore = new ProviderFileStore(ProviderUploadIndex.CreateInMemory());
+        var deadlineConn = new ProviderFileConnection("https://example.invalid/anthropic", FilesApiSpec.Anthropic, new LlmCredential("k", LlmCredentialScheme.ApiKey), HttpClient: new HttpClient(deadlineHandler));
+        var shortPolicy = new ProviderFilePolicy(UploadTimeoutMs: 120, UploadMaxRetries: 0);
+        var w1 = deadlineStore.EnsureUploadedAsync(attB, bytes, deadlineConn, shortPolicy, ct);
+        await Task.Delay(60, ct);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var w2 = deadlineStore.EnsureUploadedAsync(attB, bytes, deadlineConn, shortPolicy, ct);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await Task.WhenAll(w1, w2));
+        sw.Stop();
+        Assert.True(sw.Elapsed < TimeSpan.FromMilliseconds(500), $"Staggered waiter exceeded absolute deadline: {sw.Elapsed}");
+    }
+
+    private sealed class CountingAttachmentStore(IAttachmentStore inner) : IAttachmentStore
+    {
+        public int ReadCount { get; private set; }
+        public int ExistsCount { get; private set; }
+        public void ResetCounts()
+        {
+            ReadCount = 0;
+            ExistsCount = 0;
+        }
+
+        public ImageAttachmentRef Put(byte[] bytes, string mediaType, int width, int height, string? name = null) => inner.Put(bytes, mediaType, width, height, name);
+        public StoredAttachment PutBytes(byte[] bytes) => inner.PutBytes(bytes);
+        public string? TryResolveReadPath(string attachmentId) => inner.TryResolveReadPath(attachmentId);
+        public bool Exists(string attachmentId)
+        {
+            ExistsCount += 1;
+            return inner.Exists(attachmentId);
+        }
+        public bool TryRead(string attachmentId, out byte[] bytes)
+        {
+            ReadCount += 1;
+            return inner.TryRead(attachmentId, out bytes);
+        }
+    }
+
+    private sealed class TrackingDisposableContent(Action onDispose) : HttpContent
+    {
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context) => await Task.CompletedTask;
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
+            => Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        protected override Task<Stream> CreateContentReadStreamAsync(CancellationToken cancellationToken)
+            => Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ContinueWith<Stream>(_ => Stream.Null, cancellationToken);
+        protected override bool TryComputeLength(out long length) { length = 0; return false; }
+        protected override void Dispose(bool disposing)
+        {
+            onDispose();
+            base.Dispose(disposing);
+        }
+    }
+
     private static DeepSeekAdapter CreateTestAdapter(
         HttpMessageHandler handler,
         DeepSeekImageBudgetOptions? imageBudgets = null,
         ProviderFileStore? fileStore = null,
-        int uploadTimeoutMs = 5_000)
+        int uploadTimeoutMs = 5_000,
+        long streamIdleTimeoutMs = DeepSeekConnectionOptions.DefaultStreamIdleTimeoutMs,
+        int uploadConcurrency = ProviderFilePolicy.DefaultUploadConcurrency,
+        string modelId = "vision",
+        IReadOnlyList<string>? modalities = null)
     {
         var connection = new DeepSeekConnectionOptions(
             "https://example.invalid/anthropic",
@@ -960,12 +1396,12 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
             new RequestDefaults(),
             DeepSeekConnectionOptions.DefaultMaxTokens,
             DeepSeekConnectionOptions.DefaultContextWindowValue,
-            [new ProviderModelSpec("vision")],
-            new DeepSeekModelListing([new DeepSeekListedModel("vision", InputModalities: ["text", "image"])]),
-            DeepSeekConnectionOptions.DefaultStreamIdleTimeoutMs,
+            [new ProviderModelSpec(modelId)],
+            new DeepSeekModelListing([new DeepSeekListedModel(modelId, InputModalities: modalities ?? ["text", "image"])]),
+            streamIdleTimeoutMs,
             ResolvedRetryPolicy.Resolve(null, "test"),
             ImageBudgetsOverride: imageBudgets,
-            FilePolicyOverride: new ProviderFilePolicy(UploadTimeoutMs: uploadTimeoutMs, UploadRetryDelayMs: 5));
+            FilePolicyOverride: new ProviderFilePolicy(UploadConcurrency: uploadConcurrency, UploadTimeoutMs: uploadTimeoutMs, UploadRetryDelayMs: 5));
         return new DeepSeekAdapter("deepseek", new DeepSeekAdapterOptions
         {
             Options = () => connection,
@@ -974,11 +1410,5 @@ public sealed class ImageOffloadAndFilesTests : IDisposable
             HttpClient = new HttpClient(handler),
             FileStore = fileStore,
         });
-    }
-
-    private sealed class StubHttpHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-            => respond(request, cancellationToken);
     }
 }

@@ -40,7 +40,7 @@ public sealed partial class ProviderFilesException : LlmException
     public ProviderFilesException(string message, int status, string detail, HttpResponseHeaders? headers = null)
         : base(new LlmFailure(
             message,
-            MapCode(status),
+            MapCode(status, detail),
             status,
             headers is not null && headers.TryGetValues("retry-after", out var values)
                 ? RetryAfterHeader.ParseMs(values.FirstOrDefault(), DateTimeOffset.UtcNow)
@@ -53,15 +53,25 @@ public sealed partial class ProviderFilesException : LlmException
         => Failure.Status is 400 or 409 or 413 or 429 or 507
            && QuotaPattern().IsMatch(Detail);
 
-    private static string MapCode(int status) => status switch
+    private static string MapCode(int status, string detail) => status switch
     {
         401 or 403 => "AUTH",
-        429 => LlmFailureCodes.RateLimit,
+        402 => LlmFailureCodes.Quota,
+        408 => LlmFailureCodes.Timeout,
+        425 => LlmFailureCodes.Transport,
+        409 => QuotaPattern().IsMatch(detail) ? LlmFailureCodes.FilesApi : LlmFailureCodes.Transport,
+        413 => QuotaPattern().IsMatch(detail) ? LlmFailureCodes.FilesApi : LlmFailureCodes.InvalidRequest,
+        429 => !QuotaPattern().IsMatch(detail) && LlmFailureClassifiers.IsQuotaExceededError(detail)
+            ? LlmFailureCodes.Quota
+            : LlmFailureCodes.RateLimit,
+        400 or 422 => !QuotaPattern().IsMatch(detail) && LlmFailureClassifiers.IsQuotaExceededError(detail)
+            ? LlmFailureCodes.Quota
+            : LlmFailureCodes.FilesApi,
         >= 500 => LlmFailureCodes.Server,
         _ => LlmFailureCodes.FilesApi,
     };
 
-    [GeneratedRegex("""(?:quota|too many files|(?:storage|file(?:\s+count)?|stored\s+files?)\s+(?:limit|quota|full|exceeded|reached|exhausted)|exceed(?:ed|s)?\s+(?:the\s+)?(?:file|storage)\s+(?:limit|quota|count))""", RegexOptions.IgnoreCase)]
+    [GeneratedRegex("""(?:too\s+many\s+(?:stored\s+)?files|(?:storage|file(?:\s+count|\s+storage)?|files(?:\s+api)?|stored\s+files?)\s+(?:(?:limit|quota)\s+)?(?:full|exceeded|reached|exhausted|limit|quota)|exceed(?:ed|s)?\s+(?:the\s+|your\s+)?(?:file|files|storage)\s+(?:limit|quota|count))""", RegexOptions.IgnoreCase)]
     private static partial Regex QuotaPattern();
 }
 
@@ -243,22 +253,30 @@ public sealed class ProviderFilesClient : IDisposable
             throw new LlmException(new LlmFailure($"Files API request to {RootUrl} failed: {error.Message}", LlmFailureCodes.Transport), error);
         }
 
-        if ((int)response.StatusCode is >= 300 and < 400
-            || (response.RequestMessage?.RequestUri is { } finalUri && !SameOrigin(targetUri, finalUri)))
+        try
+        {
+            if ((int)response.StatusCode is >= 300 and < 400
+                || (response.RequestMessage?.RequestUri is { } finalUri && !SameOrigin(targetUri, finalUri)))
+            {
+                throw new LlmException(new LlmFailure($"Files API request to {RootUrl} refused a redirect.", LlmFailureCodes.Transport));
+            }
+
+            if (response.IsSuccessStatusCode)
+                return response;
+
+            var rawBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            var parsed = ProviderJsonError.Parse(rawBody);
+            var errorHeaders = response.Headers;
+            var status = (int)response.StatusCode;
+            var detail = string.IsNullOrEmpty(parsed.Detail) ? rawBody.Trim() : parsed.Detail;
+            response.Dispose();
+            throw new ProviderFilesException(parsed.Message ?? $"Files API error (HTTP {status})", status, detail, errorHeaders);
+        }
+        catch
         {
             response.Dispose();
-            throw new LlmException(new LlmFailure($"Files API request to {RootUrl} refused a redirect.", LlmFailureCodes.Transport));
+            throw;
         }
-
-        if (response.IsSuccessStatusCode)
-            return response;
-
-        var rawBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        var parsed = ProviderJsonError.Parse(rawBody);
-        var errorHeaders = response.Headers;
-        var status = (int)response.StatusCode;
-        response.Dispose();
-        throw new ProviderFilesException(parsed.Message ?? $"Files API error (HTTP {status})", status, parsed.Detail, errorHeaders);
     }
 
     private ProviderFileObject ParseFileObject(JsonElement element, string operation)

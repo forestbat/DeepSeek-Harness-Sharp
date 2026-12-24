@@ -31,15 +31,3 @@ public sealed record WireTool(
     [property: JsonPropertyName("description")] string Description,
     [property: JsonPropertyName("input_schema")] JsonObject InputSchema,
     [property: JsonPropertyName("defer_loading")] bool? DeferLoading = null);
-
-public sealed class WireError
-{
-    [JsonPropertyName("error")] public WireErrorBody? Error { get; set; }
-}
-
-public sealed class WireErrorBody
-{
-    [JsonPropertyName("message")] public string? Message { get; set; }
-    [JsonPropertyName("type")] public string? Type { get; set; }
-    [JsonPropertyName("code")] public string? Code { get; set; }
-}

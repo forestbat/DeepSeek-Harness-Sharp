@@ -299,15 +299,15 @@ public sealed class LlmRuntime : Service
             var withTools = ReferenceEquals(toolProjected.Messages, options.Messages) && ReferenceEquals(toolProjected.Tools, options.Tools)
                 ? options
                 : options.WithProjection(toolProjected.Messages, toolProjected.Tools);
-            // Offloaded images are projected before missing/text-only fallbacks so durable offload decisions never emit missing-attachment warnings.
-            var attachmentStore = Ctx.Get<IAttachmentStore>("attachments", false);
+            // Offloaded images are projected before text-only/missing fallbacks so durable offload decisions never stat missing attachments or emit false warnings.
+            var attachmentStore = withTools.AttachmentStore ?? Ctx.Get<IAttachmentStore>("attachments", false);
+            var withStore = attachmentStore is null ? withTools : withTools.WithAttachmentStore(attachmentStore);
             var offloadedProjected = OffloadedImages.Project(
-                withTools,
+                withStore,
                 attachmentStore is null ? null : attachment => attachmentStore.TryResolveReadPath(attachment.AttachmentId));
-            // 先补缺字节的图(会话里引用了、盘上已没有), 再按模型能力决定要不要把图换成纯文本提示。
-            var request = TextOnlyImages.Project(
-                MissingImages.Project(offloadedProjected, message => Ctx.LoggerFor("llm").Warn(message)),
-                modelInfo?.InputModalities);
+            // Text-only models drop images before MissingImages checks disk so non-vision turns avoid redundant attachment existence probes.
+            var modalProjected = TextOnlyImages.Project(offloadedProjected, modelInfo?.InputModalities);
+            var request = MissingImages.Project(modalProjected, message => Ctx.LoggerFor("llm").Warn(message));
             iterator = dispatch(request, options.Cancellation).GetAsyncEnumerator(options.Cancellation);
         }
         catch (Exception error)

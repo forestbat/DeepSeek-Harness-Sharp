@@ -57,6 +57,8 @@ public sealed class FileAttachmentStore : Service, IAttachmentStore
         return new StoredAttachment(id, path);
     }
 
+    public bool Exists(string attachmentId) => ResolveExistingPath(attachmentId) is not null;
+
     public bool TryRead(string attachmentId, out byte[] bytes)
     {
         if (ResolveExistingPath(attachmentId) is not { } path)

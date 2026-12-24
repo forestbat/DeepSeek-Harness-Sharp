@@ -56,6 +56,7 @@ public sealed class TokenMeter : Service, IDisposable
         public readonly List<TokenSurfaceNode> Surface = [];
         public (int Turn, int Step, IReadOnlyList<TokenSurfaceNode> Nodes)? StepStart;
         public MeasurementAnchor? Anchor;
+        public int SurfaceGeneration;
         /** 从会话表面播种(没有重放整条日志): 省掉"助手消息必须有配对 step/start"的校验。 */
         public bool SeededFromSurface;
     }
@@ -164,6 +165,8 @@ public sealed class TokenMeter : Service, IDisposable
 
     private static bool SurfaceMatches(ReplayState state, Session session)
     {
+        if (state.SurfaceGeneration != session.SurfaceManager.ReplaceGeneration)
+            return false;
         var nodes = session.SurfaceManager.Nodes;
         if (state.Surface.Count != nodes.Count)
             return false;
@@ -213,6 +216,7 @@ public sealed class TokenMeter : Service, IDisposable
             state.Surface.Add(new TokenSurfaceNode(seq, tokens, tokens));
         }
         state.ConsumedEvents = session.Seq;
+        state.SurfaceGeneration = session.SurfaceManager.ReplaceGeneration;
         state.SeededFromSurface = true;
         RecoverAnchor(session, state);
     }
@@ -255,7 +259,8 @@ public sealed class TokenMeter : Service, IDisposable
         for (var seq = anchorSeq + 1; seq < session.Seq; seq += 1)
         {
             if (session.EventAt(seq) is { } nextEvent
-                && (nextEvent.SurfaceOp is SurfaceOp.Replace || nextEvent.Type == SessionEventTypes.ImageOffload))
+                && (nextEvent.SurfaceOp is SurfaceOp.Replace
+                    || nextEvent.Type is SessionEventTypes.ImageOffload or SessionEventTypes.SessionRevert))
                 return true;
         }
         return false;
@@ -287,7 +292,71 @@ public sealed class TokenMeter : Service, IDisposable
                         var updatedTokens = derived is null ? 0 : TokenEstimate.EstimateMessage(derived);
                         state.Surface[idx] = new TokenSurfaceNode(target.Seq, updatedTokens, updatedTokens);
                     }
+                    state.SurfaceGeneration += 1;
                     nextAnchor = null;
+                }
+                break;
+            case SessionEventTypes.SessionRevert:
+                if (sessionEvent.Data is SessionRevertPayload revert)
+                {
+                    var mutated = false;
+                    if (sessionEvent.SurfaceOp is SurfaceOp.Replace revertReplace)
+                    {
+                        var startIdx = state.Surface.FindIndex(candidate => candidate.Seq == revertReplace.Start);
+                        var endIdx = state.Surface.FindIndex(candidate => candidate.Seq == revertReplace.End);
+                        if (startIdx == -1)
+                        {
+                            if (endIdx < 0)
+                                throw new MeterSurfaceDesyncException(
+                                    $"token surface: revert at seq {sessionEvent.Seq} has invalid range {revertReplace.Start}-{revertReplace.End}");
+                            state.Surface.RemoveRange(0, endIdx + 1);
+                            mutated = true;
+                        }
+                        else
+                        {
+                            if (endIdx == -1 || startIdx > endIdx)
+                                throw new MeterSurfaceDesyncException(
+                                    $"token surface: revert at seq {sessionEvent.Seq} has invalid range {revertReplace.Start}-{revertReplace.End}");
+                            state.Surface.RemoveRange(startIdx, endIdx - startIdx + 1);
+                            mutated = true;
+                        }
+                    }
+                    var updatedTargets = new HashSet<long>();
+                    for (var seq = revert.TargetSeq; seq < sessionEvent.Seq; seq += 1)
+                    {
+                        SessionEvent? prior;
+                        try
+                        {
+                            prior = session.EventAt(seq);
+                        }
+                        catch (SessionEventUnavailableException)
+                        {
+                            prior = null;
+                        }
+                        if (prior is null)
+                            throw new MeterSurfaceDesyncException(
+                                $"token surface: revert at seq {sessionEvent.Seq} could not scan seq {seq}");
+                        if (prior.Type != SessionEventTypes.ImageOffload || prior.Data is not ImageOffloadPayload revertedOffload)
+                            continue;
+                        foreach (var target in revertedOffload.Targets)
+                        {
+                            if (updatedTargets.Add(target.Seq))
+                            {
+                                var idx = state.Surface.FindIndex(node => node.Seq == target.Seq);
+                                if (idx < 0 || session.EventAt(target.Seq) is not { } sourceEvent)
+                                    continue;
+                                var derived = session.DeriveEventMessage(sourceEvent);
+                                var updatedTokens = derived is null ? 0 : TokenEstimate.EstimateMessage(derived);
+                                state.Surface[idx] = new TokenSurfaceNode(target.Seq, updatedTokens, updatedTokens);
+                                mutated = true;
+                            }
+                        }
+                    }
+                    if (mutated)
+                    {
+                        state.SurfaceGeneration += 1;
+                        nextAnchor = null;
+                    }
                 }
                 break;
             case SessionEventTypes.StepStart:
@@ -310,7 +379,7 @@ public sealed class TokenMeter : Service, IDisposable
         TokenSurfaceNode? plannedNode = null;
         long replaceStart = 0, replaceEnd = 0;
         var isReplace = false;
-        if (Surface.IsSurfaceEvent(sessionEvent))
+        if (sessionEvent.Type != SessionEventTypes.SessionRevert && Surface.IsSurfaceEvent(sessionEvent))
         {
             var message = session.DeriveEventMessage(sessionEvent);
             plannedNode = new TokenSurfaceNode(
@@ -346,6 +415,7 @@ public sealed class TokenMeter : Service, IDisposable
                     {
                         state.Surface.RemoveRange((int)replaceStart, (int)(replaceEnd - replaceStart + 1));
                         state.Surface.Insert((int)replaceStart, seeded);
+                        state.SurfaceGeneration += 1;
                     }
                     else
                     {
@@ -374,6 +444,7 @@ public sealed class TokenMeter : Service, IDisposable
             {
                 state.Surface.RemoveRange((int)replaceStart, (int)(replaceEnd - replaceStart + 1));
                 state.Surface.Insert((int)replaceStart, node);
+                state.SurfaceGeneration += 1;
             }
             else
             {
