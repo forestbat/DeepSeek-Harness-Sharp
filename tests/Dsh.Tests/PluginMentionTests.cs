@@ -787,8 +787,13 @@ public sealed class PluginMentionTests
         {
             chat.Dispose();
         }
+    });
 
-        // Offline remote machine capped at ReconnectMaxAttempts must NOT trigger RequestReconnect() or hang on @ mention, and must record cooldown.
+    [Fact]
+    public async Task MainViewModel_RemoteMention_OfflineCappedMachine_DoesNotReconnectOrHang() => await HeadlessGui.RunAsync(async () =>
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var localHost = await HarnessHostFixture.CreateAsync("rpm-off-local", ct);
         var totalOfflineCalls = 0;
         await using var offlineHost = await HarnessHostFixture.CreateAsync("rpm-off", ct, decorateBackend: inner => new FailingPluginsBackend(inner, () => Interlocked.Increment(ref totalOfflineCalls)) { ThrowOnList = false });
         var offSessionId = SessionId.Create($"dsh-off-{Guid.NewGuid():N}");
