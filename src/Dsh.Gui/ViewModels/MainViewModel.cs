@@ -1679,11 +1679,14 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             _subagentWatch.Stop();
     }
 
+    private bool IsCurrentMachineConnected() => _chat.Fleet.Find(_chat.Machine) is { State: MachineConnectionState.Connected };
+
     private void TickSubagentWatch()
     {
         if (_disposed)
             return;
-        Subagents.Refresh();
+        if (IsCurrentMachineConnected())
+            Subagents.Refresh();
         SyncSubagentWatch();
     }
 
@@ -1697,7 +1700,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             SessionTitle = current.Title ?? _chat.Id.Value;
         ReconcileBusyWithHost(machine, current);
         RefreshSessions();
-        Subagents.Refresh();
+        if (machine is { State: MachineConnectionState.Connected })
+            Subagents.Refresh();
         SyncSubagentWatch();
         ObserveSubagentPushes(machine);
         _chat.RefreshConnection();
@@ -1946,7 +1950,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     {
         var chat = _chat;
         var label = Composer.ModelLabel;
-        if (_disposed || !label.Contains('/'))
+        if (_disposed || !label.Contains('/') || !IsCurrentMachineConnected())
             return;
         try
         {
@@ -2151,6 +2155,8 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     private async Task LoadTimelineAsync()
     {
+        if (_disposed || !IsCurrentMachineConnected())
+            return;
         var id = _chat.Id;
         var show = _showGeneration;
         try
@@ -2453,14 +2459,14 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
      */
     private async Task FillGapsAsync()
     {
-        if (_gapFillRunning || _disposed)
+        if (_gapFillRunning || _disposed || !IsCurrentMachineConnected())
             return;
         _gapFillRunning = true;
         try
         {
             foreach (var gap in _gaps.ToArray())
             {
-                if (_disposed || _chat.HistoryIncomplete is not null && _chat.Coverage.Count == 0)
+                if (_disposed || !IsCurrentMachineConnected() || _chat.HistoryIncomplete is not null && _chat.Coverage.Count == 0)
                     return;
                 try
                 {

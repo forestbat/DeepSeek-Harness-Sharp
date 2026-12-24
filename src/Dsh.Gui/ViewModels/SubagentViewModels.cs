@@ -58,6 +58,7 @@ public sealed partial class SubagentPanelViewModel : ObservableObject, IDisposab
     private readonly HostChatSession _chat;
     private readonly SubagentDirectory _directory;
     private readonly Dictionary<SessionId, SubagentNodeViewModel> _byId = [];
+    private readonly CancellationTokenSource _lifetime = new();
     private SessionId? _root;
     private bool _disposed;
     private long _refreshGeneration;
@@ -137,6 +138,9 @@ public sealed partial class SubagentPanelViewModel : ObservableObject, IDisposab
             }
             while (!_disposed && generation == _refreshGeneration && _refreshRequested);
         }
+        catch (OperationCanceledException) when (_disposed || _lifetime.IsCancellationRequested)
+        {
+        }
         catch (Exception error)
         {
             if (!_disposed)
@@ -146,11 +150,15 @@ public sealed partial class SubagentPanelViewModel : ObservableObject, IDisposab
 
     private async Task RefreshCoreAsync()
     {
-        if (_disposed)
+        if (_disposed || _lifetime.IsCancellationRequested)
             return;
+        var cancellationToken = _lifetime.Token;
         var root = _root;
         var generation = _refreshGeneration;
-        var entries = root is { } rootId ? await _directory.DescendantsAsync(rootId) : [];
+        // Background refreshes must not call ClientAsync when offline, otherwise WaitConnectedAsync wakes parked capped machines.
+        if (root is { } && _chat.Fleet.Find(_chat.Machine) is not { State: MachineConnectionState.Connected })
+            return;
+        var entries = root is { } rootId ? await _directory.DescendantsAsync(rootId, cancellationToken) : [];
         if (_disposed || root != _root || generation != _refreshGeneration)
             return;
         var seen = new HashSet<SessionId>();
@@ -179,7 +187,7 @@ public sealed partial class SubagentPanelViewModel : ObservableObject, IDisposab
             ordered.Add(node);
         }
         // 刷新只补新事件: 目录每变一次就整段重下所有兄弟的历史, 会让"有子代理在跑"的会话一直卡在下载上。
-        await Task.WhenAll(ordered.Select(node => _directory.RefreshAsync(node.Id)));
+        await Task.WhenAll(ordered.Select(node => _directory.RefreshAsync(node.Id, cancellationToken)));
         if (_disposed || root != _root || generation != _refreshGeneration)
             return;
         foreach (var stale in _byId.Keys.Where(id => !seen.Contains(id)).ToList())
@@ -212,7 +220,7 @@ public sealed partial class SubagentPanelViewModel : ObservableObject, IDisposab
             return;
         var root = _root;
         // 先让本机副本追平(通常只是空页), 再交给会话视图: 打开长会话的代价因此是一次而不是每次刷新。
-        var history = await _directory.RefreshAsync(node.Id);
+        var history = await _directory.RefreshAsync(node.Id, _lifetime.Token);
         if (_disposed || root != _root)
             return;
         Viewing?.Dispose();
@@ -297,6 +305,7 @@ public sealed partial class SubagentPanelViewModel : ObservableObject, IDisposab
         if (_disposed)
             return;
         _disposed = true;
+        _lifetime.Cancel();
         Close();
     }
 }

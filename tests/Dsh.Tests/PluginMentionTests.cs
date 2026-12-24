@@ -790,7 +790,7 @@ public sealed class PluginMentionTests
     });
 
     [Fact]
-    public async Task MainViewModel_RemoteMention_OfflineCappedMachine_DoesNotReconnectOrHang() => await HeadlessGui.RunAsync(async () =>
+    public async Task MainViewModel_RemoteMention_OfflineCappedMachine_DoesNotReconnectOrHang()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var localHost = await HarnessHostFixture.CreateAsync("rpm-off-local", ct);
@@ -800,65 +800,86 @@ public sealed class PluginMentionTests
         var offHandle = await offlineHost.Environment.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!.Create(new CreateAgentOptions(offSessionId, offlineHost.Environment.App.Home.Root, new AgentOptions("test", "test-model")), ct);
         await offHandle.Agent.WhenIdle();
         await offlineHost.Environment.App.Ctx.Get<SessionStore>(SessionStore.ServiceName)!.Flush(offHandle.Agent.Session);
-        var cappedOptions = FleetConnectionTests.TestOptions with
+
+        await HeadlessGui.RunAsync(async () =>
         {
-            ClientName = "rpm-offline-gui",
-            InitialBackoff = TimeSpan.FromMilliseconds(15),
-            MaxBackoff = TimeSpan.FromMilliseconds(30),
-            ReconnectMaxAttempts = 1,
-            ReconnectProbeInterval = TimeSpan.Zero,
-        };
-        await using var cappedFleet = new FleetWorkspace(new FleetWorkspaceServices(
-            new MachineStore(localHost.Environment.App.Home), cappedOptions,
-            () => new FleetClient([MachineSpec.Local(localHost.Root), MachineSpec.Local(offlineHost.Root, "remote-off")], cappedOptions)));
-        var offChat = await HostChatSession.OpenAsync(cappedFleet, localHost.Environment.App.Home.Root, null, ct);
-        try
-        {
-            await offChat.SwitchToAsync("remote-off", offSessionId.Value, HostSessionKinds.Harness, ct);
-            await using var offVm = new MainViewModel(localHost.Environment.App, offChat);
-            await offlineHost.StopHostAsync();
-            var offWaitDeadline = DateTime.UtcNow.AddSeconds(10);
-            while (DateTime.UtcNow < offWaitDeadline && cappedFleet.Find("remote-off")!.State != MachineConnectionState.Offline)
-                await GuiTestEnvironment.PumpAsync(Task.Delay(20, ct));
-            Assert.Equal(MachineConnectionState.Offline, cappedFleet.Find("remote-off")!.State);
-
-            var callsBeforeOfflineMention = Volatile.Read(ref totalOfflineCalls);
-            offVm.Composer.Input = "@dsh";
-            offVm.Composer.CaretIndex = offVm.Composer.Input.Length;
-            await GuiTestEnvironment.WaitForAsync(offVm.Suggestions, () => offVm.Suggestions.Any(item => item.Label == $"@{offSessionId.Value}"));
-            Assert.Equal(MachineConnectionState.Offline, cappedFleet.Find("remote-off")!.State);
-
-            // Second keystroke keeps machine Offline; after restarting host within cooldown, cooldown still suppresses immediate ListPluginsAsync hammering.
-            offVm.Composer.Input = "@dsh-o";
-            offVm.Composer.CaretIndex = offVm.Composer.Input.Length;
-            await GuiTestEnvironment.PumpAsync(Task.Delay(120, ct));
-            Assert.Equal(MachineConnectionState.Offline, cappedFleet.Find("remote-off")!.State);
-
-            await offlineHost.StartHostAsync(ct);
-            var probeDeadline = DateTime.UtcNow.AddSeconds(10);
-            while (DateTime.UtcNow < probeDeadline)
+            var cappedOptions = FleetConnectionTests.TestOptions with
             {
-                try
+                ClientName = "rpm-offline-gui",
+                InitialBackoff = TimeSpan.FromMilliseconds(15),
+                MaxBackoff = TimeSpan.FromMilliseconds(30),
+                ReconnectMaxAttempts = 1,
+                ReconnectProbeInterval = TimeSpan.Zero,
+            };
+            await using var cappedFleet = new FleetWorkspace(new FleetWorkspaceServices(
+                new MachineStore(localHost.Environment.App.Home), cappedOptions,
+                () => new FleetClient([MachineSpec.Local(localHost.Root), MachineSpec.Local(offlineHost.Root, "remote-off")], cappedOptions)));
+            var offChat = await HostChatSession.OpenAsync(cappedFleet, localHost.Environment.App.Home.Root, null, ct);
+            var reconnectStatesWhileOffline = new List<MachineConnectionState>();
+            var observeOfflineStates = false;
+            var remoteMachine = cappedFleet.Find("remote-off")!;
+            Action<IWorkspaceMachine> onStateChanged = machine =>
+            {
+                if (Volatile.Read(ref observeOfflineStates) && machine.State is MachineConnectionState.Connecting or MachineConnectionState.Reconnecting or MachineConnectionState.Connected)
                 {
-                    await using var probe = await offlineHost.ConnectAsync("probe-ready", ct);
-                    break;
+                    lock (reconnectStatesWhileOffline)
+                        reconnectStatesWhileOffline.Add(machine.State);
                 }
-                catch (Exception error) when (error is IOException or System.Net.Sockets.SocketException or InvalidOperationException)
+            };
+            remoteMachine.StateChanged += onStateChanged;
+            try
+            {
+                await offChat.SwitchToAsync("remote-off", offSessionId.Value, HostSessionKinds.Harness, ct);
+                await using var offVm = new MainViewModel(localHost.Environment.App, offChat);
+                await offlineHost.StopHostAsync();
+                var offWaitDeadline = DateTime.UtcNow.AddSeconds(10);
+                while (DateTime.UtcNow < offWaitDeadline && remoteMachine.State != MachineConnectionState.Offline)
+                    await GuiTestEnvironment.PumpAsync(Task.Delay(20, ct));
+                Assert.Equal(MachineConnectionState.Offline, remoteMachine.State);
+                Volatile.Write(ref observeOfflineStates, true);
+
+                var callsBeforeOfflineMention = Volatile.Read(ref totalOfflineCalls);
+                offVm.Composer.Input = "@dsh";
+                offVm.Composer.CaretIndex = offVm.Composer.Input.Length;
+                await GuiTestEnvironment.WaitForAsync(offVm.Suggestions, () => offVm.Suggestions.Any(item => item.Label == $"@{offSessionId.Value}"));
+                Assert.Equal(MachineConnectionState.Offline, remoteMachine.State);
+
+                // Second keystroke keeps machine Offline without waking background reconnect; after restarting host within cooldown, cooldown still suppresses immediate ListPluginsAsync hammering.
+                offVm.Composer.Input = "@dsh-o";
+                offVm.Composer.CaretIndex = offVm.Composer.Input.Length;
+                await GuiTestEnvironment.PumpAsync(Task.Delay(120, ct));
+                Assert.Equal(MachineConnectionState.Offline, remoteMachine.State);
+                lock (reconnectStatesWhileOffline)
+                    Assert.Empty(reconnectStatesWhileOffline);
+                Volatile.Write(ref observeOfflineStates, false);
+
+                await offlineHost.StartHostAsync(ct);
+                var probeDeadline = DateTime.UtcNow.AddSeconds(10);
+                while (DateTime.UtcNow < probeDeadline)
                 {
-                    await GuiTestEnvironment.PumpAsync(Task.Delay(25, ct));
+                    try
+                    {
+                        await using var probe = await offlineHost.ConnectAsync("probe-ready", ct);
+                        break;
+                    }
+                    catch (Exception error) when (error is IOException or System.Net.Sockets.SocketException or InvalidOperationException)
+                    {
+                        await GuiTestEnvironment.PumpAsync(Task.Delay(25, ct));
+                    }
                 }
+                _ = await GuiTestEnvironment.PumpAsync(remoteMachine.WaitConnectedAsync(ct));
+                offVm.Composer.Input = "@dsh-off";
+                offVm.Composer.CaretIndex = offVm.Composer.Input.Length;
+                await GuiTestEnvironment.PumpAsync(Task.Delay(120, ct));
+                Assert.Equal(callsBeforeOfflineMention, Volatile.Read(ref totalOfflineCalls));
             }
-            _ = await GuiTestEnvironment.PumpAsync(cappedFleet.Find("remote-off")!.WaitConnectedAsync(ct));
-            offVm.Composer.Input = "@dsh-off";
-            offVm.Composer.CaretIndex = offVm.Composer.Input.Length;
-            await GuiTestEnvironment.PumpAsync(Task.Delay(120, ct));
-            Assert.Equal(callsBeforeOfflineMention, Volatile.Read(ref totalOfflineCalls));
-        }
-        finally
-        {
-            offChat.Dispose();
-        }
-    });
+            finally
+            {
+                remoteMachine.StateChanged -= onStateChanged;
+                offChat.Dispose();
+            }
+        });
+    }
 
     [Fact]
     public async Task MainViewModel_Submit_WithCanonicalPluginMention_InjectsRecallMetadata() => await HeadlessGui.RunAsync(async () =>
