@@ -372,7 +372,7 @@ public sealed class DeepSeekToolUpdatesTests
     {
         { """{"a":1,"b":2}""", """{"b":2,"a":1}""", true },
         { """{"a":1,"b":2}""", """{"a":2,"b":1}""", false },
-        { "-0.0", "0", true },
+        { "neg0", "0", true },
         { "1e-30f", "1e-30", true },
         { "1e-29f", "1e-29", true },
         { "1e30f", "1e30", true },
@@ -383,17 +383,14 @@ public sealed class DeepSeekToolUpdatesTests
         { "byte1", "1", true },
         { "ulong1", "1", true },
         { "sbyte1", "1", true },
-        { "0.1f", "0.1d", true },
+        { "0.1f", "0.1", true },
         { "0.1d", "0.1m", true },
-        { """{"x":1.5,"y":0.1}""", "1.5_0.1_parsed", true },
+        { """{"x":1.5,"y":0.1}""", "1.5_0.1_dec", true },
     };
 
     private static JsonObject ParseCaseNode(string spec) => spec switch
     {
-        "-0.0" => new() { ["v"] = -0.0 },
-        "0" => new() { ["v"] = 0 },
-        "0.0" => new() { ["v"] = 0.0 },
-        "1" => new() { ["v"] = 1 },
+        "neg0" => new() { ["v"] = -0.0 },
         "uint1" => new() { ["v"] = (uint)1 },
         "short1" => new() { ["v"] = (short)1 },
         "byte1" => new() { ["v"] = (byte)1 },
@@ -403,15 +400,12 @@ public sealed class DeepSeekToolUpdatesTests
         "0.1d" => new() { ["v"] = 0.1d },
         "0.1m" => new() { ["v"] = 0.1m },
         "1e-30f" => new() { ["v"] = 1e-30f },
-        "1e-30" => JsonNode.Parse("""{"v":1e-30}""")!.AsObject(),
         "1e-29f" => new() { ["v"] = 1e-29f },
-        "1e-29" => new() { ["v"] = 1e-29d },
         "1e30f" => new() { ["v"] = 1e30f },
-        "1e30" => JsonNode.Parse("""{"v":1e30}""")!.AsObject(),
         "1/3m" => new() { ["v"] = 1m / 3m },
         "1/3d" => new() { ["v"] = 1.0 / 3.0 },
-        "1.5_0.1_parsed" => new() { ["x"] = 1.5, ["y"] = 0.1m },
-        _ => JsonNode.Parse(spec)!.AsObject(),
+        "1.5_0.1_dec" => new() { ["x"] = 1.5, ["y"] = 0.1m },
+        _ => (spec.StartsWith('{') ? JsonNode.Parse(spec) : JsonNode.Parse($"{{\"v\":{spec}}}"))!.AsObject(),
     };
 
     [Theory]
@@ -434,29 +428,32 @@ public sealed class DeepSeekToolUpdatesTests
     }
 
     [Fact]
-    public async Task SurfaceFoldMetaCache_ReusesSessionCacheRespectsClipToRecordEqualityAndConcurrency()
+    public void SurfaceFoldMetaCache_ReusesSessionCache_AndRespectsClipToAndRecordEquality()
     {
-        var stopA = new LlmCallConfig("p", "m", Stop: ["s1"]);
-        var stopB = new LlmCallConfig("p", "m", Stop: ["s2"]);
-        Assert.NotEqual(stopA.GetHashCode(), stopB.GetHashCode());
-
         var (liveSess, _, _) = CreateTwoToolSession(SessionId.Create("live-session-metacache"));
         var liveFold = liveSess.FoldSnapshot()!;
         var uncachedFold = liveFold with { MetaCache = default };
         Assert.Equal(liveFold, uncachedFold);
         Assert.Equal(liveFold.GetHashCode(), uncachedFold.GetHashCode());
 
-        var liveBytes1 = SurfaceFoldCodec.EncodeMeta(liveFold);
-        liveBytes1[0] ^= 0xFF;
-        var liveBytes2 = SurfaceFoldCodec.EncodeMeta(liveSess.FoldSnapshot()!);
-        Assert.Equal(SurfaceFoldCodec.EncodeMeta(uncachedFold), liveBytes2);
-        Assert.Equal(1, liveFold.MetaCache.Value!.MissCount);
-        _ = SurfaceFoldCodec.EncodeMeta(liveFold.ClipTo(liveFold.TotalEvents)!);
-        Assert.Equal(1, liveFold.MetaCache.Value!.MissCount);
+        var encoded1 = SurfaceFoldCodec.EncodeMeta(liveFold);
+        var encoded2 = SurfaceFoldCodec.EncodeMeta(liveSess.FoldSnapshot()!);
+        var encodedClippedSame = SurfaceFoldCodec.EncodeMeta(liveFold.ClipTo(liveFold.TotalEvents)!);
+        Assert.True(encoded1.Equals(encoded2));
+        Assert.True(encoded1.Equals(encodedClippedSame));
+        Assert.Equal(SurfaceFoldCodec.EncodeMeta(uncachedFold).ToArray(), encoded2.ToArray());
 
         var clipped = liveFold.ClipTo(liveFold.ToolHistoryLastSeq!.Value)!;
         Assert.Null(clipped.MetaCache.Value);
-        Assert.Null(SurfaceFoldCodec.DecodeMeta(SurfaceFoldCodec.EncodeMeta(clipped))!.ToolHistory);
+        Assert.Null(SurfaceFoldCodec.DecodeMeta(SurfaceFoldCodec.EncodeMeta(clipped).Span)!.ToolHistory);
+    }
+
+    [Fact]
+    public async Task SurfaceFoldMetaCache_InvalidatesMutations_AndIsolatesConcurrentEncoders()
+    {
+        var stopA = new LlmCallConfig("p", "m", Stop: ["s1"]);
+        var stopB = new LlmCallConfig("p", "m", Stop: ["s2"]);
+        Assert.NotEqual(stopA.GetHashCode(), stopB.GetHashCode());
 
         var removals = new List<string> { "gamma" };
         var historyParams = new JsonObject { ["k"] = "v1" };
@@ -473,30 +470,27 @@ public sealed class DeepSeekToolUpdatesTests
             MetaCache = new(new SurfaceFoldMetaCache()),
         };
 
-        var baseline = SurfaceFoldCodec.EncodeMeta(snap);
-        Assert.Equal(baseline, SurfaceFoldCodec.EncodeMeta(snap));
-        Assert.Equal(1, snap.MetaCache.Value!.MissCount);
-
+        Assert.True(SurfaceFoldCodec.EncodeMeta(snap).Equals(SurfaceFoldCodec.EncodeMeta(snap)));
         removals.Add("delta");
-        Assert.Equal(["gamma", "delta"], SurfaceFoldCodec.DecodeMeta(SurfaceFoldCodec.EncodeMeta(snap))!.ToolHistory!.Updates[0].Removals);
+        Assert.Equal(["gamma", "delta"], SurfaceFoldCodec.DecodeMeta(SurfaceFoldCodec.EncodeMeta(snap).Span)!.ToolHistory!.Updates[0].Removals);
         historyParams["k"] = "v2";
-        Assert.Equal("v2", SurfaceFoldCodec.DecodeMeta(SurfaceFoldCodec.EncodeMeta(snap))!.ToolHistory!.Tools[0].Parameters["k"]!.GetValue<string>());
+        Assert.Equal("v2", SurfaceFoldCodec.DecodeMeta(SurfaceFoldCodec.EncodeMeta(snap).Span)!.ToolHistory!.Tools[0].Parameters["k"]!.GetValue<string>());
         addParams["a"] = 2;
-        Assert.Equal(2, SurfaceFoldCodec.DecodeMeta(SurfaceFoldCodec.EncodeMeta(snap))!.ToolHistory!.Updates[0].Additions[0].Parameters["a"]!.GetValue<int>());
+        Assert.Equal(2, SurfaceFoldCodec.DecodeMeta(SurfaceFoldCodec.EncodeMeta(snap).Span)!.ToolHistory!.Updates[0].Additions[0].Parameters["a"]!.GetValue<int>());
         (swapParams["a"], swapParams["b"]) = (2, 1);
-        Assert.Equal(2, SurfaceFoldCodec.DecodeMeta(SurfaceFoldCodec.EncodeMeta(snap))!.RequestHeader!.Tools![0].Parameters["a"]!.GetValue<int>());
-        Assert.Equal(["s2"], SurfaceFoldCodec.DecodeMeta(SurfaceFoldCodec.EncodeMeta(snap with { RequestHeader = new EpochHeader(stopB, Tools: [toolSwap]) }))!.RequestHeader!.Config.Stop);
+        Assert.Equal(2, SurfaceFoldCodec.DecodeMeta(SurfaceFoldCodec.EncodeMeta(snap).Span)!.RequestHeader!.Tools![0].Parameters["a"]!.GetValue<int>());
+        Assert.Equal(["s2"], SurfaceFoldCodec.DecodeMeta(SurfaceFoldCodec.EncodeMeta(snap with { RequestHeader = new EpochHeader(stopB, Tools: [toolSwap]) }).Span)!.RequestHeader!.Config.Stop);
 
         var snapNullTools = snap with { RequestHeader = new EpochHeader(stopA, Tools: null) };
-        Assert.NotEqual(SurfaceFoldCodec.EncodeMeta(snapNullTools), SurfaceFoldCodec.EncodeMeta(snap with { RequestHeader = new EpochHeader(stopA, Tools: []) }));
-        Assert.NotEqual(SurfaceFoldCodec.EncodeMeta(snapNullTools with { ToolHistory = null }), SurfaceFoldCodec.EncodeMeta(snapNullTools with { ToolHistory = new([], []) }));
+        Assert.NotEqual(SurfaceFoldCodec.EncodeMeta(snapNullTools).ToArray(), SurfaceFoldCodec.EncodeMeta(snap with { RequestHeader = new EpochHeader(stopA, Tools: []) }).ToArray());
+        Assert.NotEqual(SurfaceFoldCodec.EncodeMeta(snapNullTools with { ToolHistory = null }).ToArray(), SurfaceFoldCodec.EncodeMeta(snapNullTools with { ToolHistory = new([], []) }).ToArray());
 
         var sharedCache = new SurfaceFoldCacheSlot(new SurfaceFoldMetaCache());
         await Task.WhenAll(Enumerable.Range(0, 16).Select(i => Task.Run(() =>
         {
             var tag = $"tag-{i}";
             var item = new SurfaceFoldSnapshot([0L], 1, 1, 0, new EpochHeader(new LlmCallConfig("p", "m", Stop: [tag]))) { MetaCache = sharedCache };
-            Assert.Equal([tag], SurfaceFoldCodec.DecodeMeta(SurfaceFoldCodec.EncodeMeta(item))!.RequestHeader!.Config.Stop);
+            Assert.Equal([tag], SurfaceFoldCodec.DecodeMeta(SurfaceFoldCodec.EncodeMeta(item).Span)!.RequestHeader!.Config.Stop);
         }, TestContext.Current.CancellationToken)));
     }
 

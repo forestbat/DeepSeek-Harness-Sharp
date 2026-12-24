@@ -10,8 +10,10 @@ internal sealed class ToolHistoryFold
         IReadOnlyList<int> AdditionIndexes,
         IReadOnlyList<string> Removals);
 
+    private readonly record struct PoolBucketKey(string Name, string Description, bool? DeferLoading, int PropertyCount);
+
     private readonly List<ToolSchema> _pool = [];
-    private readonly Dictionary<string, List<int>> _poolBuckets = new(StringComparer.Ordinal);
+    private readonly Dictionary<PoolBucketKey, List<int>> _poolBuckets = [];
     private readonly Dictionary<long, IReadOnlyList<int>> _headers = [];
     private readonly Dictionary<string, int> _declared = new(StringComparer.Ordinal);
     private readonly HashSet<string> _availableSet = new(StringComparer.Ordinal);
@@ -28,8 +30,8 @@ internal sealed class ToolHistoryFold
     private ToolHistoryFold(ToolHistoryFold source)
     {
         _pool.AddRange(source._pool);
-        foreach (var (name, bucket) in source._poolBuckets)
-            _poolBuckets[name] = [.. bucket];
+        foreach (var (key, bucket) in source._poolBuckets)
+            _poolBuckets[key] = [.. bucket];
         _headers = new(source._headers);
         _declared = new(source._declared, StringComparer.Ordinal);
         _availableSet = new(source._availableSet, StringComparer.Ordinal);
@@ -287,12 +289,13 @@ internal sealed class ToolHistoryFold
 
     private int InternTool(ToolSchema tool)
     {
-        if (!_poolBuckets.TryGetValue(tool.Name, out var bucket))
+        var key = new PoolBucketKey(tool.Name, tool.Description, tool.DeferLoading, tool.Parameters.Count);
+        if (!_poolBuckets.TryGetValue(key, out var bucket))
         {
             bucket = [];
-            _poolBuckets[tool.Name] = bucket;
+            _poolBuckets[key] = bucket;
         }
-        for (var i = 0; i < bucket.Count; i++)
+        for (var i = bucket.Count - 1; i >= 0; i--)
         {
             var id = bucket[i];
             if (ToolSchema.StructurallyEquals(_pool[id], tool))

@@ -60,7 +60,7 @@ internal static class SurfaceFoldCodec
         return nodes;
     }
 
-    public static byte[] EncodeMeta(SurfaceFoldSnapshot fold)
+    public static ReadOnlyMemory<byte> EncodeMeta(SurfaceFoldSnapshot fold)
     {
         if (fold.MetaCache.Value is { } cache)
             return cache.Encode(fold);
@@ -68,7 +68,7 @@ internal static class SurfaceFoldCodec
         return JsonSerializer.SerializeToUtf8Bytes(meta, DshCoreJsonContext.Default.SurfaceFoldMeta);
     }
 
-    public static SurfaceFoldMeta? DecodeMeta(byte[] payload)
+    public static SurfaceFoldMeta? DecodeMeta(ReadOnlySpan<byte> payload)
     {
         try
         {

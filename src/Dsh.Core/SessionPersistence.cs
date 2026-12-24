@@ -284,16 +284,13 @@ internal sealed class SurfaceFoldMetaCache
 {
     private readonly Lock _gate = new();
     private (SurfaceFoldMeta Snapshot, byte[] Bytes)? _cached;
-    private long _missCount;
 
-    internal long MissCount => Interlocked.Read(ref _missCount);
-
-    public byte[] Encode(SurfaceFoldSnapshot fold)
+    public ReadOnlyMemory<byte> Encode(SurfaceFoldSnapshot fold)
     {
         lock (_gate)
         {
             if (_cached is { } cached && Matches(cached.Snapshot, fold))
-                return [.. cached.Bytes];
+                return cached.Bytes;
         }
         var snapshot = new SurfaceFoldMeta(
             CloneHeader(fold.RequestHeader),
@@ -302,11 +299,8 @@ internal sealed class SurfaceFoldMetaCache
             fold.ToolHistoryLastSeq);
         var encoded = JsonSerializer.SerializeToUtf8Bytes(snapshot, DshCoreJsonContext.Default.SurfaceFoldMeta);
         lock (_gate)
-        {
             _cached = (snapshot, encoded);
-            Interlocked.Increment(ref _missCount);
-        }
-        return [.. encoded];
+        return encoded;
     }
 
     private static bool Matches(SurfaceFoldMeta c, SurfaceFoldSnapshot f)
@@ -345,17 +339,15 @@ internal sealed class SurfaceFoldMetaCache
         => h is null ? null : h with { Config = h.Config.Stop is { } stop ? h.Config with { Stop = [.. stop] } : h.Config, Tools = CloneTools(h.Tools) };
 
     private static ToolHistory? CloneHistory(ToolHistory? h)
-        => h is null ? null : new(CloneTools(h.Tools) ?? [], CloneUpdates(h.Updates));
-
-    private static ToolHistoryUpdate[] CloneUpdates(IReadOnlyList<ToolHistoryUpdate> updates)
     {
-        var clone = new ToolHistoryUpdate[updates.Count];
-        for (var i = 0; i < clone.Length; i++)
+        if (h is null) return null;
+        var updates = new ToolHistoryUpdate[h.Updates.Count];
+        for (var i = 0; i < updates.Length; i++)
         {
-            var u = updates[i];
-            clone[i] = new(u.MessageId, CloneTools(u.Additions) ?? [], [.. u.Removals]);
+            var u = h.Updates[i];
+            updates[i] = new(u.MessageId, CloneTools(u.Additions) ?? [], [.. u.Removals]);
         }
-        return clone;
+        return new(CloneTools(h.Tools) ?? [], updates);
     }
 
     private static ToolSchema[]? CloneTools(IReadOnlyList<ToolSchema>? tools)
