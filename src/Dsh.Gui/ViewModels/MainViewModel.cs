@@ -3185,10 +3185,9 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         HarnessPluginManager? manager,
         CancellationToken cancellationToken)
     {
-        manager ??= _ctx.Get<HarnessPluginManager>("pluginManager", strict: false);
         if (manager is not null)
             return Task.FromResult(MentionPluginInfo.FromManager(manager));
-        return Task.Run(() => MentionPluginInfo.FromSettings(_settings.Load().Plugins), cancellationToken);
+        return Task.Run(() => MentionPluginInfo.FromSettings(_settings.ReadPluginSettings()), cancellationToken);
     }
 
     private void RefreshSuggestions()
@@ -3202,7 +3201,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         var caret = Composer.CaretIndex;
         if (IsImagePath(input) || input.StartsWith('/') || !MentionResolver.TryGetActiveToken(input, caret, out var start, out var end))
         {
-            ApplySuggestions(BuildSuggestions(input, caret));
+            ApplySuggestions(!IsImagePath(input) && input.StartsWith('/') ? CommandSuggestions(input) : []);
             return;
         }
         var cancellation = new CancellationTokenSource();
@@ -3286,14 +3285,6 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             return false;
         }
-    }
-
-    private IReadOnlyList<SuggestionViewModel> BuildSuggestions(string input, int caret)
-    {
-        _ = caret;
-        if (IsImagePath(input))
-            return [];
-        return input.StartsWith('/') ? CommandSuggestions(input) : [];
     }
 
     private IReadOnlyList<SuggestionViewModel> CommandSuggestions(string input)

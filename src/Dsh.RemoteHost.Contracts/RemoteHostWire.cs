@@ -423,7 +423,7 @@ public sealed record RemoteNotifyMarkRead(IReadOnlyList<string>? Ids = null, boo
 public sealed record RemoteNotificationChange(RemoteNotifyPage Page, NotificationRecord? Added = null, IReadOnlyList<string>? ReadIds = null);
 
 
-public sealed record RemotePluginInfo(string Package, string Description, bool Enabled, bool ReadAllowed, bool WriteAllowed, bool NetworkAllowed, string? Execution);
+public sealed record RemotePluginInfo(string Package, string Description, bool Enabled, bool ReadAllowed, bool WriteAllowed, bool NetworkAllowed, string? Execution, bool Installed = true);
 
 public sealed record RemotePluginPermissionRequest(string Package, string Permission, bool Allowed);
 

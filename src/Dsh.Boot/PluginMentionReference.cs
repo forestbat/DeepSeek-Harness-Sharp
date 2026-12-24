@@ -21,7 +21,8 @@ public sealed record InstalledPluginSummary(
     string? Description,
     bool Enabled,
     PluginPermissions? Permissions = null,
-    PluginExecution? Execution = null);
+    PluginExecution? Execution = null,
+    bool Installed = true);
 
 /** Case-aware package lookup that resolves exact casing first and safely ignores case collisions. */
 public sealed class PluginMentionLookup
@@ -91,12 +92,6 @@ public static partial class PluginMentionCodec
         }
         return false;
     }
-
-    public static IReadOnlyList<string> ParseReferences(
-        string? text,
-        IReadOnlyCollection<string>? knownPackages = null,
-        int maxCount = MaxReferencedPlugins)
-        => string.IsNullOrWhiteSpace(text) ? [] : ParseReferences(text, CreateLookup(knownPackages), maxCount);
 
     public static IReadOnlyList<string> ParseReferences(
         string? text,

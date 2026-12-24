@@ -48,7 +48,6 @@ internal sealed class PluginSandboxHost : PluginHost, IDisposable
             if (_entries.TryUpdate(package, entry with { Failure = reason }, entry))
             {
                 Interlocked.Increment(ref _faultVersion);
-                NotifyFaultStateChanged();
                 return;
             }
         }

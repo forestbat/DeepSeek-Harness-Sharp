@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Dsh.Agent;
 using Dsh.Boot;
@@ -42,11 +43,11 @@ public sealed class PluginMentionTests
             "@deepseek-ai/dsh-pty", "@deepseek-ai/dsh-toon", Mention("@acme/not-installed"),
             "@deepseek-ai/dsh-checkpoints", "@deepseek-ai/dsh-memory",
         ]);
-        var parsed = PluginMentionCodec.ParseReferences(text, known);
+        var parsed = PluginMentionCodec.ParseReferences(text, PluginMentionCodec.CreateLookup(known));
         Assert.Equal(PluginMentionCodec.MaxReferencedPlugins, parsed.Count);
         Assert.Equal(known[..8], parsed);
 
-        string[] colliding = ["@acme/Foo", "@acme/foo"];
+        var colliding = PluginMentionCodec.CreateLookup(["@acme/Foo", "@acme/foo"]);
         Assert.Equal(["@acme/foo"], PluginMentionCodec.ParseReferences("check @acme/foo", colliding));
         Assert.Equal(["@acme/Foo", "@acme/foo"], PluginMentionCodec.ParseReferences("check @acme/Foo and @acme/foo", colliding));
     }
@@ -60,18 +61,42 @@ public sealed class PluginMentionTests
             File.WriteAllText(Path.Combine(dir, "alpha.txt"), "a");
             MentionPluginInfo[] plugins =
             [
+                new("@acme/configured-missing", "not-installed", Enabled: true, Installed: false),
                 new("@acme/disabled-plugin", "Paused helper", Enabled: false),
                 new("@acme/weather", "Forecast lookup", Enabled: true),
                 new(TodoPackage, "active [compiled-in]", Enabled: true),
             ];
             var candidates = MentionResolver.ResolveCandidateItems("", dir, [], plugins);
-            Assert.Equal(["@acme/weather", TodoPackage, "@acme/disabled-plugin", "@alpha.txt"], [.. candidates.Select(c => c.Label)]);
+            Assert.Equal(
+                ["@acme/weather", TodoPackage, "@acme/disabled-plugin", "@acme/configured-missing", "@alpha.txt"],
+                [.. candidates.Select(c => c.Label)]);
             Assert.Equal(("@acme/weather", "[@acme/weather](dsh-plugin:@acme/weather)"), (candidates[0].Label, candidates[0].InsertText));
             Assert.Contains("enabled", candidates[0].Description);
             Assert.Contains("disabled", candidates[2].Description);
+            Assert.Equal("not-installed", candidates[3].Description);
             Assert.Equal("[@acme/weather](dsh-plugin:@acme/weather)", Assert.Single(MentionResolver.ResolveCandidateItems("@weather", dir, [], plugins)).InsertText);
         }
         finally { TempTree.Delete(dir); }
+    }
+
+    [Fact]
+    public void MentionPluginCache_IsolatesScopes_AndRetainsStaleFallbackAcrossMachineSwitches()
+    {
+        var cache = new MentionPluginCache();
+        var (itemsA, itemsB) = (
+            new MentionPluginInfo[] { new("@acme/alpha", "enabled", Enabled: true) },
+            new MentionPluginInfo[] { new("@acme/beta", "enabled", Enabled: true) });
+
+        cache.Store(itemsA, scope: "machine-a", version: -1);
+        cache.Store(itemsB, scope: "machine-b", version: -1);
+
+        Assert.Null(cache.Read(scope: null, version: -1, enforceTtl: false).Items);
+        Assert.Equal("@acme/alpha", Assert.Single(cache.Read("machine-a", version: -1, enforceTtl: false).Items!).Package);
+        Assert.Equal("@acme/beta", Assert.Single(cache.Read("machine-b", version: -1, enforceTtl: false).Items!).Package);
+
+        cache.Invalidate();
+        Assert.Null(cache.Read("machine-a", version: -1, enforceTtl: false).Items);
+        Assert.Null(cache.Read("machine-b", version: -1, enforceTtl: false).Items);
     }
 
     [Fact]
@@ -92,15 +117,27 @@ public sealed class PluginMentionTests
         var withSuffix = $"{replaced.TrimEnd()}foo";
         Assert.False(MentionResolver.TryGetActiveToken(withSuffix, withSuffix.Length, out _, out _));
 
+        const string unscopedDoubleAt = "@@[x](dsh-plugin:test/local)";
+        Assert.False(MentionResolver.TryGetActiveToken(unscopedDoubleAt, unscopedDoubleAt.Length, out _, out _));
+
         var adjacentBare = $"{replaced.TrimEnd()}@";
         Assert.True(MentionResolver.TryGetActiveToken(adjacentBare, adjacentBare.Length, out var adjStart, out var adjEnd));
         Assert.Equal((replaced.TrimEnd().Length, adjacentBare.Length), (adjStart, adjEnd));
-        Assert.Equal("@[alpha](dsh-plugin:@acme/alpha)alpha", MentionResolver.ExpandMentions("@[alpha](dsh-plugin:@acme/alpha)alpha", [new("alpha", "alpha", null)]));
+        Assert.Equal(
+            "@[alpha](dsh-plugin:@acme/alpha)alpha",
+            MentionResolver.ExpandMentions("@[alpha](dsh-plugin:@acme/alpha)alpha", [new("acme/alpha)alpha", "acme/alpha)alpha", null)]));
 
         var nextPrompt = $"{replaced}@";
         Assert.True(MentionResolver.TryGetActiveToken(nextPrompt, nextPrompt.Length, out var nextStart, out var nextEnd));
         Assert.Equal((replaced.Length, nextPrompt.Length), (nextStart, nextEnd));
-        Assert.Equal($"{replaced}inspect", MentionResolver.ExpandMentions($"{replaced}inspect", []));
+        Assert.Equal(
+            $"{replaced}inspect",
+            MentionResolver.ExpandMentions($"{replaced}inspect", [new("deepseek-ai/dsh-tool-todo)", "deepseek-ai/dsh-tool-todo)", null)]));
+        var expandedTrailing = MentionResolver.ExpandMentions(
+            $"{replaced}@inspect",
+            [new("deepseek-ai/dsh-tool-todo)", "deepseek-ai/dsh-tool-todo)", null), new("inspect", "inspect", null)]);
+        Assert.StartsWith(replaced, expandedTrailing, StringComparison.Ordinal);
+        Assert.Contains("[session inspect]", expandedTrailing, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -152,7 +189,6 @@ public sealed class PluginMentionTests
     {
         var ct = TestContext.Current.CancellationToken;
         await using var scope = await MentionTestScope.CreateAsync("agent-plugin-mention", ct);
-        Assert.Contains("removed", await scope.Manager.RemoveAsync("test/local"));
         var pluginPath = Path.Combine(AppContext.BaseDirectory, "Dsh.ManagedPluginSample.dll");
         Assert.Contains("removed", await scope.Manager.RemoveAsync("test/local"));
         Assert.Contains("activated", await scope.Manager.AddAsync(pluginPath, cancellationToken: ct));
@@ -235,26 +271,59 @@ public sealed class PluginMentionTests
         Assert.False(uninstalledMeta.Installed);
         Assert.Equal("not-installed", uninstalledMeta.Status);
         Assert.Null(uninstalledMeta.ArtifactPath);
-
-        const string secretError = "FixtureActivationSecret=sk-secret-activation-999";
-        var failHost = new PluginHost();
-        const string failingPkg = "@acme/failing-plugin";
-        failHost.Catalog.Register(PluginDescriptor.For(failingPkg, PluginForm.CompiledIn), () => new ThrowingActivationPlugin(secretError));
-        var composition = await Composition.StartAsync(scope.App.Ctx, []);
-        using var failManager = new HarnessPluginManager(failHost, composition, scope.Home, new(), [], [], [], null, Path.Combine(scope.Home.Root, "plugins"), null);
-        Assert.Contains("failed to activate", await failManager.EnableAsync(failingPkg));
-        Assert.Contains(secretError, failManager.Describe(failingPkg), StringComparison.Ordinal);
-
-        var redactedMeta = failManager.TryGetPluginMetadata(failingPkg);
-        Assert.NotNull(redactedMeta);
-        Assert.True(redactedMeta.Installed);
-        Assert.Equal("failed [compiled-in]", redactedMeta.Status);
-        Assert.DoesNotContain(secretError, redactedMeta.Status, StringComparison.Ordinal);
+        Assert.Equal("not-installed", scope.Manager.Describe("test/local"));
+        var uninstalledSummary = Assert.Single(scope.Manager.GetPluginSummaries(), s => s.Package == "test/local");
+        Assert.False(uninstalledSummary.Installed);
+        Assert.Equal("not-installed", uninstalledSummary.Description);
+        Assert.Equal("not-installed", Assert.Single(MentionResolver.ResolvePluginCandidates("test/local", MentionPluginInfo.FromManager(scope.Manager))).Description);
 
         var agent = await scope.CreateAgentAsync(ct);
         var enter = await RunPreStepAsync(agent, [MessageFactory.CreateUserText("inspect @test/local")], ct);
         var entry = AssertSingleRecall(enter, "test/local", expectedInstalled: false, expectedEnabled: false);
         Assert.Equal("not-installed", entry.GetProperty("status").GetString());
+
+        const string secretError = "FixtureActivationSecret=sk-secret-activation-999";
+        var failDir = TempTree.CreateDirectory("plugin-fail-recall");
+        try
+        {
+            var failHome = HarnessHome.Resolve(failDir);
+            await File.WriteAllTextAsync(failHome.SettingsFile, "logging:\n  file: false\n", ct);
+            var failCtx = new Context();
+            _ = new SessionStore(failCtx);
+            var failAgents = new AgentRegistry(failCtx);
+            _ = new AgentLoop(failCtx);
+            var failHost = new PluginHost();
+            const string failingPkg = "@acme/failing-plugin";
+            failHost.Catalog.Register(PluginDescriptor.For(failingPkg, PluginForm.CompiledIn), () => new ThrowingActivationPlugin(secretError));
+            var composition = await Composition.StartAsync(failCtx, []);
+            using var failManager = new HarnessPluginManager(failHost, composition, failHome, new(), [], [], [], null, Path.Combine(failDir, "plugins"), null);
+            failCtx.Provide("pluginManager", failManager);
+            Assert.Contains("failed to activate", await failManager.EnableAsync(failingPkg));
+            Assert.Contains(secretError, failManager.Describe(failingPkg), StringComparison.Ordinal);
+
+            var redactedMeta = failManager.TryGetPluginMetadata(failingPkg);
+            Assert.NotNull(redactedMeta);
+            Assert.True(redactedMeta.Installed);
+            Assert.Equal("failed [compiled-in]", redactedMeta.Status);
+
+            var failHandle = await failAgents.Create(new CreateAgentOptions(SessionId.Create($"session-{Guid.NewGuid():N}"), failDir, new AgentOptions("test", "test-model")), ct);
+            var failAgent = (AgentLoopAgent)failHandle.Agent;
+            try
+            {
+                await failAgent.WhenIdle();
+                var failEnter = await RunPreStepAsync(failAgent, [MessageFactory.CreateUserText($"inspect {failingPkg}")], ct);
+                var failEntry = AssertSingleRecall(failEnter, failingPkg, expectedInstalled: true, expectedEnabled: true);
+                Assert.Equal("failed [compiled-in]", failEntry.GetProperty("status").GetString());
+                var failRecall = Assert.Single(failEnter.Messages, m => m.Source is PluginMessageSource { Plugin: AgentPackage, Form: ContextForms.Recall });
+                Assert.DoesNotContain(secretError, string.Concat(failRecall.Content.OfType<TextBlock>().Select(b => b.Text)), StringComparison.Ordinal);
+            }
+            finally
+            {
+                failHandle.Dispose.Dispose();
+                failAgent.Dispose();
+            }
+        }
+        finally { TempTree.Delete(failDir); }
     }
 
     [Fact]
@@ -349,6 +418,51 @@ public sealed class PluginMentionTests
         finally { TempTree.Delete(dir); }
     }
 
+    private static Type? s_leakedPluginType;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<(long VersionWithLeak, IReadOnlyList<InstalledPluginSummary> LeakedSummaries)> AddAndLeakSampleAsync(
+        HarnessPluginManager manager,
+        string pluginPath,
+        CancellationToken ct)
+    {
+        _ = await manager.RemoveAsync("test/local");
+        Assert.Contains("activated", await manager.AddAsync(pluginPath, cancellationToken: ct));
+        s_leakedPluginType = AppDomain.CurrentDomain.GetAssemblies().Last(assembly => assembly.GetName().Name == "Dsh.ManagedPluginSample").GetTypes()[0];
+        _ = await manager.RemoveAsync("test/local");
+        return (manager.StateVersion, manager.GetPluginSummaries());
+    }
+
+    [Fact]
+    public async Task HarnessPluginManager_GetPluginSummaries_InvalidatesOnLeakedContextLifecycle()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var scope = await MentionTestScope.CreateAsync("plugin-leak-cache", ct);
+        var pluginPath = Path.Combine(AppContext.BaseDirectory, "Dsh.ManagedPluginSample.dll");
+        try
+        {
+            var (leakedVersion, leakedSummaries) = await AddAndLeakSampleAsync(scope.Manager, pluginPath, ct);
+            var leaked = Assert.Single(leakedSummaries, item => item.Package == "test/local");
+            Assert.Contains("leaked", leaked.Description, StringComparison.Ordinal);
+
+            s_leakedPluginType = null;
+            var settled = false;
+            for (var attempt = 0; attempt < 20 && !settled; attempt++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                settled = scope.Manager.StateVersion != leakedVersion;
+                if (!settled)
+                    await Task.Delay(25, ct);
+            }
+            Assert.True(settled, "Expected clearing the external reference to drop leak count and bump StateVersion.");
+            var afterGc = Assert.Single(scope.Manager.GetPluginSummaries(), item => item.Package == "test/local");
+            Assert.DoesNotContain("leaked", afterGc.Description ?? "", StringComparison.Ordinal);
+        }
+        finally { s_leakedPluginType = null; }
+    }
+
     [Fact]
     public async Task TuiChatWindow_NonManagerPlugins_PrefetchInBackgroundWithoutBlockingUi()
     {
@@ -378,15 +492,37 @@ public sealed class PluginMentionTests
         Assert.Contains(TodoPackage, frame);
         Assert.Contains("disabled", frame);
 
-        // Disposing while remote plugin prefetch is still pending cancels and settles cleanly without leaking work after home cleanup.
+        // Disposing while an uncancellable prefetch hangs must finish within bounded timeout and still run pane cleanup.
         var stalled = new TaskCompletionSource<IReadOnlyList<RemotePluginInfo>>(TaskCreationOptions.RunContinuationsAsynchronously);
         var stalledCtx = new Context();
         stalledCtx.Provide(AgentRegistry.ServiceName, scope.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!);
         stalledCtx.Provide(ISessionPersistence.ServiceName, scope.App.Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName)!);
-        stalledCtx.SetOwn(WorkspaceHostProp.Name, new DelayedPluginsWorkspaceHost(stalled.Task));
-        var stalledChat = new ChatWindow(stalledCtx, await scope.CreateAgentAsync(ct), scope.Home);
+        stalledCtx.SetOwn(WorkspaceHostProp.Name, new DelayedPluginsWorkspaceHost(stalled.Task, honorCancellation: false));
+        var stalledAgent = await scope.CreateAgentAsync(ct);
+        var stalledChat = new ChatWindow(stalledCtx, stalledAgent, scope.Home);
+        var askTask = stalledCtx.Waterfall(
+            new UserQuestionsRequestNotification(new AskUserQuestionRequest([new("confirm", "Proceed")], stalledAgent), ct),
+            () => ValueTask.FromResult<object?>(null)).AsTask();
+        stalledChat.DrainUi();
         Type(stalledChat, "@dsh");
+        var disposeWatch = System.Diagnostics.Stopwatch.StartNew();
         stalledChat.Dispose();
+        disposeWatch.Stop();
+        Assert.True(disposeWatch.Elapsed < TimeSpan.FromSeconds(6), $"Dispose blocked too long: {disposeWatch.Elapsed}");
+        var answer = Assert.IsType<AskUserQuestionAnswer>(await askTask.WaitAsync(TimeSpan.FromSeconds(2), ct));
+        Assert.True(answer.IsDismissed);
+
+        // Disposing when the prefetch RPC fails asynchronously must not throw out of Dispose or skip cleanup.
+        var failingCtx = new Context();
+        failingCtx.Provide(AgentRegistry.ServiceName, scope.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!);
+        failingCtx.Provide(ISessionPersistence.ServiceName, scope.App.Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName)!);
+        failingCtx.SetOwn(WorkspaceHostProp.Name, new DelayedPluginsWorkspaceHost(
+            Task.FromException<IReadOnlyList<RemotePluginInfo>>(new InvalidOperationException("remote down")),
+            honorCancellation: false));
+        var failingAgent = await scope.CreateAgentAsync(ct);
+        var failingChat = new ChatWindow(failingCtx, failingAgent, scope.Home);
+        Type(failingChat, "@dsh");
+        failingChat.Dispose();
     }
 
     [Fact]
@@ -544,10 +680,13 @@ public sealed class PluginMentionTests
         }
     }
 
-    private sealed class DelayedPluginsWorkspaceHost(Task<IReadOnlyList<RemotePluginInfo>> pending) : InMemoryWorkspaceHost, IWorkspacePlugins
+    private sealed class DelayedPluginsWorkspaceHost(
+        Task<IReadOnlyList<RemotePluginInfo>> pending,
+        bool honorCancellation = true) : InMemoryWorkspaceHost, IWorkspacePlugins
     {
         public override IWorkspacePlugins Plugins => this;
-        public Task<IReadOnlyList<RemotePluginInfo>> ListPluginsAsync(CancellationToken cancellationToken = default) => pending.WaitAsync(cancellationToken);
+        public Task<IReadOnlyList<RemotePluginInfo>> ListPluginsAsync(CancellationToken cancellationToken = default)
+            => honorCancellation ? pending.WaitAsync(cancellationToken) : pending;
         public Task<string> SetPluginPermissionAsync(string package, string permission, bool allowed, CancellationToken cancellationToken = default) => Task.FromResult("ok");
     }
 

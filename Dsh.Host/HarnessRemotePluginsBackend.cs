@@ -25,7 +25,8 @@ internal sealed class HarnessRemotePluginsBackend(HarnessPluginManager manager) 
                     PluginExecution.Host => "host",
                     PluginExecution.Sandbox => "sandbox",
                     _ => null,
-                });
+                },
+                summary.Installed);
         })]);
     }
 

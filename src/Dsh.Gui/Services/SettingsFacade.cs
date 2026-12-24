@@ -8,6 +8,7 @@ namespace Dsh.Gui.Services;
 /** Shared settings-file mutations without a slash command; session commands run through HostChatSession. */
 public sealed class SettingsFacade(Context ctx, HarnessHome home, FleetWorkspace? workspace = null)
 {
+    private readonly Lock _secretsGate = new();
     private string?[] _networkSecrets = [];
     private IWorkspaceServices Services => ctx.Get<IWorkspaceProvider>(IWorkspaceProvider.ServiceName)!
             .Create(home, GuiSettings.RemoteClientName);
@@ -26,9 +27,13 @@ public sealed class SettingsFacade(Context ctx, HarnessHome home, FleetWorkspace
             secrets.Add(machine.Proxy);
             secrets.Add(machine.OutboundTunnel?.ProxyUrl);
         }
-        _networkSecrets = [.. secrets];
+        lock (_secretsGate)
+            _networkSecrets = [.. secrets];
         return settings;
     }
+
+    internal IReadOnlyDictionary<string, PluginSetting> ReadPluginSettings()
+        => HarnessSettings.Load(home).Plugins;
 
     public void UpdateSafety(bool autoApprove, IReadOnlyDictionary<string, PermissionMatcher> blacklist,
         IReadOnlyDictionary<string, PermissionMatcher> whitelist)
@@ -71,7 +76,13 @@ public sealed class SettingsFacade(Context ctx, HarnessHome home, FleetWorkspace
             .Where(machine => !machine.IsLocal && machine.OutboundTunnel is not null)
             .Select(machine => machine.Name).Order(StringComparer.Ordinal).ToArray();
 
-    internal string RedactNetworkError(string detail) => OutboundProxy.Redact(detail, _networkSecrets);
+    internal string RedactNetworkError(string detail)
+    {
+        string?[] secrets;
+        lock (_secretsGate)
+            secrets = _networkSecrets;
+        return OutboundProxy.Redact(detail, secrets);
+    }
 
     public IWorkspaceProxyProbe CreateProxyProbe()
         => (workspace?.Services ?? Services).CreateProxyProbe();

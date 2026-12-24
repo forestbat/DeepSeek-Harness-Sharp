@@ -1032,6 +1032,8 @@ public sealed partial class ChatWindow : IDisposable
         }
     }
 
+    private static readonly TimeSpan DisposeWaitTimeout = TimeSpan.FromSeconds(2);
+
     public void RequestExit()
         => _exitRequested = true;
 
@@ -1046,21 +1048,41 @@ public sealed partial class ChatWindow : IDisposable
         // The catalog refresh writes models-dev.json and plugin prefetch may read settings.yaml: let both observe cancellation before home cleanup.
         // CI (Windows): a test deleted the home while background refresh still held files open.
         _lifetime.Cancel();
-        _providerCatalogRefresh.GetAwaiter().GetResult();
-        pluginInfosRefresh.GetAwaiter().GetResult();
-        _activityTicker?.Dispose();
+        try
+        {
+            WaitBoundedOnDispose(_providerCatalogRefresh, "provider catalog refresh");
+            WaitBoundedOnDispose(pluginInfosRefresh, "plugin mention prefetch");
+        }
+        finally
+        {
+            _activityTicker?.Dispose();
+            _editorTerminalRegistration?.Dispose();
+            foreach (var pane in _panes.Values)
+                pane.Dispose();
+            _unsubscribe.Invoke();
+            _renumberSubscription.Invoke();
+            _approvalSubscription.Invoke();
+            _questionsSubscription.Invoke();
+            _skillChangeSubscription.Invoke();
+            _subagentStartSubscription.Invoke();
+            _subagentEndSubscription.Invoke();
+            _sessions.SubagentsChanged -= OnSubagentsChanged;
+        }
+    }
 
-        _editorTerminalRegistration?.Dispose();
-        foreach (var pane in _panes.Values)
-            pane.Dispose();
-        _unsubscribe.Invoke();
-        _renumberSubscription.Invoke();
-        _approvalSubscription.Invoke();
-        _questionsSubscription.Invoke();
-        _skillChangeSubscription.Invoke();
-        _subagentStartSubscription.Invoke();
-        _subagentEndSubscription.Invoke();
-        _sessions.SubagentsChanged -= OnSubagentsChanged;
+    private void WaitBoundedOnDispose(Task task, string label)
+    {
+        if (task.IsCompletedSuccessfully)
+            return;
+        try
+        {
+            if (!task.Wait(DisposeWaitTimeout))
+                _ctx.LoggerFor("tui").Warn($"{label} did not settle within {DisposeWaitTimeout.TotalSeconds:0.#}s during dispose");
+        }
+        catch (Exception error)
+        {
+            _ctx.LoggerFor("tui").Warn($"{label} failed during dispose: {error.Message}");
+        }
     }
 
     internal void QueueAction(Action action)
@@ -1249,16 +1271,16 @@ public sealed partial class ChatWindow : IDisposable
         var (cached, _, stale) = _pluginCache.Read(enforceTtl: true);
         if (stale)
             TriggerPluginInfosRefresh();
-        return cached ?? _pluginCache.CachedItems ?? [];
+        return cached ?? _pluginCache.CachedItems() ?? [];
     }
 
     internal void InvalidatePluginInfos()
     {
-        _pluginCache.Invalidate();
-        if (_ctx.Get<HarnessPluginManager>("pluginManager", false) is not null)
-            return;
         lock (_gate)
         {
+            _pluginCache.Invalidate();
+            if (_ctx.Get<HarnessPluginManager>("pluginManager", false) is not null)
+                return;
             _pluginInfosInvalidated = true;
             StartPluginInfosRefreshLocked();
         }
@@ -1285,9 +1307,12 @@ public sealed partial class ChatWindow : IDisposable
         {
             while (!_lifetime.IsCancellationRequested)
             {
-                var epochBefore = _pluginCache.Read(enforceTtl: false).Epoch;
+                long epochBefore;
                 lock (_gate)
+                {
+                    epochBefore = _pluginCache.Read(enforceTtl: false).Epoch;
                     _pluginInfosInvalidated = false;
+                }
                 try
                 {
                     var loaded = await Task.Run(() => LoadPluginInfosAsync(_lifetime.Token), _lifetime.Token).ConfigureAwait(false);
@@ -1320,7 +1345,7 @@ public sealed partial class ChatWindow : IDisposable
                         {
                             if (_disposed || _lifetime.IsCancellationRequested)
                                 return;
-                            _pluginCache.Store(_pluginCache.CachedItems ?? []);
+                            _pluginCache.Store(_pluginCache.CachedItems() ?? []);
                             Invalidate();
                         });
                     }
@@ -1331,6 +1356,13 @@ public sealed partial class ChatWindow : IDisposable
                         break;
                 }
             }
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+        {
+        }
+        catch (Exception error)
+        {
+            try { _ctx.LoggerFor("tui").Warn($"plugin mention prefetch stopped: {error.Message}"); } catch { }
         }
         finally
         {

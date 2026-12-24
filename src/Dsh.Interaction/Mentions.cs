@@ -13,39 +13,48 @@ public sealed record MentionSessionInfo(string Id, string? Title, string? Summar
         => new(snapshot.Header.Id.Value, snapshot.Header.Title, null, snapshot.Header.CreatedAt);
 }
 
-public sealed record MentionPluginInfo(string Package, string? Description, bool Enabled)
+public sealed record MentionPluginInfo(string Package, string? Description, bool Enabled, bool Installed = true)
 {
     public static IReadOnlyList<MentionPluginInfo> FromManager(HarnessPluginManager manager)
-        => [.. manager.GetPluginSummaries().Select(summary => new MentionPluginInfo(summary.Package, summary.Description, summary.Enabled))];
+        => [.. manager.GetPluginSummaries().Select(summary => new MentionPluginInfo(summary.Package, summary.Description, summary.Enabled, summary.Installed))];
 
     public static MentionPluginInfo FromRemote(RemotePluginInfo plugin)
-        => new(plugin.Package, plugin.Description, plugin.Enabled);
+        => new(plugin.Package, plugin.Description, plugin.Enabled, plugin.Installed);
 
     public static IReadOnlyList<MentionPluginInfo> FromSettings(IReadOnlyDictionary<string, PluginSetting> plugins)
         => [.. plugins
             .OrderBy(entry => entry.Key, StringComparer.Ordinal)
-            .Select(entry => new MentionPluginInfo(entry.Key, null, entry.Value.Enabled))];
+            .Select(entry => new MentionPluginInfo(entry.Key, null, entry.Value.Enabled, Installed: true))];
 }
 
-/** Thread-safe TTL and state-version cache for plugin mention candidates shared by GUI and TUI. */
+/** Thread-safe TTL and state-version cache for plugin mention candidates shared by GUI and TUI, bucketed per scope. */
 public sealed class MentionPluginCache
 {
     public const long DefaultTtlMs = 2000;
+    private readonly record struct CacheEntry(IReadOnlyList<MentionPluginInfo> Items, long Version, long UpdatedAt);
     private readonly Lock _gate = new();
-    private IReadOnlyList<MentionPluginInfo>? _items;
-    private long _updatedAt, _version = -1, _epoch;
-    private string? _scope;
+    private readonly Dictionary<string, CacheEntry> _entries = new(StringComparer.Ordinal);
+    private long _epoch;
 
-    public IReadOnlyList<MentionPluginInfo>? CachedItems { get { lock (_gate) return _items; } }
+    private static string BucketKey(string? scope) => scope is null ? "\0" : $"s:{scope}";
+
+    public IReadOnlyList<MentionPluginInfo>? CachedItems(string? scope = null)
+    {
+        lock (_gate)
+            return _entries.TryGetValue(BucketKey(scope), out var entry) ? entry.Items : null;
+    }
 
     public (IReadOnlyList<MentionPluginInfo>? Items, long Epoch, bool Stale) Read(
         string? scope = null, long version = -1, bool enforceTtl = true)
     {
         lock (_gate)
         {
-            var stale = _items is null || (enforceTtl && Environment.TickCount64 - _updatedAt >= DefaultTtlMs);
-            var valid = !stale && _version == version && string.Equals(_scope, scope, StringComparison.Ordinal);
-            return (valid ? _items : null, _epoch, stale);
+            if (!_entries.TryGetValue(BucketKey(scope), out var entry))
+                return (null, _epoch, true);
+            var stale = enforceTtl && Environment.TickCount64 - entry.UpdatedAt >= DefaultTtlMs;
+            var versionMatches = version < 0 || entry.Version == version;
+            var valid = !stale && versionMatches;
+            return (valid ? entry.Items : null, _epoch, stale);
         }
     }
 
@@ -66,14 +75,17 @@ public sealed class MentionPluginCache
         {
             if (epoch is { } expected && _epoch != expected)
                 return;
-            (_items, _scope, _version, _updatedAt) = (items, scope, version, Environment.TickCount64);
+            _entries[BucketKey(scope)] = new CacheEntry(items, version, Environment.TickCount64);
         }
     }
 
     public void Invalidate()
     {
         lock (_gate)
-            (_epoch, _items, _version, _updatedAt) = (_epoch + 1, null, -1, 0);
+        {
+            _epoch++;
+            _entries.Clear();
+        }
     }
 }
 
@@ -143,7 +155,8 @@ public static partial class MentionResolver
         if (at > 0 && text[at - 1] == '@' && (at == 1 || char.IsWhiteSpace(text[at - 2])))
             at--;
         var canonical = PluginMentionCodec.CollectCanonicalSpans(text);
-        if (PluginMentionCodec.IsInsideCanonicalSpan(canonical, at))
+        if (PluginMentionCodec.IsInsideCanonicalSpan(canonical, at)
+            || PluginMentionCodec.IsInsideCanonicalSpan(canonical, tokenStart - 1))
             return false;
         var tokenEnd = tokenStart;
         while (tokenEnd < text.Length && !char.IsWhiteSpace(text[tokenEnd]) && text[tokenEnd] != '@')
@@ -242,7 +255,8 @@ public static partial class MentionResolver
                 .Select(plugin => (Plugin: plugin, Rank: PluginMatchRank(token, plugin)))
                 .Where(item => item.Rank >= 0)
                 .OrderBy(item => item.Rank)
-                .ThenByDescending(item => item.Plugin.Enabled)
+                .ThenByDescending(item => item.Plugin.Installed && item.Plugin.Enabled)
+                .ThenByDescending(item => item.Plugin.Installed)
                 .ThenBy(item => item.Plugin.Package, StringComparer.OrdinalIgnoreCase)
                 .Select(item => FormatPluginCandidate(item.Plugin)),
         ];
@@ -270,14 +284,20 @@ public static partial class MentionResolver
     {
         var displayName = PluginMentionCodec.FormatLabel(plugin.Package);
         var label = displayName.StartsWith('@') ? displayName : $"@{displayName}";
-        var description = FormatPluginStateDescription(plugin.Enabled, plugin.Description);
+        var description = FormatPluginStateDescription(plugin.Enabled, plugin.Installed, plugin.Description);
         var insertText = PluginMentionCodec.FormatToken(plugin.Package);
         return new MentionCandidate(label, description, insertText);
     }
 
-    private static string FormatPluginStateDescription(bool enabled, string? rawDescription)
+    private static string FormatPluginStateDescription(bool enabled, bool installed, string? rawDescription)
     {
         var clean = rawDescription?.Trim();
+        if (!installed)
+        {
+            if (string.IsNullOrEmpty(clean))
+                return "not-installed";
+            return clean.StartsWith("not-installed", StringComparison.OrdinalIgnoreCase) ? clean : $"not-installed · {clean}";
+        }
         if (string.IsNullOrEmpty(clean))
             return enabled ? "enabled" : "disabled";
         if (!enabled)

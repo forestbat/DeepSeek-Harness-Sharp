@@ -18,6 +18,7 @@ public sealed class ReferencedPluginsProjection : IDisposable
     private HarnessPluginManager? _cachedManager;
     private long _cachedVersion = -1;
     private PluginMentionLookup? _cachedLookup;
+    private bool _lookupInitialized;
 
     public ReferencedPluginsProjection(Context ctx)
     {
@@ -55,8 +56,8 @@ public sealed class ReferencedPluginsProjection : IDisposable
 
     private IReadOnlyList<ReferencedPluginEntry> ResolveEntries(IReadOnlyList<UserMessage> messages, HarnessPluginManager manager)
     {
-        var version = manager.StateVersion;
         PluginMentionLookup? lookup = null;
+        var version = -1L;
         var lookupChecked = false;
         List<string>? ordered = null;
         HashSet<string>? seen = null;
@@ -71,6 +72,8 @@ public sealed class ReferencedPluginsProjection : IDisposable
             if (!lookupChecked)
             {
                 lookupChecked = true;
+                version = manager.StateVersion;
+                bool needLookup;
                 lock (_cacheGate)
                 {
                     if (!ReferenceEquals(_cachedManager, manager) || _cachedVersion != version)
@@ -78,17 +81,26 @@ public sealed class ReferencedPluginsProjection : IDisposable
                         _cachedManager = manager;
                         _cachedVersion = version;
                         _cachedLookup = null;
+                        _lookupInitialized = false;
                         _metadataCache.Clear();
                     }
                     lookup = _cachedLookup;
+                    needLookup = !_lookupInitialized;
                 }
-                if (lookup is null)
+                if (needLookup)
                 {
                     lookup = PluginMentionCodec.CreateLookup(manager.PackageNames);
                     lock (_cacheGate)
                     {
-                        if (ReferenceEquals(_cachedManager, manager) && _cachedVersion == version)
-                            _cachedLookup ??= lookup;
+                        if (ReferenceEquals(_cachedManager, manager) && _cachedVersion == version && !_lookupInitialized)
+                        {
+                            _cachedLookup = lookup;
+                            _lookupInitialized = true;
+                        }
+                        else
+                        {
+                            lookup = _cachedLookup;
+                        }
                     }
                 }
             }
