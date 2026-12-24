@@ -39,6 +39,7 @@ public sealed class Session
     private long _residentFrom;
     private readonly SessionEventBlockReader? _readPage;
     private readonly BlockCache? _pages;
+    private readonly TimeProvider _clock;
     private SessionLog _snapshot = SessionLog.Empty;
     private readonly Lock _writeGate = new();
     private readonly Queue<SessionEvent> _pendingAppended = new();
@@ -114,14 +115,18 @@ public sealed class Session
         long? suppliedInheritedEventCount,
         SessionWindow? window = null,
         SurfaceFoldSnapshot? adoptedSurface = null,
-        bool sealSeed = true)
+        bool sealSeed = true,
+        bool deferOffloadSync = false,
+        TimeProvider? clock = null)
     {
         _residentFrom = window?.ResidentFrom ?? 0;
+        _clock = clock ?? TimeProvider.System;
         // 表面**必须覆盖整条日志**: 它就是发给模型的那份消息序列(Session.DeriveMessages),
         // 窗口只决定"哪些事件对象常驻内存", 前缀按页取。少折前缀等于让模型丢失窗口之前的上下文,
         // 压缩也就只能压到窗口内那一段。命中派生缓存时不必再折一遍(见 adoptedSurface)。
         _surfaceManager = new Surface.Manager(() => Volatile.Read(ref _snapshot), 0,
-            seq => _pages?.Get(seq), _residentFrom, adoptedSurface);
+            seq => _pages?.Get(seq), _residentFrom, adoptedSurface, deferOffloadSync, _clock,
+            seq => _pages?.ClearUnavailable(seq));
         _readPage = window?.ReadPage;
         // 折叠检查点带来的请求头/上下文/工具历史: 尾窗里往往没有这些前缀状态, 带上它们就不必为了取值扫前缀。
         _headerFold = adoptedSurface?.RequestHeader;
@@ -236,8 +241,10 @@ public sealed class Session
         long inheritedEventCount,
         SurfaceFoldSnapshot? adoptedSurface = null,
         bool sealSeed = true,
-        bool isMirror = false)
-        => new(id, null, header, inheritedEventCount, window, adoptedSurface, sealSeed) { IsMirror = isMirror };
+        bool isMirror = false,
+        bool deferOffloadSync = false,
+        TimeProvider? clock = null)
+        => new(id, null, header, inheritedEventCount, window, adoptedSurface, sealSeed, deferOffloadSync, clock) { IsMirror = isMirror };
 
     /**
      * 表面折叠的派生缓存快照: 折叠已经跟上日志末尾时才有意义(否则存下来的是半截状态)。
@@ -548,7 +555,7 @@ public sealed class Session
         _count = (int)(keep - _residentFrom);
         _pages?.InvalidateFrom(keep);
         Volatile.Write(ref _snapshot, new SessionLog(_buffer, _count, _residentFrom, _pages));
-        _surfaceManager = new Surface.Manager(() => Volatile.Read(ref _snapshot), 0, seq => _pages?.Get(seq), _residentFrom);
+        _surfaceManager = new Surface.Manager(() => Volatile.Read(ref _snapshot), 0, seq => _pages?.Get(seq), _residentFrom, clock: _clock, clearUnavailableGap: seq => _pages?.ClearUnavailable(seq));
         // 新建的管理器什么都不知道: 已落盘的那一段要按新号重新折一遍。
         _surfaceManager.Refold(seq => Volatile.Read(ref _snapshot).EventAt(seq), 0, keep);
         _headerFold = null;
@@ -986,8 +993,13 @@ public sealed class Session
         {
             lock (_gate)
             {
-                if (LocateLocked(seq) is { } entry && entry.Live is { } live)
-                    return (new Block(entry.From, live), false);
+                if (LocateLocked(seq) is { } entry)
+                {
+                    if (entry.Live is { } live)
+                        return (new Block(entry.From, live), false);
+                    if (cacheUnavailable && entry.Unavailable)
+                        return (new Block(entry.From, null), true);
+                }
             }
 
             Block block;
@@ -1079,6 +1091,19 @@ public sealed class Session
 
         private static bool Covers(Entry entry, long seq)
             => entry.Unavailable ? entry.From == seq : seq >= entry.From && seq < entry.From + entry.Count;
+
+        public void ClearUnavailable(long seq)
+        {
+            lock (_gate)
+            {
+                if (_forward is { Unavailable: true } forward && forward.From == seq)
+                    _forward = null;
+                if (_backward is { Unavailable: true } backward && backward.From == seq)
+                    _backward = null;
+                if (_failedReadSeq == seq)
+                    _failedReadSeq = null;
+            }
+        }
 
         public void InvalidateFrom(long seq)
         {

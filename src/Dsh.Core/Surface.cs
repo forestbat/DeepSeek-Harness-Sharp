@@ -451,8 +451,7 @@ public static class Surface
      * (见 AssertProvenance)。这样别的读者折到同一条事件时会算出同一个结果, 而不是各信各的意图。
      * 表面上没有东西可收时不留 surfaceOp: 这条回退只记录"意图"。
      */
-    private static Plan? PlanRevert(FoldState state, SessionEvent sessionEvent, SessionRevertPayload revert, SurfaceOp? surfaceOp,
-        bool allowEmptyOffloadRevert = false)
+    private static Plan? PlanRevert(FoldState state, SessionEvent sessionEvent, SessionRevertPayload revert, SurfaceOp? surfaceOp)
     {
         var firstIdx = -1;
         for (var index = 0; index < state.Nodes.Count; index += 1)
@@ -466,7 +465,7 @@ public static class Surface
         {
             if (surfaceOp is not null)
                 throw new InvalidOperationException($"session/revert at seq {sessionEvent.Seq} carries a surfaceOp but there is nothing at or after seq {revert.TargetSeq} to drop");
-            return !allowEmptyOffloadRevert && state.OffloadedImages.Count == 0
+            return state.OffloadedImages.Count == 0
                 ? null
                 : new Plan.Revert(sessionEvent.Seq, revert.TargetSeq, 0, -1, -1, -1, []);
         }
@@ -503,7 +502,16 @@ public static class Surface
             if (target.ImageIndexes is not { Count: > 0 })
                 throw new InvalidOperationException("image/offload: each target must contain nonempty imageIndexes");
             var existing = state.OffloadedImages.GetValueOrDefault(target.Seq);
-            if (eventAt(target.Seq) is { } source)
+            SessionEvent? source;
+            try
+            {
+                source = eventAt(target.Seq);
+            }
+            catch (SessionEventUnavailableException)
+            {
+                source = null;
+            }
+            if (source is not null)
             {
                 if (source.Type is not (SessionEventTypes.UserMessage or SessionEventTypes.ToolResult))
                     throw new InvalidOperationException($"image/offload: target seq {target.Seq} must be user/message or tool/result");
@@ -589,36 +597,41 @@ public static class Surface
      */
     public sealed class Manager
     {
-        private enum DeferredOffloadOpKind
-        {
-            ImageOffload,
-            ReplaceShadow,
-            Revert,
-        }
+        private const long BaseGapRetryDelayMs = 1_000L;
+        private const long MaxGapRetryDelayMs = 60_000L;
 
         private readonly Func<IReadOnlyList<SessionEvent>> _logProvider;
         /** 常驻窗口之外的事件按需取(窗口化会话); null 表示"全部在内存里"。 */
         private readonly Func<long, SessionEvent?>? _outsideWindow;
+        private readonly Action<long>? _clearUnavailableGap;
         /** 常驻窗口起点: 0 表示整份日志都在内存里, 追加前的校验因此不必等前缀折叠。 */
         private readonly long _residentFrom;
+        private readonly TimeProvider _clock;
         private readonly FoldState _state;
         private readonly List<SurfaceFoldReplacement> _replacements = [];
-        private readonly List<(DeferredOffloadOpKind Kind, SessionEvent Event, IReadOnlyList<long>? ShadowedSeqs)> _deferredTailOffloadOps = [];
+        private readonly List<(long FromInclusive, long ToExclusive)> _tailRevertedOffloadRanges = [];
         private long _lastProcessedSeq;
         private readonly long _adoptedTotalEvents;
         private long _offloadSyncCursor;
         private bool _offloadSynced;
+        private bool _deferOffloadSync;
+        private long _offloadSyncEpoch;
+        private int _offloadGapFailCount;
+        private long _offloadGapRetryAfterMs;
         private HashSet<long>? _unverifiedAdoptedOffloads;
         private (SessionEvent Event, long ExpectedSeq, Plan? Plan)? _pendingPlan;
         private FrozenDictionary<long, IReadOnlyList<int>>? _offloadedSnapshot;
 
         public Manager(Func<IReadOnlyList<SessionEvent>> logProvider, long baseSeq = 0,
             Func<long, SessionEvent?>? outsideWindow = null, long residentFrom = 0,
-            SurfaceFoldSnapshot? adopted = null)
+            SurfaceFoldSnapshot? adopted = null, bool deferOffloadSync = false, TimeProvider? clock = null,
+            Action<long>? clearUnavailableGap = null)
         {
             _logProvider = logProvider;
             _outsideWindow = outsideWindow;
+            _clearUnavailableGap = clearUnavailableGap;
             _residentFrom = residentFrom;
+            _clock = clock ?? TimeProvider.System;
             _state = new FoldState();
             _lastProcessedSeq = baseSeq == 0 ? -1 : baseSeq - 1;
             if (adopted is not { } fold)
@@ -633,6 +646,7 @@ public static class Surface
             _adoptedTotalEvents = fold.TotalEvents;
             var offloadSynced = fold.OffloadTracked || fold.TotalEvents == 0;
             Volatile.Write(ref _offloadSynced, offloadSynced);
+            Volatile.Write(ref _deferOffloadSync, !offloadSynced && deferOffloadSync);
             if (offloadSynced && fold.OffloadedImages is { Count: > 0 } offloaded)
             {
                 var nodeSet = _state.Nodes.ToHashSet();
@@ -708,10 +722,22 @@ public static class Surface
             Volatile.Write(ref _offloadedSnapshot, dict.Count == 0 ? null : dict.ToFrozenDictionary());
         }
 
+        public bool IsOffloadSynced => Volatile.Read(ref _offloadSynced);
+
+        private long NowMs => _clock.GetUtcNow().ToUnixTimeMilliseconds();
+
+        private bool ShouldPausePrefixOffloadSync()
+        {
+            if (Volatile.Read(ref _deferOffloadSync))
+                return true;
+            var retryAfter = Volatile.Read(ref _offloadGapRetryAfterMs);
+            return retryAfter > 0 && NowMs < retryAfter;
+        }
+
         public IReadOnlyList<int>? OffloadedIndexesFor(long seq)
         {
             var log = _logProvider();
-            if (Volatile.Read(ref _offloadSynced)
+            if ((Volatile.Read(ref _offloadSynced) || ShouldPausePrefixOffloadSync())
                 && Volatile.Read(ref _unverifiedAdoptedOffloads) is null
                 && TailSeq(log) <= Volatile.Read(ref _lastProcessedSeq))
             {
@@ -894,29 +920,65 @@ public static class Surface
                 EnsureProcessedLocked(log);
         }
 
+        public bool SyncPrefixOffloads()
+        {
+            IReadOnlyList<SessionEvent> log;
+            long cursor;
+            long limit;
+            long epoch;
+            var retryingGap = false;
+            lock (_gate)
+            {
+                if (Volatile.Read(ref _offloadSynced))
+                    return true;
+                log = _logProvider();
+                cursor = _offloadSyncCursor;
+                limit = Math.Min(_adoptedTotalEvents, TailSeq(log) + 1);
+                epoch = _offloadSyncEpoch;
+                retryingGap = _offloadGapFailCount > 0;
+            }
+            if (retryingGap)
+                _clearUnavailableGap?.Invoke(cursor);
+            var (events, scannedThrough, hitGap) = ReadPrefixOffloadEvents(cursor, limit, Accessor(log));
+            lock (_gate)
+            {
+                if (Volatile.Read(ref _offloadSynced))
+                    return true;
+                var currentLog = _logProvider();
+                if (_lastProcessedSeq < TailSeq(currentLog))
+                    ProcessDelta(currentLog);
+                if (_offloadSyncEpoch != epoch)
+                    return Volatile.Read(ref _offloadSynced);
+                return ApplyPrefixOffloadEventsLocked(events, scannedThrough, hitGap, limit);
+            }
+        }
+
         private void EnsureProcessedLocked(IReadOnlyList<SessionEvent> log)
         {
-            EnsureOffloadSyncedLocked(log);
             if (_lastProcessedSeq < TailSeq(log))
                 ProcessDelta(log);
+            EnsureOffloadSyncedLocked(log);
         }
 
         private void EnsureOffloadSyncedLocked(IReadOnlyList<SessionEvent> log)
         {
-            if (Volatile.Read(ref _offloadSynced))
+            if (Volatile.Read(ref _offloadSynced) || ShouldPausePrefixOffloadSync())
                 return;
+            if (_offloadGapFailCount > 0)
+                _clearUnavailableGap?.Invoke(_offloadSyncCursor);
             var limit = Math.Min(_adoptedTotalEvents, TailSeq(log) + 1);
-            var accessor = Accessor(log);
-            var nodeSet = _state.Nodes.ToHashSet();
-            foreach (var op in _deferredTailOffloadOps)
-            {
-                if (op.ShadowedSeqs is null)
-                    continue;
-                foreach (var seq in op.ShadowedSeqs)
-                    nodeSet.Add(seq);
-            }
-            var changed = false;
-            for (var seq = _offloadSyncCursor; seq < limit; seq++)
+            var (events, scannedThrough, hitGap) = ReadPrefixOffloadEvents(_offloadSyncCursor, limit, Accessor(log));
+            ApplyPrefixOffloadEventsLocked(events, scannedThrough, hitGap, limit);
+        }
+
+        private static (List<SessionEvent> Events, long ScannedThrough, bool HitGap) ReadPrefixOffloadEvents(
+            long fromSeq,
+            long limit,
+            Func<long, SessionEvent?> accessor)
+        {
+            var events = new List<SessionEvent>();
+            var scannedThrough = fromSeq;
+            for (var seq = fromSeq; seq < limit; seq++)
             {
                 SessionEvent? sessionEvent;
                 try
@@ -925,25 +987,32 @@ public static class Surface
                 }
                 catch (SessionEventUnavailableException)
                 {
-                    _offloadSyncCursor = seq;
-                    if (changed)
-                    {
-                        _state.ReplaceGeneration += 1;
-                        PublishOffloadedSnapshotLocked();
-                    }
-                    return;
+                    return (events, scannedThrough, true);
                 }
                 if (sessionEvent is null)
-                {
-                    _offloadSyncCursor = seq;
-                    if (changed)
-                    {
-                        _state.ReplaceGeneration += 1;
-                        PublishOffloadedSnapshotLocked();
-                    }
-                    return;
-                }
-                if (sessionEvent.Type == SessionEventTypes.ImageOffload && sessionEvent.Data is ImageOffloadPayload offload)
+                    return (events, scannedThrough, true);
+                if (sessionEvent.Type is SessionEventTypes.ImageOffload or SessionEventTypes.SessionRevert)
+                    events.Add(sessionEvent);
+                scannedThrough = seq + 1;
+            }
+            return (events, scannedThrough, false);
+        }
+
+        private bool ApplyPrefixOffloadEventsLocked(
+            IReadOnlyList<SessionEvent> events,
+            long scannedThrough,
+            bool hitGap,
+            long limit)
+        {
+            var nodeSet = _state.Nodes.ToHashSet();
+            var changed = false;
+            foreach (var sessionEvent in events)
+            {
+                if (sessionEvent.Seq < _offloadSyncCursor)
+                    continue;
+                if (sessionEvent.Type == SessionEventTypes.ImageOffload
+                    && sessionEvent.Data is ImageOffloadPayload offload
+                    && !IsRevertedByTailLocked(sessionEvent.Seq))
                 {
                     foreach (var target in offload.Targets)
                     {
@@ -962,59 +1031,45 @@ public static class Surface
                     if (RemoveRevertedOffloads(_state, revert.TargetSeq, sessionEvent.Seq))
                         changed = true;
                 }
-                _offloadSyncCursor = seq + 1;
             }
-            if (ReplayDeferredTailOffloadOpsLocked())
-                changed = true;
+            if (scannedThrough > _offloadSyncCursor)
+                _offloadSyncCursor = scannedThrough;
+            Volatile.Write(ref _deferOffloadSync, false);
+            if (hitGap)
+            {
+                RecordOffloadGapFailureLocked();
+                if (changed)
+                    _state.ReplaceGeneration += 1;
+                PublishOffloadedSnapshotLocked();
+                return false;
+            }
+            _offloadSyncCursor = limit;
+            _offloadGapFailCount = 0;
+            Volatile.Write(ref _offloadGapRetryAfterMs, 0);
+            _tailRevertedOffloadRanges.Clear();
             if (changed)
                 _state.ReplaceGeneration += 1;
             PublishOffloadedSnapshotLocked();
             Volatile.Write(ref _offloadSynced, true);
+            return true;
         }
 
-        private bool ReplayDeferredTailOffloadOpsLocked()
+        private bool IsRevertedByTailLocked(long sourceSeq)
         {
-            if (_deferredTailOffloadOps.Count == 0)
-                return false;
-            var changed = false;
-            foreach (var (kind, sessionEvent, shadowedSeqs) in _deferredTailOffloadOps)
+            foreach (var (fromInclusive, toExclusive) in _tailRevertedOffloadRanges)
             {
-                switch (kind)
-                {
-                    case DeferredOffloadOpKind.ImageOffload when sessionEvent.Data is ImageOffloadPayload offload:
-                        foreach (var target in offload.Targets)
-                        {
-                            var sanitized = SanitizeFoldOffloadIndexes(target.ImageIndexes);
-                            if (sanitized.Count > 0)
-                            {
-                                RecordOffloadedIndexes(_state, target.Seq, sessionEvent.Seq, sanitized);
-                                changed = true;
-                            }
-                        }
-                        break;
-                    case DeferredOffloadOpKind.ReplaceShadow when shadowedSeqs is not null:
-                        foreach (var seq in shadowedSeqs)
-                        {
-                            if (_state.OffloadedImages.Remove(seq))
-                                changed = true;
-                        }
-                        break;
-                    case DeferredOffloadOpKind.Revert when sessionEvent.Data is SessionRevertPayload revert:
-                        if (shadowedSeqs is not null)
-                        {
-                            foreach (var seq in shadowedSeqs)
-                            {
-                                if (_state.OffloadedImages.Remove(seq))
-                                    changed = true;
-                            }
-                        }
-                        if (RemoveRevertedOffloads(_state, revert.TargetSeq, sessionEvent.Seq))
-                            changed = true;
-                        break;
-                }
+                if (sourceSeq >= fromInclusive && sourceSeq < toExclusive)
+                    return true;
             }
-            _deferredTailOffloadOps.Clear();
-            return changed;
+            return false;
+        }
+
+        private void RecordOffloadGapFailureLocked()
+        {
+            _offloadGapFailCount += 1;
+            var shift = Math.Min(6, _offloadGapFailCount - 1);
+            var delayMs = Math.Min(MaxGapRetryDelayMs, BaseGapRetryDelayMs << shift);
+            Volatile.Write(ref _offloadGapRetryAfterMs, NowMs + delayMs);
         }
 
         /**
@@ -1053,13 +1108,17 @@ public static class Surface
                 Volatile.Write(ref _offloadedSnapshot, null);
                 Volatile.Write(ref _unverifiedAdoptedOffloads, null);
                 _offloadSyncCursor = 0;
+                _offloadSyncEpoch += 1;
+                _offloadGapFailCount = 0;
+                Volatile.Write(ref _offloadGapRetryAfterMs, 0);
+                Volatile.Write(ref _deferOffloadSync, false);
                 Volatile.Write(ref _offloadSynced, false);
                 _state.Nodes.Clear();
                 _state.ReplaceGeneration = 0;
                 _state.OffloadedImages.Clear();
                 _state.Damage.Clear();
                 _replacements.Clear();
-                _deferredTailOffloadOps.Clear();
+                _tailRevertedOffloadRanges.Clear();
                 _pendingPlan = null;
                 for (var seq = from; seq < to; seq += 1)
                 {
@@ -1082,51 +1141,39 @@ public static class Surface
             var tailSeq = TailSeq(log);
             var eventAt = Accessor(log);
             var offloadSynced = Volatile.Read(ref _offloadSynced);
+            var offloadsDirty = false;
             for (var seq = _lastProcessedSeq + 1; seq <= tailSeq; seq++)
             {
                 // 缺页的那一条折不出来, 但序号照旧往前走: 否则每次都从它重试, 尾窗永远折不到。
                 if (eventAt(seq) is { } sessionEvent)
                 {
                     var pending = _pendingPlan;
-                    if (!offloadSynced && sessionEvent.Type == SessionEventTypes.ImageOffload)
+                    var plan = pending is { } cached && ReferenceEquals(cached.Event, sessionEvent) && cached.ExpectedSeq == seq
+                        ? cached.Plan
+                        : PlanSurfaceEvent(_state, sessionEvent, seq, eventAt);
+                    var prevGen = _state.ReplaceGeneration;
+                    var replacement = ApplyPlan(_state, plan);
+                    if (replacement is not null)
+                        _replacements.Add(replacement);
+                    if (!offloadSynced
+                        && sessionEvent.Type == SessionEventTypes.SessionRevert
+                        && sessionEvent.Data is SessionRevertPayload revertPayload)
                     {
-                        _ = pending is { } p && ReferenceEquals(p.Event, sessionEvent) && p.ExpectedSeq == seq
-                            ? p.Plan
-                            : PlanSurfaceEvent(_state, sessionEvent, seq, eventAt);
-                        _deferredTailOffloadOps.Add((DeferredOffloadOpKind.ImageOffload, sessionEvent, null));
+                        _tailRevertedOffloadRanges.Add((revertPayload.TargetSeq, sessionEvent.Seq));
                     }
-                    else if (!offloadSynced && sessionEvent.Type == SessionEventTypes.SessionRevert && sessionEvent.Data is SessionRevertPayload revertPayload)
+                    if (replacement is not null
+                        || _state.ReplaceGeneration != prevGen
+                        || sessionEvent.Type is SessionEventTypes.ImageOffload or SessionEventTypes.SessionRevert)
                     {
-                        var nodePlan = PlanRevert(_state, sessionEvent, revertPayload, sessionEvent.SurfaceOp, allowEmptyOffloadRevert: true);
-                        var shadowed = nodePlan is Plan.Revert rev ? rev.ShadowedSeqs : [];
-                        if (nodePlan is Plan.Revert { StartIdx: >= 0 } revNodes)
-                        {
-                            _state.Nodes.RemoveRange(revNodes.StartIdx, revNodes.EndIdx - revNodes.StartIdx + 1);
-                            _state.ReplaceGeneration += 1;
-                            _replacements.Add(new SurfaceFoldReplacement(revNodes.Seq, revNodes.Start, revNodes.End, revNodes.ShadowedSeqs));
-                        }
-                        _deferredTailOffloadOps.Add((DeferredOffloadOpKind.Revert, sessionEvent, shadowed));
-                    }
-                    else
-                    {
-                        var plan = pending is { } cached && ReferenceEquals(cached.Event, sessionEvent) && cached.ExpectedSeq == seq
-                            ? cached.Plan
-                            : PlanSurfaceEvent(_state, sessionEvent, seq, eventAt);
-                        var replacement = ApplyPlan(_state, plan);
-                        if (replacement is not null)
-                        {
-                            _replacements.Add(replacement);
-                            if (!offloadSynced && plan is Plan.Replace replacePlan && replacePlan.ShadowedSeqs.Count > 0)
-                                _deferredTailOffloadOps.Add((DeferredOffloadOpKind.ReplaceShadow, sessionEvent, replacePlan.ShadowedSeqs));
-                        }
-                        if (replacement is not null || (offloadSynced && sessionEvent.Type is SessionEventTypes.ImageOffload or SessionEventTypes.SessionRevert))
-                            PublishOffloadedSnapshotLocked();
+                        offloadsDirty = true;
                     }
                     if (pending is not null && pending.Value.ExpectedSeq <= seq)
                         _pendingPlan = null;
                 }
                 Volatile.Write(ref _lastProcessedSeq, seq);
             }
+            if (offloadsDirty)
+                PublishOffloadedSnapshotLocked();
         }
     }
 }

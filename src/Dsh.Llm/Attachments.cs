@@ -8,7 +8,9 @@ public interface IAttachmentStore
     /** 任意二进制按内容寻址落盘(不做图片校验), 返回 id 与本地文件路径。 */
     StoredAttachment PutBytes(byte[] bytes);
 
-    bool Exists(string attachmentId) => TryResolveReadPath(attachmentId) is { Length: > 0 } path && File.Exists(path);
+    bool Exists(string attachmentId) => TryResolveReadPath(attachmentId) is { Length: > 0 } path
+        ? File.Exists(path)
+        : TryRead(attachmentId, out _);
 
     bool TryRead(string attachmentId, out byte[] bytes);
 

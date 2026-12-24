@@ -26,7 +26,8 @@ public static class SessionRestore
             // 检查点里的表面折叠结果直接用: 这条路径因此不必再折前缀(那是 5–21s 的量级)。
             var windowed = Session.FromWindow(id,
                 paged with { Resident = resident, TotalEvents = paged.TotalEvents + closers.Count },
-                handle.Header, handle.InheritedEventCount, adopted);
+                handle.Header, handle.InheritedEventCount, adopted,
+                deferOffloadSync: !adopted.OffloadTracked);
             // 旧检查点里没有请求头/请求上下文(那时还不进快照): 从日志尾部往前找最近的那两条补上,
             // 而不是"缺这两项就整份恢复"—— 那会把 2 秒的冷启动变成 5 秒, 换来一个后台就能补的字段。
             if (adopted.RequestHeader is null || adopted.RequestContext is null || !adopted.OffloadTracked)
@@ -82,14 +83,16 @@ public static class SessionRestore
         const int page = 4096;
         const int maxPages = 16;
         await Task.Yield();
+        var syncedOffloads = offloadTracked;
         if (!offloadTracked)
         {
             try
             {
-                session.SurfaceManager.OffloadedIndexesFor(0);
+                syncedOffloads = session.SurfaceManager.SyncPrefixOffloads();
             }
             catch (Exception error) when (error is IOException or FormatException or InvalidOperationException or SessionEventUnavailableException)
             {
+                syncedOffloads = false;
             }
         }
         ISessionHandle handle;
@@ -102,10 +105,17 @@ public static class SessionRestore
             return;
         }
         using var _ = handle;
+        var durableCount = Math.Max(handle.Count, persistence.StoredEventCount(id));
+        if (session.RequestHeader() is not null && session.RequestContext() is not null)
+        {
+            if (!offloadTracked && syncedOffloads)
+                SaveCheckpointAfterFullRestore(persistence, id, session, durableCount);
+            return;
+        }
         EpochHeader? header = null;
         RequestContextPayload? context = null;
         var from = handle.Count;
-        for (var read = 0; read < maxPages && from > 0; read += 1)
+        for (var read = 0; read < maxPages && from > 0 && (header is null || context is null); read += 1)
         {
             var start = Math.Max(0, from - page);
             IReadOnlyList<SessionEvent> slice;
@@ -115,6 +125,8 @@ public static class SessionRestore
             }
             catch (Exception error) when (error is IOException or FormatException or InvalidOperationException)
             {
+                if (!offloadTracked && syncedOffloads)
+                    SaveCheckpointAfterFullRestore(persistence, id, session, durableCount);
                 return;
             }
             for (var index = slice.Count - 1; index >= 0; index -= 1)
@@ -129,14 +141,13 @@ public static class SessionRestore
                         break;
                 }
                 if (header is not null && context is not null)
-                {
-                    session.AdoptFoldMeta(header, context);
-                    return;
-                }
+                    break;
             }
             from = start;
         }
         session.AdoptFoldMeta(header, context);
+        if (!offloadTracked && syncedOffloads)
+            SaveCheckpointAfterFullRestore(persistence, id, session, durableCount);
     }
 }
 
