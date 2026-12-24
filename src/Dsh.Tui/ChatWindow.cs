@@ -39,8 +39,9 @@ public sealed partial class ChatWindow : IDisposable
     private readonly List<SubagentNode> _agentItems = [];
     private readonly MentionPluginCache _pluginCache = new();
     private IReadOnlyList<MentionSessionInfo>? _sessionInfos;
-    private int _pluginInfosRefreshing;
-    private int _pluginInfosInvalidated;
+    private bool _pluginInfosRefreshing;
+    private bool _pluginInfosInvalidated;
+    private bool _disposed;
     private IReadOnlyList<string> _skillCandidates = [];
     private readonly Dictionary<string, IdeHistoryMoment> _ideTimelineMoments = new(StringComparer.Ordinal);
     private (SessionId Session, string Target, IReadOnlyList<IdeRestorePreview> Previews)? _ideRestorePreview;
@@ -51,6 +52,7 @@ public sealed partial class ChatWindow : IDisposable
     /** Cancelled by Dispose: background work started by this window must not outlive it. */
     private readonly CancellationTokenSource _lifetime = new();
     private Task _providerCatalogRefresh = Task.CompletedTask;
+    private Task _pluginInfosRefresh = Task.CompletedTask;
     private IReadOnlyList<string>? _mcpPanelLines;
     private IReadOnlyList<RemoteTerminal> _remoteTerminals = [];
     private PaneNode _paneTree = new PaneLeaf(0);
@@ -1035,10 +1037,17 @@ public sealed partial class ChatWindow : IDisposable
 
     public void Dispose()
     {
-        // The catalog refresh writes models-dev.json into the home: let it observe the cancellation and finish before the home may be removed.
-        // CI (Windows): a test deleted the home while the refresh still held models-dev.json.<guid>.tmp open.
+        Task pluginInfosRefresh;
+        lock (_gate)
+        {
+            _disposed = true;
+            pluginInfosRefresh = _pluginInfosRefresh;
+        }
+        // The catalog refresh writes models-dev.json and plugin prefetch may read settings.yaml: let both observe cancellation before home cleanup.
+        // CI (Windows): a test deleted the home while background refresh still held files open.
         _lifetime.Cancel();
         _providerCatalogRefresh.GetAwaiter().GetResult();
+        pluginInfosRefresh.GetAwaiter().GetResult();
         _activityTicker?.Dispose();
 
         _editorTerminalRegistration?.Dispose();
@@ -1057,7 +1066,11 @@ public sealed partial class ChatWindow : IDisposable
     internal void QueueAction(Action action)
     {
         lock (_gate)
+        {
+            if (_disposed)
+                return;
             _pendingActions.Enqueue(action);
+        }
         WakeHook?.Invoke();
     }
 
@@ -1242,63 +1255,99 @@ public sealed partial class ChatWindow : IDisposable
     internal void InvalidatePluginInfos()
     {
         _pluginCache.Invalidate();
-        if (_ctx.Get<HarnessPluginManager>("pluginManager", false) is null)
+        if (_ctx.Get<HarnessPluginManager>("pluginManager", false) is not null)
+            return;
+        lock (_gate)
         {
-            Interlocked.Exchange(ref _pluginInfosInvalidated, 1);
-            TriggerPluginInfosRefresh();
+            _pluginInfosInvalidated = true;
+            StartPluginInfosRefreshLocked();
         }
     }
 
     private void TriggerPluginInfosRefresh()
     {
-        if (_lifetime.IsCancellationRequested || Interlocked.CompareExchange(ref _pluginInfosRefreshing, 1, 0) != 0)
+        lock (_gate)
+            StartPluginInfosRefreshLocked();
+    }
+
+    private void StartPluginInfosRefreshLocked()
+    {
+        if (_disposed || _lifetime.IsCancellationRequested || _pluginInfosRefreshing)
             return;
-        _ = RefreshPluginInfosAsync();
+        _pluginInfosRefreshing = true;
+        _pluginInfosInvalidated = false;
+        _pluginInfosRefresh = RefreshPluginInfosAsync();
     }
 
     private async Task RefreshPluginInfosAsync()
     {
         try
         {
-            var epochBefore = _pluginCache.Read(enforceTtl: false).Epoch;
-            Interlocked.Exchange(ref _pluginInfosInvalidated, 0);
-            var loaded = await Task.Run(() => LoadPluginInfosAsync(_lifetime.Token), _lifetime.Token).ConfigureAwait(false);
-            var invalidated = Volatile.Read(ref _pluginInfosInvalidated) != 0;
-            QueueAction(() =>
+            while (!_lifetime.IsCancellationRequested)
             {
-                if (!invalidated)
-                    _pluginCache.Store(loaded, epoch: epochBefore);
-                RefreshMentionMenusIfActive();
-                Invalidate();
-            });
-        }
-        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
-        {
-        }
-        catch (Exception error)
-        {
-            _ctx.LoggerFor("tui").Warn($"failed to list plugins: {error.Message}");
-            QueueAction(() =>
-            {
-                _pluginCache.Store(_pluginCache.CachedItems ?? []);
-                Invalidate();
-            });
+                var epochBefore = _pluginCache.Read(enforceTtl: false).Epoch;
+                lock (_gate)
+                    _pluginInfosInvalidated = false;
+                try
+                {
+                    var loaded = await Task.Run(() => LoadPluginInfosAsync(_lifetime.Token), _lifetime.Token).ConfigureAwait(false);
+                    bool invalidated;
+                    lock (_gate)
+                        invalidated = _disposed || _lifetime.IsCancellationRequested || _pluginInfosInvalidated;
+                    if (!_lifetime.IsCancellationRequested)
+                    {
+                        QueueAction(() =>
+                        {
+                            if (_disposed || _lifetime.IsCancellationRequested)
+                                return;
+                            if (!invalidated)
+                                _pluginCache.Store(loaded, epoch: epochBefore);
+                            RefreshMentionMenusIfActive();
+                            Invalidate();
+                        });
+                    }
+                }
+                catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception error)
+                {
+                    _ctx.LoggerFor("tui").Warn($"failed to list plugins: {error.Message}");
+                    if (!_lifetime.IsCancellationRequested)
+                    {
+                        QueueAction(() =>
+                        {
+                            if (_disposed || _lifetime.IsCancellationRequested)
+                                return;
+                            _pluginCache.Store(_pluginCache.CachedItems ?? []);
+                            Invalidate();
+                        });
+                    }
+                }
+                lock (_gate)
+                {
+                    if (_disposed || _lifetime.IsCancellationRequested || !_pluginInfosInvalidated)
+                        break;
+                }
+            }
         }
         finally
         {
-            Interlocked.Exchange(ref _pluginInfosRefreshing, 0);
-            if (!_lifetime.IsCancellationRequested && Interlocked.Exchange(ref _pluginInfosInvalidated, 0) != 0)
-                TriggerPluginInfosRefresh();
+            lock (_gate)
+                _pluginInfosRefreshing = false;
         }
     }
 
     private async Task<IReadOnlyList<MentionPluginInfo>> LoadPluginInfosAsync(CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (_ctx.GetProp(Dsh.Workspace.WorkspaceHostProp.Name) is Dsh.Workspace.IWorkspaceHost host)
         {
             var remote = await host.Plugins.ListPluginsAsync(cancellationToken).ConfigureAwait(false);
             return [.. remote.Select(MentionPluginInfo.FromRemote)];
         }
+        cancellationToken.ThrowIfCancellationRequested();
         if (File.Exists(_home.SettingsFile))
             return MentionPluginInfo.FromSettings(HarnessSettings.Load(_home).Plugins);
         return [];

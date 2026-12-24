@@ -10,13 +10,11 @@ namespace Dsh.Agent;
 /** Resolves referenced plugins on each agent pre-step hook into an untrusted recall block without leaking plugin secrets. */
 public sealed class ReferencedPluginsProjection : IDisposable
 {
-    private const int MaxCachedMessages = 256;
     private readonly Context _ctx;
     private readonly Logger _logger;
     private readonly Func<bool> _unsubscribe;
     private readonly Lock _cacheGate = new();
     private readonly Dictionary<string, InstalledPluginMetadata?> _metadataCache = new(StringComparer.Ordinal);
-    private readonly Dictionary<MessageId, (IReadOnlyList<ContentBlock> Content, int Count, IReadOnlyList<string> Refs)> _messageCache = [];
     private HarnessPluginManager? _cachedManager;
     private long _cachedVersion = -1;
     private PluginMentionLookup? _cachedLookup;
@@ -57,55 +55,48 @@ public sealed class ReferencedPluginsProjection : IDisposable
 
     private IReadOnlyList<ReferencedPluginEntry> ResolveEntries(IReadOnlyList<UserMessage> messages, HarnessPluginManager manager)
     {
-        if (!messages.Any(m => m.Source is UserMessageSource && m.Content.Any(b => b is TextBlock t && t.Text.Contains('@'))))
-            return [];
-
         var version = manager.StateVersion;
-        PluginMentionLookup? lookup;
-        var cachedRefs = new Dictionary<MessageId, IReadOnlyList<string>>();
-        var missingMessages = new List<UserMessage>();
-        lock (_cacheGate)
-        {
-            if (!ReferenceEquals(_cachedManager, manager) || _cachedVersion != version)
-            {
-                _cachedManager = manager;
-                _cachedVersion = version;
-                _cachedLookup = null;
-                _metadataCache.Clear();
-                _messageCache.Clear();
-            }
-            lookup = _cachedLookup;
-            foreach (var message in messages)
-            {
-                if (message.Source is not UserMessageSource || !message.Content.Any(b => b is TextBlock t && t.Text.Contains('@')))
-                    continue;
-                if (_messageCache.TryGetValue(message.Id, out var hit) && ReferenceEquals(hit.Content, message.Content) && hit.Count == message.Content.Count)
-                    cachedRefs[message.Id] = hit.Refs;
-                else
-                    missingMessages.Add(message);
-            }
-        }
+        PluginMentionLookup? lookup = null;
+        var lookupChecked = false;
+        List<string>? ordered = null;
+        HashSet<string>? seen = null;
 
-        if (lookup is null && missingMessages.Count > 0)
-            lookup = PluginMentionCodec.CreateLookup(manager.PackageNames);
-
-        var parsedNew = new List<(UserMessage Msg, IReadOnlyList<string> Refs)>(missingMessages.Count);
-        foreach (var message in missingMessages)
-        {
-            var text = message.Content is [TextBlock single]
-                ? single.Text
-                : string.Join('\n', message.Content.OfType<TextBlock>().Select(b => b.Text));
-            var refs = PluginMentionCodec.ParseReferences(text, lookup, PluginMentionCodec.MaxReferencedPlugins);
-            cachedRefs[message.Id] = refs;
-            parsedNew.Add((message, refs));
-        }
-
-        var ordered = new List<string>(PluginMentionCodec.MaxReferencedPlugins);
-        var seen = new HashSet<string>(lookup is null ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         foreach (var message in messages)
         {
-            if (!cachedRefs.TryGetValue(message.Id, out var refs))
+            if (message.Source is not UserMessageSource)
                 continue;
+            var text = ExtractMentionText(message.Content);
+            if (text is null)
+                continue;
+            if (!lookupChecked)
+            {
+                lookupChecked = true;
+                lock (_cacheGate)
+                {
+                    if (!ReferenceEquals(_cachedManager, manager) || _cachedVersion != version)
+                    {
+                        _cachedManager = manager;
+                        _cachedVersion = version;
+                        _cachedLookup = null;
+                        _metadataCache.Clear();
+                    }
+                    lookup = _cachedLookup;
+                }
+                if (lookup is null)
+                {
+                    lookup = PluginMentionCodec.CreateLookup(manager.PackageNames);
+                    lock (_cacheGate)
+                    {
+                        if (ReferenceEquals(_cachedManager, manager) && _cachedVersion == version)
+                            _cachedLookup ??= lookup;
+                    }
+                }
+            }
+            var refs = PluginMentionCodec.ParseReferences(text, lookup);
+            if (refs.Count == 0)
+                continue;
+            ordered ??= new List<string>(PluginMentionCodec.MaxReferencedPlugins);
+            seen ??= new HashSet<string>(lookup is null ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
             foreach (var pkg in refs)
             {
                 if (ordered.Count >= PluginMentionCodec.MaxReferencedPlugins)
@@ -116,7 +107,7 @@ public sealed class ReferencedPluginsProjection : IDisposable
             if (ordered.Count >= PluginMentionCodec.MaxReferencedPlugins)
                 break;
         }
-        if (ordered.Count == 0 && parsedNew.Count == 0)
+        if (ordered is null || ordered.Count == 0)
             return [];
 
         var resolvedMeta = new Dictionary<string, InstalledPluginMetadata?>(ordered.Count, StringComparer.Ordinal);
@@ -124,11 +115,6 @@ public sealed class ReferencedPluginsProjection : IDisposable
         {
             if (ReferenceEquals(_cachedManager, manager) && _cachedVersion == version)
             {
-                _cachedLookup ??= lookup;
-                if (_messageCache.Count > MaxCachedMessages)
-                    _messageCache.Clear();
-                foreach (var (msg, refs) in parsedNew)
-                    _messageCache[msg.Id] = (msg.Content, msg.Content.Count, refs);
                 foreach (var pkg in ordered)
                 {
                     if (_metadataCache.TryGetValue(pkg, out var meta))
@@ -136,8 +122,6 @@ public sealed class ReferencedPluginsProjection : IDisposable
                 }
             }
         }
-        if (ordered.Count == 0)
-            return [];
 
         var newMeta = new List<(string Package, InstalledPluginMetadata? Meta)>();
         foreach (var pkg in ordered)
@@ -165,10 +149,26 @@ public sealed class ReferencedPluginsProjection : IDisposable
         {
             var pkg = ordered[i];
             entries[i] = resolvedMeta[pkg] is { } meta
-                ? new(meta.Package, true, meta.Enabled, meta.Status, meta.Form, meta.Entry, meta.ArtifactPath, meta.InstallDirectory, meta.ManifestPath)
+                ? new(meta.Package, meta.Installed, meta.Enabled, meta.Status, meta.Form, meta.Entry, meta.ArtifactPath, meta.InstallDirectory, meta.ManifestPath)
                 : new(pkg, false, false, "not-installed", null, null, null, null, null);
         }
         return entries;
+    }
+
+    private static string? ExtractMentionText(IReadOnlyList<ContentBlock> blocks)
+    {
+        if (blocks is [TextBlock single])
+            return single.Text.Contains('@') ? single.Text : null;
+        var hasAt = false;
+        foreach (var block in blocks)
+        {
+            if (block is TextBlock t && t.Text.Contains('@'))
+            {
+                hasAt = true;
+                break;
+            }
+        }
+        return hasAt ? string.Join('\n', blocks.OfType<TextBlock>().Select(b => b.Text)) : null;
     }
 
     private static string RenderReminder(string json)

@@ -2,6 +2,8 @@ using System.Text.Json;
 using Dsh.Agent;
 using Dsh.Boot;
 using Dsh.Core;
+using Dsh.Fleet;
+using Dsh.Gui.Services;
 using Dsh.Gui.ViewModels;
 using Dsh.Host;
 using Dsh.Interaction;
@@ -35,9 +37,9 @@ public sealed class PluginMentionTests
         var text = string.Join(' ',
         [
             $"@[Agent Core]({PluginMentionCodec.SchemePrefix}{AgentPackage})", "@deepseek-ai/dsh-tool-todo.",
-            PluginMentionCodec.FormatMention(AgentPackage), "@DEEPSEEK-AI/DSH-TOOL-TODO", "@notes.md",
+            Mention(AgentPackage), "@DEEPSEEK-AI/DSH-TOOL-TODO", "@notes.md",
             "@deepseek-ai/dsh-core", "@deepseek-ai/dsh-shell", "@deepseek-ai/dsh-skills", "@deepseek-ai/dsh-ide",
-            "@deepseek-ai/dsh-pty", "@deepseek-ai/dsh-toon", PluginMentionCodec.FormatMention("@acme/not-installed"),
+            "@deepseek-ai/dsh-pty", "@deepseek-ai/dsh-toon", Mention("@acme/not-installed"),
             "@deepseek-ai/dsh-checkpoints", "@deepseek-ai/dsh-memory",
         ]);
         var parsed = PluginMentionCodec.ParseReferences(text, known);
@@ -63,11 +65,11 @@ public sealed class PluginMentionTests
                 new(TodoPackage, "active [compiled-in]", Enabled: true),
             ];
             var candidates = MentionResolver.ResolveCandidateItems("", dir, [], plugins);
-            Assert.Equal(["@acme/weather", TodoPackage, "@acme/disabled-plugin", "alpha.txt"], [.. candidates.Select(c => c.Value)]);
+            Assert.Equal(["@acme/weather", TodoPackage, "@acme/disabled-plugin", "@alpha.txt"], [.. candidates.Select(c => c.Label)]);
             Assert.Equal(("@acme/weather", "[@acme/weather](dsh-plugin:@acme/weather)"), (candidates[0].Label, candidates[0].InsertText));
             Assert.Contains("enabled", candidates[0].Description);
             Assert.Contains("disabled", candidates[2].Description);
-            Assert.Equal("@acme/weather", Assert.Single(MentionResolver.ResolveCandidateItems("@weather", dir, [], plugins)).Value);
+            Assert.Equal("[@acme/weather](dsh-plugin:@acme/weather)", Assert.Single(MentionResolver.ResolveCandidateItems("@weather", dir, [], plugins)).InsertText);
         }
         finally { TempTree.Delete(dir); }
     }
@@ -85,6 +87,15 @@ public sealed class PluginMentionTests
         Assert.False(MentionResolver.TryGetActiveToken(replaced, caret, out _, out _));
         Assert.False(MentionResolver.TryGetActiveToken(replaced.TrimEnd(), replaced.TrimEnd().Length, out _, out _));
         Assert.False(MentionResolver.TryGetActiveToken(replaced.TrimEnd(), 12, out _, out _));
+        var withPunctuation = $"{replaced.TrimEnd()}，";
+        Assert.False(MentionResolver.TryGetActiveToken(withPunctuation, withPunctuation.Length, out _, out _));
+        var withSuffix = $"{replaced.TrimEnd()}foo";
+        Assert.False(MentionResolver.TryGetActiveToken(withSuffix, withSuffix.Length, out _, out _));
+
+        var adjacentBare = $"{replaced.TrimEnd()}@";
+        Assert.True(MentionResolver.TryGetActiveToken(adjacentBare, adjacentBare.Length, out var adjStart, out var adjEnd));
+        Assert.Equal((replaced.TrimEnd().Length, adjacentBare.Length), (adjStart, adjEnd));
+        Assert.Equal("@[alpha](dsh-plugin:@acme/alpha)alpha", MentionResolver.ExpandMentions("@[alpha](dsh-plugin:@acme/alpha)alpha", [new("alpha", "alpha", null)]));
 
         var nextPrompt = $"{replaced}@";
         Assert.True(MentionResolver.TryGetActiveToken(nextPrompt, nextPrompt.Length, out var nextStart, out var nextEnd));
@@ -143,6 +154,7 @@ public sealed class PluginMentionTests
         await using var scope = await MentionTestScope.CreateAsync("agent-plugin-mention", ct);
         Assert.Contains("removed", await scope.Manager.RemoveAsync("test/local"));
         var pluginPath = Path.Combine(AppContext.BaseDirectory, "Dsh.ManagedPluginSample.dll");
+        Assert.Contains("removed", await scope.Manager.RemoveAsync("test/local"));
         Assert.Contains("activated", await scope.Manager.AddAsync(pluginPath, cancellationToken: ct));
         await scope.Manager.DisableAsync(TodoPackage);
         await HarnessSettings.UpdatePluginAsync(scope.Home, "test/local", existing => (existing ?? new PluginSetting()) with
@@ -155,7 +167,7 @@ public sealed class PluginMentionTests
         var agent = await scope.CreateAgentAsync(ct);
         using var _ = new DelegateDisposable(agent.Ctx.OnWaterfall<AgentRequestNotification>((_, next) => { agent.Cancel(new AgentCancelCause.User()); return next(); }));
 
-        agent.Followup(MessageFactory.CreateUserText($"Inspect {PluginMentionCodec.FormatMention("test/local")} and {TodoPackage}"));
+        agent.Followup(MessageFactory.CreateUserText($"Inspect {Mention("test/local")} and {TodoPackage}"));
         await agent.WhenIdle();
 
         var recallText = Assert.Single(ReadRecallTexts(agent.Session));
@@ -178,14 +190,14 @@ public sealed class PluginMentionTests
         await agent.WhenIdle();
         Assert.Single(ReadRecallTexts(agent.Session));
 
-        agent.Followup(MessageFactory.CreateUserText(string.Join(' ', scope.Manager.PackageNames.Take(10).Select(PluginMentionCodec.FormatMention))));
+        agent.Followup(MessageFactory.CreateUserText(string.Join(' ', scope.Manager.PackageNames.Take(10).Select(Mention))));
         await agent.WhenIdle();
         using var cappedDoc = ParseReferencedPluginsJson(ReadRecallTexts(agent.Session).Last());
         Assert.Equal(PluginMentionCodec.MaxReferencedPlugins, cappedDoc.RootElement.GetArrayLength());
     }
 
     [Fact]
-    public async Task AgentPreStep_ReferencedPlugins_HandlesCaseCollidingPackages_AndCachesUnchangedSteps()
+    public async Task AgentPreStep_ReferencedPlugins_HandlesCaseCollidingPackages_AndInvalidatesOnStateChange()
     {
         var ct = TestContext.Current.CancellationToken;
         const string yaml = "logging:\n  file: false\nplugins:\n  \"@acme/Foo\": true\n  \"@acme/foo\": false\n";
@@ -194,16 +206,55 @@ public sealed class PluginMentionTests
 
         var emailMessage = MessageFactory.CreateUserText("contact admin@example.com for details");
         Assert.DoesNotContain((await RunPreStepAsync(agent, [emailMessage], ct)).Messages, m => m.Source is PluginMessageSource { Plugin: AgentPackage, Form: ContextForms.Recall });
-        Assert.DoesNotContain((await RunPreStepAsync(agent, [emailMessage], ct)).Messages, m => m.Source is PluginMessageSource { Plugin: AgentPackage, Form: ContextForms.Recall });
 
         var collidingPrompt = MessageFactory.CreateUserText("check @acme/foo");
-        AssertSingleRecall(await RunPreStepAsync(agent, [emailMessage, collidingPrompt], ct), "@acme/foo", expectedEnabled: false);
+        AssertSingleRecall(await RunPreStepAsync(agent, [emailMessage, collidingPrompt], ct), "@acme/foo", expectedInstalled: false, expectedEnabled: false);
 
         var updatedPrompt = collidingPrompt with { Content = [new TextBlock("check @acme/Foo")] };
-        AssertSingleRecall(await RunPreStepAsync(agent, [updatedPrompt], ct), "@acme/Foo", expectedEnabled: true);
+        AssertSingleRecall(await RunPreStepAsync(agent, [updatedPrompt], ct), "@acme/Foo", expectedInstalled: false, expectedEnabled: true);
 
+        var versionBefore = scope.Manager.StateVersion;
         await scope.Manager.EnableAsync("@acme/foo");
-        AssertSingleRecall(await RunPreStepAsync(agent, [collidingPrompt], ct), "@acme/foo", expectedEnabled: true);
+        Assert.NotEqual(versionBefore, scope.Manager.StateVersion);
+        AssertSingleRecall(await RunPreStepAsync(agent, [collidingPrompt], ct), "@acme/foo", expectedInstalled: false, expectedEnabled: true);
+    }
+
+    [Fact]
+    public async Task AgentPreStep_ReferencedPlugins_MarksUninstalledNotInstalled_AndRedactsActivationFailures()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var scope = await MentionTestScope.CreateAsync("agent-mention-safety", ct);
+        var pluginPath = Path.Combine(AppContext.BaseDirectory, "Dsh.ManagedPluginSample.dll");
+        Assert.Contains("removed", await scope.Manager.RemoveAsync("test/local"));
+        Assert.Contains("activated", await scope.Manager.AddAsync(pluginPath, cancellationToken: ct));
+        Assert.Contains("removed", await scope.Manager.RemoveAsync("test/local"));
+        await scope.Manager.SynchronizeWithDiskAsync(ct, discoverArtifacts: false);
+
+        var uninstalledMeta = scope.Manager.TryGetPluginMetadata("test/local");
+        Assert.NotNull(uninstalledMeta);
+        Assert.False(uninstalledMeta.Installed);
+        Assert.Equal("not-installed", uninstalledMeta.Status);
+        Assert.Null(uninstalledMeta.ArtifactPath);
+
+        const string secretError = "FixtureActivationSecret=sk-secret-activation-999";
+        var failHost = new PluginHost();
+        const string failingPkg = "@acme/failing-plugin";
+        failHost.Catalog.Register(PluginDescriptor.For(failingPkg, PluginForm.CompiledIn), () => new ThrowingActivationPlugin(secretError));
+        var composition = await Composition.StartAsync(scope.App.Ctx, []);
+        using var failManager = new HarnessPluginManager(failHost, composition, scope.Home, new(), [], [], [], null, Path.Combine(scope.Home.Root, "plugins"), null);
+        Assert.Contains("failed to activate", await failManager.EnableAsync(failingPkg));
+        Assert.Contains(secretError, failManager.Describe(failingPkg), StringComparison.Ordinal);
+
+        var redactedMeta = failManager.TryGetPluginMetadata(failingPkg);
+        Assert.NotNull(redactedMeta);
+        Assert.True(redactedMeta.Installed);
+        Assert.Equal("failed [compiled-in]", redactedMeta.Status);
+        Assert.DoesNotContain(secretError, redactedMeta.Status, StringComparison.Ordinal);
+
+        var agent = await scope.CreateAgentAsync(ct);
+        var enter = await RunPreStepAsync(agent, [MessageFactory.CreateUserText("inspect @test/local")], ct);
+        var entry = AssertSingleRecall(enter, "test/local", expectedInstalled: false, expectedEnabled: false);
+        Assert.Equal("not-installed", entry.GetProperty("status").GetString());
     }
 
     [Fact]
@@ -326,7 +377,53 @@ public sealed class PluginMentionTests
         }
         Assert.Contains(TodoPackage, frame);
         Assert.Contains("disabled", frame);
+
+        // Disposing while remote plugin prefetch is still pending cancels and settles cleanly without leaking work after home cleanup.
+        var stalled = new TaskCompletionSource<IReadOnlyList<RemotePluginInfo>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stalledCtx = new Context();
+        stalledCtx.Provide(AgentRegistry.ServiceName, scope.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!);
+        stalledCtx.Provide(ISessionPersistence.ServiceName, scope.App.Ctx.Get<ISessionPersistence>(ISessionPersistence.ServiceName)!);
+        stalledCtx.SetOwn(WorkspaceHostProp.Name, new DelayedPluginsWorkspaceHost(stalled.Task));
+        var stalledChat = new ChatWindow(stalledCtx, await scope.CreateAgentAsync(ct), scope.Home);
+        Type(stalledChat, "@dsh");
+        stalledChat.Dispose();
     }
+
+    [Fact]
+    public async Task MainViewModel_RemoteMention_DoesNotFallbackToLocalPluginsOnRpcFailure() => await HeadlessGui.RunAsync(async () =>
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var localHost = await HarnessHostFixture.CreateAsync("rpm-local", ct);
+        await using var remoteHost = await HarnessHostFixture.CreateAsync("rpm-remote", ct, decorateBackend: inner => new FailingPluginsBackend(inner));
+        var project = Path.Combine(remoteHost.Environment.App.Home.Root, "remote-mention-project");
+        Directory.CreateDirectory(project);
+        File.WriteAllText(Path.Combine(project, "remote-only.txt"), "remote");
+        var registry = remoteHost.Environment.App.Ctx.Get<AgentRegistry>(AgentRegistry.ServiceName)!;
+        var sessionId = SessionId.Create($"session-{Guid.NewGuid():N}");
+        var handle = await registry.Create(new CreateAgentOptions(sessionId, project, new AgentOptions("test", "test-model")), ct);
+        await handle.Agent.WhenIdle();
+        await remoteHost.Environment.App.Ctx.Get<SessionStore>(SessionStore.ServiceName)!.Flush(handle.Agent.Session);
+
+        var options = FleetConnectionTests.TestOptions with { ClientName = "remote-plugin-mention-gui" };
+        await using var fleet = new FleetWorkspace(new FleetWorkspaceServices(
+            new MachineStore(localHost.Environment.App.Home), options,
+            () => new FleetClient([MachineSpec.Local(localHost.Root), MachineSpec.Local(remoteHost.Root, "remote")], options)));
+        var chat = await HostChatSession.OpenAsync(fleet, localHost.Environment.App.Home.Root, null, ct);
+        try
+        {
+            await chat.SwitchToAsync("remote", sessionId.Value, HostSessionKinds.Harness, ct);
+            await using var vm = new MainViewModel(localHost.Environment.App, chat);
+
+            vm.Composer.Input = "@";
+            vm.Composer.CaretIndex = vm.Composer.Input.Length;
+            await GuiTestEnvironment.WaitForAsync(vm.Suggestions, () => vm.Suggestions.Any(item => item.Label == "@remote-only.txt"));
+            Assert.DoesNotContain(vm.Suggestions, item => item.Label == TodoPackage || item.InsertText == PluginMentionCodec.FormatToken(TodoPackage));
+        }
+        finally
+        {
+            chat.Dispose();
+        }
+    });
 
     [Fact]
     public async Task MainViewModel_Submit_WithCanonicalPluginMention_InjectsRecallMetadata() => await HeadlessGui.RunAsync(async () =>
@@ -367,12 +464,16 @@ public sealed class PluginMentionTests
     private static async Task<PreStepDecision.Enter> RunPreStepAsync(AgentLoopAgent agent, List<UserMessage> messages, CancellationToken ct)
         => Assert.IsType<PreStepDecision.Enter>(await agent.Ctx.Waterfall(new AgentPreStepNotification(new PreStepPayload(agent, messages, 1, 1, ct)), () => ValueTask.FromResult<object?>(new PreStepDecision.Enter(messages))));
 
-    private static void AssertSingleRecall(PreStepDecision.Enter enter, string expectedPackage, bool expectedEnabled)
+    private static string Mention(string package) => $"@{PluginMentionCodec.FormatToken(package)}";
+
+    private static JsonElement AssertSingleRecall(PreStepDecision.Enter enter, string expectedPackage, bool expectedInstalled, bool expectedEnabled)
     {
         var recall = Assert.Single(enter.Messages, m => m.Source is PluginMessageSource { Plugin: AgentPackage, Form: ContextForms.Recall });
         using var doc = ParseReferencedPluginsJson(string.Concat(recall.Content.OfType<TextBlock>().Select(b => b.Text)));
-        var entry = Assert.Single(doc.RootElement.EnumerateArray());
-        Assert.Equal((expectedPackage, expectedEnabled), (entry.GetProperty("package").GetString(), entry.GetProperty("enabled").GetBoolean()));
+        var entry = Assert.Single(doc.RootElement.EnumerateArray()).Clone();
+        Assert.Equal((expectedPackage, expectedInstalled, expectedEnabled),
+            (entry.GetProperty("package").GetString(), entry.GetProperty("installed").GetBoolean(), entry.GetProperty("enabled").GetBoolean()));
+        return entry;
     }
 
     private static IReadOnlyList<string> ReadRecallTexts(Session session)
@@ -456,6 +557,12 @@ public sealed class PluginMentionTests
         public IDisposable Apply(Context ctx, object? config) => new DelegateDisposable(() => true);
     }
 
+    private sealed class ThrowingActivationPlugin(string secretMessage) : IDshPlugin
+    {
+        public string[] Inject => [];
+        public IDisposable Apply(Context ctx, object? config) => throw new InvalidOperationException(secretMessage);
+    }
+
     private sealed class FaultingNativePlugin : INativePlugin
     {
         public string Package => "@acme/native-fault";
@@ -466,6 +573,32 @@ public sealed class PluginMentionTests
         public void Deactivate() { }
         public void RecordFault(string reason) => State = NativePluginState.Faulted;
         public void Dispose() { }
+    }
+
+    private sealed class FailingPluginsBackend(IRemoteHostBackend inner) : IRemoteHostBackend, IRemotePluginsBackend
+    {
+        public HostPendingDecisions Pending => inner.Pending;
+        public HostSessionRegistry Sessions => inner.Sessions;
+        public IRemoteSessionBackend Session => inner.Session;
+        public Task<HostInfo> InfoAsync(CancellationToken cancellationToken) => inner.InfoAsync(cancellationToken);
+        public IRemoteAgentBackend? Agent => inner.Agent;
+        public IRemotePtyBackend? Pty => inner.Pty;
+        public HostFileSystem? Files => inner.Files;
+        public HostGitService? Git => inner.Git;
+        public HostNotificationCenter? Notifications => inner.Notifications;
+        public IRemoteSessionEditingBackend? SessionEditing => inner.SessionEditing;
+        public IRemotePluginsBackend? Plugins => this;
+        public IRepairBackend? Repair => inner.Repair;
+        public IRemoteNetworkBackend? Network => inner.Network;
+        public IRemoteEditorBackend? Editor => inner.Editor;
+        public IRemotePaneBackend? Panes => inner.Panes;
+        public IRemoteShareBackend? Share => inner.Share;
+        public IRemoteSoftwareBackend? Software => inner.Software;
+        public IRemoteMeshBackend? Mesh => inner.Mesh;
+        public Task<IReadOnlyList<RemotePluginInfo>> ListPluginsAsync(CancellationToken cancellationToken)
+            => throw new InvalidOperationException("plugins rpc offline");
+        public Task<string> SetPluginPermissionAsync(string package, string permission, bool allowed, CancellationToken cancellationToken)
+            => throw new InvalidOperationException("plugins rpc offline");
     }
 
     private sealed class DelegateDisposable(Func<bool> unregister) : IDisposable { public void Dispose() => unregister(); }

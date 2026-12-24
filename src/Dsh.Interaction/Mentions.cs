@@ -78,7 +78,6 @@ public sealed class MentionPluginCache
 }
 
 public sealed record MentionCandidate(
-    string Value,
     string Label,
     string Description,
     string InsertText);
@@ -100,9 +99,6 @@ public static partial class MentionResolver
         CancellationToken cancellationToken = default)
         => Task.Run(() => ResolveCandidateItems(token, cwd, sessions, plugins), cancellationToken);
 
-    public static IReadOnlyList<string> ResolveCandidates(string token, string cwd, IReadOnlyList<MentionSessionInfo> sessions)
-        => [.. ResolveCandidateItems(token, cwd, sessions).Select(candidate => candidate.Value)];
-
     public static IReadOnlyList<MentionCandidate> ResolveCandidateItems(
         string token,
         string cwd,
@@ -110,7 +106,7 @@ public static partial class MentionResolver
         IReadOnlyList<MentionPluginInfo>? plugins = null)
     {
         var fileItems = ResolveFileSystemCandidates(token, cwd)
-            .Select(path => new MentionCandidate(path, $"@{path}", "", path));
+            .Select(path => new MentionCandidate($"@{path}", "", path));
         var pluginItems = ResolvePluginCandidates(token, plugins);
         if (string.IsNullOrEmpty(token))
             return [.. pluginItems, .. fileItems];
@@ -118,7 +114,7 @@ public static partial class MentionResolver
             .Select(sessionId =>
             {
                 var description = sessions.FirstOrDefault(s => string.Equals(s.Id, sessionId, StringComparison.Ordinal))?.Title ?? "";
-                return new MentionCandidate(sessionId, $"@{sessionId}", description, sessionId);
+                return new MentionCandidate($"@{sessionId}", description, sessionId);
             });
         return [.. sessionItems, .. pluginItems, .. fileItems];
     }
@@ -147,7 +143,7 @@ public static partial class MentionResolver
         if (at > 0 && text[at - 1] == '@' && (at == 1 || char.IsWhiteSpace(text[at - 2])))
             at--;
         var canonical = PluginMentionCodec.CollectCanonicalSpans(text);
-        if (PluginMentionCodec.IsInsideCanonicalSpan(canonical, at, caret))
+        if (PluginMentionCodec.IsInsideCanonicalSpan(canonical, at))
             return false;
         var tokenEnd = tokenStart;
         while (tokenEnd < text.Length && !char.IsWhiteSpace(text[tokenEnd]) && text[tokenEnd] != '@')
@@ -174,7 +170,7 @@ public static partial class MentionResolver
         var canonical = PluginMentionCodec.CollectCanonicalSpans(text);
         return MentionPattern().Replace(text, match =>
         {
-            if (PluginMentionCodec.IsInsideCanonicalSpan(canonical, match.Index, match.Index + match.Length))
+            if (PluginMentionCodec.IsInsideCanonicalSpan(canonical, match.Index))
                 return match.Value;
             var session = FindSession(match.Groups[1].Value, sessions);
             return session is null ? match.Value : FormatSession(session);
@@ -234,19 +230,22 @@ public static partial class MentionResolver
         return builder.ToString().TrimEnd();
     }
 
-    public static IEnumerable<MentionCandidate> ResolvePluginCandidates(
+    public static IReadOnlyList<MentionCandidate> ResolvePluginCandidates(
         string token,
         IReadOnlyList<MentionPluginInfo>? plugins)
     {
         if (plugins is null or { Count: 0 })
             return [];
-        return plugins
-            .Select(plugin => (Plugin: plugin, Rank: PluginMatchRank(token, plugin)))
-            .Where(item => item.Rank >= 0)
-            .OrderBy(item => item.Rank)
-            .ThenByDescending(item => item.Plugin.Enabled)
-            .ThenBy(item => item.Plugin.Package, StringComparer.OrdinalIgnoreCase)
-            .Select(item => FormatPluginCandidate(item.Plugin));
+        return
+        [
+            .. plugins
+                .Select(plugin => (Plugin: plugin, Rank: PluginMatchRank(token, plugin)))
+                .Where(item => item.Rank >= 0)
+                .OrderBy(item => item.Rank)
+                .ThenByDescending(item => item.Plugin.Enabled)
+                .ThenBy(item => item.Plugin.Package, StringComparer.OrdinalIgnoreCase)
+                .Select(item => FormatPluginCandidate(item.Plugin)),
+        ];
     }
 
     private static int PluginMatchRank(string token, MentionPluginInfo plugin)
@@ -273,7 +272,7 @@ public static partial class MentionResolver
         var label = displayName.StartsWith('@') ? displayName : $"@{displayName}";
         var description = FormatPluginStateDescription(plugin.Enabled, plugin.Description);
         var insertText = PluginMentionCodec.FormatToken(plugin.Package);
-        return new MentionCandidate(plugin.Package, label, description, insertText);
+        return new MentionCandidate(label, description, insertText);
     }
 
     private static string FormatPluginStateDescription(bool enabled, string? rawDescription)

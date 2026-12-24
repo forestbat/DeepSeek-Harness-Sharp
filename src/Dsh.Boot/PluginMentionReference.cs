@@ -6,7 +6,7 @@ namespace Dsh.Boot;
 /** Safe, non-secret metadata describing an installed or configured plugin for mention recall. */
 public sealed record InstalledPluginMetadata(
     string Package,
-    string? Description,
+    bool Installed,
     bool Enabled,
     string Status,
     string? Form,
@@ -79,13 +79,18 @@ public static partial class PluginMentionCodec
 
     public static string FormatToken(string package) => $"[{FormatLabel(package)}]({SchemePrefix}{package})";
 
-    public static string FormatMention(string package) => $"@{FormatToken(package)}";
-
     public static IReadOnlyList<(int Index, int End)> CollectCanonicalSpans(string text)
         => CollectCanonicalMatches(text) is { Count: > 0 } matches ? [.. matches.Select(m => (m.Index, m.End))] : [];
 
-    public static bool IsInsideCanonicalSpan(IReadOnlyList<(int Index, int End)> spans, int atIndex, int caret)
-        => spans.Any(span => atIndex >= span.Index && atIndex < span.End && caret <= span.End);
+    public static bool IsInsideCanonicalSpan(IReadOnlyList<(int Index, int End)> spans, int index)
+    {
+        for (var i = 0; i < spans.Count; i++)
+        {
+            if (index >= spans[i].Index && index < spans[i].End)
+                return true;
+        }
+        return false;
+    }
 
     public static IReadOnlyList<string> ParseReferences(
         string? text,
@@ -103,26 +108,6 @@ public static partial class PluginMentionCodec
         var seen = new HashSet<string>(lookup is null ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         var ordered = new List<string>(Math.Min(maxCount, MaxReferencedPlugins));
         CollectTextReferences(text, lookup, maxCount, seen, ordered);
-        return ordered;
-    }
-
-    public static IReadOnlyList<string> ParseReferences(
-        IEnumerable<string> texts,
-        IReadOnlyCollection<string>? knownPackages = null,
-        int maxCount = MaxReferencedPlugins)
-    {
-        if (maxCount <= 0)
-            return [];
-        var lookup = CreateLookup(knownPackages);
-        var seen = new HashSet<string>(lookup is null ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-        var ordered = new List<string>(Math.Min(maxCount, MaxReferencedPlugins));
-        foreach (var text in texts)
-        {
-            if (!string.IsNullOrWhiteSpace(text) && text.Contains('@'))
-                CollectTextReferences(text, lookup, maxCount, seen, ordered);
-            if (ordered.Count >= maxCount)
-                break;
-        }
         return ordered;
     }
 

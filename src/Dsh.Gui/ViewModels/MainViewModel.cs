@@ -3147,10 +3147,11 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     {
         var machine = _chat.Machine;
         var manager = _ctx.Get<HarnessPluginManager>("pluginManager", strict: false);
-        if (machine == MachineSpec.LocalName && manager is not null && _ctx.GetProp("hostBackendInProcess") is true)
+        var isLocal = machine == MachineSpec.LocalName;
+        if (isLocal && manager is not null && _ctx.GetProp("hostBackendInProcess") is true)
             return _mentionPluginCache.GetOrRefresh(manager);
 
-        var managerVersion = machine == MachineSpec.LocalName && manager is not null ? manager.StateVersion : -1L;
+        var managerVersion = isLocal && manager is not null ? manager.StateVersion : -1L;
         var (cached, epochBefore, _) = _mentionPluginCache.Read(machine, managerVersion, enforceTtl: true);
         if (cached is not null)
             return cached;
@@ -3168,19 +3169,26 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         }
         catch (Exception)
         {
-            loaded = CurrentMentionPluginsFallback(manager);
+            if (!isLocal)
+            {
+                var (stale, _, _) = _mentionPluginCache.Read(machine, version: -1L, enforceTtl: false);
+                return stale ?? [];
+            }
+            loaded = await CurrentMentionPluginsFallbackAsync(manager, cancellationToken);
         }
 
         _mentionPluginCache.Store(loaded, machine, managerVersion, epochBefore);
         return loaded;
     }
 
-    private IReadOnlyList<MentionPluginInfo> CurrentMentionPluginsFallback(HarnessPluginManager? manager = null)
+    private Task<IReadOnlyList<MentionPluginInfo>> CurrentMentionPluginsFallbackAsync(
+        HarnessPluginManager? manager,
+        CancellationToken cancellationToken)
     {
         manager ??= _ctx.Get<HarnessPluginManager>("pluginManager", strict: false);
-        return manager is not null
-            ? MentionPluginInfo.FromManager(manager)
-            : MentionPluginInfo.FromSettings(_settings.Load().Plugins);
+        if (manager is not null)
+            return Task.FromResult(MentionPluginInfo.FromManager(manager));
+        return Task.Run(() => MentionPluginInfo.FromSettings(_settings.Load().Plugins), cancellationToken);
     }
 
     private void RefreshSuggestions()
@@ -3225,7 +3233,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 candidates =
                 [
                     .. MentionResolver.ResolvePluginCandidates(token, plugins),
-                    .. remoteValues.Select(value => new MentionCandidate(value, $"@{value}", "", value)),
+                    .. remoteValues.Select(value => new MentionCandidate($"@{value}", "", value)),
                 ];
             }
             else
@@ -3282,14 +3290,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
     private IReadOnlyList<SuggestionViewModel> BuildSuggestions(string input, int caret)
     {
+        _ = caret;
         if (IsImagePath(input))
             return [];
-        if (input.StartsWith('/'))
-            return CommandSuggestions(input);
-        // 引用补全只在光标处存在未完成的 @token 时出现; token 之后已输入提示词就不再算选文件。
-        return MentionResolver.TryGetActiveToken(input, caret, out var start, out var end)
-            ? MentionSuggestions(input, start, end)
-            : [];
+        return input.StartsWith('/') ? CommandSuggestions(input) : [];
     }
 
     private IReadOnlyList<SuggestionViewModel> CommandSuggestions(string input)
@@ -3387,14 +3391,6 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             _ctx.LoggerFor("gui").Warn($"failed to list skills: {error.Message}");
         }
-    }
-
-    private IReadOnlyList<SuggestionViewModel> MentionSuggestions(string input, int start, int end)
-    {
-        var token = input[(start + 1)..end];
-        var cwd = _chat.Header.Cwd ?? Environment.CurrentDirectory;
-        return [.. MentionResolver.ResolveCandidateItems(token, cwd, CurrentMentionSessions(), CurrentMentionPluginsFallback())
-            .Select(ToMentionSuggestion)];
     }
 
     private static SuggestionViewModel ToMentionSuggestion(MentionCandidate candidate)
