@@ -48,7 +48,9 @@ public sealed class OpenAiCompatibleAdapter : LlmAdapter
         HttpClient? httpClient = null,
         bool useResponses = false,
         IModelReasoningSource? metadataSource = null,
-        ReasoningEffortsCache? reasoningEfforts = null)
+        ReasoningEffortsCache? reasoningEfforts = null,
+        System.Text.Json.Nodes.JsonObject? requestBody = null,
+        HttpMessageHandler? httpMessageHandler = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(providerId);
         ArgumentException.ThrowIfNullOrWhiteSpace(baseUrl);
@@ -66,7 +68,7 @@ public sealed class OpenAiCompatibleAdapter : LlmAdapter
         {
             Endpoint = new Uri(baseUrl),
         };
-        var transportClient = httpClient ?? new HttpClient(new FinishReasonNormalizingHandler(new HttpClientHandler()));
+        var transportClient = httpClient ?? CreateClient(httpMessageHandler, requestBody);
         options.Transport = new HttpClientPipelineTransport(transportClient);
         _openAi = new OpenAIClient(new ApiKeyCredential(apiKey), options);
         if (metadataSource is not null)
@@ -80,6 +82,14 @@ public sealed class OpenAiCompatibleAdapter : LlmAdapter
             _discoveredModels = source;
             source.RequestRefresh();
         }
+    }
+
+    private static HttpClient CreateClient(HttpMessageHandler? handler, System.Text.Json.Nodes.JsonObject? requestBody)
+    {
+        HttpMessageHandler inner = new FinishReasonNormalizingHandler(handler ?? new HttpClientHandler());
+        if (requestBody is { Count: > 0 })
+            inner = new JsonRequestBodyHandler(inner, requestBody);
+        return new HttpClient(inner);
     }
 
     public override LlmProviderInfo ProviderInfo { get; }

@@ -135,6 +135,41 @@ public sealed class ProviderCommandTests
         }
     }
 
+    [Fact]
+    public async Task ProviderAdd_Saves_RequestBody()
+    {
+        var home = Path.Combine(Path.GetTempPath(), "dsh-provider-request-body", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(home);
+        try
+        {
+            File.WriteAllText(Path.Combine(home, "settings.yaml"), """
+                global_default_model: null
+                providers: {}
+                """);
+            var harnessHome = new HarnessHome(home);
+            using var app = await HarnessComposer.Compose(new HarnessOptions(harnessHome, Directory.GetCurrentDirectory()), global::Dsh.Plugins.Generated.DshPluginCatalog.CreatePluginRuntime);
+            var commands = app.Ctx.Get<CommandsService>(CommandsService.ServiceName)!;
+            var agent = new FakeAgent(app.Ctx);
+
+            var result = await commands.Execute(
+                agent,
+                "/provider add openrouter --base-url https://example.invalid/v1 --api-key sk-test --model-ids some-model --request-body {\"provider\":{\"only\":[\"deepseek\"],\"allow_fallbacks\":false}}",
+                TestContext.Current.CancellationToken);
+
+            Assert.NotNull(result);
+            Assert.IsType<CommandResult.Success>(result.Result);
+            var settings = HarnessSettings.Load(harnessHome);
+            var body = settings.Providers["openrouter"].Options!.RequestBody;
+            Assert.NotNull(body);
+            Assert.Equal("deepseek", Assert.IsType<List<object?>>(Assert.IsType<Dictionary<string, object?>>(body!["provider"])["only"])[0]);
+            Assert.False(Assert.IsType<bool>(Assert.IsType<Dictionary<string, object?>>(body["provider"])["allow_fallbacks"]));
+        }
+        finally
+        {
+            Directory.Delete(home, true);
+        }
+    }
+
     /** models.dev 已收录的模型一律不写进 settings.yaml: 落盘为空, 但运行时(声明 ∪ 目录)仍能列出/选中全部。 */
     [Fact]
     public async Task ProviderAdd_Skips_Models_Known_To_ModelsDev()

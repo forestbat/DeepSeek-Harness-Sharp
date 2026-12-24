@@ -124,10 +124,11 @@ public static class ProviderCatalog
         return EffectiveModels(providerName, provider.Options?.BaseUrl, provider.Models.Keys);
     }
 
-    /** 内置映射(优先于 npm 方言): DeepSeek 有专有协议族。 */
+    /** 内置映射(优先于 npm 方言): DeepSeek 有专有协议族; OpenRouter 用 openai-compatible 协议。 */
     private static readonly Dictionary<string, string> BuiltInTypes = new(StringComparer.OrdinalIgnoreCase)
     {
         ["deepseek"] = ProviderTypes.DeepSeek,
+        ["openrouter"] = ProviderTypes.OpenAiCompatible,
     };
 
     /** provider 条目 → 落盘 type(canonical); 没有适配器的方言返回 null(需要插件)。 */

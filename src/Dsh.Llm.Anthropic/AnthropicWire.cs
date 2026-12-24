@@ -7,7 +7,7 @@ internal static class AnthropicWire
 {
     public const int DefaultMaxTokens = 4096;
 
-    public static string SerializeRequest(GenerateOptions options)
+    public static string SerializeRequest(GenerateOptions options, JsonObject? requestBody = null)
     {
         var body = new JsonObject
         {
@@ -33,6 +33,7 @@ internal static class AnthropicWire
         if (options.ReasoningEffort is { } effort)
             body["output_config"] = new JsonObject { ["effort"] = effort.Value };
 
+        RequestBodyOverrides.Merge(body, requestBody);
         return body.ToJsonString();
     }
 

@@ -16,7 +16,8 @@ public sealed record DeepSeekConnectionOptions(
     DeepSeekModelListing Listing,
     long StreamIdleTimeoutMs,
     ResolvedRetryPolicy RetryPolicy,
-    AppIdentity? ClientIdentity = null)
+    AppIdentity? ClientIdentity = null,
+    JsonObject? RequestBody = null)
 {
     public const long DefaultStreamIdleTimeoutMs = 300_000;
     public const int DefaultContextWindowValue = 1_000_000;
@@ -276,7 +277,7 @@ public sealed class DeepSeekAdapter : LlmAdapter
         var messagesUrl = MessagesApi.MessagesUrl(connection.BaseUrl);
         var hostname = Uri.TryCreate(messagesUrl, UriKind.Absolute, out var uri) ? uri.Host : "";
         var (payload, acceptAsync) = await PreparePayloadWithExtensionsAsync(
-            body, hostname, options, cancellationToken).ConfigureAwait(false);
+            body, connection.RequestBody, hostname, options, cancellationToken).ConfigureAwait(false);
 
         using var request = new HttpRequestMessage(HttpMethod.Post, messagesUrl);
         var identity = connection.ClientIdentity ?? AppIdentity.Default;
@@ -349,18 +350,24 @@ public sealed class DeepSeekAdapter : LlmAdapter
 
     private async Task<(ReadOnlyMemory<byte> Payload, Func<Task> AcceptAsync)> PreparePayloadWithExtensionsAsync(
         WireRequest body,
+        JsonObject? requestBody,
         string hostname,
         GenerateOptions options,
         CancellationToken cancellationToken)
     {
-        if (_config.Extensions is null || !_config.Extensions.HasFieldProviders)
+        var extensions = _config.Extensions;
+        var hasExtensions = extensions is not null && extensions.HasFieldProviders;
+        if (!hasExtensions && requestBody is not { Count: > 0 })
             return (SerializeBaseRequestUtf8(body), () => Task.CompletedTask);
 
         var baseJson = JsonSerializer.SerializeToNode(body, DeepSeekWireJsonContext.Default.WireRequest)!.AsObject();
+        RequestBodyOverrides.Merge(baseJson, requestBody);
+        if (!hasExtensions)
+            return (WriteJsonObjectUtf8(baseJson), () => Task.CompletedTask);
         DeepSeekPreparedExtensions prepared;
         try
         {
-            prepared = await _config.Extensions.PrepareAsync(new DeepSeekExtensionFieldRequest(
+            prepared = await extensions!.PrepareAsync(new DeepSeekExtensionFieldRequest(
                 hostname, options.SessionId?.Value, options.Purpose, baseJson, cancellationToken)).ConfigureAwait(false);
         }
         catch (Exception error) when (error is not OperationCanceledException)

@@ -41,7 +41,8 @@ internal sealed class OpenAiAdapterFactory(OutboundProxy proxy, ReasoningEfforts
             Endpoint.NormalizeBaseUrl(provider.BaseUrl),
             provider.ApiKey,
             provider.Models,
-            new HttpClient(new FinishReasonNormalizingHandler(proxy.CreateHandler())),
             useResponses: string.Equals(provider.ApiStyle, ProviderApiStyles.Responses, StringComparison.OrdinalIgnoreCase),
-            reasoningEfforts: reasoningEfforts);
+            reasoningEfforts: reasoningEfforts,
+            requestBody: provider.RequestBody,
+            httpMessageHandler: proxy.CreateHandler());
 }

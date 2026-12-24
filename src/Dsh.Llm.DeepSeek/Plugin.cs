@@ -91,7 +91,8 @@ internal sealed class DeepSeekAdapterFactory(string homeRoot, Context ctx, DeepS
             new DeepSeekModelListing(baseUrl, credential, http, settings.Identity.UserAgent),
             settings.StreamIdleTimeoutMs,
             ResolvedRetryPolicy.Resolve(null, "llm-deepseek"),
-            settings.Identity);
+            settings.Identity,
+            provider.RequestBody);
         return new DeepSeekAdapter(provider.ProviderId, new DeepSeekAdapterOptions
         {
             Options = () => connection,

@@ -82,6 +82,7 @@ public sealed class ProviderCatalogTests
     public void TypeOf_Covers_BuiltIn_Override_Anthropic_Suffix_And_Unknowns()
     {
         Assert.Equal(ProviderTypes.DeepSeek, ProviderCatalog.TypeOf("deepseek", "@ai-sdk/openai-compatible"));
+        Assert.Equal(ProviderTypes.OpenAiCompatible, ProviderCatalog.TypeOf("openrouter", "@openrouter/ai-sdk-provider"));
         Assert.Equal(ProviderTypes.AnthropicMessages, ProviderCatalog.TypeOf("google-vertex", "@ai-sdk/google-vertex/anthropic"));
         Assert.Null(ProviderCatalog.TypeOf("google", "@ai-sdk/google"));
         Assert.Null(ProviderCatalog.TypeOf("x", null));
@@ -157,6 +158,7 @@ public sealed class ProviderCatalogTests
             Assert.Equal(225, snapshot.Providers.Count);
             Assert.True(snapshot.Providers.Count(provider => provider.BaseUrl is not null) >= 190);
             Assert.Equal(ProviderTypes.DeepSeek, Assert.Single(snapshot.Providers, provider => provider.Id == "deepseek").Type);
+            Assert.Equal(ProviderTypes.OpenAiCompatible, Assert.Single(snapshot.Providers, provider => provider.Id == "openrouter").Type);
         }
         finally
         {

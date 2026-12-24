@@ -171,6 +171,7 @@ public sealed class HarnessSettings
         RuleMapYaml.ValidateDocument(text);
         var settings = new StaticDeserializerBuilder(new DshYamlStaticContext())
             .WithTypeConverter(new RuleToolsYamlConverter())
+            .WithTypeConverter(new ProviderRequestBodyYamlConverter())
             .WithAttemptingUnquotedStringTypeDeserialization()
             .IgnoreUnmatchedProperties()
             .Build()
@@ -328,6 +329,7 @@ public sealed class HarnessSettings
     {
         var serializer = new StaticSerializerBuilder(new DshYamlStaticContext())
             .WithTypeConverter(new RuleToolsYamlConverter())
+            .WithTypeConverter(new ProviderRequestBodyYamlConverter())
             .ConfigureDefaultValuesHandling(DefaultValuesHandling.OmitNull)
             .WithQuotingNecessaryStrings()
             .Build();
@@ -592,6 +594,10 @@ public sealed class ProviderOptions
 
     [YamlMember(Alias = "apiKeyEnv")]
     public string? ApiKeyEnv { get; set; }
+
+    /** 额外合并进推理请求 JSON 体顶层的字段(如 OpenRouter 的 provider 路由对象), 值为任意 JSON 兼容结构，同名键覆盖默认字段。 */
+    [YamlMember(Alias = "requestBody")]
+    public Dictionary<string, object?>? RequestBody { get; set; }
 
 }
 

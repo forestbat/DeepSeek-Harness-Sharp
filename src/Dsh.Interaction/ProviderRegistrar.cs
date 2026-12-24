@@ -187,7 +187,8 @@ public sealed class ProviderRegistrar : IDisposable
             resolvedKey,
             specs,
             resolution.ApiStyle,
-            AuthToken: forwarded ? authToken : null);
+            AuthToken: forwarded ? authToken : null,
+            RequestBody: RequestBodyOverrides.ToJsonObject(provider.Options?.RequestBody));
         var handle = sessionId is null
             ? llm.RegisterAdapter([id], factory!.Create(resolved))
             : llm.RegisterSessionAdapter(sessionId, id, factory!.Create(resolved));

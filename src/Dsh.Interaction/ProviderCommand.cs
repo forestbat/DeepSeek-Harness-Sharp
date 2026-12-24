@@ -4,6 +4,7 @@ using Dsh.Core;
 using Dsh.Llm;
 using System.Net.Http.Headers;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace Dsh.Interaction;
 
@@ -41,6 +42,7 @@ public static class ProviderCommand
 
     private const string Usage = "usage: /provider list | add <name> --base-url <url> --api-key <key> "
         + "[--type openai-compatible|openai-compatible(response)|anthropic-messages|deepseek|custom(...)] [--model-ids <all>|id,...] "
+        + "[--request-body <json-object>] "
         + "| remove <name> | catalog [query] [--page N] [--all] [refresh]";
 
     /** 目录浏览每页条数: 数百个 provider 全量铺开会把回执撑爆。 */
@@ -171,6 +173,9 @@ public static class ProviderCommand
         var apiKey = NextValue(args, "--api-key");
         var type = ProviderTypes.Canonical(NextValue(args, "--type"));
         var modelIds = NextValue(args, "--model-ids") ?? NextValue(args, "--model_ids") ?? NextValue(args, "--models");
+        var requestBody = ParseRequestBody(NextValue(args, "--request-body"));
+        if (requestBody.Error is { Length: > 0 } requestBodyError)
+            return new CommandResult.Error(requestBodyError);
         if (baseUrl is null || apiKey is null)
             return new CommandResult.Error("provider add requires --base-url and --api-key");
         var settings = HarnessSettings.Load(home);
@@ -187,6 +192,7 @@ public static class ProviderCommand
             {
                 BaseUrl = baseUrl,
                 ApiKey = apiKey,
+                RequestBody = requestBody.Body,
             },
             Models = models,
         };
@@ -290,5 +296,22 @@ public static class ProviderCommand
                 return args[index + 1];
         }
         return null;
+    }
+
+    private static (Dictionary<string, object?>? Body, string? Error) ParseRequestBody(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+            return (null, null);
+        try
+        {
+            var node = JsonNode.Parse(json);
+            if (RequestBodyOverrides.ToPlain(node) is not Dictionary<string, object?> body)
+                return (null, "--request-body must be a JSON object");
+            return (body, null);
+        }
+        catch (JsonException error)
+        {
+            return (null, $"--request-body is not valid JSON: {error.Message}");
+        }
     }
 }

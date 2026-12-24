@@ -35,6 +35,16 @@ providers:
   #     my-model:
   #       name: My Model
   #       tool_call: true
+  # OpenRouter 示例(供应商路由写在 requestBody, 会合并进推理请求 JSON 体顶层):
+  # openrouter:
+  #   type: openai-compatible
+  #   options:
+  #     baseUrl: https://openrouter.ai/api/v1
+  #     apiKeyEnv: OPENROUTER_API_KEY
+  #     requestBody:
+  #       provider:
+  #         only: [deepseek]
+  #         allow_fallbacks: false
 
 # 技能目录：一个技能是一个含 SKILL.md 的子目录，或根目录下直接的 *.md
 # 内置扫描顺序如下，同名技能按此顺序取第一个：
@@ -534,6 +544,8 @@ plugins:
 #       apiKey:
 #       API key 环境变量
 #       apiKeyEnv:
+#       额外合并进推理请求 JSON 体顶层的字段(如 OpenRouter 的 provider 路由对象), 值为任意 JSON 兼容结构，同名键覆盖默认字段
+#       requestBody: {}
 #     模型覆盖(显示名/系统提示等)
 #     models:
 #       <id>:

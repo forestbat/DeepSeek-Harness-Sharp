@@ -1,5 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Dsh.Boot;
@@ -216,6 +218,10 @@ public sealed partial class SettingsViewModel : ObservableObject
 
     [ObservableProperty]
     private string _providerModelIds = "";
+
+    /** 可选: 合并进推理请求体顶层的 JSON 对象(如 OpenRouter 的 provider 路由对象)。 */
+    [ObservableProperty]
+    private string _providerRequestBody = "";
 
     [ObservableProperty]
     private ProviderRowViewModel? _selectedProvider;
@@ -569,18 +575,38 @@ public sealed partial class SettingsViewModel : ObservableObject
         IsWorking = true;
         try
         {
+            var requestBody = BuildRequestBodyFlag();
+            if (requestBody is null)
+                return;
             if (Providers.Any(row => string.Equals(row.Name, ProviderName.Trim(), StringComparison.Ordinal)))
                 Status = await RunAsync($"/provider remove {ProviderName.Trim()}");
             var modelIds = ProviderModelIds.Trim();
             var suffix = modelIds.Length > 0 ? $" --model-ids {modelIds}" : "";
             var type = ProviderTypes.Canonical(ProviderType);
-            Status = await RunAsync($"/provider add {ProviderName.Trim()} --base-url {ProviderBaseUrl.Trim()} --api-key {ProviderApiKey.Trim()} --type {type}{suffix}");
+            Status = await RunAsync($"/provider add {ProviderName.Trim()} --base-url {ProviderBaseUrl.Trim()} --api-key {ProviderApiKey.Trim()} --type {type}{suffix}{requestBody}");
             LoadHarnessSettings();
         }
         finally
         {
             IsWorking = false;
         }
+    }
+
+    private string? BuildRequestBodyFlag()
+    {
+        var text = ProviderRequestBody.Trim();
+        if (text.Length == 0)
+            return "";
+        try
+        {
+            if (JsonNode.Parse(text) is JsonObject body)
+                return $" --request-body {body.ToJsonString()}";
+        }
+        catch (JsonException)
+        {
+        }
+        Status = "requestBody 需要 JSON 对象，例如 {\"provider\":{\"only\":[\"deepseek\"]}}";
+        return null;
     }
 
     [RelayCommand]

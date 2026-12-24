@@ -25,6 +25,7 @@ public sealed class AnthropicAdapter : LlmAdapter
     private readonly AnthropicModelMetadataSource? _discoveredModels;
     private readonly ModelsDevReasoningSource _modelsDev;
     private readonly ReasoningEffortsCache _effortsCache;
+    private readonly JsonObject? _requestBody;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, BackgroundRefreshGate> _probeGates =
         new(StringComparer.Ordinal);
 
@@ -36,7 +37,8 @@ public sealed class AnthropicAdapter : LlmAdapter
         HttpClient? httpClient = null,
         IModelReasoningSource? metadataSource = null,
         ReasoningEffortsCache? reasoningEfforts = null,
-        Func<CancellationToken, Task<LlmCredential>>? resolveCredential = null)
+        Func<CancellationToken, Task<LlmCredential>>? resolveCredential = null,
+        JsonObject? requestBody = null)
     {
         ProviderInfo = new LlmProviderInfo(providerId, "Anthropic");
         _baseUrl = baseUrl.TrimEnd('/');
@@ -46,6 +48,7 @@ public sealed class AnthropicAdapter : LlmAdapter
         _http = httpClient ?? new HttpClient();
         _modelsDev = new ModelsDevReasoningSource("anthropic");
         _effortsCache = reasoningEfforts ?? new ReasoningEffortsCache(null);
+        _requestBody = requestBody;
         if (metadataSource is not null)
         {
             _metadataSource = metadataSource;
@@ -137,6 +140,7 @@ public sealed class AnthropicAdapter : LlmAdapter
             ["messages"] = new JsonArray(new JsonObject { ["role"] = "user", ["content"] = "ping" }),
             ["output_config"] = new JsonObject { ["effort"] = ProbeEffort },
         };
+        RequestBodyOverrides.Merge(payload, _requestBody);
         var credential = await ResolveCredentialAsync(cancellationToken).ConfigureAwait(false);
         using var request = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/v1/messages");
         ApplyCredential(request, credential);
@@ -162,7 +166,7 @@ public sealed class AnthropicAdapter : LlmAdapter
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         var credential = await ResolveCredentialAsync(cancellationToken).ConfigureAwait(false);
-        var payload = AnthropicWire.SerializeRequest(options);
+        var payload = AnthropicWire.SerializeRequest(options, _requestBody);
         using var request = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/v1/messages");
         ApplyCredential(request, credential);
         request.Headers.TryAddWithoutValidation("anthropic-version", "2023-06-01");
